@@ -275,7 +275,7 @@ func TestDiagnosticsPolicyBundleCollectsTheESLog(t *testing.T) {
 		t.Fatalf("expected copied es log in diagnostics bundle")
 	}
 	summary := readDiagnosticsBundleFile(t, bundleDir, "summary.txt")
-	for _, want := range []string{"category_bundle=policy", "admission_policy.workload_grants", "only the operator can add one"} {
+	for _, want := range []string{"category_bundle=policy", "admission_policy.workload_grants", "only the operator can add one", "es policy show prints the one ES decides by"} {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("expected %q in the policy bundle summary, got %s", want, summary)
 		}

@@ -97,6 +97,8 @@ ARS logs one plain line outside this event model when a sync of a file or direct
 
 ES logs one plain line outside this event model for each entry of its record of admission decisions (`.docs/execution_lifecycle/contracts.md`, section 5C): `es decision: entry <n>, <hash>: <operation>, <outcome>, trace <trace ID>`. When it cannot store an entry it logs `es decision: ES could not record a decision (<operation>, <outcome>, trace <trace ID>): <error>`, and once the record has little room left it logs how much, every 1,000 entries. The lines carry nothing else of the request or the decision: the record is where the decision is kept, and a log line is no decision.
 
+ES logs two more plain lines outside this event model, about the owner policy (`.docs/execution_lifecycle/contracts.md`, section 5D): when it starts, `es policy: ES decides by revision <n> of the owner policy, digest <digest>, <count> rules, owner keys: <keys>`, and when a rule failed on a request, `es policy: refused a run: <the id of each rule that failed, and why>`. The first is what the owner compares with their own record. Neither holds the text of a rule.
+
 The minimal status classification for observability events is:
 
 - `success`

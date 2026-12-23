@@ -762,7 +762,7 @@ func TestDocsNameTheStandingRuleFileTheyRelyOn(t *testing.T) {
 	}
 	for surface, want := range map[string]string{
 		"C0 ES public execution/admission/runtime ownership gate": "`.docs/standing_rules/workstream_decisions.md`; `.docs/execution_lifecycle/es_execution_admission_model.md`",
-		"ES Admission Policy Layer v0":                            "`.docs/standing_rules/workstream_decisions.md`; `.docs/execution_lifecycle/es_execution_admission_model.md`; `.docs/execution_lifecycle/contracts.md`",
+		"ES owner policy": "`.docs/standing_rules/workstream_decisions.md`; `.docs/execution_lifecycle/es_execution_admission_model.md`; `.docs/execution_lifecycle/contracts.md`",
 	} {
 		got, ok := sources[surface]
 		if !ok {

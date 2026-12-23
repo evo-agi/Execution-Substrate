@@ -102,7 +102,7 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 	assertContainsAll(t, "lifecycle contracts section 6 run request limit", submit,
 		"| `:prepare` and `:submit` request body | 256 KiB | request bytes before strict JSON decode |",
 		"| primary Submit payload | 32 MiB, the most ARS stores as one blob | response bytes before resolved material ownership |",
-		"Per-submission byte limits: 256 KiB for the request body, each dependency JSON body and admission policy payload; 32 MiB for primary Submit payload;",
+		"Per-submission byte limits: 256 KiB for the request body, each dependency JSON body and `static-script` payload; 32 MiB for primary Submit payload;",
 		"| Request body longer than 256 KiB | `413` | `request_too_large` |",
 	)
 	status := compactText(docSection(t, lifecycle, "## 7. Status contract", "## 8. Logs contract"))
@@ -116,7 +116,7 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 
 	standingRules := compactText(mustRead(t, ".docs/standing_rules/execution_admission_and_custody.md"))
 	assertContainsAll(t, "standing admission and custody rules run request limit", standingRules,
-		"**Bounded material and custody rules:** `:prepare` and `:submit` request bodies, dependency JSON and admission-policy payloads are each limited to 256 KiB; primary Submit payload to 32 MiB, the most ARS stores as one blob;",
+		"**Bounded material and custody rules:** `:prepare` and `:submit` request bodies, dependency JSON and `static-script` payloads are each limited to 256 KiB; primary Submit payload to 32 MiB, the most ARS stores as one blob;",
 		"ES bounds each `:prepare` and `:submit` request body to the same 256 KiB before strict decoding and refuses a longer one with `413 request_too_large`.",
 		"the primary Submit payload is bounded to 32 MiB, the most ARS stores as one blob.",
 		"`fetchJob` remains explicitly unbounded but one-document because Nomad job summaries echo `Task.Env` and the rest of the job, and no rule bounds that echo: caller-environment aggregates are bounded by the 256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's own job fields and environment entries.",

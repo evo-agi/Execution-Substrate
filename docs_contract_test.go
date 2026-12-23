@@ -831,6 +831,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	goMod := mustRead(t, "go.mod")
 	assertContainsAll(t, "go.mod Go 1.26.12 baseline", goMod,
 		"\ngo 1.26.12\n",
+		"github.com/cedar-policy/cedar-go v1.9.5",
 		"github.com/go-jose/go-jose/v4 v4.1.6",
 		"github.com/spiffe/go-spiffe/v2 v2.7.0",
 		"google.golang.org/grpc v1.83.2",
@@ -850,7 +851,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	)
 
 	goSum := mustRead(t, "go.sum")
-	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(goSum))); got != "0b62d094ecc31ea19d607f63b9cbadeba6e08f91112db7abb3b1b1e18253535c" {
+	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(goSum))); got != "7b0b01ff90f388a2be4d9930a33658fb7d5689635c5a49c1b471b8f129ac0fdb" {
 		t.Fatalf("go.sum SHA-256 changed: got %s", got)
 	}
 
@@ -5768,7 +5769,7 @@ func TestConsolidationCheckpointDocsContract(t *testing.T) {
 		"C3: retained-result and `authority_handoff` guardrails",
 		"C4: runtime identity and Vault handoff guardrails",
 		"C5: status/logs/result/cancel compatibility and non-authority guardrails.",
-		"C6: ES Admission Policy Layer v0 and its configurable-input follow-up.",
+		"C6: ES's admission policy, at this checkpoint ES Admission Policy Layer v0, which the owner policy has replaced ([contracts](contracts.md), section 5D).",
 	)
 	assertContainsAll(t, "Workstream C7 compatibility edges", checkpoint,
 		"`control-plane-normal-shell/v1`.",
@@ -5830,7 +5831,7 @@ func TestConsolidationCheckpointDocsContract(t *testing.T) {
 		"C3 is the focused tests/docs guardrail slice for retained-result",
 		"C4 is the focused tests/docs guardrail slice for runtime identity and Vault handoff boundaries.",
 		"C5 is the focused tests/docs guardrail slice for current status/logs/result/cancel compatibility and non-authority posture.",
-		"C6 is ES Admission Policy Layer v0.",
+		"C6 is ES's admission policy, a Workstream C admission extension, not the Workstream D CGS/EGS policy-language redesign.",
 	)
 	assertContainsAll(t, "Remote Alpha TLS blocked decision remains blocked", tlsDecision,
 		"Decision status for reusable P0u: blocked.",
@@ -6496,206 +6497,6 @@ func TestLifecycleProjectionAuthorityLabelsAreDocumented(t *testing.T) {
 			"`lifecycle_projection.revision` proves global freshness",
 			"status is CP workflow truth",
 			"status is ES lifecycle-store truth",
-		)
-	}
-}
-
-func TestAdmissionPolicyLayerV0ContractIsDocumented(t *testing.T) {
-	record := workstreamRecord(t, "C")
-	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
-	decision := compactText(decisionRaw)
-	lifecycleContracts := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
-	systemBoundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
-	artifactStorage := compactText(mustRead(t, ".docs/system_overview/artifact_publication_storage.md"))
-	mvp := compactText(mustRead(t, ".docs/mvp.md"))
-
-	assertContainsAll(t, "Workstream C record C6 admission policy posture", record,
-		"C6 is the focused ES Admission Policy Layer v0 slice.",
-		"It is a Workstream C admission extension, not the Workstream D CGS/EGS policy-language redesign.",
-		"small ES-owned, replaceable policy-evaluation seam in the shared `:prepare`/`:submit` admission path",
-		"one built-in selected-pattern static-script content policy to prove the seam",
-		"ES remains the final admission-policy gate for ES-bound executions.",
-		"Control Plane may later preflight or render ES policy decisions, but CP is not the final ES admission gate.",
-		"IM remains readiness, provenance, and diagnostics only.",
-		"only through the explicit ARS payload digest relationship already discovered and cross-checked by ES admission",
-		"the ES-owned Admission Policy Layer v0 seam",
-	)
-
-	for _, doc := range []struct {
-		label string
-		text  string
-	}{
-		{label: "Workstream C6 decision metadata", text: decision},
-		{label: "lifecycle contracts C6 metadata", text: lifecycleContracts},
-	} {
-		assertContainsAll(t, doc.label, doc.text,
-			"ES Admission Policy Layer v0",
-			"`execution-substrate.admission.selected-destructive-shell-command/v1`",
-			"`destructive_shell_command_denied`",
-			"`destructive shell command denied by admission policy`",
-			"`admission_policy_input_unavailable`",
-			"`admission policy input unavailable`",
-			"Policy denial",
-			"redacted",
-		)
-	}
-
-	assertContainsAll(t, "Workstream C6 decision prepare and submit path", decision,
-		"C6 adds a small ES-local, replaceable policy-evaluation seam in the shared `:prepare`/`:submit` admission path",
-		"`POST /v1/executions:prepare` validates the request",
-		"evaluates ES Admission Policy Layer v0",
-		"It still creates no run object, staging root, scheduler handoff, or proto-execution state.",
-		"`POST /v1/executions:submit` reuses the full prepare path",
-		"Submit cannot bypass the admission policy path used by prepare",
-		"Policy denial occurs before payload staging or Nomad submission.",
-	)
-	assertContainsAll(t, "lifecycle contracts C6 prepare and submit path", lifecycleContracts,
-		"`:prepare` evaluates ES Admission Policy Layer v0 before success.",
-		"No `run_id` is created.",
-		"No scheduler handoff occurs.",
-		"Submit reuses the same ES Admission Policy Layer v0 path as `:prepare`",
-		"cannot bypass a policy that `:prepare` would deny.",
-		"Policy denial happens before payload staging, mount staging, run ID creation, and Nomad submission.",
-	)
-	assertContainsAll(t, "system boundary C6 final authority", systemBoundaries,
-		"ES Admission Policy Layer v0 is ES-owned final admission policy for ES-bound executions.",
-		"does not make CP the final ES gate",
-		"make IM policy/run/runtime authority",
-	)
-	assertContainsAll(t, "artifact storage C6 bounded payload relationship", artifactStorage,
-		"ES Admission Policy Layer v0 may cause `:prepare` to read bounded static-script payload text",
-		"explicit evidence/payload relationship",
-		"does not treat `artifact_digest` as a payload locator",
-	)
-	assertContainsAll(t, "MVP C6 admission policy row", mvp,
-		"ES Admission Policy Layer v0 | `stable contract`",
-		"redacted denials and one bounded selected-pattern static-script content policy",
-		"CP may preflight or render ES decisions later, but CP does not become the final ES gate; IM remains readiness/provenance/diagnostics only.",
-	)
-}
-
-func TestConfigurableAdmissionPolicyInputsAreDocumented(t *testing.T) {
-	record := workstreamRecord(t, "C")
-	decision := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
-	lifecycleContracts := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
-	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
-	mvp := compactText(mustRead(t, ".docs/mvp.md"))
-
-	for _, doc := range []struct {
-		label string
-		text  string
-	}{
-		{label: "Workstream C record C6 configurable inputs", text: record},
-		{label: "Workstream C6 decision configurable inputs", text: decision},
-		{label: "lifecycle contracts C6 configurable inputs", text: lifecycleContracts},
-	} {
-		assertContainsAll(t, doc.label, doc.text,
-			"configurable-input follow-up",
-			"`execution-substrate.admission.configured-static-script-literal-deny/v1`",
-			"`configured_static_script_content_denied`",
-			"`static script content denied by admission policy`",
-			"`disabled`",
-			"`enforce`",
-			"`static_script_payload_text`",
-			"ES deployment/admin config",
-			"CP does not define or supply",
-			"IM remains readiness",
-			"request",
-			"OPA/Rego",
-			"DSL",
-			"CGS `id.conf` reuse",
-			"external evaluator",
-			"Denials remain redacted",
-		)
-	}
-
-	assertContainsAll(t, "configuration C6 configurable input shape", configuration,
-		"optional `admission_policy.configured_static_script_literal_deny` is ES deployment/admin configuration for one built-in ES admission policy only",
-		"supported `mode` values are `disabled` and `enforce`",
-		"the only supported `input_class` is `static_script_payload_text`",
-		"current validation limits are at most 32 entries, at most 256 bytes per literal, and at most 64 bytes per entry ID",
-		"not whitespace-only",
-		"format/invisible",
-		"regex-looking text is treated as literal text",
-		"there is no regex, glob, shell expression, Boolean policy language, OPA/Rego, DSL, customer policy bundle, external evaluator service",
-		"request-supplied policy entry",
-		"CP-supplied policy input",
-		"CGS `id.conf` reuse",
-	)
-
-	assertContainsAll(t, "MVP C6 configurable input non-claims", mvp,
-		"configurable inputs for built-in ES admission policies as a broad policy engine",
-		"evaluator injection hook",
-		"OPA/Rego",
-		"DSL",
-		"regex engine",
-		"customer-authored policy bundles",
-		"external evaluator service",
-		"CP-defined ES policy input",
-		"request-supplied policy entries",
-		"CGS `id.conf` reuse",
-	)
-}
-
-func TestAdmissionPolicyNonClaimsAreDocumented(t *testing.T) {
-	decision := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
-	lifecycleContracts := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
-	mvp := compactText(mustRead(t, ".docs/mvp.md"))
-
-	nonClaims := []string{
-		"not universal malware detection",
-		"complete command sandboxing",
-		"proof that all destructive behavior is impossible",
-		"production endpoint security proof",
-		"runtime identity or Vault proof",
-		"IM support-bundle proof",
-		"public/demo readiness proof",
-		"independent audit proof",
-		"cancel/failure/intervention proof",
-		"CP-owned final ES policy",
-		"IM-owned policy authority",
-		"semantic understanding of all Control Plane prompts, workspaces, scripts",
-	}
-	for _, doc := range []struct {
-		label string
-		text  string
-	}{
-		{label: "Workstream C6 decision non-claims", text: decision},
-		{label: "lifecycle contracts C6 non-claims", text: lifecycleContracts},
-	} {
-		assertContainsAll(t, doc.label, doc.text, nonClaims...)
-	}
-	assertContainsAll(t, "MVP C6 non-claims", mvp,
-		"The current MVP does not claim:",
-		"ES Admission Policy Layer v0 as universal malware detection",
-		"complete command sandboxing",
-		"proof that all destructive behavior is impossible",
-		"production endpoint security proof",
-		"runtime identity or Vault proof",
-		"IM support-bundle proof",
-		"public/demo readiness proof",
-		"independent audit proof",
-		"cancel/failure/intervention proof",
-		"CP-owned final ES policy",
-		"IM-owned policy authority",
-		"semantic understanding of all Control Plane prompts, workspaces, scripts",
-	)
-
-	for _, doc := range []struct {
-		label string
-		text  string
-	}{
-		{label: "Workstream C6 decision overclaims", text: decision},
-		{label: "lifecycle contracts C6 overclaims", text: lifecycleContracts},
-		{label: "MVP C6 overclaims", text: mvp},
-	} {
-		assertContainsNone(t, doc.label, doc.text,
-			"ES Admission Policy Layer v0 is universal malware detection",
-			"ES Admission Policy Layer v0 proves all destructive behavior is impossible",
-			"ES Admission Policy Layer v0 is production endpoint security proof",
-			"Control Plane is the final ES admission gate",
-			"IM owns ES admission policy",
-			"ES understands all Control Plane prompts, workspaces, and scripts",
 		)
 	}
 }
@@ -14800,7 +14601,7 @@ func operationalV1RemovalRule(owner string) bool {
 }
 
 func operationalAdmissionOutcomeRule(owner string) bool {
-	return strings.Contains(owner, "| Retained original: signer not allowed or revoked, artifact revoked, built-in policy denies | `OperationalDenied` | No |") &&
+	return strings.Contains(owner, "| Retained original: signer not allowed or revoked, artifact revoked, no rule of the owner policy permits the run, a rule fails on it, or the payload is not a `static-script` ES can run | `OperationalDenied` | No |") &&
 		strings.Contains(owner, "| Retained evidence does not verify under the current verifier | `OperationalDenied`.") &&
 		strings.Contains(owner, "| First delivery that ordinary resolution refuses, whatever the cause: the rules, an unsupported request or an unavailable dependency | `OperationalUnavailable`. No claim is stored. | No |") &&
 		strings.Contains(owner, "| The context of the call has ended and the admission returned no refusal of its own in this call | `OperationalCanceled`. `OperationalTimeout` where the deadline of the call passes while the provider is asked about the job (below) | No, except while a durable marker is reconciled, where the stored run is returned (below) |") &&
@@ -15147,14 +14948,14 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2Contract(t *testing.T) {
 		"Unknown variants fail closed", "Re-derivation of the reliable-submit Reopened redesign seam",
 		"schema 5 is unmerged, stays on the reopened seam and is not a Current invariant")
 	assertContainsAll(t, "durable admission row and operations", owner,
-		"SHA-256 over the label `ESOHADM3`", "Only the store mints a nonzero token",
+		"SHA-256 over the label `ESOHADM4`", "Only the store mints a nonzero token",
 		"| Commission | Empty table: insert generation 1 with this digest and floor.",
 		"| Advance (expected generation g) | Row at generation g with a different digest, enabled or withdrawn",
 		"| Withdraw | Enabled row with the token's installation and epoch: write withdrawn.",
 		"Withdrawal sets the local latch first and then writes the durable row",
 		"advances the generation in the same\nepoch and does not invalidate any original",
 		"None of the three operations may run\ninside a writer turn",
-		"The digest covers trust, verifier and policy configuration",
+		"The digest covers trust, verifier, owner policy and the release",
 		"Confirmation is attempted at\nmost once per invocation and only at three points",
 		"can only add a non-negative skew")
 	assertContainsAll(t, "authority and independent evidence obligations", owner,
@@ -15192,7 +14993,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2Contract(t *testing.T) {
 		".github/ci/environment-only-tests.txt, which gains two lines",
 		"A/reliable_submit_operational_admission_redteam2_test.go (new),\nA/reliable_submit_operational_admission_redteam2_crash_test.go (new),\nA/reliable_submit_operational_admission_redteam2_guard_test.go (new) and\nA/reliable_submit_operational_admission_limits_test.go (new)",
 		"A/internal/admissionstate/state.go (new) and\nA/internal/admissionstate/state_test.go (new)",
-		"A retry after a changed configured literal policy, artifact revocation or", "a denial does not")
+		"A retry after a changed owner policy, artifact revocation or", "a denial does not")
 	assertContainsAll(t, "selected plan", record,
 		"PR #12 retained-current-admission v2 repair", "fresh independent audit",
 		"PR #12 v2 field-access guard completion", "red-team review of its",
@@ -15374,7 +15175,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 		t.Fatal("real outcome rule incomplete")
 	}
 	for _, tc := range []struct{ name, from, to string }{
-		{"DenialReportedUnavailable", "built-in policy denies | `OperationalDenied` | No |", "built-in policy denies | `OperationalUnavailable` | No |"},
+		{"DenialReportedUnavailable", "no rule of the owner policy permits the run, a rule fails on it, or the payload is not a `static-script` ES can run | `OperationalDenied` | No |", "no rule of the owner policy permits the run, a rule fails on it, or the payload is not a `static-script` ES can run | `OperationalUnavailable` | No |"},
 		{"DenialNotLimitedToRetainedOriginals", "| Retained original: signer not allowed or revoked", "| Signer not allowed or revoked"},
 		{"FirstDeliveryReportedDenied", "an unavailable dependency | `OperationalUnavailable`. No claim is stored. | No |", "an unavailable dependency | `OperationalDenied`. No claim is stored. | No |"},
 		{"CancellationRowDropped", "returned no refusal of its own in this call | `OperationalCanceled`. `OperationalTimeout` where", "returned no refusal of its own in this call | `OperationalUnavailable`. `OperationalTimeout` where"},
@@ -15391,7 +15192,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 		{"CancelledStepReportsItsOwnReason", "an ended context reports the cancellation and not `OperationalUnavailable` or", "an ended context reports its own reason, `OperationalUnavailable` or"},
 		{"CancellationBeatsDenial", "also when the\ncontext has ended meanwhile", "unless the\ncontext has ended meanwhile"},
 		{"ResidueOnlyAfterDenial", "That holds whatever stopped the call between staging and the stamp", "That holds only for a denial between staging and the stamp"},
-		{"DenialDisclosesRun", "built-in policy denies | `OperationalDenied` | No |", "built-in policy denies | `OperationalDenied` | Yes |"},
+		{"DenialDisclosesRun", "no rule of the owner policy permits the run, a rule fails on it, or the payload is not a `static-script` ES can run | `OperationalDenied` | No |", "no rule of the owner policy permits the run, a rule fails on it, or the payload is not a `static-script` ES can run | `OperationalDenied` | Yes |"},
 		{"FenceReportedDenied", "missing bounded payload | `OperationalUnavailable` | No |", "missing bounded payload | `OperationalDenied` | No |"},
 		{"CancellationWins", "at reconciliation and at the final sender entry alike", "except at reconciliation and at the final sender entry"},
 		{"DenialPoisonsEverywhere", "so before staging a denial does not poison the claim", "so a denial never poisons the claim"},

@@ -26,6 +26,13 @@ The repository deliberately commits no explicit `toolchain` directive. The Go
 baseline remains exact Go 1.26.12. Reliable-submit SQLite dependency changes are
 owned by the reliable-submit persistence tranche, not by a Go-version upgrade.
 
+`github.com/cedar-policy/cedar-go v1.9.5` evaluates the rules of the owner policy
+(`.docs/execution_lifecycle/contracts.md`, section 5D), and brings
+`github.com/go-json-experiment/json` with it. Only `es/ownerpolicy` imports it. ES
+decides by its answers, so an update of it is a change of ES's admission: the
+continuous integration runs its own tests, with Cedar's shared conformance corpus,
+against the version `go.mod` names.
+
 ## 3. Toolchain-Selection Policy
 
 Supported build-bearing scripts invoke Go with `GOTOOLCHAIN=local` and check

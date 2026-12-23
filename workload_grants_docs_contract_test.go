@@ -139,11 +139,11 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 	)
 
 	assertContainsAll(t, "workload grants evaluation", grants,
-		"They run on `:prepare` and on `:submit` alike, in the shared admission path after evidence verification and the workload-zone Vault config read, and before the content policies, so a refused run fetches no payload for policy inspection:",
+		"They run on `:prepare` and on `:submit` alike, in the shared admission path after evidence verification and the workload-zone Vault config read, and before the owner policy, whose rules see the lane they give. A refused run fetches no payload:",
 		"A request that names a runtime profile ES does not support gets no grant decision: the runtime-profile check refuses it with `400 unsupported_runtime_profile`, as it does without grants.",
-		"That refusal comes at the grant step, before the content policies, so such a request reads no payload, whoever the caller is.",
+		"That refusal comes at the grant step, before the owner policy, so such a request reads no payload, whoever the caller is.",
 		"A request selects the default profile only by naming none: the runtime-profile annotation does not accept `static-script/default`.",
-		"The decision holds the matching rule ID, the effective identity name and the effective lane name. These are safe, non-secret values. Until WI-3, nothing reads them: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects.",
+		"The decision holds the matching rule ID, the effective identity name and the effective lane name. These are safe, non-secret values. Until WI-3, only the owner policy reads them, and of them only the lane, as the fact `egress_lane`: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects.",
 		"The effective lane is none when signed `network_access` is false, whatever the rule grants.",
 		"ES finds the rule whose five match fields equal the run's facts: the publisher principal and signer key ID from the verified evidence, with surrounding white space removed; the caller principal ES authenticated for the request; the artifact type; and the effective runtime profile, as the runtime-profile check resolves it.",
 		"A private reliable submit delivery, which has no public listener yet, matches on the caller its claim is bound to, the authenticated peer of its handoff (for a synthetic replay, the caller fact the replay is bound to), and on no other. A request or delivery that carries no authenticated ES caller matches no rule.",
@@ -151,7 +151,7 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 		"is refused by `execution-substrate.admission.workload-identity-grant/v1` with `403`, reason code `workload_identity_not_granted` and safe message `workload identity not granted by admission policy`.",
 		"The network policy runs first, so a run refused by both reports `network_access_not_granted`.",
 		"A failure to read the workload-zone Vault config remains an unavailable dependency, not a grant denial.",
-		"Every delivery that can cause an effect evaluates the grants again with the configuration ES runs with at that time, and refuses when a grant was removed or narrowed. Read-only receipt recovery does not evaluate them. This settles, for workload grants only, the question that `.docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md` section 11 leaves open for mutable admission policy.",
+		"Every delivery that can cause an effect evaluates the grants again with the configuration ES runs with at that time, and refuses when a grant was removed or narrowed. Read-only receipt recovery does not evaluate them. This settles, for workload grants and the owner policy (section 5D) only, the question that `.docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md` section 11 leaves open for mutable admission policy.",
 	)
 
 	assertContainsAll(t, "workload grants temporary edge and its removal condition", grants,
@@ -161,7 +161,7 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 	)
 
 	assertContainsAll(t, "workload grants guardrails", grants,
-		"Matching is exact. Grants do not add regex, glob, prefix matching, Boolean policy logic, OPA/Rego, a DSL, customer policy bundles, an external evaluator, request-supplied grants, CP-defined grants, user-defined reason codes or user-defined API messages.",
+		"Matching is exact. Grants do not add regex, glob, prefix matching, Boolean policy logic, OPA/Rego, a DSL, customer policy bundles, an external evaluator, request-supplied grants, CP-defined grants, user-defined reason codes or user-defined API messages. A finer rule belongs in the owner policy, which can only narrow what a grant gives.",
 		"Grant and admission-policy code names no scheduler or container term",
 		"Signed `network_access` stays the publisher's least-privilege request, and only a request: AGS signs what the publisher declared and checks nothing about networks, and the ES grant is the one authority that gives a network.",
 		"A grant never gives a network to a run that did not request one, and a signed request without a grant that names both the publisher and the ES caller gets none.",
@@ -172,7 +172,7 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 	idempotency := compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md"), "## 11. Replay, Authorization, And Admission", "## 12. Retention And Expiry")
 	assertContainsAll(t, "idempotency contract points to the workload grants answer", idempotency,
 		"Whether mutable admission policy is re-evaluated for read-only receipt recovery remains open.",
-		"Workload grants settle this question for themselves only: read-only receipt recovery does not evaluate them, and every delivery that can cause an effect does (`.docs/execution_lifecycle/contracts.md`, section 5B). It stays open for every other mutable admission policy.",
+		"Workload grants and the owner policy settle this question for themselves only: read-only receipt recovery does not evaluate them, and every delivery that can cause an effect does (`.docs/execution_lifecycle/contracts.md`, sections 5B and 5D). It stays open for every other mutable admission policy.",
 	)
 
 	c6 := compactText(lifecycleRaw)
@@ -181,7 +181,7 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 		"Section 5B is their contract. The network policy is implemented; the identity policy is not yet implemented and lands with WI-3.",
 	)
 	assertContainsAll(t, "lifecycle network grant refusal on :prepare and :submit", c6,
-		"- `:prepare` evaluates the network grant policy of section 5B after the workload-zone Vault config read and before the content policies: signed `network_access=true` needs a workload grant that names the run's publisher and its authenticated ES caller and grants an egress lane, and is otherwise refused with `403 network_access_not_granted` before any payload read. `:submit` evaluates it again in the same place.",
+		"- `:prepare` evaluates the network grant policy of section 5B after the workload-zone Vault config read and before the owner policy: signed `network_access=true` needs a workload grant that names the run's publisher and its authenticated ES caller and grants an egress lane, and is otherwise refused with `403 network_access_not_granted` before any payload read. `:submit` evaluates it again in the same place.",
 		"| Signed `network_access=true` without a workload grant that names an egress lane (section 5B) | `403` | `network_access_not_granted` |",
 		"| Signed `network_access=true` without a workload grant that names an egress lane | `:prepare`, `:submit` | `403` | JSON | `network_access_not_granted` |",
 		"- Submit evaluates the workload grants of section 5B again with the configuration ES runs with at that time. Signed `network_access=true` without a grant that names the run's publisher and its authenticated ES caller and grants an egress lane is refused with `403 network_access_not_granted` before payload staging, run ID creation and Nomad submission.",
@@ -211,7 +211,7 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 	)
 
 	assertContainsAll(t, "Workstream C record C6 workload-grant follow-up", workstreamRecord(t, "C"),
-		"The C6 workload-grant follow-up is part of Workstream F slice F1: two built-in policies read exact-match owner grants from ES deployment/admin configuration, keep every absence listed for the configurable-input follow-up, and cannot be turned off. The network policy is implemented; the identity policy is not yet implemented.",
+		"The C6 workload-grant follow-up is part of Workstream F slice F1: two built-in policies read exact-match owner grants from ES deployment/admin configuration, take no regex, glob, prefix or Boolean logic, and cannot be turned off, by a rule of the owner policy either. The network policy is implemented; the identity policy is not yet implemented.",
 	)
 	assertContainsAll(t, "hardening tranche F1 edges", hostRuntimeSection(t, raHardeningHeading),
 		"Workstream F slice F1 removes the broad root selector posture and the one shared Vault role with WI-3; it keeps the other three.",
@@ -277,7 +277,7 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 	admissionModel := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
 	assertContainsAll(t, "admission model workload grants", admissionModel,
 		"The workload-grant follow-up to C6 is decided in Workstream F slice F1",
-		"These grants add no policy language: the guardrails for configurable inputs below apply to them unchanged.",
+		"A grant is a fixed check: it picks the lane and the identity, and the owner policy must permit the run and its network as well.",
 		"Do not let workload grants become prefix, glob or regex matching, Boolean rule logic, a publisher-requested identity, an identity claim in signed evidence, a switch that turns grants off, or a path for ES to create SPIRE entries, Vault roles or Vault policies.",
 	)
 
@@ -345,7 +345,7 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3)"}},
 	{".docs/execution_lifecycle/contracts.md", "- Until WI-3, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
 		[]string{"identity grants (WI-3)"}},
-	{".docs/execution_lifecycle/contracts.md", "Until WI-3, nothing reads them: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects.",
+	{".docs/execution_lifecycle/contracts.md", "Until WI-3, only the owner policy reads them, and of them only the lane, as the fact `egress_lane`: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects.",
 		[]string{"identity grants (WI-3)"}},
 	{".docs/execution_lifecycle/es_execution_admission_model.md", "It adds two built-in ES policies that read owner grants from ES deployment/admin config, `admission_policy.workload_grants`: `execution-substrate.admission.network-grant/v1` (reason code `network_access_not_granted`, implemented by WI-2) and `execution-substrate.admission.workload-identity-grant/v1` (reason code `workload_identity_not_granted`, lands with WI-3).",
 		[]string{"identity grants (WI-3)"}},

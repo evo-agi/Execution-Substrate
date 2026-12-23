@@ -364,8 +364,8 @@ example configs and to the scripts' defaults.
 
 - `["operator/local"]`, the operator alone:
   - the default example configs `.examples/config/ags.json` and
-    `.examples/config/es.json`, and the
-    bring-up configs an operator copies from them;
+    `.examples/config/es.json`, and the bring-up configs an operator copies
+    from them;
   - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`
     writes when `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE` is unset or `0`.
 - `["operator/local", "service/control-plane"]`, the operator and the Control
@@ -836,7 +836,9 @@ of the installation is to join this database rather than a second store.
   stopped part-way can leave a file that ES and `es state init` both
   refuse; remove the files in `state.dir` and run `es state init` again.
   Removing them removes the owner policy and the record of admission decisions
-  too: print the record first, as below.
+  too: print the record first, as below. When `-policy-floor` was too high, ES
+  does not start: put the same copy in place again and run `es state restore`
+  with the right number.
 - Read the record of admission decisions with ES stopped, as the user ES runs
   as: `es state decisions -config <es.json> > <file>`. It writes the entries to
   standard output as they are stored, the oldest first, one JSON object on each
@@ -2403,5 +2405,5 @@ For operator diagnostics in the current bounded slice:
   - substrate failure (Docker / Nomad / runtime availability)
   - execution failure after successful submit
   - invalid input
-  - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)
+  - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted` and `owner_policy_refused`)
 - the compact troubleshooting matrix for those classes now lives in `.runbooks/system/Governed Execution ES System Bring-Up.md`; it maps each surfaced category to the authoritative check, the most relevant service logs, when retained staging is actually useful, and the next operator action

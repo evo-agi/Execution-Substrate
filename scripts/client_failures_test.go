@@ -83,13 +83,14 @@ func TestAdmissionPolicyRefusalsGetTheirOwnCategory(t *testing.T) {
 	}{
 		{"prepare", "403", "network_access_not_granted", policyRefusalCategory},
 		{"submit", "403", "network_access_not_granted", policyRefusalCategory},
-		{"prepare", "403", "destructive_shell_command_denied", policyRefusalCategory},
-		{"submit", "403", "configured_static_script_content_denied", policyRefusalCategory},
+		{"prepare", "403", "owner_policy_refused", policyRefusalCategory},
+		{"submit", "403", "owner_policy_refused", policyRefusalCategory},
+		{"submit", "403", "owner_policy_rule_failed", policyRefusalCategory},
+		{"prepare", "403", "payload_invalid", policyRefusalCategory},
 		// Unchanged neighbours.
 		{"prepare", "403", "signer_revoked", trustCategory},
 		{"prepare", "403", "artifact_evidence_invalid", trustCategory},
 		{"prepare", "400", "invalid_request", inputCategory},
-		{"prepare", "403", "admission_policy_input_unavailable", inputCategory},
 		// A registry conflict at publish (AGS 409 artifact_fact_conflict) is
 		// about the request's artifact; an unavailable registry is readiness.
 		{"publish", "409", "artifact_fact_conflict", inputCategory},
@@ -210,6 +211,9 @@ func TestAdmissionPolicyRefusalNamesTheOperatorsGrantAndItsDiagnostics(t *testin
 		"publish the artifact again without network access under a new intent digest and run that one",
 		"under the same intent digest that publish is refused with artifact_fact_conflict",
 		"the artifact ES just refused",
+		"For owner_policy_refused, no rule of the owner policy permits the run, its network or one of its mounts: only the owner of this ES can permit it, with a new revision of the owner policy.",
+		"For owner_policy_rule_failed, a rule of the owner policy failed on this request: the owner must correct the rule, which es.log names.",
+		"For payload_invalid, the artifact's payload is not a static-script ES can run: publish it again with a payload that is.",
 		"Run scripts/70_diagnostics.sh --category policy to collect the bounded diagnostics bundle.",
 		"Governed Execution ES System Bring-Up.md",
 	} {
@@ -228,7 +232,9 @@ func TestAdmissionPolicyRefusalNamesTheOperatorsGrantAndItsDiagnostics(t *testin
 		[]string{
 			"otherwise publish the artifact again without network access under a new intent digest, and run that one: under the same intent digest that publish is refused with `artifact_fact_conflict`",
 			// O09-2 and check 10's O10-3: what es.log shows for a refusal.
-			"`es.log` shows only a `client_error` line for the prepare or submit, never the reason code.",
+			"`es.log` shows only a `client_error` line for the prepare or submit, never the reason code; " +
+				"for `owner_policy_rule_failed` it also has a line `es policy: refused a run`, with the rule that failed and why, " +
+				"and for `payload_invalid` a line `es admission: refused the payload`, with what is wrong with it.",
 		},
 		"publish and run the artifact without network access")
 }
@@ -422,28 +428,25 @@ func TestInputCategoryAcceptsItsAliasesAndLabel(t *testing.T) {
 //   - ES's lifecycle contract, every "reason code `<code>`" it names
 //     (.docs/execution_lifecycle/contracts.md), which includes
 //     workload_identity_not_granted, the code WI-3 implements;
-//   - es/admission, every string constant whose value ends in "_denied" or
-//     "_not_granted", the naming of every policy denial code there.
+//   - es/admission, every string constant whose value ends in
+//     "_not_granted", starts with "owner_policy_" or is "payload_invalid": the
+//     codes of the grants, the owner policy and the fixed payload check.
 //
-// Every code ES defines must be in the contract, and the client must file
-// every contract code under "admission policy refusal", except
-// admission_policy_input_unavailable: ES failing closed when it cannot read
-// a policy input is not a refusal of the run as requested, and the client
-// files it under "invalid input" on purpose.
+// Every code ES defines must be in the contract's table of refusals, and the
+// client must file every one, and the grant codes the contract names, under
+// "admission policy refusal".
 func TestEveryESAdmissionPolicyReasonCodeIsAnAdmissionPolicyRefusal(t *testing.T) {
-	const inputUnavailable = "admission_policy_input_unavailable"
-
 	contract, err := os.ReadFile(repoPath(".docs/execution_lifecycle/contracts.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	contractCodes := map[string]bool{}
+	codes := map[string]bool{}
 	for _, match := range regexp.MustCompile("reason code\\s+`([a-z_]+)`").FindAllStringSubmatch(string(contract), -1) {
-		contractCodes[match[1]] = true
+		codes[match[1]] = true
 	}
-	for _, known := range []string{"network_access_not_granted", "workload_identity_not_granted", "destructive_shell_command_denied", "configured_static_script_content_denied", inputUnavailable} {
-		if !contractCodes[known] {
-			t.Fatalf("the contract no longer names reason code %s the way this test reads it (\"reason code `%s`\"); collected %v", known, known, contractCodes)
+	for _, known := range []string{"network_access_not_granted", "workload_identity_not_granted"} {
+		if !codes[known] {
+			t.Fatalf("the contract no longer names reason code %s the way this test reads it (\"reason code `%s`\"); collected %v", known, known, codes)
 		}
 	}
 
@@ -451,7 +454,7 @@ func TestEveryESAdmissionPolicyReasonCodeIsAnAdmissionPolicyRefusal(t *testing.T
 	if err != nil || len(sources) == 0 {
 		t.Fatalf("es/admission sources: %v %v", sources, err)
 	}
-	codeConstant := regexp.MustCompile(`=\s*"([a-z_]+_(?:denied|not_granted))"`)
+	codeConstant := regexp.MustCompile(`=\s*"([a-z_]+_not_granted|owner_policy_[a-z_]+|payload_invalid)"`)
 	esCodes := map[string]bool{}
 	for _, source := range sources {
 		if strings.HasSuffix(source, "_test.go") {
@@ -465,29 +468,26 @@ func TestEveryESAdmissionPolicyReasonCodeIsAnAdmissionPolicyRefusal(t *testing.T
 			esCodes[match[1]] = true
 		}
 	}
-	if len(esCodes) < 3 {
-		t.Fatalf("collected only %v from es/admission; the collector no longer finds ES's policy codes", esCodes)
+	if len(esCodes) != 4 {
+		t.Fatalf("collected %v from es/admission, want ES's 4 policy codes: teach this test and the client the new one", esCodes)
 	}
 	for code := range esCodes {
-		if !contractCodes[code] {
-			t.Errorf("es/admission defines policy reason code %s, which ES's lifecycle contract does not name", code)
+		if !strings.Contains(string(contract), "| `403` | `"+code+"` |") {
+			t.Errorf("es/admission defines policy reason code %s, which no refusal table of ES's lifecycle contract names", code)
 		}
+		codes[code] = true
 	}
 
-	codes := make([]string, 0, len(contractCodes))
-	for code := range contractCodes {
-		codes = append(codes, code)
+	sorted := make([]string, 0, len(codes))
+	for code := range codes {
+		sorted = append(sorted, code)
 	}
-	sort.Strings(codes)
-	for _, code := range codes {
-		want := policyRefusalCategory
-		if code == inputUnavailable {
-			want = inputCategory
-		}
+	sort.Strings(sorted)
+	for _, code := range sorted {
 		for _, phase := range []string{"prepare", "submit"} {
 			got, err := runClientFailuresFunction(t, "client_category_for_http_failure", phase, "403", code, `{"code":"`+code+`"}`)
-			if err != nil || got != want {
-				t.Errorf("%s 403 %s: client files it under %q (%v), want %q", phase, code, got, err, want)
+			if err != nil || got != policyRefusalCategory {
+				t.Errorf("%s 403 %s: client files it under %q (%v), want %q", phase, code, got, err, policyRefusalCategory)
 			}
 		}
 	}

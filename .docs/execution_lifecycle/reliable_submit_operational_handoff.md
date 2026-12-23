@@ -47,7 +47,7 @@ behavior. Cooperating instances run one release on that same local domain
 and present the same admission token; the admission digest covers the
 release, so a process of another release cannot present it (§3). The epoch
 names the deployment identity of §3. Replacing trust, the provenance
-verifier, the built-in policy configuration or the ES release does not change
+verifier, the owner policy or the ES release does not change
 the epoch; it advances the admission generation of the admission row below. An epoch change is not implemented:
 the stored installation and epoch are immutable, and a procedure for one is
 the prerequisite `CP-EPOCH` of §8. Any such procedure requires withdrawing
@@ -732,8 +732,8 @@ admission digest is computed there, over the content the view holds.
 
 Admission content crosses the package boundary as plain data: the
 normalized trust lists and their sequence, the verifier's algorithm, key ID
-and public key, the document of the owner policy, and the release. It is copied
-on the way in and on every way out, so no caller
+and public key, the document of the owner policy, and the release.
+It is copied on the way in and on every way out, so no caller
 holds memory that a view enforces. `es/admission` reads the rules from the
 view's document for every evaluation, so what is evaluated is what the digest
 names. A document whose rules cannot be read makes the path unavailable.

@@ -177,7 +177,7 @@ client_next_step_for_category() {
       fi
       ;;
     "$(client_category_policy)")
-      printf '%s\n' "ES admission policy does not permit this run as requested, so retrying ${phase} unchanged is refused again. For network_access_not_granted, no workload grant in ES configuration (admission_policy.workload_grants) matches this run, or the one that matches grants no egress lane: a grant must name exactly the artifact's publisher, your ES caller, the signer key ID, the artifact type and the runtime profile, and grant an egress lane. Only the operator can add or change one, so ask them, or publish the artifact again without network access under a new intent digest and run that one: under the same intent digest that publish is refused with artifact_fact_conflict, because the registry keeps the first registration, which is the artifact ES just refused. For a content denial, change the script or command. ${diagnostics} ${reference}"
+      printf '%s\n' "ES admission policy does not permit this run as requested, so retrying ${phase} unchanged is refused again. For network_access_not_granted, no workload grant in ES configuration (admission_policy.workload_grants) matches this run, or the one that matches grants no egress lane: a grant must name exactly the artifact's publisher, your ES caller, the signer key ID, the artifact type and the runtime profile, and grant an egress lane. Only the operator can add or change one, so ask them, or publish the artifact again without network access under a new intent digest and run that one: under the same intent digest that publish is refused with artifact_fact_conflict, because the registry keeps the first registration, which is the artifact ES just refused. For owner_policy_refused, no rule of the owner policy permits the run, its network or one of its mounts: only the owner of this ES can permit it, with a new revision of the owner policy. For owner_policy_rule_failed, a rule of the owner policy failed on this request: the owner must correct the rule, which es.log names. For payload_invalid, the artifact's payload is not a static-script ES can run: publish it again with a payload that is. ${diagnostics} ${reference}"
       ;;
     *)
       printf '%s\n' "Inspect the response below and retry once the underlying issue is clear. ${diagnostics} ${reference}"
@@ -420,7 +420,7 @@ client_category_for_http_failure() {
     artifact_evidence_not_found|artifact_evidence_invalid|signer_not_allowed|signer_revoked|artifact_revoked|mount_artifact_invalid)
       client_category_trust
       ;;
-    network_access_not_granted|workload_identity_not_granted|destructive_shell_command_denied|configured_static_script_content_denied)
+    network_access_not_granted|workload_identity_not_granted|owner_policy_refused|owner_policy_rule_failed|payload_invalid)
       client_category_policy
       ;;
     workload_zone_vault_unavailable)

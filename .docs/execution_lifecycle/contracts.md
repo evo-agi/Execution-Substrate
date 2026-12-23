@@ -1056,7 +1056,8 @@ Rules for these policies:
 - Every delivery that can cause an effect evaluates the grants again with the
   configuration ES runs with at that time, and refuses when a grant was
   removed or narrowed. Read-only receipt recovery does not evaluate them.
-  This settles, for workload grants only, the question that
+  This settles, for workload grants and the owner policy (section 5D) only, the
+  question that
   `.docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md`
   section 11 leaves open for mutable admission policy.
 - While any rule grants the lane `unrestricted`, readiness reports
@@ -2825,6 +2826,9 @@ Successful response is `200` JSON with these fields:
 | Forbidden caller | all lifecycle/execution endpoints | `403` | plain text | bootstrap or disallowed identity |
 | Aggregate artifact evidence invalid during admission | `:prepare`, `:submit` | `403` | JSON | `artifact_evidence_invalid` |
 | Signed `network_access=true` without a workload grant that names an egress lane | `:prepare`, `:submit` | `403` | JSON | `network_access_not_granted` |
+| No rule of the owner policy permits the run, its network or one of its mounts | `:prepare`, `:submit` | `403` | JSON | `owner_policy_refused` |
+| A rule of the owner policy failed on the request | `:prepare`, `:submit` | `403` | JSON | `owner_policy_rule_failed` |
+| The payload is not a `static-script` ES can run | `:prepare`, `:submit` | `403` | JSON | `payload_invalid` |
 | Aggregate artifact evidence not registered for admission | `:prepare`, `:submit` | `404` | JSON | `artifact_evidence_not_found` |
 | Invalid `run_id` | `status`, `logs`, `result`, `cancel` | `400` | JSON | `invalid_run_id` |
 | Execution not found, or the caller is not the run's submitter | `status`, `logs`, `result`, `cancel` | `404` | JSON | `execution_not_found` |

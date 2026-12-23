@@ -1207,64 +1207,32 @@ func TestExecutionCompatibilityRoutesRemainAvailable(t *testing.T) {
 	}
 }
 
-func TestAdmissionPolicyPrepareAndSubmitErrorsUseRedactedEnvelope(t *testing.T) {
-	rawFixture := apiPolicyFixtureText()
+// The answer to an admission policy refusal holds the message and the code of
+// the refusal and nothing else: no rule, policy or matched text.
+func TestAdmissionPolicyPrepareAndSubmitErrorsUseTheBoundedEnvelope(t *testing.T) {
 	body := `{"schema_version":"v1","invocation":{"schema_version":"v1","artifact_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","derivation_spec_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","output_id":"runtime"},"mode":"async"}`
-	policyErr := &admission.Error{
-		Status:  http.StatusForbidden,
-		Code:    "destructive_shell_command_denied",
-		Message: "destructive shell command denied by admission policy",
+	for _, refusal := range []admission.Error{
+		{Status: http.StatusForbidden, Code: "owner_policy_refused", Message: "the owner policy does not permit this run: ask the owner of this ES for a rule that permits it"},
+		{Status: http.StatusForbidden, Code: "owner_policy_rule_failed", Message: "a rule of the owner policy failed on this request, so ES admitted nothing: ask the owner of this ES to correct the rule"},
+		{Status: http.StatusForbidden, Code: "payload_invalid", Message: "the payload is not a static-script ES can run"},
+	} {
+		server := NewServer(fakeLifecycleService{prepareErr: &refusal, submitErr: &refusal}, "bootstrap", []string{"operator/local"}, func() bool { return true })
+		for _, route := range []string{"/v1/executions:prepare", "/v1/executions:submit"} {
+			recorder := httptest.NewRecorder()
+			server.Handler().ServeHTTP(recorder, authorizedLifecycleRequestWithBody(http.MethodPost, route, body))
+			if recorder.Code != http.StatusForbidden {
+				t.Fatalf("%s %s: got %d, want 403", route, refusal.Code, recorder.Code)
+			}
+			assertJSONFieldsExactForAPI(t, recorder.Body.Bytes(), "success", "error", "code")
+			var envelope admission.ErrorResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+				t.Fatalf("%s %s: decode the envelope: %v", route, refusal.Code, err)
+			}
+			if envelope.Success || envelope.Error != refusal.Message || envelope.Code != refusal.Code {
+				t.Fatalf("%s %s: got success=%t code=%q message=%q", route, refusal.Code, envelope.Success, envelope.Code, envelope.Error)
+			}
+		}
 	}
-	server := NewServer(fakeLifecycleService{
-		prepareErr: policyErr,
-		submitErr:  policyErr,
-	}, "bootstrap", []string{"operator/local"}, func() bool { return true })
-
-	prepareRecorder := httptest.NewRecorder()
-	server.Handler().ServeHTTP(prepareRecorder, authorizedLifecycleRequestWithBody(http.MethodPost, "/v1/executions:prepare", body))
-	if prepareRecorder.Code != http.StatusForbidden {
-		t.Fatalf("expected prepare policy denial 403, got %d", prepareRecorder.Code)
-	}
-	assertJSONFieldsExactForAPI(t, prepareRecorder.Body.Bytes(), "success", "error", "code")
-	assertPolicyErrorEnvelopeForAPI(t, prepareRecorder.Body.String(), rawFixture)
-
-	submitRecorder := httptest.NewRecorder()
-	server.Handler().ServeHTTP(submitRecorder, authorizedLifecycleRequestWithBody(http.MethodPost, "/v1/executions:submit", body))
-	if submitRecorder.Code != http.StatusForbidden {
-		t.Fatalf("expected submit policy denial 403, got %d", submitRecorder.Code)
-	}
-	assertJSONFieldsExactForAPI(t, submitRecorder.Body.Bytes(), "success", "error", "code")
-	assertPolicyErrorEnvelopeForAPI(t, submitRecorder.Body.String(), rawFixture)
-}
-
-func TestConfiguredAdmissionPolicyPrepareAndSubmitErrorsUseRedactedEnvelope(t *testing.T) {
-	rawFixture := apiConfiguredPolicyFixtureText()
-	body := `{"schema_version":"v1","invocation":{"schema_version":"v1","artifact_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","derivation_spec_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","output_id":"runtime"},"mode":"async"}`
-	policyErr := &admission.Error{
-		Status:  http.StatusForbidden,
-		Code:    "configured_static_script_content_denied",
-		Message: "static script content denied by admission policy",
-	}
-	server := NewServer(fakeLifecycleService{
-		prepareErr: policyErr,
-		submitErr:  policyErr,
-	}, "bootstrap", []string{"operator/local"}, func() bool { return true })
-
-	prepareRecorder := httptest.NewRecorder()
-	server.Handler().ServeHTTP(prepareRecorder, authorizedLifecycleRequestWithBody(http.MethodPost, "/v1/executions:prepare", body))
-	if prepareRecorder.Code != http.StatusForbidden {
-		t.Fatalf("expected prepare configured policy denial 403, got %d", prepareRecorder.Code)
-	}
-	assertJSONFieldsExactForAPI(t, prepareRecorder.Body.Bytes(), "success", "error", "code")
-	assertConfiguredPolicyErrorEnvelopeForAPI(t, prepareRecorder.Body.String(), rawFixture)
-
-	submitRecorder := httptest.NewRecorder()
-	server.Handler().ServeHTTP(submitRecorder, authorizedLifecycleRequestWithBody(http.MethodPost, "/v1/executions:submit", body))
-	if submitRecorder.Code != http.StatusForbidden {
-		t.Fatalf("expected submit configured policy denial 403, got %d", submitRecorder.Code)
-	}
-	assertJSONFieldsExactForAPI(t, submitRecorder.Body.Bytes(), "success", "error", "code")
-	assertConfiguredPolicyErrorEnvelopeForAPI(t, submitRecorder.Body.String(), rawFixture)
 }
 
 func TestExecutionCallerAuthorizationMatchesExactOrSubpathOnly(t *testing.T) {
@@ -1594,70 +1562,6 @@ func assertTextOmitsAllForAPI(t *testing.T, text string, forbidden ...string) {
 			t.Fatalf("expected text to omit %q, got %s", item, text)
 		}
 	}
-}
-
-func assertPolicyErrorEnvelopeForAPI(t *testing.T, body string, rawFixture string) {
-	t.Helper()
-
-	var payload admission.ErrorResponse
-	if err := json.Unmarshal([]byte(body), &payload); err != nil {
-		t.Fatalf("decode policy error envelope: %v", err)
-	}
-	if payload.Success || payload.Error != "destructive shell command denied by admission policy" || payload.Code != "destructive_shell_command_denied" {
-		t.Fatalf("unexpected policy error envelope success=%t code=%q message=%q", payload.Success, payload.Code, payload.Error)
-	}
-	if strings.Contains(body, rawFixture) {
-		t.Fatal("expected policy error envelope to omit raw policy fixture content")
-	}
-	assertTextOmitsAllForAPI(t, body,
-		`"policy_id"`,
-		`"matched"`,
-		`"prompt"`,
-		`"workspace"`,
-		`"model_output"`,
-		`"logs"`,
-		`"result_bundle"`,
-		`"support_bundle"`,
-	)
-}
-
-func assertConfiguredPolicyErrorEnvelopeForAPI(t *testing.T, body string, rawFixture string) {
-	t.Helper()
-
-	var payload admission.ErrorResponse
-	if err := json.Unmarshal([]byte(body), &payload); err != nil {
-		t.Fatalf("decode configured policy error envelope: %v", err)
-	}
-	if payload.Success || payload.Error != "static script content denied by admission policy" || payload.Code != "configured_static_script_content_denied" {
-		t.Fatalf("unexpected configured policy error envelope success=%t code=%q message=%q", payload.Success, payload.Code, payload.Error)
-	}
-	if strings.Contains(body, rawFixture) {
-		t.Fatal("expected configured policy error envelope to omit configured literal content")
-	}
-	assertTextOmitsAllForAPI(t, body,
-		`"policy_id"`,
-		`"matched"`,
-		`"prompt"`,
-		`"workspace"`,
-		`"model_output"`,
-		`"logs"`,
-		`"result_bundle"`,
-		`"support_bundle"`,
-	)
-}
-
-func apiPolicyFixtureText() string {
-	return strings.Join([]string{
-		"#!/bin/sh",
-		strings.Join([]string{"r", "m"}, ""),
-		"-rf",
-		"/",
-		"# inert API redaction fixture; never executed",
-	}, "\n")
-}
-
-func apiConfiguredPolicyFixtureText() string {
-	return "ES_DEMO_LITERAL_MARKER"
 }
 
 func compactHeaderText(header http.Header) string {
