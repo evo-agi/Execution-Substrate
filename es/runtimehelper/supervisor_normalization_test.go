@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"execution-substrate/es/internal/ownershipnorm"
@@ -39,29 +40,35 @@ func TestPostWorkloadNormalizationPhaseEmitsMarkerAfterSuccessfulNormalization(t
 	if markerUID != os.Getuid() || markerGID != os.Getgid() {
 		t.Fatalf("expected marker owner %d:%d, got %d:%d", os.Getuid(), os.Getgid(), markerUID, markerGID)
 	}
-	if markerInfo.Mode().Perm() != markerFileMode {
-		t.Fatalf("expected marker mode %o, got %o", markerFileMode, markerInfo.Mode().Perm())
+	if markerInfo.Mode().Perm() != 0o640 {
+		t.Fatalf("expected marker mode 0640, got %o", markerInfo.Mode().Perm())
 	}
 	runDirInfo, err := os.Stat(filepath.Dir(cfg.workDir))
 	if err != nil {
 		t.Fatalf("stat run dir: %v", err)
 	}
-	if runDirInfo.Mode().Perm() != normalizedDirMode {
-		t.Fatalf("expected run dir mode %o, got %o", normalizedDirMode, runDirInfo.Mode().Perm())
+	if runDirInfo.Mode().Perm() != 0o750 {
+		t.Fatalf("expected run dir mode 0750, got %o", runDirInfo.Mode().Perm())
 	}
 	platformInfo, err := os.Stat(platformDir)
 	if err != nil {
 		t.Fatalf("stat platform dir: %v", err)
 	}
-	if platformInfo.Mode().Perm() != normalizedDirMode {
-		t.Fatalf("expected platform dir mode %o, got %o", normalizedDirMode, platformInfo.Mode().Perm())
+	if platformInfo.Mode().Perm() != 0o750 {
+		t.Fatalf("expected platform dir mode 0750, got %o", platformInfo.Mode().Perm())
 	}
 	trustInfo, err := os.Stat(filepath.Join(platformDir, "workload-ca-bundle.pem"))
 	if err != nil {
 		t.Fatalf("stat workload trust bundle: %v", err)
 	}
-	if trustInfo.Mode().Perm() != normalizedFileMode {
-		t.Fatalf("expected workload trust bundle mode %o, got %o", normalizedFileMode, trustInfo.Mode().Perm())
+	if trustInfo.Mode().Perm() != 0o640 {
+		t.Fatalf("expected workload trust bundle mode 0640, got %o", trustInfo.Mode().Perm())
+	}
+	for path, wantMode := range map[string]os.FileMode{
+		filepath.Join(cfg.workDir, "bin", "notes.txt"):   0o640,
+		filepath.Join(cfg.resultDir, "nested", "runner"): 0o750,
+	} {
+		requireMode(t, path, wantMode)
 	}
 	if err := ensureMarkerAuthorityBoundary(platformDir, markerPath, workloadUID, workloadGID); err != nil {
 		t.Fatalf("expected emitted marker boundary to remain workload-safe: %v", err)
@@ -187,24 +194,24 @@ func TestPrepareActiveWorkloadVisibilityMakesRunRootTraversableAndTrustFilesRead
 	if err != nil {
 		t.Fatalf("stat run dir: %v", err)
 	}
-	if runDirInfo.Mode().Perm() != activeRunTraversalDirMode {
-		t.Fatalf("expected run dir mode %o, got %o", activeRunTraversalDirMode, runDirInfo.Mode().Perm())
+	if runDirInfo.Mode().Perm() != 0o711 {
+		t.Fatalf("expected run dir mode 0711, got %o", runDirInfo.Mode().Perm())
 	}
 
 	platformInfo, err := os.Stat(platformDir)
 	if err != nil {
 		t.Fatalf("stat platform dir: %v", err)
 	}
-	if platformInfo.Mode().Perm() != activePlatformTraversalDirMode {
-		t.Fatalf("expected platform dir mode %o, got %o", activePlatformTraversalDirMode, platformInfo.Mode().Perm())
+	if platformInfo.Mode().Perm() != 0o711 {
+		t.Fatalf("expected platform dir mode 0711, got %o", platformInfo.Mode().Perm())
 	}
 
 	trustInfo, err := os.Stat(filepath.Join(platformDir, "workload-ca-bundle.pem"))
 	if err != nil {
 		t.Fatalf("stat workload trust bundle: %v", err)
 	}
-	if trustInfo.Mode().Perm() != activeTrustFileMode {
-		t.Fatalf("expected workload trust bundle mode %o, got %o", activeTrustFileMode, trustInfo.Mode().Perm())
+	if trustInfo.Mode().Perm() != 0o644 {
+		t.Fatalf("expected workload trust bundle mode 0644, got %o", trustInfo.Mode().Perm())
 	}
 
 	runtimeSupportInfo, err := os.Stat(filepath.Join(platformDir, "es-runtime-support"))
@@ -225,6 +232,102 @@ func TestPrepareActiveWorkloadVisibilityFailsWhenTrustPathEscapesPlatformDir(t *
 	if err == nil || !strings.Contains(err.Error(), "VAULT_CACERT must remain under") {
 		t.Fatalf("expected trust path escape to fail closed, got %v", err)
 	}
+}
+
+func TestPrepareActiveWorkloadVisibilityRejectsSymlinkAndNonRegularTrustFiles(t *testing.T) {
+	cfg, platformDir := newPostWorkloadNormalizationFixture(t, "run-trustbad00000000")
+	linkPath := filepath.Join(platformDir, "linked-ca.pem")
+	if err := os.Symlink(filepath.Join(platformDir, "workload-ca-bundle.pem"), linkPath); err != nil {
+		t.Fatalf("create trust symlink: %v", err)
+	}
+	t.Setenv("VAULT_CACERT", linkPath)
+	t.Setenv("SSL_CERT_FILE", "")
+	requireErrorContaining(t, prepareActiveWorkloadVisibility(cfg.workDir, platformDir), "symlinks are unsupported")
+
+	dirPath := filepath.Join(platformDir, "trust-dir")
+	if err := os.Mkdir(dirPath, 0o755); err != nil {
+		t.Fatalf("create trust directory: %v", err)
+	}
+	t.Setenv("VAULT_CACERT", dirPath)
+	requireErrorContaining(t, prepareActiveWorkloadVisibility(cfg.workDir, platformDir), "not a regular file")
+}
+
+func TestValidateStablePlatformDirChecksTypeOwnerAndWritability(t *testing.T) {
+	dir := t.TempDir()
+	uid, gid := os.Getuid(), os.Getgid()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateStablePlatformDir(dir, uid, gid); err != nil {
+		t.Fatalf("expected valid platform dir, got %v", err)
+	}
+	if err := validateStablePlatformDir(filepath.Join(dir, "missing"), uid, gid); err == nil {
+		t.Fatal("expected missing platform dir refusal")
+	}
+	filePath := filepath.Join(dir, "file")
+	if err := os.WriteFile(filePath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	requireErrorContaining(t, validateStablePlatformDir(filePath, uid, gid), "not a directory")
+	requireErrorContaining(t, validateStablePlatformDir(dir, uid+1, gid), "not owned")
+	requireErrorContaining(t, validateStablePlatformDir(dir, uid, gid+1), "not owned")
+	if err := os.Chmod(dir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	requireErrorContaining(t, validateStablePlatformDir(dir, uid, gid), "group- or world-writable")
+}
+
+func TestNormalizePostWorkloadTreeSkipsSymlinksAndRejectsUnsupportedEntries(t *testing.T) {
+	root := t.TempDir()
+	filePath := filepath.Join(root, "file")
+	if err := os.WriteFile(filePath, []byte("data"), 0o660); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filePath, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	uid, gid := os.Getuid(), os.Getgid()
+	if err := normalizePostWorkloadTree(root, uid, gid); err != nil {
+		t.Fatalf("normalize tree with symlink: %v", err)
+	}
+	requireMode(t, filePath, 0o640)
+	if err := syscall.Mkfifo(filepath.Join(root, "fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	requireErrorContaining(t, normalizePostWorkloadTree(root, uid, gid), "unsupported file mode")
+}
+
+func TestEnsureMarkerAuthorityBoundaryRejectsForgeablePlatformDirectory(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	platformDir := filepath.Join(t.TempDir(), "platform")
+	if err := os.Mkdir(platformDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(platformDir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	requireErrorContaining(t, ensureMarkerAuthorityBoundary(platformDir, "", workloadUID, workloadGID), "must not be group- or world-writable")
+}
+
+func TestEnsureMarkerAuthorityBoundaryRejectsNonRegularMarker(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	root := t.TempDir()
+	platformDir := filepath.Join(root, "platform")
+	if err := os.Mkdir(platformDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := ownershipnorm.MarkerPath(platformDir)
+	if err := os.Mkdir(markerPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	requireErrorContaining(t, ensureMarkerAuthorityBoundary(platformDir, markerPath, workloadUID, workloadGID), "not a regular file")
+	if err := os.Remove(markerPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(platformDir, "target"), markerPath); err != nil {
+		t.Fatal(err)
+	}
+	requireErrorContaining(t, ensureMarkerAuthorityBoundary(platformDir, markerPath, workloadUID, workloadGID), "not a regular file")
 }
 
 func newPostWorkloadNormalizationFixture(t *testing.T, runID string) (supervisorConfig, string) {
