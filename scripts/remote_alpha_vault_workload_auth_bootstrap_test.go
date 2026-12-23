@@ -626,6 +626,7 @@ func assertBootstrapFailureSummary(t *testing.T, summaryPath, phase, failureClas
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapHelpDocumentsSecretPosture(t *testing.T) {
+	t.Parallel()
 	output, err := runRemoteAlphaBootstrapHelperWithEnv(os.Environ(), "--help")
 	if err != nil {
 		t.Fatalf("bootstrap helper --help failed: %v\n%s", err, output)
@@ -658,6 +659,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapHelpDocumentsSecretPosture(t *test
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsSecretArgsAndEnvLikeArgs(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{
 		{"--root-token", "dummy"},
 		{"--vault-token=dummy"},
@@ -666,6 +668,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsSecretArgsAndEnvLikeArgs(t 
 		{"VAULT_TOKEN=dummy"},
 	} {
 		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			t.Parallel()
 			output, err := runRemoteAlphaBootstrapHelperWithEnv(os.Environ(), args...)
 			if err == nil {
 				t.Fatalf("expected bootstrap helper refusal for %v:\n%s", args, output)
@@ -686,6 +689,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsSecretArgsAndEnvLikeArgs(t 
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapPreflightFailsBeforePromptsAndVaultWrites(t *testing.T) {
+	t.Parallel()
 	if os.Geteuid() == 0 {
 		t.Skip("summary parent writability preflight requires non-root test user")
 	}
@@ -757,6 +761,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapPreflightFailsBeforePromptsAndVaul
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidRoleTokenLimitsBeforePromptsAndVaultWrites(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name         string
 		env          []string
@@ -773,6 +778,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidRoleTokenLimitsBefor
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			tmpDir := t.TempDir()
 			fakeBin := filepath.Join(tmpDir, "bin")
 			if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -817,6 +823,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidRoleTokenLimitsBefor
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapConfigLoadFailureWritesSafeSummaryBeforePrompts(t *testing.T) {
+	t.Parallel()
 	requireBootstrapNotDumpableCapability(t)
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
@@ -853,6 +860,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapConfigLoadFailureWritesSafeSummary
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapConfigUnreadablePreflightFailsBeforePrompts(t *testing.T) {
+	t.Parallel()
 	if os.Geteuid() == 0 {
 		t.Skip("unreadable config preflight requires a non-root test process")
 	}
@@ -924,6 +932,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapConfigUnreadablePreflightFailsBefo
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapSpireBundlePreflightFailsBeforePromptsAndVaultWrites(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -1015,6 +1024,7 @@ exit 17
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapPromptUnavailableWritesSafeSummaryWithoutSecretValues(t *testing.T) {
+	t.Parallel()
 	requireBootstrapNotDumpableCapability(t)
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
@@ -1055,6 +1065,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapPromptUnavailableWritesSafeSummary
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapVaultAPIFailuresWriteSafePhaseSummary(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name         string
 		failPath     string
@@ -1074,6 +1085,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapVaultAPIFailuresWriteSafePhaseSumm
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			tmpDir := t.TempDir()
 			fakeBin := filepath.Join(tmpDir, "bin")
 			if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -1120,6 +1132,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapVaultAPIFailuresWriteSafePhaseSumm
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapUnexpectedExceptionAfterPreflightWritesSafeSummary(t *testing.T) {
+	t.Parallel()
 	requireBootstrapNotDumpableCapability(t)
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
@@ -1165,6 +1178,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapUnexpectedExceptionAfterPreflightW
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapPreflightSucceedsWhenSummaryPathIsPreparedWritable(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -1225,6 +1239,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapPreflightSucceedsWhenSummaryPathIs
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapFakeVaultWritesExpectedObjectsAndSafeSummary(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -1462,6 +1477,7 @@ func assertBootstrapCoreDumpsOff(t *testing.T, spireLog string, summary map[stri
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapWritesAllValidationKeysForWorkloadTrustDomain(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -1546,6 +1562,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapWritesAllValidationKeysForWorkload
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapSelectsValidationKeysForWorkloadTrustDomain(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -1628,6 +1645,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapSelectsValidationKeysForWorkloadTr
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapIgnoresNonJWTSVIDRSAKeys(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -1697,6 +1715,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapIgnoresNonJWTSVIDRSAKeys(t *testin
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapSourceKeepsRedactionBeforeFinalSummaryMove(t *testing.T) {
+	// Reads a fixed repository script path; kept sequential.
 	source := mustRead(t, remoteAlphaVaultWorkloadAuthBootstrapInternalPath())
 	writeSummarySection := docSection(t, source, "def write_summary(secrets=()):", "\ndef prompt_secret(prompt):")
 
@@ -1720,6 +1739,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapSourceKeepsRedactionBeforeFinalSum
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapSourceKeepsPreflightAndBoundaries(t *testing.T) {
+	// Reads a fixed repository script path; kept sequential.
 	source := mustRead(t, remoteAlphaVaultWorkloadAuthBootstrapInternalPath())
 	mainSection := docSection(t, source, "def main():", "\n\nraise SystemExit(main())")
 	executeSection := docSection(t, source, "remote_alpha_vault_workload_auth_bootstrap_execute() {", "\nPY\n}")
@@ -1772,6 +1792,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapSourceKeepsPreflightAndBoundaries(
 //
 // and/or prctl(PR_SET_DUMPABLE, 0); `ulimit -c 0` in the bash wrapper also works.
 func TestRemoteAlphaVaultWorkloadAuthBootstrapDisablesCoreDumpsBeforeSecrets(t *testing.T) {
+	// Reads a fixed repository script path; kept sequential.
 	source := mustRead(t, remoteAlphaVaultWorkloadAuthBootstrapInternalPath())
 	disablers := []string{
 		"RLIMIT_CORE",
@@ -1909,8 +1930,10 @@ func requireBootstrapPythonHookRan(t *testing.T, marker string) {
 // stops the helper. The refusals do not need prctl on this host and run on
 // every host. (Codex review of PR #35: no operating system branch.)
 func TestRemoteAlphaVaultWorkloadAuthBootstrapRefusesWhenTheProcessStaysDumpable(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"no_c_library", "no_prctl", "set_fails", "still_dumpable", "unchanged"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			tmpDir := t.TempDir()
 			fakeBin := filepath.Join(tmpDir, "bin")
 			if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -1985,6 +2008,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapRefusesWhenTheProcessStaysDumpable
 // operating system branch behaves the same as no branch, so only the source
 // can show it.
 func TestRemoteAlphaVaultWorkloadAuthBootstrapDoesNotBranchOnTheOperatingSystem(t *testing.T) {
+	// Reads fixed repository script paths; kept sequential.
 	for _, path := range []string{remoteAlphaVaultWorkloadAuthBootstrapScriptPath(), remoteAlphaVaultWorkloadAuthBootstrapInternalPath()} {
 		assertContainsNone(t, filepath.Base(filepath.Dir(path))+"/"+filepath.Base(path)+" operating system checks", mustRead(t, path),
 			"sys.platform",
@@ -2001,6 +2025,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapDoesNotBranchOnTheOperatingSystem(
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapSummaryRedactionScanRejectsSecretLikeContent(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	summaryPath := filepath.Join(tmpDir, "bad-summary.json")
 	if err := os.WriteFile(summaryPath, []byte(`{"schema_version":"execution-substrate.remote-alpha.vault-workload-auth-bootstrap-summary.v1","leaked":"hvs.secretmaterial123456789012345"}`), 0o600); err != nil {
@@ -2109,6 +2134,7 @@ func indexOfLine(lines []string, want string) int {
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapUnsealKeyAuthorityRevokesGeneratedTokens(t *testing.T) {
+	t.Parallel()
 	g := newFakeGenerateRoot()
 	run := runUnsealKeyBootstrap(t, g, "", 0, g.unsealKey+"\n")
 	if run.err != nil {
@@ -2230,6 +2256,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapUnsealKeyAuthorityRevokesGenerated
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapUnsealKeyAuthorityFailures(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name         string
 		setup        func(g *fakeGenerateRoot)
@@ -2330,6 +2357,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapUnsealKeyAuthorityFailures(t *test
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			g := newFakeGenerateRoot()
 			if tc.setup != nil {
 				tc.setup(g)
@@ -2387,6 +2415,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapUnsealKeyAuthorityFailures(t *test
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidChoicesBeforePromptsAndVaultWrites(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name         string
 		env          string
@@ -2400,6 +2429,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidChoicesBeforePrompts
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			g := newFakeGenerateRoot()
 			run := runUnsealKeyBootstrap(t, g, "", 0, g.unsealKey+"\n", strings.Fields(tc.env)...)
 			if run.err == nil {
@@ -2533,8 +2563,10 @@ func (f temporaryAccessFixture) assertUnchanged(t *testing.T) {
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess(t *testing.T) {
+	t.Parallel()
 	const original = "ui = false\nlistener \"tcp\" {\n  address = \"172.17.0.1:8200\"\n}\n"
 	t.Run("enables_generates_revokes_the_root_token_then_restores", func(t *testing.T) {
+		t.Parallel()
 		g := newFakeGenerateRoot()
 		f, env := newTemporaryAccessFixture(t, original, "ok")
 		g.refuseUnauthenticated, g.loadedConfigPath = true, f.loadedPath
@@ -2620,6 +2652,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess(t *tes
 	}
 	for _, tc := range failures {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			g := newFakeGenerateRoot()
 			f, env := newTemporaryAccessFixture(t, tc.content, tc.reloadMode)
 			g.refuseUnauthenticated, g.loadedConfigPath = true, f.loadedPath
@@ -2681,6 +2714,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess(t *tes
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapStandingRootTokens(t *testing.T) {
+	t.Parallel()
 	others := func() map[string]fakeVaultTokenInfo {
 		return map[string]fakeVaultTokenInfo{
 			"fakeStandingRootAccessor0001": {policies: []string{"root"}},
@@ -2710,6 +2744,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapStandingRootTokens(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			g := newFakeGenerateRoot()
 			g.otherTokens = others()
 			g.listVanished = true
@@ -2748,6 +2783,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapStandingRootTokens(t *testing.T) {
 // P0q-R1 refinement (standing rule slice and the system-overview subsection) to
 // the behaviour the tests above check.
 func TestRemoteAlphaVaultWorkloadAuthBootstrapP0qR1Docs(t *testing.T) {
+	// Reads fixed repository document paths; kept sequential.
 	slice := compactDocSection(t, mustRead(t, standingHostRuntimePath), "## Current Remote Alpha Host Network Boundary Slice", "")
 	assertContainsAll(t, "P0q-R1 slice standing rules", slice,
 		"the same tranche refines the P0q workload-auth bootstrap helper (INF-04, INF-05, and the root-token half of INF-06)",

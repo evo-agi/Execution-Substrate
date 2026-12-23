@@ -89,8 +89,9 @@ var testPorts = struct {
 }{handedOut: map[int]bool{}}
 
 // Reserve returns a port from the part r that this process has not handed
-// out before and that nothing listens on, and fails t when it cannot. The
-// code that calls it must lie in the directory of r's package.
+// out at that moment and that nothing listens on, and fails t when it cannot.
+// A port released with Release can be handed out again. The code that calls
+// it must lie in the directory of r's package.
 func Reserve(t testing.TB, r Range) int {
 	t.Helper()
 
@@ -148,6 +149,9 @@ func releaseFor(dir string, r Range, port int) error {
 	}
 	testPorts.Lock()
 	defer testPorts.Unlock()
+	if !testPorts.handedOut[port] {
+		return fmt.Errorf("port %d is not handed out", port)
+	}
 	delete(testPorts.handedOut, port)
 	return nil
 }
@@ -254,8 +258,9 @@ func checkTestPortRangeOutside(ephemeral portRange, low, high int) error {
 }
 
 // reserveTestPortIn returns the first port in [low, high), starting at
-// low+offset and wrapping around, that this process has not handed out yet
-// and that is free for TCP and UDP on all addresses.
+// low+offset and wrapping around, that this process has not handed out at
+// that moment and that is free for TCP and UDP on all addresses. A released
+// port can be handed out again.
 func reserveTestPortIn(low, high, offset int) (int, error) {
 	testPorts.Lock()
 	defer testPorts.Unlock()

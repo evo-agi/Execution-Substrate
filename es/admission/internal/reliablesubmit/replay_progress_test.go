@@ -147,7 +147,7 @@ func (f *progressTestFixture) apply(rev int64, m byte, command FixtureProgressCo
 
 func (f *progressTestFixture) record() durableClaimRecord {
 	f.t.Helper()
-	r, err := f.custody.custody.store.loadClaim(context.Background(), loadClaimQuery{claim: f.base.claim})
+	r, err := f.custody.custody.sqliteStore().loadClaim(context.Background(), loadClaimQuery{claim: f.base.claim})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -362,7 +362,7 @@ func TestPrivateReplayProgressTransitions(t *testing.T) {
 	t.Run("StrictStorageClassesAndProtectedOriginal", func(t *testing.T) {
 		f := progressFixture(t)
 		f.assignAndIntent(FixtureAmbiguousBeforeAssignment)
-		store := f.custody.custody.store
+		store := f.custody.custody.sqliteStore()
 		before := f.record()
 		sealedBytes := f.object(before)
 		for _, tc := range []struct{ label, field, value string }{
@@ -421,7 +421,7 @@ func TestPrivateReplayProgressTransitions(t *testing.T) {
 	t.Run("RetainedRetiredOriginalThenRevocation", func(t *testing.T) {
 		f := progressFixture(t)
 		f.establish(FixturePendingBeforeAssignment)
-		store := f.custody.custody.store
+		store := f.custody.custody.sqliteStore()
 		for _, id := range []string{f.keys.bindingID, f.keys.envelopeID} {
 			if err := store.transitionReplayKeyState(context.Background(), id, replayKeyStateRetired); err != nil {
 				t.Fatal(err)
@@ -461,7 +461,7 @@ func TestPrivateReplayProgressConcurrencyAndCommitOutcome(t *testing.T) {
 	}
 	t.Run("UnknownMarkerCommitDoesNotRetryWithinInvocation", func(t *testing.T) {
 		f := makeReady(t)
-		s := f.custody.custody.store
+		s := f.custody.custody.sqliteStore()
 		writes := 0
 		s.claimCommit = func(ctx context.Context, conn *sql.Conn) error {
 			writes++
@@ -488,11 +488,11 @@ func TestPrivateReplayProgressConcurrencyAndCommitOutcome(t *testing.T) {
 	})
 	t.Run("IndistinguishableRestartHistoriesHaveSameFixtureEligibility", func(t *testing.T) {
 		a := makeReady(t)
-		path := a.custody.custody.store.path
+		path := a.custody.custody.sqliteStore().path
 		before := a.record()
 		errInjected := errors.New("commit dispatch response missing before driver commit")
 		writes := 0
-		store := a.custody.custody.store
+		store := a.custody.custody.sqliteStore()
 		recoveryReads := 0
 		store.claimCommit = func(context.Context, *sql.Conn) error {
 			writes++
@@ -538,7 +538,7 @@ func TestPrivateReplayProgressConcurrencyAndCommitOutcome(t *testing.T) {
 		})
 		t.Run("ExplicitLaterFixtureCommandDoesNotConfirmPriorUnknown", func(t *testing.T) {
 			for _, f := range []*progressTestFixture{a, b} {
-				store := f.custody.custody.store
+				store := f.custody.custody.sqliteStore()
 				later := 0
 				store.claimCommit = func(ctx context.Context, conn *sql.Conn) error {
 					later++
@@ -598,7 +598,7 @@ func TestPrivateReplayProgressConcurrencyAndCommitOutcome(t *testing.T) {
 	})
 	t.Run("FullExactRecordConfirmsOnlyOwnWrite", func(t *testing.T) {
 		f := makeReady(t)
-		s := f.custody.custody.store
+		s := f.custody.custody.sqliteStore()
 		attempts := 0
 		s.claimCommit = func(ctx context.Context, conn *sql.Conn) error {
 			attempts++
@@ -636,7 +636,7 @@ func TestPrivateReplayProgressConcurrencyAndCommitOutcome(t *testing.T) {
 	t.Run("AdvancedWinnerCannotConfirmEarlierWrite", func(t *testing.T) {
 		f := makeReady(t)
 		second := newProgressTestFixture(t, f.root, f.base, f.keys)
-		s := f.custody.custody.store
+		s := f.custody.custody.sqliteStore()
 		s.claimCommit = func(ctx context.Context, conn *sql.Conn) error {
 			if err := commit(ctx, conn); err != nil {
 				t.Fatal(err)
@@ -659,7 +659,7 @@ func TestPrivateReplayProgressConcurrencyAndCommitOutcome(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := makeReady(t)
 			second := newProgressTestFixture(t, f.root, f.base, f.keys)
-			s := f.custody.custody.store
+			s := f.custody.custody.sqliteStore()
 			cas, commits := 0, 0
 			s.progressBeforeCASTest = func() {
 				cas++
@@ -687,7 +687,7 @@ func TestPrivateReplayProgressConcurrencyAndCommitOutcome(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s := f.custody.custody.store
+		s := f.custody.custody.sqliteStore()
 		s.claimCommit = func(ctx context.Context, conn *sql.Conn) error {
 			err := commit(ctx, conn)
 			cancel()
@@ -709,7 +709,7 @@ func TestPrivateReplayProgressConcurrencyAndCommitOutcome(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		l, frozen, pub := f.prepare(ctx, FixturePendingBeforeAssignment)
-		s := f.custody.custody.store
+		s := f.custody.custody.sqliteStore()
 		s.claimCommit = func(ctx context.Context, conn *sql.Conn) error {
 			if err := commit(ctx, conn); err != nil {
 				t.Fatal(err)
@@ -772,7 +772,7 @@ func TestPrivateReplayProgressConcurrencyAndCommitOutcome(t *testing.T) {
 					}
 				}
 			}
-			s := f.custody.custody.store
+			s := f.custody.custody.sqliteStore()
 			attempts := 0
 			s.claimCommit = func(ctx context.Context, c *sql.Conn) error {
 				attempts++
@@ -811,7 +811,7 @@ func TestPrivateReplayProgressConcurrencyAndCommitOutcome(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			store := f.custody.custody.store
+			store := f.custody.custody.sqliteStore()
 			writes := 0
 			if condition == "PrecommitCanceled" {
 				store.progressBeforeCASTest = cancel
@@ -1150,7 +1150,7 @@ func TestPrivateReplayProgressConfirmationEligibility(t *testing.T) {
 					lookup, frozen, published = f.prepare(ctx, FixturePendingBeforeAssignment)
 					var err error
 					commits := 0
-					store := f.custody.custody.store
+					store := f.custody.custody.sqliteStore()
 					if route == "recoverable-unknown" {
 						store.claimCommit = func(callCtx context.Context, conn *sql.Conn) error {
 							if err := commit(callCtx, conn); err != nil {
@@ -1177,7 +1177,7 @@ func TestPrivateReplayProgressConfirmationEligibility(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer other.Close()
-				store := other.custody.store
+				store := other.sqliteStore()
 				calls := 0
 				var projection FixtureProgress
 				var readErr error
@@ -1207,7 +1207,7 @@ func TestPrivateReplayProgressConfirmationEligibility(t *testing.T) {
 							}
 						}
 						var actual int
-						if err := f.custody.custody.store.db.QueryRowContext(ctx,
+						if err := f.custody.custody.sqliteStore().db.QueryRowContext(ctx,
 							"SELECT state FROM reliable_submit_key_registry WHERE key_id=?", observedKey).Scan(&actual); err != nil || actual != want {
 							t.Fatalf("pre-entry registry snapshot: want %d got %d err %v", want, actual, err)
 						}
@@ -1480,7 +1480,7 @@ func TestPrivateReplayProgressTerminalEvidenceBinding(t *testing.T) {
 				command = FixtureAccept{Evidence: proof, Receipt: receipt}
 			}
 			writes := 0
-			store := f.custody.custody.store
+			store := f.custody.custody.sqliteStore()
 			store.claimCommit = func(ctx context.Context, conn *sql.Conn) error {
 				writes++
 				return commit(ctx, conn)
