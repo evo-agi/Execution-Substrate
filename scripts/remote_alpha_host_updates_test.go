@@ -232,6 +232,24 @@ func newUpdatesHost(t *testing.T) *updatesHost {
 	return h
 }
 
+// ownClone makes the host run the tool from a copy that the test's own user
+// owns, and returns the copy's folder scripts.
+func (h *updatesHost) ownClone() string {
+	h.t.Helper()
+	clone := h.t.TempDir()
+	for source, target := range map[string]string{linuxSetupScript: "70_linux_setup.sh", "scripts/internal/nomad_acl.py": "internal/nomad_acl.py", hostUpdatesTool: "internal/remote_alpha_host_updates.py"} {
+		path := filepath.Join(clone, target)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			h.t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(mustRead(h.t, repoPath(source))), 0o644); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	h.tool = filepath.Join(clone, "internal/remote_alpha_host_updates.py")
+	return clone
+}
+
 func (h *updatesHost) path(name string) string { return filepath.Join(h.root, name) }
 
 func (h *updatesHost) write(name, data string, mode os.FileMode) {
@@ -475,6 +493,7 @@ func TestHostUpdatesKeepsOwnersAsRoot(t *testing.T) {
 		t.Skip("needs root to give files to another account")
 	}
 	h := newUpdatesHost(t)
+	h.ownClone() // the checkout may be another account's, and root runs only root's code
 	for _, name := range []string{"/etc/nomad.d/nomad.env", "/etc/nomad.d/tls", "/etc/nomad.d/tls-link", "/opt/nomad/data/client/client-id"} {
 		if err := os.Lchown(h.path(name), 65534, 65533); err != nil {
 			t.Fatal(err)
@@ -1168,17 +1187,7 @@ func TestHostUpdatesRefusesFilesThatOthersCanChange(t *testing.T) {
 			t.Run(fmt.Sprintf("%s %o", name, mode), func(t *testing.T) {
 				t.Parallel()
 				h := newUpdatesHost(t)
-				clone := t.TempDir()
-				for source, target := range map[string]string{linuxSetupScript: "70_linux_setup.sh", "scripts/internal/nomad_acl.py": "internal/nomad_acl.py", hostUpdatesTool: "internal/remote_alpha_host_updates.py"} {
-					path := filepath.Join(clone, target)
-					if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-						t.Fatal(err)
-					}
-					if err := os.WriteFile(path, []byte(mustRead(t, repoPath(source))), 0o644); err != nil {
-						t.Fatal(err)
-					}
-				}
-				h.tool = filepath.Join(clone, "internal/remote_alpha_host_updates.py")
+				clone := h.ownClone()
 				if output, code, _ := h.run("install-window"); code != 0 {
 					t.Fatal(output)
 				}
