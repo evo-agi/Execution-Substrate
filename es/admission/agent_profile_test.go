@@ -121,20 +121,24 @@ func TestAgentProfileIsRefusedWhereItDoesNotApply(t *testing.T) {
 		name     string
 		profile  esconfig.AgentRuntimeProfileConfig
 		artifact preparedArtifact
+		timeout  int
 		want     *Error
 	}{
-		{"not enabled", disabled, preparedArtifact{manifest: Manifest{ArtifactType: "static-script"}},
+		{"not enabled", disabled, preparedArtifact{manifest: Manifest{ArtifactType: "static-script"}}, 0,
 			&Error{Status: http.StatusBadRequest, Code: "unsupported_runtime_profile", Message: "runtime profile agent/v1 is not enabled"}},
-		{"another artifact type", enabled, preparedArtifact{manifest: Manifest{ArtifactType: "workspace-archive"}},
+		{"another artifact type", enabled, preparedArtifact{manifest: Manifest{ArtifactType: "workspace-archive"}}, 0,
 			&Error{Status: http.StatusBadRequest, Code: "unsupported_runtime_profile", Message: "runtime profile agent/v1 requires static-script artifacts"}},
-		{"a signed request for the network", enabled, preparedArtifact{manifest: Manifest{ArtifactType: "static-script"}, networkAccess: true},
+		{"a signed request for the network", enabled, preparedArtifact{manifest: Manifest{ArtifactType: "static-script"}, networkAccess: true}, 0,
+			&Error{Status: http.StatusForbidden, Code: "network_access_not_granted", Message: "network access not granted by admission policy"}},
+		{"a signed request for the network, and too much time", enabled, preparedArtifact{manifest: Manifest{ArtifactType: "static-script"}, networkAccess: true}, 901,
 			&Error{Status: http.StatusForbidden, Code: "network_access_not_granted", Message: "network access not granted by admission policy"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := esconfig.ExecutionConfig{BaseImage: "alpine:3.20"}
 			cfg.RuntimeProfiles.Agent = test.profile
 			_, err := resolveExecutionRuntimeProfile(cfg, PrepareRequest{
-				Invocation: ArtifactInvocation{Annotations: agentProfileAnnotation()},
+				TimeoutSeconds: test.timeout,
+				Invocation:     ArtifactInvocation{Annotations: agentProfileAnnotation()},
 			}, test.artifact)
 			if !reflect.DeepEqual(err, test.want) {
 				t.Fatalf("refusal = %+v, want %+v", err, test.want)
@@ -517,6 +521,25 @@ func TestRunWithoutAnIdentityIsNeverProjectedOntoANetwork(t *testing.T) {
 		if want := map[bool]string{true: "none", false: "bridge"}[withoutIdentity]; run.networkMode != want {
 			t.Errorf("without an identity = %t: network mode %q, want %q", withoutIdentity, run.networkMode, want)
 		}
+	}
+}
+
+// The plan of a run without an identity holds nothing that admission read of
+// the workload-zone Vault, so no later step can pass some of it on.
+func TestPlanOfARunWithoutAnIdentityHoldsNothingOfTheVault(t *testing.T) {
+	run := newAgentRun(t, false)
+	resolved, err := run.service.resolveExecutionForSubmit(testCallerContext(), run.request)
+	if err != nil {
+		t.Fatalf("resolve: %+v", err)
+	}
+	if want := (resolvedAuthorityPlan{runtimeProfileName: "agent/v1", withoutIdentity: true}); !reflect.DeepEqual(resolved.plan.authority, want) {
+		t.Error("the authority plan holds more than the profile's name and that the run has no identity")
+	}
+	if resolved.plan.runtimeIdentityTmpfsSize != 0 {
+		t.Errorf("the plan has a runtime identity folder of %d bytes", resolved.plan.runtimeIdentityTmpfsSize)
+	}
+	if material := resolved.material.trust; len(material.vaultCACertBytes) > 0 || len(material.workloadTLSBundleBytes) > 0 {
+		t.Error("the plan's material holds the workload-zone Vault's certificates")
 	}
 }
 

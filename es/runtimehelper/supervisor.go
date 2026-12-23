@@ -32,6 +32,9 @@ const (
 	activePlatformTraversalDirMode = 0o711
 	activeTrustFileMode            = 0o644
 	privateDirMode                 = 0o700
+	// ES takes no longer time limit from a request (es/config,
+	// MaximumRunLimit).
+	maximumTimeoutSeconds          = 1<<31 - 1
 	normalizedDirMode              = 0o750
 	normalizedFileMode             = 0o640
 	normalizedExecFileMode         = 0o750
@@ -194,6 +197,9 @@ func parseSupervisorArgs(args []string) (supervisorConfig, error) {
 	}
 	if strings.TrimSpace(cfg.entrypoint) == "" {
 		return supervisorConfig{}, fmt.Errorf("--entrypoint is required")
+	}
+	if cfg.timeoutSeconds < 0 || cfg.timeoutSeconds > maximumTimeoutSeconds {
+		return supervisorConfig{}, fmt.Errorf("--timeout-seconds must be from 0 to %d", maximumTimeoutSeconds)
 	}
 	cfg.workloadArgv = fs.Args()
 	return cfg, nil

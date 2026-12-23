@@ -223,6 +223,12 @@ type AgentRuntimeProfileConfig struct {
 }
 
 const (
+	// MaximumRunLimit is the largest number ES takes for a run's time in
+	// seconds, its CPU in MHz or its memory in MiB, in a request on any
+	// runtime profile and as an owner's maximum. The private keyed submit
+	// path holds its requests to the same number.
+	MaximumRunLimit = 1<<31 - 1
+
 	// MinimumAgentCPU is the least CPU an agent run may have, in Nomad's
 	// MHz. Docker refuses a container whose hard CPU limit is less than 1
 	// percent of one CPU, which 100 MHz is above on every CPU up to 10 GHz.
@@ -798,11 +804,11 @@ func (c AgentRuntimeProfileConfig) Validate(field string) error {
 	if c.MaxTimeoutSeconds < 1 || c.MaxTimeoutSeconds > maximumAgentMaxTimeoutSeconds {
 		return fmt.Errorf("%s.max_timeout_seconds must be from 1 to %d", field, maximumAgentMaxTimeoutSeconds)
 	}
-	if c.MaxCPU < MinimumAgentCPU {
-		return fmt.Errorf("%s.max_cpu must be at least %d", field, MinimumAgentCPU)
+	if c.MaxCPU < MinimumAgentCPU || c.MaxCPU > MaximumRunLimit {
+		return fmt.Errorf("%s.max_cpu must be from %d to %d", field, MinimumAgentCPU, MaximumRunLimit)
 	}
-	if c.MaxMemoryMB < minimumAgentMaxMemoryMB {
-		return fmt.Errorf("%s.max_memory_mb must be at least %d", field, minimumAgentMaxMemoryMB)
+	if c.MaxMemoryMB < minimumAgentMaxMemoryMB || c.MaxMemoryMB > MaximumRunLimit {
+		return fmt.Errorf("%s.max_memory_mb must be from %d to %d", field, minimumAgentMaxMemoryMB, MaximumRunLimit)
 	}
 	if c.MaxProcesses < minimumAgentMaxProcesses || c.MaxProcesses > maximumAgentMaxProcesses {
 		return fmt.Errorf("%s.max_processes must be from %d to %d", field, minimumAgentMaxProcesses, maximumAgentMaxProcesses)

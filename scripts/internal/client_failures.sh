@@ -138,7 +138,8 @@ client_next_step_for_category() {
   local category=$1
   local phase=${2:-}
   # An optional cause narrows a category whose advice depends on its code:
-  # the HTTP service code logs_unavailable, or curl_certificate_verify.
+  # the HTTP service code logs_unavailable, logs_too_large or
+  # result_too_large, or curl_certificate_verify.
   local cause=${3:-}
   local reference
   local diagnostics
@@ -167,7 +168,11 @@ client_next_step_for_category() {
       printf '%s\n' "Re-run scripts/01_bringup.sh check, then verify Docker, required runtime-profile images, Nomad leader/client readiness, and ES submit config before retrying ${phase}. ${diagnostics} ${reference}"
       ;;
     "$(client_category_execution)")
-      printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"
+      if [[ "${cause}" == "logs_too_large" || "${cause}" == "result_too_large" ]]; then
+        printf '%s\n' "The run's output is over a limit of ES, so asking again gives the same answer: run it again with less output, as the message says. The files of a result that is too large are still in the host staging folder execution.staging_root_dir/<run_id>. ${diagnostics} ${reference}"
+      else
+        printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"
+      fi
       ;;
     "$(client_category_input)")
       if [[ "${cause}" == "curl_certificate_verify" ]]; then
@@ -177,7 +182,7 @@ client_next_step_for_category() {
       fi
       ;;
     "$(client_category_policy)")
-      printf '%s\n' "ES admission policy does not permit this run as requested, so retrying ${phase} unchanged is refused again. For network_access_not_granted, no workload grant in ES configuration (admission_policy.workload_grants) matches this run, or the one that matches grants no egress lane: a grant must name exactly the artifact's publisher, your ES caller, the signer key ID, the artifact type and the runtime profile, and grant an egress lane. Only the operator can add or change one, so ask them, or publish the artifact again without network access under a new intent digest and run that one: under the same intent digest that publish is refused with artifact_fact_conflict, because the registry keeps the first registration, which is the artifact ES just refused. For a content denial, change the script or command. ${diagnostics} ${reference}"
+      printf '%s\n' "ES admission policy does not permit this run as requested, so retrying ${phase} unchanged is refused again. For network_access_not_granted, no workload grant in ES configuration (admission_policy.workload_grants) matches this run, or the one that matches grants no egress lane: a grant must name exactly the artifact's publisher, your ES caller, the signer key ID, the artifact type and the runtime profile, and grant an egress lane. Only the operator can add or change one, so ask them, or publish the artifact again without network access under a new intent digest and run that one: under the same intent digest that publish is refused with artifact_fact_conflict, because the registry keeps the first registration, which is the artifact ES just refused. No grant gives a run on agent/v1 the network yet, so for such a run only publishing again helps. For a content denial, change the script or command. ${diagnostics} ${reference}"
       ;;
     *)
       printf '%s\n' "Inspect the response below and retry once the underlying issue is clear. ${diagnostics} ${reference}"
@@ -414,7 +419,7 @@ client_category_for_http_failure() {
   fi
 
   case "${code}" in
-    invalid_request|invalid_run_id|unsupported_execution_mode|unsupported_artifact_type|unsupported_capabilities|mount_conflict|execution_not_found|artifact_fact_conflict)
+    invalid_request|invalid_run_id|unsupported_execution_mode|unsupported_artifact_type|unsupported_capabilities|mount_conflict|execution_not_found|artifact_fact_conflict|resource_limit_exceeded)
       client_category_input
       ;;
     artifact_evidence_not_found|artifact_evidence_invalid|signer_not_allowed|signer_revoked|artifact_revoked|mount_artifact_invalid)
@@ -422,6 +427,9 @@ client_category_for_http_failure() {
       ;;
     network_access_not_granted|workload_identity_not_granted|destructive_shell_command_denied|configured_static_script_content_denied)
       client_category_policy
+      ;;
+    logs_too_large|result_too_large)
+      client_category_execution
       ;;
     workload_zone_vault_unavailable)
       client_category_runtime_config
