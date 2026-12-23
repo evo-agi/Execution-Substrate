@@ -636,6 +636,15 @@ func (r heldRecord) AppendDecision(ctx context.Context, decision controlstate.De
 // canary in one place that ES's answer quotes or could quote.
 func TestTheRecordHoldsNoTextTheCallerChose(t *testing.T) {
 	const canary = "CANARY_41c9"
+	// The messages that quote the request: what the record holds, and the quote
+	// that only the answer has after it.
+	quoting := map[string][2]string{
+		"environment key":   {"environment key is not allowed by the runtime interface", ": " + canary},
+		"malformed env key": {"environment key must be ASCII letters, digits and underscores, not starting with a digit", `: "` + canary + `-"`},
+		"reserved env key":  {"environment key is reserved for runtime identity or control-plane use", ": EXEC_" + canary},
+		"runtime profile":   {"unsupported runtime profile", ` "` + canary + `"`},
+		"mount target":      {"mount target_path is not declared by the runtime interface", ": /execution/mounts/" + canary},
+	}
 	for name, change := range map[string]func(*PrepareRequest){
 		"schema version":    func(r *PrepareRequest) { r.SchemaVersion = canary },
 		"mode":              func(r *PrepareRequest) { r.Mode = canary },
@@ -676,6 +685,12 @@ func TestTheRecordHoldsNoTextTheCallerChose(t *testing.T) {
 				}
 				if strings.Contains(logs.String(), canary) {
 					t.Errorf("the log holds the caller's text: %q", logs.String())
+				}
+				if want, quotes := quoting[name]; quotes {
+					answer := recordedEntries(t, f.record)[0].Answer
+					if refusal == nil || refusal.Message != want[0]+want[1] || answer == nil || answer.Message != want[0] {
+						t.Errorf("ES answered %+v and recorded %+v, want the message %q, with %q after it in the answer alone", refusal, answer, want[0], want[1])
+					}
 				}
 			})
 		}
