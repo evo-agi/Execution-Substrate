@@ -334,6 +334,7 @@ if cmd == "show":
               "FragmentPath": cfg[unit]["unit_file"] if cfg[unit].get("unit_file") and loaded(unit) else "",
               "DropInPaths": " ".join(dropins(unit)),
               "NeedDaemonReload": "yes" if cfg[unit].get("unit_file") and loaded(unit) and definition(unit) != state_file(unit, "loaded-definition", None) else "no"}
+    values.update(cfg[unit].get("props", {}))
     for p in props:
         print(p + "=" + values.get(p, ""))
     sys.exit(0)

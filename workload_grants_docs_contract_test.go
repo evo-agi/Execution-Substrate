@@ -215,7 +215,7 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 		"The C6 workload-grant follow-up is part of Workstream F slice F1: two built-in policies read exact-match owner grants from ES deployment/admin configuration, keep every absence listed for the configurable-input follow-up, and cannot be turned off. The network policy is implemented; the identity policy is not yet implemented.",
 	)
 	assertContainsAll(t, "hardening tranche F1 edges", hostRuntimeSection(t, raHardeningHeading),
-		"The root-start runtime supervisor and Nomad task `User: \"0:0\"` remain bounded compatibility edges. No run has a workload identity, so no run uses the SPIRE Workload API socket or the workload-zone Vault. On a host that still has the SPIRE entry all runs shared, the broad root selector posture remains until the last step of WI-3b deletes the entry (`.docs/system_overview/named_workload_identities.md`, section 3).",
+		"The root-start runtime supervisor and Nomad task `User: \"0:0\"` remain bounded compatibility edges. No run has a workload identity, so no run uses the SPIRE Workload API socket or the workload-zone Vault. On a host that still has the SPIRE entry all runs shared, the broad root selector posture remains while SPIRE runs. `scripts/remote_alpha_identity_services.sh` switches SPIRE off there, and WI-3g sets it up from empty, without that entry (`.docs/system_overview/named_workload_identities.md`, section 3).",
 		"ES has no setting for the SPIRE Workload API socket and mounts neither the socket nor its folder into a run.",
 	)
 	assertContainsAll(t, "host network slice F1 firewall", hostRuntimeSection(t, raHostNetworkHeading),

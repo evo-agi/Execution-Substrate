@@ -1083,6 +1083,11 @@ func TestRemoteAlphaHostFirewallWithVaultSwitchedOff(t *testing.T) {
 			}
 		})
 	}
+	// The plan takes no third word for Vault, so a new state cannot pass as off.
+	output, code := runHostFirewallPython(t, hostFirewallBaseEnv(t, ""), "", "probe-plan", "10.0.0.10", "-", "172.17.0.3", "/etc/resolv.conf", "example.com", "443", "failed")
+	if code == 0 || !strings.Contains(output, "probe-plan needs LAN_ADDRESS GATEWAY PEER_IP RESOLV_CONF DNS_NAME INTERNET_PORT on|off") {
+		t.Errorf("a plan for a failed Vault: exit %d: %s", code, output)
+	}
 	raw := mustRead(t, filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_host_firewall.sh"))
 	if got := strings.Count(raw, "\n  remote_alpha_host_firewall_host_vault_source || true\n"); got != 2 {
 		t.Errorf("--plan and --status run the source check %d times, want 2", got)

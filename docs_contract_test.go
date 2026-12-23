@@ -7857,7 +7857,7 @@ func TestMilestone1BoundaryPostureMatrixIsDocumented(t *testing.T) {
 		"`accepted MVP compatibility edge`",
 		"No run has a workload identity, so no run gets the SPIRE Workload API socket. The broad root selector scope matters only on a host that still has the SPIRE entry all runs shared.",
 		"`TestNoRunIsHandedAnIdentityOrAVault` in `es/admission` finds no mount from outside a run's own folder in any kind of run. Retired existing-host migration artifacts are historical evidence only and are not current boundary proof.",
-		"The last step of WI-3b deletes the shared entry on such a host. WI-3d registers one entry per name instead, for one container label, and keeps the raw SPIRE path private to the helper.",
+		"Such a host switches SPIRE off with `scripts/remote_alpha_identity_services.sh`. WI-3g sets SPIRE up from empty, without the shared entry. WI-3d registers one entry per name instead, for one container label, and keeps the raw SPIRE path private to the helper.",
 		"Workloads do not receive the raw SPIRE Workload API socket, and this milestone does not claim final SPIRE selector least privilege.",
 		"Vault workload-side auth / workload-zone handoff",
 		"No run logs in to Vault today. For a run with an identity, the least-privilege direction is workload-side credential acquisition without ES token brokerage.",
