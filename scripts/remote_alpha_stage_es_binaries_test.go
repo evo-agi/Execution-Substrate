@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const remoteAlphaESBinaryDeploymentStageDefaultStagingRoot = "/var/tmp/execution-substrate-remote-alpha/helper-staging"
@@ -132,12 +133,12 @@ if [[ -n "${FAKE_SSH_FAIL_ON_SCRIPT:-}" ]] && grep -qF -- "${FAKE_SSH_FAIL_ON_SC
 fi
 stdout_path="$(mktemp)"
 stderr_path="$(mktemp)"
+status=0
 if ((${#mapped_args[@]} > 0)); then
-  /bin/bash "${script_path}" "${mapped_args[@]}" >"${stdout_path}" 2>"${stderr_path}"
+  /bin/bash "${script_path}" "${mapped_args[@]}" >"${stdout_path}" 2>"${stderr_path}" || status=$?
 else
-  /bin/bash "${script_path}" >"${stdout_path}" 2>"${stderr_path}"
+  /bin/bash "${script_path}" >"${stdout_path}" 2>"${stderr_path}" || status=$?
 fi
-status=$?
 sed "s#${FAKE_REMOTE_ROOT}##g" "${stdout_path}"
 sed "s#${FAKE_REMOTE_ROOT}##g" "${stderr_path}" >&2
 rm -f "${script_path}"
@@ -169,7 +170,7 @@ dest="${args[1]}"
 printf '%%s\t%%s\n' "$src" "$dest" >> %q
 if [[ "$src" == *:* && "$dest" != *:* ]]; then
   remote_path="${src#*:}"
-  if [[ -n "${FAKE_SCP_FETCH_FAIL_ON:-}" && "$remote_path" == *"${FAKE_SCP_FETCH_FAIL_ON}" ]]; then
+  if [[ -n "${FAKE_SCP_FETCH_FAIL_ON:-}" ]] && grep -qF -- "${FAKE_SCP_FETCH_FAIL_ON}" <<<"${remote_path}"; then
     echo "simulated scp failure fetching ${remote_path}" >&2
     exit 1
   fi
@@ -319,11 +320,21 @@ for raw_path in sys.argv[3:]:
     line = format_text
     line = line.replace("%%U", item["owner"])
     line = line.replace("%%G", item["group"])
-    line = line.replace("%%a", item["mode"])
+    open_file = __import__("os").environ.get("FAKE_REMOTE_OPEN_FILE", "")
+    line = line.replace("%%a", "777" if open_file and raw_path.endswith(open_file) else item["mode"])
     line = line.replace("%%n", display_path)
     print(line)
 PY
 `, h.metadataPath))
+	// A batch that ends right before it starts root's helper: the first
+	// removal of the permit fails.
+	writeExecutable(t, remoteBin, "rmdir", fmt.Sprintf(`#!/usr/bin/env bash
+if [[ -n "${FAKE_REMOTE_BATCH_ENDS_AT:-}" && "${*: -1}" == *"${FAKE_REMOTE_BATCH_ENDS_AT}" && ! -e %q ]]; then
+  : >%q
+  exit 90
+fi
+exec /bin/rmdir "$@"
+`, h.helperLogPath+".ended", h.helperLogPath+".ended"))
 	writeExecutable(t, remoteBin, "sudo", fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 printf '%%s\n' "$*" >> %q
@@ -655,7 +666,8 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id in
 // fetch it).
 // --remote-summary-path still names another file. When the summary cannot
 // be fetched, the wrapper asks the host whether apply wrote it. If it did,
-// or the host cannot tell, the cleanup keeps the artifact folder that may
+// or the host cannot tell, or the connection broke while apply ran and it
+// may still write it, the cleanup keeps the artifact folder that may
 // hold it, its only copy with the backup path and rollback notes, and the
 // operator is told where it is; if apply wrote none, the operator is told
 // that, and the folder goes. The staging and upload folders go as always.
@@ -667,12 +679,14 @@ func TestRemoteAlphaESBinaryDeploymentStageApplyFetchesTheSummaryRootWrote(t *te
 	const present = "present"
 	const absent = "absent"
 	const unknown = "unknown"
+	const broken = "broken"
 	for _, tc := range []struct {
 		name string
 		args string
 		// unfetched is what the host shows when the fetch fails: present,
-		// absent (apply wrote no summary) or unknown (the host does not
-		// answer); empty when the fetch works.
+		// absent (apply wrote no summary), unknown (the host does not
+		// answer) or broken (no summary yet, and the connection broke while
+		// apply ran); empty when the fetch works.
 		unfetched    string
 		summary      string
 		keptArtifact bool
@@ -683,6 +697,8 @@ func TestRemoteAlphaESBinaryDeploymentStageApplyFetchesTheSummaryRootWrote(t *te
 		{name: "named summary path, fetch fails", args: "--remote-summary-path " + namedSummary, unfetched: present, summary: namedSummary},
 		{name: "default summary path, apply wrote none", unfetched: absent, summary: defaultSummary},
 		{name: "default summary path, fetch fails, host does not answer", unfetched: unknown, summary: defaultSummary, keptArtifact: true},
+		{name: "default summary path, connection breaks during apply", unfetched: broken, summary: defaultSummary, keptArtifact: true},
+		{name: "named summary path, connection breaks during apply", args: "--remote-summary-path " + namedSummary, unfetched: broken, summary: namedSummary},
 		{name: "named summary path, fetch fails, host does not answer", args: "--remote-summary-path " + namedSummary, unfetched: unknown, summary: namedSummary},
 	} {
 		tc := tc
@@ -692,7 +708,7 @@ func TestRemoteAlphaESBinaryDeploymentStageApplyFetchesTheSummaryRootWrote(t *te
 			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
 			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
 			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
-			if tc.unfetched != absent {
+			if tc.unfetched != absent && tc.unfetched != broken {
 				writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
 			}
 			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
@@ -705,6 +721,8 @@ func TestRemoteAlphaESBinaryDeploymentStageApplyFetchesTheSummaryRootWrote(t *te
 				// The stand-in apply writes no summary without its template,
 				// and fails, as apply does when it stops before writing one.
 				extraEnv = append(extraEnv, "FAKE_REMOTE_APPLY_EXIT=1")
+			case broken:
+				extraEnv = append(extraEnv, "FAKE_REMOTE_APPLY_EXIT=255")
 			case unknown:
 				extraEnv = append(extraEnv, "FAKE_SCP_FETCH_FAIL_ON="+filepath.Base(tc.summary), `FAKE_SSH_FAIL_ON_SCRIPT=folder=$(dirname -- "${path}")`)
 			}
@@ -745,7 +763,7 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id ap
 			case absent:
 				wantBlocker = "remote ES binary deployment apply wrote no summary at " + tc.summary
 				wantMessage = "remote alpha ES binary deployment: apply wrote no summary at " + tc.summary + "; read apply's error output above\n"
-			case unknown:
+			case unknown, broken:
 				wantBlocker = "could not fetch remote ES binary deployment apply summary " + tc.summary + "; if apply wrote it, it stays on the host"
 				wantMessage = "remote alpha ES binary deployment: could not fetch the apply summary or see whether apply wrote it; if it did, it stays on the host at " + tc.summary + ": look there\n"
 			}
@@ -941,67 +959,115 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveFailureIsFetchedAndRecorde
 }
 
 // An interactive batch asks for the password, stages and runs root's helper
-// in one go, and can stop at each step. The staging record says only what
-// ran: files were staged once all of them were, the check ran once it left a
-// report, and apply ran unless the host shows that it never started. A
-// refused password is sudo_unavailable; every other early stop is a wrapper
-// tooling error that names the batch's exit status, which is no exit code of
-// the helper.
+// in one go, and can stop at each step. The staging record says of the
+// staging and of the check that they ran, that they did not, or null where
+// the host does not show it. A passed batch ran both. After a failed one the
+// files were staged once all of them were, and the check ran once it left a
+// report that is not empty. Apply ran unless the host or a refused password
+// shows that it never started: only then the operator hears that nothing was
+// deployed. A refused password is sudo_unavailable; every other early stop is
+// a wrapper tooling error that names the batch's exit status.
 func TestRemoteAlphaESBinaryDeploymentStageInteractiveEarlyStopRecordsOnlyWhatRan(t *testing.T) {
 	t.Parallel()
 	const summary = "/tmp/execution-substrate-es-binary-deployment-artifacts-early-stop/es-binary-deployment-summary.json"
-	const checked, applied = "check_only\t\n", "check_only\t\napply\t" + summary + "\n"
-	const applyBatch, question = "--apply --summary-path", `folder=$(dirname -- "${path}")`
+	const none, checked, applied = "<missing>", "check_only\t\n", "check_only\t\napply\t" + summary + "\n"
+	const listing, report = "stage-stat.txt", "es-binary-deployment-check-only.json"
+	// Text of the two batches and of every question the wrapper asks the host.
+	const checkBatch, applyBatch, question = "--check-only", "--apply --summary-path", `folder=$(dirname -- "${path}")`
+	const (
+		refusedCheck  = "interactive sudo was refused for root-owned staged ES binary deployment execution"
+		refusedApply  = "interactive sudo was refused before ES binary deployment apply started"
+		noCheck       = "the interactive check batch ended with exit status %d before the check-only helper started"
+		noApply       = "the interactive apply batch ended with exit status %d before ES binary deployment apply started"
+		noListing     = "could not fetch remote staged ES binary deployment helper ownership evidence; the interactive check batch ended with exit status %d"
+		openTree      = "staged ES binary deployment helper tree failed root-owned or non-writable validation; the interactive check batch ended with exit status %d"
+		noReport      = "staged ES binary deployment helper did not produce fetchable check-only JSON output; the interactive check batch ended with exit status %d"
+		emptyReport   = "staged ES binary deployment helper left an empty check-only report; the interactive check batch ended with exit status %d"
+		unlikeReport  = "the check-only helper ended with exit status %d, which does not fit the classification of its report, "
+		unseenSummary = "could not fetch remote ES binary deployment apply summary " + summary + "; if apply wrote it, it stays on the host"
+		noSummary     = "remote ES binary deployment apply wrote no summary at " + summary
+	)
+	const afterCheck = "FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK=1"
 	for _, tc := range []struct {
 		name, option string
-		emptyReport  bool
-		noSummary    bool
 		env          []string
-		helper       string
-		staged       bool
-		// checkExit and applyExit are nil where the helper did not run.
-		checkExit, applyExit any
-		sudoUnavailable      bool
-		detail               string
+		// report is the check's: one that passes when not set, "blocker" or
+		// "empty"; "no summary" is a passing one before an apply without its
+		// summary.
+		report string
+		// helper is what root ran. staged and check are true, false or nil.
+		helper          string
+		staged, check   any
+		checkExit       any
+		apply           bool
+		applyExit       any
+		sudoUnavailable bool
+		// kept is whether the artifact folder stays on the host.
+		kept   bool
+		detail string
 	}{
 		{name: "sudo refuses the check batch", env: []string{"FAKE_REMOTE_SUDO_PREFLIGHT_EXIT=1"},
-			helper: "<missing>", sudoUnavailable: true,
-			detail: "interactive sudo was refused for root-owned staged ES binary deployment execution"},
-		{name: "the host does not answer the check batch", env: []string{"FAKE_SSH_FAIL_ON_SCRIPT=--check-only"},
-			helper: "<missing>",
-			detail: "could not fetch remote staged ES binary deployment helper ownership evidence; the interactive check batch ended with exit status 255"},
+			helper: none, staged: false, check: false, sudoUnavailable: true, detail: refusedCheck},
+		{name: "sudo refuses the check batch and the host stops answering", env: []string{"FAKE_REMOTE_SUDO_PREFLIGHT_EXIT=1", "FAKE_SSH_FAIL_ON_SCRIPT=" + question},
+			helper: none, staged: false, check: false, sudoUnavailable: true, detail: refusedCheck},
+		{name: "the host does not answer the check batch", env: []string{"FAKE_SSH_FAIL_ON_SCRIPT=" + checkBatch},
+			helper: none, staged: false, check: false, detail: fmt.Sprintf(noCheck, 255)},
+		{name: "the host stops answering at the check batch", env: []string{"FAKE_SSH_FAIL_ON_SCRIPT=" + checkBatch + "\n" + question, "FAKE_SCP_FETCH_FAIL_ON=" + listing + "\n" + report},
+			helper: none, staged: nil, check: nil, detail: fmt.Sprintf(noListing, 255)},
 		{name: "staging stops half way", env: []string{"FAKE_REMOTE_INSTALL_FAIL_ON=payload/es"},
-			helper: "<missing>",
-			detail: "could not fetch remote staged ES binary deployment helper ownership evidence; the interactive check batch ended with exit status 88"},
-		{name: "staging stops half way and staging is to be kept", option: "--keep-staging-on-failure", env: []string{"FAKE_REMOTE_INSTALL_FAIL_ON=payload/es"},
-			helper: "<missing>",
-			detail: "could not fetch remote staged ES binary deployment helper ownership evidence; the interactive check batch ended with exit status 88"},
-		{name: "the check leaves an empty report", emptyReport: true, env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=126"},
-			helper: checked, staged: true,
-			detail: "staged ES binary deployment helper left an empty check-only report; the interactive check batch ended with exit status 126"},
-		{name: "the report cannot be fetched", env: []string{"FAKE_SCP_FETCH_FAIL_ON=es-binary-deployment-check-only.json"},
-			helper: checked, staged: true, checkExit: float64(0),
-			detail: "staged ES binary deployment helper did not produce fetchable check-only JSON output; the interactive check batch ended with exit status 0"},
-		{name: "the host stops answering before the report is fetched", env: []string{"FAKE_SCP_FETCH_FAIL_ON=es-binary-deployment-check-only.json", "FAKE_SSH_FAIL_ON_SCRIPT=" + question},
-			helper: checked, staged: true,
-			detail: "staged ES binary deployment helper did not produce fetchable check-only JSON output; the interactive check batch ended with exit status 0"},
-		{name: "sudo refuses the apply batch", env: []string{"FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK=1", "FAKE_REMOTE_SUDO_PREFLIGHT_EXIT=1"},
-			helper: checked, staged: true, checkExit: float64(0), sudoUnavailable: true,
-			detail: "interactive sudo was refused before ES binary deployment apply started"},
+			helper: none, staged: false, check: false, detail: fmt.Sprintf(noCheck, 88)},
+		{name: "staging stops half way and staging is to be kept", kept: true, option: "--keep-staging-on-failure", env: []string{"FAKE_REMOTE_INSTALL_FAIL_ON=payload/es"},
+			helper: none, staged: false, check: false, detail: fmt.Sprintf(noCheck, 88)},
+		{name: "the batch ends right before the check", env: []string{"FAKE_REMOTE_BATCH_ENDS_AT=/check-permit"},
+			helper: none, staged: true, check: false, detail: fmt.Sprintf(noCheck, 90)},
+		{name: "the check leaves an empty report", report: "empty", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=126"},
+			helper: checked, staged: true, check: false, detail: fmt.Sprintf(emptyReport, 126)},
+		{name: "an empty report cannot be fetched", report: "empty", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=126", "FAKE_SCP_FETCH_FAIL_ON=" + report},
+			helper: checked, staged: true, check: false, detail: fmt.Sprintf(noReport, 126)},
+		{name: "the check passes with an empty report", report: "empty",
+			helper: checked, staged: true, check: true, checkExit: 0.0, detail: fmt.Sprintf(emptyReport, 0)},
+		{name: "the connection ends during the check", report: "empty", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=255"},
+			helper: checked, staged: true, check: nil, detail: fmt.Sprintf(emptyReport, 255)},
+		{name: "the connection ends after the check", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=255"},
+			helper: checked, staged: true, check: true, checkExit: 255.0, detail: fmt.Sprintf(unlikeReport, 255) + "warning"},
+		{name: "the check fails with a report that passes", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=1"},
+			helper: checked, staged: true, check: true, checkExit: 1.0, detail: fmt.Sprintf(unlikeReport, 1) + "warning"},
+		{name: "the check passes with a report of a blocker", report: "blocker",
+			helper: checked, staged: true, check: true, checkExit: 0.0, detail: fmt.Sprintf(unlikeReport, 0) + "blocker"},
+		{name: "the listing of a passed batch cannot be fetched", env: []string{"FAKE_SCP_FETCH_FAIL_ON=" + listing},
+			helper: checked, staged: true, check: true, checkExit: 0.0, detail: fmt.Sprintf(noListing, 0)},
+		{name: "the listing of a failed batch cannot be fetched", report: "blocker", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=1", "FAKE_SCP_FETCH_FAIL_ON=" + listing},
+			helper: checked, staged: true, check: true, checkExit: 1.0, detail: fmt.Sprintf(noListing, 1)},
+		{name: "others can write a staged file and the check passes", env: []string{"FAKE_REMOTE_OPEN_FILE=payload/es"},
+			helper: checked, staged: true, check: true, checkExit: 0.0, detail: fmt.Sprintf(openTree, 0)},
+		{name: "others can write a staged file and the check finds a blocker", report: "blocker", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=1", "FAKE_REMOTE_OPEN_FILE=payload/es"},
+			helper: checked, staged: true, check: true, checkExit: 1.0, detail: fmt.Sprintf(openTree, 1)},
+		{name: "the report cannot be fetched", env: []string{"FAKE_SCP_FETCH_FAIL_ON=" + report},
+			helper: checked, staged: true, check: true, checkExit: 0.0, detail: fmt.Sprintf(noReport, 0)},
+		{name: "the report of a blocker cannot be fetched", report: "blocker", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=1", "FAKE_SCP_FETCH_FAIL_ON=" + report},
+			helper: checked, staged: true, check: true, checkExit: 1.0, detail: fmt.Sprintf(noReport, 1)},
+		{name: "the host stops answering after a passed batch", env: []string{"FAKE_SSH_FAIL_ON_SCRIPT=" + question, "FAKE_SCP_FETCH_FAIL_ON=" + listing + "\n" + report},
+			helper: checked, staged: true, check: true, checkExit: 0.0, detail: fmt.Sprintf(noListing, 0)},
+		{name: "the host stops answering before the report of a failed batch is fetched", report: "blocker", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=1", "FAKE_SSH_FAIL_ON_SCRIPT=" + question, "FAKE_SCP_FETCH_FAIL_ON=" + report},
+			helper: checked, staged: true, check: nil, detail: fmt.Sprintf(noReport, 1)},
+		{name: "sudo refuses the apply batch", env: []string{afterCheck, "FAKE_REMOTE_SUDO_PREFLIGHT_EXIT=1"},
+			helper: checked, staged: true, check: true, checkExit: 0.0, sudoUnavailable: true, detail: refusedApply},
+		{name: "sudo refuses the apply batch and the host stops answering", env: []string{afterCheck, "FAKE_REMOTE_SUDO_PREFLIGHT_EXIT=1", "FAKE_SSH_FAIL_ON_SCRIPT=" + question},
+			helper: checked, staged: true, check: true, checkExit: 0.0, sudoUnavailable: true, detail: refusedApply},
 		{name: "the host does not answer the apply batch", env: []string{"FAKE_SSH_FAIL_ON_SCRIPT=" + applyBatch},
-			helper: checked, staged: true, checkExit: float64(0),
-			detail: "the interactive apply batch ended with exit status 255 before ES binary deployment apply started"},
-		{name: "staging for apply stops half way", env: []string{"FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK=1", "FAKE_REMOTE_INSTALL_FAIL_ON=payload/es"},
-			helper: checked, staged: true, checkExit: float64(0),
-			detail: "the interactive apply batch ended with exit status 88 before ES binary deployment apply started"},
+			helper: checked, staged: true, check: true, checkExit: 0.0, detail: fmt.Sprintf(noApply, 255)},
+		{name: "staging for apply stops half way", env: []string{afterCheck, "FAKE_REMOTE_INSTALL_FAIL_ON=payload/es"},
+			helper: checked, staged: true, check: true, checkExit: 0.0, detail: fmt.Sprintf(noApply, 88)},
+		{name: "the batch ends right before apply", env: []string{"FAKE_REMOTE_BATCH_ENDS_AT=/apply-permit"},
+			helper: checked, staged: true, check: true, checkExit: 0.0, detail: fmt.Sprintf(noApply, 90)},
 		{name: "the host stops answering at the apply batch", env: []string{"FAKE_SSH_FAIL_ON_SCRIPT=" + applyBatch + "\n" + question},
-			helper: checked, staged: true, checkExit: float64(0), applyExit: float64(255),
-			detail: "could not fetch remote ES binary deployment apply summary " + summary + "; if apply wrote it, it stays on the host"},
-		{name: "the connection ends during apply", env: []string{"FAKE_REMOTE_APPLY_EXIT=255"},
-			helper: applied, staged: true, checkExit: float64(0), applyExit: float64(255)},
-		{name: "apply stops before it writes its summary", noSummary: true, env: []string{"FAKE_REMOTE_APPLY_EXIT=1"},
-			helper: applied, staged: true, checkExit: float64(0), applyExit: float64(1),
-			detail: "remote ES binary deployment apply wrote no summary at " + summary},
+			helper: checked, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 255.0, kept: true, detail: unseenSummary},
+		{name: "the connection ends during apply", report: "no summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=255"},
+			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 255.0, kept: true, detail: unseenSummary},
+		{name: "the connection ends after apply", env: []string{"FAKE_REMOTE_APPLY_EXIT=255"},
+			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 255.0},
+		{name: "apply stops before it writes its summary", report: "no summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=1"},
+			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 1.0, detail: noSummary},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -1009,13 +1075,17 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveEarlyStopRecordsOnlyWhatRa
 			tmpDir := t.TempDir()
 			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
 			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
-			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
-			if tc.emptyReport {
+			checkOnlyReport := goodESBinaryDeploymentStageCheckOnlyReport()
+			if tc.report == "blocker" {
+				checkOnlyReport["overall_classification"] = "blocker"
+			}
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, checkOnlyReport)
+			if tc.report == "empty" {
 				if err := os.Truncate(checkOnlyReportPath, 0); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if !tc.noSummary {
+			if tc.report != "no summary" {
 				writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
 			}
 			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
@@ -1029,8 +1099,8 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveEarlyStopRecordsOnlyWhatRa
 			}
 			want := map[string]any{
 				"staging_occurred": tc.staged, "staging_retained_for_diagnostics": false,
-				"checker_ran": tc.checkExit != nil, "checker_exit_code": tc.checkExit,
-				"apply_ran": tc.applyExit != nil, "apply_exit_code": tc.applyExit,
+				"checker_ran": tc.check, "checker_exit_code": tc.checkExit,
+				"apply_ran": tc.apply, "apply_exit_code": tc.applyExit,
 				"sudo_unavailable": tc.sudoUnavailable, "wrapper_tooling_error": tc.detail != "" && !tc.sudoUnavailable,
 				"failure_classification": nil, "sudo_or_preflight_blocker": nil,
 				"remote_cleanup_completed": tc.option == "",
@@ -1047,16 +1117,155 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveEarlyStopRecordsOnlyWhatRa
 					t.Errorf("the staging record says %s=%v, want %v", field, got, value)
 				}
 			}
-			// The operator hears that nothing was deployed exactly when the
-			// apply batch ended before apply started.
 			if got, want := strings.Contains(string(output), "apply started; nothing was deployed\n"), strings.HasSuffix(tc.detail, "apply started"); got != want {
 				t.Errorf("the run says that nothing was deployed: %v, want %v", got, want)
 			}
 			if _, err := os.Stat(fakeRemotePath(h.remoteRoot, remoteAlphaESBinaryDeploymentStageDefaultStagingRoot+"/early-stop")); !os.IsNotExist(err) {
 				t.Errorf("the batch left its staging folder on the host: %v", err)
 			}
+			if _, err := os.Stat(fakeRemotePath(h.remoteRoot, filepath.Dir(summary))); (err == nil) != tc.kept {
+				t.Errorf("the artifact folder is on the host: %v (%v), want %v", err == nil, err, tc.kept)
+			}
 			if t.Failed() {
 				t.Logf("output:\n%s", output)
+			}
+		})
+	}
+}
+
+// The connection breaks before a batch has started root's helper, and the
+// batch goes on later. Once the run has recorded that the helper did not
+// run, and said that nothing was deployed, the batch cannot start it, also
+// when --keep-staging-on-failure keeps every folder the batch needs.
+func TestRemoteAlphaESBinaryDeploymentStageInteractiveHelperCannotStartAfterTheRunSaidItDidNot(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, batch, field, helper string }{
+		{"check", "--check-only", "checker_ran", "<missing>"},
+		{"apply", "--apply --summary-path", "apply_ran", "check_only\t\n"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			checkOnlyReportPath, applySummaryPath := filepath.Join(tmpDir, "report.json"), filepath.Join(tmpDir, "summary.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			outputDir, runEnded, batchStatus := filepath.Join(tmpDir, "output"), filepath.Join(tmpDir, "run-ended"), filepath.Join(tmpDir, "batch-status")
+			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(), interactiveESBinaryDeploymentStageShellWithBatch("late-batch", outputDir, tc.batch, fmt.Sprintf(`
+    (
+      for ((i = 0; i < 600; i++)); do [[ -e %q ]] && break; sleep 0.1; done
+      status=0
+      remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" "$@" || status=$?
+      printf '%%s\n' "${status}" >%q.new
+      mv %q.new %q
+    ) >/dev/null 2>&1 &
+    return 255
+`, runEnded, batchStatus, batchStatus, batchStatus), "--keep-staging-on-failure"))
+			if err == nil {
+				t.Errorf("the interactive stage apply passed\n%s", output)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			if record[tc.field] != false {
+				t.Errorf("the staging record says %s=%v, want false\n%s", tc.field, record[tc.field], output)
+			}
+			if err := os.WriteFile(runEnded, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for end := time.Now().Add(time.Minute); readIfExists(batchStatus) == "<missing>"; time.Sleep(50 * time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatal("the late batch did not end")
+				}
+			}
+			if got := readIfExists(batchStatus); got != "1\n" {
+				t.Errorf("the late batch ended with exit status %q, want 1, as it finds no permit", got)
+			}
+			if got := readIfExists(h.helperLogPath); got != tc.helper {
+				t.Errorf("root's helper ran %q, want %q", got, tc.helper)
+			}
+		})
+	}
+}
+
+// A run that is itself ended by a signal while a batch runs, as when its
+// terminal closes, does not know what the batch does. Its record does not say
+// that the check or apply did not run, and it keeps the folder that apply may
+// still write its summary to.
+func TestRemoteAlphaESBinaryDeploymentStageInteractiveRunEndedDuringABatchDeniesNothing(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, batch string
+		kept        bool
+		want        map[string]any
+	}{
+		{"check", "--check-only", false, map[string]any{"staging_occurred": nil, "checker_ran": nil, "checker_exit_code": nil, "apply_ran": false, "apply_exit_code": nil}},
+		{"apply", "--apply --summary-path", true, map[string]any{"staging_occurred": true, "checker_ran": true, "checker_exit_code": 0.0, "apply_ran": true, "apply_exit_code": nil}},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			checkOnlyReportPath := filepath.Join(tmpDir, "report.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, filepath.Join(tmpDir, "no-summary.json"))
+			outputDir := filepath.Join(tmpDir, "output")
+			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(), interactiveESBinaryDeploymentStageShellWithBatch("ended-run", outputDir, tc.batch, `
+    kill -TERM "$$"
+`))
+			if err == nil {
+				t.Fatalf("the run was not ended by the signal\n%s", output)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			for field, value := range tc.want {
+				if got, ok := record[field]; !ok || got != value {
+					t.Errorf("the staging record says %s=%v, want %v\n%s", field, got, value, output)
+				}
+			}
+			if _, err := os.Stat(fakeRemotePath(h.remoteRoot, "/tmp/execution-substrate-es-binary-deployment-artifacts-ended-run")); (err == nil) != tc.kept {
+				t.Errorf("the artifact folder is on the host: %v (%v), want %v", err == nil, err, tc.kept)
+			}
+		})
+	}
+}
+
+// Without --interactive-sudo too, a check whose exit status does not fit its
+// report stops the run before apply. One that fits does not count as a
+// tooling error.
+func TestRemoteAlphaESBinaryDeploymentStageCheckExitStatusMustFitItsReport(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, classification string
+		exit                 float64
+		toolingError         bool
+	}{
+		{"a blocker", "blocker", 1, false},
+		{"the connection ends after a passed check", "warning", 255, true},
+		{"a failed check with a report that passes", "pass", 1, true},
+		{"a passed check with a report of a blocker", "blocker", 0, true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			checkOnlyReportPath, applySummaryPath := filepath.Join(tmpDir, "report.json"), filepath.Join(tmpDir, "summary.json")
+			checkOnlyReport := goodESBinaryDeploymentStageCheckOnlyReport()
+			checkOnlyReport["overall_classification"] = tc.classification
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, checkOnlyReport)
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			outputDir := filepath.Join(tmpDir, "output")
+			shell := strings.Replace(interactiveESBinaryDeploymentStageShell("exit-status", outputDir), " --interactive-sudo", "", 1)
+			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(fmt.Sprintf("FAKE_REMOTE_CHECK_ONLY_EXIT=%v", tc.exit)), shell)
+			if err == nil {
+				t.Errorf("the stage apply passed\n%s", output)
+			}
+			if got := readIfExists(h.helperLogPath); got != "check_only\t\n" {
+				t.Errorf("root's helper ran %q, want only the check\n%s", got, output)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			if record["checker_ran"] != true || record["checker_exit_code"] != tc.exit || record["apply_ran"] != false || record["wrapper_tooling_error"] != tc.toolingError {
+				t.Errorf("the staging record says checker_ran=%v checker_exit_code=%v apply_ran=%v wrapper_tooling_error=%v, want true, %v, false and %v",
+					record["checker_ran"], record["checker_exit_code"], record["apply_ran"], record["wrapper_tooling_error"], tc.exit, tc.toolingError)
 			}
 		})
 	}
@@ -1105,6 +1314,14 @@ remote_alpha_deploy_es_binaries_stage_run_remote_batch_with_tty() {
 }
 remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id %q --apply --interactive-sudo --output-dir %q %s
 `, runID, outputDir, strings.Join(options, " "))
+}
+
+// interactiveESBinaryDeploymentStageShellWithBatch is the same run, with body
+// in place of the one batch whose script holds text.
+func interactiveESBinaryDeploymentStageShellWithBatch(runID, outputDir, text, body string, options ...string) string {
+	const transport = "  remote_alpha_deploy_es_binaries_stage_run_remote_batch \"${script}\" \"$@\"\n}\n"
+	return strings.Replace(interactiveESBinaryDeploymentStageShell(runID, outputDir, options...), transport,
+		fmt.Sprintf("  if [[ \"${script}\" == *%q* ]]; then%s  fi\n", text, body)+transport, 1)
 }
 
 // The whole --interactive-sudo stage apply. Root's apply gets the default
@@ -1162,7 +1379,7 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveApplyFetchesTheSummaryRoot
 }
 
 // What the wrapper asks the host after a failed fetch, as the SSH user: a
-// regular file is present; nothing in a folder it can search is absent;
+// regular file is present, or empty without content; nothing in a folder it can search is absent;
 // anything else (a link, a folder, a folder it cannot search, that is not
 // there or that is a file) is unknown: the wrapper answers absent only
 // where it can see that nothing is there.
@@ -1180,6 +1397,11 @@ func TestRemoteAlphaESBinaryDeploymentStageAsksTheHostWhetherTheSummaryIsThere(t
 				t.Fatal(err)
 			}
 		}, "present"},
+		{"an empty file", func(t *testing.T, folderOnHost, summaryOnHost string) {
+			if err := os.WriteFile(summaryOnHost, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, "empty"},
 		{"nothing there", func(t *testing.T, folderOnHost, summaryOnHost string) {}, "absent"},
 		{"a link to a regular file", func(t *testing.T, folderOnHost, summaryOnHost string) {
 			target := filepath.Join(folderOnHost, "target")
@@ -1259,4 +1481,69 @@ remote_alpha_deploy_es_binaries_stage_remote_file_state %s
 			t.Fatalf("the answer of a host that does not answer is %q (%v), want unknown", output, err)
 		}
 	})
+}
+
+// Whether a failed batch started root's helper, asked as the SSH user: it did
+// if its permit is gone from a folder that can be searched. A permit that is
+// still there is removed, so the batch cannot start the helper any more.
+// Anything else is unknown, but for a batch that says that sudo refused it.
+func TestRemoteAlphaESBinaryDeploymentStageAsksTheHostWhetherTheHelperStarted(t *testing.T) {
+	t.Parallel()
+	const folder = "/tmp/execution-substrate-es-binary-deployment-artifacts-permit-run"
+	const permit = folder + "/apply-permit"
+	const noAnswer = `FAKE_SSH_FAIL_ON_SCRIPT=folder=$(dirname -- "${path}")`
+	mkdir := func(paths ...string) func(*testing.T, string) {
+		return func(t *testing.T, root string) {
+			for _, path := range paths {
+				if err := os.MkdirAll(fakeRemotePath(root, path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	file := func(path string) func(*testing.T, string) {
+		return func(t *testing.T, root string) {
+			mkdir(filepath.Dir(path))(t, root)
+			if err := os.WriteFile(fakeRemotePath(root, path), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name, env string
+		status    int
+		prepare   func(*testing.T, string)
+		want      string
+	}{
+		{"a passed batch needs no answer", noAnswer, 0, mkdir(permit), "started"},
+		{"the permit is there", "", 255, mkdir(permit), "not_started"},
+		{"the permit is gone", "", 255, mkdir(folder), "started"},
+		{"the permit is gone though sudo refused", "", 77, mkdir(folder), "started"},
+		{"the folder is gone", "", 255, mkdir("/tmp"), "unknown"},
+		{"the folder is gone and sudo refused", "", 77, mkdir("/tmp"), "not_started"},
+		{"the permit is not empty", "", 255, mkdir(permit + "/other"), "unknown"},
+		{"a file where the permit should be", "", 255, file(permit), "unknown"},
+		{"a file where the folder should be", "", 255, file(folder), "unknown"},
+		{"the host does not answer", noAnswer, 255, mkdir(permit), "unknown"},
+		{"the host does not answer and sudo refused", noAnswer, 77, mkdir(permit), "not_started"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, filepath.Join(tmpDir, "unused-check.json"), filepath.Join(tmpDir, "unused-summary.json"))
+			tc.prepare(t, h.remoteRoot)
+			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(tc.env), fmt.Sprintf(`
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_BIN=ssh
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET=ds@m75q-test
+remote_alpha_deploy_es_binaries_stage_helper_start_state %d %s
+`, tc.status, permit))
+			if err != nil || string(output) != tc.want+"\n" {
+				t.Fatalf("the answer is %q (%v), want %q", output, err, tc.want)
+			}
+			if _, err := os.Stat(fakeRemotePath(h.remoteRoot, permit)); tc.want == "not_started" && tc.env == "" && !os.IsNotExist(err) {
+				t.Errorf("the permit is still there: %v", err)
+			}
+		})
+	}
 }

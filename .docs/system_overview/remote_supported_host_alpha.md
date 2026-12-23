@@ -6593,10 +6593,19 @@ The required operator flow for this binary-deployment surface is:
    `sudo_unavailable` from `wrapper_tooling_error`, record whether staging
    occurred, whether the check-only helper ran, and whether transient staging
    was removed. An `--interactive-sudo` run asks for the password, stages and
-   runs the helper in one remote batch, so its record goes by what the batch
-   left on the host: the files count as staged once all of them are, the check
-   as run once it left a report, and apply as run unless the host answers that
-   it never started. A refused password is `sudo_unavailable`.
+   runs the helper in one remote batch, which stops at its first failed step.
+   Its exit status 0 shows that the files were staged and the check ran. After
+   any other exit status the record goes by what the batch left on the host:
+   the files count as staged once all of them are, and the check as run once
+   it left a report that is not empty. `staging_occurred` and `checker_ran`
+   are `null` when the host does not show whether that step ran, for example
+   because the connection broke. Apply counts as run unless the host or a
+   refused password shows that it never started. A refused password is
+   `sudo_unavailable`. A run that records that the check or apply never
+   started also keeps it from starting later: right before each of them the
+   batch needs a permit on the host that works once, and the wrapper takes it
+   away. With or without `--interactive-sudo`, a check whose exit status does
+   not fit its report is a `wrapper_tooling_error`, and apply does not run.
    `systemctl restart` returns before ES listens, so after the restart apply
    probes `/health` once a second until ES answers it as ready: HTTP 200
    with `"status": "healthy"` and `"ready": true`, the rule ES applies to a
@@ -6643,12 +6652,14 @@ The required operator flow for this binary-deployment surface is:
    the artifact root, which may hold the summary's only copy, and the
    wrapper names the summary's path; if the host shows that apply wrote no
    summary, the wrapper says so and the cleanup removes the artifact root
-   as always. Either way the wrapper fails as `wrapper_tooling_error`, and
-   when it keeps the artifact root the staging record says transient
-   staging was not removed. A kept summary is in `/tmp`, so copy it before
-   the host restarts. `scripts/remote_alpha_stage_es_binaries_test.go`
-   holds the summary paths, the fetch, the host's three answers and the
-   kept artifact root, with and without `--interactive-sudo`.
+   as always. When the connection broke while apply ran, an absent summary
+   counts as an answer the host cannot give, because apply may still write
+   it. Either way the wrapper fails as `wrapper_tooling_error`, and when
+   it keeps the artifact root the staging record says transient staging
+   was not removed. A kept summary is in `/tmp`, so copy it before the
+   host restarts. `scripts/remote_alpha_stage_es_binaries_test.go` holds
+   the summary paths, the fetch, the host's three answers and the kept
+   artifact root, with and without `--interactive-sudo`.
 6. Do not widen this helper flow into service-user changes, config/TLS
    rewrites, staging/results ownership changes, Nomad task-user changes,
    helper or selector redesign, Vault handoff redesign, or governed proof.
