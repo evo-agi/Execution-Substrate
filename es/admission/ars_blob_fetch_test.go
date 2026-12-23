@@ -416,6 +416,29 @@ func TestARSBlobCallSitesMapNotFound(t *testing.T) {
 	}
 }
 
+func TestFetchPayloadBytesWithinMapsARSTransportAndStatusFailures(t *testing.T) {
+	blob := []byte("payload bytes")
+	digest := digestBytes(blob)
+	for _, test := range []struct {
+		name, wantMessage string
+		serve             func(http.ResponseWriter)
+		limit             int64
+		wantCause         bool
+	}{
+		{"unexpected status", "artifact payload read returned status 502", func(w http.ResponseWriter) { w.WriteHeader(http.StatusBadGateway) }, 64, false},
+		{"read limit exceeded", "artifact payload read failed", func(w http.ResponseWriter) { _, _ = w.Write(blob) }, int64(len(blob) - 1), true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service := newARSBlobTestService(t, newARSRequestLog(), func(w http.ResponseWriter, _ *http.Request) { test.serve(w) })
+			got, cause, publicErr := service.fetchPayloadBytesWithin(context.Background(), digest, test.limit)
+			if got != nil || publicErr == nil || publicErr.Status != http.StatusServiceUnavailable || publicErr.Code != codePayloadUnavailable || publicErr.Message != test.wantMessage || (cause != nil) != test.wantCause {
+				t.Fatalf("payload failure mapping = bytes=%q cause=%v err=%+v", got, cause, publicErr)
+			}
+		})
+	}
+
+}
+
 // TestWorkloadZoneVaultBlobIsDecodedStrictlyFromVerifiedBytes names each body
 // by its own digest, so the read verifies and the strict decoder refuses it.
 func TestWorkloadZoneVaultBlobIsDecodedStrictlyFromVerifiedBytes(t *testing.T) {
@@ -1247,6 +1270,13 @@ func TestARSBlobReadsKeepTheirOwnReadLimits(t *testing.T) {
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
 		if publicErr.Message != "artifact payload read failed" {
 			t.Fatalf("primary payload read was not stopped at its limit: %q", publicErr.Message)
+		}
+	})
+	t.Run("primary payload accepts a body at its limit", func(t *testing.T) {
+		body := bytes.Repeat([]byte{'a'}, int(maxPrimaryPayloadBytes))
+		got, publicErr := serve(t, body).fetchPayloadBytes(context.Background(), digestBytes(body))
+		if publicErr != nil || !bytes.Equal(got, body) {
+			t.Fatalf("primary payload at its limit was refused: bytes=%d err=%+v", len(got), publicErr)
 		}
 	})
 }

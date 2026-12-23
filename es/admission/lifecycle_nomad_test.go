@@ -35,11 +35,11 @@ func TestStatusReturnsSubmittedWhenNoAllocationExistsYet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}
-	if result.Status != executionLifecycleStatusSubmitted || result.Terminal {
+	if result.Status != "submitted" || result.Terminal || !result.Success || result.RunID != "run-0123456789abcdef" || result.ExitCode != nil {
 		t.Fatalf("expected submitted non-terminal result, got %+v", result)
 	}
 	expectedProjection := lifecycleProjectionFromNomad(11)
-	if result.LifecycleProjection != expectedProjection {
+	if result.LifecycleProjection.Source != "nomad" || result.LifecycleProjection != expectedProjection {
 		t.Fatalf("expected job-derived lifecycle projection %+v, got %+v", expectedProjection, result.LifecycleProjection)
 	}
 	assertOpaqueLifecycleProjectionRevision(t, result.LifecycleProjection.Revision)
@@ -74,11 +74,11 @@ func TestStatusReturnsTerminalWithExitCodeFromProjectedAllocation(t *testing.T) 
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}
-	if result.Status != executionLifecycleStatusTerminal || !result.Terminal || result.ExitCode == nil || *result.ExitCode != 7 {
+	if result.Status != "terminal" || !result.Terminal || result.ExitCode == nil || *result.ExitCode != 7 || !result.Success || result.RunID != "run-0123456789abcdef" {
 		t.Fatalf("expected terminal status with exit code, got %+v", result)
 	}
 	expectedProjection := lifecycleProjectionFromNomad(10, 25)
-	if result.LifecycleProjection != expectedProjection {
+	if result.LifecycleProjection.Source != "nomad" || result.LifecycleProjection != expectedProjection {
 		t.Fatalf("expected allocation-derived lifecycle projection %+v, got %+v", expectedProjection, result.LifecycleProjection)
 	}
 	assertOpaqueLifecycleProjectionRevision(t, result.LifecycleProjection.Revision)
@@ -89,6 +89,56 @@ func TestStatusReturnsTerminalWithExitCodeFromProjectedAllocation(t *testing.T) 
 		result.OutcomeEvidence.ProviderTerminalObserved == nil ||
 		!*result.OutcomeEvidence.ProviderTerminalObserved {
 		t.Fatalf("unexpected outcome evidence %+v", result.OutcomeEvidence)
+	}
+}
+
+// Status projects every current Nomad lifecycle shape to the documented public
+// status values and outcome observation, trims status fields, and leaves
+// exit_code unset unless the task recorded a terminated event.
+func TestStatusProjectsNomadLifecycleState(t *testing.T) {
+	allocations := `[{"ID":"alloc-1","ModifyIndex":1}]`
+	exit7, exit9 := 7, 9
+	for _, test := range []struct {
+		name, jobStatus, allocations, allocation, wantStatus, wantObservation string
+		wantTerminal                                                          bool
+		wantExit                                                              *int
+	}{
+		{"dead job without allocation", " dead ", `[]`, "", "terminal", outcomeObservationNomadJobProjection, true, nil},
+		{"running allocation and task", "running", allocations, `{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":2,"TaskStates":{"task":{"State":"running"}}}`, "running", outcomeObservationNomadTaskStateProjection, false, nil},
+		{"terminal allocation without task state", "running", allocations, `{"ID":"alloc-1","ClientStatus":" complete ","ModifyIndex":2,"TaskStates":{}}`, "terminal", outcomeObservationNomadProjectedAllocation, true, nil},
+		{"dead task in non-terminal allocation", "running", allocations, `{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":2,"TaskStates":{"task":{"State":" dead ","Events":[{"Type":"Terminated","ExitCode":7},{"Type":"Started"}]}}}`, "terminal", outcomeObservationNomadTaskStateProjection, true, &exit7},
+		{"last terminated event wins", "running", allocations, `{"ID":"alloc-1","ClientStatus":"failed","ModifyIndex":2,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":3},{"Type":"Terminated","ExitCode":9}]}}}`, "terminal", outcomeObservationNomadTaskStateProjection, true, &exit9},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service := Service{
+				cfg: minimalLifecycleConfig(t),
+				nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/v1/job/exec-run-0123456789abcdef":
+						_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"` + test.jobStatus + `","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
+					case "/v1/job/exec-run-0123456789abcdef/allocations":
+						_, _ = w.Write([]byte(test.allocations))
+					case "/v1/allocation/alloc-1":
+						_, _ = w.Write([]byte(test.allocation))
+					default:
+						t.Fatalf("unexpected Nomad request %s %s", r.Method, r.URL.Path)
+					}
+				})),
+			}
+			result, err := service.Status(testCallerContext(), "run-0123456789abcdef")
+			if err != nil {
+				t.Fatalf("status: %+v", err)
+			}
+			if !result.Success || result.RunID != "run-0123456789abcdef" || result.Status != test.wantStatus || result.Terminal != test.wantTerminal {
+				t.Fatalf("status result = %+v, want status %q terminal %t", result, test.wantStatus, test.wantTerminal)
+			}
+			if result.LifecycleProjection.Source != "nomad" || result.OutcomeEvidence.Observation != test.wantObservation || result.OutcomeEvidence.ProviderTerminalObserved == nil || *result.OutcomeEvidence.ProviderTerminalObserved != test.wantTerminal {
+				t.Fatalf("status projection/evidence = %+v / %+v", result.LifecycleProjection, result.OutcomeEvidence)
+			}
+			if test.wantExit == nil && result.ExitCode != nil || test.wantExit != nil && (result.ExitCode == nil || *result.ExitCode != *test.wantExit) {
+				t.Fatalf("exit code = %v, want %v", result.ExitCode, test.wantExit)
+			}
+		})
 	}
 }
 
@@ -108,6 +158,12 @@ func TestLifecycleProjectionFromNomadIsOpaqueStableAndChangeDetecting(t *testing
 	if changedShape := lifecycleProjectionFromNomad(19); projection.Revision == changedShape.Revision {
 		t.Fatalf("expected lifecycle projection revision to distinguish different observation inputs: %+v vs %+v", projection, changedShape)
 	}
+	if ambiguous := lifecycleProjectionFromNomad(12, 3); projection.Revision == lifecycleProjectionFromNomad(1, 23).Revision || projection.Revision == ambiguous.Revision {
+		t.Fatalf("lifecycle projection revision collides on ambiguous index boundaries")
+	}
+	if lifecycleProjectionFromNomad(1, 23).Revision == lifecycleProjectionFromNomad(12, 3).Revision {
+		t.Fatalf("lifecycle projection revision concatenates index sequences ambiguously")
+	}
 }
 
 func TestLogsReturnsTaskStdoutFromNomad(t *testing.T) {
@@ -122,11 +178,13 @@ func TestLogsReturnsTaskStdoutFromNomad(t *testing.T) {
 			case "/v1/allocation/alloc-1":
 				_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"running"}}}`))
 			case "/v1/client/fs/logs/alloc-1":
-				if got := r.URL.Query().Get("task"); got != nomadTaskName {
-					t.Fatalf("expected task query %q, got %q", nomadTaskName, got)
-				}
-				if got := r.URL.Query().Get("plain"); got != "true" {
-					t.Fatalf("expected plain logs request, got %q", got)
+				query := r.URL.Query()
+				for key, want := range map[string]string{
+					"task": "task", "follow": "false", "type": "stdout", "offset": "0", "origin": "start", "plain": "true",
+				} {
+					if got := query.Get(key); got != want {
+						t.Fatalf("logs query %s = %q, want %q (all=%v)", key, got, want, query)
+					}
 				}
 				_, _ = w.Write([]byte("hello from workload\n"))
 			default:
@@ -151,6 +209,73 @@ func TestLogsReturnsTaskStdoutFromNomad(t *testing.T) {
 	}
 }
 
+func TestLogsReadinessAndFailureMappings(t *testing.T) {
+	allocations := `[{"ID":"alloc-1","ModifyIndex":1}]`
+	runningTask := `{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"running"}}}`
+	for _, test := range []struct {
+		name, allocations, allocation, wantCode, wantMessage string
+		logsStatus, wantStatus                               int
+	}{
+		{"no allocation", `[]`, "", codeLogsUnavailable, "execution allocation is not ready", 0, http.StatusConflict},
+		{"allocation without task state", allocations, `{"ID":"alloc-1","ClientStatus":"running","TaskStates":{}}`, codeLogsUnavailable, "execution allocation is not ready", 0, http.StatusConflict},
+		{"task pending", allocations, `{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"pending"}}}`, codeLogsUnavailable, "execution logs are not available yet", 0, http.StatusConflict},
+		{"logs not found", allocations, runningTask, codeLogsUnavailable, "execution logs are not available", http.StatusNotFound, http.StatusConflict},
+		{"logs provider failure", allocations, runningTask, codeExecutionRuntimeUnavailable, "execution logs returned status 502", http.StatusBadGateway, http.StatusServiceUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service := Service{
+				cfg: minimalLifecycleConfig(t),
+				nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/v1/job/exec-run-0123456789abcdef":
+						_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
+					case "/v1/job/exec-run-0123456789abcdef/allocations":
+						_, _ = w.Write([]byte(test.allocations))
+					case "/v1/allocation/alloc-1":
+						_, _ = w.Write([]byte(test.allocation))
+					case "/v1/client/fs/logs/alloc-1":
+						if test.logsStatus == 0 {
+							t.Fatal("logs requested before the task was ready")
+						}
+						w.WriteHeader(test.logsStatus)
+						_, _ = w.Write([]byte("provider body"))
+					default:
+						t.Fatalf("unexpected Nomad request %s %s", r.Method, r.URL.Path)
+					}
+				})),
+			}
+			result, err := service.Logs(testCallerContext(), "run-0123456789abcdef")
+			if err == nil || err.Status != test.wantStatus || err.Code != test.wantCode || err.Message != test.wantMessage {
+				t.Fatalf("logs error = %+v, want %d %s %q", err, test.wantStatus, test.wantCode, test.wantMessage)
+			}
+			if result.Payload != nil || result.OutcomeEvidence.Source != "" {
+				t.Fatalf("failed logs returned a result: %+v", result)
+			}
+		})
+	}
+}
+
+func TestNomadLifecycleReadersReportTransportErrors(t *testing.T) {
+	client := &nomadClient{baseURL: &url.URL{Scheme: "https", Host: "nomad.test"}, token: testNomadToken, client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, io.ErrClosedPipe
+	})}}
+	check := func(name string, publicErr *Error) {
+		if publicErr == nil || publicErr.Status != http.StatusServiceUnavailable || publicErr.Code != codeExecutionRuntimeUnavailable || publicErr.Message != "execution runtime is unavailable" {
+			t.Fatalf("%s transport error = %+v", name, publicErr)
+		}
+	}
+	var publicErr *Error
+	_, publicErr = client.fetchJob(context.Background(), "exec-run")
+	check("fetchJob", publicErr)
+	_, publicErr = client.fetchProjectedAllocation(context.Background(), "exec-run")
+	check("fetchProjectedAllocation", publicErr)
+	_, publicErr = client.fetchAllocation(context.Background(), "alloc-1")
+	check("fetchAllocation", publicErr)
+	_, publicErr = client.fetchTaskLogs(context.Background(), "alloc-1", nomadTaskName)
+	check("fetchTaskLogs", publicErr)
+	check("stopJob", client.stopJob(context.Background(), "exec-run"))
+}
+
 func TestCancelStopsNomadJobWithoutPurge(t *testing.T) {
 	service := Service{
 		cfg: minimalLifecycleConfig(t),
@@ -173,7 +298,7 @@ func TestCancelStopsNomadJobWithoutPurge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cancel: %+v", err)
 	}
-	if result.Status != executionLifecycleStatusCancelRequested || result.RunID != "run-0123456789abcdef" {
+	if result.Status != "cancel_requested" || result.RunID != "run-0123456789abcdef" || !result.Success {
 		t.Fatalf("unexpected cancel result %+v", result)
 	}
 	if result.OutcomeEvidence.Source != outcomeEvidenceSourceNomad ||
@@ -181,6 +306,29 @@ func TestCancelStopsNomadJobWithoutPurge(t *testing.T) {
 		result.OutcomeEvidence.ProviderTerminalObserved == nil ||
 		*result.OutcomeEvidence.ProviderTerminalObserved {
 		t.Fatalf("unexpected cancel outcome evidence %+v", result.OutcomeEvidence)
+	}
+}
+
+func TestCancelPropagatesStopJobFailures(t *testing.T) {
+	service := Service{
+		cfg: minimalLifecycleConfig(t),
+		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef":
+				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running",` + testSubmitterJobMeta + `}`))
+			case r.Method == http.MethodDelete && r.URL.Path == "/v1/job/exec-run-0123456789abcdef":
+				w.WriteHeader(http.StatusBadGateway)
+			default:
+				t.Fatalf("unexpected Nomad request %s %s", r.Method, r.URL.Path)
+			}
+		})),
+	}
+	result, err := service.Cancel(testCallerContext(), "run-0123456789abcdef")
+	if err == nil || err.Status != http.StatusServiceUnavailable || err.Code != codeExecutionRuntimeUnavailable || err.Message != "execution cancel returned status 502" {
+		t.Fatalf("cancel error = %+v", err)
+	}
+	if result.Success || result.RunID != "" || result.Status != "" || result.OutcomeEvidence.Source != "" {
+		t.Fatalf("failed cancel returned a result: %+v", result)
 	}
 }
 
@@ -283,11 +431,12 @@ func TestFetchJobMapsNotFoundAndFetchTaskLogsMapsConflict(t *testing.T) {
 func TestNomadNonSuccessBodiesAreNotReadAndAreClosed(t *testing.T) {
 	const marker = "private-nomad-non-success-body"
 	for _, test := range []struct {
-		name       string
-		status     int
-		invoke     func(*nomadClient) *Error
-		wantStatus int
-		wantCode   string
+		name        string
+		status      int
+		invoke      func(*nomadClient) *Error
+		wantStatus  int
+		wantCode    string
+		wantMessage string
 	}{
 		{
 			name:   "fetch job not found",
@@ -296,8 +445,9 @@ func TestNomadNonSuccessBodiesAreNotReadAndAreClosed(t *testing.T) {
 				_, publicErr := client.fetchJob(context.Background(), "missing")
 				return publicErr
 			},
-			wantStatus: http.StatusNotFound,
-			wantCode:   codeExecutionNotFound,
+			wantStatus:  http.StatusNotFound,
+			wantCode:    codeExecutionNotFound,
+			wantMessage: "execution was not found",
 		},
 		{
 			name:   "fetch job provider failure",
@@ -306,8 +456,9 @@ func TestNomadNonSuccessBodiesAreNotReadAndAreClosed(t *testing.T) {
 				_, publicErr := client.fetchJob(context.Background(), "exec-run")
 				return publicErr
 			},
-			wantStatus: http.StatusServiceUnavailable,
-			wantCode:   codeExecutionRuntimeUnavailable,
+			wantStatus:  http.StatusServiceUnavailable,
+			wantCode:    codeExecutionRuntimeUnavailable,
+			wantMessage: "execution runtime returned status 502",
 		},
 		{
 			name:   "task logs not found",
@@ -316,8 +467,9 @@ func TestNomadNonSuccessBodiesAreNotReadAndAreClosed(t *testing.T) {
 				_, publicErr := client.fetchTaskLogs(context.Background(), "alloc-1", nomadTaskName)
 				return publicErr
 			},
-			wantStatus: http.StatusConflict,
-			wantCode:   codeLogsUnavailable,
+			wantStatus:  http.StatusConflict,
+			wantCode:    codeLogsUnavailable,
+			wantMessage: "execution logs are not available",
 		},
 		{
 			name:   "task logs provider failure",
@@ -326,8 +478,42 @@ func TestNomadNonSuccessBodiesAreNotReadAndAreClosed(t *testing.T) {
 				_, publicErr := client.fetchTaskLogs(context.Background(), "alloc-1", nomadTaskName)
 				return publicErr
 			},
-			wantStatus: http.StatusServiceUnavailable,
-			wantCode:   codeExecutionRuntimeUnavailable,
+			wantStatus:  http.StatusServiceUnavailable,
+			wantCode:    codeExecutionRuntimeUnavailable,
+			wantMessage: "execution logs returned status 502",
+		},
+		{
+			name:   "allocation list not found",
+			status: http.StatusNotFound,
+			invoke: func(client *nomadClient) *Error {
+				_, publicErr := client.fetchProjectedAllocation(context.Background(), "exec-run")
+				return publicErr
+			},
+			wantStatus:  http.StatusServiceUnavailable,
+			wantCode:    codeExecutionRuntimeUnavailable,
+			wantMessage: "execution runtime returned status 404",
+		},
+		{
+			name:   "allocation detail not found",
+			status: http.StatusNotFound,
+			invoke: func(client *nomadClient) *Error {
+				_, publicErr := client.fetchAllocation(context.Background(), "alloc-1")
+				return publicErr
+			},
+			wantStatus:  http.StatusConflict,
+			wantCode:    codeLogsUnavailable,
+			wantMessage: "execution allocation is not ready",
+		},
+		{
+			name:   "allocation detail provider failure",
+			status: http.StatusBadGateway,
+			invoke: func(client *nomadClient) *Error {
+				_, publicErr := client.fetchAllocation(context.Background(), "alloc-1")
+				return publicErr
+			},
+			wantStatus:  http.StatusServiceUnavailable,
+			wantCode:    codeExecutionRuntimeUnavailable,
+			wantMessage: "execution runtime returned status 502",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -335,7 +521,7 @@ func TestNomadNonSuccessBodiesAreNotReadAndAreClosed(t *testing.T) {
 			probe := response.Body.(*readCloseProbe)
 			client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response { return response })
 			publicErr := test.invoke(client)
-			if publicErr == nil || publicErr.Status != test.wantStatus || publicErr.Code != test.wantCode {
+			if publicErr == nil || publicErr.Status != test.wantStatus || publicErr.Code != test.wantCode || publicErr.Message != test.wantMessage {
 				t.Fatalf("non-success mapping = %+v, want status=%d code=%q", publicErr, test.wantStatus, test.wantCode)
 			}
 			if strings.Contains(publicErr.Message, marker) {
@@ -530,8 +716,10 @@ func TestFetchJobRemainsUnboundedCompatibleAndOneDocument(t *testing.T) {
 	client = fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
 		return fakeNomadResponse(http.StatusOK, []byte(`{"ID":"exec-run"} {}`), -1)
 	})
-	if _, publicErr := client.fetchJob(context.Background(), "exec-run"); publicErr == nil {
-		t.Fatal("second job-summary JSON document succeeded")
+	if _, publicErr := client.fetchJob(context.Background(), "exec-run"); publicErr == nil ||
+		publicErr.Status != http.StatusServiceUnavailable || publicErr.Code != codeExecutionRuntimeUnavailable ||
+		publicErr.Message != "execution runtime returned an invalid job response" {
+		t.Fatalf("invalid job-summary response = %+v", publicErr)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -27,7 +28,10 @@ func TestSubmitNomadResponseBoundAndOneDocument(t *testing.T) {
 	)
 	exactResponse := fakeNomadResponse(http.StatusOK, exact, -1)
 	exactProbe := exactResponse.Body.(*readCloseProbe)
-	client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
+	client := fakeNomadClientWithResponse(t, func(request *http.Request) *http.Response {
+		if request.Header.Get("Content-Type") != "application/json" {
+			t.Fatalf("submit request Content-Type = %q", request.Header.Get("Content-Type"))
+		}
 		return exactResponse
 	})
 	evalID, err := client.submitJob(context.Background(), job)
@@ -45,6 +49,7 @@ func TestSubmitNomadResponseBoundAndOneDocument(t *testing.T) {
 		"trailing":        []byte(`{"EvalID":"eval"} trailing`),
 		"second document": []byte(`{"EvalID":"eval"} {}`),
 		"missing eval":    []byte(`{"CompatibleUnknown":true}`),
+		"whitespace eval": []byte(`{"EvalID":" \t "}`),
 	} {
 		t.Run(name, func(t *testing.T) {
 			client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
@@ -86,6 +91,21 @@ func TestSubmitNomadResponseBoundAndOneDocument(t *testing.T) {
 				t.Fatal("registration response body was not closed")
 			}
 		})
+	}
+
+	baseURL, err := url.Parse("http://nomad.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	transportFailure := &nomadClient{
+		baseURL: baseURL,
+		token:   testNomadToken,
+		client: &http.Client{Transport: resolvedPlanRoundTripper(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("connection lost")
+		})},
+	}
+	if _, err := transportFailure.submitJob(context.Background(), job); err == nil {
+		t.Fatal("registration transport failure succeeded")
 	}
 }
 
