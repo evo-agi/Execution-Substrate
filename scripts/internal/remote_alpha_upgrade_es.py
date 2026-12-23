@@ -220,6 +220,12 @@ def migrate_admission_settings(doc):
 # run an identity and refuses an es.json that still has one of them.
 WORKLOAD_IDENTITY_SETTINGS = ("runtime_config", "workload_vault_auth")
 WORKLOAD_IDENTITY_EXECUTION_SETTINGS = ("spire_workload_api_socket_path", "runtime_identity_tmpfs_size")
+# Their key paths in the box's es.json, which never set the tmpfs size.
+WORKLOAD_IDENTITY_PATHS = (
+    "execution.spire_workload_api_socket_path",
+    "runtime_config.workload_zone_vault_config_ref.digest",
+    "workload_vault_auth.default_mode",
+)
 
 
 def drop_workload_identity_settings(doc):
@@ -929,21 +935,19 @@ START_ES_PATHS = (
     *[f"execution.retained_result_auth.{field}" for field in ("key_file", "key_id", "store_id")],
     *RETIRED_RUNTIME_PROFILE_PATHS,
     "execution.runtime_support_binary",
-    "execution.spire_workload_api_socket_path",
     "execution.staging_root_dir",
     *[f"http.{field}" for field in ("bind_address", "port", "read_timeout_seconds", "shutdown_timeout_seconds", "write_timeout_seconds")],
     "nomad.base_url",
     "nomad.datacenter",
     "nomad.timeout_seconds",
     "nomad.token_file",
-    "runtime_config.workload_zone_vault_config_ref.digest",
     "security.bootstrap_issuer_common_name",
     "tls.cert_file",
     "tls.client_ca_file",
     "tls.key_file",
     *[f"verification.{part}.{field}" for part in ("derivation_attestation", "provenance", "trust_model", "workload_identity_binding")
       for field in ("algorithm", "key_id", "public_key_hex")],
-    "workload_vault_auth.default_mode",
+    *WORKLOAD_IDENTITY_PATHS,
 )
 
 # SHA-256 of the box's nomad.hcl before ES PR #54's lock (529 bytes, Remote
@@ -1412,7 +1416,7 @@ def es_config_shape(doc, pin):
             return "locked-http", f"locked-http (Nomad at {nomad_http_addr()})"
         return None, f"unknown (nomad.base_url {nomad.get('base_url')!r})"
     old_https_keys = start | {f"nomad.{key}" for key in NOMAD_TLS_KEYS}
-    https_keys = old_https_keys - set(RETIRED_RUNTIME_PROFILE_PATHS)
+    https_keys = old_https_keys - set(RETIRED_RUNTIME_PROFILE_PATHS) - set(WORKLOAD_IDENTITY_PATHS)
     if found == old_https_keys:
         # Where an upgrade before workload grants (ES PR #60's) left the box.
         # It is not this upgrade's end state, because current ES refuses every
@@ -1425,11 +1429,14 @@ def es_config_shape(doc, pin):
         grant_paths = workload_grant_paths(doc)
     except Refusal as exc:
         return None, f"unknown ({exc})"
-    if found == old_https_keys | grant_paths:
-        # Where an upgrade before the profile was retired left the box.
-        # Current ES refuses the file; migrate-config takes the profile out.
-        return None, (f"https with the retired runtime profile {RETIRED_RUNTIME_PROFILE} (where an earlier upgrade left it; "
-                      "migrate-config takes the profile out)")
+    leftovers = [(what, set(paths)) for what, paths in (
+        (f"the retired runtime profile {RETIRED_RUNTIME_PROFILE}", RETIRED_RUNTIME_PROFILE_PATHS),
+        ("the workload identity settings", WORKLOAD_IDENTITY_PATHS)) if set(paths) <= found]
+    if leftovers and found == (https_keys | grant_paths).union(*(paths for _, paths in leftovers)):
+        # Where an upgrade to an ES that still had them left the box. Current
+        # ES refuses the file; migrate-config takes them out.
+        return None, (f"https with {' and '.join(what for what, _ in leftovers)}, which current ES refuses "
+                      "(where an earlier upgrade left it; migrate-config takes that out)")
     if found == https_keys | grant_paths:
         try:
             _, changes = migrate_config(doc, nomad.get("server_spki_sha256"))

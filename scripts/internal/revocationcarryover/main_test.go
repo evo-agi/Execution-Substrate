@@ -162,14 +162,12 @@ func (f *fixture) writeESConfig(path, keyID, keyHex string) {
 			},
 			"execution_governance": f.egsDependencyConfig(),
 		},
-		"runtime_config": map[string]any{"workload_zone_vault_config_ref": map[string]any{"digest": "sha256:" + strings.Repeat("0123456789abcdef", 4)}},
 		"verification": map[string]any{
 			"trust_model":               map[string]any{"algorithm": "ed25519", "key_id": egsSignerKeyID, "public_key_hex": egsPublicKeyHex(f.t)},
 			"provenance":                map[string]any{"algorithm": "ed25519", "key_id": keyID, "public_key_hex": keyHex},
 			"derivation_attestation":    otherKey,
 			"workload_identity_binding": otherKey,
 		},
-		"workload_vault_auth": map[string]any{"default_mode": "vault_identity_jwt"},
 	})
 }
 

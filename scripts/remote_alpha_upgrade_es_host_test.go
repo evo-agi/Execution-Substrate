@@ -446,14 +446,16 @@ func (h *upgradeHost) marked(name string) bool {
 
 // boxStartESConfig is the box's es.json where this upgrade starts: the
 // example with a second allowed caller, Nomad at baseURL over plain HTTP, the
-// retired runtime profile's config, none of the Nomad TLS keys, no workload
-// grants and no state folder (the box's build predates both), and the Nomad
-// token file and retained-result auth that ES PR #54's upgrade set.
+// retired runtime profile's config and the workload identity settings, none of
+// the Nomad TLS keys, no workload grants and no state folder (the box's build
+// predates both), and the Nomad token file and retained-result auth that ES
+// PR #54's upgrade set.
 func boxStartESConfig(t *testing.T, baseURL string) []byte {
 	t.Helper()
 	doc := exampleESConfig(t)
 	doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": boxAllowedCallers}
 	addRetiredRuntimeProfile(doc)
+	addWorkloadIdentitySettings(doc)
 	delete(doc, "admission_policy")
 	delete(doc, "state")
 	nomad := doc["nomad"].(map[string]any)
@@ -470,6 +472,35 @@ func boxStartESConfig(t *testing.T, baseURL string) []byte {
 		t.Fatal(err)
 	}
 	return append(out, '\n')
+}
+
+// deleteSettingsCurrentESRefuses takes out of a box's es.json what
+// boxStartESConfig adds for the retired runtime profile and for workload
+// identity.
+func deleteSettingsCurrentESRefuses(doc map[string]any) {
+	delete(doc, "runtime_config")
+	delete(doc, "workload_vault_auth")
+	execution := doc["execution"].(map[string]any)
+	delete(execution, "runtime_profiles")
+	delete(execution, "spire_workload_api_socket_path")
+}
+
+// upgradedWithGrants makes doc, a boxStartESConfig, the es.json that an earlier
+// upgrade left: Nomad over HTTPS and the workload grants, with a second grant
+// for each caller on the retired runtime profile if withRetiredProfile.
+func upgradedWithGrants(t *testing.T, doc map[string]any, withRetiredProfile bool) {
+	t.Helper()
+	nomad := doc["nomad"].(map[string]any)
+	nomad["base_url"], nomad["server_name"] = "https://127.0.0.1:4646", "server.global.nomad"
+	nomad["root_ca_file"], nomad["server_spki_sha256"] = "/etc/nomad.d/tls/ca.pem", strings.Repeat("a", 64)
+	policy := boxAdmissionPolicy(t)
+	if withRetiredProfile {
+		grants := policy["workload_grants"].(map[string]any)
+		for _, rule := range grants["rules"].([]any) {
+			grants["rules"] = append(grants["rules"].([]any), retiredProfileGrant(rule.(map[string]any)))
+		}
+	}
+	doc["admission_policy"] = policy
 }
 
 // boxAllowedCallers is boxStartESConfig's allowlist.
@@ -1020,7 +1051,8 @@ func TestRemoteAlphaUpgradeESCheckChangesNothing(t *testing.T) {
 		}
 	}
 	esConfig := report["es_config"].(map[string]any)
-	if fmt.Sprint(esConfig["changes"]) != "[nomad.base_url nomad.server_name nomad.root_ca_file nomad.server_spki_sha256 execution.runtime_profiles.control_plane_normal_shell (removed) admission_policy.workload_grants]" ||
+	if fmt.Sprint(esConfig["changes"]) != "[nomad.base_url nomad.server_name nomad.root_ca_file nomad.server_spki_sha256 execution.runtime_profiles.control_plane_normal_shell (removed) admission_policy.workload_grants "+
+		"runtime_config (removed) workload_vault_auth (removed) execution.spire_workload_api_socket_path (removed)]" ||
 		esConfig["new_es_accepts_migrated_config"] != true {
 		t.Fatalf("es_config report: %v", esConfig)
 	}
@@ -1101,7 +1133,7 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 				nomad["base_url"], nomad["server_name"] = "https://127.0.0.1:4646", "server.global.nomad"
 				nomad["root_ca_file"], nomad["server_spki_sha256"] = "/etc/nomad.d/tls/ca.pem", strings.Repeat("a", 64)
 				doc["admission_policy"] = boxAdmissionPolicy(t)
-				delete(doc["execution"].(map[string]any), "runtime_profiles")
+				deleteSettingsCurrentESRefuses(doc)
 			})
 		}, "shape", "Nomad's TLS directory: absent; es.json: https keys, but nomad.server_spki_sha256 is not the key of the server certificate on disk"},
 		// The box's es.json as ES PR #60's upgrade left it on 2026-11-25: the
@@ -1119,19 +1151,32 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 			})
 		}, "shape", "es.json: https without workload grants (where an upgrade before workload grants left it; " +
 			"this upgrade starts from locked-http, and the upgrade between https commits moves it)"},
-		{"es.json still has the retired runtime profile", func(h *upgradeHost) {
+		{"es.json still has the retired runtime profile and the workload identity settings", func(h *upgradeHost) {
+			writeESConfig(h, func(doc map[string]any) { upgradedWithGrants(t, doc, true) })
+		}, "shape", "es.json: https with the retired runtime profile control-plane-normal-shell/v1 and the workload identity settings, " +
+			"which current ES refuses (where an earlier upgrade left it; migrate-config takes that out)"},
+		{"es.json still has the workload identity settings", func(h *upgradeHost) {
 			writeESConfig(h, func(doc map[string]any) {
-				nomad := doc["nomad"].(map[string]any)
-				nomad["base_url"], nomad["server_name"] = "https://127.0.0.1:4646", "server.global.nomad"
-				nomad["root_ca_file"], nomad["server_spki_sha256"] = "/etc/nomad.d/tls/ca.pem", strings.Repeat("a", 64)
-				policy := boxAdmissionPolicy(t)
-				grants := policy["workload_grants"].(map[string]any)
-				for _, rule := range grants["rules"].([]any) {
-					grants["rules"] = append(grants["rules"].([]any), retiredProfileGrant(rule.(map[string]any)))
-				}
-				doc["admission_policy"] = policy
+				upgradedWithGrants(t, doc, false)
+				delete(doc["execution"].(map[string]any), "runtime_profiles")
 			})
-		}, "shape", "es.json: https with the retired runtime profile control-plane-normal-shell/v1 (where an earlier upgrade left it; migrate-config takes the profile out)"},
+		}, "shape", "es.json: https with the workload identity settings, which current ES refuses " +
+			"(where an earlier upgrade left it; migrate-config takes that out)"},
+		{"es.json still has one of the workload identity settings", func(h *upgradeHost) {
+			writeESConfig(h, func(doc map[string]any) {
+				upgradedWithGrants(t, doc, false)
+				vaultAuth := doc["workload_vault_auth"]
+				deleteSettingsCurrentESRefuses(doc)
+				doc["workload_vault_auth"] = vaultAuth
+			})
+		}, "shape", "es.json: unknown (keys: unexpected ["},
+		{"es.json still has the workload identity settings and an unknown key", func(h *upgradeHost) {
+			writeESConfig(h, func(doc map[string]any) {
+				upgradedWithGrants(t, doc, false)
+				delete(doc["execution"].(map[string]any), "runtime_profiles")
+				doc["extra"] = "x"
+			})
+		}, "shape", "es.json: unknown (keys: unexpected ["},
 		{"es.json has workload grants this upgrade did not write", func(h *upgradeHost) {
 			writeESConfig(h, func(doc map[string]any) {
 				nomad := doc["nomad"].(map[string]any)
@@ -1141,7 +1186,7 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 				rules := policy["workload_grants"].(map[string]any)["rules"].([]any)
 				rules[0].(map[string]any)["artifact_type"] = "static-service"
 				doc["admission_policy"] = policy
-				delete(doc["execution"].(map[string]any), "runtime_profiles")
+				deleteSettingsCurrentESRefuses(doc)
 			})
 		}, "shape", "es.json: unknown (es.json already has an admission_policy other than the workload grants this upgrade writes; it was changed by something other than this upgrade)"},
 		{"the ES binaries are another build", func(h *upgradeHost) {
@@ -1400,10 +1445,19 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 	if _, kept := esConfig["execution"].(map[string]any)["runtime_profiles"]; kept {
 		t.Fatal("the installed es.json still has execution.runtime_profiles")
 	}
+	for _, gone := range []string{"runtime_config", "workload_vault_auth"} {
+		if _, kept := esConfig[gone]; kept {
+			t.Fatalf("the installed es.json still has %s", gone)
+		}
+	}
+	if _, kept := esConfig["execution"].(map[string]any)["spire_workload_api_socket_path"]; kept {
+		t.Fatal("the installed es.json still has execution.spire_workload_api_socket_path")
+	}
 	addRetiredRuntimeProfile(esConfig)
+	addWorkloadIdentitySettings(esConfig)
 	_ = json.Unmarshal(boxStartESConfig(t, "http://127.0.0.1:4646"), &startConfig)
 	if fmt.Sprint(esConfig) != fmt.Sprint(startConfig) {
-		t.Fatalf("apply changed more of es.json than Nomad's address and TLS keys, the retired runtime profile and the workload grants:\n%v\n%v", esConfig, startConfig)
+		t.Fatalf("apply changed more of es.json than Nomad's address and TLS keys, the retired runtime profile, the workload identity settings and the workload grants:\n%v\n%v", esConfig, startConfig)
 	}
 
 	for path, want := range map[string]os.FileMode{
