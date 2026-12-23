@@ -482,6 +482,8 @@ func TestESStartsOnlyUnderTheNewestOwnerPolicy(t *testing.T) {
 		"this ES does not take the rules": {policyDatabase{revisions: func(visit func(controlstate.OwnerPolicyRevision) error) error {
 			return visit(controlstate.OwnerPolicyRevision{Revision: 1, Document: unreadable, Signatures: signatures})
 		}}, "the owner policy in state.dir " + dir + ": revision 1 of the owner policy: rule 1, on line 1, needs its own @id", false},
+		"the next revision was in force": {policyDatabase{floor: func(f controlstate.Floor) controlstate.Floor { f.Value, f.DigestKnown = 2, false; return f }},
+			"the newest owner policy in state.dir " + dir + " is revision 1, and this installation has had revision 2: install the revisions after 1 again with es policy install", false},
 		"a newer revision was in force": {policyDatabase{floor: func(f controlstate.Floor) controlstate.Floor { f.Value, f.DigestKnown = 3, false; return f }},
 			"the newest owner policy in state.dir " + dir + " is revision 1, and this installation has had revision 3: install the revisions after 1 again with es policy install", false},
 		"the floor names another policy": {policyDatabase{floor: func(f controlstate.Floor) controlstate.Floor { f.Digest[0] ^= 1; return f }},
