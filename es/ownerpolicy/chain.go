@@ -88,6 +88,9 @@ func NewChain(installation [32]byte) *Chain {
 	return &Chain{installation: hex.EncodeToString(installation[:])}
 }
 
+// Installation is the ID of the chain's installation, as its policies name it.
+func (c *Chain) Installation() string { return c.installation }
+
 // Current returns the newest revision and its bytes, and false while there is
 // none.
 func (c *Chain) Current() (Document, []byte, bool) {

@@ -433,16 +433,9 @@ func TestARestoredHostGetsItsRevisionsBack(t *testing.T) {
 // failingDatabase is an installation database whose disk fails.
 type failingDatabase struct {
 	controlstate.Database
-	floor, add, installation, list error
+	floor, add, list error
 	// lists is how often the revisions can be read before list ends a read.
 	lists int
-}
-
-func (d *failingDatabase) Installation(ctx context.Context) (controlstate.Installation, error) {
-	if d.installation != nil {
-		return controlstate.Installation{}, d.installation
-	}
-	return d.Database.Installation(ctx)
 }
 
 func (d *failingDatabase) OwnerPolicyRevisions(ctx context.Context, visit func(controlstate.OwnerPolicyRevision) error) error {
@@ -512,9 +505,6 @@ func TestShowSaysWhenTheDatabaseCannotBeRead(t *testing.T) {
 		var stdout, stderr strings.Builder
 		err = esapp.ShowPolicyOf(&failing, 0, &stdout, &stderr)
 		return stdout.String() + stderr.String(), err
-	}
-	if printed, err := show(failingDatabase{installation: disk, lists: 1}); printed != "" || !errors.Is(err, disk) {
-		t.Fatalf("no policy, and the installation cannot be read: %q, %v", printed, err)
 	}
 	h.installFirst(t)
 	for name, failing := range map[string]failingDatabase{"the first read": {list: disk}, "the second read": {list: disk, lists: 1}, "the floor": {floor: disk}} {

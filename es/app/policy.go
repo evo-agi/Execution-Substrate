@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -370,11 +369,7 @@ func showPolicy(ctx context.Context, database controlstate.Database, wanted int6
 	}
 	newest, _, ok := chain.Current()
 	if !ok {
-		installation, err := database.Installation(ctx)
-		if err != nil {
-			return err
-		}
-		return fmt.Errorf("no owner policy is installed: make revision 1 with es policy draft -installation %s", hex.EncodeToString(installation.ID[:]))
+		return fmt.Errorf("no owner policy is installed: make revision 1 with es policy draft -installation %s", chain.Installation())
 	}
 	floor, err := database.Floor(ctx, controlstate.FloorOwnerPolicy)
 	if err != nil {
