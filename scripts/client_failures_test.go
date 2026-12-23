@@ -100,6 +100,10 @@ func TestAdmissionPolicyRefusalsGetTheirOwnCategory(t *testing.T) {
 		{"publish", "413", "request_too_large", inputCategory},
 		{"prepare", "413", "request_too_large", inputCategory},
 		{"submit", "413", "request_too_large", inputCategory},
+		// A run on agent/v1 that asks for more than its owner allows: the
+		// caller asks for less.
+		{"prepare", "403", "resource_limit_exceeded", inputCategory},
+		{"submit", "403", "resource_limit_exceeded", inputCategory},
 	} {
 		got, err := runClientFailuresFunction(t, "client_category_for_http_failure", tc.phase, tc.status, tc.code, `{"code":"`+tc.code+`"}`)
 		if err != nil {
@@ -188,6 +192,48 @@ func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 	}
 }
 
+// Logs or a result over an ES limit stay over it, so neither a retry nor a
+// look at the service helps: the caller runs the work again with less output.
+// Without the codes in the category list, the 4xx fallback would send the
+// caller to check the request.
+func TestOutputOverALimitSaysToRunAgainWithLess(t *testing.T) {
+	const advice = "The run's output is over a limit of ES, so asking again gives the same answer: run it again with less output, as the message says. The files of a result that is too large are still in the host staging folder execution.staging_root_dir/<run_id>. "
+	for _, tc := range []struct{ phase, code string }{{"logs", "logs_too_large"}, {"result", "result_too_large"}} {
+		responsePath := writeClientFailureTextFile(t, "response.json", `{"code":"`+tc.code+`","message":"print less"}`)
+		output, err := runClientFailuresFunction(t, "client_report_http_failure", tc.phase, "409", responsePath)
+		if err != nil {
+			t.Fatalf("report: %v\n%s", err, output)
+		}
+		if !strings.Contains(output, "failure category: execution failure after successful submit\n") || !strings.Contains(output, "message: print less\n") {
+			t.Errorf("%s: output lacks the category or the message:\n%s", tc.code, output)
+		}
+		if next := clientFailureNextStep(t, output); !strings.HasPrefix(next, advice) {
+			t.Errorf("%s: next step = %q, want it to start with %q", tc.code, next, advice)
+		}
+	}
+	other, err := runClientFailuresFunction(t, "client_next_step_for_category", "execution failure after successful submit", "lifecycle")
+	if err != nil {
+		t.Fatalf("next step: %v %s", err, other)
+	}
+	if !strings.HasPrefix(other, "Inspect lifecycle status/logs for the run. ") {
+		t.Errorf("next step of another execution failure = %q", other)
+	}
+
+	// The runbook's matrix names this category by its longer label.
+	requireRunbookAdvice(t, "execution outcome after successful submit",
+		[]string{
+			"or ES refused to return its output because it is over a limit (`409 logs_too_large`, `409 result_too_large`).",
+			"For `409 logs_too_large` and `409 result_too_large`, asking again gives the same answer: run it again with less output, as the message says; the files of a result that is too large are still in the retained staging.",
+		},
+		"operator misuse / invalid input |")
+	requireRunbookAdvice(t, inputCategory,
+		[]string{
+			"or ES refused a run on `agent/v1` that asks for more time, CPU or memory than its owner allows (`403 resource_limit_exceeded`)",
+			"For `resource_limit_exceeded`, ask for at most what its message says.",
+		},
+		"operator misuse / invalid input |")
+}
+
 func TestAdmissionPolicyRefusalNamesTheOperatorsGrantAndItsDiagnostics(t *testing.T) {
 	next, err := runClientFailuresFunction(t, "client_next_step_for_category", policyRefusalCategory, "prepare")
 	if err != nil {
@@ -207,6 +253,7 @@ func TestAdmissionPolicyRefusalNamesTheOperatorsGrantAndItsDiagnostics(t *testin
 		"publish the artifact again without network access under a new intent digest and run that one",
 		"under the same intent digest that publish is refused with artifact_fact_conflict",
 		"the artifact ES just refused",
+		"No grant gives a run on agent/v1 the network yet, so for such a run only publishing again helps.",
 		"Run scripts/70_diagnostics.sh --category policy to collect the bounded diagnostics bundle.",
 		"Governed Execution ES System Bring-Up.md",
 	} {
@@ -224,6 +271,7 @@ func TestAdmissionPolicyRefusalNamesTheOperatorsGrantAndItsDiagnostics(t *testin
 	requireRunbookAdvice(t, policyRefusalCategory,
 		[]string{
 			"otherwise publish the artifact again without network access under a new intent digest, and run that one: under the same intent digest that publish is refused with `artifact_fact_conflict`",
+			"No grant gives a run on `agent/v1` the network yet, so for such a run only publishing again helps.",
 			// O09-2 and check 10's O10-3: what es.log shows for a refusal.
 			"`es.log` shows only a `client_error` line for the prepare or submit, never the reason code.",
 		},

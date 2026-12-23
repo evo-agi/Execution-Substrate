@@ -108,20 +108,24 @@ func TestAgentProfileIsRefusedWhereItDoesNotApply(t *testing.T) {
 		name     string
 		profile  esconfig.AgentRuntimeProfileConfig
 		artifact preparedArtifact
+		timeout  int
 		want     *Error
 	}{
-		{"not enabled", disabled, preparedArtifact{manifest: Manifest{ArtifactType: "static-script"}},
+		{"not enabled", disabled, preparedArtifact{manifest: Manifest{ArtifactType: "static-script"}}, 0,
 			&Error{Status: http.StatusBadRequest, Code: "unsupported_runtime_profile", Message: "runtime profile agent/v1 is not enabled"}},
-		{"another artifact type", enabled, preparedArtifact{manifest: Manifest{ArtifactType: "workspace-archive"}},
+		{"another artifact type", enabled, preparedArtifact{manifest: Manifest{ArtifactType: "workspace-archive"}}, 0,
 			&Error{Status: http.StatusBadRequest, Code: "unsupported_runtime_profile", Message: "runtime profile agent/v1 requires static-script artifacts"}},
-		{"a signed request for the network", enabled, preparedArtifact{manifest: Manifest{ArtifactType: "static-script"}, networkAccess: true},
+		{"a signed request for the network", enabled, preparedArtifact{manifest: Manifest{ArtifactType: "static-script"}, networkAccess: true}, 0,
+			&Error{Status: http.StatusForbidden, Code: "network_access_not_granted", Message: "network access not granted by admission policy"}},
+		{"a signed request for the network, and too much time", enabled, preparedArtifact{manifest: Manifest{ArtifactType: "static-script"}, networkAccess: true}, 901,
 			&Error{Status: http.StatusForbidden, Code: "network_access_not_granted", Message: "network access not granted by admission policy"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := esconfig.ExecutionConfig{BaseImage: "alpine:3.20"}
 			cfg.RuntimeProfiles.Agent = test.profile
 			_, err := resolveExecutionRuntimeProfile(cfg, PrepareRequest{
-				Invocation: ArtifactInvocation{Annotations: agentProfileAnnotation()},
+				TimeoutSeconds: test.timeout,
+				Invocation:     ArtifactInvocation{Annotations: agentProfileAnnotation()},
 			}, test.artifact)
 			if !reflect.DeepEqual(err, test.want) {
 				t.Fatalf("refusal = %+v, want %+v", err, test.want)
@@ -399,6 +403,11 @@ func TestReliableBindingRefusesTheAgentProfile(t *testing.T) {
 	}
 	if bindingJobEnvelopeValid(resolved) {
 		t.Error("the envelope check accepts the agent profile")
+	}
+	for name, want := range map[string]bool{"static-script/default": true, "agent/v1": false, "": false} {
+		if _, ok := bindingExpectedJobEnvelope(name); ok != want {
+			t.Errorf("the binding expects a job envelope for profile %q = %t, want %t", name, ok, want)
+		}
 	}
 
 	ordinary := newAgentRun(t, false)

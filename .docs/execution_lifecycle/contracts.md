@@ -494,8 +494,8 @@ object or scheduler handoff.
 - `invocation.derivation_spec_digest` must be a labeled SHA-256 digest.
 - `invocation.output_id` is required.
 - `invocation.derivation_spec_digest` and `invocation.output_id` are the only currently shared derivation authorization inputs ES compares against aggregate artifact evidence during `:prepare`.
-- `timeout_seconds` must be non-negative.
-- If `resources` is present, CPU must be greater than zero and `memory_mb` must be at least 10, the least memory Nomad registers a task with.
+- `timeout_seconds` must be non-negative and at most 2,147,483,647, on every runtime profile.
+- If `resources` is present, CPU must be greater than zero and `memory_mb` must be at least 10, the least memory Nomad registers a task with. Each is at most 2,147,483,647, on every runtime profile.
 - On `agent/v1`, `timeout_seconds` and `resources` are also held to the owner's maxima, and a value left out means the maximum (section 6, agent runtime profile). The other two profiles have no owner maxima: `timeout_seconds` of zero means no time limit there.
 - If `mode` is present, it must be `sync` or `async`.
 - `invocation.output_id`, every `argv` element, every environment key and value, and every mount target path must not contain `${`, `%{` or a NUL byte. Nomad's client evaluates `${...}` and `%{...}` in each string of a task's driver configuration as an HCL template (with node attributes, node metadata, the task environment and a set of functions), rewrites the escapes `$${` and `%%{`, and replaces `${name}` in environment and meta values; no process can receive a NUL byte. ES refuses such a request with `400 invalid_request` before anything is staged or sent, so the workload receives exactly the strings ES admitted. Other control bytes are passed on as written.
@@ -1217,8 +1217,8 @@ when the profile is enabled:
 | Configuration key | What it bounds | Request field | A request that leaves the field out gets |
 | --- | --- | --- | --- |
 | `max_timeout_seconds` | time from workload start until the supervisor stops it, 1 to 86,400 seconds | `timeout_seconds` (`0` counts as left out) | the maximum |
-| `max_cpu` | CPU in Nomad's MHz, a hard limit, at least 100 | `resources.cpu` | the maximum, when it leaves out `resources` |
-| `max_memory_mb` | memory in MiB without swap, at least 64 | `resources.memory_mb` | the maximum, when it leaves out `resources` |
+| `max_cpu` | CPU in Nomad's MHz, a hard limit, 100 to 2,147,483,647 | `resources.cpu` | the maximum, when it leaves out `resources` |
+| `max_memory_mb` | memory in MiB without swap, 64 to 2,147,483,647 | `resources.memory_mb` | the maximum, when it leaves out `resources` |
 | `max_processes` | processes and threads in the container at one time, 32 to 32,768 | none | the maximum |
 
 - A request above a maximum is refused with `403 resource_limit_exceeded`, on

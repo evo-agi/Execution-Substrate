@@ -14,10 +14,14 @@ import (
 	"testing"
 )
 
-// A Nomad answer that never ends, and counts what is read of it.
-type endlessBody struct{ read int64 }
+// A Nomad answer of 128 MiB, twice what ES may read of it, that counts what is
+// read.
+type longBody struct{ read int64 }
 
-func (body *endlessBody) Read(buffer []byte) (int, error) {
+func (body *longBody) Read(buffer []byte) (int, error) {
+	if body.read >= 128<<20 {
+		return 0, io.EOF
+	}
 	for i := range buffer {
 		buffer[i] = 'x'
 	}
@@ -25,7 +29,7 @@ func (body *endlessBody) Read(buffer []byte) (int, error) {
 	return len(buffer), nil
 }
 
-func (*endlessBody) Close() error { return nil }
+func (*longBody) Close() error { return nil }
 
 func TestLogsAreReturnedWholeOrRefused(t *testing.T) {
 	fetch := func(body io.ReadCloser) ([]byte, *Error) {
@@ -49,13 +53,13 @@ func TestLogsAreReturnedWholeOrRefused(t *testing.T) {
 	if len(got) != 0 || !reflect.DeepEqual(err, refusal) {
 		t.Fatalf("a log of 64 MiB and one byte: %d bytes, %+v, want %+v", len(got), err, refusal)
 	}
-	endless := &endlessBody{}
-	got, err = fetch(endless)
+	long := &longBody{}
+	got, err = fetch(long)
 	if len(got) != 0 || !reflect.DeepEqual(err, refusal) {
-		t.Fatalf("a log without an end: %d bytes, %+v, want %+v", len(got), err, refusal)
+		t.Fatalf("a log of 128 MiB: %d bytes, %+v, want %+v", len(got), err, refusal)
 	}
-	if endless.read != 64<<20+1 {
-		t.Fatalf("ES read %d bytes of a log without an end, want 64 MiB and one", endless.read)
+	if long.read != 64<<20+1 {
+		t.Fatalf("ES read %d bytes of a log of 128 MiB, want 64 MiB and one", long.read)
 	}
 }
 
@@ -74,6 +78,29 @@ var resultLimitCases = []struct {
 		over:   func(t *testing.T, folder string) { writeSizedFile(t, folder, 64<<20-512-1024+1) },
 	},
 	{
+		// The first file is followed by the 512-byte header of a second.
+		name: "bytes with a second file",
+		inside: func(t *testing.T, folder string) {
+			writeSizedFile(t, folder, 64<<20-2*512-1024)
+			writeEmptyFile(t, filepath.Join(folder, "second"))
+		},
+		over: func(t *testing.T, folder string) {
+			writeSizedFile(t, folder, 64<<20-512)
+			writeEmptyFile(t, filepath.Join(folder, "second"))
+		},
+	},
+	{
+		name: "bytes with a folder",
+		inside: func(t *testing.T, folder string) {
+			writeSizedFile(t, folder, 64<<20-2*512-1024)
+			makeFolder(t, filepath.Join(folder, "second"))
+		},
+		over: func(t *testing.T, folder string) {
+			writeSizedFile(t, folder, 64<<20-512)
+			makeFolder(t, filepath.Join(folder, "second"))
+		},
+	},
+	{
 		name:   "files and folders",
 		inside: func(t *testing.T, folder string) { writeEntries(t, folder, 10_000) },
 		over:   func(t *testing.T, folder string) { writeEntries(t, folder, 10_001) },
@@ -85,12 +112,24 @@ var resultLimitCases = []struct {
 	},
 }
 
-func writeSizedFile(t *testing.T, folder string, size int64) {
+func writeEmptyFile(t *testing.T, path string) {
 	t.Helper()
-	path := filepath.Join(folder, "one")
 	if err := os.WriteFile(path, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func makeFolder(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeSizedFile(t *testing.T, folder string, size int64) {
+	t.Helper()
+	path := filepath.Join(folder, "one")
+	writeEmptyFile(t, path)
 	if err := os.Truncate(path, size); err != nil {
 		t.Fatal(err)
 	}
@@ -102,17 +141,13 @@ func writeSizedFile(t *testing.T, folder string, size int64) {
 func writeEntries(t *testing.T, folder string, count int) {
 	t.Helper()
 	nested := filepath.Join(folder, "nested")
-	if err := os.Mkdir(nested, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	makeFolder(t, nested)
 	for i := range count - 1 {
 		parent := folder
 		if i%2 == 0 {
 			parent = nested
 		}
-		if err := os.WriteFile(filepath.Join(parent, fmt.Sprintf("file-%05d", i)), nil, 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeEmptyFile(t, filepath.Join(parent, fmt.Sprintf("file-%05d", i)))
 	}
 }
 

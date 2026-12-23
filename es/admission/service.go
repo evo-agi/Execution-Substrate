@@ -1234,12 +1234,21 @@ func validatePrepareRequest(req *PrepareRequest) *Error {
 	if req.TimeoutSeconds < 0 {
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "timeout_seconds must be non-negative"}
 	}
+	if req.TimeoutSeconds > esconfig.MaximumRunLimit {
+		return aboveRunLimitError("timeout_seconds")
+	}
 	if req.Resources != nil {
 		if req.Resources.CPU <= 0 {
 			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "resources.cpu must be greater than 0"}
 		}
 		if req.Resources.MemoryMB < nomadMinimumMemoryMB {
 			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("resources.memory_mb must be at least %d, the least memory Nomad registers a task with", nomadMinimumMemoryMB)}
+		}
+		if req.Resources.CPU > esconfig.MaximumRunLimit {
+			return aboveRunLimitError("resources.cpu")
+		}
+		if req.Resources.MemoryMB > esconfig.MaximumRunLimit {
+			return aboveRunLimitError("resources.memory_mb")
 		}
 	}
 
@@ -1254,6 +1263,14 @@ func validatePrepareRequest(req *PrepareRequest) *Error {
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invocation.output_id is required"}
 	}
 	return nil
+}
+
+func aboveRunLimitError(field string) *Error {
+	return &Error{
+		Status:  http.StatusBadRequest,
+		Code:    codeInvalidRequest,
+		Message: fmt.Sprintf("%s must be at most %d", field, esconfig.MaximumRunLimit),
+	}
 }
 
 // nomadPassesAsWritten reports whether Nomad hands s to the workload exactly
