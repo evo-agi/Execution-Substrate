@@ -937,7 +937,9 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"Another step fails when `gofmt -l .` names a file or exits with an error, so every Go file of the repository, whatever its build constraints, has to be as `gofmt` of that Go version writes it",
 		"Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256 values, and pulls the container images that the tests run by reviewed digest",
 		"It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker official images on Amazon ECR Public, which serves them under the same digests, and tags each with the name that the tests use",
-		"ECR Public takes one pull a second from a client that has not signed in, so a pull that fails waits and tries again, five tries in all",
+		"When ECR Public refuses a pull, the step asks `mirror.gcr.io/library`, Google's cache of Docker Hub images, for the same digest",
+		"When both refuse, it waits and tries again, five tries in all",
+		"Docker checks what it receives against the digest, so neither registry can serve other content",
 		"It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin file that `scripts/72_supported_local_setup.sh` and `scripts/73_supported_local_proof.sh` check SPIRE against, so CI and those scripts accept the same SPIRE file",
 		"The step reads that file as text and sources no script, because it also writes `GITHUB_PATH` and `GITHUB_ENV`: it runs nothing that the self-check does not hold",
 		"Like the scripts' reader, it refuses the file when any line is not a SHA-256, two spaces and a file name, and wants exactly one line for the SPIRE file; an `es/app` test runs the step's lines next to the scripts' reader on the same pin files and wants the same answer",
@@ -1042,17 +1044,20 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"echo \"$3  $tools/download/$2\" | sha256sum --check --strict",
 		"run: nomad version && vault version",
 		// The whole function that pulls each test image: by its digest, from
-		// the registry that the baseline doc names, tagged as the tests name
-		// it, with the five tries that the doc states.
+		// the two registries that the baseline doc names, in that order,
+		// tagged as the tests name it, with the five tries that the doc
+		// states.
 		"\n          pull() {\n"+
-			"            local image=\"public.ecr.aws/docker/library/$1@$2\" delay\n"+
+			"            local delay registry\n"+
 			"            for delay in 3 6 12 24 0; do\n"+
-			"              if docker pull --quiet \"$image\"; then\n"+
-			"                docker tag \"$image\" \"$1:$3\"\n"+
-			"                return 0\n"+
-			"              fi\n"+
+			"              for registry in public.ecr.aws/docker/library mirror.gcr.io/library; do\n"+
+			"                if docker pull --quiet \"$registry/$1@$2\"; then\n"+
+			"                  docker tag \"$registry/$1@$2\" \"$1:$3\"\n"+
+			"                  return 0\n"+
+			"                fi\n"+
+			"              done\n"+
 			"              if [ \"$delay\" -eq 0 ]; then\n"+
-			"                echo \"::error::could not pull $image in five tries\" >&2\n"+
+			"                echo \"::error::could not pull $1@$2 from either registry in five tries\" >&2\n"+
 			"                return 1\n"+
 			"              fi\n"+
 			"              sleep \"$delay\"\n"+
@@ -3741,6 +3746,10 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"must not define a second persistence phase enum or independent phase algebra",
 		"The private port expresses reliable-submit durable semantics only",
 		"establish-or-load by `ClaimID`, load by `ClaimID`, and compare-and-swap by expected revision",
+		"The same port also carries fresh load, replay-key verification and state transition, seal-use reservation and permit consumption, progress establishment and compare-and-swap",
+		"operational expiry key usability, unverifiable counts and candidate paging, and the replay-object allocation turn",
+		"what the caller learns when a commit outcome is unknown",
+		"SQLite remains the only implementation of this port",
 		"Backup is not part of the common port",
 		"Pure-Model Phase Versus Provider-Effect Facts",
 		"Provider-effect intent is an orthogonal durable fact",
@@ -4083,7 +4092,8 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"later valid distinct mutation may proceed through normal revision and phase rules",
 		"no background rewrite, state deletion, or fabricated replay result is authorized",
 		"unsupported future schema versions fail closed",
-		"claimStore` port remains establish/load/CAS",
+		"The private `claimStore` port carries claim establishment, load and compare-and-swap together with fresh load, replay-key use, progress writes, operational admission, the operational writer turn, operational expiry and replay-object allocation",
+		"SQLite remains the only implementation",
 		"No PostgreSQL-specific type",
 		"The current source repair updates the durable record and codec",
 		"The durable service derives and compares operation descriptors",
@@ -4218,6 +4228,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"global ES configuration, state-path startup wiring",
 		"completed latest-operation source repair preserves the private",
 		"establish/load/CAS `claimStore` port shape",
+		"This port refactoring extends that same port over the custody, admission, handoff, expiry and progress operations listed in section 5",
 		"Later reliable-submit gates remain",
 		"runtime consumption and original-key availability for the now-unwired private v1 binding",
 		"state/store lifecycle and configuration",
@@ -4570,9 +4581,9 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 	storeSource := mustRead(t, "es/admission/internal/reliablesubmit/store.go")
 	claimStoreInterface := docSection(t, storeSource, "type claimStore interface {", "type establishClaimCommand struct {")
 	assertContainsAll(t, "current claimStore port remains establish load CAS", claimStoreInterface,
-		"establishClaim(context.Context, establishClaimCommand)",
-		"loadClaim(context.Context, loadClaimQuery)",
-		"compareAndSwapClaim(context.Context, compareAndSwapClaimCommand)",
+		"establishClaim(ctx context.Context, cmd establishClaimCommand)",
+		"loadClaim(ctx context.Context, query loadClaimQuery)",
+		"compareAndSwapClaim(ctx context.Context, cmd compareAndSwapClaimCommand)",
 	)
 	assertContainsNone(t, "current claimStore port has no backend-specific replay widening", claimStoreInterface,
 		"SQLite",
@@ -4586,7 +4597,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("glob reliable-submit package files: %v", err)
 	}
-	if got, want := len(reliableSubmitFiles), 43; got != want {
+	if got, want := len(reliableSubmitFiles), 47; got != want {
 		t.Fatalf("reliable-submit package inventory has %d files: %v", got, reliableSubmitFiles)
 	}
 	assertContainsAll(t, "reliable-submit package current file set", strings.Join(reliableSubmitFiles, " "),
@@ -4615,6 +4626,10 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"es/admission/internal/reliablesubmit/sqlite_store_test.go",
 		"es/admission/internal/reliablesubmit/sqlite_physical_test.go",
 		"es/admission/internal/reliablesubmit/replay_custody_file.go",
+		"es/admission/internal/reliablesubmit/sqlite_replay_allocation.go",
+		"es/admission/internal/reliablesubmit/sqlite_operational_admission.go",
+		"es/admission/internal/reliablesubmit/sqlite_operational_turn.go",
+		"es/admission/internal/reliablesubmit/sqlite_operational_retention.go",
 		"es/admission/internal/reliablesubmit/replay_custody_file_test.go",
 		"es/admission/internal/reliablesubmit/replay_object_folder_guard_test.go",
 		"es/admission/internal/reliablesubmit/replay_custody_format.go",
@@ -12711,6 +12726,7 @@ func TestRemoteSupportedHostAlphaESConfigTLSPrepSliceIsDocumented(t *testing.T) 
 		"Remote ES Config/TLS Ownership Prep Slice",
 		"`Bounded slice rule`: this slice prepares only ES-readable config/TLS ownership for a later non-root ES step.",
 		"`Temporary compatibility edge`: at that earlier step, the live `es.service` user/group remained `root(default)` while the ES config file and dedicated ES TLS directory were prepared under `root:es` readability for a later de-root slice.",
+		"Those archived records are no proof that a given host is ready and give no permission to change a host.",
 		"The config/TLS, binary-deployment, and writable-state subsections below still describe earlier bounded slices whose own apply summaries intentionally record `root(default)` at those earlier steps.",
 		"preserving the current direct HTTPS/mTLS ES `/health` and `GET /v1/executions:contract` path",
 		"preserving the current SPIRE selector posture, SPIRE socket traversal, and Vault/runtime-helper semantics",
@@ -16085,6 +16101,24 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"### 3. Restart EGS, then ES",
 		"A revocation takes effect only after EGS restarts and then ES restarts.",
 		"Steps 2 and 6 leave `publication.update_revision` as it is.")
+}
+
+func TestReadmeSaysPrepareLeavesMountedArtifactsUnchecked(t *testing.T) {
+	readme := compactText(mustRead(t, "README.md"))
+	assertContainsAll(t, "README prepare and mounted artifacts", readme,
+		"`prepare` runs these checks on the requested package without starting anything; `submit` runs them and then hands the run off.",
+		"For a mount, `prepare` checks only the form of the mount request: its digest, target path and declared target.",
+		"It does not look up a mounted artifact, its signature or a revocation; `submit` does.",
+	)
+	assertContainsNone(t, "README prepare and mounted artifacts", readme,
+		"`prepare` runs these checks without starting anything",
+		"`prepare` runs all the checks",
+		"`prepare` checks mounted artifacts",
+		"`prepare` checks the mounted artifacts",
+		"`prepare` checks a mounted artifact",
+		"`prepare` verifies a mounted artifact",
+		"`prepare` checks the artifact of a mount",
+	)
 }
 
 // workflowSourcing finds source or "." where a shell command starts: at the

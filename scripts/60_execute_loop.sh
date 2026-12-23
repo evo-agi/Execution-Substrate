@@ -50,6 +50,7 @@ OK="false"
 
 RUN_BY_DIGEST="false"
 ARTIFACT_DIGEST_OPTION=""
+SUBMIT_IN_FLIGHT="false"
 
 usage() {
   cat <<'EOF'
@@ -142,6 +143,21 @@ PY
 
 finalize() {
   local exit_code=$?
+  trap '' INT TERM HUP
+  # On macOS /bin/bash 3.2.57, trap '' PIPE here is a no-op when PIPE was
+  # already ignored before the signal; clear it first so setting it re-installs SIG_IGN.
+  trap - PIPE; trap '' PIPE
+  client_cleanup_request_status_files
+
+  if [[ "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
+    FAILED_PHASE="submit"
+    MESSAGE="interrupted before an answer to submit arrived"
+    ERROR_CODE="curl_error"
+    HTTP_STATUS=""
+    FAILURE_CATEGORY="$(client_category_readiness)"
+    NEXT_STEP="$(client_submit_ambiguity_next_step "${FAILURE_CATEGORY}" "No answer to submit arrived, so ES may have started this run.")"
+    OK="false"
+  fi
 
   if [[ "${LOGS_AVAILABLE}" != "true" && -f "${LOGS_PATH}" ]]; then
     LOGS_AVAILABLE="true"
@@ -161,10 +177,16 @@ finalize() {
   fi
 
   write_summary
+  if [[ "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
+    client_print_failure_report "submit" "${FAILURE_CATEGORY}" "${MESSAGE}" "${NEXT_STEP}"
+  fi
   exit "${exit_code}"
 }
 
 trap finalize EXIT
+# A closed output pipe, as when `tee` dies with the signal, must not end the
+# trap with SIGPIPE before it has written summary.json and exited cleanly.
+trap '' PIPE
 
 fail_phase() {
   local phase=$1
@@ -743,20 +765,24 @@ echo "prepare: success"
 
 submit_status=""
 submit_stderr="${WORKDIR}/submit.stderr"
+SUBMIT_IN_FLIGHT="true"
 if curl_json POST "${ES_URL}/v1/executions:submit" "${SUBMIT_JSON_PATH}" "${SUBMIT_RESPONSE_PATH}" "${ES_RESOLVE:-}" "${submit_stderr}" submit_status; then
   :
 else
   curl_exit=$?
+  SUBMIT_IN_FLIGHT="false"
   write_phase_transport_error "submit" "${curl_exit}" "${submit_stderr}" "${ES_URL}/v1/executions:submit"
 fi
 HTTP_STATUS="${submit_status}"
 if [[ "${submit_status}" != "202" ]]; then
+  SUBMIT_IN_FLIGHT="false"
   write_phase_http_error "submit" "${submit_status}" "${SUBMIT_RESPONSE_PATH}" "submit request failed"
 fi
 
 # ES answered 202, so a body that json_get cannot read is a missing run_id:
 # the run may have started, and the loop must say so instead of stopping here.
 RUN_ID="$(json_get "${SUBMIT_RESPONSE_PATH}" 'payload.get("run_id", "")' 2>/dev/null)" || RUN_ID=""
+SUBMIT_IN_FLIGHT="false"
 
 if [[ -z "${RUN_ID}" ]]; then
   submit_ambiguity_next_step="$(client_next_step_for_submit_ambiguity "$(client_category_readiness)")"

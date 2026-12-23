@@ -61,7 +61,7 @@ func operationalTestClaim(t *testing.T, f *operationalStoreFixture, key byte) du
 // row reads every column of a claim row by name.
 func (f *operationalStoreFixture) row(base durableClaimRecord) map[string]any {
 	f.t.Helper()
-	rows, err := f.c.base.store.db.Query(`SELECT * FROM reliable_submit_claims WHERE caller_ref=? AND submit_key_ref=?`,
+	rows, err := f.c.base.sqliteStore().db.Query(`SELECT * FROM reliable_submit_claims WHERE caller_ref=? AND submit_key_ref=?`,
 		base.claim.caller.ref.value, base.claim.submitKey.ref.value)
 	if err != nil {
 		f.t.Fatal(err)
@@ -483,7 +483,7 @@ func TestOperationalExpiryAtEveryRevision(t *testing.T) {
 			}
 			var object string
 			var queued int64
-			if err := f.c.base.store.db.QueryRow(`SELECT object_ref, queued_at_unix_ns FROM reliable_submit_custody_disposal WHERE claim_rowid=?`,
+			if err := f.c.base.sqliteStore().db.QueryRow(`SELECT object_ref, queued_at_unix_ns FROM reliable_submit_custody_disposal WHERE claim_rowid=?`,
 				after["claim_rowid"]).Scan(&object, &queued); err != nil || object != after["envelope_ref"] || queued != after["updated_at_unix_ns"] {
 				t.Fatalf("custody disposal: %q %d %v", object, queued, err)
 			}
@@ -652,7 +652,7 @@ func TestOperationalExpiryRegistryReadFailureRefusesTheCall(t *testing.T) {
 			}
 			before := []map[string]any{f.row(bases[0]), f.row(bases[1]), f.row(bases[2])}
 			reads := 0
-			f.c.base.store.a1ReadBeginAttempt = func(ctx context.Context, conn *sql.Conn) error {
+			f.c.base.sqliteStore().a1ReadBeginAttempt = func(ctx context.Context, conn *sql.Conn) error {
 				reads++
 				if reads == tc.fail {
 					return errors.New("injected registry read failure")
@@ -661,14 +661,14 @@ func TestOperationalExpiryRegistryReadFailureRefusesTheCall(t *testing.T) {
 			}
 			classified := 0
 			if tc.classify {
-				f.c.base.store.expiryKeysReadTest = func() error {
+				f.c.base.sqliteStore().expiryKeysReadTest = func() error {
 					classified++
 					return errors.New("injected registry read failure")
 				}
 			}
 			count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
-			f.c.base.store.a1ReadBeginAttempt = nil
-			f.c.base.store.expiryKeysReadTest = nil
+			f.c.base.sqliteStore().a1ReadBeginAttempt = nil
+			f.c.base.sqliteStore().expiryKeysReadTest = nil
 			if tc.classify && classified != 1 {
 				t.Fatalf("control: the second look ran %d times", classified)
 			}
@@ -788,7 +788,7 @@ func TestOperationalForgedExpiryUnderABorrowProjectsNothing(t *testing.T) {
 			if f.borrow(f.c, f.base, func(a *OperationalAccess, p OperationalProjection) {
 				staged := operationalDriveTo(t, a, p, 4, f.token)
 				if forged {
-					if _, err := f.c.base.store.db.ExecContext(ctx, `UPDATE reliable_submit_claims SET revision=revision+1,
+					if _, err := f.c.base.sqliteStore().db.ExecContext(ctx, `UPDATE reliable_submit_claims SET revision=revision+1,
 updated_at_unix_ns=updated_at_unix_ns+1, retention_state=3, unavailable_at_unix_ns=updated_at_unix_ns+1, unavailable_reason='retention',
 last_mutation_ref=randomblob(32), latest_operation_kind=10, latest_operation_input_digest=randomblob(32) WHERE codec_version=5`); err != nil {
 						t.Fatalf("forged expiry: %v", err)
@@ -968,7 +968,7 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 	}{{"ForgedReceipt", "receipt_ref", 0}, {"ForgedRefusalRecord", "provider_observation_ref", 1}} {
 		t.Run(forged.name, func(t *testing.T) {
 			f, bases := setup(t)
-			forgeStoreClaimColumn(t, f.c.base.store.db, f.row(bases[forged.target])["claim_rowid"].(int64), forged.column)
+			forgeStoreClaimColumn(t, f.c.base.sqliteStore().db, f.row(bases[forged.target])["claim_rowid"].(int64), forged.column)
 			before := snapshot(f, bases)
 			for call := 1; call <= 2; call++ {
 				count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
@@ -988,7 +988,7 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 		// batch. Batches of one still reach every claim behind it, one per
 		// call, and the forged claim is never expired.
 		f, bases := setup(t, 1, 2, 0)
-		forgeStoreClaimColumn(t, f.c.base.store.db, f.row(bases[1])["claim_rowid"].(int64), "provider_observation_ref")
+		forgeStoreClaimColumn(t, f.c.base.sqliteStore().db, f.row(bases[1])["claim_rowid"].(int64), "provider_observation_ref")
 		before := snapshot(f, bases)
 		for call, want := range []struct {
 			count       int
@@ -1024,7 +1024,7 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 			t.Fatal("establish")
 		}
 		f.driveOperational(youngest, 5, "")
-		forgeStoreClaimColumn(t, f.c.base.store.db, f.row(bases[1])["claim_rowid"].(int64), "provider_observation_ref")
+		forgeStoreClaimColumn(t, f.c.base.sqliteStore().db, f.row(bases[1])["claim_rowid"].(int64), "provider_observation_ref")
 		before := f.row(bases[1])
 		youngBefore := f.row(youngest)
 		count, skips, check := f.c.ExpireOperational(ctx, future, 2, f.keys, f.expiryCheck())
@@ -1059,7 +1059,7 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 		// canceled during the check of the next one.
 		f, bases := setup(t, 1, 0, 2)
 		forged := f.row(bases[1])["claim_rowid"].(int64)
-		forgeStoreClaimColumn(t, f.c.base.store.db, forged, "provider_observation_ref")
+		forgeStoreClaimColumn(t, f.c.base.sqliteStore().db, forged, "provider_observation_ref")
 		before := snapshot(f, bases)
 		canceled, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -1088,7 +1088,7 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 		}
 		f.driveOperational(f.base, 5, "")
 		rowid := f.row(f.base)["claim_rowid"].(int64)
-		forgeStoreClaimValue(t, f.c.base.store.db, rowid, "run_ref", bytes.Repeat([]byte{0x5a}, 32), true)
+		forgeStoreClaimValue(t, f.c.base.sqliteStore().db, rowid, "run_ref", bytes.Repeat([]byte{0x5a}, 32), true)
 		forged := f.row(f.base)
 		count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
 		claims := skips.Claims()
@@ -1106,7 +1106,7 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 		f, bases := setup(t, 2, 0, 1)
 		before := snapshot(f, bases)
 		rowid := f.row(bases[2])["claim_rowid"].(int64)
-		forgeStoreClaimValue(t, f.c.base.store.db, rowid, "run_ref", bytes.Repeat([]byte{0x5a}, 32), true)
+		forgeStoreClaimValue(t, f.c.base.sqliteStore().db, rowid, "run_ref", bytes.Repeat([]byte{0x5a}, 32), true)
 		if _, err := f.c.base.store.loadClaim(ctx, loadClaimQuery{claim: bases[2].claim}); !errors.Is(err, errClaimStoreCorrupt) {
 			t.Fatalf("control: the forged claim reads: %v", err)
 		}
@@ -1152,7 +1152,7 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 						purpose int
 						fp      [32]byte
 					}{{keys.bindingID, 1, keys.bindingFP}, {keys.envelopeID, 2, keys.envelopeFP}} {
-						if _, err := f.c.base.store.db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", k.id, k.purpose, k.fp[:]); err != nil {
+						if _, err := f.c.base.sqliteStore().db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", k.id, k.purpose, k.fp[:]); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -1347,7 +1347,7 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 						// refused claim checked is bases[1].
 						if verified && !rewritten && (tc.refused && p.Refused() || !tc.refused && p.Receipt().Valid()) {
 							rewritten = true
-							forgeStoreClaimValues(t, f.c.base.store.db, target["claim_rowid"].(int64), tc.columns, values, false)
+							forgeStoreClaimValues(t, f.c.base.sqliteStore().db, target["claim_rowid"].(int64), tc.columns, values, false)
 						}
 						return verified
 					}, err
@@ -1779,7 +1779,7 @@ latest_operation_input_digest=randomblob(32)`
 	const expiry = step + `, retention_state=3, unavailable_at_unix_ns=updated_at_unix_ns+1, unavailable_reason='retention', latest_operation_kind=10`
 	const refusal = step + `, phase_tag=7, provider_observation_kind=4, provider_observation_ref=randomblob(32),
 provider_observation_at_unix_ns=updated_at_unix_ns+1, latest_operation_kind=9`
-	db := f.c.base.store.db
+	db := f.c.base.sqliteStore().db
 	for _, tc := range []struct {
 		name, statement, refusal string
 		base                     durableClaimRecord
@@ -1854,7 +1854,7 @@ provider_observation_at_unix_ns=updated_at_unix_ns+1, latest_operation_kind=9`
 			s := tc.store
 			before := s.row(tc.base)
 			queued := s.count("SELECT count(*) FROM reliable_submit_custody_disposal")
-			_, err := s.c.base.store.db.ExecContext(ctx, "UPDATE reliable_submit_claims SET "+expiry+", "+tc.column+"="+tc.value+
+			_, err := s.c.base.sqliteStore().db.ExecContext(ctx, "UPDATE reliable_submit_claims SET "+expiry+", "+tc.column+"="+tc.value+
 				" WHERE claim_rowid=?", s.row(tc.base)["claim_rowid"].(int64))
 			if err == nil || !strings.Contains(err.Error(), "invalid operational expiry") {
 				t.Fatalf("raw write: %v", err)
@@ -1865,7 +1865,7 @@ provider_observation_at_unix_ns=updated_at_unix_ns+1, latest_operation_kind=9`
 		})
 	}
 	// Control: the same expiry without the extra column applies there.
-	if _, err := other.c.base.store.db.ExecContext(ctx, "UPDATE reliable_submit_claims SET "+expiry+" WHERE claim_rowid=?",
+	if _, err := other.c.base.sqliteStore().db.ExecContext(ctx, "UPDATE reliable_submit_claims SET "+expiry+" WHERE claim_rowid=?",
 		other.row(fresh)["claim_rowid"].(int64)); err != nil || other.row(fresh)["retention_state"] != int64(3) {
 		t.Fatalf("raw expiry of the established row: %v", err)
 	}
@@ -1913,7 +1913,7 @@ dispatch_at_unix_ns=updated_at_unix_ns+1, latest_operation_kind=5 WHERE claim_ro
 			t.Fatal(err)
 		}
 		before := revoked.row(tc.base)
-		_, err := revoked.c.base.store.db.ExecContext(ctx, "UPDATE reliable_submit_claims SET "+refusal+" WHERE claim_rowid=?",
+		_, err := revoked.c.base.sqliteStore().db.ExecContext(ctx, "UPDATE reliable_submit_claims SET "+refusal+" WHERE claim_rowid=?",
 			before["claim_rowid"].(int64))
 		if err == nil || !strings.Contains(err.Error(), tc.refusal) || !reflect.DeepEqual(before, revoked.row(tc.base)) {
 			t.Fatalf("raw refusal record under a revoked key: %v", err)
@@ -1973,7 +1973,7 @@ updated_at_unix_ns=updated_at_unix_ns+1, latest_operation_input_digest=randomblo
 				}
 			}
 			args := append(append([]any(nil), tc.args...), f.row(f.base)["claim_rowid"].(int64))
-			_, err := f.c.base.store.db.ExecContext(ctx, tc.statement, args...)
+			_, err := f.c.base.sqliteStore().db.ExecContext(ctx, tc.statement, args...)
 			if err == nil {
 				t.Fatal("invalid operational claim write accepted")
 			}
@@ -2201,10 +2201,10 @@ func TestOperationalExpiryRegistryReadFailureAfterASkipReportsTheSkip(t *testing
 	future := time.Now().Add(time.Hour)
 	f, bases := expiryFailureSetup(t, 1, 0, 2)
 	forged := f.row(bases[1])["claim_rowid"].(int64)
-	forgeStoreClaimColumn(t, f.c.base.store.db, forged, "provider_observation_ref")
+	forgeStoreClaimColumn(t, f.c.base.sqliteStore().db, forged, "provider_observation_ref")
 	before := expiryFailureSnapshot(f, bases)
 	reads := 0
-	f.c.base.store.a1ReadBeginAttempt = func(ctx context.Context, conn *sql.Conn) error {
+	f.c.base.sqliteStore().a1ReadBeginAttempt = func(ctx context.Context, conn *sql.Conn) error {
 		reads++
 		if reads == 3 {
 			return errors.New("injected registry read failure")
@@ -2212,7 +2212,7 @@ func TestOperationalExpiryRegistryReadFailureAfterASkipReportsTheSkip(t *testing
 		return beginRead(ctx, conn)
 	}
 	count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
-	f.c.base.store.a1ReadBeginAttempt = nil
+	f.c.base.sqliteStore().a1ReadBeginAttempt = nil
 	claims := skips.Claims()
 	if reads < 3 || count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalUnavailable ||
 		len(claims) != 1 || claims[0].Rowid() != forged || skips.Unverifiable() != 0 {
@@ -2232,10 +2232,10 @@ func TestOperationalExpiryRowReadFailureAfterASkipReportsTheSkip(t *testing.T) {
 	future := time.Now().Add(time.Hour)
 	f, bases := expiryFailureSetup(t, 1, 0, 2)
 	forged := f.row(bases[1])["claim_rowid"].(int64)
-	forgeStoreClaimColumn(t, f.c.base.store.db, forged, "provider_observation_ref")
+	forgeStoreClaimColumn(t, f.c.base.sqliteStore().db, forged, "provider_observation_ref")
 	before := expiryFailureSnapshot(f, bases)
 	loads := 0
-	f.c.base.store.pooledReadTest = &sqlitePooledReadTestHooks{begin: func(ctx context.Context, conn *sql.Conn) error {
+	f.c.base.sqliteStore().pooledReadTest = &sqlitePooledReadTestHooks{begin: func(ctx context.Context, conn *sql.Conn) error {
 		loads++
 		if loads == 2 {
 			return errors.New("injected row read failure")
@@ -2243,7 +2243,7 @@ func TestOperationalExpiryRowReadFailureAfterASkipReportsTheSkip(t *testing.T) {
 		return beginRead(ctx, conn)
 	}}
 	count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
-	f.c.base.store.pooledReadTest = nil
+	f.c.base.sqliteStore().pooledReadTest = nil
 	claims := skips.Claims()
 	if loads < 2 || count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalUnavailable ||
 		len(claims) != 1 || claims[0].Rowid() != forged {
@@ -2268,7 +2268,7 @@ func TestOperationalExpiryRetiredKeysAndAFailedFirstLookRefuse(t *testing.T) {
 			}
 			before := expiryFailureSnapshot(f, bases)
 			reads := 0
-			f.c.base.store.a1ReadBeginAttempt = func(ctx context.Context, conn *sql.Conn) error {
+			f.c.base.sqliteStore().a1ReadBeginAttempt = func(ctx context.Context, conn *sql.Conn) error {
 				reads++
 				if reads == 1 {
 					return errors.New("injected registry read failure")
@@ -2276,7 +2276,7 @@ func TestOperationalExpiryRetiredKeysAndAFailedFirstLookRefuse(t *testing.T) {
 				return beginRead(ctx, conn)
 			}
 			count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
-			f.c.base.store.a1ReadBeginAttempt = nil
+			f.c.base.sqliteStore().a1ReadBeginAttempt = nil
 			if count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalUnavailable || skips.Total() != 0 {
 				t.Fatalf("retired keys, failed first look: count=%d disposition=%d reason=%d claims=%d unverifiable=%d",
 					count, check.Disposition(), check.Reason(), len(skips.Claims()), skips.Unverifiable())
@@ -2302,12 +2302,12 @@ func TestOperationalExpiryKeyInTheWrongPurposeSlotIsCounted(t *testing.T) {
 			var err error
 			switch slot {
 			case "EnvelopeKeyAsBinding":
-				if _, err := f.c.base.store.db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", other.envelopeID, 2, other.envelopeFP[:]); err != nil {
+				if _, err := f.c.base.sqliteStore().db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", other.envelopeID, 2, other.envelopeFP[:]); err != nil {
 					t.Fatal(err)
 				}
 				keys, err = NewPrivateReplayKeys(other.envelopeID, other.envelope[:], f.keys.envelopeID, f.keys.envelope[:])
 			case "BindingKeyAsEnvelope":
-				if _, err := f.c.base.store.db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", other.bindingID, 1, other.bindingFP[:]); err != nil {
+				if _, err := f.c.base.sqliteStore().db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", other.bindingID, 1, other.bindingFP[:]); err != nil {
 					t.Fatal(err)
 				}
 				keys, err = NewPrivateReplayKeys(f.keys.bindingID, f.keys.binding[:], other.bindingID, other.binding[:])
@@ -2334,7 +2334,7 @@ func TestOperationalExpiryPartialRegistryReadRefuses(t *testing.T) {
 			f, bases := expiryFailureSetup(t)
 			before := expiryFailureSnapshot(f, bases)
 			n := 0
-			f.c.base.store.a1ReadAfterFirstKey = func(*sql.Conn) error {
+			f.c.base.sqliteStore().a1ReadAfterFirstKey = func(*sql.Conn) error {
 				n++
 				if n == at {
 					return errors.New("injected failure after the first key")
@@ -2342,7 +2342,7 @@ func TestOperationalExpiryPartialRegistryReadRefuses(t *testing.T) {
 				return nil
 			}
 			count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
-			f.c.base.store.a1ReadAfterFirstKey = nil
+			f.c.base.sqliteStore().a1ReadAfterFirstKey = nil
 			if n < at || count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalUnavailable || skips.Total() != 0 {
 				t.Fatalf("partial read at %d: n=%d count=%d disposition=%d reason=%d skips=%+v", at, n, count, check.Disposition(), check.Reason(), skips)
 			}
@@ -2362,7 +2362,7 @@ func TestOperationalExpiryFailedFirstLookOverAReallyRevokedKeyCounts(t *testing.
 		t.Fatal(err)
 	}
 	reads := 0
-	f.c.base.store.a1ReadBeginAttempt = func(ctx context.Context, conn *sql.Conn) error {
+	f.c.base.sqliteStore().a1ReadBeginAttempt = func(ctx context.Context, conn *sql.Conn) error {
 		reads++
 		if reads == 1 {
 			return errors.New("injected registry read failure")
@@ -2370,7 +2370,7 @@ func TestOperationalExpiryFailedFirstLookOverAReallyRevokedKeyCounts(t *testing.
 		return beginRead(ctx, conn)
 	}
 	count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
-	f.c.base.store.a1ReadBeginAttempt = nil
+	f.c.base.sqliteStore().a1ReadBeginAttempt = nil
 	if count != 0 || check.Disposition() != OperationalNoChange || skips.Unverifiable() != 3 || f.row(bases[2])["retention_state"] != int64(1) {
 		t.Fatalf("count=%d disposition=%d reason=%d skips=%+v", count, check.Disposition(), check.Reason(), skips)
 	}
@@ -2469,7 +2469,7 @@ func TestOperationalForgedExpiryOfEveryClassUnderABorrowProjectsNothing(t *testi
 						want = OperationalExpiredNotAccepted
 					}
 					if forged {
-						if _, err := f.c.base.store.db.ExecContext(ctx, `UPDATE reliable_submit_claims SET revision=revision+1,
+						if _, err := f.c.base.sqliteStore().db.ExecContext(ctx, `UPDATE reliable_submit_claims SET revision=revision+1,
 updated_at_unix_ns=updated_at_unix_ns+1, retention_state=3, unavailable_at_unix_ns=updated_at_unix_ns+1, unavailable_reason='retention',
 last_mutation_ref=randomblob(32), latest_operation_kind=10, latest_operation_input_digest=randomblob(32) WHERE codec_version=5`); err != nil {
 							t.Fatalf("forged expiry: %v", err)
@@ -2512,12 +2512,12 @@ func TestOperationalExpiryUnderAnotherRegisteredKeyCountsTheClaims(t *testing.T)
 			var err error
 			switch which {
 			case "OtherRegisteredEnvelopeKey":
-				if _, err := f.c.base.store.db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", other.envelopeID, 2, other.envelopeFP[:]); err != nil {
+				if _, err := f.c.base.sqliteStore().db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", other.envelopeID, 2, other.envelopeFP[:]); err != nil {
 					t.Fatal(err)
 				}
 				keys, err = NewPrivateReplayKeys(f.keys.bindingID, f.keys.binding[:], other.envelopeID, other.envelope[:])
 			case "OtherRegisteredBindingKey":
-				if _, err := f.c.base.store.db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", other.bindingID, 1, other.bindingFP[:]); err != nil {
+				if _, err := f.c.base.sqliteStore().db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", other.bindingID, 1, other.bindingFP[:]); err != nil {
 					t.Fatal(err)
 				}
 				keys, err = NewPrivateReplayKeys(other.bindingID, other.binding[:], f.keys.envelopeID, f.keys.envelope[:])
