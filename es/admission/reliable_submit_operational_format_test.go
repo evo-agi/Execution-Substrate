@@ -397,6 +397,43 @@ func TestOperationalOriginalBindingAndCustody(t *testing.T) {
 	}
 }
 
+// TestReplayPlanKeepsItsAuthorityObject gives the one authority field of the
+// replay payload a value of its own and checks the bytes against an encoder
+// written for the tests and the value that the reader takes from them. No
+// other authority field is written: a run gets no identity and no Vault.
+func TestReplayPlanKeepsItsAuthorityObject(t *testing.T) {
+	f := makeOperationalFixture(t, "")
+	caller, err := newSyntheticCallerFact(f.domain.caller.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := parsePrivateReplayDelivery(f.raw, caller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, failure := f.service.resolveExecutionForSubmit(context.Background(), request.request)
+	if failure != nil {
+		t.Fatalf("resolve selected fixture: %s", failure.Code)
+	}
+	plan := resolved.plan
+	plan.authority = resolvedAuthorityPlan{runtimeProfileName: "authority-profile"}
+	encoder := privateReplayEncoder{}
+	wire := encoder.plan(plan)
+	if encoder.err != nil {
+		t.Fatal(encoder.err)
+	}
+	if want := operationalVectorObject([]byte("authority-profile")); !bytes.Contains(wire, want) {
+		t.Errorf("the plan does not hold the authority object %x", want)
+	}
+	facts, err := (&privateReplayReader{}).plan(wire)
+	if err != nil {
+		t.Fatalf("read the plan back: %v", err)
+	}
+	if facts.authority != plan.authority {
+		t.Errorf("read back the authority %+v, want %+v", facts.authority, plan.authority)
+	}
+}
+
 func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 	t.Run("complete signed v2 outer wire and PB1 commitment", func(t *testing.T) {
 		f := makeOperationalFixture(t, "")
