@@ -5,6 +5,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	"execution-substrate/ags/api"
@@ -55,7 +56,11 @@ func serverRoutePatterns(t *testing.T) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches := regexp.MustCompile(`(?m)^[ \t]*mux\.HandleFunc\("([^"]+)"`).FindAllStringSubmatch(string(source), -1)
+	text := string(source)
+	matches := regexp.MustCompile(`(?m)^[ \t]*mux\.HandleFunc\("([^"]+)"`).FindAllStringSubmatch(text, -1)
+	if handles := strings.Count(text, "mux.Handle"); handles != len(matches) {
+		t.Fatalf("server.go has %d mux.Handle route registrations but only %d are written as mux.HandleFunc(\"METHOD /path\", ...); write every route that way and add it to the table", handles, len(matches))
+	}
 	patterns := make([]string, len(matches))
 	for i, match := range matches {
 		patterns[i] = match[1]

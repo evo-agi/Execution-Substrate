@@ -12,9 +12,9 @@ import (
 
 // TestEGSNoncedTrustModelRouteMatchesTheContractPath checks that GET
 // contract.NoncedTrustModelPath with a valid nonce answers 200 after one
-// signer call and its body contains a trust_model object. The server
-// registers a path literal while clients read the contract constant, so a
-// request on the constant's path checks that the two name the same route.
+// signer call with a trust_model object in the body; it looks for
+// "trust_model" because the v1 answer uses the same signer and has no such
+// field.
 func TestEGSNoncedTrustModelRouteMatchesTheContractPath(t *testing.T) {
 	signer := &countingSigner{}
 	server := api.NewServer(contract.RuntimeTrustPolicy{}, contract.PublicationMetadata{UpdateRevision: 1}, signer, testBootstrapIssuer, func() bool { return true })
