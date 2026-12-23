@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	"execution-substrate/es/controlstate"
-	"execution-substrate/internal/testutil"
 )
 
 // TestDecisionRecordContractNamesWhatTheCodeWrites holds the tables and the
@@ -32,9 +31,12 @@ func TestDecisionRecordContractNamesWhatTheCodeWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	section := testutil.CompactSection(t, string(contents), "\n## 5C. ", "\n## 6. ")
-	_, raw, _ := strings.Cut(string(contents), "\n## 5C. ")
-	raw, _, _ = strings.Cut(raw, "\n## 6. ")
+	_, raw, starts := strings.Cut(string(contents), "\n## 5C. ")
+	raw, _, ends := strings.Cut(raw, "\n## 6. ")
+	if !starts || !ends {
+		t.Fatal("contracts.md has no section 5C before section 6")
+	}
+	section := strings.Join(strings.Fields(raw), " ")
 
 	entry := storedFullEntry(t)
 	fields := contractTable(t, raw, "| Field | What it holds |")
