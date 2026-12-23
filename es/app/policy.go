@@ -362,7 +362,7 @@ func showCommand(flags *flag.FlagSet) func() (stateWork, error) {
 			if err != nil {
 				return err
 			}
-			newest, document, ok := chain.Current()
+			newest, _, ok := chain.Current()
 			if !ok {
 				installation, err := database.Installation(ctx)
 				if err != nil {
@@ -374,21 +374,24 @@ func showCommand(flags *flag.FlagSet) func() (stateWork, error) {
 			if err != nil {
 				return err
 			}
-			shown := newest
+			if wanted == 0 {
+				wanted = newest.Revision
+			}
 			if wanted > newest.Revision {
 				return fmt.Errorf("revision %d is not installed: the newest is %d", wanted, newest.Revision)
 			}
-			if wanted != 0 && wanted != newest.Revision {
-				if err := database.OwnerPolicyRevisions(ctx, func(stored controlstate.OwnerPolicyRevision) error {
-					if stored.Revision != wanted {
-						return nil
-					}
+			var document []byte
+			if err := database.OwnerPolicyRevisions(ctx, func(stored controlstate.OwnerPolicyRevision) error {
+				if stored.Revision == wanted {
 					document = stored.Document
-					shown, err = ownerpolicy.Decode(document)
-					return err
-				}); err != nil {
-					return err
 				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			shown, err := ownerpolicy.Decode(document)
+			if err != nil {
+				return err
 			}
 			if _, err := stdout.Write(document); err != nil {
 				return fmt.Errorf("write the policy: %w", err)
