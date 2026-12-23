@@ -8,17 +8,22 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"execution-substrate/internal/callerauth"
 )
 
-func validTestConfig(t *testing.T) Config {
-	t.Helper()
+func testEd25519Key() ed25519.PrivateKey {
 	seed := make([]byte, ed25519.SeedSize)
 	for i := range seed {
 		seed[i] = byte(i + 1)
 	}
-	key := ed25519.NewKeyFromSeed(seed)
+	return ed25519.NewKeyFromSeed(seed)
+}
+
+func validTestConfig(t *testing.T) Config {
+	t.Helper()
+	key := testEd25519Key()
 	return Config{
 		HTTP:          HTTPConfig{BindAddress: "127.0.0.1", Port: 8444, ReadTimeoutSeconds: 5, WriteTimeoutSeconds: 5, ShutdownTimeoutSeconds: 5},
 		TLS:           TLSConfig{CertFile: "/etc/ags/tls/server.pem", KeyFile: "/etc/ags/tls/server-key.pem", ClientCAFile: "/etc/ags/tls/client-ca.pem"},
@@ -35,9 +40,113 @@ func validTestConfig(t *testing.T) Config {
 		Signer: SignerConfig{
 			Algorithm:     "ed25519",
 			KeyID:         "ags-artifact-fact-signer",
-			PrivateKeyHex: hex.EncodeToString(seed),
+			PrivateKeyHex: hex.EncodeToString(key.Seed()),
 			PublicKeyHex:  hex.EncodeToString(key.Public().(ed25519.PublicKey)),
 		},
+	}
+}
+
+// Validate refuses each missing or malformed setting, and admits its boundaries.
+func TestValidateChecksEverySettingAndItsBoundaries(t *testing.T) {
+	const blank = "   "
+	for _, tc := range []struct {
+		name string
+		edit func(*Config)
+		want string
+	}{
+		{"blank bind address", func(c *Config) { c.HTTP.BindAddress = blank }, "http.bind_address is required"},
+		{"negative port", func(c *Config) { c.HTTP.Port = -1 }, "http.port must be between 0 and 65535"},
+		{"port 0", func(c *Config) { c.HTTP.Port = 0 }, ""},
+		{"port 65535", func(c *Config) { c.HTTP.Port = 65535 }, ""},
+		{"port 65536", func(c *Config) { c.HTTP.Port = 65536 }, "http.port must be between 0 and 65535"},
+		{"zero read timeout", func(c *Config) { c.HTTP.ReadTimeoutSeconds = 0 }, "http.read_timeout_seconds must be greater than 0"},
+		{"zero write timeout", func(c *Config) { c.HTTP.WriteTimeoutSeconds = 0 }, "http.write_timeout_seconds must be greater than 0"},
+		{"zero shutdown timeout", func(c *Config) { c.HTTP.ShutdownTimeoutSeconds = 0 }, "http.shutdown_timeout_seconds must be greater than 0"},
+		{"blank TLS cert", func(c *Config) { c.TLS.CertFile = blank }, "tls.cert_file is required"},
+		{"blank TLS key", func(c *Config) { c.TLS.KeyFile = blank }, "tls.key_file is required"},
+		{"blank TLS client CA", func(c *Config) { c.TLS.ClientCAFile = blank }, "tls.client_ca_file is required"},
+		{"blank bootstrap issuer", func(c *Config) { c.Security.BootstrapIssuerCommonName = blank }, "security.bootstrap_issuer_common_name is required"},
+		{"blank registry URL", func(c *Config) { c.Dependencies.ArtifactRegistry.BaseURL = blank }, "dependencies.artifact_registry.base_url is required"},
+		{"http registry URL", func(c *Config) { c.Dependencies.ArtifactRegistry.BaseURL = "http://ars.internal:8443" }, "dependencies.artifact_registry.base_url must be a valid absolute https URL"},
+		{"registry URL without host", func(c *Config) { c.Dependencies.ArtifactRegistry.BaseURL = "https:///path" }, "dependencies.artifact_registry.base_url must be a valid absolute https URL"},
+		{"malformed registry URL", func(c *Config) { c.Dependencies.ArtifactRegistry.BaseURL = "https://%zz" }, "dependencies.artifact_registry.base_url must be a valid absolute https URL"},
+		{"blank registry server name", func(c *Config) { c.Dependencies.ArtifactRegistry.ServerName = blank }, "dependencies.artifact_registry.server_name is required"},
+		{"blank registry client cert", func(c *Config) { c.Dependencies.ArtifactRegistry.ClientCertFile = blank }, "dependencies.artifact_registry.client_cert_file is required"},
+		{"blank registry client key", func(c *Config) { c.Dependencies.ArtifactRegistry.ClientKeyFile = blank }, "dependencies.artifact_registry.client_key_file is required"},
+		{"blank registry root CA", func(c *Config) { c.Dependencies.ArtifactRegistry.RootCAFile = blank }, "dependencies.artifact_registry.root_ca_file is required"},
+		{"zero registry timeout", func(c *Config) { c.Dependencies.ArtifactRegistry.TimeoutSeconds = 0 }, "dependencies.artifact_registry.timeout_seconds must be greater than 0"},
+		{"wrong signer algorithm", func(c *Config) { c.Signer.Algorithm = "ed448" }, "signer.algorithm must be ed25519"},
+		{"blank key id", func(c *Config) { c.Signer.KeyID = blank }, "signer.key_id is required"},
+		{"blank private key", func(c *Config) { c.Signer.PrivateKeyHex = blank }, "signer.private_key_hex is required"},
+		{"private key not hex", func(c *Config) { c.Signer.PrivateKeyHex = "zz" }, "signer.private_key_hex must be valid hex"},
+		{"private key of 33 bytes", func(c *Config) { c.Signer.PrivateKeyHex = strings.Repeat("00", 33) }, "signer.private_key_hex must be a 32-byte seed or 64-byte private key"},
+		{"64-byte private key", func(c *Config) { c.Signer.PrivateKeyHex = hex.EncodeToString(testEd25519Key()) }, ""},
+		{"blank public key", func(c *Config) { c.Signer.PublicKeyHex = blank }, "signer.public_key_hex is required"},
+		{"public key not hex", func(c *Config) { c.Signer.PublicKeyHex = "zz" }, "signer.public_key_hex must be valid hex"},
+		{"public key of 31 bytes", func(c *Config) { c.Signer.PublicKeyHex = strings.Repeat("ab", 31) }, "signer.public_key_hex must be a 32-byte Ed25519 public key"},
+		{"public key of 33 bytes", func(c *Config) { c.Signer.PublicKeyHex = strings.Repeat("ab", 33) }, "signer.public_key_hex must be a 32-byte Ed25519 public key"},
+		{"public key of small order", func(c *Config) { c.Signer.PublicKeyHex = strings.Repeat("00", ed25519.PublicKeySize) }, "signer.public_key_hex is a key anyone can sign for"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig(t)
+			tc.edit(&cfg)
+			err := cfg.Validate()
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("Validate = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate = %v, want an error containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// Load refuses bad input and propagates validation.
+func TestLoadChecksItsInputAndValidation(t *testing.T) {
+	encoded, err := json.Marshal(validTestConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string, data []byte) string {
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	invalid := validTestConfig(t)
+	invalid.HTTP.Port = 70000
+	invalidJSON, err := json.Marshal(invalid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{"empty path", "", "config path is required"},
+		{"blank path", "   ", "config path is required"},
+		{"missing file", filepath.Join(t.TempDir(), "missing.json"), "open config"},
+		{"trailing data", write("trailing.json", append(append([]byte{}, encoded...), []byte("{}")...)), "trailing data"},
+		{"invalid field", write("invalid.json", invalidJSON), "http.port must be between 0 and 65535"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(tc.path); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Load = %v, want an error containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// The configured timeouts are durations of seconds.
+func TestTimeoutAccessorsAreSeconds(t *testing.T) {
+	cfg := validTestConfig(t)
+	if cfg.ReadTimeout() != 5*time.Second || cfg.WriteTimeout() != 5*time.Second || cfg.ShutdownTimeout() != 5*time.Second {
+		t.Fatalf("timeouts = %v, %v, %v, want 5s each", cfg.ReadTimeout(), cfg.WriteTimeout(), cfg.ShutdownTimeout())
 	}
 }
 

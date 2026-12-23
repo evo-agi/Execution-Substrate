@@ -456,6 +456,8 @@ func TestAGSReadsNoFieldOfALongerRegistryAnswer(t *testing.T) {
 		"healthy document, padding, then text past bound":   {healthy + strings.Repeat(" ", 70<<10) + "not json", false},
 		"healthy document, padding, then text within bound": {healthy + strings.Repeat(" ", 1<<10) + "not json", false},
 		"healthy fields, then a ready of the wrong type":    {`{"status":"healthy","ready":true,"ready":"yes"}`, false},
+		"healthy status, not ready":                         {`{"status":"healthy","ready":false}`, false},
+		"not healthy status, ready":                         {`{"status":"degraded","ready":true}`, false},
 	} {
 		client := &dependencyClient{
 			baseURL: mustParseURL(t, "https://registry.invalid"),
