@@ -27,7 +27,7 @@ import (
 // --fail-with-body, and appends each request, with its JSON body and the
 // client certificate and key it names, to the file STUB_CURL_LOG names.
 const stubCurlProgram = `#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 
 args = sys.argv[1:]
 output = None
@@ -73,6 +73,12 @@ while index < len(args):
 path = "/" + url.split("://", 1)[1].split("/", 1)[1]
 with open(os.environ["STUB_CURL_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps({"method": method, "path": path, "body": body, "cert": cert, "key": key, "connect_timeout": connect_timeout, "max_time": max_time}) + "\n")
+
+if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_HANG_MARKER"):
+    with open(os.environ["STUB_SUBMIT_HANG_MARKER"], "w", encoding="utf-8") as marker:
+        marker.write("submit request arrived\n")
+    while True:
+        time.sleep(1)
 
 if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_CURL_EXIT"):
     detail = os.environ.get("STUB_SUBMIT_STDERR", "")
@@ -316,6 +322,7 @@ type executeLoopSummary struct {
 	OK                   bool   `json:"ok"`
 	FailedPhase          string `json:"failed_phase"`
 	FailureCategory      string `json:"failure_category"`
+	Message              string `json:"message"`
 	ErrorCode            string `json:"error_code"`
 	NextStep             string `json:"next_step"`
 	ArtifactDigest       string `json:"artifact_digest"`

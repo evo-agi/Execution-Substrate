@@ -303,6 +303,32 @@ write_phase_transport_error() {
   fail_phase "${phase}" "${detail}" "curl_error" "" "${category}" "${next_step}"
 }
 
+handle_submit_interrupt() {
+  local signal=$1
+  local code=$2
+  local message
+  local category
+  local next_step
+
+  trap '' INT TERM
+  message="$(client_submit_interrupt_message)"
+  category="$(client_category_readiness)"
+  next_step="$(client_submit_interrupt_next_step)"
+  FAILED_PHASE="submit"
+  MESSAGE="${message}"
+  ERROR_CODE="curl_error"
+  HTTP_STATUS=""
+  FAILURE_CATEGORY="${category}"
+  NEXT_STEP="${next_step}"
+  OK="false"
+  client_print_failure_report "submit" "${category}" "${message}" "${next_step}"
+  write_summary
+  trap - EXIT
+  trap - "${signal}"
+  kill -"${signal}" "$$"
+  exit "${code}"
+}
+
 fail_local_phase() {
   local phase=$1
   local category=$2
@@ -743,6 +769,8 @@ echo "prepare: success"
 
 submit_status=""
 submit_stderr="${WORKDIR}/submit.stderr"
+trap 'handle_submit_interrupt INT 130' INT
+trap 'handle_submit_interrupt TERM 143' TERM
 if curl_json POST "${ES_URL}/v1/executions:submit" "${SUBMIT_JSON_PATH}" "${SUBMIT_RESPONSE_PATH}" "${ES_RESOLVE:-}" "${submit_stderr}" submit_status; then
   :
 else
@@ -757,6 +785,7 @@ fi
 # ES answered 202, so a body that json_get cannot read is a missing run_id:
 # the run may have started, and the loop must say so instead of stopping here.
 RUN_ID="$(json_get "${SUBMIT_RESPONSE_PATH}" 'payload.get("run_id", "")' 2>/dev/null)" || RUN_ID=""
+trap - INT TERM
 
 if [[ -z "${RUN_ID}" ]]; then
   submit_ambiguity_next_step="$(client_next_step_for_submit_ambiguity "$(client_category_readiness)")"

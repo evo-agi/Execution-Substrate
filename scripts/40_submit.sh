@@ -31,13 +31,33 @@ tmp_response="$(mktemp)"
 tmp_stderr="$(mktemp)"
 trap 'rm -f "${tmp_response}" "${tmp_stderr}"' EXIT
 
+handle_submit_interrupt() {
+  local signal=$1
+  local code=$2
+
+  trap '' INT TERM
+  if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
+    cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null || true
+  fi
+  client_report_submit_interrupt "${PHASE}"
+  trap - "${signal}"
+  kill -"${signal}" "$$"
+  exit "${code}"
+}
+
 client_print_request_line POST "${SUBMIT_URL}" "${SUBMIT_JSON}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}"
 
 submit_status=""
+submit_request_ok="false"
+trap 'handle_submit_interrupt INT 130' INT
+trap 'handle_submit_interrupt TERM 143' TERM
 if client_run_request POST "${SUBMIT_URL}" "${SUBMIT_JSON}" "${tmp_response}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}" "${tmp_stderr}" submit_status; then
-  :
+  submit_request_ok="true"
 else
   curl_exit=$?
+fi
+trap - INT TERM
+if [[ "${submit_request_ok}" != "true" ]]; then
   if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
     cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null || true
   fi

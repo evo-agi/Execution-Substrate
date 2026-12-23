@@ -144,8 +144,10 @@ client_next_step_for_category() {
   local category=$1
   local phase=${2:-}
   # An optional cause narrows a category whose advice depends on its code:
-  # the HTTP service code logs_unavailable, or curl_certificate_verify.
+  # the HTTP service code logs_unavailable, or the curl certificate-verify
+  # causes curl_certificate_verify and curl_certificate_verify_60.
   local cause=${3:-}
+  local certificate_verify_note=""
   local reference
   local diagnostics
 
@@ -176,8 +178,11 @@ client_next_step_for_category() {
       printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"
       ;;
     "$(client_category_input)")
-      if [[ "${cause}" == "curl_certificate_verify" ]]; then
-        printf '%s\n' "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator. Retry ${phase} once the certificate verifies. ${diagnostics} ${reference}"
+      if [[ "${cause}" == "curl_certificate_verify" || "${cause}" == "curl_certificate_verify_60" ]]; then
+        if [[ "${cause}" == "curl_certificate_verify_60" ]]; then
+          certificate_verify_note=" If curl names no reason, also check that your own CALLER_CERT has not expired."
+        fi
+        printf '%s\n' "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator.${certificate_verify_note} Retry ${phase} once the certificate verifies. ${diagnostics} ${reference}"
       else
         printf '%s\n' "Check request JSON, env vars, readable file paths, and run_id values before retrying ${phase}. For artifact_fact_conflict, retrying unchanged is refused again: the artifact registry keeps the first registration of an artifact digest, and the digest comes from the payload, the artifact type, the intent digest and the publisher, so only your own earlier publication of the same artifact holds it. Publish under a new intent digest, or change the payload or the artifact type. Use the artifact already registered only if its signed claims are the ones you need; if ES refused it, publish under a new intent digest. ${diagnostics} ${reference}"
       fi
@@ -204,6 +209,26 @@ client_submit_ambiguity_next_step() {
 
 client_next_step_for_submit_ambiguity() {
   client_submit_ambiguity_next_step "$1" "ES may have started this run, because it could not confirm whether Nomad took the job."
+}
+
+client_submit_interrupt_message() {
+  printf '%s\n' "interrupted before an answer to submit arrived"
+}
+
+client_submit_interrupt_next_step() {
+  client_submit_ambiguity_next_step "$(client_category_readiness)" "No answer to submit arrived, so ES may have started this run."
+}
+
+client_report_submit_interrupt() {
+  local phase=$1
+  local message
+  local category
+  local next_step
+
+  message="$(client_submit_interrupt_message)"
+  category="$(client_category_readiness)"
+  next_step="$(client_submit_interrupt_next_step)"
+  client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}"
 }
 
 client_trimmed_file() {
@@ -542,7 +567,11 @@ client_next_step_for_transport_failure() {
     return 0
   fi
   if client_transport_failure_is_certificate_verify_failure "${curl_exit}"; then
-    client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify"
+    if [[ "${curl_exit}" == "60" ]]; then
+      client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify_60"
+    else
+      client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify"
+    fi
     return 0
   fi
   client_next_step_for_category "${category}" "${phase}"

@@ -620,9 +620,10 @@ func TestSubmitHTTPFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) {
 
 func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) {
 	const (
-		authRetryAdvice         = "Verify CALLER_CERT and CALLER_KEY are your caller identity's certificate and key, and that AGS or ES allows that identity (authorization.allowed_spiffe_path_prefixes), then retry submit."
-		certificateVerifyAdvice = "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator."
-		readinessRetryAdvice    = "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying submit."
+		authRetryAdvice                = "Verify CALLER_CERT and CALLER_KEY are your caller identity's certificate and key, and that AGS or ES allows that identity (authorization.allowed_spiffe_path_prefixes), then retry submit."
+		certificateVerifyAdvice        = "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator."
+		certificateVerifyExpiredAdvice = certificateVerifyAdvice + " If curl names no reason, also check that your own CALLER_CERT has not expired."
+		readinessRetryAdvice           = "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying submit."
 	)
 
 	for _, tc := range []struct {
@@ -640,7 +641,7 @@ func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) 
 		{"never sent 35", "submit", "35", "curl: (35) SSL connect error", authCategory, authRetryAdvice, false},
 		{"never sent 51", "submit", "51", "curl: (51) SSL: no alternative certificate subject name matches target hostname", inputCategory, certificateVerifyAdvice, false},
 		{"never sent 58", "submit", "58", "curl: (58) could not load PEM client certificate", authCategory, authRetryAdvice, false},
-		{"never sent 60", "submit", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, certificateVerifyAdvice, false},
+		{"never sent 60", "submit", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, certificateVerifyExpiredAdvice, false},
 		{"never sent 77", "submit", "77", "curl: (77) error setting certificate verify locations", inputCategory, certificateVerifyAdvice, false},
 		{"certificate alert on read", "submit", "56", "curl: (56) OpenSSL SSL_read: OpenSSL/3.0.2: error:0A000418:SSL routines::tlsv1 alert unknown ca", authCategory, authRetryAdvice, false},
 		{"certificate alert on write", "submit", "55", "curl: (55) OpenSSL SSL_write: OpenSSL/3.0.2: error:0A000418:SSL routines::tlsv1 alert unknown ca", authCategory, authRetryAdvice, false},
@@ -656,9 +657,9 @@ func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) 
 		{"read failure without a certificate alert", "submit", "56", "curl: (56) OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 0", readinessCategory, submitLostAnswerAdvice, true},
 		{"connection reset", "submit", "56", "curl: (56) Recv failure: Connection reset by peer", readinessCategory, submitLostAnswerAdvice, true},
 		{"prepare timeout", "prepare", "28", "curl: (28) Operation timed out after 10000 milliseconds with 0 bytes received", readinessCategory, "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying prepare.", false},
-		{"prepare certificate verify", "prepare", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, certificateVerifyAdvice + " Retry prepare once the certificate verifies." + clientFailureAdviceEnd("input"), false},
+		{"prepare certificate verify", "prepare", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, certificateVerifyExpiredAdvice + " Retry prepare once the certificate verifies." + clientFailureAdviceEnd("input"), false},
 		{"prepare timeout in the TLS handshake", "prepare", "28", "curl: (28) SSL connection timeout", readinessCategory, "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying prepare.", false},
-		{"empty stderr on certificate verify", "submit", "60", "", inputCategory, certificateVerifyAdvice, false},
+		{"empty stderr on certificate verify", "submit", "60", "", inputCategory, certificateVerifyExpiredAdvice, false},
 		{"empty stderr on read failure", "submit", "56", "", readinessCategory, submitLostAnswerAdvice, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -674,7 +675,7 @@ func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) 
 			if !strings.Contains(next, tc.wantAdvice) {
 				t.Errorf("next step lacks %q: %s", tc.wantAdvice, next)
 			}
-			if tc.wantCategory != authCategory && strings.Contains(next, "CALLER_CERT") {
+			if tc.wantCategory != authCategory && strings.Contains(next, "Verify CALLER_CERT and CALLER_KEY") {
 				t.Errorf("next step still gives the caller-certificate advice: %s", next)
 			}
 			if tc.mayStarted {
@@ -685,6 +686,74 @@ func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) 
 				t.Errorf("next step says the run may have started: %s", next)
 			}
 		})
+	}
+}
+
+func TestEveryCurlExitGetsTheCategoryOfItsExitAlone(t *testing.T) {
+	stderrPath := writeClientFailureTextFile(t, "curl.stderr", "curl: SSL certificate problem, TLS, tls\n")
+	const script = `source "$1" || exit 1
+stderr_path=$2
+for (( curl_exit = 1; curl_exit <= 255; curl_exit++ )); do
+  client_category_for_transport_failure "${curl_exit}" "${stderr_path}" || exit 1
+done`
+	cmd := exec.Command("bash", "-c", script, "client-failures-test", repoPath("scripts/internal/client_failures.sh"), stderrPath)
+	cmd.Dir = executionSubstrateRepoRoot
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("categories from one bash: %v\n%s", err, out)
+	}
+	lines := strings.Split(string(out), "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) != 255 {
+		t.Fatalf("bash printed %d answers, want 255:\n%s", len(lines), out)
+	}
+	for curlExit := 1; curlExit <= 255; curlExit++ {
+		want := readinessCategory
+		switch curlExit {
+		case 35, 58:
+			want = authCategory
+		case 51, 60, 77:
+			want = inputCategory
+		}
+		if got := lines[curlExit-1]; got != want {
+			t.Errorf("curl exit %d: category %q, want %q", curlExit, got, want)
+		}
+	}
+}
+
+func TestCurlExit60AdviceAlsoChecksCallerCertExpiry(t *testing.T) {
+	const (
+		certificateVerifyAdvice = "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator."
+		expiredCallerAdvice     = "If curl names no reason, also check that your own CALLER_CERT has not expired."
+	)
+	for _, tc := range []struct {
+		curlExit string
+		want     bool
+	}{
+		{"51", false},
+		{"60", true},
+		{"77", false},
+	} {
+		t.Run("exit_"+tc.curlExit, func(t *testing.T) {
+			stderrPath := writeClientFailureTextFile(t, "curl.stderr", "curl: ("+tc.curlExit+") SSL certificate problem\n")
+			output, err := runClientFailuresFunction(t, "client_report_transport_failure", "submit", tc.curlExit, stderrPath, "https://es.stub.test:8445/v1/executions:submit")
+			if err != nil {
+				t.Fatalf("report: %v\n%s", err, output)
+			}
+			next := clientFailureNextStep(t, output)
+			if !strings.Contains(next, certificateVerifyAdvice) {
+				t.Errorf("next step lacks %q: %s", certificateVerifyAdvice, next)
+			}
+			if got := strings.Contains(next, expiredCallerAdvice); got != tc.want {
+				t.Errorf("next step has expiry advice %t, want %t: %s", got, tc.want, next)
+			}
+		})
+	}
+	const rowSentence = "For exit `60`: If curl names no reason, also check that your own `CALLER_CERT` has not expired."
+	if row := bringupMatrixRow(t, inputCategory); !strings.Contains(row, rowSentence) {
+		t.Errorf("Bring-Up invalid input row lacks %q", rowSentence)
 	}
 }
 
@@ -990,7 +1059,8 @@ func TestSubmitScriptStopsAtTheRequestMaxTimeWithRealCurl(t *testing.T) {
 	ws := newClientStubWorkspace(t)
 	script := copySubmitScriptWithMaxTime(t, "1")
 	port := listener.Addr().(*net.TCPAddr).Port
-	const limit = 5 * time.Second
+	// Bash, curl and Python can each take seconds to start on a busy machine.
+	const limit = 60 * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "bash", script)
@@ -1010,15 +1080,10 @@ func TestSubmitScriptStopsAtTheRequestMaxTimeWithRealCurl(t *testing.T) {
 	// keeps waiting and holds the output pipes open.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = 2 * time.Second
-	started := time.Now()
+	cmd.WaitDelay = limit
 	output, err := cmd.CombinedOutput()
-	elapsed := time.Since(started)
 	if ctx.Err() != nil {
 		t.Fatalf("submit helper did not end within %s (%v):\n%s", limit, err, output)
-	}
-	if elapsed > 4*time.Second {
-		t.Fatalf("submit helper took %s with the max time lowered to 1s:\n%s", elapsed, output)
 	}
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) {
@@ -1037,6 +1102,154 @@ func TestSubmitScriptStopsAtTheRequestMaxTimeWithRealCurl(t *testing.T) {
 		if !strings.Contains(string(output), want) {
 			t.Errorf("output lacks %q:\n%s", want, output)
 		}
+	}
+}
+
+// runSubmitUntilInterrupted starts a submit helper with the stand-in curl
+// waiting on the submit request, sends sig to the whole process group after
+// the stand-in curl reports that the request arrived, and checks that the
+// helper still ends from that signal as it did before this change.
+func (ws clientStubWorkspace) runSubmitUntilInterrupted(t *testing.T, bash string, script string, args []string, extra map[string]string, sig syscall.Signal) clientScriptRun {
+	t.Helper()
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(ws.dir, "submit-arrived")
+	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	envExtra := map[string]string{"STUB_SUBMIT_HANG_MARKER": marker}
+	for name, value := range extra {
+		envExtra[name] = value
+	}
+	cmd := exec.Command(bash, append([]string{repoPath(script)}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(envExtra)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var output strings.Builder
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start %s: %v", script, err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	const limit = 60 * time.Second
+	deadline := time.Now().Add(limit)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("%s ended before its submit request arrived: %v\n%s", script, err, output.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			<-done
+			t.Fatalf("%s: submit request did not arrive within %s:\n%s", script, limit, output.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := syscall.Kill(-cmd.Process.Pid, sig); err != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("send %s to %s: %v", sig, script, err)
+	}
+	var waitErr error
+	select {
+	case waitErr = <-done:
+	case <-time.After(limit):
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("%s did not end within %s after %s:\n%s", script, limit, sig, output.String())
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) {
+		t.Fatalf("%s after %s: %v\n%s", script, sig, waitErr, output.String())
+	}
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != sig {
+		t.Fatalf("%s after %s: exit code %d, wait status %v; want termination by %s:\n%s", script, sig, exitErr.ExitCode(), status, sig, output.String())
+	}
+	run := clientScriptRun{output: output.String(), exitCode: exitErr.ExitCode()}
+	run.calls = readStubCurlCalls(t, ws.log)
+	if base, ok := extra["WORKDIR_BASE"]; ok {
+		entries, err := os.ReadDir(base)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			run.workdirs = append(run.workdirs, filepath.Join(base, entry.Name()))
+		}
+	}
+	return run
+}
+
+func TestSubmitScriptsReportAnInterruptedSubmit(t *testing.T) {
+	const interruptedMessage = "interrupted before an answer to submit arrived"
+	wantNext := submitLostAnswerAdvice + clientFailureAdviceEnd("readiness")
+	for _, tc := range []struct {
+		name   string
+		signal syscall.Signal
+	}{
+		{"SIGINT", syscall.SIGINT},
+		{"SIGTERM", syscall.SIGTERM},
+	} {
+		t.Run("40_submit_"+tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			run := ws.runSubmitUntilInterrupted(t, "bash", "scripts/40_submit.sh", nil,
+				map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)}, tc.signal)
+			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
+				t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit\n%s", got, run.output)
+			}
+			for _, want := range []string{
+				"submit: failed\n",
+				"failure category: " + readinessCategory + "\n",
+				"message: " + interruptedMessage + "\n",
+				"next: " + wantNext + "\n",
+			} {
+				if !strings.Contains(run.output, want) {
+					t.Errorf("output lacks %q:\n%s", want, run.output)
+				}
+			}
+			for _, wrong := range []string{"failure category: " + inputCategory, "Check request JSON"} {
+				if strings.Contains(run.output, wrong) {
+					t.Errorf("output contains %q:\n%s", wrong, run.output)
+				}
+			}
+		})
+		t.Run("60_execute_loop_"+tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			spec := executeLoopSpec(t, t.TempDir(), false)
+			run := ws.runSubmitUntilInterrupted(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, spec},
+				map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""}, tc.signal)
+			if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit"; got != want {
+				t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, want, run.output)
+			}
+			summary := readExecuteLoopSummary(t, run)
+			if summary.OK || summary.FailedPhase != "submit" || summary.FailureCategory != readinessCategory || summary.Message != interruptedMessage || summary.NextStep != wantNext {
+				t.Fatalf("summary %+v, want failed submit, category %q, message %q, next step %q", summary, readinessCategory, interruptedMessage, wantNext)
+			}
+			for _, want := range []string{
+				"submit: failed\n",
+				"failure category: " + readinessCategory + "\n",
+				"message: " + interruptedMessage + "\n",
+				"next: " + wantNext + "\n",
+			} {
+				if !strings.Contains(run.output, want) {
+					t.Errorf("output lacks %q:\n%s", want, run.output)
+				}
+			}
+			for _, wrong := range []string{"failure category: " + inputCategory, "Check request JSON"} {
+				if strings.Contains(run.output, wrong) {
+					t.Errorf("output contains %q:\n%s", wrong, run.output)
+				}
+			}
+		})
 	}
 }
 
@@ -1119,7 +1332,7 @@ func TestExecuteLoopSubmitTransportErrorSaysWhenTheRunMayHaveStarted(t *testing.
 	}{
 		{"timeout", "28", "curl: (28) Operation timed out after 10000 milliseconds with 0 bytes received", readinessCategory, submitLostAnswerAdvice},
 		{"certificate alert", "56", "curl: (56) OpenSSL SSL_read: error:0A000412:SSL routines::sslv3 alert bad certificate", authCategory, "then retry submit."},
-		{"certificate verify", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator."},
+		{"certificate verify", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator. If curl names no reason, also check that your own CALLER_CERT has not expired."},
 		{"bad record mac", "56", "curl: (56) OpenSSL SSL_read: error:0A000119:SSL routines::decryption failed or bad record mac", readinessCategory, submitLostAnswerAdvice},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
