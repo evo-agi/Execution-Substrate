@@ -42,10 +42,11 @@ otherwise. An ES that has a runtime profile for agents keeps refusing to start
 when a grant gives that profile such a lane, and WI-3b does not remove that
 refusal.
 
-WI-3c to WI-3g wait until a run needs a secret inside the run. A key for a
-service on the network does not count: it belongs in a service outside the
-run, which adds the key to the run's requests, because a run cannot leak a key
-it never holds. What remains is a secret the run itself has to work with.
+This page recommends that WI-3c to WI-3g wait until a run needs a secret
+inside the run. The owner has not decided it. A key for a service on the
+network does not count: it belongs in a service outside the run, which adds the
+key to the run's requests, because a run cannot leak a key it never holds. What
+remains is a secret the run itself has to work with.
 
 Nothing can use a named identity by accident in the meantime. ES refuses to
 start when its configuration names one (the grants contract). WI-3d, WI-3e
@@ -165,19 +166,28 @@ with enough rights can mislead it in two ways:
 
 So SPIRE's version alone does not keep workloads apart. What keeps them apart
 is what a run may do, and that makes this a rule for every runtime profile: a
-run never gets the right to mount (`CAP_SYS_ADMIN`), a privileged container or
-a control group file system it can write to. A profile that needs one of them,
-for example for an agent that builds a sandbox of its own, is not added to a
-host with named identities until there is another answer to this section.
+run never gets the right to mount (`CAP_SYS_ADMIN`), a privileged container, a
+control group file system it can write to, or the means to give itself such a
+right in a namespace of its own. So no profile adds a capability to the ones
+that Nomad's supported setup allows (`allow_caps`), and none loosens Docker's
+own filter for system calls (seccomp). A profile that needs any of this, for
+example for an agent that builds a sandbox of its own, is not added to a host
+with named identities until there is another answer to this section.
 
-Three tests hold ES and Nomad to the rule. In `es/admission`,
-`TestDefaultProfileLiteralNomadJobAndAuthorityHandoff` compares ES's whole
-Nomad job, and every other runtime profile needs such a test. In `es/app`,
+Four tests hold ES and Nomad to the rule. In `es/admission`, two compare ES's
+whole Nomad job: `TestDefaultProfileLiteralNomadJobAndAuthorityHandoff` for a
+run without a network, and
+`TestDefaultProfileNomadJobWithANetworkDiffersOnlyInTheNetwork` for a run with
+one, the only kind that can hold an identity. Every other runtime profile needs
+such a test for each kind of run it allows. In `es/app`,
 `TestRealNomadOffersOnlyTheLimitedDockerDriver` shows that a real Nomad
-refuses a privileged container and `CAP_SYS_ADMIN`, and
+refuses a privileged container and a capability it is not set up to allow, and
 `TestNomadRuntimePostureCheckRefusesLoosenedDockerLimits` that the readiness
-check refuses a Nomad whose limits are looser. The red-teams of WI-3c and
-WI-3f try both ways with the rights a run has.
+check refuses a Nomad whose limits are looser. Nomad refuses nothing else that
+the rule names (`.docs/system_overview/configuration.md`, "Known limits of this
+lock"), so for the rest ES's own job is the only wall. The red-teams of WI-3c
+and WI-3f try both ways with the rights a run has, directly and from a
+namespace of the run's own.
 
 ### The container lookup service
 
@@ -249,8 +259,8 @@ secret, the owner runs the setup script and types the unseal key and the
 secret. The script makes a root token from the key, uses it for this one run
 and revokes it at the end. The script that sets up the shared role today can
 already do this (`.docs/system_overview/remote_supported_host_alpha.md`,
-"Bootstrap authority"), and WI-3d takes that part over. So nothing stored on
-the host can give a workload access or write a secret.
+"Bootstrap authority"). It leaves with WI-3b, and WI-3d brings that part back.
+So nothing stored on the host can add a name or write a secret.
 
 **Cutting off does not.** An emergency must not wait for the key. The first
 setup therefore creates one more Vault role, `cut-off-workload-identities`.
@@ -262,14 +272,18 @@ Root on the SPIRE host asks the SPIRE server for a token of one minute for
 - It may list the names of all roles and policies, and delete those whose names
   start with `workload-`. It may do nothing else: it cannot read or write a
   secret, a role or a policy, make another token, or change how Vault checks
-  logins. The check for leftovers uses it too.
+  logins. The role leaves out Vault's `default` policy, which a login gets
+  unless its role says otherwise. The check for leftovers uses it too.
 - Whoever misuses it can cut off every name, which stops the runs that need
   one and gives away nothing. The owner then adds names again with the unseal
   key.
-- Nothing is stored: the right to log in is the right to use the SPIRE
-  server's own socket, which WI-3b leaves to root and the SPIRE server's own
-  account. That socket matters more than this role: whoever may use it can ask
-  for the identity of any registered name and read that name's secrets.
+- There is no password or token to keep for it: the right to log in is the
+  right to use the SPIRE server's own socket, which WI-3b leaves to root and
+  the SPIRE server's own account. That socket matters more than this role:
+  whoever may use it can ask for the identity of any registered name and read
+  that name's secrets. So can whoever reads the file in which the SPIRE server
+  keeps its signing keys, because they can sign such an identity themselves.
+  Socket and file stay closed to every other account, and tests check both.
 
 The two new SPIFFE IDs, this one and the key publisher's
 `spiffe://execution.internal/jwks`, are not callers. The key publisher's entry
