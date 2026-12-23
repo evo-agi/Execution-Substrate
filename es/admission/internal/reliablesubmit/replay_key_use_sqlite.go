@@ -61,14 +61,14 @@ type privateSealPermit struct {
 	privateReplayRedacted
 	mu           sync.Mutex
 	used         bool
-	issuer       *sqliteClaimStore
+	issuer       claimStore
 	keyID        string
 	fingerprint  [32]byte
 	frozenDigest [32]byte
 	sequence     uint64
 }
 
-func (p *privateSealPermit) consume(issuer *sqliteClaimStore, keyID string, fingerprint [32]byte, frozenDigest [32]byte) bool {
+func (p *privateSealPermit) consume(issuer claimStore, keyID string, fingerprint [32]byte, frozenDigest [32]byte) bool {
 	if p == nil {
 		return false
 	}
@@ -305,10 +305,11 @@ func (s *sqliteClaimStore) reserveReplaySealUseWithScope(ctx context.Context, ke
 			!operational.claim.Valid() || subtle.ConstantTimeCompare(operational.digest[:], frozenDigest[:]) != 1 {
 			return nil, errClaimStoreUnsupported
 		}
-		if err := s.requireNewOperationalSlot(ctx, conn, operational.claim); err != nil {
+		writer := &sqliteClaimWriter{store: s, conn: conn}
+		if err := writer.requireNewOperationalSlot(ctx, operational.claim); err != nil {
 			return nil, err
 		}
-		if err := s.requireOperationalKeys(ctx, conn, keys, true); err != nil {
+		if err := writer.requireOperationalKeys(ctx, keys, true); err != nil {
 			return nil, err
 		}
 	}

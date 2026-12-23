@@ -187,15 +187,23 @@ and keeps ES as the final admission-policy gate for ES-bound executions. CP
 may later preflight or render ES policy decisions, but CP is not the final ES
 gate. IM remains readiness, provenance, and diagnostics only. C6 adds a small
 ES-local replaceable policy seam to the shared `:prepare`/`:submit` admission
-path and one built-in selected-pattern static-script content policy. Policy
-denials use the existing redacted ES error envelope with safe reason code and
-message only. The v0 policy claim is not universal malware detection, complete
-command sandboxing, proof that all destructive behavior is impossible,
-production endpoint security proof, runtime identity or Vault proof, IM
+path and one built-in selected-pattern static-script content policy. That
+content policy is not protection (section 5). Policy denials use the existing
+redacted ES error envelope with safe reason code and message only. The v0
+policy claim is not universal malware detection, complete command sandboxing,
+proof that all destructive behavior is impossible, production endpoint
+security proof, runtime identity or Vault proof, IM
 support-bundle proof, public/demo readiness proof, independent audit proof,
 cancel/failure/intervention proof, CP-owned final ES policy, IM-owned policy
 authority, or semantic understanding of all Control Plane prompts, workspaces,
 scripts, retained bundles, logs, model outputs, or generated artifacts.
+
+The
+[Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
+accepts three additions, each in its own change: Cedar rules that ES evaluates
+itself, rules that the owner signs and an ES-owned record of each admission
+decision, which may come while ES still decides by v0. None of them is
+implemented, and no contract in this document includes them.
 
 The C6 configurable-input follow-up adds ES deployment/admin configuration for
 inputs to built-in ES admission policies only. It adds
@@ -570,8 +578,8 @@ object or scheduler handoff.
 **Current contract invariants**
 
 - ES accepts a `:prepare` or `:submit` request body of at most 262,144 bytes (256 KiB, `es/admission.MaxRunRequestBytes`), the bound it gives each JSON answer from ARS and EGS, and refuses a longer one with `413 request_too_large` before it decodes it, having read none of the body when the request declares a longer `Content-Length`, and otherwise at most one byte past the limit. Of a refused body that declares no length, Go's HTTP server may then read and discard up to 524,289 more bytes (2 × 256 KiB + 1); it reads no more than that, and closes the connection if the body is longer. Large inputs go in the artifact payload or a mount, not in `argv`, `env` or `annotations`.
-- `invocation.artifact_digest` must be a labeled SHA-256 digest.
-- `invocation.derivation_spec_digest` must be a labeled SHA-256 digest.
+- `invocation.artifact_digest` must be a labeled SHA-256 digest: `sha256:` and 64 lower-case hex digits, with no white space before or after.
+- `invocation.derivation_spec_digest` must be a labeled SHA-256 digest in that same exact form.
 - `invocation.output_id` is required.
 - `invocation.derivation_spec_digest` and `invocation.output_id` are the only currently shared derivation authorization inputs ES compares against aggregate artifact evidence during `:prepare`.
 - `timeout_seconds` must be non-negative.
@@ -594,13 +602,13 @@ object or scheduler handoff.
   The exact list is `reservedRuntimeEnvKeys`, `reservedRuntimeEnvPrefixes` and `reservedRuntimeEnvSuffixes` in `es/admission/service.go`, and `TestReservedEnvironmentKeySetIsPinned` pins it. It is a backstop for a publisher's mistake, not the boundary: no list can name every variable every program reads. The boundary is the allowlist in the next rule. Some keys of these kinds stay open on purpose. `LANG` and `LC_ALL` stay open: glibc refuses a locale name that climbs out of the locale directory and looks a name up only under that directory unless `LOCPATH`, which is reserved, is set (`locale/findlocale.c`), so they select only installed locales. `GOOS`, `GOARCH` and the other target keys, `GO111MODULE` and `GOFIPS140` choose only among code the artifact or the Go toolchain already holds. gcc's `SOURCE_DATE_EPOCH` and `GCC_EXTRA_DIAGNOSTIC_OUTPUT` change only a timestamp and the text of its diagnostics. The gcc keys above are the ones a GCC program reads: keys the GCC manual names that a program built with gcc reads when it runs, such as the sanitizer runtime's `ASAN_OPTIONS` and the coverage runtime's `GCOV_PREFIX`, are outside that class and are not reserved.
 - Every environment key must be one the artifact declares in its signed `environment_variables` list, compared byte for byte with the declared entries after surrounding white space is trimmed from them, the form the evidence canonicalization signs. An empty or absent list admits no caller environment key. A publisher that declares a key accepts any value a caller ES admits gives it.
 - If mounts are provided, they must satisfy the current mount contract:
-  - artifact-backed
+  - artifact-backed, with `source.artifact_digest` a labeled SHA-256 digest in that same exact form
   - read-only
   - absolute cleaned target paths
   - target paths under `/execution/mounts`
   - no overlap between mount targets
   - each target path one the artifact declares in its signed `mount_targets` list, compared byte for byte with the declared entries after surrounding white space is trimmed from them. An artifact that declares no mount target admits no caller mount, and a declared target that breaks the rules above can never be used. A declared target admits a mount of any artifact that passes evidence and runtime-trust checks, whoever published it: the declaration says where the artifact reads caller-supplied files, not whose files it trusts.
-- A request that breaks a rule on environment keys or mount targets is refused with `400 invalid_request`, except overlapping mount targets, which keep `409 mount_conflict`. ES refuses it after it verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. ES checks environment keys in byte order of the key and reports the first that fails.
+- A request whose `invocation.artifact_digest` or `invocation.derivation_spec_digest` is not a labeled SHA-256 digest in that exact form is refused with `400 invalid_request` in `validatePrepareRequest`, before ES asks EGS or ARS, reads any evidence, stages anything or contacts Nomad. A request whose mount `source.artifact_digest` is not a labeled SHA-256 digest in that exact form is refused with `400 invalid_request` in `validateInvocationAgainstManifest`, after ES verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. A request that breaks a rule on environment keys or mount targets is refused with `400 invalid_request`, except overlapping mount targets, which keep `409 mount_conflict`. ES refuses it after it verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. ES checks environment keys in byte order of the key and reports the first that fails.
 - `invocation.argv` is not bounded by a declaration. The arguments go to the artifact's own entrypoint, and the artifact's code decides what they mean: an artifact that runs its arguments as a command lets every caller ES admits run that command with the artifact's network access and identity.
 - Every `invocation.env` key and value and every `invocation.argv` element goes into the job that `:submit` registers with Nomad. Nomad keeps that job, and shows it to every Nomad token that may read ES's jobs, until it collects the job: in the supported Nomad configuration, at least 24 hours after the job ends (`job_gc_threshold`, [configuration](../system_overview/configuration.md#nomad-requirements)). Nomad's data directory on the host can keep them longer, in its Raft log and snapshots, which Nomad trims by count, not by age. So a secret never goes in `env` or `argv`: the workload reads it from Vault with its own identity (section 14).
 - If `execution_substrate.runtime_profile` is present, it must name a runtime profile ES supports and has enabled in config. Unsupported or disabled profile selections fail during `:prepare` before any run ID exists.
@@ -663,11 +671,17 @@ Successful response is `200` JSON with these contract fields:
 - The built-in selected-pattern content policy has policy ID
   `execution-substrate.admission.selected-destructive-shell-command/v1`,
   deny reason code `destructive_shell_command_denied`, and safe deny message
-  `destructive shell command denied by admission policy`.
+  `destructive shell command denied by admission policy`. It refuses two
+  spellings of one command in the text of one file, the package's top-level
+  `entrypoint`. It is not protection: other spellings of that command pass, for
+  example with its flags written apart, and so does that command in any other
+  file. The reason code and the message name more than the policy checks.
 - The built-in configured literal content policy has policy ID
   `execution-substrate.admission.configured-static-script-literal-deny/v1`,
   deny reason code `configured_static_script_content_denied`, and safe deny
-  message `static script content denied by admission policy`.
+  message `static script content denied by admission policy`. It compares exact
+  text in the same one file and is not protection either: a script that does
+  the same with other text passes.
 - Configurable admission policy inputs are ES deployment/admin config only.
   CP does not define or supply ES admission-policy inputs, requests cannot
   carry policy entries, and IM remains readiness/provenance/diagnostics only.
@@ -2462,6 +2476,7 @@ These rules are active today, but they should not be preserved by inertia.
 
 - No ES-owned run persistence
 - No ES-owned lifecycle-state store
+- No stored record of ES's admission decisions, neither of an admit nor of a refusal
 - No retry or reschedule control surface
 - No multi-allocation aggregation API
 - No streaming logs contract

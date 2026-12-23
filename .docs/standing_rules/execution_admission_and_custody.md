@@ -48,7 +48,10 @@ admission-local pure Go model and tests in
 `es/admission/internal/reliablesubmit`. The current source-bearing persistence
 tranche extends that same private package with a backend-neutral claim-store
 port, durable semantic service, private durable-record codec, shared backend
-conformance tests, and a same-package SQLite implementation. The package remains
+conformance tests, and a same-package SQLite implementation. That port carries
+claims, replay-key use, progress writes, operational admission, operational
+writer turns, operational expiry and replay-object allocation; SQLite remains
+its only implementation. The package remains
 transport-neutral, unwired from submit, and unavailable through public runtime
 surfaces. It models opaque caller/key, effective-plan binding, phase, replay,
 disclosure, durable uniqueness, revision/CAS, and provider-effect ordering
@@ -1082,4 +1085,7 @@ caller-to-ES response loss and ES-to-Nomad registration-response uncertainty
 are in scope for the target contract. The target must prevent duplicate
 semantic execution from transport redelivery while preserving the current
 no-key submit compatibility path, `control-plane-normal-shell/v1`, Nomad
-lifecycle authority, and the prohibition on a broad ES lifecycle store.
+lifecycle authority, and the prohibition on a broad ES lifecycle store. The
+record of ES's admission decisions that the
+[Workstream D decision record](workstream_decisions.md#workstream-d-decision-record)
+accepts is not such a store: it says what ES decided, not what a run did.

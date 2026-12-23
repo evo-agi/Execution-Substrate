@@ -1,6 +1,9 @@
 package contract_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
@@ -65,9 +68,24 @@ func TestRuntimeTrustPolicyRefusesEntriesTheRevocationRunbookWarnsAbout(t *testi
 			want:   refusedDigest("sha256:" + strings.Repeat("g", 64)),
 		},
 		{
+			name:   "artifact digest with text before its label",
+			policy: contract.RuntimeTrustPolicy{ArtifactPolicy: contract.ArtifactPolicy{RevokedArtifacts: []string{"x" + validDigest}}},
+			want:   refusedDigest("x" + validDigest),
+		},
+		{
+			name:   "artifact digest with an upper-case label",
+			policy: contract.RuntimeTrustPolicy{ArtifactPolicy: contract.ArtifactPolicy{RevokedArtifacts: []string{"SHA256:" + strings.TrimPrefix(validDigest, "sha256:")}}},
+			want:   refusedDigest("SHA256:" + strings.TrimPrefix(validDigest, "sha256:")),
+		},
+		{
 			name:   "duplicate revoked artifact",
 			policy: contract.RuntimeTrustPolicy{ArtifactPolicy: contract.ArtifactPolicy{RevokedArtifacts: []string{validDigest, validDigest}}},
 			want:   "runtime_trust.artifact_policy.revoked_artifacts cannot contain duplicate values",
+		},
+		{
+			name:   "duplicate allowed signer",
+			policy: contract.RuntimeTrustPolicy{SignerPolicy: contract.SignerPolicy{AllowedSigners: []string{"k1", " k1 "}}},
+			want:   "runtime_trust.signer_policy.allowed_signers cannot contain duplicate values",
 		},
 		{
 			name:   "duplicate revoked signer",
@@ -75,9 +93,19 @@ func TestRuntimeTrustPolicyRefusesEntriesTheRevocationRunbookWarnsAbout(t *testi
 			want:   "runtime_trust.signer_policy.revoked_signers cannot contain duplicate values",
 		},
 		{
+			name:   "empty allowed signer",
+			policy: contract.RuntimeTrustPolicy{SignerPolicy: contract.SignerPolicy{AllowedSigners: []string{""}}},
+			want:   "runtime_trust.signer_policy.allowed_signers cannot contain empty values",
+		},
+		{
 			name:   "empty revoked signer",
 			policy: contract.RuntimeTrustPolicy{SignerPolicy: contract.SignerPolicy{RevokedSigners: []string{"  "}}},
 			want:   "runtime_trust.signer_policy.revoked_signers cannot contain empty values",
+		},
+		{
+			name:   "empty revoked artifact",
+			policy: contract.RuntimeTrustPolicy{ArtifactPolicy: contract.ArtifactPolicy{RevokedArtifacts: []string{"\t"}}},
+			want:   "runtime_trust.artifact_policy.revoked_artifacts cannot contain empty values",
 		},
 	}
 	for _, tc := range cases {
@@ -97,6 +125,64 @@ func TestRuntimeTrustPolicyAcceptsARevokedArtifactAndARevokedSigner(t *testing.T
 	}
 	if err := policy.Validate(); err != nil {
 		t.Fatalf("Validate() = %v, want nil", err)
+	}
+}
+
+func TestRuntimeTrustPolicyNormalizedNormalizesEveryListAndKeepsEmptyLists(t *testing.T) {
+	otherDigest := "sha256:" + strings.Repeat("f", 64)
+	policy := contract.RuntimeTrustPolicy{
+		SignerPolicy:   contract.SignerPolicy{AllowedSigners: []string{" b", "a "}, RevokedSigners: []string{" z", "y "}},
+		ArtifactPolicy: contract.ArtifactPolicy{RevokedArtifacts: []string{otherDigest, validDigest}},
+	}
+	want := contract.RuntimeTrustPolicy{
+		SignerPolicy:   contract.SignerPolicy{AllowedSigners: []string{"a", "b"}, RevokedSigners: []string{"y", "z"}},
+		ArtifactPolicy: contract.ArtifactPolicy{RevokedArtifacts: []string{validDigest, otherDigest}},
+	}
+	if got := policy.Normalized(); !slices.Equal(got.SignerPolicy.AllowedSigners, want.SignerPolicy.AllowedSigners) ||
+		!slices.Equal(got.SignerPolicy.RevokedSigners, want.SignerPolicy.RevokedSigners) ||
+		!slices.Equal(got.ArtifactPolicy.RevokedArtifacts, want.ArtifactPolicy.RevokedArtifacts) {
+		t.Fatalf("Normalized() = %+v, want %+v", got, want)
+	}
+	gotBytes, err := policy.CanonicalBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantBytes, err := want.CanonicalBytes(); err != nil || string(gotBytes) != string(wantBytes) {
+		t.Fatalf("CanonicalBytes() = %s, %v; want normalized bytes", gotBytes, err)
+	}
+	if empty, err := json.Marshal(contract.RuntimeTrustPolicy{}.Normalized()); err != nil ||
+		string(empty) != `{"signer_policy":{"allowed_signers":[],"revoked_signers":[]},"artifact_policy":{"revoked_artifacts":[]}}` {
+		t.Fatalf("normalized empty policy JSON = %s, %v", empty, err)
+	}
+}
+
+func TestRuntimeTrustPolicyRefusesInvalidPolicyForCanonicalBytesAndDigest(t *testing.T) {
+	invalid := contract.RuntimeTrustPolicy{ArtifactPolicy: contract.ArtifactPolicy{RevokedArtifacts: []string{"not-a-digest"}}}
+	if _, err := invalid.CanonicalBytes(); err == nil {
+		t.Fatal("CanonicalBytes accepted an invalid policy")
+	}
+	if _, err := invalid.PayloadDigest(); err == nil {
+		t.Fatal("PayloadDigest accepted an invalid policy")
+	}
+}
+
+func TestRuntimeTrustPolicyPayloadDigestIsSHA256OfCanonicalBytes(t *testing.T) {
+	policy := contract.RuntimeTrustPolicy{
+		SignerPolicy:   contract.SignerPolicy{AllowedSigners: []string{" b", "a"}},
+		ArtifactPolicy: contract.ArtifactPolicy{RevokedArtifacts: []string{validDigest}},
+	}
+	canonical, err := policy.CanonicalBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(canonical)
+	want := "sha256:" + hex.EncodeToString(sum[:])
+	got, err := policy.PayloadDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("PayloadDigest() = %q, want sha256 of canonical bytes %q", got, want)
 	}
 }
 
