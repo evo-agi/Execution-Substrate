@@ -44,7 +44,10 @@ func jsonText(t *testing.T, doc map[string]any) string {
 
 func dropSettingsHost(t *testing.T, config string) *upgradeHost {
 	t.Helper()
-	h := &upgradeHost{t: t, root: t.TempDir(), state: t.TempDir(), env: map[string]string{}}
+	h := &upgradeHost{t: t, root: t.TempDir(), state: t.TempDir(), bin: t.TempDir(), env: map[string]string{}}
+	if err := os.WriteFile(filepath.Join(h.bin, "systemctl"), []byte(fakeSystemctl), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	h.mkdir("run", 0o755)
 	h.mkdir("var/backups", 0o755)
 	h.write(dropSettingsESConfig, config, 0o640)
@@ -254,6 +257,29 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsLeavesAnExecutionPartItCannotRea
 		if got := mustRead(t, h.path(dropSettingsESConfig)); got != want {
 			t.Errorf("%v: es.json after the command:\n%s\nwant\n%s", execution, got, want)
 		}
+	}
+}
+
+// The old es.json is that of an ES whose runs need the shared identity, so
+// restore puts it back only while SPIRE and Vault are on.
+func TestRemoteAlphaUpgradeESDropRetiredSettingsBackupNeedsSPIREAndVault(t *testing.T) {
+	doc := httpsBoxESConfig(t)
+	addWorkloadIdentitySettings(doc)
+	old := jsonText(t, doc)
+	h := dropSettingsHost(t, old)
+	backupDir := dropSettings(t, h).BackupDir
+	h.identityService("vault", "loaded", "inactive", "disabled")
+	before := h.snapshot()
+	if _, stderr, code := h.run("restore", "--backup-dir", backupDir); code != 1 || !strings.Contains(stderr, "run sudo scripts/remote_alpha_identity_services.sh on --apply first; nothing was changed") {
+		t.Fatalf("restore with Vault switched off: exit %d: %s", code, stderr)
+	}
+	assertRestored(t, before, h.snapshot())
+	h.identityService("vault", "loaded", "active", "enabled")
+	if _, stderr, code := h.run("restore", "--backup-dir", backupDir); code != 0 {
+		t.Fatalf("restore with SPIRE and Vault on: exit %d: %s", code, stderr)
+	}
+	if got := mustRead(t, h.path(dropSettingsESConfig)); got != old {
+		t.Fatalf("es.json after the restore:\n%s\nwant\n%s", got, old)
 	}
 }
 
