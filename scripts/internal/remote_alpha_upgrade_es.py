@@ -31,7 +31,8 @@ host steps:
 and the host-independent pieces they are built on:
 
   migrate-config  add the Nomad TLS keys and today's workload grants
-                  current ES requires to the box's es.json
+                  current ES requires to the box's es.json, and take out
+                  the runtime profile current ES no longer has
   provision-key   create the retained-result key file, or accept an
                   existing one that already meets ES's rules (check and
                   apply use it to verify the key the first upgrade made)
@@ -178,7 +179,9 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
               "root_ca_file": NOMAD_CA_FILE, "server_spki_sha256": spki_sha256}
     if any(key in nomad for key in NOMAD_TLS_KEYS):
         if all(nomad.get(key) == value for key, value in target.items()):
-            return add_workload_grants(doc)
+            new_doc, retired_changes = drop_retired_runtime_profile(doc)
+            new_doc, grant_changes = add_workload_grants(new_doc)
+            return new_doc, [*retired_changes, *grant_changes]
         raise Refusal(
             "es.json already has Nomad TLS settings with other values; "
             "it was changed by something other than this upgrade"
@@ -202,8 +205,41 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
         after = key
     new_doc = dict(doc)
     new_doc["nomad"] = new_nomad
+    new_doc, retired_changes = drop_retired_runtime_profile(new_doc)
     new_doc, grant_changes = add_workload_grants(new_doc)
-    return new_doc, ["nomad.base_url", *[f"nomad.{key}" for key in NOMAD_TLS_KEYS], *grant_changes]
+    return new_doc, ["nomad.base_url", *[f"nomad.{key}" for key in NOMAD_TLS_KEYS], *retired_changes, *grant_changes]
+
+
+# The runtime profile ES had for a retired agent, Codex, and the execution
+# config it read. Current ES refuses an es.json that still has the config
+# block or a workload grant for the profile, so the migration takes both out.
+RETIRED_RUNTIME_PROFILE = "control-plane-normal-shell/v1"
+RETIRED_RUNTIME_PROFILE_PATHS = tuple(
+    f"execution.runtime_profiles.control_plane_normal_shell.{field}"
+    for field in ("codex_cli_path", "credential_vault_secret_field", "credential_vault_secret_path", "enabled", "image"))
+
+
+def drop_retired_runtime_profile(doc):
+    """Return (new_doc, changes): doc without the retired runtime profile's
+    config block and without the workload grants for it. A config block that
+    holds anything else is refused."""
+    changes = []
+    execution = doc.get("execution")
+    if isinstance(execution, dict) and "runtime_profiles" in execution:
+        profiles = execution["runtime_profiles"]
+        if not isinstance(profiles, dict) or set(profiles) - {"control_plane_normal_shell"}:
+            raise Refusal("es.json's execution.runtime_profiles holds something other than the retired profile control_plane_normal_shell")
+        doc = dict(doc, execution={key: value for key, value in execution.items() if key != "runtime_profiles"})
+        changes.append("execution.runtime_profiles (removed)")
+    policy = doc.get("admission_policy")
+    grants = policy.get("workload_grants") if isinstance(policy, dict) else None
+    rules = grants.get("rules") if isinstance(grants, dict) else None
+    if isinstance(rules, list):
+        kept = [rule for rule in rules if not (isinstance(rule, dict) and rule.get("runtime_profile") == RETIRED_RUNTIME_PROFILE)]
+        if len(kept) != len(rules):
+            doc = dict(doc, admission_policy=dict(policy, workload_grants=dict(grants, rules=kept)))
+            changes.append("admission_policy.workload_grants.rules (grants for the retired profile removed)")
+    return doc, changes
 
 
 # Today's workload grants (.docs/execution_lifecycle/contracts.md, section
@@ -212,22 +248,20 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
 # so the upgrade writes the grants that keep the box's flows as they are: for
 # each <prefix> in ES's allowlist, the publisher
 # spiffe://execution.internal/<prefix> may run its own static-script runs
-# that request the network, called by that same principal, on both runtime
-# profiles, through the only lane before egress lanes land. A user caller
+# that request the network, called by that same principal, on ES's one runtime
+# profile, through the only lane before egress lanes land. A user caller
 # (a prefix whose first segment is "user", in any letter case, so that a
 # look-alike is not granted either) gets no grant here: the owner
 # writes a rule naming the user when a user should have the network. They
 # are the rules scripts/72_supported_local_setup.sh writes; a test keeps the
 # two equal.
 WORKLOAD_GRANT_LANE = "unrestricted"
-WORKLOAD_GRANT_PROFILES = (("default", "static-script/default"), ("normal-shell", "control-plane-normal-shell/v1"))
 
 
 def today_workload_grants(doc):
     """The workload grants for es.json: one exact grant per allowlist entry
-    that is not a user, and runtime profile, with that principal as both
-    publisher and caller, sealed with the key ES verifies artifact evidence
-    with. ES's own config check refuses what it would not run, and check
+    that is not a user, with that principal as both publisher and caller,
+    sealed with the key ES verifies artifact evidence with. ES's own config check refuses what it would not run, and check
     runs it on the migrated es.json before apply changes anything."""
     authorization = doc.get("authorization") if isinstance(doc.get("authorization"), dict) else {}
     prefixes = authorization.get("allowed_spiffe_path_prefixes")
@@ -242,16 +276,15 @@ def today_workload_grants(doc):
         "egress_lanes": [{"name": WORKLOAD_GRANT_LANE, "reaches_workload_vault": True}],
         "rules": [
             {
-                "id": f"{prefix.replace('/', '-')}-{profile_id}",
+                "id": f"{prefix.replace('/', '-')}-default",
                 "publisher_principal": f"spiffe://execution.internal/{prefix}",
                 "caller_principal": f"spiffe://execution.internal/{prefix}",
                 "signer_key_id": key_id,
                 "artifact_type": "static-script",
-                "runtime_profile": profile,
+                "runtime_profile": "static-script/default",
                 "egress_lane": WORKLOAD_GRANT_LANE,
             }
             for prefix in prefixes if prefix.split("/", 1)[0].casefold() != "user"
-            for profile_id, profile in WORKLOAD_GRANT_PROFILES
         ],
     }
 
@@ -865,8 +898,7 @@ START_ES_PATHS = (
     "execution.base_image",
     "execution.results_root_dir",
     *[f"execution.retained_result_auth.{field}" for field in ("key_file", "key_id", "store_id")],
-    *[f"execution.runtime_profiles.control_plane_normal_shell.{field}"
-      for field in ("codex_cli_path", "credential_vault_secret_field", "credential_vault_secret_path", "enabled", "image")],
+    *RETIRED_RUNTIME_PROFILE_PATHS,
     "execution.runtime_support_binary",
     "execution.spire_workload_api_socket_path",
     "execution.staging_root_dir",
@@ -1350,8 +1382,9 @@ def es_config_shape(doc, pin):
         if nomad.get("base_url") == nomad_http_addr():
             return "locked-http", f"locked-http (Nomad at {nomad_http_addr()})"
         return None, f"unknown (nomad.base_url {nomad.get('base_url')!r})"
-    https_keys = start | {f"nomad.{key}" for key in NOMAD_TLS_KEYS}
-    if found == https_keys:
+    old_https_keys = start | {f"nomad.{key}" for key in NOMAD_TLS_KEYS}
+    https_keys = old_https_keys - set(RETIRED_RUNTIME_PROFILE_PATHS)
+    if found == old_https_keys:
         # Where an upgrade before workload grants (ES PR #60's) left the box.
         # It is not this upgrade's end state, because current ES refuses every
         # network run without grants, and this upgrade starts only from
@@ -1363,6 +1396,11 @@ def es_config_shape(doc, pin):
         grant_paths = workload_grant_paths(doc)
     except Refusal as exc:
         return None, f"unknown ({exc})"
+    if found == old_https_keys | grant_paths:
+        # Where an upgrade before the profile was retired left the box.
+        # Current ES refuses the file; migrate-config takes the profile out.
+        return None, (f"https with the retired runtime profile {RETIRED_RUNTIME_PROFILE} (where an earlier upgrade left it; "
+                      "migrate-config takes the profile out)")
     if found == https_keys | grant_paths:
         try:
             _, changes = migrate_config(doc, nomad.get("server_spki_sha256"))
