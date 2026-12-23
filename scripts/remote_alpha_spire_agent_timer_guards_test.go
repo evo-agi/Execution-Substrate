@@ -31,7 +31,8 @@ import (
 	"time"
 )
 
-const spireAgentGuardDriver = `import base64, contextlib, dataclasses, fcntl, importlib.util, io, json, os, socket, stat, sys, time
+const spireAgentGuardDriver = `import base64, contextlib, dataclasses, errno, fcntl, grp, hashlib
+import importlib.util, io, json, os, pwd, shutil, socket, stat, sys, time
 spec = importlib.util.spec_from_file_location("ra_spire_agent_guard", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = mod
@@ -82,152 +83,1345 @@ try:
     elif case == "status":
         sys.exit(mod.main(["--json", "status"], L))
     elif case == "rules":
-        root, results = sys.argv[3], {}
-        L = dataclasses.replace(L, agent_data_dir=root + "/agent-data", runtime_dirs=tuple(root + "/run/spire" + s for s in ("", "/server", "/server/private", "/sockets")), tmpfiles_root=root + "/tmpfiles", tmpfiles_path=root + "/tmpfiles/etc/tmpfiles.d/spire.conf", scratch_parent=root + "/scratch")
-        os.makedirs(root + "/scratch", exist_ok=True)
-        def rec(name, cond, detail=""): results[name] = {"ok": bool(cond), "detail": str(detail)}
+        root = sys.argv[3]
+        results = {}
+        order = []
+
+        td = "execution.internal"
+        agent_id = "spiffe://" + td + "/spire/agent/join_token/0123"
+        user = L.file_owner
+        group = L.file_group
+
+        runtime_dirs = tuple(
+            os.path.join(root, "run", "spire") + suffix
+            for suffix in ("", "/server", "/server/private", "/sockets")
+        )
+        L = dataclasses.replace(
+            L,
+            agent_data_dir=os.path.join(root, "agent-data"),
+            runtime_dirs=runtime_dirs,
+            tmpfiles_root=os.path.join(root, "tmpfiles"),
+            tmpfiles_path=os.path.join(root, "tmpfiles", "etc", "tmpfiles.d", "spire.conf"),
+            scratch_parent=os.path.join(root, "scratch"),
+        )
+        os.makedirs(L.scratch_parent, exist_ok=True)
+
         def put(path, data, mode=0o644):
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            open(path, "wb").write(data.encode() if isinstance(data, str) else data)
+            if isinstance(data, str):
+                data = data.encode("utf-8")
+            with open(path, "wb") as fh:
+                fh.write(data)
             os.chmod(path, mode)
-        erase = lambda p: os.unlink(p) if os.path.lexists(p) else None
-        td, user, group = "execution.internal", L.file_owner, L.file_group
-        def reset():
+
+        def erase(path):
+            if os.path.lexists(path):
+                os.unlink(path)
+
+        def load_systemd():
+            with open(os.path.join(root, "systemd.json")) as fh:
+                return json.load(fh)
+
+        def dump_systemd(doc):
+            with open(os.path.join(root, "systemd.json"), "w") as fh:
+                json.dump(doc, fh)
+
+        def write_units(units):
+            dump_systemd({"units": units})
+
+        def update_units(unit, props):
+            doc = load_systemd()
+            doc.setdefault("units", {}).setdefault(unit, {}).update(props)
+            dump_systemd(doc)
+
+        def reset_world():
             os.umask(0o022)
-            for n in ("tmpfiles-ignore", "token-value", "agent-list.json", "entry-show.json"): erase(os.path.join(root, n))
-            put(os.path.join(root, "healthcheck-rc"), "0"); put(os.path.join(root, "tmpfiles-create-control.json"), "{}"); put(os.path.join(root, "fixtures/fake-agent"), "valid")
-            json.dump({"units": {}}, open(os.path.join(root, "systemd.json"), "w"))
-        agent_list = lambda banned=False: json.dumps({"agents": [{"id": {"trust_domain": td, "path": "/spire/agent/join_token/0123"}, "x509svid_expires_at": "4102444800", "banned": banned, "can_reattest": True, "attestation_type": "join_token"}]})
-        entries_json = lambda: json.dumps({"entries": [{"id": "entry-child", "spiffe_id": {"trust_domain": td, "path": "/workload"}, "parent_id": {"trust_domain": td, "path": "/spire-agent"}}]})
-        def healthy():
-            reset()
-            put(os.path.join(L.agent_data_dir, "agent-data.json"), open(os.path.join(root, "fixtures/valid.json"), "rb").read())
-            for d, mode in zip(L.runtime_dirs, (0o755, 0o755, 0o700, 0o750)): os.makedirs(d, exist_ok=True); os.chmod(d, mode)
-            put(L.agent_config, 'agent {\n    data_dir = "' + L.agent_data_dir + '"\n    trust_domain = "' + td + '"\n    trust_bundle_path = "' + L.bundle_path + '"\n}\n')
-            put(L.bundle_path, open(os.path.join(root, "server-bundle.pem"), "rb").read()); put(os.path.join(root, "agent-list.json"), agent_list())
-            put(L.tmpfiles_path, "".join("d %s 0755 %s %s -\n" % (d, user, group) for d in L.runtime_dirs))
+            for name in (
+                "healthcheck-rc", "validate-rc", "tmpfiles-create-control.json",
+                "tmpfiles-ignore", "token-value", "agent-list.json", "entry-show.json",
+                "server-fail", "api-output", "api-rc",
+            ):
+                erase(os.path.join(root, name))
+            for name in ("agent-data", "tmpfiles", "other"):
+                shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+            for name in ("run/good", "run/with space", "run/rules-dir", "run/es-lock"):
+                shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+            erase(os.path.join(root, "run", "api.sock"))
+            for name in os.listdir(root):
+                if name.startswith("agent-data.failed-") or name.startswith("agent-data.recover-"):
+                    shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+            conf_dir = os.path.dirname(L.agent_config)
+            for name in os.listdir(conf_dir):
+                if ".bak-" in name:
+                    erase(os.path.join(conf_dir, name))
+            put(os.path.join(root, "healthcheck-rc"), "0")
+            put(os.path.join(root, "validate-rc"), "0")
+            put(os.path.join(root, "tmpfiles-create-control.json"), "{}")
+            put(os.path.join(root, "fixtures", "fake-agent"), "valid")
+            write_units({})
+
+        def agent_list(banned=False, expires="4102444800"):
+            record = {
+                "id": {"trust_domain": td, "path": "/spire/agent/join_token/0123"},
+                "x509svid_expires_at": expires,
+                "banned": banned,
+                "can_reattest": True,
+                "attestation_type": "join_token",
+            }
+            return json.dumps({"agents": [record]})
+
+        def write_agent_list(banned=False, expires="4102444800"):
+            put(os.path.join(root, "agent-list.json"), agent_list(banned, expires))
+
+        def entries_json():
+            entry = {
+                "id": "entry-child",
+                "spiffe_id": {"trust_domain": td, "path": "/workload"},
+                "parent_id": {"trust_domain": td, "path": "/spire-agent"},
+            }
+            return json.dumps({"entries": [entry]})
+
+        def pinned_config():
+            return "\n".join([
+                "agent {",
+                '    data_dir = "%s"' % L.agent_data_dir,
+                '    trust_domain = "%s"' % td,
+                '    trust_bundle_path = "%s"' % L.bundle_path,
+                "}",
+                "",
+            ])
+
+        def insecure_config():
+            return "\n".join([
+                "agent {",
+                '    data_dir = "/nonexistent"',
+                '    trust_domain = "%s"' % td,
+                "    insecure_bootstrap = true",
+                "}",
+                "",
+            ])
+
+        def healthy_world():
+            reset_world()
+            with open(os.path.join(root, "fixtures", "valid.json"), "rb") as fh:
+                valid_agent = fh.read()
+            put(os.path.join(L.agent_data_dir, "agent-data.json"), valid_agent)
+            for directory, mode in zip(L.runtime_dirs, (0o755, 0o755, 0o700, 0o750)):
+                os.makedirs(directory, exist_ok=True)
+                os.chmod(directory, mode)
+            put(L.agent_config, pinned_config())
+            with open(os.path.join(root, "server-bundle.pem"), "rb") as fh:
+                server_bundle = fh.read()
+            put(L.bundle_path, server_bundle)
+            write_agent_list()
+            tmpfiles_lines = [
+                "d %s 0755 %s %s -" % (directory, user, group)
+                for directory in L.runtime_dirs
+            ]
+            put(L.tmpfiles_path, "\n".join(tmpfiles_lines) + "\n")
+            helper_dir = os.path.dirname(L.installed_helper_path)
+            os.makedirs(helper_dir, exist_ok=True)
+            os.chmod(helper_dir, 0o755)
+            os.chmod(os.path.dirname(helper_dir), 0o755)
             put(L.installed_helper_path, mod.read_own_helper(L, for_install=False))
-            os.chmod(os.path.dirname(L.installed_helper_path), 0o755); os.chmod(os.path.dirname(os.path.dirname(L.installed_helper_path)), 0o755)
-            units = {L.server_unit: {"ActiveState": "active", "LoadState": "loaded"}, L.agent_unit: {"ActiveState": "active", "LoadState": "loaded"}, "es.service": {"ActiveState": "active", "LoadState": "loaded"}}
+            units = {
+                L.server_unit: {"ActiveState": "active", "LoadState": "loaded"},
+                L.agent_unit: {"ActiveState": "active", "LoadState": "loaded"},
+                "es.service": {"ActiveState": "active", "LoadState": "loaded"},
+            }
             for path, text in mod.refresh_unit_texts(L).items():
-                put(path, text); units[os.path.basename(path)] = {"LoadState": "loaded", "Result": "success", "UnitFileState": "enabled", "ActiveState": "active", "FragmentPath": path, "DropInPaths": "", "NeedDaemonReload": "no"}
-            json.dump({"units": units}, open(os.path.join(root, "systemd.json"), "w"))
-        def run(args, L2):
-            buf = io.StringIO()
+                put(path, text)
+                units[os.path.basename(path)] = {
+                    "LoadState": "loaded",
+                    "Result": "success",
+                    "UnitFileState": "enabled",
+                    "ActiveState": "active",
+                    "FragmentPath": path,
+                    "DropInPaths": "",
+                    "NeedDaemonReload": "no",
+                }
+            write_units(units)
+
+        def run_main(args, layout):
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
             try:
-                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()): code = mod.main(args, L2)
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    code = mod.main(args, layout)
             except BaseException as exc:
-                return 99, "", {"result": "exception", "message": repr(exc), "checks": []}
-            text = buf.getvalue()
-            return code, text, (json.loads(text) if "--json" in args else None)
-        check_of = lambda rpt, name: next((c for c in rpt.get("checks", []) if c.get("name") == name), {})
-        def unit_props(unit, **props):
-            st = json.load(open(os.path.join(root, "systemd.json"))); st["units"].setdefault(unit, {}).update(props); json.dump(st, open(os.path.join(root, "systemd.json"), "w"))
-        def outcome(fn):
-            try: return {"ok": True, "value": fn()}
-            except (mod.Refusal, mod.Failure) as exc: return {"ok": False, "kind": type(exc).__name__, "reason": str(exc)}
+                report = {"result": "exception", "message": repr(exc), "checks": []}
+                return 99, "", report
+            text = out_buf.getvalue()
+            report = json.loads(text) if "--json" in args else None
+            return code, text, report
+
+        def check_of(report, name):
+            return next((c for c in report.get("checks", []) if c.get("name") == name), {})
+
+        def attempt(fn):
+            try:
+                return {"ok": True, "value": fn()}
+            except (mod.Refusal, mod.Failure, mod.CommandError, OSError) as exc:
+                result = {"ok": False, "kind": type(exc).__name__, "reason": str(exc)}
+                if isinstance(exc, OSError):
+                    result["errno"] = exc.errno
+                return result
+
         def with_stamp(value, fn):
-            old, mod.stamp_utc = mod.stamp_utc, lambda: value
-            try: return fn()
-            finally: mod.stamp_utc = old
-        units_now = lambda: json.load(open(os.path.join(root, "systemd.json"))).get("units", {})
-        mod.Runner.unit = lambda self, unit: dict(units_now().get(unit, {}))
-        mod.Runner.unit_props = lambda self, unit, props: {p: units_now().get(unit, {}).get(p, "") for p in props}
+            old = mod.stamp_utc
+            mod.stamp_utc = lambda: value
+            try:
+                return fn()
+            finally:
+                mod.stamp_utc = old
+
+        def units_now():
+            return load_systemd().get("units", {})
+
+        def fake_unit(self, unit):
+            return dict(units_now().get(unit, {}))
+
+        def fake_unit_props(self, unit, props):
+            values = units_now().get(unit, {})
+            return {name: values.get(name, "") for name in props}
+
+        mod.Runner.unit = fake_unit
+        mod.Runner.unit_props = fake_unit_props
         mod.spire_confirms_pinned = lambda r: (True, "")
-        rec("wait_for_timeout_returns_falsy", not mod.wait_for(lambda: False, 0.01, 0.01), "timeout returned truthy")
+
         def fake_spire_view(r, request, max_output):
             if request["op"] == "agent":
-                delta = {"valid": 48 * 3600, "short": 3600}[open(os.path.join(root, "fixtures/fake-agent")).read().strip()]
-                return {"state": "attested", "agent_id": "spiffe://" + td + "/spire/agent/join_token/0123", "not_after": time.time() + delta, "reattestable": True}
-            server = {"ok": True, "pem": open(os.path.join(root, "server-bundle.pem")).read(), "count": 1} if request["fetch_server"] else None
-            f = None
+                with open(os.path.join(root, "fixtures", "fake-agent")) as fh:
+                    state = fh.read().strip()
+                delta = {"valid": 48 * 3600, "short": 3600, "expired": -3600}[state]
+                return {
+                    "state": "attested",
+                    "agent_id": agent_id,
+                    "not_after": time.time() + delta,
+                    "reattestable": True,
+                }
+            server = None
+            if request["fetch_server"]:
+                with open(os.path.join(root, "server-bundle.pem")) as fh:
+                    server = {"ok": True, "pem": fh.read(), "count": 1}
+            file_state = None
             if request["file"] is not None:
-                pem = open(os.path.join(root, "server-bundle.pem"), "rb").read()
-                f = {"state": "matches"} if base64.b64decode(request["file"]) == pem else {"state": "differs", "coverage": {"state": "ok", "detail": "differs from the server bundle only in expired CA certificates"}}
-            return {"server": server, "file": f}
+                with open(os.path.join(root, "server-bundle.pem"), "rb") as fh:
+                    pem = fh.read()
+                if base64.b64decode(request["file"]) == pem:
+                    file_state = {"state": "matches"}
+                else:
+                    file_state = {
+                        "state": "differs",
+                        "coverage": {
+                            "state": "ok",
+                            "detail": "differs from the server bundle only in expired CA certificates",
+                        },
+                    }
+            return {"server": server, "file": file_state}
+
         mod.spire_view = fake_spire_view
+
         def pin_world(mode=0o644, config=None):
-            reset()
-            for n in os.listdir(os.path.dirname(L.agent_config)):
-                if ".bak-" in n: erase(os.path.join(os.path.dirname(L.agent_config), n))
-            erase(L.bundle_path); erase(L.tmpfiles_path); os.makedirs(os.path.dirname(L.tmpfiles_path), exist_ok=True)
-            rd = os.path.join(root, "run/rules-dir"); os.makedirs(rd, exist_ok=True); os.chmod(rd, 0o755)
-            put(L.agent_config, config if config is not None else 'agent {\n    data_dir = "/nonexistent"\n    trust_domain = "' + td + '"\n    insecure_bootstrap = true\n}\n', mode)
-            return dataclasses.replace(L, runtime_dirs=(rd,))
-        def pin_inspect(L3):
-            rpt = mod.Report("pin", False); pin = mod.Pinning(mod.Runner(L3, rpt), rpt); pin.inspect(); return pin
-        dirs = tuple(os.path.join(root, "run", p) for p in ("spire", "spire/sockets", "spire/100%", "spire/bad%X", "spire/weird", "other", "other/deep"))
-        reset()
-        L3 = dataclasses.replace(L, runtime_dir_root=os.path.join(root, "run"), runtime_dirs=dirs)
-        put(L.tmpfiles_path, "# comment\nw %t/spire/weird - - - -\n" + "".join("%s %s %s %s %s -\n" % (t, p, m, user, group) for t, p, m in (("d", "%t/spire", "0755"), ("D", "%t/spire/sockets", "0750"), ("v", "%t/spire/100%%", "0755"), ("q", "%t/spire/bad%X", "0755"))))
-        json.dump({"units": {L.server_unit: {"RuntimeDirectory": "spire/sockets other/deep"}}}, open(os.path.join(root, "systemd.json"), "w"))
-        cov = mod.tmpfiles_coverage(mod.Runner(L3, mod.Report("status", False)))
-        rec("tmpfiles_rules_cover_only_directory_rules_with_specifiers", cov["covered"] == {dirs[0]: "tmpfiles", dirs[1]: "tmpfiles", dirs[2]: "tmpfiles", dirs[3]: "", dirs[4]: "", dirs[5]: "RuntimeDirectory", dirs[6]: "RuntimeDirectory"} and cov["missing"] == [dirs[3], dirs[4]], cov)
-        reset()
-        valid = os.path.join(root, "run/good"); os.makedirs(valid); os.chmod(valid, 0o750)
-        r = mod.Runner(L, mod.Report("status", False)); got = mod.tmpfiles_lines(r, [valid])
-        rec("tmpfiles_lines_copies_owner_and_mode", len(got) == 1 and got[0][0] == "d %s 0750 %s %s -" % (valid, user, group) and got[0][2] == 0o750 and (got[0][3], got[0][4]) == (os.stat(valid).st_uid, os.stat(valid).st_gid), got)
-        got = outcome(lambda: mod.tmpfiles_lines(r, [os.path.join(root, "run/missing")])); rec("tmpfiles_lines_refuses_missing_runtime_directory", not got["ok"] and "does not exist as a directory" in got["reason"], got)
-        spaced = os.path.join(root, "run/with space"); os.makedirs(spaced); got = outcome(lambda: mod.tmpfiles_lines(r, [spaced])); rec("tmpfiles_lines_refuses_a_path_with_whitespace", not got["ok"] and "cannot hold" in got["reason"], got)
-        L3 = pin_world(config='agent {\n    data_dir = "x"\n}\n'); got = outcome(lambda: pin_inspect(L3)); rec("pinning_refuses_unrecognized_config", not got["ok"] and "does not edit" in got["reason"], got)
-        L3 = pin_world()
-        def changed_config():
-            pin = pin_inspect(L3); open(L.agent_config, "a").write("# changed during the run\n"); pin.apply_config()
-        got = outcome(changed_config); rec("pinning_refuses_a_config_changed_during_the_run", not got["ok"] and "changed during this run" in got["reason"] and "# changed during the run" in open(L.agent_config).read(), got)
-        L3 = pin_world(mode=0o600); original = open(L.agent_config, "rb").read(); pin_inspect(L3).apply_config()
-        backups = [n for n in os.listdir(os.path.dirname(L.agent_config)) if ".bak-" in n]; written = open(L.agent_config, "rb").read()
-        rec("pinning_keeps_config_and_backup_mode_and_contents", len(backups) == 1 and stat.S_IMODE(os.stat(L.agent_config).st_mode) == 0o600 and stat.S_IMODE(os.stat(os.path.join(os.path.dirname(L.agent_config), backups[0])).st_mode) == 0o600 and open(os.path.join(os.path.dirname(L.agent_config), backups[0]), "rb").read() == original and b"trust_bundle_path" in written and b"insecure_bootstrap" not in written, backups)
-        for name, ctl, want in (("pinning_refuses_a_rule_systemd_tmpfiles_refuses", '{"fail": true}', "refused the new rule in a sandbox"), ("pinning_refuses_a_sandbox_directory_of_the_wrong_mode", '{"wrong_mode": "0700"}', "did not create")):
-            L3 = pin_world(); put(os.path.join(root, "tmpfiles-create-control.json"), ctl)
-            def apply_rule(): pin_inspect(L3).apply_tmpfiles()
-            got = outcome(apply_rule); rec(name, not got["ok"] and want in got["reason"] and not os.path.exists(L.tmpfiles_path), got)
-        L3 = pin_world(); put(os.path.join(root, "tmpfiles-ignore"), "")
-        def apply_unread(): pin_inspect(L3).apply_tmpfiles()
-        got = outcome(apply_unread); rec("pinning_removes_a_boot_rule_systemd_tmpfiles_does_not_read", not got["ok"] and "does not read the new" in got["reason"] and not os.path.exists(L.tmpfiles_path), got)
-        reset(); L3 = dataclasses.replace(L, bundle_path=os.path.join(root, "view-bundle.pem")); old_text, mod._IN_SPIRE_VIEW = mod.Runner.text, True
-        try:
-            mod.Runner.text = lambda self, argv, **kwargs: (_ for _ in ()).throw(mod.CommandError("server down"))
-            reply = mod.view_bundle(mod.Runner(L3, mod.Report("x", False)), {"op": "bundle", "fetch_server": True, "file": None}); rec("view_bundle_keeps_a_server_command_failure_as_command", reply["server"].get("kind") == "command", reply)
-            mod.Runner.text = lambda self, argv, **kwargs: "not a pem bundle"
-            reply = mod.view_bundle(mod.Runner(L3, mod.Report("x", False)), {"op": "bundle", "fetch_server": True, "file": None}); rec("view_bundle_keeps_a_refused_server_bundle_as_refusal", reply["server"].get("kind") == "refusal", reply)
-        finally: mod.Runner.text, mod._IN_SPIRE_VIEW = old_text, False
-        healthy(); code, text, rpt = run(["--json", "status"], L)
-        rec("status_healthy_reports_ok_and_schema", code == 0 and rpt.get("result") == "ok" and rpt.get("schema_version") == "execution-substrate.remote-alpha.spire-agent.v1", (code, rpt.get("result"), rpt.get("message")))
-        code, text, _ = run(["status"], dataclasses.replace(L, systemctl_bin=os.path.join(root, "missing-command")))
-        rec("status_refusal_prints_the_text_report", code == 1 and text.startswith("SPIRE agent status (") and "Result: refused - required command " in text and "; nothing was changed" in text, text)
-        healthy(); put(os.path.join(root, "healthcheck-rc"), "1"); code, _, rpt = run(["--json", "status"], L)
-        rec("status_one_fail_makes_attention", code == 1 and rpt.get("result") == "attention" and check_of(rpt, "agent health").get("state") == "fail", (code, rpt.get("result")))
-        healthy(); unit_props(L.agent_unit, ActiveState="inactive"); put(os.path.join(root, "fixtures/fake-agent"), "short"); put(os.path.join(root, "healthcheck-rc"), "1"); put(os.path.join(root, "agent-list.json"), agent_list(banned=True)); erase(L.bundle_path)
-        code, _, rpt = run(["--json", "status"], L)
-        for name, row, state, detail in (("status_inactive_unit_is_attention", L.agent_unit, "attention", "inactive"), ("status_svid_under_attention_seconds_is_attention", "agent identity", "attention", "not renewing"), ("status_banned_record_is_fail", "server agent record", "fail", "banned"), ("status_missing_bundle_for_pinned_config_is_attention", "bundle file", "attention", "is absent although agent.conf names it"), ("status_failing_healthcheck_is_fail_and_attention", "agent health", "fail", "healthcheck")):
-            c = check_of(rpt, row); rec(name, code == 1 and rpt.get("result") == "attention" and c.get("state") == state and detail in str(c.get("detail", "")), (code, rpt.get("result"), c, rpt.get("message")))
-        for name, setup, want_sub in (("refresh_refuses_an_inactive_server", lambda: unit_props(L.server_unit, ActiveState="inactive"), "is inactive; start it first"), ("refresh_refuses_a_non_utf8_config", lambda: open(L.agent_config, "wb").write(b"agent {\xff}\n"), "is not UTF-8")):
-            healthy(); setup(); code, _, rpt = run(["--json", "refresh", "--apply"], L); rec(name, code == 1 and rpt.get("result") == "refused" and want_sub in str(rpt.get("message")), (code, rpt.get("result"), rpt.get("message")))
-        healthy()
-        def sock_check(name, L3, want):
-            code, _, rpt = run(["--json", "refresh", "--apply"], L3); rec(name, code == 1 and rpt.get("result") == "refused" and want in str(rpt.get("message")), (code, rpt.get("message")))
-        sock_check("socket_refuses_missing_admin_socket", dataclasses.replace(L, server_socket=os.path.join(root, "missing.sock")), "is missing")
-        plain = os.path.join(root, "plain.sock"); put(plain, "x"); sock_check("socket_refuses_a_non_socket_path", dataclasses.replace(L, server_socket=plain), "is not a socket")
-        sock_check("socket_refuses_another_group", dataclasses.replace(L, spire_group="not-the-socket-group"), "expected " + user + ":not-the-socket-group 0600")
+            reset_world()
+            erase(L.bundle_path)
+            erase(L.tmpfiles_path)
+            os.makedirs(os.path.dirname(L.tmpfiles_path), exist_ok=True)
+            rules_dir = os.path.join(root, "run", "rules-dir")
+            os.makedirs(rules_dir, exist_ok=True)
+            os.chmod(rules_dir, 0o755)
+            text = insecure_config() if config is None else config
+            put(L.agent_config, text, mode)
+            return dataclasses.replace(L, runtime_dirs=(rules_dir,))
+
+        def pin_inspect(layout):
+            report = mod.Report("pin", False)
+            pin = mod.Pinning(mod.Runner(layout, report), report)
+            pin.inspect()
+            return pin
+
         def make_socket(path):
-            os.makedirs(os.path.dirname(path), exist_ok=True); s = socket.socket(socket.AF_UNIX); s.bind(path); os.chmod(path, 0o600); return s
-        for name, rel in (("socket_refuses_an_admin_socket_outside_the_runtime_root", "other/api.sock"), ("socket_refuses_an_admin_socket_directly_under_the_runtime_root", "run/api.sock")):
-            path = os.path.join(root, rel); s = make_socket(path)
-            try: sock_check(name, dataclasses.replace(L, server_socket=path), "is not below")
-            finally: s.close()
-        for name, setup, want in (("pin_refuses_an_inactive_agent", lambda: unit_props(L.agent_unit, ActiveState="inactive"), "is not active; pin restarts a running agent"), ("pin_refuses_an_invalid_local_state", None, "local state is unattested"), ("pin_refuses_without_an_unbanned_record", lambda: put(os.path.join(root, "agent-list.json"), '{"agents": []}'), "no unbanned record"), ("pin_refuses_a_failing_healthcheck", lambda: put(os.path.join(root, "healthcheck-rc"), "1"), "healthcheck fails before any change")):
-            healthy()
-            if setup is None: os.unlink(os.path.join(L.agent_data_dir, "agent-data.json")); os.rmdir(L.agent_data_dir)
-            else: setup()
-            code, _, rpt = run(["--json", "pin", "--apply"], L); rec(name, code == 1 and rpt.get("result") == "refused" and want in str(rpt.get("message")), (code, rpt.get("result"), rpt.get("message")))
-        healthy(); bad_data = os.path.join(root, "not-a-dir"); put(bad_data, "x"); code, _, rpt = run(["--json", "recover", "--apply"], dataclasses.replace(L, agent_data_dir=bad_data))
-        rec("recover_refuses_unreadable_local_state", code == 1 and rpt.get("result") == "refused" and "cannot be read" in str(rpt.get("message")), (code, rpt.get("message")))
-        for name, stamp, token, want in (("recover_failed_unattested_attestation_moves_new_data_dir_aside", "FAIL", None, "the attesting agent exited"), ("recover_refuses_a_token_that_is_not_a_uuid", "TOKEN", "not-a-uuid", "returned no token")):
-            healthy(); os.unlink(os.path.join(L.agent_data_dir, "agent-data.json")); os.rmdir(L.agent_data_dir); put(os.path.join(root, "entry-show.json"), entries_json())
-            if token is not None: put(os.path.join(root, "token-value"), token)
-            code, _, rpt = with_stamp(stamp, lambda: run(["--json", "recover", "--apply"], L)); failed = L.agent_data_dir + ".failed-" + stamp
-            rec(name, code == 1 and rpt.get("result") == "failed" and want in str(rpt.get("message")) and not os.path.exists(L.agent_data_dir) and os.path.isdir(failed) and stat.S_IMODE(os.stat(failed).st_mode) == 0o750, (code, rpt.get("result"), rpt.get("message")))
-        out = {"ok": True, "results": results}
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            sock = socket.socket(socket.AF_UNIX)
+            sock.bind(path)
+            os.chmod(path, 0o600)
+            return sock
+
+        # Rule: wait_for returns a falsy value when its timeout expires.
+        def rule_wait_for_timeout_returns_falsy():
+            value = mod.wait_for(lambda: False, 0.01, 0.01)
+            return not value, value
+
+        # Rule: tmpfiles coverage accepts directory rules and expands %t and %%.
+        def rule_tmpfiles_coverage():
+            reset_world()
+            dirs = tuple(
+                os.path.join(root, "run", name)
+                for name in ("spire", "spire/sockets", "spire/100%", "spire/bad%X",
+                             "spire/weird", "other", "other/deep")
+            )
+            layout = dataclasses.replace(
+                L,
+                runtime_dir_root=os.path.join(root, "run"),
+                runtime_dirs=dirs,
+            )
+            lines = [
+                "# comment",
+                "w %t/spire/weird - - - -",
+                f"d %t/spire 0755 {user} {group} -",
+                f"D %t/spire/sockets 0750 {user} {group} -",
+                f"v %t/spire/100%% 0755 {user} {group} -",
+                f"q %t/spire/bad%X 0755 {user} {group} -",
+            ]
+            put(L.tmpfiles_path, "\n".join(lines) + "\n")
+            write_units({
+                L.server_unit: {"RuntimeDirectory": "spire/sockets other/deep"},
+            })
+            runner = mod.Runner(layout, mod.Report("status", False))
+            coverage = mod.tmpfiles_coverage(runner)
+            expected = {
+                dirs[0]: "tmpfiles",
+                dirs[1]: "tmpfiles",
+                dirs[2]: "tmpfiles",
+                dirs[3]: "",
+                dirs[4]: "",
+                dirs[5]: "RuntimeDirectory",
+                dirs[6]: "RuntimeDirectory",
+            }
+            ok = coverage["covered"] == expected
+            ok = ok and coverage["missing"] == [dirs[3], dirs[4]]
+            return ok, coverage
+
+        # Rule: tmpfiles_lines copies owner, group and mode into a d line.
+        def rule_tmpfiles_lines_copies_owner_and_mode():
+            reset_world()
+            valid = os.path.join(root, "run", "good")
+            os.makedirs(valid)
+            os.chmod(valid, 0o750)
+            runner = mod.Runner(L, mod.Report("status", False))
+            lines = mod.tmpfiles_lines(runner, [valid])
+            stat_result = os.stat(valid)
+            ok = len(lines) == 1
+            ok = ok and lines[0][0] == "d %s 0750 %s %s -" % (valid, user, group)
+            ok = ok and lines[0][2] == 0o750
+            ok = ok and (lines[0][3], lines[0][4]) == (stat_result.st_uid, stat_result.st_gid)
+            return ok, lines
+
+        # Rule: tmpfiles_lines refuses a missing runtime directory.
+        def rule_tmpfiles_lines_refuses_missing_runtime_directory():
+            reset_world()
+            runner = mod.Runner(L, mod.Report("status", False))
+            missing = os.path.join(root, "run", "missing")
+            got = attempt(lambda: mod.tmpfiles_lines(runner, [missing]))
+            ok = not got["ok"] and got.get("kind") == "Refusal"
+            ok = ok and "does not exist as a directory" in got["reason"]
+            return ok, got.get("reason", got)
+
+        # Rule: tmpfiles_lines refuses a runtime path with whitespace.
+        def rule_tmpfiles_lines_refuses_a_path_with_whitespace():
+            reset_world()
+            spaced = os.path.join(root, "run", "with space")
+            os.makedirs(spaced)
+            runner = mod.Runner(L, mod.Report("status", False))
+            got = attempt(lambda: mod.tmpfiles_lines(runner, [spaced]))
+            ok = not got["ok"] and got.get("kind") == "Refusal"
+            ok = ok and "cannot hold" in got["reason"]
+            return ok, got.get("reason", got)
+
+        # Rule: Pinning refuses an agent.conf with an unrecognized bootstrap setting.
+        def rule_pinning_refuses_unrecognized_config():
+            layout = pin_world(config='agent {\n    data_dir = "x"\n}\n')
+            got = attempt(lambda: pin_inspect(layout))
+            ok = not got["ok"] and got.get("kind") == "Refusal"
+            ok = ok and "does not edit" in got["reason"]
+            return ok, got.get("reason", got)
+
+        # Rule: Pinning refuses a config that changed after it was inspected.
+        def rule_pinning_refuses_a_config_changed_during_the_run():
+            layout = pin_world()
+            pin = pin_inspect(layout)
+            with open(L.agent_config, "a") as fh:
+                fh.write("# changed during the run\n")
+            got = attempt(pin.apply_config)
+            ok = not got["ok"] and got.get("kind") == "Failure"
+            ok = ok and "changed during this run" in got["reason"]
+            ok = ok and "# changed during the run" in open(L.agent_config).read()
+            return ok, got.get("reason", got)
+
+        # Rule: Pinning keeps agent.conf and its backup owner/mode and contents.
+        def rule_pinning_keeps_config_and_backup_mode_and_contents():
+            layout = pin_world(mode=0o600)
+            with open(L.agent_config, "rb") as fh:
+                original = fh.read()
+            pin_inspect(layout).apply_config()
+            conf_dir = os.path.dirname(L.agent_config)
+            backups = [name for name in os.listdir(conf_dir) if ".bak-" in name]
+            with open(L.agent_config, "rb") as fh:
+                written = fh.read()
+            ok = len(backups) == 1
+            ok = ok and stat.S_IMODE(os.stat(L.agent_config).st_mode) == 0o600
+            if backups:
+                backup_path = os.path.join(conf_dir, backups[0])
+                ok = ok and stat.S_IMODE(os.stat(backup_path).st_mode) == 0o600
+                with open(backup_path, "rb") as fh:
+                    ok = ok and fh.read() == original
+            ok = ok and b"trust_bundle_path" in written
+            ok = ok and b"insecure_bootstrap" not in written
+            return ok, backups
+
+        # Rule: Pinning refuses a boot rule that systemd-tmpfiles rejects in its sandbox.
+        def rule_pinning_refuses_a_rule_systemd_tmpfiles_refuses():
+            layout = pin_world()
+            put(os.path.join(root, "tmpfiles-create-control.json"), '{"fail": true}')
+            pin = pin_inspect(layout)
+            got = attempt(pin.apply_tmpfiles)
+            ok = not got["ok"] and got.get("kind") == "Failure"
+            ok = ok and "refused the new rule in a sandbox" in got["reason"]
+            ok = ok and not os.path.exists(L.tmpfiles_path)
+            return ok, got.get("reason", got)
+
+        # Rule: Pinning refuses a sandbox directory with the wrong mode.
+        def rule_pinning_refuses_a_sandbox_directory_of_the_wrong_mode():
+            layout = pin_world()
+            put(os.path.join(root, "tmpfiles-create-control.json"), '{"wrong_mode": "0700"}')
+            pin = pin_inspect(layout)
+            got = attempt(pin.apply_tmpfiles)
+            ok = not got["ok"] and got.get("kind") == "Failure"
+            ok = ok and "did not create" in got["reason"]
+            ok = ok and not os.path.exists(L.tmpfiles_path)
+            return ok, got.get("reason", got)
+
+        # Rule: Pinning removes a boot rule that systemd-tmpfiles does not read back.
+        def rule_pinning_removes_a_boot_rule_systemd_tmpfiles_does_not_read():
+            layout = pin_world()
+            put(os.path.join(root, "tmpfiles-ignore"), "")
+            pin = pin_inspect(layout)
+            got = attempt(pin.apply_tmpfiles)
+            ok = not got["ok"] and got.get("kind") == "Failure"
+            ok = ok and "does not read the new" in got["reason"]
+            ok = ok and not os.path.exists(L.tmpfiles_path)
+            return ok, got.get("reason", got)
+
+        # Rule: Pinning.inspect refuses a non-regular bundle file.
+        def rule_pinning_refuses_a_nonregular_bundle_file():
+            layout = pin_world()
+            target = os.path.join(root, "other-bundle.pem")
+            put(target, "")
+            os.symlink(target, layout.bundle_path)
+            got = attempt(lambda: pin_inspect(layout))
+            ok = not got["ok"] and got.get("kind") == "Refusal"
+            ok = ok and layout.bundle_path + " exists and is not a regular file" in got["reason"]
+            return ok, got.get("reason", got)
+
+        # Rule: Pinning.inspect refuses when the bundle directory is missing.
+        def rule_pinning_refuses_a_missing_bundle_directory():
+            layout = pin_world()
+            missing = os.path.join(root, "missing-bundle-dir", "bundle.pem")
+            layout = dataclasses.replace(layout, bundle_path=missing)
+            got = attempt(lambda: pin_inspect(layout))
+            ok = not got["ok"] and got.get("kind") == "Refusal"
+            want = os.path.dirname(missing) + " is not a directory"
+            ok = ok and want in got["reason"]
+            return ok, got.get("reason", got)
+
+        # Rule: Pinning.apply_bundle leaves a bundle file that already matches alone.
+        def rule_pinning_apply_bundle_leaves_a_matching_file_alone():
+            healthy_world()
+            pin = pin_inspect(L)
+            pin.apply_bundle()
+            wrote = [action for action in pin.rep.actions if "wrote " in action]
+            return not wrote, wrote
+
+        # Rule: Pinning refuses an existing boot rule that does not cover the runtime dirs.
+        def rule_pinning_refuses_a_boot_rule_that_does_not_cover():
+            layout = pin_world()
+            put(L.tmpfiles_path, "# only a comment\n")
+            got = attempt(lambda: pin_inspect(layout))
+            ok = not got["ok"] and got.get("kind") == "Refusal"
+            ok = ok and L.tmpfiles_path + " exists but does not recreate" in got["reason"]
+            with open(L.tmpfiles_path) as fh:
+                ok = ok and fh.read() == "# only a comment\n"
+            return ok, got.get("reason", got)
+
+        # Rule: Pinning refuses to plan a boot rule whose parent directory is missing.
+        def rule_pinning_refuses_a_missing_boot_rule_parent_directory():
+            layout = pin_world()
+            missing = os.path.join(root, "missing-parent", "etc", "tmpfiles.d", "spire.conf")
+            layout = dataclasses.replace(layout, tmpfiles_path=missing)
+            got = attempt(lambda: pin_inspect(layout))
+            ok = not got["ok"] and got.get("kind") == "Refusal"
+            want = os.path.dirname(missing) + " is not a directory"
+            ok = ok and want in got["reason"]
+            return ok, got.get("reason", got)
+
+        # Rule: Pinning flags missing boot-rule coverage as attention, not ok.
+        def rule_pinning_flags_a_missing_boot_rule_as_attention():
+            layout = pin_world()
+            pin = pin_inspect(layout)
+            check = next(
+                (c for c in pin.rep.checks if c["name"] == "reboot readiness"),
+                {},
+            )
+            ok = check.get("state") == "attention"
+            ok = ok and "no boot-time rule recreates" in check.get("detail", "")
+            return ok, check
+
+        # Rule: view_bundle keeps a server command failure as a command failure.
+        def rule_view_bundle_keeps_a_server_command_failure_as_command():
+            layout = dataclasses.replace(L, bundle_path=os.path.join(root, "view-bundle.pem"))
+            old_text = mod.Runner.text
+            old_view = mod._IN_SPIRE_VIEW
+
+            def raise_error(self, argv, **kwargs):
+                raise mod.CommandError("server down")
+
+            mod.Runner.text = raise_error
+            mod._IN_SPIRE_VIEW = True
+            try:
+                reply = mod.view_bundle(
+                    mod.Runner(layout, mod.Report("x", False)),
+                    {"op": "bundle", "fetch_server": True, "file": None},
+                )
+            finally:
+                mod.Runner.text = old_text
+                mod._IN_SPIRE_VIEW = old_view
+            ok = reply["server"].get("kind") == "command"
+            return ok, reply
+
+        # Rule: view_bundle keeps a refused server bundle as a refusal.
+        def rule_view_bundle_keeps_a_refused_server_bundle_as_refusal():
+            layout = dataclasses.replace(L, bundle_path=os.path.join(root, "view-bundle.pem"))
+            old_text = mod.Runner.text
+            old_view = mod._IN_SPIRE_VIEW
+
+            def bad_pem(self, argv, **kwargs):
+                return "not a pem bundle"
+
+            mod.Runner.text = bad_pem
+            mod._IN_SPIRE_VIEW = True
+            try:
+                reply = mod.view_bundle(
+                    mod.Runner(layout, mod.Report("x", False)),
+                    {"op": "bundle", "fetch_server": True, "file": None},
+                )
+            finally:
+                mod.Runner.text = old_text
+                mod._IN_SPIRE_VIEW = old_view
+            ok = reply["server"].get("kind") == "refusal"
+            return ok, reply
+
+        # Rule: a bundle file repeating a certificate is not a match.
+        def rule_bundle_file_with_repeated_certificates_is_not_a_match():
+            with open(os.path.join(root, "server-bundle.pem")) as fh:
+                pem = fh.read()
+            old_view = mod._IN_SPIRE_VIEW
+            mod._IN_SPIRE_VIEW = True
+            try:
+                server_ders = mod.parse_pem_certificates(pem)
+                data = (pem + pem).encode("ascii")
+                runner = mod.Runner(L, mod.Report("x", False))
+                state = mod.view_bundle_file(runner, data, server_ders)
+            finally:
+                mod._IN_SPIRE_VIEW = old_view
+            ok = state.get("state") == "differs"
+            ok = ok and state.get("coverage", {}).get("state") == "ok"
+            return ok, state
+
+        # Rule: a valid bundle file without a server bundle is unknown, not unparseable.
+        def rule_bundle_file_without_a_server_bundle_is_unknown():
+            with open(os.path.join(root, "server-bundle.pem"), "rb") as fh:
+                data = fh.read()
+            old_view = mod._IN_SPIRE_VIEW
+            mod._IN_SPIRE_VIEW = True
+            try:
+                runner = mod.Runner(L, mod.Report("x", False))
+                state = mod.view_bundle_file(runner, data, None)
+            finally:
+                mod._IN_SPIRE_VIEW = old_view
+            ok = state == {"state": "unknown"}
+            return ok, state
+
+        # Rule: a file that cannot be read as PEM is unparseable.
+        def rule_bundle_file_that_is_not_pem_is_unparseable():
+            old_view = mod._IN_SPIRE_VIEW
+            mod._IN_SPIRE_VIEW = True
+            try:
+                runner = mod.Runner(L, mod.Report("x", False))
+                state = mod.view_bundle_file(runner, b"not pem", [b"x"])
+            finally:
+                mod._IN_SPIRE_VIEW = old_view
+            ok = state == {"state": "unparseable"}
+            return ok, state
+
+        # Rule: an absent agents/entries array reads as an empty list.
+        def rule_server_items_accept_an_absent_array():
+            reset_world()
+            put(os.path.join(root, "agent-list.json"), "{}")
+            put(os.path.join(root, "entry-show.json"), "{}")
+            runner = mod.Runner(L, mod.Report("x", False))
+            got = attempt(lambda: (mod.list_agents(runner), mod.list_entries(runner)))
+            ok = got["ok"] and got["value"] == ([], [])
+            return ok, got.get("reason", got)
+
+        # Rule: list_agents refuses a second page of agent records.
+        def rule_agent_list_refuses_a_second_page():
+            reset_world()
+            put(os.path.join(root, "agent-list.json"),
+                '{"next_page_token": "next", "agents": []}')
+            runner = mod.Runner(L, mod.Report("x", False))
+            got = attempt(lambda: mod.list_agents(runner))
+            ok = not got["ok"] and got.get("kind") == "CommandError"
+            ok = ok and "more than one page" in got["reason"]
+            return ok, got.get("reason", got)
+
+        # Rule: list_entries refuses a second page of entries.
+        def rule_entry_list_refuses_a_second_page():
+            reset_world()
+            put(os.path.join(root, "entry-show.json"),
+                '{"next_page_token": "next", "entries": []}')
+            runner = mod.Runner(L, mod.Report("x", False))
+            got = attempt(lambda: mod.list_entries(runner))
+            ok = not got["ok"] and got.get("kind") == "CommandError"
+            ok = ok and "more than one page" in got["reason"]
+            return ok, got.get("reason", got)
+
+        # Rule: list_agents turns the server's banned value into a boolean.
+        def rule_agent_list_normalizes_banned_to_bool():
+            reset_world()
+            record = {
+                "id": {"trust_domain": td, "path": "/spire/agent/join_token/0123"},
+                "banned": "false",
+            }
+            put(os.path.join(root, "agent-list.json"), json.dumps({"agents": [record]}))
+            runner = mod.Runner(L, mod.Report("x", False))
+            agents = mod.list_agents(runner)
+            banned = agents[0]["banned"] if agents else None
+            ok = type(banned) is bool and banned is True
+            return ok, {"banned": banned, "type": type(banned).__name__}
+
+        # Rule: status reports a healthy host as ok with the report schema.
+        def rule_status_healthy_reports_ok_and_schema():
+            healthy_world()
+            code, _, report = run_main(["--json", "status"], L)
+            ok = code == 0 and report.get("result") == "ok"
+            ok = ok and report.get("schema_version") == "execution-substrate.remote-alpha.spire-agent.v1"
+            return ok, (code, report.get("result"), report.get("message"))
+
+        # Rule: status reports a sha256 fingerprint of 16 hex characters.
+        def rule_status_agent_fingerprint_is_sha256_prefix_of_16():
+            healthy_world()
+            _, _, report = run_main(["--json", "status"], L)
+            check = check_of(report, "agent identity")
+            digest = hashlib.sha256(agent_id.encode("utf-8")).hexdigest()[:16]
+            expected = "sha256:" + digest
+            ok = check.get("state") == "ok"
+            ok = ok and check.get("fingerprint") == expected
+            return ok, {"fingerprint": check.get("fingerprint"), "expected": expected}
+
+        # Rule: main prints the text report on refusal, without --json.
+        def rule_status_refusal_prints_the_text_report():
+            healthy_world()
+            layout = dataclasses.replace(
+                L,
+                systemctl_bin=os.path.join(root, "missing-command"),
+            )
+            code, text, _ = run_main(["status"], layout)
+            ok = code == 1 and text.startswith("SPIRE agent status (")
+            ok = ok and "Result: refused - required command " in text
+            ok = ok and "; nothing was changed" in text
+            return ok, text
+
+        # Rule: one fail alone makes status attention and exit 1.
+        def rule_status_one_fail_makes_attention():
+            healthy_world()
+            put(os.path.join(root, "healthcheck-rc"), "1")
+            code, _, report = run_main(["--json", "status"], L)
+            check = check_of(report, "agent health")
+            ok = code == 1 and report.get("result") == "attention"
+            ok = ok and check.get("state") == "fail"
+            return ok, (code, report.get("result"), check)
+
+        # Rule: an inactive unit is attention in status.
+        def rule_status_inactive_unit_is_attention():
+            healthy_world()
+            update_units(L.agent_unit, {"ActiveState": "inactive"})
+            code, _, report = run_main(["--json", "status"], L)
+            check = check_of(report, L.agent_unit)
+            ok = code == 1 and report.get("result") == "attention"
+            ok = ok and check.get("state") == "attention"
+            ok = ok and "inactive" in check.get("detail", "")
+            return ok, check
+
+        # Rule: an SVID under svid_attention_seconds is attention.
+        def rule_status_svid_under_attention_seconds_is_attention():
+            healthy_world()
+            put(os.path.join(root, "fixtures", "fake-agent"), "short")
+            code, _, report = run_main(["--json", "status"], L)
+            check = check_of(report, "agent identity")
+            ok = code == 1 and report.get("result") == "attention"
+            ok = ok and check.get("state") == "attention"
+            ok = ok and "not renewing" in check.get("detail", "")
+            return ok, check
+
+        # Rule: a banned server record is fail in status.
+        def rule_status_banned_record_is_fail():
+            healthy_world()
+            write_agent_list(banned=True)
+            code, _, report = run_main(["--json", "status"], L)
+            check = check_of(report, "server agent record")
+            ok = code == 1 and report.get("result") == "attention"
+            ok = ok and check.get("state") == "fail"
+            ok = ok and "banned" in check.get("detail", "")
+            return ok, check
+
+        # Rule: a pinned config with an absent bundle file is attention.
+        def rule_status_missing_bundle_for_pinned_config_is_attention():
+            healthy_world()
+            erase(L.bundle_path)
+            code, _, report = run_main(["--json", "status"], L)
+            check = check_of(report, "bundle file")
+            ok = code == 1 and report.get("result") == "attention"
+            ok = ok and check.get("state") == "attention"
+            ok = ok and "is absent although agent.conf names it" in check.get("detail", "")
+            return ok, check
+
+        # Rule: a failing healthcheck is fail in status.
+        def rule_status_failing_healthcheck_is_fail_and_attention():
+            healthy_world()
+            put(os.path.join(root, "healthcheck-rc"), "1")
+            code, _, report = run_main(["--json", "status"], L)
+            check = check_of(report, "agent health")
+            ok = code == 1 and report.get("result") == "attention"
+            ok = ok and check.get("state") == "fail"
+            ok = ok and "healthcheck" in check.get("detail", "")
+            return ok, check
+
+        # Rule: a missing server record for a valid local SVID is fail.
+        def rule_status_missing_server_record_is_fail():
+            healthy_world()
+            put(os.path.join(root, "agent-list.json"), '{"agents": []}')
+            code, _, report = run_main(["--json", "status"], L)
+            check = check_of(report, "server agent record")
+            ok = code == 1 and report.get("result") == "attention"
+            ok = ok and check.get("state") == "fail"
+            ok = ok and "no record" in check.get("detail", "")
+            return ok, check
+
+        # Rule: a server record behind a valid SVID is attention.
+        def rule_status_record_behind_valid_svid_is_attention():
+            healthy_world()
+            write_agent_list(expires="1")
+            code, _, report = run_main(["--json", "status"], L)
+            check = check_of(report, "server agent record")
+            ok = code == 1 and report.get("result") == "attention"
+            ok = ok and check.get("state") == "attention"
+            ok = ok and "behind the agent's own SVID" in check.get("detail", "")
+            return ok, check
+
+        # Rule: an unrecognized bootstrap setting is attention in status.
+        def rule_status_unrecognized_bootstrap_is_attention():
+            healthy_world()
+            put(L.agent_config, 'agent {\n    data_dir = "x"\n}\n')
+            code, _, report = run_main(["--json", "status"], L)
+            check = check_of(report, "bootstrap")
+            ok = code == 1 and report.get("result") == "attention"
+            ok = ok and check.get("state") == "attention"
+            ok = ok and "unrecognized bootstrap setting" in check.get("detail", "")
+            return ok, check
+
+        # Rule: refresh refuses an inactive server before changing anything.
+        def rule_refresh_refuses_an_inactive_server():
+            healthy_world()
+            update_units(L.server_unit, {"ActiveState": "inactive"})
+            code, _, report = run_main(["--json", "refresh", "--apply"], L)
+            ok = code == 1 and report.get("result") == "refused"
+            want = L.server_unit + " is inactive; start it first"
+            ok = ok and want in str(report.get("message"))
+            return ok, (code, report.get("result"), report.get("message"))
+
+        # Rule: refresh refuses a non-UTF-8 agent.conf.
+        def rule_refresh_refuses_a_non_utf8_config():
+            healthy_world()
+            put(L.agent_config, b"agent {\xff}\n")
+            code, _, report = run_main(["--json", "refresh", "--apply"], L)
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and L.agent_config + " is not UTF-8" in str(report.get("message"))
+            return ok, (code, report.get("result"), report.get("message"))
+
+        # Rule: refresh on a matching bundle says nothing to change.
+        def rule_refresh_matching_bundle_says_nothing_to_change():
+            healthy_world()
+            code, _, report = run_main(["--json", "refresh", "--apply"], L)
+            ok = code == 0 and report.get("result") == "ok"
+            ok = ok and report.get("message") == "nothing to change"
+            return ok, (code, report.get("result"), report.get("message"))
+
+        # Rule: check_server_socket refuses a missing socket.
+        def rule_socket_refuses_missing_admin_socket():
+            healthy_world()
+            layout = dataclasses.replace(
+                L,
+                server_socket=os.path.join(root, "missing-admin.sock"),
+            )
+            code, _, report = run_main(["--json", "refresh", "--apply"], layout)
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and layout.server_socket + " is missing" in str(report.get("message"))
+            return ok, (code, report.get("message"))
+
+        # Rule: check_server_socket refuses a non-socket path.
+        def rule_socket_refuses_a_non_socket_path():
+            healthy_world()
+            path = os.path.join(root, "plain.sock")
+            put(path, "x")
+            layout = dataclasses.replace(L, server_socket=path)
+            code, _, report = run_main(["--json", "refresh", "--apply"], layout)
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and path + " is not a socket" in str(report.get("message"))
+            return ok, (code, report.get("message"))
+
+        # Rule: check_server_socket refuses a socket owned by another group.
+        def rule_socket_refuses_another_group():
+            healthy_world()
+            layout = dataclasses.replace(L, spire_group="not-the-socket-group")
+            code, _, report = run_main(["--json", "refresh", "--apply"], layout)
+            want = "expected " + user + ":not-the-socket-group 0600"
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and want in str(report.get("message"))
+            return ok, (code, report.get("message"))
+
+        # Rule: check_server_socket refuses a socket outside the runtime root.
+        def rule_socket_refuses_an_admin_socket_outside_the_runtime_root():
+            healthy_world()
+            path = os.path.join(root, "other", "api.sock")
+            sock = make_socket(path)
+            try:
+                layout = dataclasses.replace(L, server_socket=path)
+                code, _, report = run_main(["--json", "refresh", "--apply"], layout)
+            finally:
+                sock.close()
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and path + " is not below" in str(report.get("message"))
+            return ok, (code, report.get("message"))
+
+        # Rule: check_server_socket refuses a socket directly under the runtime root.
+        def rule_socket_refuses_an_admin_socket_directly_under_the_runtime_root():
+            healthy_world()
+            path = os.path.join(root, "run", "api.sock")
+            sock = make_socket(path)
+            try:
+                layout = dataclasses.replace(L, server_socket=path)
+                code, _, report = run_main(["--json", "refresh", "--apply"], layout)
+            finally:
+                sock.close()
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and path + " is not below" in str(report.get("message"))
+            return ok, (code, report.get("message"))
+
+        # Rule: check_server_socket refuses a socket directory owned by another account.
+        def rule_socket_refuses_a_folder_owned_by_another_account():
+            healthy_world()
+            parent = os.path.dirname(L.server_socket)
+            real_lstat = os.lstat
+
+            def other_owner_lstat(path, *args, **kwargs):
+                if os.fspath(path) == parent:
+                    fields = list(real_lstat(path))
+                    fields[4] = 2147483647
+                    return os.stat_result(fields)
+                return real_lstat(path, *args, **kwargs)
+
+            os.lstat = other_owner_lstat
+            try:
+                runner = mod.Runner(L, mod.Report("x", False))
+                got = attempt(lambda: mod.check_server_socket(runner))
+            finally:
+                os.lstat = real_lstat
+            ok = not got["ok"] and got.get("kind") == "Refusal"
+            ok = ok and "server admin socket directory " + parent in got["reason"]
+            ok = ok and "only " + user + " and " + user in got["reason"]
+            ok = ok and "may be able to write it" in got["reason"]
+            return ok, got.get("reason", got)
+
+        # Rule: check_server_socket refuses a socket directory that a group may write.
+        def rule_socket_refuses_a_folder_a_group_can_write():
+            healthy_world()
+            parent = os.path.dirname(L.server_socket)
+            original_mode = stat.S_IMODE(os.lstat(parent).st_mode)
+            os.chmod(parent, 0o770)
+            old_members = mod.group_members
+            mod.group_members = lambda group_name: {user, "other-member"}
+            try:
+                runner = mod.Runner(L, mod.Report("x", False))
+                got = attempt(lambda: mod.check_server_socket(runner))
+            finally:
+                mod.group_members = old_members
+                os.chmod(parent, original_mode)
+            ok = not got["ok"] and got.get("kind") == "Refusal"
+            ok = ok and "server admin socket directory " + parent in got["reason"]
+            ok = ok and "only " + user + " and " + user in got["reason"]
+            ok = ok and "may be able to write it" in got["reason"]
+            return ok, got.get("reason", got)
+
+        # Rule: check_server_socket refuses a socket parent that is not a directory.
+        def rule_socket_refuses_a_parent_that_is_not_a_directory():
+            healthy_world()
+            parent = os.path.dirname(L.server_socket)
+            real_lstat = os.lstat
+
+            def file_parent_lstat(path, *args, **kwargs):
+                if os.fspath(path) == parent:
+                    fields = list(real_lstat(path))
+                    fields[0] = stat.S_IFREG | 0o644
+                    return os.stat_result(fields)
+                return real_lstat(path, *args, **kwargs)
+
+            os.lstat = file_parent_lstat
+            try:
+                runner = mod.Runner(L, mod.Report("x", False))
+                got = attempt(lambda: mod.check_server_socket(runner))
+            finally:
+                os.lstat = real_lstat
+            ok = not got["ok"] and got.get("kind") == "Refusal"
+            ok = ok and "server admin socket directory " + parent in got["reason"]
+            ok = ok and "only " + user + " and " + user in got["reason"]
+            ok = ok and "may be able to write it" in got["reason"]
+            return ok, got.get("reason", got)
+
+        # Rule: take_lock refuses a symlinked lock file.
+        def rule_lock_refuses_a_symlinked_lock_file():
+            reset_world()
+            lock_dir = os.path.dirname(L.lock_path)
+            os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+            os.chmod(lock_dir, 0o700)
+            target = os.path.join(lock_dir, "target")
+            put(target, "", 0o600)
+            os.symlink(target, L.lock_path)
+            got = attempt(lambda: mod.take_lock(L))
+            if got["ok"] and isinstance(got.get("value"), int):
+                os.close(got["value"])
+            ok = not got["ok"] and got.get("kind") == "OSError"
+            ok = ok and got.get("errno") == errno.ELOOP
+            return ok, got
+
+        # Rule: take_lock refuses a lock file owned by another account.
+        def rule_lock_refuses_a_lock_file_owned_by_another_account():
+            reset_world()
+            lock_dir = os.path.dirname(L.lock_path)
+            os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+            os.chmod(lock_dir, 0o700)
+            put(L.lock_path, "", 0o600)
+            real_fstat = os.fstat
+
+            def other_owner_fstat(fd):
+                fields = list(real_fstat(fd))
+                fields[4] = os.geteuid() + 1
+                return os.stat_result(fields)
+
+            os.fstat = other_owner_fstat
+            try:
+                got = attempt(lambda: mod.take_lock(L))
+            finally:
+                os.fstat = real_fstat
+            if got["ok"] and isinstance(got.get("value"), int):
+                os.close(got["value"])
+            ok = not got["ok"] and got.get("kind") == "Refusal"
+            ok = ok and "not a regular file owned by this user" in got["reason"]
+            return ok, got.get("reason", got)
+
+        # Rule: pin refuses an inactive agent before changing anything.
+        def rule_pin_refuses_an_inactive_agent():
+            healthy_world()
+            update_units(L.agent_unit, {"ActiveState": "inactive"})
+            code, _, report = run_main(["--json", "pin", "--apply"], L)
+            ok = code == 1 and report.get("result") == "refused"
+            want = L.agent_unit + " is not active; pin restarts a running agent"
+            ok = ok and want in str(report.get("message"))
+            return ok, (code, report.get("result"), report.get("message"))
+
+        # Rule: pin refuses an invalid local agent state.
+        def rule_pin_refuses_an_invalid_local_state():
+            healthy_world()
+            erase(os.path.join(L.agent_data_dir, "agent-data.json"))
+            code, _, report = run_main(["--json", "pin", "--apply"], L)
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and "the agent's local state is unattested" in str(report.get("message"))
+            return ok, (code, report.get("result"), report.get("message"))
+
+        # Rule: pin refuses without an unbanned server record.
+        def rule_pin_refuses_without_an_unbanned_record():
+            healthy_world()
+            put(os.path.join(root, "agent-list.json"), '{"agents": []}')
+            code, _, report = run_main(["--json", "pin", "--apply"], L)
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and "the server has no unbanned record for the local agent ID" in str(report.get("message"))
+            return ok, (code, report.get("result"), report.get("message"))
+
+        # Rule: pin refuses when the agent healthcheck fails.
+        def rule_pin_refuses_a_failing_healthcheck():
+            healthy_world()
+            put(os.path.join(root, "healthcheck-rc"), "1")
+            code, _, report = run_main(["--json", "pin", "--apply"], L)
+            ok = code == 1 and report.get("result") == "refused"
+            want = "spire-agent healthcheck fails before any change; inspect " + L.agent_unit
+            ok = ok and want in str(report.get("message"))
+            return ok, (code, report.get("result"), report.get("message"))
+
+        # Rule: recover refuses an unreadable local agent state.
+        def rule_recover_refuses_unreadable_local_state():
+            healthy_world()
+            bad_data = os.path.join(root, "not-a-dir")
+            put(bad_data, "x")
+            layout = dataclasses.replace(L, agent_data_dir=bad_data)
+            code, _, report = run_main(["--json", "recover", "--apply"], layout)
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and "local state cannot be read" in str(report.get("message"))
+            return ok, (code, report.get("message"))
+
+        # Rule: a failed unattested attestation moves the new data dir aside.
+        def rule_recover_failed_unattested_attestation_moves_new_data_dir_aside():
+            healthy_world()
+            erase(os.path.join(L.agent_data_dir, "agent-data.json"))
+            os.rmdir(L.agent_data_dir)
+            put(os.path.join(root, "entry-show.json"), entries_json())
+            code, _, report = with_stamp(
+                "FAIL",
+                lambda: run_main(["--json", "recover", "--apply"], L),
+            )
+            failed = L.agent_data_dir + ".failed-FAIL"
+            ok = code == 1 and report.get("result") == "failed"
+            ok = ok and "the attesting agent exited" in str(report.get("message"))
+            ok = ok and not os.path.exists(L.agent_data_dir)
+            ok = ok and os.path.isdir(failed)
+            ok = ok and stat.S_IMODE(os.stat(failed).st_mode) == 0o750
+            return ok, (code, report.get("result"), report.get("message"))
+
+        # Rule: recover refuses a join token that is not a UUID.
+        def rule_recover_refuses_a_token_that_is_not_a_uuid():
+            healthy_world()
+            erase(os.path.join(L.agent_data_dir, "agent-data.json"))
+            os.rmdir(L.agent_data_dir)
+            put(os.path.join(root, "entry-show.json"), entries_json())
+            put(os.path.join(root, "token-value"), "not-a-uuid")
+            code, _, report = with_stamp(
+                "TOKEN",
+                lambda: run_main(["--json", "recover", "--apply"], L),
+            )
+            failed = L.agent_data_dir + ".failed-TOKEN"
+            ok = code == 1 and report.get("result") == "failed"
+            ok = ok and "returned no token" in str(report.get("message"))
+            ok = ok and not os.path.exists(L.agent_data_dir)
+            ok = ok and os.path.isdir(failed)
+            return ok, (code, report.get("result"), report.get("message"))
+
+        # Rule: recover refuses while the server still records a live identity.
+        def rule_recover_refuses_a_live_server_record():
+            healthy_world()
+            put(os.path.join(root, "fixtures", "fake-agent"), "expired")
+            code, _, report = run_main(["--json", "recover", "--apply"], L)
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and "server still records a live SVID" in str(report.get("message"))
+            return ok, (code, report.get("result"), report.get("message"))
+
+        # Rule: recover refuses an existing backup directory.
+        def rule_recover_refuses_an_existing_backup_directory():
+            healthy_world()
+            put(os.path.join(root, "fixtures", "fake-agent"), "expired")
+            write_agent_list(expires="1")
+            put(os.path.join(root, "entry-show.json"), entries_json())
+            os.makedirs(L.agent_data_dir + ".recover-RULES")
+            code, _, report = with_stamp(
+                "RULES",
+                lambda: run_main(["--json", "recover"], L),
+            )
+            ok = code == 1 and report.get("result") == "refused"
+            backup = L.agent_data_dir + ".recover-RULES"
+            ok = ok and backup + " already exists" in str(report.get("message"))
+            return ok, (code, report.get("result"), report.get("message"))
+
+        # Rule: verify_after_start refuses a banned record after the start.
+        def rule_verify_after_start_refuses_a_banned_record():
+            healthy_world()
+            write_agent_list(banned=True)
+            put(os.path.join(root, "api-output"),
+                "SPIFFE ID: spiffe://execution.internal/workload\n")
+            layout = dataclasses.replace(
+                L,
+                agent_health_timeout_seconds=0.05,
+                poll_interval_seconds=0.01,
+                dependent_units=(),
+            )
+            runner = mod.Runner(layout, mod.Report("x", False))
+            report = mod.Report("x", False)
+            got = attempt(lambda: mod.verify_after_start(
+                runner,
+                report,
+                expect_agent_id=agent_id,
+                dependents_before={},
+            ))
+            ok = not got["ok"] and got.get("kind") == "Failure"
+            ok = ok and "no live record" in got["reason"]
+            return ok, got.get("reason", got)
+
+        # Rule: workload_svid_ok accepts only the configured workload ID.
+        def rule_workload_svid_ok_requires_the_workload_id():
+            reset_world()
+            runner = mod.Runner(L, mod.Report("x", False))
+            put(os.path.join(root, "api-output"),
+                "SPIFFE ID: spiffe://execution.internal/other\n")
+            wrong = mod.workload_svid_ok(runner)
+            put(os.path.join(root, "api-output"),
+                "SPIFFE ID: spiffe://execution.internal/workload\n")
+            right = mod.workload_svid_ok(runner)
+            ok = wrong is False and right is True
+            return ok, {"wrong": wrong, "right": right}
+
+        # Rule: restore_config checks that the restored bytes match the original.
+        def rule_restore_config_checks_readback():
+            layout = pin_world()
+            pin = pin_inspect(layout)
+            real_atomic = mod.atomic_write
+
+            def wrong_write(path, data, *args, **kwargs):
+                real_atomic(path, b"wrong", *args, **kwargs)
+
+            mod.atomic_write = wrong_write
+            try:
+                got = attempt(pin.restore_config)
+            finally:
+                mod.atomic_write = real_atomic
+            ok = not got["ok"] and got.get("kind") == "Failure"
+            ok = ok and "did not reproduce the original bytes" in got["reason"]
+            return ok, got.get("reason", got)
+
+        # Rule: helper_copy_dirs refuses a missing parent above the copy directories.
+        def rule_helper_copy_dirs_refuses_a_missing_parent():
+            reset_world()
+            parent = os.path.join(root, "absent-parent")
+            layout = dataclasses.replace(
+                L,
+                installed_helper_dirs=(
+                    os.path.join(parent, "lib"),
+                    os.path.join(parent, "lib", "es"),
+                ),
+            )
+            missing, problems = mod.helper_copy_dirs(layout)
+            ok = any(parent in problem and "is missing" in problem for problem in problems)
+            ok = ok and len(missing) == 2
+            return ok, problems
+
+        # Rule: refresh_timer_state flags a helper copy owned by another account.
+        def rule_refresh_timer_state_flags_a_wrong_copy_owner():
+            healthy_world()
+            other_user = "nobody" if os.geteuid() == 0 else "root"
+            layout = dataclasses.replace(L, file_owner=other_user)
+            own = mod.read_own_helper(layout, for_install=False)
+            runner = mod.Runner(layout, mod.Report("x", False))
+            state = mod.refresh_timer_state(runner, own)
+            got = state["files"].get(L.installed_helper_path)
+            ok = got == "not as pin writes it"
+            return ok, got
+
+        # Rule: install writes the helper copy before either unit file.
+        def rule_timer_install_writes_the_helper_copy_first():
+            healthy_world()
+            unit_paths = list(mod.refresh_unit_texts(L))
+            for path in [L.installed_helper_path] + unit_paths:
+                erase(path)
+            runner = mod.Runner(L, mod.Report("x", False))
+            report = mod.Report("x", False)
+            install = mod.TimerInstall(runner, report)
+            install.inspect()
+            written = []
+            real_atomic = mod.atomic_write
+
+            def record_write(path, data, *args, **kwargs):
+                written.append(path)
+                return real_atomic(path, data, *args, **kwargs)
+
+            mod.atomic_write = record_write
+            try:
+                install.apply()
+            finally:
+                mod.atomic_write = real_atomic
+            ok = len(written) == 3 and written[0] == L.installed_helper_path
+            return ok, written
+
+        # Rule: rolling back a failed install leaves an already enabled timer enabled.
+        def rule_timer_install_rollback_keeps_an_enabled_timer():
+            healthy_world()
+            service_path, timer_path = mod.refresh_unit_paths(L)
+            with open(timer_path, "rb") as fh:
+                tampered = fh.read() + b"# changed\n"
+            put(timer_path, tampered, 0o644)
+            doc = load_systemd()
+            doc["on_reload"] = {
+                L.refresh_unit_name + ".service": {"LoadState": "bad-setting"},
+            }
+            dump_systemd(doc)
+            runner = mod.Runner(L, mod.Report("x", False))
+            report = mod.Report("x", False)
+            install = mod.TimerInstall(runner, report)
+            install.inspect()
+            got = attempt(install.apply)
+            timer = units_now().get(L.refresh_unit_name + ".timer", {})
+            ok = not got["ok"] and got.get("kind") == "Failure"
+            ok = ok and timer.get("UnitFileState") == "enabled"
+            ok = ok and timer.get("ActiveState") == "active"
+            return ok, {"result": got, "timer": timer}
+
+        # Rule: spire_view_main returns 2 for an unknown SPIRE data check operation.
+        def rule_spire_view_main_rejects_an_unknown_op():
+            old_view = mod._IN_SPIRE_VIEW
+            request = {
+                "op": "unknown-op",
+                "layout": dataclasses.asdict(L),
+            }
+            raw = json.dumps(request).encode("utf-8")
+            err_buf = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(err_buf):
+                    code = mod.spire_view_main(raw)
+            finally:
+                mod._IN_SPIRE_VIEW = old_view
+            ok = code == 2
+            ok = ok and "unknown SPIRE data check" in err_buf.getvalue()
+            return ok, {"code": code, "stderr": err_buf.getvalue()}
+
+        # Rule: unit_active accepts only ActiveState=active, not an unknown state.
+        def rule_unit_active_requires_an_active_state():
+            reset_world()
+            write_units({L.agent_unit: {"ActiveState": "activating"}})
+            runner = mod.Runner(L, mod.Report("x", False))
+            active = mod.unit_active(runner, L.agent_unit)
+            return active is False, {"active": active}
+
+        rules = [
+            ("wait_for_timeout_returns_falsy", rule_wait_for_timeout_returns_falsy),
+            ("tmpfiles_rules_cover_only_directory_rules_with_specifiers", rule_tmpfiles_coverage),
+            ("tmpfiles_lines_copies_owner_and_mode", rule_tmpfiles_lines_copies_owner_and_mode),
+            ("tmpfiles_lines_refuses_missing_runtime_directory",
+             rule_tmpfiles_lines_refuses_missing_runtime_directory),
+            ("tmpfiles_lines_refuses_a_path_with_whitespace",
+             rule_tmpfiles_lines_refuses_a_path_with_whitespace),
+            ("pinning_refuses_unrecognized_config", rule_pinning_refuses_unrecognized_config),
+            ("pinning_refuses_a_config_changed_during_the_run",
+             rule_pinning_refuses_a_config_changed_during_the_run),
+            ("pinning_keeps_config_and_backup_mode_and_contents",
+             rule_pinning_keeps_config_and_backup_mode_and_contents),
+            ("pinning_refuses_a_rule_systemd_tmpfiles_refuses",
+             rule_pinning_refuses_a_rule_systemd_tmpfiles_refuses),
+            ("pinning_refuses_a_sandbox_directory_of_the_wrong_mode",
+             rule_pinning_refuses_a_sandbox_directory_of_the_wrong_mode),
+            ("pinning_removes_a_boot_rule_systemd_tmpfiles_does_not_read",
+             rule_pinning_removes_a_boot_rule_systemd_tmpfiles_does_not_read),
+            ("pinning_refuses_a_nonregular_bundle_file",
+             rule_pinning_refuses_a_nonregular_bundle_file),
+            ("pinning_refuses_a_missing_bundle_directory",
+             rule_pinning_refuses_a_missing_bundle_directory),
+            ("pinning_apply_bundle_leaves_a_matching_file_alone",
+             rule_pinning_apply_bundle_leaves_a_matching_file_alone),
+            ("pinning_refuses_a_boot_rule_that_does_not_cover",
+             rule_pinning_refuses_a_boot_rule_that_does_not_cover),
+            ("pinning_refuses_a_missing_boot_rule_parent_directory",
+             rule_pinning_refuses_a_missing_boot_rule_parent_directory),
+            ("pinning_flags_a_missing_boot_rule_as_attention",
+             rule_pinning_flags_a_missing_boot_rule_as_attention),
+            ("view_bundle_keeps_a_server_command_failure_as_command",
+             rule_view_bundle_keeps_a_server_command_failure_as_command),
+            ("view_bundle_keeps_a_refused_server_bundle_as_refusal",
+             rule_view_bundle_keeps_a_refused_server_bundle_as_refusal),
+            ("bundle_file_with_repeated_certificates_is_not_a_match",
+             rule_bundle_file_with_repeated_certificates_is_not_a_match),
+            ("bundle_file_without_a_server_bundle_is_unknown",
+             rule_bundle_file_without_a_server_bundle_is_unknown),
+            ("bundle_file_that_is_not_pem_is_unparseable",
+             rule_bundle_file_that_is_not_pem_is_unparseable),
+            ("server_items_accept_an_absent_array", rule_server_items_accept_an_absent_array),
+            ("agent_list_refuses_a_second_page", rule_agent_list_refuses_a_second_page),
+            ("entry_list_refuses_a_second_page", rule_entry_list_refuses_a_second_page),
+            ("agent_list_normalizes_banned_to_bool",
+             rule_agent_list_normalizes_banned_to_bool),
+            ("status_healthy_reports_ok_and_schema", rule_status_healthy_reports_ok_and_schema),
+            ("status_agent_fingerprint_is_sha256_prefix_of_16",
+             rule_status_agent_fingerprint_is_sha256_prefix_of_16),
+            ("status_refusal_prints_the_text_report", rule_status_refusal_prints_the_text_report),
+            ("status_one_fail_makes_attention", rule_status_one_fail_makes_attention),
+            ("status_inactive_unit_is_attention", rule_status_inactive_unit_is_attention),
+            ("status_svid_under_attention_seconds_is_attention",
+             rule_status_svid_under_attention_seconds_is_attention),
+            ("status_banned_record_is_fail", rule_status_banned_record_is_fail),
+            ("status_missing_bundle_for_pinned_config_is_attention",
+             rule_status_missing_bundle_for_pinned_config_is_attention),
+            ("status_failing_healthcheck_is_fail_and_attention",
+             rule_status_failing_healthcheck_is_fail_and_attention),
+            ("status_missing_server_record_is_fail", rule_status_missing_server_record_is_fail),
+            ("status_record_behind_valid_svid_is_attention",
+             rule_status_record_behind_valid_svid_is_attention),
+            ("status_unrecognized_bootstrap_is_attention",
+             rule_status_unrecognized_bootstrap_is_attention),
+            ("refresh_refuses_an_inactive_server", rule_refresh_refuses_an_inactive_server),
+            ("refresh_refuses_a_non_utf8_config", rule_refresh_refuses_a_non_utf8_config),
+            ("refresh_matching_bundle_says_nothing_to_change",
+             rule_refresh_matching_bundle_says_nothing_to_change),
+            ("socket_refuses_missing_admin_socket", rule_socket_refuses_missing_admin_socket),
+            ("socket_refuses_a_non_socket_path", rule_socket_refuses_a_non_socket_path),
+            ("socket_refuses_another_group", rule_socket_refuses_another_group),
+            ("socket_refuses_an_admin_socket_outside_the_runtime_root",
+             rule_socket_refuses_an_admin_socket_outside_the_runtime_root),
+            ("socket_refuses_an_admin_socket_directly_under_the_runtime_root",
+             rule_socket_refuses_an_admin_socket_directly_under_the_runtime_root),
+            ("socket_refuses_a_folder_owned_by_another_account",
+             rule_socket_refuses_a_folder_owned_by_another_account),
+            ("socket_refuses_a_folder_a_group_can_write",
+             rule_socket_refuses_a_folder_a_group_can_write),
+            ("socket_refuses_a_parent_that_is_not_a_directory",
+             rule_socket_refuses_a_parent_that_is_not_a_directory),
+            ("lock_refuses_a_symlinked_lock_file", rule_lock_refuses_a_symlinked_lock_file),
+            ("lock_refuses_a_lock_file_owned_by_another_account",
+             rule_lock_refuses_a_lock_file_owned_by_another_account),
+            ("pin_refuses_an_inactive_agent", rule_pin_refuses_an_inactive_agent),
+            ("pin_refuses_an_invalid_local_state", rule_pin_refuses_an_invalid_local_state),
+            ("pin_refuses_without_an_unbanned_record",
+             rule_pin_refuses_without_an_unbanned_record),
+            ("pin_refuses_a_failing_healthcheck", rule_pin_refuses_a_failing_healthcheck),
+            ("recover_refuses_unreadable_local_state",
+             rule_recover_refuses_unreadable_local_state),
+            ("recover_failed_unattested_attestation_moves_new_data_dir_aside",
+             rule_recover_failed_unattested_attestation_moves_new_data_dir_aside),
+            ("recover_refuses_a_token_that_is_not_a_uuid",
+             rule_recover_refuses_a_token_that_is_not_a_uuid),
+            ("recover_refuses_a_live_server_record", rule_recover_refuses_a_live_server_record),
+            ("recover_refuses_an_existing_backup_directory",
+             rule_recover_refuses_an_existing_backup_directory),
+            ("verify_after_start_refuses_a_banned_record",
+             rule_verify_after_start_refuses_a_banned_record),
+            ("workload_svid_ok_requires_the_workload_id",
+             rule_workload_svid_ok_requires_the_workload_id),
+            ("restore_config_checks_its_readback", rule_restore_config_checks_readback),
+            ("helper_copy_dirs_refuses_a_missing_parent",
+             rule_helper_copy_dirs_refuses_a_missing_parent),
+            ("refresh_timer_state_flags_a_wrong_copy_owner",
+             rule_refresh_timer_state_flags_a_wrong_copy_owner),
+            ("timer_install_writes_the_helper_copy_first",
+             rule_timer_install_writes_the_helper_copy_first),
+            ("timer_install_rollback_keeps_an_enabled_timer",
+             rule_timer_install_rollback_keeps_an_enabled_timer),
+            ("spire_view_main_rejects_an_unknown_op",
+             rule_spire_view_main_rejects_an_unknown_op),
+            ("unit_active_requires_an_active_state",
+             rule_unit_active_requires_an_active_state),
+        ]
+
+        for name, rule in rules:
+            try:
+                ok, detail = rule()
+            except BaseException as exc:
+                ok = False
+                detail = "%s: %s" % (type(exc).__name__, exc)
+            results[name] = {"ok": bool(ok), "detail": str(detail)}
+            order.append(name)
+
+        out = {"ok": True, "results": results, "order": order}
     elif case == "write-then-unreadable":
         # The bundle is written, then reading it back is refused: the run
         # must say that the file was written, never "nothing was changed".
@@ -403,6 +1597,13 @@ if sys.argv[1:2] == ["validate"]:
 if sys.argv[1:2] == ["healthcheck"]:
     p = os.path.join(ROOT, "healthcheck-rc")
     sys.exit(int(open(p).read()) if os.path.exists(p) else 1)
+if sys.argv[1:3] == ["api", "fetch"]:
+    p = os.path.join(ROOT, "api-output")
+    if os.path.exists(p):
+        sys.stdout.write(open(p).read())
+        rc = os.path.join(ROOT, "api-rc")
+        sys.exit(int(open(rc).read()) if os.path.exists(rc) else 0)
+    sys.exit(1)
 sys.exit(1)
 `
 
@@ -477,7 +1678,13 @@ func newSPIREAgentGuardRoot(t *testing.T, python, openssl string) *spireAgentGua
 	a.chmod(filepath.Join(root, "run/s"), 0o700)
 	a.module = filepath.Join(root, "mod", "remote_alpha_spire_agent.py")
 	a.write(a.module, string(spireAgentHelperRead(t, spireAgentHelperModule)), 0o644)
-	for name, body := range map[string]string{"systemctl": spireAgentGuardSystemctl, "setpriv": spireAgentGuardSetpriv, "spire-server": spireAgentGuardServer, "spire-agent": spireAgentGuardAgent, "tmpfiles": spireAgentGuardTmpfiles} {
+	for name, body := range map[string]string{
+		"systemctl":    spireAgentGuardSystemctl,
+		"setpriv":      spireAgentGuardSetpriv,
+		"spire-server": spireAgentGuardServer,
+		"spire-agent":  spireAgentGuardAgent,
+		"tmpfiles":     spireAgentGuardTmpfiles,
+	} {
 		a.write(filepath.Join(root, "bin", name), "#!"+python+" -I\n"+body, 0o755)
 	}
 	sock := filepath.Join(root, "run/s/api.sock")
@@ -1410,7 +2617,8 @@ func TestRemoteAlphaSPIREAgentStatusFlagsAUnitSystemdDoesNotLoad(t *testing.T) {
 	}
 }
 
-// Rules that no existing test held, one fake-command world per case.
+// Rules held by the guard tests, one readable rule function per rule in the
+// fake-command rules driver.
 func TestRemoteAlphaSPIREAgentGuardRules(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	if err != nil {
@@ -1421,42 +2629,32 @@ func TestRemoteAlphaSPIREAgentGuardRules(t *testing.T) {
 		t.Skipf("needs openssl: %v", err)
 	}
 	a := newSPIREAgentGuardRoot(t, python, openssl)
-	if err := os.MkdirAll(filepath.Join(a.root, "fixtures"), 0o755); err != nil {
+	fixtures := filepath.Join(a.root, "fixtures")
+	if err := os.MkdirAll(fixtures, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	agentID := "spiffe://" + spireAgentHelperTrustDomain + "/spire/agent/join_token/0123"
-	leaf := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: spireAgentHelperTestCert(t, false, agentID, time.Now().Add(48*time.Hour))})
-	data, err := json.Marshal(map[string]any{"svid": []string{base64.StdEncoding.EncodeToString(leaf)}, "reattestable": true})
+	leaf := spireAgentHelperTestCert(t, false, agentID, time.Now().Add(48*time.Hour))
+	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf})
+	data, err := json.Marshal(map[string]any{
+		"svid":         []string{base64.StdEncoding.EncodeToString(leafPEM)},
+		"reattestable": true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.write(filepath.Join(a.root, "fixtures", "valid.json"), string(data), 0o644)
+	a.write(filepath.Join(fixtures, "valid.json"), string(data), 0o644)
 	code, doc := a.run("rules")
 	if code != 0 || doc["ok"] != true {
 		t.Fatalf("rules driver: %d %v", code, doc)
 	}
 	got, _ := doc["results"].(map[string]any)
-	want := []string{
-		"wait_for_timeout_returns_falsy", "tmpfiles_rules_cover_only_directory_rules_with_specifiers", "tmpfiles_lines_copies_owner_and_mode",
-		"tmpfiles_lines_refuses_missing_runtime_directory", "tmpfiles_lines_refuses_a_path_with_whitespace",
-		"pinning_refuses_unrecognized_config", "pinning_refuses_a_config_changed_during_the_run",
-		"pinning_keeps_config_and_backup_mode_and_contents", "pinning_refuses_a_rule_systemd_tmpfiles_refuses",
-		"pinning_refuses_a_sandbox_directory_of_the_wrong_mode", "pinning_removes_a_boot_rule_systemd_tmpfiles_does_not_read",
-		"view_bundle_keeps_a_server_command_failure_as_command", "view_bundle_keeps_a_refused_server_bundle_as_refusal",
-		"status_healthy_reports_ok_and_schema", "status_refusal_prints_the_text_report", "status_one_fail_makes_attention", "status_inactive_unit_is_attention",
-		"status_svid_under_attention_seconds_is_attention", "status_banned_record_is_fail",
-		"status_missing_bundle_for_pinned_config_is_attention", "status_failing_healthcheck_is_fail_and_attention",
-		"refresh_refuses_an_inactive_server", "refresh_refuses_a_non_utf8_config",
-		"socket_refuses_missing_admin_socket", "socket_refuses_a_non_socket_path", "socket_refuses_another_group",
-		"socket_refuses_an_admin_socket_outside_the_runtime_root", "socket_refuses_an_admin_socket_directly_under_the_runtime_root",
-		"pin_refuses_an_inactive_agent", "pin_refuses_an_invalid_local_state", "pin_refuses_without_an_unbanned_record",
-		"pin_refuses_a_failing_healthcheck", "recover_refuses_unreadable_local_state",
-		"recover_failed_unattested_attestation_moves_new_data_dir_aside", "recover_refuses_a_token_that_is_not_a_uuid",
+	order, _ := doc["order"].([]any)
+	if len(order) == 0 || len(order) != len(got) {
+		t.Fatalf("rules driver returned %d of %d rules: %v", len(got), len(order), doc["order"])
 	}
-	if len(got) != len(want) {
-		t.Fatalf("rules driver ran %d results, want %d", len(got), len(want))
-	}
-	for _, name := range want {
+	for _, raw := range order {
+		name, _ := raw.(string)
 		t.Run(name, func(t *testing.T) {
 			res, ok := got[name].(map[string]any)
 			if !ok || res["ok"] != true {
