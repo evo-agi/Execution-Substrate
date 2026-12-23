@@ -5288,7 +5288,7 @@ That slice is intentionally limited to verifying:
 - the current repo-derived runtime image reference for
   `control-plane-normal-shell/v1` is present in the host Docker daemon
 - host Docker service activity plus successful `docker info`
-- host Nomad still reports at least one ready node after the image is loaded
+- host Nomad still reports exactly one ready node after the image is loaded
 - a bounded minimal container smoke on the existing image proves Python, git,
   and the configured Codex CLI path inside that image
 - the current no-real-credential Codex realization posture for this slice can

@@ -25,7 +25,7 @@ The readiness vocabulary for that primary path is now:
 
 - `service health`: the public health surfaces for ARS, EGS, AGS, and ES are up and reporting ready
 - `prepare-ready`: service health plus successful workload-zone Vault runtime-config blob verification through ARS, including structural validation of any supplied Vault CA bundle
-- `submit-ready`: prepare-ready plus ES submit config present, Docker available, required enabled runtime-profile images present, Nomad leader present, and at least one ready Nomad client node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
+- `submit-ready`: prepare-ready plus ES submit config present, Docker available, required enabled runtime-profile images present, Nomad leader present, and exactly one ready Nomad client node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
 - `submit-ready` also requires Nomad to enable only the Docker driver, with its Docker plugin refusing privileged containers and allowing only ES's runtime-helper capabilities
 - for enabled local runtime-profile images, `submit-ready` also requires Nomad Docker image garbage collection to be disabled through the Docker plugin's `gc { image = false }`, because the supported-local CP normal-shell proof image is local runtime material rather than a pullable product registry image
 
@@ -274,7 +274,7 @@ What this does:
   - storage that an earlier bring-up wrote as root, or that is shared through another group, fails this check, and the refusal prints the `sudo chown` command that hands it back to you; a storage root or index file that you cannot reach at all, or a directory above the storage that ARS cannot search, is refused with its path
 - starts EGS and AGS and waits for their public health surfaces to report `"ready": true`; both run as your numeric UID and primary GID too
 - ARS, EGS and AGS read their config file and every file it names in a `*_file` setting (TLS certificate, key and client CA, and for AGS its ARS client certificate, key and root CA) as you, so each must be readable by your UID or your primary group; and because no service runs as root, every configured port must be 1024 or higher (the defaults are 8442 to 8445) unless your host allows unprivileged processes to bind lower ports
-- starts Nomad from `NOMAD_CONFIG` as a bounded local fallback/troubleshooting path and provisions its access control, which writes the token file ES reads (`nomad.token_file`); this comes before ES because ES refuses to start without that token. It then waits for a leader plus at least one ready node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
+- starts Nomad from `NOMAD_CONFIG` as a bounded local fallback/troubleshooting path and provisions its access control, which writes the token file ES reads (`nomad.token_file`); this comes before ES because ES refuses to start without that token. It then waits for a leader plus exactly one ready node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
   - readiness refuses that Nomad unless it encrypts its gossip (`gossip=encrypted`). Before Nomad starts, put a keyring at `server/serf.keyring` in the `data_dir` that `NOMAD_CONFIG` names: mode `0600`, holding a JSON list with one key from `nomad operator gossip keyring generate`, for example `["<key>"]`. Nomad reads the keyring when it starts
 - starts ES and waits for its admission-oriented health surface to report `"ready": true`; without a supported-local roots profile, ES runs in its container as your numeric UID and primary GID (what `id -u` and `id -g` print), with no supplementary groups. ES refuses to start unless:
   - the configured staging and results roots are owned by your UID and your primary group; ES refuses to start with roots that have another group, whether the group was set directly, for example to a shared project group, or inherited from a setgid parent directory; the inherited case is reported as `nested staging directory ownership is unavailable`. Keep the bring-up workspace out of setgid directories whose group is not your primary group
@@ -365,7 +365,7 @@ For the full profile, `submit-ready: true` means:
 - ARS, EGS, AGS, and ES each return `200` with `"ready": true`
 - those health checks succeeded with a valid client certificate at the TLS boundary
 - Nomad `GET /v1/agent/self` does not report `config.DevMode=true`
-- Nomad has a leader and at least one ready node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
+- Nomad has a leader and exactly one ready node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
 - `docker info` succeeds
 - ES submit config still includes `nomad.base_url`, `nomad.server_name`, `nomad.root_ca_file`, `nomad.server_spki_sha256`, `nomad.datacenter`, `execution.staging_root_dir`, `execution.results_root_dir`, and `execution.base_image`
 - Nomad at `nomad.base_url` (which must be `NOMAD_ADDR`) presents, over TLS 1.3, a certificate from `nomad.root_ca_file` for `nomad.server_name` whose key matches `nomad.server_spki_sha256`, with at least 14 days left
@@ -414,7 +414,7 @@ That bounded proof was also exercised on a supported local host on an Apple Sili
 
 On Linux, keep the supported-environment story narrow and explicit:
 
-- `supported`: pre-managed non-`-dev` Nomad already running on the host/VM, Docker healthy, and at least one ready node exposes positive `cpu.totalcompute` without override; Lima `qemu` + Ubuntu 24.04 arm64 on the Mac VM was the supported local reference profile until 2026-12-18
+- `supported`: pre-managed non-`-dev` Nomad already running on the host/VM, Docker healthy, and exactly one ready node exposes positive `cpu.totalcompute` without override; Lima `qemu` + Ubuntu 24.04 arm64 on the Mac VM was the supported local reference profile until 2026-12-18
 - `bounded-fallback`: the current script-managed local Nomad path, or any run that needs `NOMAD_CLIENT_CPU_TOTAL_COMPUTE`
 - `unsupported`: Docker unhealthy, Nomad `DevMode=true`, no Nomad leader, no ready Docker-capable node, or `cpu.totalcompute=0` without explicit bounded override; the Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles investigated on the Mac were in this bucket
 
