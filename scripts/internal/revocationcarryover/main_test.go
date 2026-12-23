@@ -774,13 +774,18 @@ func TestMainPassesItsArgumentsToRun(t *testing.T) {
 		main()
 		return
 	}
-	command := exec.Command(os.Args[0], "-test.run=^TestMainPassesItsArgumentsToRun$")
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command(executable, "-test.run=^TestMainPassesItsArgumentsToRun$")
+	command.Dir = t.TempDir()
 	command.Env = append(os.Environ(),
 		"REVOCATIONCARRYOVER_MAIN_CHILD=1",
 		"REVOCATIONCARRYOVER_MAIN_ARGS=-h")
 	var stdout, stderr bytes.Buffer
 	command.Stdout, command.Stderr = &stdout, &stderr
-	err := command.Run()
+	err = command.Run()
 	exit, ok := err.(*exec.ExitError)
 	if !ok || exit.ExitCode() != 2 {
 		t.Fatalf("main -h: %v, want exit status 2; stderr: %s", err, stderr.String())
