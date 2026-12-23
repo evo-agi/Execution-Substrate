@@ -103,6 +103,75 @@ func TestAdmissionPolicyRefusalsGetTheirOwnCategory(t *testing.T) {
 	}
 }
 
+// ES could not read artifact evidence or a payload from the artifact
+// registry, or could not read the trust model: each is a service health /
+// readiness failure, not trust or substrate trouble. A logs 409 keeps the
+// readiness category, but tells the caller the run has not started yet or
+// its logs are gone instead of sending them to restore service health.
+func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
+	const (
+		readinessRetry = "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying "
+		logsAdvice     = "The run has not started yet or its logs are gone: check the run's status, and ask again once it runs."
+	)
+	for _, tc := range []struct {
+		name         string
+		phase        string
+		status       string
+		code         string
+		wantCategory string
+		wantAdvice   string
+		wantNot      string
+	}{
+		{"prepare artifact_evidence_unavailable", "prepare", "503", "artifact_evidence_unavailable", readinessCategory, readinessRetry + "prepare.", ""},
+		{"submit artifact_evidence_unavailable", "submit", "503", "artifact_evidence_unavailable", readinessCategory, readinessRetry + "submit.", "may have started this run"},
+		{"prepare payload_unavailable", "prepare", "503", "payload_unavailable", readinessCategory, readinessRetry + "prepare.", ""},
+		{"submit payload_unavailable", "submit", "503", "payload_unavailable", readinessCategory, readinessRetry + "submit.", "may have started this run"},
+		{"prepare trust_model_unavailable", "prepare", "503", "trust_model_unavailable", readinessCategory, readinessRetry + "prepare.", ""},
+		{"submit trust_model_unavailable", "submit", "503", "trust_model_unavailable", readinessCategory, readinessRetry + "submit.", "may have started this run"},
+		{"logs_unavailable", "logs", "409", "logs_unavailable", readinessCategory, logsAdvice, "restore service health"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			responsePath := writeClientFailureTextFile(t, "response.json", `{"code":"`+tc.code+`","message":"`+tc.code+`"}`)
+			output, err := runClientFailuresFunction(t, "client_report_http_failure", tc.phase, tc.status, responsePath)
+			if err != nil {
+				t.Fatalf("report: %v\n%s", err, output)
+			}
+			if !strings.Contains(output, "failure category: "+tc.wantCategory) {
+				t.Errorf("output does not name category %q:\n%s", tc.wantCategory, output)
+			}
+			next := clientFailureNextStep(t, output)
+			if !strings.Contains(next, tc.wantAdvice) {
+				t.Errorf("next step lacks %q: %s", tc.wantAdvice, next)
+			}
+			if tc.wantNot != "" && strings.Contains(next, tc.wantNot) {
+				t.Errorf("next step contains %q: %s", tc.wantNot, next)
+			}
+		})
+	}
+
+	for _, want := range []string{
+		"could not read the artifact's payload or aggregate evidence from the artifact registry (`503 payload_unavailable`, `503 artifact_evidence_unavailable`)",
+		"could not read the trust model at prepare or submit (`503 trust_model_unavailable`)",
+		"A `503 trust_model_unavailable` answer at submit has started nothing",
+		"For `409 logs_unavailable`, the service is fine. The run has not started yet or its logs are gone: check the run's status, and ask again once it runs.",
+	} {
+		if row := bringupMatrixRow(t, readinessCategory); !strings.Contains(row, want) {
+			t.Errorf("Bring-Up readiness row lacks %q", want)
+		}
+	}
+	for _, want := range []string{
+		"curl could not verify the service's certificate (exit `51`, `60` or `77`)",
+		"check that `CA_CERT` is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator",
+	} {
+		if row := bringupMatrixRow(t, inputCategory); !strings.Contains(row, want) {
+			t.Errorf("Bring-Up invalid input row lacks %q", want)
+		}
+	}
+	if row := bringupMatrixRow(t, authCategory); !strings.Contains(row, "curl exit `35` or `58`, or exit `55` or `56` with a TLS alert about the certificate") {
+		t.Errorf("Bring-Up auth row lacks the curl exits that keep the caller-certificate advice")
+	}
+}
+
 func TestAdmissionPolicyRefusalNamesTheOperatorsGrantAndItsDiagnostics(t *testing.T) {
 	next, err := runClientFailuresFunction(t, "client_next_step_for_category", policyRefusalCategory, "prepare")
 	if err != nil {
@@ -530,8 +599,9 @@ func TestSubmitHTTPFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) {
 
 func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) {
 	const (
-		authRetryAdvice      = "Verify CALLER_CERT and CALLER_KEY are your caller identity's certificate and key, and that AGS or ES allows that identity (authorization.allowed_spiffe_path_prefixes), then retry submit."
-		readinessRetryAdvice = "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying submit."
+		authRetryAdvice         = "Verify CALLER_CERT and CALLER_KEY are your caller identity's certificate and key, and that AGS or ES allows that identity (authorization.allowed_spiffe_path_prefixes), then retry submit."
+		certificateVerifyAdvice = "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator."
+		readinessRetryAdvice    = "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying submit."
 	)
 
 	for _, tc := range []struct {
@@ -547,23 +617,27 @@ func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) 
 		{"never sent 6", "submit", "6", "curl: (6) Could not resolve host: es.stub.test", readinessCategory, readinessRetryAdvice, false},
 		{"never sent 7", "submit", "7", "curl: (7) Failed to connect to es.stub.test port 8445: Connection refused", readinessCategory, readinessRetryAdvice, false},
 		{"never sent 35", "submit", "35", "curl: (35) SSL connect error", authCategory, authRetryAdvice, false},
-		{"never sent 51", "submit", "51", "curl: (51) SSL: no alternative certificate subject name matches target hostname", authCategory, authRetryAdvice, false},
+		{"never sent 51", "submit", "51", "curl: (51) SSL: no alternative certificate subject name matches target hostname", inputCategory, certificateVerifyAdvice, false},
 		{"never sent 58", "submit", "58", "curl: (58) could not load PEM client certificate", authCategory, authRetryAdvice, false},
-		{"never sent 60", "submit", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", authCategory, authRetryAdvice, false},
-		{"never sent 77", "submit", "77", "curl: (77) error setting certificate verify locations", authCategory, authRetryAdvice, false},
+		{"never sent 60", "submit", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, certificateVerifyAdvice, false},
+		{"never sent 77", "submit", "77", "curl: (77) error setting certificate verify locations", inputCategory, certificateVerifyAdvice, false},
 		{"certificate alert on read", "submit", "56", "curl: (56) OpenSSL SSL_read: OpenSSL/3.0.2: error:0A000418:SSL routines::tlsv1 alert unknown ca", authCategory, authRetryAdvice, false},
 		{"certificate alert on write", "submit", "55", "curl: (55) OpenSSL SSL_write: OpenSSL/3.0.2: error:0A000418:SSL routines::tlsv1 alert unknown ca", authCategory, authRetryAdvice, false},
 		{"certificate unknown alert", "submit", "56", "curl: (56) OpenSSL SSL_read: error:0A000418:SSL routines::tlsv1 alert certificate unknown", authCategory, authRetryAdvice, false},
 		{"certificate alert in BoringSSL's spelling", "submit", "56", "curl: (56) BoringSSL SSL_read: error:10000418:SSL routines:OPENSSL_internal:TLSV1_ALERT_UNKNOWN_CA", authCategory, authRetryAdvice, false},
-		{"alert that is not about the certificate", "submit", "56", "curl: (56) OpenSSL SSL_read: OpenSSL/3.0.2: error:0A000438:SSL routines::tlsv1 alert internal error", authCategory, submitLostAnswerAdvice, true},
-		{"certificate named without an alert", "submit", "56", "curl: (56) SSL read failed after the certificate was accepted", authCategory, submitLostAnswerAdvice, true},
-		{"certificate alert text with another exit code", "submit", "52", "curl: (52) Empty reply after tlsv1 alert certificate unknown", authCategory, submitLostAnswerAdvice, true},
+		{"alert that is not about the certificate", "submit", "56", "curl: (56) OpenSSL SSL_read: OpenSSL/3.0.2: error:0A000438:SSL routines::tlsv1 alert internal error", readinessCategory, submitLostAnswerAdvice, true},
+		{"certificate named without an alert", "submit", "56", "curl: (56) SSL read failed after the certificate was accepted", readinessCategory, submitLostAnswerAdvice, true},
+		{"certificate alert text with another exit code", "submit", "52", "curl: (52) Empty reply after tlsv1 alert certificate unknown", readinessCategory, submitLostAnswerAdvice, true},
+		{"bad record mac", "submit", "56", "curl: (56) OpenSSL SSL_read: error:0A000119:SSL routines::decryption failed or bad record mac", readinessCategory, submitLostAnswerAdvice, true},
 		{"timeout", "submit", "28", "curl: (28) Operation timed out after 10000 milliseconds with 0 bytes received", readinessCategory, submitLostAnswerAdvice, true},
 		{"empty reply", "submit", "52", "curl: (52) Empty reply from server", readinessCategory, submitLostAnswerAdvice, true},
 		{"write failure", "submit", "55", "curl: (55) Failed sending HTTP request", readinessCategory, submitLostAnswerAdvice, true},
-		{"read failure without a certificate alert", "submit", "56", "curl: (56) OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 0", authCategory, submitLostAnswerAdvice, true},
+		{"read failure without a certificate alert", "submit", "56", "curl: (56) OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 0", readinessCategory, submitLostAnswerAdvice, true},
 		{"connection reset", "submit", "56", "curl: (56) Recv failure: Connection reset by peer", readinessCategory, submitLostAnswerAdvice, true},
 		{"prepare timeout", "prepare", "28", "curl: (28) Operation timed out after 10000 milliseconds with 0 bytes received", readinessCategory, "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying prepare.", false},
+		{"prepare certificate verify", "prepare", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator. Retry prepare once the certificate verifies.", false},
+		{"empty stderr on certificate verify", "submit", "60", "", inputCategory, certificateVerifyAdvice, false},
+		{"empty stderr on read failure", "submit", "56", "", readinessCategory, submitLostAnswerAdvice, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stderrPath := writeClientFailureTextFile(t, "curl.stderr", tc.detail+"\n")
@@ -578,12 +652,37 @@ func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) 
 			if !strings.Contains(next, tc.wantAdvice) {
 				t.Errorf("next step lacks %q: %s", tc.wantAdvice, next)
 			}
+			if tc.wantCategory != authCategory && strings.Contains(next, "CALLER_CERT") {
+				t.Errorf("next step still gives the caller-certificate advice: %s", next)
+			}
 			if tc.mayStarted {
 				if strings.Contains(next, "before retrying submit") || strings.Contains(next, "then retry submit") {
 					t.Errorf("next step still offers an ordinary retry: %s", next)
 				}
 			} else if strings.Contains(next, "may have started this run") {
 				t.Errorf("next step says the run may have started: %s", next)
+			}
+		})
+	}
+}
+
+func TestLogsUnavailableAdviceNeedsAReadableServiceCode(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"empty response", ""},
+		{"response that cannot be parsed", "{"},
+		{"response of the wrong type", `[]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			responsePath := writeClientFailureTextFile(t, "response.json", tc.body)
+			output, err := runClientFailuresFunction(t, "client_report_http_failure", "logs", "409", responsePath)
+			if err != nil {
+				t.Fatalf("report: %v\n%s", err, output)
+			}
+			if !strings.Contains(output, "failure category: "+inputCategory) {
+				t.Errorf("output does not name category %q:\n%s", inputCategory, output)
+			}
+			if next := clientFailureNextStep(t, output); strings.Contains(next, "The run has not started yet") {
+				t.Errorf("next step uses the logs_unavailable advice without a service code: %s", next)
 			}
 		})
 	}
@@ -806,6 +905,8 @@ func TestExecuteLoopSubmitTransportErrorSaysWhenTheRunMayHaveStarted(t *testing.
 	}{
 		{"timeout", "28", "curl: (28) Operation timed out after 10000 milliseconds with 0 bytes received", readinessCategory, submitLostAnswerAdvice},
 		{"certificate alert", "56", "curl: (56) OpenSSL SSL_read: error:0A000412:SSL routines::sslv3 alert bad certificate", authCategory, "then retry submit."},
+		{"certificate verify", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator."},
+		{"bad record mac", "56", "curl: (56) OpenSSL SSL_read: error:0A000119:SSL routines::decryption failed or bad record mac", readinessCategory, submitLostAnswerAdvice},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ws := newClientStubWorkspace(t)
@@ -833,6 +934,36 @@ func TestExecuteLoopSubmitTransportErrorSaysWhenTheRunMayHaveStarted(t *testing.
 				t.Fatalf("summary %+v, want failed phase submit, category %q, code curl_error, next step %q", summary, tc.wantCategory, next)
 			}
 		})
+	}
+}
+
+func TestExecuteLoopTrustModelUnavailableSubmitIsAReadinessFailure(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	spec := executeLoopSpec(t, t.TempDir(), false)
+	run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, spec},
+		map[string]string{
+			"WORKDIR_BASE":       filepath.Join(ws.dir, "workdirs"),
+			"AGS_URL":            "",
+			"STUB_SUBMIT_STATUS": "503",
+			"STUB_SUBMIT_BODY":   `{"success":false,"error":"trust model is unavailable","code":"trust_model_unavailable"}`,
+		})
+	if run.exitCode != 1 {
+		t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+	}
+	if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit"; got != want {
+		t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+	}
+	wantNext, err := runClientFailuresFunction(t, "client_next_step_for_category", readinessCategory, "submit")
+	if err != nil {
+		t.Fatalf("expected next step: %v %s", err, wantNext)
+	}
+	summary := readExecuteLoopSummary(t, run)
+	if summary.FailedPhase != "submit" || summary.FailureCategory != readinessCategory || summary.ErrorCode != "trust_model_unavailable" || summary.NextStep != wantNext {
+		t.Fatalf("summary %+v, want failed phase submit, category %q, code trust_model_unavailable, next step %q", summary, readinessCategory, wantNext)
+	}
+	if strings.Contains(run.output, "may have started this run") {
+		t.Errorf("output says a trust-model refusal may have started the run:\n%s", run.output)
 	}
 }
 
