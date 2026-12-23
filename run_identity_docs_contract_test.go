@@ -179,6 +179,8 @@ var noIdentitySentences = map[string][]string{
 		"F0 keeps CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, CGS v1/v2 design docs, EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, ARS blob mechanics, ES retained bundles, `outcome_evidence`, `authority_handoff`, IM profiles, support bundles, logs, traces, reports, `.out` artifacts, and CP review/approval/checkpoint/finalization state outside runtime-identity and credential authority.",
 	},
 	".docs/system_overview/architecture.md": {
+		"Runtime identity handoff is ES-selected and platform-delivered.",
+		"Supervisor start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, and current reserved runtime paths are bounded or compatibility-heavy first-slice surfaces.",
 		"It consumes ARS and EGS inputs to admit and submit work.",
 		"The Workstream F F0 runtime-identity handoff ownership decision lives in `.docs/system_overview/runtime_identity_handoff.md`: runtime identity handoff is ES-selected and platform-delivered, `EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract, the runtime supervisor/helper owns the in-task endpoint implementation and helper-private SPIRE traversal, SPIRE owns JWT-SVID issuance, and Vault owns token/secret/lease issuance after workload-side login.",
 		"ES owns handoff selection, env injection, reserved path layout, mounts, and Nomad job construction; the supervisor/helper owns the in-task endpoint implementation and helper-private SPIRE traversal; SPIRE owns JWT-SVID issuance; Vault owns token, secret, and lease issuance after workload-side login.",
