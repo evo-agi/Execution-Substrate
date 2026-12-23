@@ -633,6 +633,85 @@ func TestHealthCheckScriptPrepareOnlyReportsSubmitSkipped(t *testing.T) {
 	}
 }
 
+// The image of an enabled agent profile must be in Docker, and Nomad must not
+// delete it once no run uses it.
+func TestRuntimeProfileImageReadinessCoversTheAgentProfile(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	const agentImage = "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const deletesImages = `{"config":{"Plugins":[{"Name":"docker","Config":{"gc":{"image":true}}}]}}`
+
+	check := func(t *testing.T, function string, agent map[string]any, presentImage, agentSelf string) (string, error) {
+		t.Helper()
+		rootDir := t.TempDir()
+		esConfigPath := writeJSONConfigFile(t, rootDir, "es.json", map[string]any{
+			"execution": map[string]any{"runtime_profiles": map[string]any{"agent": agent}},
+		})
+		fakeBinDir := filepath.Join(rootDir, "bin")
+		if err := os.Mkdir(fakeBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range map[string]string{
+			"docker": "#!/bin/sh\n[ \"$1 $2 $3\" = \"image inspect " + presentImage + "\" ]\n",
+			"curl":   "#!/bin/sh\nprintf '%s\\n' '" + agentSelf + "'\n",
+		} {
+			if err := os.Chmod(writeBytesFile(t, fakeBinDir, name, []byte(body)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; "$CHECK" "$ES_CONFIG"`)
+		cmd.Dir = repoRoot
+		cmd.Env = append(os.Environ(),
+			"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"CHECK="+function,
+			"ES_CONFIG="+esConfigPath,
+			"NOMAD_ADDR=https://127.0.0.1:4646",
+			"NOMAD_CACERT="+writeUnusedNomadCACertFile(rootDir),
+			"NOMAD_TOKEN_FILE="+writeFakeNomadObserverTokenFile(t, rootDir),
+		)
+		output, err := cmd.CombinedOutput()
+		return string(output), err
+	}
+
+	enabled := map[string]any{"enabled": true, "image": agentImage}
+	output, err := check(t, "check_runtime_profile_images_once", enabled, agentImage, deletesImages)
+	if err != nil || !strings.Contains(output, "runtime profile image: "+agentImage+" present") {
+		t.Fatalf("image present: %v %s", err, output)
+	}
+
+	output, err = check(t, "check_runtime_profile_images_once", enabled, "none", deletesImages)
+	if err == nil || !strings.Contains(output, "runtime profile image: missing "+agentImage+" (execution.runtime_profiles.agent.image)") {
+		t.Fatalf("image missing: %v %s", err, output)
+	}
+
+	output, err = check(t, "check_runtime_profile_images_once", map[string]any{"enabled": true}, agentImage, deletesImages)
+	if err == nil || !strings.Contains(output, "missing execution.runtime_profiles.agent.image") {
+		t.Fatalf("agent profile without an image: %v %s", err, output)
+	}
+
+	for _, function := range []string{"check_runtime_profile_images_once", "check_runtime_profile_image_gc_policy_once"} {
+		output, err = check(t, function, map[string]any{"enabled": false, "image": agentImage}, "none", deletesImages)
+		if err != nil || strings.Contains(output, agentImage) {
+			t.Fatalf("%s with the agent profile switched off: %v %s", function, err, output)
+		}
+	}
+
+	output, err = check(t, "check_runtime_profile_image_gc_policy_once", enabled, agentImage, deletesImages)
+	if err == nil || !strings.Contains(output, "runtime profile image durability: missing nomad docker plugin setting gc.image = false for enabled runtime profile image(s): "+agentImage+"\n") {
+		t.Fatalf("Nomad deletes unused images: %v %s", err, output)
+	}
+	// Nomad 2.1 reports the plugin's gc block as an object, Nomad 2.0 as a
+	// list holding one object; both shapes pass.
+	for name, agentSelf := range map[string]string{
+		"object (Nomad 2.1)":           `{"config":{"Plugins":[{"Name":"docker","Config":{"volumes":{"enabled":true},"gc":{"image":false}}}]}}`,
+		"one-element list (Nomad 2.0)": `{"config":{"Plugins":[{"Name":"docker","Config":{"volumes":[{"enabled":true}],"gc":[{"image":false}]}}]}}`,
+	} {
+		output, err = check(t, "check_runtime_profile_image_gc_policy_once", enabled, agentImage, agentSelf)
+		if err != nil || !strings.Contains(output, "runtime profile image durability: nomad docker plugin gc.image=false") {
+			t.Fatalf("%s: Nomad keeps unused images: %v %s", name, err, output)
+		}
+	}
+}
+
 func TestWorkloadZoneVaultBlobReadinessReportsCABundleState(t *testing.T) {
 	repoRoot := executionPlatformRepoRoot(t)
 	rootDir := t.TempDir()

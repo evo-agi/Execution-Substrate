@@ -1366,9 +1366,14 @@ What the run is not given. A run on this profile has no workload identity:
   or Codex credential variable is present, for example from the image;
 - before it starts the workload, the supervisor closes the folders Nomad
   mounts into every container, `/alloc`, `/local` and `/secrets`, to every
-  user but root. Nomad's own API socket is in `/secrets` and is open to every
-  user of the container otherwise. If it cannot close one, the run fails
-  before the workload starts.
+  user but root and their owner, the user Nomad runs as. Nomad's own API
+  socket is in `/secrets` and is open to every user of the container
+  otherwise. If the supervisor cannot close one, or one belongs to the
+  workload user, the run fails before the workload starts.
+
+Nomad adds variables of its own to the environment, named `NOMAD_*`. They name
+the run, its limits and its job's metadata, which includes the run submitter,
+and hold no credential.
 
 Home and temporary folders. `HOME` is `/execution/run/home` and `TMPDIR` is
 `/execution/run/tmp`. The supervisor creates both, empty, for `10000:10000`

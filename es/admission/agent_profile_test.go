@@ -298,7 +298,7 @@ func (run *agentRun) agentJob(t *testing.T, runID string, limits agentRunLimits)
 					"cpu_hard_limit":  true,
 					"init":            true,
 					"healthchecks":    map[string]any{"disable": true},
-					"logging":         map[string]any{"type": "json-file", "config": map[string]any{"max-file": "2", "max-size": "2m"}},
+					"logging":         map[string]any{"type": "json-file", "config": []any{map[string]any{"max-file": "2", "max-size": "2m"}}},
 					"args": []string{
 						"supervisor",
 						"--payload-archive", "/execution/staged/artifact.tar.gz",
