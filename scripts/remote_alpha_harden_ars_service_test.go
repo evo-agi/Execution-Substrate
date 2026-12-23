@@ -478,14 +478,16 @@ func TestRemoteAlphaARSHardeningRejectsSliceOverrideEnv(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name    string
-		env     string
-		snippet string
+		name     string
+		env      string
+		snippet  string
+		wantLine string
 	}{
 		{
-			name:    "service name",
-			env:     "REMOTE_ALPHA_SERVICE_NAME=es",
-			snippet: "REMOTE_ALPHA_SERVICE_NAME",
+			name:     "service name",
+			env:      "REMOTE_ALPHA_SERVICE_NAME=es",
+			snippet:  "REMOTE_ALPHA_SERVICE_NAME",
+			wantLine: "remote alpha ARS hardening does not accept REMOTE_ALPHA_SERVICE_NAME: it always uses ars (got es)",
 		},
 		{
 			name:    "service user",
@@ -547,6 +549,11 @@ func TestRemoteAlphaARSHardeningRejectsSliceOverrideEnv(t *testing.T) {
 			if !strings.Contains(string(output), tc.snippet) {
 				t.Fatalf("expected output to mention %q, got %q", tc.snippet, output)
 			}
+			if tc.wantLine != "" {
+				if got := strings.TrimSpace(string(output)); got != tc.wantLine {
+					t.Fatalf("expected output line %q, got %q", tc.wantLine, got)
+				}
+			}
 		})
 	}
 }
@@ -555,14 +562,16 @@ func TestRemoteAlphaARSHardeningRejectsSliceOverrideFlags(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name    string
-		body    string
-		snippet string
+		name     string
+		body     string
+		snippet  string
+		wantLine string
 	}{
 		{
-			name:    "service name",
-			body:    "remote_alpha_ars_hardening_main --service-name es",
-			snippet: "--service-name",
+			name:     "service name",
+			body:     "remote_alpha_ars_hardening_main --service-name es",
+			snippet:  "--service-name",
+			wantLine: "remote alpha ARS hardening does not accept --service-name: it always uses the value in this repository",
 		},
 		{
 			name:    "service user",
@@ -623,6 +632,11 @@ func TestRemoteAlphaARSHardeningRejectsSliceOverrideFlags(t *testing.T) {
 			}
 			if !strings.Contains(string(output), tc.snippet) {
 				t.Fatalf("expected output to mention %q, got %q", tc.snippet, output)
+			}
+			if tc.wantLine != "" {
+				if got := strings.TrimSpace(string(output)); got != tc.wantLine {
+					t.Fatalf("expected output line %q, got %q", tc.wantLine, got)
+				}
 			}
 		})
 	}
