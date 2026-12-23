@@ -438,10 +438,10 @@ F1 - Named Workload Identities And Workload Grants:
   compatibility edge` that readiness reports as
   `workload_egress_unrestricted=true`; its removal condition is WI-4.
 - Lanes: on 2026-12-22 the owner decided that the first lanes have one door,
-  the model key service, and no general-purpose proxy. This replaces the
-  earlier plan of a pinned Envoy proxy as the only exit. The contract,
-  `.docs/system_overview/egress_lanes.md`, names the two events that bring
-  the question of such a proxy back to the owner.
+  the Model Access Governance Service (MAGS), and no general-purpose proxy.
+  This replaces the earlier plan of a pinned Envoy proxy as the only exit. The
+  contract, `.docs/system_overview/egress_lanes.md`, names the two events that
+  bring the question of such a proxy back to the owner.
 - Workload identities are never callers, a run without an identity grant
   gets no identity handoff, admission decides in names only, and runtime
   realization alone maps names to Nomad and Docker values.
