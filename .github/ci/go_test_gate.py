@@ -7,6 +7,7 @@ Usage, from the module root:
     python3 -I -B .github/ci/go_test_gate.py still-failing LIST [PACKAGES]
     python3 -I -B .github/ci/go_test_gate.py shard LIST PACKAGES SHARDS NAME RECORDS
     python3 -I -B .github/ci/go_test_gate.py combine LIST PACKAGES SHARDS RECORDS
+    python3 -I -B .github/ci/go_test_gate.py check-list LIST PACKAGES
 
 LIST is a text file naming the tests that cannot pass on a CI runner for host
 reasons. It has two kinds of lines. An entry names a test that fails on the
@@ -50,7 +51,7 @@ stands for one test or one subtest of it:
     subtest it names. It must not name an entry, lie inside one or hold
     one: what lies inside an entry does not run in the gate.
 
-PACKAGES, when given, limits both modes to the packages that it names. It
+PACKAGES, when given, limits a mode to the packages that it names. It
 is a package pattern relative to the module root: "./...", or "./" and one
 or more directory names joined by "/", optionally with "/..." at the end,
 such as ./scripts/... . A directory name holds only ASCII letters, digits,
@@ -250,6 +251,25 @@ combine
     that cannot be read, or a job that ran or ended otherwise than skipped
     takes the checks above, which then fail where a job did not succeed.
 
+check-list
+    Checks LIST without building or running a test, for the operating system
+    and the architecture that GOOS and GOARCH name, which need not be those
+    of this host. gate, still-failing and shard check LIST before they run
+    a test, but only on the host that the list is for. go.yml uses this
+    mode to check the list of go-macos.yml on Linux, so that a wrong line
+    there fails within minutes, also on a draft pull request, which gets no
+    macOS runner.
+
+    It checks the lines as those modes do, and that every line names one of
+    the packages that "go list PACKAGES" prints. In the place of the names
+    that go test lists it reads the test files that the go command would
+    build for GOOS and GOARCH: one of them has to hold a line that starts
+    with "func", one space, the top-level test name and "(", as gofmt
+    writes every test. So it refuses a test that was renamed, removed or
+    moved to another package. It does not see a name that is defined twice,
+    a subtest that does not exist, or whether a test still fails or skips
+    itself: that takes the test binary, and those modes see it.
+
 Exit status: 0 on success, 1 when a Go command or a check of a run fails, 2
 when the list, SHARDS or the command line is wrong. No test has run when
 the status is 2.
@@ -281,7 +301,7 @@ ENTRY = re.compile(
 SELF_SKIP = "skips-itself"
 SKIP_LINE = re.compile(re.escape(SELF_SKIP) + " " + ENTRY.pattern)
 
-MODES = ("gate", "still-failing", "shard", "combine")
+MODES = ("gate", "still-failing", "shard", "combine", "check-list")
 
 # PACKAGES: "./..." or "./" and directory names joined by "/", optionally
 # with "/..." at the end. See "PACKAGES" above.
@@ -293,8 +313,9 @@ PACKAGES = re.compile(
 
 USAGE = (
     "usage: go_test_gate.py gate|still-failing LIST [PACKAGES], "
-    "go_test_gate.py shard LIST PACKAGES SHARDS NAME RECORDS or "
-    "go_test_gate.py combine LIST PACKAGES SHARDS RECORDS, where PACKAGES is a "
+    "go_test_gate.py shard LIST PACKAGES SHARDS NAME RECORDS, "
+    "go_test_gate.py combine LIST PACKAGES SHARDS RECORDS or "
+    "go_test_gate.py check-list LIST PACKAGES, where PACKAGES is a "
     "package pattern relative to the module root, such as ./scripts/..."
 )
 
@@ -725,6 +746,18 @@ def top_level_tests(package):
     return [line for line in output.split("\n") if line.startswith("Test")]
 
 
+def check_packages(lines, packages, pattern):
+    """Raise ListError unless every package with a line is one of packages,
+    the packages that the pattern names."""
+    for package in lines:
+        if package not in packages:
+            if pattern == WHOLE_MODULE:
+                raise ListError("listed package is not a package of this module: %s" % package)
+            raise ListError(
+                "listed package is not a package that %s names: %s" % (pattern, package)
+            )
+
+
 def check_list(grouped, declared, packages, pattern):
     """Check the lines against the module. Raise ListError on a wrong line.
 
@@ -737,13 +770,7 @@ def check_list(grouped, declared, packages, pattern):
     for kind in (grouped, declared):
         for package, paths in kind.items():
             lines.setdefault(package, []).extend(paths)
-    for package in lines:
-        if package not in packages:
-            if pattern == WHOLE_MODULE:
-                raise ListError("listed package is not a package of this module: %s" % package)
-            raise ListError(
-                "listed package is not a package that %s names: %s" % (pattern, package)
-            )
+    check_packages(lines, packages, pattern)
     listings = {}
     for package, paths in lines.items():
         listed = top_level_tests(package)
@@ -764,6 +791,54 @@ def check_list(grouped, declared, packages, pattern):
                     "skip all of them" % (name, count, package)
                 )
     return listings
+
+
+def test_sources(package):
+    """Return the text of every test file of the package, internal and
+    external, that the go command would build for GOOS and GOARCH."""
+    status, output = capture([
+        "go", "list", "-f",
+        '{{range .TestGoFiles}}{{$.Dir}}/{{.}}{{"\\n"}}{{end}}'
+        '{{range .XTestGoFiles}}{{$.Dir}}/{{.}}{{"\\n"}}{{end}}',
+        package,
+    ])
+    if status != 0:
+        raise GoError("go list of the test files of %s failed" % package)
+    sources = []
+    for path in output.split("\n"):
+        if path == "":
+            continue
+        try:
+            with open(path, "rb") as handle:
+                sources.append(handle.read())
+        except OSError as error:
+            raise GoError("cannot read %s: %s" % (path, error.strerror))
+    return sources
+
+
+def check_list_from_sources(entries, skips, list_path, pattern):
+    """The mode check-list, as "check-list" describes. Returns 0."""
+    packages = module_packages(pattern)
+    lines = by_package(entries + skips)
+    try:
+        check_packages(lines, packages, pattern)
+        for package, paths in lines.items():
+            sources = test_sources(package)
+            for path in paths:
+                name = path.split("/")[0]
+                start = re.compile(rb"^func %s\(" % name.encode("ascii"), re.MULTILINE)
+                if not any(start.search(source) for source in sources):
+                    raise ListError(
+                        "listed test is not defined in package %s: %s" % (package, name)
+                    )
+    except ListError as error:
+        raise ListError("%s: %s" % (list_path, error))
+    emit(
+        "test gate list passed: every line of %s names a test of a package that %s names "
+        "(%d entries and %d tests that skip themselves)"
+        % (list_path, pattern, len(entries), len(skips))
+    )
+    return 0
 
 
 def check_gated_run(package, paths, skips, listed, result, list_path, beside=True):
@@ -1752,7 +1827,7 @@ def main(arguments):
     if mode in ("gate", "still-failing"):
         if len(arguments) not in (2, 3):
             raise ListError(USAGE)
-    elif len(arguments) != {"shard": 6, "combine": 5}[mode]:
+    elif len(arguments) != {"shard": 6, "combine": 5, "check-list": 3}[mode]:
         raise ListError(USAGE)
     pattern = arguments[2] if len(arguments) > 2 else WHOLE_MODULE
     if PACKAGES.fullmatch(pattern) is None:
@@ -1762,6 +1837,8 @@ def main(arguments):
     if mode == "combine":
         return combine(arguments[1], pattern, arguments[3], arguments[4])
     entries, skips = read_entries(arguments[1])
+    if mode == "check-list":
+        return check_list_from_sources(entries, skips, arguments[1], pattern)
     if mode == "gate":
         return gate(entries, skips, arguments[1], pattern)
     return still_failing(entries, skips, arguments[1], pattern)

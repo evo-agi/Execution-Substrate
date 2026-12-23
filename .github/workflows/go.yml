@@ -33,9 +33,10 @@ concurrency:
 
 jobs:
   # Checks that the commit under test is the pull request's own files on
-  # trunk_dev, builds and vets the module, proves that the test gate does
-  # what it says, and runs the tests that need root. The tests themselves run
-  # in the jobs of "shard", side by side with this one.
+  # trunk_dev, builds and vets the module, checks the list of go-macos.yml,
+  # proves that the test gate does what it says, and runs the tests that need
+  # root. The tests themselves run in the jobs of "shard", side by side with
+  # this one.
   check:
     name: build, vet and check the test gate
     runs-on: ubuntu-24.04
@@ -43,8 +44,10 @@ jobs:
     # 5.2, the tests as root 1.3 and the other steps 1.9 (run 48813257628, of
     # the 17 runs of this workflow of 2026-12-11 that ran in shards and
     # passed, 48689365268 to 48813257628), 12.6 on a runner 50 percent
-    # slower. The test binary of the tests as root has a time limit of 10
-    # minutes. 30 leaves room.
+    # slower. The builds without cgo, the check of what uses cgo and the
+    # check of the macOS list came later and add about a minute. The test
+    # binary of the tests as root has a time limit of 10 minutes. 30 leaves
+    # room.
     timeout-minutes: 30
     env:
       # Use exactly the toolchain installed from go.mod and the committed
@@ -105,6 +108,37 @@ jobs:
       - name: Build
         run: go build ./...
 
+      # The step above, the step "Vet" and the tests run with cgo on, the
+      # default where a C compiler is installed. Every release build has it
+      # off (CGO_ENABLED=0): the Remote Alpha builds for linux/amd64, and the
+      # generated Dockerfile for linux/amd64 or linux/arm64. These two steps
+      # build every package that way.
+      - name: Build for linux/amd64 without cgo
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
+
+      - name: Build for linux/arm64 without cgo
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...
+
+      # Those builds do not see every package that needs cgo. With cgo off,
+      # "./..." leaves out a package whose files all need it, and a package
+      # may come with a second set of files for that case that builds and
+      # then fails when it runs, as the SQLite driver mattn/go-sqlite3 does.
+      # So this step fails when any package of the module, or any that one of
+      # them imports outside a test, has a file that uses cgo on linux/amd64
+      # or linux/arm64. The standard library may: net and os/user have a full
+      # second version without it.
+      - name: Only the standard library uses cgo
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            cgo="$(CGO_ENABLED=1 GOOS=linux GOARCH="$arch" go list -deps -f '{{if and .CgoFiles (not .Standard)}}{{.ImportPath}}{{end}}' ./...)"
+            if [ -n "$cgo" ]; then
+              printf '%s\n' "$cgo"
+              echo "::error::the packages above use cgo on linux/$arch, and every release build has cgo off"
+              exit 1
+            fi
+          done
+
       - name: Vet
         run: go vet ./...
 
@@ -127,6 +161,15 @@ jobs:
             echo "gofmt would change the files above; run gofmt -w on them."
             exit 1
           fi
+
+      # The list of the tests that cannot pass, or that skip themselves, on
+      # the macOS runner of go-macos.yml. The gate checks it there, before it
+      # runs a test, but macOS runners are few, and a draft pull request gets
+      # none. This step checks here that every line names a test of a package
+      # that go-macos.yml tests, as those packages build on macOS. It runs no
+      # test. go_test_gate.py describes the mode check-list.
+      - name: Check the list of the macOS test gate
+        run: GOOS=darwin GOARCH=arm64 python3 -I -B .github/ci/go_test_gate.py check-list .github/ci/environment-only-tests-macos.txt ./scripts/...
 
       # Proves on throwaway modules that the gate's shards, the check of
       # their records and the step below do what they say. It also holds this
@@ -290,12 +333,12 @@ jobs:
       # serves it.
       # ECR Public takes one pull a second from a client that has not signed
       # in, and refused the second pull of a shard with "toomanyrequests:
-      # Rate exceeded". From 2026-12-23 it also refused every pull on some
-      # runners with "toomanyrequests: Data limit exceeded". So each try asks
-      # mirror.gcr.io/library next, Google's cache of Docker Hub images, by
-      # the same digest. Google does not promise to keep an image there, so
-      # it comes second. When both fail, the pull waits and tries again, five
-      # tries in all.
+      # Rate exceeded". Since at least 2026-12-18 (job 154807365951) it also
+      # refuses every pull on some runners with "toomanyrequests: Data limit
+      # exceeded". So each try asks mirror.gcr.io/library next, Google's cache
+      # of Docker Hub images, by the same digest. Google does not promise to
+      # keep an image there, so it comes second. When both fail, the pull
+      # waits and tries again, five tries in all.
       - name: Pull test images by digest
         run: |
           set -euo pipefail

@@ -109,6 +109,18 @@ only on macOS and runs no test. Another step fails when `gofmt -l .` names a
 file or exits with an error, so every Go file of the repository, whatever its
 build constraints, has to be as `gofmt` of that Go version writes it.
 
+The runner builds, vets and tests with cgo on, and the CGO-free builds of
+section 4 have it off. Three more steps are for those builds. Two run
+`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...` and
+`CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...`. The third fails when a
+package of the module, or a package that one of them imports outside a test,
+has a file that uses cgo on either architecture, unless it is a package of the
+standard library. The two builds do not see every such package: with cgo off,
+`./...` leaves out a package whose files all use cgo, and a package may have
+other files for that case, which build and then fail when they run. The tests
+run with cgo on, so they use the cgo code of `net` and `os/user`, and a
+CGO-free build uses the other code of those two packages.
+
 Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and
 SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256
 values, and pulls the container images that the tests run by reviewed digest.
@@ -266,7 +278,13 @@ self-check runs in the job of the shard `scripts-gate`, after its units, so
 that a run of the workflow takes three macOS runners and not four: GitHub runs
 only a few macOS jobs of an account at a time. `go_test_gate.py` takes that
 package pattern as an optional third argument; without it the gate covers
-every package of the module. Each
+every package of the module. The Linux workflow checks the macOS list as well,
+in the job that builds and vets, with `go_test_gate.py check-list` for
+`GOOS=darwin GOARCH=arm64`. That step fails when a line is not of one of the
+two kinds, names a package that `./scripts/...` does not name, or names a test
+that no test file of its package holds for macOS. So a wrong line fails within
+minutes and without a macOS runner. The step builds and runs no test: whether
+a listed test still fails, or still skips itself, shows only on macOS. Each
 macOS shard job has a limit of 120 minutes, so a test binary that hangs there
 also reaches the gate's limit of 60 minutes inside the job. The job
 `test on macOS`, the check that the branch rules require, checks the records
