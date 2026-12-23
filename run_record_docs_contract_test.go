@@ -185,7 +185,7 @@ var runRecordPointers = []struct {
 	},
 	{
 		".docs/standing_rules/execution_admission_and_custody.md",
-		"it says what ES decided, not what a run did. The [run record](../execution_lifecycle/run_record.md), accepted and not implemented, does say what a run did. It is a narrow exception to that prohibition: it holds how a run began and how it ended, and no state in between.",
+		"The [run record](../execution_lifecycle/run_record.md), accepted and not implemented, does say what a run did. It is a narrow exception to that prohibition: it holds how a run began and how it ended, and no state in between.",
 	},
 	{
 		".docs/execution_lifecycle/implementation.md",
