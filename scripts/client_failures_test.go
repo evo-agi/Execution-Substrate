@@ -40,6 +40,10 @@ const (
 	submitLostAnswerAdvice     = "No answer to submit arrived, so ES may have started this run. Do not submit again yet: that can start a second run. Ask the operator to check Nomad for a new exec-run-... job first."
 )
 
+const executionFailureCategory = "execution failure after successful submit"
+
+const logsIncompleteAdvice = "ES cannot show that the run's log is complete, and asking again gives the same answer. To see what there is of it, request /v1/executions/<run_id>/logs?allow_incomplete=true; to get all of it, run the work again with less output, or write the output to /execution/run/result."
+
 const logsUnavailableAdvice = "The run has not started yet or its logs are gone: check the run's status, and ask again once it runs."
 
 // clientFailureAdviceEnd is how every next step ends: with the diagnostics
@@ -100,6 +104,10 @@ func TestAdmissionPolicyRefusalsGetTheirOwnCategory(t *testing.T) {
 		{"publish", "413", "request_too_large", inputCategory},
 		{"prepare", "413", "request_too_large", inputCategory},
 		{"submit", "413", "request_too_large", inputCategory},
+		// A run on agent/v1 that asks for more than its owner allows: the
+		// caller asks for less.
+		{"prepare", "403", "resource_limit_exceeded", inputCategory},
+		{"submit", "403", "resource_limit_exceeded", inputCategory},
 	} {
 		got, err := runClientFailuresFunction(t, "client_category_for_http_failure", tc.phase, tc.status, tc.code, `{"code":"`+tc.code+`"}`)
 		if err != nil {
@@ -188,6 +196,70 @@ func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 	}
 }
 
+// Logs or a result over an ES limit stay over it, so neither a retry nor a
+// look at the service helps: the caller runs the work again with less output.
+// Without the codes in the category list, the 4xx fallback would send the
+// caller to check the request.
+func TestOutputOverALimitSaysToRunAgainWithLess(t *testing.T) {
+	const advice = "The run's output is over a limit of ES, so asking again gives the same answer: run it again with less output, as the message says. The files of a result that is too large are still in the host staging folder execution.staging_root_dir/<run_id>. "
+	for _, tc := range []struct{ phase, code string }{{"logs", "logs_too_large"}, {"result", "result_too_large"}} {
+		responsePath := writeClientFailureTextFile(t, "response.json", `{"code":"`+tc.code+`","message":"print less"}`)
+		output, err := runClientFailuresFunction(t, "client_report_http_failure", tc.phase, "409", responsePath)
+		if err != nil {
+			t.Fatalf("report: %v\n%s", err, output)
+		}
+		if !strings.Contains(output, "failure category: execution failure after successful submit\n") || !strings.Contains(output, "message: print less\n") {
+			t.Errorf("%s: output lacks the category or the message:\n%s", tc.code, output)
+		}
+		if next := clientFailureNextStep(t, output); !strings.HasPrefix(next, advice) {
+			t.Errorf("%s: next step = %q, want it to start with %q", tc.code, next, advice)
+		}
+	}
+	other, err := runClientFailuresFunction(t, "client_next_step_for_category", executionFailureCategory, "lifecycle")
+	if err != nil {
+		t.Fatalf("next step: %v %s", err, other)
+	}
+	if !strings.HasPrefix(other, "Inspect lifecycle status/logs for the run. ") {
+		t.Errorf("next step of another execution failure = %q", other)
+	}
+
+	// The runbook's matrix names this category by its longer label.
+	requireRunbookAdvice(t, "execution outcome after successful submit",
+		[]string{
+			"or ES refused to return its output because it is over a limit (`409 logs_too_large`, `409 result_too_large`)",
+			"For `409 logs_too_large` and `409 result_too_large`, asking again gives the same answer: run it again with less output, as the message says; the files of a result that is too large are still in the retained staging.",
+		},
+		"operator misuse / invalid input |")
+	requireRunbookAdvice(t, inputCategory,
+		[]string{
+			"or ES refused a run on `agent/v1` that asks for more time, CPU or memory than its owner allows (`403 resource_limit_exceeded`)",
+			"For `resource_limit_exceeded`, ask for at most what its message says.",
+		},
+		"operator misuse / invalid input |")
+}
+
+// ES refuses the log of a run that has ended when parts of it are missing.
+// Asking again does not bring them back, and the request is fine.
+func TestIncompleteLogSaysHowToSeeWhatThereIs(t *testing.T) {
+	responsePath := writeClientFailureTextFile(t, "response.json", `{"code":"logs_incomplete","message":"parts of the run's log are missing"}`)
+	output, err := runClientFailuresFunction(t, "client_report_http_failure", "logs", "409", responsePath)
+	if err != nil {
+		t.Fatalf("report: %v\n%s", err, output)
+	}
+	if !strings.Contains(output, "failure category: "+executionFailureCategory+"\n") || !strings.Contains(output, "message: parts of the run's log are missing\n") {
+		t.Errorf("output lacks the category or the message:\n%s", output)
+	}
+	if next := clientFailureNextStep(t, output); !strings.HasPrefix(next, logsIncompleteAdvice+" ") {
+		t.Errorf("next step = %q, want it to start with %q", next, logsIncompleteAdvice)
+	}
+	requireRunbookAdvice(t, "execution outcome after successful submit",
+		[]string{
+			"or because it cannot show that the log is complete (`409 logs_incomplete`).",
+			"For `409 logs_incomplete`, asking again gives the same answer too: to see what there is of the log, request `/v1/executions/<run_id>/logs?allow_incomplete=true`; to get all of it, run the work again with less output, or write the output to `/execution/run/result`.",
+		},
+		"operator misuse / invalid input |")
+}
+
 func TestAdmissionPolicyRefusalNamesTheOperatorsGrantAndItsDiagnostics(t *testing.T) {
 	next, err := runClientFailuresFunction(t, "client_next_step_for_category", policyRefusalCategory, "prepare")
 	if err != nil {
@@ -207,6 +279,7 @@ func TestAdmissionPolicyRefusalNamesTheOperatorsGrantAndItsDiagnostics(t *testin
 		"publish the artifact again without network access under a new intent digest and run that one",
 		"under the same intent digest that publish is refused with artifact_fact_conflict",
 		"the artifact ES just refused",
+		"No grant gives a run on agent/v1 the network yet, so for such a run only publishing again helps.",
 		"Run scripts/70_diagnostics.sh --category policy to collect the bounded diagnostics bundle.",
 		"Governed Execution ES System Bring-Up.md",
 	} {
@@ -224,6 +297,7 @@ func TestAdmissionPolicyRefusalNamesTheOperatorsGrantAndItsDiagnostics(t *testin
 	requireRunbookAdvice(t, policyRefusalCategory,
 		[]string{
 			"otherwise publish the artifact again without network access under a new intent digest, and run that one: under the same intent digest that publish is refused with `artifact_fact_conflict`",
+			"No grant gives a run on `agent/v1` the network yet, so for such a run only publishing again helps.",
 			// O09-2 and check 10's O10-3: what es.log shows for a refusal.
 			"`es.log` shows only a `client_error` line for the prepare or submit, never the reason code.",
 		},
@@ -779,6 +853,99 @@ func TestExecuteLoopReportsTheLogsRoutesOwnAnswer(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A log that ES refuses as incomplete or too large stays refused, so the loop
+// reports it at once, also when it has a part of the log from while the run went
+// on. A run that failed is reported as that.
+func TestExecuteLoopNeverTakesPartOfALogForTheWholeLog(t *testing.T) {
+	const firstPart = "the first lines\n"
+	for _, tc := range []struct {
+		name, code, exitCode string
+		running              bool
+		wantPhase, wantCode  string
+		wantHTTPStatus       int
+		wantOut              string
+	}{
+		{"incomplete", "logs_incomplete", "0", false, "logs", "logs_incomplete", 409, logsIncompleteAdvice},
+		{"incomplete after a part", "logs_incomplete", "0", true, "logs", "logs_incomplete", 409, logsIncompleteAdvice},
+		{"too large after a part", "logs_too_large", "0", true, "logs", "logs_too_large", 409, "run it again with less output"},
+		{"incomplete, failed run", "logs_incomplete", "3", false, "execution", "execution_failed", 200, "terminal exit code is 3"},
+		{"incomplete after a part, failed run", "logs_incomplete", "3", true, "execution", "execution_failed", 200, "terminal exit code is 3"},
+		{"unavailable after a part, failed run", "logs_unavailable", "3", true, "execution", "execution_failed", 200, "terminal exit code is 3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			env := map[string]string{
+				"WORKDIR_BASE":     filepath.Join(ws.dir, "workdirs"),
+				"AGS_URL":          "",
+				"STUB_LOGS_STATUS": "409",
+				"STUB_LOGS_BODY":   `{"success":false,"error":"refused by ES","code":"` + tc.code + `"}`,
+				"STUB_EXIT_CODE":   tc.exitCode,
+			}
+			wantLogRequests := 1
+			if tc.running {
+				env["STUB_RUNNING_LOGS"] = firstPart
+				env["STUB_ENDS_AFTER_RUNNING_LOGS"] = "1"
+				wantLogRequests = 2
+			}
+			run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)}, env)
+			if run.exitCode != 1 {
+				t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+			}
+			if !strings.Contains(run.output, tc.wantOut) {
+				t.Errorf("output lacks %q:\n%s", tc.wantOut, run.output)
+			}
+			if got := countStubLogRequests(run.calls); got != wantLogRequests {
+				t.Errorf("%d requests for the log, want %d", got, wantLogRequests)
+			}
+			summary := readExecuteLoopSummary(t, run)
+			if summary.OK || summary.FailedPhase != tc.wantPhase || summary.FailureCategory != executionFailureCategory || summary.ErrorCode != tc.wantCode || summary.HTTPStatus != tc.wantHTTPStatus || summary.LogsAvailable != tc.running {
+				t.Errorf("summary %+v, want failed phase %s, code %s, http status %d, logs available %v", summary, tc.wantPhase, tc.wantCode, tc.wantHTTPStatus, tc.running)
+			}
+		})
+	}
+}
+
+// The log of a run that has just ended can be unavailable for a moment. The
+// loop asks until it has the whole log, not only the part from before the end.
+func TestExecuteLoopWaitsForTheWholeLog(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
+		map[string]string{
+			"WORKDIR_BASE":                 filepath.Join(ws.dir, "workdirs"),
+			"AGS_URL":                      "",
+			"STUB_RUNNING_LOGS":            "the first lines\n",
+			"STUB_ENDS_AFTER_RUNNING_LOGS": "1",
+			"STUB_LOGS_STATUS":             "409",
+			"STUB_LOGS_BODY":               `{"success":false,"error":"execution logs are not available","code":"logs_unavailable"}`,
+			"STUB_LOGS_REFUSED_UP_TO":      "2",
+		})
+	if run.exitCode != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+	}
+	if got := countStubLogRequests(run.calls); got != 3 {
+		t.Errorf("%d requests for the log, want 3", got)
+	}
+	logs, err := os.ReadFile(filepath.Join(run.workdirs[0], "logs.txt"))
+	if err != nil || string(logs) != "STUB-WORKLOAD-LOG\n" {
+		t.Errorf("logs.txt holds %q (%v), want the whole log", logs, err)
+	}
+	if summary := readExecuteLoopSummary(t, run); !summary.OK || !summary.LogsAvailable {
+		t.Errorf("summary %+v, want ok with a log", summary)
+	}
+}
+
+func countStubLogRequests(calls []stubCurlCall) int {
+	count := 0
+	for _, path := range stubCallPaths(calls) {
+		if strings.HasSuffix(path, "/logs") {
+			count++
+		}
+	}
+	return count
 }
 
 // A curl exit that is not on the list of "the request was never sent" says

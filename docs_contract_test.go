@@ -541,9 +541,8 @@ func TestPrivacyIndependentAssuranceDocsContract(t *testing.T) {
 		"fetchjob",
 		"caller-environment aggregates",
 		"successful authenticated public logs",
-		"unbounded opaque",
+		"opaque workload output of at most 64 mib",
 		"universal provider-response",
-		"workload-output limit",
 		"preparedadmission",
 		"ordinary formatting",
 		"ordinary json",
@@ -5819,7 +5818,7 @@ func TestProducerContractPrepareBoundaryTestsAreDocumented(t *testing.T) {
 
 	assertContainsAll(t, "prepare boundary contract", prepareSection,
 		"`POST /v1/executions:prepare` returns bounded preflight success for a requested artifact execution without creating execution state.",
-		"Any other value fails during `:prepare` before any run ID exists.",
+		"Any other value, and `agent/v1` on any other host, fails during `:prepare` before any run ID exists.",
 		"Successful `:prepare` returns bounded preflight success only, not execution state.",
 		"No `run_id` is created.",
 		"No Nomad job or eval ID is returned.",
@@ -7850,7 +7849,7 @@ func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 		"`execution_substrate.runtime_profile` compatibility | `stable contract`",
 	)
 	assertContainsAll(t, "workstream C decision runtime-profile row", decisionRuntimeProfile,
-		"| Runtime-profile selection | `temporary compatibility edge` | `invocation.annotations[\"execution_substrate.runtime_profile\"]` selects the runtime profile. ES has one, `static-script/default`, which an omitted or empty annotation means; any other value fails `:prepare`/`:submit`. |",
+		"| Runtime-profile selection | `temporary compatibility edge` | `invocation.annotations[\"execution_substrate.runtime_profile\"]` selects the runtime profile. An omitted or empty annotation means `static-script/default`, `agent/v1` opts in to the agent runtime profile, and any other value fails `:prepare`/`:submit`. |",
 	)
 	assertContainsNone(t, "workstream C decision runtime-profile row", decisionRuntimeProfile,
 		"| Runtime-profile selection | `stable contract` |",
@@ -7860,7 +7859,7 @@ func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 	)
 
 	assertContainsAll(t, "system contracts runtime-profile boundary", esContracts,
-		"ES has one runtime profile, `static-script/default`. The bounded `control-plane-normal-shell/v1` profile is retired, and ES refuses a request that names it.",
+		"ES has two runtime profiles, `static-script/default` and `agent/v1`. The bounded `control-plane-normal-shell/v1` profile is retired, and ES refuses a request that names it.",
 	)
 	assertContainsAll(t, "system boundaries runtime-profile boundary", esBoundary,
 		"Runtime-profile selection by `invocation.annotations[\"execution_substrate.runtime_profile\"]`, and the image each profile runs",
@@ -7869,7 +7868,7 @@ func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 		"`invocation.annotations[\"execution_substrate.runtime_profile\"]` selects the runtime profile; section 4B lists what ES accepts.",
 	)
 	assertContainsAll(t, "execution lifecycle runtime-profile failure boundary", lifecycleContractsRaw,
-		"Any other value fails during `:prepare` before any run ID exists.",
+		"Any other value, and `agent/v1` on any other host, fails during `:prepare` before any run ID exists.",
 	)
 	assertContainsAll(t, "execution lifecycle bounded-slice runtime-profile boundary", boundedSliceRules,
 		"The `execution_substrate.runtime_profile` annotation remains preserved unless an explicit migration/versioning plan exists.",
@@ -7930,7 +7929,7 @@ func TestRuntimeProfileCompatibilityMatrixIsDocumented(t *testing.T) {
 	assertContainsAll(t, "runtime profile compatibility matrix values", matrix,
 		"| `execution_substrate.runtime_profile` | `Temporary compatibility edge` | The only current request annotation key for runtime-profile selection. Omitted or empty keeps the default current `static-script` runtime behavior.",
 		"| omitted or empty `execution_substrate.runtime_profile` | `Bounded slice rule` | Accepted. Resolves to the current default runtime name `static-script/default` and uses `execution.base_image`.",
-		"| `static-script/default` | `Bounded slice rule` | The one runtime profile ES has. It is the name used in producer declarations, submit metadata, and `authority_handoff`. It is selected by omitting the annotation or leaving it empty; current source does not treat a non-empty annotation value of `static-script/default` as a separate opt-in selector.",
+		"| `static-script/default` | `Bounded slice rule` | The default runtime name used in producer declarations, submit metadata, and `authority_handoff`. It is selected by omitting the annotation or leaving it empty; current source does not treat a non-empty annotation value of `static-script/default` as a separate opt-in selector.",
 		"| any other non-empty value, the retired `control-plane-normal-shell/v1` included | `Rejected/unsupported` | Rejected by `:prepare` and by the configured `:submit` path as `unsupported_runtime_profile` before run ID creation, staging, or scheduler handoff.",
 		"| long-term runtime-profile vocabulary, runtime identity handoff owner, and workload-zone runtime-config owner | `Reopened redesign seam` | Remain open beyond the current default runtime behavior.",
 	)
@@ -7941,11 +7940,11 @@ func TestRuntimeProfileCompatibilityMatrixIsDocumented(t *testing.T) {
 	assertContainsAll(t, "runtime profile matrix redaction", matrix,
 		"Runtime-profile public surfaces remain non-secret.",
 		"Producer declarations expose only profile names, status, disabled reasons, and outcome-evidence declarations.",
-		"`authority_handoff` may expose only the documented non-secret runtime profile, workload identity endpoint, workload-Vault metadata, and runtime-config digest.",
+		"`authority_handoff` may expose only the documented non-secret runtime profile, workload identity endpoint, workload-Vault metadata, and runtime-config digest; for an `agent/v1` run it exposes the runtime profile and the absence of an identity (section 7).",
 		"Runtime-profile fields must not expose private keys, PEM bodies, raw cert bodies, env values, endpoint secrets, TLS/SPIFFE/Vault material beyond documented safe labels, raw logs, support/retained/proof payloads, unsafe paths, or CP workflow, review, checkpoint, and finalization fields.",
 	)
 	assertContainsAll(t, "runtime profile decision row names default and unsupported behavior", decision,
-		"ES has one, `static-script/default`, which an omitted or empty annotation means; any other value fails `:prepare`/`:submit`.",
+		"An omitted or empty annotation means `static-script/default`, `agent/v1` opts in to the agent runtime profile, and any other value fails `:prepare`/`:submit`.",
 	)
 	assertContainsNone(t, "runtime profile matrix avoids finalized vocabulary", lifecycleContracts,
 		"runtime profile vocabulary is final",

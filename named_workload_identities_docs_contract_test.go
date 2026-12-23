@@ -32,7 +32,7 @@ var namedWorkloadIdentitiesText = []string{
 	"Nothing can use a named identity by accident in the meantime. ES refuses to start when its configuration names one (the grants contract). WI-3d, WI-3e and WI-3f reach `trunk_dev` together, so that ES never accepts a name that the owner could not cut off.",
 	"An identity also needs an egress lane that reaches Vault: ES refuses to start when a rule names an identity without one (the grants contract). The egress lanes of WI-4 replace the lane `unrestricted`, and from then on no lane reaches Vault. If that happens first, WI-3d to WI-3g wait for a new one, because their tests admit runs that hold an identity. Designing that lane is then the first part of WI-3d, and its design goes into the grants contract before any code.",
 	"## 3. Runs without an identity",
-	"After WI-3b this holds for every run, because no grant can name an identity yet. It lands after the runtime profile `control-plane-normal-shell/v1` is removed. That profile needs a credential, so ES would have to refuse each of its runs.",
+	"After WI-3b this holds for every run, because no grant can name an identity yet.",
 	"What the run no longer gets:",
 	"- the runtime helper and its endpoint: the supervisor starts only the workload;",
 	"- the mount of the folder that holds the SPIRE agent's socket, and the memory-backed folder for tokens;",

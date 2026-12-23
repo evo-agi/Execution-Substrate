@@ -286,17 +286,24 @@ func TestProducerContractPublicDTOStaysNarrowProducerDeclarationOnly(t *testing.
 func TestProducerContractRuntimeProfileMatrixStaysBoundedAndNonSecret(t *testing.T) {
 	cfg := producerContractSubmitConfig()
 
+	agentImage := "registry.example/agent@sha256:" + strings.Repeat("a", 64)
+	cfg.Execution.RuntimeProfiles.Agent = esconfig.AgentRuntimeProfileConfig{
+		Enabled: true, Image: agentImage, MaxTimeoutSeconds: 86399, MaxCPU: 7919, MaxMemoryMB: 7907, MaxProcesses: 7901,
+	}
+
 	declaration := producerContractDeclaration(cfg)
 	profiles := declaration.GovernedExecution.RuntimeProfiles
-	if len(profiles) != 1 {
+	if len(profiles) != 2 {
 		t.Fatalf("producer contract must declare only the bounded current runtime profiles, got %+v", profiles)
 	}
 	assertRuntimeProfileStatus(t, profiles, runtimeProfileDefaultStaticScript, "enabled")
+	assertRuntimeProfileStatus(t, profiles, runtimeProfileAgent, "enabled")
 
 	payload := mustMarshalAdmissionTestJSON(t, declaration)
 	assertTextOmitsAll(t, payload,
 		retiredControlPlaneNormalShellProfile,
 		cfg.Execution.BaseImage,
+		agentImage, "86399", "7919", "7907", "7901",
 		`"image":`,
 		`"package_kind":`,
 		`"runtime_auth_plan":`,
@@ -379,7 +386,20 @@ func TestProducerContractDeclarationMarksSubmitlessServiceDisabled(t *testing.T)
 		t.Fatalf("unexpected disabled reason %q", declaration.GovernedExecution.DisabledReason)
 	}
 	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileDefaultStaticScript, "disabled")
+	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "disabled")
 	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileDefaultStaticScript, "submit_not_configured")
+	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "submit_not_configured")
+}
+
+func TestProducerContractDeclarationMarksDisabledRuntimeProfileReason(t *testing.T) {
+	declaration := producerContractDeclaration(producerContractSubmitConfig())
+
+	if !declaration.GovernedExecution.Enabled {
+		t.Fatalf("expected governed execution enabled when submit is configured, got %+v", declaration.GovernedExecution)
+	}
+	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileDefaultStaticScript, "enabled")
+	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "disabled")
+	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "profile_not_enabled")
 }
 
 func producerContractSubmitConfig() esconfig.Config {

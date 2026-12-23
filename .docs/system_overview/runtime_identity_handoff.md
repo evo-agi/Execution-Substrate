@@ -318,6 +318,13 @@ F1 replaces this with:
 - An identity is handed off only when the run's egress lane reaches the
   workload-zone Vault. ES startup refuses a rule that pairs an identity with a
   lane that does not.
+- A run on the agent runtime profile, `agent/v1`, already gets no identity
+  handoff today, before WI-3: it is the first run without one, in the form
+  this section describes. ES startup refuses to grant it a lane that reaches
+  the workload-zone Vault, so that it needs no named identity to be cut off
+  from Vault. The contract is `.docs/execution_lifecycle/contracts.md`,
+  sections 5B and 6 (agent runtime profile). WI-3 decides whether an agent run
+  may be granted an identity, and replaces that refusal in the same change.
 
 ### 11.6 The helper checks the identity it serves
 
@@ -610,7 +617,11 @@ open.
   that describe an endpoint or a Vault login are absent: that run's response
   loses fields it carries today. The identity pull request records the exact
   shape, including `authority_path`, in
-  `.docs/execution_lifecycle/contracts.md` before it changes code.
+  `.docs/execution_lifecycle/contracts.md` before it changes code. `agent/v1`
+  runs, which never had an identity, carry the shape for a run without one from
+  the start (`.docs/execution_lifecycle/contracts.md`, section 7), so no
+  consumer loses a field there. The identity pull request extends that shape to
+  the default profile.
 
 ### 11.10 Delivery
 

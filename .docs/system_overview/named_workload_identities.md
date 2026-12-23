@@ -63,9 +63,7 @@ part of WI-3d, and its design goes into the grants contract before any code.
 ## 3. Runs without an identity
 
 After WI-3b this holds for every run, because no grant can name an identity
-yet. It lands after the runtime profile `control-plane-normal-shell/v1` is
-removed. That profile needs a credential, so ES would have to refuse each of
-its runs.
+yet.
 
 What the run no longer gets:
 

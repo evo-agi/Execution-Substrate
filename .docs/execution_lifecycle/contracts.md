@@ -336,6 +336,8 @@ The `outcome_evidence` declaration says that the current governed-execution prod
 - successful logs responses to preserve `text/plain; charset=utf-8` and expose outcome evidence through `Execution-Substrate-Outcome-*` headers
 - successful result responses to preserve `application/gzip` and expose outcome evidence through `Execution-Substrate-Outcome-*` headers
 
+Whether a log is complete is not part of this declaration; every successful logs response says it in the header `Execution-Substrate-Logs-Complete` (section 8).
+
 The declared evidence labels are the current bounded vocabulary:
 
 - status observations from Nomad: `nomad_job_projection`, `nomad_projected_allocation`, and `nomad_task_state_projection`
@@ -348,10 +350,12 @@ When ES submit configuration is absent, `governed_execution.enabled` is `false` 
 Runtime-profile entries are configuration-aware:
 
 - `static-script/default` is `enabled` only when submit is configured
+- `agent/v1` is `enabled` only when submit is configured and `execution.runtime_profiles.agent.enabled=true`
 
 Runtime-profile disabled reasons are part of the current declaration shape:
 
 - when submit configuration is absent, governed execution is disabled with `disabled_reason = "submit_not_configured"` and each declared runtime-profile entry is disabled for the same reason
+- when submit configuration is present but the agent profile is not enabled, its entry is disabled with `disabled_reason = "profile_not_enabled"`
 
 ### Current contract invariants
 
@@ -450,18 +454,21 @@ runtime-selection design.
 | --- | --- | --- | --- |
 | `execution_substrate.runtime_profile` | `Temporary compatibility edge` | The only current request annotation key for runtime-profile selection. Omitted or empty keeps the default current `static-script` runtime behavior. | Not the final runtime-profile selection model, not a shared-kernel grammar, and not CP workflow authority. |
 | omitted or empty `execution_substrate.runtime_profile` | `Bounded slice rule` | Accepted. Resolves to the current default runtime name `static-script/default` and uses `execution.base_image`. | Not a package-kind redesign, not proof that every advertised runtime profile can prepare, and not a final default-runtime vocabulary. |
-| `static-script/default` | `Bounded slice rule` | The one runtime profile ES has. It is the name used in producer declarations, submit metadata, and `authority_handoff`. It is selected by omitting the annotation or leaving it empty; current source does not treat a non-empty annotation value of `static-script/default` as a separate opt-in selector. | Not the final package model and not a promise that the explicit annotation value is accepted unless a future ES-owned migration documents that change. |
+| `static-script/default` | `Bounded slice rule` | The default runtime name used in producer declarations, submit metadata, and `authority_handoff`. It is selected by omitting the annotation or leaving it empty; current source does not treat a non-empty annotation value of `static-script/default` as a separate opt-in selector. | Not the final package model and not a promise that the explicit annotation value is accepted unless a future ES-owned migration documents that change. |
+| `agent/v1` | `Bounded slice rule` | Accepted only as an explicit opt-in annotation when submit is configured, `execution.runtime_profiles.agent.enabled=true` and the artifact is `static-script`. The run gets the agent container of section 6 (agent runtime profile): an image pinned by digest, a read-only root file system, the owner's caps on time, CPU, memory and processes, and no workload identity, workload-zone Vault settings or SPIRE socket. Until WI-4 it gets no network either: an artifact whose signed evidence has `network_access=true` is refused with `403 network_access_not_granted` (section 5B). | Not the default runtime model, not a sandbox for hostile code beyond the container boundary, not an identity, credential or egress decision, and not evidence that the image holds a particular agent. |
+| `execution.runtime_profiles.agent.*` | `Bounded slice rule` | ES deployment/admin config that enables the agent profile, names its image by digest, and sets the owner's maxima for time, CPU, memory and processes (section 6, agent runtime profile). | Not a public runtime-profile name, not request grammar, and not a capacity reservation. |
 | any other non-empty value, the retired `control-plane-normal-shell/v1` included | `Rejected/unsupported` | Rejected by `:prepare` and by the configured `:submit` path as `unsupported_runtime_profile` before run ID creation, staging, or scheduler handoff. | No fallback profile is selected. |
 | long-term runtime-profile vocabulary, runtime identity handoff owner, and workload-zone runtime-config owner | `Reopened redesign seam` | Remain open beyond the current default runtime behavior. | This cleanup does not settle final package layout, DTOs, runtime identity, workload-zone config, credential acquisition, or final runtime vocabulary. |
 
 Runtime-profile public surfaces remain non-secret. Producer declarations expose
 only profile names, status, disabled reasons, and outcome-evidence declarations.
 `authority_handoff` may expose only the documented non-secret runtime profile,
-workload identity endpoint, workload-Vault metadata, and runtime-config digest.
-Runtime-profile fields must not expose private keys, PEM bodies, raw cert
-bodies, env values, endpoint secrets, TLS/SPIFFE/Vault material beyond
-documented safe labels, raw logs, support/retained/proof payloads, unsafe paths,
-or CP workflow, review, checkpoint, and finalization fields.
+workload identity endpoint, workload-Vault metadata, and runtime-config digest;
+for an `agent/v1` run it exposes the runtime profile and the absence of an
+identity (section 7). Runtime-profile fields must not expose private keys, PEM
+bodies, raw cert bodies, env values, endpoint secrets, TLS/SPIFFE/Vault material
+beyond documented safe labels, raw logs, support/retained/proof payloads, unsafe
+paths, or CP workflow, review, checkpoint, and finalization fields.
 
 ## 5. Prepare contract
 
@@ -491,7 +498,7 @@ object or scheduler handoff.
   - optional `env`
   - optional `mounts`
   - optional `annotations`
-- The only currently defined runtime-profile annotation is `execution_substrate.runtime_profile`. Omitted or empty means `static-script/default`, the one runtime profile ES has.
+- The only currently defined runtime-profile annotation is `execution_substrate.runtime_profile`. Omitted or empty means `static-script/default`; `agent/v1` opts in to the agent runtime profile (section 6). ES refuses any other value.
 
 **Current contract invariants**
 
@@ -500,8 +507,9 @@ object or scheduler handoff.
 - `invocation.derivation_spec_digest` must be a labeled SHA-256 digest.
 - `invocation.output_id` is required.
 - `invocation.derivation_spec_digest` and `invocation.output_id` are the only currently shared derivation authorization inputs ES compares against aggregate artifact evidence during `:prepare`.
-- `timeout_seconds` must be non-negative.
-- If `resources` is present, CPU must be greater than zero and `memory_mb` must be at least 10, the least memory Nomad registers a task with.
+- `timeout_seconds` must be non-negative and at most 2,147,483,647, on every runtime profile.
+- If `resources` is present, CPU must be greater than zero and `memory_mb` must be at least 10, the least memory Nomad registers a task with. Each is at most 2,147,483,647, on every runtime profile.
+- On `agent/v1`, `timeout_seconds` and `resources` are also held to the owner's maxima, and a value left out means the maximum (section 6, agent runtime profile). The other two profiles have no owner maxima: `timeout_seconds` of zero means no time limit there.
 - If `mode` is present, it must be `sync` or `async`.
 - `invocation.output_id`, every `argv` element, every environment key and value, and every mount target path must not contain `${`, `%{` or a NUL byte. Nomad's client evaluates `${...}` and `%{...}` in each string of a task's driver configuration as an HCL template (with node attributes, node metadata, the task environment and a set of functions), rewrites the escapes `$${` and `%%{`, and replaces `${name}` in environment and meta values; no process can receive a NUL byte. ES refuses such a request with `400 invalid_request` before anything is staged or sent, so the workload receives exactly the strings ES admitted. Other control bytes are passed on as written.
 - Every `argv` element and every mount target path must also be in Unicode Normalization Form C, must hold only code points that are assigned in the Unicode version of ES's normalization tables (today 15.0.0), and must not begin with a byte order mark (U+FEFF). Nomad's client parses each string of a task's driver configuration with HCL, which drops a byte order mark at the start of a string and holds every string in Normalization Form C, so it would pass such a string on in another form than ES admitted, and two mount targets that differ only in normal form would be one path for the container. A string that holds only assigned code points and is in Normalization Form C stays unchanged under every later version of the normalization tables. ES refuses such a request with `400 invalid_request` before anything is staged or sent. Environment keys and values and `invocation.output_id` are not parsed that way and are not held to this rule.
@@ -529,7 +537,7 @@ object or scheduler handoff.
 - A request that breaks a rule on environment keys or mount targets is refused with `400 invalid_request`, except overlapping mount targets, which keep `409 mount_conflict`. ES refuses it after it verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. ES checks environment keys in byte order of the key and reports the first that fails.
 - `invocation.argv` is not bounded by a declaration. The arguments go to the artifact's own entrypoint, and the artifact's code decides what they mean: an artifact that runs its arguments as a command lets every caller ES admits run that command with the artifact's network access and identity.
 - Every `invocation.env` key and value and every `invocation.argv` element goes into the job that `:submit` registers with Nomad. Nomad keeps that job, and shows it to every Nomad token that may read ES's jobs, until it collects the job: in the supported Nomad configuration, at least 24 hours after the job ends (`job_gc_threshold`, [configuration](../system_overview/configuration.md#nomad-requirements)). Nomad's data directory on the host can keep them longer, in its Raft log and snapshots, which Nomad trims by count, not by age. So a secret never goes in `env` or `argv`: the workload reads it from Vault with its own identity (section 14).
-- A request leaves `execution_substrate.runtime_profile` out, or empty, to run on `static-script/default`, the one runtime profile ES has. Any other value fails during `:prepare` before any run ID exists.
+- A request leaves `execution_substrate.runtime_profile` out, or empty, to run on `static-script/default`, or names `agent/v1` on a host whose config enables it. Any other value, and `agent/v1` on any other host, fails during `:prepare` before any run ID exists.
 
 ### Response contract
 
@@ -677,7 +685,8 @@ Successful response is `200` JSON with these contract fields:
 | Trust model unavailable | `503` | `trust_model_unavailable` |
 | Aggregate artifact evidence blob or response is unavailable after registration | `503` | `artifact_evidence_unavailable` |
 | Workload-zone vault lookup or blob unavailable | `503` | `workload_zone_vault_unavailable` |
-| Unsupported runtime profile selection | `400` | `unsupported_runtime_profile` |
+| Unsupported, disabled, or invalid runtime profile selection | `400` | `unsupported_runtime_profile` |
+| `timeout_seconds` or `resources` above the owner's maximum for the runtime profile (section 6, agent runtime profile) | `403` | `resource_limit_exceeded` |
 | Signed `network_access=true` without a workload grant that names an egress lane (section 5B) | `403` | `network_access_not_granted` |
 | ES admission policy denial | `403` | policy reason code, such as `destructive_shell_command_denied` or `configured_static_script_content_denied` |
 | Required ES admission policy input unavailable | `403` | `admission_policy_input_unavailable` |
@@ -807,7 +816,9 @@ The network part of this contract is implemented: WI-2 landed it. The
 identity part is decided and not yet implemented; it lands with WI-3
 (`.docs/system_overview/runtime_identity_handoff.md`, section 11.10). Until
 it lands, sections 5 and 6 describe current behavior for it: every run
-receives the shared workload identity. The pull request that lands it moves
+receives the shared workload identity, except a run on the agent runtime
+profile, `agent/v1`, which receives none (section 6, agent runtime
+profile). The pull request that lands it moves
 that text to this contract in the same change. The identity part is
 `workload_identities`, a rule's `workload_identity`, evaluation steps 4 and
 5, and the identity values of the decision.
@@ -849,7 +860,8 @@ Grants live in ES deployment configuration at
   profile needs no credential, and those runs receive no identity. Until
   WI-3, the credential condition and the identity do not apply: such a
   configuration admits every run that requests no network, and every run
-  receives the shared workload identity.
+  receives the shared workload identity, except a run on `agent/v1`, which
+  receives none.
 - Until WI-3, ES startup refuses `workload_identities` and a rule's
   `workload_identity` as unknown keys, so no configuration can name an
   identity that ES would not give.
@@ -936,10 +948,20 @@ Grants live in ES deployment configuration at
   that differ from a matching one only in what cannot be seen: a
   `signer_key_id` other than `verification.provenance.key_id`, the only key
   ES admits artifact evidence from; a `runtime_profile` other than
-  `static-script/default`; an `artifact_type` or `signer_key_id` longer than
-  256 bytes, not valid UTF-8, or with control, format or other unprintable
-  characters; a lane without `reaches_workload_vault`; and two lanes with
-  the same name.
+  `static-script/default` and `agent/v1`; an `artifact_type` or `signer_key_id` longer than 256 bytes, not valid UTF-8,
+  or with control, format or other unprintable characters; a lane without
+  `reaches_workload_vault`; and two lanes with the same name.
+- Until WI-3, ES startup refuses every rule whose `runtime_profile` is
+  `agent/v1` and whose `egress_lane` names a lane with
+  `reaches_workload_vault=true`, whether or not
+  `execution.runtime_profiles.agent.enabled` is set. An agent run may go
+  before named workload identities only because it is cut off from the
+  workload-zone Vault: it has no identity, no Vault settings, no SPIRE socket
+  and no route to Vault. This refusal is what keeps the last of these true.
+  Before WI-4 the only lane is `unrestricted`, which reaches Vault, so a rule
+  for `agent/v1` can grant no lane at all. A rule that names `agent/v1`
+  without an `egress_lane` is accepted and grants nothing. WI-3 replaces the
+  refusal with the identity a rule grants, and changes this text with it.
 
 ### Evaluation
 
@@ -988,7 +1010,14 @@ Rules for these policies:
   unsupported_runtime_profile`, as it does without grants. That refusal
   comes at the grant step, before the content policies, so such a request
   reads no payload, whoever the caller is. The grant policies match only the
-  two profile names ES supports.
+  profile names ES supports.
+- The runtime-profile check also applies the owner's limits of `agent/v1`
+  (section 6, agent runtime profile), so a request above one is refused with
+  `403 resource_limit_exceeded` before any grant decision. Until WI-4 it also
+  refuses a run on `agent/v1` whose signed `network_access` is true with
+  `403 network_access_not_granted`, whatever the grants say. This does not
+  depend on the startup refusal above: each of the two alone keeps an agent
+  run off a network that reaches Vault.
 - Both refusals are deterministic policy denials in the existing redacted
   error envelope. A failure to read the workload-zone Vault config remains an
   unavailable dependency, not a grant denial.
@@ -1077,6 +1106,7 @@ bounded receipt, and Nomad submission through ES.
   - no required runtime capabilities
   - `target_platform` unset or `docker`
 - `invocation.annotations["execution_substrate.runtime_profile"]` selects the runtime profile; section 4B lists what ES accepts.
+- `invocation.annotations["execution_substrate.runtime_profile"]="agent/v1"` selects the agent runtime profile, whose requirements, limits and container are in "Agent runtime profile" below.
 - Runtime mounts, when present, must satisfy both the prepare-time mount request rules and submit-time reserved-path checks.
 - Submit resolves payload bytes through the explicit payload digest carried in aggregate evidence, and uses only bytes that hash to that digest (section 5A).
 - Submit reuses the same ES Admission Policy Layer v0 path as `:prepare` and
@@ -1122,7 +1152,9 @@ bounded receipt, and Nomad submission through ES.
   config, runtime-profile maps, workload-Vault/trust/ARS sources, filesystem
   owner state, SPIRE source, or datacenter.
 - Current authority handoff is structurally present and unconditional for every
-  successful current Submit. There is no plan-level applicability flag.
+  successful current Submit. For a run without an identity, today every run on
+  `agent/v1` and no other, the plan says so in one flag, and the handoff then
+  has the shape of section 7 for such a run.
 - The semantic plan is admitted semantic truth only. Semantic-plan equality
   across qualified host contexts is not provider-job, dispatch, replay,
   restart, safe-host-substitution, or provider-effect identity. Captured host
@@ -1143,9 +1175,9 @@ bounded receipt, and Nomad submission through ES.
   claiming whole-program noninterference or general analysis. Tranche B2 now
   completes fixed public operational messages, prepared-admission ordinary
   redaction, bounded result-retention logs, selected structured Nomad response
-  bounds, an explicit unbounded job-summary and public-Logs compatibility
-  policy, and dedicated finite assurance. Reliable keyed-submit runtime
-  remains unwired, and native Linux runtime validation remains pending.
+  bounds, an explicit unbounded job-summary compatibility policy, and
+  dedicated finite assurance. Reliable keyed-submit runtime remains unwired,
+  and native Linux runtime validation remains pending.
 - After the freeze, exclusive creation of the run-scoped staging root is the
   first filesystem mutation. ES holds and verifies the parent/root descriptors,
   refuses every pre-existing object type, never adopts or mutates a pre-existing
@@ -1174,6 +1206,116 @@ bounded receipt, and Nomad submission through ES.
   convert an accepted registration into a public failure.
 - Payload staging, mount staging, and runtime-ready package assembly are now localized behind one internal ES-owned execution-package layout rather than being public contract.
 - Successful and failed post-claim staging remains retained. Terminal result files written under the bounded reserved runtime result directory may also be retained outside staging, but result publication never authorizes staging mutation.
+
+### Agent runtime profile
+
+**Bounded slice contract**
+
+`agent/v1` runs one agent, a program its owner does not fully trust, on a
+machine the owner controls. It is an overlay on the current `static-script`
+package path: the artifact, the supervisor, the staging tree, the workload user
+`10000:10000` and `/execution/run/result` are those of every run. What differs
+is the container and what the run is given. The default profile keeps the
+Nomad job it had before this profile existed, byte for byte.
+
+Selection. A request selects the profile with the runtime-profile annotation.
+ES refuses it with `400 unsupported_runtime_profile` when
+`execution.runtime_profiles.agent.enabled` is not true or the artifact is not
+`static-script`. Until WI-4 an artifact whose signed evidence has
+`network_access=true` is refused with `403 network_access_not_granted`
+(section 5B), so an agent run has Docker network mode `none`.
+
+Image. ES runs the image `execution.runtime_profiles.agent.image` names and no
+other. It must be written `<name>@sha256:<64 lowercase hex digits>`, without a
+tag. ES startup refuses any other form, because a tag names whatever was last
+pushed under it. The digest fixes the image's content; it says nothing about
+who built it.
+
+Owner limits. The owner sets four maxima in ES configuration, all required
+when the profile is enabled:
+
+| Configuration key | What it bounds | Request field | A request that leaves the field out gets |
+| --- | --- | --- | --- |
+| `max_timeout_seconds` | time from workload start until the supervisor stops it, 1 to 86,400 seconds | `timeout_seconds` (`0` counts as left out) | the maximum |
+| `max_cpu` | CPU in Nomad's MHz, a hard limit, 100 to 2,147,483,647 | `resources.cpu` | the maximum, when it leaves out `resources` |
+| `max_memory_mb` | memory in MiB without swap, 64 to 2,147,483,647 | `resources.memory_mb` | the maximum, when it leaves out `resources` |
+| `max_processes` | processes and threads in the container at one time, 32 to 32,768 | none | the maximum |
+
+- A request above a maximum is refused with `403 resource_limit_exceeded`, on
+  `:prepare` and `:submit` alike, and a message that names the field and the
+  maximum. ES never lowers a value the caller asked for: a run under other
+  limits than the caller asked for could look like a result it is not.
+- A request that gives `resources` gives both of its fields, as on every
+  profile (section 5).
+- `resources.cpu` below 100 is refused with `400 invalid_request`: Docker
+  refuses a container whose hard CPU limit is less than 1 percent of one CPU.
+- A run on this profile therefore always has a time limit.
+
+Container. ES submits the run with:
+
+- a read-only root file system. Writable are only the run's own folder
+  `/execution/run`, a memory-backed `/tmp` of half the memory limit on which
+  programs cannot be started and whose content counts toward the memory
+  limit, and what Docker itself provides, such as `/dev/shm`, plus a volume
+  for each `VOLUME` the image declares;
+- the supervisor as the container's entrypoint, in place of the image's, and
+  the image's health check switched off, so no program of the image runs
+  before the supervisor has dropped to `10000:10000`;
+- an init process, so that finished background processes do not count toward
+  the process limit;
+- every Linux capability dropped except the seven the supervisor needs to
+  prepare the run's folders, start the workload as `10000:10000` and stop it
+  (`chown`, `dac_override`, `fowner`, `kill`, `setgid`, `setpcap`, `setuid`),
+  and `no-new-privileges`. The workload itself has no capability, as on every
+  profile;
+- the hard CPU limit, the memory limit and the process limit;
+- Docker's own log at most 2 files of 256 MiB, and Nomad's at most 10 files of
+  10 MB for each of stdout and stderr. Docker's are that large because Docker
+  drops its older file whether or not Nomad has copied it (section 8). They
+  can take 512 MiB of the host's disk until the container is removed;
+- a Nomad limit on the run's whole time of its `timeout_seconds` plus 600
+  seconds, after which Nomad kills it without the supervisor's help. Nomad
+  counts from the time it creates the allocation, so pulling the image and
+  staging count toward the 600 seconds. Status then reports exit code `137`;
+- a constraint to Nomad 2.1.1 or later. An older Nomad could ignore a field it
+  does not know, such as that limit; under the constraint it never starts the
+  run.
+
+What the run is not given. A run on this profile has no workload identity:
+
+- its environment, its Nomad job, its mounts and its staging tree hold no
+  `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, no `VAULT_ADDR`, `VAULT_CACERT` or
+  `SSL_CERT_FILE`, none of the `EXEC_WORKLOAD_VAULT_*` values, no
+  runtime-identity tmpfs, no SPIRE socket or its folder, no workload-zone
+  Vault CA and no digest of the workload-zone Vault config;
+- the supervisor starts no identity helper. ES tells it so with the argument
+  `--no-identity`, never by leaving a variable out, and with that argument the
+  supervisor refuses to start a workload when an identity, workload-zone Vault
+  or Codex credential variable is present, for example from the image;
+- before it starts the workload, the supervisor closes the folders Nomad
+  mounts into every container, `/alloc`, `/local` and `/secrets`, to every
+  user but root and their owner, the user Nomad runs as. Nomad's own API
+  socket is in `/secrets` and is open to every user of the container
+  otherwise. If the supervisor cannot close one, or one belongs to the
+  workload user, the run fails before the workload starts.
+
+Nomad adds variables of its own to the environment, named `NOMAD_*`. They name
+the run, its limits and its job's metadata, which includes the run submitter,
+and hold no credential.
+
+Home and temporary folders. `HOME` is `/execution/run/home` and `TMPDIR` is
+`/execution/run/tmp`. The supervisor creates both, empty, for `10000:10000`
+only. They are on the run's staging disk, so programs built there can be
+started. After a workload that ends by itself, the supervisor takes both
+folders back to the platform state owner, closed to everyone else; after one
+that is stopped, at its time limit for example, they stay as the workload left
+them. What is in them is neither read, normalized nor retained as a result, and
+stays in the staging tree like everything else there.
+
+Not covered. The profile puts no limit on the disk the run's folders use, and
+a run that ends at its time limit keeps no result, as on every profile. The
+private keyed submit path refuses the profile: its contract covers
+`static-script/default` only.
 
 ### Tranche A resource and filesystem custody contract
 
@@ -1403,7 +1545,8 @@ failed` and `execution submission failed`. Registration response JSON is
 limited to 256 KiB and one compatible document; unknown provider fields remain
 accepted. Raw provider bodies, host paths and request values are not public
 error messages. Private admission formatting redacts ordinary output. No
-universal provider-response or logs limit is selected. Successful public
+universal provider-response limit is selected; the logs limit is in section 8.
+Successful public
 receipt, job and handoff shapes stay compatible. Blank schema/version defaults
 to v1; explicit nonblank legacy versions remain accepted; mode defaults async,
 timeout zero and omitted CPU/memory to 10/128. Environment and mount
@@ -1458,7 +1601,8 @@ Successful response is `202` JSON with these fields:
 | Unsupported submission mode | `400` | `unsupported_execution_mode` |
 | Unsupported artifact type or target platform | `400` | `unsupported_artifact_type` |
 | Unsupported required capabilities | `400` | `unsupported_capabilities` |
-| Unsupported runtime profile selection | `400` | `unsupported_runtime_profile` |
+| Unsupported, disabled, or invalid runtime profile selection | `400` | `unsupported_runtime_profile` |
+| `timeout_seconds` or `resources` above the owner's maximum for the runtime profile | `403` | `resource_limit_exceeded` |
 | Mount conflict or reserved-path overlap | `409` | `mount_conflict` |
 | Invalid or unusable mount artifact | `409` | `mount_artifact_invalid` |
 | Payload unavailable | `503` | `payload_unavailable` |
@@ -1714,6 +1858,25 @@ Current shape:
   - `workload_vault`
   - `runtime_config_refs`
 
+A run without an identity, today every run on `agent/v1` and no other, has
+this shape, and the fields it does not list are absent, not empty:
+
+- `authority_path`, which is `none`
+- `runtime_profile`
+  - `name`
+- `identity_handoff`
+  - `mode`, which is `none`
+- `evidence`
+  - `source`
+  - `runtime_profile`
+  - `identity_handoff`
+
+ES recovers it for `status` from the submitted job when the job names a
+profile without an identity. When such a job also carries an identity
+endpoint, a workload-zone Vault value or a workload-zone Vault config digest,
+the two contradict each other, and ES reports no `authority_handoff` rather
+than choosing one.
+
 **Current contract invariants**
 
 - `authority_handoff` is additive and read-only.
@@ -1733,8 +1896,8 @@ Current shape:
 
 **Bounded slice contract**
 
-- The current `authority_path` is `workload_identity_endpoint/workload_vault`.
-- The current identity handoff mode is `workload_identity_endpoint`.
+- The current `authority_path` is `workload_identity_endpoint/workload_vault`, and `none` for a run without an identity.
+- The current identity handoff mode is `workload_identity_endpoint`, and `none` for a run without an identity.
 - The current JWT-SVID target label is `workload_vault`.
 - The current workload-vault auth mode is `vault_identity_jwt`.
 
@@ -1802,6 +1965,15 @@ Current shape:
   submitter check follow the same rules as `status`.
 - ES resolves logs through the currently projected allocation.
 
+### Request contract
+
+**Observed current contract**
+
+The query parameter `allow_incomplete=true` asks for what there is of a log
+that ES otherwise refuses as incomplete or too large. `true` is its only
+value: ES refuses any other, and the parameter given twice, with
+`400 invalid_request`.
+
 ### Response contract
 
 **Observed current contract**
@@ -1811,6 +1983,7 @@ Successful response is:
 - `200`
 - `Content-Type: text/plain; charset=utf-8`
 - stdout payload bytes only
+- `Execution-Substrate-Logs-Complete: true|false`
 - `Execution-Substrate-Outcome-Source: nomad`
 - `Execution-Substrate-Outcome-Observation: nomad_task_stdout`
 - `Execution-Substrate-Outcome-Access-Class: plaintext_stdout`
@@ -1832,11 +2005,75 @@ Successful response is:
 - If logs observes a terminal task, ES first attempts idempotent retention of any files under `/execution/run/result`.
 - Logs retrieval and its result-retention attempt never authorize staging
   deletion or any other staging mutation.
-- Successful Logs bytes are intentionally unbounded opaque authenticated
-  workload output. They remain byte-identical, including empty bodies and
-  bodies larger than 256 KiB; ES selects no truncation, partial-success,
-  normalization, or oversize status/code in B2. “Bounded Nomad log path” above
-  means the current slice-bounded task/allocation selection, not a byte limit.
+- Successful Logs bytes are opaque authenticated workload output of at most
+  64 MiB (67,108,864 bytes), on every runtime profile. They are the bytes
+  Nomad holds, including empty bodies: ES normalizes nothing, and cuts a log
+  at 64 MiB only for a request with `allow_incomplete=true`.
+- “Bounded Nomad log path” above means both the slice-bounded task/allocation
+  selection and this limit.
+
+### Complete and incomplete logs
+
+**Observed current contract**
+
+The output of a run reaches ES through Docker's log and Nomad's copy of it,
+and both can lose parts. Docker drops its older log file when the run prints
+faster than Nomad copies. Nomad stops copying within milliseconds of the
+container's end, and keeps at most 10 files of 10 MB of a run's stdout, of
+which it drops the oldest. ES therefore compares each log with what the run
+printed. These rules hold on every runtime profile:
+
+- `Execution-Substrate-Logs-Complete: true` says that the run has ended and
+  that nothing it printed is missing. `false` says that the run still goes on,
+  or that parts of its log are missing or may be.
+- While a run goes on, ES returns what there is of its log, with `false`, or
+  refuses it with `409 logs_too_large` once it is over 64 MiB.
+- Of a run that has ended, ES returns a complete log with `true`, and refuses
+  any other: with `409 logs_too_large` when the run printed more than 64 MiB,
+  and with `409 logs_incomplete` when parts are missing or ES cannot tell. A
+  caller that knows nothing of incomplete logs therefore never takes one for a
+  complete log.
+- With `allow_incomplete=true`, ES returns what there is instead of either
+  refusal, at most the first 64 MiB, with `false`. A complete log comes with
+  `true` as before.
+- ES asks Nomad once per request and does not repair a log. A part that is
+  missing stays missing, so asking again changes neither refusal.
+
+How ES knows what a run printed:
+
+- The supervisor passes the run's stdout on and counts it. When the workload
+  has ended, it writes the stdout record, `platform/stdout-record.json`, in the
+  run's staging folder. That folder and the file belong to the platform state
+  owner; the workload can write to neither.
+- The record is one JSON object of at most 4 KiB with exactly these fields:
+  `schema`, with `name` `execution-substrate.stdout-record` and `version`
+  `v1`; `run_id`; `allocation_id`, Nomad's ID of the start the record is
+  about; `bytes`, how many bytes the run printed; and `ascii_sha256`, the
+  SHA-256 in lowercase hex of the ASCII ones among them (`0x00` to `0x7f`).
+- A log is complete when it has at least `bytes` bytes and its ASCII bytes
+  have that SHA-256. Docker writes each byte that is not valid UTF-8 as
+  U+FFFD, which takes three bytes, so a complete log can be longer than what
+  the run printed, and only its ASCII bytes are sure to be the same.
+- One loss therefore goes unnoticed: that of a part without any ASCII byte,
+  so also without a space or a line break, when Docker made the rest of the log
+  longer by at least as much.
+- After it has written the record, the supervisor waits until Nomad's copy is
+  complete: at most 30 seconds, at most 5 seconds in which the copy does not
+  grow, and at most 2 seconds once Nomad has told it to stop. The run's status
+  is `running` until then. It does not wait for the copy of more than 64 MiB,
+  and a copy that stays incomplete does not change the run's exit code.
+- What a process that outlives the workload prints after the workload's end can
+  be left out. The record does not count it then.
+- A run has no record when its supervisor was killed before it could write one,
+  for example by Nomad's own time limit, or when an ES from before this rule
+  started it. ES then answers `409 logs_incomplete`. A record about another
+  start of the run, or one whose content is not exactly as above, counts as
+  none.
+- When ES cannot read the record, or its size, owner or mode is not as above,
+  ES tries again up to four times, because the host's mounts can change at that
+  moment. When that does not help, ES answers `409 logs_unavailable`.
+- The record is evidence about the log and nothing else: it holds none of the
+  output, and ES reads no lifecycle state from it.
 
 ### Error contract
 
@@ -1845,8 +2082,11 @@ Successful response is:
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
 | Invalid `run_id` | `400` | `invalid_run_id` |
+| `allow_incomplete` given twice, or with a value other than `true` | `400` | `invalid_request` |
 | Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |
-| Allocation or logs not ready | `409` | `logs_unavailable` |
+| Allocation or logs not ready, or the stdout record not readable | `409` | `logs_unavailable` |
+| Logs longer than 64 MiB, without `allow_incomplete=true` | `409` | `logs_too_large` |
+| Logs of a run that has ended with parts missing, or that ES cannot tell to be complete, without `allow_incomplete=true` | `409` | `logs_incomplete` |
 | Nomad unavailable or unusable runtime response | `503` | `execution_runtime_unavailable` |
 
 ### Bounded slice notes
@@ -1930,6 +2170,21 @@ Successful response is:
     allows new publication, while already prepared competing candidates retain
     their no-overwrite conflict rule and possible unpublished residue
   - retained bundles are independent of retained staging
+- ES retains a result only within these limits, on every runtime profile:
+
+  | What | Limit |
+  | --- | ---: |
+  | the bundle's tar archive before compression, with its headers and padding | 64 MiB (67,108,864 bytes) |
+  | files and folders together | 10,000 |
+  | folder levels below `/execution/run/result` | 128 |
+
+  ES measures the whole result before it creates anything in the results
+  root, and holds the bundle it then writes to the same limits. Over a limit it
+  retains nothing: it keeps no part of the result, leaves no file behind, and
+  `result` answers `409 result_too_large`. The files stay in the run's
+  staging tree. A result does not shrink after the run has ended, so asking
+  again gives the same answer. A bundle that was retained before these limits
+  existed stays readable.
 - If no retained bundle exists yet, `result` uses the same bounded Nomad-backed terminal observation model as `status` to decide whether retention can be attempted.
 - Result availability is evidence/projection for the ES-retained output surface. `result_not_found` means ES has no retained bundle for that `run_id`; it is not, by itself, Control Plane workflow failure, review failure, checkpoint failure, finalization failure, or Temporal run-control truth.
 
@@ -2121,6 +2376,7 @@ Successful response is:
 | Invalid `run_id` | `400` | `invalid_run_id` |
 | Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |
 | Execution is not terminal or retained bundle is not ready | `409` | `result_unavailable` |
+| The run's result is over a result limit | `409` | `result_too_large` |
 | Execution is terminal but no retained result bundle exists | `404` | `result_not_found` |
 | Nomad unavailable or unusable runtime response while the endpoint still needs terminal lookup | `503` | `execution_runtime_unavailable` |
 
@@ -2252,12 +2508,13 @@ Successful response is `200` JSON with these fields:
 | Successful prepare | `:prepare` | `200` | JSON | `PrepareResult` |
 | Successful submit | `:submit` | `202` | JSON | `SubmitResult`, bounded receipt |
 | Successful status | `status` | `200` | JSON | `ExecutionStatusResult` |
-| Successful logs | `logs` | `200` | `text/plain` | stdout only |
+| Successful logs | `logs` | `200` | `text/plain` | stdout only; `Execution-Substrate-Logs-Complete` says whether it is complete |
 | Successful result | `result` | `200` | `application/gzip` | retained opaque tar.gz result bundle |
 | Successful cancel | `cancel` | `200` | JSON | `ExecutionCancelResult` |
 | Invalid request body, request validation failure, or request/fact mismatch | `:prepare`, `:submit` | `400` | JSON | `invalid_request` |
 | Request body longer than 256 KiB | `:prepare`, `:submit` | `413` | JSON | `request_too_large` |
-| Unsupported runtime profile selection | `:prepare`, `:submit` | `400` | JSON | `unsupported_runtime_profile` |
+| Unsupported, disabled, or invalid runtime profile selection | `:prepare`, `:submit` | `400` | JSON | `unsupported_runtime_profile` |
+| `timeout_seconds` or `resources` above the owner's maximum for the runtime profile | `:prepare`, `:submit` | `403` | JSON | `resource_limit_exceeded` |
 | Unauthorized caller | all lifecycle/execution endpoints | `401` | plain text | authenticated caller identity required |
 | Forbidden caller | all lifecycle/execution endpoints | `403` | plain text | bootstrap or disallowed identity |
 | Aggregate artifact evidence invalid during admission | `:prepare`, `:submit` | `403` | JSON | `artifact_evidence_invalid` |
@@ -2265,8 +2522,12 @@ Successful response is `200` JSON with these fields:
 | Aggregate artifact evidence not registered for admission | `:prepare`, `:submit` | `404` | JSON | `artifact_evidence_not_found` |
 | Invalid `run_id` | `status`, `logs`, `result`, `cancel` | `400` | JSON | `invalid_run_id` |
 | Execution not found, or the caller is not the run's submitter | `status`, `logs`, `result`, `cancel` | `404` | JSON | `execution_not_found` |
+| `allow_incomplete` given twice, or with a value other than `true` | `logs` | `400` | JSON | `invalid_request` |
 | Logs not ready | `logs` | `409` | JSON | `logs_unavailable` |
+| Logs longer than 64 MiB | `logs` | `409` | JSON | `logs_too_large` |
+| Logs of a run that has ended not complete, or not known to be | `logs` | `409` | JSON | `logs_incomplete` |
 | Result not ready | `result` | `409` | JSON | `result_unavailable` |
+| Result over a result limit | `result` | `409` | JSON | `result_too_large` |
 | Terminal execution has no retained result bundle | `result` | `404` | JSON | `result_not_found` |
 | Aggregate artifact evidence unavailable after registration | `:prepare`, `:submit` | `503` | JSON | `artifact_evidence_unavailable` |
 | Nomad unavailable or malformed runtime response | `status`, `logs`, `result` when it still needs terminal lookup, `cancel`, and submit runtime path | `503` | JSON | `execution_runtime_unavailable` or `submission_failed` depending on operation |
@@ -2283,6 +2544,10 @@ Successful response is `200` JSON with these fields:
 - Runtime identity handoff is currently ES-selected and platform-delivered.
   ES owns handoff selection, env injection, reserved path layout, mounts, and
   Nomad job construction for the current slice.
+- A run on `agent/v1` gets no runtime identity handoff at all: none of the
+  environment, mounts, helper or trust files this section describes
+  (section 6, agent runtime profile). The rest of this section is about every
+  other run.
 - ES injects the current endpoint-discovery environment conventions:
   - canonical `EXEC_WORKLOAD_IDENTITY_ENDPOINT=unix://<ES-owned run-scoped endpoint>`
 - ES also injects the current non-secret workload-vault runtime inputs derived from the resolved workload-vault auth plan.
@@ -2355,6 +2620,7 @@ Successful response is `200` JSON with these fields:
 - Status is a minimal Nomad-backed projection.
 - Logs are a minimal latest-allocation stdout contract.
 - Result retrieval is a bounded retained opaque bundle contract for `/execution/run/result` in the current `static-script` slice.
+- `agent/v1` is a bounded runtime-profile slice rule layered on the current `static-script` package/runtime path, without an identity and, until WI-4, without a network.
 - The `execution_substrate.runtime_profile` annotation remains preserved
   unless an explicit migration/versioning plan exists.
 - No retry or reschedule policy is exposed.

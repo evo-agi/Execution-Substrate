@@ -15,7 +15,6 @@ const (
 	dropProfileESConfig = "etc/execution-substrate/es.json"
 	dropProfileLock     = "run/execution-substrate-remote-alpha-user-identity.lock"
 	droppedConfig       = "execution.runtime_profiles.control_plane_normal_shell (removed)"
-	droppedEmptyConfig  = "execution.runtime_profiles (held no profile, removed)"
 	droppedGrants       = "admission_policy.workload_grants.rules (grants for the retired profile removed)"
 )
 
@@ -109,9 +108,6 @@ func TestRemoteAlphaUpgradeESDropRetiredProfileOnlyRemoves(t *testing.T) {
 			addRetiredRuntimeProfile(doc)
 			doc["execution"].(map[string]any)["runtime_profiles"].(map[string]any)["control_plane_normal_shell"].(map[string]any)["enabled"] = false
 		}, []string{droppedConfig}, ""},
-		{"no profile in the block", nil, func(doc map[string]any) { doc["execution"].(map[string]any)["runtime_profiles"] = map[string]any{} },
-			[]string{droppedEmptyConfig}, ""},
-		{"a null block", nil, func(doc map[string]any) { doc["execution"].(map[string]any)["runtime_profiles"] = nil }, []string{droppedEmptyConfig}, ""},
 		{"an empty admission policy", policy(map[string]any{}), addRetiredRuntimeProfile, []string{droppedConfig}, ""},
 		{"a null admission policy", policy(nil), addRetiredRuntimeProfile, []string{droppedConfig}, ""},
 		{"empty workload grants", policy(map[string]any{"workload_grants": map[string]any{}}), addRetiredRuntimeProfile, []string{droppedConfig}, ""},
@@ -154,7 +150,7 @@ func TestRemoteAlphaUpgradeESDropRetiredProfileOnlyRemoves(t *testing.T) {
 			another := doc["execution"].(map[string]any)["runtime_profiles"].(map[string]any)["another"]
 			addRetiredRuntimeProfile(doc)
 			doc["execution"].(map[string]any)["runtime_profiles"].(map[string]any)["another"] = another
-		}, []string{droppedConfig}, `unknown field "runtime_profiles"`},
+		}, []string{droppedConfig}, `unknown field "another"`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			doc := httpsBoxESConfig(t)

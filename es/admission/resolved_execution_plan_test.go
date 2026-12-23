@@ -1021,16 +1021,20 @@ func TestPayloadDigestIsAbsentFromEveryCurrentProfileProjection(t *testing.T) {
 	const payloadSentinel = "sha256:feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface"
 	// The profiles come from the producer contract, so a profile added there
 	// is projected here too.
-	declared := producerRuntimeProfileDeclarations(true)
+	declared := producerRuntimeProfileDeclarations(esconfig.Config{}, true)
 	if len(declared) == 0 {
 		t.Fatal("the producer contract declares no runtime profile")
 	}
-	images := map[string]string{runtimeProfileDefaultStaticScript: "alpine:3.20"}
+	profiles := map[string]executionRuntimeProfile{
+		runtimeProfileDefaultStaticScript: {},
+		runtimeProfileAgent:               {agent: &agentRunLimits{timeoutSeconds: 1, cpu: 100, memoryMB: 64, maxProcesses: 32}},
+	}
 	for _, declaration := range declared {
-		profile := resolvedRuntimeProfile{name: declaration.Name, image: images[declaration.Name]}
-		if profile.image == "" {
-			t.Fatalf("no test image for the declared runtime profile %q", profile.name)
+		selected, known := profiles[declaration.Name]
+		if !known {
+			t.Fatalf("this test has no job settings for the declared runtime profile %q", declaration.Name)
 		}
+		profile := resolvedRuntimeProfile{name: declaration.Name, image: "alpine:3.20"}
 		t.Run(profile.name, func(t *testing.T) {
 			authority := resolvedAuthorityPlan{
 				runtimeProfileName: profile.name,
@@ -1043,13 +1047,16 @@ func TestPayloadDigestIsAbsentFromEveryCurrentProfileProjection(t *testing.T) {
 				},
 				workloadZoneVaultConfigDigest: testWorkloadZoneVaultConfigDigest,
 			}
+			if selected.agent != nil {
+				authority = resolvedAuthorityPlan{runtimeProfileName: profile.name, withoutIdentity: true}
+			}
 			plan := newResolvedExecutionPlan(resolvedPlanFacts{
 				payloadDigest:            payloadSentinel,
 				runtimeProfile:           profile,
 				runtimeCommand:           newResolvedRuntimeCommand(nil, 0),
 				authority:                authority,
 				runtimeIdentityTmpfsSize: 1 << 20,
-				jobEnvelope:              defaultResolvedJobEnvelope(),
+				jobEnvelope:              resolvedJobEnvelopeForProfile(selected),
 			})
 			host := newHostMaterializationContext("/stage", "/results", executionPlatformStateOwner{UID: 1, GID: 2}, "/run/spire", "dc1")
 			run := newResolvedRunProjection(plan, host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))

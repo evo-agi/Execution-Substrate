@@ -220,7 +220,7 @@ func TestEveryRuntimeProfileTheGateResolvesHasAGrantDecision(t *testing.T) {
 				req := PrepareRequest{Invocation: ArtifactInvocation{Annotations: map[string]string{runtimeProfileAnnotationKey: candidate}}}
 				ungranted := &Service{cfg: esconfig.Config{Execution: execution}}
 				decision, grantErr := ungranted.decideWorkloadGrants(testCallerContext(), req, artifact)
-				resolved, resolveErr := resolveExecutionRuntimeProfile(execution, req)
+				resolved, resolveErr := resolveExecutionRuntimeProfile(execution, req, artifact)
 				if resolveErr != nil {
 					// The gate refuses: no grant decision, and the
 					// grant step returns the gate's own 400.

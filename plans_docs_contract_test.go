@@ -554,7 +554,7 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 		}},
 		{standingAdmissionRulesPath, "B2 provider response limits", []string{
 			"Submit registration, projected-allocation list, and allocation-detail JSON use the existing 256 KiB transport boundary and one compatible JSON document",
-			"B2 therefore selects neither a universal provider-response limit nor a public Logs byte/oversize policy.",
+			"Successful authenticated public Logs are opaque workload-output bytes of at most 64 MiB, the limit of `.docs/execution_lifecycle/contracts.md` section 8, and are not structured provider JSON. B2 selects no universal provider-response limit.",
 		}},
 		{standingAdmissionRulesPath, "B2 preparedAdmission redaction and assurance", []string{
 			"`preparedAdmission` carries the private formatter marker as its first anonymous field",

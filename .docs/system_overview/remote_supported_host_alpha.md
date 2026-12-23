@@ -8204,14 +8204,13 @@ for the profile where someone wrote one. Current ES refuses such a file, so
 current ES; the deployment's config check stops it otherwise.
 
 `drop-retired-profile` takes out that block, also when it is disabled, and
-every grant whose `runtime_profile` is `control-plane-normal-shell/v1`. It
-takes out an `execution.runtime_profiles` that holds no profile too, because
-current ES refuses the key itself. It adds nothing: the
-box's ES already enforces grants, so a grant that is not in the file is a
-network that the caller does not have. It keeps every other key, value and
-grant, the key order, and the file's owner, group and mode. It does not take
-the caller `service/control-plane` out of an allowlist, nor a grant that
-names that caller for another profile: the owner does both by hand.
+every grant whose `runtime_profile` is `control-plane-normal-shell/v1`. The
+config of any other profile stays. It adds nothing: the box's ES already
+enforces grants, so a grant that is not in the file is a network that the
+caller does not have. It keeps every other key, value and grant, the key
+order, and the file's owner, group and mode. It does not take the caller
+`service/control-plane` out of an allowlist, nor a grant that names that
+caller for another profile: the owner does both by hand.
 
 It holds the user identity helper's lock from its first read to its last
 write, copies `es.json` into a new folder

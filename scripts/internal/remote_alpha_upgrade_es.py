@@ -234,24 +234,17 @@ RETIRED_RUNTIME_PROFILE = "control-plane-normal-shell/v1"
 def drop_retired_runtime_profile(doc):
     """Return (new_doc, changes): doc without the retired runtime profile's
     config and without the workload grants for it. The config of any other
-    profile stays; ES's own config check judges it. A runtime_profiles that
-    holds no profile goes too: current ES refuses the key itself."""
+    profile stays; ES's own config check judges it."""
     changes = []
     execution = doc.get("execution")
-    if isinstance(execution, dict) and "runtime_profiles" in execution:
-        profiles = execution["runtime_profiles"]
-        kept = profiles
-        if profiles is None or profiles == {}:
-            kept = None
-            changes.append("execution.runtime_profiles (held no profile, removed)")
-        elif isinstance(profiles, dict) and "control_plane_normal_shell" in profiles:
-            kept = {name: config for name, config in profiles.items() if name != "control_plane_normal_shell"}
-            changes.append("execution.runtime_profiles.control_plane_normal_shell (removed)")
-        if changes:
-            execution = dict(execution, runtime_profiles=kept)
-            if not kept:
-                del execution["runtime_profiles"]
-            doc = dict(doc, execution=execution)
+    profiles = execution.get("runtime_profiles") if isinstance(execution, dict) else None
+    if isinstance(profiles, dict) and "control_plane_normal_shell" in profiles:
+        kept = {name: config for name, config in profiles.items() if name != "control_plane_normal_shell"}
+        changes.append("execution.runtime_profiles.control_plane_normal_shell (removed)")
+        execution = dict(execution, runtime_profiles=kept)
+        if not kept:
+            del execution["runtime_profiles"]
+        doc = dict(doc, execution=execution)
     policy = doc.get("admission_policy")
     grants = policy.get("workload_grants") if isinstance(policy, dict) else None
     rules = grants.get("rules") if isinstance(grants, dict) else None

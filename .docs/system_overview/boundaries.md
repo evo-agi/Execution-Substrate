@@ -214,9 +214,10 @@ Those absences are current facts, not design commitments.
   bounds Nomad's echo of the job in the job summary: caller-environment
   aggregates are bounded by the 256 KiB `:prepare` and `:submit` request body,
   but the echo also carries ES's own job fields and environment entries.
-  Successful authenticated public Logs remain unbounded opaque workload
-  output. ES selects no universal provider-response or workload-output limit
-  in B2.
+  Successful authenticated public Logs are opaque workload output of at most
+  64 MiB. ES refuses a longer or an incomplete log of a run that has ended
+  unless the caller allows an incomplete one, and then says so. ES selects no
+  universal provider-response limit.
 - `preparedAdmission` embeds the existing private formatter marker first. Its
   ordinary formatting and formatted standard-library logging are fixed to
   `<private execution value redacted>`, and ordinary JSON is `{}`. This does
@@ -530,6 +531,11 @@ a temporary compatibility edge; whole-root reclamation remains reopened.
 - Bounded non-secret `authority_handoff` read facts for submitted runs, sourced from ES-selected runtime handoff facts and the submitted runtime spec
 - Runtime-profile selection by `invocation.annotations["execution_substrate.runtime_profile"]`, and the image each profile runs
 - Workload-zone Vault CA trust material handed to the workload when the runtime config supplies it, without becoming a Vault token broker
+- One bounded opt-in runtime profile for agents, `agent/v1`: selected by the
+  same annotation, realized by an ES-configured image pinned by digest, held to
+  the owner's limits on time, CPU, memory and processes, and handed no runtime
+  identity, no workload-zone Vault settings and, until WI-4, no network
+  (`.docs/execution_lifecycle/contracts.md`, section 6)
 
 **Explicit non-ownership**
 

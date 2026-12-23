@@ -1426,6 +1426,9 @@ type submitStackOptions struct {
 	// stack's default artifact. Unset, that artifact declares none and ES
 	// admits no caller mount against it.
 	mountTargets []string
+	// agentProfile, when it is enabled, is ES's agent runtime profile, and
+	// the stack's callers may use it.
+	agentProfile esconfig.AgentRuntimeProfileConfig
 }
 
 func (opts submitStackOptions) nomadHarnessOptions() nomadHarnessOptions {
@@ -1872,6 +1875,7 @@ func startSubmitStackWithOptions(t *testing.T, opts submitStackOptions) *submitS
 			RuntimeIdentityTmpfsSize:   opts.runtimeIdentityTmpfsSize,
 			RuntimeSupportBinary:       runtimeSupportBinary,
 			SPIREWorkloadAPISocketPath: mockSPIRE.socketPath,
+			RuntimeProfiles:            esconfig.RuntimeProfilesConfig{Agent: opts.agentProfile},
 		},
 	}
 	if opts.nomadESConfig != nil {
