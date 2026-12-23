@@ -95,6 +95,8 @@ type refusal struct {
 	status  int
 	code    string // empty for a plain HTTP error
 	message string
+	// noLine says that the ledger of the run takes no line about it.
+	noLine bool
 }
 
 func refuse(status int, code, format string, values ...any) *refusal {
@@ -109,14 +111,28 @@ func (f *refusal) write(w http.ResponseWriter) {
 	anthropicmessages.WriteError(w, f.status, f.code+": "+f.message)
 }
 
-func recordRefusal(err error) *refusal {
+// refusedByStore is the refusal for an error of the store. reservation is what
+// the request asked for, if it came that far.
+func (d *Door) refusedByStore(err error, reservation contract.Amount) *refusal {
 	var record *spend.RecordError
-	if errors.As(err, &record) && record.Permanent {
+	var no *refusal
+	switch {
+	case errors.Is(err, spend.ErrTooManyRequests):
+		return refuse(http.StatusTooManyRequests, tooManyRequests, "this run already has %d requests in progress; wait for one to end", spend.MaxConcurrentRequests)
+	case errors.Is(err, spend.ErrSpendLimit):
+		return refuse(http.StatusForbidden, spendLimitReached, "the most this request can cost, %s US dollars, does not fit under what is left of the run's cap; ask for less output or start a run with a higher cap", reservation)
+	case errors.Is(err, spend.ErrRunToken):
+		d.refusedTokens.Add(1)
+		no = refuse(http.StatusForbidden, runTokenRefused, "no allowance in force on this lane has this run token; start a new run")
+	case errors.As(err, &record) && record.Permanent:
 		// spend has logged it, once.
-		return refuse(http.StatusForbidden, spendRecordUnavailable, "the spend record of this run is damaged; start a new run")
+		no = refuse(http.StatusForbidden, spendRecordUnavailable, "the spend record of this run is damaged; start a new run")
+	default:
+		log.Printf("mags: %v", err)
+		no = refuse(http.StatusServiceUnavailable, spendRecordUnavailable, "the spend record of this run cannot be read or written now; try again later")
 	}
-	log.Printf("mags: %v", err)
-	return refuse(http.StatusServiceUnavailable, spendRecordUnavailable, "the spend record of this run cannot be read or written now; try again later")
+	no.noLine = true
+	return no
 }
 
 // answerWriter gives the run a limited time to take each piece of an answer.
@@ -155,45 +171,26 @@ func (d *Door) ServeHTTP(plain http.ResponseWriter, r *http.Request) {
 	if request != nil {
 		defer request.Close()
 	}
+	ctx := r.Context()
 	var asked spend.Asked
-	switch {
-	case err == nil:
-	case errors.Is(err, spend.ErrRunToken):
-		d.refusedTokens.Add(1)
-		refuse(http.StatusForbidden, runTokenRefused, "no allowance in force on this lane has this run token; start a new run").write(w)
-		return
-	case errors.Is(err, spend.ErrTooManyRequests):
-		no := refuse(http.StatusTooManyRequests, tooManyRequests, "this run already has %d requests in progress; wait for one to end", spend.MaxConcurrentRequests)
-		request.Refuse(asked, no.status, no.code)
-		no.write(w)
-		return
-	default:
-		recordRefusal(err).write(w)
-		return
+	var order order
+	var no *refusal
+	if err == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, min(d.limits.request, request.EndsAt().Sub(request.Start())))
+		defer cancel()
+		if order, no = d.prepare(ctx, plain, r, request, &asked); no == nil {
+			err = request.Reserve(asked, order.reservation)
+		}
 	}
-
-	left := min(d.limits.request, request.EndsAt().Sub(request.Start()))
-	ctx, cancel := context.WithTimeout(r.Context(), left)
-	defer cancel()
-	order, no := d.prepare(ctx, plain, r, request, &asked)
+	if err != nil {
+		no = d.refusedByStore(err, order.reservation)
+	}
 	if no != nil {
-		request.Refuse(asked, no.status, no.code)
+		if !no.noLine {
+			request.Refuse(asked, no.status, no.code)
+		}
 		no.write(w)
-		return
-	}
-	switch err := request.Reserve(asked, order.reservation); {
-	case err == nil:
-	case errors.Is(err, spend.ErrSpendLimit):
-		no := refuse(http.StatusForbidden, spendLimitReached, "the most this request can cost, %s US dollars, does not fit under what is left of the run's cap; ask for less output or start a run with a higher cap", order.reservation)
-		request.Refuse(asked, no.status, no.code)
-		no.write(w)
-		return
-	case errors.Is(err, spend.ErrRunToken):
-		d.refusedTokens.Add(1)
-		refuse(http.StatusForbidden, runTokenRefused, "the allowance of this run has ended; start a new run").write(w)
-		return
-	default:
-		recordRefusal(err).write(w)
 		return
 	}
 	d.pass(ctx, w, r, request, order)
@@ -227,10 +224,8 @@ func (d *Door) prepare(ctx context.Context, w http.ResponseWriter, r *http.Reque
 		// The server closes a connection with a body that is not read whole.
 		return order{}, refuse(http.StatusRequestTimeout, "", "the body did not arrive whole and in time")
 	}
-	// Nothing but the end of the connection is left to read. The server
-	// waits for it and then ends the context of the request. An error here
-	// means that it has come.
-	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+	// From here on the server waits for the end of the connection, without a
+	// deadline, and then ends the context of the request.
 
 	select {
 	case d.checks <- struct{}{}:

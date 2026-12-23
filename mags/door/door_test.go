@@ -708,7 +708,7 @@ func TestAnotherRequestEndsTheAllowanceFirst(t *testing.T) {
 		return time.Now()
 	}
 	status, _, body, err := f.do(f.request(strings.NewReader(smallBody)))
-	if err != nil || status != 403 || !strings.Contains(body, runTokenRefused+": the allowance of this run has ended") {
+	if err != nil || status != 403 || !strings.Contains(body, runTokenRefused+": no allowance in force ") {
 		t.Errorf("%d %s, %v", status, body, err)
 	}
 	if records := f.ledger(); f.door.RefusedTokens() != 1 || len(f.requests()) != 1 || len(records) != 2 {
@@ -825,6 +825,27 @@ func TestAnAnswerMayTakeLongerThanTheBody(t *testing.T) {
 	})
 	if status, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
 		t.Fatalf("%d, %v", status, err)
+	}
+}
+
+func TestARequestThatWaitsTooLongForItsCheck(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.doors.limits.request = 300 * time.Millisecond
+	for range cap(f.doors.checks) {
+		f.doors.checks <- struct{}{}
+	}
+	status, header, body, err := f.do(f.request(strings.NewReader(smallBody)))
+	if err != nil || status != 408 || header.Get("Content-Type") != "text/plain; charset=utf-8" || body != "the request took too long\n" {
+		t.Errorf("%d %v %s, %v", status, header, body, err)
+	}
+	if got := f.last(1); got.Event != "refused" || got.Status != 408 || got.Refusal != "" || got.RequestBytes != int64(len(smallBody)) {
+		t.Errorf("ledger line %+v", got)
+	}
+	<-f.doors.checks
+	if status, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
+		t.Errorf("with a place for its check: %d, %v", status, err)
 	}
 }
 
@@ -1113,7 +1134,7 @@ func TestADoorNeedsDeadlines(t *testing.T) {
 func TestAnyErrorOfTheRecordIsTemporaryUnlessItSaysSo(t *testing.T) {
 	t.Parallel()
 
-	if got := recordRefusal(errors.New("x")); got.status != 503 {
+	if got := new(Doors).Lane("agents").refusedByStore(errors.New("x"), 0); got.status != 503 || !got.noLine {
 		t.Errorf("%+v", got)
 	}
 }

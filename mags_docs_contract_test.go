@@ -126,6 +126,10 @@ func TestTheSectionsAboutMAGSAreDocumented(t *testing.T) {
 		"| `internal/exactkeys` | Cross-cutting check of JSON config files for ES and MAGS: refuses a key repeated in one object and a key that differs from its field in letter case only | Support layer only; which files a service holds to it stays service-local |",
 		"| service contract packages (`ars/contract`, `egs/contract`, `mags/contract`) | The types of a service-owned contract that another service's code reads: ARS's registration and discovery records, EGS's signed runtime-trust payload with its canonical bytes, and MAGS's allowance, run token, and price table",
 	)
+	assertContainsAll(t, "contracts MAGS", compactText(mustRead(t, ".docs/system_overview/contracts.md")),
+		"Define once what \"authenticated SPIFFE caller identity\" means for every current service boundary: ARS, AGS, EGS, CGS, ES, and MAGS.",
+		"- Each service owns its authorization: ARS read prefixes and its writer path, AGS and ES configured prefixes, EGS's fixed caller list, MAGS's one caller,",
+	)
 	assertContainsAll(t, "README MAGS", compactText(mustRead(t, "README.md")),
 		"Each of the six services in this repository (ARS, AGS, EGS, CGS, ES and MAGS) requires mutual TLS on every connection from another service or an operator.",
 		"| MAGS (Model Access Governance Service) | The way from a run to a model API. Holds the vendor keys, lets a run use only the models it was given, and stops it at its spending cap. No run uses it yet: ES gives no run a way to it. |",
