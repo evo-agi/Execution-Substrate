@@ -52,6 +52,7 @@ unit_file() {
 }
 expects() { [[ "$name $given" == "$name $1" ]] || { echo "unexpected $name $given"; exit 99; }; }
 given=$*
+known() { [[ -d "$fake/units/$1" || -n $(unit_file "$1") ]]; }
 case $name in
   systemctl)
     case $1 in
@@ -65,6 +66,7 @@ case $name in
               program=$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$root$file")
               echo "{ path=$program ; argv[]=$program agent -config /etc/nomad.d ; ignore_errors=no }"
             fi ;;
+          LoadState) if known "$2"; then echo loaded; else echo not-found; fi ;;
           MainPID) cat "$fake/units/$2/$4" 2>/dev/null || echo 0 ;;
           *) cat "$fake/units/$2/$4" 2>/dev/null ;;
         esac
@@ -73,6 +75,7 @@ case $name in
         log "systemctl $*"
         for unit in "$@"; do :; done
         [[ $unit == *.* ]] || unit=$unit.service
+        known "$unit" || { echo "Failed to $1 $unit: Unit $unit not loaded."; exit 5; }
         [[ -e "$fake/fails/$1-$unit" ]] && ends "$1-$unit"
         mkdir -p "$fake/units/$unit"
         case $1 in
@@ -632,6 +635,33 @@ func TestHostUpdatesUpgradeRefusesBeforeItChangesAnything(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The setup installs Nomad before ES, so a host may have no ES to stop.
+func TestHostUpdatesOnAHostWithoutES(t *testing.T) {
+	t.Parallel()
+	h := newUpdatesHost(t)
+	for _, name := range []string{"/fake/units/es.service", "/etc/execution-substrate"} {
+		if err := os.RemoveAll(h.path(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := h.files()
+	h.write("/fake/on/dpkg", "#!/bin/bash\necho 'purge refused' >'"+h.path("/fake/fails/dpkg")+"'\n", 0o755)
+	output, code, log := h.run("upgrade-nomad")
+	wantHostUpdates(t, output, code, 1, "purge refused", "Nomad 2.1.1 did not pass, and Nomad 2.0.0 is back")
+	restart := []string{"systemctl stop nomad", "systemctl daemon-reload", "systemctl reenable nomad", "systemctl start nomad"}
+	h.wantLog(log, append([]string{nomadArchive, "systemctl stop nomad", "dpkg --purge nomad"}, restart...)...)
+	if after := h.files(); after != before {
+		t.Fatalf("the host has\n%s\nwant\n%s", after, before)
+	}
+	output, code, log = h.run("rollback-nomad", "--backup-dir", h.backup())
+	wantHostUpdates(t, output, code, 0, "the rollback is complete")
+	h.wantLog(log, restart...)
+	h.replaced("docker", "10", replacedLibrary, "/usr/bin/dockerd")
+	output, code, log = h.run("run-window")
+	wantHostUpdates(t, output, code, 0, "restarted docker")
+	h.wantLog(log, "systemctl restart docker")
 }
 
 // Whatever fails once the old Nomad is replaced, the upgrade puts it back.

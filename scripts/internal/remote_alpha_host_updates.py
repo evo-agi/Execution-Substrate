@@ -378,6 +378,8 @@ def stop_es():
 
 def stop(*names):
     for name in names:
+        if unit(name, "LoadState") == "not-found":
+            continue  # a host that has no ES yet
         systemctl("stop", name)
         if unit(name, "ActiveState") not in ("inactive", "failed"):
             raise Failed(f"{name} did not stop")
