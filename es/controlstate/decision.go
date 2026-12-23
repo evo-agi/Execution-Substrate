@@ -3,6 +3,7 @@ package controlstate
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -57,7 +58,7 @@ const (
 )
 
 // Decision is one admission decision, without what the record adds to it: its
-// schema, its place in the chain, the installation and the time.
+// schema, its place in the chain, the installation, the time and the salt.
 type Decision struct {
 	Operation string `json:"operation"`
 	Outcome   string `json:"outcome"`
@@ -157,6 +158,9 @@ type decisionEntry struct {
 	Previous     string               `json:"previous"`
 	Installation decisionInstallation `json:"installation"`
 	Time         string               `json:"time"`
+	// Salt is 128 random bits. An entry's hash goes into ES's log and may go
+	// further: without the salt nobody can test a guess at the entry against it.
+	Salt string `json:"salt"`
 	Decision
 }
 
@@ -270,7 +274,9 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 			}
 			previous = sha256.Sum256(entry)
 		}
-		entry, err := encodeDecision(installation, held.Last+1, previous, s.now(), decision)
+		var salt [16]byte
+		rand.Read(salt[:]) // never fails: Go ends the program instead
+		entry, err := encodeDecision(installation, held.Last+1, previous, s.now(), salt, decision)
 		if err != nil {
 			return err
 		}
@@ -416,13 +422,14 @@ func (d Decision) check() error {
 }
 
 // encodeDecision returns the bytes of the entry that stores decision.
-func encodeDecision(installation Installation, sequence int64, previous [32]byte, now time.Time, decision Decision) ([]byte, error) {
+func encodeDecision(installation Installation, sequence int64, previous [32]byte, now time.Time, salt [16]byte, decision Decision) ([]byte, error) {
 	entry, err := json.Marshal(decisionEntry{
 		Schema:       decisionSchemaID{Name: DecisionSchemaName, Version: DecisionSchemaVersion},
 		Sequence:     sequence,
 		Previous:     DigestText(previous),
 		Installation: decisionInstallation{ID: hex.EncodeToString(installation.ID[:]), Epoch: installation.Epoch},
 		Time:         now.UTC().Format(decisionTimeFormat),
+		Salt:         hex.EncodeToString(salt[:]),
 		Decision:     decision,
 	})
 	if err != nil {

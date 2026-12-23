@@ -47,6 +47,7 @@ type recordedEntry struct {
 		Epoch int64  `json:"epoch"`
 	} `json:"installation"`
 	Time string `json:"time"`
+	Salt string `json:"salt"`
 	controlstate.Decision
 }
 

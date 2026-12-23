@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -62,6 +63,17 @@ func decisionsOf(t *testing.T, record DecisionRecord, after int64) []StoredDecis
 	return all
 }
 
+// saltOf returns the salt of a stored entry: 32 lowercase hexadecimal digits
+// right after its time.
+func saltOf(t *testing.T, stored StoredDecision) string {
+	t.Helper()
+	found := regexp.MustCompile(`"time":"[0-9TZ:.-]{24}","salt":"([0-9a-f]{32})","operation":"`).FindSubmatch(stored.Entry)
+	if found == nil {
+		t.Fatalf("the entry has no salt: %s", stored.Entry)
+	}
+	return string(found[1])
+}
+
 func sequencesOf(entries []StoredDecision) string {
 	var out []string
 	for _, entry := range entries {
@@ -103,7 +115,7 @@ func (c recordConformance) run(t *testing.T) {
 		if len(entries) != 3 {
 			t.Fatalf("the record holds %d entries", len(entries))
 		}
-		previous := [32]byte{}
+		previous, salts := [32]byte{}, map[string]bool{}
 		for i, want := range []StoredDecision{first, second, stored} {
 			got := entries[i]
 			if got.Sequence != int64(i+1) || got.Sequence != want.Sequence || got.Hash != want.Hash || string(got.Entry) != string(want.Entry) {
@@ -118,6 +130,11 @@ func (c recordConformance) run(t *testing.T) {
 				t.Fatalf("entry %d is %s, want it to start with %s", i+1, got.Entry, start)
 			}
 			previous = got.Hash
+			salt := saltOf(t, got)
+			if salts[salt] || strings.Trim(salt, "0") == "" {
+				t.Fatalf("entry %d has the salt %q, which is not its own", i+1, salt)
+			}
+			salts[salt] = true
 		}
 		if got := sequencesOf(decisionsOf(t, record, 1)); got != "2 3" {
 			t.Fatalf("the entries after 1 are %q", got)
@@ -313,7 +330,8 @@ func TestAnEntryIsWrittenInTheDocumentedFormat(t *testing.T) {
 	installation := Installation{ID: [32]byte{0xab, 31: 0xcd}, Epoch: 2}
 	digest := func(letter string) string { return "sha256:" + strings.Repeat(letter, 64) }
 	at := time.Date(2026, 12, 24, 10, 4, 5, 6_999_999, time.FixedZone("five behind", -5*3600))
-	full, err := encodeDecision(installation, 7, [32]byte{0x01, 31: 0x02}, at, Decision{
+	salt := [16]byte{0xa0, 15: 0x0b}
+	full, err := encodeDecision(installation, 7, [32]byte{0x01, 31: 0x02}, at, salt, Decision{
 		Operation: DecisionSubmit, Outcome: DecisionRefuse, Stage: "trust_recheck",
 		Answer:  &DecisionAnswer{Status: 403, Code: "artifact_revoked", Message: "artifact is revoked"},
 		Run:     &DecisionRun{ID: "run-0123456789abcdef"},
@@ -335,6 +353,7 @@ func TestAnEntryIsWrittenInTheDocumentedFormat(t *testing.T) {
 	want := `{"schema":{"name":"execution-substrate.admission-decision","version":"v2"},"sequence":7,` +
 		`"previous":"sha256:01` + strings.Repeat("0", 60) + `02",` +
 		`"installation":{"id":"ab` + strings.Repeat("0", 60) + `cd","epoch":2},"time":"2026-12-24T15:04:05.006Z",` +
+		`"salt":"a0` + strings.Repeat("0", 28) + `0b",` +
 		`"operation":"submit","outcome":"refuse","stage":"trust_recheck",` +
 		`"answer":{"status":403,"code":"artifact_revoked","message":"artifact is revoked"},` +
 		`"run":{"id":"run-0123456789abcdef"},"caller":"spiffe://example.org/agent/caller",` +
@@ -349,13 +368,14 @@ func TestAnEntryIsWrittenInTheDocumentedFormat(t *testing.T) {
 	if string(full) != want {
 		t.Fatalf("the entry is\n%s\nwant\n%s", full, want)
 	}
-	least, err := encodeDecision(installation, 1, [32]byte{}, at, Decision{Operation: DecisionPrepare, Outcome: DecisionAdmit})
+	least, err := encodeDecision(installation, 1, [32]byte{}, at, salt, Decision{Operation: DecisionPrepare, Outcome: DecisionAdmit})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want = `{"schema":{"name":"execution-substrate.admission-decision","version":"v2"},"sequence":1,` +
 		`"previous":"sha256:` + strings.Repeat("0", 64) + `",` +
 		`"installation":{"id":"ab` + strings.Repeat("0", 60) + `cd","epoch":2},"time":"2026-12-24T15:04:05.006Z",` +
+		`"salt":"a0` + strings.Repeat("0", 28) + `0b",` +
 		`"operation":"prepare","outcome":"admit","request":{}}`
 	if string(least) != want {
 		t.Fatalf("the least entry is\n%s\nwant\n%s", least, want)

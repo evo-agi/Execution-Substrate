@@ -40,6 +40,7 @@ var decisionRecordContract = []string{
 	"| `previous` | The SHA-256 of the exact bytes of the entry before, written as `sha256:` and 64 hexadecimal digits; 64 zeros in entry 1. |",
 	"| `installation` | `id` and `epoch` of the installation that wrote the entry (`.docs/system_overview/configuration.md`, ES, \"state\"). |",
 	"| `time` | When ES wrote the entry, by its host's clock, in UTC to the millisecond, such as `2026-12-24T15:04:05.006Z`. |",
+	"| `salt` | 128 random bits, drawn anew for each entry, as 32 hexadecimal digits. Someone who has only an entry's hash cannot test a guess at the entry against it. |",
 	"| `operation` | `prepare` or `submit`. |",
 	"| `outcome` | `admit`, `refuse` or `unknown`. |",
 	"| `stage` | Where ES stopped (below). Not in an admit. |",
@@ -102,6 +103,14 @@ var decisionRecordContract = []string{
 	"- When ES cannot tell whether the disk holds an entry, as after a disk error at the last sync of a write or a disk that was full at that moment, the record takes no further entry, and ES answers every `:prepare` and `:submit` as above, until it is restarted: free the disk or check it, then restart ES.",
 	"- A full record is refused in the same way until the owner trims it.",
 	"- A caller that leaves before the answer does not keep its request out of the record.",
+	"### Showing a decision to others",
+	"- An entry is private: it names callers, publishers and artifacts. ES signs none and sends none anywhere. " +
+		"Only the entry's number, hash, operation, outcome and trace ID go into ES's log.",
+	"- An entry is checked as a whole, so a copy with a field taken out no longer fits its hash, and would not fit a signature over it either. " +
+		"A statement about a decision that is signed or shown to others is therefore a document of its own. " +
+		"It holds only the fields that its readers may see, and can name the entry by its hash. ES makes no such document yet.",
+	"- The `salt` stays private with the entry. " +
+		"So do `request.digest` and `config.digest`: each is a digest, without a salt, of text that is private, and a guess at that text can be tested against it.",
 	"### Limits",
 	"- The record proves nothing by itself against someone who can write the database, which is the user ES runs as, and root: they can write a whole new record that adds up. " +
 		"A hash kept elsewhere, in a printed copy or in logs on another host, shows it.",
@@ -130,7 +139,7 @@ var decisionRecordProcedures = []string{
 	"- Read the record of admission decisions with ES stopped, as the user ES runs as: `es state decisions -config <es.json> > <file>`. " +
 		"It writes the entries to standard output as they are stored, the oldest first, one JSON object on each line, and then one line to standard error that names the installation, its epoch, the first and the last entry, and the hash of the last. " +
 		"With `-after <n>` it writes only the entries after number `<n>`, and fails when the record ends before `<n>`. " +
-		"It checks the whole record as it reads, and fails on one that does not add up.",
+		"It checks the whole record as it reads, and fails on one that does not add up. Keep the file where only you can read it: it is as private as the record.",
 	"- Remove old entries only from a record you have printed, and keep that copy on another host. " +
 		"With ES stopped, run `es state trim-decisions -config <es.json> -through <n> -hash <hash>`, which removes the entries up to number `<n>`. " +
 		"`<hash>` is the `previous` value of the entry after `<n>` in your copy. " +
