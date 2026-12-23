@@ -273,6 +273,31 @@ func TestTheConnectLimitDoesNotCutAnAnswer(t *testing.T) {
 	}
 }
 
+// The stand-in ends its answer in order when the client hangs up, which
+// reaches the client in about one of four tries.
+func TestAnAnswerThatIsCutOffNeverLooksWhole(t *testing.T) {
+	t.Parallel()
+
+	client := standin.Start(t, standin.Host, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "piece")
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+	})).Client()
+	cutOff := errors.New("cut off")
+	for range 100 {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		answer, err := client.Post(ctx, url, header(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.AfterFunc(time.Millisecond, func() { cancel(cutOff) })
+		if text, err := io.ReadAll(answer.Body); string(text) != "piece" || !errors.Is(err, cutOff) {
+			t.Fatalf("%q, %v", text, err)
+		}
+		answer.Body.Close()
+	}
+}
+
 func TestSilenceEndsAnAnswer(t *testing.T) {
 	t.Parallel()
 

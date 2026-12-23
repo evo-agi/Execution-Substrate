@@ -224,14 +224,13 @@ func (d *Door) prepare(ctx context.Context, w http.ResponseWriter, r *http.Reque
 	case httpx.BodyTooLarge(err):
 		return order{}, refuse(http.StatusRequestEntityTooLarge, requestTooLarge, "the body is longer than %d bytes; send a shorter one", maxBodyBytes)
 	default:
-		w.Header().Set("Connection", "close")
+		// The server closes a connection with a body that is not read whole.
 		return order{}, refuse(http.StatusRequestTimeout, "", "the body did not arrive whole and in time")
 	}
 	// Nothing but the end of the connection is left to read. The server
-	// waits for it and then ends the context of the request.
-	if err := http.NewResponseController(w).SetReadDeadline(time.Time{}); err != nil {
-		return order{}, refuse(http.StatusRequestTimeout, "", "the connection is gone")
-	}
+	// waits for it and then ends the context of the request. An error here
+	// means that it has come.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 
 	select {
 	case d.checks <- struct{}{}:

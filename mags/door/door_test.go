@@ -2,18 +2,22 @@ package door
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httptrace"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -379,6 +383,39 @@ func TestRefusalsBeforeTheReservation(t *testing.T) {
 	}
 }
 
+func TestTheMostOutputOfAModel(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	if status, _, body, err := f.do(f.request(strings.NewReader(strings.Replace(smallBody, "1000", "128000", 1)))); err != nil || status != 200 {
+		t.Errorf("%d %s, %v", status, body, err)
+	}
+}
+
+func TestAModelWithoutACurrentPrice(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.doors.now = func() time.Time { return time.Now().AddDate(10, 0, 0) }
+	f.refuses("an old price", f.request(strings.NewReader(smallBody)), 403, "permission_error", modelNotAllowed)
+	if got := f.last(1); got.Event != "refused" || got.Model != model {
+		t.Errorf("ledger line %+v", got)
+	}
+}
+
+func TestAnAnswerMaySayThatItIsNotCompressed(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.answerWith(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "identity")
+		streams(startEvent+deltaEvent+stopEvent)(w, r)
+	})
+	if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 || body != startEvent+deltaEvent+stopEvent {
+		t.Errorf("%d %s, %v", status, body, err)
+	}
+}
+
 func TestARunTokenThatIsRefusedLeavesACount(t *testing.T) {
 	t.Parallel()
 
@@ -581,6 +618,11 @@ func TestAnswersThatAreChargedInFull(t *testing.T) {
 			_ = http.NewResponseController(w).Flush()
 			panic(http.ErrAbortHandler)
 		}, 200, startEvent, true, "", ""},
+		{"a broken answer of another model", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, strings.Replace(startEvent, model, "claude-opus-5-6", 1))
+			_ = http.NewResponseController(w).Flush()
+			panic(http.ErrAbortHandler)
+		}, 200, strings.Replace(startEvent, model, "claude-opus-5-6", 1), true, "", "unknown price: model"},
 		{"no answer", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, 502, "", false, vendorUnreachable, ""},
 		{"a compressed answer", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Encoding", "gzip")
@@ -617,6 +659,14 @@ func TestAnswersThatAreChargedInFull(t *testing.T) {
 			if got.ChargedUSD != reserved || got.Status != test.status || got.Refusal != test.refusal || got.EndsAllowance != test.ends {
 				t.Errorf("ledger line %+v", got)
 			}
+			vendorModel := ""
+			if test.status == 200 && strings.Contains(test.body, "message_start") {
+				_, vendorModel, _ = strings.Cut(test.body, `"model":"`)
+				vendorModel, _, _ = strings.Cut(vendorModel, `"`)
+			}
+			if got.Vendor.Model != vendorModel {
+				t.Errorf("the model of the vendor is %q in the ledger, want %q", got.Vendor.Model, vendorModel)
+			}
 			if len(f.requests()) != 1 {
 				t.Errorf("%d requests went to the vendor", len(f.requests()))
 			}
@@ -639,6 +689,31 @@ func TestAChargeAboveTheReservationEndsTheAllowance(t *testing.T) {
 		t.Errorf("ledger line %+v", got)
 	}
 	f.refuses("the next request", f.request(strings.NewReader(smallBody)), 403, "permission_error", runTokenRefused)
+}
+
+// An allowance can end between the start of a request and its reservation.
+func TestAnotherRequestEndsTheAllowanceFirst(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.answerWith(streams(startEvent + strings.Replace(deltaEvent, "20", "20000", 1) + stopEvent))
+	var began atomic.Bool
+	// The door asks for the time when it looks up the price.
+	f.doors.now = func() time.Time {
+		if began.CompareAndSwap(false, true) {
+			if status, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
+				t.Errorf("the other request: %d, %v", status, err)
+			}
+		}
+		return time.Now()
+	}
+	status, _, body, err := f.do(f.request(strings.NewReader(smallBody)))
+	if err != nil || status != 403 || !strings.Contains(body, runTokenRefused+": the allowance of this run has ended") {
+		t.Errorf("%d %s, %v", status, body, err)
+	}
+	if records := f.ledger(); f.door.RefusedTokens() != 1 || len(f.requests()) != 1 || len(records) != 2 {
+		t.Errorf("%d refused tokens, %d requests to the vendor, ledger %+v", f.door.RefusedTokens(), len(f.requests()), records)
+	}
 }
 
 func TestNothingIsChargedWhenNothingWasSent(t *testing.T) {
@@ -691,7 +766,7 @@ func TestARunThatHangsUpPaysInFull(t *testing.T) {
 				t.Fatal("the request to the vendor goes on")
 			}
 			got := f.last(1)
-			if got.ChargedUSD != reserved || got.Refusal != "" || (first == "") != (got.Status == 0) {
+			if got.ChargedUSD != reserved || got.Refusal != "" || (first == "") != (got.Status == 0) || (first == "") != (got.Vendor.Model == "") {
 				t.Errorf("ledger line %+v", got)
 			}
 		})
@@ -730,8 +805,8 @@ func TestABodyThatComesTooSlowly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer answer.Body.Close()
-	if body, _ := io.ReadAll(answer.Body); answer.StatusCode != 408 || !answer.Close || !strings.Contains(string(body), "in time") {
-		t.Errorf("%d %s", answer.StatusCode, body)
+	if body, _ := io.ReadAll(answer.Body); answer.StatusCode != 408 || !answer.Close || answer.Header.Get("Content-Type") != "text/plain; charset=utf-8" || string(body) != "the body did not arrive whole and in time\n" {
+		t.Errorf("%d %v %s", answer.StatusCode, answer.Header, body)
 	}
 	if got := f.last(1); got.Event != "refused" || got.Status != 408 || got.Refusal != "" {
 		t.Errorf("ledger line %+v", got)
@@ -912,6 +987,127 @@ func TestCloseWaitsForRequests(t *testing.T) {
 	if records := f.ledger(); len(records) != 2 {
 		t.Errorf("ledger %+v", records)
 	}
+}
+
+// Without t.Parallel, no other test writes to the log.
+func TestWhatOnlyTheLogSays(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+
+	hello := func(f *fixture) { _, _, _, _ = f.do(f.request(strings.NewReader(smallBody))) }
+	for _, test := range []struct {
+		name string
+		do   func(*fixture)
+		want []string // how each line of MAGS starts, in order
+	}{
+		{"a ledger that cannot be written", func(f *fixture) {
+			if err := os.MkdirAll(filepath.Join(f.folder, "state", "runs", runID, "ledger.jsonl.new", "x"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			hello(f)
+		}, []string{"write the ledger of " + runID + ": "}},
+		{"no current price", func(f *fixture) {
+			f.doors.now = func() time.Time { return time.Now().AddDate(10, 0, 0) }
+			hello(f)
+		}, []string{"the price of model \"" + model + "\" was valid until "}},
+		{"no key", func(f *fixture) {
+			if err := os.Remove(filepath.Join(f.folder, "keys", contract.AnthropicMessages, "dev")); err != nil {
+				t.Fatal(err)
+			}
+			hello(f)
+		}, []string{"the vendor key anthropic-messages/dev is unavailable: "}},
+		{"no answer", func(f *fixture) {
+			f.answerWith(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+			hello(f)
+		}, []string{"request to anthropic-messages: "}},
+		{"a compressed answer", func(f *fixture) {
+			f.answerWith(func(w http.ResponseWriter, _ *http.Request) { w.Header().Set("Content-Encoding", "gzip") })
+			hello(f)
+		}, []string{`anthropic-messages answered with status 200 and content encoding "gzip", which MAGS cannot pass on`}},
+		{"a broken answer", func(f *fixture) {
+			f.answerWith(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, startEvent)
+				_ = http.NewResponseController(w).Flush()
+				panic(http.ErrAbortHandler)
+			})
+			hello(f)
+		}, []string{"a request of " + runID + " is charged in full: the answer broke off", "the answer of anthropic-messages broke off: "}},
+		{"an unknown price", func(f *fixture) {
+			f.answerWith(streams(strings.Replace(startEvent, model, "claude-opus-5-6", 1) + deltaEvent + stopEvent))
+			hello(f)
+		}, []string{"the allowance of " + runID + " ends: unknown price: model"}},
+		{"a request that goes well", hello, nil},
+	} {
+		f := newFixture(t)
+		test.do(f)
+		f.doors.Close()
+		text := logged.String()
+		logged.Reset()
+		if strings.Contains(text, vendorKey) || strings.Contains(text, f.token) || strings.Contains(text, "Hello") {
+			t.Errorf("%s: the log holds a key, a token or a body: %s", test.name, text)
+		}
+		var got []string
+		for line := range strings.Lines(text) {
+			if _, line, ok := strings.Cut(line, " mags: "); ok {
+				got = append(got, line)
+			}
+		}
+		if len(got) != len(test.want) {
+			t.Errorf("%s: the log says %q, want %q", test.name, got, test.want)
+			continue
+		}
+		for i, want := range test.want {
+			if !strings.HasPrefix(got[i], want) {
+				t.Errorf("%s: the log says %q, want %q", test.name, got[i], want)
+			}
+		}
+	}
+}
+
+// deadlines is an answer that notes its write deadlines.
+type deadlines struct {
+	http.ResponseWriter
+	set []time.Time
+}
+
+func (d *deadlines) SetWriteDeadline(deadline time.Time) error {
+	d.set = append(d.set, deadline)
+	return nil
+}
+
+func TestEveryPieceGetsItsOwnTime(t *testing.T) {
+	t.Parallel()
+
+	noted := &deadlines{ResponseWriter: httptest.NewRecorder()}
+	w := answerWriter{ResponseWriter: noted, control: http.NewResponseController(noted), limit: time.Hour}
+	before := time.Now()
+	w.WriteHeader(200)
+	for range 2 {
+		if _, err := w.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(noted.set) != 3 {
+		t.Fatalf("%d deadlines", len(noted.set))
+	}
+	for _, deadline := range noted.set {
+		if left := deadline.Sub(before); left < time.Hour || left > time.Hour+time.Minute {
+			t.Errorf("a deadline in %v", left)
+		}
+	}
+}
+
+func TestADoorNeedsDeadlines(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	defer func() {
+		if recover() == nil {
+			t.Error("a door serves a connection without deadlines")
+		}
+	}()
+	f.door.ServeHTTP(httptest.NewRecorder(), f.request(strings.NewReader(smallBody)))
 }
 
 func TestAnyErrorOfTheRecordIsTemporaryUnlessItSaysSo(t *testing.T) {

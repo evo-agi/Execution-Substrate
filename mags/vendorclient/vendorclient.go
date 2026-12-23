@@ -130,15 +130,17 @@ func (c *Client) Post(ctx context.Context, url string, header http.Header, body 
 		return nil, err
 	}
 	answer.Body = &answerBody{
-		ReadCloser: answer.Body, cancel: cancel, limit: c.silence,
+		ReadCloser: answer.Body, ctx: ctx, cancel: cancel, limit: c.silence,
 		silence: time.AfterFunc(c.silence, func() { cancel(errSilence) }),
 	}
 	return answer, nil
 }
 
-// answerBody is the body of an answer. It fails when a read waits too long.
+// answerBody is the body of an answer. It fails when a read waits too long,
+// and it never ends in order once its request is cancelled.
 type answerBody struct {
 	io.ReadCloser
+	ctx     context.Context
 	cancel  context.CancelCauseFunc
 	limit   time.Duration
 	silence *time.Timer
@@ -148,6 +150,11 @@ func (b *answerBody) Read(p []byte) (int, error) {
 	b.silence.Reset(b.limit)
 	n, err := b.ReadCloser.Read(p)
 	b.silence.Stop()
+	// A vendor that sees the connection close can still end its answer in
+	// order, and the transport may read that end first.
+	if cause := context.Cause(b.ctx); err != nil && cause != nil {
+		err = cause
+	}
 	return n, err
 }
 

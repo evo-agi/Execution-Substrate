@@ -10,21 +10,33 @@ import (
 	"time"
 )
 
-type embedded struct {
+type Embedded struct {
 	Promoted string `json:"promoted"`
-	Name     string `json:"name"` // hidden by the outer field
+	Name     inner  `json:"name"` // hidden by the outer field
+	Object   string `json:"object"`
 }
+
+type Pointed struct {
+	Behind string `json:"behind"`
+}
+
+type Tagged struct{}
+
+type Text string
 
 type inner struct {
 	Key string `json:"key"`
 }
 
 type document struct {
-	embedded
-	Name     string `json:"name"`
-	Untagged int
-	Skipped  string           `json:"-"`
+	Name string `json:"name"`
+	Embedded
+	*Pointed
+	Tagged `json:"tagged"`
+	Text
+	Untagged inner
 	Dash     string           `json:"-,"`
+	Skipped  inner            `json:"-"`
 	Object   *inner           `json:"object"`
 	List     []inner          `json:"list"`
 	Fixed    [2]inner         `json:"fixed"`
@@ -42,7 +54,7 @@ func TestCheck(t *testing.T) {
 		name, document string
 		refusal        string // empty when the document is accepted
 	}{
-		{"every kind of field", `{"promoted":"a","name":"b","Untagged":1,"-":"c","object":{"key":"d"},"list":[{"key":"e"},{"key":"f"}],
+		{"every kind of field", `{"promoted":"a","name":"b","Untagged":{"key":"j"},"-":"c","object":{"key":"d"},"list":[{"key":"e"},{"key":"f"}],
 			"fixed":[{"key":"g"},{}],"map":{"one":{"key":"h"},"One":{"key":"i"}},"bytes":"aGk=","time":"2026-12-23T00:00:00Z","raw":{"a":1,"a":2}}`, ""},
 		{"an empty object", `{}`, ""},
 		{"null in place of an object and a list", `{"object":null,"list":null,"map": null }`, ""},
@@ -58,9 +70,12 @@ func TestCheck(t *testing.T) {
 		{"another letter case in an array", `{"fixed":[{"Key":"a"}]}`, `fixed[0]: the key "Key" must be spelled exactly "key"`},
 		{"a repeated key in a map", `{"map":{"one":{},"one":{}}}`, `map: the key "one" appears more than once`},
 		{"another letter case in a map's value", `{"map":{"one":{"Key":"a"}}}`, `map.one: the key "Key" must be spelled exactly "key"`},
+		{"another letter case in a map's second value", `{"map":{"one":{},"two":{"Key":"a"}}}`, `map.two: the key "Key" must be spelled exactly "key"`},
 		{"a list in place of an object", `{"object":[]}`, `object: not a JSON object`},
 		{"a list in place of a map", `{"map":[]}`, `map: not a JSON object`},
 		{"an object in place of a list", `{"list":{}}`, `list: `},
+		{"a key that is no string", `{1:2}`, `the top level: `},
+		{"a value that is no JSON", `{"name":x}`, `the top level: `},
 	} {
 		err := Check([]byte(test.document), document{})
 		switch {
@@ -79,15 +94,25 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+// Fields names the keys that encoding/json writes.
 func TestFields(t *testing.T) {
 	t.Parallel()
 
-	fields := Fields(reflect.TypeOf(document{}))
-	names := strings.Join(slices.Sorted(maps.Keys(fields)), " ")
-	if want := "- Untagged bytes fixed list map name object promoted raw time"; names != want {
-		t.Errorf("fields %q, want %q", names, want)
+	written, err := json.Marshal(document{Pointed: &Pointed{}, Raw: json.RawMessage("1")})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if fields["object"] != reflect.TypeOf(&inner{}) || fields["promoted"] == nil {
-		t.Errorf("fields %v", fields)
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(written, &keys); err != nil {
+		t.Fatal(err)
+	}
+	fields := Fields(reflect.TypeOf(document{}))
+	if got, want := slices.Sorted(maps.Keys(fields)), slices.Sorted(maps.Keys(keys)); !slices.Equal(got, want) || len(want) != 14 {
+		t.Errorf("fields %q, want %q", got, want)
+	}
+	for key, want := range map[string]any{"name": "", "-": "", "object": &inner{}, "promoted": "", "Untagged": inner{}} {
+		if fields[key] != reflect.TypeOf(want) {
+			t.Errorf("%s has the type %v", key, fields[key])
+		}
 	}
 }

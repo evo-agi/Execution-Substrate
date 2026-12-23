@@ -208,6 +208,7 @@ func TestTextBytesCoverWhatAVendorCanAdd(t *testing.T) {
 		{`{"name":"n","text":"` + "\u2126" + `"}`, 0},
 		// Every value and name of a free part can gain two separators.
 		{`{"name":"n","free":1}`, 2},
+		{`{"free":1,"name":"n"}`, 2},
 		{`{"name":"n","free":[1,2]}`, 6},
 		{`{"name":"n","free":{"a":1}}`, 6},
 		{`{"name":"n","json":"x"}`, 2},
