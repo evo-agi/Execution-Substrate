@@ -363,6 +363,8 @@ func (c Config) Validate() error {
 		if err := validateNomadTokenFilePlacement(c.Nomad.TokenFile, c.Execution); err != nil {
 			return err
 		}
+	} else if field := c.submitOnlyFieldSet(); field != "" {
+		return fmt.Errorf("%s is set, but submit is not configured: configure submit, or remove the field", field)
 	}
 	// The EGS and Nomad timeout sum rule above runs first, so a submit
 	// configuration above both limits gets that rule's refusal.
@@ -936,4 +938,24 @@ func (c Config) SubmitConfigured() bool {
 		strings.TrimSpace(c.Execution.RuntimeSupportBinary) != "" ||
 		strings.TrimSpace(c.Execution.SPIREWorkloadAPISocketPath) != "" ||
 		c.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled
+}
+
+// submitOnlyFieldSet names the first field that only submit uses when submit
+// is not configured, or "" when none is set. None of these fields makes submit
+// configured by itself.
+func (c Config) submitOnlyFieldSet() string {
+	for _, field := range []struct {
+		name string
+		set  bool
+	}{
+		{"execution.retained_result_auth.store_id", c.Execution.RetainedResultAuth.StoreID != ""},
+		{"execution.retained_result_auth.key_id", c.Execution.RetainedResultAuth.KeyID != ""},
+		{"execution.retained_result_auth.key_file", c.Execution.RetainedResultAuth.KeyFile != ""},
+		{"execution.runtime_identity_tmpfs_size", c.Execution.RuntimeIdentityTmpfsSize != 0},
+	} {
+		if field.set {
+			return field.name
+		}
+	}
+	return ""
 }

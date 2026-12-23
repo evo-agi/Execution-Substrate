@@ -1476,6 +1476,88 @@ func TestNomadTokenFileAloneMakesSubmitConfigured(t *testing.T) {
 	}
 }
 
+// These fields are for submit only. ES refuses to start when submit is not
+// configured and one of them is set, rather than starting with submit off and
+// saying nothing. None of them makes submit configured by itself.
+func TestConfigValidateRefusesSubmitOnlyFieldsWhenSubmitIsNotConfigured(t *testing.T) {
+	const refusalSuffix = " is set, but submit is not configured: configure submit, or remove the field"
+	for _, tc := range []struct {
+		name string
+		edit func(*Config)
+		want bool
+	}{
+		{"execution.retained_result_auth.store_id", func(c *Config) { c.Execution.RetainedResultAuth.StoreID = "test_store" }, true},
+		{"execution.retained_result_auth.key_id", func(c *Config) { c.Execution.RetainedResultAuth.KeyID = "test_key" }, true},
+		{"execution.retained_result_auth.key_file", func(c *Config) { c.Execution.RetainedResultAuth.KeyFile = "/external/private/retained-result-auth/key" }, true},
+		{"execution.runtime_identity_tmpfs_size", func(c *Config) { c.Execution.RuntimeIdentityTmpfsSize = 2 << 20 }, true},
+		{"prepare-only without them", func(c *Config) {}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			if cfg.SubmitConfigured() {
+				t.Fatal("control: the base test configuration must not submit")
+			}
+			tc.edit(&cfg)
+			if cfg.SubmitConfigured() {
+				t.Fatalf("setting %s made the configuration submit-configured", tc.name)
+			}
+			err := cfg.Validate()
+			if !tc.want {
+				if err != nil {
+					t.Fatalf("prepare-only configuration without submit-only fields refused: %v", err)
+				}
+				return
+			}
+			want := tc.name + refusalSuffix
+			if err == nil || err.Error() != want {
+				t.Fatalf("Validate = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+func TestConfigLoadHandlesEmptyMalformedAndWrongTypeSubmitOnlyFields(t *testing.T) {
+	loadWithExecution := func(t *testing.T, execution string) (Config, error) {
+		t.Helper()
+		document := strings.Replace(validTestConfigJSON(), `"workload_vault_auth": {`, `"execution": `+execution+`, "workload_vault_auth": {`, 1)
+		if document == validTestConfigJSON() {
+			t.Fatal("control: could not add execution to the test config")
+		}
+		path := filepath.Join(t.TempDir(), "es.json")
+		if err := os.WriteFile(path, []byte(document), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+
+	cfg, err := loadWithExecution(t, `{"retained_result_auth":{"store_id":"","key_id":"","key_file":""},"runtime_identity_tmpfs_size":0}`)
+	if err != nil {
+		t.Fatalf("empty submit-only fields refused: %v", err)
+	}
+	if cfg.SubmitConfigured() {
+		t.Fatal("empty submit-only fields made the configuration submit-configured")
+	}
+
+	if _, err := loadWithExecution(t, `{"retained_result_auth":`); err == nil || !strings.HasPrefix(err.Error(), "decode config: ") {
+		t.Fatalf("malformed execution config: got %v, want a decode error", err)
+	}
+	for _, tc := range []struct {
+		name      string
+		execution string
+	}{
+		{"store_id as number", `{"retained_result_auth":{"store_id":7}}`},
+		{"key_id as list", `{"retained_result_auth":{"key_id":["test_key"]}}`},
+		{"key_file as object", `{"retained_result_auth":{"key_file":{"path":"/external/private/key"}}}`},
+		{"runtime_identity_tmpfs_size as string", `{"runtime_identity_tmpfs_size":"1024"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := loadWithExecution(t, tc.execution); err == nil || !strings.HasPrefix(err.Error(), "decode config: ") {
+				t.Fatalf("Load = %v, want a decode error", err)
+			}
+		})
+	}
+}
+
 func TestNomadTokenFileMustBeACleanAbsolutePathWithANonRootParent(t *testing.T) {
 	for _, path := range []string{
 		"relative/token",
