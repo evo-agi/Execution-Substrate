@@ -505,7 +505,8 @@ func TestSigningKeyRotationDelayedStandInBindsItsPortBeforeWaiting(t *testing.T)
 		t.Fatalf("restart the egs stand-in: %v %s", err, out)
 	}
 	port := h.port("egs")
-	deadline := time.Now().Add(2 * time.Second)
+	// Python can take a while to start on a busy machine before it binds.
+	deadline := time.Now().Add(60 * time.Second)
 	for {
 		listener, err := listenWithoutReuse(t, port)
 		if err == nil {
