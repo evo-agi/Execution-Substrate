@@ -114,19 +114,48 @@ func TestServiceFormatsNameNoAgentVendor(t *testing.T) {
 	if goFiles == 0 || configs == 0 {
 		t.Fatalf("read %d Go files and %d example configs, want some of each", goFiles, configs)
 	}
-	var places []string
-	for place := range found {
-		places = append(places, place)
+	for _, problem := range agentVendorProblems(found) {
+		t.Error(problem)
 	}
-	sort.Strings(places)
-	for _, place := range places {
-		if found[place] != agentVendorNamesAllowed[place].count {
-			t.Errorf("%s names an agent or its vendor %d times, want %d: ES's formats serve every vendor's agent; name what the field holds instead, or add the place to agentVendorNamesAllowed if no format gets it", place, found[place], agentVendorNamesAllowed[place].count)
+}
+
+// agentVendorProblems compares the mentions found with
+// agentVendorNamesAllowed: each place exactly as often as it is allowed, and
+// each allowed place still there.
+func agentVendorProblems(found map[string]int) []string {
+	var problems []string
+	for place, count := range found {
+		if count != agentVendorNamesAllowed[place].count {
+			problems = append(problems, fmt.Sprintf("%s names an agent or its vendor %d times, want %d: ES's formats serve every vendor's agent; name what the field holds instead, or add the place to agentVendorNamesAllowed if no format gets it", place, count, agentVendorNamesAllowed[place].count))
 		}
 	}
 	for place := range agentVendorNamesAllowed {
 		if found[place] == 0 {
-			t.Errorf("%s is gone: take it out of agentVendorNamesAllowed", place)
+			problems = append(problems, place+" is gone: take it out of agentVendorNamesAllowed")
+		}
+	}
+	sort.Strings(problems)
+	return problems
+}
+
+// TestAgentVendorProblemsFindsEachDifference shows that the guard above
+// refuses a new place, a second mention in an allowed place, and an allowed
+// place that is gone.
+func TestAgentVendorProblemsFindsEachDifference(t *testing.T) {
+	const codex, openai = `es/admission/service.go: "CODEX_"`, `es/admission/service.go: "OPENAI_"`
+	if problems := agentVendorProblems(map[string]int{codex: 1, openai: 1}); len(problems) != 0 {
+		t.Errorf("problems with the allowed places alone: %q", problems)
+	}
+	for _, tc := range []struct {
+		found map[string]int
+		want  string
+	}{
+		{map[string]int{codex: 1, openai: 1, "es/api/server.go: ClaudeRun": 1}, "es/api/server.go: ClaudeRun names an agent or its vendor 1 times, want 0"},
+		{map[string]int{codex: 2, openai: 1}, codex + " names an agent or its vendor 2 times, want 1"},
+		{map[string]int{codex: 1}, openai + " is gone"},
+	} {
+		if problems := agentVendorProblems(tc.found); len(problems) != 1 || !strings.HasPrefix(problems[0], tc.want) {
+			t.Errorf("agentVendorProblems(%v) = %q, want one that starts with %q", tc.found, problems, tc.want)
 		}
 	}
 }
