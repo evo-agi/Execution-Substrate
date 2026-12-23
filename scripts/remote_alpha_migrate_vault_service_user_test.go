@@ -656,6 +656,7 @@ func TestRemoteAlphaVaultServiceUserMigrationRefusesASwitchedOffVault(t *testing
 	const refusal = "vault is switched off; run sudo scripts/remote_alpha_identity_services.sh on --apply first"
 	off := []string{"REMOTE_ALPHA_TEST_VAULT_ACTIVE_STATE=inactive", "REMOTE_ALPHA_TEST_VAULT_UNIT_FILE_STATE=disabled"}
 	stopped := []string{"REMOTE_ALPHA_TEST_VAULT_ACTIVE_STATE=inactive"}
+	notAtBoot := []string{"REMOTE_ALPHA_TEST_VAULT_UNIT_FILE_STATE=disabled"}
 	for _, tc := range []struct {
 		name           string
 		check, apply   []string
@@ -664,6 +665,7 @@ func TestRemoteAlphaVaultServiceUserMigrationRefusesASwitchedOffVault(t *testing
 		{"switched off", off, off, false, false},
 		{"switched off after the check", nil, off, true, false},
 		{"stopped by itself", stopped, stopped, true, true},
+		{"running but not started at boot", notAtBoot, notAtBoot, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tmpDir := t.TempDir()
