@@ -71,7 +71,6 @@ func newClient(issuers *x509.CertPool, dial Dial) *Client {
 			DialContext:            dial,
 			TLSClientConfig:        &tls.Config{RootCAs: issuers, MinVersion: tls.VersionTLS12},
 			DisableKeepAlives:      true,
-			DisableCompression:     true,
 			ResponseHeaderTimeout:  firstAnswerTimeout,
 			MaxResponseHeaderBytes: maxAnswerHeaderBytes,
 			Protocols:              protocols,
@@ -105,6 +104,8 @@ func (c *Client) Post(ctx context.Context, url string, header http.Header, body 
 	// Without GetBody the transport cannot send the body again.
 	request.GetBody = nil
 	request.Header = header
+	// MAGS reads the answer as it passes. With this header set, the transport
+	// neither asks for compression nor undoes it.
 	request.Header.Set("Accept-Encoding", "identity")
 
 	var connected atomic.Bool
@@ -122,9 +123,6 @@ func (c *Client) Post(ctx context.Context, url string, header http.Header, body 
 
 	answer, err := c.transport.RoundTrip(request)
 	if err != nil {
-		if cause := context.Cause(ctx); cause != nil {
-			err = cause
-		}
 		cancel(nil)
 		if !connected.Load() {
 			return nil, &NotSentError{err: err}
@@ -132,7 +130,7 @@ func (c *Client) Post(ctx context.Context, url string, header http.Header, body 
 		return nil, err
 	}
 	answer.Body = &answerBody{
-		ReadCloser: answer.Body, ctx: ctx, cancel: cancel, limit: c.silence,
+		ReadCloser: answer.Body, cancel: cancel, limit: c.silence,
 		silence: time.AfterFunc(c.silence, func() { cancel(errSilence) }),
 	}
 	return answer, nil
@@ -141,7 +139,6 @@ func (c *Client) Post(ctx context.Context, url string, header http.Header, body 
 // answerBody is the body of an answer. It fails when a read waits too long.
 type answerBody struct {
 	io.ReadCloser
-	ctx     context.Context
 	cancel  context.CancelCauseFunc
 	limit   time.Duration
 	silence *time.Timer
@@ -151,11 +148,6 @@ func (b *answerBody) Read(p []byte) (int, error) {
 	b.silence.Reset(b.limit)
 	n, err := b.ReadCloser.Read(p)
 	b.silence.Stop()
-	if err != nil && err != io.EOF {
-		if cause := context.Cause(b.ctx); cause != nil {
-			err = cause
-		}
-	}
 	return n, err
 }
 

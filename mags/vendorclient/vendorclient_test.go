@@ -116,6 +116,12 @@ func TestNothingIsSentWithoutAVerifiedConnection(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+	if answer, err := right.Client().Post(t.Context(), "://", header(), nil); err == nil {
+		answer.Body.Close()
+		t.Error("an address that is none: an answer")
+	} else if !notSent(err) || !strings.Contains(err.Error(), "missing protocol scheme") {
+		t.Errorf("an address that is none: %v", err)
+	}
 }
 
 // The client that MAGS runs with refuses the stand-in even when the
