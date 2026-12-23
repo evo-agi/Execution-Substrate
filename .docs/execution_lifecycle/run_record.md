@@ -238,19 +238,20 @@ For Nomad this means:
 - An allocation has ended when Nomad reports its client status as `complete` or
   `failed`, or its task as `dead`, and Nomad saw its task end. Nomad did not see
   that when it started the task and reports no termination of it after its last
-  start, or reports one with exit code `0` and an error other than out of memory.
-  It then lost its connection to Docker, and the workload may still be running.
+  start, or reports one with exit code `0` and an error, whatever the error. It
+  may then have lost its connection to Docker, and the workload may still be
+  running or may have ended with another exit code.
 - That rule also holds for the answers of `status`, `logs` and `result`. As soon
   as [the lifecycle contracts](contracts.md), section 12, state it, they own it,
   and this page only repeats it in the same words.
-- Nomad does not find such a task again. The run gets no final report: its record
-  stays open while Nomad holds the job and is then closed without one, as
-  section 5 says.
+- Nomad does not find such a task again. The run gets no final report, even when
+  its workload ended well: its record stays open while Nomad holds the job and is
+  then closed without one, as section 5 says.
 - The report and the kept log are those of the allocation that ran the workload,
   and of the one created last when more than one did. An exit code counts only
-  when it is that of a start that ran the workload. When no allocation ran it,
-  the report is that of the one created last, and it says that the workload never
-  started, whatever Nomad calls the allocation.
+  when Nomad saw a start that ran the workload end with it. When no allocation
+  ran it, the report is that of the one created last, and it says that the
+  workload never started, whatever Nomad calls the allocation.
 - A `dead` job alone is no end. A job is `dead` as soon as Nomad is told to stop
   it, while its task can still run and write.
 - The end of the newest allocation alone is no end either. After Nomad lost
