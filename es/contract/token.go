@@ -12,7 +12,7 @@ import (
 const runTokenRandomBytes = 32
 
 // NewRunToken makes the run token of a run: its run ID, a dot, and 256 random
-// bits. MAGS finds the run's allowance by the run ID and compares the digest
+// bits. A door finds the run's allowance by the run ID and compares the digest
 // of the whole token.
 func NewRunToken(runID string) (string, error) {
 	if !ValidRunID(runID) {

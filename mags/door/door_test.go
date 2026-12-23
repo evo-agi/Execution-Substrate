@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	"execution-substrate/mags/contract"
+	"execution-substrate/es/contract"
 	"execution-substrate/mags/modelapi"
 	"execution-substrate/mags/spend"
 	"execution-substrate/mags/vendorclient"
@@ -76,6 +76,10 @@ func now() time.Time {
 
 var started = time.Now()
 
+func settings(cap string) []byte {
+	return []byte(`{"model_apis":[{"api":"anthropic-messages","key_name":"dev","models":["` + model + `","claude-haiku-5-5"]}],"max_run_spend_usd":"` + cap + `"}`)
+}
+
 func newFixture(t *testing.T, change ...func(*contract.Allowance)) *fixture {
 	t.Helper()
 	f := &fixture{t: t, folder: t.TempDir(), clock: now, vendor: streams(startEvent + deltaEvent + stopEvent)}
@@ -104,8 +108,7 @@ func newFixture(t *testing.T, change ...func(*contract.Allowance)) *fixture {
 	f.token = token
 	allowance := contract.Allowance{
 		Schema: contract.AllowanceSchema, Run: contract.Run{ID: runID, TokenDigest: contract.RunTokenDigest(token)}, Lane: "agents",
-		ModelAPIs:      []contract.ModelAPIAccess{{API: modelapi.AnthropicMessages, KeyName: "dev", Models: []string{model, "claude-haiku-5-5"}}},
-		MaxRunSpendUSD: "5.00", EndsAt: contract.FormatTime(now().Add(time.Hour)),
+		DoorSettings: settings("5.00"), EndsAt: contract.FormatTime(now().Add(time.Hour)),
 	}
 	for _, change := range change {
 		change(&allowance)
@@ -488,7 +491,7 @@ func TestAnotherLaneRefusesTheToken(t *testing.T) {
 func TestTheCapRefusesARequest(t *testing.T) {
 	t.Parallel()
 
-	f := newFixture(t, func(a *contract.Allowance) { a.MaxRunSpendUSD = "0.03" })
+	f := newFixture(t, func(a *contract.Allowance) { a.DoorSettings = settings("0.03") })
 	// The first is charged in full, and what is left does not hold a second.
 	f.answerWith(streams(startEvent))
 	if _, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil {

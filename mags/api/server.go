@@ -9,10 +9,11 @@ import (
 	"slices"
 	"time"
 
+	"execution-substrate/es/contract"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/httpx"
 	"execution-substrate/internal/observability"
-	"execution-substrate/mags/contract"
+	"execution-substrate/mags/modelaccess"
 	"execution-substrate/mags/modelapi"
 	"execution-substrate/mags/spend"
 	"execution-substrate/mags/vendorkeys"
@@ -79,14 +80,14 @@ func (s *Server) handleStoreAllowance(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := httpx.ReadBody(w, r, contract.MaxAllowanceBytes)
 	if httpx.BodyTooLarge(err) {
-		answer(w, http.StatusRequestEntityTooLarge, fmt.Errorf("the allowance is longer than %d bytes: list fewer models", contract.MaxAllowanceBytes))
+		answer(w, http.StatusRequestEntityTooLarge, fmt.Errorf("the allowance is longer than %d bytes: shorten door_settings", contract.MaxAllowanceBytes))
 		return
 	}
 	if err != nil {
 		answer(w, http.StatusBadRequest, errors.New("the body did not arrive whole: send it again"))
 		return
 	}
-	allowance, terms, err := contract.DecodeAllowance(body)
+	allowance, endsAt, err := contract.DecodeAllowance(body)
 	if err != nil {
 		answer(w, http.StatusBadRequest, err)
 		return
@@ -99,7 +100,7 @@ func (s *Server) handleStoreAllowance(w http.ResponseWriter, r *http.Request) {
 	// only, and its answer changes with the time.
 	var unfit error
 	created, err := s.store.Put(allowance, func() error {
-		unfit = s.checkNew(allowance, terms)
+		unfit = s.checkNew(allowance, endsAt)
 		return unfit
 	})
 	switch {
@@ -121,32 +122,36 @@ func (s *Server) handleStoreAllowance(w http.ResponseWriter, r *http.Request) {
 
 // checkNew refuses an allowance under which every request would be refused,
 // or that lasts too long.
-func (s *Server) checkNew(allowance contract.Allowance, terms contract.Terms) error {
+func (s *Server) checkNew(allowance contract.Allowance, endsAt time.Time) error {
 	now := s.now()
-	if !terms.EndsAt.After(now) {
+	if !endsAt.After(now) {
 		return fmt.Errorf("ends_at %s has passed: give a later time", allowance.EndsAt)
 	}
-	if terms.EndsAt.After(now.Add(contract.MaxAllowanceTime)) {
+	if endsAt.After(now.Add(contract.MaxAllowanceTime)) {
 		return fmt.Errorf("ends_at %s is more than %d days away: give an earlier time", allowance.EndsAt, contract.MaxAllowanceTime/(24*time.Hour))
 	}
 	if !slices.ContainsFunc(s.lanes, func(lane Lane) bool { return lane.Name == allowance.Lane }) {
 		return fmt.Errorf("MAGS has no lane %q: add it to lanes in the config of MAGS", allowance.Lane)
 	}
-	for _, access := range allowance.ModelAPIs {
-		if !slices.Contains(modelapi.Known, access.API) {
-			return fmt.Errorf("MAGS does not know the model API %q: use one of %q", access.API, modelapi.Known)
+	access, err := modelaccess.Parse(allowance.DoorSettings)
+	if err != nil {
+		return err
+	}
+	for _, api := range access.ModelAPIs {
+		if !slices.Contains(modelapi.Known, api.API) {
+			return fmt.Errorf("MAGS does not know the model API %q: use one of %q", api.API, modelapi.Known)
 		}
-		for _, model := range access.Models {
-			if _, err := modelapi.PriceOf(access.API, model, now); err != nil {
+		for _, model := range api.Models {
+			if _, err := modelapi.PriceOf(api.API, model, now); err != nil {
 				return err
 			}
 		}
-		if _, err := s.keys.Read(access.API, access.KeyName); err != nil {
+		if _, err := s.keys.Read(api.API, api.KeyName); err != nil {
 			if vendorkeys.Missing(err) {
-				return fmt.Errorf("MAGS has no key %q for %s: import it with mags key import", access.KeyName, access.API)
+				return fmt.Errorf("MAGS has no key %q for %s: import it with mags key import", api.KeyName, api.API)
 			}
-			log.Printf("mags: the vendor key %s/%s is unavailable: %v", access.API, access.KeyName, err)
-			return fmt.Errorf("MAGS cannot use the key %q for %s: import it again with mags key import", access.KeyName, access.API)
+			log.Printf("mags: the vendor key %s/%s is unavailable: %v", api.API, api.KeyName, err)
+			return fmt.Errorf("MAGS cannot use the key %q for %s: import it again with mags key import", api.KeyName, api.API)
 		}
 	}
 	return nil

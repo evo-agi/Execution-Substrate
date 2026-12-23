@@ -327,8 +327,8 @@ var f1PartMarkers = map[string][]string{
 	// MAGS (WI-4b) has landed; this is the part in which a run gets a lane
 	// with a door.
 	"egress lanes for runs (WI-4c, WI-4d)": {
-		"EXEC_MODEL_API_URL",
-		"EXEC_MODEL_API_TOKEN",
+		"EXEC_DOOR_URL",
+		"EXEC_DOOR_TOKEN",
 	},
 }
 

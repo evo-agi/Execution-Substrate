@@ -22,8 +22,9 @@ import (
 	"syscall"
 	"time"
 
-	"execution-substrate/mags/contract"
+	"execution-substrate/es/contract"
 	"execution-substrate/mags/durable"
+	"execution-substrate/mags/modelaccess"
 )
 
 const (
@@ -196,7 +197,7 @@ func (s *Store) ledgerRoom(runID string) int64 {
 	}
 	// A crash can leave a ledger without its allowance.
 	if encoded != nil {
-		if _, terms, err := contract.DecodeAllowance(encoded); err != nil || s.now().Before(terms.EndsAt) {
+		if _, endsAt, err := contract.DecodeAllowance(encoded); err != nil || s.now().Before(endsAt) {
 			return MaxLedgerBytes
 		}
 	}
@@ -216,7 +217,7 @@ func (s *Store) forgetEnded() {
 	now := s.now()
 	for id, r := range s.runs {
 		r.mu.Lock()
-		if !now.Before(r.terms.EndsAt) && r.active == 0 && r.settle() {
+		if !now.Before(r.endsAt) && r.active == 0 && r.settle() {
 			r.forgotten = true
 			r.closeLedger()
 			delete(s.runs, id)
@@ -262,21 +263,22 @@ func (s *Store) find(runID string) (*run, error) {
 		if err == nil && encoded == nil {
 			return nil, nil
 		}
-		var allowance contract.Allowance
-		var terms contract.Terms
+		r = &run{store: s, folder: s.runFolder(runID)}
 		if err == nil {
-			allowance, terms, err = contract.DecodeAllowance(encoded)
+			r.allowance, r.endsAt, err = contract.DecodeAllowance(encoded)
 		}
-		if err == nil && allowance.Run.ID != runID {
+		if err == nil && r.allowance.Run.ID != runID {
 			err = errors.New("it is for another run")
 		}
-		r = &run{store: s, folder: s.runFolder(runID), allowance: allowance, terms: terms}
+		if err == nil {
+			r.access, err = modelaccess.Parse(r.allowance.DoorSettings)
+		}
 		if err != nil {
 			r.unreadable = &RecordError{Permanent: true, err: fmt.Errorf("the allowance of %s is damaged: %w", runID, err)}
 			log.Printf("mags: %v", r.unreadable)
 		}
 	}
-	if r.unreadable == nil && !s.now().Before(r.terms.EndsAt) {
+	if r.unreadable == nil && !s.now().Before(r.endsAt) {
 		return nil, nil
 	}
 	s.runs[runID] = r

@@ -2,14 +2,12 @@ package modelapi
 
 import (
 	"math"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"execution-substrate/internal/testutil"
-	"execution-substrate/mags/contract"
+	"execution-substrate/mags/money"
 )
 
 var testNow = time.Date(2026, time.December, 23, 12, 0, 0, 0, time.UTC)
@@ -44,11 +42,11 @@ func TestThePriceTableHoldsTheVendorsPrices(t *testing.T) {
 			continue
 		}
 		for i, tier := range tiers {
-			perMillion := func(price contract.Amount) float64 { return float64(price) * 1e6 / 1e9 }
+			perMillion := func(price money.Amount) float64 { return float64(price) * 1e6 / 1e9 }
 			got := row.Tiers[i]
 			for _, price := range []struct {
 				name string
-				got  contract.Amount
+				got  money.Amount
 				want float64
 			}{
 				{"input", got.Prices.Input, tier.input}, {"5-minute write", got.Prices.CacheWrite5m, tier.write5m},
@@ -101,7 +99,7 @@ func TestTheReservationIsTheMostARequestCanCost(t *testing.T) {
 		text      int64
 		tools     bool
 		maxOutput int64
-		want      contract.Amount
+		want      money.Amount
 	}{
 		{"text and output", sonnet, 1_000, false, 100, 5_096*2_500 + 100*10_000},
 		{"tools", sonnet, 1_000, true, 100, 5_382*2_500 + 100*10_000},
@@ -136,7 +134,7 @@ func TestTheChargeUsesTheTierOfAllInputTogether(t *testing.T) {
 		t.Fatal(err)
 	}
 	low := TokenCounts{Input: 40_000, CacheWrite5m: 30_000, CacheWrite1h: 20_000, CacheRead: 10_000, Output: 7}
-	if got, want := haiku.Charge(low), contract.Amount(40_000*100+30_000*125+20_000*200+10_000*10+7*500); got != want {
+	if got, want := haiku.Charge(low), money.Amount(40_000*100+30_000*125+20_000*200+10_000*10+7*500); got != want {
 		t.Errorf("at the limit: %d, want %d", got, want)
 	}
 	for _, more := range []func(*TokenCounts){
@@ -145,7 +143,7 @@ func TestTheChargeUsesTheTierOfAllInputTogether(t *testing.T) {
 	} {
 		high := low
 		more(&high)
-		want := contract.Amount(high.Input*500 + high.CacheWrite5m*625 + high.CacheWrite1h*1_000 + high.CacheRead*50 + high.Output*2_500)
+		want := money.Amount(high.Input*500 + high.CacheWrite5m*625 + high.CacheWrite1h*1_000 + high.CacheRead*50 + high.Output*2_500)
 		if got := haiku.Charge(high); got != want {
 			t.Errorf("above the limit: %+v costs %d, want %d", high, got, want)
 		}
@@ -164,41 +162,5 @@ func TestTheUnpublishedPromptOnTheContractPage(t *testing.T) {
 	testutil.ContainsAll(t, page, testutil.Compact(testutil.Read(t, page)), "MAGS takes 4,096 tokens.")
 	if UnpublishedPromptTokens != 4_096 {
 		t.Errorf("the code takes %d tokens", UnpublishedPromptTokens)
-	}
-}
-
-// ES reads mags/contract and no other package of MAGS
-// (service_layout_test.go). So a model or a price there would make ES depend
-// on a list that goes out of date.
-func TestTheContractWithESNamesNoModelAndNoPrice(t *testing.T) {
-	t.Parallel()
-
-	names := []string{"anthropic", "claude", "price"}
-	names = append(names, Known...)
-	for _, row := range priceTable {
-		names = append(names, row.API, row.Model)
-	}
-	files, err := filepath.Glob(testutil.Path("mags/contract/*.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	read := 0
-	for _, file := range files {
-		if strings.HasSuffix(file, "_test.go") {
-			continue
-		}
-		read++
-		content, err := os.ReadFile(file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, name := range names {
-			if strings.Contains(strings.ToLower(string(content)), name) {
-				t.Errorf("%s names %q, which only MAGS may know: move it to mags/modelapi", file, name)
-			}
-		}
-	}
-	if read < 3 {
-		t.Errorf("read %d files of mags/contract", read)
 	}
 }

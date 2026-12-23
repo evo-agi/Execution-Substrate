@@ -1,4 +1,6 @@
-package contract
+// Package money holds amounts of US dollars: what a request costs, and the cap
+// of a run.
+package money
 
 import (
 	"fmt"
@@ -13,8 +15,8 @@ type Amount int64
 
 const dollar Amount = 1_000_000_000
 
-// MaxRunSpend is the highest cap an allowance may carry.
-const MaxRunSpend = 1_000_000 * dollar
+// maxSpendCap is the highest cap of a run.
+const maxSpendCap = 1_000_000 * dollar
 
 var spendCapPattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,6})\.[0-9]{2}$`)
 
@@ -27,8 +29,8 @@ func ParseSpendCap(text string) (Amount, error) {
 	// This cannot fail: the pattern leaves at most nine digits.
 	cents, _ := strconv.ParseInt(strings.Replace(text, ".", "", 1), 10, 64)
 	amount := Amount(cents) * (dollar / 100)
-	if amount <= 0 || amount > MaxRunSpend {
-		return 0, fmt.Errorf("max_run_spend_usd %q must be more than 0.00 and at most %d.00", text, MaxRunSpend/dollar)
+	if amount <= 0 || amount > maxSpendCap {
+		return 0, fmt.Errorf("max_run_spend_usd %q must be more than 0.00 and at most %d.00", text, maxSpendCap/dollar)
 	}
 	return amount, nil
 }

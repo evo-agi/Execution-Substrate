@@ -7,8 +7,9 @@ import (
 	"fmt"
 	"regexp"
 
-	"execution-substrate/mags/contract"
+	"execution-substrate/es/contract"
 	"execution-substrate/mags/modelapi"
+	"execution-substrate/mags/money"
 )
 
 // LedgerSchema is the format of a ledger.
@@ -56,14 +57,14 @@ type line struct {
 	Model        string `json:"model,omitempty"`
 	RequestBytes *int64 `json:"request_bytes,omitempty"`
 
-	ReservedUSD *contract.Amount `json:"reserved_usd,omitempty"`
+	ReservedUSD *money.Amount `json:"reserved_usd,omitempty"`
 
 	Status        int                   `json:"status,omitempty"`
 	Refusal       string                `json:"refusal,omitempty"`
 	ResponseBytes *int64                `json:"response_bytes,omitempty"`
 	Vendor        *vendorAnswer         `json:"vendor,omitempty"`
 	Tokens        *modelapi.TokenCounts `json:"tokens,omitempty"`
-	ChargedUSD    *contract.Amount      `json:"charged_usd,omitempty"`
+	ChargedUSD    *money.Amount         `json:"charged_usd,omitempty"`
 	// EndsAllowance says why this request ended the run's allowance.
 	EndsAllowance string `json:"ends_allowance,omitempty"`
 }
@@ -104,13 +105,13 @@ func recordableVendor(model, requestID string) *vendorAnswer {
 
 // account is what a ledger adds up to.
 type account struct {
-	requests int                     // the number of the last request
-	spent    contract.Amount         // the charges of ended requests
-	open     map[int]contract.Amount // the reservations of requests without an end
-	ended    bool                    // a request ended the allowance
+	requests int                  // the number of the last request
+	spent    money.Amount         // the charges of ended requests
+	open     map[int]money.Amount // the reservations of requests without an end
+	ended    bool                 // a request ended the allowance
 }
 
-func (a *account) committed() contract.Amount {
+func (a *account) committed() money.Amount {
 	total := a.spent
 	for _, reserved := range a.open {
 		total += reserved
@@ -155,7 +156,7 @@ func (a *account) apply(l line) error {
 // but a last line that a crash cut off, which is the only damage it accepts.
 func readLedger(content []byte, runID, lane string) (*account, []byte, error) {
 	whole := content[:bytes.LastIndexByte(content, '\n')+1]
-	result := &account{open: map[int]contract.Amount{}}
+	result := &account{open: map[int]money.Amount{}}
 	if len(content)-len(whole) >= MaxLineBytes {
 		return nil, nil, errors.New("its last line is longer than any that MAGS writes")
 	}

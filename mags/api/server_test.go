@@ -16,8 +16,8 @@ import (
 	"testing/iotest"
 	"time"
 
+	"execution-substrate/es/contract"
 	"execution-substrate/internal/callerauth/callerauthtest"
-	"execution-substrate/mags/contract"
 	"execution-substrate/mags/modelapi"
 	"execution-substrate/mags/spend"
 	"execution-substrate/mags/vendorkeys"
@@ -69,8 +69,8 @@ func newFixture(t *testing.T, maxBytes int64) *fixture {
 func allowance(change ...func(*contract.Allowance)) string {
 	a := contract.Allowance{
 		Schema: contract.AllowanceSchema, Run: contract.Run{ID: runID, TokenDigest: "sha256:" + strings.Repeat("0a", 32)}, Lane: "agents",
-		ModelAPIs:      []contract.ModelAPIAccess{{API: modelapi.AnthropicMessages, KeyName: "dev", Models: []string{"claude-sonnet-5-5"}}},
-		MaxRunSpendUSD: "5.00", EndsAt: contract.FormatTime(testNow.Add(time.Hour)),
+		DoorSettings: []byte(`{"model_apis":[{"api":"anthropic-messages","key_name":"dev","models":["claude-sonnet-5-5"]}],"max_run_spend_usd":"5.00"}`),
+		EndsAt:       contract.FormatTime(testNow.Add(time.Hour)),
 	}
 	for _, change := range change {
 		change(&a)
@@ -80,6 +80,16 @@ func allowance(change ...func(*contract.Allowance)) string {
 		panic(err)
 	}
 	return string(encoded)
+}
+
+// settings changes one text in the door settings of an allowance.
+func settings(old, new string) func(*contract.Allowance) {
+	return func(a *contract.Allowance) {
+		if bytes.Count(a.DoorSettings, []byte(old)) != 1 {
+			panic("the settings do not have this once: " + old)
+		}
+		a.DoorSettings = bytes.Replace(a.DoorSettings, []byte(old), []byte(new), 1)
+	}
 }
 
 func (f *fixture) put(path, body string) (int, string) {
@@ -144,7 +154,7 @@ func TestAnAllowanceIsStoredOnce(t *testing.T) {
 	if status, body := f.put(target, allowance()); status != http.StatusOK || body != "" {
 		t.Fatalf("%d %s", status, body)
 	}
-	status, body := f.put(target, allowance(func(a *contract.Allowance) { a.MaxRunSpendUSD = "50.00" }))
+	status, body := f.put(target, allowance(settings("5.00", "50.00")))
 	if status != http.StatusConflict || !strings.Contains(body, "already has another allowance") {
 		t.Fatalf("%d %s", status, body)
 	}
@@ -164,13 +174,15 @@ func TestAnAllowanceThatMAGSCannotServe(t *testing.T) {
 		"not JSON":          {target, `x`, "not JSON", 400},
 		"another spelling":  {target, " " + allowance(), "one accepted encoding", 400},
 		"another run":       {"/v1/allowances/run-ffffffffffffffff", allowance(), "names another run", 400},
-		"too long":          {target, allowance() + strings.Repeat(" ", contract.MaxAllowanceBytes), "longer than 16384 bytes", 413},
+		"too long":          {target, allowance() + strings.Repeat(" ", contract.MaxAllowanceBytes), "longer than 16384 bytes: shorten door_settings", 413},
 		"ends now":          {target, allowance(func(a *contract.Allowance) { a.EndsAt = contract.FormatTime(testNow) }), "has passed", 400},
 		"ends too late":     {target, allowance(func(a *contract.Allowance) { a.EndsAt = contract.FormatTime(testNow.Add(7*24*time.Hour + time.Second)) }), "more than 7 days away", 400},
 		"an unknown lane":   {target, allowance(func(a *contract.Allowance) { a.Lane = "other" }), `no lane \"other\"`, 400},
-		"an unknown API":    {target, allowance(func(a *contract.Allowance) { a.ModelAPIs[0].API = "other" }), `does not know the model API \"other\": use one of [\"anthropic-messages\"]`, 400},
-		"an unknown model":  {target, allowance(func(a *contract.Allowance) { a.ModelAPIs[0].Models = []string{"claude-sonnet-5-5", "other"} }), `\"other\"`, 400},
-		"a key that is not": {target, allowance(func(a *contract.Allowance) { a.ModelAPIs[0].KeyName = "other" }), `no key \"other\"`, 400},
+		"an unknown API":    {target, allowance(settings("anthropic-messages", "other")), `does not know the model API \"other\": use one of [\"anthropic-messages\"]`, 400},
+		"an unknown model":  {target, allowance(settings(`-5-5"`, `-5-5","other"`)), `\"other\"`, 400},
+		"a key that is not": {target, allowance(settings(`"dev"`, `"other"`)), `no key \"other\"`, 400},
+		"no settings":       {target, allowance(func(a *contract.Allowance) { a.DoorSettings = []byte("{}") }), "model_apis is empty", 400},
+		"a field unknown":   {target, allowance(settings(`{"model_apis"`, `{"tools":[],"model_apis"`)), `door_settings: unknown key \"tools\"`, 400},
 	} {
 		f := newFixture(t, 1<<40)
 		status, body := f.put(test.path, test.body)

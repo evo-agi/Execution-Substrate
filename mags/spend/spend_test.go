@@ -15,8 +15,9 @@ import (
 	"testing/iotest"
 	"time"
 
-	"execution-substrate/mags/contract"
+	"execution-substrate/es/contract"
 	"execution-substrate/mags/modelapi"
+	"execution-substrate/mags/money"
 )
 
 const (
@@ -56,6 +57,9 @@ type fixture struct {
 	token  string
 }
 
+// settings let a run spend 5 dollars on the model of these tests.
+const settings = `{"model_apis":[{"api":"anthropic-messages","key_name":"dev","models":["` + model + `"]}],"max_run_spend_usd":"5.00"}`
+
 func allowanceFor(t *testing.T, id string) (contract.Allowance, string) {
 	t.Helper()
 	token, err := contract.NewRunToken(id)
@@ -64,8 +68,7 @@ func allowanceFor(t *testing.T, id string) (contract.Allowance, string) {
 	}
 	return contract.Allowance{
 		Schema: contract.AllowanceSchema, Run: contract.Run{ID: id, TokenDigest: contract.RunTokenDigest(token)}, Lane: "agents",
-		ModelAPIs:      []contract.ModelAPIAccess{{API: modelapi.AnthropicMessages, KeyName: "dev", Models: []string{model}}},
-		MaxRunSpendUSD: "5.00", EndsAt: "2026-12-23T13:00:00Z",
+		DoorSettings: []byte(settings), EndsAt: "2026-12-23T13:00:00Z",
 	}, token
 }
 
@@ -124,7 +127,7 @@ func (f *fixture) begin() *Request {
 	return request
 }
 
-func (f *fixture) reserve(amount contract.Amount) *Request {
+func (f *fixture) reserve(amount money.Amount) *Request {
 	f.t.Helper()
 	request := f.begin()
 	if err := request.Reserve(asked, amount); err != nil {
@@ -140,7 +143,7 @@ func (f *fixture) refusesToken(why string) {
 	}
 }
 
-const usd = contract.Amount(1_000_000_000)
+const usd = money.Amount(1_000_000_000)
 
 func TestTheLinesOfALedger(t *testing.T) {
 	t.Parallel()
@@ -212,7 +215,7 @@ func TestTheCapHoldsForWhatIsSpentAndReserved(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	refuses := func(amount contract.Amount) {
+	refuses := func(amount money.Amount) {
 		t.Helper()
 		request := f.begin()
 		defer request.Close()
@@ -308,8 +311,8 @@ func TestWhichTokenIsAccepted(t *testing.T) {
 		}
 	}
 	request := f.begin()
-	if request.Allowance().Run.ID != runID || !request.Start().Equal(f.clock.now()) || !request.EndsAt().Equal(f.clock.now().Add(time.Hour)) {
-		t.Errorf("request of %+v from %v to %v", request.Allowance(), request.Start(), request.EndsAt())
+	if api, ok := request.Access().To(modelapi.AnthropicMessages); !ok || api.KeyName != "dev" || request.RunID() != runID || !request.Start().Equal(f.clock.now()) || !request.EndsAt().Equal(f.clock.now().Add(time.Hour)) {
+		t.Errorf("request of %s with %+v from %v to %v", request.RunID(), request.Access(), request.Start(), request.EndsAt())
 	}
 	if strings.Count(f.ledger(), "\n") != 1 {
 		t.Errorf("a refused token left a line: %s", f.ledger())
@@ -534,6 +537,9 @@ func TestADamagedAllowanceRefusesItsRun(t *testing.T) {
 		"another format": {func(path string, encoded []byte) error {
 			return os.WriteFile(path, bytes.Replace(encoded, []byte(`"v1"`), []byte(`"v2"`), 1), 0o600)
 		}, "/v2 is not"},
+		"settings that MAGS does not have": {func(path string, encoded []byte) error {
+			return os.WriteFile(path, bytes.Replace(encoded, []byte("max_run_spend_usd"), []byte("max_run_spend_eur"), 1), 0o600)
+		}, `door_settings: unknown key "max_run_spend_eur"`},
 		"another run": {func(path string, encoded []byte) error {
 			return os.WriteFile(path, bytes.Replace(encoded, []byte(runID), []byte("run-ffffffffffffffff"), 1), 0o600)
 		}, "it is for another run"},
@@ -799,7 +805,7 @@ func TestAReservationIsOnDiskBeforeItIsGiven(t *testing.T) {
 
 	f := newFixture(t)
 	request := f.begin()
-	var synced contract.Amount
+	var synced money.Amount
 	f.store.sync = func(file *os.File) error {
 		// The whole line is written by now.
 		sums, whole, err := readLedger([]byte(f.ledger()), runID, "agents")
@@ -927,7 +933,7 @@ func TestVendorTextThatIsNotPlainIsLeftOut(t *testing.T) {
 func TestTheLongestLineFits(t *testing.T) {
 	t.Parallel()
 
-	most := contract.Amount(999_999_999_999_999_999)
+	most := money.Amount(999_999_999_999_999_999)
 	bytes, duration := int64(1)<<62, int64(1)<<62
 	for _, l := range []line{
 		{Event: eventReserved, Request: MaxRequests, StartedAt: "2026-12-23T12:00:00Z", ModelAPI: modelapi.AnthropicMessages, Path: "/v1/messages", Model: strings.Repeat("m", 128), RequestBytes: &bytes, ReservedUSD: &most},
@@ -973,7 +979,7 @@ func TestPutTakesOneAllowanceForARun(t *testing.T) {
 		t.Fatalf("the same again: %v, %v", created, err)
 	}
 	other := same
-	other.MaxRunSpendUSD = "50.00"
+	other.DoorSettings = bytes.Replace(same.DoorSettings, []byte(`"5.00"`), []byte(`"50.00"`), 1)
 	if created, err := f.store.Put(other, fits); !errors.Is(err, ErrDiffers) || created {
 		t.Fatalf("another one: %v, %v", created, err)
 	}

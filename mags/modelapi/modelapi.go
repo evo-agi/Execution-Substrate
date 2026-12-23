@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"execution-substrate/mags/contract"
+	"execution-substrate/mags/money"
 )
 
 // AnthropicMessages is the model API of Anthropic's Messages format.
@@ -18,11 +18,11 @@ var Known = []string{AnthropicMessages}
 
 // TokenPrices are the prices of one token of each kind.
 type TokenPrices struct {
-	Input        contract.Amount // input that no cache holds
-	CacheWrite5m contract.Amount // input written to the vendor's cache for 5 minutes
-	CacheWrite1h contract.Amount // input written to the vendor's cache for 1 hour
-	CacheRead    contract.Amount // input read from the vendor's cache
-	Output       contract.Amount
+	Input        money.Amount // input that no cache holds
+	CacheWrite5m money.Amount // input written to the vendor's cache for 5 minutes
+	CacheWrite1h money.Amount // input written to the vendor's cache for 1 hour
+	CacheRead    money.Amount // input read from the vendor's cache
+	Output       money.Amount
 }
 
 // PriceTier holds the prices of a request whose input, of every kind
@@ -51,7 +51,7 @@ type ModelPrice struct {
 
 // usdPerMillion is a price as the vendor writes it: thousandths of a US dollar
 // for a million tokens.
-func usdPerMillion(thousandths int64) contract.Amount { return contract.Amount(thousandths) }
+func usdPerMillion(thousandths int64) money.Amount { return money.Amount(thousandths) }
 
 // anthropicPrices were read on 2026-12-23 from
 // https://platform.claude.com/docs/en/about-claude/pricing (prices, prices by
@@ -139,7 +139,7 @@ const UnpublishedPromptTokens = 4_096
 // request's own limit, or 0 when it has none. Input counts at the price of a
 // 5-minute cache write, the highest that a request on the closed list can
 // ask for.
-func (p ModelPrice) Reservation(textBytes int64, tools bool, maxOutputTokens int64) contract.Amount {
+func (p ModelPrice) Reservation(textBytes int64, tools bool, maxOutputTokens int64) money.Amount {
 	input := textBytes + UnpublishedPromptTokens
 	if tools {
 		input += p.ToolPromptTokens
@@ -149,10 +149,10 @@ func (p ModelPrice) Reservation(textBytes int64, tools bool, maxOutputTokens int
 	if output == 0 {
 		output = p.MaxOutputTokens
 	}
-	var most contract.Amount
+	var most money.Amount
 	for _, tier := range p.Tiers {
 		if input > tier.AbovePromptTokens {
-			most = max(most, contract.Amount(input)*max(tier.Prices.Input, tier.Prices.CacheWrite5m)+contract.Amount(output)*tier.Prices.Output)
+			most = max(most, money.Amount(input)*max(tier.Prices.Input, tier.Prices.CacheWrite5m)+money.Amount(output)*tier.Prices.Output)
 		}
 	}
 	return most
@@ -168,16 +168,16 @@ type TokenCounts struct {
 }
 
 // Charge is the cost of a request with the vendor's counts.
-func (p ModelPrice) Charge(tokens TokenCounts) contract.Amount {
+func (p ModelPrice) Charge(tokens TokenCounts) money.Amount {
 	prices := p.Tiers[0].Prices
 	for _, tier := range p.Tiers {
 		if tokens.Input+tokens.CacheWrite5m+tokens.CacheWrite1h+tokens.CacheRead > tier.AbovePromptTokens {
 			prices = tier.Prices
 		}
 	}
-	return contract.Amount(tokens.Input)*prices.Input +
-		contract.Amount(tokens.CacheWrite5m)*prices.CacheWrite5m +
-		contract.Amount(tokens.CacheWrite1h)*prices.CacheWrite1h +
-		contract.Amount(tokens.CacheRead)*prices.CacheRead +
-		contract.Amount(tokens.Output)*prices.Output
+	return money.Amount(tokens.Input)*prices.Input +
+		money.Amount(tokens.CacheWrite5m)*prices.CacheWrite5m +
+		money.Amount(tokens.CacheWrite1h)*prices.CacheWrite1h +
+		money.Amount(tokens.CacheRead)*prices.CacheRead +
+		money.Amount(tokens.Output)*prices.Output
 }

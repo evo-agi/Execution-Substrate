@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"execution-substrate/es/contract"
 	"execution-substrate/internal/exactkeys"
 	"execution-substrate/internal/pathtrust"
-	"execution-substrate/mags/contract"
 )
 
 // Config is the configuration of MAGS. No setting changes where a vendor is or

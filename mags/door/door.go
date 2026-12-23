@@ -18,8 +18,8 @@ import (
 
 	"execution-substrate/internal/httpx"
 	"execution-substrate/mags/anthropicmessages"
-	"execution-substrate/mags/contract"
 	"execution-substrate/mags/modelapi"
+	"execution-substrate/mags/money"
 	"execution-substrate/mags/spend"
 	"execution-substrate/mags/vendorclient"
 	"execution-substrate/mags/vendorkeys"
@@ -124,7 +124,7 @@ func (f *refusal) write(w http.ResponseWriter) {
 
 // refusedByStore is the refusal for an error of the store. reservation is what
 // the request asked for, if it came that far.
-func (d *Door) refusedByStore(err error, reservation contract.Amount) *refusal {
+func (d *Door) refusedByStore(err error, reservation money.Amount) *refusal {
 	var record *spend.RecordError
 	var no *refusal
 	switch {
@@ -217,7 +217,7 @@ func (d *Door) ServeHTTP(plain http.ResponseWriter, r *http.Request) {
 type order struct {
 	model       string
 	price       modelapi.ModelPrice
-	reservation contract.Amount
+	reservation money.Amount
 	header      http.Header // with the vendor key
 	body        []byte
 }
@@ -254,7 +254,7 @@ func (d *Door) prepare(ctx context.Context, w http.ResponseWriter, r *http.Reque
 		return order{}, refuse(http.StatusBadRequest, requestNotSupported, "%v; send only what the closed list holds", err)
 	}
 
-	access, _ := request.Allowance().Access(anthropicmessages.API)
+	access, _ := request.Access().To(anthropicmessages.API)
 	if !slices.Contains(access.Models, checked.Model) {
 		return order{}, refuse(http.StatusForbidden, modelNotAllowed, "this run may not use the model it asked for; use one of %q", access.Models)
 	}
@@ -292,7 +292,7 @@ func (d *Door) pass(ctx context.Context, w answerWriter, r *http.Request, reques
 		}
 		settled = true
 		if meter != nil {
-			price(&outcome, order, meter.Reading(), request.Allowance().Run.ID)
+			price(&outcome, order, meter.Reading(), request.RunID())
 		}
 		request.End(outcome)
 	}

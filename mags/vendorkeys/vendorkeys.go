@@ -16,7 +16,7 @@ import (
 	"slices"
 	"syscall"
 
-	"execution-substrate/mags/contract"
+	"execution-substrate/es/contract"
 	"execution-substrate/mags/durable"
 	"execution-substrate/mags/modelapi"
 )

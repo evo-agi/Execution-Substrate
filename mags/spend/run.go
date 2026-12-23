@@ -11,9 +11,11 @@ import (
 	"syscall"
 	"time"
 
-	"execution-substrate/mags/contract"
+	"execution-substrate/es/contract"
 	"execution-substrate/mags/durable"
+	"execution-substrate/mags/modelaccess"
 	"execution-substrate/mags/modelapi"
+	"execution-substrate/mags/money"
 )
 
 // run is one run with an allowance. Its account always comes from its ledger:
@@ -23,7 +25,8 @@ type run struct {
 	store     *Store
 	folder    string
 	allowance contract.Allowance
-	terms     contract.Terms
+	access    modelaccess.Access
+	endsAt    time.Time
 
 	unreadable *RecordError // why the allowance can never be used
 
@@ -165,14 +168,17 @@ type Request struct {
 	closed bool
 }
 
-// Allowance is the allowance that the request is made under.
-func (q *Request) Allowance() contract.Allowance { return q.run.allowance }
+// RunID is the run that makes the request.
+func (q *Request) RunID() string { return q.run.allowance.Run.ID }
+
+// Access is what the run may do with models.
+func (q *Request) Access() modelaccess.Access { return q.run.access }
 
 // Start is when the request began.
 func (q *Request) Start() time.Time { return q.start }
 
 // EndsAt is when the allowance of the request ends.
-func (q *Request) EndsAt() time.Time { return q.run.terms.EndsAt }
+func (q *Request) EndsAt() time.Time { return q.run.endsAt }
 
 // Close ends the request for the count of requests at the same time.
 func (q *Request) Close() {
@@ -225,7 +231,7 @@ func (q *Request) Refuse(asked Asked, status int, refusal string) {
 
 // Reserve takes the most that the request can cost out of the run's cap. When
 // it returns nil, the reservation is on disk and the request may go out.
-func (q *Request) Reserve(asked Asked, amount contract.Amount) error {
+func (q *Request) Reserve(asked Asked, amount money.Amount) error {
 	r := q.run
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -235,7 +241,7 @@ func (q *Request) Reserve(asked Asked, amount contract.Amount) error {
 	if r.account.ended {
 		return ErrRunToken
 	}
-	if amount > r.terms.MaxRunSpend-r.account.committed() {
+	if amount > r.access.MaxRunSpend-r.account.committed() {
 		return ErrSpendLimit
 	}
 	reserved := q.firstLine(eventReserved, asked)
@@ -256,7 +262,7 @@ type Outcome struct {
 	VendorRequestID string
 	// Tokens are the vendor's counts, or nil when they are missing.
 	Tokens *modelapi.TokenCounts
-	Charge contract.Amount
+	Charge money.Amount
 	// EndsAllowance is the reason for which the run gets no further request,
 	// or empty.
 	EndsAllowance string

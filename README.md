@@ -190,7 +190,7 @@ Every service folder has the same shape:
 - `api/` holds the HTTP handlers.
 - `app/` starts the service.
 - `config/` holds the config file format and its loader.
-- `contract/` holds the types that another service's code needs, and imports no service code. Only a service that others read has one: `ars/contract` (artifact discovery records), `egs/contract` (the signed trust policy) and `mags/contract` (the allowance of a run and its run token).
+- `contract/` holds the types that another service's code needs, and imports no service code. Only a service that others read has one: `ars/contract` (artifact discovery records), `egs/contract` (the signed trust policy) and `es/contract` (the allowance of a run and its run token).
 - Other packages are named for what they do, such as `ars/store` or `es/admission`.
 - `internal/` holds packages that only that service may use. For example, `es/internal/staticarchive` is shared by ES's admission code and its runtime helper.
 

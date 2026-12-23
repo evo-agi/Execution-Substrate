@@ -24,8 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"execution-substrate/es/contract"
 	"execution-substrate/mags/config"
-	"execution-substrate/mags/contract"
 	"execution-substrate/mags/modelapi"
 	"execution-substrate/mags/spend"
 	"execution-substrate/mags/vendorclient/standin"
@@ -182,8 +182,8 @@ func allow(t *testing.T, client *http.Client, address, lane string) string {
 	}
 	encoded, err := contract.Allowance{
 		Schema: contract.AllowanceSchema, Run: contract.Run{ID: runID, TokenDigest: contract.RunTokenDigest(token)}, Lane: lane,
-		ModelAPIs:      []contract.ModelAPIAccess{{API: modelapi.AnthropicMessages, KeyName: "dev", Models: []string{"claude-sonnet-5-5"}}},
-		MaxRunSpendUSD: "5.00", EndsAt: contract.FormatTime(now().Add(time.Hour)),
+		DoorSettings: []byte(`{"model_apis":[{"api":"anthropic-messages","key_name":"dev","models":["claude-sonnet-5-5"]}],"max_run_spend_usd":"5.00"}`),
+		EndsAt:       contract.FormatTime(now().Add(time.Hour)),
 	}.Encode()
 	if err != nil {
 		t.Fatal(err)
