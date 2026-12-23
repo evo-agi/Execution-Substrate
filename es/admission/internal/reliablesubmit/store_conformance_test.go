@@ -433,7 +433,6 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		ctx := context.Background()
 		installation := [32]byte{0x11}
 		digest := [32]byte{0x22}
-		otherDigest := [32]byte{0x23}
 		floor := OperationalTrustFloor{Sequence: 1, Digest: [32]byte{0x33}}
 		first := OperationalAdmissionToken{installation: installation, epoch: 1, generation: 1, digest: digest}
 
@@ -579,7 +578,6 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		if hint, ok := raceHandle.store.operationalAdmissionHint(ctx); !ok || hint != winnerToken {
 			t.Fatalf("stored admission token = %+v ok:%t winner %+v", hint, ok, winnerToken)
 		}
-		_ = otherDigest
 	})
 
 	t.Run(factory.name+"/replay-key-retired-and-revoked", func(t *testing.T) {
