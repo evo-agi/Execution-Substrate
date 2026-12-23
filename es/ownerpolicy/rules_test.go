@@ -1,0 +1,240 @@
+package ownerpolicy_test
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"testing"
+
+	"execution-substrate/es/ownerpolicy"
+	"execution-substrate/es/ownerpolicy/ownerpolicytest"
+)
+
+const operator = "spiffe://example.test/operator/alice"
+
+func testRun() ownerpolicy.Run {
+	return ownerpolicy.Run{
+		Caller: operator,
+		Package: ownerpolicy.Package{
+			Digest: "sha256:" + strings.Repeat("1a", 32), ArtifactType: "static-script", Publisher: "publisher-one", SignerKeyID: "key-one",
+		},
+		RuntimeProfile: "operator-static-script/v1", CPU: 100, MemoryMB: 256, TimeoutSeconds: 600,
+	}
+}
+
+func testMount() ownerpolicy.Package {
+	return ownerpolicy.Package{Digest: "sha256:" + strings.Repeat("2b", 32), ArtifactType: "source-tree", Publisher: "publisher-two", SignerKeyID: "key-two"}
+}
+
+type permit func(rules *ownerpolicy.Rules, run ownerpolicy.Run) ([]string, error)
+
+var questions = map[string]permit{
+	"run": func(rules *ownerpolicy.Rules, run ownerpolicy.Run) ([]string, error) { return rules.PermitRun(run) },
+	"use_network": func(rules *ownerpolicy.Rules, run ownerpolicy.Run) ([]string, error) {
+		return rules.PermitNetwork(run, "unrestricted")
+	},
+	"mount": func(rules *ownerpolicy.Rules, run ownerpolicy.Run) ([]string, error) {
+		return rules.PermitMount(run, testMount(), "/workspace/source")
+	},
+}
+
+func requirePermitted(t *testing.T, name string, got []string, err error, want ...string) {
+	t.Helper()
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("%s: permitted by %q (%v), want %q", name, got, err, want)
+	}
+}
+
+func requireNot(t *testing.T, name string, got []string, err, want error) {
+	t.Helper()
+	if len(got) != 0 || !errors.Is(err, want) {
+		t.Fatalf("%s: permitted by %q (%v), want %v", name, got, err, want)
+	}
+}
+
+// Nothing is permitted by default, and a rule permits only the effects it
+// names: each effect needs its own yes.
+func TestARulePermitsOnlyTheEffectsItNames(t *testing.T) {
+	for name, ask := range questions {
+		got, err := ask(ownerpolicytest.Rules(t, ""), testRun())
+		requireNot(t, name+" under no rule", got, err, ownerpolicy.ErrNotPermitted)
+		got, err = ask(nil, testRun())
+		requireNot(t, name+" under no policy", got, err, ownerpolicy.ErrNotPermitted)
+		got, err = ask(ownerpolicytest.Rules(t, ownerpolicytest.PermitEverything), testRun())
+		requirePermitted(t, name+" under everything", got, err, "everything")
+		for only := range questions {
+			got, err := ask(ownerpolicytest.Rules(t, ownerpolicytest.Rule("only", "", only)), testRun())
+			if only == name {
+				requirePermitted(t, name, got, err, "only")
+			} else {
+				requireNot(t, name+" under a rule for "+only, got, err, ownerpolicy.ErrNotPermitted)
+			}
+		}
+	}
+}
+
+// Each fact reaches the rules under its own name, with its own value.
+func TestTheRulesSeeEachFactOfARun(t *testing.T) {
+	run, mount := testRun(), testMount()
+	packageFacts := func(entity string, p ownerpolicy.Package) []string {
+		return []string{
+			fmt.Sprintf(`%s == ES::Package::"%s"`, entity, p.Digest),
+			fmt.Sprintf(`%s.artifact_type == "%s"`, entity, p.ArtifactType),
+			fmt.Sprintf(`%s.publisher == "%s"`, entity, p.Publisher),
+			fmt.Sprintf(`%s.signer_key_id == "%s"`, entity, p.SignerKeyID),
+		}
+	}
+	every := []string{
+		`principal == ES::Caller::"` + operator + `"`,
+		`context.runtime_profile == "operator-static-script/v1"`,
+		`context.cpu == 100`,
+		`context.memory_mb == 256`,
+		`context has timeout_seconds && context.timeout_seconds == 600`,
+	}
+	facts := map[string][]string{
+		"run":         slices.Concat(every, packageFacts("resource", run.Package)),
+		"use_network": slices.Concat(every, packageFacts("resource", run.Package), []string{`context.egress_lane == "unrestricted"`}),
+		"mount": slices.Concat(every, packageFacts("resource", mount), packageFacts("context.package", run.Package),
+			[]string{`context.target_path == "/workspace/source"`}),
+	}
+	for name, ask := range questions {
+		for _, fact := range facts[name] {
+			got, err := ask(ownerpolicytest.Rules(t, ownerpolicytest.Rule("fact", fact, name)), run)
+			requirePermitted(t, name+" when "+fact, got, err, "fact")
+			got, err = ask(ownerpolicytest.Rules(t, ownerpolicytest.Rule("fact", "!("+fact+")", name)), run)
+			requireNot(t, name+" when not "+fact, got, err, ownerpolicy.ErrNotPermitted)
+		}
+	}
+}
+
+// A run without a time limit has no timeout_seconds, so a rule that bounds the
+// time cannot take it for a short one. A rule has to ask whether it is there.
+func TestARunWithoutATimeLimitHasNoTimeoutFact(t *testing.T) {
+	bounded := ownerpolicytest.Rules(t, ownerpolicytest.Rule("bounded", "context has timeout_seconds && context.timeout_seconds <= 600", "run", "use_network", "mount"))
+	for name, ask := range questions {
+		run := testRun()
+		got, err := ask(bounded, run)
+		requirePermitted(t, name, got, err, "bounded")
+		run.TimeoutSeconds = 0
+		got, err = ask(bounded, run)
+		requireNot(t, name+" without a time limit", got, err, ownerpolicy.ErrNotPermitted)
+	}
+	if _, err := ownerpolicy.LoadRules(ownerpolicytest.Rule("careless", "context.timeout_seconds <= 600", "run")); err == nil || !strings.Contains(err.Error(), "rule careless does not fit the facts ES gives") {
+		t.Fatalf("a rule that forgets it was loaded: %v", err)
+	}
+}
+
+// A run whose caller ES did not authenticate is refused, whatever the rules.
+func TestARunWithoutACallerIsNeverPermitted(t *testing.T) {
+	rules := ownerpolicytest.Rules(t, ownerpolicytest.PermitEverything)
+	for name, ask := range questions {
+		run := testRun()
+		run.Caller = ""
+		got, err := ask(rules, run)
+		requireNot(t, name, got, err, ownerpolicy.ErrNotPermitted)
+	}
+}
+
+// One rule that fails refuses the run, though another permits it. Cedar alone
+// would skip the failed rule and permit.
+func TestAFailedRuleRefusesWhateverTheOthersPermit(t *testing.T) {
+	overflow := ownerpolicytest.Rule("overflow", fmt.Sprintf("context.cpu + %d > 0", int64(math.MaxInt64)), "run", "use_network", "mount")
+	alone, both := ownerpolicytest.Rules(t, overflow), ownerpolicytest.Rules(t, ownerpolicytest.PermitEverything+overflow)
+	for name, ask := range questions {
+		for _, rules := range []*ownerpolicy.Rules{alone, both} {
+			got, err := ask(rules, testRun())
+			requireNot(t, name, got, err, ownerpolicy.ErrRuleFailed)
+			if errors.Is(err, ownerpolicy.ErrNotPermitted) || !strings.Contains(err.Error(), "overflow: ") || strings.Contains(err.Error(), "everything") {
+				t.Fatalf("%s: the refusal %q does not name the failed rule alone", name, err)
+			}
+		}
+		// The rule fails only where it is evaluated on these facts.
+		run := testRun()
+		run.CPU = 0
+		got, err := ask(both, run)
+		requirePermitted(t, name+" with 0 MHz", got, err, "everything", "overflow")
+	}
+}
+
+// Every rule that permits is named, in one order.
+func TestThePermittingRulesAreNamedInOrder(t *testing.T) {
+	rules := ownerpolicytest.Rules(t, ownerpolicytest.Rule("b", "", "run")+ownerpolicytest.Rule("c", "context.cpu > 100", "run")+ownerpolicytest.Rule("a", "", "run", "mount")+ownerpolicytest.Rule("d", "", "mount"))
+	for range 20 {
+		got, err := rules.PermitRun(testRun())
+		requirePermitted(t, "run", got, err, "a", "b")
+	}
+	if rules.Count() != 4 {
+		t.Fatalf("the policy counts %d rules", rules.Count())
+	}
+}
+
+// Text from a request never becomes a rule: a value that looks like one is
+// compared as a value.
+func TestAValueIsNeverReadAsARule(t *testing.T) {
+	rules := ownerpolicytest.Rules(t, ownerpolicytest.Rule("lane", `context.egress_lane == "model"`, "use_network"))
+	run := testRun()
+	run.Caller = `x" || true || principal == ES::Caller::"x`
+	run.Package.Publisher = `"; permit (principal, action, resource);`
+	got, err := rules.PermitNetwork(run, `model" || "a" == "a`)
+	requireNot(t, "use_network", got, err, ownerpolicy.ErrNotPermitted)
+	got, err = rules.PermitNetwork(run, "model")
+	requirePermitted(t, "use_network", got, err, "lane")
+}
+
+// LoadRules refuses each kind of rule that ES does not take, and says why.
+func TestLoadRulesRefusesWhatESDoesNotTake(t *testing.T) {
+	good := ownerpolicytest.Rule("good", "", "run")
+	for _, c := range []struct{ name, rules, want string }{
+		{"text that is not Cedar", "allow everything", "the rules are not Cedar"},
+		{"a rule that stops halfway", good + `@id("half") permit (principal,`, "the rules are not Cedar"},
+		{"a template", `@id("t") permit (principal == ?principal, action == ES::Action::"run", resource);`, "the rules are not Cedar"},
+		{"a rule without an id", good + `permit (principal, action == ES::Action::"run", resource);`, "rule 2, on line 3, needs its own @id"},
+		{"an empty id", `@id("") permit (principal, action == ES::Action::"run", resource);`, "rule 1, on line 1, needs its own @id"},
+		{"an id with a space", ownerpolicytest.Rule("two words", "", "run"), "needs its own @id"},
+		{"an id with a capital", ownerpolicytest.Rule("Good", "", "run"), "needs its own @id"},
+		{"a long id", ownerpolicytest.Rule(strings.Repeat("x", 65), "", "run"), "needs its own @id"},
+		{"an id twice", good + good, "two rules have the id good"},
+		{"a forbid", `@id("no") forbid (principal, action == ES::Action::"run", resource);`, "rule no is a forbid"},
+		{"a rule for every action", `@id("all") permit (principal, action, resource);`, "rule all does not name what it permits"},
+		{"a rule for actions in a group", `@id("in") permit (principal, action in ES::Action::"run", resource);`, "rule in does not name what it permits"},
+		{"an action ES does not ask about", ownerpolicytest.Rule("new", "", "delete"), "rule new does not fit the facts ES gives"},
+		{"an entity without its namespace", `@id("bare") permit (principal == Caller::"a", action == ES::Action::"run", resource);`, "rule bare does not fit the facts ES gives"},
+		{"a fact ES does not give", ownerpolicytest.Rule("fact", `context.color == "red"`, "run"), "rule fact does not fit the facts ES gives"},
+		{"a fact of another effect", ownerpolicytest.Rule("fact", `context.egress_lane == "a"`, "run", "use_network"), "rule fact does not fit the facts ES gives"},
+		{"a fact compared with another type", ownerpolicytest.Rule("type", `context.cpu == "100"`, "run"), "rule type does not fit the facts ES gives"},
+		{"an attribute ES does not give", ownerpolicytest.Rule("attribute", `resource.name == "a"`, "run"), "rule attribute does not fit the facts ES gives"},
+		{"a letter that looks like another", "// \u0430\n" + good, "line 1 of the rules has a character that is not plain ASCII"},
+		{"a mark that turns the line around", good + "// \u202e", "line 3 of the rules has a character that is not plain ASCII"},
+		{"a carriage return", "\r\n" + good, "line 1 of the rules has a character that is not plain ASCII"},
+		{"a NUL", good + "\x00", "is not plain ASCII"},
+		{"a DEL", good + "\x7f", "is not plain ASCII"},
+		{"text over the limit", strings.Repeat(" ", ownerpolicy.MaxRulesBytes+1), "and ES takes at most 131072"},
+	} {
+		if rules, err := ownerpolicy.LoadRules(c.rules); err == nil || rules != nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "\n") {
+			t.Fatalf("%s: %v %v, want %q on one line", c.name, rules, err, c.want)
+		}
+	}
+	var many strings.Builder
+	for i := range ownerpolicy.MaxRules {
+		many.WriteString(ownerpolicytest.Rule(fmt.Sprintf("rule-%d", i), "", "run"))
+	}
+	if rules := ownerpolicytest.Rules(t, many.String()); rules.Count() != ownerpolicy.MaxRules {
+		t.Fatalf("the most rules count %d", rules.Count())
+	}
+	if _, err := ownerpolicy.LoadRules(many.String() + good); err == nil || !strings.Contains(err.Error(), "the policy has 257 rules, and ES takes at most 256") {
+		t.Fatalf("a rule too many: %v", err)
+	}
+	for name, rules := range map[string]string{
+		"one action":       `@id("a") permit (principal, action == ES::Action::"run", resource);`,
+		"a tab":            "\t" + good,
+		"a comment":        "// why\n" + good,
+		"a Cedar escape":   ownerpolicytest.Rule("e", `resource.publisher == "caf\u{e9}"`, "run"),
+		"the longest text": good + strings.Repeat(" ", ownerpolicy.MaxRulesBytes-len(good)),
+	} {
+		if _, err := ownerpolicy.LoadRules(rules); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+}

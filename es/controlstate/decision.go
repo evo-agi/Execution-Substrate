@@ -188,11 +188,12 @@ type DecisionRecord interface {
 	TrimDecisions(ctx context.Context, through int64, hash [32]byte) (DecisionRange, error)
 }
 
-// Database is an open installation database: the floors and the record of
-// admission decisions.
+// Database is an open installation database: the floors, the record of
+// admission decisions and the owner's policy.
 type Database interface {
 	Store
 	DecisionRecord
+	OwnerPolicies
 }
 
 const (

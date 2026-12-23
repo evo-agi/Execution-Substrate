@@ -467,7 +467,7 @@ func TestOpenRefusesARecordWhoseChainIsBroken(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			dir := newFolder(t)
 			initAt(t, dir, 0)
-			if _, _, _, err := Restore(ctx, dir, 0); err != nil {
+			if _, _, _, err := Restore(ctx, dir, 0, 0); err != nil {
 				t.Fatal(err)
 			}
 			store := openAt(t, dir)
@@ -517,7 +517,7 @@ func TestARestoreKeepsTheRecordAndLaterEntriesNameTheNewEpoch(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := Restore(context.Background(), dir, 0); err != nil {
+	if _, _, _, err := Restore(context.Background(), dir, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	store = openAt(t, dir)
@@ -631,7 +631,7 @@ func formatOne(t *testing.T) string {
 	t.Helper()
 	// Format 1 is what installed databases hold, so its definition is fixed.
 	var text strings.Builder
-	for _, object := range floorSchema {
+	for _, object := range schemas[1] {
 		fmt.Fprintf(&text, "%s %s %s\n", object.kind, object.name, object.sql)
 	}
 	if got := sha256.Sum256([]byte(text.String())); hex.EncodeToString(got[:]) != formatOneSHA256 {
@@ -645,7 +645,7 @@ func formatOne(t *testing.T) string {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, object := range floorSchema {
+	for _, object := range schemas[1] {
 		if err := rawExec(t, dir, object.sql); err != nil {
 			t.Fatal(err)
 		}
@@ -672,7 +672,7 @@ func requireFormatOneKept(t *testing.T, store Database) {
 	}
 }
 
-// Open brings a database of format 1 to format 2 and changes nothing it held.
+// Open brings a database of format 1 to the current format and changes nothing it held.
 func TestOpenUpgradesADatabaseOfFormatOne(t *testing.T) {
 	ctx := context.Background()
 	dir := formatOne(t)
@@ -683,7 +683,7 @@ func TestOpenUpgradesADatabaseOfFormatOne(t *testing.T) {
 	}
 	appendTo(t, store, refused("first"))
 	// An ES that reads format 1 only judges the database like this.
-	if err := store.verify(ctx, 1, floorSchema); !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "format 2") {
+	if err := store.verifyLocked(ctx, 1); !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "format 3") {
 		t.Fatalf("an older ES would answer %v", err)
 	}
 	if err := store.Close(); err != nil {
@@ -699,8 +699,8 @@ func TestOpenUpgradesADatabaseOfFormatOne(t *testing.T) {
 // Restore upgrades too: a copy to restore can be older than ES.
 func TestRestoreUpgradesADatabaseOfFormatOne(t *testing.T) {
 	dir := formatOne(t)
-	_, after, installation, err := Restore(context.Background(), dir, 50)
-	if err != nil || after != (Floor{Value: 50, Revision: 3, Epoch: 4}) || installation.Epoch != 4 {
+	_, after, installation, err := Restore(context.Background(), dir, 50, 0)
+	if err != nil || after.Trust != (Floor{Value: 50, Revision: 3, Epoch: 4}) || installation.Epoch != 4 {
 		t.Fatalf("restore of format 1: %+v %+v %v", after, installation, err)
 	}
 	appendTo(t, openAt(t, dir), refused("first"))
@@ -734,8 +734,8 @@ func TestADamagedDatabaseOfFormatOneIsRefusedUnchanged(t *testing.T) {
 	}
 }
 
-// ES killed at a random moment of an upgrade leaves format 1 or format 2,
-// each whole: the next open finishes.
+// ES killed at a random moment of an upgrade leaves a whole
+// database of format 1, 2 or 3: the next open finishes.
 func TestAnUpgradeKilledAtAnyMomentIsFinishedByTheNextOpen(t *testing.T) {
 	ctx := context.Background()
 	rng := rand.New(rand.NewSource(7002))

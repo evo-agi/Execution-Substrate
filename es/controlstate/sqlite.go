@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,33 +25,30 @@ const (
 	// applicationID marks an installation database ("ESST").
 	applicationID = 0x45535354
 	// schemaVersion is the one format this ES reads and writes. Open brings a
-	// database of format 1, which has the floors only, to it.
-	schemaVersion = 2
+	// database of an older format to it, one format at a time (upgrades).
+	schemaVersion = 3
 	// maxTrustFloor is the highest trust sequence floor Init and Restore
 	// set: one below the highest sequence EGS can sign, so that EGS can
 	// still publish above it. A floor is never lowered.
 	maxTrustFloor = egscontract.MaxTrustModelSequence - 1
 )
 
-// schema is the whole schema of the current format, statement by statement.
+// schemas holds the whole schema of each format, statement by statement.
 // Open compares the stored schema with it, so a database whose rules were
 // changed, a dropped trigger among them, is refused.
-var schema = append(append([]schemaObject(nil), floorSchema...), decisionSchema...)
+var schemas = map[int64][]schemaObject{
+	1: slices.Concat([]schemaObject{installationTable, trustFloorTable}, installationRules, floorRules),
+	2: slices.Concat([]schemaObject{installationTable, trustFloorTable}, installationRules, floorRules, decisionSchema),
+	3: slices.Concat([]schemaObject{installationTable, floorTable}, installationRules, floorRules, decisionSchema, ownerPolicySchema),
+}
 
-// floorSchema is the installation and the floors: the whole of format 1.
-var floorSchema = []schemaObject{
-	{"table", "es_installation", `CREATE TABLE es_installation (
+var installationTable = schemaObject{"table", "es_installation", `CREATE TABLE es_installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     installation_id BLOB NOT NULL CHECK (length(installation_id) = 32 AND installation_id <> zeroblob(32)),
     epoch INTEGER NOT NULL CHECK (epoch >= 1)
-) STRICT`},
-	{"table", "es_floor", `CREATE TABLE es_floor (
-    name TEXT PRIMARY KEY CHECK (name IN ('egs_trust_sequence')),
-    value INTEGER NOT NULL CHECK (value >= 0),
-    digest BLOB CHECK (digest IS NULL OR length(digest) = 32),
-    revision INTEGER NOT NULL CHECK (revision >= 1),
-    epoch INTEGER NOT NULL CHECK (epoch >= 1)
-) STRICT`},
+) STRICT`}
+
+var installationRules = []schemaObject{
 	{"trigger", "es_installation_kept", `CREATE TRIGGER es_installation_kept BEFORE DELETE ON es_installation
 BEGIN SELECT RAISE(ABORT, 'the installation is never deleted'); END`},
 	// An INSERT OR REPLACE removes the row it replaces without firing the
@@ -61,6 +59,29 @@ BEGIN SELECT RAISE(ABORT, 'the installation is made once'); END`},
 	{"trigger", "es_installation_forward", `CREATE TRIGGER es_installation_forward BEFORE UPDATE ON es_installation
 WHEN NEW.singleton IS NOT OLD.singleton OR NEW.installation_id IS NOT OLD.installation_id OR NEW.epoch < OLD.epoch
 BEGIN SELECT RAISE(ABORT, 'the installation ID never changes and the epoch never goes down'); END`},
+}
+
+// trustFloorTable is the table of the floors in formats 1 and 2, which have
+// the trust sequence only.
+var trustFloorTable = schemaObject{"table", "es_floor", `CREATE TABLE es_floor (
+    name TEXT PRIMARY KEY CHECK (name IN ('egs_trust_sequence')),
+    value INTEGER NOT NULL CHECK (value >= 0),
+    digest BLOB CHECK (digest IS NULL OR length(digest) = 32),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    epoch INTEGER NOT NULL CHECK (epoch >= 1)
+) STRICT`}
+
+// floorTable is the table of the floors since format 3.
+var floorTable = schemaObject{"table", "es_floor", `CREATE TABLE es_floor (
+    name TEXT PRIMARY KEY CHECK (name IN ('egs_trust_sequence', 'owner_policy_revision')),
+    value INTEGER NOT NULL CHECK (value >= 0),
+    digest BLOB CHECK (digest IS NULL OR length(digest) = 32),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    epoch INTEGER NOT NULL CHECK (epoch >= 1)
+) STRICT`}
+
+// floorRules are the triggers of the floors, the same in every format.
+var floorRules = []schemaObject{
 	{"trigger", "es_floor_kept", `CREATE TRIGGER es_floor_kept BEFORE DELETE ON es_floor
 BEGIN SELECT RAISE(ABORT, 'a floor is never deleted'); END`},
 	{"trigger", "es_floor_first", `CREATE TRIGGER es_floor_first BEFORE INSERT ON es_floor
@@ -91,8 +112,47 @@ WHEN OLD.sequence IS NOT (SELECT min(sequence) FROM es_decision) OR OLD.sequence
 BEGIN SELECT RAISE(ABORT, 'only the oldest entry is removed, and never the newest'); END`},
 }
 
+// ownerPolicySchema is the owner's policy, which format 3 adds: every revision
+// this installation has accepted, none ever changed or removed.
+var ownerPolicySchema = []schemaObject{
+	{"table", "es_owner_policy", `CREATE TABLE es_owner_policy (
+    revision INTEGER PRIMARY KEY CHECK (revision >= 1),
+    document BLOB NOT NULL CHECK (length(document) BETWEEN 1 AND 278528),
+    signatures BLOB NOT NULL CHECK (length(signatures) BETWEEN 1 AND 8192)
+) STRICT`},
+	{"trigger", "es_owner_policy_kept", `CREATE TRIGGER es_owner_policy_kept BEFORE UPDATE ON es_owner_policy
+BEGIN SELECT RAISE(ABORT, 'a revision never changes'); END`},
+	{"trigger", "es_owner_policy_next", `CREATE TRIGGER es_owner_policy_next BEFORE INSERT ON es_owner_policy
+WHEN NEW.revision IS NOT (SELECT coalesce(max(revision), 0) + 1 FROM es_owner_policy)
+BEGIN SELECT RAISE(ABORT, 'a revision is only added after the newest one'); END`},
+	{"trigger", "es_owner_policy_whole", `CREATE TRIGGER es_owner_policy_whole BEFORE DELETE ON es_owner_policy
+BEGIN SELECT RAISE(ABORT, 'a revision is never deleted'); END`},
+}
+
 type schemaObject struct {
 	kind, name, sql string
+}
+
+// upgrades holds, for each older format, the statements that make the next
+// one of it.
+var upgrades = map[int64][]string{
+	1: statements(decisionSchema),
+	// SQLite cannot change the CHECK of a table, so the floors move to a new
+	// one. Its triggers come after the rows, which are not first writes.
+	2: slices.Concat([]string{
+		`ALTER TABLE es_floor RENAME TO es_floor_before`,
+		floorTable.sql,
+		`INSERT INTO es_floor (name, value, digest, revision, epoch) SELECT name, value, digest, revision, epoch FROM es_floor_before`,
+		`DROP TABLE es_floor_before`,
+	}, statements(floorRules), []string{firstOwnerPolicyFloorSQL}, statements(ownerPolicySchema)),
+}
+
+func statements(objects []schemaObject) []string {
+	var texts []string
+	for _, object := range objects {
+		texts = append(texts, object.sql)
+	}
+	return texts
 }
 
 const (
@@ -102,9 +162,14 @@ const (
     epoch = (SELECT epoch FROM es_installation) WHERE name = ? AND revision = ? AND value < ?`
 	confirmFloorSQL = `UPDATE es_floor SET revision = revision + 1,
     epoch = (SELECT epoch FROM es_installation) WHERE name = ? AND revision = ?`
+	// An installation starts without a policy, so its first floor is 0.
+	firstOwnerPolicyFloorSQL = `INSERT INTO es_floor (name, value, digest, revision, epoch)
+    SELECT 'owner_policy_revision', 0, NULL, 1, epoch FROM es_installation`
 	restoreEpochSQL = `UPDATE es_installation SET epoch = epoch + 1 WHERE singleton = 1`
 	restoreFloorSQL = `UPDATE es_floor SET value = max(value, ?), digest = NULL, revision = revision + 1,
     epoch = (SELECT epoch FROM es_installation) WHERE name = ?`
+	restoreOwnerPolicyFloorSQL = `UPDATE es_floor SET value = max(value, ?), digest = iif(? > value, NULL, digest),
+    revision = revision + 1, epoch = (SELECT epoch FROM es_installation) WHERE name = 'owner_policy_revision'`
 )
 
 // sqliteStore is the SQLite backend of Database. It keeps one connection,
@@ -128,8 +193,8 @@ type sqliteStore struct {
 // a folder or file that is not safe (checkFolder, checkFile), a database of
 // another kind or format, one that fails SQLite's quick check or this
 // package's rules, and one that another process holds. It brings a database
-// of format 1 to the current format, in one transaction; an ES that reads
-// format 1 only refuses it from then on.
+// of an older format to the current one; an ES that reads only the older
+// format refuses it from then on.
 func Open(ctx context.Context, dir string) (Database, error) {
 	path, err := databasePath(dir)
 	if err != nil {
@@ -146,42 +211,46 @@ func Open(ctx context.Context, dir string) (Database, error) {
 		_ = store.Close()
 		return nil, err
 	}
-	if err := store.verify(ctx, schemaVersion, schema); err != nil {
+	if err := store.verify(ctx); err != nil {
 		_ = store.Close()
 		return nil, err
 	}
 	return store, nil
 }
 
-// upgrade brings a database of format 1 to the current format: it checks the
-// whole database as format 1 and adds the empty record of admission decisions
-// and the new format number in one transaction. It leaves any other database
-// as it is, for verify to judge.
+// upgrade brings a database of an older format to the current one, one format
+// at a time: it checks the whole database as the format it has, and adds what
+// the next one has and the new format number in one transaction. It leaves any
+// other database as it is, for verify to judge.
 func (s *sqliteStore) upgrade(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var id, version int64
-	if err := s.conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&id); err != nil {
-		return mapError(err)
-	}
-	if err := s.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return mapError(err)
-	}
-	if id != applicationID || version != 1 {
-		return nil
-	}
-	if err := s.verifyLocked(ctx, 1, floorSchema); err != nil {
-		return err
-	}
-	return s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		for _, object := range decisionSchema {
-			if _, err := tx.ExecContext(ctx, object.sql); err != nil {
-				return err
-			}
+	for {
+		var id, version int64
+		if err := s.conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&id); err != nil {
+			return mapError(err)
 		}
-		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion))
-		return err
-	})
+		if err := s.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+			return mapError(err)
+		}
+		steps, older := upgrades[version]
+		if id != applicationID || !older {
+			return nil
+		}
+		if err := s.verifyLocked(ctx, version); err != nil {
+			return err
+		}
+		if err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			for _, step := range append(slices.Clone(steps), fmt.Sprintf("PRAGMA user_version = %d", version+1)) {
+				if _, err := tx.ExecContext(ctx, step); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
 }
 
 // Init makes a new installation database in dir: a new installation ID
@@ -236,7 +305,7 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 	}
 	defer store.Close()
 	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		for _, object := range schema {
+		for _, object := range schemas[schemaVersion] {
 			if _, err := tx.ExecContext(ctx, object.sql); err != nil {
 				return err
 			}
@@ -248,6 +317,9 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 			string(FloorTrustSequence), trustFloor); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, firstOwnerPolicyFloorSQL); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id = %d", applicationID)); err != nil {
 			return err
 		}
@@ -257,7 +329,7 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 	if err != nil {
 		return Installation{}, Floor{}, err
 	}
-	if err := store.verify(ctx, schemaVersion, schema); err != nil {
+	if err := store.verify(ctx); err != nil {
 		return Installation{}, Floor{}, err
 	}
 	installation, err := store.Installation(ctx)
@@ -271,47 +343,68 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 	return installation, floor, nil
 }
 
+// Floors are the floors of an installation.
+type Floors struct {
+	Trust       Floor
+	OwnerPolicy Floor
+}
+
 // Restore applies the restore rule to the installation database in dir
 // after a restore of the host or of the database: it starts a new epoch,
-// and sets the trust sequence floor to the higher of its stored value and
-// trustFloor, the value proven outside the restored state, with no digest,
-// so that only a higher value is accepted afterwards. A floor added later
-// brings its own value proven outside the restored state. It
-// returns the installation and the trust sequence floor as stored before
-// and after.
-func Restore(ctx context.Context, dir string, trustFloor int64) (before, after Floor, installation Installation, err error) {
+// and sets each floor to the higher of its stored value and the value proven
+// outside the restored state. The trust sequence floor then names no digest,
+// so that only a higher value is accepted afterwards. The floor of the owner's
+// policy keeps its digest unless it rises: the revisions above the newest one
+// stored are then missing, and ES does not start before each is added again.
+// It returns the installation, and the floors as stored before and after.
+func Restore(ctx context.Context, dir string, trustFloor, policyFloor int64) (before, after Floors, installation Installation, err error) {
 	if err := checkTrustFloor(trustFloor); err != nil {
-		return Floor{}, Floor{}, Installation{}, err
+		return Floors{}, Floors{}, Installation{}, err
+	}
+	if policyFloor < 0 {
+		return Floors{}, Floors{}, Installation{}, errors.New("the floor of the owner policy must be 0 or a revision")
 	}
 	opened, err := Open(ctx, dir)
 	if err != nil {
-		return Floor{}, Floor{}, Installation{}, err
+		return Floors{}, Floors{}, Installation{}, err
 	}
 	store := opened.(*sqliteStore)
 	defer store.Close()
-	before, err = store.Floor(ctx, FloorTrustSequence)
-	if err != nil {
-		return Floor{}, Floor{}, Installation{}, err
+	if before, err = store.floors(ctx); err != nil {
+		return Floors{}, Floors{}, Installation{}, err
 	}
 	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := execOne(ctx, tx, restoreEpochSQL); err != nil {
 			return err
 		}
-		return execOne(ctx, tx, restoreFloorSQL, trustFloor, string(FloorTrustSequence))
+		if err := execOne(ctx, tx, restoreFloorSQL, trustFloor, string(FloorTrustSequence)); err != nil {
+			return err
+		}
+		return execOne(ctx, tx, restoreOwnerPolicyFloorSQL, policyFloor, policyFloor)
 	})
 	if err != nil {
-		return Floor{}, Floor{}, Installation{}, err
+		return Floors{}, Floors{}, Installation{}, err
 	}
-	if err := store.verify(ctx, schemaVersion, schema); err != nil {
-		return Floor{}, Floor{}, Installation{}, err
+	if err := store.verify(ctx); err != nil {
+		return Floors{}, Floors{}, Installation{}, err
 	}
 	if installation, err = store.Installation(ctx); err != nil {
-		return Floor{}, Floor{}, Installation{}, err
+		return Floors{}, Floors{}, Installation{}, err
 	}
-	if after, err = store.Floor(ctx, FloorTrustSequence); err != nil {
-		return Floor{}, Floor{}, Installation{}, err
+	if after, err = store.floors(ctx); err != nil {
+		return Floors{}, Floors{}, Installation{}, err
 	}
 	return before, after, installation, nil
+}
+
+func (s *sqliteStore) floors(ctx context.Context) (floors Floors, err error) {
+	if floors.Trust, err = s.Floor(ctx, FloorTrustSequence); err != nil {
+		return Floors{}, err
+	}
+	if floors.OwnerPolicy, err = s.Floor(ctx, FloorOwnerPolicy); err != nil {
+		return Floors{}, err
+	}
+	return floors, nil
 }
 
 // checkTrustFloor accepts a trust sequence floor that Init or Restore may
@@ -550,16 +643,16 @@ func (s *sqliteStore) settle(ctx context.Context) error {
 	return nil
 }
 
-// verify checks a whole database against a format and its schema: its kind
-// and format, SQLite's quick check, the schema object by object, and the
+// verify checks a whole database against the current format: its kind and
+// format, SQLite's quick check, the schema object by object, and the
 // stored rows against this package's rules.
-func (s *sqliteStore) verify(ctx context.Context, format int64, objects []schemaObject) error {
+func (s *sqliteStore) verify(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.verifyLocked(ctx, format, objects)
+	return s.verifyLocked(ctx, schemaVersion)
 }
 
-func (s *sqliteStore) verifyLocked(ctx context.Context, format int64, objects []schemaObject) error {
+func (s *sqliteStore) verifyLocked(ctx context.Context, format int64) error {
 	var id, version int64
 	if err := s.conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&id); err != nil {
 		return mapError(err)
@@ -607,7 +700,7 @@ func (s *sqliteStore) verifyLocked(ctx context.Context, format int64, objects []
 	}
 	// SQLite adds an automatic index for each TEXT primary key.
 	expected := map[string]schemaObject{"sqlite_autoindex_es_floor_1": {kind: "index", name: "sqlite_autoindex_es_floor_1"}}
-	for _, object := range objects {
+	for _, object := range schemas[format] {
 		expected[object.name] = object
 	}
 	if len(stored) != len(expected) {
@@ -622,12 +715,18 @@ func (s *sqliteStore) verifyLocked(ctx context.Context, format int64, objects []
 	if err != nil {
 		return err
 	}
-	floor, err := loadFloor(ctx, s.conn, FloorTrustSequence)
-	if err != nil {
-		return err
+	floors := []FloorName{FloorTrustSequence}
+	if format >= 3 {
+		floors = append(floors, FloorOwnerPolicy)
 	}
-	if floor.Epoch > installation.Epoch {
-		return fmt.Errorf("%w: the trust floor names epoch %d, after the installation's %d", ErrCorrupt, floor.Epoch, installation.Epoch)
+	for _, name := range floors {
+		floor, err := loadFloor(ctx, s.conn, name)
+		if err != nil {
+			return err
+		}
+		if floor.Epoch > installation.Epoch {
+			return fmt.Errorf("%w: the %s floor names epoch %d, after the installation's %d", ErrCorrupt, name, floor.Epoch, installation.Epoch)
+		}
 	}
 	if format == 1 {
 		return nil
