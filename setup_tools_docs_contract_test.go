@@ -22,7 +22,7 @@ func TestRemoteAlphaSetupToolsDocsHoldTheirChecks(t *testing.T) {
 		"When that program is not the payload's `es`, or apply cannot read it, `running_es_binary` is a blocker that says what to do next.",
 		"When both binaries are already the payload's, apply installs nothing, makes no backup and restarts nothing, but makes the same checks, because an earlier apply can have installed them and ended before ES ran them.",
 		"Its summary then has no `changed_paths` and `result.non_mutating=true`, and it passes only for an ES that runs the payload's `es` and is ready.",
-		"With `--ssh-target --apply` the wrapper runs apply on the host in that case too, so each `--apply` that check-only does not block gets its own apply summary.",
+		"With `--ssh-target --apply` the wrapper runs apply on the host in that case too.",
 		"`scripts/remote_alpha_deploy_es_binaries_in_place_test.go` holds the running-binary check and the apply with nothing to install.",
 	)
 	assertContainsAll(t, "ES binary deployment, the running binary", configuration,

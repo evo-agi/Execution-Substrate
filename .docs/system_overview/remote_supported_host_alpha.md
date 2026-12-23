@@ -6641,8 +6641,7 @@ The required operator flow for this binary-deployment surface is:
    Its summary then has no `changed_paths` and `result.non_mutating=true`,
    and it passes only for an ES that runs the payload's `es` and is ready.
    With `--ssh-target --apply` the wrapper runs apply on the host in that
-   case too, so each `--apply` that check-only does not block gets its own
-   apply summary.
+   case too.
    `scripts/remote_alpha_deploy_es_binaries_in_place_test.go` holds the
    running-binary check and the apply with nothing to install.
    `scripts/remote_alpha_deploy_es_binaries_test.go` holds

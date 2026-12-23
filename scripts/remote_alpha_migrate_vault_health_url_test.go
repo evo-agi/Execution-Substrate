@@ -325,6 +325,7 @@ func TestRemoteAlphaVaultServiceUserMigrationURLRuleCharacters(t *testing.T) {
 	}
 	cmd := exec.Command("python3", "-I", "-c", "import json, re, sys\nrule = re.compile(\n"+pattern+
 		"\n)\nprint(json.dumps([rule.fullmatch(url) is not None for url in json.load(sys.stdin)]))")
+	cmd.Dir = t.TempDir()
 	cmd.Stdin = bytes.NewReader(input)
 	output, err := cmd.Output()
 	if err != nil {

@@ -280,6 +280,7 @@ func TestRemoteAlphaESBinaryDeploymentApplyReadsTheRunningBinaryFromProc(t *test
 				}
 			}
 			main := exec.Command(fixture.LiveESBinaryPath, "-c", "read -r _")
+			main.Dir = tmpDir
 			stdin, err := main.StdinPipe()
 			if err != nil {
 				t.Fatal(err)
