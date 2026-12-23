@@ -131,6 +131,7 @@ Expect `es state init: installation <id>, epoch 1, trust floor sequence 0; ES ac
 ES runs only what the owner policy permits, and does not start without one. The owner policy is a list of rules that the owner signs with their own keys. [configuration.md](../../.docs/system_overview/configuration.md), ES, "The owner policy", explains it, and says how to keep the keys and how to replace one. The commands below make three keys as files, sign the first policy and install it. Run the ones that use a private key on the machine that keeps the keys, not on ES's host: there, `draft` and `statement` need only the files they name. Before `draft`, copy the template to `rules.cedar` and change it to the callers and publishers that this ES is for. `openssl` asks you for a passphrase for each key:
 
 ```bash
+mkdir -m 0700 /abs/path/owner
 cp .examples/config/owner_policy.cedar /abs/path/owner/rules.cedar
 cd /abs/path/owner
 for key in desk laptop safe; do
