@@ -2927,8 +2927,9 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			service + "NewService|initializer": 1, service + "Service.prepareArtifactFromEvidenceRecord|read": 3,
 			admission + "Service.operationalAdmissionContent|read": 2,
 		}},
-		{"Service", "admissionPolicyEvaluator", map[string]int{
-			service + "NewService|initializer": 1, "es/admission/policy_payload.go:Service.enforceAdmissionPolicy|read": 1,
+		{"Service", "ownerPolicy", map[string]int{
+			service + "NewService|initializer": 1, "es/admission/owner_policy.go:Service.ownerRules|read": 2,
+			"es/admission/owner_policy.go:Service.permitRun|read":  1,
 			admission + "Service.operationalAdmissionContent|read": 2,
 		}},
 		// A domain's caller fact is made once, by its constructor, from the
@@ -2940,12 +2941,11 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 		}},
 		{"handoffOwner", "service", map[string]int{handoff + "Service.advanceOperational|initializer": 1, handoff + "liveSender.consume|read": 1}},
 		{"handoffOwner", "admission", map[string]int{handoff + "Service.advanceOperational|initializer": 1, handoff + "liveSender.consume|read": 1}},
-		{"operationalAdmissionProofHooks", "required", map[string]int{admission + "Service.qualifyOperationalRetained|read": 2}},
+		{"operationalAdmissionProofHooks", "asked", map[string]int{admission + "Service.qualifyOperationalRetained|read": 2}},
 		{"operationalAdmissionProofHooks", "evaluated", map[string]int{admission + "Service.qualifyOperationalRetained|read": 2}},
-		{"operationalAdmissionProofHooks", "contextObserved", map[string]int{admission + "Service.qualifyOperationalRetained|read": 2}},
 		// The skew hook is read inside the function the install hands to the
-		// state, which asks it at every sample. The stricter evaluator is
-		// appended behind the built-in set of the view.
+		// state, which asks it at every sample. The stricter hook is asked
+		// after the rules of the view.
 		{"operationalAdmissionProofHooks", "skew", map[string]int{admission + "Service.installOperationalAdmission|read+closure": 2}},
 		{"operationalAdmissionProofHooks", "stricter", map[string]int{admission + "Service.qualifyOperationalRetained|read": 2}},
 	}
@@ -2997,7 +2997,7 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 		}},
 		{"view", "content", map[string]int{
 			state + "State.Install|initializer": 1, state + "State.Confirm|read": 3, state + "View.Trust|read": 1,
-			state + "View.Sequence|read": 1, state + "View.Verifier|read": 1, state + "View.Policies|read": 1,
+			state + "View.Sequence|read": 1, state + "View.Verifier|read": 1, state + "View.OwnerPolicy|read": 1,
 			state + "View.Release|read": 1,
 		}},
 		{"view", "proof", map[string]int{state + "State.Install|initializer": 1, state + "View.Proof|read": 1}},
@@ -3341,7 +3341,7 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 		}
 		for name, text := range map[string]string{
 			"plain data of the state package": "type zzGuardProbeHolder struct {\n\tcontent admissionstate.Content\n\towner *Service\n\tnext *zzGuardProbeHolder\n}",
-			"a variable with plain data":      "var zzGuardProbeKept []admissionstate.Policy",
+			"a variable with plain data":      "var zzGuardProbeKept []admissionstate.Verifier",
 			"a named type that names itself":  "type zzGuardProbeList []zzGuardProbeList\ntype zzGuardProbeHolder struct{ kept zzGuardProbeList }",
 			"a named type of handles alone":   "type zzGuardProbeViews []admissionstate.View",
 		} {
@@ -3497,7 +3497,7 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 				"the zero handle":          "func zzCompiles() admissionstate.View { return admissionstate.View{} }",
 				"handles compared":         "func zzCompiles(a, b admissionstate.View) bool { return a == b }",
 				"a type with a handle":     "type zzCompiles struct{ held admissionstate.State }",
-				"content made by a caller": "func zzCompiles() admissionstate.Content { return admissionstate.Content{Policies: []admissionstate.Policy{{ID: \"x\"}}} }",
+				"content made by a caller": "func zzCompiles() admissionstate.Content { return admissionstate.Content{OwnerPolicy: []byte(\"x\")} }",
 			} {
 				if got := check(text); len(got) != 0 {
 					t.Fatalf("%s: control %q does not compile: %q", view.target, name, got)
@@ -4305,19 +4305,24 @@ func repositoryProductionListings(t *testing.T, root string) (map[string][]strin
 // version is held against what the go command selects, so a new version of a
 // listed package is a reviewed change as well.
 var operationalGuardReviewedDependencyPackages = map[string]string{
-	"github.com/go-jose/go-jose/v4":                        "github.com/go-jose/go-jose/v4@v4.1.6",
-	"github.com/go-jose/go-jose/v4/jwt":                    "github.com/go-jose/go-jose/v4@v4.1.6",
-	"github.com/spiffe/go-spiffe/v2/proto/spiffe/workload": "github.com/spiffe/go-spiffe/v2@v2.7.0",
-	"github.com/spiffe/go-spiffe/v2/spiffeid":              "github.com/spiffe/go-spiffe/v2@v2.7.0",
-	"github.com/spiffe/go-spiffe/v2/svid/jwtsvid":          "github.com/spiffe/go-spiffe/v2@v2.7.0",
-	"github.com/spiffe/go-spiffe/v2/workloadapi":           "github.com/spiffe/go-spiffe/v2@v2.7.0",
-	"golang.org/x/sys/unix":                                "golang.org/x/sys@v0.50.0",
-	"golang.org/x/text/unicode/norm":                       "golang.org/x/text@v0.44.0",
-	"golang.org/x/text/unicode/rangetable":                 "golang.org/x/text@v0.44.0",
-	"google.golang.org/grpc":                               "google.golang.org/grpc@v1.83.2",
-	"google.golang.org/grpc/codes":                         "google.golang.org/grpc@v1.83.2",
-	"google.golang.org/grpc/status":                        "google.golang.org/grpc@v1.83.2",
-	"modernc.org/sqlite":                                   "modernc.org/sqlite@v1.54.0",
+	"github.com/cedar-policy/cedar-go":                       "github.com/cedar-policy/cedar-go@v1.9.5",
+	"github.com/cedar-policy/cedar-go/types":                 "github.com/cedar-policy/cedar-go@v1.9.5",
+	"github.com/cedar-policy/cedar-go/x/exp/ast":             "github.com/cedar-policy/cedar-go@v1.9.5",
+	"github.com/cedar-policy/cedar-go/x/exp/schema":          "github.com/cedar-policy/cedar-go@v1.9.5",
+	"github.com/cedar-policy/cedar-go/x/exp/schema/validate": "github.com/cedar-policy/cedar-go@v1.9.5",
+	"github.com/go-jose/go-jose/v4":                          "github.com/go-jose/go-jose/v4@v4.1.6",
+	"github.com/go-jose/go-jose/v4/jwt":                      "github.com/go-jose/go-jose/v4@v4.1.6",
+	"github.com/spiffe/go-spiffe/v2/proto/spiffe/workload":   "github.com/spiffe/go-spiffe/v2@v2.7.0",
+	"github.com/spiffe/go-spiffe/v2/spiffeid":                "github.com/spiffe/go-spiffe/v2@v2.7.0",
+	"github.com/spiffe/go-spiffe/v2/svid/jwtsvid":            "github.com/spiffe/go-spiffe/v2@v2.7.0",
+	"github.com/spiffe/go-spiffe/v2/workloadapi":             "github.com/spiffe/go-spiffe/v2@v2.7.0",
+	"golang.org/x/sys/unix":                                  "golang.org/x/sys@v0.50.0",
+	"golang.org/x/text/unicode/norm":                         "golang.org/x/text@v0.44.0",
+	"golang.org/x/text/unicode/rangetable":                   "golang.org/x/text@v0.44.0",
+	"google.golang.org/grpc":                                 "google.golang.org/grpc@v1.83.2",
+	"google.golang.org/grpc/codes":                           "google.golang.org/grpc@v1.83.2",
+	"google.golang.org/grpc/status":                          "google.golang.org/grpc@v1.83.2",
+	"modernc.org/sqlite":                                     "modernc.org/sqlite@v1.54.0",
 }
 
 // operationalGuardDotlessImportPath applies the go command's own test for a
@@ -5458,8 +5463,9 @@ func TestOperationalGuardProductionFilesHoldNoLineDirective(t *testing.T) {
 // //go:linkname outside a file that imports unsafe, but the list does not
 // rely on either: a verb that is not listed fails a test until it is reviewed
 // and listed. The list is exact in both directions, like the reviewed
-// dependency packages.
-var operationalGuardReviewedCompilerDirectives = map[string]bool{"build": true}
+// dependency packages. An embed directive puts the bytes of a file beside the
+// source into the variable below it and runs nothing.
+var operationalGuardReviewedCompilerDirectives = map[string]bool{"build": true, "embed": true}
 
 // operationalGuardCompilerDirectiveVerb returns the verb of a comment that is
 // a //go: directive or looks like one, "//go:" followed by anything, in any
@@ -5956,7 +5962,7 @@ func slicesContain(values []string, value string) bool {
 // same commit, and a second production file, or a file of another language,
 // is refused. Test files are not held.
 const operationalAdmissionStateDirectory = "es/admission/internal/admissionstate"
-const operationalAdmissionStatePin = "sha256:2b0ae48eacfd127a375efc2a8670788cdc455b6d5e699ffaa2dd7a17ee7ac7dd"
+const operationalAdmissionStatePin = "sha256:db03970ac6039fe0f82d3f428ce09d88dfc244314eac5ea6e16ae68685991602"
 
 func validateOperationalAdmissionStatePackage(listings map[string][]string, sources map[string]string, pin string) error {
 	entries, ok := listings[operationalAdmissionStateDirectory]
@@ -9806,7 +9812,10 @@ func planBuildPostFreezeClosure(pkg *typedProductionPackage) (planPostFreezeInve
 		"resolveExecutionPlatformStateOwnerModel": true,
 		"newSubmitConfigSnapshot":                 true,
 		"normalizeSubmitPlacementFacts":           true,
-		"fetchPayloadBytes":                       true,
+		"readStaticScriptPayload":                 true,
+		"checkStaticScriptPayload":                true,
+		"permitRun":                               true,
+		"permitMount":                             true,
 		"fetchPayloadBytesWithin":                 true,
 		"captureRuntimeSupport":                   true,
 		"captureWorkloadTrustMaterial":            true,
@@ -10523,7 +10532,6 @@ func validateResolvedPlanSemanticCallFlow(pkg *typedProductionPackage) error {
 		{label: "resolve runtime profile", name: "resolveExecutionRuntimeProfile"},
 		{label: "normalize placement", name: "normalizeSubmitPlacementFacts"},
 		{label: "resolve resources", name: "resolveTaskResources"},
-		{label: "acquire payload", receiver: "Service", name: "fetchPayloadBytes"},
 		{label: "capture runtime support", name: "captureRuntimeSupport"},
 		{label: "resolve mounts", receiver: "Service", name: "resolveRuntimeMounts"},
 		{label: "capture workload trust", name: "captureWorkloadTrustMaterial"},
@@ -10533,6 +10541,18 @@ func validateResolvedPlanSemanticCallFlow(pkg *typedProductionPackage) error {
 		{label: "freeze host materialization context", name: "newHostMaterializationContext"},
 	}); err != nil {
 		return fmt.Errorf("submit resolver semantic flow: %w", err)
+	}
+	// The grant decides the lane before the owner's rules are asked, and the
+	// payload is read only for a run they permit.
+	if err := validateSemanticCallSequence(pkg, "Service", "prepareAdmission", []semanticCallDefinition{
+		{label: "validate request", name: "validatePrepareRequest"},
+		{label: "admit artifact", receiver: "Service", name: "prepareArtifact"},
+		{label: "decide workload grants", receiver: "Service", name: "decideWorkloadGrants"},
+		{label: "state the run", name: "newOwnerRun"},
+		{label: "ask the owner's rules", receiver: "Service", name: "permitRun"},
+		{label: "acquire payload", receiver: "Service", name: "readStaticScriptPayload"},
+	}); err != nil {
+		return fmt.Errorf("admission semantic flow: %w", err)
 	}
 	if err := validateSemanticCallSequence(pkg, "", "validateRuntimeMountArchiveWithinBudgets", []semanticCallDefinition{
 		{label: "open bounded gzip stream", importPath: "compress/gzip", name: "NewReader"},
@@ -10591,10 +10611,10 @@ func validateReviewedStaticArchiveBoundary(admissionPkg, archivePkg, runtimePkg 
 	}{
 		{"shared gzip traversal", archivePkg, "compress/gzip", "NewReader", map[string]int{"es/internal/staticarchive/archive.go:Open": 1}},
 		{"shared tar traversal", archivePkg, "archive/tar", "NewReader", map[string]int{"es/internal/staticarchive/archive.go:Open": 1}},
-		{"policy shared archive open", admissionPkg, staticArchive, "Open", map[string]int{"es/admission/policy_payload.go:extractStaticScriptEntrypointText": 1}},
-		{"policy shared archive traversal", admissionPkg, staticArchive, "Next", map[string]int{"es/admission/policy_payload.go:extractStaticScriptEntrypointText": 1}},
-		{"policy shared namespace", admissionPkg, staticArchive, "Add", map[string]int{"es/admission/policy_payload.go:extractStaticScriptEntrypointText": 1}},
-		{"policy shared completion", admissionPkg, staticArchive, "Finish", map[string]int{"es/admission/policy_payload.go:extractStaticScriptEntrypointText": 1}},
+		{"payload shared archive open", admissionPkg, staticArchive, "Open", map[string]int{"es/admission/static_script_payload.go:checkStaticScriptPayload": 1}},
+		{"payload shared archive traversal", admissionPkg, staticArchive, "Next", map[string]int{"es/admission/static_script_payload.go:checkStaticScriptPayload": 1}},
+		{"payload shared namespace", admissionPkg, staticArchive, "Add", map[string]int{"es/admission/static_script_payload.go:checkStaticScriptPayload": 1}},
+		{"payload shared completion", admissionPkg, staticArchive, "Finish", map[string]int{"es/admission/static_script_payload.go:checkStaticScriptPayload": 1}},
 		{"runtime shared archive open", runtimePkg, staticArchive, "Open", map[string]int{"es/runtimehelper/supervisor.go:extractWorkloadArchive": 1}},
 		{"runtime shared archive traversal", runtimePkg, staticArchive, "Next", map[string]int{"es/runtimehelper/supervisor.go:extractWorkloadArchive": 1}},
 		{"runtime shared namespace", runtimePkg, staticArchive, "Add", map[string]int{"es/runtimehelper/supervisor.go:extractWorkloadArchive": 1}},

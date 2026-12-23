@@ -25,7 +25,7 @@ const (
 	// applicationID marks an installation database ("ESST").
 	applicationID = 0x45535354
 	// schemaVersion is the one format this ES reads and writes. Open brings a
-	// database of an older format to it, one format at a time (upgrades).
+	// database of an older format to it, one format at a time (upgradeOf).
 	schemaVersion = 3
 	// maxTrustFloor is the highest trust sequence floor Init and Restore
 	// set: one below the highest sequence EGS can sign, so that EGS can
@@ -33,13 +33,20 @@ const (
 	maxTrustFloor = egscontract.MaxTrustModelSequence - 1
 )
 
-// schemas holds the whole schema of each format, statement by statement.
-// Open compares the stored schema with it, so a database whose rules were
-// changed, a dropped trigger among them, is refused.
-var schemas = map[int64][]schemaObject{
-	1: slices.Concat([]schemaObject{installationTable, trustFloorTable}, installationRules, floorRules),
-	2: slices.Concat([]schemaObject{installationTable, trustFloorTable}, installationRules, floorRules, decisionSchema),
-	3: slices.Concat([]schemaObject{installationTable, floorTable}, installationRules, floorRules, decisionSchema, ownerPolicySchema),
+// schemaOf returns the whole schema of a format, statement by statement, and
+// nothing for a format this ES does not know. Open compares the stored schema
+// with it, so a database whose rules were changed, a dropped trigger among
+// them, is refused.
+func schemaOf(format int64) []schemaObject {
+	switch format {
+	case 1:
+		return slices.Concat([]schemaObject{installationTable, trustFloorTable}, installationRules, floorRules)
+	case 2:
+		return slices.Concat([]schemaObject{installationTable, trustFloorTable}, installationRules, floorRules, decisionSchema)
+	case schemaVersion:
+		return slices.Concat([]schemaObject{installationTable, floorTable}, installationRules, floorRules, decisionSchema, ownerPolicySchema)
+	}
+	return nil
 }
 
 var installationTable = schemaObject{"table", "es_installation", `CREATE TABLE es_installation (
@@ -133,18 +140,24 @@ type schemaObject struct {
 	kind, name, sql string
 }
 
-// upgrades holds, for each older format, the statements that make the next
-// one of it.
-var upgrades = map[int64][]string{
-	1: statements(decisionSchema),
-	// SQLite cannot change the CHECK of a table, so the floors move to a new
-	// one. Its triggers come after the rows, which are not first writes.
-	2: slices.Concat([]string{
-		`ALTER TABLE es_floor RENAME TO es_floor_before`,
-		floorTable.sql,
-		`INSERT INTO es_floor (name, value, digest, revision, epoch) SELECT name, value, digest, revision, epoch FROM es_floor_before`,
-		`DROP TABLE es_floor_before`,
-	}, statements(floorRules), []string{firstOwnerPolicyFloorSQL}, statements(ownerPolicySchema)),
+// upgradeOf returns the statements that make the next format of an older one,
+// and nothing for any other format.
+func upgradeOf(format int64) []string {
+	switch format {
+	case 1:
+		return statements(decisionSchema)
+	case 2:
+		// SQLite cannot change the CHECK of a table, so the floors move to a
+		// new one. Its triggers come after the rows, which are not first
+		// writes.
+		return slices.Concat([]string{
+			`ALTER TABLE es_floor RENAME TO es_floor_before`,
+			floorTable.sql,
+			`INSERT INTO es_floor (name, value, digest, revision, epoch) SELECT name, value, digest, revision, epoch FROM es_floor_before`,
+			`DROP TABLE es_floor_before`,
+		}, statements(floorRules), []string{firstOwnerPolicyFloorSQL}, statements(ownerPolicySchema))
+	}
+	return nil
 }
 
 func statements(objects []schemaObject) []string {
@@ -233,15 +246,15 @@ func (s *sqliteStore) upgrade(ctx context.Context) error {
 		if err := s.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 			return mapError(err)
 		}
-		steps, older := upgrades[version]
-		if id != applicationID || !older {
+		steps := upgradeOf(version)
+		if id != applicationID || len(steps) == 0 {
 			return nil
 		}
 		if err := s.verifyLocked(ctx, version); err != nil {
 			return err
 		}
 		if err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			for _, step := range append(slices.Clone(steps), fmt.Sprintf("PRAGMA user_version = %d", version+1)) {
+			for _, step := range append(steps, fmt.Sprintf("PRAGMA user_version = %d", version+1)) {
 				if _, err := tx.ExecContext(ctx, step); err != nil {
 					return err
 				}
@@ -305,7 +318,7 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 	}
 	defer store.Close()
 	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		for _, object := range schemas[schemaVersion] {
+		for _, object := range schemaOf(schemaVersion) {
 			if _, err := tx.ExecContext(ctx, object.sql); err != nil {
 				return err
 			}
@@ -700,7 +713,7 @@ func (s *sqliteStore) verifyLocked(ctx context.Context, format int64) error {
 	}
 	// SQLite adds an automatic index for each TEXT primary key.
 	expected := map[string]schemaObject{"sqlite_autoindex_es_floor_1": {kind: "index", name: "sqlite_autoindex_es_floor_1"}}
-	for _, object := range schemas[format] {
+	for _, object := range schemaOf(format) {
 		expected[object.name] = object
 	}
 	if len(stored) != len(expected) {

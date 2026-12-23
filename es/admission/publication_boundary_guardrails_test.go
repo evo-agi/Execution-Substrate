@@ -728,10 +728,6 @@ func TestPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
 		}
 		return names
 	}
-	const policy = "package admission\n\n" +
-		"type AdmissionPolicyDecision struct{ Allowed bool }\n\n" +
-		"func AllowAdmissionPolicyDecision() AdmissionPolicyDecision { return AdmissionPolicyDecision{Allowed: true} }\n\n" +
-		"func DenyAdmissionPolicyDecision() AdmissionPolicyDecision { return AdmissionPolicyDecision{} }\n"
 	const service = "package admission\n\nimport \"encoding/json\"\n\n" +
 		"type signedRuntimeTrustResponse struct {\n" +
 		"\tSignature   string          `json:\"signature\"`\n" +
@@ -746,10 +742,13 @@ func TestPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
 	const record = "package admission\n\n" +
 		"func (d *decision) evidenceVerified(facts workloadGrantEvidenceFacts) {\n" +
 		"\tif judged := d.judged(); judged != nil {\n\t\tjudged.Publisher = facts.publisherPrincipal\n\t}\n}\n"
+	const owner = "package admission\n\nimport \"execution-substrate/es/ownerpolicy\"\n\n" +
+		"func ownerPackage(artifact preparedArtifact) ownerpolicy.Package {\n" +
+		"\treturn ownerpolicy.Package{\n\t\tPublisher: artifact.grantFacts.publisherPrincipal,\n\t}\n}\n"
 	for name, test := range map[string]struct{ file, source string }{
-		"the policy seam type and its constructors": {"policy.go", policy},
-		"the workload grant publisher read":         {"workload_grants.go", grants},
-		"the publisher in the decision record":      {"decision_record.go", record},
+		"the workload grant publisher read":    {"workload_grants.go", grants},
+		"the publisher in the decision record": {"decision_record.go", record},
+		"the publisher the owner's rules read": {"owner_policy.go", owner},
 	} {
 		t.Run("allowed: "+name, func(t *testing.T) {
 			if got := refused(test.file, test.source); len(got) != 0 {
@@ -758,27 +757,8 @@ func TestPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
 		})
 	}
 	for name, test := range map[string]struct{ file, source, want string }{
-		"an identifier with a comment that names the seam type": {"policy.go", policy + "\nvar zzProbePolicyDecision = 1 // AdmissionPolicyDecision\n", "9:PolicyDecision"},
-		"an identifier on a line that uses the seam type":       {"policy.go", policy + "\nvar zzPolicyDecision AdmissionPolicyDecision\n", "9:PolicyDecision"},
-		"the seam type in another file":                         {"service.go", policy, "3:PolicyDecision"},
-		"an identifier that contains the seam type's name":      {"policy.go", policy + "\nvar AdmissionPolicyDecisionOverride = 1\n", "9:PolicyDecision"},
-		"the seam type in a policy.go of another package":       {"../app/policy.go", policy, "3:PolicyDecision"},
-		"the seam type under a line directive that names policy.go": {"service.go",
-			"package admission\n\n//line policy.go:4\ntype AdmissionPolicyDecision struct{ Allowed bool }\n", "4:PolicyDecision"},
-		"a local that shadows the seam type": {"policy.go", policy +
-			"\nfunc zz() int { AdmissionPolicyDecision := 1; return AdmissionPolicyDecision }\n", "9:PolicyDecision"},
-		"a parameter named like a constructor": {"policy.go", policy +
-			"\nfunc zz(AllowAdmissionPolicyDecision int) int { return AllowAdmissionPolicyDecision }\n", "9:PolicyDecision"},
-		"a field named like the seam type": {"policy.go", policy +
-			"\ntype ZzView struct{ AdmissionPolicyDecision string }\n", "9:PolicyDecision"},
-		"a method named like a constructor": {"policy.go", policy +
-			"\ntype zzOther struct{}\n\nfunc (zzOther) DenyAdmissionPolicyDecision() {}\n", "11:PolicyDecision"},
-		"a label named like the seam type": {"policy.go", policy +
-			"\nfunc zz() {\nAdmissionPolicyDecision:\n\tfor {\n\t\tbreak AdmissionPolicyDecision\n\t}\n}\n", "10:PolicyDecision"},
-		"a package variable named like a constructor": {"policy.go",
-			"package admission\n\nvar AllowAdmissionPolicyDecision = 1\n", "3:PolicyDecision"},
-		"another forbidden identifier in policy.go": {"policy.go", policy +
-			"\nvar zzPublishedAt = 1\n", "9:Published"},
+		"a policy decision, which no code of ES declares": {"owner_policy.go",
+			"package admission\n\ntype AdmissionPolicyDecision struct{ Allowed bool }\n", "3:PolicyDecision"},
 		"the publication field of EGS's v1 answer, which ES no longer reads": {"service.go", service, "7:Publication"},
 		"another forbidden string in service.go": {"service.go", service +
 			"\nconst zzDecisions = \"policy_decisions\"\n", "10:policy_decisions"},
@@ -825,6 +805,19 @@ func TestPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
 			"judged.Publisher =", "d.stage =", 1), "5:publisher"},
 		"the publisher read back from the decision record": {"decision_record.go", record +
 			"\nfunc zz(d *decision) string { return d.known.Artifact.Publisher }\n", "9:Publisher"},
+		"the owner's rules' publisher in another file": {"service.go", owner, "7:Publisher"},
+		"the owner's rules' publisher in another function": {"owner_policy.go", strings.Replace(owner,
+			"func ownerPackage(", "func zzPackage(", 1), "7:Publisher"},
+		"the owner's rules' publisher in a method": {"owner_policy.go", strings.Replace(owner,
+			"func ownerPackage(", "func (s *Service) ownerPackage(", 1), "7:Publisher"},
+		"the owner's rules' publisher from another value": {"owner_policy.go", strings.Replace(owner,
+			"artifact.grantFacts.publisherPrincipal", "artifact.claimed", 1), "7:Publisher"},
+		"the grant fact as another fact of the owner's rules": {"owner_policy.go", strings.Replace(owner,
+			"Publisher:", "SignerKeyID:", 1), "7:publisher"},
+		"the owner's rules' publisher in a value of another type": {"owner_policy.go", strings.Replace(owner,
+			"return ownerpolicy.Package{", "return zzPackage{", 1), "7:Publisher"},
+		"the publisher read back from the owner's facts": {"owner_policy.go", owner +
+			"\nfunc zz(p ownerpolicy.Package) string { return p.Publisher }\n", "11:Publisher"},
 		"another publisher identifier in workload_grants.go": {"workload_grants.go", grants +
 			"\nvar zzPublisherName = 1\n", "19:Publisher"},
 	} {
@@ -1422,40 +1415,18 @@ func publicationSourceLine(lines []string, line int) string {
 	return strings.TrimSpace(lines[line-1])
 }
 
-// admissionPolicyDecisionObjects are the objects of es/admission's
-// policy.go that hold PolicyDecision, with their kinds: ES Admission Policy
-// Layer v0 owns AdmissionPolicyDecision as a local policy seam type and its
-// two constructors. This is not AGS claims.package.publication PolicyDecision
-// grammar.
-var admissionPolicyDecisionObjects = map[string]ast.ObjKind{
-	"AdmissionPolicyDecision":      ast.Typ,
-	"AllowAdmissionPolicyDecision": ast.Fun,
-	"DenyAdmissionPolicyDecision":  ast.Fun,
-}
-
 // allowedPublicationOccurrence allows an occurrence by the code
 // that holds it, never by the text of its line: a comment on the same line
 // allows nothing.
 func allowedPublicationOccurrence(occurrence publicationSourceOccurrence) bool {
 	switch occurrence.spelling {
-	case "PolicyDecision":
-		// Only the top-level declarations of the seam type and its
-		// constructors in policy.go, and the identifiers the parser resolves
-		// to them. A local, a parameter, a field, a method or a label with the
-		// same name is another object.
-		identifier, ok := occurrence.node.(*ast.Ident)
-		if !ok || occurrence.file != "policy.go" || occurrence.syntax == nil || occurrence.syntax.Scope == nil {
-			return false
-		}
-		kind, named := admissionPolicyDecisionObjects[identifier.Name]
-		object := occurrence.syntax.Scope.Lookup(identifier.Name)
-		return named && object != nil && object.Kind == kind && identifier.Obj == object
 	case "Publication", "publication":
 		return workloadGrantPublisherRead(occurrence)
 	case "Invoker":
 		return workloadGrantPublisherRead(occurrence)
 	case "Publisher", "publisher":
-		return workloadGrantPublisherField(occurrence) || decisionRecordPublisher(occurrence)
+		return workloadGrantPublisherField(occurrence) || decisionRecordPublisher(occurrence) ||
+			ownerPackagePublisher(occurrence)
 	}
 	return false
 }
@@ -1490,6 +1461,40 @@ func decisionRecordPublisher(occurrence publicationSourceOccurrence) bool {
 		method.Name.Name == decisionRecordWriteMethod &&
 		len(assign.Lhs) == 1 && len(assign.Rhs) == 1 &&
 		types.ExprString(assign.Lhs[0])+" "+assign.Tok.String()+" "+types.ExprString(assign.Rhs[0]) == decisionRecordPublisherText
+}
+
+// The owner's rules read the publisher of an artifact as a fact
+// (.docs/execution_lifecycle/contracts.md, section 5D). One entry of one
+// composite literal of owner_policy.go states it, from the grant fact.
+const (
+	ownerPackageFile          = "owner_policy.go"
+	ownerPackageFunction      = "ownerPackage"
+	ownerPackageType          = "ownerpolicy.Package"
+	ownerPackagePublisherText = "artifact.grantFacts.publisherPrincipal"
+)
+
+// ownerPackagePublisher allows Publisher as the key of that entry, and
+// publisherPrincipal as the selector of its value.
+func ownerPackagePublisher(occurrence publicationSourceOccurrence) bool {
+	identifier, ok := occurrence.node.(*ast.Ident)
+	if !ok || occurrence.file != ownerPackageFile || occurrence.syntax == nil {
+		return false
+	}
+	ancestors := astAncestors(occurrence.syntax, identifier)
+	if last := len(ancestors) - 1; last > 0 {
+		if selector, isSelector := ancestors[last].(*ast.SelectorExpr); isSelector && selector.Sel == identifier {
+			ancestors = ancestors[:last]
+		}
+	}
+	// File > FuncDecl > BlockStmt > ReturnStmt > CompositeLit > KeyValueExpr.
+	if len(ancestors) != 6 {
+		return false
+	}
+	literal, isLiteral := ancestors[4].(*ast.CompositeLit)
+	entry, isEntry := ancestors[5].(*ast.KeyValueExpr)
+	return isLiteral && isEntry && ancestors[1] == topLevelFunctionDecl(occurrence.syntax, ownerPackageFunction) &&
+		types.ExprString(literal.Type) == ownerPackageType && isIdentNamed(entry.Key, "Publisher") &&
+		types.ExprString(entry.Value) == ownerPackagePublisherText
 }
 
 // Workload grants match on one AGS publication claim, the publisher

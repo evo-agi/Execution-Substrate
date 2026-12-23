@@ -706,7 +706,7 @@ func formatOne(t *testing.T) string {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, object := range schemas[1] {
+	for _, object := range schemaOf(1) {
 		if err := rawExec(t, dir, object.sql); err != nil {
 			t.Fatal(err)
 		}
@@ -725,7 +725,7 @@ PRAGMA application_id = %d; PRAGMA user_version = 1`, strings.Repeat("5a", 32), 
 func requireSchemaKept(t *testing.T, format int64, want string) {
 	t.Helper()
 	var text strings.Builder
-	for _, object := range schemas[format] {
+	for _, object := range schemaOf(format) {
 		fmt.Fprintf(&text, "%s %s %s\n", object.kind, object.name, object.sql)
 	}
 	if got := sha256.Sum256([]byte(text.String())); hex.EncodeToString(got[:]) != want {

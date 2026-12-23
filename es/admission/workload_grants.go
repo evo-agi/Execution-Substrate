@@ -38,12 +38,12 @@ type workloadGrantEvidenceFacts struct {
 
 // workloadGrantEvidenceFactsFrom reads the grant facts from evidence whose
 // seal ES has verified. The publisher principal is the one AGS publication
-// claim ES admission reads, and it reads it only to match workload grants and
-// to name the publisher in the record of admission decisions: it never becomes
-// ES request or response grammar. The signed canonical
-// forms of both values are trimmed, so the trimmed values are the ones the
-// evidence signature covers. A guard test allows the publication field names
-// in this function only.
+// claim ES admission reads, and it reads it only to match workload grants, to
+// state it to the owner's rules and to name the publisher in the record of
+// admission decisions: it never becomes ES request or response grammar. The
+// signed canonical forms of both values are trimmed, so the trimmed values are
+// the ones the evidence signature covers. A guard test allows the publication
+// field names in this function only.
 func workloadGrantEvidenceFactsFrom(artifactEvidence evidence.ArtifactEvidence) workloadGrantEvidenceFacts {
 	return workloadGrantEvidenceFacts{
 		publisherPrincipal: strings.TrimSpace(artifactEvidence.Claims.Package.Publication.Invoker.Principal),

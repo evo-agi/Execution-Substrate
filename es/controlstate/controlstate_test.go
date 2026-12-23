@@ -872,7 +872,7 @@ func TestOpenRefusesADatabaseOfAnotherKindFormatOrSchema(t *testing.T) {
 		initAt(t, dir, 0)
 		// The trigger is put back exactly as it was, so only the row is wrong.
 		var forward string
-		for _, object := range schemas[schemaVersion] {
+		for _, object := range schemaOf(schemaVersion) {
 			if object.name == "es_floor_forward" {
 				forward = object.sql
 			}

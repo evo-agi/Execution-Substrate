@@ -152,13 +152,6 @@ const stateUsage = `usage: es state init -config <es.json> -trust-floor <n>
        es state decisions -config <es.json> [-after <n>]
        es state trim-decisions -config <es.json> -through <n> -hash <sha256:...>`
 
-var stateCommands = map[string]command{
-	"init":           withConfig(initCommand),
-	"restore":        withConfig(restoreCommand),
-	"decisions":      withConfig(decisionsCommand),
-	"trim-decisions": withConfig(trimDecisionsCommand),
-}
-
 // stateTimeout bounds a command that writes the installation database.
 const stateTimeout = time.Minute
 
@@ -269,5 +262,10 @@ func parseNumber(name, text string, least int64, what string) (int64, error) {
 // (.docs/system_overview/configuration.md, "state"). ES must not be running:
 // the installation database is open to one process at a time.
 func RunState(args []string, stdout, stderr io.Writer) int {
-	return runCommand("es state", stateUsage, stateCommands, args, stdout, stderr)
+	return runCommand("es state", stateUsage, map[string]command{
+		"init":           withConfig(initCommand),
+		"restore":        withConfig(restoreCommand),
+		"decisions":      withConfig(decisionsCommand),
+		"trim-decisions": withConfig(trimDecisionsCommand),
+	}, args, stdout, stderr)
 }

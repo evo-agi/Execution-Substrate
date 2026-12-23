@@ -231,7 +231,7 @@ func formatTwo(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
-	entry, err := encodeDecision(Installation{ID: [32]byte([]byte(strings.Repeat("\x5a", 32))), Epoch: 3}, 1, [32]byte{}, time.Now(), refused("before"))
+	entry, err := encodeDecision(Installation{ID: [32]byte([]byte(strings.Repeat("\x5a", 32))), Epoch: 3}, 1, [32]byte{}, time.Now(), [16]byte{1}, refused("before"))
 	if err != nil {
 		t.Fatal(err)
 	}

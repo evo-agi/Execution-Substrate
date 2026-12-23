@@ -28,13 +28,6 @@ const policyUsage = `usage: es policy draft -installation <id> -rules <file> -ow
        es policy install -config <es.json> -policy <policy file> -signature <role>:<file> ... [-trust-owner-key <sha256:...> ...]
        es policy show -config <es.json> [-revision <n>]`
 
-var policyCommands = map[string]command{
-	"draft":     draftCommand,
-	"statement": statementCommand,
-	"install":   withConfig(installCommand),
-	"show":      withConfig(showCommand),
-}
-
 // maxKeyFileBytes is more than the PEM file of a P-256 public key has.
 const maxKeyFileBytes = 4 << 10
 
@@ -45,7 +38,12 @@ const maxKeyFileBytes = 4 << 10
 // and statement read only the files they name, so they also run on a machine
 // that has no ES. install and show need ES stopped.
 func RunPolicy(args []string, stdout, stderr io.Writer) int {
-	return runCommand("es policy", policyUsage, policyCommands, args, stdout, stderr)
+	return runCommand("es policy", policyUsage, map[string]command{
+		"draft":     draftCommand,
+		"statement": statementCommand,
+		"install":   withConfig(installCommand),
+		"show":      withConfig(showCommand),
+	}, args, stdout, stderr)
 }
 
 // repeated is a flag that may be given more than once.
