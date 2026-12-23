@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1212,6 +1213,7 @@ case "$n" in
 systemctl) [ "$1" = show ] && [ -f "$d/systemctl/$2" ] && { cat "$d/systemctl/$2"; exit 0; }; exit 1;;
 spire-server) [ "$1" = entry ] && [ "$2" = show ] && [ -f "$d/spire-selectors" ] && { cat "$d/spire-selectors"; exit 0; }; exit 1;;
 pro) [ "$1" = fix ] && [ "$3" = --dry-run ] && [ -f "$d/pro/$2" ] && { cat "$d/pro/$2"; exit 0; }; exit 1;;
+python3) sed -e "s|\"/etc/modprobe.d\", \"/lib/modprobe.d\", \"/usr/lib/modprobe.d\"|\"$FAKE_DATA_DIR/modprobe.d\",|" -e "s|https://127.0.0.1:4646|https://127.0.0.1:${FAKE_NOMAD_PORT:-1}|" | exec __REAL_PYTHON__ "$@";;
 dnf|yum) [ "$1" = updateinfo ] && [ "$2" = info ] && [ -f "$d/$n/$4" ] && { cat "$d/$n/$4"; exit "$(cat "$d/$n-rc" 2>/dev/null || echo 0)"; }; exit 1;;
 lsmod) if [ -f "$d/lsmod" ]; then cat "$d/lsmod"; else echo Header; fi; exit 0;;
 modinfo) [ -f "$d/modinfo" ] && { cat "$d/modinfo"; exit 0; }; exit 1;;
@@ -1231,18 +1233,24 @@ type runtimeSecurityBoundaryFakeHost struct {
 	spireSocket string
 	target      string
 	pythonPath  string
+	sedPath     string
 }
 
 func newRuntimeSecurityBoundaryFakeHost(t *testing.T) runtimeSecurityBoundaryFakeHost {
 	t.Helper()
 	root := t.TempDir()
 	target := filepath.Join(root, "fake-command")
-	writeExecutable(t, root, "fake-command", runtimeSecurityBoundaryFakeCommand)
 	pythonPath, err := exec.LookPath("python3")
 	if err != nil {
 		t.Fatalf("look up python3: %v", err)
 	}
-	host := runtimeSecurityBoundaryFakeHost{binDir: filepath.Join(root, "bin"), spireSocket: newRuntimeSecuritySpireFixture(t).socketPath, target: target, pythonPath: pythonPath}
+	sedPath, err := exec.LookPath("sed")
+	if err != nil {
+		t.Fatalf("look up sed: %v", err)
+	}
+	fakeCommand := strings.Replace(runtimeSecurityBoundaryFakeCommand, "__REAL_PYTHON__", fmt.Sprintf("%q", pythonPath), 1)
+	writeExecutable(t, root, "fake-command", fakeCommand)
+	host := runtimeSecurityBoundaryFakeHost{binDir: filepath.Join(root, "bin"), spireSocket: newRuntimeSecuritySpireFixture(t).socketPath, target: target, pythonPath: target, sedPath: sedPath}
 	if err := os.MkdirAll(host.binDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1251,14 +1259,17 @@ func newRuntimeSecurityBoundaryFakeHost(t *testing.T) runtimeSecurityBoundaryFak
 			t.Fatal(err)
 		}
 	}
-	if err := os.Symlink(pythonPath, filepath.Join(host.binDir, "python3")); err != nil {
+	if err := os.Symlink(host.pythonPath, filepath.Join(host.binDir, "python3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sedPath, filepath.Join(host.binDir, "sed")); err != nil {
 		t.Fatal(err)
 	}
 	return host
 }
 func (h runtimeSecurityBoundaryFakeHost) binWithout(t *testing.T, omit ...string) string {
 	dir := t.TempDir()
-	links := map[string]string{"systemctl": h.target, "spire-server": h.target, "pro": h.target, "lsmod": h.target, "modinfo": h.target, "modprobe": h.target, "uname": h.target, "docker": h.target, "ps": h.target, "dnf": h.target, "yum": h.target, "python3": h.pythonPath, "cat": "/bin/cat"}
+	links := map[string]string{"systemctl": h.target, "spire-server": h.target, "pro": h.target, "lsmod": h.target, "modinfo": h.target, "modprobe": h.target, "uname": h.target, "docker": h.target, "ps": h.target, "dnf": h.target, "yum": h.target, "python3": h.pythonPath, "sed": h.sedPath, "cat": "/bin/cat"}
 	for _, name := range omit {
 		delete(links, name)
 	}
@@ -1382,8 +1393,8 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 		if err != nil || string(output) != want {
 			t.Fatalf("defaults = %q err=%v, want %q", output, err, want)
 		}
-		override, err := runSourcedRuntimeSecurityBoundaryHelper(t, []string{"PATH=/usr/bin:/bin", "REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH=/tmp/custom-es.json"}, body)
-		wantOverride := "/tmp/custom-es.json|/etc/execution-substrate/vault/workload-zone-vault-config.json"
+		override, err := runSourcedRuntimeSecurityBoundaryHelper(t, []string{"PATH=/usr/bin:/bin", "REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH=/tmp/custom-es.json", "REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_WORKLOAD_ZONE_CONFIG_PATH=/tmp/custom-zone.json"}, body)
+		wantOverride := "/tmp/custom-es.json|/tmp/custom-zone.json"
 		if err != nil || string(override) != wantOverride {
 			t.Fatalf("overridden defaults = %q err=%v, want %q", override, err, wantOverride)
 		}
@@ -1394,6 +1405,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
 		for _, tc := range []struct{ phrase, want string }{
 			{"CVE-2026-31431 still affected", "vulnerable"},
+			{"CVE-2026-31431 is not resolved", "vulnerable"},
 			{"CVE-2026-31431 no fix is available yet", "vulnerable"},
 			{"CVE-2026-31431 is resolved", "fixed"},
 			{"CVE-2026-31431 no affected packages", "fixed"},
@@ -1434,7 +1446,9 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 			{"blacklist only", "blacklist algif_aead\n", "insmod /x.ko\n", true},
 			{"showconfig install only", "install algif_aead /bin/false\n", "insmod /x.ko\n", true},
 			{"dryrun install only", "", "install /bin/false\n", true},
-			{"true and colon commands", "install algif_aead /usr/bin/true\ninstall algif_aead :\n", "insmod /x.ko\n", true},
+			{"dryrun nonblocking install command", "", "install /bin/echo harmless\n", false},
+			{"true command", "install algif_aead /usr/bin/true\n", "insmod /x.ko\n", true},
+			{"colon command", "install algif_aead :\n", "insmod /x.ko\n", true},
 			{"nonblocking install command", "install algif_aead /bin/echo harmless\n", "insmod /x.ko\n", false},
 			{"commented policy", "# blacklist algif_aead\n# install algif_aead /bin/false\n", "insmod /x.ko\n# install /bin/false\n", false},
 			{"inline comment after install", "install algif_aead /bin/false#comment\n", "insmod /x.ko\n", true},
@@ -1445,6 +1459,28 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 			algif := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "algif_aead")
 			if algif["algif_aead_autoload_blocked"] != tc.want || algif["algif_aead_mitigation_verified"] != tc.want {
 				t.Fatalf("%s: algif=%v, want blocked=%v", tc.name, algif, tc.want)
+			}
+		}
+	})
+	t.Run("modprobe policy directory file is checked", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
+		policyPath := filepath.Join(dataDir, "modprobe.d", "algif.conf")
+		for _, tc := range []struct {
+			name, command string
+			want          bool
+		}{
+			{"nonblocking command does not block", "install algif_aead /bin/echo", false},
+			{"false command blocks", "install algif_aead /bin/false", true},
+		} {
+			writeRuntimeSecurityBoundaryTestFile(t, dataDir, "modprobe.d/algif.conf", tc.command+"\n")
+			payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+			algif := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "algif_aead")
+			sources := jsonStringSlice(t, algif["algif_aead_policy_checked_sources"])
+			if algif["algif_aead_autoload_blocked"] != tc.want || len(sources) != 3 || sources[0] != policyPath {
+				t.Fatalf("%s: algif=%v sources=%v, want blocked=%v with three checked sources starting at %q", tc.name, algif, sources, tc.want, policyPath)
 			}
 		}
 	})
@@ -1676,27 +1712,23 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 		})
 	}
 }
-func startRuntimeSecurityBoundaryNomadServer(t *testing.T, handler http.Handler, mode string) string {
-	listener, err := net.Listen("tcp", "127.0.0.1:4646")
-	if err != nil {
-		t.Fatalf("listen 127.0.0.1:4646: %v", err)
-	}
+func startRuntimeSecurityBoundaryNomadServer(t *testing.T, handler http.Handler, mode string) (string, string) {
 	server := httptest.NewUnstartedServer(handler)
-	server.Listener = listener
-	t.Cleanup(server.Close)
-	if mode == "http" {
-		server.Start()
-		return ""
-	}
 	if mode == "tls12" {
 		server.TLS = &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}
 	}
-	server.StartTLS()
-	caPath := filepath.Join(t.TempDir(), "ca.pem")
-	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0o600); err != nil {
-		t.Fatal(err)
+	caPath := ""
+	if mode == "http" {
+		server.Start()
+	} else {
+		server.StartTLS()
+		caPath = filepath.Join(t.TempDir(), "ca.pem")
+		if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	return caPath
+	t.Cleanup(server.Close)
+	return caPath, fmt.Sprint(server.Listener.Addr().(*net.TCPAddr).Port)
 }
 
 type runtimeSecurityBoundaryNomadStandIn struct {
@@ -1741,16 +1773,15 @@ func TestRemoteAlphaRuntimeSecurityBoundaryNomadAPI(t *testing.T) {
 	tokenPath := filepath.Join(t.TempDir(), "observer-token")
 	writeRuntimeSecurityBoundaryTestFile(t, filepath.Dir(tokenPath), filepath.Base(tokenPath), token+"\n")
 	otherCA := repoPath("testdata/remote_alpha_es_tls_status/openssl3_public_cert.pem")
-	standIn := &runtimeSecurityBoundaryNomadStandIn{}
-	run := func(t *testing.T, caPath string) ([]byte, map[string]any) {
-		output, err := runRuntimeSecurityBoundaryFakeHost(t, host.binDir, dataDir, []string{"NOMAD_CACERT=" + caPath, "NOMAD_TOKEN_FILE=" + tokenPath}, args...)
+	run := func(t *testing.T, caPath, port string) ([]byte, map[string]any) {
+		output, err := runRuntimeSecurityBoundaryFakeHost(t, host.binDir, dataDir, []string{"NOMAD_CACERT=" + caPath, "NOMAD_TOKEN_FILE=" + tokenPath, "FAKE_NOMAD_PORT=" + port, "HTTPS_PROXY=http://127.0.0.1:1", "https_proxy=http://127.0.0.1:1", "NO_PROXY=", "no_proxy="}, args...)
 		if err == nil {
 			t.Fatal("expected checker to exit non-zero while blockers are present")
 		}
 		return output, parseRuntimeSecurityBoundaryOutput(t, output)
 	}
-	secondHit := 0
-	second := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) { secondHit++ }))
+	var secondHit atomic.Int32
+	second := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) { secondHit.Add(1) }))
 	t.Cleanup(second.Close)
 	badJSON := func(path string) func(http.ResponseWriter, *http.Request) {
 		return func(writer http.ResponseWriter, request *http.Request) {
@@ -1761,11 +1792,17 @@ func TestRemoteAlphaRuntimeSecurityBoundaryNomadAPI(t *testing.T) {
 			runtimeSecurityBoundaryNomadOK(writer, request.URL.Path)
 		}
 	}
-	slowAgent := func(writer http.ResponseWriter, request *http.Request) {
-		if request.URL.Path == "/v1/agent/self" {
-			time.Sleep(4 * time.Second)
+	slowAt := func(path string) func(http.ResponseWriter, *http.Request) {
+		return func(writer http.ResponseWriter, request *http.Request) {
+			if request.URL.Path == path {
+				select {
+				case <-time.After(10 * time.Second):
+				case <-request.Context().Done():
+					return
+				}
+			}
+			runtimeSecurityBoundaryNomadOK(writer, request.URL.Path)
 		}
-		runtimeSecurityBoundaryNomadOK(writer, request.URL.Path)
 	}
 	statusError := func(writer http.ResponseWriter, request *http.Request) {
 		writer.WriteHeader(http.StatusInternalServerError)
@@ -1776,27 +1813,31 @@ func TestRemoteAlphaRuntimeSecurityBoundaryNomadAPI(t *testing.T) {
 		respond    func(http.ResponseWriter, *http.Request)
 		requests   int
 		wantOK     bool
+		wantError  string
 	}{
-		{"header endpoints TLS 1.3 large answer and token stripping", "tls13", false, nil, 3, true},
+		{"header endpoints TLS 1.3 large answer and token stripping", "tls13", false, nil, 3, true, ""},
 		{"redirect to another address never contacts it", "tls13", false, func(writer http.ResponseWriter, request *http.Request) {
 			http.Redirect(writer, request, second.URL+"/stolen", http.StatusFound)
-		}, 1, false},
-		{"TLS 1.2 only server is refused", "tls12", false, nil, 0, false},
-		{"plain HTTP on the port is refused", "http", true, nil, 0, false},
-		{"certificate signed by another CA is refused", "tls13", true, nil, 0, false},
-		{"agent self answer is not JSON", "tls13", false, badJSON("/v1/agent/self"), 1, false},
-		{"nodes answer is not JSON", "tls13", false, badJSON("/v1/nodes"), 2, false},
-		{"node detail answer is not JSON", "tls13", false, badJSON("/v1/node/node-1"), 3, false},
-		{"status other than 200 is refused", "tls13", false, statusError, 1, false},
-		{"slow answer hits the time limit", "tls13", false, slowAgent, 1, false},
+		}, 1, false, "302"},
+		{"TLS 1.2 only server is refused", "tls12", false, nil, 0, false, "protocol"},
+		{"plain HTTP on the port is refused", "http", true, nil, 0, false, "wrong version"},
+		{"certificate signed by another CA is refused", "tls13", true, nil, 0, false, "certificate"},
+		{"agent self answer is not JSON", "tls13", false, badJSON("/v1/agent/self"), 1, false, "expecting"},
+		{"nodes answer is not JSON", "tls13", false, badJSON("/v1/nodes"), 2, false, "expecting"},
+		{"node detail answer is not JSON", "tls13", false, badJSON("/v1/node/node-1"), 3, false, "expecting"},
+		{"status other than 200 is refused", "tls13", false, statusError, 1, false, "500"},
+		{"slow agent answer hits the time limit", "tls13", false, slowAt("/v1/agent/self"), 1, false, "timed out"},
+		{"slow nodes answer hits the time limit", "tls13", false, slowAt("/v1/nodes"), 2, false, "timed out"},
+		{"slow node detail answer hits the time limit", "tls13", false, slowAt("/v1/node/node-1"), 3, false, "timed out"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			standIn.respond = tc.respond
-			caPath := startRuntimeSecurityBoundaryNomadServer(t, http.HandlerFunc(standIn.handler), tc.mode)
+			t.Parallel()
+			standIn := &runtimeSecurityBoundaryNomadStandIn{respond: tc.respond}
+			caPath, port := startRuntimeSecurityBoundaryNomadServer(t, http.HandlerFunc(standIn.handler), tc.mode)
 			if tc.otherCA {
 				caPath = otherCA
 			}
-			output, payload := run(t, caPath)
+			output, payload := run(t, caPath, port)
 			nomad := mustJSONMapField(t, mustJSONMapField(t, payload, "runtime_chain"), "nomad")
 			got := standIn.take()
 			apiError := fmt.Sprint(nomad["api_error"])
@@ -1807,8 +1848,8 @@ func TestRemoteAlphaRuntimeSecurityBoundaryNomadAPI(t *testing.T) {
 				}
 				return
 			}
-			if len(got) != tc.requests || (tc.requests > 0 && !strings.HasSuffix(got[0], "|"+token)) || nomad["agent_api_observed"] != (tc.requests > 1) || nomad["node_api_observed"] != false || apiError == "" || strings.Contains(apiError, "nomad observer token file") || strings.Contains(apiError, "missing-ca.pem") || strings.Contains(apiError, "/etc/nomad.d/tls/ca.pem") || strings.Contains(string(output), token) || secondHit != 0 {
-				t.Fatalf("%s: requests=%q agent_observed=%v node_observed=%v api_error=%q secondHit=%d, want %d request(s) refused with API error", tc.name, got, nomad["agent_api_observed"], nomad["node_api_observed"], apiError, secondHit, tc.requests)
+			if len(got) != tc.requests || (tc.requests > 0 && !strings.HasSuffix(got[0], "|"+token)) || nomad["agent_api_observed"] != (tc.requests > 1) || nomad["node_api_observed"] != false || apiError == "" || !strings.Contains(strings.ToLower(apiError), tc.wantError) || strings.Contains(apiError, "nomad observer token file") || strings.Contains(apiError, "missing-ca.pem") || strings.Contains(apiError, "/etc/nomad.d/tls/ca.pem") || strings.Contains(string(output), token) || secondHit.Load() != 0 {
+				t.Fatalf("%s: requests=%q agent_observed=%v node_observed=%v api_error=%q secondHit=%d, want %d request(s) refused with API error %q", tc.name, got, nomad["agent_api_observed"], nomad["node_api_observed"], apiError, secondHit.Load(), tc.requests, tc.wantError)
 			}
 		})
 	}
