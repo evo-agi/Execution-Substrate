@@ -82,6 +82,8 @@ func TestStaticScriptPayloadCheckRefusesWhatIsNoStaticScript(t *testing.T) {
 			"the archive has no entrypoint"},
 		"entrypoint not UTF-8": {buildStaticScriptArchive(t, map[string][]byte{"entrypoint": []byte("echo \xff")}),
 			"the entrypoint is not UTF-8 text"},
+		"entrypoint that starts with a NUL": {buildStaticScriptArchive(t, map[string][]byte{"entrypoint": []byte("\x00echo")}),
+			"the entrypoint is not UTF-8 text"},
 		"entrypoint with a NUL": {buildStaticScriptArchive(t, map[string][]byte{"entrypoint": []byte("echo \x00")}),
 			"the entrypoint is not UTF-8 text"},
 	} {

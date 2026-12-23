@@ -1026,7 +1026,6 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 		return preparedAdmission{}, err
 	}
 
-	decision.at(stageOwnerPolicy)
 	ownerRun := newOwnerRun(grantcaller.From(ctx), runtimeProfile, artifact, req)
 	if err := s.permitRun(ctx, ownerRun, artifact.networkAccess, grant.egressLane); err != nil {
 		return preparedAdmission{}, err

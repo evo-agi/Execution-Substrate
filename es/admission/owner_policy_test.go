@@ -351,6 +351,35 @@ func TestARuleThatFailsIsNamedInTheLogOnly(t *testing.T) {
 	}
 }
 
+// The contract prints each answer as the caller gets it, and the numbers in
+// one of them are the limits ES checks.
+func TestTheContractPrintsTheAnswersOfTheOwnerPolicyAndThePayloadCheck(t *testing.T) {
+	contents, err := os.ReadFile(filepath.Join(repositoryRootForAdmissionGuard(t), ".docs/execution_lifecycle/contracts.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	contracts := strings.Join(strings.Fields(string(contents)), " ")
+	refusal := func(what, code, message string) string {
+		return "| " + what + " | `403` | `" + code + "` | `" + message + "` |"
+	}
+	for _, want := range []string{
+		refusal("No rule permits the run", codeOwnerPolicyRefused, ownerPolicyRunRefusedMessage),
+		refusal("No rule permits its network", codeOwnerPolicyRefused, ownerPolicyNetworkRefusedMessage),
+		refusal("No rule permits one of its mounts", codeOwnerPolicyRefused, ownerPolicyMountRefusedMessage),
+		refusal("A rule failed", codeOwnerPolicyRuleFailed, ownerPolicyRuleFailedMessage),
+		"is refused with `403 " + codePayloadInvalid + "` and the fixed message `" + payloadInvalidMessage + "`.",
+	} {
+		if !strings.Contains(contracts, want) {
+			t.Errorf("contracts.md does not say %q, as the code does", want)
+		}
+	}
+	limits := fmt.Sprintf("a tar.gz of at most %d KiB and %d entries, with one text file named %s of at most %d KiB",
+		maxStaticScriptPayloadBytes>>10, maxStaticScriptEntries, staticScriptEntrypointName, maxStaticScriptEntrypointBytes>>10)
+	if !strings.Contains(payloadInvalidMessage, limits) {
+		t.Errorf("the caller is told %q, and ES takes %s", payloadInvalidMessage, limits)
+	}
+}
+
 // policyDatabase is an installation database whose methods a test replaces.
 type policyDatabase struct {
 	controlstate.Database
