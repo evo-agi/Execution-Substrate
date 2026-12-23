@@ -51,6 +51,15 @@ func TestSQLiteV3ReferenceAndKeyIDByteGrammar(t *testing.T) {
 		{"NUL envelope ref", 39, "objects/v1/" + strings.Repeat("a", 63) + "\x00"},
 		{"upper envelope ref", 39, "objects/v1/" + strings.Repeat("A", 64)},
 		{"nonhex envelope ref", 39, "objects/v1/" + strings.Repeat("g", 64)},
+		{"wrong envelope ref prefix", 39, "objects/v1X" + strings.Repeat("a", 64)},
+		{"envelope size below minimum", 40, int64(28)},
+		{"envelope size above maximum", 40, int64(replaySealedLimit + 1)},
+		{"short envelope sha", 41, []byte{1, 2}},
+		{"wrong intent format", 33, int64(2)},
+		{"short intent commitment", 34, []byte{1, 2}},
+		{"short context commitment", 35, []byte{1, 2}},
+		{"wrong envelope algorithm", 38, int64(2)},
+		{"codec3 expiry set", 24, record.createdAt.UnixNano()},
 		{"NUL binding ID", 42, "Binding\x00A"},
 		{"NUL envelope ID", 44, "Envelope\x00A"},
 	} {
@@ -65,6 +74,11 @@ func TestSQLiteV3ReferenceAndKeyIDByteGrammar(t *testing.T) {
 	var claims int
 	if err := store.db.QueryRow(`SELECT count(*) FROM reliable_submit_claims`).Scan(&claims); err != nil || claims != 0 {
 		t.Fatal("invalid rows left a claim")
+	}
+	witness := append([]any(nil), args...)
+	witness[3], witness[4] = int64(16382), int64(1)
+	if _, err := store.db.Exec(sqliteInsertReplayClaimSQL, witness...); err == nil {
+		t.Fatal("reserved inapplicable witness bit accepted")
 	}
 }
 
@@ -168,5 +182,129 @@ func TestSQLiteV3ManagedConnectionRequiresRecursiveTriggers(t *testing.T) {
 	}
 	if err := blocked.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSQLiteV3KeyRegistryAndSealUseSQLGuards(t *testing.T) {
+	store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "key-guards.sqlite3"))
+	defer store.close()
+	db := store.db
+	fp := func(fill byte) []byte { return bytes.Repeat([]byte{fill}, 32) }
+	if _, err := db.Exec(`INSERT INTO reliable_submit_key_registry(key_id,purpose,material_fingerprint,state) VALUES
+('Envelope-A',2,?,1),('Binding-A',1,?,1),('Envelope-B',2,?,1),('Envelope-Retired',2,?,1),('Envelope-Revoked',2,?,1)`,
+		fp(0x51), fp(0x52), fp(0x53), fp(0x54), fp(0x55)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO reliable_submit_seal_use(envelope_key_id,granted_count) VALUES ('Envelope-A',0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE reliable_submit_key_registry SET state=2 WHERE key_id='Envelope-Retired'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []int{2, 3} {
+		if _, err := db.Exec(`UPDATE reliable_submit_key_registry SET state=? WHERE key_id='Envelope-Revoked'`, state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refuse := func(name, statement string, args ...any) {
+		t.Helper()
+		_, err := db.Exec(statement, args...)
+		if err == nil {
+			t.Fatalf("%s accepted", name)
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "syntax error") {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	for _, statement := range []struct{ name, sql string }{
+		{"seal-use initialization for a binding key", `INSERT INTO reliable_submit_seal_use(envelope_key_id,granted_count) VALUES ('Binding-A',0)`},
+		{"seal-use nonzero initial count", `INSERT INTO reliable_submit_seal_use(envelope_key_id,granted_count) VALUES ('Envelope-B',1)`},
+		{"seal-use initialization for a retired key", `INSERT INTO reliable_submit_seal_use(envelope_key_id,granted_count) VALUES ('Envelope-Retired',0)`},
+		{"key ID update", `UPDATE reliable_submit_key_registry SET key_id='Other-Binding', state=2 WHERE key_id='Binding-A'`},
+		{"key purpose update", `UPDATE reliable_submit_key_registry SET purpose=2, state=2 WHERE key_id='Binding-A'`},
+		{"active key remains active", `UPDATE reliable_submit_key_registry SET state=1 WHERE key_id='Envelope-A'`},
+		{"retired key becomes active", `UPDATE reliable_submit_key_registry SET state=1 WHERE key_id='Envelope-Retired'`},
+		{"retired key remains retired", `UPDATE reliable_submit_key_registry SET state=2 WHERE key_id='Envelope-Retired'`},
+		{"revoked key becomes active", `UPDATE reliable_submit_key_registry SET state=1 WHERE key_id='Envelope-Revoked'`},
+		{"revoked key becomes retired", `UPDATE reliable_submit_key_registry SET state=2 WHERE key_id='Envelope-Revoked'`},
+		{"seal-use key ID update", `UPDATE reliable_submit_seal_use SET envelope_key_id='Envelope-B', granted_count=granted_count+1 WHERE envelope_key_id='Envelope-A'`},
+	} {
+		refuse(statement.name, statement.sql)
+	}
+	refuse("retired key insert", `INSERT INTO reliable_submit_key_registry(key_id,purpose,material_fingerprint,state) VALUES ('Retired-Insert',2,?,2)`, fp(0x56))
+	refuse("key fingerprint update", `UPDATE reliable_submit_key_registry SET material_fingerprint=?, state=2 WHERE key_id='Binding-A'`, fp(0x57))
+	if _, err := db.Exec(`UPDATE reliable_submit_key_registry SET state=2 WHERE key_id='Envelope-A'`); err != nil {
+		t.Fatal(err)
+	}
+	refuse("seal-use increment for a retired key", `UPDATE reliable_submit_seal_use SET granted_count=granted_count+1 WHERE envelope_key_id='Envelope-A'`)
+	refuse("key deletion", `DELETE FROM reliable_submit_key_registry WHERE key_id='Binding-A'`)
+	refuse("seal-use deletion", `DELETE FROM reliable_submit_seal_use WHERE envelope_key_id='Envelope-A'`)
+}
+
+func TestSQLiteReplayClaimInsertTriggerKeyGuards(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (*sqliteClaimStore, durableClaimRecord, replayClaimDescriptor) {
+		store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "key-trigger.sqlite3"))
+		t.Cleanup(func() { _ = store.close() })
+		record, descriptor := syntheticReplayRecordFixture(t)
+		registerSyntheticRecordKeys(t, store, descriptor)
+		return store, record, descriptor
+	}
+	for _, tc := range []struct{ name, kind string }{
+		{"binding key purpose", "binding-purpose"},
+		{"envelope key purpose", "envelope-purpose"},
+		{"retired binding key", "retire-binding"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, record, descriptor := setup(t)
+			args, err := sqliteRecordArgs(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch tc.kind {
+			case "binding-purpose":
+				args[42], args[43] = descriptor.envelopeKeyID, append([]byte(nil), descriptor.envelopeKeyFP[:]...)
+			case "envelope-purpose":
+				args[44], args[45] = descriptor.bindingKeyID, append([]byte(nil), descriptor.bindingKeyFP[:]...)
+			case "retire-binding":
+				err = store.transitionReplayKeyState(ctx, descriptor.bindingKeyID, replayKeyStateRetired)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.db.Exec(sqliteInsertReplayClaimSQL, args...); err == nil {
+				t.Fatal("claim insert accepted an unusable claim key")
+			}
+		})
+	}
+}
+
+func TestSQLiteProgressClaimSQLShapeGuards(t *testing.T) {
+	store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "progress-shape.sqlite3"))
+	defer store.close()
+	record, descriptor := syntheticReplayRecordFixture(t)
+	descriptor.scope, descriptor.wrapperFormat, descriptor.payloadFormat = 2, 2, 2
+	registerSyntheticRecordKeys(t, store, descriptor)
+	progress, err := newProgressInitialClaim(record.claim, record.plan, durablePhasePendingBeforeAssignment, descriptor, record.createdAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args, err := sqliteRecordArgs(progress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func([]any)
+	}{
+		{"codec4 expiry set", func(args []any) { args[24] = record.createdAt.UnixNano() }},
+		{"codec4 short mutation ref", func(args []any) { args[28] = []byte("short") }},
+		{"codec4 phase1 assigned time", func(args []any) { args[11] = record.createdAt.UnixNano() }},
+	} {
+		mutated := append([]any(nil), args...)
+		tc.mutate(mutated)
+		if _, err := store.db.Exec(sqliteInsertReplayClaimSQL, mutated...); err == nil {
+			t.Fatalf("%s accepted", tc.name)
+		}
 	}
 }
