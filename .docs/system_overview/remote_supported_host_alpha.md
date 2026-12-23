@@ -9407,7 +9407,8 @@ cannot ask a Nomad that hangs whether a run is in progress, so it refuses; stop
 Nomad first (`sudo systemctl stop nomad`), and only Docker's containers count.
 A Nomad that came from HashiCorp's package runs after a rollback as it did
 before, but dpkg no longer lists it, the package's account `nomad`, which this
-setup does not use, is gone, and its configuration and data folder stay root's.
+setup does not use, is gone, and its configuration and data folder stay root's
+(a rollback takes back and names what is not, as the upgrade does).
 Backups are kept until the operator removes them.
 
 ### The update window

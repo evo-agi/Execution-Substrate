@@ -156,6 +156,11 @@ class Unknown(Refusal):
     """Docker or Nomad did not say whether a run is in progress."""
 
 
+class NotBack(Refusal):
+    """What this run stopped before it changed anything was started again, but
+    not all of it runs, or ES is not ready."""
+
+
 class Failed(Exception):
     """Something was changed; the message says what state it left."""
 
@@ -226,7 +231,7 @@ def read(path):
 
 def sync_folder(folder):
     """Put a folder's names on the disk."""
-    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    fd = os.open(folder, os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
@@ -241,8 +246,9 @@ def put(path, data, mode):
     temporary = target + ".execution-substrate-new"
     if os.path.lexists(temporary):
         os.unlink(temporary)
-    # Only root can read it until it has its mode: it can be a key.
-    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), "wb") as handle:
+    # Only root can read it until it has its mode: it can be a key. O_EXCL
+    # refuses a file or a link that someone puts there in the meantime.
+    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
         handle.write(data)
         os.fchmod(handle.fileno(), mode)
         handle.flush()
@@ -314,7 +320,7 @@ def take_back(path):
 def roots_alone(path):
     """Whether only root can change what is at a path."""
     st = os.lstat(host(path))
-    return st.st_uid in (0, os.geteuid()) and (stat.S_ISLNK(st.st_mode) or not st.st_mode & 0o022 and not acls(host(path)))
+    return st.st_uid == os.geteuid() and (stat.S_ISLNK(st.st_mode) or not st.st_mode & 0o022 and not acls(host(path)))
 
 
 def below(path):
@@ -515,7 +521,7 @@ def bring_back(reason, es, *names):
     except Failed as exc:
         problems.append(str(exc))
     if problems:
-        raise Refusal("; then ".join([str(reason) or type(reason).__name__, *problems]))
+        raise NotBack("; then ".join([str(reason), *problems]))
     remove(UNFINISHED)
 
 
@@ -698,6 +704,7 @@ def restore_nomad(backup, manifest, es):
     # From here until the end the backup counts as one that must be put back.
     remove(f"{backup}/result")
     stop("es", "nomad")
+    name_what_others_could_change()
     for path, mode in NOMAD_DATA_FOLDERS:
         take_folder(path, mode)
     for name in NOMAD_STATE:
@@ -756,10 +763,12 @@ def put_configuration(backup):
     take_back(NOMAD_CONFIG_DIR)
     for source in below(f"{backup}/nomad.d"):
         path = NOMAD_CONFIG_DIR + source.removeprefix(f"{backup}/nomad.d")
-        if os.path.isdir(host(source)) or path.startswith(os.path.dirname(NOMAD_CACERT) + "/") and os.path.exists(host(path)):
-            continue
-        with open(host(source), "rb") as handle:
-            put(path, handle.read(), stat.S_IMODE(os.stat(host(source)).st_mode) & 0o755)
+        mode = stat.S_IMODE(os.stat(host(source)).st_mode) & 0o755
+        if os.path.isdir(host(source)):
+            os.makedirs(host(path), mode=mode, exist_ok=True)
+        elif not (path.startswith(os.path.dirname(NOMAD_CACERT) + "/") and os.path.exists(host(path))):
+            with open(host(source), "rb") as handle:
+                put(path, handle.read(), mode)
 
 
 def install_nomad(backup, pin, now):
@@ -981,6 +990,8 @@ def cmd_run_window(_args):
                 done.append("restarted es")
         if done and active("nomad"):
             prove_placement(since)
+    except NotBack:
+        raise
     except Exception as exc:
         try:
             start_es(es)
@@ -1059,11 +1070,13 @@ def cmd_check(_args):
 def say_what_runs():
     """After a run that failed: how each service it stopped is now."""
     for name in dict.fromkeys(STOPPED):
+        problem = None
         try:
             state = unit(name, "ActiveState")
-            problem = es_problem() if name == "es" and state == "active" else None
+            if name == "es" and state == "active":
+                problem = es_problem()
         except (Refusal, Failed, OSError) as exc:
-            state, problem = "in an unknown state", str(exc)
+            state = f"in an unknown state ({exc})"
         if state == "active":
             now = "it runs again" + (f", but {problem}" if problem else " and is ready" if name == "es" else "")
         else:
