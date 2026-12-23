@@ -191,7 +191,7 @@ esac
 exit 1
 `, esBinaryPath, esBinaryPath, esConfigPath, esUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsBinaryPath, egsConfigPath))
 	writeExecutable(t, dir, "curl", `#!/bin/sh
-url=""
+`+serviceConfigCurlTimeLimits+`url=""
 for arg in "$@"; do
   case "$arg" in
     http://*|https://*)
@@ -256,7 +256,14 @@ func slicesContain(values []string, want string) bool {
 
 func TestRemoteAlphaESConfigTLSPrepPassWritesSummaryAndRewritesConfig(t *testing.T) {
 	t.Parallel()
+	runESConfigTLSPrep(t, "")
+}
 
+// runESConfigTLSPrep runs the whole tool and checks what it writes. With silentURL,
+// the service at that URL accepts the call and never answers: then it checks
+// only that the tool ends and lets go of the lock.
+func runESConfigTLSPrep(t *testing.T, silentURL string) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -471,15 +478,29 @@ ExecStart=%s -config %s
 
 	setupFakeESConfigTLSPrepCommands(t, fakeBin, unitPath, esConfigPath, esBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsConfigPath, "es", "ds adm wheel", ownerships)
 
-	output, err := runSourcedESConfigTLSPrepHelper(t, envWithPath(fakeBin,
+	call := "remote_alpha_es_config_tls_prep_main"
+	if silentURL != "" {
+		call += " | sed 's/^/stdout: /'"
+	}
+	output, err := runSourcedESConfigTLSPrepHelper(t, envWithPath(fakeBin, append(serviceConfigSilentService(t, silentURL),
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
+
 		"REMOTE_ALPHA_TEST_BACKUP_ROOT="+backupRoot,
 		"REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH="+backupSentinelPath,
 		"REMOTE_ALPHA_TEST_BACKUP_PATH_FILE="+backupPathFile,
 		"REMOTE_ALPHA_TEST_BACKUP_TIMESTAMP="+backupTimestamp,
 		"REMOTE_ALPHA_TEST_MUTATION_LOG_PATH="+mutationLogPath,
-	), esConfigTLSPrepExpectedSliceShell(esBinaryPath, esConfigPath, healthcheckEnvPath, unitPath, dedicatedTLSDir)+"remote_alpha_es_config_tls_prep_main")
+	)...), esConfigTLSPrepExpectedSliceShell(esBinaryPath, esConfigPath, healthcheckEnvPath, unitPath, dedicatedTLSDir)+call)
+	if silentURL != "" {
+		requireServiceConfigToolEndedAfterASilentService(t, serviceConfigLockPath(esConfigPath), summaryPath, output, err)
+		// The wrapper for another machine fetches a summary only when stdout
+		// names it, after failed checks too.
+		if !strings.Contains(string(output), "stdout: "+summaryPath+"\n") {
+			t.Errorf("stdout does not name the summary that the tool wrote:\n%s", output)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatalf("ES config/TLS prep helper failed: %v\n%s", err, output)
 	}

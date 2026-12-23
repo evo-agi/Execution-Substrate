@@ -293,7 +293,7 @@ while [ $# -gt 0 ]; do
     --fail-with-body|--silent|--show-error)
       shift
       ;;
-    --proto|--cacert|--cert|--key)
+    --proto|--connect-timeout|--max-time|--cacert|--cert|--key)
       shift 2
       ;;
     --url)

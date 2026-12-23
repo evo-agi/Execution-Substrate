@@ -2295,6 +2295,9 @@ done' \
     return 0
   fi
 
+  # An output folder can be used again: an earlier apply's summary must not
+  # stay in it when this one's cannot be fetched.
+  rm -f -- "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH}" || return 1
   # Apply runs also when the binaries are in place already: it then changes
   # nothing and reports whether ES runs them and is ready.
   if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" == "interactive" ]]; then

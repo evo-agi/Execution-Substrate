@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -193,6 +194,10 @@ src="${args[0]}"
 dest="${args[1]}"
 printf '%%s\t%%s\n' "$src" "$dest" >> %q
 if [[ "$src" == *:* && "$dest" != *:* ]]; then
+  if [[ "${FAKE_SCP_FETCH_FAIL:-false}" == "true" ]]; then
+    echo "scp: the host closed the connection" >&2
+    exit 1
+  fi
   remote_path="${src#*:}"
   mapped_src="${FAKE_REMOTE_ROOT}${remote_path}"
   mkdir -p "$(dirname "$dest")"
@@ -372,11 +377,16 @@ if [[ "${1:-}" == */scripts/remote_alpha_prepare_es_config_tls.sh ]]; then
   fi
 
   printf 'apply\t%%s\n' "$(unmap_path "${summary_path}")" >> %q
+  if [[ -n "${FAKE_REMOTE_LOCK:-}" ]]; then
+    # The staged tool's own lock function, as its first step.
+    bash -c 'set -euo pipefail; source "$1"; remote_alpha_take_user_identity_lock "$2"' staged \
+      "$(dirname "$1")/internal/remote_alpha_prepare_es_config_tls.sh" "${FAKE_REMOTE_LOCK}" || exit 1
+  fi
   if [[ -n "${summary_path}" && -f %q ]]; then
     mkdir -p "$(dirname "${summary_path}")"
     cp %q "${summary_path}"
+    printf '%%s\n' "$(unmap_path "${summary_path}")"
   fi
-  printf '%%s\n' "$(unmap_path "${summary_path}")"
   exit "${FAKE_REMOTE_APPLY_EXIT:-0}"
 fi
 
@@ -683,6 +693,105 @@ func TestRemoteAlphaStageESConfigTLSPrepBlocksApplyWhenCheckOnlyGatesFail(t *tes
 	}
 	if _, err := os.Stat(filepath.Join(outputDir, remoteAlphaStageApplySummaryArtifactName)); !os.IsNotExist(err) {
 		t.Fatalf("apply summary should not exist when apply is blocked: %v", err)
+	}
+}
+
+// TestRemoteAlphaStageESConfigTLSPrepSavesOnlyThisRunsApplySummary: the host
+// keeps every run's summary at one path, and an output folder can be used
+// again. The wrapper saves a summary only when this run's apply wrote it, and
+// an earlier run's never stays in the folder as this run's.
+func TestRemoteAlphaStageESConfigTLSPrepSavesOnlyThisRunsApplySummary(t *testing.T) {
+	t.Parallel()
+
+	const earlier = `{"result":{"ok":true},"run":"earlier"}` + "\n"
+	const none = "<missing>"
+	const wroteNone = "remote apply wrote no summary, so none was saved; read its error output above\n"
+	for _, tc := range []struct {
+		name       string
+		env        []string
+		lockHeld   bool
+		checkFails bool
+		noSummary  bool
+		saved      bool
+		checkOnly  bool   // no --apply: the earlier apply's files stay
+		want       string // the end of the output of a run that fails
+	}{
+		{name: "apply passes", saved: true},
+		{name: "apply's checks fail", env: []string{"FAKE_REMOTE_APPLY_EXIT=1"}, saved: true},
+		{name: "another tool holds the lock", lockHeld: true, want: wroteNone},
+		{name: "apply stops before its summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=1"}, noSummary: true, want: wroteNone},
+		{name: "apply passes without a summary", noSummary: true, want: wroteNone},
+		{name: "the fetch fails", env: []string{"FAKE_SCP_FETCH_FAIL=true"},
+			want: "could not fetch the apply summary; it stays on the host at " + remoteAlphaStageDefaultSummaryPath + "\n"},
+		{name: "check-only finds a blocker", checkFails: true, want: "check-only result.ok must be true\n"},
+		{name: "check-only", checkOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			report := goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath)
+			if tc.checkFails {
+				jsonMap(t, report["result"])["ok"] = false
+			}
+			writeStageCheckOnlyReport(t, checkOnlyReportPath, report)
+			if !tc.noSummary {
+				writeStageApplySummary(t, applySummaryPath)
+			}
+			h := setupFakeRemoteStageHarness(t, checkOnlyReportPath, applySummaryPath)
+
+			outputDir := filepath.Join(tmpDir, "output")
+			savedPath := filepath.Join(outputDir, remoteAlphaStageApplySummaryArtifactName)
+			stdoutPath := filepath.Join(outputDir, remoteAlphaStageApplyStdoutArtifactName)
+			onHost := fakeRemotePath(h.remoteRoot, remoteAlphaStageDefaultSummaryPath)
+			for _, dir := range []string{outputDir, filepath.Dir(onHost)} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for path, text := range map[string]string{savedPath: earlier, onHost: earlier, stdoutPath: remoteAlphaStageDefaultSummaryPath + "\n"} {
+				if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lock := filepath.Join(tmpDir, "user-identity.lock")
+			if tc.lockHeld {
+				holdServiceConfigLock(t, lock, syscall.LOCK_EX)
+			}
+
+			args := []string{"--ssh-target", "ds@m75q-test", "--run-id", "again", "--output-dir", outputDir}
+			if !tc.checkOnly {
+				args = append(args, "--apply")
+			}
+			output, err := runRemoteAlphaStageWrapper(t, h.env(append(tc.env, "FAKE_REMOTE_LOCK="+lock)...), args...)
+			wantErr := tc.name != "apply passes" && !tc.checkOnly
+			if (err != nil) != wantErr || wantErr && !strings.HasSuffix(string(output), tc.want) {
+				t.Fatalf("the wrapper returned %v and said\n%s\nwant a failure %v that ends with %q", err, output, wantErr, tc.want)
+			}
+			if tc.lockHeld && !strings.Contains(string(output), serviceConfigLockBusy(lock)) {
+				t.Errorf("the operator does not see the tool's refusal:\n%s", output)
+			}
+			want := none
+			if tc.saved {
+				want = mustRead(t, applySummaryPath)
+			} else if tc.checkOnly {
+				want = earlier
+			}
+			if got := readIfExists(savedPath); got != want {
+				t.Errorf("the output folder's apply summary is %q, want %q", got, want)
+			}
+			wantOnHost := earlier
+			if !tc.lockHeld && !tc.noSummary && !tc.checkFails && !tc.checkOnly {
+				wantOnHost = mustRead(t, applySummaryPath)
+			}
+			if got := readIfExists(onHost); got != wantOnHost {
+				t.Errorf("the host's summary is %q, want %q", got, wantOnHost)
+			}
+			if got := readIfExists(stdoutPath); (tc.checkFails && got != none) || (tc.checkOnly && got == none) {
+				t.Errorf("the output folder's apply stdout is %q", got)
+			}
+		})
 	}
 }
 

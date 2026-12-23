@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -381,7 +382,7 @@ func TestRemoteAlphaVaultServiceUserMigrationTakesPlainVaultAddresses(t *testing
 
 // TestRemoteAlphaVaultServiceUserMigrationGivesCurlOnlyNamedArguments: every
 // value reaches curl behind the option it belongs to, and curl may speak only
-// http and https.
+// http and https, within a time limit.
 func TestRemoteAlphaVaultServiceUserMigrationGivesCurlOnlyNamedArguments(t *testing.T) {
 	t.Parallel()
 
@@ -393,6 +394,7 @@ func TestRemoteAlphaVaultServiceUserMigrationGivesCurlOnlyNamedArguments(t *test
 	call := func(url string) []string {
 		return []string{
 			"--fail-with-body", "--silent", "--show-error", "--proto", "=http,https",
+			"--connect-timeout", "5", "--max-time", "20",
 			"--cacert", filepath.Join(run.fixture.TLSDir, "vault-client-ca.pem"),
 			"--cert", filepath.Join(run.fixture.TLSDir, "vault-server-cert.pem"),
 			"--key", filepath.Join(run.fixture.TLSDir, "vault-server-key.pem"),
@@ -410,41 +412,54 @@ func TestRemoteAlphaVaultServiceUserMigrationGivesCurlOnlyNamedArguments(t *test
 }
 
 // TestRemoteAlphaVaultServiceUserMigrationGivesCurlTheVaultCA: Vault's health
-// check trusts the CA of the flag, or else the last TLS file of the listener
-// the address came from, or else the healthcheck environment's; the ES checks
-// always trust the last.
+// check trusts the CA of the flag, or else the first client CA that a listener
+// names, or else the healthcheck environment's; the ES checks always trust the
+// last. A listener's own certificate and key are never given as a CA.
 func TestRemoteAlphaVaultServiceUserMigrationGivesCurlTheVaultCA(t *testing.T) {
 	t.Parallel()
 
 	const flagURL = "https://127.0.0.1:8200/v1/sys/health"
+	certAndKey := map[string]string{"tls_cert_file": "vault-server-cert.pem", "tls_key_file": "vault-server-key.pem"}
+	withCA := map[string]string{"tls_client_ca_file": "listener-ca.pem"}
+	withOldCA := map[string]string{"tls_ca_cert_file": "listener-ca.pem"}
+	maps.Copy(withCA, certAndKey)
+	maps.Copy(withOldCA, certAndKey)
 	for _, tc := range []struct {
 		name, urlFlag, caFlag string
-		listenerTLS           bool
+		listeners             []map[string]string
 		want                  string
 	}{
-		{name: "listener", listenerTLS: true, want: "listener-ca.pem"},
-		{name: "listener without TLS files", want: "vault-client-ca.pem"},
-		{name: "CA flag over the listener", caFlag: "flag-ca.pem", listenerTLS: true, want: "flag-ca.pem"},
-		{name: "both flags", urlFlag: flagURL, caFlag: "flag-ca.pem", listenerTLS: true, want: "flag-ca.pem"},
-		{name: "URL flag alone", urlFlag: flagURL, listenerTLS: true, want: "vault-client-ca.pem"},
+		{name: "listener", listeners: []map[string]string{withCA}, want: "listener-ca.pem"},
+		{name: "listener with the older name of the CA", listeners: []map[string]string{withOldCA}, want: "listener-ca.pem"},
+		{name: "listener without TLS files", listeners: []map[string]string{{}}, want: "vault-client-ca.pem"},
+		{name: "listener with only a certificate and a key", listeners: []map[string]string{certAndKey}, want: "vault-client-ca.pem"},
+		{name: "CA before a listener with only a certificate and a key", listeners: []map[string]string{withCA, certAndKey}, want: "listener-ca.pem"},
+		{name: "CA after a listener with only a certificate and a key", listeners: []map[string]string{certAndKey, withCA}, want: "listener-ca.pem"},
+		{name: "two CAs", listeners: []map[string]string{withCA, {"tls_client_ca_file": "second-ca.pem"}}, want: "listener-ca.pem"},
+		{name: "CA flag over the listener", caFlag: "flag-ca.pem", listeners: []map[string]string{withCA}, want: "flag-ca.pem"},
+		{name: "both flags", urlFlag: flagURL, caFlag: "flag-ca.pem", listeners: []map[string]string{withCA}, want: "flag-ca.pem"},
+		{name: "URL flag alone", urlFlag: flagURL, listeners: []map[string]string{withCA}, want: "vault-client-ca.pem"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			run := newVaultHealthURLRun(t, "vault.json", func(fixture vaultServiceUserMigrationFixture) {
-				listener := map[string]any{"type": "tcp", "address": "127.0.0.1:8200"}
-				if tc.listenerTLS {
-					ca := filepath.Join(fixture.TLSDir, "listener-ca.pem")
-					if err := os.WriteFile(ca, []byte("listener CA\n"), 0o640); err != nil {
+				for _, ca := range []string{"listener-ca.pem", "second-ca.pem"} {
+					if err := os.WriteFile(filepath.Join(fixture.TLSDir, ca), []byte(ca+"\n"), 0o640); err != nil {
 						t.Fatal(err)
 					}
-					listener["tls_cert_file"] = filepath.Join(fixture.TLSDir, "vault-server-cert.pem")
-					listener["tls_key_file"] = filepath.Join(fixture.TLSDir, "vault-server-key.pem")
-					listener["tls_client_ca_file"] = ca
+				}
+				var listeners []map[string]any
+				for i, files := range tc.listeners {
+					listener := map[string]any{"type": "tcp", "address": fmt.Sprintf("127.0.0.1:%d", 8200+10*i)}
+					for key, file := range files {
+						listener[key] = filepath.Join(fixture.TLSDir, file)
+					}
+					listeners = append(listeners, listener)
 				}
 				writeJSONFile(t, fixture.VaultConfigPath, map[string]any{
 					"api_addr": "https://127.0.0.1:8200",
 					"storage":  []map[string]any{{"type": "raft", "path": fixture.StorageDir}},
-					"listener": []map[string]any{listener},
+					"listener": listeners,
 				})
 			})
 			if tc.caFlag != "" {

@@ -125,7 +125,7 @@ esac
 exit 1
 `, egsBinaryPath, egsBinaryPath, egsConfigPath, egsUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsBinaryPath, arsConfigPath))
 	writeExecutable(t, dir, "curl", `#!/bin/sh
-url=""
+`+serviceConfigCurlTimeLimits+`url=""
 for arg in "$@"; do
   case "$arg" in
     http://*|https://*)
@@ -203,7 +203,14 @@ remote_alpha_egs_hardening_expected_port=%q
 
 func TestRemoteAlphaEGSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 	t.Parallel()
+	runEGSHardening(t, "")
+}
 
+// runEGSHardening runs the whole tool and checks what it writes. With silentURL,
+// the service at that URL accepts the call and never answers: then it checks
+// only that the tool ends and lets go of the lock.
+func runEGSHardening(t *testing.T, silentURL string) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -369,10 +376,14 @@ ExecStart=%s -config %s
 		ownerships,
 	)
 
-	output, err := runSourcedEGSHardeningHelper(t, envWithPath(fakeBin,
+	output, err := runSourcedEGSHardeningHelper(t, envWithPath(fakeBin, append(serviceConfigSilentService(t, silentURL),
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
-	), egsHardeningExpectedSliceShell(egsBinaryPath, egsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, esConfigPath)+"remote_alpha_egs_hardening_main")
+	)...), egsHardeningExpectedSliceShell(egsBinaryPath, egsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, esConfigPath)+"remote_alpha_egs_hardening_main")
+	if silentURL != "" {
+		requireServiceConfigToolEndedAfterASilentService(t, serviceConfigLockPath(egsConfigPath), summaryPath, output, err)
+		return
+	}
 	if err != nil {
 		t.Fatalf("EGS hardening helper failed: %v\n%s", err, output)
 	}

@@ -1350,7 +1350,7 @@ remote_alpha_es_config_tls_prep_health_probe_meta() {
   operator_cert="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_cert")"
   operator_key="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_key")"
 
-  if ! curl --fail-with-body --silent --show-error \
+  if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1402,7 +1402,7 @@ remote_alpha_es_config_tls_prep_contract_probe_meta() {
   operator_cert="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_cert")"
   operator_key="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_key")"
 
-  if ! curl --fail-with-body --silent --show-error \
+  if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1990,7 +1990,9 @@ remote_alpha_es_config_tls_prep_main() {
   remote_alpha_es_config_tls_prep_require_root || return 1
 
   remote_alpha_es_config_tls_prep_require_command python3 || return 1
-  # Before the first read of a config, and held until this process ends.
+  # Before the first read of a config, and held until this process ends, so
+  # each curl below has a time limit: a service that never answers must not
+  # keep the other tools out.
   # Check-only changes nothing, so it takes no lock.
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" != "check_only" ]]; then
     remote_alpha_take_user_identity_lock "${remote_alpha_es_config_tls_prep_expected_user_identity_lock_path}" || return 1
@@ -2228,14 +2230,15 @@ remote_alpha_es_config_tls_prep_main() {
     "${REMOTE_ALPHA_SERVICE_UNIT_PATH}" \
     "${pre_es_meta_path}" \
     "${backup_meta_path}" \
-    "${remote_alpha_es_config_tls_prep_backup_root_dir}"
+    "${remote_alpha_es_config_tls_prep_backup_root_dir}" || return 1
 
   chmod 0644 "${REMOTE_ALPHA_SUMMARY_PATH}" 2>/dev/null || true
 
+  # On stdout after failed checks too: the wrapper that starts this over SSH
+  # fetches the summary only when this run says that it wrote it.
+  printf '%s\n' "${REMOTE_ALPHA_SUMMARY_PATH}"
   if [[ "${overall_ok}" != "true" ]]; then
     echo "remote alpha ES config/TLS prep finished with validation failures; see ${REMOTE_ALPHA_SUMMARY_PATH}" >&2
     return 1
   fi
-
-  printf '%s\n' "${REMOTE_ALPHA_SUMMARY_PATH}"
 }

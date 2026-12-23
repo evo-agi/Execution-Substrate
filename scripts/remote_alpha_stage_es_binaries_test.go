@@ -656,6 +656,7 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id in
 // hold it, its only copy with the backup path and rollback notes, and the
 // operator is told where it is; if apply wrote none, the operator is told
 // that, and the folder goes. The staging and upload folders go as always.
+// An earlier run's summary never stays in the output folder as this run's.
 func TestRemoteAlphaESBinaryDeploymentStageApplyFetchesTheSummaryRootWrote(t *testing.T) {
 	t.Parallel()
 	const artifactRoot = "/tmp/execution-substrate-es-binary-deployment-artifacts-apply-run"
@@ -694,6 +695,13 @@ func TestRemoteAlphaESBinaryDeploymentStageApplyFetchesTheSummaryRootWrote(t *te
 			}
 			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
 			outputDir := filepath.Join(tmpDir, "output")
+			localSummary := filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName)
+			if err := os.MkdirAll(outputDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(localSummary, []byte("an earlier run's\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
 			var extraEnv []string
 			switch tc.unfetched {
 			case present:
@@ -727,7 +735,6 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id ap
 			if record["apply_ran"] != true {
 				t.Fatalf("the staging record says apply did not run: %v", record)
 			}
-			localSummary := filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName)
 			remoteSummary := fakeRemotePath(h.remoteRoot, tc.summary)
 			blocker, _ := record["sudo_or_preflight_blocker"].(string)
 			var wantBlocker, wantMessage string
@@ -747,6 +754,9 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id ap
 				wantMessage = "remote alpha ES binary deployment: could not fetch the apply summary or see whether apply wrote it; if it did, it stays on the host at " + tc.summary + ": look there\n"
 			}
 			if tc.unfetched != "" {
+				if got := readIfExists(localSummary); got != "<missing>" {
+					t.Fatalf("the output folder holds the apply summary %q, though this run's was not fetched", got)
+				}
 				if record["failure_classification"] != "wrapper_tooling_error" || blocker != wantBlocker {
 					t.Fatalf("the staging record's blocker is %q (%v), want %q", blocker, record["failure_classification"], wantBlocker)
 				}

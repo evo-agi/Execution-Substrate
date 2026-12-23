@@ -1023,6 +1023,7 @@ def parse_vault_config(config_path):
 
     listeners = payload.get("listeners") or []
     listener_tls_paths = []
+    listener_client_ca = ""
     listener_urls = []
     for listener in listeners:
         tls_cert_file = str(listener.get("tls_cert_file") or "").strip()
@@ -1031,6 +1032,7 @@ def parse_vault_config(config_path):
         for item in (tls_cert_file, tls_key_file, tls_client_ca_file):
             if item and item not in listener_tls_paths:
                 listener_tls_paths.append(item)
+        listener_client_ca = listener_client_ca or tls_client_ca_file
         listener_url = normalize_listener_url(str(listener.get("address") or ""), listener.get("tls_disable"))
         if listener_url and listener_url not in listener_urls:
             listener_urls.append(listener_url)
@@ -1050,6 +1052,7 @@ def parse_vault_config(config_path):
         "api_addr": payload.get("api_addr") or "",
         "listener_urls": listener_urls,
         "tls_read_paths": listener_tls_paths,
+        "listener_client_ca": listener_client_ca,
         "log_file": payload.get("log_file") or "",
         "audit_paths": payload.get("audit_paths") or [],
         "local_storage_type": local_storage_type,
@@ -1282,7 +1285,8 @@ def vault_health_target(vault_config):
         base_url = api_addr or (vault_config.get("listener_urls") or [""])[0]
         url = base_url.rstrip("/") + "/v1/sys/health" if base_url else ""
         source = f"the {'api_addr' if api_addr else 'listener address'} in {vault_config.get('config_path')}"
-        cacert = EXPLICIT_VAULT_HEALTH_CACERT or (vault_config.get("tls_read_paths") or [""])[-1]
+        # Without either, curl_json trusts healthcheck.env's CA_CERT.
+        cacert = EXPLICIT_VAULT_HEALTH_CACERT or vault_config.get("listener_client_ca") or ""
     if url and not PLAIN_HTTP_URL.fullmatch(url):
         return "", "", (
             f"the Vault health URL from {source} {PLAIN_HTTP_URL_RULE}; "
@@ -1295,6 +1299,7 @@ def curl_json(url, health_env, cacert_override=""):
     if not PLAIN_HTTP_URL.fullmatch(url):
         return None, f"the URL {PLAIN_HTTP_URL_RULE}, so curl was not run"
     args = ["curl", "--fail-with-body", "--silent", "--show-error", "--proto", "=http,https"]
+    args.extend(["--connect-timeout", "5", "--max-time", "20"])
     cacert = cacert_override or health_env.get("CA_CERT", "")
     if cacert:
         args.extend(["--cacert", cacert])

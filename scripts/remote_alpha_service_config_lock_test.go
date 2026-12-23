@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,6 +52,145 @@ except BlockingIOError:
   fi
 fi
 `, serviceConfigLockPath(configPath))
+}
+
+// serviceConfigCurlTimeLimits is shell for the start of a curl stand-in: a
+// call without the tools' time limits fails, as they hold the lock meanwhile.
+// For REMOTE_ALPHA_TEST_SILENT_URL the real curl then calls a server that
+// accepts and never answers, with a limit of 1 second in place of 20.
+const serviceConfigCurlTimeLimits = `case " $* " in
+  *" --connect-timeout 5 --max-time 20 "*) ;;
+  *)
+    echo "curl ran without its time limits: $*" >&2
+    exit 96
+    ;;
+esac
+for arg in "$@"; do
+  if [ -n "${REMOTE_ALPHA_TEST_SILENT_URL:-}" ] && [ "$arg" = "${REMOTE_ALPHA_TEST_SILENT_URL}" ]; then
+    exec "${REMOTE_ALPHA_TEST_REAL_CURL}" -q --noproxy '*' -sS --insecure --connect-timeout 5 --max-time 1 "https://${REMOTE_ALPHA_TEST_SILENT_SERVER}/"
+  fi
+done
+`
+
+// serviceConfigSilentService starts that server for url and returns the
+// environment serviceConfigCurlTimeLimits reads; nothing for an empty url.
+func serviceConfigSilentService(t *testing.T, url string) []string {
+	t.Helper()
+	if url == "" {
+		return nil
+	}
+	realCurl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The kernel accepts the connection; nothing here ever reads it.
+	server, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	return []string{
+		"REMOTE_ALPHA_TEST_SILENT_URL=" + url,
+		"REMOTE_ALPHA_TEST_SILENT_SERVER=" + server.Addr().String(),
+		"REMOTE_ALPHA_TEST_REAL_CURL=" + realCurl,
+	}
+}
+
+func requireServiceConfigToolEndedAfterASilentService(t *testing.T, lock, summaryPath string, output []byte, err error) {
+	t.Helper()
+	if err == nil || !strings.Contains(string(output), " finished with validation failures; see "+summaryPath+"\n") {
+		t.Errorf("the tool returned %v and said\n%s\nwant a failed validation", err, output)
+	}
+	if summary := mustRead(t, summaryPath); strings.Count(summary, "curl: (28) ") != 1 {
+		t.Errorf("the summary does not hold one check that timed out:\n%s", summary)
+	}
+	if serviceConfigLockIsHeld(t, lock) {
+		t.Error("the tool ended and the lock is still held")
+	}
+}
+
+// TestRemoteAlphaServiceConfigToolsEndWhenAServiceNeverAnswers: each tool
+// checks the services while it holds the lock, so a service that accepts a
+// call and never answers fails its check after the time limit, and the tool
+// goes on to its end.
+func TestRemoteAlphaServiceConfigToolsEndWhenAServiceNeverAnswers(t *testing.T) {
+	t.Parallel()
+	const ags, es = "https://10.0.0.10:8444", "https://10.0.0.10:8445"
+	for name, tool := range map[string]struct {
+		run  func(*testing.T, string)
+		urls []string
+	}{
+		"ARS hardening":             {runARSHardening, []string{"https://127.0.0.1:8442/health", ags + "/health", ags + "/v1/artifacts:publish"}},
+		"EGS hardening":             {runEGSHardening, []string{"https://127.0.0.1:8443/health", ags + "/health", ags + "/v1/artifacts:publish", es + "/health", es + "/v1/executions:contract"}},
+		"ES config/TLS preparation": {runESConfigTLSPrep, []string{es + "/health", es + "/v1/executions:contract"}},
+	} {
+		for _, url := range tool.urls {
+			t.Run(name+", "+url, func(t *testing.T) {
+				t.Parallel()
+				tool.run(t, url)
+			})
+		}
+	}
+}
+
+// TestEveryServiceConfigWriterLimitsItsCurlCalls: a script that takes the
+// lock gives each curl call a time limit, --max-time or -m.
+func TestEveryServiceConfigWriterLimitsItsCurlCalls(t *testing.T) {
+	calls := 0
+	for path := range serviceConfigLockTakers {
+		for _, call := range curlCalls(mustRead(t, path)) {
+			calls++
+			if !curlTimeLimit.MatchString(call) {
+				t.Errorf("%s calls curl without --max-time while it holds the user identity lock:\n%s", path, call)
+			}
+		}
+	}
+	if calls != 13 {
+		t.Errorf("found %d curl calls in the scripts that take the lock, want 13: after adding or removing one, change the number here", calls)
+	}
+	for _, tc := range []struct {
+		text    string
+		calls   int
+		limited bool
+	}{
+		{"  if ! curl --silent --max-time 20 \\\n    \"${url}\"; then\n", 1, true},
+		{"  curl --silent \\\n    --max-time 20 \"${url}\"\n", 1, true},
+		{"  curl --silent \"${url}\"\n  other --max-time 20\n", 1, false},
+		{"  /usr/bin/curl --silent \"${url}\"\n", 1, false},
+		{"    proc = run([\"curl\", \"-sS\", url],\n        timeout=5)\n", 1, false},
+		{"    proc = run([program(\"CURL\", CURL), \"-sS\",\n                \"-m\", \"10\", url])\n", 1, true},
+		{"  # curl waits\n  tool_require_command curl || return 1\nCURL = \"/usr/bin/curl\"\n  curl_args=()\n", 0, false},
+	} {
+		got := curlCalls(tc.text)
+		if len(got) != tc.calls || tc.calls == 1 && curlTimeLimit.MatchString(got[0]) != tc.limited {
+			t.Errorf("%q: found the calls %q, want %d, with a time limit %v", tc.text, got, tc.calls, tc.limited)
+		}
+	}
+}
+
+var (
+	curlWord      = regexp.MustCompile(`\b(?:curl|CURL)\b`)
+	curlNoCall    = regexp.MustCompile(`^\s*#|_require_command curl\b|^CURL = |"""curl's options`)
+	curlTimeLimit = regexp.MustCompile(`--max-time [0-9]+\b|"-m", (?:"[0-9]+"|str\(timeout\))`)
+)
+
+// curlCalls returns the statements of a shell or Python script that run curl:
+// the line that names it and those that continue it, after a backslash in
+// shell and up to the closing bracket of the argument list in Python.
+func curlCalls(text string) []string {
+	var calls []string
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		if !curlWord.MatchString(line) || curlNoCall.MatchString(line) {
+			continue
+		}
+		call := line
+		for next := i + 1; next < len(lines) && (strings.HasSuffix(call, "\\") || strings.Count(call, "[") > strings.Count(call, "]")); next++ {
+			call += "\n" + lines[next]
+		}
+		calls = append(calls, call)
+	}
+	return calls
 }
 
 type serviceConfigLockTool struct {
@@ -103,8 +243,8 @@ var serviceConfigLockTakers = map[string]string{
 	"scripts/internal/remote_alpha_user_identity.py":         "scripts/remote_alpha_user_identity.sh",
 }
 
-// serviceConfigReaders are the other scripts that name a service config, and
-// why they need no lock.
+// serviceConfigReaders are the other scripts that name a service config or the
+// folder of the service configs, and why they need no lock.
 var serviceConfigReaders = map[string]string{
 	"scripts/01_bringup.sh":                                            "reads es.json",
 	"scripts/70_linux_setup.sh":                                        "names es.json in its closing advice",
@@ -114,23 +254,67 @@ var serviceConfigReaders = map[string]string{
 	"scripts/internal/es_state_dir_host_check.py":                      "reads es.json",
 	"scripts/internal/remote_alpha_deploy_es_binaries.sh":              "reads the configs",
 	"scripts/internal/remote_alpha_es_service_tls_renew.sh":            "reads the configs; renews certificate files",
+	"scripts/internal/remote_alpha_es_tls_status.py":                   "reads the configs",
 	"scripts/internal/remote_alpha_harden_ags_service.sh":              "sets the owner and mode of ags.json, not its content; writes AGS's systemd drop-in",
+	"scripts/internal/remote_alpha_host_firewall.sh":                   "writes only below the folder's host-firewall/",
 	"scripts/internal/remote_alpha_migrate_vault_service_user.sh":      "reads es.json",
 	"scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh":  "reads es.json; renews the operator certificate",
 	"scripts/internal/remote_alpha_runtime_security_boundary_check.sh": "reads es.json",
 	"scripts/internal/remote_alpha_stage_es_config_tls_prep.sh":        "starts the ES config/TLS preparation, which takes the lock",
+	"scripts/internal/remote_alpha_user_identity_lock.sh":              "defines the lock function and opens no config",
+	"scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh":   "reads the folder's vault/workload-zone-vault-config.json",
+	"scripts/internal/remote_alpha_vault_workload_auth_check.sh":       "reads the folder's vault/workload-zone-vault-config.json",
 	"scripts/internal/supported_local_execution_roots.py":              "reads the supported-local proof's own es.json",
 	"scripts/internal/supported_local_proof_cleanup.sh":                "removes the supported-local proof's own configs",
 	"scripts/internal/test_supported_local_execution_roots.py":         "tests the supported-local roots",
 	"scripts/nomad_acl_setup.sh":                                       "reads es.json",
+	"scripts/remote_alpha_operator.sh":                                 "sets who may read the folder's vault/workload-zone-vault-config.json; starts other scripts",
+
+	"scripts/internal/remote_alpha_operator_healthcheck_tls_status_noninteractive_remote.py": "reads certificate files",
+	"scripts/remote_alpha_operator_healthcheck_tls_status_noninteractive.py":                 "removes the folder's name from the output it shows",
+}
+
+// namesServiceConfig reports whether a script's text names a service config or
+// the folder that holds them on a Remote Alpha host. The folder counts, since
+// a script can build a config's name from it, or loop over its files.
+func namesServiceConfig(text string) bool {
+	return serviceConfigName.MatchString(text)
+}
+
+var serviceConfigName = regexp.MustCompile(`\b(?:es|ags|egs|ars)\.json\b|/etc/execution-substrate\b`)
+
+// TestServiceConfigNamesAreFound holds what namesServiceConfig finds, and what
+// it can't: a script that gets the path from elsewhere.
+func TestServiceConfigNamesAreFound(t *testing.T) {
+	for text, want := range map[string]bool{
+		`path = "/etc/execution-substrate/es.json"`: true,
+		`cp "$new" "${CONFIG_DIR}/es.json"`:         true,
+		`config="${CONFIG_DIR}/ags.json"`:           true,
+		`CONFIG_DIR / "egs.json"`:                   true,
+		`jq . ars.json`:                             true,
+		`CONFIG = {n: f"/etc/execution-substrate/{n}.json" for n in ("ars", "es")}`: true,
+		`for config in /etc/execution-substrate/*.json; do`:                         true,
+		`for path in pathlib.Path("/etc/execution-substrate").glob("*.json"):`:      true,
+		`cd /etc/execution-substrate && sed -i s/a/b/ "${name}.json"`:               true,
+		`state = "/var/lib/execution-substrate/state.db"`:                           false,
+		`names = "makes.json"`: false,
+		// Not found: the path is an argument, comes from the unit, or is built
+		// from parts that name neither.
+		`config_path=$1`: false,
+		`config="$(systemctl show es.service -p ExecStart)"`:  false,
+		`base=/etc; config="${base}/${project}/${name}.json"`: false,
+	} {
+		if got := namesServiceConfig(text); got != want {
+			t.Errorf("namesServiceConfig(%q) = %v, want %v", text, got, want)
+		}
+	}
 }
 
 // TestEveryServiceConfigWriterTakesTheUserIdentityLock: a script that names
-// a service config is either listed as one that takes the lock, and then
-// does, or listed as one that rewrites none of them. A new script fails here
-// until it is one of the two.
+// a service config or their folder is either listed as one that takes the
+// lock, and then does, or listed as one that rewrites none of them. A new
+// script fails here until it is one of the two.
 func TestEveryServiceConfigWriterTakesTheUserIdentityLock(t *testing.T) {
-	config := regexp.MustCompile(`\b(?:es|ags|egs|ars)\.json\b`)
 	seen := map[string]bool{}
 	err := filepath.WalkDir(repoPath("scripts"), func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -150,8 +334,8 @@ func TestEveryServiceConfigWriterTakesTheUserIdentityLock(t *testing.T) {
 		if takes || reads {
 			seen[rel] = true
 		}
-		if config.MatchString(text) && takes == reads {
-			t.Errorf("%s names a service config: list it in serviceConfigLockTakers and take the lock if it rewrites one on a Remote Alpha host, or in serviceConfigReaders with the reason it needs no lock", rel)
+		if namesServiceConfig(text) && takes == reads {
+			t.Errorf("%s names a service config or their folder: list it in serviceConfigLockTakers and take the lock if it rewrites one on a Remote Alpha host, or in serviceConfigReaders with the reason it needs no lock", rel)
 		}
 		if strings.Contains(text, serviceConfigLockDefaultPath) != takes {
 			t.Errorf("%s: names the lock file %v, listed in serviceConfigLockTakers %v", rel, !takes, takes)
@@ -181,6 +365,11 @@ func TestEveryServiceConfigWriterTakesTheUserIdentityLock(t *testing.T) {
 			if !seen[path] {
 				t.Errorf("%s is listed but is not there", path)
 			}
+		}
+	}
+	for path, wrapper := range serviceConfigLockTakers {
+		if _, err := os.Stat(repoPath(wrapper)); err != nil {
+			t.Errorf("%s is listed with a wrapper that is not there: %v", path, err)
 		}
 	}
 }

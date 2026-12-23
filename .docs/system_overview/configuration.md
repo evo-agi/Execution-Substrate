@@ -1754,6 +1754,9 @@ Those local artifacts are hardening evidence/provenance only. They are not a
 new governed proof, they do not authorize a wider ES prep slice, and they do
 not change the host-local apply summary contract under
 `/var/tmp/execution-substrate-remote-alpha/es-config-tls-prep-summary.json`.
+The wrapper saves `es-config-tls-apply-summary.json` only when this run's apply
+wrote it, and with `--apply` first removes an earlier run's from the output
+folder.
 
 The required first step before any live apply is:
 

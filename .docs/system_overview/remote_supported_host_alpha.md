@@ -4899,8 +4899,14 @@ preparation, and the ARS and EGS hardening. The last three take it with
 `scripts/internal/remote_alpha_user_identity_lock.sh`; each carries a copy,
 because a helper staged to the host has only its own files there.
 `scripts/remote_alpha_service_config_lock_test.go` keeps the copies equal,
-and fails for a script that names a service config until it lists the script
-as one that takes the lock or as one that needs none.
+and fails for a script in `scripts/` that names a service config, or the
+folder `/etc/execution-substrate`, until it lists the script as one that takes
+the lock or as one that needs none. It cannot see a script that gets the path
+from elsewhere, such as from an argument or from a systemd unit.
+Each request that such a tool makes with `curl` has a time limit, so a service
+that accepts a request and never answers fails its check, and the tool goes on
+to its end and lets go of the lock. The same test fails for a `curl` call
+without a limit.
 
 `allow` and `revoke` copy the four files they may change into
 `/etc/execution-substrate/user-ca/backups/<time>-<mode>-<name>/`, write each
@@ -6138,6 +6144,13 @@ new governed proof, they do not authorize a wider ES prep slice, and they do
 not change the host-local apply summary contract under
 `/var/tmp/execution-substrate-remote-alpha/es-config-tls-prep-summary.json`.
 
+The wrapper saves `es-config-tls-apply-summary.json` only when this run's apply
+wrote it, also after failed checks: apply names the summary on its stdout once
+it has written it. With `--apply` the wrapper first removes an earlier run's
+apply summary and stdout from the output folder. So after an apply that was
+refused, for example because another tool holds the lock, the folder holds no
+apply summary.
+
 That machine-readable prep record must keep the live bridge explicit through
 `slice.classification`, `slice.not_a_new_happy_path_proof`, and
 `slice.temporary_compatibility_edge`; the last field must continue to name the
@@ -6653,7 +6666,9 @@ The required operator flow for this binary-deployment surface is:
    `/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`,
    which the SSH user makes `0700`, so the SSH user can read it, unless
    `--remote-summary-path` names another file; the wrapper then fetches it
-   to `es-binary-deployment-apply-summary.json`. Root refuses to write the
+   to `es-binary-deployment-apply-summary.json`. Before it runs apply, the
+   wrapper removes an earlier run's file of that name from the output folder.
+   Root refuses to write the
    summary through a symbolic link, and then names the backup path in its
    error instead. A hard link at that path is not refused: root writes the
    summary into the file it links to and makes that file mode `0644`. The
@@ -7472,6 +7487,11 @@ Check-only reports any other as the blocker `vault_health_url`, and apply
 refuses it before it makes a backup or changes anything, also when an earlier
 preflight passed. When the Vault config is HCL, `#`, `//` and `/* */` start a
 comment only outside a quoted string, so an address keeps its `//`.
+That check trusts the CA file given with `--vault-health-cacert-path`. Without
+one it trusts the first `tls_client_ca_file` of the Vault config's listeners,
+or, when no listener names one or `--vault-health-url` is given, the `CA_CERT`
+of `healthcheck.env`. Give the flag when another CA signed Vault's own
+certificate. Each of the post-apply requests has a time limit.
 `scripts/remote_alpha_migrate_vault_health_url_test.go` holds this.
 
 The explicit non-claims for that surface must stay label-based and include:

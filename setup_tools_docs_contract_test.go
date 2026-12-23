@@ -30,11 +30,23 @@ func TestRemoteAlphaSetupToolsDocsHoldTheirChecks(t *testing.T) {
 		"When both binaries are already the payload's, apply installs nothing, makes no backup and restarts nothing, but makes the same checks.",
 	)
 
+	assertContainsAll(t, "whose apply summary the wrappers save", remote,
+		"The wrapper saves `es-config-tls-apply-summary.json` only when this run's apply wrote it, also after failed checks: apply names the summary on its stdout once it has written it.",
+		"With `--apply` the wrapper first removes an earlier run's apply summary and stdout from the output folder.",
+		"So after an apply that was refused, for example because another tool holds the lock, the folder holds no apply summary.",
+		"Before it runs apply, the wrapper removes an earlier run's file of that name from the output folder.",
+	)
+	assertContainsAll(t, "whose apply summary the wrappers save", configuration,
+		"The wrapper saves `es-config-tls-apply-summary.json` only when this run's apply wrote it, and with `--apply` first removes an earlier run's from the output folder.",
+	)
+
 	assertContainsAll(t, "Vault service-user migration, the health URL", remote,
 		"The Vault health check asks the URL given with `--vault-health-url`, or else `/v1/sys/health` at the Vault config's `api_addr`, or at its first listener's address when it has no `api_addr`.",
 		"That URL must be a plain `http` or `https` URL: a host, an optional port and an optional path, with no user name.",
 		"Check-only reports any other as the blocker `vault_health_url`, and apply refuses it before it makes a backup or changes anything, also when an earlier preflight passed.",
 		"When the Vault config is HCL, `#`, `//` and `/* */` start a comment only outside a quoted string, so an address keeps its `//`.",
+		"That check trusts the CA file given with `--vault-health-cacert-path`. Without one it trusts the first `tls_client_ca_file` of the Vault config's listeners, or, when no listener names one or `--vault-health-url` is given, the `CA_CERT` of `healthcheck.env`.",
+		"Give the flag when another CA signed Vault's own certificate. Each of the post-apply requests has a time limit.",
 		"`scripts/remote_alpha_migrate_vault_health_url_test.go` holds this.",
 	)
 	assertContainsAll(t, "Vault service-user migration, the health URL", configuration,
@@ -44,7 +56,8 @@ func TestRemoteAlphaSetupToolsDocsHoldTheirChecks(t *testing.T) {
 	assertContainsAll(t, "the lock on the service configs", remote,
 		"Every tool that rewrites a service config in `/etc/execution-substrate` holds this lock from its first read of a config to its last write of one, so none puts back what another changed in between: this helper, the ES and AGS upgrades, the signing key rotation, the recovery reissue, the ES config/TLS preparation, and the ARS and EGS hardening.",
 		"The last three take it with `remote_alpha_take_user_identity_lock`, a function defined in `scripts/internal/remote_alpha_user_identity_lock.sh`; each carries a copy, because a helper staged to the host has only its own files there.",
-		"`scripts/remote_alpha_service_config_lock_test.go` keeps the copies equal, and fails for a script that names a service config until it lists the script as one that takes the lock or as one that needs none.",
+		"`scripts/remote_alpha_service_config_lock_test.go` keeps the copies equal, and fails for a script in `scripts/` that names a service config, or the folder `/etc/execution-substrate`, until it lists the script as one that takes the lock or as one that needs none. It cannot see a script that gets the path from elsewhere, such as from an argument or from a systemd unit.",
+		"Each request that such a tool makes with `curl` has a time limit, so a service that accepts a request and never answers fails its check, and the tool goes on to its end and lets go of the lock. The same test fails for a `curl` call without a limit.",
 		"for their whole run, from before their first read of a config: every other tool that rewrites a service config takes the same lock (that section, \"Applying, rollback and evidence\").",
 		"It rewrites `ars.json`, so it holds the user identity helper's lock for its whole run and refuses, changing nothing, while another tool holds it.",
 		"It rewrites `egs.json`, so it holds the user identity helper's lock for its whole run and refuses, changing nothing, while another tool holds it.",
@@ -57,6 +70,7 @@ func TestRemoteAlphaSetupToolsDocsHoldTheirChecks(t *testing.T) {
 		"That run rewrites `es.json` under the user identity helper's lock "+lockSection,
 	)
 	assertContainsAll(t, "the lock on the service configs", runbook,
+		"requires this helper, the ES upgrade, the AGS upgrade, the signing key rotation, the ES config/TLS preparation and the ARS and EGS hardening each to refuse a lock file another account owns.",
 		"so that neither the helper, the ES upgrade, the ES config/TLS preparation, the recovery reissue nor the signing key rotation changes `es.json` meanwhile:",
 		"is the one lock between this helper, the ES upgrade, the AGS upgrade, the signing key rotation, the ES config/TLS preparation, the ARS and EGS hardening, the recovery reissue, the hand edit in step 6 and the removal of a publisher in step 8 of",
 		"So each of these tools refuses a lock file that is not a regular file root owns, or that gives its group or other accounts any access (an ACL entry for another account counts: it shows in the group bits), and changes nothing.",
@@ -74,10 +88,12 @@ func TestRemoteAlphaSetupToolsDocsHoldTheirChecks(t *testing.T) {
 		"scripts/remote_alpha_migrate_vault_health_url_test.go": {
 			"func TestRemoteAlphaVaultServiceUserMigrationRefusesAVaultAddressThatIsNotAPlainURL(",
 			"func TestRemoteAlphaVaultServiceUserMigrationReadsHCLCommentsAndQuotedAddresses(",
+			"func TestRemoteAlphaVaultServiceUserMigrationGivesCurlTheVaultCA(",
 		},
 		"scripts/remote_alpha_service_config_lock_test.go": {
 			"func TestRemoteAlphaUserIdentityLockCopiesMatch(",
 			"func TestEveryServiceConfigWriterTakesTheUserIdentityLock(",
+			"func TestEveryServiceConfigWriterLimitsItsCurlCalls(",
 		},
 	} {
 		named := mustRead(t, path)

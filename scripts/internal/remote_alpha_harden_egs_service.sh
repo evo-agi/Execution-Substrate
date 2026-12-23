@@ -1078,7 +1078,7 @@ remote_alpha_egs_hardening_health_probe_meta() {
   fi
 
   if [[ ${#curl_args[@]} -gt 0 ]]; then
-    if ! curl --fail-with-body --silent --show-error \
+    if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
       --cacert "${ca_cert}" \
       --cert "${operator_cert}" \
       --key "${operator_key}" \
@@ -1097,7 +1097,7 @@ print(json.dumps({
 PY
       return 1
     fi
-  elif ! curl --fail-with-body --silent --show-error \
+  elif ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1216,7 +1216,7 @@ remote_alpha_egs_hardening_publish_probe_meta() {
 
   remote_alpha_egs_hardening_write_publish_request "${request_path}"
 
-  if curl --fail-with-body --silent --show-error \
+  if curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1267,7 +1267,7 @@ remote_alpha_egs_hardening_contract_probe_meta() {
   operator_cert="$(remote_alpha_egs_hardening_json_field "${health_env_meta_path}" "operator_cert")"
   operator_key="$(remote_alpha_egs_hardening_json_field "${health_env_meta_path}" "operator_key")"
 
-  if ! curl --fail-with-body --silent --show-error \
+  if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1656,7 +1656,9 @@ remote_alpha_egs_hardening_main() {
   remote_alpha_egs_hardening_require_root || return 1
 
   remote_alpha_egs_hardening_require_command python3 || return 1
-  # Before the first read of a config, and held until this process ends.
+  # Before the first read of a config, and held until this process ends, so
+  # each curl below has a time limit: a service that never answers must not
+  # keep the other tools out.
   remote_alpha_take_user_identity_lock "${remote_alpha_egs_hardening_expected_user_identity_lock_path}" || return 1
   remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")" || return 1
   remote_alpha_egs_hardening_require_command curl || return 1

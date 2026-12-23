@@ -124,7 +124,7 @@ esac
 exit 1
 `, arsBinaryPath, arsBinaryPath, arsConfigPath, arsUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath))
 	writeExecutable(t, dir, "curl", `#!/bin/sh
-url=""
+`+serviceConfigCurlTimeLimits+`url=""
 for arg in "$@"; do
   case "$arg" in
     http://*|https://*)
@@ -201,7 +201,14 @@ remote_alpha_ars_hardening_expected_storage_index_file=%q
 
 func TestRemoteAlphaARSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 	t.Parallel()
+	runARSHardening(t, "")
+}
 
+// runARSHardening runs the whole tool and checks what it writes. With silentURL,
+// the service at that URL accepts the call and never answers: then it checks
+// only that the tool ends and lets go of the lock.
+func runARSHardening(t *testing.T, silentURL string) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -319,10 +326,14 @@ ExecStart=%s -config %s
 
 	setupFakeARSHardeningCommands(t, fakeBin, unitPath, arsConfigPath, arsBinaryPath, agsBinaryPath, agsConfigPath, ownerships)
 
-	output, err := runSourcedARSHardeningHelper(t, envWithPath(fakeBin,
+	output, err := runSourcedARSHardeningHelper(t, envWithPath(fakeBin, append(serviceConfigSilentService(t, silentURL),
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
-	), arsHardeningExpectedSliceShell(arsBinaryPath, arsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, storageRootDir, indexFile)+"remote_alpha_ars_hardening_main")
+	)...), arsHardeningExpectedSliceShell(arsBinaryPath, arsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, storageRootDir, indexFile)+"remote_alpha_ars_hardening_main")
+	if silentURL != "" {
+		requireServiceConfigToolEndedAfterASilentService(t, serviceConfigLockPath(arsConfigPath), summaryPath, output, err)
+		return
+	}
 	if err != nil {
 		t.Fatalf("ARS hardening helper failed: %v\n%s", err, output)
 	}
