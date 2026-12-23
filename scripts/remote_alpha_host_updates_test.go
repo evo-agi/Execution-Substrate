@@ -1033,11 +1033,16 @@ func TestHostUpdatesInstallAndRemoveWindow(t *testing.T) {
 	output, code, _ := h.run("install-window")
 	wantHostUpdates(t, output, code, 0, `attention: the daily security updates are off: APT::Periodic::Enable is "0", APT::Periodic::Update-Package-Lists is "0", APT::Periodic::Unattended-Upgrade is "0"`)
 
-	output, code, log := h.run("remove-window")
-	wantHostUpdates(t, output, code, 0, "the update window is removed")
-	h.wantLog(log, "systemctl disable --now execution-substrate-update-window.timer", "systemctl daemon-reload")
-	if after := h.files(); after != before {
-		t.Fatalf("remove-window left\n%s\nwant\n%s", after, before)
+	for range 2 { // the second time there is no such timer
+		output, code, log := h.run("remove-window")
+		wantHostUpdates(t, output, code, 0, "the update window is removed")
+		h.wantLog(log, "systemctl disable --now execution-substrate-update-window.timer", "systemctl daemon-reload")
+		if after := h.files(); after != before {
+			t.Fatalf("remove-window left\n%s\nwant\n%s", after, before)
+		}
+		if err := os.RemoveAll(h.path("/fake/units/execution-substrate-update-window.timer")); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -1167,6 +1172,8 @@ func TestHostUpdatesRunWindow(t *testing.T) {
 				}
 			} else if match := record.FindStringSubmatch(h.read(windowRecord)); match == nil || match[1] != test.record {
 				t.Fatalf("the record is %q, want %q after the time", h.read(windowRecord), test.record)
+			} else if info, err := os.Stat(h.path(windowRecord)); err != nil || info.Mode().Perm() != 0o644 {
+				t.Fatalf("the record: %v %v, want mode 644", info, err)
 			}
 		})
 	}
