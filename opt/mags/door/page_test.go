@@ -1,0 +1,52 @@
+package door
+
+import (
+	"strings"
+	"testing"
+
+	"execution-substrate/internal/testutil"
+)
+
+const page = ".docs/system_overview/egress_lanes.md"
+
+// Every code of a refusal is on the contract page with its status, and the
+// page has no other. The tests of the refusals check the same statuses.
+func TestTheRefusalsOnTheContractPage(t *testing.T) {
+	t.Parallel()
+
+	section := testutil.Section(t, testutil.Read(t, page), "| Code | Status | When |", "\n\n")
+	refusals := []struct{ code, status string }{
+		{runTokenRefused, "`403`"},
+		{modelNotAllowed, "`403`"},
+		{vendorKeyUnavailable, "`403`"},
+		{spendLimitReached, "`403`"},
+		{requestNotSupported, "`400`"},
+		{requestTooLarge, "`413`"},
+		{tooManyRequests, "`429`"},
+		{vendorUnreachable, "`502`"},
+		{spendRecordUnavailable, "`503`, or `403` when it will not change"},
+	}
+	for _, refusal := range refusals {
+		testutil.ContainsAll(t, page, section, "\n| `"+refusal.code+"` | "+refusal.status+" | ")
+	}
+	if got := strings.Count(section, "\n| `"); got != len(refusals) {
+		t.Errorf("the page has %d codes, and the code %d", got, len(refusals))
+	}
+}
+
+// TestDefaultLimits and TestWhichConnectionsALaneTakes hold the code to the same values.
+func TestTheLimitsOnTheContractPage(t *testing.T) {
+	t.Parallel()
+
+	testutil.ContainsAll(t, page, testutil.Read(t, page),
+		"| Headers of a request | 32 KiB |",
+		"| Time to send the headers | 10 seconds |",
+		"| Body of a request | 8 MiB |",
+		"| Time to send the body | 60 seconds |",
+		"| Time for the run to take the next piece of an answer | 5 minutes |",
+		"| One request from start to end | 1 hour, or until its allowance ends when that comes first |",
+		"| Idle connection | 2 minutes |",
+		"| Bodies that MAGS checks at the same time, over all runs | 4. More wait |",
+		"| Connections at the same time for one lane | 64, of which one address has at most 16 |",
+	)
+}

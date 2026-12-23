@@ -22,7 +22,7 @@ import (
 )
 
 // These tests run Authenticate behind a real TLS listener that requires and
-// verifies a client certificate, as the five services' listeners do, so Go's
+// verifies a client certificate, as the six services' listeners do, so Go's
 // certificate verifier decides which chains reach the check.
 
 type testCA struct {

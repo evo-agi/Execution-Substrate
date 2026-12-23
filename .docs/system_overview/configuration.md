@@ -924,6 +924,95 @@ section "Remote ES Upgrade And Nomad HTTPS".
 
 CGS is not required for the current ES hot path and is not part of the minimal governed execution bring-up runbook.
 
+## MAGS
+
+MAGS, the Model Access Governance Service, is the door from a run to a model
+API (`.docs/system_overview/egress_lanes.md`). It is an optional add-on: its
+code and its program are in `opt/mags`. ES does not use it yet, so no bring-up
+runbook starts it. `.examples/config/mags.json` is a template.
+
+MAGS reads its config with exact keys, as ES does: it refuses a key repeated
+in one object and a key in another letter case.
+
+### Required config groups
+
+- `http`: where ES reaches MAGS. No run may reach it, so `bind_address` is one
+  IP address of this host that no lane has, and never `0.0.0.0` or `::`. After
+  a stop, requests in progress have `shutdown_timeout_seconds` to end. MAGS
+  then cuts them off and charges them in full
+- `tls`
+- `security`
+- `lanes`: at least one
+- `state`
+- `vendor_keys`
+
+### Required fields
+
+- `security.bootstrap_issuer_common_name`
+- for each lane:
+  - `name`, the name of the lane in the ES config: 1 to 63 lower-case letters,
+    digits and hyphens, and not starting with a hyphen
+  - `bind_address` and `port`, where the runs of the lane reach MAGS. The
+    address is one IP address of this host. `0.0.0.0` and `::` are refused,
+    because other networks would reach the door too
+  - `client_subnet`, the network of the lane's runs, such as `10.0.0.0/24`.
+    MAGS closes a connection from any other address. No two lanes may overlap
+- `state.dir`, the folder of the allowances and spend ledgers
+- `state.max_bytes`, the most that they may take together
+- `vendor_keys.dir`, the folder of the vendor keys
+
+Every field is required but `port`: without it MAGS takes any free port and
+names it in its log. No field changes where a vendor is, which certificates
+MAGS trusts there, or a limit of `egress_lanes.md`, section 8.
+
+### Required external dependencies
+
+- an API key of the vendor, which the owner imports (below)
+- the vendor's API on port 443, and a name resolver that finds it. MAGS trusts
+  the certificate authorities of its operating system for the vendor, so its
+  host or image must have them. It ignores `SSL_CERT_FILE`, `SSL_CERT_DIR` and
+  proxy variables
+
+### Minimal valid configuration
+
+- `state.dir` and `vendor_keys.dir` are absolute paths, and neither is inside
+  the other. MAGS makes each when it is missing, with mode `0700`, but not the
+  folder around it
+- No account but root and the one that runs MAGS may be able to replace the
+  config file, a file that `tls` names, or either folder, by its own mode or
+  that of a folder above it. MAGS checks this when it starts
+- Only one MAGS may use a `state.dir`. A second one does not start
+
+### Vendor keys
+
+- `mags key import -config <config file> -api anthropic-messages -name <key name> < <key file>`
+  stores a key under the name that a lane's `key_name` in the ES config uses.
+  Run it as the account that runs MAGS. It takes the key from standard input
+  only, never as an argument and never typed at a terminal, and prints a
+  fingerprint.
+- The key is an API key that starts with `sk-ant-api`. MAGS refuses the token
+  of a subscription login.
+- Importing a key under a name that exists replaces it. MAGS needs no restart:
+  the new key serves every request that starts after the import.
+- Remove a key by deleting its file,
+  `<vendor_keys.dir>/anthropic-messages/<key name>`. Every request that needs
+  it is then refused with `vendor_key_unavailable`.
+
+### How much `state.max_bytes` must allow
+
+A run may write a ledger of up to 40 MiB, so MAGS counts that much for each run
+whose allowance is in force. It counts the real size for each run whose
+allowance has ended. It refuses a new allowance with `503` when the total
+would pass `state.max_bytes`. For example, 4 GiB is room for about 100 runs at
+the same time.
+
+- MAGS deletes nothing. Remove a run's folder, `<state.dir>/runs/<run ID>`,
+  only after its allowance has ended. The same allowance would otherwise get a
+  new budget when ES sends it again.
+- After a restart or a failed write MAGS writes a run's ledger anew before it
+  goes on, so for a moment that ledger is there twice. Leave that room on the
+  disk.
+
 ## Nomad And Docker
 
 These are not configured through the Go service config files, but they are required for the current bounded execution slice.

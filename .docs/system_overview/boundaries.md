@@ -23,6 +23,7 @@ This document records the repository's current service ownership in the bounded 
 | EGS | Trust model publication service | Signed signer/artifact runtime-trust publication plus separate EGS-owned publication metadata |
 | CGS | Authorization service | Direct authorize-only decision surface backed by caller/workload identity checks and explicit `id.conf` subject policy |
 | ES | Admission, submission, and lifecycle projection service | Execution request validation, composition across upstream services, Nomad submission, and bounded execution status/log projection |
+| MAGS (optional add-on) | Door from runs to model APIs | Vendor keys, the closed list of requests to a model API, the price table, and the allowance and spend ledger of each run |
 
 Important absences in the current Go repo:
 
@@ -43,6 +44,7 @@ Those absences are current facts, not design commitments.
   plays no part in a run after its admission.
 - CGS is a direct authorize-only boundary. It is active today, but it is not
   part of the current ES hot path.
+- MAGS is the only door of the first egress lanes. It decides which models a run may use and how much it may spend, from an allowance that only ES may write. It is implemented, and ES does not use it yet (`egress_lanes.md`, section 1).
 - ARS is the storage and discoverability authority, not the governance or execution authority. Other services must not rely on ARS to make trust or policy decisions for them.
 - `internal/contracts/runtimeconfig` is the shared schema surface for the workload-zone Vault config reference and blob. It is not a standalone service boundary.
 - The Workstream E E0 runtime-config ownership decision lives in
@@ -980,6 +982,41 @@ Provide a separate authorize-only decision surface for workload credential acces
 
 - None. CGS is retired ([Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)): it is removed, not kept as a narrow compatibility boundary or made part of a redesigned policy/runtime identity split, and its authorize DTO and `id.conf` go with it.
 
+## 10A. MAGS boundary
+
+**Purpose**
+
+Be the only way from a run on an egress lane to a model API, so that a run never holds a vendor key and never spends more than its cap. MAGS is an optional add-on in `opt/mags`. ES does not depend on it: a run that calls no model needs no MAGS, and nothing outside `opt/mags` may import from it. The contract is `egress_lanes.md`.
+
+**Current ownership**
+
+- `PUT /v1/allowances/{run_id}` and the stored allowances
+- The door of each lane: the closed list of requests, headers, and answer headers of each model API
+- The vendor keys and their import (`mags key import`)
+- The price table, the reservation and charge of each request, and the spend ledger of each run
+
+**Explicit non-ownership**
+
+- Which run gets a lane, an allowance, or a time limit: ES decides that from owner configuration. ES also passes the owner's settings for the door on, unread
+- The form of an allowance and of a run token: `es/contract` holds both
+- The network of a lane and the host's rules around it: the runtime and the host own them
+- A run's status, admission, or result: the ledger decides nothing in ES
+- Workload identity, Vault tokens, and any credential other than the vendor keys
+
+**Current consumers / collaborators**
+
+- ES is the only caller that may write an allowance. It does not do so yet
+- Runs on a lane, once ES gives them one
+- The vendor of each model API
+
+**Temporary compatibility edges**
+
+- None.
+
+**Reopened seams**
+
+- None. `egress_lanes.md`, section 13, lists what the changes that connect ES to MAGS must settle.
+
 ## 11. Cross-cutting packages that are not service boundaries
 
 | Package / layer | Current role | Boundary note |
@@ -987,9 +1024,10 @@ Provide a separate authorize-only decision surface for workload credential acces
 | `internal/contracts/evidence` | Active shared kernel for the aggregate AGS -> ARS -> ES artifact-evidence path | Cross-service kernel and redesign pressure point, but not a standalone service boundary |
 | `internal/httpx` | Cross-cutting transport helper for strict JSON request decoding, text responses, JSON responses, and method negotiation headers | Support layer only; it standardizes low-level HTTP mechanics without owning auth, lifecycle, or domain behavior |
 | `internal/observability` | Cross-cutting utility for request tracing, dependency logging, and trace propagation decisions | Support layer only; it does not own business behavior or define service authority |
-| `internal/callerauth` | Cross-cutting caller authentication for ARS, AGS, EGS, CGS, and ES: reads the caller's SPIFFE ID from the verified client certificate and applies the one rule in `contracts.md` section 3A, including the bootstrap-issuer refusal | Authentication only; every allowlist, route, and policy decision (authorization) stays service-local. `internal/callerauth/callerauthtest` is test support that only test files import |
+| `internal/callerauth` | Cross-cutting caller authentication for ARS, AGS, EGS, CGS, ES, and MAGS: reads the caller's SPIFFE ID from the verified client certificate and applies the one rule in `contracts.md` section 3A, including the bootstrap-issuer refusal | Authentication only; every allowlist, route, and policy decision (authorization) stays service-local. `internal/callerauth/callerauthtest` is test support that only test files import |
 | `internal/callerallowlist` | Cross-cutting path-prefix allowlist rule for ARS, AGS, and ES: checks each configured prefix against the canonical SPIFFE ID path of `contracts.md` section 3A, with at least two segments, and matches an authenticated caller's path against the prefixes | Shape of a valid prefix and the match only; which prefixes each service configures and which routes they open stay service-local |
-| service contract packages (`ars/contract`, `egs/contract`) | The types of a service-owned contract that another service's code reads: ARS's registration and discovery records, and EGS's signed runtime-trust payload with its canonical bytes | Owned by the service whose folder holds it, not shared kernel; it imports no service code, so a consumer does not link the owner's server or storage. `service_layout_test.go` allows production cross-service imports only through these packages, apart from the exceptions it lists by file; tests may also start another service through its `app` and `config` packages |
+| `internal/exactkeys` | Cross-cutting check of JSON config files for ES and MAGS: refuses a key repeated in one object and a key that differs from its field in letter case only | Support layer only; which files a service holds to it stays service-local |
+| service contract packages (`ars/contract`, `egs/contract`, `es/contract`) | The types of a service-owned contract that another service's code reads: ARS's registration and discovery records, EGS's signed runtime-trust payload with its canonical bytes, and ES's allowance and run token | Owned by the service whose folder holds it, not shared kernel; it imports no service code, so a consumer does not link the owner's server or storage. `service_layout_test.go` allows production cross-service imports only through these packages, apart from the exceptions it lists by file; tests may also start another service through its `app` and `config` packages |
 | service bootstrap / config entrypoints | Service-local startup wiring, config loading, auth setup, and dependency client construction | Support layer; may reveal coupling, but does not by itself define a service boundary |
 
 These layers can create coupling pressure without owning domain responsibilities. Future edits must not let a shared package silently become a de facto new service boundary.

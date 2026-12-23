@@ -61,8 +61,9 @@ itself. [Components](#components) below says what each part does.
    ES, and can ask ES to cancel. Status is derived from what Nomad reports. A
    cancel is a request to stop, not proof that the workload has stopped.
 
-Each of the five services in this repository (ARS, AGS, EGS, CGS and ES)
-requires mutual TLS on every connection. Routes that check who is calling read
+Each of the five core services in this repository (ARS, AGS, EGS, CGS and ES),
+and MAGS, an optional add-on, requires mutual TLS on every connection from
+another service or an operator. Routes that check who is calling read
 a SPIFFE ID from the caller's certificate, and each service allows only the
 identities named for it.
 
@@ -100,7 +101,14 @@ ES is a working, bounded platform. It is not a finished product.
 | SPIRE | Issues workload identities (SPIFFE IDs). |
 | Vault | Holds secrets. A workload gets them by logging in with its own identity. |
 
-ARS, AGS, EGS, CGS and ES are the Go services in this repository. Nomad,
+Optional add-ons live in `opt/`. ES and every run that does not use an add-on
+work without it, and no other code in this repository may need it.
+
+| Add-on | What it does |
+| --- | --- |
+| MAGS (Model Access Governance Service) | The way from a run to a model API, for runs such as coding agents. Holds the vendor keys, lets a run use only the models it was given, and stops it at its spending cap. No run uses it yet: ES gives no run a way to it. |
+
+ARS, AGS, EGS, CGS and ES are the core Go services in this repository. Nomad,
 Docker, SPIRE and Vault are third-party software that ES uses. In the terms of
 the design docs, this repository contains the current Go implementation of the
 platform's governed publication, storage, policy, admission, and bounded
@@ -177,23 +185,24 @@ The Control Plane-owned long-running operator mode, releaseability, and scaling 
 
 High-level layout:
 
-- `ars/`, `ags/`, `egs/`, `cgs/`, `es/` for the five Go services, one folder each
-- `cmd/` for the programs: one per service, plus `es-runtime-support` and `es-workload-api-mock`
-- `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, the refusal of signing keys anyone can know in `internal/knownkeys/`, and test helpers in `internal/testports/`, `internal/testtmpdir/` and `internal/testutil/`
+- `ars/`, `ags/`, `egs/`, `cgs/`, `es/` for the five core Go services, one folder each
+- `opt/` for optional add-ons, one folder each: `opt/mags/`
+- `cmd/` for the programs: one per core service, plus `es-runtime-support` and `es-workload-api-mock`. An add-on keeps its programs in its own folder, such as `opt/mags/cmd/mags`
+- `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, the exact-key check of config files in `internal/exactkeys/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, the refusal of signing keys anyone can know in `internal/knownkeys/`, and test helpers in `internal/testports/`, `internal/testroot/`, `internal/testtmpdir/` and `internal/testutil/`
 - `.docs/` for authoritative design, contract, boundary, lifecycle, and governance docs
 - `.runbooks/` for operator-facing bring-up and verification steps
 - `scripts/` and `.examples/` for local verification helpers and inputs
 
-Every service folder has the same shape:
+The folder of every service and add-on has the same shape:
 
 - `api/` holds the HTTP handlers.
 - `app/` starts the service.
 - `config/` holds the config file format and its loader.
-- `contract/` holds the types that another service's code needs, and imports no service code. Only a service that others read has one: `ars/contract` (artifact discovery records) and `egs/contract` (the signed trust policy).
+- `contract/` holds the types that another service's code needs, and imports no service code. Only a service that others read has one: `ars/contract` (artifact discovery records), `egs/contract` (the signed trust policy) and `es/contract` (the allowance of a run and its run token).
 - Other packages are named for what they do, such as `ars/store` or `es/admission`.
 - `internal/` holds packages that only that service may use. For example, `es/internal/staticarchive` is shared by ES's admission code and its runtime helper.
 
-Apart from the repository-wide tests at the repository root, Go code lives only in the five service folders, `cmd/`, `internal/` and `scripts/`. One service's code reaches another service only through that service's `contract/` package. A test may also start another service in-process through its `app/` and `config/` packages. `service_layout_test.go` checks these rules and lists by file, each with its reason, the few imports that go further: some test files, and a few tools under `scripts/internal/` that check or read a service's files with that service's own code, such as the ES upgrade script's config check (`scripts/internal/esconfigcheck`).
+Apart from the repository-wide tests at the repository root, Go code lives only in the five service folders, `opt/`, `cmd/`, `internal/` and `scripts/`. Nothing outside the folder of an add-on may import from it, not even a test, so everything else builds without it. One service's code reaches another service only through that service's `contract/` package. A test may also start another service in-process through its `app/` and `config/` packages. `service_layout_test.go` checks these rules and lists by file, each with its reason, the few imports that go further: some test files, and a few tools under `scripts/internal/` that check or read a service's files with that service's own code, such as the ES upgrade script's config check (`scripts/internal/esconfigcheck`).
 
 ## Where To Start
 
@@ -223,6 +232,6 @@ Supporting references:
 - `.docs/standing_rules/` for the standing rules that moved out of `PLANS.md`: [the Workstream C admission and custody rules](.docs/standing_rules/execution_admission_and_custody.md), [the Remote Alpha operator route rules P0i to P0v and access contract v1](.docs/standing_rules/remote_alpha_operator_routes.md), [the decision records of Workstreams A to F](.docs/standing_rules/workstream_decisions.md) and [the host and runtime boundary slice rules](.docs/standing_rules/host_and_runtime_boundary.md)
 - [.docs/history/plans-record.md](.docs/history/plans-record.md) for the closed dated record that moved out of `PLANS.md` on 2026-11-24 (status entries and selection history); it is historical evidence, so read it only when a change touches a surface it names
 - [.docs/system_overview/configuration.md](.docs/system_overview/configuration.md) for current config requirements
-- [.docs/system_overview/egress_lanes.md](.docs/system_overview/egress_lanes.md) for the planned egress lanes: what a run may reach over the network, and MAGS, the Model Access Governance Service that holds the model keys
+- [.docs/system_overview/egress_lanes.md](.docs/system_overview/egress_lanes.md) for the egress lanes: what a run may reach over the network, and MAGS, the Model Access Governance Service that holds the model keys
 - [.docs/system_overview/observability.md](.docs/system_overview/observability.md) for observability rules
 - [.docs/system_overview/capability_probing.md](.docs/system_overview/capability_probing.md) for capability-sensitive validation rules

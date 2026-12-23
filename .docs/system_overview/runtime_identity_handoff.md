@@ -267,8 +267,8 @@ F1 replaces this with:
   identity part of F1 lands.
 - Workload identities are never callers. The caller authentication contract
   refuses every caller whose path is `workload` or starts with `workload/`
-  (`.docs/system_overview/contracts.md`, section 3A), for ARS, AGS, EGS, CGS
-  and ES alike, including the reserved per-run paths. A later design that
+  (`.docs/system_overview/contracts.md`, section 3A), for ARS, AGS, EGS, CGS,
+  ES and MAGS alike, including the reserved per-run paths. A later design that
   lets a workload call a service must change that rule explicitly. This part
   is implemented: WI-3a landed it, and the refusal ignores letter case.
 

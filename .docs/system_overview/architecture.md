@@ -29,6 +29,7 @@ The current Go system is a governed publication + storage + policy + admission +
 | EGS | Signed runtime-trust publication service |
 | CGS | Separate authorize-only policy service |
 | ES | Admission, submission, and Nomad-backed lifecycle projection service |
+| MAGS | Optional add-on in `opt/mags`: the door from a run to a model API, with the vendor keys, models, and spending cap. Implemented, and not yet in use by ES |
 | Nomad | Scheduler and authoritative submitted-execution lifecycle source |
 | Docker | Task runtime under Nomad for the current bounded execution slice |
 
@@ -54,6 +55,8 @@ execution caller -> ES -> ARS
                     -> Nomad -> Docker
 
 credential caller -> CGS
+
+run on a lane (later) -> MAGS -> model API
 ```
 
 Top-level interaction notes:
@@ -61,6 +64,7 @@ Top-level interaction notes:
 - AGS is the write-time publication boundary. It publishes artifacts through ARS rather than owning storage itself.
 - ES is the main composition boundary. It consumes ARS, EGS, and startup-owned runtime-config inputs to admit and submit work.
 - CGS is active as a separate authorization surface, but it is intentionally outside the current ES hot path.
+- MAGS is an optional add-on that runs as a service of its own. ES and every run that calls no model work without it. No run reaches it yet: ES gives a run a lane with a door only when the later changes of `.docs/system_overview/runtime_identity_handoff.md`, section 11.10, land. The contract is `.docs/system_overview/egress_lanes.md`.
 - Nomad is the execution backend and lifecycle authority for submitted work.
 - ES status exposes a bounded `lifecycle_projection` fact derived from Nomad observation so consumers can compare status reads without inferring scheduler identifiers or ES-owned run persistence.
 - ES submit/status expose a bounded non-secret `authority_handoff` fact when ES can state the submitted runtime authority path from facts it selected and handed off. This is not live credential state or scheduler identity.
@@ -92,8 +96,9 @@ Top-level interaction notes:
   startup blob-fetch guarantee.
 - `internal/httpx` is cross-cutting transport support for strict JSON request decoding and consistent HTTP response writing.
 - `internal/observability` is cross-cutting support, not a system boundary.
-- `internal/callerauth` is cross-cutting caller authentication shared by all five services; authorization stays in each service.
+- `internal/callerauth` is cross-cutting caller authentication shared by the five core services and MAGS; authorization stays in each service.
 - `internal/callerallowlist` is the cross-cutting path-prefix allowlist rule shared by ARS, AGS, and ES: which configured prefixes are valid and how a caller's path matches one. Each of those services owns its own allowlist.
+- `internal/exactkeys` is the cross-cutting check that a config file repeats no key and spells every key exactly, used by ES and MAGS.
 
 ## 5. Primary system flows
 

@@ -22,7 +22,7 @@
 // state or a request, or change the certificates it is read from.
 //
 // The rules are the contract in .docs/system_overview/contracts.md, section
-// "3A. Caller Authentication". The five services use this package and keep
+// "3A. Caller Authentication". The six services use this package and keep
 // no copy of these rules.
 package callerauth
 

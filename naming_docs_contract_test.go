@@ -81,11 +81,11 @@ func TestNamingRulesDocsContract(t *testing.T) {
 		"config.Load(")
 	assertContainsAll(t, "example internal folder", mustRead(t, "es/internal/ownershipnorm/marker.go"),
 		"package ownershipnorm\n")
-	assertContainsAll(t, "example configuration loader that refuses keys in another letter case", compactText(mustRead(t, "es/config/exact_keys.go")),
-		"func refuseAmbiguousKeys(document []byte, decoded any) error {",
+	assertContainsAll(t, "the key check that refuses keys in another letter case", compactText(mustRead(t, "internal/exactkeys/exactkeys.go")),
+		"func Check(document []byte, decoded any) error {",
 		"if strings.EqualFold(name, key) {")
 	assertContainsAll(t, "example configuration loader calls the key check", compactText(mustRead(t, "es/config/config.go")),
-		"if err := refuseAmbiguousKeys(document, cfg); err != nil {")
+		"if err := exactkeys.Check(document, cfg); err != nil {")
 	assertContainsAll(t, "example fuzz test with saved inputs", compactText(mustRead(t, "internal/callerallowlist/callerallowlist_test.go")),
 		"func FuzzPrefixRule(f *testing.F) {",
 		"f.Add(")

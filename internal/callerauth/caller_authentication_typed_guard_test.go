@@ -487,12 +487,12 @@ func callerIdentityTypedViolations(t *testing.T, target callerIdentityBuildTarge
 // No production package outside internal/callerauth reads the TLS state of
 // a request or an identity or issuer field of a certificate, imports the
 // callerauth test support or a go-spiffe package off the closed list, or
-// reads a peer's JWT-SVID; and the five service API packages use nothing
+// reads a peer's JWT-SVID; and the six service API packages use nothing
 // from crypto/tls.
 //
 // It also checks, by what each identifier refers to, where a caller can be
 // produced. No production package outside internal/callerauth refers to
-// CallerFromConnectionState; only the five service API packages refer to
+// CallerFromConnectionState; only the six service API packages refer to
 // NewAuthenticator, and only the four that read r.TLS to Authenticate. Only
 // ES's API (callerConnectionAPIPackages) refers to AuthenticateConnection,
 // and it does. Only ES's server setup (callerConnectionServerPackages)

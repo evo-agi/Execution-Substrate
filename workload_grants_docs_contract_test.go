@@ -42,7 +42,7 @@ func TestWorkstreamFF1NamedWorkloadIdentityDecisionIsDocumented(t *testing.T) {
 		"`spiffe://execution.internal/workload/<name>/run/<run_id>` is reserved for per-run identities. F1 registers none. Every other path under `workload/` is reserved and unused.",
 		"The shared ID `spiffe://execution.internal/workload` is retired when the identity part of F1 lands.",
 		"The caller authentication contract refuses every caller whose path is `workload` or starts with `workload/`",
-		"for ARS, AGS, EGS, CGS and ES alike, including the reserved per-run paths.",
+		"for ARS, AGS, EGS, CGS, ES and MAGS alike, including the reserved per-run paths.",
 		"This part is implemented: WI-3a landed it, and the refusal ignores letter case.",
 	)
 
@@ -324,10 +324,11 @@ var f1PartMarkers = map[string][]string{
 	"caller refusal (WI-3a)": {
 		"workload identities are never callers",
 	},
-	"egress lanes (WI-4)": {
-		"anthropic-messages",
-		"max_run_spend_usd",
-		"EXEC_MODEL_API_URL",
+	// MAGS (WI-4b) has landed; this is the part in which a run gets a lane
+	// with a door.
+	"egress lanes for runs (WI-4c, WI-4d)": {
+		"EXEC_DOOR_URL",
+		"EXEC_DOOR_TOKEN",
 	},
 }
 
@@ -366,8 +367,10 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3)"}},
 	{".docs/system_overview/remote_supported_host_alpha.md", "It lands with WI-3, with a box run and scripted rollback.",
 		[]string{"identity grants (WI-3)"}},
-	{egressLanesDoc, "Nothing on this page is implemented.",
-		[]string{"egress lanes (WI-4)"}},
+	{egressLanesDoc, "No run uses MAGS yet.",
+		[]string{"egress lanes for runs (WI-4c, WI-4d)"}},
+	{egressLanesDoc, "What a lane, a runtime and ES do on this page is not implemented: it is the design that later changes build and test.",
+		[]string{"egress lanes for runs (WI-4c, WI-4d)"}},
 }
 
 type f1StatusSentence struct {
@@ -386,7 +389,7 @@ var (
 // WI-2, WI-3a or WI-3, "until then" or "until it lands") in a Markdown
 // paragraph, list item or table row that mentions F1. A sentence is read
 // within its block. Other phrasings, and status text about WI-4 and WI-5,
-// are outside its scope; f1StatusSentences lists the status sentence of the
+// are outside its scope; f1StatusSentences lists the status sentences of the
 // egress lanes page (WI-4) by hand.
 func scanF1StatusSentences(t *testing.T) []f1StatusSentence {
 	t.Helper()

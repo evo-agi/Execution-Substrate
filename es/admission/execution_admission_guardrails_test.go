@@ -4405,12 +4405,12 @@ func TestOperationalGuardImportInventoryIsExact(t *testing.T) {
 		// to check that a part's path and type are ES's, and refuses keys in
 		// the part as the loader does. It reads types only and holds no
 		// reflect.Value.
-		"es/config/part.go":                      "reflect sha256:853f74cd817005e572aa5558c90b8bbea2f027d494bf69e3541f49498bcc7ff7",
+		"es/config/part.go":                      "reflect sha256:deeee6bcae7a6570959421fc8ad6b79fab849ee0bd7018d093c35d143fd21d85",
 		"es/admission/execution_roots_darwin.go": "unsafe sha256:ef4eb848684af759689740b9c7526dccff3a8c063fb3cf55485fa60ecd78531c",
-		// Reviewed: the ES config loader walks the reflect.Type of the
-		// configuration to refuse keys encoding/json would match only by
+		// Reviewed: the config loaders of ES and MAGS walk the reflect.Type of
+		// the configuration to refuse keys encoding/json would match only by
 		// letter case. It reads types only and holds no reflect.Value.
-		"es/config/exact_keys.go":             "reflect sha256:6d78e77d67933646d1f140410506decab47af1355d1793b564a9183153e32aba",
+		"internal/exactkeys/exactkeys.go":     "reflect sha256:75238c8cbbca48963c41c49946cef9ad56d63857334f5541b053b74ac527907c",
 		"es/runtimehelper/privilege_linux.go": "unsafe sha256:4141c74e9883c94cde5c1fe63106112ea1d8dbc5ca0827f2a8aad37d3e9e69b5",
 	}
 	got, err := operationalGuardImportPins(sources)
