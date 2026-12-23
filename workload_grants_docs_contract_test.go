@@ -84,9 +84,8 @@ func TestWorkstreamFF1NamedWorkloadIdentityDecisionIsDocumented(t *testing.T) {
 		"SPIRE issues JWT-SVIDs and Vault issues tokens, secrets and leases. ES brokers none of them.",
 		"The ES public execution request DTO, the response DTOs apart from their `authority_handoff` field, `GET /v1/executions:contract`, `outcome_evidence`, and M6 support-bundle inputs keep their shapes.",
 		"`authority_handoff` stays non-secret evidence, and F1 changes its shape.",
-		"so the identity pull request changes them only with a documented replacement handoff vocabulary and an explicit compatibility and versioning plan, for CP and IM consumers alike.",
+		"so the identity pull request changes them only with a documented replacement handoff vocabulary and an explicit compatibility and versioning plan, for clients and IM alike.",
 		"For a run without an identity, including a `static-script/default` run whose grant names no identity, `identity_handoff.mode` is `none`, and the fields that describe an endpoint or a Vault login are absent: that run's response loses fields it carries today.",
-		"A `control-plane-normal-shell/v1` run always has an identity, so it keeps every field it carries today.",
 	)
 
 	for _, row := range []string{
@@ -134,7 +133,7 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 		"a lane other than `unrestricted`, or `unrestricted` with `reaches_workload_vault=false`, before WI-4;",
 		"and a rule that grants an identity without a lane that reaches the workload-zone Vault.",
 		"Until WI-3, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
-		"ES startup also refuses rules that could never match a run, and values that differ from a matching one only in what cannot be seen: a `signer_key_id` other than `verification.provenance.key_id`, the only key ES admits artifact evidence from; a `runtime_profile` other than `static-script/default`, `control-plane-normal-shell/v1` and `agent/v1`;",
+		"ES startup also refuses rules that could never match a run, and values that differ from a matching one only in what cannot be seen: a `signer_key_id` other than `verification.provenance.key_id`, the only key ES admits artifact evidence from; a `runtime_profile` other than `static-script/default` and `agent/v1`;",
 		"a lane without `reaches_workload_vault`; and two lanes with the same name.",
 	)
 
@@ -290,8 +289,8 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 		"A prefix whose first segment is `user`, in any letter case, gets no grant: a person's caller gets a network only where the owner writes a rule that names it.",
 		"ES reads `es.json` with exact keys: it refuses a key repeated in one object and a key that matches a field only in another letter case, anywhere in the file. `scripts/10_health_check.sh` refuses a repeated key anywhere too, and a key in another letter case along the path it reads (`admission_policy`, `workload_grants`, `rules`, `egress_lane`). So for every file ES starts with, it reports the lanes ES reads; for a file ES refuses only for a key elsewhere, it still prints its line.",
 		"No setting turns grants off: a configuration without grants admits only runs that request no network.",
-		"A rule's `signer_key_id` must be `verification.provenance.key_id`, the only key ES admits artifact evidence from, and its `runtime_profile` must be `static-script/default`, `control-plane-normal-shell/v1` or `agent/v1`.",
-		"Today's grants, written by the example configurations, `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the lane `unrestricted` to `static-script` runs on both runtime profiles, for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`, where `spiffe://execution.internal/<prefix>` is both the publisher and the caller, signed with the provenance key.",
+		"A rule's `signer_key_id` must be `verification.provenance.key_id`, the only key ES admits artifact evidence from, and its `runtime_profile` must be `static-script/default` or `agent/v1`.",
+		"Today's grants, written by the example configurations, `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the lane `unrestricted` to `static-script` runs on the `static-script/default` profile, for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`, where `spiffe://execution.internal/<prefix>` is both the publisher and the caller, signed with the provenance key.",
 		"While any rule grants the lane `unrestricted`, readiness reports `workload_egress_unrestricted=true`: `scripts/10_health_check.sh` prints that line in its \"workload grants\" section.",
 		"Workstream F slice F1 is that replacement (`.docs/system_overview/runtime_identity_handoff.md`, section 11)",
 	)

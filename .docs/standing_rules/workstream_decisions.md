@@ -22,7 +22,7 @@ Current bounded decision status for Milestone 2A.1:
 - Kernel-level shared meaning stays limited to package identity, narrow derivation request-binding authorization, narrow execution/runtime claims ES actually enforces, and evidence canonicalization plus `seal` verification.
 - AGS publication claims, ARS discoverability/index shapes, ES public execution/lifecycle grammar, and the long-term workload-zone Vault runtime-config owner remain service-owned or reopened elsewhere; Workstream A does not widen them into the kernel.
 - `internal/contracts/evidence` is not a cross-service semantic dumping ground. Fields, helper DTOs, proof outputs, generated evidence, `.out` workspaces, support bundles, retained bundles, reports, traces, logs, summaries, and proof artifacts do not become shared-kernel authority by proximity to the shared evidence package.
-- Workstream A0 preserves the current `execution_substrate.runtime_profile` annotation and bounded `control-plane-normal-shell/v1` compatibility edge. It does not change the runtime path, runtime-profile selection mechanism, or `static-script` overlay behavior.
+- Workstream A0 preserves the current `execution_substrate.runtime_profile` annotation. It does not change the runtime path, runtime-profile selection mechanism, or `static-script` overlay behavior.
 
 ## Workstream B decision record
 
@@ -36,8 +36,8 @@ Current bounded decision status for Milestone 2B.1:
 - B1 is the focused code-facing guardrail slice over the same B0 boundary. It
   adds tests for AGS publication output, ARS runtime-facing discovery, ES
   admission hot-path consumption, payload/artifact/package identity separation,
-  CP proof/example non-authority, and `control-plane-normal-shell/v1`
-  compatibility. It does not redesign AGS, ARS, or ES runtime behavior.
+  and CP proof/example non-authority. It does not redesign AGS, ARS, or ES
+  runtime behavior.
 - AGS owns publish-time fact assembly, caller-bound publication semantics,
   aggregate evidence assembly, signing, payload/support upload, and
   registration into ARS.
@@ -97,12 +97,12 @@ Current bounded decision status for Milestone 2C.1:
   intervention, approval, hold/resume/reject, Temporal, or workflow grammar,
   preserves `authority_handoff` as non-secret handoff evidence only, keeps
   `lifecycle_projection.source=nomad` with an opaque same-run
-  read-coordination `revision`, preserves status/logs/result/cancel and
-  `control-plane-normal-shell/v1` compatibility, and prevents generated
-  evidence, reports, logs, support bundles, retained bundles, proof artifacts,
-  and maintenance summaries from becoming authority. It does not redesign
-  runtime behavior, retained results, runtime identity, Vault handoff, Nomad
-  integration, or Control Plane behavior.
+  read-coordination `revision`, preserves status/logs/result/cancel
+  compatibility, and prevents generated evidence, reports, logs, support
+  bundles, retained bundles, proof artifacts, and maintenance summaries from
+  becoming authority. It does not redesign runtime behavior, retained results,
+  runtime identity, Vault handoff, Nomad integration, or Control Plane
+  behavior.
 - C3 is the focused tests/docs guardrail slice for retained-result and
   `authority_handoff` boundaries. C3 is guardrail work, not runtime redesign.
   C3 pins that retained result bundles remain ES-owned opaque output artifacts
@@ -120,9 +120,8 @@ Current bounded decision status for Milestone 2C.1:
   handoff remains workload-side and non-secret; ES does not become a Vault
   token broker or Codex credential broker. `outcome_evidence` remains bounded
   evidence/projection; current labels remain compatibility surfaces.
-  `control-plane-normal-shell/v1` and `execution_substrate.runtime_profile`
-  compatibility remain preserved unless an explicit migration/versioning plan
-  exists.
+  The `execution_substrate.runtime_profile` annotation remains preserved unless
+  an explicit migration/versioning plan exists.
 - C4 is the focused tests/docs guardrail slice for runtime identity and Vault
   handoff boundaries. C4 is guardrail work, not runtime redesign and not live
   helper execution. Runtime identity acquisition is workload-side or
@@ -147,11 +146,10 @@ Current bounded decision status for Milestone 2C.1:
   credential acquisition, Vault tokens, SPIRE identity issuance, or ES runtime
   handoff boundaries. IM and Maintenance Agent may report
   diagnostics/readiness/status, but do not own runtime identity or Vault
-  authority. `control-plane-normal-shell/v1` and
-  `execution_substrate.runtime_profile` compatibility remain preserved unless
-  an explicit migration/versioning plan exists. Existing workload-auth Remote
-  Alpha helpers remain bounded operator/support surfaces, not ES token
-  brokerage or production Vault readiness.
+  authority. The `execution_substrate.runtime_profile` annotation remains
+  preserved unless an explicit migration/versioning plan exists. Existing
+  workload-auth Remote Alpha helpers remain bounded operator/support surfaces,
+  not ES token brokerage or production Vault readiness.
 - C5 is the focused tests/docs guardrail slice for current
   status/logs/result/cancel compatibility and non-authority posture. C5 is
   guardrail work, not runtime redesign, live proof, or remote validation.
@@ -218,7 +216,7 @@ Current bounded decision status for Milestone 2C.1:
 - The Workstream C ES public admission/execution model decision is recorded in
   `.docs/execution_lifecycle/es_execution_admission_model.md`.
 - `GET /v1/executions:contract` and `POST /v1/executions:prepare` remain
-  temporary compatibility edges for the current CP/IM consumer path, while
+  temporary compatibility edges for current clients, while
   `POST /v1/executions:submit` remains the real ES execution handoff surface.
 - Nomad remains authoritative for submitted execution lifecycle. ES status,
   logs, and cancel remain bounded read-through projections, and result
@@ -228,11 +226,11 @@ Current bounded decision status for Milestone 2C.1:
   execution claims, EGS runtime-trust output, the configured workload-zone
   Vault runtime-config reference/blob, and the ES-owned Admission Policy Layer
   v0 seam.
-- `invocation.annotations["execution_substrate.runtime_profile"]`,
-  `control-plane-normal-shell/v1`, the current `/execution/...` conventions,
-  the current `authority_handoff` vocabulary, the current `outcome_evidence`
-  vocabulary, and retained `application/gzip` result bundles keyed by `run_id`
-  remain explicit compatibility edges rather than settled architecture.
+- `invocation.annotations["execution_substrate.runtime_profile"]`, the current
+  `/execution/...` conventions, the current `authority_handoff` vocabulary,
+  the current `outcome_evidence` vocabulary, and retained `application/gzip`
+  result bundles keyed by `run_id` remain explicit compatibility edges rather
+  than settled architecture.
 
 ## Workstream D decision record
 
@@ -301,8 +299,7 @@ Current docs/tests-only decision status for E0:
 - `authority_handoff.runtime_config_refs` is non-secret handoff evidence only,
   not runtime-config authority or live credential truth.
 - E0 preserves `GET /v1/executions:contract`,
-  `POST /v1/executions:prepare`, `control-plane-normal-shell/v1`, CP
-  compatibility, and M6 support-bundle inputs.
+  `POST /v1/executions:prepare`, and M6 support-bundle inputs.
 - E0 keeps CGS authorize output, `id.conf`, `policy.id_conf_path`,
   `audit.policy_version`, EGS `publication.version`, EGS unsigned publication
   metadata, AGS `policy_decisions`, ES retained bundles, ES
@@ -353,20 +350,12 @@ Current bounded planning direction:
   - ES provides any workload-zone Vault CA trust material from the resolved runtime config as workload-visible CA files and standard TLS environment, without disabling verification
   - one secret read is proved through the real ES -> Nomad -> Docker path
   - the slice still avoids platform-owned Vault token brokerage
-- The bounded `control-plane-normal-shell/v1` runtime profile builds on that same identity boundary:
-  - ES selects the configured profile image for opt-in requests
-  - the repo-owned reference image recipe provides Python, git, narrow shell utilities, and a configured Codex CLI realization at the configured path
-  - the supported-local Nomad baseline disables Nomad Docker image cleanup for enabled local runtime-profile images so a local proof image is not removed merely because a prior successful allocation terminated
-  - the supported-local proof realization uses the proof-only Codex shim at that path, seeds proof-scoped Codex credential material in Vault, proves workload-side credential acquisition through the existing identity endpoint, invokes the shim with stdin prompt input, creates a deterministic workspace mutation, renders a result diff that includes tracked changes and proof-created untracked files, and writes runner-style final-message, diff, stdout/stderr, and workspace-archive artifacts under `/execution/run/result`
-  - the proof fetches and validates the retained ES result bundle for those artifacts
-  - the proof intentionally does not prove real upstream Codex service behavior because this repo cannot own a non-sensitive production Codex credential or external Codex service availability
 - The supported-host follow-through after that credential-flow proof is now landed in bounded form:
   - keep the current script-managed local Nomad path explicit as bounded fallback/troubleshooting
   - distinguish supported, bounded-fallback, and unsupported substrate states in operator output and runbooks
   - use Lima `qemu` + Ubuntu 24.04 arm64 as the current supported local reference host on this Mac (superseded on 2026-12-18, when the owner retired the Mac VM as an ES host; [host qualification](../system_overview/supported_linux_host_qualification.md) section 5)
   - keep the previously investigated VMware/aarch64 and Lima `vz` local profiles explicit as unsupported on this Mac because natural `cpu.totalcompute` stays `0`
-  - use the repo-owned `scripts/72_supported_local_setup.sh` helper plus `scripts/73_supported_local_proof.sh run` for the current supported local proof path instead of the earlier out-of-repo `/tmp` harnesses
-  - keep canonical supported-local host evidence under `.out/es-proof-<id>/`, private host bootstrap scratch outside the repository and evidence directory, and guest `/tmp` as internal Lima scratch when the repo mount is read-only
+  - use the repo-owned `scripts/72_supported_local_setup.sh` helper for the current supported local proof path instead of the earlier out-of-repo `/tmp` harnesses
 - That runtime narrowing is part of the claim-preserving slice boundary, not an accidental compatibility gap. If bounded implementation cannot preserve the helper-only SPIRE channel or the no-privilege-escalation workload launch model, stop and reopen only the runtime shape needed to keep ownership honest.
 
 F0 - Runtime Identity Handoff Ownership Decision:
@@ -393,9 +382,7 @@ F0 - Runtime Identity Handoff Ownership Decision:
 - Capability validation remains behavior-based and local to validation
   boundaries, not based on accidental DTO/path coupling.
 - F0 does not change runtime-config ownership from E0/E1, does not consume or
-  promote D seams, does not change CP compatibility or
-  `control-plane-normal-shell/v1`, and does not change M6 support-bundle
-  inputs.
+  promote D seams, and does not change M6 support-bundle inputs.
 - F0 keeps CGS authorize output, `id.conf`, `policy.id_conf_path`,
   `audit.policy_version`, CGS v1/v2 design docs, EGS
   `publication.version`, EGS unsigned publication metadata, AGS

@@ -127,7 +127,7 @@ func TestRemoteAlphaUpgradeESMigratedConfigIsAcceptedByES(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("migrate-config exited %d: %s", code, stderr)
 	}
-	if strings.TrimSpace(stdout) != `{"changes": ["nomad.base_url", "nomad.server_name", "nomad.root_ca_file", "nomad.server_spki_sha256", "execution.runtime_profiles (removed)", "admission_policy.workload_grants", `+workloadIdentityChanges+`]}` {
+	if strings.TrimSpace(stdout) != `{"changes": ["nomad.base_url", "nomad.server_name", "nomad.root_ca_file", "nomad.server_spki_sha256", "execution.runtime_profiles.control_plane_normal_shell (removed)", "admission_policy.workload_grants", `+workloadIdentityChanges+`]}` {
 		t.Fatalf("migrate-config reported %q", stdout)
 	}
 	accepts := exec.Command(helper, newPath)
@@ -360,7 +360,7 @@ func TestRemoteAlphaUpgradeESMigrateConfigDropsTheRetiredRuntimeProfile(t *testi
 		}
 		grantsOf(doc)["rules"] = rules
 	}
-	const config, grants = `"execution.runtime_profiles (removed)"`, `"admission_policy.workload_grants.rules (grants for the retired profile removed)"`
+	const config, grants = `"execution.runtime_profiles.control_plane_normal_shell (removed)"`, `"admission_policy.workload_grants.rules (grants for the retired profile removed)"`
 	for _, c := range []struct {
 		name    string
 		edit    func(map[string]any)
@@ -370,13 +370,6 @@ func TestRemoteAlphaUpgradeESMigrateConfigDropsTheRetiredRuntimeProfile(t *testi
 		{"config and grants", func(doc map[string]any) { addRetiredRuntimeProfile(doc); addRetiredGrants(doc) }, config + ", " + grants, ""},
 		{"config only", addRetiredRuntimeProfile, config, ""},
 		{"grants only", addRetiredGrants, grants, ""},
-		{"empty config", func(doc map[string]any) { doc["execution"].(map[string]any)["runtime_profiles"] = map[string]any{} }, config, ""},
-		{"another profile's config", func(doc map[string]any) {
-			addRetiredRuntimeProfile(doc)
-			doc["execution"].(map[string]any)["runtime_profiles"].(map[string]any)["agent"] = map[string]any{"enabled": true}
-		}, "", "execution.runtime_profiles holds something other than the retired profile control_plane_normal_shell"},
-		{"config that is not an object", func(doc map[string]any) { doc["execution"].(map[string]any)["runtime_profiles"] = []any{} },
-			"", "execution.runtime_profiles holds something other than the retired profile control_plane_normal_shell"},
 		{"another grant", func(doc map[string]any) {
 			addRetiredGrants(doc)
 			other := maps.Clone(grantsOf(doc)["rules"].([]any)[0].(map[string]any))
@@ -485,6 +478,35 @@ func TestRemoteAlphaUpgradeESMigrateConfigDropsTheWorkloadIdentitySettings(t *te
 				t.Fatalf("ES refuses the migrated config: %v %s", err, out)
 			}
 		})
+	}
+}
+
+// The migration takes out the retired profile's config and leaves the config
+// of any other profile as it is, for ES's own config check to judge.
+func TestRemoteAlphaUpgradeESMigrateConfigKeepsAnotherProfilesConfig(t *testing.T) {
+	old := preHTTPSExample(t)
+	profiles := old["execution"].(map[string]any)["runtime_profiles"].(map[string]any)
+	profiles["another"] = map[string]any{"enabled": true}
+	dir := t.TempDir()
+	oldPath, newPath := filepath.Join(dir, "old.json"), filepath.Join(dir, "new.json")
+	writeJSONFile(t, oldPath, old)
+	if _, stderr, code := runUpgradeESPython(t, "migrate-config", "--input", oldPath, "--output", newPath, "--spki-sha256", upgradeTestPin); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, stderr)
+	}
+	data, err := os.ReadFile(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var migrated struct {
+		Execution struct {
+			RuntimeProfiles json.RawMessage `json:"runtime_profiles"`
+		} `json:"execution"`
+	}
+	if err := json.Unmarshal(data, &migrated); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(bytes.Join(bytes.Fields(migrated.Execution.RuntimeProfiles), nil)); got != `{"another":{"enabled":true}}` {
+		t.Fatalf("runtime_profiles after the migration: %s", got)
 	}
 }
 

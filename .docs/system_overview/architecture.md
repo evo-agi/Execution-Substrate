@@ -38,7 +38,7 @@ This is a coherent architecture, but it is not presented here as the final decom
 
 Execution Substrate is the primary governed execution system in this repository. The current foundational boundary and contract work is part of the ES program because it determines what ES can admit, run, project, retain, and expose safely.
 
-Control Plane is a first non-operator consumer, not an owner of ES core contracts. CP-facing compatibility is important and must remain explicit, but CP documents, probes, examples, or proof-harness expectations do not define ES admission, lifecycle, runtime-profile, runtime-identity, result-retention, or readiness semantics.
+Control Plane was the first non-operator consumer and is retired. Client compatibility is important and must remain explicit, but a consumer's documents, probes, examples, or proof-harness expectations do not define ES admission, lifecycle, runtime-profile, runtime-identity, result-retention, or readiness semantics.
 
 The next milestone package is ES-owned: Workstream A and Workstream B clarify the shared-kernel and AGS/ARS input boundaries that ES consumes, while Workstream C delivers the ES admission and runtime-boundary realignment.
 
@@ -214,7 +214,7 @@ The `authority_handoff` read fact reports the non-secret handoff path ES submitt
 
 A run on the agent runtime profile, `agent/v1`, takes no part in this flow: ES gives it no identity endpoint, no SPIRE channel and no workload-vault handoff, the supervisor starts no helper, and `authority_handoff` reports the absence of an identity (`.docs/execution_lifecycle/contracts.md`, sections 6 and 7).
 
-The checked-in workload-authored runtime-identity reference remains scaffolding only. It exercises older contract compatibility without defining current ownership. The current bounded runtime-identity slice now also proves useful credential flow through the existing discovery contract: one workload can use the platform-owned endpoint plus the bounded workload-vault metadata to authenticate to a proof-scoped real Vault dev/test target and read one secret without making ES a Vault token broker. Supported-host qualification for the Linux Nomad/Docker substrate is now also proved on the current local reference host, and the canonical repo-owned proof path now records the resulting evidence under `.out/es-proof-<id>/`.
+The checked-in workload-authored runtime-identity reference remains scaffolding only. It exercises older contract compatibility without defining current ownership. The current bounded runtime-identity slice now also proves useful credential flow through the existing discovery contract: one workload can use the platform-owned endpoint plus the bounded workload-vault metadata to authenticate to a proof-scoped real Vault dev/test target and read one secret without making ES a Vault token broker. Supported-host qualification for the Linux Nomad/Docker substrate was also proved on the Mac VM, the local reference host until 2026-12-18.
 
 F0 records this current ownership split without making helper/root/Nomad task
 user/SPIRE traversal/reserved-path surfaces final generalized architecture.
@@ -282,7 +282,7 @@ These are current architectural absences, not omissions to fill automatically.
 
 **Temporary compatibility-heavy conventions**
 
-- `GET /v1/executions:contract` is active today as a narrow producer compatibility declaration for the current CP governed-execution path. It is not a broad capability registry or readiness substitute.
+- `GET /v1/executions:contract` is active today as a narrow producer compatibility declaration for the current governed-execution path. It is not a broad capability registry or readiness substitute.
 - `POST /v1/executions:prepare` is active today but explicitly bounded as a small preflight-success surface rather than declared as the permanent execution API shape.
 - ES startup-config placement of
   `runtime_config.workload_zone_vault_config_ref`, the digest-only ref shape,

@@ -47,7 +47,7 @@ on implemented behavior.
   It is not runtime-config authority, live credential truth, or a source of
   workload-zone Vault semantics.
 - E0 preserves ES public execution DTOs, `GET /v1/executions:contract`,
-  `POST /v1/executions:prepare`, and `control-plane-normal-shell/v1`.
+  and `POST /v1/executions:prepare`.
 - E0 does not settle Workstream F runtime-identity handoff.
 - E0 does not widen CP, IM, support-bundle, report, trace, retained-bundle,
   profile, log, or `.out` artifact authority.
@@ -166,9 +166,8 @@ E0 intentionally leaves these Workstream E seams open for E1/E2:
 - whether `workload_vault_auth.default_mode` is replaced, reduced, or
   absorbed into a documented runtime-config owner
 - how to migrate any replacement without changing ES public execution DTOs,
-  `GET /v1/executions:contract`, `POST /v1/executions:prepare`,
-  `control-plane-normal-shell/v1`, CP compatibility, or M6 support-bundle
-  input shapes
+  `GET /v1/executions:contract`, `POST /v1/executions:prepare`, or M6
+  support-bundle input shapes
 
 The next behavior-changing Workstream E slice must update `PLANS.md` and the
 authoritative `.docs/` pages before changing runtime source files.

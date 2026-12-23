@@ -1480,7 +1480,7 @@ func validatePlanPayloadProjectionSources(sources map[string]string) error {
 	}
 	for value, count := range map[string]int{
 		"executionAuthorityMetadataSchemaKey:         executionAuthorityMetadataSchemaVersion": 1,
-		"executionAuthorityMetadataRuntimeProfileKey: authority.runtimeProfileName":           1,
+		"executionAuthorityMetadataRuntimeProfileKey: authority.runtimeProfileName":            1,
 	} {
 		if strings.Count(metadata, value) != count {
 			return fmt.Errorf("provider authority metadata key/source inventory changed for %q", value)
@@ -2006,10 +2006,10 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			receiverName: "stagingCustody",
 			functionName: "ensureDirectory",
 			want: map[string]int{
-				"es/admission/executionpackage.go:executionPackageLayout.stagePayload":                    1,
-				"es/admission/mounts.go:materializeValidatedRuntimeMounts":                                2,
-				"es/admission/mounts.go:materializeValidatedMountEntries":                                 2,
-				"es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode":           1,
+				"es/admission/executionpackage.go:executionPackageLayout.stagePayload":          1,
+				"es/admission/mounts.go:materializeValidatedRuntimeMounts":                      2,
+				"es/admission/mounts.go:materializeValidatedMountEntries":                       2,
+				"es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode": 1,
 			},
 		},
 		{
@@ -9308,7 +9308,7 @@ func validatePlanSemanticProducerFreeze(pkg *typedProductionPackage, fixture ...
 		}
 		retainedFieldWrites = append(retainedFieldWrites, occurrence)
 	}
-	wantHydrationWrites := 34 // Exact reviewed assignments in privateReplayReader.plan.
+	wantHydrationWrites := 29 // Exact reviewed assignments in privateReplayReader.plan.
 	if len(fixture) == 1 {
 		wantHydrationWrites = fixture[0].hydrationWrites
 	}

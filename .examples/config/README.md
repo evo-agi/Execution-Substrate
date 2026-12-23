@@ -13,11 +13,7 @@ EGS and ES refuse them at startup. Give each host its own AGS and EGS keys with
 refuse a config file that other users can read or write, so a copy that holds a
 real key must be mode 0600, or 0640 for a group the service runs in.
 
-Use the default ES templates for successful, non-denying paths:
-
-- `es.json` is the operator-only default ES example.
-- `es.operator_and_control_plane.json` is the success-path example that also
-  admits the bounded Control Plane caller/profile shape.
+Use `es.json`, the operator-only default, for successful, non-denying paths.
 
 Use `es.configured_literal_policy_demo.json` only as the non-default full ES
 config template for the harmless configured-literal admission-policy demo. It

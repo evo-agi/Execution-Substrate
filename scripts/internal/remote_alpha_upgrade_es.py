@@ -245,16 +245,20 @@ RETIRED_RUNTIME_PROFILE_PATHS = tuple(
 
 def drop_retired_runtime_profile(doc):
     """Return (new_doc, changes): doc without the retired runtime profile's
-    config block and without the workload grants for it. A config block that
-    holds anything else is refused."""
+    config and without the workload grants for it. The config of any other
+    profile stays; ES's own config check judges it."""
     changes = []
     execution = doc.get("execution")
-    if isinstance(execution, dict) and "runtime_profiles" in execution:
-        profiles = execution["runtime_profiles"]
-        if not isinstance(profiles, dict) or set(profiles) - {"control_plane_normal_shell"}:
-            raise Refusal("es.json's execution.runtime_profiles holds something other than the retired profile control_plane_normal_shell")
-        doc = dict(doc, execution={key: value for key, value in execution.items() if key != "runtime_profiles"})
-        changes.append("execution.runtime_profiles (removed)")
+    profiles = execution.get("runtime_profiles") if isinstance(execution, dict) else None
+    if isinstance(profiles, dict) and "control_plane_normal_shell" in profiles:
+        execution, profiles = dict(execution), dict(profiles)
+        del profiles["control_plane_normal_shell"]
+        if profiles:
+            execution["runtime_profiles"] = profiles
+        else:
+            del execution["runtime_profiles"]
+        doc = dict(doc, execution=execution)
+        changes.append("execution.runtime_profiles.control_plane_normal_shell (removed)")
     policy = doc.get("admission_policy")
     grants = policy.get("workload_grants") if isinstance(policy, dict) else None
     rules = grants.get("rules") if isinstance(grants, dict) else None
@@ -285,8 +289,9 @@ WORKLOAD_GRANT_LANE = "unrestricted"
 def today_workload_grants(doc):
     """The workload grants for es.json: one exact grant per allowlist entry
     that is not a user, with that principal as both publisher and caller,
-    sealed with the key ES verifies artifact evidence with. ES's own config check refuses what it would not run, and check
-    runs it on the migrated es.json before apply changes anything."""
+    sealed with the key ES verifies artifact evidence with. ES's own config
+    check refuses what it would not run, and check runs it on the migrated
+    es.json before apply changes anything."""
     authorization = doc.get("authorization") if isinstance(doc.get("authorization"), dict) else {}
     prefixes = authorization.get("allowed_spiffe_path_prefixes")
     if not isinstance(prefixes, list) or not prefixes or not all(isinstance(p, str) and p for p in prefixes):
