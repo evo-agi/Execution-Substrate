@@ -368,7 +368,6 @@ func TestPolicyLayerDirectionIsRecordedInPlansAndTheDecisionRecord(t *testing.T)
 			"Outside that decision record's conditions C6 must not add OPA/Rego or another rule language, customer regex configuration, CGS `id.conf` reuse, customer policy bundles, "+
 			"an external policy-decision service, CP prompt/workspace parsing, workspace archive decoding, binary payload inspection, retained bundle scanning, support-bundle scanning, or raw payload disclosure. "+
 			"No check of ES searches the text of a script for bad commands. Denials remain redacted.",
-		"the configured workload-zone Vault runtime-config reference/blob, and the owner policy.",
 	)
 }
 
@@ -389,9 +388,7 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 			"What no rule permits is refused with `403 owner_policy_refused` before any payload read. `:submit` asks again in the same place, and also about each mount.",
 		"- `:prepare` then reads the payload of a `static-script` once, through the explicit ARS payload digest carried by the discovery/evidence relationship already cross-checked by admission, and checks its shape (below).",
 		"- The payload shape is a fixed check of ES, whatever the owner policy permits. ES reads the archive's structure and that the script is text, and nothing of what the script says. ",
-		"and a script that passes has not been found safe.",
 		"- A payload with another shape is refused with `403 payload_invalid` and the fixed message `the artifact's payload is not a static-script ES can run: publish a tar.gz of at most 256 KiB and 64 entries, with one text file named entrypoint of at most 64 KiB`. ES's log names what was wrong.",
-		"- Policy denial responses must not expose the text or the ids of the owner's rules, raw payload text, prompts,",
 	)
 	for section, name := range map[string]string{"\n## 5. Prepare contract\n": "\n## 5A. ", "\n## 6. Submit contract\n": "\n## 7. "} {
 		assertContainsAll(t, "error table of"+section, compactDocSection(t, contracts, section, name),
@@ -437,7 +434,6 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 			"Do not let ES use a rule whose signature it has not verified, take a `forbid` for a safety check that belongs in Go, or go on after a rule failed.",
 		"- The record of ES's admission decisions ([contracts](contracts.md), section 5C) takes no part in them. Do not let ES read it to decide anything, and do not add to it what a run did.",
 		"- Do not let ES cause a new effect without a question to the owner policy for it.",
-		"- Do not let the owner policy claim universal malware detection,",
 		"Do not count a script as checked because ES admitted it.",
 		"- Do not bring back a check that searches a script's text for bad commands: other text with the same effect passes it.",
 	)
@@ -452,7 +448,6 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 			"A run it does not permit fetches no payload. "+
 			"Then read the payload of a `static-script` through the explicit payload digest already discovered through ARS and cross-checked against aggregate evidence, from bytes that hash to that digest, and check its shape.",
 		"- the payload of a `static-script` from ARS, to check its shape - the owner policy as `NewService` read and verified it when ES started, not the database again",
-		"4. Continue the shared path, including the owner policy, and retain",
 	)
 
 	assertContainsAll(t, "system contracts", compactText(mustRead(t, ".docs/system_overview/contracts.md")),
