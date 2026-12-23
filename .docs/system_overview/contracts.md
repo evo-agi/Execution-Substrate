@@ -1146,7 +1146,7 @@ Current successful response shapes:
   exception is accepted and not implemented: the
   [run record](../execution_lifecycle/run_record.md), section 9, deletes a
   finished run's own result files there once the time that the owner set for them
-  is over.
+  is over, or when the owner trims the record.
 - Lifecycle is Nomad-backed only:
   - ES does not persist run state
   - ES resolves status, logs, result readiness when no retained bundle exists, and cancel through Nomad

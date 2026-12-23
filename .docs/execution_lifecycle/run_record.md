@@ -57,7 +57,7 @@ owns:
 | --- | --- | --- |
 | Says | What ES decided about one request, and on which facts | Where one run went and how it ended |
 | Covers | Admission decisions, refusals too | Only runs that ES admitted on a `:submit` |
-| Changes | Never, once written | Until it is closed (section 5); after that only when ES deletes kept output |
+| Changes | Never, once written | Until it is closed (section 5); after that only when ES deletes output |
 | ES reads it | Never, for any decision or answer | To decide who may ask, to answer about the run, and to tell whether a `cancel` still has anything to stop |
 
 The run record names its entry in the other record and repeats only the run ID
@@ -117,6 +117,11 @@ Rules for all parts:
 - It becomes never taken only on proof: ES sent nothing, or the runtime refused
   the run in a way that rules out that it took it. That a runtime does not show
   the run is no such proof, because it may have run and be gone.
+- For a keyed submit the only such proof is that its claim holds the record of
+  that refusal ([submit and recovery](submit_idempotency_correlation_and_recovery.md),
+  section 18). A claim without a dispatch marker is no proof, and neither is one
+  that says that ES got no connection: a database that was restored from a copy
+  can miss a later send.
 - While the claim of a keyed submit can still send the run, its record stays
   open and not confirmed, and a later send belongs to that same record. It
   becomes never taken, or is closed without a report, only once the claim can
@@ -229,14 +234,15 @@ For Nomad this means:
   not kept.
 - The run is over when the job is `dead`, Nomad shows at least one allocation for
   it, and every allocation that it shows has the client status `complete` or
-  `failed`. The report is that of the allocation created last.
+  `failed`. The report is that of the allocation that ran the workload, and of
+  the one created last when more than one did.
 - A `dead` job alone is no end. A job is `dead` as soon as Nomad is told to stop
   it, while its task can still run and write.
 - The end of the newest allocation alone is no end either. After Nomad lost
   contact with the node, an older allocation can still write when the newest one
   has ended.
 - The client status `lost` means that Nomad lost contact with the node. It is not
-  an end. After the node went down or restarted, Nomad can start the same run
+  an end. After the node went down or restarted, Nomad can start the run's task
   again, although ES's jobs allow no restart and no reschedule.
 - A `dead` job without any allocation says neither how the run ended nor whether
   it began. Nomad shows that for a run that it was told to stop before it placed
@@ -251,8 +257,10 @@ For Nomad this means:
   `execution.results_root_dir`, which only root and the user ES runs as can
   read.
 - ES deletes no record itself. The owner trims closed records with ES stopped.
-  An open record cannot be trimmed, and trimming a record first deletes the
-  output of its run by the rules below.
+  An open record cannot be trimmed. Trimming a record first deletes the output of
+  its run under the conditions below, without waiting for the time to be over. It
+  tells the owner which files it had to leave, because no record names them after
+  that.
 - ES keeps the result and the log of a run for 30 days after it stored the
   final report, by its own clock, and then deletes both. The owner can set
   another time. The record stays, and goes on saying what was kept and when it
@@ -261,8 +269,8 @@ For Nomad this means:
   when ES did not keep the result, for example because it was too large. Today ES
   keeps every run's staging folder ([lifecycle design](design.md), section 6), so
   the result would otherwise stay on the disk. This is the one exception to that
-  rule. The right to delete comes from the time that the owner set, not from the
-  end of the run or from its result.
+  rule. The right to delete comes from the owner, who set the time or trims the
+  record, not from the end of the run or from its result.
 - The run chose the names of those files and can have made links among them. ES
   therefore deletes there only when the run has a final report, and only what is
   inside that run's own `run/result` folder. ES goes there from the staging

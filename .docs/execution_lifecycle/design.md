@@ -293,7 +293,8 @@ This is intentionally not a general output platform. It does not create callback
   staging deletion authority, and the current slice attempts no whole-run-root
   cleanup. One exception is accepted and not implemented: the
   [run record](run_record.md), section 9, deletes a finished run's own result
-  files there once the time that the owner set for them is over.
+  files there once the time that the owner set for them is over, or when the
+  owner trims the record.
 - Retained result bundles are ES-owned opaque output artifacts, not durable lifecycle records or orchestration state.
 
 ## 7. Bounded slice rules
