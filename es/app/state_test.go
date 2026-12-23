@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -87,7 +88,7 @@ func TestStateInitAndRestoreLines(t *testing.T) {
 		{9, 1, ", epoch 2 to 3, trust floor sequence 9 (restored 5, given 9), policy floor revision 2 (restored 2, given 1); ES accepts only EGS trust under a sequence above 9: "},
 	} {
 		line, err := esapp.RestoreState(ctx, cfg, step.given, step.policy)
-		if err != nil || !strings.HasPrefix(line, "es state restore: installation ") || !strings.Contains(line, step.want) ||
+		if err != nil || !regexp.MustCompile(`^es state restore: installation [0-9a-f]{16}, `).MatchString(line) || !strings.Contains(line, step.want) ||
 			!strings.HasSuffix(line, "set EGS's update_revision above it and restart EGS before you start ES; "+
 				"ES starts only under revision 2 of the owner policy or a later one: es policy show says which one is installed") {
 			t.Fatalf("restore with %d and %d: %q %v", step.given, step.policy, line, err)
@@ -181,8 +182,12 @@ func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
 	if code, _, stderr := run("init", "-config", configPath); code != 2 || !strings.Contains(stderr, "es state init: -trust-floor is required") {
 		t.Fatalf("init without -trust-floor: exit %d, %q", code, stderr)
 	}
-	for text, want := range map[string]string{"": "-policy-floor is required", "-1": `-policy-floor "-1" is not the number of a revision`, "01": `-policy-floor "01" is not the number of a revision`} {
-		if code, _, stderr := run("restore", "-config", configPath, "-trust-floor", "4", "-policy-floor", text); code != 2 || !strings.Contains(stderr, "es state restore: "+want) {
+	for text, want := range map[string]string{
+		"":   "-policy-floor is required: give the highest revision of the owner policy ever installed for this installation, from your record kept off it, or 0 if there was none",
+		"-1": `-policy-floor "-1" is not the number of a revision: give a whole number from 0`,
+		"01": `-policy-floor "01" is not the number of a revision: give a whole number from 0`,
+	} {
+		if code, _, stderr := run("restore", "-config", configPath, "-trust-floor", "4", "-policy-floor", text); code != 2 || stderr != "es state restore: "+want+"\n" {
 			t.Fatalf("restore with -policy-floor %q: exit %d, %q", text, code, stderr)
 		}
 	}
