@@ -10,6 +10,7 @@ import (
 	"execution-substrate/es/admission/internal/grantcaller"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/es/ownerpolicy"
 	"execution-substrate/internal/observability"
 )
 
@@ -29,7 +30,8 @@ const (
 	stageArtifact      = "artifact"
 	stageWorkloadVault = "workload_vault"
 	stageNetworkGrant  = "network_grant"
-	stageContentPolicy = "content_policy"
+	stageOwnerPolicy   = "owner_policy"
+	stagePayload       = "payload"
 	stageExecution     = "execution"
 	stageMounts        = "mounts"
 	stageNomadAccess   = "nomad_access"
@@ -162,6 +164,30 @@ func (d *decision) profile(name string) {
 	if d != nil {
 		d.known.RuntimeProfile = name
 	}
+}
+
+// askOwner names the revision of the owner's policy that ES asks about the run.
+func (d *decision) askOwner(policy *ownerpolicy.Policy) {
+	if d == nil {
+		return
+	}
+	d.stage = stageOwnerPolicy
+	if policy != nil {
+		d.known.Policy = &controlstate.DecisionPolicy{Revision: policy.Revision, Digest: controlstate.DigestText(policy.Digest)}
+	}
+}
+
+// permitted names the rules that permitted effect, and for a mount the digest
+// of the mounted artifact.
+func (d *decision) permitted(effect, mount string, rules []string) {
+	if d == nil || d.known.Policy == nil {
+		return
+	}
+	permit := controlstate.DecisionPermit{Effect: effect, Mount: mount, Rules: rules}
+	if more := len(rules) - controlstate.MaxDecisionRules; more > 0 {
+		permit.Rules, permit.MoreRules = rules[:controlstate.MaxDecisionRules], more
+	}
+	d.known.Policy.Permits = append(d.known.Policy.Permits, permit)
 }
 
 // askTrust says that ES asks EGS for its trust model. After the admit it is

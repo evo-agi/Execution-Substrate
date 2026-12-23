@@ -30,6 +30,16 @@ func (s *Service) validateRuntimeProfileForPrepare(req PrepareRequest, prepared 
 	return err
 }
 
+// requestedRuntimeProfileName is the runtime profile a request asks for: the
+// default one when it names none.
+func requestedRuntimeProfileName(req PrepareRequest) string {
+	requested := strings.TrimSpace(req.Invocation.Annotations[runtimeProfileAnnotationKey])
+	if requested == "" {
+		return runtimeProfileDefaultStaticScript
+	}
+	return requested
+}
+
 func resolveExecutionRuntimeProfile(cfg esconfig.ExecutionConfig, req PrepareRequest, artifact preparedArtifact) (executionRuntimeProfile, *Error) {
 	requested := strings.TrimSpace(req.Invocation.Annotations[runtimeProfileAnnotationKey])
 	if requested == "" {

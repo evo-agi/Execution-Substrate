@@ -18,7 +18,9 @@ import (
 
 	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/admission/internal/admissionstate"
+	"execution-substrate/es/admission/internal/grantcaller"
 	"execution-substrate/es/admission/internal/reliablesubmit"
+	"execution-substrate/es/ownerpolicy"
 	"execution-substrate/internal/contracts/evidence"
 )
 
@@ -31,130 +33,22 @@ var errOperationalAdmissionCommission = errors.New("private operational admissio
 // live in the package admissionstate. This package holds only the handle
 // Service.operational and reaches the state through its methods.
 
-// Nil in production. Tests may count calls made by the selected built-in set.
-// skew adds elapsed time to the confirmation deadline; it cannot remove any.
-// stricter is evaluated after the selected built-in set of the view; the set
-// stops at the first refusal, so it can refuse a claim or require an input,
-// and it cannot allow what the built-in set refuses.
+// Nil in production. Tests may see each run that the owner's rules are asked
+// about and the answer. skew adds elapsed time to the confirmation deadline;
+// it cannot remove any. stricter is asked after the rules of the view and only
+// when they permit: it can refuse a claim, and it cannot allow what they
+// refuse.
 type operationalAdmissionProofHooks struct {
-	required        func([]AdmissionPolicyInputClass)
-	evaluated       func(bool)
-	contextObserved func(AdmissionPolicyContext)
-	skew            func() time.Duration
-	stricter        AdmissionPolicyEvaluator
+	asked     func(ownerpolicy.Run)
+	evaluated func(bool)
+	skew      func() time.Duration
+	stricter  func() bool
 }
 
 // operationalProofOf returns the proof hooks a view was installed with.
 func operationalProofOf(view admissionstate.View) *operationalAdmissionProofHooks {
 	hooks, _ := view.Proof().(*operationalAdmissionProofHooks)
 	return hooks
-}
-
-func copyOperationalPolicySet(s admissionPolicySet) (admissionPolicySet, bool) {
-	if len(s.policies) < 1 || len(s.policies) > 2 {
-		return admissionPolicySet{}, false
-	}
-	out := admissionPolicySet{policies: make([]AdmissionPolicyEvaluator, 0, len(s.policies))}
-	for i, candidate := range s.policies {
-		switch policy := candidate.(type) {
-		case selectedDestructiveShellCommandPolicy:
-			if i != 0 {
-				return admissionPolicySet{}, false
-			}
-			out.policies = append(out.policies, policy)
-		case configuredStaticScriptLiteralDenyPolicy:
-			if i != 1 || len(policy.entries) == 0 {
-				return admissionPolicySet{}, false
-			}
-			cloned := configuredStaticScriptLiteralDenyPolicy{entries: slices.Clone(policy.entries)}
-			out.policies = append(out.policies, cloned)
-		default:
-			// Do not invoke an unsupported or nested evaluator to discover it.
-			return admissionPolicySet{}, false
-		}
-	}
-	if _, ok := out.policies[0].(selectedDestructiveShellCommandPolicy); !ok {
-		return admissionPolicySet{}, false
-	}
-	return out, true
-}
-
-func operationalPolicyEquals(a, b admissionPolicySet) bool {
-	if len(a.policies) != len(b.policies) {
-		return false
-	}
-	for i := range a.policies {
-		switch actual := a.policies[i].(type) {
-		case selectedDestructiveShellCommandPolicy:
-			if _, ok := b.policies[i].(selectedDestructiveShellCommandPolicy); !ok {
-				return false
-			}
-		case configuredStaticScriptLiteralDenyPolicy:
-			want, ok := b.policies[i].(configuredStaticScriptLiteralDenyPolicy)
-			if !ok || !slices.Equal(actual.entries, want.entries) {
-				return false
-			}
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-// operationalPolicyContent names a copied built-in set as plain content: the
-// id of each selected policy and every configured entry, in order.
-func operationalPolicyContent(set admissionPolicySet) ([]admissionstate.Policy, bool) {
-	out := make([]admissionstate.Policy, 0, len(set.policies))
-	for _, candidate := range set.policies {
-		switch policy := candidate.(type) {
-		case selectedDestructiveShellCommandPolicy:
-			out = append(out, admissionstate.Policy{ID: string(selectedDestructiveShellCommandPolicyID)})
-		case configuredStaticScriptLiteralDenyPolicy:
-			entries := make([]admissionstate.PolicyEntry, 0, len(policy.entries))
-			for _, entry := range policy.entries {
-				entries = append(entries, admissionstate.PolicyEntry{ID: entry.id, Literal: entry.literal})
-			}
-			out = append(out, admissionstate.Policy{ID: string(configuredStaticScriptLiteralDenyPolicyID), Entries: entries})
-		default:
-			return nil, false
-		}
-	}
-	if len(out) == 0 {
-		return nil, false
-	}
-	return out, true
-}
-
-// operationalPolicySet builds the built-in set that plain content names. It
-// accepts exactly the shapes operationalPolicyContent produces from a copied
-// set: the selected policy first and without entries, then at most the
-// configured policy with at least one entry.
-func operationalPolicySet(policies []admissionstate.Policy) (admissionPolicySet, bool) {
-	if len(policies) < 1 || len(policies) > 2 {
-		return admissionPolicySet{}, false
-	}
-	out := admissionPolicySet{policies: make([]AdmissionPolicyEvaluator, 0, len(policies))}
-	for i, policy := range policies {
-		switch AdmissionPolicyID(policy.ID) {
-		case selectedDestructiveShellCommandPolicyID:
-			if i != 0 || len(policy.Entries) != 0 {
-				return admissionPolicySet{}, false
-			}
-			out.policies = append(out.policies, selectedDestructiveShellCommandPolicy{})
-		case configuredStaticScriptLiteralDenyPolicyID:
-			if i != 1 || len(policy.Entries) == 0 {
-				return admissionPolicySet{}, false
-			}
-			entries := make([]configuredStaticScriptLiteralDenyEntry, 0, len(policy.Entries))
-			for _, entry := range policy.Entries {
-				entries = append(entries, configuredStaticScriptLiteralDenyEntry{id: entry.ID, literal: entry.Literal})
-			}
-			out.policies = append(out.policies, configuredStaticScriptLiteralDenyPolicy{entries: entries})
-		default:
-			return admissionPolicySet{}, false
-		}
-	}
-	return out, true
 }
 
 // operationalReleaseOf names an ES build in the admission digest
@@ -240,8 +134,8 @@ func sha256OfFile(path string) (string, error) {
 }
 
 // operationalAdmissionContent copies what this Service would enforce: the
-// newest trust lists it accepted, the verifier, the policies and the release
-// of its build. A build without a release has no admission content, so it
+// newest trust lists it accepted, the verifier, the owner's policy and the
+// release of its build. A build without a release has no admission content, so it
 // asks EGS nothing. The copy carries no sequence yet;
 // sequencedOperationalAdmission adds it. The caller holds Service.mu.
 func (s *Service) operationalAdmissionContent() (admissionstate.Content, bool) {
@@ -262,32 +156,7 @@ func (s *Service) operationalAdmissionContent() (admissionstate.Content, bool) {
 		len(configured.publicKey) != ed25519.PublicKeySize {
 		return admissionstate.Content{}, false
 	}
-	if cfg := s.cfg.AdmissionPolicy; cfg != nil && cfg.Validate() != nil {
-		return admissionstate.Content{}, false
-	}
-	expected, typeOK := admissionPolicyEvaluatorFromConfig(s.cfg.AdmissionPolicy).(admissionPolicySet)
-	if !typeOK {
-		return admissionstate.Content{}, false
-	}
-	var selected admissionPolicySet
-	var ok bool
-	if s.admissionPolicyEvaluator == nil {
-		selected, ok = copyOperationalPolicySet(expected)
-	} else {
-		actual, isSet := s.admissionPolicyEvaluator.(admissionPolicySet)
-		if !isSet {
-			return admissionstate.Content{}, false
-		}
-		selected, ok = copyOperationalPolicySet(actual)
-		if ok && !operationalPolicyEquals(selected, expected) {
-			ok = false
-		}
-	}
-	if !ok {
-		return admissionstate.Content{}, false
-	}
-	policies, ok := operationalPolicyContent(selected)
-	if !ok {
+	if s.ownerPolicy == nil {
 		return admissionstate.Content{}, false
 	}
 	// The view enforces the normalized lists, and the digest is taken over
@@ -301,8 +170,8 @@ func (s *Service) operationalAdmissionContent() (admissionstate.Content, bool) {
 			KeyID:     configured.keyID,
 			PublicKey: append([]byte(nil), configured.publicKey...),
 		},
-		Policies: policies,
-		Release:  release,
+		OwnerPolicy: s.ownerPolicy.Document,
+		Release:     release,
 	}, true
 }
 
@@ -549,36 +418,11 @@ func operationalEvidenceMatchesOriginal(artifactEvidence evidence.ArtifactEviden
 	return validateInvocationAgainstManifest(delivery.request.Invocation, manifestFromEvidence(artifactEvidence)) == nil
 }
 
-func completeOperationalPolicyInputs(policyCtx *AdmissionPolicyContext, required []AdmissionPolicyInputClass, payload []byte) bool {
-	for _, input := range required {
-		switch input {
-		case AdmissionPolicyInputInvocationArgv, AdmissionPolicyInputArtifactEvidenceMetadata,
-			AdmissionPolicyInputRuntimeProfileMetadata:
-		case AdmissionPolicyInputPayloadDigestAndByteCount, AdmissionPolicyInputStaticScriptPayloadText:
-			if len(payload) == 0 || len(payload) > maxAdmissionPolicyPayloadBytes {
-				return false
-			}
-			policyCtx.PayloadByteCount = int64(len(payload))
-		default:
-			return false
-		}
-	}
-	if admissionPolicyRequiresStaticScriptText(required) {
-		text, failure := staticScriptPayloadTextForAdmissionPolicy(payload)
-		if failure != nil {
-			return false
-		}
-		policyCtx.StaticScriptPayloadText = text
-		policyCtx.StaticScriptPayloadTextPresent = true
-	}
-	return true
-}
-
 // qualifyOperationalRetained judges a retained original under this process's
-// own current view. A refusal by the current content is Denied; an absent,
-// withdrawn, superseded or unconfirmed view and an input the built-in set
-// cannot evaluate are Unavailable; evidence that contradicts the
-// authenticated original is Integrity.
+// own current view. A refusal by the current content, or by a fixed check of
+// this ES build, is Denied; an absent, withdrawn, superseded or unconfirmed
+// view, and one whose owner policy cannot be read, are Unavailable; evidence
+// that contradicts the authenticated original is Integrity.
 func (s *Service) qualifyOperationalRetained(ctx context.Context, original verifiedOperationalOriginal,
 	realm operationalRealm) reliablesubmit.OperationalReason {
 	if ctx.Err() != nil {
@@ -603,40 +447,36 @@ func (s *Service) qualifyOperationalRetained(ctx context.Context, original verif
 		artifactEvidence.Claims.Package.Identity.ArtifactDigest) != nil {
 		return reliablesubmit.OperationalDenied
 	}
-	// The built-in set is built from the content the view holds, which is the
-	// content its digest names. A shape the content cannot have refuses.
-	policy, ok := operationalPolicySet(view.Policies())
-	if !ok {
+	// The rules are read from the document the view holds, which is the
+	// document its digest names.
+	policy, err := ownerpolicy.Load(view.OwnerPolicy())
+	if err != nil {
 		return reliablesubmit.OperationalUnavailable
 	}
+	if checkStaticScriptPayload(original.resolved.material.payloadBytes) != nil {
+		return reliablesubmit.OperationalDenied
+	}
+	// The run is the one the retained plan starts, for the caller of this
+	// delivery, which the claim is bound to. validateOperationalPlan has
+	// refused a plan with a mount or the network, so there is one question.
+	plan := original.resolved.plan
+	run := newOwnerRun(grantcaller.From(ctx), plan.runtimeProfile.name, preparedArtifact{
+		manifest:   manifestFromEvidence(artifactEvidence),
+		grantFacts: workloadGrantEvidenceFactsFrom(artifactEvidence),
+	}, PrepareRequest{
+		TimeoutSeconds: plan.timeoutSeconds,
+		Resources:      &ExecutionResources{CPU: plan.resources.cpu, MemoryMB: plan.resources.memoryMB},
+	})
 	proof := operationalProofOf(view)
-	if proof != nil && proof.stricter != nil {
-		policy.policies = append(policy.policies, proof.stricter)
+	if proof != nil && proof.asked != nil {
+		proof.asked(run)
 	}
-	artifact := preparedArtifact{
-		manifest:       manifestFromEvidence(artifactEvidence),
-		payloadDigest:  artifactEvidence.Claims.Package.Identity.PayloadDigest,
-		targetPlatform: artifactEvidence.Claims.Admission.Execution.Workload.TargetPlatform,
-		networkAccess:  artifactEvidence.Claims.Admission.Execution.Access.NetworkAccess,
-	}
-	policyCtx := newAdmissionPolicyContext(original.delivery.request, artifact)
-	required := policy.RequiredInputClasses(policyCtx)
-	if proof != nil && proof.required != nil {
-		proof.required(slices.Clone(required))
-	}
-	if !completeOperationalPolicyInputs(&policyCtx, required, original.resolved.material.payloadBytes) {
-		return reliablesubmit.OperationalUnavailable
-	}
-	if proof != nil && proof.contextObserved != nil {
-		observed := policyCtx
-		observed.InvocationArgv = slices.Clone(policyCtx.InvocationArgv)
-		proof.contextObserved(observed)
-	}
-	decision := policy.Evaluate(ctx, policyCtx)
+	_, refused := policy.Rules.PermitRun(run)
+	permitted := refused == nil && (proof == nil || proof.stricter == nil || proof.stricter())
 	if proof != nil && proof.evaluated != nil {
-		proof.evaluated(decision.Allow)
+		proof.evaluated(permitted)
 	}
-	if !decision.Allow {
+	if !permitted {
 		return reliablesubmit.OperationalDenied
 	}
 	if ctx.Err() != nil {

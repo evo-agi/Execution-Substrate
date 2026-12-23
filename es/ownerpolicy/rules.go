@@ -26,9 +26,11 @@ const (
 	packageType = cedar.EntityType("ES::Package")
 	actionType  = cedar.EntityType("ES::Action")
 
-	actionRun        = cedar.String("run")
-	actionUseNetwork = cedar.String("use_network")
-	actionMount      = cedar.String("mount")
+	// EffectRun, EffectUseNetwork and EffectMount are what the rules can
+	// permit: the actions of FactsSchema.
+	EffectRun        = "run"
+	EffectUseNetwork = "use_network"
+	EffectMount      = "mount"
 
 	ruleIDAnnotation = types.Ident("id")
 )
@@ -169,7 +171,7 @@ type Run struct {
 // PermitRun says whether the rules permit the run, and returns the ids of the
 // rules that do.
 func (r *Rules) PermitRun(run Run) ([]string, error) {
-	return r.permit(actionRun, run, run.Package, run.facts())
+	return r.permit(EffectRun, run, run.Package, run.facts())
 }
 
 // PermitNetwork says whether the rules permit the run to use the network
@@ -177,7 +179,7 @@ func (r *Rules) PermitRun(run Run) ([]string, error) {
 func (r *Rules) PermitNetwork(run Run, egressLane string) ([]string, error) {
 	facts := run.facts()
 	facts["egress_lane"] = cedar.String(egressLane)
-	return r.permit(actionUseNetwork, run, run.Package, facts)
+	return r.permit(EffectUseNetwork, run, run.Package, facts)
 }
 
 // PermitMount says whether the rules permit the run to read mounted at
@@ -186,7 +188,7 @@ func (r *Rules) PermitMount(run Run, mounted Package, targetPath string) ([]stri
 	facts := run.facts()
 	facts["package"] = run.Package.uid()
 	facts["target_path"] = cedar.String(targetPath)
-	return r.permit(actionMount, run, mounted, facts)
+	return r.permit(EffectMount, run, mounted, facts)
 }
 
 func (run Run) facts() cedar.RecordMap {

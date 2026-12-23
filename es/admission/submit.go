@@ -154,11 +154,6 @@ func stagingClaimSubmissionError(_ error) *Error {
 	}
 }
 
-func (s *Service) fetchPayloadBytes(ctx context.Context, payloadDigest string) ([]byte, *Error) {
-	payload, _, publicErr := s.fetchPayloadBytesWithin(ctx, payloadDigest, maxPrimaryPayloadBytes)
-	return payload, publicErr
-}
-
 // fetchPayloadBytesWithin returns payload bytes only after they hash to the
 // signed payload digest; see fetchVerifiedARSBlob.
 func (s *Service) fetchPayloadBytesWithin(ctx context.Context, payloadDigest string, limit int64) ([]byte, error, *Error) {

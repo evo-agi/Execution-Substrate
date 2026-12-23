@@ -207,6 +207,8 @@ func (c *Chain) count(next Document, document []byte, signatures []Signature) (m
 type Policy struct {
 	Revision int64
 	Digest   [sha256.Size]byte
+	// Document is the exact bytes the owner signed.
+	Document []byte
 	Rules    *Rules
 }
 
@@ -221,5 +223,5 @@ func Load(document []byte) (Policy, error) {
 	if err != nil {
 		return Policy{}, fmt.Errorf("revision %d of the owner policy: %w", d.Revision, err)
 	}
-	return Policy{Revision: d.Revision, Digest: Digest(document), Rules: rules}, nil
+	return Policy{Revision: d.Revision, Digest: Digest(document), Document: bytes.Clone(document), Rules: rules}, nil
 }

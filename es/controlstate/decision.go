@@ -20,9 +20,12 @@ import (
 // changed, dropped or put in without changing every later one.
 
 const (
-	// DecisionSchemaName and DecisionSchemaVersion are the schema of an entry.
-	DecisionSchemaName    = "execution-substrate.admission-decision"
-	DecisionSchemaVersion = "v1"
+	// DecisionSchemaName and DecisionSchemaVersion are the schema of the
+	// entries ES writes. A record can also hold older ones, of version
+	// earlierDecisionSchemaVersion, which databases of format 2 took.
+	DecisionSchemaName           = "execution-substrate.admission-decision"
+	DecisionSchemaVersion        = "v2"
+	earlierDecisionSchemaVersion = "v1"
 	// MaxDecisions is how many entries the record holds. ES deletes none by
 	// itself: at the limit AppendDecision refuses with ErrRecordFull until the
 	// owner trims the record.
@@ -68,6 +71,7 @@ type Decision struct {
 	Artifact       *DecisionArtifact  `json:"artifact,omitempty"`
 	Mounts         []DecisionArtifact `json:"mounts,omitempty"`
 	RuntimeProfile string             `json:"runtime_profile,omitempty"`
+	Policy         *DecisionPolicy    `json:"policy,omitempty"`
 	Trust          *DecisionTrust     `json:"trust,omitempty"`
 	Config         *DecisionConfig    `json:"config,omitempty"`
 	Release        *DecisionRelease   `json:"release,omitempty"`
@@ -103,6 +107,30 @@ type DecisionArtifact struct {
 	SignerKeyID    string `json:"signer_key_id,omitempty"`
 	NetworkAccess  bool   `json:"network_access,omitempty"`
 }
+
+// DecisionPolicy names the revision of the owner's policy that ES asked, and
+// what it permitted, in the order ES asked.
+type DecisionPolicy struct {
+	Revision int64            `json:"revision"`
+	Digest   string           `json:"digest"`
+	Permits  []DecisionPermit `json:"permits,omitempty"`
+}
+
+// DecisionPermit is one effect of the run that the owner's rules permitted.
+type DecisionPermit struct {
+	Effect string `json:"effect"`
+	// Mount is the digest of the mounted artifact, for a mount.
+	Mount string `json:"mount,omitempty"`
+	// Rules are the ids of the rules that permitted it, in order, up to
+	// MaxDecisionRules, and MoreRules is how many more there were.
+	Rules     []string `json:"rules"`
+	MoreRules int      `json:"more_rules,omitempty"`
+}
+
+// MaxDecisionRules is the most rule ids that an entry names for one effect. A
+// policy whose rules overlap could otherwise fill an entry past
+// MaxDecisionBytes, and what the record cannot hold ES does not admit.
+const MaxDecisionRules = 8
 
 // DecisionTrust names the EGS trust model ES judged under.
 type DecisionTrust struct {
@@ -415,8 +443,10 @@ func checkDecision(installation Installation, last, next StoredDecision, epoch i
 	damaged := func(what string) (int64, error) {
 		return 0, fmt.Errorf("%w: entry %d of the record of admission decisions %s", ErrCorrupt, next.Sequence, what)
 	}
-	rest, ok := bytes.CutPrefix(next.Entry, []byte(`{"schema":{"name":"`+DecisionSchemaName+`","version":"`+DecisionSchemaVersion+`"},"sequence":`+
-		strconv.FormatInt(next.Sequence, 10)+`,"previous":"`))
+	rest, ok := cutDecisionStart(next, DecisionSchemaVersion)
+	if !ok {
+		rest, ok = cutDecisionStart(next, earlierDecisionSchemaVersion)
+	}
 	if !ok || len(rest) < len(digestLabel)+2*sha256.Size {
 		return damaged("does not begin as one")
 	}
@@ -439,6 +469,13 @@ func checkDecision(installation Installation, last, next StoredDecision, epoch i
 		return damaged("names an epoch out of order")
 	}
 	return named, nil
+}
+
+// cutDecisionStart returns what follows the start of an entry of version, up
+// to the digest it names.
+func cutDecisionStart(entry StoredDecision, version string) ([]byte, bool) {
+	return bytes.CutPrefix(entry.Entry, []byte(`{"schema":{"name":"`+DecisionSchemaName+`","version":"`+version+`"},"sequence":`+
+		strconv.FormatInt(entry.Sequence, 10)+`,"previous":"`))
 }
 
 // DigestText writes a SHA-256 as entries do.

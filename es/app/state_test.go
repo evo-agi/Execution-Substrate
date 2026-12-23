@@ -195,7 +195,7 @@ func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
 	}
 	if code, stdout, stderr := run("init", "-config", configPath, "-trust-floor", "4"); code != 0 || stderr != "" ||
 		!strings.HasPrefix(stdout, "es state init: installation ") || !strings.HasSuffix(stdout, "trust floor sequence 4; ES accepts only EGS trust under a sequence above 4, "+
-			"and starts only once es policy install has installed the owner policy of this installation\n") {
+		"and starts only once es policy install has installed the owner policy of this installation\n") {
 		t.Fatalf("init: exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 	if got := floor(); got.Value != 4 || got.DigestKnown || got.Epoch != 1 {
