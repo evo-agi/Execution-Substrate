@@ -327,9 +327,6 @@ var retiredNames = regexp.MustCompile(`(?i)control[-_]plane[-_]normal[-_]shell|s
 // names, by file, each with enough of its text to show that it calls the
 // thing retired, records history or takes it out of a host.
 var retiredNameMentions = map[string][]string{
-	".docs/commercialization/claim-ledger.md": {
-		"`Remote Alpha`, `control-plane-normal-shell/v1`, `authority_handoff`,",
-	},
 	".docs/execution_lifecycle/contracts.md": {
 		"| any other non-empty value, the retired `control-plane-normal-shell/v1` included | `Rejected/unsupported` |",
 	},
