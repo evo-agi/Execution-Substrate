@@ -74,8 +74,8 @@ func TestWorkloadGrantsLoadFromJSONAndRefuseIdentityFieldsUntilIdentitiesLand(t 
     "rules": [{"id": "operator-default", "publisher_principal": "spiffe://execution.internal/operator/local",
       "caller_principal": "spiffe://execution.internal/operator/local", "signer_key_id": "test-key", "artifact_type": "static-script", "runtime_profile": "static-script/default",
       "egress_lane": "unrestricted"}]}},
-  "workload_vault_auth"`
-	raw := strings.Replace(validTestConfigJSON(), `"workload_vault_auth"`, grants, 1)
+  "verification"`
+	raw := strings.Replace(validTestConfigJSON(), `"verification"`, grants, 1)
 	cfg, err := Load(writeTempConfig(t, raw))
 	if err != nil {
 		t.Fatalf("load config with workload grants: %v", err)
@@ -285,9 +285,9 @@ func TestUnrestrictedLaneIsRefusedOnceAnotherLaneIsAccepted(t *testing.T) {
 			}
 			for _, extra := range []string{"", `, "allowed_hosts": ["api.openai.com"]`, `, "allowed_destinations": ["10.0.0.1/32"]`,
 				`, "proxy": "http://127.0.0.1:3128"`, `, "network": "codex"`} {
-				raw := strings.Replace(validTestConfigJSON(), `"workload_vault_auth"`, fmt.Sprintf(`"admission_policy": {"workload_grants": {
+				raw := strings.Replace(validTestConfigJSON(), `"verification"`, fmt.Sprintf(`"admission_policy": {"workload_grants": {
     "egress_lanes": [{"name": %q, "reaches_workload_vault": %t%s}], "rules": []}},
-  "workload_vault_auth"`, name, reaches, extra), 1)
+  "verification"`, name, reaches, extra), 1)
 				if _, err := Load(writeTempConfig(t, raw)); err == nil {
 					t.Errorf("ES loads the lane %q (reaches_workload_vault=%t%s) and still accepts %q: "+remove, name, reaches, extra, WorkloadEgressLaneUnrestricted, WorkloadEgressLaneUnrestricted)
 				}

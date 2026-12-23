@@ -767,8 +767,6 @@ export ES_RESOLVE="${ES_HOST}:${ES_PORT}:127.0.0.1"
 export CA_CERT="${PROOF_DIR}/tls/runtime-ca.pem"
 export CALLER_CERT="${PROOF_DIR}/tls/operator-client-cert.pem"
 export CALLER_KEY="${PROOF_DIR}/tls/operator-client-key.pem"
-export ARS_READ_CERT="${PROOF_DIR}/tls/execution-client-cert.pem"
-export ARS_READ_KEY="${PROOF_DIR}/tls/execution-client-key.pem"
 export WORKDIR_BASE="${PROOF_DIR}/workdirs"
 EOF
 }

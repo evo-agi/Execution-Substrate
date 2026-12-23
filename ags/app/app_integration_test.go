@@ -41,7 +41,6 @@ import (
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/contracts/evidence"
-	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 const (
@@ -528,10 +527,9 @@ type publishedStack struct {
 	publishResponse     publishResponse
 	publishResponseBody []byte
 
-	intentDigest            string
-	derivationSpecDigest    string
-	outputID                string
-	workloadZoneVaultDigest string
+	intentDigest         string
+	derivationSpecDigest string
+	outputID             string
 }
 
 type publishResponse struct {
@@ -593,25 +591,14 @@ func startDependencyStackWithTrust(t *testing.T, allowedPrefixes []string, names
 		t.Fatalf("write empty artifact index: %v", err)
 	}
 
-	workloadZoneVaultBytes := mustMarshalJSON(t, map[string]any{
-		"vault_config": map[string]any{
-			"address":      "https://vault.internal:8200",
-			"auth_mount":   "jwt",
-			"auth_role":    "service_execution",
-			"jwt_audience": "vault",
-		},
-	})
-	workloadZoneVaultDigest := writeBlobBytes(t, rootDir, workloadZoneVaultBytes)
-
 	stack := &publishedStack{
-		fixture:                 fixture,
-		rootDir:                 rootDir,
-		indexPath:               indexPath,
-		runtimeDir:              t.TempDir(),
-		intentDigest:            labeledDigest("aa"),
-		derivationSpecDigest:    labeledDigest("bb"),
-		outputID:                "runtime",
-		workloadZoneVaultDigest: workloadZoneVaultDigest,
+		fixture:              fixture,
+		rootDir:              rootDir,
+		indexPath:            indexPath,
+		runtimeDir:           t.TempDir(),
+		intentDigest:         labeledDigest("aa"),
+		derivationSpecDigest: labeledDigest("bb"),
+		outputID:             "runtime",
 	}
 
 	arsService, err := arsapp.New(buildARSConfig(stack))
@@ -757,11 +744,6 @@ func startES(t *testing.T, stack *publishedStack) {
 				TimeoutSeconds: 5,
 			},
 		},
-		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
-				Digest: stack.workloadZoneVaultDigest,
-			},
-		},
 		Verification: esconfig.VerificationConfig{
 			TrustModel: esconfig.SignerVerifierConfig{
 				Algorithm:    "ed25519",
@@ -783,9 +765,6 @@ func startES(t *testing.T, stack *publishedStack) {
 				KeyID:        stack.fixture.agsKeyID,
 				PublicKeyHex: stack.fixture.agsPublicKeyHex,
 			},
-		},
-		WorkloadVaultAuth: esconfig.WorkloadVaultAuthConfig{
-			DefaultMode: esconfig.WorkloadVaultAuthModeVaultIdentityJWT,
 		},
 	}
 

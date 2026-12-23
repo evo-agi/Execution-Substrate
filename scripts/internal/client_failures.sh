@@ -12,10 +12,6 @@ client_category_trust() {
   printf '%s\n' "trust / evidence / admission failure"
 }
 
-client_category_runtime_config() {
-  printf '%s\n' "runtime-config reference or blob failure"
-}
-
 client_category_readiness() {
   printf '%s\n' "service health / readiness failure"
 }
@@ -49,9 +45,6 @@ client_normalize_category() {
     trust|evidence|admission|"trust / evidence / admission failure")
       client_category_trust
       ;;
-    runtime-config|runtime_config|config|runtime|"runtime-config reference or blob failure")
-      client_category_runtime_config
-      ;;
     readiness|health|"service health / readiness failure")
       client_category_readiness
       ;;
@@ -84,9 +77,6 @@ client_category_key() {
       ;;
     "$(client_category_trust)")
       printf '%s\n' "trust"
-      ;;
-    "$(client_category_runtime_config)")
-      printf '%s\n' "runtime-config"
       ;;
     "$(client_category_readiness)")
       printf '%s\n' "readiness"
@@ -152,9 +142,6 @@ client_next_step_for_category() {
       ;;
     "$(client_category_trust)")
       printf '%s\n' "Check the published artifact, aggregate evidence, and EGS trust inputs before retrying ${phase}. ${diagnostics} ${reference}"
-      ;;
-    "$(client_category_runtime_config)")
-      printf '%s\n' "Re-run scripts/01_bringup.sh check, then confirm ES_CONFIG.runtime_config.workload_zone_vault_config_ref.digest points at a readable ARS JSON blob. ${diagnostics} ${reference}"
       ;;
     "$(client_category_readiness)")
       if [[ "${cause}" == "logs_unavailable" ]]; then
@@ -422,9 +409,6 @@ client_category_for_http_failure() {
       ;;
     network_access_not_granted|workload_identity_not_granted|destructive_shell_command_denied|configured_static_script_content_denied)
       client_category_policy
-      ;;
-    workload_zone_vault_unavailable)
-      client_category_runtime_config
       ;;
     execution_runtime_unavailable|submission_failed)
       client_category_substrate

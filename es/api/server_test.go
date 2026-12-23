@@ -327,40 +327,23 @@ func TestRetainedResultRouteRejectsPathLikeReferencesBeforeService(t *testing.T)
 	}
 }
 
-func TestPublicRuntimeIdentityVaultResponsesExcludeCredentialLeaseAndRawSPIREMaterial(t *testing.T) {
-	handoff := &admission.ExecutionAuthorityHandoff{
-		AuthorityPath: "workload_identity_endpoint/workload_vault",
-		RuntimeProfile: admission.ExecutionAuthorityRuntimeProfile{
-			Name: "static-script/default",
-		},
-		IdentityHandoff: admission.ExecutionAuthorityIdentityHandoff{
-			Mode:          "workload_identity_endpoint",
-			EndpointEnv:   "EXEC_WORKLOAD_IDENTITY_ENDPOINT",
-			EndpointURI:   "unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint",
-			JWTSVIDTarget: "workload_vault",
-		},
-		WorkloadVault: admission.ExecutionAuthorityWorkloadVault{
-			AuthMode:    "vault_identity_jwt",
-			Address:     "https://vault.internal:8200",
-			AuthMount:   "jwt",
-			AuthRole:    "service_execution",
-			JWTAudience: "vault",
-			CACertEnv:   "VAULT_CACERT",
-			CACertPath:  "/execution/run/platform/workload-vault-ca.pem",
-		},
-		RuntimeConfigRefs: admission.ExecutionAuthorityRuntimeConfigRefs{
-			WorkloadZoneVaultConfig: admission.ExecutionAuthorityRuntimeConfigRef{
-				Digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			},
-		},
+// runWithoutIdentityHandoff is the authority handoff of every run: no run has a
+// workload identity.
+func runWithoutIdentityHandoff() *admission.ExecutionAuthorityHandoff {
+	return &admission.ExecutionAuthorityHandoff{
+		AuthorityPath:   "none",
+		RuntimeProfile:  admission.ExecutionAuthorityRuntimeProfile{Name: "static-script/default"},
+		IdentityHandoff: admission.ExecutionAuthorityIdentityHandoff{Mode: "none"},
 		Evidence: admission.ExecutionAuthorityEvidence{
-			Source:            "submitted_runtime_spec",
-			RuntimeProfile:    "es_selected_runtime_profile",
-			IdentityHandoff:   "submitted_runtime_environment",
-			WorkloadVault:     "submitted_runtime_environment",
-			RuntimeConfigRefs: "submitted_runtime_metadata",
+			Source:          "submitted_runtime_spec",
+			RuntimeProfile:  "es_selected_runtime_profile",
+			IdentityHandoff: "submitted_runtime_environment",
 		},
 	}
+}
+
+func TestSubmitAndStatusAnswersSayNoIdentityAndCarryNoCredentialLeaseOrRawSPIREMaterial(t *testing.T) {
+	handoff := runWithoutIdentityHandoff()
 	service := fakeLifecycleService{
 		submitResult: admission.SubmitResult{
 			Success:          true,
@@ -399,6 +382,7 @@ func TestPublicRuntimeIdentityVaultResponsesExcludeCredentialLeaseAndRawSPIREMat
 		t.Fatalf("expected submit 202, got %d body=%s", submitRecorder.Code, submitRecorder.Body.String())
 	}
 	assertPublicResponseOmitsCredentialLeaseAndRawSPIRE(t, submitRecorder.Body.String())
+	assertAnswerSaysTheRunHasNoIdentity(t, submitRecorder.Body.Bytes())
 
 	statusRecorder := httptest.NewRecorder()
 	server.Handler().ServeHTTP(statusRecorder, authorizedLifecycleRequest(http.MethodGet, "/v1/executions/run-0123456789abcdef/status"))
@@ -406,40 +390,28 @@ func TestPublicRuntimeIdentityVaultResponsesExcludeCredentialLeaseAndRawSPIREMat
 		t.Fatalf("expected status 200, got %d body=%s", statusRecorder.Code, statusRecorder.Body.String())
 	}
 	assertPublicResponseOmitsCredentialLeaseAndRawSPIRE(t, statusRecorder.Body.String())
+	assertAnswerSaysTheRunHasNoIdentity(t, statusRecorder.Body.Bytes())
+}
+
+// assertAnswerSaysTheRunHasNoIdentity pins authority_handoff on the wire, byte
+// for byte (contracts.md section 7).
+func assertAnswerSaysTheRunHasNoIdentity(t *testing.T, body []byte) {
+	t.Helper()
+	var answer struct {
+		AuthorityHandoff json.RawMessage `json:"authority_handoff"`
+	}
+	if err := json.Unmarshal(body, &answer); err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"authority_path":"none","runtime_profile":{"name":"static-script/default"},"identity_handoff":{"mode":"none"},` +
+		`"evidence":{"source":"submitted_runtime_spec","runtime_profile":"es_selected_runtime_profile","identity_handoff":"submitted_runtime_environment"}}`
+	if string(answer.AuthorityHandoff) != want {
+		t.Fatalf("authority_handoff = %s, want %s", answer.AuthorityHandoff, want)
+	}
 }
 
 func TestLifecycleEnvelopesAndHeadersExcludeRunControlAndCredentialFields(t *testing.T) {
-	handoff := &admission.ExecutionAuthorityHandoff{
-		AuthorityPath: "workload_identity_endpoint/workload_vault",
-		RuntimeProfile: admission.ExecutionAuthorityRuntimeProfile{
-			Name: "static-script/default",
-		},
-		IdentityHandoff: admission.ExecutionAuthorityIdentityHandoff{
-			Mode:          "workload_identity_endpoint",
-			EndpointEnv:   "EXEC_WORKLOAD_IDENTITY_ENDPOINT",
-			EndpointURI:   "unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint",
-			JWTSVIDTarget: "workload_vault",
-		},
-		WorkloadVault: admission.ExecutionAuthorityWorkloadVault{
-			AuthMode:    "vault_identity_jwt",
-			Address:     "https://vault.internal:8200",
-			AuthMount:   "jwt",
-			AuthRole:    "service_execution",
-			JWTAudience: "vault",
-		},
-		RuntimeConfigRefs: admission.ExecutionAuthorityRuntimeConfigRefs{
-			WorkloadZoneVaultConfig: admission.ExecutionAuthorityRuntimeConfigRef{
-				Digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			},
-		},
-		Evidence: admission.ExecutionAuthorityEvidence{
-			Source:            "submitted_runtime_spec",
-			RuntimeProfile:    "es_selected_runtime_profile",
-			IdentityHandoff:   "submitted_runtime_environment",
-			WorkloadVault:     "submitted_runtime_environment",
-			RuntimeConfigRefs: "submitted_runtime_metadata",
-		},
-	}
+	handoff := runWithoutIdentityHandoff()
 	logPayload := "raw log payload keeps review/checkpoint/vault_token words as content only\n"
 	resultPayload := []byte("raw result bundle bytes keep finalization/private_key words as content only\n")
 	service := fakeLifecycleService{

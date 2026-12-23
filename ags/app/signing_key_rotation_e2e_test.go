@@ -37,7 +37,6 @@ import (
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/contracts/evidence"
-	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/testports"
 	"execution-substrate/internal/testutil"
 )
@@ -234,11 +233,8 @@ func newRotationE2EHost(t *testing.T) *rotationE2EHost {
 	if err := os.WriteFile(h.path(rotationE2EIndex), []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	vaultDigest := writeBlobBytes(t, rootDir, mustMarshalJSON(t, map[string]any{
-		"vault_config": map[string]any{"address": "https://vault.internal:8200", "auth_mount": "jwt", "auth_role": "service_execution", "jwt_audience": "vault"},
-	}))
 	h.stack = &publishedStack{fixture: fixture, rootDir: rootDir, indexPath: h.path(rotationE2EIndex), runtimeDir: t.TempDir(), intentDigest: labeledDigest("aa"),
-		derivationSpecDigest: labeledDigest("bb"), outputID: "runtime", workloadZoneVaultDigest: vaultDigest}
+		derivationSpecDigest: labeledDigest("bb"), outputID: "runtime"}
 
 	httpConfig := func(name string) map[string]any {
 		return map[string]any{"bind_address": "127.0.0.1", "port": h.ports[name], "read_timeout_seconds": 5,
@@ -289,14 +285,12 @@ func newRotationE2EHost(t *testing.T) *rotationE2EHost {
 			ArtifactRegistry:    dependency(arsURL, fixture.arsServerName),
 			ExecutionGovernance: dependency(fmt.Sprintf("https://127.0.0.1:%d", h.ports["egs"]), fixture.egsServerName),
 		},
-		RuntimeConfig: esconfig.RuntimeConfigConfig{WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{Digest: vaultDigest}},
 		Verification: esconfig.VerificationConfig{
 			TrustModel:              esconfig.SignerVerifierConfig{Algorithm: "ed25519", KeyID: fixture.egsKeyID, PublicKeyHex: fixture.egsPublicKeyHex},
 			Provenance:              agsVerifier,
 			DerivationAttestation:   agsVerifier,
 			WorkloadIdentityBinding: agsVerifier,
 		},
-		WorkloadVaultAuth: esconfig.WorkloadVaultAuthConfig{DefaultMode: esconfig.WorkloadVaultAuthModeVaultIdentityJWT},
 	}), &esDoc); err != nil {
 		t.Fatal(err)
 	}

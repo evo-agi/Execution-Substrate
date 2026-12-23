@@ -21,13 +21,12 @@ func validAgentRuntimeProfileConfig() AgentRuntimeProfileConfig {
 
 func executionConfigWithAgentProfile(profile AgentRuntimeProfileConfig) ExecutionConfig {
 	return ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage",
-		ResultsRootDir:             "/tmp/es-results",
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
-		RuntimeProfiles:            RuntimeProfilesConfig{Agent: profile},
-		RetainedResultAuth:         RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/tmp/es-auth/key"},
+		StagingRootDir:       "/tmp/es-stage",
+		ResultsRootDir:       "/tmp/es-results",
+		BaseImage:            "alpine:3.20",
+		RuntimeSupportBinary: "/usr/local/bin/es-runtime-support",
+		RuntimeProfiles:      RuntimeProfilesConfig{Agent: profile},
+		RetainedResultAuth:   RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/tmp/es-auth/key"},
 	}
 }
 
@@ -146,17 +145,17 @@ func TestStartupRefusesAnAgentProfileGrantOfALaneThatReachesVault(t *testing.T) 
     "rules": [{"id": "agent", "publisher_principal": "spiffe://execution.internal/operator/local",
       "caller_principal": "spiffe://execution.internal/operator/local", "signer_key_id": "test-key", "artifact_type": "static-script", "runtime_profile": "agent/v1",
       "egress_lane": "unrestricted"}]}},
-  "workload_vault_auth"`)
-			raw := strings.Replace(validTestConfigJSON(), `"workload_vault_auth"`, grants, 1)
+  "verification"`)
+			raw := strings.Replace(validTestConfigJSON(), `"verification"`, grants, 1)
 			if enabled {
-				raw = strings.Replace(raw, `"workload_vault_auth"`, fmt.Sprintf(`"execution": {
+				raw = strings.Replace(raw, `"verification"`, fmt.Sprintf(`"execution": {
     "staging_root_dir": "/srv/es-stage", "results_root_dir": "/srv/es-results", "base_image": "alpine:3.20",
-    "runtime_support_binary": "/usr/local/bin/es-runtime-support", "spire_workload_api_socket_path": "/run/spire/sockets/agent.sock",
+    "runtime_support_binary": "/usr/local/bin/es-runtime-support",
     "retained_result_auth": {"store_id": "test_store", "key_id": "test_key", "key_file": "/srv/es-auth/key"},
     "runtime_profiles": {"agent": {"enabled": true, "image": "agent@sha256:%s", "max_timeout_seconds": 60, "max_cpu": 500, "max_memory_mb": 256, "max_processes": 64}}},
   "nomad": {"base_url": "https://127.0.0.1:4646", "server_name": "server.global.nomad", "root_ca_file": "/srv/nomad/ca.pem",
     "server_spki_sha256": "%s", "datacenter": "dc1", "timeout_seconds": 5, "token_file": "/srv/nomad/token"},
-  "workload_vault_auth"`, testAgentImageDigest, testAgentImageDigest), 1)
+  "verification"`, testAgentImageDigest, testAgentImageDigest), 1)
 			}
 			if _, err := Load(writeTempConfig(t, raw)); err == nil || err.Error() != refusal && !strings.HasSuffix(err.Error(), refusal) {
 				t.Fatalf("Load() = %v, want the refusal %q", err, refusal)
