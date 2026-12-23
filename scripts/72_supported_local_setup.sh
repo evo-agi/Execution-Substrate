@@ -1619,7 +1619,6 @@ create_supported_local_es_state() {
   local proof_dir=$1
   local state_dir=$2
   local tool="${proof_dir}/bin/es"
-  local -a as_root=()
   local state_ok=false
 
   case "${state_dir}" in
@@ -1640,17 +1639,106 @@ create_supported_local_es_state() {
     cd "${REPO_ROOT}"
     env GOTOOLCHAIN=local go build -o "${tool}" ./cmd/es
   )
-  if (( EUID != 0 )); then
-    require_command sudo
-    as_root=(sudo -n)
-  fi
-  if ! ${as_root[@]+"${as_root[@]}"} sh -c 'umask 022 && mkdir -p -- "$1"' sh "$(dirname "${state_dir}")" ||
-     ! ${as_root[@]+"${as_root[@]}"} mkdir -m 0700 -- "${state_dir}" ||
-     ! ${as_root[@]+"${as_root[@]}"} "${tool}" state init -config "${proof_dir}/es.json" -trust-floor 0; then
+  if ! run_as_root sh -c 'umask 022 && mkdir -p -- "$1"' sh "$(dirname "${state_dir}")" ||
+     ! run_as_root mkdir -m 0700 -- "${state_dir}" ||
+     ! run_as_root "${tool}" state init -config "${proof_dir}/es.json" -trust-floor 0; then
     echo "supported-local ES installation database could not be created" >&2
     return 1
   fi
 }
+
+run_as_root() {
+  if (( EUID != 0 )); then
+    require_command sudo || return 1
+    sudo -n "$@"
+  else
+    "$@"
+  fi
+}
+
+# ES runs only what its owner's signed rules permit and does not start without
+# them (.docs/system_overview/configuration.md, "The owner policy"). A new
+# proof is a new installation, so setup makes its owner's keys and signs
+# revision 1 with them: each caller in ES's allowlist may run, connect and
+# mount what it published itself, which is what the workload grants in es.json
+# say of the network. Nobody signs a second revision for a proof, so the
+# private keys are removed as soon as they have signed, also when a step fails.
+# The policy, its signatures and the public keys stay in
+# <proof-dir>/owner-policy.
+install_supported_local_owner_policy() (
+  proof_dir=$1
+  tool="${proof_dir}/bin/es"
+  policy_dir="${proof_dir}/owner-policy"
+  keys_dir=""
+  installation=""
+  key=""
+  roles=(everyday everyday spare)
+  names=(first second third)
+  owner_keys=()
+  signatures=()
+  trusted=()
+  index=0
+
+  set -euo pipefail
+  trap 'exit_code=$?
+    if [[ -n "${keys_dir}" ]]; then rm -rf -- "${keys_dir}"; fi
+    if (( exit_code != 0 )); then echo "supported-local owner policy could not be installed" >&2; fi' EXIT
+  require_command openssl
+  installation="$(run_as_root "${tool}" policy show -config "${proof_dir}/es.json" 2>&1 | sed -n 's/^es policy show: no owner policy is installed: .* -installation \([0-9a-f]\{64\}\)$/\1/p' || true)"
+  if [[ -z "${installation}" ]]; then
+    echo "supported-local ES installation database names no installation without an owner policy" >&2
+    exit 1
+  fi
+  mkdir -m 0700 -- "${policy_dir}"
+  keys_dir="$(mktemp -d "${proof_dir}/owner-keys.XXXXXX")"
+  python3 -I - "${proof_dir}/es.json" > "${policy_dir}/rules.cedar" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    prefixes = json.load(handle)["authorization"]["allowed_spiffe_path_prefixes"]
+for prefix in prefixes:
+    name = prefix.replace("/", "-")
+    caller = f"spiffe://execution.internal/{prefix}"
+    print(f"""@id("{name}-runs-own-packages")
+permit (
+  principal == ES::Caller::"{caller}",
+  action in [ES::Action::"run", ES::Action::"use_network"],
+  resource
+) when {{
+  resource.publisher == "{caller}"
+}};
+
+@id("{name}-mounts-own-packages")
+permit (
+  principal == ES::Caller::"{caller}",
+  action == ES::Action::"mount",
+  resource
+) when {{
+  resource.publisher == "{caller}" &&
+  context.package.publisher == "{caller}"
+}};
+""")
+PY
+  for index in 0 1 2; do
+    key="${names[index]}"
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "${keys_dir}/${key}.key.pem"
+    openssl pkey -in "${keys_dir}/${key}.key.pem" -pubout -out "${policy_dir}/${key}.pub.pem"
+    owner_keys+=(-owner-key "${roles[index]}:${key}:${policy_dir}/${key}.pub.pem")
+    signatures+=(-signature "new:${policy_dir}/policy-1.${key}.sig")
+    # A key's fingerprint is the SHA-256 of its uncompressed point, the last
+    # 65 bytes of the public key's DER form.
+    trusted+=(-trust-owner-key "sha256:$(openssl pkey -pubin -in "${policy_dir}/${key}.pub.pem" -outform DER | tail -c 65 | openssl dgst -sha256 -r | cut -d ' ' -f 1)")
+  done
+  "${tool}" policy draft -installation "${installation}" -rules "${policy_dir}/rules.cedar" "${owner_keys[@]}" > "${policy_dir}/policy-1.json"
+  "${tool}" policy statement -policy "${policy_dir}/policy-1.json" -role new > "${policy_dir}/policy-1.new"
+  for key in "${names[@]}"; do
+    openssl dgst -sha256 -sign "${keys_dir}/${key}.key.pem" -out "${policy_dir}/policy-1.${key}.sig" "${policy_dir}/policy-1.new"
+  done
+  rm -rf -- "${keys_dir}"
+  keys_dir=""
+  run_as_root "${tool}" policy install -config "${proof_dir}/es.json" -policy "${policy_dir}/policy-1.json" "${signatures[@]}" "${trusted[@]}"
+)
 
 write_env_file() {
   local env_path=$1
@@ -1846,6 +1934,8 @@ setup() {
   write_supported_local_execution_root_evidence "${PROOF_DIR}"
   echo "==> creating ES's installation database"
   create_supported_local_es_state "${PROOF_DIR}" "${ES_STATE_PARENT}/${PROOF_ID}/es-state"
+  echo "==> signing and installing ES's owner policy"
+  install_supported_local_owner_policy "${PROOF_DIR}"
   write_env_file "${PROOF_DIR}/env.sh"
 
   cat <<EOF
