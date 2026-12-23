@@ -627,6 +627,6 @@ open.
 | WI-4a | The contract for lanes and MAGS. No behavior change. | Audit and the merge gate |
 | WI-4b | MAGS, with the `anthropic-messages` model API | Audit, a red-team of its own and the merge gate |
 | WI-4c | One Docker `internal` network for each lane, or for each run on it, whose only exit is MAGS, and the host firewall rules for both | Audit, red-team and the merge gate |
-| WI-4d | ES puts a granted run on its lane (`network_mode` chosen by lane), checks that the lane is in place, and refuses `unrestricted` | Audit, red-team and the merge gate |
-| WI-4e | Lanes on the Remote Supported Host Alpha box, with tests that try to get around them | An architecture review of WI-4b to WI-4d, then a box run with scripted rollback |
+| WI-4d | ES puts a granted run on its lane (`network_mode` chosen by lane), checks that the lane is in place, and refuses `unrestricted`. It waits until a documented plan has retired `control-plane-normal-shell/v1`, or until a lane has a door to the workload-zone Vault, because that profile needs a credential | Audit, red-team and the merge gate |
+| WI-4e | Lanes on the Remote Supported Host Alpha box, with tests that try to get around them | An architecture review of WI-4b to WI-4d, then audit, a box run with scripted rollback, and the merge gate |
 | WI-5 | Durable replay and operational formats carry the identity name, the realized SPIFFE ID string and the lane name, with the runtime catalogue's vendor-neutral credential slot | Audit, red-team and the merge gate, before D3 makes those formats live state |

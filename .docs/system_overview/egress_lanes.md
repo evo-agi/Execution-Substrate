@@ -56,8 +56,9 @@ A runtime may put a run on a lane only when all of the following hold on that
 host. Each has a test that tries to break it from inside a run.
 
 1. **Only the doors.** Every other connection fails. The test tries at least a
-   public address, a public name, each address of the host, other ports at the
-   door's own address, the local network, the metadata address that cloud
+   public address, a public name, each address of the host on every port where
+   the host serves something, the workload-zone Vault included, other ports at
+   the door's own address, the local network, the metadata address that cloud
    hosts offer, the door of another lane, IPv6, and a protocol other than TCP.
 2. **No change from inside.** Nothing a run does, as any user it can become,
    changes what it can reach. The test tries item 1 again with sockets bound
@@ -167,11 +168,12 @@ order, and stops at the first that fails:
 2. It accepts only the methods, paths and query strings on the closed list of
    the model API.
 3. It reads the whole body, which must be a single JSON object in valid UTF-8
-   with nothing after it. It refuses a repeated key at any depth, and a key
-   that differs from a known one only in letter case, so that the vendor
-   cannot read the request differently from the way MAGS did.
+   with nothing after it. It refuses a repeated key at any depth, so that the
+   vendor cannot read the request differently from the way MAGS did.
 4. It accepts only headers, fields, field values and content types on the
-   closed list of the model API. Anything new is refused until the list gains
+   closed list of the model API. The list is closed at every depth: only the
+   parts that it calls free may hold anything. Names are compared exactly,
+   upper and lower case included. Anything new is refused until the list gains
    it.
 5. It checks that the allowance lists the model.
 6. It reserves the most the request can cost (section 9).
@@ -199,10 +201,16 @@ measurement:
 | --- | --- |
 | Request | `POST /v1/messages`, with the query `beta=true` |
 | Headers | `accept`, `content-type`, `user-agent`, `anthropic-version`, `anthropic-beta`, `anthropic-dangerous-direct-browser-access`, `x-app`, `x-claude-code-session-id`, and eight that start with `x-stainless-`: `arch`, `lang`, `os`, `package-version`, `retry-count`, `runtime`, `runtime-version` and `timeout` |
-| Fields | `model`, `messages`, `system`, `tools`, `metadata`, `max_tokens`, `thinking`, `context_management`, `output_config` and `stream` |
-| Content types | `text`, `thinking`, `tool_use` and `tool_result` |
-| Tools | Only tools that the agent runs itself, which have no `type` |
-| Context edits | Only `clear_thinking_20251015` |
+| Body | `model`, `messages`, `system`, `tools`, `metadata`, `max_tokens`, `thinking`, `context_management`, `output_config`, and `stream` with the value `true` |
+| `messages`, each | `role` with `user`, `assistant` or `system`; `content`, a string or a list of blocks; `output_config` |
+| Block of `content` | `type`, `cache_control`, and the fields of its type. `text`: `text`. `thinking`: `thinking` and `signature`. `tool_use`: `id`, `name` and `input`, which is free. `tool_result`: `tool_use_id`, `is_error` and `content`, a string |
+| Block of `system` | `type` with `text`; `text`; `cache_control` |
+| `cache_control` | `type` with `ephemeral` |
+| `tools`, each | `name`, `description`, and `input_schema`, which is free. A tool with a `type` is not on the list, because the vendor defines it |
+| `metadata` | `user_id` |
+| `thinking` | `type` with `adaptive`; `display` with `updates` |
+| `output_config` | `effort` with `medium` |
+| `context_management` | `edits`, each with `type` as `clear_thinking_20251015` and `keep` as `all` |
 
 - The measurement used a stand-in for the vendor, which never sent `thinking`.
   It is on the list because a real answer can hold it, and the agent then
@@ -211,8 +219,10 @@ measurement:
   compression, are accepted but not passed on. MAGS sets its own.
 - A value of `anthropic-beta` can turn on a feature that this section forbids.
   So each value goes on the list by itself, after a check of what it turns on.
-- The agent's program can also ask for a token count and, with other settings,
-  probe the base address. Neither is on the list.
+- Left out on purpose: `defer_loading` on a tool and a probe of the base
+  address, which the agent sends only with settings that its runtime profile
+  has to turn off, and a token count, which its program can ask for but did
+  not.
 
 ### Limits
 
@@ -233,6 +243,9 @@ built:
 | Requests at the same time for one run | 8 |
 | Connections at the same time for one lane | 64 |
 | Requests of one run in total, refused ones included | 10,000, then its allowance ends |
+| One line of a ledger | 2 KiB |
+
+MAGS checks the numbers of connections and requests before it reads a body.
 
 ### The connection to the vendor
 
@@ -257,8 +270,8 @@ built:
   For the input it takes one token for each byte of the body, plus the tokens
   the vendor adds on its own, but no more than the model's context limit, at
   the highest input price this request can trigger. For the output it takes
-  the request's own output limit at the output price. When the request has
-  none, it takes the most the model can write.
+  the request's own output limit, or the most the model can write when the
+  request has none, at the highest output price this request can trigger.
 - **Compare.** What the run has spent, what is reserved, and the new
   reservation together must not exceed the cap. Otherwise the request is
   refused and nothing is sent. Comparing and reserving are one step, so two
@@ -281,10 +294,11 @@ built:
   counts as spent. A ledger that is damaged in any other way refuses its run's
   requests.
 
-One price table serves ES and MAGS. It holds each model's prices for each kind
-of token, its context limit, the most it can write in one answer, the tokens
-the vendor adds for each tool type, and the date until which the row is valid.
-A model without a valid row is refused.
+One price table serves ES and MAGS. For each model it holds the price of each
+kind of token, every prompt size from which a higher price applies and the
+prices from there, the context limit, the most the model can write in one
+answer, the tokens the vendor adds for each tool type, and the date until
+which the row is valid. A model without a valid row is refused.
 
 The reservation is much higher than the usual cost, because most tokens are
 longer than one byte. So a run can be refused although some money is left. An
@@ -301,8 +315,15 @@ reserved and one when it ends. Together they hold the run, the lane, the start
 time and duration, the model API and path, the model asked for and the model
 the vendor reports, the status, the refusal code, the bytes in each direction,
 the reservation, the token counts, the charge, and the vendor's request ID.
-They never hold a body, a header, a run token or a key. A refused request
-leaves one line. When its run is not known, MAGS only counts it for the lane.
+They never hold a body, a header, a run token or a key.
+
+- A refused request leaves one line. When its run token is what MAGS refuses,
+  it leaves none, and MAGS only counts it for the lane.
+- A run must not choose what fills the disk. So the path and the model asked
+  for are recorded only when the closed list and the allowance hold them, and
+  a value from the vendor that would make a line too long is left out.
+- With two lines at most for each request, the ledger of one run stays under
+  40 MiB.
 
 Every stored allowance and ledger names its format in a `schema` object
 (`.docs/system_overview/naming.md`, section 5). MAGS refuses the requests of a
@@ -320,13 +341,13 @@ what to do next.
 | Code | Status | When |
 | --- | --- | --- |
 | `run_token_refused` | `403` | The token is missing, unknown, sent twice, from another lane, or past its end |
-| `model_not_allowed` | `403` | The allowance does not list the model |
+| `model_not_allowed` | `403` | The allowance does not list the model, or the model has no current price |
 | `spend_limit_reached` | `403` | The reservation does not fit under the cap |
 | `request_not_supported` | `400` | The request is not on the closed list, or is not one clean JSON object |
 | `request_too_large` | `413` | The body is over its limit |
 | `too_many_requests` | `429` | Too many requests at the same time |
 | `vendor_unreachable` | `502` | No verified connection to the vendor, or no answer in time |
-| `spend_record_unavailable` | `503` | The allowance or the ledger cannot be read, or the reservation cannot be written |
+| `spend_record_unavailable` | `503`, or `403` when it will not change | The allowance or the ledger cannot be read, or the reservation cannot be written. It will not change when a record is damaged or in a format that MAGS does not know |
 
 A request that is not valid HTTP, whose headers are over their limit, or that
 is sent too slowly gets a plain HTTP error or a closed connection, without a
@@ -346,7 +367,10 @@ of the doors back to the owner:
 - the red-team of MAGS asks for one.
 
 A door to the workload-zone Vault is such a change too. Until it exists, no
-run on a lane can use a runtime profile that needs a credential.
+run on these lanes gets a workload identity, and no runtime profile that needs
+a credential can run on them. `control-plane-normal-shell/v1` is such a
+profile. So the lane `unrestricted` stays until a documented plan has retired
+that profile, or until this door exists.
 
 ## 12. What a lane does not stop
 
@@ -355,6 +379,8 @@ run on a lane can use a runtime profile that needs a credential.
 - A run can spend its whole cap, and many runs can each spend theirs.
 - A runtime may answer the names of the runs on a lane. A run can then learn
   which other runs share its lane, but still cannot connect to them.
+- A run token works until its allowance ends, even when its run has ended
+  sooner, but only from the same lane.
 - Runs that share a vendor key share its limits at the vendor, so a busy run
   can slow another.
 - A lane does not protect against someone who controls the host.
@@ -371,5 +397,6 @@ These are settled by the change that needs them:
   has none;
 - how a repeated delivery of a reliable submit finds the token of its run;
 - whether the run token may appear in the scheduler's own record of the run;
-- how long ledgers are kept, and whether ES copies a summary into its evidence
-  of the run.
+- which headers of the vendor's answer go back to the run (section 8, step 8);
+- how long ledgers are kept, what keeps all of them together from filling the
+  disk, and whether ES copies a summary into its evidence of the run.

@@ -305,7 +305,7 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 
 // The parts of F1 land in separate pull requests. While a part has not
 // landed, PLANS.md and .docs/ say so in status sentences; the pull request
-// that lands a part puts one of its markers into ES Go code and moves its
+// that lands a part puts one of its markers into the Go code and moves its
 // status sentences to the current rule in the same change. Every status
 // sentence about F1 that scanF1StatusSentences finds must be listed,
 // exactly as it reads, in f1StatusSentences with the parts it speaks for, so
@@ -480,31 +480,36 @@ func TestF1StatusSentencesAreAllClassified(t *testing.T) {
 
 // TestF1StatusSentencesSayNotYetLandedOnlyWhileTrue fails while a status
 // sentence is still in its document and a marker of a part it speaks for is
-// already in ES Go code: the pull request that lands a part moves that
+// already in the repository's Go code: the pull request that lands a part moves that
 // part's status sentences to the current rule in the same change.
 func TestF1StatusSentencesSayNotYetLandedOnlyWhileTrue(t *testing.T) {
 	landed := map[string]string{}
-	for _, root := range []string{"es", "internal", "cmd"} {
-		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-				return nil
-			}
-			data := mustRead(t, path)
-			for part, markers := range f1PartMarkers {
-				for _, marker := range markers {
-					if _, seen := landed[part]; !seen && strings.Contains(data, marker) {
-						landed[part] = fmt.Sprintf("%s names %q", path, marker)
-					}
-				}
+	// Every folder of the repository, so that a new service counts too.
+	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if path != "." && (strings.HasPrefix(entry.Name(), ".") || entry.Name() == "testdata") {
+				return filepath.SkipDir
 			}
 			return nil
-		})
-		if err != nil {
-			t.Fatalf("walk %s: %v", root, err)
 		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		data := mustRead(t, path)
+		for part, markers := range f1PartMarkers {
+			for _, marker := range markers {
+				if _, seen := landed[part]; !seen && strings.Contains(data, marker) {
+					landed[part] = fmt.Sprintf("%s names %q", path, marker)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk the repository: %v", err)
 	}
 	for _, known := range f1StatusSentences {
 		if !strings.Contains(compactText(mustRead(t, known.file)), known.sentence) {
