@@ -192,9 +192,10 @@ func (d *decision) askOwner(policy *ownerpolicy.Policy) {
 }
 
 // permitted names the rules that permitted effect, and for a mount the digest
-// of the mounted artifact.
+// of the mounted artifact. askOwner has named the policy before: without one
+// nothing is permitted.
 func (d *decision) permitted(effect, mount string, rules []string) {
-	if d == nil || d.known.Policy == nil {
+	if d == nil {
 		return
 	}
 	permit := controlstate.DecisionPermit{Effect: effect, Mount: mount, Rules: rules}
