@@ -5808,6 +5808,10 @@ func TestProducerContractPrepareBoundaryTestsAreDocumented(t *testing.T) {
 		"Consumers must still use `/health`, submit-readiness checks, and `:prepare` for service health, environment readiness, and artifact-specific admission proof.",
 	)
 
+	assertContainsAll(t, "README on what /health proves", compactText(mustRead(t, "README.md")),
+		"In the current slice, ES `/health` proves only admission-oriented service health; the operator path now layers workload-zone Vault runtime-config validation plus Nomad/Docker checks on top before claiming submit readiness.",
+	)
+
 	assertContainsAll(t, "prepare boundary contract", prepareSection,
 		"`POST /v1/executions:prepare` returns bounded preflight success for a requested artifact execution without creating execution state.",
 		"Unsupported or disabled profile selections fail during `:prepare` before any run ID exists.",
