@@ -415,7 +415,7 @@ func TestUserIdentityRefusesUnsafeStates(t *testing.T) {
 		}, 1, lockModeRefusal(0o640)},
 		{"lock file others can read, held by another process", func(t *testing.T, b *userIdentityBox) []string {
 			minted(t, b)
-			fd, err := syscall.Open(b.lock, syscall.O_RDWR|syscall.O_CREAT, 0o600)
+			fd, err := syscall.Open(b.lock, syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC, 0o600)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2217,7 +2217,7 @@ func TestUserIdentityESUpgradeRestoreKeepsTheBinding(t *testing.T) {
 		dir := backup(t, b)
 		b.mustOK(b.box("allow", "--name", "claude", "--apply"), "allow")
 		b.mustOK(b.box("revoke", "--name", "claude", "--remove-ca", "--apply"), "revoke --remove-ca")
-		fd, err := syscall.Open(b.lock, syscall.O_RDWR|syscall.O_CREAT, 0o600)
+		fd, err := syscall.Open(b.lock, syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC, 0o600)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2230,6 +2230,9 @@ func TestUserIdentityESUpgradeRestoreKeepsTheBinding(t *testing.T) {
 			t.Fatalf("restore with the lock held exited %d: %s", code, out)
 		}
 		requireSameUserIdentitySnapshot(t, before, b.snapshot(), "a restore refused for the lock")
+		if err := syscall.Flock(fd, syscall.LOCK_UN); err != nil {
+			t.Fatal(err)
+		}
 		_ = syscall.Close(fd)
 		if out, code := upgrade(t, b, "restore", "--backup-dir", dir); code != 0 {
 			t.Fatalf("restore once the lock is free exited %d: %s", code, out)
