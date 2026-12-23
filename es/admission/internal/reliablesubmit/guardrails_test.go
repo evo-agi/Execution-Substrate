@@ -45,6 +45,10 @@ func TestReliableSubmitPrivatePersistenceStaticGuardrails(t *testing.T) {
 		"replay_custody_file.go":           true,
 		"replay_key_use_sqlite.go":         true,
 		"sqlite_migrations.go":             true,
+		"sqlite_operational_admission.go":  true,
+		"sqlite_operational_retention.go":  true,
+		"sqlite_operational_turn.go":       true,
+		"sqlite_replay_allocation.go":      true,
 		"sqlite_replay_progress_schema.go": true,
 		"sqlite_store.go":                  true,
 	}
@@ -132,6 +136,18 @@ func TestReliableSubmitPrivatePersistenceStaticGuardrails(t *testing.T) {
 		if changed == permitSource || replayPermitIssuerViolation(changed) == "" {
 			t.Fatalf("issuing-store guard accepted %s mutant", mutant.name)
 		}
+	}
+
+	connTaking := connTakingProductionFuncNames(t)
+	for _, path := range []string{
+		"replay_custody_file.go",
+		"operational_admission.go",
+		"operational_handoff.go",
+		"operational_retention.go",
+		"durable_service.go",
+		"store.go",
+	} {
+		assertNoSQLiteBackendReference(t, path, connTaking)
 	}
 
 	storeSource := mustReadReliableSubmitSource(t, "store.go")
@@ -729,6 +745,125 @@ func assertContainsNoneInSource(t *testing.T, label string, source string, forbi
 			t.Fatalf("%s must not contain %q", label, phrase)
 		}
 	}
+}
+
+// connTakingProductionFuncNames lists every production function or method
+// whose signature names a *sql.Conn or sqliteClaimStore type. The backend-port
+// files must not name or call any of them.
+func connTakingProductionFuncNames(t *testing.T) map[string]bool {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read reliable-submit package sources: %v", err)
+	}
+	names := map[string]bool{}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), entry.Name(), nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", entry.Name(), err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Type == nil {
+				continue
+			}
+			if signatureMentionsSQLiteHandle(fn.Type) {
+				names[fn.Name.Name] = true
+			}
+		}
+	}
+	if len(names) == 0 {
+		t.Fatal("SQLite connection-taking production functions not found")
+	}
+	return names
+}
+
+func signatureMentionsSQLiteHandle(fn *ast.FuncType) bool {
+	found := false
+	check := func(fields *ast.FieldList) {
+		if fields == nil {
+			return
+		}
+		for _, field := range fields.List {
+			ast.Inspect(field.Type, func(node ast.Node) bool {
+				switch typed := node.(type) {
+				case *ast.SelectorExpr:
+					if pkg, ok := typed.X.(*ast.Ident); ok && pkg.Name == "sql" && typed.Sel.Name == "Conn" {
+						found = true
+					}
+				case *ast.Ident:
+					if typed.Name == "sqliteClaimStore" {
+						found = true
+					}
+				}
+				return !found
+			})
+		}
+	}
+	check(fn.Params)
+	check(fn.Results)
+	return found
+}
+
+// assertNoSQLiteBackendReference fails when a backend-port file imports or
+// names SQLite/database/sql state, names sqliteClaimStore or *sql.Conn, calls
+// a function whose signature takes one, or carries SQL statement text.
+func assertNoSQLiteBackendReference(t *testing.T, path string, connTaking map[string]bool) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), path, data, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	for _, imported := range file.Imports {
+		importPath, err := strconv.Unquote(imported.Path.Value)
+		if err != nil {
+			t.Fatalf("unquote import in %s: %v", path, err)
+		}
+		lower := strings.ToLower(importPath)
+		if importPath == "database/sql" || strings.Contains(lower, "sqlite") {
+			t.Fatalf("%s must not import SQLite or database/sql (%s)", path, importPath)
+		}
+	}
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch typed := node.(type) {
+		case *ast.SelectorExpr:
+			if pkg, ok := typed.X.(*ast.Ident); ok && pkg.Name == "sql" {
+				t.Fatalf("%s must not name sql.%s", path, typed.Sel.Name)
+			}
+		case *ast.Ident:
+			if typed.Name == "sqliteClaimStore" {
+				t.Fatalf("%s must not name sqliteClaimStore", path)
+			}
+			if connTaking[typed.Name] {
+				t.Fatalf("%s must not name or call SQLite connection function %s", path, typed.Name)
+			}
+		case *ast.BasicLit:
+			if typed.Kind != token.STRING {
+				return true
+			}
+			text, err := strconv.Unquote(typed.Value)
+			if err != nil {
+				return true
+			}
+			upper := strings.ToUpper(strings.TrimSpace(text))
+			for _, prefix := range []string{"BEGIN", "COMMIT", "ROLLBACK", "SELECT ", "INSERT INTO", "UPDATE ", "DELETE FROM", "PRAGMA "} {
+				if strings.HasPrefix(upper, prefix) || strings.Contains(upper, prefix+" ") && strings.Contains(upper, "RELIABLE_SUBMIT") {
+					t.Fatalf("%s must not carry SQL text (%s)", path, typed.Value)
+				}
+			}
+			if strings.Contains(strings.ToLower(text), "sqlite") {
+				t.Fatalf("%s must not carry SQLite text (%s)", path, typed.Value)
+			}
+		}
+		return true
+	})
 }
 
 func assertNoSQLiteOutsideReliableSubmitPackage(t *testing.T, repoRoot string) {
