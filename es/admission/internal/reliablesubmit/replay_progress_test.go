@@ -1888,3 +1888,260 @@ func TestPrivateReplayProgressPayloadStructureRules(t *testing.T) {
 	unknown[9].value = []byte{0}
 	replayRequireErr(t, validateReplayPayloadStructureForScope(unknown, 0), errReplayFormat)
 }
+
+func TestPrivateReplayProgressNestedStructureTable(t *testing.T) {
+	record, _ := syntheticReplayRecordFixture(t)
+	keys := fixtureReplayKeys(t, 83)
+	raw := progressVectorFields(t, progressFixturePayload(t, record, keys)[14:])
+	edit := func(raw []byte, count int, fn func([]replayField)) []byte {
+		f := replayFormatDecode(t, raw, count)
+		fn(f)
+		return replayFormatEncode(t, f)
+	}
+	set := func(raw []byte, count, index int, state byte, value []byte) []byte {
+		return edit(raw, count, func(f []replayField) { f[index].state, f[index].value = state, value })
+	}
+	obj := func(values ...[]byte) []byte { return progressVectorObject(values...) }
+	seq := func(items ...[]byte) []byte {
+		out := binary.BigEndian.AppendUint16(nil, uint16(len(items)))
+		for _, item := range items {
+			out = append(binary.BigEndian.AppendUint32(out, uint32(len(item))), item...)
+		}
+		return out
+	}
+	oddDescriptor := make([]byte, 41)
+	oddDescriptor[0], oddDescriptor[40] = 1, 0xff
+	zeroDescriptor := make([]byte, 41)
+	rich := make([][]byte, len(raw))
+	copy(rich, raw)
+	rich[1] = edit(raw[1], 15, func(f []replayField) {
+		f[9].state, f[9].value = 1, obj(replayU32(1), replayU32(2))
+		f[12].state, f[12].value = 1, seq(obj(obj([]byte("source")), []byte("display"), []byte{0}))
+	})
+	rich[2] = set(raw[2], 14, 8, 1, seq(obj([]byte("cmd"), []byte("arg"), []byte("dir"), []byte("env"), []byte{0})))
+	entry := obj([]byte("ref"), []byte{0}, replayU32(1), []byte("blob"))
+	rich[3] = set(raw[3], 5, 2, 1, seq(obj([]byte{1}, seq(entry))))
+	mountEntry := obj([]byte("ref"), []byte{0}, replayU32(1), zeroDescriptor)
+	mount := obj([]byte("name"), []byte("target"), []byte("type"), oddDescriptor, seq(mountEntry))
+	rich[4] = edit(raw[4], 4, func(a []replayField) {
+		a[3].value = set(a[3].value, 5, 2, 1, seq(mount))
+	})
+	rich[6] = set(raw[6], 6, 4, 1, []byte{0xff, 0, 0, 1})
+	rich[7] = edit(raw[7], 6, func(p []replayField) {
+		p[4].state, p[4].value = 1, seq(obj([]byte("a"), []byte("b"), []byte("c")))
+	})
+	with := func(index int, value []byte) []byte {
+		fields := append([][]byte(nil), rich...)
+		fields[index] = value
+		return progressVectorPayload(fields)
+	}
+	replayRequireOK(t, func() error {
+		_, err := progressReplayFormat.parsePayload(progressVectorPayload(rich))
+		return err
+	}())
+	planPair := func(group int, bad []byte) []byte {
+		return with(2, edit(rich[2], 14, func(p []replayField) {
+			p[group].value = edit(p[group].value, 2, func(pair []replayField) { pair[1].value = bad })
+		}))
+	}
+	materialSeq := func(seqRaw []byte) []byte { return with(3, set(rich[3], 5, 2, 1, seqRaw)) }
+	assessmentMount := func(mountRaw []byte) []byte {
+		return with(4, edit(rich[4], 4, func(a []replayField) {
+			a[3].value = set(a[3].value, 5, 2, 1, seq(mountRaw))
+		}))
+	}
+	validMountEntry := obj([]byte("ref"), []byte{0}, replayU32(1), zeroDescriptor)
+	mountWithEntry := func(entryRaw []byte, name, target, kind []byte) []byte {
+		return obj(name, target, kind, oddDescriptor, seq(entryRaw))
+	}
+	type structureCase struct {
+		name    string
+		payload []byte
+	}
+	reject := func(name string, payload []byte) structureCase { return structureCase{name, payload} }
+	cases := []structureCase{
+		reject("original_version", with(1, edit(rich[1], 15, func(f []replayField) { f[2].value = []byte{2} }))),
+		reject("original_field10", with(1, set(rich[1], 15, 9, 1, obj(replayU32(1), []byte{1})))),
+		reject("original_nested", with(1, set(rich[1], 15, 12, 1, seq(obj(obj([]byte("source")), bytes.Repeat([]byte("x"), 4097), []byte{0}))))),
+		reject("plan_group0", planPair(0, bytes.Repeat([]byte("x"), 65))),
+		reject("plan_group1", planPair(1, []byte{1})),
+		reject("plan_group2", planPair(2, []byte{1})),
+		reject("plan_group3", planPair(3, bytes.Repeat([]byte("x"), 1025))),
+		reject("plan_group4", planPair(4, bytes.Repeat([]byte("x"), 257))),
+		reject("plan_step", with(2, set(rich[2], 14, 8, 1, seq(obj([]byte("cmd"), []byte("arg"), []byte("dir"), []byte("env"), []byte("x")))))),
+		reject("plan_auth", with(2, edit(rich[2], 14, func(p []replayField) {
+			p[10].value = edit(p[10].value, 14, func(a []replayField) { a[1].value = []byte("x") })
+		}))),
+		reject("plan_auth12", with(2, edit(rich[2], 14, func(p []replayField) {
+			p[10].value = edit(p[10].value, 14, func(a []replayField) { a[12].value = []byte("x") })
+		}))),
+		reject("plan_job8", with(2, edit(rich[2], 14, func(p []replayField) {
+			p[13].value = edit(p[13].value, 17, func(job []replayField) { job[8].value = []byte{1} })
+		}))),
+		reject("material_entry_bool", materialSeq(seq(obj([]byte{1}, seq(obj([]byte("ref"), []byte("x"), replayU32(1), []byte("blob"))))))),
+		reject("material_entry_num", materialSeq(seq(obj([]byte{1}, seq(obj([]byte("ref"), []byte{0}, []byte{1}, []byte("blob"))))))),
+		reject("material_tail_oversize", with(3, set(rich[3], 5, 3, 1, make([]byte, 262145)))),
+		reject("assessment_descriptor", with(4, edit(rich[4], 4, func(a []replayField) {
+			a[3].value = edit(a[3].value, 5, func(m []replayField) { m[1].value = make([]byte, 40) })
+		}))),
+		reject("assessment_mount_string", assessmentMount(mountWithEntry(validMountEntry, []byte("name"), bytes.Repeat([]byte("x"), 257), []byte("type")))),
+		reject("assessment_mount_entry_num", assessmentMount(mountWithEntry(obj([]byte("ref"), []byte{0}, []byte{1}, zeroDescriptor), []byte("name"), []byte("target"), []byte("type")))),
+		reject("provenance_item", with(7, edit(rich[7], 6, func(p []replayField) { p[4].value = seq(obj([]byte("a"), bytes.Repeat([]byte("x"), 257), []byte("c"))) }))),
+		reject("provenance_flags", with(7, edit(rich[7], 6, func(p []replayField) {
+			p[5].value = edit(p[5].value, 2, func(flags []replayField) { flags[1].value = []byte("x") })
+		}))),
+		reject("identity_short", with(0, edit(rich[0], 2, func(f []replayField) { f[1].value = bytes.Repeat([]byte{1}, 31) }))),
+		reject("image_digest_short", with(5, edit(rich[5], 5, func(f []replayField) { f[1].value = bytes.Repeat([]byte{1}, 31) }))),
+		reject("image_kind", with(5, set(rich[5], 5, 3, 1, []byte{2}))),
+		reject("placement_string", with(6, edit(rich[6], 6, func(f []replayField) { f[1].value = bytes.Repeat([]byte("x"), 4097) }))),
+		reject("placement_number", with(6, edit(rich[6], 6, func(f []replayField) { f[5].value = []byte{1} }))),
+		reject("keys_string", with(8, edit(rich[8], 6, func(f []replayField) { f[2].value = bytes.Repeat([]byte("x"), 65) }))),
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := progressReplayFormat.parsePayload(tc.payload)
+			replayRequireErr(t, err, errReplayFormat)
+		})
+	}
+	huge := seq(obj(bytes.Repeat([]byte{1}, 262144), seq()))
+	replayRequireOK(t, func() error {
+		_, err := progressReplayFormat.parsePayload(materialSeq(huge))
+		return err
+	}())
+}
+
+func TestPrivateReplayProgressAuthRefusals(t *testing.T) {
+	record, _ := syntheticReplayRecordFixture(t)
+	keys := fixtureReplayKeys(t, 76)
+	f := progressFixture(t)
+	f.establish(FixturePendingBeforeAssignment)
+	otherCustody, err := OpenPrivateReplayProgressCustody(context.Background(), f.root)
+	replayRequireOK(t, err)
+	defer otherCustody.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	l, err := f.custody.LookupProgressOriginal(ctx, f.base.claim)
+	replayRequireOK(t, err)
+	otherL, err := otherCustody.LookupProgressOriginal(ctx, f.base.claim)
+	replayRequireOK(t, err)
+	foreignCtx, stopForeign := context.WithCancel(context.Background())
+	defer stopForeign()
+	used := false
+	use := func(*ProgressAccess) error { used = true; return nil }
+	check := func(name string, status FixtureProgressDisposition, err error, want FixtureProgressDisposition, wantErr error) {
+		t.Helper()
+		if status != want {
+			t.Fatalf("%s status=%d want=%d", name, status, want)
+		}
+		replayRequireErr(t, err, wantErr)
+		if used {
+			t.Fatalf("%s ran callback", name)
+		}
+	}
+	status, err := f.custody.WithAuthenticatedProgressOriginal(ctx, otherL, f.keys, f.intent, ProgressAttempt{}, f.verify, use)
+	check("foreign_lookup", status, err, FixtureProgressRefused, errClaimStoreUnavailable)
+	status, err = f.custody.WithAuthenticatedProgressOriginal(foreignCtx, l, f.keys, f.intent, ProgressAttempt{}, f.verify, use)
+	check("foreign_invocation", status, err, FixtureProgressRefused, errClaimStoreUnavailable)
+	r := f.record()
+	attempt := func(issuer *PrivateReplayProgressCustody, owner context.Context, disposition FixtureProgressDisposition, recoverable bool) ProgressAttempt {
+		return ProgressAttempt{token: &progressAttemptState{issuer: issuer, owner: owner, record: r, disposition: disposition, recoverable: recoverable}}
+	}
+	foreignIssuer := &PrivateReplayProgressCustody{custody: f.custody.custody}
+	status, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, attempt(foreignIssuer, ctx, FixtureProgressCurrent, true), f.verify, use)
+	check("attempt_issuer", status, err, FixtureProgressRefused, errClaimStoreUnavailable)
+	status, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, attempt(f.custody, foreignCtx, FixtureProgressCurrent, true), f.verify, use)
+	check("attempt_invocation", status, err, FixtureProgressRefused, errClaimStoreUnavailable)
+	stale := attempt(f.custody, ctx, FixtureProgressCurrent, true)
+	stale.token.used.Store(true)
+	status, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, stale, f.verify, use)
+	check("attempt_used", status, err, FixtureProgressRefused, errClaimStoreUnavailable)
+	badRecord := r.clone()
+	badRecord.claim.caller.ref.value = bytes.Clone(badRecord.claim.caller.ref.value)
+	badRecord.claim.caller.ref.value[0] ^= 1
+	claimAttempt := ProgressAttempt{token: &progressAttemptState{issuer: f.custody, owner: ctx, record: badRecord, disposition: FixtureProgressCurrent}}
+	status, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, claimAttempt, f.verify, use)
+	check("attempt_claim", status, err, FixtureProgressRefused, errClaimStoreUnavailable)
+	wrongKeys := fixtureReplayKeys(t, 77)
+	status, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, wrongKeys, f.intent, ProgressAttempt{}, f.verify, use)
+	check("wrong_keys", status, err, FixtureProgressRefused, errClaimStoreUnavailable)
+	status, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, ProgressAttempt{}, func(*ProgressOriginalView) (ProgressOriginalMatch, error) {
+		return ProgressOriginalMatch{}, errors.New("verify failure")
+	}, use)
+	check("verify_error", status, err, FixtureProgressRefused, errClaimStoreUnavailable)
+	status, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, attempt(f.custody, ctx, FixtureProgressWriteUnknown, true), f.verify, nil)
+	check("fallback_exact", status, err, FixtureProgressWriteUnknown, errClaimStoreCommitUnknown)
+	badIntent := bytes.Clone(f.intent)
+	badIntent[0] ^= 1
+	status, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, badIntent, attempt(f.custody, ctx, FixtureProgressWriteUnknown, true), f.verify, use)
+	check("exact_mismatch", status, err, FixtureProgressWriteUnknown, errClaimStoreCommitUnknown)
+	used = false
+	status, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, attempt(f.custody, ctx, FixtureProgressWriteUnknown, true), f.verify, func(*ProgressAccess) error {
+		used = true
+		return nil
+	})
+	if status != FixtureProgressOwnCommitConfirmed || err != nil || !used {
+		t.Fatalf("exact success status=%d err=%v used=%t", status, err, used)
+	}
+	used = false
+	sentinel := errors.New("use failure")
+	status, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, attempt(f.custody, ctx, FixtureProgressWriteUnknown, true), f.verify, func(*ProgressAccess) error {
+		used = true
+		return sentinel
+	})
+	if status != FixtureProgressWriteUnknown || !errors.Is(err, errClaimStoreCommitUnknown) || !used {
+		t.Fatalf("exact use error status=%d err=%v used=%t", status, err, used)
+	}
+	_ = record
+	_ = keys
+}
+
+func TestPrivateReplayProgressEstablishRefusals(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := progressFixture(t)
+	_, frozen, pub := f.prepare(ctx, FixturePendingBeforeAssignment)
+	badIssuer := frozen
+	badIssuer.issuer = nil
+	_, state, err := f.custody.EstablishProgress(ctx, badIssuer, pub)
+	if state != FixtureProgressRefused {
+		t.Fatalf("issuer state=%d", state)
+	}
+	replayRequireErr(t, err, errClaimStoreUnavailable)
+	badKeys := pub
+	badKeys.sealed.descriptor.bindingKeyID = "Other-Binding"
+	_, state, err = f.custody.EstablishProgress(ctx, frozen, badKeys)
+	if state != FixtureProgressRefused {
+		t.Fatalf("keys state=%d", state)
+	}
+	replayRequireErr(t, err, errClaimStoreUnavailable)
+	_, _, pub2 := f.prepare(ctx, FixturePendingBeforeAssignment)
+	badRef := pub
+	badRef.sealed = pub2.sealed
+	_, state, err = f.custody.EstablishProgress(ctx, frozen, badRef)
+	if state != FixtureProgressRefused {
+		t.Fatalf("ref state=%d", state)
+	}
+	replayRequireErr(t, err, errClaimStoreUnavailable)
+	badScope := pub
+	badScope.sealed.descriptor.scope = 1
+	_, state, err = f.custody.EstablishProgress(ctx, frozen, badScope)
+	if state != FixtureProgressRefused {
+		t.Fatalf("scope state=%d", state)
+	}
+	replayRequireErr(t, err, errClaimStoreUnavailable)
+	badInitial := frozen
+	badInitial.initial = durablePhaseTag(9)
+	_, state, err = f.custody.EstablishProgress(ctx, badInitial, pub)
+	if state != FixtureProgressRefused {
+		t.Fatalf("initial state=%d", state)
+	}
+	replayRequireErr(t, err, errInvalidDurableRecord)
+	removed := progressFixture(t)
+	_, rfrozen, rpub := removed.prepare(ctx, FixturePendingBeforeAssignment)
+	replayRequireOK(t, os.Remove(filepath.Join(removed.root, replayObjectRef(rfrozen.frozen.objectID))))
+	_, state, err = removed.custody.EstablishProgress(ctx, rfrozen, rpub)
+	if state != FixtureProgressRefused {
+		t.Fatalf("removed object state=%d", state)
+	}
+	replayRequireErr(t, err, errClaimStoreUnavailable)
+}
