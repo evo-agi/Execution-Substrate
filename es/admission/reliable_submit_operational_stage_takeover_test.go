@@ -407,6 +407,29 @@ func TestOperationalStageIsLockedFromTheCutToTheEnd(t *testing.T) {
 	}
 }
 
+// Another submit can make the stage after this one's cut found none. This one
+// then says pending and changes nothing, also when the other is finished.
+func TestOperationalStageMadeByAnotherSubmitFirst(t *testing.T) {
+	f, first, root := stoppedOperationalStage(t, false)
+	mustOperational(t, os.RemoveAll(root))
+	d := f.reopen()
+	var tree string
+	d.proof = &operationalHandoffProofHooks{beforeStageCreate: func() {
+		assertOperationalCompleted(t, f, f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw), "the other submit")
+		tree = operationalStageTree(t, f)
+	}}
+	out := f.service.handoffOperational(context.Background(), d, d.caller, f.raw)
+	if out.kind != operationalPending || out.reason != reliablesubmit.OperationalOccupiedReason || out.run != first.run {
+		t.Fatalf("the submit that lost the stage: %s", operationalResultText(out))
+	}
+	if now := operationalStageTree(t, f); tree == "" || now != tree {
+		t.Fatalf("the submit that lost the stage changed it:\nbefore:\n%s\nnow:\n%s", tree, now)
+	}
+	if posts, _, _ := f.receiver.counts(); posts != 1 {
+		t.Fatalf("posts=%d", posts)
+	}
+}
+
 // A claim that an earlier submit finished while this one was on its way to the
 // stage is stale at the cut. The stage then belongs to the run that was sent,
 // and this submit changes nothing in it. The claim of the stage root itself
