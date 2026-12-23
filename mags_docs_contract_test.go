@@ -116,9 +116,28 @@ func TestTheSectionsAboutMAGSAreDocumented(t *testing.T) {
 		"| MAGS | The door from a run to a model API: vendor keys, models, and spending cap. Implemented, and not yet in use by ES |",
 		"run on a lane (later) -> MAGS -> model API",
 		"- MAGS runs as a service of its own. No run reaches it yet: ES gives a run a lane with a door only when the later changes of `.docs/system_overview/runtime_identity_handoff.md`, section 11.10, land. The contract is `.docs/system_overview/egress_lanes.md`.",
+		"- `internal/callerauth` is cross-cutting caller authentication shared by all six services; authorization stays in each service.",
+		"- `internal/exactkeys` is the cross-cutting check that a config file repeats no key and spells every key exactly, used by ES and MAGS.",
+	)
+	assertContainsAll(t, "boundaries MAGS", compactText(mustRead(t, ".docs/system_overview/boundaries.md")),
+		"| MAGS | Door from runs to model APIs | Vendor keys, the closed list of requests to a model API, the price table, and the allowance and spend ledger of each run |",
+		"- MAGS is the only door of the first egress lanes. It decides which models a run may use and how much it may spend, from an allowance that only ES may write. It is implemented, and ES does not use it yet (`egress_lanes.md`, section 1).",
+		"| `internal/callerauth` | Cross-cutting caller authentication for ARS, AGS, EGS, CGS, ES, and MAGS",
+		"| `internal/exactkeys` | Cross-cutting check of JSON config files for ES and MAGS: refuses a key repeated in one object and a key that differs from its field in letter case only | Support layer only; which files a service holds to it stays service-local |",
+		"| service contract packages (`ars/contract`, `egs/contract`, `mags/contract`) | The types of a service-owned contract that another service's code reads: ARS's registration and discovery records, EGS's signed runtime-trust payload with its canonical bytes, and MAGS's allowance, run token, and price table",
 	)
 	assertContainsAll(t, "README MAGS", compactText(mustRead(t, "README.md")),
+		"Each of the six services in this repository (ARS, AGS, EGS, CGS, ES and MAGS) requires mutual TLS on every connection from another service or an operator.",
 		"| MAGS (Model Access Governance Service) | The way from a run to a model API. Holds the vendor keys, lets a run use only the models it was given, and stops it at its spending cap. No run uses it yet: ES gives no run a way to it. |",
+		"ARS, AGS, EGS, CGS, ES and MAGS are the Go services in this repository.",
+		"- `ars/`, `ags/`, `egs/`, `cgs/`, `es/`, `mags/` for the six Go services, one folder each",
+		"- `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, the exact-key check of config files in `internal/exactkeys/`",
+		"- `contract/` holds the types that another service's code needs, and imports no service code. Only a service that others read has one: `ars/contract` (artifact discovery records), `egs/contract` (the signed trust policy) and `mags/contract` (the allowance of a run, its run token and the price table).",
+		"Apart from the repository-wide tests at the repository root, Go code lives only in the six service folders, `cmd/`, `internal/` and `scripts/`.",
+		"- [.docs/system_overview/egress_lanes.md](.docs/system_overview/egress_lanes.md) for the egress lanes: what a run may reach over the network, and MAGS, the Model Access Governance Service that holds the model keys",
+	)
+	assertContainsAll(t, "runtime identity handoff MAGS", compactText(mustRead(t, ".docs/system_overview/runtime_identity_handoff.md")),
+		"(`.docs/system_overview/contracts.md`, section 3A), for ARS, AGS, EGS, CGS, ES and MAGS alike, including the reserved per-run paths.",
 	)
 	assertContainsAll(t, "example configs MAGS", compactText(mustRead(t, ".examples/config/README.md")),
 		"`mags.json` is the template of MAGS, the Model Access Governance Service. ES does not use MAGS yet. The file holds no vendor key: `mags key import` takes the key from standard input (`.docs/system_overview/configuration.md`, \"MAGS\"). Its lane network, `10.0.0.0/24`, is a placeholder.",
