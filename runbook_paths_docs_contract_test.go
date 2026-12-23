@@ -187,6 +187,49 @@ func TestRunbookPathMentionsExist(t *testing.T) {
 	}
 }
 
+// scriptPathMention matches a path of a file below scripts/, from the root of
+// the repository. A longer path that only ends in one, such as a path in
+// another repository, is not one.
+var scriptPathMention = regexp.MustCompile(`(?:^|[^\w/.-])(?:\./)?(scripts/[\w./-]+\.(?:sh|py|go))\b`)
+
+// removedScriptMentions are the places that name a removed script on purpose.
+var removedScriptMentions = map[string]string{
+	".runbooks/system/Governed Execution ES System Bring-Up.md: scripts/73_supported_local_proof.sh": "its history",
+	namedWorkloadIdentitiesDoc + ": scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh":  "the code that WI-3d brings back, at the commit the page names",
+}
+
+// TestPagesNameOnlyScriptsThatExist requires every script that a page names to
+// exist, so that a page cannot send a reader to a removed one. The pages in
+// .docs/history/ keep the names of their time.
+func TestPagesNameOnlyScriptsThatExist(t *testing.T) {
+	mentions := 0
+	removed := map[string]bool{}
+	for name, text := range repositoryTextFiles(t) {
+		if !strings.HasSuffix(name, ".md") || strings.HasPrefix(name, ".docs/history/") {
+			continue
+		}
+		for _, match := range scriptPathMention.FindAllStringSubmatch(string(text), -1) {
+			mentions++
+			if _, err := os.Stat(match[1]); err == nil {
+				continue
+			}
+			mention := name + ": " + match[1]
+			removed[mention] = true
+			if removedScriptMentions[mention] == "" {
+				t.Errorf("%s does not exist", mention)
+			}
+		}
+	}
+	if mentions < 100 {
+		t.Fatalf("found %d scripts named in pages; the path pattern no longer matches", mentions)
+	}
+	for mention := range removedScriptMentions {
+		if !removed[mention] {
+			t.Errorf("%s is allowed but no longer there; remove it from removedScriptMentions", mention)
+		}
+	}
+}
+
 // TestMarkdownLinkTargetsReadsEveryLinkForm pins the link forms that
 // TestMarkdownRelativeLinksResolve checks, so that narrowing a pattern fails
 // here instead of quietly checking fewer links.
