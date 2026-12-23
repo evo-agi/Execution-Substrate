@@ -168,7 +168,7 @@ func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
 		"       es state decisions -config <es.json> [-after <n>]\n" +
 		"       es state trim-decisions -config <es.json> -through <n> -hash <sha256:...>\n"
 	for _, args := range [][]string{nil, {"start"}, {"init", "-config", configPath, "-trust-floor", "4", "extra"}} {
-		if code, stdout, stderr := run(args...); code != 2 || stdout != "" || !strings.Contains(stderr, usage) {
+		if code, stdout, stderr := run(args...); code != 2 || stdout != "" || stderr != usage {
 			t.Fatalf("es state %q: exit %d, stdout %q, stderr %q", args, code, stdout, stderr)
 		}
 	}

@@ -306,18 +306,24 @@ func TestTheRecordCommandsSayToStopES(t *testing.T) {
 	}
 }
 
-// The usage line and a flag that is not one of a command's own.
+// A command takes only its own flags, and says what is wrong with a value.
 func TestRunStateTakesOnlyEachCommandsFlags(t *testing.T) {
-	for _, args := range [][]string{
-		{"decisions", "-trust-floor", "1"},
-		{"trim-decisions", "-after", "1"},
-		{"init", "-after", "1"},
-		{"decisions", "-after", "-1"},
-		{"decisions", "-after", "+1"},
-		{"decisions", "extra"},
+	for _, test := range []struct {
+		args []string
+		says string
+	}{
+		{[]string{"decisions", "-trust-floor", "1"}, "flag provided but not defined: -trust-floor\n"},
+		{[]string{"trim-decisions", "-after", "1"}, "flag provided but not defined: -after\n"},
+		{[]string{"init", "-after", "1"}, "flag provided but not defined: -after\n"},
+		{[]string{"decisions", "-after", "-1"}, "es state decisions: -after \"-1\" is not the number of an entry: give a whole number from 0\n"},
+		{[]string{"decisions", "-after", "+1"}, "es state decisions: -after \"+1\" is not the number of an entry: give a whole number from 0\n"},
+		{[]string{"decisions", "extra"}, "usage: es state init|restore "},
 	} {
-		if code, stdout, stderr := runState(args...); code != 2 || stdout != "" || stderr == "" {
-			t.Errorf("es state %q: exit %d, stdout %q, stderr %q", args, code, stdout, stderr)
+		if code, stdout, stderr := runState(test.args...); code != 2 || stdout != "" || !strings.HasPrefix(stderr, test.says) {
+			t.Errorf("es state %q: exit %d, stdout %q, stderr %q, want %q", test.args, code, stdout, stderr, test.says)
 		}
+	}
+	if code, stdout, stderr := runState("decisions"); code != 1 || stdout != "" || !strings.HasPrefix(stderr, "es state decisions: load config: ") {
+		t.Errorf("es state decisions without a config: exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 }
