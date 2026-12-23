@@ -1101,4 +1101,7 @@ caller-to-ES response loss and ES-to-Nomad registration-response uncertainty
 are in scope for the target contract. The target must prevent duplicate
 semantic execution from transport redelivery while preserving the current
 no-key submit compatibility path, `control-plane-normal-shell/v1`, Nomad
-lifecycle authority, and the prohibition on a broad ES lifecycle store.
+lifecycle authority, and the prohibition on a broad ES lifecycle store. The
+record of ES's admission decisions that the
+[Workstream D decision record](workstream_decisions.md#workstream-d-decision-record)
+accepts is not such a store: it says what ES decided, not what a run did.

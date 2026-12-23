@@ -187,15 +187,23 @@ and keeps ES as the final admission-policy gate for ES-bound executions. CP
 may later preflight or render ES policy decisions, but CP is not the final ES
 gate. IM remains readiness, provenance, and diagnostics only. C6 adds a small
 ES-local replaceable policy seam to the shared `:prepare`/`:submit` admission
-path and one built-in selected-pattern static-script content policy. Policy
-denials use the existing redacted ES error envelope with safe reason code and
-message only. The v0 policy claim is not universal malware detection, complete
-command sandboxing, proof that all destructive behavior is impossible,
-production endpoint security proof, runtime identity or Vault proof, IM
+path and one built-in selected-pattern static-script content policy. That
+content policy is not protection (section 5). Policy denials use the existing
+redacted ES error envelope with safe reason code and message only. The v0
+policy claim is not universal malware detection, complete command sandboxing,
+proof that all destructive behavior is impossible, production endpoint
+security proof, runtime identity or Vault proof, IM
 support-bundle proof, public/demo readiness proof, independent audit proof,
 cancel/failure/intervention proof, CP-owned final ES policy, IM-owned policy
 authority, or semantic understanding of all Control Plane prompts, workspaces,
 scripts, retained bundles, logs, model outputs, or generated artifacts.
+
+The
+[Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
+accepts three additions, each in its own change: Cedar rules that ES evaluates
+itself, rules that the owner signs and an ES-owned record of each admission
+decision, which may come while ES still decides by v0. None of them is
+implemented, and no contract in this document includes them.
 
 The C6 configurable-input follow-up adds ES deployment/admin configuration for
 inputs to built-in ES admission policies only. It adds
@@ -665,11 +673,17 @@ Successful response is `200` JSON with these contract fields:
 - The built-in selected-pattern content policy has policy ID
   `execution-substrate.admission.selected-destructive-shell-command/v1`,
   deny reason code `destructive_shell_command_denied`, and safe deny message
-  `destructive shell command denied by admission policy`.
+  `destructive shell command denied by admission policy`. It refuses two
+  spellings of one command in the text of one file, the package's top-level
+  `entrypoint`. It is not protection: other spellings of that command pass, for
+  example with its flags written apart, and so does that command in any other
+  file. The reason code and the message name more than the policy checks.
 - The built-in configured literal content policy has policy ID
   `execution-substrate.admission.configured-static-script-literal-deny/v1`,
   deny reason code `configured_static_script_content_denied`, and safe deny
-  message `static script content denied by admission policy`.
+  message `static script content denied by admission policy`. It compares exact
+  text in the same one file and is not protection either: a script that does
+  the same with other text passes.
 - Configurable admission policy inputs are ES deployment/admin config only.
   CP does not define or supply ES admission-policy inputs, requests cannot
   carry policy entries, and IM remains readiness/provenance/diagnostics only.
@@ -2518,6 +2532,7 @@ These rules are active today, but they should not be preserved by inertia.
 
 - No ES-owned run persistence
 - No ES-owned lifecycle-state store
+- No stored record of ES's admission decisions, neither of an admit nor of a refusal
 - No retry or reschedule control surface
 - No multi-allocation aggregation API
 - No streaming logs contract
