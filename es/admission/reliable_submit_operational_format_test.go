@@ -68,7 +68,7 @@ func operationalVectorReplaceProvenance(t *testing.T, wire []byte, kind string, 
 		t.Fatal("independent scope-3 header mismatch")
 	}
 	fields := operationalVectorFields(t, wire[14:], 11)
-	provenance := operationalVectorFields(t, fields[7], 6)
+	provenance := operationalVectorFields(t, fields[7], 5)
 	provenance[0], provenance[4] = []byte(kind), bytes.Clone(record)
 	fields[7] = operationalVectorObject(provenance...)
 	body := operationalVectorObject(fields...)

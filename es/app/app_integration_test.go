@@ -413,18 +413,17 @@ func TestPrepareReturns400WhenJSONIsMalformed(t *testing.T) {
 }
 
 const (
-	codeInvalidRequest               = "invalid_request"
-	codeArtifactEvidenceNotFound     = "artifact_evidence_not_found"
-	codeArtifactEvidenceUnavailable  = "artifact_evidence_unavailable"
-	codeManifestNotFound             = "manifest_not_found"
-	codeProvenanceNotFound           = "provenance_not_found"
-	codeDerivationMetadataNotFound   = "derivation_metadata_not_found"
-	codeBindingNotFound              = "workload_identity_binding_not_found"
-	codeAttestationNotFound          = "derivation_attestation_not_found"
-	codeSignerNotAllowed             = "signer_not_allowed"
-	codeSignerRevoked                = "signer_revoked"
-	codeArtifactRevoked              = "artifact_revoked"
-	codeWorkloadZoneVaultUnavailable = "workload_zone_vault_unavailable"
+	codeInvalidRequest              = "invalid_request"
+	codeArtifactEvidenceNotFound    = "artifact_evidence_not_found"
+	codeArtifactEvidenceUnavailable = "artifact_evidence_unavailable"
+	codeManifestNotFound            = "manifest_not_found"
+	codeProvenanceNotFound          = "provenance_not_found"
+	codeDerivationMetadataNotFound  = "derivation_metadata_not_found"
+	codeBindingNotFound             = "workload_identity_binding_not_found"
+	codeAttestationNotFound         = "derivation_attestation_not_found"
+	codeSignerNotAllowed            = "signer_not_allowed"
+	codeSignerRevoked               = "signer_revoked"
+	codeArtifactRevoked             = "artifact_revoked"
 )
 
 type stackOptions struct {

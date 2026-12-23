@@ -722,10 +722,7 @@ require_command() { :; }
 require_supported_go_toolchain() { :; }
 uname() { printf 'Linux\n'; }
 preflight_supported_local_setup_execution_roots() { :; }
-preflight_supported_local_setup_spire_pin() { :; }
 provision_supported_local_execution_roots() { :; }
-stop_background_process() { :; }
-stop_vault_dev_listener() { :; }
 curl() {
   local url
   for url do :; done
@@ -767,9 +764,6 @@ setup`
 			"SUPPORTED_LOCAL_NOMAD_ACL_DIR=" + filepath.Join(workspace, "nomad-acl"),
 			"SUPPORTED_LOCAL_NOMAD_PORT=" + nomadPort,
 			"SUPPORTED_LOCAL_NOMAD_CACERT=" + nomadTLS.caFile,
-			"SUPPORTED_LOCAL_VAULT_PUBLIC_HOST=127.0.0.1",
-			"SUPPORTED_LOCAL_VAULT_ROOT_TOKEN=synthetic-token",
-			"SUPPORTED_LOCAL_VAULT_SECRET_VALUE=synthetic-value",
 			"ROOT_EVENTS=" + events,
 			"ROOT_ACCESSOR=anonymous",
 			"ROOT_ANONYMOUS_STATUS=404",
@@ -825,20 +819,8 @@ setup`
 		r := run(t, "SUPPORTED_LOCAL_PROOF_DIR="+filepath.Join(workspace, "proof"),
 			"SUPPORTED_LOCAL_NOMAD_ACL_DIR="+filepath.Join(workspace, "proof", "nomad-acl"),
 			"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE="+filepath.Join(workspace, "external", "key"))
-		if !strings.Contains(r.output, "outside the proof, staging, results and SPIRE socket directories") || r.events != "" {
+		if !strings.Contains(r.output, "outside the proof, staging and results directories") || r.events != "" {
 			t.Fatalf("token directory inside the proof was accepted: output=%q events=%q", r.output, r.events)
-		}
-	})
-	// The SPIRE socket directory lies inside the proof directory, so this
-	// case is also refused by the proof scope;
-	// TestNomadACLDirPlacementRefusesEveryScope checks each scope alone.
-	t.Run("token directory inside the SPIRE socket directory", func(t *testing.T) {
-		workspace := t.TempDir()
-		r := run(t, "SUPPORTED_LOCAL_PROOF_DIR="+filepath.Join(workspace, "proof"),
-			"SUPPORTED_LOCAL_NOMAD_ACL_DIR="+filepath.Join(workspace, "proof", "spire-agent", "public", "nomad-acl"),
-			"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE="+filepath.Join(workspace, "external", "key"))
-		if !strings.Contains(r.output, "outside the proof, staging, results and SPIRE socket directories") || r.events != "" {
-			t.Fatalf("token directory inside the SPIRE socket directory was accepted: output=%q events=%q", r.output, r.events)
 		}
 	})
 	t.Run("provisioning failure stops setup", func(t *testing.T) {

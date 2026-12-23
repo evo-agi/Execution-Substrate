@@ -2,7 +2,6 @@ package app_test
 
 import (
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -73,18 +72,6 @@ func newFullReadinessFixture(t *testing.T) *fullReadinessFixture {
 			t.Fatal(err)
 		}
 	}
-	// The socket is test-owned; the checker only inspects its local type.
-	socketRoot, err := os.MkdirTemp("/tmp", "r16-socket-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(socketRoot) })
-	socketPath := filepath.Join(socketRoot, "spire.sock")
-	listener, err := net.Listen("unix", socketPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = listener.Close() })
 	// Nomad is a TLS stand-in with setup-issued material, so readiness's
 	// key pin check is a real handshake; the stand-in curl answers the rest.
 	server, nomadTLS := startNomadTLSStandIn(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -99,12 +86,10 @@ func newFullReadinessFixture(t *testing.T) *fullReadinessFixture {
 	esTokenFile := writeFakeNomadTokenFile(t, workspace)
 	observerTokenFile := writeFakeNomadObserverTokenFile(t, workspace)
 	data, err := json.Marshal(map[string]any{
-		"nomad":          nomadTLS.esNomadConfigJSON(server.URL, esTokenFile),
-		"runtime_config": map[string]any{"workload_zone_vault_config_ref": map[string]any{"digest": "fixture-digest"}},
+		"nomad": nomadTLS.esNomadConfigJSON(server.URL, esTokenFile),
 		"execution": map[string]any{
 			"staging_root_dir": filepath.Join(proof, "es-staging"), "results_root_dir": filepath.Join(proof, "es-results"),
 			"base_image": "fixture-base:local", "runtime_support_binary": filepath.Join(proof, "runtime-support"),
-			"spire_workload_api_socket_path": socketPath,
 		},
 	})
 	if err != nil {

@@ -292,7 +292,7 @@ func (v *replayStructure) plan(f replayField) error {
 					if err := v.scalar(pair[0], 's', 4096, false); err != nil {
 						return err
 					}
-					return v.stringSequence(pair[1], 112, 65536, 4, false)
+					return v.stringSequence(pair[1], 113, 65536, 4, false)
 				}
 			}); err != nil {
 				return err

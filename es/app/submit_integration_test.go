@@ -5,21 +5,19 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,13 +25,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/go-jose/go-jose/v4"
-	"github.com/go-jose/go-jose/v4/jwt"
-	workloadpb "github.com/spiffe/go-spiffe/v2/proto/spiffe/workload"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	agsapp "execution-substrate/ags/app"
 	agsconfig "execution-substrate/ags/config"
@@ -2762,9 +2753,6 @@ func (s *submitStack) shutdownAll(t *testing.T) {
 			t.Fatalf("shutdown %s: %v", step.name, err)
 		}
 		*step.running = false
-	}
-	if s.mockSPIRE != nil {
-		s.mockSPIRE.stop()
 	}
 	if s.nomadServer != nil {
 		s.nomadServer.Close()

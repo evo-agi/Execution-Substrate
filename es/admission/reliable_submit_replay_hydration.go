@@ -448,7 +448,7 @@ func (r *privateReplayReader) plan(raw []byte) (resolvedPlanFacts, error) {
 	if err != nil {
 		return p, err
 	}
-	p.runtimeCommand.arguments, err = r.strings(argsRaw, 112, 65536, 4)
+	p.runtimeCommand.arguments, err = r.strings(argsRaw, boundCommandPrefixLength+100, 65536, 4)
 	if err != nil {
 		return p, err
 	}

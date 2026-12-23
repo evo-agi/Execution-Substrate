@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
-	"time"
 
 	agsapp "execution-substrate/ags/app"
 	agsconfig "execution-substrate/ags/config"

@@ -276,7 +276,7 @@ func (e *privateReplayEncoder) plan(plan resolvedExecutionPlan) []byte {
 		e.field(4, e.object(e.field(1, e.string(plan.runtimeProfile.name, 1024)), e.field(2, e.string(plan.runtimeProfile.image, 1024)))),
 		e.field(5, e.object(e.field(1, e.string(plan.artifactDigest, 256)), e.field(2, e.string(plan.payloadDigest, 256)))),
 		e.field(6, e.object(e.field(1, e.string(plan.derivationSpecDigest, 256)), e.field(2, e.string(plan.outputID, 256)))),
-		e.field(7, e.object(e.field(1, e.string(plan.runtimeCommand.executable, 4096)), e.field(2, e.sequence(args, 112)))),
+		e.field(7, e.object(e.field(1, e.string(plan.runtimeCommand.executable, 4096)), e.field(2, e.sequence(args, boundCommandPrefixLength+100)))),
 		e.field(8, e.stringMap(plan.semanticEnvironment, 160)), e.field(9, e.sequence(mounts, 8)),
 		e.field(10, replayBool(plan.networkAccess)), e.field(11, authority),
 		e.field(12, e.string(plan.runtimeSupportDigest, 256)),

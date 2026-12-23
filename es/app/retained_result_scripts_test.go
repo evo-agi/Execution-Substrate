@@ -172,7 +172,7 @@ printf 'operational:%s\n' "${0##*/}" >> "$REVIEW04_EFFECT_LOG"
 exit 97
 `)
 	for _, name := range []string{
-		"openssl", "curl", "tar", "vault", "docker", "nomad",
+		"openssl", "curl", "docker", "nomad",
 		"mkdir", "tee", "rm", "sudo", "cp", "chmod", "chown", "kill", "systemctl",
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), tripwire, 0o700); err != nil {

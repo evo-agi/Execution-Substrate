@@ -231,6 +231,6 @@ for scope in scopes:
     if not clean_absolute(scope) or scope == "/" or (valid and overlaps(acl_dir, scope)):
         valid = False
 if not valid:
-    raise SystemExit("nomad: the Nomad ACL token directory must be a clean absolute path outside the proof, staging, results and SPIRE socket directories")
+    raise SystemExit("nomad: the Nomad ACL token directory must be a clean absolute path outside the proof, staging and results directories")
 PY
 }

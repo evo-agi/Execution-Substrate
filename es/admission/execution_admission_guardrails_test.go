@@ -8916,10 +8916,10 @@ es/admission/submit.go:nomadTaskMeta
 es/admission/submit.go:stagingClaimSubmissionError
 `),
 		external: planInventoryOccurrences(`
-builtin.append 19
+builtin.append 18
 builtin.copy 3
-builtin.delete 3
-builtin.len 34
+builtin.delete 2
+builtin.len 30
 builtin.make 12
 bytes:bytes.NewReader 1
 crypto/rand:crypto/rand.Read 1
@@ -8931,7 +8931,7 @@ encoding/json:encoding/json.NewDecoder 1
 errors:errors.Is 8
 errors:errors.Join 4
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
-fmt:fmt.Errorf 115
+fmt:fmt.Errorf 114
 fmt:fmt.Sprintf 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Close 57
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
@@ -8964,8 +8964,6 @@ path/filepath:path/filepath.IsAbs 5
 path/filepath:path/filepath.Join 11
 path/filepath:path/filepath.ToSlash 1
 path:path.Clean 1
-path:path.Dir 1
-path:path.Join 3
 slices:slices.Compact 1
 slices:slices.Sort 1
 strconv:strconv.Itoa 2
@@ -8977,8 +8975,8 @@ strings:strings.Join 1
 strings:strings.LastIndexByte 2
 strings:strings.NewReader 1
 strings:strings.Split 5
-strings:strings.TrimPrefix 3
-strings:strings.TrimSpace 8
+strings:strings.TrimPrefix 2
+strings:strings.TrimSpace 4
 `),
 		dynamic: planInventoryOccurrences(`
 es/admission/mounts.go:materializeValidatedRuntimeMounts-><builtin>:(error).Error 1
@@ -9038,10 +9036,10 @@ es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 `)...)
 		inventory.reachable = linuxReachable
 		inventory.external = planInventoryOccurrences(`
-builtin.append 22
+builtin.append 21
 builtin.copy 3
-builtin.delete 3
-builtin.len 57
+builtin.delete 2
+builtin.len 53
 builtin.make 14
 bytes:bytes.Equal 1
 bytes:bytes.NewReader 1
@@ -9055,7 +9053,7 @@ encoding/json:encoding/json.NewDecoder 1
 errors:errors.Is 8
 errors:errors.Join 4
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
-fmt:fmt.Errorf 139
+fmt:fmt.Errorf 138
 fmt:fmt.Sprintf 4
 golang.org/x/sys/unix:golang.org/x/sys/unix.Close 57
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
@@ -9091,9 +9089,8 @@ path/filepath:path/filepath.IsAbs 2
 path/filepath:path/filepath.Join 11
 path/filepath:path/filepath.ToSlash 1
 path:path.Clean 4
-path:path.Dir 1
 path:path.IsAbs 2
-path:path.Join 4
+path:path.Join 1
 slices:slices.Compact 1
 slices:slices.Sort 1
 strconv:strconv.Itoa 2
@@ -9110,8 +9107,8 @@ strings:strings.Join 1
 strings:strings.LastIndexByte 2
 strings:strings.NewReader 1
 strings:strings.Split 6
-strings:strings.TrimPrefix 5
-strings:strings.TrimSpace 8
+strings:strings.TrimPrefix 4
+strings:strings.TrimSpace 4
 `)
 		inventory.structured = append(inventory.structured, "es/admission/execution_roots_linux.go:readBoundedLinuxMountInfo->io:io.ReadAll")
 		sort.Strings(inventory.reachable)
@@ -9308,7 +9305,7 @@ func validatePlanSemanticProducerFreeze(pkg *typedProductionPackage, fixture ...
 		}
 		retainedFieldWrites = append(retainedFieldWrites, occurrence)
 	}
-	wantHydrationWrites := 29 // Exact reviewed assignments in privateReplayReader.plan.
+	wantHydrationWrites := 20 // Exact reviewed assignments in privateReplayReader.plan.
 	if len(fixture) == 1 {
 		wantHydrationWrites = fixture[0].hydrationWrites
 	}

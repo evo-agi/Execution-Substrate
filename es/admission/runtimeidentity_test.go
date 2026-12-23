@@ -39,11 +39,15 @@ func TestNoRunIsHandedAnIdentityOrAVault(t *testing.T) {
 			if config["network_mode"] != test.networkMode {
 				t.Fatalf("the run has network mode %v, want %s", config["network_mode"], test.networkMode)
 			}
+			// The job names the caller by its SPIFFE ID, and this test's folder
+			// holds this test's name: neither is something the run is handed.
+			searched := bytes.ReplaceAll(job, []byte(run.stagingRoot), nil)
+			searched = bytes.Replace(searched, []byte(`"execution_substrate.run_submitter":"`+testGrantCaller+`"`), nil, 1)
 			for _, value := range []string{
 				"BEGIN CERTIFICATE", "SSL_CERT_FILE", "vault", "exec_workload", "exec_codex",
 				"spire", "spiffe", "unix://", "/execution/identity", runtimeIdentityWorkspaceRoot,
 			} {
-				if bytes.Contains(bytes.ToLower(job), []byte(strings.ToLower(value))) {
+				if bytes.Contains(bytes.ToLower(searched), []byte(strings.ToLower(value))) {
 					t.Errorf("the job holds %q", value)
 				}
 			}
