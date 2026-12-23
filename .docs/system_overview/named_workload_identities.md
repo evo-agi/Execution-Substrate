@@ -99,8 +99,9 @@ What goes with it:
   settings that only an identity needs:
   `runtime_config.workload_zone_vault_config_ref`, `workload_vault_auth`,
   `execution.spire_workload_api_socket_path` and
-  `execution.runtime_identity_tmpfs_size`. The ES upgrade takes them out of a
-  configuration that has them, and its rollback puts the old file back. WI-3e
+  `execution.runtime_identity_tmpfs_size`. `sudo
+  scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes them out of a
+  Remote Alpha box's configuration, and `restore` puts the old file back. WI-3e
   brings them back, required exactly when the configuration lists an identity.
 - The stored formats of reliable submit have no field for an identity. They
   hold no live state yet, so no old record has to be read. WI-3e adds the

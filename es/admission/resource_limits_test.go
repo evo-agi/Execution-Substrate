@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	arscontract "execution-substrate/ars/contract"
+	"execution-substrate/es/internal/runlog"
 	"golang.org/x/sys/unix"
 )
 
@@ -88,7 +89,7 @@ func TestResourceLimitLedgerConstantsAndAggregateCeiling(t *testing.T) {
 		{name: "mount stream aggregate", got: maxRuntimeMountTotalStreamBytes, want: 64 << 20},
 		{name: "runtime support", got: maxRuntimeSupportBytes, want: 32 << 20},
 		{name: "retained material ceiling", got: maxResolvedExecutionMaterialBytes, want: 160 << 20},
-		{name: "logs", got: maximumLogBytes, want: 67_108_864},
+		{name: "logs", got: runlog.MaximumBytes, want: 67_108_864},
 		{name: "result archive before compression", got: maximumResultArchiveBytes, want: 67_108_864},
 		{name: "result files and folders", got: maximumResultEntries, want: 10_000},
 		{name: "result folder levels", got: maximumResultFolderLevels, want: 128},

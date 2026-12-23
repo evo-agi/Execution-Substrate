@@ -3570,11 +3570,12 @@ deeply for the check to read, or whose `tls.client_ca_file` is not a clean
 absolute path (ES reads a relative one from its own working directory). A
 current config the check cannot read, one that is not JSON at all included,
 blocks `rollback` and `restore` until it is fixed by hand; a missing one
-reads as empty. `apply`, `rollback` and `restore` hold the helper's lock
-(`/run/execution-substrate-remote-alpha-user-identity.lock`) from their
-first read of these files to their last write, so no `allow` or `revoke`
-lands in between; while a run of the helper holds it, they refuse and change
-nothing, and they refuse a lock file the helper refuses (one that is not a
+reads as empty. `apply`, `rollback`, `restore` and `drop-retired-settings`
+hold the helper's lock
+(`/run/execution-substrate-remote-alpha-user-identity.lock`) from their first
+read of these files to their last write, so no `allow` or `revoke` lands in
+between; while a run of the helper holds it, they refuse and change nothing,
+and they refuse a lock file the helper refuses (one that is not a
 regular file root owns, or that gives its group or other accounts any
 access). To roll an ES upgrade back on a box with user identities, revoke
 every name, run `revoke --remove-ca`, then roll back; revoked names stay
@@ -6377,6 +6378,11 @@ Operator interface:
   runs the same checks, then the steps below.
 - `sudo scripts/remote_alpha_upgrade_es.sh rollback --backup-dir <dir>`
   puts a backup back.
+- `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes the
+  settings that current ES refuses out of the installed `es.json`: those of
+  the retired runtime profile `control-plane-normal-shell/v1` and of the
+  workload identity that all runs shared ("The retired settings" below). With
+  `--dry-run` it only prints what it would take out.
 
 Hand the clone and the payload to root before `check` (`chown -R root:root`)
 so that no other account can change them between the check and the run;
@@ -6391,7 +6397,7 @@ own:
 | --- | --- | --- |
 | `/etc/nomad.d/nomad.hcl` | the box's file after the lock and the host-network repair of 2026-11-24 (SHA-256 `ea333055…5163`, 1126 bytes) | that file with the `tls` block of `scripts/70_linux_setup.sh` appended |
 | `/etc/nomad.d/tls` | absent | `root:root 0755`, holding exactly `ca.pem`, `server.pem` and `server-key.pem`, which pass the setup's `nomad_tls_material_ok` |
-| `/etc/execution-substrate/es.json` | the box build's 49 key paths and the four that ES PR #54's upgrade added (`nomad.token_file` `/etc/execution-substrate/nomad-acl/es-token`, `execution.retained_result_auth` `{store_id: remote-alpha, key_id: k1, key_file: /etc/execution-substrate/retained-result-auth/es.key}`), with `nomad.base_url` `http://127.0.0.1:4646` | the same, with `nomad.base_url` `https://127.0.0.1:4646` and `nomad.server_name` `server.global.nomad`, `nomad.root_ca_file` `/etc/nomad.d/tls/ca.pem` and `nomad.server_spki_sha256` the SHA-256 of the public key of the certificate on disk |
+| `/etc/execution-substrate/es.json` | the box build's 49 key paths, of which the eight of the retired settings may be gone, and the four that ES PR #54's upgrade added (`nomad.token_file` `/etc/execution-substrate/nomad-acl/es-token`, `execution.retained_result_auth` `{store_id: remote-alpha, key_id: k1, key_file: /etc/execution-substrate/retained-result-auth/es.key}`), with `nomad.base_url` `http://127.0.0.1:4646` | the same without the eight of the retired settings and with today's workload grants, with `nomad.base_url` `https://127.0.0.1:4646` and `nomad.server_name` `server.global.nomad`, `nomad.root_ca_file` `/etc/nomad.d/tls/ca.pem` and `nomad.server_spki_sha256` the SHA-256 of the public key of the certificate on disk |
 | `es` and `es-runtime-support` | clean builds of `16cbf739` by their own Go build info | the verified payload's builds of `<commit>` |
 
 On `locked-http`, `check` reports what `apply` will change. On `https` for
@@ -6491,8 +6497,10 @@ binary deployment ("Remote ES Binary Deployment Surface").
    `placement`.
 6. writes `es.json` with `nomad.base_url` `https://127.0.0.1:4646` and
    `nomad.server_name`, `nomad.root_ca_file` and `nomad.server_spki_sha256`
-   added after it, and nothing else changed, after the new ES's
-   `config.Load` accepts it; requires the retained-result key and ES's token
+   added after it, today's workload grants
+   (`.docs/system_overview/configuration.md`, `admission_policy`) added and
+   the retired settings taken out, and nothing else changed, after the new
+   ES's `config.Load` accepts it; requires the retained-result key and ES's token
    file to be ES's own; then installs `es` and `es-runtime-support`
    (`root:root 0755`). Every file is replaced by one rename.
 7. starts ES and verifies: within 60 seconds ES is active, ES's and AGS's
@@ -6528,9 +6536,9 @@ hold the client CA file, so the user identity helper's binding and its CA
 must not come apart. It also refuses a backup of an ES that still gives its
 runs an identity while SPIRE and Vault are not all on (section "Remote SPIRE And
 Vault Off And On"): every run of that ES would fail while its health answers
-ready. `apply`, `rollback` and `restore` hold the helper's
-lock throughout ("ES upgrade rollback interaction" in the user identity
-section). It refuses a backup of ES PR #54's upgrade
+ready. `apply`, `rollback`, `restore` and `drop-retired-settings` hold the
+helper's lock throughout ("ES upgrade rollback interaction" in the user
+identity section). It refuses a backup of ES PR #54's upgrade
 (schema v1), which the script at `16cbf739` restores. Output that can no
 longer be written never stops either one: a terminal that hangs up sends
 `SIGHUP`, so `apply` rolls back, while a closed output pipe alone does not,
@@ -6555,8 +6563,53 @@ included, and a result the older ES retained is never served through ES
 submitter, `execution_not_found` otherwise); the operator can still read
 both on the host.
 
+### The retired settings
+
+Current ES refuses an `es.json` that still has a setting of something ES no
+longer has. A box that an earlier upgrade moved to HTTPS still has two kinds:
+
+- the retired runtime profile: the block
+  `execution.runtime_profiles.control_plane_normal_shell`, and a workload
+  grant for the profile where someone wrote one;
+- the workload identity that all runs shared: `runtime_config`,
+  `workload_vault_auth`, `execution.spire_workload_api_socket_path` and, where
+  someone set it, `execution.runtime_identity_tmpfs_size`.
+
+So `drop-retired-settings` has to run before the ES binary deployment brings
+a current ES; the deployment's config check stops it otherwise. An ES that
+still gives runs that identity does not start on the result, so do not restart
+ES between this command and the deployment. To go back to such an ES, put the
+old file back first (`restore --backup-dir <dir>`), then the old binaries.
+`restore` refuses that file while SPIRE and Vault are not all on.
+
+`drop-retired-settings` takes out that block, also when it is disabled, every
+grant whose `runtime_profile` is `control-plane-normal-shell/v1`, and those
+settings of the shared identity. The config of any other profile stays. It
+adds nothing: the box's ES already enforces grants, so a grant that is not in
+the file is a network that the caller does not have. It keeps every other key,
+value and grant, the key order, and the file's owner, group and mode. It does
+not take the caller `service/control-plane` out of an allowlist, nor a grant
+that names that caller for another profile: the owner does both by hand.
+
+It holds the user identity helper's lock from its first read to its last
+write, copies `es.json` into a new folder
+`/var/backups/execution-substrate-es-upgrade/<UTC time>-drop-retired-settings`
+(root, 0700), replaces `es.json` in one rename, and prints what it took out
+and the folder. When there is nothing to take out it writes nothing and prints
+no folder. It refuses an `es.json` that is a link, that is not JSON, or that
+Go could read otherwise than it does. It restarts nothing. `restore` puts the
+old file back, which current ES refuses; `rollback` refuses that folder,
+because it does not hold what `apply` backs up.
+
+`migrate-config`, the step of `apply` that writes the grants, changes nothing
+in an `es.json` that already reaches Nomad over HTTPS: it refuses one that
+still has a retired setting or has no workload grants.
+
+### Tests
+
 The tests (`scripts/remote_alpha_upgrade_es_test.go`,
-`scripts/remote_alpha_upgrade_es_host_test.go` and
+`scripts/remote_alpha_upgrade_es_host_test.go`,
+`scripts/remote_alpha_upgrade_es_drop_retired_settings_test.go` and
 `scripts/remote_alpha_upgrade_es_config_check_test.go`) run `check`,
 `apply`, the in-place check of a migrated host, the automatic rollback, an
 interrupted apply and `rollback` on a host-shaped folder with fake
@@ -6567,7 +6620,11 @@ or a modified build; payload files of another owner or group; a validation
 warning about unreadable TLS files; failures at each step after the backup;
 damaged backups; an `apply` whose terminal hangs up and one whose output
 pipe closes; and `build` with a fake Go against a dirty checkout and build
-info that names another commit or a modified build.
+info that names another commit or a modified build. They run
+`drop-retired-settings` on an `es.json` with and without grants of its own and
+hold the whole file to the old one without the retired settings, ES's own
+`config.Load` to the result, the file's owner and mode, the backup, the lock
+and each refusal.
 `TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS` runs `check`, `apply`, the
 in-place check and `rollback` against a real Nomad agent started on the
 box's own `nomad.hcl` (with a data folder, free ports and the TLS paths under

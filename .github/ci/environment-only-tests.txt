@@ -276,6 +276,13 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSl
 # the step "Test".
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
+# Scripts package: the ES upgrade's drop-retired-settings writes es.json again
+# with the owner and group it had, since ES reads it through its group
+# (scripts/remote_alpha_upgrade_es_drop_retired_settings_test.go). Giving the
+# file to another account needs root, so the test skips itself in the step
+# "Test".
+skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESDropRetiredSettingsKeepsTheOwnerAsRoot
+
 # Scripts package: the AGS upgrade runs the payload's agsconfigcheck as AGS's
 # account with no other groups, never as root
 # (scripts/remote_alpha_upgrade_ags_test.go). Starting a program as another

@@ -68,6 +68,10 @@ path = "/" + url.split("://", 1)[1].split("/", 1)[1]
 with open(os.environ["STUB_CURL_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps({"method": method, "path": path, "body": body, "cert": cert, "key": key}) + "\n")
 
+def requests_of(wanted):
+    with open(os.environ["STUB_CURL_LOG"], encoding="utf-8") as log:
+        return sum(1 for line in log if json.loads(line)["path"] == wanted)
+
 if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_CURL_EXIT"):
     detail = os.environ.get("STUB_SUBMIT_STDERR", "")
     if detail:
@@ -88,15 +92,16 @@ elif path == "/v1/executions:submit":
     else:
         status, answer = 202, {"run_id": "run-0123456789abcdef", "status": "submitted"}
 elif path.endswith("/status"):
-    status, answer = 200, {"status": "terminal", "terminal": True, "exit_code": 0}
-    if os.environ.get("STUB_RUNNING_LOGS"):
+    status, answer = 200, {"status": "terminal", "terminal": True, "exit_code": int(os.environ.get("STUB_EXIT_CODE", "0"))}
+    ended = os.environ.get("STUB_ENDS_AFTER_RUNNING_LOGS") and requests_of(path[:-len("/status")] + "/logs") > 0
+    if os.environ.get("STUB_RUNNING_LOGS") and not ended:
         status, answer = 200, {"status": "running", "terminal": False}
 elif path.endswith("/logs"):
-    with open(os.environ["STUB_CURL_LOG"], encoding="utf-8") as log:
-        logs_requests = sum(1 for line in log if json.loads(line)["path"] == path)
+    logs_requests = requests_of(path)
+    refused_up_to = int(os.environ.get("STUB_LOGS_REFUSED_UP_TO", sys.maxsize))
     if os.environ.get("STUB_RUNNING_LOGS") and logs_requests == 1:
         status, answer = 200, os.environ["STUB_RUNNING_LOGS"]
-    elif os.environ.get("STUB_LOGS_STATUS"):
+    elif os.environ.get("STUB_LOGS_STATUS") and logs_requests <= refused_up_to:
         status = int(os.environ["STUB_LOGS_STATUS"])
         answer = os.environ.get("STUB_LOGS_BODY", "")
     else:
@@ -315,6 +320,7 @@ type executeLoopSummary struct {
 	FailedPhase          string `json:"failed_phase"`
 	FailureCategory      string `json:"failure_category"`
 	ErrorCode            string `json:"error_code"`
+	HTTPStatus           int    `json:"http_status"`
 	NextStep             string `json:"next_step"`
 	ArtifactDigest       string `json:"artifact_digest"`
 	IntentDigest         string `json:"intent_digest"`
