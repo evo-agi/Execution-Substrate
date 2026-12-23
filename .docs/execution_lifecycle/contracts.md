@@ -1286,8 +1286,10 @@ one record can then have entries of more than one.
   could not store, until it has stored one again. When the disk had no room for
   that entry, ES is ready again as soon as there is room: to see that, each `GET
   /health` until then writes a file of 64 KiB to `state.dir`, syncs it and removes
-  it. ES notices a disk without room at the first entry it cannot store, not
-  before.
+  it. That file is not the database, so `GET /health` does not see a limit that
+  stops only the database from growing, such as a limit on the size of a file for
+  the ES process: ES is then ready while it refuses every request. ES notices a
+  disk without room at the first entry it cannot store, not before.
 - A caller that leaves before the answer does not keep its request out of the
   record.
 
