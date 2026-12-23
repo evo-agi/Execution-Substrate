@@ -89,8 +89,18 @@ elif path == "/v1/executions:submit":
         status, answer = 202, {"run_id": "run-0123456789abcdef", "status": "submitted"}
 elif path.endswith("/status"):
     status, answer = 200, {"status": "terminal", "terminal": True, "exit_code": 0}
+    if os.environ.get("STUB_RUNNING_LOGS"):
+        status, answer = 200, {"status": "running", "terminal": False}
 elif path.endswith("/logs"):
-    status, answer = 200, "STUB-WORKLOAD-LOG\n"
+    with open(os.environ["STUB_CURL_LOG"], encoding="utf-8") as log:
+        logs_requests = sum(1 for line in log if json.loads(line)["path"] == path)
+    if os.environ.get("STUB_RUNNING_LOGS") and logs_requests == 1:
+        status, answer = 200, os.environ["STUB_RUNNING_LOGS"]
+    elif os.environ.get("STUB_LOGS_STATUS"):
+        status = int(os.environ["STUB_LOGS_STATUS"])
+        answer = os.environ.get("STUB_LOGS_BODY", "")
+    else:
+        status, answer = 200, "STUB-WORKLOAD-LOG\n"
 elif path.endswith(":cancel") and method == "POST":
     status, answer = 200, {"status": "cancel_requested"}
 text = answer if isinstance(answer, str) else json.dumps(answer)

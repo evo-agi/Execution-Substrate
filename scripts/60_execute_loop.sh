@@ -838,13 +838,13 @@ while true; do
       409)
         ;;
       404)
-        write_phase_http_error "logs" "${logs_http}" "${LOGS_PATH}" "execution logs not found"
+        write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "execution logs not found"
         ;;
       503)
-        write_phase_http_error "logs" "${logs_http}" "${LOGS_PATH}" "execution logs unavailable"
+        write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "execution logs unavailable"
         ;;
       *)
-        write_phase_http_error "logs" "${logs_http}" "${LOGS_PATH}" "unexpected logs response"
+        write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "unexpected logs response"
         ;;
     esac
 
@@ -864,13 +864,13 @@ while true; do
       fi
       ;;
     404)
-      write_phase_http_error "logs" "${logs_http}" "${LOGS_PATH}" "execution logs not found"
+      write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "execution logs not found"
       ;;
     503)
-      write_phase_http_error "logs" "${logs_http}" "${LOGS_PATH}" "execution logs unavailable"
+      write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "execution logs unavailable"
       ;;
     *)
-      write_phase_http_error "logs" "${logs_http}" "${LOGS_PATH}" "unexpected logs response"
+      write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "unexpected logs response"
       ;;
   esac
 

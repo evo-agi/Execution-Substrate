@@ -137,6 +137,9 @@ client_troubleshooting_reference() {
 client_next_step_for_category() {
   local category=$1
   local phase=${2:-}
+  # An optional cause narrows a category whose advice depends on its code:
+  # the HTTP service code logs_unavailable, or curl_certificate_verify.
+  local cause=${3:-}
   local reference
   local diagnostics
 
@@ -154,7 +157,11 @@ client_next_step_for_category() {
       printf '%s\n' "Re-run scripts/01_bringup.sh check, then confirm ES_CONFIG.runtime_config.workload_zone_vault_config_ref.digest points at a readable ARS JSON blob. ${diagnostics} ${reference}"
       ;;
     "$(client_category_readiness)")
-      printf '%s\n' "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying ${phase}. ${diagnostics} ${reference}"
+      if [[ "${cause}" == "logs_unavailable" ]]; then
+        printf '%s\n' "The run has not started yet or its logs are gone: check the run's status, and ask again once it runs. ${diagnostics} ${reference}"
+      else
+        printf '%s\n' "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying ${phase}. ${diagnostics} ${reference}"
+      fi
       ;;
     "$(client_category_substrate)")
       printf '%s\n' "Re-run scripts/01_bringup.sh check, then verify Docker, required runtime-profile images, Nomad leader/client readiness, and ES submit config before retrying ${phase}. ${diagnostics} ${reference}"
@@ -163,7 +170,11 @@ client_next_step_for_category() {
       printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"
       ;;
     "$(client_category_input)")
-      printf '%s\n' "Check request JSON, env vars, readable file paths, and run_id values before retrying ${phase}. For artifact_fact_conflict, retrying unchanged is refused again: the artifact registry keeps the first registration of an artifact digest, and the digest comes from the payload, the artifact type, the intent digest and the publisher, so only your own earlier publication of the same artifact holds it. Publish under a new intent digest, or change the payload or the artifact type. Use the artifact already registered only if its signed claims are the ones you need; if ES refused it, publish under a new intent digest. ${diagnostics} ${reference}"
+      if [[ "${cause}" == "curl_certificate_verify" ]]; then
+        printf '%s\n' "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator. Retry ${phase} once the certificate verifies. ${diagnostics} ${reference}"
+      else
+        printf '%s\n' "Check request JSON, env vars, readable file paths, and run_id values before retrying ${phase}. For artifact_fact_conflict, retrying unchanged is refused again: the artifact registry keeps the first registration of an artifact digest, and the digest comes from the payload, the artifact type, the intent digest and the publisher, so only your own earlier publication of the same artifact holds it. Publish under a new intent digest, or change the payload or the artifact type. Use the artifact already registered only if its signed claims are the ones you need; if ES refused it, publish under a new intent digest. ${diagnostics} ${reference}"
+      fi
       ;;
     "$(client_category_policy)")
       printf '%s\n' "ES admission policy does not permit this run as requested, so retrying ${phase} unchanged is refused again. For network_access_not_granted, no workload grant in ES configuration (admission_policy.workload_grants) matches this run, or the one that matches grants no egress lane: a grant must name exactly the artifact's publisher, your ES caller, the signer key ID, the artifact type and the runtime profile, and grant an egress lane. Only the operator can add or change one, so ask them, or publish the artifact again without network access under a new intent digest and run that one: under the same intent digest that publish is refused with artifact_fact_conflict, because the registry keeps the first registration, which is the artifact ES just refused. For a content denial, change the script or command. ${diagnostics} ${reference}"
@@ -335,20 +346,36 @@ client_run_request() {
   printf -v "${status_var}" '%s' "${http_status}"
 }
 
+client_transport_failure_is_certificate_verify_failure() {
+  local curl_exit=$1
+
+  case "${curl_exit}" in
+    51|60|77)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 client_category_for_transport_failure() {
   local curl_exit=$1
   local stderr_path=$2
   local detail
 
   detail="$(client_trimmed_file "${stderr_path}")"
+  if client_transport_failure_is_certificate_verify_failure "${curl_exit}"; then
+    client_category_input
+    return 0
+  fi
+
   case "${curl_exit}" in
-    35|51|58|60|77)
+    35|58)
       client_category_auth
       return 0
       ;;
   esac
 
-  if [[ "${detail}" == *"certificate"* || "${detail}" == *"SSL"* || "${detail}" == *"tls"* || "${detail}" == *"TLS"* ]]; then
+  if client_transport_failure_has_certificate_tls_alert "${curl_exit}" "${detail}"; then
     client_category_auth
     return 0
   fi
@@ -390,7 +417,7 @@ client_category_for_http_failure() {
     invalid_request|invalid_run_id|unsupported_execution_mode|unsupported_artifact_type|unsupported_capabilities|mount_conflict|execution_not_found|artifact_fact_conflict)
       client_category_input
       ;;
-    artifact_evidence_not_found|artifact_evidence_invalid|artifact_evidence_unavailable|signer_not_allowed|signer_revoked|artifact_revoked|payload_unavailable|mount_artifact_invalid)
+    artifact_evidence_not_found|artifact_evidence_invalid|signer_not_allowed|signer_revoked|artifact_revoked|mount_artifact_invalid)
       client_category_trust
       ;;
     network_access_not_granted|workload_identity_not_granted|destructive_shell_command_denied|configured_static_script_content_denied)
@@ -402,7 +429,7 @@ client_category_for_http_failure() {
     execution_runtime_unavailable|submission_failed)
       client_category_substrate
       ;;
-    logs_unavailable|artifact_registry_unavailable|publish_failed)
+    logs_unavailable|artifact_registry_unavailable|publish_failed|artifact_evidence_unavailable|payload_unavailable|trust_model_unavailable)
       client_category_readiness
       ;;
     *)
@@ -493,7 +520,7 @@ client_next_step_for_http_failure() {
     client_next_step_for_submit_ambiguity "${category}"
     return 0
   fi
-  client_next_step_for_category "${category}" "${phase}"
+  client_next_step_for_category "${category}" "${phase}" "${code}"
 }
 
 client_next_step_for_transport_failure() {
@@ -504,6 +531,10 @@ client_next_step_for_transport_failure() {
 
   if client_transport_failure_may_have_started_submit "${phase}" "${curl_exit}" "${detail}"; then
     client_submit_ambiguity_next_step "${category}" "No answer to submit arrived, so ES may have started this run."
+    return 0
+  fi
+  if client_transport_failure_is_certificate_verify_failure "${curl_exit}"; then
+    client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify"
     return 0
   fi
   client_next_step_for_category "${category}" "${phase}"
