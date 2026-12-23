@@ -91,6 +91,7 @@ func TestAgentRuntimeProfileImageMustBePinnedByDigestAlone(t *testing.T) {
 		"localhost:5000/agent" + digest,
 		"10.0.0.7:5000/agent" + digest,
 		"Registry.Example/a/b/c__d.e-f--g_h" + digest,
+		strings.Repeat("a", 255) + digest,
 	} {
 		if !isDigestPinnedImage(image) {
 			t.Errorf("isDigestPinnedImage(%q) = false, want true", image)
@@ -108,6 +109,7 @@ func TestAgentRuntimeProfileImageMustBePinnedByDigestAlone(t *testing.T) {
 		"agent" + digest + digest,
 		" agent" + digest, "agent" + digest + " ", "agent" + digest + "\n", "ag ent" + digest,
 		"Agent" + digest, "registry.example//agent" + digest, "/agent" + digest, "agent/" + digest,
+		"team/agent:v1" + digest, "registry.example/team/agent:v1" + digest, "team/Agent" + digest, "agent-" + digest, "team./agent" + digest, "agent_/one" + digest,
 		"registry.example/../agent" + digest, "https://registry.example/agent" + digest,
 		"registry.example:/agent" + digest, "registry.example:123456/agent" + digest,
 		"${attr.unique.hostname}/agent" + digest, "agent\x00" + digest,

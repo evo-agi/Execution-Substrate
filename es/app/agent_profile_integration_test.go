@@ -257,6 +257,67 @@ func TestAgentRunOnRealNomadAndDocker(t *testing.T) {
 	})
 }
 
+// TestSupervisorStartsNothingInAContainerThatIsNotCutOff starts ES's
+// supervisor the way an agent run does, as root in a container, where the
+// container breaks one of the promises made to such a run.
+func TestSupervisorStartsNothingInAContainerThatIsNotCutOff(t *testing.T) {
+	requireHealthyDockerDaemon(t)
+	rootDir := newExecutionWorkspaceTempDir(t, "es-supervisor-")
+	platformDir := filepath.Join(rootDir, "run", "platform")
+	stagedDir := filepath.Join(rootDir, "staged")
+	for _, dir := range []string{platformDir, stagedDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	supervisor := buildRuntimeSupportBinary(t, platformDir)
+	const workloadRan = "THE WORKLOAD RAN"
+	if err := os.WriteFile(filepath.Join(stagedDir, "artifact.tar.gz"), buildArchiveFromScript(t, "#!/bin/sh\necho "+workloadRan+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name string
+		// options are what this container has beyond a good one.
+		options []string
+		// refusal is the supervisor's error, "" for a container it accepts.
+		refusal string
+	}{
+		{"cut off", []string{"--tmpfs", "/secrets"}, ""},
+		{"identity endpoint", []string{"--tmpfs", "/secrets", "--env", "EXEC_WORKLOAD_IDENTITY_ENDPOINT=unix:///x"}, "must not have the environment variable EXEC_WORKLOAD_IDENTITY_ENDPOINT"},
+		{"Vault address", []string{"--tmpfs", "/secrets", "--env", "VAULT_ADDR=https://vault.internal:8200"}, "must not have the environment variable VAULT_ADDR"},
+		{"no folder to close", nil, "close directory to workload: lstat /secrets: no such file or directory"},
+		{"folder of the workload user", []string{"--tmpfs", "/secrets:uid=10000"}, "close directory to workload: /secrets belongs to the workload user 10000"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			arguments := append([]string{
+				"run", "--rm", "--network", "none", "--user", "0:0",
+				"--entrypoint", "/execution/run/platform/" + filepath.Base(supervisor),
+				"--volume", filepath.Join(rootDir, "run") + ":/execution/run",
+				"--volume", stagedDir + ":/execution/staged:ro",
+				"--env", "EXEC_RUN_ID=run-0123456789abcdef",
+				"--env", "EXEC_PLATFORM_STATE_OWNER_SCHEMA=v1",
+				"--env", "EXEC_PLATFORM_STATE_OWNER_UID=" + strconv.Itoa(os.Geteuid()),
+				"--env", "EXEC_PLATFORM_STATE_OWNER_GID=" + strconv.Itoa(os.Getegid()),
+			}, test.options...)
+			arguments = append(arguments, "alpine:3.20",
+				"supervisor",
+				"--payload-archive", "/execution/staged/artifact.tar.gz",
+				"--work-dir", "/execution/run/work",
+				"--result-dir", "/execution/run/result",
+				"--entrypoint", "/execution/run/work/entrypoint",
+				"--no-identity", "--closed-dir", "/secrets", "--")
+			output, err := exec.Command("docker", arguments...).CombinedOutput()
+			if ran := strings.Contains(string(output), workloadRan); ran != (test.refusal == "") {
+				t.Fatalf("the workload ran = %t: %v\n%s", ran, err, output)
+			}
+			if (err == nil) != (test.refusal == "") || !strings.Contains(string(output), test.refusal) {
+				t.Fatalf("supervisor: %v, want %q\n%s", err, test.refusal, output)
+			}
+		})
+	}
+}
+
 func submitAgentRun(t *testing.T, stack *submitStack, mode string, timeoutSeconds int) admission.SubmitResult {
 	t.Helper()
 	response := submitExecutionRequest(t, stack, mustMarshalJSON(t, admission.PrepareRequest{
