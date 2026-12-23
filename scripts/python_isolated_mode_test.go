@@ -61,10 +61,6 @@ var pythonMentionsThatRunNothing = map[string][]string{
 	"scripts/remote_alpha_operator_healthcheck_tls_status_noninteractive.py": {
 		`REMOTE_PYTHON = "/usr/bin/python3"`,
 	},
-	// An error message.
-	"scripts/remote_alpha_runtime_identity_helper_summary.sh": {
-		`echo "python3 is required" >&2`,
-	},
 }
 
 var pythonRequireCommandArgument = regexp.MustCompile(`(?:^|[^A-Za-z0-9_])[A-Za-z0-9_]*require_commands?((?: +[A-Za-z0-9_.-]+)*) +$`)

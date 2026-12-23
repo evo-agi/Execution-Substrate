@@ -923,13 +923,10 @@ var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh": 1,
 	"scripts/internal/remote_alpha_prepare_es_config_tls.sh":          9,
 	"scripts/internal/remote_alpha_stage_es_config_tls_prep.sh":       3,
-	"scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh":  1,
-	"scripts/internal/remote_alpha_vault_workload_auth_check.sh":      2,
 	"scripts/nomad_acl_setup.sh":                                      1,
-	"scripts/remote_alpha_operator.sh":                                10,
+	"scripts/remote_alpha_operator.sh":                                4,
 	"scripts/remote_alpha_rotate_signing_keys.sh":                     2,
 	"scripts/remote_alpha_upgrade_ags.sh":                             2,
-	"scripts/remote_alpha_runtime_identity_helper_summary.sh":         2,
 }
 
 // Red-team section 9 item 5: a source guard. Scripts may not add by-name
@@ -1004,23 +1001,6 @@ func TestServiceFolderStepsChangeOwnersOnlyThroughDescriptors(t *testing.T) {
 	}
 	assertContainsAll(t, "Vault migration apply step", applyStep, "DIR_OPEN_FLAGS", "os.fchown(", "os.fchmod(", "for apply in (False, True):")
 	assertContainsNone(t, "Vault migration helper", migrate, `["chown"`, `["chmod"`, `"-R"`)
-
-	// #35, converted at the #49 sync: the bootstrap's temporary-config step
-	// rewrites Vault's configuration file in a folder the Vault account may
-	// own. It reads the file without following a link and sets the new
-	// file's owner and mode through mkstemp's descriptor.
-	bootstrap := read("internal", "remote_alpha_vault_workload_auth_bootstrap.sh")
-	temporary := docSection(t, bootstrap, "class TemporaryGenerateRootAccess:", "\ndef decode_generated_root_token(")
-	if lines := byPathOwnershipChangeLines(temporary); len(lines) > 0 {
-		t.Errorf("the bootstrap's temporary-config step changes owners or modes by name: %q", lines)
-	}
-	assertContainsAll(t, "bootstrap temporary-config step", temporary, "os.fchown(handle.fileno()", "os.fchmod(handle.fileno()", "read_regular_file_no_follow(path)", "read_regular_file_no_follow(VAULT_CONFIG_PATH)")
-	assertContainsNone(t, "bootstrap temporary-config step", temporary, "read_bytes(", "os.lstat(", "os.stat(")
-	readStep := docSection(t, bootstrap, "def read_regular_file_no_follow(path):", "\n\n\n")
-	assertContainsAll(t, "bootstrap no-follow read", readStep, "os.O_NOFOLLOW", "os.fstat(fd)", "stat.S_ISREG(info.st_mode)", "os.read(fd,")
-	preflight := docSection(t, bootstrap, "def preflight_temporary_generate_root_access():", "\n\n\n")
-	assertContainsAll(t, "bootstrap temporary-config preflight", preflight, "read_regular_file_no_follow(path)")
-	assertContainsNone(t, "bootstrap temporary-config preflight", preflight, "read_bytes(")
 }
 
 // Audit 03 of PR #49 (2026-11-24) added the four tests below.

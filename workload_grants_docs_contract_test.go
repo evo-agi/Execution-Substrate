@@ -302,7 +302,6 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 	remoteAlpha := compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"))
 	assertContainsAll(t, "remote alpha F1 pointers", remoteAlpha,
 		"F1 keeps its container rules as a second wall under the egress lanes",
-		"replaces it with one entry per named workload, selected by a Docker container label and `unix:uid:0`, and one Vault role and policy per name.",
 	)
 }
 
@@ -375,8 +374,6 @@ var f1StatusSentences = []struct {
 	{".docs/system_overview/contracts.md", "WI-3e brings identities to ES; until then this section describes current behavior.",
 		[]string{"identity grants (WI-3e)"}},
 	{".docs/system_overview/contracts.md", "A run gets one only through a workload grant that names an identity, and ES refuses a configuration with such a grant until WI-3e.",
-		[]string{"identity grants (WI-3e)"}},
-	{".docs/system_overview/remote_supported_host_alpha.md", "It lands with WI-3, with a box run and scripted rollback.",
 		[]string{"identity grants (WI-3e)"}},
 	{".docs/system_overview/runtime_identity_handoff.md", "This part is implemented: WI-3b landed it, and until WI-3e it holds for every run, because no rule can name an identity (`.docs/execution_lifecycle/contracts.md`, section 14).",
 		[]string{"identity grants (WI-3e)"}},

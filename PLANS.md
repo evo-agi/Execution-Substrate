@@ -176,9 +176,8 @@ Current bounded implementation status:
 - `scripts/72_supported_local_setup.sh` prepares the supported-local proof environment. No host is qualified for this path now; CI runs the setup against a real Nomad and Docker.
 - The named bounded slice rules `SUPPORTED-LOCAL-ROOT-OWNER-01`, `R14-ROOT-CUSTODY-01`, `GENERIC-ES-LAUNCHER-USER-01` and `GENERIC-SERVICE-LAUNCHER-USER-01`, for the supported-local execution roots and the users the bring-up launchers run as, are in [`.docs/standing_rules/host_and_runtime_boundary.md`](.docs/standing_rules/host_and_runtime_boundary.md#supported-local-execution-roots-and-launcher-users).
 - The supported single-node Nomad baseline disables Nomad Docker image garbage collection through the explicit Docker plugin block's `gc { image = false }` (formerly `client.options["docker.cleanup.image"]="false"`; the same plugin block now also refuses privileged containers and limits capabilities, and the client enables only the Docker driver), so local images outlive the runs that use them. This is a bounded slice rule for local image durability, not a general registry or image-cache architecture.
-- Remote Supported-Host Alpha may now extend the narrower helper-install proof with a separate host-local Vault/workload-auth proof slice: install a single-node Alpha/internal Vault system service on the remote Linux host, constrain it to the helper SPIFFE identity JWT path needed by future ES runtime identity, and record only non-secret host evidence without claiming `runtime_profile_ready`, `submit_ready`, `es_services_healthy`, `producer_contract_compatible`, or retained-result readiness.
 - Remote Supported-Host Alpha callers may have their own `user/<name>` identity (remote_supported_host_alpha.md, "Remote Alpha User Caller Identities").
-- Remote Supported-Host Alpha may now also use one separate operator-owned Vault service-user migration helper slice: default `check_only`, require explicit `--apply`, stay bounded to the dedicated Vault service account, the Vault systemd drop-in, and the minimum config/storage/log/audit/TLS ownership or readability changes needed for Vault, record backup plus rollback evidence before mutation, and run honest post-apply Vault plus ES health or contract checks. That helper must preserve workload-side Vault JWT login, the ES-owned `EXEC_WORKLOAD_IDENTITY_ENDPOINT` handoff, and the no-ES-Vault-token-brokerage rule; it does not claim `runtime_profile_ready`, `submit_ready`, Vault production readiness, governed execution proof, full ES/runtime de-root, full Nomad client de-root, or SPIRE redesign.
+- Remote Supported-Host Alpha may now also use one separate operator-owned Vault service-user migration helper slice: default `check_only`, require explicit `--apply`, stay bounded to the dedicated Vault service account, the Vault systemd drop-in, and the minimum config/storage/log/audit/TLS ownership or readability changes needed for Vault, record backup plus rollback evidence before mutation, and run honest post-apply Vault plus ES health or contract checks. That helper must preserve the no-ES-Vault-token-brokerage rule; it does not claim `runtime_profile_ready`, `submit_ready`, Vault production readiness, governed execution proof, full ES/runtime de-root, full Nomad client de-root, or SPIRE redesign.
 - Remote Supported-Host Alpha may now also use one operator-owned SPIRE agent bootstrap-trust and recovery helper, `scripts/remote_alpha_spire_agent.sh` (`status`, `pin`, `recover`, `refresh`; all but `status` change nothing without `--apply`). `pin` replaces the agent's `insecure_bootstrap` with a `trust_bundle_path` file exported over the SPIRE server admin socket, adds a boot-time rule for the SPIRE runtime directories, and installs a sandboxed root timer running `refresh` every 6 hours from a root-owned helper copy, so the file follows the server's CA rotation (certificates are parsed as the SPIRE account); `recover` re-attests an agent whose join-token SVID expired with a fresh single-use token kept off command lines and output. It changes no ES, AGS, ARS or EGS contract, no SPIRE registration model and no Vault configuration, and it does not make join-token attestation self-healing; that, expiry alerting and a reproducible host SPIRE setup remain later work. The contract is in `.docs/system_overview/remote_supported_host_alpha.md`, section "Remote SPIRE Agent Bootstrap Trust And Recovery Helper".
 - Remote Supported-Host Alpha may now also use one existing-host migration contract, `scripts/remote_alpha_upgrade_es.sh` (`build`, `check`, `apply`, `rollback`). It moves the box from where ES PR #54's upgrade left it (ES built from `16cbf739`, Nomad enforcing ACLs on plain HTTP) to one named `trunk_dev` commit with Nomad's API and RPC only on TLS 1.3: it issues Nomad's TLS material with the `nomad_tls` functions of `scripts/70_linux_setup.sh`, adds that script's `tls` block to `nomad.hcl`, reruns `scripts/nomad_acl_setup.sh` (`provision`, then `placement`) over HTTPS, adds the Nomad TLS keys and the server key's pin to `es.json` after the new ES's own `config.Load` accepts the result, installs the binaries, verifies with `scripts/internal/nomad_tls_identity.py`, and puts its backup back on any failure. It reads the host's shape part by part first: a box it already moved is only verified and left unchanged, and any other shape is refused with each part's state named. It does not redeploy AGS, ARS or EGS. It does not reopen the retired writable-state and service-user family, and other old or nonempty hosts stay blocked. The contract is in `.docs/system_overview/remote_supported_host_alpha.md`, section "Remote ES Upgrade And Nomad HTTPS".
 - The accepted Remote Alpha retirement/retain-staging tranche retires the six existing-host ES writable-state, ES service-user, ownership, staging, rollback-generation, and old-root-planning helper implementations. Their fixed fail-closed tombstones produce no evidence and the unchanged public wrappers only delegate to those tombstones. Archived v1 artifacts are historical evidence only, no live operator route parses or projects them, and no v2 replacement exists for that retired family. This retirement does not apply to unrelated Remote Alpha Vault, TLS, runtime-identity, governance, operator-healthcheck, recovery, or Vault service-user routes; the unrelated current EGS hardening v2 schema also remains current.
@@ -577,7 +576,7 @@ one section each:
   with its boundary posture matrix and posture checker
 - [Current Remote Alpha ES Config/TLS Ownership Prep Slice](.docs/standing_rules/host_and_runtime_boundary.md#current-remote-alpha-es-configtls-ownership-prep-slice)
 - [Current Remote Alpha Host Network Boundary Slice](.docs/standing_rules/host_and_runtime_boundary.md#current-remote-alpha-host-network-boundary-slice),
-  with its host firewall and its P0q workload-auth bootstrap refinements
+  with its host firewall
 
 ## Future ES Privilege-Boundary Design Track
 
@@ -785,8 +784,7 @@ it may document available and future surfaces, print exact Mac-side
 Infrastructure Manager refresh/support-bundle commands, and refuse blocked or
 not-yet-implemented subcommands. It must not route to Remote Alpha helpers,
 run IM collection commands, stage generic remote helpers, invoke sudo or SSH,
-perform Vault reset/unseal behavior, add Vault workload-auth bootstrap, or
-write generated artifacts.
+perform Vault reset/unseal behavior, or write generated artifacts.
 
 P0c, P0d, and P0f are now retired compatibility history. The
 `es-writable-state-readiness-check` and `readiness-session` operator routes no
@@ -811,11 +809,12 @@ through one fixed, path-free, non-echoing, effect-free refusal before file
 access or helper-path initialization; the global secret-option privacy
 prefilter remains first.
 
-The three underlying producer families remain optional owner-local proof
-emitters under their separately documented contracts for this tranche. That
-tranche-local protection neither promotes them to permanent ES architecture nor
-creates an operator compatibility requirement. Their facade compatibility is
-not a Tranche B prerequisite and must not block core ES work. The cutoff does
+The producers of the runtime-identity and Vault workload-auth summaries are gone
+with the identity all runs shared. The Vault service-user migration remains an
+optional owner-local proof emitter under its separately documented contract for
+this tranche. That tranche-local protection neither promotes it to permanent ES
+architecture nor creates an operator compatibility requirement. Its facade
+compatibility is not a Tranche B prerequisite and must not block core ES work. The cutoff does
 not retire or change runtime identity, SPIRE handoff, admission handoff, or
 workload-side Vault product behavior, and it introduces no replacement schema,
 adapter, projection, registry, v2 protocol, or Infrastructure Manager reader.
@@ -855,8 +854,7 @@ parser or dormant compatibility registry remains in the facade.
 ### Remote Alpha operator facade route rules (P0i to P0v)
 
 The current route rules for the Remote Alpha operator facade, P0i to P0m
-(Vault unseal and disposable reset), P0o to P0q (Vault workload-auth bootstrap)
-and P0s to P0v (TLS status, renewal and diagnostics), are in
+(Vault unseal and disposable reset) and P0s to P0v (TLS status, renewal and diagnostics), are in
 [`.docs/standing_rules/remote_alpha_operator_routes.md`](.docs/standing_rules/remote_alpha_operator_routes.md).
 The Remote Alpha access contract v1 (Tranche A) and its reopened access-profile
 and access-status seams, the operator-healthcheck TLS replacement design, the

@@ -140,8 +140,7 @@ Legacy `/var/tmp/execution-substrate-remote-alpha/*tls*summary*.json`, any
 old `*-renew-summary.json`, blocked-candidate protected summaries, and old
 renewal backup directories are historical evidence only. They are not current
 status, fallback readers, or renewal/rollback authority; do not migrate,
-copy, remove, overwrite, or symlink them. P0q retains its separate legacy
-writer contract. P0u privileged legacy use remains held pending its own
+copy, remove, overwrite, or symlink them. P0u privileged legacy use remains held pending its own
 migration or independently reviewed guard. P0v writes no retained remote
 summary. Status records may contain only bounded typed public certificate,
 topology, key-public-match and chain-check classifications, public

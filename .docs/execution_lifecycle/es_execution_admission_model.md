@@ -216,8 +216,8 @@ evidence.
   diagnostics/readiness/status, but do not own runtime identity or Vault
   authority. The `execution_substrate.runtime_profile` annotation remains
   preserved unless an explicit migration/versioning plan exists. Existing
-  workload-auth Remote Alpha helpers remain bounded operator/support surfaces,
-  not ES token brokerage or production Vault readiness.
+  Remote Alpha helpers for SPIRE and Vault remain bounded operator/support
+  surfaces, not ES token brokerage or production Vault readiness.
 - C5 is the focused tests/docs guardrail slice for current
   status/logs/result/cancel compatibility and non-authority posture. C5 is
   guardrail work, not runtime redesign, live proof, or remote validation.
@@ -826,12 +826,11 @@ Infrastructure Manager behavior.
 C4 guardrail tests are intentionally narrow. They may assert runtime identity
 and Vault handoff public DTO exclusions, non-secret `authority_handoff`
 credential-location/configuration metadata, workload-zone Vault config as
-non-secret metadata, `EXEC_WORKLOAD_IDENTITY_ENDPOINT` as the workload-facing
-endpoint contract, and Remote Alpha workload-auth evidence as
-evidence/projection only. They must not redesign runtime identity, Vault
+non-secret metadata, and `EXEC_WORKLOAD_IDENTITY_ENDPOINT` as the
+workload-facing endpoint contract. They must not redesign runtime identity, Vault
 handoff, retained results, lifecycle, Nomad integration, AGS, ARS, Control
 Plane, Infrastructure Manager, or Maintenance Agent behavior, and they must
-not run live Vault, SPIRE, reset/unseal, workload-auth, renewal, CP proof, IM
+not run live Vault, SPIRE, reset/unseal, renewal, CP proof, IM
 refresh, support-bundle, binary deployment, or remote mutation helpers.
 
 C5 guardrail tests are intentionally narrow. They may assert current
@@ -845,7 +844,7 @@ results, runtime identity, Vault handoff, lifecycle, submit, Nomad
 integration, AGS, ARS, Control Plane, Infrastructure Manager, or Maintenance
 Agent behavior. They must not require new sanitization or interpretation of
 raw logs/result payloads, and they must not run live proof, remote
-validation, Vault, SPIRE, reset/unseal, workload-auth, renewal, CP proof, IM
+validation, Vault, SPIRE, reset/unseal, renewal, CP proof, IM
 refresh, support-bundle, binary deployment, or remote mutation helpers.
 
 ## 7. Resolved-plan truth and finite source inventories

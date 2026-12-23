@@ -122,7 +122,7 @@ Milestone 1 boundary posture matrix:
 | --- | --- | --- | --- | --- | --- |
 | Nomad host client/server substrate | `blocker` | The current supported substrate still depends on a pre-managed non-dev Linux Nomad client/server. Upstream least-privilege guidance is to keep Nomad servers as narrow as feasible, but the Linux Nomad client remains a root-managed isolation boundary today and a rootless client is not the current supported/well-tested repo posture. | Supported-host qualification still requires a pre-managed non-dev Nomad baseline, `scripts/01_bringup.sh check` still treats Nomad readiness as an environment gate, and the landed ES happy paths still hand lifecycle authority to Nomad rather than replacing it. | Revisit only if a later separately documented substrate decision proves a supported client posture that does not depend on an unsupported rootless-client assumption while preserving Nomad as lifecycle authority. | Milestone 1 does not claim a rootless Nomad client or full Nomad least-privilege closeout. |
 | SPIRE raw-socket traversal and selector posture | `accepted MVP compatibility edge` | No run has a workload identity, so no run gets the SPIRE Workload API socket. The broad root selector scope matters only on a host that still has the SPIRE entry all runs shared. | `TestNoRunIsHandedAnIdentityOrAVault` in `es/admission` finds no mount from outside a run's own folder in any kind of run. Retired existing-host migration artifacts are historical evidence only and are not current boundary proof. | The last step of WI-3b deletes the shared entry on such a host. WI-3d registers one entry per name instead, for one container label, and keeps the raw SPIRE path private to the helper. | Workloads do not receive the raw SPIRE Workload API socket, and this milestone does not claim final SPIRE selector least privilege. |
-| Vault workload-side auth / workload-zone handoff | `accepted MVP compatibility edge` | No run logs in to Vault today. For a run with an identity, the least-privilege direction is workload-side credential acquisition without ES token brokerage. Where Vault host posture is operator-owned, the intended direction is a dedicated unprivileged Vault service account rather than root, but Milestone 1 does not widen ES contracts into full remote Vault lifecycle authority. | `authority_handoff` reports that the run has no identity, and `scripts/remote_alpha_vault_workload_auth_check.sh` still records bounded host-local evidence about the role all runs shared, with the `readiness_not_claimed.*` vocabulary. | Revisit only if a later documented boundary change keeps workload-side auth intact and preserves the no-token-brokerage rule. | ES does not broker Vault tokens, and Vault/readiness summaries do not by themselves prove runtime-profile readiness or governed execution proof. |
+| Vault workload-side auth / workload-zone handoff | `accepted MVP compatibility edge` | No run logs in to Vault today. For a run with an identity, the least-privilege direction is workload-side credential acquisition without ES token brokerage. Where Vault host posture is operator-owned, the intended direction is a dedicated unprivileged Vault service account rather than root, but Milestone 1 does not widen ES contracts into full remote Vault lifecycle authority. | `authority_handoff` reports that the run has no identity. | Revisit only if a later documented boundary change keeps workload-side auth intact and preserves the no-token-brokerage rule. | ES does not broker Vault tokens, and Vault/readiness summaries do not by themselves prove runtime-profile readiness or governed execution proof. |
 | ES runtime supervisor and helper | `accepted MVP compatibility edge` | The supervisor isolates privileged runtime bootstrap from the long-lived ES service path, but it still starts from root and therefore remains a bounded compatibility edge rather than a full runtime de-root result. No run starts the identity helper today. | Tests of `es/runtimehelper` and of the default profile in `es/app` prove the current fail-closed boundary. | Revisit only if a later redesign re-proves equivalent workload launch, result-path guarantees and, once WI-3e brings it back, runtime identity delivery with a narrower startup privilege model. | Milestone 1 does not claim rootless supervisor startup or full ES/runtime de-root. |
 | Nomad task user | `accepted MVP compatibility edge` | The supervisor still needs task-start `0:0` so it can prepare the run's folders and exec the workload as fixed non-root `10000:10000`. | The landed happy path still uses the current job-spec model, job-spec tests preserve `User: "0:0"`, and the supervisor/workload-boundary tests still depend on that task-start contract. | Revisit only as part of a broader runtime-boundary redesign that re-derives supervisor launch, workload launch, and SPIRE/Vault handoff together. | The current posture is not non-root task launch and not rootless workload orchestration. |
 | Evidence/support artifacts | `accepted MVP compatibility edge` | Privilege-sensitive host evidence collection may still be necessary, but it must stay outside ES/CP authority boundaries and must not backdoor a broader runtime claim. | Remote doctor output, support-bundle summaries, staged-helper records, and apply summaries are all already documented as evidence/projection/provenance only. | Revisit only if later operator tooling reduces privileged collection without weakening the non-authority and non-proof boundary. | Support bundles, readiness reports, and apply summaries are not ES/CP/IM authority and are not governed execution proof by themselves. |
@@ -230,34 +230,3 @@ Workstream F slice F1 land.
   wall under egress lanes: lane networks get its rules, and each workload
   Vault role's bound CIDRs cover the lane subnets.
 
-`Bounded slice rule`: the same tranche refines the P0q workload-auth
-bootstrap helper (INF-04, INF-05, and the root-token half of INF-06):
-
-- role `service_execution` gets `token_ttl` (default `15m`),
-  `token_max_ttl` (default `30m`) and `token_bound_cidrs` (default
-  `172.17.0.0/16`), validated before any prompt;
-- every earlier version and the metadata of both proof paths are deleted
-  before the new value is written;
-- `REMOTE_ALPHA_BOOTSTRAP_AUTHORITY=unseal-key` replaces a standing root
-  token: the helper makes a root token from the single unseal key share,
-  uses it once for a 15-minute orphan token, revokes it with the next
-  request, and revokes the 15-minute token before it exits; SIGINT,
-  SIGTERM, SIGHUP and SIGQUIT wait until the root token is revoked and
-  Vault's configuration is back, and Ctrl-Z (SIGTSTP, SIGTTIN, SIGTTOU)
-  takes effect only then; core dumps are off before anything is read;
-- `REMOTE_ALPHA_BOOTSTRAP_GENERATE_ROOT_ACCESS=temporary-config` adds
-  `enable_unauthenticated_access = ["generate-root"]` to Vault's
-  configuration only for the generate-root step and puts the file back byte
-  for byte through a reload (Vault 2.x refuses unauthenticated generate-root
-  by default), after the root token is revoked; it refuses a Vault that
-  allows generate-root without the file saying so;
-- with the 15-minute token, the helper counts root tokens that never
-  expire, and `REMOTE_ALPHA_BOOTSTRAP_STANDING_ROOT_TOKENS=revoke` revokes
-  them, which is how a run killed by SIGKILL or a power loss is cleaned up;
-- `REMOTE_ALPHA_BOOTSTRAP_PROOF_VALUE=generate` writes a random value nobody
-  sees, which discards the Codex key.
-
-Its validation adds one test against a real local Vault server (raft, TLS,
-one key share; CI installs Vault 2.2.2). It still runs no live box, SSH or
-sudo. These refinements do not make ES a Vault token broker and do not
-change ES public contracts.

@@ -1952,44 +1952,11 @@ replacement v2 schema or current existing-host ownership contract exists for
 that retired ES family. The unrelated current EGS hardening v2 schema is not
 part of this statement.
 
-For the separate Remote Supported-Host Alpha host-local Vault/workload-auth
-slice, the active repo-derived workload-auth values remain:
-
-- JWT auth mount: `jwt`
-- JWT auth role: `service_execution`
-- JWT audience: `vault`
-- bound subject: `spiffe://execution.internal/workload`
-- bound issuer: `spiffe://execution.internal`
-
-That remote slice may use a single-node Alpha/internal Vault system service
-instead of the supported-local proof-scoped Vault dev/test target, but any
-root-token, unseal, or other privileged bootstrap material must remain root-only
-on the remote host and must not be copied into repo proof workspaces,
-support-bundle summaries, Control Plane artifacts, or Infrastructure Manager
-`.out`.
-
-The repo-owned host-local check path for that remote slice is
-`scripts/remote_alpha_vault_workload_auth_check.sh`. It must be run as root,
-typically through `sudo`, and it writes the bounded host-local summary
-`execution-substrate.remote-alpha.vault-workload-auth-summary.v1` to
-`/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-summary.json`.
-That check validates the current workload-zone Vault config file at
-`/etc/execution-substrate/vault/workload-zone-vault-config.json` against the
-repo-owned workload-zone Vault config shape, records only bounded metadata, and
-must not print or persist JWT-SVIDs, Vault client tokens, root tokens, unseal
-keys, private keys, or secret payloads. Its output is not ES `/health`, not
-submit readiness, and not a producer-contract or retained-result claim.
-The current required auth smoke in that host-local check is JWT fetch, Vault
-JWT login, Vault token self-lookup over the documented `GET
-/auth/token/lookup-self` path, one bounded proof read at
-`proof-secrets/data/runtime-identity-vault-login`, one exact proof-runtime
-secret read at `proof-secrets/data/codex-runtime-profile` for field `api_key`,
-and self-revoke. The exact proof-runtime secret check records only bounded
-metadata such as path, field name, field presence, field non-empty status, and
-field shape; it must not print or persist the field value. The check records
-those requirements explicitly in summary metadata so a passing
-`vault_workload_auth_smoke` cannot silently ignore a failed or skipped required
-step.
+A Remote Supported-Host Alpha host may have a single-node Alpha/internal Vault
+as a system service. Its root token, unseal material and other privileged setup
+material must remain root-only on that host and must not be copied into repo
+proof workspaces, support-bundle summaries, Control Plane artifacts, or
+Infrastructure Manager `.out`.
 
 For the separate Remote Supported-Host Alpha host-local Vault service-user
 migration slice, the repo-owned public wrapper is

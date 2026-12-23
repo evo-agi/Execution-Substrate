@@ -99,8 +99,8 @@ ES runtime handoff boundaries. IM and Maintenance Agent may report
 diagnostics/readiness/status, but do not own runtime identity or Vault
 authority. The `execution_substrate.runtime_profile` annotation remains
 preserved unless an explicit migration/versioning plan exists. Existing
-workload-auth Remote Alpha helpers remain bounded operator/support surfaces,
-not ES token brokerage or production Vault readiness.
+Remote Alpha helpers for SPIRE and Vault remain bounded operator/support
+surfaces, not ES token brokerage or production Vault readiness.
 
 C5 is the focused tests/docs guardrail slice for current
 status/logs/result/cancel compatibility and non-authority posture. C5 is

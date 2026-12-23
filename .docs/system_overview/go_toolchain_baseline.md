@@ -109,7 +109,7 @@ only on macOS and runs no test. Another step fails when `gofmt -l .` names a
 file or exits with an error, so every Go file of the repository, whatever its
 build constraints, has to be as `gofmt` of that Go version writes it.
 
-Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and
+Before the tests, the workflow installs Nomad 2.1.1 and
 SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256
 values, and pulls the container images that the tests run by reviewed digest.
 It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker

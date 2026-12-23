@@ -140,8 +140,8 @@ ES runtime handoff boundaries. IM and Maintenance Agent may report
 diagnostics/readiness/status, but do not own runtime identity or Vault
 authority. The `execution_substrate.runtime_profile` annotation remains
 preserved unless an explicit migration/versioning plan exists. Existing
-workload-auth Remote Alpha helpers remain bounded operator/support surfaces,
-not ES token brokerage or production Vault readiness.
+Remote Alpha helpers for SPIRE and Vault remain bounded operator/support
+surfaces, not ES token brokerage or production Vault readiness.
 
 Milestone 1 boundary posture matrix:
 
@@ -149,7 +149,7 @@ Milestone 1 boundary posture matrix:
 | --- | --- | --- | --- | --- | --- |
 | Nomad host client/server substrate | `blocker` | Remote Alpha still depends on a pre-managed non-dev Linux Nomad client/server. Upstream least-privilege guidance is to keep Nomad servers as narrow as feasible, but the Linux Nomad client remains a root-managed isolation boundary today and a rootless client is not the current supported/well-tested repo posture. | Remote Alpha doctor vocabulary still treats `nomad_ready` as an environment gate, the supported-path docs still require a pre-managed Nomad baseline, and the landed ES happy paths still hand lifecycle authority to Nomad. | Revisit only if a later separately documented substrate decision proves a supported client posture that does not depend on an unsupported rootless-client assumption while preserving Nomad as lifecycle authority. | Milestone 1 does not claim a rootless Nomad client or full Nomad least-privilege closeout. |
 | SPIRE raw-socket traversal and selector posture | `accepted MVP compatibility edge` | No run has a workload identity, so no run gets the SPIRE Workload API socket. The broad root selector scope matters only on a host that still has the SPIRE entry all runs shared. | `TestNoRunIsHandedAnIdentityOrAVault` in `es/admission` finds no mount from outside a run's own folder in any kind of run. Retired existing-host migration artifacts are historical evidence only and are not current boundary proof. | The last step of WI-3b deletes the shared entry on such a host. WI-3d registers one entry per name instead, for one container label, and keeps the raw SPIRE path private to the helper. | Workloads do not receive the raw SPIRE Workload API socket, and this milestone does not claim final SPIRE selector least privilege. |
-| Vault workload-side auth / workload-zone handoff | `accepted MVP compatibility edge` | No run logs in to Vault today. For a run with an identity, the least-privilege direction is workload-side credential acquisition without ES token brokerage. Where Vault host posture is operator-owned, the intended direction is a dedicated unprivileged Vault service account rather than root, but Milestone 1 does not widen ES contracts into full remote Vault lifecycle authority. | `authority_handoff` reports that the run has no identity, and `sudo scripts/remote_alpha_vault_workload_auth_check.sh` still records bounded host-local evidence about the role all runs shared, with the `readiness_not_claimed.*` vocabulary. | Revisit only if a later documented boundary change keeps workload-side auth intact and preserves the no-token-brokerage rule. | ES does not broker Vault tokens, and Vault/readiness summaries do not by themselves prove runtime-profile readiness or governed execution proof. |
+| Vault workload-side auth / workload-zone handoff | `accepted MVP compatibility edge` | No run logs in to Vault today. For a run with an identity, the least-privilege direction is workload-side credential acquisition without ES token brokerage. Where Vault host posture is operator-owned, the intended direction is a dedicated unprivileged Vault service account rather than root, but Milestone 1 does not widen ES contracts into full remote Vault lifecycle authority. | `authority_handoff` reports that the run has no identity. | Revisit only if a later documented boundary change keeps workload-side auth intact and preserves the no-token-brokerage rule. | ES does not broker Vault tokens, and Vault/readiness summaries do not by themselves prove runtime-profile readiness or governed execution proof. |
 | ES runtime supervisor and helper | `accepted MVP compatibility edge` | The supervisor isolates privileged runtime bootstrap from the long-lived ES service path, but it still starts from root and therefore remains a bounded compatibility edge rather than a full runtime de-root result. No run starts the identity helper today. | Tests of `es/runtimehelper` and of the default profile in `es/app` prove the current fail-closed boundary. | Revisit only if a later redesign re-proves equivalent workload launch, result-path guarantees and, once WI-3e brings it back, runtime identity delivery with a narrower startup privilege model. | Milestone 1 does not claim rootless supervisor startup or full ES/runtime de-root. |
 | Nomad task user | `accepted MVP compatibility edge` | The supervisor still needs task-start `0:0` so it can prepare the run's folders and exec the workload as fixed non-root `10000:10000`. | The landed happy path still uses the current job-spec model, job-spec tests preserve `User: "0:0"`, and the supervisor/workload-boundary tests still depend on that task-start contract. | Revisit only as part of a broader runtime-boundary redesign that re-derives supervisor launch, workload launch, and SPIRE/Vault handoff together. | The current posture is not non-root task launch and not rootless workload orchestration. |
 | Evidence/support artifacts | `accepted MVP compatibility edge` | Privilege-sensitive host evidence collection may still be necessary, but it must stay outside ES/CP authority boundaries and must not backdoor a broader runtime claim. | Remote doctor output, support-bundle summaries, staged-helper records, apply summaries, and the combined readiness report are all already documented as evidence/projection/provenance only. | Revisit only if later operator tooling reduces privileged collection without weakening the non-authority and non-proof boundary. | Support bundles, readiness reports, and apply summaries are not ES/CP/IM authority and are not governed execution proof by themselves. |
@@ -342,9 +342,11 @@ Classification:
 ES product architecture leads this boundary. Operator-facade compatibility is
 not a product invariant merely because it was implemented, and compatibility
 for the retired runtime-identity, Vault workload-auth, and Vault service-user
-artifact families is not a Tranche B prerequisite. Their producer scripts are
-optional owner-local proof emitters for this tranche, not operator contracts or
-permanent architecture. The cutoff does not retire or change the underlying ES
+artifact families is not a Tranche B prerequisite. The runtime-identity and
+Vault workload-auth producer scripts are gone with the identity all runs
+shared. The Vault service-user migration is an optional owner-local proof
+emitter for this tranche, not an operator contract or permanent architecture.
+The cutoff does not retire or change the underlying ES
 runtime-identity, SPIRE, admission-handoff, or workload-side Vault product
 boundaries.
 
@@ -402,53 +404,8 @@ Current implementation/design status through P0v and the accepted retirement:
   route, `recovery-session vault-reset-disposable --ssh-target <target>
   --execute-reset --interactive-tty`, with static and fake SSH/SCP validation
   only. P0m does not run live SSH, sudo, Vault, reset, unseal, execute-reset,
-  Infrastructure Manager refresh, support-bundle collection, CP proof,
-  workload-auth live checks, runtime identity generation, or network-dependent
-  integration tests.
-- P0n's former Mac-side workload-auth checker staging route is retired. The
-  direct owner-local workload-auth producer and its independent consumers are
-  unchanged, but the operator facade no longer initializes, stages, invokes,
-  ingests, discovers, aggregates, or projects that artifact family.
-- P0o adds one safe local/print-only post-reset Vault workload-auth bootstrap
-  planning surface, `recovery-session vault-workload-auth-bootstrap
-  [--help|--plan|--inventory]`. It performs no live bootstrap, no SSH, no sudo,
-  no Vault command, no root-token prompt, no proof secret creation, no
-  workload-auth check, no reset/unseal, no IM execution, no support-bundle
-  collection, no CP proof, and no runtime identity generation.
-- P0p is design/static-test prep only for the future secret-sensitive execution
-  route, `recovery-session vault-workload-auth-bootstrap --ssh-target <target>
-  --execute-bootstrap --interactive-tty`. It defines the helper, prompt,
-  summary, flag, boundary, and fake/static-test contract for a later
-  implementation slice, but it implements no helper, no staging, no Vault
-  writes, no root-token or proof-secret prompt, no workload-auth check, no
-  reset/unseal, no IM/support-bundle/CP/runtime-identity execution, no summary,
-  and no live validation.
-- P0q implements exactly that secret-sensitive workload-auth bootstrap helper,
-  Mac-side recovery-session route, and bounded remote filesystem preparation
-  for the bootstrap summary path, with static and fake tests only:
-  `recovery-session vault-workload-auth-bootstrap --ssh-target <target>
-  --execute-bootstrap --interactive-tty`, plus
-  `recovery-session vault-workload-auth-bootstrap --ssh-target <target>
-  --prepare-summary-path --interactive-tty`. P0q stages only
-  `scripts/remote_alpha_vault_workload_auth_bootstrap.sh` and
-  `scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh`, preserves
-  their public/internal relative layout, invokes only the staged public helper
-  over `ssh -tt`, obtains Vault bootstrap authority and proof secret values
-  only from the visible/silent remote helper TTY prompt, uses an in-process
-  Vault API client rather than `VAULT_TOKEN` or `vault login`, writes only the
-  remote non-secret summary at
-  `/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json`,
-  copies no summary back to Mac `.out`, captures no transcript, and keeps
-  workload-auth checks, reset/unseal, IM refresh, support bundles, CP proof,
-  and runtime identity work separate. The `--prepare-summary-path` form is
-  OS/filesystem preparation only: it prepares the remote summary directory,
-  bootstrap summary file ownership/mode when needed, and same-directory temp
-  writability before any helper staging or Vault/root/proof prompt.
-- P0r's former Mac-side runtime-identity summary staging route is retired. The
-  direct owner-local runtime-identity proof producer remains separately
-  documented and unchanged, but the operator facade no longer initializes,
-  stages, invokes, ingests, discovers, aggregates, or projects that artifact
-  family.
+  Infrastructure Manager refresh, support-bundle collection, CP proof, or
+  network-dependent integration tests.
 - P0s/P0t retain only the bounded interactive `es-service-tls-status` and
   `es-governance-tls-status` facade names over the dedicated status-only TLS
   collector. Status stages only `scripts/internal/remote_alpha_es_tls_status.py`
@@ -475,8 +432,7 @@ Current implementation/design status through P0v and the accepted retirement:
   does not copy the summary back to Mac `.out`, creates no operator summary,
   captures no transcript, handles no secrets, does not restart ES, and keeps IM
   refresh, support-bundle collection, CP proof, Vault/SPIRE/Nomad changes,
-  workload-auth, reset/unseal, runtime identity work, ES service TLS renewal,
-  and ES governance TLS renewal separate.
+  reset/unseal, ES service TLS renewal, and ES governance TLS renewal separate.
 - P0v implements the ES-owned noninteractive read-only operator-healthcheck TLS
   status route
   `recovery-session operator-healthcheck-tls-status-noninteractive
@@ -507,7 +463,7 @@ do not promise identical stderr:
 
    ```text
    remote alpha operator evidence ingestion, staging, aggregation, and projection compatibility is retired; no artifact inspection, helper execution, staging, or evidence projection occurred
-   use the owning producer directly only under its separately documented contract; this operator facade provides no compatibility adapter
+   the Vault service-user migration is the only producer left; use it directly under its separately documented contract; this operator facade provides no compatibility adapter
    ```
 
 2. The historical P0h options `--readiness-summary` and `--staging-record`
@@ -652,8 +608,7 @@ be inferred from the retained narrative.
   staged-helper cleanup by default, and writes no `.out`, transcript, log,
   support bundle, report, generated JSON, or operator summary. It is
   non-destructive: it does not stop Vault, move raft storage, init or unseal
-  Vault, run post-unseal checks, run workload-auth checks, run Infrastructure
-  Manager, or collect support bundles.
+  Vault, run Infrastructure Manager, or collect support bundles.
 - The `vault-reset-disposable --ssh-target <target> --execute-reset
   --interactive-tty` route is the P0m Mac-side destructive disposable reset
   operator route. It requires a visible local terminal before staging,
@@ -662,61 +617,19 @@ be inferred from the retained narrative.
   the existing exact confirmation phrase
   `RESET DISPOSABLE REMOTE ALPHA VAULT` only in the visible remote helper/Vault
   terminal, attempts staged-helper cleanup by default, writes no `.out` summary
-  or operator summary, captures no transcript, handles no secrets, and keeps
-  post-reset evidence checks as separate later steps. P0m validation is static
+  or operator summary, captures no transcript, and handles no secrets. P0m validation is static
   and fake SSH/SCP only; it is not live execute-reset validation.
-- The former P0n `vault-workload-auth-check` facade route is retired. Every
-  non-secret invocation reaches the fixed evidence-compatibility retirement
-  refusal before file access, discovery, helper initialization, staging, or
-  projection. The direct owner-local workload-auth producer remains separate.
-- The `vault-workload-auth-bootstrap [--help|--plan|--inventory]` submode is the
-  P0o safe local/print-only planning surface for the P0q bootstrap route. With
-  no mode, the submode defaults to printing the plan/help and exiting zero. It accepts only
-  `--help`, `--plan`, and `--inventory`. It writes no `.out`, JSON, support
-  bundle, report, generated artifact, operator summary, retained bundle, or CP
-  artifact and performs no live action.
-- The `vault-workload-auth-bootstrap --ssh-target <target>
-  --execute-bootstrap --interactive-tty` route is the P0q Mac-side
-  secret-sensitive bootstrap route. It requires a visible Mac-side terminal
-  before staging, allocates an interactive SSH TTY, stages exactly the
-  dedicated workload-auth bootstrap public/internal helper pair, obtains
-  bootstrap authority and proof secret values only from TTY prompts owned by
-  the human operator in the remote helper, writes only a remote non-secret
-  summary, and attempts staged-helper cleanup by default. It must not pass or
-  store secrets through args, env, files, logs, `.out`, reports, support
-  bundles, retained bundles, CP artifacts, transcripts, helper summaries,
-  printed commands, or Codex output.
-- The `vault-workload-auth-bootstrap --ssh-target <target>
-  --prepare-summary-path --interactive-tty` route is bounded OS/filesystem
-  preparation only. It requires a visible Mac-side terminal, allocates an
-  interactive SSH TTY, may prompt only for OS sudo, prepares only
-  `/var/tmp/execution-substrate-remote-alpha`,
-  `/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json`,
-  and same-directory temp writability, creates no final bootstrap summary,
-  does not stage helpers, and does not run Vault, workload-auth checks,
-  reset/unseal, IM, support bundles, CP proof, or runtime identity generation.
-- The `vault-workload-auth-bootstrap --ssh-target <target>
-  --prepare-config-readability --interactive-tty` route is bounded OS/filesystem
-  preparation only. It requires a visible Mac-side terminal, allocates an
-  interactive SSH TTY, may prompt only for OS sudo, prepares only helper-user
-  readability for
-  `/etc/execution-substrate/vault/workload-zone-vault-config.json` through
-  fixed-path user ACLs when needed, prints no config contents, does not stage
-  helpers, and does not run Vault, workload-auth checks, reset/unseal, IM,
-  support bundles, CP proof, or runtime identity generation.
-- The former P0r `runtime-identity-summary` facade route is retired. Every
-  non-secret invocation reaches the same fixed evidence-compatibility
-  retirement refusal before file access, discovery, helper initialization,
-  staging, or projection. The direct owner-local runtime-identity proof
-  producer remains separate.
+- The former `vault-workload-auth-check` and `runtime-identity-summary` facade
+  routes are retired. Every non-secret invocation reaches the fixed
+  evidence-compatibility retirement refusal before file access, discovery,
+  helper initialization, staging, or projection.
 - The `es-service-tls-status --ssh-target <target> --interactive-tty` and
   `es-governance-tls-status --ssh-target <target> --interactive-tty` routes
   retain bounded visible-TTY operator forms over the dedicated status-only
   collector. They stage the fixed Python collector with no-follow custody and
   invoke the fixed root bootstrap; the canonical status summaries stay on the
   remote host. Status performs no renewal, service restart, IM refresh, CP
-  proof, Vault/SPIRE/Nomad mutation, workload-auth, runtime-identity, or
-  production-readiness work. The `es-service-tls-renew` and
+  proof, Vault/SPIRE/Nomad mutation, or production-readiness work. The `es-service-tls-renew` and
   `es-governance-tls-renew` route names are held before SSH, SCP, sudo,
   staging, or host contact. They do not dispatch the old renewal helper.
 - The `operator-healthcheck-tls-status --ssh-target <target>
@@ -740,8 +653,8 @@ be inferred from the retained narrative.
   post-renew probes. Any future renewed client certificate must use
   `URI:spiffe://execution.internal/operator/local`. It does not restart ES. It
   is not generic TLS deployment, not IM
-  reconciliation, not CP proof, not Vault/SPIRE/Nomad change, not workload-auth,
-  not runtime identity, not ES service TLS renewal, not ES governance TLS
+  reconciliation, not CP proof, not Vault/SPIRE/Nomad change, not ES service
+  TLS renewal, not ES governance TLS
   renewal, and not production readiness.
 - The `operator-healthcheck-tls-status-noninteractive --ssh-target <target>
   --format json` route is implemented by P0v as a separate no-prompt,
@@ -768,11 +681,6 @@ be inferred from the retained narrative.
   custody, CSR/cert flow, backup/rollback evidence, redaction, and post-check
   semantics remain explicit ES unresolved stop conditions for
   `spiffe://execution.internal/operator/local`.
-- The combined `vault-workload-auth-bootstrap --ssh-target <target>
-  --execute-bootstrap --prepare-summary-path --prepare-config-readability
-  --interactive-tty` route runs summary preparation and then config readability
-  preparation before helper staging, helper preflights, any Vault bootstrap
-  authority prompt, any proof secret prompt, and any Vault write.
 - Before retirement, the facade printed Mac-side Infrastructure Manager refresh
   and support-bundle commands without invoking either action, and the former
   readiness session printed them as follow-up evidence/provenance actions. That
@@ -780,11 +688,7 @@ be inferred from the retained narrative.
   the retired readiness session now prints no follow-up commands. The unrelated
   current bounded print commands and recovery-session next-step text remain
   governed by their separately documented routes.
-- P0q implements the safe local/print-only workload-auth bootstrap modes and
-  the Mac-side secret-sensitive bootstrap execution route described here, in
-  addition to the retained reset/unseal routes. The former P0n workload-auth
-  evidence and P0r runtime-identity summary facade routes are retired.
-  P0s/P0t retain only the bounded dedicated ES TLS status routes; both renewal
+- P0s/P0t retain only the bounded dedicated ES TLS status routes; both renewal
   names are pre-contact holds. Their current status-only collector and
   diagnostic contracts are specified below. P0u adds
   the separate bounded operator healthcheck TLS status/renew route for the
@@ -792,8 +696,7 @@ be inferred from the retained narrative.
   noninteractive operator-healthcheck TLS status contract, but scheduled
   execution remains false and no consumer authority changes.
   Vault service-user check/apply execution, runtime security
-  check, post-unseal check combination, live execute-reset validation, live
-  workload-auth bootstrap validation, preinstalled helper bundles, generic
+  check, live execute-reset validation, preinstalled helper bundles, generic
   helper dispatch, and all other staged `es-*` helper delegation remain not
   implemented and require later audited slices.
 - Before retirement, operator-facade output was deterministic guidance and
@@ -830,33 +733,23 @@ TTY because it does not run reset, init, unseal, or secret-producing flows. P0l
 fixed the destructive Mac-side
 `vault-reset-disposable --ssh-target <target> --execute-reset --interactive-tty`
 contract as an explicit visible-terminal mode, and P0m implements that bounded
-operator route without live execute-reset validation. The former P0n
-workload-auth evidence facade is retired; its direct owner-local producer is
-not a facade compatibility contract. P0o adds only the safe
-local/print-only `vault-workload-auth-bootstrap` planning surface; it has no
-root-token prompt and no live bootstrap execution. P0p defines only the future
-prompt-only, TTY-bound execution contract; it still has no implemented
-root-token or proof-secret prompt and no live bootstrap execution. P0q
-implements the prompt-only, TTY-bound workload-auth bootstrap route over the
-dedicated bootstrap public/internal helper pair, with no live validation in
-this slice and no ES Vault token brokerage. The former P0r runtime-identity
-summary facade is retired; its direct owner-local proof producer remains
-separate from the facade. P0s/P0t retain only the two bounded Mac-side ES TLS status names over
+operator route without live execute-reset validation.
+P0s/P0t retain only the two bounded Mac-side ES TLS status names over
 one dedicated status-only collector. Both renewal names refuse before host
 contact. Status is evidence only; it grants no generic TLS deployment,
-IM reconciliation, CP proof, Vault/SPIRE/Nomad change, workload-auth, runtime
-identity, EGS trust-model redesign, or production readiness. The current
+IM reconciliation, CP proof, Vault/SPIRE/Nomad change, EGS trust-model
+redesign, or production readiness. The current
 collector contract is specified below. P0u adds the
 Mac-side `operator-healthcheck-tls-status --ssh-target <target>
 --interactive-tty` and `operator-healthcheck-tls-renew --ssh-target <target>
 --interactive-tty --execute-renew` routes over only the fixed operator
 healthcheck TLS public/internal helper pair; they are not generic TLS
-deployment, IM reconciliation, CP proof, Vault/SPIRE/Nomad change,
-workload-auth, runtime identity, ES service restart, or production readiness. In these topologies the
+deployment, IM reconciliation, CP proof, Vault/SPIRE/Nomad change, ES service
+restart, or production readiness. In these topologies the
 facade itself does not prompt for, read, type, log, relay, persist, summarize,
 or accept the unseal key, root token, client token, Vault token, API key,
-private key, password, JWT-SVID payload, proof secret material, or secret
-payload. Future Vault, reset, unseal, or workload-auth prompts may be allowed
+private key, password, JWT-SVID payload, or secret
+payload. Future Vault, reset, or unseal prompts may be allowed
 only in explicit secret-sensitive modes, silent where appropriate, and never
 through CLI arguments, environment variables, environment files, local or remote
 files, logs, reports, `.out`, support bundles, retained bundles, CP artifacts,
@@ -894,18 +787,7 @@ Execution-context split:
   `recovery-session vault-reset-disposable --ssh-target <target> --dry-run`,
   and P0m
   `recovery-session vault-reset-disposable --ssh-target <target>
-  --execute-reset --interactive-tty`, while P0o
-  `recovery-session vault-workload-auth-bootstrap [--help|--plan|--inventory]`
-  remains safe local/print-only and does not use SSH or staging. P0p defined
-  the future Mac-side
-  `recovery-session vault-workload-auth-bootstrap --ssh-target <target>
-  --execute-bootstrap --interactive-tty` contract, and P0q implements it with
-  the dedicated bootstrap public/internal helper pair and fake/static
-  validation only. P0q also implements the bounded
-  `recovery-session vault-workload-auth-bootstrap --ssh-target <target>
-  --prepare-summary-path --interactive-tty` preparation form for summary-path
-  writability only. The former P0n and P0r evidence compatibility routes are
-  retired and are not Mac-side execution contexts. P0s/P0t retain only
+  --execute-reset --interactive-tty`. P0s/P0t retain only
   `recovery-session es-service-tls-status --ssh-target <target>
   --interactive-tty` and `recovery-session es-governance-tls-status
   --ssh-target <target> --interactive-tty` as bounded status-only routes.
@@ -921,9 +803,8 @@ Execution-context split:
   fake/static validation only, no summary copy-back, no helper overrides, and
   no ES restart.
 - Remote-host only: P0i `recovery-session vault-unseal-existing --host-local`,
-  and the independent owner-local Vault service-user, runtime-identity, and
-  workload-auth proof producers. The operator facade provides no route or
-  compatibility adapter for those three evidence families. The former ES service TLS renewal public wrapper refuses locally, its old
+  and the independent owner-local Vault service-user migration. The operator
+  facade provides no route or compatibility adapter for it. The former ES service TLS renewal public wrapper refuses locally, its old
   internal helper remains undispatched, and P0s/P0t use only the dedicated
   status-only collector. The host-local operator healthcheck TLS helper remains
   available as a direct helper, but P0u adds the Mac-side operator topology for
@@ -932,18 +813,17 @@ Execution-context split:
   helper's direct host-local capability remains outside the P0m
   operator-facade route.
 - Not v1 except the P0j unseal-existing route, the P0k reset dry-run planning
-  route, the P0m explicit execute-reset operator route, the P0o safe bootstrap
-  planning surface, the P0q workload-auth bootstrap execution route, the P0s/P0t dedicated ES TLS status routes with held renewal, and the P0u operator healthcheck TLS
+  route, the P0m explicit execute-reset operator route, the P0s/P0t dedicated ES
+  TLS status routes with held renewal, and the P0u operator healthcheck TLS
   status/renew route: generic remote staging, arbitrary shell passthrough,
-  post-unseal/service-user/IM/support-bundle/CP-proof bundling, live execute-reset
-  validation, or live Vault workload-auth bootstrap validation.
+  service-user/IM/support-bundle/CP-proof bundling, or live execute-reset
+  validation.
 
 Historical v1/v2 slice sequence — superseded and non-authoritative:
 
 The numbered record below preserves how the facade evolved. It grants no
 current route, alias, ingestion, staging, discovery, aggregation, projection,
-or Tranche B prerequisite for the retired P0g, P0n, or P0r compatibility
-surfaces.
+or Tranche B prerequisite for the retired P0g compatibility surface.
 
 1. docs/static-test prep
 2. help/inventory/print-command skeleton
@@ -951,53 +831,33 @@ surfaces.
 4. host-local Vault unseal-existing after reset-helper tests and audit, with
    destructive reset kept for a later exact-phrase slice
 5. Mac-side interactive TTY unseal-existing over the existing reset helper,
-   without reset, post-unseal checks, generic helper dispatch, transcripts, or
+   without reset, generic helper dispatch, transcripts, or
    generated evidence
 6. Mac-side disposable Vault reset dry-run planning over the existing reset
-   helper, without destructive reset, init, unseal, post-unseal checks, IM,
+   helper, without destructive reset, init, unseal, IM,
    support-bundle collection, generic helper dispatch, transcripts, or
    generated evidence
 7. Mac-side disposable Vault reset execute-reset contract prep as
    docs/static-test only, with the P0k dry-run route as prerequisite, exact
    phrase confirmation, visible-terminal-only secret handling, no transcript
-   capture, no post-unseal/workload-auth/IM/support-bundle/CP-proof bundling,
+   capture, no IM/support-bundle/CP-proof bundling,
    and no implementation
 8. Mac-side disposable Vault reset execute-reset implementation with static and
-   fake SSH/SCP validation only, no live reset, no secret handling, no
-   transcript capture, and no bundled post-reset evidence checks
-9. Mac-side post-reset Vault workload-auth evidence route over the fixed
-   public/internal workload-auth helper pair, with static and fake SSH/SCP
-   validation only, no summary copy-back, no bootstrap, no token brokerage, no
-   IM/support-bundle/CP-proof/runtime-identity/reset/unseal bundling, and no
+   fake SSH/SCP validation only, no live reset, no secret handling, and no
    transcript capture
-10. safe local/print-only workload-auth bootstrap planning surface after the
-   post-reset evidence route reported a conservative Vault JWT login failure
-11. secret-sensitive workload-auth bootstrap execution contract prep as
-   docs/static-test only, with a dedicated future helper, prompt-only secret
-   handling, remote-only non-secret evidence, fake/static tests, and no
-   implementation
-12. secret-sensitive workload-auth bootstrap implementation with static and
-   fake validation only, no live bootstrap, prompt-only secret handling, no
-   transcript capture, and no workload-auth check/reset/unseal/IM/support/CP or
-   runtime identity bundling
-13. Mac-side runtime identity summary evidence route over only the fixed public
-   runtime identity helper summary script, with static and fake SSH/SCP
-   validation only, no summary copy-back, no helper overrides, no
-   workload-auth/reset/unseal/IM/support/CP bundling, no readiness claim, and no
-   transcript capture
-14. Mac-side ES service TLS status-only compatibility route over the dedicated
+9. Mac-side ES service TLS status-only compatibility route over the dedicated
    fixed-scope collector, with protected remote status evidence and renewal held
    before contact
-15. Mac-side ES governance TLS status-only compatibility route over the same
+10. Mac-side ES governance TLS status-only compatibility route over the same
    collector's separate fixed execution-governance scope, distinct protected
    summary, and renewal held before contact
-16. Mac-side operator healthcheck TLS status/renew route over only the fixed
+11. Mac-side operator healthcheck TLS status/renew route over only the fixed
    operator healthcheck TLS public/internal helper pair, with static and fake
    validation only, no summary copy-back, no helper overrides, no ES restart,
-   no Vault/SPIRE/Nomad/IM/CP/runtime identity/workload-auth bundling, and no
+   no Vault/SPIRE/Nomad/IM/CP bundling, and no
    production readiness claim
-17. later separate audit/live-validation and post-reset evidence slices before
-   any live destructive execute-reset validation or post-reset authority claim
+12. later separate audit/live-validation slices before any live destructive
+   execute-reset validation
 
 Sudo model:
 
@@ -1018,13 +878,6 @@ IM-consumed artifact filenames.
 
 Any optional operator summary is non-secret evidence/projection only, not an
 IM input in v1.
-
-The `vault-workload-auth-bootstrap` execution surface is implemented only as
-the P0q bounded Remote Alpha helper/facade route, with a separate bounded
-summary-path preparation form. Live validation remains blocked/reopened for a
-later audited slice. P0q does not implement root-token automation, ES token
-brokerage, workload-auth success proof, live validation, or
-production/deployment/reconciliation architecture.
 
 ### Historical P0c Staged-Helper Delegation Plan — Retired
 
@@ -1063,8 +916,6 @@ The later route must forbid:
 
 - `--apply`
 - reset/unseal behavior
-- Vault workload-auth bootstrap or workload-auth proof routing
-- runtime-identity summary routing
 - Vault service-user or ES service-user migration routing
 - ES config/TLS apply routing
 - ES binary deployment routing
@@ -1099,10 +950,9 @@ SSH user checks it before sudo hands it over. The Mac-side
 staging routes run that check through sudo before any other sudo step, so a
 folder they create belongs to root, and they make their `/tmp` upload and
 artifact folders fresh and private (`mkdir -m 0700` without `-p`, which fails
-when a folder of that name already exists). The Vault reset reads the
-workload-auth summary only from a folder that passes the same check.
-The operator's Vault unseal, Vault reset (dry run and execute), workload-auth
-bootstrap and operator healthcheck TLS routes stage their helpers in a folder
+when a folder of that name already exists).
+The operator's Vault unseal, Vault reset (dry run and execute) and operator
+healthcheck TLS routes stage their helpers in a folder
 named `<route prefix>-<run id>` directly under `/tmp`, such as
 `/tmp/execution-substrate-remote-alpha-vault-unseal-existing-<run id>`, made
 with `mkdir -m 0700` and no `-p`. A folder or link someone planted at that name
@@ -1520,7 +1370,6 @@ The route must reject:
 
 - `--ssh-target`
 - `--execute-reset`
-- `--post-unseal-check`
 - `--apply`
 - `--dry-run`
 - `--interactive-sudo`
@@ -1535,9 +1384,8 @@ The route must reject:
   Vault tokens, JWT-SVID payloads, API keys, TLS private keys, passwords, and
   secret payloads
 
-P0i is secret-sensitive but non-destructive. It is not destructive reset, not
-workload-auth bootstrap or check, not runtime identity summary generation, not
-Vault service-user execution, not Infrastructure Manager refresh or
+P0i is secret-sensitive but non-destructive. It is not destructive reset, not Vault
+service-user execution, not Infrastructure Manager refresh or
 support-bundle collection, not CP proof, and not default noninteractive
 readiness validation. It must not write logs, `.out`, transcripts, reports,
 operator summaries, support bundles, or retained bundles, and it must not wrap
@@ -1590,7 +1438,6 @@ Allowed flags for `vault-unseal-existing` are:
 The route must reject:
 
 - `--execute-reset`
-- `--post-unseal-check`
 - `--unseal-only`
 - `--apply`
 - `--dry-run`
@@ -1625,8 +1472,7 @@ Remote invocation behavior:
 - allocate an interactive SSH TTY only for the explicit Mac-side route
 - invoke the staged helper only as
   `remote_alpha_reset_disposable_vault.sh --unseal-only`
-- never pass `--execute-reset`, `--post-unseal-check`, workload-auth flags,
-  Infrastructure Manager commands, helper path overrides, or arbitrary commands
+- never pass `--execute-reset`, Infrastructure Manager commands, helper path overrides, or arbitrary commands
 - do not capture stdout or stderr to files
 - do not use `tee`
 - do not run `script`
@@ -1643,9 +1489,8 @@ Cleanup and evidence behavior:
 - the route writes no generated JSON
 - process exit plus operator-visible terminal output are the only route result
   surfaces in this slice
-- post-unseal evidence checks, Infrastructure Manager refresh, support-bundle
-  collection, and workload-auth checks remain separate follow-up actions and
-  are not executed here
+- Infrastructure Manager refresh and support-bundle collection remain separate
+  follow-up actions and are not executed here
 
 P0j preserves the explicit operator prompt and secret model:
 
@@ -1659,9 +1504,8 @@ P0j preserves the explicit operator prompt and secret model:
   logs, `.out`, reports, support bundles, retained bundles, helper summaries,
   readiness outputs, printed commands, or Codex output
 
-P0j is secret-sensitive but non-destructive. It is not destructive reset, not
-workload-auth bootstrap or check, not runtime identity summary generation, not
-Vault service-user execution, not Infrastructure Manager refresh or
+P0j is secret-sensitive but non-destructive. It is not destructive reset, not Vault
+service-user execution, not Infrastructure Manager refresh or
 support-bundle collection, not CP proof, and not default noninteractive
 readiness validation. It is not ES Vault token brokerage, IM authority or
 reconciliation, CP recovery authority, Vault production lifecycle, and not
@@ -1699,14 +1543,12 @@ The route must reject:
 
 - `--execute-reset`
 - `--unseal-only`
-- `--post-unseal-check`
 - `--host-local`
 - `--interactive-tty`
 - `--interactive-sudo`
 - `--apply`
 - `--governed-smoke-command`
 - `--keep-staging-on-failure`
-- workload-auth flags
 - Infrastructure Manager commands
 - arbitrary command strings
 - helper path overrides
@@ -1736,9 +1578,8 @@ Remote invocation behavior:
 - invoke the staged helper only as
   `remote_alpha_reset_disposable_vault.sh --dry-run`
 - the helper supports `--dry-run`, so the operator facade passes it explicitly
-- never pass `--execute-reset`, `--unseal-only`, `--post-unseal-check`,
-  workload-auth flags, Infrastructure Manager commands, helper path overrides,
-  or arbitrary commands
+- never pass `--execute-reset`, `--unseal-only`, Infrastructure Manager
+  commands, helper path overrides, or arbitrary commands
 - do not allocate an interactive SSH TTY for dry-run
 - do not capture stdout or stderr to files
 - do not use `tee`
@@ -1763,8 +1604,6 @@ Dry-run non-destructive posture:
 - the route does not move raft storage
 - the route does not run `vault operator init`
 - the route does not unseal Vault
-- the route does not run post-unseal checks
-- the route does not run workload-auth checks
 - the route does not run Infrastructure Manager refresh
 - the route does not collect support bundles
 - the route does not run CP proof or default noninteractive readiness validation
@@ -1781,7 +1620,7 @@ deployment/provisioning/reconciliation architecture.
 destructive disposable reset contract before implementation; it did not
 implement `--execute-reset`, did not add a behavior route, and did not run live
 SSH, sudo, Vault, reset, unseal, Infrastructure Manager refresh, support-bundle
-collection, CP proof, workload-auth checks, or runtime identity generation. At
+collection, or CP proof. At
 P0l, execute-reset remained future until later separate implementation, audit,
 and live-validation slices.
 
@@ -1825,17 +1664,14 @@ The P0l contract route must reject:
 
 - `--dry-run`
 - `--unseal-only`
-- `--post-unseal-check`
 - `--host-local`
 - `--interactive-sudo`
 - `--apply`
 - `--governed-smoke-command`
 - `--keep-staging-on-failure`
-- workload-auth flags
 - Infrastructure Manager commands
 - support-bundle commands
 - CP proof or governed-smoke commands
-- runtime identity summary flags
 - helper path overrides
 - preinstalled remote bundle assumptions
 - arbitrary command strings
@@ -1894,13 +1730,10 @@ Remote invocation behavior:
 - allocate an interactive SSH TTY only for this explicit destructive route
 - invoke the staged helper only as
   `remote_alpha_reset_disposable_vault.sh --execute-reset`
-- never pass `--dry-run`, `--unseal-only`, `--post-unseal-check`,
-  workload-auth flags, Infrastructure Manager commands, support-bundle
-  commands, CP proof commands, runtime identity flags, helper path overrides,
-  or arbitrary commands
-- never include `--post-unseal-check` in the first destructive slice
-- never combine reset with workload-auth check, runtime identity summary,
-  Infrastructure Manager refresh, support-bundle collection, CP proof, governed
+- never pass `--dry-run`, `--unseal-only`, Infrastructure Manager commands,
+  support-bundle commands, CP proof commands, helper path overrides, or
+  arbitrary commands
+- never combine reset with Infrastructure Manager refresh, support-bundle collection, CP proof, governed
   smoke, or default noninteractive readiness validation
 - do not capture stdout or stderr to files
 - do not use `tee`
@@ -1924,7 +1757,6 @@ Cleanup and evidence behavior:
 - no transcript capture
 - process exit and operator-visible helper output are the only route result
   surfaces for this destructive route
-- post-reset evidence checks are separate later steps
 - evidence/projection output is non-authoritative and must not become IM, CP,
   Vault, or ES runtime authority
 
@@ -1936,9 +1768,9 @@ Stop conditions for the contract route:
   files, local files, remote files, logs, artifacts, or Codex output
 - reset helper broad raft path guard triggers
 - exact phrase mismatch
-- request to run post-unseal check, workload-auth check, Infrastructure Manager
-  refresh, support-bundle collection, CP proof, governed smoke, runtime identity
-  summary, or default noninteractive readiness validation in the same command
+- request to run Infrastructure Manager refresh, support-bundle collection, CP
+  proof, governed smoke, or default noninteractive readiness validation in the
+  same command
 - failure to clean up the staged reset-capable helper
 
 The contract remains bounded ES Remote Alpha proof/support workflow glue only.
@@ -1959,9 +1791,8 @@ disposable Vault reset contract as an explicit operator route:
 
 P0m is implementation/self-audit with static and fake SSH/SCP validation only.
 It does not run live SSH, sudo, Vault, reset, unseal, execute-reset,
-Infrastructure Manager refresh, support-bundle collection, CP proof,
-workload-auth live checks, runtime identity generation, or network-dependent
-integration tests. The already validated P0k dry-run route remains the
+Infrastructure Manager refresh, support-bundle collection, CP proof, or
+network-dependent integration tests. The already validated P0k dry-run route remains the
 prerequisite/planning route. Live execute-reset must be run only when the human
 operator intentionally wants to reset disposable Remote Alpha Vault state.
 
@@ -1992,18 +1823,15 @@ P0m must reject:
 - `--execute-reset` without `--ssh-target`
 - `--execute-reset` without `--interactive-tty`
 - `--execute-reset` combined with `--dry-run`
-- `--execute-reset` combined with `--post-unseal-check`
 - `--execute-reset` combined with `--unseal-only`
 - `--execute-reset` combined with `--host-local`
 - `--interactive-sudo`
 - `--apply`
 - `--governed-smoke-command`
 - `--keep-staging-on-failure`
-- workload-auth flags
 - Infrastructure Manager commands
 - support-bundle commands
 - CP proof or governed-smoke commands
-- runtime identity summary flags
 - helper path overrides
 - preinstalled remote bundle assumptions
 - arbitrary command strings
@@ -2056,13 +1884,10 @@ Remote invocation behavior:
 - allocate an interactive SSH TTY with `ssh -tt`
 - invoke the staged helper only as
   `remote_alpha_reset_disposable_vault.sh --execute-reset`
-- never pass `--dry-run`, `--unseal-only`, `--post-unseal-check`,
-  workload-auth flags, Infrastructure Manager commands, support-bundle
-  commands, CP proof commands, runtime identity flags, helper path overrides,
-  or arbitrary commands
-- never include `--post-unseal-check` in this destructive slice
-- never combine reset with workload-auth check, runtime identity summary,
-  Infrastructure Manager refresh, support-bundle collection, CP proof, governed
+- never pass `--dry-run`, `--unseal-only`, Infrastructure Manager commands,
+  support-bundle commands, CP proof commands, helper path overrides, or
+  arbitrary commands
+- never combine reset with Infrastructure Manager refresh, support-bundle collection, CP proof, governed
   smoke, or default noninteractive readiness validation
 - do not capture stdout or stderr to files
 - do not use `tee`
@@ -2086,7 +1911,6 @@ Cleanup and evidence behavior:
 - no transcript capture
 - process exit and operator-visible helper output are the only route result
   surfaces
-- post-reset evidence checks are separate later steps
 - evidence/projection output is non-authoritative and must not become IM, CP,
   Vault, or ES runtime authority
 
@@ -2109,9 +1933,9 @@ Stop conditions for P0m:
   account plants anywhere on the path cannot point root at another directory
   (audit 03 of PR #49, 2026-11-24)
 - exact phrase mismatch
-- request to run post-unseal check, workload-auth check, Infrastructure Manager
-  refresh, support-bundle collection, CP proof, governed smoke, runtime identity
-  summary, or default noninteractive readiness validation in the same command
+- request to run Infrastructure Manager refresh, support-bundle collection, CP
+  proof, governed smoke, or default noninteractive readiness validation in the
+  same command
 - failure to clean up the staged reset-capable helper
 
 P0m remains bounded ES Remote Alpha proof/support workflow glue only. The human
@@ -2122,1253 +1946,6 @@ not CP recovery authority, not Nomad/SPIRE boundary redesign, not governed
 execution proof, and not Remote Alpha production, deployment, provisioning, or
 reconciliation architecture.
 
-### Historical P0n Mac-Side Vault Workload-Auth Check — Superseded and Non-Authoritative
-
-This entire subsection records superseded compatibility design. It grants no
-current operator route, alias, helper staging, artifact ingestion, discovery,
-aggregation, projection, or Tranche B prerequisite. The direct producer
-contract described later remains independent of this history.
-
-Historical bounded-slice record: P0n implemented one Mac-side post-reset
-workload-auth evidence route:
-
-- `scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-check
-  --ssh-target <target> --interactive-tty`
-
-P0n is implementation/self-audit with static and fake SSH/SCP validation only.
-It does not run live SSH, sudo, Vault, workload-auth checks, reset, unseal,
-Infrastructure Manager refresh, support-bundle collection, CP proof, runtime
-identity generation, or network-dependent integration tests during validation.
-The route is separate from reset/unseal. It is not workload-auth bootstrap, not
-ES token brokerage, not Vault production lifecycle automation, not IM
-reconciliation, not CP recovery authority, and not Remote Alpha deployment,
-provisioning, or reconciliation architecture.
-
-Topology rules:
-
-- Mac-side only for this operator-facade route
-- `--ssh-target <target>` is required
-- `--interactive-tty` is required
-- local stdin and stdout must both be visible terminals before staging or SSH
-- `--host-local` is not accepted for this Mac-side route
-- bare `vault-workload-auth-check` execution must fail
-- the `--ssh-target` value must be a single SSH target, not an SSH option or
-  shell command
-
-Allowed flags for `vault-workload-auth-check` in P0n are:
-
-- `--help`
-- `--ssh-target <target>`
-- `--interactive-tty`
-
-P0n must reject:
-
-- missing `--ssh-target`
-- missing `--interactive-tty`
-- `--host-local`
-- `--dry-run`
-- `--execute-reset`
-- `--unseal-only`
-- `--post-unseal-check`
-- `--apply`
-- `--interactive-sudo`
-- `--governed-smoke-command`
-- workload-auth helper override flags
-- Vault address, role, audience, path, or proof-path overrides
-- SPIFFE ID overrides
-- config path overrides
-- summary path overrides
-- container probe image overrides
-- SPIRE socket overrides
-- Infrastructure Manager commands
-- support-bundle commands
-- CP proof or governed-smoke commands
-- runtime identity summary flags
-- helper path overrides
-- preinstalled remote bundle assumptions
-- arbitrary command strings
-- unknown flags
-- duplicate flags
-- positional arguments beyond the submode
-- equals-form options
-- secret-like arguments, including root tokens, unseal keys, client tokens,
-  Vault tokens, JWT-SVID payloads, API keys, TLS private keys, private keys,
-  passwords, proof secret material, and secret payloads
-
-Secret model:
-
-- the route must not accept, parse, print, log, relay, persist, summarize, or
-  copy JWT-SVIDs, Vault client tokens, proof secret payloads, root tokens,
-  unseal keys, API keys, private keys, passwords, or secret payloads
-- helper summary redaction remains owned by the existing workload-auth helper
-- when the helper reaches Vault JWT login and `auth_smoke.vault_login=fail`,
-  it may add only safe failure triage fields to the existing v1 summary:
-  `auth_smoke.vault_login_failure_phase`,
-  `auth_smoke.vault_login_failure_class`,
-  `auth_smoke.vault_login_http_status`,
-  `auth_smoke.vault_login_error_count`,
-  `auth_smoke.vault_login_error_class`, and
-  `auth_smoke.vault_login_raw_error_recorded`, with
-  `auth_smoke.vault_login_raw_error_recorded=false`
-- login failure classes are bounded labels only:
-  `auth_mount_missing_or_unreachable`, `role_missing_or_rejected`,
-  `invalid_jwt`, `invalid_audience`, `invalid_subject`,
-  `invalid_issuer_or_validation_key`, `permission_denied`,
-  `vault_api_error`, `invalid_response`, `tls_or_connectivity_error`, and
-  `unknown`
-- the helper must not print or persist the raw Vault login response body, raw
-  HTTP headers, Authorization header, full Vault login JSON, stack traces,
-  JWT-SVID payload, Vault client token, root token, unseal key, proof secret
-  value, API key, or private key while producing those labels
-- the operator facade must not print full summary JSON
-- the operator facade must not tee, run `script`, record, capture, parse, or
-  summarize terminal transcripts
-
-Mac-side staging behavior:
-
-- stage only `scripts/remote_alpha_vault_workload_auth_check.sh`
-- stage only
-  `scripts/internal/remote_alpha_vault_workload_auth_check.sh` as the matching
-  internal helper
-- preserve the remote `scripts/` and `scripts/internal/` relative layout so the
-  public wrapper can source the internal helper
-- do not stage `scripts/remote_alpha_operator.sh`
-- do not stage reset/unseal helpers
-- do not stage runtime identity helpers
-- do not stage service-user helpers
-- do not stage config/TLS helpers
-- do not stage binary deployment helpers
-- do not stage bundles or unrelated helpers
-- do not source helper scripts from the operator facade
-- do not construct helper paths from user input
-- do not introduce generic helper dispatch
-- do not require a preinstalled remote bundle
-- use a fixed helper path resolved from `BASH_SOURCE[0]`
-- use a route-specific remote scratch path
-- do not offer `--keep-staging-on-failure`
-
-Remote invocation behavior:
-
-- allocate an interactive SSH TTY with `ssh -tt`
-- invoke only the staged public helper as
-  `remote_alpha_vault_workload_auth_check.sh`
-- run the staged public helper with root through the explicit interactive TTY
-  path when required
-- pass no workload-auth helper override flags
-- never pass reset/unseal flags, `--dry-run`, `--execute-reset`,
-  `--unseal-only`, `--post-unseal-check`, Infrastructure Manager commands,
-  support-bundle commands, CP proof commands, runtime identity flags, helper
-  path overrides, or arbitrary commands
-- never combine workload-auth evidence with reset, unseal, post-unseal checks,
-  runtime identity summary, Infrastructure Manager refresh, support-bundle
-  collection, CP proof, governed smoke, or default noninteractive readiness
-  validation
-- do not capture stdout or stderr to files
-- do not use `tee`
-- do not run `script`
-- do not create transcripts or logs
-
-Cleanup and evidence behavior:
-
-- cleanup of the staged workload-auth helper files/root must be attempted by
-  default after the remote command returns, where safe
-- the canonical summary remains remote at
-  `/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-summary.json`
-- no summary is copied back to Mac `.out` in this route
-- no `.out` summary from the ES operator route
-- no operator summary file
-- no support bundle
-- no report
-- no generated JSON
-- no retained bundle
-- no CP artifact
-- no Infrastructure Manager execution
-- no transcript capture
-- after remote success, the operator facade may print only non-secret next
-  steps: the remote summary path, a recommendation to use
-  `recovery-session --evidence-check` after separate IM/local evidence
-  collection, and printed-only IM refresh/support-bundle commands as separate
-  IM evidence/provenance actions
-- the workload-auth summary is evidence/projection only, not readiness
-  authority, not Vault production readiness, not governed execution proof, not
-  CP recovery authority, not IM authority, and not ES Vault token brokerage
-
-Stop conditions for P0n:
-
-- no visible local TTY
-- SSH host-auth prompt or unknown-host authenticity prompt
-- any request to pass secrets as CLI args, environment values, environment
-  files, local files, remote files, logs, artifacts, or Codex output
-- staging the workload-auth route requires more files than the public wrapper
-  and internal helper
-- helper override flags are accepted
-- the operator route copies the summary back to Mac `.out`
-- the operator route prints full summary JSON
-- the operator route creates operator summaries or generated artifacts
-- the operator route runs Infrastructure Manager refresh, support-bundle
-  collection, CP proof, reset/unseal, runtime identity generation, or
-  workload-auth bootstrap
-- the operator route combines workload-auth evidence with reset/unseal
-- a generic helper dispatcher is introduced
-- generated artifacts are staged or untracked after validation
-
-P0n remains bounded ES Remote Alpha proof/support workflow glue only. The human
-remains the operator. The script minimizes manual stitching, but does not
-eliminate explicit operator prompts. It is not Vault production lifecycle
-automation, not workload-auth bootstrap, not ES Vault token brokerage, not IM
-authority or reconciliation, not CP recovery authority, not Nomad/SPIRE
-boundary redesign, not governed execution proof, and not Remote Alpha
-production, deployment, provisioning, or reconciliation architecture.
-
-### P0o Vault Workload-Auth Bootstrap Planning Surface
-
-`Bounded slice rule`: P0o implements exactly one safe local/print-only
-post-reset bootstrap planning surface:
-
-- `scripts/remote_alpha_operator.sh recovery-session
-  vault-workload-auth-bootstrap [--help|--plan|--inventory]`
-
-This surface exists because the first post-reset workload-auth evidence route
-proved route mechanics far enough to write the canonical summary, but the
-functional smoke failed at Vault JWT login. Safe triage fields from that summary
-were:
-
-- schema matched
-- summary was fresh
-- redaction scan passed
-- `vault.initialized=true`
-- `vault.sealed=false`
-- `vault.auth_mount=jwt`
-- `vault.role=service_execution`
-- `vault.audience=vault`
-- `vault_workload_auth_smoke=fail`
-- `auth_smoke.vault_login=fail`
-
-The conservative failure classification is only:
-
-- `Vault JWT login rejected or not configured`
-
-That classification means the route mechanics partially passed and the
-workload-auth functional failure point is Vault JWT login. It does not prove
-which Vault object is missing or mismatched.
-
-P0o is plan/inventory only. It does not run live SSH, sudo, Vault,
-workload-auth checks, reset/unseal, Infrastructure Manager refresh,
-support-bundle collection, CP proof, runtime identity generation, or network
-integration tests. It does not write `.out`, JSON, reports, support bundles,
-operator summaries, generated artifacts, retained bundles, or CP artifacts. It
-does not stage helpers and does not introduce generic helper dispatch.
-
-The P0o plan/inventory text may describe likely post-reset Vault objects/config
-inferred from the existing helper, docs, and tests:
-
-- auth mount: `jwt`
-- JWT auth config with SPIRE JWT validation material selected for the workload
-  trust domain and bound issuer
-- role: `service_execution`
-- `role_type=jwt`
-- `user_claim=sub`
-- `bound_audiences=vault`
-- `bound_subject=spiffe://execution.internal/workload`
-- policy such as `runtime-identity-proof`
-- KV v2 proof secret paths and field shape:
-  - `proof-secrets/data/runtime-identity-vault-login`
-  - `proof-secrets/data/codex-runtime-profile`
-  - field `api_key` present and non-empty, with the value never printed
-- workload-zone config alignment:
-  - `/etc/execution-substrate/vault/workload-zone-vault-config.json`
-
-Allowed flags for `vault-workload-auth-bootstrap` in P0o are:
-
-- `--help`
-- `--plan`
-- `--inventory`
-
-With no mode, the submode defaults to printing the plan/help and exiting zero.
-
-P0o must reject:
-
-- `--execute-bootstrap`
-- `--ssh-target`
-- `--interactive-tty`
-- `--host-local`
-- `--root-token`
-- `--unseal-key`
-- `--client-token`
-- `--vault-token`
-- `--api-key`
-- `--jwt-svid`
-- `--private-key`
-- `--password`
-- `--secret`
-- `--execute-reset`
-- `--dry-run`
-- `--unseal-only`
-- `--post-unseal-check`
-- `--apply`
-- `--governed-smoke-command`
-- workload-auth helper override flags
-- proof secret value flags
-- arbitrary commands
-- unknown flags
-- duplicate flags
-- equals-form options
-- extra positionals beyond the submode/mode
-
-Future bootstrap execution, if implemented, must be a separately audited
-secret-sensitive route. Root tokens must never be accepted as CLI arguments,
-environment variables, files, `.out`, reports, support bundles, retained
-bundles, or Codex output. Any root-token use must happen only through an
-explicit visible or silent operator prompt in a named secret-sensitive mode. The
-future route must use no transcript capture, no `tee`, and no `script`. Proof
-secret values must never be printed, copied, summarized, or logged.
-
-Bootstrap must not claim workload-auth success; it only configures expected
-objects. The workload-auth check remains a separate command after bootstrap.
-Any future bootstrap artifact must be non-secret evidence/projection only and
-must not become readiness authority, Vault production readiness, governed
-execution proof, IM authority, CP recovery authority, ES Vault token brokerage,
-or Remote Alpha deployment/provisioning/reconciliation architecture.
-
-### P0p Vault Workload-Auth Bootstrap Execution Contract Prep
-
-`Bounded slice rule`: P0p defines the future secret-sensitive workload-auth
-bootstrap execution route before implementation. It is docs/static-test prep
-only.
-
-Future command shape:
-
-- `scripts/remote_alpha_operator.sh recovery-session
-  vault-workload-auth-bootstrap --ssh-target <target> --execute-bootstrap
-  --interactive-tty`
-
-Current safe modes remain:
-
-- `scripts/remote_alpha_operator.sh recovery-session
-  vault-workload-auth-bootstrap --help`
-- `scripts/remote_alpha_operator.sh recovery-session
-  vault-workload-auth-bootstrap --plan`
-- `scripts/remote_alpha_operator.sh recovery-session
-  vault-workload-auth-bootstrap --inventory`
-
-With no mode, the submode must continue to print plan/help and exit zero. P0p
-does not implement `--execute-bootstrap`, `--ssh-target` execution, helper
-staging, root-token prompts, proof-secret prompts, Vault writes, remote summary
-creation, or live validation.
-
-Helper strategy:
-
-- The future implementation should add one dedicated fixed public helper,
-  `scripts/remote_alpha_vault_workload_auth_bootstrap.sh`, with one fixed
-  sourced internal implementation,
-  `scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh`.
-- The operator facade may stage only that public/internal bootstrap helper
-  pair and must preserve their relative layout on the remote host.
-- Ad hoc manual Vault write commands are not the preferred execution path
-  because they reintroduce stitching and are harder to test and redact.
-- The future route must not stage `scripts/remote_alpha_operator.sh`, stage a
-  helper bundle, stage reset/unseal helpers, stage the workload-auth check
-  helper, stage runtime identity or service-user helpers, source remote helpers
-  from the facade, construct helper paths from user input, or introduce generic
-  helper dispatch.
-
-Intended Vault objects/config:
-
-- auth mount `jwt`
-- JWT auth config with SPIRE validation material selected for the workload trust
-  domain and bound issuer
-- JWT auth config includes all active JWT-SVID RSA validation public keys for
-  the selected workload trust domain, not just the first key
-- role `service_execution`
-- `role_type=jwt`
-- `user_claim=sub`
-- `bound_audiences=vault`
-- `bound_subject=spiffe://execution.internal/workload`
-- policy `runtime-identity-proof`
-- KV v2 proof paths:
-  - `proof-secrets/data/runtime-identity-vault-login`
-  - `proof-secrets/data/codex-runtime-profile`
-- proof runtime field `api_key` present and non-empty, with the value never
-  printed
-- workload-zone config alignment at
-  `/etc/execution-substrate/vault/workload-zone-vault-config.json`
-
-Prompt and secret model:
-
-- The human remains the operator.
-- ES remains a bounded Remote Alpha operator facade/workflow, not a Vault token
-  broker.
-- Vault owns token, secret, and lease authority.
-- SPIRE owns JWT-SVID issuance.
-- If the future route needs a Vault root token or equivalent bootstrap
-  authority, it may obtain it only through an explicit visible or silent
-  prompt bound to the named `--execute-bootstrap --interactive-tty` mode,
-  reading from the interactive TTY only.
-- If the future route needs a proof secret value, it may obtain it only through
-  the same TTY-only prompt posture.
-- Root tokens, unseal keys, client tokens, Vault tokens, JWT-SVID payloads, API
-  keys, private keys, passwords, proof secret values, and secret payloads must
-  never enter CLI arguments, environment variables, environment files, local or
-  remote files, shell history, logs, `.out`, reports, support bundles, retained
-  bundles, CP artifacts, helper summaries, printed commands, terminal
-  transcripts, or Codex output.
-- The future helper must not rely on token-bearing `VAULT_TOKEN` environment
-  variables, token-bearing Vault CLI arguments, token files such as
-  `.vault-token`, `tee`, or `script`. If the Vault CLI cannot satisfy that
-  posture, the helper must use an implementation path that keeps bootstrap
-  authority only in process memory and never exposes it through argv, env,
-  files, or output.
-
-Execution boundaries:
-
-- The future route may configure only the intended Vault objects/config.
-- It must not run a workload-auth check.
-- It must not run reset or unseal.
-- It must not run Infrastructure Manager refresh.
-- It must not collect support bundles.
-- It must not run CP proof.
-- It must not run runtime identity summary or runtime identity generation.
-- It must not run governed smoke or default readiness validation.
-- It must not claim workload-auth success, runtime-profile readiness, submit
-  readiness, Vault production readiness, governed execution proof, IM
-  authority, CP recovery authority, ES Vault token brokerage, or Remote Alpha
-  deployment/provisioning/reconciliation architecture.
-- The workload-auth check remains a separate post-bootstrap command.
-
-Summary/evidence behavior:
-
-- The future implementation should write one remote-only non-secret bootstrap
-  summary:
-  `/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json`.
-- The schema name should be
-  `execution-substrate.remote-alpha.vault-workload-auth-bootstrap-summary.v1`.
-- The first execution slice must not copy that summary back to Mac `.out`.
-- The summary is evidence/projection only, not authority and not an IM input.
-- The summary may contain only statuses, booleans, path labels, object names,
-  byte counts, SHA-256 digests, cleanup status, redaction flags, non-authority
-  labels, and explicit non-claims.
-- The summary must not contain a root token, unseal key, client token, Vault
-  token, JWT-SVID payload, API key value, private key, password, proof secret
-  value, secret payload, raw Vault output, or terminal transcript.
-
-Allowed future execution flags:
-
-- `--help`
-- `--plan`
-- `--inventory`
-- `--ssh-target <target>`
-- `--execute-bootstrap`
-- `--interactive-tty`
-
-Flag and topology rules:
-
-- `--help`, `--plan`, `--inventory`, and `--execute-bootstrap` are mutually
-  exclusive route modes.
-- `--ssh-target` and `--interactive-tty` are valid only with
-  `--execute-bootstrap`.
-- `--execute-bootstrap` requires both `--ssh-target <target>` and
-  `--interactive-tty`.
-- The SSH target must be a single target, not an SSH option or shell command.
-- The future Mac-side route must require visible local stdin and stdout before
-  staging, allocate an interactive SSH TTY such as `ssh -tt`, stage into a
-  route-specific remote scratch root, and attempt staged-helper cleanup by
-  default.
-- Duplicate route flags, equals-form options, unknown flags, extra
-  positionals, and secret-like arguments must fail before staging or live
-  action.
-
-Forbidden future execution flags and inputs include:
-
-- `--host-local`
-- `--dry-run`
-- `--execute-reset`
-- `--unseal-only`
-- `--post-unseal-check`
-- `--apply`
-- `--interactive-sudo`
-- `--governed-smoke-command`
-- `--keep-staging-on-failure`
-- workload-auth helper override flags
-- Vault address, role, audience, path, proof-path, SPIFFE ID, config path,
-  summary path, container probe image, or SPIRE socket override flags
-- arbitrary commands
-- helper path overrides
-- `--root-token`
-- `--unseal-key`
-- `--client-token`
-- `--vault-token`
-- `--api-key`
-- `--jwt-svid`
-- `--private-key`
-- `--password`
-- `--secret`
-- proof secret value flags
-- any secret-like positional argument
-
-Future implementation tests:
-
-- must be fake/static before any live-validation slice
-- must not run live Vault, live SSH, sudo, workload-auth checks, reset/unseal,
-  Infrastructure Manager refresh, support-bundle collection, CP proof, runtime
-  identity generation, or network-dependent integration tests
-- should use fake SSH/SCP, a fake staged helper, and fake Vault/API command
-  capture when the helper is introduced
-- should assert no secret is passed by argv, env, file, printed command,
-  transcript, `.out`, report, support bundle, retained bundle, CP artifact,
-  helper summary, or Codex-facing output
-- should assert no `tee`, no `script`, no token-bearing `VAULT_TOKEN`, no
-  token-bearing Vault CLI argument, and no token file such as `.vault-token`
-- should assert only the dedicated public/internal bootstrap helper pair is
-  staged and cleanup is attempted by default
-- should assert summary schema and redaction behavior if the summary is
-  implemented
-- should assert the future route cannot bundle workload-auth checks,
-  reset/unseal, IM refresh, support-bundle collection, CP proof, runtime
-  identity summary, runtime identity generation, governed smoke, or default
-  readiness validation
-
-### P0q Vault Workload-Auth Bootstrap Execution Route
-
-`Bounded slice rule`: P0q implements the dedicated secret-sensitive
-workload-auth bootstrap execution route and bounded summary-path preparation
-route plus bounded config-readability and SPIRE bundle-read preparation routes
-with fake/static validation only. It does not run live SSH, live sudo,
-Vault, workload-auth checks, reset/unseal,
-Infrastructure Manager refresh, support-bundle collection, CP proof, runtime
-identity summary, runtime identity generation, governed smoke, default
-readiness validation, or network-dependent integration tests during validation.
-
-Helper strategy:
-
-- Public helper:
-  `scripts/remote_alpha_vault_workload_auth_bootstrap.sh`
-- Internal helper:
-  `scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh`
-- The public helper sources only the fixed internal helper from the repository
-  relative layout.
-- The operator facade may stage only that public/internal bootstrap helper pair.
-  It must not stage `scripts/remote_alpha_operator.sh`, reset/unseal helpers,
-  the workload-auth check helper, runtime identity helpers, service-user
-  helpers, bundles, unrelated helpers, or a generic helper dispatcher.
-
-Mac-side operator route:
-
-- `scripts/remote_alpha_operator.sh recovery-session
-  vault-workload-auth-bootstrap --ssh-target <target> --execute-bootstrap
-  --interactive-tty`
-- `scripts/remote_alpha_operator.sh recovery-session
-  vault-workload-auth-bootstrap --ssh-target <target> --prepare-summary-path
-  --interactive-tty`
-- `scripts/remote_alpha_operator.sh recovery-session
-  vault-workload-auth-bootstrap --ssh-target <target>
-  --prepare-config-readability --interactive-tty`
-- `scripts/remote_alpha_operator.sh recovery-session
-  vault-workload-auth-bootstrap --ssh-target <target>
-  --prepare-spire-bundle-read --interactive-tty`
-- Combined form:
-  `scripts/remote_alpha_operator.sh recovery-session
-  vault-workload-auth-bootstrap --ssh-target <target> --execute-bootstrap
-  --prepare-summary-path --prepare-config-readability
-  --prepare-spire-bundle-read --interactive-tty`
-
-Safe modes remain:
-
-- `scripts/remote_alpha_operator.sh recovery-session
-  vault-workload-auth-bootstrap --help`
-- `scripts/remote_alpha_operator.sh recovery-session
-  vault-workload-auth-bootstrap --plan`
-- `scripts/remote_alpha_operator.sh recovery-session
-  vault-workload-auth-bootstrap --inventory`
-
-Secret prompt model:
-
-- The human remains the operator.
-- ES remains a bounded Remote Alpha operator facade/workflow, not a Vault token
-  broker.
-- Vault owns token, secret, and lease authority.
-- SPIRE owns JWT-SVID issuance.
-- The helper prompts for Vault bootstrap authority and proof secret values only
-  on the visible/silent remote TTY owned by the human operator.
-- Root tokens, unseal keys, client tokens, Vault tokens, JWT-SVID payloads, API
-  keys, private keys, passwords, proof secret values, and secret payloads must
-  never enter CLI arguments, environment variables, environment files, local or
-  remote files, shell history, logs, `.out`, reports, support bundles, retained
-  bundles, CP artifacts, helper summaries, printed commands, terminal
-  transcripts, `tee`, `script`, or Codex output.
-- Before either prompt, and before any SPIRE/Vault operation or Vault write, the
-  helper must run a secret-free writability preflight for the canonical summary
-  path
-  `/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json`.
-  The preflight may create `/var/tmp/execution-substrate-remote-alpha` when it
-  is missing and safe for the helper user to create. If the parent exists but is
-  not writable by the helper user, or the summary path cannot be written safely,
-  the helper must fail before prompting, print only a non-secret
-  `summary_preflight_failed` classification, leave no summary or temp summary
-  when possible, and run no Vault writes.
-- After summary preflight succeeds, and still before either prompt or any
-  SPIRE/Vault operation, the helper must preflight readability of
-  `/etc/execution-substrate/vault/workload-zone-vault-config.json`. If the
-  config is missing, not regular, or unreadable by the helper user, the helper
-  must fail before prompting, write/retain only a safe failure summary when
-  summary preflight passed, classify the failure as `config_load` with
-  `config_missing`, `config_invalid`, or `config_unreadable`, and run no Vault
-  writes.
-- After config preflight/load succeeds, and still before either prompt or any
-  Vault operation/write, the helper must preflight the fixed SPIRE bundle-read
-  command used to obtain public JWT validation material:
-  `spire-server bundle show -format spiffe -socketPath
-  /run/spire/server/private/api.sock`. If the command fails, returns malformed
-  output, or does not contain usable JWT-SVID RSA validation material, the
-  helper must fail before prompting, write/retain only a safe failure summary
-  when summary preflight passed, classify the failure as `jwt_auth_config` with
-  a safe class such as `invalid_response` and a safe message class such as
-  `spire_bundle_show_failed`, set
-  `operations.spire_jwt_validation_material.status=fail`, and run no Vault
-  writes. It must not print raw SPIRE output, raw SPIRE stderr, or bundle
-  contents. When the SPIFFE bundle output is a bundle map, the helper must select
-  JWT validation material from the workload SPIFFE ID trust domain rather than
-  from the first available trust domain. It must configure all active JWT-SVID
-  RSA validation public keys for that selected trust domain rather than one
-  arbitrary key. The helper may record only safe source/shape labels, selected
-  trust-domain labels, key counts, a validation pubkey count, and a digest set or
-  aggregate digest; it must not summarize raw public key material or raw bundle
-  JSON. This preserves the older safe-diagnostic vocabulary of safe source/shape
-  labels, key counts, selected trust-domain labels, and a digest while adding
-  the all-key count and digest-set detail.
-
-Summary-path preparation:
-
-- The first real bootstrap attempt failed because the remote summary parent
-  `/var/tmp/execution-substrate-remote-alpha` existed as `root:root` mode
-  `0755`, and the helper could not write
-  `/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json`.
-  Because the failure occurred at summary writing, that attempt did not prove
-  whether Vault objects were or were not configured.
-- Commit `e4d7016` added helper-side summary writability preflight before any
-  Vault/root/proof prompt. The bounded follow-up operator route adds
-  `--prepare-summary-path` so the human operator can explicitly prepare the
-  path before retrying live bootstrap.
-- Preparation is OS/filesystem setup only. It prepares only
-  `/var/tmp/execution-substrate-remote-alpha`,
-  `/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json`,
-  and same-directory temp writability for that summary. It must not run Vault,
-  request Vault/root/proof secret material, run workload-auth checks,
-  reset/unseal, IM, support bundles, CP proof, runtime identity generation,
-  helper staging, or summary copy-back.
-- Before any sudo step, preparation checks the parent with
-  `remote_alpha_prepare_output_dir`: it refuses
-  (`error_classification=summary_parent_unsafe`) a symbolic link anywhere on
-  the path, a parent that belongs to an account other than root or the helper
-  user, and a parent its group or others can write.
-- If the parent is missing, preparation creates it. If the parent exists but is
-  not writable/executable by the helper user, preparation uses only an explicit
-  operator-authorized OS sudo prompt through the visible SSH TTY to make that
-  parent helper-user/group owned with mode `0750` (through `chown -h`, which
-  never follows a link). The preparation command must
-  keep SSH stdin attached to the visible terminal instead of feeding the remote
-  script over SSH stdin, so sudo controls password echo suppression. If the
-  bootstrap summary file already exists as a regular file but is not writable by
-  the helper user, preparation uses visible sudo to make only that file
-  helper-owned with mode `0600`; a summary path that is a symbolic link is
-  refused (`summary_path_symlink`). Preparation does not delete workload-auth check
-  summaries or other unrelated evidence files, creates and removes only a hidden
-  same-directory temp probe, and creates no final bootstrap summary in
-  standalone mode.
-- In the combined form, preparation must complete before helper staging,
-  helper-side preflight, any Vault bootstrap authority prompt, any proof secret
-  prompt, and any Vault write. If preparation fails, the route stops before
-  helper execution and prints only non-secret status/classification.
-
-Config-readability preparation:
-
-- After `e4d7016` and `a0efd04`, a live retry reached `config_load` and failed
-  before any secret prompt with `secret_prompts_started=false` and
-  `vault_operations_started=false`, likely because the helper user could not
-  read
-  `/etc/execution-substrate/vault/workload-zone-vault-config.json`.
-- `--prepare-config-readability` is OS/filesystem setup only. It prepares only
-  helper-user readability for the fixed workload-zone config path and the fixed
-  parent execute ACLs needed for that path. It must not run Vault, request
-  Vault/root/proof secret material, run workload-auth checks, reset/unseal, IM,
-  support bundles, CP proof, runtime identity generation, helper staging,
-  config content printing, or summary/config copy-back.
-- Because this repo does not define a workload-zone-config-specific group
-  ownership model, the bounded preparation policy is fixed-path user ACLs when
-  needed: require the config file to exist and be regular; if it is already
-  readable by the helper user, make no permission change; otherwise use only an
-  explicit operator-authorized OS sudo prompt through the visible SSH TTY to
-  apply execute ACLs to `/etc/execution-substrate` and
-  `/etc/execution-substrate/vault`, and a read ACL to
-  `/etc/execution-substrate/vault/workload-zone-vault-config.json` for the helper
-  user. It must not world-read the config, chown broad `/etc` directories,
-  delete unrelated summaries, or print the config contents. If `setfacl` is
-  unavailable or readability is still not proven, preparation fails before
-  helper execution with only non-secret status/classification.
-- In the combined form, config-readability preparation runs after summary-path
-  preparation and before SPIRE bundle-read preparation, helper staging/execution,
-  any Vault bootstrap authority prompt, proof secret prompt, or Vault write.
-  Inside the helper, summary preflight runs before config readability/load
-  preflight, and both complete before the SPIRE bundle-read preflight and before
-  any Vault prompt or write.
-
-SPIRE bundle-read preparation:
-
-- After summary-path and config-readability preparation succeeded, a live retry
-  reached `jwt_auth_config` before any secret prompt or Vault operation and
-  failed while obtaining SPIRE JWT validation material from `spire-server bundle
-  show -format spiffe -socketPath /run/spire/server/private/api.sock`.
-- `--prepare-spire-bundle-read` is OS/filesystem/capability setup only. It
-  prepares only helper-user access for the fixed SPIRE server bundle-read
-  command and fixed SPIRE server socket path. It must not run Vault, request
-  Vault/root/proof secret material, run workload-auth checks, reset/unseal, IM,
-  support bundles, CP proof, runtime identity generation, helper staging, SPIRE
-  bundle content printing, or summary/bundle copy-back. The bundle output is
-  discarded.
-- Because this repo does not define a SPIRE-server-socket-specific group
-  ownership model for this recovery route, the bounded preparation policy is
-  fixed-path user ACLs when needed: discard-output probe the exact bundle-read
-  command first; if it already succeeds, classify the path as
-  `spire_socket_present_accessible` and make no permission change. Otherwise
-  require `spire-server` to exist, failing with
-  `spire_server_command_missing` when absent; if systemd service state is
-  available and `spire-server` is not active, fail with
-  `spire_server_inactive_or_unknown`.
-  The route then uses only the explicit operator-authorized OS sudo prompt
-  through the visible SSH TTY to inspect the fixed parents and socket before
-  classifying absence, so helper-user traversal denial under `/run/spire/server`
-  is not mislabeled as a missing parent. If sudo-visible inspection shows a
-  missing fixed parent, missing socket, or wrong socket type, fail with
-  `spire_socket_parent_missing`, `spire_socket_missing`, or
-  `spire_socket_not_socket`; do not create SPIRE parents or sockets and do not
-  restart or reconfigure SPIRE. If sudo-visible inspection shows the fixed
-  socket exists as a socket but the helper user lacks traversal or socket
-  read/write access, classify it as `spire_socket_present_needs_acl`, require
-  `setfacl`, apply execute ACLs only to `/run/spire`, `/run/spire/server`, and
-  `/run/spire/server/private` when needed, and apply a read/write ACL only to
-  `/run/spire/server/private/api.sock` for the helper user. If the exact
-  discard-output bundle-read still fails after fixed-path access prep, fail
-  with `spire_bundle_show_failed`. The route must not world-read or world-write
-  the socket, chown broad `/run` directories, grant access to workloads, add
-  generic command execution, print bundle contents, or copy bundle contents to
-  Mac `.out`.
-- In the combined form, ordering is summary-path preparation, then
-  config-readability preparation, then SPIRE bundle-read preparation, then
-  helper staging/execution. Inside the helper, summary preflight runs before
-  config readability/load preflight, and the SPIRE bundle-read preflight runs
-  before any Vault bootstrap authority prompt, proof secret prompt, Vault
-  operation, or Vault write.
-
-Vault API strategy:
-
-- The helper uses an in-process HTTPS client for Vault API writes.
-- The helper must not use `VAULT_TOKEN`, `vault login`, token-bearing Vault CLI
-  arguments, token files such as `.vault-token`, transcript capture, `tee`, or
-  `script`.
-- Bootstrap authority may exist only in helper process memory for the duration
-  of the helper operation and should be cleared where practical.
-
-Configured Vault objects/config:
-
-- auth mount `jwt`
-- JWT auth config with SPIRE validation material selected for the workload trust
-  domain and bound issuer
-- JWT auth config includes all active JWT-SVID RSA validation public keys for
-  the selected workload trust domain, not just the first key
-- role `service_execution`
-- `role_type=jwt`
-- `user_claim=sub`
-- `bound_audiences=vault`
-- `bound_subject=spiffe://execution.internal/workload`
-- policy `runtime-identity-proof`
-- KV v2 proof paths:
-  - `proof-secrets/data/runtime-identity-vault-login`
-  - `proof-secrets/data/codex-runtime-profile`
-- proof runtime field `api_key` present and non-empty, with the value never
-  printed
-- workload-zone config alignment at
-  `/etc/execution-substrate/vault/workload-zone-vault-config.json`
-
-Execution boundaries:
-
-- P0q may configure only the intended Vault objects/config.
-- It must not run a workload-auth check.
-- It must not run reset or unseal.
-- It must not run Infrastructure Manager refresh.
-- It must not collect support bundles.
-- It must not run CP proof.
-- It must not run runtime identity summary or runtime identity generation.
-- It must not run governed smoke, default readiness validation, or post-unseal
-  checks.
-- It must not claim workload-auth success, runtime-profile readiness, submit
-  readiness, Vault production readiness, governed execution proof, IM
-  authority, CP recovery authority, ES Vault token brokerage, or Remote Alpha
-  production/deployment/provisioning/reconciliation architecture.
-- The workload-auth check remains a separate post-bootstrap command.
-
-Summary/evidence behavior:
-
-- P0q writes only one remote-only non-secret bootstrap summary:
-  `/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json`.
-- The schema is
-  `execution-substrate.remote-alpha.vault-workload-auth-bootstrap-summary.v1`.
-- The summary is evidence/projection only, not authority and not an IM input.
-- The route must not copy that summary back to Mac `.out`.
-- The route must not create an operator summary.
-- The helper must write the summary through a temp file in the same directory
-  and atomically rename it only after redaction checks pass. Temp summary files
-  must be removed on failure when possible.
-- The summary may contain only schema, generated time, operation mode,
-  configured-object labels, operation statuses/booleans, safe failure
-  phase/class labels, safe prompt/operation-start booleans, safe last/next
-  operation labels, path labels, source labels, shape labels, counts, digests,
-  redaction booleans, and explicit non-claims.
-- After summary preflight succeeds, failures must write a non-secret
-  classification summary when possible: `overall_status=fail`, `failure_phase`,
-  `failure_class`, optional sanitized `failure_message_class`,
-  `secret_prompts_started`, `vault_operations_started`, and
-  `operations.<phase>.status=fail` where applicable. Pre-prompt failures must
-  make clear that secret prompts did not start; post-prompt failures may only
-  record that prompts started, never prompt values.
-- The summary must not contain a root token, unseal key, client token, Vault
-  token, JWT-SVID payload, API key value, private key, password, proof secret
-  value, secret payload, raw exception string, traceback, raw Vault output, raw
-  HTTP headers, operator-entered prompt values, or terminal transcript.
-
-Allowed execution flags:
-
-- `--help`
-- `--plan`
-- `--inventory`
-- `--ssh-target <target>`
-- `--execute-bootstrap`
-- `--prepare-summary-path`
-- `--prepare-config-readability`
-- `--prepare-spire-bundle-read`
-- `--interactive-tty`
-
-Flag and staging rules:
-
-- `--help`, `--plan`, and `--inventory` are mutually exclusive with
-  `--execute-bootstrap`, `--prepare-summary-path`,
-  `--prepare-config-readability`, and `--prepare-spire-bundle-read`.
-- `--ssh-target` and `--interactive-tty` are valid only with
-  `--execute-bootstrap`, `--prepare-summary-path`,
-  `--prepare-config-readability`, and/or `--prepare-spire-bundle-read`.
-- `--execute-bootstrap`, `--prepare-summary-path`, and
-  `--prepare-config-readability`, and `--prepare-spire-bundle-read` each require
-  both `--ssh-target <target>` and `--interactive-tty`.
-- The SSH target must be a single target, not an SSH option or shell command.
-- The route requires visible local stdin and stdout before preparation or
-  staging.
-- The route allocates an interactive SSH TTY with `ssh -tt` only for the
-  explicit `--interactive-tty` preparation/execution path.
-- Standalone `--prepare-summary-path` runs only the fixed bounded remote
-  preparation command. It does not stage helpers and does not create a bootstrap
-  summary.
-- Standalone `--prepare-config-readability` runs only the fixed bounded remote
-  preparation command for the workload-zone config path. It does not stage
-  helpers, print config contents, or create a bootstrap summary.
-- Standalone `--prepare-spire-bundle-read` runs only the fixed bounded remote
-  preparation command for the SPIRE server bundle-read socket path. It does not
-  stage helpers, print SPIRE bundle contents, copy bundle contents, or create a
-  bootstrap summary.
-- Combined `--execute-bootstrap --prepare-summary-path
-  --prepare-config-readability --prepare-spire-bundle-read` runs summary
-  preparation, then config preparation, then SPIRE bundle-read preparation
-  before helper staging and helper execution.
-- The route stages to a route-specific remote scratch root, stages only the two
-  bootstrap helper files, invokes only the staged public helper, and attempts
-  staged-helper cleanup by default.
-- P0q does not offer `--keep-staging-on-failure`.
-
-Forbidden execution flags and inputs include:
-
-- `--host-local`
-- `--dry-run`
-- `--execute-reset`
-- `--unseal-only`
-- `--post-unseal-check`
-- `--apply`
-- `--interactive-sudo`
-- `--governed-smoke-command`
-- `--keep-staging-on-failure`
-- helper override flags
-- workload-auth helper override flags
-- Vault address, role, audience, path, proof-path, SPIFFE ID, config path,
-  summary path, container probe image, or SPIRE socket override flags
-- arbitrary commands
-- helper path overrides
-- `--root-token`
-- `--unseal-key`
-- `--client-token`
-- `--vault-token`
-- `--api-key`
-- `--jwt-svid`
-- `--private-key`
-- `--password`
-- `--secret`
-- proof secret value flags
-- any secret-like positional argument
-
-P0q tests:
-
-- helper help documents secret posture and non-claims
-- helper rejects secret CLI args, equals-form secret args, and secret env vars
-- fake Vault API capture proves bootstrap authority is not passed by argv, env,
-  file, summary, or Codex-facing output
-- fake Vault API capture proves the proof secret value is never printed or
-  summarized
-- preflight failure before secret prompts proves no root-token prompt, no proof
-  secret prompt, no fake Vault API call, and no summary or temp summary
-- config readability preflight failure before secret prompts proves no root-token
-  prompt, no proof secret prompt, no fake Vault API call, and a safe failure
-  summary with `operations.config_load.status=fail`
-- SPIRE bundle-read preflight failure before secret prompts proves no root-token
-  prompt, no proof secret prompt, no fake Vault API call, and a safe failure
-  summary with `operations.spire_jwt_validation_material.status=fail`
-- fake bootstrap writes the expected fake Vault objects only
-- fake bootstrap writes the Vault JWT auth config with the expected validation
-  material and bound issuer shape
-- fake bootstrap writes all selected workload-trust-domain JWT-SVID RSA
-  validation public keys and ignores non-JWT-SVID RSA keys
-- fake workload-auth check JWT claims align with the bootstrap config labels
-- fake successful bootstrap records the summary preflight and config load as
-  passed, records SPIRE JWT validation material as passed, and stores only a
-  digest instead of raw bundle material
-- static source tests prove redaction checks run before final summary rename
-- summary schema and redaction scans fail on secret-like material
-- operator tests prove help, plan, and inventory stay safe
-- operator tests reject missing `--ssh-target`, missing `--interactive-tty`,
-  forbidden reset/unseal/check/IM/CP/runtime flags, helper override flags,
-  secret-like flags, unknown flags, duplicate flags, equals-form options, and
-  extra positionals before staging
-- fake SSH tests prove `--prepare-summary-path` uses only the bounded remote
-  preparation command, may use visible OS sudo only for filesystem preparation,
-  does not stage helpers, does not invoke Vault/workload-auth/reset/IM/CP/runtime
-  routes, creates no local `.out`, creates no final bootstrap summary, and
-  removes its temp probe
-- fake SSH tests prove `--prepare-config-readability` uses only the bounded
-  fixed-path ACL preparation command, may use visible OS sudo only for
-  filesystem preparation, does not print config contents, does not stage helpers,
-  does not invoke Vault/workload-auth/reset/IM/CP/runtime routes, and creates no
-  local `.out`
-- fake SSH tests prove `--prepare-spire-bundle-read` uses only the bounded
-  fixed-path ACL preparation command, may use visible OS sudo only for
-  filesystem/capability preparation, discards SPIRE bundle command output, does
-  not print/copy bundle contents, does not stage helpers, does not invoke
-  Vault/workload-auth/reset/IM/CP/runtime routes, and creates no local `.out`
-- fake SSH tests prove combined `--execute-bootstrap --prepare-summary-path
-  --prepare-config-readability --prepare-spire-bundle-read` runs summary
-  preparation, then config preparation, then SPIRE bundle-read preparation
-  before helper staging and helper execution
-- fake SSH/SCP tests prove exactly the two bootstrap helper files are staged,
-  `ssh -tt` is used only for execution, only the public bootstrap helper is
-  invoked, cleanup is attempted, no transcript/`tee`/`script` is used, and no
-  Mac `.out` copy-back occurs
-
-#### P0q-R1 Bootstrap Token Limits, Proof History And Unseal-Key Authority
-
-`Bounded slice rule`: P0q-R1 refines the bootstrap helper for findings INF-04,
-INF-05 and the root-token half of INF-06 of the 2026-11-23 infrastructure
-audit. Everything above still holds unless this subsection says otherwise.
-
-Role token limits:
-
-- role `service_execution` also gets `token_ttl`, `token_max_ttl` and
-  `token_bound_cidrs`, from the non-secret environment
-  `REMOTE_ALPHA_BOOTSTRAP_TOKEN_TTL` (default `15m`),
-  `REMOTE_ALPHA_BOOTSTRAP_TOKEN_MAX_TTL` (default `30m`) and
-  `REMOTE_ALPHA_BOOTSTRAP_TOKEN_BOUND_CIDRS` (default `172.17.0.0/16`, the
-  Docker bridge that workloads log in from)
-- Vault checks the bound CIDRs against the connection's source address,
-  for the login and for every later use of the token. Workload containers
-  on the default bridge connect from `172.17.0.x`. The box's own
-  workload-auth check connects from the bridge address only while the host
-  firewall's `host_to_vault_source` chain is loaded (section "Remote Alpha
-  Host Firewall"); without it Docker's masquerade rule makes Vault see the
-  box's LAN address and the login fails with a plain 403
-- the helper validates them before any prompt or Vault request: durations
-  `N` followed by `s`, `m` or `h`, `token_ttl` not above `token_max_ttl`,
-  neither above 24 hours, and at least one strict CIDR that is not `/0`;
-  otherwise it fails at phase `role_token_limits` with `config_invalid`.
-  This operation sits between `summary_preflight` and `config_load`, so a
-  later config failure reports `last_completed_operation=role_token_limits`
-
-Proof history:
-
-- before the new value is written, the helper deletes the metadata, and with
-  it every earlier version, of both proof paths
-  (`proof-secrets/metadata/runtime-identity-vault-login` and
-  `proof-secrets/metadata/codex-runtime-profile`); a path that does not exist
-  yet is accepted
-- so no earlier value, for example an API key written there by hand, stays
-  readable through `?version=N`; the summary records
-  `proof_path_history=all_earlier_versions_and_metadata_deleted_before_write`
-
-Proof value source:
-
-- `REMOTE_ALPHA_BOOTSTRAP_PROOF_VALUE=prompt` (default) keeps the hidden
-  prompt
-- `REMOTE_ALPHA_BOOTSTRAP_PROOF_VALUE=generate` writes a random value made in
-  helper memory to both proof paths and never shows it; this is how the Codex
-  key is discarded
-
-Bootstrap authority:
-
-- `REMOTE_ALPHA_BOOTSTRAP_AUTHORITY=root-token` (default) keeps the prompt for
-  an existing root token
-- `REMOTE_ALPHA_BOOTSTRAP_AUTHORITY=unseal-key` prompts for the single unseal
-  key share instead. The helper starts `sys/generate-root` without a token,
-  requires a threshold of exactly one share, sends the key with the attempt's
-  nonce, and decodes the root token with the one-time password in memory. It
-  uses that root token once, for `auth/token/create-orphan` with policy
-  `root`, `ttl` and `explicit_max_ttl` `15m` and `renewable=false`, then
-  revokes the root token with `auth/token/revoke-self` as the very next
-  request, before Vault's configuration is put back (see "Generate-root
-  access") and before any configuration request. Configuration runs with
-  the 15-minute token, which the helper revokes before it exits, also after
-  a failure.
-- a generate-root attempt that someone else started is refused, not
-  cancelled; an attempt the helper started is cancelled when a later step
-  fails
-- a root token that cannot be revoked fails the run with
-  `root_token_revoke_failed` and a plain warning; a 15-minute token that
-  cannot be revoked is reported and expires by itself
-- the unseal key, the root token, the 15-minute token, the nonce and the
-  one-time password are never printed, logged, written or passed on a command
-  line; the summary records labels only
-
-Signals and interrupted runs:
-
-- before it reads anything, the helper turns core dumps off
-  (`RLIMIT_CORE` 0, which the commands it starts inherit, and
-  `PR_SET_DUMPABLE` 0 through `prctl`, which also stops a `core_pattern`
-  pipe such as systemd-coredump), and it stops (phase `disable_core_dumps`)
-  if either does not hold. It reads both back and does not look at the
-  operating system's name: on a host without `prctl`, such as macOS, it
-  stops there with `core_dumps_not_disabled` (message class
-  `process_still_dumpable`), and there is no fallback. So a crash while the
-  unseal key or a token is in memory writes no core file
-- from before generate-root until the root token is revoked and Vault's
-  configuration is back, SIGINT, SIGTERM, SIGHUP and SIGQUIT are blocked;
-  the reload command inherits that, so Ctrl-C does not cut a reload short.
-  A signal that arrives then takes effect right after that section, at the
-  latest after the reload timeout (60 s) and the two waits (20 s each).
-  The terminal's stop signals (SIGTSTP from Ctrl-Z, SIGTTIN, SIGTTOU) are
-  held over the same section, so the run stops only after it; SIGSTOP
-  cannot be held
-- SIGTERM, SIGHUP and SIGQUIT are turned into the same clean stop as
-  Ctrl-C: no configuration request follows, the 15-minute token is
-  revoked, the summary records `failure_class=interrupted` and
-  `interrupted_by`, the warnings are printed, and the exit code is 128 plus
-  the signal number
-- SIGKILL and a power loss cannot be deferred. Inside the two requests
-  between generate-root's last step and the revoke, they can leave a root
-  token that never expires; its value existed only in the killed process.
-  During the enable or restore reload, they can leave the added line in the
-  file, or Vault answering generate-root without a token from memory while
-  the file is clean. A power loss also reseals Vault
-- the next run finds each of these. With `temporary-config` it refuses a
-  file that mentions `enable_unauthenticated_access` (phase
-  `vault_config_preflight`; remove the marked line, reload) and a Vault
-  that answers generate-root without a token while the file does not say
-  so (phase `generate_root_access_preflight`, class
-  `generate_root_access_open_outside_config_file`; reload Vault). With the
-  15-minute token it counts the root-policy tokens that never expire (no
-  `expire_time`, or periodic) and warns when there are any, operation
-  `standing_root_tokens`, before any configuration request.
-  `REMOTE_ALPHA_BOOTSTRAP_STANDING_ROOT_TOKENS=revoke` (unseal-key only)
-  revokes them with `auth/token/revoke-accessor`, which also revokes the
-  tokens each one made that are not orphans. The summary records counts,
-  never accessors
-
-Generate-root access:
-
-- Vault 2.x (2.0.0 on the box, 2.2.2 in CI) answers `403` to
-  `sys/generate-root` without a token unless its server configuration holds
-  `enable_unauthenticated_access = ["generate-root"]`, which a reload (SIGHUP)
-  applies without a restart or reseal
-- with `unseal-key`, the helper asks Vault (read-only) before it asks for the
-  key, phase `generate_root_access_preflight`
-- `REMOTE_ALPHA_BOOTSTRAP_GENERATE_ROOT_ACCESS=as-configured` (default) never
-  touches Vault's configuration and fails there with
-  `generate_root_unauthenticated_access_disabled` when Vault refuses
-- `REMOTE_ALPHA_BOOTSTRAP_GENERATE_ROOT_ACCESS=temporary-config` (unseal-key
-  only) checks before any prompt that `REMOTE_ALPHA_BOOTSTRAP_VAULT_CONFIG_PATH`
-  (default `/etc/vault.d/vault.hcl`) is a regular file, not a symlink,
-  writable, and does not mention `enable_unauthenticated_access`, and that
-  the first word of `REMOTE_ALPHA_BOOTSTRAP_VAULT_RELOAD_COMMAND` (default
-  `systemctl reload vault.service`) exists. Only when Vault refuses does it
-  add a marked comment and that one setting to the file, reload Vault and
-  wait until Vault answers. After generate-root, once the 15-minute token is
-  made and the root token is revoked, it writes the original bytes back with
-  the same owner and mode, reloads again, and waits until Vault refuses
-  again, all before any configuration request. The Vault account may own
-  the folder of that file, so the helper reads the file without following
-  a link at its name and sets the new file's owner and mode through the
-  descriptor it created it with, never by name. If that cannot be shown, it
-  revokes the 15-minute token, fails with `vault_config_restore_failed` and
-  prints the exact line to remove and the reload command.
-- with `temporary-config`, a Vault that already answers generate-root
-  without a token is refused, before the key prompt and again just before
-  generate-root, because the file was checked not to mention the setting:
-  that state is what a run killed during the restore leaves. If the setting
-  is meant to stay on (set in another file), `as-configured` uses it
-
-Validation:
-
-- fake-Vault tests cover every order, refusal and failure path above
-- one test runs the helper against a real local Vault server (not dev mode;
-  raft, TLS, one key share). It shows that Vault refuses generate-root without
-  a token until the setting is reloaded, that the token accessor list is the
-  same before and after a run, that earlier proof versions are gone, that a
-  workload login gets the 900-second TTL, that a login from outside
-  `token_bound_cidrs` is refused, that a wrong key changes nothing, that the
-  initial root token is reported as a standing root token and that `revoke`
-  revokes it. A second real-Vault test sends SIGINT, SIGTERM, SIGHUP and
-  SIGQUIT from inside the enable and the restore reload and checks that no
-  token stays valid, the file is back, Vault refuses again and no
-  configuration ran. CI installs Vault 2.2.2, so both run there. They still
-  run no live box, SSH or sudo.
-
-### Historical P0r Mac-Side Runtime Identity Summary — Superseded and Non-Authoritative
-
-This entire subsection records superseded compatibility design. It grants no
-current operator route, alias, helper staging, artifact ingestion, discovery,
-aggregation, projection, or Tranche B prerequisite. The direct producer proof
-section remains independent of this history.
-
-Historical bounded-slice record: P0r implemented one Mac-side runtime identity
-evidence route:
-
-- `scripts/remote_alpha_operator.sh recovery-session runtime-identity-summary
-  --ssh-target <target> --interactive-tty`
-
-P0r is implementation/self-audit with static and fake SSH/SCP validation only.
-It does not run live SSH, sudo, SPIRE commands, Vault, workload-auth
-bootstrap/check, reset, unseal, Infrastructure Manager refresh,
-support-bundle collection, CP proof, runtime identity summary live, runtime
-identity generation, or network-dependent integration tests during validation.
-
-The route is separate from workload-auth bootstrap/check and reset/unseal. It is
-evidence/projection only over the existing host-local runtime identity helper
-summary script; it is not runtime identity generation, not runtime-profile
-readiness, not submit readiness, not retained-result readiness, not governed
-execution proof, not CP proof, not production readiness, and not Remote Alpha
-deployment/provisioning/reconciliation architecture. It does not settle the
-reopened runtime-identity handoff seam.
-
-Topology rules:
-
-- `--ssh-target <target>` is required.
-- `--interactive-tty` is required.
-- local stdin and stdout must both be visible terminals before staging or SSH.
-- `--host-local` is not accepted for this Mac-side route.
-- bare `runtime-identity-summary` execution must fail.
-
-Allowed flags for `runtime-identity-summary` in P0r are:
-
-- `--help`
-- `--ssh-target <target>`
-- `--interactive-tty`
-
-P0r must reject:
-
-- `--host-local`
-- `--dry-run`
-- `--check-only`
-- `--execute-reset`
-- `--unseal-only`
-- `--post-unseal-check`
-- `--execute-bootstrap`
-- `--prepare-summary-path`
-- `--prepare-config-readability`
-- `--prepare-spire-bundle-read`
-- `--apply`
-- `--interactive-sudo`
-- `--governed-smoke-command`
-- runtime identity helper override flags
-- output or summary path overrides
-- runtime-support path overrides
-- SPIRE socket overrides
-- workload SPIFFE ID overrides
-- audience overrides
-- arbitrary commands
-- unknown flags
-- duplicate flags
-- extra positional arguments
-- equals-form options
-- secret-like arguments, including root tokens, unseal keys, client tokens,
-  Vault tokens, JWT-SVID payloads, API keys, private keys, passwords, proof
-  secrets, raw identity payloads, and secret payloads
-
-Secret model:
-
-- The route must not accept, parse, print, log, relay, persist, summarize, or
-  copy JWT-SVIDs, Vault tokens, root tokens, unseal keys, API keys, private
-  keys, passwords, proof secrets, raw identity payloads, or secret material.
-- It must not print full summary JSON.
-- It relies on the existing helper's non-secret summary and redaction behavior.
-
-Staging and invocation:
-
-- stage only `scripts/remote_alpha_runtime_identity_helper_summary.sh`
-- do not stage `scripts/remote_alpha_operator.sh`
-- do not stage `scripts/internal/*`
-- do not stage reset/unseal helpers
-- do not stage workload-auth helpers
-- do not stage workload-auth bootstrap helpers
-- do not stage service-user helpers
-- do not stage config/TLS helpers
-- do not stage binary deployment helpers
-- do not stage bundles or unrelated helpers
-- do not introduce generic helper dispatch
-- allocate an interactive SSH TTY with `ssh -tt`
-- invoke only the staged runtime identity helper summary script
-- pass no runtime identity helper override flags
-- never combine runtime identity evidence with workload-auth bootstrap/check,
-  reset, unseal, post-unseal checks, Infrastructure Manager refresh,
-  support-bundle collection, CP proof, runtime identity generation, runtime
-  profile readiness, submit readiness, or retained-result readiness
-- do not capture stdout or stderr to files
-- do not use `tee`
-- do not run `script`
-- cleanup of the staged helper file/root must be attempted by default
-
-Summary/evidence behavior:
-
-- the canonical summary remains remote at
-  `/var/tmp/execution-substrate-remote-alpha/runtime-identity-helper-summary.json`
-- no summary is copied back to Mac `.out` in this route
-- no operator summary file is created
-- after remote success, the operator facade may print only the canonical remote
-  summary path, a reminder that the summary is evidence/projection only and
-  non-authoritative, and printed-only next steps such as
-  `recovery-session --evidence-check --runtime-identity-summary <local-path>`
-  after separate evidence collection
-
-Stop conditions for P0r:
-
-- staging the route requires more files than the public runtime identity helper
-  summary script
-- helper override flags are accepted
-- secret-bearing inputs are accepted
-- JWT-SVIDs, token payloads, raw identity payloads, or secret material are
-  printed or copied
-- the route copies the summary back to Mac `.out`
-- the route prints full summary JSON
-- the route creates operator summaries or generated artifacts
-- the route runs Infrastructure Manager refresh, support-bundle collection, CP
-  proof, reset/unseal, workload-auth bootstrap/check, runtime identity
-  generation, or readiness proof
-- a generic helper dispatcher is introduced
-
-P0r remains bounded ES Remote Alpha proof/support workflow glue only. It is not
-runtime-profile readiness, not submit readiness, not retained-result readiness,
-not governed execution proof, not CP proof, not production readiness, and not
-Remote Alpha production, deployment, provisioning, or reconciliation
-architecture.
-
 ### P0s/P0t Dedicated ES TLS Status-Only Collector
 
 `Reopened redesign seam`: P0s/P0t status and renewal cease to share the
@@ -3377,7 +1954,7 @@ Remote Alpha evidence and repair-support refinement; the old shared
 supervisor/renewal candidate is design evidence only. Renewal is held. This
 section does not grant host provisioning, production PKI, automatic repair,
 service restoration, MA scheduling, IM or CP authority, or governed proof.
-P0q legacy use, the P0u hold, and P0v remain separate.
+The P0u hold and P0v remain separate.
 
 `Temporary compatibility edge`: `recovery-session es-service-tls-status` and
 `recovery-session es-governance-tls-status` retain fixed `--ssh-target` and
@@ -4315,12 +2892,12 @@ Mac-side recovery-session routes:
   --execute-renew`
 
 P0u validation is static and fake SSH/SCP only. It does not run live SSH, sudo,
-live OpenSSL against the remote host, Vault, reset, unseal, workload-auth
-bootstrap/check, runtime identity summary, Infrastructure Manager refresh,
+live OpenSSL against the remote host, Vault, reset, unseal, Infrastructure
+Manager refresh,
 support-bundle collection, CP proof, SPIRE or Nomad mutation, ES binary
 deployment, ES service restart, or network-dependent integration tests. The
-route is separate from IM, CP, Vault, SPIRE, Nomad, workload-auth, reset,
-unseal, runtime identity, ES service TLS renewal, ES governance TLS renewal,
+route is separate from IM, CP, Vault, SPIRE, Nomad, reset, unseal, ES service
+TLS renewal, ES governance TLS renewal,
 and general deployment.
 
 Covered topology and fixed paths:
@@ -4421,11 +2998,6 @@ P0u must reject:
 - `--apply`
 - `--execute-reset`
 - `--unseal-only`
-- `--post-unseal-check`
-- `--execute-bootstrap`
-- `--prepare-summary-path`
-- `--prepare-config-readability`
-- `--prepare-spire-bundle-read`
 - `--interactive-sudo`
 - `--governed-smoke-command`
 - helper override flags
@@ -4467,16 +3039,14 @@ Stop conditions for P0u:
 - private keys or full certificate PEM bodies are printed or copied into
   summaries, reports, `.out`, support bundles, retained bundles, raw workspace
   output, or Codex output
-- the route touches Vault, SPIRE, Nomad, workload-auth, runtime identity,
-  reset/unseal, IM refresh/support-bundle collection, CP proof, ES service
+- the route touches Vault, SPIRE, Nomad, reset/unseal, IM refresh/support-bundle collection, CP proof, ES service
   restart, or generic deployment/provisioning/reconciliation
 - generated artifacts appear outside the documented remote summary/backup path
   or test temp fixtures
 
 P0u remains bounded ES Remote Alpha proof/support workflow glue only. It is not
 generic TLS deployment, not Infrastructure Manager reconciliation, not Control
-Plane authority, not Vault/SPIRE/Nomad authority, not workload-auth or runtime
-identity authority, not production readiness, and not Remote Alpha production,
+Plane authority, not Vault/SPIRE/Nomad authority, not production readiness, and not Remote Alpha production,
 deployment, provisioning, or reconciliation architecture.
 
 ### External TLS Single-Use Incident Authorization
@@ -4615,9 +3185,6 @@ Maintenance route eligibility:
 | `operator-healthcheck-tls-renew` | blocked/status-only | not eligible | blocked | missing authoritative CA custody/signing topology; future identity must be `spiffe://execution.internal/operator/local` |
 | binary deployment check | eligible | not a renewal route | not eligible | check-only deployment evidence; no monitor-driven apply |
 | binary deployment apply | evidence may be summarized after an operator-run helper | not eligible through a monitor | not eligible | deployment/provisioning-like mutation, not maintenance renewal |
-| workload-auth check | eligible | not a renewal route | not eligible | evidence/projection only |
-| workload-auth bootstrap | evidence may be summarized after an operator-run helper | not eligible through a monitor | not eligible | authority-bearing Vault/bootstrap surface, not renewal |
-| runtime identity summary | eligible | not a renewal route | not eligible | monitorable evidence only; not runtime identity authority |
 
 Automatic renewal eligibility requires all of the following before a route can
 be marked eligible: route-specific docs, route-specific tests, audit evidence,
@@ -4635,7 +3202,7 @@ Stop conditions for the future monitor:
 - any renewal requires secrets in monitor-controlled args, env, logs, evidence,
   or notifications
 - any scheduler behavior becomes a hidden remote reconciliation loop
-- binary deployment apply, workload-auth bootstrap, CP proof, IM refresh, or
+- binary deployment apply, CP proof, IM refresh, or
   support-bundle collection is treated as renewal authority
 - operator healthcheck renewal proceeds before CA custody/signing topology is
   documented
@@ -5217,69 +3784,6 @@ These support-bundle summaries are ES-owned runtime and substrate evidence only.
 They do not change ES lifecycle semantics, retained-result semantics,
 authority-handoff semantics, readiness truth, or the producer declaration
 boundary.
-
-## Runtime Identity Helper Proof Slice
-
-The current remote supported-host runtime identity helper proof slice is
-intentionally narrower than a live remote governed-execution proof. It is
-limited to verifying:
-
-- `/usr/local/bin/es-runtime-support` is installed on the remote host
-- remote-host SPIRE server and SPIRE agent health
-- the persistent SPIRE workload registration used by the helper
-- root-owned local fetch over `/run/spire/sockets/agent.sock`
-- helper-private raw SPIRE exposure boundaries
-- non-secret host evidence summaries
-
-It does not prove Vault readiness, runtime-profile readiness, ES submit
-readiness, producer-contract compatibility, retained-result readiness, or live
-run compatibility for a client.
-
-Because the current helper starts as `0:0`, the current Remote Alpha helper
-proof registration also uses the broad root selector set `unix:uid:0` plus
-`unix:gid:0` for `spiffe://execution.internal/workload`. That registration is
-Alpha-only proof scope, not product posture. Remote product hardening must
-narrow or replace that selector model before a broader runtime identity claim
-is accepted.
-Workstream F slice F1 (`.docs/system_overview/runtime_identity_handoff.md`,
-section 11) replaces it with one entry per named workload, selected by a
-Docker container label and `unix:uid:0`, and one Vault role and policy per
-name. It lands with WI-3, with a box run and scripted rollback.
-
-The raw SPIRE Workload API socket remains helper-private. Fixed workload
-UID:GID `10000:10000` and other non-helper identities must not receive direct
-access to `/run/spire/sockets/agent.sock` or to helper-private raw SPIRE path
-aliases.
-
-The current host-local non-secret evidence summary for this slice is
-`/var/tmp/execution-substrate-remote-alpha/runtime-identity-helper-summary.json`.
-That summary, Remote Alpha support bundles, and any repo-retained artifacts
-accepted as evidence for this slice must not persist JWT-SVID contents, X.509
-SVID bodies, private keys, or other secret material. Old ignored
-`.out/es-proof-*` supported-local proof workspaces are not accepted evidence
-for this remote helper slice and must not be used to widen its claims.
-
-The repo-supported generator for that host-local summary is
-`scripts/remote_alpha_runtime_identity_helper_summary.sh`. Operators run the
-generator on the Remote Alpha host, normally with `sudo`, so it can exercise
-the helper-local SPIRE fetch smoke as root while still recording only
-non-secret status. The generator writes
-`execution-substrate.remote-runtime-identity-helper-summary.v1alpha1` JSON to
-`/var/tmp/execution-substrate-remote-alpha/runtime-identity-helper-summary.json`
-by default and must keep the summary readable by Infrastructure Manager live
-refresh. It records the installed `/usr/local/bin/es-runtime-support` metadata,
-SPIRE server/agent health, the Alpha-only
-`spiffe://execution.internal/workload` registration, helper-local fetch status
-without JWT-SVID bodies, raw SPIRE socket non-exposure checks for `ds` and UID
-`10000`, Docker/Nomad status, non-authority labels, and explicit redaction
-markers.
-
-The generator is a Remote Alpha evidence generator only. It is not governed
-execution proof, not CP run-control authority, not ES submit authority, not
-runtime-profile readiness, not Vault readiness, not production posture, and not
-a replacement for the Milestone 3 proof. `--dry-run`/`--check-only` mode must
-skip the SPIRE JWT fetch smoke, write nothing, and print only non-secret
-diagnostic JSON.
 
 ## Remote AGS Sealed + ARS De-root + EGS De-root Hardening Tranche
 
@@ -6929,55 +5433,18 @@ The active repo-derived inputs for this migration helper remain:
 - systemd drop-in dir `/etc/systemd/system/es.service.d`
 - systemd drop-in path `/etc/systemd/system/es.service.d/10-account.conf`
 
-## Remote Vault/Workload-Auth Slice
+## Remote Vault
 
-Remote Supported-Host Alpha may also prove a separate host-local Vault and
-workload-auth slice without installing ES services or widening ES runtime
-claims.
-
-That slice is intentionally limited to verifying:
-
-- Vault is installed from an operator-chosen package source and runs as a
-  systemd service on the remote Linux host
-- the Vault posture is explicitly Alpha/internal rather than production
-- the workload-visible Vault HTTPS address is reachable from future
-  bridge-networked Docker/Nomad allocations only as broadly as needed for that
-  workload-auth path
-- the Vault JWT auth mount and role are configured for the helper SPIFFE
-  identity path needed by future ES runtime identity handoff
-- a root-owned helper-matching process can fetch a SPIRE JWT-SVID for the
-  expected audience, log in through the configured Vault JWT auth path, and
-  receive a Vault token without printing or persisting the token
-- the issued Vault token can perform the bounded self-verification and proof
-  operations this slice treats as required: self-lookup over
-  `GET /auth/token/lookup-self`, one proof read at
-  `proof-secrets/data/runtime-identity-vault-login`, one exact proof-runtime
-  secret read at `proof-secrets/data/codex-runtime-profile` for field
-  `api_key`, and self-revoke, all without persisting the token or secret
-  payload
-- non-secret workload-zone Vault configuration material exists for later ES
-  startup/config installation
-- non-secret host evidence summaries record only bounded metadata and explicit
-  not-claimed readiness fields
-
-This slice does not prove ES service health, runtime-profile readiness, submit
-readiness, producer-contract compatibility, retained-result readiness, or live
-run compatibility for a client.
-
-The current repo-derived workload-auth target for this slice remains the
-bounded helper identity path:
-
-- trust domain `execution.internal`
-- SPIFFE ID `spiffe://execution.internal/workload`
-- JWT auth method constrained as narrowly as the active repo/runtime supports
-- current JWT audience `vault`
-- current required proof-read path `proof-secrets/data/runtime-identity-vault-login`
-- current required proof-runtime secret path `proof-secrets/data/codex-runtime-profile`
-- current required proof-runtime secret field `api_key`
+No run logs in to Vault today, so nothing in ES uses the Vault of a Remote
+Alpha host, and such a host switches it off (section "Remote SPIRE And Vault
+Off And On"). This section holds its posture, its reset and the move to its own
+service account. No script in this repository sets up a Vault login for runs or
+checks one. The login of a named workload comes with WI-3d
+(`.docs/system_overview/named_workload_identities.md`).
 
 ### Alpha Vault posture
 
-Remote Alpha Vault for this slice must stay explicitly internal and
+Remote Alpha Vault must stay explicitly internal and
 non-productized:
 
 - single-node only
@@ -6995,8 +5462,8 @@ material must remain root-only on the remote host. It must not be copied into:
 - remote Alpha proof summaries
 - repo-retained proof workspaces
 
-If init or unseal material cannot be handled that way, the slice must stop
-instead of widening evidence or secret persistence.
+If init or unseal material cannot be handled that way, stop instead of widening
+evidence or secret persistence.
 
 ### Disposable Vault reset/rebootstrap helper
 
@@ -7037,20 +5504,6 @@ Required behavior for this helper:
 - run `vault operator unseal` interactively and never pass the unseal key as a
   command-line argument
 - verify the post-unseal state reports `sealed=false`
-- optionally run the repo-supported workload-auth checker after unseal when
-  the operator requests `--post-unseal-check`. The checker is the one named by
-  `--workload-auth-checker`, else `scripts/remote_alpha_vault_workload_auth_check.sh`
-  in the checkout that holds the helper; it is never searched for. The helper
-  resolves that path once per run, before changing anything, to an absolute
-  path with no `..`, `.` or symbolic link, and hands `sudo` exactly that
-  path, so a link that moves during the reset does not change what runs. It
-  runs it with `sudo` only when nobody but root and the operator can change
-  the scripts folder that holds it (every folder from `/` down belongs to
-  root or the operator and is writable by neither its group nor others unless
-  it has the sticky bit; everything in it belongs to root or the operator, is
-  a folder or a regular file, and is writable by neither its group nor
-  others; no symbolic link), and it checks that before changing anything and
-  again right before running it
 - print the Mac-side Infrastructure Manager live-refresh command after
   completion
 
@@ -7058,16 +5511,15 @@ The helper must use `set +x`, `umask 077`, and must not write generated secret
 values to repo files, `.out`, logs, support bundles, retained bundles, reports,
 shell history, or script output. The helper may print non-secret status such
 as service state, config path, selected raft path, timestamped backup path,
-Vault initialized/sealed booleans, and checker paths. It must not print,
+and Vault initialized/sealed booleans. It must not print,
 capture, persist, or relay Vault unseal keys, root tokens, client tokens,
 TLS private keys, SPIFFE private material, API keys, raw prompts, JWT-SVID
 bodies, or secret payloads.
 
 `--unseal-only` is non-destructive but still secret-sensitive. It may start the
 Vault service when needed, wait until the Vault CLI can read seal status, run
-`vault operator unseal` interactively, verify `sealed=false`, optionally run
-the repo-supported workload-auth checker after unseal, and print the Mac-side
-Infrastructure Manager refresh command. It must not move the raft path, run
+`vault operator unseal` interactively, verify `sealed=false`, and print the
+Mac-side Infrastructure Manager refresh command. It must not move the raft path, run
 `vault operator init`, create reset backups, or ask for the destructive reset
 confirmation phrase.
 
@@ -7075,9 +5527,8 @@ Both `--execute-reset` and `--unseal-only` refuse while Vault is switched off
 (section "Remote SPIRE And Vault Off And On"): they would start it without
 SPIRE, and only until the next boot.
 
-After a manual reset/rebootstrap, operators must refresh Infrastructure
-Manager evidence from the Mac side before treating runtime-identity readiness
-as current:
+After a manual reset/rebootstrap, operators refresh Infrastructure Manager
+evidence from the Mac side:
 
 ```bash
 cd "$HOME/Repositories/Infrastructure Manager"
@@ -7086,88 +5537,7 @@ PYTHONPATH=src python3 -m infra_manager.cli remote-alpha-live-refresh \
   --ssh-alias host_to_remote_linux_m75q
 ```
 
-Only after that refresh reports unsealed, fresh Vault/workload-auth evidence
-should operators consider rerunning the bounded CP/ES proof path. The reset
-helper itself must never run the full CP/ES proof.
-
-### Remote Vault evidence
-
-The current canonical non-secret evidence summary for this slice remains on the
-Remote Alpha host at:
-
-- `/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-summary.json`
-
-The repo-owned direct host-local check path for this slice is:
-
-- `sudo scripts/remote_alpha_vault_workload_auth_check.sh`
-
-That command is an optional owner-local host check under its own contract. The
-operator facade does not stage or invoke it and does not ingest, discover,
-aggregate, or project its summary. The direct helper is evidence only: it does
-not install ES, AGS, ARS, or EGS, call ES `:prepare` or `:submit`, change ES
-public contracts, bootstrap workload auth, or make ES a Vault token broker.
-
-The summary schema for that host-local record is:
-
-- `execution-substrate.remote-alpha.vault-workload-auth-summary.v1`
-
-It is a bounded host-local audit record, not an ES lifecycle or readiness surface.
-It must not be treated as:
-
-- ES `/health`
-- ES submit readiness
-- ES service health
-- producer-contract compatibility
-- retained-result readiness
-- Control Plane run-control truth
-
-The current status vocabulary for the summary is:
-
-- `vault_workload_auth_smoke`: `pass` or `fail`
-- `auth_smoke.*`: `pass`, `fail`, `not_exercised`, or `unknown`
-- `reachability.*`: `pass`, `fail`, `not_exercised`, or `unknown`
-- `readiness_not_claimed.*`: literal `not_claimed`
-
-The current required auth-smoke checks for a passing
-`vault_workload_auth_smoke` are:
-
-- `auth_smoke.jwt_fetch = pass`
-- `auth_smoke.vault_login = pass`
-- `auth_smoke.token_lookup = pass`
-- `auth_smoke.proof_read = pass`
-- `auth_smoke.proof_runtime_secret = pass`
-- `auth_smoke.token_revoked = pass`
-
-`auth_smoke.token_lookup` uses the documented Vault token self-lookup endpoint,
-`GET /auth/token/lookup-self`, and therefore requires `read` capability on that
-path. The current intended source for that capability is Vault's attached
-`default` policy rather than an extra compatibility policy stanza.
-
-When JWT fetch passes but Vault JWT login fails, the same v1 summary may include
-backward-compatible safe triage fields under `auth_smoke`: login failure phase
-`vault_login`, a safe `vault_login_failure_class`, optional
-`vault_login_http_status`, `vault_login_error_count`,
-`vault_login_error_class`, and `vault_login_raw_error_recorded=false`. The
-helper may also record `auth_smoke.jwt_issuer_verified` as `true`, `false`, or
-`unknown`, `auth_smoke.jwt_issuer_expected_source`,
-`auth_smoke.jwt_issuer_expected_class`, and
-`auth_smoke.jwt_issuer_actual_class` when it can compare the JWT issuer to the
-repo-derived bound issuer without printing the JWT. For issuer comparison, the
-helper must understand the same SPIRE bundle JSON shape
-used by bootstrap, including `trust_domains` maps keyed by bare trust-domain
-labels, so a parseable repo-derived bound issuer does not degrade to `unknown`.
-For an
-`invalid_issuer_or_validation_key` login failure, it may record
-`auth_smoke.vault_login_failure_alignment_hint` as a safe label such as
-`issuer_mismatch`, `validation_key_mismatch_or_rotation`, or
-`issuer_or_key_unknown`. The safe classes are:
-`auth_mount_missing_or_unreachable`, `role_missing_or_rejected`,
-`invalid_jwt`, `invalid_audience`, `invalid_subject`,
-`invalid_issuer_or_validation_key`, `permission_denied`, `vault_api_error`,
-`invalid_response`, `tls_or_connectivity_error`, and `unknown`. These labels do
-not persist raw Vault error strings, raw Vault response bodies, raw HTTP
-headers, Authorization headers, stack traces, JWT-SVIDs, Vault tokens, root
-tokens, unseal keys, proof secret values, API keys, or private keys.
+The reset helper itself must never run the full CP/ES proof.
 
 ### Remote Vault service-user migration
 
@@ -7290,100 +5660,6 @@ blocked prerequisite case, must stay label-based and include at least:
 - `not_workload_credential_success_proof`
 - `not_vault_production_ready`
 - `not_support_bundle_authority`
-
-Required summary fields for
-`execution-substrate.remote-alpha.vault-workload-auth-summary.v1` are:
-
-- `schema_version`
-- `checked_at`
-- `vault_workload_auth_smoke`
-- `host_identity`
-- `vault.address`
-- `vault.auth_mount`
-- `vault.role`
-- `vault.audience`
-- `vault.policy_names`
-- `vault.initialized`
-- `vault.sealed`
-- `vault.storage`
-- `spire.trust_domain`
-- `spire.socket_path`
-- `workload.spiffe_id`
-- `workload.registration_selector_scope`
-- `workload.registration_alpha_only`
-- `auth_smoke.jwt_fetch`
-- `auth_smoke.jwt_issuer_verified`
-- `auth_smoke.jwt_issuer_expected_source`
-- `auth_smoke.jwt_issuer_expected_class`
-- `auth_smoke.jwt_issuer_actual_class`
-- `auth_smoke.vault_login_failure_alignment_hint`
-- `auth_smoke.vault_login`
-- `auth_smoke.token_lookup`
-- `auth_smoke.proof_read`
-- `auth_smoke.proof_runtime_secret`
-- `auth_smoke.token_revoked`
-- `auth_smoke_requirements.token_lookup_required`
-- `auth_smoke_requirements.proof_read_required`
-- `auth_smoke_requirements.proof_runtime_secret_required`
-- `auth_smoke_requirements.token_revoked_required`
-- `auth_smoke_requirements.proof_read_path`
-- `auth_smoke_requirements.proof_runtime_secret_path`
-- `auth_smoke_requirements.proof_runtime_secret_field`
-- `proof_runtime_secret.status`
-- `proof_runtime_secret.path`
-- `proof_runtime_secret.field`
-- `proof_runtime_secret.field_present`
-- `proof_runtime_secret.field_nonempty`
-- `proof_runtime_secret.field_shape`
-- `security.ds_not_in_docker_group`
-- `security.passwordless_sudo_for_ds`
-- `security.raw_spire_socket_access_ds`
-- `security.raw_spire_socket_access_uid_10000`
-- `redaction.jwt_persisted`
-- `redaction.vault_client_token_persisted`
-- `redaction.root_token_persisted`
-- `redaction.secret_payload_persisted`
-- `readiness_not_claimed.runtime_profile_ready`
-- `readiness_not_claimed.submit_ready`
-- `readiness_not_claimed.es_services_healthy`
-- `readiness_not_claimed.producer_contract_compatible`
-- `readiness_not_claimed.retained_result_fetch`
-
-The same summary must also record bounded safe evidence for:
-
-- host reachability to `https://172.17.0.1:8200/v1/sys/health`
-- bounded Docker bridge reachability to that same health endpoint when a safe
-  pre-existing probe image is available; otherwise `not_exercised`
-- validation of
-  `/etc/execution-substrate/vault/workload-zone-vault-config.json` against the
-  current workload-zone Vault config shape, including labeled digest and CA
-  bundle presence
-
-`host_identity` is a safe local host summary only. It must not expand into
-remote filesystem truth, SSH-install truth, or an IM/CP support-bundle
-contract.
-
-That summary and any derivative support-bundle material must not persist:
-
-- Vault root tokens or client tokens
-- JWT-SVID bodies
-- X.509 SVID bodies
-- unseal keys
-- private keys
-- secret payloads
-
-Allowed shareable evidence is limited to bounded metadata such as:
-
-- success or failure
-- SPIFFE ID
-- auth mount and role names
-- JWT audience
-- token TTL or lease duration
-- policy names
-- workload-zone Vault config digest
-- workload-zone Vault config validation result
-- explicit redaction and non-persistence flags
-- explicit `not_claimed` readiness fields for surfaces this slice does not prove
 
 ## Remote SPIRE Agent Bootstrap Trust And Recovery Helper
 
@@ -7869,9 +6145,9 @@ Rules (`execution-substrate.remote-alpha.host-firewall.v1`, golden file
   docker0` for the default bridge), and the box's own connection to the
   bridge address leaves through `lo`; the kernel then picks the first
   interface's global address, which on the box is the LAN address. Without
-  the chain Vault sees the box as its LAN address, and the workload role's
-  `token_bound_cidrs` (`172.17.0.0/16`, P0q-R1) refuses the box's own
-  workload-auth check with a plain 403. The identity snat binds the
+  the chain Vault sees the box as its LAN address, and a role whose
+  `token_bound_cidrs` admits only the container bridge (`172.17.0.0/16`)
+  refuses the box's own login with a plain 403. The identity snat binds the
   connection first, so Docker's rule is not consulted for it; an `accept`
   would not do this. It is the only address rewrite in the ruleset; no other
   traffic and no Docker rule changes
@@ -7992,13 +6268,13 @@ Known limits:
   range as a client socket that only gets replies; a real UDP service on
   such a port is blocked like any other unlisted listener, and the
   classification line names its owner so the operator can check
-- the role's `token_bound_cidrs` (`172.17.0.0/16`) admits only the default
+- a role whose `token_bound_cidrs` is `172.17.0.0/16` admits only the default
   bridge. Containers on `br-*` or `nomad` bridges reach Vault through this
   firewall but their logins are refused with a plain 403 until their
   subnet is added there. Because the identity snat gives every local
   process that connects to `VAULT_ADDRESS:VAULT_PORT` the bridge address,
   the bound CIDR limits by network, not by workload: a process on the box
-  passes it, which the box's own workload-auth check needs
+  passes it
 - container networks with IPv6 are refused (see `--apply`; `--status`
   reports one added later): the forward rules block only private IPv6
   ranges for containers, so containers with IPv6 could reach LAN hosts at

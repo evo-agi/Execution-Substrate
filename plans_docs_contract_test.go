@@ -368,7 +368,8 @@ func TestStandingRulesKeepPlansAuthority(t *testing.T) {
 		// trunk_dev commit 923e9c3; pointerNames is how the PLANS.md pointer
 		// section names it.
 		lastSection, pointerNames string
-		sections                  int
+		// sections is how many of the sections that moved are still there.
+		sections int
 	}{
 		{
 			standingAdmissionRulesPath, ".docs/execution_lifecycle/contracts.md", "### Workstream C admission and custody rules",
@@ -382,7 +383,7 @@ func TestStandingRulesKeepPlansAuthority(t *testing.T) {
 			"The standing route rules for P0i to P0v are in `" + standingRouteRulesPath + "`. The sections below hold the detailed route contracts.",
 			"The detailed route contracts are in `.docs/system_overview/remote_supported_host_alpha.md`.",
 			remoteAlphaAccessHeading, "in the section \"Remote Alpha access contract v1 — Tranche A\"",
-			4,
+			3,
 		},
 	} {
 		text := mustRead(t, rule.path)
@@ -420,7 +421,7 @@ func TestStandingRulesKeepPlansAuthority(t *testing.T) {
 			}
 		}
 		if sections != rule.sections {
-			t.Errorf("%s has %d sections, want the %d that moved", rule.path, sections, rule.sections)
+			t.Errorf("%s has %d sections, want the %d that moved and are still there", rule.path, sections, rule.sections)
 		}
 		if last != rule.lastSection {
 			t.Errorf("the last section of %s is %q, want %q, the section that moved last", rule.path, last, rule.lastSection)
@@ -560,10 +561,6 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"`preparedAdmission` carries the private formatter marker as its first anonymous field",
 			"non-purging cancellation is enforced by a private construction that has no purge option.",
 		}},
-		{standingRouteRulesPath, "P0q bootstrap effects", []string{
-			"P0q bootstrap configures expected Vault objects only.",
-			"It must not claim workload-auth success, runtime-profile readiness, submit readiness, Vault production readiness, governed execution proof, IM authority, CP recovery authority, ES Vault token brokerage, or Remote Alpha production/deployment/provisioning/reconciliation architecture. The workload-auth check remains a separate post-bootstrap command.",
-		}},
 		{standingRouteRulesPath, "P0s/P0t failure witness", []string{
 			"the fixed root bootstrap is the sole owner of an optional, at-most-one, source-bound P0s/P0t failure witness on its existing controlling terminal.",
 			"The output is one fixed ASCII line of at most 512 bytes",
@@ -650,11 +647,6 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 		}},
 		{standingHostRuntimePath, "Host firewall validation", []string{
 			"Validation: rendering against a golden ruleset, real-kernel tests in network namespaces, a real-sshd test of the drop-in, fakes for the apply/confirm/rollback order, and a container probe on the box.",
-		}},
-		{standingHostRuntimePath, "P0q-R1 role limits and proof value", []string{
-			"role `service_execution` gets `token_ttl` (default `15m`), `token_max_ttl` (default `30m`) and `token_bound_cidrs` (default `172.17.0.0/16`), validated before any prompt;",
-			"every earlier version and the metadata of both proof paths are deleted before the new value is written;",
-			"`REMOTE_ALPHA_BOOTSTRAP_PROOF_VALUE=generate` writes a random value nobody sees, which discards the Codex key.",
 		}},
 		{standingHostRuntimePath, "R14 fresh-child custody", []string{
 			"`R14-ROOT-CUSTODY-01` refines only that helper's fresh-child custody:",

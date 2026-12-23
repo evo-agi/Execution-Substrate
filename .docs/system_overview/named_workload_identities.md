@@ -10,11 +10,11 @@ which parts, and what the owner has to do.
 
 ## 1. Status
 
-The first step of section 2, WI-3b, has landed in ES and in the scripts that set
-it up: no run has an identity, and a host that still has SPIRE and Vault can
-switch both off. What is left of it are the scripts that set up the identity all
-runs shared (section 3). Nothing else on this page is implemented. Each step moves its part of this page, and of the two
-pages above, to current behavior in the same change.
+The first step of section 2, WI-3b, has landed: no run has an identity, the
+scripts that set up the identity all runs shared are gone, and a host that still
+has SPIRE and Vault can switch both off (section 3). Nothing else on this page is
+implemented. Each step moves its part of this page, and of the two pages above,
+to current behavior in the same change.
 
 ## 2. Take away first, then add
 
@@ -131,11 +131,11 @@ And Vault Off And On"):
   reaches a host with named identities.
 - Switched on again, SPIRE gives the shared identity only to a process of root
   on the host that can open the SPIRE agent's socket. No run has that socket.
-- The scripts that set up and check the shared Vault role leave in a change of
-  their own.
+- No script here sets up a Vault role for runs, or checks one.
 
-After that change, a test proves that the setup scripts leave no SPIRE entry
-that selects a workload by user or group alone.
+`TestNoScriptRegistersAWorkload` in `scripts` proves that no script creates a
+SPIRE entry. WI-3d turns it into a test that no entry selects a workload by user
+or group alone.
 
 ## 4. How SPIRE tells runs apart
 
@@ -255,9 +255,10 @@ there are two ways in, one for adding and one for taking away.
 **Adding takes the owner's unseal key.** To add a name, or to enter or change a
 secret, the owner runs the setup script and types the unseal key and the
 secret. The script makes a root token from the key, uses it for this one run
-and revokes it at the end. The script that sets up the shared role today can
-already do this (`.docs/system_overview/remote_supported_host_alpha.md`,
-"Bootstrap authority"). It leaves with the last part of WI-3b, and WI-3d brings that part back.
+and revokes it at the end. The script that set up the role all runs shared
+could do this. WI-3d brings that part back from
+`scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh` at `trunk_dev`
+commit `d394c46ce290ed27f25a65b8a1bf59b68a9751a9`.
 So nothing stored on the host can add a name or write a secret.
 
 **Cutting off does not.** An emergency must not wait for the key. The first
