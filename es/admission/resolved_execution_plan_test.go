@@ -953,7 +953,7 @@ func TestPayloadDigestLineageIsDistinctPrivateAndPreEffect(t *testing.T) {
 
 	mismatchedDiscovery := fixture.discovery
 	mismatchedDiscovery.Payload.Digest = fixture.evidence.Claims.Package.Identity.ArtifactDigest
-	_, mismatchErr := service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifact{
+	_, mismatchErr := service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifact{
 		discovery: mismatchedDiscovery,
 		evidence:  fixture.evidence,
 	})

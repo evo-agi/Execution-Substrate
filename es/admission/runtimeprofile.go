@@ -43,7 +43,7 @@ func resolveExecutionRuntimeProfile(cfg esconfig.ExecutionConfig, req PrepareReq
 	case runtimeProfileControlPlaneNormalShell:
 		return resolveControlPlaneNormalShellRuntimeProfile(cfg, artifact)
 	default:
-		return executionRuntimeProfile{}, unsupportedRuntimeProfileError(fmt.Sprintf("unsupported runtime profile %q", requested))
+		return executionRuntimeProfile{}, quotingRequestError(codeUnsupportedRuntimeProfile, "unsupported runtime profile", fmt.Sprintf(" %q", requested))
 	}
 }
 

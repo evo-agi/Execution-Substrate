@@ -98,10 +98,10 @@ func TestStateInitAndRestoreLines(t *testing.T) {
 	}
 }
 
-// `es state` runs init or restore against the config's state.dir, prints
-// its one line and exits 0; a usage error exits 2 and a refusal 1, and
-// neither changes the database.
-func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
+// exampleConfigWithStateDir writes the example es.json with keys of its own
+// and an empty state.dir, and returns the file and that folder.
+func exampleConfigWithStateDir(t *testing.T) (configPath, dir string) {
+	t.Helper()
 	example, err := os.ReadFile(filepath.Join(executionPlatformRepoRoot(t), ".examples", "config", "es.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -125,7 +125,7 @@ func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
 		}
 		entry["public_key_hex"] = fresh[id]
 	}
-	dir := filepath.Join(t.TempDir(), "es-state")
+	dir = filepath.Join(t.TempDir(), "es-state")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -134,10 +134,18 @@ func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	configPath := filepath.Join(t.TempDir(), "es.json")
+	configPath = filepath.Join(t.TempDir(), "es.json")
 	if err := os.WriteFile(configPath, encoded, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return configPath, dir
+}
+
+// `es state` runs init or restore against the config's state.dir, prints
+// its one line and exits 0; a usage error exits 2 and a refusal 1, and
+// neither changes the database.
+func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
+	configPath, dir := exampleConfigWithStateDir(t)
 	run := func(args ...string) (int, string, string) {
 		var stdout, stderr bytes.Buffer
 		code := esapp.RunState(args, &stdout, &stderr)
@@ -156,7 +164,9 @@ func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
 		}
 		return floor
 	}
-	usage := "usage: es state init|restore -config <es.json> -trust-floor <n>"
+	usage := "usage: es state init|restore -config <es.json> -trust-floor <n>\n" +
+		"       es state decisions -config <es.json> [-after <n>]\n" +
+		"       es state trim-decisions -config <es.json> -through <n> -hash <sha256:...>\n"
 	for _, args := range [][]string{nil, {"start"}, {"init", "-config", configPath, "-trust-floor", "4", "extra"}} {
 		if code, stdout, stderr := run(args...); code != 2 || stdout != "" || !strings.Contains(stderr, usage) {
 			t.Fatalf("es state %q: exit %d, stdout %q, stderr %q", args, code, stdout, stderr)

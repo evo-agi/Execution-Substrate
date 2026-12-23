@@ -202,8 +202,8 @@ The
 [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
 accepts three additions, each in its own change: Cedar rules that ES evaluates
 itself, rules that the owner signs and an ES-owned record of each admission
-decision, which may come while ES still decides by v0. None of them is
-implemented, and no contract in this document includes them.
+decision. The record is implemented, for v0's decisions (section 5C). The two
+kinds of rules are not, and no contract in this document includes them.
 
 The C6 configurable-input follow-up adds ES deployment/admin configuration for
 inputs to built-in ES admission policies only. It adds
@@ -740,7 +740,9 @@ Successful response is `200` JSON with these contract fields:
 - No `run_id` is created.
 - No Nomad job or eval ID is returned.
 - No scheduler handoff occurs.
-- No proto-execution state or durable ES execution record is created.
+- No proto-execution state or durable ES execution record is created. The entry
+  in the record of admission decisions (section 5C) says what ES decided and
+  names no run.
 - No workload-vault plan, signer detail, or workload identity detail is returned.
 
 ### Error contract
@@ -764,6 +766,7 @@ Successful response is `200` JSON with these contract fields:
 | ES admission policy denial | `403` | policy reason code, such as `destructive_shell_command_denied` or `configured_static_script_content_denied` |
 | Required ES admission policy input unavailable | `403` | `admission_policy_input_unavailable` |
 | Dependency payload invalid or dependency request failed | `503` | current endpoint-specific code is preserved and the logical class remains the same as the missing dependency |
+| ES cannot store its decision (section 5C) | `503` | `decision_record_unavailable` |
 
 ### Bounded slice notes
 
@@ -962,9 +965,10 @@ Grants live in ES deployment configuration at
     principals are SPIFFE IDs that the caller authentication contract in
     `.docs/system_overview/contracts.md`, section 3A, accepts, written in
     that form, with at least two path segments. The publisher principal is
-    the one `claims.package.publication` claim ES admission reads, and only
-    as this match fact: it does not become ES request or response grammar,
-    and no other publication claim reaches admission. The caller principal
+    the one `claims.package.publication` claim ES admission reads, as this match
+    fact and as the publisher the record of admission decisions names (section
+    5C): it does not become ES request or response grammar, and no other
+    publication claim reaches admission. The caller principal
     comes only from the client certificate of the connection the request
     arrived on, never from the request body, the evidence or a header.
     ES's server accepts each TLS connection through caller authentication,
@@ -1122,6 +1126,170 @@ Rules for these policies:
   granted run's network is the current `bridge` network: under the host
   firewall on the Remote Supported Host Alpha box, and without one on
   supported-local hosts.
+
+## 5C. Admission decision record contract
+
+### Purpose
+
+ES keeps a record of what it decided on each `:prepare` and each `:submit`,
+and why: every admit and every refusal, each with the facts it rests on. The
+[Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
+accepts this record and sets its conditions.
+
+- The record is evidence and gives no permission. ES never reads it to admit
+  or refuse a request or to answer a resent one, so a recorded admit permits
+  nothing, and no delivery of a keyed submit is judged by it.
+- It says what ES decided and nothing about what the run did afterwards. It is
+  no lifecycle store: Nomad stays the authority on a run.
+- Today it records the decisions of ES Admission Policy Layer v0 and of ES's
+  fixed checks.
+
+### What gets an entry
+
+- Every `:prepare` and every `:submit` of a caller that section 4 accepts gets
+  an entry, whatever ES answers: a body that ES cannot read as a request, a
+  refusal at any check, a dependency that does not answer, and an admit.
+- A request that section 4 refuses, with `401` or `403` in plain text, gets
+  none, so a caller that ES does not serve cannot fill the record. No other
+  route writes to it.
+- ES stores the admit of a `:submit` after every check of the request has
+  passed and the run has its run ID, and before it creates anything for the run
+  in the staging folder or sends Nomad the job.
+- A run that ES admitted can still stop before Nomad has confirmed its job. ES
+  then stores a second entry with the same `run.id`: outcome `refuse` when ES
+  sent Nomad no job, and `unknown` when it sent the job and Nomad did not
+  confirm it.
+- An admit with no second entry says that ES admitted the run, and no more: ES
+  can have stopped in between. Whether the run exists is Nomad's to say.
+- The private reliable-submit path, which has no caller yet, stores no entry.
+  The change that gives it one must record its decisions here
+  (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section
+  8, `CP-DECISION-RECORD`).
+
+### Entry
+
+An entry is one JSON object. Its fields come in this order, and a field that
+does not apply is left out:
+
+| Field | What it holds |
+| --- | --- |
+| `schema` | `name`, `execution-substrate.admission-decision`, and `version`, `v1`. A reader compares both for equality. |
+| `sequence` | The number of the entry: 1 for the first, and one more for each next one. |
+| `previous` | The SHA-256 of the exact bytes of the entry before, written as `sha256:` and 64 hexadecimal digits; 64 zeros in entry 1. |
+| `installation` | `id` and `epoch` of the installation that wrote the entry (`.docs/system_overview/configuration.md`, ES, "state"). |
+| `time` | When ES wrote the entry, by its host's clock, in UTC to the millisecond, such as `2026-12-24T15:04:05.006Z`. |
+| `operation` | `prepare` or `submit`. |
+| `outcome` | `admit`, `refuse` or `unknown`. |
+| `stage` | Where ES stopped (below). Not in an admit. |
+| `answer` | The refusal that ES answered with: its HTTP `status`, `code` and `message`. Where the message quotes the request, the record leaves the quoted text out. Not in an admit. |
+| `run` | `id`, the run ID of an admitted `:submit`. |
+| `caller` | The SPIFFE ID of the ES caller of the connection. |
+| `request` | `digest`, the SHA-256 of the exact bytes of the request body, left out when ES did not read the whole body; and `trace_id`, the trace ID in ES's log lines about the request, which the caller can choose. |
+| `artifact` | The artifact to run, once ES has checked the request's fields. `digest` is the one the request names. `evidence_digest` is there once ES has read the evidence. `type`, `publisher`, `signer_key_id` and `network_access` (only when it is true) are there once ES has verified the evidence's signature, and come from the evidence. |
+| `mounts` | The mount artifacts, each with the fields of `artifact`, in the order of the request, up to the last one ES looked at. Only on a `:submit`. |
+| `runtime_profile` | The runtime profile the run gets. |
+| `trust` | The EGS trust model that ES judged by: its `sequence`, and `lists_digest`, the digest of its lists as ES's trust floor keeps it. Left out when ES accepted no answer of EGS for that check. |
+| `config` | `digest`, the SHA-256 of the exact bytes of the `es.json` that ES started with, as `sha256sum` prints it for that file. It does not cover the files that `es.json` names. |
+| `release` | The ES build: `revision`, its git commit, and `executable`, the SHA-256 of its executable. Left out for a build that is not from a clean git checkout, and on macOS. |
+
+`stage` is one of these:
+
+| Stage | What ES was doing |
+| --- | --- |
+| `request` | Reading the body as a request and checking its fields. |
+| `runtime` | `:submit` only: checking that ES is configured to submit to Nomad. |
+| `trust_model` | Asking EGS for its trust model and judging the answer. |
+| `artifact` | Reading the artifact's discovery record and evidence, verifying them, judging the signer and the artifact by the trust model, and checking the request against what the evidence declares. |
+| `workload_vault` | Reading the workload-zone Vault configuration. |
+| `network_grant` | Resolving the runtime profile the request names, and deciding the workload grants (section 5B). |
+| `content_policy` | Reading the payload for the content policies and deciding them. |
+| `execution` | Working out how to run the artifact. On a `:submit` this includes its type, capabilities and platform, its payload, and the files and folders on ES's host. |
+| `mounts` | `:submit` only: reading and judging each mount artifact, and checking the target paths. |
+| `nomad_access` | `:submit` only: checking that Nomad enforces access control, and making the run ID. |
+| `staging` | After the admit: writing the run's files in the staging folder. |
+| `trust_recheck` | After the admit: asking EGS again and judging every artifact of the run by the new answer. The entry's `trust` is that answer's. |
+| `nomad_register` | After the admit: sending Nomad the job. Its outcome is `unknown`. |
+
+The entry does not hold the workload grant that matched. The publisher, the
+signer key, the type, the runtime profile, the caller and the `config` digest
+say which rule did: at most one rule matches a run. Naming an egress lane here
+waits for WI-4, which gives lanes other than `unrestricted` a meaning.
+
+### How the record is kept
+
+- The record is part of ES's installation database
+  (`.docs/system_overview/configuration.md`, ES, "state"). ES has the disk hold
+  each entry before it answers.
+- An entry never changes, and is only added after the newest one. Since each
+  entry names the hash of the one before it, an entry cannot be changed, left
+  out or put in without changing every later one. ES checks the whole record
+  each time it starts and refuses to start on one that does not add up.
+- ES writes one log line for each entry: `es decision: entry <n>, <hash>:
+  <operation>, <outcome>, trace <trace ID>`. The hash is the one the next entry
+  names, so logs kept on another host show a record that was changed or cut
+  after them.
+- ES deletes no entry. The record takes 1,000,000 entries, of at most 32 KiB
+  each and usually 1 to 2 KB. Once it has room for fewer than 100,000 more, ES
+  says in its log, every 1,000 entries, how much room is left.
+- The owner reads and trims the record with `es state decisions` and `es state
+  trim-decisions`, with ES stopped
+  (`.docs/system_overview/configuration.md`, ES, "state"). Only the user ES runs
+  as, and root, can read it: no route serves it, and `GET /health` says nothing
+  about it.
+
+### Without a record there is no admission
+
+- When ES cannot store the entry of a decision, it answers `503`
+  `decision_record_unavailable` in place of that decision, admits nothing, and
+  writes the reason to its log. For a `:submit` that is before anything is
+  staged or sent to Nomad. The message is `ES could not record its decision, so
+  it admitted nothing: send the request again, and tell the operator if this
+  repeats`.
+- That holds for a refusal too, so that every refusal with another code is in
+  the record. Two answers are not: the second entry of an admitted run, which
+  ES tries once and whose failure it only logs, because the answer about the
+  run says more; and an answer to a caller that section 4 refuses.
+- When ES cannot tell whether the disk holds an entry, as after a disk error at
+  the last sync of a write or a disk that was full at that moment, the record
+  takes no further entry, and ES answers every `:prepare` and `:submit` as
+  above, until it is restarted: free the disk or check it, then restart ES.
+- A full record is refused in the same way until the owner trims it.
+- A caller that leaves before the answer does not keep its request out of the
+  record.
+
+### Limits
+
+- The record proves nothing by itself against someone who can write the
+  database, which is the user ES runs as, and root: they can write a whole new
+  record that adds up. A hash kept elsewhere, in a printed copy or in logs on
+  another host, shows it.
+- A record that ends early, as after the database was restored from a copy, adds
+  up as well. It shows only beside a longer copy or a log. After `es state
+  restore` the numbers go on from the restored record under a higher epoch, so
+  the same `sequence` can be in two copies with two epochs.
+- An ES that stops while it judges a request leaves no entry for it, and the
+  caller has no answer.
+- `time` follows the host's clock, which can step. `sequence` gives the order.
+- A disk that hangs holds the request, past `http.write_timeout_seconds` too.
+- A caller that section 4 accepts can fill the record with requests.
+- The request digest lets a person who has the record and a guess of a whole
+  request body check that guess.
+- A trim leaves the file of the database at its size, and ES uses the room again.
+
+### Guardrails
+
+- The record never holds a secret, payload text, a configured literal or matched
+  content. Of the request it holds the artifact digests it names, the trace ID
+  and one of the fixed runtime profile names, and no other text: no environment
+  key or value, argument, annotation, path or unknown field. A message of ES
+  that quotes the request is recorded without the quote.
+- No admission, answer, claim or readiness value reads the record. In
+  admission, ES's code adds entries and has no other use of it.
+- The record is not a public surface: no request field, response field or
+  producer declaration names it, and only the code above tells a caller that it
+  exists.
+- `sequence`, `previous` and the entry's exact bytes are for checking the
+  record. They are no idempotency key, no claim and no proof to a third party.
 
 ## 6. Submit contract
 
@@ -1528,7 +1696,8 @@ Successful response is `202` JSON with these fields:
 
 ### Explicit non-effects
 
-- No durable ES lifecycle record is created.
+- No durable ES lifecycle record is created. The entry in the record of
+  admission decisions (section 5C) says what ES decided, not what the run does.
 - No sync execution result is returned.
 - No retry or reschedule policy is created.
 - No richer scheduler abstraction is exposed.
@@ -1555,6 +1724,7 @@ Successful response is `202` JSON with these fields:
 | Payload unavailable | `503` | `payload_unavailable` |
 | Execution runtime unavailable | `503` | `execution_runtime_unavailable` |
 | Nomad submission failed | `503` | `submission_failed` |
+| ES cannot store its decision (section 5C) | `503` | `decision_record_unavailable` |
 
 B2 preserves every status and code above and the public
 `{success,error,code}` DTO. The selected cause-bearing messages are fixed:
@@ -2476,7 +2646,7 @@ These rules are active today, but they should not be preserved by inertia.
 
 - No ES-owned run persistence
 - No ES-owned lifecycle-state store
-- No stored record of ES's admission decisions, neither of an admit nor of a refusal
+- No route or field that shows the record of ES's admission decisions (section 5C)
 - No retry or reschedule control surface
 - No multi-allocation aggregation API
 - No streaming logs contract

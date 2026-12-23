@@ -749,7 +749,7 @@ remain outside this candidate.
 | --- | --- | --- |
 | Long-term request DTO and submit receipt vocabulary | `reopened seam` | The reliable keyed-submit public opt-in/versioning tranche selects the shape class for the future reliable submit path: existing `POST /v1/executions:submit` route, additive narrow reliable-submit producer sub-contract, producer preflight plus structural body discrimination, and a submit-specific reliable request family distinct from `PrepareRequest`. The private reliable request schema `execution-substrate.reliable-submit-request/v1` and nested `reliable_submit.contract = execution-substrate.reliable-submit/v1` are selected for the private request shape; the public keyed request names both in `schema` objects instead. Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public outcome and error vocabulary, the recovery mode (resend, no query route) and most of the 202 answer's fields; the receipt's fields stay open there (section 17); none of them is implemented yet. |
 | Long-term role of `POST /v1/executions:prepare` | `reopened seam` | `:prepare` remains active today, but whether it survives unchanged as part of a later public execution model remains open. |
-| Long-term ES admission policy model | `reopened seam` | C6 proves only a replaceable ES-owned policy seam and one built-in bounded content policy. The [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record) accepts three additions, each in its own change: Cedar rules that ES evaluates itself, rules that the owner signs and an ES-owned record of each admission decision, which may come while ES still decides by v0; none of them is implemented. What that record leaves open stays open, and so do customer policy distribution, CGS/EGS policy redesign and the audit model. An external policy service stays excluded. |
+| Long-term ES admission policy model | `reopened seam` | C6 proves only a replaceable ES-owned policy seam and one built-in bounded content policy. The [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record) accepts three additions, each in its own change: Cedar rules that ES evaluates itself, rules that the owner signs and an ES-owned record of each admission decision. The record is implemented, for v0's decisions ([contracts](contracts.md), section 5C); the two kinds of rules are not. What that decision record leaves open stays open, and so do customer policy distribution, CGS/EGS policy redesign and the audit model. An external policy service stays excluded. |
 | Runtime-profile selection vocabulary and whether it remains annotation based | `reopened seam` | The current annotation plus profile name are compatibility edges, not the final ES runtime-selection model. |
 | Lifecycle vocabulary beyond the current projection | `reopened seam` | Current public status remains centered on the bounded Nomad-backed projection; any richer lifecycle vocabulary must be re-derived before becoming public contract. |
 | Internal execution-locator and projected-allocation policies | `reopened seam` | `run_id -> exec-<run_id>` and latest-allocation selection remain active current-slice lookup mechanics, not settled lifecycle architecture. |
@@ -771,9 +771,10 @@ remain outside this candidate.
   regex config, CGS `id.conf`, signed policy bundles, external policy
   decision service, or durable policy-decision storage by drift. What the
   Workstream D decision record accepts comes in its own changes and under that
-  record's conditions. The stored record of ES's admission decisions is one of
-  these: it may come while ES still decides by v0, and then records v0's
-  decisions.
+  record's conditions. The record of ES's admission decisions is one of these
+  ([contracts](contracts.md), section 5C): it records v0's decisions and takes
+  no part in them. Do not let ES read it to decide anything, and do not add to
+  it what a run did.
 - Do not let configurable inputs for built-in ES policies become evaluator
   injection, arbitrary regex/glob/shell-expression configuration,
   customer-authored policy bundles, request-supplied entries, CP-defined ES

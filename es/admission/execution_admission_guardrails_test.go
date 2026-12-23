@@ -2902,10 +2902,16 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			"es/admission/trust_floor.go:Service.confirmTrustFloor|read": 1,
 		}},
 		// The release of the build is read once, by the literal in NewService,
-		// and enters only the admission content.
+		// and enters only the admission content and, as the revision and the
+		// executable it names, the record of admission decisions.
 		{"Service", "operationalRelease", map[string]int{
-			service + "NewService|initializer": 1, admission + "Service.operationalAdmissionContent|read": 1,
+			service + "NewService|initializer": 1, service + "NewService|read": 1, admission + "Service.operationalAdmissionContent|read": 1,
 		}},
+		// The record of admission decisions, and what names es.json and the build
+		// in it, are set once, by NewService, and read only to begin a decision.
+		{"Service", "decisions", map[string]int{service + "NewService|initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 2}},
+		{"Service", "decisionConfig", map[string]int{service + "NewService|initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 1}},
+		{"Service", "decisionRelease", map[string]int{service + "NewService|assignment": 1, service + "NewService|zero-initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 1}},
 		// What a confirmation, a commission and an advance ask, with which key
 		// each verifies the answer, and what commissioning reads its content
 		// from. Each is set once, by the literal in NewService.
@@ -8834,6 +8840,11 @@ es/admission/authorityhandoff.go:buildResolvedExecutionAuthorityHandoff
 es/admission/authorityhandoff.go:executionAuthorityCodexCredential
 es/admission/authorityhandoff.go:executionAuthorityMetadata
 es/admission/authorityhandoff.go:newExecutionAuthorityHandoffProjectionFromResolvedPlan
+es/admission/decision_record.go:decision.admit
+es/admission/decision_record.go:decision.at
+es/admission/decision_record.go:decision.notConfirmed
+es/admission/decision_record.go:decision.write
+es/admission/decision_record.go:decisionRecordUnavailableError
 es/admission/execution_roots.go:classifyExecutionRootCoordinateRelation
 es/admission/execution_roots.go:classifyExecutionRootPlatformObservations
 es/admission/execution_roots.go:classifyVisibleExecutionRootAncestry
@@ -8943,6 +8954,7 @@ builtin.delete 1
 builtin.len 34
 builtin.make 12
 bytes:bytes.NewReader 1
+context:context.WithoutCancel 1
 crypto/rand:crypto/rand.Read 1
 crypto/subtle:crypto/subtle.ConstantTimeCompare 1
 encoding/hex:encoding/hex.EncodeToString 1
@@ -8952,6 +8964,8 @@ encoding/json:encoding/json.NewDecoder 1
 errors:errors.Is 8
 errors:errors.Join 4
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
+execution-substrate/es/controlstate:(execution-substrate/es/controlstate.DecisionRange).Count 1
+execution-substrate/es/controlstate:execution-substrate/es/controlstate.DigestText 1
 fmt:fmt.Errorf 115
 fmt:fmt.Sprintf 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Close 57
@@ -8969,6 +8983,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Syscall 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
 io:io.ReadAll 1
+log:log.Printf 3
 net/http:(*net/http.Client).Do 3
 net/http:(net/http.Header).Set 3
 net/http:net/http.NewRequestWithContext 3
@@ -9002,6 +9017,7 @@ strings:strings.TrimPrefix 3
 strings:strings.TrimSpace 8
 `),
 		dynamic: planInventoryOccurrences(`
+es/admission/decision_record.go:decision.write->execution-substrate/es/controlstate:(execution-substrate/es/controlstate.DecisionRecord).AppendDecision 1
 es/admission/mounts.go:materializeValidatedRuntimeMounts-><builtin>:(error).Error 1
 es/admission/nomad_access.go:nomadClient.verifyAccessControl->io:(io.Closer).Close 2
 es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot->call-through-failAfterCreation 10
@@ -9067,6 +9083,7 @@ builtin.make 14
 bytes:bytes.Equal 1
 bytes:bytes.NewReader 1
 bytes:bytes.Split 1
+context:context.WithoutCancel 1
 crypto/rand:crypto/rand.Read 1
 crypto/subtle:crypto/subtle.ConstantTimeCompare 1
 encoding/hex:encoding/hex.EncodeToString 1
@@ -9076,6 +9093,8 @@ encoding/json:encoding/json.NewDecoder 1
 errors:errors.Is 8
 errors:errors.Join 4
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
+execution-substrate/es/controlstate:(execution-substrate/es/controlstate.DecisionRange).Count 1
+execution-substrate/es/controlstate:execution-substrate/es/controlstate.DigestText 1
 fmt:fmt.Errorf 139
 fmt:fmt.Sprintf 4
 golang.org/x/sys/unix:golang.org/x/sys/unix.Close 57
@@ -9094,6 +9113,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
 io:io.LimitReader 1
 io:io.ReadAll 2
+log:log.Printf 3
 net/http:(*net/http.Client).Do 3
 net/http:(net/http.Header).Set 3
 net/http:net/http.NewRequestWithContext 3
@@ -11206,7 +11226,7 @@ func TestAdmissionConsumesDiscoveryEvidencePackageIdentityAndRuntimeClaims(t *te
 		record.Claims.Admission.Execution.Access.NetworkAccess = false
 	})
 
-	artifact, err := service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, artifactEvidence))
+	artifact, err := service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, artifactEvidence))
 	if err != nil {
 		t.Fatalf("expected discovery, signed evidence, package identity, and runtime claims to prepare, got %+v", err)
 	}
@@ -11230,7 +11250,7 @@ func TestAdmissionConsumesDiscoveryEvidencePackageIdentityAndRuntimeClaims(t *te
 
 	tampered := artifactEvidence
 	tampered.Claims.Admission.Execution.Runtime.EnvironmentVariables = append(tampered.Claims.Admission.Execution.Runtime.EnvironmentVariables, "UNSIGNED_AFTER_SEAL")
-	_, err = service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, tampered))
+	_, err = service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, tampered))
 	if err == nil || err.Code != codeArtifactEvidenceInvalid || !strings.Contains(err.Message, "signature verification failed") {
 		t.Fatalf("expected signed evidence envelope/seal verification to reject tampered runtime claims, got %+v", err)
 	}
@@ -11243,7 +11263,7 @@ func TestAdmissionKeepsPayloadDigestAndPackageIdentityMismatchDistinct(t *testin
 
 	payloadDigestUsedAsArtifactID := request
 	payloadDigestUsedAsArtifactID.Invocation.ArtifactDigest = fixture.evidence.Claims.Package.Identity.PayloadDigest
-	_, err := service.prepareArtifactFromDiscovery(payloadDigestUsedAsArtifactID, fixture.trustModel, discoveredArtifact{
+	_, err := service.prepareArtifactFromDiscovery(t.Context(), payloadDigestUsedAsArtifactID, fixture.trustModel, discoveredArtifact{
 		discovery: fixture.discovery,
 		evidence:  fixture.evidence,
 	})
@@ -11253,7 +11273,7 @@ func TestAdmissionKeepsPayloadDigestAndPackageIdentityMismatchDistinct(t *testin
 
 	evidencePackageIdentityMismatch := fixture.evidence
 	evidencePackageIdentityMismatch.Claims.Package.Identity.ArtifactDigest = labeledDigest("ee")
-	_, err = service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifact{
+	_, err = service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifact{
 		discovery: fixture.discovery,
 		evidence:  evidencePackageIdentityMismatch,
 	})
@@ -11263,7 +11283,7 @@ func TestAdmissionKeepsPayloadDigestAndPackageIdentityMismatchDistinct(t *testin
 
 	payloadReferenceMismatch := fixture.discovery
 	payloadReferenceMismatch.Payload.Digest = fixture.evidence.Claims.Package.Identity.ArtifactDigest
-	_, err = service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifact{
+	_, err = service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifact{
 		discovery: payloadReferenceMismatch,
 		evidence:  fixture.evidence,
 	})

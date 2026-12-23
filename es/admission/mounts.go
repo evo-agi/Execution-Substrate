@@ -169,6 +169,7 @@ func (s *Service) resolveRuntimeMounts(ctx context.Context, trustModel egscontra
 	subjects := make([]admittedTrustSubject, 0, len(mounts))
 
 	for _, mount := range mounts {
+		decisionFrom(ctx).mount(strings.TrimSpace(mount.Source.ArtifactDigest))
 		remainingArchiveBytes := maxRuntimeMountTotalBytes - totalArchiveBytes
 		if remainingArchiveBytes <= 0 {
 			return nil, nil, nil, mountArtifactError(http.StatusConflict, codeMountArtifactInvalid, "mount payloads exceed the total size limit")
@@ -276,7 +277,7 @@ func (s *Service) prepareMountArtifact(ctx context.Context, trustModel egscontra
 		return preparedArtifact{}, mountArtifactError(http.StatusConflict, codeMountArtifactInvalid, "artifact digest mismatch between mount source and artifact discovery")
 	}
 
-	artifact, err := s.prepareArtifactFromEvidenceRecord(trustModel, discovery.discovery, discovery.evidence)
+	artifact, err := s.prepareArtifactFromEvidenceRecord(ctx, trustModel, discovery.discovery, discovery.evidence)
 	if err != nil {
 		return preparedArtifact{}, remapMountArtifactPreparationError(err)
 	}

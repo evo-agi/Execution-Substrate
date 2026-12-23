@@ -443,6 +443,8 @@ func newHostMaterializationContext(stagingRootDir string, _ string, owner execut
 }
 
 func (s *Service) resolveExecutionForSubmit(ctx context.Context, request PrepareRequest) (resolvedExecution, *Error) {
+	decision := decisionFrom(ctx)
+	decision.at(stageRuntime)
 	if s.nomadClient == nil || !s.cfg.SubmitConfigured() {
 		return resolvedExecution{}, &Error{
 			Status:  http.StatusServiceUnavailable,
@@ -457,6 +459,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 	}
 	config := newSubmitConfigSnapshot(s.cfg)
 
+	decision.at(stageExecution)
 	if prepared.artifact.manifest.ArtifactType != "static-script" {
 		return resolvedExecution{}, &Error{
 			Status:  http.StatusBadRequest,
@@ -512,6 +515,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		}
 	}
 
+	decision.at(stageMounts)
 	mountPlans, mountMaterial, mountSubjects, mountErr := s.resolveRuntimeMounts(ctx, prepared.trustModel, prepared.admittedRequest.Invocation.Mounts)
 	if mountErr != nil {
 		return resolvedExecution{}, mountErr
@@ -524,6 +528,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		}
 	}
 
+	decision.at(stageExecution)
 	trust, trustErr := captureWorkloadTrustMaterial(prepared.workloadVaultPlan)
 	if trustErr != nil {
 		return resolvedExecution{}, &Error{

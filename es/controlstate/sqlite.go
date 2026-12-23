@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -22,18 +23,22 @@ import (
 const (
 	// applicationID marks an installation database ("ESST").
 	applicationID = 0x45535354
-	// schemaVersion is the one format this ES reads and writes.
-	schemaVersion = 1
+	// schemaVersion is the one format this ES reads and writes. Open brings a
+	// database of format 1, which has the floors only, to it.
+	schemaVersion = 2
 	// maxTrustFloor is the highest trust sequence floor Init and Restore
 	// set: one below the highest sequence EGS can sign, so that EGS can
 	// still publish above it. A floor is never lowered.
 	maxTrustFloor = egscontract.MaxTrustModelSequence - 1
 )
 
-// schema is the whole schema of format 1, statement by statement. Open
-// compares the stored schema with it, so a database whose rules were
+// schema is the whole schema of the current format, statement by statement.
+// Open compares the stored schema with it, so a database whose rules were
 // changed, a dropped trigger among them, is refused.
-var schema = []schemaObject{
+var schema = append(append([]schemaObject(nil), floorSchema...), decisionSchema...)
+
+// floorSchema is the installation and the floors: the whole of format 1.
+var floorSchema = []schemaObject{
 	{"table", "es_installation", `CREATE TABLE es_installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     installation_id BLOB NOT NULL CHECK (length(installation_id) = 32 AND installation_id <> zeroblob(32)),
@@ -69,6 +74,23 @@ WHEN NEW.name IS NOT OLD.name OR NEW.value < OLD.value OR NEW.revision IS NOT OL
 BEGIN SELECT RAISE(ABORT, 'a floor only rises; at the same value it keeps its digest or loses it'); END`},
 }
 
+// decisionSchema is the record of admission decisions, which format 2 adds.
+// An INSERT OR REPLACE of a stored entry is refused as an entry out of place.
+var decisionSchema = []schemaObject{
+	{"table", "es_decision", `CREATE TABLE es_decision (
+    sequence INTEGER PRIMARY KEY CHECK (sequence >= 1),
+    entry BLOB NOT NULL CHECK (length(entry) BETWEEN 1 AND 32768)
+) STRICT`},
+	{"trigger", "es_decision_kept", `CREATE TRIGGER es_decision_kept BEFORE UPDATE ON es_decision
+BEGIN SELECT RAISE(ABORT, 'an entry never changes'); END`},
+	{"trigger", "es_decision_next", `CREATE TRIGGER es_decision_next BEFORE INSERT ON es_decision
+WHEN NEW.sequence IS NOT (SELECT coalesce(max(sequence), 0) + 1 FROM es_decision)
+BEGIN SELECT RAISE(ABORT, 'an entry is only added after the newest one'); END`},
+	{"trigger", "es_decision_oldest", `CREATE TRIGGER es_decision_oldest BEFORE DELETE ON es_decision
+WHEN OLD.sequence IS NOT (SELECT min(sequence) FROM es_decision) OR OLD.sequence IS (SELECT max(sequence) FROM es_decision)
+BEGIN SELECT RAISE(ABORT, 'only the oldest entry is removed, and never the newest'); END`},
+}
+
 type schemaObject struct {
 	kind, name, sql string
 }
@@ -85,7 +107,7 @@ const (
     epoch = (SELECT epoch FROM es_installation) WHERE name = ?`
 )
 
-// sqliteStore is the SQLite backend of Store. It keeps one connection,
+// sqliteStore is the SQLite backend of Database. It keeps one connection,
 // which holds the database's lock in SQLite's exclusive locking mode from
 // Open to Close, so no other process can read or write the database
 // meanwhile. mu orders the calls on that connection.
@@ -94,13 +116,21 @@ type sqliteStore struct {
 	db     *sql.DB
 	conn   *sql.Conn
 	closed bool
+	// decisionUnknown says that the outcome of an entry's write is unknown, so
+	// the record takes no further entry (AppendDecision).
+	decisionUnknown bool
+	// maxDecisions and now are MaxDecisions and the clock; tests set others.
+	maxDecisions int64
+	now          func() time.Time
 }
 
 // Open opens the installation database in dir, which must exist. It refuses
 // a folder or file that is not safe (checkFolder, checkFile), a database of
 // another kind or format, one that fails SQLite's quick check or this
-// package's rules, and one that another process holds.
-func Open(ctx context.Context, dir string) (Store, error) {
+// package's rules, and one that another process holds. It brings a database
+// of format 1 to the current format, in one transaction; an ES that reads
+// format 1 only refuses it from then on.
+func Open(ctx context.Context, dir string) (Database, error) {
 	path, err := databasePath(dir)
 	if err != nil {
 		return nil, err
@@ -112,11 +142,46 @@ func Open(ctx context.Context, dir string) (Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := store.verify(ctx); err != nil {
+	if err := store.upgrade(ctx); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	if err := store.verify(ctx, schemaVersion, schema); err != nil {
 		_ = store.Close()
 		return nil, err
 	}
 	return store, nil
+}
+
+// upgrade brings a database of format 1 to the current format: it checks the
+// whole database as format 1 and adds the empty record of admission decisions
+// and the new format number in one transaction. It leaves any other database
+// as it is, for verify to judge.
+func (s *sqliteStore) upgrade(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var id, version int64
+	if err := s.conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&id); err != nil {
+		return mapError(err)
+	}
+	if err := s.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return mapError(err)
+	}
+	if id != applicationID || version != 1 {
+		return nil
+	}
+	if err := s.verifyLocked(ctx, 1, floorSchema); err != nil {
+		return err
+	}
+	return s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		for _, object := range decisionSchema {
+			if _, err := tx.ExecContext(ctx, object.sql); err != nil {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion))
+		return err
+	})
 }
 
 // Init makes a new installation database in dir: a new installation ID
@@ -192,7 +257,7 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 	if err != nil {
 		return Installation{}, Floor{}, err
 	}
-	if err := store.verify(ctx); err != nil {
+	if err := store.verify(ctx, schemaVersion, schema); err != nil {
 		return Installation{}, Floor{}, err
 	}
 	installation, err := store.Installation(ctx)
@@ -237,7 +302,7 @@ func Restore(ctx context.Context, dir string, trustFloor int64) (before, after F
 	if err != nil {
 		return Floor{}, Floor{}, Installation{}, err
 	}
-	if err := store.verify(ctx); err != nil {
+	if err := store.verify(ctx, schemaVersion, schema); err != nil {
 		return Floor{}, Floor{}, Installation{}, err
 	}
 	if installation, err = store.Installation(ctx); err != nil {
@@ -405,7 +470,7 @@ func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
 		_ = db.Close()
 		return nil, mapError(err)
 	}
-	store := &sqliteStore{db: db, conn: conn}
+	store := &sqliteStore{db: db, conn: conn, maxDecisions: MaxDecisions, now: time.Now}
 	if err := store.settle(ctx); err != nil {
 		_ = store.Close()
 		return nil, err
@@ -485,12 +550,16 @@ func (s *sqliteStore) settle(ctx context.Context) error {
 	return nil
 }
 
-// verify checks a whole database: its kind and format, SQLite's quick
-// check, the schema object by object, and the stored rows against this
-// package's rules.
-func (s *sqliteStore) verify(ctx context.Context) error {
+// verify checks a whole database against a format and its schema: its kind
+// and format, SQLite's quick check, the schema object by object, and the
+// stored rows against this package's rules.
+func (s *sqliteStore) verify(ctx context.Context, format int64, objects []schemaObject) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.verifyLocked(ctx, format, objects)
+}
+
+func (s *sqliteStore) verifyLocked(ctx context.Context, format int64, objects []schemaObject) error {
 	var id, version int64
 	if err := s.conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&id); err != nil {
 		return mapError(err)
@@ -505,7 +574,7 @@ func (s *sqliteStore) verify(ctx context.Context) error {
 	if err := s.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return mapError(err)
 	}
-	if version != schemaVersion {
+	if version != format {
 		return fmt.Errorf("%w: format %d, and this ES reads format %d only", ErrUnsupported, version, schemaVersion)
 	}
 	var check string
@@ -538,7 +607,7 @@ func (s *sqliteStore) verify(ctx context.Context) error {
 	}
 	// SQLite adds an automatic index for each TEXT primary key.
 	expected := map[string]schemaObject{"sqlite_autoindex_es_floor_1": {kind: "index", name: "sqlite_autoindex_es_floor_1"}}
-	for _, object := range schema {
+	for _, object := range objects {
 		expected[object.name] = object
 	}
 	if len(stored) != len(expected) {
@@ -560,7 +629,10 @@ func (s *sqliteStore) verify(ctx context.Context) error {
 	if floor.Epoch > installation.Epoch {
 		return fmt.Errorf("%w: the trust floor names epoch %d, after the installation's %d", ErrCorrupt, floor.Epoch, installation.Epoch)
 	}
-	return nil
+	if format == 1 {
+		return nil
+	}
+	return s.readDecisions(ctx, 0, func(StoredDecision) error { return nil })
 }
 
 func (s *sqliteStore) transaction(ctx context.Context, body func(context.Context, *sql.Tx) error) error {
@@ -790,7 +862,7 @@ func syncFolder(dir string) error {
 }
 
 func isOwnError(err error) bool {
-	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown, ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed} {
+	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown, ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed, ErrRecordFull, ErrNotInRecord} {
 		if errors.Is(err, own) {
 			return true
 		}

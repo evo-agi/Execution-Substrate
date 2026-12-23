@@ -1,0 +1,456 @@
+package controlstate
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"time"
+)
+
+// The record of ES's admission decisions (.docs/execution_lifecycle/contracts.md,
+// section 5C) lives in the installation database, one row for each entry. An
+// entry is one JSON object, stored and hashed as the exact bytes written. Each
+// entry names the SHA-256 of the entry before it, so an entry cannot be
+// changed, dropped or put in without changing every later one.
+
+const (
+	// DecisionSchemaName and DecisionSchemaVersion are the schema of an entry.
+	DecisionSchemaName    = "execution-substrate.admission-decision"
+	DecisionSchemaVersion = "v1"
+	// MaxDecisions is how many entries the record holds. ES deletes none by
+	// itself: at the limit AppendDecision refuses with ErrRecordFull until the
+	// owner trims the record.
+	MaxDecisions = 1_000_000
+	// MaxDecisionBytes is the longest entry the record takes.
+	MaxDecisionBytes = 32 << 10
+
+	decisionTimeFormat = "2006-01-02T15:04:05.000Z"
+	digestLabel        = "sha256:"
+)
+
+var (
+	// ErrRecordFull: the record holds MaxDecisions entries.
+	ErrRecordFull = errors.New("the record of admission decisions is full")
+	// ErrNotInRecord: the record has no entry with the sequence and hash that
+	// a trim names.
+	ErrNotInRecord = errors.New("the record has no such entry")
+)
+
+// What a decision is about, and what ES decided.
+const (
+	DecisionPrepare = "prepare"
+	DecisionSubmit  = "submit"
+
+	DecisionAdmit  = "admit"
+	DecisionRefuse = "refuse"
+	// DecisionUnknown follows an admit when Nomad did not confirm the job.
+	DecisionUnknown = "unknown"
+)
+
+// Decision is one admission decision, without what the record adds to it: its
+// schema, its place in the chain, the installation and the time.
+type Decision struct {
+	Operation string `json:"operation"`
+	Outcome   string `json:"outcome"`
+	// Stage and Answer say where ES stopped and what it answered. An admit has
+	// neither.
+	Stage          string             `json:"stage,omitempty"`
+	Answer         *DecisionAnswer    `json:"answer,omitempty"`
+	Run            *DecisionRun       `json:"run,omitempty"`
+	Caller         string             `json:"caller,omitempty"`
+	Request        DecisionRequest    `json:"request"`
+	Artifact       *DecisionArtifact  `json:"artifact,omitempty"`
+	Mounts         []DecisionArtifact `json:"mounts,omitempty"`
+	RuntimeProfile string             `json:"runtime_profile,omitempty"`
+	Trust          *DecisionTrust     `json:"trust,omitempty"`
+	Config         *DecisionConfig    `json:"config,omitempty"`
+	Release        *DecisionRelease   `json:"release,omitempty"`
+}
+
+// DecisionAnswer is the refusal ES answered with.
+type DecisionAnswer struct {
+	Status  int    `json:"status"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// DecisionRun is the run a :submit was admitted as.
+type DecisionRun struct {
+	ID string `json:"id"`
+}
+
+// DecisionRequest names the request by the digest of its body's exact bytes,
+// when ES read the whole body, and by its trace ID.
+type DecisionRequest struct {
+	Digest  string `json:"digest,omitempty"`
+	TraceID string `json:"trace_id,omitempty"`
+}
+
+// DecisionArtifact is an artifact ES judged. Digest is the one the request
+// names; EvidenceDigest is set once ES has read the evidence, and the rest
+// only once it has verified the evidence's signature.
+type DecisionArtifact struct {
+	Digest         string `json:"digest"`
+	EvidenceDigest string `json:"evidence_digest,omitempty"`
+	Type           string `json:"type,omitempty"`
+	Publisher      string `json:"publisher,omitempty"`
+	SignerKeyID    string `json:"signer_key_id,omitempty"`
+	NetworkAccess  bool   `json:"network_access,omitempty"`
+}
+
+// DecisionTrust names the EGS trust model ES judged under.
+type DecisionTrust struct {
+	Sequence    int64  `json:"sequence"`
+	ListsDigest string `json:"lists_digest"`
+}
+
+// DecisionConfig names the es.json ES runs with.
+type DecisionConfig struct {
+	Digest string `json:"digest"`
+}
+
+// DecisionRelease names the ES build.
+type DecisionRelease struct {
+	Revision   string `json:"revision"`
+	Executable string `json:"executable"`
+}
+
+// decisionEntry is an entry as stored. Its first four fields come first in
+// every entry, in this order, so that they can be checked byte by byte.
+type decisionEntry struct {
+	Schema       decisionSchemaID     `json:"schema"`
+	Sequence     int64                `json:"sequence"`
+	Previous     string               `json:"previous"`
+	Installation decisionInstallation `json:"installation"`
+	Time         string               `json:"time"`
+	Decision
+}
+
+type decisionSchemaID struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+type decisionInstallation struct {
+	ID    string `json:"id"`
+	Epoch int64  `json:"epoch"`
+}
+
+// StoredDecision is one entry of the record.
+type StoredDecision struct {
+	Sequence int64
+	// Hash is the SHA-256 of Entry, which the next entry names as its
+	// previous one.
+	Hash  [32]byte
+	Entry []byte
+}
+
+// DecisionRange is the first and the last entry the record holds. Both are
+// zero when it holds none.
+type DecisionRange struct {
+	First, Last int64
+}
+
+// Count is how many entries the range holds.
+func (r DecisionRange) Count() int64 {
+	if r.Last == 0 {
+		return 0
+	}
+	return r.Last - r.First + 1
+}
+
+// DecisionRecord is the port to the record of ES's admission decisions. Its
+// entries are only ever added at the end and removed from the start. ES adds
+// to it and reads nothing back: no admission, answer or claim depends on it.
+type DecisionRecord interface {
+	// AppendDecision stores decision as the next entry and returns that entry
+	// once the disk holds it, with the range the record then has. Any error
+	// means the caller must act as if nothing was stored. ErrCommitUnknown says
+	// that the entry may be stored all the same: after it this record takes no
+	// further entry until it is opened again, because an entry added on top of
+	// one the disk may not hold could be left without it.
+	AppendDecision(ctx context.Context, decision Decision) (StoredDecision, DecisionRange, error)
+	// DecisionRange returns the range of entries the record holds.
+	DecisionRange(ctx context.Context) (DecisionRange, error)
+	// Decisions calls visit for each entry with a sequence above after, in
+	// order. It checks the whole record while it reads: an entry that is
+	// missing, or does not name the one before it, ends it with ErrCorrupt.
+	Decisions(ctx context.Context, after int64, visit func(StoredDecision) error) error
+	// TrimDecisions removes every entry up to and including through, only if
+	// the entry with that sequence has that hash, and never the newest entry.
+	// It returns the range that is left.
+	TrimDecisions(ctx context.Context, through int64, hash [32]byte) (DecisionRange, error)
+}
+
+// Database is an open installation database: the floors and the record of
+// admission decisions.
+type Database interface {
+	Store
+	DecisionRecord
+}
+
+const (
+	// Two queries, each answered from an end of the table: SQLite reads the
+	// whole table for a min and a max in one.
+	decisionRangeSQL = `SELECT coalesce((SELECT min(sequence) FROM es_decision), 0),
+    coalesce((SELECT max(sequence) FROM es_decision), 0)`
+	lastDecisionSQL   = `SELECT sequence, entry FROM es_decision ORDER BY sequence DESC LIMIT 1`
+	oneDecisionSQL    = `SELECT entry FROM es_decision WHERE sequence = ?`
+	listDecisionsSQL  = `SELECT sequence, entry FROM es_decision ORDER BY sequence`
+	appendDecisionSQL = `INSERT INTO es_decision (sequence, entry) VALUES (?, ?)`
+	trimDecisionsSQL  = `DELETE FROM es_decision WHERE sequence <= ?`
+)
+
+func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (StoredDecision, DecisionRange, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return StoredDecision{}, DecisionRange{}, ErrClosed
+	}
+	if s.decisionUnknown {
+		return StoredDecision{}, DecisionRange{}, fmt.Errorf("%w: of an earlier entry, so the record takes no further one until it is opened again", ErrCommitUnknown)
+	}
+	if err := decision.check(); err != nil {
+		return StoredDecision{}, DecisionRange{}, err
+	}
+	var stored StoredDecision
+	var held DecisionRange
+	err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		installation, err := loadInstallation(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if held, err = loadDecisionRange(ctx, tx); err != nil {
+			return err
+		}
+		if held.Count() >= s.maxDecisions {
+			return fmt.Errorf("%w: it holds %d entries", ErrRecordFull, held.Count())
+		}
+		previous := [32]byte{}
+		if held.Last > 0 {
+			var last int64
+			var entry []byte
+			if err := tx.QueryRowContext(ctx, lastDecisionSQL).Scan(&last, &entry); err != nil {
+				return err
+			}
+			previous = sha256.Sum256(entry)
+		}
+		entry, err := encodeDecision(installation, held.Last+1, previous, s.now(), decision)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, appendDecisionSQL, held.Last+1, entry); err != nil {
+			return err
+		}
+		stored = StoredDecision{Sequence: held.Last + 1, Hash: sha256.Sum256(entry), Entry: entry}
+		held.Last = stored.Sequence
+		if held.First == 0 {
+			held.First = stored.Sequence
+		}
+		return nil
+	})
+	if err != nil {
+		s.decisionUnknown = errors.Is(err, ErrCommitUnknown)
+		return StoredDecision{}, DecisionRange{}, err
+	}
+	return stored, held, nil
+}
+
+func (s *sqliteStore) DecisionRange(ctx context.Context) (DecisionRange, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return DecisionRange{}, ErrClosed
+	}
+	return loadDecisionRange(ctx, s.conn)
+}
+
+func (s *sqliteStore) Decisions(ctx context.Context, after int64, visit func(StoredDecision) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	return s.readDecisions(ctx, after, visit)
+}
+
+// readDecisions reads the whole record and checks each entry against the one
+// before it. The caller holds mu.
+func (s *sqliteStore) readDecisions(ctx context.Context, after int64, visit func(StoredDecision) error) (err error) {
+	installation, err := loadInstallation(ctx, s.conn)
+	if err != nil {
+		return err
+	}
+	rows, err := s.conn.QueryContext(ctx, listDecisionsSQL)
+	if err != nil {
+		return mapError(err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); err == nil {
+			err = mapError(closeErr)
+		}
+	}()
+	var last StoredDecision
+	epoch := int64(1)
+	for rows.Next() {
+		var next StoredDecision
+		if err := rows.Scan(&next.Sequence, &next.Entry); err != nil {
+			return mapError(err)
+		}
+		if last.Sequence != 0 && next.Sequence != last.Sequence+1 {
+			return fmt.Errorf("%w: the record of admission decisions goes from entry %d to entry %d", ErrCorrupt, last.Sequence, next.Sequence)
+		}
+		if epoch, err = checkDecision(installation, last, next, epoch); err != nil {
+			return err
+		}
+		next.Hash = sha256.Sum256(next.Entry)
+		if next.Sequence > after {
+			if err := visit(next); err != nil {
+				return err
+			}
+		}
+		last = next
+	}
+	return mapError(rows.Err())
+}
+
+func (s *sqliteStore) TrimDecisions(ctx context.Context, through int64, hash [32]byte) (DecisionRange, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return DecisionRange{}, ErrClosed
+	}
+	var held DecisionRange
+	err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var entry []byte
+		err := tx.QueryRowContext(ctx, oneDecisionSQL, through).Scan(&entry)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: no entry %d", ErrNotInRecord, through)
+		}
+		if err != nil {
+			return err
+		}
+		if sha256.Sum256(entry) != hash {
+			return fmt.Errorf("%w: entry %d has the hash %s", ErrNotInRecord, through, DigestText(sha256.Sum256(entry)))
+		}
+		if held, err = loadDecisionRange(ctx, tx); err != nil {
+			return err
+		}
+		if through >= held.Last {
+			return fmt.Errorf("%w that a trim can remove: entry %d is the newest, and the next entry names it", ErrNotInRecord, through)
+		}
+		if _, err := tx.ExecContext(ctx, trimDecisionsSQL, through); err != nil {
+			return err
+		}
+		held, err = loadDecisionRange(ctx, tx)
+		return err
+	})
+	if err != nil {
+		return DecisionRange{}, err
+	}
+	return held, nil
+}
+
+func loadDecisionRange(ctx context.Context, q queryer) (DecisionRange, error) {
+	var held DecisionRange
+	if err := q.QueryRowContext(ctx, decisionRangeSQL).Scan(&held.First, &held.Last); err != nil {
+		return DecisionRange{}, mapError(err)
+	}
+	return held, nil
+}
+
+// check refuses a decision whose parts contradict each other. It is ES's
+// error, not the request's: such an entry would explain nothing.
+func (d Decision) check() error {
+	stopped := d.Stage != "" && d.Answer != nil
+	switch {
+	case d.Operation != DecisionPrepare && d.Operation != DecisionSubmit:
+		return fmt.Errorf("a decision about %q", d.Operation)
+	case d.Outcome == DecisionAdmit && (d.Stage != "" || d.Answer != nil):
+		return errors.New("an admit names no stage and no answer")
+	case d.Outcome == DecisionAdmit && (d.Operation == DecisionSubmit) != (d.Run != nil):
+		return errors.New("an admit names a run for :submit and none for :prepare")
+	case d.Outcome == DecisionRefuse && !stopped:
+		return errors.New("a refusal names its stage and its answer")
+	case d.Outcome == DecisionUnknown && (!stopped || d.Run == nil):
+		return errors.New("an unknown outcome names its stage, its answer and its run")
+	case d.Outcome != DecisionAdmit && d.Outcome != DecisionRefuse && d.Outcome != DecisionUnknown:
+		return fmt.Errorf("a decision with the outcome %q", d.Outcome)
+	}
+	return nil
+}
+
+// encodeDecision returns the bytes of the entry that stores decision.
+func encodeDecision(installation Installation, sequence int64, previous [32]byte, now time.Time, decision Decision) ([]byte, error) {
+	entry, err := json.Marshal(decisionEntry{
+		Schema:       decisionSchemaID{Name: DecisionSchemaName, Version: DecisionSchemaVersion},
+		Sequence:     sequence,
+		Previous:     DigestText(previous),
+		Installation: decisionInstallation{ID: hex.EncodeToString(installation.ID[:]), Epoch: installation.Epoch},
+		Time:         now.UTC().Format(decisionTimeFormat),
+		Decision:     decision,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode the entry: %v", err)
+	}
+	if len(entry) > MaxDecisionBytes {
+		return nil, fmt.Errorf("the entry is %d bytes long, and the record takes at most %d", len(entry), MaxDecisionBytes)
+	}
+	return entry, nil
+}
+
+// checkDecision checks the start of a stored entry, up to its installation's
+// epoch, against its row, the entry before it and the installation, and
+// returns that epoch. The oldest entry left after a trim names one the record
+// no longer holds, so only the form of that name is checked. An epoch never
+// goes down along the record.
+func checkDecision(installation Installation, last, next StoredDecision, epoch int64) (int64, error) {
+	damaged := func(what string) (int64, error) {
+		return 0, fmt.Errorf("%w: entry %d of the record of admission decisions %s", ErrCorrupt, next.Sequence, what)
+	}
+	rest, ok := bytes.CutPrefix(next.Entry, []byte(`{"schema":{"name":"`+DecisionSchemaName+`","version":"`+DecisionSchemaVersion+`"},"sequence":`+
+		strconv.FormatInt(next.Sequence, 10)+`,"previous":"`))
+	if !ok || len(rest) < len(digestLabel)+2*sha256.Size {
+		return damaged("does not begin as one")
+	}
+	previous := string(rest[:len(digestLabel)+2*sha256.Size])
+	switch named, err := ParseDigest(previous); {
+	case err != nil:
+		return damaged("names no entry before it")
+	case next.Sequence == 1 && named != [32]byte{}:
+		return damaged("names an entry before the first")
+	case last.Sequence != 0 && named != last.Hash:
+		return damaged("does not name the entry before it: one of the two was changed")
+	}
+	rest, ok = bytes.CutPrefix(rest[len(previous):], []byte(`","installation":{"id":"`+hex.EncodeToString(installation.ID[:])+`","epoch":`))
+	if !ok {
+		return damaged("is of another installation")
+	}
+	digits, _, ok := bytes.Cut(rest, []byte(`},"time":"`))
+	named, err := strconv.ParseInt(string(digits), 10, 64)
+	if !ok || err != nil || named < epoch || named > installation.Epoch {
+		return damaged("names an epoch out of order")
+	}
+	return named, nil
+}
+
+// DigestText writes a SHA-256 as entries do.
+func DigestText(digest [32]byte) string {
+	return digestLabel + hex.EncodeToString(digest[:])
+}
+
+// ParseDigest reads a SHA-256 written by DigestText.
+func ParseDigest(text string) ([32]byte, error) {
+	var digest [32]byte
+	raw, err := hex.DecodeString(text[min(len(digestLabel), len(text)):])
+	if err != nil || copy(digest[:], raw) != len(digest) || DigestText(digest) != text {
+		return [32]byte{}, fmt.Errorf("%q is not a digest written as sha256: and 64 lowercase hexadecimal digits", text)
+	}
+	return digest, nil
+}

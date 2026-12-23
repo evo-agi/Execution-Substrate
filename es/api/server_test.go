@@ -1391,6 +1391,10 @@ func TestLifecycleRoutesHandAdmissionTheCallerOfTheConnection(t *testing.T) {
 }
 
 type fakeLifecycleService struct {
+	// refusals receives each refusal the server hands RefuseRequest, and
+	// refuseWith, when set, answers in its place.
+	refusals              *[]fakeRefusal
+	refuseWith            *admission.Error
 	logsResult            admission.ExecutionLogsResult
 	resultBundle          admission.ExecutionResultBundle
 	resultErr             *admission.Error
@@ -1460,6 +1464,22 @@ func (f fakeLifecycleService) Submit(ctx context.Context, request admission.Prep
 		return admission.SubmitResult{}, f.submitErr
 	}
 	return f.submitResult, nil
+}
+
+type fakeRefusal struct {
+	ctx       context.Context
+	operation string
+	refusal   admission.Error
+}
+
+func (f fakeLifecycleService) RefuseRequest(ctx context.Context, operation string, refusal *admission.Error) *admission.Error {
+	if f.refusals != nil {
+		*f.refusals = append(*f.refusals, fakeRefusal{ctx, operation, *refusal})
+	}
+	if f.refuseWith != nil {
+		return f.refuseWith
+	}
+	return refusal
 }
 
 func (f fakeLifecycleService) Status(ctx context.Context, _ string) (admission.ExecutionStatusResult, *admission.Error) {
