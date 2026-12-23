@@ -430,6 +430,59 @@ func TestDraftRefusesWhatESWouldRefuse(t *testing.T) {
 	}
 }
 
+// The files that a person names are read whole, wherever they are, and a file
+// that cannot be read whole gives no draft.
+func TestDraftReadsWholeFilesUpToTheirLimit(t *testing.T) {
+	h := newPolicyHost(t)
+	desk, err := os.ReadFile(h.path("desk.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const longestKeyFile = 4096
+	h.write(t, "a:b.pem", string(desk)+strings.Repeat("\n", longestKeyFile-len(desk)))
+	h.write(t, "long.pem", string(desk)+strings.Repeat("\n", longestKeyFile+1-len(desk)))
+	withKey := func(file string) []string {
+		return append([]string{"draft", "-installation", h.installation, "-rules", h.path("rules"), "-owner-key", "everyday:desk:" + h.path(file)}, h.ownerKeys("bag", "safe")...)
+	}
+	code, stdout, stderr := runPolicy(withKey("a:b.pem")...)
+	document, err := ownerpolicy.Decode([]byte(stdout))
+	if code != 0 || err != nil || document.OwnerKeys[0] != h.keys["desk"].OwnerKey {
+		t.Fatalf("a key file as long as ES takes, with a colon in its name: exit %d, %v, %q", code, err, stderr)
+	}
+	// This line is what the owner compares with their own record.
+	want := "es policy draft: revision 1 of the owner policy of installation " + h.installation + ", digest " + controlstate.DigestText(ownerpolicy.Digest([]byte(stdout))) + ", owner keys: " +
+		"desk (everyday) " + h.keys["desk"].Fingerprint() + ", bag (everyday) " + h.keys["bag"].Fingerprint() + ", safe (spare) " + h.keys["safe"].Fingerprint() +
+		"; 1 rules; read the policy file before you sign it\n"
+	if stderr != want {
+		t.Fatalf("es policy draft says %q, want %q", stderr, want)
+	}
+	if code, stdout, stderr := runPolicy(withKey("long.pem")...); code != 1 || stdout != "" || !strings.Contains(stderr, "long.pem is longer than 4096 bytes") {
+		t.Fatalf("a key file that is too long: exit %d, %q %q", code, stdout, stderr)
+	}
+	// A folder opens like a file and fails when it is read. Taken as an empty
+	// file it would be a policy that permits nothing.
+	if code, stdout, stderr := runPolicy(append([]string{"draft", "-installation", h.installation, "-rules", h.folder}, h.ownerKeys("desk", "bag", "safe")...)...); code != 1 || stdout != "" || !strings.Contains(stderr, "-rules: read "+h.folder) {
+		t.Fatalf("a folder in place of the rules: exit %d, %q %q", code, stdout, stderr)
+	}
+}
+
+// A policy file or a statement that was not written whole is an error, and the
+// owner is not told what it is.
+func TestPolicyCommandsSayWhenTheirOutputWasNotWritten(t *testing.T) {
+	h := newPolicyHost(t)
+	h.installFirst(t)
+	for want, args := range map[string][]string{
+		"es policy draft: write the policy: no space left\n":        {"draft", "-after", h.path("policy-1"), "-rules", h.path("narrow")},
+		"es policy statement: write the statement: no space left\n": {"statement", "-policy", h.path("policy-1"), "-role", "new"},
+		"es policy show: write the policy: no space left\n":         {"show", "-config", h.config},
+	} {
+		var stderr bytes.Buffer
+		if code := esapp.RunPolicy(args, fullDisk{}, &stderr); code != 1 || stderr.String() != want {
+			t.Fatalf("es policy %s: exit %d, %q, want %q", args[0], code, stderr.String(), want)
+		}
+	}
+}
+
 // es policy statement prints only a statement for a policy that ES takes.
 func TestStatementRefusesAPolicyThatESWouldRefuse(t *testing.T) {
 	h := newPolicyHost(t)
@@ -460,8 +513,14 @@ func TestStatementRefusesAPolicyThatESWouldRefuse(t *testing.T) {
 			t.Fatalf("statement %q: exit %d, %q %q", c.args, code, stdout, stderr)
 		}
 	}
+	usage := "usage: es policy draft -installation <id> -rules <file> -owner-key <role>:<name>:<public key file> -owner-key ...\n" +
+		"       es policy draft -after <policy file> -rules <file>\n" +
+		"       es policy draft -after <policy file> -owner-key <role>:<name>:<public key file> -owner-key ...\n" +
+		"       es policy statement -policy <policy file> -role everyday|spare|new\n" +
+		"       es policy install -config <es.json> -policy <policy file> -signature <role>:<file> ... [-trust-owner-key <sha256:...> ...]\n" +
+		"       es policy show -config <es.json> [-revision <n>]\n"
 	for _, args := range [][]string{nil, {"sign"}, {"show", "-config", h.config, "extra"}} {
-		if code, stdout, stderr := runPolicy(args...); code != 2 || stdout != "" || !strings.Contains(stderr, "usage: es policy draft ") {
+		if code, stdout, stderr := runPolicy(args...); code != 2 || stdout != "" || stderr != usage {
 			t.Fatalf("es policy %q: exit %d, %q %q", args, code, stdout, stderr)
 		}
 	}
