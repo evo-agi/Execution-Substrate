@@ -78,6 +78,29 @@ var resultLimitCases = []struct {
 		over:   func(t *testing.T, folder string) { writeSizedFile(t, folder, 64<<20-512-1024+1) },
 	},
 	{
+		// The first file is followed by the 512-byte header of a second.
+		name: "bytes with a second file",
+		inside: func(t *testing.T, folder string) {
+			writeSizedFile(t, folder, 64<<20-2*512-1024)
+			writeEmptyFile(t, filepath.Join(folder, "second"))
+		},
+		over: func(t *testing.T, folder string) {
+			writeSizedFile(t, folder, 64<<20-512)
+			writeEmptyFile(t, filepath.Join(folder, "second"))
+		},
+	},
+	{
+		name: "bytes with a folder",
+		inside: func(t *testing.T, folder string) {
+			writeSizedFile(t, folder, 64<<20-2*512-1024)
+			makeFolder(t, filepath.Join(folder, "second"))
+		},
+		over: func(t *testing.T, folder string) {
+			writeSizedFile(t, folder, 64<<20-512)
+			makeFolder(t, filepath.Join(folder, "second"))
+		},
+	},
+	{
 		name:   "files and folders",
 		inside: func(t *testing.T, folder string) { writeEntries(t, folder, 10_000) },
 		over:   func(t *testing.T, folder string) { writeEntries(t, folder, 10_001) },
@@ -89,12 +112,24 @@ var resultLimitCases = []struct {
 	},
 }
 
-func writeSizedFile(t *testing.T, folder string, size int64) {
+func writeEmptyFile(t *testing.T, path string) {
 	t.Helper()
-	path := filepath.Join(folder, "one")
 	if err := os.WriteFile(path, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func makeFolder(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeSizedFile(t *testing.T, folder string, size int64) {
+	t.Helper()
+	path := filepath.Join(folder, "one")
+	writeEmptyFile(t, path)
 	if err := os.Truncate(path, size); err != nil {
 		t.Fatal(err)
 	}
@@ -106,17 +141,13 @@ func writeSizedFile(t *testing.T, folder string, size int64) {
 func writeEntries(t *testing.T, folder string, count int) {
 	t.Helper()
 	nested := filepath.Join(folder, "nested")
-	if err := os.Mkdir(nested, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	makeFolder(t, nested)
 	for i := range count - 1 {
 		parent := folder
 		if i%2 == 0 {
 			parent = nested
 		}
-		if err := os.WriteFile(filepath.Join(parent, fmt.Sprintf("file-%05d", i)), nil, 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeEmptyFile(t, filepath.Join(parent, fmt.Sprintf("file-%05d", i)))
 	}
 }
 
