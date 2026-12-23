@@ -143,6 +143,9 @@ PY
 
 finalize() {
   local exit_code=$?
+  # Bash resets the ignored disposition on entering its EXIT trap; clear the
+  # already-ignored trap so setting it again reinstalls SIG_IGN.
+  trap - PIPE; trap '' PIPE
 
   if [[ "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
     FAILED_PHASE="submit"
@@ -179,6 +182,9 @@ finalize() {
 }
 
 trap finalize EXIT
+# A closed output pipe, as when `tee` dies with the signal, must not end the
+# trap with SIGPIPE before it has written summary.json and exited cleanly.
+trap '' PIPE
 
 fail_phase() {
   local phase=$1

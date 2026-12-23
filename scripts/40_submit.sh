@@ -35,6 +35,9 @@ cleanup() {
   local category
   local next_step
 
+  # Bash resets the ignored disposition on entering its EXIT trap; clear the
+  # already-ignored trap so setting it again reinstalls SIG_IGN.
+  trap - PIPE; trap '' PIPE
   if [[ "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
     if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
       cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null || true
@@ -46,6 +49,9 @@ cleanup() {
   rm -f "${tmp_response}" "${tmp_stderr}"
 }
 trap cleanup EXIT
+# A closed output pipe, as when `tee` dies with the signal, must not end the
+# trap with SIGPIPE before it has removed its temporary files.
+trap '' PIPE
 
 client_print_request_line POST "${SUBMIT_URL}" "${SUBMIT_JSON}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}"
 

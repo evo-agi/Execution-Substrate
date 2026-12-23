@@ -119,6 +119,8 @@ elif path.endswith("/status"):
     status, answer = 200, {"status": "terminal", "terminal": True, "exit_code": 0}
     if os.environ.get("STUB_RUNNING_LOGS"):
         status, answer = 200, {"status": "running", "terminal": False}
+    if os.environ.get("STUB_STATUS_SUBMITTED_MARKER"):
+        status, answer = 200, {"status": "submitted", "terminal": False}
 elif path.endswith("/logs"):
     with open(os.environ["STUB_CURL_LOG"], encoding="utf-8") as log:
         logs_requests = sum(1 for line in log if json.loads(line)["path"] == path)
@@ -141,6 +143,9 @@ if write_out:
     sys.stdout.write(str(status))
 if fail_with_body and status >= 400:
     raise SystemExit(22)
+if path.endswith("/status") and os.environ.get("STUB_STATUS_SUBMITTED_MARKER"):
+    with open(os.environ["STUB_STATUS_SUBMITTED_MARKER"], "w", encoding="utf-8") as marker:
+        marker.write("submitted status answered\n")
 `
 
 const (
