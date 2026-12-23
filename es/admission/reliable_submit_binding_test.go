@@ -854,6 +854,24 @@ func TestReliableSubmitBindingRedactionAndIsolation(t *testing.T) {
 	}
 }
 
+func TestReliableSubmitBindingRefusesAnUnknownState(t *testing.T) {
+	for state := 0; state <= 255; state++ {
+		known := byte(state) == bindingStatePresent || byte(state) == bindingStateInapplicable
+		for name, emit := range map[string]func(*bindingEncoder) error{
+			"state": func(encoder *bindingEncoder) error { return bindingEmitState(encoder, 1, byte(state)) },
+			"material": func(encoder *bindingEncoder) error {
+				return bindingEmitMaterialDescriptor(encoder, 1, byte(state), nil)
+			},
+		} {
+			var written bytes.Buffer
+			err := emit(&bindingEncoder{writer: &written})
+			if known && err != nil || !known && (err == nil || written.Len() != 0) {
+				t.Errorf("%s %d: %v, %d bytes written", name, state, err, written.Len())
+			}
+		}
+	}
+}
+
 func TestReliableSubmitBindingCanonicalGoldenVectors(t *testing.T) {
 	// Independent literal values come from the frozen owning-document TLV
 	// table, computed without calling the production encoder.

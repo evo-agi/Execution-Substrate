@@ -481,6 +481,38 @@ func TestRemoteAlphaUpgradeESMigrateConfigDropsTheWorkloadIdentitySettings(t *te
 	}
 }
 
+// ES's own config check judges an execution part that is no object; the
+// migration leaves it and does not stop on it.
+func TestRemoteAlphaUpgradeESMigrateConfigLeavesAnExecutionPartItCannotRead(t *testing.T) {
+	dir := t.TempDir()
+	oldPath, newPath := filepath.Join(dir, "old.json"), filepath.Join(dir, "new.json")
+	for _, execution := range []any{nil, []any{}, "execution.spire_workload_api_socket_path"} {
+		doc := exampleESConfig(t)
+		doc["nomad"].(map[string]any)["server_spki_sha256"] = upgradeTestPin
+		doc["execution"] = execution
+		want, _ := json.Marshal(doc)
+		writeJSONFile(t, oldPath, doc)
+		if err := os.RemoveAll(newPath); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := runUpgradeESPython(t, "migrate-config", "--input", oldPath, "--output", newPath, "--spki-sha256", upgradeTestPin)
+		if code != 0 || strings.TrimSpace(stdout) != `{"changes": []}` {
+			t.Fatalf("%v: exit %d, stdout %q, stderr %q", execution, code, stdout, stderr)
+		}
+		var migrated map[string]any
+		data, err := os.ReadFile(newPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &migrated); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := json.Marshal(migrated); !bytes.Equal(want, got) {
+			t.Fatalf("migrated es.json\n%s\nwant\n%s", got, want)
+		}
+	}
+}
+
 // The migration takes out the retired profile's config and leaves the config
 // of any other profile as it is, for ES's own config check to judge.
 func TestRemoteAlphaUpgradeESMigrateConfigKeepsAnotherProfilesConfig(t *testing.T) {

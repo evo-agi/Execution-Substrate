@@ -360,6 +360,13 @@ func TestOperationalStagePreimageHoldsOnlyWhatEveryRunHas(t *testing.T) {
 			t.Errorf("a stage without %s is accepted", testRunStage[at].name)
 		}
 	}
+	for _, wrong := range []int{0, len(testRunStage) - 1, len(testRunStage) + 1, 1<<16 - 1} {
+		raw := bytes.Clone(valid)
+		binary.BigEndian.PutUint16(raw[count:], uint16(wrong))
+		if validOperationalStagePreimage(p, project, raw) {
+			t.Errorf("a stage with the usual entries that counts %d of them is accepted", wrong)
+		}
+	}
 	if validOperationalStagePreimage(p, project, append(bytes.Clone(valid), 0)) {
 		t.Error("a stage with a byte after its last entry is accepted")
 	}
