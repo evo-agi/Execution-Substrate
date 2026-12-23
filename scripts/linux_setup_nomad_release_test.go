@@ -55,7 +55,7 @@ func TestLinuxSetupInstallsTheNomadThatCITests(t *testing.T) {
 	}
 	// The setup's own steps, in this order.
 	at := -1
-	for _, step := range []string{"\nsudo apt-get install -y vault\n", "\ninstall_nomad_release\n", "\ninstall_nomad_service_config\n", "\ninstall_update_window\n"} {
+	for _, step := range []string{"\n  needrestart \\\n  unattended-upgrades \\\n", "\nsudo apt-get install -y vault\n", "\ninstall_nomad_release\n", "\ninstall_nomad_service_config\n", "\ninstall_update_window\n"} {
 		next := strings.Index(setup, step)
 		if strings.Count(setup, step) != 1 || next < at {
 			t.Errorf("the setup does not run %q once, after the step before it", strings.TrimSpace(step))
@@ -87,16 +87,16 @@ sudo() {
   fi
 }
 systemctl() { echo "systemctl $*" >>"$ROOT/log"; }
-uname() { echo "$MACHINE"; }
+uname() { [[ $* == -m ]] || return 1; echo "$MACHINE"; }
 curl() {
   echo "curl $*" >>"$ROOT/log"
   [[ $* == "--fail --location --proto =https --silent --show-error -o "* ]] || return 1
   [[ ! -e $ROOT/offline ]] || { echo "curl: no route" >&2; return 7; }
   echo zip >"$8"
 }
-sha256sum() { echo "$DIGEST  $1"; }
+sha256sum() { [[ -f $1 ]] || return 1; echo "$DIGEST  $1"; }
 unzip() {
-  [[ $1 == -q && $3 == nomad && $4 == -d ]] || return 1
+  [[ $1 == -q && -f $2 && $3 == nomad && $4 == -d ]] || return 1
   printf '#!/bin/bash\necho "Nomad v%s"\n' "$ARCHIVE_VERSION" >"$5/nomad"
 }
 `
@@ -126,10 +126,10 @@ func TestLinuxSetupFetchesOnlyThePinnedNomad(t *testing.T) {
 		{"amd64 by its other name", "amd64", nomadAMD64Digest, "amd64", ""},
 		{"arm64", "aarch64", nomadARM64Digest, "arm64", ""},
 		{"arm64 by its other name", "arm64", nomadARM64Digest, "arm64", ""},
-		{"amd64 gets the arm64 archive", "x86_64", nomadARM64Digest, "amd64", "does not have its pinned SHA-256 " + nomadAMD64Digest},
-		{"arm64 gets the amd64 archive", "aarch64", nomadAMD64Digest, "arm64", "does not have its pinned SHA-256 " + nomadARM64Digest},
-		{"no digest", "x86_64", "", "amd64", "does not have its pinned SHA-256"},
-		{"another machine", "riscv64", nomadAMD64Digest, "", "no release of Nomad 2.1.1 is pinned for riscv64"},
+		{"amd64 gets the arm64 archive", "x86_64", nomadARM64Digest, "amd64", "nomad: the archive of Nomad 2.1.1 for amd64 does not have its pinned SHA-256 " + nomadAMD64Digest},
+		{"arm64 gets the amd64 archive", "aarch64", nomadAMD64Digest, "arm64", "nomad: the archive of Nomad 2.1.1 for arm64 does not have its pinned SHA-256 " + nomadARM64Digest},
+		{"no digest", "x86_64", "", "amd64", "nomad: the archive of Nomad 2.1.1 for amd64 does not have its pinned SHA-256 " + nomadAMD64Digest},
+		{"another machine", "riscv64", nomadAMD64Digest, "", "nomad: no release of Nomad 2.1.1 is pinned for riscv64"},
 		{"no network", "x86_64", nomadAMD64Digest, "amd64", "curl: no route"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -151,11 +151,11 @@ if nomad_release_fetch "$ROOT/out"; then echo fetched; else echo refused; fi
 			}
 			_, unpacked := os.Stat(filepath.Join(root, "out", "nomad"))
 			if test.refusal == "" {
-				if !strings.HasSuffix(output, "fetched\n") || unpacked != nil {
+				if output != "fetched\n" || unpacked != nil {
 					t.Fatalf("%s %v", output, unpacked)
 				}
-			} else if !strings.HasSuffix(output, "refused\n") || !strings.Contains(output, test.refusal) || unpacked == nil {
-				t.Fatalf("got %q, want a refusal with %q and nothing unpacked", output, test.refusal)
+			} else if output != test.refusal+"\nrefused\n" || unpacked == nil {
+				t.Fatalf("got %q, want a refusal with only %q and nothing unpacked", output, test.refusal)
 			}
 		})
 	}
@@ -198,16 +198,17 @@ func TestLinuxSetupInstallsNomadOnlyWhereThereIsNone(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		// installed and other are the versions at the pinned place and at
-		// another one on PATH; "" is none.
+		// another one on PATH; "" is none. found is the Nomad that a
+		// refusal names.
 		installed, other, digest string
-		refusal                  string
+		found                    string
 	}{
 		{"a host without Nomad", "", "", nomadAMD64Digest, ""},
 		{"the pinned Nomad", "2.1.1", "", nomadAMD64Digest, ""},
-		{"an older Nomad there", "2.0.0", "", nomadAMD64Digest, "this host already has Nomad v2.0.0 at "},
-		{"a version that only starts alike", "2.1.10", "", nomadAMD64Digest, "this host already has Nomad v2.1.10 at "},
-		{"the same version elsewhere", "", "2.1.1", nomadAMD64Digest, "this host already has Nomad v2.1.1 at "},
-		{"an archive with another digest", "", "", nomadARM64Digest, "does not have its pinned SHA-256"},
+		{"an older Nomad there", "2.0.0", "", nomadAMD64Digest, "Nomad v2.0.0 at ROOT/local/nomad"},
+		{"a version that only starts alike", "2.1.10", "", nomadAMD64Digest, "Nomad v2.1.10 at ROOT/local/nomad"},
+		{"the same version elsewhere", "", "2.1.1", nomadAMD64Digest, "Nomad v2.1.1 at ROOT/bin/nomad"},
+		{"an archive with another digest", "", "", nomadARM64Digest, "an archive"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -216,30 +217,36 @@ func TestLinuxSetupInstallsNomadOnlyWhereThereIsNone(t *testing.T) {
 					t.Fatal(err)
 				}
 				if version != "" {
-					if err := os.WriteFile(filepath.Join(root, folder, "nomad"), []byte("#!/bin/bash\necho 'Nomad v"+version+"'\n"), 0o755); err != nil {
+					if err := os.WriteFile(filepath.Join(root, folder, "nomad"), []byte("#!/bin/bash\n[[ $* == version ]] && echo 'Nomad v"+version+"' && echo more\n"), 0o755); err != nil {
 						t.Fatal(err)
 					}
 				}
 			}
 			functions := nomadReleaseBlock(t) + linuxSetupFunction(t, "install_nomad_release") +
 				"NOMAD_BINARY=\"$ROOT/local/nomad\"\nNOMAD_UNIT_PATH=\"$ROOT/nomad.service\"\nPATH=\"$ROOT/local:$PATH\"\n"
-			output, err := setupHarness(t, root, functions, "install_nomad_release\necho went on\n", "MACHINE=x86_64", "DIGEST="+test.digest, "ARCHIVE_VERSION=2.1.1")
+			output, err := setupHarness(t, root, functions, "umask 027\ninstall_nomad_release\necho went on\n", "MACHINE=x86_64", "DIGEST="+test.digest, "ARCHIVE_VERSION=2.1.1")
 			unit, _ := os.ReadFile(filepath.Join(root, "nomad.service"))
 			log, _ := os.ReadFile(filepath.Join(root, "log"))
 			if left, _ := os.ReadDir(filepath.Join(root, "tmp")); len(left) != 0 {
 				t.Fatalf("the download stayed in the temporary folder: %v", left)
 			}
-			if test.refusal != "" {
-				if err == nil || strings.Contains(output, "went on") || !strings.Contains(output, test.refusal) || len(unit) != 0 {
-					t.Fatalf("%v %s; want the setup to stop with %q before it writes the unit", err, output, test.refusal)
-				}
-				if strings.Contains(test.refusal, "already has") && !strings.Contains(output, "'sudo scripts/remote_alpha_host_updates.sh upgrade-nomad', from a clone that root owns") {
-					t.Fatalf("the refusal does not name the upgrade: %s", output)
+			want := "went on\n"
+			switch {
+			case test.found == "an archive":
+				want = "==> Installing Nomad 2.1.1\nnomad: the archive of Nomad 2.1.1 for amd64 does not have its pinned SHA-256 " + nomadAMD64Digest + "\n"
+			case test.found != "":
+				want = "nomad: this host already has " + strings.Replace(test.found, "ROOT", root, 1) + ". Move it to Nomad 2.1.1 with 'sudo scripts/remote_alpha_host_updates.sh upgrade-nomad', from a clone that root owns, and rerun this script.\n"
+			case test.installed == "":
+				want = "==> Installing Nomad 2.1.1\nwent on\n"
+			}
+			if output != want || (err != nil) != (test.found != "") {
+				t.Fatalf("%v\n%s\nwant\n%s", err, output, want)
+			}
+			if test.found != "" {
+				if len(unit) != 0 {
+					t.Fatalf("the setup stopped after it wrote %s", unit)
 				}
 				return
-			}
-			if err != nil || !strings.HasSuffix(output, "went on\n") {
-				t.Fatalf("%v: %s", err, output)
 			}
 			if fetched := strings.Contains(string(log), "curl "); fetched != (test.installed == "") || !strings.HasSuffix(string(log), "systemctl daemon-reload\n") {
 				t.Fatalf("the setup did %s", log)
@@ -269,8 +276,8 @@ func TestLinuxSetupInstallsTheUpdateWindowFromACopyOnlyRootCanChange(t *testing.
 		return setupHarness(t, root, "CLONE_DIR=\"$ROOT/clone\"\n"+linuxSetupFunction(t, "install_update_window"), "umask 002\ninstall_update_window\necho went on\n")
 	}
 	output, err := run()
-	if err != nil || !strings.HasSuffix(output, "went on\n") || !strings.Contains(output, "so it is not installed; install it from a later commit with 'sudo scripts/remote_alpha_host_updates.sh install-window'") {
-		t.Fatalf("a clone of an older commit: %v %s", err, output)
+	if want := "update window: the clone has no scripts/remote_alpha_host_updates.sh, so it is not installed; install it from a later commit with 'sudo scripts/remote_alpha_host_updates.sh install-window'\nwent on\n"; err != nil || output != want {
+		t.Fatalf("a clone of an older commit: %v\n%s\nwant\n%s", err, output, want)
 	}
 	// The tool in the clone reports where it runs and who could change it.
 	tool := `#!/bin/bash
@@ -288,7 +295,7 @@ find "$folder" -perm -020 -o -perm -002 >"$ROOT/writable"
 		}
 	}
 	output, err = run()
-	if err != nil || !strings.HasSuffix(output, "went on\n") {
+	if err != nil || output != "==> Installing the update window\nwent on\n" {
 		t.Fatalf("%v: %s", err, output)
 	}
 	real, err := filepath.EvalSymlinks(root)

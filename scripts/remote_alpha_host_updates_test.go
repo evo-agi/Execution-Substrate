@@ -470,15 +470,28 @@ func TestHostUpdatesUpgradeNomadAndRollback(t *testing.T) {
 		t.Fatal("the finished backup is not the old Nomad's")
 	}
 
+	if !regexp.MustCompile(`/\d{8}T\d{6}Z-2\.0\.0-to-2\.1\.1$`).MatchString(h.backup()) {
+		t.Fatalf("the backup is %s", h.backup())
+	}
+	for _, name := range []string{"manifest.json", "result"} {
+		if info, err := os.Stat(h.path(h.backup() + "/" + name)); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("the backup's %s: %v %v, want mode 600", name, info, err)
+		}
+	}
+
 	upgraded := h.files()
 	output, code, log = h.run("upgrade-nomad")
 	wantHostUpdates(t, output, code, 0, "nothing to do: Nomad 2.1.1")
 	h.wantLog(log)
 
-	for _, bad := range []string{"/", nomadBackups, nomadBackups + "/none", h.backup() + "/../../x"} {
+	h.write("/srv/copy/manifest.json", h.read(h.backup()+"/manifest.json"), 0o600)
+	for _, bad := range []string{"/", nomadBackups, nomadBackups + "/none", "/srv/copy", h.backup() + "/../../../../srv/copy"} {
 		output, code, log = h.run("rollback-nomad", "--backup-dir", bad)
 		wantHostUpdates(t, output, code, 1, "refused, nothing was changed", "is not a complete backup")
 		h.wantLog(log)
+	}
+	if err := os.RemoveAll(h.path("/srv")); err != nil {
+		t.Fatal(err)
 	}
 	h.write("/fake/containers", `[{"Id": "1", "Names": ["/run-1"]}]`, 0o644)
 	output, code, log = h.run("rollback-nomad", "--backup-dir", h.backup())
