@@ -140,7 +140,9 @@ func TestSupportedLocalSetupInstallsItsOwnerPolicy(t *testing.T) {
 				for effect, ask := range map[string]func() ([]string, error){
 					"run":         func() ([]string, error) { return installed.Rules.PermitRun(run) },
 					"use_network": func() ([]string, error) { return installed.Rules.PermitNetwork(run, "unrestricted") },
-					"mount":       func() ([]string, error) { return installed.Rules.PermitMount(run, run.Package, "/execution/mounts/data") },
+					"mount": func() ([]string, error) {
+						return installed.Rules.PermitMount(run, run.Package, "/execution/mounts/data")
+					},
 				} {
 					if _, err := ask(); (err == nil) != want {
 						t.Errorf("%s for %s of a package of %s: %v, want permitted %t", effect, caller, publisher, err, want)

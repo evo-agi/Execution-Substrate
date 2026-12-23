@@ -152,9 +152,10 @@ func resolvedRuntimeMountTargets(mounts []resolvedMountPlan) []string {
 }
 
 // resolveRuntimeMounts fetches and checks each mount's artifact under
-// trustModel, and asks the owner's rules whether run may read it. Besides the plans and the archives, it returns what each mount's
-// artifact was judged by, in the mounts' order, for Submit's second trust
-// check (recheckTrustBeforeRegister).
+// trustModel, and asks the owner's rules whether run may read it. Besides the
+// plans and the archives, it returns what each mount's artifact was judged by,
+// in the mounts' order, for Submit's second trust check
+// (recheckTrustBeforeRegister).
 func (s *Service) resolveRuntimeMounts(ctx context.Context, trustModel egscontract.RuntimeTrustPolicy, run ownerpolicy.Run, mounts []RuntimeMount) ([]resolvedMountPlan, []validatedMountArchive, []admittedTrustSubject, *Error) {
 	if mounts == nil {
 		return nil, nil, nil, nil
