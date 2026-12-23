@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -203,6 +204,10 @@ func send(t *testing.T, client *http.Client, method, url string, content []byte,
 	for name, value := range header {
 		request.Header.Set(name, value)
 	}
+	return do(client, request)
+}
+
+func do(client *http.Client, request *http.Request) (int, string) {
 	response, err := client.Do(request)
 	if err != nil {
 		return 0, err.Error()
@@ -218,9 +223,20 @@ func send(t *testing.T, client *http.Client, method, url string, content []byte,
 func ask(t *testing.T, address, token string) (int, string) {
 	t.Helper()
 	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true, DisableCompression: true}}
-	return send(t, client, http.MethodPost, "http://"+address+"/v1/messages?beta=true", []byte(body), map[string]string{
-		"X-Api-Key": token, "Content-Type": "application/json", "Anthropic-Version": "2023-06-01",
-	})
+	return do(client, request(t, "http://"+address, token))
+}
+
+// request is a request of a run to a model.
+func request(t *testing.T, door, token string) *http.Request {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, door+"/v1/messages?beta=true", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{"X-Api-Key": token, "Content-Type": "application/json", "Anthropic-Version": "2023-06-01"} {
+		request.Header.Set(name, value)
+	}
+	return request
 }
 
 func ledgerPath(cfg config.Config) string {
@@ -329,7 +345,17 @@ func TestShutdownLetsARequestEnd(t *testing.T) {
 
 func TestShutdownCutsOffARequestThatDoesNotEnd(t *testing.T) {
 	t.Parallel()
+	// Go does not notice that a connection is gone once the run has sent a
+	// byte after its request.
+	for name, more := range map[string]string{"a run that waits": "", "a run that sends more": "P"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			shutdownCutsOff(t, more)
+		})
+	}
+}
 
+func shutdownCutsOff(t *testing.T, more string) {
 	issuer := newIssuer(t)
 	cfg := testConfig(t, issuer)
 	arrived := make(chan struct{})
@@ -345,15 +371,25 @@ func TestShutdownCutsOffARequestThatDoesNotEnd(t *testing.T) {
 		_, _ = io.WriteString(w, answer[:50])
 		_ = http.NewResponseController(w).Flush()
 		close(arrived)
-		<-r.Context().Done()
+		select {
+		case <-r.Context().Done():
+		case <-t.Context().Done():
+		}
 	}, now)
 	token := allow(t, issuer.caller(t, "/service/execution"), addresses.Control, "agents")
-	done := make(chan string)
-	go func() {
-		_, text := ask(t, addresses.Lanes[0], token)
-		done <- text
-	}()
+	connection, err := net.Dial("tcp", addresses.Lanes[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	if err := request(t, "http://"+addresses.Lanes[0], token).Write(connection); err != nil {
+		t.Fatal(err)
+	}
 	<-arrived
+	if _, err := io.WriteString(connection, more); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // The server reads it.
 	// Another MAGS can use the folder once the ledger has its last line, and
 	// not before.
 	free := make(chan string, 1)
@@ -375,8 +411,12 @@ func TestShutdownCutsOffARequestThatDoesNotEnd(t *testing.T) {
 			t.Errorf("ledger %s: %s", name, text)
 		}
 	}
-	if text := <-done; !strings.HasPrefix(text, "broken off") {
-		t.Errorf("answer %q", text)
+	response, err := http.ReadResponse(bufio.NewReader(connection), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, err := io.ReadAll(response.Body); err == nil {
+		t.Errorf("the answer looks whole: %q", text)
 	}
 }
 
