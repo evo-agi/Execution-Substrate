@@ -485,24 +485,6 @@ func deleteSettingsCurrentESRefuses(doc map[string]any) {
 	delete(execution, "spire_workload_api_socket_path")
 }
 
-// upgradedWithGrants makes doc, a boxStartESConfig, the es.json that an earlier
-// upgrade left: Nomad over HTTPS and the workload grants, with a second grant
-// for each caller on the retired runtime profile if withRetiredProfile.
-func upgradedWithGrants(t *testing.T, doc map[string]any, withRetiredProfile bool) {
-	t.Helper()
-	nomad := doc["nomad"].(map[string]any)
-	nomad["base_url"], nomad["server_name"] = "https://127.0.0.1:4646", "server.global.nomad"
-	nomad["root_ca_file"], nomad["server_spki_sha256"] = "/etc/nomad.d/tls/ca.pem", strings.Repeat("a", 64)
-	policy := boxAdmissionPolicy(t)
-	if withRetiredProfile {
-		grants := policy["workload_grants"].(map[string]any)
-		for _, rule := range grants["rules"].([]any) {
-			grants["rules"] = append(grants["rules"].([]any), retiredProfileGrant(rule.(map[string]any)))
-		}
-	}
-	doc["admission_policy"] = policy
-}
-
 // boxAllowedCallers is boxStartESConfig's allowlist.
 var boxAllowedCallers = []any{"operator/local", "service/release-bot"}
 
@@ -1051,8 +1033,8 @@ func TestRemoteAlphaUpgradeESCheckChangesNothing(t *testing.T) {
 		}
 	}
 	esConfig := report["es_config"].(map[string]any)
-	if fmt.Sprint(esConfig["changes"]) != "[nomad.base_url nomad.server_name nomad.root_ca_file nomad.server_spki_sha256 execution.runtime_profiles.control_plane_normal_shell (removed) admission_policy.workload_grants "+
-		"runtime_config (removed) workload_vault_auth (removed) execution.spire_workload_api_socket_path (removed)]" ||
+	if fmt.Sprint(esConfig["changes"]) != "[nomad.base_url nomad.server_name nomad.root_ca_file nomad.server_spki_sha256 execution.runtime_profiles.control_plane_normal_shell (removed) "+
+		"runtime_config (removed) workload_vault_auth (removed) execution.spire_workload_api_socket_path (removed) admission_policy.workload_grants]" ||
 		esConfig["new_es_accepts_migrated_config"] != true {
 		t.Fatalf("es_config report: %v", esConfig)
 	}
@@ -1087,6 +1069,15 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		data, _ := json.Marshal(doc)
 		h.write("etc/execution-substrate/es.json", string(data), 0o640)
 	}
+	writeHTTPSESConfig := func(h *upgradeHost, edit func(doc map[string]any)) {
+		writeESConfig(h, func(doc map[string]any) {
+			nomad := doc["nomad"].(map[string]any)
+			nomad["base_url"], nomad["server_name"] = "https://127.0.0.1:4646", "server.global.nomad"
+			nomad["root_ca_file"], nomad["server_spki_sha256"] = "/etc/nomad.d/tls/ca.pem", strings.Repeat("a", 64)
+			edit(doc)
+		})
+	}
+	const retiredSettingsShape = "es.json: https with retired settings (where an earlier upgrade left it; drop-retired-settings takes them out)"
 	cases := []struct {
 		name   string
 		break_ func(h *upgradeHost)
@@ -1121,6 +1112,9 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		{"es.json has a key the box's build lacks", func(h *upgradeHost) {
 			writeESConfig(h, func(doc map[string]any) { doc["http"].(map[string]any)["idle_timeout_seconds"] = 5 })
 		}, "shape", "es.json: unknown (keys: unexpected ['http.idle_timeout_seconds'], missing [])"},
+		{"es.json has one of the three Nomad TLS keys", func(h *upgradeHost) {
+			writeESConfig(h, func(doc map[string]any) { doc["nomad"].(map[string]any)["server_name"] = "server.global.nomad" })
+		}, "shape", "es.json: unknown (keys: unexpected ['nomad.server_name'], missing [])"},
 		{"es.json reaches Nomad elsewhere", func(h *upgradeHost) {
 			writeESConfig(h, func(doc map[string]any) { doc["nomad"].(map[string]any)["base_url"] = "http://localhost:4646" })
 		}, "shape", "es.json: unknown (nomad.base_url 'http://localhost:4646')"},
@@ -1138,45 +1132,67 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		}, "shape", "Nomad's TLS directory: absent; es.json: https keys, but nomad.server_spki_sha256 is not the key of the server certificate on disk"},
 		// The box's es.json as ES PR #60's upgrade left it on 2026-11-25: the
 		// start keys and the four Nomad TLS keys, no workload grants. This
-		// upgrade does not move it (it starts from locked-http); the upgrade
-		// between https commits (ES PR #67) does, and writes the grants.
-		{"es.json as an upgrade before workload grants left the box", func(h *upgradeHost) {
-			writeESConfig(h, func(doc map[string]any) {
-				nomad := doc["nomad"].(map[string]any)
-				nomad["base_url"], nomad["server_name"] = "https://127.0.0.1:4646", "server.global.nomad"
-				nomad["root_ca_file"], nomad["server_spki_sha256"] = "/etc/nomad.d/tls/ca.pem", strings.Repeat("a", 64)
+		// upgrade does not move it (it starts from locked-http).
+		{"es.json still has all the retired settings", func(h *upgradeHost) {
+			writeHTTPSESConfig(h, func(doc map[string]any) {
 				if _, ok := doc["admission_policy"]; ok {
 					panic("the box's es.json has no admission_policy")
 				}
 			})
-		}, "shape", "es.json: https without workload grants (where an upgrade before workload grants left it; " +
-			"this upgrade starts from locked-http, and the upgrade between https commits moves it)"},
-		{"es.json still has the retired runtime profile and the workload identity settings", func(h *upgradeHost) {
-			writeESConfig(h, func(doc map[string]any) { upgradedWithGrants(t, doc, true) })
-		}, "shape", "es.json: https with the retired runtime profile control-plane-normal-shell/v1 and the workload identity settings, " +
-			"which current ES refuses (where an earlier upgrade left it; migrate-config takes that out)"},
+		}, "shape", retiredSettingsShape},
+		{"es.json still has the retired runtime profile and its grants", func(h *upgradeHost) {
+			writeHTTPSESConfig(h, func(doc map[string]any) {
+				profiles := doc["execution"].(map[string]any)["runtime_profiles"]
+				deleteSettingsCurrentESRefuses(doc)
+				doc["execution"].(map[string]any)["runtime_profiles"] = profiles
+				policy := boxAdmissionPolicy(t)
+				grants := policy["workload_grants"].(map[string]any)
+				for _, rule := range grants["rules"].([]any) {
+					grants["rules"] = append(grants["rules"].([]any), retiredProfileGrant(rule.(map[string]any)))
+				}
+				doc["admission_policy"] = policy
+			})
+		}, "shape", retiredSettingsShape},
+		{"es.json has a grant for the retired runtime profile alone", func(h *upgradeHost) {
+			writeHTTPSESConfig(h, func(doc map[string]any) {
+				policy := exampleWorkloadGrantsFor(t, "user/claude")
+				grants := policy["workload_grants"].(map[string]any)
+				grants["rules"] = []any{retiredProfileGrant(grants["rules"].([]any)[0].(map[string]any))}
+				doc["admission_policy"] = policy
+				deleteSettingsCurrentESRefuses(doc)
+			})
+		}, "shape", retiredSettingsShape},
 		{"es.json still has the workload identity settings", func(h *upgradeHost) {
-			writeESConfig(h, func(doc map[string]any) {
-				upgradedWithGrants(t, doc, false)
+			writeHTTPSESConfig(h, func(doc map[string]any) {
+				doc["admission_policy"] = boxAdmissionPolicy(t)
 				delete(doc["execution"].(map[string]any), "runtime_profiles")
 			})
-		}, "shape", "es.json: https with the workload identity settings, which current ES refuses " +
-			"(where an earlier upgrade left it; migrate-config takes that out)"},
+		}, "shape", retiredSettingsShape},
 		{"es.json still has one of the workload identity settings", func(h *upgradeHost) {
-			writeESConfig(h, func(doc map[string]any) {
-				upgradedWithGrants(t, doc, false)
+			writeHTTPSESConfig(h, func(doc map[string]any) {
+				doc["admission_policy"] = boxAdmissionPolicy(t)
 				vaultAuth := doc["workload_vault_auth"]
 				deleteSettingsCurrentESRefuses(doc)
 				doc["workload_vault_auth"] = vaultAuth
 			})
-		}, "shape", "es.json: unknown (keys: unexpected ["},
-		{"es.json still has the workload identity settings and an unknown key", func(h *upgradeHost) {
-			writeESConfig(h, func(doc map[string]any) {
-				upgradedWithGrants(t, doc, false)
-				delete(doc["execution"].(map[string]any), "runtime_profiles")
-				doc["extra"] = "x"
+		}, "shape", retiredSettingsShape},
+		// The box's own es.json once these are out: the message names what
+		// this upgrade was not written for, never a retired key as missing.
+		{"es.json has a user's CA binding", func(h *upgradeHost) {
+			writeHTTPSESConfig(h, func(doc map[string]any) {
+				deleteSettingsCurrentESRefuses(doc)
+				doc["security"].(map[string]any)["namespace_issuers"] = []any{map[string]any{"path_prefix": "user", "issuer_certificate_sha256": strings.Repeat("c", 64)}}
 			})
-		}, "shape", "es.json: unknown (keys: unexpected ["},
+		}, "shape", "es.json: unknown (keys: unexpected ['security.namespace_issuers[].issuer_certificate_sha256', 'security.namespace_issuers[].path_prefix'], missing [])"},
+		{"es.json has an empty admission policy", func(h *upgradeHost) {
+			writeHTTPSESConfig(h, func(doc map[string]any) {
+				deleteSettingsCurrentESRefuses(doc)
+				doc["admission_policy"] = map[string]any{}
+			})
+		}, "shape", "es.json: unknown (es.json already has an admission_policy other than the workload grants this upgrade writes; it was changed by something other than this upgrade)"},
+		{"es.json without the retired settings and without workload grants", func(h *upgradeHost) {
+			writeHTTPSESConfig(h, deleteSettingsCurrentESRefuses)
+		}, "shape", "es.json: https without workload grants (this upgrade starts from locked-http; the ES binary deployment moves ES from here)"},
 		{"es.json has workload grants this upgrade did not write", func(h *upgradeHost) {
 			writeESConfig(h, func(doc map[string]any) {
 				nomad := doc["nomad"].(map[string]any)
@@ -2573,6 +2589,9 @@ around("refuse_split_trust", "the guard's first read")
 around("restore_files", "the restore's first write", "the restore's last write")
 around("inspect_host", "apply's first read")
 around("write_summary", "apply's last write")
+if "drop-retired-settings" in sys.argv:
+    around("trust_view", "the profile's first read")
+    around("atomic_replace", "the profile's first write", "the profile's last write")
 code = up.main(sys.argv[4:])
 ask("the end of the run")
 with open(out, "w") as handle:
@@ -3277,7 +3296,7 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		// that takes this lock and the runbook's hand edit, and how to find
 		// the holder (re-check 18, O18-1; AR #29 audit, N29-1; re-check 20,
 		// N20-1).
-		const heldBy = "another apply, rollback or restore of this upgrade, a run of the user identity helper " +
+		const heldBy = "another apply, rollback, restore or drop-retired-settings of this upgrade, a run of the user identity helper " +
 			"(scripts/remote_alpha_user_identity.sh), of the signing key rotation " +
 			"(scripts/remote_alpha_rotate_signing_keys.sh), of the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh) " +
 			"or of the recovery reissue, or a shell opened at " +

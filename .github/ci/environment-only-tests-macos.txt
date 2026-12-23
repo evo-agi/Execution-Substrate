@@ -195,6 +195,12 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSl
 # it as root.
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
+# The test that the ES upgrade's drop-retired-settings keeps es.json's owner
+# and group gives the file to another account, which needs root. The macOS
+# runner runs the tests without root, so it skips itself. go.yml runs it as
+# root.
+skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESDropRetiredSettingsKeepsTheOwnerAsRoot
+
 # The test that the AGS upgrade runs the payload's agsconfigcheck as AGS's
 # account with no other groups starts a program as another account, which
 # needs root. The macOS runner runs the tests without root, so it skips

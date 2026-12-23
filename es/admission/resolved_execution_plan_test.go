@@ -951,14 +951,11 @@ func TestPayloadDigestIsAbsentFromEveryCurrentProfileProjection(t *testing.T) {
 		}
 		profile := resolvedRuntimeProfile{name: declaration.Name, image: "alpine:3.20"}
 		t.Run(profile.name, func(t *testing.T) {
-			authority := resolvedAuthorityPlan{
-				runtimeProfileName: profile.name,
-			}
 			plan := newResolvedExecutionPlan(resolvedPlanFacts{
 				payloadDigest:  payloadSentinel,
 				runtimeProfile: profile,
 				runtimeCommand: newResolvedRuntimeCommand(nil, 0),
-				authority:      authority,
+				authority:      resolvedAuthorityPlan{runtimeProfileName: profile.name},
 				jobEnvelope:    resolvedJobEnvelopeForProfile(selected),
 			})
 			host := newHostMaterializationContext("/stage", "/results", executionPlatformStateOwner{UID: 1, GID: 2}, "dc1")

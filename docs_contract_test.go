@@ -5805,7 +5805,7 @@ func TestProducerContractPrepareBoundaryTestsAreDocumented(t *testing.T) {
 
 	assertContainsAll(t, "prepare boundary contract", prepareSection,
 		"`POST /v1/executions:prepare` returns bounded preflight success for a requested artifact execution without creating execution state.",
-		"Unsupported or disabled profile selections fail during `:prepare` before any run ID exists.",
+		"Any other value, and `agent/v1` on any other host, fails during `:prepare` before any run ID exists.",
 		"Successful `:prepare` returns bounded preflight success only, not execution state.",
 		"No `run_id` is created.",
 		"No Nomad job or eval ID is returned.",
@@ -7443,7 +7443,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 
 	assertContainsAll(t, "configuration runtime-identity F0 alignment", configuration,
 		"The Workstream F F0 ownership decision is recorded in `.docs/system_overview/runtime_identity_handoff.md`.",
-		"No run has a workload identity, and no service has a setting for one. ES refuses an `es.json` that still has `runtime_config`, `workload_vault_auth`, `execution.spire_workload_api_socket_path` or `execution.runtime_identity_tmpfs_size`: the settings of the identity that all runs shared before. `scripts/internal/remote_alpha_upgrade_es.py migrate-config` takes them out. A host that runs ES needs neither SPIRE nor a workload-zone Vault.",
+		"No run has a workload identity, and no service has a setting for one. ES refuses an `es.json` that still has `runtime_config`, `workload_vault_auth`, `execution.spire_workload_api_socket_path` or `execution.runtime_identity_tmpfs_size`: the settings of the identity that all runs shared before. `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes them out of a Remote Alpha box's `es.json`. A host that runs ES needs neither SPIRE nor a workload-zone Vault.",
 	)
 
 	assertContainsAll(t, "admission model runtime-identity F0 alignment", admissionModel,
@@ -7692,7 +7692,7 @@ func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 		"`invocation.annotations[\"execution_substrate.runtime_profile\"]` selects the runtime profile; section 4B lists what ES accepts.",
 	)
 	assertContainsAll(t, "execution lifecycle runtime-profile failure boundary", lifecycleContractsRaw,
-		"Unsupported or disabled profile selections fail during `:prepare` before any run ID exists.",
+		"Any other value, and `agent/v1` on any other host, fails during `:prepare` before any run ID exists.",
 	)
 	assertContainsAll(t, "execution lifecycle bounded-slice runtime-profile boundary", boundedSliceRules,
 		"The `execution_substrate.runtime_profile` annotation remains preserved unless an explicit migration/versioning plan exists.",

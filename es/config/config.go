@@ -19,6 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"execution-substrate/es/internal/runlimit"
 	"execution-substrate/internal/callerallowlist"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/knownkeys"
@@ -209,7 +210,7 @@ const (
 	// seconds, its CPU in MHz or its memory in MiB, in a request on any
 	// runtime profile and as an owner's maximum. The private keyed submit
 	// path holds its requests to the same number.
-	MaximumRunLimit = 1<<31 - 1
+	MaximumRunLimit = runlimit.Maximum
 
 	// MinimumAgentCPU is the least CPU an agent run may have, in Nomad's
 	// MHz. Docker refuses a container whose hard CPU limit is less than 1
@@ -672,6 +673,9 @@ func (c ExecutionConfig) Validate(field string) error {
 	}
 	if !filepath.IsAbs(strings.TrimSpace(c.RuntimeSupportBinary)) {
 		return fmt.Errorf("%s.runtime_support_binary must be an absolute path", field)
+	}
+	if err := c.RuntimeProfiles.Validate(field + ".runtime_profiles"); err != nil {
+		return err
 	}
 	if err := c.RuntimeProfiles.Validate(field + ".runtime_profiles"); err != nil {
 		return err

@@ -337,6 +337,8 @@ The `outcome_evidence` declaration says that the current governed-execution prod
 - successful logs responses to preserve `text/plain; charset=utf-8` and expose outcome evidence through `Execution-Substrate-Outcome-*` headers
 - successful result responses to preserve `application/gzip` and expose outcome evidence through `Execution-Substrate-Outcome-*` headers
 
+Whether a log is complete is not part of this declaration; every successful logs response says it in the header `Execution-Substrate-Logs-Complete` (section 8).
+
 The declared evidence labels are the current bounded vocabulary:
 
 - status observations from Nomad: `nomad_job_projection`, `nomad_projected_allocation`, and `nomad_task_state_projection`
@@ -349,10 +351,12 @@ When ES submit configuration is absent, `governed_execution.enabled` is `false` 
 Runtime-profile entries are configuration-aware:
 
 - `static-script/default` is `enabled` only when submit is configured
+- `agent/v1` is `enabled` only when submit is configured and `execution.runtime_profiles.agent.enabled=true`
 
 Runtime-profile disabled reasons are part of the current declaration shape:
 
 - when submit configuration is absent, governed execution is disabled with `disabled_reason = "submit_not_configured"` and each declared runtime-profile entry is disabled for the same reason
+- when submit configuration is present but the agent profile is not enabled, its entry is disabled with `disabled_reason = "profile_not_enabled"`
 
 ### Current contract invariants
 
@@ -533,7 +537,7 @@ object or scheduler handoff.
 - A request that breaks a rule on environment keys or mount targets is refused with `400 invalid_request`, except overlapping mount targets, which keep `409 mount_conflict`. ES refuses it after it verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. ES checks environment keys in byte order of the key and reports the first that fails.
 - `invocation.argv` is not bounded by a declaration. The arguments go to the artifact's own entrypoint, and the artifact's code decides what they mean: an artifact that runs its arguments as a command lets every caller ES admits run that command with the artifact's network access.
 - Every `invocation.env` key and value and every `invocation.argv` element goes into the job that `:submit` registers with Nomad. Nomad keeps that job, and shows it to every Nomad token that may read ES's jobs, until it collects the job: in the supported Nomad configuration, at least 24 hours after the job ends (`job_gc_threshold`, [configuration](../system_overview/configuration.md#nomad-requirements)). Nomad's data directory on the host can keep them longer, in its Raft log and snapshots, which Nomad trims by count, not by age. So a secret never goes in `env` or `argv`. ES has no way to hand a run one today, because no run has a workload identity (section 14).
-- If `execution_substrate.runtime_profile` is present, it must name a runtime profile ES supports and has enabled in config. Unsupported or disabled profile selections fail during `:prepare` before any run ID exists.
+- A request leaves `execution_substrate.runtime_profile` out, or empty, to run on `static-script/default`, or names `agent/v1` on a host whose config enables it. Any other value, and `agent/v1` on any other host, fails during `:prepare` before any run ID exists.
 
 ### Response contract
 
@@ -1240,8 +1244,10 @@ Container. ES submits the run with:
   and `no-new-privileges`. The workload itself has no capability, as on every
   profile;
 - the hard CPU limit, the memory limit and the process limit;
-- Docker's own log at most 2 files of 2 MB, and Nomad's at most 10 files of
-  10 MB for each of stdout and stderr;
+- Docker's own log at most 2 files of 256 MiB, and Nomad's at most 10 files of
+  10 MB for each of stdout and stderr. Docker's are that large because Docker
+  drops its older file whether or not Nomad has copied it (section 8). They
+  can take 512 MiB of the host's disk until the container is removed;
 - a Nomad limit on the run's whole time of its `timeout_seconds` plus 600
   seconds, after which Nomad kills it without the supervisor's help. Nomad
   counts from the time it creates the allocation, so pulling the image and
@@ -1265,10 +1271,11 @@ and hold no credential.
 Home and temporary folders. `HOME` is `/execution/run/home` and `TMPDIR` is
 `/execution/run/tmp`. The supervisor creates both, empty, for `10000:10000`
 only. They are on the run's staging disk, so programs built there can be
-started. After the workload ends, the supervisor takes both folders back to
-the platform state owner, closed to everyone else; what is in them is neither
-read, normalized nor retained as a result, and stays in the staging tree like
-everything else there.
+started. After a workload that ends by itself, the supervisor takes both
+folders back to the platform state owner, closed to everyone else; after one
+that is stopped, at its time limit for example, they stay as the workload left
+them. What is in them is neither read, normalized nor retained as a result, and
+stays in the staging tree like everything else there.
 
 Not covered. The profile puts no limit on the disk the run's folders use, and
 a run that ends at its time limit keeps no result, as on every profile. The
@@ -1883,6 +1890,15 @@ job that holds any of these, because `none` would be false for that run.
   submitter check follow the same rules as `status`.
 - ES resolves logs through the currently projected allocation.
 
+### Request contract
+
+**Observed current contract**
+
+The query parameter `allow_incomplete=true` asks for what there is of a log
+that ES otherwise refuses as incomplete or too large. `true` is its only
+value: ES refuses any other, and the parameter given twice, with
+`400 invalid_request`.
+
 ### Response contract
 
 **Observed current contract**
@@ -1892,6 +1908,7 @@ Successful response is:
 - `200`
 - `Content-Type: text/plain; charset=utf-8`
 - stdout payload bytes only
+- `Execution-Substrate-Logs-Complete: true|false`
 - `Execution-Substrate-Outcome-Source: nomad`
 - `Execution-Substrate-Outcome-Observation: nomad_task_stdout`
 - `Execution-Substrate-Outcome-Access-Class: plaintext_stdout`
@@ -1914,15 +1931,74 @@ Successful response is:
 - Logs retrieval and its result-retention attempt never authorize staging
   deletion or any other staging mutation.
 - Successful Logs bytes are opaque authenticated workload output of at most
-  64 MiB (67,108,864 bytes), on every runtime profile. They are
-  byte-identical, including empty bodies. ES truncates and normalizes nothing
-  and knows no partial success: when Nomad holds more than 64 MiB of stdout,
-  ES stops reading and answers `409 logs_too_large`.
-- Nomad keeps at most 10 files of 10 MB of a run's stdout and drops the
-  oldest, so once it has dropped one it still holds at least 90 MB. That is
-  over the limit, so ES never returns a log whose start is missing as if it
-  were complete. “Bounded Nomad log path” above means both the slice-bounded
-  task/allocation selection and this limit.
+  64 MiB (67,108,864 bytes), on every runtime profile. They are the bytes
+  Nomad holds, including empty bodies: ES normalizes nothing, and cuts a log
+  at 64 MiB only for a request with `allow_incomplete=true`.
+- “Bounded Nomad log path” above means both the slice-bounded task/allocation
+  selection and this limit.
+
+### Complete and incomplete logs
+
+**Observed current contract**
+
+The output of a run reaches ES through Docker's log and Nomad's copy of it,
+and both can lose parts. Docker drops its older log file when the run prints
+faster than Nomad copies. Nomad stops copying within milliseconds of the
+container's end, and keeps at most 10 files of 10 MB of a run's stdout, of
+which it drops the oldest. ES therefore compares each log with what the run
+printed. These rules hold on every runtime profile:
+
+- `Execution-Substrate-Logs-Complete: true` says that the run has ended and
+  that nothing it printed is missing. `false` says that the run still goes on,
+  or that parts of its log are missing or may be.
+- While a run goes on, ES returns what there is of its log, with `false`, or
+  refuses it with `409 logs_too_large` once it is over 64 MiB.
+- Of a run that has ended, ES returns a complete log with `true`, and refuses
+  any other: with `409 logs_too_large` when the run printed more than 64 MiB,
+  and with `409 logs_incomplete` when parts are missing or ES cannot tell. A
+  caller that knows nothing of incomplete logs therefore never takes one for a
+  complete log.
+- With `allow_incomplete=true`, ES returns what there is instead of either
+  refusal, at most the first 64 MiB, with `false`. A complete log comes with
+  `true` as before.
+- ES asks Nomad once per request and does not repair a log. A part that is
+  missing stays missing, so asking again changes neither refusal.
+
+How ES knows what a run printed:
+
+- The supervisor passes the run's stdout on and counts it. When the workload
+  has ended, it writes the stdout record, `platform/stdout-record.json`, in the
+  run's staging folder. That folder and the file belong to the platform state
+  owner; the workload can write to neither.
+- The record is one JSON object of at most 4 KiB with exactly these fields:
+  `schema`, with `name` `execution-substrate.stdout-record` and `version`
+  `v1`; `run_id`; `allocation_id`, Nomad's ID of the start the record is
+  about; `bytes`, how many bytes the run printed; and `ascii_sha256`, the
+  SHA-256 in lowercase hex of the ASCII ones among them (`0x00` to `0x7f`).
+- A log is complete when it has at least `bytes` bytes and its ASCII bytes
+  have that SHA-256. Docker writes each byte that is not valid UTF-8 as
+  U+FFFD, which takes three bytes, so a complete log can be longer than what
+  the run printed, and only its ASCII bytes are sure to be the same.
+- One loss therefore goes unnoticed: that of a part without any ASCII byte,
+  so also without a space or a line break, when Docker made the rest of the log
+  longer by at least as much.
+- After it has written the record, the supervisor waits until Nomad's copy is
+  complete: at most 30 seconds, at most 5 seconds in which the copy does not
+  grow, and at most 2 seconds once Nomad has told it to stop. The run's status
+  is `running` until then. It does not wait for the copy of more than 64 MiB,
+  and a copy that stays incomplete does not change the run's exit code.
+- What a process that outlives the workload prints after the workload's end can
+  be left out. The record does not count it then.
+- A run has no record when its supervisor was killed before it could write one,
+  for example by Nomad's own time limit, or when an ES from before this rule
+  started it. ES then answers `409 logs_incomplete`. A record about another
+  start of the run, or one whose content is not exactly as above, counts as
+  none.
+- When ES cannot read the record, or its size, owner or mode is not as above,
+  ES tries again up to four times, because the host's mounts can change at that
+  moment. When that does not help, ES answers `409 logs_unavailable`.
+- The record is evidence about the log and nothing else: it holds none of the
+  output, and ES reads no lifecycle state from it.
 
 ### Error contract
 
@@ -1931,9 +2007,11 @@ Successful response is:
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
 | Invalid `run_id` | `400` | `invalid_run_id` |
+| `allow_incomplete` given twice, or with a value other than `true` | `400` | `invalid_request` |
 | Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |
-| Allocation or logs not ready | `409` | `logs_unavailable` |
-| Logs longer than 64 MiB | `409` | `logs_too_large` |
+| Allocation or logs not ready, or the stdout record not readable | `409` | `logs_unavailable` |
+| Logs longer than 64 MiB, without `allow_incomplete=true` | `409` | `logs_too_large` |
+| Logs of a run that has ended with parts missing, or that ES cannot tell to be complete, without `allow_incomplete=true` | `409` | `logs_incomplete` |
 | Nomad unavailable or unusable runtime response | `503` | `execution_runtime_unavailable` |
 
 ### Bounded slice notes
@@ -2355,7 +2433,7 @@ Successful response is `200` JSON with these fields:
 | Successful prepare | `:prepare` | `200` | JSON | `PrepareResult` |
 | Successful submit | `:submit` | `202` | JSON | `SubmitResult`, bounded receipt |
 | Successful status | `status` | `200` | JSON | `ExecutionStatusResult` |
-| Successful logs | `logs` | `200` | `text/plain` | stdout only |
+| Successful logs | `logs` | `200` | `text/plain` | stdout only; `Execution-Substrate-Logs-Complete` says whether it is complete |
 | Successful result | `result` | `200` | `application/gzip` | retained opaque tar.gz result bundle |
 | Successful cancel | `cancel` | `200` | JSON | `ExecutionCancelResult` |
 | Invalid request body, request validation failure, or request/fact mismatch | `:prepare`, `:submit` | `400` | JSON | `invalid_request` |
@@ -2369,8 +2447,10 @@ Successful response is `200` JSON with these fields:
 | Aggregate artifact evidence not registered for admission | `:prepare`, `:submit` | `404` | JSON | `artifact_evidence_not_found` |
 | Invalid `run_id` | `status`, `logs`, `result`, `cancel` | `400` | JSON | `invalid_run_id` |
 | Execution not found, or the caller is not the run's submitter | `status`, `logs`, `result`, `cancel` | `404` | JSON | `execution_not_found` |
+| `allow_incomplete` given twice, or with a value other than `true` | `logs` | `400` | JSON | `invalid_request` |
 | Logs not ready | `logs` | `409` | JSON | `logs_unavailable` |
 | Logs longer than 64 MiB | `logs` | `409` | JSON | `logs_too_large` |
+| Logs of a run that has ended not complete, or not known to be | `logs` | `409` | JSON | `logs_incomplete` |
 | Result not ready | `result` | `409` | JSON | `result_unavailable` |
 | Result over a result limit | `result` | `409` | JSON | `result_too_large` |
 | Terminal execution has no retained result bundle | `result` | `404` | JSON | `result_not_found` |
@@ -2455,7 +2535,7 @@ Successful response is `200` JSON with these fields:
 - Status is a minimal Nomad-backed projection.
 - Logs are a minimal latest-allocation stdout contract.
 - Result retrieval is a bounded retained opaque bundle contract for `/execution/run/result` in the current `static-script` slice.
-- `agent/v1` is a bounded runtime-profile slice rule layered on the same path and, until WI-4, without a network.
+- `agent/v1` is a bounded runtime-profile slice rule layered on the current `static-script` package/runtime path and, until WI-4, without a network.
 - The `execution_substrate.runtime_profile` annotation remains preserved
   unless an explicit migration/versioning plan exists.
 - No retry or reschedule policy is exposed.
