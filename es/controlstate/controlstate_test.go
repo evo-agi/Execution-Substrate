@@ -43,7 +43,7 @@ func initAt(t *testing.T, dir string, trustFloor int64) (Installation, Floor) {
 	return installation, floor
 }
 
-func openAt(t *testing.T, dir string) Store {
+func openAt(t *testing.T, dir string) Database {
 	t.Helper()
 	store, err := Open(context.Background(), dir)
 	if err != nil {
@@ -836,12 +836,14 @@ func TestOpenRefusesADatabaseOfAnotherKindFormatOrSchema(t *testing.T) {
 		statement string
 		want      error
 	}{
-		"another application ID": {`PRAGMA application_id = 1`, ErrUnsupported},
-		"a newer format":         {`PRAGMA user_version = 2`, ErrUnsupported},
-		"no format":              {`PRAGMA user_version = 0`, ErrUnsupported},
-		"a dropped trigger":      {`DROP TRIGGER es_floor_forward`, ErrCorrupt},
-		"an added table":         {`CREATE TABLE extra (x INTEGER)`, ErrCorrupt},
-		"an added trigger":       {`CREATE TRIGGER extra AFTER UPDATE ON es_floor BEGIN SELECT 1; END`, ErrCorrupt},
+		"another application ID":          {`PRAGMA application_id = 1`, ErrUnsupported},
+		"a newer format":                  {`PRAGMA user_version = 3`, ErrUnsupported},
+		"an older format than its schema": {`PRAGMA user_version = 1`, ErrCorrupt},
+		"a dropped trigger of the record": {`DROP TRIGGER es_decision_kept`, ErrCorrupt},
+		"no format":                       {`PRAGMA user_version = 0`, ErrUnsupported},
+		"a dropped trigger":               {`DROP TRIGGER es_floor_forward`, ErrCorrupt},
+		"an added table":                  {`CREATE TABLE extra (x INTEGER)`, ErrCorrupt},
+		"an added trigger":                {`CREATE TRIGGER extra AFTER UPDATE ON es_floor BEGIN SELECT 1; END`, ErrCorrupt},
 		"a trigger with another rule under its name": {`DROP TRIGGER es_floor_forward; ` +
 			`CREATE TRIGGER es_floor_forward BEFORE UPDATE ON es_floor WHEN 0 BEGIN SELECT RAISE(ABORT, 'never'); END`, ErrCorrupt},
 	} {
@@ -1075,7 +1077,9 @@ func TestControlStateChildProcess(t *testing.T) {
 // opens dir, writes "start", and raises the trust floor by one again and
 // again, writing "ok <value>" after each raise that RaiseFloor reported
 // stored. "confirm" does the same with ConfirmFloor, writing "ok
-// <revision>". "init" writes "start" and makes the installation database in dir
+// <revision>", and "append" with AppendDecision, writing "ok <sequence>".
+// "upgrade" writes "start" and opens dir, which brings a database of format 1
+// to the current format. "init" writes "start" and makes the installation database in dir
 // with the trust floor at 7. "read" opens the database file with SQLite
 // itself, as another program would, reads the floor in a transaction it
 // keeps open, writes "start", and holds that read until it is killed.
@@ -1142,6 +1146,31 @@ func runChild(mode, dir string) int {
 			}
 			fmt.Printf("ok %d\n", floor.Revision)
 		}
+	case "append":
+		store, err := Open(ctx, dir)
+		if err != nil {
+			fmt.Printf("open: %v\n", err)
+			return 3
+		}
+		fmt.Println("start")
+		for {
+			stored, _, err := store.AppendDecision(ctx, admitted("run-0123456789abcdef"))
+			if err != nil {
+				fmt.Printf("append: %v\n", err)
+				return 4
+			}
+			fmt.Printf("ok %d\n", stored.Sequence)
+		}
+	case "upgrade":
+		fmt.Println("start")
+		store, err := Open(ctx, dir)
+		if err != nil {
+			fmt.Printf("open: %v\n", err)
+			return 3
+		}
+		_ = store.Close()
+		fmt.Println("ok 2")
+		return 0
 	case "init":
 		fmt.Println("start")
 		if _, _, err := Init(ctx, dir, 7); err != nil {
@@ -1204,7 +1233,6 @@ func startChild(t *testing.T, mode, dir string) *child {
 func (c *child) kill(t *testing.T) (last int64, lines []string) {
 	t.Helper()
 	_ = c.cmd.Process.Signal(syscall.SIGKILL)
-	_ = c.cmd.Wait()
 	last = -1
 	for line := range c.lines {
 		lines = append(lines, line)
@@ -1216,6 +1244,8 @@ func (c *child) kill(t *testing.T) (last int64, lines []string) {
 			last = parsed
 		}
 	}
+	// Wait closes the pipe, and before the last line is read that loses lines.
+	_ = c.cmd.Wait()
 	return last, lines
 }
 

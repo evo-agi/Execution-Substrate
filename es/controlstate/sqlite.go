@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -22,18 +23,26 @@ import (
 const (
 	// applicationID marks an installation database ("ESST").
 	applicationID = 0x45535354
-	// schemaVersion is the one format this ES reads and writes.
-	schemaVersion = 1
+	// schemaVersion is the one format this ES reads and writes. Open brings a
+	// database of format 1, which has the floors only, to it.
+	schemaVersion = 2
 	// maxTrustFloor is the highest trust sequence floor Init and Restore
 	// set: one below the highest sequence EGS can sign, so that EGS can
 	// still publish above it. A floor is never lowered.
 	maxTrustFloor = egscontract.MaxTrustModelSequence - 1
+	// sqliteFull and sqliteWriteFailed are the result codes SQLITE_FULL and
+	// SQLITE_IOERR_WRITE of SQLite.
+	sqliteFull        = 13
+	sqliteWriteFailed = 778
 )
 
-// schema is the whole schema of format 1, statement by statement. Open
-// compares the stored schema with it, so a database whose rules were
+// schema is the whole schema of the current format, statement by statement.
+// Open compares the stored schema with it, so a database whose rules were
 // changed, a dropped trigger among them, is refused.
-var schema = []schemaObject{
+var schema = append(append([]schemaObject(nil), floorSchema...), decisionSchema...)
+
+// floorSchema is the installation and the floors: the whole of format 1.
+var floorSchema = []schemaObject{
 	{"table", "es_installation", `CREATE TABLE es_installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     installation_id BLOB NOT NULL CHECK (length(installation_id) = 32 AND installation_id <> zeroblob(32)),
@@ -69,6 +78,23 @@ WHEN NEW.name IS NOT OLD.name OR NEW.value < OLD.value OR NEW.revision IS NOT OL
 BEGIN SELECT RAISE(ABORT, 'a floor only rises; at the same value it keeps its digest or loses it'); END`},
 }
 
+// decisionSchema is the record of admission decisions, which format 2 adds.
+// An INSERT OR REPLACE of a stored entry is refused as an entry out of place.
+var decisionSchema = []schemaObject{
+	{"table", "es_decision", `CREATE TABLE es_decision (
+    sequence INTEGER PRIMARY KEY CHECK (sequence >= 1),
+    entry BLOB NOT NULL CHECK (length(entry) BETWEEN 1 AND 32768)
+) STRICT`},
+	{"trigger", "es_decision_kept", `CREATE TRIGGER es_decision_kept BEFORE UPDATE ON es_decision
+BEGIN SELECT RAISE(ABORT, 'an entry never changes'); END`},
+	{"trigger", "es_decision_next", `CREATE TRIGGER es_decision_next BEFORE INSERT ON es_decision
+WHEN NEW.sequence IS NOT (SELECT coalesce(max(sequence), 0) + 1 FROM es_decision)
+BEGIN SELECT RAISE(ABORT, 'an entry is only added after the newest one'); END`},
+	{"trigger", "es_decision_oldest", `CREATE TRIGGER es_decision_oldest BEFORE DELETE ON es_decision
+WHEN OLD.sequence IS NOT (SELECT min(sequence) FROM es_decision) OR OLD.sequence IS (SELECT max(sequence) FROM es_decision)
+BEGIN SELECT RAISE(ABORT, 'only the oldest entry is removed, and never the newest'); END`},
+}
+
 type schemaObject struct {
 	kind, name, sql string
 }
@@ -85,22 +111,38 @@ const (
     epoch = (SELECT epoch FROM es_installation) WHERE name = ?`
 )
 
-// sqliteStore is the SQLite backend of Store. It keeps one connection,
+// sqliteStore is the SQLite backend of Database. It keeps one connection,
 // which holds the database's lock in SQLite's exclusive locking mode from
 // Open to Close, so no other process can read or write the database
 // meanwhile. mu orders the calls on that connection.
 type sqliteStore struct {
 	mu     sync.Mutex
+	dir    string
 	db     *sql.DB
 	conn   *sql.Conn
 	closed bool
+	// decisionFailure is why the record did not take an entry, for a reason that
+	// also stops the next one: nil once it takes one, or once CheckDecisionRecord
+	// sees that a disk which refused a write takes one again. After
+	// ErrCommitUnknown it takes none (AppendDecision).
+	decisionFailure error
+	// entriesOf says how many entries of the record each caller has. The table
+	// is what counts: Open reads it, and each stored entry and trim follows.
+	entriesOf map[string]int64
+	// maxDecisions, maxDecisionsPerCaller and now are MaxDecisions,
+	// MaxDecisionsPerCaller and the clock; tests set others.
+	maxDecisions          int64
+	maxDecisionsPerCaller int64
+	now                   func() time.Time
 }
 
 // Open opens the installation database in dir, which must exist. It refuses
 // a folder or file that is not safe (checkFolder, checkFile), a database of
 // another kind or format, one that fails SQLite's quick check or this
-// package's rules, and one that another process holds.
-func Open(ctx context.Context, dir string) (Store, error) {
+// package's rules, and one that another process holds. It brings a database
+// of format 1 to the current format, in one transaction; an ES that reads
+// format 1 only refuses it from then on.
+func Open(ctx context.Context, dir string) (Database, error) {
 	path, err := databasePath(dir)
 	if err != nil {
 		return nil, err
@@ -112,11 +154,46 @@ func Open(ctx context.Context, dir string) (Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := store.verify(ctx); err != nil {
+	if err := store.upgrade(ctx); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	if err := store.verify(ctx, schemaVersion, schema); err != nil {
 		_ = store.Close()
 		return nil, err
 	}
 	return store, nil
+}
+
+// upgrade brings a database of format 1 to the current format: it checks the
+// whole database as format 1 and adds the empty record of admission decisions
+// and the new format number in one transaction. It leaves any other database
+// as it is, for verify to judge.
+func (s *sqliteStore) upgrade(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var id, version int64
+	if err := s.conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&id); err != nil {
+		return mapError(err)
+	}
+	if err := s.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return mapError(err)
+	}
+	if id != applicationID || version != 1 {
+		return nil
+	}
+	if err := s.verifyLocked(ctx, 1, floorSchema); err != nil {
+		return err
+	}
+	return s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		for _, object := range decisionSchema {
+			if _, err := tx.ExecContext(ctx, object.sql); err != nil {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion))
+		return err
+	})
 }
 
 // Init makes a new installation database in dir: a new installation ID
@@ -192,7 +269,7 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 	if err != nil {
 		return Installation{}, Floor{}, err
 	}
-	if err := store.verify(ctx); err != nil {
+	if err := store.verify(ctx, schemaVersion, schema); err != nil {
 		return Installation{}, Floor{}, err
 	}
 	installation, err := store.Installation(ctx)
@@ -237,7 +314,7 @@ func Restore(ctx context.Context, dir string, trustFloor int64) (before, after F
 	if err != nil {
 		return Floor{}, Floor{}, Installation{}, err
 	}
-	if err := store.verify(ctx); err != nil {
+	if err := store.verify(ctx, schemaVersion, schema); err != nil {
 		return Floor{}, Floor{}, Installation{}, err
 	}
 	if installation, err = store.Installation(ctx); err != nil {
@@ -405,7 +482,7 @@ func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
 		_ = db.Close()
 		return nil, mapError(err)
 	}
-	store := &sqliteStore{db: db, conn: conn}
+	store := &sqliteStore{dir: filepath.Dir(path), db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
 	if err := store.settle(ctx); err != nil {
 		_ = store.Close()
 		return nil, err
@@ -485,12 +562,16 @@ func (s *sqliteStore) settle(ctx context.Context) error {
 	return nil
 }
 
-// verify checks a whole database: its kind and format, SQLite's quick
-// check, the schema object by object, and the stored rows against this
-// package's rules.
-func (s *sqliteStore) verify(ctx context.Context) error {
+// verify checks a whole database against a format and its schema: its kind
+// and format, SQLite's quick check, the schema object by object, and the
+// stored rows against this package's rules.
+func (s *sqliteStore) verify(ctx context.Context, format int64, objects []schemaObject) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.verifyLocked(ctx, format, objects)
+}
+
+func (s *sqliteStore) verifyLocked(ctx context.Context, format int64, objects []schemaObject) error {
 	var id, version int64
 	if err := s.conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&id); err != nil {
 		return mapError(err)
@@ -505,7 +586,7 @@ func (s *sqliteStore) verify(ctx context.Context) error {
 	if err := s.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return mapError(err)
 	}
-	if version != schemaVersion {
+	if version != format {
 		return fmt.Errorf("%w: format %d, and this ES reads format %d only", ErrUnsupported, version, schemaVersion)
 	}
 	var check string
@@ -538,7 +619,7 @@ func (s *sqliteStore) verify(ctx context.Context) error {
 	}
 	// SQLite adds an automatic index for each TEXT primary key.
 	expected := map[string]schemaObject{"sqlite_autoindex_es_floor_1": {kind: "index", name: "sqlite_autoindex_es_floor_1"}}
-	for _, object := range schema {
+	for _, object := range objects {
 		expected[object.name] = object
 	}
 	if len(stored) != len(expected) {
@@ -560,6 +641,17 @@ func (s *sqliteStore) verify(ctx context.Context) error {
 	if floor.Epoch > installation.Epoch {
 		return fmt.Errorf("%w: the trust floor names epoch %d, after the installation's %d", ErrCorrupt, floor.Epoch, installation.Epoch)
 	}
+	if format == 1 {
+		return nil
+	}
+	entriesOf := map[string]int64{}
+	if err := s.readDecisions(ctx, 0, func(stored StoredDecision) error {
+		entriesOf[decisionCaller(stored.Entry)]++
+		return nil
+	}); err != nil {
+		return err
+	}
+	s.entriesOf = entriesOf
 	return nil
 }
 
@@ -580,7 +672,53 @@ func (s *sqliteStore) transaction(ctx context.Context, body func(context.Context
 		return mapError(err)
 	}
 	if err := tx.Commit(); err != nil {
+		if writeRefused(err) {
+			return mapError(err)
+		}
 		return fmt.Errorf("%w: %v", ErrCommitUnknown, err)
+	}
+	return nil
+}
+
+// errWriteRefused marks an error of a transaction that failed because the disk
+// refused a write.
+var errWriteRefused = errors.New("the disk refused a write, so nothing was stored")
+
+// writeRefused says that SQLite failed because the disk refused a write, as a
+// full disk (SQLITE_FULL) and a used-up quota (SQLITE_IOERR_WRITE) do. At a
+// commit too, the outcome is then known: nothing was stored. The last write of
+// a commit clears the header of the journal, and as long as that has not
+// happened SQLite undoes the transaction from the journal before it reads
+// anything again. A sync that fails is no such case: every write was taken, and
+// nobody knows which of them the disk holds.
+func writeRefused(err error) bool {
+	var failed interface{ Code() int }
+	return errors.As(err, &failed) && (failed.Code() == sqliteFull || failed.Code() == sqliteWriteFailed)
+}
+
+// tryWrite says whether the disk that holds dir takes size bytes now: it
+// writes and syncs them to a file that has no name in dir any more, so that
+// nothing stays behind. The bytes are random because a file system that
+// compresses stores others in less room.
+func tryWrite(dir string, size int) error {
+	file, err := os.CreateTemp(dir, FileName+"-room-*")
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	content := make([]byte, size)
+	rand.Read(content) // never fails: Go ends the program instead
+	err = os.Remove(file.Name())
+	if err == nil {
+		_, err = file.Write(content)
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	return nil
 }
@@ -790,7 +928,7 @@ func syncFolder(dir string) error {
 }
 
 func isOwnError(err error) bool {
-	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown, ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed} {
+	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown, ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed, ErrRecordFull, ErrCallerRoomUsed, ErrDecisionTooLong, ErrNotInRecord} {
 		if errors.Is(err, own) {
 			return true
 		}
@@ -806,6 +944,9 @@ func mapError(err error) error {
 	}
 	if isOwnError(err) {
 		return err
+	}
+	if writeRefused(err) {
+		return fmt.Errorf("%w: %w: %v", ErrUnavailable, errWriteRefused, err)
 	}
 	lower := strings.ToLower(err.Error())
 	switch {

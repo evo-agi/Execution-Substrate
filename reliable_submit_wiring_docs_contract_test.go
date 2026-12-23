@@ -169,6 +169,7 @@ var reliableSubmitWiringHandoffRequired = []string{
 	"The observation template is captured from the qualified Nomad version's own read-back and changes only with it",
 	"`NomadTokenID` is compared with ES's own token accessors instead of being fixed in the template",
 	"`CP-PUBLIC-MAPPING`: section 18 there.",
+	"`CP-DECISION-RECORD`: the commissioning change stores these entries under contracts.md section 5C, and lists there the stages this path adds.",
 }
 
 // reliableSubmitWiringHandoffForbidden lists wordings that would make the

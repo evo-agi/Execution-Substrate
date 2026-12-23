@@ -1,13 +1,13 @@
 package app
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"strconv"
-	"time"
 
 	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/config"
@@ -62,30 +62,220 @@ func RestoreState(ctx context.Context, cfg config.Config, trustFloor int64) (str
 		installation.ID[:8], before.Epoch, installation.Epoch, after.Value, before.Value, trustFloor, after.Value), nil
 }
 
-// RunState runs `es state init` or `es state restore` with the arguments
-// after `es state`, and returns the process's exit code: 0 done, 1 refused,
-// 2 a usage error (.docs/system_overview/configuration.md, "state"). ES
-// must not be running: the installation database is open to one process at
-// a time.
+// openState opens the installation database in cfg's state.dir for a command
+// that reads or trims the record of admission decisions.
+func openState(ctx context.Context, cfg config.Config) (controlstate.Database, error) {
+	if cfg.State.Dir == "" {
+		return nil, errors.New("state.dir is not set in the config: set it to the folder of ES's installation database")
+	}
+	database, err := controlstate.Open(ctx, cfg.State.Dir)
+	if errors.Is(err, controlstate.ErrHeld) {
+		return nil, fmt.Errorf("open the installation database in %s: %w: stop ES first", cfg.State.Dir, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open the installation database in %s: %w", cfg.State.Dir, err)
+	}
+	return database, nil
+}
+
+// PrintDecisions writes each entry of the record of admission decisions with
+// a sequence above after to w, as stored, one on each line, and returns the
+// line `es state decisions` ends with. A record that ends before after is an
+// error: an entry that was read once is gone.
+func PrintDecisions(ctx context.Context, cfg config.Config, after int64, w io.Writer) (string, error) {
+	database, err := openState(ctx, cfg)
+	if err != nil {
+		return "", err
+	}
+	defer database.Close()
+	installation, err := database.Installation(ctx)
+	if err != nil {
+		return "", err
+	}
+	held, err := database.DecisionRange(ctx)
+	if err != nil {
+		return "", err
+	}
+	if after > held.Last {
+		return "", fmt.Errorf("the record ends at entry %d, before entry %d: if you have read entry %d of installation %x, entries were taken away since", held.Last, after, after, installation.ID[:8])
+	}
+	if held.Count() == 0 {
+		return fmt.Sprintf("es state decisions: installation %x, epoch %d: the record has no entry", installation.ID[:8], installation.Epoch), nil
+	}
+	lines := bufio.NewWriter(w)
+	printed := 0
+	var newest controlstate.StoredDecision
+	if err := database.Decisions(ctx, 0, func(entry controlstate.StoredDecision) error {
+		newest = entry
+		if entry.Sequence <= after {
+			return nil
+		}
+		printed++
+		if _, err := lines.Write(entry.Entry); err != nil {
+			return err
+		}
+		return lines.WriteByte('\n')
+	}); err != nil {
+		return "", err
+	}
+	if err := lines.Flush(); err != nil {
+		return "", fmt.Errorf("write the entries: %w", err)
+	}
+	return fmt.Sprintf("es state decisions: installation %x, epoch %d: the record has entries %d to %d and each names the one before it; printed %d; entry %d has the hash %s",
+		installation.ID[:8], installation.Epoch, held.First, held.Last, printed, newest.Sequence, controlstate.DigestText(newest.Hash)), nil
+}
+
+// TrimDecisions removes the entries up to and including through from the
+// record of admission decisions, if entry through has that hash, and returns
+// the line `es state trim-decisions` prints.
+func TrimDecisions(ctx context.Context, cfg config.Config, through int64, hash [32]byte) (string, error) {
+	database, err := openState(ctx, cfg)
+	if err != nil {
+		return "", err
+	}
+	defer database.Close()
+	before, err := database.DecisionRange(ctx)
+	if err != nil {
+		return "", err
+	}
+	after, err := database.TrimDecisions(ctx, through, hash)
+	if errors.Is(err, controlstate.ErrCommitUnknown) {
+		return "", fmt.Errorf("trim the record: %w: run es state decisions to see which entries it has", err)
+	}
+	if err != nil {
+		return "", fmt.Errorf("trim the record: %w; nothing was removed", err)
+	}
+	return fmt.Sprintf("es state trim-decisions: removed entries %d to %d; the record has entries %d to %d and room for %d more",
+		before.First, through, after.First, after.Last, controlstate.MaxDecisions-after.Count()), nil
+}
+
+// stateUsage is how `es state` is called.
+const stateUsage = `usage: es state init|restore -config <es.json> -trust-floor <n>
+       es state decisions -config <es.json> [-after <n>]
+       es state trim-decisions -config <es.json> -through <n> -hash <sha256:...>`
+
+// stateWork is what a command of `es state` does once its arguments and its
+// configuration are read.
+type stateWork func(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) error
+
+// stateCommand returns a command of `es state` by its name, or nil. The
+// command adds its own flags and returns the function that reads them after
+// they are parsed.
+func stateCommand(name string) func(*flag.FlagSet) func() (stateWork, error) {
+	switch name {
+	case "init":
+		return trustFloorCommand(InitState)
+	case "restore":
+		return trustFloorCommand(RestoreState)
+	case "decisions":
+		return decisionsCommand
+	case "trim-decisions":
+		return trimDecisionsCommand
+	}
+	return nil
+}
+
+func trustFloorCommand(run func(context.Context, config.Config, int64) (string, error)) func(*flag.FlagSet) func() (stateWork, error) {
+	return func(flags *flag.FlagSet) func() (stateWork, error) {
+		text := flags.String("trust-floor", "", "the highest EGS update_revision ever published for this host, from a record kept off it; 0 on a new host")
+		return func() (stateWork, error) {
+			trustFloor, err := ParseTrustFloor(*text)
+			if err != nil {
+				return nil, err
+			}
+			return func(ctx context.Context, cfg config.Config, stdout, _ io.Writer) error {
+				line, err := run(ctx, cfg, trustFloor)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintln(stdout, line)
+				return nil
+			}, nil
+		}
+	}
+}
+
+// decisionsCommand prints the entries on stdout and what it says about them on
+// stderr, so that the output is the entries alone.
+func decisionsCommand(flags *flag.FlagSet) func() (stateWork, error) {
+	text := flags.String("after", "0", "print only the entries after this one")
+	return func() (stateWork, error) {
+		after, err := parseSequence("-after", *text, 0)
+		if err != nil {
+			return nil, err
+		}
+		return func(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) error {
+			line, err := PrintDecisions(ctx, cfg, after, stdout)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(stderr, line)
+			return nil
+		}, nil
+	}
+}
+
+func trimDecisionsCommand(flags *flag.FlagSet) func() (stateWork, error) {
+	throughText := flags.String("through", "", "remove every entry up to and including this one")
+	hashText := flags.String("hash", "", "the SHA-256 of that entry, sha256: and 64 hexadecimal digits")
+	return func() (stateWork, error) {
+		through, err := parseSequence("-through", *throughText, 1)
+		if err != nil {
+			return nil, err
+		}
+		hash, err := controlstate.ParseDigest(*hashText)
+		if err != nil {
+			return nil, fmt.Errorf("-hash: %v", err)
+		}
+		return func(ctx context.Context, cfg config.Config, stdout, _ io.Writer) error {
+			line, err := TrimDecisions(ctx, cfg, through, hash)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(stdout, line)
+			return nil
+		}, nil
+	}
+}
+
+// parseSequence reads the number of an entry given to flag name.
+func parseSequence(name, text string, least int64) (int64, error) {
+	value, err := strconv.ParseInt(text, 10, 64)
+	if err != nil || value < least || strconv.FormatInt(value, 10) != text {
+		return 0, fmt.Errorf("%s %q is not the number of an entry: give a whole number from %d", name, text, least)
+	}
+	return value, nil
+}
+
+// RunState runs a command of `es state` with the arguments after `es state`,
+// and returns the process's exit code: 0 done, 1 refused, 2 a usage error
+// (.docs/system_overview/configuration.md, "state"). ES must not be running:
+// the installation database is open to one process at a time. No command has a
+// time limit: each but init reads the whole record of admission decisions, which
+// takes minutes for a large one on a slow disk, and a restore cut short would
+// have to begin again.
 func RunState(args []string, stdout, stderr io.Writer) int {
-	usage := "usage: es state init|restore -config <es.json> -trust-floor <n>"
-	if len(args) == 0 || (args[0] != "init" && args[0] != "restore") {
-		fmt.Fprintln(stderr, usage)
+	command := ""
+	if len(args) > 0 {
+		command = args[0]
+	}
+	addFlags := stateCommand(command)
+	if addFlags == nil {
+		fmt.Fprintln(stderr, stateUsage)
 		return 2
 	}
-	command := args[0]
 	flags := flag.NewFlagSet("es state "+command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	configPath := flags.String("config", "", "absolute path to ES config JSON")
-	trustFloorText := flags.String("trust-floor", "", "the highest EGS update_revision ever published for this host, from a record kept off it; 0 on a new host")
+	read := addFlags(flags)
 	if err := flags.Parse(args[1:]); err != nil {
 		return 2
 	}
 	if flags.NArg() != 0 {
-		fmt.Fprintln(stderr, usage)
+		fmt.Fprintln(stderr, stateUsage)
 		return 2
 	}
-	trustFloor, err := ParseTrustFloor(*trustFloorText)
+	work, err := read()
 	if err != nil {
 		fmt.Fprintf(stderr, "es state %s: %v\n", command, err)
 		return 2
@@ -95,17 +285,9 @@ func RunState(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "es state %s: load config: %v\n", command, err)
 		return 1
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	run := InitState
-	if command == "restore" {
-		run = RestoreState
-	}
-	line, err := run(ctx, cfg, trustFloor)
-	if err != nil {
+	if err := work(context.Background(), cfg, stdout, stderr); err != nil {
 		fmt.Fprintf(stderr, "es state %s: %v\n", command, err)
 		return 1
 	}
-	fmt.Fprintln(stdout, line)
 	return 0
 }

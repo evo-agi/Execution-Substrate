@@ -120,7 +120,7 @@ func TestPrepareArtifactFromDiscoveryValidatesRequestBindingAndReturnsPreparedAr
 	service := fixture.service()
 	req := fixture.prepareRequest()
 
-	artifact, err := service.prepareArtifactFromDiscovery(req, fixture.trustModel, discoveredArtifact{
+	artifact, err := service.prepareArtifactFromDiscovery(t.Context(), req, fixture.trustModel, discoveredArtifact{
 		discovery: fixture.discovery,
 		evidence:  fixture.evidence,
 	})
@@ -139,7 +139,7 @@ func TestPrepareArtifactFromDiscoveryValidatesRequestBindingAndReturnsPreparedAr
 
 	mismatchReq := fixture.prepareRequest()
 	mismatchReq.Invocation.DerivationSpecDigest = labeledDigest("ff")
-	_, err = service.prepareArtifactFromDiscovery(mismatchReq, fixture.trustModel, discoveredArtifact{
+	_, err = service.prepareArtifactFromDiscovery(t.Context(), mismatchReq, fixture.trustModel, discoveredArtifact{
 		discovery: fixture.discovery,
 		evidence:  fixture.evidence,
 	})
@@ -152,7 +152,7 @@ func TestPrepareArtifactFromEvidenceRecordValidatesConsistencySignatureAndTrust(
 	fixture := newPreparedArtifactFixture(t)
 	service := fixture.service()
 
-	artifact, err := service.prepareArtifactFromEvidenceRecord(fixture.trustModel, fixture.discovery, fixture.evidence)
+	artifact, err := service.prepareArtifactFromEvidenceRecord(t.Context(), fixture.trustModel, fixture.discovery, fixture.evidence)
 	if err != nil {
 		t.Fatalf("prepare artifact from evidence record: %+v", err)
 	}
@@ -162,21 +162,21 @@ func TestPrepareArtifactFromEvidenceRecordValidatesConsistencySignatureAndTrust(
 
 	mismatchedDiscovery := fixture.discovery
 	mismatchedDiscovery.Payload.Digest = labeledDigest("99")
-	_, err = service.prepareArtifactFromEvidenceRecord(fixture.trustModel, mismatchedDiscovery, fixture.evidence)
+	_, err = service.prepareArtifactFromEvidenceRecord(t.Context(), fixture.trustModel, mismatchedDiscovery, fixture.evidence)
 	if err == nil || err.Code != codeArtifactEvidenceInvalid || !strings.Contains(err.Message, "payload reference does not match artifact evidence") {
 		t.Fatalf("expected payload mismatch error, got %+v", err)
 	}
 
 	tamperedEvidence := fixture.evidence
 	tamperedEvidence.Seal.Signature = base64.StdEncoding.EncodeToString([]byte("not-a-valid-signature"))
-	_, err = service.prepareArtifactFromEvidenceRecord(fixture.trustModel, fixture.discovery, tamperedEvidence)
+	_, err = service.prepareArtifactFromEvidenceRecord(t.Context(), fixture.trustModel, fixture.discovery, tamperedEvidence)
 	if err == nil || err.Code != codeArtifactEvidenceInvalid || !strings.Contains(err.Message, "signature verification failed") {
 		t.Fatalf("expected signature verification failure, got %+v", err)
 	}
 
 	disallowedTrust := fixture.trustModel
 	disallowedTrust.SignerPolicy.AllowedSigners = []string{"other-signer"}
-	_, err = service.prepareArtifactFromEvidenceRecord(disallowedTrust, fixture.discovery, fixture.evidence)
+	_, err = service.prepareArtifactFromEvidenceRecord(t.Context(), disallowedTrust, fixture.discovery, fixture.evidence)
 	if err == nil || err.Code != codeSignerNotAllowed {
 		t.Fatalf("expected signer-not-allowed error, got %+v", err)
 	}

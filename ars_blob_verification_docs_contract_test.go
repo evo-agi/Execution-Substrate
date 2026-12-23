@@ -13,7 +13,8 @@ const arsBlobVerificationContractHeading = "## 5A. ARS blob byte verification co
 
 // arsBlobVerificationContractSection returns contracts.md section 5A, which
 // must sit directly before the workload grants contract (section 5B), which
-// in turn sits directly before the Submit contract.
+// in turn sits directly before the admission decision record contract (section
+// 5C) and that one before the Submit contract.
 func arsBlobVerificationContractSection(t *testing.T) string {
 	t.Helper()
 	contracts := mustRead(t, ".docs/execution_lifecycle/contracts.md")
@@ -31,8 +32,13 @@ func arsBlobVerificationContractSection(t *testing.T) string {
 	}
 	after := rest[end+1+len("## 5B. Workload grants contract\n"):]
 	next := strings.Index(after, "\n## ")
+	if next < 0 || !strings.HasPrefix(after[next+1:], "## 5C. Admission decision record contract\n") {
+		t.Fatal("contracts.md section 5B must come directly before section 5C, the admission decision record contract")
+	}
+	after = after[next+1+len("## 5C. Admission decision record contract\n"):]
+	next = strings.Index(after, "\n## ")
 	if next < 0 || !strings.HasPrefix(after[next+1:], "## 6. Submit contract\n") {
-		t.Fatal("contracts.md section 5B must come directly before the Submit contract")
+		t.Fatal("contracts.md section 5C must come directly before the Submit contract")
 	}
 	return rest[:end]
 }

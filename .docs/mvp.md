@@ -110,10 +110,12 @@ The current MVP does not claim:
 - either content policy of ES Admission Policy Layer v0 as protection: each
   compares text in one file, and a script that does the same with other text
   passes
-- Cedar rules, rules that the owner signs, or a stored record of ES's admission
-  decisions: the
+- Cedar rules, or rules that the owner signs: the
   [Workstream D decision record](standing_rules/workstream_decisions.md#workstream-d-decision-record)
-  accepts them, each in its own change, and none of them is implemented
+  accepts them, each in its own change, and neither is implemented
+- the record of ES's admission decisions as proof to anyone but the owner: the
+  user ES runs as, and root, can write a new one, which only a hash kept
+  elsewhere shows ([contracts](execution_lifecycle/contracts.md), section 5C)
 - configurable inputs for built-in ES admission policies as a broad policy
   engine, evaluator injection hook, OPA/Rego, DSL, regex engine,
   customer-authored policy bundles, external evaluator service, CP-defined ES

@@ -547,8 +547,9 @@ func TestPaddedPublisherPrincipalAndSealKeyMatchTheGrantForTheTrimmedValues(t *t
 	}
 }
 
-// The publisher principal is read only to match a grant: it never becomes
-// ES request or response grammar, and it reaches no output of an admitted or
+// The publisher principal is read only to match a grant and for the record of
+// admission decisions, which no caller can read: it never becomes ES request
+// or response grammar, and it reaches no output of an admitted or
 // refused run (.docs/execution_lifecycle/contracts.md, section 5B). The guard
 // test bounds where the value is read; this test checks where it goes, with
 // a canary principal: the prepare result, the submit receipt, the scheduler

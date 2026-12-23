@@ -871,7 +871,7 @@ func TestReliableSubmitFoundationDoesNotAlterCurrentPublicDeclarationOrConfig(t 
 	)
 	assertAdmissionFoundationContainsAll(t, "server strict submit path", serverSource,
 		"func (s *Server) handleSubmit",
-		"ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r)",
+		"ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r, admission.OperationSubmit)",
 		"result, err := s.service.Submit(ctx, request)",
 	)
 	assertAdmissionFoundationContainsAll(t, "strict decoder", httpxSource,
@@ -1311,7 +1311,7 @@ func assertAdmissionFoundationOmitsAll(t *testing.T, label string, source string
 // operational admission, or enter the private handoff. The documentation
 // contract test requires the same identifiers, in this order, in that table.
 // The list stays on one line.
-var operationalCommissioningPrerequisites = []string{"CP-ROLLBACK", "CP-EPOCH", "CP-POLICY-CUSTODY", "CP-NATIVE", "CP-RELEASE", "CP-NOMAD-ACL", "CP-PUBLIC-MAPPING"}
+var operationalCommissioningPrerequisites = []string{"CP-ROLLBACK", "CP-EPOCH", "CP-POLICY-CUSTODY", "CP-NATIVE", "CP-RELEASE", "CP-NOMAD-ACL", "CP-PUBLIC-MAPPING", "CP-DECISION-RECORD"}
 
 // operationalCommissioningEntries are the Service methods that create, replace
 // or stop the admission view. None has a production caller.
@@ -2087,7 +2087,7 @@ func TestOperationalHandoffOpaqueAuthorityBoundaries(t *testing.T) {
 					if err == nil {
 						t.Fatal("non-test admission authority reference passed zero-reference rule")
 					}
-					if len(operationalCommissioningPrerequisites) != 7 {
+					if len(operationalCommissioningPrerequisites) != 8 {
 						t.Fatalf("commissioning prerequisites: %v", operationalCommissioningPrerequisites)
 					}
 					for _, prerequisite := range operationalCommissioningPrerequisites {

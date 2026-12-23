@@ -753,9 +753,10 @@ Minimal vault-auth example:
 
 `state.dir` names the folder of ES's installation database,
 `es-state.sqlite3`. Today it holds the installation (a random 32-byte ID and
-an epoch) and ES's trust floor (`.docs/system_overview/contracts.md`, section
-8, "Trust floor"); further control state of the installation is to join this
-database rather than a second store.
+an epoch), ES's trust floor (`.docs/system_overview/contracts.md`, section 8,
+"Trust floor") and the record of ES's admission decisions
+(`.docs/execution_lifecycle/contracts.md`, section 5C); further control state
+of the installation is to join this database rather than a second store.
 
 - `state.dir` must be an absolute path without a trailing slash, `.` or `..`,
   in valid UTF-8, with no control character such as a line break or a tab and
@@ -782,8 +783,8 @@ database rather than a second store.
   volume is mounted, and keep no database under its mount point: ES would
   open that one instead, and no check of ES can tell.
 - The database is the whole folder, not one file. ES writes each new floor
-  into `es-state.sqlite3` itself and syncs it, on macOS with `F_FULLFSYNC` as
-  ARS does, before it uses it; while it writes, `es-state.sqlite3-journal`
+  and each entry of the record into `es-state.sqlite3` itself and syncs it, on
+  macOS with `F_FULLFSYNC` as ARS does, before it uses it; while it writes, `es-state.sqlite3-journal`
   holds what the next open needs to undo a write that a crash cut short. Copy
   or move the folder only while ES is stopped, and after a crash leave
   `es-state.sqlite3-journal` where it is.
@@ -808,7 +809,7 @@ database rather than a second store.
   one below the highest sequence EGS can sign, so that EGS can always
   publish above the floor.
 - One ES at a time: ES holds the database's lock while it runs, and a second
-  ES, `es state init` or `es state restore` on the same folder is refused.
+  ES or any `es state` command on the same folder is refused.
 - That lock holds only among the processes of one kernel, so keep `state.dir`
   on storage that only the host ES runs on writes, and that no sync tool
   copies. To tell local storage from shared storage, ES checks only the type
@@ -842,14 +843,74 @@ database rather than a second store.
   that `es state restore` prints and restart EGS before you start ES. When
   `es state restore` fails, it names the cause on one line: fix it and run
   `es state restore` again before you start ES, which would otherwise run
-  on the restored floor. When the database is lost with no copy, run
-  `es state init` with `<n>` instead, and raise EGS the same way.
+  on the restored floor. The record of admission decisions goes on after the
+  copy's newest entry; what ES recorded after the copy was made is only in the
+  database you replaced and in what you printed. When the database is lost
+  with no copy, run `es state init` with `<n>` instead, and raise EGS the same
+  way.
 - No tool lowers the floor. When `es state init` or `es state restore` was
   given too high a value, raise EGS's `publication.update_revision` above
   it, or stop ES, remove the files in `state.dir` and run `es state init`
   with the right value, which makes a new installation. An `es state init`
   stopped part-way can leave a file that ES and `es state init` both
   refuse; remove the files in `state.dir` and run `es state init` again.
+  Removing them removes the record of admission decisions too: print it first,
+  as below.
+- Read the record of admission decisions with ES stopped, as the user ES runs
+  as: `es state decisions -config <es.json> > <file>`. It writes the entries to
+  standard output as they are stored, the oldest first, one JSON object on each
+  line, and then one line to standard error that names the installation, its
+  epoch, the first and the last entry, and the hash of the last. With
+  `-after <n>` it writes only the entries after number `<n>`, and fails when
+  the record ends before `<n>`. It checks the whole record as it reads, and
+  fails on one that does not add up. Keep the file where only you can read it:
+  it is as private as the record.
+- Remove old entries only from a record you have printed, and keep that copy on
+  another host. With ES stopped, run
+  `es state trim-decisions -config <es.json> -through <n> -hash <hash>`, which
+  removes the entries up to number `<n>`. `<hash>` is the `previous` value of
+  the entry after `<n>` in your copy. The command removes nothing when entry
+  `<n>` of the record has another hash, so it removes only what you have
+  copied. The newest entry always stays, because the next one names its hash:
+  to remove all others, give the number before the newest entry and the
+  newest entry's `previous` value. The command needs a little free space on the
+  disk: free some first when the disk is full. ES uses the room of the removed
+  entries again, but the file does not get smaller, and until then their text can
+  still be read in it.
+- The record has room for 1,000,000 entries, and ES deletes none. Full, it takes
+  about 2 GB on the disk that holds `state.dir`, and about 4 GB when most entries
+  are of runs with eight mounts. Each start of ES and each `es state` command but
+  `init` reads all of it. For a full record that takes some seconds, or about a
+  minute after a reboot of the host, when the file is not in memory, and
+  `es state restore` reads it twice. `scripts/01_bringup.sh` and
+  `scripts/10_health_check.sh` wait 30 seconds for ES: give them a higher
+  `READY_TIMEOUT_SECONDS` when the record is large. Once there is room for fewer
+  than 100,000 more entries, ES says so in its log, every 1,000 entries. A full
+  record stops every admission until you trim it.
+- At most 100,000 entries of the record are of one caller, which is one SPIFFE ID.
+  Once a caller has room for fewer than 10,000 more, ES says so in its log, every
+  1,000 entries of that caller, and names it. ES refuses a caller that has no room
+  left until you trim the record, and goes on with the others. A trim gives a
+  caller back the room of the entries of that caller that it removes. Find out
+  first why the caller sent that many requests. When it should not have, stop it:
+  `authorization.allowed_spiffe_path_prefixes` says which callers ES serves.
+- When ES answers `503` `decision_record_unavailable`, its log names the cause
+  on a line that starts with `es decision: ES could not record a decision`. When
+  the record is full, or the caller has no room left in it, trim it. When the log
+  says that the disk refused a write, make room on the disk that holds
+  `state.dir`, or raise the quota there: ES goes on by itself. When it says that
+  the outcome of an earlier write is unknown, or names another error of the disk,
+  check that disk, then restart ES. While the record takes no entry from any
+  caller, `GET /health` says that ES is not ready, with `"decision_record":
+  "unavailable"`, and ES logs the cause on a line that starts with `es health: the
+  record of admission decisions takes no entry`.
+- The database has a format, 2 since it holds the record. The first ES or
+  `es state` command that reads the record and opens a database of format 1
+  brings it to format 2, and keeps the installation and the floor. An older ES
+  refuses a database of format 2. So before you upgrade ES on a host where you
+  may go back, stop ES and copy the folder. To go back, stop ES, keep the
+  folder of format 2 elsewhere for its record, put the copy in its place, and
+  apply the restore rule above with the older ES.
 
 ### Retired Remote Alpha existing-host ES helpers
 

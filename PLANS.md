@@ -484,7 +484,7 @@ Purpose:
 - Re-derive policy ownership across EGS and the services that remain. CGS is retired (Workstream D decision record), so no duty goes to it and its code is removed.
 - Decide what belongs to trust publication, what belongs to authorization, and what belongs nowhere in the long-term architecture.
 - Reassess the remaining policy/trust ownership seams. The current `id.conf` policy model and authorize DTO are CGS's and go with it.
-- Give ES an admission policy the owner sets: rules in Cedar that the owner signs and ES evaluates itself, and an ES-owned record of each admit and each refusal. None of it is implemented; its conditions, and what stays excluded, are in the Workstream D decision record.
+- Give ES an admission policy the owner sets: rules in Cedar that the owner signs and ES evaluates itself, and an ES-owned record of each admit and each refusal. The record is implemented (`.docs/execution_lifecycle/contracts.md`, section 5C), the rules are not; the conditions, and what stays excluded, are in the Workstream D decision record.
 
 Target files and packages:
 

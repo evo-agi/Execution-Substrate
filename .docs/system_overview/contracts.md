@@ -790,8 +790,9 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
   [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
   accepts three additions, each in its own change: Cedar rules that ES
   evaluates itself, rules that the owner signs and an ES-owned record of each
-  admission decision, which may come while ES still decides by v0. None of
-  them is implemented.
+  admission decision. The record is implemented, for v0's decisions
+  (`.docs/execution_lifecycle/contracts.md`, section 5C). The two kinds of
+  rules are not.
 - ES does not own artifact publication, artifact storage, runtime-trust publication, scheduler state, Control Plane orchestration, checkpoint, review, finalization, Vault token brokerage, or Codex token brokerage.
 - Control Plane owns orchestration, Temporal workflow state, review,
   checkpoint, finalization, intervention, and operator-facing control
