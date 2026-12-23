@@ -440,7 +440,7 @@ func (h *agsHost) pausedRun(point string, args ...string) (resume func() (string
 	if err := cmd.Start(); err != nil {
 		h.t.Fatal(err)
 	}
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for {
 		if _, err := os.Lstat(marker); err == nil {
 			break
@@ -627,6 +627,8 @@ func runChecker(t *testing.T, checker, path string) (bool, string) {
 }
 
 func TestAGSUpgradeCheckReportsEveryChangeAndChangesNothing(t *testing.T) {
+	t.Parallel()
+
 	h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
 	before := h.tree()
 	report := h.requireCheck("ready")
@@ -681,6 +683,8 @@ func TestAGSUpgradeCheckReportsEveryChangeAndChangesNothing(t *testing.T) {
 // there could not run, so check and apply would refuse every host (red-team
 // 01 of the AGS upgrade, RT93-2).
 func TestAGSUpgradeRunsTheCheckerOutsideRun(t *testing.T) {
+	t.Parallel()
+
 	h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
 	marker := filepath.Join(h.state, "paused")
 	h.env = append(h.env, "AGS_UPGRADE_TEST_PAUSE_AT=config-check-written", "AGS_UPGRADE_TEST_PAUSE_MARKER="+marker)
@@ -690,7 +694,7 @@ func TestAGSUpgradeRunsTheCheckerOutsideRun(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for {
 		if _, err := os.Lstat(marker); err == nil {
 			break
@@ -765,6 +769,8 @@ func TestAGSUpgradeRunsTheCheckerOutsideRun(t *testing.T) {
 // program as another account needs root, so the test runs as root and skips
 // itself otherwise; go.yml runs it as root.
 func TestAGSUpgradeRunsTheCheckerAsAGSWithNoOtherGroupsAsRoot(t *testing.T) {
+	t.Parallel()
+
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to run a program as another account")
 	}
@@ -855,6 +861,8 @@ func TestAGSUpgradeRunsTheCheckerAsAGSWithNoOtherGroupsAsRoot(t *testing.T) {
 // runs (re-check of the AGS upgrade, D93-2, mutant N23): the checker would
 // run as root.
 func TestAGSUpgradeRefusesAnAGSAccountThatIsRoot(t *testing.T) {
+	t.Parallel()
+
 	marker := filepath.Join(t.TempDir(), "checker-ran")
 	fake := filepath.Join(t.TempDir(), "agsconfigcheck")
 	if err := os.WriteFile(fake, []byte("#!/bin/sh\ntouch '"+marker+"'\necho ags config accepted\n"), 0o755); err != nil {
@@ -882,6 +890,8 @@ func TestAGSUpgradeRefusesAnAGSAccountThatIsRoot(t *testing.T) {
 }
 
 func TestAGSUpgradeApplyInstallsTheBuildAndMovesTheEntry(t *testing.T) {
+	t.Parallel()
+
 	checker := buildConfigCheck(t, "agsconfigcheck")
 	h := newAGSHost(t, checker)
 	oldConfig := h.read(agsUpgradeConfig)
@@ -950,9 +960,13 @@ func TestAGSUpgradeApplyInstallsTheBuildAndMovesTheEntry(t *testing.T) {
 }
 
 func TestAGSUpgradeAppliesOnlyWhatDiffers(t *testing.T) {
+	t.Parallel()
+
 	checker := buildConfigCheck(t, "agsconfigcheck")
 
 	t.Run("a config already moved keeps its bytes", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		moved := bytes.Replace(h.read(agsUpgradeConfig), []byte(`"operator",`), []byte(`"operator/local",`), 1)
 		h.write(agsUpgradeConfig, moved, 0o640)
@@ -970,6 +984,8 @@ func TestAGSUpgradeAppliesOnlyWhatDiffers(t *testing.T) {
 	})
 
 	t.Run("a binary already the payload's is kept", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		h.write(agsUpgradeBinary, newAGSBuild, 0o755)
 		before, err := os.Lstat(h.path(agsUpgradeBinary))
@@ -994,6 +1010,8 @@ func TestAGSUpgradeAppliesOnlyWhatDiffers(t *testing.T) {
 	})
 
 	t.Run("nothing to do changes nothing", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		h.write(agsUpgradeBinary, newAGSBuild, 0o755)
 		h.write(agsUpgradeConfig, bytes.Replace(h.read(agsUpgradeConfig), []byte(`"operator",`), []byte(`"operator/local",`), 1), 0o640)
@@ -1010,6 +1028,8 @@ func TestAGSUpgradeAppliesOnlyWhatDiffers(t *testing.T) {
 	})
 
 	t.Run("operator beside operator/local is dropped, once", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		doc := agsConfigDoc(t, h.read(agsUpgradeConfig))
 		doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator", "service/control-plane", "operator/local"}}
@@ -1038,6 +1058,8 @@ func TestAGSUpgradeAppliesOnlyWhatDiffers(t *testing.T) {
 	}
 
 	t.Run("a repeat without operator is not the upgrade's to change", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		h.write(agsUpgradeBinary, newAGSBuild, 0o755)
 		setAllowlist(h, "operator/local", "service/control-plane", "service/control-plane")
@@ -1045,6 +1067,8 @@ func TestAGSUpgradeAppliesOnlyWhatDiffers(t *testing.T) {
 	})
 
 	t.Run("a repeat beside operator stays", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		setAllowlist(h, "user/a", "operator", "user/a")
 		report := h.requireCheck("ready")
@@ -1058,6 +1082,8 @@ func TestAGSUpgradeAppliesOnlyWhatDiffers(t *testing.T) {
 	})
 
 	t.Run("a repeat operator/local that a move makes after it is dropped", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		setAllowlist(h, "operator/local", "operator/local", "operator")
 		report := h.requireCheck("ready")
@@ -1079,9 +1105,13 @@ func TestAGSUpgradeAppliesOnlyWhatDiffers(t *testing.T) {
 }
 
 func TestAGSUpgradeRollback(t *testing.T) {
+	t.Parallel()
+
 	checker := buildConfigCheck(t, "agsconfigcheck")
 
 	t.Run("puts both files back once", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		oldConfig := h.read(agsUpgradeConfig)
 		h.upgrade()
@@ -1121,6 +1151,8 @@ func TestAGSUpgradeRollback(t *testing.T) {
 	// accepts, never the new binary with an entry it refuses. A second
 	// rollback settles the stopped one.
 	t.Run("puts the binary back before ags.json", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		oldConfig := h.read(agsUpgradeConfig)
 		h.upgrade()
@@ -1153,6 +1185,8 @@ func TestAGSUpgradeRollback(t *testing.T) {
 	// The user identity helper's allow writes ags.json after the upgrade; a
 	// rollback would undo it while the user CA stays trusted.
 	t.Run("refuses an ags.json another tool changed since", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		h.upgrade()
 		dir := h.onlyBackup()
@@ -1172,6 +1206,8 @@ func TestAGSUpgradeRollback(t *testing.T) {
 	})
 
 	t.Run("refuses a folder that is not directly under the backup root", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		h.upgrade()
 		before := h.tree()
@@ -1185,6 +1221,8 @@ func TestAGSUpgradeRollback(t *testing.T) {
 	})
 
 	t.Run("refuses a backup whose copy does not match its manifest", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		h.upgrade()
 		dir := h.onlyBackup()
@@ -1201,6 +1239,8 @@ func TestAGSUpgradeRollback(t *testing.T) {
 }
 
 func TestAGSUpgradeApplyRollsBackOnFailure(t *testing.T) {
+	t.Parallel()
+
 	checker := buildConfigCheck(t, "agsconfigcheck")
 	for _, tc := range []struct {
 		name    string
@@ -1232,6 +1272,8 @@ func TestAGSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 			"No space left on device", "systemctl restart ags"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			h := newAGSHost(t, checker)
 			oldConfig := h.read(agsUpgradeConfig)
 			tc.prepare(h)
@@ -1274,6 +1316,8 @@ func TestAGSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 // change that lands after check's reading stops it (mutants M09, M10 and
 // M11 of the audits of the AGS upgrade).
 func TestAGSUpgradeApplyLooksAgainBeforeEachChange(t *testing.T) {
+	t.Parallel()
+
 	checker := buildConfigCheck(t, "agsconfigcheck")
 	applyArgs := func(h *agsHost) []string {
 		return []string{"apply", "--payload", h.payload, "--commit", agsUpgradeCommit}
@@ -1286,6 +1330,8 @@ func TestAGSUpgradeApplyLooksAgainBeforeEachChange(t *testing.T) {
 	}
 
 	t.Run("an unfinished upgrade that appears after check's reading", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		oldConfig := h.read(agsUpgradeConfig)
 		resume := h.pausedRun("inspected", applyArgs(h)...)
@@ -1312,6 +1358,8 @@ func TestAGSUpgradeApplyLooksAgainBeforeEachChange(t *testing.T) {
 	})
 
 	t.Run("ags.json changed after the backup copies", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		resume := h.pausedRun("backup-copied", applyArgs(h)...)
 		edited := editByHand(h)
@@ -1328,6 +1376,8 @@ func TestAGSUpgradeApplyLooksAgainBeforeEachChange(t *testing.T) {
 	})
 
 	t.Run("ags.json changed before its write", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		resume := h.pausedRun("backup-written", applyArgs(h)...)
 		edited := editByHand(h)
@@ -1382,6 +1432,8 @@ sys.stdin.read()`, path)
 // another run holds it; check and apply's first reading name such a run
 // (mutants M22, M29 and M32 of the audits of the AGS upgrade).
 func TestAGSUpgradeTakesTheBackupRootLock(t *testing.T) {
+	t.Parallel()
+
 	h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
@@ -1425,9 +1477,13 @@ func TestAGSUpgradeTakesTheBackupRootLock(t *testing.T) {
 }
 
 func TestAGSUpgradeRollbackFailuresAreReported(t *testing.T) {
+	t.Parallel()
+
 	checker := buildConfigCheck(t, "agsconfigcheck")
 
 	t.Run("a restart that fails in apply and again in its rollback", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		h.mark("fail-restart-ags-always", "")
 		report, _, code := h.apply()
@@ -1439,6 +1495,8 @@ func TestAGSUpgradeRollbackFailuresAreReported(t *testing.T) {
 	// AGS restarted into a root folder of its own sees other files; apply
 	// rolls back, and the rollback cannot show AGS the files it put back.
 	t.Run("AGS restarted into a root folder of its own", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		other := t.TempDir()
 		h.mark("proc-root-once-at-restart-ags", other)
@@ -1467,6 +1525,8 @@ func TestAGSUpgradeRollbackFailuresAreReported(t *testing.T) {
 }
 
 func TestAGSUpgradeAfterAKill(t *testing.T) {
+	t.Parallel()
+
 	checker := buildConfigCheck(t, "agsconfigcheck")
 	for _, tc := range []struct {
 		point   string
@@ -1478,6 +1538,8 @@ func TestAGSUpgradeAfterAKill(t *testing.T) {
 		{"write-summary.json", "an upgrade did not finish"},
 	} {
 		t.Run(tc.point, func(t *testing.T) {
+			t.Parallel()
+
 			h := newAGSHost(t, checker)
 			oldConfig := h.read(agsUpgradeConfig)
 			h.env = append(h.env, "AGS_UPGRADE_TEST_KILL_AT="+tc.point)
@@ -1537,6 +1599,8 @@ func TestAGSUpgradeAfterAKill(t *testing.T) {
 }
 
 func TestAGSUpgradeCheckRefuses(t *testing.T) {
+	t.Parallel()
+
 	checker := buildConfigCheck(t, "agsconfigcheck")
 	checkerBytes, err := os.ReadFile(checker)
 	if err != nil {
@@ -1825,6 +1889,8 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 		}, "is a folder named like an upgrade's temporary file"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			h := newAGSHost(t, checker)
 			extra := tc.prepare(h)
 			before := h.tree()
@@ -1906,6 +1972,8 @@ sys.stdin.read()`, path, fmt.Sprint(how))
 }
 
 func TestAGSUpgradeTakesTheUserIdentityLock(t *testing.T) {
+	t.Parallel()
+
 	checker := buildConfigCheck(t, "agsconfigcheck")
 	busy := "another apply or rollback of this upgrade, a run of the user identity helper " +
 		"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), " +
@@ -1918,6 +1986,8 @@ func TestAGSUpgradeTakesTheUserIdentityLock(t *testing.T) {
 		op   int
 	}{{"exclusive", syscall.LOCK_EX}, {"shared", syscall.LOCK_SH}} {
 		t.Run("apply and rollback refuse while another process holds it "+how.name, func(t *testing.T) {
+			t.Parallel()
+
 			h := newAGSHost(t, checker)
 			h.upgrade()
 			dir := h.onlyBackup()
@@ -1940,6 +2010,8 @@ func TestAGSUpgradeTakesTheUserIdentityLock(t *testing.T) {
 	}
 
 	t.Run("apply holds it from before its first read to its end", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		marker := filepath.Join(h.state, "paused")
 		for _, point := range []string{"user-identity-locked", "inspected", "backup-written", "config-check-written"} {
@@ -1950,7 +2022,7 @@ func TestAGSUpgradeTakesTheUserIdentityLock(t *testing.T) {
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
-			deadline := time.Now().Add(30 * time.Second)
+			deadline := time.Now().Add(60 * time.Second)
 			for {
 				if _, err := os.Lstat(marker); err == nil {
 					break
@@ -1999,6 +2071,8 @@ func TestAGSUpgradeTakesTheUserIdentityLock(t *testing.T) {
 	})
 
 	t.Run("a lock file other accounts can open is refused", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		h.write(agsUpgradeLock, nil, 0o644)
 		before := h.tree()
@@ -2010,6 +2084,8 @@ func TestAGSUpgradeTakesTheUserIdentityLock(t *testing.T) {
 	})
 
 	t.Run("a link at the lock's path is refused", func(t *testing.T) {
+		t.Parallel()
+
 		h := newAGSHost(t, checker)
 		if err := os.Symlink(filepath.Join(h.state, "elsewhere"), h.path(agsUpgradeLock)); err != nil {
 			t.Fatal(err)
@@ -2025,6 +2101,8 @@ func TestAGSUpgradeTakesTheUserIdentityLock(t *testing.T) {
 }
 
 func TestAGSUpgradeAllowlistMovesAreTheOnesTheNewAGSNeeds(t *testing.T) {
+	t.Parallel()
+
 	cmd := exec.Command("python3", "-I", "-B", "-c", `import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
 tool = importlib.util.module_from_spec(spec)
@@ -2054,6 +2132,8 @@ print(json.dumps(tool.ALLOWLIST_MOVES))`, repoPath(upgradeAGSPython))
 }
 
 func TestAGSUpgradeReadsGoBuildInfoLikeGo(t *testing.T) {
+	t.Parallel()
+
 	checker := buildConfigCheck(t, "agsconfigcheck")
 	driver := `import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])

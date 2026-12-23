@@ -277,6 +277,8 @@ func (r *agsBuildRepo) build(goBin, out, commit string, env ...string) (string, 
 }
 
 func TestAGSUpgradeBuildMakesAPayloadFromACleanCheckout(t *testing.T) {
+	t.Parallel()
+
 	r := newAGSBuildRepo(t)
 	goBin := r.fakeGo("go1.26.12", r.commit, "false")
 	// A payload folder may go into a folder with the sticky bit, as /tmp.
@@ -587,8 +589,12 @@ func callerGitConfigHome(t *testing.T, repo string) (home, traced string) {
 // the commit's go.sum. go env names it from the caller's HOME when the
 // caller sets no Go folder.
 func TestAGSAndESUpgradesGiveGoOnlyTheBuildRootsFolders(t *testing.T) {
+	t.Parallel()
+
 	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
+			t.Parallel()
+
 			r := newBuildRepo(t, script)
 			goBin := r.fakeGo("go1.26.12", r.commit, "false")
 			home := filepath.Join(t.TempDir(), "home")
@@ -624,6 +630,8 @@ func TestAGSAndESUpgradesGiveGoOnlyTheBuildRootsFolders(t *testing.T) {
 }
 
 func TestAGSUpgradeBuildRefuses(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name    string
 		prepare func(r *agsBuildRepo) (goBin, out, commit string)
@@ -948,6 +956,8 @@ func TestAGSUpgradeBuildRefuses(t *testing.T) {
 		}, "File exists"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			r := newAGSBuildRepo(t)
 			goBin, out, commit := tc.prepare(r)
 			if out == "" {
@@ -991,6 +1001,8 @@ func TestAGSUpgradeBuildRefuses(t *testing.T) {
 // for word, apart from the names: the same `..` refusal and the same
 // embedded program. A repair of one must reach the other.
 func TestAGSUpgradeWrapperGuardMatchesTheRotation(t *testing.T) {
+	t.Parallel()
+
 	rotation := mustRead(t, repoPath(rotateSigningKeysWrapper))
 	ags := mustRead(t, repoPath(upgradeAGSWrapper))
 	parts := func(text string) (string, string) {
@@ -1095,6 +1107,8 @@ func (c *agsClone) check(path string) (string, string, int) {
 const agsDecoyRan = "the AGS upgrade decoy ran"
 
 func TestAGSUpgradeWrapperRefusesACloneOthersCanChange(t *testing.T) {
+	t.Parallel()
+
 	passed := func(t *testing.T, label, stdout, stderr string) {
 		t.Helper()
 		if strings.Contains(stderr, "can change the code the wrapper would run") || !strings.Contains(stdout, `"schema": "`+agsUpgradeSchema+`"`) {
@@ -1110,12 +1124,16 @@ func TestAGSUpgradeWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	}
 
 	t.Run("a clone only the owner can change passes", func(t *testing.T) {
+		t.Parallel()
+
 		c := newAGSClone(t)
 		stdout, stderr, _ := c.check(c.wrapper)
 		passed(t, "wrapper", stdout, stderr)
 	})
 
 	t.Run("a helper replaced through a writable internal folder never runs", func(t *testing.T) {
+		t.Parallel()
+
 		c := newAGSClone(t)
 		internal := filepath.Join(c.scripts, "internal")
 		if err := os.Chmod(internal, 0o775); err != nil {
@@ -1134,6 +1152,8 @@ func TestAGSUpgradeWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	})
 
 	t.Run("a symbolic link to the wrapper is refused", func(t *testing.T) {
+		t.Parallel()
+
 		c := newAGSClone(t)
 		link := filepath.Join(c.base, "ags.sh")
 		if err := os.Symlink(c.wrapper, link); err != nil {
@@ -1144,6 +1164,8 @@ func TestAGSUpgradeWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	})
 
 	t.Run("a path with .. is refused", func(t *testing.T) {
+		t.Parallel()
+
 		c := newAGSClone(t)
 		path := c.scripts + "/internal/../remote_alpha_upgrade_ags.sh"
 		stdout, stderr, code := c.check(path)
@@ -1156,6 +1178,8 @@ func TestAGSUpgradeWrapperRefusesACloneOthersCanChange(t *testing.T) {
 // give a folder to another account, so the test runs as root and skips
 // itself otherwise; go.yml runs it as root.
 func TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot(t *testing.T) {
+	t.Parallel()
+
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to give a folder to another account")
 	}
@@ -1164,6 +1188,8 @@ func TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot(t *testing.T) {
 	// (check 3 of the AGS upgrade, T93-2 and S93D-2).
 	for _, link := range []string{"the temporary folder", "the go program"} {
 		t.Run("a link of another account to "+link, func(t *testing.T) {
+			t.Parallel()
+
 			r := newAGSBuildRepo(t)
 			goBin := r.fakeGo("go1.26.12", r.commit, "false")
 			path, target := filepath.Join(r.state, "link"), r.tmp
@@ -1194,6 +1220,8 @@ func TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot(t *testing.T) {
 	}
 	for _, folder := range []string{"GOROOT", "the temporary folder", "the checkout's objects"} {
 		t.Run(folder, func(t *testing.T) {
+			t.Parallel()
+
 			r := newAGSBuildRepo(t)
 			goBin := r.fakeGo("go1.26.12", r.commit, "false")
 			path := map[string]string{"GOROOT": filepath.Join(r.state, "goroot"), "the temporary folder": r.tmp,
