@@ -75,12 +75,12 @@ Those absences are current facts, not design commitments.
   executions. It is local to ES admission and does not make CP the final ES
   gate, make IM policy/run/runtime authority, or import CGS `id.conf`,
   OPA/Rego, a DSL, customer regex config, signed policy bundles, an external
-  policy service, or durable policy-decision storage into ES. For the layer
-  that replaces v0, the
+  policy service, or durable policy-decision storage into ES. The
   [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
-  accepts Cedar rules that ES evaluates itself, rules that the owner signs and
-  an ES-owned record of each admission decision. None of them is implemented,
-  and an external policy service stays excluded.
+  accepts three additions, each in its own change: Cedar rules that ES
+  evaluates itself, rules that the owner signs and an ES-owned record of each
+  admission decision, which may come while ES still decides by v0. None of
+  them is implemented, and an external policy service stays excluded.
 - For Workstream C0, ES owns the public admission model, prepare model, submit
   model, Nomad-backed lifecycle projection, retained opaque result bundles,
   runtime-profile compatibility, runtime-boundary handoff semantics, and

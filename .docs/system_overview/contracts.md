@@ -786,10 +786,12 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
   `:prepare`/`:submit` admission path, not a CGS/EGS policy-language
   redesign, OPA/Rego surface, DSL, customer regex configuration, signed
   policy-bundle system, external policy service, or durable policy-decision
-  store. For the layer that replaces v0, the
+  store. The
   [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
-  accepts Cedar rules that ES evaluates itself, rules that the owner signs and
-  an ES-owned record of each admission decision. None of them is implemented.
+  accepts three additions, each in its own change: Cedar rules that ES
+  evaluates itself, rules that the owner signs and an ES-owned record of each
+  admission decision, which may come while ES still decides by v0. None of
+  them is implemented.
 - ES does not own artifact publication, artifact storage, runtime-trust publication, scheduler state, Control Plane orchestration, checkpoint, review, finalization, Vault token brokerage, or Codex token brokerage.
 - Control Plane owns orchestration, Temporal workflow state, review,
   checkpoint, finalization, intervention, and operator-facing control

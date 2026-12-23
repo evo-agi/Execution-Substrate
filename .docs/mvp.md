@@ -113,7 +113,7 @@ The current MVP does not claim:
 - Cedar rules, rules that the owner signs, or a stored record of ES's admission
   decisions: the
   [Workstream D decision record](standing_rules/workstream_decisions.md#workstream-d-decision-record)
-  accepts them for the layer that replaces v0, and none of them is implemented
+  accepts them, each in its own change, and none of them is implemented
 - configurable inputs for built-in ES admission policies as a broad policy
   engine, evaluator injection hook, OPA/Rego, DSL, regex engine,
   customer-authored policy bundles, external evaluator service, CP-defined ES

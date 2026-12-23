@@ -48,9 +48,16 @@ func TestContentPoliciesCheckNoMoreThanTheDocsSay(t *testing.T) {
 	if literal.Evaluate(context.Background(), newStaticScriptPolicyContext(marker)).Allow {
 		t.Error("the configured literal is allowed, the docs say its exact text is refused")
 	}
-	otherText := marker[:1] + `""` + marker[1:]
-	if !literal.Evaluate(context.Background(), newStaticScriptPolicyContext(otherText)).Allow {
-		t.Error("other text the shell reads as the configured literal is refused, the docs say it passes")
+	for _, other := range []struct{ label, text string }{
+		{"text the shell reads as the literal", marker[:1] + `""` + marker[1:]},
+		{"the literal in other letter case", strings.ToLower(marker)},
+	} {
+		if other.text == marker {
+			t.Fatalf("%s: the case is the literal itself", other.label)
+		}
+		if !literal.Evaluate(context.Background(), newStaticScriptPolicyContext(other.text)).Allow {
+			t.Errorf("%s: other text is refused, the docs say the policy compares exact text", other.label)
+		}
 	}
 
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{

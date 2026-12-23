@@ -23,23 +23,26 @@ const (
 var policyLayerRecordBullets = []string{
 	"- ES policy layer (accepted direction, not implemented): " +
 		"ES gets an admission policy that the owner sets, in place of ES Admission Policy Layer v0. " +
-		"It needs three things that C6 keeps out of v0: rules in the Cedar policy language, rules that the owner signs, and an ES-owned record of each admission decision. " +
+		"It needs three things that C6 must not add: rules in the Cedar policy language, rules that the owner signs, and an ES-owned record of each admission decision. " +
 		"Each comes in its own change, contract first, under the conditions below. " +
-		"Today ES has none of them: its admission policies are built in, what the owner sets for them is unsigned ES deployment/admin configuration, and ES stores no admission decision.",
+		"The record of admission decisions waits for neither of the others: it may come while ES still decides by v0, and then records v0's decisions. " +
+		"The first rules that the owner signs may be today's workload grants, unchanged, before any Cedar rule. " +
+		"Today ES has none of the three: its admission policies are built in, what the owner sets for them is unsigned ES deployment/admin configuration, and ES stores no admission decision.",
 	"- Cedar rules: ES evaluates them itself, in its own process, with the Go library `cedar-go`. " +
 		"A rule can only permit, and ES refuses a request that no rule permits. " +
 		"An error in any rule refuses the whole request, because Cedar alone would skip that rule and decide from the others. " +
 		"ES's fixed safety checks stay in Go, and no rule can change one, turn one off or overrule its refusal. " +
+		"The change that brings Cedar rules lists those checks, and v0's two content policies are not among them. " +
 		"Whether the owner writes Cedar or fills in a table that is turned into Cedar is open.",
 	"- Owner-signed rules: ES uses rules only after it has verified the owner's signature on them. " +
 		"No request, caller, publisher or other service can supply, select or change a rule. " +
-		"The signed format, where the owner's key is kept and how signed rules reach ES are open.",
-	"- Decision record: ES is to record every admission decision it makes, each refusal as well as each admit. " +
+		"The signed format and how signed rules reach ES are open.",
+	"- Decision record: ES is to record every admission decision it makes on a submit, each refusal as well as each admit. " +
 		"The record is evidence and gives no permission: ES never reads it to admit or refuse a request or to answer a resent one, so a recorded admit permits nothing and no delivery of a keyed submit is judged by it. " +
 		"It says what ES decided and nothing about what the run did afterwards, so it is not a broad ES lifecycle store. " +
 		"That store stays prohibited, and Nomad stays the lifecycle authority. " +
 		"The record never holds a secret, payload text, a configured literal or matched content. " +
-		"Its fields, whether it covers `:prepare`, where and how long it is kept, who may read it and what ES does when it cannot write an entry are open.",
+		"Its fields, whether it also covers the decision made for a `:prepare`, where and how long it is kept, who may read it and what ES does when it cannot write an entry are open.",
 	"- Cedar rules and reliable submit: the reliable-submit admission content holds the built-in policy set and accepts no other evaluator (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 3, \"Admission content, digest, token and view\"). " +
 		"The change that brings Cedar rules into ES defines there how they enter that content, so that what is hashed stays what is enforced.",
 	"- Still excluded from ES: an external policy-decision or evaluator service, evaluator injection, OPA/Rego, any language other than Cedar for the rules ES evaluates, CGS `id.conf` reuse, user-defined reason codes and user-defined API messages. " +
@@ -68,18 +71,21 @@ func TestPolicyLayerDirectionIsRecordedInPlansAndTheDecisionRecord(t *testing.T)
 		"C6 must not add OPA/Rego, Cedar or another DSL, customer regex configuration, CGS `id.conf` reuse, signed policy bundles, "+
 			"an external policy-decision service, durable policy-decision storage, CP prompt/workspace parsing, workspace archive decoding, "+
 			"binary payload inspection, retained bundle scanning, support-bundle scanning, or raw payload/matched-content disclosure.",
-		"For the layer that replaces v0, the Workstream D decision record accepts three of these under its own conditions: "+
-			"Cedar rules, rules the owner signs, and a record of ES's admission decisions.",
+		"The Workstream D decision record accepts three of these, each in its own change and under its own conditions: "+
+			"Cedar rules, rules the owner signs, and a record of ES's admission decisions, which may come while ES still decides by v0.",
 	)
 }
 
 // TestPolicyLayerDirectionReachesTheDocsThatForbadeIt pins the docs that kept
 // an engine, signed rules and stored decisions out of ES. Each keeps the ban
-// for v0, names what the decision record accepts for the layer that replaces
-// it, and says that none of it is implemented.
+// for v0 itself, names what the decision record accepts, and says that none of
+// it is implemented. All but the MVP non-claim also say that the record of
+// decisions need not wait until v0 is replaced.
 func TestPolicyLayerDirectionReachesTheDocsThatForbadeIt(t *testing.T) {
-	const accepts = "For the layer that replaces v0, the " + policyLayerRecordLink +
-		" accepts Cedar rules that ES evaluates itself, rules that the owner signs and an ES-owned record of each admission decision. None of them is implemented"
+	const additions = "The " + policyLayerRecordLink + " accepts three additions, each in its own change: " +
+		"Cedar rules that ES evaluates itself, rules that the owner signs and an ES-owned record of each admission decision, " +
+		"which may come while ES still decides by v0"
+	const accepts = additions + ". None of them is implemented"
 
 	systemContracts := compactText(mustRead(t, ".docs/system_overview/contracts.md"))
 	assertContainsAll(t, "system contracts", systemContracts,
@@ -106,12 +112,13 @@ func TestPolicyLayerDirectionReachesTheDocsThatForbadeIt(t *testing.T) {
 	model := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
 	assertContainsAll(t, "ES admission model", model,
 		"| Long-term ES admission policy model | `reopened seam` | C6 proves only a replaceable ES-owned policy seam and one built-in bounded content policy. "+
-			"For the layer that replaces it, the "+policyLayerRecordLink+" accepts Cedar rules that ES evaluates itself, rules that the owner signs and an ES-owned record of each admission decision; none of them is implemented. "+
+			additions+"; none of them is implemented. "+
 			"What that record leaves open stays open, and so do customer policy distribution, CGS/EGS policy redesign and the audit model. "+
 			"An external policy service stays excluded. |",
 		"- Do not let ES Admission Policy Layer v0 become OPA/Rego, a DSL, customer regex config, CGS `id.conf`, signed policy bundles, "+
 			"external policy decision service, or durable policy-decision storage by drift. "+
-			"What the Workstream D decision record accepts comes with the layer that replaces v0, in its own changes and under that record's conditions.",
+			"What the Workstream D decision record accepts comes in its own changes and under that record's conditions. "+
+			"The stored record of ES's admission decisions is one of these: it may come while ES still decides by v0, and then records v0's decisions.",
 	)
 	assertContainsNone(t, "ES admission model", strings.ToLower(model),
 		"it does not settle a broad policy language",
@@ -120,7 +127,7 @@ func TestPolicyLayerDirectionReachesTheDocsThatForbadeIt(t *testing.T) {
 	assertContainsAll(t, "MVP non-claims", compactDocSection(t, mustRead(t, ".docs/mvp.md"), "The current MVP does not claim:", "## Surface classes"),
 		"- Cedar rules, rules that the owner signs, or a stored record of ES's admission decisions: the "+
 			"[Workstream D decision record](standing_rules/workstream_decisions.md#workstream-d-decision-record) "+
-			"accepts them for the layer that replaces v0, and none of them is implemented",
+			"accepts them, each in its own change, and none of them is implemented",
 	)
 }
 
@@ -151,7 +158,7 @@ func TestContentPoliciesAreNotDescribedAsProtection(t *testing.T) {
 	assertContainsAll(t, "lifecycle contracts section 5", compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/contracts.md"), "\n## 5. Prepare contract\n", "\n## 5A. "),
 		"and safe deny message `destructive shell command denied by admission policy`. "+
 			"It refuses two spellings of one command in the text of one file, the package's top-level `entrypoint`. "+
-			"It is not protection: another spelling of that command passes, and so does that command in any other file. "+
+			"It is not protection: other spellings of that command pass, for example with its flags written apart, and so does that command in any other file. "+
 			"The reason code and the message name more than the policy checks.",
 		"and safe deny message `static script content denied by admission policy`. "+
 			"It compares exact text in the same one file and is not protection either: a script that does the same with other text passes.",
@@ -160,7 +167,7 @@ func TestContentPoliciesAreNotDescribedAsProtection(t *testing.T) {
 	model := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
 	assertContainsAll(t, "ES admission model", model,
 		"The policy claim is only that ES refuses two spellings of one destructive shell command in the text of one file, the package's top-level `entrypoint`. "+
-			"That is not protection: another spelling of the command passes, and so does the command in any other file. "+
+			"That is not protection: other spellings of the command pass, for example with its flags written apart, and so does the command in any other file. "+
 			"The reason code and the message name more than the policy checks. "+
 			"It is not universal malware detection",
 		"This policy is not protection either: it compares exact text in the same one file, so a script that does the same with other text passes.",

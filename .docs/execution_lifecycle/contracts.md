@@ -198,11 +198,12 @@ cancel/failure/intervention proof, CP-owned final ES policy, IM-owned policy
 authority, or semantic understanding of all Control Plane prompts, workspaces,
 scripts, retained bundles, logs, model outputs, or generated artifacts.
 
-For the layer that replaces v0, the
+The
 [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
-accepts Cedar rules that ES evaluates itself, rules that the owner signs and an
-ES-owned record of each admission decision. None of them is implemented, and
-no contract in this document includes them.
+accepts three additions, each in its own change: Cedar rules that ES evaluates
+itself, rules that the owner signs and an ES-owned record of each admission
+decision, which may come while ES still decides by v0. None of them is
+implemented, and no contract in this document includes them.
 
 The C6 configurable-input follow-up adds ES deployment/admin configuration for
 inputs to built-in ES admission policies only. It adds
@@ -672,9 +673,9 @@ Successful response is `200` JSON with these contract fields:
   deny reason code `destructive_shell_command_denied`, and safe deny message
   `destructive shell command denied by admission policy`. It refuses two
   spellings of one command in the text of one file, the package's top-level
-  `entrypoint`. It is not protection: another spelling of that command passes,
-  and so does that command in any other file. The reason code and the message
-  name more than the policy checks.
+  `entrypoint`. It is not protection: other spellings of that command pass, for
+  example with its flags written apart, and so does that command in any other
+  file. The reason code and the message name more than the policy checks.
 - The built-in configured literal content policy has policy ID
   `execution-substrate.admission.configured-static-script-literal-deny/v1`,
   deny reason code `configured_static_script_content_denied`, and safe deny
