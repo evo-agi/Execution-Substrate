@@ -32,6 +32,7 @@ func TestRemoteAlphaESBinaryDeploymentStageSavesOnlyThisRunsApplySummary(t *test
 	)
 	const applyFails = "FAKE_REMOTE_APPLY_EXIT=1"
 	const connectionBreaks = "FAKE_REMOTE_APPLY_EXIT=255"
+	const applyError = "an error that apply prints\n"
 	for _, tc := range []struct {
 		name        string
 		summary     string // on the host
@@ -54,6 +55,8 @@ func TestRemoteAlphaESBinaryDeploymentStageSavesOnlyThisRunsApplySummary(t *test
 		{name: "apply passes without a summary, named path", summary: named, noSummary: true, want: notNamed},
 		{name: "apply passes without a summary, interactive sudo", summary: named, interactive: true, noSummary: true, want: notNamed},
 		{name: "apply does not name its summary", summary: byDefault, env: []string{applyFails, "FAKE_REMOTE_APPLY_UNNAMED=true"}, want: notNamed},
+		{name: "apply names its summary before its last line", summary: byDefault, env: []string{applyFails, "FAKE_REMOTE_APPLY_LAST_LINE=more\n"}, want: notNamed},
+		{name: "the connection breaks after apply named its summary", summary: named, env: []string{connectionBreaks}, want: saved},
 		{name: "the connection breaks", summary: byDefault, env: []string{connectionBreaks}, noSummary: true, want: notSeen},
 		{name: "the connection breaks, named path", summary: named, env: []string{connectionBreaks}, noSummary: true, want: notSeen},
 		{name: "apply's stdout cannot be fetched", summary: byDefault, env: []string{"FAKE_SCP_FETCH_FAIL_ON=es-binary-deployment-apply-stdout.txt"}, want: notSeen},
@@ -112,7 +115,7 @@ func TestRemoteAlphaESBinaryDeploymentStageSavesOnlyThisRunsApplySummary(t *test
 			if tc.summary == named {
 				args += " --remote-summary-path " + named
 			}
-			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(tc.env...), fmt.Sprintf(`
+			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(append(tc.env, "FAKE_REMOTE_APPLY_STDERR="+applyError)...), fmt.Sprintf(`
 remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
   local payload_dir=$1
 `+esBinaryStageFakeScripts+`  mkdir -p "$payload_dir"
@@ -137,6 +140,8 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id ag
 			}
 			if ran := strings.Contains(readIfExists(h.helperLogPath), "apply\t"); ran != (tc.want != noApply && tc.want != checkOnly) {
 				t.Fatalf("apply ran: %v\n%s", ran, output)
+			} else if ran != strings.Contains(string(output), applyError) {
+				t.Errorf("apply ran: %v, and the operator sees its error output: %v\n%s", ran, !ran, output)
 			}
 
 			wantSaved := "<missing>"
@@ -181,8 +186,8 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id ag
 					"remote ES binary deployment apply wrote no summary at " + tc.summary,
 				},
 				notSeen: {
-					"could not fetch the apply summary or see whether apply wrote it; if it did, it stays on the host at " + tc.summary + ": look there",
-					"could not fetch remote ES binary deployment apply summary " + tc.summary + "; if apply wrote it, it stays on the host",
+					"could not fetch the apply summary or see whether apply wrote it; if it did, it stays on the host at " + tc.summary + ": look there; a file there can be an earlier run's",
+					"could not fetch remote ES binary deployment apply summary " + tc.summary + "; if apply wrote it, it stays on the host; a file there can be an earlier run's",
 				},
 			}
 			want, told := texts[tc.want]

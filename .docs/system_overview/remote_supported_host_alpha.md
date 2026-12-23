@@ -6151,7 +6151,7 @@ apply summary and stdout from the output folder. So after an apply that was
 refused, for example because another tool holds the lock, the folder holds no
 apply summary. When the connection breaks during apply, the wrapper cannot
 see whether apply still runs, and its message names the path to look at on
-the host.
+the host. A file there can be an earlier run's.
 
 That machine-readable prep record must keep the live bridge explicit through
 `slice.classification`, `slice.not_a_new_happy_path_proof`, and

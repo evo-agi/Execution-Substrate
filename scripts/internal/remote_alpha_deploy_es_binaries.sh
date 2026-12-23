@@ -1612,8 +1612,8 @@ remote_alpha_deploy_es_binaries_stage_note_unfetched_summary() {
       ;;
     *)
       REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="${in_artifact_root}"
-      echo "remote alpha ES binary deployment: could not fetch the apply summary or see whether apply wrote it; if it did, it stays on the host at ${path}: look there" >&2
-      remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "could not fetch remote ES binary deployment apply summary ${path}; if apply wrote it, it stays on the host"
+      echo "remote alpha ES binary deployment: could not fetch the apply summary or see whether apply wrote it; if it did, it stays on the host at ${path}: look there; a file there can be an earlier run's" >&2
+      remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "could not fetch remote ES binary deployment apply summary ${path}; if apply wrote it, it stays on the host; a file there can be an earlier run's"
       ;;
   esac
 }

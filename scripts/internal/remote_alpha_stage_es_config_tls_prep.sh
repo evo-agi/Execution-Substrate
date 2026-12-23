@@ -627,7 +627,7 @@ remote_alpha_stage_es_config_tls_prep_main() {
   # last on stdout once it has written it, so without that line a summary
   # there is an earlier run's, or that of a run that holds the lock now.
   if [[ "$(tail -n 1 -- "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_STDOUT_OUTPUT_PATH}")" != "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" ]]; then
-    echo "remote apply did not report that it wrote its summary, so none was saved; read its error output above. If the connection broke, apply may still run and write ${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH} on the host" >&2
+    echo "remote apply did not report that it wrote its summary, so none was saved; read its error output above. If the connection broke, apply may still run and write ${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH} on the host; a file there can be an earlier run's" >&2
     return 1
   fi
   remote_alpha_stage_es_config_tls_prep_fetch_remote_file "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_SUMMARY_OUTPUT_PATH}" || {

@@ -132,12 +132,12 @@ if [[ -n "${FAKE_SSH_FAIL_ON_SCRIPT:-}" ]] && grep -qF -- "${FAKE_SSH_FAIL_ON_SC
 fi
 stdout_path="$(mktemp)"
 stderr_path="$(mktemp)"
+status=0
 if ((${#mapped_args[@]} > 0)); then
-  /bin/bash "${script_path}" "${mapped_args[@]}" >"${stdout_path}" 2>"${stderr_path}"
+  /bin/bash "${script_path}" "${mapped_args[@]}" >"${stdout_path}" 2>"${stderr_path}" || status=$?
 else
-  /bin/bash "${script_path}" >"${stdout_path}" 2>"${stderr_path}"
+  /bin/bash "${script_path}" >"${stdout_path}" 2>"${stderr_path}" || status=$?
 fi
-status=$?
 sed "s#${FAKE_REMOTE_ROOT}##g" "${stdout_path}"
 sed "s#${FAKE_REMOTE_ROOT}##g" "${stderr_path}" >&2
 rm -f "${script_path}"
@@ -369,12 +369,14 @@ if [[ "${1:-}" == */scripts/remote_alpha_deploy_es_binaries.sh ]]; then
   fi
 
   printf 'apply\t%%s\n' "$(unmap_path "${summary_path}")" >> %q
+  printf '%%s' "${FAKE_REMOTE_APPLY_STDERR:-}" >&2
   if [[ -n "${summary_path}" && -f %q ]]; then
     mkdir -p "$(dirname "${summary_path}")"
     cp %q "${summary_path}"
     if [[ -z "${FAKE_REMOTE_APPLY_UNNAMED:-}" ]]; then
       printf '%%s\n' "$(unmap_path "${summary_path}")"
     fi
+    printf '%%s' "${FAKE_REMOTE_APPLY_LAST_LINE:-}"
   fi
   exit "${FAKE_REMOTE_APPLY_EXIT:-0}"
 fi
@@ -753,8 +755,8 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id ap
 				wantBlocker = "remote ES binary deployment apply wrote no summary at " + tc.summary
 				wantMessage = "remote alpha ES binary deployment: apply wrote no summary at " + tc.summary + "; read apply's error output above\n"
 			case unknown:
-				wantBlocker = "could not fetch remote ES binary deployment apply summary " + tc.summary + "; if apply wrote it, it stays on the host"
-				wantMessage = "remote alpha ES binary deployment: could not fetch the apply summary or see whether apply wrote it; if it did, it stays on the host at " + tc.summary + ": look there\n"
+				wantBlocker = "could not fetch remote ES binary deployment apply summary " + tc.summary + "; if apply wrote it, it stays on the host; a file there can be an earlier run's"
+				wantMessage = "remote alpha ES binary deployment: could not fetch the apply summary or see whether apply wrote it; if it did, it stays on the host at " + tc.summary + ": look there; a file there can be an earlier run's\n"
 			}
 			if tc.unfetched != "" {
 				if got := readIfExists(localSummary); got != "<missing>" {

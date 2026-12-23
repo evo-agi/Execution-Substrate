@@ -713,7 +713,7 @@ func TestRemoteAlphaStageESConfigTLSPrepSavesOnlyThisRunsApplySummary(t *testing
 
 	const earlier = `{"result":{"ok":true},"run":"earlier"}` + "\n"
 	const none = "<missing>"
-	const wroteNone = "remote apply did not report that it wrote its summary, so none was saved; read its error output above. If the connection broke, apply may still run and write " + remoteAlphaStageDefaultSummaryPath + " on the host\n"
+	const wroteNone = "remote apply did not report that it wrote its summary, so none was saved; read its error output above. If the connection broke, apply may still run and write " + remoteAlphaStageDefaultSummaryPath + " on the host; a file there can be an earlier run's\n"
 	for _, tc := range []struct {
 		name       string
 		env        []string
