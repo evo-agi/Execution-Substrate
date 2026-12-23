@@ -165,8 +165,8 @@ func (c recordConformance) run(t *testing.T) {
 		}
 		admit, refusal := admitted("run-0000000000000001"), refused("artifact_revoked")
 		for name, decision := range map[string]Decision{
-			"no operation":               with(admit, func(d *Decision) { d.Operation = "" }),
-			"another operation":          with(admit, func(d *Decision) { d.Operation = "cancel" }),
+			"no operation":               with(refusal, func(d *Decision) { d.Operation = "" }),
+			"another operation":          with(refusal, func(d *Decision) { d.Operation = "cancel" }),
 			"no outcome":                 with(admit, func(d *Decision) { d.Outcome = "" }),
 			"another outcome":            with(refusal, func(d *Decision) { d.Outcome = "defer" }),
 			"an admit with a stage":      with(admit, func(d *Decision) { d.Stage = "artifact" }),
@@ -180,7 +180,10 @@ func (c recordConformance) run(t *testing.T) {
 			"an unknown with no answer":  with(admit, func(d *Decision) { d.Outcome, d.Stage = DecisionUnknown, "nomad_register" }),
 			"too long":                   with(admit, func(d *Decision) { d.Caller = strings.Repeat("x", MaxDecisionBytes) }),
 		} {
-			if _, _, err := record.AppendDecision(ctx, decision); err == nil || errors.Is(err, ErrCommitUnknown) {
+			_, _, err := record.AppendDecision(ctx, decision)
+			if err == nil || errors.Is(err, ErrCommitUnknown) {
+				t.Errorf("%s: %v", name, err)
+			} else if name == "too long" && !strings.HasSuffix(err.Error(), " bytes long, and the record takes at most 32768") {
 				t.Errorf("%s: %v", name, err)
 			}
 		}
@@ -189,7 +192,9 @@ func (c recordConformance) run(t *testing.T) {
 		}
 		unknown := with(admit, func(d *Decision) { d.Outcome, d.Stage, d.Answer = DecisionUnknown, "nomad_register", refusal.Answer })
 		prepared := with(admit, func(d *Decision) { d.Operation, d.Run = DecisionPrepare, nil })
-		for _, decision := range []Decision{admit, unknown, prepared, refusal} {
+		refusedSubmit := with(refusal, func(d *Decision) { d.Operation = DecisionSubmit })
+		refusedRun := with(refusedSubmit, func(d *Decision) { d.Run = admit.Run })
+		for _, decision := range []Decision{admit, unknown, prepared, refusal, refusedSubmit, refusedRun} {
 			appendTo(t, record, decision)
 		}
 		// The longest entry is stored: the bound is the length, not less.
@@ -239,15 +244,29 @@ func (c recordConformance) run(t *testing.T) {
 		}
 	})
 
-	t.Run("a context that has ended stores nothing", func(t *testing.T) {
+	t.Run("a context that has ended stores, reads and removes nothing", func(t *testing.T) {
 		record, _ := c.open(t)
 		ended, cancel := context.WithCancel(ctx)
 		cancel()
 		if _, _, err := record.AppendDecision(ended, refused("artifact_revoked")); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("append on an ended context: %v", err)
 		}
-		if stored := appendTo(t, record, refused("artifact_revoked")); stored.Sequence != 1 {
-			t.Fatalf("the next entry is %d", stored.Sequence)
+		first := appendTo(t, record, refused("artifact_revoked"))
+		if first.Sequence != 1 {
+			t.Fatalf("the next entry is %d", first.Sequence)
+		}
+		appendTo(t, record, refused("artifact_revoked"))
+		if _, err := record.DecisionRange(ended); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("range on an ended context: %v", err)
+		}
+		if err := record.Decisions(ended, 0, func(StoredDecision) error { return errors.New("an entry was read") }); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("read on an ended context: %v", err)
+		}
+		if _, err := record.TrimDecisions(ended, 1, first.Hash); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("trim on an ended context: %v", err)
+		}
+		if got := sequencesOf(decisionsOf(t, record, 0)); got != "1 2" {
+			t.Errorf("the record has the entries %q", got)
 		}
 	})
 
@@ -346,8 +365,8 @@ func TestParseDigestReadsOnlyWhatDigestTextWrites(t *testing.T) {
 		t.Fatalf("ParseDigest(%s) = %x, %v", text, got, err)
 	}
 	for _, other := range []string{"", "sha256:", text[7:], "SHA256:" + text[7:], strings.ToUpper(text), text + "00", text[:len(text)-2], text + " ", "sha512:" + text[7:], text[:len(text)-1] + "g"} {
-		if got, err := ParseDigest(other); err == nil {
-			t.Errorf("ParseDigest(%q) = %x", other, got)
+		if got, err := ParseDigest(other); err == nil || err.Error() != fmt.Sprintf("%q is not a digest written as sha256: and 64 lowercase hexadecimal digits", other) {
+			t.Errorf("ParseDigest(%q) = %x, %v", other, got, err)
 		}
 	}
 }
@@ -528,6 +547,20 @@ func TestARestoreKeepsTheRecordAndLaterEntriesNameTheNewEpoch(t *testing.T) {
 	entries := decisionsOf(t, store, 0)
 	if len(entries) != 2 || !strings.Contains(string(entries[0].Entry), `"epoch":1},`) || !strings.Contains(string(entries[1].Entry), `"epoch":2},`) {
 		t.Fatalf("the entries around a restore are %+v", entries)
+	}
+	// An epoch of two digits reads back as well.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 8 {
+		if _, _, _, err := Restore(context.Background(), dir, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store = openAt(t, dir)
+	appendTo(t, store, refused("tenth"))
+	if entries := decisionsOf(t, store, 2); len(entries) != 1 || !strings.Contains(string(entries[0].Entry), `"epoch":10},`) {
+		t.Fatalf("the entry of the tenth epoch is %+v", entries)
 	}
 }
 
@@ -727,8 +760,11 @@ func TestADamagedDatabaseOfFormatOneIsRefusedUnchanged(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := Open(context.Background(), dir); !errors.Is(err, ErrCorrupt) {
-				t.Fatalf("open: %v", err)
+			// Twice: a refused open lets go of the database.
+			for range 2 {
+				if _, err := Open(context.Background(), dir); !errors.Is(err, ErrCorrupt) {
+					t.Fatalf("open: %v", err)
+				}
 			}
 			if after, err := os.ReadFile(filepath.Join(dir, FileName)); err != nil || string(after) != string(before) {
 				t.Fatalf("a refused upgrade changed the database (%v)", err)
