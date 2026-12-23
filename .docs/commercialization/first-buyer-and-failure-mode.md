@@ -17,9 +17,10 @@ right.
 
 For engineering teams that let AI agents work on their systems, ES is a gate
 between their pipeline and their machines. The owner of the machine decides
-which exact, published package may run there, for whom, and with what access.
-ES checks that before anything starts, refuses when a check fails or cannot be
-made, and reports what is actually known about the run.
+whose signed packages may run there, who may start them, and whether they get a
+network. The owner can also revoke one exact package. ES checks the exact
+package against that before anything starts, refuses when a check fails or
+cannot be made, and reports what is actually known about the run.
 
 Always say with it:
 
@@ -28,6 +29,8 @@ Always say with it:
 - ES works today on one Linux machine, with Nomad and Docker on that machine.
   It is not production-ready.
 - ES decides what may start. It does not make an admitted workload safe.
+- The owner does not approve each package yet
+  ([gap G-18](claim-ledger.md#6-gaps)).
 - ES keeps no record of its own admission decisions yet
   ([gap G-13](claim-ledger.md#6-gaps)).
 
@@ -43,7 +46,7 @@ step, on machines that the team itself runs.
 | Technical champion | Whether ES fits between the pipeline and the machine without replacing the tools they have. | Which part decides what: ES admits, Nomad schedules, Docker runs the container, Vault keeps the secrets. | "Replaces your scheduler", "replaces your identity provider", "replaces your observability". |
 | Day-to-day operator | What is running, who asked for it, and what to do when it must stop. | Status that says where it comes from, a cancel that is honest about being a request, and the steps to revoke a package. | "Cancel means stopped", "the log proves what happened". |
 | Security reviewer | Whether the gate can be bypassed, and what happens when a check cannot be made. | Refusals for a revoked package, for changed bytes, for a caller that is not allowed and for evidence that is missing. | "Full sandbox", "least privilege solved", any claim without its limit. |
-| Likely blocker | Whether this adds one more unclear authority or one more place that leaks secrets. | That ES handles no workload secrets, and that logs, reports and bundles decide nothing. | "Trust us", silent fallbacks, limits found only after asking. |
+| Likely blocker | Whether this adds one more unclear authority or one more place that leaks secrets. | That ES does not handle the secrets a workload fetches from Vault, and that logs, reports and bundles decide nothing. | "Trust us", silent fallbacks, limits found only after asking. |
 
 ## 4. Failure mode hypothesis
 
@@ -55,7 +58,7 @@ own settings or instructions, and not by the owner of the machine it runs on.
 | --- | --- | --- | --- | --- |
 | An agent changes code or a build script, and the result runs somewhere. | Branch protection, code review, CI. | A review shows that a change was approved. It does not decide which exact bytes may start on a machine. | Admits a package only by its digest, with verified evidence from an allowed signer. | Judge whether the code is good, or read what the agent was asked to do. |
 | A package turns out to be bad after it was approved. | Reverting the change, rotating keys. | The old package can often still be started. | Refuses a revoked package or signer from the next request on. | Stop a run that has already started. Its submitter cancels it, or the operator stops its Nomad job. |
-| A task needs a credential. | A secret store, access logs. | The tool that starts the task often holds the secret too. | Hands the workload an identity, and the workload logs in to Vault itself. ES sees no secret. | Separate one workload's secrets from another's: every run has the same workload identity today ([gap G-15](claim-ledger.md#6-gaps)). |
+| A task needs a credential. | A secret store, access logs. | The tool that starts the task often holds the secret too. | Hands the workload an identity, and the workload logs in to Vault itself. ES does not handle what it fetches there. | Separate one workload's secrets from another's: every run has the same workload identity today ([gap G-15](claim-ledger.md#6-gaps)). Open Vault alone: such a run gets the whole network ([gap G-14](claim-ledger.md#6-gaps)). |
 | A task reaches the network when it should not. | Firewalls, proxies. | Access is often given to the machine, not to the task. | Starts a run without a network unless the package asks for one and the owner's grant names both its publisher and its caller. | Limit which destinations a granted run can reach ([gap G-14](claim-ledger.md#6-gaps)). |
 | Someone must explain later what ran. | Pull requests, pipeline logs, tickets. | These show the change, and not always what then ran on the machine. | Reports status, logs and a retained result to the caller that submitted the run. | Keep a lasting record of each decision ([gap G-13](claim-ledger.md#6-gaps)), or certify anything for an audit. |
 
@@ -94,9 +97,9 @@ Each step needs evidence from the run that is shown, collected before the demo
 
 | Step | Question it answers | Evidence | Say aloud |
 | --- | --- | --- | --- |
-| Publish a package | What exactly may run? | The package digest and the signed evidence for it. | A signature says who published these bytes, not that they are good. |
+| Publish a package | What exactly would run? | The package digest and the signed evidence for it. | A signature says who published these bytes, not that they are good. |
 | Prepare | Would this run be admitted? | A prepare that succeeds for that digest. | Prepare starts nothing and reserves nothing. |
-| Refuse | What happens when something is wrong? | A refusal, with its code, for a revoked package or a caller that is not allowed. | A refusal is the product working. |
+| Refuse | What happens when something is wrong? | A refusal with its code for a revoked package, or the plain 403 for a caller that is not allowed. | A refusal is the product working. |
 | Submit | Who hands the run to the scheduler? | The submit receipt with its run ID. | The receipt confirms the handoff, not that the run finished. |
 | Observe | What is known now? | Status, with the source it names. | Status comes from Nomad. ES keeps no second version. |
 | Cancel | Can it be stopped? | The cancel receipt, then a later status that shows the end. | The receipt alone does not prove that the run stopped. |

@@ -1,6 +1,7 @@
 package executionsubstrate_test
 
 import (
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -32,41 +33,69 @@ var claimLedgerGaps = map[string]string{
 	"G-07": `"Least privilege", "sandbox"`,
 	"G-08": `"Guaranteed stop"`,
 	"G-11": "Any statement about the buyer, the market or how common the problem is",
-	"G-12": "Showing an IM readiness report as evidence for ES",
+	"G-12": "Showing or sharing an IM support bundle",
 	"G-13": `"Keeps a record of every decision"`,
 	"G-14": `"Limits where a workload can connect"`,
 	"G-15": `"Each workload has its own identity and secrets"`,
 	"G-16": `"Limits what an agent spends"`,
 	"G-17": `"The owner writes and signs the admission rules"`,
+	"G-18": `"You approve each package"`,
+	"G-19": "Showing an IM readiness report as evidence for ES",
 }
 
-// ledgerRows returns the cells of each table row of a section whose first
-// cell is an ID such as B1 or G-06.
-func ledgerRows(section string) [][]string {
-	var rows [][]string
-	for _, line := range strings.Split(section, "\n") {
-		cells := strings.Split(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(line), "|"), "|"), "|")
-		for i := range cells {
-			cells[i] = strings.TrimSpace(cells[i])
-		}
-		if ledgerID.MatchString(cells[0]) {
-			rows = append(rows, cells)
-		}
-	}
-	return rows
+// claimLedgerSafeWording is the whole list of wording that anyone may copy
+// into a page or a deck without its claim beside it, so each line has its
+// limits in it. A new line needs a claim that supports it.
+var claimLedgerSafeWording = []string{
+	"Decide whose packages may run on your machine and who may start them. ES checks the exact package before it starts.",
+	"If a check fails or cannot be made, the run does not start.",
+	"A revoked package is refused from the next request on. Runs that already started have to be canceled.",
+	"ES works with Nomad, Docker, SPIRE and Vault, and replaces none of them.",
+	"A workload that uses Vault fetches its secrets itself. ES does not handle them. All workloads share one identity today, so their secrets are not separated from each other.",
+	"A cancel is a request. A later status shows what happened.",
+	"Logs, results and reports are evidence. They decide nothing.",
+	"ES works today on one Linux machine with Nomad and Docker. No real coding agent has been run through it yet.",
+}
+
+// ledgerTableHeaders are the header rows of the ledger's tables of claims and
+// gaps and of its demo checklist.
+var ledgerTableHeaders = []string{
+	"| ID | Claim | Status | Say with it | Source |",
+	"| ID | Blocks | Missing | What would close it |",
+	"| Shown in the demo | Claims | Evidence collected | Qualifier said |",
 }
 
 var (
-	ledgerID         = regexp.MustCompile(`^[A-G]-?\d+$`)
+	ledgerTableRule  = regexp.MustCompile(`^\|(?: *:?-+:? *\|)+$`)
 	ledgerGapMention = regexp.MustCompile(`G-\d+`)
 )
+
+// ledgerRows returns the cells of each row of the tables in a section, but
+// not the header rows above. A row that GitHub would show and that has no
+// known ID is returned too, so that a test can refuse it.
+func ledgerRows(section string) [][]string {
+	var rows [][]string
+	for _, line := range strings.Split(section, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.Contains(line, "|") || ledgerTableRule.MatchString(line) || slices.Contains(ledgerTableHeaders, line) {
+			continue
+		}
+		cells := strings.Split(strings.TrimSuffix(strings.TrimPrefix(line, "|"), "|"), "|")
+		for i := range cells {
+			cells[i] = strings.TrimSpace(cells[i])
+		}
+		rows = append(rows, cells)
+	}
+	return rows
+}
 
 func TestClaimLedgerStatusesAndGaps(t *testing.T) {
 	ledger := mustRead(t, claimLedgerPath)
 	firstBuyer := mustRead(t, firstBuyerPath)
 
+	const claimsStart, safeStart, avoidStart = "\n## 3. Claims\n", "\n## 4. Wording that is safe to use\n", "\n## 5. Wording to avoid\n"
 	claims := map[string]string{}
-	for _, cells := range ledgerRows(docSection(t, ledger, "\n## 3. Claims\n", "\n## 4. Wording that is safe to use\n")) {
+	for _, cells := range ledgerRows(docSection(t, ledger, claimsStart, safeStart)) {
 		if len(cells) != 5 {
 			t.Errorf("claim %s has %d cells, want ID, claim, status, qualifier and source", cells[0], len(cells))
 			continue
@@ -96,6 +125,16 @@ func TestClaimLedgerStatusesAndGaps(t *testing.T) {
 			t.Errorf("claim %s is gone from the ledger", id)
 		}
 	}
+	afterClaims := ledger[strings.Index(ledger, safeStart):]
+	for _, status := range []string{"can say now", "say with qualifier", "show, then say", "later", "unproven", "must not say"} {
+		if strings.Contains(afterClaims, "`"+status+"`") {
+			t.Errorf("the ledger gives a status, `%s`, after its section of claims, where no test holds it", status)
+		}
+	}
+	safe := compactText(strings.TrimPrefix(docSection(t, ledger, safeStart, avoidStart), safeStart))
+	if want := "- " + strings.Join(claimLedgerSafeWording, " - "); safe != want {
+		t.Errorf("wording that is safe to use:\n%s\nwant\n%s", safe, want)
+	}
 
 	gaps := map[string]string{}
 	for _, cells := range ledgerRows(docSection(t, ledger, "\n## 6. Gaps\n", "\n## 7. Demo checklist\n")) {
@@ -124,12 +163,13 @@ func TestClaimLedgerStatusesAndGaps(t *testing.T) {
 	}
 
 	// The demo checklist covers every claim that a demo has to show.
-	checklist := ledger[strings.Index(ledger, "\n## 7. Demo checklist\n"):]
 	var listed []string
-	for _, line := range strings.Split(checklist, "\n") {
-		if cells := strings.Split(line, "|"); len(cells) == 6 {
-			listed = append(listed, strings.Split(strings.ReplaceAll(cells[2], " ", ""), ",")...)
+	for _, cells := range ledgerRows(ledger[strings.Index(ledger, "\n## 7. Demo checklist\n"):]) {
+		if len(cells) != 4 {
+			t.Errorf("the demo checklist has a row of %d cells: %q", len(cells), cells)
+			continue
 		}
+		listed = append(listed, strings.Split(strings.ReplaceAll(cells[1], " ", ""), ",")...)
 	}
 	for id, status := range claims {
 		if status == "show, then say" && !slices.Contains(listed, id) {
@@ -137,8 +177,32 @@ func TestClaimLedgerStatusesAndGaps(t *testing.T) {
 		}
 	}
 	for _, id := range listed {
-		if ledgerID.MatchString(id) && claims[id] == "" {
-			t.Errorf("the demo checklist names claim %s, which the ledger does not have", id)
+		if claims[id] == "" {
+			t.Errorf("the demo checklist names claim %q, which the ledger does not have", id)
 		}
 	}
 }
+
+// TestNoPublicDocumentSaysOpenSource holds while the repository has no
+// license: the words stand only in the ledger's row that warns against them.
+// The change that adds a license takes that row and this test out.
+func TestNoPublicDocumentSaysOpenSource(t *testing.T) {
+	const row = "| Open source | The repository has no license file. | The source can be read on GitHub. |"
+	if licenses, err := filepath.Glob("LICENSE*"); err != nil || len(licenses) > 0 {
+		t.Fatalf("the repository has a license (%v, %v): say in the claim ledger what it allows, and take out this test", licenses, err)
+	}
+	for _, name := range []string{claimLedgerPath, firstBuyerPath, ".docs/mvp.md", "README.md"} {
+		document := mustRead(t, name)
+		if name == claimLedgerPath {
+			if !strings.Contains(document, row) {
+				t.Errorf("%s lacks the row %q", name, row)
+			}
+			document = strings.Replace(document, row, "", 1)
+		}
+		if found := openSource.FindString(document); found != "" {
+			t.Errorf("%s says %q, but the repository has no license", name, found)
+		}
+	}
+}
+
+var openSource = regexp.MustCompile(`(?i)open[-\s]+sourced?\b|\bapache\b|\bMIT licen[sc]e|\bfree software\b`)

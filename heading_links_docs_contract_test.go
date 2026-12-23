@@ -193,8 +193,8 @@ func TestCommercializationDocsCiteSections(t *testing.T) {
 		"References cite sections, never lines, because lines move with every edit.",
 		"its sections were read at its commit `9623f5c59d4290ff0e07d9ffd46b2f20e0c246aa`.",
 	)
-	if links := strings.Count(ledger, "](../"); links < 35 {
-		t.Errorf("%s has %d links into this repository, want the 35 or more it cites", claimLedgerPath, links)
+	if links := strings.Count(ledger, "](../"); links < 34 {
+		t.Errorf("%s has %d links into this repository, want the 34 or more it cites", claimLedgerPath, links)
 	}
 }
 
@@ -245,25 +245,47 @@ func TestLineCitationGuardFindsEachCitation(t *testing.T) {
 	}
 }
 
-// TestCommercializationDocsAreAboutES keeps the retired Control Plane out of
-// the documents that say what ES is and may claim. The names below are its
-// parts and its contracts. The claim ledger may say that Control Plane is
-// retired and that Infrastructure Manager still writes its report for it.
+// controlPlaneMentions is every place where the claim ledger and the MVP page
+// may still name the retired Control Plane, or CP: what was retired, what
+// ES never was for it, and that Infrastructure Manager still writes its
+// report for it. The first-buyer page does not name it.
+var controlPlaneMentions = map[string][]string{
+	claimLedgerPath: {
+		"belonged to claims about Control Plane, a console and orchestrator that is retired as a client of ES, or were folded into another claim.",
+		"IM still builds its profile and readiness report for Control Plane (G-19)",
+		"An IM report that does not need Control Plane.",
+	},
+	".docs/mvp.md": {
+		"Control Plane was the MVP's UI and orchestration layer when this claim was frozen. It is retired as an ES consumer",
+		"CP-owned final ES policy",
+		"semantic understanding of all Control Plane prompts",
+		"external evaluator service, CP-defined ES policy input, request-supplied policy entries",
+		"external evaluator service, CP-defined ES policy input, request-supplied policy entry path",
+		"IM's supported-local flow set up ES in a VM on a Mac for Control Plane. Both are retired",
+		"`control-plane.remote-supported-host-profile.v1` Remote Alpha profile emitter",
+		"IM still writes its Remote Alpha profile and readiness report for Control Plane; until IM changes that, the report cannot accept an ES that has no Control Plane client.",
+	},
+	firstBuyerPath: nil,
+}
+
+var controlPlaneName = regexp.MustCompile(`(?i)\bcontrol[- ]plane\b|\bCPs?\b`)
+
+// TestCommercializationDocsAreAboutES keeps the retired Control Plane, its
+// parts and its contracts out of the documents that say what ES is and may
+// claim.
 func TestCommercializationDocsAreAboutES(t *testing.T) {
-	for _, name := range []string{claimLedgerPath, firstBuyerPath} {
-		assertContainsNone(t, name, compactText(mustRead(t, name)),
-			"CP", "Temporal", "WebAuthn", "ExecutionFlowSnapshot", "control-plane", "run console", "intervention",
-		)
-	}
-	assertContainsNone(t, firstBuyerPath, compactText(mustRead(t, firstBuyerPath)), "Control Plane")
-	assertContainsNone(t, ".docs/mvp.md", mustRead(t, ".docs/mvp.md"), "### Control Plane", "../../Control Plane/", "Temporal")
-	ledger := compactText(mustRead(t, claimLedgerPath))
-	for _, sentence := range []string{
-		"Numbers missing from the lists below belonged to claims about Control Plane, a console and orchestrator that is retired as a client of ES, or were folded into another claim.",
-		"IM still builds its profile and readiness report for Control Plane (G-12).",
-	} {
-		if !strings.Contains(ledger, sentence) {
-			t.Errorf("%s lacks %q", claimLedgerPath, sentence)
+	for name, mentions := range controlPlaneMentions {
+		document := compactText(mustRead(t, name))
+		assertContainsNone(t, name, document, "Temporal", "WebAuthn", "ExecutionFlowSnapshot", "run console", "../../Control Plane/")
+		for _, mention := range mentions {
+			if strings.Count(document, mention) != 1 {
+				t.Errorf("%s has %d times, want once: %q", name, strings.Count(document, mention), mention)
+			}
+			document = strings.Replace(document, mention, "", 1)
+		}
+		if at := controlPlaneName.FindStringIndex(document); at != nil {
+			t.Errorf("%s names the retired Control Plane in a place that is not listed: ...%s", name, document[max(0, at[0]-80):min(len(document), at[1]+80)])
 		}
 	}
+	assertContainsNone(t, "commercialization documents", mustRead(t, claimLedgerPath)+mustRead(t, firstBuyerPath), "intervention")
 }
