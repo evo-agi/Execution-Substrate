@@ -8,8 +8,10 @@ import (
 // The Workstream D decision record accepts a direction for ES's admission
 // policy that the rules of ES Admission Policy Layer v0 used to forbid: rules
 // in Cedar that ES evaluates itself, rules the owner signs, and an ES-owned
-// record of each admission decision. The tests below pin where the docs say
-// so, that they say none of it is implemented, and what stays excluded.
+// record of each admission decision. ES has the record, whose contract
+// decision_record_docs_contract_test.go pins. The tests below pin where the
+// docs accept the three, that they say neither kind of rules is implemented,
+// and what stays excluded.
 
 // policyLayerRecordLink and policyLayerRecordLinkFromStandingRules are the
 // links to that record from the docs' other folders and from a file beside it.
@@ -21,28 +23,27 @@ const (
 // policyLayerRecordBullets are the policy layer's bullets in the Workstream D
 // decision record, whole and in order.
 var policyLayerRecordBullets = []string{
-	"- ES policy layer (accepted direction, not implemented): " +
-		"ES gets an admission policy that the owner sets, in place of ES Admission Policy Layer v0. " +
+	"- ES policy layer (accepted direction, partly implemented): ES gets an admission policy that the owner sets, in place of ES Admission Policy Layer v0. " +
 		"It needs three things that C6 must not add: rules in the Cedar policy language, rules that the owner signs, and an ES-owned record of each admission decision. " +
-		"Each comes in its own change, contract first, under the conditions below. " +
-		"The record of admission decisions waits for neither of the others: it may come while ES still decides by v0, and then records v0's decisions. " +
-		"The first rules that the owner signs may be today's workload grants, unchanged, before any Cedar rule. " +
-		"Today ES has none of the three: its admission policies are built in, what the owner sets for them is unsigned ES deployment/admin configuration, and ES stores no admission decision.",
-	"- Cedar rules: ES evaluates them itself, in its own process, with the Go library `cedar-go`. " +
-		"A rule can only permit, and ES refuses a request that no rule permits. " +
+		"Each comes in its own change, contract first, under the conditions below. The record of admission decisions waited for neither of the others: " +
+		"ES has it, and records v0's decisions in it. The first rules that the owner signs may be today's workload grants, unchanged, before any Cedar rule. " +
+		"Today ES has neither Cedar rules nor signed ones: its admission policies are built in, and what the owner sets for them is unsigned ES deployment/admin configuration.",
+	"- Cedar rules: ES evaluates them itself, in its own process, with the Go library `cedar-go`. A rule can only permit, and ES refuses a request that no rule permits. " +
 		"An error in any rule refuses the whole request, because Cedar alone would skip that rule and decide from the others. " +
 		"ES's fixed safety checks stay in Go, and no rule can change one, turn one off or overrule its refusal. " +
 		"The change that brings Cedar rules lists those checks, and v0's two content policies are not among them. " +
 		"Whether the owner writes Cedar or fills in a table that is turned into Cedar is open.",
 	"- Owner-signed rules: ES uses rules only after it has verified the owner's signature on them. " +
-		"No request, caller, publisher or other service can supply, select or change a rule. " +
-		"The signed format and how signed rules reach ES are open.",
-	"- Decision record: ES is to record every admission decision it makes on a submit, each refusal as well as each admit. " +
-		"The record is evidence and gives no permission: ES never reads it to admit or refuse a request or to answer a resent one, so a recorded admit permits nothing and no delivery of a keyed submit is judged by it. " +
+		"No request, caller, publisher or other service can supply, select or change a rule. The signed format and how signed rules reach ES are open.",
+	"- Decision record: " +
+		"ES records every admission decision it makes on a `:prepare` or a `:submit`, each refusal as well as each admit, in its installation database (`.docs/execution_lifecycle/contracts.md`, section 5C). " +
+		"The record is evidence and gives no permission: " +
+		"ES never reads it to admit or refuse a request or to answer a resent one, so a recorded admit permits nothing and no delivery of a keyed submit is judged by it. " +
 		"It says what ES decided and nothing about what the run did afterwards, so it is not a broad ES lifecycle store. " +
-		"That store stays prohibited, and Nomad stays the lifecycle authority. " +
-		"The record never holds a secret, payload text, a configured literal or matched content. " +
-		"Its fields, whether it also covers the decision made for a `:prepare`, where and how long it is kept, who may read it and what ES does when it cannot write an entry are open.",
+		"That store stays prohibited, and Nomad stays the lifecycle authority. The record never holds a secret, payload text, a configured literal or matched content. " +
+		"ES admits nothing that it cannot record: when an entry cannot be written it answers 503 `decision_record_unavailable`, because an admission without a trace is what the record is there to rule out. " +
+		"ES deletes no entry; the owner reads and trims the record on the host, with ES stopped. " +
+		"A route that serves the record, who else may read it, and a signature of ES over it are open.",
 	"- Cedar rules and reliable submit: the reliable-submit admission content holds the built-in policy set and accepts no other evaluator (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 3, \"Admission content, digest, token and view\"). " +
 		"The change that brings Cedar rules into ES defines there how they enter that content, so that what is hashed stays what is enforced.",
 	"- Still excluded from ES: an external policy-decision or evaluator service, evaluator injection, OPA/Rego, any language other than Cedar for the rules ES evaluates, CGS `id.conf` reuse, user-defined reason codes and user-defined API messages. " +
@@ -56,7 +57,7 @@ func TestPolicyLayerDirectionIsRecordedInPlansAndTheDecisionRecord(t *testing.T)
 	workstreamD := compactDocSection(t, mustRead(t, "PLANS.md"), "### Workstream D - Policy And Authorization Reset", "### Workstream E - Lookup And Config Indirection Reset")
 	assertContainsAll(t, "PLANS Workstream D", workstreamD,
 		"- Give ES an admission policy the owner sets: rules in Cedar that the owner signs and ES evaluates itself, and an ES-owned record of each admit and each refusal. "+
-			"None of it is implemented; its conditions, and what stays excluded, are in the Workstream D decision record.",
+			"The record is implemented (`.docs/execution_lifecycle/contracts.md`, section 5C), the rules are not; the conditions, and what stays excluded, are in the Workstream D decision record.",
 		"- `es/admission/`, for ES's own admission policy",
 		"- ES admits a run only under rules the owner signed, and keeps a record of each admission decision.",
 	)
@@ -72,25 +73,25 @@ func TestPolicyLayerDirectionIsRecordedInPlansAndTheDecisionRecord(t *testing.T)
 			"an external policy-decision service, durable policy-decision storage, CP prompt/workspace parsing, workspace archive decoding, "+
 			"binary payload inspection, retained bundle scanning, support-bundle scanning, or raw payload/matched-content disclosure.",
 		"The Workstream D decision record accepts three of these, each in its own change and under its own conditions: "+
-			"Cedar rules, rules the owner signs, and a record of ES's admission decisions, which may come while ES still decides by v0.",
+			"Cedar rules, rules the owner signs, and a record of ES's admission decisions. ES has the record, for v0's decisions, and neither kind of rules.",
 	)
 }
 
 // TestPolicyLayerDirectionReachesTheDocsThatForbadeIt pins the docs that kept
 // an engine, signed rules and stored decisions out of ES. Each keeps the ban
-// for v0 itself, names what the decision record accepts, and says that none of
-// it is implemented. All but the MVP non-claim also say that the record of
-// decisions need not wait until v0 is replaced.
+// for v0 itself, names what the decision record accepts, and says that the
+// record is implemented, for v0's decisions, and the two kinds of rules are
+// not.
 func TestPolicyLayerDirectionReachesTheDocsThatForbadeIt(t *testing.T) {
-	const additions = "The " + policyLayerRecordLink + " accepts three additions, each in its own change: " +
-		"Cedar rules that ES evaluates itself, rules that the owner signs and an ES-owned record of each admission decision, " +
-		"which may come while ES still decides by v0"
-	const accepts = additions + ". None of them is implemented"
+	const accepts = "The " + policyLayerRecordLink + " accepts three additions, each in its own change: " +
+		"Cedar rules that ES evaluates itself, rules that the owner signs and an ES-owned record of each admission decision. " +
+		"The record is implemented, for v0's decisions ("
+	const inTheContracts = "`.docs/execution_lifecycle/contracts.md`, section 5C). The two kinds of rules are not"
 
 	systemContracts := compactText(mustRead(t, ".docs/system_overview/contracts.md"))
 	assertContainsAll(t, "system contracts", systemContracts,
 		"not a CGS/EGS policy-language redesign, OPA/Rego surface, DSL, customer regex configuration, signed policy-bundle system, "+
-			"external policy service, or durable policy-decision store. "+accepts+".",
+			"external policy service, or durable policy-decision store. "+accepts+inTheContracts+".",
 		"- The long-term ES admission policy model is explicitly reopened in `PLANS.md` (Workstream D). ## 8. EGS Policy Contract",
 		"- The ES request model, payload-resolution path, and scheduler handoff shape. - The long-term ES admission policy model. - The EGS runtime-trust form",
 	)
@@ -98,41 +99,44 @@ func TestPolicyLayerDirectionReachesTheDocsThatForbadeIt(t *testing.T) {
 	boundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
 	assertContainsAll(t, "system boundaries", boundaries,
 		"or import CGS `id.conf`, OPA/Rego, a DSL, customer regex config, signed policy bundles, an external policy service, "+
-			"or durable policy-decision storage into ES. "+accepts+", and an external policy service stays excluded.",
+			"or durable policy-decision storage into ES. "+accepts+inTheContracts+", and an external policy service stays excluded.",
 		"- The long-term ES request model and package-resolution shape - The long-term ES admission policy model - The current division",
 		"- ES admission surface and runtime package boundary, including prepare/submit partitioning, the admission policy model and package-resolution assumptions",
 	)
 
 	lifecycleContracts := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
 	assertContainsAll(t, "lifecycle contracts", lifecycleContracts,
-		accepts+", and no contract in this document includes them.",
-		"- No ES-owned lifecycle-state store - No stored record of ES's admission decisions, neither of an admit nor of a refusal - No retry",
+		accepts+"section 5C). The two kinds of rules are not, and no contract in this document includes them.",
+		"- No ES-owned lifecycle-state store - No route or field that shows the record of ES's admission decisions (section 5C) - No retry",
 	)
 
 	model := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
 	assertContainsAll(t, "ES admission model", model,
 		"| Long-term ES admission policy model | `reopened seam` | C6 proves only a replaceable ES-owned policy seam and one built-in bounded content policy. "+
-			additions+"; none of them is implemented. "+
-			"What that record leaves open stays open, and so do customer policy distribution, CGS/EGS policy redesign and the audit model. "+
+			accepts+"[contracts](contracts.md), section 5C); the two kinds of rules are not. "+
+			"What that decision record leaves open stays open, and so do customer policy distribution, CGS/EGS policy redesign and the audit model. "+
 			"An external policy service stays excluded. |",
 		"- Do not let ES Admission Policy Layer v0 become OPA/Rego, a DSL, customer regex config, CGS `id.conf`, signed policy bundles, "+
 			"external policy decision service, or durable policy-decision storage by drift. "+
 			"What the Workstream D decision record accepts comes in its own changes and under that record's conditions. "+
-			"The stored record of ES's admission decisions is one of these: it may come while ES still decides by v0, and then records v0's decisions.",
+			"The record of ES's admission decisions is one of these ([contracts](contracts.md), section 5C): it records v0's decisions and takes no part in them. "+
+			"Do not let ES read it to decide anything, and do not add to it what a run did.",
 	)
 	assertContainsNone(t, "ES admission model", strings.ToLower(model),
 		"it does not settle a broad policy language",
 	)
 
 	assertContainsAll(t, "MVP non-claims", compactDocSection(t, mustRead(t, ".docs/mvp.md"), "The current MVP does not claim:", "## Surface classes"),
-		"- Cedar rules, rules that the owner signs, or a stored record of ES's admission decisions: the "+
+		"- Cedar rules, or rules that the owner signs: the "+
 			"[Workstream D decision record](standing_rules/workstream_decisions.md#workstream-d-decision-record) "+
-			"accepts them, each in its own change, and none of them is implemented",
+			"accepts them, each in its own change, and neither is implemented",
+		"- the record of ES's admission decisions as proof to anyone but the owner: the user ES runs as, and root, can write a new one, "+
+			"which only a hash kept elsewhere shows ([contracts](execution_lifecycle/contracts.md), section 5C)",
 	)
 }
 
-// TestCedarIsNotADependencyWhileTheDocsSayNotImplemented ties "none of them
-// is implemented" to the code. ES can evaluate Cedar rules only once go.mod
+// TestCedarIsNotADependencyWhileTheDocsSayNotImplemented ties "the two kinds
+// of rules are not" to the code. ES can evaluate Cedar rules only once go.mod
 // requires a Cedar module. The change that adds one brings the contract for
 // the rules with it, and updates the sentences the tests above pin.
 func TestCedarIsNotADependencyWhileTheDocsSayNotImplemented(t *testing.T) {
@@ -192,20 +196,21 @@ func TestContentPoliciesAreNotDescribedAsProtection(t *testing.T) {
 }
 
 // TestAdmissionDecisionRecordIsNoLifecycleStoreAndNoClaim pins the two rules
-// the accepted record of admission decisions must not weaken: the ban on a
+// the record of admission decisions must not weaken: the ban on a
 // broad ES lifecycle store, and reliable submit's rule that a stored claim,
 // and nothing else ES keeps, answers a resent delivery.
 func TestAdmissionDecisionRecordIsNoLifecycleStoreAndNoClaim(t *testing.T) {
 	assertContainsAll(t, "admission and custody standing rules", compactText(mustRead(t, standingAdmissionRulesPath)),
 		"and the prohibition on a broad ES lifecycle store. "+
 			"The record of ES's admission decisions that the "+policyLayerRecordLinkFromStandingRules+" accepts is not such a store: "+
-			"it says what ES decided, not what a run did.",
+			"it says what ES decided, not what a run did (`.docs/execution_lifecycle/contracts.md`, section 5C).",
 	)
 	assertContainsAll(t, "submit and recovery section 18", compactText(mustRead(t, ".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md")),
 		"A refusal that stores nothing speaks for that delivery only.",
 		"waits for every answer before it uses a new key. "+
 			"\"Stored\" here means stored as a claim. "+
-			"The record of admission decisions that the "+policyLayerRecordLink+" accepts, which is not implemented, holds no claim, and ES judges no delivery by it.",
+			"The record of admission decisions ([contracts](contracts.md), section 5C) holds no claim, and ES judges no delivery by it. "+
+			"The change that wires the keyed path stores an entry there for each delivery that ES admits or refuses, not for one that a stored claim answers.",
 	)
 	assertContainsAll(t, "persistence ADR", compactText(mustRead(t, ".docs/execution_lifecycle/reliable_submit_persistence_and_concurrency.md")),
 		"no Allow bit, permit or per-claim verdict is stored",

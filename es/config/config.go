@@ -361,9 +361,12 @@ func (c Config) Validate() error {
 			return err
 		}
 		// Both timeouts are above 0 here, so the cap minus the EGS timeout
-		// cannot wrap around an int, where their sum can.
+		// cannot wrap around an int, where their sum can; add them as uint64.
+		// The limit keeps ES's last trust read and the Nomad request within
+		// the revocation runbook's two-minute wait.
 		if c.Nomad.TimeoutSeconds > MaxEGSAndNomadTimeoutSeconds-c.Dependencies.ExecutionGovernance.TimeoutSeconds {
-			return fmt.Errorf("dependencies.execution_governance.timeout_seconds plus nomad.timeout_seconds must be at most %d: the revocation runbook's two-minute wait relies on it", MaxEGSAndNomadTimeoutSeconds)
+			egsAndNomadTimeout := uint64(c.Dependencies.ExecutionGovernance.TimeoutSeconds) + uint64(c.Nomad.TimeoutSeconds)
+			return fmt.Errorf("dependencies.execution_governance.timeout_seconds plus nomad.timeout_seconds is %d, above the limit of %d: lower one of them", egsAndNomadTimeout, MaxEGSAndNomadTimeoutSeconds)
 		}
 		if err := c.Execution.Validate("execution"); err != nil {
 			return err

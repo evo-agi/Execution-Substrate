@@ -1,0 +1,223 @@
+package executionsubstrate_test
+
+import (
+	"strings"
+	"testing"
+)
+
+// ES records every admission decision it makes in its installation database
+// (.docs/execution_lifecycle/contracts.md, section 5C). The tests below pin
+// that contract, the operator's procedures around the record and what the
+// other documents say about it. TestDecisionRecordContractNamesWhatTheCodeWrites,
+// in es/admission, holds the contract's tables and numbers to the code.
+
+// decisionRecordContract is section 5C of the execution contracts, whole and
+// in order: each heading, paragraph, bullet and table row.
+var decisionRecordContract = []string{
+	"## 5C. Admission decision record contract",
+	"### Purpose",
+	"ES keeps a record of what it decided on each `:prepare` and each `:submit`, and why: every admit and every refusal, each with the facts it rests on. " +
+		"The [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record) accepts this record and sets its conditions.",
+	"- The record is evidence and gives no permission. " +
+		"ES never reads it to admit or refuse a request or to answer a resent one, so a recorded admit permits nothing, and no delivery of a keyed submit is judged by it.",
+	"- It says what ES decided and nothing about what the run did afterwards. It is no lifecycle store: Nomad stays the authority on a run.",
+	"- Today it records the decisions of ES Admission Policy Layer v0 and of ES's fixed checks.",
+	"### What gets an entry",
+	"- Every `:prepare` and every `:submit` of a caller that section 4 accepts gets an entry, whatever ES answers: a body that ES cannot read as a request, a refusal at any check, a dependency that does not answer, and an admit.",
+	"- A request that section 4 refuses, with `401` or `403` in plain text, gets none, so a caller that ES does not serve cannot fill the record. No other route writes to it.",
+	"- ES stores the admit of a `:submit` after every check of the request has passed and the run has its run ID, and before it creates anything for the run in the staging folder or sends Nomad the job.",
+	"- A run that ES admitted can still stop before Nomad has confirmed its job. " +
+		"ES then stores a second entry with the same `run.id`: outcome `refuse` when ES sent Nomad no job, and `unknown` when it sent the job and Nomad did not confirm it.",
+	"- An admit with no second entry says that ES admitted the run, and no more: ES can have stopped in between. Whether the run exists is Nomad's to say.",
+	"- The private reliable-submit path, which has no caller yet, stores no entry. " +
+		"The change that gives it one must record its decisions here (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 8, `CP-DECISION-RECORD`).",
+	"### Entry",
+	"An entry is one JSON object. Its fields come in this order, and a field that does not apply is left out:",
+	"| Field | What it holds |",
+	"| --- | --- |",
+	"| `schema` | `name`, `execution-substrate.admission-decision`, and `version`, `v1`. A reader compares both for equality. |",
+	"| `sequence` | The number of the entry: 1 for the first, and one more for each next one. |",
+	"| `previous` | The SHA-256 of the exact bytes of the entry before, written as `sha256:` and 64 hexadecimal digits; 64 zeros in entry 1. |",
+	"| `installation` | `id` and `epoch` of the installation that wrote the entry (`.docs/system_overview/configuration.md`, ES, \"state\"). |",
+	"| `time` | When ES wrote the entry, by its host's clock, in UTC to the millisecond, such as `2026-12-24T15:04:05.006Z`. |",
+	"| `operation` | `prepare` or `submit`. |",
+	"| `outcome` | `admit`, `refuse` or `unknown`. |",
+	"| `stage` | Where ES stopped (below). Not in an admit. |",
+	"| `answer` | The refusal that ES answered with: its HTTP `status`, `code` and `message`. Where the message quotes the request, the record leaves the quoted text out. " +
+		"Not in an admit. |",
+	"| `run` | `id`, the run ID of an admitted `:submit`. |",
+	"| `caller` | The SPIFFE ID of the ES caller of the connection. |",
+	"| `request` | `digest`, the SHA-256 of the exact bytes of the request body, left out when ES did not read the whole body; and `trace_id`, the trace ID in ES's log lines about the request, which the caller can choose. |",
+	"| `artifact` | The artifact to run, once ES has checked the request's fields. `digest` is the one the request names. " +
+		"`evidence_digest` is there once ES has read the evidence. " +
+		"`type`, `publisher`, `signer_key_id` and `network_access` (only when it is true) are there once ES has verified the evidence's signature, and come from the evidence. |",
+	"| `mounts` | The mount artifacts, each with the fields of `artifact`, in the order of the request, up to the last one ES looked at. Only on a `:submit`. |",
+	"| `runtime_profile` | The runtime profile the run gets. |",
+	"| `trust` | The EGS trust model that ES judged by: its `sequence`, and `lists_digest`, the digest of its lists as ES's trust floor keeps it. " +
+		"Left out when ES accepted no answer of EGS for that check. |",
+	"| `config` | `digest`, the SHA-256 of the exact bytes of the `es.json` that ES started with, as `sha256sum` prints it for that file. " +
+		"It does not cover the files that `es.json` names. |",
+	"| `release` | The ES build: `revision`, its git commit, and `executable`, the SHA-256 of its executable. " +
+		"Left out for a build that is not from a clean git checkout, and on macOS. |",
+	"`stage` is one of these:",
+	"| Stage | What ES was doing |",
+	"| --- | --- |",
+	"| `request` | Reading the body as a request and checking its fields. |",
+	"| `runtime` | `:submit` only: checking that ES is configured to submit to Nomad. |",
+	"| `trust_model` | Asking EGS for its trust model and judging the answer. |",
+	"| `artifact` | Reading the artifact's discovery record and evidence, verifying them, judging the signer and the artifact by the trust model, and checking the request against what the evidence declares. |",
+	"| `workload_vault` | Reading the workload-zone Vault configuration. |",
+	"| `network_grant` | Resolving the runtime profile the request names, and deciding the workload grants (section 5B). |",
+	"| `content_policy` | Reading the payload for the content policies and deciding them. |",
+	"| `execution` | Working out how to run the artifact. " +
+		"On a `:submit` this includes its type, capabilities and platform, its payload, and the files and folders on ES's host. |",
+	"| `mounts` | `:submit` only: reading and judging each mount artifact, and checking the target paths. |",
+	"| `nomad_access` | `:submit` only: checking that Nomad enforces access control, and making the run ID. |",
+	"| `staging` | After the admit: writing the run's files in the staging folder. |",
+	"| `trust_recheck` | After the admit: asking EGS again and judging every artifact of the run by the new answer. The entry's `trust` is that answer's. |",
+	"| `nomad_register` | After the admit: sending Nomad the job. Its outcome is `unknown`. |",
+	"The entry does not hold the workload grant that matched. " +
+		"The publisher, the signer key, the type, the runtime profile, the caller and the `config` digest say which rule did: at most one rule matches a run. " +
+		"Naming an egress lane here waits for WI-4, which gives lanes other than `unrestricted` a meaning.",
+	"These fields and stages are all of `v1`. " +
+		"A change of ES that adds one, removes one or gives one another meaning writes entries of a new version and gives the database a new format, so that an older ES refuses the database instead of calling its record damaged. " +
+		"The entries already written keep their version, so one record can then have entries of more than one.",
+	"### How the record is kept",
+	"- The record is part of ES's installation database (`.docs/system_overview/configuration.md`, ES, \"state\"). ES has the disk hold each entry before it answers.",
+	"- An entry never changes, and is only added after the newest one. " +
+		"Since each entry names the hash of the one before it, an entry cannot be changed, left out or put in without changing every later one. " +
+		"ES checks the whole record each time it starts and refuses to start on one that does not add up.",
+	"- ES writes one log line for each entry: `es decision: entry <n>, <hash>: <operation>, <outcome>, trace <trace ID>`. " +
+		"The hash is the one the next entry names, so logs kept on another host show a record that was changed or cut after them.",
+	"- ES deletes no entry. The record takes 1,000,000 entries, of at most 32 KiB each and usually under 2 KB. " +
+		"Once it has room for fewer than 100,000 more, ES says in its log, every 1,000 entries, how much room is left.",
+	"- The owner reads and trims the record with `es state decisions` and `es state trim-decisions`, with ES stopped (`.docs/system_overview/configuration.md`, ES, \"state\"). " +
+		"Only the user ES runs as, and root, can read it: no route serves it, and `GET /health` says nothing about it.",
+	"### Without a record there is no admission",
+	"- When ES cannot store the entry of a decision, it answers `503` `decision_record_unavailable` in place of that decision, admits nothing, and writes the reason to its log. " +
+		"For a `:submit` that is before anything is staged or sent to Nomad. " +
+		"The message is `ES could not record its decision, so it admitted nothing: send the request again, and tell the operator if this repeats`.",
+	"- That holds for a refusal too, so that every refusal with another code is in the record. " +
+		"Two answers are not: the second entry of an admitted run, which ES tries once and whose failure it only logs, because the answer about the run says more; and an answer to a caller that section 4 refuses.",
+	"- When ES cannot tell whether the disk holds an entry, as after a disk error at the last sync of a write or a disk that was full at that moment, the record takes no further entry, and ES answers every `:prepare` and `:submit` as above, until it is restarted: free the disk or check it, then restart ES.",
+	"- A full record is refused in the same way until the owner trims it.",
+	"- A caller that leaves before the answer does not keep its request out of the record.",
+	"### Limits",
+	"- The record proves nothing by itself against someone who can write the database, which is the user ES runs as, and root: they can write a whole new record that adds up. " +
+		"A hash kept elsewhere, in a printed copy or in logs on another host, shows it.",
+	"- A record that ends early, as after the database was restored from a copy, adds up as well. It shows only beside a longer copy or a log. " +
+		"After `es state restore` the numbers go on from the restored record under a higher epoch, so the same `sequence` can be in two copies with two epochs.",
+	"- An ES that stops while it judges a request leaves no entry for it, and the caller has no answer.",
+	"- An entry whose write had an unknown outcome can be in the record although ES answered its caller `decision_record_unavailable`. " +
+		"If it is an admit, ES did not start that run.",
+	"- `time` follows the host's clock, which can step. `sequence` gives the order.",
+	"- A disk that hangs holds the request, past `http.write_timeout_seconds` too.",
+	"- A caller that section 4 accepts can fill the record with requests.",
+	"- The request digest lets a person who has the record and a guess of a whole request body check that guess.",
+	"- A trim leaves the file of the database at its size, and ES uses the room again.",
+	"### Guardrails",
+	"- The record never holds a secret, payload text, a configured literal or matched content. " +
+		"Of the request it holds the artifact digests it names, the trace ID and one of the fixed runtime profile names, and no other text: no environment key or value, argument, annotation, path or unknown field. " +
+		"A message of ES that quotes the request is recorded without the quote.",
+	"- No admission, answer, claim or readiness value reads the record. In admission, ES's code adds entries and has no other use of it.",
+	"- The record is not a public surface: no request field, response field or producer declaration names it, and only the code above tells a caller that it exists.",
+	"- `sequence`, `previous` and the entry's exact bytes are for checking the record. They are no idempotency key, no claim and no proof to a third party.",
+}
+
+// decisionRecordProcedures are the bullets on the record in the operator's
+// section on the installation database.
+var decisionRecordProcedures = []string{
+	"- Read the record of admission decisions with ES stopped, as the user ES runs as: `es state decisions -config <es.json> > <file>`. " +
+		"It writes the entries to standard output as they are stored, the oldest first, one JSON object on each line, and then one line to standard error that names the installation, its epoch, the first and the last entry, and the hash of the last. " +
+		"With `-after <n>` it writes only the entries after number `<n>`, and fails when the record ends before `<n>`. " +
+		"It checks the whole record as it reads, and fails on one that does not add up.",
+	"- Remove old entries only from a record you have printed, and keep that copy on another host. " +
+		"With ES stopped, run `es state trim-decisions -config <es.json> -through <n> -hash <hash>`, which removes the entries up to number `<n>`. " +
+		"`<hash>` is the `previous` value of the entry after `<n>` in your copy. " +
+		"The command removes nothing when entry `<n>` of the record has another hash, so it removes only what you have copied. " +
+		"The newest entry always stays, because the next one names its hash: to remove all others, give the number before the newest entry and the newest entry's `previous` value.",
+	"- The record has room for 1,000,000 entries, and ES deletes none. " +
+		"Full, it takes 1 to 2 GB on the disk that holds `state.dir`, and each start of ES, which reads all of it, takes some seconds longer. " +
+		"Once there is room for fewer than 100,000 more, ES says so in its log, every 1,000 entries. " +
+		"A full record stops every admission until you trim it, and any caller ES serves can fill it.",
+	"- When ES answers `503` `decision_record_unavailable`, its log names the cause on a line that starts with `es decision: ES could not record a decision`. " +
+		"On a full record, trim it. " +
+		"When it says that the outcome of an earlier write is unknown, or names a disk error, free or check the disk that holds `state.dir`, then restart ES. " +
+		"`GET /health` does not look at the record.",
+	"- The database has a format, 2 since it holds the record. " +
+		"The first ES or `es state` command that reads the record and opens a database of format 1 brings it to format 2, and keeps the installation and the floor. " +
+		"An older ES refuses a database of format 2. So before you upgrade ES on a host where you may go back, stop ES and copy the folder. " +
+		"To go back, stop ES, keep the folder of format 2 elsewhere for its record, put the copy in its place, and apply the restore rule above with the older ES.",
+}
+
+func TestTheDecisionRecordContractIsPinned(t *testing.T) {
+	section := compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/contracts.md"), "\n## 5C. ", "\n## 6. ")
+	rest := section
+	for _, want := range decisionRecordContract {
+		after, found := strings.CutPrefix(rest, want)
+		if !found {
+			t.Fatalf("section 5C reads\n%.300s\nwhere the pinned contract says\n%s", rest, want)
+		}
+		rest = strings.TrimPrefix(after, " ")
+	}
+	if rest != "" {
+		t.Fatalf("section 5C goes on with text that is not pinned:\n%.300s", rest)
+	}
+}
+
+func TestTheOperatorsProceduresForTheDecisionRecordArePinned(t *testing.T) {
+	state := compactDocSection(t, mustRead(t, ".docs/system_overview/configuration.md"), "\n### state\n", "\n### Retired Remote Alpha existing-host ES helpers\n")
+	if want := " " + strings.Join(decisionRecordProcedures, " "); !strings.HasSuffix(state, want) {
+		t.Fatalf("the ES state section ends with\n%s\nwant\n%s", state[max(0, len(state)-len(want)):], want)
+	}
+}
+
+// TestTheDocsAroundTheDecisionRecordSayWhatItIs pins what the documents
+// outside section 5C say about the record: the refusal it adds to Prepare and
+// Submit, where the code stores an entry, what the private reliable-submit
+// path must do first, the log line, and how the operator reads it.
+func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
+	contracts := mustRead(t, ".docs/execution_lifecycle/contracts.md")
+	assertContainsAll(t, "Prepare contract", compactDocSection(t, contracts, "\n## 5. Prepare contract\n", "\n## 5A. "),
+		"- No proto-execution state or durable ES execution record is created. The entry in the record of admission decisions (section 5C) says what ES decided and names no run.",
+		"| ES cannot store its decision (section 5C) | `503` | `decision_record_unavailable` |",
+	)
+	assertContainsAll(t, "Submit contract", compactDocSection(t, contracts, "\n## 6. Submit contract\n", "\n## 7. "),
+		"- No durable ES lifecycle record is created. The entry in the record of admission decisions (section 5C) says what ES decided, not what the run does.",
+		"| ES cannot store its decision (section 5C) | `503` | `decision_record_unavailable` |",
+	)
+	assertContainsAll(t, "implementation", compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md")),
+		"| `es/admission/decision_record.go` | What ES puts into its record of admission decisions for one `:prepare` or `:submit`, the refusal when an entry cannot be stored, and the log line of each entry | "+
+			"How the record is stored, checked and trimmed (`es/controlstate/decision.go`), what a run does after its admission, any decision | "+
+			"This keeps every admit and refusal in one record without letting the record decide |",
+		"10. Store the admit in the record of admission decisions (contracts section 5C), then return the `PrepareResult`. "+
+			"When the entry cannot be stored, refuse with `503 decision_record_unavailable`.",
+		"`Prepare` and `Submit` each begin one `decision` (`es/admission/decision_record.go`) and hand it down in the request's context. "+
+			"Each step above names its stage there and adds the facts it has established, so the entry of a refusal says where ES stopped and what it knew by then. "+
+			"`decision.close`, deferred by both, stores the entry of a refusal and turns the answer into `503 decision_record_unavailable` when it cannot. "+
+			"A body that the ES API cannot read as a request reaches the record through `Service.RefuseRequest`.",
+		"Then store the admit, with the run ID, in the record of admission decisions (`decision.admit`, contracts section 5C). "+
+			"When the entry cannot be stored, refuse with `503 decision_record_unavailable`: nothing below happens. "+
+			"A failure of a later step stores a second entry with the same run ID. 10. Derive",
+		"- ES stores each admission decision in its installation database and reads none back to decide anything (`es/controlstate/decision.go`, contracts section 5C). "+
+			"The entries are no run state.",
+		"- No ES-owned checkpoint or terminal decision persistence: the record of admission decisions (section 14) says what ES admitted and refused, not how a run ended",
+	)
+	assertContainsAll(t, "reliable submit commissioning gate", compactText(mustRead(t, ".docs/execution_lifecycle/reliable_submit_operational_handoff.md")),
+		"| `CP-DECISION-RECORD` | Every delivery that ES admits or refuses on this path has an entry in the record of ES's admission decisions (`.docs/execution_lifecycle/contracts.md`, section 5C), the admit before the provider can send the job, and ES admits nothing that it cannot record. "+
+			"Today this path stores no entry. A delivery that a stored claim answers is no admission decision and gets none. |",
+	)
+	assertContainsAll(t, "observability", compactText(mustRead(t, ".docs/system_overview/observability.md")),
+		"ES logs one plain line outside this event model for each entry of its record of admission decisions (`.docs/execution_lifecycle/contracts.md`, section 5C): "+
+			"`es decision: entry <n>, <hash>: <operation>, <outcome>, trace <trace ID>`. When it cannot store an entry it logs `es decision: "+
+			"ES could not record a decision (<operation>, <outcome>, trace <trace ID>): <error>`, and once the record has little room left it logs how much, every 1,000 entries. "+
+			"The lines carry nothing else of the request or the decision: the record is where the decision is kept, and a log line is no decision.",
+	)
+	assertContainsAll(t, "bring-up runbook", compactText(mustRead(t, ".runbooks/system/Governed Execution ES System Bring-Up.md")),
+		"ES keeps its record of every admission decision in the same database: what it admitted and refused for each `:prepare` and `:submit`, and why. "+
+			"Read it with ES stopped, as the account that runs ES: "+
+			"```bash go run ./cmd/es state decisions -config \"${ES_CONFIG}\" > /abs/path/es-decisions.jsonl ``` Expect one JSON object on each line of the file, and on the terminal `es state decisions: installation <id>, epoch <n>: the record has entries 1 to <last> and each names the one before it; printed <count>; entry <last> has the hash sha256:<hash>`, or `the record has no entry` before the first request. "+
+			"ES deletes no entry; [configuration.md](../../.docs/system_overview/configuration.md), ES, \"state\", says how to remove old ones. "+
+			"The first start of an ES that keeps this record changes the format of a database made before it, and an older ES then refuses the database: if you may go back, stop ES and copy the folder before you upgrade.",
+	)
+}

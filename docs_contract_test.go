@@ -3232,7 +3232,7 @@ func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 	)
 	assertContainsAll(t, "current submit handler source", serverSource,
 		"func (s *Server) handleSubmit",
-		"ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r)",
+		"ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r, admission.OperationSubmit)",
 		"result, err := s.service.Submit(ctx, request)",
 	)
 	assertContainsAll(t, "current schema version default source", serviceSource,
@@ -14802,7 +14802,7 @@ func operationalV1RemovalRule(owner string) bool {
 func operationalAdmissionOutcomeRule(owner string) bool {
 	return strings.Contains(owner, "| Retained original: signer not allowed or revoked, artifact revoked, built-in policy denies | `OperationalDenied` | No |") &&
 		strings.Contains(owner, "| Retained evidence does not verify under the current verifier | `OperationalDenied`.") &&
-		strings.Contains(owner, "| First delivery that ordinary resolution refuses, whatever the cause: the rules, an unsupported request or an unavailable dependency | `OperationalUnavailable`. Nothing is stored. | No |") &&
+		strings.Contains(owner, "| First delivery that ordinary resolution refuses, whatever the cause: the rules, an unsupported request or an unavailable dependency | `OperationalUnavailable`. No claim is stored. | No |") &&
 		strings.Contains(owner, "| The context of the call has ended and the admission returned no refusal of its own in this call | `OperationalCanceled`. `OperationalTimeout` where the deadline of the call passes while the provider is asked about the job (below) | No, except while a durable marker is reconciled, where the stored run is returned (below) |") &&
 		strings.Contains(owner, "When the deadline of the call passes while the provider\nis asked about the job, the exchange reports `OperationalTimeout`") &&
 		strings.Contains(owner, "the result is the same\nambiguous one with the run") &&
@@ -15319,7 +15319,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2Contract(t *testing.T) {
 		}
 	}
 
-	wantIDs := []string{"CP-ROLLBACK", "CP-EPOCH", "CP-POLICY-CUSTODY", "CP-NATIVE", "CP-RELEASE", "CP-NOMAD-ACL", "CP-PUBLIC-MAPPING"}
+	wantIDs := []string{"CP-ROLLBACK", "CP-EPOCH", "CP-POLICY-CUSTODY", "CP-NATIVE", "CP-RELEASE", "CP-NOMAD-ACL", "CP-PUBLIC-MAPPING", "CP-DECISION-RECORD"}
 	docIDs := operationalCommissioningPrerequisiteIDs(owner)
 	gateIDs := operationalCommissioningGateIDs(mustRead(t, "es/admission/reliable_submit_guardrails_test.go"))
 	if !slices.Equal(docIDs, wantIDs) || !slices.Equal(gateIDs, wantIDs) {
@@ -15376,7 +15376,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 	for _, tc := range []struct{ name, from, to string }{
 		{"DenialReportedUnavailable", "built-in policy denies | `OperationalDenied` | No |", "built-in policy denies | `OperationalUnavailable` | No |"},
 		{"DenialNotLimitedToRetainedOriginals", "| Retained original: signer not allowed or revoked", "| Signer not allowed or revoked"},
-		{"FirstDeliveryReportedDenied", "an unavailable dependency | `OperationalUnavailable`. Nothing is stored. | No |", "an unavailable dependency | `OperationalDenied`. Nothing is stored. | No |"},
+		{"FirstDeliveryReportedDenied", "an unavailable dependency | `OperationalUnavailable`. No claim is stored. | No |", "an unavailable dependency | `OperationalDenied`. No claim is stored. | No |"},
 		{"CancellationRowDropped", "returned no refusal of its own in this call | `OperationalCanceled`. `OperationalTimeout` where", "returned no refusal of its own in this call | `OperationalUnavailable`. `OperationalTimeout` where"},
 		{"CancelledAnswerNeverReturnsTheRun", "is asked about the job (below) | No, except while a durable marker is reconciled, where the stored run is returned (below) |", "is asked about the job (below) | No |"},
 		{"DeadlineAtTheObservationReportedCanceled", "`OperationalCanceled`. `OperationalTimeout` where the deadline of the call passes while the provider is asked about the job (below) |", "`OperationalCanceled` |"},
@@ -15679,7 +15679,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 			t.Fatalf("prerequisite row anchor count %d", strings.Count(owner, row))
 		}
 		ids := operationalCommissioningPrerequisiteIDs(strings.Replace(owner, row, "| CP-EPOCH (answered) |", 1))
-		if slices.Contains(ids, "CP-EPOCH") || len(ids) != 6 {
+		if slices.Contains(ids, "CP-EPOCH") || len(ids) != 7 {
 			t.Fatalf("a removed prerequisite was still read: %q", ids)
 		}
 	})
@@ -15689,7 +15689,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 			t.Fatalf("prerequisite row anchor count %d", strings.Count(owner, row))
 		}
 		ids := operationalCommissioningPrerequisiteIDs(strings.Replace(owner, row, "| CP-PUBLIC-MAPPING (later) |", 1))
-		if slices.Contains(ids, "CP-PUBLIC-MAPPING") || len(ids) != 6 {
+		if slices.Contains(ids, "CP-PUBLIC-MAPPING") || len(ids) != 7 {
 			t.Fatalf("a removed prerequisite was still read: %q", ids)
 		}
 	})
@@ -15700,7 +15700,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 			t.Fatalf("gate anchor count %d", strings.Count(gate, entry))
 		}
 		ids := operationalCommissioningGateIDs(strings.Replace(gate, entry, "", 1))
-		if slices.Contains(ids, "CP-PUBLIC-MAPPING") || len(ids) != 6 {
+		if slices.Contains(ids, "CP-PUBLIC-MAPPING") || len(ids) != 7 {
 			t.Fatalf("a removed gate prerequisite was still read: %q", ids)
 		}
 	})
@@ -15710,7 +15710,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 			t.Fatalf("prerequisite row anchor count %d", strings.Count(owner, row))
 		}
 		ids := operationalCommissioningPrerequisiteIDs(strings.Replace(owner, row, "| CP-NOMAD-ACL (done by PR #31) |", 1))
-		if slices.Contains(ids, "CP-NOMAD-ACL") || len(ids) != 6 {
+		if slices.Contains(ids, "CP-NOMAD-ACL") || len(ids) != 7 {
 			t.Fatalf("a removed prerequisite was still read: %q", ids)
 		}
 	})
@@ -15721,7 +15721,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 			t.Fatalf("gate anchor count %d", strings.Count(gate, entry))
 		}
 		ids := operationalCommissioningGateIDs(strings.Replace(gate, entry, "", 1))
-		if slices.Contains(ids, "CP-NOMAD-ACL") || len(ids) != 6 {
+		if slices.Contains(ids, "CP-NOMAD-ACL") || len(ids) != 7 {
 			t.Fatalf("a removed gate prerequisite was still read: %q", ids)
 		}
 	})
@@ -15732,7 +15732,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 			t.Fatalf("gate anchor count %d", strings.Count(gate, entry))
 		}
 		ids := operationalCommissioningGateIDs(strings.Replace(gate, entry, "", 1))
-		if slices.Contains(ids, "CP-ROLLBACK") || len(ids) != 6 {
+		if slices.Contains(ids, "CP-ROLLBACK") || len(ids) != 7 {
 			t.Fatalf("a removed gate prerequisite was still read: %q", ids)
 		}
 	})

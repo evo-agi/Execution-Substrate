@@ -138,6 +138,8 @@ func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 		{"submit payload_unavailable", "submit", "503", "payload_unavailable", readinessCategory, readinessRetry + "submit.", "may have started this run"},
 		{"prepare trust_model_unavailable", "prepare", "503", "trust_model_unavailable", readinessCategory, readinessRetry + "prepare.", ""},
 		{"submit trust_model_unavailable", "submit", "503", "trust_model_unavailable", readinessCategory, readinessRetry + "submit.", "may have started this run"},
+		{"prepare decision_record_unavailable", "prepare", "503", "decision_record_unavailable", readinessCategory, readinessRetry + "prepare.", ""},
+		{"submit decision_record_unavailable", "submit", "503", "decision_record_unavailable", readinessCategory, readinessRetry + "submit.", "may have started this run"},
 		{"logs_unavailable", "logs", "409", "logs_unavailable", readinessCategory, logsAdvice, "restore service health"},
 		// Unchanged neighbours: what the registry does not hold, or holds in
 		// a form ES refuses, is still about the artifact, and a refused
@@ -166,9 +168,10 @@ func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		"ES could not read the artifact's payload or aggregate evidence from the artifact registry, or what it read does not match its digest (`503 payload_unavailable`, `503 artifact_evidence_unavailable`), got no trust model it accepts from EGS at prepare or submit (`503 trust_model_unavailable`), or has no logs because the run has not started yet or its logs are gone (`409 logs_unavailable`).",
+		"ES could not read the artifact's payload or aggregate evidence from the artifact registry, or what it read does not match its digest (`503 payload_unavailable`, `503 artifact_evidence_unavailable`), got no trust model it accepts from EGS at prepare or submit (`503 trust_model_unavailable`), could not record its decision (`503 decision_record_unavailable`), or has no logs because the run has not started yet or its logs are gone (`409 logs_unavailable`).",
 		"; for `409 logs_unavailable`, the run's status from `scripts/50_lifecycle.sh`.",
 		"A `503 trust_model_unavailable` answer at submit has started nothing: ES sends the job to Nomad only after its last trust read succeeds. It can have staged the run's files by then: see the staging guidance below this table.",
+		"A `503 decision_record_unavailable` answer has started and staged nothing: `es.log` names the cause on a line that starts with `es decision: ES could not record a decision`. Trim a full record, or free or check the disk that holds `state.dir` and restart ES ([configuration.md](../../.docs/system_overview/configuration.md), ES, \"state\"), then send the request again.",
 		"For `409 logs_unavailable`, the service is fine. The run has not started yet or its logs are gone: check the run's status, and ask again once it runs.",
 	} {
 		if row := bringupMatrixRow(t, readinessCategory); !strings.Contains(row, want) {

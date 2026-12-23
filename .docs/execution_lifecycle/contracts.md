@@ -1215,6 +1215,12 @@ signer key, the type, the runtime profile, the caller and the `config` digest
 say which rule did: at most one rule matches a run. Naming an egress lane here
 waits for WI-4, which gives lanes other than `unrestricted` a meaning.
 
+These fields and stages are all of `v1`. A change of ES that adds one, removes
+one or gives one another meaning writes entries of a new version and gives the
+database a new format, so that an older ES refuses the database instead of
+calling its record damaged. The entries already written keep their version, so
+one record can then have entries of more than one.
+
 ### How the record is kept
 
 - The record is part of ES's installation database
@@ -1229,7 +1235,7 @@ waits for WI-4, which gives lanes other than `unrestricted` a meaning.
   names, so logs kept on another host show a record that was changed or cut
   after them.
 - ES deletes no entry. The record takes 1,000,000 entries, of at most 32 KiB
-  each and usually 1 to 2 KB. Once it has room for fewer than 100,000 more, ES
+  each and usually under 2 KB. Once it has room for fewer than 100,000 more, ES
   says in its log, every 1,000 entries, how much room is left.
 - The owner reads and trims the record with `es state decisions` and `es state
   trim-decisions`, with ES stopped
@@ -1269,6 +1275,9 @@ waits for WI-4, which gives lanes other than `unrestricted` a meaning.
   the same `sequence` can be in two copies with two epochs.
 - An ES that stops while it judges a request leaves no entry for it, and the
   caller has no answer.
+- An entry whose write had an unknown outcome can be in the record although ES
+  answered its caller `decision_record_unavailable`. If it is an admit, ES did
+  not start that run.
 - `time` follows the host's clock, which can step. `sequence` gives the order.
 - A disk that hangs holds the request, past `http.write_timeout_seconds` too.
 - A caller that section 4 accepts can fill the record with requests.

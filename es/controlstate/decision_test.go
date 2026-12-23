@@ -86,7 +86,10 @@ func (c recordConformance) run(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		first := appendTo(t, record, admitted("run-0000000000000001"))
+		first, held, err := record.AppendDecision(ctx, admitted("run-0000000000000001"))
+		if err != nil || held != (DecisionRange{First: 1, Last: 1}) {
+			t.Fatalf("the first entry: %v, range %+v", err, held)
+		}
 		second := appendTo(t, record, refused("artifact_revoked"))
 		if err := record.Close(); err != nil {
 			t.Fatal(err)
@@ -542,7 +545,7 @@ func TestAFullRecordTakesNoEntryUntilItIsTrimmed(t *testing.T) {
 	appendTo(t, store, refused("code_2"))
 	appendTo(t, store, refused("code_3"))
 	for range 2 {
-		if _, _, err := store.AppendDecision(ctx, refused("code_4")); !errors.Is(err, ErrRecordFull) {
+		if _, _, err := store.AppendDecision(ctx, refused("code_4")); !errors.Is(err, ErrRecordFull) || err.Error() != "the record of admission decisions is full: it holds 3 entries" {
 			t.Fatalf("an entry above the limit: %v", err)
 		}
 	}
@@ -585,7 +588,7 @@ func TestAfterAnUnknownCommitTheRecordTakesNoEntryUntilReopened(t *testing.T) {
 		t.Fatalf("an append whose commit failed: %v", err)
 	}
 	failing = false
-	if _, _, err := store.AppendDecision(ctx, refused("later")); !errors.Is(err, ErrCommitUnknown) || !strings.Contains(err.Error(), "until it is opened again") {
+	if _, _, err := store.AppendDecision(ctx, refused("later")); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier entry, so the record takes no further one until it is opened again" {
 		t.Fatalf("an append after an unknown commit: %v", err)
 	}
 	if err := store.Close(); err != nil {
@@ -755,5 +758,38 @@ func TestAnUpgradeKilledAtAnyMomentIsFinishedByTheNextOpen(t *testing.T) {
 		if err := store.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// A record that ES cannot read takes no entry, and says so: an error that is
+// passed over here would admit a request that nothing records.
+func TestARecordThatCannotBeReadTakesNoEntry(t *testing.T) {
+	ctx := context.Background()
+	for _, table := range []string{"es_installation", "es_decision"} {
+		t.Run(table, func(t *testing.T) {
+			dir := newFolder(t)
+			initAt(t, dir, 0)
+			store := openAt(t, dir).(*sqliteStore)
+			first := appendTo(t, store, refused("before"))
+			appendTo(t, store, refused("before"))
+			if _, err := store.conn.ExecContext(ctx, "ALTER TABLE "+table+" RENAME TO gone"); err != nil {
+				t.Fatal(err)
+			}
+			if stored, held, err := store.AppendDecision(ctx, refused("later")); err == nil || errors.Is(err, ErrCommitUnknown) || stored.Sequence != 0 || held != (DecisionRange{}) {
+				t.Errorf("append: %+v, %+v, %v", stored, held, err)
+			}
+			if err := store.Decisions(ctx, 0, func(StoredDecision) error { return nil }); err == nil {
+				t.Error("the record was read")
+			}
+			if table == "es_installation" {
+				return
+			}
+			if held, err := store.DecisionRange(ctx); err == nil || held != (DecisionRange{}) {
+				t.Errorf("range: %+v, %v", held, err)
+			}
+			if held, err := store.TrimDecisions(ctx, 1, first.Hash); err == nil || errors.Is(err, ErrNotInRecord) || held != (DecisionRange{}) {
+				t.Errorf("trim: %+v, %v", held, err)
+			}
+		})
 	}
 }
