@@ -318,8 +318,6 @@ func installCommand(flags *flag.FlagSet) func() (stateWork, error) {
 			signatures = append(signatures, signatureFile{role: role, path: file})
 		}
 		return func(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) error {
-			ctx, cancel := context.WithTimeout(ctx, stateTimeout)
-			defer cancel()
 			document, err := readFile(*path, ownerpolicy.MaxDocumentBytes)
 			if err != nil {
 				return fmt.Errorf("-policy: %w", err)

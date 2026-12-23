@@ -301,20 +301,26 @@ jobs:
       # serves it.
       # ECR Public takes one pull a second from a client that has not signed
       # in, and refused the second pull of a shard with "toomanyrequests:
-      # Rate exceeded", so a pull that fails waits and tries again, five
+      # Rate exceeded". From 2026-12-23 it also refused every pull on some
+      # runners with "toomanyrequests: Data limit exceeded". So each try asks
+      # mirror.gcr.io/library next, Google's cache of Docker Hub images, by
+      # the same digest. Google does not promise to keep an image there, so
+      # it comes second. When both fail, the pull waits and tries again, five
       # tries in all.
       - name: Pull test images by digest
         run: |
           set -euo pipefail
           pull() {
-            local image="public.ecr.aws/docker/library/$1@$2" delay
+            local delay registry
             for delay in 3 6 12 24 0; do
-              if docker pull --quiet "$image"; then
-                docker tag "$image" "$1:$3"
-                return 0
-              fi
+              for registry in public.ecr.aws/docker/library mirror.gcr.io/library; do
+                if docker pull --quiet "$registry/$1@$2"; then
+                  docker tag "$registry/$1@$2" "$1:$3"
+                  return 0
+                fi
+              done
               if [ "$delay" -eq 0 ]; then
-                echo "::error::could not pull $image in five tries" >&2
+                echo "::error::could not pull $1@$2 from either registry in five tries" >&2
                 return 1
               fi
               sleep "$delay"

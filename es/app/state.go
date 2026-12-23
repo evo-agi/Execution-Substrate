@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"strconv"
-	"time"
 
 	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/config"
@@ -152,9 +151,6 @@ const stateUsage = `usage: es state init -config <es.json> -trust-floor <n>
        es state decisions -config <es.json> [-after <n>]
        es state trim-decisions -config <es.json> -through <n> -hash <sha256:...>`
 
-// stateTimeout bounds a command that writes the installation database.
-const stateTimeout = time.Minute
-
 func trustFloorFlag(flags *flag.FlagSet) *string {
 	return flags.String("trust-floor", "", "the highest EGS update_revision ever published for this host, from a record kept off it; 0 on a new host")
 }
@@ -194,8 +190,6 @@ func restoreCommand(flags *flag.FlagSet) func() (stateWork, error) {
 // and prints one line about it.
 func printLine(run func(context.Context, config.Config) (string, error)) stateWork {
 	return func(ctx context.Context, cfg config.Config, stdout, _ io.Writer) error {
-		ctx, cancel := context.WithTimeout(ctx, stateTimeout)
-		defer cancel()
 		line, err := run(ctx, cfg)
 		if err != nil {
 			return err
@@ -260,7 +254,10 @@ func parseNumber(name, text string, least int64, what string) (int64, error) {
 // RunState runs a command of `es state` with the arguments after `es state`,
 // and returns the process's exit code: 0 done, 1 refused, 2 a usage error
 // (.docs/system_overview/configuration.md, "state"). ES must not be running:
-// the installation database is open to one process at a time.
+// the installation database is open to one process at a time. No command has a
+// time limit: each but init reads the whole record of admission decisions, which
+// takes minutes for a large one on a slow disk, and a restore cut short would
+// have to begin again.
 func RunState(args []string, stdout, stderr io.Writer) int {
 	return runCommand("es state", stateUsage, map[string]command{
 		"init":           withConfig(initCommand),

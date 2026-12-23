@@ -125,8 +125,10 @@ values, and pulls the container images that the tests run by reviewed digest.
 It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker
 official images on Amazon ECR Public, which serves them under the same
 digests, and tags each with the name that the tests use.
-ECR Public takes one pull a second from a client that has not signed in, so
-a pull that fails waits and tries again, five tries in all.
+When ECR Public refuses a pull, the step asks `mirror.gcr.io/library`,
+Google's cache of Docker Hub images, for the same digest. When both refuse,
+it waits and tries again, five tries in all. Docker checks what it receives
+against the digest, so neither registry can serve other content.
 It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin
 file that `scripts/72_supported_local_setup.sh` and
 `scripts/73_supported_local_proof.sh` check SPIRE against, so CI and those

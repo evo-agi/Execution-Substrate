@@ -6558,6 +6558,12 @@ The required operator flow for this binary-deployment surface is:
 3. Use `--apply` only after explicit approval and after the helper reports no
    blockers other than `deployment_needed`, with
    `plan.service_identity_matches_current_supported_posture=true`.
+   The backup that apply makes holds the two binaries and not the installation
+   database, and a new ES can bring that database to a format that the old ES
+   refuses (`.docs/system_overview/configuration.md`, ES, "state"). So before
+   apply, stop `es.service`, copy the folder that `state.dir` in `es.json`
+   names, and start `es.service` again: going back to the old binaries needs
+   that copy.
    Check-only and apply both run the payload's three config checks on
    `/etc/execution-substrate/es.json`, `ags.json` and `egs.json` first. Each
    is a thin wrapper around its service's own `config.Load`

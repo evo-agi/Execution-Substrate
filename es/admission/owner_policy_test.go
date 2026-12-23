@@ -304,7 +304,7 @@ func TestAServiceWithoutAnOwnerPolicyPermitsNothing(t *testing.T) {
 }
 
 // An entry names the first rules that permitted an effect and counts the rest.
-func TestTheRecordNamesEightRulesAndCountsTheRest(t *testing.T) {
+func TestTheRecordNamesTheFirstRulesAndCountsTheRest(t *testing.T) {
 	for _, count := range []int{controlstate.MaxDecisionRules, controlstate.MaxDecisionRules + 1, controlstate.MaxDecisionRules + 5} {
 		f := newDecisionFixture(t)
 		rules := ownerpolicytest.Rule("network", "", "use_network")

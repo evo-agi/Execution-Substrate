@@ -1128,8 +1128,8 @@ accepts this record and sets its conditions.
   in the staging folder or sends Nomad the job.
 - A run that ES admitted can still stop before Nomad has confirmed its job. ES
   then stores a second entry with the same `run.id`: outcome `refuse` when ES
-  sent Nomad no job, and `unknown` when it sent the job and Nomad did not
-  confirm it.
+  did not try to send Nomad the job, and `unknown` when it tried and Nomad did
+  not confirm the job, also when ES could not reach Nomad.
 - An admit with no second entry says that ES admitted the run, and no more: ES
   can have stopped in between. Whether the run exists is Nomad's to say.
 - The private reliable-submit path, which has no caller yet, stores no entry.
@@ -1157,10 +1157,10 @@ does not apply is left out:
 | `run` | `id`, the run ID of an admitted `:submit`. |
 | `caller` | The SPIFFE ID of the ES caller of the connection. |
 | `request` | `digest`, the SHA-256 of the exact bytes of the request body, left out when ES did not read the whole body; and `trace_id`, the trace ID in ES's log lines about the request, which the caller can choose. |
-| `artifact` | The artifact to run, once ES has checked the request's fields. `digest` is the one the request names. `evidence_digest` is there once ES has read the evidence. `type`, `publisher`, `signer_key_id` and `network_access` (only when it is true) are there once ES has verified the evidence's signature, and come from the evidence. |
+| `artifact` | The artifact to run, once ES has checked the request's fields. `digest` is the one the request names. `evidence_digest` is there once ES has read the evidence. `type`, `publisher`, `signer_key_id` and `network_access` (only when it is true) are there once ES has verified the evidence's signature, and come from the evidence. The publisher chose the `type`, so ES leaves out one that is not 1 to 128 letters, digits and `.`, `_`, `+`, `/` or `-`: the evidence holds it. |
 | `mounts` | The mount artifacts, each with the fields of `artifact`, in the order of the request, up to the last one ES looked at. Only on a `:submit`. |
 | `runtime_profile` | The runtime profile the run gets. |
-| `policy` | The owner policy, once ES has asked it about the run: its `revision` and `digest` (section 5D), and `permits`, what its rules permitted, in the order ES asked. Each of these has `effect`, which is `run`, `use_network` or `mount`; for a mount `mount`, the digest of the mounted artifact; and `rules`, the ids of the rules that permitted it, at most 8, with the number of the others in `more_rules`. An effect that ES refused is not in it. |
+| `policy` | The owner policy, once ES has asked it about the run: its `revision` and `digest` (section 5D), and `permits`, what its rules permitted, in the order ES asked. Each of these has `effect`, which is `run`, `use_network` or `mount`; for a mount `mount`, the digest of the mounted artifact; and `rules`, the ids of the rules that permitted it, at most 4, with the number of the others in `more_rules`. An effect that ES refused is not in it. |
 | `trust` | The EGS trust model that ES judged by: its `sequence`, and `lists_digest`, the digest of its lists as ES's trust floor keeps it. Left out when ES accepted no answer of EGS for that check. |
 | `config` | `digest`, the SHA-256 of the exact bytes of the `es.json` that ES started with, as `sha256sum` prints it for that file. It does not cover the files that `es.json` names. |
 | `release` | The ES build: `revision`, its git commit, and `executable`, the SHA-256 of its executable. Left out for a build that is not from a clean git checkout, and on macOS. |
@@ -1206,14 +1206,23 @@ one record can have entries of more than one.
 - An entry never changes, and is only added after the newest one. Since each
   entry names the hash of the one before it, an entry cannot be changed, left
   out or put in without changing every later one. ES checks the whole record
-  each time it starts and refuses to start on one that does not add up.
+  each time it starts and refuses to start on one that does not add up. No later
+  entry names the newest one yet: a change to that one shows only beside its hash
+  in the log or in a printed copy.
 - ES writes one log line for each entry: `es decision: entry <n>, <hash>:
   <operation>, <outcome>, trace <trace ID>`. The hash is the one the next entry
   names, so logs kept on another host show a record that was changed or cut
   after them.
 - ES deletes no entry. The record takes 1,000,000 entries, of at most 32 KiB
-  each and usually under 2 KB. Once it has room for fewer than 100,000 more, ES
-  says in its log, every 1,000 entries, how much room is left.
+  each: usually about 1.6 KB, and about 6 KB for a run with eight mounts. Once it
+  has room for fewer than 100,000 more, ES says in its log, every 1,000 entries,
+  how much room is left.
+- No request makes an entry too long. Of what a caller or a publisher chooses, an
+  entry holds only digests and a trace ID, which have a fixed length, and for each
+  artifact a type of at most 128 characters. Of the owner's rules it holds at most
+  4 ids for each effect. It also holds SPIFFE IDs: the owner's SPIRE registrations
+  choose those, and must keep to the 2,048 bytes that the SPIFFE standard allows,
+  because ES does not check that.
 - The owner reads and trims the record with `es state decisions` and `es state
   trim-decisions`, with ES stopped
   (`.docs/system_overview/configuration.md`, ES, "state"). Only the user ES runs
@@ -1263,14 +1272,17 @@ one record can have entries of more than one.
 - A record that ends early, as after the database was restored from a copy, adds
   up as well. It shows only beside a longer copy or a log. After `es state
   restore` the numbers go on from the restored record under a higher epoch, so
-  the same `sequence` can be in two copies with two epochs.
-- An ES that stops while it judges a request leaves no entry for it, and the
-  caller has no answer.
+  the same `sequence` can be in two copies with two epochs. Two restores from one
+  copy give the same epoch: then only the hash tells the entries apart.
+- An ES that stops, or that fails with a Go panic, while it judges a request
+  leaves no entry for it, and the caller has no answer.
 - An entry whose write had an unknown outcome can be in the record although ES
   answered its caller `decision_record_unavailable`. If it is an admit, ES did
   not start that run.
 - `time` follows the host's clock, which can step. `sequence` gives the order.
 - A disk that hangs holds the request, past `http.write_timeout_seconds` too.
+  When the disk goes on, ES goes on: it can start an admitted run whose caller can
+  no longer get the answer.
 - A caller that section 4 accepts can fill the record with requests.
 - The request digest lets a person who has the record and a guess of a whole
   request body check that guess.

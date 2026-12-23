@@ -11,6 +11,10 @@ import (
 	"fmt"
 	"go/ast"
 	"go/types"
+	"io"
+	"maps"
+	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	egscontract "execution-substrate/egs/contract"
@@ -25,6 +30,7 @@ import (
 	"execution-substrate/es/controlstate"
 	"execution-substrate/es/ownerpolicy"
 	"execution-substrate/es/ownerpolicy/ownerpolicytest"
+	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/observability"
 )
 
@@ -101,7 +107,7 @@ type decisionFixture struct {
 
 func newDecisionFixture(t *testing.T) *decisionFixture {
 	t.Helper()
-	f := &decisionFixture{trustRecheckFixture: newTrustRecheckFixture(t), body: []byte(`{"the":"exact bytes of the request"}`)}
+	f := &decisionFixture{trustRecheckFixture: newTrustRecheckFixture(t), body: []byte(" {\"the\":\"exact bytes of the request\"}\r\n")}
 	record, err := controlstate.Open(context.Background(), newTestStateDir(t))
 	if err != nil {
 		t.Fatal(err)
@@ -371,7 +377,7 @@ func TestAnAdmitIsRecordedWithEverythingItRestsOn(t *testing.T) {
 
 // A run that ES admitted and then did not start gets a second entry with its
 // run ID. It is a refusal while ES knows that Nomad has no job, and unknown
-// when Nomad did not confirm the one ES sent.
+// when ES tried to send Nomad the job and Nomad did not confirm it.
 func TestWhatStopsAnAdmittedRunIsRecordedAfterItsAdmit(t *testing.T) {
 	admitted := func(t *testing.T, f *decisionFixture) (controlstate.Decision, controlstate.Decision) {
 		t.Helper()
@@ -430,18 +436,26 @@ func TestWhatStopsAnAdmittedRunIsRecordedAfterItsAdmit(t *testing.T) {
 		after.Trust = nil
 		requireEntries(t, f.record, admit, refusedAt(after, "trust_recheck", refusal.Status, refusal.Code, refusal.Message))
 	})
-	t.Run("nomad", func(t *testing.T) {
-		f := newDecisionFixture(t)
-		f.onNomad("/v1/jobs", func(*http.Request, http.RoundTripper) (*http.Response, error) {
-			return nil, errors.New("the connection broke")
+	for name, answer := range map[string]func() (*http.Response, error){
+		"nomad breaks the connection": func() (*http.Response, error) { return nil, errors.New("the connection broke") },
+		"nomad cannot be reached": func() (*http.Response, error) {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+		},
+		"nomad refuses the job": func() (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("Permission denied"))}, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newDecisionFixture(t)
+			f.onNomad("/v1/jobs", func(*http.Request, http.RoundTripper) (*http.Response, error) { return answer() })
+			_, refusal := f.run(OperationSubmit)
+			assertAdmissionError(t, refusal, http.StatusServiceUnavailable, codeSubmissionFailed)
+			admit, after := admitted(t, f)
+			after = refusedAt(after, "nomad_register", refusal.Status, refusal.Code, refusal.Message)
+			after.Outcome = controlstate.DecisionUnknown
+			requireEntries(t, f.record, admit, after)
 		})
-		_, refusal := f.run(OperationSubmit)
-		assertAdmissionError(t, refusal, http.StatusServiceUnavailable, codeSubmissionFailed)
-		admit, after := admitted(t, f)
-		after = refusedAt(after, "nomad_register", refusal.Status, refusal.Code, refusal.Message)
-		after.Outcome = controlstate.DecisionUnknown
-		requireEntries(t, f.record, admit, after)
-	})
+	}
 }
 
 // scriptedRecord lets a test look at each entry before it is stored, or stop
@@ -708,6 +722,191 @@ func TestTheRecordHoldsNoTextTheCallerChose(t *testing.T) {
 	}
 }
 
+// The check of a digest's form lets white space around it pass. The entry holds
+// the digest alone, so that space brings no text of the caller into the record,
+// and no amount of it keeps a request out.
+func TestTheRecordHoldsADigestWithoutTheSpaceAroundIt(t *testing.T) {
+	for name, space := range map[string]string{
+		"a little": " \t \t\t\n\u2003\u2028\u00a0",
+		"a lot":    strings.Repeat(" ", controlstate.MaxDecisionBytes+1),
+		"escaped":  strings.Repeat("\u2028", controlstate.MaxDecisionBytes/6+1),
+	} {
+		for _, operation := range []string{OperationPrepare, OperationSubmit} {
+			t.Run(name+"/artifact/"+operation, func(t *testing.T) {
+				for _, around := range [][2]string{{space, ""}, {"", space}} {
+					f := newDecisionFixture(t)
+					f.request.Invocation.ArtifactDigest = around[0] + f.request.Invocation.ArtifactDigest + around[1]
+					f.arsFailing("/v1/artifacts/"+f.request.Invocation.ArtifactDigest+"/discovery", http.StatusNotFound)
+					_, refusal := f.run(operation)
+					assertAdmissionError(t, refusal, http.StatusServiceUnavailable, codeArtifactEvidenceUnavailable)
+					requireEntries(t, f.record, refusedAt(f.entry(operation, knowsTrust), "artifact", refusal.Status, refusal.Code, "artifact evidence is unavailable"))
+				}
+			})
+			t.Run(name+"/mount/"+operation, func(t *testing.T) {
+				for _, around := range [][2]string{{space, ""}, {"", space}} {
+					f := newDecisionFixture(t)
+					source := &f.request.Invocation.Mounts[0].Source
+					source.ArtifactDigest = around[0] + source.ArtifactDigest + around[1]
+					runID, refusal := f.run(operation)
+					if refusal != nil {
+						t.Fatal(refusal)
+					}
+					want := f.entry(operation, knowsProfile)
+					if operation == OperationSubmit {
+						want = f.entry(operation, knowsMountPublisher)
+						want.Run = &controlstate.DecisionRun{ID: runID}
+					}
+					requireEntries(t, f.record, want)
+				}
+			})
+		}
+	}
+}
+
+// withType is the fixture's artifact as a publisher would publish it under
+// another type.
+func (f preparedArtifactFixture) withType(t *testing.T, artifactType string) preparedArtifactFixture {
+	t.Helper()
+	identity := f.evidence.Claims.Package.Identity
+	retyped, err := evidence.NewArtifactIdentity(identity.PayloadDigest, artifactType, identity.IntentDigest, identity.PublisherPrincipal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.evidence.Claims.Package.Identity = retyped
+	return f.resealed(t)
+}
+
+// The publisher chooses an artifact's type, and nothing before ES bounds it. No
+// type keeps a decision out of the record or changes ES's answer: an entry
+// leaves out one that is no short name.
+func TestNoArtifactTypeKeepsADecisionOutOfTheRecord(t *testing.T) {
+	for name, artifactType := range map[string]string{
+		"a short name":          "other-type/v1",
+		"longer than the bound": strings.Repeat("x", controlstate.MaxDecisionBytes+1),
+		"control characters":    "x\u009b2J\u202e\n",
+	} {
+		recorded := ""
+		if name == "a short name" {
+			recorded = artifactType
+		}
+		t.Run(name+"/artifact", func(t *testing.T) {
+			for _, operation := range []string{OperationPrepare, OperationSubmit} {
+				f := newDecisionFixture(t)
+				artifact, signed := signedStaticScriptFixture(t)
+				artifact.publicKey, artifact.privateKey = f.artifact.publicKey, f.artifact.privateKey
+				f.artifact = artifact.withType(t, artifactType)
+				f.service.arsClient = newResolvedPlanDependencyClient(t, newSignedPayloadHandler(t, f.artifact, signed))
+				f.request = f.artifact.prepareRequest()
+				f.request.Mode = ExecutionModeAsync
+				_, refusal := f.run(operation)
+				// No workload grant names the other type, and the artifact asks
+				// for network access.
+				assertAdmissionError(t, refusal, http.StatusForbidden, codeNetworkAccessNotGranted)
+				want := refusedAt(f.entry(operation, knowsProfile), "network_grant", refusal.Status, refusal.Code, refusal.Message)
+				want.Artifact.Type = recorded
+				requireEntries(t, f.record, want)
+			}
+		})
+		t.Run(name+"/mount", func(t *testing.T) {
+			f := newDecisionFixture(t)
+			_, signed := signedStaticScriptFixture(t)
+			archive := mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "config.txt", body: []byte("mount 0"), typeflag: '0', mode: 0o644})
+			f.mount = f.mount.withType(t, artifactType)
+			f.service.arsClient = newResolvedPlanDependencyClient(t, newSignedPayloadHandler(t, f.artifact, signed).withMount(f.mount, archive))
+			f.request.Invocation.Mounts[0].Source.ArtifactDigest = f.mount.discovery.Artifact.ArtifactDigest
+			runID, refusal := f.run(OperationSubmit)
+			if refusal != nil {
+				t.Fatal(refusal)
+			}
+			want := f.entry(OperationSubmit, knowsMountPublisher)
+			want.Run = &controlstate.DecisionRun{ID: runID}
+			want.Mounts[0].Type = recorded
+			requireEntries(t, f.record, want)
+		})
+	}
+}
+
+func TestTheRecordedArtifactTypeIsAShortName(t *testing.T) {
+	types := map[string]bool{}
+	for char := range 256 {
+		types[string([]byte{byte(char)})] = strings.IndexByte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+/-", byte(char)) >= 0
+	}
+	maps.Copy(types, map[string]bool{
+		"static-script":               true,
+		"application/vnd.x_Y+json-09": true,
+		strings.Repeat("a", 128):      true,
+		strings.Repeat("a", 129):      false,
+		"":                            false,
+		"two words":                   false,
+		"static-script\n":             false,
+		" static-script":              false,
+		"static-script\nx":            false,
+		"caf\u00e9":                   false,
+	})
+	for artifactType, recorded := range types {
+		d := &decision{known: controlstate.Decision{Artifact: &controlstate.DecisionArtifact{}}}
+		d.evidenceVerified(artifactType, workloadGrantEvidenceFacts{}, false)
+		want := ""
+		if recorded {
+			want = artifactType
+		}
+		if got := d.known.Artifact.Type; got != want {
+			t.Errorf("the type %.20q of %d bytes is recorded as %.20q", artifactType, len(artifactType), got)
+		}
+	}
+}
+
+// The longest entry that a request can make fits the record: eight mounts,
+// every part at its longest, each effect permitted by every rule the owner's
+// policy can hold, in the second entry of a run, which is longer than its
+// admit. The SPIFFE standard limits an ID to 2,048 bytes, and the owner's SPIRE
+// registrations keep to that.
+func TestTheLongestEntryFitsTheRecord(t *testing.T) {
+	f := newDecisionFixture(t)
+	longestID := "spiffe://" + strings.Repeat("i", 2048-len("spiffe://"))
+	facts := workloadGrantEvidenceFacts{publisherPrincipal: longestID, signerKeyID: strings.Repeat("k", esconfig.MaxWorkloadGrantMatchValueBytes)}
+	judge := func(d *decision) {
+		d.evidenceRead(labeledDigest("e1"))
+		d.evidenceVerified(strings.Repeat("t", 128), facts, true)
+		if d.judged().Type == "" {
+			t.Fatal("control: the longest type is left out")
+		}
+	}
+	d := &decision{record: f.record, known: f.entry(OperationSubmit, knowsProfile)}
+	d.known.Caller = longestID
+	d.artifact(labeledDigest("a1"))
+	judge(d)
+	for range maxRuntimeMounts {
+		d.mount(labeledDigest("a1"))
+		judge(d)
+	}
+	rules := make([]string, ownerpolicy.MaxRules)
+	for i := range rules {
+		rules[i] = fmt.Sprintf("%064d", i)
+	}
+	d.askOwner(&ownerpolicy.Policy{Revision: math.MaxInt64})
+	d.permitted(ownerpolicy.EffectRun, "", rules)
+	d.permitted(ownerpolicy.EffectUseNetwork, "", rules)
+	for range maxRuntimeMounts {
+		d.permitted(ownerpolicy.EffectMount, labeledDigest("a1"), rules)
+	}
+	if refusal := d.admit(f.context(), executionLocator{RunID: "run-" + strings.Repeat("0", 32)}); refusal != nil {
+		t.Fatalf("the admit: %+v", refusal)
+	}
+	d.notConfirmed()
+	refusal := &Error{Status: http.StatusServiceUnavailable, Code: strings.Repeat("c", 64), Message: strings.Repeat("m", 512)}
+	d.close(f.context(), &refusal)
+	if entries := recordedEntries(t, f.record); len(entries) != 2 || entries[1].Outcome != controlstate.DecisionUnknown {
+		t.Fatalf("the record holds %d entries, want the admit and what followed it", len(entries))
+	}
+	if err := f.record.Decisions(context.Background(), 1, func(stored controlstate.StoredDecision) error {
+		t.Logf("the longest entry has %d bytes", len(stored.Entry))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // NewService opens the record in the installation database and names the
 // configuration and the build in it. No path makes a Service for the API
 // without one.
@@ -741,7 +940,8 @@ func TestNewServiceRecordsIntoTheInstallationDatabase(t *testing.T) {
 		Caller:    testGrantCaller,
 		Request:   controlstate.DecisionRequest{Digest: controlstate.DigestText(sha256.Sum256([]byte("not a request")))},
 		// A Config made without a file has no digest, and a test build no
-		// release.
+		// release unless it was built with git information.
+		Release: decisionReleaseOf(service.operationalRelease),
 	})
 }
 

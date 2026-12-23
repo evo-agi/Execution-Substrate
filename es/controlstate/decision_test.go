@@ -200,8 +200,10 @@ func (c recordConformance) run(t *testing.T) {
 			_, _, err := record.AppendDecision(ctx, decision)
 			if err == nil || errors.Is(err, ErrCommitUnknown) {
 				t.Errorf("%s: %v", name, err)
-			} else if name == "too long" && !strings.HasSuffix(err.Error(), " bytes long, and the record takes at most 32768") {
-				t.Errorf("%s: %v", name, err)
+			} else if name == "too long" {
+				if !errors.Is(err, ErrDecisionTooLong) || errors.Is(err, ErrUnavailable) || !regexp.MustCompile(`^the entry is too long for the record of admission decisions: it has 3[0-9]{4} bytes, and the record takes at most 32768$`).MatchString(err.Error()) {
+					t.Errorf("%s: %v", name, err)
+				}
 			}
 		}
 		if held, err := record.DecisionRange(ctx); err != nil || held.Count() != 0 {
@@ -653,8 +655,10 @@ func TestAfterAnUnknownCommitTheRecordTakesNoEntryUntilReopened(t *testing.T) {
 		t.Fatalf("an append whose commit failed: %v", err)
 	}
 	failing = false
-	if _, _, err := store.AppendDecision(ctx, refused("later")); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier entry, so the record takes no further one until it is opened again" {
-		t.Fatalf("an append after an unknown commit: %v", err)
+	for range 3 {
+		if _, _, err := store.AppendDecision(ctx, refused("later")); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier entry, so the record takes no further one until it is opened again" {
+			t.Fatalf("an append after an unknown commit: %v", err)
+		}
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)

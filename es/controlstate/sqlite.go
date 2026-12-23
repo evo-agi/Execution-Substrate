@@ -974,7 +974,7 @@ func syncFolder(dir string) error {
 }
 
 func isOwnError(err error) bool {
-	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown, ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed, ErrRecordFull, ErrNotInRecord} {
+	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown, ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed, ErrRecordFull, ErrDecisionTooLong, ErrNotInRecord} {
 		if errors.Is(err, own) {
 			return true
 		}

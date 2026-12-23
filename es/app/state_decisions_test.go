@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"reflect"
@@ -29,7 +32,8 @@ func digestOf(content []byte) string {
 // record as `es state decisions` prints it once ES has stopped.
 func TestARunningESRecordsItsAnswersToPrepareAndSubmit(t *testing.T) {
 	stack := startStack(t, stackOptions{})
-	prepare := buildPrepareRequestBody(t, stack)
+	// The digest is of the bytes as sent, white space around the JSON too.
+	prepare := []byte("\n " + string(buildPrepareRequestBody(t, stack)) + " \n")
 	unknown := buildPrepareRequest(t, stack, func(request *admission.PrepareRequest) { request.Invocation.OutputID = "another" })
 	malformed := []byte(`{"schema_version":"v1"`)
 	unknownField := []byte(`{"schema_version":"v1","CANARY_9f3e":true}`)
@@ -128,6 +132,9 @@ func TestARunningESRecordsItsAnswersToPrepareAndSubmit(t *testing.T) {
 			t.Errorf("entry %d: %s", i+1, text)
 		}
 		got.Artifact, got.Trust = nil, nil
+		// A test binary names a release only when it was built with git
+		// information.
+		got.Release = nil
 		if !reflect.DeepEqual(got, want[i]) {
 			t.Errorf("entry %d: %+v\nwant %+v", i+1, got, want[i])
 		}
@@ -151,6 +158,34 @@ func installedOwnerPolicy(t *testing.T, dir string) []byte {
 	}
 	_, document, _ := chain.Current()
 	return document
+}
+
+// A command of `es state` or `es policy` runs until it is done. Each but init
+// reads the whole record, es state restore twice, which takes minutes for a
+// full one on a slow disk: with a limit of one minute restore failed, each time
+// that the file was not in memory.
+func TestNoCommandHasATimeLimit(t *testing.T) {
+	background := 0
+	for _, name := range []string{"commands.go", "policy.go", "state.go"} {
+		file, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(file, func(node ast.Node) bool {
+			if selector, ok := node.(*ast.SelectorExpr); ok {
+				switch used := selector.Sel.Name; {
+				case strings.HasPrefix(used, "WithTimeout"), strings.HasPrefix(used, "WithDeadline"), used == "AfterFunc", used == "NewTimer":
+					t.Errorf("%s uses %s", name, used)
+				case used == "Background":
+					background++
+				}
+			}
+			return true
+		})
+	}
+	if background != 1 {
+		t.Errorf("control: the commands make %d contexts, want the one that runCommand hands each command", background)
+	}
 }
 
 // decisionStateDir is an es.json whose installation database holds count
