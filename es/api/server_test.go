@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 	"testing"
 
 	"execution-substrate/es/admission"
+	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/callerauth/callerauthtest"
 )
 
@@ -1437,6 +1440,78 @@ func TestHealthReportsReadinessFromStartedTrustAndRegistry(t *testing.T) {
 				t.Fatalf("health answer = %s, want %v", recorder.Body.String(), want)
 			}
 		})
+	}
+}
+
+func TestNewServerCopiesAllowedCallerPathPrefixes(t *testing.T) {
+	prefixes := make([]string, 1, 2)
+	prefixes[0] = "operator/local"
+	server := NewServer(fakeLifecycleService{}, "bootstrap-ca", prefixes, func() bool { return true })
+	prefixes[0] = "service/control-plane"
+	prefixes = append(prefixes, "service/control-plane/provider")
+	for _, tc := range []struct {
+		caller string
+		want   int
+	}{
+		{"operator/local", http.StatusOK},
+		{"service/control-plane", http.StatusForbidden},
+		{"service/control-plane/provider", http.StatusForbidden},
+	} {
+		recorder := httptest.NewRecorder()
+		server.Handler().ServeHTTP(recorder, lifecycleRequestWithCaller(http.MethodGet, "/v1/executions:contract", tc.caller))
+		if recorder.Code != tc.want {
+			t.Fatalf("caller %q answered %d %q, want %d", tc.caller, recorder.Code, recorder.Body.String(), tc.want)
+		}
+	}
+}
+
+func TestNewServerCopiesNamespaceIssuerList(t *testing.T) {
+	credential := callerauthtest.IssueCredential(t, callerauthtest.RuntimeIssuer, callerauthtest.LeafProfile{}, callerauthtest.SPIFFEID("operator/local"))
+	sum := sha256.Sum256(credential.CA.Raw)
+	digest := hex.EncodeToString(sum[:])
+	bound, err := callerauth.ParseNamespaceIssuer("operator", digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := callerauth.ParseNamespaceIssuer("service", digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuers := make([]callerauth.NamespaceIssuer, 1, 2)
+	issuers[0] = bound
+	server := NewServer(fakeLifecycleService{}, "bootstrap-ca", []string{"operator/local"}, func() bool { return true }, issuers...)
+	issuers[0] = other
+	issuers = append(issuers, other)
+	response := callerauthtest.ServeConnection(t, server.Handler(), http.MethodGet, "/v1/executions:contract", "", credential)
+	if response.Code != http.StatusOK {
+		t.Fatalf("caller under the copied namespace issuer got %d %q, want 200", response.Code, response.Body.String())
+	}
+}
+
+func TestNewServerUsesLiveServiceAndStartedProbe(t *testing.T) {
+	started := false
+	service := &fakeLifecycleService{healthSnapshot: admission.HealthSnapshot{TrustModelLoaded: true, ArtifactRegistryHealthy: true}}
+	server := NewServer(service, "bootstrap-ca", []string{"operator/local"}, func() bool { return started })
+	health := func() (string, bool) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		server.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/health", nil))
+		var got HealthResponse
+		if err := json.Unmarshal(recorder.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode health answer %q: %v", recorder.Body.String(), err)
+		}
+		return got.Status, got.Ready
+	}
+	if status, ready := health(); status != "unhealthy" || ready {
+		t.Fatalf("health before start = %q %t, want unhealthy false", status, ready)
+	}
+	started = true
+	if status, ready := health(); status != "healthy" || !ready {
+		t.Fatalf("health after start = %q %t, want healthy true", status, ready)
+	}
+	service.healthSnapshot = admission.HealthSnapshot{TrustModelLoaded: true}
+	if status, ready := health(); status != "unhealthy" || ready {
+		t.Fatalf("health after service change = %q %t, want unhealthy false", status, ready)
 	}
 }
 
