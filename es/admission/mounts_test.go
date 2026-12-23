@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -421,6 +422,66 @@ func TestResolveRuntimeMountsEnforcesMountBudgetsAndErrorMapping(t *testing.T) {
 	if err != nil || len(plans) != 2 {
 		t.Fatalf("two 5 MiB compressed mounts = %d plans, %+v; want accepted", len(plans), err)
 	}
+	t.Run("mount digest whitespace resolves to canonical plan digest", func(t *testing.T) {
+		service, fixture := serve(t, mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "config", body: []byte("x"), typeflag: tar.TypeReg, mode: 0o644}))
+		padded := " \t" + fixture.discovery.Artifact.ArtifactDigest + "\n"
+		plans, _, _, err := service.resolveRuntimeMounts(context.Background(), fixture.trustModel, mounts(1, padded))
+		if err != nil || len(plans) != 1 || plans[0].artifactDigest != fixture.discovery.Artifact.ArtifactDigest || plans[0].verifiedArtifactDigest != fixture.discovery.Artifact.ArtifactDigest || plans[0].payloadDigest != fixture.discovery.Payload.Digest {
+			t.Fatalf("padded mount digest plan = %+v, %+v; want canonical digests", plans, err)
+		}
+	})
+}
+
+func TestResolveRuntimeMountCompressedBudgetBoundaries(t *testing.T) {
+	base := newPreparedArtifactFixture(t)
+	responses := map[string]http.HandlerFunc{}
+	register := func(archive []byte) string {
+		fixture := base.withPayload(t, archive)
+		digest := fixture.discovery.Artifact.ArtifactDigest
+		responses["/v1/artifacts/"+digest+"/discovery"] = func(w http.ResponseWriter, _ *http.Request) {
+			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
+		}
+		responses["/v1/blobs/"+fixture.discovery.Evidence.Digest+":json"] = func(w http.ResponseWriter, _ *http.Request) { writeJSONResponse(t, w, http.StatusOK, fixture.evidence) }
+		responses["/v1/blobs/"+fixture.discovery.Payload.Digest+":bytes"] = func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(archive) }
+		return digest
+	}
+	digest8 := register(mustRuntimeMountArchiveOfSize(t, 8<<20))
+	digest8Plus1 := register(make([]byte, 8<<20+1))
+	digest4 := register(mustRuntimeMountArchiveOfSize(t, 4<<20))
+	digest4Plus1 := register(mustRuntimeMountArchiveOfSize(t, 4<<20+1))
+	log := newARSRequestLog()
+	service := base.service()
+	service.arsClient = newResolvedPlanDependencyClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.record(r.URL.Path)
+		respond, ok := responses[r.URL.Path]
+		if !ok {
+			t.Fatalf("unexpected ARS path %q", r.URL.Path)
+		}
+		respond(w, r)
+	}))
+	resolve := func(digests ...string) ([]resolvedMountPlan, *Error) {
+		mounts := make([]RuntimeMount, len(digests))
+		for index, digest := range digests {
+			mounts[index] = RuntimeMount{Source: MountSource{ArtifactDigest: digest}, TargetPath: fmt.Sprintf("/execution/mounts/m%d", index), ReadOnly: true}
+		}
+		plans, _, _, err := service.resolveRuntimeMounts(context.Background(), base.trustModel, mounts)
+		return plans, err
+	}
+	if plans, err := resolve(digest8, digest8, digest8, digest8); err != nil || len(plans) != 4 {
+		t.Fatalf("exactly 32 MiB compressed mounts = %d plans, %+v; want accepted", len(plans), err)
+	}
+	_, err := resolve(digest8, digest8, digest8, digest4, digest4Plus1)
+	assertFixedPublicError(t, err, http.StatusConflict, codeMountArtifactInvalid, "mount payloads exceed the total size limit")
+	before := log.requests()
+	_, err = resolve(digest8, digest8, digest8, digest8, digest8)
+	assertFixedPublicError(t, err, http.StatusConflict, codeMountArtifactInvalid, "mount payloads exceed the total size limit")
+	if got := log.requests() - before; got != 4*3 {
+		t.Fatalf("after four 8 MiB mounts, the over-budget mount made %d ARS reads, want 12", got)
+	}
+	_, err = resolve(digest8, digest8, digest8, digest8Plus1)
+	assertFixedPublicError(t, err, http.StatusConflict, codeMountArtifactInvalid, "mount payload exceeds the per-mount size limit")
+	_, err = resolve(digest8, digest8, digest4, digest4Plus1, digest8)
+	assertFixedPublicError(t, err, http.StatusConflict, codeMountArtifactInvalid, "mount payloads exceed the total size limit")
 }
 
 func TestRuntimeMountArchiveMaterializerDoesNotReparseCompressedBytes(t *testing.T) {
@@ -1113,4 +1174,46 @@ func mustRuntimeMountArchiveWithDeclaredSize(t *testing.T, declaredSize int64) [
 		t.Fatal("close oversized gzip writer failed")
 	}
 	return archive.Bytes()
+}
+
+func mustRuntimeMountArchiveOfSize(t *testing.T, size int64) []byte {
+	t.Helper()
+	const margin = 60000
+	body := make([]byte, int(size-margin))
+	if _, err := rand.Read(body); err != nil {
+		t.Fatal(err)
+	}
+	var tarStream bytes.Buffer
+	writer := tar.NewWriter(&tarStream)
+	if err := writer.WriteHeader(&tar.Header{Name: "blob", Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	compress := func(extra []byte) []byte {
+		var out bytes.Buffer
+		gzipWriter := gzip.NewWriter(&out)
+		gzipWriter.Header.Extra = extra
+		if _, err := gzipWriter.Write(tarStream.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := gzipWriter.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return out.Bytes()
+	}
+	base := compress(nil)
+	extra := int(size) - len(base) - 2
+	if extra < 0 || extra > 0xffff {
+		t.Fatalf("archive size %d cannot be reached from %d (%d extra bytes)", size, len(base), extra)
+	}
+	archive := compress(make([]byte, extra))
+	if int64(len(archive)) != size {
+		t.Fatalf("archive size = %d, want %d", len(archive), size)
+	}
+	return archive
 }
