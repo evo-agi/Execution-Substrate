@@ -469,6 +469,7 @@ Purpose:
 - Re-derive policy ownership across EGS and the services that remain. CGS is retired (Workstream D decision record), so no duty goes to it and its code is removed.
 - Decide what belongs to trust publication, what belongs to authorization, and what belongs nowhere in the long-term architecture.
 - Reassess the remaining policy/trust ownership seams. The current `id.conf` policy model and authorize DTO are CGS's and go with it.
+- Give ES an admission policy the owner sets: rules in Cedar that the owner signs and ES evaluates itself, and an ES-owned record of each admit and each refusal. None of it is implemented; its conditions, and what stays excluded, are in the Workstream D decision record.
 
 Target files and packages:
 
@@ -476,6 +477,7 @@ Target files and packages:
 - `egs/contract/`
 - `egs/sign/`
 - `cgs/api/`, `cgs/policy/`, `cgs/config/`, `cgs/app/` and `cmd/cgs`, to remove them
+- `es/admission/`, for ES's own admission policy
 
 Success condition:
 
@@ -483,6 +485,7 @@ Success condition:
 - EGS no longer carries accidental compatibility behavior without documented ownership, and CGS is removed.
 - The current `id.conf` and authorize shape are removed with CGS. Until then they stay CGS v1 compatibility, as D1b and D1d keep them.
 - ES can consume policy and authorization outputs through designed contracts rather than through legacy compatibility DTOs.
+- ES admits a run only under rules the owner signed, and keeps a record of each admission decision.
 
 Dependencies:
 

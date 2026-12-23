@@ -134,7 +134,7 @@ and SVID material. ES must not expose raw SPIRE socket access to workloads as
 public ES grammar. `EXEC_WORKLOAD_IDENTITY_ENDPOINT` remains the
 workload-facing identity endpoint contract rather than raw SPIRE socket
 access. Runtime identity and Vault handoff evidence remains non-authoritative
-and redacted. CP may consume runtime identity/Vault handoff evidence, but CP
+and redacted. A client may consume runtime identity/Vault handoff evidence, but
 does not own credential acquisition, Vault tokens, SPIRE identity issuance, or
 ES runtime handoff boundaries. IM and Maintenance Agent may report
 diagnostics/readiness/status, but do not own runtime identity or Vault

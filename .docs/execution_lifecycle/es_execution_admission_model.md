@@ -173,8 +173,9 @@ evidence.
 - C3 is the focused tests/docs guardrail slice for retained-result and
   `authority_handoff` boundaries. C3 is guardrail work, not runtime redesign.
   C3 pins that retained result bundles remain ES-owned opaque output artifacts
-  and that CP may materialize, review, checkpoint, and finalize retained result
-  contents semantically, but CP does not own the retained bundle as run-control
+  and that a client may materialize, review, checkpoint, and finalize retained
+  result contents semantically, but does not own the retained bundle as
+  run-control
   state. Retained result references, paths, manifests, archives, `.out`
   copies, and materialized workspaces are evidence/projection or
   implementation detail, not orchestration authority.
@@ -208,8 +209,8 @@ evidence.
   socket access to workloads as public ES grammar.
   `EXEC_WORKLOAD_IDENTITY_ENDPOINT` remains the workload-facing identity
   endpoint contract rather than raw SPIRE socket access. Runtime identity and
-  Vault handoff evidence remains non-authoritative and redacted. CP may
-  consume runtime identity/Vault handoff evidence, but CP does not own
+  Vault handoff evidence remains non-authoritative and redacted. A client may
+  consume runtime identity/Vault handoff evidence, but does not own
   credential acquisition, Vault tokens, SPIRE identity issuance, or ES runtime
   handoff boundaries. IM and Maintenance Agent may report
   diagnostics/readiness/status, but do not own runtime identity or Vault
@@ -233,8 +234,8 @@ evidence.
   must not be newly sanitized, interpreted, or promoted into authority.
 - C6 is ES Admission Policy Layer v0. C6 is a Workstream C admission
   extension, not the Workstream D CGS/EGS policy-language redesign. ES owns
-  final admission policy for ES-bound executions. Control Plane may later
-  preflight or render ES policy decisions, but CP is not the final ES
+  final admission policy for ES-bound executions. A client may preflight or
+  render ES policy decisions, but no client is the final ES
   admission gate. IM remains readiness, provenance, and diagnostics only.
   C6 adds a small ES-local, replaceable policy-evaluation seam in the shared
   `:prepare`/`:submit` admission path with typed context, decision, policy ID,
@@ -246,8 +247,11 @@ evidence.
   If required policy input cannot be safely inspected, ES fails closed with
   reason code `admission_policy_input_unavailable` and safe message
   `admission policy input unavailable`.
-  The policy claim is only that ES rejects selected destructive shell-pattern
-  content in inspected static-script payload text surfaces during admission.
+  The policy claim is only that ES refuses two spellings of one destructive
+  shell command in the text of one file, the package's top-level `entrypoint`.
+  That is not protection: other spellings of the command pass, for example
+  with its flags written apart, and so does the command in any other file. The
+  reason code and the message name more than the policy checks.
   It is not universal malware detection, complete command sandboxing, proof
   that all destructive behavior is impossible, production endpoint security
   proof, runtime identity or Vault proof, IM support-bundle proof, public/demo
@@ -276,7 +280,9 @@ evidence.
   external evaluator service, user-defined reason code, user-defined API
   message, CGS `id.conf` reuse, CP policy input, or request-supplied policy
   entry is added. Denials remain redacted and must not expose the configured
-  literal, matched content, or raw payload text.
+  literal, matched content, or raw payload text. This policy is not protection
+  either: it compares exact text in the same one file, so a script that does
+  the same with other text passes.
 - The workload-grant follow-up to C6 is decided in Workstream F slice F1
   (`.docs/system_overview/runtime_identity_handoff.md`, section 11). It adds
   two built-in ES policies that read owner grants from ES deployment/admin
@@ -482,9 +488,9 @@ evidence.
   coordination, credential truth, approval truth, or CP lifecycle state.
 - ES retained results remain opaque output bundles. They do not become CP
   checkpoint, review, finalization, or orchestration state.
-- ES-retained result bundles remain opaque output artifacts owned by ES; CP
-  may materialize, review, and finalize their contents semantically, but CP
-  does not own the retained bundle as run-control state.
+- ES-retained result bundles remain opaque output artifacts owned by ES; a client
+  may materialize, review, and finalize their contents semantically, but does not
+  own the retained bundle as run-control state.
 
 ## 3. Surface classes used here
 
@@ -712,7 +718,7 @@ remain outside this candidate.
 | --- | --- | --- |
 | Long-term request DTO and submit receipt vocabulary | `reopened seam` | The reliable keyed-submit public opt-in/versioning tranche selects the shape class for the future reliable submit path: existing `POST /v1/executions:submit` route, additive narrow reliable-submit producer sub-contract, producer preflight plus structural body discrimination, and a submit-specific reliable request family distinct from `PrepareRequest`. The private reliable request schema `execution-substrate.reliable-submit-request/v1` and nested `reliable_submit.contract = execution-substrate.reliable-submit/v1` are selected for the private request shape; the public keyed request names both in `schema` objects instead. Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public outcome and error vocabulary, the recovery mode (resend, no query route) and most of the 202 answer's fields; the receipt's fields stay open there (section 17); none of them is implemented yet. |
 | Long-term role of `POST /v1/executions:prepare` | `reopened seam` | `:prepare` remains active today, but whether it survives unchanged as part of a later public execution model remains open. |
-| Long-term ES admission policy model | `reopened seam` | C6 proves only a replaceable ES-owned policy seam and one built-in bounded content policy. It does not settle a broad policy language, customer policy distribution, CGS/EGS policy redesign, external policy service, audit model, or durable policy-decision store. |
+| Long-term ES admission policy model | `reopened seam` | C6 proves only a replaceable ES-owned policy seam and one built-in bounded content policy. The [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record) accepts three additions, each in its own change: Cedar rules that ES evaluates itself, rules that the owner signs and an ES-owned record of each admission decision, which may come while ES still decides by v0; none of them is implemented. What that record leaves open stays open, and so do customer policy distribution, CGS/EGS policy redesign and the audit model. An external policy service stays excluded. |
 | Runtime-profile selection vocabulary and whether it remains annotation based | `reopened seam` | The current annotation plus profile name are compatibility edges, not the final ES runtime-selection model. |
 | Lifecycle vocabulary beyond the current projection | `reopened seam` | Current public status remains centered on the bounded Nomad-backed projection; any richer lifecycle vocabulary must be re-derived before becoming public contract. |
 | Internal execution-locator and projected-allocation policies | `reopened seam` | `run_id -> exec-<run_id>` and latest-allocation selection remain active current-slice lookup mechanics, not settled lifecycle architecture. |
@@ -730,7 +736,11 @@ remain outside this candidate.
   scheduler metadata creation, or proto-run state.
 - Do not let ES Admission Policy Layer v0 become OPA/Rego, a DSL, customer
   regex config, CGS `id.conf`, signed policy bundles, external policy
-  decision service, or durable policy-decision storage by drift.
+  decision service, or durable policy-decision storage by drift. What the
+  Workstream D decision record accepts comes in its own changes and under that
+  record's conditions. The stored record of ES's admission decisions is one of
+  these: it may come while ES still decides by v0, and then records v0's
+  decisions.
 - Do not let configurable inputs for built-in ES policies become evaluator
   injection, arbitrary regex/glob/shell-expression configuration,
   customer-authored policy bundles, request-supplied entries, CP-defined ES
@@ -746,6 +756,8 @@ remain outside this candidate.
   detection, complete command sandboxing, endpoint security, independent
   audit, public/demo readiness, runtime identity/Vault proof, IM
   support-bundle proof, or Control Plane prompt/workspace semantics.
+- Do not describe either content policy as protection, and do not count a
+  script as checked because a content policy admitted it.
 - Do not include raw payload text or matched content in API responses, logs,
   docs, test names, test failure helpers, reports, traces, retained bundles,
   support bundles, or generated artifacts.

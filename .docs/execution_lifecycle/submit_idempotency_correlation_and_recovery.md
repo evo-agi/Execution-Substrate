@@ -1403,7 +1403,11 @@ A refusal that stores nothing speaks for that delivery only. ES reads a stored
 claim before it judges a request again, so a caller that sends one delivery of
 a key at a time gets the key's stored outcome on every resend; a caller that
 sends the same key concurrently waits for every answer before it uses a new
-key.
+key. "Stored" here means stored as a claim. The record of admission decisions
+that the
+[Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
+accepts, which is not implemented, holds no claim, and ES judges no delivery by
+it.
 
 ### Declaration, request and configuration
 

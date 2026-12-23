@@ -67,10 +67,15 @@ Those absences are current facts, not design commitments.
   ARS support tuple grammar as ES public grammar.
 - ES-owned admission, submission, lifecycle projection, runtime-profile, runtime-identity, retained-result, and readiness semantics are defined by this repository's planning and boundary docs.
 - ES Admission Policy Layer v0 is ES-owned final admission policy for ES-bound
-  executions. It is local to ES admission and does not make CP the final ES
+  executions. It is local to ES admission and does not make a client the final ES
   gate, make IM policy/run/runtime authority, or import CGS `id.conf`,
   OPA/Rego, a DSL, customer regex config, signed policy bundles, an external
-  policy service, or durable policy-decision storage into ES.
+  policy service, or durable policy-decision storage into ES. The
+  [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
+  accepts three additions, each in its own change: Cedar rules that ES
+  evaluates itself, rules that the owner signs and an ES-owned record of each
+  admission decision, which may come while ES still decides by v0. None of
+  them is implemented, and an external policy service stays excluded.
 - For Workstream C0, ES owns the public admission model, prepare model, submit
   model, Nomad-backed lifecycle projection, retained opaque result bundles,
   runtime-profile compatibility, runtime-boundary handoff semantics, and
@@ -547,8 +552,9 @@ current SPIFFE allowlist behavior continues.
 - C3 is the focused tests/docs guardrail slice for retained-result and
   `authority_handoff` boundaries. C3 is guardrail work, not runtime redesign.
   C3 pins that retained result bundles remain ES-owned opaque output artifacts
-  and that CP may materialize, review, checkpoint, and finalize retained result
-  contents semantically, but CP does not own the retained bundle as run-control
+  and that a client may materialize, review, checkpoint, and finalize retained
+  result contents semantically, but does not own the retained bundle as
+  run-control
   state. Retained result references, paths, manifests, archives, `.out`
   copies, and materialized workspaces are evidence/projection or
   implementation detail, not orchestration authority.
@@ -582,8 +588,8 @@ current SPIFFE allowlist behavior continues.
   socket access to workloads as public ES grammar.
   `EXEC_WORKLOAD_IDENTITY_ENDPOINT` remains the workload-facing identity
   endpoint contract rather than raw SPIRE socket access. Runtime identity and
-  Vault handoff evidence remains non-authoritative and redacted. CP may
-  consume runtime identity/Vault handoff evidence, but CP does not own
+  Vault handoff evidence remains non-authoritative and redacted. A client may
+  consume runtime identity/Vault handoff evidence, but does not own
   credential acquisition, Vault tokens, SPIRE identity issuance, or ES runtime
   handoff boundaries. IM and Maintenance Agent may report
   diagnostics/readiness/status, but do not own runtime identity or Vault
@@ -613,9 +619,9 @@ current SPIFFE allowlist behavior continues.
   making helper/root/Nomad task-user/SPIRE traversal/reserved-path surfaces
   final generalized architecture.
 - ES retained-result storage closes the current terminal-output gap for real clients without making stdout logs a fake result contract and without making ES a Control Plane state store.
-- ES-retained result bundles remain opaque output artifacts owned by ES; CP
-  may materialize, review, and finalize their contents semantically, but CP
-  does not own the retained bundle as run-control state.
+- ES-retained result bundles remain opaque output artifacts owned by ES; a client
+  may materialize, review, and finalize their contents semantically, but does not
+  own the retained bundle as run-control state.
 - ES now relies only on the narrower shared execution/runtime inputs it actually enforces: runtime env allowlist, declared mount targets, required capabilities, `target_platform`, and `network_access`.
 - The current `verification.derivation_attestation.*` and
   `verification.workload_identity_binding.*` config/startup verifier shapes are
@@ -688,6 +694,7 @@ current SPIFFE allowlist behavior continues.
 **Reopened seams**
 
 - The long-term ES request model and package-resolution shape
+- The long-term ES admission policy model
 - The current division between prepare-time composition and submit-time execution
 - Submit idempotency, submit correlation, and recovery: the target contract is
   ES-owned, current no-key submit remains current behavior, and future
@@ -906,7 +913,7 @@ These layers can create coupling pressure without owning domain responsibilities
 
 - ARS storage, registration, and discoverability shape, including the current runtime-facing discovery record, secondary descriptor support path, and index contract
 - AGS publication responsibility shape and its relationship to shared signed fact assembly
-- ES admission surface and runtime package boundary, including prepare/submit partitioning and package-resolution assumptions
+- ES admission surface and runtime package boundary, including prepare/submit partitioning, the admission policy model and package-resolution assumptions
 - EGS policy-publication shape, especially the current trust model form
 - ES runtime identity handoff surface, including reserved runtime workspace conventions
 - The role of `internal/contracts/evidence` in cross-boundary coupling

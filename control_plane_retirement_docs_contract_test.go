@@ -9,6 +9,8 @@ import "testing"
 // or setup path changes them here and in the document together.
 var retirementSentences = map[string][]string{
 	".docs/execution_lifecycle/contracts.md": {
+		"A client may consume and interpret retrieved bytes semantically, but ES storage layout, retention mechanics, and result availability do not become a client's materialization, checkpoint, review, finalization, or run-control state.",
+		"A client may preflight or render ES policy decisions, but no client is the final ES gate.",
 		"\"id\": \"release-bot-default\", \"publisher_principal\": \"spiffe://execution.internal/service/release-bot\", \"caller_principal\": \"spiffe://execution.internal/service/release-bot\", \"signer_key_id\": \"<AGS evidence signing key ID>\", \"artifact_type\": \"static-script\", \"runtime_profile\": \"static-script/default\", \"workload_identity\": \"codex-agent\", \"egress_lane\": \"unrestricted\"",
 		"It keeps `POST /v1/executions:submit` as the ES-owned async handoff through Nomad, keeps the submit receipt bounded and free of Control Plane attempt/review/checkpoint/finalization/intervention, approval, hold/resume/reject, Temporal, or workflow grammar, keeps `lifecycle_projection.source=nomad` with an opaque same-run read-coordination `revision`, and preserves current status/logs/result/cancel compatibility.",
 		"The `execution_substrate.runtime_profile` annotation remains preserved unless an explicit migration/versioning plan exists.",
@@ -37,6 +39,7 @@ var retirementSentences = map[string][]string{
 		"The private `preparedAdmission` aggregate gains fixed ordinary-formatting redaction and ordinary `{}` JSON.",
 	},
 	".docs/execution_lifecycle/es_execution_admission_model.md": {
+		"A client may preflight or render ES policy decisions, but no client is the final ES admission gate.",
 		"It answers only the questions needed to keep ES public admission, execution handoff, lifecycle projection, retained-result ownership, runtime handoff, and current client compatibility explicit for the current governed execution path.",
 		"It proves `POST /v1/executions:submit` remains the ES-owned async execution handoff through Nomad, the receipt remains bounded and free of Control Plane attempt/review/checkpoint/finalization/intervention, approval, hold/resume/reject, Temporal, or workflow grammar, `authority_handoff` remains non-secret handoff evidence only, `lifecycle_projection` remains Nomad-backed with `source=nomad` and an opaque same-run read-coordination `revision`, and current status/logs/result/cancel compatibility remains unchanged.",
 		"The `execution_substrate.runtime_profile` annotation remains preserved unless an explicit migration/versioning plan exists.",
@@ -151,6 +154,7 @@ var retirementSentences = map[string][]string{
 		"ES Workstream A/B/C planning boundaries, no parallel ES scheduler/lifecycle store, Bridge dry-run/no-mutation, Maintenance versus coding-lease separation, and all no-secret/raw-material rules remain intact;",
 	},
 	".docs/system_overview/remote_supported_host_alpha.md": {
+		"A client may consume runtime identity/Vault handoff evidence, but does not own credential acquisition, Vault tokens, SPIRE identity issuance, or ES runtime handoff boundaries.",
 		"It extends Alpha 0.2 with a fixture-driven readiness report that combined Control Plane profile diagnostics, now retired with Control Plane, and Infrastructure Manager remote-doctor output; it does not change ES runtime semantics.",
 		"The direct client-to-AGS/ES HTTPS+mTLS boundary is a bounded alpha acceptance posture.",
 		"The current `execution_substrate.runtime_profile` annotation, producer contract version, outcome evidence, lifecycle projection, retained-result behavior, and authority handoff remain unchanged.",
