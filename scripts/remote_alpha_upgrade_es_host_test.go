@@ -177,6 +177,12 @@ case "$1" in
       elif [[ -e "$s/inactive-$u" ]]; then echo inactive; else echo active; fi
     done ;;
   show)
+    # unit-<service> holds what systemctl show says of vault, spire-server or
+    # spire-agent in place of a running unit that starts at boot.
+    case "$2" in vault|spire-server|spire-agent)
+      if [[ -e "$s/unit-$2" ]]; then cat "$s/unit-$2"; else printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'; fi
+      exit 0 ;;
+    esac
     printf 'User=%s\n' "$(cat "$s/es-user" 2>/dev/null || echo es)"
     printf 'ExecStart={ path=/usr/local/lib/execution-substrate/bin/es ; argv[]=%s ; ignore_errors=no }\n' \
       "$(cat "$s/es-argv" 2>/dev/null || echo '/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json')" ;;
@@ -899,6 +905,12 @@ func modeOf(t *testing.T, path string) os.FileMode {
 	return st.Mode().Perm()
 }
 
+// identityService sets what systemd says of vault, spire-server or
+// spire-agent.
+func (h *upgradeHost) identityService(service, load, active, enabled string) {
+	h.mark("unit-"+service, fmt.Sprintf("LoadState=%s\nActiveState=%s\nUnitFileState=%s\n", load, active, enabled))
+}
+
 // onlyReads fails when the calls since the last clearCalls stopped or
 // started a service or ran the ACL setup.
 func onlyReads(t *testing.T, h *upgradeHost, label string) {
@@ -1232,7 +1244,29 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		}, "retained_result_key", "exactly 32 bytes"},
 
 		// Services and Nomad.
-		{"a service is down", func(h *upgradeHost) { h.mark("inactive-vault", "") }, "services", "not every service is active"},
+		{"a service is down", func(h *upgradeHost) { h.mark("inactive-egs", "") }, "services", "not every service is active"},
+		{"Vault stopped by itself", func(h *upgradeHost) {
+			h.identityService("vault", "loaded", "inactive", "enabled")
+		}, "services", "SPIRE and Vault are neither all on nor all switched off (vault: inactive and enabled, spire-server: active, spire-agent: active); " +
+			"run sudo scripts/remote_alpha_identity_services.sh off --apply"},
+		{"only the SPIRE agent is switched off", func(h *upgradeHost) {
+			h.identityService("spire-agent", "loaded", "inactive", "disabled")
+		}, "services", "(vault: active, spire-server: active, spire-agent: switched off)"},
+		{"Vault runs although it is disabled", func(h *upgradeHost) {
+			h.identityService("vault", "loaded", "active", "disabled")
+			h.identityService("spire-server", "loaded", "inactive", "disabled")
+			h.identityService("spire-agent", "loaded", "inactive", "disabled")
+		}, "services", "(vault: active and disabled, spire-server: switched off, spire-agent: switched off)"},
+		{"a switched off Vault had failed", func(h *upgradeHost) {
+			for _, service := range []string{"vault", "spire-server", "spire-agent"} {
+				h.identityService(service, "loaded", "failed", "disabled")
+			}
+		}, "services", "(vault: failed and disabled, spire-server: failed and disabled, spire-agent: failed and disabled)"},
+		{"systemd says nothing of SPIRE and Vault", func(h *upgradeHost) {
+			for _, service := range []string{"vault", "spire-server", "spire-agent"} {
+				h.mark("unit-"+service, "")
+			}
+		}, "services", "(vault: unknown and unknown, spire-server: unknown and unknown, spire-agent: unknown and unknown)"},
 		{"es.service runs ES as root", func(h *upgradeHost) { h.mark("es-user", "root") }, "es_unit", "runs as 'root'"},
 		{"es.service starts another binary", func(h *upgradeHost) {
 			h.mark("es-argv", "/opt/es -config /etc/execution-substrate/es.json")
@@ -1866,6 +1900,138 @@ func TestRemoteAlphaUpgradeESRollbackFailuresAreReported(t *testing.T) {
 		onlyReads(t, h, "a refused rollback")
 		assertRestored(t, migrated, h.snapshot())
 	})
+}
+
+// TestRemoteAlphaUpgradeESWithSPIREAndVaultSwitchedOff: ES needs neither, so
+// check and apply go on without them and say that they are switched off. The
+// ES in a backup may need them: rollback asks for them before a service stops.
+func TestRemoteAlphaUpgradeESWithSPIREAndVaultSwitchedOff(t *testing.T) {
+	helper := buildESConfigCheck(t)
+	services := []string{"vault", "spire-server", "spire-agent"}
+	set := func(h *upgradeHost, load, active, enabled string) {
+		for _, service := range services {
+			h.identityService(service, load, active, enabled)
+		}
+	}
+	says := func(t *testing.T, what string, report any, want ...string) {
+		t.Helper()
+		states := report.(map[string]any)
+		for i, service := range services {
+			if states[service] != want[i] {
+				t.Errorf("%s: %s is %v, want %q", what, service, states[service], want[i])
+			}
+		}
+		if states["es"] != "active" || states["docker"] != "active" {
+			t.Errorf("%s: %v", what, states)
+		}
+	}
+
+	t.Run("a host without them, or without one of them", func(t *testing.T) {
+		h := newUpgradeHost(t, helper)
+		set(h, "not-found", "inactive", "")
+		report, stderr, code := h.check()
+		if code != 0 {
+			t.Fatalf("check of a host without SPIRE and Vault: exit %d: %s", code, stderr)
+		}
+		says(t, "none of them", report["services"], "absent", "absent", "absent")
+		h.identityService("vault", "loaded", "active", "enabled")
+		if report, stderr, code = h.check(); code != 0 {
+			t.Fatalf("check of a host with only Vault: exit %d: %s", code, stderr)
+		}
+		says(t, "only Vault", report["services"], "active", "absent", "absent")
+	})
+
+	h := newUpgradeHost(t, helper)
+	set(h, "loaded", "inactive", "disabled")
+	report, stderr, code := h.check()
+	if code != 0 || report["result"] != "ready" {
+		t.Fatalf("check: exit %d, result %v: %s", code, report["result"], stderr)
+	}
+	says(t, "check", report["services"], "switched off", "switched off", "switched off")
+	if _, stderr, code := h.apply(); code != 0 {
+		t.Fatalf("apply exited %d: %s", code, stderr)
+	}
+	backupDir, summary := readSummary(t, h)
+	says(t, "apply", summary["after"].(map[string]any)["services"], "switched off", "switched off", "switched off")
+
+	// The backup's es.json names the SPIRE agent's socket.
+	const refusal = "the ES in this backup gives its runs a SPIRE identity, and SPIRE and Vault are not all on; " +
+		"run sudo scripts/remote_alpha_identity_services.sh on --apply first; nothing was changed"
+	migrated := h.snapshot()
+	for _, off := range services {
+		set(h, "loaded", "active", "enabled")
+		h.identityService(off, "loaded", "inactive", "disabled")
+		h.clearCalls()
+		if _, stderr, code := h.run("rollback", "--backup-dir", backupDir); code != 1 || !strings.Contains(stderr, refusal) {
+			t.Fatalf("rollback with %s switched off: exit %d: %s", off, code, stderr)
+		}
+		onlyReads(t, h, "a refused rollback")
+		assertRestored(t, migrated, h.snapshot())
+	}
+	set(h, "loaded", "active", "enabled")
+	stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+	if code != 0 {
+		t.Fatalf("rollback with SPIRE and Vault on: exit %d: %s", code, stderr)
+	}
+	if !strings.Contains(mustRead(t, h.path("etc/execution-substrate/es.json")), "spire_workload_api_socket_path") {
+		t.Fatal("rollback did not put the older es.json back")
+	}
+	if !strings.Contains(stdout, `"spire-agent": "active"`) {
+		t.Fatalf("rollback does not report the SPIRE agent: %s", stdout)
+	}
+
+	// A backup of an ES that gives its runs no identity needs neither.
+	h = newUpgradeHost(t, helper)
+	if _, stderr, code := h.apply(); code != 0 {
+		t.Fatalf("apply exited %d: %s", code, stderr)
+	}
+	backupDir, _ = readSummary(t, h)
+	set(h, "loaded", "inactive", "disabled")
+	dropSPIRESocketFromBackup(t, backupDir)
+	if stdout, stderr, code = h.run("rollback", "--backup-dir", backupDir); code != 0 {
+		t.Fatalf("rollback to an ES without identities: exit %d: %s", code, stderr)
+	}
+	if !strings.Contains(stdout, `"spire-agent": "switched off"`) {
+		t.Fatalf("rollback does not say that the SPIRE agent is switched off: %s", stdout)
+	}
+}
+
+// dropSPIRESocketFromBackup makes a backup hold an es.json without the
+// SPIRE agent's socket, as the backup of a later ES does.
+func dropSPIRESocketFromBackup(t *testing.T, backupDir string) {
+	t.Helper()
+	manifestPath := filepath.Join(backupDir, "manifest.json")
+	var manifest map[string]any
+	if err := json.Unmarshal([]byte(mustRead(t, manifestPath)), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range manifest["files"].([]any) {
+		entry := item.(map[string]any)
+		if !strings.HasSuffix(entry["path"].(string), "/es.json") {
+			continue
+		}
+		copyPath := filepath.Join(backupDir, "files", entry["copy"].(string))
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(mustRead(t, copyPath)), &doc); err != nil {
+			t.Fatal(err)
+		}
+		delete(doc["execution"].(map[string]any), "spire_workload_api_socket_path")
+		data, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(copyPath, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		entry["sha256"], entry["size"] = fmt.Sprintf("%x", sha256.Sum256(data)), len(data)
+	}
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // freeLoopbackPorts returns n TCP ports on 127.0.0.1 that were free a

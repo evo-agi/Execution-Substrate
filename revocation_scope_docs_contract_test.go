@@ -240,6 +240,7 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 		`state = run(["systemctl", "is-active", name]).stdout.strip()`,
 		`raise Refusal(f"{name} is {state!r} after systemctl stop")`,
 		`proc = run(["systemctl", "is-active", *SERVICES])`,
+		`proc = run(["systemctl", "show", service, "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState"])`,
 		`proc = run(["systemctl", "show", "es.service", "-p", "User", "-p", "ExecStart"])`,
 		`run(["systemctl", "start", "nomad"], timeout=120, check=True)`,
 		`run(["systemctl", "start", "nomad"], timeout=120, check=True)`,

@@ -899,7 +899,10 @@ STORE_ID = "remote-alpha"
 KEY_ID = "k1"
 BACKUP_ROOT = "/var/backups/execution-substrate-es-upgrade"
 ES_USER = "es"
-SERVICES = ("ars", "ags", "egs", "es", "vault", "spire-server", "spire-agent", "nomad", "docker")
+SERVICES = ("ars", "ags", "egs", "es", "nomad", "docker")
+# No ES run has a workload identity, so ES needs none of these.
+# scripts/remote_alpha_identity_services.sh switches them off and on as one.
+IDENTITY_SERVICES = ("vault", "spire-server", "spire-agent")
 PAYLOAD_FILES = ("es", "es-runtime-support", "esconfigcheck")
 PAYLOAD_PACKAGES = {"es": "./cmd/es", "es-runtime-support": "./cmd/es-runtime-support",
                     "esconfigcheck": "./scripts/internal/esconfigcheck"}
@@ -1179,6 +1182,40 @@ def healthy(result):
 def services_active():
     proc = run(["systemctl", "is-active", *SERVICES])
     return dict(zip(SERVICES, proc.stdout.split()))
+
+
+def identity_services():
+    """The state of each of IDENTITY_SERVICES: active (and started at boot),
+    switched off (stopped and not started at boot), absent, or what systemd
+    says. Stopped but still started at boot is not switched off: something
+    else stopped it."""
+    states = {}
+    for service in IDENTITY_SERVICES:
+        proc = run(["systemctl", "show", service, "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState"])
+        props = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+        active, enabled = props.get("ActiveState") or "unknown", props.get("UnitFileState") or "unknown"
+        if props.get("LoadState") == "not-found":
+            states[service] = "absent"
+        elif (active, enabled) == ("active", "enabled"):
+            states[service] = "active"
+        elif (active, enabled) == ("inactive", "disabled"):
+            states[service] = "switched off"
+        else:
+            states[service] = f"{active} and {enabled}"
+    return states
+
+
+def service_states():
+    return {**services_active(), **identity_services()}
+
+
+def identity_services_problem(states):
+    """Why SPIRE and Vault are neither on nor switched off as one, or None."""
+    found = {states[service] for service in IDENTITY_SERVICES} - {"absent"}
+    if found in (set(), {"active"}, {"switched off"}):
+        return None
+    return ("SPIRE and Vault are neither all on nor all switched off (" + ", ".join(f"{s}: {states[s]}" for s in IDENTITY_SERVICES)
+            + "); run sudo scripts/remote_alpha_identity_services.sh off --apply")
 
 
 def es_unit_problems():
@@ -1529,10 +1566,13 @@ def inspect_host(payload_dir, commit):
     if shape is None:
         block("shape", "the host is in no shape this upgrade knows; it takes locked-http to https: " + describe_parts(parts))
 
-    active = services_active()
-    report["services"] = active
+    active, identity = services_active(), identity_services()
+    report["services"] = {**active, **identity}
     if len(active) != len(SERVICES) or any(state != "active" for state in active.values()):
         block("services", "not every service is active")
+    problem = identity_services_problem(identity)
+    if problem:
+        block("services", problem)
     for problem in es_unit_problems():
         block("es_unit", problem)
     try:
@@ -1888,7 +1928,7 @@ def restore_host(backup_dir, log):
 def health_after_restore():
     try:
         ok = wait_for(lambda: healthy(service_health()), ES_WAIT_SECONDS)
-        return bool(ok), {"services": services_active(), "health": service_health()}
+        return bool(ok), {"services": service_states(), "health": service_health()}
     except Exception as exc:  # noqa: BLE001 - reported, never raised
         return False, {"error": str(exc)}
 
@@ -2017,11 +2057,23 @@ def cmd_apply(args):
         write_summary(summary_path, report)
         say(json.dumps(report, indent=2, sort_keys=True))
         raise Refusal(f"apply failed; result {report['result']}; summary {summary_path}")
-    report["after"] = {"services": services_active(), "health": service_health()}
+    report["after"] = {"services": service_states(), "health": service_health()}
     report["output_lost"] = OUTPUT["lost"]
     write_summary(summary_path, report)
     say(json.dumps(report, indent=2, sort_keys=True))
     log("summary written to " + summary_path)
+
+
+def refuse_without_spire(manifest, backup_dir):
+    """Refuse a restore of an ES that mounts the SPIRE agent's socket into its
+    runs while SPIRE or Vault is off. Reads only; raises Refusal."""
+    copies = [e["copy"] for e in manifest["files"] if e["exists"] and e["path"] == host(ES_CONFIG)]
+    for copy in copies:
+        execution = json.loads(read_regular_file(os.path.join(backup_dir, "files", copy))[0]).get("execution")
+        if isinstance(execution, dict) and "spire_workload_api_socket_path" in execution \
+                and any(state != "active" for state in identity_services().values()):
+            raise Refusal("the ES in this backup gives its runs a SPIRE identity, and SPIRE and Vault are not all on; "
+                          "run sudo scripts/remote_alpha_identity_services.sh on --apply first; nothing was changed")
 
 
 def cmd_rollback(args):
@@ -2034,7 +2086,9 @@ def cmd_rollback(args):
     # CA from its binding or admit a revoked name (apply's own rollback
     # cannot: apply refuses a box with a binding, holds the lock from its first
     # read, and its backup is its own).
-    refuse_split_trust(load_backup(args.backup_dir), args.backup_dir)
+    manifest = load_backup(args.backup_dir)
+    refuse_split_trust(manifest, args.backup_dir)
+    refuse_without_spire(manifest, args.backup_dir)
     result = restore_host(args.backup_dir, say)
     ok, after = health_after_restore()
     say(json.dumps({"restored": result, "after": after}, indent=2, sort_keys=True))
