@@ -257,8 +257,11 @@ evidence.
   If required policy input cannot be safely inspected, ES fails closed with
   reason code `admission_policy_input_unavailable` and safe message
   `admission policy input unavailable`.
-  The policy claim is only that ES rejects selected destructive shell-pattern
-  content in inspected static-script payload text surfaces during admission.
+  The policy claim is only that ES refuses two spellings of one destructive
+  shell command in the text of one file, the package's top-level `entrypoint`.
+  That is not protection: another spelling of the command passes, and so does
+  the command in any other file. The reason code and the message name more
+  than the policy checks.
   It is not universal malware detection, complete command sandboxing, proof
   that all destructive behavior is impossible, production endpoint security
   proof, runtime identity or Vault proof, IM support-bundle proof, public/demo
@@ -287,7 +290,9 @@ evidence.
   external evaluator service, user-defined reason code, user-defined API
   message, CGS `id.conf` reuse, CP policy input, or request-supplied policy
   entry is added. Denials remain redacted and must not expose the configured
-  literal, matched content, or raw payload text.
+  literal, matched content, or raw payload text. This policy is not protection
+  either: it compares exact text in the same one file, so a script that does
+  the same with other text passes.
 - The workload-grant follow-up to C6 is decided in Workstream F slice F1
   (`.docs/system_overview/runtime_identity_handoff.md`, section 11). It adds
   two built-in ES policies that read owner grants from ES deployment/admin
@@ -744,7 +749,7 @@ remain outside this candidate.
 | --- | --- | --- |
 | Long-term request DTO and submit receipt vocabulary | `reopened seam` | The reliable keyed-submit public opt-in/versioning tranche selects the shape class for the future reliable submit path: existing `POST /v1/executions:submit` route, additive narrow reliable-submit producer sub-contract, producer preflight plus structural body discrimination, and a submit-specific reliable request family distinct from `PrepareRequest`. The private reliable request schema `execution-substrate.reliable-submit-request/v1` and nested `reliable_submit.contract = execution-substrate.reliable-submit/v1` are selected for the private request shape; the public keyed request names both in `schema` objects instead. Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public outcome and error vocabulary, the recovery mode (resend, no query route) and most of the 202 answer's fields; the receipt's fields stay open there (section 17); none of them is implemented yet. |
 | Long-term role of `POST /v1/executions:prepare` | `reopened seam` | `:prepare` remains active today, but whether it survives unchanged as part of a later public execution model remains open. |
-| Long-term ES admission policy model | `reopened seam` | C6 proves only a replaceable ES-owned policy seam and one built-in bounded content policy. It does not settle a broad policy language, customer policy distribution, CGS/EGS policy redesign, external policy service, audit model, or durable policy-decision store. |
+| Long-term ES admission policy model | `reopened seam` | C6 proves only a replaceable ES-owned policy seam and one built-in bounded content policy. For the layer that replaces it, the [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record) accepts Cedar rules that ES evaluates itself, rules that the owner signs and an ES-owned record of each admission decision; none of them is implemented. What that record leaves open stays open, and so do customer policy distribution, CGS/EGS policy redesign and the audit model. An external policy service stays excluded. |
 | Runtime-profile selection vocabulary and whether it remains annotation based | `reopened seam` | The current annotation plus profile name are compatibility edges, not the final ES runtime-selection model. |
 | Lifecycle vocabulary beyond the current projection | `reopened seam` | Current public status remains centered on the bounded Nomad-backed projection; any richer lifecycle vocabulary must be re-derived before becoming public contract. |
 | Internal execution-locator and projected-allocation policies | `reopened seam` | `run_id -> exec-<run_id>` and latest-allocation selection remain active current-slice lookup mechanics, not settled lifecycle architecture. |
@@ -764,7 +769,9 @@ remain outside this candidate.
   scheduler metadata creation, or proto-run state.
 - Do not let ES Admission Policy Layer v0 become OPA/Rego, a DSL, customer
   regex config, CGS `id.conf`, signed policy bundles, external policy
-  decision service, or durable policy-decision storage by drift.
+  decision service, or durable policy-decision storage by drift. What the
+  Workstream D decision record accepts comes with the layer that replaces v0,
+  in its own changes and under that record's conditions.
 - Do not let configurable inputs for built-in ES policies become evaluator
   injection, arbitrary regex/glob/shell-expression configuration,
   customer-authored policy bundles, request-supplied entries, CP-defined ES
@@ -780,6 +787,8 @@ remain outside this candidate.
   detection, complete command sandboxing, endpoint security, independent
   audit, public/demo readiness, runtime identity/Vault proof, IM
   support-bundle proof, or Control Plane prompt/workspace semantics.
+- Do not describe either content policy as protection, and do not count a
+  script as checked because a content policy admitted it.
 - Do not include raw payload text or matched content in API responses, logs,
   docs, test names, test failure helpers, reports, traces, retained bundles,
   support bundles, or generated artifacts.
