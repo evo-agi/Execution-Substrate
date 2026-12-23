@@ -9144,10 +9144,10 @@ the key order is kept. A config that needs no change is not written at all.
 - ARS recorded a failed sync since the host started: `/run/ars/ars-sync-state`
   holds anything but 4096 spaces (a missing or an empty record is none). Such
   an ARS must not write before the host reboots, and an older build does not
-  read the record. This refuses AGS and EGS too: their upgrade or rollback can
-  start ES, and with it ARS, which ES requires. Reboot the host first. The
-  upgrade reads this record only, not the markers ARS also leaves beside its
-  blobs and its index.
+  read the record. This refuses AGS and EGS too: a run for EGS can start ES,
+  and with it ARS, which ES requires, and none of the three is changed on a
+  host that has to reboot first. Reboot the host first. The upgrade reads this
+  record only, not the markers ARS also leaves beside its blobs and its index.
 
 For ARS they also refuse a host where:
 
@@ -9333,17 +9333,18 @@ and `check` say how to go on: note what changed in the file, put the backup's
 copy back by hand, roll back again, and then make that change again. It
 refuses a backup whose last result is `rolled_back`, `rolled_back_unhealthy`
 or `rolled_back_reboot`. It refuses to roll any of the three back while ARS's
-record names a failed sync (above): that could start an older ARS, which would
-write again before the reboot. The rollback that `apply` makes itself does not
-wait for that, since an ARS that stopped its writes is not ready and is then
-what failed: it keeps ARS stopped (above), and `check` names the record from
-then on. It requires what `apply`'s rollback requires, of the services that
-were ready before the upgrade (`ready_dependents`) or when the rollback
-started. It writes `rollback-started.json` (with an ID) before it changes
-anything and its report, with the same ID, to `rollback.json` when it ends;
-`check` names a rollback that recorded no end, or that ended
-`rollback_failed`, until a later rollback of that folder ends otherwise or,
-once the host is settled by hand, the folder is moved out of the backup root.
+record names a failed sync (above): a rollback of ARS or EGS could start an
+older ARS, which would write again before the reboot. The rollback that
+`apply` makes itself does not wait for that, since an ARS that stopped its
+writes is not ready and is then what failed: it keeps ARS stopped (above), and
+`check` names the record from then on. It requires what `apply`'s rollback
+requires, of the services that were ready before the upgrade
+(`ready_dependents`) or when the rollback started. It writes
+`rollback-started.json` (with an ID) before it changes anything and its
+report, with the same ID, to `rollback.json` when it ends; `check` names a
+rollback that recorded no end, or that ended `rollback_failed`, until a later
+rollback of that folder ends otherwise or, once the host is settled by hand,
+the folder is moved out of the backup root.
 
 Copies of `ars.json` and `ags.json` made before the upgrade, such as an
 ES-upgrade backup or a recovery archive, list `operator`, which the upgraded
