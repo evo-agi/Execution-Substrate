@@ -3006,7 +3006,7 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 		// custody leaves it nil, and the admission write reads it twice.
 		{"OperationalCustody", "admissionCommit", map[string]int{
 			storeHandoff + "OpenProvisionedOperationalCustody|zero-initializer":  1,
-			storeAdmission + "OperationalCustody.operationalAdmissionWrite|read": 2,
+			storeAdmission + "OperationalCustody.operationalAdmissionWrite|read": 1,
 		}},
 	}
 	validateObject := func(views []typedProductionView, inventory fieldInventory) error {

@@ -12,6 +12,22 @@ import (
 	"testing"
 )
 
+func sqliteStoreOf(store claimStore) *sqliteClaimStore {
+	s, ok := store.(*sqliteClaimStore)
+	if !ok {
+		panic("test expected SQLite claim store")
+	}
+	return s
+}
+
+func (c *PrivateReplayCustody) sqliteStore() *sqliteClaimStore {
+	return sqliteStoreOf(c.store)
+}
+
+func (c *PrivateReplayProgressCustody) sqliteStore() *sqliteClaimStore {
+	return sqliteStoreOf(c.custody.store)
+}
+
 func mustOpenSQLiteClaimStore(t *testing.T, path string) *sqliteClaimStore {
 	t.Helper()
 	store, err := openSQLiteClaimStore(context.Background(), sqliteClaimStoreOptions{path: path})
@@ -58,6 +74,12 @@ func TestSQLiteClaimStoreConformance(t *testing.T) {
 			t.Helper()
 			path := sqliteTestPath(t, "state", "reliable-submit.sqlite3")
 			store := mustOpenLegacyV2ClaimStore(t, path)
+			return sqliteClaimStoreConformanceHandle(t, path, store)
+		},
+		openCurrent: func(t *testing.T) claimStoreConformanceHandle {
+			t.Helper()
+			path := sqliteTestPath(t, "current", "reliable-submit.sqlite3")
+			store := mustOpenSQLiteClaimStore(t, path)
 			return sqliteClaimStoreConformanceHandle(t, path, store)
 		},
 	})

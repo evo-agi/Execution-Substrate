@@ -128,7 +128,7 @@ func newUncommissionedOperationalStoreFixture(t *testing.T, root string) *operat
 	}{
 		{keys.bindingID, 1, keys.bindingFP}, {keys.envelopeID, 2, keys.envelopeFP},
 	} {
-		if _, err := synthetic.store.db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", k.id, k.p, k.fp[:]); err != nil {
+		if _, err := synthetic.sqliteStore().db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", k.id, k.p, k.fp[:]); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -654,7 +654,7 @@ func TestOperationalHandoffHeldWriterExcludesPrestage(t *testing.T) {
 		if k != OperationalApplied {
 			t.Fatal("intent")
 		}
-		writer, err := other.base.store.checkedConn(ctx)
+		writer, err := other.base.sqliteStore().checkedConn(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -699,7 +699,7 @@ func testOperationalReservationAndObjectBudget(t *testing.T) {
 			t.Fatal("operational reservation crossed the aggregate limit")
 		}
 		var count int
-		if err := f.c.base.store.db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&count); err != nil || count != 32 {
+		if err := f.c.base.sqliteStore().db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&count); err != nil || count != 32 {
 			t.Fatalf("ledger count=%d error=%v", count, err)
 		}
 		entries, err := os.ReadDir(filepath.Join(f.root, "objects", "v1"))
@@ -732,7 +732,7 @@ func testOperationalReservationAndObjectBudget(t *testing.T) {
 					t.Fatalf("changed retained names count=%d error=%v", len(entries), err)
 				}
 				var charged int
-				if err := f.c.base.store.db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&charged); err != nil || charged != 1 {
+				if err := f.c.base.sqliteStore().db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&charged); err != nil || charged != 1 {
 					t.Fatalf("reservation was lost or refunded: %d, %v", charged, err)
 				}
 			})
@@ -760,7 +760,7 @@ func testOperationalReservationAndObjectBudget(t *testing.T) {
 					t.Fatal("unqualified original key pair admitted new work")
 				}
 				var grants int
-				if err := f.c.base.store.db.QueryRow("SELECT count(*) FROM reliable_submit_seal_use").Scan(&grants); err != nil || grants != 0 {
+				if err := f.c.base.sqliteStore().db.QueryRow("SELECT count(*) FROM reliable_submit_seal_use").Scan(&grants); err != nil || grants != 0 {
 					t.Fatalf("unqualified pair changed the ledger: %d, %v", grants, err)
 				}
 			})
@@ -916,7 +916,7 @@ func TestOperationalHandoffOpeningCapacity(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := f.c.base.store.db.Exec(sqliteInsertReplayClaimSQL, args...); err != nil {
+				if _, err := f.c.base.sqliteStore().db.Exec(sqliteInsertReplayClaimSQL, args...); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -965,7 +965,7 @@ func TestOperationalHandoffSchema5MalformedRefusal(t *testing.T) {
 	if f.establish(f.base) != OperationalApplied {
 		t.Fatal("fixture establishment")
 	}
-	db := f.c.base.store.db
+	db := f.c.base.sqliteStore().db
 	snapshot := func() map[string][32]byte {
 		t.Helper()
 		original := filepath.Join(f.root, "objects", "v1")
@@ -1283,7 +1283,7 @@ func testOperationalPrestageCleanupResults(t *testing.T) {
 				t.Fatalf("reason=%v want=%v", check.Reason(), want)
 			}
 			var revision, stamp, marker, receipt int
-			if err := f.c.base.store.db.QueryRow("SELECT revision, staging_ref IS NOT NULL, dispatch_ref IS NOT NULL, receipt_ref IS NOT NULL FROM reliable_submit_claims WHERE codec_version=5").Scan(&revision, &stamp, &marker, &receipt); err != nil {
+			if err := f.c.base.sqliteStore().db.QueryRow("SELECT revision, staging_ref IS NOT NULL, dispatch_ref IS NOT NULL, receipt_ref IS NOT NULL FROM reliable_submit_claims WHERE codec_version=5").Scan(&revision, &stamp, &marker, &receipt); err != nil {
 				t.Fatal(err)
 			}
 			if revision != 3 || stamp != 0 || marker != 0 || receipt != 0 {
@@ -1327,7 +1327,7 @@ func testOperationalPrestageCleanupResults(t *testing.T) {
 				}
 				p = next
 				if variant == "KeyDenied" {
-					if _, err := f.c.base.store.db.Exec("UPDATE reliable_submit_key_registry SET state=3 WHERE purpose=1"); err != nil {
+					if _, err := f.c.base.sqliteStore().db.Exec("UPDATE reliable_submit_key_registry SET state=3 WHERE purpose=1"); err != nil {
 						t.Fatal(err)
 					}
 				} else {
@@ -1365,7 +1365,7 @@ func testOperationalPrestageCleanupResults(t *testing.T) {
 				t.Fatalf("variant=%s check=%+v events=%v", variant, check, events)
 			}
 			var revision int
-			if err := f.c.base.store.db.QueryRow("SELECT revision FROM reliable_submit_claims WHERE codec_version=5").Scan(&revision); err != nil {
+			if err := f.c.base.sqliteStore().db.QueryRow("SELECT revision FROM reliable_submit_claims WHERE codec_version=5").Scan(&revision); err != nil {
 				t.Fatal(err)
 			}
 			wantRevision := 3

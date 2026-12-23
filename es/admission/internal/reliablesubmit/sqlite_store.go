@@ -1796,16 +1796,6 @@ func witnessFromSQLiteMasks(resolved int64, inapplicable int64) (EffectivePlanWi
 	return NewEffectivePlanWitness(entries...)
 }
 
-// progressWriteReply retains the actual SQL outcome independently of whether
-// the authenticated user of the result can still project its record.
-type progressWriteReply struct {
-	record      durableClaimRecord
-	applied     bool
-	occupied    bool
-	unknown     bool
-	recoverable bool
-}
-
 func (s *sqliteClaimStore) progressWrite(ctx context.Context,
 	step func(*sql.Conn) (progressWriteReply, error)) (out progressWriteReply, outErr error) {
 	if ctx.Err() != nil {
@@ -1924,6 +1914,12 @@ SET phase_tag=?, run_ref=?, receipt_ref=?, revision=?, updated_at_unix_ns=?,
     reconciliation_kind=?, reconciliation_ref=?, reconciliation_at_unix_ns=?,
     last_mutation_ref=?, latest_operation_kind=?, latest_operation_input_digest=?
 WHERE claim_rowid=? AND codec_version=4 AND revision=? AND retention_state=1`
+
+func (s *sqliteClaimStore) beforeProgressCompareAndSwap() {
+	if s.progressBeforeCASTest != nil {
+		s.progressBeforeCASTest()
+	}
+}
 
 func (s *sqliteClaimStore) compareAndSwapProgress(ctx context.Context, before, next durableClaimRecord, keys PrivateReplayKeys) (progressWriteReply, error) {
 	if !next.sameProgressOriginal(before) || next.validate() != nil || next.revision <= before.revision ||

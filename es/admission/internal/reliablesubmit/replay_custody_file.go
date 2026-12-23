@@ -6,7 +6,6 @@ import (
 	"crypto/cipher"
 	"crypto/sha256"
 	"crypto/subtle"
-	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -16,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -26,7 +24,7 @@ import (
 // fixture. The held root/parent descriptors are not an effect authority.
 type PrivateReplayCustody struct {
 	privateReplayRedacted
-	store       *sqliteClaimStore
+	store       claimStore
 	rootFD      int
 	objectsFD   int
 	parentFD    int
@@ -104,21 +102,11 @@ const (
 )
 
 func (c *PrivateReplayCustody) InjectClaimCommitFaultForTesting(fault PrivateReplayClaimCommitFault) error {
-	if c == nil || c.closed || c.store == nil || c.store.claimCommit != nil ||
+	if c == nil || c.closed || c.store == nil ||
 		(fault != PrivateReplayClaimCommitResponseLost && fault != PrivateReplayClaimConnectionClosedBeforeCommit) {
 		return errClaimStoreUnsupported
 	}
-	c.store.claimCommit = func(ctx context.Context, conn *sql.Conn) error {
-		if fault == PrivateReplayClaimCommitResponseLost {
-			if err := commit(ctx, conn); err != nil {
-				return err
-			}
-		}
-		// The caller discards the still-held driver connection before any
-		// classifier can read. This pre-COMMIT fault never reaches COMMIT.
-		return errClaimStoreCommitUnknown
-	}
-	return nil
+	return c.store.injectClaimCommitFaultForTesting(fault)
 }
 
 type AuthenticatedClaimMeta struct {
@@ -227,18 +215,7 @@ func openReplayCustody(ctx context.Context, root string, operational bool) (*Pri
 	if unix.Fsync(rootFD) != nil || unix.Fsync(objectsFD) != nil || unix.Fsync(parentFD) != nil {
 		return nil, errClaimStoreUnsupported
 	}
-	dbPath := filepath.Join(root, "reliable-submit.sqlite3")
-	// The shared opener may initialize modes for files it creates. Existing
-	// fixture files must already qualify; the private path never repairs them.
-	if err := checkReplayDBFiles(dbPath); err != nil {
-		return nil, err
-	}
-	var store *sqliteClaimStore
-	if operational {
-		store, err = openProvisionedOperationalSQLite(ctx, dbPath)
-	} else {
-		store, err = openSQLiteClaimStore(ctx, sqliteClaimStoreOptions{path: dbPath})
-	}
+	store, err := openReplayClaimStore(ctx, root, operational)
 	if err != nil {
 		return nil, err
 	}
@@ -568,17 +545,9 @@ func readReplayFD(fd int, expected int) ([]byte, error) {
 	return buf[:used], nil
 }
 
-type replayAllocatorTestHooks struct {
-	begin, rollback  func(context.Context, *sql.Conn) error
-	afterCreate      func(int)
-	firstDiscard     func(*sql.Conn) error
-	rescueResponse   func(error) error
-	beforePoolReturn func()
-}
-
 // matchesAllocation checks the prospective permit without spending it. The
 // later locked consume is the only authority to grant a Seal.
-func (p *privateSealPermit) matchesAllocation(issuer *sqliteClaimStore, frozen PrivateReplayFrozen) bool {
+func (p *privateSealPermit) matchesAllocation(issuer claimStore, frozen PrivateReplayFrozen) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return !p.used && p.issuer == issuer && p.keyID == frozen.keys.envelopeID && p.sequence > 0 &&
@@ -590,60 +559,11 @@ func (c *PrivateReplayCustody) allocateReplayObject(ctx context.Context, name st
 	if ctx.Err() != nil || c.checkParents() != nil || !replayObjectRefValid("objects/v1/"+name) {
 		return -1, unix.Stat_t{}, errClaimStoreUnavailable
 	}
-	conn, err := c.store.checkedConn(ctx)
-	if err != nil {
-		return -1, unix.Stat_t{}, errClaimStoreUnavailable
-	}
 	hooks := c.allocatorTest
-	closeConn := func() error {
-		if hooks != nil && hooks.beforePoolReturn != nil {
-			hooks.beforePoolReturn()
-		}
-		return conn.Close()
-	}
-	discard := func() {
-		first := discardUncertainSQLiteConn
-		if hooks != nil && hooks.firstDiscard != nil {
-			first = hooks.firstDiscard
-		}
-		err := first(conn)
-		if err != nil {
-			err = discardUncertainSQLiteConn(conn)
-			if hooks != nil && hooks.rescueResponse != nil {
-				err = hooks.rescueResponse(err)
-			}
-		}
-		if err == nil {
-			_ = closeConn()
-		}
-	}
-	if ctx.Err() != nil {
-		_ = closeConn()
-		return -1, unix.Stat_t{}, errClaimStoreUnavailable
-	}
-	begin := func(ctx context.Context, conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE")
-		return err
-	}
-	rollback := func(ctx context.Context, conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, "ROLLBACK")
-		return err
-	}
-	if hooks != nil {
-		if hooks.begin != nil {
-			begin = hooks.begin
-		}
-		if hooks.rollback != nil {
-			rollback = hooks.rollback
-		}
-	}
-	if err := begin(ctx, conn); err != nil {
-		discard()
-		return -1, unix.Stat_t{}, errClaimStoreUnavailable
-	}
-
 	owned := replayPublicationOwnedFD{fd: -1, custody: c}
 	defer owned.close(false)
+	var held unix.Stat_t
+	var qualifies bool
 	create := func() error {
 		if ctx.Err() != nil || c.checkParents() != nil {
 			return errClaimStoreUnavailable
@@ -667,19 +587,11 @@ func (c *PrivateReplayCustody) allocateReplayObject(ctx context.Context, name st
 		}
 		return nil
 	}
-	created := create()
-	held, qualifies := c.qualifiedEmptyReplayObject(owned.fd, name)
-	clean, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	rollbackErr := rollback(clean, conn)
-	cleanupErr := clean.Err()
-	cancel()
-	if rollbackErr != nil || cleanupErr != nil {
-		discard()
-		return -1, unix.Stat_t{}, errClaimStoreUnavailable
-	}
-	if closeConn() != nil || ctx.Err() != nil {
-		return -1, unix.Stat_t{}, errClaimStoreUnavailable
-	}
+	created := c.store.runReplayObjectAllocation(ctx, hooks, func() error {
+		err := create()
+		held, qualifies = c.qualifiedEmptyReplayObject(owned.fd, name)
+		return err
+	})
 	if created != nil {
 		return -1, unix.Stat_t{}, created
 	}
@@ -691,7 +603,6 @@ func (c *PrivateReplayCustody) allocateReplayObject(ctx context.Context, name st
 	owned.fd = -1
 	return fd, held, nil
 }
-
 func (c *PrivateReplayCustody) qualifiedEmptyReplayObject(fd int, name string) (held unix.Stat_t, ok bool) {
 	var visible unix.Stat_t
 	if fd < 0 || c.checkParents() != nil || unix.Fstat(fd, &held) != nil ||
@@ -738,29 +649,7 @@ func (c *PrivateReplayCustody) checkFixtureDBBudget() error {
 	if c == nil || c.store == nil {
 		return errClaimStoreUnavailable
 	}
-	return checkReplayDBFiles(c.store.path)
-}
-
-func checkReplayDBFiles(path string) error {
-	var total int64
-	for _, candidate := range []string{path, path + "-wal", path + "-shm", path + "-journal"} {
-		info, err := os.Lstat(candidate)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil || !info.Mode().IsRegular() {
-			return errClaimStoreUnavailable
-		}
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || st.Mode&0o7777 != 0o600 || st.Nlink != 1 || st.Uid != uint32(os.Getuid()) || st.Gid != uint32(os.Getgid()) {
-			return errClaimStoreUnavailable
-		}
-		if info.Size() < 0 || info.Size() > 16<<20-total {
-			return errClaimStoreUnavailable
-		}
-		total += info.Size()
-	}
-	return nil
+	return c.store.checkFixtureBudget()
 }
 
 func (c *PrivateReplayCustody) EstablishSyntheticClaim(ctx context.Context, frozen PrivateReplayFrozen, publication PrivateReplayPublication) (PrivateReplayAttempt, bool, error) {
