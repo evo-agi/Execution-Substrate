@@ -319,8 +319,8 @@ func TestOperationalStageChecksIgnoreNeighbours(t *testing.T) {
 
 // What a neighbour may do beside the stage nobody may do in it, and the shared
 // folder must keep its mode. One measurement looks at the start and at the
-// end: a change that only one of the two can see refuses the attempt. The same
-// key completes once the change is gone.
+// end: a change that only one of the two can see refuses the attempt before it
+// asks for a stamp. The same key completes once the change is gone.
 func TestOperationalStageChangedDuringItsCheckIsRefused(t *testing.T) {
 	parentMode := func(root string) (func() error, error) {
 		parent := filepath.Dir(root)
@@ -364,7 +364,7 @@ func TestOperationalStageChangedDuringItsCheckIsRefused(t *testing.T) {
 			out := f.submit()
 			beforeStagingHandoffValidationForTest = nil
 			if state := operationalPrestageStateAt(t, f); looks != row.at || out.reason != reliablesubmit.OperationalIntegrity ||
-				state.Stamp || state.Marker || state.Posts != 0 {
+				out.operation != reliablesubmit.OperationalIntent || state.Stamp || state.Marker || state.Posts != 0 {
 				t.Fatalf("a stage changed during its check: looks=%d %s state=%+v", looks, operationalResultText(out), state)
 			}
 			mustOperational(t, undo())
