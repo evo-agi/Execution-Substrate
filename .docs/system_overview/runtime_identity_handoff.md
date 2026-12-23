@@ -625,7 +625,7 @@ open.
 | WI-3 | Named identities: sections 11.2 to 11.7, the rewrite of the tests that pin the shared identity, CI integration tests with real SPIRE, Vault and Docker, and the cut-off of one named workload with its tests and runbook (section 11.7) | Audit, red-team, a box run with scripted rollback, and the merge gate |
 | WI-4 | Egress lanes: a run reaches only the doors of its lane (`.docs/system_overview/egress_lanes.md`). The first lanes have one door, the model key service, and no general-purpose proxy. It starts with a measurement on the box and lands as WI-4a to WI-4e below. | The gates of WI-4a to WI-4e |
 | WI-4a | The contract for lanes and the model key service. No behavior change. | Audit and the merge gate |
-| WI-4b | The model key service, with the `anthropic-messages` API kind | Audit, a red-team of its own and the merge gate |
+| WI-4b | The model key service, with the `anthropic-messages` model API | Audit, a red-team of its own and the merge gate |
 | WI-4c | One Docker `internal` network for each lane, or for each run on it, whose only exit is the model key service, and the host firewall rules for both | Audit, red-team and the merge gate |
 | WI-4d | ES puts a granted run on its lane (`network_mode` chosen by lane), checks that the lane is in place, and refuses `unrestricted` | Audit, red-team and the merge gate |
 | WI-4e | Lanes on the Remote Supported Host Alpha box, with tests that try to get around them | An architecture review of WI-4b to WI-4d, then a box run with scripted rollback |

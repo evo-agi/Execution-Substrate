@@ -30,8 +30,8 @@ in the same change. The order of those changes is in
 - **Model key service**, or key service: the door to model APIs. It holds the
   vendor keys, checks every request, counts what each run spends, and sends
   the request on to the vendor.
-- **Model API kind**: one vendor's request and answer format that the key
-  service knows in full. The first is `anthropic-messages`.
+- **Model API**: one vendor's request and answer format that the key service
+  knows in full. The first is `anthropic-messages`.
 - **Run token**: a random value that ES makes for one run. The run shows it to
   the key service in the place where the vendor's key would go.
 - **Allowance**: what ES tells the key service about one run before the run
@@ -94,7 +94,7 @@ its limit:
   "reaches_workload_vault": false,
   "model_apis": [
     {
-      "kind": "anthropic-messages",
+      "api": "anthropic-messages",
       "key_name": "agent-runs",
       "models": ["claude-sonnet-5-5"]
     }
@@ -103,8 +103,8 @@ its limit:
 }
 ```
 
-- `model_apis` lists the model APIs the lane reaches, at most one entry for
-  each kind.
+- `model_apis` lists the model APIs the lane reaches, each at most once. `api`
+  names the model API.
 - `key_name` names a vendor key that the owner gave the key service (section
   8). ES never sees the key itself.
 - `models` lists the exact model names a run may ask for. There is no pattern
@@ -114,7 +114,7 @@ its limit:
   decimals, and more than zero. It is required.
 - The grant rule does not change: it names a lane, and admission still decides
   in names only.
-- ES startup refuses an unknown kind, a kind listed twice, an empty or
+- ES startup refuses an unknown model API, one listed twice, an empty or
   repeated model name, a model without a current price (section 9), a lane
   without a cap, and `reaches_workload_vault=true`. No door to the
   workload-zone Vault exists yet, so a run on one of these lanes gets no
@@ -162,13 +162,13 @@ in this order, and stops at the first that fails:
    which is in exactly one of the headers the vendor accepts a key in. The
    allowance must name that lane.
 2. It accepts only the methods, paths and query strings on the closed list of
-   the API kind.
+   the model API.
 3. It reads the whole body, which must be a single JSON object in valid UTF-8
    with nothing after it. It refuses a repeated key at any depth, and a key
    that differs from a known one only in letter case, so that the vendor
    cannot read the request differently from the way the key service did.
 4. It accepts only headers, fields, field values and content types on the
-   closed list of the API kind. Anything new is refused until the list gains
+   closed list of the model API. Anything new is refused until the list gains
    it.
 5. It checks that the allowance lists the model.
 6. It reserves the most the request can cost (section 9).
@@ -270,7 +270,7 @@ monthly limit that the owner sets at the vendor stays as the backstop.
 
 The ledger is also the access record. It has one line when a request is
 reserved and one when it ends. Together they hold the run, the lane, the start
-time and duration, the API kind and path, the model asked for and the model
+time and duration, the model API and path, the model asked for and the model
 the vendor reports, the status, the refusal code, the bytes in each direction,
 the reservation, the token counts, the charge, and the vendor's request ID.
 They never hold a body, a header, a run token or a key. A refused request
@@ -293,7 +293,7 @@ what to do next.
 | `request_too_large` | `413` | The body is over its limit |
 | `too_many_requests` | `429` | Too many requests at the same time |
 | `vendor_unreachable` | `502` | No verified connection to the vendor, or no answer in time |
-| `run_record_unavailable` | `503` | The allowance or the ledger cannot be read, or the reservation cannot be written |
+| `spend_record_unavailable` | `503` | The allowance or the ledger cannot be read, or the reservation cannot be written |
 
 A request that is not valid HTTP, whose headers are over their limit, or that
 is sent too slowly gets a plain HTTP error or a closed connection, without a
