@@ -62,14 +62,23 @@ type fixture struct {
 	token   string
 
 	mu     sync.Mutex
+	clock  func() time.Time
 	vendor http.HandlerFunc
 	seen   []*http.Request
 	bodies []string
 }
 
+// now is a clock that starts on a day on which the models have a price, so that
+// the tests do not end with their prices.
+func now() time.Time {
+	return time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC).Add(time.Since(started))
+}
+
+var started = time.Now()
+
 func newFixture(t *testing.T, change ...func(*contract.Allowance)) *fixture {
 	t.Helper()
-	f := &fixture{t: t, folder: t.TempDir(), vendor: streams(startEvent + deltaEvent + stopEvent)}
+	f := &fixture{t: t, folder: t.TempDir(), clock: now, vendor: streams(startEvent + deltaEvent + stopEvent)}
 	service := standin.Start(t, standin.Host, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
@@ -79,7 +88,7 @@ func newFixture(t *testing.T, change ...func(*contract.Allowance)) *fixture {
 		f.mu.Unlock()
 		handler(w, r)
 	}))
-	store, err := spend.Open(filepath.Join(f.folder, "state"), 1<<40, time.Now)
+	store, err := spend.Open(filepath.Join(f.folder, "state"), 1<<40, f.time)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,22 +105,40 @@ func newFixture(t *testing.T, change ...func(*contract.Allowance)) *fixture {
 	allowance := contract.Allowance{
 		Schema: contract.AllowanceSchema, Run: contract.Run{ID: runID, TokenDigest: contract.RunTokenDigest(token)}, Lane: "agents",
 		ModelAPIs:      []contract.ModelAPIAccess{{API: modelapi.AnthropicMessages, KeyName: "dev", Models: []string{model, "claude-haiku-5-5"}}},
-		MaxRunSpendUSD: "5.00", EndsAt: contract.FormatTime(time.Now().Add(time.Hour)),
+		MaxRunSpendUSD: "5.00", EndsAt: contract.FormatTime(now().Add(time.Hour)),
 	}
 	for _, change := range change {
 		change(&allowance)
 	}
-	if _, err := store.Put(allowance); err != nil {
+	if _, err := store.Put(allowance, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	f.use(service.Client())
 	return f
 }
 
+func (f *fixture) time() time.Time {
+	f.mu.Lock()
+	clock := f.clock
+	f.mu.Unlock()
+	return clock()
+}
+
+// settleSlowly makes every settlement from now on take a while, because it
+// asks for the time.
+func (f *fixture) settleSlowly() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clock = func() time.Time {
+		time.Sleep(300 * time.Millisecond)
+		return now()
+	}
+}
+
 // use starts the door with a client.
 func (f *fixture) use(client *vendorclient.Client) {
 	f.t.Helper()
-	f.doors = New(f.store, f.keys, client, time.Now)
+	f.doors = New(f.store, f.keys, client, f.time)
 	f.door = f.doors.Lane("agents")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -339,6 +366,7 @@ func TestAnAnswerPassesInPiecesAndSettlesBeforeItsEnd(t *testing.T) {
 		if records := f.ledger(); (len(records) == 2) != (i == len(pieces)-1) {
 			t.Fatalf("after piece %d the ledger has %d lines", i, len(records))
 		}
+		f.settleSlowly()
 		next <- struct{}{}
 	}
 	if rest, err := io.ReadAll(answer.Body); err != nil || len(rest) != 0 {
@@ -404,7 +432,7 @@ func TestAModelWithoutACurrentPrice(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	f.doors.now = func() time.Time { return time.Now().AddDate(10, 0, 0) }
+	f.doors.now = func() time.Time { return now().AddDate(10, 0, 0) }
 	f.refuses("an old price", f.request(strings.NewReader(smallBody)), 403, "permission_error", modelNotAllowed)
 	if got := f.last(1); got.Event != "refused" || got.Model != model {
 		t.Errorf("ledger line %+v", got)
@@ -481,14 +509,14 @@ func TestTheCapRefusesARequest(t *testing.T) {
 func TestAnAllowanceThatHasEnded(t *testing.T) {
 	t.Parallel()
 
-	f := newFixture(t, func(a *contract.Allowance) { a.EndsAt = contract.FormatTime(time.Now().Add(-time.Second)) })
+	f := newFixture(t, func(a *contract.Allowance) { a.EndsAt = contract.FormatTime(now().Add(-time.Second)) })
 	f.refuses("after the end", f.request(strings.NewReader(smallBody)), 403, "permission_error", runTokenRefused)
 }
 
 func TestARequestIsCutOffAtTheEndOfItsAllowance(t *testing.T) {
 	t.Parallel()
 
-	f := newFixture(t, func(a *contract.Allowance) { a.EndsAt = contract.FormatTime(time.Now().Add(3 * time.Second)) })
+	f := newFixture(t, func(a *contract.Allowance) { a.EndsAt = contract.FormatTime(now().Add(3 * time.Second)) })
 	f.answerWith(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, startEvent)
 		_ = http.NewResponseController(w).Flush()
@@ -675,6 +703,10 @@ func TestAnswersThatAreChargedInFull(t *testing.T) {
 			if got.ChargedUSD != reserved || got.Status != test.status || got.Refusal != test.refusal || got.EndsAllowance != test.ends {
 				t.Errorf("ledger line %+v", got)
 			}
+			// Counts that are not the last ones do not explain a charge.
+			if complete := test.status == 200 && strings.HasSuffix(test.body, stopEvent); complete != (got.Tokens != nil) {
+				t.Errorf("tokens %+v in the ledger", got.Tokens)
+			}
 			vendorModel := ""
 			if test.status == 200 && strings.Contains(test.body, "message_start") {
 				_, vendorModel, _ = strings.Cut(test.body, `"model":"`)
@@ -712,6 +744,77 @@ func TestAChargeAboveTheReservationEndsTheAllowance(t *testing.T) {
 	}
 }
 
+// What the vendor has counted is owed, however the answer goes on. Otherwise a
+// run that hangs up after the counts would never pay for a bound that is wrong.
+func TestCountsAboveTheReservationStandWithoutTheEnd(t *testing.T) {
+	t.Parallel()
+
+	costly := strings.Replace(startEvent, `"input_tokens":100`, `"input_tokens":1000000`, 1)
+	breaksOff := func(start string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, start)
+			_ = http.NewResponseController(w).Flush()
+			panic(http.ErrAbortHandler)
+		}
+	}
+	for _, test := range []struct {
+		name    string
+		vendor  http.HandlerFunc
+		charged string
+		ends    string
+	}{
+		{"the vendor breaks off", breaksOff(costly), "2.000010000", "charge above reservation"},
+		{"the vendor ends too early", streams(costly), "2.000010000", "charge above reservation"},
+		{"an error in the stream", streams(costly + "data: {\"type\":\"error\"}\n\n"), "2.000010000", "charge above reservation"},
+		{"an event that MAGS cannot read", streams(costly + "data: x\n\n" + deltaEvent + stopEvent), "2.000010000", "charge above reservation"},
+		{"a count that MAGS cannot read", streams(strings.Replace(costly, `"usage":{`, `"usage":{"new_tokens":1,`, 1) + deltaEvent + stopEvent), "2.000200000", "charge above reservation"},
+		{"a price that MAGS does not know", breaksOff(strings.Replace(costly, `"usage":{`, `"usage":{"service_tier":"priority",`, 1)), "2.000010000", "unknown price: service_tier"},
+		{"the run hangs up", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, costly)
+			_ = http.NewResponseController(w).Flush()
+			<-r.Context().Done()
+		}, "2.000010000", "charge above reservation"},
+		// 4200 cache writes at 2.5 and 1001 tokens of output at 10.
+		{"exactly the reservation", breaksOff(strings.Replace(strings.Replace(startEvent, `"input_tokens":100`, `"input_tokens":0,"cache_creation_input_tokens":4200`, 1), `"output_tokens":1`, `"output_tokens":1001`, 1)), reserved, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newFixture(t)
+			f.answerWith(test.vendor)
+			if test.name == "the run hangs up" {
+				connection, err := net.Dial("tcp", f.address)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer connection.Close()
+				if err := f.request(strings.NewReader(smallBody)).Write(connection); err != nil {
+					t.Fatal(err)
+				}
+				if err := connection.SetReadDeadline(time.Now().Add(20 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := bufio.NewReader(connection).ReadString('}'); err != nil {
+					t.Fatal(err)
+				}
+				connection.Close()
+			} else {
+				_, _, _, _ = f.do(f.request(strings.NewReader(smallBody)))
+			}
+			got := f.last(1)
+			if got.ChargedUSD != test.charged || got.EndsAllowance != test.ends || (got.Tokens != nil) != (test.ends != "") {
+				t.Fatalf("ledger line %+v", got)
+			}
+			if test.ends != "" {
+				if got.Tokens.Input != 1_000_000 {
+					t.Errorf("tokens %+v in the ledger", got.Tokens)
+				}
+				f.refuses("the next request", f.request(strings.NewReader(smallBody)), 403, "permission_error", runTokenRefused)
+			}
+		})
+	}
+}
+
 func TestAChargeOfTheWholeReservationEndsNothing(t *testing.T) {
 	t.Parallel()
 
@@ -742,7 +845,7 @@ func TestAnotherRequestEndsTheAllowanceFirst(t *testing.T) {
 				t.Errorf("the other request: %d, %v", status, err)
 			}
 		}
-		return time.Now()
+		return now()
 	}
 	status, _, body, err := f.do(f.request(strings.NewReader(smallBody)))
 	if err != nil || status != 403 || !strings.Contains(body, runTokenRefused+": no allowance in force ") {
@@ -967,7 +1070,7 @@ func TestAConnectionServesRequestsOneAfterAnother(t *testing.T) {
 func TestDefaultLimits(t *testing.T) {
 	t.Parallel()
 
-	doors := New(nil, nil, nil, time.Now)
+	doors := New(nil, nil, nil, now)
 	if doors.limits != (limits{body: time.Minute, request: time.Hour, write: 5 * time.Minute}) || maxBodyBytes != 8<<20 || cap(doors.checks) != 4 {
 		t.Errorf("%+v, %d bytes, %d checks", doors.limits, maxBodyBytes, cap(doors.checks))
 	}
@@ -1022,28 +1125,90 @@ func TestCloseWaitsForRequests(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	arrived, end := make(chan struct{}), make(chan struct{})
+	arrived := make(chan struct{})
 	f.answerWith(func(w http.ResponseWriter, r *http.Request) {
 		close(arrived)
-		<-end
-		streams(startEvent+deltaEvent+stopEvent)(w, r)
+		<-r.Context().Done()
 	})
 	go f.do(f.request(strings.NewReader(smallBody)))
 	<-arrived
+	f.settleSlowly()
+	f.doors.Close()
+	if records := f.ledger(); len(records) != 2 {
+		t.Errorf("ledger %+v", records)
+	}
+}
+
+// Go does not notice that a connection is gone once the run has sent a byte
+// after its request.
+func TestCloseCutsOffARunThatSendsMore(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	arrived, gone := make(chan struct{}), make(chan struct{})
+	f.answerWith(func(_ http.ResponseWriter, r *http.Request) {
+		close(arrived)
+		<-r.Context().Done()
+		close(gone)
+	})
+	connection, err := net.Dial("tcp", f.address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.request(strings.NewReader(smallBody)).Write(connection); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(connection, "P"); err != nil {
+		t.Fatal(err)
+	}
+	<-arrived
+	// The server has read the byte by now, or reads it before the end.
+	time.Sleep(100 * time.Millisecond)
+	connection.Close()
 	closed := make(chan struct{})
 	go func() {
 		f.doors.Close()
 		close(closed)
 	}()
-	select {
-	case <-closed:
-		t.Fatal("Close did not wait")
-	case <-time.After(200 * time.Millisecond):
+	for _, end := range []<-chan struct{}{closed, gone} {
+		select {
+		case <-end:
+		case <-time.After(20 * time.Second):
+			t.Fatal("the request goes on")
+		}
 	}
-	close(end)
-	<-closed
-	if records := f.ledger(); len(records) != 2 {
+	if records := f.ledger(); len(records) != 2 || records[1].ChargedUSD != reserved || records[1].Status != 0 {
 		t.Errorf("ledger %+v", records)
+	}
+}
+
+// Over HTTP/1.0 a run could take a part of an answer for all of it.
+func TestAnOldVersionOfHTTP(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	connection, err := net.Dial("tcp", f.address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	var request bytes.Buffer
+	if err := f.request(strings.NewReader(smallBody)).Write(&request); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(connection, strings.Replace(request.String(), "HTTP/1.1", "HTTP/1.0", 1)); err != nil {
+		t.Fatal(err)
+	}
+	answer, err := http.ReadResponse(bufio.NewReader(connection), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer answer.Body.Close()
+	if body, err := io.ReadAll(answer.Body); answer.StatusCode != 505 || string(body) != "use HTTP/1.1\n" {
+		t.Errorf("%d %q, %v", answer.StatusCode, body, err)
+	}
+	if len(f.requests()) != 0 || len(f.ledger()) != 0 || f.door.RefusedTokens() != 0 {
+		t.Errorf("%d requests to the vendor, ledger %+v, %d refused tokens", len(f.requests()), f.ledger(), f.door.RefusedTokens())
 	}
 }
 
@@ -1066,7 +1231,7 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 			hello(f)
 		}, []string{"write the ledger of " + runID + ": "}},
 		{"no current price", func(f *fixture) {
-			f.doors.now = func() time.Time { return time.Now().AddDate(10, 0, 0) }
+			f.doors.now = func() time.Time { return now().AddDate(10, 0, 0) }
 			hello(f)
 		}, []string{"the price of model \"" + model + "\" was valid until "}},
 		{"no key", func(f *fixture) {

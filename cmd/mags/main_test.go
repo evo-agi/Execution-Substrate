@@ -10,9 +10,11 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -23,6 +25,14 @@ import (
 
 const testKey = "sk-ant-api00-stand-in-key-for-tests"
 
+// laneAddress is an address of this host besides 127.0.0.1.
+func laneAddress() string {
+	if runtime.GOOS == "linux" {
+		return "127.0.0.2"
+	}
+	return "::1"
+}
+
 func writeConfig(t *testing.T) (path, keys string) {
 	t.Helper()
 	folder := t.TempDir()
@@ -32,7 +42,7 @@ func writeConfig(t *testing.T) (path, keys string) {
 		"http": {"bind_address": "127.0.0.1", "port": 0, "read_timeout_seconds": 1, "write_timeout_seconds": 1, "shutdown_timeout_seconds": 1},
 		"tls": {"cert_file": "/missing/server.pem", "key_file": "/missing/server.key", "client_ca_file": "/missing/clients.pem"},
 		"security": {"bootstrap_issuer_common_name": "bootstrap-ca"},
-		"lanes": [{"name": "agents", "bind_address": "127.0.0.1", "port": 0, "client_subnet": "127.0.0.0/8"}],
+		"lanes": [{"name": "agents", "bind_address": "` + laneAddress() + `", "port": 0, "client_subnet": "127.0.0.0/8"}],
 		"state": {"dir": "` + filepath.Join(folder, "state") + `", "max_bytes": 1073741824},
 		"vendor_keys": {"dir": "` + keys + `"}
 	}`
@@ -180,7 +190,7 @@ func TestTheProgramRunsUntilItIsStopped(t *testing.T) {
 	var text strings.Builder
 	for lines := bufio.NewScanner(output); lines.Scan(); {
 		fmt.Fprintln(&text, lines.Text())
-		if strings.Contains(lines.Text(), "lane agents listening on 127.0.0.1:") {
+		if strings.Contains(lines.Text(), "lane agents listening on "+net.JoinHostPort(laneAddress(), "")) {
 			if err := program.Process.Signal(syscall.SIGTERM); err != nil {
 				t.Fatal(err)
 			}

@@ -218,6 +218,14 @@ func TestTextBytesCoverWhatAVendorCanAdd(t *testing.T) {
 		{`{"name":"n","json":"🙂"}`, 2 + 8},
 		{`{"name":"n","free":"é"}`, 2 + 4},
 		{`{"name":"n","free":{"é":null}}`, 6 + 4},
+		// Both together: U+FDFA becomes 18 characters, 15 of them of two bytes
+		// and all but the spaces between them escaped.
+		{`{"name":"n","free":"` + "\ufdfa" + `"}`, 2 + 30 + 15*4},
+		{`{"name":"n","free":"\ufdfa"}`, 2 + 30 + 15*4},
+		{`{"name":"n","json":"` + "\ufdfa" + `"}`, 2 + 30 + 15*4},
+		{`{"name":"n","free":{"` + "\ufdfa" + `":null}}`, 6 + 30 + 15*4},
+		// U+1D400 becomes one letter of ASCII, which is no reason to count less.
+		{`{"name":"n","free":"` + "\U0001d400" + `"}`, 2 + 8},
 		// Up to seventeen digits and an exponent.
 		{`{"name":"n","free":1e15}`, 2 + 24},
 		{`{"name":"n","free":1E15}`, 2 + 24},

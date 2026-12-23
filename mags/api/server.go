@@ -48,7 +48,7 @@ func NewServer(store *spend.Store, keys *vendorkeys.Store, lanes []Lane, now fun
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
-	mux.HandleFunc("PUT /v1/allowances/{run_id}", s.handlePutAllowance)
+	mux.HandleFunc("PUT /v1/allowances/{run_id}", s.handleStoreAllowance)
 	return observability.WrapHandler(serviceName, mux)
 }
 
@@ -65,10 +65,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, response)
 }
 
-// handlePutAllowance stores the allowance of a run before the run starts. It
+// handleStoreAllowance stores the allowance of a run before the run starts. It
 // answers 201 when it is new and 200 when the same one is already there, so
 // ES can send it again after a lost answer.
-func (s *Server) handlePutAllowance(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleStoreAllowance(w http.ResponseWriter, r *http.Request) {
 	caller, ok := s.callers.Authenticate(w, r)
 	if !ok {
 		return
@@ -95,16 +95,16 @@ func (s *Server) handlePutAllowance(w http.ResponseWriter, r *http.Request) {
 		answer(w, http.StatusBadRequest, errors.New("the path names another run than the allowance: use the run.id of the allowance"))
 		return
 	}
-	// What was accepted once stays accepted: the checks below are for a new
-	// allowance, and their answer changes with the time.
-	if stored, err := s.store.Lookup(allowance.Run.ID); err == nil && stored == nil {
-		if err := s.checkNew(allowance, terms); err != nil {
-			answer(w, http.StatusBadRequest, err)
-			return
-		}
-	}
-	created, err := s.store.Put(allowance)
+	// What was accepted once stays accepted: this check is for a new allowance
+	// only, and its answer changes with the time.
+	var unfit error
+	created, err := s.store.Put(allowance, func() error {
+		unfit = s.checkNew(allowance, terms)
+		return unfit
+	})
 	switch {
+	case unfit != nil:
+		answer(w, http.StatusBadRequest, unfit)
 	case errors.Is(err, spend.ErrDiffers):
 		answer(w, http.StatusConflict, errors.New("this run already has another allowance, and an allowance never changes: start a new run"))
 	case errors.Is(err, spend.ErrFull):

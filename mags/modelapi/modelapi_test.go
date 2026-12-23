@@ -178,7 +178,7 @@ func TestTheContractWithESNamesNoModelAndNoPrice(t *testing.T) {
 	for _, row := range priceTable {
 		names = append(names, row.API, row.Model)
 	}
-	files, err := filepath.Glob("../contract/*.go")
+	files, err := filepath.Glob(testutil.Path("mags/contract/*.go"))
 	if err != nil {
 		t.Fatal(err)
 	}

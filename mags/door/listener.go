@@ -1,6 +1,7 @@
 package door
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"net/netip"
@@ -25,7 +26,9 @@ const (
 // that Limit returned.
 func NewServer(door *Door) *http.Server {
 	return &http.Server{
-		Handler:                      door,
+		Handler: door,
+		// The server alone does not always notice that a connection is gone.
+		BaseContext:                  func(net.Listener) context.Context { return door.open },
 		DisableGeneralOptionsHandler: true,
 		ReadHeaderTimeout:            headerTimeout,
 		IdleTimeout:                  idleTimeout,

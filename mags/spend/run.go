@@ -18,6 +18,7 @@ import (
 
 // run is one run with an allowance. Its account always comes from its ledger:
 // after a write that failed, MAGS reads the ledger again, as after a restart.
+// Only the ends that are not in the ledger yet stay in memory.
 type run struct {
 	store     *Store
 	folder    string
@@ -31,6 +32,7 @@ type run struct {
 	ledger    *os.File // nil until it is read, and again after a failed write
 	account   *account
 	damage    *RecordError // why the ledger can never be used again
+	ends      []line       // ends of requests that are not in the ledger yet
 	begun     int          // requests in total, with or without a line
 	active    int          // requests begun and not closed
 }
@@ -40,16 +42,49 @@ func (r *run) closeLedger() {
 	r.ledger = nil
 }
 
-// load reads the ledger unless it is open. It puts the lines that count into
-// a new file first, so that what it decides on is on disk, whatever an
-// earlier failed write left behind.
+// load makes the account current: it reads the ledger unless it is open, and
+// it writes the ends that are not there yet. So nothing is decided on without
+// them, however long the disk has failed.
 func (r *run) load() error {
 	if r.damage != nil {
 		return r.damage
 	}
-	if r.ledger != nil {
-		return nil
+	if r.ledger == nil {
+		if err := r.read(); err != nil {
+			return err
+		}
 	}
+	for ; len(r.ends) > 0; r.ends = r.ends[1:] {
+		// A write that failed can still have put the whole line there.
+		if _, open := r.account.open[r.ends[0].Request]; !open {
+			continue
+		}
+		if err := r.write(r.ends[0]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// settle writes the ends that are not in the ledger yet. It reports whether
+// none is left to write later.
+func (r *run) settle() bool {
+	if len(r.ends) == 0 {
+		return true
+	}
+	if err := r.load(); err != nil {
+		log.Printf("mags: the end of %d request(s) is not in the ledger: %v", len(r.ends), err)
+	}
+	if r.damage != nil {
+		r.ends = nil
+	}
+	return len(r.ends) == 0
+}
+
+// read opens the ledger and adds it up. It puts the lines that count into a
+// new file first, so that what MAGS decides on is on disk, whatever an earlier
+// failed write left behind.
+func (r *run) read() error {
 	path := filepath.Join(r.folder, ledgerFile)
 	content, err := readFile(path, MaxLedgerBytes+MaxLineBytes)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -227,22 +262,18 @@ type Outcome struct {
 	EndsAllowance string
 }
 
-// End replaces the reservation by the charge. When the line cannot be
-// written, the reservation stays and counts as spent.
+// End replaces the reservation by the charge. When the line cannot be written
+// now, MAGS writes it before it decides anything else about the run. Only a
+// crash before that leaves the reservation in its place.
 func (q *Request) End(outcome Outcome) {
 	r := q.run
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.load(); err != nil {
-		log.Printf("mags: a reservation stays open: %v", err)
-		return
-	}
-	if err := r.write(line{
+	r.ends = append(r.ends, line{
 		Event: eventEnded, Request: q.number,
 		DurationMS: q.duration(), Status: outcome.Status, Refusal: outcome.Refusal, ResponseBytes: &outcome.Bytes,
 		Vendor: recordableVendor(outcome.VendorModel, outcome.VendorRequestID),
 		Tokens: outcome.Tokens, ChargedUSD: &outcome.Charge, EndsAllowance: outcome.EndsAllowance,
-	}); err != nil {
-		log.Printf("mags: a reservation stays open: %v", err)
-	}
+	})
+	r.settle()
 }

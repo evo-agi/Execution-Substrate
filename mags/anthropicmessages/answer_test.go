@@ -54,8 +54,8 @@ func TestTheCountsOfACompleteAnswer(t *testing.T) {
 	want := modelapi.TokenCounts{Input: 25, CacheWrite5m: 300, CacheRead: 4000, Output: 15}
 	check := func(name string, reading Reading) {
 		t.Helper()
-		if reading.Tokens == nil || *reading.Tokens != want || reading.Unclear != "" || reading.UnknownPrice != "" || reading.VendorModel != testModel {
-			t.Errorf("%s: %+v, tokens %+v", name, reading, reading.Tokens)
+		if reading.Tokens != want || !reading.Complete || reading.Unclear != "" || reading.UnknownPrice != "" || reading.VendorModel != testModel {
+			t.Errorf("%s: %+v", name, reading)
 		}
 	}
 	check("at once", read(t, answer))
@@ -89,8 +89,8 @@ func TestTheLargerOfTwoCountsStands(t *testing.T) {
 		`data: {"type":"message_delta","usage":{"output_tokens":90}}`+"\n\n"+
 		`data: {"type":"message_delta","usage":{"input_tokens":30,"cache_creation_input_tokens":null,"cache_read_input_tokens":3999,"output_tokens":80}}`+"\n\n"+stopEvent)
 	want := modelapi.TokenCounts{Input: 30, CacheWrite5m: 300, CacheRead: 4000, Output: 90}
-	if reading.Tokens == nil || *reading.Tokens != want || reading.Unclear != "" {
-		t.Fatalf("%+v, tokens %+v", reading, reading.Tokens)
+	if reading.Tokens != want || reading.Unclear != "" {
+		t.Fatalf("%+v", reading)
 	}
 }
 
@@ -110,8 +110,8 @@ func TestCacheWritesByLifetime(t *testing.T) {
 		`"input_tokens":5,"cache_read_input_tokens":5`:     {Input: 5, CacheRead: 5, Output: 2},
 	} {
 		reading := read(t, withUsage(usage))
-		if reading.Tokens == nil || *reading.Tokens != want || reading.Unclear != "" || reading.UnknownPrice != "" {
-			t.Errorf("%s: %+v, tokens %+v", usage, reading, reading.Tokens)
+		if reading.Tokens != want || reading.Unclear != "" || reading.UnknownPrice != "" {
+			t.Errorf("%s: %+v", usage, reading)
 		}
 	}
 }
@@ -124,30 +124,35 @@ func withUsage(usage string) string {
 func TestAnAnswerThatDoesNotComeToItsEnd(t *testing.T) {
 	t.Parallel()
 
-	for name, test := range map[string]struct{ text, want string }{
-		"nothing":                   {"", "broke off"},
-		"broken off":                {startEvent + textEvents, "broke off"},
-		"no blank line at end":      {strings.TrimSuffix(answer, "\n"), "broke off"},
-		"no stop":                   {startEvent + textEvents + deltaEvent, "broke off"},
-		"an error document":         {`{"type":"error","error":{"type":"api_error","message":"x"}}`, "broke off"},
-		"no final counts":           {startEvent + textEvents + stopEvent, "final counts"},
-		"final counts are null":     {startEvent + `data: {"type":"message_delta","usage":{"output_tokens":null}}` + "\n\n" + stopEvent, "final counts"},
-		"a delta without usage":     {startEvent + `data: {"type":"message_delta"}` + "\n\n" + stopEvent, "final counts"},
-		"only a stop":               {stopEvent, "final counts"},
-		"no start":                  {deltaEvent + stopEvent, "counts that MAGS cannot read"},
-		"two starts":                {startEvent + startEvent + deltaEvent + stopEvent, "start that MAGS cannot read"},
-		"an error":                  {startEvent + textEvents + "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n" + deltaEvent + stopEvent, "error"},
-		"not JSON":                  {startEvent + "data: {\n\n" + deltaEvent + stopEvent, "not JSON"},
-		"an event of one byte":      {startEvent + "data:x\n\n" + deltaEvent + stopEvent, "not JSON"},
-		"a start of another form":   {`data: {"type":"message_start","message":[]}` + "\n\n" + deltaEvent + stopEvent, "start that MAGS cannot read"},
-		"usage of another form":     {startEvent + `data: {"type":"message_delta","usage":[]}` + "\n\n" + stopEvent, "counts that MAGS cannot read"},
-		"an endless event in lines": {startEvent + strings.Repeat("data: "+strings.Repeat("x", 1<<20)+"\n", 5) + "\n" + deltaEvent + stopEvent, "too long"},
+	none := modelapi.TokenCounts{}
+	first := modelapi.TokenCounts{Input: 25, CacheWrite5m: 300, CacheRead: 4000, Output: 1}
+	last := first
+	last.Output = 15
+	for name, test := range map[string]struct {
+		text, want string
+		tokens     modelapi.TokenCounts // the counts until then
+	}{
+		"nothing":                   {"", "broke off", none},
+		"broken off":                {startEvent + textEvents, "broke off", first},
+		"no blank line at end":      {strings.TrimSuffix(answer, "\n"), "broke off", last},
+		"no stop":                   {startEvent + textEvents + deltaEvent, "broke off", last},
+		"an error document":         {`{"type":"error","error":{"type":"api_error","message":"x"}}`, "broke off", none},
+		"no final counts":           {startEvent + textEvents + stopEvent, "final counts", first},
+		"final counts are null":     {startEvent + `data: {"type":"message_delta","usage":{"output_tokens":null}}` + "\n\n" + stopEvent, "final counts", first},
+		"a delta without usage":     {startEvent + `data: {"type":"message_delta"}` + "\n\n" + stopEvent, "final counts", first},
+		"only a stop":               {stopEvent, "final counts", none},
+		"no start":                  {deltaEvent + stopEvent, "counts that MAGS cannot read", none},
+		"two starts":                {startEvent + startEvent + deltaEvent + stopEvent, "start that MAGS cannot read", first},
+		"an error":                  {startEvent + textEvents + "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n" + deltaEvent + stopEvent, "error", first},
+		"not JSON":                  {startEvent + "data: {\n\n" + deltaEvent + stopEvent, "not JSON", first},
+		"an event of one byte":      {startEvent + "data:x\n\n" + deltaEvent + stopEvent, "not JSON", first},
+		"a start of another form":   {`data: {"type":"message_start","message":[]}` + "\n\n" + deltaEvent + stopEvent, "start that MAGS cannot read", none},
+		"usage of another form":     {startEvent + `data: {"type":"message_delta","usage":[]}` + "\n\n" + stopEvent, "counts that MAGS cannot read", first},
+		"an endless event in lines": {startEvent + strings.Repeat("data: "+strings.Repeat("x", 1<<20)+"\n", 5) + "\n" + deltaEvent + stopEvent, "too long", first},
 	} {
-		// Whatever follows, the counts stay unread and the answer has no end.
-		meter := NewMeter(testModel)
-		_, _ = meter.Write([]byte(test.text))
-		if reading := meter.Reading(); !strings.Contains(reading.Unclear, test.want) || reading.Tokens != nil || meter.Complete() {
-			t.Errorf("%s: %+v, complete %v, want %q", name, reading, meter.Complete(), test.want)
+		// Whatever follows, the answer has no end, and no later count is read.
+		if reading := read(t, test.text); !strings.Contains(reading.Unclear, test.want) || reading.Tokens != test.tokens || reading.Complete {
+			t.Errorf("%s: %+v, want %q and %+v", name, reading, test.want, test.tokens)
 		}
 	}
 	if reading := read(t, startEvent); reading.VendorModel != testModel {
@@ -161,10 +166,10 @@ func TestTheLongestEvent(t *testing.T) {
 
 	const head, tail = `data:{"type":"ping","x":"`, `"}`
 	event := head + strings.Repeat("x", 4<<20-len(head)-len(tail)) + tail
-	if reading := read(t, startEvent+event+"\n\n"+deltaEvent+stopEvent); reading.Unclear != "" || reading.Tokens == nil {
+	if reading := read(t, startEvent+event+"\n\n"+deltaEvent+stopEvent); reading.Unclear != "" || !reading.Complete {
 		t.Errorf("4 MiB: %+v", reading)
 	}
-	if reading := read(t, startEvent+event+" \n\n"+deltaEvent+stopEvent); !strings.Contains(reading.Unclear, "too long") || reading.Tokens != nil {
+	if reading := read(t, startEvent+event+" \n\n"+deltaEvent+stopEvent); !strings.Contains(reading.Unclear, "too long") || reading.Complete {
 		t.Errorf("4 MiB and a byte: %+v", reading)
 	}
 }
@@ -180,7 +185,6 @@ func TestCountsThatMAGSCannotRead(t *testing.T) {
 		"a negative count":       {withUsage(`"input_tokens":-1`), `"input_tokens"`},
 		"a broken count":         {withUsage(`"input_tokens":1.5`), `"input_tokens"`},
 		"a count as text":        {withUsage(`"input_tokens":"1"`), `"input_tokens"`},
-		"a huge count":           {withUsage(`"input_tokens":1000000001`), `"input_tokens"`},
 		"a negative cache count": {withUsage(`"input_tokens":1,"cache_creation":{"ephemeral_1h_input_tokens":-5}`), "ephemeral_1h_input_tokens"},
 		"cache writes as a list": {withUsage(`"input_tokens":1,"cache_creation":[1]`), `"cache_creation"`},
 		"iterations as a number": {withUsage(`"input_tokens":1,"iterations":3`), `"iterations"`},
@@ -189,12 +193,18 @@ func TestCountsThatMAGSCannotRead(t *testing.T) {
 	} {
 		// The answer is complete, and a count that MAGS cannot read is none.
 		reading := read(t, test.text)
-		if !strings.Contains(reading.Unclear, test.want) || reading.Tokens == nil || reading.Tokens.Input > 25 || reading.Tokens.CacheWrite1h != 0 {
-			t.Errorf("%s: %q, tokens %+v, want %q", name, reading.Unclear, reading.Tokens, test.want)
+		if !strings.Contains(reading.Unclear, test.want) || !reading.Complete || reading.Tokens.Input < 0 || reading.Tokens.Input > 25 || reading.Tokens.CacheWrite1h != 0 {
+			t.Errorf("%s: %+v, want %q", name, reading, test.want)
 		}
 	}
 	if reading := read(t, withUsage(`"input_tokens":1000000000`)); reading.Unclear != "" || reading.Tokens.Input != 1_000_000_000 {
 		t.Errorf("the largest count: %+v", reading)
+	}
+	// A higher one is no count of a request, but it is not a low one either.
+	for _, count := range []string{"1000000001", "9223372036854775807"} {
+		if reading := read(t, withUsage(`"input_tokens":`+count)); !strings.Contains(reading.Unclear, `"input_tokens"`) || reading.Tokens.Input != 1_000_000_000 {
+			t.Errorf("the count %s: %+v", count, reading)
+		}
 	}
 }
 

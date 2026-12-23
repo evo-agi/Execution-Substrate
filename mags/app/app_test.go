@@ -27,6 +27,7 @@ import (
 	"execution-substrate/mags/config"
 	"execution-substrate/mags/contract"
 	"execution-substrate/mags/modelapi"
+	"execution-substrate/mags/spend"
 	"execution-substrate/mags/vendorclient/standin"
 	"execution-substrate/mags/vendorkeys"
 )
@@ -37,6 +38,14 @@ const (
 	answer = `data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","usage":{"input_tokens":100}}}` + "\n\n" +
 		`data: {"type":"message_delta","usage":{"output_tokens":20}}` + "\n\n" + `data: {"type":"message_stop"}` + "\n\n"
 )
+
+// now is a clock that starts on a day on which the models have a price, so that
+// the tests do not end with their prices.
+func now() time.Time {
+	return time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC).Add(time.Since(started))
+}
+
+var started = time.Now()
 
 // issuer signs the certificates of MAGS and of its callers.
 type issuer struct {
@@ -106,8 +115,8 @@ func testConfig(t *testing.T, issuer *issuer) config.Config {
 		TLS:      config.TLSConfig{CertFile: filepath.Join(folder, "server.pem"), KeyFile: filepath.Join(folder, "server.key"), ClientCAFile: filepath.Join(folder, "clients.pem")},
 		Security: config.SecurityConfig{BootstrapIssuerCommonName: "bootstrap-ca"},
 		Lanes: []config.LaneConfig{
-			{Name: "agents", BindAddress: "127.0.0.1", ClientSubnet: "127.0.0.0/8"},
-			{Name: "elsewhere", BindAddress: "127.0.0.1", ClientSubnet: "10.0.0.0/24"},
+			{Name: "agents", BindAddress: "10.0.1.1", ClientSubnet: "127.0.0.0/8"},
+			{Name: "elsewhere", BindAddress: "10.0.2.1", ClientSubnet: "10.0.2.0/24"},
 		},
 		State:      config.StateConfig{Dir: filepath.Join(folder, "state"), MaxBytes: 1 << 30},
 		VendorKeys: config.VendorKeysConfig{Dir: filepath.Join(folder, "keys")},
@@ -129,7 +138,16 @@ func testConfig(t *testing.T, issuer *issuer) config.Config {
 // start runs MAGS with a stand-in as its vendor.
 func start(t *testing.T, cfg config.Config, vendor http.HandlerFunc) (*App, Addresses) {
 	t.Helper()
-	return startAt(t, cfg, vendor, time.Now)
+	return startAt(t, cfg, vendor, now)
+}
+
+// listenHere listens on this host in place of an address that it does not have.
+func listenHere(network, address string) (net.Listener, error) {
+	_, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	return net.Listen(network, net.JoinHostPort("127.0.0.1", port))
 }
 
 func startAt(t *testing.T, cfg config.Config, vendor http.HandlerFunc, now func() time.Time) (*App, Addresses) {
@@ -138,6 +156,7 @@ func startAt(t *testing.T, cfg config.Config, vendor http.HandlerFunc, now func(
 	if err != nil {
 		t.Fatal(err)
 	}
+	app.listen = listenHere
 	addresses, err := app.Start()
 	if err != nil {
 		t.Fatal(err)
@@ -164,7 +183,7 @@ func allow(t *testing.T, client *http.Client, address, lane string) string {
 	encoded, err := contract.Allowance{
 		Schema: contract.AllowanceSchema, Run: contract.Run{ID: runID, TokenDigest: contract.RunTokenDigest(token)}, Lane: lane,
 		ModelAPIs:      []contract.ModelAPIAccess{{API: modelapi.AnthropicMessages, KeyName: "dev", Models: []string{"claude-sonnet-5-5"}}},
-		MaxRunSpendUSD: "5.00", EndsAt: contract.FormatTime(time.Now().Add(time.Hour)),
+		MaxRunSpendUSD: "5.00", EndsAt: contract.FormatTime(now().Add(time.Hour)),
 	}.Encode()
 	if err != nil {
 		t.Fatal(err)
@@ -204,9 +223,13 @@ func ask(t *testing.T, address, token string) (int, string) {
 	})
 }
 
+func ledgerPath(cfg config.Config) string {
+	return filepath.Join(cfg.State.Dir, "runs", runID, "ledger.jsonl")
+}
+
 func ledger(t *testing.T, cfg config.Config) string {
 	t.Helper()
-	content, err := os.ReadFile(filepath.Join(cfg.State.Dir, "runs", runID, "ledger.jsonl"))
+	content, err := os.ReadFile(ledgerPath(cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +339,7 @@ func TestShutdownCutsOffARequestThatDoesNotEnd(t *testing.T) {
 		if stopping.Load() {
 			time.Sleep(300 * time.Millisecond)
 		}
-		return time.Now()
+		return now()
 	}
 	app, addresses := startAt(t, cfg, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, answer[:50])
@@ -331,21 +354,30 @@ func TestShutdownCutsOffARequestThatDoesNotEnd(t *testing.T) {
 		done <- text
 	}()
 	<-arrived
+	// Another MAGS can use the folder once the ledger has its last line, and
+	// not before.
+	free := make(chan string, 1)
+	go func() {
+		for t.Context().Err() == nil {
+			if next, err := spend.Open(cfg.State.Dir, cfg.State.MaxBytes, now); err == nil {
+				content, _ := os.ReadFile(ledgerPath(cfg))
+				free <- string(content)
+				next.Close()
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
 	stopping.Store(true)
 	shutdown(t, app, 300*time.Millisecond)
-	// The ledger has its last line when Shutdown returns.
-	if text := ledger(t, cfg); strings.Count(text, "\n") != 3 || strings.Contains(text, `"tokens"`) {
-		t.Errorf("ledger %s", text)
+	for name, text := range map[string]string{"when Shutdown returns": ledger(t, cfg), "when the folder is free": <-free} {
+		if strings.Count(text, "\n") != 3 || strings.Contains(text, `"tokens"`) {
+			t.Errorf("ledger %s: %s", name, text)
+		}
 	}
 	if text := <-done; !strings.HasPrefix(text, "broken off") {
 		t.Errorf("answer %q", text)
 	}
-	// Another MAGS can use the folder.
-	again, err := newApp(cfg, nil, time.Now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	again.store.Close()
 }
 
 func TestStartListensForEveryoneOrNobody(t *testing.T) {
@@ -358,14 +390,14 @@ func TestStartListensForEveryoneOrNobody(t *testing.T) {
 	defer taken.Close()
 	port := taken.Addr().(*net.TCPAddr).Port
 	cfg := testConfig(t, newIssuer(t))
-	app, err := newApp(cfg, nil, time.Now)
+	app, err := newApp(cfg, nil, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer app.store.Close()
 	var opened []net.Listener
 	app.listen = func(network, address string) (net.Listener, error) {
-		listener, err := net.Listen(network, address)
+		listener, err := listenHere(network, address)
 		if err == nil {
 			opened = append(opened, listener)
 		}
@@ -398,7 +430,7 @@ func TestTheServersFollowTheConfig(t *testing.T) {
 
 	cfg := testConfig(t, newIssuer(t))
 	cfg.HTTP.ReadTimeoutSeconds, cfg.HTTP.WriteTimeoutSeconds = 7, 8
-	app, err := newApp(cfg, nil, time.Now)
+	app, err := newApp(cfg, nil, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,7 +492,7 @@ func TestWhatKeepsMAGSFromStarting(t *testing.T) {
 		if err := test.change(&cfg); err != nil {
 			t.Fatal(err)
 		}
-		if app, err := newApp(cfg, nil, time.Now); err == nil {
+		if app, err := newApp(cfg, nil, now); err == nil {
 			app.store.Close()
 			t.Errorf("%s: it starts", name)
 		} else if !strings.Contains(err.Error(), test.want) {
@@ -468,12 +500,12 @@ func TestWhatKeepsMAGSFromStarting(t *testing.T) {
 		}
 	}
 	cfg := testConfig(t, issuer)
-	first, err := newApp(cfg, nil, time.Now)
+	first, err := newApp(cfg, nil, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first.store.Close()
-	if second, err := newApp(cfg, nil, time.Now); err == nil || !strings.Contains(err.Error(), "another process uses this folder") {
+	if second, err := newApp(cfg, nil, now); err == nil || !strings.Contains(err.Error(), "another process uses this folder") {
 		t.Errorf("a second MAGS on one folder: %v, %v", second, err)
 	}
 	for name, change := range map[string]func() error{

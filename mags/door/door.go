@@ -64,17 +64,27 @@ type Doors struct {
 	now    func() time.Time
 	limits limits
 	checks chan struct{}
+	// open is the context of every request until Close.
+	open  context.Context
+	close context.CancelFunc
 	// inUse is read-locked by every request.
 	inUse sync.RWMutex
 }
 
-// Close waits for the requests in progress to settle and lets no other begin.
-// Their connections must be closed already.
-func (d *Doors) Close() { d.inUse.Lock() }
+// Close cuts off the requests in progress, waits for them to settle and lets no
+// other begin. Their connections must be closed already.
+func (d *Doors) Close() {
+	d.close()
+	d.inUse.Lock()
+}
 
 // New returns the doors to one vendor client.
 func New(store *spend.Store, keys *vendorkeys.Store, client *vendorclient.Client, now func() time.Time) *Doors {
-	return &Doors{store: store, keys: keys, vendor: client, now: now, limits: defaultLimits, checks: make(chan struct{}, maxChecks)}
+	open, cancel := context.WithCancel(context.Background())
+	return &Doors{
+		store: store, keys: keys, vendor: client, now: now, limits: defaultLimits, checks: make(chan struct{}, maxChecks),
+		open: open, close: cancel,
+	}
 }
 
 // Door is the door of one lane.
@@ -166,6 +176,11 @@ func (d *Door) ServeHTTP(plain http.ResponseWriter, r *http.Request) {
 	// This also bounds what the server reads of a body that MAGS refuses.
 	if err := control.SetReadDeadline(time.Now().Add(d.limits.body)); err != nil {
 		panic(fmt.Sprintf("mags: a door needs a connection with deadlines: %v", err))
+	}
+	// An older version cannot show that an answer was cut off.
+	if !r.ProtoAtLeast(1, 1) {
+		refuse(http.StatusHTTPVersionNotSupported, "", "use HTTP/1.1").write(w)
+		return
 	}
 	token, _ := anthropicmessages.RunToken(r.Header)
 	request, err := d.store.Begin(token, d.lane)
@@ -353,10 +368,12 @@ func (d *Door) pass(ctx context.Context, w answerWriter, r *http.Request, reques
 // price puts what an answer says about its cost into the outcome, which holds
 // the full reservation as the charge.
 func price(outcome *spend.Outcome, order order, reading anthropicmessages.Reading, runID string) {
-	outcome.VendorModel, outcome.Tokens = reading.VendorModel, reading.Tokens
-	var cost contract.Amount
-	if reading.Tokens != nil {
-		cost = order.price.Charge(*reading.Tokens)
+	outcome.VendorModel = reading.VendorModel
+	cost := order.price.Charge(reading.Tokens)
+	// The counts of an answer that broke off are not its last ones. They go
+	// into the ledger only when the charge comes from them.
+	if reading.Complete || cost > order.reservation {
+		outcome.Tokens = &reading.Tokens
 	}
 	switch {
 	case reading.UnknownPrice != "":

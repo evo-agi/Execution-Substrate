@@ -138,22 +138,31 @@ func normalizedGrowth(text string) int64 {
 // rewrittenGrowth bounds what a value can gain when it is written as JSON
 // again: a space or a line break before and after it, the escaped form of
 // every character outside ASCII, and all digits of a number with an exponent.
+// The text can be brought into NFKC first, and then it has other characters.
 func rewrittenGrowth(token json.Token) int64 {
-	const separators, longestNumber, escaped = 2, 24, len(`\u0000`)
+	const separators, longestNumber = 2, 24
 	growth := separators
 	switch value := token.(type) {
 	case string:
-		for _, character := range value {
-			if character >= utf8.RuneSelf {
-				growth += escaped*utf16.RuneLen(character) - utf8.RuneLen(character)
-			}
-		}
+		growth += max(escapedGrowth(value), escapedGrowth(norm.NFKC.String(value)))
 	case json.Number:
 		if strings.ContainsAny(string(value), "eE") {
 			growth += longestNumber
 		}
 	}
 	return int64(growth)
+}
+
+// escapedGrowth is by how many bytes text gets longer when every character
+// outside ASCII is escaped.
+func escapedGrowth(text string) int {
+	growth := 0
+	for _, character := range text {
+		if character >= utf8.RuneSelf {
+			growth += len(`\u0000`)*utf16.RuneLen(character) - utf8.RuneLen(character)
+		}
+	}
+	return growth
 }
 
 func (w *walk) value(at string, shape Shape) error {

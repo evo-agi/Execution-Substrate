@@ -16,9 +16,11 @@ import (
 type Reading struct {
 	// VendorModel is the model that the answer names.
 	VendorModel string
-	// Tokens are the vendor's counts, or nil when the answer is not complete
-	// or a count is missing.
-	Tokens *modelapi.TokenCounts
+	// Tokens are the vendor's counts so far. The answer cost at least that.
+	Tokens modelapi.TokenCounts
+	// Complete says that the answer came to its end, so that no higher count
+	// follows.
+	Complete bool
 	// Unclear says why the counts do not settle the cost, or is empty.
 	Unclear string
 	// UnknownPrice names a price that the price table does not hold, or is
@@ -161,7 +163,8 @@ const (
 )
 
 // maxCount is far above what one request can use. It keeps a charge within
-// the range of an amount.
+// the range of an amount: a higher one that is still a number of 64 bits is
+// charged as this one.
 const maxCount = 1_000_000_000
 
 func (m *Meter) usage(fields map[string]json.RawMessage) {
@@ -237,9 +240,8 @@ func (m *Meter) count(name string, value json.RawMessage) {
 	var count int64
 	if json.Unmarshal(value, &count) != nil || count < 0 || count > maxCount {
 		m.doubt(name)
-		return
 	}
-	m.counts[name] = max(m.counts[name], count)
+	m.counts[name] = max(m.counts[name], min(count, maxCount))
 }
 
 func (m *Meter) expect(name string, value json.RawMessage, known ...string) {
@@ -268,34 +270,32 @@ var snapshotDate = regexp.MustCompile(`^-[0-9]{8}$`)
 
 // Reading returns what the answer has said so far.
 func (m *Meter) Reading() Reading {
-	reading := Reading{VendorModel: m.model, Unclear: m.unclear, UnknownPrice: m.price}
+	hour := m.counts[cacheWrite1h]
+	reading := Reading{
+		VendorModel: m.model, Complete: m.Complete(), Unclear: m.unclear, UnknownPrice: m.price,
+		Tokens: modelapi.TokenCounts{
+			Input: m.counts[inputTokens],
+			// The total can be there without its parts.
+			CacheWrite5m: max(m.counts[cacheWriteTokens]-hour, m.counts[cacheWrite5m]),
+			CacheWrite1h: hour,
+			CacheRead:    m.counts[cacheReadTokens],
+			Output:       m.counts[outputTokens],
+		},
+	}
 	if m.model != "" && m.model != m.asked {
 		date, sameModel := bytes.CutPrefix([]byte(m.model), []byte(m.asked))
 		if !sameModel || !snapshotDate.Match(date) {
 			reading.UnknownPrice = "model"
 		}
 	}
-	if m.state != stopped {
-		if reading.Unclear == "" {
-			reading.Unclear = "the answer broke off"
-		}
-		return reading
-	}
 	switch {
 	case reading.Unclear != "":
+	case !reading.Complete:
+		reading.Unclear = "the answer broke off"
 	case m.model == "":
 		reading.Unclear = "the answer names no model"
 	case m.counts[inputTokens]+m.counts[cacheReadTokens]+m.counts[cacheWriteTokens] == 0:
 		reading.Unclear = "the answer has no count of its input"
-	}
-	hour := m.counts[cacheWrite1h]
-	reading.Tokens = &modelapi.TokenCounts{
-		Input: m.counts[inputTokens],
-		// The total can be there without its parts.
-		CacheWrite5m: max(m.counts[cacheWriteTokens]-hour, m.counts[cacheWrite5m]),
-		CacheWrite1h: hour,
-		CacheRead:    m.counts[cacheReadTokens],
-		Output:       m.counts[outputTokens],
 	}
 	return reading
 }

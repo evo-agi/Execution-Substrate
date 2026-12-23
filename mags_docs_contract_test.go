@@ -21,7 +21,7 @@ var magsSections = []struct {
 			"MAGS, the Model Access Governance Service, is the door from a run to a model API (`.docs/system_overview/egress_lanes.md`). ES does not use it yet, so no bring-up runbook starts it. `.examples/config/mags.json` is a template.",
 			"MAGS reads its config with exact keys, as ES does: it refuses a key repeated in one object and a key in another letter case.",
 			"### Required config groups",
-			"- `http`: where ES reaches MAGS. No run may reach it. After a stop, requests in progress have `shutdown_timeout_seconds` to end. MAGS then cuts them off and charges them in full",
+			"- `http`: where ES reaches MAGS. No run may reach it, so `bind_address` is one IP address of this host that no lane has, and never `0.0.0.0` or `::`. After a stop, requests in progress have `shutdown_timeout_seconds` to end. MAGS then cuts them off and charges them in full",
 			"- `tls`",
 			"- `security`",
 			"- `lanes`: at least one",

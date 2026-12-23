@@ -90,7 +90,6 @@ func Load(path string) (Config, error) {
 
 func (c Config) Validate() error {
 	for _, text := range []struct{ name, value string }{
-		{"http.bind_address", c.HTTP.BindAddress},
 		{"tls.cert_file", c.TLS.CertFile},
 		{"tls.key_file", c.TLS.KeyFile},
 		{"tls.client_ca_file", c.TLS.ClientCAFile},
@@ -99,6 +98,9 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(text.value) == "" {
 			return fmt.Errorf("%s is required", text.name)
 		}
+	}
+	if _, err := hostAddress("http.bind_address", c.HTTP.BindAddress); err != nil {
+		return err
 	}
 	if c.HTTP.Port < 0 || c.HTTP.Port > 65535 {
 		return fmt.Errorf("http.port must be between 0 and 65535")
@@ -124,6 +126,16 @@ func (c Config) Validate() error {
 	return c.validateFolders()
 }
 
+// hostAddress parses where a server listens. That must not be every address,
+// in either spelling of an IPv4 one: other networks would reach it.
+func hostAddress(name, value string) (netip.Addr, error) {
+	address, err := netip.ParseAddr(value)
+	if err != nil || address.Unmap().IsUnspecified() {
+		return netip.Addr{}, fmt.Errorf("%s %q must be one IP address of this host", name, value)
+	}
+	return address.Unmap(), nil
+}
+
 func (c Config) validateLanes() error {
 	if len(c.Lanes) == 0 {
 		return fmt.Errorf("lanes must name at least one lane")
@@ -133,11 +145,12 @@ func (c Config) validateLanes() error {
 		if !contract.ValidName(lane.Name) {
 			return fmt.Errorf("%s.name %q must be lower-case letters, digits and hyphens, at most 63 of them", at, lane.Name)
 		}
-		// A lane must not listen on every address, in either spelling of an
-		// IPv4 one: other networks would reach its door.
-		address, err := netip.ParseAddr(lane.BindAddress)
-		if err != nil || address.Unmap().IsUnspecified() {
-			return fmt.Errorf("%s.bind_address %q must be one IP address of this host", at, lane.BindAddress)
+		address, err := hostAddress(at+".bind_address", lane.BindAddress)
+		if err != nil {
+			return err
+		}
+		if control, _ := hostAddress("", c.HTTP.BindAddress); control == address {
+			return fmt.Errorf("http.bind_address and %s.bind_address are the same: no run may reach the address for ES", at)
 		}
 		if lane.Port < 0 || lane.Port > 65535 {
 			return fmt.Errorf("%s.port must be between 0 and 65535", at)

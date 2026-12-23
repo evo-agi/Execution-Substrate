@@ -93,8 +93,18 @@ func Open(folder string, maxBytes int64, now func() time.Time) (*Store, error) {
 	return &Store{folder: folder, maxBytes: maxBytes, now: now, lock: lock, sync: (*os.File).Sync, runs: map[string]*run{}}, nil
 }
 
-// Close lets another process use the folder.
-func (s *Store) Close() error { return s.lock.Close() }
+// Close writes what an earlier failure of the disk kept out of the ledgers and
+// lets another process use the folder.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.runs {
+		r.mu.Lock()
+		r.settle()
+		r.mu.Unlock()
+	}
+	return s.lock.Close()
+}
 
 func (s *Store) runFolder(runID string) string { return filepath.Join(s.folder, "runs", runID) }
 
@@ -112,8 +122,9 @@ func (s *Store) Lookup(runID string) ([]byte, error) {
 
 // Put stores an allowance and starts the run's ledger. A run has one
 // allowance for good: Put reports false when the same one is already there,
-// and ErrDiffers when another one is.
-func (s *Store) Put(allowance contract.Allowance) (created bool, err error) {
+// and ErrDiffers when another one is. A new one is stored only when check
+// returns no error.
+func (s *Store) Put(allowance contract.Allowance, check func() error) (created bool, err error) {
 	encoded, err := allowance.Encode()
 	if err != nil {
 		return false, err
@@ -129,6 +140,9 @@ func (s *Store) Put(allowance contract.Allowance) (created bool, err error) {
 			return false, ErrDiffers
 		}
 		return false, nil
+	}
+	if err := check(); err != nil {
+		return false, err
 	}
 	s.forgetEnded()
 	used, err := s.usedBytes()
@@ -196,12 +210,13 @@ func (s *Store) ledgerRoom(runID string) int64 {
 	return info.Size()
 }
 
-// forgetEnded drops ended runs from memory. Their files stay.
+// forgetEnded drops ended runs from memory once their ledgers are whole. Their
+// files stay.
 func (s *Store) forgetEnded() {
 	now := s.now()
 	for id, r := range s.runs {
 		r.mu.Lock()
-		if !now.Before(r.terms.EndsAt) && r.active == 0 {
+		if !now.Before(r.terms.EndsAt) && r.active == 0 && r.settle() {
 			r.forgotten = true
 			r.closeLedger()
 			delete(s.runs, id)

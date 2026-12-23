@@ -356,7 +356,8 @@ address outside the lane's own network.
   replace the reservation, before the run sees the end of the answer. The full
   reservation is charged when the answer breaks off, when the run hangs up,
   when a count is missing or MAGS cannot read it, or when it is unclear
-  whether the vendor did the work.
+  whether the vendor did the work. If the counts that MAGS has read by then
+  cost more than the reservation, that cost is charged instead.
 - **Release.** A reservation is released only when MAGS sent nothing, or for
   answers on a closed list: those the vendor documents, or a test shows, as
   not billed. That list is empty today, because the vendor does not say which
@@ -374,6 +375,10 @@ address outside the lane's own network.
   for it. If it was the end of a request, the reservation stays open and
   counts as spent. A ledger that is missing, or damaged in any other way,
   refuses its run's requests.
+- **When the disk fails.** When the end of a request cannot be written, MAGS
+  keeps it in memory and writes it before it accepts another request of the
+  run, or when it stops. A crash before that loses it: its reservation then
+  counts as spent, and an allowance that it ended is in force again.
 
 MAGS has one price table. For each model it holds the price of each kind of
 token, every prompt size from which a higher price applies and the prices from
@@ -404,15 +409,16 @@ has one line:
 {"event":"refused","request":2,"started_at":"2027-01-02T15:04:31Z","duration_ms":3,"model_api":"anthropic-messages","path":"/v1/messages","request_bytes":812,"status":403,"refusal":"model_not_allowed"}
 ```
 
-`ends_allowance` in a line of an end says why that request ended the run's
-allowance. A ledger never holds a body, a header, a run token or a key.
+`tokens` in a line of an end are there when the answer is complete, or when
+the charge comes from the counts of an incomplete one. `ends_allowance` says
+why that request ended the run's allowance. A ledger never holds a body, a header, a run token or a key.
 
 - When its run token is what MAGS refuses, a request leaves no line, and MAGS
   only counts it for the lane. `GET /health` shows the count as
   `refused_run_tokens`. A request that MAGS refuses because it cannot read or
   write the ledger leaves no line either, only one in MAGS's own log.
-- A line has no `status` when the run hung up before the vendor answered, and
-  no `refusal` when a refusal has no code.
+- A line has no `status` when the run hung up, or MAGS stopped, before the
+  vendor answered, and no `refusal` when a refusal has no code.
 - A run must not choose what fills the disk. So the path and the model asked
   for are recorded only when the closed list and the allowance hold them, and
   a value from the vendor that is too long or in an unexpected form is left
@@ -450,7 +456,8 @@ what to do next.
 
 A request that is not valid HTTP, whose headers are over their limit, or that
 is sent too slowly gets a plain HTTP error or a closed connection, without a
-code.
+code. So does one over HTTP/1.0, where a run could take a part of an answer
+for all of it.
 
 Agents try again after `429` and `5xx`. So a refusal that will not change on a
 second try never uses them. An answer from the vendor keeps its own status and
