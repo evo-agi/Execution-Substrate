@@ -1040,6 +1040,9 @@ type operationalChildFixture struct {
 	Trust                                                                               egscontract.RuntimeTrustPolicy
 	VerifierKeyID, VerifierAlgorithm                                                    string
 	VerifierKey                                                                         []byte
+	// OwnerPolicy is the document the parent's Service holds: with another one
+	// the child would have another admission content.
+	OwnerPolicy []byte
 	// HoldBeforePrestage makes the child report that it is held between two
 	// writer turns and wait for a second "go"; it then reports its result
 	// without asserting one.
@@ -1064,6 +1067,7 @@ func (f *operationalFixture) childFixture() operationalChildFixture {
 		Epoch: realm.epoch, Port: realm.port, UID: realm.owner.UID, GID: realm.owner.GID, Certificate: f.certificate, Template: f.template, Request: f.raw,
 		Trust: *f.service.trustModel, VerifierKeyID: f.service.provenanceVerifier.keyID,
 		VerifierAlgorithm: f.service.provenanceVerifier.algorithm, VerifierKey: f.service.provenanceVerifier.publicKey,
+		OwnerPolicy: f.service.ownerPolicy.Document,
 	}
 }
 
@@ -1116,7 +1120,11 @@ func TestOperationalHandoffChildProcess(t *testing.T) {
 	if _, err := fmt.Fscanln(os.Stdin, &gate); err != nil || gate != "go" {
 		t.Fatalf("missing process barrier: %v", err)
 	}
-	service := &Service{trustModel: &f.Trust, provenanceVerifier: &ed25519Verifier{
+	policy, err := ownerpolicy.Load(f.OwnerPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{trustModel: &f.Trust, ownerPolicy: &policy, provenanceVerifier: &ed25519Verifier{
 		algorithm: f.VerifierAlgorithm, keyID: f.VerifierKeyID, publicKey: f.VerifierKey}, trustModelVerified: true,
 		operationalRelease: testOperationalRelease()}
 	service.trustModelOwner = service
