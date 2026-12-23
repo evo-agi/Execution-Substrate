@@ -14,10 +14,14 @@ import (
 	"testing"
 )
 
-// A Nomad answer that never ends, and counts what is read of it.
-type endlessBody struct{ read int64 }
+// A Nomad answer of 128 MiB, twice what ES may read of it, that counts what is
+// read.
+type longBody struct{ read int64 }
 
-func (body *endlessBody) Read(buffer []byte) (int, error) {
+func (body *longBody) Read(buffer []byte) (int, error) {
+	if body.read >= 128<<20 {
+		return 0, io.EOF
+	}
 	for i := range buffer {
 		buffer[i] = 'x'
 	}
@@ -25,7 +29,7 @@ func (body *endlessBody) Read(buffer []byte) (int, error) {
 	return len(buffer), nil
 }
 
-func (*endlessBody) Close() error { return nil }
+func (*longBody) Close() error { return nil }
 
 func TestLogsAreReturnedWholeOrRefused(t *testing.T) {
 	fetch := func(body io.ReadCloser) ([]byte, *Error) {
@@ -49,13 +53,13 @@ func TestLogsAreReturnedWholeOrRefused(t *testing.T) {
 	if len(got) != 0 || !reflect.DeepEqual(err, refusal) {
 		t.Fatalf("a log of 64 MiB and one byte: %d bytes, %+v, want %+v", len(got), err, refusal)
 	}
-	endless := &endlessBody{}
-	got, err = fetch(endless)
+	long := &longBody{}
+	got, err = fetch(long)
 	if len(got) != 0 || !reflect.DeepEqual(err, refusal) {
-		t.Fatalf("a log without an end: %d bytes, %+v, want %+v", len(got), err, refusal)
+		t.Fatalf("a log of 128 MiB: %d bytes, %+v, want %+v", len(got), err, refusal)
 	}
-	if endless.read != 64<<20+1 {
-		t.Fatalf("ES read %d bytes of a log without an end, want 64 MiB and one", endless.read)
+	if long.read != 64<<20+1 {
+		t.Fatalf("ES read %d bytes of a log of 128 MiB, want 64 MiB and one", long.read)
 	}
 }
 

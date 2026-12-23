@@ -561,6 +561,11 @@ func TestReliableBindingRefusesTheAgentProfile(t *testing.T) {
 	if bindingJobEnvelopeValid(resolved) {
 		t.Error("the envelope check accepts the agent profile")
 	}
+	for name, want := range map[string]bool{"static-script/default": true, "agent/v1": false, "": false} {
+		if _, ok := bindingExpectedJobEnvelope(name); ok != want {
+			t.Errorf("the binding expects a job envelope for profile %q = %t, want %t", name, ok, want)
+		}
+	}
 
 	ordinary := newAgentRun(t, false)
 	ordinary.request.Invocation.Annotations = nil

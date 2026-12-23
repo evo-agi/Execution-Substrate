@@ -404,6 +404,7 @@ func TestProducerContractDeclarationMarksSubmitlessServiceDisabled(t *testing.T)
 	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "disabled")
 	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileDefaultStaticScript, "submit_not_configured")
 	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileControlPlaneNormalShell, "submit_not_configured")
+	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "submit_not_configured")
 }
 
 func TestProducerContractDeclarationMarksDisabledRuntimeProfileReason(t *testing.T) {
@@ -415,6 +416,8 @@ func TestProducerContractDeclarationMarksDisabledRuntimeProfileReason(t *testing
 	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileDefaultStaticScript, "enabled")
 	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileControlPlaneNormalShell, "disabled")
 	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileControlPlaneNormalShell, "profile_not_enabled")
+	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "disabled")
+	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "profile_not_enabled")
 }
 
 func producerContractSubmitConfig(enableControlPlaneProfile bool) esconfig.Config {
