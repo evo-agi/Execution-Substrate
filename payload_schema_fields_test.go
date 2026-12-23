@@ -251,7 +251,7 @@ func (w *versionFieldWalker) checkStruct(st *ast.StructType) {
 	for _, field := range st.Fields.List {
 		tagName, hasTag, ignored, err := parseJSONTag(field.Tag)
 		if err != nil {
-			w.err = fmt.Errorf("parse struct tag at %s:%d: %v", w.file, w.fset.Position(field.Tag.Pos()).Line, err)
+			w.err = fmt.Errorf("parse struct tag at %s:%d: %v", w.file, w.fset.PositionFor(field.Tag.Pos(), false).Line, err)
 			return
 		}
 		if !hasTag || ignored || tagName == "" {
@@ -265,7 +265,7 @@ func (w *versionFieldWalker) checkStruct(st *ast.StructType) {
 		if count == 0 {
 			count = 1
 		}
-		line := w.fset.Position(field.Pos()).Line
+		line := w.fset.PositionFor(field.Pos(), false).Line
 		for range count {
 			w.findings = append(w.findings, versionFieldOccurrence{
 				key: versionFieldKey{
