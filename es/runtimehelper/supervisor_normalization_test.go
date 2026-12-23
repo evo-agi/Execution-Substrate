@@ -141,7 +141,7 @@ func TestPostWorkloadNormalizationPhaseFailsWhenMarkerCannotBeWritten(t *testing
 	markerPath := ownershipnorm.MarkerPath(platformDir)
 
 	restore := writeMarkerFile
-	writeMarkerFile = func(string, []byte, os.FileMode) error {
+	writeMarkerFile = func(string, []byte, os.FileMode, int, int) error {
 		return errors.New("disk full")
 	}
 	defer func() {
@@ -166,7 +166,7 @@ func TestPostWorkloadNormalizationPhaseNamesTheMarkerLast(t *testing.T) {
 
 	restore := writeMarkerFile
 	defer func() { writeMarkerFile = restore }()
-	writeMarkerFile = func(path string, data []byte, mode os.FileMode) error {
+	writeMarkerFile = func(path string, data []byte, mode os.FileMode, _ int, _ int) error {
 		if path == markerPath {
 			t.Error("the marker is written under its own name")
 		}
@@ -203,12 +203,10 @@ func TestPostWorkloadNormalizationPhaseNamesTheMarkerLast(t *testing.T) {
 	}
 }
 
-// linkKinds are the two ways in which a name can stand for another file.
-var linkKinds = map[string]func(target string, path string) error{"symbolic link": os.Symlink, "hard link": os.Link}
-
-// linkedMarkerFixture is a finished run in whose platform folder path, relative
-// to that folder, is a link to a file. unchanged checks that file.
-func linkedMarkerFixture(t *testing.T, link func(string, string) error, path func(platformDir string) string) (cfg supervisorConfig, platformDir string, unchanged func()) {
+// takenMarkerFixture is a finished run in whose platform folder put has taken
+// the name that path gives. unchanged checks the text of the file that a link
+// leads to; the hand-back gives the mode of its own files to a hard link too.
+func takenMarkerFixture(t *testing.T, put func(string, string) error, path func(platformDir string) string) (cfg supervisorConfig, platformDir string, unchanged func()) {
 	t.Helper()
 	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
 	cfg, platformDir = newPostWorkloadNormalizationFixture(t, "run-deadbeefdeadbeef")
@@ -216,13 +214,13 @@ func linkedMarkerFixture(t *testing.T, link func(string, string) error, path fun
 	if err := os.WriteFile(target, []byte("target\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := link(target, path(platformDir)); err != nil {
+	if err := put(target, path(platformDir)); err != nil {
 		t.Fatal(err)
 	}
 	return cfg, platformDir, func() {
 		t.Helper()
 		if data, err := os.ReadFile(target); err != nil || string(data) != "target\n" {
-			t.Fatalf("the link's target holds %q (%v)", data, err)
+			t.Fatalf("the other file holds %q (%v)", data, err)
 		}
 	}
 }
@@ -241,10 +239,10 @@ func requireMarkerFile(t *testing.T, platformDir string) {
 	}
 }
 
-func TestTheMarkerIsNotWrittenThroughALinkAtItsTemporaryName(t *testing.T) {
-	for kind, link := range linkKinds {
+func TestTheMarkerIsANewFileWhateverHasItsTemporaryName(t *testing.T) {
+	for kind, put := range otherFileKinds {
 		t.Run(kind, func(t *testing.T) {
-			cfg, platformDir, unchanged := linkedMarkerFixture(t, link, temporaryMarkerPath)
+			cfg, platformDir, unchanged := takenMarkerFixture(t, put, temporaryMarkerPath)
 			if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); !errors.Is(err, os.ErrExist) {
 				t.Fatalf("hand back = %v, want an error that the name is taken", err)
 			}
@@ -265,10 +263,10 @@ func TestTheMarkerIsNotWrittenThroughALinkAtItsTemporaryName(t *testing.T) {
 	}
 }
 
-func TestTheMarkerIsNotWrittenThroughALinkAtItsName(t *testing.T) {
-	for kind, link := range linkKinds {
+func TestTheMarkerIsANewFileWhateverHasItsName(t *testing.T) {
+	for kind, put := range otherFileKinds {
 		t.Run(kind, func(t *testing.T) {
-			cfg, platformDir, unchanged := linkedMarkerFixture(t, link, ownershipnorm.MarkerPath)
+			cfg, platformDir, unchanged := takenMarkerFixture(t, put, ownershipnorm.MarkerPath)
 			if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err != nil {
 				t.Fatal(err)
 			}
@@ -276,13 +274,13 @@ func TestTheMarkerIsNotWrittenThroughALinkAtItsName(t *testing.T) {
 			requireMarkerFile(t, platformDir)
 		})
 		t.Run(kind+" from an earlier start", func(t *testing.T) {
-			_, platformDir, unchanged := linkedMarkerFixture(t, link, ownershipnorm.MarkerPath)
+			_, platformDir, unchanged := takenMarkerFixture(t, put, ownershipnorm.MarkerPath)
 			if err := removeEarlierMarker(platformDir); err != nil {
 				t.Fatal(err)
 			}
 			unchanged()
 			if _, err := os.Lstat(ownershipnorm.MarkerPath(platformDir)); !os.IsNotExist(err) {
-				t.Fatalf("the link is still there: %v", err)
+				t.Fatalf("it is still there: %v", err)
 			}
 		})
 	}

@@ -62,7 +62,7 @@ const (
 )
 
 var (
-	writeMarkerFile = writeSyncedFile
+	writeMarkerFile = writeNewFile
 	syncFile        = (*os.File).Sync
 )
 
@@ -857,33 +857,13 @@ func writeOwnershipNormalizationMarker(platformDir string, runID string, targetU
 	if err != nil {
 		return fmt.Errorf("marshal marker: %w", err)
 	}
-	if err := writeMarkerFile(temporaryPath, append(payload, '\n'), markerFileMode); err != nil {
+	if err := writeMarkerFile(temporaryPath, append(payload, '\n'), markerFileMode, targetUID, targetGID); err != nil {
 		return err
-	}
-	if err := os.Lchown(temporaryPath, targetUID, targetGID); err != nil {
-		return fmt.Errorf("set marker ownership: %w", err)
-	}
-	if err := os.Chmod(temporaryPath, markerFileMode); err != nil {
-		return fmt.Errorf("set marker mode: %w", err)
 	}
 	if err := ensureMarkerAuthorityBoundary(platformDir, temporaryPath, workloadUID, workloadGID); err != nil {
 		return err
 	}
 	return os.Rename(temporaryPath, markerPath)
-}
-
-// writeSyncedFile writes a new file and returns once it is on disk. It fails
-// when anything has the file's name already.
-func writeSyncedFile(path string, data []byte, mode os.FileMode) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, mode)
-	if err != nil {
-		return err
-	}
-	_, err = file.Write(data)
-	if err == nil {
-		err = syncFile(file)
-	}
-	return errors.Join(err, file.Close())
 }
 
 func ensureMarkerAuthorityBoundary(platformDir string, markerPath string, uid int, gid int) error {

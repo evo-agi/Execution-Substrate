@@ -339,8 +339,8 @@ func writeStdoutRecord(platformDir string, record runlog.Record) error {
 	return os.Rename(temporaryPath, path)
 }
 
-// writeNewFile creates a file with this content, mode and owner. It fails when
-// anything has the file's name already.
+// writeNewFile creates a file with this content, mode and owner, and returns
+// once it is on disk. It fails when anything has the file's name already.
 func writeNewFile(path string, content []byte, mode os.FileMode, uid int, gid int) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, mode)
 	if err != nil {
@@ -353,6 +353,9 @@ func writeNewFile(path string, content []byte, mode os.FileMode, uid int, gid in
 	if err == nil {
 		// The umask can have taken something from the mode.
 		err = file.Chmod(mode)
+	}
+	if err == nil {
+		err = syncFile(file)
 	}
 	return errors.Join(err, file.Close())
 }
