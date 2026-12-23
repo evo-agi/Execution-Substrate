@@ -392,7 +392,13 @@ func TestRandomOrdersMatchTheModel(t *testing.T) {
 	seeds := modelRunSeeds(t)
 	template := newModelTemplate(t)
 	t.Logf("running %d random orders", len(seeds))
-	runModelOrders(t, seeds, template)
+	counts := runModelOrders(t, seeds, template)
+	t.Log("\n" + counts.table())
+	if _, single := os.LookupEnv("CONTROLSTATE_MODEL_SEED"); !single {
+		if err := counts.check(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func modelRunSeeds(t *testing.T) []int64 {
@@ -425,12 +431,13 @@ type modelFailure struct {
 	trace   string
 }
 
-func runModelOrders(t *testing.T, seeds []int64, template modelTemplate) {
+func runModelOrders(t *testing.T, seeds []int64, template modelTemplate) modelCounts {
 	t.Helper()
 	workers := 32
 	if workers > len(seeds) {
 		workers = len(seeds)
 	}
+	locals := make([]modelCounts, workers)
 	jobs := make(chan int64)
 	stop := make(chan struct{})
 	var stopOnce sync.Once
@@ -439,7 +446,7 @@ func runModelOrders(t *testing.T, seeds []int64, template modelTemplate) {
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
-		go func() {
+		go func(counts *modelCounts) {
 			defer wg.Done()
 			dir, err := os.MkdirTemp("", "controlstate-model-")
 			if err != nil {
@@ -461,7 +468,7 @@ func runModelOrders(t *testing.T, seeds []int64, template modelTemplate) {
 				// Every hundredth seed starts with no database; the rest
 				// start from a copy of the template installation.
 				present := seed%100 != 0
-				if failure := runModelOrder(dir, seed, present, template); failure != nil {
+				if failure := runModelOrder(dir, seed, present, template, counts); failure != nil {
 					mu.Lock()
 					if first == nil {
 						first = failure
@@ -471,7 +478,7 @@ func runModelOrders(t *testing.T, seeds []int64, template modelTemplate) {
 					return
 				}
 			}
-		}()
+		}(&locals[i])
 	}
 send:
 	for _, seed := range seeds {
@@ -486,6 +493,15 @@ send:
 	if first != nil {
 		t.Fatalf("seed %d: %s\ninitial: %s\noperations:\n%s", first.seed, first.problem, first.initial, first.trace)
 	}
+	var total modelCounts
+	for i := range locals {
+		for op := 0; op < 8; op++ {
+			for out := 0; out < numOutcomes; out++ {
+				total.counts[op][out] += locals[i].counts[op][out]
+			}
+		}
+	}
+	return total
 }
 
 func resetModelOrderDir(dir string, present bool, template []byte) error {
@@ -503,6 +519,72 @@ func resetModelOrderDir(dir string, present bool, template []byte) error {
 	return nil
 }
 
+const (
+	outcomeOK = iota
+	outcomeOutOfRange
+	outcomeNotFound
+	outcomeExists
+	outcomeHeld
+	outcomeStale
+	outcomeNotHigher
+	outcomeClosed
+	outcomeUnavailable
+	numOutcomes
+)
+
+var modelOpNames = [...]string{"init", "open", "restore", "close", "installation", "floor", "raise", "confirm"}
+var modelOutcomeNames = [...]string{"ok", "out_of_range", "not_found", "exists", "held", "stale", "not_higher", "closed", "unavailable"}
+var modelKnownRefusals = map[int][]int{
+	opInit: {outcomeOutOfRange, outcomeExists, outcomeUnavailable}, opOpen: {outcomeNotFound, outcomeHeld, outcomeUnavailable},
+	opRestore: {outcomeOutOfRange, outcomeNotFound, outcomeHeld, outcomeUnavailable}, opInstallation: {outcomeClosed, outcomeUnavailable},
+	opFloor: {outcomeClosed, outcomeUnavailable}, opRaise: {outcomeClosed, outcomeUnavailable, outcomeStale, outcomeNotHigher},
+	opConfirm: {outcomeClosed, outcomeUnavailable, outcomeStale},
+}
+
+type modelCounts struct{ counts [8][numOutcomes]int64 }
+
+var modelOutcomeIndex = map[string]int{
+	"nil": outcomeOK, "floor out of range": outcomeOutOfRange, "ErrNotFound": outcomeNotFound,
+	"ErrExists": outcomeExists, "ErrHeld": outcomeHeld, "ErrStale": outcomeStale,
+	"ErrNotHigher": outcomeNotHigher, "ErrClosed": outcomeClosed, "ErrUnavailable": outcomeUnavailable,
+}
+
+func (c *modelCounts) add(op int, err error) {
+	if out, ok := modelOutcomeIndex[modelErrorKind(err)]; ok {
+		c.counts[op][out]++
+	}
+}
+func (c *modelCounts) check() error {
+	for op := 0; op < 8; op++ {
+		if c.counts[op][outcomeOK] == 0 {
+			return fmt.Errorf("%s never succeeded", modelOpNames[op])
+		}
+		for _, out := range modelKnownRefusals[op] {
+			if c.counts[op][out] == 0 {
+				return fmt.Errorf("%s never got %s", modelOpNames[op], modelOutcomeNames[out])
+			}
+		}
+	}
+	for _, op := range []int{opRaise, opConfirm, opRestore} {
+		if c.counts[op][outcomeOK] < 100 {
+			return fmt.Errorf("%s succeeded %d times, want at least 100", modelOpNames[op], c.counts[op][outcomeOK])
+		}
+	}
+	return nil
+}
+func (c *modelCounts) table() string {
+	b := "operation outcome counts:"
+	for op := 0; op < 8; op++ {
+		b += "\n" + modelOpNames[op] + ":"
+		for out, count := range c.counts[op] {
+			if count > 0 {
+				b += fmt.Sprintf(" %s=%d", modelOutcomeNames[out], count)
+			}
+		}
+	}
+	return b
+}
+
 type modelRunner struct {
 	dir       string
 	seed      int64
@@ -512,19 +594,21 @@ type modelRunner struct {
 	store     Store
 	wantID    [32]byte
 	trace     []string
+	counts    *modelCounts
 	ctx       context.Context
 	ended     context.Context
 }
 
-func runModelOrder(dir string, seed int64, present bool, template modelTemplate) *modelFailure {
+func runModelOrder(dir string, seed int64, present bool, template modelTemplate, counts *modelCounts) *modelFailure {
 	if err := resetModelOrderDir(dir, present, template.file); err != nil {
 		return &modelFailure{seed: seed, problem: fmt.Sprintf("resetting the state folder: %v", err)}
 	}
 	r := &modelRunner{
-		dir:   dir,
-		seed:  seed,
-		ctx:   context.Background(),
-		trace: make([]string, 0, 61),
+		dir:    dir,
+		seed:   seed,
+		counts: counts,
+		ctx:    context.Background(),
+		trace:  make([]string, 0, 61),
 	}
 	ended, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -693,31 +777,31 @@ func chooseModelOp(rng *rand.Rand, present, haveStore, isOpen bool) int {
 	var weights [8]int
 	switch {
 	case !present:
-		weights[opInit] = 800
-		weights[opOpen] = 100
-		weights[opRestore] = 100
+		weights[opInit] = 600
+		weights[opOpen] = 200
+		weights[opRestore] = 200
 	case !haveStore:
 		weights[opOpen] = 920
-		weights[opInit] = 50
-		weights[opRestore] = 30
+		weights[opInit] = 60
+		weights[opRestore] = 20
 	case isOpen:
 		weights[opOpen] = 80
-		weights[opInit] = 50
-		weights[opRestore] = 100
-		weights[opClose] = 30
-		weights[opInstallation] = 100
-		weights[opFloor] = 200
-		weights[opRaise] = 240
-		weights[opConfirm] = 200
-	default:
-		weights[opOpen] = 700
 		weights[opInit] = 60
-		weights[opRestore] = 2
-		weights[opClose] = 30
-		weights[opInstallation] = 50
-		weights[opFloor] = 80
-		weights[opRaise] = 40
-		weights[opConfirm] = 35
+		weights[opRestore] = 120
+		weights[opClose] = 120
+		weights[opInstallation] = 205
+		weights[opFloor] = 315
+		weights[opRaise] = 60
+		weights[opConfirm] = 40
+	default:
+		weights[opOpen] = 480
+		weights[opInit] = 60
+		weights[opRestore] = 65
+		weights[opClose] = 60
+		weights[opInstallation] = 80
+		weights[opFloor] = 225
+		weights[opRaise] = 10
+		weights[opConfirm] = 20
 	}
 	total := 0
 	for _, weight := range weights {
@@ -768,8 +852,41 @@ func modelTrustFloorValue(rng *rand.Rand, m *stateModel) int64 {
 	return choices[rng.Intn(len(choices))]
 }
 
-func modelRaiseValue(rng *rand.Rand, m *stateModel) int64 {
+func modelRaiseValue(rng *rand.Rand, m *stateModel, rightRevision bool) int64 {
 	value := m.floors[FloorTrustSequence].Value
+	if rightRevision {
+		switch n := rng.Intn(100); {
+		case n < 55:
+			add := int64(1 + rng.Intn(9))
+			if value > math.MaxInt64-add {
+				return math.MaxInt64
+			}
+			return value + add
+		case n < 65:
+			r := rng.Intn(4)
+			if r == 1 {
+				if value <= math.MaxInt64/2 {
+					return value * 2
+				}
+				return math.MaxInt64
+			}
+			jump := [...]int64{1000, 0, 1 << 20, 1 << 40}[r]
+			if value > math.MaxInt64-jump {
+				return math.MaxInt64
+			}
+			return value + jump
+		case n < 80:
+			return value
+		default:
+			if value <= 0 {
+				return 0
+			}
+			if rng.Intn(2) == 0 {
+				return value - 1
+			}
+			return rng.Int63n(value)
+		}
+	}
 	switch n := rng.Intn(100); {
 	case n < 20:
 		return value
@@ -802,18 +919,18 @@ func modelRaiseValue(rng *rand.Rand, m *stateModel) int64 {
 func modelRaiseRevision(rng *rand.Rand, m *stateModel) int64 {
 	revision := m.floors[FloorTrustSequence].Revision
 	switch n := rng.Intn(1000); {
-	case n < 5:
+	case n < 500:
 		return revision
-	case n < 205:
+	case n < 600:
 		if revision > 1 {
 			return revision - 1
 		}
 		return 0
-	case n < 405:
+	case n < 700:
 		return revision + 1
-	case n < 605:
+	case n < 800:
 		return 0
-	case n < 805:
+	case n < 900:
 		return revision + 2 + int64(rng.Intn(20))
 	default:
 		return 1<<40 + int64(rng.Intn(1000))
@@ -823,18 +940,18 @@ func modelRaiseRevision(rng *rand.Rand, m *stateModel) int64 {
 func modelConfirmRevision(rng *rand.Rand, m *stateModel) int64 {
 	revision := m.floors[FloorTrustSequence].Revision
 	switch n := rng.Intn(1000); {
-	case n < 5:
+	case n < 500:
 		return revision
-	case n < 205:
+	case n < 600:
 		if revision > 1 {
 			return revision - 1
 		}
 		return 0
-	case n < 405:
+	case n < 700:
 		return revision + 1
-	case n < 655:
+	case n < 800:
 		return 0
-	case n < 855:
+	case n < 900:
 		return revision + 2 + int64(rng.Intn(20))
 	default:
 		return 1<<40 + int64(rng.Intn(1000))
@@ -847,12 +964,16 @@ func (r *modelRunner) step(rng *rand.Rand, index int) error {
 	case opInit:
 		trustFloor := modelTrustFloorValue(rng, &r.m)
 		ended := modelEnded(rng)
+		if !r.m.present && rng.Intn(2) == 0 {
+			ended = true
+		}
 		r.record(index, "init(trustFloor=%d, ctx=%s)", trustFloor, contextName(ended))
 		wantInstallation, wantFloor, wantErr := r.m.init(trustFloor, ended)
 		gotInstallation, gotFloor, err := Init(r.contextFor(ended), r.dir, trustFloor)
 		if err := modelMatchError(err, wantErr); err != nil {
 			return fmt.Errorf("init: %v", err)
 		}
+		r.counts.add(kind, wantErr)
 		if wantErr != nil {
 			if gotInstallation != (Installation{}) || gotFloor != (Floor{}) {
 				return fmt.Errorf("init refused but returned installation %+v and floor %s", gotInstallation, floorText(gotFloor))
@@ -876,6 +997,7 @@ func (r *modelRunner) step(rng *rand.Rand, index int) error {
 			}
 			return fmt.Errorf("open: %v", err)
 		}
+		r.counts.add(kind, wantErr)
 		if wantErr == nil {
 			if store == nil {
 				return errors.New("open returned no store and no error")
@@ -895,6 +1017,7 @@ func (r *modelRunner) step(rng *rand.Rand, index int) error {
 		if err := modelMatchError(err, wantErr); err != nil {
 			return fmt.Errorf("restore: %v", err)
 		}
+		r.counts.add(kind, wantErr)
 		if wantErr != nil {
 			if gotBefore != (Floor{}) || gotAfter != (Floor{}) || gotInstallation != (Installation{}) {
 				return fmt.Errorf("restore refused but returned before %s after %s installation %+v",
@@ -921,6 +1044,7 @@ func (r *modelRunner) step(rng *rand.Rand, index int) error {
 		if err := modelMatchError(err, wantErr); err != nil {
 			return fmt.Errorf("close: %v", err)
 		}
+		r.counts.add(kind, wantErr)
 	case opInstallation:
 		ended := modelEnded(rng)
 		r.record(index, "installation(ctx=%s)", contextName(ended))
@@ -932,6 +1056,7 @@ func (r *modelRunner) step(rng *rand.Rand, index int) error {
 		if err := modelMatchError(err, wantErr); err != nil {
 			return fmt.Errorf("installation: %v", err)
 		}
+		r.counts.add(kind, wantErr)
 		if wantErr != nil {
 			if gotInstallation != (Installation{}) {
 				return fmt.Errorf("installation refused with %s but returned %+v", modelErrorKind(wantErr), gotInstallation)
@@ -952,12 +1077,14 @@ func (r *modelRunner) step(rng *rand.Rand, index int) error {
 		if err := modelMatchError(err, wantErr); err != nil {
 			return fmt.Errorf("floor: %v", err)
 		}
+		r.counts.add(kind, wantErr)
 		if err := checkFloor(gotFloor, wantFloor); err != nil {
 			return fmt.Errorf("floor: %v", err)
 		}
 	case opRaise:
 		expectedRevision := modelRaiseRevision(rng, &r.m)
-		value := modelRaiseValue(rng, &r.m)
+		rightRevision := expectedRevision == r.m.floors[FloorTrustSequence].Revision
+		value := modelRaiseValue(rng, &r.m, rightRevision)
 		digest := modelDigest(rng)
 		ended := modelEnded(rng)
 		r.record(index, "raiseFloor(expectedRevision=%d, value=%d, digest=%x, ctx=%s)",
@@ -970,6 +1097,7 @@ func (r *modelRunner) step(rng *rand.Rand, index int) error {
 		if err := modelMatchError(err, wantErr); err != nil {
 			return fmt.Errorf("raiseFloor: %v", err)
 		}
+		r.counts.add(kind, wantErr)
 		if err := checkFloor(gotFloor, wantFloor); err != nil {
 			return fmt.Errorf("raiseFloor: %v", err)
 		}
@@ -985,6 +1113,7 @@ func (r *modelRunner) step(rng *rand.Rand, index int) error {
 		if err := modelMatchError(err, wantErr); err != nil {
 			return fmt.Errorf("confirmFloor: %v", err)
 		}
+		r.counts.add(kind, wantErr)
 		if err := checkFloor(gotFloor, wantFloor); err != nil {
 			return fmt.Errorf("confirmFloor: %v", err)
 		}
