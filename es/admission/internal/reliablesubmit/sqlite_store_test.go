@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -71,7 +72,12 @@ func mustOpenLegacyV2ClaimStore(t *testing.T, path string) *sqliteClaimStore {
 }
 
 func TestSQLiteClaimStoreConformance(t *testing.T) {
-	runClaimStoreConformance(t, claimStoreConformanceFactory{
+	runClaimStoreConformance(t, sqliteStoreConformanceFactory(t))
+}
+
+func sqliteStoreConformanceFactory(t *testing.T) claimStoreConformanceFactory {
+	t.Helper()
+	return claimStoreConformanceFactory{
 		name: "sqlite",
 		open: func(t *testing.T) claimStoreConformanceHandle {
 			t.Helper()
@@ -85,7 +91,151 @@ func TestSQLiteClaimStoreConformance(t *testing.T) {
 			store := mustOpenSQLiteClaimStore(t, path)
 			return sqliteClaimStoreConformanceHandle(t, path, store)
 		},
-	})
+	}
+}
+
+// sqliteStoreModelConformanceFactory builds a seeded current-schema database
+// once and gives every model order its own copied file. The copy avoids
+// repeating schema migration in each order while the port operations the
+// model exercises stay real SQLite transactions.
+func sqliteStoreModelConformanceFactory(t *testing.T) claimStoreConformanceFactory {
+	t.Helper()
+	ctx := context.Background()
+	fixture := newClaimStoreModelFixture(t)
+	templatePath := filepath.Join(t.TempDir(), "template.sqlite3")
+	var initial [4]durableClaimRecord
+	for key := 0; key < 4; key++ {
+		initial[key] = fixture.legacyRecord(t, 0, key)
+	}
+	legacyNext := fixture.nextLegacyRecord(t, initial[0])
+	var operationalRecords [4]durableClaimRecord
+	for key := 0; key < 4; key++ {
+		operationalRecords[key] = fixture.operationalRecord(t, 2, key, 2, byte(0x31+key))
+	}
+	if err := os.MkdirAll(filepath.Dir(templatePath), 0o700); err != nil {
+		t.Fatalf("template dir: %v", err)
+	}
+	raw, err := sql.Open("sqlite", sqliteClaimStoreDSN(templatePath, sqliteDefaultBusyTimeoutMS))
+	if err != nil {
+		t.Fatalf("template raw open: %v", err)
+	}
+	conn, err := raw.Conn(ctx)
+	if err != nil {
+		t.Fatalf("template raw conn: %v", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+		_ = conn.Close()
+		_ = raw.Close()
+	}()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("template raw begin: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id = %d", sqliteClaimStoreApplicationID)); err != nil {
+		t.Fatalf("template raw application id: %v", err)
+	}
+	for _, migration := range sqliteClaimStoreMigrations[:2] {
+		if _, err := conn.ExecContext(ctx, migration.sql); err != nil {
+			t.Fatalf("template raw migration %d: %v", migration.version, err)
+		}
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO reliable_submit_migrations(version,name,applied_at_unix_ns,source_sha256) VALUES (?,?,?,?)`,
+			migration.version, migration.name, int64(1720000000000000000), sqliteMigrationSHA256(migration.sql)); err != nil {
+			t.Fatalf("template raw ledger %d: %v", migration.version, err)
+		}
+	}
+	records := [4]durableClaimRecord{legacyNext, initial[1], initial[2], initial[3]}
+	for key := 0; key < 4; key++ {
+		args, err := sqliteRecordArgs(records[key])
+		if err != nil {
+			t.Fatalf("template raw args %d: %v", key, err)
+		}
+		if _, err := conn.ExecContext(ctx, sqliteInsertClaimSQL, args...); err != nil {
+			t.Fatalf("template raw insert %d: %v", key, err)
+		}
+	}
+	for _, migration := range sqliteClaimStoreMigrations[2:] {
+		if _, err := conn.ExecContext(ctx, migration.sql); err != nil {
+			t.Fatalf("template raw migration %d: %v", migration.version, err)
+		}
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO reliable_submit_migrations(version,name,applied_at_unix_ns,source_sha256) VALUES (?,?,?,?)`,
+			migration.version, migration.name, int64(1720000000000000000), sqliteMigrationSHA256(migration.sql)); err != nil {
+			t.Fatalf("template raw ledger %d: %v", migration.version, err)
+		}
+	}
+	for pair := 0; pair < 3; pair++ {
+		keys := fixture.keys[pair]
+		for _, key := range []struct {
+			id      string
+			purpose int
+			fp      [32]byte
+		}{
+			{keys.bindingID, replayKeyPurposeBinding, keys.bindingFP},
+			{keys.envelopeID, replayKeyPurposeEnvelope, keys.envelopeFP},
+		} {
+			if _, err := conn.ExecContext(ctx,
+				`INSERT INTO reliable_submit_key_registry(key_id,purpose,material_fingerprint,state) VALUES (?,?,?,1)`,
+				key.id, key.purpose, key.fp[:]); err != nil {
+				t.Fatalf("template raw key %s: %v", key.id, err)
+			}
+		}
+	}
+	install, epoch, digest, floor := claimStoreModelAdmissionIdentity()
+	if _, err := conn.ExecContext(ctx,
+		`INSERT INTO reliable_submit_operational_admission
+(singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns, trust_sequence, trust_digest)
+VALUES (1, ?, ?, 1, ?, 1, ?, ?, ?)`,
+		install[:], int64(epoch), digest[:], int64(1730000010000000000), floor.Sequence, floor.Digest[:]); err != nil {
+		t.Fatalf("template raw admission: %v", err)
+	}
+	for key := 0; key < 4; key++ {
+		args, err := sqliteRecordArgs(operationalRecords[key])
+		if err != nil {
+			t.Fatalf("template raw operational args %d: %v", key, err)
+		}
+		if _, err := conn.ExecContext(ctx, sqliteInsertReplayClaimSQL, args...); err != nil {
+			t.Fatalf("template raw operational insert %d: %v", key, err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", sqliteClaimStoreSchemaVersion)); err != nil {
+		t.Fatalf("template raw user version: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		t.Fatalf("template raw commit: %v", err)
+	}
+	committed = true
+	if err := conn.Close(); err != nil {
+		t.Fatalf("template raw close conn: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("template raw close db: %v", err)
+	}
+	openCopy := func(t *testing.T) claimStoreConformanceHandle {
+		t.Helper()
+		path := sqliteTestPath(t, "model", "reliable-submit.sqlite3")
+		data, err := os.ReadFile(templatePath)
+		if err != nil {
+			t.Fatalf("read model template: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatalf("model copy dir: %v", err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatalf("write model copy: %v", err)
+		}
+		store := mustOpenSQLiteClaimStore(t, path)
+		return sqliteClaimStoreConformanceHandle(t, path, store)
+	}
+	return claimStoreConformanceFactory{
+		name:        "sqlite-model",
+		open:        openCopy,
+		openCurrent: openCopy,
+		modelSeeded: true,
+	}
 }
 
 func sqliteClaimStoreConformanceHandle(t *testing.T, path string, store *sqliteClaimStore) claimStoreConformanceHandle {
