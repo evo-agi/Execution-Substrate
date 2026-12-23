@@ -8,11 +8,14 @@ import (
 
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 )
 
 // newESStateFolder makes a folder with a new installation database, its
-// trust floor at 0, as `es state init -trust-floor 0` makes on a new host.
-// ES's own packages are reached through es/app here (service_layout_test.go).
+// trust floor at 0, as `es state init -trust-floor 0` makes on a new host, and
+// an owner policy that permits everything. The database is reached through
+// es/app here, and the policy through ES's test support for it
+// (service_layout_test.go).
 func newESStateFolder(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "es-state")
@@ -22,5 +25,6 @@ func newESStateFolder(t *testing.T) string {
 	if _, err := esapp.InitState(context.Background(), esconfig.Config{State: esconfig.StateConfig{Dir: dir}}, 0); err != nil {
 		t.Fatalf("make the installation database: %v", err)
 	}
+	ownerpolicytest.Install(t, dir, ownerpolicytest.PermitEverything)
 	return dir
 }
