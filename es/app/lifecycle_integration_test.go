@@ -183,6 +183,104 @@ echo "{\"status\":\"ok\",\"artifact_digest\":\"${EXEC_ARTIFACT_DIGEST}\"}"
 	}
 }
 
+// A caller other than the operator, allowed by the caller lists of AGS and
+// ES, publishes, submits, reads its run and cancels one, over mTLS and with
+// its own certificate. A caller that no list names is refused, and its
+// refused cancel leaves the run going.
+func TestExecutionLifecycleForAnotherAllowedCaller(t *testing.T) {
+	const caller, disallowed = "user/alice", "service/deployment"
+	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{
+		allowedAGSCallerPrefixes:       []string{"operator/local", caller},
+		allowedExecutionCallerPrefixes: []string{"operator/local", caller},
+		publishCallerPath:              caller,
+		executionCallerPath:            caller,
+	})
+	requireRefusal := func(what string, response *http.Response) {
+		t.Helper()
+		defer response.Body.Close()
+		body := strings.TrimSpace(string(mustReadBody(t, response.Body)))
+		if response.StatusCode != http.StatusForbidden || body != "Caller not authorized for this operation" {
+			t.Fatalf("%s as %s: expected the 403 caller refusal, got %d body=%s", what, disallowed, response.StatusCode, body)
+		}
+	}
+
+	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
+set -eu
+mkdir -p /execution/run/result
+printf 'artifact_digest=%s\n' "${EXEC_ARTIFACT_DIGEST}" > /execution/run/result/summary.txt
+`))
+	discovery := stack.loadDiscovery(t, stack.publishResponse.ArtifactDigest)
+	var evidence struct {
+		Claims struct {
+			Package struct {
+				Publication struct {
+					Invoker struct {
+						Service   string `json:"service"`
+						Principal string `json:"principal"`
+					} `json:"invoker"`
+				} `json:"publication"`
+			} `json:"package"`
+		} `json:"claims"`
+	}
+	readJSONBlob(t, stack.arsRootDir, discovery.Evidence.Digest, &evidence)
+	if invoker := evidence.Claims.Package.Publication.Invoker; invoker.Service != caller || invoker.Principal != "spiffe://execution.internal/"+caller {
+		t.Fatalf("expected the artifact evidence to name %s as its publisher, got %+v", caller, invoker)
+	}
+
+	finished := submitExecution(t, stack, 10, 128)
+	stack.nomad.waitForTerminalExecutionAllocation(t, finished.RunID)
+	statusResponse := executionStatusRequestWithCaller(t, stack, finished.RunID, caller)
+	defer statusResponse.Body.Close()
+	if statusResponse.StatusCode != http.StatusOK {
+		t.Fatalf("status as %s: expected 200, got %d body=%s", caller, statusResponse.StatusCode, strings.TrimSpace(string(mustReadBody(t, statusResponse.Body))))
+	}
+	var status admission.ExecutionStatusResult
+	if err := json.NewDecoder(statusResponse.Body).Decode(&status); err != nil {
+		t.Fatalf("decode status response: %v", err)
+	}
+	if !status.Success || status.RunID != finished.RunID {
+		t.Fatalf("status as %s: expected run %q, got %+v", caller, finished.RunID, status)
+	}
+	entries := readResultBundleEntries(t, fetchExecutionResultBundle(t, stack, finished.RunID, caller))
+	if got, want := entries["summary.txt"], "artifact_digest="+stack.publishResponse.ArtifactDigest+"\n"; got != want {
+		t.Fatalf("result as %s: expected summary %q, got %q entries=%v", caller, want, got, entries)
+	}
+
+	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
+set -eu
+i=1
+while [ "$i" -le 120 ]; do
+  echo HEARTBEAT:$i
+  sleep 1
+  i=$((i + 1))
+done
+`))
+	running := submitExecution(t, stack, 10, 128)
+	jobID := stack.nomad.waitForExecutionJob(t, running.RunID)
+	requireRefusal("submit", submitExecutionRequestWithCaller(t, stack, disallowed, buildSubmitRequestBody(t, stack)))
+	requireRefusal("status", executionStatusRequestWithCaller(t, stack, running.RunID, disallowed))
+	requireRefusal("cancel", executionCancelRequestWithCaller(t, stack, running.RunID, disallowed))
+	if job := stack.nomad.fetchJob(t, jobID); job.ID != jobID || job.Stop || job.Status == "dead" {
+		t.Fatalf("the refused cancel stopped the run: %+v", job)
+	}
+
+	cancelResponse := executionCancelRequestWithCaller(t, stack, running.RunID, caller)
+	defer cancelResponse.Body.Close()
+	if cancelResponse.StatusCode != http.StatusOK {
+		t.Fatalf("cancel as %s: expected 200, got %d body=%s", caller, cancelResponse.StatusCode, strings.TrimSpace(string(mustReadBody(t, cancelResponse.Body))))
+	}
+	var canceled admission.ExecutionCancelResult
+	if err := json.NewDecoder(cancelResponse.Body).Decode(&canceled); err != nil {
+		t.Fatalf("decode cancel response: %v", err)
+	}
+	if !canceled.Success || canceled.RunID != running.RunID || canceled.Status != "cancel_requested" {
+		t.Fatalf("cancel as %s: unexpected response %+v", caller, canceled)
+	}
+	if job := stack.nomad.waitForExecutionJobTerminalStatus(t, running.RunID); job.Status != "dead" || !job.Stop {
+		t.Fatalf("expected a stopped, dead job after the cancel, got %+v", job)
+	}
+}
+
 func TestExecutionLifecycleRejectsInvalidRunID(t *testing.T) {
 	stack := startSubmitStackWithoutNomad(t)
 
@@ -349,7 +447,7 @@ func submitExecution(t *testing.T, stack *submitStack, cpu int, memoryMB int) ad
 		stack.es.Addr(),
 		http.MethodPost,
 		"/v1/executions:submit",
-		stack.fixture.clientTLSConfigForServer(t, stack.fixture.esServerName, "operator/local", false),
+		stack.fixture.clientTLSConfigForServer(t, stack.fixture.esServerName, stack.executionCallerPath, false),
 		requestBody,
 	)
 	defer response.Body.Close()
@@ -418,7 +516,7 @@ func publishSubmitArtifactArchiveWithOptions(t *testing.T, stack *submitStack, a
 		stack.ags.Addr(),
 		http.MethodPost,
 		"/v1/artifacts:publish",
-		stack.fixture.clientTLSConfigForServer(t, stack.fixture.agsServerName, "operator/local", false),
+		stack.fixture.clientTLSConfigForServer(t, stack.fixture.agsServerName, stack.publishCallerPath, false),
 		requestBody,
 	)
 	defer response.Body.Close()
@@ -465,6 +563,8 @@ func buildArchiveFromScript(t *testing.T, script string) []byte {
 type nomadJobSummary struct {
 	ID     string `json:"ID"`
 	Status string `json:"Status"`
+	// Stop is what Nomad sets on a job at once when the job is stopped.
+	Stop bool `json:"Stop"`
 }
 
 func (n *nomadHarness) fetchJob(t *testing.T, jobID string) nomadJobSummary {

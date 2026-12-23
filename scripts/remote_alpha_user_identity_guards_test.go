@@ -569,7 +569,7 @@ func TestUserIdentityRefusesUnsafeStates(t *testing.T) {
 		}, 1, "ES security.namespace_issuers still binds 'user'"},
 		{"init-ca --replace while a user entry remains", func(t *testing.T, b *userIdentityBox) []string {
 			b.mustOK(b.box("init-ca", "--apply"), "init-ca")
-			b.writeConfig("es", b.esConfig, b.esCA, []string{"operator/local", "service/control-plane", "/user/ghost"})
+			b.writeConfig("es", b.esConfig, b.esCA, []string{"operator/local", "service/release-bot", "/user/ghost"})
 			return []string{"init-ca", "--replace", "--apply"}
 		}, 1, "ES allowlist still holds '/user/ghost'"},
 		{"init-ca --replace while another CA named like the user CA is trusted", func(t *testing.T, b *userIdentityBox) []string {

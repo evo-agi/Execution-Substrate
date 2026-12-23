@@ -76,7 +76,7 @@ func (s *signingKeyRenderSetup) bash(script string, extraEnv ...string) (string,
 // render runs setup's renderer.
 func (s *signingKeyRenderSetup) render() (string, error) {
 	return s.bash(`SUPPORTED_LOCAL_NOMAD_SERVER_SPKI_SHA256="` + strings.Repeat("ab", 32) + `"
-write_runtime_blob_and_configs "$SUPPORTED_LOCAL_PROOF_DIR" "https://127.0.0.1:18460" "jwt" "service_execution" "vault" "execution-substrate/control-plane-normal-shell:supported-local" "/usr/local/bin/codex" "proof-secrets/data/codex-runtime-profile" "api_key"`)
+write_runtime_blob_and_configs "$SUPPORTED_LOCAL_PROOF_DIR" "https://127.0.0.1:18460" "jwt" "service_execution" "vault"`)
 }
 
 // refused renders and requires a refusal that says want and leaves no config.

@@ -220,23 +220,14 @@ func operationalVectorBinding(t *testing.T, original verifiedOperationalOriginal
 	command := operationalVectorPBRecord(10, operationalVectorPBString(1, p.runtimeCommand.executable),
 		operationalVectorPBStrings(2, p.runtimeCommand.arguments))
 	var emptyMounts []byte = operationalVectorU64(0)
-	location := p.authority.codexCredential
-	var codex []byte
-	if !location.applicable {
-		codex = operationalVectorPBRecord(3, operationalVectorPBState(1, 2))
-	} else {
-		codex = operationalVectorPBRecord(3, operationalVectorPBState(1, 1),
-			operationalVectorPBString(2, location.cliPath), operationalVectorPBString(3, location.credentialSource),
-			operationalVectorPBString(4, location.vaultSecretPath), operationalVectorPBString(5, location.vaultSecretField))
-	}
 	vault := p.authority.workloadVault
 	authority := operationalVectorPBRecord(14, operationalVectorPBState(1, 1),
-		operationalVectorPBString(2, p.authority.runtimeProfileName), codex,
-		operationalVectorPBRecord(4, operationalVectorPBString(1, vault.mode), operationalVectorPBString(2, vault.address),
+		operationalVectorPBString(2, p.authority.runtimeProfileName),
+		operationalVectorPBRecord(3, operationalVectorPBString(1, vault.mode), operationalVectorPBString(2, vault.address),
 			operationalVectorPBString(3, vault.authMount), operationalVectorPBString(4, vault.authRole),
 			operationalVectorPBString(5, vault.jwtAudience)),
-		operationalVectorPBString(5, p.authority.workloadZoneVaultConfigDigest),
-		operationalVectorPBRecord(6, operationalVectorPBBool(1, p.authority.trustMaterial.vaultCACert),
+		operationalVectorPBString(4, p.authority.workloadZoneVaultConfigDigest),
+		operationalVectorPBRecord(5, operationalVectorPBBool(1, p.authority.trustMaterial.vaultCACert),
 			operationalVectorPBBool(2, p.authority.trustMaterial.workloadTLSBundle)))
 	support := operationalVectorPBRecord(15, operationalVectorPBString(1, p.runtimeSupportDigest),
 		operationalVectorPBDescriptor(2, m.runtimeSupportBytes, 1))
@@ -334,9 +325,7 @@ func operationalVectorWire(t *testing.T, f *operationalFixture, original verifie
 	}
 	a := p.authority
 	authority := operationalVectorObject(
-		[]byte(a.runtimeProfileName), operationalVectorBool(a.codexCredential.applicable),
-		[]byte(a.codexCredential.cliPath), []byte(a.codexCredential.credentialSource),
-		[]byte(a.codexCredential.vaultSecretPath), []byte(a.codexCredential.vaultSecretField),
+		[]byte(a.runtimeProfileName),
 		[]byte(a.workloadVault.mode), []byte(a.workloadVault.address), []byte(a.workloadVault.authMount),
 		[]byte(a.workloadVault.authRole), []byte(a.workloadVault.jwtAudience),
 		[]byte(a.workloadZoneVaultConfigDigest), operationalVectorBool(a.trustMaterial.vaultCACert),

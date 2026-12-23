@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -745,7 +744,7 @@ nomad_api_get() {
   [[ "$1" == /v1/agent/self && "${NOMAD_TOKEN_FILE}" == "${SUPPORTED_LOCAL_NOMAD_ACL_DIR}/observer-token" ]] || return 97
   printf '%s\n' "${ROOT_AGENT_SELF}" > "$2"
 }
-build_codex_runtime_profile_image() { printf 'first proof effect\n' >> "$ROOT_EVENTS"; exit 97; }
+prepare_runtime_support_binary() { printf 'first proof effect\n' >> "$ROOT_EVENTS"; exit 97; }
 setup`
 	type result struct {
 		workspace, proof, events, output string
@@ -771,7 +770,6 @@ setup`
 			"SUPPORTED_LOCAL_VAULT_PUBLIC_HOST=127.0.0.1",
 			"SUPPORTED_LOCAL_VAULT_ROOT_TOKEN=synthetic-token",
 			"SUPPORTED_LOCAL_VAULT_SECRET_VALUE=synthetic-value",
-			"SUPPORTED_LOCAL_CODEX_CREDENTIAL_VALUE=synthetic-value",
 			"ROOT_EVENTS=" + events,
 			"ROOT_ACCESSOR=anonymous",
 			"ROOT_ANONYMOUS_STATUS=404",
@@ -881,74 +879,4 @@ setup`
 			t.Fatalf("setup did not provision Nomad tokens through the root wrapper before its proof effects: output=%q events=%q", r.output, r.events)
 		}
 	})
-}
-
-// The supported-local proof reads node details from an ACL-enforcing Nomad
-// with the read-only observer token named by NOMAD_TOKEN_FILE. The token goes
-// only in the request header, never into evidence or output, and a token file
-// that is a symbolic link is refused before any request.
-func TestSupportedLocalProofNodeDetailsSendTheObserverToken(t *testing.T) {
-	const nodeID = "01234567-89ab-cdef-0123-456789abcdef"
-	var requests, refused atomic.Int64
-	server, nomadTLS := startNomadTLSStandIn(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		if r.Header.Get("X-Nomad-Token") != testObserverNomadToken {
-			refused.Add(1)
-			http.Error(w, "Permission denied", http.StatusForbidden)
-			return
-		}
-		switch r.URL.Path {
-		case "/v1/nodes":
-			fmt.Fprintf(w, `[{"ID":%q}]`, nodeID)
-		case "/v1/node/" + nodeID:
-			fmt.Fprint(w, `{"Attributes":{"cpu.totalcompute":"2000"},"Drivers":{"docker":{"Healthy":true}}}`)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	workspace := t.TempDir()
-	tokenFile := writeFakeNomadObserverTokenFile(t, workspace)
-	project := func(tokenEnv string) (string, []byte, error) {
-		path := filepath.Join(t.TempDir(), "node-details-safe.json")
-		command := exec.Command("python3", filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "supported_local_proof_projection.py"),
-			"fetch-node-details", server.URL, path)
-		command.Env = []string{"PATH=" + os.Getenv("PATH"), "PYTHONDONTWRITEBYTECODE=1", "NOMAD_CACERT=" + nomadTLS.caFile}
-		if tokenEnv != "" {
-			command.Env = append(command.Env, "NOMAD_TOKEN_FILE="+tokenEnv)
-		}
-		output, err := command.CombinedOutput()
-		return path, output, err
-	}
-
-	path, output, err := project(tokenFile)
-	if err != nil {
-		t.Fatalf("node details with the observer token failed: %v output=%q", err, output)
-	}
-	evidence, err := os.ReadFile(path)
-	if err != nil || bytes.Contains(evidence, []byte(testObserverNomadToken)) || bytes.Contains(output, []byte(testObserverNomadToken)) {
-		t.Fatalf("observer token entered evidence or output: err=%v", err)
-	}
-	if refused.Load() != 0 {
-		t.Fatalf("a request went out without the observer token: %d", refused.Load())
-	}
-
-	path, output, err = project("")
-	if err == nil || refused.Load() == 0 {
-		t.Fatalf("node details without a token were not refused by the ACL Nomad: err=%v output=%q", err, output)
-	}
-	if _, statErr := os.Lstat(path); !os.IsNotExist(statErr) {
-		t.Fatal("refused node fetch published output")
-	}
-
-	link := filepath.Join(workspace, "observer-link")
-	if err := os.Symlink(tokenFile, link); err != nil {
-		t.Fatal(err)
-	}
-	before := requests.Load()
-	if _, output, err := project(link); err == nil || bytes.Contains(output, []byte(testObserverNomadToken)) {
-		t.Fatalf("symbolic-link token file was accepted: err=%v output=%q", err, output)
-	}
-	if requests.Load() != before {
-		t.Fatal("a symbolic-link token file reached Nomad")
-	}
 }

@@ -31,12 +31,6 @@ for scope in forbidden_scopes:
     elif overlaps(key_file, scope):
         valid = False
 
-# The proof wrapper's stale-scratch cleanup owns /tmp/es-proof-* directories,
-# including earlier IDs that are not the current proof or bootstrap path.
-parts = key_file.split("/")
-if len(parts) > 2 and parts[1] == "tmp" and parts[2].startswith("es-proof-"):
-    valid = False
-
 if not valid:
     raise SystemExit("supported-local retained-result auth metadata or key placement is invalid")
 PY

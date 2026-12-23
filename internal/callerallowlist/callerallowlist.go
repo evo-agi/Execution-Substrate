@@ -36,7 +36,7 @@ var (
 // callerauth gives an authenticated caller: when
 // "spiffe://execution.internal/" followed by prefix is a SPIFFE ID that
 // callerauth.ParseSPIFFEID accepts. The prefix must also have at least
-// MinimumSegments segments. Both "operator/local" and "service/control-plane"
+// MinimumSegments segments. Both "operator/local" and "service/release-bot"
 // are valid; "service", "/operator/local", "operator/local/",
 // "operator//local", "operator/./local", " operator/local", "operator/lo cal"
 // and "spiffe://execution.internal/operator/local" are not. A prefix under

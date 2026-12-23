@@ -82,23 +82,21 @@ func grantNetworkToCaller(cfg *esconfig.Config, publisher string, caller string,
 		reaches := true
 		grants.EgressLanes = []esconfig.WorkloadEgressLaneConfig{{Name: esconfig.WorkloadEgressLaneUnrestricted, ReachesWorkloadVault: &reaches}}
 	}
-	for _, profile := range []string{runtimeProfileDefaultStaticScript, runtimeProfileControlPlaneNormalShell} {
-		rule := esconfig.WorkloadGrantRuleConfig{
-			ID:                 fmt.Sprintf("test-grant-%d", len(grants.Rules)+1),
-			PublisherPrincipal: publisher,
-			CallerPrincipal:    caller,
-			SignerKeyID:        keyID,
-			ArtifactType:       artifactType,
-			RuntimeProfile:     profile,
-			EgressLane:         esconfig.WorkloadEgressLaneUnrestricted,
-		}
-		present := false
-		for _, existing := range grants.Rules {
-			present = present || existing.MatchKey() == rule.MatchKey()
-		}
-		if !present {
-			grants.Rules = append(grants.Rules, rule)
-		}
+	rule := esconfig.WorkloadGrantRuleConfig{
+		ID:                 fmt.Sprintf("test-grant-%d", len(grants.Rules)+1),
+		PublisherPrincipal: publisher,
+		CallerPrincipal:    caller,
+		SignerKeyID:        keyID,
+		ArtifactType:       artifactType,
+		RuntimeProfile:     runtimeProfileDefaultStaticScript,
+		EgressLane:         esconfig.WorkloadEgressLaneUnrestricted,
+	}
+	present := false
+	for _, existing := range grants.Rules {
+		present = present || existing.MatchKey() == rule.MatchKey()
+	}
+	if !present {
+		grants.Rules = append(grants.Rules, rule)
 	}
 	cfg.AdmissionPolicy.WorkloadGrants = grants
 }

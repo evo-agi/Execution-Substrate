@@ -20,7 +20,8 @@ import (
 // The fixture files testdata/registry_*.json are what the AGS of trunk_dev
 // f173058 (claims schema v1) wrote into a real ARS: two artifacts of the same
 // payload, one published by operator/local and one, with another intent digest,
-// mount targets and network access, by service/control-plane. The index and
+// mount targets and network access, by service/control-plane, a caller that
+// has since been retired; the recording is signed, so its name stays. The index and
 // the blobs (each named by its SHA-256) hold claims schema v1, hence _v1;
 // registry_key.json is that AGS's public provenance key. The test writes them
 // into a fresh ARS. The v1 and v2 digests below were computed independently

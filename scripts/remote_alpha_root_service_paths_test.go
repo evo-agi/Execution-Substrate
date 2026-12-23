@@ -911,7 +911,6 @@ var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/01_bringup.sh":                                           1,
 	"scripts/70_linux_setup.sh":                                       8,
 	"scripts/72_supported_local_setup.sh":                             7,
-	"scripts/73_supported_local_proof.sh":                             1,
 	"scripts/internal/control_plane.sh":                               4,
 	"scripts/internal/nomad_acl.sh":                                   1,
 	"scripts/internal/remote_alpha_deploy_es_binaries.sh":             14,

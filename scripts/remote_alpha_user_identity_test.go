@@ -325,8 +325,8 @@ func newUserIdentityBox(t *testing.T) *userIdentityBox {
 	// AGS and ES from ES PR #38 on refuse such a prefix at startup, and the flow
 	// test loads these configs into today's AGS and ES, so the fixture uses two
 	// segments. The helper leaves every other entry as it is either way.
-	b.writeConfig("ags", b.agsConfig, b.agsCA, []string{"operator/local", "service/control-plane"})
-	b.writeConfig("es", b.esConfig, b.esCA, []string{"operator/local", "service/control-plane"})
+	b.writeConfig("ags", b.agsConfig, b.agsCA, []string{"operator/local", "service/release-bot"})
+	b.writeConfig("es", b.esConfig, b.esCA, []string{"operator/local", "service/release-bot"})
 	// ARS and EGS, which allow checks for any use of the client CA files.
 	for _, other := range []struct{ example, path string }{{"ars", b.arsConfig}, {"egs", b.egsConfig}} {
 		writeUserIdentityFile(t, other.path, mustReadUserIdentityFile(t, filepath.Join(executionSubstrateRepoRoot, ".examples", "config", other.example+".json")), 0o640)
@@ -1095,7 +1095,7 @@ func TestUserIdentityFlowThroughRealESAndAGSHandlers(t *testing.T) {
 		path     string
 		original []byte
 		last     string
-	}{{b.agsConfig, originalAGS, `"service/control-plane"`}, {b.esConfig, originalES, `"service/control-plane"`}} {
+	}{{b.agsConfig, originalAGS, `"service/release-bot"`}, {b.esConfig, originalES, `"service/release-bot"`}} {
 		want := strings.Replace(withUserBinding(string(f.original), b.userCASHA256()), "      "+f.last+"\n", "      "+f.last+",\n      \"user/claude\"\n", 1)
 		if got := string(mustReadUserIdentityFile(t, f.path)); got != want {
 			t.Fatalf("%s after allow is not the original with the namespace binding and one allowlist line added:\n%s", f.path, got)
@@ -1127,7 +1127,7 @@ func TestUserIdentityFlowThroughRealESAndAGSHandlers(t *testing.T) {
 	// The binding allow wrote holds the user CA to user/: a certificate its
 	// key signs for the operator or the Control Plane is refused before
 	// authorization by both real handlers, though both allowlists name them.
-	for _, path := range []string{"operator/local", "service/control-plane"} {
+	for _, path := range []string{"operator/local", "service/release-bot"} {
 		forged := b.userCASignedPair(path)
 		for _, target := range []string{servers.es.URL + "/v1/executions:contract", servers.whoami.URL} {
 			if got, err := userIdentityGet(target, serverCAPEM, forged); err != nil || got != "401 Authenticated caller identity required" {
@@ -1493,7 +1493,7 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 		}, 1, "run issue first"},
 		{"AGS client CA path differs", func(t *testing.T, b *userIdentityBox) []string {
 			minted(t, b)
-			b.writeConfig("ags", b.agsConfig, filepath.Join(b.etc, "tls", "combined-service-ca-bundle.pem"), []string{"operator/local", "service/control-plane"})
+			b.writeConfig("ags", b.agsConfig, filepath.Join(b.etc, "tls", "combined-service-ca-bundle.pem"), []string{"operator/local", "service/release-bot"})
 			return []string{"allow", "--name", "claude", "--apply"}
 		}, 1, "AGS tls.client_ca_file"},
 		{"client CA files differ", func(t *testing.T, b *userIdentityBox) []string {
@@ -1504,12 +1504,12 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 		}, 1, "differ"},
 		{"a bare user prefix already covers the name", func(t *testing.T, b *userIdentityBox) []string {
 			minted(t, b)
-			b.writeConfig("ags", b.agsConfig, b.agsCA, []string{"operator/local", "service/control-plane", "user"})
+			b.writeConfig("ags", b.agsConfig, b.agsCA, []string{"operator/local", "service/release-bot", "user"})
 			return []string{"allow", "--name", "claude", "--apply"}
 		}, 1, "already authorizes user/claude"},
 		{"a trailing-slash entry already covers the name", func(t *testing.T, b *userIdentityBox) []string {
 			minted(t, b)
-			b.writeConfig("es", b.esConfig, b.esCA, []string{"operator/local", "service/control-plane", "user/claude/"})
+			b.writeConfig("es", b.esConfig, b.esCA, []string{"operator/local", "service/release-bot", "user/claude/"})
 			return []string{"allow", "--name", "claude", "--apply"}
 		}, 1, "already authorizes user/claude"},
 		{"duplicate JSON key", func(t *testing.T, b *userIdentityBox) []string {
@@ -1631,7 +1631,7 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 		{"--remove-ca while other user entries remain", func(t *testing.T, b *userIdentityBox) []string {
 			minted(t, b)
 			b.mustOK(b.box("allow", "--name", "claude", "--apply"), "allow")
-			b.writeConfig("ags", b.agsConfig, b.agsCA, []string{"operator/local", "service/control-plane", "user/claude", "user/ghost"})
+			b.writeConfig("ags", b.agsConfig, b.agsCA, []string{"operator/local", "service/release-bot", "user/claude", "user/ghost"})
 			return []string{"revoke", "--name", "claude", "--remove-ca", "--apply"}
 		}, 1, "user entries remain in the allowlists: user/ghost"},
 		{"a CA that ends before a 90-day certificate", func(t *testing.T, b *userIdentityBox) []string {
@@ -1892,17 +1892,17 @@ func TestUserIdentityAllowlistEditKeepsEveryOtherByte(t *testing.T) {
 		t.Helper()
 		return editWith(t, text, prefixes)
 	}
-	const multi = "{\n  \"tls\": {\"client_ca_file\": \"/x\"},\n  \"authorization\": {\n    \"allowed_spiffe_path_prefixes\": [\n      \"operator/local\",\n      \"service/control-plane\"\n    ]\n  },\n  \"note\": \"caf\\u00e9 \\/ slash\"\n}\n"
+	const multi = "{\n  \"tls\": {\"client_ca_file\": \"/x\"},\n  \"authorization\": {\n    \"allowed_spiffe_path_prefixes\": [\n      \"operator/local\",\n      \"service/release-bot\"\n    ]\n  },\n  \"note\": \"caf\\u00e9 \\/ slash\"\n}\n"
 	cases := []struct {
 		name, text string
 		prefixes   []string
 		want       string
 	}{
-		{"add, multi-line", multi, []string{"operator/local", "service/control-plane", "user/claude"},
-			strings.Replace(multi, "\"service/control-plane\"\n", "\"service/control-plane\",\n      \"user/claude\"\n", 1)},
-		{"remove last, multi-line", strings.Replace(multi, "\"service/control-plane\"\n", "\"service/control-plane\",\n      \"user/claude\"\n", 1),
-			[]string{"operator/local", "service/control-plane"}, multi},
-		{"remove first, multi-line", multi, []string{"service/control-plane"},
+		{"add, multi-line", multi, []string{"operator/local", "service/release-bot", "user/claude"},
+			strings.Replace(multi, "\"service/release-bot\"\n", "\"service/release-bot\",\n      \"user/claude\"\n", 1)},
+		{"remove last, multi-line", strings.Replace(multi, "\"service/release-bot\"\n", "\"service/release-bot\",\n      \"user/claude\"\n", 1),
+			[]string{"operator/local", "service/release-bot"}, multi},
+		{"remove first, multi-line", multi, []string{"service/release-bot"},
 			strings.Replace(multi, "\"operator/local\",\n      ", "", 1)},
 		{"add, compact", `{"authorization":{"allowed_spiffe_path_prefixes":["a/b","c/d"]},"z":1}`, []string{"a/b", "c/d", "user/claude"},
 			`{"authorization":{"allowed_spiffe_path_prefixes":["a/b","c/d","user/claude"]},"z":1}`},
@@ -1942,8 +1942,8 @@ func TestUserIdentityAllowlistEditKeepsEveryOtherByte(t *testing.T) {
 
 	// A faulty array edit is caught after it runs, whether it changes what
 	// the document means or only bytes outside the array, adding or removing.
-	added := []string{"operator/local", "service/control-plane", "user/claude"}
-	withUser := strings.Replace(multi, "\"service/control-plane\"\n", "\"service/control-plane\",\n      \"user/claude\"\n", 1)
+	added := []string{"operator/local", "service/release-bot", "user/claude"}
+	withUser := strings.Replace(multi, "\"service/release-bot\"\n", "\"service/release-bot\",\n      \"user/claude\"\n", 1)
 	for _, tc := range []struct {
 		name, text string
 		prefixes   []string
@@ -2151,7 +2151,7 @@ func TestUserIdentityStatusFlagsDrift(t *testing.T) {
 		t.Fatalf("status after allow: %s", run)
 	}
 	// The rewritten es.json also lacks the namespace binding allow wrote.
-	b.writeConfig("es", b.esConfig, b.esCA, []string{"operator/local", "service/control-plane", "user/claude", "user/ghost"})
+	b.writeConfig("es", b.esConfig, b.esCA, []string{"operator/local", "service/release-bot", "user/claude", "user/ghost"})
 	run := b.box("status")
 	if run.code != 1 || run.result() != "attention" {
 		t.Fatalf("status with drift: %s", run)

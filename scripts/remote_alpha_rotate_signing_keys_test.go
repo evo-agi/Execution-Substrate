@@ -1455,7 +1455,6 @@ func TestSigningKeyRotationRollbackRefusesABrokenBackup(t *testing.T) {
 // grant that names another key is refused.
 func TestSigningKeyRotationUpdatesWorkloadGrants(t *testing.T) {
 	grants := func(signers ...string) func(map[string]any) {
-		profiles := []string{"static-script/default", "control-plane-normal-shell/v1", "static-script/default"}
 		// A rule's publisher is not always its caller: the rotation must keep each as it is.
 		publishers := []string{"spiffe://execution.internal/operator/local", "spiffe://execution.internal/operator/publisher", "spiffe://execution.internal/operator/other-publisher"}
 		return func(doc map[string]any) {
@@ -1467,7 +1466,7 @@ func TestSigningKeyRotationUpdatesWorkloadGrants(t *testing.T) {
 					"caller_principal":    "spiffe://execution.internal/operator/local",
 					"signer_key_id":       signer,
 					"artifact_type":       "static-script",
-					"runtime_profile":     profiles[i],
+					"runtime_profile":     "static-script/default",
 					"egress_lane":         "unrestricted",
 				})
 			}

@@ -100,13 +100,12 @@ type ExecutionOutcomeEvidence struct {
 // avoids live credential, lease, approval, scheduler identifier, or lifecycle
 // store claims.
 type ExecutionAuthorityHandoff struct {
-	AuthorityPath           string                              `json:"authority_path"`
-	RuntimeProfile          ExecutionAuthorityRuntimeProfile    `json:"runtime_profile"`
-	IdentityHandoff         ExecutionAuthorityIdentityHandoff   `json:"identity_handoff"`
-	WorkloadVault           ExecutionAuthorityWorkloadVault     `json:"workload_vault"`
-	RuntimeConfigRefs       ExecutionAuthorityRuntimeConfigRefs `json:"runtime_config_refs"`
-	CodexCredentialLocation *ExecutionAuthorityCodexCredential  `json:"codex_credential_location,omitempty"`
-	Evidence                ExecutionAuthorityEvidence          `json:"evidence"`
+	AuthorityPath     string                              `json:"authority_path"`
+	RuntimeProfile    ExecutionAuthorityRuntimeProfile    `json:"runtime_profile"`
+	IdentityHandoff   ExecutionAuthorityIdentityHandoff   `json:"identity_handoff"`
+	WorkloadVault     ExecutionAuthorityWorkloadVault     `json:"workload_vault"`
+	RuntimeConfigRefs ExecutionAuthorityRuntimeConfigRefs `json:"runtime_config_refs"`
+	Evidence          ExecutionAuthorityEvidence          `json:"evidence"`
 }
 
 type ExecutionAuthorityRuntimeProfile struct {
@@ -140,20 +139,12 @@ type ExecutionAuthorityRuntimeConfigRef struct {
 	Digest string `json:"digest"`
 }
 
-type ExecutionAuthorityCodexCredential struct {
-	CLIPath          string `json:"cli_path"`
-	CredentialSource string `json:"credential_source"`
-	VaultSecretPath  string `json:"vault_secret_path"`
-	VaultSecretField string `json:"vault_secret_field"`
-}
-
 type ExecutionAuthorityEvidence struct {
-	Source                  string `json:"source"`
-	RuntimeProfile          string `json:"runtime_profile"`
-	IdentityHandoff         string `json:"identity_handoff"`
-	WorkloadVault           string `json:"workload_vault"`
-	RuntimeConfigRefs       string `json:"runtime_config_refs"`
-	CodexCredentialLocation string `json:"codex_credential_location,omitempty"`
+	Source            string `json:"source"`
+	RuntimeProfile    string `json:"runtime_profile"`
+	IdentityHandoff   string `json:"identity_handoff"`
+	WorkloadVault     string `json:"workload_vault"`
+	RuntimeConfigRefs string `json:"runtime_config_refs"`
 }
 
 // ExecutionCancelResult is the bounded cancellation receipt for the Nomad-
