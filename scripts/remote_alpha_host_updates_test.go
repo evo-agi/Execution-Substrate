@@ -1247,7 +1247,7 @@ func TestHostUpdatesCheck(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		prepare func(h *updatesHost)
-		want    string // the one line that is not the well host's, or ""
+		want    string // the end of the one line that is not the well host's, or its start up to a space, or ""
 		good    bool
 	}{
 		{"all is well", func(*updatesHost) {}, "", true},
@@ -1292,6 +1292,8 @@ func TestHostUpdatesCheck(t *testing.T) {
 			h.write("/fake/packages/docker-ce", "29.10.2", 0o644)
 			h.write("/fake/candidates/docker-ce", "29.10.2", 0o644)
 		}, "ok         docker-ce 29.10.2 is not Ubuntu's, so no automatic update covers it (its repository offers 29.10.2)", true},
+		{"Docker's own package has no repository", func(h *updatesHost) { h.write("/fake/packages/docker-ce", "29.4.3", 0o644) },
+			"attention  docker-ce 29.4.3 is not Ubuntu's, so no automatic update covers it (its repository offers unknown)", false},
 		{"a reboot is pending", func(h *updatesHost) { h.write("/run/reboot-required", "", 0o644) },
 			"attention  an update waits for a reboot of the host; Vault is sealed after one", false},
 	} {
@@ -1309,7 +1311,11 @@ func TestHostUpdatesCheck(t *testing.T) {
 			if test.good {
 				wantCode = 0
 			}
-			wantHostUpdates(t, output, code, wantCode, test.want)
+			want := test.want
+			if want != "" && !strings.HasSuffix(want, " ") {
+				want += "\n"
+			}
+			wantHostUpdates(t, output, code, wantCode, want)
 			if attention := strings.Count(output, "attention  "); attention > 1 || (attention == 0) != test.good {
 				t.Fatalf("%d lines ask for attention: %s", attention, output)
 			}
