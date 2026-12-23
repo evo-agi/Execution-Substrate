@@ -3,6 +3,7 @@ package scripts_test
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
@@ -192,7 +193,16 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusDetectsValidOperatorCert(t *test
 	assertJSONPathEquals(t, summary, "result.ok", true)
 	assertJSONPathEquals(t, summary, "identity.matches_current_allowlist", true)
 	assertJSONPathEquals(t, summary, "identity.uri_san_count", float64(1))
+	assertJSONPathEquals(t, summary, "identity.legacy_operator_uri_present", false)
+	assertJSONPathEquals(t, summary, "identity.classification", "current_operator_local_identity")
 	assertJSONPathEquals(t, summary, "key_pair.matches", true)
+	assertContainsAll(t, "certificate metadata", mustRead(t, fixture.summary), "client.operator", "Remote Alpha Internal Runtime Root CA")
+	assertJSONPathEquals(t, summary, "certificate.sha256", fmt.Sprintf("%x", sha256.Sum256([]byte(mustRead(t, filepath.Join(fixture.tlsDir, "operator-client-cert.pem"))))))
+	info, err := os.Stat(filepath.Join(fixture.tlsDir, "operator-client-cert.pem"))
+	if err != nil {
+		t.Fatalf("stat operator cert: %v", err)
+	}
+	assertJSONPathEquals(t, summary, "file_policy_before_or_current.operator_cert.mode", fmt.Sprintf("%04o", info.Mode().Perm()))
 	for _, item := range summary["verification"].([]any) {
 		record := item.(map[string]any)
 		if record["status"] != "pass" {
@@ -511,6 +521,165 @@ func TestRemoteAlphaOperatorHealthcheckTLSRenewDoesNotUseRetainedRuntimeCAKeyTop
 		"REMOTE_ALPHA_SIGNING_CA_KEY_PATH",
 		"signing CA private key is missing",
 	)
+}
+
+func runRemoteAlphaOperatorHealthcheckTLSRenewExit(t *testing.T, env []string, args ...string) (string, int) {
+	t.Helper()
+	output, err := runRemoteAlphaOperatorHealthcheckTLSRenew(t, env, args...)
+	if err == nil {
+		return output, 0
+	}
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("run operator healthcheck helper: %v\n%s", err, output)
+	}
+	return output, exitErr.ExitCode()
+}
+
+func assertRemoteAlphaRefusalOnce(t *testing.T, label, output string, code, wantCode int, want string) {
+	t.Helper()
+	if code != wantCode {
+		t.Fatalf("%s: exit code %d, want %d\n%s", label, code, wantCode, output)
+	}
+	if got := strings.Count(output, want); got != 1 {
+		t.Fatalf("%s: refusal %q printed %d times, want once\n%s", label, want, got, output)
+	}
+}
+
+func remoteAlphaEnvWithout(env []string, key string) []string {
+	var filtered []string
+	for _, entry := range env {
+		if !strings.HasPrefix(entry, key+"=") {
+			filtered = append(filtered, entry)
+		}
+	}
+	return filtered
+}
+
+func TestRemoteAlphaOperatorHealthcheckTLSRenewRefusesArgumentsAndNonRootBeforeContact(t *testing.T) {
+	t.Parallel()
+	fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, false, "spiffe://execution.internal/operator/local")
+	writeExecutable(t, fixture.localBin, "id", "#!/bin/sh\nprintf '%s\\n' 1000\n")
+	baseEnv := fixture.helperEnv("REMOTE_ALPHA_TEST_SKIP_OPERATOR_HEALTHCHECK_TLS_PROBES=1", "PATH="+fixture.localBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	rows := []struct {
+		name        string
+		args        []string
+		noRootAllow bool
+		code        int
+		text        string
+	}{
+		{"secret-like option", []string{"--private-key", "dummy"}, false, 2, "does not accept secret-like CLI arguments"},
+		{"secret-like positional value", []string{"-----BEGIN CERTIFICATE-----"}, false, 2, "does not accept secret-like CLI arguments"},
+		{"forbidden scope flag", []string{"--scope"}, false, 2, "forbids --scope;"},
+		{"equals-form option", []string{"--summary-path=/tmp/x"}, false, 2, "does not accept equals-form options: --summary-path=/tmp/x"},
+		{"unknown option", []string{"--bogus"}, false, 2, "unknown argument: --bogus"},
+		{"positional argument", []string{"plain"}, false, 2, "unexpected positional argument: plain"},
+		{"empty summary path", []string{"--summary-path", ""}, false, 2, "--summary-path requires a value"},
+		{"non-root without override", []string{"--status", "--summary-path", fixture.summary}, true, 1, "must run as root; use sudo scripts/remote_alpha_operator_healthcheck_tls_renew.sh"},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			_ = os.Remove(fixture.summary)
+			env := baseEnv
+			if row.noRootAllow {
+				env = remoteAlphaEnvWithout(baseEnv, "REMOTE_ALPHA_TEST_ALLOW_NON_ROOT")
+			}
+			output, code := runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, env, row.args...)
+			assertRemoteAlphaRefusalOnce(t, row.name, output, code, row.code, row.text)
+			if _, err := os.Stat(fixture.summary); !os.IsNotExist(err) {
+				t.Fatalf("%s: summary written before refusal: %v", row.name, err)
+			}
+		})
+	}
+	// A valid certificate does not let execute-renew start mutation either.
+	output, code := runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, fixture.helperEnv(), "--execute-renew", "--summary-path", fixture.summary)
+	if code != 1 || strings.Count(output, "unsupported_signing_topology") != 1 {
+		t.Fatalf("valid-certificate execute renew: exit %d, output:\n%s", code, output)
+	}
+	summary := readJSONMap(t, fixture.summary)
+	assertJSONPathEquals(t, summary, "result.status", "fail")
+	assertJSONPathEquals(t, summary, "renewal_topology.status", "unsupported")
+	for _, path := range []string{fixture.sentinel, fixture.installLog, fixture.curlLog} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("valid-certificate execute renew touched %s: %v", path, err)
+		}
+	}
+}
+
+func TestRemoteAlphaOperatorHealthcheckTLSStatusRequiresMatchingPrivateKey(t *testing.T) {
+	t.Parallel()
+	fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, false, "spiffe://execution.internal/operator/local")
+	skip := fixture.helperEnv("REMOTE_ALPHA_TEST_SKIP_OPERATOR_HEALTHCHECK_TLS_PROBES=1")
+	keyPath := filepath.Join(fixture.tlsDir, "operator-client-key.pem")
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate other key: %v", err)
+	}
+	writeFile(t, keyPath, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), 0o600)
+	output, code := runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, skip, "--status", "--summary-path", fixture.summary)
+	if code != 1 {
+		t.Fatalf("mismatched key status: exit %d\n%s", code, output)
+	}
+	assertContainsAll(t, "mismatched key summary", mustRead(t, fixture.summary), `"matches": false`, "operator certificate and key public keys do not match")
+}
+
+func TestRemoteAlphaOperatorHealthcheckTLSStatusRefusesSecretLikeSummary(t *testing.T) {
+	t.Parallel()
+	fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, false, "spiffe://execution.internal/operator/local")
+	const marker = "-----BEGIN CERTIFICATE-----"
+	markerDir := filepath.Join(fixture.root, "redact", marker)
+	certPath := filepath.Join(markerDir, "operator-client-cert.pem")
+	keyPath := filepath.Join(markerDir, "operator-client-key.pem")
+	writeFile(t, certPath, []byte(mustRead(t, filepath.Join(fixture.tlsDir, "operator-client-cert.pem"))), 0o644)
+	writeFile(t, keyPath, []byte(mustRead(t, filepath.Join(fixture.tlsDir, "operator-client-key.pem"))), 0o600)
+	summary := filepath.Join(fixture.root, "redact-summary.json")
+	output, code := runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, fixture.helperEnv("REMOTE_ALPHA_TEST_SKIP_OPERATOR_HEALTHCHECK_TLS_PROBES=1", "remote_alpha_operator_healthcheck_tls_expected_operator_cert_path="+certPath, "remote_alpha_operator_healthcheck_tls_expected_operator_key_path="+keyPath), "--status", "--summary-path", summary)
+	assertRemoteAlphaRefusalOnce(t, "secret-like summary", output, code, 1, "summary redaction failure: secret-like material detected")
+	assertContainsNone(t, "secret-like summary output", output, marker)
+	if _, err := os.Stat(summary); !os.IsNotExist(err) {
+		t.Fatalf("summary with secret-like material was written: %v", err)
+	}
+}
+
+func TestRemoteAlphaOperatorHealthcheckTLSStatusProbesConfiguredIdentityAndSkipsUnsafeTargets(t *testing.T) {
+	t.Parallel()
+	fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, false, "spiffe://execution.internal/operator/local")
+	certPath := filepath.Join(fixture.tlsDir, "operator-client-cert.pem")
+	keyPath := filepath.Join(fixture.tlsDir, "operator-client-key.pem")
+	caPath := filepath.Join(fixture.tlsDir, "combined-service-ca-bundle.pem")
+	writeFile(t, filepath.Join(fixture.localBin, "curl"), []byte(fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+out=; url=
+while [ $# -gt 0 ]; do case "$1" in --silent|--show-error|--fail-with-body) shift;; --cacert|--cert|--key|--write-out) shift 2;; --output) out=$2; shift 2;; *) url=$1; shift;; esac; done
+case "$url" in *:9443/health) printf '{"status":"healthy","ready":true}' > "$out"; printf 200;; *:9443/v1/executions:contract) printf '{}' > "$out"; printf 200;; *) exit 96;; esac
+`, fixture.curlLog)), 0o755)
+	env := fixture.helperEnv("PATH=" + fixture.localBin + string(os.PathListSeparator) + os.Getenv("PATH"))
+	output, code := runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, env, "--status", "--summary-path", fixture.summary)
+	if code != 0 {
+		t.Fatalf("status probes failed: exit %d\n%s", code, output)
+	}
+	summary := readJSONMap(t, fixture.summary)
+	assertJSONPathEquals(t, summary, "probes.status", "pass")
+	calls := strings.Split(strings.TrimSpace(mustRead(t, fixture.curlLog)), "\n")
+	identity := "--cacert " + caPath + " --cert " + certPath + " --key " + keyPath
+	if len(calls) != 2 || !strings.Contains(calls[0], identity) || !strings.Contains(calls[1], identity) {
+		t.Fatalf("probes did not use configured CA/cert/key:\n%s", mustRead(t, fixture.curlLog))
+	}
+	writeFile(t, fixture.healthEnv, []byte("ES_BASE_URL=https://example.com:9443\n"), 0o600)
+	_ = os.Remove(fixture.summary)
+	output, code = runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, env, "--status", "--summary-path", fixture.summary)
+	if code != 0 {
+		t.Fatalf("unsafe-target status failed: exit %d\n%s", code, output)
+	}
+	summary = readJSONMap(t, fixture.summary)
+	assertJSONPathEquals(t, summary, "probes.status", "skipped")
+	for _, raw := range summary["probes"].(map[string]any)["items"].([]any) {
+		assertJSONPathEquals(t, raw.(map[string]any), "status", "skipped")
+		assertJSONPathEquals(t, raw.(map[string]any), "error", "unsafe_nonlocal_url")
+	}
+	if got := len(strings.Split(strings.TrimSpace(mustRead(t, fixture.curlLog)), "\n")); got != 2 {
+		t.Fatalf("unsafe probe was sent: %d curl calls, want 2", got)
+	}
 }
 
 func remoteAlphaGenerateOperatorClientLeaf(t *testing.T, caPEM []byte, caKey *rsa.PrivateKey, spiffeURIs []string, notBefore, notAfter time.Time) ([]byte, []byte) {
