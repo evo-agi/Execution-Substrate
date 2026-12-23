@@ -38,6 +38,8 @@ func TestWireTypesKeepTheirJSONShape(t *testing.T) {
 			},
 		},
 	}, `{"schema_version":"v1","artifact":{"artifact_digest":"sha256:artifact","artifact_type":"static-script","intent_digest":"sha256:intent"},"package":{"evidence":{"digest":"sha256:evidence","media_type":"application/json"},"payload":{"digest":"sha256:payload"},"supporting":[{"name":"manifest","digest":"sha256:manifest","media_type":"application/json"},{"name":"note","digest":"sha256:note"}]}}`)
+	assertJSON(t, ArtifactPackage{Evidence: evidence, Payload: payload},
+		`{"evidence":{"digest":"sha256:evidence","media_type":"application/json"},"payload":{"digest":"sha256:payload"}}`)
 	assertJSON(t, BlobErrorResponse{Error: "refused", Digest: "sha256:blob"}, `{"error":"refused","digest":"sha256:blob"}`)
 	assertJSON(t, ArtifactErrorResponse{Error: "refused", ArtifactDigest: "sha256:artifact"}, `{"error":"refused","artifact_digest":"sha256:artifact"}`)
 	assertJSON(t, ArtifactErrorResponse{Error: "refused", ArtifactDigest: "sha256:artifact", Digest: "sha256:blob"}, `{"error":"refused","artifact_digest":"sha256:artifact","digest":"sha256:blob"}`)
