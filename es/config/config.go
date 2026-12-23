@@ -418,7 +418,7 @@ func (c Config) validatePlacement() error {
 		{"the folder of execution.spire_workload_api_socket_path", filepath.Dir(cleanRoot(c.Execution.SPIREWorkloadAPISocketPath))},
 	}
 	for _, path := range append(c.TrustedPaths(), pathtrust.Path{Name: "state.dir", Value: c.State.Dir}) {
-		if path.MadeAtStart || path.Value == "" {
+		if path.MadeAtStart {
 			continue
 		}
 		for _, folder := range reachable {
