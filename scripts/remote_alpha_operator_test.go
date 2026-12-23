@@ -231,7 +231,7 @@ proc = subprocess.Popen(sys.argv[1:], cwd=os.environ["ES_REPO_ROOT"],
 os.close(slave)
 output = bytearray()
 sent = False
-deadline = time.monotonic() + 12
+deadline = time.monotonic() + 60
 try:
     while True:
         if time.monotonic() >= deadline:
@@ -253,7 +253,7 @@ try:
                 sent = True
         elif proc.poll() is not None:
             break
-    status = proc.wait(timeout=1)
+    status = proc.wait(timeout=60)
 finally:
     if proc.poll() is None:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -372,6 +372,7 @@ func assertNoNewPaths(t *testing.T, label string, before map[string]bool) {
 }
 
 func TestRemoteAlphaOperatorHelpAndInventoryExposeRetirementAndPreserveUnrelatedRoutes(t *testing.T) {
+	t.Parallel()
 	info, err := os.Stat(remoteAlphaOperatorScriptPath())
 	if err != nil {
 		t.Fatalf("operator script missing: %v", err)
@@ -415,6 +416,7 @@ func TestRemoteAlphaOperatorHelpAndInventoryExposeRetirementAndPreserveUnrelated
 }
 
 func TestRemoteAlphaOperatorP0tDiagnosticStaticListings(t *testing.T) {
+	t.Parallel()
 	const verifyOnly = "  remote_alpha_operator.sh recovery-session es-governance-tls-grammar-diagnostic --verify-only\n"
 	const live = "  remote_alpha_operator.sh recovery-session es-governance-tls-grammar-diagnostic --ssh-target <user@host> --interactive-tty\n"
 	tests := []struct {
@@ -428,6 +430,7 @@ func TestRemoteAlphaOperatorP0tDiagnosticStaticListings(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			stdout, stderr, err := runRemoteAlphaOperatorWithEffectTrap(t, tc.args...)
 			if err != nil || stderr != "" {
 				t.Fatalf("static listing failed: exit=%v stderr=%q", err, stderr)
@@ -445,6 +448,7 @@ func TestRemoteAlphaOperatorP0tDiagnosticStaticListings(t *testing.T) {
 		{"recovery_help_control", []string{"recovery-session", "--help"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			stdout, stderr, err := runRemoteAlphaOperatorWithEffectTrap(t, tc.args...)
 			if err != nil || stderr != "" {
 				t.Fatalf("static help failed: exit=%v stderr=%q", err, stderr)
@@ -457,6 +461,7 @@ func TestRemoteAlphaOperatorP0tDiagnosticStaticListings(t *testing.T) {
 }
 
 func TestRemoteAlphaProductionSchemasAndFixturesHaveNoRetiredESMigrationV2ProtocolSurface(t *testing.T) {
+	t.Parallel()
 	repoRoot := remoteAlphaOperatorRepoRoot()
 	identifier := regexp.MustCompile(`(?i)execution-substrate\.remote-alpha\.(?:es-writable-state(?:[._-][a-z0-9_-]+)*|es-service-user(?:[._-][a-z0-9_-]+)*)\.v2\b`)
 	roots := []struct {
@@ -534,6 +539,7 @@ func remoteAlphaPathContainsRetiredESMigrationV2(relativePath string) bool {
 }
 
 func TestRemoteAlphaOperatorPrintRefreshCommandIsInert(t *testing.T) {
+	t.Parallel()
 	output := requireRemoteAlphaOperatorSuccess(t, "print-refresh-command")
 	assertContainsAll(t, "print-refresh-command output", output,
 		"Mac-side Infrastructure Manager live refresh command",
@@ -550,6 +556,7 @@ func TestRemoteAlphaOperatorPrintRefreshCommandIsInert(t *testing.T) {
 }
 
 func TestRemoteAlphaOperatorPrintSupportBundleCommandIsInert(t *testing.T) {
+	t.Parallel()
 	output := requireRemoteAlphaOperatorSuccess(t, "print-support-bundle-command")
 	assertContainsAll(t, "print-support-bundle-command output", output,
 		"Mac-side Infrastructure Manager support-bundle command",
@@ -566,6 +573,7 @@ func TestRemoteAlphaOperatorPrintSupportBundleCommandIsInert(t *testing.T) {
 }
 
 func TestRemoteAlphaOperatorPrintIMCommandsPrintsBothCommands(t *testing.T) {
+	t.Parallel()
 	output := requireRemoteAlphaOperatorSuccess(t, "print-im-commands")
 	assertContainsAll(t, "print-im-commands output", output,
 		"Mac-side Infrastructure Manager live refresh command",
@@ -578,6 +586,7 @@ func TestRemoteAlphaOperatorPrintIMCommandsPrintsBothCommands(t *testing.T) {
 }
 
 func TestRemoteAlphaOperatorCustomPrintOptionsOnlyAffectPrintedText(t *testing.T) {
+	t.Parallel()
 	output := requireRemoteAlphaOperatorSuccess(t,
 		"print-im-commands",
 		"--profile-dir", "custom profiles/alpha",
@@ -609,6 +618,7 @@ func TestRemoteAlphaOperatorCustomPrintOptionsOnlyAffectPrintedText(t *testing.T
 }
 
 func TestRemoteAlphaOperatorRejectsSecretBearingFlagsBeforeNormalOutput(t *testing.T) {
+	t.Parallel()
 	for _, flag := range []string{
 		"--root-token",
 		"--unseal-key",
@@ -621,6 +631,7 @@ func TestRemoteAlphaOperatorRejectsSecretBearingFlagsBeforeNormalOutput(t *testi
 		"--secret",
 	} {
 		t.Run(flag, func(t *testing.T) {
+			t.Parallel()
 			output := requireRemoteAlphaOperatorFailure(t, "print-refresh-command", flag, "value")
 			assertContainsAll(t, "secret flag refusal", output,
 				"secret material must never be passed by CLI args/env/logs/reports/artifacts",
@@ -672,10 +683,12 @@ func TestRemoteAlphaOperatorRejectsSecretBearingFlagsBeforeNormalOutput(t *testi
 }
 
 func TestRemoteAlphaOperatorRejectsSecretShapedOptionValueBeforePrint(t *testing.T) {
+	t.Parallel()
 	const canary = "--api-key=CANARY_ONLY_NON_SECRET"
 	const refusal = "error: secret material must never be passed by CLI args/env/logs/reports/artifacts\n"
 
 	t.Run("malformed_profile_value", func(t *testing.T) {
+		t.Parallel()
 		stdout, stderr, err := runRemoteAlphaOperatorWithEffectTrap(t, "print-refresh-command", "--profile-dir", canary)
 		if strings.Contains(stdout, canary) || strings.Contains(stderr, canary) {
 			t.Fatal("inert canary was emitted")
@@ -686,6 +699,7 @@ func TestRemoteAlphaOperatorRejectsSecretShapedOptionValueBeforePrint(t *testing
 	})
 
 	t.Run("direct_secret_control", func(t *testing.T) {
+		t.Parallel()
 		stdout, stderr, err := runRemoteAlphaOperatorWithEffectTrap(t, "print-refresh-command", canary)
 		if err == nil || stdout != "" || stderr != refusal {
 			t.Fatal("direct secret-shaped option did not receive the fixed privacy refusal")
@@ -693,6 +707,7 @@ func TestRemoteAlphaOperatorRejectsSecretShapedOptionValueBeforePrint(t *testing
 	})
 
 	t.Run("ordinary_profile_value_control", func(t *testing.T) {
+		t.Parallel()
 		stdout, stderr, err := runRemoteAlphaOperatorWithEffectTrap(t, "print-refresh-command", "--profile-dir", "ordinary-profile")
 		if err != nil || stderr != "" || !strings.Contains(stdout, "ordinary-profile") {
 			t.Fatal("ordinary profile-directory value was rejected or not printed")
@@ -701,6 +716,7 @@ func TestRemoteAlphaOperatorRejectsSecretShapedOptionValueBeforePrint(t *testing
 }
 
 func TestRemoteAlphaOperatorRejectsEmbeddedSecretGrammarBeforePrint(t *testing.T) {
+	t.Parallel()
 	const marker = "CANARY_ONLY_NON_SECRET"
 	const refusal = "error: secret material must never be passed by CLI args/env/logs/reports/artifacts\n"
 
@@ -726,6 +742,7 @@ func TestRemoteAlphaOperatorRejectsEmbeddedSecretGrammarBeforePrint(t *testing.T
 			{"embedded_equals_value", []string{"--profile-dir=ordinary--api-key=" + marker}},
 		} {
 			t.Run(route+"/"+shape.name, func(t *testing.T) {
+				t.Parallel()
 				assertPrivacyRefusal(t, append([]string{route}, shape.args...)...)
 			})
 		}
@@ -736,6 +753,7 @@ func TestRemoteAlphaOperatorRejectsEmbeddedSecretGrammarBeforePrint(t *testing.T
 		"jwt-svid", "private-key", "password", "secret", "token-file", "secret-value",
 	} {
 		t.Run("direct_family/"+family, func(t *testing.T) {
+			t.Parallel()
 			assertPrivacyRefusal(t, "print-refresh-command", "--"+family+"="+marker)
 		})
 	}
@@ -756,6 +774,7 @@ func TestRemoteAlphaOperatorRejectsEmbeddedSecretGrammarBeforePrint(t *testing.T
 		{"embedded_with_space", []string{"print-refresh-command", "--profile-dir", "ordinary --api-key=" + marker}},
 	} {
 		t.Run(shape.name, func(t *testing.T) {
+			t.Parallel()
 			assertPrivacyRefusal(t, shape.args...)
 		})
 	}
@@ -773,6 +792,7 @@ func TestRemoteAlphaOperatorRejectsEmbeddedSecretGrammarBeforePrint(t *testing.T
 		{"benign_option_fragment", []string{"print-refresh-command", "--profile-dir", "ordinary--not-sensitive-option"}, "ordinary--not-sensitive-option"},
 	} {
 		t.Run("ordinary/"+control.name, func(t *testing.T) {
+			t.Parallel()
 			stdout, stderr, err := runRemoteAlphaOperatorWithEffectTrap(t, control.args...)
 			if err != nil || stderr != "" || !strings.Contains(stdout, control.want) {
 				t.Fatal("ordinary print-option value was rejected or not printed")
@@ -782,6 +802,7 @@ func TestRemoteAlphaOperatorRejectsEmbeddedSecretGrammarBeforePrint(t *testing.T
 }
 
 func TestRemoteAlphaOperatorByteStableUnicodeDelimiterMatrix(t *testing.T) {
+	t.Parallel()
 	const marker = "CANARY_ONLY_NON_SECRET"
 	run := remoteAlphaPrivacyRunner(t)
 	surfaces := []string{"print-refresh-command", "print-support-bundle-command", "print-im-commands", "recovery-session --next-steps"}
@@ -801,8 +822,9 @@ func TestRemoteAlphaOperatorByteStableUnicodeDelimiterMatrix(t *testing.T) {
 			for _, family := range families {
 				for _, locale := range []string{"C", "en_US.UTF-8"} {
 					t.Run(surface+"/"+boundary.name+"/"+family.name+"/"+locale, func(t *testing.T) {
+						t.Parallel()
 						value := family.before + boundary.value + "=" + marker
-						result := run(locale, 5*time.Second, remoteAlphaPrintValueArgs(surface, value)...)
+						result := run(locale, 60*time.Second, remoteAlphaPrintValueArgs(surface, value)...)
 						assertRemoteAlphaPrivacyRefusal(t, result, marker)
 					})
 				}
@@ -812,6 +834,7 @@ func TestRemoteAlphaOperatorByteStableUnicodeDelimiterMatrix(t *testing.T) {
 }
 
 func TestRemoteAlphaOperatorLinearCompleteTokenMatrix(t *testing.T) {
+	// Not parallel: each child is bounded at five seconds to catch superlinear scanning.
 	const marker = "CANARY_ONLY_NON_SECRET"
 	run := remoteAlphaPrivacyRunner(t)
 	for _, fragments := range []int{1024, 2048, 4096} {
@@ -838,6 +861,7 @@ func TestRemoteAlphaOperatorLinearCompleteTokenMatrix(t *testing.T) {
 }
 
 func TestRemoteAlphaOperatorByteStableFalsePositiveMatrix(t *testing.T) {
+	t.Parallel()
 	run := remoteAlphaPrivacyRunner(t)
 	values := []struct{ name, value string }{
 		{"ordinary_profile", "ordinary-profile"},
@@ -857,7 +881,8 @@ func TestRemoteAlphaOperatorByteStableFalsePositiveMatrix(t *testing.T) {
 		for _, locale := range []string{"C", "en_US.UTF-8"} {
 			for _, item := range values {
 				t.Run(surface+"/"+locale+"/"+item.name, func(t *testing.T) {
-					result := run(locale, 5*time.Second, remoteAlphaPrintValueArgs(surface, item.value)...)
+					t.Parallel()
+					result := run(locale, 60*time.Second, remoteAlphaPrintValueArgs(surface, item.value)...)
 					if result.timedOut || result.err != nil || result.stderr != "" || !strings.Contains(result.stdout, item.value) {
 						t.Fatal("documented ordinary value did not preserve effect-free print behavior")
 					}
@@ -868,6 +893,7 @@ func TestRemoteAlphaOperatorByteStableFalsePositiveMatrix(t *testing.T) {
 }
 
 func TestRemoteAlphaOperatorClassifiesRefusalsBeforeHelperPathInitialization(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	shimDir := filepath.Join(root, "shims")
 	if err := os.Mkdir(shimDir, 0o700); err != nil {
@@ -893,6 +919,7 @@ func TestRemoteAlphaOperatorClassifiesRefusalsBeforeHelperPathInitialization(t *
 }
 
 func TestRemoteAlphaOperatorBlockedSubcommandsRefuseWithoutRouting(t *testing.T) {
+	t.Parallel()
 	for _, subcommand := range []string{
 		"vault-reset-disposable",
 		"vault-unseal",
@@ -905,6 +932,7 @@ func TestRemoteAlphaOperatorBlockedSubcommandsRefuseWithoutRouting(t *testing.T)
 		"es-service-user-migration",
 	} {
 		t.Run(subcommand, func(t *testing.T) {
+			t.Parallel()
 			output := requireRemoteAlphaOperatorFailure(t, subcommand)
 			assertContainsAll(t, "blocked subcommand refusal", output,
 				"this subcommand category is unavailable as a top-level operator route",
@@ -925,6 +953,7 @@ func TestRemoteAlphaOperatorBlockedSubcommandsRefuseWithoutRouting(t *testing.T)
 }
 
 func TestRemoteAlphaOperatorExistingHostESRoutesAreFixedEffectFreeTombstones(t *testing.T) {
+	t.Parallel()
 	variants := [][]string{
 		nil,
 		{"--help"},
@@ -936,6 +965,7 @@ func TestRemoteAlphaOperatorExistingHostESRoutesAreFixedEffectFreeTombstones(t *
 	for _, subcommand := range []string{"es-writable-state-readiness-check", "readiness-session"} {
 		for index, variant := range variants {
 			t.Run(fmt.Sprintf("%s/%d", subcommand, index), func(t *testing.T) {
+				t.Parallel()
 				root := t.TempDir()
 				tempDir := filepath.Join(root, "tmp")
 				homeDir := filepath.Join(root, "home")
@@ -990,9 +1020,11 @@ func TestRemoteAlphaOperatorExistingHostESRoutesAreFixedEffectFreeTombstones(t *
 }
 
 func TestRemoteAlphaOperatorRetiredRoutesApplyExactPrivacyPrefilterFirst(t *testing.T) {
+	t.Parallel()
 	const privacyStderr = "error: secret material must never be passed by CLI args/env/logs/reports/artifacts\n"
 	for _, subcommand := range []string{"es-writable-state-readiness-check", "readiness-session"} {
 		t.Run(subcommand, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			tempDir := filepath.Join(root, "tmp")
 			homeDir := filepath.Join(root, "home")
@@ -1040,6 +1072,7 @@ func TestRemoteAlphaOperatorRetiredRoutesApplyExactPrivacyPrefilterFirst(t *test
 }
 
 func TestRemoteAlphaOperatorRecoverySessionRetiresHistoricalDisplayAndPreservesCurrentRoutes(t *testing.T) {
+	t.Parallel()
 	help := requireRemoteAlphaOperatorSuccess(t, "recovery-session", "--help")
 	assertContainsAll(t, "recovery-session help", help,
 		"Remote Alpha operator workflow: recovery-session",
@@ -1060,6 +1093,7 @@ func TestRemoteAlphaOperatorRecoverySessionRetiresHistoricalDisplayAndPreservesC
 	)
 }
 func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingHelpDocumentsHostLocalSecretPosture(t *testing.T) {
+	t.Parallel()
 	help := requireRemoteAlphaOperatorSuccess(t, "recovery-session", "vault-unseal-existing", "--help")
 	assertContainsAll(t, "vault-unseal-existing help", help,
 		"Remote Alpha recovery-session mode: vault-unseal-existing",
@@ -1096,6 +1130,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingHelpDocumentsHostL
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableHelpDocumentsDryRunPosture(t *testing.T) {
+	t.Parallel()
 	help := requireRemoteAlphaOperatorSuccess(t, "recovery-session", "vault-reset-disposable", "--help")
 	assertContainsAll(t, "vault-reset-disposable help", help,
 		"Remote Alpha recovery-session mode: vault-reset-disposable",
@@ -1161,6 +1196,7 @@ const remoteAlphaOperatorGenericRefusalStderr = "error: unknown operator subcomm
 	"No helper execution routing occurred.\n"
 
 func TestRemoteAlphaOperatorEvidenceCompatibilitySurfacesAreFixedEffectFreeRetirements(t *testing.T) {
+	t.Parallel()
 	privateValue := filepath.Join(t.TempDir(), "private-evidence-value.json")
 	tests := []struct {
 		name string
@@ -1191,6 +1227,7 @@ func TestRemoteAlphaOperatorEvidenceCompatibilitySurfacesAreFixedEffectFreeRetir
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			binDir := filepath.Join(root, "bin")
 			homeDir := filepath.Join(root, "home")
@@ -1247,6 +1284,7 @@ func TestRemoteAlphaOperatorEvidenceCompatibilitySurfacesAreFixedEffectFreeRetir
 }
 
 func TestRemoteAlphaOperatorPrefixedStaleInvocationsUseGenericEffectFreeRefusal(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		args []string
@@ -1267,6 +1305,7 @@ func TestRemoteAlphaOperatorPrefixedStaleInvocationsUseGenericEffectFreeRefusal(
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			binDir := filepath.Join(root, "bin")
 			homeDir := filepath.Join(root, "home")
@@ -1350,6 +1389,7 @@ func TestRemoteAlphaOperatorPrefixedStaleInvocationsUseGenericEffectFreeRefusal(
 }
 
 func TestRemoteAlphaOperatorEvidenceRetirementKeepsPrivacyPrefilterFirst(t *testing.T) {
+	t.Parallel()
 	const privacy = "error: secret material must never be passed by CLI args/env/logs/reports/artifacts\n"
 	for _, args := range [][]string{
 		{"recovery-session", "vault-workload-auth-check", "--vault-token", "private"},
@@ -1381,6 +1421,7 @@ func directoryEntryNames(entries []os.DirEntry) string {
 }
 
 func TestRemoteAlphaOperatorRecoverySessionRejectsForbiddenFlagsAndUnsafeArgs(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		args     []string
@@ -1453,6 +1494,7 @@ func TestRemoteAlphaOperatorRecoverySessionRejectsForbiddenFlagsAndUnsafeArgs(t 
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			output := requireRemoteAlphaOperatorFailure(t, append([]string{"recovery-session"}, tc.args...)...)
 			assertRemoteAlphaOperatorUnsafeRefusal(t, "recovery-session refusal", output, tc.args, tc.required)
 			for _, arg := range tc.args {
@@ -1465,6 +1507,7 @@ func TestRemoteAlphaOperatorRecoverySessionRejectsForbiddenFlagsAndUnsafeArgs(t 
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingRejectsUnsafeArgsBeforeDelegation(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		args     []string
@@ -1572,6 +1615,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingRejectsUnsafeArgsB
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			output := requireRemoteAlphaOperatorFailure(t, append([]string{"recovery-session", "vault-unseal-existing"}, tc.args...)...)
 			assertRemoteAlphaOperatorUnsafeRefusal(t, "vault-unseal-existing refusal", output, tc.args, tc.required)
 			assertContainsNone(t, "vault-unseal-existing refusal", output,
@@ -1583,6 +1627,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingRejectsUnsafeArgsB
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingRejectsSecretLikeArgsBeforeDelegation(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{
 		{"--api-key=dummy"},
 		{"--api-key", "dummy"},
@@ -1598,6 +1643,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingRejectsSecretLikeA
 		{"--secret", "dummy"},
 	} {
 		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			t.Parallel()
 			output := requireRemoteAlphaOperatorFailure(t, append([]string{"recovery-session", "vault-unseal-existing"}, args...)...)
 			assertContainsAll(t, "vault-unseal-existing secret flag refusal", output,
 				"secret material must never be passed by CLI args/env/logs/reports/artifacts",
@@ -1611,6 +1657,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingRejectsSecretLikeA
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableRejectsUnsafeArgsBeforeDelegation(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		args     []string
@@ -1728,6 +1775,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableRejectsUnsafeArgs
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			output := requireRemoteAlphaOperatorFailure(t, append([]string{"recovery-session", "vault-reset-disposable"}, tc.args...)...)
 			assertRemoteAlphaOperatorUnsafeRefusal(t, "vault-reset-disposable refusal", output, tc.args, tc.required)
 			assertContainsNone(t, "vault-reset-disposable refusal", output,
@@ -1741,6 +1789,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableRejectsUnsafeArgs
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableRejectsSecretLikeArgsBeforeDelegation(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{
 		{"--api-key=dummy"},
 		{"--api-key", "dummy"},
@@ -1756,6 +1805,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableRejectsSecretLike
 		{"--secret", "dummy"},
 	} {
 		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			t.Parallel()
 			output := requireRemoteAlphaOperatorFailure(t, append([]string{"recovery-session", "vault-reset-disposable"}, args...)...)
 			assertContainsAll(t, "vault-reset-disposable secret flag refusal", output,
 				"secret material must never be passed by CLI args/env/logs/reports/artifacts",
@@ -1771,6 +1821,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableRejectsSecretLike
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrintsPlanInventoryAndHelp(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		args     []string
@@ -1892,6 +1943,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrintsPlanI
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			output := requireRemoteAlphaOperatorSuccess(t, tc.args...)
 			assertContainsAll(t, "vault-workload-auth-bootstrap output", output, tc.required...)
 			assertContainsNone(t, "vault-workload-auth-bootstrap output", output,
@@ -1904,6 +1956,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrintsPlanI
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapRejectsUnsafeArgs(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		args     []string
@@ -2056,6 +2109,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapRejectsUnsa
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			output := requireRemoteAlphaOperatorFailure(t, append([]string{"recovery-session", "vault-workload-auth-bootstrap"}, tc.args...)...)
 			assertRemoteAlphaOperatorUnsafeRefusal(t, "vault-workload-auth-bootstrap refusal", output, tc.args, tc.required)
 			assertContainsNone(t, "vault-workload-auth-bootstrap refusal", output,
@@ -2069,6 +2123,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapRejectsUnsa
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapRejectsSecretLikeArgsBeforePlanning(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{
 		{"--root-token", "dummy"},
 		{"--unseal-key", "dummy"},
@@ -2082,6 +2137,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapRejectsSecr
 		{"--secret", "dummy"},
 	} {
 		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			t.Parallel()
 			output := requireRemoteAlphaOperatorFailure(t, append([]string{"recovery-session", "vault-workload-auth-bootstrap"}, args...)...)
 			assertContainsAll(t, "vault-workload-auth-bootstrap secret flag refusal", output,
 				"secret material must never be passed by CLI args/env/logs/reports/artifacts",
@@ -2096,6 +2152,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapRejectsSecr
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableExecuteResetRejectsSecretLikeArgsBeforeDelegation(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{
 		{"--api-key=dummy"},
 		{"--root-token", "dummy"},
@@ -2108,6 +2165,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableExecuteResetRejec
 		{"--secret", "dummy"},
 	} {
 		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			t.Parallel()
 			routeArgs := append([]string{
 				"recovery-session", "vault-reset-disposable",
 				"--ssh-target", "host",
@@ -2248,6 +2306,7 @@ func (h *fakeRemoteAlphaUnsealHarness) env() []string {
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingNoTTYFailsBeforeStaging(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaUnsealHarness(t)
 	output, err := runRemoteAlphaOperatorWithEnv(h.env(),
 		"recovery-session", "vault-unseal-existing",
@@ -2271,6 +2330,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingNoTTYFailsBeforeSt
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingMacSideStagesSingleHelperWithTTYAndCleanup(t *testing.T) {
+	// Not parallel: reads fixed artifact paths under .out in the repository.
 	h := setupFakeRemoteAlphaUnsealHarness(t)
 	before := snapshotPathExistence(t, remoteAlphaOperatorRouteArtifactPaths()...)
 
@@ -2455,6 +2515,7 @@ func (h *fakeRemoteAlphaResetDryRunHarness) env() []string {
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableMacSideDryRunStagesSingleHelperAndCleanup(t *testing.T) {
+	// Not parallel: reads fixed artifact paths under .out in the repository.
 	h := setupFakeRemoteAlphaResetDryRunHarness(t)
 	before := snapshotPathExistence(t, remoteAlphaOperatorRouteArtifactPaths()...)
 
@@ -2528,6 +2589,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableMacSideDryRunStag
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableExecuteResetNoTTYFailsBeforeStaging(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaResetDryRunHarness(t)
 	output, err := runRemoteAlphaOperatorWithEnv(h.env(),
 		"recovery-session", "vault-reset-disposable",
@@ -2552,6 +2614,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableExecuteResetNoTTY
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableExecuteResetStagesSingleHelperWithTTYAndCleanup(t *testing.T) {
+	// Not parallel: reads fixed artifact paths under .out in the repository.
 	h := setupFakeRemoteAlphaResetDryRunHarness(t)
 	before := snapshotPathExistence(t, remoteAlphaOperatorRouteArtifactPaths()...)
 
@@ -2945,6 +3008,7 @@ func assertStatusFixedRemoteCommand(t *testing.T, h *fakeRemoteAlphaESTLSStatusH
 }
 
 func TestRemoteAlphaOperatorRecoverySessionESServiceTLSStatusStagesOnlyCollector(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaESTLSStatusHarness(t)
 	output, err := runRemoteAlphaOperatorWithPTY(t, h.env(),
 		"recovery-session", "es-service-tls-status", "--ssh-target", "ds@m75q-test", "--interactive-tty")
@@ -2963,6 +3027,7 @@ func TestRemoteAlphaOperatorRecoverySessionESServiceTLSStatusStagesOnlyCollector
 }
 
 func TestRemoteAlphaOperatorRecoverySessionESTLSStatusFixedRootBootstrapArgv(t *testing.T) {
+	t.Parallel()
 	source := mustRead(t, remoteAlphaOperatorScriptPath())
 	section := docSection(t, source, "remote_alpha_es_tls_status_remote_wrapper() {", "\nrecovery_session_es_service_tls() {")
 	assertContainsAll(t, "fixed status bootstrap", section,
@@ -2979,6 +3044,7 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusFixedRootBootstrapArgv(t *
 }
 
 func TestRemoteAlphaOperatorRecoverySessionESGovernanceTLSStatusStagesOnlyCollector(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaESTLSStatusHarness(t)
 	output, err := runRemoteAlphaOperatorWithPTY(t, h.env(),
 		"recovery-session", "es-governance-tls-status", "--ssh-target", "ds@m75q-test", "--interactive-tty")
@@ -2997,6 +3063,7 @@ func TestRemoteAlphaOperatorRecoverySessionESGovernanceTLSStatusStagesOnlyCollec
 }
 
 func TestRemoteAlphaOperatorRecoverySessionESTLSStatusInteractiveStdinSourceGuard(t *testing.T) {
+	t.Parallel()
 	source := mustRead(t, remoteAlphaOperatorScriptPath())
 	start := strings.Index(source, "remote_alpha_es_tls_status_shell_quote() {")
 	end := strings.Index(source, "\nrecovery_session_es_service_tls() {")
@@ -3031,9 +3098,11 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusInteractiveStdinSourceGuar
 }
 
 func TestRemoteAlphaOperatorRecoverySessionESTLSStatusRejectsHostileTransportInputs(t *testing.T) {
+	t.Parallel()
 	for _, route := range []string{"es-service-tls-status", "es-governance-tls-status"} {
 		for _, target := range []string{"-oProxyCommand=sh", "host;id", "host'quote", "user@@host", "host/path", "host$(id)"} {
 			t.Run(route+"/"+target, func(t *testing.T) {
+				t.Parallel()
 				h := setupFakeRemoteAlphaESTLSStatusHarness(t)
 				output, err := runRemoteAlphaOperatorWithEnv(h.env(), "recovery-session", route,
 					"--ssh-target", target, "--interactive-tty")
@@ -3090,6 +3159,7 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusRejectsHostileTransportInp
 // before any transport, and one of exactly 255 passes that check and stops at
 // the next one, the missing --interactive-tty, also before any contact.
 func TestRemoteAlphaOperatorRecoverySessionESTLSStatusLimitsTheSSHTargetTo255Characters(t *testing.T) {
+	t.Parallel()
 	for _, route := range []string{"es-service-tls-status", "es-governance-tls-status"} {
 		for _, tc := range []struct {
 			name, target, want, notWant string
@@ -3100,6 +3170,7 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusLimitsTheSSHTargetTo255Cha
 			{"a user and host of 256 characters", "u@" + strings.Repeat("h", 254), "single SSH target", "requires --interactive-tty"},
 		} {
 			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
 				h := setupFakeRemoteAlphaESTLSStatusHarness(t)
 				output, err := runRemoteAlphaOperatorWithEnv(h.env(), "recovery-session", route, "--ssh-target", tc.target)
 				if err == nil || !strings.Contains(output, tc.want) || strings.Contains(output, tc.notWant) {
@@ -3116,6 +3187,7 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusLimitsTheSSHTargetTo255Cha
 }
 
 func TestRemoteAlphaOperatorRecoverySessionESTLSStatusInteractivePromptAndFailureResidue(t *testing.T) {
+	t.Parallel()
 	for _, route := range []string{"es-service-tls-status", "es-governance-tls-status"} {
 		for _, tc := range []struct {
 			mode         string
@@ -3131,6 +3203,7 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusInteractivePromptAndFailur
 			{"remote_nonzero", false, true, true, false},
 		} {
 			t.Run(route+"/"+tc.mode, func(t *testing.T) {
+				t.Parallel()
 				h := setupFakeRemoteAlphaESTLSStatusHarness(t)
 				env := append(h.env(), "FAKE_STATUS_PROMPT_MODE="+tc.mode)
 				output, err := runRemoteAlphaOperatorWithPromptPTY(t, env, "recovery-session", route,
@@ -3180,8 +3253,10 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusInteractivePromptAndFailur
 }
 
 func TestRemoteAlphaOperatorRecoverySessionESServiceTLSRenewHeldBeforeContact(t *testing.T) {
+	t.Parallel()
 	for _, route := range []string{"es-service-tls-renew", "es-governance-tls-renew"} {
 		t.Run(route, func(t *testing.T) {
+			t.Parallel()
 			h := setupFakeRemoteAlphaESTLSStatusHarness(t)
 			output, err := runRemoteAlphaOperatorWithEnv(h.env(), "recovery-session", route,
 				"--ssh-target", "ds@m75q-test", "--interactive-tty", "--execute-renew")
@@ -3200,8 +3275,10 @@ func TestRemoteAlphaOperatorRecoverySessionESServiceTLSRenewHeldBeforeContact(t 
 }
 
 func TestRemoteAlphaOperatorRecoverySessionESServiceTLSStatusRejectsRenewBeforeContact(t *testing.T) {
+	t.Parallel()
 	for _, route := range []string{"es-service-tls-status", "es-governance-tls-status"} {
 		t.Run(route, func(t *testing.T) {
+			t.Parallel()
 			h := setupFakeRemoteAlphaESTLSStatusHarness(t)
 			output, err := runRemoteAlphaOperatorWithEnv(h.env(), "recovery-session", route,
 				"--ssh-target", "ds@m75q-test", "--interactive-tty", "--execute-renew")
@@ -3219,6 +3296,7 @@ func TestRemoteAlphaOperatorRecoverySessionESServiceTLSStatusRejectsRenewBeforeC
 }
 
 func TestRemoteAlphaOperatorRecoverySessionOperatorHealthcheckTLSRejectsUnsafeArgsBeforeDelegation(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		args     []string
@@ -3281,6 +3359,7 @@ func TestRemoteAlphaOperatorRecoverySessionOperatorHealthcheckTLSRejectsUnsafeAr
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			output := requireRemoteAlphaOperatorFailure(t, append([]string{"recovery-session"}, tc.args...)...)
 			assertContainsAll(t, "operator-healthcheck-tls refusal", output, tc.required...)
 			assertContainsNone(t, "operator-healthcheck-tls refusal", output,
@@ -3292,6 +3371,7 @@ func TestRemoteAlphaOperatorRecoverySessionOperatorHealthcheckTLSRejectsUnsafeAr
 }
 
 func TestRemoteAlphaOperatorRecoverySessionOperatorHealthcheckTLSRejectsSecretLikeArgsBeforeDelegation(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{
 		{"--api-key=dummy"},
 		{"--root-token", "dummy"},
@@ -3304,6 +3384,7 @@ func TestRemoteAlphaOperatorRecoverySessionOperatorHealthcheckTLSRejectsSecretLi
 		{"--secret", "dummy"},
 	} {
 		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			t.Parallel()
 			routeArgs := append([]string{
 				"recovery-session", "operator-healthcheck-tls-renew",
 				"--ssh-target", "host",
@@ -3323,6 +3404,7 @@ func TestRemoteAlphaOperatorRecoverySessionOperatorHealthcheckTLSRejectsSecretLi
 }
 
 func TestRemoteAlphaOperatorRecoverySessionOperatorHealthcheckTLSNoTTYFailsBeforeStaging(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaESServiceTLSHarness(t)
 	output, err := runRemoteAlphaOperatorWithEnv(h.env(),
 		"recovery-session", "operator-healthcheck-tls-status",
@@ -3346,6 +3428,7 @@ func TestRemoteAlphaOperatorRecoverySessionOperatorHealthcheckTLSNoTTYFailsBefor
 }
 
 func TestRemoteAlphaOperatorRecoverySessionOperatorHealthcheckTLSStatusStagesOnlyFixedHelperPair(t *testing.T) {
+	// Not parallel: reads fixed artifact paths under .out in the repository.
 	h := setupFakeRemoteAlphaESServiceTLSHarness(t)
 	before := snapshotPathExistence(t, remoteAlphaOperatorRouteArtifactPaths(filepath.Join(".out", "remote-alpha-m75q", "operator-healthcheck-tls-renew-summary.json"))...)
 
@@ -3378,6 +3461,7 @@ func TestRemoteAlphaOperatorRecoverySessionOperatorHealthcheckTLSStatusStagesOnl
 }
 
 func TestRemoteAlphaOperatorRecoverySessionOperatorHealthcheckTLSRenewStagesOnlyFixedHelperPair(t *testing.T) {
+	// Not parallel: reads fixed artifact paths under .out in the repository.
 	h := setupFakeRemoteAlphaESServiceTLSHarness(t)
 	before := snapshotPathExistence(t, remoteAlphaOperatorRouteArtifactPaths(filepath.Join(".out", "remote-alpha-m75q", "operator-healthcheck-tls-renew-summary.json"))...)
 
@@ -3548,6 +3632,7 @@ func (h *fakeRemoteAlphaOperatorP0vFacadeHarness) env() []string {
 }
 
 func TestRemoteAlphaOperatorP0vHelpInventoryAndRecoveryTextExposeImplementedRoute(t *testing.T) {
+	t.Parallel()
 	help := requireRemoteAlphaOperatorSuccess(t, "--help")
 	assertContainsAll(t, "P0v operator help", help,
 		"P0v adds recovery-session operator-healthcheck-tls-status-noninteractive --ssh-target <target> --format json",
@@ -3588,6 +3673,7 @@ func TestRemoteAlphaOperatorP0vHelpInventoryAndRecoveryTextExposeImplementedRout
 }
 
 func TestRemoteAlphaOperatorP0vFacadeExecsOnlyFixedPythonRuntime(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaOperatorP0vFacadeHarness(t)
 	output, err := runRemoteAlphaOperatorWithEnv(h.env(),
 		"recovery-session", "operator-healthcheck-tls-status-noninteractive",
@@ -3620,6 +3706,7 @@ func TestRemoteAlphaOperatorP0vFacadeExecsOnlyFixedPythonRuntime(t *testing.T) {
 }
 
 func TestRemoteAlphaOperatorP0vFacadeRejectsUnsafeArgsBeforeRuntime(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		args      []string
@@ -3695,6 +3782,7 @@ func TestRemoteAlphaOperatorP0vFacadeRejectsUnsafeArgsBeforeRuntime(t *testing.T
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := setupFakeRemoteAlphaOperatorP0vFacadeHarness(t)
 			output, err := runRemoteAlphaOperatorWithEnv(h.env(), append([]string{"recovery-session", "operator-healthcheck-tls-status-noninteractive"}, tc.args...)...)
 			if err == nil {
@@ -3718,6 +3806,7 @@ func TestRemoteAlphaOperatorP0vFacadeRejectsUnsafeArgsBeforeRuntime(t *testing.T
 }
 
 func TestRemoteAlphaOperatorP0vFacadeRejectsSecretLikeArgsWithoutEcho(t *testing.T) {
+	t.Parallel()
 	for _, token := range []string{
 		"--private-key",
 		"--PRIVATE_KEY",
@@ -3725,6 +3814,7 @@ func TestRemoteAlphaOperatorP0vFacadeRejectsSecretLikeArgsWithoutEcho(t *testing
 		"--proof-secret-value=dummy",
 	} {
 		t.Run(token, func(t *testing.T) {
+			t.Parallel()
 			output := requireRemoteAlphaOperatorFailure(t,
 				"recovery-session", "operator-healthcheck-tls-status-noninteractive",
 				"--ssh-target", "host",
@@ -3745,8 +3835,10 @@ func TestRemoteAlphaOperatorP0vFacadeRejectsSecretLikeArgsWithoutEcho(t *testing
 }
 
 func TestRemoteAlphaOperatorP0vFacadeAllowsOrdinarySHostShape(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{"s.example-host", "hvs.abcdefghijklmnopqrstuvwxyz", "sk-abcdefghijklmnopqrstuvwxyz"} {
 		t.Run(target, func(t *testing.T) {
+			t.Parallel()
 			h := setupFakeRemoteAlphaOperatorP0vFacadeHarness(t)
 			output, err := runRemoteAlphaOperatorWithEnv(h.env(),
 				"recovery-session", "operator-healthcheck-tls-status-noninteractive",
@@ -3762,6 +3854,7 @@ func TestRemoteAlphaOperatorP0vFacadeAllowsOrdinarySHostShape(t *testing.T) {
 }
 
 func TestRemoteAlphaOperatorP0vFacadeDoesNotRequireLocalTTY(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaOperatorP0vFacadeHarness(t)
 	output, err := runRemoteAlphaOperatorWithEnv(h.env(),
 		"recovery-session", "operator-healthcheck-tls-status-noninteractive",
@@ -4142,6 +4235,7 @@ func createFakeBootstrapSpireSocket(t *testing.T, h *fakeRemoteAlphaWorkloadAuth
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapNoTTYFailsBeforeStaging(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
 	output, err := runRemoteAlphaOperatorWithEnv(h.env(),
 		"recovery-session", "vault-workload-auth-bootstrap",
@@ -4166,6 +4260,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapNoTTYFailsB
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSummaryPathUsesBoundedRemoteCommand(t *testing.T) {
+	// Not parallel: reads fixed artifact paths under .out in the repository.
 	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
 	before := snapshotPathExistence(t, remoteAlphaOperatorRouteArtifactPaths(filepath.Join(".out", "remote-alpha-m75q", "vault-workload-auth-bootstrap-summary.json"))...)
 
@@ -4276,6 +4371,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSumm
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareConfigReadabilityUsesBoundedRemoteCommand(t *testing.T) {
+	// Not parallel: reads fixed artifact paths under .out in the repository.
 	if os.Geteuid() == 0 {
 		t.Skip("fake unreadable config preparation requires a non-root test process")
 	}
@@ -4390,6 +4486,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareConf
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpireBundleReadUsesBoundedRemoteCommand(t *testing.T) {
+	// Not parallel: reads fixed artifact paths under .out in the repository.
 	if os.Geteuid() == 0 {
 		t.Skip("fake SPIRE socket ACL preparation requires a non-root test process")
 	}
@@ -4501,6 +4598,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpir
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpireBundleReadClassifiesTraversalAmbiguityWithSudoVisibleInspection(t *testing.T) {
+	t.Parallel()
 	if os.Geteuid() == 0 {
 		t.Skip("fake no-sudo traversal ambiguity requires a non-root test process")
 	}
@@ -4561,6 +4659,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpir
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpireBundleReadFailsForTrueMissingParentUnderSudoVisibleInspection(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
 	spireServerDir := filepath.Join(h.remoteRoot, "run", "spire", "server")
 	if err := os.MkdirAll(spireServerDir, 0o755); err != nil {
@@ -4602,6 +4701,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpir
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpireBundleReadFailsForTrueMissingSocketUnderSudoVisibleInspection(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
 	spireParent := filepath.Join(h.remoteRoot, "run", "spire", "server", "private")
 	if err := os.MkdirAll(spireParent, 0o755); err != nil {
@@ -4638,6 +4738,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpir
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpireBundleReadFailsForWrongSocketType(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
 	socketPath := filepath.Join(h.remoteRoot, "run", "spire", "server", "private", "api.sock")
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0o755); err != nil {
@@ -4674,6 +4775,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpir
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpireBundleReadClassifiesInactiveServerBeforeAcl(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
 
 	output, err := runRemoteAlphaOperatorWithPTY(t, append(h.env(), "REMOTE_ALPHA_FAKE_SYSTEMCTL_SPIRE_ACTIVE_STATUS=3"),
@@ -4703,6 +4805,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpir
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpireBundleReadClassifiesAccessibleBundleShowFailure(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
 	createFakeBootstrapSpireSocket(t, h, 0o600)
 
@@ -4738,6 +4841,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpir
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareRunsBeforeHelperExecution(t *testing.T) {
+	// Not parallel: reads fixed artifact paths under .out in the repository.
 	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
 	before := snapshotPathExistence(t, remoteAlphaOperatorRouteArtifactPaths(filepath.Join(".out", "remote-alpha-m75q", "vault-workload-auth-bootstrap-summary.json"))...)
 
@@ -4848,6 +4952,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareRuns
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapStagesOnlyApprovedHelpersWithTTYAndCleanup(t *testing.T) {
+	// Not parallel: reads fixed artifact paths under .out in the repository.
 	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
 	before := snapshotPathExistence(t, remoteAlphaOperatorRouteArtifactPaths(filepath.Join(".out", "remote-alpha-m75q", "vault-workload-auth-bootstrap-summary.json"))...)
 
@@ -4959,6 +5064,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapStagesOnlyA
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableSourceKeepsExecuteRouteNarrow(t *testing.T) {
+	t.Parallel()
 	source := mustRead(t, remoteAlphaOperatorScriptPath())
 	section := docSection(t, source, "recovery_session_vault_reset_disposable_require_command() {", "\nrecovery_session_es_service_tls_require_command() {")
 
@@ -4994,6 +5100,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableSourceKeepsExecut
 }
 
 func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapSourceKeepsRouteNarrow(t *testing.T) {
+	t.Parallel()
 	source := mustRead(t, remoteAlphaOperatorScriptPath())
 	section := docSection(t, source, "recovery_session_vault_workload_auth_bootstrap() {", "\nrecovery_session_vault_unseal_existing_require_command() {")
 
@@ -5100,6 +5207,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapSourceKeeps
 }
 
 func TestRemoteAlphaOperatorP0qBootstrapExecutionContractIsImplementedNarrowly(t *testing.T) {
+	t.Parallel()
 	routeRules := compactText(mustRead(t, standingRouteRulesPath))
 	remoteRaw := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
 	remoteSection := compactDocSection(t, remoteRaw, "### P0q Vault Workload-Auth Bootstrap Execution Route", "### Historical P0d interactive validation evidence — superseded and non-authoritative")
@@ -5244,6 +5352,7 @@ func TestRemoteAlphaOperatorP0qBootstrapExecutionContractIsImplementedNarrowly(t
 }
 
 func TestRemoteAlphaOperatorRecoverySessionRejectsDuplicateAndMisplacedFlags(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		args      []string
@@ -5271,6 +5380,7 @@ func TestRemoteAlphaOperatorRecoverySessionRejectsDuplicateAndMisplacedFlags(t *
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			output := requireRemoteAlphaOperatorFailure(t, append([]string{"recovery-session"}, tc.args...)...)
 			assertContainsAll(t, "duplicate recovery-session flag refusal", output,
 				"duplicate option for recovery-session: "+tc.duplicate,
@@ -5281,6 +5391,7 @@ func TestRemoteAlphaOperatorRecoverySessionRejectsDuplicateAndMisplacedFlags(t *
 }
 
 func TestRemoteAlphaOperatorWritableStateRouteRejectsSecretLikeArgsBeforeRouting(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{
 		{"--api-key=dummy"},
 		{"--api-key", "dummy"},
@@ -5294,6 +5405,7 @@ func TestRemoteAlphaOperatorWritableStateRouteRejectsSecretLikeArgsBeforeRouting
 		{"--secret", "dummy"},
 	} {
 		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			t.Parallel()
 			output := requireRemoteAlphaOperatorFailure(t, append([]string{"es-writable-state-readiness-check"}, args...)...)
 			assertContainsAll(t, "route secret flag refusal", output,
 				"secret material must never be passed by CLI args/env/logs/reports/artifacts",
@@ -5307,6 +5419,7 @@ func TestRemoteAlphaOperatorWritableStateRouteRejectsSecretLikeArgsBeforeRouting
 }
 
 func TestRemoteAlphaOperatorReadinessSessionRejectsSecretLikeArgsBeforeRouting(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{
 		{"--api-key=dummy"},
 		{"--api-key", "dummy"},
@@ -5320,6 +5433,7 @@ func TestRemoteAlphaOperatorReadinessSessionRejectsSecretLikeArgsBeforeRouting(t
 		{"--secret", "dummy"},
 	} {
 		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			t.Parallel()
 			output := requireRemoteAlphaOperatorFailure(t, append([]string{"readiness-session"}, args...)...)
 			assertContainsAll(t, "readiness-session secret flag refusal", output,
 				"secret material must never be passed by CLI args/env/logs/reports/artifacts",
@@ -5334,6 +5448,7 @@ func TestRemoteAlphaOperatorReadinessSessionRejectsSecretLikeArgsBeforeRouting(t
 }
 
 func TestRemoteAlphaOperatorUnknownSubcommandRefuses(t *testing.T) {
+	t.Parallel()
 	output := requireRemoteAlphaOperatorFailure(t, "definitely-unknown")
 	assertContainsAll(t, "unknown subcommand refusal", output,
 		"unknown operator subcommand",
@@ -5343,6 +5458,7 @@ func TestRemoteAlphaOperatorUnknownSubcommandRefuses(t *testing.T) {
 }
 
 func TestRemoteAlphaOperatorSourceCutsOffEvidenceCompatibilityAndPreservesUnrelatedRoutes(t *testing.T) {
+	t.Parallel()
 	source := mustRead(t, remoteAlphaOperatorScriptPath())
 	assertContainsAll(t, "operator source retained boundaries", source,
 		"set -euo pipefail",
@@ -5404,6 +5520,7 @@ func TestRemoteAlphaOperatorSourceCutsOffEvidenceCompatibilityAndPreservesUnrela
 }
 
 func TestRemoteAlphaOperatorRetiredRouteSourceInventoryIsExact(t *testing.T) {
+	t.Parallel()
 	source := mustRead(t, remoteAlphaOperatorScriptPath())
 	if err := validateRemoteAlphaOperatorSemanticInventory(source); err != nil {
 		t.Fatal(err)
@@ -5411,6 +5528,7 @@ func TestRemoteAlphaOperatorRetiredRouteSourceInventoryIsExact(t *testing.T) {
 }
 
 func TestRemoteAlphaOperatorEvidenceRetirementSourceInventoryIsExact(t *testing.T) {
+	t.Parallel()
 	source := mustRead(t, remoteAlphaOperatorScriptPath())
 	if err := validateRemoteAlphaOperatorSemanticInventory(source); err != nil {
 		t.Fatal(err)
@@ -6240,6 +6358,7 @@ func equalStringSlices(left []string, right []string) bool {
 }
 
 func TestRemoteAlphaOperatorSemanticInventoryRejectsLayoutAndOwnershipMutations(t *testing.T) {
+	t.Parallel()
 	base := mustRead(t, remoteAlphaOperatorScriptPath())
 	positive := map[string]string{
 		"whitespace-only function formatting": strings.NewReplacer(
@@ -6255,6 +6374,7 @@ func TestRemoteAlphaOperatorSemanticInventoryRejectsLayoutAndOwnershipMutations(
 	}
 	for name, source := range positive {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			if err := validateRemoteAlphaOperatorSemanticInventory(source); err != nil {
 				t.Fatalf("structure-insensitive inventory rejected equivalent shell: %v", err)
 			}
@@ -6287,6 +6407,7 @@ func TestRemoteAlphaOperatorSemanticInventoryRejectsLayoutAndOwnershipMutations(
 	}
 	for name, source := range negative {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			if err := validateRemoteAlphaOperatorSemanticInventory(source); err == nil {
 				t.Fatal("shell semantic ownership mutation escaped")
 			}
@@ -6295,6 +6416,7 @@ func TestRemoteAlphaOperatorSemanticInventoryRejectsLayoutAndOwnershipMutations(
 }
 
 func TestRemoteAlphaOperatorProtectedScannerGrammarAcceptsEquivalentInertSource(t *testing.T) {
+	t.Parallel()
 	base := mustRead(t, remoteAlphaOperatorScriptPath())
 	positive := map[string]string{
 		"current source": base,
@@ -6316,6 +6438,7 @@ func TestRemoteAlphaOperatorProtectedScannerGrammarAcceptsEquivalentInertSource(
 	}
 	for name, source := range positive {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			functions, err := parseShellFunctionDefinitions(source)
 			if err != nil {
 				t.Fatal(err)
@@ -6328,6 +6451,7 @@ func TestRemoteAlphaOperatorProtectedScannerGrammarAcceptsEquivalentInertSource(
 }
 
 func TestRemoteAlphaOperatorProtectedScannerGrammarRejectsExecutableMutations(t *testing.T) {
+	t.Parallel()
 	base := mustRead(t, remoteAlphaOperatorScriptPath())
 	privacyDeclaration := "  local arg option_name skip_next=\"false\" nocasematch_was_set=\"false\""
 	parsePrefix := "  reject_secret_args \"$@\"\n  reject_retired_operator_evidence_args \"$@\""
@@ -6355,6 +6479,7 @@ func TestRemoteAlphaOperatorProtectedScannerGrammarRejectsExecutableMutations(t 
 	}
 	for name, replacement := range mutations {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			source := strings.Replace(base, privacyDeclaration, replacement, 1)
 			functions, err := parseShellFunctionDefinitions(source)
 			if err == nil {
@@ -6373,6 +6498,7 @@ func TestRemoteAlphaOperatorProtectedScannerGrammarRejectsExecutableMutations(t 
 	}
 	for name, replacement := range prefixMutations {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			source := strings.Replace(base, parsePrefix, replacement, 1)
 			functions, err := parseShellFunctionDefinitions(source)
 			if err == nil {
@@ -6386,6 +6512,7 @@ func TestRemoteAlphaOperatorProtectedScannerGrammarRejectsExecutableMutations(t 
 }
 
 func TestRemoteAlphaOperatorRecoverySessionESServiceTLSStatusHelpInventoryHeld(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{{"help"}, {"inventory"}, {"recovery-session", "--help"}, {"recovery-session", "--inventory"}} {
 		output := requireRemoteAlphaOperatorSuccess(t, args...)
 		assertContainsAll(t, "P0s/P0t held route text", output,
@@ -6397,6 +6524,7 @@ func TestRemoteAlphaOperatorRecoverySessionESServiceTLSStatusHelpInventoryHeld(t
 }
 
 func TestRemoteAlphaOperatorRecoverySessionESTLSStatusPreCollectorStageCleanup(t *testing.T) {
+	t.Parallel()
 	facade := mustRead(t, remoteAlphaOperatorScriptPath())
 	section := docSection(t, facade, "remote_alpha_es_tls_status_remote_wrapper() {", "\nrecovery_session_es_service_tls() {")
 	assertContainsAll(t, "P0s/P0t custody owner", section,
@@ -6420,6 +6548,7 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusPreCollectorStageCleanup(t
 		{"wrapper failure before collector", []string{"FAKE_STATUS_WRAPPER_FAIL=1"}, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := setupFakeRemoteAlphaESTLSStatusHarness(t)
 			env := append(h.env(), tc.extra...)
 			output, err := runRemoteAlphaOperatorWithPTY(t, env,
@@ -6466,6 +6595,7 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusPreCollectorStageCleanup(t
 	}
 	for _, scope := range []string{"es-service-tls-status", "es-governance-tls-status"} {
 		t.Run(scope+" success has no later cleanup", func(t *testing.T) {
+			t.Parallel()
 			h := setupFakeRemoteAlphaESTLSStatusHarness(t)
 			output, err := runRemoteAlphaOperatorWithPTY(t, h.env(),
 				"recovery-session", scope, "--ssh-target", "ds@m75q-test", "--interactive-tty")
@@ -6484,6 +6614,7 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusPreCollectorStageCleanup(t
 }
 
 func TestRemoteAlphaOperatorRecoverySessionESTLSStatusPostContactRefusals(t *testing.T) {
+	t.Parallel()
 	const commandBuildLine = `remote_command="$(remote_alpha_es_tls_status_remote_wrapper "${remote_stage_dir}" "${stage_identity}" "${scope}" "${collector_digest}")" || recovery_es_tls_status_postcontact_die "${route}" "fixed remote command construction failed; stage retained as diagnostic residue; no fresh status generation accepted"`
 	for _, route := range []string{"es-service-tls-status", "es-governance-tls-status"} {
 		for _, tc := range []struct {
@@ -6499,6 +6630,7 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusPostContactRefusals(t *tes
 			{"interactive SSH failure", "FAKE_STATUS_WRAPPER_FAIL=1", 1, 1, 1, true, "remote phase unproved"},
 		} {
 			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
 				h := setupFakeRemoteAlphaESTLSStatusHarness(t)
 				env := h.env()
 				if tc.injected != "" {
@@ -6555,6 +6687,7 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusPostContactRefusals(t *tes
 			})
 		}
 		t.Run(route+"/pre-contact refusal", func(t *testing.T) {
+			t.Parallel()
 			h := setupFakeRemoteAlphaESTLSStatusHarness(t)
 			output, err := runRemoteAlphaOperatorWithPTY(t, h.env(), "recovery-session", route,
 				"--ssh-target", "bad;target", "--interactive-tty")
@@ -6573,12 +6706,14 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusPostContactRefusals(t *tes
 }
 
 func TestRemoteAlphaOperatorRecoverySessionESTLSStatusStageFIFORefusal(t *testing.T) {
+	t.Parallel()
 	source := mustRead(t, remoteAlphaOperatorScriptPath())
 	assertContainsAll(t, "staged-leaf boundary", source,
 		"entry = os.stat(basename, dir_fd=dir_fd, follow_symlinks=False)",
 		"stat.S_ISREG(entry.st_mode)", "os.O_NONBLOCK")
 	for _, mode := range []string{"fifo", "safe"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			for label, ok := range runRemoteAlphaESStatusBootstrapCase(t, mode) {
 				if !ok {
 					t.Errorf("%s did not reach the staged-leaf boundary or expected outcome", label)
@@ -6589,6 +6724,7 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusStageFIFORefusal(t *testin
 }
 
 func TestRemoteAlphaOperatorRecoverySessionESTLSStatusRemoteWrapperTrap(t *testing.T) {
+	t.Parallel()
 	source := mustRead(t, remoteAlphaOperatorScriptPath())
 	const opening = "<<'REMOTE_ALPHA_ES_TLS_STATUS_REMOTE_WRAPPER' || true\n"
 	const closing = "\nREMOTE_ALPHA_ES_TLS_STATUS_REMOTE_WRAPPER\n"
@@ -6623,6 +6759,7 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusRemoteWrapperTrap(t *testi
 		{"collector success", "success", true, 1, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			identifier := make([]byte, 16)
 			if _, err := rand.Read(identifier); err != nil {
 				t.Fatal(err)
@@ -6733,6 +6870,7 @@ exit 0
 }
 
 func TestRemoteAlphaOperatorRecoverySessionESTLSStatusStageCustodyAcquisition(t *testing.T) {
+	t.Parallel()
 	source := mustRead(t, remoteAlphaOperatorScriptPath())
 	const opening = "<<'REMOTE_ALPHA_ES_TLS_STATUS_CREATE'\n"
 	const closing = "\nREMOTE_ALPHA_ES_TLS_STATUS_CREATE\n"
