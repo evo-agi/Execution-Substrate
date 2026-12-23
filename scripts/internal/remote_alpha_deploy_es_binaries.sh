@@ -17,6 +17,9 @@ remote_alpha_deploy_es_binaries_backup_root_dir_default="/var/tmp/execution-subs
 # never to a longer one.
 remote_alpha_deploy_es_binaries_health_wait_seconds_limit=60
 remote_alpha_deploy_es_binaries_default_output_dir="${REPO_ROOT}/.out/remote-alpha-m75q"
+# What an interactive batch exits with when sudo refuses it, before it has
+# changed anything. The helper that a batch runs never exits with it.
+remote_alpha_deploy_es_binaries_stage_sudo_refused_status=77
 
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_STAGING_ON_FAILURE="false"
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_SHOW_HELP="false"
@@ -48,6 +51,7 @@ REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH=""
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_INTERNAL_PATH=""
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGE_STAT_ARTIFACT_PATH=""
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_OUTPUT_ARTIFACT_PATH=""
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STARTED_ARTIFACT_PATH=""
 # The stage step's local upload tree, which the build writes from its clone
 # of the commit (stage_main sets it).
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR=""
@@ -1509,10 +1513,11 @@ remote_alpha_deploy_es_binaries_stage_upload_remote_tree() {
   done < <(remote_alpha_deploy_es_binaries_stage_required_upload_paths)
 }
 
-# Whether the apply summary is on the host, asked as the SSH user: present
-# (a regular file), absent (its folder can be searched and nothing is
-# there), or unknown (anything else, the host not answering included).
-remote_alpha_deploy_es_binaries_stage_remote_summary_state() {
+# Whether a file is on the host, asked as the SSH user: present (a regular
+# file), absent (its folder can be searched and nothing is there), or unknown
+# (anything else, the host not answering included).
+remote_alpha_deploy_es_binaries_stage_remote_file_state() {
+  local remote_path=$1
   local status=0
   remote_alpha_deploy_es_binaries_stage_run_remote_batch \
     'path=$1
@@ -1524,7 +1529,7 @@ if [[ ! -e "${path}" && ! -L "${path}" && -d "${folder}" && -x "${folder}" ]]; t
   exit 3
 fi
 exit 4' \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" >/dev/null 2>&1 || status=$?
+    "${remote_path}" >/dev/null 2>&1 || status=$?
   case "${status}" in
     0) printf 'present\n' ;;
     3) printf 'absent\n' ;;
@@ -1542,7 +1547,7 @@ remote_alpha_deploy_es_binaries_stage_note_unfetched_summary() {
   if [[ "${path}" == "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/"* ]]; then
     in_artifact_root="true"
   fi
-  state="$(remote_alpha_deploy_es_binaries_stage_remote_summary_state)"
+  state="$(remote_alpha_deploy_es_binaries_stage_remote_file_state "${path}")"
   case "${state}" in
     present)
       REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="${in_artifact_root}"
@@ -1645,7 +1650,7 @@ check_output=\$5
 
 mkdir -p -- "\$(dirname "\${stage_stat_path}")"
 mkdir -p -- "\$(dirname "\${check_output}")"
-sudo -v
+sudo -v || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
 remote_alpha_prepare_output_dir_as_root "\$(dirname "\${staging_root}")"
 cleanup() {
   sudo rm -rf -- "\${staging_root}" || true
@@ -1871,8 +1876,9 @@ upload_root=\$1
 staging_root=\$2
 staged_wrapper=\$3
 summary_path=\$4
+apply_started_path=\$5
 
-sudo -v
+sudo -v || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
 remote_alpha_prepare_output_dir_as_root "\$(dirname "\${staging_root}")"
 cleanup() {
   sudo rm -rf -- "\${staging_root}" || true
@@ -1893,6 +1899,7 @@ sudo install -m 0755 -o root -g root "\${upload_root}/payload/egsconfigcheck" "\
 sudo install -m 0644 -o root -g root "\${upload_root}/payload/build-provenance.json" "\${staging_root}/payload/build-provenance.json"
 rm -rf -- "\${upload_root}"
 
+: >"\${apply_started_path}"
 sudo "\${staged_wrapper}" --apply --summary-path "\${summary_path}" >/dev/null
 EOF
 )"
@@ -1903,7 +1910,8 @@ EOF
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" \
     "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH}" \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" || status=$?
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STARTED_ARTIFACT_PATH}" || status=$?
   return "${status}"
 }
 
@@ -2083,7 +2091,11 @@ PY
 
 remote_alpha_deploy_es_binaries_stage_finalize_on_exit() {
   if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_STAGING_ON_FAILURE}" == "true" && "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_WRAPPER_TOOLING_ERROR}" == "true" ]]; then
-    REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_RETAINED_FOR_DIAGNOSTICS="true"
+    # An interactive batch removes its staging folder itself as it ends; the
+    # option then keeps only the upload and artifact folders.
+    if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" != "interactive" ]]; then
+      REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_RETAINED_FOR_DIAGNOSTICS="true"
+    fi
   else
     if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" == "interactive" ]]; then
       # The staging folder is not among these: only the interactive batch,
@@ -2122,7 +2134,7 @@ remote_alpha_deploy_es_binaries_stage_main() {
   remote_alpha_deploy_es_binaries_stage_ensure_parent_dir "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH}"
   remote_alpha_deploy_es_binaries_stage_ensure_parent_dir "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_PROVENANCE_OUTPUT_PATH}"
 
-  local tmpdir local_upload_dir stage_stat_path
+  local tmpdir local_upload_dir stage_stat_path batch_status=0
   tmpdir="$(mktemp -d)"
   local_upload_dir="${tmpdir}/upload"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR="${local_upload_dir}"
@@ -2159,6 +2171,7 @@ remote_alpha_deploy_es_binaries_stage_main() {
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_INTERNAL_PATH="${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries.sh"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGE_STAT_ARTIFACT_PATH="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/stage-stat.txt"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_OUTPUT_ARTIFACT_PATH="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/es-binary-deployment-check-only.json"
+  REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STARTED_ARTIFACT_PATH="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/apply-started"
   # Root writes the apply summary into the run's artifact folder unless
   # --remote-summary-path names another file: the SSH user made that folder
   # 0700, and root writes the summary 0644 (write_json), so the SSH user can
@@ -2191,18 +2204,21 @@ remote_alpha_deploy_es_binaries_stage_main() {
   }
 
   if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" == "interactive" ]]; then
-    set +e
-    remote_alpha_deploy_es_binaries_stage_run_interactive_check_sequence
-    REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE=$?
-    set -e
-    REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_OCCURRED="true"
-    REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_RAN="true"
+    # One batch asks for the password, stages and checks, so its exit status
+    # does not say how far it got. What it left on the host does: it writes
+    # the listing once every file is staged, and the report is the check's.
+    remote_alpha_deploy_es_binaries_stage_run_interactive_check_sequence || batch_status=$?
+    if [[ "${batch_status}" == "${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}" ]]; then
+      remote_alpha_deploy_es_binaries_stage_note_sudo_unavailable "interactive sudo was refused for root-owned staged ES binary deployment execution"
+      return 1
+    fi
     remote_alpha_deploy_es_binaries_stage_fetch_remote_file \
       "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGE_STAT_ARTIFACT_PATH}" \
       "${stage_stat_path}" || {
-      remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "could not fetch remote staged ES binary deployment helper ownership evidence"
+      remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "could not fetch remote staged ES binary deployment helper ownership evidence; the interactive check batch ended with exit status ${batch_status}"
       return 1
     }
+    REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_OCCURRED="true"
     remote_alpha_deploy_es_binaries_stage_validate_stage_stat "${stage_stat_path}" "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_STAGE_STAT_META_PATH}" || {
       remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "staged ES binary deployment helper tree failed root-owned or non-writable validation"
       return 1
@@ -2210,9 +2226,19 @@ remote_alpha_deploy_es_binaries_stage_main() {
     remote_alpha_deploy_es_binaries_stage_fetch_remote_file \
       "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_OUTPUT_ARTIFACT_PATH}" \
       "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_CHECK_OUTPUT_PATH}" || {
-      remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "staged ES binary deployment helper did not produce fetchable check-only JSON output"
+      if [[ "$(remote_alpha_deploy_es_binaries_stage_remote_file_state "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_OUTPUT_ARTIFACT_PATH}")" == "present" ]]; then
+        REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_RAN="true"
+        REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE="${batch_status}"
+      fi
+      remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "staged ES binary deployment helper did not produce fetchable check-only JSON output; the interactive check batch ended with exit status ${batch_status}"
       return 1
     }
+    [[ -s "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_CHECK_OUTPUT_PATH}" ]] || {
+      remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "staged ES binary deployment helper left an empty check-only report; the interactive check batch ended with exit status ${batch_status}"
+      return 1
+    }
+    REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_RAN="true"
+    REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE="${batch_status}"
   else
     remote_alpha_deploy_es_binaries_stage_remote_install_staged_tree || {
       remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "could not install staged ES binary deployment helper tree as root-owned remote staging"
@@ -2294,10 +2320,21 @@ done' \
       remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "could not copy staged ES binary deployment helper tree for interactive apply"
       return 1
     }
-    set +e
-    remote_alpha_deploy_es_binaries_stage_run_interactive_apply_sequence
-    REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE=$?
-    set -e
+    # As above: the batch leaves a file on the host right before it starts
+    # apply. Only a host that answers that the file is not there shows that
+    # apply did not start; without an answer, the run counts as an apply.
+    batch_status=0
+    remote_alpha_deploy_es_binaries_stage_run_interactive_apply_sequence || batch_status=$?
+    if [[ "${batch_status}" != "0" && "$(remote_alpha_deploy_es_binaries_stage_remote_file_state "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STARTED_ARTIFACT_PATH}")" == "absent" ]]; then
+      if [[ "${batch_status}" == "${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}" ]]; then
+        remote_alpha_deploy_es_binaries_stage_note_sudo_unavailable "interactive sudo was refused before ES binary deployment apply started"
+      else
+        remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "the interactive apply batch ended with exit status ${batch_status} before ES binary deployment apply started"
+      fi
+      echo "remote alpha ES binary deployment: the interactive apply batch ended with exit status ${batch_status} before apply started; nothing was deployed" >&2
+      return 1
+    fi
+    REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE="${batch_status}"
   else
     set +e
     remote_alpha_deploy_es_binaries_stage_run_remote_apply

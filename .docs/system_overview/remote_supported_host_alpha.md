@@ -6592,7 +6592,11 @@ The required operator flow for this binary-deployment surface is:
    post-apply evidence set. The helper staging record must distinguish
    `sudo_unavailable` from `wrapper_tooling_error`, record whether staging
    occurred, whether the check-only helper ran, and whether transient staging
-   was removed.
+   was removed. An `--interactive-sudo` run asks for the password, stages and
+   runs the helper in one remote batch, so its record goes by what the batch
+   left on the host: the files count as staged once all of them are, the check
+   as run once it left a report, and apply as run unless the host answers that
+   it never started. A refused password is `sudo_unavailable`.
    `systemctl restart` returns before ES listens, so after the restart apply
    probes `/health` once a second until ES answers it as ready: HTTP 200
    with `"status": "healthy"` and `"ready": true`, the rule ES applies to a

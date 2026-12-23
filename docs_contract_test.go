@@ -12984,10 +12984,12 @@ func TestRemoteSupportedHostAlphaESBinaryDeploymentOperatorFlowIsDocumented(t *t
 		}
 	}
 
-	// The health wait after the restart, the summary root writes for the
-	// staged wrapper, and the artifact folder kept for an unfetched summary,
-	// each sentence in its own document.
+	// What the staging record says of a run, the health wait after the
+	// restart, the summary root writes for the staged wrapper, and the
+	// artifact folder kept for an unfetched summary, each sentence in its own
+	// document.
 	for _, required := range []string{
+		"The helper staging record must distinguish `sudo_unavailable` from `wrapper_tooling_error`, record whether staging occurred, whether the check-only helper ran, and whether transient staging was removed. An `--interactive-sudo` run asks for the password, stages and runs the helper in one remote batch, so its record goes by what the batch left on the host: the files count as staged once all of them are, the check as run once it left a report, and apply as run unless the host answers that it never started. A refused password is `sudo_unavailable`.",
 		"`systemctl restart` returns before ES listens, so after the restart apply probes `/health` once a second until ES answers it as ready: HTTP 200 with `\"status\": \"healthy\"` and `\"ready\": true`, the rule ES applies to a dependency's `/health` itself.",
 		"A 200 alone is not enough, since ES answers `/health` with 200 also while it is not ready.",
 		"No try starts more than 60 seconds after the first, and each has a 10-second limit, so the wait ends within 60 seconds plus one try.",
