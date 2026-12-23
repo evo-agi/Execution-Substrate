@@ -478,6 +478,72 @@ func TestRemoteAlphaIdentityServicesStatus(t *testing.T) {
 	b.services("status").expect(t, 1, "attention")
 }
 
+// agentHelper runs the SPIRE agent helper on this box. Its layout has none of
+// the fields that only the identity services helper has.
+func (b *identityServicesBox) agentHelper(args ...string) spireAgentHelperRun {
+	b.t.Helper()
+	var layout map[string]any
+	if err := json.Unmarshal(spireAgentHelperRead(b.t, b.layoutPath), &layout); err != nil {
+		b.t.Fatal(err)
+	}
+	for _, key := range []string{"es_config", "docker_bin", "backup_root", "unit_stop_timeout_seconds"} {
+		delete(layout, key)
+	}
+	full, module := b.layoutPath, b.module
+	defer func() { b.layoutPath, b.module = full, module }()
+	b.module = filepath.Join(b.root, "src/remote_alpha_spire_agent.py")
+	b.layoutPath = filepath.Join(b.root, "agent-helper-layout.json")
+	b.writeJSON(b.layoutPath, layout)
+	return b.helper(args...)
+}
+
+// TestRemoteAlphaSPIREAgentHelperWithSPIRESwitchedOff: its status says that
+// SPIRE is off on purpose, and its other modes name the way back on.
+func TestRemoteAlphaSPIREAgentHelperWithSPIRESwitchedOff(t *testing.T) {
+	b := newIdentityServicesBox(t)
+	const on = "sudo scripts/remote_alpha_identity_services.sh on --apply"
+	b.services("off", "--apply").expect(t, 0, "off")
+	status := b.agentHelper("status")
+	status.expect(t, 0, "switched off")
+	if message := identityServicesMessage(status); message != "SPIRE is switched off on purpose; "+on+" switches it on. Nothing else was checked" {
+		t.Errorf("status says %q", message)
+	}
+	for _, unit := range []string{"spire-server.service", "spire-agent.service"} {
+		if check := status.check(unit); check["state"] != "ok" || check["detail"] != "switched off" {
+			t.Errorf("%s: %v", unit, check)
+		}
+	}
+	for _, mode := range []string{"pin", "recover", "refresh"} {
+		run := b.agentHelper(mode, "--apply")
+		run.expect(t, 1, "refused")
+		if message := identityServicesMessage(run); message != "spire-server.service is switched off; run "+on+" first; nothing was changed" {
+			t.Errorf("%s says %q", mode, message)
+		}
+	}
+	b.expectStates("off")
+
+	// With only one of the two off, or stopped by itself, SPIRE is not
+	// switched off.
+	notOff := func(what string) {
+		t.Helper()
+		if run := b.agentHelper("status"); run.code != 1 || run.report["result"] == "switched off" {
+			t.Errorf("%s: %s", what, run)
+		}
+	}
+	enabled := filepath.Join(b.stateDir, "spire-agent.service.enabled")
+	b.write(enabled, "", 0o644)
+	notOff("the agent starts at boot")
+	if err := os.Remove(enabled); err != nil {
+		t.Fatal(err)
+	}
+	b.agentHelper("status").expect(t, 0, "switched off")
+	b.write(filepath.Join(b.stateDir, "spire-server.service.failed"), "", 0o644)
+	notOff("the server failed")
+	if message := identityServicesMessage(b.agentHelper("recover")); message != "spire-server.service is failed; start it first; nothing was changed" {
+		t.Errorf("recover with a failed server says %q", message)
+	}
+}
+
 func TestRemoteAlphaIdentityServicesAbsentUnits(t *testing.T) {
 	b := newIdentityServicesBox(t)
 	// systemd knows no unit without a file.

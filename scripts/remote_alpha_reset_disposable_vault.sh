@@ -164,6 +164,20 @@ systemctl_property() {
   systemctl show "$(unit_name)" --property="${prop}" --value --no-pager 2>/dev/null || true
 }
 
+# Stopped, and not started at boot: how scripts/remote_alpha_identity_services.sh
+# leaves Vault. A Vault that failed or stopped by itself is not switched off.
+vault_switched_off() {
+  [[ "$(systemctl_property ActiveState)" == "inactive" && "$(systemctl_property UnitFileState)" == "disabled" ]]
+}
+
+# The steps that start Vault refuse one that is switched off: they would start
+# it alone, for this boot only.
+require_vault_switched_on() {
+  if vault_switched_off; then
+    die "$(unit_name) is switched off; run sudo scripts/remote_alpha_identity_services.sh on --apply first"
+  fi
+}
+
 service_user_group() {
   local user group
   user="$(systemctl_property User)"
@@ -761,7 +775,11 @@ dry_run() {
 
   info "Mode: dry-run"
   info "Vault unit: $(unit_name)"
-  info "Vault service state: ${active:-unknown}"
+  if vault_switched_off; then
+    info "Vault service state: switched off; sudo scripts/remote_alpha_identity_services.sh on --apply switches it on"
+  else
+    info "Vault service state: ${active:-unknown}"
+  fi
   info "Vault service user/group: ${identity}"
   info "Vault unit path: ${fragment:-unknown}"
   info "Vault drop-ins: ${dropins:-none}"
@@ -826,6 +844,7 @@ run_unseal_only() {
   local active addr cacert status_json initialized sealed
   require_tty
   require_command systemctl
+  require_vault_switched_on
   require_command vault
   require_command python3
   require_command sudo
@@ -879,6 +898,7 @@ run_execute_reset() {
   local identity vault_user vault_group raft_path backup_path timestamp addr cacert status_json sealed
   require_tty
   require_command systemctl
+  require_vault_switched_on
   require_command vault
   require_command python3
   require_command sudo

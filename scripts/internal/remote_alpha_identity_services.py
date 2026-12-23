@@ -49,7 +49,7 @@ spire = load_spire_helper()
 Refusal, Failure, CommandError = spire.Refusal, spire.Failure, spire.CommandError
 
 SCHEMA_VERSION = "execution-substrate.remote-alpha.identity-services.v1"
-PUBLIC_SCRIPT = "scripts/remote_alpha_identity_services.sh"
+PUBLIC_SCRIPT = spire.SWITCH_SCRIPT
 
 # A unit that has one of these keys for another unit stops with it, or
 # starts it. After= only orders the two, but it goes too: it names a unit that

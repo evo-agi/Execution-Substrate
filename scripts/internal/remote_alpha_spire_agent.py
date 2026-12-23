@@ -1497,9 +1497,22 @@ def take_lock(L: Layout):
     return fd
 
 
+SWITCH_SCRIPT = "scripts/remote_alpha_identity_services.sh"
+
+
+def switched_off(r: Runner, *units: str) -> bool:
+    """Whether every one of the units is stopped and not started at boot, as
+    SWITCH_SCRIPT leaves them. One that failed or stopped by itself is not
+    switched off."""
+    states = [r.unit_props(unit, ["ActiveState", "UnitFileState"]) for unit in units]
+    return all((s.get("ActiveState"), s.get("UnitFileState")) == ("inactive", "disabled") for s in states)
+
+
 def require_server(r: Runner, rep: Report) -> None:
     unit = r.unit(r.L.server_unit)
     if unit.get("ActiveState") != "active":
+        if switched_off(r, r.L.server_unit):
+            raise Refusal(f"{r.L.server_unit} is switched off; run sudo {SWITCH_SCRIPT} on --apply first")
         raise Refusal(f"{r.L.server_unit} is {unit.get('ActiveState', 'unknown')}; start it first")
     check_server_socket(r)
     rep.check("server", "ok", f"{r.L.server_unit} active; admin socket {r.L.spire_user}:{r.L.spire_group} 0600")
@@ -1998,6 +2011,11 @@ class TimerInstall:
 
 def mode_status(r: Runner, rep: Report) -> None:
     L = r.L
+    if switched_off(r, L.server_unit, L.agent_unit):
+        for unit in (L.server_unit, L.agent_unit):
+            rep.check(unit, "ok", "switched off")
+        rep.result, rep.message = "switched off", f"SPIRE is switched off on purpose; sudo {SWITCH_SCRIPT} on --apply switches it on. Nothing else was checked"
+        return
     now = utc_now()
     for unit in (L.server_unit, L.agent_unit) + tuple(L.dependent_units):
         props = r.unit(unit)
@@ -2495,7 +2513,7 @@ def main(argv: list[str], layout: Layout) -> int:
                 lock_fd = take_lock(layout)
             if args.mode == "status":
                 mode_status(runner, rep)
-                code = 0 if rep.result == "ok" else 1
+                code = 0 if rep.result in ("ok", "switched off") else 1
             elif args.mode == "pin":
                 mode_pin(runner, rep, args.apply)
             elif args.mode == "refresh":

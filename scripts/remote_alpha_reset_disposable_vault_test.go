@@ -564,6 +564,64 @@ main --unseal-only --post-unseal-check`, linked...)
 // check runs (check 04 of PR #121, C04-1: with that error ignored, the check
 // passed 7 times in 900 such races). A python3 in front of the real one makes
 // lstat fail for one folder above, as that race does.
+// TestRemoteAlphaResetDisposableVaultWithVaultSwitchedOff: the steps that
+// start Vault refuse one that is switched off, before they change anything,
+// and the dry run says so. A Vault that stopped by itself is started as
+// before.
+func TestRemoteAlphaResetDisposableVaultWithVaultSwitchedOff(t *testing.T) {
+	helper := filepath.Join(resetHelperCheckout(t), "remote_alpha_reset_disposable_vault.sh")
+	fakeBin := t.TempDir()
+	calls := filepath.Join(t.TempDir(), "calls")
+	writeExecutable(t, fakeBin, "systemctl", `#!/bin/sh
+case "$*" in
+  "show vault.service --property=ActiveState --value --no-pager") echo "$FAKE_ACTIVE" ;;
+  "show vault.service --property=UnitFileState --value --no-pager") echo "$FAKE_ENABLED" ;;
+esac
+`)
+	for _, name := range []string{"vault", "sudo", "pgrep"} {
+		writeExecutable(t, fakeBin, name, "#!/bin/sh\necho \""+name+" $*\" >>\""+calls+"\"\nexit 1\n")
+	}
+	path := "PATH=" + fakeBin + string(os.PathListSeparator) + os.Getenv("PATH")
+	config := filepath.Join(t.TempDir(), "vault.hcl")
+	writeFile(t, config, []byte("storage \"raft\" {\n  path = \"/opt/vault/raft\"\n}\n"), 0o644)
+	run := func(program, active, enabled string) (output, called string) {
+		t.Helper()
+		if err := os.RemoveAll(calls); err != nil {
+			t.Fatal(err)
+		}
+		output, ok, _ := runResetHelperFunctions(t, helper, "require_tty() { :; }\nwait_for_vault_status() { die 'the fake Vault does not start'; }\n"+program,
+			path, "HOME="+t.TempDir(), "REMOTE_ALPHA_VAULT_CONFIG_PATH="+config, "VAULT_ADDR=https://127.0.0.1:8200", "FAKE_ACTIVE="+active, "FAKE_ENABLED="+enabled)
+		if ok != (program == "dry_run") {
+			t.Fatalf("%s with Vault %s and %s: passed %v\n%s", program, active, enabled, ok, output)
+		}
+		data, err := os.ReadFile(calls)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return output, string(data)
+	}
+
+	for _, step := range []string{"run_unseal_only", "run_execute_reset"} {
+		output, called := run(step, "inactive", "disabled")
+		if !strings.Contains(output, "vault.service is switched off; run sudo scripts/remote_alpha_identity_services.sh on --apply first") || called != "" {
+			t.Errorf("%s with Vault switched off ran %q and says\n%s", step, called, output)
+		}
+	}
+	for _, state := range [][2]string{{"inactive", "enabled"}, {"failed", "disabled"}} {
+		output, called := run("run_unseal_only", state[0], state[1])
+		if strings.Contains(output, "switched off") || !strings.Contains(called, "sudo systemctl start vault.service\n") {
+			t.Errorf("--unseal-only with Vault %s and %s ran %q and says\n%s", state[0], state[1], called, output)
+		}
+	}
+
+	if output, _ := run("dry_run", "inactive", "disabled"); !strings.Contains(output, "Vault service state: switched off; sudo scripts/remote_alpha_identity_services.sh on --apply switches it on\n") {
+		t.Errorf("the dry run with Vault switched off says\n%s", output)
+	}
+	if output, _ := run("dry_run", "inactive", "enabled"); !strings.Contains(output, "Vault service state: inactive\n") {
+		t.Errorf("the dry run with Vault stopped says\n%s", output)
+	}
+}
+
 func TestRemoteAlphaResetDisposableVaultRefusesAFolderAboveItCannotSee(t *testing.T) {
 	scripts := resetHelperCheckout(t)
 	helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
