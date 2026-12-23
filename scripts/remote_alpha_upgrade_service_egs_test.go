@@ -23,7 +23,10 @@ import (
 // restart it asks the new EGS for the v2 trust model, which ES needs since ES
 // PR #109, so that an EGS that cannot serve it never stays.
 
-const egsRestart = "systemctl restart egs"
+const (
+	egsReset   = "systemctl reset-failed egs"
+	egsRestart = "systemctl restart egs"
+)
 
 var (
 	boxEGSBuild = stampedBinary("egs", "go1.26.1", agsBoxCommit, "false")
@@ -121,7 +124,7 @@ func TestEGSUpgradeMovesTheBinaryAlone(t *testing.T) {
 	if !bytes.Equal(h.read(h.binary()), newEGSBuild) || fileMode(t, h.path(h.binary())) != 0o755 || !bytes.Equal(h.read(h.config()), oldConfig) {
 		t.Fatalf("apply did not install the binary alone")
 	}
-	h.requireCalls(egsRestart)
+	h.requireCalls(egsReset, egsRestart)
 	after := report["after"].(map[string]any)
 	want := map[string]any{"format": egscontract.NoncedTrustModelFormat, "sequence": float64(7), "key_id": "egs-key-box"}
 	if !reflect.DeepEqual(after["trust_model"], want) {
@@ -132,16 +135,18 @@ func TestEGSUpgradeMovesTheBinaryAlone(t *testing.T) {
 	}
 	h.requireCheck("nothing to do")
 	dir := h.onlyBackup()
-	if files := h.record(dir, "manifest.json")["files"].([]any); len(files) != 2 {
+	manifest := h.record(dir, "manifest.json")
+	if files := manifest["files"].([]any); len(files) != 2 {
 		t.Fatalf("manifest %v", files)
 	}
+	requireStrings(t, "ready_dependents", stringsOf(manifest["ready_dependents"]), []string{"es"})
 
 	report, stderr, code := h.rollback(dir)
 	if code != 0 || report["result"] != "rolled_back" {
 		t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
 	}
 	h.requireOldEGS(oldConfig)
-	h.requireCalls(egsRestart, egsRestart)
+	h.requireCalls(egsReset, egsRestart, egsReset, egsRestart)
 	h.requireCheck("ready")
 
 	// Each request had a nonce of its own, one that EGS accepts, on the route
@@ -196,6 +201,9 @@ func TestEGSUpgradeRollsBackAnEGSWithoutTheTrustModelESNeeds(t *testing.T) {
 		{"two that differ", answer(func(answer, model map[string]any) { answer["key_id"], model["sequence"] = "x", 1 }), another + "sequence, key_id" + than},
 		{"not JSON", func(h *agsHost) { h.mark("trust-model", "ok") }, notOne},
 		{"a JSON list", func(h *agsHost) { h.mark("trust-model", "[]") }, notOne},
+		{"JSON nested too deeply", func(h *agsHost) { h.mark("trust-model", strings.Repeat("[", 200000)) }, notOne + "RecursionError: "},
+		{"an answer without end", func(h *agsHost) { h.mark("trust-model", strings.Repeat(" ", 4<<20)) },
+			"EGS does not give ES the trust model of /v2/trust-model (curl printed more than 4194304 bytes)"},
 		{"no trust model", answer(func(answer, _ map[string]any) { delete(answer, "trust_model") }), notOne},
 		{"a trust model that is a string", answer(func(answer, _ map[string]any) { answer["trust_model"] = "x" }), notOne},
 		{"no key ID", answer(func(answer, _ map[string]any) { delete(answer, "key_id") }), notOne},
@@ -204,7 +212,7 @@ func TestEGSUpgradeRollsBackAnEGSWithoutTheTrustModelESNeeds(t *testing.T) {
 		{"EGS does not answer", func(h *agsHost) { h.mark("unhealthy-egs-after-restart-1", "") },
 			"EGS does not run and answer /health as ready after the restart"},
 		{"ES is not ready again", func(h *agsHost) { h.mark("unhealthy-es-after-restart-1", "") },
-			"ES was ready before EGS restarted and is not any more"},
+			"ES was ready before and is not now"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -216,7 +224,7 @@ func TestEGSUpgradeRollsBackAnEGSWithoutTheTrustModelESNeeds(t *testing.T) {
 				t.Fatalf("apply: exit %d result %v failure %v\nstderr %s", code, report["result"], report["failure"], stderr)
 			}
 			h.requireOldEGS(oldConfig)
-			h.requireCalls(egsRestart, egsRestart)
+			h.requireCalls(egsReset, egsRestart, egsReset, egsRestart)
 		})
 	}
 }
@@ -596,8 +604,12 @@ spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
 upgrade = importlib.util.module_from_spec(spec)
 sys.modules["upgrade"] = upgrade
 spec.loader.exec_module(upgrade)
-names = ("schema", "backup_schema", "payload_schema", "backup_root", "temp_mark", "check_prefix", "binary", "package", "config", "checker", "drop_in", "files_text", "dependents")
-print(json.dumps([[key, service.label] + [getattr(service, name) for name in names] for key, service in upgrade.SERVICES.items()]))
+names = ("schema", "backup_schema", "payload_schema", "backup_root", "temp_mark", "check_prefix", "binary", "package", "config", "checker", "drop_in", "files_text", "dependents", "older_can_refuse_config")
+upgrade.group_id = lambda name: 0
+def written(name):
+    upgrade.choose_service(name)
+    return [path for path, _, _, _ in upgrade.host_files()]
+print(json.dumps([[key, service.label] + [getattr(service, name) for name in names] + [written(key)] for key, service in upgrade.SERVICES.items()]))
 `, repoPath("scripts/internal/remote_alpha_upgrade_service.py"))
 	cmd.Dir = t.TempDir()
 	out, err := cmd.CombinedOutput()
@@ -612,11 +624,15 @@ print(json.dumps([[key, service.label] + [getattr(service, name) for name in nam
 	for _, name := range []string{"ars", "ags", "egs"} {
 		var dropIn any
 		files := "the binary and " + name + ".json"
+		// All that apply writes and a rollback puts back. es.json is never one of
+		// them: the ES upgrade has rules of its own for an es.json it restores.
+		written := []any{"/usr/local/lib/execution-substrate/bin/" + name, "/etc/execution-substrate/" + name + ".json"}
 		// The services that ask it, and so must be ready again after its restart.
 		dependents := map[string][]any{"ars": {"ags", "es"}, "ags": {}, "egs": {"es"}}[name]
 		if name == "ars" {
 			dropIn = "/etc/systemd/system/ars.service.d/20-runtime-directory.conf"
 			files = "the binary, ars.json and 20-runtime-directory.conf"
+			written = append(written, dropIn)
 		}
 		want = append(want, []any{name, strings.ToUpper(name),
 			"execution-substrate.remote-alpha." + name + "-upgrade.v1",
@@ -628,7 +644,7 @@ print(json.dumps([[key, service.label] + [getattr(service, name) for name in nam
 			"/usr/local/lib/execution-substrate/bin/" + name,
 			"execution-substrate/cmd/" + name,
 			"/etc/execution-substrate/" + name + ".json",
-			name + "configcheck", dropIn, files, dependents})
+			name + "configcheck", dropIn, files, dependents, name == "ags", written})
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("the services:\n%v\nwant\n%v", got, want)

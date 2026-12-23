@@ -208,6 +208,8 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 	assertContainsAll(t, "ES dependencies", compactText(mustRead(t, "es/config/config.go")),
 		"type DependenciesConfig struct { ArtifactRegistry DependencyConfig `json:\"artifact_registry\"` ExecutionGovernance DependencyConfig `json:\"execution_governance\"` }")
 	assertContainsAll(t, "AGS upgrade rollback", mustRead(t, "scripts/internal/remote_alpha_upgrade_service.py"),
+		// Also when that apply left ags.json alone.
+		`        judged = [entry for entry, _ in entries if entry in judged or entry["path"] == SERVICE.config]`,
 		`now = digest_of(host_bytes(entry["path"]))`,
 		`if now not in (entry["sha256"], entry["new_sha256"]):`)
 	assertContainsAll(t, "signing key rotation rollback", mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py"),
@@ -221,7 +223,7 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 	// Identity helper restarts AGS when it changes AGS's files.
 	assertContainsAll(t, "AGS upgrade needs AGS", mustRead(t, "scripts/internal/remote_alpha_upgrade_service.py"),
 		`problems.append(f"{SERVICE.label} must run and answer /health as ready before the upgrade")`,
-		`    Service("ags"),`)
+		`    Service("ags", older_can_refuse_config=True),`)
 	assertContainsAll(t, "key rotation needs AGS", mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py"),
 		`problems.append("ARS, EGS, AGS and ES must all run,`)
 	assertContainsAll(t, "ES upgrade needs AGS", mustRead(t, "scripts/internal/remote_alpha_upgrade_es.py"),

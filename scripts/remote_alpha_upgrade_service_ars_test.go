@@ -26,10 +26,30 @@ const (
 	arsRuntimeRecord    = "run/ars/ars-sync-state"
 	arsDropInData       = "[Service]\nRuntimeDirectory=ars\nRuntimeDirectoryMode=0700\nRuntimeDirectoryPreserve=yes\n"
 	arsReload           = "systemctl daemon-reload"
+	arsReset            = "systemctl reset-failed ars"
+	arsStop             = "systemctl stop ars"
 	arsRestart          = "systemctl restart ars"
 	// A commit after ES PR #117 that is not the payload's.
 	arsLaterCommit = "00112233445566778899aabbccddeeff00112233"
 )
+
+// The calls that change a unit in an upgrade of ARS that writes the drop-in,
+// and in its rollback. The rollback stops ARS before it starts it, so that no
+// sync can fail between its look at ARS's record and the restart; ES stops with
+// ARS, so the rollback starts it.
+var (
+	arsApplyCalls    = []string{arsReload, arsReset, arsRestart}
+	arsRollbackCalls = append([]string{arsReload, arsStop, arsReset, arsRestart}, esStartCalls...)
+	esStartCalls     = []string{"systemctl reset-failed es", "systemctl --no-block start es"}
+)
+
+func joined(lists ...[]string) []string {
+	var out []string
+	for _, list := range lists {
+		out = append(out, list...)
+	}
+	return out
+}
 
 // serviceFakeSystemctl stands for the box's systemd and its ARS, EGS, AGS
 // and ES. It logs every call to calls.log.
@@ -47,10 +67,17 @@ const (
 //     is there. The box's build runs only when ars.json names none. As with
 //     systemd's Type=simple, a program that ends at once does not fail the
 //     restart: the unit is failed afterwards.
+//   - A unit whose program ends at its start is started again until systemd's
+//     start limit stops that: limit-<unit> then makes systemd refuse to start or
+//     restart it until reset-failed.
 //   - inactive-<unit>: that unit does not run, and is-active answers the state
 //     in the file, or failed for an empty one. down-<unit>-at-restart-<n>
-//     becomes that file once the upgraded service has restarted n times. A
+//     becomes that file, and limit-<unit> is made, once the upgraded service has
+//     restarted n times. A
 //     start brings the unit back, unless stays-down-<unit> is there.
+//   - stop stops the unit, and with ARS or EGS also ES, whose unit has
+//     Requires= on both. fail-stop-<unit>-once makes one fail, and
+//     sync-fails-at-stop makes ARS record a failed sync as it stops.
 //   - fail-restart-<unit>-once, write-config-once-at-restart-<unit> and
 //     signal-<SIG>-at-<verb>-<unit> are the rotation's.
 const serviceFakeSystemctl = `#!/usr/bin/env bash
@@ -111,6 +138,16 @@ case "$1" in
     done
     exit 0 ;;
   restart)
+    if [[ -e "$s/limit-$2" ]]; then
+      echo failed > "$s/inactive-$2"
+      echo "Job for $2.service failed: start request repeated too quickly" >&2
+      exit 1
+    fi
+    if [[ -e "$s/refuse-restart-$2-once" ]]; then
+      rm -f "$s/refuse-restart-$2-once"
+      echo "Failed to restart $2.service: Connection timed out" >&2
+      exit 1
+    fi
     if [[ -e "$s/fail-restart-$2-once" ]]; then
       rm -f "$s/fail-restart-$2-once"
       touch "$s/inactive-$2"
@@ -118,20 +155,28 @@ case "$1" in
       exit 1
     fi
     rm -f "$s/inactive-$2"
-    if [[ "$2" == ars ]] && ! start_ars; then touch "$s/inactive-ars"; fi
+    if [[ "$2" == ars ]] && ! start_ars; then touch "$s/inactive-ars" "$s/limit-ars"; fi
     if [[ -e "$s/write-config-once-at-restart-$2" ]]; then
       cat "$s/write-config-once-at-restart-$2" > "$root/etc/execution-substrate/$2.json"
       rm -f "$s/write-config-once-at-restart-$2"
     fi ;;
-  reset-failed) ;;
+  stop)
+    if [[ -e "$s/fail-stop-$2-once" ]]; then rm -f "$s/fail-stop-$2-once"; echo "Job for $2.service canceled" >&2; exit 1; fi
+    if [[ "$2" == ars && -e "$s/sync-fails-at-stop" ]]; then cat "$s/sync-fails-at-stop" > "$root/run/ars/ars-sync-state"; fi
+    for unit in "$2" $([[ "$2" == ars || "$2" == egs ]] && echo es); do
+      case "$(cat "$s/inactive-$unit" 2>/dev/null || echo runs)" in runs|activating) echo inactive > "$s/inactive-$unit" ;; esac
+    done ;;
+  reset-failed) rm -f "$s/limit-$2" ;;
   --no-block)
     [[ "$2" == start ]] || { echo "fake systemctl: unexpected $*" >&2; exit 2; }
-    [[ -e "$s/stays-down-$3" ]] || rm -f "$s/inactive-$3" ;;
+    [[ -e "$s/stays-down-$3" || -e "$s/limit-$3" ]] || rm -f "$s/inactive-$3" ;;
   *) echo "fake systemctl: unexpected $*" >&2; exit 2 ;;
 esac
 if [[ "$1" == restart ]]; then
   n=$(grep -c "^systemctl restart $2\$" "$s/calls.log")
-  for unit in ars egs ags es; do [[ -e "$s/down-$unit-at-restart-$n" ]] && cp "$s/down-$unit-at-restart-$n" "$s/inactive-$unit"; done
+  for unit in ars egs ags es; do
+    [[ -e "$s/down-$unit-at-restart-$n" ]] && cp "$s/down-$unit-at-restart-$n" "$s/inactive-$unit" && touch "$s/limit-$unit"
+  done
 fi
 for sig in TERM HUP INT QUIT; do
   if [[ -e "$s/signal-$sig-at-$1-${2:-}" ]]; then rm -f "$s/signal-$sig-at-$1-${2:-}"; kill -s "$sig" "$PPID"; fi
@@ -147,9 +192,11 @@ done
 // A unit that is not active refuses the connection. /health answers ready, or
 // 503 while unhealthy-<unit> is in the state folder, or
 // unhealthy-<unit>-after-restart-<n> once the upgraded service has restarted n
-// times. /v2/trust-model answers what trust-model holds, with the word NONCE
-// replaced by the request's nonce, with the status in trust-model-code (200;
-// none for no answer), and 404 from the box's EGS, which has no such route.
+// times, or what answer-<unit> holds. refuses-<unit> makes a unit take no
+// caller, and endless-<unit> makes it answer without end. /v2/trust-model
+// answers what trust-model holds, with the word NONCE replaced by the request's
+// nonce, with the status in trust-model-code (200; none for no answer), and 404
+// from the box's EGS, which has no such route.
 const serviceFakeCurl = `#!/usr/bin/env bash
 set -u
 s=%q
@@ -178,17 +225,19 @@ port="${rest%%%%/*}" path="/${rest#*/}"
 unit=$(cat "$s/port-$port" 2>/dev/null) || { echo "curl: (7) nothing listens on $port" >&2; exit 7; }
 echo "curl $unit $path" >> "$s/calls.log"
 if [[ -e "$s/inactive-$unit" ]]; then echo "curl: (7) Failed to connect to 127.0.0.1 port $port" >&2; exit 7; fi
+if [[ -e "$s/endless-$unit" ]]; then exec yes; fi
 case "$unit" in
   ars|egs) want="server.$unit.internal $unit-ca es-$unit es-$unit-key server.$unit.internal:$port:127.0.0.1:$port" ;;
   *) want="127.0.0.1 ca op op-key " ;;
 esac
 base() { local file="${1##*/}"; printf '%%s' "${file%%.pem}"; }
 got="$name $(base "$ca") $(base "$cert") $(base "$key") $connect"
-if [[ "$got" != "$want" ]]; then echo "curl: (56) $unit refuses this caller: $got" >&2; exit 56; fi
+if [[ "$got" != "$want" || -e "$s/refuses-$unit" ]]; then echo "curl: (56) $unit refuses this caller: $got" >&2; exit 56; fi
 n=$(grep -c "^systemctl restart $service\$" "$s/calls.log" 2>/dev/null || true)
 case "$path" in
   /health)
     if [[ -e "$s/unhealthy-$unit" || -e "$s/unhealthy-$unit-after-restart-${n:-0}" ]]; then answer "" 503; fi
+    if [[ -e "$s/answer-$unit" ]]; then cat "$s/answer-$unit"; answer "" 200; fi
     answer '{"status":"healthy","ready":true}' 200 ;;
   /v2/trust-model\?nonce=*)
     if grep -q "$old_commit" "$root/usr/local/lib/execution-substrate/bin/$unit"; then answer "404 page not found" 404; fi
@@ -453,7 +502,7 @@ func TestARSUpgradeApplyAndRollback(t *testing.T) {
 	if ok, out := runChecker(t, checker, h.path(h.config())); !ok {
 		t.Fatalf("ARS's config.Load refuses the ars.json apply wrote: %s", out)
 	}
-	h.requireCalls(arsReload, arsRestart)
+	h.requireCalls(arsApplyCalls...)
 	dir := h.onlyBackup()
 	requireStrings(t, "events", eventNames(report), []string{
 		"backup written to " + dir,
@@ -473,6 +522,7 @@ func TestARSUpgradeApplyAndRollback(t *testing.T) {
 	if manifest["schema"] != "execution-substrate.remote-alpha.ars-upgrade-backup.v1" || len(files) != 3 {
 		t.Fatalf("manifest %v", manifest)
 	}
+	requireStrings(t, "ready_dependents", stringsOf(manifest["ready_dependents"]), []string{"ags", "es"})
 	absent := files[2].(map[string]any)
 	if absent["path"] != "/"+arsUpgradeDropIn || absent["copy"] != nil || absent["sha256"] != nil || absent["size"] != nil ||
 		absent["new_sha256"] != sha256Hex([]byte(arsDropInData)) || absent["mode"] != "0644" {
@@ -489,7 +539,7 @@ func TestARSUpgradeApplyAndRollback(t *testing.T) {
 		t.Fatalf("a second apply: exit %d result %v", code, again["result"])
 	}
 	requireSameTree(t, "a second apply", before, h.tree())
-	h.requireCalls(arsReload, arsRestart)
+	h.requireCalls(arsApplyCalls...)
 
 	// The rollback takes the drop-in away and leaves /run/ars, which only a
 	// reboot clears.
@@ -499,17 +549,19 @@ func TestARSUpgradeApplyAndRollback(t *testing.T) {
 	}
 	h.requireOldARS(oldConfig)
 	requireStrings(t, "rollback steps", stepNames(report["rollback_steps"]), []string{
+		"write the backup's copies next to the files: done",
 		"restore /usr/local/lib/execution-substrate/bin/ars: done",
 		"restore /etc/execution-substrate/ars.json: done",
 		"remove /etc/systemd/system/ars.service.d/20-runtime-directory.conf: done",
 		arsReload + ": done",
+		"stop ars: done",
 		"restart ars: done",
 	})
-	h.requireCalls(arsReload, arsRestart, arsReload, arsRestart)
+	h.requireCalls(joined(arsApplyCalls, arsRollbackCalls)...)
 	if len(h.read(arsRuntimeRecord)) != 4096 {
 		t.Fatalf("the rollback changed ARS's record")
 	}
-	if !strings.Contains(stderr, "putting back the binary, ars.json and 20-runtime-directory.conf from ") {
+	if !strings.Contains(stderr, "putting back /usr/local/lib/execution-substrate/bin/ars, /etc/execution-substrate/ars.json, /"+arsUpgradeDropIn+" from ") {
 		t.Fatalf("the rollback did not say what it puts back:\n%s", stderr)
 	}
 	// And the upgrade can run again on the folder that is left.
@@ -533,7 +585,7 @@ func TestARSUpgradeOfALaterBuildChangesOnlyTheBinary(t *testing.T) {
 	report := h.upgrade()
 	requireStrings(t, "changes", stringsOf(report["changes"]), []string{
 		"/usr/local/lib/execution-substrate/bin/ars: the build of " + arsLaterCommit + " becomes the payload's build of " + agsUpgradeCommit})
-	h.requireCalls(arsRestart)
+	h.requireCalls(arsReset, arsRestart)
 	dir := h.onlyBackup()
 	if data, err := os.ReadFile(filepath.Join(dir, "20-runtime-directory.conf")); err != nil || string(data) != arsDropInData {
 		t.Fatalf("the backup's copy of the drop-in: %q %v", data, err)
@@ -557,36 +609,36 @@ func TestARSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 		name    string
 		prepare func(h *agsHost)
 		failure string
-		calls   []string
+		calls   []string // apply's before the rollback
 	}{
 		{"systemd does not read the drop-in", func(h *agsHost) { h.mark("fail-daemon-reload-once", "") },
-			"systemctl daemon-reload failed", []string{arsReload, arsReload, arsRestart}},
+			"systemctl daemon-reload failed", []string{arsReload}},
 		{"another drop-in wins over a setting", func(h *agsHost) {
 			h.dropIn("30-other.conf", "[Service]\nRuntimeDirectoryPreserve=no\n")
 		}, "systemd has RuntimeDirectoryPreserve=no for ars.service, not RuntimeDirectory=ars, RuntimeDirectoryMode=0700, RuntimeDirectoryPreserve=yes",
-			[]string{arsReload, arsReload, arsRestart}},
+			[]string{arsReload}},
 		{"SIGTERM as systemd reads the drop-in", func(h *agsHost) { h.mark("signal-TERM-at-daemon-reload-", "") },
-			"SIGTERM received", []string{arsReload, arsReload, arsRestart}},
+			"SIGTERM received", []string{arsReload}},
 		{"a full disk as the drop-in is written", failAt("temp-written:20-runtime-directory.conf"),
-			"No space left on device", []string{arsReload, arsRestart}},
+			"No space left on device", nil},
 		{"a full disk as ars.json is written", failAt("temp-written:ars.json"),
-			"No space left on device", []string{arsReload, arsReload, arsRestart}},
+			"No space left on device", []string{arsReload}},
 		{"a full disk as the binary is written", failAt("temp-written:ars"),
-			"No space left on device", []string{arsReload, arsReload, arsRestart}},
+			"No space left on device", []string{arsReload}},
 		{"the restart fails", func(h *agsHost) { h.mark("fail-restart-ars-once", "") },
-			"systemctl restart ars failed", []string{arsReload, arsRestart, arsReload, arsRestart}},
+			"systemctl restart ars failed", arsApplyCalls},
 		{"ARS does not answer", func(h *agsHost) { h.mark("unhealthy-ars-after-restart-1", "") },
-			"ARS does not run and answer /health as ready after the restart", []string{arsReload, arsRestart, arsReload, arsRestart}},
+			"ARS does not run and answer /health as ready after the restart", arsApplyCalls},
 		{"AGS is not ready again", func(h *agsHost) { h.mark("unhealthy-ags-after-restart-1", "") },
-			"AGS was ready before ARS restarted and is not any more", []string{arsReload, arsRestart, arsReload, arsRestart}},
+			"AGS was ready before and is not now", arsApplyCalls},
 		{"ES is not ready again", func(h *agsHost) { h.mark("unhealthy-es-after-restart-1", "") },
-			"ES was ready before ARS restarted and is not any more", []string{arsReload, arsRestart, arsReload, arsRestart}},
+			"ES was ready before and is not now", arsApplyCalls},
 		{"systemd makes the folder with another mode", func(h *agsHost) { h.mark("runtime-dir-mode", "0750") },
-			"/run/ars is not a folder ars:ars 0700", []string{arsReload, arsRestart, arsReload, arsRestart}},
+			"/run/ars is not a folder ars:ars 0700", arsApplyCalls},
 		{"systemd makes no folder", func(h *agsHost) { h.mark("runtime-dir-mode", "none") },
-			"/run/ars is not there although ARS runs", []string{arsReload, arsRestart, arsReload, arsRestart}},
+			"/run/ars is not there although ARS runs", arsApplyCalls},
 		{"ARS writes no record", func(h *agsHost) { h.mark("no-record", "") },
-			"/run/ars holds no ars-sync-state although ARS runs", []string{arsReload, arsRestart, arsReload, arsRestart}},
+			"/run/ars holds no ars-sync-state although ARS runs", arsApplyCalls},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -598,7 +650,7 @@ func TestARSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 				t.Fatalf("apply: exit %d result %v failure %v steps %v\nstderr %s", code, report["result"], report["failure"], report["rollback_steps"], stderr)
 			}
 			h.requireOldARS(oldConfig)
-			h.requireCalls(tc.calls...)
+			h.requireCalls(joined(tc.calls, arsRollbackCalls)...)
 			if summary := h.record(h.onlyBackup(), "summary.json"); summary["result"] != "rolled_back" {
 				t.Fatalf("summary %v", summary)
 			}
@@ -616,13 +668,23 @@ func TestARSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 }
 
 // A service that asks ARS and was not ready before the restart is named, not
-// required: ES may be down because its own upgrade waits for this one.
+// required: ES may be down because its own upgrade waits for this one. One that
+// runs but whose answer cannot be read may well be ready, so check and apply
+// refuse: apply could leave it down and not say so.
 func TestARSUpgradeRequiresOnlyTheDependentsThatWereReady(t *testing.T) {
 	t.Parallel()
 	checker := buildConfigCheck(t, "arsconfigcheck")
-	const agsJSON = "/etc/execution-substrate/ags.json"
+	const (
+		agsJSON   = "/etc/execution-substrate/ags.json"
+		esJSON    = "/etc/execution-substrate/es.json"
+		agsHealth = "https://127.0.0.1:8444/health"
+		esHealth  = "https://127.0.0.1:8445/health"
+	)
 	writeAGS := func(data string) func(h *agsHost) {
 		return func(h *agsHost) { h.write(agsUpgradeConfig, []byte(data), 0o640) }
+	}
+	answer := func(unit, body string) func(h *agsHost) {
+		return func(h *agsHost) { h.mark("answer-"+unit, body) }
 	}
 	for _, tc := range []struct {
 		name    string
@@ -630,27 +692,39 @@ func TestARSUpgradeRequiresOnlyTheDependentsThatWereReady(t *testing.T) {
 		service string // the one that is not ready
 		url     string
 		health  string
+		cannot  bool // whether its answer cannot be read
 	}{
-		{"ES is stopped", func(h *agsHost) { h.mark("inactive-es", "") }, "es", "https://127.0.0.1:8445/health", "error: curl: (7)"},
-		{"ES is not ready", func(h *agsHost) { h.mark("unhealthy-es", "") }, "es", "https://127.0.0.1:8445/health", "503"},
-		{"AGS is not ready", func(h *agsHost) { h.mark("unhealthy-ags", "") }, "ags", "https://127.0.0.1:8444/health", "503"},
+		{"ES is stopped", func(h *agsHost) { h.mark("inactive-es", "") }, "es", esHealth, "error: curl: (7)", false},
+		{"ES is not ready", func(h *agsHost) { h.mark("unhealthy-es", "") }, "es", esHealth, "503", false},
+		{"AGS is not ready", func(h *agsHost) { h.mark("unhealthy-ags", "") }, "ags", agsHealth, "503", false},
+		{"ES answers something else", answer("es", "ok"), "es", esHealth, "200, not ready: the answer is not a JSON object", false},
+		{"ES does not take the operator's certificate", func(h *agsHost) { h.mark("refuses-es", "") }, "es", esHealth, "error: curl: (56) es refuses this caller", true},
+		{"AGS answers JSON nested too deeply", answer("ags", strings.Repeat("[", 200000)), "ags", agsHealth, "error: the answer cannot be read, it is nested too deeply", true},
+		{"AGS answers without end", func(h *agsHost) { h.mark("endless-ags", "") }, "ags", agsHealth, "error: curl printed more than 4194304 bytes", true},
 		{"there is no ags.json", func(h *agsHost) {
 			if err := os.Remove(h.path(agsUpgradeConfig)); err != nil {
 				h.t.Fatal(err)
 			}
-		}, "ags", agsJSON, "error: cannot open " + agsJSON},
-		{"ags.json is not JSON", writeAGS("{"), "ags", agsJSON, "error: " + agsJSON + " is not JSON: "},
-		{"ags.json is nested too deeply", writeAGS(strings.Repeat("[", 200000) + strings.Repeat("]", 200000)), "ags", agsJSON, "error: " + agsJSON + " is not JSON: "},
-		{"ags.json is not an object", writeAGS("[]"), "ags", agsJSON, "error: " + agsJSON + " is not a JSON object"},
-		{"ags.json names no port", writeAGS("{}"), "ags", agsJSON, "error: ags.json has no http.bind_address"},
+		}, "ags", agsJSON, "error: cannot open " + agsJSON, true},
+		{"ags.json is not JSON", writeAGS("{"), "ags", agsJSON, "error: " + agsJSON + " is not JSON: ", true},
+		{"ags.json is nested too deeply", writeAGS(strings.Repeat("[", 200000) + strings.Repeat("]", 200000)), "ags", agsJSON, "error: " + agsJSON + " is not JSON: ", true},
+		{"ags.json is not an object", writeAGS("[]"), "ags", agsJSON, "error: " + agsJSON + " is not a JSON object", true},
+		{"ags.json names no port", writeAGS("{}"), "ags", agsJSON, "error: ags.json has no http.bind_address", true},
 		{"es.json names no port", func(h *agsHost) { h.editES(func(doc map[string]any) { delete(doc, "http") }) },
-			"es", "/etc/execution-substrate/es.json", "error: es.json has no http.bind_address"},
+			"es", esJSON, "error: es.json has no http.bind_address", true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			h := newARSHost(t, checker)
-			tc.prepare(h)
-			report := h.upgrade()
+		label := strings.ToUpper(tc.service)
+		requireUpgrade := func(t *testing.T, h *agsHost) {
+			report, stderr, code := h.apply()
+			if code != 0 || report["result"] != "upgraded" {
+				t.Fatalf("apply: exit %d result %v problems %v\n%s", code, report["result"], report["problems"], stderr)
+			}
+			said := label + " is not ready. It was not ready before either, so this run did not wait for it\n"
+			if !strings.HasSuffix(stderr, said) || strings.Count(stderr, " is not ready. ") != 1 {
+				t.Fatalf("apply did not end with %q:\n%s", said, stderr)
+			}
+			ready := map[string][]string{"ags": {"es"}, "es": {"ags"}}[tc.service]
+			requireStrings(t, "ready_dependents", stringsOf(h.record(h.onlyBackup(), "manifest.json")["ready_dependents"]), ready)
 			for _, when := range []string{"before", "after"} {
 				seen := report[when]
 				if dependentReady(t, seen, "ags") != (tc.service != "ags") || dependentReady(t, seen, "es") != (tc.service != "es") {
@@ -661,6 +735,29 @@ func TestARSUpgradeRequiresOnlyTheDependentsThatWereReady(t *testing.T) {
 					t.Fatalf("%s: the health of %s is %v, want %s for %s", when, tc.service, health, tc.health, tc.url)
 				}
 			}
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newARSHost(t, checker)
+			tc.prepare(h)
+			if !tc.cannot {
+				requireUpgrade(t, h)
+				return
+			}
+			before := h.tree()
+			want := label + " runs, but whether it is ready cannot be read (" + tc.url + ": " + strings.TrimPrefix(tc.health, "error: ")
+			for _, run := range []func() (map[string]any, string, int){func() (map[string]any, string, int) { return h.check() }, h.apply} {
+				report, _, code := run()
+				if problems := problemsOf(report); code != 1 || len(problems) != 1 || !strings.HasPrefix(problems[0], want) ||
+					!strings.HasSuffix(problems[0], "or stop it first with `systemctl stop "+tc.service+"`") {
+					t.Fatalf("exit %d problems %q, want one with %q", code, problems, want)
+				}
+			}
+			requireSameTree(t, "a refused upgrade", before, h.tree())
+			// What the message says also works. A stopped service is not asked.
+			h.mark("inactive-"+tc.service, "inactive")
+			tc.health = "error: "
+			requireUpgrade(t, h)
 		})
 	}
 	// An ES whose unit is not active is not ready, whatever answers there.
@@ -681,9 +778,7 @@ func TestARSUpgradeRequiresOnlyTheDependentsThatWereReady(t *testing.T) {
 func TestARSUpgradeStartsADependentThatSystemdLeftDown(t *testing.T) {
 	t.Parallel()
 	checker := buildConfigCheck(t, "arsconfigcheck")
-	startES := []string{"systemctl reset-failed es", "systemctl --no-block start es"}
 	started := func(seen any) []string { return stringsOf(seen.(map[string]any)["started"]) }
-	apply := []string{"systemctl daemon-reload", "systemctl restart ars"}
 	for _, state := range []string{"failed", "inactive"} {
 		t.Run("apply and rollback, "+state, func(t *testing.T) {
 			t.Parallel()
@@ -695,14 +790,13 @@ func TestARSUpgradeStartsADependentThatSystemdLeftDown(t *testing.T) {
 				t.Fatalf("after %v", report["after"])
 			}
 			requireStrings(t, "started", started(report["after"]), []string{"es"})
-			calls := append(append([]string{}, apply...), startES...)
-			h.requireCalls(calls...)
+			h.requireCalls(joined(arsApplyCalls, esStartCalls)...)
 			report, stderr, code := h.rollback(h.onlyBackup())
 			if code != 0 || report["result"] != "rolled_back" || !dependentReady(t, report["after_rollback"], "es") {
 				t.Fatalf("rollback: exit %d result %v after %v\n%s", code, report["result"], report["after_rollback"], stderr)
 			}
 			requireStrings(t, "started", started(report["after_rollback"]), []string{"es"})
-			h.requireCalls(append(calls, calls...)...)
+			h.requireCalls(joined(arsApplyCalls, esStartCalls, arsRollbackCalls)...)
 		})
 	}
 	t.Run("one that systemd is starting", func(t *testing.T) {
@@ -710,17 +804,17 @@ func TestARSUpgradeStartsADependentThatSystemdLeftDown(t *testing.T) {
 		h := newARSHost(t, checker)
 		h.mark("down-es-at-restart-1", "activating")
 		report, _, code := h.apply()
-		if code != 1 || report["result"] != "rolled_back_unhealthy" || started(report["after"]) != nil {
+		if code != 1 || report["result"] != "rolled_back" || started(report["after"]) != nil {
 			t.Fatalf("apply: exit %d result %v after %v", code, report["result"], report["after"])
 		}
-		h.requireCalls(append(append([]string{}, apply...), apply...)...)
+		h.requireCalls(joined(arsApplyCalls, arsRollbackCalls)...)
 	})
 	t.Run("two that are not ready again", func(t *testing.T) {
 		t.Parallel()
 		h := newARSHost(t, checker)
 		h.mark("unhealthy-ags-after-restart-1", "")
 		h.mark("unhealthy-es-after-restart-1", "")
-		want := "AGS was ready before ARS restarted and is not any more; ES was ready before ARS restarted and is not any more"
+		want := "AGS was ready before and is not now; ES was ready before and is not now"
 		if report, _, code := h.apply(); code != 1 || report["result"] != "rolled_back" || report["failure"] != want {
 			t.Fatalf("apply: exit %d result %v failure %v, want %s", code, report["result"], report["failure"], want)
 		}
@@ -732,11 +826,10 @@ func TestARSUpgradeStartsADependentThatSystemdLeftDown(t *testing.T) {
 		h.mark("down-es-at-restart-1", "")
 		h.mark("stays-down-es", "")
 		report, _, code := h.apply()
-		if code != 1 || report["result"] != "rolled_back_unhealthy" || report["failure"] != "ES was ready before ARS restarted and is not any more" {
+		if code != 1 || report["result"] != "rolled_back_unhealthy" || report["failure"] != "ES was ready before and is not now" {
 			t.Fatalf("apply: exit %d result %v failure %v", code, report["result"], report["failure"])
 		}
-		calls := append(append([]string{}, apply...), startES...)
-		h.requireCalls(append(calls, calls...)...)
+		h.requireCalls(joined(arsApplyCalls, esStartCalls, arsRollbackCalls)...)
 	})
 	t.Run("one that runs and is not ready", func(t *testing.T) {
 		t.Parallel()
@@ -745,7 +838,7 @@ func TestARSUpgradeStartsADependentThatSystemdLeftDown(t *testing.T) {
 		if report, _, code := h.apply(); code != 1 || report["result"] != "rolled_back" || started(report["after"]) != nil {
 			t.Fatalf("apply: exit %d result %v after %v", code, report["result"], report["after"])
 		}
-		h.requireCalls(append(append([]string{}, apply...), apply...)...)
+		h.requireCalls(joined(arsApplyCalls, arsRollbackCalls)...)
 	})
 	t.Run("one that was down before", func(t *testing.T) {
 		t.Parallel()
@@ -754,7 +847,7 @@ func TestARSUpgradeStartsADependentThatSystemdLeftDown(t *testing.T) {
 		if report := h.upgrade(); dependentReady(t, report["after"], "es") || started(report["after"]) != nil {
 			t.Fatalf("after %v", report["after"])
 		}
-		h.requireCalls(apply...)
+		h.requireCalls(arsApplyCalls...)
 	})
 	t.Run("not before ARS is ready", func(t *testing.T) {
 		t.Parallel()
@@ -766,7 +859,7 @@ func TestARSUpgradeStartsADependentThatSystemdLeftDown(t *testing.T) {
 			t.Fatalf("apply: exit %d result %v after %v", code, report["result"], report["after"])
 		}
 		requireStrings(t, "started", started(report["after_rollback"]), []string{"es"})
-		h.requireCalls(append(append(append([]string{}, apply...), apply...), startES...)...)
+		h.requireCalls(joined(arsApplyCalls, arsRollbackCalls)...)
 	})
 }
 
@@ -775,21 +868,26 @@ func TestARSUpgradeStartsADependentThatSystemdLeftDown(t *testing.T) {
 func TestARSUpgradeRollbackNamesADependentThatIsNotReadyAgain(t *testing.T) {
 	t.Parallel()
 	checker := buildConfigCheck(t, "arsconfigcheck")
-	want := "ES was ready before ARS restarted and is not any more"
+	const want = "ES was ready before and is not now"
+	const arsStartAdvice = "run `systemctl reset-failed ars ags es`, then `systemctl restart ars`, then `systemctl start ags es`; " +
+		"if one stays down, `journalctl -u <its name>` says why"
 	t.Run("apply's own rollback", func(t *testing.T) {
 		t.Parallel()
 		h := newARSHost(t, checker)
 		oldConfig := h.read(h.config())
 		h.mark("fail-restart-ars-once", "")
 		h.mark("unhealthy-es-after-restart-2", "")
-		report, _, code := h.apply()
+		report, stderr, code := h.apply()
 		if code != 1 || report["result"] != "rolled_back_unhealthy" || report["after_rollback_missing"] != want {
 			t.Fatalf("apply: exit %d result %v missing %v", code, report["result"], report["after_rollback_missing"])
 		}
+		if !strings.Contains(stderr, "; result rolled_back_unhealthy: "+want+": "+arsStartAdvice+"; summary ") {
+			t.Fatalf("apply's last line:\n%s", stderr)
+		}
 		h.requireOldARS(oldConfig)
 		// Its files are back, so a rollback of it has nothing to do.
-		_, stderr, code := h.rollback(h.onlyBackup())
-		if code != 1 || !strings.Contains(stderr, "; ARS or AGS or ES did not start or answer then: run systemctl restart ars and check") {
+		_, stderr, code = h.rollback(h.onlyBackup())
+		if code != 1 || !strings.Contains(stderr, "so nothing was changed; if ARS or AGS or ES is still down, "+arsStartAdvice+"\n") {
 			t.Fatalf("rollback: exit %d\n%s", code, stderr)
 		}
 	})
@@ -798,22 +896,95 @@ func TestARSUpgradeRollbackNamesADependentThatIsNotReadyAgain(t *testing.T) {
 		h := newARSHost(t, checker)
 		h.upgrade()
 		h.mark("unhealthy-es-after-restart-2", "")
-		report, _, code := h.rollback(h.onlyBackup())
+		report, stderr, code := h.rollback(h.onlyBackup())
 		if code != 1 || report["result"] != "rolled_back_unhealthy" || report["after_rollback_missing"] != want {
 			t.Fatalf("rollback: exit %d result %v missing %v", code, report["result"], report["after_rollback_missing"])
+		}
+		if !strings.HasSuffix(stderr, "rollback result rolled_back_unhealthy: "+want+": "+arsStartAdvice+"\n") {
+			t.Fatalf("the rollback's last line:\n%s", stderr)
 		}
 		if !dependentReady(t, report["before"], "es") || dependentReady(t, report["after_rollback"], "es") {
 			t.Fatalf("before %v after %v", report["before"], report["after_rollback"])
 		}
 	})
-	t.Run("a dependent that was not ready is not required", func(t *testing.T) {
+	// What was ready before the upgrade must be ready after a rollback of it,
+	// whatever it is when the rollback starts.
+	t.Run("a dependent that the upgrade left down", func(t *testing.T) {
 		t.Parallel()
 		h := newARSHost(t, checker)
 		h.upgrade()
 		h.mark("unhealthy-es", "")
+		report, _, code := h.rollback(h.onlyBackup())
+		if code != 1 || report["result"] != "rolled_back_unhealthy" || report["after_rollback_missing"] != want {
+			t.Fatalf("rollback: exit %d result %v missing %v", code, report["result"], report["after_rollback_missing"])
+		}
+	})
+	// ES stops with ARS, so one that ran and was not ready is started too.
+	t.Run("a dependent that was ready neither before the upgrade nor before the rollback", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, checker)
+		h.mark("unhealthy-es", "")
+		h.upgrade()
 		report, stderr, code := h.rollback(h.onlyBackup())
+		if !h.runs("es") {
+			t.Fatalf("the rollback left ES stopped")
+		}
 		if code != 0 || report["result"] != "rolled_back" || dependentReady(t, report["after_rollback"], "es") {
 			t.Fatalf("rollback: exit %d result %v after %v\n%s", code, report["result"], report["after_rollback"], stderr)
+		}
+		if !strings.HasSuffix(stderr, "ES is not ready. It was not ready before either, so this run did not wait for it\n") {
+			t.Fatalf("the rollback did not name ES:\n%s", stderr)
+		}
+	})
+	// It is not required to be ready, but not left down either.
+	t.Run("a dependent that was not ready and does not start again", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, checker)
+		h.mark("unhealthy-es", "")
+		h.upgrade()
+		h.mark("stays-down-es", "")
+		report, stderr, code := h.rollback(h.onlyBackup())
+		if code != 1 || report["result"] != "rolled_back_unhealthy" || !strings.HasSuffix(stderr,
+			"rollback result rolled_back_unhealthy: ES ran before and does not now: run `systemctl reset-failed ars ags es`, then "+
+				"`systemctl restart ars`, then `systemctl start ags es`; if one stays down, `journalctl -u <its name>` says why\n") {
+			t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
+		}
+	})
+	// One whose answer cannot be read, as with an operator's certificate that
+	// expired, does not stop a rollback, and the last line says so.
+	t.Run("a dependent that cannot be asked", func(t *testing.T) {
+		t.Parallel()
+		const cannot = "ES runs, but whether it is ready cannot be read (https://127.0.0.1:8445/health: curl: (56) es refuses this caller"
+		for _, ready := range []bool{true, false} {
+			h := newARSHost(t, checker)
+			if !ready {
+				h.mark("unhealthy-es", "")
+			}
+			h.upgrade()
+			h.mark("refuses-es", "")
+			report, stderr, code := h.rollback(h.onlyBackup())
+			last := stderr[strings.LastIndex(strings.TrimSuffix(stderr, "\n"), "\n")+1:]
+			if ready && (code != 1 || report["result"] != "rolled_back_unhealthy" ||
+				!strings.HasPrefix(last, "remote alpha ARS upgrade: rollback result rolled_back_unhealthy: "+cannot)) {
+				t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
+			}
+			if !ready && (code != 0 || report["result"] != "rolled_back" || !strings.HasPrefix(last, cannot)) {
+				t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
+			}
+		}
+	})
+	t.Run("a dependent that was ready only before the rollback", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, checker)
+		h.mark("inactive-es", "")
+		h.upgrade()
+		if err := os.Remove(filepath.Join(h.state, "inactive-es")); err != nil {
+			t.Fatal(err)
+		}
+		h.mark("unhealthy-es-after-restart-2", "")
+		report, _, code := h.rollback(h.onlyBackup())
+		if code != 1 || report["result"] != "rolled_back_unhealthy" || report["after_rollback_missing"] != want {
+			t.Fatalf("rollback: exit %d result %v missing %v", code, report["result"], report["after_rollback_missing"])
 		}
 	})
 }
@@ -1106,9 +1277,8 @@ func TestARSUpgradeCheckRefusesAnotherOwner(t *testing.T) {
 }
 
 // An older ARS does not read the record of a failed sync and would write
-// again. So rollback waits for the reboot that clears it; apply's own
-// rollback does not, since an ARS that stopped its writes is what failed, and
-// check names the record from then on.
+// again. So rollback waits for the reboot that clears it, and apply's own
+// rollback puts the files back and leaves ARS stopped until then.
 func TestARSUpgradeRollbackAfterAFailedSync(t *testing.T) {
 	t.Parallel()
 	checker := buildConfigCheck(t, "arsconfigcheck")
@@ -1149,22 +1319,118 @@ func TestARSUpgradeRollbackAfterAFailedSync(t *testing.T) {
 			t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
 		}
 	})
+	const reboot = "result rolled_back_reboot: ARS recorded a failed sync in /run/ars/ars-sync-state and must not write again " +
+		"before the host reboots; ars is left stopped until then: reboot the host now"
+	requireStopped := func(t *testing.T, h *agsHost, config []byte, report map[string]any) {
+		t.Helper()
+		if report["result"] != "rolled_back_reboot" || h.runs("ars") || h.runs("es") {
+			t.Fatalf("result %v, ARS runs: %v, ES runs: %v", report["result"], h.runs("ars"), h.runs("es"))
+		}
+		if calls := h.serviceCalls(); calls[len(calls)-1] != arsStop {
+			t.Fatalf("calls %q do not end with the stop of ARS", calls)
+		}
+		for _, unit := range []string{"ars", "es"} {
+			if err := os.Remove(filepath.Join(h.state, "inactive-"+unit)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.requireOldARS(config)
+	}
 	t.Run("apply's own rollback", func(t *testing.T) {
 		t.Parallel()
 		h := newARSHost(t, checker)
 		oldConfig := h.read(h.config())
 		h.mark("failed-sync", failed)
 		h.mark("unhealthy-ars-after-restart-1", "")
-		report, _, code := h.apply()
-		if code != 1 || report["result"] != "rolled_back" {
-			t.Fatalf("apply: exit %d result %v", code, report["result"])
+		h.mark("calls.log", "")
+		report, stderr, code := h.apply()
+		if code != 1 || !strings.Contains(stderr, "; "+reboot+"; summary ") {
+			t.Fatalf("apply: exit %d result %v\n%s", code, report["result"], stderr)
 		}
-		h.requireOldARS(oldConfig)
+		requireStopped(t, h, oldConfig, report)
+		// It has started ARS again, as someone might.
+		if err := os.Remove(filepath.Join(h.state, "unhealthy-ars-after-restart-1")); err != nil {
+			t.Fatal(err)
+		}
 		report, _, code = h.check()
 		if code != 1 {
 			t.Fatalf("check: exit %d", code)
 		}
 		requireStrings(t, "problems", problemsOf(report), []string{refusal})
+		dir := h.onlyBackup()
+		_, stderr, code = h.rollback(dir)
+		if code != 1 || !strings.Contains(stderr, "was rolled back already (result rolled_back_reboot): its files are back, so nothing was changed; "+
+			"ARS recorded a failed sync in /run/ars/ars-sync-state and must not write again before the host reboots: reboot the host now\n") {
+			t.Fatalf("a rollback after it: exit %d\n%s", code, stderr)
+		}
+		// After the reboot the old ARS starts, and the upgrade can run again.
+		for _, path := range []string{h.path("run/ars"), filepath.Join(h.state, "failed-sync")} {
+			if err := os.RemoveAll(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, stderr, code = h.rollback(dir)
+		if code != 1 || !strings.Contains(stderr, "so nothing was changed; if ARS or AGS or ES is still down, run `systemctl reset-failed ars ags es`") {
+			t.Fatalf("a rollback after the reboot: exit %d\n%s", code, stderr)
+		}
+		h.requireCheck("ready")
+	})
+	// ARS runs, and writes, until the rollback stops it.
+	t.Run("a sync that fails as a rollback stops ARS", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, checker)
+		oldConfig := h.read(h.config())
+		h.upgrade()
+		h.mark("sync-fails-at-stop", failed)
+		report, stderr, code := h.rollback(h.onlyBackup())
+		if code != 1 || !strings.HasSuffix(stderr, "\nremote alpha ARS upgrade: rollback "+reboot+"\n") {
+			t.Fatalf("rollback: exit %d\n%s", code, stderr)
+		}
+		requireStopped(t, h, oldConfig, report)
+	})
+	// The build a rollback puts back may keep the record itself.
+	t.Run("a sync that fails in the ARS that is back", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, checker)
+		h.upgrade()
+		h.write(h.binary(), stampedBinary("ars", "go1.26.12", arsLaterCommit, "false"), 0o755)
+		h.dropBackups()
+		h.upgrade()
+		h.mark("failed-sync", failed)
+		report, stderr, code := h.rollback(h.onlyBackup())
+		if code != 1 || report["result"] != "rolled_back_unhealthy" ||
+			!strings.HasSuffix(stderr, "result rolled_back_unhealthy: ARS recorded a failed sync in /run/ars/ars-sync-state and must not write again "+
+				"before the host reboots: reboot the host now\n") {
+			t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
+		}
+	})
+	// systemd could not stop ARS: the rollback did not work, whatever it did
+	// after that.
+	t.Run("ARS cannot be stopped", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, checker)
+		h.upgrade()
+		h.mark("fail-stop-ars-once", "")
+		report, stderr, code := h.rollback(h.onlyBackup())
+		if code != 1 || report["result"] != "rollback_failed" || !strings.Contains(stderr, "result rollback_failed: systemctl stop ars failed: ") || !h.runs("ars") {
+			t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
+		}
+	})
+	// The files stay as they are and ARS is not restarted; a second rollback
+	// waits for the reboot.
+	t.Run("a sync that fails during a rollback that cannot write a copy", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, checker)
+		h.upgrade()
+		dir := h.onlyBackup()
+		h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=copy-written:ars")
+		resume := h.pausedRun("write-rollback-started.json", "rollback", "--backup-dir", dir)
+		h.write(arsRuntimeRecord, []byte(failed), 0o600)
+		out, code := resume()
+		if code != 1 || !strings.Contains(out, "; ars was not restarted; ARS recorded a failed sync in ") ||
+			!strings.Contains(out, ": reboot the host now, then `rollback --service ars --backup-dir "+strings.TrimPrefix(dir, h.root)+"` tries again") {
+			t.Fatalf("rollback: exit %d\n%s", code, out)
+		}
 	})
 }
 
@@ -1199,21 +1465,6 @@ func TestARSUpgradeLooksAgainAtTheDropIn(t *testing.T) {
 		h := newARSHost(t, checker)
 		h.upgrade()
 		h.write(arsUpgradeDropIn, byHand, 0o644)
-		before := h.tree()
-		_, stderr, code := h.rollback(h.onlyBackup())
-		if code != 1 || !strings.Contains(stderr, "/"+arsUpgradeDropIn+" is neither what this backup's apply wrote nor what it replaced") {
-			t.Fatalf("rollback: exit %d\n%s", code, stderr)
-		}
-		requireSameTree(t, "a refused rollback", before, h.tree())
-	})
-	t.Run("rollback of an upgrade that found the drop-in there", func(t *testing.T) {
-		t.Parallel()
-		h := newARSHost(t, checker)
-		h.dropIn("20-runtime-directory.conf", arsDropInData)
-		h.upgrade()
-		if err := os.Remove(h.path(arsUpgradeDropIn)); err != nil {
-			t.Fatal(err)
-		}
 		before := h.tree()
 		_, stderr, code := h.rollback(h.onlyBackup())
 		if code != 1 || !strings.Contains(stderr, "/"+arsUpgradeDropIn+" is neither what this backup's apply wrote nor what it replaced") {
@@ -1256,8 +1507,8 @@ func TestARSUpgradeLooksAgainAtTheDropIn(t *testing.T) {
 		resume := h.pausedRun("restored-20-runtime-directory.conf", "rollback", "--backup-dir", dir)
 		h.write(arsUpgradeDropIn, byHand, 0o644)
 		out, code := resume()
-		if code != 1 || !strings.Contains(out, "\nremote alpha ARS upgrade: rollback result rollback_failed\n") ||
-			!strings.Contains(out, `"error": "/`+arsUpgradeDropIn+` is there again after its removal"`) {
+		if code != 1 || !strings.Contains(out, "\nremote alpha ARS upgrade: rollback result rollback_failed: /"+arsUpgradeDropIn+
+			" is there again after its removal: /"+arsUpgradeDropIn+" is neither what this backup's apply wrote nor what it replaced, so a rollback refuses it: note what changed in each such file since, ") {
 			t.Fatalf("rollback: exit %d\n%s", code, out)
 		}
 	})

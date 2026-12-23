@@ -47,6 +47,9 @@ const (
 	// built from. Neither has to exist: only the build info names them.
 	agsUpgradeCommit = "0123456789abcdef0123456789abcdef01234567"
 	agsBoxCommit     = "fedcba9876543210fedcba9876543210fedcba98"
+	// The calls that change a unit in one restart of AGS, and in two.
+	agsRestart  = "systemctl reset-failed ags | systemctl restart ags"
+	agsRestarts = agsRestart + " | " + agsRestart
 )
 
 // The fake curl refuses to run unless -q comes first, logs the URL, and
@@ -465,6 +468,13 @@ func (h *agsHost) onlyBackup() string {
 // output and exit status.
 func (h *agsHost) pausedRun(point string, args ...string) (resume func() (string, int)) {
 	h.t.Helper()
+	_, resume = h.pausedProcess(point, args...)
+	return resume
+}
+
+// pausedProcess is pausedRun, and gives the process as well.
+func (h *agsHost) pausedProcess(point string, args ...string) (process *os.Process, resume func() (string, int)) {
+	h.t.Helper()
 	marker := filepath.Join(h.state, "paused")
 	cmd := h.command(args...)
 	cmd.Env = append(cmd.Env, "SERVICE_UPGRADE_TEST_PAUSE_AT="+point, "SERVICE_UPGRADE_TEST_PAUSE_MARKER="+marker)
@@ -485,7 +495,7 @@ func (h *agsHost) pausedRun(point string, args ...string) (resume func() (string
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	return func() (string, int) {
+	return cmd.Process, func() (string, int) {
 		h.t.Helper()
 		if err := os.Remove(marker); err != nil {
 			h.t.Fatal(err)
@@ -948,7 +958,7 @@ func TestAGSUpgradeApplyInstallsTheBuildAndMovesTheEntry(t *testing.T) {
 	if ok, out := runChecker(t, checker, h.path(agsUpgradeConfig)); !ok {
 		t.Fatalf("AGS's config.Load refuses the ags.json apply wrote: %s", out)
 	}
-	if got := strings.Join(h.serviceCalls(), " | "); got != "systemctl restart ags" {
+	if got := strings.Join(h.serviceCalls(), " | "); got != agsRestart {
 		t.Fatalf("unit calls %q", got)
 	}
 
@@ -984,7 +994,7 @@ func TestAGSUpgradeApplyInstallsTheBuildAndMovesTheEntry(t *testing.T) {
 		t.Fatalf("a second apply: exit %d result %v\n%s", code, report["result"], stderr)
 	}
 	requireSameTree(t, "a second apply", before, h.tree())
-	if got := strings.Join(h.serviceCalls(), " | "); got != "systemctl restart ags" {
+	if got := strings.Join(h.serviceCalls(), " | "); got != agsRestart {
 		t.Fatalf("a second apply restarted AGS: %q", got)
 	}
 }
@@ -1143,7 +1153,7 @@ func TestAGSUpgradeRollback(t *testing.T) {
 		if restoring := report["restoring"].(map[string]any); restoring["revision"] != agsBoxCommit {
 			t.Fatalf("restoring %v", restoring)
 		}
-		if got := strings.Join(h.serviceCalls(), " | "); got != "systemctl restart ags | systemctl restart ags" {
+		if got := strings.Join(h.serviceCalls(), " | "); got != agsRestarts {
 			t.Fatalf("unit calls %q", got)
 		}
 		h.requireCheck("ready")
@@ -1206,7 +1216,7 @@ func TestAGSUpgradeRollback(t *testing.T) {
 			t.Fatalf("rollback over a changed ags.json: exit %d\n%s", code, stderr)
 		}
 		requireSameTree(t, "a refused rollback", before, h.tree())
-		if got := strings.Join(h.serviceCalls(), " | "); got != "systemctl restart ags" {
+		if got := strings.Join(h.serviceCalls(), " | "); got != agsRestart {
 			t.Fatalf("a refused rollback touched AGS: %q", got)
 		}
 	})
@@ -1249,27 +1259,27 @@ func TestAGSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 		calls   string
 	}{
 		{"the restart fails", func(h *agsHost) { h.mark("fail-restart-ags-once", "") },
-			"systemctl restart ags failed", "systemctl restart ags | systemctl restart ags"},
+			"systemctl restart ags failed", agsRestarts},
 		{"AGS does not answer after the restart", func(h *agsHost) { h.mark("unhealthy-after-restart-1", "") },
-			"AGS does not run and answer /health as ready after the restart", "systemctl restart ags | systemctl restart ags"},
+			"AGS does not run and answer /health as ready after the restart", agsRestarts},
 		{"AGS answers /health with 200 but is not ready after the restart", func(h *agsHost) {
 			h.mark("health-body-after-restart-1", `{"status":"unhealthy","ready":false}`)
-		}, "AGS does not run and answer /health as ready after the restart", "systemctl restart ags | systemctl restart ags"},
+		}, "AGS does not run and answer /health as ready after the restart", agsRestarts},
 		{"ags.json is written again as AGS starts", func(h *agsHost) {
 			h.mark("write-config-once-at-restart-ags", string(h.read(agsUpgradeConfig)))
-		}, "no longer holds what the upgrade wrote after ags restarted", "systemctl restart ags | systemctl restart ags"},
+		}, "no longer holds what the upgrade wrote after ags restarted", agsRestarts},
 		{"SIGTERM as AGS restarts", func(h *agsHost) { h.mark("signal-TERM-at-restart-ags", "") },
-			"SIGTERM received", "systemctl restart ags | systemctl restart ags"},
+			"SIGTERM received", agsRestarts},
 		{"SIGHUP as AGS restarts", func(h *agsHost) { h.mark("signal-HUP-at-restart-ags", "") },
-			"SIGHUP received", "systemctl restart ags | systemctl restart ags"},
+			"SIGHUP received", agsRestarts},
 		{"SIGINT as AGS restarts", func(h *agsHost) { h.mark("signal-INT-at-restart-ags", "") },
-			"SIGINT received", "systemctl restart ags | systemctl restart ags"},
+			"SIGINT received", agsRestarts},
 		{"SIGQUIT as AGS restarts", func(h *agsHost) { h.mark("signal-QUIT-at-restart-ags", "") },
-			"SIGQUIT received", "systemctl restart ags | systemctl restart ags"},
+			"SIGQUIT received", agsRestarts},
 		{"a full disk as ags.json is written", func(h *agsHost) { h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=temp-written:ags.json") },
-			"No space left on device", "systemctl restart ags"},
+			"No space left on device", agsRestart},
 		{"a full disk as the binary is written", func(h *agsHost) { h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=temp-written:ags") },
-			"No space left on device", "systemctl restart ags"},
+			"No space left on device", agsRestart},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newAGSHost(t, checker)
@@ -1458,7 +1468,7 @@ func TestAGSUpgradeTakesTheBackupRootLock(t *testing.T) {
 	release()
 
 	requireSameTree(t, "refused runs", before, h.tree())
-	if got := strings.Join(h.serviceCalls(), " | "); got != "systemctl restart ags" {
+	if got := strings.Join(h.serviceCalls(), " | "); got != agsRestart {
 		t.Fatalf("a refused run touched AGS: %q", got)
 	}
 	h.requireCheck("ready")
