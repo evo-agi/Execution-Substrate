@@ -11287,8 +11287,6 @@ func TestRemoteSupportedHostAlphaVaultServiceUserMigrationSurfaceIsDocumented(t 
 		"ES `/health`",
 		"ES `GET /v1/executions:contract`",
 		"`skipped`, not passed",
-		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT`",
-		"`es_vault_token_brokerage=false`",
 		"`not_vault_production_ready`",
 		"`not_governed_execution_proof`",
 		"`not_full_es_runtime_deroot`",

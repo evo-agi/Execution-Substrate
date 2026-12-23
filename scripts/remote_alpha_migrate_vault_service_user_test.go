@@ -510,12 +510,9 @@ remote_alpha_migrate_vault_service_user_main --summary-path %q --es-config-path 
 	if summary["governed_smoke_performed"] != false {
 		t.Fatalf("expected governed_smoke_performed=false, got %+v", summary["governed_smoke_performed"])
 	}
-	semantics := nestedMap(t, summary, "workload_zone_semantics")
-	if semantics["workload_performs_vault_jwt_login"] != true {
-		t.Fatalf("expected workload-side vault login to remain documented, got %+v", semantics)
-	}
-	if semantics["es_vault_token_brokerage"] != false {
-		t.Fatalf("expected ES vault token brokerage to remain absent, got %+v", semantics)
+	// The helper looks at Vault's account only, so it says nothing about runs.
+	if semantics, says := summary["workload_zone_semantics"]; says {
+		t.Fatalf("the summary says how runs use Vault, which the helper does not check: %+v", semantics)
 	}
 	nonAuthorityLabels := jsonStringSlice(t, summary["non_authority_labels"])
 	if len(nonAuthorityLabels) == 0 {

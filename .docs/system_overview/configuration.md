@@ -1976,12 +1976,10 @@ equivalent local health, ES `/health`, and ES `GET /v1/executions:contract`
 checks. Lowest-cost governed execution smoke must run only when the operator
 supplies the documented smoke profile plus command; otherwise the apply summary
 must record that smoke as `skipped`, not passed. The apply path refuses while
-Vault is switched off, because it restarts Vault. This helper must preserve
-workload-side Vault JWT login through `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, must
-keep `es_vault_token_brokerage=false`, must fail closed if its summary would
-persist Vault tokens, root tokens, unseal keys, JWT-SVIDs, PEM private keys,
-API keys, Codex credentials, or raw secret payloads, and must keep explicit
-non-claims as labels such as `not_vault_production_ready`,
+Vault is switched off, because it restarts Vault. This helper must fail closed
+if its summary would persist Vault tokens, root tokens, unseal keys, JWT-SVIDs,
+PEM private keys, API keys, Codex credentials, or raw secret payloads, and must
+keep explicit non-claims as labels such as `not_vault_production_ready`,
 `not_governed_execution_proof`, `not_full_es_runtime_deroot`,
 `not_full_nomad_client_deroot`, and `not_spire_redesign`.
 

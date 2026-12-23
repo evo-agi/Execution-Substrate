@@ -5573,9 +5573,6 @@ Default behavior must stay `check_only` and non-mutating. That preflight must:
 - fail closed if the summary would persist Vault tokens, root tokens, unseal
   keys, JWT-SVIDs, PEM private keys, API keys, Codex credentials, or raw
   secret payloads
-- preserve workload-side Vault JWT login through
-  `EXEC_WORKLOAD_IDENTITY_ENDPOINT`
-- preserve `es_vault_token_brokerage=false`
 - report a Vault that is switched off (section "Remote SPIRE And Vault Off And
   On") as the blocker `vault_switched_off`; the apply path looks again before
   it changes a path, and refuses
