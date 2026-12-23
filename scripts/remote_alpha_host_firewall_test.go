@@ -1488,6 +1488,7 @@ case "$1" in
   enable) touch "$state/enabled" ;;
   disable) rm -f "$state/enabled" ;;
   restart)
+    [[ -n "${FAKE_SYSTEMCTL_RESTART_FAIL:-}" ]] && exit 1
     nft -f "$(sed -n 's/^ExecStart=[^ ]* -f //p' "$FAKE_UNIT_PATH")" || exit 1
     while IFS= read -r post; do $post || exit 1; done < <(sed -n 's/^ExecStartPost=//p' "$FAKE_UNIT_PATH") ;;
   *) exit 0 ;;
@@ -1614,7 +1615,7 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 	rulesetPath, listingPath := filepath.Join(stateDir, "es-host-firewall.nft"), filepath.Join(stateDir, "es-host-firewall.listing")
 
 	// Plan is the default mode and changes nothing.
-	stdout, stderr, code := runHostFirewall(t, env, "--plan")
+	stdout, stderr, code := runHostFirewall(t, env)
 	if code != 0 || !strings.Contains(stdout, "RESULT: ready to apply") {
 		t.Fatalf("plan: exit %d\n%s\n%s", code, stdout, stderr)
 	}
@@ -1664,8 +1665,13 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 		t.Fatalf("plan with Match in sshd_config: exit %d\n%s", code, stdout)
 	}
 	writeFile(t, sshdConfig, []byte(savedConfig), 0o644)
-	if stdout, _, code := runHostFirewall(t, append(append([]string{}, env...), "FAKE_SSHD_KBD_ANY=1"), "--plan"); code != 1 || !strings.Contains(stdout, "keyboard-interactive yes, X11 no") {
-		t.Fatalf("plan with kbdinteractive on: exit %d\n%s", code, stdout)
+	for _, tc := range []struct{ env, want string }{
+		{"FAKE_SSHD_KBD_ANY=1", "keyboard-interactive yes, X11 no"},
+		{"FAKE_SSHD_X11_ANY=1", "keyboard-interactive no, X11 yes"},
+	} {
+		if stdout, _, code := runHostFirewall(t, append(append([]string{}, env...), tc.env), "--plan"); code != 1 || !strings.Contains(stdout, tc.want) {
+			t.Fatalf("plan with %s: exit %d\n%s", tc.env, code, stdout)
+		}
 	}
 
 	// A failing kernel check stops apply before any effect.
@@ -1790,6 +1796,7 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 	for _, tc := range []struct{ name, envExtra, want string }{
 		{"tables", "", "the loaded tables changed since --apply (or the rollback already ran); restored the state from before --apply. Nothing was installed"},
 		{"dropin", "", "the sshd drop-in changed since --apply or sshd no longer does what it says; restored the state from before --apply. Nothing was installed"},
+		{"sshd", "FAKE_SSHD_WRONG_FOR=" + sshdConfig, "the sshd drop-in changed since --apply or sshd no longer does what it says; restored the state from before --apply. Nothing was installed"},
 	} {
 		switch tc.name {
 		case "tables":
@@ -1812,6 +1819,7 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 	if _, stderr, code := runHostFirewall(t, append(append([]string{}, env...), "FAKE_SYSTEMCTL_STOP_FAIL=1"), "--confirm"); code != 1 || !strings.Contains(stderr, "could not stop the rollback timer; it will restore the previous rules. Nothing was installed") {
 		t.Fatalf("confirm with failing timer stop: exit %d: %s", code, stderr)
 	}
+	writeFile(t, filepath.Join(runDir, "sshd-previous.conf"), []byte("previous\n"), 0o600)
 	if err := os.WriteFile(filepath.Join(state, "calls.log"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1897,6 +1905,8 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 	oldListing := mustRead(t, listingPath)
 
 	// A failed second confirm restores the previous installed files and tables.
+	normalUnit := mustRead(t, unitPath)
+	writeFile(t, unitPath, []byte(normalUnit+"# previous unit text\n"), 0o644)
 	oldRuleset, oldUnit, oldEnabled := mustRead(t, rulesetPath), mustRead(t, unitPath), mustRead(t, filepath.Join(state, "enabled"))
 	env2 := append(append([]string{}, env...), "REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=10.0.0.31/32")
 	if stdout, stderr, code := runHostFirewall(t, env2, "--apply"); code != 0 {
@@ -1907,8 +1917,8 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 		"table inet es_host_firewall {", "table bridge es_host_firewall {", "10.0.0.30/32")
 	assertContainsNone(t, "rollback.nft with existing tables", rollbackFile, "10.0.0.31/32")
 	writeFile(t, filepath.Join(state, "established"), []byte("0 0 10.0.0.10:22 10.0.0.30:50000\n0 0 10.0.0.10:22 10.0.0.30:50010\n0 0 10.0.0.10:22 10.0.0.30:50020\n"), 0o644)
-	if _, stderr, code := runHostFirewall(t, append(append([]string{}, env2...), "FAKE_SYNC_FAIL=1"), "--confirm"); code != 1 || !strings.Contains(stderr, "install failed; restoring the previous files") {
-		t.Fatalf("confirm with failing install: exit %d: %s", code, stderr)
+	if _, stderr, code := runHostFirewall(t, append(append([]string{}, env2...), "FAKE_SYSTEMCTL_RESTART_FAIL=1"), "--confirm"); code != 1 || !strings.Contains(stderr, "install failed; restoring the previous files") {
+		t.Fatalf("confirm with failing restart: exit %d: %s", code, stderr)
 	}
 	if mustRead(t, rulesetPath) != oldRuleset || mustRead(t, unitPath) != oldUnit || mustRead(t, dropIn) != renderedDropIn ||
 		mustRead(t, listingPath) != oldListing || mustRead(t, filepath.Join(state, "enabled")) != oldEnabled {
@@ -1917,6 +1927,7 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 	if loadedNow := mustRead(t, filepath.Join(state, "loaded")); !strings.Contains(loadedNow, "10.0.0.30/32") || strings.Contains(loadedNow, "10.0.0.31/32") {
 		t.Fatalf("a failed confirm must restore the previous tables: %s", loadedNow)
 	}
+	writeFile(t, unitPath, []byte(normalUnit), 0o644)
 
 	// Drift: the loaded tables change behind the script's back.
 	loaded := filepath.Join(state, "loaded")
