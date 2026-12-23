@@ -126,10 +126,10 @@ for arg in "$@"; do
 done
 script_path="$(mktemp)"
 cat >"${script_path}"
-if [[ -n "${FAKE_SSH_FAIL_ON_SCRIPT:-}" ]] && grep -qF -- "${FAKE_SSH_FAIL_ON_SCRIPT}" "${script_path}"; then
+if [[ -n "${FAKE_SSH_FAIL_ON_SCRIPT:-}" && ( -z "${FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK:-}" || -s %q ) ]] && grep -qF -- "${FAKE_SSH_FAIL_ON_SCRIPT}" "${script_path}"; then
   rm -f "${script_path}"
   echo "simulated ssh failure: connection closed" >&2
-  exit 255
+  exit "${FAKE_SSH_FAIL_STATUS:-255}"
 fi
 stdout_path="$(mktemp)"
 stderr_path="$(mktemp)"
@@ -144,7 +144,7 @@ sed "s#${FAKE_REMOTE_ROOT}##g" "${stderr_path}" >&2
 rm -f "${script_path}"
 rm -f "${stdout_path}" "${stderr_path}"
 exit "${status}"
-`, h.sshLogPath))
+`, h.sshLogPath, h.helperLogPath))
 	writeExecutable(t, localBin, "scp", fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 recursive=false
@@ -181,6 +181,10 @@ if [[ "$src" == *:* && "$dest" != *:* ]]; then
 fi
 if [[ "$src" != *:* && "$dest" == *:* ]]; then
   remote_path="${dest#*:}"
+  if [[ -n "${FAKE_SCP_UPLOAD_FAIL_ON:-}" && ( -z "${FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK:-}" || -s %q ) ]] && grep -qF -- "${FAKE_SCP_UPLOAD_FAIL_ON}" <<<"${src} ${remote_path}"; then
+    echo "simulated scp failure sending ${remote_path}" >&2
+    exit 1
+  fi
   mapped_dest="${FAKE_REMOTE_ROOT}${remote_path}"
   if [[ "$recursive" == "true" ]]; then
     src_trimmed="${src%%/}"
@@ -200,7 +204,7 @@ if [[ "$src" != *:* && "$dest" == *:* ]]; then
 fi
 echo "unsupported scp direction: $src -> $dest" >&2
 exit 64
-`, h.scpLogPath, h.uploadLogPath, h.uploadLogPath))
+`, h.scpLogPath, h.helperLogPath, h.uploadLogPath, h.uploadLogPath))
 	writeExecutable(t, remoteBin, "install", fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 directory=false
@@ -297,6 +301,9 @@ if [[ "${1:-}" != "-c" ]]; then
 fi
 format="$2"
 shift 2
+if [[ -n "${FAKE_REMOTE_STAT_FAILS:-}" ]]; then
+  exit 91
+fi
 python3 - "$format" %q "$@" <<'PY'
 import json
 import pathlib
@@ -974,26 +981,31 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveEarlyStopRecordsOnlyWhatRa
 	const listing, report = "stage-stat.txt", "es-binary-deployment-check-only.json"
 	// Text of the two batches and of every question the wrapper asks the host.
 	const checkBatch, applyBatch, question = "--check-only", "--apply --summary-path", `folder=$(dirname -- "${path}")`
+	// Text of the batch that makes the upload folder, before each upload.
+	const uploadFolder = `mkdir -m 0700 -- "${upload_root}"`
 	const (
-		refusedCheck  = "interactive sudo was refused for root-owned staged ES binary deployment execution"
-		refusedApply  = "interactive sudo was refused before ES binary deployment apply started"
-		noCheck       = "the interactive check batch ended with exit status %d before the check-only helper started"
-		noApply       = "the interactive apply batch ended with exit status %d before ES binary deployment apply started"
-		noListing     = "could not fetch remote staged ES binary deployment helper ownership evidence; the interactive check batch ended with exit status %d"
-		openTree      = "staged ES binary deployment helper tree failed root-owned or non-writable validation; the interactive check batch ended with exit status %d"
-		noReport      = "staged ES binary deployment helper did not produce fetchable check-only JSON output; the interactive check batch ended with exit status %d"
-		emptyReport   = "staged ES binary deployment helper left an empty check-only report; the interactive check batch ended with exit status %d"
-		unlikeReport  = "the check-only helper ended with exit status %d, which does not fit the classification of its report, "
-		unseenSummary = "could not fetch remote ES binary deployment apply summary " + summary + "; if apply wrote it, it stays on the host"
-		noSummary     = "remote ES binary deployment apply wrote no summary at " + summary
+		refusedCheck     = "interactive sudo was refused for root-owned staged ES binary deployment execution"
+		refusedApply     = "interactive sudo was refused before ES binary deployment apply started"
+		noCheck          = "the interactive check batch ended with exit status %d before the check-only helper started"
+		noApply          = "the interactive apply batch ended with exit status %d before ES binary deployment apply started"
+		noListing        = "could not fetch remote staged ES binary deployment helper ownership evidence; the interactive check batch ended with exit status %d"
+		openTree         = "staged ES binary deployment helper tree failed root-owned or non-writable validation; the interactive check batch ended with exit status %d"
+		noReport         = "staged ES binary deployment helper did not produce fetchable check-only JSON output; the interactive check batch ended with exit status %d"
+		emptyReport      = "staged ES binary deployment helper left an empty check-only report; the interactive check batch ended with exit status %d"
+		unlikeReport     = "the check-only helper ended with exit status %d, which does not fit the classification of its report, "
+		noUploadFolder   = "could not prepare remote upload root for interactive ES binary deployment apply staging"
+		noUpload         = "could not copy staged ES binary deployment helper tree for interactive apply"
+		unfetchedSummary = "could not fetch remote ES binary deployment apply summary " + summary + "; it stays on the host"
+		unseenSummary    = "could not fetch remote ES binary deployment apply summary " + summary + "; if apply wrote it, it stays on the host"
+		noSummary        = "remote ES binary deployment apply wrote no summary at " + summary
 	)
 	const afterCheck = "FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK=1"
 	for _, tc := range []struct {
 		name, option string
 		env          []string
 		// report is the check's: one that passes when not set, "blocker" or
-		// "empty"; "no summary" is a passing one before an apply without its
-		// summary.
+		// "empty"; "no summary" and "empty summary" are a passing one before
+		// an apply that leaves no summary or an empty one.
 		report string
 		// helper is what root ran. staged and check are true, false or nil.
 		helper          string
@@ -1011,19 +1023,23 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveEarlyStopRecordsOnlyWhatRa
 		{name: "sudo refuses the check batch and the host stops answering", env: []string{"FAKE_REMOTE_SUDO_PREFLIGHT_EXIT=1", "FAKE_SSH_FAIL_ON_SCRIPT=" + question},
 			helper: none, staged: false, check: false, sudoUnavailable: true, detail: refusedCheck},
 		{name: "the host does not answer the check batch", env: []string{"FAKE_SSH_FAIL_ON_SCRIPT=" + checkBatch},
-			helper: none, staged: false, check: false, detail: fmt.Sprintf(noCheck, 255)},
+			helper: none, staged: nil, check: false, detail: fmt.Sprintf(noCheck, 255)},
+		{name: "a signal ends ssh before the check", env: []string{"FAKE_SSH_FAIL_ON_SCRIPT=" + checkBatch, "FAKE_SSH_FAIL_STATUS=129"},
+			helper: none, staged: nil, check: false, detail: fmt.Sprintf(noCheck, 129)},
 		{name: "the host stops answering at the check batch", env: []string{"FAKE_SSH_FAIL_ON_SCRIPT=" + checkBatch + "\n" + question, "FAKE_SCP_FETCH_FAIL_ON=" + listing + "\n" + report},
 			helper: none, staged: nil, check: nil, detail: fmt.Sprintf(noListing, 255)},
 		{name: "staging stops half way", env: []string{"FAKE_REMOTE_INSTALL_FAIL_ON=payload/es"},
 			helper: none, staged: false, check: false, detail: fmt.Sprintf(noCheck, 88)},
 		{name: "staging stops half way and staging is to be kept", kept: true, option: "--keep-staging-on-failure", env: []string{"FAKE_REMOTE_INSTALL_FAIL_ON=payload/es"},
 			helper: none, staged: false, check: false, detail: fmt.Sprintf(noCheck, 88)},
+		{name: "the listing stops at its first file", env: []string{"FAKE_REMOTE_STAT_FAILS=1"},
+			helper: none, staged: true, check: false, detail: fmt.Sprintf(noCheck, 91)},
 		{name: "the batch ends right before the check", env: []string{"FAKE_REMOTE_BATCH_ENDS_AT=/check-permit"},
 			helper: none, staged: true, check: false, detail: fmt.Sprintf(noCheck, 90)},
 		{name: "the check leaves an empty report", report: "empty", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=126"},
-			helper: checked, staged: true, check: false, detail: fmt.Sprintf(emptyReport, 126)},
+			helper: checked, staged: true, check: nil, detail: fmt.Sprintf(emptyReport, 126)},
 		{name: "an empty report cannot be fetched", report: "empty", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=126", "FAKE_SCP_FETCH_FAIL_ON=" + report},
-			helper: checked, staged: true, check: false, detail: fmt.Sprintf(noReport, 126)},
+			helper: checked, staged: true, check: nil, detail: fmt.Sprintf(noReport, 126)},
 		{name: "the check passes with an empty report", report: "empty",
 			helper: checked, staged: true, check: true, checkExit: 0.0, detail: fmt.Sprintf(emptyReport, 0)},
 		{name: "the connection ends during the check", report: "empty", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=255"},
@@ -1050,6 +1066,10 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveEarlyStopRecordsOnlyWhatRa
 			helper: checked, staged: true, check: true, checkExit: 0.0, detail: fmt.Sprintf(noListing, 0)},
 		{name: "the host stops answering before the report of a failed batch is fetched", report: "blocker", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=1", "FAKE_SSH_FAIL_ON_SCRIPT=" + question, "FAKE_SCP_FETCH_FAIL_ON=" + report},
 			helper: checked, staged: true, check: nil, detail: fmt.Sprintf(noReport, 1)},
+		{name: "the host does not take the upload for apply", env: []string{afterCheck, "FAKE_SSH_FAIL_ON_SCRIPT=" + uploadFolder},
+			helper: checked, staged: true, check: true, checkExit: 0.0, detail: noUploadFolder},
+		{name: "the upload for apply stops half way", env: []string{afterCheck, "FAKE_SCP_UPLOAD_FAIL_ON=/payload"},
+			helper: checked, staged: true, check: true, checkExit: 0.0, detail: noUpload},
 		{name: "sudo refuses the apply batch", env: []string{afterCheck, "FAKE_REMOTE_SUDO_PREFLIGHT_EXIT=1"},
 			helper: checked, staged: true, check: true, checkExit: 0.0, sudoUnavailable: true, detail: refusedApply},
 		{name: "sudo refuses the apply batch and the host stops answering", env: []string{afterCheck, "FAKE_REMOTE_SUDO_PREFLIGHT_EXIT=1", "FAKE_SSH_FAIL_ON_SCRIPT=" + question},
@@ -1066,6 +1086,8 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveEarlyStopRecordsOnlyWhatRa
 			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 255.0, kept: true, detail: unseenSummary},
 		{name: "the connection ends after apply", env: []string{"FAKE_REMOTE_APPLY_EXIT=255"},
 			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 255.0},
+		{name: "an empty summary cannot be fetched", report: "empty summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=1", "FAKE_SCP_FETCH_FAIL_ON=" + filepath.Base(summary)},
+			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 1.0, kept: true, detail: unfetchedSummary},
 		{name: "apply stops before it writes its summary", report: "no summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=1"},
 			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 1.0, detail: noSummary},
 	} {
@@ -1087,6 +1109,11 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveEarlyStopRecordsOnlyWhatRa
 			}
 			if tc.report != "no summary" {
 				writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			}
+			if tc.report == "empty summary" {
+				if err := os.Truncate(applySummaryPath, 0); err != nil {
+					t.Fatal(err)
+				}
 			}
 			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
 			outputDir := filepath.Join(tmpDir, "output")
@@ -1117,7 +1144,7 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveEarlyStopRecordsOnlyWhatRa
 					t.Errorf("the staging record says %s=%v, want %v", field, got, value)
 				}
 			}
-			if got, want := strings.Contains(string(output), "apply started; nothing was deployed\n"), strings.HasSuffix(tc.detail, "apply started"); got != want {
+			if got, want := strings.Contains(string(output), "nothing was deployed"), strings.HasSuffix(tc.detail, "apply started"); got != want {
 				t.Errorf("the run says that nothing was deployed: %v, want %v", got, want)
 			}
 			if _, err := os.Stat(fakeRemotePath(h.remoteRoot, remoteAlphaESBinaryDeploymentStageDefaultStagingRoot+"/early-stop")); !os.IsNotExist(err) {

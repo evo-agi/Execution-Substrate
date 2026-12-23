@@ -1785,8 +1785,9 @@ EOF
 # exit status 0 shows that it did all three. After any other end, what it
 # left on the host shows how far it got: it writes the listing once every
 # file is staged, and the report is the check's. A batch whose connection
-# broke, which is ssh's exit status 255, may still run. What the host does
-# not show stays unknown. Fails when the run cannot go on to judge the report.
+# broke, which is ssh's exit status 255, may still run, and so may one whose
+# ssh a signal ended (128 and up). What the host does not show stays unknown.
+# Fails when the run cannot go on to judge the report.
 remote_alpha_deploy_es_binaries_stage_record_interactive_check() {
   local batch_status=$1
   local stage_stat_path=$2
@@ -1803,7 +1804,12 @@ remote_alpha_deploy_es_binaries_stage_record_interactive_check() {
     fi
     case "$(remote_alpha_deploy_es_binaries_stage_remote_file_state "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGE_STAT_ARTIFACT_PATH}")" in
       present | empty) REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_OCCURRED="true" ;;
-      absent) REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_OCCURRED="false" ;;
+      absent)
+        # A batch that may still run may still stage the rest.
+        if ((batch_status < 128)); then
+          REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_OCCURRED="false"
+        fi
+        ;;
     esac
     remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "${ended} before the check-only helper started"
     return 1
@@ -1832,11 +1838,12 @@ remote_alpha_deploy_es_binaries_stage_record_interactive_check() {
     report_state="empty"
     remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "staged ES binary deployment helper left an empty check-only report; ${ended}"
   fi
+  # Without either proof the check stays unknown: the batch gave up its
+  # permit, and nothing shows whether sudo refused the helper or the helper
+  # ended before it wrote a report.
   if [[ "${batch_status}" == "0" || "${report_state}" == "present" ]]; then
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_RAN="true"
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE="${batch_status}"
-  elif [[ "${batch_status}" != "255" && "${report_state}" != "unknown" ]]; then
-    REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_RAN="false"
   fi
   [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_WRAPPER_TOOLING_ERROR}" != "true" ]]
 }

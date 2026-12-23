@@ -858,6 +858,8 @@ verify_es_staging_invariant() {
       ;;
   esac
 
+  # The Mac's own bash, 3.2, reads this program as shell words (see the top of
+  # bringup.sh), so no quote may stand alone in it, not even in a comment.
   if ! roots_output="$(python3 -I -X utf8 - "${config_path}" 2>/dev/null <<'PY'
 import json
 import pathlib
@@ -876,11 +878,11 @@ if not results_root.strip():
 # ES reads these paths with white space around them in one place and without
 # it in another, so no folder made or mounted here would serve both. The
 # other characters are the ones es_state_dir_host_check.py refuses in
-# state.dir, for the same reasons: a control character would end or garble a
-# mount's line, docker run -v reads a colon as a separator, and Python and ES
-# read a lone surrogate or U+FFFD differently. The refusal goes to standard
-# output, which the caller prints; anything else that fails here leaves it
-# empty.
+# state.dir, for the same reasons: a control character would end or garble
+# the line of a mount, docker run -v reads a colon as a separator, and Python
+# and ES read a lone surrogate or U+FFFD differently. The refusal goes to
+# standard output, which the caller prints; anything else that fails here
+# leaves it empty.
 for name, path in (
     ("staging_root_dir", staging_root),
     ("results_root_dir", results_root),
