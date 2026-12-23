@@ -255,7 +255,14 @@ var retirementSentences = map[string][]string{
 }
 
 func TestDocsKeepTheRetirementSentences(t *testing.T) {
-	for path, sentences := range retirementSentences {
+	assertKeepsSentences(t, retirementSentences)
+}
+
+// assertKeepsSentences fails for each listed sentence or table row that its
+// document has less often than the list does.
+func assertKeepsSentences(t *testing.T, kept map[string][]string) {
+	t.Helper()
+	for path, sentences := range kept {
 		document := compactText(mustRead(t, path))
 		want := map[string]int{}
 		for _, sentence := range sentences {
