@@ -38,6 +38,8 @@ func TestBoundedResponseAcquisitionCoversFixedChunkedDishonestAndTruncatedBodies
 		wantError     error
 	}{
 		{name: "fixed exact", contentLength: 4, body: "1234", want: "1234"},
+		{name: "fixed empty", contentLength: 0, body: "", want: ""},
+		{name: "zero length with body", contentLength: 0, body: "1", wantError: errBoundedResponseLengthMismatch},
 		{name: "chunked exact", contentLength: -1, body: "1234", want: "1234"},
 		{name: "chunked plus one", contentLength: -1, body: "12345", wantError: errBoundedResponseTooLarge},
 		{name: "dishonest surplus", contentLength: 3, body: "1234", wantError: errBoundedResponseLengthMismatch},
@@ -74,6 +76,84 @@ func TestBoundedResponseAcquisitionRejectsOversizedContentLengthBeforeRead(t *te
 	}
 }
 
+type byteCountedBody struct {
+	reader io.Reader
+	bytes  int
+}
+
+func (body *byteCountedBody) Read(buffer []byte) (int, error) {
+	n, err := body.reader.Read(buffer)
+	body.bytes += n
+	return n, err
+}
+
+func (*byteCountedBody) Close() error { return nil }
+
+func TestBoundedResponseAcquisitionReadsAtMostOneBytePastLimit(t *testing.T) {
+	body := &byteCountedBody{reader: strings.NewReader(strings.Repeat("x", 100))}
+	if _, err := readBoundedResponseBody(&http.Response{Body: body, ContentLength: -1}, 4); !errors.Is(err, errBoundedResponseTooLarge) {
+		t.Fatalf("expected oversized chunked refusal, got %v", err)
+	}
+	if body.bytes != 5 {
+		t.Fatalf("oversized chunked body read %d bytes, want 5", body.bytes)
+	}
+}
+
+type readErrorBody struct{ err error }
+
+func (body readErrorBody) Read([]byte) (int, error) { return 0, body.err }
+func (readErrorBody) Close() error                  { return nil }
+
+func TestBoundedResponseAcquisitionRejectsUnavailableBodyInvalidLimitAndReadFailure(t *testing.T) {
+	if _, err := readBoundedResponseBody(nil, 4); err == nil {
+		t.Fatal("expected nil response refusal")
+	}
+	if _, err := readBoundedResponseBody(&http.Response{ContentLength: 0}, 4); err == nil {
+		t.Fatal("expected unavailable body refusal")
+	}
+	readErr := errors.New("read failed")
+	if _, err := readBoundedResponseBody(&http.Response{
+		Body:          readErrorBody{err: readErr},
+		ContentLength: -1,
+	}, 4); !errors.Is(err, readErr) {
+		t.Fatalf("read failure = %v, want %v", err, readErr)
+	}
+	if _, err := readBoundedResponseBody(&http.Response{
+		Body:          io.NopCloser(strings.NewReader("")),
+		ContentLength: 0,
+	}, -1); err == nil || boundedResponseTooLarge(err) || errors.Is(err, errBoundedResponseLengthMismatch) {
+		t.Fatalf("expected invalid limit refusal, got %v", err)
+	}
+	if payload, err := readBoundedResponseBody(&http.Response{
+		Body:          io.NopCloser(strings.NewReader("")),
+		ContentLength: 0,
+	}, 0); err != nil || len(payload) != 0 {
+		t.Fatalf("empty body at zero limit = %q, %v", payload, err)
+	}
+}
+
+func TestResourceLimitArithmeticHelpers(t *testing.T) {
+	for _, test := range []struct {
+		current, amount, limit int64
+		want                   int64
+		ok                     bool
+	}{
+		{0, 0, 0, 0, true},
+		{0, 4, 4, 4, true},
+		{3, 0, 3, 3, true},
+		{4, 1, 4, 4, false},
+		{5, 0, 4, 5, false},
+		{-1, 0, 4, -1, false},
+		{0, -1, 4, 0, false},
+	} {
+		got, ok := addWithinLimit(test.current, test.amount, test.limit)
+		if got != test.want || ok != test.ok {
+			t.Errorf("addWithinLimit(%d, %d, %d) = %d, %t, want %d, %t",
+				test.current, test.amount, test.limit, got, ok, test.want, test.ok)
+		}
+	}
+}
+
 func TestResourceLimitLedgerConstantsAndAggregateCeiling(t *testing.T) {
 	tests := []struct {
 		name string
@@ -82,6 +162,9 @@ func TestResourceLimitLedgerConstantsAndAggregateCeiling(t *testing.T) {
 	}{
 		{name: "dependency JSON", got: maxDependencyJSONResponseBytes, want: 256 << 10},
 		{name: "policy payload", got: maxAdmissionPolicyPayloadBytes, want: 256 << 10},
+		{name: "policy static-script text", got: maxAdmissionPolicyStaticScriptTextBytes, want: 64 << 10},
+		{name: "policy static-script entries", got: maxAdmissionPolicyStaticScriptEntries, want: 64},
+		{name: "policy decoded archive", got: maxAdmissionPolicyDecodedArchiveBytes, want: 16 << 20},
 		{name: "primary payload", got: maxPrimaryPayloadBytes, want: 32 << 20},
 		{name: "mount compressed per component", got: maxRuntimeMountBytes, want: 8 << 20},
 		{name: "mount compressed aggregate", got: maxRuntimeMountTotalBytes, want: 32 << 20},

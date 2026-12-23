@@ -32,14 +32,43 @@ func TestRuntimeIdentityHandoffUsesCanonicalEndpointDiscovery(t *testing.T) {
 	}
 }
 
+func TestRuntimeIdentityHandoffUsesDocumentedPathsAndDefaultsMissingRunID(t *testing.T) {
+	const runID = "run-0123456789abcdef"
+	handoff := runtimeIdentityHandoffForRun(runID)
+	if handoff.endpointEnvKey != "EXEC_WORKLOAD_IDENTITY_ENDPOINT" ||
+		handoff.endpointURI != "unix:///run/es-runtime-identity/"+runID+"/endpoint" ||
+		handoff.endpointPath() != "/run/es-runtime-identity/"+runID+"/endpoint" ||
+		handoff.workspaceDir() != "/run/es-runtime-identity/"+runID ||
+		handoff.internalDir() != "/run/es-runtime-identity/"+runID+"/internal" ||
+		handoff.spireSocketPath() != "/run/es-runtime-identity/"+runID+"/internal/spire-agent.sock" ||
+		handoff.spireSourceDirPath() != "/run/es-runtime-identity/"+runID+"/internal/source" {
+		t.Fatalf("unexpected runtime identity handoff %+v", handoff)
+	}
+	if runtimeIdentityHandoffForRun("  "+runID+"\t") != handoff {
+		t.Fatal("runtime identity handoff did not trim the run ID")
+	}
+	current := currentRuntimeIdentityHandoff()
+	for _, missing := range []string{"", "   "} {
+		if got := runtimeIdentityHandoffForRun(missing); got != current ||
+			got.endpointURI != "unix:///run/es-runtime-identity/current/endpoint" {
+			t.Fatalf("missing run ID %q gave %+v, want current handoff %+v", missing, got, current)
+		}
+	}
+	if got := (runtimeIdentityHandoff{endpointURI: " unix:///run/es-runtime-identity/run-x/endpoint "}).endpointPath(); got != "/run/es-runtime-identity/run-x/endpoint" {
+		t.Fatalf("padded endpoint URI path = %q", got)
+	}
+}
+
 func TestValidateReservedRuntimePathsRejectsRuntimeIdentityWorkspaceOverlap(t *testing.T) {
 	handoff := runtimeIdentityHandoffForRun("run-0123456789abcdef")
 	testCases := []string{
 		runtimeIdentityWorkspaceRoot,
+		"/run",
 		handoff.workspaceDir(),
 		handoff.endpointPath(),
 		handoff.internalDir(),
 		handoff.spireSocketPath(),
+		" " + runtimeIdentityWorkspaceRoot + " ",
 	}
 
 	for _, targetPath := range testCases {
@@ -54,7 +83,7 @@ func TestValidateReservedRuntimePathsRejectsRuntimeIdentityWorkspaceOverlap(t *t
 }
 
 func TestValidateReservedRuntimePathsAllowsCallerRuntimeMountSubtree(t *testing.T) {
-	err := ValidateReservedRuntimePaths([]string{"/execution/mounts/config"})
+	err := ValidateReservedRuntimePaths([]string{"", "   ", "/execution/mounts/config"})
 	if err != nil {
 		t.Fatalf("expected caller mount subtree to remain allowed, got %v", err)
 	}

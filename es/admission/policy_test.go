@@ -17,21 +17,25 @@ func TestAdmissionPolicyDecisionShapeRecordsSafeMetadataOnly(t *testing.T) {
 	allow := AllowAdmissionPolicyDecision(
 		AdmissionPolicyInputInvocationArgv,
 		AdmissionPolicyInputInvocationArgv,
+		AdmissionPolicyInputClass("   "),
 		AdmissionPolicyInputRuntimeProfileMetadata,
 	)
 	if !allow.Allow {
 		t.Fatal("expected allow decision")
 	}
-	if len(allow.InspectedInputClasses) != 2 {
-		t.Fatalf("expected deduplicated inspected input classes, got %d", len(allow.InspectedInputClasses))
-	}
+	assertAdmissionPolicyInputClasses(t, allow.InspectedInputClasses,
+		AdmissionPolicyInputInvocationArgv,
+		AdmissionPolicyInputRuntimeProfileMetadata,
+	)
 
 	fixture := selectedPatternFixtureText()
 	deny := DenyAdmissionPolicyDecision(
 		selectedDestructiveShellCommandPolicyID,
 		AdmissionPolicyReasonCode(codeDestructiveShellCommandDenied),
-		selectedDestructiveShellCommandMessage,
+		"  "+selectedDestructiveShellCommandMessage+"\n",
 		AdmissionPolicyInputStaticScriptPayloadText,
+		AdmissionPolicyInputStaticScriptPayloadText,
+		AdmissionPolicyInputClass(" \t "),
 		AdmissionPolicyInputPayloadDigestAndByteCount,
 	)
 	if deny.Allow {
@@ -46,8 +50,38 @@ func TestAdmissionPolicyDecisionShapeRecordsSafeMetadataOnly(t *testing.T) {
 	if deny.SafeMessage != selectedDestructiveShellCommandMessage {
 		t.Fatalf("unexpected safe message %q", deny.SafeMessage)
 	}
+	assertAdmissionPolicyInputClasses(t, deny.InspectedInputClasses,
+		AdmissionPolicyInputStaticScriptPayloadText,
+		AdmissionPolicyInputPayloadDigestAndByteCount,
+	)
 	decisionPayload := mustMarshalAdmissionTestJSON(t, deny)
 	assertOmitsPolicyFixture(t, decisionPayload, fixture)
+}
+
+func TestAdmissionPolicyContractIdentifiersMatchTheDocumentedValues(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"destructive policy ID", string(selectedDestructiveShellCommandPolicyID), "execution-substrate.admission.selected-destructive-shell-command/v1"},
+		{"destructive reason code", codeDestructiveShellCommandDenied, "destructive_shell_command_denied"},
+		{"destructive message", selectedDestructiveShellCommandMessage, "destructive shell command denied by admission policy"},
+		{"configured policy ID", string(configuredStaticScriptLiteralDenyPolicyID), "execution-substrate.admission.configured-static-script-literal-deny/v1"},
+		{"configured reason code", codeConfiguredStaticScriptDenied, "configured_static_script_content_denied"},
+		{"configured message", configuredStaticScriptLiteralDenyMessage, "static script content denied by admission policy"},
+		{"input unavailable code", codeAdmissionPolicyInputUnavailable, "admission_policy_input_unavailable"},
+		{"input unavailable message", admissionPolicyInputUnavailableMessage, "admission policy input unavailable"},
+		{"input class invocation argv", string(AdmissionPolicyInputInvocationArgv), "invocation_argv"},
+		{"input class artifact evidence metadata", string(AdmissionPolicyInputArtifactEvidenceMetadata), "artifact_evidence_metadata"},
+		{"input class runtime profile metadata", string(AdmissionPolicyInputRuntimeProfileMetadata), "runtime_profile_metadata"},
+		{"input class payload digest and byte count", string(AdmissionPolicyInputPayloadDigestAndByteCount), "payload_digest_and_byte_count"},
+		{"input class static script payload text", string(AdmissionPolicyInputStaticScriptPayloadText), "static_script_payload_text"},
+	} {
+		if test.got != test.want {
+			t.Errorf("%s = %q, want %q", test.name, test.got, test.want)
+		}
+	}
 }
 
 func TestSelectedStaticScriptPolicyAllowsBenignAndDeniesSelectedPattern(t *testing.T) {
@@ -73,9 +107,39 @@ func TestSelectedStaticScriptPolicyAllowsBenignAndDeniesSelectedPattern(t *testi
 		denied.SafeMessage != selectedDestructiveShellCommandMessage {
 		t.Fatalf("unexpected safe denial metadata id=%q code=%q message=%q", denied.PolicyID, denied.ReasonCode, denied.SafeMessage)
 	}
+	assertAdmissionPolicyInputClasses(t, denied.InspectedInputClasses,
+		AdmissionPolicyInputArtifactEvidenceMetadata,
+		AdmissionPolicyInputPayloadDigestAndByteCount,
+		AdmissionPolicyInputStaticScriptPayloadText,
+	)
 	assertOmitsPolicyFixture(t, denied.SafeMessage, selectedFixture)
 	decisionPayload := mustMarshalAdmissionTestJSON(t, denied)
 	assertOmitsPolicyFixture(t, decisionPayload, selectedFixture)
+}
+
+func TestSelectedDestructiveShellPolicyMatchesQuotesSeparatorsAndReverseFlag(t *testing.T) {
+	for _, text := range []string{
+		"rm -fr /",
+		`"rm" '-rf' "/"`,
+		`rm "" -rf /`,
+		"rm -rf /",
+		"echo hi && rm -rf /",
+	} {
+		if !hasSelectedDestructiveShellPattern(text) {
+			t.Errorf("selected pattern not detected in %q", text)
+		}
+	}
+	for _, separator := range ";&|(){}[]<>" {
+		text := "rm" + string(separator) + "-rf" + string(separator) + "/"
+		if !hasSelectedDestructiveShellPattern(text) {
+			t.Errorf("selected pattern not detected across separator %q", separator)
+		}
+	}
+	for _, text := range []string{"rm -rf /tmp/scratch", "rm -rf"} {
+		if hasSelectedDestructiveShellPattern(text) {
+			t.Errorf("selected pattern matched %q", text)
+		}
+	}
 }
 
 func TestConfiguredStaticScriptLiteralDenyPolicyAllowsBenignPayload(t *testing.T) {
@@ -124,6 +188,21 @@ func TestConfiguredStaticScriptLiteralDenyPolicyTreatsRegexLikeEntryAsLiteral(t 
 		t.Fatal("expected exact regex-looking literal text to be denied")
 	}
 	assertOmitsPolicyFixture(t, exactLiteral.SafeMessage, regexLookingLiteral)
+}
+
+func TestConfiguredStaticScriptLiteralDenyPolicyKeepsEmptyLiteralInertAndChecksAllEntries(t *testing.T) {
+	blankLiteral := configuredStaticScriptLiteralDenyPolicyForTest("")
+	if decision := blankLiteral.Evaluate(context.Background(), newStaticScriptPolicyContext(benignPolicyFixtureText())); !decision.Allow {
+		t.Fatalf("empty configured literal denied benign text: %+v", decision)
+	}
+	multiple := configuredStaticScriptLiteralDenyPolicy{entries: []configuredStaticScriptLiteralDenyEntry{
+		{id: "other", literal: "not-present"},
+		{id: "marker", literal: configuredPolicyFixtureMarker()},
+	}}
+	if decision := multiple.Evaluate(context.Background(), newStaticScriptPolicyContext("echo "+configuredPolicyFixtureMarker())); decision.Allow ||
+		decision.PolicyID != configuredStaticScriptLiteralDenyPolicyID {
+		t.Fatalf("later configured literal entry was missed: %+v", decision)
+	}
 }
 
 func TestConfiguredStaticScriptLiteralDenyPolicyIsBuiltFromESAdminConfigOnly(t *testing.T) {
@@ -199,6 +278,23 @@ func TestAdmissionPolicyPayloadInputFailsSafelyWhenOversizedOrMalformed(t *testi
 	if _, err := staticScriptPayloadTextForAdmissionPolicy(unsafe); err == nil || err.Code != codeAdmissionPolicyInputUnavailable {
 		t.Fatalf("expected unsafe static-script archive path to fail safely, got %+v", err)
 	}
+
+	for _, test := range []struct {
+		name  string
+		files map[string][]byte
+	}{
+		{"missing entrypoint", map[string][]byte{"support/data": []byte("data")}},
+		{"nul text", map[string][]byte{staticScriptEntrypointName: []byte("echo\x00before")}},
+		{"invalid utf8", map[string][]byte{staticScriptEntrypointName: []byte{0xff, 0xfe}}},
+	} {
+		payload := buildAdmissionPolicyStaticScriptArchive(t, test.files)
+		if _, err := staticScriptPayloadTextForAdmissionPolicy(payload); err == nil || err.Code != codeAdmissionPolicyInputUnavailable {
+			t.Errorf("%s: expected unavailable error, got %+v", test.name, err)
+		}
+	}
+	if _, err := staticScriptPayloadTextForAdmissionPolicy(nil); err == nil || err.Code != codeAdmissionPolicyInputUnavailable {
+		t.Fatalf("expected empty static-script payload to fail safely, got %+v", err)
+	}
 }
 
 func TestAdmissionPolicyPayloadInputDoesNotDecodeNestedArchives(t *testing.T) {
@@ -249,6 +345,105 @@ func TestAdmissionPolicyFetchesPayloadThroughExplicitPayloadDigest(t *testing.T)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Payload.Digest+":bytes", 1)
 	if len(arsCalls) != 1 {
 		t.Fatalf("expected only explicit payload digest read, got %d ARS calls", len(arsCalls))
+	}
+}
+
+func TestAdmissionPolicyEnforcementSuppliesOnlyRequiredInputs(t *testing.T) {
+	text := benignPolicyFixtureText()
+	scriptArchive := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(text),
+	})
+	opaque := []byte("opaque payload bytes")
+	for _, test := range []struct {
+		name      string
+		classes   []AdmissionPolicyInputClass
+		served    []byte
+		fetched   bool
+		byteCount int64
+		text      string
+		present   bool
+	}{
+		{
+			name: "static script payload text",
+			classes: []AdmissionPolicyInputClass{
+				AdmissionPolicyInputArtifactEvidenceMetadata,
+				AdmissionPolicyInputStaticScriptPayloadText,
+			},
+			served: scriptArchive, fetched: true, byteCount: int64(len(scriptArchive)), text: text, present: true,
+		},
+		{
+			name:    "payload digest and byte count only",
+			classes: []AdmissionPolicyInputClass{AdmissionPolicyInputPayloadDigestAndByteCount},
+			served:  opaque, fetched: true, byteCount: int64(len(opaque)),
+		},
+		{
+			name:    "static script text only",
+			classes: []AdmissionPolicyInputClass{AdmissionPolicyInputStaticScriptPayloadText},
+			served:  scriptArchive, fetched: true, byteCount: int64(len(scriptArchive)), text: text, present: true,
+		},
+		{
+			name:    "metadata only",
+			classes: []AdmissionPolicyInputClass{AdmissionPolicyInputArtifactEvidenceMetadata},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newPreparedArtifactFixture(t).withPayload(t, test.served)
+			recorder := &admissionPolicyTestStub{
+				required: test.classes,
+				decision: AllowAdmissionPolicyDecision(test.classes...),
+			}
+			arsCalls := 0
+			service := &Service{admissionPolicyEvaluator: recorder}
+			service.arsClient = newArtifactRegistryTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				arsCalls++
+				if r.URL.Path != "/v1/blobs/"+fixture.discovery.Payload.Digest+":bytes" {
+					t.Fatalf("unexpected admission policy ARS path %q", r.URL.Path)
+				}
+				_, _ = w.Write(test.served)
+			}))
+			request := PrepareRequest{Invocation: ArtifactInvocation{
+				Argv:           []string{"run"},
+				ArtifactDigest: " " + fixture.discovery.Artifact.ArtifactDigest + " ",
+				Annotations:    map[string]string{runtimeProfileAnnotationKey: " " + runtimeProfileControlPlaneNormalShell + "\t"},
+			}}
+			artifact := preparedArtifact{
+				payloadDigest:  fixture.discovery.Payload.Digest,
+				manifest:       Manifest{ArtifactType: " static-script "},
+				targetPlatform: " docker ",
+				networkAccess:  true,
+			}
+			payloadBytes, fetched, err := service.enforceAdmissionPolicy(context.Background(), request, artifact)
+			if err != nil {
+				t.Fatalf("enforce admission policy: %+v", err)
+			}
+			if fetched != test.fetched || len(payloadBytes) != len(test.served) ||
+				(test.fetched && !bytes.Equal(payloadBytes, test.served)) {
+				t.Fatalf("payload = %d bytes fetched=%t, want %d bytes fetched=%t",
+					len(payloadBytes), fetched, len(test.served), test.fetched)
+			}
+			if test.fetched && arsCalls != 1 || !test.fetched && arsCalls != 0 {
+				t.Fatalf("ARS payload calls = %d, fetched=%t", arsCalls, test.fetched)
+			}
+			if len(recorder.contexts) != 1 {
+				t.Fatalf("evaluator observed %d contexts", len(recorder.contexts))
+			}
+			got := recorder.contexts[0]
+			if got.InvocationArgv[0] != "run" || got.ArtifactDigest != fixture.discovery.Artifact.ArtifactDigest ||
+				got.PayloadDigest != fixture.discovery.Payload.Digest || got.PayloadByteCount != test.byteCount ||
+				got.ArtifactType != "static-script" || got.RuntimeProfileName != runtimeProfileControlPlaneNormalShell ||
+				got.TargetPlatform != "docker" || !got.NetworkAccess ||
+				got.StaticScriptPayloadText != test.text || got.StaticScriptPayloadTextPresent != test.present {
+				t.Fatalf("policy context = %+v", got)
+			}
+			request.Invocation.Argv[0] = "changed-after-evaluation"
+			if got.InvocationArgv[0] != "run" {
+				t.Fatalf("policy context aliases the request argv: %q", got.InvocationArgv[0])
+			}
+			got.InvocationArgv[0] = "changed-context"
+			if request.Invocation.Argv[0] != "changed-after-evaluation" {
+				t.Fatalf("request argv aliases the policy context: %q", request.Invocation.Argv[0])
+			}
+		})
 	}
 }
 
@@ -320,6 +515,21 @@ func configuredStaticScriptLiteralDenyPolicyForTest(literal string) configuredSt
 			},
 		},
 	}
+}
+
+type admissionPolicyTestStub struct {
+	required []AdmissionPolicyInputClass
+	decision AdmissionPolicyDecision
+	contexts []AdmissionPolicyContext
+}
+
+func (stub *admissionPolicyTestStub) RequiredInputClasses(AdmissionPolicyContext) []AdmissionPolicyInputClass {
+	return stub.required
+}
+
+func (stub *admissionPolicyTestStub) Evaluate(_ context.Context, ctx AdmissionPolicyContext) AdmissionPolicyDecision {
+	stub.contexts = append(stub.contexts, ctx)
+	return stub.decision
 }
 
 func configureConfiguredStaticScriptLiteralDenyService(service *Service, literal string) {
