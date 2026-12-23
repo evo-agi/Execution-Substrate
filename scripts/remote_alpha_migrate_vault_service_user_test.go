@@ -281,12 +281,28 @@ esac
 exit 1
 `, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.VaultConfigPath, fixture.ServiceUnitPath))
 
+	// The stand-in takes the URL only from --url and refuses any argument that
+	// is not a known option or its value.
 	writeExecutable(t, dir, "curl", `#!/bin/sh
+if [ -n "${REMOTE_ALPHA_TEST_CURL_ARGS_LOG_PATH:-}" ]; then
+  { printf '%s\n' "$@"; echo "end of call"; } >> "${REMOTE_ALPHA_TEST_CURL_ARGS_LOG_PATH}"
+fi
 url=""
-for arg in "$@"; do
-  case "$arg" in
-    http://*|https://*)
-      url="$arg"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --fail-with-body|--silent|--show-error)
+      shift
+      ;;
+    --proto|--cacert|--cert|--key)
+      shift 2
+      ;;
+    --url)
+      url="$2"
+      shift 2
+      ;;
+    *)
+      echo "unexpected curl argument: $1" >&2
+      exit 2
       ;;
   esac
 done

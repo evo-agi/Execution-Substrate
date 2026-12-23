@@ -120,7 +120,7 @@ exit 2
 	writeExecutable(t, dir, "chown", esConfigTLSPrepMutationScript("chown", ""))
 	writeExecutable(t, dir, "chmod", esConfigTLSPrepMutationScript("chmod", ""))
 	writeExecutable(t, dir, "systemctl", fmt.Sprintf(`#!/bin/sh
-case "$1" in
+`+serviceConfigLockHeldAtRestart(esConfigPath)+`case "$1" in
   restart)
     if [ "${REMOTE_ALPHA_TEST_FORBID_MUTATIONS:-false}" = "true" ]; then
       echo "systemctl restart should not be called in check-only mode" >&2
@@ -239,9 +239,10 @@ func esConfigTLSPrepExpectedSliceShell(binaryPath, configPath, healthcheckEnvPat
 remote_alpha_es_config_tls_prep_expected_binary_path=%q
 remote_alpha_es_config_tls_prep_expected_config_path=%q
 remote_alpha_es_config_tls_prep_expected_healthcheck_env_path=%q
+remote_alpha_es_config_tls_prep_expected_user_identity_lock_path=%q
 remote_alpha_es_config_tls_prep_expected_service_unit_path=%q
 remote_alpha_es_config_tls_prep_expected_tls_dir=%q
-`, binaryPath, configPath, healthcheckEnvPath, unitPath, tlsDir)
+`, binaryPath, configPath, healthcheckEnvPath, serviceConfigLockPath(configPath), unitPath, tlsDir)
 }
 
 func slicesContain(values []string, want string) bool {

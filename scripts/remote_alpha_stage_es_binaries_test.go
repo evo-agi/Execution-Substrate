@@ -896,6 +896,107 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id in
 	}
 }
 
+// With --apply the wrapper runs root's apply also when check-only found the
+// binaries in place: that apply is what looks at the running ES. The wrapper
+// passes only when it does, and fetches its summary either way.
+func TestRemoteAlphaESBinaryDeploymentStageApplyRunsWithTheBinariesInPlace(t *testing.T) {
+	t.Parallel()
+	for _, interactive := range []bool{false, true} {
+		for _, applyFails := range []bool{false, true} {
+			t.Run(fmt.Sprintf("interactive %v, apply fails %v", interactive, applyFails), func(t *testing.T) {
+				t.Parallel()
+				tmpDir := t.TempDir()
+				checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+				applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+				report := goodESBinaryDeploymentStageCheckOnlyReport()
+				nestedMap(t, report, "plan")["deployment_needed"] = false
+				report["warnings"] = []any{}
+				report["overall_classification"] = "pass"
+				writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, report)
+				writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+				h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+				outputDir := filepath.Join(tmpDir, "output")
+				var args string
+				if interactive {
+					args = "--interactive-sudo"
+				}
+				var extraEnv []string
+				if applyFails {
+					extraEnv = append(extraEnv, "FAKE_REMOTE_APPLY_EXIT=1")
+				}
+				output, err := runSourcedESBinaryDeploymentHelper(t, h.env(extraEnv...), fmt.Sprintf(`
+remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
+  local payload_dir=$1
+`+esBinaryStageFakeScripts+`  mkdir -p "$payload_dir"
+  for name in es es-runtime-support esconfigcheck agsconfigcheck egsconfigcheck; do
+    printf '%%s\n' "$name" > "$payload_dir/$name"
+    chmod 0755 "$payload_dir/$name"
+  done
+  printf '{}\n' > "$payload_dir/build-provenance.json"
+}
+remote_alpha_deploy_es_binaries_stage_run_remote_batch_with_tty() {
+  local script=$1
+  shift
+  remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" "$@"
+}
+remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id in-place-run --apply --output-dir %q %s
+`, outputDir, args))
+				if (err != nil) != applyFails {
+					t.Fatalf("stage apply returned %v, want a failure only when root's apply fails\n%s", err, output)
+				}
+				record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+				if record["apply_ran"] != true {
+					t.Fatalf("the staging record says apply did not run: %v", record)
+				}
+				if got, want := readIfExists(filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName)), readIfExists(applySummaryPath); got != want {
+					t.Fatalf("the fetched summary is %q, want root's %q", got, want)
+				}
+			})
+		}
+	}
+}
+
+// A check-only that ends as a blocker still brings its report back with
+// --interactive-sudo, and the record names its exit status.
+func TestRemoteAlphaESBinaryDeploymentStageInteractiveCheckOnlyBlockerIsFetched(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+	report := goodESBinaryDeploymentStageCheckOnlyReport()
+	report["blockers"] = []any{map[string]any{"scope": "service_posture", "summary": "service is not active/running: failed/failed"}}
+	report["overall_classification"] = "blocker"
+	writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, report)
+	h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, filepath.Join(tmpDir, "no-apply-summary.json"))
+	outputDir := filepath.Join(tmpDir, "output")
+	output, err := runSourcedESBinaryDeploymentHelper(t, h.env("FAKE_REMOTE_CHECK_ONLY_EXIT=1"), fmt.Sprintf(`
+remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
+  local payload_dir=$1
+`+esBinaryStageFakeScripts+`  mkdir -p "$payload_dir"
+  for name in es es-runtime-support esconfigcheck agsconfigcheck egsconfigcheck; do
+    printf '%%s\n' "$name" > "$payload_dir/$name"
+    chmod 0755 "$payload_dir/$name"
+  done
+  printf '{}\n' > "$payload_dir/build-provenance.json"
+}
+remote_alpha_deploy_es_binaries_stage_run_remote_batch_with_tty() {
+  local script=$1
+  shift
+  remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" "$@"
+}
+remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id blocked-run --apply --interactive-sudo --output-dir %q
+`, outputDir))
+	if err == nil {
+		t.Fatalf("the stage step passed with a check-only blocker\n%s", output)
+	}
+	if got, want := readIfExists(filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageCheckOnlyArtifactName)), readIfExists(checkOnlyReportPath); got != want {
+		t.Fatalf("the fetched check-only report is %q, want %q\n%s", got, want, output)
+	}
+	record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+	if record["checker_ran"] != true || record["checker_exit_code"] != float64(1) || record["apply_ran"] != false {
+		t.Fatalf("staging record = %v", record)
+	}
+}
+
 // What the wrapper asks the host after a failed fetch, as the SSH user: a
 // regular file is present; nothing in a folder it can search is absent;
 // anything else (a link, a folder, a folder it cannot search, that is not

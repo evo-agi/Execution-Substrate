@@ -62,7 +62,7 @@ exit 2
 	writeExecutable(t, dir, "useradd", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "chown", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "systemctl", fmt.Sprintf(`#!/bin/sh
-case "$1" in
+`+serviceConfigLockHeldAtRestart(egsConfigPath)+`case "$1" in
   daemon-reload|restart|enable)
     exit 0
     ;;
@@ -188,6 +188,7 @@ func egsHardeningExpectedSliceShell(binaryPath, configPath, healthcheckEnvPath, 
 remote_alpha_egs_hardening_expected_binary_path=%q
 remote_alpha_egs_hardening_expected_config_path=%q
 remote_alpha_egs_hardening_expected_healthcheck_env_path=%q
+remote_alpha_egs_hardening_expected_user_identity_lock_path=%q
 remote_alpha_egs_hardening_expected_service_unit_path=%q
 remote_alpha_egs_hardening_expected_service_dropin_dir=%q
 remote_alpha_egs_hardening_expected_service_dropin_path=%q
@@ -197,7 +198,7 @@ remote_alpha_egs_hardening_expected_ags_config_path=%q
 remote_alpha_egs_hardening_expected_es_config_path=%q
 remote_alpha_egs_hardening_expected_bind_address=%q
 remote_alpha_egs_hardening_expected_port=%q
-`, binaryPath, configPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sharedTLSDir, tlsDir, agsConfigPath, esConfigPath, "127.0.0.1", "8443")
+`, binaryPath, configPath, healthcheckEnvPath, serviceConfigLockPath(configPath), unitPath, dropInDir, dropInPath, sharedTLSDir, tlsDir, agsConfigPath, esConfigPath, "127.0.0.1", "8443")
 }
 
 func TestRemoteAlphaEGSHardeningPassWritesSummaryAndDropIn(t *testing.T) {

@@ -19,6 +19,11 @@ type esBinaryDeploymentFixture struct {
 	HealthEnvPath    string
 	ServiceUnitPath  string
 	MutationLogPath  string
+	// ProcRoot stands in for /proc. ProcExePath is the exe link of the fake
+	// es.service's main process there; it leads to LiveESBinaryPath, as for
+	// an ES that runs whatever that file holds.
+	ProcRoot    string
+	ProcExePath string
 	// ConfigCheckLog holds one line per run of a payload config check:
 	// its name and the config it judged.
 	ConfigCheckLog string
@@ -67,7 +72,8 @@ remote_alpha_deploy_es_binaries_expected_runtime_support_path=%q
 remote_alpha_deploy_es_binaries_expected_config_path=%q
 remote_alpha_deploy_es_binaries_expected_healthcheck_env_path=%q
 remote_alpha_deploy_es_binaries_expected_service_unit_path=%q
-`, f.RepoRoot, f.LiveESBinaryPath, f.LiveRuntimePath, f.ConfigPath, f.HealthEnvPath, f.ServiceUnitPath)
+remote_alpha_deploy_es_binaries_proc_root=%q
+`, f.RepoRoot, f.LiveESBinaryPath, f.LiveRuntimePath, f.ConfigPath, f.HealthEnvPath, f.ServiceUnitPath, f.ProcRoot)
 }
 
 func setupESBinaryDeploymentFixture(t *testing.T, tmpDir string) esBinaryDeploymentFixture {
@@ -81,12 +87,15 @@ func setupESBinaryDeploymentFixture(t *testing.T, tmpDir string) esBinaryDeploym
 	healthEnvPath := filepath.Join(tmpDir, "config", "healthcheck.env")
 	serviceUnitPath := filepath.Join(tmpDir, "systemd", "es.service")
 	mutationLogPath := filepath.Join(tmpDir, "mutations.log")
+	procRoot := filepath.Join(tmpDir, "proc")
+	procExePath := filepath.Join(procRoot, "4242", "exe")
 
 	for _, dir := range []string{
 		payloadDir,
 		filepath.Dir(liveES),
 		filepath.Dir(configPath),
 		filepath.Dir(serviceUnitPath),
+		filepath.Dir(procExePath),
 	} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", dir, err)
@@ -134,6 +143,9 @@ echo "%s config accepted"
 	if err := os.WriteFile(liveES, []byte("old es live binary\n"), 0o755); err != nil {
 		t.Fatalf("write live es: %v", err)
 	}
+	if err := os.Symlink(liveES, procExePath); err != nil {
+		t.Fatalf("link the main process's exe: %v", err)
+	}
 	if err := os.WriteFile(liveRuntime, []byte("old runtime live binary\n"), 0o755); err != nil {
 		t.Fatalf("write live runtime support: %v", err)
 	}
@@ -168,6 +180,8 @@ echo "%s config accepted"
 		HealthEnvPath:    healthEnvPath,
 		ServiceUnitPath:  serviceUnitPath,
 		MutationLogPath:  mutationLogPath,
+		ProcRoot:         procRoot,
+		ProcExePath:      procExePath,
 		ConfigCheckLog:   configCheckLog,
 	}
 }
@@ -199,6 +213,9 @@ exec /usr/bin/id "$@"
 	// REMOTE_ALPHA_TEST_CALL_LOG, when set, gets one line per systemctl
 	// restart or show and per curl, in order; REMOTE_ALPHA_TEST_ON_RESTART
 	// is shell the restart runs, a change of the host as ES comes back.
+	// REMOTE_ALPHA_TEST_SYSTEMCTL_SUB_STATE_AFTER_PROBES is the SubState of
+	// each show after the first probe in that log. As systemctl does, show
+	// prints only the properties it is asked for.
 	writeExecutable(t, dir, "systemctl", fmt.Sprintf(`#!/bin/sh
 if [ -n "${REMOTE_ALPHA_TEST_CALL_LOG:-}" ]; then
   printf 'systemctl %%s\n' "$1" >> "${REMOTE_ALPHA_TEST_CALL_LOG}"
@@ -216,24 +233,41 @@ case "$1" in
   show)
     user="${REMOTE_ALPHA_TEST_SYSTEMCTL_USER:-es}"
     group="${REMOTE_ALPHA_TEST_SYSTEMCTL_GROUP:-es}"
-    if [ -n "${REMOTE_ALPHA_TEST_SYSTEMCTL_EXEC_START:-}" ]; then
-      printf '%%s\n' "${REMOTE_ALPHA_TEST_SYSTEMCTL_EXEC_START}"
-    else
-      echo "ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
+    sub_state="${REMOTE_ALPHA_TEST_SYSTEMCTL_SUB_STATE:-running}"
+    if [ -n "${REMOTE_ALPHA_TEST_SYSTEMCTL_SUB_STATE_AFTER_PROBES:-}" ] && grep -q '^curl ' "${REMOTE_ALPHA_TEST_CALL_LOG}"; then
+      sub_state="${REMOTE_ALPHA_TEST_SYSTEMCTL_SUB_STATE_AFTER_PROBES}"
     fi
-    cat <<EOF
+    asked=""
+    for arg in "$@"; do
+      case "$arg" in
+        --property=*) asked=",${arg#--property=}," ;;
+      esac
+    done
+    {
+      if [ -n "${REMOTE_ALPHA_TEST_SYSTEMCTL_EXEC_START:-}" ]; then
+        printf '%%s\n' "${REMOTE_ALPHA_TEST_SYSTEMCTL_EXEC_START}"
+      else
+        echo "ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
+      fi
+      cat <<EOF
 User=$user
 Group=$group
 ActiveState=%s
-SubState=%s
+SubState=$sub_state
+MainPID=${REMOTE_ALPHA_TEST_SYSTEMCTL_MAIN_PID:-4242}
 FragmentPath=%s
 DropInPaths=
 EOF
+    } | while IFS= read -r line; do
+      case "$asked" in
+        *",${line%%%%=*},"*) printf '%%s\n' "$line" ;;
+      esac
+    done
     exit 0
     ;;
 esac
 exit 1
-`, fixture.LiveESBinaryPath, fixture.LiveESBinaryPath, fixture.ConfigPath, "${REMOTE_ALPHA_TEST_SYSTEMCTL_ACTIVE_STATE:-active}", "${REMOTE_ALPHA_TEST_SYSTEMCTL_SUB_STATE:-running}", fixture.ServiceUnitPath))
+`, fixture.LiveESBinaryPath, fixture.LiveESBinaryPath, fixture.ConfigPath, "${REMOTE_ALPHA_TEST_SYSTEMCTL_ACTIVE_STATE:-active}", fixture.ServiceUnitPath))
 
 	// The fake curl answers /health as a ready ES does, unless
 	// REMOTE_ALPHA_TEST_HEALTH_FAILURES names how many of the first tries
@@ -247,7 +281,7 @@ exit 1
 	// call log. With -w it prints the HTTP status after the answer, as curl does.
 	// REMOTE_ALPHA_TEST_CURL_ARGS_LOG, when set, gets each call's arguments,
 	// each ended by a unit separator (\037), the call by a record separator
-	// (\036).
+	// (\036). REMOTE_ALPHA_TEST_CONTRACT_FAILURE=true fails the contract probe.
 	writeExecutable(t, dir, "curl", `#!/bin/sh
 url=""
 write_out=""
@@ -318,6 +352,10 @@ case "$url" in
     fi
     ;;
   https://127.0.0.1:8445/v1/executions:contract)
+    if [ "${REMOTE_ALPHA_TEST_CONTRACT_FAILURE:-}" = "true" ]; then
+      echo "curl: (22) The requested URL returned error: 403" >&2
+      exit 22
+    fi
     body='{"schema_version":"execution-substrate.producer-contract/v1"}'
     ;;
   *)
@@ -877,7 +915,7 @@ func TestRemoteAlphaESBinaryDeploymentApplyIsABlockerWhenESIsNotReadyInTime(t *t
 			last, _ := health["last_answer"].(string)
 			tries, _ := health["tries"].(float64)
 			if health["classification"] != "blocker" ||
-				!strings.HasPrefix(summary, "ES did not answer https://127.0.0.1:8445/health as ready within 2s of the restart (") ||
+				!strings.HasPrefix(summary, "ES did not answer https://127.0.0.1:8445/health as ready within 2s (") ||
 				!strings.HasSuffix(summary, "; last: "+last) || !strings.HasPrefix(last, tc.last) || tries < 2 || tries > 3 {
 				t.Fatalf("health does not say ES was not ready within 2 s after two or three tries a second apart, with the last answer %q: %v", tc.last, health)
 			}
@@ -926,10 +964,10 @@ func TestRemoteAlphaESBinaryDeploymentApplyThatCannotProbeTheRestartedESIsABlock
 	}{
 		{"healthcheck.env removed", func(f esBinaryDeploymentFixture) string {
 			return fmt.Sprintf("rm -f %q", f.HealthEnvPath)
-		}, "ES was restarted but could not be probed: healthcheck env file does not exist"},
+		}, "ES could not be probed: healthcheck env file does not exist"},
 		{"es.json without its address", func(f esBinaryDeploymentFixture) string {
 			return fmt.Sprintf("printf '{}\\n' > %q", f.ConfigPath)
-		}, "ES was restarted but could not be probed: ES config is missing http.bind_address or http.port"},
+		}, "ES could not be probed: ES config is missing http.bind_address or http.port"},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {

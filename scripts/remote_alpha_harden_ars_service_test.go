@@ -61,7 +61,7 @@ exit 2
 	writeExecutable(t, dir, "useradd", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "chown", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "systemctl", fmt.Sprintf(`#!/bin/sh
-case "$1" in
+`+serviceConfigLockHeldAtRestart(arsConfigPath)+`case "$1" in
   daemon-reload|restart|enable)
     exit 0
     ;;
@@ -185,6 +185,7 @@ func arsHardeningExpectedSliceShell(binaryPath, configPath, healthcheckEnvPath, 
 remote_alpha_ars_hardening_expected_binary_path=%q
 remote_alpha_ars_hardening_expected_config_path=%q
 remote_alpha_ars_hardening_expected_healthcheck_env_path=%q
+remote_alpha_ars_hardening_expected_user_identity_lock_path=%q
 remote_alpha_ars_hardening_expected_service_unit_path=%q
 remote_alpha_ars_hardening_expected_service_dropin_dir=%q
 remote_alpha_ars_hardening_expected_service_dropin_path=%q
@@ -195,7 +196,7 @@ remote_alpha_ars_hardening_expected_bind_address=%q
 remote_alpha_ars_hardening_expected_port=%q
 remote_alpha_ars_hardening_expected_storage_root_dir=%q
 remote_alpha_ars_hardening_expected_storage_index_file=%q
-`, binaryPath, configPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sharedTLSDir, tlsDir, agsConfigPath, "127.0.0.1", "8442", storageRootDir, indexFile)
+`, binaryPath, configPath, healthcheckEnvPath, serviceConfigLockPath(configPath), unitPath, dropInDir, dropInPath, sharedTLSDir, tlsDir, agsConfigPath, "127.0.0.1", "8442", storageRootDir, indexFile)
 }
 
 func TestRemoteAlphaARSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
