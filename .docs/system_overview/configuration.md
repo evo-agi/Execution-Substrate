@@ -873,12 +873,21 @@ of the installation is to join this database rather than a second store.
   `<n>` of the record has another hash, so it removes only what you have
   copied. The newest entry always stays, because the next one names its hash:
   to remove all others, give the number before the newest entry and the
-  newest entry's `previous` value.
+  newest entry's `previous` value. The command needs a little free space on the
+  disk: free some first when the disk is full. ES uses the room of the removed
+  entries again, but the file does not get smaller, and until then their text can
+  still be read in it.
 - The record has room for 1,000,000 entries, and ES deletes none. Full, it takes
-  1 to 2 GB on the disk that holds `state.dir`, and each start of ES, which
-  reads all of it, takes some seconds longer. Once there is room for fewer than
-  100,000 more, ES says so in its log, every 1,000 entries. A full record stops
-  every admission until you trim it, and any caller ES serves can fill it.
+  about 2 GB on the disk that holds `state.dir`, and about 4 GB when most entries
+  are of runs with eight mounts. Each start of ES and each `es state` command but
+  `init` reads all of it. For a full record that takes some seconds, or about a
+  minute after a reboot of the host, when the file is not in memory, and
+  `es state restore` reads it twice. `scripts/01_bringup.sh` and
+  `scripts/10_health_check.sh` wait 30 seconds for ES: give them a higher
+  `READY_TIMEOUT_SECONDS` when the record is large. Once there is room for fewer
+  than 100,000 more entries, ES says so in its log, every 1,000 entries. A full
+  record stops every admission until you trim it, and any caller ES serves can
+  fill it.
 - When ES answers `503` `decision_record_unavailable`, its log names the cause
   on a line that starts with `es decision: ES could not record a decision`. On
   a full record, trim it. When it says that the outcome of an earlier write is

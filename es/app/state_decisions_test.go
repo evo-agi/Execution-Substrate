@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"reflect"
@@ -29,7 +32,8 @@ func digestOf(content []byte) string {
 // record as `es state decisions` prints it once ES has stopped.
 func TestARunningESRecordsItsAnswersToPrepareAndSubmit(t *testing.T) {
 	stack := startStack(t, stackOptions{})
-	prepare := buildPrepareRequestBody(t, stack)
+	// The digest is of the bytes as sent, white space around the JSON too.
+	prepare := []byte("\n " + string(buildPrepareRequestBody(t, stack)) + " \n")
 	unknown := buildPrepareRequest(t, stack, func(request *admission.PrepareRequest) { request.Invocation.OutputID = "another" })
 	malformed := []byte(`{"schema_version":"v1"`)
 	unknownField := []byte(`{"schema_version":"v1","CANARY_9f3e":true}`)
@@ -122,12 +126,40 @@ func TestARunningESRecordsItsAnswersToPrepareAndSubmit(t *testing.T) {
 			t.Errorf("entry %d: %s", i+1, text)
 		}
 		got.Artifact, got.Trust = nil, nil
+		// A test binary names a release only when it was built with git
+		// information.
+		got.Release = nil
 		if !reflect.DeepEqual(got, want[i]) {
 			t.Errorf("entry %d: %+v\nwant %+v", i+1, got, want[i])
 		}
 	}
 	if ending := fmt.Sprintf("the record has entries 1 to %d and each names the one before it; printed %d; entry %d has the hash %s", len(want), len(want), len(want), digestOf([]byte(lines[len(lines)-1]))); !strings.HasSuffix(line, ending) {
 		t.Errorf("the command says %q, want %q at the end", line, ending)
+	}
+}
+
+// A command of `es state` runs until it is done. es state restore reads the
+// whole record twice, which takes minutes for a full one on a slow disk: with a
+// limit of one minute it failed, each time that the file was not in memory.
+func TestNoStateCommandHasATimeLimit(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "state.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	background := 0
+	ast.Inspect(file, func(node ast.Node) bool {
+		if selector, ok := node.(*ast.SelectorExpr); ok {
+			switch name := selector.Sel.Name; {
+			case strings.HasPrefix(name, "WithTimeout"), strings.HasPrefix(name, "WithDeadline"), name == "AfterFunc", name == "NewTimer":
+				t.Errorf("state.go uses %s", name)
+			case name == "Background":
+				background++
+			}
+		}
+		return true
+	})
+	if background != 1 {
+		t.Errorf("control: state.go makes %d contexts, want the one that RunState hands each command", background)
 	}
 }
 

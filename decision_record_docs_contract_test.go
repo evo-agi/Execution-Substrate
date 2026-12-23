@@ -27,7 +27,7 @@ var decisionRecordContract = []string{
 	"- A request that section 4 refuses, with `401` or `403` in plain text, gets none, so a caller that ES does not serve cannot fill the record. No other route writes to it.",
 	"- ES stores the admit of a `:submit` after every check of the request has passed and the run has its run ID, and before it creates anything for the run in the staging folder or sends Nomad the job.",
 	"- A run that ES admitted can still stop before Nomad has confirmed its job. " +
-		"ES then stores a second entry with the same `run.id`: outcome `refuse` when ES sent Nomad no job, and `unknown` when it sent the job and Nomad did not confirm it.",
+		"ES then stores a second entry with the same `run.id`: outcome `refuse` when ES did not try to send Nomad the job, and `unknown` when it tried and Nomad did not confirm the job, also when ES could not reach Nomad.",
 	"- An admit with no second entry says that ES admitted the run, and no more: ES can have stopped in between. Whether the run exists is Nomad's to say.",
 	"- The private reliable-submit path, which has no caller yet, stores no entry. " +
 		"The change that gives it one must record its decisions here (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 8, `CP-DECISION-RECORD`).",
@@ -51,7 +51,8 @@ var decisionRecordContract = []string{
 	"| `request` | `digest`, the SHA-256 of the exact bytes of the request body, left out when ES did not read the whole body; and `trace_id`, the trace ID in ES's log lines about the request, which the caller can choose. |",
 	"| `artifact` | The artifact to run, once ES has checked the request's fields. `digest` is the one the request names. " +
 		"`evidence_digest` is there once ES has read the evidence. " +
-		"`type`, `publisher`, `signer_key_id` and `network_access` (only when it is true) are there once ES has verified the evidence's signature, and come from the evidence. |",
+		"`type`, `publisher`, `signer_key_id` and `network_access` (only when it is true) are there once ES has verified the evidence's signature, and come from the evidence. " +
+		"The publisher chose the `type`, so ES leaves out one that is not 1 to 128 letters, digits and `.`, `_`, `+`, `/` or `-`: the evidence holds it. |",
 	"| `mounts` | The mount artifacts, each with the fields of `artifact`, in the order of the request, up to the last one ES looked at. Only on a `:submit`. |",
 	"| `runtime_profile` | The runtime profile the run gets. |",
 	"| `trust` | The EGS trust model that ES judged by: its `sequence`, and `lists_digest`, the digest of its lists as ES's trust floor keeps it. " +
@@ -87,11 +88,14 @@ var decisionRecordContract = []string{
 	"- The record is part of ES's installation database (`.docs/system_overview/configuration.md`, ES, \"state\"). ES has the disk hold each entry before it answers.",
 	"- An entry never changes, and is only added after the newest one. " +
 		"Since each entry names the hash of the one before it, an entry cannot be changed, left out or put in without changing every later one. " +
-		"ES checks the whole record each time it starts and refuses to start on one that does not add up.",
+		"ES checks the whole record each time it starts and refuses to start on one that does not add up. " +
+		"No later entry names the newest one yet: a change to that one shows only beside its hash in the log or in a printed copy.",
 	"- ES writes one log line for each entry: `es decision: entry <n>, <hash>: <operation>, <outcome>, trace <trace ID>`. " +
 		"The hash is the one the next entry names, so logs kept on another host show a record that was changed or cut after them.",
-	"- ES deletes no entry. The record takes 1,000,000 entries, of at most 32 KiB each and usually under 2 KB. " +
+	"- ES deletes no entry. The record takes 1,000,000 entries, of at most 32 KiB each: usually about 1.4 KB, and about 4 KB for a run with eight mounts. " +
 		"Once it has room for fewer than 100,000 more, ES says in its log, every 1,000 entries, how much room is left.",
+	"- No request makes an entry too long. " +
+		"Of what a caller or a publisher chooses, an entry holds only digests and a trace ID, which have a fixed length, an artifact type of at most 128 characters for each artifact, and SPIFFE IDs, which the SPIFFE standard limits to 2,048 bytes.",
 	"- The owner reads and trims the record with `es state decisions` and `es state trim-decisions`, with ES stopped (`.docs/system_overview/configuration.md`, ES, \"state\"). " +
 		"Only the user ES runs as, and root, can read it: no route serves it, and `GET /health` says nothing about it.",
 	"### Without a record there is no admission",
@@ -115,12 +119,14 @@ var decisionRecordContract = []string{
 	"- The record proves nothing by itself against someone who can write the database, which is the user ES runs as, and root: they can write a whole new record that adds up. " +
 		"A hash kept elsewhere, in a printed copy or in logs on another host, shows it.",
 	"- A record that ends early, as after the database was restored from a copy, adds up as well. It shows only beside a longer copy or a log. " +
-		"After `es state restore` the numbers go on from the restored record under a higher epoch, so the same `sequence` can be in two copies with two epochs.",
-	"- An ES that stops while it judges a request leaves no entry for it, and the caller has no answer.",
+		"After `es state restore` the numbers go on from the restored record under a higher epoch, so the same `sequence` can be in two copies with two epochs. " +
+		"Two restores from one copy give the same epoch: then only the hash tells the entries apart.",
+	"- An ES that stops, or that fails with a Go panic, while it judges a request leaves no entry for it, and the caller has no answer.",
 	"- An entry whose write had an unknown outcome can be in the record although ES answered its caller `decision_record_unavailable`. " +
 		"If it is an admit, ES did not start that run.",
 	"- `time` follows the host's clock, which can step. `sequence` gives the order.",
-	"- A disk that hangs holds the request, past `http.write_timeout_seconds` too.",
+	"- A disk that hangs holds the request, past `http.write_timeout_seconds` too. " +
+		"When the disk goes on, ES goes on: it can start an admitted run whose caller can no longer get the answer.",
 	"- A caller that section 4 accepts can fill the record with requests.",
 	"- The request digest lets a person who has the record and a guess of a whole request body check that guess.",
 	"- A trim leaves the file of the database at its size, and ES uses the room again.",
@@ -144,10 +150,15 @@ var decisionRecordProcedures = []string{
 		"With ES stopped, run `es state trim-decisions -config <es.json> -through <n> -hash <hash>`, which removes the entries up to number `<n>`. " +
 		"`<hash>` is the `previous` value of the entry after `<n>` in your copy. " +
 		"The command removes nothing when entry `<n>` of the record has another hash, so it removes only what you have copied. " +
-		"The newest entry always stays, because the next one names its hash: to remove all others, give the number before the newest entry and the newest entry's `previous` value.",
+		"The newest entry always stays, because the next one names its hash: to remove all others, give the number before the newest entry and the newest entry's `previous` value. " +
+		"The command needs a little free space on the disk: free some first when the disk is full. " +
+		"ES uses the room of the removed entries again, but the file does not get smaller, and until then their text can still be read in it.",
 	"- The record has room for 1,000,000 entries, and ES deletes none. " +
-		"Full, it takes 1 to 2 GB on the disk that holds `state.dir`, and each start of ES, which reads all of it, takes some seconds longer. " +
-		"Once there is room for fewer than 100,000 more, ES says so in its log, every 1,000 entries. " +
+		"Full, it takes about 2 GB on the disk that holds `state.dir`, and about 4 GB when most entries are of runs with eight mounts. " +
+		"Each start of ES and each `es state` command but `init` reads all of it. " +
+		"For a full record that takes some seconds, or about a minute after a reboot of the host, when the file is not in memory, and `es state restore` reads it twice. " +
+		"`scripts/01_bringup.sh` and `scripts/10_health_check.sh` wait 30 seconds for ES: give them a higher `READY_TIMEOUT_SECONDS` when the record is large. " +
+		"Once there is room for fewer than 100,000 more entries, ES says so in its log, every 1,000 entries. " +
 		"A full record stops every admission until you trim it, and any caller ES serves can fill it.",
 	"- When ES answers `503` `decision_record_unavailable`, its log names the cause on a line that starts with `es decision: ES could not record a decision`. " +
 		"On a full record, trim it. " +
@@ -226,6 +237,13 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 			"ES could not record a decision (<operation>, <outcome>, trace <trace ID>): <error>`, and once the record has little room left it logs how much, every 1,000 entries. "+
 			"The lines carry nothing else of the request or the decision: the record is where the decision is kept, and a log line is no decision.",
 	)
+	assertContainsAll(t, "deployment of the binaries to the Remote Alpha host", compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
+		"The backup that apply makes holds the two binaries and not the installation database, and a new ES can bring that database to a format that the old ES refuses (`.docs/system_overview/configuration.md`, ES, \"state\"). "+
+			"So before apply, stop `es.service`, copy the folder that `state.dir` in `es.json` names, and start `es.service` again: going back to the old binaries needs that copy.",
+	)
+	for _, script := range []string{"scripts/01_bringup.sh", "scripts/10_health_check.sh"} {
+		assertContainsAll(t, script+", which the operator's procedures say waits 30 seconds", mustRead(t, script), `READY_TIMEOUT_SECONDS="${READY_TIMEOUT_SECONDS:-30}"`)
+	}
 	assertContainsAll(t, "bring-up runbook", compactText(mustRead(t, ".runbooks/system/Governed Execution ES System Bring-Up.md")),
 		"ES keeps its record of every admission decision in the same database: what it admitted and refused for each `:prepare` and `:submit`, and why. "+
 			"Read it with ES stopped, as the account that runs ES: "+

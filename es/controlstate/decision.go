@@ -38,6 +38,8 @@ const (
 var (
 	// ErrRecordFull: the record holds MaxDecisions entries.
 	ErrRecordFull = errors.New("the record of admission decisions is full")
+	// ErrDecisionTooLong: the entry would be longer than MaxDecisionBytes.
+	ErrDecisionTooLong = errors.New("the entry is too long for the record of admission decisions")
 	// ErrNotInRecord: the record has no entry with the sequence and hash that
 	// a trim names.
 	ErrNotInRecord = errors.New("the record has no such entry")
@@ -407,7 +409,7 @@ func encodeDecision(installation Installation, sequence int64, previous [32]byte
 		return nil, fmt.Errorf("encode the entry: %v", err)
 	}
 	if len(entry) > MaxDecisionBytes {
-		return nil, fmt.Errorf("the entry is %d bytes long, and the record takes at most %d", len(entry), MaxDecisionBytes)
+		return nil, fmt.Errorf("%w: it has %d bytes, and the record takes at most %d", ErrDecisionTooLong, len(entry), MaxDecisionBytes)
 	}
 	return entry, nil
 }

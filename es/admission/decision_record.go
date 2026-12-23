@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"execution-substrate/es/admission/internal/grantcaller"
@@ -46,6 +47,12 @@ const (
 	decisionRoomWarning = controlstate.MaxDecisions / 10
 	decisionRoomStep    = 1000
 )
+
+// recordedArtifactTypePattern is what an entry holds as the type of an
+// artifact. The publisher chose the type, and nothing before ES bounds it. With
+// this bound no request makes an entry longer than the record takes, and no
+// character of the type needs an escape in JSON.
+var recordedArtifactTypePattern = regexp.MustCompile(`^[A-Za-z0-9._+/-]{1,128}$`)
 
 type (
 	decisionContextKey    struct{}
@@ -110,7 +117,8 @@ func (d *decision) at(stage string) {
 }
 
 // artifact names the artifact that the request asks to run, once its digest
-// has the form of one.
+// has the form of one. The check of that form lets white space around the
+// digest pass, and the record takes the digest alone.
 func (d *decision) artifact(digest string) {
 	if d != nil {
 		d.known.Artifact = &controlstate.DecisionArtifact{Digest: digest}
@@ -144,13 +152,17 @@ func (d *decision) evidenceRead(digest string) {
 }
 
 // evidenceVerified records what the evidence says about the artifact ES
-// judges, once ES has verified the evidence's signature.
+// judges, once ES has verified the evidence's signature. A type that does not
+// fit recordedArtifactTypePattern is left out: the entry names the evidence,
+// which holds it.
 func (d *decision) evidenceVerified(artifactType string, facts workloadGrantEvidenceFacts, networkAccess bool) {
 	if d == nil {
 		return
 	}
 	if judged := d.judged(); judged != nil {
-		judged.Type = artifactType
+		if recordedArtifactTypePattern.MatchString(artifactType) {
+			judged.Type = artifactType
+		}
 		judged.Publisher = facts.publisherPrincipal
 		judged.SignerKeyID = facts.signerKeyID
 		judged.NetworkAccess = networkAccess
