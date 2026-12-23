@@ -433,17 +433,33 @@ func TestARestoredHostGetsItsRevisionsBack(t *testing.T) {
 // failingDatabase is an installation database whose disk fails.
 type failingDatabase struct {
 	controlstate.Database
-	floor, add error
+	floor, add, installation, list error
+	// lists is how often the revisions can be read before list ends a read.
+	lists int
 }
 
-func (d failingDatabase) Floor(ctx context.Context, name controlstate.FloorName) (controlstate.Floor, error) {
+func (d *failingDatabase) Installation(ctx context.Context) (controlstate.Installation, error) {
+	if d.installation != nil {
+		return controlstate.Installation{}, d.installation
+	}
+	return d.Database.Installation(ctx)
+}
+
+func (d *failingDatabase) OwnerPolicyRevisions(ctx context.Context, visit func(controlstate.OwnerPolicyRevision) error) error {
+	if d.lists--; d.lists < 0 && d.list != nil {
+		return d.list
+	}
+	return d.Database.OwnerPolicyRevisions(ctx, visit)
+}
+
+func (d *failingDatabase) Floor(ctx context.Context, name controlstate.FloorName) (controlstate.Floor, error) {
 	if d.floor != nil {
 		return controlstate.Floor{}, d.floor
 	}
 	return d.Database.Floor(ctx, name)
 }
 
-func (d failingDatabase) AddOwnerPolicy(ctx context.Context, next controlstate.OwnerPolicyRevision, digest [32]byte) error {
+func (d *failingDatabase) AddOwnerPolicy(ctx context.Context, next controlstate.OwnerPolicyRevision, digest [32]byte) error {
 	if d.add != nil {
 		return d.add
 	}
@@ -473,12 +489,41 @@ func TestInstallSaysWhenARevisionWasNotStored(t *testing.T) {
 		"store revision 2: " + controlstate.ErrCommitUnknown.Error() + ": run es policy show to see which revision is installed": {add: controlstate.ErrCommitUnknown},
 	} {
 		failing.Database = database
-		if line, err := esapp.InstallPolicyInto(failing, document, "everyday", h.path("policy-2.desk.everyday.sig")); line != "" || err == nil || err.Error() != want {
+		if line, err := esapp.InstallPolicyInto(&failing, document, "everyday", h.path("policy-2.desk.everyday.sig")); line != "" || err == nil || err.Error() != want {
 			t.Fatalf("installed with %+v: %q, %v, want %q", failing, line, err, want)
 		}
 	}
-	if line, err := esapp.InstallPolicyInto(failingDatabase{Database: database}, document, "everyday", h.path("policy-2.desk.everyday.sig")); err != nil || !strings.HasPrefix(line, "es policy install: installed revision 2 ") {
+	if line, err := esapp.InstallPolicyInto(&failingDatabase{Database: database}, document, "everyday", h.path("policy-2.desk.everyday.sig")); err != nil || !strings.HasPrefix(line, "es policy install: installed revision 2 ") {
 		t.Fatalf("control: installed with a good disk: %q, %v", line, err)
+	}
+}
+
+// es policy show prints nothing about a policy it could not read whole.
+func TestShowSaysWhenTheDatabaseCannotBeRead(t *testing.T) {
+	h := newPolicyHost(t)
+	disk := errors.New("disk I/O error")
+	show := func(failing failingDatabase) (string, error) {
+		database, err := controlstate.Open(context.Background(), h.stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer database.Close()
+		failing.Database = database
+		var stdout, stderr strings.Builder
+		err = esapp.ShowPolicyOf(&failing, 0, &stdout, &stderr)
+		return stdout.String() + stderr.String(), err
+	}
+	if printed, err := show(failingDatabase{installation: disk, lists: 1}); printed != "" || !errors.Is(err, disk) {
+		t.Fatalf("no policy, and the installation cannot be read: %q, %v", printed, err)
+	}
+	h.installFirst(t)
+	for name, failing := range map[string]failingDatabase{"the first read": {list: disk}, "the second read": {list: disk, lists: 1}, "the floor": {floor: disk}} {
+		if printed, err := show(failing); printed != "" || !errors.Is(err, disk) {
+			t.Fatalf("%s fails: %q, %v", name, printed, err)
+		}
+	}
+	if printed, err := show(failingDatabase{}); err != nil || !strings.Contains(printed, "es policy show: revision 1 ") {
+		t.Fatalf("control: a good disk: %q, %v", printed, err)
 	}
 }
 
