@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -94,6 +95,7 @@ type identityServicesBox struct {
 
 func newIdentityServicesBox(t *testing.T) *identityServicesBox {
 	t.Helper()
+	needsIdentityServicesHost(t)
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skipf("needs python3: %v", err)
@@ -147,6 +149,15 @@ func newIdentityServicesBox(t *testing.T) *identityServicesBox {
 	box.ctl("enable", "--now", identityServicesTimer)
 	box.ctl("enable", "--now", "es.service")
 	return box
+}
+
+// needsIdentityServicesHost skips a test on a system other than the box's. The
+// fake systemd finds out in /proc which services run.
+func needsIdentityServicesHost(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("the helper runs only on the box, which is Linux, and the fake systemd reads /proc")
+	}
 }
 
 // withIdentityServices adds what the helper needs beside the SPIRE units: the
@@ -409,6 +420,7 @@ func TestRemoteAlphaIdentityServicesOffFindsEveryKindOfUser(t *testing.T) {
 
 // Off says so when a service does not stop, and when ES did not keep running.
 func TestRemoteAlphaIdentityServicesOffFailures(t *testing.T) {
+	needsIdentityServicesHost(t)
 	sleeping := func(more map[string]any) map[string]any {
 		unit := map[string]any{"argv": []string{"/bin/sleep", "100000"}, "requires": []string{}}
 		maps.Copy(unit, more)
@@ -487,6 +499,7 @@ func TestRemoteAlphaIdentityServicesOffEditsDropIns(t *testing.T) {
 }
 
 func TestRemoteAlphaIdentityServicesOffRefusals(t *testing.T) {
+	needsIdentityServicesHost(t)
 	for name, tc := range map[string]struct {
 		change func(*identityServicesBox)
 		want   string
