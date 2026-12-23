@@ -145,10 +145,9 @@ Rules for all parts:
   with that reason.
 - ES writes the file and has the disk hold it before the record names it. ES
   serves a kept log only when the record names it and its bytes match.
-- A kept result stays the retained bundle with its authenticated
-  `result.commit.v2` record ([the lifecycle contracts](contracts.md), section
-  9). The run record names the same bytes by their digest. When the two differ,
-  ES serves no result.
+- A kept result stays the retained bundle with its own authenticated record
+  ([the lifecycle contracts](contracts.md), section 9). The run record names the
+  same bytes by their digest. When the two differ, ES serves no result.
 - ES keeps the log that `logs` serves, today the standard output of the run's
   task, and no other.
 

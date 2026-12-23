@@ -75,7 +75,7 @@ var runRecordText = []string{
 	"- ES copies output only of a run with a final report. Without one ES cannot know that the output is complete.",
 	"- ES keeps an output whole or not at all. An output over its size limit, or one that the runtime removed before ES could copy it, is recorded as not kept, with that reason.",
 	"- ES writes the file and has the disk hold it before the record names it. ES serves a kept log only when the record names it and its bytes match.",
-	"- A kept result stays the retained bundle with its authenticated `result.commit.v2` record ([the lifecycle contracts](contracts.md), section 9). The run record names the same bytes by their digest. When the two differ, ES serves no result.",
+	"- A kept result stays the retained bundle with its own authenticated record ([the lifecycle contracts](contracts.md), section 9). The run record names the same bytes by their digest. When the two differ, ES serves no result.",
 	"- ES keeps the log that `logs` serves, today the standard output of the run's task, and no other.",
 	"A record is closed when the run was never taken, or when it has a final report or was closed without one, and both outputs are settled. A write that fails after the handoff refuses nothing: ES logs it and tries again on its next pass.",
 	"## 6. How ES sees the end of a run",
