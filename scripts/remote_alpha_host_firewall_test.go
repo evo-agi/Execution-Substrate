@@ -1073,7 +1073,7 @@ func TestRemoteAlphaHostFirewallWithVaultSwitchedOff(t *testing.T) {
 			script := fmt.Sprintf("set -euo pipefail\nsource %q\nremote_alpha_host_firewall_defaults\nremote_alpha_host_firewall_host_vault_source || true\n",
 				filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_host_firewall.sh"))
 			command := exec.Command("bash", "-c", script)
-			command.Env = env
+			command.Dir, command.Env = executionSubstrateRepoRoot, env
 			output, err := command.CombinedOutput()
 			if err != nil {
 				t.Fatalf("source check: %v\n%s", err, output)
