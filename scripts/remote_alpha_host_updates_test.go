@@ -1333,7 +1333,7 @@ func TestHostUpdatesCheck(t *testing.T) {
 func TestHostUpdatesRefusesFilesThatOthersCanChange(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"70_linux_setup.sh", "internal/nomad_acl.py"} {
-		for _, mode := range []os.FileMode{0o664, 0o646} {
+		for _, mode := range []os.FileMode{0o664, 0o646, os.ModeDir | 0o755} {
 			t.Run(fmt.Sprintf("%s %o", name, mode), func(t *testing.T) {
 				t.Parallel()
 				h := newUpdatesHost(t)
@@ -1341,7 +1341,14 @@ func TestHostUpdatesRefusesFilesThatOthersCanChange(t *testing.T) {
 				if output, code, _ := h.run("install-window"); code != 0 {
 					t.Fatal(output)
 				}
-				if err := os.Chmod(filepath.Join(clone, name), mode); err != nil {
+				if mode.IsDir() {
+					if err := os.Remove(filepath.Join(clone, name)); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(filepath.Join(clone, name), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.Chmod(filepath.Join(clone, name), mode); err != nil {
 					t.Fatal(err)
 				}
 				for _, args := range [][]string{{"check"}, {"upgrade-nomad"}, {"install-window"}, {"run-window"}} {
@@ -1356,6 +1363,118 @@ func TestHostUpdatesRefusesFilesThatOthersCanChange(t *testing.T) {
 
 // The wrapper's checks of the clone are the signing key rotation wrapper's,
 // word for word apart from the names.
+func TestHostUpdatesCommandLine(t *testing.T) {
+	t.Parallel()
+	h := newUpdatesHost(t)
+	for _, test := range []struct {
+		name string
+		args []string
+		code int
+		want string
+	}{
+		{"help", []string{"--help"}, 0, "usage: remote_alpha_host_updates.sh [-h]"},
+		{"no command", nil, 2, "the following arguments are required: command\n"},
+		{"an unknown command", []string{"upgrade"}, 2, "invalid choice: 'upgrade'"},
+		{"no backup", []string{"rollback-nomad"}, 2, "the following arguments are required: --backup-dir\n"},
+		{"a shortened option of a command", []string{"rollback-nomad", "--backup", "/x"}, 2, "the following arguments are required: --backup-dir\n"},
+		{"a shortened option", []string{"--host", "/x", "check"}, 2, "remote_alpha_host_updates.sh: error: "},
+	} {
+		output, code, log := h.run(test.args...)
+		if code != test.code || !strings.Contains(output, test.want) {
+			t.Errorf("%s: exit %d %s\nwant exit %d and %q", test.name, code, output, test.code, test.want)
+		}
+		h.wantLog(log)
+	}
+}
+
+// On the host itself the tool runs only as root, and only code that no other
+// account can change. os.geteuid stands in for root here.
+func TestHostUpdatesRunsOnTheHostOnlyAsRoot(t *testing.T) {
+	t.Parallel()
+	h := newUpdatesHost(t)
+	clone := h.ownClone()
+	run := func(euid int, command string) string {
+		output, err := exec.Command("python3", "-I", "-B", "-c", `
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+os.geteuid = lambda: int(sys.argv[2])
+for name in dir(tool):
+    if name.startswith("cmd_"):
+        setattr(tool, name, lambda args: print(args.command, "ran"))
+print("exit", tool.main([sys.argv[3], *sys.argv[4:]]))
+`, h.tool, fmt.Sprint(euid), command, "--backup-dir=/x").CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %s", err, output)
+		}
+		return string(output)
+	}
+	if output := run(12345, "rollback-nomad"); output != "host updates: run this as root (sudo)\nexit 1\n" {
+		t.Errorf("another account's run: %q", output)
+	}
+	if os.Getuid() == 0 {
+		if output := run(0, "rollback-nomad"); output != "rollback-nomad ran\nexit 0\n" {
+			t.Errorf("root's run: %q", output)
+		}
+		if err := os.Chown(filepath.Join(clone, "internal/nomad_acl.py"), 12345, 12345); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if output := run(0, "rollback-nomad"); !strings.HasPrefix(output, "host updates: refused, nothing was changed: someone other than root can change ") || !strings.HasSuffix(output, "\nexit 1\n") {
+		t.Errorf("root's run of code that another account owns: %q", output)
+	}
+}
+
+// The folders the window's files need are open to read and to nobody else to
+// write, whatever umask the caller has.
+func TestHostUpdatesMakesFoldersWithItsOwnUmask(t *testing.T) {
+	t.Parallel()
+	for _, umask := range []string{"0", "077"} {
+		h := newUpdatesHost(t)
+		folders := func() map[string]os.FileMode {
+			found := map[string]os.FileMode{}
+			err := filepath.WalkDir(h.root, func(path string, entry os.DirEntry, err error) error {
+				if err != nil || !entry.IsDir() || path == h.path("/fake") {
+					if err == nil && path == h.path("/fake") {
+						return filepath.SkipDir
+					}
+					return err
+				}
+				info, err := entry.Info()
+				if err == nil {
+					found[path] = info.Mode().Perm()
+				}
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return found
+		}
+		before := folders()
+		direct := h.command("install-window")
+		cmd := exec.Command("bash", append([]string{"-c", "umask " + umask + "; exec \"$@\"", "_"}, direct.Args...)...)
+		cmd.Dir = direct.Dir
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, output)
+		}
+		added := 0
+		for path, mode := range folders() {
+			if _, old := before[path]; old {
+				continue
+			}
+			added++
+			if mode != 0o755 {
+				t.Errorf("umask %s: %s has mode %o, want 755", umask, path, mode)
+			}
+		}
+		if added == 0 {
+			t.Fatal("install-window made no folder; this test shows nothing")
+		}
+	}
+}
+
 func TestHostUpdatesWrapperGuardMatchesTheRotation(t *testing.T) {
 	t.Parallel()
 	parts := func(text string) (string, string) {
