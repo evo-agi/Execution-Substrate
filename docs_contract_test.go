@@ -5814,7 +5814,7 @@ func TestProducerContractPrepareBoundaryTestsAreDocumented(t *testing.T) {
 
 	assertContainsAll(t, "prepare boundary contract", prepareSection,
 		"`POST /v1/executions:prepare` returns bounded preflight success for a requested artifact execution without creating execution state.",
-		"Unsupported or disabled profile selections fail during `:prepare` before any run ID exists.",
+		"Any other value fails during `:prepare` before any run ID exists.",
 		"Successful `:prepare` returns bounded preflight success only, not execution state.",
 		"No `run_id` is created.",
 		"No Nomad job or eval ID is returned.",
@@ -7864,7 +7864,7 @@ func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 		"`invocation.annotations[\"execution_substrate.runtime_profile\"]` selects the runtime profile; section 4B lists what ES accepts.",
 	)
 	assertContainsAll(t, "execution lifecycle runtime-profile failure boundary", lifecycleContractsRaw,
-		"Unsupported or disabled profile selections fail during `:prepare` before any run ID exists.",
+		"Any other value fails during `:prepare` before any run ID exists.",
 	)
 	assertContainsAll(t, "execution lifecycle bounded-slice runtime-profile boundary", boundedSliceRules,
 		"The `execution_substrate.runtime_profile` annotation remains preserved unless an explicit migration/versioning plan exists.",

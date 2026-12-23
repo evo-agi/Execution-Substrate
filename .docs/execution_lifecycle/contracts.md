@@ -529,7 +529,7 @@ object or scheduler handoff.
 - A request that breaks a rule on environment keys or mount targets is refused with `400 invalid_request`, except overlapping mount targets, which keep `409 mount_conflict`. ES refuses it after it verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. ES checks environment keys in byte order of the key and reports the first that fails.
 - `invocation.argv` is not bounded by a declaration. The arguments go to the artifact's own entrypoint, and the artifact's code decides what they mean: an artifact that runs its arguments as a command lets every caller ES admits run that command with the artifact's network access and identity.
 - Every `invocation.env` key and value and every `invocation.argv` element goes into the job that `:submit` registers with Nomad. Nomad keeps that job, and shows it to every Nomad token that may read ES's jobs, until it collects the job: in the supported Nomad configuration, at least 24 hours after the job ends (`job_gc_threshold`, [configuration](../system_overview/configuration.md#nomad-requirements)). Nomad's data directory on the host can keep them longer, in its Raft log and snapshots, which Nomad trims by count, not by age. So a secret never goes in `env` or `argv`: the workload reads it from Vault with its own identity (section 14).
-- If `execution_substrate.runtime_profile` is present, it must name a runtime profile ES supports and has enabled in config. Unsupported or disabled profile selections fail during `:prepare` before any run ID exists.
+- A request leaves `execution_substrate.runtime_profile` out, or empty, to run on `static-script/default`, the one runtime profile ES has. Any other value fails during `:prepare` before any run ID exists.
 
 ### Response contract
 
@@ -677,7 +677,7 @@ Successful response is `200` JSON with these contract fields:
 | Trust model unavailable | `503` | `trust_model_unavailable` |
 | Aggregate artifact evidence blob or response is unavailable after registration | `503` | `artifact_evidence_unavailable` |
 | Workload-zone vault lookup or blob unavailable | `503` | `workload_zone_vault_unavailable` |
-| Unsupported, disabled, or invalid runtime profile selection | `400` | `unsupported_runtime_profile` |
+| Unsupported runtime profile selection | `400` | `unsupported_runtime_profile` |
 | Signed `network_access=true` without a workload grant that names an egress lane (section 5B) | `403` | `network_access_not_granted` |
 | ES admission policy denial | `403` | policy reason code, such as `destructive_shell_command_denied` or `configured_static_script_content_denied` |
 | Required ES admission policy input unavailable | `403` | `admission_policy_input_unavailable` |
@@ -1458,7 +1458,7 @@ Successful response is `202` JSON with these fields:
 | Unsupported submission mode | `400` | `unsupported_execution_mode` |
 | Unsupported artifact type or target platform | `400` | `unsupported_artifact_type` |
 | Unsupported required capabilities | `400` | `unsupported_capabilities` |
-| Unsupported, disabled, or invalid runtime profile selection | `400` | `unsupported_runtime_profile` |
+| Unsupported runtime profile selection | `400` | `unsupported_runtime_profile` |
 | Mount conflict or reserved-path overlap | `409` | `mount_conflict` |
 | Invalid or unusable mount artifact | `409` | `mount_artifact_invalid` |
 | Payload unavailable | `503` | `payload_unavailable` |
@@ -2257,7 +2257,7 @@ Successful response is `200` JSON with these fields:
 | Successful cancel | `cancel` | `200` | JSON | `ExecutionCancelResult` |
 | Invalid request body, request validation failure, or request/fact mismatch | `:prepare`, `:submit` | `400` | JSON | `invalid_request` |
 | Request body longer than 256 KiB | `:prepare`, `:submit` | `413` | JSON | `request_too_large` |
-| Unsupported, disabled, or invalid runtime profile selection | `:prepare`, `:submit` | `400` | JSON | `unsupported_runtime_profile` |
+| Unsupported runtime profile selection | `:prepare`, `:submit` | `400` | JSON | `unsupported_runtime_profile` |
 | Unauthorized caller | all lifecycle/execution endpoints | `401` | plain text | authenticated caller identity required |
 | Forbidden caller | all lifecycle/execution endpoints | `403` | plain text | bootstrap or disallowed identity |
 | Aggregate artifact evidence invalid during admission | `:prepare`, `:submit` | `403` | JSON | `artifact_evidence_invalid` |

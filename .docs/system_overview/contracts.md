@@ -809,7 +809,7 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
   approval authority, backend scheduler IDs as public authority, or live
   credential/security material. Logs and result bodies remain payload/output
   surfaces; their raw content is not an ES-owned authority source.
-- ES submit/status expose a bounded `authority_handoff` read fact for submitted runs when ES can recover the submitted runtime handoff. It contains only non-secret facts ES selected or derived during admission/runtime handoff: runtime profile, workload identity endpoint handoff, workload-vault auth plan metadata, selected workload-zone Vault config digest, and bounded profile credential-location metadata. It is not live credential, lease, token-expiry, approval, scheduler-ID, or lifecycle-store state.
+- ES submit/status expose a bounded `authority_handoff` read fact for submitted runs when ES can recover the submitted runtime handoff. It contains only non-secret facts ES selected or derived during admission/runtime handoff: runtime profile, workload identity endpoint handoff, workload-vault auth plan metadata, and selected workload-zone Vault config digest. It is not live credential, lease, token-expiry, approval, scheduler-ID, or lifecycle-store state.
 - `authority_handoff` remains bounded non-secret runtime handoff evidence; it
   never becomes a live credential, lease, approval, or scheduler truth.
 - ES-retained result bundles are opaque output material. They are not logs wrappers, CP checkpoints, review decisions, finalization records, or ES-owned orchestration state.

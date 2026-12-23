@@ -1,6 +1,7 @@
 package executionsubstrate_test
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -133,7 +134,7 @@ var retirementSentences = map[string][]string{
 		"`sudo scripts/remote_alpha_upgrade_es.sh drop-retired-profile` takes it out of a Remote Alpha box's `es.json`, with the workload grants for that profile, and adds nothing.",
 		"for fresh Linux workload-zone VMs, `scripts/70_linux_setup.sh` now installs Docker, Nomad, Vault, and Go, writes the current single-node `/etc/nomad.d/nomad.hcl` with bind mounts enabled and Nomad Docker image cleanup disabled, and then tries to qualify the root-managed `nomad.service` baseline",
 		"submit-ready: prepare-ready plus ES submit config present (including a `nomad.token_file` that is a regular 0400/0600 file), Nomad presenting the pinned certificate over TLS 1.3 with at least 14 days of validity left, Docker available, Nomad leader present, Nomad enforcing ACLs with no anonymous policy (read with the observer token named by `NOMAD_TOKEN_FILE`), and at least one ready Nomad client node that exposes positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network",
-		"Nomad Docker image garbage collection disabled in that block through `gc { image = false }`, so Nomad does not remove a local image after a stopped allocation (the supported config no longer writes the older `client.options` keys `docker.cleanup.image` and `docker.volumes.enabled`, and readiness reads the plugin block instead, which Nomad 2.1 reports as an object and Nomad 2.0 as a list holding one object; both are accepted)",
+		"Nomad Docker image garbage collection disabled in that block through `gc { image = false }`, so Nomad does not remove a local image after a stopped allocation (the supported config no longer writes the older `client.options` keys `docker.cleanup.image` and `docker.volumes.enabled`; readiness does not check this setting)",
 		"`scripts/72_supported_local_setup.sh setup` is the guest-side repo-owned proof-environment helper; it writes the current Dockerfile/TLS/config/blob assets, installs the `es-runtime-support` binary path used by ES submit config, boots a proof-scoped real SPIRE server/agent path and real Workload API socket, derives proof-only Vault JWT validation material from the SPIRE bundle, starts and configures the proof-scoped real Vault dev/test target, explicitly ensures the proof JWT auth mount plus the proof-owned KV v2 secret mount needed by the bounded credential-flow proof, writes `managed-secrets.conf`, writes `env.sh`, and replaces the earlier out-of-repo `/tmp` harnesses",
 		"`.out/Dockerfile` remains the tracked control-plane image projection, and kept integration harness workspaces such as `es-submit-*` are created under `.out/`",
 		"`scripts/72_supported_local_setup.sh`, the proof wrapper that has since been removed, and the existing bring-up and execute-loop helpers.",
@@ -163,7 +164,9 @@ var retirementSentences = map[string][]string{
 	".docs/system_overview/remote_supported_host_alpha.md": {
 		"A box that an earlier upgrade moved to HTTPS still has the retired profile in its `es.json`: the block `execution.runtime_profiles.control_plane_normal_shell`, and a workload grant for the profile where someone wrote one.",
 		"Current ES refuses such a file, so `drop-retired-profile` has to run before the ES binary deployment brings a current ES; the deployment's config check stops it otherwise.",
-		"`drop-retired-profile` takes out that block and every grant whose `runtime_profile` is `control-plane-normal-shell/v1`.",
+		"`drop-retired-profile` takes out that block, also when it is disabled, and every grant whose `runtime_profile` is `control-plane-normal-shell/v1`.",
+		"It takes out an `execution.runtime_profiles` that holds no profile too, because current ES refuses the key itself.",
+		"| the box build's 49 key paths, of which the five of the retired runtime profile may be gone, and the four that ES PR #54's upgrade added",
 		"It adds nothing: the box's ES already enforces grants, so a grant that is not in the file is a network that the caller does not have.",
 		"It keeps every other key, value and grant, the key order, and the file's owner, group and mode.",
 		"It does not take the caller `service/control-plane` out of an allowlist, nor a grant that names that caller for another profile: the owner does both by hand.",
@@ -290,6 +293,87 @@ func TestDocsKeepTheRetirementSentences(t *testing.T) {
 			if got := strings.Count(document, sentence); got < count {
 				t.Errorf("%s has %d times, want %d: %q", path, got, count, sentence)
 			}
+		}
+	}
+}
+
+// retiredNames finds the retired runtime profile, by its name or its config
+// key, the caller service/control-plane and the script that proved them. The
+// key execution.runtime_profiles is not here: a later profile may use it.
+var retiredNames = regexp.MustCompile(`(?i)control[-_]plane[-_]normal[-_]shell|service/control-plane|73_supported_local_proof`)
+
+// retiredNameMentions are the only places outside tests that may use those
+// names, by file, each with enough of its text to show that it calls the
+// thing retired, records history or takes it out of a host.
+var retiredNameMentions = map[string][]string{
+	".docs/commercialization/claim-ledger.md": {
+		"`Remote Alpha`, `control-plane-normal-shell/v1`, `authority_handoff`,",
+	},
+	".docs/execution_lifecycle/contracts.md": {
+		"| any other non-empty value, the retired `control-plane-normal-shell/v1` included | `Rejected/unsupported` |",
+	},
+	".docs/execution_lifecycle/implementation.md": {
+		"refuse every other value, the retired `control-plane-normal-shell/v1` included.",
+	},
+	".docs/system_overview/configuration.md": {
+		"`execution.runtime_profiles`, which configured the retired `control-plane-normal-shell/v1` profile, is no longer a key ES knows:",
+	},
+	".docs/system_overview/contracts.md": {
+		"The bounded `control-plane-normal-shell/v1` profile is retired, and ES refuses a request that names it.",
+	},
+	".docs/system_overview/remote_alpha_external_tls_one_time_incident_contract.md": {
+		"\"control_plane_uri\": \"spiffe://execution.internal/service/control-plane\",",
+	},
+	".docs/system_overview/remote_supported_host_alpha.md": {
+		"takes the retired runtime profile `control-plane-normal-shell/v1` out of the installed `es.json`",
+		"still has the retired profile in its `es.json`: the block `execution.runtime_profiles.control_plane_normal_shell`,",
+		"takes out that block, also when it is disabled, and every grant whose `runtime_profile` is `control-plane-normal-shell/v1`.",
+		"It does not take the caller `service/control-plane` out of an allowlist,",
+	},
+	".runbooks/execution/Governed Execution ES Submit Runtime Identity Vault Login Workload.md": {
+		"the supported-local proof wrapper `scripts/73_supported_local_proof.sh`, left with the script,",
+	},
+	".runbooks/system/Governed Execution ES System Bring-Up.md": {
+		"so the parts of this runbook that served them left: the proof wrapper `scripts/73_supported_local_proof.sh`",
+	},
+	"PLANS.md": {
+		"the profile `control-plane-normal-shell/v1`, which ran the Codex CLI for Control Plane, and the caller `service/control-plane` are gone,",
+		"The caller path `service/control-plane` means nothing special to ES, so an allowlist that still lists it still admits it: take it out",
+	},
+	"scripts/internal/remote_alpha_upgrade_es.py": {
+		"RETIRED_RUNTIME_PROFILE = \"control-plane-normal-shell/v1\"",
+		"and \"control_plane_normal_shell\" in profiles:",
+		"if name != \"control_plane_normal_shell\"}",
+		"changes.append(\"execution.runtime_profiles.control_plane_normal_shell (removed)\")",
+	},
+}
+
+// TestOnlyListedFilesNameTheRetiredProfileAndCaller fails when a file uses a
+// retired name in a place that is not listed, so that no text or script
+// offers the profile, the caller or the script as something ES still has.
+func TestOnlyListedFilesNameTheRetiredProfileAndCaller(t *testing.T) {
+	files, _ := repositoryFiles(t)
+	seen := map[string]bool{}
+	for _, path := range files {
+		if strings.HasSuffix(path, "_test.go") || strings.Contains(path, "/testdata/") {
+			continue
+		}
+		text := compactText(mustRead(t, path))
+		for _, mention := range retiredNameMentions[path] {
+			if got := strings.Count(text, mention); got != 1 || !retiredNames.MatchString(mention) {
+				t.Errorf("%s has %d times, want once, and with a retired name in it: %q", path, got, mention)
+			}
+			text = strings.Replace(text, mention, "", 1)
+		}
+		seen[path] = true
+		if at := retiredNames.FindStringIndex(text); at != nil {
+			t.Errorf("%s names %q, which is retired, in a place that is not listed: ...%s...; say that it is retired or take it out, and list it in retiredNameMentions",
+				path, text[at[0]:at[1]], text[max(0, at[0]-80):min(len(text), at[1]+80)])
+		}
+	}
+	for path := range retiredNameMentions {
+		if !seen[path] {
+			t.Errorf("%s is listed in retiredNameMentions but is not a file of the repository", path)
 		}
 	}
 }

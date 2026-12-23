@@ -164,7 +164,7 @@ client_next_step_for_category() {
       fi
       ;;
     "$(client_category_substrate)")
-      printf '%s\n' "Re-run scripts/01_bringup.sh check, then verify Docker, required runtime-profile images, Nomad leader/client readiness, and ES submit config before retrying ${phase}. ${diagnostics} ${reference}"
+      printf '%s\n' "Re-run scripts/01_bringup.sh check, then verify Docker, Nomad leader/client readiness, and ES submit config before retrying ${phase}. ${diagnostics} ${reference}"
       ;;
     "$(client_category_execution)")
       printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"

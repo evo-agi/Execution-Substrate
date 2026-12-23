@@ -491,7 +491,7 @@ func TestEveryESAdmissionPolicyReasonCodeIsAnAdmissionPolicyRefusal(t *testing.T
 }
 
 func TestSubmitHTTPFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) {
-	const genericSubstrateAdvice = "Re-run scripts/01_bringup.sh check, then verify Docker, required runtime-profile images, Nomad leader/client readiness, and ES submit config before retrying"
+	const genericSubstrateAdvice = "Re-run scripts/01_bringup.sh check, then verify Docker, Nomad leader/client readiness, and ES submit config before retrying"
 
 	for _, tc := range []struct {
 		name         string
