@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1138,6 +1139,7 @@ func TestOperationalRetainedAdmissionAsksAboutTheBoundRun(t *testing.T) {
 	}
 	// A retained continuation has no ARS or resolver dependency. It asks
 	// EGS once, only to confirm the trust it was commissioned with.
+	registry := f.service.arsClient
 	f.service.arsClient = nil
 	before := operationalPrestageStateAt(t, f)
 	requests := f.egs.count()
@@ -1172,6 +1174,54 @@ func TestOperationalRetainedAdmissionAsksAboutTheBoundRun(t *testing.T) {
 	}
 	if reason := f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), original, f.domain.realm); reason != reliablesubmit.OperationalReasonNone {
 		t.Fatalf("control: the same claim with its caller: reason=%d", reason)
+	}
+	// A claim with limits of its own is judged by those limits.
+	f.service.arsClient = registry
+	f.raw = operationalRequestVariant(t, f, func(outer, _ map[string]any) {
+		outer["timeout_seconds"] = 77
+		outer["resources"] = map[string]any{"cpu": 321, "memory_mb": 654}
+	})
+	asked = nil
+	if reason := f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), operationalV2Original(t, f), f.domain.realm); reason != reliablesubmit.OperationalReasonNone {
+		t.Fatalf("a claim with limits of its own: reason=%d", reason)
+	}
+	want.CPU, want.MemoryMB, want.TimeoutSeconds = 321, 654, 77
+	if !slices.Equal(asked, []ownerpolicy.Run{want}) {
+		t.Fatalf("the owner's rules were asked about %+v, want %+v", asked, want)
+	}
+}
+
+// A later ES can refuse a payload that the ES which took the claim accepted.
+// So the shape of the retained payload is checked again before each delivery.
+func TestOperationalRetainedAdmissionChecksThePayloadAgain(t *testing.T) {
+	f := operationalSeedIntent(t)
+	withPayload := func(payload []byte) verifiedOperationalOriginal {
+		record := operationalFixtureEvidence(t, f)
+		artifact := preparedArtifactFixture{privateKey: f.signerPrivateKey, keyID: record.Seal.KeyID, evidence: record}
+		bindSignedPayload(t, &artifact, payload)
+		signed, err := json.Marshal(artifact.evidence)
+		if err != nil {
+			t.Fatal(err)
+		}
+		identity := artifact.evidence.Claims.Package.Identity
+		original := operationalV2Original(t, f)
+		original.delivery.originalIntent.artifactDigest = identity.ArtifactDigest
+		original.delivery.request.Invocation.ArtifactDigest = identity.ArtifactDigest
+		original.resolved.plan.artifactDigest = identity.ArtifactDigest
+		original.resolved.plan.payloadDigest = identity.PayloadDigest
+		original.resolved.material.payloadBytes = payload
+		original.resolved.provenanceRecord = string(signed)
+		return original
+	}
+	judge := func(original verifiedOperationalOriginal) reliablesubmit.OperationalReason {
+		return f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), original, f.domain.realm)
+	}
+	f.asked.Store(0)
+	if reason := judge(withPayload(buildStaticScriptArchive(t, map[string][]byte{"other": []byte(testScript)}))); reason != reliablesubmit.OperationalDenied || f.asked.Load() != 0 {
+		t.Fatalf("a retained payload without an entrypoint: reason=%d, the rules were asked %d times", reason, f.asked.Load())
+	}
+	if reason := judge(withPayload(buildStaticScriptArchive(t, map[string][]byte{staticScriptEntrypointName: []byte("echo other\n")}))); reason != reliablesubmit.OperationalReasonNone {
+		t.Fatalf("control: another payload with an entrypoint: reason=%d", reason)
 	}
 }
 
