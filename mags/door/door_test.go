@@ -646,7 +646,7 @@ func TestAnswersThatAreChargedInFull(t *testing.T) {
 				t.Fatalf("%d %q, %v", status, body, err)
 			}
 			if test.refusal != "" {
-				if !strings.Contains(body, `"message":"`+test.refusal+`: `) {
+				if !json.Valid([]byte(body)) || !strings.Contains(body, `"message":"`+test.refusal+`: `) {
 					t.Errorf("body %s", body)
 				}
 			} else if test.name != "a redirect" && body != test.body {
