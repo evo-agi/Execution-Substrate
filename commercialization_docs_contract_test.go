@@ -12,6 +12,8 @@ import "testing"
 // buyers, which are meant to change with every conversation.
 var commercialSentences = map[string][]string{
 	".docs/commercialization/claim-ledger.md": {
+		"| Blocks dangerous commands; detects malware | Two built-in policies compare text in one file, and a script that does the same with other text passes. | Refuses a package whose signed evidence is missing or not valid. |",
+		"| G-17 | \"The owner writes and signs the admission rules\" | Rules in the Cedar language that the owner signs. This is an accepted direction; today the owner sets grants and two text policies in an unsigned configuration file. | A shipped rule change, with a refusal by an owner-signed rule shown. |",
 		"This ledger lists what may be said in public about Execution Substrate (ES), what must be said with it, and what must not be said.",
 		"Use it before writing a page, a deck or a demo script.",
 		"It records claims.",

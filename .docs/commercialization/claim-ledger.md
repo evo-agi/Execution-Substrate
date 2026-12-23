@@ -118,6 +118,7 @@ claim.
 | Makes agents safe; every agent action is checked | ES checks what starts. It does not watch each step of an admitted workload. | ES decides which exact package may start, for whom, and with what access. |
 | Runs any vendor's agent | That is the goal. No real agent has been run through ES yet (G-06). | Built toward running any vendor's agent. |
 | Sandbox; least privilege; rootless | Docker isolates the container, and the runtime still starts as root before it drops to the workload's user. | Runs admitted workloads in Docker containers. |
+| Blocks dangerous commands; detects malware | Two built-in policies compare text in one file, and a script that does the same with other text passes. | Refuses a package whose signed evidence is missing or not valid. |
 | Stops an agent at once; canceled means stopped | A cancel is a request to Nomad. | Requests a stop, and shows later whether the run ended. |
 | Revocation kills running agents | It refuses the next request. | Refuses a revoked package from the next request on. |
 | Audit trail; proof for auditors; compliant | ES keeps no record of its decisions yet, and no auditor has reviewed one. | Status, logs and results that help a person review a run. |
@@ -146,6 +147,7 @@ Each gap blocks a claim. Remove the block only when the named proof exists.
 | G-14 | "Limits where a workload can connect" | An allowed list of destinations for a granted run. | Egress lanes, shown to block a destination that is not listed. |
 | G-15 | "Each workload has its own identity and secrets" | A separate identity for each named workload. | The identity part of the workload grants contract, implemented. |
 | G-16 | "Limits what an agent spends" | A spending limit on the model key of a run. | A run that is refused more spending at its limit. |
+| G-17 | "The owner writes and signs the admission rules" | Rules in the Cedar language that the owner signs. This is an accepted direction; today the owner sets grants and two text policies in an unsigned configuration file. | A shipped rule change, with a refusal by an owner-signed rule shown. |
 
 ## 7. Demo checklist
 

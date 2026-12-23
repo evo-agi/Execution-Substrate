@@ -37,6 +37,7 @@ var claimLedgerGaps = map[string]string{
 	"G-14": `"Limits where a workload can connect"`,
 	"G-15": `"Each workload has its own identity and secrets"`,
 	"G-16": `"Limits what an agent spends"`,
+	"G-17": `"The owner writes and signs the admission rules"`,
 }
 
 // ledgerRows returns the cells of each table row of a section whose first

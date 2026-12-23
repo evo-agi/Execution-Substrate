@@ -6458,7 +6458,7 @@ func TestAdmissionPolicyLayerV0ContractIsDocumented(t *testing.T) {
 	assertContainsAll(t, "MVP C6 admission policy row", mvp,
 		"ES Admission Policy Layer v0 | `stable contract`",
 		"redacted denials and one bounded selected-pattern static-script content policy",
-		"CP may preflight or render ES decisions later, but CP does not become the final ES gate; IM remains readiness/provenance/diagnostics only.",
+		"A client may preflight or render ES decisions, but no client becomes the final ES gate; IM remains readiness/provenance/diagnostics only.",
 	)
 }
 
