@@ -209,7 +209,7 @@ func TestLoadRulesRefusesWhatESDoesNotTake(t *testing.T) {
 		{"a rule that stops halfway", good + "\n" + `@id("half") permit (principal,`, "the rules are not Cedar: parser error: parse error at <input>:4:31"},
 		{"a template", `@id("t") permit (principal == ?principal, action == ES::Action::"run", resource);`, "the rules are not Cedar"},
 		{"a rule without an id", good + `permit (principal, action == ES::Action::"run", resource);`, "rule 2, on line 3, needs its own @id"},
-		{"an empty id", `@id("") permit (principal, action == ES::Action::"run", resource);`, `rule 1, on line 1, needs its own @id("...") of at most 64 lowercase letters, digits, dots, dashes and underscores, starting with a letter or a digit`},
+		{"an empty id", `@id("") permit (principal, action == ES::Action::"run", resource);`, "rule 1, on line 1, needs its own @id"},
 		{"an id with a space", ownerpolicytest.Rule("two words", "", "run"), "needs its own @id"},
 		{"an id with a capital", ownerpolicytest.Rule("Good", "", "run"), "needs its own @id"},
 		{"an id with a later capital", ownerpolicytest.Rule("gooD", "", "run"), "needs its own @id"},
@@ -260,5 +260,9 @@ func TestLoadRulesRefusesWhatESDoesNotTake(t *testing.T) {
 		if _, err := ownerpolicy.LoadRules(rules); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
+	}
+	const form = `rule 1, on line 1, needs its own @id("...") of at most 64 lowercase letters, digits, dots, dashes and underscores, starting with a letter or a digit`
+	if _, err := ownerpolicy.LoadRules(ownerpolicytest.Rule("Good", "", "run")); err == nil || err.Error() != form {
+		t.Fatalf("an id with a capital: %v, want %s", err, form)
 	}
 }
