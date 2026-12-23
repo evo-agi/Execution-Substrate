@@ -1217,6 +1217,11 @@ one record can have entries of more than one.
   each: usually about 1.6 KB, and about 6 KB for a run with eight mounts. Once it
   has room for fewer than 100,000 more, ES says in its log, every 1,000 entries,
   how much room is left.
+- At most 100,000 of them are of one caller, so that no caller can fill the
+  record alone. Once a caller has room for fewer than 10,000 more, ES says in its
+  log, every 1,000 entries of that caller, which caller it is and how much room it
+  has left. The second entry of an admitted run counts, but is stored even when
+  its caller has no room left.
 - No request makes an entry too long. Of what a caller or a publisher chooses, an
   entry holds only digests and a trace ID, which have a fixed length, and for each
   artifact a type of at most 128 characters. Of the owner's rules it holds at most
@@ -1245,7 +1250,10 @@ one record can have entries of more than one.
   the last sync of a write or a disk that was full at that moment, the record
   takes no further entry, and ES answers every `:prepare` and `:submit` as
   above, until it is restarted: free the disk or check it, then restart ES.
-- A full record is refused in the same way until the owner trims it.
+- When the record is full, ES refuses every decision in the same way until the
+  owner trims it. When one caller has no room left, ES refuses the requests of
+  that caller in the same way until a trim has removed entries of it, and decides
+  on those of the other callers as before.
 - A caller that leaves before the answer does not keep its request out of the
   record.
 
@@ -1253,7 +1261,8 @@ one record can have entries of more than one.
 
 - An entry is private: it names callers, publishers and artifacts. ES signs
   none and sends none anywhere. Only the entry's number, hash, operation,
-  outcome and trace ID go into ES's log.
+  outcome and trace ID go into ES's log, and the caller's SPIFFE ID once that
+  caller has little room left in the record or none.
 - An entry is checked as a whole, so a copy with a field taken out no longer
   fits its hash, and would not fit a signature over it either. A statement about
   a decision that is signed or shown to others is therefore a document of its
@@ -1283,7 +1292,11 @@ one record can have entries of more than one.
 - A disk that hangs holds the request, past `http.write_timeout_seconds` too.
   When the disk goes on, ES goes on: it can start an admitted run whose caller can
   no longer get the answer.
-- A caller that section 4 accepts can fill the record with requests.
+- A caller that section 4 accepts can use up its own room in the record with
+  requests, and ten such callers together can fill the record for everyone. A
+  caller is one SPIFFE ID, so whoever can issue client certificates below an
+  allowed path prefix can be all ten. Many requests of one caller also slow the
+  others down, because ES stores one entry at a time.
 - The request digest lets a person who has the record and a guess of a whole
   request body check that guess.
 - A trim leaves the file of the database at its size, and ES uses the room again.
@@ -1296,8 +1309,10 @@ one record can have entries of more than one.
   and one of the fixed runtime profile names, and no other text: no environment
   key or value, argument, annotation, path or unknown field. A message of ES
   that quotes the request is recorded without the quote.
-- No admission, answer, claim or readiness value reads the record. In
-  admission, ES's code adds entries and has no other use of it.
+- No admission, answer, claim or readiness value reads what an entry says. In
+  admission, ES's code adds entries and has no other use of the record. ES counts
+  the entries, in all and for each caller, only to know whether the record has
+  room for one more.
 - The record is not a public surface: no request field, response field or
   producer declaration names it, and only the code above tells a caller that it
   exists.

@@ -1014,7 +1014,7 @@ protects proof configuration.
 | Category | Exact field and type | Protected fact | Writers | Readers | Lifetime |
 | --- | --- | --- | --- | --- | --- |
 | Lock | `es/admission:Service.mu:sync.RWMutex` | `trustModel *egscontract.RuntimeTrustPolicy` and `trustModelSequence int64`, the newest trust model the Service accepted; `trustSequence int64`, `trustLists [32]byte`, `trustListsKnown bool`, `trustFloorRevision int64`, `trustFloorStale bool` and `trustFloorUnconfirmed bool`, the Service's copy of the trust floor its installation database stores (`.docs/system_overview/contracts.md`, section 8, "Trust floor"); verified startup state; and the order of a trust load or an admission's acceptance against the install of the one-shot operational view | `Service.acceptTrustModel`, called by `Service.Initialize` and `Service.currentTrustModel` under the lock; `Service.holdTrustFloor`, called by `Service.acceptTrustModel` and, through `Service.holdTrustFloorOf`, by `Service.installOperationalAdmission` and `Service.confirmOperationalAdmission` under the lock; `NewService`, which sets `trustFloorUnconfirmed` in the Service it makes, and `Service.confirmTrustFloor`, called by `NewService`, both before the Service is shared; `Service.setTrustFloor`, called by `NewService` and `Service.confirmTrustFloor` before the Service is shared and by `Service.holdTrustFloor`; `Service.Close`, which marks the floor to be read again, under the lock; `Service.Initialize` | `Service.acceptTrustModel`, `Service.confirmTrustFloor`, `Service.holdTrustFloor`, `Service.installOperationalAdmission` | Admission service instance |
-| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, and `decisionUnknown bool`, which stops further entries in the record of admission decisions after one of unknown outcome | `sqliteStore.Close`; `sqliteStore.AppendDecision`, which writes `decisionUnknown` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AddOwnerPolicy`, `sqliteStore.OwnerPolicyRevisions`, `sqliteStore.AppendDecision`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |
+| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, `decisionUnknown bool`, which stops further entries in the record of admission decisions after one of unknown outcome, and `entriesOf map[string]int64`, how many entries of that record each caller has | `sqliteStore.Close`; `sqliteStore.AppendDecision`, which writes `decisionUnknown` and `entriesOf`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AddOwnerPolicy`, `sqliteStore.OwnerPolicyRevisions`, `sqliteStore.AppendDecision`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |
 | Lock | `es/admission/internal/admissionstate:state.mu:sync.RWMutex` | The one-shot operational view of one Service, its monotonic withdrawal and supersession latches, and the last confirmation time | `State.Install`, `State.Withdraw`, `State.Confirm` | `State.Commissioned`, `State.Installable`, `State.Confirmable`, `State.Current`, `State.Inspect` | Admission service instance |
 | Lock | `es/app:App.mu:sync.RWMutex` | `started bool`, `listener net.Listener` | `App.Start` writes both. `App.Shutdown` writes `started`. | `App.Started` reads `started`. `App.Addr` reads `listener`. | App instance |
 | Lock | `es/runtimehelper:helperServer.mu:sync.RWMutex` | `token cachedToken` | `helperServer.fetchAndStoreToken` | `helperServer.currentToken` | Runtime-helper process |
@@ -1092,7 +1092,12 @@ allocator and permit preflight ordering.
 package map, `reservedRuntimeEnvKeys`, is static lookup vocabulary. There is no package-level synchronization authority. The structural map scan
 follows three invocation-local references into the existing descriptor tree:
 `handoffOwner.stage`, `liveSender.owner`, and `liveSender.self`. They retain
-the held stage for revalidation and do not introduce a stage registry. SQLite owns committed claim, progress, key and grant/use state.
+the held stage for revalidation and do not introduce a stage registry. It also
+finds one map, `sqliteStore.entriesOf`: how many entries each caller has in the
+record of admission decisions. The stored record is what counts: `sqliteStore.verify`
+counts it anew each time the database is opened, and while it is open no other
+process can write to it. The map says only whether the record has room for one
+more entry of a caller, and is no claim, lease or run state. SQLite owns committed claim, progress, key and grant/use state.
 The private primitives protect handle and invocation lifetimes and one-use
 consumption. Reference carriers convey those same protections without
 independent authority. These fields confer no durable run truth, process-global
@@ -1140,7 +1145,8 @@ descriptor custody and the documented retention rule.
 
 Production source inventories therefore reject `unix.Flock`, any unreviewed
 package-level mutable map or synchronization object, any map beside a
-synchronization field, and the exact normalized token set
+synchronization field except `sqliteStore.entriesOf` (§7.4), and the exact
+normalized token set
 `.execution-substrate-namespace-lease-v1`, `namespacelease`,
 `namespaceregistry`, `stagingregistry`, `resultsregistry`,
 `processlifetimelease`, `rootpair`, `mutationpoison`, and `poisonstate`.

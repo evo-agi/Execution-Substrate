@@ -2548,8 +2548,13 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 		"execution-substrate/es/admission:liveSender.owner:*admission.handoffOwner",
 		"execution-substrate/es/admission:liveSender.self:*admission.liveSender",
 	}
-	if !reflect.DeepEqual(mapsBesideSynchronization, wantHeldStageReferences) {
-		t.Fatalf("structural map references beside synchronization changed: got %v want %v", mapsBesideSynchronization, wantHeldStageReferences)
+	// How many entries each caller has in the record of admission decisions,
+	// counted from the record each time it is opened. It is no lease, registry
+	// or run state (.docs/execution_lifecycle/es_execution_admission_model.md,
+	// section 7.4).
+	wantMapsBesideSynchronization := append(wantHeldStageReferences, "execution-substrate/es/controlstate:sqliteStore.entriesOf:map[string]int64")
+	if !reflect.DeepEqual(mapsBesideSynchronization, wantMapsBesideSynchronization) {
+		t.Fatalf("structural map references beside synchronization changed: got %v want %v", mapsBesideSynchronization, wantMapsBesideSynchronization)
 	}
 }
 
@@ -8973,7 +8978,6 @@ encoding/json:encoding/json.NewDecoder 1
 errors:errors.Is 8
 errors:errors.Join 4
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
-execution-substrate/es/controlstate:(execution-substrate/es/controlstate.DecisionRange).Count 1
 execution-substrate/es/controlstate:execution-substrate/es/controlstate.DigestText 1
 fmt:fmt.Errorf 115
 fmt:fmt.Sprintf 3
@@ -8992,7 +8996,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Syscall 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
 io:io.ReadAll 1
-log:log.Printf 3
+log:log.Printf 4
 net/http:(*net/http.Client).Do 3
 net/http:(net/http.Header).Set 3
 net/http:net/http.NewRequestWithContext 3
@@ -9102,7 +9106,6 @@ encoding/json:encoding/json.NewDecoder 1
 errors:errors.Is 8
 errors:errors.Join 4
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
-execution-substrate/es/controlstate:(execution-substrate/es/controlstate.DecisionRange).Count 1
 execution-substrate/es/controlstate:execution-substrate/es/controlstate.DigestText 1
 fmt:fmt.Errorf 139
 fmt:fmt.Sprintf 4
@@ -9122,7 +9125,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
 io:io.LimitReader 1
 io:io.ReadAll 2
-log:log.Printf 3
+log:log.Printf 4
 net/http:(*net/http.Client).Do 3
 net/http:(net/http.Header).Set 3
 net/http:net/http.NewRequestWithContext 3

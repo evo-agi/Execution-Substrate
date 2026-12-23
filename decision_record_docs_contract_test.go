@@ -99,6 +99,9 @@ var decisionRecordContract = []string{
 		"The hash is the one the next entry names, so logs kept on another host show a record that was changed or cut after them.",
 	"- ES deletes no entry. The record takes 1,000,000 entries, of at most 32 KiB each: usually about 1.6 KB, and about 6 KB for a run with eight mounts. " +
 		"Once it has room for fewer than 100,000 more, ES says in its log, every 1,000 entries, how much room is left.",
+	"- At most 100,000 of them are of one caller, so that no caller can fill the record alone. " +
+		"Once a caller has room for fewer than 10,000 more, ES says in its log, every 1,000 entries of that caller, which caller it is and how much room it has left. " +
+		"The second entry of an admitted run counts, but is stored even when its caller has no room left.",
 	"- No request makes an entry too long. " +
 		"Of what a caller or a publisher chooses, an entry holds only digests and a trace ID, which have a fixed length, and for each artifact a type of at most 128 characters. " +
 		"Of the owner's rules it holds at most 4 ids for each effect. " +
@@ -112,11 +115,12 @@ var decisionRecordContract = []string{
 	"- That holds for a refusal too, so that every refusal with another code is in the record. " +
 		"Two answers are not: the second entry of an admitted run, which ES tries once and whose failure it only logs, because the answer about the run says more; and an answer to a caller that section 4 refuses.",
 	"- When ES cannot tell whether the disk holds an entry, as after a disk error at the last sync of a write or a disk that was full at that moment, the record takes no further entry, and ES answers every `:prepare` and `:submit` as above, until it is restarted: free the disk or check it, then restart ES.",
-	"- A full record is refused in the same way until the owner trims it.",
+	"- When the record is full, ES refuses every decision in the same way until the owner trims it. " +
+		"When one caller has no room left, ES refuses the requests of that caller in the same way until a trim has removed entries of it, and decides on those of the other callers as before.",
 	"- A caller that leaves before the answer does not keep its request out of the record.",
 	"### Showing a decision to others",
 	"- An entry is private: it names callers, publishers and artifacts. ES signs none and sends none anywhere. " +
-		"Only the entry's number, hash, operation, outcome and trace ID go into ES's log.",
+		"Only the entry's number, hash, operation, outcome and trace ID go into ES's log, and the caller's SPIFFE ID once that caller has little room left in the record or none.",
 	"- An entry is checked as a whole, so a copy with a field taken out no longer fits its hash, and would not fit a signature over it either. " +
 		"A statement about a decision that is signed or shown to others is therefore a document of its own. " +
 		"It holds only the fields that its readers may see, and can name the entry by its hash. ES makes no such document yet.",
@@ -134,7 +138,9 @@ var decisionRecordContract = []string{
 	"- `time` follows the host's clock, which can step. `sequence` gives the order.",
 	"- A disk that hangs holds the request, past `http.write_timeout_seconds` too. " +
 		"When the disk goes on, ES goes on: it can start an admitted run whose caller can no longer get the answer.",
-	"- A caller that section 4 accepts can fill the record with requests.",
+	"- A caller that section 4 accepts can use up its own room in the record with requests, and ten such callers together can fill the record for everyone. " +
+		"A caller is one SPIFFE ID, so whoever can issue client certificates below an allowed path prefix can be all ten. " +
+		"Many requests of one caller also slow the others down, because ES stores one entry at a time.",
 	"- The request digest lets a person who has the record and a guess of a whole request body check that guess.",
 	"- A trim leaves the file of the database at its size, and ES uses the room again.",
 	"### Guardrails",
@@ -142,7 +148,8 @@ var decisionRecordContract = []string{
 		"Of the owner policy it holds the revision, the digest and the ids of rules, and not what a rule says. " +
 		"Of the request it holds the artifact digests it names, the trace ID and one of the fixed runtime profile names, and no other text: no environment key or value, argument, annotation, path or unknown field. " +
 		"A message of ES that quotes the request is recorded without the quote.",
-	"- No admission, answer, claim or readiness value reads the record. In admission, ES's code adds entries and has no other use of it.",
+	"- No admission, answer, claim or readiness value reads what an entry says. In admission, ES's code adds entries and has no other use of the record. " +
+		"ES counts the entries, in all and for each caller, only to know whether the record has room for one more.",
 	"- The record is not a public surface: no request field, response field or producer declaration names it, and only the code above tells a caller that it exists.",
 	"- `sequence`, `previous` and the entry's exact bytes are for checking the record. They are no idempotency key, no claim and no proof to a third party.",
 }
@@ -166,11 +173,15 @@ var decisionRecordProcedures = []string{
 		"Each start of ES, each `es state` command but `init`, `es policy install` and `es policy show` read all of it. " +
 		"For a full record that takes some seconds, or about a minute after a reboot of the host, when the file is not in memory, and `es state restore` reads it twice. " +
 		"`scripts/01_bringup.sh` and `scripts/10_health_check.sh` wait 30 seconds for ES: give them a higher `READY_TIMEOUT_SECONDS` when the record is large. " +
-		"Once there is room for fewer than 100,000 more entries, ES says so in its log, every 1,000 entries. " +
-		"A full record stops every admission until you trim it, and any caller ES serves can fill it.",
+		"Once there is room for fewer than 100,000 more entries, ES says so in its log, every 1,000 entries. A full record stops every admission until you trim it.",
+	"- At most 100,000 entries of the record are of one caller, which is one SPIFFE ID. " +
+		"Once a caller has room for fewer than 10,000 more, ES says so in its log, every 1,000 entries of that caller, and names it. " +
+		"ES refuses a caller that has no room left until you trim the record, and goes on with the others. " +
+		"A trim gives a caller back the room of the entries of that caller that it removes. Find out first why the caller sent that many requests. " +
+		"When it should not have, stop it: `authorization.allowed_spiffe_path_prefixes` says which callers ES serves.",
 	"- When ES answers `503` `decision_record_unavailable`, its log names the cause on a line that starts with `es decision: ES could not record a decision`. " +
-		"On a full record, trim it. " +
-		"When it says that the outcome of an earlier write is unknown, or names a disk error, free or check the disk that holds `state.dir`, then restart ES. " +
+		"When the record is full, or the caller has no room left in it, trim it. " +
+		"When the log says that the outcome of an earlier write is unknown, or names a disk error, free or check the disk that holds `state.dir`, then restart ES. " +
 		"`GET /health` does not look at the record.",
 	"- The database has a format, 3 since it holds the owner policy. " +
 		"The first ES, `es state` or `es policy` command that opens a database of an older format brings it to format 3, and keeps the installation, the floors and the record. " +
@@ -232,8 +243,14 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 		"- No ES-owned checkpoint or terminal decision persistence: the record of admission decisions (section 14) says what ES admitted and refused, not how a run ended",
 	)
 	assertContainsAll(t, "lock inventory", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
-		"| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, and `decisionUnknown bool`, which stops further entries in the record of admission decisions after one of unknown outcome | `sqliteStore.Close`; "+
-			"`sqliteStore.AppendDecision`, which writes `decisionUnknown` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AddOwnerPolicy`, `sqliteStore.OwnerPolicyRevisions`, `sqliteStore.AppendDecision`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |",
+		"| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, `decisionUnknown bool`, which stops further entries in the record of admission decisions after one of unknown outcome, and `entriesOf map[string]int64`, how many entries of that record each caller has | `sqliteStore.Close`; "+
+			"`sqliteStore.AppendDecision`, which writes `decisionUnknown` and `entriesOf`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AddOwnerPolicy`, `sqliteStore.OwnerPolicyRevisions`, `sqliteStore.AppendDecision`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |",
+	)
+	assertContainsAll(t, "map beside a lock", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
+		"It also finds one map, `sqliteStore.entriesOf`: how many entries each caller has in the record of admission decisions. "+
+			"The stored record is what counts: `sqliteStore.verify` counts it anew each time the database is opened, and while it is open no other process can write to it. "+
+			"The map says only whether the record has room for one more entry of a caller, and is no claim, lease or run state.",
+		"any map beside a synchronization field except `sqliteStore.entriesOf` (§7.4),",
 	)
 	assertContainsAll(t, "reliable submit commissioning gate", compactText(mustRead(t, ".docs/execution_lifecycle/reliable_submit_operational_handoff.md")),
 		"| `CP-DECISION-RECORD` | Every delivery that ES admits or refuses on this path has an entry in the record of ES's admission decisions (`.docs/execution_lifecycle/contracts.md`, section 5C), the admit before the provider can send the job, and ES admits nothing that it cannot record. "+
@@ -242,7 +259,8 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 	assertContainsAll(t, "observability", compactText(mustRead(t, ".docs/system_overview/observability.md")),
 		"ES logs one plain line outside this event model for each entry of its record of admission decisions (`.docs/execution_lifecycle/contracts.md`, section 5C): "+
 			"`es decision: entry <n>, <hash>: <operation>, <outcome>, trace <trace ID>`. When it cannot store an entry it logs `es decision: "+
-			"ES could not record a decision (<operation>, <outcome>, trace <trace ID>): <error>`, and once the record has little room left it logs how much, every 1,000 entries. "+
+			"ES could not record a decision (<operation>, <outcome>, trace <trace ID>): <error>`, and once the record has little room left, in all or for one caller, it logs how much, every 1,000 entries. "+
+			"The line about one caller's room, and the error once that caller has none left, name the caller by its SPIFFE ID. "+
 			"The lines carry nothing else of the request or the decision: the record is where the decision is kept, and a log line is no decision.",
 	)
 	assertContainsAll(t, "deployment of the binaries to the Remote Alpha host", compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),

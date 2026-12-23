@@ -20,7 +20,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -465,9 +464,9 @@ type scriptedRecord struct {
 	before func(context.Context, controlstate.Decision) error
 }
 
-func (r scriptedRecord) AppendDecision(ctx context.Context, decision controlstate.Decision) (controlstate.StoredDecision, controlstate.DecisionRange, error) {
+func (r scriptedRecord) AppendDecision(ctx context.Context, decision controlstate.Decision) (controlstate.StoredDecision, controlstate.DecisionRoom, error) {
 	if err := r.before(ctx, decision); err != nil {
-		return controlstate.StoredDecision{}, controlstate.DecisionRange{}, err
+		return controlstate.StoredDecision{}, controlstate.DecisionRoom{}, err
 	}
 	return r.DecisionRecord.AppendDecision(ctx, decision)
 }
@@ -612,49 +611,61 @@ func TestTheLogNamesEachEntryAndItsHash(t *testing.T) {
 	}
 }
 
-// Below a tenth of the record's room ES says every thousand entries how much
-// is left and what to do; above it, and between, it says nothing.
+// Below a tenth of the room ES says every thousand entries how much is left and
+// what to do, for the whole record and for the caller of the entry; above it,
+// and between, it says nothing.
 func TestESSaysInItsLogWhenTheRecordIsNearlyFull(t *testing.T) {
+	const (
+		plenty     = 50_000
+		recordLine = "es decision: the record has room for %s more entries, and without room ES admits nothing: copy the oldest entries elsewhere and remove them with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")"
+		callerLine = "es decision: the record has room for %s more entries of the caller " + testGrantCaller + ", and without room ES refuses that caller: check why it sends so many requests, and trim the record with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")"
+	)
 	for _, test := range []struct {
-		held int64
+		room controlstate.DecisionRoom
 		says string
 	}{
-		{1, ""},
-		{899_000, ""},
-		{900_000, ""},
-		{900_999, ""},
-		{901_000, "99000"},
-		{901_001, ""},
-		{999_000, "1000"},
-		{1_000_000, "0"},
+		{controlstate.DecisionRoom{Record: 999_999, Caller: 99_999}, ""},
+		{controlstate.DecisionRoom{Record: 101_000, Caller: plenty}, ""},
+		{controlstate.DecisionRoom{Record: 100_000, Caller: plenty}, ""},
+		{controlstate.DecisionRoom{Record: 99_001, Caller: plenty}, ""},
+		{controlstate.DecisionRoom{Record: 99_000, Caller: plenty}, fmt.Sprintf(recordLine, "99000")},
+		{controlstate.DecisionRoom{Record: 98_999, Caller: plenty}, ""},
+		{controlstate.DecisionRoom{Record: 1_000, Caller: plenty}, fmt.Sprintf(recordLine, "1000")},
+		{controlstate.DecisionRoom{Record: 0, Caller: plenty}, fmt.Sprintf(recordLine, "0")},
+		{controlstate.DecisionRoom{Record: 500_000, Caller: 11_000}, ""},
+		{controlstate.DecisionRoom{Record: 500_000, Caller: 10_000}, ""},
+		{controlstate.DecisionRoom{Record: 500_000, Caller: 9_001}, ""},
+		{controlstate.DecisionRoom{Record: 500_000, Caller: 9_000}, fmt.Sprintf(callerLine, "9000")},
+		{controlstate.DecisionRoom{Record: 500_000, Caller: 8_999}, ""},
+		{controlstate.DecisionRoom{Record: 500_000, Caller: 0}, fmt.Sprintf(callerLine, "0")},
 	} {
-		t.Run(strconv.FormatInt(test.held, 10), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%d and %d", test.room.Record, test.room.Caller), func(t *testing.T) {
 			f := newDecisionFixture(t)
 			logs := captureLog(t)
-			f.service.decisions = heldRecord{f.record, controlstate.DecisionRange{First: 7, Last: test.held + 6}}
+			f.service.decisions = roomyRecord{f.record, test.room}
 			if _, refusal := f.run(OperationPrepare); refusal != nil {
 				t.Fatal(refusal)
 			}
-			const line = "es decision: the record has room for "
 			got := logs.String()
-			if test.says == "" && strings.Contains(got, line) {
-				t.Fatalf("log %q", got)
+			if said := strings.Count(got, "es decision: the record has room for "); said != min(len(test.says), 1) {
+				t.Fatalf("ES names the room left %d times: %q", said, got)
 			}
 			if test.says != "" {
-				requireLogLine(t, got, line+test.says+" more entries, and without room ES admits nothing: copy the oldest entries elsewhere and remove them with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")")
+				requireLogLine(t, got, test.says)
 			}
 		})
 	}
 }
 
-type heldRecord struct {
+// roomyRecord says that the record has room left after each entry.
+type roomyRecord struct {
 	controlstate.DecisionRecord
-	held controlstate.DecisionRange
+	room controlstate.DecisionRoom
 }
 
-func (r heldRecord) AppendDecision(ctx context.Context, decision controlstate.Decision) (controlstate.StoredDecision, controlstate.DecisionRange, error) {
+func (r roomyRecord) AppendDecision(ctx context.Context, decision controlstate.Decision) (controlstate.StoredDecision, controlstate.DecisionRoom, error) {
 	stored, _, err := r.DecisionRecord.AppendDecision(ctx, decision)
-	return stored, r.held, err
+	return stored, r.room, err
 }
 
 // The record holds no text that a caller chose. Each request here carries the

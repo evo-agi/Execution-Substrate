@@ -1268,7 +1268,6 @@ func startChild(t *testing.T, mode, dir string) *child {
 func (c *child) kill(t *testing.T) (last int64, lines []string) {
 	t.Helper()
 	_ = c.cmd.Process.Signal(syscall.SIGKILL)
-	_ = c.cmd.Wait()
 	last = -1
 	for line := range c.lines {
 		lines = append(lines, line)
@@ -1280,6 +1279,8 @@ func (c *child) kill(t *testing.T) (last int64, lines []string) {
 			last = parsed
 		}
 	}
+	// Wait closes the pipe, and before the last line is read that loses lines.
+	_ = c.cmd.Wait()
 	return last, lines
 }
 
