@@ -1624,10 +1624,10 @@ func TestReplayCustodyStructureScalarRules(t *testing.T) {
 	}{
 		{replayField{state: 0}, 's', 8, false, true}, {replayField{state: 2, value: []byte{1}}, 's', 8, true, true}, {present([]byte{0xff}), 's', 8, true, true}, {present([]byte{0xff}), 's', 8, false, true},
 		{present([]byte("123456789")), 's', 8, false, true}, {present([]byte("12345678")), 's', 8, false, false}, {present(nil), 'b', 1, false, true}, {present([]byte{2}), 'b', 1, false, true}, {present([]byte{1}), 'b', 1, false, false},
-		{present([]byte{0, 1}), '1', 1, false, true}, {present([]byte{1}), '2', 2, false, true}, {present([]byte{1, 2, 3}), '4', 4, false, true}, {present(make([]byte, 7)), '8', 8, false, true},
+		{present([]byte{0, 1}), '1', 2, false, true}, {present([]byte{1}), '2', 2, false, true}, {present([]byte{1, 2, 3}), '4', 4, false, true}, {present(make([]byte, 7)), '8', 8, false, true},
 		{present(make([]byte, 40)), 'd', 41, false, true}, {present(append([]byte{3}, make([]byte, 40)...)), 'd', 41, false, true}, {present(append([]byte{0, 0, 0, 0, 0, 0, 0, 0, 1}, make([]byte, 32)...)), 'd', 41, false, true},
 		{present(append(make([]byte, 9), append(make([]byte, 31), 1)...)), 'd', 41, false, true}, {present(append([]byte{1, 0, 0, 0, 0, 0, 0, 0, 9}, make([]byte, 32)...)), 'd', 41, false, false},
-		{present([]byte{1, 2}), 'x', 2, false, false}, {present(make([]byte, 3)), 'x', 2, false, true}, {present([]byte{1}), 'z', 1, false, true},
+		{present([]byte{1, 2}), 'x', 2, false, false}, {present(make([]byte, 3)), 'x', 2, false, true}, {present([]byte{1}), 'z', 1, false, true}, {present(append([]byte{2}, make([]byte, 40)...)), 'd', 41, false, false},
 	} {
 		if err := scalar(tc.field, tc.kind, tc.max, tc.optional); (err != nil) != tc.wantErr {
 			t.Fatalf("scalar %c len %d error = %v", tc.kind, len(tc.field.value), err)
@@ -1666,6 +1666,12 @@ func TestReplayCustodyStructureStringMapRules(t *testing.T) {
 	valid := mapBytes(1, entry([]byte("a"), []byte("b")))
 	replayRequireOK(t, object(valid, 1, false))
 	replayRequireOK(t, object(valid, 1, true))
+	replayRequireOK(t, object(mapBytes(0), 1, false))
+	replayRequireOK(t, object(mapBytes(1, entry([]byte("a"), nil)), 1, false))
+	replayRequireOK(t, object(mapBytes(1, entry(bytes.Repeat([]byte("a"), 1024), nil)), 1, false))
+	replayRequireOK(t, object(mapBytes(1, entry([]byte("a"), bytes.Repeat([]byte("v"), 65536))), 1, false))
+	replayRequireErr(t, object(mapBytes(2, entry([]byte("b"), nil), entry([]byte("a"), nil)), 2, false), errReplayFormat)
+	replayRequireErr(t, object(mapBytes(2, entry([]byte("a"), nil), entry([]byte("a"), nil)), 2, false), errReplayFormat)
 	for _, raw := range [][]byte{mapBytes(2), mapBytes(1, []byte{0}), mapBytes(1, entry(bytes.Repeat([]byte("a"), 1025), nil)),
 		append(mapBytes(1), 0, 5, 'a', 'b'), mapBytes(1, entry([]byte{0xff}, nil)),
 		mapBytes(2, entry([]byte("b"), nil), entry([]byte("a"), nil)), mapBytes(2, entry([]byte("a"), nil), entry([]byte("a"), nil)), append(mapBytes(1), 0, 1, 'a', 0, 0, 0), mapBytes(1, entry([]byte("a"), bytes.Repeat([]byte("v"), 65537))),
@@ -1693,4 +1699,192 @@ func TestReplayCustodyStructureObjectAndSequenceRules(t *testing.T) {
 	for _, raw := range [][]byte{{0, 1, 0, 0, 0, 1, 0xff}, {0, 1, 0, 0, 0, 5, 'x', 'x', 'x', 'x', 'x'}, {0, 2, 0, 0, 0, 0, 0, 0, 0, 0}} {
 		replayRequireErr(t, v.stringSequence(replayField{state: 1, value: raw}, 1, 4, 2, false), errReplayFormat)
 	}
+}
+
+func TestPrivateReplayProgressInputAndMatchRules(t *testing.T) {
+	record, _ := syntheticReplayRecordFixture(t)
+	keys := fixtureReplayKeys(t, 71)
+	payload := progressFixturePayload(t, record, keys)
+	input, err := NewProgressOriginalInput(payload)
+	replayRequireOK(t, err)
+	want := bytes.Clone(payload)
+	payload[20] ^= 1
+	if !bytes.Equal(input.encoded, want) {
+		t.Fatal("progress input borrowed caller bytes")
+	}
+	_, err = NewProgressOriginalInput([]byte("ESRSPAY1\x00\x01\x00\x00\x00\x00"))
+	replayRequireErr(t, err, errReplayFormat)
+	canonical := []byte{1, 2}
+	match, err := NewProgressOriginalMatch(record.claim, record.plan, canonical, sha256.Sum256(want))
+	replayRequireOK(t, err)
+	canonical[0] = 9
+	if match.intent[0] != 1 {
+		t.Fatal("progress match borrowed intent")
+	}
+	for _, tc := range []struct {
+		claim  ClaimID
+		plan   BoundPlan
+		intent []byte
+	}{
+		{ClaimID{}, record.plan, []byte{1, 2}}, {record.claim, BoundPlan{}, []byte{1, 2}},
+		{record.claim, record.plan, []byte{1}}, {record.claim, record.plan, make([]byte, 262145)},
+	} {
+		_, err = NewProgressOriginalMatch(tc.claim, tc.plan, tc.intent, sha256.Sum256(want))
+		replayRequireErr(t, err, errReplayFormat)
+	}
+	if _, err := NewProgressOriginalMatch(record.claim, record.plan, make([]byte, 262144), sha256.Sum256(want)); err != nil {
+		t.Fatalf("max intent refused: %v", err)
+	}
+}
+
+func TestPrivateReplayProgressCloseAndQualificationRules(t *testing.T) {
+	var nilCustody *PrivateReplayProgressCustody
+	replayRequireOK(t, nilCustody.Close())
+	record, _ := syntheticReplayRecordFixture(t)
+	keys := fixtureReplayKeys(t, 72)
+	f := newProgressTestFixture(t, fixtureReplayRoot(t), record, keys)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !f.custody.qualified(ctx) {
+		t.Fatal("fresh progress custody unqualified")
+	}
+	badCtx, stop := context.WithCancel(context.Background())
+	stop()
+	if f.custody.qualified(badCtx) {
+		t.Fatal("canceled context qualified")
+	}
+	copied := &PrivateReplayProgressCustody{custody: f.custody.custody}
+	replayRequireErr(t, copied.Close(), errClaimStoreUnavailable)
+	if !f.custody.qualified(ctx) {
+		t.Fatal("copied close closed original")
+	}
+	replayRequireOK(t, f.custody.Close())
+	replayRequireOK(t, f.custody.Close())
+}
+
+func TestPrivateReplayProgressAuthenticationRules(t *testing.T) {
+	record, _ := syntheticReplayRecordFixture(t)
+	keys := fixtureReplayKeys(t, 75)
+	t.Run("nil_use_and_foreign_lookup", func(t *testing.T) {
+		f := newProgressTestFixture(t, fixtureReplayRoot(t), record, keys)
+		f.establish(FixturePendingBeforeAssignment)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		l, err := f.custody.LookupProgressOriginal(ctx, f.base.claim)
+		replayRequireOK(t, err)
+		_, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, ProgressAttempt{}, f.verify, nil)
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+	})
+	t.Run("use_error_and_callback_close", func(t *testing.T) {
+		f := newProgressTestFixture(t, fixtureReplayRoot(t), record, keys)
+		f.establish(FixturePendingBeforeAssignment)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		l, err := f.custody.LookupProgressOriginal(ctx, f.base.claim)
+		replayRequireOK(t, err)
+		sentinel := errors.New("use failure")
+		used := false
+		_, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, ProgressAttempt{}, f.verify, func(*ProgressAccess) error {
+			used = true
+			return sentinel
+		})
+		if !errors.Is(err, sentinel) || !used {
+			t.Fatalf("use error = %v used=%t", err, used)
+		}
+		used = false
+		verifyClose := func(view *ProgressOriginalView) (ProgressOriginalMatch, error) {
+			match, err := f.verify(view)
+			replayRequireOK(t, f.custody.Close())
+			return match, err
+		}
+		_, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, ProgressAttempt{}, verifyClose, func(*ProgressAccess) error { used = true; return nil })
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		if used {
+			t.Fatal("use ran after closing custody")
+		}
+	})
+	t.Run("attempt_rules", func(t *testing.T) {
+		f := newProgressTestFixture(t, fixtureReplayRoot(t), record, keys)
+		f.establish(FixturePendingBeforeAssignment)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		l, err := f.custody.LookupProgressOriginal(ctx, f.base.claim)
+		replayRequireOK(t, err)
+		r := f.record()
+		unrecoverable := ProgressAttempt{token: &progressAttemptState{issuer: f.custody, owner: ctx, record: r, disposition: FixtureProgressWriteUnknown, recoverable: false}}
+		used := false
+		_, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, unrecoverable, f.verify, func(*ProgressAccess) error { used = true; return nil })
+		if !errors.Is(err, errClaimStoreCommitUnknown) || used {
+			t.Fatalf("unrecoverable attempt error = %v used=%t", err, used)
+		}
+	})
+}
+
+func TestPrivateReplayProgressEstablishRules(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := progressFixture(t)
+	l, frozen, pub := f.prepare(ctx, FixturePendingBeforeAssignment)
+	if !frozen.frozen.valid() {
+		t.Fatal("valid frozen refused")
+	}
+	badFrozen := frozen
+	badFrozen.frozen.digest[0] ^= 1
+	_, state, err := f.custody.EstablishProgress(ctx, badFrozen, pub)
+	if state != FixtureProgressRefused {
+		t.Fatalf("invalid frozen state = %d", state)
+	}
+	replayRequireErr(t, err, errClaimStoreUnavailable)
+	_, _, err = f.custody.EstablishProgress(ctx, frozen, pub)
+	replayRequireOK(t, err)
+	_, state, err = f.custody.EstablishProgress(ctx, frozen, pub)
+	if state != FixtureProgressOccupied || err != nil {
+		t.Fatalf("occupied establishment state=%d error=%v", state, err)
+	}
+	_ = l
+}
+
+func TestPrivateReplayProgressPayloadStructureRules(t *testing.T) {
+	record, _ := syntheticReplayRecordFixture(t)
+	keys := fixtureReplayKeys(t, 82)
+	top, err := progressReplayFormat.parsePayload(progressFixturePayload(t, record, keys))
+	replayRequireOK(t, err)
+	values := make([][]byte, len(top))
+	for i := range top {
+		values[i] = bytes.Clone(top[i].value)
+	}
+	payloadWith := func(index int, raw []byte) []byte {
+		cloned := make([][]byte, len(values))
+		for i := range values {
+			cloned[i] = bytes.Clone(values[i])
+		}
+		cloned[index] = raw
+		return progressVectorPayload(cloned)
+	}
+	change := func(raw []byte, count int, edit func([]replayField)) []byte {
+		fields := replayFormatDecode(t, raw, count)
+		edit(fields)
+		return replayFormatEncode(t, fields)
+	}
+	var cases []struct {
+		name    string
+		payload []byte
+	}
+	add := func(name string, body []byte) {
+		cases = append(cases, struct {
+			name    string
+			payload []byte
+		}{name, body})
+	}
+	add("original_late", payloadWith(1, change(values[1], 15, func(f []replayField) { f[14] = replayField{id: 15, state: 1, value: bytes.Repeat([]byte("x"), 65537)} })))
+	add("scope_field", payloadWith(9, []byte{1}))
+	for _, tc := range cases {
+		_, err := progressReplayFormat.parsePayload(tc.payload)
+		if !errors.Is(err, errReplayFormat) {
+			t.Fatalf("%s error = %v", tc.name, err)
+		}
+	}
+	unknown := append([]replayField(nil), top...)
+	unknown[9].value = []byte{0}
+	replayRequireErr(t, validateReplayPayloadStructureForScope(unknown, 0), errReplayFormat)
 }

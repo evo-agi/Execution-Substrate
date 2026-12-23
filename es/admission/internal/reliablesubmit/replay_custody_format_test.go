@@ -199,6 +199,8 @@ func TestReplayCustodyFormatEncodeAndBudgetRules(t *testing.T) {
 		_, err := encodeReplayField(f)
 		replayRequireErr(t, err, errReplayFormat)
 	}
+	_, err := encodeReplayField(replayField{id: 1, state: 1, value: make([]byte, replayPayloadLimit)})
+	replayRequireOK(t, err)
 	tooMany := make([]replayField, 65536)
 	for i := range tooMany {
 		tooMany[i] = replayField{id: uint16(i + 1), state: 1}
@@ -206,6 +208,11 @@ func TestReplayCustodyFormatEncodeAndBudgetRules(t *testing.T) {
 	for _, fields := range [][]replayField{{{id: 0, state: 1}}, {{id: 1, state: 1}, {id: 1, state: 1}}, {{id: 1, state: 2, value: []byte{1}}}, {{id: 1, state: 0, value: []byte{1}}}, {{id: 1, state: 1, value: make([]byte, replayPayloadLimit-8)}}, tooMany} {
 		_, err := encodeReplayObject(fields)
 		replayRequireErr(t, err, errReplayFormat)
+	}
+	gotObject, err := encodeReplayObject([]replayField{{id: 1, state: 1, value: make([]byte, replayPayloadLimit-9)}})
+	replayRequireOK(t, err)
+	if len(gotObject) != replayPayloadLimit {
+		t.Fatalf("exact object len = %d", len(gotObject))
 	}
 }
 func TestReplayCustodyObjectParseRules(t *testing.T) {
@@ -234,6 +241,8 @@ func TestReplayCustodyObjectParseRules(t *testing.T) {
 		}
 	}
 	pair := replayFormatObject(replayFormatField(1, 1, nil), replayFormatField(2, 1, nil))
+	_, err = parseReplayObject(pair, 2, &replayDecodeBudget{nodes: replayNodeLimit - 2}, 1, 1)
+	replayRequireOK(t, err)
 	_, err = parseReplayObject(pair, 1, &replayDecodeBudget{}, 1, 1)
 	replayRequireErr(t, err, errReplayFormat)
 	for _, tc := range []struct {
@@ -270,7 +279,7 @@ func TestReplayCustodyHeaderEncodingAndParseRules(t *testing.T) {
 		t.Fatalf("valid header: %d %v", len(fields), err)
 	}
 	mutate := func(change func([]byte)) []byte { out := append([]byte(nil), header...); change(out); return out }
-	for _, file := range [][]byte{mutate(func(b []byte) { b[0] = 'X' }), mutate(func(b []byte) { b[9] = 2 }), mutate(func(b []byte) { binary.BigEndian.PutUint32(b[10:14], uint32(len(b)+1)) }), append(append([]byte(nil), header...), make([]byte, replaySealedLimit+1-len(header))...)} {
+	for _, file := range [][]byte{mutate(func(b []byte) { b[0] = 'X' }), mutate(func(b []byte) { b[9] = 2 }), mutate(func(b []byte) { binary.BigEndian.PutUint32(b[10:14], uint32(len(b)+1)) }), append(append([]byte(nil), header...), make([]byte, 2<<20+1-len(header))...)} {
 		_, _, err = parsePrivateReplayHeader(file)
 		replayRequireErr(t, err, errReplayFormat)
 	}
@@ -290,10 +299,11 @@ func TestReplayCustodyHeaderEncodingAndParseRules(t *testing.T) {
 	_, _, err = parsePrivateReplayHeader(badHeader(replayFormatObject(headerFields...)))
 	replayRequireErr(t, err, errReplayFormat)
 	longKeys := keys
-	longKeys.bindingID = strings.Repeat("b", len(keys.bindingID)+replayHeaderLimit+1-len(header))
+	longKeys.bindingID = strings.Repeat("b", len(keys.bindingID)+4097-len(header))
 	_, err = encodePrivateReplayHeader(record.claim, record.plan, longKeys, objectID, frozen.intentMAC, frozen.contextMAC, len(payload))
 	replayRequireErr(t, err, errReplayFormat)
 }
+
 func TestReplayCustodyPayloadFramingAndAssociationRules(t *testing.T) {
 	for _, scope := range []int64{-1, 0, 4} {
 		if _, ok := replayFormatForScope(scope); ok {
@@ -326,6 +336,7 @@ func TestReplayCustodyPayloadFramingAndAssociationRules(t *testing.T) {
 	set := func(name string, fields []replayField) { cases[name] = fields }
 	set("caller", nested(0, 2, func(a []replayField) { a[0].value = bytes.Repeat([]byte{0x44}, 32) }))
 	set("submit", nested(0, 2, func(a []replayField) { a[1].value = bytes.Repeat([]byte{0x44}, 32) }))
+	set("binding_prefix", nested(4, 4, func(a []replayField) { bad := append([]byte(nil), a[0].value...); bad[1] ^= 1; a[0].value = bad }))
 	set("binding", nested(4, 4, func(a []replayField) {
 		bad := append([]byte(nil), a[0].value...)
 		bad[len(bad)-1] ^= 1
@@ -347,4 +358,79 @@ func TestReplayCustodyPayloadFramingAndAssociationRules(t *testing.T) {
 			t.Fatalf("%s error = %v", name, err)
 		}
 	}
+}
+
+func TestReplayCustodySequenceParseRules(t *testing.T) {
+	noop := func([]byte) error { return nil }
+	empty := []byte{0, 0}
+	oneZero := append(binary.BigEndian.AppendUint16(nil, 1), 0, 0, 0, 0)
+	twoZero := append(binary.BigEndian.AppendUint16(nil, 2), 0, 0, 0, 0, 0, 0, 0, 0)
+	replayRequireOK(t, parseReplaySequence(empty, 0, &replayDecodeBudget{}, 8, noop))
+	for _, tc := range []struct {
+		raw    []byte
+		max    int
+		depth  int
+		budget *replayDecodeBudget
+		visit  func([]byte) error
+	}{
+		{empty, 0, 8, nil, noop}, {empty, 0, 1, &replayDecodeBudget{}, nil}, {[]byte{0}, 0, 1, &replayDecodeBudget{}, noop}, {empty, 0, 9, &replayDecodeBudget{}, noop}, {oneZero, 0, 1, &replayDecodeBudget{}, noop},
+		{twoZero, 1, 1, &replayDecodeBudget{}, noop}, {oneZero, 1, 1, &replayDecodeBudget{elements: replayElementLimit}, noop}, {append(binary.BigEndian.AppendUint16(nil, 1), 0, 0, 0, 0, 0x01), 1, 1, &replayDecodeBudget{}, noop},
+		{[]byte{0, 1, 0, 0, 0}, 8, 1, &replayDecodeBudget{}, noop}, {[]byte{0, 1, 0, 0, 0, 1}, 8, 1, &replayDecodeBudget{}, noop}, {[]byte{0, 0, 0}, 8, 1, &replayDecodeBudget{}, noop},
+	} {
+		replayRequireErr(t, parseReplaySequence(tc.raw, tc.max, tc.budget, tc.depth, tc.visit), errReplayFormat)
+	}
+	oversize := append(binary.BigEndian.AppendUint16(nil, 1), 0, 0, 0, 0)
+	replayRequireErr(t, parseReplaySequence(append(oversize, make([]byte, replayPayloadLimit-5)...), 8, &replayDecodeBudget{}, 1, noop), errReplayFormat)
+	for _, tc := range []struct {
+		raw []byte
+		max int
+	}{{oneZero, 1}, {twoZero, 2}, {append(binary.BigEndian.AppendUint16(nil, 1), 0, 0, 0, 3, 'a', 'b', 'c'), 1}} {
+		replayRequireOK(t, parseReplaySequence(tc.raw, tc.max, &replayDecodeBudget{}, 1, noop))
+	}
+}
+
+func TestReplayCustodyBinaryCustodyEncoders(t *testing.T) {
+	record, _ := syntheticReplayRecordFixture(t)
+	identity, err := EncodePrivateReplayIdentity(record.claim)
+	replayRequireOK(t, err)
+	fields, err := parseReplayObject(identity, 2, &replayDecodeBudget{}, 1, 1)
+	if err != nil || !bytes.Equal(fields[0].value, record.claim.caller.ref.value) || !bytes.Equal(fields[1].value, record.claim.submitKey.ref.value) {
+		t.Fatalf("identity encoder: %v", err)
+	}
+	shortCaller, _ := NewCallerRef(bytes.Repeat([]byte{1}, 31))
+	shortKey, _ := NewSubmitKeyRef(bytes.Repeat([]byte{2}, 31))
+	shortClaim, _ := NewClaimID(shortCaller, shortKey)
+	for _, claim := range []ClaimID{{}, shortClaim} {
+		_, err = EncodePrivateReplayIdentity(claim)
+		replayRequireErr(t, err, errReplayFormat)
+	}
+	material := replayFormatObject(replayFormatField(1, 1, nil), replayFormatField(2, 1, nil), replayFormatField(3, 1, nil), replayFormatField(4, 1, nil), replayFormatField(5, 1, nil))
+	assessment, err := EncodePrivateReplayAssessment(record.plan, material)
+	replayRequireOK(t, err)
+	parts, err := parseReplayObject(assessment, 4, &replayDecodeBudget{}, 1, 1)
+	replayRequireOK(t, err)
+	resolved, inapplicable, err := sqliteWitnessMasks(record.plan.Witness())
+	replayRequireOK(t, err)
+	binding := parts[0].value
+	if len(binding) != 2+len(record.plan.binding.ref.value) || int(binary.BigEndian.Uint16(binding[:2])) != len(record.plan.binding.ref.value) || !bytes.Equal(binding[2:], record.plan.binding.ref.value) || int64(binary.BigEndian.Uint16(parts[1].value)) != resolved || int64(binary.BigEndian.Uint16(parts[2].value)) != inapplicable || !bytes.Equal(parts[3].value, material) {
+		t.Fatal("assessment encoder associations differ")
+	}
+	_, err = EncodePrivateReplayAssessment(BoundPlan{}, material)
+	replayRequireErr(t, err, errReplayFormat)
+	for _, raw := range [][]byte{replayFormatObject(replayFormatField(1, 1, nil), replayFormatField(2, 1, nil), replayFormatField(3, 1, nil), replayFormatField(4, 1, nil)), {0}} {
+		_, err = EncodePrivateReplayAssessment(record.plan, raw)
+		replayRequireErr(t, err, errReplayFormat)
+	}
+}
+
+func TestReplayCustodyFreezeRules(t *testing.T) {
+	record, _ := syntheticReplayRecordFixture(t)
+	keys := fixtureReplayKeys(t, 81)
+	payload := fixtureReplayPayload(t, record, keys)
+	_, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, payload)
+	replayRequireOK(t, err)
+	badKeys := keys
+	badKeys.valid = false
+	_, err = freezeReplayOriginal(syntheticReplayFormat, record.claim, record.plan, badKeys, payload)
+	replayRequireErr(t, err, errReplayFormat)
 }
