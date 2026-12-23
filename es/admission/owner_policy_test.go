@@ -295,6 +295,34 @@ func TestTheOwnersRulesAreAskedAboutEachMount(t *testing.T) {
 	}
 }
 
+// ES checks the shape of a static-script payload only. An artifact of another
+// type is asked about like any run, ES reads nothing of its payload, and only
+// :submit, which would have to run it, refuses its type.
+func TestAnArtifactOfAnotherTypeHasNoPayloadCheck(t *testing.T) {
+	for _, operation := range []string{OperationPrepare, OperationSubmit} {
+		f := newDecisionFixture(t)
+		f.artifact.evidence.Claims.Admission.Execution.Access.NetworkAccess = false
+		f.artifact = f.artifact.withType(t, "source-tree")
+		_, signed := signedStaticScriptFixture(t)
+		f.service.arsClient = newResolvedPlanDependencyClient(t, newSignedPayloadHandler(t, f.artifact, signed))
+		f.arsFailing("/v1/blobs/"+f.artifact.discovery.Payload.Digest+":bytes", http.StatusInternalServerError)
+		f.request = f.artifact.prepareRequest()
+		f.request.Mode = ExecutionModeAsync
+		f.policy(ownerpolicytest.Rule("trees", `resource.artifact_type == "source-tree"`, "run"))
+		_, refusal := f.run(operation)
+		entry := f.entry(operation, knowsRunPermitted)
+		entry.Artifact.Type, entry.Artifact.NetworkAccess = "source-tree", false
+		entry.Policy.Permits[0].Rules = []string{"trees"}
+		if operation == OperationSubmit {
+			assertAdmissionError(t, refusal, http.StatusBadRequest, codeUnsupportedArtifactType)
+			entry = refusedAt(entry, "execution", refusal.Status, refusal.Code, refusal.Message)
+		} else if refusal != nil {
+			t.Fatal(refusal)
+		}
+		requireEntries(t, f.record, entry)
+	}
+}
+
 // A Service that has no policy permits nothing. NewService makes none.
 func TestAServiceWithoutAnOwnerPolicyPermitsNothing(t *testing.T) {
 	run := ownerpolicy.Run{Caller: testGrantCaller, Package: ownerpolicy.Package{Digest: labeledDigest("ab")}}
