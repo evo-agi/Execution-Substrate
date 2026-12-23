@@ -932,7 +932,9 @@ Grants live in ES deployment configuration at
   box that network sits under the host firewall of
   `.docs/system_overview/remote_supported_host_alpha.md`. Supported-local
   hosts have no host firewall, so there `unrestricted` is the full `bridge`
-  network, which reaches the local network and host services.
+  network, which reaches the local network and host services. The lanes that
+  replace it, and the fields a lane gains with them, are in
+  `.docs/system_overview/egress_lanes.md`.
 - Each rule has:
   - `id`: unique, at most 64 bytes, starting and ending with an ASCII letter
     or digit, and containing only ASCII letters, digits, dot, underscore and

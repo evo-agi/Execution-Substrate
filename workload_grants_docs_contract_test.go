@@ -324,6 +324,11 @@ var f1PartMarkers = map[string][]string{
 	"caller refusal (WI-3a)": {
 		"workload identities are never callers",
 	},
+	"egress lanes (WI-4)": {
+		"anthropic-messages",
+		"max_run_spend_usd",
+		"EXEC_MODEL_API_URL",
+	},
 }
 
 var f1StatusSentences = []struct {
@@ -361,6 +366,8 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3)"}},
 	{".docs/system_overview/remote_supported_host_alpha.md", "It lands with WI-3, with a box run and scripted rollback.",
 		[]string{"identity grants (WI-3)"}},
+	{egressLanesDoc, "Nothing on this page is implemented.",
+		[]string{"egress lanes (WI-4)"}},
 }
 
 type f1StatusSentence struct {
@@ -379,7 +386,8 @@ var (
 // WI-2, WI-3a or WI-3, "until then" or "until it lands") in a Markdown
 // paragraph, list item or table row that mentions F1. A sentence is read
 // within its block. Other phrasings, and status text about WI-4 and WI-5,
-// are outside its scope.
+// are outside its scope; f1StatusSentences lists the status sentence of the
+// egress lanes page (WI-4) by hand.
 func scanF1StatusSentences(t *testing.T) []f1StatusSentence {
 	t.Helper()
 	files := []string{"PLANS.md"}

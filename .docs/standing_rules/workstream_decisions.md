@@ -437,14 +437,20 @@ F1 - Named Workload Identities And Workload Grants:
   grant naming the publisher, the ES caller and an egress lane. Until lanes land, the only lane is `unrestricted`, a `Temporary
   compatibility edge` that readiness reports as
   `workload_egress_unrestricted=true`; its removal condition is WI-4.
+- Lanes: on 2026-12-22 the owner decided that the first lanes have one door,
+  the model key service, and no general-purpose proxy. This replaces the
+  earlier plan of a pinned Envoy proxy as the only exit. The contract,
+  `.docs/system_overview/egress_lanes.md`, names the two events that bring
+  the question of such a proxy back to the owner.
 - Workload identities are never callers, a run without an identity grant
   gets no identity handoff, admission decides in names only, and runtime
   realization alone maps names to Nomad and Docker values.
   `workload/<name>/run/<run_id>` is reserved so per-run identities can be
   added later without removing code.
 - Delivery, one pull request each: WI-1 docs and contracts; WI-2 network
-  grants; WI-3a caller refusal; WI-3 named identities; WI-4 egress lanes;
-  WI-5 the durable format revision, before D3 makes those formats live state.
+  grants; WI-3a caller refusal; WI-3 named identities; WI-4a to WI-4e egress
+  lanes; WI-5 the durable format revision, before D3 makes those formats live
+  state.
 - WI-3 also delivers the owner's cut-off of one named workload, proved by CI
   integration tests with real SPIRE, Vault, Nomad and Docker and rehearsed in
   its box run. No named identity goes live on any host, the Remote Alpha box

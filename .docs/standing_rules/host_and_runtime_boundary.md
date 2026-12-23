@@ -229,8 +229,10 @@ Workstream F slice F1 land.
 - Workstream F slice F1 builds on this firewall rather than replacing it.
   Until WI-4, the only egress lane is `unrestricted`, which is the current
   `bridge` network under this firewall. WI-4 keeps the firewall as the second
-  wall under egress lanes: lane networks get its rules, and each workload
-  Vault role's bound CIDRs cover the lane subnets.
+  wall under egress lanes: it limits what a lane network reaches and what the
+  model key service reaches (`.docs/system_overview/egress_lanes.md`, section
+  4). Once a lane has a door to the workload-zone Vault, each workload Vault
+  role's bound CIDRs cover that lane's subnet.
 
 `Bounded slice rule`: the same tranche refines the P0q workload-auth
 bootstrap helper (INF-04, INF-05, and the root-token half of INF-06):
