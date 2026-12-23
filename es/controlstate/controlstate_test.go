@@ -21,6 +21,7 @@ import (
 	"time"
 
 	egscontract "execution-substrate/egs/contract"
+	"execution-substrate/internal/testroot"
 )
 
 // newFolder makes a folder ES's user owns with mode 0700, as state.dir
@@ -563,39 +564,12 @@ func openWithin(t *testing.T, dir string, limit time.Duration) error {
 	}
 }
 
-// continueAsRoot reports whether the calling test may go on in this
-// process. As root it may. Otherwise the same test runs again as root
-// through passwordless sudo, as on the CI runner, and this run reports that
-// result; without passwordless sudo the test skips itself.
-func continueAsRoot(t *testing.T) bool {
-	t.Helper()
-	if os.Geteuid() == 0 {
-		return true
-	}
-	if output, err := exec.Command("sudo", "-n", "true").CombinedOutput(); err != nil {
-		t.Skipf("needs root or passwordless sudo to give a file or folder another owner: %v: %s", err, strings.TrimSpace(string(output)))
-	}
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	output, err := exec.Command("sudo", "-n", self, "-test.run", "^"+t.Name()+"$", "-test.v", "-test.count=1").CombinedOutput()
-	t.Logf("the same test as root:\n%s", output)
-	if err != nil {
-		t.Fatalf("the test failed as root: %v", err)
-	}
-	if !strings.Contains(string(output), "--- PASS: "+t.Name()) {
-		t.Fatal("the test did not run as root")
-	}
-	return false
-}
-
 // Open, Init and Restore refuse a state folder or a database file of
 // another user, whatever its mode: the owner rule as they apply it
 // (checkFolder, checkFile). Giving a file or folder away needs root, so the
 // test runs as root, through sudo where it was started without root.
 func TestOpenInitAndRestoreRefuseAFolderOrFileOfAnotherUser(t *testing.T) {
-	if !continueAsRoot(t) {
+	if !testroot.ContinueAsRoot(t) {
 		return
 	}
 	ctx := context.Background()
@@ -1508,7 +1482,7 @@ func TestOpenInitAndRestoreRefuseAParentOthersCanWriteOrALink(t *testing.T) {
 // someone other than root or ES's user. Giving a folder away needs root, so
 // the test runs as root, through sudo where it was started without root.
 func TestOpenInitAndRestoreRefuseAParentOfAnotherUser(t *testing.T) {
-	if !continueAsRoot(t) {
+	if !testroot.ContinueAsRoot(t) {
 		return
 	}
 	ctx := context.Background()

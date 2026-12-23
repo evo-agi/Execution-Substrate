@@ -1,0 +1,32 @@
+{
+  "http": {
+    "bind_address": "127.0.0.1",
+    "port": 8447,
+    "read_timeout_seconds": 5,
+    "write_timeout_seconds": 5,
+    "shutdown_timeout_seconds": 60
+  },
+  "tls": {
+    "cert_file": "/abs/path/tls/mags-server-cert.pem",
+    "key_file": "/abs/path/tls/mags-server-key.pem",
+    "client_ca_file": "/abs/path/tls/runtime-ca.pem"
+  },
+  "security": {
+    "bootstrap_issuer_common_name": "Bootstrap Root CA Example"
+  },
+  "lanes": [
+    {
+      "name": "claude-coding",
+      "bind_address": "10.0.0.1",
+      "port": 8080,
+      "client_subnet": "10.0.0.0/24"
+    }
+  ],
+  "state": {
+    "dir": "/abs/path/mags-data/state",
+    "max_bytes": 4294967296
+  },
+  "vendor_keys": {
+    "dir": "/abs/path/mags-data/vendor-keys"
+  }
+}

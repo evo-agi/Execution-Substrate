@@ -123,17 +123,18 @@ Workstream A decision explicitly classifies it that way.
 ### Purpose
 
 Define once what "authenticated SPIFFE caller identity" means for every
-current service boundary: ARS, AGS, EGS, CGS, and ES. Authentication answers
-who is calling. Authorization, which authenticated callers may use which
-route, stays with each service and is described in that service's section.
+current service boundary: ARS, AGS, EGS, CGS, ES, and MAGS. Authentication
+answers who is calling. Authorization, which authenticated callers may use
+which route, stays with each service and is described in that service's
+section.
 
 ### Current producers / consumers
 
 - Callers present an X.509 client certificate on a mutual-TLS connection.
   Each service's TLS listener requires a client certificate that verifies
   against that service's configured client CA bundle, including on `/health`.
-- ARS, AGS, EGS, CGS, and ES authenticate the caller of every route that
-  checks a caller with the one shared package `internal/callerauth`. No
+- ARS, AGS, EGS, CGS, ES, and MAGS authenticate the caller of every route
+  that checks a caller with the one shared package `internal/callerauth`. No
   service keeps its own copy of these rules.
 - ES reads the caller from the TLS connection its server accepted: its
   server accepts each connection through `internal/callerauth`, which does
@@ -142,9 +143,9 @@ route, stays with each service and is described in that service's section.
   verified chains), hands the connection's TLS state to no other code and
   keeps the connection with its requests (the `http.Server` ConnContext
   hook); its API reads the caller from that connection, never from the
-  request, which carries no TLS state. ARS, AGS, EGS, and CGS read it from
-  the TLS state Go's TLS server records on the request. The rules below are
-  the same on both paths.
+  request, which carries no TLS state. ARS, AGS, EGS, CGS, and MAGS read it
+  from the TLS state Go's TLS server records on the request. The rules below
+  are the same on both paths.
 
 ### Public surface
 
@@ -239,8 +240,8 @@ route, stays with each service and is described in that service's section.
   bindings of one CA, and two bindings whose namespaces are equal or one
   lies within the other, and names the entry. Startup does not check that a bound CA is in the client
   CA bundle: a binding whose CA is absent leaves its namespace with no CA
-  that can vouch for it. ARS, EGS, and CGS have no such field and their
-  client CA bundles must not hold a bound CA. On the Remote Alpha box,
+  that can vouch for it. ARS, EGS, CGS, and MAGS have no such field and
+  their client CA bundles must not hold a bound CA. On the Remote Alpha box,
   `scripts/remote_alpha_user_identity.sh` writes the one binding, `user` to
   the user CA, with every `allow`, and removes it with `revoke --remove-ca`
   (`.docs/system_overview/remote_supported_host_alpha.md`, section "Remote
@@ -281,8 +282,8 @@ route, stays with each service and is described in that service's section.
   and no route: which prefixes each of those services configures, and which
   routes they open, stay with that service.
 - Each service owns its authorization: ARS read prefixes and its writer
-  path, AGS and ES configured prefixes, EGS's fixed caller list, and CGS's
-  caller/workload match plus `id.conf`.
+  path, AGS and ES configured prefixes, EGS's fixed caller list, MAGS's one
+  caller, and CGS's caller/workload match plus `id.conf`.
 
 ### Temporary compatibility edges
 
@@ -1603,6 +1604,54 @@ Current response shape:
 - CGS remains live today, but its current wire and policy-input shape must not
   be treated as the final core authorization contract or final policy
   architecture.
+
+## 9A. MAGS Allowance Contract
+
+### Purpose
+
+Tell MAGS, the Model Access Governance Service, what one run may ask of a
+model API and how much it may spend, before the run starts.
+
+### Current producers / consumers
+
+- No service writes allowances yet. ES will, when it gives runs lanes
+  (`.docs/system_overview/runtime_identity_handoff.md`, section 11.10, WI-4d).
+- `MAGS` stores and enforces them.
+
+### Public surface
+
+`Observed current contract`
+
+- `PUT /v1/allowances/{run_id}`, with the fields and the answers of
+  `.docs/system_overview/egress_lanes.md`, section 7. An error answer is the
+  JSON object `{"error": "<one line>"}`, and an answer of `200` or `201` is
+  `{"run_id": "<run ID>"}`.
+- `GET /health`, whose `additional_properties.lanes` holds, for each lane, its
+  `name` and `refused_run_tokens`: how many requests its door has refused for
+  their run token since MAGS started.
+- The Go types, the run token, the price table and the one accepted encoding
+  of an allowance are in `mags/contract`.
+- A run does not use this surface. What a run may send to the door of its
+  lane, and what it gets back, is in
+  `.docs/system_overview/egress_lanes.md`, sections 8 to 10.
+
+### Current invariants
+
+`Current invariant`
+
+- MAGS authenticates `PUT /v1/allowances/{run_id}` callers under the caller
+  authentication contract in section 3A and accepts only `service/execution`.
+  Any other caller gets `403`.
+- `GET /health` needs a client certificate that the TLS listener accepts, and
+  no particular caller.
+- An accepted allowance never changes and never goes away while its record is
+  kept.
+
+### Ownership boundary
+
+- MAGS owns the vendor keys, the closed list of requests, the price table and
+  the spend ledger. ES owns which run gets an allowance, and with what values.
+- The ledger decides nothing in ES.
 
 ## 10. Runtime Identity Handoff Contract
 

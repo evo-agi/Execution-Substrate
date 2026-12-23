@@ -570,7 +570,7 @@ PY
 # "unrestricted", granted runs have no egress filter of their own. Egress
 # lanes (Workstream F slice F1, WI-4) remove that lane. ES startup validates
 # the grants; this only reports them. It reads the keys it needs exactly:
-# like ES (es/config/exact_keys.go), it refuses a file with a key repeated in
+# like ES (internal/exactkeys), it refuses a file with a key repeated in
 # any object, or with a key spelled in another letter case along the path it
 # reads (admission_policy, workload_grants, rules, egress_lane). ES also
 # refuses a key in another letter case anywhere else in the file; for such a

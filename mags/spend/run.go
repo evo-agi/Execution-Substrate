@@ -1,0 +1,249 @@
+package spend
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+
+	"execution-substrate/mags/contract"
+	"execution-substrate/mags/durable"
+)
+
+// run is one run with an allowance. Its account always comes from its ledger:
+// after a write that failed, MAGS reads the ledger again, as after a restart.
+type run struct {
+	store     *Store
+	folder    string
+	allowance contract.Allowance
+	terms     contract.Terms
+
+	unreadable *RecordError // why the allowance can never be used
+
+	mu        sync.Mutex
+	forgotten bool     // the store has dropped this run
+	ledger    *os.File // nil until it is read, and again after a failed write
+	account   *account
+	damage    *RecordError // why the ledger can never be used again
+	begun     int          // requests in total, with or without a line
+	active    int          // requests begun and not closed
+}
+
+func (r *run) closeLedger() {
+	if r.ledger != nil {
+		r.ledger.Close()
+		r.ledger = nil
+	}
+}
+
+// load reads the ledger unless it is open. It puts the lines that count into
+// a new file first, so that what it decides on is on disk, whatever an
+// earlier failed write left behind.
+func (r *run) load() error {
+	if r.damage != nil {
+		return r.damage
+	}
+	if r.ledger != nil {
+		return nil
+	}
+	path := filepath.Join(r.folder, ledgerFile)
+	content, err := readFile(path, MaxLedgerBytes+MaxLineBytes)
+	if errors.Is(err, fs.ErrNotExist) {
+		return r.damaged(errors.New("it is missing"))
+	}
+	if errors.Is(err, errForeignFile) {
+		return r.damaged(err)
+	}
+	if err != nil {
+		return &RecordError{err: fmt.Errorf("read the ledger of %s: %w", r.allowance.RunID, err)}
+	}
+	sums, whole, err := readLedger(content, r.allowance.RunID, r.allowance.Lane)
+	if err != nil {
+		return r.damaged(err)
+	}
+	if err := durable.ReplaceFile(path, whole); err != nil {
+		return &RecordError{err: fmt.Errorf("write the ledger of %s: %w", r.allowance.RunID, err)}
+	}
+	ledger, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return &RecordError{err: fmt.Errorf("open the ledger of %s: %w", r.allowance.RunID, err)}
+	}
+	r.ledger, r.account = ledger, sums
+	return nil
+}
+
+func (r *run) damaged(reason error) error {
+	r.damage = &RecordError{Permanent: true, err: fmt.Errorf("the ledger of %s is damaged: %w", r.allowance.RunID, reason)}
+	log.Printf("mags: %v", r.damage)
+	return r.damage
+}
+
+// write puts one line on disk and then into the account.
+func (r *run) write(l line) error {
+	encoded, err := encodeLine(l)
+	if err != nil {
+		return err
+	}
+	if _, err = r.ledger.Write(encoded); err == nil {
+		err = r.ledger.Sync()
+	}
+	if err != nil {
+		r.closeLedger()
+		return &RecordError{err: fmt.Errorf("write the ledger of %s: %w", r.allowance.RunID, err)}
+	}
+	return r.account.apply(l)
+}
+
+func (r *run) begin() (*Request, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.forgotten || r.begun >= MaxRequests {
+		return nil, ErrRunToken
+	}
+	// A request counts even when the ledger cannot be read, so a run cannot
+	// go on asking forever while the disk fails.
+	r.begun++
+	if err := r.load(); err != nil {
+		return nil, err
+	}
+	r.begun = max(r.begun, r.account.requests+1)
+	if r.account.ended || r.begun > MaxRequests {
+		return nil, ErrRunToken
+	}
+	r.active++
+	request := &Request{run: r, start: r.store.now()}
+	if r.active > MaxConcurrentRequests {
+		return request, ErrTooManyRequests
+	}
+	return request, nil
+}
+
+// Request is one request of a run, from its token to its last line.
+type Request struct {
+	run    *run
+	start  time.Time
+	number int // its number in the ledger, once it has a reservation there
+	closed bool
+}
+
+// Allowance is the allowance that the request is made under.
+func (q *Request) Allowance() contract.Allowance { return q.run.allowance }
+
+// Start is when the request began.
+func (q *Request) Start() time.Time { return q.start }
+
+// EndsAt is when the allowance of the request ends.
+func (q *Request) EndsAt() time.Time { return q.run.terms.EndsAt }
+
+// Close ends the request for the count of requests at the same time.
+func (q *Request) Close() {
+	q.run.mu.Lock()
+	defer q.run.mu.Unlock()
+	if !q.closed {
+		q.closed = true
+		q.run.active--
+	}
+}
+
+// Asked is what a request asked for. Each value is set only when the closed
+// list, or the allowance, holds it.
+type Asked struct {
+	ModelAPI string
+	Path     string
+	Model    string
+	Bytes    int64 // of the request's body
+}
+
+func (q *Request) firstLine(event string, asked Asked) line {
+	return line{
+		Event: event, Request: q.run.account.requests + 1,
+		StartedAt: contract.FormatTime(q.start),
+		ModelAPI:  asked.ModelAPI, Path: asked.Path, Model: asked.Model, RequestBytes: &asked.Bytes,
+	}
+}
+
+func (q *Request) duration() *int64 {
+	elapsed := max(q.run.store.now().Sub(q.start), 0).Milliseconds()
+	return &elapsed
+}
+
+// Refuse records a request that MAGS refused before it reserved anything. The
+// refusal stands when the line cannot be written; the log then says so.
+func (q *Request) Refuse(asked Asked, status int, refusal string) {
+	r := q.run
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.load(); err != nil {
+		log.Printf("mags: a refused request leaves no line: %v", err)
+		return
+	}
+	refused := q.firstLine(eventRefused, asked)
+	refused.DurationMS, refused.Status, refused.Refusal = q.duration(), status, refusal
+	if err := r.write(refused); err != nil {
+		log.Printf("mags: a refused request leaves no line: %v", err)
+	}
+}
+
+// Reserve takes the most that the request can cost out of the run's cap. When
+// it returns nil, the reservation is on disk and the request may go out.
+func (q *Request) Reserve(asked Asked, amount contract.Amount) error {
+	r := q.run
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.load(); err != nil {
+		return err
+	}
+	if r.account.ended {
+		return ErrRunToken
+	}
+	if amount > r.terms.MaxRunSpend-r.account.committed() {
+		return ErrSpendLimit
+	}
+	reserved := q.firstLine(eventReserved, asked)
+	reserved.ReservedUSD = &amount
+	if err := r.write(reserved); err != nil {
+		return err
+	}
+	q.number = reserved.Request
+	return nil
+}
+
+// Outcome is how a request with a reservation ended.
+type Outcome struct {
+	Status          int
+	Refusal         string // MAGS's own code, when the answer was MAGS's
+	Bytes           int64  // of the vendor's answer
+	VendorModel     string
+	VendorRequestID string
+	// Tokens are the vendor's counts, or nil when they are missing.
+	Tokens *contract.TokenCounts
+	Charge contract.Amount
+	// EndsAllowance is the reason for which the run gets no further request,
+	// or empty.
+	EndsAllowance string
+}
+
+// End replaces the reservation by the charge. When the line cannot be
+// written, the reservation stays and counts as spent.
+func (q *Request) End(outcome Outcome) {
+	r := q.run
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.load(); err != nil {
+		log.Printf("mags: a reservation stays open: %v", err)
+		return
+	}
+	if err := r.write(line{
+		Event: eventEnded, Request: q.number,
+		DurationMS: q.duration(), Status: outcome.Status, Refusal: outcome.Refusal, ResponseBytes: &outcome.Bytes,
+		VendorModel: recordableVendorText(outcome.VendorModel), VendorRequestID: recordableVendorText(outcome.VendorRequestID),
+		Tokens: outcome.Tokens, ChargedUSD: &outcome.Charge, EndsAllowance: outcome.EndsAllowance,
+	}); err != nil {
+		log.Printf("mags: a reservation stays open: %v", err)
+	}
+}

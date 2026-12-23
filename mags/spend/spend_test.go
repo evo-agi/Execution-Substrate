@@ -1,0 +1,780 @@
+package spend
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"execution-substrate/mags/contract"
+)
+
+const (
+	runID = "run-0123456789abcdef"
+	model = "claude-sonnet-5-5"
+	room  = 1 << 40
+)
+
+var asked = Asked{ModelAPI: contract.AnthropicMessages, Path: "/v1/messages", Model: model, Bytes: 100}
+
+// clock is a time that a test moves.
+type clock struct {
+	mu   sync.Mutex
+	time time.Time
+}
+
+func newClock() *clock { return &clock{time: time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)} }
+
+func (c *clock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.time
+}
+
+func (c *clock) add(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.time = c.time.Add(d)
+}
+
+// fixture is a store with the allowance of one run: 5 dollars for an hour.
+type fixture struct {
+	t      *testing.T
+	folder string
+	clock  *clock
+	store  *Store
+	token  string
+}
+
+func allowanceFor(t *testing.T, id string) (contract.Allowance, string) {
+	t.Helper()
+	token, err := contract.NewRunToken(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return contract.Allowance{
+		Schema: contract.AllowanceSchema, RunID: id, RunTokenDigest: contract.RunTokenDigest(token), Lane: "agents",
+		ModelAPIs:      []contract.ModelAPIAccess{{API: contract.AnthropicMessages, KeyName: "dev", Models: []string{model}}},
+		MaxRunSpendUSD: "5.00", EndsAt: "2026-12-23T13:00:00Z",
+	}, token
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := &fixture{t: t, folder: filepath.Join(t.TempDir(), "state"), clock: newClock()}
+	f.open()
+	t.Cleanup(func() { f.store.Close() })
+	allowance, token := allowanceFor(t, runID)
+	if created, err := f.store.Put(allowance); err != nil || !created {
+		t.Fatalf("Put = %v, %v", created, err)
+	}
+	f.token = token
+	return f
+}
+
+func (f *fixture) open() {
+	f.t.Helper()
+	store, err := Open(f.folder, room, f.clock.now)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.store = store
+}
+
+// restart is a new MAGS on the same folder.
+func (f *fixture) restart() {
+	f.t.Helper()
+	if err := f.store.Close(); err != nil {
+		f.t.Fatal(err)
+	}
+	f.open()
+}
+
+func (f *fixture) path(name string) string { return filepath.Join(f.folder, "runs", runID, name) }
+
+func (f *fixture) ledger() string {
+	f.t.Helper()
+	content, err := os.ReadFile(f.path(ledgerFile))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return string(content)
+}
+
+func (f *fixture) begin() *Request {
+	f.t.Helper()
+	request, err := f.store.Begin(f.token, "agents")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(request.Close)
+	return request
+}
+
+func (f *fixture) reserve(amount contract.Amount) *Request {
+	f.t.Helper()
+	request := f.begin()
+	if err := request.Reserve(asked, amount); err != nil {
+		f.t.Fatal(err)
+	}
+	return request
+}
+
+func (f *fixture) refusesToken(why string) {
+	f.t.Helper()
+	if request, err := f.store.Begin(f.token, "agents"); !errors.Is(err, ErrRunToken) || request != nil {
+		f.t.Fatalf("%s: Begin = %v, %v", why, request, err)
+	}
+}
+
+const usd = contract.Amount(1_000_000_000)
+
+func TestTheLinesOfALedger(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	first := f.begin()
+	f.clock.add(1500 * time.Millisecond)
+	if err := first.Reserve(asked, 2*usd); err != nil {
+		t.Fatal(err)
+	}
+	f.clock.add(time.Second)
+	first.End(Outcome{
+		Status: 200, Bytes: 321, VendorModel: model + "-20261001", VendorRequestID: "req_1",
+		Tokens: &contract.TokenCounts{Input: 1, CacheWrite5m: 2, CacheWrite1h: 3, CacheRead: 4, Output: 5}, Charge: usd / 4,
+	})
+	second := f.begin()
+	second.Refuse(Asked{}, 400, "request_not_supported")
+	third := f.reserve(usd)
+	third.End(Outcome{Status: 502, Refusal: "vendor_unreachable", Charge: usd, EndsAllowance: "a reason"})
+
+	want := `{"schema":{"name":"execution-substrate.model-spend-ledger","version":"v1"},"run_id":"run-0123456789abcdef","lane":"agents"}
+{"event":"reserved","request":1,"started_at":"2026-12-23T12:00:00Z","model_api":"anthropic-messages","path":"/v1/messages","model":"claude-sonnet-5-5","request_bytes":100,"reserved_usd":"2.000000000"}
+{"event":"ended","request":1,"duration_ms":2500,"status":200,"response_bytes":321,"vendor_model":"claude-sonnet-5-5-20261001","vendor_request_id":"req_1","tokens":{"input_tokens":1,"cache_write_5m_tokens":2,"cache_write_1h_tokens":3,"cache_read_tokens":4,"output_tokens":5},"charged_usd":"0.250000000"}
+{"event":"refused","request":2,"started_at":"2026-12-23T12:00:02Z","duration_ms":0,"request_bytes":0,"status":400,"refusal":"request_not_supported"}
+{"event":"reserved","request":3,"started_at":"2026-12-23T12:00:02Z","model_api":"anthropic-messages","path":"/v1/messages","model":"claude-sonnet-5-5","request_bytes":100,"reserved_usd":"1.000000000"}
+{"event":"ended","request":3,"duration_ms":0,"status":502,"refusal":"vendor_unreachable","response_bytes":0,"charged_usd":"1.000000000","ends_allowance":"a reason"}
+`
+	if got := f.ledger(); got != want {
+		t.Fatalf("ledger:\n%s\nwant:\n%s", got, want)
+	}
+	for name, mode := range map[string]os.FileMode{"": os.ModeDir | 0o700, ledgerFile: 0o600, allowanceFile: 0o600} {
+		if info, err := os.Lstat(f.path(name)); err != nil || info.Mode() != mode {
+			t.Errorf("%s: %v, %v", name, info, err)
+		}
+	}
+	f.refusesToken("after a request that ended the allowance")
+	f.restart()
+	f.refusesToken("after that and a restart")
+}
+
+func TestTheCapHoldsForWhatIsSpentAndReserved(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	refuses := func(amount contract.Amount) {
+		t.Helper()
+		request := f.begin()
+		defer request.Close()
+		before := f.ledger()
+		if err := request.Reserve(asked, amount); !errors.Is(err, ErrSpendLimit) {
+			t.Fatalf("Reserve(%s) = %v", amount, err)
+		}
+		if f.ledger() != before {
+			t.Fatal("a refused reservation is in the ledger")
+		}
+	}
+	refuses(5*usd + 1)
+	first := f.reserve(3 * usd)
+	refuses(2*usd + 1)
+	second := f.reserve(2 * usd)
+	refuses(1)
+	first.End(Outcome{Status: 200, Charge: usd})
+	// 1 spent and 2 reserved.
+	refuses(2*usd + 1)
+	f.restart()
+	// The open reservation counts after a restart.
+	refuses(2*usd + 1)
+	third := f.reserve(2 * usd)
+	third.End(Outcome{Status: 200, Charge: 0})
+	// Its request ends with the store that is gone, and nothing comes back.
+	_ = second
+	refuses(2*usd + 1)
+	f.reserve(2 * usd)
+	refuses(1)
+}
+
+func TestAChargeAboveTheReservationCounts(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.reserve(usd).End(Outcome{Status: 200, Charge: 7 * usd})
+	if err := f.begin().Reserve(asked, 0); !errors.Is(err, ErrSpendLimit) {
+		t.Fatalf("Reserve = %v", err)
+	}
+}
+
+func TestTwoRequestsCannotTakeTheSameMoney(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	var accepted, refused int
+	var mu sync.Mutex
+	var wait sync.WaitGroup
+	for range MaxConcurrentRequests {
+		request := f.begin()
+		wait.Go(func() {
+			err := request.Reserve(asked, usd)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				accepted++
+			case errors.Is(err, ErrSpendLimit):
+				refused++
+			default:
+				t.Error(err)
+			}
+		})
+	}
+	wait.Wait()
+	if accepted != 5 || refused != 3 {
+		t.Fatalf("%d accepted, %d refused", accepted, refused)
+	}
+}
+
+func TestWhichTokenIsAccepted(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	other, err := contract.NewRunToken(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown, err := contract.NewRunToken("run-ffffffffffffffff")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, test := range map[string]struct{ token, lane string }{
+		"no token":                {"", "agents"},
+		"another secret":          {other, "agents"},
+		"another run":             {unknown, "agents"},
+		"another lane":            {f.token, "research"},
+		"no lane":                 {f.token, ""},
+		"the digest as the token": {contract.RunTokenDigest(f.token), "agents"},
+	} {
+		if request, err := f.store.Begin(test.token, test.lane); !errors.Is(err, ErrRunToken) || request != nil {
+			t.Errorf("%s: %v, %v", name, request, err)
+		}
+	}
+	request := f.begin()
+	if request.Allowance().RunID != runID || !request.Start().Equal(f.clock.now()) || !request.EndsAt().Equal(f.clock.now().Add(time.Hour)) {
+		t.Errorf("request of %+v from %v to %v", request.Allowance(), request.Start(), request.EndsAt())
+	}
+	if strings.Count(f.ledger(), "\n") != 1 {
+		t.Errorf("a refused token left a line: %s", f.ledger())
+	}
+}
+
+func TestAnAllowanceEndsWithItsTime(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.clock.add(time.Hour - time.Nanosecond)
+	late := f.reserve(usd)
+	f.clock.add(time.Nanosecond)
+	f.refusesToken("at the end")
+	// A request that was sent in time is still settled.
+	late.End(Outcome{Status: 200, Charge: 1})
+	if !strings.Contains(f.ledger(), `"event":"ended","request":1`) {
+		t.Fatalf("ledger: %s", f.ledger())
+	}
+	f.restart()
+	f.refusesToken("at the end, after a restart")
+	// The end does not move when the clock does.
+	f.clock.add(-time.Hour)
+	f.begin()
+}
+
+func TestARequestThatWaitedForTheEndCannotReserve(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	waiting := f.begin()
+	f.reserve(usd).End(Outcome{Status: 200, Charge: 2 * usd, EndsAllowance: "a reason"})
+	if err := waiting.Reserve(asked, 1); !errors.Is(err, ErrRunToken) {
+		t.Fatalf("Reserve = %v", err)
+	}
+}
+
+func TestEightRequestsAtTheSameTime(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	var open []*Request
+	for range 8 {
+		open = append(open, f.begin())
+	}
+	extra, err := f.store.Begin(f.token, "agents")
+	if !errors.Is(err, ErrTooManyRequests) || extra == nil {
+		t.Fatalf("the ninth request: %v, %v", extra, err)
+	}
+	extra.Refuse(Asked{}, 429, "too_many_requests")
+	if !strings.Contains(f.ledger(), `"refusal":"too_many_requests"`) {
+		t.Fatalf("ledger: %s", f.ledger())
+	}
+	// The refused one still counts until it is closed.
+	open[0].Close()
+	open[0].Close()
+	if again, err := f.store.Begin(f.token, "agents"); !errors.Is(err, ErrTooManyRequests) {
+		t.Fatalf("with eight in progress: %v", err)
+	} else {
+		again.Close()
+	}
+	extra.Close()
+	f.begin()
+}
+
+func TestARunHasAllItsRequestsOnce(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	// A ledger with all requests but two.
+	var ledger bytes.Buffer
+	ledger.WriteString(f.ledger())
+	size := int64(1)
+	for number := 1; number <= MaxRequests-2; number++ {
+		encoded, err := encodeLine(line{Event: eventRefused, Request: number, Status: 400, RequestBytes: &size})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ledger.Write(encoded)
+	}
+	if err := os.WriteFile(f.path(ledgerFile), ledger.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.begin().Refuse(Asked{}, 400, "x")
+	// This one leaves no line, and counts all the same.
+	f.begin()
+	f.refusesToken("after the last request")
+	f.refusesToken("and again")
+	f.restart()
+	f.begin().Refuse(Asked{}, 400, "x")
+	f.refusesToken("after the last line, too")
+	f.restart()
+	f.refusesToken("after another restart")
+}
+
+func TestALineThatACrashCutOffIsDropped(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.reserve(3 * usd)
+	reserved := f.ledger()
+	f.reserve(2 * usd).End(Outcome{Status: 200, Charge: 0})
+	whole := f.ledger()
+	for cut := len(reserved); cut < len(whole); cut++ {
+		if err := os.WriteFile(f.path(ledgerFile), []byte(whole[:cut]), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.restart()
+		request := f.begin()
+		request.Refuse(Asked{}, 400, "x")
+		request.Close()
+		end := strings.LastIndexByte(whole[:cut], '\n') + 1
+		if got := f.ledger(); !strings.HasPrefix(got, whole[:end]+`{"event":"refused"`) || strings.Count(got, "\n") != strings.Count(whole[:end], "\n")+1 {
+			t.Fatalf("cut at %d: ledger %s", cut, got)
+		}
+		// The second reservation counts when its line is whole and its end is
+		// not there.
+		left := 2 * usd
+		if strings.Contains(whole[:end], `"request":2`) {
+			left = 0
+		}
+		request = f.begin()
+		if err := request.Reserve(asked, left+1); !errors.Is(err, ErrSpendLimit) {
+			t.Fatalf("cut at %d: more than %s is left: %v", cut, left, err)
+		}
+		if err := request.Reserve(asked, left); err != nil {
+			t.Fatalf("cut at %d: %s is not left: %v", cut, left, err)
+		}
+		request.Close()
+	}
+}
+
+func TestADamagedLedgerRefusesItsRun(t *testing.T) {
+	t.Parallel()
+
+	base := newFixture(t)
+	base.reserve(usd).End(Outcome{Status: 200, Charge: usd})
+	base.reserve(usd)
+	whole := base.ledger()
+	lines := strings.SplitAfter(whole, "\n")
+	for name, change := range map[string]string{
+		"empty":                     "",
+		"no first line":             strings.Join(lines[1:], ""),
+		"only a cut-off first line": lines[0][:20],
+		"another format":            strings.Replace(whole, `"version":"v1"`, `"version":"v2"`, 1),
+		"another format name":       strings.Replace(whole, "model-spend-ledger", "other-ledger", 1),
+		"another run":               strings.Replace(whole, runID, "run-ffffffffffffffff", 1),
+		"another lane":              strings.Replace(whole, `"lane":"agents"`, `"lane":"other"`, 1),
+		"a missing line":            lines[0] + lines[2] + lines[3],
+		"a line twice":              whole + lines[3],
+		"an end twice":              lines[0] + lines[1] + lines[2] + lines[2],
+		"an end before its start":   lines[0] + lines[2],
+		"a gap in the numbers":      strings.Replace(whole, `"request":2`, `"request":3`, 1),
+		"a changed amount form":     strings.Replace(whole, `"1.000000000"`, `"1.0"`, 1),
+		"a negative amount":         strings.Replace(whole, `"charged_usd":"1`, `"charged_usd":"-1`, 1),
+		"no reserved amount":        strings.Replace(whole, `,"reserved_usd":"1.000000000"`, ``, 1),
+		"no charge":                 strings.Replace(whole, `,"charged_usd":"1.000000000"`, ``, 1),
+		"an unknown event":          strings.Replace(whole, `"ended"`, `"other"`, 1),
+		"an unknown field":          strings.Replace(whole, `"request":2`, `"request":2,"x":1`, 1),
+		"a repeated field":          strings.Replace(whole, `"request":2`, `"request":1,"request":2`, 1),
+		"an empty line":             whole + "\n",
+		"zeros at the end":          whole + strings.Repeat("\x00", 100) + "\n",
+		"a long line without end":   whole + strings.Repeat("x", MaxLineBytes),
+		"a long line":               strings.Replace(whole, `"status":200`, `"status":200,"refusal":"`+strings.Repeat("x", MaxLineBytes)+`"`, 1),
+	} {
+		f := newFixture(t)
+		if change == whole {
+			t.Fatalf("%s: nothing changed", name)
+		}
+		if err := os.WriteFile(f.path(ledgerFile), []byte(change), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.isDamaged(name)
+		if f.ledger() != change {
+			t.Errorf("%s: the damaged ledger was changed", name)
+		}
+		// It stays refused when somebody mends the file while MAGS runs.
+		if err := os.WriteFile(f.path(ledgerFile), []byte(whole), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.isDamaged(name + ", mended")
+	}
+
+	for name, change := range map[string]func(path string) error{
+		"missing": func(path string) error { return os.Remove(path) },
+		"a link": func(path string) error {
+			return errors.Join(os.Rename(path, path+"x"), os.Symlink(path+"x", path))
+		},
+		"a folder": func(path string) error { return errors.Join(os.Remove(path), os.Mkdir(path, 0o700)) },
+		"too long": func(path string) error { return os.Truncate(path, MaxLedgerBytes+MaxLineBytes+1) },
+	} {
+		f := newFixture(t)
+		if err := change(f.path(ledgerFile)); err != nil {
+			t.Fatal(err)
+		}
+		f.isDamaged(name)
+	}
+}
+
+func (f *fixture) isDamaged(name string) {
+	f.t.Helper()
+	request, err := f.store.Begin(f.token, "agents")
+	var record *RecordError
+	if !errors.As(err, &record) || !record.Permanent || request != nil {
+		f.t.Errorf("%s: %v, %v", name, request, err)
+	}
+}
+
+func TestADamagedAllowanceRefusesItsRun(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(path string, encoded []byte) error{
+		"cut off": func(path string, encoded []byte) error { return os.WriteFile(path, encoded[:len(encoded)-1], 0o600) },
+		"empty":   func(path string, _ []byte) error { return os.WriteFile(path, nil, 0o600) },
+		"another format": func(path string, encoded []byte) error {
+			return os.WriteFile(path, bytes.Replace(encoded, []byte(`"v1"`), []byte(`"v2"`), 1), 0o600)
+		},
+		"another run": func(path string, encoded []byte) error {
+			return os.WriteFile(path, bytes.Replace(encoded, []byte(runID), []byte("run-ffffffffffffffff"), 1), 0o600)
+		},
+		"a higher cap, written by hand": func(path string, encoded []byte) error {
+			return os.WriteFile(path, append(bytes.Replace(encoded, []byte("5.00"), []byte("500.00"), 1), '\n'), 0o600)
+		},
+		"too long": func(path string, _ []byte) error { return os.Truncate(path, contract.MaxAllowanceBytes+1) },
+		"a link": func(path string, _ []byte) error {
+			return errors.Join(os.Rename(path, path+"x"), os.Symlink(path+"x", path))
+		},
+	} {
+		f := newFixture(t)
+		encoded, err := os.ReadFile(f.path(allowanceFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := change(f.path(allowanceFile), encoded); err != nil {
+			t.Fatal(err)
+		}
+		f.isDamaged(name)
+		f.isDamaged(name + ", again")
+		if used, err := f.store.usedBytes(); err != nil || used != folderBytes+MaxLedgerBytes {
+			t.Errorf("%s: %d bytes in use, %v", name, used, err)
+		}
+	}
+}
+
+// A ledger that cannot be written now refuses requests now. Root writes
+// everywhere, so the tests break the disk by closing the file and by putting
+// a folder in the way of the next one.
+func TestALedgerThatCannotBeWrittenNow(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	first := f.begin()
+	second := f.begin()
+	sent := f.reserve(usd)
+	before := f.ledger()
+
+	blocked := f.path(ledgerFile + ".new")
+	if err := os.MkdirAll(filepath.Join(blocked, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.store.runs[runID].ledger.Close()
+
+	isTemporary := func(name string, err error) {
+		t.Helper()
+		var record *RecordError
+		if !errors.As(err, &record) || record.Permanent {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	isTemporary("the write fails", first.Reserve(asked, usd))
+	isTemporary("the ledger cannot be opened again", first.Reserve(asked, usd))
+	_, err := f.store.Begin(f.token, "agents")
+	isTemporary("a new request", err)
+	second.Refuse(Asked{}, 400, "x")
+	sent.End(Outcome{Status: 200, Charge: 0})
+	if f.ledger() != before {
+		t.Fatalf("ledger: %s", f.ledger())
+	}
+
+	if err := os.RemoveAll(blocked); err != nil {
+		t.Fatal(err)
+	}
+	// The end of the sent request was lost, so its reservation stays.
+	if err := first.Reserve(asked, 4*usd+1); !errors.Is(err, ErrSpendLimit) {
+		t.Fatalf("Reserve = %v", err)
+	}
+	if err := first.Reserve(asked, 4*usd); err != nil {
+		t.Fatal(err)
+	}
+	// Each request that could not begin counts.
+	if got := f.store.runs[runID].begun; got != 4 {
+		t.Errorf("%d requests begun, want 4", got)
+	}
+}
+
+func TestAReservationIsOnDiskBeforeItIsGiven(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.reserve(3 * usd)
+	// Another process sees it at once.
+	content, err := os.ReadFile(f.path(ledgerFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sums, _, err := readLedger(content, runID, "agents")
+	if err != nil || sums.committed() != 3*usd {
+		t.Fatalf("%+v, %v", sums, err)
+	}
+}
+
+func TestVendorTextThatIsNotPlainIsLeftOut(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.reserve(usd).End(Outcome{Status: 200, VendorModel: "a\"b", VendorRequestID: strings.Repeat("r", 129)})
+	f.reserve(usd).End(Outcome{Status: 200, VendorModel: strings.Repeat("m", 128), VendorRequestID: "req_A-1.b:2"})
+	lines := strings.Split(f.ledger(), "\n")
+	if strings.Contains(lines[2], "vendor_") {
+		t.Errorf("line: %s", lines[2])
+	}
+	if !strings.Contains(lines[4], `"vendor_model":"`+strings.Repeat("m", 128)+`","vendor_request_id":"req_A-1.b:2"`) {
+		t.Errorf("line: %s", lines[4])
+	}
+}
+
+// The longest line that a request can leave fits, so a ledger stays under
+// its limit.
+func TestTheLongestLineFits(t *testing.T) {
+	t.Parallel()
+
+	most := contract.Amount(999_999_999_999_999_999)
+	bytes, duration := int64(1)<<62, int64(1)<<62
+	for _, l := range []line{
+		{Event: eventReserved, Request: MaxRequests, StartedAt: "2026-12-23T12:00:00Z", ModelAPI: contract.AnthropicMessages, Path: "/v1/messages", Model: strings.Repeat("m", 128), RequestBytes: &bytes, ReservedUSD: &most},
+		{
+			Event: eventEnded, Request: MaxRequests, DurationMS: &duration, Status: 999, Refusal: "spend_record_unavailable", ResponseBytes: &bytes,
+			VendorModel: strings.Repeat("m", 128), VendorRequestID: strings.Repeat("r", 128),
+			Tokens:     &contract.TokenCounts{Input: 1e9, CacheWrite5m: 1e9, CacheWrite1h: 1e9, CacheRead: 1e9, Output: 1e9},
+			ChargedUSD: &most, EndsAllowance: "unknown price: server_tool_use",
+		},
+	} {
+		if encoded, err := encodeLine(l); err != nil || len(encoded) > MaxLineBytes/2 {
+			t.Errorf("%d bytes, %v", len(encoded), err)
+		}
+	}
+	if MaxLedgerBytes >= 40<<20 {
+		t.Errorf("a ledger can take %d bytes", MaxLedgerBytes)
+	}
+}
+
+func TestPutTakesOneAllowanceForARun(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.reserve(usd)
+	before := f.ledger()
+	encoded, err := f.store.Lookup(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	same, _, err := contract.DecodeAllowance(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created, err := f.store.Put(same); err != nil || created {
+		t.Fatalf("the same again: %v, %v", created, err)
+	}
+	other := same
+	other.MaxRunSpendUSD = "50.00"
+	if created, err := f.store.Put(other); !errors.Is(err, ErrDiffers) || created {
+		t.Fatalf("another one: %v, %v", created, err)
+	}
+	invalid := same
+	invalid.RunID = "../x"
+	if created, err := f.store.Put(invalid); err == nil || created {
+		t.Fatalf("an invalid one: %v, %v", created, err)
+	}
+	if after, err := f.store.Lookup(runID); err != nil || !bytes.Equal(after, encoded) || f.ledger() != before {
+		t.Fatalf("the allowance or the ledger changed: %s, %v", after, err)
+	}
+	for _, id := range []string{"run-ffffffffffffffff", "../" + runID, ""} {
+		if encoded, err := f.store.Lookup(id); encoded != nil || err != nil {
+			t.Errorf("Lookup(%q) = %s, %v", id, encoded, err)
+		}
+	}
+}
+
+func TestAPutThatACrashCutOffCanBeSentAgain(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	allowance, token := allowanceFor(t, "run-00000000000000aa")
+	// The ledger is there and the allowance is not.
+	folder := filepath.Join(f.folder, "runs", allowance.RunID)
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, ledgerFile), []byte("cut o"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.Begin(token, "agents"); !errors.Is(err, ErrRunToken) {
+		t.Fatalf("a run without an allowance: %v", err)
+	}
+	if created, err := f.store.Put(allowance); err != nil || !created {
+		t.Fatalf("Put = %v, %v", created, err)
+	}
+	request, err := f.store.Begin(token, "agents")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Close()
+}
+
+func TestTheRoomForLedgersIsBounded(t *testing.T) {
+	t.Parallel()
+
+	clock := newClock()
+	folder := filepath.Join(t.TempDir(), "state")
+	// Room for two runs in force and one that has ended.
+	store, err := Open(folder, 2*(folderBytes+MaxLedgerBytes)+folderBytes+1000, clock.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	known := map[int]contract.Allowance{}
+	put := func(number int, end time.Duration) error {
+		allowance, ok := known[number]
+		if !ok {
+			allowance, _ = allowanceFor(t, fmt.Sprintf("run-%016x", number))
+			allowance.EndsAt = contract.FormatTime(clock.now().Add(end))
+			known[number] = allowance
+		}
+		_, err := store.Put(allowance)
+		return err
+	}
+	for number := range 2 {
+		if err := put(number, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := put(2, time.Hour); !errors.Is(err, ErrFull) {
+		t.Fatalf("a third run in force: %v", err)
+	}
+	if err := put(1, time.Hour); err != nil {
+		t.Fatalf("an allowance that is there already: %v", err)
+	}
+	clock.add(time.Hour)
+	if err := put(3, time.Hour); err != nil {
+		t.Fatalf("a third run after two have ended: %v", err)
+	}
+	if err := put(4, time.Hour); !errors.Is(err, ErrFull) {
+		t.Fatalf("a fourth run: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(folder, "runs", "run-0000000000000000")); err != nil {
+		t.Fatal(err)
+	}
+	if err := put(4, time.Hour); err != nil {
+		t.Fatalf("a fourth run after the owner removed one: %v", err)
+	}
+}
+
+func TestEndedRunsLeaveMemory(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	held := f.begin()
+	idle, token := allowanceFor(t, "run-00000000000000bb")
+	if _, err := f.store.Put(idle); err != nil {
+		t.Fatal(err)
+	}
+	request, err := f.store.Begin(token, "agents")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Close()
+	f.clock.add(time.Hour)
+	next, _ := allowanceFor(t, "run-00000000000000cc")
+	next.EndsAt = "2026-12-23T14:00:00Z"
+	if _, err := f.store.Put(next); err != nil {
+		t.Fatal(err)
+	}
+	// A run with a request in progress stays, so that it can be settled.
+	if _, ok := f.store.runs[runID]; !ok || len(f.store.runs) != 1 {
+		t.Fatalf("runs in memory: %v", f.store.runs)
+	}
+	held.Refuse(Asked{}, 400, "x")
+	if !strings.Contains(f.ledger(), `"event":"refused"`) {
+		t.Fatal("the last request left no line")
+	}
+}
+
+func TestOneStoreForAFolder(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	if second, err := Open(f.folder, room, f.clock.now); err == nil {
+		second.Close()
+		t.Fatal("two stores on one folder")
+	} else if !strings.Contains(err.Error(), "another process uses this folder") {
+		t.Fatal(err)
+	}
+}

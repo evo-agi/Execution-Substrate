@@ -1,0 +1,48 @@
+package spend
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"execution-substrate/internal/testutil"
+	"execution-substrate/mags/contract"
+)
+
+const page = ".docs/system_overview/egress_lanes.md"
+
+// The ledger on the contract page is one that MAGS reads, and its charge is
+// what the price table makes of its counts.
+func TestTheLedgerOnTheContractPage(t *testing.T) {
+	t.Parallel()
+
+	fence := testutil.Section(t, testutil.Read(t, page), "```jsonl\n", "\n```\n")
+	_, ledger, _ := strings.Cut(fence+"\n", "\n")
+	sums, whole, err := readLedger([]byte(ledger), "run-0123456789abcdef", "claude-coding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(whole) != len(ledger) || sums.requests != 2 || len(sums.open) != 0 {
+		t.Fatalf("%d of %d bytes count, for %+v", len(whole), len(ledger), sums)
+	}
+	price, err := contract.PriceOf(contract.AnthropicMessages, model, time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := price.Charge(contract.TokenCounts{Input: 12, CacheWrite5m: 15_020, Output: 640}); sums.spent != want {
+		t.Errorf("charged %s, want %s", sums.spent, want)
+	}
+}
+
+func TestTheLimitsOnTheContractPage(t *testing.T) {
+	t.Parallel()
+
+	testutil.ContainsAll(t, page, testutil.Read(t, page),
+		"| Requests at the same time for one run | 8 |",
+		"| Requests of one run in total, refused ones included | 10,000, then its allowance ends |",
+		"| One line of a ledger | 2 KiB |",
+	)
+	if MaxConcurrentRequests != 8 || MaxRequests != 10_000 || MaxLineBytes != 2<<10 {
+		t.Errorf("the code has %d, %d and %d", MaxConcurrentRequests, MaxRequests, MaxLineBytes)
+	}
+}

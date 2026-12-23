@@ -32,7 +32,7 @@ import (
 // file in layoutCrossServiceExceptions, with its reason.
 
 // layoutServices are the services of this repository.
-var layoutServices = []string{"ags", "ars", "cgs", "egs", "es"}
+var layoutServices = []string{"ags", "ars", "cgs", "egs", "es", "mags"}
 
 // layoutRequiredPackages are the packages every service has.
 var layoutRequiredPackages = []string{"api", "app", "config"}
@@ -59,6 +59,7 @@ var layoutCommandService = map[string]string{
 	"es":                   "es",
 	"es-runtime-support":   "es",
 	"es-workload-api-mock": "es",
+	"mags":                 "mags",
 }
 
 // layoutImport is one import in one file. Both paths are relative to the
@@ -408,7 +409,7 @@ func TestServiceLayoutRefusals(t *testing.T) {
 	// these, and every entry is shown to refuse what it names. Dropping an
 	// entry from a list, which would let a rule lapse without failing any
 	// other test, fails here.
-	wantServices := []string{"ags", "ars", "cgs", "egs", "es"}
+	wantServices := []string{"ags", "ars", "cgs", "egs", "es", "mags"}
 	wantRequired := []string{"api", "app", "config"}
 	wantGeneric := []string{"common", "helper", "helpers", "lib", "misc", "model", "models", "shared", "types", "util", "utils"}
 	gotGeneric := make([]string, 0, len(layoutGenericPackageNames))

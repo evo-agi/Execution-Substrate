@@ -1,0 +1,382 @@
+// Package closedlist checks a JSON document against the closed list of a
+// model API: a document passes only when the list holds every one of its
+// fields and values, at every depth
+// (.docs/system_overview/egress_lanes.md, section 8). It keeps nothing of the
+// document but the values that the list asks it to remember.
+package closedlist
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
+)
+
+// maxDepth is how deep objects and lists may be nested. It keeps a small body
+// from using a deep stack.
+const maxDepth = 200
+
+// Shape is what may stand at one place of a document.
+type Shape interface {
+	check(w *walk, at string, token json.Token) error
+}
+
+// Object is an object with only these fields.
+type Object struct {
+	Fields   map[string]Shape
+	Required []string
+}
+
+// Tagged is an object whose field "type" decides which of Fields it may have.
+// A field means the same in every type that has it.
+type Tagged struct {
+	Fields map[string]Shape
+	Types  map[string]Variant
+}
+
+// Variant names the fields of one type, besides "type" itself.
+type Variant struct {
+	Required []string
+	Optional []string
+}
+
+type (
+	// List is a list whose items all have one shape.
+	List struct{ Of Shape }
+	// Text is any string.
+	Text struct{}
+	// OneOf is a string of this list.
+	OneOf []string
+	// Bool is true or false.
+	Bool struct{}
+	// True is the value true.
+	True struct{}
+	// Count is a whole number from 1 to Max, written in digits only. The
+	// walk remembers it.
+	Count struct {
+		Max        int64
+		RememberAs string
+	}
+	// Remembered is any string, which the walk remembers.
+	Remembered string
+	// Free is any value. Only repeated keys are refused in it.
+	Free struct{}
+	// JSONText is any string that the vendor may write as JSON again, for
+	// the model to read.
+	JSONText struct{}
+	// TextOr is any string, or what the other shape allows.
+	TextOr struct{ Other Shape }
+)
+
+// Facts are what a check learned about a document that passed.
+type Facts struct {
+	Texts  map[string]string // the values of Remembered shapes
+	Counts map[string]int64  // the values of Count shapes
+	Fields []string          // the fields of the document's top level
+	// TextBytes bounds the text that a model reads for the document: its
+	// bytes, and those that the vendor could add before it counts tokens. It
+	// may rewrite text in Unicode normalization form NFKC, which makes some
+	// characters up to eleven times longer. And it may write the values of
+	// Free and JSONText as JSON in a form of its own.
+	TextBytes int64
+}
+
+type walk struct {
+	decoder *json.Decoder
+	depth   int
+	free    bool // inside a free part, whose names an error leaves out
+	facts   Facts
+}
+
+// Check returns the facts of a document that shape allows. An error says what
+// is not on the list, and never repeats a value of the document.
+func Check(document []byte, shape Shape) (Facts, error) {
+	if !utf8.Valid(document) {
+		return Facts{}, errors.New("the body is not valid UTF-8")
+	}
+	// Valid also refuses anything after the first value.
+	if !json.Valid(document) {
+		return Facts{}, errors.New("the body is not one JSON document")
+	}
+	w := &walk{
+		decoder: json.NewDecoder(bytes.NewReader(document)),
+		facts:   Facts{Texts: map[string]string{}, Counts: map[string]int64{}, TextBytes: int64(len(document))},
+	}
+	w.decoder.UseNumber()
+	if err := w.value("the body", shape); err != nil {
+		return Facts{}, err
+	}
+	return w.facts, nil
+}
+
+func (w *walk) next() (json.Token, error) {
+	token, err := w.decoder.Token()
+	if err != nil {
+		return nil, errors.New("the body is not one JSON document")
+	}
+	if text, ok := token.(string); ok {
+		w.facts.TextBytes += normalizedGrowth(text)
+	}
+	return token, nil
+}
+
+// normalizedGrowth is by how many bytes NFKC makes text longer, or 0.
+func normalizedGrowth(text string) int64 {
+	plain := norm.NFKC.QuickSpanString(text)
+	if plain == len(text) {
+		return 0
+	}
+	return int64(max(len(norm.NFKC.String(text))-len(text), 0))
+}
+
+// rewrittenGrowth bounds what a value can gain when it is written as JSON
+// again: a space or a line break before and after it, the escaped form of
+// every character outside ASCII, and all digits of a number with an exponent.
+func rewrittenGrowth(token json.Token) int64 {
+	const separators, longestNumber, escaped = 2, 24, len(`\u0000`)
+	growth := separators
+	switch value := token.(type) {
+	case string:
+		for _, character := range value {
+			if character >= utf8.RuneSelf {
+				growth += escaped*utf16.RuneLen(character) - utf8.RuneLen(character)
+			}
+		}
+	case json.Number:
+		if strings.ContainsAny(string(value), "eE") {
+			growth += longestNumber
+		}
+	}
+	return int64(growth)
+}
+
+func (w *walk) value(at string, shape Shape) error {
+	token, err := w.next()
+	if err != nil {
+		return err
+	}
+	return shape.check(w, at, token)
+}
+
+// object walks the fields of an object whose opening brace is token. field
+// gives the shape of each field, or nil when the list does not hold it. It
+// returns the names of the fields.
+func (w *walk) object(at string, token json.Token, field func(name string) Shape) (map[string]bool, error) {
+	if token != json.Delim('{') {
+		return nil, fmt.Errorf("%s must be an object", at)
+	}
+	if w.depth++; w.depth > maxDepth {
+		return nil, fmt.Errorf("the body is nested deeper than %d levels", maxDepth)
+	}
+	defer func() { w.depth-- }()
+	names := map[string]bool{}
+	for w.decoder.More() {
+		token, err := w.next()
+		if err != nil {
+			return nil, err
+		}
+		name := token.(string)
+		shape := field(name)
+		if shape == nil {
+			return nil, fmt.Errorf("%s has a field that is not on the closed list: %s", at, quoteName(name))
+		}
+		if names[name] {
+			return nil, fmt.Errorf("%s has a field twice: %s", at, quoteName(name))
+		}
+		names[name] = true
+		if w.free {
+			w.facts.TextBytes += rewrittenGrowth(name)
+		}
+		place := at
+		if !w.free {
+			place += "." + name
+		}
+		if err := w.value(place, shape); err != nil {
+			return nil, err
+		}
+	}
+	_, err := w.next() // the closing brace
+	return names, err
+}
+
+func (w *walk) list(at string, of Shape) error {
+	if w.depth++; w.depth > maxDepth {
+		return fmt.Errorf("the body is nested deeper than %d levels", maxDepth)
+	}
+	defer func() { w.depth-- }()
+	for w.decoder.More() {
+		if err := w.value(at, of); err != nil {
+			return err
+		}
+	}
+	_, err := w.next() // the closing bracket
+	return err
+}
+
+// quoteName shows the name of a refused field, cut to a length that fits in
+// one line.
+func quoteName(name string) string {
+	const longest = 64
+	if len(name) > longest {
+		name = strings.ToValidUTF8(name[:longest], "") + "..."
+	}
+	return fmt.Sprintf("%q", name)
+}
+
+func (o Object) check(w *walk, at string, token json.Token) error {
+	names, err := w.object(at, token, func(name string) Shape { return o.Fields[name] })
+	if err != nil {
+		return err
+	}
+	if w.depth == 0 {
+		for name := range names {
+			w.facts.Fields = append(w.facts.Fields, name)
+		}
+		slices.Sort(w.facts.Fields)
+	}
+	return required(at, names, o.Required)
+}
+
+func required(at string, names map[string]bool, fields []string) error {
+	for _, field := range fields {
+		if !names[field] {
+			return fmt.Errorf("%s needs the field %q", at, field)
+		}
+	}
+	return nil
+}
+
+// tag is the shape of the field "type" of a Tagged object.
+type tag struct {
+	types map[string]Variant
+	value *string
+}
+
+func (t tag) check(_ *walk, at string, token json.Token) error {
+	text, ok := token.(string)
+	if _, listed := t.types[text]; !ok || !listed {
+		return notListed(at)
+	}
+	*t.value = text
+	return nil
+}
+
+func (t Tagged) check(w *walk, at string, token json.Token) error {
+	var kind string
+	names, err := w.object(at, token, func(name string) Shape {
+		if name == "type" {
+			return tag{types: t.Types, value: &kind}
+		}
+		return t.Fields[name]
+	})
+	if err != nil {
+		return err
+	}
+	if err := required(at, names, []string{"type"}); err != nil {
+		return err
+	}
+	variant := t.Types[kind]
+	for name := range names {
+		if name != "type" && !slices.Contains(variant.Required, name) && !slices.Contains(variant.Optional, name) {
+			return fmt.Errorf("%s of type %q has a field that is not on the closed list: %q", at, kind, name)
+		}
+	}
+	return required(at, names, variant.Required)
+}
+
+func notListed(at string) error {
+	return fmt.Errorf("%s has a value that is not on the closed list", at)
+}
+
+func (l List) check(w *walk, at string, token json.Token) error {
+	if token != json.Delim('[') {
+		return fmt.Errorf("%s must be a list", at)
+	}
+	return w.list(at+"[]", l.Of)
+}
+
+func (Text) check(_ *walk, at string, token json.Token) error {
+	if _, ok := token.(string); !ok {
+		return fmt.Errorf("%s must be a string", at)
+	}
+	return nil
+}
+
+func (values OneOf) check(_ *walk, at string, token json.Token) error {
+	text, ok := token.(string)
+	if !ok || !slices.Contains(values, text) {
+		return notListed(at)
+	}
+	return nil
+}
+
+func (Bool) check(_ *walk, at string, token json.Token) error {
+	if _, ok := token.(bool); !ok {
+		return fmt.Errorf("%s must be true or false", at)
+	}
+	return nil
+}
+
+func (True) check(_ *walk, at string, token json.Token) error {
+	if token != true {
+		return fmt.Errorf("%s must be true", at)
+	}
+	return nil
+}
+
+func (c Count) check(w *walk, at string, token json.Token) error {
+	number, ok := token.(json.Number)
+	digits := string(number)
+	if !ok || strings.Trim(digits, "0123456789") != "" || len(digits) > 18 {
+		return fmt.Errorf("%s must be a whole number from 1 to %d, in digits", at, c.Max)
+	}
+	value, err := number.Int64()
+	if err != nil || value < 1 || value > c.Max {
+		return fmt.Errorf("%s must be a whole number from 1 to %d, in digits", at, c.Max)
+	}
+	w.facts.Counts[c.RememberAs] = value
+	return nil
+}
+
+func (r Remembered) check(w *walk, at string, token json.Token) error {
+	text, ok := token.(string)
+	if !ok {
+		return fmt.Errorf("%s must be a string", at)
+	}
+	w.facts.Texts[string(r)] = text
+	return nil
+}
+
+func (f Free) check(w *walk, at string, token json.Token) error {
+	outer := w.free
+	w.free = true
+	defer func() { w.free = outer }()
+	w.facts.TextBytes += rewrittenGrowth(token)
+	switch token {
+	case json.Delim('{'):
+		_, err := w.object(at, token, func(string) Shape { return f })
+		return err
+	case json.Delim('['):
+		return w.list(at, f)
+	default:
+		return nil
+	}
+}
+
+func (JSONText) check(w *walk, at string, token json.Token) error {
+	w.facts.TextBytes += rewrittenGrowth(token)
+	return Text{}.check(w, at, token)
+}
+
+func (t TextOr) check(w *walk, at string, token json.Token) error {
+	if _, ok := token.(string); ok {
+		return nil
+	}
+	return t.Other.check(w, at, token)
+}

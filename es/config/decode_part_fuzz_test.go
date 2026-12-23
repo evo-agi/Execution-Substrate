@@ -27,6 +27,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/exactkeys"
 )
 
 type fuzzPart struct {
@@ -190,7 +192,7 @@ func FuzzDecodePartWholeDocument(f *testing.F) {
 			}
 		}
 		if loadErr == nil {
-			loadErr = refuseAmbiguousKeys(document, cfg)
+			loadErr = exactkeys.Check(document, cfg)
 		}
 		provenance, pErr, egs, eErr := fuzzDecodeBoth(document) // must not panic on any input
 		if loadErr != nil {

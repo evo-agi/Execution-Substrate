@@ -1,0 +1,233 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"execution-substrate/internal/callerauth/callerauthtest"
+	"execution-substrate/mags/contract"
+	"execution-substrate/mags/spend"
+	"execution-substrate/mags/vendorkeys"
+)
+
+const (
+	bootstrapIssuer = "bootstrap-ca"
+	runID           = "run-0123456789abcdef"
+	target          = "/v1/allowances/" + runID
+)
+
+var testNow = time.Date(2026, time.December, 23, 12, 0, 0, 0, time.UTC)
+
+type fixture struct {
+	t       *testing.T
+	folder  string
+	store   *spend.Store
+	keys    *vendorkeys.Store
+	handler http.Handler
+	started atomic.Bool
+	// asked counts how often the server asked for the time, which it does
+	// only to judge a new allowance.
+	asked atomic.Int64
+	now   time.Time
+}
+
+func newFixture(t *testing.T, maxBytes int64) *fixture {
+	t.Helper()
+	f := &fixture{t: t, folder: t.TempDir(), now: testNow}
+	store, err := spend.Open(filepath.Join(f.folder, "state"), maxBytes, func() time.Time { return f.now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	f.store = store
+	f.keys = vendorkeys.New(filepath.Join(f.folder, "keys"))
+	if _, err := f.keys.Import(contract.AnthropicMessages, "dev", strings.NewReader("sk-ant-api00-stand-in-key-for-tests")); err != nil {
+		t.Fatal(err)
+	}
+	f.started.Store(true)
+	lanes := []Lane{{Name: "agents", RefusedTokens: func() int64 { return 7 }}, {Name: "research", RefusedTokens: func() int64 { return 0 }}}
+	f.handler = NewServer(store, f.keys, lanes, func() time.Time {
+		f.asked.Add(1)
+		return f.now
+	}, bootstrapIssuer, f.started.Load).Handler()
+	return f
+}
+
+func allowance(change ...func(*contract.Allowance)) string {
+	a := contract.Allowance{
+		Schema: contract.AllowanceSchema, RunID: runID, RunTokenDigest: "sha256:" + strings.Repeat("0a", 32), Lane: "agents",
+		ModelAPIs:      []contract.ModelAPIAccess{{API: contract.AnthropicMessages, KeyName: "dev", Models: []string{"claude-sonnet-5-5"}}},
+		MaxRunSpendUSD: "5.00", EndsAt: contract.FormatTime(testNow.Add(time.Hour)),
+	}
+	for _, change := range change {
+		change(&a)
+	}
+	encoded, err := json.Marshal(a)
+	if err != nil {
+		panic(err)
+	}
+	return string(encoded)
+}
+
+func (f *fixture) put(path, body string) (int, string) {
+	f.t.Helper()
+	state := callerauthtest.State(callerauthtest.Certificate(f.t, callerauthtest.RuntimeIssuer, callerauthtest.SPIFFEID("service/execution")))
+	response := callerauthtest.Serve(f.t, f.handler, http.MethodPut, path, body, state)
+	return response.Code, strings.TrimSpace(response.Body.String())
+}
+
+func (f *fixture) stored() string {
+	f.t.Helper()
+	encoded, err := f.store.Lookup(runID)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return string(encoded)
+}
+
+func TestTheRouteAppliesTheSharedCallerAuthenticationRule(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, 1<<40)
+	callerauthtest.CheckRoute(t, f.handler, callerauthtest.Route{
+		Name: "allowances", Method: http.MethodPut, Target: target, AllowedPath: "service/execution",
+		// An allowance that has ended is refused after the caller is known.
+		Body: allowance(func(a *contract.Allowance) { a.EndsAt = contract.FormatTime(testNow.Add(-time.Hour)) }),
+	}, bootstrapIssuer, func() int { return int(f.asked.Load()) })
+}
+
+func TestOnlyESStoresAnAllowance(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, 1<<40)
+	for _, path := range []string{"operator/local", "service/execution/sub", "service/deployment", "service"} {
+		state := callerauthtest.State(callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer, callerauthtest.SPIFFEID(path)))
+		response := callerauthtest.Serve(t, f.handler, http.MethodPut, target, allowance(), state)
+		if response.Code != http.StatusForbidden || response.Body.String() != "Caller not authorized for this operation" {
+			t.Errorf("%s: %d %q", path, response.Code, response.Body.String())
+		}
+	}
+	if f.stored() != "" {
+		t.Errorf("stored %s", f.stored())
+	}
+}
+
+func TestAnAllowanceIsStoredOnce(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, 1<<40)
+	const answer = `{"run_id":"` + runID + `"}`
+	if status, body := f.put(target, allowance()); status != http.StatusCreated || body != answer {
+		t.Fatalf("%d %s", status, body)
+	}
+	if f.stored() != allowance() {
+		t.Fatalf("stored %s", f.stored())
+	}
+	// Sent again after a lost answer, it is accepted even when a new one like
+	// it would not be: the key is gone and its end has passed.
+	if err := os.RemoveAll(filepath.Join(f.folder, "keys")); err != nil {
+		t.Fatal(err)
+	}
+	f.now = testNow.Add(2 * time.Hour)
+	if status, body := f.put(target, allowance()); status != http.StatusOK || body != answer {
+		t.Fatalf("%d %s", status, body)
+	}
+	status, body := f.put(target, allowance(func(a *contract.Allowance) { a.MaxRunSpendUSD = "50.00" }))
+	if status != http.StatusConflict || !strings.Contains(body, "already has another allowance") {
+		t.Fatalf("%d %s", status, body)
+	}
+	if f.stored() != allowance() {
+		t.Fatalf("stored %s", f.stored())
+	}
+}
+
+func TestAnAllowanceThatMAGSCannotServe(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		path, body, want string
+		status           int
+	}{
+		"not an allowance":  {target, `{}`, "schema", 400},
+		"not JSON":          {target, `x`, "not JSON", 400},
+		"another spelling":  {target, " " + allowance(), "one accepted encoding", 400},
+		"another run":       {"/v1/allowances/run-ffffffffffffffff", allowance(), "names another run", 400},
+		"too long":          {target, allowance() + strings.Repeat(" ", contract.MaxAllowanceBytes), "longer than 16384 bytes", 413},
+		"ends now":          {target, allowance(func(a *contract.Allowance) { a.EndsAt = contract.FormatTime(testNow) }), "has passed", 400},
+		"ends too late":     {target, allowance(func(a *contract.Allowance) { a.EndsAt = contract.FormatTime(testNow.Add(7*24*time.Hour + time.Second)) }), "more than 7 days away", 400},
+		"an unknown lane":   {target, allowance(func(a *contract.Allowance) { a.Lane = "other" }), `no lane \"other\"`, 400},
+		"an unknown model":  {target, allowance(func(a *contract.Allowance) { a.ModelAPIs[0].Models = []string{"claude-sonnet-5-5", "other"} }), `\"other\"`, 400},
+		"a key that is not": {target, allowance(func(a *contract.Allowance) { a.ModelAPIs[0].KeyName = "other" }), `no key \"other\"`, 400},
+	} {
+		f := newFixture(t, 1<<40)
+		status, body := f.put(test.path, test.body)
+		if status != test.status || !strings.HasPrefix(body, `{"error":"`) || !strings.Contains(body, test.want) {
+			t.Errorf("%s: %d %s", name, status, body)
+		}
+		if folders, err := os.ReadDir(filepath.Join(f.folder, "state", "runs")); err != nil || len(folders) != 0 {
+			t.Errorf("%s: stored %v, %v", name, folders, err)
+		}
+	}
+
+	f := newFixture(t, 1<<40)
+	if status, body := f.put(target, allowance(func(a *contract.Allowance) { a.EndsAt = contract.FormatTime(testNow.Add(7 * 24 * time.Hour)) })); status != http.StatusCreated {
+		t.Errorf("an end in 7 days: %d %s", status, body)
+	}
+
+	f = newFixture(t, 1<<40)
+	if err := os.Chmod(filepath.Join(f.folder, "keys", contract.AnthropicMessages, "dev"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := f.put(target, allowance()); status != 400 || !strings.Contains(body, `cannot use the key \"dev\"`) {
+		t.Errorf("a key that others can read: %d %s", status, body)
+	}
+}
+
+func TestAnAllowanceThatCannotBeStoredNow(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, 1)
+	if status, body := f.put(target, allowance()); status != http.StatusServiceUnavailable || !strings.Contains(body, "state.max_bytes") {
+		t.Errorf("no room: %d %s", status, body)
+	}
+	f = newFixture(t, 1<<40)
+	if err := os.WriteFile(filepath.Join(f.folder, "state", "runs", runID), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := f.put(target, allowance()); status != http.StatusServiceUnavailable || body != `{"error":"the allowance cannot be stored: see the log of MAGS"}` {
+		t.Errorf("a file in the way: %d %s", status, body)
+	}
+}
+
+func TestHealth(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, 1<<40)
+	for started, want := range map[bool]string{true: `"status":"healthy","ready":true`, false: `"status":"unhealthy","ready":false`} {
+		f.started.Store(started)
+		response := callerauthtest.Serve(t, f.handler, http.MethodGet, "/health", "", nil)
+		wantBody := `{` + want + `,"service":"model-access-governance","additional_properties":{"lanes":[{"name":"agents","refused_run_tokens":7},{"name":"research","refused_run_tokens":0}]}}`
+		if response.Code != http.StatusOK || strings.TrimSpace(response.Body.String()) != wantBody {
+			t.Errorf("started %v: %d %s", started, response.Code, response.Body)
+		}
+	}
+}
+
+func TestThereAreNoOtherRoutes(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, 1<<40)
+	state := callerauthtest.State(callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer, callerauthtest.SPIFFEID("service/execution")))
+	for _, route := range []string{"GET " + target, "DELETE " + target, "POST /v1/allowances", "GET /v1/allowances", "POST /v1/messages", "GET /"} {
+		method, path, _ := strings.Cut(route, " ")
+		if response := callerauthtest.Serve(t, f.handler, method, path, "", state); response.Code != http.StatusNotFound && response.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s: %d", route, response.Code)
+		}
+	}
+}

@@ -1,0 +1,404 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"execution-substrate/mags/config"
+	"execution-substrate/mags/contract"
+	"execution-substrate/mags/vendorclient/standin"
+	"execution-substrate/mags/vendorkeys"
+)
+
+const (
+	runID  = "run-0123456789abcdef"
+	body   = `{"model":"claude-sonnet-5-5","messages":[],"max_tokens":1000,"stream":true}`
+	answer = `data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","usage":{"input_tokens":100}}}` + "\n\n" +
+		`data: {"type":"message_delta","usage":{"output_tokens":20}}` + "\n\n" + `data: {"type":"message_stop"}` + "\n\n"
+)
+
+// issuer signs the certificates of MAGS and of its callers.
+type issuer struct {
+	certificate *x509.Certificate
+	key         *ecdsa.PrivateKey
+}
+
+func newIssuer(t *testing.T) *issuer {
+	t.Helper()
+	i := &issuer{}
+	i.certificate, i.key = i.sign(t, &x509.Certificate{Subject: pkix.Name{CommonName: "runtime-ca"}, IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign})
+	return i
+}
+
+func (i *issuer) sign(t *testing.T, template *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template.SerialNumber = big.NewInt(time.Now().UnixNano())
+	template.NotBefore, template.NotAfter = time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+	parent, parentKey := i.certificate, i.key
+	if parent == nil {
+		parent, parentKey = template, key
+	}
+	raw, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, parentKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, err := x509.ParseCertificate(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return certificate, key
+}
+
+// caller is an HTTP client with the identity of a service, or without a
+// certificate.
+func (i *issuer) caller(t *testing.T, path string) *http.Client {
+	t.Helper()
+	roots := x509.NewCertPool()
+	roots.AddCert(i.certificate)
+	settings := &tls.Config{RootCAs: roots, ServerName: "mags.internal", MinVersion: tls.VersionTLS12}
+	if path != "" {
+		leaf, key := i.sign(t, &x509.Certificate{
+			URIs: []*url.URL{{Scheme: "spiffe", Host: "execution.internal", Path: path}}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		})
+		settings.Certificates = []tls.Certificate{{Certificate: [][]byte{leaf.Raw}, PrivateKey: key}}
+	}
+	transport := &http.Transport{TLSClientConfig: settings, DisableKeepAlives: true}
+	return &http.Client{Transport: transport}
+}
+
+func writeFile(t *testing.T, path, kind string, content []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: content}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testConfig(t *testing.T, issuer *issuer) config.Config {
+	t.Helper()
+	folder := t.TempDir()
+	cfg := config.Config{
+		HTTP:     config.HTTPConfig{BindAddress: "127.0.0.1", ReadTimeoutSeconds: 10, WriteTimeoutSeconds: 10, ShutdownTimeoutSeconds: 1},
+		TLS:      config.TLSConfig{CertFile: filepath.Join(folder, "server.pem"), KeyFile: filepath.Join(folder, "server.key"), ClientCAFile: filepath.Join(folder, "clients.pem")},
+		Security: config.SecurityConfig{BootstrapIssuerCommonName: "bootstrap-ca"},
+		Lanes: []config.LaneConfig{
+			{Name: "agents", BindAddress: "127.0.0.1", ClientSubnet: "127.0.0.0/8"},
+			{Name: "elsewhere", BindAddress: "127.0.0.1", ClientSubnet: "10.0.0.0/24"},
+		},
+		State:      config.StateConfig{Dir: filepath.Join(folder, "state"), MaxBytes: 1 << 30},
+		VendorKeys: config.VendorKeysConfig{Dir: filepath.Join(folder, "keys")},
+	}
+	leaf, key := issuer.sign(t, &x509.Certificate{DNSNames: []string{"mags.internal"}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}})
+	encodedKey, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, cfg.TLS.CertFile, "CERTIFICATE", leaf.Raw)
+	writeFile(t, cfg.TLS.KeyFile, "PRIVATE KEY", encodedKey)
+	writeFile(t, cfg.TLS.ClientCAFile, "CERTIFICATE", issuer.certificate.Raw)
+	if _, err := vendorkeys.New(cfg.VendorKeys.Dir).Import(contract.AnthropicMessages, "dev", strings.NewReader("sk-ant-api00-stand-in-key-for-tests")); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+// start runs MAGS with a stand-in as its vendor.
+func start(t *testing.T, cfg config.Config, vendor http.HandlerFunc) (*App, Addresses) {
+	t.Helper()
+	app, err := newApp(cfg, standin.Start(t, standin.Host, vendor).Client(), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addresses, err := app.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return app, addresses
+}
+
+func shutdown(t *testing.T, app *App, limit time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	if err := app.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// allow gives the run an allowance, as ES does, and returns the run token.
+func allow(t *testing.T, client *http.Client, address, lane string) string {
+	t.Helper()
+	token, err := contract.NewRunToken(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := contract.Allowance{
+		Schema: contract.AllowanceSchema, RunID: runID, RunTokenDigest: contract.RunTokenDigest(token), Lane: lane,
+		ModelAPIs:      []contract.ModelAPIAccess{{API: contract.AnthropicMessages, KeyName: "dev", Models: []string{"claude-sonnet-5-5"}}},
+		MaxRunSpendUSD: "5.00", EndsAt: contract.FormatTime(time.Now().Add(time.Hour)),
+	}.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, text := send(t, client, http.MethodPut, "https://"+address+"/v1/allowances/"+runID, encoded, nil); status != http.StatusCreated {
+		t.Fatalf("PUT: %d %s", status, text)
+	}
+	return token
+}
+
+func send(t *testing.T, client *http.Client, method, url string, content []byte, header map[string]string) (int, string) {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), method, url, bytes.NewReader(content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range header {
+		request.Header.Set(name, value)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return 0, err.Error()
+	}
+	defer response.Body.Close()
+	text, err := io.ReadAll(response.Body)
+	if err != nil {
+		return response.StatusCode, "broken off: " + err.Error()
+	}
+	return response.StatusCode, string(text)
+}
+
+func ask(t *testing.T, address, token string) (int, string) {
+	t.Helper()
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true, DisableCompression: true}}
+	return send(t, client, http.MethodPost, "http://"+address+"/v1/messages?beta=true", []byte(body), map[string]string{
+		"X-Api-Key": token, "Content-Type": "application/json", "Anthropic-Version": "2023-06-01",
+	})
+}
+
+func ledger(t *testing.T, cfg config.Config) string {
+	t.Helper()
+	content, err := os.ReadFile(filepath.Join(cfg.State.Dir, "runs", runID, "ledger.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(content)
+}
+
+func TestARunFromItsAllowanceToItsLedger(t *testing.T) {
+	t.Parallel()
+
+	issuer := newIssuer(t)
+	cfg := testConfig(t, issuer)
+	app, addresses := start(t, cfg, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, answer) })
+	es := issuer.caller(t, "/service/execution")
+
+	if status, text := send(t, es, http.MethodGet, "https://"+addresses.Control+"/health", nil, nil); status != 200 || !strings.Contains(text, `"ready":true`) {
+		t.Fatalf("health: %d %s", status, text)
+	}
+	// The mutual TLS of the control API holds, and the door of a lane is no
+	// way into it.
+	if status, text := send(t, issuer.caller(t, ""), http.MethodGet, "https://"+addresses.Control+"/health", nil, nil); status != 0 {
+		t.Errorf("a caller without a certificate: %d %s", status, text)
+	}
+	if status, text := send(t, issuer.caller(t, "/service/deployment"), http.MethodPut, "https://"+addresses.Control+"/v1/allowances/"+runID, nil, nil); status != 403 {
+		t.Errorf("another service: %d %s", status, text)
+	}
+	if status, _ := send(t, http.DefaultClient, http.MethodPut, "http://"+addresses.Lanes[0]+"/v1/allowances/"+runID, nil, nil); status != 403 {
+		t.Errorf("an allowance at the door of a lane: %d", status)
+	}
+
+	token := allow(t, es, addresses.Control, "agents")
+	if status, text := ask(t, addresses.Lanes[0], token); status != 200 || text != answer {
+		t.Fatalf("%d %s", status, text)
+	}
+	if status, text := ask(t, addresses.Lanes[1], token); status != 0 {
+		t.Errorf("a client from outside the lane's network: %d %s", status, text)
+	}
+	if text := ledger(t, cfg); strings.Count(text, "\n") != 3 || !strings.Contains(text, `"charged_usd":"0.000400000"`) {
+		t.Errorf("ledger %s", text)
+	}
+	if status, text := send(t, es, http.MethodGet, "https://"+addresses.Control+"/health", nil, nil); status != 200 ||
+		!strings.Contains(text, `"lanes":[{"name":"agents","refused_run_tokens":1},{"name":"elsewhere","refused_run_tokens":0}]`) {
+		t.Errorf("health: %d %s", status, text)
+	}
+	shutdown(t, app, 10*time.Second)
+
+	// A new MAGS on the same folder goes on where the first one stopped.
+	app, addresses = start(t, cfg, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, answer) })
+	if status, _ := ask(t, addresses.Lanes[0], token); status != 200 {
+		t.Errorf("after a restart: %d", status)
+	}
+	if text := ledger(t, cfg); strings.Count(text, "\n") != 5 {
+		t.Errorf("ledger %s", text)
+	}
+	shutdown(t, app, 10*time.Second)
+}
+
+func TestShutdownLetsARequestEnd(t *testing.T) {
+	t.Parallel()
+
+	issuer := newIssuer(t)
+	cfg := testConfig(t, issuer)
+	arrived := make(chan struct{})
+	app, addresses := start(t, cfg, func(w http.ResponseWriter, _ *http.Request) {
+		close(arrived)
+		time.Sleep(300 * time.Millisecond)
+		_, _ = io.WriteString(w, answer)
+	})
+	token := allow(t, issuer.caller(t, "/service/execution"), addresses.Control, "agents")
+	done := make(chan string)
+	go func() {
+		_, text := ask(t, addresses.Lanes[0], token)
+		done <- text
+	}()
+	<-arrived
+	shutdown(t, app, 20*time.Second)
+	if text := <-done; text != answer {
+		t.Errorf("answer %q", text)
+	}
+	if text := ledger(t, cfg); !strings.Contains(text, `"charged_usd":"0.000400000"`) {
+		t.Errorf("ledger %s", text)
+	}
+}
+
+func TestShutdownCutsOffARequestThatDoesNotEnd(t *testing.T) {
+	t.Parallel()
+
+	issuer := newIssuer(t)
+	cfg := testConfig(t, issuer)
+	arrived := make(chan struct{})
+	app, addresses := start(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, answer[:50])
+		_ = http.NewResponseController(w).Flush()
+		close(arrived)
+		<-r.Context().Done()
+	})
+	token := allow(t, issuer.caller(t, "/service/execution"), addresses.Control, "agents")
+	done := make(chan string)
+	go func() {
+		_, text := ask(t, addresses.Lanes[0], token)
+		done <- text
+	}()
+	<-arrived
+	shutdown(t, app, 300*time.Millisecond)
+	// The ledger has its last line when Shutdown returns.
+	if text := ledger(t, cfg); strings.Count(text, "\n") != 3 || strings.Contains(text, `"tokens"`) {
+		t.Errorf("ledger %s", text)
+	}
+	if text := <-done; !strings.HasPrefix(text, "broken off") {
+		t.Errorf("answer %q", text)
+	}
+	// Another MAGS can use the folder.
+	again, err := newApp(cfg, nil, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again.store.Close()
+}
+
+func TestStartListensForEveryoneOrNobody(t *testing.T) {
+	t.Parallel()
+
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	cfg := testConfig(t, newIssuer(t))
+	cfg.Lanes[1].Port = taken.Addr().(*net.TCPAddr).Port
+	app, err := newApp(cfg, nil, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.store.Close()
+	addresses, err := app.Start()
+	if err == nil || !strings.Contains(err.Error(), "listen for lane elsewhere") {
+		t.Fatalf("Start = %v, %v", addresses, err)
+	}
+	if app.started.Load() {
+		t.Error("it says that it has started")
+	}
+	for _, address := range append(addresses.Lanes, addresses.Control) {
+		if connection, err := net.Dial("tcp", address); err == nil {
+			connection.Close()
+			t.Errorf("%s still listens", address)
+		}
+	}
+}
+
+func TestWhatKeepsMAGSFromStarting(t *testing.T) {
+	t.Parallel()
+
+	issuer := newIssuer(t)
+	for name, change := range map[string]func(*config.Config) error{
+		"an invalid config": func(c *config.Config) error { c.Lanes = nil; return nil },
+		"a state folder that others can write": func(c *config.Config) error {
+			if err := os.Mkdir(c.State.Dir, 0o700); err != nil {
+				return err
+			}
+			return os.Chmod(c.State.Dir, 0o777)
+		},
+		"a key folder that others can write": func(c *config.Config) error { return os.Chmod(c.VendorKeys.Dir, 0o777) },
+	} {
+		cfg := testConfig(t, issuer)
+		if err := change(&cfg); err != nil {
+			t.Fatal(err)
+		}
+		if app, err := newApp(cfg, nil, time.Now); err == nil {
+			app.store.Close()
+			t.Errorf("%s: it starts", name)
+		}
+	}
+	cfg := testConfig(t, issuer)
+	first, err := newApp(cfg, nil, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.store.Close()
+	if second, err := newApp(cfg, nil, time.Now); err == nil || !strings.Contains(err.Error(), "another process uses this folder") {
+		t.Errorf("a second MAGS on one folder: %v, %v", second, err)
+	}
+	for name, change := range map[string]func() error{
+		"no client issuer": func() error { return os.WriteFile(cfg.TLS.ClientCAFile, []byte("x"), 0o600) },
+		"no client file":   func() error { return os.Remove(cfg.TLS.ClientCAFile) },
+		"no certificate":   func() error { return os.Remove(cfg.TLS.CertFile) },
+	} {
+		if err := change(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := first.Start(); err == nil {
+			t.Errorf("%s: it starts", name)
+		}
+	}
+}
+
+// New uses the vendor client of production. Everything else is newApp.
+func TestNewUsesTheRealVendor(t *testing.T) {
+	t.Parallel()
+
+	app, err := New(testConfig(t, newIssuer(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.store.Close()
+}

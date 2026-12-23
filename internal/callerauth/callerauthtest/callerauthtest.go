@@ -5,7 +5,7 @@
 //
 // RefusedCallers is the shared list of caller credentials that every ES
 // service must refuse with 401. Each service's own tests run the list
-// against that service's handler, so one list pins the rule at all five
+// against that service's handler, so one list pins the rule at all six
 // call sites. CheckRoute runs it on the request's TLS state, for the
 // services that call callerauth's Authenticate; CheckConnectionRoute runs it
 // over real TLS connections, for ES, which calls AuthenticateConnection.
