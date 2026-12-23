@@ -18,6 +18,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	esconfig "execution-substrate/es/config"
 	"golang.org/x/sys/unix"
@@ -2272,5 +2273,374 @@ func TestRetainedResultDirectoryFileRulesRejectEachUnsafeFile(t *testing.T) {
 func TestAllocationTerminalTreatsNilAllocationAsNonTerminal(t *testing.T) {
 	if allocationTerminal(nil) {
 		t.Fatal("nil allocation was reported terminal")
+	}
+}
+
+func newRetainedResultStage(t *testing.T, service *Service, locator executionLocator) executionPackageLayout {
+	t.Helper()
+	custody, layout := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+	if err := custody.writeFile("run/result/summary.txt", []byte("ok\n"), stableStageFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := custody.close(); err != nil {
+		t.Fatal(err)
+	}
+	return layout
+}
+
+func TestRetainTerminalResultReportsResultDirectoryCreationFailure(t *testing.T) {
+	service, locator, _ := newResultTestService(t)
+	newRetainedResultStage(t, service, locator)
+	requireChmod500DeleteDenied(t, service.cfg.Execution.ResultsRootDir)
+	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
+	if retained || err == nil || !errors.Is(err, unix.EACCES) {
+		t.Fatalf("retain with unwritable results root = retained:%t err:%v, want false and EACCES", retained, err)
+	}
+	if _, statErr := os.Lstat(service.retainedResultRunDir(locator)); !os.IsNotExist(statErr) {
+		t.Fatalf("failed result directory creation stored run directory: %v", statErr)
+	}
+}
+
+func TestRetainedResultHooksReportFailedStepsAndStoreNoAcceptedResult(t *testing.T) {
+	injected := errors.New("injected failure")
+	for _, test := range []struct {
+		name    string
+		hooks   func(service *Service, locator executionLocator) retainedResultInstallHooks
+		wantErr string
+	}{
+		{
+			"record publish failure",
+			func(service *Service, locator executionLocator) retainedResultInstallHooks {
+				recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName)
+				return retainedResultInstallHooks{afterFinalInstall: func() error {
+					return os.WriteFile(recordPath, []byte("conflicting record\n"), 0o600)
+				}}
+			},
+			"retained result commitment does not match intended record",
+		},
+		{
+			"pre-existing unmarked final",
+			func(service *Service, locator executionLocator) retainedResultInstallHooks {
+				runPath := service.retainedResultRunDir(locator)
+				return retainedResultInstallHooks{beforePublish: func() error {
+					matches, err := filepath.Glob(filepath.Join(runPath, ".result-*"))
+					if err != nil || len(matches) != 1 {
+						return fmt.Errorf("%w: candidate matches=%v globErr=%v", injected, matches, err)
+					}
+					payload, err := os.ReadFile(matches[0])
+					if err != nil {
+						return err
+					}
+					return os.WriteFile(filepath.Join(runPath, resultBundleFileName), payload, retainedResultBundleFileMode)
+				}}
+			},
+			"pre-existing retained result is not authenticated",
+		},
+		{
+			"normalization evidence failure",
+			func(service *Service, locator executionLocator) retainedResultInstallHooks {
+				markerPath := filepath.Join(service.retainedResultRunDir(locator), ownershipNormalizationMarkerName)
+				return retainedResultInstallHooks{afterRecordPublish: func() error {
+					return os.WriteFile(markerPath, []byte("{"), retainedNormalizationEvidenceFileMode)
+				}}
+			},
+			"ownership-normalization marker is not valid JSON",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service, locator, _ := newResultTestService(t)
+			newRetainedResultStage(t, service, locator)
+			retained, err := service.retainTerminalResultWithHooks(locator, testRunSubmitter, test.hooks(service, locator))
+			if retained || err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("retain = retained:%t err:%v, want refusal containing %q", retained, err, test.wantErr)
+			}
+			withSubmitterJob(t, service)
+			bundle, publicErr := service.Result(testCallerContext(), locator.RunID)
+			if publicErr == nil || publicErr.Status != http.StatusConflict || publicErr.Code != codeResultUnavailable || len(bundle.Payload) != 0 {
+				t.Fatalf("failed retention served result: bundle=%q err=%+v", bundle.Payload, publicErr)
+			}
+		})
+	}
+}
+
+func TestRetainedResultRevalidationAndEffectFailuresAreRefused(t *testing.T) {
+	injected := errors.New("injected failure")
+	t.Run("open directory verifyEffect", func(t *testing.T) {
+		root := physicalTestTempDir(t)
+		owner := executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}
+		qualified, err := openQualifiedDirectory(root, false, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		directory, exists, err := openRetainedResultDirectoryFromQualifiedRoot(qualified, "run-0123456789abcdef", owner, retainedResultOpenOrCreate, func() error { return injected })
+		if directory != nil {
+			_ = directory.close()
+		}
+		if directory != nil || exists || !errors.Is(err, injected) {
+			t.Fatalf("open result directory = exists:%t err:%v, want injected refusal", exists, err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(root, "run-0123456789abcdef")); !os.IsNotExist(statErr) {
+			t.Fatalf("failed revalidation created run directory: %v", statErr)
+		}
+	})
+	t.Run("create temp visibility", func(t *testing.T) {
+		directory, runPath := newRetainedResultDirectoryFixture(t)
+		calls := 0
+		directory.verifyEffect = func() error {
+			calls++
+			if calls == 1 {
+				return injected
+			}
+			return nil
+		}
+		name, file, err := directory.createTempFile()
+		if file != nil {
+			_ = file.Close()
+		}
+		if name != "" || file != nil || !errors.Is(err, injected) {
+			t.Fatalf("createTempFile = %q file:%t err:%v, want injected refusal", name, file != nil, err)
+		}
+		if matches, globErr := filepath.Glob(filepath.Join(runPath, ".result-*")); globErr != nil || len(matches) != 0 {
+			t.Fatalf("failed createTempFile stored temporaries: %v err=%v", matches, globErr)
+		}
+	})
+	t.Run("create temp chown", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chown failure needs an unprivileged owner")
+		}
+		directory, runPath := newRetainedResultDirectoryFixture(t)
+		directory.owner.UID++
+		name, file, err := directory.createTempFile()
+		if file != nil {
+			_ = file.Close()
+		}
+		if name != "" || file != nil || !errors.Is(err, unix.EPERM) {
+			t.Fatalf("createTempFile = %q file:%t err:%v, want EPERM refusal", name, file != nil, err)
+		}
+		for _, stored := range []string{resultBundleFileName, retainedResultRecordFileName} {
+			if _, statErr := os.Lstat(filepath.Join(runPath, stored)); !os.IsNotExist(statErr) {
+				t.Fatalf("failed temp creation stored %s: %v", stored, statErr)
+			}
+		}
+	})
+	t.Run("publish visibility", func(t *testing.T) {
+		fixture := newRetainedResultPublicationFixture(t)
+		fixture.directory.verifyEffect = func() error { return injected }
+		published, err := fixture.directory.publishTemporaryBundle(fixture.tempName, fixture.fingerprint, fixture.tempFile, retainedResultInstallHooks{})
+		if published || !errors.Is(err, injected) {
+			t.Fatalf("publishTemporaryBundle = published:%t err:%v, want injected refusal", published, err)
+		}
+		if _, statErr := os.Lstat(fixture.finalPath); !os.IsNotExist(statErr) {
+			t.Fatalf("failed publish stored final: %v", statErr)
+		}
+	})
+	t.Run("normalization second validation", func(t *testing.T) {
+		directory, runPath := newRetainedResultDirectoryFixture(t)
+		const runID = "run-0123456789abcdef"
+		marker := validOwnershipNormalizationMarker(runID)
+		markerBytes, err := json.Marshal(marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		markerBytes = append(markerBytes, '\n')
+		markerPath := filepath.Join(runPath, ownershipNormalizationMarkerName)
+		err = directory.ensureNormalizationEvidenceWithHook(&marker, markerBytes, ownershipExpectationsForRun(runID, directory.owner, false), func() error {
+			return os.WriteFile(markerPath, []byte("{"), retainedNormalizationEvidenceFileMode)
+		})
+		if err == nil || !strings.Contains(err.Error(), "ownership-normalization marker is not valid JSON") {
+			t.Fatalf("normalization evidence = %v, want invalid marker refusal", err)
+		}
+		if got, readErr := os.ReadFile(markerPath); readErr != nil || string(got) != "{" {
+			t.Fatalf("failed marker write changed marker: %q err=%v", got, readErr)
+		}
+	})
+}
+
+func TestResultDirectoryListingAndEntryFailuresAreReported(t *testing.T) {
+	t.Run("directory listing", func(t *testing.T) {
+		regular := filepath.Join(physicalTestTempDir(t), "regular")
+		if err := os.WriteFile(regular, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		file, err := os.Open(regular)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		var output bytes.Buffer
+		tarWriter := tar.NewWriter(&output)
+		hasFiles, err := writeResultDirectoryEntries(tarWriter, int(file.Fd()), "", 0, nil)
+		if hasFiles || err == nil || !errors.Is(err, unix.ENOTDIR) || output.Len() != 0 {
+			t.Fatalf("listing regular file = hasFiles:%t output:%d err:%v, want ENOTDIR refusal", hasFiles, output.Len(), err)
+		}
+	})
+	t.Run("nested directory open", func(t *testing.T) {
+		service, locator, _ := newResultTestService(t)
+		layout := newRetainedResultStage(t, service, locator)
+		blocked := filepath.Join(layout.resultStageDir, "blocked")
+		if err := os.Mkdir(blocked, stableStageDirMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(blocked, stableStageDirMode); err != nil {
+			t.Fatal(err)
+		}
+		requireChmod000ReadDenied(t, blocked)
+		retained, err := service.retainTerminalResult(locator, testRunSubmitter)
+		if retained || err == nil || !errors.Is(err, unix.EACCES) {
+			t.Fatalf("retain with unreadable nested directory = retained:%t err:%v, want EACCES", retained, err)
+		}
+		if _, statErr := os.Lstat(service.retainedResultBundlePath(locator)); !os.IsNotExist(statErr) {
+			t.Fatalf("failed nested open stored bundle: %v", statErr)
+		}
+	})
+	t.Run("result file open", func(t *testing.T) {
+		service, locator, _ := newResultTestService(t)
+		layout := newRetainedResultStage(t, service, locator)
+		summary := filepath.Join(layout.resultStageDir, "summary.txt")
+		if err := os.Chmod(summary, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(summary, stableStageFileMode) })
+		if file, openErr := os.Open(summary); openErr == nil {
+			_ = file.Close()
+			t.Skip(skipUnreadableFixtureBypassed)
+		}
+		retained, err := service.retainTerminalResult(locator, testRunSubmitter)
+		if retained || err == nil || !errors.Is(err, unix.EACCES) {
+			t.Fatalf("retain with unreadable result file = retained:%t err:%v, want EACCES", retained, err)
+		}
+		if _, statErr := os.Lstat(service.retainedResultBundlePath(locator)); !os.IsNotExist(statErr) {
+			t.Fatalf("failed result file open stored bundle: %v", statErr)
+		}
+	})
+}
+
+func TestResultChecksWhitespaceResultsRootEmissionLimitChangedFileAndMarkerValues(t *testing.T) {
+	t.Run("whitespace results root", func(t *testing.T) {
+		service, locator, _ := newResultTestService(t)
+		service.cfg.Execution.ResultsRootDir = " \t\n "
+		bundle, ok, err := service.readRetainedResultBundle(locator, testRunSubmitter)
+		if err != nil || ok || len(bundle.Payload) != 0 {
+			t.Fatalf("whitespace results root = ok:%t err:%v, want clean absence", ok, err)
+		}
+		_, publicErr := service.Result(testCallerContext(), locator.RunID)
+		if publicErr == nil || publicErr.Status != http.StatusServiceUnavailable || publicErr.Code != codeExecutionRuntimeUnavailable || publicErr.Message == "" {
+			t.Fatalf("Result with whitespace results root = %+v, want runtime-unavailable refusal", publicErr)
+		}
+	})
+	t.Run("emission size limit", func(t *testing.T) {
+		var output bytes.Buffer
+		writer := newRetainedResultEmissionWriter(&output)
+		writer.size = uint64(maximumInt()) - 2
+		if n, err := writer.Write([]byte("ab")); err != nil || n != 2 || writer.size != uint64(maximumInt()) || output.String() != "ab" {
+			t.Fatalf("write at limit = n:%d size:%d output:%q err:%v", n, writer.size, output.String(), err)
+		}
+		n, err := writer.Write([]byte("c"))
+		if err == nil || n != 0 || !strings.Contains(err.Error(), "exceeds readable size") || output.String() != "ab" {
+			t.Fatalf("write one above limit = n:%d output:%q err:%v, want size refusal", n, output.String(), err)
+		}
+	})
+	t.Run("changed file fingerprint", func(t *testing.T) {
+		root := physicalTestTempDir(t)
+		path := filepath.Join(root, "result.bin")
+		if err := os.WriteFile(path, []byte("abcd"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, time.Unix(10, 0), time.Unix(10, 0)); err != nil {
+			t.Fatal(err)
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		var before unix.Stat_t
+		if err := unix.Fstat(int(file.Fd()), &before); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("wxyz"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, time.Unix(20, 0), time.Unix(20, 0)); err != nil {
+			t.Fatal(err)
+		}
+		fingerprint, err := fingerprintOpenRegularFile(file, before)
+		if err == nil || !strings.Contains(err.Error(), "changed during validation") {
+			t.Fatalf("fingerprint changed file = %+v err:%v, want changed-during-validation refusal", fingerprint, err)
+		}
+	})
+	t.Run("empty marker bytes", func(t *testing.T) {
+		directory, runPath := newRetainedResultDirectoryFixture(t)
+		const runID = "run-0123456789abcdef"
+		marker := validOwnershipNormalizationMarker(runID)
+		if err := directory.ensureNormalizationEvidence(&marker, []byte{}, ownershipExpectationsForRun(runID, directory.owner, false)); err != nil {
+			t.Fatalf("empty marker bytes = %v, want no marker written and no error", err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(runPath, ownershipNormalizationMarkerName)); !os.IsNotExist(statErr) {
+			t.Fatalf("empty marker bytes stored marker: %v", statErr)
+		}
+	})
+	t.Run("marker chown", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chown failure needs an unprivileged owner")
+		}
+		directory, runPath := newRetainedResultDirectoryFixture(t)
+		const runID = "run-0123456789abcdef"
+		owner := directory.owner
+		directory.owner.UID++
+		marker := validOwnershipNormalizationMarker(runID)
+		markerBytes, err := json.Marshal(marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		markerBytes = append(markerBytes, '\n')
+		expectations := ownershipExpectationsForRun(runID, owner, false)
+		if err := directory.ensureNormalizationEvidence(&marker, markerBytes, expectations); err == nil || !errors.Is(err, unix.EPERM) {
+			t.Fatalf("marker chown = %v, want EPERM refusal", err)
+		}
+		if _, _, err := loadValidatedOwnershipNormalizationMarkerAt(directory.runFD, expectations); err == nil || !strings.Contains(err.Error(), "marker is not valid JSON") {
+			t.Fatalf("marker after failed chown = %v, want invalid marker refusal", err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(runPath, ownershipNormalizationMarkerName)); statErr != nil {
+			t.Fatalf("failed marker chown changed marker existence: %v", statErr)
+		}
+	})
+}
+
+func TestResultBundleBytesIgnoreFileTimes(t *testing.T) {
+	root := physicalTestTempDir(t)
+	nested := filepath.Join(root, "nested")
+	if err := os.Mkdir(nested, stableStageDirMode); err != nil {
+		t.Fatal(err)
+	}
+	summary := filepath.Join(root, "summary.txt")
+	result := filepath.Join(nested, "result.json")
+	if err := os.WriteFile(summary, []byte("ok\n"), stableStageFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(result, []byte("{}\n"), stableStageFileMode); err != nil {
+		t.Fatal(err)
+	}
+	setTimes := func(at time.Time) {
+		t.Helper()
+		for _, path := range []string{summary, result, nested, root} {
+			if err := os.Chtimes(path, at, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	setTimes(time.Unix(100, 123))
+	var first bytes.Buffer
+	if err := writeResultBundle(&first, root); err != nil {
+		t.Fatalf("first result bundle: %v", err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	setTimes(time.Unix(2000, 456))
+	var second bytes.Buffer
+	if err := writeResultBundle(&second, root); err != nil {
+		t.Fatalf("second result bundle: %v", err)
+	}
+	if first.Len() == 0 || !bytes.Equal(first.Bytes(), second.Bytes()) {
+		t.Fatalf("result bundle bytes changed with file times: first=%d second=%d", first.Len(), second.Len())
 	}
 }
