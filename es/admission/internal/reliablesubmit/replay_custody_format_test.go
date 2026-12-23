@@ -119,6 +119,25 @@ func TestReplayMaterialDescriptorStates(t *testing.T) {
 	}
 }
 
+// The command of a run is 13 arguments of ES's own and at most 100 of the
+// caller's.
+func TestReplayPlanLimitsTheCommandsArguments(t *testing.T) {
+	_, record, keys, _, _ := a1ReadCustodyFixture(t)
+	fields := progressVectorFields(t, fixtureReplayPayload(t, record, keys)[14:])
+	for count, accepted := range map[int]bool{0: true, 113: true, 114: false} {
+		plan := progressVectorFields(t, fields[2])
+		arguments := binary.BigEndian.AppendUint16(nil, uint16(count))
+		for range count {
+			arguments = append(arguments, 0, 0, 0, 1, 'a')
+		}
+		plan[6] = progressVectorObject([]byte("/bin/true"), arguments)
+		err := (&replayStructure{}).plan(replayField{id: 3, state: 1, value: progressVectorObject(plan...)})
+		if (err == nil) != accepted {
+			t.Errorf("%d arguments: error %v", count, err)
+		}
+	}
+}
+
 func TestReplayCustodyMountAuthorityFraming(t *testing.T) {
 	mount, err := encodeReplayObject([]replayField{
 		{id: 1, state: 1, value: []byte("a")},

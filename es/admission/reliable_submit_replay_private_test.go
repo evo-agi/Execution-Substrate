@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -186,6 +187,26 @@ func TestPrivateReplaySameDeliveryPB1Verification(t *testing.T) {
 	})
 	if err != nil || !called {
 		t.Fatalf("admission verified reload: %v called=%v", err, called)
+	}
+}
+
+func TestPrivateReplayKeepsTheMostArgumentsACallerMaySend(t *testing.T) {
+	service, raw, caller, keys, image := privateReplayServiceFixture(t)
+	var request map[string]any
+	if err := json.Unmarshal(raw, &request); err != nil {
+		t.Fatal(err)
+	}
+	request["invocation"].(map[string]any)["argv"] = slices.Repeat([]string{"a"}, 100)
+	raw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivery, err := parsePrivateReplayDelivery(raw, caller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.composePrivateSyntheticReplay(testCallerContext(), delivery, keys, image, 1); err != nil {
+		t.Fatal(err)
 	}
 }
 

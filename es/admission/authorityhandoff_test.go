@@ -59,8 +59,11 @@ func TestJobWithAnyPartOfAnIdentityReportsNoHandoff(t *testing.T) {
 	if _, ok := executionAuthorityHandoffFromSubmittedRuntimeSpec(meta(), map[string]string{"HOME": "/execution/run/home"}); !ok {
 		t.Fatal("no handoff for a job without an identity")
 	}
-	if handoff, ok := executionAuthorityHandoffFromSubmittedRuntimeSpec(nil, nil); ok {
-		t.Fatalf("a job without a runtime profile reports %+v", handoff)
+	for _, profile := range []string{"", " "} {
+		named := map[string]string{executionAuthorityMetadataRuntimeProfileKey: profile}
+		if handoff, ok := executionAuthorityHandoffFromSubmittedRuntimeSpec(named, nil); ok {
+			t.Fatalf("a job with the runtime profile %q reports %+v", profile, handoff)
+		}
 	}
 	// An empty value is still a part the job has.
 	for _, value := range []string{"x", ""} {
