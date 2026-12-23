@@ -143,6 +143,11 @@ func TestOutboundFailureClassification(t *testing.T) {
 			roundTripper:   staticRoundTripper{err: errTransportFailure},
 			expectedStatus: "dependency_failure",
 		},
+		{
+			name:           "matched context deadline",
+			roundTripper:   staticRoundTripper{err: deadlineMatchedError{}},
+			expectedStatus: "timeout",
+		},
 	}
 
 	for _, testCase := range testCases {
@@ -181,6 +186,326 @@ func TestOutboundFailureClassification(t *testing.T) {
 	}
 }
 
+func TestTraceContextFromContextRequiresBothIDs(t *testing.T) {
+	full := TraceContext{
+		TraceID:   "4bf92f3577b34da6a3ce929d0e0e4736",
+		RequestID: "1111111111111111",
+	}
+	if got, ok := TraceContextFromContext(WithTraceContext(context.Background(), full)); !ok || got != full {
+		t.Fatalf("complete trace context: got %+v, %v", got, ok)
+	}
+	for i, ctx := range []context.Context{
+		context.Background(),
+		WithTraceContext(context.Background(), TraceContext{RequestID: full.RequestID}),
+		WithTraceContext(context.Background(), TraceContext{TraceID: full.TraceID}),
+		WithTraceContext(context.Background(), TraceContext{}),
+		context.WithValue(context.Background(), traceContextKey, "not a trace context"),
+	} {
+		if got, ok := TraceContextFromContext(ctx); ok || got != (TraceContext{}) {
+			t.Fatalf("incomplete trace context %d: got %+v, %v", i, got, ok)
+		}
+	}
+}
+
+func TestValidTraceparentContinuesTraceWithNewRequestID(t *testing.T) {
+	capture := startObservabilityLogCapture(t)
+	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const parentID = "00f067aa0ba902b7"
+	var contexts []TraceContext
+	handler := WrapHandler("svc", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trace, ok := TraceContextFromContext(r.Context())
+		if !ok {
+			t.Error("handler context has no trace context")
+		}
+		contexts = append(contexts, trace)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	for range 2 {
+		request := httptest.NewRequest(http.MethodGet, "/entry", nil)
+		request.Header.Set("traceparent", "00-"+traceID+"-"+parentID+"-01")
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusNoContent {
+			t.Fatalf("expected status %d, got %d", http.StatusNoContent, recorder.Code)
+		}
+	}
+	events := capture.Events(t)
+	if len(events) != 2 {
+		t.Fatalf("expected two inbound completion logs, got %d: %+v", len(events), events)
+	}
+	seen := map[string]bool{}
+	for i, event := range events {
+		if event.Event != "inbound_request_complete" || event.TraceID != traceID || event.Service != "svc" || event.Route != "GET /entry" || event.Status != "success" {
+			t.Fatalf("unexpected inbound event: %+v", event)
+		}
+		if event.RequestID == "" || event.RequestID == traceID || event.RequestID == parentID || seen[event.RequestID] {
+			t.Fatalf("request %d has a non-local or repeated request_id: %+v", i, event)
+		}
+		seen[event.RequestID] = true
+		if _, err := time.ParseDuration(event.Duration); err != nil {
+			t.Fatalf("request %d has invalid duration %q: %v", i, event.Duration, err)
+		}
+		if contexts[i].TraceID != traceID || contexts[i].RequestID != event.RequestID {
+			t.Fatalf("request %d handler context %+v does not match event %+v", i, contexts[i], event)
+		}
+	}
+}
+
+func TestInvalidTraceparentStartsANewTracePerRequest(t *testing.T) {
+	capture := startObservabilityLogCapture(t)
+	const rejectedTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const parentID = "00f067aa0ba902b7"
+	handler := WrapHandler("svc", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	for _, header := range []string{"not-a-traceparent", "01-" + rejectedTraceID + "-" + parentID + "-01", ""} {
+		request := httptest.NewRequest(http.MethodGet, "/entry", nil)
+		if header != "" {
+			request.Header.Set("traceparent", header)
+		}
+		handler.ServeHTTP(httptest.NewRecorder(), request)
+	}
+	events := capture.Events(t)
+	if len(events) != 3 {
+		t.Fatalf("expected three inbound completion logs, got %d: %+v", len(events), events)
+	}
+	seenTrace := map[string]bool{}
+	seenRequest := map[string]bool{}
+	for i, event := range events {
+		if event.TraceID == "" || event.TraceID == rejectedTraceID || seenTrace[event.TraceID] {
+			t.Fatalf("request %d did not start a fresh trace: %+v", i, event)
+		}
+		if event.RequestID == "" || event.RequestID == event.TraceID || seenRequest[event.RequestID] {
+			t.Fatalf("request %d did not get a fresh local request_id: %+v", i, event)
+		}
+		seenTrace[event.TraceID] = true
+		seenRequest[event.RequestID] = true
+	}
+}
+
+func TestInboundWithoutExplicitStatusLogsSuccessWithEscapedPath(t *testing.T) {
+	capture := startObservabilityLogCapture(t)
+	handler := WrapHandler("svc", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	request := httptest.NewRequest(http.MethodGet, "/a%2Fb", nil)
+	handler.ServeHTTP(httptest.NewRecorder(), request)
+	events := capture.Events(t)
+	if len(events) != 1 || events[0].Status != "success" || events[0].Route != "GET /a%2Fb" {
+		t.Fatalf("unexpected inbound completion event: %+v", events)
+	}
+}
+
+func TestRouteLabelNormalizesMethodAndPath(t *testing.T) {
+	for _, tc := range []struct{ method, path, want string }{
+		{"GET", "/entry", "GET /entry"},
+		{"GET", "", "GET /"},
+		{"", "/entry", "/entry"},
+		{"", "", "/"},
+		{" POST ", " /entry ", "POST /entry"},
+	} {
+		if got := routeLabel(tc.method, tc.path); got != tc.want {
+			t.Fatalf("routeLabel(%q, %q) = %q, want %q", tc.method, tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestTraceIDFromTraceParentValidatesFormat(t *testing.T) {
+	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const parentID = "00f067aa0ba902b7"
+	valid := "00-" + traceID + "-" + parentID + "-01"
+	for _, tc := range []struct {
+		name, value, want string
+		ok                bool
+	}{
+		{"valid", valid, traceID, true},
+		{"surrounded by whitespace", " \t" + valid + " \n", traceID, true},
+		{"empty", "", "", false},
+		{"too few parts", "00-" + traceID + "-" + parentID, "", false},
+		{"too many parts", valid + "-00", "", false},
+		{"other version", "01-" + traceID + "-" + parentID + "-01", "", false},
+		{"non-hex trace id", "00-" + strings.Repeat("g", 32) + "-" + parentID + "-01", "", false},
+		{"short trace id", "00-" + strings.Repeat("a", 31) + "-" + parentID + "-01", "", false},
+		{"long trace id", "00-" + strings.Repeat("a", 33) + "-" + parentID + "-01", "", false},
+		{"non-hex parent id", "00-" + traceID + "-" + strings.Repeat("g", 16) + "-01", "", false},
+		{"short parent id", "00-" + traceID + "-" + strings.Repeat("b", 15) + "-01", "", false},
+		{"long parent id", "00-" + traceID + "-" + strings.Repeat("b", 17) + "-01", "", false},
+		{"non-hex flags", "00-" + traceID + "-" + parentID + "-gg", "", false},
+		{"short flags", "00-" + traceID + "-" + parentID + "-0", "", false},
+		{"long flags", "00-" + traceID + "-" + parentID + "-000", "", false},
+	} {
+		got, ok := traceIDFromTraceParent(tc.value)
+		if got != tc.want || ok != tc.ok {
+			t.Fatalf("%s: got %q, %v; want %q, %v", tc.name, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestInboundStatusClassificationBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		want   string
+	}{
+		{199, "server_error"},
+		{200, "success"},
+		{399, "success"},
+		{400, "client_error"},
+		{499, "client_error"},
+		{500, "server_error"},
+	} {
+		if got := classifyInboundStatus(tc.status); got != tc.want {
+			t.Fatalf("classifyInboundStatus(%d) = %q, want %q", tc.status, got, tc.want)
+		}
+	}
+}
+
+func TestOutboundResponseStatusClassification(t *testing.T) {
+	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const requestID = "1111111111111111"
+	for _, tc := range []struct {
+		status int
+		want   string
+	}{
+		{http.StatusNoContent, "success"},
+		{http.StatusBadRequest, "client_error"},
+		{http.StatusServiceUnavailable, "server_error"},
+	} {
+		capture := startObservabilityLogCapture(t)
+		transport := WrapRoundTripper("svc", "dep", false, staticRoundTripper{response: &http.Response{
+			StatusCode: tc.status,
+			Header:     make(http.Header),
+			Body:       http.NoBody,
+		}})
+		request, err := http.NewRequestWithContext(WithTraceContext(context.Background(), TraceContext{TraceID: traceID, RequestID: requestID}), http.MethodGet, "https://dependency.internal/path", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := transport.RoundTrip(request)
+		if err != nil {
+			t.Fatalf("status %d: %v", tc.status, err)
+		}
+		response.Body.Close()
+		events := capture.Events(t)
+		if len(events) != 1 || events[0].Status != tc.want {
+			t.Fatalf("status %d: got events %+v, want status %q", tc.status, events, tc.want)
+		}
+	}
+}
+
+func TestOutboundPropagationUsesOutboundRequestIDAndLeavesRequestUnchanged(t *testing.T) {
+	capture := startObservabilityLogCapture(t)
+	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const inboundRequestID = "1111111111111111"
+	recording := &recordingRoundTripper{statusCode: http.StatusNoContent}
+	transport := WrapRoundTripper("svc", "dep", true, recording)
+	ctx := WithTraceContext(context.Background(), TraceContext{TraceID: traceID, RequestID: inboundRequestID})
+	requests := make([]*http.Request, 2)
+	for i := range requests {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://dependency.internal/path", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := transport.RoundTrip(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		requests[i] = request
+	}
+	events := capture.Events(t)
+	if len(events) != 2 {
+		t.Fatalf("expected two dependency logs, got %d: %+v", len(events), events)
+	}
+	seen := map[string]bool{}
+	for i, event := range events {
+		if event.Event != "outbound_dependency_complete" || event.TraceID != traceID || event.Service != "svc" || event.Dependency != "dep" || event.Route != "GET /path" || event.Status != "success" {
+			t.Fatalf("unexpected dependency event: %+v", event)
+		}
+		if event.RequestID == "" || event.RequestID == inboundRequestID || event.RequestID == traceID || seen[event.RequestID] {
+			t.Fatalf("call %d has a non-local or repeated request_id: %+v", i, event)
+		}
+		seen[event.RequestID] = true
+		if _, err := time.ParseDuration(event.Duration); err != nil {
+			t.Fatalf("call %d has invalid duration %q: %v", i, event.Duration, err)
+		}
+		if got := requests[i].Header.Get("traceparent"); got != "" {
+			t.Fatalf("call %d changed the caller's request header to %q", i, got)
+		}
+		if got, want := recording.headers[i].Get("traceparent"), "00-"+traceID+"-"+event.RequestID+"-01"; got != want {
+			t.Fatalf("call %d sent traceparent %q, want %q", i, got, want)
+		}
+	}
+}
+
+func TestOutboundPropagationDisabledLeavesTraceparentAbsent(t *testing.T) {
+	capture := startObservabilityLogCapture(t)
+	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const inboundRequestID = "1111111111111111"
+	recording := &recordingRoundTripper{statusCode: http.StatusOK}
+	transport := WrapRoundTripper("svc", "dep", false, recording)
+	ctx := WithTraceContext(context.Background(), TraceContext{TraceID: traceID, RequestID: inboundRequestID})
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://dependency.internal/path", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := transport.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if got := request.Header.Get("traceparent"); got != "" {
+		t.Fatalf("caller request gained traceparent %q", got)
+	}
+	if got := recording.headers[0].Get("traceparent"); got != "" {
+		t.Fatalf("disabled propagation sent traceparent %q", got)
+	}
+	events := capture.Events(t)
+	if len(events) != 1 || events[0].TraceID != traceID || events[0].RequestID == "" || events[0].RequestID == inboundRequestID {
+		t.Fatalf("unexpected dependency event: %+v", events)
+	}
+}
+
+func TestOutboundWithoutTraceContextStartsNewTraceAndRequestID(t *testing.T) {
+	capture := startObservabilityLogCapture(t)
+	recording := &recordingRoundTripper{statusCode: http.StatusNoContent}
+	transport := WrapRoundTripper("svc", "dep", true, recording)
+	request, err := http.NewRequest(http.MethodGet, "https://dependency.internal/path", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := transport.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	events := capture.Events(t)
+	if len(events) != 1 {
+		t.Fatalf("expected one dependency log, got %d: %+v", len(events), events)
+	}
+	event := events[0]
+	if event.TraceID == "" || event.RequestID == "" {
+		t.Fatalf("missing generated identifiers: %+v", event)
+	}
+	if got, want := recording.headers[0].Get("traceparent"), "00-"+event.TraceID+"-"+event.RequestID+"-01"; got != want {
+		t.Fatalf("sent traceparent %q, want %q", got, want)
+	}
+	if got := request.Header.Get("traceparent"); got != "" {
+		t.Fatalf("caller request gained traceparent %q", got)
+	}
+}
+
+func TestWrapRoundTripperUsesGivenTransportAndDefaultsToDefaultTransport(t *testing.T) {
+	base := &staticRoundTripper{}
+	wrapper := WrapRoundTripper("svc", "dep", false, base)
+	unwrapper, ok := wrapper.(interface{ Unwrap() http.RoundTripper })
+	if !ok || unwrapper.Unwrap() != base {
+		t.Fatalf("WrapRoundTripper did not keep the given transport: %v", wrapper)
+	}
+	defaultWrapper := WrapRoundTripper("svc", "dep", false, nil)
+	unwrapper, ok = defaultWrapper.(interface{ Unwrap() http.RoundTripper })
+	if !ok || unwrapper.Unwrap() != http.DefaultTransport {
+		t.Fatalf("WrapRoundTripper did not default to http.DefaultTransport: %v", defaultWrapper)
+	}
+}
+
 type observabilityLogCapture struct {
 	buffer   bytes.Buffer
 	previous io.Writer
@@ -214,6 +539,21 @@ type timeoutError struct{}
 func (timeoutError) Error() string   { return "timeout" }
 func (timeoutError) Timeout() bool   { return true }
 func (timeoutError) Temporary() bool { return true }
+
+type deadlineMatchedError struct{}
+
+func (deadlineMatchedError) Error() string        { return "deadline exceeded" }
+func (deadlineMatchedError) Is(target error) bool { return target == context.DeadlineExceeded }
+
+type recordingRoundTripper struct {
+	statusCode int
+	headers    []http.Header
+}
+
+func (r *recordingRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	r.headers = append(r.headers, request.Header.Clone())
+	return &http.Response{StatusCode: r.statusCode, Header: make(http.Header), Body: http.NoBody}, nil
+}
 
 func startObservabilityLogCapture(t *testing.T) *observabilityLogCapture {
 	t.Helper()
