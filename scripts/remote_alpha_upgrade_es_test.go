@@ -367,6 +367,7 @@ func TestRemoteAlphaUpgradeESMigrateConfigRefusesWhatItWasNotWrittenFor(t *testi
 			paths = append(paths, prefix)
 		}
 	}
+	delete(doc["execution"].(map[string]any), "runtime_profiles")
 	walk("", doc)
 	if err := os.WriteFile(expectedPaths, []byte(strings.Join(paths, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -386,6 +387,8 @@ func TestRemoteAlphaUpgradeESMigrateConfigRefusesWhatItWasNotWrittenFor(t *testi
 	}
 	nomad := func(d map[string]any) map[string]any { return d["nomad"].(map[string]any) }
 	run("expected shape", func(map[string]any) {}, upgradeTestPin, 0, "")
+	// The retired profile's keys do not count: they are taken out anyway.
+	run("without the retired profile", func(d map[string]any) { delete(d["execution"].(map[string]any), "runtime_profiles") }, upgradeTestPin, 0, "")
 	run("unexpected key", func(d map[string]any) { d["http"].(map[string]any)["extra"] = 1 }, upgradeTestPin, 1, "unexpected ['http.extra']")
 	run("missing key", func(d map[string]any) { delete(nomad(d), "datacenter") }, upgradeTestPin, 1, "missing ['nomad.datacenter']")
 	run("no nomad", func(d map[string]any) { delete(d, "nomad") }, upgradeTestPin, 1, "no nomad.base_url")

@@ -1142,6 +1142,21 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 				delete(doc["execution"].(map[string]any), "runtime_profiles")
 			})
 		}, "shape", retiredProfileShape},
+		// The box's own es.json once the profile is out: the message names
+		// what this upgrade was not written for, never a retired key as
+		// missing.
+		{"es.json has a user's CA binding", func(h *upgradeHost) {
+			writeHTTPSESConfig(h, func(doc map[string]any) {
+				delete(doc["execution"].(map[string]any), "runtime_profiles")
+				doc["security"].(map[string]any)["namespace_issuers"] = []any{map[string]any{"path_prefix": "user", "issuer_certificate_sha256": strings.Repeat("c", 64)}}
+			})
+		}, "shape", "es.json: unknown (keys: unexpected ['security.namespace_issuers[].issuer_certificate_sha256', 'security.namespace_issuers[].path_prefix'], missing [])"},
+		{"es.json has an empty admission policy", func(h *upgradeHost) {
+			writeHTTPSESConfig(h, func(doc map[string]any) {
+				delete(doc["execution"].(map[string]any), "runtime_profiles")
+				doc["admission_policy"] = map[string]any{}
+			})
+		}, "shape", "es.json: unknown (es.json already has an admission_policy other than the workload grants this upgrade writes; it was changed by something other than this upgrade)"},
 		{"es.json without the retired runtime profile and without workload grants", func(h *upgradeHost) {
 			writeHTTPSESConfig(h, func(doc map[string]any) { delete(doc["execution"].(map[string]any), "runtime_profiles") })
 		}, "shape", "es.json: https without workload grants (this upgrade starts from locked-http; the ES binary deployment moves ES from here)"},

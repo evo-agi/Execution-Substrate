@@ -15,16 +15,19 @@ const (
 	dropProfileESConfig = "etc/execution-substrate/es.json"
 	dropProfileLock     = "run/execution-substrate-remote-alpha-user-identity.lock"
 	droppedConfig       = "execution.runtime_profiles.control_plane_normal_shell (removed)"
+	droppedEmptyConfig  = "execution.runtime_profiles (held no profile, removed)"
 	droppedGrants       = "admission_policy.workload_grants.rules (grants for the retired profile removed)"
 )
 
 // httpsBoxESConfig is an es.json as a box that is on HTTPS has it once the
-// retired profile is out: no workload grants, so no caller has the network,
-// and a caller the owner no longer uses still in the allowlist.
+// retired profile is out: no workload grants, so no caller has the network, a
+// caller the owner no longer uses still in the allowlist, and a user with the
+// binding of its CA. It is the shape the Remote Alpha box had on 2026-12-12.
 func httpsBoxESConfig(t *testing.T) map[string]any {
 	t.Helper()
 	doc := exampleESConfig(t)
 	doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator/local", "service/control-plane", "user/claude"}}
+	doc["security"].(map[string]any)["namespace_issuers"] = []any{map[string]any{"path_prefix": "user", "issuer_certificate_sha256": strings.Repeat("c", 64)}}
 	doc["nomad"].(map[string]any)["server_spki_sha256"] = upgradeTestPin
 	delete(doc, "admission_policy")
 	return doc
@@ -102,6 +105,13 @@ func TestRemoteAlphaUpgradeESDropRetiredProfileOnlyRemoves(t *testing.T) {
 		refused string
 	}{
 		{"no admission policy", nil, addRetiredRuntimeProfile, []string{droppedConfig}, ""},
+		{"the profile disabled", nil, func(doc map[string]any) {
+			addRetiredRuntimeProfile(doc)
+			doc["execution"].(map[string]any)["runtime_profiles"].(map[string]any)["control_plane_normal_shell"].(map[string]any)["enabled"] = false
+		}, []string{droppedConfig}, ""},
+		{"no profile in the block", nil, func(doc map[string]any) { doc["execution"].(map[string]any)["runtime_profiles"] = map[string]any{} },
+			[]string{droppedEmptyConfig}, ""},
+		{"a null block", nil, func(doc map[string]any) { doc["execution"].(map[string]any)["runtime_profiles"] = nil }, []string{droppedEmptyConfig}, ""},
 		{"an empty admission policy", policy(map[string]any{}), addRetiredRuntimeProfile, []string{droppedConfig}, ""},
 		{"a null admission policy", policy(nil), addRetiredRuntimeProfile, []string{droppedConfig}, ""},
 		{"empty workload grants", policy(map[string]any{"workload_grants": map[string]any{}}), addRetiredRuntimeProfile, []string{droppedConfig}, ""},
@@ -127,6 +137,13 @@ func TestRemoteAlphaUpgradeESDropRetiredProfileOnlyRemoves(t *testing.T) {
 		{"a grant for another profile", func(t *testing.T, doc map[string]any) {
 			grantsFor("operator/local")(t, doc)
 			rulesOf(doc)["rules"].([]any)[0].(map[string]any)["runtime_profile"] = "another/v1"
+		}, func(doc map[string]any) {
+			addRetiredRuntimeProfile(doc)
+			addTwins(doc)
+		}, []string{droppedConfig, droppedGrants}, "runtime_profile must be"},
+		{"a grant for a profile with a longer name", func(t *testing.T, doc map[string]any) {
+			grantsFor("operator/local")(t, doc)
+			rulesOf(doc)["rules"].([]any)[0].(map[string]any)["runtime_profile"] = "control-plane-normal-shell/v10"
 		}, func(doc map[string]any) {
 			addRetiredRuntimeProfile(doc)
 			addTwins(doc)
@@ -402,5 +419,20 @@ func TestRemoteAlphaUpgradeESMigrateConfigChangesNothingOnHTTPS(t *testing.T) {
 				t.Fatal("the migration changed its input")
 			}
 		})
+	}
+}
+
+// The upgrade takes the retired profile out itself, so where it starts it does
+// not matter whether the profile is still there.
+func TestRemoteAlphaUpgradeESCheckTakesAStartWithoutTheRetiredProfile(t *testing.T) {
+	h := newUpgradeHost(t, buildESConfigCheck(t))
+	dropProfile(t, h)
+	report, stderr, code := h.check()
+	if code != 0 || report["shape"] != "locked-http" || report["result"] != "ready" {
+		t.Fatalf("exit %d, shape %v, result %v: %s", code, report["shape"], report["result"], stderr)
+	}
+	changes, _ := json.Marshal(report["es_config"].(map[string]any)["changes"])
+	if want := `["nomad.base_url","nomad.server_name","nomad.root_ca_file","nomad.server_spki_sha256","admission_policy.workload_grants"]`; string(changes) != want {
+		t.Fatalf("es.json changes %s, want %s", changes, want)
 	}
 }

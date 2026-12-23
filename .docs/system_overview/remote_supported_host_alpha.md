@@ -8032,7 +8032,7 @@ own:
 | --- | --- | --- |
 | `/etc/nomad.d/nomad.hcl` | the box's file after the lock and the host-network repair of 2026-11-24 (SHA-256 `ea333055…5163`, 1126 bytes) | that file with the `tls` block of `scripts/70_linux_setup.sh` appended |
 | `/etc/nomad.d/tls` | absent | `root:root 0755`, holding exactly `ca.pem`, `server.pem` and `server-key.pem`, which pass the setup's `nomad_tls_material_ok` |
-| `/etc/execution-substrate/es.json` | the box build's 49 key paths and the four that ES PR #54's upgrade added (`nomad.token_file` `/etc/execution-substrate/nomad-acl/es-token`, `execution.retained_result_auth` `{store_id: remote-alpha, key_id: k1, key_file: /etc/execution-substrate/retained-result-auth/es.key}`), with `nomad.base_url` `http://127.0.0.1:4646` | the same without the five of the retired runtime profile and with today's workload grants, with `nomad.base_url` `https://127.0.0.1:4646` and `nomad.server_name` `server.global.nomad`, `nomad.root_ca_file` `/etc/nomad.d/tls/ca.pem` and `nomad.server_spki_sha256` the SHA-256 of the public key of the certificate on disk |
+| `/etc/execution-substrate/es.json` | the box build's 49 key paths, of which the five of the retired runtime profile may be gone, and the four that ES PR #54's upgrade added (`nomad.token_file` `/etc/execution-substrate/nomad-acl/es-token`, `execution.retained_result_auth` `{store_id: remote-alpha, key_id: k1, key_file: /etc/execution-substrate/retained-result-auth/es.key}`), with `nomad.base_url` `http://127.0.0.1:4646` | the same without the five of the retired runtime profile and with today's workload grants, with `nomad.base_url` `https://127.0.0.1:4646` and `nomad.server_name` `server.global.nomad`, `nomad.root_ca_file` `/etc/nomad.d/tls/ca.pem` and `nomad.server_spki_sha256` the SHA-256 of the public key of the certificate on disk |
 | `es` and `es-runtime-support` | clean builds of `16cbf739` by their own Go build info | the verified payload's builds of `<commit>` |
 
 On `locked-http`, `check` reports what `apply` will change. On `https` for
@@ -8203,8 +8203,10 @@ for the profile where someone wrote one. Current ES refuses such a file, so
 `drop-retired-profile` has to run before the ES binary deployment brings a
 current ES; the deployment's config check stops it otherwise.
 
-`drop-retired-profile` takes out that block and every grant whose
-`runtime_profile` is `control-plane-normal-shell/v1`. It adds nothing: the
+`drop-retired-profile` takes out that block, also when it is disabled, and
+every grant whose `runtime_profile` is `control-plane-normal-shell/v1`. It
+takes out an `execution.runtime_profiles` that holds no profile too, because
+current ES refuses the key itself. It adds nothing: the
 box's ES already enforces grants, so a grant that is not in the file is a
 network that the caller does not have. It keeps every other key, value and
 grant, the key order, and the file's owner, group and mode. It does not take
