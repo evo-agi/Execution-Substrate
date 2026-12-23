@@ -242,57 +242,36 @@ evidence.
   grammar and live credential/security fields; logs/result bodies remain
   payload/output surfaces governed by the existing compatibility contract and
   must not be newly sanitized, interpreted, or promoted into authority.
-- C6 is ES Admission Policy Layer v0. C6 is a Workstream C admission
-  extension, not the Workstream D CGS/EGS policy-language redesign. ES owns
-  final admission policy for ES-bound executions. Control Plane may later
-  preflight or render ES policy decisions, but CP is not the final ES
-  admission gate. IM remains readiness, provenance, and diagnostics only.
-  C6 adds a small ES-local, replaceable policy-evaluation seam in the shared
-  `:prepare`/`:submit` admission path with typed context, decision, policy ID,
-  reason-code, safe-message, and input-class labels.
-- The first built-in ES policy is
-  `execution-substrate.admission.selected-destructive-shell-command/v1`.
-  Its deny reason code is `destructive_shell_command_denied`, and its safe
-  deny message is `destructive shell command denied by admission policy`.
-  If required policy input cannot be safely inspected, ES fails closed with
-  reason code `admission_policy_input_unavailable` and safe message
-  `admission policy input unavailable`.
-  The policy claim is only that ES refuses two spellings of one destructive
-  shell command in the text of one file, the package's top-level `entrypoint`.
-  That is not protection: other spellings of the command pass, for example
-  with its flags written apart, and so does the command in any other file. The
-  reason code and the message name more than the policy checks.
-  It is not universal malware detection, complete command sandboxing, proof
-  that all destructive behavior is impossible, production endpoint security
-  proof, runtime identity or Vault proof, IM support-bundle proof, public/demo
-  readiness proof, independent audit proof, cancel/failure/intervention
-  proof, CP-owned final ES policy, IM-owned policy authority, or semantic
-  understanding of all Control Plane prompts, workspaces, scripts, retained
-  bundles, logs, model outputs, or generated artifacts.
-- The configurable-input follow-up to C6 adds a second built-in ES policy:
-  `execution-substrate.admission.configured-static-script-literal-deny/v1`.
-  Its deny reason code is `configured_static_script_content_denied`, and its
-  safe deny message is
-  `static script content denied by admission policy`. It is configurable input
-  for a built-in ES admission policy, not a broad policy engine. ES
-  deployment/admin config may set mode `disabled` or `enforce` and provide a
-  bounded list of literal deny entries with safe entry IDs and the fixed input
-  class `static_script_payload_text`. CP does not define or supply these
-  inputs, IM remains readiness/provenance/diagnostics only, and requests cannot
-  carry policy entries. The current validation limits are at
-  most 32 entries, at most 256 bytes per literal, at most 64 bytes per entry
-  ID, valid UTF-8 printable non-control literal text only, no whitespace-only
-  literals, unique safe entry IDs, and only the `static_script_payload_text`
-  input class. `enforce` mode requires at least one entry; `disabled` mode does
-  not enforce entries.
-  Regex-looking text is treated as literal text; no regex, glob, shell
-  expression, Boolean policy language, OPA/Rego, DSL, customer policy bundle,
-  external evaluator service, user-defined reason code, user-defined API
-  message, CGS `id.conf` reuse, CP policy input, or request-supplied policy
-  entry is added. Denials remain redacted and must not expose the configured
-  literal, matched content, or raw payload text. This policy is not protection
-  either: it compares exact text in the same one file, so a script that does
-  the same with other text passes.
+- C6 is ES's admission policy, a Workstream C admission extension, not the
+  Workstream D CGS/EGS policy-language redesign. ES owns final admission policy
+  for ES-bound executions. Control Plane may later preflight or render ES policy
+  decisions, but CP is not the final ES admission gate. IM remains readiness,
+  provenance, and diagnostics only.
+- What ES may run is decided by the owner policy
+  (`.docs/execution_lifecycle/contracts.md`, section 5D): rules in the Cedar
+  language that the owner signs, that ES verifies each time it starts and that ES
+  evaluates itself in the shared `:prepare`/`:submit` admission path. ES asks one
+  question for each effect a run would have: that it runs, that it uses the
+  network, and each artifact it mounts. What no rule permits is refused with
+  `owner_policy_refused`, and a rule that fails refuses the whole request with
+  `owner_policy_rule_failed`. The rules decide by the authenticated caller, the
+  verified evidence of the package, the runtime profile, the limits, the egress
+  lane and the mount's target path, and by nothing in the package itself.
+- ES's fixed checks stay in Go, and no rule changes one or turns one off. Section
+  5D lists them.
+- The policy claim is only that ES runs what the owner's rules permit. It is not
+  universal malware detection, complete command sandboxing, proof that all
+  destructive behavior is impossible, production endpoint security proof, runtime
+  identity or Vault proof, IM support-bundle proof, public/demo readiness proof,
+  independent audit proof, cancel/failure/intervention proof, CP-owned final ES
+  policy, IM-owned policy authority, or semantic understanding of all Control
+  Plane prompts, workspaces, scripts, retained bundles, logs, model outputs, or
+  generated artifacts.
+- The owner policy replaced ES Admission Policy Layer v0. That layer had two
+  policies that compared text in one file of a script. Both are gone, because
+  other text with the same effect passed them, so they protected nothing. ES
+  refuses to start with their old setting,
+  `admission_policy.configured_static_script_literal_deny`.
 - The workload-grant follow-up to C6 is decided in Workstream F slice F1
   (`.docs/system_overview/runtime_identity_handoff.md`, section 11). It adds
   two built-in ES policies that read owner grants from ES deployment/admin
@@ -310,18 +289,18 @@ evidence.
   produces only scheduler-neutral names, and runtime realization alone maps
   them to job, label, network and environment values. The contract,
   including its limits and refusals, is
-  `.docs/execution_lifecycle/contracts.md`, section 5B. These grants add no
-  policy language: the guardrails for configurable inputs below apply to them
-  unchanged.
-- `:prepare` may perform bounded payload-byte reads when an enabled ES
-  admission policy requires payload inspection. That read must use the
+  `.docs/execution_lifecycle/contracts.md`, section 5B. A grant is a fixed check:
+  it picks the lane and the identity, and the owner policy must permit the run
+  and its network as well.
+- `:prepare` and `:submit` read the payload of a `static-script` once, after the
+  owner policy has permitted the run, and check its shape. That read must use the
   explicit ARS payload digest carried by the discovery/evidence relationship
   already cross-checked by admission. ES must not treat `artifact_digest` as a
-  payload locator by hidden equality. Static-script payload text inspection is
-  an ES-visible input class only; it is not CP prompt parsing, CP workspace
-  parsing, a package-grammar redesign, arbitrary binary inspection, or
-  recursive workspace archive decoding.
-- Current `static-script` policy inspection requires exactly one effective
+  payload locator by hidden equality. The check reads the archive's structure and
+  that the script is text. It is not CP prompt parsing, CP workspace parsing, a
+  package-grammar redesign, arbitrary binary inspection, or recursive workspace
+  archive decoding, and it says nothing about what the script does.
+- The `static-script` payload check requires exactly one effective
   regular top-level `entrypoint` after trimming pathname whitespace and
   cleaning slash-separated tar paths. A lone alias is accepted, but duplicate
   canonical regular destinations (even identical bodies), file/directory and
@@ -338,7 +317,7 @@ evidence.
   old GNU sparse type and every returned header with a `GNU.sparse.*` PAX
   record, including recognized 0.0/0.1/1.0, all-hole, and unknown keys.
   Rejection follows Go tar `Next` metadata parsing but precedes logical body
-  reading, policy discard, and runtime file creation. The 16 MiB policy budget
+  reading and runtime file creation. The 16 MiB budget of the payload check
   counts gzip-emitted tar bytes, not tar.Reader-synthesized holes; no generic
   runtime archive-size cap is added. Ordinary PAX/GNU long names remain valid.
   The effective raw tar name is trimmed once and slash-cleaned once; the
@@ -549,7 +528,7 @@ evidence.
 | Surface | Class | Current rule |
 | --- | --- | --- |
 | ES admission composition at `:prepare`/`:submit` | `stable contract` | ES composes ARS discovery plus evidence/payload refs, aggregate evidence verification, narrow shared execution/runtime claims from `internal/contracts/evidence`, EGS runtime-trust output, the configured workload-zone Vault runtime-config reference/blob, and caller authentication plus configured SPIFFE allowlist authorization. CGS authorize remains outside the current hot path. |
-| ES Admission Policy Layer v0 | `bounded slice rule` | ES evaluates a package-local policy seam during the shared `:prepare`/`:submit` admission path. Deny decisions carry stable policy ID, reason code, safe message, and inspected input classes as internal safe metadata, while the public API keeps the current redacted error envelope. The configurable-input follow-up allows ES deployment/admin config to provide bounded literal inputs to built-in ES policies only; it does not add a policy language, evaluator injection, CP-supplied inputs, request-supplied entries, CGS `id.conf` reuse, or an external policy service. |
+| ES owner policy | `bounded slice rule` | ES evaluates the owner's signed Cedar rules in its own process during the shared `:prepare`/`:submit` admission path ([contracts](contracts.md), section 5D). The public API keeps the current redacted error envelope and never says what a rule says. ES adds no evaluator injection, CP-supplied or request-supplied rules, rules in `es.json`, CGS `id.conf` reuse, or external policy service. |
 | Private resolved current-Submit plan | `bounded slice rule` | One effectful read resolver freezes one admission-owned request, exact admission-source lineage, admitted semantic facts, separate owned byte material, and separate captured host context before run assignment, filesystem mutation, or Nomad registration. Caller use is race-free through the initial copy; unsynchronized concurrent mutation while copying is a caller data race, not an ES guarantee. The semantic plan is admitted semantic truth only and owns schemas/mode/timeout/resources, profile/image and semantic environment inputs, one typed command, distinct artifact/payload/derivation/output identities, mounts, network permission, unconditional current authority inputs, runtime-support digest, runtime-identity tmpfs size, and the fixed semantic envelope. Host context contains the cleaned absolute staging root, qualified numeric owner, cleaned absolute SPIRE source, and trimmed non-empty datacenter; normalized results-root service/custody placement remains outside it and B1 binding. Run/provider projections add locator, owner/run/endpoint environment, staged/host paths, endpoint, and provider placement as additional execution-shaping facts. After freeze, legacy Submit consumes only typed projections. Semantic-plan equality is not provider-effect/replay identity. This is not canonical encoding, `PlanBinding`, a witness, durable custody, host-context binding/replay treatment, reliable runtime wiring, or public grammar. B2 privacy and independent assurance are complete within their bounded source scope; reliable keyed-submit runtime remains unwired and native Linux runtime validation remains pending. |
 | Private admission binding and synthetic codec-3 replay | `bounded slice rule` on a `reopened redesign seam` | The package-private PB1 producer reads the actual frozen `resolvedExecution`, checks fourteen model categories plus material/support/trust/job facts, and returns an opaque keyed binding and complete witness. The only selected new caller is the runtime-unwired same-delivery private synthetic composer; its admission-owned reload callback reconstructs winner-original facts and recomputes PB1. The producer still checks requested versus verified mount identity, signed payload versus captured bytes and parsed entries; legacy Submit does not add that live rejection. Synthetic image/placement and sealed custody are not a genuine provider image pin, qualified host or effect permit. |
 | Scheduler handoff after `:submit` | `stable contract` | Successful submit hands execution to Nomad. ES keeps only the bounded receipt and read-through projection responsibilities after that handoff. |
@@ -593,11 +572,11 @@ ES does not own:
    compatibility gate only.
 2. `POST /v1/executions:prepare` validates the request, follows ARS discovery
    to aggregate evidence and payload references, verifies the narrow shared
-   execution/runtime claims plus EGS trust/runtime-config inputs, evaluates
-   ES Admission Policy Layer v0, and returns bounded preflight success only.
-   When an enabled ES admission policy requires payload inspection, `:prepare`
-   may read bounded static-script payload text through the explicit ARS
-   payload digest already cross-checked by admission. It still creates no run
+   execution/runtime claims plus EGS trust/runtime-config inputs, decides the
+   workload grants, asks the owner policy, reads a `static-script` payload
+   through the explicit ARS payload digest already cross-checked by admission to
+   check its shape, and returns bounded preflight success only. The owner policy
+   is not asked about mounts here, only on submit. It still creates no run
    object, staging root, scheduler handoff, or proto-execution state.
 3. `POST /v1/executions:submit` reuses the full prepare path, whose private
    intent applies Submit mode policy only after admission owns its deep copy.
@@ -612,7 +591,7 @@ ES does not own:
    stages the current execution package, assembles bounded
    `authority_handoff` facts, submits one Nomad batch job, and returns a
    bounded receipt. Submit cannot bypass the admission policy path used by
-   prepare. Policy denial occurs before payload staging or Nomad submission.
+   prepare, and asks the owner policy about each mount as well. Policy denial occurs before payload staging or Nomad submission.
    More generally, admission/prefreeze failure occurs before run assignment,
    payload staging, or Nomad submission. Right after the freeze and before run
    assignment, Submit checks that Nomad enforces access control (ES's token
@@ -749,7 +728,7 @@ remain outside this candidate.
 | --- | --- | --- |
 | Long-term request DTO and submit receipt vocabulary | `reopened seam` | The reliable keyed-submit public opt-in/versioning tranche selects the shape class for the future reliable submit path: existing `POST /v1/executions:submit` route, additive narrow reliable-submit producer sub-contract, producer preflight plus structural body discrimination, and a submit-specific reliable request family distinct from `PrepareRequest`. The private reliable request schema `execution-substrate.reliable-submit-request/v1` and nested `reliable_submit.contract = execution-substrate.reliable-submit/v1` are selected for the private request shape; the public keyed request names both in `schema` objects instead. Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public outcome and error vocabulary, the recovery mode (resend, no query route) and most of the 202 answer's fields; the receipt's fields stay open there (section 17); none of them is implemented yet. |
 | Long-term role of `POST /v1/executions:prepare` | `reopened seam` | `:prepare` remains active today, but whether it survives unchanged as part of a later public execution model remains open. |
-| Long-term ES admission policy model | `reopened seam` | C6 proves only a replaceable ES-owned policy seam and one built-in bounded content policy. The [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record) accepts three additions, each in its own change: Cedar rules that ES evaluates itself, rules that the owner signs and an ES-owned record of each admission decision. The record is implemented, for v0's decisions ([contracts](contracts.md), section 5C); the two kinds of rules are not. What that decision record leaves open stays open, and so do customer policy distribution, CGS/EGS policy redesign and the audit model. An external policy service stays excluded. |
+| Long-term ES admission policy model | `reopened seam` | The three additions that the [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record) accepts are implemented: Cedar rules that ES evaluates itself and that the owner signs ([contracts](contracts.md), section 5D), and an ES-owned record of each admission decision (section 5C). What that decision record leaves open stays open, and so do customer policy distribution, CGS/EGS policy redesign and the audit model. An external policy service stays excluded. |
 | Runtime-profile selection vocabulary and whether it remains annotation based | `reopened seam` | The current annotation plus profile name are compatibility edges, not the final ES runtime-selection model. |
 | Lifecycle vocabulary beyond the current projection | `reopened seam` | Current public status remains centered on the bounded Nomad-backed projection; any richer lifecycle vocabulary must be re-derived before becoming public contract. |
 | Internal execution-locator and projected-allocation policies | `reopened seam` | `run_id -> exec-<run_id>` and latest-allocation selection remain active current-slice lookup mechanics, not settled lifecycle architecture. |
@@ -767,32 +746,30 @@ remain outside this candidate.
   authority, or scheduler API semantics.
 - Do not widen `POST /v1/executions:prepare` into hidden orchestration,
   scheduler metadata creation, or proto-run state.
-- Do not let ES Admission Policy Layer v0 become OPA/Rego, a DSL, customer
-  regex config, CGS `id.conf`, signed policy bundles, external policy
-  decision service, or durable policy-decision storage by drift. What the
-  Workstream D decision record accepts comes in its own changes and under that
-  record's conditions. The record of ES's admission decisions is one of these
-  ([contracts](contracts.md), section 5C): it records v0's decisions and takes
-  no part in them. Do not let ES read it to decide anything, and do not add to
-  it what a run did.
-- Do not let configurable inputs for built-in ES policies become evaluator
-  injection, arbitrary regex/glob/shell-expression configuration,
-  customer-authored policy bundles, request-supplied entries, CP-defined ES
-  policy, an external evaluator service, user-defined reason codes,
-  user-defined API messages, or CGS `id.conf` reuse.
+- Do not let the owner policy become another rule language, regex, glob or
+  shell-expression configuration, evaluator injection, customer policy bundles,
+  request-supplied rules, CP-defined ES policy, an external policy decision
+  service, user-defined reason codes, user-defined API messages, or CGS `id.conf`
+  reuse. Do not let ES use a rule whose signature it has not verified, take a
+  `forbid` for a safety check that belongs in Go, or go on after a rule failed.
+- The record of ES's admission decisions ([contracts](contracts.md), section 5C)
+  takes no part in them. Do not let ES read it to decide anything, and do not add
+  to it what a run did.
+- Do not let ES cause a new effect without a question to the owner policy for it.
 - Do not let workload grants become prefix, glob or regex matching, Boolean
   rule logic, a publisher-requested identity, an identity claim in signed
   evidence, a switch that turns grants off, or a path for ES to create SPIRE
   entries, Vault roles or Vault policies. Do not let grant or admission-policy
   code name Nomad, Docker, or the container label: runtime realization alone
   translates grants.
-- Do not let the selected static-script content policy claim universal malware
-  detection, complete command sandboxing, endpoint security, independent
-  audit, public/demo readiness, runtime identity/Vault proof, IM
-  support-bundle proof, or Control Plane prompt/workspace semantics.
-- Do not describe either content policy as protection, and do not count a
-  script as checked because a content policy admitted it.
-- Do not include raw payload text or matched content in API responses, logs,
+- Do not let the owner policy claim universal malware detection, complete command
+  sandboxing, endpoint security, independent audit, public/demo readiness,
+  runtime identity/Vault proof, IM support-bundle proof, or Control Plane
+  prompt/workspace semantics. Do not count a script as checked because ES
+  admitted it.
+- Do not bring back a check that searches a script's text for bad commands: other
+  text with the same effect passes it.
+- Do not include raw payload text in API responses, logs,
   docs, test names, test failure helpers, reports, traces, retained bundles,
   support bundles, or generated artifacts.
 - Do not expose Nomad job IDs, allocation IDs, task IDs, staging paths, result

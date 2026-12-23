@@ -781,18 +781,15 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
   Nomad-backed lifecycle projection, retained opaque result bundles,
   runtime-profile compatibility, runtime-boundary handoff semantics, and
   bounded runtime identity/workload credential handoff boundaries.
-- ES owns final admission policy for ES-bound executions. ES Admission Policy
-  Layer v0 is a small local policy-evaluation seam in the shared
-  `:prepare`/`:submit` admission path, not a CGS/EGS policy-language
-  redesign, OPA/Rego surface, DSL, customer regex configuration, signed
-  policy-bundle system, external policy service, or durable policy-decision
-  store. The
-  [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
-  accepts three additions, each in its own change: Cedar rules that ES
-  evaluates itself, rules that the owner signs and an ES-owned record of each
-  admission decision. The record is implemented, for v0's decisions
-  (`.docs/execution_lifecycle/contracts.md`, section 5C). The two kinds of
-  rules are not.
+- ES owns final admission policy for ES-bound executions. What ES may run is
+  decided by the owner policy, rules in Cedar that the owner signs and that ES
+  evaluates itself in the shared `:prepare`/`:submit` admission path
+  (`.docs/execution_lifecycle/contracts.md`, section 5D), under the conditions of
+  the [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record).
+  ES keeps a record of each admission decision (section 5C there). This is not a
+  CGS/EGS policy-language redesign, OPA/Rego surface, customer regex
+  configuration, customer policy-bundle system or external policy service, and
+  ES reads no recorded decision to make another.
 - ES does not own artifact publication, artifact storage, runtime-trust publication, scheduler state, Control Plane orchestration, checkpoint, review, finalization, Vault token brokerage, or Codex token brokerage.
 - Control Plane owns orchestration, Temporal workflow state, review,
   checkpoint, finalization, intervention, and operator-facing control
@@ -999,10 +996,9 @@ Current successful response shapes:
 - The first repo-owned non-operator ES caller activation path is Control Plane at:
   - `spiffe://execution.internal/service/control-plane`
 - `:prepare` validates request shape, fetches the artifact discovery record from ARS, follows that record to aggregate evidence and payload references, verifies the evidence record with `internal/contracts/evidence`, enforces the current EGS runtime-trust payload against the evidence signer key, reads the configured workload-zone Vault blob from ARS through `internal/contracts/runtimeconfig`, derives the bounded workload-vault handoff directly from that runtime config plus ES `workload_vault_auth.default_mode` and optional Vault CA trust material, and returns bounded preflight success only.
-- `:prepare` evaluates ES Admission Policy Layer v0 before success. When an
-  enabled ES admission policy requires payload inspection, `:prepare` may read
-  bounded static-script payload text through the explicit ARS payload digest
-  already discovered and cross-checked by ES admission.
+- `:prepare` asks the owner policy before success, and then reads the payload of a
+  `static-script` through the explicit ARS payload digest already discovered and
+  cross-checked by ES admission, to check its shape.
 - ES must consume artifacts through a designed discoverability surface, not by
   inheriting ARS support tuple grammar as ES public grammar.
 - `:prepare` and `:submit` make ES the current runtime-config consumer and
@@ -1022,8 +1018,8 @@ Current successful response shapes:
 - ES currently interprets EGS `runtime_trust.signer_policy.allowed_signers` as artifact publication evidence signer key IDs.
 - ES verifies and enforces only the signed EGS runtime-trust payload and does not surface EGS publication metadata in `:prepare` results.
 - `:submit` reuses the full `:prepare` path first.
-- `:submit` cannot bypass the ES Admission Policy Layer v0 path used by
-  `:prepare`; policy denial happens before run ID creation, payload staging,
+- `:submit` asks the owner policy the same questions as `:prepare`, and one more
+  for each mount; policy denial happens before run ID creation, payload staging,
   and Nomad submission.
 - `:submit` is async-only in the current execution slice.
 - `:submit` currently supports only:

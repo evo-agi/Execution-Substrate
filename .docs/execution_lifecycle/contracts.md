@@ -182,41 +182,28 @@ grammar and live credential/security fields; logs/result bodies remain
 payload/output surfaces governed by the existing compatibility contract and
 must not be newly sanitized, interpreted, or promoted into authority.
 
-C6 is ES Admission Policy Layer v0. It is a Workstream C admission extension
-and keeps ES as the final admission-policy gate for ES-bound executions. CP
-may later preflight or render ES policy decisions, but CP is not the final ES
-gate. IM remains readiness, provenance, and diagnostics only. C6 adds a small
-ES-local replaceable policy seam to the shared `:prepare`/`:submit` admission
-path and one built-in selected-pattern static-script content policy. That
-content policy is not protection (section 5). Policy denials use the existing
-redacted ES error envelope with safe reason code and message only. The v0
-policy claim is not universal malware detection, complete command sandboxing,
-proof that all destructive behavior is impossible, production endpoint
-security proof, runtime identity or Vault proof, IM
-support-bundle proof, public/demo readiness proof, independent audit proof,
-cancel/failure/intervention proof, CP-owned final ES policy, IM-owned policy
-authority, or semantic understanding of all Control Plane prompts, workspaces,
-scripts, retained bundles, logs, model outputs, or generated artifacts.
+C6 is ES's admission policy. It is a Workstream C admission extension and keeps
+ES as the final admission-policy gate for ES-bound executions. CP may later
+preflight or render ES policy decisions, but CP is not the final ES gate. IM
+remains readiness, provenance, and diagnostics only. What ES may run is decided
+by the owner policy: rules in Cedar that the owner signs and that ES evaluates
+itself in the shared `:prepare`/`:submit` admission path (section 5D), under the
+conditions of the
+[Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record).
+It replaced the two content policies of ES Admission Policy Layer v0, which
+compared text in one file of a script and protected nothing. ES records each
+admission decision (section 5C). Policy denials use the existing redacted ES
+error envelope with safe reason code and message only.
 
-The
-[Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
-accepts three additions, each in its own change: Cedar rules that ES evaluates
-itself, rules that the owner signs and an ES-owned record of each admission
-decision. The record is implemented, for v0's decisions (section 5C). The two
-kinds of rules are not, and no contract in this document includes them.
-
-The C6 configurable-input follow-up adds ES deployment/admin configuration for
-inputs to built-in ES admission policies only. It adds
-`execution-substrate.admission.configured-static-script-literal-deny/v1` with
-mode `disabled` or `enforce`, safe entry IDs, a bounded literal-entry list, and
-the fixed input class `static_script_payload_text`. The deny reason code is
-`configured_static_script_content_denied`, and the safe public message is
-`static script content denied by admission policy`. This is not a broad policy
-engine, evaluator injection, OPA/Rego, DSL, regex engine, glob or shell
-expression engine, customer-authored policy bundle path, external evaluator
-service, CGS `id.conf` reuse, CP-defined ES policy input, request-supplied
-policy entry path, user-defined reason-code path, or user-defined API-message
-path. Denials remain redacted.
+The owner policy decides who may run which package, with which limits, network
+and mounts. It does not look at what a package does. Its claim is not universal
+malware detection, complete command sandboxing, proof that all destructive
+behavior is impossible, production endpoint security proof, runtime identity or
+Vault proof, IM support-bundle proof, public/demo readiness proof, independent
+audit proof, cancel/failure/intervention proof, CP-owned final ES policy,
+IM-owned policy authority, or semantic understanding of all Control Plane
+prompts, workspaces, scripts, retained bundles, logs, model outputs, or
+generated artifacts.
 
 The C6 workload-grant follow-up, decided in Workstream F slice F1, adds two
 built-in ES admission policies that read owner grants from ES
@@ -225,8 +212,8 @@ deployment/admin configuration: `execution-substrate.admission.network-grant/v1`
 `execution-substrate.admission.workload-identity-grant/v1` (reason code
 `workload_identity_not_granted`). Section 5B is their contract. The network
 policy is implemented; the identity policy is not yet implemented and lands
-with WI-3. Grants match exactly and keep the same deliberate absences as the
-configured literal deny policy.
+with WI-3. Grants match exactly. They are fixed checks of ES, which no rule of
+the owner policy can change or turn off (section 5D).
 
 Control Plane may consume the accepted lifecycle surface, including the bounded `control-plane-normal-shell/v1` runtime-profile path, but CP documents, probes, examples, and proof harnesses do not define ES lifecycle contracts. Any widening or breaking change must be planned in `PLANS.md` and the ES docs before implementation spreads outward.
 Control Plane owns orchestration, Temporal workflow state, review, checkpoint,
@@ -635,18 +622,21 @@ Successful response is `200` JSON with these contract fields:
 - `:prepare` uses only the narrow shared execution/runtime claims ES currently enforces from aggregate artifact evidence: runtime env allowlist, declared mount targets, required capabilities, `target_platform`, and `network_access`.
 - `:prepare` resolves workload-zone vault information through the configured workload-zone Vault config reference and ARS before success.
 - `:prepare` evaluates the network grant policy of section 5B after the
-  workload-zone Vault config read and before the content policies: signed
+  workload-zone Vault config read and before the owner policy: signed
   `network_access=true` needs a workload grant that names the run's
   publisher and its authenticated ES caller and grants an egress lane, and
   is otherwise refused with `403 network_access_not_granted` before any
   payload read. `:submit` evaluates it again in the same place.
-- `:prepare` evaluates ES Admission Policy Layer v0 before success. When an
-  enabled policy requires payload inspection, `:prepare` may fetch bounded
-  payload bytes through the explicit ARS payload digest carried by the
-  discovery/evidence relationship already cross-checked by admission.
+- `:prepare` asks the owner policy of section 5D whether the run may run and,
+  for a run that gets a network, whether it may use it. What no rule permits is
+  refused with `403 owner_policy_refused` before any payload read. `:submit`
+  asks again in the same place, and also about each mount.
+- `:prepare` then reads the payload of a `static-script` once, through the
+  explicit ARS payload digest carried by the discovery/evidence relationship
+  already cross-checked by admission, and checks its shape (below).
 - `:prepare` verifies every ARS blob it reads by digest, including the
-  aggregate evidence, the workload-zone Vault config, and any policy payload
-  input, against the requested digest before using it (section 5A). The
+  aggregate evidence, the workload-zone Vault config, and the payload, against
+  the requested digest before using it (section 5A). The
   discovery record is read by artifact digest and is not verified; section 5A
   states what binds it.
 - The Workstream E E0 decision in
@@ -663,49 +653,26 @@ Successful response is `200` JSON with these contract fields:
 - `.docs/system_overview/artifact_publication_storage.md` records the authoritative Workstream B publication/storage/discoverability decision that this prepare contract consumes. On the current hot path ES follows ARS discovery plus explicit evidence/payload references, keeps descriptor/manifest support paths as secondary compatibility support rather than ES public grammar, and preserves the explicit separation between `artifact_digest` and `payload_digest`.
 - `:prepare` does not surface EGS publication metadata or internal composition detail as part of its preparation result.
 - `:prepare` does not treat Control Plane orchestration, review, checkpoint, finalization, task-attempt, or proof-harness metadata as shared admission facts.
-- Static-script payload text inspection is an ES-visible input class only. It
-  is not CP prompt parsing, CP workspace parsing, CP package grammar, decoded
-  workspace archive inspection, binary payload inspection, retained bundle
-  scanning, support-bundle scanning, raw log scanning, model-output scanning,
-  or generated-artifact scanning.
-- The built-in selected-pattern content policy has policy ID
-  `execution-substrate.admission.selected-destructive-shell-command/v1`,
-  deny reason code `destructive_shell_command_denied`, and safe deny message
-  `destructive shell command denied by admission policy`. It refuses two
-  spellings of one command in the text of one file, the package's top-level
-  `entrypoint`. It is not protection: other spellings of that command pass, for
-  example with its flags written apart, and so does that command in any other
-  file. The reason code and the message name more than the policy checks.
-- The built-in configured literal content policy has policy ID
-  `execution-substrate.admission.configured-static-script-literal-deny/v1`,
-  deny reason code `configured_static_script_content_denied`, and safe deny
-  message `static script content denied by admission policy`. It compares exact
-  text in the same one file and is not protection either: a script that does
-  the same with other text passes.
-- Configurable admission policy inputs are ES deployment/admin config only.
-  CP does not define or supply ES admission-policy inputs, requests cannot
-  carry policy entries, and IM remains readiness/provenance/diagnostics only.
-  The current config shape supports only mode `disabled` or `enforce`, safe
-  entry IDs, valid UTF-8 printable non-control literal deny entries that are not
-  whitespace-only, and input class `static_script_payload_text`; `enforce` mode
-  requires at least one entry;
-  regex, glob, shell expressions, Boolean policy logic, OPA/Rego, DSLs,
-  customer policy bundles, external evaluators, user-defined reason codes,
-  user-defined API messages, and CGS `id.conf` reuse remain deliberate
-  absences.
-- If required policy input cannot be safely inspected, ES fails closed with
-  reason code `admission_policy_input_unavailable` and safe message
-  `admission policy input unavailable`.
-- For the current `static-script` policy input, ES requires one effective
+- The payload shape is a fixed check of ES, whatever the owner policy permits.
+  ES reads the archive's structure and that the script is text, and nothing of
+  what the script says. It is not CP prompt parsing, CP workspace parsing, CP
+  package grammar, decoded workspace archive inspection, binary payload
+  inspection, retained bundle scanning, support-bundle scanning, raw log
+  scanning, model-output scanning, or generated-artifact scanning, and a script
+  that passes has not been found safe.
+- A payload with another shape is refused with `403 payload_invalid` and the
+  fixed message `the artifact's payload is not a static-script ES can run:
+  publish a tar.gz of at most 256 KiB and 64 entries, with one text file named
+  entrypoint of at most 64 KiB`. ES's log names what was wrong.
+- For a `static-script` payload, ES requires one effective
   regular top-level `entrypoint` after trimming pathname whitespace and
   cleaning slash-separated tar paths. A lone normalized alias is supported.
   The entire archive must have no duplicate regular destination (including
   identical-body duplicates), file/directory or implicit-parent conflict,
   traversal, link, special entry, nonzero decoded tar tail, or additional
   compressed gzip member/bytes. An ambiguous or malformed archive fails with
-  `admission_policy_input_unavailable` before policy allow, Submit run
-  assignment, materialization, or provider registration. Inspection retains
-  the 256 KiB compressed payload, 64 KiB entrypoint text and 64 tar-entry
+  `payload_invalid` before Submit run assignment, materialization, or provider
+  registration. The check has the 256 KiB compressed payload, 64 KiB entrypoint text and 64 tar-entry
   limits, and limits the whole decoded tar stream, including headers, skipped
   bodies and trailing bytes, to 16 MiB. Runtime extraction independently
   enforces the same canonical destination and stream-tail integrity before
@@ -715,11 +682,11 @@ Successful response is `200` JSON with these contract fields:
   written; it never authorizes a workload launch.
 - GNU sparse representations are outside the current static-script archive
   contract: the old GNU sparse type and any effective header carrying a
-  `GNU.sparse.*` PAX record reject before policy body reading or runtime
+  `GNU.sparse.*` PAX record reject before body reading or runtime
   destination creation, including recognized 0.0/0.1/1.0, all-hole, and
   unknown sparse metadata. Go's tar reader may parse bounded sparse metadata
-  during `Next` before ES checks the returned header. The 16 MiB policy
-  decoded-stream budget counts physical gzip-emitted tar bytes, not logical
+  during `Next` before ES checks the returned header. The 16 MiB
+  decoded-stream budget of the check counts physical gzip-emitted tar bytes, not logical
   sparse holes, so ES does not read those holes. This does not add a 16 MiB cap
   to generic runtime extraction or exclude ordinary PAX/GNU long names.
   Canonical destination interpretation trims the raw effective tar name once
@@ -728,8 +695,8 @@ Successful response is `200` JSON with these contract fields:
   component whitespace exposed by cleaning remains: `./ entrypoint` becomes
   ` entrypoint`, distinct from `entrypoint`. True aliases and collisions still
   reject; runtime containment and exclusive file creation still apply.
-- Policy denial responses must not expose raw payload text, matched content,
-  prompts, workspaces, model outputs, logs, retained bundles, support bundles,
+- Policy denial responses must not expose the text or the ids of the owner's
+  rules, raw payload text, prompts, workspaces, model outputs, logs, retained bundles, support bundles,
   credentials, environment values, DB contents, local process records,
   cert/key/TLS/SPIFFE/Vault/WebAuthn/passkey/API-key material, or generated
   artifact contents.
@@ -763,8 +730,10 @@ Successful response is `200` JSON with these contract fields:
 | Workload-zone vault lookup or blob unavailable | `503` | `workload_zone_vault_unavailable` |
 | Unsupported, disabled, or invalid runtime profile selection | `400` | `unsupported_runtime_profile` |
 | Signed `network_access=true` without a workload grant that names an egress lane (section 5B) | `403` | `network_access_not_granted` |
-| ES admission policy denial | `403` | policy reason code, such as `destructive_shell_command_denied` or `configured_static_script_content_denied` |
-| Required ES admission policy input unavailable | `403` | `admission_policy_input_unavailable` |
+| No rule of the owner policy permits the run, its network or one of its mounts (section 5D) | `403` | `owner_policy_refused` |
+| A rule of the owner policy failed on the request (section 5D) | `403` | `owner_policy_rule_failed` |
+| The payload is not a `static-script` ES can run | `403` | `payload_invalid` |
+| The payload is unavailable or does not match its signed digest (section 5A) | `503` | `payload_unavailable` |
 | Dependency payload invalid or dependency request failed | `503` | current endpoint-specific code is preserved and the logical class remains the same as the missing dependency |
 | ES cannot store its decision (section 5C) | `503` | `decision_record_unavailable` |
 
@@ -803,7 +772,6 @@ There is no other:
 | --- | --- | --- | --- |
 | Aggregate artifact evidence | `:json` | evidence digest | ARS discovery record, which ES does not verify (evidence authenticity comes from the evidence seal) |
 | Workload-zone Vault runtime config | `:json` | configured reference digest | ES startup config `runtime_config.workload_zone_vault_config_ref` |
-| Admission-policy payload input | `:bytes` | `payload_digest` | signature-verified aggregate evidence, cross-checked with discovery |
 | Primary payload | `:bytes` | `payload_digest` | signature-verified aggregate evidence, cross-checked with discovery |
 | Governed mount payload | `:bytes` | mount `payload_digest` | that mount's signature-verified aggregate evidence, cross-checked with its discovery |
 
@@ -818,10 +786,10 @@ There is no other:
   ES returns the buffer only when `sha256:<hex>` of it equals the requested
   digest. A mismatched buffer is dropped.
 - The verified buffer is the only copy ES uses. Strict JSON decoding, Vault
-  configuration resolution, admission-policy inspection, mount archive
-  parsing, and primary payload staging all consume that buffer. ES makes no
-  second read of the same blob for use. When the admission policy already read
-  the payload, Submit stages that same verified buffer as the primary payload.
+  configuration resolution, the payload shape check, mount archive parsing, and
+  primary payload staging all consume that buffer. ES makes no second read of
+  the same blob for use: Submit stages the very buffer of the primary payload
+  whose shape admission checked.
 - A mismatch fails closed. Every covered read happens before the Submit freeze
   point, so a mismatch leaves no run ID, staging directory, file write,
   ownership change, or Nomad registration behind.
@@ -840,7 +808,6 @@ byte is exposed.
 | --- | --- | --- | --- |
 | Aggregate artifact evidence | `503` | `artifact_evidence_unavailable` | `artifact evidence blob does not match its discovery digest` |
 | Workload-zone Vault runtime config | `503` | `workload_zone_vault_unavailable` | `artifact registry workload-zone vault blob does not match its configured digest` |
-| Admission-policy payload input | `403` | `admission_policy_input_unavailable` | the existing fixed admission-policy input message |
 | Primary payload | `503` | `payload_unavailable` | `artifact payload bytes do not match the signed payload digest` |
 | Governed mount payload | `503` | `payload_unavailable` | `artifact payload bytes do not match the signed payload digest` |
 
@@ -953,7 +920,7 @@ Grants live in ES deployment configuration at
 - Each rule has:
   - `id`: unique, at most 64 bytes, starting and ending with an ASCII letter
     or digit, and containing only ASCII letters, digits, dot, underscore and
-    hyphen (the entry ID rule of the configured literal deny policy);
+    hyphen;
   - five required match fields, compared byte for byte:
     `publisher_principal`, the AGS caller that published the artifact, as
     the verified evidence names it; `caller_principal`, the ES caller that
@@ -1032,8 +999,8 @@ Grants live in ES deployment configuration at
 Two built-in ES admission policies read the same grants. They run on
 `:prepare` and on `:submit` alike, in the shared admission path after
 evidence verification and the workload-zone Vault config read, and before
-the content policies, so a refused run fetches no payload for policy
-inspection:
+the owner policy, whose rules see the lane they give. A refused run fetches no
+payload:
 
 1. ES finds the rule whose five match fields equal the run's facts: the
    publisher principal and signer key ID from the verified evidence, with
@@ -1059,7 +1026,8 @@ inspection:
    `execution-substrate.admission.workload-identity-grant/v1` with `403`,
    reason code `workload_identity_not_granted` and safe message
    `workload identity not granted by admission policy`.
-6. Otherwise the run is admitted with its effective identity and lane. A run
+6. Otherwise the grants admit the run with its effective identity and lane, and
+   ES asks the owner policy (section 5D). A run
    without an identity receives no identity handoff
    (`.docs/system_overview/runtime_identity_handoff.md`, section 11.5).
 
@@ -1072,7 +1040,7 @@ Rules for these policies:
 - A request that names a runtime profile ES does not support gets no grant
   decision: the runtime-profile check refuses it with `400
   unsupported_runtime_profile`, as it does without grants. That refusal
-  comes at the grant step, before the content policies, so such a request
+  comes at the grant step, before the owner policy, so such a request
   reads no payload, whoever the caller is. The grant policies match only the
   two profile names ES supports.
 - Both refusals are deterministic policy denials in the existing redacted
@@ -1080,7 +1048,8 @@ Rules for these policies:
   unavailable dependency, not a grant denial.
 - The decision holds the matching rule ID, the effective identity name and
   the effective lane name. These are safe, non-secret values. Until WI-3,
-  nothing reads them: the only lane, `unrestricted`, is realized as the
+  only the owner policy reads them, and of them only the lane, as the fact
+  `egress_lane`: the only lane, `unrestricted`, is realized as the
   network mode signed `network_access` already selects. WI-3 hands the
   identity name to runtime realization, and WI-5 carries the names into
   durable formats.
@@ -1109,7 +1078,8 @@ Rules for these policies:
 - Matching is exact. Grants do not add regex, glob, prefix matching, Boolean
   policy logic, OPA/Rego, a DSL, customer policy bundles, an external
   evaluator, request-supplied grants, CP-defined grants, user-defined reason
-  codes or user-defined API messages.
+  codes or user-defined API messages. A finer rule belongs in the owner policy,
+  which can only narrow what a grant gives.
 - Grant and admission-policy code names no scheduler or container term:
   runtime realization alone maps an identity name and a lane name to job,
   label, network and environment values.
@@ -1141,8 +1111,8 @@ accepts this record and sets its conditions.
   nothing, and no delivery of a keyed submit is judged by it.
 - It says what ES decided and nothing about what the run did afterwards. It is
   no lifecycle store: Nomad stays the authority on a run.
-- Today it records the decisions of ES Admission Policy Layer v0 and of ES's
-  fixed checks.
+- It records the decisions of the owner policy (section 5D) and of ES's fixed
+  checks.
 
 ### What gets an entry
 
@@ -1173,7 +1143,7 @@ does not apply is left out:
 
 | Field | What it holds |
 | --- | --- |
-| `schema` | `name`, `execution-substrate.admission-decision`, and `version`, `v1`. A reader compares both for equality. |
+| `schema` | `name`, `execution-substrate.admission-decision`, and `version`, `v2`. A reader compares both for equality. |
 | `sequence` | The number of the entry: 1 for the first, and one more for each next one. |
 | `previous` | The SHA-256 of the exact bytes of the entry before, written as `sha256:` and 64 hexadecimal digits; 64 zeros in entry 1. |
 | `installation` | `id` and `epoch` of the installation that wrote the entry (`.docs/system_overview/configuration.md`, ES, "state"). |
@@ -1189,6 +1159,7 @@ does not apply is left out:
 | `artifact` | The artifact to run, once ES has checked the request's fields. `digest` is the one the request names. `evidence_digest` is there once ES has read the evidence. `type`, `publisher`, `signer_key_id` and `network_access` (only when it is true) are there once ES has verified the evidence's signature, and come from the evidence. |
 | `mounts` | The mount artifacts, each with the fields of `artifact`, in the order of the request, up to the last one ES looked at. Only on a `:submit`. |
 | `runtime_profile` | The runtime profile the run gets. |
+| `policy` | The owner policy, once ES has asked it about the run: its `revision` and `digest` (section 5D), and `permits`, what its rules permitted, in the order ES asked. Each of these has `effect`, which is `run`, `use_network` or `mount`; for a mount `mount`, the digest of the mounted artifact; and `rules`, the ids of the rules that permitted it, at most 8, with the number of the others in `more_rules`. An effect that ES refused is not in it. |
 | `trust` | The EGS trust model that ES judged by: its `sequence`, and `lists_digest`, the digest of its lists as ES's trust floor keeps it. Left out when ES accepted no answer of EGS for that check. |
 | `config` | `digest`, the SHA-256 of the exact bytes of the `es.json` that ES started with, as `sha256sum` prints it for that file. It does not cover the files that `es.json` names. |
 | `release` | The ES build: `revision`, its git commit, and `executable`, the SHA-256 of its executable. Left out for a build that is not from a clean git checkout, and on macOS. |
@@ -1203,9 +1174,10 @@ does not apply is left out:
 | `artifact` | Reading the artifact's discovery record and evidence, verifying them, judging the signer and the artifact by the trust model, and checking the request against what the evidence declares. |
 | `workload_vault` | Reading the workload-zone Vault configuration. |
 | `network_grant` | Resolving the runtime profile the request names, and deciding the workload grants (section 5B). |
-| `content_policy` | Reading the payload for the content policies and deciding them. |
+| `owner_policy` | Asking the owner policy whether the run may run and, for a run that gets a network, whether it may use it (section 5D). |
+| `payload` | Reading the payload of a `static-script` and checking its shape. |
 | `execution` | Working out how to run the artifact. On a `:submit` this includes its type, capabilities and platform, its payload, and the files and folders on ES's host. |
-| `mounts` | `:submit` only: reading and judging each mount artifact, and checking the target paths. |
+| `mounts` | `:submit` only: reading and judging each mount artifact, asking the owner policy about it, and checking the target paths. |
 | `nomad_access` | `:submit` only: checking that Nomad enforces access control, and making the run ID. |
 | `staging` | After the admit: writing the run's files in the staging folder. |
 | `trust_recheck` | After the admit: asking EGS again and judging every artifact of the run by the new answer. The entry's `trust` is that answer's. |
@@ -1216,11 +1188,14 @@ signer key, the type, the runtime profile, the caller and the `config` digest
 say which rule did: at most one rule matches a run. Naming an egress lane here
 waits for WI-4, which gives lanes other than `unrestricted` a meaning.
 
-These fields and stages are all of `v1`. A change of ES that adds one, removes
+These fields and stages are all of `v2`. Entries of `v1` are from before the
+owner policy: they have no `policy`, and in place of the stages `owner_policy`
+and `payload` they have `content_policy`, for two checks that searched the
+script's text. A change of ES that adds a field or a stage, removes
 one or gives one another meaning writes entries of a new version and gives the
 database a new format, so that an older ES refuses the database instead of
 calling its record damaged. The entries already written keep their version, so
-one record can then have entries of more than one.
+one record can have entries of more than one.
 
 ### How the record is kept
 
@@ -1302,8 +1277,9 @@ one record can then have entries of more than one.
 
 ### Guardrails
 
-- The record never holds a secret, payload text, a configured literal or matched
-  content. Of the request it holds the artifact digests it names, the trace ID
+- The record never holds a secret or payload text. Of the owner policy it holds
+  the revision, the digest and the ids of rules, and not what a rule says. Of
+  the request it holds the artifact digests it names, the trace ID
   and one of the fixed runtime profile names, and no other text: no environment
   key or value, argument, annotation, path or unknown field. A message of ES
   that quotes the request is recorded without the quote.
@@ -1314,6 +1290,297 @@ one record can then have entries of more than one.
   exists.
 - `sequence`, `previous` and the entry's exact bytes are for checking the
   record. They are no idempotency key, no claim and no proof to a third party.
+
+## 5D. Owner policy contract
+
+### Purpose
+
+The owner policy is the owner's word on what this ES may run. It is a list of
+rules in the Cedar policy language that the owner signs, and ES runs nothing
+that no rule permits. The
+[Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
+sets its conditions. How to write, sign and install one is in
+`.docs/system_overview/configuration.md`, "The owner policy".
+
+- A new installation permits nothing. ES does not start without an owner policy.
+- The rules decide about the facts below and nothing else. They do not see the
+  arguments, the environment values or the annotations of a request, nor what is
+  in a package, so they cannot recognize a harmful script. The owner decides
+  whose packages run, for whom and with what, and trusts the publisher for what
+  is in them.
+- The rules only ever permit. What must never happen, whoever permits it, is a
+  fixed check in ES's code (below).
+
+### What ES asks
+
+ES asks one question for each effect a run would have, and each needs its own
+yes:
+
+| Effect | Asked for | On |
+| --- | --- | --- |
+| `run` | Every run. | `:prepare` and `:submit` |
+| `use_network` | A run that gets a network: its evidence asks for one with `network_access=true` and a workload grant gives it a lane (section 5B). | `:prepare` and `:submit` |
+| `mount` | Each mount of the run. | `:submit` only, because `:prepare` does not read mount artifacts |
+
+A question that no rule answers is a no, so a rule for `run` alone never gives a
+network or a mount, and an effect that a later ES asks about is refused until the
+owner permits it. A `:prepare` that succeeds says nothing about the mounts.
+
+This is the whole Cedar schema of what ES tells the rules. The facts are ES's
+own: the caller is the one it authenticated on the connection, the package is as
+its verified evidence describes it, and the limits are those the job gets.
+
+```cedarschema
+// What ES tells the owner's rules about a run, and what it asks them.
+//
+// ES checks every rule against this schema before it uses one, so a rule that
+// names a fact ES does not give is refused when it is signed and when it is
+// installed. ES asks one question for each effect a run would have. A rule
+// that says nothing about an effect never permits it.
+namespace ES {
+  // A caller that ES has authenticated. Its id is the caller's SPIFFE ID.
+  entity Caller;
+
+  // An artifact. Its id is the artifact digest, sha256: and 64 hexadecimal
+  // digits. The rest comes from the artifact's evidence, and ES has verified
+  // the signature of that evidence before it asks.
+  entity Package = {
+    artifact_type: String,
+    publisher: String,
+    signer_key_id: String,
+  };
+
+  // May this caller run this package? Asked for every run.
+  //
+  // cpu (MHz) and memory_mb are what the run gets, also when the request
+  // leaves them out. timeout_seconds is there only when the run has a time
+  // limit: a run without one runs until it ends or is cancelled.
+  action run appliesTo {
+    principal: Caller,
+    resource: Package,
+    context: {
+      runtime_profile: String,
+      cpu: Long,
+      memory_mb: Long,
+      timeout_seconds?: Long,
+    },
+  };
+
+  // May that run use the network, through this egress lane? Asked only for a
+  // run that gets a network.
+  action use_network appliesTo {
+    principal: Caller,
+    resource: Package,
+    context: {
+      runtime_profile: String,
+      cpu: Long,
+      memory_mb: Long,
+      timeout_seconds?: Long,
+      egress_lane: String,
+    },
+  };
+
+  // May that run read this package, mounted at target_path? Asked once for
+  // each mount. The resource is the mounted package, and context.package is
+  // the package that runs. A mount is always read-only.
+  action mount appliesTo {
+    principal: Caller,
+    resource: Package,
+    context: {
+      runtime_profile: String,
+      cpu: Long,
+      memory_mb: Long,
+      timeout_seconds?: Long,
+      package: Package,
+      target_path: String,
+    },
+  };
+}
+```
+
+Cedar's own tools can read this schema, so rules can be checked and tried
+without an ES.
+
+### What a rule looks like
+
+```cedar
+@id("team-builds")
+permit (
+  principal == ES::Caller::"spiffe://example.org/user/alice",
+  action == ES::Action::"run",
+  resource
+) when {
+  resource.publisher == "spiffe://example.org/service/ci" &&
+  context has timeout_seconds && context.timeout_seconds <= 3600 &&
+  context.memory_mb <= 2048
+};
+```
+
+ES takes only rules that meet all of these, when a policy is drafted, before its
+statement is written for signing, when it is installed and when ES starts:
+
+- Each rule is a `permit`. A `forbid` is refused: with permits only, what a rule
+  gives can be read from that rule alone, and no rule can be lost and take a ban
+  with it.
+- Each rule has its own `@id`, of at most 64 lowercase letters, digits, dots,
+  dashes and underscores. Refusals in ES's log and the decision record name
+  rules by it.
+- Each rule names its actions, with `==` or a list. A rule for every action
+  would also permit an effect that a later ES asks about.
+- Each rule fits the schema above under Cedar's strict validation, so a
+  misspelled fact is refused before anyone relies on it.
+- The rules are plain ASCII text, so that what the owner reads is what Cedar
+  reads. A character outside it is written as a Cedar escape, such as `\u{e9}`.
+- There are at most 256 rules, and at most 128 KiB of text. A policy without a
+  rule is valid and permits nothing.
+
+### How ES decides
+
+- ES evaluates the rules in its own process with the Go library `cedar-go`. It
+  asks no other service and reads no file or clock for a decision.
+- One rule that permits is enough for its question. More rules never take
+  anything away.
+- A rule that fails while it is evaluated refuses the whole request, whatever the
+  other rules permit. Cedar alone would skip that rule and decide by the others.
+  The validation above already refuses most rules that could fail. An integer
+  overflow is one it cannot see.
+- A request without an authenticated ES caller is never permitted.
+- ES asks after the workload grants (section 5B) and before it reads any payload,
+  and about a mount after it has verified that mount's evidence and before it
+  reads that mount's payload. So a run that the rules do not permit costs no
+  payload read.
+- The limits the rules judged are the ones the job gets. When the request leaves
+  them out, the rules see ES's defaults.
+
+### Fixed checks
+
+These stay in ES's Go code. No rule changes one, turns one off or overrules its
+refusal, and no rule is asked about them:
+
+- the caller allowlist and the authentication of the caller (section 4);
+- the form and the bounds of a request (section 5): its fields, argument and
+  environment rules, limits and size;
+- the EGS trust model: a signer it does not allow, a revoked signer, a revoked
+  artifact, and trust older than ES's trust floor;
+- the signature of the artifact's evidence, and every digest (section 5A);
+- what the evidence declares: the environment keys, mount targets, capabilities
+  and platform that the publisher signed;
+- the runtime profiles ES knows and has enabled, and the workload grants
+  (section 5B);
+- the shape of a `static-script` payload (section 5);
+- the reserved paths, and that every mount is read-only (section 6);
+- the isolation of the job, which no request and no rule can loosen;
+- a Nomad that enforces access control (section 6).
+
+A request passes only when these checks and the owner policy both let it. The
+workload grants stay in `es.json`, unsigned: they pick the lane and the identity
+of a run, and the owner policy must permit the run and its network as well, so a
+grant alone gives nothing.
+
+### The policy document
+
+A policy is one JSON document, with these fields in this order:
+
+| Field | What it holds |
+| --- | --- |
+| `schema` | `name`, `execution-substrate.owner-policy`, and `version`, `v1`. ES compares both for equality. |
+| `installation` | The ID of the one installation the policy is for, as 64 hexadecimal digits. |
+| `revision` | 1 for the first policy, and one more for each next one. |
+| `previous` | The digest of the revision before, as `sha256:` and 64 hexadecimal digits; 64 zeros in revision 1. |
+| `owner_keys` | The public keys whose signatures ES accepts for the next revision: 2 to 8, each with a `name`, a `role` and `public_key`, the 65 bytes of an uncompressed ECDSA P-256 point in hexadecimal. |
+| `rules` | The text of the Cedar rules. |
+
+- The document has exactly one spelling, the one `es policy draft` writes, and
+  ES refuses any other. The digest of a revision is the SHA-256 of those exact
+  bytes, and the owner signs that digest.
+- A policy holds no secret, but it names callers and publishers, so it is as
+  private as `es.json`.
+- A policy does not expire. It is in force until the owner installs the next one.
+
+### Owner keys and signatures
+
+- A key signs with ECDSA P-256 over the SHA-256 of a statement: four lines that
+  name what is signed, the role and the digest of the document. A signature made
+  for anything else, or in another role, counts for nothing here.
+- A key has the role `everyday` or `spare`. One everyday key signs a revision
+  that leaves the keys as they are. A spare key signs no such revision, so using
+  a spare is always a change of the keys.
+- A revision that adds, removes, renames or re-roles a key needs two different
+  keys of the revision in force, and the signature of each key it adds, in the
+  role `new`, which shows that the key works before anything depends on it. Such
+  a revision cannot change the rules as well.
+- One lost or stolen key therefore cannot change the keys. The owner takes it out
+  with two of the others, which takes at least three keys: with two, the loss of
+  one means that the keys can never change again, and ES's commands say so.
+- Someone who has one everyday key can change the rules. The owner sees it in the
+  revision number and the digest that ES logs, and stops it with a change of the
+  keys.
+- Revision 1 is signed by every key it names, and by nobody else, since nothing
+  vouches for them yet. The person who installs it gives the fingerprint of each
+  key, from the owner's own record, as `-trust-owner-key`.
+- ES holds no private key and signs nothing here.
+
+### How a revision reaches ES
+
+- Only `es policy install`, run on ES's host by the user ES runs as while ES is
+  stopped, brings a revision in. No route takes one, and no request, caller,
+  publisher or other service supplies, selects or changes a rule.
+- ES keeps every revision with its signatures in its installation database
+  (`.docs/system_overview/configuration.md`, ES, "state"). Each time ES starts it
+  verifies them all again from revision 1 and takes the newest.
+- The database also has a floor: the highest revision this installation has had,
+  with its digest. ES does not start under an older one, so putting an old policy
+  back needs a new revision that the owner signs. After a restore of the
+  database, the owner's own record gives the floor (`es state restore
+  -policy-floor`).
+- A running ES keeps the revision it started with. A new one is in force from the
+  next start.
+- ES writes the revision, its digest and the owner keys to its log when it
+  starts, and each decision records the revision it was made under (section 5C).
+
+### Reliable submit
+
+The private reliable-submit path decides by the same policy. The exact bytes of
+the document in force are part of its admission content, so its digest names
+which rules decided (`reliable_submit_operational_handoff.md`, section 3). Any
+other document is other content, also when it would permit the same. ES asks
+again, by the policy it runs with at that time, before each delivery that can
+cause an effect. It does not ask for a delivery that only reads a stored receipt.
+
+### Refusals
+
+| Case | HTTP | Code | Message |
+| --- | --- | --- | --- |
+| No rule permits the run | `403` | `owner_policy_refused` | `the owner policy does not permit this run: ask the owner of this ES for a rule that permits it` |
+| No rule permits its network | `403` | `owner_policy_refused` | `the owner policy does not permit this run to use the network: ask the owner of this ES for a rule that permits it` |
+| No rule permits one of its mounts | `403` | `owner_policy_refused` | `the owner policy does not permit this run to mount one of its artifacts: ask the owner of this ES for a rule that permits it` |
+| A rule failed | `403` | `owner_policy_rule_failed` | `a rule of the owner policy failed on this request, so ES admitted nothing: ask the owner of this ES to correct the rule` |
+
+The codes and messages are fixed. The caller never learns what the rules say or
+which rule failed. The rule that failed, and why, is in ES's log.
+
+### Limits
+
+- The signatures protect the rules from everyone who does not hold the owner's
+  keys, except where ES itself is changed. The user ES runs as, and root, can
+  replace the ES program or the whole database with one of another owner. The
+  digest of the policy in ES's log and in the decision record, compared with the
+  owner's own record, shows that.
+- The rules are as good as the facts. `publisher` is what AGS signed about who
+  published, and `signer_key_id` is AGS's key.
+- `cpu` is in MHz, as Nomad counts it.
+- A time limit is what the request asks for. A rule that is to rule out runs
+  without one has to say `context has timeout_seconds`.
+
+### Guardrails
+
+- There is no other rule language, no evaluator outside ES's process, no rule in
+  a request or in `es.json`, and no reason code or message that the owner or a
+  caller defines.
+- Nothing in ES reads the text of a rule except to check and evaluate it.
+- A change that lets ES cause a new effect adds a question for it here. A change
+  of the facts changes the schema above and the tests that compare it with the
+  code.
 
 ## 6. Submit contract
 
@@ -1360,8 +1627,9 @@ bounded receipt, and Nomad submission through ES.
 - In the repo-owned supported-local runtime surface, submit-readiness for that enabled profile also requires the configured image to be present and Nomad Docker image garbage collection to be disabled through the Docker plugin's `gc { image = false }`, so repeated client runs from the same prepared environment are not invalidated merely by Nomad's stopped-task image cleanup.
 - Runtime mounts, when present, must satisfy both the prepare-time mount request rules and submit-time reserved-path checks.
 - Submit resolves payload bytes through the explicit payload digest carried in aggregate evidence, and uses only bytes that hash to that digest (section 5A).
-- Submit reuses the same ES Admission Policy Layer v0 path as `:prepare` and
-  cannot bypass a policy that `:prepare` would deny.
+- Submit asks the owner policy the same questions as `:prepare`, in the same
+  path, and asks it once more for each mount (section 5D). It cannot bypass a
+  policy that `:prepare` would deny.
 - Submit evaluates the workload grants of section 5B again with the
   configuration ES runs with at that time. Signed `network_access=true`
   without a grant that names the run's publisher and its authenticated ES
@@ -1466,7 +1734,7 @@ requirements for current Submit:
 | Resource | ES consumer limit | Accounting boundary |
 | --- | ---: | --- |
 | discovery, evidence, workload-zone runtime-config, and trust-model JSON | 256 KiB each | response bytes before strict JSON decode |
-| admission-policy payload | 256 KiB | response bytes before archive inspection |
+| `static-script` payload | 256 KiB | response bytes before the archive's shape is checked |
 | `:prepare` and `:submit` request body | 256 KiB | request bytes before strict JSON decode |
 | primary Submit payload | 32 MiB, the most ARS stores as one blob | response bytes before resolved material ownership |
 | governed mount transport | 8 MiB per mount; 32 MiB aggregate | response bytes, including unknown/chunked bodies |
@@ -1544,7 +1812,7 @@ value owns both staging and results roots from the same snapshot. The results
 root is absent from the semantic plan, host context, job and private v1 binding.
 
 Per-submission byte limits: 256 KiB for the request body, each dependency JSON
-body and admission policy payload; 32 MiB for primary Submit payload; 8 MiB per governed mount and
+body and `static-script` payload; 32 MiB for primary Submit payload; 8 MiB per governed mount and
 32 MiB aggregate compressed transport; 8 MiB per mount and 32 MiB aggregate
 extracted regular-file bodies; 16 MiB per mount and 64 MiB aggregate for the
 complete decompressed tar stream, including headers and trailing bytes; 32 MiB
@@ -1737,8 +2005,9 @@ Successful response is `202` JSON with these fields:
 | Disallowed or bootstrap caller | `403` | plain text |
 | Prepare-time validation or trust errors | same as `:prepare` | propagated |
 | Signed `network_access=true` without a workload grant that names an egress lane (section 5B) | `403` | `network_access_not_granted` |
-| ES admission policy denial | `403` | policy reason code, such as `destructive_shell_command_denied` or `configured_static_script_content_denied` |
-| Required ES admission policy input unavailable | `403` | `admission_policy_input_unavailable` |
+| No rule of the owner policy permits the run, its network or one of its mounts (section 5D) | `403` | `owner_policy_refused` |
+| A rule of the owner policy failed on the request (section 5D) | `403` | `owner_policy_rule_failed` |
+| The payload is not a `static-script` ES can run | `403` | `payload_invalid` |
 | Unsupported submission mode | `400` | `unsupported_execution_mode` |
 | Unsupported artifact type or target platform | `400` | `unsupported_artifact_type` |
 | Unsupported required capabilities | `400` | `unsupported_capabilities` |

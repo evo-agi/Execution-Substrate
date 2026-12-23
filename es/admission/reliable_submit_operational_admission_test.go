@@ -1127,7 +1127,8 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 // from a request member that nothing ties to the plan.
 func TestOperationalRetainedAdmissionAsksAboutTheBoundRun(t *testing.T) {
 	f := operationalSeedIntent(t, "--audit-only")
-	plan := operationalV2Original(t, f).resolved.plan
+	original := operationalV2Original(t, f)
+	plan := original.resolved.plan
 	f.asked.Store(0)
 	f.evaluated.Store(0)
 	var asked []ownerpolicy.Run
@@ -1166,7 +1167,6 @@ func TestOperationalRetainedAdmissionAsksAboutTheBoundRun(t *testing.T) {
 		t.Fatal("the retained continuation had an unexpected number of effects")
 	}
 	// Without a caller there is nobody the rules could permit.
-	original := operationalV2Original(t, f)
 	if reason := f.service.qualifyOperationalRetained(context.Background(), original, f.domain.realm); reason != reliablesubmit.OperationalDenied {
 		t.Fatalf("a claim judged without its caller: reason=%d, want Denied", reason)
 	}

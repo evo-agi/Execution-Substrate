@@ -117,6 +117,12 @@ func TestARunningESRecordsItsAnswersToPrepareAndSubmit(t *testing.T) {
 		}
 		// What the entry says about the artifact and the trust is checked in
 		// es/admission, against fixtures that fix each value.
+		if got.Outcome == "admit" {
+			if want := (&controlstate.DecisionPolicy{Revision: 1, Digest: digestOf(installedOwnerPolicy(t, stack.esConfig.State.Dir)), Permits: []controlstate.DecisionPermit{{Effect: "run", Rules: []string{"everything"}}}}); !reflect.DeepEqual(got.Policy, want) {
+				t.Errorf("entry %d names the owner policy %+v, want %+v", i+1, got.Policy, want)
+			}
+			got.Policy = nil
+		}
 		if (got.Trust != nil) != (got.Artifact != nil) || (got.Artifact != nil) != (got.Outcome == "admit" || got.Stage == "artifact") {
 			t.Errorf("entry %d: %s", i+1, text)
 		}
@@ -128,6 +134,22 @@ func TestARunningESRecordsItsAnswersToPrepareAndSubmit(t *testing.T) {
 	if ending := fmt.Sprintf("the record has entries 1 to %d and each names the one before it; printed %d; entry %d has the hash %s", len(want), len(want), len(want), digestOf([]byte(lines[len(lines)-1]))); !strings.HasSuffix(line, ending) {
 		t.Errorf("the command says %q, want %q at the end", line, ending)
 	}
+}
+
+// installedOwnerPolicy is the policy document of the newest revision in dir.
+func installedOwnerPolicy(t *testing.T, dir string) []byte {
+	t.Helper()
+	database, err := controlstate.Open(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	chain, err := controlstate.OwnerPolicyChain(context.Background(), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, document, _ := chain.Current()
+	return document
 }
 
 // decisionStateDir is an es.json whose installation database holds count

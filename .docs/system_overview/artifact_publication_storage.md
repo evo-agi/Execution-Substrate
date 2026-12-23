@@ -77,12 +77,12 @@ artifact path. It does not settle:
   evidence/payload relationships, and explicit cross-checks. ES must not
   inherit AGS publish DTOs, ARS descriptor/index tuples, or Control Plane
   examples/probes as public execution grammar.
-- ES Admission Policy Layer v0 may cause `:prepare` to read bounded
-  static-script payload text when an enabled ES admission policy requires that
-  input class. That read still follows the designed ARS discovery output and
-  explicit evidence/payload relationship; it does not treat `artifact_digest`
-  as a payload locator and does not promote descriptor, manifest, index, or
-  support tuples into ES public grammar.
+- `:prepare` reads the bounded payload of a `static-script`, after the owner
+  policy has permitted the run, to check its shape
+  (`.docs/execution_lifecycle/contracts.md`, section 5). That read follows the
+  designed ARS discovery output and explicit evidence/payload relationship; it
+  does not treat `artifact_digest` as a payload locator and does not promote
+  descriptor, manifest, index, or support tuples into ES public grammar.
 - ES must consume artifacts through a designed discoverability surface, not by
   inheriting ARS support tuple grammar as ES public grammar.
 - Control Plane examples, probes, scripts, proof harnesses, `.out` artifacts,
@@ -175,9 +175,8 @@ compatibility surfaces.
    resolves payload bytes through the designed ARS discoverability surface.
    ES uses payload bytes only after it has itself verified that they hash to
    the signed `payload_digest`.
-   With ES Admission Policy Layer v0, `:prepare` may also resolve bounded
-   static-script payload text through that explicit payload reference when an
-   enabled ES admission policy requires inspection. ES must not use
+   `:prepare` also reads a `static-script` payload through that explicit payload
+   reference, to check its shape. ES must not use
    `artifact_digest` as a payload locator by hidden equality.
 
 ## 5. Guardrails for future edits

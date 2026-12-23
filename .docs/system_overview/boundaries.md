@@ -71,17 +71,16 @@ Those absences are current facts, not design commitments.
   artifacts through a designed discoverability surface rather than inheriting
   ARS support tuple grammar as ES public grammar.
 - ES-owned admission, submission, lifecycle projection, runtime-profile, runtime-identity, retained-result, and readiness semantics are defined by this repository's planning and boundary docs.
-- ES Admission Policy Layer v0 is ES-owned final admission policy for ES-bound
-  executions. It is local to ES admission and does not make CP the final ES
-  gate, make IM policy/run/runtime authority, or import CGS `id.conf`,
-  OPA/Rego, a DSL, customer regex config, signed policy bundles, an external
-  policy service, or durable policy-decision storage into ES. The
-  [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
-  accepts three additions, each in its own change: Cedar rules that ES
-  evaluates itself, rules that the owner signs and an ES-owned record of each
-  admission decision. The record is implemented, for v0's decisions
-  (`.docs/execution_lifecycle/contracts.md`, section 5C). The two kinds of
-  rules are not, and an external policy service stays excluded.
+- The owner policy is ES-owned final admission policy for ES-bound executions:
+  Cedar rules that the owner signs and ES evaluates itself
+  (`.docs/execution_lifecycle/contracts.md`, section 5D), under the conditions of
+  the [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record).
+  It is local to ES admission and does not make CP the final ES gate, make IM
+  policy/run/runtime authority, or import CGS `id.conf`, OPA/Rego, customer regex
+  config, customer policy bundles or an external policy service into ES. The
+  owner's private keys stay with the owner: no service holds one, and only the
+  owner's signature brings a rule into ES. The record of each admission decision
+  (section 5C there) is evidence, and ES decides nothing by it.
 - For Workstream C0, ES owns the public admission model, prepare model, submit
   model, Nomad-backed lifecycle projection, retained opaque result bundles,
   runtime-profile compatibility, runtime-boundary handoff semantics, and

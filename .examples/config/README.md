@@ -19,24 +19,11 @@ Use the default ES templates for successful, non-denying paths:
 - `es.operator_and_control_plane.json` is the success-path example that also
   admits the bounded Control Plane caller/profile shape.
 
-Use `es.configured_literal_policy_demo.json` only as the non-default full ES
-config template for the harmless configured-literal admission-policy demo. It
-sets `admission_policy.configured_static_script_literal_deny.mode` to
-`enforce`, includes one safe entry ID, uses
-`static_script_payload_text`, and carries a public inert replace-me literal.
-Replace that placeholder only in the actual ES runtime config used for a
-filmed or local demo. Do not put real/private filming marker values in this
-repository.
+`owner_policy.cedar` is a start for the rules of the owner policy, which says what
+an ES may run. It is a template too: no config names it, and it does nothing until
+the owner has changed it, signed it and installed it with `es policy`
+(`.docs/system_overview/configuration.md`, "The owner policy"). CP may receive and
+render ES admission outcomes, but CP does not define, configure, or supply rules.
 
 Supported-local runs select the ES runtime config through `$ES_CONFIG`. Remote
 Alpha/systemd hosts use `/etc/execution-substrate/es.json`.
-
-The configured-literal demo is a prepare-denial template. It is not the default
-success path, and it should not be copied into the default examples by inertia.
-CP may receive and render ES admission outcomes, but CP does not define,
-configure, or supply ES admission-policy inputs.
-
-This template is not OPA/Rego, a DSL, regex support, a policy bundle, an
-external evaluator, request-supplied policy, CP-supplied policy, or broad
-policy-engine support. The only supported input class for this policy is
-`static_script_payload_text`.

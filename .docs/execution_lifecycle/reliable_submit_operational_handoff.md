@@ -466,8 +466,12 @@ confirmation of that view's trust with EGS inside the deadline below.
 
 - **Admission content** is the normalized trust model, the sequence of the
   v2 trust model that carried it, the provenance verifier (algorithm, key
-  ID, public key) and the built-in policy set a process would use to admit,
-  and the release of the ES build it runs.
+  ID, public key) and the owner policy (`.docs/execution_lifecycle/contracts.md`,
+  section 5D) a process would use to admit, and the release of the ES build it
+  runs. The owner policy is in it as the exact bytes of the document that the
+  owner signed: its rules, its revision and its owner keys. Its signatures are
+  not, because ES verified them before it used the document and they decide
+  nothing about a run.
 - **Release** is the build information Go records in the ES binary
   (`runtime/debug.ReadBuildInfo`, in its text form): the Go version, the main
   package and module, the dependencies and the build settings, which include
@@ -493,12 +497,12 @@ confirmation of that view's trust with EGS inside the deadline below.
   its content has no digest: it cannot commission or advance. A host without
   `/proc/self/exe`, macOS included, gives no build a release. `NewService`
   reads the release once, at start-up; tests supply a fixed one.
-- **Admission digest** is SHA-256 over the label `ESOHADM3` followed by
+- **Admission digest** is SHA-256 over the label `ESOHADM4` followed by
   length-framed fields: the sequenced trust bytes (the v2 trust model's
   signed bytes without its nonce, `.docs/system_overview/contracts.md`
-  section 8), the verifier algorithm, key ID and public key, the number of
-  built-in policies, for each policy its identifier and, for the configured
-  literal-deny policy, every configured entry in order, and last the release.
+  section 8), the verifier algorithm, key ID and public key, the document of the
+  owner policy, and last the release. Content without an owner policy has no
+  digest, as content without a release has none.
 - **Floor** is the sequence of the content's trust and the SHA-256 of its
   sequenced trust bytes. The admission row stores it beside the digest.
 - **Admission generation** is the store counter that starts at 1 and
@@ -509,14 +513,16 @@ confirmation of that view's trust with EGS inside the deadline below.
 - **Fence**: a first-effect cut proceeds only if the presented token equals
   the enabled admission row read under the SQLite writer lock.
 
-The digest covers trust, verifier and policy configuration, and the release
-(`CP-RELEASE` in §8). Two ES builds of different releases present different
+The digest covers trust, verifier, owner policy and the release
+(`CP-RELEASE` in §8). A new revision of the owner policy is other content, also
+when its rules would permit the same: ES takes it at its next start, and the
+domain stays closed to it until the owner advances the domain. Two ES builds of different releases present different
 digests for the same configuration. A process of another release finds the
 enabled row's digest different, so Commission refuses it, and only Advance
 enables the domain for it; the advance fences every process of the earlier
 release at its next first-effect cut. Through the executable's hash the
-digest covers the compiled behaviour of the built-in policies: two
-processes present one digest only when the executables they read at start-up
+digest covers the compiled code that evaluates the rules and makes the fixed
+checks: two processes present one digest only when the executables they read at start-up
 are byte for byte the same.
 It does not cover what the executable reads when it runs and is not ES's
 configuration: a process of the same executable started with another
@@ -536,8 +542,8 @@ again.
 The view of a Service is installed at most once, after startup
 has loaded and verified trust, by Commission or Advance for the domain's
 nonzero installation and epoch. It holds the returned token and deep copies of
-the normalized trust lists, their sequence, provenance verifier key bytes and
-validated built-in policy entries, and the release; the digest is taken over
+the normalized trust lists, their sequence, provenance verifier key bytes, the
+owner policy's document and the release; the digest is taken over
 exactly those retained values, so what is hashed is what is enforced.
 
 Commission and Advance take their trust from a v2 trust model the Service
@@ -581,11 +587,9 @@ confirmation time are held by the admission state package below, not by
 fields of `Service`. The verified trust publication
 is bound to the original Service instance; a copied precommission Service
 cannot borrow it. The retained trust JSON representation must fit the existing
-256 KiB dependency response bound. Nil ordinary evaluator means its
-validated configured default. A nonnil evaluator must be an exact supported
-`admissionPolicySet` whose concrete members are inspected before any call;
-unknown, nested or arbitrary interface implementations cannot run under a
-writer. One Service cannot commission or advance twice, change realm or
+256 KiB dependency response bound. Under a writer, ES evaluates only the rules
+that it reads from the document the view holds, with the same code as the
+ordinary path; there is no evaluator to inject. One Service cannot commission or advance twice, change realm or
 reenable after its local latch. `Service.Initialize` cannot replace trust once
 a view is installed, including a fetch racing commission. An admission that
 accepts newer trust replaces the Service's own trust model, never the view,
@@ -598,7 +602,7 @@ Withdrawal sets the local latch first and then writes the durable row. It
 reports success only when the durable withdrawal is confirmed; a failed or
 unknown write still leaves this process closed. Withdrawal is durable and
 domain-wide, and enabling again requires an advance to new content. Replacing
-trust, verifier, policy or the ES release advances the generation in the same
+trust, verifier, owner policy or the ES release advances the generation in the same
 epoch and does not invalidate any original: a claim the new content allows completes, and a
 claim it denies is refused as denied. None of the three operations may run
 inside a writer turn, and none holds `Service.mu` or the lock of the
@@ -728,12 +732,11 @@ admission digest is computed there, over the content the view holds.
 
 Admission content crosses the package boundary as plain data: the
 normalized trust lists and their sequence, the verifier's algorithm, key ID
-and public key, each selected built-in policy by its identifier with its
-configured entries in order, and the release. It is copied on the way in and on every way out, so no caller
-holds memory that a view enforces. `es/admission` maps its built-in policy
-set to that form and back, and builds the set from the view for every
-evaluation, so what is evaluated is what the digest names. A policy the
-mapping does not know refuses in both directions.
+and public key, the document of the owner policy, and the release. It is copied
+on the way in and on every way out, so no caller
+holds memory that a view enforces. `es/admission` reads the rules from the
+view's document for every evaluation, so what is evaluated is what the digest
+names. A document whose rules cannot be read makes the path unavailable.
 
 Outside the package the following do not compile. A test holds that by
 type-checking each form against the real packages for all three build
@@ -1115,7 +1118,7 @@ or a first-effect cut.
 
 | Cause | Reason | Run disclosed |
 | --- | --- | --- |
-| Retained original: signer not allowed or revoked, artifact revoked, built-in policy denies | `OperationalDenied` | No |
+| Retained original: signer not allowed or revoked, artifact revoked, no rule of the owner policy permits the run, a rule fails on it, or the payload is not a `static-script` ES can run | `OperationalDenied` | No |
 | Retained evidence does not verify under the current verifier | `OperationalDenied`. The original is already authenticated, so this means the verifier was replaced. | No |
 | No view, token not equal to the row, withdrawn, superseded, deadline passed, unsupported required input or missing bounded payload | `OperationalUnavailable` | No |
 | Malformed or contradictory authenticated evidence; an existing original whose realm is not the domain's | `OperationalIntegrity` | No |
@@ -1180,7 +1183,7 @@ withdrawal may remain but grants no sender. The complete
 revision CAS, permanent marker, direct-only one-use sender and no stage
 reattachment remain in force. A withdrawal or advance observed before a cut
 stops its next action; a previous committed write or already-entered I/O
-cannot be retracted. A retry after a changed configured literal policy, artifact revocation or
+cannot be retracted. A retry after a changed owner policy, artifact revocation or
 signer revocation is refused at its first remaining cut, after a committed
 run assignment or intent, without advancing or disclosing the claim. A later
 generation that allows the claim lets a retry complete with exactly one POST,
@@ -1206,25 +1209,26 @@ The maintained proof uses an independently constructed complete signed-v2
 outer wire derived from the published layout, rather than a producer/reader
 round trip as its expected value. Otherwise-valid signed contradictions
 isolate evidence-to-plan/material
-association from signature refusal. An eligible retained cut observes actual
-argv, artifact, profile, payload count and bounded text supplied to the
-selected built-in policy. Two and three Services on one domain, and two
+association from signature refusal. An eligible retained cut observes the run
+that the owner policy is asked about: the caller of the delivery, the artifact
+and its publisher and signer key from the authenticated evidence, and the
+profile and limits of the bound plan. Two and three Services on one domain, and two
 processes on one database, prove the fence, the denial and the later
 completion; a fake signed EGS proves the freshness rules. These are local
 proof obligations, not new authorities or installed consensus claims.
 
 The existing per-instance `operationalAdmissionProofHooks` may carry one
-nil-default `contextObserved` callback for inert test observation. It receives
-only a detached `AdmissionPolicyContext` value with independently cloned argv,
-after retained inputs are complete and immediately before the existing built-in
-`Evaluate` call. It returns no decision and grants no permission, replacement
-evaluator, storage fact or output channel. The nil-default `skew` callback is
+nil-default `asked` callback for inert test observation. It receives a copy of
+the run that the owner policy is about to be asked about. It returns no decision
+and grants no permission, replacement evaluator, storage fact or output channel.
+Of two more, `evaluated` observes the answer and `stricter` can only turn a yes
+into a no. The nil-default `skew` callback is
 the clock seam above. The store's nil-default release proof hook runs after a
 directly acknowledged COMMIT and before the release re-read; it receives only
 the operation and returns nothing. Non-test source configures no proof
 hook. The exact call/read and configuration sites are maintained by typed
-inventories; ordinary admission and the private writer's policy algorithm
-remain unchanged.
+inventories; ordinary admission and the private writer ask the owner policy with
+the same code.
 
 ## 4. Writer turn, sender and results
 

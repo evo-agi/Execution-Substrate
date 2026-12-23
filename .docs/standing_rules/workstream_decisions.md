@@ -166,49 +166,25 @@ Current bounded decision status for Milestone 2C.1:
   grammar and live credential/security fields; logs/result bodies remain
   payload/output surfaces governed by the existing compatibility contract and
   must not be newly sanitized, interpreted, or promoted into authority.
-- C6 is the focused ES Admission Policy Layer v0 slice. It is a Workstream C
-  admission extension, not the Workstream D CGS/EGS policy-language redesign.
-  It adds a small ES-owned, replaceable policy-evaluation seam in the shared
-  `:prepare`/`:submit` admission path and one built-in selected-pattern
-  static-script content policy to prove the seam. That content policy is not
-  protection: it knows two spellings of one command in one file. ES remains
-  the final admission-policy gate for ES-bound executions. Control Plane may
-  later preflight or render ES policy decisions, but CP is not the final ES
-  admission gate. IM remains readiness, provenance, and diagnostics only. C6
-  may read bounded payload bytes during `:prepare` only when an enabled ES
-  admission policy requires the ES-visible static-script text input class, and
-  only through the explicit ARS payload digest relationship already discovered
-  and cross-checked by ES admission. C6 must not add OPA/Rego, Cedar or another
-  DSL, customer regex configuration, CGS `id.conf` reuse, signed policy bundles,
-  an external policy-decision service, durable policy-decision storage, CP
-  prompt/workspace parsing, workspace archive decoding, binary payload
-  inspection, retained bundle scanning, support-bundle scanning, or raw
-  payload/matched-content disclosure. The Workstream D decision record accepts
-  three of these, each in its own change and under its own conditions: Cedar
-  rules, rules the owner signs, and a record of ES's admission decisions. ES
-  has the record, for v0's decisions, and neither kind of rules.
-- The C6 configurable-input follow-up is a bounded slice refinement of ES
-  Admission Policy Layer v0. It may add ES deployment/admin configuration for
-  inputs to built-in ES admission policies only. The follow-up adds the
-  built-in
-  `execution-substrate.admission.configured-static-script-literal-deny/v1`
-  policy with reason code `configured_static_script_content_denied`, safe
-  message `static script content denied by admission policy`, mode `disabled`
-  or `enforce`, safe entry IDs, a bounded list of literal deny entries, and
-  the fixed input class
-  `static_script_payload_text`. These inputs are ES deployment/admin config
-  only; CP does not define or supply them, IM remains readiness/provenance/
-  diagnostics only, and request payloads cannot carry policy entries. This
-  follow-up must not add evaluator injection, OPA/Rego, a DSL, arbitrary
-  regex/glob/shell-expression config, customer-authored policy bundles, an
-  external evaluator service, CGS `id.conf` reuse, user-defined reason codes,
-  user-defined API messages, CP prompt/workspace parsing, workspace archive
-  decoding, binary payload inspection, or raw configured-literal/matched-
-  content disclosure. Denials remain redacted.
+- C6 is ES's admission policy, a Workstream C admission extension, not the
+  Workstream D CGS/EGS policy-language redesign. ES remains the final
+  admission-policy gate for ES-bound executions. Control Plane may later
+  preflight or render ES policy decisions, but CP is not the final ES admission
+  gate. IM remains readiness, provenance, and diagnostics only. C6 began as ES
+  Admission Policy Layer v0: a policy seam with two built-in content policies
+  that compared text in one file of a script. They protected nothing, because
+  other text with the same effect passed, and the owner policy of the Workstream
+  D decision record has replaced them. Outside that decision record's conditions
+  C6 must not add OPA/Rego or another rule language, customer regex
+  configuration, CGS `id.conf` reuse, customer policy bundles, an external
+  policy-decision service, CP prompt/workspace parsing, workspace archive
+  decoding, binary payload inspection, retained bundle scanning, support-bundle
+  scanning, or raw payload disclosure. No check of ES searches the text of a
+  script for bad commands. Denials remain redacted.
 - The C6 workload-grant follow-up is part of Workstream F slice F1: two
   built-in policies read exact-match owner grants from ES deployment/admin
-  configuration, keep every absence listed for the configurable-input
-  follow-up, and cannot be turned off. The network policy is implemented;
+  configuration, take no regex, glob, prefix or Boolean logic, and cannot be
+  turned off, by a rule of the owner policy either. The network policy is implemented;
   the identity policy is not yet implemented. Their contract is section 5B
   of `.docs/execution_lifecycle/contracts.md`.
 - C7 is a docs/static-test-only consolidation checkpoint recorded in
@@ -230,8 +206,7 @@ Current bounded decision status for Milestone 2C.1:
 - ES admission composition remains limited to caller auth/allowlist plus ARS
   discovery/evidence/payload refs, narrow `internal/contracts/evidence`
   execution claims, EGS runtime-trust output, the configured workload-zone
-  Vault runtime-config reference/blob, and the ES-owned Admission Policy Layer
-  v0 seam.
+  Vault runtime-config reference/blob, and the owner policy.
 - `invocation.annotations["execution_substrate.runtime_profile"]`,
   `control-plane-normal-shell/v1`, the current `/execution/...` conventions,
   the current `authority_handoff` vocabulary, the current `outcome_evidence`
@@ -264,14 +239,14 @@ Current bounded planning direction:
 - Future policy-input redesign requires explicit Workstream D follow-up and, if it changes CGS semantics, a versioned CGS contract. D1d does not change CGS v1 authorize behavior, does not implement CGS v2, and does not change EGS, ES admission, Workstream E runtime-config ownership, or Workstream F runtime-identity handoff.
 - The v2 trust model is a behavior-changing slice on the EGS seam, versioned as D1c requires: EGS serves `GET /v2/trust-model` beside the unchanged v1 route, signing the v1 signer and artifact lists, a sequence taken from `publication.update_revision`, and the nonce ES sent with the request (`.docs/system_overview/contracts.md`, section 8). It answers the reliable-submit commissioning prerequisite `CP-ROLLBACK` (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 8). ES reads only it: at startup, for each admission and on its private reliable-submit path. `publication.update_revision` is signed there as the sequence and stays unsigned metadata in the v1 response. Its `v2` versions the trust-model resource and is not the EGS v2 of the Workstream D design. It carries no authorization, runtime-handoff or admission facts, and it leaves with the v1 route when a versioned Workstream D contract replaces EGS's current trust publication.
 - Live trust (backlog SEC-1): each ES admission asks EGS for the v2 trust model and decides under that answer, so a revocation reaches the next admission without an ES restart. ES refuses trust older than its trust floor, the highest sequence it has seen (durable since the next decision); an EGS that does not answer, or an answer ES refuses, refuses the admission with 503 `trust_model_unavailable`. EGS is therefore a dependency of every admission. ES keeps no cache and no timer: a time-to-live of a few seconds would save one loopback request per admission and add a window in which a revoked artifact is still admitted, a clock and cache state (`.docs/system_overview/contracts.md`, section 8).
-- Durable trust floor (reliable-submit wiring PR 7a, backlog RS-2): ES keeps its trust floor in its installation database, `es-state.sqlite3` in `state.dir`, the installation's one control-state database. Today it holds the installation, a random ID and an epoch, the floor and the record of admission decisions (below); further control state of the installation joins it rather than a second store. Every trust read of ES is judged against the floor, and a higher sequence is stored before anything uses it, so a restarted ES does not go back to trust older than any sequence it has seen, and does not start under it. ES never creates the database itself: `es state init` makes it once, and `es state restore` applies the restore rule after a loss or a restore, a new epoch and the floor raised to the higher of the restored floor and the operator's record kept off the host. ES reaches the database only through the Go port `es/controlstate`, whose SQLite backend passes the port's shared conformance tests (`.docs/system_overview/contracts.md`, section 8, "Trust floor"; `.docs/system_overview/configuration.md`, ES, "state").
-- ES policy layer (accepted direction, partly implemented): ES gets an admission policy that the owner sets, in place of ES Admission Policy Layer v0. It needs three things that C6 must not add: rules in the Cedar policy language, rules that the owner signs, and an ES-owned record of each admission decision. Each comes in its own change, contract first, under the conditions below. The record of admission decisions waited for neither of the others: ES has it, and records v0's decisions in it. The first rules that the owner signs may be today's workload grants, unchanged, before any Cedar rule. Today ES has neither Cedar rules nor signed ones: its admission policies are built in, and what the owner sets for them is unsigned ES deployment/admin configuration.
-- Cedar rules: ES evaluates them itself, in its own process, with the Go library `cedar-go`. A rule can only permit, and ES refuses a request that no rule permits. An error in any rule refuses the whole request, because Cedar alone would skip that rule and decide from the others. ES's fixed safety checks stay in Go, and no rule can change one, turn one off or overrule its refusal. The change that brings Cedar rules lists those checks, and v0's two content policies are not among them. Whether the owner writes Cedar or fills in a table that is turned into Cedar is open.
-- Owner-signed rules: ES uses rules only after it has verified the owner's signature on them. No request, caller, publisher or other service can supply, select or change a rule. The signed format and how signed rules reach ES are open.
-- Decision record: ES records every admission decision it makes on a `:prepare` or a `:submit`, each refusal as well as each admit, in its installation database (`.docs/execution_lifecycle/contracts.md`, section 5C). The record is evidence and gives no permission: ES never reads it to admit or refuse a request or to answer a resent one, so a recorded admit permits nothing and no delivery of a keyed submit is judged by it. It says what ES decided and nothing about what the run did afterwards, so it is not a broad ES lifecycle store. That store stays prohibited, and Nomad stays the lifecycle authority. The record never holds a secret, payload text, a configured literal or matched content. ES admits nothing that it cannot record: when an entry cannot be written it answers 503 `decision_record_unavailable`, because an admission without a trace is what the record is there to rule out. ES deletes no entry; the owner reads and trims the record on the host, with ES stopped. A route that serves the record, who else may read it, and a signature of ES over it are open.
-- Cedar rules and reliable submit: the reliable-submit admission content holds the built-in policy set and accepts no other evaluator (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 3, "Admission content, digest, token and view"). The change that brings Cedar rules into ES defines there how they enter that content, so that what is hashed stays what is enforced.
-- Still excluded from ES: an external policy-decision or evaluator service, evaluator injection, OPA/Rego, any language other than Cedar for the rules ES evaluates, CGS `id.conf` reuse, user-defined reason codes and user-defined API messages. The inputs of v0, its literal entries and the workload grants, keep exact matching.
-- Workstream D checkpoint: D0-D1d completed the guardrail/design phase. Workstream D remains open; future EGS versioned contracts and the long-term policy-input model remain reopened seams. The CGS authorize DTO and `id.conf` are not reopened seams: they go with CGS. The ES policy layer above belongs to the policy-input seam, which stays reopened until that layer is implemented.
+- Durable trust floor (reliable-submit wiring PR 7a, backlog RS-2): ES keeps its trust floor in its installation database, `es-state.sqlite3` in `state.dir`, the installation's one control-state database. Today it holds the installation, a random ID and an epoch, the floors, the record of admission decisions and the owner policy (below); further control state of the installation joins it rather than a second store. Every trust read of ES is judged against the floor, and a higher sequence is stored before anything uses it, so a restarted ES does not go back to trust older than any sequence it has seen, and does not start under it. ES never creates the database itself: `es state init` makes it once, and `es state restore` applies the restore rule after a loss or a restore, a new epoch and the floor raised to the higher of the restored floor and the operator's record kept off the host. ES reaches the database only through the Go port `es/controlstate`, whose SQLite backend passes the port's shared conformance tests (`.docs/system_overview/contracts.md`, section 8, "Trust floor"; `.docs/system_overview/configuration.md`, ES, "state").
+- ES policy layer (implemented): ES has an admission policy that the owner sets, the owner policy. It is rules in the Cedar policy language that the owner signs (`.docs/execution_lifecycle/contracts.md`, section 5D), and an ES-owned record of each admission decision (section 5C). It replaced ES Admission Policy Layer v0. The conditions below hold for every later change to it. The workload grants are unsigned ES deployment/admin configuration still. They pick a run's lane and identity, and no grant admits a run that the owner's rules do not permit.
+- Cedar rules: ES evaluates them itself, in its own process, with the Go library `cedar-go`. A rule can only permit, and ES refuses a request that no rule permits. An error in any rule refuses the whole request, because Cedar alone would skip that rule and decide from the others. ES's fixed safety checks stay in Go, and no rule can change one, turn one off or overrule its refusal. Section 5D of the contracts lists those checks. ES asks one question for each effect a run would have, so that silence never grants a network or a mount. ES reads Cedar text and no other form of a rule. Whether the owner writes that text or fills in a table that is turned into it before signing is open, and changes nothing in ES.
+- Owner-signed rules: ES uses rules only after it has verified the owner's signature on them. No request, caller, publisher or other service can supply, select or change a rule. The owner signs one document that holds the rules, the owner's public keys, the installation it is for and the number of the revision, each revision naming the one before it. The owner keeps at least two keys. One signs new rules; a change of the keys needs two, so that one lost or stolen key can be replaced and cannot take over. A policy does not expire. ES never goes back to an older revision. It takes a new one when it starts, from its installation database, where only `es policy install` on ES's host puts one. A way to take one while ES runs is open.
+- Decision record: ES records every admission decision it makes on a `:prepare` or a `:submit`, each refusal as well as each admit, in its installation database (`.docs/execution_lifecycle/contracts.md`, section 5C). The record is evidence and gives no permission: ES never reads it to admit or refuse a request or to answer a resent one, so a recorded admit permits nothing and no delivery of a keyed submit is judged by it. It says what ES decided and nothing about what the run did afterwards, so it is not a broad ES lifecycle store. That store stays prohibited, and Nomad stays the lifecycle authority. The record never holds a secret or payload text. It names the revision of the owner policy and the rules that permitted, and not what they say. ES admits nothing that it cannot record: when an entry cannot be written it answers 503 `decision_record_unavailable`, because an admission without a trace is what the record is there to rule out. ES deletes no entry; the owner reads and trims the record on the host, with ES stopped. A route that serves the record, who else may read it, and a signature of ES over it are open.
+- Cedar rules and reliable submit: the reliable-submit admission content holds the exact bytes of the owner policy's document and takes no other evaluator (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 3, "Admission content, digest, token and view"), so that what is hashed is what is enforced. Another revision is other content, and the owner advances the domain to it.
+- Still excluded from ES: an external policy-decision or evaluator service, evaluator injection, OPA/Rego, any language other than Cedar for the rules ES evaluates, CGS `id.conf` reuse, user-defined reason codes and user-defined API messages. The workload grants keep exact matching.
+- Workstream D checkpoint: D0-D1d completed the guardrail/design phase. Workstream D remains open; future EGS versioned contracts and the long-term policy-input model remain reopened seams. The CGS authorize DTO and `id.conf` are not reopened seams: they go with CGS. The ES policy layer above belongs to the policy-input seam: what it says is settled, and what its points call open stays open.
 - Those remaining D seams are non-blocking follow-ups for Workstream E planning. No D2 behavior-changing slice is required before Workstream E planning.
 - D1 does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff.
 
