@@ -1207,11 +1207,16 @@ func (fixture *retainedResultPublicationFixture) writeFinal(t *testing.T, payloa
 
 func TestResultBundleEntryNameRejectsPathTraversal(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "result")
-	outside := filepath.Join(filepath.Dir(root), "escape.txt")
-
-	_, err := resultBundleEntryName(root, outside)
-	if err == nil || !strings.Contains(err.Error(), "escapes result directory") {
-		t.Fatalf("expected path traversal rejection, got %v", err)
+	for name, path := range map[string]string{
+		"outside": filepath.Join(filepath.Dir(root), "escape.txt"),
+		"root":    root,
+		"parent":  filepath.Dir(root),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := resultBundleEntryName(root, path); err == nil || !strings.Contains(err.Error(), "escapes result directory") {
+				t.Fatalf("expected path traversal rejection, got %v", err)
+			}
+		})
 	}
 }
 
@@ -1226,6 +1231,9 @@ func TestRetainedResultCustodyRefusesConfiguredRootReplacementBeforeRead(t *test
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(resultsRoot, runID, resultBundleFileName), []byte("retained"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(resultsRoot, runID, retainedResultRecordFileName), []byte("record"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	owner, err := executionPlatformStateOwnerFromPath(resultsRoot)
@@ -1246,6 +1254,9 @@ func TestRetainedResultCustodyRefusesConfiguredRootReplacementBeforeRead(t *test
 	}
 	if payload, _, err := directory.readRegularFile(resultBundleFileName); err == nil {
 		t.Fatalf("retained-result read accepted replaced configured root: %q", payload)
+	}
+	if record, _, err := directory.readRetainedResultRecordBytes(); err == nil {
+		t.Fatalf("retained-result record read accepted replaced configured root: %q", record)
 	}
 	if entries, err := os.ReadDir(resultsRoot); err != nil || len(entries) != 0 {
 		t.Fatalf("replacement results root was changed: entries=%v err=%v", entries, err)
@@ -1355,11 +1366,13 @@ func TestResolvedPlanCustodyRepairResultReadRejectsBundleLinkAndMarkerModeWithou
 		}
 		beforeChange := resultMetadataChangeTime(t, before)
 		wrongOwner := executionPlatformStateOwner{UID: os.Getuid() + 1, GID: os.Getgid()}
-		if directory, exists, err := openRetainedResultDirectory(root, runID, wrongOwner, false); err == nil || exists || directory != nil {
-			if directory != nil {
-				_ = directory.close()
+		for _, owner := range []executionPlatformStateOwner{wrongOwner, {UID: os.Getuid(), GID: os.Getgid() + 1}} {
+			if directory, exists, err := openRetainedResultDirectory(root, runID, owner, false); err == nil || exists || directory != nil {
+				if directory != nil {
+					_ = directory.close()
+				}
+				t.Fatalf("existing result directory owner mismatch was accepted: exists=%v err=%v", exists, err)
 			}
-			t.Fatalf("existing result directory owner mismatch was accepted: exists=%v err=%v", exists, err)
 		}
 		after, err := os.Lstat(runPath)
 		if err != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() || resultMetadataChangeTime(t, after) != beforeChange {
@@ -1436,10 +1449,13 @@ func TestRetainedResultRoutesRejectRootOverlapBeforeAnyResultMutation(t *testing
 	if err := os.Mkdir(results, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	service := &Service{cfg: esconfig.Config{Execution: esconfig.ExecutionConfig{
-		StagingRootDir: root,
-		ResultsRootDir: results,
-	}}}
+	service := &Service{
+		cfg: esconfig.Config{Execution: esconfig.ExecutionConfig{
+			StagingRootDir: root,
+			ResultsRootDir: results,
+		}},
+		resultAuth: syntheticResultAuthenticator(),
+	}
 	locator := newExecutionLocatorFromRunID("run-0123456789abcdef")
 	if retained, err := service.retainTerminalResult(locator, testRunSubmitter); err == nil || retained {
 		t.Fatalf("overlapping roots were not refused before retention: retained=%t err=%v", retained, err)
@@ -2049,5 +2065,212 @@ func TestIntegratedAuthenticatedRetentionPrivacyAndNoRepair(t *testing.T) {
 				t.Fatalf("unsafe or missing retention event %q", captured.String())
 			}
 		})
+	}
+}
+
+func TestResultReportsNomadFailureAndUsesTerminalAllocationObservation(t *testing.T) {
+	jobPath := "/v1/job/exec-run-0123456789abcdef"
+	for _, test := range []struct {
+		name        string
+		job         string
+		allocations string
+		allocation  string
+		wantStatus  int
+		wantCode    string
+	}{
+		{"job lookup failure", "", "", "", http.StatusServiceUnavailable, codeExecutionRuntimeUnavailable},
+		{"terminal allocation", `{"ID":"exec-run-0123456789abcdef","Status":"running",` + testSubmitterJobMeta + `}`, `[{"ID":"alloc-1","ModifyIndex":1}]`, `{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead"}}}`, http.StatusNotFound, codeResultNotFound},
+		{"padded terminal status", `{"ID":"exec-run-0123456789abcdef","Status":" dead ",` + testSubmitterJobMeta + `}`, `[]`, "", http.StatusNotFound, codeResultNotFound},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service, locator, _ := newResultTestService(t)
+			service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case test.job == "":
+					http.Error(w, "unavailable", http.StatusBadGateway)
+				case r.URL.Path == jobPath:
+					_, _ = w.Write([]byte(test.job))
+				case r.URL.Path == jobPath+"/allocations":
+					_, _ = w.Write([]byte(test.allocations))
+				case test.allocation != "" && r.URL.Path == "/v1/allocation/alloc-1":
+					_, _ = w.Write([]byte(test.allocation))
+				default:
+					t.Errorf("unexpected Nomad path %q", r.URL.Path)
+				}
+			}))
+			bundle, publicErr := service.Result(testCallerContext(), locator.RunID)
+			if publicErr == nil || publicErr.Status != test.wantStatus || publicErr.Code != test.wantCode || publicErr.Message == "" || len(bundle.Payload) != 0 {
+				t.Fatalf("result error = %+v bundle=%q, want %d %s", publicErr, bundle.Payload, test.wantStatus, test.wantCode)
+			}
+		})
+	}
+}
+
+func TestRetainTerminalResultWithNoResultOutputIsNoResult(t *testing.T) {
+	runID := "run-0123456789abcdef"
+	for _, test := range []struct {
+		name      string
+		prepare   func(t *testing.T, service *Service, layout executionPackageLayout)
+		wantError bool
+	}{
+		{"no result directory", func(t *testing.T, service *Service, layout executionPackageLayout) {
+			custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, runID)
+			_ = custody.close()
+		}, false},
+		{"empty result directory", func(t *testing.T, service *Service, layout executionPackageLayout) {
+			custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, runID)
+			if err := custody.ensureDirectory(executionRunStageDirName+"/"+executionResultStageDirName, stableStageDirMode); err != nil {
+				t.Fatal(err)
+			}
+			_ = custody.close()
+		}, false},
+		{"staging root absent", func(t *testing.T, service *Service, layout executionPackageLayout) {
+			if err := os.Remove(service.cfg.Execution.StagingRootDir); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"unreadable stage run", func(t *testing.T, service *Service, layout executionPackageLayout) {
+			custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, runID)
+			if err := custody.writeFile("run/result/summary.txt", []byte("ok\n"), stableStageFileMode); err != nil {
+				t.Fatal(err)
+			}
+			_ = custody.close()
+			requireChmod000ReadDenied(t, layout.stageRootDir)
+		}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service, locator, layout := newResultTestService(t)
+			test.prepare(t, service, layout)
+			retained, err := service.retainTerminalResult(locator, testRunSubmitter)
+			if test.wantError {
+				if err == nil || retained {
+					t.Fatalf("unreadable stage treated as no result: retained=%t err=%v", retained, err)
+				}
+				return
+			}
+			if err != nil || retained {
+				t.Fatalf("missing output was not clean no-result: retained=%t err=%v", retained, err)
+			}
+			if _, statErr := os.Lstat(service.retainedResultBundlePath(locator)); !os.IsNotExist(statErr) {
+				t.Fatalf("no-result retention created bundle: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestReadRetainedResultBundleRejectsInvalidPairFileWithoutCounterpart(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		breakPair func(*Service, executionLocator)
+	}{
+		{"invalid final alone", func(service *Service, locator executionLocator) {
+			_ = os.Remove(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName))
+			_ = os.Chmod(service.retainedResultBundlePath(locator), 0o644)
+		}},
+		{"invalid record alone", func(service *Service, locator executionLocator) {
+			_ = os.Remove(service.retainedResultBundlePath(locator))
+			_ = os.Chmod(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName), 0o644)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service, locator, _ := newResultTestService(t)
+			writeRetainedResultBundleBytes(t, service, locator, []byte("invalid pair"))
+			test.breakPair(service, locator)
+			bundle, ok, publicErr := service.readRetainedResultBundle(locator, testRunSubmitter)
+			if publicErr == nil || publicErr.Status != http.StatusConflict || publicErr.Code != codeResultUnavailable || ok || len(bundle.Payload) != 0 {
+				t.Fatalf("invalid pair treated as no pair: bundle=%q ok=%t err=%+v", bundle.Payload, ok, publicErr)
+			}
+		})
+	}
+}
+
+func TestRetainedResultCustodyRefusesRunDirectoryReplacementBeforeRead(t *testing.T) {
+	service, locator, _ := newResultTestService(t)
+	writeRetainedResultBundleBytes(t, service, locator, []byte("retained"))
+	owner := executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}
+	directory, exists, err := openRetainedResultDirectory(service.cfg.Execution.ResultsRootDir, locator.RunID, owner, false)
+	if err != nil || !exists {
+		t.Fatalf("open retained result custody: exists=%t err=%v", exists, err)
+	}
+	defer directory.close()
+	runPath := service.retainedResultRunDir(locator)
+	if err := os.Rename(runPath, runPath+"-displaced"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(runPath, retainedResultRunDirMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(runPath, retainedResultRunDirMode); err != nil {
+		t.Fatal(err)
+	}
+	if payload, _, err := directory.readRegularFile(resultBundleFileName); err == nil {
+		t.Fatalf("retained-result read accepted replaced run directory: %q", payload)
+	}
+}
+
+func TestRetainedResultStatRulesRejectEachUnsafeField(t *testing.T) {
+	directory := &retainedResultDirectory{rootIdentity: custodyIdentity{Device: 77}, owner: executionPlatformStateOwner{UID: 4242, GID: 4343}}
+	good := unix.Stat_t{Dev: 77, Ino: 9, Mode: unix.S_IFREG | 0o600, Nlink: 1, Uid: 4242, Gid: 4343, Size: 17}
+	for _, test := range []struct {
+		name   string
+		change func(*unix.Stat_t)
+	}{
+		{"directory", func(stat *unix.Stat_t) { stat.Mode = unix.S_IFDIR | 0o600 }},
+		{"second link", func(stat *unix.Stat_t) { stat.Nlink = 2 }},
+		{"another device", func(stat *unix.Stat_t) { stat.Dev = 78 }},
+		{"another owner", func(stat *unix.Stat_t) { stat.Uid++ }},
+		{"another group", func(stat *unix.Stat_t) { stat.Gid++ }},
+		{"another mode", func(stat *unix.Stat_t) { stat.Mode = unix.S_IFREG | 0o640 }},
+		{"negative size", func(stat *unix.Stat_t) { stat.Size = -1 }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stat := good
+			test.change(&stat)
+			if err := directory.validateRetainedResultStat(stat, retainedResultBundleFileMode); err == nil {
+				t.Fatal("unsafe committed result file stat was accepted")
+			}
+			if err := directory.validateRetainedResultRegularStat(stat); err == nil {
+				t.Fatal("unsafe response result file stat was accepted")
+			}
+		})
+	}
+}
+
+func TestRetainedResultDirectoryFileRulesRejectEachUnsafeFile(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(directory *retainedResultDirectory, path string) error
+	}{
+		{"hard link", func(directory *retainedResultDirectory, path string) error { return os.Link(path, path+".link") }},
+		{"wrong mode", func(directory *retainedResultDirectory, path string) error { return os.Chmod(path, 0o644) }},
+		{"not regular", func(directory *retainedResultDirectory, path string) error {
+			return errors.Join(os.Remove(path), unix.Mkfifo(path, 0o600), os.Chmod(path, 0o600))
+		}},
+		{"other device", func(directory *retainedResultDirectory, path string) error {
+			directory.rootIdentity.Device++
+			return nil
+		}},
+		{"other owner", func(directory *retainedResultDirectory, path string) error { directory.owner.UID++; return nil }},
+		{"other group", func(directory *retainedResultDirectory, path string) error { directory.owner.GID++; return nil }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			directory, runPath := newRetainedResultDirectoryFixture(t)
+			path := filepath.Join(runPath, resultBundleFileName)
+			if err := os.WriteFile(path, []byte("bundle"), retainedResultBundleFileMode); err != nil {
+				t.Fatal(err)
+			}
+			if err := test.change(directory, path); err != nil {
+				t.Fatal(err)
+			}
+			if exists, err := directory.regularFileExists(resultBundleFileName, retainedResultBundleFileMode); err == nil || exists {
+				t.Fatalf("unsafe result file accepted: exists=%t err=%v", exists, err)
+			}
+		})
+	}
+}
+
+func TestAllocationTerminalTreatsNilAllocationAsNonTerminal(t *testing.T) {
+	if allocationTerminal(nil) {
+		t.Fatal("nil allocation was reported terminal")
 	}
 }
