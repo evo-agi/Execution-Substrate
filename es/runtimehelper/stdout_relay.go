@@ -329,14 +329,30 @@ func writeStdoutRecord(platformDir string, record runlog.Record) error {
 	}
 	path := filepath.Join(platformDir, runlog.RecordFileName)
 	temporaryPath := path + ".tmp"
-	if err := os.WriteFile(temporaryPath, append(content, '\n'), markerFileMode); err != nil {
+	// A supervisor that was killed can have left this.
+	if err := os.Remove(temporaryPath); err != nil && !isNotExist(err) {
 		return err
 	}
-	if err := os.Lchown(temporaryPath, targetUID, targetGID); err != nil {
-		return err
-	}
-	if err := os.Chmod(temporaryPath, markerFileMode); err != nil {
+	if err := writeNewFile(temporaryPath, append(content, '\n'), markerFileMode, targetUID, targetGID); err != nil {
 		return err
 	}
 	return os.Rename(temporaryPath, path)
+}
+
+// writeNewFile creates a file with this content, mode and owner. It fails when
+// anything has the file's name already.
+func writeNewFile(path string, content []byte, mode os.FileMode, uid int, gid int) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, mode)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(content)
+	if err == nil {
+		err = file.Chown(uid, gid)
+	}
+	if err == nil {
+		// The umask can have taken something from the mode.
+		err = file.Chmod(mode)
+	}
+	return errors.Join(err, file.Close())
 }
