@@ -273,12 +273,17 @@ func (d *Door) prepare(ctx context.Context, w http.ResponseWriter, r *http.Reque
 // says otherwise.
 func (d *Door) pass(ctx context.Context, w answerWriter, r *http.Request, request *spend.Request, order order) {
 	outcome := spend.Outcome{Charge: order.reservation}
+	var meter *anthropicmessages.Meter // of an answer that can say what it costs
 	settled := false
 	settle := func() {
-		if !settled {
-			settled = true
-			request.End(outcome)
+		if settled {
+			return
 		}
+		settled = true
+		if meter != nil {
+			price(&outcome, order, meter.Reading(), request.Allowance().Run.ID)
+		}
+		request.End(outcome)
 	}
 	defer settle()
 
@@ -313,16 +318,19 @@ func (d *Door) pass(ctx context.Context, w answerWriter, r *http.Request, reques
 	}
 	w.WriteHeader(answer.StatusCode)
 
-	meter := anthropicmessages.NewMeter(order.model)
+	if answer.StatusCode == http.StatusOK {
+		meter = anthropicmessages.NewMeter(order.model)
+	}
 	piece := make([]byte, 32<<10)
 	for {
-		n, readErr := answer.Body.Read(piece)
+		n, err := answer.Body.Read(piece)
 		outcome.Bytes += int64(n)
-		_, _ = meter.Write(piece[:n])
+		if meter != nil {
+			_, _ = meter.Write(piece[:n])
+		}
 		// The cost is settled before the run sees the end of the answer, so
 		// the money is back when it asks again.
-		if !settled && answer.StatusCode == http.StatusOK && (meter.Complete() || readErr != nil) {
-			price(&outcome, order, meter.Reading(), request.Allowance().Run.ID)
+		if err != nil || meter != nil && meter.Complete() {
 			settle()
 		}
 		if n > 0 {
@@ -331,19 +339,16 @@ func (d *Door) pass(ctx context.Context, w answerWriter, r *http.Request, reques
 				writeErr = w.control.Flush()
 			}
 			if writeErr != nil {
-				if !settled && answer.StatusCode == http.StatusOK {
-					price(&outcome, order, meter.Reading(), request.Allowance().Run.ID)
-				}
-				// The run is gone. This drops its connection.
-				panic(http.ErrAbortHandler)
+				err = writeErr
 			}
 		}
-		if readErr == io.EOF {
+		if err == io.EOF {
 			return
 		}
-		if readErr != nil {
-			log.Printf("mags: the answer of %s broke off: %v", anthropicmessages.API, readErr)
-			// The run must not take a part of the answer for all of it.
+		if err != nil {
+			log.Printf("mags: an answer of %s did not pass whole: %v", anthropicmessages.API, err)
+			// The run must not take a part of the answer for all of it. This
+			// drops its connection.
 			panic(http.ErrAbortHandler)
 		}
 	}

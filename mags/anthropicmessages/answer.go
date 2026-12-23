@@ -251,9 +251,7 @@ func (m *Meter) expect(name string, value json.RawMessage, known ...string) {
 
 // doubt notes a part of the usage that MAGS cannot turn into a cost.
 func (m *Meter) doubt(name string) {
-	if m.unclear == "" {
-		m.unclear = fmt.Sprintf("the answer has a usage field that MAGS cannot read: %.64q", name)
-	}
+	m.unclear = fmt.Sprintf("the answer has a usage field that MAGS cannot read: %.64q", name)
 }
 
 // surprise notes a price that the table does not hold. name is one of this

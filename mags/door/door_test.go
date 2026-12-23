@@ -1032,7 +1032,7 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 				panic(http.ErrAbortHandler)
 			})
 			hello(f)
-		}, []string{"a request of " + runID + " is charged in full: the answer broke off", "the answer of anthropic-messages broke off: "}},
+		}, []string{"a request of " + runID + " is charged in full: the answer broke off", "an answer of anthropic-messages did not pass whole: unexpected EOF"}},
 		{"an unknown price", func(f *fixture) {
 			f.answerWith(streams(strings.Replace(startEvent, model, "claude-opus-5-6", 1) + deltaEvent + stopEvent))
 			hello(f)
