@@ -2,9 +2,10 @@ package scripts_test
 
 // Tests that the Remote Alpha root helpers refuse a planted output folder
 // before they write anything into it. TestRemoteAlphaRootHelperRefusesPlantedArtifactFolder
-// covers the runtime identity summary; the table below covers the other
-// scripts that carry the check, each run through the part of the script that
-// uses its output path.
+// covers the runtime identity summary and scripts/remote_alpha_deploy_es_binaries.sh
+// (TestRemoteAlphaESBinaryDeploymentApplyChecksItsFoldersBeforeItWrites); the
+// table below covers eleven other scripts that carry the check, each run
+// through the part of the script that uses its output path.
 
 import (
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -39,6 +41,14 @@ func remoteAlphaOutputDirNames(t *testing.T, dir string) []string {
 		names = append(names, entry.Name())
 	}
 	return names
+}
+
+func requireRemoteAlphaOutputDirOnlyRefusal(t *testing.T, output string) {
+	t.Helper()
+	trimmed := strings.TrimSpace(output)
+	if strings.Contains(trimmed, "\n") || !strings.HasPrefix(trimmed, "remote alpha output folder: ") {
+		t.Fatalf("expected only the output folder refusal, got:\n%s", output)
+	}
 }
 
 func TestRemoteAlphaOutputDirRootHelpersRefusePlantedOutputFolder(t *testing.T) {
@@ -212,6 +222,7 @@ exec /usr/bin/id "$@"
 
 					output, err := tc.run(t, fakeBin, outputPath)
 					requireRemoteAlphaOutputDirRefusal(t, output, err, planted, want)
+					requireRemoteAlphaOutputDirOnlyRefusal(t, output)
 					if len(tc.forbid) > 0 {
 						assertContainsNone(t, "refusal output", output, tc.forbid...)
 					}
