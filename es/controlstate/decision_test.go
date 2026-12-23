@@ -112,7 +112,7 @@ func (c recordConformance) run(t *testing.T) {
 			if got.Hash != sha256.Sum256(got.Entry) {
 				t.Fatalf("entry %d has the hash %x", i+1, got.Hash)
 			}
-			start := fmt.Sprintf(`{"schema":{"name":"execution-substrate.admission-decision","version":"v1"},"sequence":%d,"previous":"sha256:%x","installation":{"id":"%x","epoch":1},"time":"`,
+			start := fmt.Sprintf(`{"schema":{"name":"execution-substrate.admission-decision","version":"v2"},"sequence":%d,"previous":"sha256:%x","installation":{"id":"%x","epoch":1},"time":"`,
 				i+1, previous, installation.ID)
 			if !strings.HasPrefix(string(got.Entry), start) {
 				t.Fatalf("entry %d is %s, want it to start with %s", i+1, got.Entry, start)
@@ -165,8 +165,8 @@ func (c recordConformance) run(t *testing.T) {
 		}
 		admit, refusal := admitted("run-0000000000000001"), refused("artifact_revoked")
 		for name, decision := range map[string]Decision{
-			"no operation":               with(admit, func(d *Decision) { d.Operation = "" }),
-			"another operation":          with(admit, func(d *Decision) { d.Operation = "cancel" }),
+			"no operation":               with(refusal, func(d *Decision) { d.Operation = "" }),
+			"another operation":          with(refusal, func(d *Decision) { d.Operation = "cancel" }),
 			"no outcome":                 with(admit, func(d *Decision) { d.Outcome = "" }),
 			"another outcome":            with(refusal, func(d *Decision) { d.Outcome = "defer" }),
 			"an admit with a stage":      with(admit, func(d *Decision) { d.Stage = "artifact" }),
@@ -180,7 +180,10 @@ func (c recordConformance) run(t *testing.T) {
 			"an unknown with no answer":  with(admit, func(d *Decision) { d.Outcome, d.Stage = DecisionUnknown, "nomad_register" }),
 			"too long":                   with(admit, func(d *Decision) { d.Caller = strings.Repeat("x", MaxDecisionBytes) }),
 		} {
-			if _, _, err := record.AppendDecision(ctx, decision); err == nil || errors.Is(err, ErrCommitUnknown) {
+			_, _, err := record.AppendDecision(ctx, decision)
+			if err == nil || errors.Is(err, ErrCommitUnknown) {
+				t.Errorf("%s: %v", name, err)
+			} else if name == "too long" && !strings.HasSuffix(err.Error(), " bytes long, and the record takes at most 32768") {
 				t.Errorf("%s: %v", name, err)
 			}
 		}
@@ -189,7 +192,9 @@ func (c recordConformance) run(t *testing.T) {
 		}
 		unknown := with(admit, func(d *Decision) { d.Outcome, d.Stage, d.Answer = DecisionUnknown, "nomad_register", refusal.Answer })
 		prepared := with(admit, func(d *Decision) { d.Operation, d.Run = DecisionPrepare, nil })
-		for _, decision := range []Decision{admit, unknown, prepared, refusal} {
+		refusedSubmit := with(refusal, func(d *Decision) { d.Operation = DecisionSubmit })
+		refusedRun := with(refusedSubmit, func(d *Decision) { d.Run = admit.Run })
+		for _, decision := range []Decision{admit, unknown, prepared, refusal, refusedSubmit, refusedRun} {
 			appendTo(t, record, decision)
 		}
 		// The longest entry is stored: the bound is the length, not less.
@@ -239,15 +244,29 @@ func (c recordConformance) run(t *testing.T) {
 		}
 	})
 
-	t.Run("a context that has ended stores nothing", func(t *testing.T) {
+	t.Run("a context that has ended stores, reads and removes nothing", func(t *testing.T) {
 		record, _ := c.open(t)
 		ended, cancel := context.WithCancel(ctx)
 		cancel()
 		if _, _, err := record.AppendDecision(ended, refused("artifact_revoked")); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("append on an ended context: %v", err)
 		}
-		if stored := appendTo(t, record, refused("artifact_revoked")); stored.Sequence != 1 {
-			t.Fatalf("the next entry is %d", stored.Sequence)
+		first := appendTo(t, record, refused("artifact_revoked"))
+		if first.Sequence != 1 {
+			t.Fatalf("the next entry is %d", first.Sequence)
+		}
+		appendTo(t, record, refused("artifact_revoked"))
+		if _, err := record.DecisionRange(ended); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("range on an ended context: %v", err)
+		}
+		if err := record.Decisions(ended, 0, func(StoredDecision) error { return errors.New("an entry was read") }); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("read on an ended context: %v", err)
+		}
+		if _, err := record.TrimDecisions(ended, 1, first.Hash); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("trim on an ended context: %v", err)
+		}
+		if got := sequencesOf(decisionsOf(t, record, 0)); got != "1 2" {
+			t.Errorf("the record has the entries %q", got)
 		}
 	})
 
@@ -304,14 +323,16 @@ func TestAnEntryIsWrittenInTheDocumentedFormat(t *testing.T) {
 			Publisher: "spiffe://example.org/publisher", SignerKeyID: "ags-key-1", NetworkAccess: true},
 		Mounts:         []DecisionArtifact{{Digest: digest("4"), EvidenceDigest: digest("5")}},
 		RuntimeProfile: "default-static-script/v1",
-		Trust:          &DecisionTrust{Sequence: 12, ListsDigest: digest("6")},
-		Config:         &DecisionConfig{Digest: digest("7")},
-		Release:        &DecisionRelease{Revision: strings.Repeat("8", 40), Executable: digest("9")},
+		Policy: &DecisionPolicy{Revision: 3, Digest: digest("a"), Permits: []DecisionPermit{
+			{Effect: "run", Rules: []string{"r1", "r2"}, MoreRules: 4}, {Effect: "mount", Mount: digest("4"), Rules: []string{"r3"}}}},
+		Trust:   &DecisionTrust{Sequence: 12, ListsDigest: digest("6")},
+		Config:  &DecisionConfig{Digest: digest("7")},
+		Release: &DecisionRelease{Revision: strings.Repeat("8", 40), Executable: digest("9")},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"schema":{"name":"execution-substrate.admission-decision","version":"v1"},"sequence":7,` +
+	want := `{"schema":{"name":"execution-substrate.admission-decision","version":"v2"},"sequence":7,` +
 		`"previous":"sha256:01` + strings.Repeat("0", 60) + `02",` +
 		`"installation":{"id":"ab` + strings.Repeat("0", 60) + `cd","epoch":2},"time":"2026-12-24T15:04:05.006Z",` +
 		`"operation":"submit","outcome":"refuse","stage":"trust_recheck",` +
@@ -321,7 +342,9 @@ func TestAnEntryIsWrittenInTheDocumentedFormat(t *testing.T) {
 		`"artifact":{"digest":"` + digest("2") + `","evidence_digest":"` + digest("3") + `","type":"static-script",` +
 		`"publisher":"spiffe://example.org/publisher","signer_key_id":"ags-key-1","network_access":true},` +
 		`"mounts":[{"digest":"` + digest("4") + `","evidence_digest":"` + digest("5") + `"}],` +
-		`"runtime_profile":"default-static-script/v1","trust":{"sequence":12,"lists_digest":"` + digest("6") + `"},` +
+		`"runtime_profile":"default-static-script/v1",` +
+		`"policy":{"revision":3,"digest":"` + digest("a") + `","permits":[{"effect":"run","rules":["r1","r2"],"more_rules":4},` +
+		`{"effect":"mount","mount":"` + digest("4") + `","rules":["r3"]}]},"trust":{"sequence":12,"lists_digest":"` + digest("6") + `"},` +
 		`"config":{"digest":"` + digest("7") + `"},"release":{"revision":"` + strings.Repeat("8", 40) + `","executable":"` + digest("9") + `"}}`
 	if string(full) != want {
 		t.Fatalf("the entry is\n%s\nwant\n%s", full, want)
@@ -330,7 +353,7 @@ func TestAnEntryIsWrittenInTheDocumentedFormat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want = `{"schema":{"name":"execution-substrate.admission-decision","version":"v1"},"sequence":1,` +
+	want = `{"schema":{"name":"execution-substrate.admission-decision","version":"v2"},"sequence":1,` +
 		`"previous":"sha256:` + strings.Repeat("0", 64) + `",` +
 		`"installation":{"id":"ab` + strings.Repeat("0", 60) + `cd","epoch":2},"time":"2026-12-24T15:04:05.006Z",` +
 		`"operation":"prepare","outcome":"admit","request":{}}`
@@ -346,8 +369,8 @@ func TestParseDigestReadsOnlyWhatDigestTextWrites(t *testing.T) {
 		t.Fatalf("ParseDigest(%s) = %x, %v", text, got, err)
 	}
 	for _, other := range []string{"", "sha256:", text[7:], "SHA256:" + text[7:], strings.ToUpper(text), text + "00", text[:len(text)-2], text + " ", "sha512:" + text[7:], text[:len(text)-1] + "g"} {
-		if got, err := ParseDigest(other); err == nil {
-			t.Errorf("ParseDigest(%q) = %x", other, got)
+		if got, err := ParseDigest(other); err == nil || err.Error() != fmt.Sprintf("%q is not a digest written as sha256: and 64 lowercase hexadecimal digits", other) {
+			t.Errorf("ParseDigest(%q) = %x, %v", other, got, err)
 		}
 	}
 }
@@ -457,8 +480,16 @@ func TestOpenRefusesARecordWhoseChainIsBroken(t *testing.T) {
 		{"a first entry that names one before it", 1, replaced("sha256:0", "sha256:1"), "entry 1 of the record of admission decisions names an entry before the first"},
 		{"an entry that names a digest in capitals", 3, func(entry string) string { return strings.Replace(entry, "sha256:", "SHA256:", 1) }, "entry 3 of the record of admission decisions names no entry before it"},
 		{"an entry with another sequence", 3, replaced(`"sequence":3`, `"sequence":4`), "entry 3 of the record of admission decisions does not begin as one"},
-		{"an entry of another schema", 3, replaced(`"version":"v1"`, `"version":"v2"`), "entry 3 of the record of admission decisions does not begin as one"},
+		// Databases of format 2 took entries of the version before.
+		{"control: an entry of version v1", 3, replaced(`"version":"v2"`, `"version":"v1"`), ""},
+		{"an entry of a later version", 3, replaced(`"version":"v2"`, `"version":"v3"`), "entry 3 of the record of admission decisions does not begin as one"},
 		{"an entry cut short", 3, func(entry string) string { return entry[:120] }, "entry 3 of the record of admission decisions does not begin as one"},
+		{"an entry cut right after the digest it names", 3, func(entry string) string {
+			return entry[:strings.Index(entry, "sha256:")+len("sha256:")+64]
+		}, "entry 3 of the record of admission decisions is of another installation"},
+		{"an entry cut right after its epoch", 3, func(entry string) string {
+			return entry[:strings.Index(entry, `},"time":"`)]
+		}, "entry 3 of the record of admission decisions names an epoch out of order"},
 		{"an entry of another installation", 3, func(entry string) string {
 			at := strings.Index(entry, `"id":"`) + len(`"id":"`)
 			return entry[:at] + strings.Repeat("e", 64) + entry[at+64:]
@@ -489,7 +520,7 @@ func TestOpenRefusesARecordWhoseChainIsBroken(t *testing.T) {
 				}
 				return
 			}
-			if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), test.want) {
+			if !errors.Is(err, ErrCorrupt) || !strings.HasPrefix(err.Error(), ErrCorrupt.Error()+": "+test.want) {
 				t.Fatalf("open: %v, want ErrCorrupt saying %q", err, test.want)
 			}
 		})
@@ -505,7 +536,7 @@ func TestOpenRefusesARecordWhoseChainIsBroken(t *testing.T) {
 			t.Fatal(err)
 		}
 		withoutTriggers(t, dir, `DELETE FROM es_decision WHERE sequence = 3`)
-		if _, err := Open(ctx, dir); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "goes from entry 2 to entry 4") {
+		if _, err := Open(ctx, dir); !errors.Is(err, ErrCorrupt) || err.Error() != ErrCorrupt.Error()+": the record of admission decisions goes from entry 2 to entry 4" {
 			t.Fatalf("open: %v", err)
 		}
 	})
@@ -528,6 +559,20 @@ func TestARestoreKeepsTheRecordAndLaterEntriesNameTheNewEpoch(t *testing.T) {
 	entries := decisionsOf(t, store, 0)
 	if len(entries) != 2 || !strings.Contains(string(entries[0].Entry), `"epoch":1},`) || !strings.Contains(string(entries[1].Entry), `"epoch":2},`) {
 		t.Fatalf("the entries around a restore are %+v", entries)
+	}
+	// An epoch of two digits reads back as well.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 8 {
+		if _, _, _, err := Restore(context.Background(), dir, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store = openAt(t, dir)
+	appendTo(t, store, refused("tenth"))
+	if entries := decisionsOf(t, store, 2); len(entries) != 1 || !strings.Contains(string(entries[0].Entry), `"epoch":10},`) {
+		t.Fatalf("the entry of the tenth epoch is %+v", entries)
 	}
 }
 
@@ -632,14 +677,7 @@ func TestAfterACrashTheRecordHoldsEveryEntryReportedStored(t *testing.T) {
 // admission decisions: the installation at epoch 3 and the trust floor at 41.
 func formatOne(t *testing.T) string {
 	t.Helper()
-	// Format 1 is what installed databases hold, so its definition is fixed.
-	var text strings.Builder
-	for _, object := range schemas[1] {
-		fmt.Fprintf(&text, "%s %s %s\n", object.kind, object.name, object.sql)
-	}
-	if got := sha256.Sum256([]byte(text.String())); hex.EncodeToString(got[:]) != formatOneSHA256 {
-		t.Fatalf("the schema of format 1 changed (%x): databases that hold it would no longer open", got)
-	}
+	requireSchemaKept(t, 1, formatOneSHA256)
 	dir := newFolder(t)
 	file, err := os.OpenFile(filepath.Join(dir, FileName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -660,6 +698,19 @@ PRAGMA application_id = %d; PRAGMA user_version = 1`, strings.Repeat("5a", 32), 
 		t.Fatal(err)
 	}
 	return dir
+}
+
+// requireSchemaKept refuses a change of an earlier format: installed databases
+// hold it, so its definition is fixed.
+func requireSchemaKept(t *testing.T, format int64, want string) {
+	t.Helper()
+	var text strings.Builder
+	for _, object := range schemas[format] {
+		fmt.Fprintf(&text, "%s %s %s\n", object.kind, object.name, object.sql)
+	}
+	if got := sha256.Sum256([]byte(text.String())); hex.EncodeToString(got[:]) != want {
+		t.Fatalf("the schema of format %d changed (%x): databases that hold it would no longer open", format, got)
+	}
 }
 
 const formatOneSHA256 = "7dc2f452f51e464ba6dd3dc380d6d07033b02cd7671bd619cf7fedd79e47e64d"
@@ -727,8 +778,11 @@ func TestADamagedDatabaseOfFormatOneIsRefusedUnchanged(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := Open(context.Background(), dir); !errors.Is(err, ErrCorrupt) {
-				t.Fatalf("open: %v", err)
+			// Twice: a refused open lets go of the database.
+			for range 2 {
+				if _, err := Open(context.Background(), dir); !errors.Is(err, ErrCorrupt) {
+					t.Fatalf("open: %v", err)
+				}
 			}
 			if after, err := os.ReadFile(filepath.Join(dir, FileName)); err != nil || string(after) != string(before) {
 				t.Fatalf("a refused upgrade changed the database (%v)", err)
@@ -737,8 +791,37 @@ func TestADamagedDatabaseOfFormatOneIsRefusedUnchanged(t *testing.T) {
 	}
 }
 
-// ES killed at a random moment of an upgrade leaves a whole
-// database of format 1, 2 or 3: the next open finishes.
+// An upgrade that finds no room leaves format 1 as it was, and says so.
+func TestAnUpgradeWithNoRoomLeavesFormatOne(t *testing.T) {
+	ctx := context.Background()
+	dir := formatOne(t)
+	path := filepath.Join(dir, FileName)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := openSQLite(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// SQLite answers "database or disk is full" at this size.
+	if _, err := store.conn.ExecContext(ctx, "PRAGMA max_page_count = 1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.upgrade(ctx); err == nil || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrCommitUnknown) {
+		t.Fatalf("an upgrade with no room: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
+		t.Fatalf("an upgrade with no room changed the database (%v)", err)
+	}
+	requireFormatOneKept(t, openAt(t, dir))
+}
+
+// ES killed at a random moment of an upgrade leaves a whole database of
+// format 1, 2 or 3: the next open finishes.
 func TestAnUpgradeKilledAtAnyMomentIsFinishedByTheNextOpen(t *testing.T) {
 	ctx := context.Background()
 	rng := rand.New(rand.NewSource(7002))
@@ -761,34 +844,63 @@ func TestAnUpgradeKilledAtAnyMomentIsFinishedByTheNextOpen(t *testing.T) {
 	}
 }
 
-// A record that ES cannot read takes no entry, and says so: an error that is
-// passed over here would admit a request that nothing records.
-func TestARecordThatCannotBeReadTakesNoEntry(t *testing.T) {
+// A record that ES cannot read or write takes no entry, and says so: an error
+// that is passed over here would admit a request that nothing records, or
+// report a trim that removed nothing. Each case breaks one step on the open
+// database.
+func TestARecordThatCannotBeReadOrWrittenTakesNoEntry(t *testing.T) {
 	ctx := context.Background()
-	for _, table := range []string{"es_installation", "es_decision"} {
-		t.Run(table, func(t *testing.T) {
+	const view = `ALTER TABLE es_decision RENAME TO kept; CREATE VIEW es_decision AS SELECT `
+	for _, test := range []struct {
+		name   string
+		damage string
+		// works names the calls that do not need the broken step.
+		works string
+	}{
+		{"no installation", `ALTER TABLE es_installation RENAME TO gone`, "range trim"},
+		{"no record", `ALTER TABLE es_decision RENAME TO gone`, ""},
+		{"a newest entry that cannot be read", view + `sequence, CASE sequence WHEN 3 THEN abs(-9223372036854775807 - 1) ELSE entry END AS entry FROM kept`, "range"},
+		{"a sequence that is not a number", view + `CASE sequence WHEN 3 THEN 'x' ELSE sequence END AS sequence, entry FROM kept`, ""},
+		{"a sequence that is not a number once entries were removed", `CREATE TABLE removed (x INTEGER); ` +
+			view + `CASE WHEN sequence = 3 AND EXISTS (SELECT 1 FROM removed) THEN 'x' ELSE sequence END AS sequence, entry FROM kept;
+CREATE TRIGGER removal INSTEAD OF DELETE ON es_decision BEGIN INSERT INTO removed VALUES (1); END`, "read range"},
+		{"an entry that cannot be added", `CREATE TRIGGER refused BEFORE INSERT ON es_decision BEGIN SELECT RAISE(ABORT, 'refused'); END`, "read range trim"},
+		{"entries that cannot be removed", `CREATE TRIGGER refused BEFORE DELETE ON es_decision BEGIN SELECT RAISE(ABORT, 'refused'); END`, "append read range"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			dir := newFolder(t)
 			initAt(t, dir, 0)
 			store := openAt(t, dir).(*sqliteStore)
 			first := appendTo(t, store, refused("before"))
 			appendTo(t, store, refused("before"))
-			if _, err := store.conn.ExecContext(ctx, "ALTER TABLE "+table+" RENAME TO gone"); err != nil {
+			appendTo(t, store, refused("before"))
+			if _, err := store.conn.ExecContext(ctx, test.damage); err != nil {
 				t.Fatal(err)
 			}
-			if stored, held, err := store.AppendDecision(ctx, refused("later")); err == nil || errors.Is(err, ErrCommitUnknown) || stored.Sequence != 0 || held != (DecisionRange{}) {
-				t.Errorf("append: %+v, %+v, %v", stored, held, err)
+			stored, held, appendErr := store.AppendDecision(ctx, refused("later"))
+			if appendErr != nil && (errors.Is(appendErr, ErrCommitUnknown) || stored.Sequence != 0 || held != (DecisionRange{})) {
+				t.Errorf("append: %+v, %+v, %v", stored, held, appendErr)
 			}
-			if err := store.Decisions(ctx, 0, func(StoredDecision) error { return nil }); err == nil {
-				t.Error("the record was read")
+			readErr := store.Decisions(ctx, 0, func(StoredDecision) error { return nil })
+			held, rangeErr := store.DecisionRange(ctx)
+			if rangeErr != nil && held != (DecisionRange{}) {
+				t.Errorf("range: %+v, %v", held, rangeErr)
 			}
-			if table == "es_installation" {
-				return
+			held, trimErr := store.TrimDecisions(ctx, 1, first.Hash)
+			if trimErr != nil && (errors.Is(trimErr, ErrNotInRecord) || held != (DecisionRange{})) {
+				t.Errorf("trim: %+v, %v", held, trimErr)
 			}
-			if held, err := store.DecisionRange(ctx); err == nil || held != (DecisionRange{}) {
-				t.Errorf("range: %+v, %v", held, err)
+			var works []string
+			for _, call := range []struct {
+				name string
+				err  error
+			}{{"append", appendErr}, {"read", readErr}, {"range", rangeErr}, {"trim", trimErr}} {
+				if call.err == nil {
+					works = append(works, call.name)
+				}
 			}
-			if held, err := store.TrimDecisions(ctx, 1, first.Hash); err == nil || errors.Is(err, ErrNotInRecord) || held != (DecisionRange{}) {
-				t.Errorf("trim: %+v, %v", held, err)
+			if got := strings.Join(works, " "); got != test.works {
+				t.Errorf("without an error: %q, want %q (append %v, read %v, range %v, trim %v)", got, test.works, appendErr, readErr, rangeErr, trimErr)
 			}
 		})
 	}

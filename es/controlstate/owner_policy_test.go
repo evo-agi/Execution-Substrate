@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"execution-substrate/es/ownerpolicy"
 )
@@ -219,16 +220,23 @@ func TestRestoreSetsTheOwnerPolicyFloor(t *testing.T) {
 }
 
 // formatTwo makes a database of format 2, as ES made it before the owner's
-// policy: the database of formatOne with one admission decision.
+// policy: the database of formatOne and a record that holds one admission
+// decision, an entry of version v1.
 func formatTwo(t *testing.T) string {
 	t.Helper()
+	requireSchemaKept(t, 2, "5efc5b065693cd6e06d14fd8afa44b95504e47d96b7d63671d508910243ea018")
 	dir := formatOne(t)
 	for _, object := range decisionSchema {
 		if err := rawExec(t, dir, object.sql); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := rawExec(t, dir, `PRAGMA user_version = 2`); err != nil {
+	entry, err := encodeDecision(Installation{ID: [32]byte([]byte(strings.Repeat("\x5a", 32))), Epoch: 3}, 1, [32]byte{}, time.Now(), refused("before"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry = bytes.Replace(entry, []byte(`"version":"v2"`), []byte(`"version":"v1"`), 1)
+	if err := rawExec(t, dir, fmt.Sprintf(`INSERT INTO es_decision (sequence, entry) VALUES (1, x'%x'); PRAGMA user_version = 2`, entry)); err != nil {
 		t.Fatal(err)
 	}
 	return dir
@@ -245,7 +253,7 @@ func TestOpenUpgradesADatabaseOfFormatTwo(t *testing.T) {
 	if floor := policyFloorOf(t, store); floor != (Floor{Revision: 1, Epoch: 3}) {
 		t.Fatalf("the upgraded database has the policy floor %+v", floor)
 	}
-	appendTo(t, store, refused("first"))
+	appendTo(t, store, refused("after"))
 	addPolicy(t, store, 1)
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -253,6 +261,12 @@ func TestOpenUpgradesADatabaseOfFormatTwo(t *testing.T) {
 	store = openAt(t, dir)
 	requireFormatOneKept(t, store)
 	requirePolicies(t, store, 1)
+	// The record goes on from the entry it held, in the version ES writes now.
+	entries := decisionsOf(t, store, 0)
+	if len(entries) != 2 || !strings.Contains(string(entries[0].Entry), `"version":"v1"},"sequence":1,`) ||
+		!strings.Contains(string(entries[1].Entry), `"version":"v2"},"sequence":2,"previous":"`+DigestText(entries[0].Hash)+`"`) {
+		t.Fatalf("the upgraded record holds %+v", entries)
+	}
 }
 
 // A database of format 2 that breaks format 2's rules is refused unchanged.
