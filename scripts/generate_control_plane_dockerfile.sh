@@ -8,7 +8,6 @@ OUTPUT_PATH="${1:-${REPO_ROOT}/.out/Dockerfile}"
 source_dirs=(
   ags
   ars
-  cgs
   cmd
   egs
   es
@@ -21,7 +20,6 @@ service_bins=(
   egs
   es
   es-runtime-support
-  cgs
 )
 
 mkdir -p "$(dirname "${OUTPUT_PATH}")"

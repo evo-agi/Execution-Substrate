@@ -113,7 +113,7 @@ The current reopened-seam plan is complete only when all of the following are tr
 - The new shared kernel or contract layer is settled and explicitly documented.
 - AGS and ARS no longer force the old artifact publication and retrieval choreography by default.
 - ES no longer depends on the current inherited core grammar for its public admission and execution model.
-- Policy and authorization ownership is clearly defined, and CGS, which is retired, has been removed.
+- Policy and authorization ownership is clearly defined.
 - The workload-zone Vault runtime-config reference and blob surface has a clearly justified long-term owner.
 - Runtime identity and execution handoff have explicit ownership and no unresolved dependency on current incidental path conventions.
 - Any retained compatibility edges are documented as temporary, with removal conditions.
@@ -133,7 +133,6 @@ The repository currently contains a coherent but constrained architecture that i
 - `ars/`
 - `ags/`
 - `egs/`
-- `cgs/`
 - `es/`
 - `.docs/system_overview/`
 - `.docs/execution_lifecycle/`
@@ -264,18 +263,17 @@ Implementation details and current slice constraints not to promote into stable 
 
 The following are useful current implementation facts and should remain visible to future agents while the redesign is underway:
 
-- The repository currently implements five primary service boundaries: ARS, AGS, EGS, CGS, and ES.
+- The repository currently implements four primary service boundaries: ARS, AGS, EGS, and ES.
 - The current publication flow is `AGS -> ARS`.
 - The current admission and execution flow is `request -> ES -> EGS / ARS -> Nomad -> Docker`.
 - ES submits to Nomad only with its own least-privilege ACL token in namespace `es-submit-v1`, and only while Nomad enforces ACLs with no anonymous policy; Nomad's management token never reaches ES.
 - ES reaches Nomad only over TLS 1.3 at a loopback `nomad.base_url`, trusting only `nomad.root_ca_file` for `nomad.server_name` and only the server key `nomad.server_spki_sha256` pins.
-- ES currently composes startup-owned runtime-config references, ARS, and EGS in its hot path. CGS exists but is not in the current ES hot path.
+- ES currently composes startup-owned runtime-config references, ARS, and EGS in its hot path.
 - The current primary artifact model crossing AGS, ARS, and ES is aggregate evidence plus payload, with manifest retained as supporting publication data.
 - The repository now also carries a first parallel shared evidence kernel in `internal/contracts/evidence` for the primary `AGS -> ARS -> ES` artifact path, and ES now requires that aggregate evidence on its first-class admission path.
 - ARS currently exposes immutable blob reads plus a smaller runtime-facing discovery record for evidence and payload, while retaining descriptor/manifest support data as secondary publication discoverability.
 - The repository now carries a small shared runtime-config surface in `internal/contracts/runtimeconfig` for the named workload-zone Vault config reference and the current workload-zone Vault config blob schema.
 - ES startup config currently carries the required workload-zone Vault config reference, while ARS remains the blob/discoverability owner for the corresponding runtime-config blob.
-- CGS currently loads explicit subject policy records from startup `id.conf` input and returns bounded authorization decisions through `POST /v1/credential/authorize`.
 - EGS currently publishes a signed runtime-trust payload with signer policy and artifact revocation policy, alongside separate EGS-owned publication metadata.
 - ES currently exposes a narrow read-only producer compatibility declaration at `GET /v1/executions:contract`, a bounded preflight `POST /v1/executions:prepare`, a primary public execution handoff at `POST /v1/executions:submit`, and minimal Nomad-backed lifecycle endpoints whose current `run_id` lookup and projected-allocation rules are explicit ES-internal slice policy rather than public contract.
 - ES status now includes a bounded lifecycle projection fact, `lifecycle_projection`, whose `source` is the current lifecycle authority and whose `revision` is an opaque same-run read-coordination token produced from implementation-private Nomad observation during the status read. Consumers may compare equality/change for the same run only. They must not parse or order it, infer scheduler or backend state from it, use it as a write guard, or treat it as a Nomad identifier or index. This is a read coordination surface for consumers, not a write coordination API or a durable ES run record.
@@ -303,7 +301,7 @@ The following are useful current implementation facts and should remain visible 
   - ES does not fetch, mint, broker, store, rotate, parse, or validate Codex tokens
 - The current slice-0 operator path now targets one Linux host/VM, runs ARS/EGS/AGS/ES as containers, keeps Nomad server/client and Docker on that same host, and treats Docker host networking as temporary compatibility scaffolding rather than final control-plane network architecture.
 - The current slice-0 operator path now requires strict client-cert authentication at the hot-path TLS boundary, including `/health`, and ARS now rejects the configured bootstrap issuer on both read and write paths like the rest of the hot path.
-- ARS, AGS, EGS, CGS, and ES authenticate callers through the one shared package `internal/callerauth` (contract: `.docs/system_overview/contracts.md` section 3A). Only a verified client certificate whose chain is still within its validity period at each request, and whose leaf is an end-entity certificate with exactly one URI SAN that is a conforming SPIFFE ID in the trust domain `execution.internal` and not a workload identity, identifies a caller; authorization stays in each service.
+- ARS, AGS, EGS, and ES authenticate callers through the one shared package `internal/callerauth` (contract: `.docs/system_overview/contracts.md` section 3A). Only a verified client certificate whose chain is still within its validity period at each request, and whose leaf is an end-entity certificate with exactly one URI SAN that is a conforming SPIFFE ID in the trust domain `execution.internal` and not a workload identity, identifies a caller; authorization stays in each service.
 - ARS, AGS, and ES check their configured path-prefix allowlists at startup and match callers against them through the one shared package `internal/callerallowlist` (same section 3A): a prefix must be a canonical SPIFFE ID path of at least two segments whose first segment is not `workload` in any letter case, and a prefix that fails the rule matches nothing.
 - Each host signs with its own AGS and EGS keys: AGS, EGS, and ES refuse at startup any signing or verification key whose private seed is one byte repeated, which covers the keys of the example configurations and of earlier supported-local installs, through the one shared package `internal/knownkeys` (contract: `.docs/system_overview/contracts.md` section 3B), supported-local setup generates each install's keys with `scripts/internal/signingkeygen` (`.docs/system_overview/configuration.md`, "Signing keys"), and `scripts/remote_alpha_rotate_signing_keys.sh` rotates the Remote Alpha box's keys, with a rollback (`.docs/system_overview/remote_supported_host_alpha.md`, "Remote Signing Key Rotation").
 - The current slice-0 operator path records the ES same-path staging proof at bring-up time, while slice `1A` and slice `1B` now separately prove the first bounded strong workload-identity handoff for runtime workloads.
@@ -320,7 +318,6 @@ The earlier planning assumptions below are now reopened and no longer count as f
 - ARS is no longer treated as a frozen end-state storage and artifact-index boundary.
 - AGS is no longer treated as a frozen end-state publication and fact-assembly boundary.
 - EGS is no longer treated as a frozen end-state runtime-trust boundary.
-- CGS is no longer treated as a frozen end-state authorization boundary.
 - ES is no longer treated as a bounded-but-settled execution boundary.
 - The old `contracts/signing/v2` kernel has now been excised from the active repo, and its former shared-kernel role is superseded by the evidence-native artifact path.
 - The first controlled kernel-migration cut is allowed to add a parallel shared kernel and migrate one bounded path before broader service redesign lands.
@@ -331,7 +328,7 @@ More specifically, the redesign phase explicitly reopens or qualifies these prev
 - The current AGS publish contract and fact assembly model are reopened. The existing manifest and signed-fact bundle are not presumed to be the enduring publication grammar.
 - The current cross-service contract forms are reopened. Existing wire and package contracts survive only until they are explicitly retained, replaced, or wrapped as temporary compatibility edges.
 - The historical `contracts/signing/v2` package no longer participates in any current code path. The repository now relies on `internal/contracts/evidence` as the only active shared artifact kernel, while the long-term scope of that kernel remains under review.
-- The current ES, ARS, CGS, and EGS interaction model is reopened. Existing call paths and non-call paths are current facts, not architectural endpoints.
+- The current ES, ARS, and EGS interaction model is reopened. Existing call paths and non-call paths are current facts, not architectural endpoints.
 - The current ES public execution and admission shape is reopened. This includes the `:prepare` and `:submit` split, current request and result DTOs, current scheduler receipt model, and current lifecycle projection model.
 - The current runtime identity handoff conventions are reopened. The current path layout, `vault_identity_jwt` handoff shape, and reserved container paths are implementation choices that must now be justified or replaced.
 
@@ -481,22 +478,20 @@ slices and the compatibility edges they keep, is in
 
 Purpose:
 
-- Re-derive policy ownership across EGS and the services that remain. CGS is retired (Workstream D decision record), so no duty goes to it and its code is removed.
+- Re-derive policy ownership across EGS and the other services.
 - Decide what belongs to trust publication, what belongs to authorization, and what belongs nowhere in the long-term architecture.
-- Reassess the remaining policy/trust ownership seams. The current `id.conf` policy model and authorize DTO are CGS's and go with it.
+- Reassess the remaining policy/trust ownership seams.
 
 Target files and packages:
 
 - `egs/api/`
 - `egs/contract/`
 - `egs/sign/`
-- `cgs/api/`, `cgs/policy/`, `cgs/config/`, `cgs/app/` and `cmd/cgs`, to remove them
 
 Success condition:
 
 - Policy publication and authorization ownership are explicit.
-- EGS no longer carries accidental compatibility behavior without documented ownership, and CGS is removed.
-- The current `id.conf` and authorize shape are removed with CGS. Until then they stay CGS v1 compatibility, as D1b and D1d keep them.
+- EGS no longer carries accidental compatibility behavior without documented ownership.
 - ES can consume policy and authorization outputs through designed contracts rather than through legacy compatibility DTOs.
 
 Dependencies:
@@ -504,8 +499,8 @@ Dependencies:
 - Workstream A
 - Workstream C
 
-The current bounded planning direction, with the accepted D1b to D1d slices and
-the Workstream D seams that remain reopened, is in
+The current bounded planning direction, with the accepted D1c slice and the
+Workstream D seams that remain reopened, is in
 [`.docs/standing_rules/workstream_decisions.md` § Workstream D decision record](.docs/standing_rules/workstream_decisions.md#workstream-d-decision-record).
 
 ### Workstream E - Lookup And Config Indirection Reset
@@ -562,7 +557,7 @@ Success condition:
 
 - Runtime identity handoff has explicit ownership and a documented contract.
 - The current reserved paths survive only if intentionally retained.
-- The handoff contract no longer depends on accidental coupling to current ES DTOs, current CGS authorize output, or current path names.
+- The handoff contract no longer depends on accidental coupling to current ES DTOs or current path names.
 - Capability-sensitive validation remains behavior-based and local to validation boundaries.
 - The workload-visible discovery contract remains explicit, but the implementation behind it is platform-owned.
 - The final bounded slice does not depend on workload authors implementing their own identity-serving shim.

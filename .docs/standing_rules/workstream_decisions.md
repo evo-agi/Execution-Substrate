@@ -167,7 +167,7 @@ Current bounded decision status for Milestone 2C.1:
   payload/output surfaces governed by the existing compatibility contract and
   must not be newly sanitized, interpreted, or promoted into authority.
 - C6 is the focused ES Admission Policy Layer v0 slice. It is a Workstream C
-  admission extension, not the Workstream D CGS/EGS policy-language redesign.
+  admission extension, not the Workstream D policy-language redesign.
   It adds a small ES-owned, replaceable policy-evaluation seam in the shared
   `:prepare`/`:submit` admission path and one built-in selected-pattern
   static-script content policy to prove the seam. ES remains the final
@@ -178,11 +178,10 @@ Current bounded decision status for Milestone 2C.1:
   admission policy requires the ES-visible static-script text input class, and
   only through the explicit ARS payload digest relationship already discovered
   and cross-checked by ES admission. C6 must not add OPA/Rego, a DSL, customer
-  regex configuration, CGS `id.conf` reuse, signed policy bundles, an external
-  policy-decision service, durable policy-decision storage, CP prompt/workspace
-  parsing, workspace archive decoding, binary payload inspection, retained
-  bundle scanning, support-bundle scanning, or raw payload/matched-content
-  disclosure.
+  regex configuration, signed policy bundles, an external policy-decision
+  service, durable policy-decision storage, CP prompt/workspace parsing,
+  workspace archive decoding, binary payload inspection, retained bundle
+  scanning, support-bundle scanning, or raw payload/matched-content disclosure.
 - The C6 configurable-input follow-up is a bounded slice refinement of ES
   Admission Policy Layer v0. It may add ES deployment/admin configuration for
   inputs to built-in ES admission policies only. The follow-up adds the
@@ -197,10 +196,10 @@ Current bounded decision status for Milestone 2C.1:
   diagnostics only, and request payloads cannot carry policy entries. This
   follow-up must not add evaluator injection, OPA/Rego, a DSL, arbitrary
   regex/glob/shell-expression config, customer-authored policy bundles, an
-  external evaluator service, CGS `id.conf` reuse, user-defined reason codes,
-  user-defined API messages, CP prompt/workspace parsing, workspace archive
-  decoding, binary payload inspection, or raw configured-literal/matched-
-  content disclosure. Denials remain redacted.
+  external evaluator service, user-defined reason codes, user-defined API
+  messages, CP prompt/workspace parsing, workspace archive decoding, binary
+  payload inspection, or raw configured-literal/matched-content disclosure.
+  Denials remain redacted.
 - The C6 workload-grant follow-up is part of Workstream F slice F1: two
   built-in policies read exact-match owner grants from ES deployment/admin
   configuration, keep every absence listed for the configurable-input
@@ -238,30 +237,21 @@ Current bounded decision status for Milestone 2C.1:
 
 Current bounded planning direction:
 
-- CGS is retired: the project owner decided on 2026-11-27 to remove it. Its code (`cgs/`, `cmd/cgs`) is removed in a later change, and no new work gives CGS a duty. Until that removal the CGS v1 surface stays as it is, under the D1b and D1d rules below, which hold only until then. No CGS v2 or other versioned CGS contract will be built.
-- Treat the current `POST /v1/credential/authorize` request/response shape as a CGS v1 compatibility surface and the current `GET /v1/trust-model` route plus wrapper/payload shape as an EGS v1 compatibility surface.
-- Do not semantically widen either current v1 surface in place. Semantic expansion requires explicit versioning before implementation.
-- Treat `audit.policy_version` and EGS `publication.version` as service-owned audit/publication metadata, not transport/schema/API versioning.
-- Treat `id.conf` as current-CGS-v1 compatibility/config residue rather than as final repo-wide policy language.
-- Preserve ES CGS-independence in D1. If ES later consumes CGS output, it must do so through a separately versioned bounded authorization fact such as allow/deny plus opaque decision reference and expiry rather than by reusing the current CGS v1 shape or `id.conf`-derived subject grammar.
-- D1b is an accepted docs/tests-only slice on that seam: keep the current `POST /v1/credential/authorize` route and wire shape as CGS v1 compatibility, define any future CGS v2 authorize contract only at design level, and require explicit versioning before any behavior change lands.
-- In D1b, a future versioned CGS authorization fact may carry only allow/deny, an opaque decision reference, and expiry or another bounded freshness indicator if justified. Any audit/evaluation metadata on that fact remains non-authoritative outside CGS.
-- That future D1b design must not carry runtime auth plans, Vault token material, JWT-SVIDs, credential payloads, scheduler facts, ES lifecycle/admission facts, runtime-config refs, workload-zone Vault ownership facts, identity-handoff facts, or Control Plane review/approval/checkpoint/finalization semantics.
-- D1b keeps `id.conf` as current-CGS-v1 compatibility/config residue, does not rewrite its grammar or evaluation, and does not expand EGS beyond signer/artifact runtime-trust publication.
+- CGS, the credential governance service, is retired: the project owner decided on 2026-11-27 to remove it, and its code and its contract are gone. No CGS v2 or other versioned CGS contract will be built, and nothing reuses its authorize request shape or its `id.conf` policy format. The slices D1b and D1d set rules for the CGS v1 surface until its removal and ended with it.
+- Treat the current `GET /v1/trust-model` route plus wrapper/payload shape as an EGS v1 compatibility surface. Do not semantically widen it in place. Semantic expansion requires explicit versioning before implementation.
+- Treat EGS `publication.version` as service-owned publication metadata, not transport/schema/API versioning.
+- ES consumes no authorization decision from another service. If it later does, the decision must reach ES as a separately versioned, bounded authorization fact that carries only allow/deny, an opaque decision reference, and expiry or another bounded freshness indicator if justified. Any audit/evaluation metadata on that fact is non-authoritative outside the service that decided.
+- That authorization fact must not carry runtime auth plans, Vault token material, JWT-SVIDs, credential payloads, scheduler facts, ES lifecycle/admission facts, runtime-config refs, workload-zone Vault ownership facts, identity-handoff facts, or Control Plane review/approval/checkpoint/finalization semantics.
 - D1c is an accepted docs/tests-only slice on that seam: keep the current `GET /v1/trust-model` route plus wrapper/payload shape as EGS v1 compatibility, define any future EGS versioned runtime-trust wrapper only at design level, and require explicit wrapper/payload/versioning before any semantic expansion lands.
 - D1c keeps EGS v1 publishing signed `runtime_trust` signer/artifact trust only. EGS publication metadata remains outside the signed runtime-trust payload, and `publication.version` remains service-owned publication metadata rather than trust-contract/schema/API versioning.
 - In D1c, a future versioned EGS trust wrapper must distinguish signed runtime-trust payload facts, unsigned publication/discovery metadata, compatibility routing or API version, and non-authoritative service metadata.
-- That future D1c wrapper design must not carry CGS authorization decisions, Control Plane review/approval/checkpoint/finalization semantics, runtime auth plans, Vault token material, JWT-SVIDs, credential payloads, scheduler truth, ES lifecycle/admission truth, runtime-config refs, workload-zone Vault ownership facts, runtime identity handoff facts, or AGS/ARS artifact-publication authority.
-- D1c keeps ES consuming EGS only for signer/artifact runtime trust, keeps ES consuming no CGS facts, does not reopen the accepted Workstream A/B/C decisions, does not change the Workstream B AGS/ARS artifact publication/storage/discoverability decision or the Workstream C ES admission/runtime public model, and does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff.
-- D1d is an accepted docs/tests-only slice on that seam: keep checked-in `cgs/policy/id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` as current-CGS-v1 compatibility/config residue only.
-- In D1d, `id.conf` is not a shared policy language, not an ES admission policy input, not an EGS trust input, not a Control Plane review/approval/checkpoint/finalization policy input, and not an Infrastructure Manager readiness/profile/support-bundle authority input.
-- D1d keeps the current CGS v1 subject grammar local to current CGS v1 evaluation, keeps the checked-in `cgs/policy/id.conf` baseline as implementation/config residue rather than future product policy architecture, and keeps `policy.id_conf_path` as a CGS-local current-v1 configuration pointer rather than a repo-wide policy registry.
-- D1d must not move `id.conf` into runtime-config ownership before Workstream E or fold it into runtime-identity handoff before Workstream F.
-- Future policy-input redesign requires explicit Workstream D follow-up and, if it changes CGS semantics, a versioned CGS contract. D1d does not change CGS v1 authorize behavior, does not implement CGS v2, and does not change EGS, ES admission, Workstream E runtime-config ownership, or Workstream F runtime-identity handoff.
+- That future D1c wrapper design must not carry authorization decisions, Control Plane review/approval/checkpoint/finalization semantics, runtime auth plans, Vault token material, JWT-SVIDs, credential payloads, scheduler truth, ES lifecycle/admission truth, runtime-config refs, workload-zone Vault ownership facts, runtime identity handoff facts, or AGS/ARS artifact-publication authority.
+- D1c keeps ES consuming EGS only for signer/artifact runtime trust, does not reopen the accepted Workstream A/B/C decisions, does not change the Workstream B AGS/ARS artifact publication/storage/discoverability decision or the Workstream C ES admission/runtime public model, and does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff.
+- Future policy-input redesign requires explicit Workstream D follow-up.
 - The v2 trust model is a behavior-changing slice on the EGS seam, versioned as D1c requires: EGS serves `GET /v2/trust-model` beside the unchanged v1 route, signing the v1 signer and artifact lists, a sequence taken from `publication.update_revision`, and the nonce ES sent with the request (`.docs/system_overview/contracts.md`, section 8). It answers the reliable-submit commissioning prerequisite `CP-ROLLBACK` (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 8). ES reads only it: at startup, for each admission and on its private reliable-submit path. `publication.update_revision` is signed there as the sequence and stays unsigned metadata in the v1 response. Its `v2` versions the trust-model resource and is not the EGS v2 of the Workstream D design. It carries no authorization, runtime-handoff or admission facts, and it leaves with the v1 route when a versioned Workstream D contract replaces EGS's current trust publication.
 - Live trust (backlog SEC-1): each ES admission asks EGS for the v2 trust model and decides under that answer, so a revocation reaches the next admission without an ES restart. ES refuses trust older than its trust floor, the highest sequence it has seen (durable since the next decision); an EGS that does not answer, or an answer ES refuses, refuses the admission with 503 `trust_model_unavailable`. EGS is therefore a dependency of every admission. ES keeps no cache and no timer: a time-to-live of a few seconds would save one loopback request per admission and add a window in which a revoked artifact is still admitted, a clock and cache state (`.docs/system_overview/contracts.md`, section 8).
 - Durable trust floor (reliable-submit wiring PR 7a, backlog RS-2): ES keeps its trust floor in its installation database, `es-state.sqlite3` in `state.dir`, the installation's one control-state database. Today it holds the installation, a random ID and an epoch, and the floor; further control state of the installation joins it rather than a second store. Every trust read of ES is judged against the floor, and a higher sequence is stored before anything uses it, so a restarted ES does not go back to trust older than any sequence it has seen, and does not start under it. ES never creates the database itself: `es state init` makes it once, and `es state restore` applies the restore rule after a loss or a restore, a new epoch and the floor raised to the higher of the restored floor and the operator's record kept off the host. ES reaches the database only through the Go port `es/controlstate`, whose SQLite backend passes the port's shared conformance tests (`.docs/system_overview/contracts.md`, section 8, "Trust floor"; `.docs/system_overview/configuration.md`, ES, "state").
-- Workstream D checkpoint: D0-D1d completed the guardrail/design phase. Workstream D remains open; future EGS versioned contracts and the long-term policy-input model remain reopened seams. The CGS authorize DTO and `id.conf` are not reopened seams: they go with CGS.
+- Workstream D checkpoint: D0-D1d completed the guardrail/design phase. Workstream D remains open; future EGS versioned contracts and the long-term policy-input model remain reopened seams.
 - Those remaining D seams are non-blocking follow-ups for Workstream E planning. No D2 behavior-changing slice is required before Workstream E planning.
 - D1 does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff.
 
@@ -303,13 +293,11 @@ Current docs/tests-only decision status for E0:
 - E0 preserves `GET /v1/executions:contract`,
   `POST /v1/executions:prepare`, `control-plane-normal-shell/v1`, CP
   compatibility, and M6 support-bundle inputs.
-- E0 keeps CGS authorize output, `id.conf`, `policy.id_conf_path`,
-  `audit.policy_version`, EGS `publication.version`, EGS unsigned publication
-  metadata, AGS `policy_decisions`, ES retained bundles, ES
-  `outcome_evidence`, ES `authority_handoff`, IM profiles, support bundles,
-  logs, traces, reports, `.out` artifacts, and CP
-  review/approval/checkpoint/finalization state outside runtime-config
-  authority.
+- E0 keeps EGS `publication.version`, EGS unsigned publication metadata, AGS
+  `policy_decisions`, ES retained bundles, ES `outcome_evidence`, ES
+  `authority_handoff`, IM profiles, support bundles, logs, traces, reports,
+  `.out` artifacts, and CP review/approval/checkpoint/finalization state
+  outside runtime-config authority.
 - E0 does not settle Workstream F runtime-identity handoff, does not reopen
   Workstreams A/B/C, does not mark full Workstream D complete, and does not
   mark full Workstream E complete.
@@ -396,14 +384,12 @@ F0 - Runtime Identity Handoff Ownership Decision:
   promote D seams, does not change CP compatibility or
   `control-plane-normal-shell/v1`, and does not change M6 support-bundle
   inputs.
-- F0 keeps CGS authorize output, `id.conf`, `policy.id_conf_path`,
-  `audit.policy_version`, CGS v1/v2 design docs, EGS
-  `publication.version`, EGS unsigned publication metadata, AGS
-  `policy_decisions`, runtime-config refs, `authority_handoff.runtime_config_refs`,
-  ARS blob mechanics, digest-only runtime-config refs,
-  `workload_vault_auth.default_mode`, ES retained bundles,
-  `outcome_evidence`, `authority_handoff`, IM profiles, support bundles,
-  logs, traces, reports, `.out` artifacts, and CP
+- F0 keeps EGS `publication.version`, EGS unsigned publication metadata, AGS
+  `policy_decisions`, runtime-config refs,
+  `authority_handoff.runtime_config_refs`, ARS blob mechanics, digest-only
+  runtime-config refs, `workload_vault_auth.default_mode`, ES retained bundles,
+  `outcome_evidence`, `authority_handoff`, IM profiles, support bundles, logs,
+  traces, reports, `.out` artifacts, and CP
   review/approval/checkpoint/finalization state outside runtime-identity and
   credential authority.
 - F0 does not reopen Workstreams A/B/C, does not mark full Workstream D

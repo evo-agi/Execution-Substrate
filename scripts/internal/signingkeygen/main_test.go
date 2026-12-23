@@ -151,7 +151,7 @@ func TestCommandPrintsOnlyThePublicPart(t *testing.T) {
 	if strings.Contains(stdout.String()+stderr.String(), full.PrivateKeyHex) {
 		t.Fatal("the private key reached stdout or stderr")
 	}
-	for _, args := range [][]string{{}, {"ags"}, {"cgs", filepath.Join(dir, "x.json")}, {"ags", "relative.json"}, {"ags", filepath.Join(dir, "y.json"), "extra"}} {
+	for _, args := range [][]string{{}, {"ags"}, {"ars", filepath.Join(dir, "x.json")}, {"ags", "relative.json"}, {"ags", filepath.Join(dir, "y.json"), "extra"}} {
 		cmd := exec.Command(bin, args...)
 		cmd.Dir = dir
 		err := cmd.Run()

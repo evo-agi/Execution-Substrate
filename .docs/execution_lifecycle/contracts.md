@@ -206,9 +206,9 @@ the fixed input class `static_script_payload_text`. The deny reason code is
 `static script content denied by admission policy`. This is not a broad policy
 engine, evaluator injection, OPA/Rego, DSL, regex engine, glob or shell
 expression engine, customer-authored policy bundle path, external evaluator
-service, CGS `id.conf` reuse, CP-defined ES policy input, request-supplied
-policy entry path, user-defined reason-code path, or user-defined API-message
-path. Denials remain redacted.
+service, CP-defined ES policy input, request-supplied policy entry path,
+user-defined reason-code path, or user-defined API-message path. Denials remain
+redacted.
 
 The C6 workload-grant follow-up, decided in Workstream F slice F1, adds two
 built-in ES admission policies that read owner grants from ES
@@ -676,9 +676,8 @@ Successful response is `200` JSON with these contract fields:
   whitespace-only, and input class `static_script_payload_text`; `enforce` mode
   requires at least one entry;
   regex, glob, shell expressions, Boolean policy logic, OPA/Rego, DSLs,
-  customer policy bundles, external evaluators, user-defined reason codes,
-  user-defined API messages, and CGS `id.conf` reuse remain deliberate
-  absences.
+  customer policy bundles, external evaluators, user-defined reason codes, and
+  user-defined API messages remain deliberate absences.
 - If required policy input cannot be safely inspected, ES fails closed with
   reason code `admission_policy_input_unavailable` and safe message
   `admission policy input unavailable`.
@@ -2421,9 +2420,7 @@ Successful response is `200` JSON with these fields:
   storage/read mechanics, digest-only runtime-config refs, and
   `workload_vault_auth.default_mode` are not runtime-identity or credential
   authority.
-- CGS authorize output, `id.conf`, `policy.id_conf_path`,
-  `audit.policy_version`, CGS v1/v2 design docs, EGS
-  `publication.version`, EGS unsigned publication metadata, AGS
+- EGS `publication.version`, EGS unsigned publication metadata, AGS
   `policy_decisions`, retained bundles, `outcome_evidence`,
   `authority_handoff`, IM profiles, support bundles, logs, traces, reports,
   `.out` artifacts, and CP review/approval/checkpoint/finalization state are

@@ -110,9 +110,9 @@ class Layout:
     user_ca_dir: str = "/etc/execution-substrate/user-ca"
 
     # The configs of the box's other services that read client or root CA
-    # files (CGS does not run on the box). allow refuses while any of these,
-    # or any other field of the AGS and ES configs, names either client CA
-    # file, so the user CA is trusted by AGS and ES clients and nowhere else.
+    # files. allow refuses while any of these, or any other field of the AGS
+    # and ES configs, names either client CA file, so the user CA is trusted
+    # by AGS and ES clients and nowhere else.
     other_service_configs: tuple = ("/etc/execution-substrate/ars.json", "/etc/execution-substrate/egs.json")
 
     ags_unit: str = "ags.service"

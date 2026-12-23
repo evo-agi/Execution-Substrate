@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"os"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,7 +33,7 @@ import (
 // file in layoutCrossServiceExceptions, with its reason.
 
 // layoutServices are the services of this repository.
-var layoutServices = []string{"ags", "ars", "cgs", "egs", "es"}
+var layoutServices = []string{"ags", "ars", "egs", "es"}
 
 // layoutRequiredPackages are the packages every service has.
 var layoutRequiredPackages = []string{"api", "app", "config"}
@@ -54,7 +55,6 @@ var layoutOtherTopDirectories = map[string]bool{"cmd": true, "internal": true, "
 var layoutCommandService = map[string]string{
 	"ags":                  "ags",
 	"ars":                  "ars",
-	"cgs":                  "cgs",
 	"egs":                  "egs",
 	"es":                   "es",
 	"es-runtime-support":   "es",
@@ -373,12 +373,12 @@ func TestServiceLayoutRefusals(t *testing.T) {
 			want:   `package directory "util" has a generic name`,
 		},
 		"a Go file directly in a service directory": {
-			change: func(f map[string][]string) { f["cgs/main.go"] = nil },
-			want:   "cgs/main.go: a service directory holds packages",
+			change: func(f map[string][]string) { f["egs/main.go"] = nil },
+			want:   "egs/main.go: a service directory holds packages",
 		},
 		"a service without a config package": {
-			change: func(f map[string][]string) { delete(f, "cgs/config/config.go") },
-			want:   "cgs has no config/ package",
+			change: func(f map[string][]string) { delete(f, "egs/config/config.go") },
+			want:   "egs has no config/ package",
 		},
 		"a service without a program": {
 			change: func(f map[string][]string) { delete(f, "cmd/egs/main.go") },
@@ -408,7 +408,7 @@ func TestServiceLayoutRefusals(t *testing.T) {
 	// these, and every entry is shown to refuse what it names. Dropping an
 	// entry from a list, which would let a rule lapse without failing any
 	// other test, fails here.
-	wantServices := []string{"ags", "ars", "cgs", "egs", "es"}
+	wantServices := []string{"ags", "ars", "egs", "es"}
 	wantRequired := []string{"api", "app", "config"}
 	wantGeneric := []string{"common", "helper", "helpers", "lib", "misc", "model", "models", "shared", "types", "util", "utils"}
 	gotGeneric := make([]string, 0, len(layoutGenericPackageNames))
@@ -513,6 +513,85 @@ func TestServiceLayoutRefusals(t *testing.T) {
 	files["es/app/other_test.go"] = []string{"example/ars/store"}
 	if got := serviceLayoutViolations(module, files, exceptions); len(got) != 1 || !strings.Contains(got[0], "es/app/other_test.go imports ars/store") {
 		t.Fatalf("an exception for one file allowed another: %v", got)
+	}
+}
+
+// readmeServiceViolations checks the places where README.md lists or counts
+// the Go services against services. It returns one line per violation.
+func readmeServiceViolations(readme string, services []string) []string {
+	numbers := []string{"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"}
+	serviceName := regexp.MustCompile(`[A-Za-z]+`)
+	want := strings.Join(services, " ")
+	var violations []string
+	check := func(place, list string) {
+		var names []string
+		for _, name := range serviceName.FindAllString(list, -1) {
+			if name != "and" {
+				names = append(names, strings.ToLower(name))
+			}
+		}
+		sort.Strings(names)
+		if got := strings.Join(names, " "); got != want {
+			violations = append(violations, fmt.Sprintf("%s names the services %q, want %q", place, got, want))
+		}
+	}
+	for _, sentence := range []struct{ place, pattern string }{
+		{"the mutual TLS sentence", `Each of the (?P<count>\S+) services in this repository \((?P<list>[^)]*)\)`},
+		{"the sentence under the Components table", `(?m)^(?P<list>[^.]*) are the Go services in this repository\.`},
+		{"the first line of the Repo Structure list", `(?m)^- (?P<list>.*) for the (?P<count>\S+) Go services, one folder each$`},
+		{"the sentence on where Go code lives", `Go code lives only in the (?P<count>\S+) service folders, `},
+	} {
+		pattern := regexp.MustCompile(sentence.pattern)
+		matches := pattern.FindAllStringSubmatch(readme, -1)
+		if len(matches) != 1 {
+			violations = append(violations, fmt.Sprintf("%s is there %d times, want once", sentence.place, len(matches)))
+			continue
+		}
+		if i := pattern.SubexpIndex("list"); i > 0 {
+			check(sentence.place, matches[0][i])
+		}
+		if i := pattern.SubexpIndex("count"); i > 0 && matches[0][i] != numbers[len(services)] {
+			violations = append(violations, fmt.Sprintf("%s counts %q services, want %q", sentence.place, matches[0][i], numbers[len(services)]))
+		}
+	}
+	// A row of the Components table is a service's when its first cell is a
+	// short name with the long name in parentheses.
+	var rows []string
+	for _, row := range regexp.MustCompile(`(?m)^\| ([A-Z]+) \([^|]*\) \|`).FindAllStringSubmatch(readme, -1) {
+		rows = append(rows, row[1])
+	}
+	check("the Components table", strings.Join(rows, " "))
+	return violations
+}
+
+// TestReadmeNamesTheServices ties the README's lists of services to
+// layoutServices, so that a service that comes or goes changes both.
+func TestReadmeNamesTheServices(t *testing.T) {
+	readme := mustRead(t, "README.md")
+	if violations := readmeServiceViolations(readme, layoutServices); len(violations) > 0 {
+		t.Fatalf("README.md does not match the services in service_layout_test.go:\n%s", strings.Join(violations, "\n"))
+	}
+	for name, test := range map[string]struct{ from, to, want string }{
+		"the mutual TLS sentence names another service":    {"(ARS, AGS, EGS and ES)", "(ARS, AGS, EGS, ZGS and ES)", `the mutual TLS sentence names the services "ags ars egs es zgs"`},
+		"the mutual TLS sentence counts another number":    {"Each of the four services", "Each of the five services", `the mutual TLS sentence counts "five"`},
+		"the mutual TLS sentence is gone":                  {"Each of the four services in this repository", "Each service", "the mutual TLS sentence is there 0 times"},
+		"the sentence under the table leaves one out":      {"ARS, AGS, EGS and ES are the Go services", "ARS, AGS and ES are the Go services", `the sentence under the Components table names the services "ags ars es"`},
+		"the folder list names another folder":             {"`egs/`, `es/` for the four", "`egs/`, `zgs/`, `es/` for the four", `the first line of the Repo Structure list names the services "ags ars egs es zgs"`},
+		"the folder list counts another number":            {"for the four Go services", "for the five Go services", `the first line of the Repo Structure list counts "five"`},
+		"the sentence on Go code counts another number":    {"in the four service folders", "in the five service folders", `the sentence on where Go code lives counts "five"`},
+		"the Components table has a row for a new service": {"\n| Nomad |", "\n| ZGS (Zebra Governance Service) | Stripes. |\n| Nomad |", `the Components table names the services "ags ars egs es zgs"`},
+		"the Components table has no row for a service":    {"\n| EGS (Execution Governance Service) |", "\n| Trust |", `the Components table names the services "ags ars es"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := strings.Replace(readme, test.from, test.to, 1)
+			if changed == readme {
+				t.Fatalf("README.md has no %q to change", test.from)
+			}
+			got := readmeServiceViolations(changed, layoutServices)
+			if len(got) != 1 || !strings.HasPrefix(got[0], test.want) {
+				t.Fatalf("got %q, want one violation that starts with %q", got, test.want)
+			}
+		})
 	}
 }
 

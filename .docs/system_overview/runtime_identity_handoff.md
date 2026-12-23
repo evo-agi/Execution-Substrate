@@ -109,10 +109,8 @@ on implemented behavior.
   `authority_handoff.runtime_config_refs`, ARS blob storage/read mechanics,
   `workload_vault_auth.default_mode`, E0/E1 runtime-config docs, and E1
   startup-guarantee tests do not own runtime identity or credentials.
-- CGS authorize output, `id.conf`, `policy.id_conf_path`,
-  `audit.policy_version`, CGS v1/v2 design docs, EGS `publication.version`,
-  EGS unsigned publication metadata, and AGS `policy_decisions` do not own
-  runtime identity or credentials.
+- EGS `publication.version`, EGS unsigned publication metadata, and AGS
+  `policy_decisions` do not own runtime identity or credentials.
 - ES retained bundles, `outcome_evidence`, `authority_handoff`, IM profiles,
   support bundles, logs, traces, reports, `.out` artifacts, and CP
   review/approval/checkpoint/finalization state are evidence/projection only.
@@ -121,11 +119,6 @@ on implemented behavior.
 
 None of the following are runtime-identity or credential authority:
 
-- CGS authorize output
-- `id.conf`
-- `policy.id_conf_path`
-- `audit.policy_version`
-- CGS v1/v2 design docs
 - EGS `publication.version`
 - EGS unsigned publication metadata
 - AGS `policy_decisions`
@@ -177,9 +170,7 @@ would touch:
 - submit, status, log, result, or cancel behavior
 - runtime-config schema/source files or ownership
 - ARS blob APIs
-- CGS or EGS behavior
-- `id.conf` grammar or policy evaluation
-- ES-to-CGS dependency
+- EGS behavior
 - `EXEC_WORKLOAD_IDENTITY_ENDPOINT` behavior
 - SPIRE/Vault handoff implementation
 - reserved runtime paths
@@ -267,10 +258,10 @@ F1 replaces this with:
   identity part of F1 lands.
 - Workload identities are never callers. The caller authentication contract
   refuses every caller whose path is `workload` or starts with `workload/`
-  (`.docs/system_overview/contracts.md`, section 3A), for ARS, AGS, EGS, CGS
-  and ES alike, including the reserved per-run paths. A later design that
-  lets a workload call a service must change that rule explicitly. This part
-  is implemented: WI-3a landed it, and the refusal ignores letter case.
+  (`.docs/system_overview/contracts.md`, section 3A), for ARS, AGS, EGS and ES
+  alike, including the reserved per-run paths. A later design that lets a
+  workload call a service must change that rule explicitly. This part is
+  implemented: WI-3a landed it, and the refusal ignores letter case.
 
 ### 11.3 Who picks the name
 

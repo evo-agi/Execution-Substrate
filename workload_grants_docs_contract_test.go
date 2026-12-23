@@ -42,7 +42,7 @@ func TestWorkstreamFF1NamedWorkloadIdentityDecisionIsDocumented(t *testing.T) {
 		"`spiffe://execution.internal/workload/<name>/run/<run_id>` is reserved for per-run identities. F1 registers none. Every other path under `workload/` is reserved and unused.",
 		"The shared ID `spiffe://execution.internal/workload` is retired when the identity part of F1 lands.",
 		"The caller authentication contract refuses every caller whose path is `workload` or starts with `workload/`",
-		"for ARS, AGS, EGS, CGS and ES alike, including the reserved per-run paths.",
+		"for ARS, AGS, EGS and ES alike, including the reserved per-run paths.",
 		"This part is implemented: WI-3a landed it, and the refusal ignores letter case.",
 	)
 

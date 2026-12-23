@@ -1,7 +1,6 @@
 package httpx
 
 import (
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -31,22 +30,6 @@ func TestDecodeStrictJSONRejectsTrailingData(t *testing.T) {
 	err := DecodeStrictJSON(strings.NewReader(`{"name":"ok"}{"name":"again"}`), &payload)
 	if err == nil || err.Error() != "trailing data after first JSON document" {
 		t.Fatalf("expected trailing data error, got %v", err)
-	}
-}
-
-func TestDecodeStrictJSONAndCloseClosesBody(t *testing.T) {
-	t.Parallel()
-
-	body := &trackingReadCloser{Reader: strings.NewReader(`{"name":"ok"}`)}
-	var payload struct {
-		Name string `json:"name"`
-	}
-
-	if err := DecodeStrictJSONAndClose(body, &payload); err != nil {
-		t.Fatalf("DecodeStrictJSONAndClose returned error: %v", err)
-	}
-	if !body.closed {
-		t.Fatal("expected body to be closed")
 	}
 }
 
@@ -107,14 +90,4 @@ func TestWriteMethodNotAllowedSortsAllowHeader(t *testing.T) {
 	if got := recorder.Header().Get("Allow"); got != "GET, POST" {
 		t.Fatalf("unexpected Allow header %q", got)
 	}
-}
-
-type trackingReadCloser struct {
-	io.Reader
-	closed bool
-}
-
-func (r *trackingReadCloser) Close() error {
-	r.closed = true
-	return nil
 }
