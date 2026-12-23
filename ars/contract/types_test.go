@@ -1,0 +1,62 @@
+package contract
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+func assertJSON(t *testing.T, value any, want string) {
+	t.Helper()
+	got, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Fatalf("JSON = %s, want %s", got, want)
+	}
+}
+
+func TestWireTypesKeepTheirJSONShape(t *testing.T) {
+	identity := ArtifactIdentity{ArtifactDigest: "sha256:artifact", ArtifactType: "static-script", IntentDigest: "sha256:intent"}
+	evidence := ArtifactBlobRef{Digest: "sha256:evidence", MediaType: "application/json"}
+	payload := ArtifactBlobRef{Digest: "sha256:payload"}
+	assertJSON(t, ArtifactDiscovery{
+		SchemaVersion: ArtifactDiscoverySchemaVersion,
+		Artifact:      identity,
+		Evidence:      evidence,
+		Payload:       payload,
+	}, `{"schema_version":"v1","artifact":{"artifact_digest":"sha256:artifact","artifact_type":"static-script","intent_digest":"sha256:intent"},"evidence":{"digest":"sha256:evidence","media_type":"application/json"},"payload":{"digest":"sha256:payload"}}`)
+	assertJSON(t, ArtifactDescriptor{
+		SchemaVersion: ArtifactDescriptorSchemaVersion,
+		Artifact:      identity,
+		Package: ArtifactPackage{
+			Evidence: evidence,
+			Payload:  payload,
+			Supporting: []ArtifactSupportRef{
+				{Name: "manifest", Digest: "sha256:manifest", MediaType: "application/json"},
+				{Name: "note", Digest: "sha256:note"},
+			},
+		},
+	}, `{"schema_version":"v1","artifact":{"artifact_digest":"sha256:artifact","artifact_type":"static-script","intent_digest":"sha256:intent"},"package":{"evidence":{"digest":"sha256:evidence","media_type":"application/json"},"payload":{"digest":"sha256:payload"},"supporting":[{"name":"manifest","digest":"sha256:manifest","media_type":"application/json"},{"name":"note","digest":"sha256:note"}]}}`)
+	assertJSON(t, BlobErrorResponse{Error: "refused", Digest: "sha256:blob"}, `{"error":"refused","digest":"sha256:blob"}`)
+	assertJSON(t, ArtifactErrorResponse{Error: "refused", ArtifactDigest: "sha256:artifact"}, `{"error":"refused","artifact_digest":"sha256:artifact"}`)
+	assertJSON(t, ArtifactErrorResponse{Error: "refused", ArtifactDigest: "sha256:artifact", Digest: "sha256:blob"}, `{"error":"refused","artifact_digest":"sha256:artifact","digest":"sha256:blob"}`)
+	assertJSON(t, RegisterArtifactRequest{DiscoveryDigest: "sha256:discovery"}, `{"discovery_digest":"sha256:discovery"}`)
+	assertJSON(t, RegisterArtifactRequest{DiscoveryDigest: "sha256:discovery", DescriptorDigest: "sha256:descriptor"}, `{"discovery_digest":"sha256:discovery","descriptor_digest":"sha256:descriptor"}`)
+	assertJSON(t, RegisterArtifactResponse{Registered: true, Created: false, ArtifactDigest: "sha256:artifact", DiscoveryDigest: "sha256:discovery", DescriptorDigest: "sha256:descriptor"}, `{"registered":true,"created":false,"artifact_digest":"sha256:artifact","discovery_digest":"sha256:discovery","descriptor_digest":"sha256:descriptor"}`)
+	assertJSON(t, HealthResponse{
+		Status:  "healthy",
+		Ready:   true,
+		Service: "artifact-registry",
+		AdditionalProperties: HealthAdditionalProperties{
+			Dependencies: HealthDependencies{Storage: "storage-state", Index: "index-state"},
+			Readiness:    HealthReadiness{Storage: "storage-ready", Index: "index-ready", ServerStarted: "server-started"},
+		},
+	}, `{"status":"healthy","ready":true,"service":"artifact-registry","additional_properties":{"dependencies":{"storage":"storage-state","index":"index-state"},"readiness":{"storage":"storage-ready","index":"index-ready","server_started":"server-started"}}}`)
+}
+
+func TestBlobLimitsAreTheDocumentedSizes(t *testing.T) {
+	if MaxBlobBytes != 32<<20 || MaxJSONBlobBytes != 256<<10 {
+		t.Fatalf("blob limits = %d and %d, want 32 MiB and 256 KiB", MaxBlobBytes, MaxJSONBlobBytes)
+	}
+}
