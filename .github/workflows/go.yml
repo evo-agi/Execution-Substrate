@@ -112,7 +112,7 @@ jobs:
       # default where a C compiler is installed. Every release build has it
       # off (CGO_ENABLED=0): the Remote Alpha builds for linux/amd64, and the
       # generated Dockerfile for linux/amd64 or linux/arm64. These two steps
-      # build every package that way.
+      # build the module that way.
       - name: Build for linux/amd64 without cgo
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
 
@@ -128,15 +128,41 @@ jobs:
       # has a file that uses cgo on linux/amd64 or linux/arm64 and is not one
       # of three packages of the standard library: net and os/user have a
       # second version that works without cgo, and a build without cgo does
-      # not need runtime/cgo.
+      # not need runtime/cgo. A file for builds without cgo may import what no
+      # other file does, so the step takes the packages of the build with cgo
+      # and then those of the build without it. Either way it asks which files
+      # a package has with cgo on, because with cgo off none counts as using
+      # it. "-e" is for a package that has no file at all with cgo on.
       - name: Only net, os/user and runtime/cgo use cgo
         run: |
           set -euo pipefail
           for arch in amd64 arm64; do
-            cgo="$(CGO_ENABLED=1 GOOS=linux GOARCH="$arch" go list -deps -f '{{if and .CgoFiles (not (eq .ImportPath "net" "os/user" "runtime/cgo"))}}{{.ImportPath}}{{end}}' ./...)"
-            if [ -n "$cgo" ]; then
-              printf '%s\n' "$cgo"
-              echo "::error::the packages above use cgo on linux/$arch and are not on the list of this step; every release build has cgo off"
+            for cgo in 1 0; do
+              packages="$(CGO_ENABLED="$cgo" GOOS=linux GOARCH="$arch" go list -deps ./...)"
+              found="$(CGO_ENABLED=1 GOOS=linux GOARCH="$arch" go list -e -f '{{if and .CgoFiles (not (eq .ImportPath "net" "os/user" "runtime/cgo"))}}{{.ImportPath}}{{end}}' $packages)"
+              if [ -n "$found" ]; then
+                printf '%s\n' "$found"
+                echo "::error::the packages above use cgo on linux/$arch and are not on the list of this step; every release build has cgo off"
+                exit 1
+              fi
+            done
+          done
+
+      # "./..." also leaves out, without a word, a package whose files all
+      # have a build constraint that the build does not meet, such as a
+      # command for amd64 alone. The builds without cgo then pass, and the
+      # release build of that command fails. So this step fails when either of
+      # them has other packages than the build with cgo on linux/amd64, which
+      # is the one that this workflow vets and tests.
+      - name: The builds without cgo have the packages that are tested
+        run: |
+          set -euo pipefail
+          tested="$(CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go list ./...)"
+          for arch in amd64 arm64; do
+            released="$(CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go list ./...)"
+            if [ "$released" != "$tested" ]; then
+              diff <(printf '%s\n' "$tested") <(printf '%s\n' "$released") || true
+              echo "::error::the build for linux/$arch without cgo does not have the packages of the build that is tested; above, < marks a package that only the tested build has and > one that only the build without cgo has"
               exit 1
             fi
           done

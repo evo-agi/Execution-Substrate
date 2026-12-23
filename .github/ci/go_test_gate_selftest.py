@@ -65,10 +65,10 @@ guarantees depend on: among them that the required check runs after every
 other job whatever happened to them, and that the shards of the matrix are
 exactly those of the shard file. The group for go.yml also checks the steps
 beside the gate: the builds without cgo and the vet for macOS, the check that
-only three packages of the standard library use cgo, whose script it runs in
-throwaway modules,
-the check of the list of go-macos.yml, and the formatting check, whose script
-it runs with a stand-in for gofmt.
+only three packages of the standard library use cgo and the check that the
+builds without cgo have the packages that are tested, whose scripts it runs in
+throwaway modules, the check of the list of go-macos.yml, and the formatting
+check, whose script it runs with a stand-in for gofmt.
 """
 
 import contextlib
@@ -90,7 +90,7 @@ ROOT_STEP = os.path.join(HERE, "go_test_as_root.py")
 WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go.yml")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_workflow_file_is_the_text_that_was_reviewed.
-WORKFLOW_SHA256 = "4563b59bcfc5b519884090a656c4b76e1f36ba6e2919cf7b2119b9e57f0cc816"
+WORKFLOW_SHA256 = "4a7ba14cc202573dbcb47908dc950a8e93498b9ebb70b7381efa3dbc88fadf36"
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")
@@ -3239,11 +3239,11 @@ class ListIsCheckedForAnotherHost(unittest.TestCase):
     def test_lines_that_name_a_test_of_a_named_package_pass(self):
         output = self.checked(
             "synth/b TestB\nskips-itself synth/b/c TestSkips\nsynth/b/c TestC/some_subtest\n"
-            "skips-itself synth/b TestOutside\n", 0)
+            "synth/b TestOutside\n", 0)
         self.assertRegex(
             output, r"(?m)^test gate list passed: every line of \S+/list\.txt names a test of a "
-                    r"package that \./b/\.\.\. names \(2 entries and 2 tests that skip themselves\)$")
-        self.checked("synth/b TestB\nsynth/d TestD\n", 0, pattern="./...")
+                    r"package that \./b/\.\.\. names \(3 entries and 1 tests that skip themselves\)$")
+        self.checked("skips-itself synth/b TestOutside\nsynth/d TestD\n", 0, pattern="./...")
         self.checked("", 0)
 
     def test_a_line_for_a_package_outside_the_pattern_is_refused(self):
@@ -3261,18 +3261,25 @@ class ListIsCheckedForAnotherHost(unittest.TestCase):
             "package b\n\nimport \"testing\"\n\ntype suite struct{}\n\n"
             "func (suite) TestMethod(t *testing.T) {}\n\n"
             "// func TestInAComment(t *testing.T) {}\n\n"
-            "func helperTestInside(t *testing.T) {}\n")
+            "func helperTestInside(t *testing.T) {}\n\n"
+            "func TestMain(m *testing.M) { m.Run() }\n\n"
+            "func Testdata() string { return \"\" }\n\n"
+            "func TestWithoutAName(*testing.T) {}\n\n"
+            "func TestWithAnotherName(test *testing.T) {}\n")
         for name in (
             "TestGone", "TestGone/some_subtest",
             # The test of another package, and names that only resemble one.
-            "TestC", "TestBB", "TestOutsid", "Test_B",
+            "TestC", "TestBB", "TestOutsid", "Test_B", "Testb",
             "TestMethod", "TestInAComment", "TestInside",
+            # Functions that go test does not list as tests.
+            "TestMain", "Testdata",
         ):
             for kind in ("", "skips-itself "):
                 with self.subTest(name=name, kind=kind):
                     self.refused("%ssynth/b %s\n" % (kind, name),
                                  "listed test is not defined in package synth/b: " + name.split("/")[0],
                                  files=files)
+        self.checked("synth/b TestWithoutAName\nsynth/b TestWithAnotherName\n", 0, files=files)
         # Every line is checked, not only the first of a package.
         self.refused("synth/b TestB\nsynth/b TestGone\n",
                      "listed test is not defined in package synth/b: TestGone")
@@ -6317,10 +6324,30 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
         # packages with a second version: "./..." leaves out a package whose
         # files all use cgo, and the others build from their second version.
         script = self.step_script("Only net, os/user and runtime/cgo use cgo")
+        self.assertEqual(
+            script,
+            "set -euo pipefail\n"
+            "for arch in amd64 arm64; do\n"
+            "  for cgo in 1 0; do\n"
+            '    packages="$(CGO_ENABLED="$cgo" GOOS=linux GOARCH="$arch" go list -deps ./...)"\n'
+            '    found="$(CGO_ENABLED=1 GOOS=linux GOARCH="$arch" go list -e -f \'{{if and .CgoFiles '
+            '(not (eq .ImportPath "net" "os/user" "runtime/cgo"))}}{{.ImportPath}}{{end}}\' $packages)"\n'
+            '    if [ -n "$found" ]; then\n'
+            "      printf '%s\\n' \"$found\"\n"
+            '      echo "::error::the packages above use cgo on linux/$arch and are not on the list of '
+            'this step; every release build has cgo off"\n'
+            "      exit 1\n"
+            "    fi\n"
+            "  done\n"
+            "done\n",
+        )
         cgo = 'package %s\n\n// int answer(void) { return 7; }\nimport "C"\n\nvar Answer = int(C.answer())\n'
         # Every module here has a command that uses the packages on the list.
         listed = {"cmd/service/main.go": 'package main\n\nimport (\n\t_ "net"\n\t_ "os/user"\n)\n\n'
                                          'func main() {}\n'}
+        # A second module, for packages that this one only imports.
+        other = {"go.mod": "module synth\n\ngo 1.21\n\nrequire other v1.0.0\n\nreplace other => ./other\n",
+                 "other/go.mod": "module other\n\ngo 1.21\n"}
         error = ("::error::the packages above use cgo on linux/%s and are not on the list of this step; "
                  "every release build has cgo off\n")
         for name, files, status, output in (
@@ -6333,11 +6360,24 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
              1, "synth/stub\n" + error % "amd64"),
             ("a package of the standard library that is not on the list",
              {"loads/loads.go": 'package loads\n\nimport _ "plugin"\n'}, 1, "plugin\n" + error % "amd64"),
+            ("a package that only a file for builds without cgo imports",
+             {"loads/loads.go": "//go:build cgo\n\npackage loads\n",
+              "loads/loads_without_cgo.go": '//go:build !cgo\n\npackage loads\n\nimport _ "plugin"\n'},
+             1, "plugin\n" + error % "amd64"),
+            ("a package with the name of one on the list", {"cgo/cgo.go": cgo % "cgo"},
+             1, "synth/cgo\n" + error % "amd64"),
             ("a package of another module",
-             {"go.mod": "module synth\n\ngo 1.21\n\nrequire other v1.0.0\n\nreplace other => ./other\n",
-              "uses/uses.go": 'package uses\n\nimport _ "other/driver"\n',
-              "other/go.mod": "module other\n\ngo 1.21\n", "other/driver/driver.go": cgo % "driver"},
+             dict(other, **{"uses/uses.go": 'package uses\n\nimport _ "other/driver"\n',
+                            "other/driver/driver.go": cgo % "driver"}),
              1, "other/driver\n" + error % "amd64"),
+            # A package that exists only without cgo uses none.
+            ("a package of another module that has files only without cgo",
+             dict(other, **{
+                 "uses/uses.go": 'package uses\n\nimport _ "other/driver"\n',
+                 "other/driver/driver.go": "package driver\n",
+                 "other/driver/driver_without_cgo.go":
+                     '//go:build !cgo\n\npackage driver\n\nimport _ "other/without"\n',
+                 "other/without/without.go": "//go:build !cgo\n\npackage without\n"}), 0, ""),
             ("one architecture", {"arm/arm_arm64.go": cgo % "arm", "arm/arm.go": "package arm\n"},
              1, "synth/arm\n" + error % "arm64"),
             ("another system", {"mac/mac_darwin.go": cgo % "mac", "mac/mac.go": "package mac\n"}, 0, ""),
@@ -6345,19 +6385,74 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
             ("only a test", {"tested/tested.go": "package tested\n",
                              "tested/tested_test.go": 'package tested\n\nimport _ "plugin"\n'}, 0, ""),
             ("a package that is not Go", {"broken/broken.go": "no Go here\n"}, None, None),
+            ("a package that is not Go without cgo",
+             {"broken/code.go": "package broken\n",
+              "broken/broken.go": "//go:build !cgo\n\nno Go here\n"}, None, None),
         ):
-            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
-                write_module(directory, {}, dict(listed, **files))
-                done = subprocess.run(["bash", "-e", "-c", script], cwd=directory,
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                if status is None:
-                    # go list says what is wrong, and the step fails.
-                    self.assertNotEqual(done.returncode, 0, done.stdout)
-                    self.assertEqual(done.stdout, b"")
-                    self.assertIn(b"broken.go", done.stderr)
-                else:
-                    self.assertEqual((done.returncode, done.stdout.decode("utf-8")), (status, output),
-                                     done.stderr)
+            with self.subTest(name=name):
+                self.step_ends(script, dict(listed, **files), status, output)
+
+    def test_the_builds_without_cgo_have_the_packages_that_are_tested(self):
+        # Runs the script of the step as the runner does, in throwaway
+        # modules. Both builds without cgo pass on every module here but the
+        # last two: "./..." leaves out a package that has no file for a build.
+        script = self.step_script("The builds without cgo have the packages that are tested")
+        self.assertEqual(
+            script,
+            "set -euo pipefail\n"
+            'tested="$(CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go list ./...)"\n'
+            "for arch in amd64 arm64; do\n"
+            '  released="$(CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go list ./...)"\n'
+            '  if [ "$released" != "$tested" ]; then\n'
+            "    diff <(printf '%s\\n' \"$tested\") <(printf '%s\\n' \"$released\") || true\n"
+            '    echo "::error::the build for linux/$arch without cgo does not have the packages of the '
+            "build that is tested; above, < marks a package that only the tested build has and > one "
+            'that only the build without cgo has"\n'
+            "    exit 1\n"
+            "  fi\n"
+            "done\n",
+        )
+        command = "package main\n\nfunc main() {}\n"
+        error = ("::error::the build for linux/%s without cgo does not have the packages of the build that "
+                 "is tested; above, < marks a package that only the tested build has and > one that only "
+                 "the build without cgo has\n")
+        for name, files, status, output in (
+            ("the same packages", {}, 0, ""),
+            ("a command for amd64", {"cmd/tool/main.go": "//go:build amd64\n\n" + command},
+             1, "2d1\n< synth/cmd/tool\n" + error % "arm64"),
+            ("a command for arm64", {"cmd/tool/main_arm64.go": command},
+             1, "1a2\n> synth/cmd/tool\n" + error % "arm64"),
+            ("a command for builds with cgo", {"cmd/tool/main.go": "//go:build cgo\n\n" + command},
+             1, "2d1\n< synth/cmd/tool\n" + error % "amd64"),
+            ("a command for builds without cgo", {"cmd/tool/main.go": "//go:build !cgo\n\n" + command},
+             1, "1a2\n> synth/cmd/tool\n" + error % "amd64"),
+            # Its other files leave the package in every build.
+            ("a file for one architecture", {"cmd/service/more_arm64.go": "package main\n"}, 0, ""),
+            # No build for Linux has it, so none can lack it.
+            ("a command for another system", {"cmd/tool/main_darwin.go": command}, 0, ""),
+            ("a package that is not Go", {"broken/broken.go": "no Go here\n"}, None, None),
+            ("a package that is not Go without cgo",
+             {"broken/code.go": "package broken\n",
+              "broken/broken.go": "//go:build !cgo\n\nno Go here\n"}, None, None),
+        ):
+            with self.subTest(name=name):
+                self.step_ends(script, dict({"cmd/service/main.go": command}, **files), status, output)
+
+    def step_ends(self, script, files, status, output):
+        """Run the script of a step in a throwaway module of these files and
+        require its exit status and what it writes. With the status None, a go
+        command has to fail on the file broken.go, and the step with it."""
+        with tempfile.TemporaryDirectory() as directory:
+            write_module(directory, {}, files)
+            done = subprocess.run(["bash", "-e", "-c", script], cwd=directory,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if status is None:
+            # go list says what is wrong, and the step fails.
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertEqual(done.stdout, b"")
+            self.assertIn(b"broken.go", done.stderr)
+        else:
+            self.assertEqual((done.returncode, done.stdout.decode("utf-8")), (status, output), done.stderr)
 
     def step_script(self, name):
         """Return the script of the named step, as the runner runs it: the

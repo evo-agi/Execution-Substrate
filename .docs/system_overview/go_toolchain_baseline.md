@@ -110,18 +110,31 @@ file or exits with an error, so every Go file of the repository, whatever its
 build constraints, has to be as `gofmt` of that Go version writes it.
 
 The runner builds, vets and tests with cgo on, and the CGO-free builds of
-section 4 have it off. Three more steps are for those builds. Two run
+section 4 have it off. Four more steps are for those builds. Two run
 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...` and
 `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...`. The third fails when a
 package of the module, or a package that one of them imports outside a test,
 has a file that uses cgo on either architecture, unless it is `net`, `os/user`
 or `runtime/cgo` of the standard library: the first two have a second version
-that works without cgo, and a CGO-free build does not need the third. The two
-builds do not see every such package: with cgo off, `./...` leaves out a
-package whose files all use cgo, and a package may have other files for that
-case, which build and then fail when they run. The tests run with cgo on, so
-they use the cgo code of `net` and `os/user`, and a CGO-free build uses the
-other code of those two packages.
+that works without cgo, and a CGO-free build does not need the third. It
+covers what the module imports with cgo on and what it imports with cgo off.
+The two builds do not see every such package: with cgo off, `./...` leaves out
+a package whose files all use cgo, and a package may have other files for that
+case, which build and then fail when they run. The fourth fails when either
+CGO-free build has other packages than the build with cgo on linux/amd64, the
+one that the workflow vets and tests. Without it, `./...` would leave out a
+command whose files all have a build constraint that a CGO-free build does not
+meet, and the two builds would pass.
+
+The tests run with cgo on, so they use the cgo code of `net` and `os/user`,
+and a CGO-free build uses the other code of those two packages. `syscall`
+works differently too: in a program that is linked with cgo,
+`AllThreadsSyscall` and `AllThreadsSyscall6` always fail with `ENOTSUP`, and
+the functions that set user and group IDs call the C library.
+`es-runtime-support` drops its privileges with these functions, so a test that
+calls that code in its own process fails on this runner. The `es/app` tests
+check the drop in a container, with an `es-runtime-support` that they build
+with cgo off.
 
 Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and
 SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256

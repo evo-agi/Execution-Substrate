@@ -264,9 +264,11 @@ check-list
     the packages that "go list PACKAGES" prints. In the place of the names
     that go test lists it reads the test files that the go command would
     build for GOOS and GOARCH: one of them has to hold a line that starts
-    with "func", one space, the top-level test name and "(", as gofmt
-    writes every test. So it refuses a test that was renamed, removed or
-    moved to another package. It does not see a name that is defined twice,
+    with "func NAME(t *testing.T)", where NAME is the top-level test name
+    and any name may stand for t, or none, as gofmt writes every test. So it
+    refuses a test that was renamed, removed or moved to another package,
+    and TestMain, which go test does not list as a test when it takes a
+    *testing.M. It does not see a name that is defined twice,
     a subtest that does not exist, or whether a test still fails or skips
     itself: that takes the test binary, and those modes see it.
 
@@ -826,7 +828,9 @@ def check_list_from_sources(entries, skips, list_path, pattern):
             sources = test_sources(package)
             for path in paths:
                 name = path.split("/")[0]
-                start = re.compile(rb"^func %s\(" % name.encode("ascii"), re.MULTILINE)
+                start = re.compile(
+                    rb"^func %s\((?:\w+ )?\*testing\.T\)" % name.encode("ascii"), re.MULTILINE
+                )
                 if not any(start.search(source) for source in sources):
                     raise ListError(
                         "listed test is not defined in package %s: %s" % (package, name)
