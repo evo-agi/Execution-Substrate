@@ -786,7 +786,12 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
   `:prepare`/`:submit` admission path, not a CGS/EGS policy-language
   redesign, OPA/Rego surface, DSL, customer regex configuration, signed
   policy-bundle system, external policy service, or durable policy-decision
-  store.
+  store. The
+  [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
+  accepts three additions, each in its own change: Cedar rules that ES
+  evaluates itself, rules that the owner signs and an ES-owned record of each
+  admission decision, which may come while ES still decides by v0. None of
+  them is implemented.
 - ES does not own artifact publication, artifact storage, runtime-trust publication, scheduler state, Control Plane orchestration, checkpoint, review, finalization, Vault token brokerage, or Codex token brokerage.
 - Control Plane owns orchestration, Temporal workflow state, review,
   checkpoint, finalization, intervention, and operator-facing control
@@ -1184,6 +1189,7 @@ Current successful response shapes:
 - The ES public request model is explicitly reopened in `PLANS.md`.
 - The current prepare/submit split, payload-resolution path, runtime mount model, and scheduler handoff shape are live today but not treated as settled architecture.
 - Whether runtime profiles remain annotation-selected overlays or become part of a later re-derived ES admission model remains reopened.
+- The long-term ES admission policy model is explicitly reopened in `PLANS.md` (Workstream D).
 
 ## 8. EGS Policy Contract
 
@@ -1806,6 +1812,7 @@ The following cross-service seams are active today and explicitly not fixed arch
 - The workload-zone Vault runtime-config ownership surface.
 - The AGS publish grammar and fact-assembly model.
 - The ES request model, payload-resolution path, and scheduler handoff shape.
+- The long-term ES admission policy model.
 - The EGS runtime-trust form and response wrapper.
 - The ES/runtime identity handoff surface, including reserved path conventions.
 - The runtime-profile selection vocabulary and whether it remains annotation based.

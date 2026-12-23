@@ -75,7 +75,12 @@ Those absences are current facts, not design commitments.
   executions. It is local to ES admission and does not make CP the final ES
   gate, make IM policy/run/runtime authority, or import CGS `id.conf`,
   OPA/Rego, a DSL, customer regex config, signed policy bundles, an external
-  policy service, or durable policy-decision storage into ES.
+  policy service, or durable policy-decision storage into ES. The
+  [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
+  accepts three additions, each in its own change: Cedar rules that ES
+  evaluates itself, rules that the owner signs and an ES-owned record of each
+  admission decision, which may come while ES still decides by v0. None of
+  them is implemented, and an external policy service stays excluded.
 - For Workstream C0, ES owns the public admission model, prepare model, submit
   model, Nomad-backed lifecycle projection, retained opaque result bundles,
   runtime-profile compatibility, runtime-boundary handoff semantics, and
@@ -787,6 +792,7 @@ temporary compatibility edge continue.
 **Reopened seams**
 
 - The long-term ES request model and package-resolution shape
+- The long-term ES admission policy model
 - The current division between prepare-time composition and submit-time execution
 - Submit idempotency, submit correlation, and recovery: the target contract is
   ES-owned, current no-key submit remains current behavior, and future
@@ -1009,7 +1015,7 @@ These layers can create coupling pressure without owning domain responsibilities
 - Workload-zone Vault runtime-config ownership, especially the long-term owner of the named config reference
 - ARS storage, registration, and discoverability shape, including the current runtime-facing discovery record, secondary descriptor support path, and index contract
 - AGS publication responsibility shape and its relationship to shared signed fact assembly
-- ES admission surface and runtime package boundary, including prepare/submit partitioning and package-resolution assumptions
+- ES admission surface and runtime package boundary, including prepare/submit partitioning, the admission policy model and package-resolution assumptions
 - EGS policy-publication shape, especially the current trust model form
 - ES runtime identity handoff surface, including reserved runtime workspace conventions
 - The role of `internal/contracts/evidence` in cross-boundary coupling
