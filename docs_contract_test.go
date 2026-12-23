@@ -15070,7 +15070,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2Contract(t *testing.T) {
 		"delete `operational_local_v1` (D-3)", "no **Temporary compatibility\nedge** remains on this path",
 		"`CP-ROLLBACK`, `CP-EPOCH`, `CP-POLICY-CUSTODY`, `CP-NATIVE`, `CP-RELEASE`,\n`CP-NOMAD-ACL`, `CP-PUBLIC-MAPPING`")
 	assertContainsAll(t, "separate evidence and policy ownership", admission,
-		"separately on `resolvedExecution`", "private SQLite writer accepts only an exact inspected",
+		"separately on `resolvedExecution`", "neither path takes another evaluator",
 		"one durable admission row", "does not change the epoch", "no compatibility edge is retained on this",
 		"The view is held by the admission\nstate package behind its own lock",
 		"naming, copying or restoring that state does not compile\noutside the package",

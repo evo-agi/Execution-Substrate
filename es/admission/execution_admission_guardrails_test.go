@@ -11355,7 +11355,7 @@ func TestPrepareRejectsUnsupportedRuntimeProfileWithoutRunState(t *testing.T) {
 	assertDirectoryEmpty(t, stagingRoot)
 	assertDirectoryEmpty(t, resultsRoot)
 	// The runtime-profile refusal comes at the grant step, before the
-	// content policies, so the payload is never read (red-team 2 of ES PR
+	// payload's shape check, so the payload is never read (red-team 2 of ES PR
 	// #73, RT73B-2): discovery, evidence and the workload-zone Vault config.
 	if len(arsCalls) != 3 || arsCalls["/v1/blobs/"+fixture.discovery.Payload.Digest+":bytes"] != 0 {
 		t.Fatalf("expected runtime-profile failure to remain admission-bounded without a payload read, got ARS calls %v", arsCalls)

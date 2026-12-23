@@ -1092,8 +1092,8 @@ same original. This is only bounded local Service admission over retained
 bytes. Inside a SQLite writer the lock order is writer then a brief
 read of the admission state under its lock, without `Service.mu`. Take the
 handle of the immutable view while the latch and confirmation state allow
-it, release that lock, run bounded local evidence verification,
-trust and built-in `RequiredInputClasses`/`Evaluate`, then sample the view,
+it, release that lock, run bounded local evidence verification, the trust
+check, the payload's shape check and the owner policy's rules, then sample the view,
 latches, deadline and identity again before positive return. No resolver,
 ARS/EGS read, arbitrary evaluator, filesystem materialization or provider I/O
 runs in this callback. Commission, advance and withdrawal take the custody

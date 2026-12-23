@@ -533,6 +533,9 @@ var ownerPolicyMentions = map[string][]string{
 		"- The `static-script` payload check requires exactly one effective regular top-level `entrypoint` after trimming pathname whitespace and cleaning slash-separated tar paths.",
 		"Rejection follows Go tar `Next` metadata parsing but precedes logical body reading and runtime file creation. " +
 			"The 16 MiB budget of the payload check counts gzip-emitted tar bytes, not tar.",
+		"There ES evaluates only the rules that it reads from the document the view holds, with the same code as ordinary admission, and neither path takes another evaluator.",
+		"The nil-default `asked` test hook sees a copy of the run just before ES asks the rules of the owner policy about it; it cannot change inputs or a decision and has no non-test configuration caller.",
+		"observation of the run that the rules are asked about,",
 		"- Do not let the owner policy claim universal malware detection, complete command sandboxing, endpoint security, independent audit, public/demo readiness, runtime identity/Vault proof, IM support-bundle proof, or Control Plane prompt/workspace semantics.",
 		"- Do not include raw payload text in API responses, logs, docs, test names, test failure helpers, reports, traces, retained bundles, support bundles, or generated artifacts.",
 	},
@@ -545,6 +548,7 @@ var ownerPolicyMentions = map[string][]string{
 	".docs/execution_lifecycle/reliable_submit_operational_handoff.md": {
 		"* is the normalized trust model, the sequence of the v2 trust model that carried it, the provenance verifier (algorithm, key ID, public key) and the owner policy (`.docs/execution_lifecycle/contracts.md`, section 5D) a process would use to admit, and the release of the ES build it runs.",
 		"- **Admission digest** is SHA-256 over the label `ESOHADM4` followed by length-framed fields: the sequenced trust bytes (the v2 trust model's signed bytes without its nonce, `.docs/system_overview/contracts.md` section 8), the verifier algorithm, key ID and public key, the document of the owner policy, and last the release.",
+		"run bounded local evidence verification, the trust check, the payload's shape check and the owner policy's rules, then sample the view, latches, deadline and identity again before positive return.",
 		"A retry after a changed owner policy, artifact revocation or signer revocation is refused at its first remaining cut, after a committed run assignment or intent, without advancing or disclosing the claim.",
 		"An eligible retained cut observes the run that the owner policy is asked about: the caller of the delivery, the artifact and its publisher and signer key from the authenticated evidence, and the profile and limits of the bound plan.",
 		"The existing per-instance `operationalAdmissionProofHooks` may carry one nil-default `asked` callback for inert test observation. " +
@@ -623,7 +627,7 @@ func TestThePolicyNonClaimsAreDocumented(t *testing.T) {
 // Admission Policy Layer v0 had, outside the history of a runbook: a reader
 // must not configure or expect a check that is gone.
 func TestNoDocumentStillDescribesTheContentPolicies(t *testing.T) {
-	retired := regexp.MustCompile(`selected-destructive-shell-command|configured-static-script-literal-deny|destructive_shell_command_denied|configured_static_script_content_denied|admission_policy_input_unavailable|static_script_payload_text|configured_literal_policy_demo`)
+	retired := regexp.MustCompile(`selected-destructive-shell-command|configured-static-script-literal-deny|destructive_shell_command_denied|configured_static_script_content_denied|admission_policy_input_unavailable|static_script_payload_text|configured_literal_policy_demo|AdmissionPolicyEvaluator|admissionPolicySet|RequiredInputClasses|contextObserved`)
 	dated := regexp.MustCompile(`(?m)^- \*\*\d{4}-\d{2}-\d{2}:\*\*.*$`)
 	checked := 0
 	for _, root := range []string{"PLANS.md", "README.md", "AGENTS.md", ".docs", ".runbooks", ".examples", "scripts"} {

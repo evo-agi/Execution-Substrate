@@ -182,6 +182,27 @@ func TestAMissingOwnerPolicyRevisionIsDamage(t *testing.T) {
 	}
 }
 
+// A read of the revisions that breaks off is an error. It never looks like a
+// policy with fewer revisions.
+func TestAReadOfTheOwnerPolicyThatBreaksOffIsAnError(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir).(*sqliteStore)
+	addPolicy(t, store, 1)
+	addPolicy(t, store, 2)
+	// SQLite cannot evaluate abs of the lowest integer.
+	if _, err := store.conn.ExecContext(ctx, `ALTER TABLE es_owner_policy RENAME TO kept;
+CREATE VIEW es_owner_policy AS SELECT revision, document, CASE revision WHEN 2 THEN abs(-9223372036854775807 - 1) ELSE signatures END AS signatures FROM kept`); err != nil {
+		t.Fatal(err)
+	}
+	read := 0
+	err := store.OwnerPolicyRevisions(ctx, func(OwnerPolicyRevision) error { read++; return nil })
+	if read != 1 || err == nil {
+		t.Fatalf("read %d revisions of two, the second one unreadable: %v", read, err)
+	}
+}
+
 // Restore raises the policy floor to the value proven outside the restored
 // state. The revisions are then added again up to it, and the floor stands
 // still until they pass it.

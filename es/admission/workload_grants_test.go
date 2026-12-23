@@ -396,8 +396,8 @@ func TestNetworkRunWithoutAGrantIsRefusedOnPrepareAndSubmitBeforeAnyEffect(t *te
 				} else {
 					assertNetworkAccessNotGranted(t, err)
 				}
-				// The grant policies run before the content policies, so a
-				// refused run fetches no payload.
+				// ES looks for a grant before it reads the payload, so a
+				// refused run fetches none.
 				if reads := handler.log.count("/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes"); reads != 0 {
 					t.Fatalf("a refused run read its payload %d times", reads)
 				}

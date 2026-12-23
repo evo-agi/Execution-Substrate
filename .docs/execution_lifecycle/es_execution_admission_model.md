@@ -48,12 +48,10 @@ commissioning the same startup proof, and trust JSON remains within the
 existing 256 KiB dependency response bound. The view is held by the admission
 state package behind its own lock, read under that lock and evaluated locally
 over authenticated frozen inputs at each protected cut, after the store has
-compared its token with the row under the SQLite writer lock. The ordinary
-replaceable `AdmissionPolicyEvaluator` remains available to ordinary
-admission; the private SQLite writer accepts only an exact inspected
-`admissionPolicySet` of supported built-ins, refusing unknown or nested
-implementations before calling them. Nil uses the validated configuration
-default. Replacing trust, verifier, policy or the ES release
+compared its token with the row under the SQLite writer lock. There ES
+evaluates only the rules that it reads from the document the view holds, with
+the same code as ordinary admission, and neither path takes another evaluator.
+Replacing trust, verifier, policy or the ES release
 does not change the epoch. A restarted process advances the generation; a
 process holding an older token commits no further first-effect write, and in-flight claims are judged again
 by the new content. Withdrawal is durable and domain-wide. The private path
@@ -86,12 +84,12 @@ declaration of each owning type. The existing
 state protects the latches and the confirmation time; the view is immutable
 after one-shot construction, and final owner entry samples it under the
 documented owner-to-state lock order. A finite reference count alone is not a lock
-correctness proof. The nil-default `contextObserved` test hook sees a detached
-completed retained policy context immediately before the existing built-in
-evaluation; it cannot change inputs or a decision and has no non-test
+correctness proof. The nil-default `asked` test hook sees a copy
+of the run just before ES asks the rules of the owner policy about it; it
+cannot change inputs or a decision and has no non-test
 configuration caller. An independent signed-v2 byte oracle, the published v1
-bytes as a negative vector, validly signed contradictions, populated
-policy-context observation, two and three Services on one domain, two
+bytes as a negative vector, validly signed contradictions, observation of the
+run that the rules are asked about, two and three Services on one domain, two
 processes on one database and a fake signed EGS are maintained acceptance
 evidence.
 
