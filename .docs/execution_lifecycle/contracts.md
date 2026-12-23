@@ -1178,6 +1178,7 @@ does not apply is left out:
 | `previous` | The SHA-256 of the exact bytes of the entry before, written as `sha256:` and 64 hexadecimal digits; 64 zeros in entry 1. |
 | `installation` | `id` and `epoch` of the installation that wrote the entry (`.docs/system_overview/configuration.md`, ES, "state"). |
 | `time` | When ES wrote the entry, by its host's clock, in UTC to the millisecond, such as `2026-12-24T15:04:05.006Z`. |
+| `salt` | 128 random bits, drawn anew for each entry, as 32 hexadecimal digits. Someone who has only an entry's hash cannot test a guess at the entry against it. |
 | `operation` | `prepare` or `submit`. |
 | `outcome` | `admit`, `refuse` or `unknown`. |
 | `stage` | Where ES stopped (below). Not in an admit. |
@@ -1262,6 +1263,20 @@ one record can then have entries of more than one.
 - A full record is refused in the same way until the owner trims it.
 - A caller that leaves before the answer does not keep its request out of the
   record.
+
+### Showing a decision to others
+
+- An entry is private: it names callers, publishers and artifacts. ES signs
+  none and sends none anywhere. Only the entry's number, hash, operation,
+  outcome and trace ID go into ES's log.
+- An entry is checked as a whole, so a copy with a field taken out no longer
+  fits its hash, and would not fit a signature over it either. A statement about
+  a decision that is signed or shown to others is therefore a document of its
+  own. It holds only the fields that its readers may see, and can name the entry
+  by its hash. ES makes no such document yet.
+- The `salt` stays private with the entry. So do `request.digest` and
+  `config.digest`: each is a digest, without a salt, of text that is private,
+  and a guess at that text can be tested against it.
 
 ### Limits
 

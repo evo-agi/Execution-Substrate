@@ -863,7 +863,8 @@ of the installation is to join this database rather than a second store.
   epoch, the first and the last entry, and the hash of the last. With
   `-after <n>` it writes only the entries after number `<n>`, and fails when
   the record ends before `<n>`. It checks the whole record as it reads, and
-  fails on one that does not add up.
+  fails on one that does not add up. Keep the file where only you can read it:
+  it is as private as the record.
 - Remove old entries only from a record you have printed, and keep that copy on
   another host. With ES stopped, run
   `es state trim-decisions -config <es.json> -through <n> -hash <hash>`, which
