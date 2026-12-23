@@ -93,6 +93,47 @@ func TestReserveTestPortInNeverHandsOutAPortTwice(t *testing.T) {
 	}
 }
 
+func TestReleaseReturnsAPortToItsPart(t *testing.T) {
+	port, err := ReserveValue(ownTests)
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	Release(t, ownTests, port)
+	got, err := reserveTestPortIn(port, port+1, 0)
+	if err != nil {
+		t.Fatalf("reserve released port %d: %v", port, err)
+	}
+	if got != port {
+		t.Fatalf("reserveTestPortIn returned port %d, want the released port %d", got, port)
+	}
+}
+
+func TestReleaseRefusesARangeOfAnotherPackageOrAPortOutsideIt(t *testing.T) {
+	port, err := ReserveValue(ownTests)
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	for _, tc := range []struct {
+		dir  string
+		r    Range
+		port int
+		want string
+	}{
+		{"/work/execution-substrate/scripts", ownTests, port, "belongs to the tests of internal/testports"},
+		{"/work/execution-substrate/internal/testports", Range{low: ownTests.low, high: ownTests.high - 1, owner: ownTests.owner}, port, "is not a part of the test port range"},
+		{"/work/execution-substrate/internal/testports", ownTests, ownTests.low - 1, "is outside"},
+		{"/work/execution-substrate/internal/testports", ownTests, ownTests.high, "is outside"},
+	} {
+		err := releaseFor(tc.dir, tc.r, tc.port)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("releaseFor(%q, %v, %d) = %v, want an error naming %q", tc.dir, tc.r, tc.port, err, tc.want)
+		}
+	}
+	if got, err := reserveTestPortIn(port, port+1, 0); err == nil {
+		t.Fatalf("a refused release handed port %d out again as %d", port, got)
+	}
+}
+
 func TestCheckTestPortRangeOutsideRefusesAnOverlap(t *testing.T) {
 	cases := []struct {
 		text string
@@ -222,6 +263,7 @@ func TestReserveTestPortRefusesARangeThatIsNotAPart(t *testing.T) {
 	for _, r := range []Range{
 		{},
 		{low: ownTests.low, high: ownTests.low + 100, owner: ownTests.owner},
+		{low: Scripts.low, high: Scripts.low + 100, owner: Scripts.owner},
 		{low: ownTests.low, high: ownTests.high, owner: "es/app"},
 		{low: 17000, high: 17100, owner: "internal/testports"},
 	} {
@@ -235,7 +277,7 @@ func TestReserveTestPortRefusesARangeThatIsNotAPart(t *testing.T) {
 // belongs to, as the compiler recorded that directory: an absolute path, or
 // one that starts with the module path in a build with -trimpath.
 func TestReserveRefusesAPartOfAnotherPackage(t *testing.T) {
-	for _, r := range []Range{ESApp, AGSApp} {
+	for _, r := range []Range{ESApp, AGSApp, Scripts} {
 		if port, err := ReserveValue(r); err == nil || !strings.Contains(err.Error(), "belongs to the tests of "+r.owner) {
 			t.Errorf("ReserveValue(%v) from internal/testports = %d, %v; want the refusal of another package's part", r, port, err)
 		}
@@ -259,9 +301,13 @@ func TestReserveRefusesAPartOfAnotherPackage(t *testing.T) {
 		{"execution-substrate/es/app", ESApp, true},
 		{"/work/execution-substrate/ags/app", AGSApp, true},
 		{"execution-substrate/ags/app", AGSApp, true},
+		{"/work/execution-substrate/scripts", Scripts, true},
+		{"execution-substrate/scripts", Scripts, true},
 		{"/work/execution-substrate/ags/app", ESApp, false},
 		{"/work/execution-substrate/es/app", AGSApp, false},
+		{"/work/execution-substrate/scripts", ESApp, false},
 		{"/work/execution-substrate/es/app/sub", ESApp, false},
+		{"/work/execution-substrate/scripts/sub", Scripts, false},
 		{"/work/execution-substrate/es/app2", ESApp, false},
 		{"/work/execution-substrate/res/app", ESApp, false},
 		{"/work/execution-substrate/internal/testports", ESApp, false},
@@ -273,6 +319,14 @@ func TestReserveRefusesAPartOfAnotherPackage(t *testing.T) {
 		if refused == tc.ok {
 			t.Errorf("reserveFor(%q, %v) = %v, want ok=%v", tc.dir, tc.r, err, tc.ok)
 		}
+	}
+}
+
+// The scripts part is the ports from 16500 to 16999, directly above this
+// package's own part.
+func TestScriptsPartLiesDirectlyAboveOwnTests(t *testing.T) {
+	if ownTests.high != 16500 || Scripts.owner != "scripts" || Scripts.low != ownTests.high || Scripts.high != 17000 || !isPart(Scripts) {
+		t.Errorf("the scripts part is %v and the own tests part is %v, want the scripts part to be test ports 16500-16999 of scripts directly above ownTests", Scripts, ownTests)
 	}
 }
 
@@ -314,8 +368,8 @@ func TestPartsLieInsideTheTestPortRangeBelowTheSupportedLocalPortsAndApart(t *te
 		t.Fatalf("the supported-local default port base %d lies below the test port range", base)
 	}
 
-	if len(parts) < 3 {
-		t.Fatalf("parts = %v, want at least the parts of es/app, ags/app and this package", parts)
+	if len(parts) < 4 {
+		t.Fatalf("parts = %v, want at least the parts of es/app, ags/app, this package and scripts", parts)
 	}
 	owners := map[string]bool{}
 	for i, r := range parts {
