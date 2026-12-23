@@ -33,8 +33,4 @@ func TestTheAllowanceOnTheContractPage(t *testing.T) {
 	if MaxRunSpend != 1_000_000*dollar || MaxAllowanceTime != 7*24*time.Hour || MaxAllowanceBytes != 16<<10 || runTokenRandomBytes*8 != 256 {
 		t.Errorf("the code has %s, %v, %d bytes and %d random bytes", MaxRunSpend, MaxAllowanceTime, MaxAllowanceBytes, runTokenRandomBytes)
 	}
-	testutil.ContainsAll(t, page, testutil.Compact(testutil.Read(t, page)), "MAGS takes 4,096 tokens.")
-	if UnpublishedPromptTokens != 4_096 {
-		t.Errorf("the code takes %d tokens", UnpublishedPromptTokens)
-	}
 }

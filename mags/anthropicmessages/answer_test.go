@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"execution-substrate/mags/contract"
+	"execution-substrate/mags/modelapi"
 )
 
 const testModel = "claude-sonnet-5-5"
@@ -51,7 +51,7 @@ func read(t *testing.T, text string) Reading {
 func TestTheCountsOfACompleteAnswer(t *testing.T) {
 	t.Parallel()
 
-	want := contract.TokenCounts{Input: 25, CacheWrite5m: 300, CacheRead: 4000, Output: 15}
+	want := modelapi.TokenCounts{Input: 25, CacheWrite5m: 300, CacheRead: 4000, Output: 15}
 	check := func(name string, reading Reading) {
 		t.Helper()
 		if reading.Tokens == nil || *reading.Tokens != want || reading.Unclear != "" || reading.UnknownPrice != "" || reading.VendorModel != testModel {
@@ -88,7 +88,7 @@ func TestTheLargerOfTwoCountsStands(t *testing.T) {
 	reading := read(t, startEvent+
 		`data: {"type":"message_delta","usage":{"output_tokens":90}}`+"\n\n"+
 		`data: {"type":"message_delta","usage":{"input_tokens":30,"cache_creation_input_tokens":null,"cache_read_input_tokens":3999,"output_tokens":80}}`+"\n\n"+stopEvent)
-	want := contract.TokenCounts{Input: 30, CacheWrite5m: 300, CacheRead: 4000, Output: 90}
+	want := modelapi.TokenCounts{Input: 30, CacheWrite5m: 300, CacheRead: 4000, Output: 90}
 	if reading.Tokens == nil || *reading.Tokens != want || reading.Unclear != "" {
 		t.Fatalf("%+v, tokens %+v", reading, reading.Tokens)
 	}
@@ -97,7 +97,7 @@ func TestTheLargerOfTwoCountsStands(t *testing.T) {
 func TestCacheWritesByLifetime(t *testing.T) {
 	t.Parallel()
 
-	for usage, want := range map[string]contract.TokenCounts{
+	for usage, want := range map[string]modelapi.TokenCounts{
 		`"input_tokens":1,"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":6}`: {Input: 1, CacheWrite5m: 4, CacheWrite1h: 6, Output: 2},
 		`"input_tokens":1,"cache_creation_input_tokens":10`:                                               {Input: 1, CacheWrite5m: 10, Output: 2},
 		`"input_tokens":1,"cache_creation_input_tokens":10,"cache_creation":null`:                         {Input: 1, CacheWrite5m: 10, Output: 2},

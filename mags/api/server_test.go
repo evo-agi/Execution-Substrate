@@ -18,6 +18,7 @@ import (
 
 	"execution-substrate/internal/callerauth/callerauthtest"
 	"execution-substrate/mags/contract"
+	"execution-substrate/mags/modelapi"
 	"execution-substrate/mags/spend"
 	"execution-substrate/mags/vendorkeys"
 )
@@ -53,7 +54,7 @@ func newFixture(t *testing.T, maxBytes int64) *fixture {
 	t.Cleanup(func() { store.Close() })
 	f.store = store
 	f.keys = vendorkeys.New(filepath.Join(f.folder, "keys"))
-	if _, err := f.keys.Import(contract.AnthropicMessages, "dev", strings.NewReader("sk-ant-api00-stand-in-key-for-tests")); err != nil {
+	if _, err := f.keys.Import(modelapi.AnthropicMessages, "dev", strings.NewReader("sk-ant-api00-stand-in-key-for-tests")); err != nil {
 		t.Fatal(err)
 	}
 	f.started.Store(true)
@@ -68,7 +69,7 @@ func newFixture(t *testing.T, maxBytes int64) *fixture {
 func allowance(change ...func(*contract.Allowance)) string {
 	a := contract.Allowance{
 		Schema: contract.AllowanceSchema, Run: contract.Run{ID: runID, TokenDigest: "sha256:" + strings.Repeat("0a", 32)}, Lane: "agents",
-		ModelAPIs:      []contract.ModelAPIAccess{{API: contract.AnthropicMessages, KeyName: "dev", Models: []string{"claude-sonnet-5-5"}}},
+		ModelAPIs:      []contract.ModelAPIAccess{{API: modelapi.AnthropicMessages, KeyName: "dev", Models: []string{"claude-sonnet-5-5"}}},
 		MaxRunSpendUSD: "5.00", EndsAt: contract.FormatTime(testNow.Add(time.Hour)),
 	}
 	for _, change := range change {
@@ -167,6 +168,7 @@ func TestAnAllowanceThatMAGSCannotServe(t *testing.T) {
 		"ends now":          {target, allowance(func(a *contract.Allowance) { a.EndsAt = contract.FormatTime(testNow) }), "has passed", 400},
 		"ends too late":     {target, allowance(func(a *contract.Allowance) { a.EndsAt = contract.FormatTime(testNow.Add(7*24*time.Hour + time.Second)) }), "more than 7 days away", 400},
 		"an unknown lane":   {target, allowance(func(a *contract.Allowance) { a.Lane = "other" }), `no lane \"other\"`, 400},
+		"an unknown API":    {target, allowance(func(a *contract.Allowance) { a.ModelAPIs[0].API = "other" }), `does not know the model API \"other\": use one of [\"anthropic-messages\"]`, 400},
 		"an unknown model":  {target, allowance(func(a *contract.Allowance) { a.ModelAPIs[0].Models = []string{"claude-sonnet-5-5", "other"} }), `\"other\"`, 400},
 		"a key that is not": {target, allowance(func(a *contract.Allowance) { a.ModelAPIs[0].KeyName = "other" }), `no key \"other\"`, 400},
 	} {
@@ -186,7 +188,7 @@ func TestAnAllowanceThatMAGSCannotServe(t *testing.T) {
 	}
 
 	f = newFixture(t, 1<<40)
-	if err := os.Chmod(filepath.Join(f.folder, "keys", contract.AnthropicMessages, "dev"), 0o644); err != nil {
+	if err := os.Chmod(filepath.Join(f.folder, "keys", modelapi.AnthropicMessages, "dev"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if status, body := f.put(target, allowance()); status != 400 || !strings.Contains(body, `cannot use the key \"dev\"`) {
@@ -244,7 +246,7 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.put(target, allowance())
-	if err := errors.Join(os.Remove(run), os.Chmod(filepath.Join(f.folder, "keys", contract.AnthropicMessages, "dev"), 0o644)); err != nil {
+	if err := errors.Join(os.Remove(run), os.Chmod(filepath.Join(f.folder, "keys", modelapi.AnthropicMessages, "dev"), 0o644)); err != nil {
 		t.Fatal(err)
 	}
 	f.put(target, allowance())

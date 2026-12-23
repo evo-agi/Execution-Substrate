@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"execution-substrate/mags/contract"
+	"execution-substrate/mags/modelapi"
 	"execution-substrate/mags/spend"
 	"execution-substrate/mags/vendorclient"
 	"execution-substrate/mags/vendorclient/standin"
@@ -84,7 +85,7 @@ func newFixture(t *testing.T, change ...func(*contract.Allowance)) *fixture {
 	}
 	f.store = store
 	f.keys = vendorkeys.New(filepath.Join(f.folder, "keys"))
-	if _, err := f.keys.Import(contract.AnthropicMessages, "dev", strings.NewReader(vendorKey)); err != nil {
+	if _, err := f.keys.Import(modelapi.AnthropicMessages, "dev", strings.NewReader(vendorKey)); err != nil {
 		t.Fatal(err)
 	}
 	token, err := contract.NewRunToken(runID)
@@ -94,7 +95,7 @@ func newFixture(t *testing.T, change ...func(*contract.Allowance)) *fixture {
 	f.token = token
 	allowance := contract.Allowance{
 		Schema: contract.AllowanceSchema, Run: contract.Run{ID: runID, TokenDigest: contract.RunTokenDigest(token)}, Lane: "agents",
-		ModelAPIs:      []contract.ModelAPIAccess{{API: contract.AnthropicMessages, KeyName: "dev", Models: []string{model, "claude-haiku-5-5"}}},
+		ModelAPIs:      []contract.ModelAPIAccess{{API: modelapi.AnthropicMessages, KeyName: "dev", Models: []string{model, "claude-haiku-5-5"}}},
 		MaxRunSpendUSD: "5.00", EndsAt: contract.FormatTime(time.Now().Add(time.Hour)),
 	}
 	for _, change := range change {
@@ -210,7 +211,7 @@ type record struct {
 		Model     string
 		RequestID string `json:"request_id"`
 	}
-	Tokens        *contract.TokenCounts
+	Tokens        *modelapi.TokenCounts
 	ChargedUSD    string `json:"charged_usd"`
 	EndsAllowance string `json:"ends_allowance"`
 }
@@ -300,7 +301,7 @@ func TestARequestGoesThrough(t *testing.T) {
 	}
 	got := records[1]
 	if got.Event != "ended" || got.Request != 1 || got.Status != 200 || got.Refusal != "" || got.ResponseBytes != int64(len(text)) || got.Vendor.Model != model ||
-		got.Vendor.RequestID != "req_1" || got.ChargedUSD != charged || got.EndsAllowance != "" || got.Tokens == nil || *got.Tokens != (contract.TokenCounts{Input: 100, Output: 20}) {
+		got.Vendor.RequestID != "req_1" || got.ChargedUSD != charged || got.EndsAllowance != "" || got.Tokens == nil || *got.Tokens != (modelapi.TokenCounts{Input: 100, Output: 20}) {
 		t.Errorf("second line %+v", got)
 	}
 }
@@ -510,7 +511,7 @@ func TestAKeyThatIsGone(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	if err := os.Remove(filepath.Join(f.folder, "keys", contract.AnthropicMessages, "dev")); err != nil {
+	if err := os.Remove(filepath.Join(f.folder, "keys", modelapi.AnthropicMessages, "dev")); err != nil {
 		t.Fatal(err)
 	}
 	f.refuses("no key", f.request(strings.NewReader(smallBody)), 403, "permission_error", vendorKeyUnavailable)
@@ -518,7 +519,7 @@ func TestAKeyThatIsGone(t *testing.T) {
 		t.Errorf("ledger line %+v", got)
 	}
 	const second = vendorKey + "-2"
-	if _, err := f.keys.Import(contract.AnthropicMessages, "dev", strings.NewReader(second)); err != nil {
+	if _, err := f.keys.Import(modelapi.AnthropicMessages, "dev", strings.NewReader(second)); err != nil {
 		t.Fatal(err)
 	}
 	if status, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
@@ -1069,7 +1070,7 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 			hello(f)
 		}, []string{"the price of model \"" + model + "\" was valid until "}},
 		{"no key", func(f *fixture) {
-			if err := os.Remove(filepath.Join(f.folder, "keys", contract.AnthropicMessages, "dev")); err != nil {
+			if err := os.Remove(filepath.Join(f.folder, "keys", modelapi.AnthropicMessages, "dev")); err != nil {
 				t.Fatal(err)
 			}
 			hello(f)

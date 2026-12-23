@@ -10,13 +10,13 @@ import (
 	"testing/iotest"
 
 	"execution-substrate/internal/testroot"
-	"execution-substrate/mags/contract"
+	"execution-substrate/mags/modelapi"
 )
 
 // testKey has the form of a key and is none.
 const testKey = "sk-ant-api00-stand-in-key-for-tests"
 
-const api = contract.AnthropicMessages
+const api = modelapi.AnthropicMessages
 
 func TestAnImportedKeyServesTheNextRead(t *testing.T) {
 	t.Parallel()

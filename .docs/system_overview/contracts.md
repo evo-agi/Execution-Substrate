@@ -1635,8 +1635,8 @@ model API and how much it may spend, before the run starts.
 - `GET /health`, whose `additional_properties.lanes` holds, for each lane, its
   `name` and `refused_run_tokens`: how many requests its door has refused for
   their run token since MAGS started.
-- The Go types, the run token, the price table and the one accepted encoding
-  of an allowance are in `mags/contract`.
+- The Go types, the run token and the one accepted encoding of an allowance are
+  in `mags/contract`. It names no model API, model or price.
 - A run does not use this surface. What a run may send to the door of its
   lane, and what it gets back, is in
   `.docs/system_overview/egress_lanes.md`, sections 8 to 10.
@@ -1655,8 +1655,9 @@ model API and how much it may spend, before the run starts.
 
 ### Ownership boundary
 
-- MAGS owns the vendor keys, the closed list of requests, the price table and
-  the spend ledger. ES owns which run gets an allowance, and with what values.
+- MAGS owns the vendor keys, the closed list of requests, the list of model
+  APIs, the price table and the spend ledger. ES owns which run gets an
+  allowance, and copies its values from the owner's configuration.
 - The ledger decides nothing in ES.
 
 ## 10. Runtime Identity Handoff Contract

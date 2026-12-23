@@ -13,7 +13,7 @@ import (
 	"strings"
 
 	"execution-substrate/mags/closedlist"
-	"execution-substrate/mags/contract"
+	"execution-substrate/mags/modelapi"
 )
 
 const (
@@ -263,4 +263,4 @@ func AnswerHeader(vendor http.Header) http.Header {
 }
 
 // API is the name of this model API.
-const API = contract.AnthropicMessages
+const API = modelapi.AnthropicMessages

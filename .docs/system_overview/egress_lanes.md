@@ -51,6 +51,9 @@ lists what is still open.
   by name or by address, over any protocol.
 - The only kind of door is MAGS. A lane without a door is refused at startup,
   because a run that should reach nothing gets no lane.
+- ES does not depend on MAGS. ES starts, admits and runs everything that calls
+  no model while MAGS is down or not installed. The change that connects ES to
+  MAGS tests this.
 - Inside a lane, looking up a name outside it fails, because a lookup can
   carry data out. The run gets the address of its door as a setting.
 - No lane reaches everything. The lane `unrestricted` ends when runs move to
@@ -124,9 +127,14 @@ its limit:
   contract, which would make the amount an object that names its currency.
 - The grant rule does not change: it names a lane, and admission still decides
   in names only.
-- ES startup refuses an unknown model API, one listed twice, an empty or
-  repeated model name, a model without a current price (section 9), a lane
-  without a cap, and `reaches_workload_vault=true`. No door to the
+- ES copies `model_apis` and `max_run_spend_usd` into the allowance (section 7)
+  and checks only their form. ES startup refuses a model API listed twice, an
+  empty or repeated model name, and a lane without a cap.
+- ES holds no list of model APIs, models or prices. MAGS alone knows them, and
+  refuses an allowance with one that it does not know or that has no current
+  price. Then the run of that allowance does not start, and ES and every other
+  run go on.
+- ES startup refuses `reaches_workload_vault=true`. No door to the
   workload-zone Vault exists yet, so a run on one of these lanes gets no
   workload identity.
 - A run on a lane needs a time limit, because its allowance needs an end. ES
@@ -175,10 +183,10 @@ one. An allowance is one JSON object with these fields, all required:
   budget.
 - MAGS answers `400` to an allowance that it cannot serve: one in another form
   or encoding, one whose end has passed, one for a lane that MAGS does not
-  have, one with a model that has no current price, and one with a key that
-  MAGS cannot use. It answers `413` to one of more than 16 KiB, and `503` when
-  it cannot store one now. Without a stored allowance ES does not start the
-  run.
+  have, one with a model API that MAGS does not know, one with a model that has
+  no current price, and one with a key that MAGS cannot use. It answers `413`
+  to one of more than 16 KiB, and `503` when it cannot store one now. Without a
+  stored allowance ES does not start the run.
 - A request without an allowance in force is refused. When MAGS cannot read
   its allowances, it refuses every request.
 - A request in progress when the allowance ends is cut off, and its full
@@ -367,12 +375,12 @@ address outside the lane's own network.
   counts as spent. A ledger that is missing, or damaged in any other way,
   refuses its run's requests.
 
-One price table serves ES and MAGS. For each model it holds the price of each
-kind of token, every prompt size from which a higher price applies and the
-prices from there, the context limit, the most the model can write in one
-answer, the tokens the vendor adds to a request with tools, and the date until
-which the row is valid. A model has a row only when the vendor publishes every
-value of it. A model without a valid row is refused.
+MAGS has one price table. For each model it holds the price of each kind of
+token, every prompt size from which a higher price applies and the prices from
+there, the context limit, the most the model can write in one answer, the
+tokens the vendor adds to a request with tools, and the date until which the
+row is valid. A model has a row only when the vendor publishes every value of
+it. A model without a valid row is refused.
 
 The reservation is much higher than the usual cost, because most tokens are
 longer than one byte. So a run can be refused although some money is left. An

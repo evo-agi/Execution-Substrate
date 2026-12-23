@@ -13,6 +13,7 @@ import (
 	"execution-substrate/internal/httpx"
 	"execution-substrate/internal/observability"
 	"execution-substrate/mags/contract"
+	"execution-substrate/mags/modelapi"
 	"execution-substrate/mags/spend"
 	"execution-substrate/mags/vendorkeys"
 )
@@ -132,8 +133,11 @@ func (s *Server) checkNew(allowance contract.Allowance, terms contract.Terms) er
 		return fmt.Errorf("MAGS has no lane %q: add it to lanes in the config of MAGS", allowance.Lane)
 	}
 	for _, access := range allowance.ModelAPIs {
+		if !slices.Contains(modelapi.Known, access.API) {
+			return fmt.Errorf("MAGS does not know the model API %q: use one of %q", access.API, modelapi.Known)
+		}
 		for _, model := range access.Models {
-			if _, err := contract.PriceOf(access.API, model, now); err != nil {
+			if _, err := modelapi.PriceOf(access.API, model, now); err != nil {
 				return err
 			}
 		}

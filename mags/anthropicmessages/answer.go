@@ -9,7 +9,7 @@ import (
 	"regexp"
 	"slices"
 
-	"execution-substrate/mags/contract"
+	"execution-substrate/mags/modelapi"
 )
 
 // Reading is what the vendor's answer says about its cost.
@@ -18,7 +18,7 @@ type Reading struct {
 	VendorModel string
 	// Tokens are the vendor's counts, or nil when the answer is not complete
 	// or a count is missing.
-	Tokens *contract.TokenCounts
+	Tokens *modelapi.TokenCounts
 	// Unclear says why the counts do not settle the cost, or is empty.
 	Unclear string
 	// UnknownPrice names a price that the price table does not hold, or is
@@ -289,7 +289,7 @@ func (m *Meter) Reading() Reading {
 		reading.Unclear = "the answer has no count of its input"
 	}
 	hour := m.counts[cacheWrite1h]
-	reading.Tokens = &contract.TokenCounts{
+	reading.Tokens = &modelapi.TokenCounts{
 		Input: m.counts[inputTokens],
 		// The total can be there without its parts.
 		CacheWrite5m: max(m.counts[cacheWriteTokens]-hour, m.counts[cacheWrite5m]),

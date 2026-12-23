@@ -986,7 +986,7 @@ Provide a separate authorize-only decision surface for workload credential acces
 
 **Purpose**
 
-Be the only way from a run on an egress lane to a model API, so that a run never holds a vendor key and never spends more than its cap. The contract is `egress_lanes.md`.
+Be the only way from a run on an egress lane to a model API, so that a run never holds a vendor key and never spends more than its cap. ES does not depend on it: a run that calls no model needs no MAGS. The contract is `egress_lanes.md`.
 
 **Current ownership**
 
@@ -1026,7 +1026,7 @@ Be the only way from a run on an egress lane to a model API, so that a run never
 | `internal/callerauth` | Cross-cutting caller authentication for ARS, AGS, EGS, CGS, ES, and MAGS: reads the caller's SPIFFE ID from the verified client certificate and applies the one rule in `contracts.md` section 3A, including the bootstrap-issuer refusal | Authentication only; every allowlist, route, and policy decision (authorization) stays service-local. `internal/callerauth/callerauthtest` is test support that only test files import |
 | `internal/callerallowlist` | Cross-cutting path-prefix allowlist rule for ARS, AGS, and ES: checks each configured prefix against the canonical SPIFFE ID path of `contracts.md` section 3A, with at least two segments, and matches an authenticated caller's path against the prefixes | Shape of a valid prefix and the match only; which prefixes each service configures and which routes they open stay service-local |
 | `internal/exactkeys` | Cross-cutting check of JSON config files for ES and MAGS: refuses a key repeated in one object and a key that differs from its field in letter case only | Support layer only; which files a service holds to it stays service-local |
-| service contract packages (`ars/contract`, `egs/contract`, `mags/contract`) | The types of a service-owned contract that another service's code reads: ARS's registration and discovery records, EGS's signed runtime-trust payload with its canonical bytes, and MAGS's allowance, run token, and price table | Owned by the service whose folder holds it, not shared kernel; it imports no service code, so a consumer does not link the owner's server or storage. `service_layout_test.go` allows production cross-service imports only through these packages, apart from the exceptions it lists by file; tests may also start another service through its `app` and `config` packages |
+| service contract packages (`ars/contract`, `egs/contract`, `mags/contract`) | The types of a service-owned contract that another service's code reads: ARS's registration and discovery records, EGS's signed runtime-trust payload with its canonical bytes, and MAGS's allowance and run token | Owned by the service whose folder holds it, not shared kernel; it imports no service code, so a consumer does not link the owner's server or storage. `service_layout_test.go` allows production cross-service imports only through these packages, apart from the exceptions it lists by file; tests may also start another service through its `app` and `config` packages |
 | service bootstrap / config entrypoints | Service-local startup wiring, config loading, auth setup, and dependency client construction | Support layer; may reveal coupling, but does not by itself define a service boundary |
 
 These layers can create coupling pressure without owning domain responsibilities. Future edits must not let a shared package silently become a de facto new service boundary.

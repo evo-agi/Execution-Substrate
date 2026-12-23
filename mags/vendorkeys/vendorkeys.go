@@ -18,6 +18,7 @@ import (
 
 	"execution-substrate/mags/contract"
 	"execution-substrate/mags/durable"
+	"execution-substrate/mags/modelapi"
 )
 
 // maxKeyBytes is the longest key of any vendor.
@@ -27,7 +28,7 @@ const maxKeyBytes = 512
 // its API start with sk-ant-api; the tokens of a subscription login start
 // differently, and MAGS does not take them.
 var formats = map[string]*regexp.Regexp{
-	contract.AnthropicMessages: regexp.MustCompile(`^sk-ant-api[A-Za-z0-9_-]{16,256}$`),
+	modelapi.AnthropicMessages: regexp.MustCompile(`^sk-ant-api[A-Za-z0-9_-]{16,256}$`),
 }
 
 // Store is a folder of vendor keys.
@@ -37,8 +38,8 @@ type Store struct{ folder string }
 func New(folder string) *Store { return &Store{folder: folder} }
 
 func (s *Store) path(api, name string) (string, error) {
-	if !slices.Contains(contract.ModelAPIs, api) {
-		return "", fmt.Errorf("model API %q is unknown: use one of %q", api, contract.ModelAPIs)
+	if !slices.Contains(modelapi.Known, api) {
+		return "", fmt.Errorf("model API %q is unknown: use one of %q", api, modelapi.Known)
 	}
 	if !contract.ValidName(name) {
 		return "", errors.New("a key name holds only lower-case letters, digits and hyphens, and at most 63 of them")

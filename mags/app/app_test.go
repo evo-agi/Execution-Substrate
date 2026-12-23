@@ -26,6 +26,7 @@ import (
 
 	"execution-substrate/mags/config"
 	"execution-substrate/mags/contract"
+	"execution-substrate/mags/modelapi"
 	"execution-substrate/mags/vendorclient/standin"
 	"execution-substrate/mags/vendorkeys"
 )
@@ -119,7 +120,7 @@ func testConfig(t *testing.T, issuer *issuer) config.Config {
 	writeFile(t, cfg.TLS.CertFile, "CERTIFICATE", leaf.Raw)
 	writeFile(t, cfg.TLS.KeyFile, "PRIVATE KEY", encodedKey)
 	writeFile(t, cfg.TLS.ClientCAFile, "CERTIFICATE", issuer.certificate.Raw)
-	if _, err := vendorkeys.New(cfg.VendorKeys.Dir).Import(contract.AnthropicMessages, "dev", strings.NewReader("sk-ant-api00-stand-in-key-for-tests")); err != nil {
+	if _, err := vendorkeys.New(cfg.VendorKeys.Dir).Import(modelapi.AnthropicMessages, "dev", strings.NewReader("sk-ant-api00-stand-in-key-for-tests")); err != nil {
 		t.Fatal(err)
 	}
 	return cfg
@@ -162,7 +163,7 @@ func allow(t *testing.T, client *http.Client, address, lane string) string {
 	}
 	encoded, err := contract.Allowance{
 		Schema: contract.AllowanceSchema, Run: contract.Run{ID: runID, TokenDigest: contract.RunTokenDigest(token)}, Lane: lane,
-		ModelAPIs:      []contract.ModelAPIAccess{{API: contract.AnthropicMessages, KeyName: "dev", Models: []string{"claude-sonnet-5-5"}}},
+		ModelAPIs:      []contract.ModelAPIAccess{{API: modelapi.AnthropicMessages, KeyName: "dev", Models: []string{"claude-sonnet-5-5"}}},
 		MaxRunSpendUSD: "5.00", EndsAt: contract.FormatTime(time.Now().Add(time.Hour)),
 	}.Encode()
 	if err != nil {

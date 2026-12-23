@@ -13,6 +13,7 @@ import (
 
 	"execution-substrate/mags/contract"
 	"execution-substrate/mags/durable"
+	"execution-substrate/mags/modelapi"
 )
 
 // run is one run with an allowance. Its account always comes from its ledger:
@@ -219,7 +220,7 @@ type Outcome struct {
 	VendorModel     string
 	VendorRequestID string
 	// Tokens are the vendor's counts, or nil when they are missing.
-	Tokens *contract.TokenCounts
+	Tokens *modelapi.TokenCounts
 	Charge contract.Amount
 	// EndsAllowance is the reason for which the run gets no further request,
 	// or empty.

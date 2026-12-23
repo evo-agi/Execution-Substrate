@@ -8,6 +8,7 @@ import (
 	"regexp"
 
 	"execution-substrate/mags/contract"
+	"execution-substrate/mags/modelapi"
 )
 
 // LedgerSchema is the format of a ledger.
@@ -61,7 +62,7 @@ type line struct {
 	Refusal       string                `json:"refusal,omitempty"`
 	ResponseBytes *int64                `json:"response_bytes,omitempty"`
 	Vendor        *vendorAnswer         `json:"vendor,omitempty"`
-	Tokens        *contract.TokenCounts `json:"tokens,omitempty"`
+	Tokens        *modelapi.TokenCounts `json:"tokens,omitempty"`
 	ChargedUSD    *contract.Amount      `json:"charged_usd,omitempty"`
 	// EndsAllowance says why this request ended the run's allowance.
 	EndsAllowance string `json:"ends_allowance,omitempty"`

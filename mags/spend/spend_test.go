@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"execution-substrate/mags/contract"
+	"execution-substrate/mags/modelapi"
 )
 
 const (
@@ -24,7 +25,7 @@ const (
 	room  = 1 << 40
 )
 
-var asked = Asked{ModelAPI: contract.AnthropicMessages, Path: "/v1/messages", Model: model, Bytes: 100}
+var asked = Asked{ModelAPI: modelapi.AnthropicMessages, Path: "/v1/messages", Model: model, Bytes: 100}
 
 // clock is a time that a test moves.
 type clock struct {
@@ -63,7 +64,7 @@ func allowanceFor(t *testing.T, id string) (contract.Allowance, string) {
 	}
 	return contract.Allowance{
 		Schema: contract.AllowanceSchema, Run: contract.Run{ID: id, TokenDigest: contract.RunTokenDigest(token)}, Lane: "agents",
-		ModelAPIs:      []contract.ModelAPIAccess{{API: contract.AnthropicMessages, KeyName: "dev", Models: []string{model}}},
+		ModelAPIs:      []contract.ModelAPIAccess{{API: modelapi.AnthropicMessages, KeyName: "dev", Models: []string{model}}},
 		MaxRunSpendUSD: "5.00", EndsAt: "2026-12-23T13:00:00Z",
 	}, token
 }
@@ -150,7 +151,7 @@ func TestTheLinesOfALedger(t *testing.T) {
 	f.clock.add(time.Second)
 	first.End(Outcome{
 		Status: 200, Bytes: 321, VendorModel: model + "-20261001", VendorRequestID: "req_1",
-		Tokens: &contract.TokenCounts{Input: 1, CacheWrite5m: 2, CacheWrite1h: 3, CacheRead: 4, Output: 5}, Charge: usd / 4,
+		Tokens: &modelapi.TokenCounts{Input: 1, CacheWrite5m: 2, CacheWrite1h: 3, CacheRead: 4, Output: 5}, Charge: usd / 4,
 	})
 	second := f.begin()
 	second.Refuse(Asked{}, 400, "request_not_supported")
@@ -809,11 +810,11 @@ func TestTheLongestLineFits(t *testing.T) {
 	most := contract.Amount(999_999_999_999_999_999)
 	bytes, duration := int64(1)<<62, int64(1)<<62
 	for _, l := range []line{
-		{Event: eventReserved, Request: MaxRequests, StartedAt: "2026-12-23T12:00:00Z", ModelAPI: contract.AnthropicMessages, Path: "/v1/messages", Model: strings.Repeat("m", 128), RequestBytes: &bytes, ReservedUSD: &most},
+		{Event: eventReserved, Request: MaxRequests, StartedAt: "2026-12-23T12:00:00Z", ModelAPI: modelapi.AnthropicMessages, Path: "/v1/messages", Model: strings.Repeat("m", 128), RequestBytes: &bytes, ReservedUSD: &most},
 		{
 			Event: eventEnded, Request: MaxRequests, DurationMS: &duration, Status: 999, Refusal: "spend_record_unavailable", ResponseBytes: &bytes,
 			Vendor:     &vendorAnswer{Model: strings.Repeat("m", 128), RequestID: strings.Repeat("r", 128)},
-			Tokens:     &contract.TokenCounts{Input: 1e9, CacheWrite5m: 1e9, CacheWrite1h: 1e9, CacheRead: 1e9, Output: 1e9},
+			Tokens:     &modelapi.TokenCounts{Input: 1e9, CacheWrite5m: 1e9, CacheWrite1h: 1e9, CacheRead: 1e9, Output: 1e9},
 			ChargedUSD: &most, EndsAllowance: "unknown price: server_tool_use",
 		},
 	} {

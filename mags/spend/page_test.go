@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"execution-substrate/internal/testutil"
-	"execution-substrate/mags/contract"
+	"execution-substrate/mags/modelapi"
 )
 
 const page = ".docs/system_overview/egress_lanes.md"
@@ -25,11 +25,11 @@ func TestTheLedgerOnTheContractPage(t *testing.T) {
 	if len(whole) != len(ledger) || sums.requests != 2 || len(sums.open) != 0 {
 		t.Fatalf("%d of %d bytes count, for %+v", len(whole), len(ledger), sums)
 	}
-	price, err := contract.PriceOf(contract.AnthropicMessages, model, time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC))
+	price, err := modelapi.PriceOf(modelapi.AnthropicMessages, model, time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := price.Charge(contract.TokenCounts{Input: 12, CacheWrite5m: 15_020, Output: 640}); sums.spent != want {
+	if want := price.Charge(modelapi.TokenCounts{Input: 12, CacheWrite5m: 15_020, Output: 640}); sums.spent != want {
 		t.Errorf("charged %s, want %s", sums.spent, want)
 	}
 }

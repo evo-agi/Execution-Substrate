@@ -19,6 +19,7 @@ import (
 	"execution-substrate/internal/httpx"
 	"execution-substrate/mags/anthropicmessages"
 	"execution-substrate/mags/contract"
+	"execution-substrate/mags/modelapi"
 	"execution-substrate/mags/spend"
 	"execution-substrate/mags/vendorclient"
 	"execution-substrate/mags/vendorkeys"
@@ -200,7 +201,7 @@ func (d *Door) ServeHTTP(plain http.ResponseWriter, r *http.Request) {
 // written.
 type order struct {
 	model       string
-	price       contract.ModelPrice
+	price       modelapi.ModelPrice
 	reservation contract.Amount
 	header      http.Header // with the vendor key
 	body        []byte
@@ -243,7 +244,7 @@ func (d *Door) prepare(ctx context.Context, w http.ResponseWriter, r *http.Reque
 		return order{}, refuse(http.StatusForbidden, modelNotAllowed, "this run may not use the model it asked for; use one of %q", access.Models)
 	}
 	asked.Model = checked.Model
-	price, err := contract.PriceOf(anthropicmessages.API, checked.Model, d.now())
+	price, err := modelapi.PriceOf(anthropicmessages.API, checked.Model, d.now())
 	if err != nil {
 		log.Printf("mags: %v", err)
 		return order{}, refuse(http.StatusForbidden, modelNotAllowed, "the model %s has no current price; use another model", checked.Model)

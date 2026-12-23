@@ -1,7 +1,8 @@
 // Package contract holds what ES and MAGS, the Model Access Governance
-// Service, must agree on: the allowance of a run and its run token, the names
-// of the model APIs, and the price table
-// (.docs/system_overview/egress_lanes.md).
+// Service, must agree on: the allowance of a run and its run token
+// (.docs/system_overview/egress_lanes.md, section 7). It names no model API and
+// no model, and holds no costs: ES copies the owner's settings for them and
+// checks only their form.
 package contract
 
 import (
@@ -69,8 +70,8 @@ var (
 // of this form ever becomes part of a path.
 func ValidRunID(text string) bool { return runIDPattern.MatchString(text) }
 
-// ValidName reports whether text can name a lane or a vendor key. ES holds the
-// names of its lanes to the same rule.
+// ValidName reports whether text can name a lane, a model API or a vendor key.
+// ES holds the names of its lanes to the same rule.
 func ValidName(text string) bool { return namePattern.MatchString(text) }
 
 // FormatTime writes a time the way an allowance does, without its fraction of
@@ -111,8 +112,8 @@ func (a Allowance) Validate() (Terms, error) {
 	}
 	seen := map[string]bool{}
 	for _, access := range a.ModelAPIs {
-		if !slices.Contains(ModelAPIs, access.API) {
-			return Terms{}, fmt.Errorf("model API %q is unknown", access.API)
+		if !ValidName(access.API) {
+			return Terms{}, fmt.Errorf("api %q is not the name of a model API", access.API)
 		}
 		if seen[access.API] {
 			return Terms{}, fmt.Errorf("model API %q is listed twice", access.API)

@@ -95,7 +95,7 @@ ES is a working, bounded platform. It is not a finished product.
 | EGS (Execution Governance Service) | Runtime trust. Publishes the signed statement of which signers and artifacts ES may trust. |
 | CGS (Credential Governance Service) | A separate, authorize-only policy service. It is not on the path ES uses to run work today. Its removal was [decided](.docs/standing_rules/workstream_decisions.md#workstream-d-decision-record) on 2026-11-27 and has not been done yet. |
 | ES (Execution Substrate) | Admission and execution. Checks a request, submits the run to Nomad, and reports status, logs, results and cancellation. |
-| MAGS (Model Access Governance Service) | The way from a run to a model API. Holds the vendor keys, lets a run use only the models it was given, and stops it at its spending cap. No run uses it yet: ES gives no run a way to it. |
+| MAGS (Model Access Governance Service) | The way from a run to a model API. Holds the vendor keys, lets a run use only the models it was given, and stops it at its spending cap. ES and every run that calls no model work without it. No run uses it yet: ES gives no run a way to it. |
 | Nomad | Schedules runs. Once a run is submitted, Nomad is the source of truth for its lifecycle. |
 | Docker | Runs the workload's container under Nomad. |
 | SPIRE | Issues workload identities (SPIFFE IDs). |
@@ -190,7 +190,7 @@ Every service folder has the same shape:
 - `api/` holds the HTTP handlers.
 - `app/` starts the service.
 - `config/` holds the config file format and its loader.
-- `contract/` holds the types that another service's code needs, and imports no service code. Only a service that others read has one: `ars/contract` (artifact discovery records), `egs/contract` (the signed trust policy) and `mags/contract` (the allowance of a run, its run token and the price table).
+- `contract/` holds the types that another service's code needs, and imports no service code. Only a service that others read has one: `ars/contract` (artifact discovery records), `egs/contract` (the signed trust policy) and `mags/contract` (the allowance of a run and its run token).
 - Other packages are named for what they do, such as `ars/store` or `es/admission`.
 - `internal/` holds packages that only that service may use. For example, `es/internal/staticarchive` is shared by ES's admission code and its runtime helper.
 

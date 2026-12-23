@@ -7,9 +7,8 @@ import (
 	"strings"
 )
 
-// Amount is an amount of US dollars in billionths of a dollar. Every price of
-// the price table is a whole number of them for each token, so no charge is
-// ever rounded.
+// Amount is an amount of US dollars in billionths of a dollar. What a token
+// costs is a whole number of them, so no charge is ever rounded.
 type Amount int64
 
 const dollar Amount = 1_000_000_000
