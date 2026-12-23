@@ -529,6 +529,7 @@ func requireConfigError(t *testing.T, err error, want, context string) {
 	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatalf("%s: got %v, want error containing %q", context, err, want)
 	}
+	t.Logf("%s: %v", context, err)
 }
 
 func TestWorkloadZoneVaultConfigRefValidateRejectsMalformedDigestForms(t *testing.T) {
@@ -586,8 +587,11 @@ func TestWorkloadZoneVaultConfigValidateRequiresFieldsAndHTTPSAddress(t *testing
 		{"relative address", "valid absolute https URL", func(c *WorkloadZoneVaultConfig) { c.Address = "//vault.internal:8200" }},
 		{"malformed address", "valid absolute https URL", func(c *WorkloadZoneVaultConfig) { c.Address = "https://[::1" }},
 		{"missing auth mount", "auth mount is required", func(c *WorkloadZoneVaultConfig) { c.AuthMount = "" }},
+		{"whitespace auth mount", "auth mount is required", func(c *WorkloadZoneVaultConfig) { c.AuthMount = "   " }},
 		{"missing auth role", "auth role is required", func(c *WorkloadZoneVaultConfig) { c.AuthRole = "" }},
+		{"whitespace auth role", "auth role is required", func(c *WorkloadZoneVaultConfig) { c.AuthRole = "   " }},
 		{"missing jwt audience", "jwt audience is required", func(c *WorkloadZoneVaultConfig) { c.JWTAudience = "" }},
+		{"whitespace jwt audience", "jwt audience is required", func(c *WorkloadZoneVaultConfig) { c.JWTAudience = "   " }},
 	} {
 		config := valid
 		test.set(&config)

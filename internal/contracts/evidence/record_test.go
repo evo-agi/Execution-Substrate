@@ -549,6 +549,32 @@ func TestCanonicalBytesTrimsAndNormalizesPaddedClaims(t *testing.T) {
 	}
 }
 
+func TestCanonicalBytesCarriesRuntimeFactsAndOmitsEmptyTargetPlatform(t *testing.T) {
+	record := mountTargetsTestRecord(t, nil)
+	record.Claims.Admission.Execution.Runtime.EnvironmentVariables = []string{" B ", "A"}
+	record.Claims.Admission.Execution.Workload.TargetPlatform = "docker"
+	record.Claims.Admission.Execution.Access.NetworkAccess = true
+	canonical, err := record.CanonicalBytes()
+	requireNoError(t, err, "canonicalize record")
+	for _, want := range []string{`"environment_variables":["A","B"]`, `"target_platform":"docker"`, `"network_access":true`} {
+		if !strings.Contains(string(canonical), want) {
+			t.Fatalf("canonical bytes lack %s: %s", want, canonical)
+		}
+	}
+
+	record = mountTargetsTestRecord(t, nil)
+	record.Claims.Admission.Execution.Workload.TargetPlatform = ""
+	record.Claims.Admission.Execution.Access.NetworkAccess = false
+	canonical, err = record.CanonicalBytes()
+	requireNoError(t, err, "canonicalize record without target platform")
+	if strings.Contains(string(canonical), `"target_platform"`) {
+		t.Fatalf("an empty target_platform must be omitted from canonical bytes: %s", canonical)
+	}
+	if !strings.Contains(string(canonical), `"network_access":false`) {
+		t.Fatalf("canonical bytes lack network_access false: %s", canonical)
+	}
+}
+
 func TestCanonicalBytesNormalizesPolicyDecisions(t *testing.T) {
 	empty := mountTargetsTestRecord(t, nil)
 	empty.Claims.Package.Publication.PolicyDecisions = nil
