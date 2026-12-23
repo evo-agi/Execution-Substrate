@@ -1120,8 +1120,8 @@ PY
 }
 
 remote_alpha_deploy_es_binaries_host_main() {
-  remote_alpha_deploy_es_binaries_defaults
   remote_alpha_deploy_es_binaries_require_pinned_slice_inputs || return 1
+  remote_alpha_deploy_es_binaries_defaults
   remote_alpha_deploy_es_binaries_parse_host_args "$@" || return $?
   if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_SHOW_HELP}" == "true" ]]; then
     return 0
