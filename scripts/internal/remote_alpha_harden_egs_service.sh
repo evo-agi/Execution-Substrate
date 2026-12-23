@@ -110,7 +110,7 @@ remote_alpha_egs_hardening_reject_slice_override_env() {
     return 0
   fi
   if [[ "${actual}" != "${expected}" ]]; then
-    printf 'remote alpha EGS hardening does not accept %s override for this sealed EGS de-root step within the current AGS sealed + ARS de-root + EGS de-root tranche; expected repo-owned value %q (got %q)\n' "${name}" "${expected}" "${actual}" >&2
+    printf 'remote alpha EGS hardening does not accept %s: it always uses %q (got %q)\n' "${name}" "${expected}" "${actual}" >&2
     return 1
   fi
   return 0
@@ -145,39 +145,39 @@ remote_alpha_egs_hardening_parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --service-name)
-        echo "remote alpha EGS hardening does not accept --service-name for this sealed EGS de-root step within the current AGS sealed + ARS de-root + EGS de-root tranche" >&2
+        echo "remote alpha EGS hardening does not accept --service-name: it always uses the value in this repository" >&2
         return 2
         ;;
       --service-user)
-        echo "remote alpha EGS hardening does not accept --service-user for this sealed EGS de-root step within the current AGS sealed + ARS de-root + EGS de-root tranche" >&2
+        echo "remote alpha EGS hardening does not accept --service-user: it always uses the value in this repository" >&2
         return 2
         ;;
       --service-group)
-        echo "remote alpha EGS hardening does not accept --service-group for this sealed EGS de-root step within the current AGS sealed + ARS de-root + EGS de-root tranche" >&2
+        echo "remote alpha EGS hardening does not accept --service-group: it always uses the value in this repository" >&2
         return 2
         ;;
       --binary-path)
-        echo "remote alpha EGS hardening does not accept --binary-path for this sealed EGS de-root step within the current AGS sealed + ARS de-root + EGS de-root tranche" >&2
+        echo "remote alpha EGS hardening does not accept --binary-path: it always uses the value in this repository" >&2
         return 2
         ;;
       --config-path)
-        echo "remote alpha EGS hardening does not accept --config-path for this sealed EGS de-root step within the current AGS sealed + ARS de-root + EGS de-root tranche" >&2
+        echo "remote alpha EGS hardening does not accept --config-path: it always uses the value in this repository" >&2
         return 2
         ;;
       --healthcheck-env-path)
-        echo "remote alpha EGS hardening does not accept --healthcheck-env-path for this sealed EGS de-root step within the current AGS sealed + ARS de-root + EGS de-root tranche" >&2
+        echo "remote alpha EGS hardening does not accept --healthcheck-env-path: it always uses the value in this repository" >&2
         return 2
         ;;
       --service-unit-path)
-        echo "remote alpha EGS hardening does not accept --service-unit-path for this sealed EGS de-root step within the current AGS sealed + ARS de-root + EGS de-root tranche" >&2
+        echo "remote alpha EGS hardening does not accept --service-unit-path: it always uses the value in this repository" >&2
         return 2
         ;;
       --service-dropin-dir)
-        echo "remote alpha EGS hardening does not accept --service-dropin-dir for this sealed EGS de-root step within the current AGS sealed + ARS de-root + EGS de-root tranche" >&2
+        echo "remote alpha EGS hardening does not accept --service-dropin-dir: it always uses the value in this repository" >&2
         return 2
         ;;
       --service-dropin-path)
-        echo "remote alpha EGS hardening does not accept --service-dropin-path for this sealed EGS de-root step within the current AGS sealed + ARS de-root + EGS de-root tranche" >&2
+        echo "remote alpha EGS hardening does not accept --service-dropin-path: it always uses the value in this repository" >&2
         return 2
         ;;
       --summary-path)
