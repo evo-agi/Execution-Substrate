@@ -361,6 +361,13 @@ func TestRemoteAlphaUpgradeESMigrateConfigDropsTheRetiredRuntimeProfile(t *testi
 			other["id"], other["artifact_type"] = "another", "static-service"
 			grantsOf(doc)["rules"] = append(grantsOf(doc)["rules"].([]any), other)
 		}, "", "already has an admission_policy other than the workload grants this upgrade writes"},
+		// Not dropped with the retired ones: it is the owner's.
+		{"a grant for another profile", func(doc map[string]any) {
+			addRetiredGrants(doc)
+			other := maps.Clone(grantsOf(doc)["rules"].([]any)[0].(map[string]any))
+			other["id"], other["runtime_profile"] = "another-profile", "another/v1"
+			grantsOf(doc)["rules"] = append(grantsOf(doc)["rules"].([]any), other)
+		}, "", "already has an admission_policy other than the workload grants this upgrade writes"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
