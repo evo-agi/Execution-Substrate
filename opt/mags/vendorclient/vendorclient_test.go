@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -270,6 +271,30 @@ func TestTheConnectLimitDoesNotCutAnAnswer(t *testing.T) {
 	defer answer.Body.Close()
 	if text, err := io.ReadAll(answer.Body); err != nil || string(text) != "late" {
 		t.Fatalf("%q, %v", text, err)
+	}
+}
+
+// Go hands over nearly every answer whose first byte comes with the cancel.
+func TestThereIsNoAnswerOnceCanceled(t *testing.T) {
+	t.Parallel()
+
+	client := standin.Start(t, standin.Host, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "whole")
+	})).Client()
+	cutOff := errors.New("cut off")
+	for range 50 {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			GotFirstResponseByte: func() { cancel(cutOff) },
+		})
+		answer, err := client.Post(ctx, url, header(), nil)
+		if err == nil {
+			answer.Body.Close()
+			t.Fatal("an answer")
+		}
+		if notSent(err) || !errors.Is(err, cutOff) {
+			t.Fatalf("%v", err)
+		}
 	}
 }
 

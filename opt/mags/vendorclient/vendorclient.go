@@ -93,7 +93,8 @@ var (
 
 // Post sends one request and returns the vendor's answer, whatever its
 // status. The error is a *NotSentError when nothing was sent. The answer ends
-// with an error when the vendor falls silent.
+// with an error when the vendor falls silent. Once ctx is done there is no
+// answer, and one that has begun ends with an error.
 func (c *Client) Post(ctx context.Context, url string, header http.Header, body []byte) (*http.Response, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
@@ -122,6 +123,12 @@ func (c *Client) Post(ctx context.Context, url string, header http.Header, body 
 	}))
 
 	answer, err := c.transport.RoundTrip(request)
+	// The transport still hands over an answer that comes in just after the
+	// request is cancelled.
+	if cause := context.Cause(ctx); err == nil && cause != nil {
+		answer.Body.Close()
+		err = cause
+	}
 	if err != nil {
 		cancel(nil)
 		if !connected.Load() {
