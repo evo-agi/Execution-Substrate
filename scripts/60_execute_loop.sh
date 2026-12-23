@@ -878,7 +878,7 @@ while true; do
     fail_local_phase "execution" "$(client_category_execution)" "terminal execution did not report an exit code" "execution_failed" "${status_http}"
   fi
   if [[ "${EXIT_CODE_JSON}" != "0" ]]; then
-    fail_local_phase "execution" "$(client_category_execution)" "terminal exit code is ${EXIT_CODE_JSON}" "execution_failed" "${status_http}"
+    fail_local_phase "execution" "$(client_category_execution)" "terminal exit code is ${EXIT_CODE_JSON}" "execution_failed" "${status_http}" "$(client_next_step_for_category "$(client_category_execution)" "execution" "exit_code_${EXIT_CODE_JSON}")"
   fi
 
   if [[ "${FETCH_RESULT:-0}" == "1" ]]; then

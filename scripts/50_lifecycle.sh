@@ -158,7 +158,7 @@ if [[ "${terminal_state}" == "true" ]]; then
     exit 1
   fi
   if [[ "${exit_code_json}" != "0" ]]; then
-    client_report_local_failure "lifecycle" "$(client_category_execution)" "execution ${RUN_ID} reached terminal state with exit_code=${exit_code_json}"
+    client_report_local_failure "lifecycle" "$(client_category_execution)" "execution ${RUN_ID} reached terminal state with exit_code=${exit_code_json}" "$(client_next_step_for_category "$(client_category_execution)" "lifecycle" "exit_code_${exit_code_json}")"
     exit 1
   fi
   echo "lifecycle: execution completed successfully"

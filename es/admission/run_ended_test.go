@@ -27,11 +27,19 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 		startedTwice      = `{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":1},{"Type":"Restarting"},{"Type":"Started"},{"Type":"Terminated","ExitCode":0}]}}`
 		dockerDownAtStart = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Started"},{"Type":"Failed Restoring Task"},{"Type":"Driver Failure"},{"Type":"Not Restarting"}]}}`
 		dockerDiedAtStop  = `{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Killing"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"unexpected EOF","oom_killed":"false"}},{"Type":"Killed"}]}}`
+		secondStartLost   = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":1},{"Type":"Restarting"},{"Type":"Started"},{"Type":"Failed Restoring Task"},{"Type":"Driver Failure"},{"Type":"Not Restarting"}]}}`
 		cannotStart       = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Driver Failure"},{"Type":"Not Restarting"}]}}`
 		dockerDied        = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"unexpected EOF","oom_killed":"false"}}]}}`
 		outOfMemory       = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"OOM Killed","oom_killed":"true"}}]}}`
 		failedWithMessage = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":7,"Details":{"exit_code":"7","exit_message":"Docker container exited with non-zero exit code: 7","oom_killed":"false"}}]}}`
+		restartedAfterOOM = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"OOM Killed","oom_killed":"true"}},{"Type":"Restarting"},{"Type":"Started"},{"Type":"Terminated","ExitCode":125}]}}`
 		noTaskSeen        = `{}`
+
+		// Nomad keeps a task's last ten events, so the start can be gone.
+		stoppedStartGone   = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Signaling"},{"Type":"Killing"},{"Type":"Terminated","ExitCode":143},{"Type":"Killed"}]}}`
+		restartedStartGone = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Restart Signaled"},{"Type":"Terminated","ExitCode":143},{"Type":"Restarting"},{"Type":"Started"},{"Type":"Terminated","ExitCode":125}]}}`
+		refusedStartGone   = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Terminated","ExitCode":125},{"Type":"Not Restarting"}]}}`
+		diedStartGone      = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Signaling"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"unexpected EOF","oom_killed":"false"}}]}}`
 
 		// What the supervisor left in the run's platform folder.
 		started = "a start"
@@ -79,8 +87,18 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 		{name: "Docker died and the second start was refused", allocations: []allocationForTest{{"first", "failed", dockerDied}, {"second", "failed", refused}}, folder: started, wantExit: -1},
 		{name: "Docker died while Nomad stopped the run", allocations: []allocationForTest{{"first", "complete", dockerDiedAtStop}}, folder: started, wantExit: -1},
 		{name: "Docker was down when Nomad came back", allocations: []allocationForTest{{"first", "failed", dockerDownAtStart}}, folder: started, wantExit: -1},
+		{name: "the first start could not be recorded, the second did the work and Docker was down when Nomad came back", allocations: []allocationForTest{{"first", "failed", secondStartLost}}, folder: started, wantExit: -1},
 		{name: "the client was lost and had not seen the end", allocations: []allocationForTest{{"first", "lost", dockerDied}}, folder: started, wantExit: -1},
-		{name: "a process was killed for memory and the workload ended with 0", allocations: []allocationForTest{{"first", "failed", outOfMemory}}, folder: ended, wantEnded: true, wantExit: 0},
+		{name: "a process was killed for memory, and then Nomad lost Docker for a moment", allocations: []allocationForTest{{"first", "failed", outOfMemory}}, folder: started, wantExit: -1},
+		{name: "a process was killed for memory and the workload ended with 0", allocations: []allocationForTest{{"first", "failed", outOfMemory}}, folder: ended, wantExit: -1},
+		{name: "a process was killed for memory and the second start was refused", allocations: []allocationForTest{{"first", "failed", restartedAfterOOM}}, folder: started, wantEnded: true, wantExit: 125},
+		{name: "Docker died and Nomad no longer shows the start", allocations: []allocationForTest{{"first", "failed", diedStartGone}}, folder: started, wantExit: -1},
+
+		// Nomad no longer shows the start that it shows the end of.
+		{name: "one was stopped", allocations: []allocationForTest{{"first", "failed", stoppedStartGone}}, folder: started, wantEnded: true, wantExit: 143},
+		{name: "one was stopped and the second was refused", allocations: []allocationForTest{{"first", "failed", stoppedStartGone}, {"second", "failed", refused}}, folder: started, wantEnded: true, wantExit: 143},
+		{name: "one was restarted by hand and refused", allocations: []allocationForTest{{"first", "failed", restartedStartGone}}, folder: started, wantEnded: true, wantExit: 143},
+		{name: "only the end of a refused second start is shown", allocations: []allocationForTest{{"second", "failed", refusedStartGone}}, folder: started, wantForgotten: true},
 
 		// Nomad can still place an allocation.
 		{name: "one never started and Nomad holds its replacement back", job: "pending", allocations: []allocationForTest{{"first", "complete", noTaskSeen}}, wantExit: -1, wantNoLogs: true},
@@ -106,6 +124,7 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 				if err := custody.writeFile("run/result/summary.txt", []byte("so far"), stableStageFileMode); err != nil {
 					t.Fatal(err)
 				}
+				stageSupervisor(t, custody)
 				if tc.folder != "" {
 					if err := custody.writeFile("run/platform/run-started", nil, 0o600); err != nil {
 						t.Fatal(err)
@@ -370,9 +389,9 @@ func TestAnUnreadableRunFolderIsNoEnd(t *testing.T) {
 	}
 }
 
-// A folder that is gone records no start, so a run of which Nomad shows no
-// allocation is over.
-func TestAMissingRunFolderRecordsNoStart(t *testing.T) {
+// ES makes a folder for every run and never deletes it, so one that is gone
+// does not say that a run of which Nomad shows no allocation never started.
+func TestAMissingRunFolderIsNoEnd(t *testing.T) {
 	for name, gone := range map[string]func(root string, layout executionPackageLayout) string{
 		"staging root":    func(root string, _ executionPackageLayout) string { return root },
 		"run's folder":    func(_ string, layout executionPackageLayout) string { return layout.stageRootDir },
@@ -381,9 +400,7 @@ func TestAMissingRunFolderRecordsNoStart(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			service, locator, _ := newResultTestService(t)
 			custody, layout := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
-			if err := custody.writeFile("run/platform/run-started", nil, 0o600); err != nil {
-				t.Fatal(err)
-			}
+			stageSupervisor(t, custody)
 			if err := custody.close(); err != nil {
 				t.Fatal(err)
 			}
@@ -394,17 +411,26 @@ func TestAMissingRunFolderRecordsNoStart(t *testing.T) {
 				}
 				_, _ = w.Write([]byte(nomadJobForTest(locator, "dead")))
 			}))
-			_, err := service.Status(testCallerContext(), locator.RunID)
-			assertRunForgotten(t, err)
+			if status, err := service.Status(testCallerContext(), locator.RunID); err != nil || !status.Terminal {
+				t.Fatalf("status: %+v, %+v; want a run that is over, because its folder shows no start", status, err)
+			}
 
 			folder := gone(service.cfg.Execution.StagingRootDir, layout)
 			if err := os.Rename(folder, folder+"-moved"); err != nil {
 				t.Fatal(err)
 			}
-			if status, err := service.Status(testCallerContext(), locator.RunID); err != nil || !status.Terminal {
-				t.Fatalf("status: %+v, %+v; want a run that is over", status, err)
-			}
+			_, err := service.Status(testCallerContext(), locator.RunID)
+			assertRunForgotten(t, err)
 		})
+	}
+}
+
+// stageSupervisor puts the supervisor's program into the run's folder, as ES
+// does for every run. The folder then shows no start.
+func stageSupervisor(t *testing.T, custody *stagingCustody) {
+	t.Helper()
+	if err := custody.writeFile("run/platform/"+executionRuntimeSupportName, nil, stableStageExecFileMode); err != nil {
+		t.Fatal(err)
 	}
 }
 

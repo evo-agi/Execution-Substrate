@@ -424,6 +424,7 @@ func TestStatusAndLogsRetainTheResultForTheCheckedSubmitter(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			service, locator, _ := newResultTestService(t)
 			custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+			stageSupervisor(t, custody)
 			if err := custody.writeFile("run/result/summary.txt", []byte("finished"), stableStageFileMode); err != nil {
 				t.Fatal(err)
 			}

@@ -207,21 +207,45 @@ exit 7
 	assertExecutionIsNotOver(t, stack, submitted.RunID)
 }
 
-// A workload can lose one of its processes to the memory limit and still end
-// with 0. Nomad calls that task failed too, but it did end.
-func TestAWorkloadThatLostAProcessForMemoryIsOver(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{})
-	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, "#!/bin/sh\ntail /dev/zero\necho the child ended with $?\nexit 0\n"))
-	submitted := submitExecution(t, stack, 30, 128)
-	jobID := stack.nomad.waitForExecutionJob(t, submitted.RunID)
-	t.Cleanup(func() { removeRunContainers(t, stack.nomad, jobID) })
-	allocation := waitUntilRunEnded(t, stack.nomad, jobID, 1)[0]
-	if logs := fetchExecutionLogs(t, stack, submitted.RunID); !strings.Contains(logs, "the child ended with 137") {
-		t.Fatalf("no process was killed for memory: %q, %+v", logs, allocation)
-	}
-	status := fetchExecutionStatus(t, stack, submitted.RunID)
-	if !status.Terminal || status.ExitCode == nil || *status.ExitCode != 0 {
-		t.Fatalf("ES does not report the run as over with exit code 0: %+v, Nomad says %+v", status, allocation)
+// Once a process of the run was killed for memory, Nomad gives the same answer
+// for a workload that ended with 0 and for one that it stopped itself, because
+// it lost Docker for a moment: failed, exit code 0, out of memory. ES must not
+// take that for an end with 0.
+func TestARunWithAProcessKilledForMemoryAndExitCode0IsNotOver(t *testing.T) {
+	const killedLine = "the child ended with 137"
+	for _, test := range []struct {
+		name      string
+		then      string // what the workload does after it lost a process
+		interrupt bool
+	}{
+		// The pause lets Docker hear of the killed process before the end.
+		{"the workload ended with 0", "sleep 2\nexit 0\n", false},
+		{"Nomad lost Docker for a moment", "exec sleep 300\n", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			proxy := startDockerProxy(t)
+			stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{nomadDockerHost: "unix://" + proxy.path})
+			publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, "#!/bin/sh\ntail /dev/zero\necho the child ended with $?\n"+test.then))
+			submitted := submitExecution(t, stack, 30, 128)
+			jobID := stack.nomad.waitForExecutionJob(t, submitted.RunID)
+			t.Cleanup(func() { removeRunContainers(t, stack.nomad, jobID) })
+			first := stack.nomad.waitForLatestAllocation(t, jobID)
+			stack.nomad.waitForAllocationLogsContaining(t, first.ID, killedLine, 20*time.Second)
+			if test.interrupt {
+				time.Sleep(2 * time.Second)
+				proxy.interrupt()
+			}
+
+			task := waitUntilRunEnded(t, stack.nomad, jobID, 1)[0].TaskStates["task"]
+			killedForMemory := false
+			for _, event := range task.Events {
+				killedForMemory = killedForMemory || event.Type == "Terminated" && event.Details["oom_killed"] == "true"
+			}
+			if !task.Failed || task.exitCode() != 0 || !killedForMemory {
+				t.Fatalf("Nomad no longer says that the task failed with exit code 0 and out of memory: look again at how ES tells this case: %+v", task)
+			}
+			assertExecutionIsNotOver(t, stack, submitted.RunID)
+		})
 	}
 }
 
@@ -334,12 +358,21 @@ func (proxy *dockerProxy) keep(connections ...net.Conn) bool {
 // dies does.
 func (proxy *dockerProxy) cut() {
 	proxy.mu.Lock()
-	defer proxy.mu.Unlock()
 	proxy.gone = true
+	proxy.mu.Unlock()
 	_ = proxy.listener.Close()
+	proxy.interrupt()
+}
+
+// interrupt ends every connection and takes new ones, as a daemon that dies and
+// is back at once does.
+func (proxy *dockerProxy) interrupt() {
+	proxy.mu.Lock()
+	defer proxy.mu.Unlock()
 	for _, connection := range proxy.open {
 		_ = connection.Close()
 	}
+	proxy.open = nil
 }
 
 // loseHostPower ends Nomad and its helper processes with SIGKILL, takes the

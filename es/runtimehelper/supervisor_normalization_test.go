@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"execution-substrate/es/internal/ownershipnorm"
+	"execution-substrate/es/internal/runstart"
 )
 
 func TestPostWorkloadNormalizationPhaseEmitsMarkerAfterSuccessfulNormalization(t *testing.T) {
@@ -170,6 +171,32 @@ func TestCombineWorkloadAndNormalizationErrorMarksSuccessfulWorkloadAsFailed(t *
 	}
 	if !strings.Contains(err.Error(), "post-workload normalization failed") {
 		t.Fatalf("expected normalization failure context, got %v", err)
+	}
+}
+
+// ES takes exit code 125 for a start that the supervisor refused, unless the
+// run's folder records an end. A workload that exits with 125 and keeps its
+// end from being recorded must not look like that.
+func TestAWorkloadsExitCodeIsNoRefusalWhenItsEndIsNotRecorded(t *testing.T) {
+	notRecorded := errors.New("no marker")
+	for _, test := range []struct {
+		workload int
+		err      error
+		want     int
+	}{
+		{7, notRecorded, 7},
+		{runStartedLateExit, notRecorded, runStartedLateExit},
+		{runstart.StartedAgainExit, notRecorded, 1},
+		{runstart.StartedAgainExit, nil, runstart.StartedAgainExit},
+	} {
+		err := combineWorkloadAndNormalizationError(newExitError(test.workload, errors.New("the workload exited")), test.err)
+		var got *exitError
+		if !errors.As(err, &got) || got.code != test.want {
+			t.Errorf("the workload exited with %d and its end was recorded with error %v: %v, want exit code %d", test.workload, test.err, err, test.want)
+		}
+		if !strings.Contains(err.Error(), "the workload exited") {
+			t.Errorf("%q does not say how the workload ended", err)
+		}
 	}
 }
 

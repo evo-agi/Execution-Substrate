@@ -104,13 +104,12 @@ func (s nomadTaskState) endSeen() bool {
 // showsAnEnd reports whether Nomad saw the task end when it recorded the event.
 // Nomad did not when it lost its connection to Docker, for one because the
 // Docker daemon died. It then gives the task up as if it had ended, without a
-// termination or with one that has exit code 0 and the error it met, and never
-// corrects that, while the workload can run on. A task that ended with 0 after
-// the kernel killed one of its processes for memory has an error too, but did
-// end.
+// termination or with one that has exit code 0 and an error, and never corrects
+// that, while the workload can run on. The error does not tell this from an
+// end: once the kernel has killed any process of the task for memory, it is
+// "OOM Killed" in both cases.
 func (e nomadTaskEvent) showsAnEnd() bool {
-	return e.Type == "Terminated" &&
-		(e.ExitCode != 0 || e.Details["exit_message"] == "" || e.Details["oom_killed"] == "true")
+	return e.Type == "Terminated" && (e.ExitCode != 0 || e.Details["exit_message"] == "")
 }
 
 func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResult, *Error) {
@@ -296,14 +295,20 @@ func (s *Service) lifecycleRuntimeUnavailableError() *Error {
 
 // starts returns how often Nomad started the allocation's task, and how many
 // of these starts the supervisor refused because the run had already had its
-// one start.
+// one start. Nomad keeps only the last ten events of a task, so the first end
+// can be there without its start, which then counts all the same.
 func (allocation nomadAllocation) starts() (started int, refused int) {
 	for _, event := range allocation.TaskStates[nomadTaskName].Events {
-		switch {
-		case event.Type == "Started":
+		switch event.Type {
+		case "Started":
 			started++
-		case event.Type == "Terminated" && event.ExitCode == runstart.StartedAgainExit:
-			refused++
+		case "Terminated":
+			if started == 0 {
+				started++
+			}
+			if event.ExitCode == runstart.StartedAgainExit {
+				refused++
+			}
 		}
 	}
 	return started, refused
@@ -371,9 +376,9 @@ func (c *nomadClient) fetchJob(ctx context.Context, jobID string) (nomadJobSumma
 //
 // Nomad removes the allocations of a stopped job earlier than the job, also one
 // whose client was away and never said how the workload ended. So when Nomad
-// does not show the run's one start, the run's folder says whether it has had
-// one that is not known to have ended. The workload may still run then, and ES
-// answers as it does once Nomad has removed the job.
+// does not show the run's one start, the run's folder must rule out that the
+// workload still runs. When it does not, ES answers as it does once Nomad has
+// removed the job.
 func (s *Service) observeRun(ctx context.Context, locator executionLocator, job nomadJobSummary) (allocation *projectedAllocation, over bool, err *Error) {
 	allocation, err = s.nomadClient.fetchProjectedAllocation(ctx, locator.JobID())
 	if err != nil {
@@ -383,12 +388,12 @@ func (s *Service) observeRun(ctx context.Context, locator executionLocator, job 
 	if !over || allocation != nil && allocation.hasTheStart() {
 		return allocation, over, nil
 	}
-	forgotten, readErr := s.startedWithoutEnd(locator)
+	mayRun, readErr := s.workloadMayRun(locator)
 	if readErr != nil {
 		log.Printf("es run folder read failed run_id=%s", locator.RunID)
 		return nil, false, nomadUnavailableError("the run's folder could not be read: check the staging root and ask again")
 	}
-	if forgotten {
+	if mayRun {
 		return nil, false, executionNotFoundError()
 	}
 	return allocation, true, nil

@@ -209,17 +209,22 @@ def take(name):
         os.unlink(marker(name))
         return True
     return False
+def write_pid(value):
+    new = pidfile + ".new"
+    with open(new, "w") as fh:
+        fh.write(value)
+    os.replace(new, pidfile)
 if cmd == "restart":
     if take("fail-next-restart") or os.path.exists(marker("fail-restarts")):
-        open(pidfile, "w").write("0")
+        write_pid("0")
         sys.exit(1)
     if take("dead-after-next-restart"):
-        open(pidfile, "w").write("0")
+        write_pid("0")
         sys.exit(0)
     if take("reloading-after-next-restart"):
         # Active with a main process, but not running: the next show says so.
         open(marker("reloading"), "w").close()
-    open(pidfile, "w").write(str(max(pid, 100) + 1))
+    write_pid(str(max(pid, 100) + 1))
     if os.path.exists(marker("block-after-next-restart")):
         blocked = open(marker("block-after-next-restart")).read()
         os.unlink(marker("block-after-next-restart"))
@@ -230,7 +235,7 @@ if cmd == "restart":
 if cmd == "show":
     if pid and os.path.exists(marker("flapping")):
         pid += 1
-        open(pidfile, "w").write(str(pid))
+        write_pid(str(pid))
     if pid and take("reloading"):
         print("ActiveState=active\nSubState=reload\nMainPID=%d\nLoadState=loaded" % pid)
     elif pid == 0:

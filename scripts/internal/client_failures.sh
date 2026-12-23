@@ -137,8 +137,9 @@ client_troubleshooting_reference() {
 client_next_step_for_category() {
   local category=$1
   local phase=${2:-}
-  # An optional cause narrows a category whose advice depends on its code:
-  # the HTTP service code logs_unavailable, or curl_certificate_verify.
+  # An optional cause narrows a category whose advice depends on its code: the
+  # HTTP service code logs_unavailable or execution_not_found,
+  # curl_certificate_verify, or exit_code_<code> of a run that has ended.
   local cause=${3:-}
   local reference
   local diagnostics
@@ -167,11 +168,23 @@ client_next_step_for_category() {
       printf '%s\n' "Re-run scripts/01_bringup.sh check, then verify Docker, required runtime-profile images, Nomad leader/client readiness, and ES submit config before retrying ${phase}. ${diagnostics} ${reference}"
       ;;
     "$(client_category_execution)")
-      printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"
+      case "${cause}" in
+        exit_code_123)
+          printf '%s\n' "Unless the workload itself exits with 123, it never ran: a run may start only within an hour of its admission, and this one could start only later. Submit it as a new run. ${diagnostics} ${reference}"
+          ;;
+        exit_code_125)
+          printf '%s\n' "Unless the workload itself exits with 125, ES cannot tell how it ended: the runtime started the run a second time, and ES refused that start. Check what the workload did before you submit it as a new run. ${diagnostics} ${reference}"
+          ;;
+        *)
+          printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"
+          ;;
+      esac
       ;;
     "$(client_category_input)")
       if [[ "${cause}" == "curl_certificate_verify" ]]; then
         printf '%s\n' "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator. Retry ${phase} once the certificate verifies. ${diagnostics} ${reference}"
+      elif [[ "${cause}" == "execution_not_found" ]]; then
+        printf '%s\n' "Check the run_id, and ask with the caller identity that submitted the run: ES gives every other caller this answer. If both are right, Nomad no longer shows the run, and its workload may still be running: ask the operator to check that before you submit it as a new run. ${diagnostics} ${reference}"
       else
         printf '%s\n' "Check request JSON, env vars, readable file paths, and run_id values before retrying ${phase}. For artifact_fact_conflict, retrying unchanged is refused again: the artifact registry keeps the first registration of an artifact digest, and the digest comes from the payload, the artifact type, the intent digest and the publisher, so only your own earlier publication of the same artifact holds it. Publish under a new intent digest, or change the payload or the artifact type. Use the artifact already registered only if its signed claims are the ones you need; if ES refused it, publish under a new intent digest. ${diagnostics} ${reference}"
       fi

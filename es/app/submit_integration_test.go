@@ -2784,6 +2784,8 @@ type nomadTaskEvent struct {
 	ExitCode       int    `json:"ExitCode"`
 	DisplayMessage string `json:"DisplayMessage"`
 	Message        string `json:"Message"`
+
+	Details map[string]string `json:"Details"`
 }
 
 func (s nomadTaskState) exitCode() int {

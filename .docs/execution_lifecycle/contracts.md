@@ -2331,17 +2331,17 @@ Successful response is `200` JSON with these fields:
 
 **Observed current contract**
 
-- An allocation has ended when Nomad reports its client status as `complete` or `failed`, or its task as `dead`, and Nomad saw its task end. Nomad did not see that when it started the task and reports no termination of it after its last start, or reports one with exit code `0` and an error other than out of memory. It then lost its connection to Docker, and the workload may still be running.
+- An allocation has ended when Nomad reports its client status as `complete` or `failed`, or its task as `dead`, and Nomad saw its task end. Nomad did not see that when it started the task and reports no termination of it after its last start, or reports one with exit code `0` and an error, whatever the error. It may then have lost its connection to Docker, and the workload may still be running or may have ended with another exit code.
 - The client statuses `lost` and `unknown` are not an end either: Nomad has no contact with the client that runs the allocation, the workload may still be running, and the client reports how it ended once it is back.
 - A run is over when its job is `dead` and every one of its allocations has ended. It takes both: Nomad reports a job as `dead` as soon as it accepts a stop, while the workload can still run, and Nomad can still place an allocation while the job is not `dead`. ES reads the job before the allocations, because Nomad places none for a job that is `dead`.
-- ES uses one explicit internal projected-allocation policy that selects one allocation for detailed status/log lookup: the one that holds the run's one start, which is a start that the runtime supervisor did not refuse (section 12A), however late Nomad changed another one. When that does not name one allocation, ES takes the one created first of those that started, and when none started, the one created last.
+- ES uses one explicit internal projected-allocation policy that selects one allocation for detailed status/log lookup: the one that holds the run's one start, which is a start that the runtime supervisor did not refuse (section 12A), however late Nomad changed another one. Nomad keeps only the last ten events of a task, so an end that it shows without a start counts as a start too. When that does not name one allocation, ES takes the one created first of those that started, and when none started, the one created last.
 
 **Current contract invariants**
 
 - Current logs and detailed status fields are derived from that selected allocation.
 - Status, logs and result use the same rule for when a run is over, and ES retains no result before.
-- Nomad removes the allocations of a stopped job before the job itself, also one that had not ended. So when Nomad shows no allocation that holds the run's one start, ES looks into the run's folder before it calls the run over. When the supervisor recorded a start there and no end, the workload may still be running, and ES answers `execution_not_found`, as it does once Nomad has removed the job. When ES cannot read the folder, it answers `execution_runtime_unavailable`.
-- A run whose client does not come back, or whose task's end Nomad did not see, stays `running` until Nomad removes it, also when its workload has ended since. Nomad removes only a job that is `dead`, so the caller must cancel a run that still waits for its client. After that, ES answers `execution_not_found`.
+- Nomad removes the allocations of a stopped job before the job itself, also one that had not ended. So when Nomad shows no allocation that holds the run's one start, ES looks into the run's folder before it calls the run over. When the supervisor recorded a start there and no end, or the folder is gone, the workload may still be running, and ES answers `execution_not_found`, as it does once Nomad has removed the job. When ES cannot read the folder, it answers `execution_runtime_unavailable`.
+- A run whose client does not come back, or whose task's end Nomad did not see, stays `running` until Nomad removes it, also when its workload has ended since. So does a run that lost a process to its memory limit and then ended with `0`, because Nomad reports that end with an error. Nomad removes only a job that is `dead`, so the caller must cancel a run that still waits for its client. After that, ES answers `execution_not_found`.
 - That allocation-selection rule does not define public `lifecycle_projection.revision` semantics or a scheduler ordering promise.
 
 **Bounded slice contract**
@@ -2361,15 +2361,15 @@ Successful response is `200` JSON with these fields:
 - The runtime can start that container again without asking ES, although ES's jobs set restart and reschedule attempts to `0`. Nomad does so when its host lost power and it cannot attach to the container again, when it replaces an allocation whose client it lost contact with, and when an operator restarts or stops the allocation.
 - The runtime supervisor, the container's first process, therefore records the start before it changes anything of the run: it creates the empty file `run-started` in the run's `platform` folder, which the workload cannot write, and syncs the file and the folder to stable storage. Only then does it prepare the run's folders and start the workload.
 - When something already has that name, the supervisor starts nothing, changes nothing the first start left behind, and exits with code `125`.
-- A run can start only within one hour of its admission. Nomad can hold a job for much longer until a client can run it, and nothing sees a revocation in between. The supervisor compares the host's clock with the modification time of its own program, which ES writes for each run before the last trust check of the admission. When more than an hour has passed, or the clock is more than a minute behind that time, it starts nothing and exits with code `123`. It has recorded the start by then, so the run never starts later.
+- A run can start only within one hour of its admission. Nomad can hold a job for much longer until a client is there and has the memory and CPU for it, and nothing sees a revocation in between. The supervisor compares the host's clock with the modification time of its own program, which ES writes for each run before the last trust check of the admission. When more than an hour has passed, or the clock is more than a minute behind that time, it starts nothing and exits with code `123`. It has recorded the start by then, so the run never starts later.
 - When it cannot create or sync the file, or read that time, it starts nothing and exits with code `1`. The file can exist all the same, and a later start then exits with `125` although the workload never ran.
 - ES syncs every file and folder it staged for the run to stable storage before it hands the run to Nomad, so a start after a power cut finds its inputs whole.
 
 **What this contract does not imply**
 
-- Exit code `125` does not say how the first start ended, and a workload can exit with `123` or `125` itself.
+- Exit code `125` does not say how the first start ended, and a workload can exit with `123` or `125` itself. When a workload exits with `125` and the supervisor cannot record its end, the supervisor exits with `1`, so that ES does not take the run's one start for a refused one.
 - A start that ended after the file was written and before the workload started, for example in a power cut, also used up the run. To run the workload then, submit a new run, which ES admits anew.
-- The hour limits when a run can start. It stops no run that has started.
+- The hour limits when a run can start. It stops no run that has started. It holds only as far as the host's clock is right: on a host whose clock stood still or was set back, a run can start later.
 - It does not cover a run that an ES without this rule submitted.
 
 ## 13. Failure and status-code matrix

@@ -94,17 +94,19 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 	return bundle, nil
 }
 
-// startedWithoutEnd reports whether the run's supervisor recorded a start in
-// the run's platform folder and no end: it writes the ownership-normalization
-// marker only after the workload has ended.
-func (s *Service) startedWithoutEnd(locator executionLocator) (bool, error) {
+// workloadMayRun reports whether the run's workload may still run, as far as
+// the run's platform folder shows: its supervisor recorded a start there and no
+// end. It writes the ownership-normalization marker only after the workload has
+// ended. A folder that is gone rules nothing out, because ES makes one for
+// every run and never deletes it.
+func (s *Service) workloadMayRun(locator executionLocator) (bool, error) {
 	roots, err := qualifyExecutionRoots(s.cfg.Execution.StagingRootDir, s.cfg.Execution.ResultsRootDir, nil)
 	if err != nil {
 		return false, err
 	}
 	defer roots.close()
 	if !roots.staging.observed() {
-		return false, nil
+		return true, nil
 	}
 	stagingRoot, err := roots.duplicateStagingQualifiedDirectory()
 	if err != nil {
@@ -112,7 +114,7 @@ func (s *Service) startedWithoutEnd(locator executionLocator) (bool, error) {
 	}
 	stageTree, err := openStagingTreeFromQualifiedRoot(stagingRoot, locator.RunID)
 	if errors.Is(err, unix.ENOENT) {
-		return false, nil
+		return true, nil
 	}
 	if err != nil {
 		return false, err
@@ -120,7 +122,7 @@ func (s *Service) startedWithoutEnd(locator executionLocator) (bool, error) {
 	defer stageTree.close()
 	platformFD, err := stageTree.openDirectory(executionRunStageDirName + "/platform")
 	if errors.Is(err, unix.ENOENT) {
-		return false, nil
+		return true, nil
 	}
 	if err != nil {
 		return false, err

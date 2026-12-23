@@ -123,6 +123,7 @@ func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 		inputRetry     = "Check request JSON, env vars, readable file paths, and run_id values before retrying "
 	)
 	logsAdvice := logsUnavailableAdvice + clientFailureAdviceEnd("readiness")
+	forgottenAdvice := "Check the run_id, and ask with the caller identity that submitted the run: ES gives every other caller this answer. If both are right, Nomad no longer shows the run, and its workload may still be running: ask the operator to check that before you submit it as a new run." + clientFailureAdviceEnd("input")
 	for _, tc := range []struct {
 		name         string
 		phase        string
@@ -139,6 +140,8 @@ func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 		{"prepare trust_model_unavailable", "prepare", "503", "trust_model_unavailable", readinessCategory, readinessRetry + "prepare.", ""},
 		{"submit trust_model_unavailable", "submit", "503", "trust_model_unavailable", readinessCategory, readinessRetry + "submit.", "may have started this run"},
 		{"logs_unavailable", "logs", "409", "logs_unavailable", readinessCategory, logsAdvice, "restore service health"},
+		{"status execution_not_found", "lifecycle", "404", "execution_not_found", inputCategory, forgottenAdvice, "request JSON"},
+		{"logs execution_not_found", "logs", "404", "execution_not_found", inputCategory, forgottenAdvice, "request JSON"},
 		// Unchanged neighbours: what the registry does not hold, or holds in
 		// a form ES refuses, is still about the artifact, and a refused
 		// request is about the request, not about CA_CERT.
@@ -727,6 +730,41 @@ func TestLifecycleScriptReportsLogsThatAreNotThere(t *testing.T) {
 		if !strings.Contains(run.output, want+"\n") {
 			t.Errorf("output lacks the line %q:\n%s", want, run.output)
 		}
+	}
+}
+
+// Two exit codes come from the runtime supervisor and not from the workload:
+// 123 for a run that came too late to start and 125 for a second start that it
+// refused (es/runtimehelper). The run's log does not explain them, so the
+// helpers do.
+func TestHelpersExplainTheExitCodesOfAStartThatWasRefused(t *testing.T) {
+	const (
+		late      = "Unless the workload itself exits with 123, it never ran: a run may start only within an hour of its admission, and this one could start only later. Submit it as a new run."
+		again     = "Unless the workload itself exits with 125, ES cannot tell how it ended: the runtime started the run a second time, and ES refused that start. Check what the workload did before you submit it as a new run."
+		otherwise = "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes."
+	)
+	adviceEnd := " Run scripts/70_diagnostics.sh --run-id <run_id> if you have the run_id"
+	for exitCode, advice := range map[string]string{"123": late, "125": again, "7": otherwise, "12": otherwise} {
+		t.Run(exitCode, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			lifecycle := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{"RUN_ID": "run-0123456789abcdef", "STUB_EXIT_CODE": exitCode})
+			loop := ws.run(t, "bash", "scripts/60_execute_loop.sh", []string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
+				map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": "", "STUB_EXIT_CODE": exitCode})
+			for _, run := range []struct {
+				clientScriptRun
+				message string
+			}{
+				{lifecycle, "message: execution run-0123456789abcdef reached terminal state with exit_code=" + exitCode + "\n"},
+				{loop, "message: terminal exit code is " + exitCode + "\n"},
+			} {
+				if run.exitCode != 1 || !strings.Contains(run.output, run.message) || !strings.Contains(run.output, "failure category: execution failure after successful submit\n") {
+					t.Errorf("exit code %d, want 1, the execution category and %q:\n%s", run.exitCode, run.message, run.output)
+				}
+				if next := clientFailureNextStep(t, run.output); !strings.HasPrefix(next, advice+adviceEnd) {
+					t.Errorf("next step %q, want %q", next, advice+adviceEnd)
+				}
+			}
+		})
 	}
 }
 

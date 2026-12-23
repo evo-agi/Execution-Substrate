@@ -28,9 +28,12 @@ func TestGovernedResultRetentionLogsContainOnlyValidatedRunID(t *testing.T) {
 	const privateMarker = "private-result-path-uid-9123-env-secret"
 	missingResultsRoot := filepath.Join(physicalTestTempDir(t), privateMarker, "missing")
 	newService := func() *Service {
+		stagingRoot := physicalTestTempDir(t)
+		custody, _ := claimTestStagingCustody(t, stagingRoot, runID)
+		stageSupervisor(t, custody)
 		return &Service{
 			cfg: esconfig.Config{Execution: esconfig.ExecutionConfig{
-				StagingRootDir:     physicalTestTempDir(t),
+				StagingRootDir:     stagingRoot,
 				ResultsRootDir:     missingResultsRoot,
 				RetainedResultAuth: esconfig.RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/synthetic/retained-result-key"},
 			}},
@@ -1985,9 +1988,12 @@ func TestIntegratedAuthenticatedRetentionPrivacyAndNoRepair(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			missingResultsRoot := filepath.Join(physicalTestTempDir(t), privateCause, "missing")
 			calls := []string{}
+			stagingRoot := physicalTestTempDir(t)
+			custody, _ := claimTestStagingCustody(t, stagingRoot, runID)
+			stageSupervisor(t, custody)
 			service := &Service{
 				cfg: esconfig.Config{Execution: esconfig.ExecutionConfig{
-					StagingRootDir:     physicalTestTempDir(t),
+					StagingRootDir:     stagingRoot,
 					ResultsRootDir:     missingResultsRoot,
 					RetainedResultAuth: esconfig.RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/synthetic/retained-result-key"},
 				}},

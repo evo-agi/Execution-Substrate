@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"execution-substrate/es/internal/ownershipnorm"
+	"execution-substrate/es/internal/runstart"
 	"execution-substrate/es/internal/staticarchive"
 )
 
@@ -587,7 +588,13 @@ func combineWorkloadAndNormalizationError(workloadErr error, normalizationErr er
 
 	var exitErr *exitError
 	if errors.As(workloadErr, &exitErr) {
-		return newExitError(exitErr.code, fmt.Errorf("%s; post-workload normalization failed: %v", exitErr.Error(), normalizationErr))
+		code := exitErr.code
+		if code == runstart.StartedAgainExit {
+			// The workload chose this code itself. Without the marker, which
+			// records its end, ES would take it for a refused start.
+			code = 1
+		}
+		return newExitError(code, fmt.Errorf("%s; post-workload normalization failed: %v", exitErr.Error(), normalizationErr))
 	}
 	return fmt.Errorf("%w; post-workload normalization failed: %v", workloadErr, normalizationErr)
 }
