@@ -84,7 +84,9 @@ case $name in
     package=${!#}
     expects '-W -f ${db:Status-Status} ${Version} '"$package"
     [[ -e "$fake/packages/$package" ]] || { echo "no packages found matching $package"; exit 1; }
-    echo "installed $(cat "$fake/packages/$package")" ;;
+    version=$(cat "$fake/packages/$package")
+    [[ $version == *" "* ]] || version="installed $version"
+    echo "$version" ;;
   dpkg)
     log "dpkg $*"
     expects "--purge nomad"
@@ -191,6 +193,9 @@ func newUpdatesHost(t *testing.T) *updatesHost {
 	}
 	h.write("/opt/nomad/data/server/raft/raft.db", "raft 2.0.0\n", 0o600)
 	h.write("/opt/nomad/data/client/client-id", "client\n", 0o600)
+	if err := os.Chmod(h.path("/opt/nomad/data/server"), 0o710); err != nil {
+		t.Fatal(err)
+	}
 	h.write("/opt/nomad/data/alloc/one/log", "a run's log\n", 0o600)
 	h.write("/etc/execution-substrate/es.json", `{"http": {"bind_address": "127.0.0.1", "port": 8445}}`, 0o644)
 	h.write("/etc/execution-substrate/healthcheck.env", "# comment\nCA_CERT=/tls/ca.pem\nOPERATOR_CERT=\"/tls/op.pem\"\nOPERATOR_KEY='/tls/op-key.pem'\n", 0o600)
@@ -876,7 +881,8 @@ const (
 	currentMaps = "7f00-7f01 r-xp 00000000 08:01 123                        /usr/lib/x86_64-linux-gnu/libc.so.6\n" +
 		"7f02-7f03 r--p 00000000 08:01 124                        /usr/share/old data (deleted)\n" +
 		"7f04-7f05 r-xs 00000000 00:01 125                        /memfd:jit (deleted)\n" +
-		"7f06-7f07 rw-p 00000000 00:00 0 \n"
+		"7f06-7f07 rw-p 00000000 00:00 0 \n" +
+		"7f08-7f09 r-xp 00000000 00:00 0 \n"
 	replacedLibrary = "7f00-7f01 r-xp 00000000 08:01 123                        /usr/lib/x86_64-linux-gnu/libc.so.6 (deleted)\n"
 )
 
@@ -922,6 +928,10 @@ func TestHostUpdatesRunWindow(t *testing.T) {
 		{"another package has an update", func(h *updatesHost) {
 			h.write("/fake/packages/docker.io", "29.1", 0o644)
 			h.write("/fake/apt-simulation", "Inst libc6 [1] (2)\n", 0o644)
+		}, 0, "nothing to do", nil, "nothing to do"},
+		{"a removed package that left its configuration", func(h *updatesHost) {
+			h.write("/fake/packages/docker.io", "config-files 29.1", 0o644)
+			h.write("/fake/apt-simulation", "Inst docker.io [29.1] (29.2 Ubuntu)\n", 0o644)
 		}, 0, "nothing to do", nil, "nothing to do"},
 		{"a run is in progress", func(h *updatesHost) {
 			h.replaced("docker", "10", replacedLibrary, "/usr/bin/dockerd")

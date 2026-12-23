@@ -9369,7 +9369,8 @@ repeats it, and no later upgrade starts before it has succeeded. A rollback
 restores Nomad's state as it was, since an older Nomad cannot read the state of
 a newer one, so it forgets every job since the upgrade. A Nomad that came from
 HashiCorp's package runs after a rollback as it did before, but dpkg no longer
-lists it. Backups are kept until the operator removes them.
+lists it, and the package's account `nomad`, which this setup does not use, is
+gone. Backups are kept until the operator removes them.
 
 ### The update window
 
