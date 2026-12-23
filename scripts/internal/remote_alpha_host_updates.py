@@ -63,6 +63,9 @@ TOKENS = ES_CONFIG_DIR + "/nomad-acl"
 BACKUPS = "/var/backups/execution-substrate-nomad-upgrade"
 # Every Remote Alpha tool that writes ES's config or restarts ES holds it.
 LOCK = "/run/execution-substrate-remote-alpha-user-identity.lock"
+# apt and dpkg hold it while they work. A program that holds it for a dpkg it
+# starts tells that dpkg so in DPKG_FRONTEND_LOCKED.
+DPKG_LOCK = "/var/lib/dpkg/lock-frontend"
 WAIT_SECONDS = 120
 
 # The window restarts these, in this order, and only when they run files that
@@ -255,6 +258,17 @@ def take_lock():
                       f"has finished (fuser -v {LOCK} lists each process that has it open)") from None
 
 
+def hold_dpkg():
+    """Keep apt and dpkg out until this process ends, so that the purge of
+    Nomad's package cannot meet a daily update halfway."""
+    fd = os.open(host(DPKG_LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640)
+    try:
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        raise Refusal("apt or dpkg is at work on this host, most likely the daily update; run this again once it has "
+                      f"finished (fuser -v {DPKG_LOCK} lists each process that has it open)") from None
+
+
 # What runs, and whether it is well.
 
 def package_version(name):
@@ -353,8 +367,8 @@ def stop_es():
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(signum, signal.SIG_IGN)
     if ran:
-        stop("es")
         try:
+            stop("es")
             refuse_unfinished_runs()
         except Exception:
             systemctl("start", "es")
@@ -500,7 +514,7 @@ def install_nomad(backup, pin, now):
         # Purging takes the package's program, unit and account, and the
         # configuration files it brought, so those come back from the backup.
         # A package only removed would delete them at a later purge.
-        run("/usr/bin/dpkg", "--purge", "nomad", timeout=300)
+        run("/usr/bin/dpkg", "--purge", "nomad", timeout=300, env={"DPKG_FRONTEND_LOCKED": "1"})
         copy(host(f"{backup}/nomad.d"), host(NOMAD_CONFIG_DIR))
     for key in ("program", "unit"):
         if now[key] != pin[key]:
@@ -524,6 +538,8 @@ def cmd_upgrade_nomad(_args):
     if active("es") and es_problem():
         raise Refusal(es_problem())
     refuse_unfinished_runs()
+    if now["package"]:
+        hold_dpkg()
 
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     backup = f"{BACKUPS}/{stamp}-{was}-to-{to}"

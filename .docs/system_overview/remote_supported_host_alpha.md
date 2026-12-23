@@ -9348,7 +9348,9 @@ gives `/etc/nomad.d` to another account each time
 
 `upgrade-nomad` refuses, before it changes anything, when Nomad or Docker is
 stopped, ES runs but is not ready, a run is in progress, Nomad is newer than
-the pinned release, or an earlier upgrade was cut off. It then
+the pinned release, an earlier upgrade was cut off, or, on a host whose Nomad
+is HashiCorp's package, apt or dpkg is at work; it keeps those two out until it
+ends. It then
 
 1. downloads the archive, checks it, and lets the new Nomad validate
    `/etc/nomad.d`;

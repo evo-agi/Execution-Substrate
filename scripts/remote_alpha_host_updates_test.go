@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -21,6 +22,7 @@ const (
 	hostUpdatesWrapper = "scripts/remote_alpha_host_updates.sh"
 	linuxSetupScript   = "scripts/70_linux_setup.sh"
 	nomadBackups       = "/var/backups/execution-substrate-nomad-upgrade"
+	dpkgLock           = "/var/lib/dpkg/lock-frontend"
 	windowRecord       = "/var/lib/execution-substrate-update-window/last-success"
 	needrestartFile    = "/etc/needrestart/conf.d/execution-substrate.conf"
 	aptFile            = "/etc/apt/apt.conf.d/52execution-substrate-updates"
@@ -63,6 +65,7 @@ case $name in
               program=$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$root$file")
               echo "{ path=$program ; argv[]=$program agent -config /etc/nomad.d ; ignore_errors=no }"
             fi ;;
+          MainPID) cat "$fake/units/$2/$4" 2>/dev/null || echo 0 ;;
           *) cat "$fake/units/$2/$4" 2>/dev/null ;;
         esac
         exit 0 ;;
@@ -90,6 +93,7 @@ case $name in
   dpkg)
     log "dpkg $*"
     expects "--purge nomad"
+    [[ $DPKG_FRONTEND_LOCKED == 1 ]] || { echo "dpkg was not told that its caller holds the lock"; exit 1; }
     rm -f "$fake/packages/nomad" "$root/usr/bin/nomad" "$root/usr/lib/systemd/system/nomad.service" \
       "$root/etc/nomad.d/nomad.hcl" "$root/etc/nomad.d/nomad.env"
     ends dpkg ;;
@@ -109,7 +113,8 @@ case $name in
     [[ $(cat "$fake/units/es.service/ActiveState") == active ]] || { echo "connection refused"; exit 7; }
     [[ "$*" == "-q --noproxy * --proto =https -sS -m 10 --cacert /tls/ca.pem --cert /tls/op.pem --key /tls/op-key.pem https://127.0.0.1:8445/health" ]] ||
       { echo "unexpected curl $*"; exit 2; }
-    cat "$fake/health" ;;
+    cat "$fake/health"
+    ends health ;;
   sha256sum) echo "$(cat "$fake/archive-sha256")  $1" ;;
   uname) expects -m; echo x86_64 ;;
   unzip)
@@ -145,6 +150,7 @@ case "$*" in
   "operator api -X GET /v1/allocations?namespace=es-submit-v1")
     [[ "$NOMAD_ADDR $NOMAD_CACERT $NOMAD_TOKEN" == "https://127.0.0.1:4646 /etc/nomad.d/tls/ca.pem observer-secret" ]] || { echo "wrong settings"; exit 1; }
     [[ -z "$(cat)" ]] || { echo "nomad was given input"; exit 1; }
+    [[ $(cat "$root/fake/units/nomad.service/ActiveState") == active ]] || { echo "connection refused"; exit 1; }
     cat "$root/fake/allocations" ;;
   *) echo "unexpected nomad $*"; exit 1 ;;
 esac
@@ -200,7 +206,8 @@ func newUpdatesHost(t *testing.T) *updatesHost {
 	h.write("/etc/execution-substrate/es.json", `{"http": {"bind_address": "127.0.0.1", "port": 8445}}`, 0o644)
 	h.write("/etc/execution-substrate/healthcheck.env", "# comment\nCA_CERT=/tls/ca.pem\nOPERATOR_CERT=\"/tls/op.pem\"\nOPERATOR_KEY='/tls/op-key.pem'\n", 0o600)
 	h.write("/etc/execution-substrate/nomad-acl/observer-token", "observer-secret\n", 0o400)
-	h.write("/run/lock-folder", "", 0o644)
+	h.write("/run/lock-folder", "", 0o644) // makes /run
+	h.write(dpkgLock, "", 0o640)
 	h.write("/fake/archive-sha256", pin[1], 0o644)
 	h.write("/fake/archive-nomad", updatesHostNomad("2.1.1"), 0o755)
 	h.write("/fake/packages/nomad", "2.0.0-1", 0o644)
@@ -548,12 +555,41 @@ func TestHostUpdatesUpgradeRefusesBeforeItChangesAnything(t *testing.T) {
 			"Nomad did not list ES's allocations: Permission denied", nil},
 		{"ES is unhealthy", func(h *updatesHost) { h.write("/fake/health", `{"status": "unhealthy", "ready": true}`, 0o644) }, "ES is not ready", nil},
 		{"ES is not ready", func(h *updatesHost) { h.write("/fake/health", `{"status": "healthy", "ready": false}`, 0o644) }, "ES is not ready", nil},
+		{"ES's answer is cut off", func(h *updatesHost) { h.write("/fake/fails/health", " curl: (18) transfer closed", 0o644) },
+			`ES is not ready: {"status": "healthy", "ready": true} curl: (18) transfer closed`, nil},
+		{"ES does not answer", func(h *updatesHost) {
+			h.write("/fake/health", "", 0o644)
+			h.write("/fake/fails/health", "", 0o644)
+		}, "ES is not ready: no answer", nil},
 		{"ES does not answer JSON", func(h *updatesHost) { h.write("/fake/health", "bad gateway", 0o644) }, "ES is not ready: bad gateway", nil},
 		{"Nomad is stopped", func(h *updatesHost) { h.write("/fake/units/nomad.service/ActiveState", "failed\n", 0o644) }, "Nomad and Docker must run before the upgrade", nil},
 		{"Docker is stopped", func(h *updatesHost) { h.write("/fake/units/docker.service/ActiveState", "inactive\n", 0o644) }, "Nomad and Docker must run before the upgrade", nil},
 		{"there is no Nomad", func(h *updatesHost) { _ = os.Remove(h.path("/usr/lib/systemd/system/nomad.service")) }, "this host has no nomad.service", nil},
 		{"Nomad is newer", func(h *updatesHost) { h.write("/usr/bin/nomad", updatesHostNomad("2.10.0"), 0o755) },
 			"Nomad 2.10.0 is newer than the pinned 2.1.1, and Nomad's state cannot go back to an older version", nil},
+		{"Nomad does not say its version", func(h *updatesHost) { h.write("/usr/bin/nomad", "#!/bin/bash\necho 'Nomad dev build'\n", 0o755) },
+			`/usr/bin/nomad version answers 'Nomad dev build\n'`, nil},
+		{"a daily update is at work", func(h *updatesHost) {
+			// This process cannot hold it: closing any file of the same name
+			// would end its lock.
+			cmd := exec.Command("python3", "-I", "-c", "import fcntl, sys\nf = open(sys.argv[1], 'r+')\nfcntl.lockf(f, fcntl.LOCK_EX)\nprint('held', flush=True)\nsys.stdin.read()", h.path(dpkgLock))
+			cmd.Dir = h.root
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				h.t.Fatal(err)
+			}
+			h.t.Cleanup(func() { stdin.Close(); _ = cmd.Wait() })
+			if _, err := io.ReadFull(stdout, make([]byte, len("held\n"))); err != nil {
+				h.t.Fatal(err)
+			}
+		}, "apt or dpkg is at work on this host, most likely the daily update; run this again once it has finished (fuser -v " + dpkgLock, nil},
 		{"an upgrade was cut off", func(h *updatesHost) {
 			h.write(nomadBackups+"/20260101T000000Z-2.0.0-to-2.1.1/manifest.json", "{}", 0o600)
 		}, "an earlier upgrade was cut off; run rollback-nomad --backup-dir " + nomadBackups + "/20260101T000000Z-2.0.0-to-2.1.1", nil},
@@ -565,6 +601,14 @@ func TestHostUpdatesUpgradeRefusesBeforeItChangesAnything(t *testing.T) {
 		{"the new Nomad refuses the configuration", func(h *updatesHost) {
 			h.write("/fake/archive-nomad", strings.Replace(updatesHostNomad("2.1.1"), `echo "Configuration is valid!"`, `echo "unknown key"; exit 1`, 1), 0o755)
 		}, "unknown key", []string{nomadArchive}},
+		{"ES cannot be stopped", func(h *updatesHost) { h.write("/fake/fails/stop-es.service", "timed out", 0o644) }, "timed out",
+			[]string{nomadArchive, "systemctl stop es", "systemctl start es"}},
+		{"ES still runs after its stop", func(h *updatesHost) {
+			h.write("/fake/on/stop-es.service", "#!/bin/bash\necho deactivating >'"+h.path("/fake/units/es.service/ActiveState")+"'\n", 0o755)
+		}, "es did not stop", []string{nomadArchive, "systemctl stop es", "systemctl start es"}},
+		{"Nomad still runs after its stop", func(h *updatesHost) {
+			h.write("/fake/on/stop-nomad.service", "#!/bin/bash\necho deactivating >'"+h.path("/fake/units/nomad.service/ActiveState")+"'\n", 0o755)
+		}, "nomad did not stop", []string{nomadArchive, "systemctl stop es", "systemctl stop nomad", "systemctl start nomad", "systemctl start es"}},
 		// A run that ES took between the first look and its stop.
 		{"a run starts just before ES stops", func(h *updatesHost) {
 			h.write("/fake/on/stop-es.service", "#!/bin/bash\necho '[{\"Names\": [\"/late-run\"]}]' >'"+h.path("/fake/containers")+"'\n", 0o755)
@@ -675,6 +719,17 @@ func TestHostUpdatesFinishesTheUpgradeAfterASignal(t *testing.T) {
 			h.wantLog(h.log(), updatesHostUpgrade...)
 		})
 	}
+}
+
+// systemd calls a service "failed" when it ended with an error after the stop.
+// It has stopped all the same.
+func TestHostUpdatesUpgradeAcceptsAServiceThatEndsWithAnError(t *testing.T) {
+	t.Parallel()
+	h := newUpdatesHost(t)
+	h.write("/fake/on/stop-es.service", "#!/bin/bash\necho failed >'"+h.path("/fake/units/es.service/ActiveState")+"'\n", 0o755)
+	output, code, log := h.run("upgrade-nomad")
+	wantHostUpdates(t, output, code, 0, "Nomad 2.1.1 runs")
+	h.wantLog(log, updatesHostUpgrade...)
 }
 
 // A lost terminal or ssh connection is no reason to stop halfway, or to
