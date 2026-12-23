@@ -195,6 +195,12 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSl
 # it as root.
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
+# The test that the Nomad upgrade and its rollback keep the owner of each
+# file they move gives files to another account, which needs root. The macOS
+# runner runs the tests without root, so it skips itself. go.yml runs it as
+# root.
+skips-itself execution-substrate/scripts TestHostUpdatesKeepsOwnersAsRoot
+
 # The test that the AGS upgrade runs the payload's agsconfigcheck as AGS's
 # account with no other groups starts a program as another account, which
 # needs root. The macOS runner runs the tests without root, so it skips

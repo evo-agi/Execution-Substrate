@@ -48,10 +48,13 @@ unit_file() {
   if [[ -e "$root/etc/systemd/system/$1" ]]; then echo "/etc/systemd/system/$1"
   elif [[ -e "$root/usr/lib/systemd/system/$1" ]]; then echo "/usr/lib/systemd/system/$1"; fi
 }
+expects() { [[ "$name $given" == "$name $1" ]] || { echo "unexpected $name $given"; exit 99; }; }
+given=$*
 case $name in
   systemctl)
     case $1 in
       show)
+        [[ $# == 5 && $3 == -p && $5 == --value ]] || { echo "unexpected systemctl $*"; exit 1; }
         file=$(unit_file "$2")
         case $4 in
           FragmentPath) echo "$file" ;;
@@ -79,10 +82,12 @@ case $name in
     esac ;;
   dpkg-query)
     package=${!#}
+    expects '-W -f ${db:Status-Status} ${Version} '"$package"
     [[ -e "$fake/packages/$package" ]] || { echo "no packages found matching $package"; exit 1; }
     echo "installed $(cat "$fake/packages/$package")" ;;
   dpkg)
     log "dpkg $*"
+    expects "--purge nomad"
     rm -f "$fake/packages/nomad" "$root/usr/bin/nomad" "$root/usr/lib/systemd/system/nomad.service" \
       "$root/etc/nomad.d/nomad.hcl" "$root/etc/nomad.d/nomad.env"
     ends dpkg ;;
@@ -104,19 +109,22 @@ case $name in
       { echo "unexpected curl $*"; exit 2; }
     cat "$fake/health" ;;
   sha256sum) echo "$(cat "$fake/archive-sha256")  $1" ;;
-  uname) echo x86_64 ;;
+  uname) expects -m; echo x86_64 ;;
   unzip)
     for dir in "$@"; do :; done
     cp "$fake/archive-nomad" "$dir/nomad"
     ends unzip ;;
-  apt-get) cat "$fake/apt-simulation" ;;
-  apt-cache) printf '%s:\n  Installed: x\n  Candidate: %s\n' "$2" "$(cat "$fake/candidates/$2")" ;;
-  apt-config) cat "$fake/apt-config" ;;
+  apt-get)
+    [[ "$*" == "-s install --only-upgrade "* ]] || expects "-s install --only-upgrade PACKAGE..."
+    cat "$fake/apt-simulation" ;;
+  apt-cache) expects "policy $2"; printf '%s:\n  Installed: x\n  Candidate: %s\n' "$2" "$(cat "$fake/candidates/$2")" ;;
+  apt-config) expects dump; cat "$fake/apt-config" ;;
   unattended-upgrade)
     log "unattended-upgrade $* (APT_CONFIG ${APT_CONFIG-unset})"
     ends unattended-upgrade ;;
   bash) PATH=$root/usr/bin:$PATH exec /bin/bash "$@" ;;
   python3)
+    [[ "$1 $2 $3" == "-I -B "* ]] || expects "-I -B TOOL..."
     log "nomad_acl $4"
     printf '%s\n' "$*" >"$fake/nomad_acl-$4"
     ends "nomad_acl-$4" ;;
@@ -175,6 +183,12 @@ func newUpdatesHost(t *testing.T) *updatesHost {
 	h.write("/etc/nomad.d/nomad.hcl", "data_dir = \"/opt/nomad/data\"\n", 0o640)
 	h.write("/etc/nomad.d/nomad.env", "", 0o644)
 	h.write("/etc/nomad.d/tls/server-key.pem", "key\n", 0o600)
+	if err := os.Chmod(h.path("/etc/nomad.d/tls"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("tls", h.path("/etc/nomad.d/tls-link")); err != nil {
+		t.Fatal(err)
+	}
 	h.write("/opt/nomad/data/server/raft/raft.db", "raft 2.0.0\n", 0o600)
 	h.write("/opt/nomad/data/client/client-id", "client\n", 0o600)
 	h.write("/opt/nomad/data/alloc/one/log", "a run's log\n", 0o600)
@@ -281,7 +295,15 @@ func (h *updatesHost) files() string {
 		if err != nil {
 			return err
 		}
-		line := fmt.Sprintf("%s %s", info.Mode(), name)
+		owner := info.Sys().(*syscall.Stat_t)
+		line := fmt.Sprintf("%s %d:%d %s", info.Mode(), owner.Uid, owner.Gid, name)
+		if info.Mode()&fs.ModeSymlink != 0 {
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			line += " -> " + target
+		}
 		if info.Mode().IsRegular() && !strings.HasPrefix(name, "/run/") {
 			data, err := os.ReadFile(path)
 			if err != nil {
@@ -392,6 +414,9 @@ func TestHostUpdatesUpgradeNomadAndRollback(t *testing.T) {
 	if check := h.read("/fake/nomad_acl-check"); !strings.HasSuffix(check, " --management-token-file /etc/execution-substrate/nomad-acl/management-token\n") {
 		t.Fatalf("check ran as %q", check)
 	}
+	if link, err := os.Readlink(h.path(h.backup() + "/nomad.d/tls-link")); err != nil || link != "tls" {
+		t.Fatalf("the backup did not keep a link as a link: %q %v", link, err)
+	}
 	if h.exists(h.backup()+"/new") || h.read(h.backup()+"/result") != "upgraded\n" || h.read(h.backup()+"/state/server/raft/raft.db") != "raft 2.0.0\n" {
 		t.Fatal("the finished backup is not the old Nomad's")
 	}
@@ -424,6 +449,44 @@ func TestHostUpdatesUpgradeNomadAndRollback(t *testing.T) {
 	}
 	if got := h.read(h.backup() + "/result"); got != "put back by rollback-nomad\n" {
 		t.Fatalf("result %q", got)
+	}
+}
+
+// A file or folder of another account is still that account's after the
+// upgrade and after the rollback. Only root can give files away, so the test
+// skips itself otherwise; go.yml runs it as root.
+func TestHostUpdatesKeepsOwnersAsRoot(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to give files to another account")
+	}
+	h := newUpdatesHost(t)
+	for _, name := range []string{"/etc/nomad.d/nomad.env", "/etc/nomad.d/tls", "/etc/nomad.d/tls-link", "/opt/nomad/data/client/client-id"} {
+		if err := os.Lchown(h.path(name), 65534, 65533); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := h.files()
+	configuration := func() string {
+		var lines []string
+		for _, line := range strings.Split(h.files(), "\n") {
+			if strings.HasPrefix(strings.Fields(line)[2], "/etc/nomad.d") {
+				lines = append(lines, line)
+			}
+		}
+		return strings.Join(lines, "\n")
+	}
+	want := configuration()
+	if output, code, _ := h.run("upgrade-nomad"); code != 0 {
+		t.Fatal(output)
+	}
+	if got := configuration(); got != want || strings.Count(got, " 65534:65533 ") != 3 {
+		t.Fatalf("after the upgrade /etc/nomad.d has\n%s\nwant\n%s", got, want)
+	}
+	if output, code, _ := h.run("rollback-nomad", "--backup-dir", h.backup()); code != 0 {
+		t.Fatal(output)
+	}
+	if after := h.files(); after != before {
+		t.Fatalf("after the rollback the host has\n%s\nwant\n%s", after, before)
 	}
 }
 
@@ -609,6 +672,25 @@ func TestHostUpdatesFinishesTheUpgradeAfterASignal(t *testing.T) {
 	}
 }
 
+// A lost terminal or ssh connection is no reason to stop halfway, or to
+// report a failure.
+func TestHostUpdatesFinishesTheUpgradeWithoutATerminal(t *testing.T) {
+	t.Parallel()
+	h := newUpdatesHost(t)
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.Close()
+	defer writer.Close()
+	cmd := h.command("upgrade-nomad")
+	cmd.Stdout, cmd.Stderr = writer, writer
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the upgrade ended with %v", err)
+	}
+	h.wantLog(h.log(), updatesHostUpgrade...)
+}
+
 func TestHostUpdatesTakesTheRemoteAlphaLock(t *testing.T) {
 	t.Parallel()
 	h := newUpdatesHost(t)
@@ -635,6 +717,22 @@ func TestHostUpdatesTakesTheRemoteAlphaLock(t *testing.T) {
 	}
 	output, code, _ := h.run("run-window")
 	wantHostUpdates(t, output, code, 1, "is not a file that only root can open")
+	if err := os.Remove(h.path(lock)); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(h.path(lock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output, code, _ = h.run("run-window")
+	wantHostUpdates(t, output, code, 1, "is not a file that only root can open")
+	if err := os.Remove(h.path(lock)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(h.path(lock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	output, code, _ = h.run("run-window")
+	wantHostUpdates(t, output, code, 1, "refused, nothing was changed: cannot open "+lock+": ")
 }
 
 // windowFiles are all the files the update window installs.
@@ -703,6 +801,8 @@ func TestHostUpdatesInstallAndRemoveWindow(t *testing.T) {
 	}
 	before := h.files()
 	for range 2 {
+		// What a run that was cut off in the middle of a file left.
+		h.write(aptFile+".execution-substrate-new", "half", 0o600)
 		output, code, log := h.run("install-window")
 		wantHostUpdates(t, output, code, 0, "the update window is installed")
 		if strings.Contains(output, "attention") {
@@ -722,7 +822,7 @@ func TestHostUpdatesInstallAndRemoveWindow(t *testing.T) {
 	}
 	var want []string
 	for name, text := range windowFiles(t) {
-		want = append(want, fmt.Sprintf("-rw-r--r-- %s %q", name, text))
+		want = append(want, fmt.Sprintf("-rw-r--r-- %d:%d %s %q", os.Getuid(), os.Getgid(), name, text))
 	}
 	sort.Strings(want)
 	if strings.Join(added, "\n") != strings.Join(want, "\n") {
@@ -1031,5 +1131,48 @@ func TestHostUpdatesWrapperGuardMatchesTheRotation(t *testing.T) {
 	}
 	if !strings.Contains(rest, "\nset -euo pipefail\n") {
 		t.Fatal("the wrapper does not stop at an error")
+	}
+}
+
+// Every command runs with the same settings, whatever the caller's are, and
+// one that hangs ends with everything it started.
+func TestHostUpdatesRunsItsCommandsApart(t *testing.T) {
+	t.Parallel()
+	h := newUpdatesHost(t)
+	h.write("/usr/bin/hangs", "#!/bin/bash\nsleep 60 &\necho $! >'"+h.path("/fake/child")+"'\nwait\n", 0o755)
+	h.write("/usr/bin/shows", "#!/bin/bash\necho \"in $PWD: $(cat | wc -c | tr -d ' ') bytes of input\"\nenv | grep -E '^(PATH|LC_ALL|HOME|MORE|CALLER)=' | sort\nprintf '\\377\\n' >&2\n", 0o755)
+	cmd := exec.Command("python3", "-I", "-B", "-c", `
+import importlib.util, os, sys, time
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+tool.HOST_ROOT = sys.argv[2]
+started = time.monotonic()
+print(tool.run("/usr/bin/shows", env={"MORE": "1"}).stdout, end="")
+try:
+    tool.run("/usr/bin/hangs", "a", "b", "c", timeout=2)
+except tool.Failed as exc:
+    print("failed:", exc, "soon" if time.monotonic() - started < 20 else "late")
+child = int(open(sys.argv[2] + "/fake/child").read())
+for _ in range(100):
+    try:
+        os.kill(child, 0)
+        state = open(f"/proc/{child}/stat").read().rsplit(")", 1)[1].split()[0] if os.path.exists("/proc/self/stat") else ""
+        if state == "Z":  # ended; its new parent has not collected it yet
+            break
+        time.sleep(0.1)
+    except (ProcessLookupError, FileNotFoundError):
+        break
+else:
+    print("its child still runs")
+`, h.tool, h.root)
+	cmd.Dir = h.root
+	cmd.Env = append(os.Environ(), "CALLER=1", "PYTHONIOENCODING=utf-8")
+	cmd.Stdin = strings.NewReader("input")
+	output, err := cmd.CombinedOutput()
+	want := "in /: 0 bytes of input\nHOME=/root\nLC_ALL=C.UTF-8\nMORE=1\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\n\ufffd\n" +
+		"failed: /usr/bin/hangs a b did not finish within 2 s soon\n"
+	if err != nil || string(output) != want {
+		t.Fatalf("%v %q, want %q", err, output, want)
 	}
 }

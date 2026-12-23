@@ -155,7 +155,11 @@ def say(text, stream=sys.stdout):
     try:
         print(text, file=stream, flush=True)
     except OSError:
-        pass  # the terminal is gone; the work, or putting it back, goes on
+        # The terminal is gone. The work, or putting it back, goes on, and
+        # what is left to say goes nowhere.
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(nowhere, stream.fileno())
+        os.close(nowhere)
 
 
 def run(*args, timeout=120, env=None, check=True):

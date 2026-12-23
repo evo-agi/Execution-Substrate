@@ -270,13 +270,18 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationRollbackSeesAReal
 # bind mount needs root, so the test skips itself in the step "Test".
 skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSlashIsTheHostAsRoot
 
-# Scripts package: the user identity helper, the ES upgrade, the AGS upgrade
-# and the signing key rotation must each refuse a user identity lock file
+# Scripts package: the user identity helper, the ES upgrade, the AGS upgrade,
+# the signing key rotation and the host updates must each refuse a lock file
 # that another account owns, since that account could hold the lock and
 # keep them all out (scripts/remote_alpha_user_identity_lock_owner_test.go).
 # Giving the file to another account needs root, so the test skips itself in
 # the step "Test".
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
+
+# Scripts package: the Nomad upgrade and its rollback keep the owner of each
+# file they move (scripts/remote_alpha_host_updates_test.go). Giving files to
+# another account needs root, so the test skips itself in the step "Test".
+skips-itself execution-substrate/scripts TestHostUpdatesKeepsOwnersAsRoot
 
 # Scripts package: the AGS upgrade runs the payload's agsconfigcheck as AGS's
 # account with no other groups, never as root
