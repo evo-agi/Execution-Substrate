@@ -12,7 +12,6 @@ artifact path. It does not settle:
 
 - Workstream C ES public execution/admission redesign
 - Workstream D policy/authorization redesign
-- Workstream E runtime-config ownership redesign
 - Workstream F runtime-identity redesign
 - Control Plane orchestration, review, checkpoint, or finalization semantics
 

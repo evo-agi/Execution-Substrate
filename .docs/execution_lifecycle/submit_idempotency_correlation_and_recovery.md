@@ -135,9 +135,8 @@ mutable member race-free through that copy. Concurrent unsynchronized mutation
 while copying is a caller data race, not an ES synchronization guarantee.
 After the owned copy completes, later caller mutation cannot change admitted
 or submitted state, and downstream defensive copies do not create a second
-mutable authority. It also retains the exact workload-zone Vault reference
-used for the successful fetch and auth-plan resolution. Submit snapshots its required
-configuration once, captures payload/runtime-support/mount/trust bytes, parses
+mutable authority. Submit snapshots its required
+configuration once, captures payload/runtime-support/mount bytes, parses
 each mount archive exactly once with bounded allocation, resolves the qualified
 platform-state owner as the final variable host observation, and freezes on
 successful resolver return. No run ID, staging write, ownership mutation, or
@@ -145,13 +144,12 @@ Nomad call precedes that freeze.
 
 The current plan owns admitted semantic facts, including a source-grounded
 payload digest distinct from artifact/derivation/output identity, one typed
-runtime command, runtime-identity tmpfs size, and unconditional authority
-inputs. Captured host context contains only normalized qualified values: the
-cleaned absolute staging root, qualified owner, cleaned absolute SPIRE source,
-and trimmed non-empty datacenter. The normalized absolute results root remains
+runtime command, and unconditional authority inputs. Captured host context contains only normalized qualified values: the
+cleaned absolute staging root, qualified owner, and trimmed non-empty
+datacenter. The normalized absolute results root remains
 current ES service/custody placement outside the semantic plan, host context,
 provider-job projection, and B1 binding. After freeze, legacy Submit derives
-owner/run/endpoint environment, host/staged paths, datacenter, endpoint, and other run
+owner/run environment, host/staged paths, datacenter, and other run
 facts from typed plan/host/run projections only, exclusively creates one run
 root, and retains that root on every post-claim return. The payload digest is
 not public or Nomad metadata, and raw payload bytes remain material.
@@ -161,7 +159,7 @@ presence of the current plan authority inputs therefore means applicable.
 The current private `buildReliableSubmitAdmissionBinding` producer accepts the
 actual frozen `resolvedExecution` and a validated private reliable-family
 marker. It checks the fourteen category facts and additional material,
-runtime-support, job-envelope and trust facts before constructing the existing
+runtime-support and job-envelope facts before constructing the existing
 opaque `PlanBinding`, witness and `BoundPlan`. The result is always
 not-effect-ready; the private synthetic same-delivery composer is its only
 non-test caller and no runtime call path uses it. For each governed mount,
@@ -177,9 +175,7 @@ hardening remains a distinct later decision.
 The semantic plan is admitted semantic truth only, while host/run projection
 adds additional execution-shaping facts. Tranche B2 now completes its bounded
 privacy and independent-assurance refinement. The selected public messages are
-exactly `workload-zone vault configuration is invalid`,
-`derive execution host context failed`,
-`stage workload vault trust material failed`,
+exactly `derive execution host context failed`,
 `derive execution platform state owner failed`, and
 `execution submission failed`; their routes, HTTP statuses, codes, DTO fields,
 precedence, and successful behavior remain unchanged. This changes no reliable
@@ -437,8 +433,8 @@ plan from actual current ES admission and runtime resolution. That plan is
 authoritative only for admitted semantics; legacy Submit consumes it now, and
 the unwired private v1 `PlanBinding` producer consumes its actual frozen tuple
 rather than re-resolving the same categories. Separate owned material
-contains all primary payload, runtime-support, compressed/parsed mount, Vault
-CA, and combined trust-bundle bytes. The plan and material are package-private,
+contains all primary payload, runtime-support, and compressed/parsed mount
+bytes. The plan and material are package-private,
 deep-copied at mutable boundaries, have private untagged fields, pass only
 through narrow typed projections, and inherit one fixed zero-data formatter
 that emits `<private execution value redacted>` for content-bearing formatting.
@@ -513,14 +509,13 @@ For the current static-script kind, the named validation-to-category map is:
 | `DerivationSpecIdentity` | Concrete admitted labeled SHA-256 derivation digest. |
 | `OutputIdentity` | Concrete admitted output ID for current static-script execution; generic future inapplicability is not used. |
 | `CommandAndArgv` | Typed executable and exact ordered arguments, including command/timeout consistency. Empty additions remain concrete. |
-| `EnvironmentAdditions` | Exact effective environment key/value map after current precedence, including required platform/Vault keys coherent with plan and authority; empty caller additions are concrete. No trim/casefold of effective keys. |
+| `EnvironmentAdditions` | Exact effective environment key/value map after current precedence, including required platform keys coherent with the plan; a variable that hands the run an identity or a Vault is refused. Empty caller additions are concrete. No trim/casefold of effective keys. |
 | `Mounts` | Ordered one-to-one mount plan/material pairing, requested/verified signed artifact equality, signed payload digest versus captured compressed bytes, existing bounded parser revalidation and ordered parsed-entry equality. Empty list remains concrete. |
 | `NetworkPosture` | Concrete admitted network-access flag. |
-| `AuthorityHandoffApplicability` | Current unconditional authority plan and coherent profile, Vault reference, and captured trust flags; category is always resolved. |
+| `AuthorityHandoffApplicability` | Current unconditional authority plan and coherent profile; category is always resolved. |
 
-Runtime-support digest/bytes, runtime-identity tmpfs size, fixed job envelope,
-and trust presence/bytes are mandatory additional effect-shaping checks; they
-do not add model categories or change its masks. The builder applies the
+Runtime-support digest/bytes and the fixed job envelope are mandatory
+additional effect-shaping checks; they do not add model categories or change its masks. The builder applies the
 existing aggregate captured-material budget first. It revalidates each
 already captured compressed mount sequentially with the existing governed
 mount parser and the same per-mount and aggregate body/stream limits, and
@@ -560,8 +555,8 @@ formatter, or decoder supplies bytes. Type tags are fixed: `1` UTF-8 string
 (payload is its exact bytes), `2` signed 64-bit two's-complement big-endian
 integer, `3` boolean (exactly `00` or `01`), `4` record (nested TLVs), `5`
 sequence, `6` map, `7` raw 32-byte SHA-256 digest, and `8` one-byte state.
-State bytes are `00` absent, `01` present, `02` inapplicable; required facts
-cannot use absent or inapplicable. A sequence payload is `uint64BE(count)`
+State bytes are `01` present and `02` inapplicable; the encoder refuses any
+other, and required facts cannot use inapplicable. A sequence payload is `uint64BE(count)`
 then, for every element in source order, `uint64BE(element-byte-length) |
 element-bytes`. String elements are untagged UTF-8 bytes; record elements
 are their nested TLV bytes. A map payload is `uint64BE(count)` then
@@ -571,7 +566,7 @@ effective key. Map keys are unique after their source-owned normalization;
 the current effective environment keys have no additional trim or casefold.
 Nil and empty collections have the same zero-count concrete encoding; the
 current resolver's effective environment is nonempty because it injects
-required platform/Vault keys, even when caller additions are empty.
+required platform keys, even when caller additions are empty.
 Sequence order, including command arguments, mounts, parsed entries, and
 security options, is retained. Strings reject invalid UTF-8 without invented
 Unicode normalization. Admitted digest strings use exact lowercase
@@ -580,14 +575,12 @@ while material byte hashes use tag `7`.
 
 A material descriptor is a tag-`4` record with local field `1` state (tag
 `8`); if present it has field `2` byte length (tag `2`, nonnegative) and field
-`3` SHA-256 of the captured bytes (tag `7`). Absent and inapplicable states
-omit fields `2` and `3`. Primary, support, compressed mount and regular-file
+`3` SHA-256 of the captured bytes (tag `7`). The inapplicable state
+omits fields `2` and `3`. Primary, support, compressed mount and regular-file
 content are present; a present empty regular file has length zero and
-SHA-256(empty). Directory content is inapplicable. Missing optional trust
-bytes are absent, while present trust bytes must agree with the captured
-authority trust flags. There is no independent per-component digest output.
+SHA-256(empty). Directory content is inapplicable. There is no independent per-component digest output.
 
-The eighteen top-level fields and complete nested record field IDs are:
+The sixteen top-level fields and complete nested record field IDs are:
 
 | Top ID/type | Exact payload and ascending local IDs |
 | --- | --- |
@@ -604,11 +597,9 @@ The eighteen top-level fields and complete nested record field IDs are:
 | `11` map | Exact effective semantic environment key/value strings. |
 | `12` sequence of mount records | Each mount: `1` requested artifact digest; `2` signature-verified returned artifact digest; `3` signed payload digest; `4` source-normalized target string; `5` read-only boolean; `6` compressed material descriptor; `7` ordered sequence of parsed-entry records. Each entry: `1` once-normalized name string; `2` kind string (`directory` or `regular`); `3` full normalized mode integer; `4` content material descriptor. |
 | `13` boolean | Admitted network-access flag. |
-| `14` authority record | `1` applicability state (present for current Submit); `2` runtime profile name; `3` workload Vault record; `4` workload-zone Vault config digest; `5` trust-flag record. Vault record: `1` mode, `2` address, `3` auth mount, `4` auth role, `5` JWT audience (strings). Trust-flag record: `1` Vault-CA present and `2` combined-TLS present (booleans). |
+| `14` authority record | `1` applicability state (present for current Submit); `2` runtime profile name. |
 | `15` record | `1` captured runtime-support digest string; `2` captured support material descriptor. |
-| `16` integer | Runtime-identity tmpfs size in **bytes**. |
-| `17` job-envelope record | `1` job type, `2` group name, `3` group count, `4` task name, `5` driver, `6` user (strings except count integer); `7` privileged boolean; `8` ordered security-option sequence of strings; `9` restart record; `10` reschedule record. Restart record: `1` attempts integer, `2` mode string, `3` interval integer in **nanoseconds**, `4` delay integer in **nanoseconds**. Reschedule record: `1` attempts integer, `2` unlimited boolean, `3` delay integer in **nanoseconds**, `4` delay-function string, `5` max-delay integer in **nanoseconds**. |
-| `18` trust record | `1` Vault-CA material descriptor; `2` combined system/workload TLS material descriptor. |
+| `16` job-envelope record | `1` job type, `2` group name, `3` group count, `4` task name, `5` driver, `6` user (strings except count integer); `7` privileged boolean; `8` ordered security-option sequence of strings; `9` restart record; `10` reschedule record. Restart record: `1` attempts integer, `2` mode string, `3` interval integer in **nanoseconds**, `4` delay integer in **nanoseconds**. Reschedule record: `1` attempts integer, `2` unlimited boolean, `3` delay integer in **nanoseconds**, `4` delay-function string, `5` max-delay integer in **nanoseconds**. |
 
 All scalar integer conversions must fit signed 64-bit range. The producer
 checks length/count arithmetic before each sum or multiplication and refuses
@@ -628,8 +619,7 @@ logs. No secure-erasure or concurrent caller mutation guarantee is made.
 
 Binding equality under one retained key attests the encoded admitted
 semantics and captured material identities only. The captured source tuple
-also contains staging/results paths, owner UID/GID, SPIRE source directory
-and datacenter as separate placement requirements; those are **captured**
+also contains staging/results paths, owner UID/GID and datacenter as separate placement requirements; those are **captured**
 facts, not a retained behavioral topology proof or qualified host-substitution
 identity. No image-content pin is captured merely by a selected mutable image
 reference. Missing image-content, placement, key-custody and replay-envelope
@@ -696,37 +686,34 @@ and image reference; (5) artifact and payload digests; (6) derivation digest
 and output ID; (7) executable and ordered runtime arguments. ID8 is the
 semantic-environment map; ID9 is ordered mounts, each count-5 with requested
 artifact, verified artifact, signed payload digest, normalized target and
-read-only bool. ID10 is network bool; ID11 authority count-9; ID12 support
-digest; ID13 identity tmpfs u64; ID14 job envelope count-17. Authority
-leaves, in order, are profile, Vault mode/address/auth mount/auth role/JWT
-audience, zone-config digest and CA/TLS applicability. Job leaves, in order,
+read-only bool. ID10 is network bool; ID11 authority count-1, the profile;
+ID12 support digest; ID13 job envelope count-17. Job leaves, in order,
 are job/group/count/task/driver/user/privileged/security-option sequence,
 restart attempts/mode/interval/delay and reschedule attempts/unlimited/delay/
 function/max-delay. Source-owned fixed policy and applicability checks still
 govern hydration.
 
-Captured material count-5 is exact payload bytes, support bytes, ordered
-mount archives, optional Vault CA and optional TLS bytes. Each archive is
+Captured material count-3 is exact payload bytes, support bytes and ordered
+mount archives. Each archive is
 count-2 (compressed bytes, ordered parsed entries); each entry is count-4
 (validated name, directory bool, full os.FileMode u32, contents). Directory
 contents are state 0/nil; regular contents are state 1, including nonnil
 empty. Entry names are not normalized again. Assessment count-4 is PlanBinding
 (inner u16 length 1..256 plus raw bytes; outer TLV length 2+inner length),
-resolved witness u16, inapplicable witness u16 and material identity count-5
-(primary, support, ordered mount identities, CA, TLS). A material descriptor
-is packed state:u8 | length:u64 | SHA-256:32 (41 bytes); absent/inapplicable
-states have zero length/digest. Each mount identity is count-5 (requested,
+resolved witness u16, inapplicable witness u16 and material identity count-3
+(primary, support, ordered mount identities). A material descriptor
+is packed state:u8 | length:u64 | SHA-256:32 (41 bytes); the inapplicable
+state has zero length/digest. Each mount identity is count-5 (requested,
 verified, payload digests, compressed descriptor, entry sequence); each
 entry identity is count-4 (name, directory, full mode, content descriptor).
 PB1 remains the one semantic/digest authority.
 
 Image count-5 stores selected reference, synthetic 32-byte content digest,
-issuer, proof-kind u8=1 and topology requirement. Placement count-6 stores
-original staging/results/SPIRE/datacenter strings and UID/GID u32; topology
-must match original datacenter requirement. Provenance count-6 stores exact
-synthetic marker, primary artifact/payload/support digests, ordered count-3
-mount-source identities (IDs 1 requested, 2 verified, 3 payload), and
-count-2 CA/TLS applicability. Key/format count-6 stores binding format
+issuer, proof-kind u8=1 and topology requirement. Placement count-5 stores
+original staging/results/datacenter strings and UID/GID u32; topology
+must match original datacenter requirement. Provenance count-5 stores exact
+synthetic marker, primary artifact/payload/support digests and ordered count-3
+mount-source identities (IDs 1 requested, 2 verified, 3 payload). Key/format count-6 stores binding format
 u16=1, binding key ID, envelope key ID, wrapper format u16=1, payload format
 u16=1 and algorithm u16=1. IDs use 1..64 case-sensitive ASCII bytes, first
 alphanumeric and remaining alphanumeric/period/underscore/hyphen.
@@ -770,7 +757,7 @@ Original intent, delivery, key bundle/permit, authenticated metadata/payload,
 hydrated plan/material, descriptor and verified-original aggregates use fixed
 redacted formatting, no general JSON/text marshal, public DTO, raw getter,
 payload export or value-bearing log. Bounded private binary custody encoding
-is the selected exception. Resolver/Vault/artifact/SQL/filesystem/crypto errors
+is the selected exception. Resolver/artifact/SQL/filesystem/crypto errors
 map at the new private boundary to finite fixed classes, not value-bearing
 causes. No secure erasure, hostile-root, arbitrary same-UID isolation,
 universal side-channel or secret-freedom claim is made.

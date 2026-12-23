@@ -162,7 +162,7 @@ environment precedence, policy-fetched payload reuse and the implicit default
 profile remain in force.
 
 **Bounded slice rule:** `prepareAdmission` first owns a copy of the request and
-performs its established artifact, trust, Vault/auth and policy reads and gates.
+performs its established artifact, trust and policy reads and gates.
 After successful admission, Submit takes one owned execution/placement
 configuration snapshot for subsequent profile, placement and materialization
 facts, including both roots. It is not an atomic snapshot of earlier admission
@@ -342,9 +342,8 @@ bodies, dependency JSON and admission-policy payloads are each limited to
 per-mount compressed transport and extracted regular-file bodies to 8 MiB,
 with 32 MiB aggregate limits for each; complete decompressed tar streams to
 16 MiB per mount and 64 MiB aggregate, including headers and trailing bytes;
-runtime support to one stable no-follow regular file of at most 32 MiB;
-normalized Vault and selected system CA inputs to 256 KiB each, with a combined
-bundle limit of 524,289 bytes. These are per-submission limits, not a global
+and runtime support to one stable no-follow regular file of at most 32 MiB.
+These are per-submission limits, not a global
 capacity or concurrency guarantee. Configured staging and results roots require
 component-wise no-symlink qualification, distinct non-overlapping backing
 objects, and startup behavioral capability checks when Submit is configured.
@@ -588,12 +587,11 @@ Concurrent unsynchronized mutation during copying is a caller data race, not
 an ES synchronization guarantee. After the owned copy completes, later caller
 mutation cannot change admitted or submitted state, and downstream defensive
 copies do not create a second mutable authority.
-The helper also retains the exact workload-zone Vault config reference used
-for the successful blob fetch and auth-plan resolution. Submit then captures
+Submit then captures
 one immutable package-local configuration snapshot before resolving the
 artifact/runtime-profile gates, effective resources, primary payload,
 runtime-support bytes and identity, governed mount bytes and their single
-gzip/tar semantic parse, workload trust bytes, and finally the qualified
+gzip/tar semantic parse, and finally the qualified
 platform-state owner. Successful return from that effectful read resolver is
 the freeze point. No run ID, staging directory, file write, ownership mutation,
 or Nomad call is allowed before it.
@@ -603,8 +601,7 @@ and invocation schemas, effective mode and timeout, CPU and memory, runtime
 profile identity and selected image, semantic profile and caller environment
 inputs, one typed runtime command, distinct artifact/payload/derivation/output
 identities, ordered governed mounts, network permission, current authority
-inputs, runtime-support digest, runtime-identity tmpfs size, and the fixed
-semantic job envelope. The payload digest comes only from the discovery/evidence
+inputs, runtime-support digest, and the fixed semantic job envelope. The payload digest comes only from the discovery/evidence
 relationship already cross-checked by admission; raw payload bytes remain
 owned material. ES does not rely on ARS for their integrity: every ARS blob
 read by digest is hashed by ES and used only when it equals the requested
@@ -612,19 +609,18 @@ digest (`.docs/execution_lifecycle/contracts.md` section 5A). Current authority
 handoff is unconditionally applicable for every admitted Submit; no plan-level
 applicability degree of freedom remains.
 
-Separate private material owns payload, runtime-support, compressed/parsed
-mount, normalized Vault CA, and combined trust-bundle bytes. Captured host
+Separate private material owns payload, runtime-support, and compressed/parsed
+mount bytes. Captured host
 context contains only normalized qualified values: the cleaned absolute
-staging root, qualified numeric owner, cleaned absolute SPIRE source directory,
-and trimmed non-empty Nomad datacenter. The results root is trimmed, cleaned,
+staging root, qualified numeric owner, and trimmed non-empty Nomad datacenter. The results root is trimmed, cleaned,
 and required absolute for current ES service/custody qualification, but remains
 outside the semantic plan, captured host context, provider-job projection, and
 B1 binding. The semantic plan owns none of those placement facts and owns no
-run/job identity, owner-derived environment, endpoint URI, staged path,
+run/job identity, owner-derived environment, staged path,
 workspace path, or other derived host/run path. After freeze, current Submit assigns one locator and derives one
 run projection from the semantic plan plus captured host context. That
-projection adds run/job identity, owner/run/endpoint environment, host and
-staged mount sources, datacenter, endpoint, and derived paths. It then claims
+projection adds run/job identity, owner/run environment, host and
+staged mount sources, datacenter, and derived paths. It then claims
 the run-scoped staging root exclusively as its first filesystem mutation,
 materializes only captured bytes, builds the authority handoff and provider job
 from typed projections, calls Nomad once, and returns the unchanged receipt.
@@ -651,10 +647,8 @@ Tranche B2, `ES-B2-PRIVACY-INDEPENDENT-ASSURANCE`, now completes the bounded
 privacy and independent-assurance refinement without reopening B1 semantic
 ownership. Public error serialization retains the existing route, HTTP status,
 error code, DTO shape, field names, precedence, and successful behavior while
-the five selected operational-cause families use only these fixed messages:
-`workload-zone vault configuration is invalid`,
+the three selected operational-cause families use only these fixed messages:
 `derive execution host context failed`,
-`stage workload vault trust material failed`,
 `derive execution platform state owner failed`, and
 `execution submission failed`. Nomad non-success bodies and underlying causes
 are not public or ordinary-log diagnostics. The three governed result-retention
@@ -730,8 +724,7 @@ is not reliable-submit runtime wiring.
 The selected Tranche A filesystem/resource-custody refinement governs the
 following bounded slice rules without beginning the later semantic-plan repair:
 
-- ES bounds discovery, evidence, workload-zone runtime-config, and trust-model
-  dependency JSON bodies to 256 KiB each before strict decoding.
+- ES bounds discovery, evidence, and trust-model dependency JSON bodies to 256 KiB each before strict decoding.
 - ES bounds each `:prepare` and `:submit` request body to the same 256 KiB
   before strict decoding and refuses a longer one with `413 request_too_large`.
 - The Admission Policy Layer payload remains bounded to 256 KiB; the primary
@@ -744,8 +737,7 @@ following bounded slice rules without beginning the later semantic-plan repair:
   decompressed bytes share one budget. There is no separate ES 4096-entry or
   4096-byte-name rule.
 - Runtime-support capture is limited to one stable no-follow regular file of at
-  most 32 MiB. Normalized Vault and selected system CA inputs are each limited
-  to 256 KiB; the combined bundle is limited to 524,289 bytes.
+  most 32 MiB.
 - Configured staging and results roots are qualified component-by-component
   without symlink traversal. Submit exclusively creates the descriptor-held
   run-root name and refuses every pre-existing object type. It never adopts,

@@ -15,18 +15,24 @@ inputs, or support-bundle input shapes.
 Workstream F continues only once this document matches current code and tests
 on implemented behavior.
 
+No run has a workload identity today: the one that all runs shared is gone
+(section 11.5). Sections 2 to 10 say who owns what in the handoff to a run
+that has one. The code they describe stays in `es/runtimehelper`, with its
+tests, and WI-3e puts it back to use for named identities
+(`.docs/system_overview/named_workload_identities.md`).
+
 ## 2. Decision summary
 
-- Runtime identity handoff is currently ES-selected and platform-delivered.
+- Runtime identity handoff is ES-selected and platform-delivered.
 - ES owns handoff selection, environment injection, reserved path layout,
-  mounts, and Nomad job construction for the current slice.
+  mounts, and Nomad job construction.
 - `EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery
   contract.
 - `EXEC_WORKLOAD_IDENTITY_ENDPOINT` is not raw SPIRE socket exposure, not Vault
   token brokerage, not runtime-config authority, and not a secret payload.
 - The runtime supervisor/helper owns the in-task endpoint implementation,
   helper-private SPIRE traversal, readiness-before-workload, and the
-  root-to-workload privilege boundary for the current implementation.
+  root-to-workload privilege boundary.
 - SPIRE owns JWT-SVID issuance.
 - Vault owns token, secret, and lease issuance after workload-side login.
 - ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases,
@@ -38,9 +44,8 @@ on implemented behavior.
   boundaries, not based on accidental DTO or path coupling.
 - Workload-visible discovery is explicit while implementation remains
   platform-owned.
-- F0 does not change runtime-config ownership from E0/E1, consume or promote
-  D seams, or widen CP, IM, support-bundle, report, trace, retained-bundle,
-  profile, log, or `.out` authority.
+- F0 does not consume or promote D seams, or widen CP, IM, support-bundle,
+  report, trace, retained-bundle, profile, log, or `.out` authority.
 - F0 preserves ES public execution DTOs, `GET /v1/executions:contract`,
   `POST /v1/executions:prepare`, and M6 support-bundle inputs.
 - F0 does not claim full ES/runtime de-root, rootless Nomad client, production
@@ -67,32 +72,32 @@ on implemented behavior.
 
 | Surface | Class | Current rule |
 | --- | --- | --- |
-| Runtime identity handoff overall | `Current invariant`, `Bounded slice rule` | The current handoff is ES-selected and platform-delivered. ES chooses and injects the workload-visible discovery endpoint; the platform helper implements the endpoint in the task. |
-| ES handoff selection, env injection, reserved path layout, mounts, and Nomad job construction | `Current invariant`, `Bounded slice rule` | ES owns these current submit-time handoff mechanics for the bounded slice. This does not make current path names final architecture. |
-| `EXEC_WORKLOAD_IDENTITY_ENDPOINT` | `Current invariant`, `Bounded slice rule` | The env var is the current bounded workload-visible discovery contract. It names the platform-owned endpoint URI. |
+| Runtime identity handoff overall | `Current invariant`, `Bounded slice rule` | The handoff is ES-selected and platform-delivered. ES chooses and injects the workload-visible discovery endpoint; the platform helper implements the endpoint in the task. |
+| ES handoff selection, env injection, reserved path layout, mounts, and Nomad job construction | `Current invariant`, `Bounded slice rule` | ES owns these submit-time handoff mechanics. This does not make current path names final architecture. |
+| `EXEC_WORKLOAD_IDENTITY_ENDPOINT` | `Current invariant`, `Bounded slice rule` | The env var is the bounded workload-visible discovery contract. It names the platform-owned endpoint URI. |
 | Raw SPIRE Workload API socket | `Security-sensitive secret-bearing surface`, `Temporary compatibility edge` | Raw SPIRE access is helper-private and must not be exposed to workload env, workload mounts, workload-authored code, `authority_handoff`, logs, reports, support bundles, or `.out` artifacts. |
-| Runtime supervisor/helper endpoint implementation | `Bounded slice rule`, `Implementation detail`, `Workstream F stop line` | The supervisor/helper owns in-task endpoint serving, helper-private SPIRE traversal, readiness-before-workload, helper death task-fatal behavior, and root-to-workload boundary enforcement today. |
-| Helper start as `0:0`, Nomad task `User: "0:0"`, fixed workload `10000:10000`, no supplemental groups | `Temporary compatibility edge`, `Bounded slice rule` | These are current compatibility-heavy runtime boundaries needed by the landed slice. They are not a claim of rootless helper startup, rootless Nomad client, arbitrary image-user execution, or final runtime de-root. |
-| `/run/es-runtime-identity/<run_id>/endpoint` and helper-private `internal/spire-agent.sock` | `Temporary compatibility edge`, `Reopened redesign seam` | Current reserved path conventions are active and protected, but the path layout remains reopened. |
+| Runtime supervisor/helper endpoint implementation | `Bounded slice rule`, `Implementation detail`, `Workstream F stop line` | The supervisor/helper owns in-task endpoint serving, helper-private SPIRE traversal, readiness-before-workload, helper death task-fatal behavior, and root-to-workload boundary enforcement. |
+| Helper and supervisor start as `0:0`, Nomad task `User: "0:0"`, fixed workload `10000:10000`, no supplemental groups | `Temporary compatibility edge`, `Bounded slice rule` | These are current compatibility-heavy runtime boundaries needed by the landed slice. Every run has them, with or without an identity. They are not a claim of rootless helper startup, rootless Nomad client, arbitrary image-user execution, or final runtime de-root. |
+| `/run/es-runtime-identity/<run_id>/endpoint` and helper-private `internal/spire-agent.sock` | `Temporary compatibility edge`, `Reopened redesign seam` | No run has these paths today. `/run/es-runtime-identity` stays reserved, so no caller mount overlaps it, but the path layout remains reopened. |
 | `/execution/staged`, `/execution/run`, `/execution/run/result`, `/execution/run/platform`, and `/execution/run/work` | `Temporary compatibility edge`, `Reopened redesign seam` | Current runtime package and reserved-path conventions are active today and must be intentionally retained or replaced later. |
 | SPIRE JWT-SVID issuance | `Current invariant`, `Security-sensitive secret-bearing surface` | SPIRE owns JWT-SVID issuance. ES does not mint, sign, broker, validate, store, or expose JWT-SVID payloads. |
 | Vault token, secret, and lease issuance | `Current invariant`, `Security-sensitive secret-bearing surface` | Vault owns token, secret, and lease issuance after workload-side login. ES does not broker or store those materials. |
-| Workload-side Vault login and secret read | `Bounded slice rule`, `Security-sensitive secret-bearing surface` | The workload is the Vault client in the current useful credential flow. ES provides only non-secret metadata and CA trust material needed for standard TLS verification. |
+| Workload-side Vault login and secret read | `Bounded slice rule`, `Security-sensitive secret-bearing surface` | The workload is the Vault client. ES provides only non-secret metadata and CA trust material needed for standard TLS verification. |
 | Workload-zone Vault CA trust files and TLS env | `Bounded slice rule` | Non-secret TLS trust material may be staged for workload-side verification. It is not credential truth, token truth, runtime-config authority, or relaxed verification. |
-| Runtime-config refs, digest-only refs, and `workload_vault_auth.default_mode` | `Compatibility/config residue`, `Workstream F stop line` | These remain Workstream E surfaces and current ES config residue. F0 does not turn them into runtime-identity or credential authority. |
-| `authority_handoff` and `authority_handoff.runtime_config_refs` | `Non-authority evidence/projection` | These are bounded non-secret handoff evidence only. They are not live credential truth, runtime-config authority, or proof that the workload obtained a JWT-SVID, Vault token, secret, or lease. |
+| A configuration of the workload-zone Vault and a reference to it | `Workstream F stop line` | None exists today. WI-3e brings one back under the rules of the Workstream E record. It is not runtime-identity or credential authority. |
+| `authority_handoff` | `Non-authority evidence/projection` | It is bounded non-secret handoff evidence only. It is not live credential truth, runtime-config authority, or proof that the workload obtained a JWT-SVID, Vault token, secret, or lease. |
 | `outcome_evidence`, retained bundles, support bundles, reports, traces, logs, profiles, and `.out` artifacts | `Non-authority evidence/projection` | These surfaces may record bounded observations or proof evidence. They do not own runtime identity or credential semantics. |
 | Capability-sensitive validation | `Current invariant` | Validation must remain behavior-based and local to validation boundaries, following `capability_probing.md`. No OS-label branching or hidden fallback behavior should be introduced. |
 
 ## 5. Ownership and non-ownership
 
-**Current ownership**
+**Ownership**
 
-- ES owns the current submit-time handoff selection, environment injection,
+- ES owns the submit-time handoff selection, environment injection,
   reserved path layout, runtime mount assembly, and Nomad job construction.
 - The runtime supervisor/helper owns the in-task endpoint implementation,
   helper-private SPIRE traversal, helper readiness before workload start,
-  helper death handling, and the current root-to-workload privilege boundary.
+  helper death handling, and the root-to-workload privilege boundary.
 - SPIRE owns JWT-SVID issuance.
 - Vault owns Vault token, secret, and lease issuance after workload-side login.
 - The workload owns use of the discovered endpoint and workload-vault metadata
@@ -104,10 +109,8 @@ on implemented behavior.
   Codex credential material, or credential payloads.
 - `EXEC_WORKLOAD_IDENTITY_ENDPOINT` does not expose the raw SPIRE Workload API
   socket and does not make ES a Vault token broker.
-- Runtime-config refs, digest-only runtime-config refs,
-  `authority_handoff.runtime_config_refs`, ARS blob storage/read mechanics,
-  `workload_vault_auth.default_mode`, E0/E1 runtime-config docs, and E1
-  startup-guarantee tests do not own runtime identity or credentials.
+- A configuration of the workload-zone Vault, a reference to it, and ARS blob
+  storage/read mechanics do not own runtime identity or credentials.
 - CGS authorize output, `id.conf`, `policy.id_conf_path`,
   `audit.policy_version`, CGS v1/v2 design docs, EGS `publication.version`,
   EGS unsigned publication metadata, and AGS `policy_decisions` do not own
@@ -136,16 +139,9 @@ Workstream D complete and do not close the remaining D seams.
 
 None of the following are runtime-identity or credential authority:
 
-- runtime-config refs
-- `authority_handoff.runtime_config_refs`
+- a configuration of the workload-zone Vault
+- a reference to that configuration, by digest or otherwise
 - ARS blob storage/read mechanics
-- digest-only runtime-config refs
-- `workload_vault_auth.default_mode`
-- runtime-config ownership docs/tests
-- E0/E1 startup-guarantee tests
-
-These exclusions preserve the accepted E0/E1 guardrails. They do not mark full
-Workstream E complete and do not close the remaining E seams.
 
 ## 8. Required evidence exclusions
 
@@ -174,7 +170,7 @@ would touch:
 - `GET /v1/executions:contract`
 - `POST /v1/executions:prepare`
 - submit, status, log, result, or cancel behavior
-- runtime-config schema/source files or ownership
+- the owner of a configuration of the workload-zone Vault
 - ARS blob APIs
 - CGS or EGS behavior
 - `id.conf` grammar or policy evaluation
@@ -261,8 +257,8 @@ F1 replaces this with:
 - `spiffe://execution.internal/workload/<name>/run/<run_id>` is reserved for
   per-run identities. F1 registers none. Every other path under `workload/`
   is reserved and unused.
-- The shared ID `spiffe://execution.internal/workload` is retired when the
-  identity part of F1 lands.
+- The shared ID `spiffe://execution.internal/workload` is retired: ES gives it
+  to no run and no setup script registers it.
 - Workload identities are never callers. The caller authentication contract
   refuses every caller whose path is `workload` or starts with `workload/`
   (`.docs/system_overview/contracts.md`, section 3A), for ARS, AGS, EGS, CGS
@@ -311,20 +307,22 @@ F1 replaces this with:
   no identity handoff: no runtime helper endpoint, no
   `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, no helper-private SPIRE socket mount, no
   runtime-identity tmpfs, and no workload-zone Vault environment. The
-  supervisor still starts the workload as fixed `10000:10000`.
+  supervisor still starts the workload as fixed `10000:10000`. This part is
+  implemented: WI-3b landed it, and until WI-3e it holds for every run,
+  because no rule can name an identity
+  (`.docs/execution_lifecycle/contracts.md`, section 14).
 - A runtime profile that needs a credential is refused at admission with
   `403 workload_identity_not_granted` when no identity is granted. No
   current profile needs one.
 - An identity is handed off only when the run's egress lane reaches the
   workload-zone Vault. ES startup refuses a rule that pairs an identity with a
   lane that does not.
-- A run on the agent runtime profile, `agent/v1`, already gets no identity
-  handoff today, before WI-3: it is the first run without one, in the form
-  this section describes. ES startup refuses to grant it a lane that reaches
-  the workload-zone Vault, so that it needs no named identity to be cut off
-  from Vault. The contract is `.docs/execution_lifecycle/contracts.md`,
-  sections 5B and 6 (agent runtime profile). WI-3 decides whether an agent run
-  may be granted an identity, and replaces that refusal in the same change.
+- ES startup refuses to grant a run on the agent runtime profile, `agent/v1`,
+  a lane that reaches the workload-zone Vault, so that it needs no named
+  identity to be cut off from Vault. The contract is
+  `.docs/execution_lifecycle/contracts.md`, sections 5B and 6 (agent runtime
+  profile). WI-3f decides whether an agent run may be granted an identity, and
+  replaces that refusal in the same change.
 
 ### 11.6 The helper checks the identity it serves
 
@@ -341,8 +339,11 @@ F1 replaces this with:
   `unix:uid:0`. Only the root runtime helper inside a container that carries
   that label matches it: a root process outside any container, an unlabelled
   container, and the fixed `10000:10000` workload process do not.
-- The broad entry that gives `spiffe://execution.internal/workload` to every
-  root process is removed in the same change. Readiness refuses
+- No script registers the broad entry that gave
+  `spiffe://execution.internal/workload` to every root process. A step of its
+  own deletes one that a host still has
+  (`.docs/system_overview/named_workload_identities.md`, section 3). Readiness
+  refuses
   `submit-ready` while any `workload` entry uses only `unix` selectors or
   lacks the label selector, or while the registered names differ from the
   names ES configuration lists, in either direction: an entry that names an
@@ -358,14 +359,13 @@ F1 replaces this with:
 - Each name gets a Vault JWT role and a Vault policy, both named
   `workload-<name>`, with `bound_subject` set to the name's exact SPIFFE ID
   and explicit `token_ttl`, `token_max_ttl` and `token_bound_cidrs`. The
-  defaults are those of the current shared role: `15m`, `30m`, and the
-  workload bridge subnet.
+  defaults are `15m`, `30m`, and the workload bridge subnet.
 - A name's secrets live under `<name>/shared/` in the workload secret mount.
   `<name>/runs/` stays free for later per-run secrets.
-- The workload-zone Vault runtime config moves to a version 2 blob without a
-  single `auth_role`, because the role follows from the name. This is a
-  Workstream E surface (`.docs/system_overview/runtime_config_ownership.md`)
-  and changes only the field set, not its owner.
+- The configuration of the workload-zone Vault that WI-3e brings back has no
+  role field, because the role follows from the name. The Workstream E record
+  in `.docs/standing_rules/workstream_decisions.md` holds the rules that bind
+  it.
 
 #### Cutting off one named workload
 
@@ -606,16 +606,16 @@ open.
 - `authority_handoff` stays non-secret evidence, and F1 changes its shape.
   Its field names are a temporary compatibility edge that clients and IM consume
   (`.docs/execution_lifecycle/es_execution_admission_model.md`, section 4C),
-  so the identity pull request changes them only with a documented
-  replacement handoff vocabulary and an explicit compatibility and
-  versioning plan, for clients and IM alike. For a run with an identity
-  it keeps every current field, `workload_vault.auth_role` names that name's
-  `workload-<name>` role, and `identity_handoff` gains the non-secret fields
-  `workload_identity` (the name) and `spiffe_id` (the expected ID string). For
-  a run without an identity, including a `static-script/default` run whose
-  grant names no identity, `identity_handoff.mode` is `none`, and the fields
-  that describe an endpoint or a Vault login are absent: that run's response
-  loses fields it carries today. The identity pull request records the exact
+  so they change only with a documented replacement handoff vocabulary and an
+  explicit compatibility and versioning plan, for clients and IM alike. For a
+  run without an identity, which today is every run, `authority_path` and
+  `identity_handoff.mode` are `none`, and no field describes an endpoint or a
+  Vault login. This part is implemented: WI-3b landed it
+  (`.docs/execution_lifecycle/contracts.md`, section 7). For a run with an
+  identity WI-3e brings back the fields that describe the endpoint and the
+  Vault login: `workload_vault.auth_role` names that name's `workload-<name>`
+  role, and `identity_handoff` gains the non-secret fields `workload_identity`
+  (the name) and `spiffe_id` (the expected ID string). It records the exact
   shape, including `authority_path`, in
   `.docs/execution_lifecycle/contracts.md` before it changes code.
 

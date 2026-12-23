@@ -8,8 +8,7 @@ decision for Milestone 2A.1.
 It answers only the questions needed to keep ES admission ownership explicit for
 the current `AGS -> ARS -> ES` governed artifact path. It does not settle the
 broader Workstream B publication/discoverability redesign, the Workstream C ES
-public execution redesign, the Workstream E runtime-config ownership redesign,
-or the Workstream F runtime-identity redesign.
+public execution redesign, or the Workstream F runtime-identity redesign.
 
 ## 2. Decision summary
 
@@ -29,8 +28,8 @@ or the Workstream F runtime-identity redesign.
 - AGS owns publish-time fact assembly and signing into ARS.
 - ARS owns blob storage, integrity, artifact registration, and runtime-facing
   discoverability.
-- ES owns admission composition and verifies/consumes designed ARS, EGS, and
-  runtime-config outputs. ES must not inherit AGS publication grammar, ARS
+- ES owns admission composition and verifies/consumes designed ARS and EGS
+  outputs. ES must not inherit AGS publication grammar, ARS
   tuple/index grammar, or CP example expectations as public ES grammar.
 - Payload identity and artifact identity remain separate. ES consumes payload
   discoverability through ARS and cross-checks it against evidence claims; it
@@ -43,9 +42,8 @@ or the Workstream F runtime-identity redesign.
 - The current runtime-profile compatibility key is
   `execution_substrate.runtime_profile`. It remains outside the shared kernel
   and retains only temporary compatibility status.
-- AGS publication claims, ARS discoverability/index shapes, ES public
-  execution/lifecycle grammar, and the long-term workload-zone Vault
-  runtime-config owner remain service-owned or reopened elsewhere.
+- AGS publication claims, ARS discoverability/index shapes, and ES public
+  execution/lifecycle grammar remain service-owned or reopened elsewhere.
 - Control Plane orchestration, review, checkpoint, finalization,
   task-attempt/proof-harness expectations, `.out` workspaces, generated
   evidence, support bundles, retained bundles, reports, traces, logs,
@@ -110,7 +108,6 @@ In the code, the types of a service-owned contract that another service's Go cod
 | Long-term scope of `internal/contracts/evidence` | `reopened seam` | Workstream A settles the current minimum kernel only. Whether publication facts stay in this package, shrink further, or move behind a different boundary remains open. |
 | ARS registration/discoverability/index shape and precise artifact-identity publication model | `reopened seam` | Workstream B must decide the long-term discoverability surface, optional support-data role, and whether the current artifact-identity derivation/publication model survives unchanged. |
 | ES public execution request shape, lifecycle model, runtime-profile selection surface, and runtime-identity handoff | `reopened seam` | Workstream C and Workstream F must settle these ES-owned surfaces. Workstream A does not grant permission to import upstream or CP grammar into them. |
-| Workload-zone Vault runtime-config owner | `reopened seam` | The current `internal/contracts/runtimeconfig` surface is active and adjacent, but Workstream E remains the place to decide the long-term owner and replacement boundary. |
 
 ## 5. Guardrails for future edits
 
@@ -137,6 +134,3 @@ In the code, the types of a service-owned contract that another service's Go cod
 - Do not change runtime-profile selection in Workstream A. Runtime-profile
   replacement belongs to an ES-owned compatibility/versioning plan in a later
   slice.
-- Do not use Workstream A to widen the workload-zone Vault runtime-config
-  surface. That surface is active and adjacent, but its long-term owner remains
-  a separate reopened seam.
