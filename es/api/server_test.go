@@ -308,9 +308,12 @@ func TestRetainedResultRouteStaysSeparateFromSubmitStatusLogsAndCancel(t *testin
 }
 
 func TestRetainedResultRouteRejectsPathLikeReferencesBeforeService(t *testing.T) {
-	resultCalls := 0
+	statusCalls, logsCalls, resultCalls, cancelCalls := 0, 0, 0, 0
 	service := fakeLifecycleService{
+		statusCalls: &statusCalls,
+		logsCalls:   &logsCalls,
 		resultCalls: &resultCalls,
+		cancelCalls: &cancelCalls,
 		resultBundle: admission.ExecutionResultBundle{
 			MediaType: "application/gzip",
 			Payload:   []byte("bundle"),
@@ -336,8 +339,9 @@ func TestRetainedResultRouteRejectsPathLikeReferencesBeforeService(t *testing.T)
 			t.Fatalf("expected %s %s (%s) to fail with 404, got %d body=%s", tt.method, tt.target, tt.name, recorder.Code, recorder.Body.String())
 		}
 	}
-	if resultCalls != 0 {
-		t.Fatalf("path-like result references must not reach result service, got %d calls", resultCalls)
+	if statusCalls+logsCalls+resultCalls+cancelCalls != 0 {
+		t.Fatalf("refused lifecycle requests reached service: status=%d logs=%d result=%d cancel=%d",
+			statusCalls, logsCalls, resultCalls, cancelCalls)
 	}
 }
 
@@ -1529,8 +1533,10 @@ func TestLifecycleServiceErrorsUseAdmissionEnvelopeWithoutPayloadOrEvidenceHeade
 		t.Run(tt.name, func(t *testing.T) {
 			service := fakeLifecycleService{
 				statusErr: tt.err, logsErr: tt.err, resultErr: tt.err, cancelErr: tt.err,
+				statusResult: admission.ExecutionStatusResult{Success: true, RunID: "status payload must not appear", Status: "running"},
 				logsResult:   admission.ExecutionLogsResult{OutcomeEvidence: admission.ExecutionOutcomeEvidence{Source: "nomad", Observation: "nomad_task_stdout"}, Payload: []byte("logs payload must not appear")},
 				resultBundle: admission.ExecutionResultBundle{MediaType: "application/gzip", OutcomeEvidence: admission.ExecutionOutcomeEvidence{Source: "es_retained_result_store"}, Payload: []byte("result payload must not appear")},
+				cancelResult: admission.ExecutionCancelResult{Success: true, RunID: "cancel payload must not appear", Status: "cancel_requested"},
 			}
 			recorder := httptest.NewRecorder()
 			NewServer(service, "bootstrap", []string{"operator/local"}, func() bool { return true }).Handler().ServeHTTP(recorder, authorizedLifecycleRequest(tt.method, tt.target))
@@ -1626,7 +1632,7 @@ func (f fakeLifecycleService) Prepare(ctx context.Context, request admission.Pre
 		*f.prepareRequestSink = request
 	}
 	if f.prepareErr != nil {
-		return admission.PrepareResult{}, f.prepareErr
+		return f.prepareResult, f.prepareErr
 	}
 	return f.prepareResult, nil
 }
@@ -1642,7 +1648,7 @@ func (f fakeLifecycleService) Submit(ctx context.Context, request admission.Prep
 		*f.submitRequestSink = request
 	}
 	if f.submitErr != nil {
-		return admission.SubmitResult{}, f.submitErr
+		return f.submitResult, f.submitErr
 	}
 	return f.submitResult, nil
 }
@@ -1655,7 +1661,7 @@ func (f fakeLifecycleService) Status(ctx context.Context, _ string) (admission.E
 		*f.statusCalls = *f.statusCalls + 1
 	}
 	if f.statusErr != nil {
-		return admission.ExecutionStatusResult{}, f.statusErr
+		return f.statusResult, f.statusErr
 	}
 	return f.statusResult, nil
 }
@@ -1668,7 +1674,7 @@ func (f fakeLifecycleService) Logs(ctx context.Context, _ string) (admission.Exe
 		*f.logsCalls = *f.logsCalls + 1
 	}
 	if f.logsErr != nil {
-		return admission.ExecutionLogsResult{}, f.logsErr
+		return f.logsResult, f.logsErr
 	}
 	return f.logsResult, nil
 }
@@ -1691,7 +1697,7 @@ func (f fakeLifecycleService) Cancel(ctx context.Context, _ string) (admission.E
 		*f.cancelCalls = *f.cancelCalls + 1
 	}
 	if f.cancelErr != nil {
-		return admission.ExecutionCancelResult{}, f.cancelErr
+		return f.cancelResult, f.cancelErr
 	}
 	return f.cancelResult, nil
 }

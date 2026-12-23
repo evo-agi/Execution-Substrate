@@ -404,9 +404,7 @@ func TestJournalLocalSelfConsistencyDoesNotNeedHistory(t *testing.T) {
 	}
 	j = testJournalFrame(t)
 	j["transaction_kind"] = "COMPLETE"
-	if _, err := ParseJournalFrame(testJSON(t, j)); err == nil {
-		t.Error("wrong local kind accepted")
-	}
+	closeoutExpectField(t, closeoutParseShape("JournalFrame", testJSON(t, j)), "transaction_kind")
 	c := testCommit(t)
 	c["commit_id"] = testZeroHash
 	if _, err := ParseJournalCommit(testJSON(t, c)); err == nil {
@@ -414,9 +412,8 @@ func TestJournalLocalSelfConsistencyDoesNotNeedHistory(t *testing.T) {
 	}
 	c = testCommit(t)
 	c["next_source_state"] = "COMPLETE"
-	if _, err := ParseJournalCommit(testJSON(t, c)); err == nil {
-		t.Error("wrong local state accepted")
-	}
+	closeoutRefreshCommitHashes(t, c)
+	closeoutExpectField(t, closeoutParseShape("JournalCommit", testJSON(t, c)), "next_source_state")
 	for _, tc := range []struct {
 		failure bool
 		kind    string
@@ -1527,6 +1524,37 @@ func TestASCIIIDAndHexFieldRules(t *testing.T) {
 			}
 		} else {
 			closeoutExpectField(t, err, "h")
+		}
+	}
+}
+
+func TestJournalFrameRefusesRefusedEmbeddedFrame(t *testing.T) {
+	frame := testFrame(t, "SupervisorStarted")
+	frame["record_hash"] = testZeroHash
+	raw := testJSON(t, frame)
+	wrapper := testJournalFrame(t)
+	wrapper["evidence_record_hash"] = frame["record_hash"]
+	wrapper["exact_frame_bytes_b64url"] = base64.RawURLEncoding.EncodeToString(raw)
+	wrapper["frame_length"] = len(raw)
+	wrapper["frame_sha256"] = testDomain("R6J-JOURNAL-FRAME/v2", raw)
+	closeoutExpectField(t, closeoutParseShape("JournalFrame", testJSON(t, wrapper)), "record_hash")
+}
+
+func TestJournalFrameWrapsEveryPayloadType(t *testing.T) {
+	for _, kind := range []string{"SupervisorStarted", "SupervisorExitObserved", "SupervisorReaped", "NamespaceDrained", "SourceComplete"} {
+		frame := testFrame(t, kind)
+		raw := testJSON(t, frame)
+		wrapper := testJournalFrame(t)
+		wrapper["evidence_record_hash"] = frame["record_hash"]
+		wrapper["exact_frame_bytes_b64url"] = base64.RawURLEncoding.EncodeToString(raw)
+		wrapper["frame_length"] = len(raw)
+		wrapper["frame_sha256"] = testDomain("R6J-JOURNAL-FRAME/v2", raw)
+		wrapper["payload_type"] = kind
+		if kind == "SourceComplete" {
+			wrapper["transaction_kind"] = "COMPLETE"
+		}
+		if _, err := ParseJournalFrame(testJSON(t, wrapper)); err != nil {
+			t.Fatalf("valid JournalFrame around %s refused: %v", kind, err)
 		}
 	}
 }
