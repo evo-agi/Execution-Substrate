@@ -3,6 +3,7 @@ package reliablesubmit
 import (
 	"bytes"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -597,6 +598,39 @@ func requireDurableTrue(t *testing.T, ok bool, format string, args ...any) {
 	}
 }
 
+func requireDurableRefusal(t *testing.T, label string, err error, want error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: no refusal, want %v", label, want)
+	}
+	t.Logf("%s: %v", label, err)
+	if !errors.Is(err, want) {
+		t.Fatalf("%s: error = %v, want %v", label, err, want)
+	}
+}
+
+func requireEqualFieldCoverage[V any](t *testing.T, typ reflect.Type, rows map[string]V) {
+	t.Helper()
+	for i := 0; i < typ.NumField(); i++ {
+		name := typ.Field(i).Name
+		if _, ok := rows[name]; !ok {
+			t.Fatalf("%s equality table is missing a row for field %s", typ.Name(), name)
+		}
+	}
+}
+
+func requireEqualFieldRows[V any](t *testing.T, typ reflect.Type, equal func(V, V) bool, clone func(V) V, base V, rows map[string]func(*V)) {
+	t.Helper()
+	requireEqualFieldCoverage(t, typ, rows)
+	unchanged := clone(base)
+	requireDurableTrue(t, equal(base, unchanged) && equal(unchanged, base), "%s unchanged clone is not equal", typ.Name())
+	for name, mutate := range rows {
+		changed := clone(base)
+		mutate(&changed)
+		requireDurableTrue(t, !equal(base, changed) && !equal(changed, base), "%s.equal ignored change to %s", typ.Name(), name)
+	}
+}
+
 func TestDurablePhaseSnapshotValidationAndHydrate(t *testing.T) {
 	f := newDurableFixture(t)
 	valid := []durablePhaseSnapshot{
@@ -734,6 +768,7 @@ func TestDurableEffectFactsValidationAndCompatibility(t *testing.T) {
 		{"progress no-marker on pending-after", durableEffectFacts{intent: intent, reconciliation: noDispatch}, durablePhasePendingAfterAssignment, true, false},
 		{"progress pending reconciliation missing dispatch", durableEffectFacts{intent: intent, reconciliation: pendingReconciliation}, durablePhasePendingAfterAssignment, true, false},
 		{"progress unknown reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationKind(99), fact: reconcile}}, durablePhasePendingAfterAssignment, true, false},
+		{"progress accepted reconciliation on not-accepted with not-accepted provider", durableEffectFacts{intent: intent, dispatch: dispatch, provider: providerNotAccepted, reconciliation: durableReconciliationFact{kind: durableReconciliationAccepted, fact: reconcile}}, durablePhaseProvablyNotAcceptedAfterAssignment, true, false},
 	} {
 		requireDurableTrue(t, tc.effects.validForCodecPhase(tc.tag, tc.progress) == tc.want, "%s valid=%t, want %t", tc.name, tc.effects.validForCodecPhase(tc.tag, tc.progress), tc.want)
 	}
@@ -896,6 +931,218 @@ func TestDurableProgressOriginalActiveAtAndRecordEquality(t *testing.T) {
 	expired := active.clone()
 	expired.retention = durableRetentionFact{state: durableRetentionExpired, unavailableAt: someClaimTime(f.now), reason: "expired"}
 	requireDurableTrue(t, !expired.activeAt(f.now.Add(-time.Second)), "non-active retention treated as active")
+}
+
+func TestDurableOpaqueRefsRequireNonEmptyAndFailClosed(t *testing.T) {
+	_, mutationErr := newDurableMutationRef(nil)
+	requireDurableRefusal(t, "empty mutation ref", mutationErr, errInvalidMutationRef)
+	_, factErr := newDurableFactRef(nil)
+	requireDurableRefusal(t, "empty fact ref", factErr, errInvalidDurableFactRef)
+	mutation, mutationByteErr := newDurableMutationRef([]byte{0})
+	fact, factByteErr := newDurableFactRef([]byte{0})
+	requireDurableTrue(t, mutationByteErr == nil && mutation.valid() && factByteErr == nil && fact.valid(), "single-byte effect refs: %v, %v", mutationByteErr, factByteErr)
+	requireDurableTrue(t, !(durableMutationRef{}).valid() && !(durableFactRef{}).valid(), "zero effect reference reported valid")
+	sameMutation, otherMutation := mustPrivateMutationRef(t, []byte("same")), mustPrivateMutationRef(t, []byte("other"))
+	sameFact, otherFact := mustPrivateFactRef(t, []byte("same")), mustPrivateFactRef(t, []byte("other"))
+	requireDurableTrue(t, sameMutation.equal(sameMutation.clone()) && !sameMutation.equal(otherMutation) && !(durableMutationRef{}).equal(durableMutationRef{}), "mutation reference equality inverted")
+	requireDurableTrue(t, sameFact.equal(sameFact.clone()) && !sameFact.equal(otherFact) && !(durableFactRef{}).equal(durableFactRef{}), "fact reference equality inverted")
+}
+
+func TestDurableNewClaimRecordDefaultsRetentionActive(t *testing.T) {
+	f := newDurableFixture(t)
+	record, err := newDurableClaimRecord(newDurableClaimRecordInput{
+		phase: mustPrivatePendingBefore(t, f), revision: initialClaimRevision, createdAt: f.now, updatedAt: f.now,
+		latestOperation: mustDurableOperationDescriptor(t, f.mutation),
+	})
+	requireDurableTrue(t, err == nil && record.retention.state == durableRetentionActive && record.retention.valid(), "new record default retention: %v %+v", err, record.retention)
+}
+
+func TestDurableOptionalRefEquality(t *testing.T) {
+	run, otherRun := mustPrivateRunRef(t, []byte("run")), mustPrivateRunRef(t, []byte("run-other"))
+	for _, tc := range []struct {
+		name        string
+		left, right RunRef
+		want        bool
+	}{
+		{"run both empty", RunRef{}, RunRef{}, true},
+		{"run left empty", RunRef{}, run, false},
+		{"run right empty", run, RunRef{}, false},
+		{"run different", run, otherRun, false},
+		{"run same", run, mustPrivateRunRef(t, []byte("run")), true},
+	} {
+		got := optionalRunRefEqual(tc.left, tc.right)
+		requireDurableTrue(t, got == tc.want, "optionalRunRefEqual %s = %t, want %t", tc.name, got, tc.want)
+	}
+	receipt, otherReceipt := mustPrivateReceiptRef(t, []byte("receipt")), mustPrivateReceiptRef(t, []byte("receipt-other"))
+	for _, tc := range []struct {
+		name        string
+		left, right ReceiptRef
+		want        bool
+	}{
+		{"receipt both empty", ReceiptRef{}, ReceiptRef{}, true},
+		{"receipt left empty", ReceiptRef{}, receipt, false},
+		{"receipt right empty", receipt, ReceiptRef{}, false},
+		{"receipt different", receipt, otherReceipt, false},
+		{"receipt same", receipt, mustPrivateReceiptRef(t, []byte("receipt")), true},
+	} {
+		got := optionalReceiptRefEqual(tc.left, tc.right)
+		requireDurableTrue(t, got == tc.want, "optionalReceiptRefEqual %s = %t, want %t", tc.name, got, tc.want)
+	}
+}
+
+func TestDurableClaimRecordEqualCoversEveryField(t *testing.T) {
+	base, f := syntheticProgressFixture(t)
+	full := base.clone()
+	full.revision, full.progressRowID = initialClaimRevision+1, 9
+	full.createdAt, full.updatedAt = f.now, f.later
+	full.latestOperation.kind = durableOperationAcceptWithReceipt
+	pending, err := NewPendingBeforeAssignment(full.claim, full.plan)
+	requireDurableTrue(t, err == nil, "NewPendingBeforeAssignment: %v", err)
+	assigned, err := AssignRun(pending, mustPrivateRunRef(t, bytes.Repeat([]byte{7}, 32)))
+	requireDurableTrue(t, err == nil, "AssignRun: %v", err)
+	accepted, err := NewAccepted(assigned, mustPrivateReceiptRef(t, bytes.Repeat([]byte{8}, 32)))
+	requireDurableTrue(t, err == nil, "NewAccepted: %v", err)
+	_, _, full.phase, err = durablePhaseSnapshotFromPhase(accepted)
+	requireDurableTrue(t, err == nil, "durablePhaseSnapshotFromPhase: %v", err)
+	full.assignedAt = someClaimTime(f.now)
+	full.effects = durableEffectFacts{
+		intent: newDurableEffectRefTime(f.intent, f.now), staging: newDurableEffectRefTime(f.staging, f.now),
+		dispatch:       newDurableEffectRefTime(f.dispatch, f.now),
+		provider:       durableProviderObservation{kind: durableProviderObservationAccepted, fact: newDurableEffectRefTime(f.observation, f.now)},
+		reconciliation: durableReconciliationFact{kind: durableReconciliationAccepted, fact: newDurableEffectRefTime(f.reconcile, f.now)},
+	}
+	requireDurableTrue(t, full.validate() == nil, "full record invalid: %v", full.validate())
+	unchanged := full.clone()
+	requireDurableTrue(t, full.equal(unchanged) && unchanged.equal(full), "full record does not equal its clone")
+	otherClaim := mustPrivateClaimID(t, mustPrivateCallerRef(t, bytes.Repeat([]byte{0x33}, 32)), mustPrivateSubmitKeyRef(t, bytes.Repeat([]byte{0x44}, 32)))
+	otherReceipt := mustPrivateReceiptRef(t, bytes.Repeat([]byte{0x55}, 32))
+	otherWitness := base.plan.Witness()
+	otherWitness.resolutions[int(EffectivePlanCategoryOutputIdentity)-1] = EffectivePlanExplicitlyInapplicable
+	rows := map[string]func(*durableClaimRecord){
+		"progressRowID": func(r *durableClaimRecord) { r.progressRowID++ },
+		"codecVersion":  func(r *durableClaimRecord) { r.codecVersion = durableClaimCodecVersionLegacy },
+		"claim":         func(r *durableClaimRecord) { r.claim = otherClaim },
+		"plan":          func(r *durableClaimRecord) { r.plan = mustPrivateBoundPlan(t, f.otherBind, base.plan.Witness()) },
+		"plan witness":  func(r *durableClaimRecord) { r.plan = mustPrivateBoundPlan(t, base.plan.Binding(), otherWitness) },
+		"phase":         func(r *durableClaimRecord) { r.phase.receipt = otherReceipt },
+		"revision":      func(r *durableClaimRecord) { r.revision++ },
+		"effects":       func(r *durableClaimRecord) { r.effects.intent = newDurableEffectRefTime(f.intent, f.later) },
+		"createdAt":     func(r *durableClaimRecord) { r.createdAt = full.createdAt.Add(time.Second) },
+		"updatedAt":     func(r *durableClaimRecord) { r.updatedAt = full.updatedAt.Add(time.Second) },
+		"assignedAt":    func(r *durableClaimRecord) { r.assignedAt = someClaimTime(f.later) },
+		"expiresAt":     func(r *durableClaimRecord) { r.expiresAt = someClaimTime(f.later) },
+		"retention": func(r *durableClaimRecord) {
+			r.retention = durableRetentionFact{state: durableRetentionExpired, unavailableAt: someClaimTime(f.now), reason: "expired"}
+		},
+		"lastMutation":    func(r *durableClaimRecord) { r.lastMutation = f.nextMut },
+		"latestOperation": func(r *durableClaimRecord) { r.latestOperation.kind = durableOperationRecordProviderDispatchAttempt },
+		"replay":          func(r *durableClaimRecord) { r.replay.size++ },
+	}
+	requireEqualFieldCoverage(t, reflect.TypeOf(durableClaimRecord{}), rows)
+	for name, mutate := range rows {
+		changed := full.clone()
+		mutate(&changed)
+		requireDurableTrue(t, !full.equal(changed) && !changed.equal(full), "durableClaimRecord.equal ignored change to %s", name)
+	}
+}
+
+func TestDurableEffectFactsEqualCoversEveryField(t *testing.T) {
+	f := newDurableFixture(t)
+	base := durableEffectFacts{
+		intent: newDurableEffectRefTime(f.intent, f.now), staging: newDurableEffectRefTime(f.staging, f.now),
+		dispatch:       newDurableEffectRefTime(f.dispatch, f.now),
+		provider:       durableProviderObservation{kind: durableProviderObservationPending, fact: newDurableEffectRefTime(f.observation, f.now)},
+		reconciliation: durableReconciliationFact{kind: durableReconciliationPending, fact: newDurableEffectRefTime(f.reconcile, f.now)},
+	}
+	rows := map[string]func(*durableEffectFacts){
+		"intent":         func(e *durableEffectFacts) { e.intent = newDurableEffectRefTime(f.intent, f.later) },
+		"staging":        func(e *durableEffectFacts) { e.staging = newDurableEffectRefTime(f.staging, f.later) },
+		"dispatch":       func(e *durableEffectFacts) { e.dispatch = newDurableEffectRefTime(f.dispatch, f.later) },
+		"provider":       func(e *durableEffectFacts) { e.provider.fact = newDurableEffectRefTime(f.observation, f.later) },
+		"reconciliation": func(e *durableEffectFacts) { e.reconciliation.fact = newDurableEffectRefTime(f.reconcile, f.later) },
+	}
+	requireEqualFieldRows(t, reflect.TypeOf(durableEffectFacts{}), func(a, b durableEffectFacts) bool { return a.equal(b) },
+		func(v durableEffectFacts) durableEffectFacts { return v.clone() }, base, rows)
+}
+
+func TestDurableRetentionFactEqualCoversEveryField(t *testing.T) {
+	f := newDurableFixture(t)
+	base := durableRetentionFact{state: durableRetentionExpired, unavailableAt: someClaimTime(f.now), reason: "expired"}
+	rows := map[string]func(*durableRetentionFact){
+		"state":         func(r *durableRetentionFact) { r.state = durableRetentionTombstoned },
+		"unavailableAt": func(r *durableRetentionFact) { r.unavailableAt = someClaimTime(f.later) },
+		"reason":        func(r *durableRetentionFact) { r.reason = "tombstoned" },
+	}
+	requireEqualFieldRows(t, reflect.TypeOf(durableRetentionFact{}), func(a, b durableRetentionFact) bool { return a.equal(b) },
+		func(v durableRetentionFact) durableRetentionFact { return v }, base, rows)
+}
+
+func TestDurablePhaseSnapshotEqualCoversEveryField(t *testing.T) {
+	f := newDurableFixture(t)
+	base := durablePhaseSnapshot{tag: durablePhaseAccepted, run: f.run, receipt: f.receipt}
+	rows := map[string]func(*durablePhaseSnapshot){
+		"tag":     func(s *durablePhaseSnapshot) { s.tag = durablePhaseProvablyNotAcceptedAfterAssignment },
+		"run":     func(s *durablePhaseSnapshot) { s.run = f.otherRun },
+		"receipt": func(s *durablePhaseSnapshot) { s.receipt = mustPrivateReceiptRef(t, []byte("receipt-other")) },
+	}
+	requireEqualFieldRows(t, reflect.TypeOf(durablePhaseSnapshot{}), func(a, b durablePhaseSnapshot) bool { return a.equal(b) },
+		func(v durablePhaseSnapshot) durablePhaseSnapshot { return v.clone() }, base, rows)
+}
+
+func TestDurableProviderObservationEqualCoversEveryField(t *testing.T) {
+	f := newDurableFixture(t)
+	base := durableProviderObservation{kind: durableProviderObservationPending, fact: newDurableEffectRefTime(f.observation, f.now)}
+	rows := map[string]func(*durableProviderObservation){
+		"kind": func(o *durableProviderObservation) { o.kind = durableProviderObservationAmbiguous },
+		"fact": func(o *durableProviderObservation) { o.fact = newDurableEffectRefTime(f.observation, f.later) },
+	}
+	requireEqualFieldRows(t, reflect.TypeOf(durableProviderObservation{}), func(a, b durableProviderObservation) bool { return a.equal(b) },
+		func(v durableProviderObservation) durableProviderObservation { return v.clone() }, base, rows)
+}
+
+func TestDurableReconciliationFactEqualCoversEveryField(t *testing.T) {
+	f := newDurableFixture(t)
+	base := durableReconciliationFact{kind: durableReconciliationPending, fact: newDurableEffectRefTime(f.reconcile, f.now)}
+	rows := map[string]func(*durableReconciliationFact){
+		"kind": func(r *durableReconciliationFact) { r.kind = durableReconciliationAmbiguous },
+		"fact": func(r *durableReconciliationFact) { r.fact = newDurableEffectRefTime(f.reconcile, f.later) },
+	}
+	requireEqualFieldRows(t, reflect.TypeOf(durableReconciliationFact{}), func(a, b durableReconciliationFact) bool { return a.equal(b) },
+		func(v durableReconciliationFact) durableReconciliationFact { return v.clone() }, base, rows)
+}
+
+func TestDurableEffectRefTimeEqualCoversEveryField(t *testing.T) {
+	f := newDurableFixture(t)
+	base := newDurableEffectRefTime(f.intent, f.now)
+	rows := map[string]func(*durableEffectRefTime){
+		"ref": func(tm *durableEffectRefTime) { tm.ref = f.staging },
+		"at":  func(tm *durableEffectRefTime) { tm.at = someClaimTime(f.later) },
+	}
+	requireEqualFieldRows(t, reflect.TypeOf(durableEffectRefTime{}), func(a, b durableEffectRefTime) bool { return a.equal(b) },
+		func(v durableEffectRefTime) durableEffectRefTime { return v.clone() }, base, rows)
+}
+
+func TestDurableSyntheticCodecValidationRules(t *testing.T) {
+	base, _ := syntheticReplayRecordFixture(t)
+	requireDurableTrue(t, base.validate() == nil, "valid synthetic record: %v", base.validate())
+	for name, mutate := range map[string]func(*durableClaimRecord){
+		"invalid replay": func(r *durableClaimRecord) { r.replay = replayClaimDescriptor{} },
+		"non-pending phase": func(r *durableClaimRecord) {
+			r.phase = durablePhaseSnapshot{tag: durablePhaseAmbiguousBeforeAssignment}
+		},
+		"later revision": func(r *durableClaimRecord) { r.revision = initialClaimRevision + 1 },
+		"expiresAt":      func(r *durableClaimRecord) { r.expiresAt = someClaimTime(r.createdAt) },
+		"inactive retention": func(r *durableClaimRecord) {
+			r.retention = durableRetentionFact{state: durableRetentionExpired, unavailableAt: someClaimTime(r.createdAt), reason: "expired"}
+		},
+		"short caller":     func(r *durableClaimRecord) { r.claim.caller.ref.value = []byte("short") },
+		"short submit key": func(r *durableClaimRecord) { r.claim.submitKey.ref.value = []byte("short") },
+		"long binding":     func(r *durableClaimRecord) { r.plan.binding.ref.value = bytes.Repeat([]byte{9}, 257) },
+	} {
+		record := base.clone()
+		mutate(&record)
+		requireDurableRefusal(t, name, record.validate(), errInvalidDurableRecord)
+	}
 }
 
 type typedNilClaimPhase struct{}
