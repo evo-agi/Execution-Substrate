@@ -345,13 +345,17 @@ client_run_request() {
     args+=(-H 'Content-Type: application/json' --data @"${body_path}")
   fi
 
-  local status_path
+  local client_request_status_path
   local http_status=""
   local curl_exit=0
-  status_path="$(mktemp)"
-  exec 3<>"${status_path}"
-  exec 4<"${status_path}"
-  rm -f "${status_path}"
+  if ! client_request_status_path="$(mktemp "${TMPDIR:-/tmp}/client-run-request-status.XXXXXXXXXX" 2>/dev/null)"; then
+    printf 'client_run_request: cannot create a temporary file in %s\n' "${TMPDIR:-/tmp}" >&2
+    return 7
+  fi
+  exec 3<>"${client_request_status_path}"
+  exec 4<"${client_request_status_path}"
+  rm -f "${client_request_status_path}"
+  trap 'trap - INT; kill -INT "$$"' INT
   set +e
   curl "${args[@]}" "${url}" >&3 2>"${stderr_path}"
   curl_exit=$?
@@ -359,9 +363,13 @@ client_run_request() {
   exec 3>&-
   exec 4<&-
   set -e
+  trap - INT
 
   if (( curl_exit != 0 )); then
     return "${curl_exit}"
+  fi
+  if ! (LC_ALL=C; [[ "${http_status}" =~ ^[0-9]{3}$ ]]); then
+    return 23
   fi
 
   printf -v "${status_var}" '%s' "${http_status}"

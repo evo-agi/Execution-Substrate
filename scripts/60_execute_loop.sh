@@ -152,7 +152,6 @@ finalize() {
     FAILURE_CATEGORY="$(client_category_readiness)"
     NEXT_STEP="$(client_submit_ambiguity_next_step "${FAILURE_CATEGORY}" "No answer to submit arrived, so ES may have started this run.")"
     OK="false"
-    client_print_failure_report "submit" "${FAILURE_CATEGORY}" "${MESSAGE}" "${NEXT_STEP}"
   fi
 
   if [[ "${LOGS_AVAILABLE}" != "true" && -f "${LOGS_PATH}" ]]; then
@@ -173,6 +172,9 @@ finalize() {
   fi
 
   write_summary
+  if [[ "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
+    client_print_failure_report "submit" "${FAILURE_CATEGORY}" "${MESSAGE}" "${NEXT_STEP}"
+  fi
   exit "${exit_code}"
 }
 

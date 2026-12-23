@@ -80,6 +80,16 @@ if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_HANG_MARKER")
     while True:
         time.sleep(1)
 
+if path == "/v1/executions:prepare" and os.environ.get("STUB_PREPARE_DELAY_MARKER"):
+    with open(os.environ["STUB_PREPARE_DELAY_MARKER"], "w", encoding="utf-8") as marker:
+        marker.write("prepare request arrived\n")
+    time.sleep(2)
+
+if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_DELAY_MARKER"):
+    with open(os.environ["STUB_SUBMIT_DELAY_MARKER"], "w", encoding="utf-8") as marker:
+        marker.write("submit request arrived\n")
+    time.sleep(2)
+
 if path.endswith("/status") and os.environ.get("STUB_STATUS_HANG_MARKER"):
     with open(os.environ["STUB_STATUS_HANG_MARKER"], "w", encoding="utf-8") as marker:
         marker.write("status request arrived\n")
