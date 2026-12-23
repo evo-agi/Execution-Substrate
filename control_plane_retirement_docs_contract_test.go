@@ -13,6 +13,10 @@ import (
 // or setup path changes them here and in the document together.
 var retirementSentences = map[string][]string{
 	".docs/execution_lifecycle/contracts.md": {
+		"A request leaves `execution_substrate.runtime_profile` out, or empty, to run on `static-script/default`, the one runtime profile ES has.",
+		"| Unsupported runtime profile selection | `400` | `unsupported_runtime_profile` |",
+		"| Unsupported runtime profile selection | `400` | `unsupported_runtime_profile` |",
+		"| Unsupported runtime profile selection | `:prepare`, `:submit` | `400` | JSON | `unsupported_runtime_profile` |",
 		"A client may consume and interpret retrieved bytes semantically, but ES storage layout, retention mechanics, and result availability do not become a client's materialization, checkpoint, review, finalization, or run-control state.",
 		"A client may preflight or render ES policy decisions, but no client is the final ES gate.",
 		"\"id\": \"release-bot-default\", \"publisher_principal\": \"spiffe://execution.internal/service/release-bot\", \"caller_principal\": \"spiffe://execution.internal/service/release-bot\", \"signer_key_id\": \"<AGS evidence signing key ID>\", \"artifact_type\": \"static-script\", \"runtime_profile\": \"static-script/default\", \"workload_identity\": \"codex-agent\", \"egress_lane\": \"unrestricted\"",
@@ -104,6 +108,7 @@ var retirementSentences = map[string][]string{
 		"use the repo-owned `scripts/72_supported_local_setup.sh` helper for the current supported local proof path instead of the earlier out-of-repo `/tmp` harnesses",
 	},
 	".docs/system_overview/architecture.md": {
+		"The `authority_handoff` read fact reports the non-secret handoff path ES submitted: selected runtime profile, workload identity endpoint URI/env, workload-vault auth metadata, and selected workload-zone Vault config digest.",
 		"Client compatibility is important and must remain explicit, but a consumer's documents, probes, examples, or proof-harness expectations do not define ES admission, lifecycle, runtime-profile, runtime-identity, result-retention, or readiness semantics.",
 		"Supported-host qualification for the Linux Nomad/Docker substrate was also proved on the Mac VM, the local reference host until 2026-12-18.",
 		"`GET /v1/executions:contract` is active today as a narrow producer compatibility declaration for the current governed-execution path.",
@@ -140,6 +145,7 @@ var retirementSentences = map[string][]string{
 		"`scripts/72_supported_local_setup.sh`, the proof wrapper that has since been removed, and the existing bring-up and execute-loop helpers.",
 	},
 	".docs/system_overview/contracts.md": {
+		"It contains only non-secret facts ES selected or derived during admission/runtime handoff: runtime profile, workload identity endpoint handoff, workload-vault auth plan metadata, and selected workload-zone Vault config digest.",
 		"The `execution_substrate.runtime_profile` annotation remains preserved unless an explicit migration/versioning plan exists.",
 		"The `execution_substrate.runtime_profile` annotation remains preserved unless an explicit migration/versioning plan exists.",
 		"The `execution_substrate.runtime_profile` annotation remains preserved unless an explicit migration/versioning plan exists.",
@@ -162,6 +168,7 @@ var retirementSentences = map[string][]string{
 		"ES Workstream A/B/C planning boundaries, no parallel ES scheduler/lifecycle store, Bridge dry-run/no-mutation, Maintenance versus coding-lease separation, and all no-secret/raw-material rules remain intact;",
 	},
 	".docs/system_overview/remote_supported_host_alpha.md": {
+		"The tests (`scripts/remote_alpha_upgrade_es_test.go`, `scripts/remote_alpha_upgrade_es_host_test.go`, `scripts/remote_alpha_upgrade_es_drop_retired_profile_test.go` and `scripts/remote_alpha_upgrade_es_config_check_test.go`) run `check`,",
 		"A box that an earlier upgrade moved to HTTPS still has the retired profile in its `es.json`: the block `execution.runtime_profiles.control_plane_normal_shell`, and a workload grant for the profile where someone wrote one.",
 		"Current ES refuses such a file, so `drop-retired-profile` has to run before the ES binary deployment brings a current ES; the deployment's config check stops it otherwise.",
 		"`drop-retired-profile` takes out that block, also when it is disabled, and every grant whose `runtime_profile` is `control-plane-normal-shell/v1`.",
@@ -222,6 +229,7 @@ var retirementSentences = map[string][]string{
 		"That order keeps host qualification and smoke execution separate.",
 	},
 	".examples/config/README.md": {
+		"A client may receive and render ES admission outcomes, but it does not define, configure, or supply ES admission-policy inputs.",
 		"Use `es.json`, the operator-only default, for successful, non-denying paths.",
 	},
 	".runbooks/execution/Governed Execution ES Submit Runtime Identity Vault Login Workload.md": {
@@ -239,6 +247,9 @@ var retirementSentences = map[string][]string{
 		"sys.exit(\"CALLER must be the caller's SPIFFE path without spiffe://execution.internal/, such as user/alice; nothing changed\")",
 	},
 	".runbooks/system/Governed Execution ES System Bring-Up.md": {
+		"| ES submit wiring, Docker availability, Nomad leadership, or Nomad client readiness is missing for the full submit path. |",
+		"Docker daemon logs if `docker info` or the check of Nomad's Docker driver fails.",
+		"then verify Docker, Nomad leader/client readiness, and ES submit config before retrying.",
 		"clean supported-host qualification:",
 		"the higher-value proof workload, the bounded runtime-identity Vault-login path, through `scripts/60_execute_loop.sh`",
 		"`submit-ready`: prepare-ready plus ES submit config present, Docker available, Nomad leader present, and at least one ready Nomad client node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network",
@@ -279,6 +290,9 @@ var retirementSentences = map[string][]string{
 	},
 	"README.md": {
 		"Live agent proof is an open gap (G-06 in the [claim ledger](.docs/commercialization/claim-ledger.md)).",
+	},
+	".docs/system_overview/capability_probing.md": {
+		"They may declare static compatibility facts owned by the producer, such as the current governed-execution producer contract, the names of ES's runtime profiles, and mandatory response-evidence carriers.",
 	},
 }
 
