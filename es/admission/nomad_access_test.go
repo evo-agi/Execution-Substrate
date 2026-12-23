@@ -671,8 +671,8 @@ func TestSubmitRefusesBeforeRunAssignmentWhenNomadAccessControlFails(t *testing.
 			fixture := newPreparedArtifactFixture(t)
 			// ES verifies every ARS blob against its digest (PR #29), so the
 			// fixture's payload digest must be the served policy payload's.
-			policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-				staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+			policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+				staticScriptEntrypointName: []byte(testScript),
 			})
 			fixture = fixture.withPayload(t, policyPayload)
 			service, stagingRoot, _ := newAdmissionTestService(t, fixture)

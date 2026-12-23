@@ -154,7 +154,7 @@ func (c WorkloadGrantsConfig) validateAgainstConfig(field string, provenanceKeyI
 }
 
 func (r WorkloadGrantRuleConfig) validate(field string) error {
-	if err := validateConfiguredStaticScriptLiteralDenyEntryID(field+".id", r.ID); err != nil {
+	if err := validateWorkloadGrantRuleID(field+".id", r.ID); err != nil {
 		return err
 	}
 	if err := validateWorkloadGrantPrincipal(field+".publisher_principal", r.PublisherPrincipal); err != nil {
@@ -249,4 +249,31 @@ func validateWorkloadGrantName(field string, name string) error {
 		}
 	}
 	return nil
+}
+
+func validateWorkloadGrantRuleID(field string, id string) error {
+	if id == "" {
+		return fmt.Errorf("%s is required", field)
+	}
+	if id != strings.TrimSpace(id) {
+		return fmt.Errorf("%s must not contain leading or trailing whitespace", field)
+	}
+	if len(id) > MaxWorkloadGrantRuleIDBytes {
+		return fmt.Errorf("%s must not exceed %d bytes", field, MaxWorkloadGrantRuleIDBytes)
+	}
+	if !isASCIIAlnum(id[0]) || !isASCIIAlnum(id[len(id)-1]) {
+		return fmt.Errorf("%s must start and end with an ASCII letter or digit", field)
+	}
+	for i := 0; i < len(id); i++ {
+		b := id[i]
+		if isASCIIAlnum(b) || b == '.' || b == '_' || b == '-' {
+			continue
+		}
+		return fmt.Errorf("%s may contain only ASCII letters, digits, dot, underscore, or hyphen", field)
+	}
+	return nil
+}
+
+func isASCIIAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }

@@ -24,8 +24,8 @@ import (
 func reliableBindingResolvedFixture(t *testing.T) (resolvedExecution, reliableBindingFamily, privateBindingKey, string, string) {
 	t.Helper()
 	fixture := newPreparedArtifactFixture(t)
-	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	payload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	bindSignedPayload(t, &fixture, payload)
 	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
@@ -181,8 +181,8 @@ func TestReliableSubmitBindingCategories(t *testing.T) {
 
 func TestReliableSubmitBindingEquivalentSparseAndExplicitInputs(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	payload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	bindSignedPayload(t, &fixture, payload)
 	service, _, _ := newAdmissionTestService(t, fixture)
@@ -291,8 +291,8 @@ func TestReliableSubmitBindingEmptyUnresolvedAndApplicability(t *testing.T) {
 	// This positive path uses the real resolver and signed synthetic evidence.
 	// No runtime, Codex executable, or real credential is involved.
 	fixture := newPreparedArtifactFixture(t)
-	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	payload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	bindSignedPayload(t, &fixture, payload)
 	service, _, _ := newAdmissionTestService(t, fixture)
@@ -492,8 +492,8 @@ func TestReliableSubmitBindingCapturedMaterialProvenance(t *testing.T) {
 
 func TestReliableSubmitBindingRejectsMismatchedSignedMountArtifact(t *testing.T) {
 	fixtureA := newPreparedArtifactFixture(t).withMountTargets(t, "/execution/mounts/config")
-	payloadP := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	payloadP := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	bindSignedPayload(t, &fixtureA, payloadP)
 	fixtureB := fixtureA

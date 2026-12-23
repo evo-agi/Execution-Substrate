@@ -477,7 +477,7 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 			t.Fatalf("independent full v2 reader: %v", err)
 		}
 		f.confirm()
-		if reason := f.service.qualifyOperationalRetained(context.Background(), read, f.domain.realm); reason != reliablesubmit.OperationalReasonNone {
+		if reason := f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), read, f.domain.realm); reason != reliablesubmit.OperationalReasonNone {
 			t.Fatalf("independent full v2 policy qualification reason=%d", reason)
 		}
 		for name, mutate := range map[string]func([]byte) []byte{

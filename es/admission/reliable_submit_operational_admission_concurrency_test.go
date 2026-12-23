@@ -17,6 +17,7 @@ import (
 
 	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/admission/internal/reliablesubmit"
+	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 )
 
 // distinctContentConfigure returns a configure function whose content
@@ -45,7 +46,7 @@ func TestOperationalAdmissionGenerationABAKeepsOldViewFenced(t *testing.T) {
 			f, _, seeded := operationalSeedAt(t, fault)
 			old := operationalInstalledView(f.service).Token()
 			b := operationalProofService(t, f, func(s *Service) {
-				configureConfiguredStaticScriptLiteralDenyService(s, "aba-policy-only-change")
+				s.ownerPolicy = testOwnerPolicy(t, ownerpolicytest.PermitEverything)
 			})
 			c := operationalProofService(t, f, nil)
 			row := operationalAdmissionRowAt(t, f)

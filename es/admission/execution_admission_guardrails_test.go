@@ -11143,8 +11143,8 @@ func assertSingleTypedParameter(t *testing.T, rel string, name string, want stri
 func TestPrepareStaysBoundedAndAvoidsDescriptorGrammar(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	request := fixture.prepareRequest()
@@ -11295,8 +11295,8 @@ func TestAdmissionKeepsPayloadDigestAndPackageIdentityMismatchDistinct(t *testin
 func TestPrepareRejectsUnsupportedRuntimeProfileWithoutRunState(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	request := fixture.prepareRequest()
@@ -11397,8 +11397,8 @@ func TestSubmitDoesNotBypassAdmissionBeforePayloadOrNomad(t *testing.T) {
 func TestSubmitReceiptRemainsBoundedAndHidesSchedulerIdentifiers(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, _, _ := newAdmissionTestService(t, fixture)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	request := fixture.prepareRequest()
@@ -12522,6 +12522,7 @@ func newAdmissionTestService(t *testing.T, fixture preparedArtifactFixture) (*Se
 	}
 
 	service := fixture.service()
+	service.ownerPolicy = permissiveOwnerPolicy(t)
 	service.cfg = esconfig.Config{
 		RuntimeConfig: esconfig.RuntimeConfigConfig{
 			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{

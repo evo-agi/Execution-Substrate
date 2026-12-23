@@ -170,7 +170,7 @@ func (s *Service) operationalAdmissionContent() (admissionstate.Content, bool) {
 			KeyID:     configured.keyID,
 			PublicKey: append([]byte(nil), configured.publicKey...),
 		},
-		OwnerPolicy: s.ownerPolicy.Document,
+		OwnerPolicy: bytes.Clone(s.ownerPolicy.Document),
 		Release:     release,
 	}, true
 }

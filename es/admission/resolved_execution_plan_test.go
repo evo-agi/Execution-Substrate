@@ -24,6 +24,7 @@ import (
 
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/ownerpolicy"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/contracts/runtimeconfig"
 )
@@ -87,8 +88,8 @@ func TestResolvedExecutionAdmissionSnapshotDeepCopiesAndPreservesCollectionPrese
 		t.Fatal("owned admitted request did not retain the single normalized mount target")
 	}
 	service := &Service{}
-	nilPlans, nilMaterial, nilSubjects, nilErr := service.resolveRuntimeMounts(context.Background(), egscontract.RuntimeTrustPolicy{}, nil)
-	emptyPlans, emptyMaterial, emptySubjects, emptyErr := service.resolveRuntimeMounts(context.Background(), egscontract.RuntimeTrustPolicy{}, []RuntimeMount{})
+	nilPlans, nilMaterial, nilSubjects, nilErr := service.resolveRuntimeMounts(context.Background(), egscontract.RuntimeTrustPolicy{}, ownerpolicy.Run{}, nil)
+	emptyPlans, emptyMaterial, emptySubjects, emptyErr := service.resolveRuntimeMounts(context.Background(), egscontract.RuntimeTrustPolicy{}, ownerpolicy.Run{}, []RuntimeMount{})
 	if nilErr != nil || emptyErr != nil || nilPlans != nil || nilMaterial != nil || nilSubjects != nil ||
 		emptyPlans == nil || emptyMaterial == nil || emptySubjects == nil || len(emptySubjects) != 0 {
 		t.Fatal("resolved mount inputs did not preserve nil versus concrete-empty presence")
@@ -418,8 +419,8 @@ func TestResolvedExecutionMaterialOwnsBytesBeforeHostMaterialization(t *testing.
 func TestResolvedExecutionPrepareAdmissionRetainsExactVaultReferenceAndAdmittedRequest(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, _, _ := newAdmissionTestService(t, fixture)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	request := fixture.prepareRequest()
@@ -467,8 +468,8 @@ func TestResolvedExecutionPrepareAdmissionRetainsExactVaultReferenceAndAdmittedR
 
 func TestSubmitStopsBeforeFreezeWithoutRunOrFilesystemEffects(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
@@ -494,8 +495,8 @@ func TestSubmitStopsBeforeFreezeWithoutRunOrFilesystemEffects(t *testing.T) {
 
 func TestSubmitAmbiguousNomadFailurePreservesPrimaryErrorAndRetainsRoot(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
@@ -542,8 +543,8 @@ func TestSubmitAmbiguousNomadFailurePreservesPrimaryErrorAndRetainsRoot(t *testi
 
 func TestResolvedSubmitLegacyEquivalenceOneNomadRegistrationAndAuthorityRecovery(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service, _, _ := newAdmissionTestService(t, fixture)
@@ -842,8 +843,8 @@ func planHostContextDifferences(first hostMaterializationContext, second hostMat
 func TestQualifiedHostCaptureNormalizesEquivalentConfiguration(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
@@ -909,8 +910,8 @@ func TestQualifiedHostCaptureRejectsEmptyOrRelativeFacts(t *testing.T) {
 
 func TestPayloadDigestLineageIsDistinctPrivateAndPreEffect(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
@@ -966,8 +967,8 @@ func TestPayloadDigestLineageIsDistinctPrivateAndPreEffect(t *testing.T) {
 
 func TestResolvedMountProvenanceCarriesSignedPayloadDigest(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t).withMountTargets(t, "/execution/mounts/first", "/execution/mounts/second")
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	bindSignedPayload(t, &fixture, policyPayload)
 	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
@@ -1108,8 +1109,8 @@ func TestPayloadDigestIsAbsentFromEveryCurrentProfileProjection(t *testing.T) {
 
 func TestAdmissionOwnedCopyIsolatesPostCopyCallerMutation(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service, _, _ := newAdmissionTestService(t, fixture)
@@ -1226,8 +1227,8 @@ func TestAuthorityApplicabilityIsStructuralForCurrentProfiles(t *testing.T) {
 func TestPreSubmissionOperationalCausesUseFixedPublicMessages(t *testing.T) {
 	const marker = "private-path-uid-9123-argv-secret-env-secret"
 	fixture := newPreparedArtifactFixture(t)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	var captured bytes.Buffer
@@ -1345,8 +1346,8 @@ func assertFixedPublicError(t *testing.T, publicErr *Error, status int, code str
 
 func TestDefaultProfileLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	fixture.evidence.Claims.Admission.Execution.Access.NetworkAccess = false
@@ -1438,8 +1439,8 @@ func TestControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *testing.T)
 		t.Fatal("control-plane golden token occurrence inventory changed")
 	}
 	fixture := newPreparedArtifactFixture(t).withMountTargets(t, "/execution/mounts/config")
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
@@ -2646,8 +2647,8 @@ type resolvedNomadFixture struct {
 
 func TestSubmitUsesSingleCapturedPlacementSnapshot(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
@@ -2684,8 +2685,8 @@ func TestSubmitUsesSingleCapturedPlacementSnapshot(t *testing.T) {
 }
 
 func TestSubmitArtifactAndProfileErrorsPrecedePlacementValidation(t *testing.T) {
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	t.Run("artifact capability", func(t *testing.T) {
 		fixture := newPreparedArtifactFixture(t).withPayload(t, policyPayload)
@@ -2726,8 +2727,8 @@ func TestSubmitArtifactAndProfileErrorsPrecedePlacementValidation(t *testing.T) 
 func TestSubmitPreservesExplicitNonblankLegacySchemasWithoutReliableEnablement(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, _, _ := newAdmissionTestService(t, fixture)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))

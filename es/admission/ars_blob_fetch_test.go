@@ -54,19 +54,6 @@ func (l *arsRequestLog) requests() int {
 	return l.total
 }
 
-// payloadBlindAdmissionPolicy allows every artifact and asks for no payload
-// input, so Submit acquires the primary payload through its own read instead
-// of reusing the admission-policy read.
-type payloadBlindAdmissionPolicy struct{}
-
-func (payloadBlindAdmissionPolicy) RequiredInputClasses(AdmissionPolicyContext) []AdmissionPolicyInputClass {
-	return nil
-}
-
-func (payloadBlindAdmissionPolicy) Evaluate(context.Context, AdmissionPolicyContext) AdmissionPolicyDecision {
-	return AllowAdmissionPolicyDecision()
-}
-
 // reencodedJSONDocument returns the same JSON value as servedJSONDocument but
 // with different bytes, so a decoder accepts it while its SHA-256 differs.
 func reencodedJSONDocument(t *testing.T, payload any) []byte {
@@ -264,7 +251,7 @@ func TestARSBlobDigestMismatchPublicMappings(t *testing.T) {
 	})
 
 	t.Run("primary payload", func(t *testing.T) {
-		got, publicErr := service.fetchPayloadBytes(context.Background(), signedDigest)
+		got, publicErr := service.readStaticScriptPayload(context.Background(), signedDigest)
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
 		if got != nil || publicErr.Message != artifactPayloadDigestMismatchMessage {
 			t.Fatalf("unexpected primary payload mismatch result: %+v", publicErr)
@@ -275,12 +262,6 @@ func TestARSBlobDigestMismatchPublicMappings(t *testing.T) {
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
 		if got != nil || publicErr.Message != artifactPayloadDigestMismatchMessage || acquisitionErr != errARSBlobDigestMismatch || boundedResponseTooLarge(acquisitionErr) {
 			t.Fatalf("unexpected mount payload mismatch result: %+v cause=%v", publicErr, acquisitionErr)
-		}
-	})
-	t.Run("admission policy payload", func(t *testing.T) {
-		got, publicErr := service.fetchAdmissionPolicyPayloadBytes(context.Background(), signedDigest)
-		if got != nil || publicErr == nil || *publicErr != *admissionPolicyInputUnavailableError() {
-			t.Fatalf("unexpected admission policy payload mismatch result: %+v", publicErr)
 		}
 	})
 	t.Run("artifact evidence", func(t *testing.T) {
@@ -328,7 +309,7 @@ func TestARSBlobCallSitesRequestTheDigestExactlyAsGiven(t *testing.T) {
 				_, _ = w.Write(blob)
 			})
 			t.Run("primary payload", func(t *testing.T) {
-				got, publicErr := service.fetchPayloadBytes(context.Background(), digest)
+				got, publicErr := service.readStaticScriptPayload(context.Background(), digest)
 				assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
 				if got != nil || publicErr.Message != "artifact payload is unavailable" {
 					t.Fatalf("primary payload call site did not refuse the digest as given: bytes=%d err=%+v", len(got), publicErr)
@@ -339,12 +320,6 @@ func TestARSBlobCallSitesRequestTheDigestExactlyAsGiven(t *testing.T) {
 				assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
 				if got != nil || acquisitionErr != nil || publicErr.Message != "artifact payload is unavailable" {
 					t.Fatalf("mount payload call site did not refuse the digest as given: bytes=%d cause=%v err=%+v", len(got), acquisitionErr, publicErr)
-				}
-			})
-			t.Run("admission policy payload", func(t *testing.T) {
-				got, publicErr := service.fetchAdmissionPolicyPayloadBytes(context.Background(), digest)
-				if got != nil || publicErr == nil || *publicErr != *admissionPolicyInputUnavailableError() {
-					t.Fatalf("admission policy call site did not refuse the digest as given: bytes=%d err=%+v", len(got), publicErr)
 				}
 			})
 			t.Run("artifact evidence", func(t *testing.T) {
@@ -378,7 +353,7 @@ func TestARSBlobCallSitesMapNotFound(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	})
 	t.Run("primary payload", func(t *testing.T) {
-		got, publicErr := service.fetchPayloadBytes(context.Background(), digest)
+		got, publicErr := service.readStaticScriptPayload(context.Background(), digest)
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
 		if got != nil || publicErr.Message != "artifact payload is unavailable" {
 			t.Fatalf("unexpected primary payload not-found mapping: %+v", publicErr)
@@ -389,12 +364,6 @@ func TestARSBlobCallSitesMapNotFound(t *testing.T) {
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
 		if got != nil || acquisitionErr != nil || publicErr.Message != "artifact payload is unavailable" {
 			t.Fatalf("unexpected mount payload not-found mapping: cause=%v err=%+v", acquisitionErr, publicErr)
-		}
-	})
-	t.Run("admission policy payload", func(t *testing.T) {
-		got, publicErr := service.fetchAdmissionPolicyPayloadBytes(context.Background(), digest)
-		if got != nil || publicErr == nil || *publicErr != *admissionPolicyInputUnavailableError() {
-			t.Fatalf("unexpected admission policy not-found mapping: %+v", publicErr)
 		}
 	})
 	t.Run("artifact evidence", func(t *testing.T) {
@@ -526,17 +495,17 @@ func newCountingNomadClient(t *testing.T, log *nomadRegistrationLog) *nomadClien
 
 func signedStaticScriptFixture(t *testing.T) (preparedArtifactFixture, []byte) {
 	t.Helper()
-	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	payload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	return newPreparedArtifactFixture(t).withPayload(t, payload), payload
 }
 
-// substitutedStaticScriptPayload is a different, policy-clean static-script
+// substitutedStaticScriptPayload is a different static-script
 // archive: only the digest check tells it apart from the signed payload.
 func substitutedStaticScriptPayload(t *testing.T) []byte {
 	t.Helper()
-	return buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
+	return buildStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte("#!/bin/sh\nprintf '%s\\n' substituted-but-benign\n"),
 	})
 }
@@ -563,7 +532,6 @@ func TestSubmitStagesOnlyThePayloadBytesThatHashToTheSignedDigest(t *testing.T) 
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
-			service.admissionPolicyEvaluator = payloadBlindAdmissionPolicy{}
 			handler := newSignedPayloadHandler(t, fixture, test.served)
 			service.arsClient = newResolvedPlanDependencyClient(t, handler)
 			nomad := &nomadRegistrationLog{}
@@ -592,50 +560,34 @@ func TestSubmitStagesOnlyThePayloadBytesThatHashToTheSignedDigest(t *testing.T) 
 	}
 }
 
-func TestAdmissionPolicyInspectsOnlyPayloadBytesThatHashToTheSignedDigest(t *testing.T) {
+// :prepare reads the payload too, so it does not call a payload admissible
+// that :submit would refuse.
+func TestPrepareReadsOnlyThePayloadBytesThatHashToTheSignedDigest(t *testing.T) {
 	fixture, signed := signedStaticScriptFixture(t)
-	substituted := substitutedStaticScriptPayload(t)
-	for _, mode := range []ExecutionMode{"", ExecutionModeAsync} {
-		for _, test := range []struct {
-			name   string
-			served []byte
-		}{
-			{name: "signed bytes", served: signed},
-			{name: "substituted bytes", served: substituted},
-		} {
-			t.Run(string(mode)+" "+test.name, func(t *testing.T) {
-				service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
-				handler := newSignedPayloadHandler(t, fixture, test.served)
-				service.arsClient = newResolvedPlanDependencyClient(t, handler)
-				nomad := &nomadRegistrationLog{}
-				service.nomadClient = newCountingNomadClient(t, nomad)
-				request := fixture.prepareRequest()
-				request.Mode = mode
+	for name, served := range map[string][]byte{"signed bytes": signed, "substituted bytes": substitutedStaticScriptPayload(t)} {
+		t.Run(name, func(t *testing.T) {
+			service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
+			handler := newSignedPayloadHandler(t, fixture, served)
+			service.arsClient = newResolvedPlanDependencyClient(t, handler)
+			nomad := &nomadRegistrationLog{}
+			service.nomadClient = newCountingNomadClient(t, nomad)
 
-				var publicErr *Error
-				var submitted bool
-				if mode == ExecutionModeAsync {
-					result, err := service.Submit(testCallerContext(), request)
-					publicErr, submitted = err, result.Submitted
-				} else {
-					_, publicErr = service.Prepare(testCallerContext(), request)
+			result, publicErr := service.Prepare(testCallerContext(), fixture.prepareRequest())
+			if reads := handler.log.count("/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes"); reads != 1 {
+				t.Fatalf("expected exactly one payload read, got %d", reads)
+			}
+			if bytes.Equal(served, signed) {
+				if publicErr != nil || !result.Success {
+					t.Fatalf("the signed payload was not admitted: result=%+v err=%+v", result, publicErr)
 				}
-				payloadPath := "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes"
-				if handler.log.count(payloadPath) != 1 {
-					t.Fatalf("expected the policy read to be the only payload read, got %d", handler.log.count(payloadPath))
+			} else {
+				assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
+				if publicErr.Message != artifactPayloadDigestMismatchMessage {
+					t.Fatalf("the substituted payload was refused with %q", publicErr.Message)
 				}
-				if bytes.Equal(test.served, signed) {
-					if publicErr != nil || (mode == ExecutionModeAsync && (!submitted || nomad.count() != 1)) {
-						t.Fatalf("signed payload was not admitted: err=%+v nomad=%d", publicErr, nomad.count())
-					}
-					return
-				}
-				if publicErr == nil || *publicErr != *admissionPolicyInputUnavailableError() {
-					t.Fatalf("policy inspected substituted bytes: %+v", publicErr)
-				}
-				assertNoRunEffects(t, nomad, stagingRoot, resultsRoot)
-			})
-		}
+			}
+			assertNoRunEffects(t, nomad, stagingRoot, resultsRoot)
+		})
 	}
 }
 
@@ -715,7 +667,6 @@ func TestSubmitRefusesAMountDiscoveryRecordForAnotherArtifact(t *testing.T) {
 					served, servedArchive = other, otherArchive
 				}
 				service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
-				service.admissionPolicyEvaluator = payloadBlindAdmissionPolicy{}
 				inner := newSignedPayloadHandler(t, fixture, signed).withMount(served, servedArchive)
 				var mu sync.Mutex
 				asked := 0
@@ -1210,8 +1161,8 @@ func TestESBinaryRepositoryPackageDirsSeesEveryLinkedRepositoryPackage(t *testin
 // TestARSBlobReadsKeepTheirOwnReadLimits serves one byte more than each read's
 // limit with no Content-Length, so the limit and not the header must stop the
 // read. A wider limit would read the body and then answer differently: the
-// evidence, Vault and payload reads with their mismatch message (the digest
-// does not match), the policy read with the bytes (the digest matches).
+// evidence and Vault reads with their mismatch message (the digest does not
+// match), the payload read with the bytes (the digest matches).
 func TestARSBlobReadsKeepTheirOwnReadLimits(t *testing.T) {
 	serve := func(t *testing.T, body []byte) *Service {
 		return newARSBlobTestService(t, newARSRequestLog(), func(w http.ResponseWriter, r *http.Request) {
@@ -1235,18 +1186,13 @@ func TestARSBlobReadsKeepTheirOwnReadLimits(t *testing.T) {
 			t.Fatalf("vault read was not stopped at its limit: %q", publicErr.Message)
 		}
 	})
-	t.Run("admission policy payload", func(t *testing.T) {
-		body := overLimit(maxAdmissionPolicyPayloadBytes)
-		got, publicErr := serve(t, body).fetchAdmissionPolicyPayloadBytes(context.Background(), digestBytes(body))
-		if got != nil || publicErr == nil || *publicErr != *admissionPolicyInputUnavailableError() {
-			t.Fatalf("policy read was not stopped at its limit: bytes=%d err=%+v", len(got), publicErr)
-		}
-	})
 	t.Run("primary payload", func(t *testing.T) {
-		_, publicErr := serve(t, overLimit(maxPrimaryPayloadBytes)).fetchPayloadBytes(context.Background(), labeledDigest("ad"))
-		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
-		if publicErr.Message != "artifact payload read failed" {
-			t.Fatalf("primary payload read was not stopped at its limit: %q", publicErr.Message)
+		// Bytes with the digest asked for: a wider limit would hand them to
+		// the payload check, which refuses the length in other words.
+		body := overLimit(maxStaticScriptPayloadBytes)
+		_, cause, publicErr := serve(t, body).fetchPayloadBytesWithin(context.Background(), digestBytes(body), maxStaticScriptPayloadBytes)
+		if publicErr == nil || !boundedResponseTooLarge(cause) {
+			t.Fatalf("primary payload read was not stopped at its limit: %v, %+v", cause, publicErr)
 		}
 	})
 }

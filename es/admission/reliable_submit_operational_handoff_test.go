@@ -33,6 +33,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/reliablesubmit"
+	"execution-substrate/es/ownerpolicy"
 )
 
 type operationalFixture struct {
@@ -48,7 +49,7 @@ type operationalFixture struct {
 	template         []byte
 	expectedEvidence string
 	signerPrivateKey []byte
-	required         atomic.Int32
+	asked            atomic.Int32
 	evaluated        atomic.Int32
 }
 
@@ -86,8 +87,8 @@ func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operatio
 	ctx := context.Background()
 	artifact := newPreparedArtifactFixture(t)
 	artifact.evidence.Claims.Admission.Execution.Access.NetworkAccess = false
-	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	payload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	bindSignedPayload(t, &artifact, payload)
 	evidenceBytes, err := json.Marshal(artifact.evidence)
@@ -101,7 +102,7 @@ func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operatio
 	service.operational = admissionstate.New(service)
 	service.operationalRelease = testOperationalRelease()
 	service.operationalProof = &operationalAdmissionProofHooks{
-		required:  func([]AdmissionPolicyInputClass) { fixture.required.Add(1) },
+		asked:     func(ownerpolicy.Run) { fixture.asked.Add(1) },
 		evaluated: func(bool) { fixture.evaluated.Add(1) },
 	}
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, artifact, payload, nil))

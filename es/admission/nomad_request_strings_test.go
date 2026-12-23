@@ -58,8 +58,8 @@ func TestNomadPassesAsWrittenRefusesTemplateOpenersAndNUL(t *testing.T) {
 func nomadStringsFixture(t *testing.T, extraEnv, outputID string) (preparedArtifactFixture, []byte) {
 	t.Helper()
 	fixture := newPreparedArtifactFixture(t)
-	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	payload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, payload)
 	fixture.evidence.Claims.Admission.Execution.Access.NetworkAccess = false

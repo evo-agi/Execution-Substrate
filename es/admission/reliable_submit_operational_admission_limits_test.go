@@ -249,15 +249,6 @@ func TestOperationalSeenSequenceIsAFloorAcrossRestarts(t *testing.T) {
 	}
 }
 
-type operationalLimitRefuseAll struct{}
-
-func (operationalLimitRefuseAll) RequiredInputClasses(AdmissionPolicyContext) []AdmissionPolicyInputClass {
-	return nil
-}
-func (operationalLimitRefuseAll) Evaluate(context.Context, AdmissionPolicyContext) AdmissionPolicyDecision {
-	return AdmissionPolicyDecision{Allow: false, PolicyID: "red-team-new-release", ReasonCode: "denied"}
-}
-
 // CP-RELEASE (L3), what the answer leaves. The digest covers the release, the
 // build information of the ES binary and the SHA-256 of its executable, and
 // not what the executable reads when it runs outside ES's configuration. A
@@ -272,7 +263,7 @@ func TestOperationalLimitSameReleaseJoinsAndDoesNotFence(t *testing.T) {
 	f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalAssign)
 	before := operationalAdmissionRowAt(t, f)
 	newer := operationalProofService(t, f, func(s *Service) {
-		s.operationalProof = &operationalAdmissionProofHooks{stricter: operationalLimitRefuseAll{}}
+		s.operationalProof = &operationalAdmissionProofHooks{stricter: func() bool { return false }}
 		if s.operationalRelease != f.service.operationalRelease || s.operationalRelease == "" {
 			t.Fatal("control: the second process does not present the release of the first")
 		}

@@ -727,11 +727,11 @@ func TestARestoredESRefusesTheBackupsListsUnderTheRestoredFloor(t *testing.T) {
 		t.Fatalf("control: an admission under sequence 6: %+v", err)
 	}
 	stopped(t, f.service)
-	before, after, _, err := controlstate.Restore(ctx, dir, 9)
+	before, after, _, err := controlstate.Restore(ctx, dir, 9, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before.Value != 6 || !before.DigestKnown || after.Value != 9 || after.DigestKnown {
+	if before.Trust.Value != 6 || !before.Trust.DigestKnown || after.Trust.Value != 9 || after.Trust.DigestKnown {
 		t.Fatalf("the restore went from %+v to %+v, want 6 with lists to 9 with none", before, after)
 	}
 

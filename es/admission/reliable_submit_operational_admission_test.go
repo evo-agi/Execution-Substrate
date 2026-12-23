@@ -29,6 +29,8 @@ import (
 	"execution-substrate/es/admission/internal/reliablesubmit"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/es/ownerpolicy"
+	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 	"execution-substrate/internal/contracts/evidence"
 )
 
@@ -148,7 +150,7 @@ func operationalInstalledView(s *Service) admissionstate.View {
 
 // operationalViewContent returns a copy of the content a view enforces.
 func operationalViewContent(view admissionstate.View) admissionstate.Content {
-	return admissionstate.Content{Trust: view.Trust(), Sequence: view.Sequence(), Verifier: view.Verifier(), Policies: view.Policies(),
+	return admissionstate.Content{Trust: view.Trust(), Sequence: view.Sequence(), Verifier: view.Verifier(), OwnerPolicy: view.OwnerPolicy(),
 		Release: view.Release()}
 }
 
@@ -171,7 +173,8 @@ func operationalUncommissionedService(t *testing.T, f *operationalFixture, confi
 			publicKey: bytes.Clone(old.publicKey)},
 		// The ordinary resolver's dependencies, so it can also take a fresh delivery.
 		arsClient: f.service.arsClient, nomadClient: f.service.nomadClient,
-		workloadZoneVaultConfigRef: f.service.workloadZoneVaultConfigRef, operationalRelease: f.service.operationalRelease}
+		workloadZoneVaultConfigRef: f.service.workloadZoneVaultConfigRef, operationalRelease: f.service.operationalRelease,
+		ownerPolicy: f.service.ownerPolicy}
 	service.trustModelOwner = service
 	service.operational = admissionstate.New(service)
 	if configure != nil {
@@ -247,13 +250,13 @@ func assertOperationalNoFurtherEffect(t *testing.T, f *operationalFixture, befor
 func TestOperationalRetainedAdmissionCuts(t *testing.T) {
 	t.Run("allowed v2 retained policy", func(t *testing.T) {
 		f := operationalSeedIntent(t)
-		f.required.Store(0)
+		f.asked.Store(0)
 		f.evaluated.Store(0)
 		out := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
 		state := operationalPrestageStateAt(t, f)
 		if out.kind != operationalAccepted || state.Revision != 6 || state.Posts != 1 ||
-			f.required.Load() == 0 || f.evaluated.Load() == 0 {
-			t.Fatalf("retained built-in policy/one POST: result=%+v state=%+v required=%d evaluated=%d", out, state, f.required.Load(), f.evaluated.Load())
+			f.asked.Load() == 0 || f.evaluated.Load() == 0 {
+			t.Fatalf("retained owner policy/one POST: result=%+v state=%+v asked=%d evaluated=%d", out, state, f.asked.Load(), f.evaluated.Load())
 		}
 	})
 	t.Run("missing local authority", func(t *testing.T) {
@@ -262,31 +265,42 @@ func TestOperationalRetainedAdmissionCuts(t *testing.T) {
 		out := (&Service{}).handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
 		assertOperationalRefusal(t, f, before, out, reliablesubmit.OperationalUnavailable)
 	})
-	t.Run("current configured literal denial", func(t *testing.T) {
+	t.Run("current owner policy permits no run", func(t *testing.T) {
 		f := operationalSeedIntent(t)
-		var required, evaluated atomic.Int32
+		var asked, evaluated atomic.Int32
 		service := operationalProofService(t, f, func(s *Service) {
-			configureConfiguredStaticScriptLiteralDenyService(s, "policy-fixture-ok")
+			s.ownerPolicy = runRefusingOwnerPolicy(t)
 			s.operationalProof = &operationalAdmissionProofHooks{
-				required:  func([]AdmissionPolicyInputClass) { required.Add(1) },
+				asked:     func(ownerpolicy.Run) { asked.Add(1) },
 				evaluated: func(bool) { evaluated.Add(1) },
 			}
 		})
 		before := operationalPrestageStateAt(t, f)
 		out := service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
 		assertOperationalRefusal(t, f, before, out, reliablesubmit.OperationalDenied)
-		if required.Load() == 0 || evaluated.Load() == 0 {
-			t.Fatal("retained denial bypassed selected built-in policy")
+		if asked.Load() == 0 || evaluated.Load() == 0 {
+			t.Fatal("retained denial bypassed the owner policy")
 		}
 	})
-	t.Run("current configured positive", func(t *testing.T) {
+	// A rule that fails on the claim refuses it, although another rule
+	// permits it.
+	t.Run("a rule of the current owner policy fails", func(t *testing.T) {
 		f := operationalSeedIntent(t)
 		service := operationalProofService(t, f, func(s *Service) {
-			configureConfiguredStaticScriptLiteralDenyService(s, "not-present-in-fixture")
+			s.ownerPolicy = testOwnerPolicy(t, ownerpolicytest.PermitEverything+failingRule)
+		})
+		before := operationalPrestageStateAt(t, f)
+		out := service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
+		assertOperationalRefusal(t, f, before, out, reliablesubmit.OperationalDenied)
+	})
+	t.Run("another owner policy that permits exactly this run", func(t *testing.T) {
+		f := operationalSeedIntent(t)
+		service := operationalProofService(t, f, func(s *Service) {
+			s.ownerPolicy = testOwnerPolicy(t, operationalFixtureRule(t, f))
 		})
 		out := service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
 		if state := operationalPrestageStateAt(t, f); out.kind != operationalAccepted || state.Posts != 1 {
-			t.Fatalf("configured positive: result=%+v state=%+v", out, state)
+			t.Fatalf("the owner's exact rule: result=%+v state=%+v", out, state)
 		}
 	})
 	t.Run("current artifact revocation", func(t *testing.T) {
@@ -322,7 +336,7 @@ func TestOperationalRetainedAdmissionCuts(t *testing.T) {
 	// the answer of the re-judgment of a retained original only.
 	t.Run("fresh ordinary policy denial", func(t *testing.T) {
 		f := makeOperationalFixture(t, "")
-		configureConfiguredStaticScriptLiteralDenyService(f.service, "policy-fixture-ok")
+		f.service.ownerPolicy = runRefusingOwnerPolicy(t)
 		out := f.submit()
 		state := operationalPrestageStateAt(t, f)
 		if out.kind != operationalUnavailable || out.reason != reliablesubmit.OperationalUnavailable ||
@@ -415,11 +429,11 @@ func TestOperationalRetainedAdmissionEvidenceV2(t *testing.T) {
 		t.Fatalf("v2 exact reader: %v", err)
 	}
 	// A view admits nothing before its first confirmation.
-	if reason := f.service.qualifyOperationalRetained(context.Background(), verified, f.domain.realm); reason != reliablesubmit.OperationalUnavailable {
+	if reason := f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), verified, f.domain.realm); reason != reliablesubmit.OperationalUnavailable {
 		t.Fatalf("unconfirmed view judged a retained input: %d", reason)
 	}
 	f.confirm()
-	if reason := f.service.qualifyOperationalRetained(context.Background(), verified, f.domain.realm); reason != reliablesubmit.OperationalReasonNone {
+	if reason := f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), verified, f.domain.realm); reason != reliablesubmit.OperationalReasonNone {
 		t.Fatalf("valid retained input denied: %d", reason)
 	}
 	for name, record := range map[string]string{
@@ -450,7 +464,7 @@ func TestOperationalRetainedAdmissionEvidenceV2(t *testing.T) {
 	mutant.resolved.provenanceRecord = string(changed)
 	// The original is authenticated, so a seal the current verifier refuses is
 	// a refusal by the current content, not damaged custody.
-	if reason := f.service.qualifyOperationalRetained(context.Background(), mutant, f.domain.realm); reason != reliablesubmit.OperationalDenied {
+	if reason := f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), mutant, f.domain.realm); reason != reliablesubmit.OperationalDenied {
 		t.Fatalf("signature mutant reason=%d", reason)
 	}
 	verifier := operationalInstalledView(f.service).Verifier()
@@ -521,7 +535,7 @@ func TestOperationalRetainedAdmissionEvidenceV2(t *testing.T) {
 			if operationalEvidenceMatchesOriginal(record, candidate, f.domain.realm) {
 				t.Fatal("contradiction did not isolate retained evidence/plan/material association")
 			}
-			if reason := f.service.qualifyOperationalRetained(context.Background(), candidate, f.domain.realm); reason != reliablesubmit.OperationalIntegrity {
+			if reason := f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), candidate, f.domain.realm); reason != reliablesubmit.OperationalIntegrity {
 				t.Fatalf("contradictory retained evidence reason=%d", reason)
 			}
 			// The encoder refuses the same contradiction before custody can
@@ -569,7 +583,7 @@ func TestOperationalRetainedAdmissionEvidenceV2(t *testing.T) {
 			if operationalEvidenceMatchesOriginal(signed, candidate, f.domain.realm) {
 				t.Fatal("frozen contradiction did not isolate association")
 			}
-			if reason := f.service.qualifyOperationalRetained(context.Background(), candidate, f.domain.realm); reason != reliablesubmit.OperationalIntegrity {
+			if reason := f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), candidate, f.domain.realm); reason != reliablesubmit.OperationalIntegrity {
 				t.Fatalf("contradictory frozen input reason=%d", reason)
 			}
 			if wire, err := encodeOperationalOriginal(candidate.delivery, candidate.resolved, candidate.assessment,
@@ -647,6 +661,9 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 		f.service.trustModel.ArtifactPolicy.RevokedArtifacts = append(f.service.trustModel.ArtifactPolicy.RevokedArtifacts,
 			original.resolved.plan.artifactDigest)
 		f.service.provenanceVerifier.publicKey[0] ^= 0xff
+		changedPolicy := *f.service.ownerPolicy
+		f.service.ownerPolicy = &changedPolicy
+		changedPolicy.Rules = nil
 		after, ok := admissionstate.Digest(operationalViewContent(view))
 		if !ok || after != digest || !reflect.DeepEqual(initial, operationalViewContent(view)) || operationalAdmissionRowAt(t, f) != row {
 			t.Fatal("commissioned trust or verifier aliased caller input")
@@ -657,13 +674,13 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 		handed.Trust.SignerPolicy.AllowedSigners[0] = "replaced-in-a-copy"
 		handed.Trust.ArtifactPolicy.RevokedArtifacts = append(handed.Trust.ArtifactPolicy.RevokedArtifacts, original.resolved.plan.artifactDigest)
 		handed.Verifier.PublicKey[0] ^= 0xff
-		handed.Policies[0].ID = "replaced-in-a-copy"
+		handed.OwnerPolicy[0] ^= 0xff
 		if after, ok := admissionstate.Digest(operationalViewContent(view)); !ok || after != digest ||
 			!reflect.DeepEqual(initial, operationalViewContent(view)) {
 			t.Fatal("a copy handed out by the view aliased the view")
 		}
 		f.confirm()
-		if reason := f.service.qualifyOperationalRetained(ctx, original, realm); reason != reliablesubmit.OperationalReasonNone {
+		if reason := f.service.qualifyOperationalRetained(deliveredBy(ctx, f.domain), original, realm); reason != reliablesubmit.OperationalReasonNone {
 			t.Fatalf("a change to the Service's own lists changed the view's decision: %d", reason)
 		}
 		refused(t, f, f.service, "Service that already holds a view")
@@ -702,7 +719,7 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 			t.Fatalf("equal normalized content did not join the stored generation: %+v", row)
 		}
 		padded.confirmOperationalAdmission(ctx)
-		if reason := padded.qualifyOperationalRetained(ctx, original, f.domain.realm); reason != reliablesubmit.OperationalReasonNone || egs.count() != 1 {
+		if reason := padded.qualifyOperationalRetained(deliveredBy(ctx, f.domain), original, f.domain.realm); reason != reliablesubmit.OperationalReasonNone || egs.count() != 1 {
 			t.Fatalf("view did not enforce the normalized list it was hashed over: reason=%d requests=%d", reason, egs.count())
 		}
 	})
@@ -763,24 +780,10 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 			"short verifier key":             func(s *Service) { s.provenanceVerifier.publicKey = s.provenanceVerifier.publicKey[:31] },
 			"unsupported verifier algorithm": func(s *Service) { s.provenanceVerifier.algorithm = "ed448" },
 			"blank verifier key id":          func(s *Service) { s.provenanceVerifier.keyID = " \t" },
-			// Consistently configured, so only the configuration's own validity refuses it.
-			"invalid configuration": func(s *Service) {
-				configureConfiguredStaticScriptLiteralDenyService(s, "control\x00character")
-			},
-			"unsupported evaluator": func(s *Service) { s.admissionPolicyEvaluator = &rejectAllPolicy{} },
-			"nested evaluator": func(s *Service) {
-				s.admissionPolicyEvaluator = admissionPolicySet{policies: []AdmissionPolicyEvaluator{admissionPolicySet{policies: []AdmissionPolicyEvaluator{selectedDestructiveShellCommandPolicy{}}}}}
-			},
-			"mismatched built-in": func(s *Service) {
-				configureConfiguredStaticScriptLiteralDenyService(s, "policy-fixture-ok")
-				s.admissionPolicyEvaluator = defaultAdmissionPolicyEvaluator()
-			},
-			// Audit R2: the same shape as configuration with a different entry.
-			"injected entries differ from configuration": func(s *Service) {
-				injected := &Service{}
-				configureConfiguredStaticScriptLiteralDenyService(injected, "injected-literal")
-				configureConfiguredStaticScriptLiteralDenyService(s, "configured-literal")
-				s.admissionPolicyEvaluator = injected.admissionPolicyEvaluator
+			"no owner policy":                func(s *Service) { s.ownerPolicy = nil },
+			"no owner policy with content of its own": func(s *Service) {
+				changed(s)
+				s.ownerPolicy = nil
 			},
 		} {
 			t.Run(name, func(t *testing.T) {
@@ -788,76 +791,40 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 				refused(t, f, s, name)
 			})
 		}
-		// Controls: the unchanged candidate joins, and a consistently configured
-		// one advances, so each refusal above is the content check's.
+		// Controls: the unchanged candidate joins, and one with another owner
+		// policy advances, so each refusal above is the content check's.
 		if err := precommission.commissionOperationalAdmission(ctx, f.domain); err != nil ||
 			operationalInstalledView(precommission).Token() != operationalInstalledView(f.service).Token() {
 			t.Fatalf("control: unchanged precommission Service did not join: %v", err)
 		}
-		consistent, _ := operationalUncommissionedService(t, f, func(s *Service) {
-			configureConfiguredStaticScriptLiteralDenyService(s, "configured-literal")
+		next, _ := operationalUncommissionedService(t, f, func(s *Service) {
+			s.ownerPolicy = testOwnerPolicy(t, ownerpolicytest.PermitEverything)
 		})
-		if err := consistent.advanceOperationalAdmission(ctx, f.domain, 1); err != nil || operationalAdmissionRowAt(t, f).Generation != 2 {
-			t.Fatalf("control: consistently configured Service did not advance: %v", err)
+		if err := next.advanceOperationalAdmission(ctx, f.domain, 1); err != nil || operationalAdmissionRowAt(t, f).Generation != 2 {
+			t.Fatalf("control: a Service with another owner policy did not advance: %v", err)
 		}
 		// The two Services that hold generation 1 cannot take the domain back.
 		refused(t, f, f.service, "fixture Service after a later generation")
 		refused(t, f, precommission, "joined Service after a later generation")
-	})
-	t.Run("configured entries are private copies", func(t *testing.T) {
-		f := makeOperationalFixture(t, "")
-		configured := operationalProofService(t, f, func(s *Service) {
-			configureConfiguredStaticScriptLiteralDenyService(s, "immutable-marker")
-		})
-		view := operationalInstalledView(configured)
-		digest, ok := admissionstate.Digest(operationalViewContent(view))
-		selected := view.Policies()[1]
-		configured.cfg.AdmissionPolicy.ConfiguredStaticScriptLiteralDeny.Entries[0].Literal = "mutated-config"
-		outer := configured.admissionPolicyEvaluator.(admissionPolicySet)
-		aliased := outer.policies[1].(configuredStaticScriptLiteralDenyPolicy)
-		aliased.entries[0].literal = "mutated-evaluator"
-		// The copy the view handed out is the test's own.
-		selected.Entries[0].Literal = "mutated-copy"
-		after, afterOK := admissionstate.Digest(operationalViewContent(view))
-		if !ok || !afterOK || after != digest || view.Policies()[1].Entries[0].Literal != "immutable-marker" {
-			t.Fatal("commissioned policy entries aliased config, the ordinary evaluator or a copy handed out")
-		}
-		// The set the view enforces is built from that content.
-		enforced, built := operationalPolicySet(view.Policies())
-		if !built || len(enforced.policies) != 2 ||
-			enforced.policies[1].(configuredStaticScriptLiteralDenyPolicy).entries[0].literal != "immutable-marker" {
-			t.Fatal("the enforced set does not hold the commissioned entry")
-		}
 	})
 	// The digest decides whether a restarted process joins the stored generation
 	// or has to advance it. Each candidate differs from the stored content in
 	// exactly one field. A digest that left that field out would let the
 	// candidate join, unfenced, with content of its own.
 	t.Run("content that differs in one field is other content", func(t *testing.T) {
-		entries := func(pairs ...[2]string) func(*Service) {
-			return func(s *Service) {
-				configureConfiguredStaticScriptLiteralDenyService(s, pairs[0][1])
-				policy := s.cfg.AdmissionPolicy.ConfiguredStaticScriptLiteralDeny
-				first := policy.Entries[0]
-				policy.Entries = policy.Entries[:0]
-				for _, pair := range pairs {
-					entry := first
-					entry.ID, entry.Literal = pair[0], pair[1]
-					policy.Entries = append(policy.Entries, entry)
-				}
-				s.admissionPolicyEvaluator = admissionPolicyEvaluatorFromConfig(s.cfg.AdmissionPolicy)
-			}
+		// The same rules in documents that differ: the owner signs a document,
+		// so another document is another policy even when it permits the same.
+		first, second := testOwnerPolicy(t, ownerpolicytest.PermitEverything), testOwnerPolicy(t, ownerpolicytest.PermitEverything)
+		otherRules := testOwnerPolicy(t, ownerpolicytest.Rule("everything", "", ownerpolicy.EffectRun))
+		holding := func(policy *ownerpolicy.Policy) func(*Service) {
+			return func(s *Service) { s.ownerPolicy = policy }
 		}
 		for _, tc := range []struct {
 			name              string
 			stored, candidate func(*Service)
 		}{
-			{"the literal of a configured entry", entries([2]string{"marker", "literal-one"}), entries([2]string{"marker", "literal-two"})},
-			{"the id of a configured entry", entries([2]string{"marker-one", "literal"}), entries([2]string{"marker-two", "literal"})},
-			{"one more configured entry", entries([2]string{"marker", "literal"}),
-				entries([2]string{"marker", "literal"}, [2]string{"second", "other"})},
-			{"the literal of the second configured entry", entries([2]string{"marker", "literal"}, [2]string{"second", "one"}),
-				entries([2]string{"marker", "literal"}, [2]string{"second", "two"})},
+			{"the owner keys of the owner policy", holding(first), holding(second)},
+			{"the rules of the owner policy", holding(first), holding(otherRules)},
 			{"the verifier key id", nil, func(s *Service) { s.provenanceVerifier.keyID += "-next" }},
 			{"the verifier key", nil, func(s *Service) { s.provenanceVerifier.publicKey[0] ^= 1 }},
 			{"one more allowed signer", nil, func(s *Service) {
@@ -1155,99 +1122,57 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 	})
 }
 
-type rejectAllPolicy struct{}
-
-func (*rejectAllPolicy) RequiredInputClasses(AdmissionPolicyContext) []AdmissionPolicyInputClass {
-	return nil
-}
-func (*rejectAllPolicy) Evaluate(context.Context, AdmissionPolicyContext) AdmissionPolicyDecision {
-	return DenyAdmissionPolicyDecision("unsupported", "unsupported", "unsupported")
-}
-
-func TestOperationalRetainedAdmissionInputs(t *testing.T) {
-	t.Run("observer argv isolation at evaluation cut", func(t *testing.T) {
-		data, err := os.ReadFile("reliable_submit_operational_admission.go")
-		if err != nil {
-			t.Fatal(err)
+// What a retained claim is judged by is the run its bound plan starts: the
+// facts come from the frozen evidence, the plan and the delivery's caller, not
+// from a request member that nothing ties to the plan.
+func TestOperationalRetainedAdmissionAsksAboutTheBoundRun(t *testing.T) {
+	f := operationalSeedIntent(t, "--audit-only")
+	plan := operationalV2Original(t, f).resolved.plan
+	f.asked.Store(0)
+	f.evaluated.Store(0)
+	var asked []ownerpolicy.Run
+	operationalHooks(f.service).asked = func(run ownerpolicy.Run) {
+		f.asked.Add(1)
+		asked = append(asked, run)
+	}
+	// A retained continuation has no ARS or resolver dependency. It asks
+	// EGS once, only to confirm the trust it was commissioned with.
+	f.service.arsClient = nil
+	before := operationalPrestageStateAt(t, f)
+	requests := f.egs.count()
+	out := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
+	if f.egs.count() != requests+1 {
+		t.Fatalf("retained continuation made %d trust requests, want exactly one", f.egs.count()-requests)
+	}
+	if out.kind != operationalAccepted || len(asked) == 0 || f.evaluated.Load() != int32(len(asked)) {
+		t.Fatalf("the owner's rules were not asked: kind=%d asked=%d evaluated=%d", out.kind, len(asked), f.evaluated.Load())
+	}
+	identity := operationalFixtureEvidence(t, f).Claims.Package.Identity
+	want := ownerpolicy.Run{
+		Caller: testGrantCaller,
+		Package: ownerpolicy.Package{Digest: identity.ArtifactDigest, ArtifactType: "static-script",
+			Publisher: identity.PublisherPrincipal, SignerKeyID: operationalFixtureEvidence(t, f).Seal.KeyID},
+		RuntimeProfile: "static-script/default", CPU: plan.resources.cpu, MemoryMB: plan.resources.memoryMB, TimeoutSeconds: plan.timeoutSeconds,
+	}
+	if want.CPU == 0 || want.MemoryMB == 0 || want.Package.Publisher == "" || want.Package.SignerKeyID == "" {
+		t.Fatalf("control: the fixture's run has no limits or no publisher: %+v", want)
+	}
+	for _, run := range asked {
+		if run != want {
+			t.Fatalf("the owner's rules were asked about %+v, want %+v", run, want)
 		}
-		const required = "observed := policyCtx\n\t\tobserved.InvocationArgv = slices.Clone(policyCtx.InvocationArgv)\n\t\tproof.contextObserved(observed)\n\t}\n\tdecision := policy.Evaluate(ctx, policyCtx)"
-		if !strings.Contains(string(data), required) {
-			t.Fatal("observer argv copy is not immediately before built-in evaluation")
-		}
-		mutant := strings.Replace(string(data), "slices.Clone(policyCtx.InvocationArgv)", "policyCtx.InvocationArgv", 1)
-		if strings.Contains(mutant, required) {
-			t.Fatal("observer argv alias mutation escaped the isolation guard")
-		}
-	})
-	f := makeOperationalFixture(t, "")
+	}
+	if before.Posts != 0 || operationalPrestageStateAt(t, f).Posts != 1 {
+		t.Fatal("the retained continuation had an unexpected number of effects")
+	}
+	// Without a caller there is nobody the rules could permit.
 	original := operationalV2Original(t, f)
-	all := []AdmissionPolicyInputClass{AdmissionPolicyInputInvocationArgv, AdmissionPolicyInputArtifactEvidenceMetadata,
-		AdmissionPolicyInputRuntimeProfileMetadata, AdmissionPolicyInputPayloadDigestAndByteCount,
-		AdmissionPolicyInputStaticScriptPayloadText}
-	policyCtx := AdmissionPolicyContext{}
-	if !completeOperationalPolicyInputs(&policyCtx, all, original.resolved.material.payloadBytes) ||
-		policyCtx.PayloadByteCount != int64(len(original.resolved.material.payloadBytes)) ||
-		!policyCtx.StaticScriptPayloadTextPresent || !strings.Contains(policyCtx.StaticScriptPayloadText, "policy-fixture-ok") {
-		t.Fatal("all five retained input classes were not supplied from frozen material")
+	if reason := f.service.qualifyOperationalRetained(context.Background(), original, f.domain.realm); reason != reliablesubmit.OperationalDenied {
+		t.Fatalf("a claim judged without its caller: reason=%d, want Denied", reason)
 	}
-	if completeOperationalPolicyInputs(&policyCtx, []AdmissionPolicyInputClass{"future_input"}, original.resolved.material.payloadBytes) ||
-		completeOperationalPolicyInputs(&policyCtx, all, nil) {
-		t.Fatal("unavailable retained input admitted")
+	if reason := f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), original, f.domain.realm); reason != reliablesubmit.OperationalReasonNone {
+		t.Fatalf("control: the same claim with its caller: reason=%d", reason)
 	}
-	f.confirm()
-	if reason := f.service.qualifyOperationalRetained(context.Background(), original, f.domain.realm); reason != reliablesubmit.OperationalReasonNone {
-		t.Fatalf("built-in retained input denied: %d", reason)
-	}
-	if f.required.Load() == 0 || f.evaluated.Load() == 0 {
-		t.Fatal("actual built-in policy was not observed")
-	}
-	t.Run("populated retained context at built-in Evaluate", func(t *testing.T) {
-		retained := operationalSeedIntent(t, "--audit-only")
-		retainedOriginal := operationalV2Original(t, retained)
-		retained.required.Store(0)
-		retained.evaluated.Store(0)
-		var observations []AdmissionPolicyContext
-		operationalHooks(retained.service).contextObserved = func(value AdmissionPolicyContext) {
-			copyOfValue := value
-			copyOfValue.InvocationArgv = append([]string(nil), value.InvocationArgv...)
-			observations = append(observations, copyOfValue)
-			value.InvocationArgv[0] = "observer-mutated-copy"
-		}
-		// A retained continuation has no ARS or resolver dependency. It asks
-		// EGS once, only to confirm the trust it was commissioned with.
-		retained.service.arsClient = nil
-		before := operationalPrestageStateAt(t, retained)
-		requests := retained.egs.count()
-		out := retained.service.handoffOperational(context.Background(), retained.reopen(), retained.domain.caller, retained.raw)
-		if retained.egs.count() != requests+1 {
-			t.Fatalf("retained continuation made %d trust requests, want exactly one", retained.egs.count()-requests)
-		}
-		if out.kind != operationalAccepted || len(observations) == 0 || retained.required.Load() != int32(len(observations)) || retained.evaluated.Load() != int32(len(observations)) {
-			t.Fatalf("eligible retained built-in policy context not observed: kind=%d seen=%d required=%d evaluated=%d", out.kind, len(observations), retained.required.Load(), retained.evaluated.Load())
-		}
-		var signed evidence.ArtifactEvidence
-		if err := json.Unmarshal([]byte(retained.expectedEvidence), &signed); err != nil {
-			t.Fatal(err)
-		}
-		expected := AdmissionPolicyContext{
-			InvocationArgv:   []string{"--audit-only"},
-			ArtifactDigest:   signed.Claims.Package.Identity.ArtifactDigest,
-			PayloadDigest:    signed.Claims.Package.Identity.PayloadDigest,
-			PayloadByteCount: int64(len(retainedOriginal.resolved.material.payloadBytes)),
-			ArtifactType:     "static-script", RuntimeProfileName: "static-script/default",
-			TargetPlatform: "docker", NetworkAccess: false,
-			StaticScriptPayloadText:        "#!/bin/sh\nprintf '%s\\n' policy-fixture-ok\n",
-			StaticScriptPayloadTextPresent: true,
-		}
-		for _, observed := range observations {
-			if !reflect.DeepEqual(observed, expected) {
-				t.Fatalf("retained policy context: observed=%+v expected=%+v", observed, expected)
-			}
-		}
-		if before.Posts != 0 || operationalPrestageStateAt(t, retained).Posts != 1 {
-			t.Fatal("retained context flow had unexpected effect count")
-		}
-	})
 }
 
 func TestOperationalAdmissionWithdrawalCuts(t *testing.T) {
@@ -1624,8 +1549,8 @@ func TestOperationalAdmissionRetryAfterPolicyChange(t *testing.T) {
 			name      string
 			configure func(*testing.T, *operationalFixture, *Service)
 		}{
-			{"configured literal denial", func(_ *testing.T, _ *operationalFixture, s *Service) {
-				configureConfiguredStaticScriptLiteralDenyService(s, "policy-fixture-ok")
+			{"owner policy permits no run", func(t *testing.T, _ *operationalFixture, s *Service) {
+				s.ownerPolicy = runRefusingOwnerPolicy(t)
 			}},
 			{"artifact revocation", func(t *testing.T, f *operationalFixture, s *Service) {
 				original := operationalV2Original(t, f)
@@ -1696,7 +1621,7 @@ func operationalSeedAt(t *testing.T, fault reliablesubmit.OperationalOperation) 
 		state.Claims != 1 || state.Revision != want || state.Marker || state.Posts != 0 || f.egs.count() != 2 {
 		t.Fatalf("seed after writer %d: %s state=%+v trust requests=%d", fault, operationalResultText(first), state, f.egs.count())
 	}
-	f.required.Store(0)
+	f.asked.Store(0)
 	f.evaluated.Store(0)
 	return f, first, state
 }
@@ -1720,8 +1645,8 @@ type operationalContentChange struct {
 
 func operationalContentChanges() []operationalContentChange {
 	return []operationalContentChange{
-		{"configured literal denial", true, func(_ *testing.T, _ *operationalFixture, s *Service) {
-			configureConfiguredStaticScriptLiteralDenyService(s, "policy-fixture-ok")
+		{"owner policy permits no run", true, func(t *testing.T, _ *operationalFixture, s *Service) {
+			s.ownerPolicy = runRefusingOwnerPolicy(t)
 		}},
 		{"artifact revoked", true, func(t *testing.T, f *operationalFixture, s *Service) {
 			s.trustModel.ArtifactPolicy.RevokedArtifacts = append(s.trustModel.ArtifactPolicy.RevokedArtifacts,
@@ -1831,9 +1756,9 @@ func TestOperationalAdmissionGenerationsOnOneDomain(t *testing.T) {
 				// nothing under its replaced content and it writes nothing.
 				fenced := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
 				assertOperationalRefusal(t, f, seeded, fenced, reliablesubmit.OperationalUnavailable)
-				if after := operationalPrestageStateAt(t, f); after != seeded || f.required.Load() != 0 || f.evaluated.Load() != 0 {
+				if after := operationalPrestageStateAt(t, f); after != seeded || f.asked.Load() != 0 || f.evaluated.Load() != 0 {
 					t.Fatalf("fenced Service judged or wrote: before=%+v after=%+v required=%d evaluated=%d", seeded, after,
-						f.required.Load(), f.evaluated.Load())
+						f.asked.Load(), f.evaluated.Load())
 				}
 				// Service B judges the in-flight claim under the content it
 				// advanced to, after exactly one confirmation.
@@ -2561,14 +2486,14 @@ func TestOperationalAdmissionChangeDuringEvaluation(t *testing.T) {
 				}
 				c.arrive(t, f, late)
 			}
-			if reason := f.service.qualifyOperationalRetained(ctx, original, f.domain.realm); reason != reliablesubmit.OperationalReasonNone || calls != 1 {
+			if reason := f.service.qualifyOperationalRetained(deliveredBy(ctx, f.domain), original, f.domain.realm); reason != reliablesubmit.OperationalReasonNone || calls != 1 {
 				t.Fatalf("control: an undisturbed evaluation: reason=%d evaluations=%d", reason, calls)
 			}
-			if reason := f.service.qualifyOperationalRetained(ctx, original, f.domain.realm); reason != reliablesubmit.OperationalUnavailable || calls != 2 {
+			if reason := f.service.qualifyOperationalRetained(deliveredBy(ctx, f.domain), original, f.domain.realm); reason != reliablesubmit.OperationalUnavailable || calls != 2 {
 				t.Fatalf("a judgment made before the change was returned: reason=%d evaluations=%d", reason, calls)
 			}
 			// The change is not undone by asking again.
-			if reason := f.service.qualifyOperationalRetained(ctx, original, f.domain.realm); reason != reliablesubmit.OperationalUnavailable || calls != 2 {
+			if reason := f.service.qualifyOperationalRetained(deliveredBy(ctx, f.domain), original, f.domain.realm); reason != reliablesubmit.OperationalUnavailable || calls != 2 {
 				t.Fatalf("a stopped view judged again: reason=%d evaluations=%d", reason, calls)
 			}
 		})
@@ -2576,20 +2501,6 @@ func TestOperationalAdmissionChangeDuringEvaluation(t *testing.T) {
 }
 
 // ---- Outcomes (design 5.6; red-team RT-2) ----
-
-// operationalFutureInputPolicy asks for an input class the retained path
-// cannot supply. No production path can commission it; the test adds it
-// through the proof seam, behind the built-in set of the view, to reach the
-// unsupported-input branch.
-type operationalFutureInputPolicy struct{}
-
-func (operationalFutureInputPolicy) RequiredInputClasses(AdmissionPolicyContext) []AdmissionPolicyInputClass {
-	return []AdmissionPolicyInputClass{"future_input"}
-}
-
-func (operationalFutureInputPolicy) Evaluate(context.Context, AdmissionPolicyContext) AdmissionPolicyDecision {
-	return DenyAdmissionPolicyDecision("unreachable", "unreachable", "unreachable")
-}
 
 // Every cause maps to its value-free reason at a first-effect cut, and none
 // discloses a run or a receipt or changes the claim.
@@ -2623,7 +2534,7 @@ func TestOperationalAdmissionOutcomeMapping(t *testing.T) {
 		{"signer not allowed", denied, through("signer no longer allowed")},
 		{"signer revoked", denied, through("signer revoked")},
 		{"artifact revoked", denied, through("artifact revoked")},
-		{"built-in policy denies", denied, through("configured literal denial")},
+		{"owner policy permits no run", denied, through("owner policy permits no run")},
 		{"retained evidence does not verify under the current verifier", denied, through("changed verifier")},
 		{"verifier key id rotated", denied, func(t *testing.T, f *operationalFixture) arranged {
 			return arranged{operationalProofService(t, f, func(s *Service) { s.provenanceVerifier.keyID = "rotated-provenance-key" }), f.reopen()}
@@ -2654,10 +2565,6 @@ func TestOperationalAdmissionOutcomeMapping(t *testing.T) {
 		}},
 		{"deadline passed", unavailable, func(_ *testing.T, f *operationalFixture) arranged {
 			f.lateClock().Store(true)
-			return arranged{f.service, f.reopen()}
-		}},
-		{"unsupported input", unavailable, func(_ *testing.T, f *operationalFixture) arranged {
-			operationalHooks(f.service).stricter = operationalFutureInputPolicy{}
 			return arranged{f.service, f.reopen()}
 		}},
 		// Integrity: the stored original does not fit the domain reading it.
@@ -2698,11 +2605,11 @@ func TestOperationalAdmissionOutcomeMapping(t *testing.T) {
 			t.Fatal(err)
 		}
 		forged.resolved.provenanceRecord = string(encoded)
-		if reason := f.service.qualifyOperationalRetained(ctx, forged, f.domain.realm); reason != integrity {
+		if reason := f.service.qualifyOperationalRetained(deliveredBy(ctx, f.domain), forged, f.domain.realm); reason != integrity {
 			t.Fatalf("evidence that contradicts the original and no longer verifies: reason=%d, want Integrity", reason)
 		}
 		forged.resolved.provenanceRecord = "{"
-		if reason := f.service.qualifyOperationalRetained(ctx, forged, f.domain.realm); reason != integrity {
+		if reason := f.service.qualifyOperationalRetained(deliveredBy(ctx, f.domain), forged, f.domain.realm); reason != integrity {
 			t.Fatalf("malformed evidence: reason=%d, want Integrity", reason)
 		}
 	})
@@ -2837,7 +2744,7 @@ func TestOperationalAdmissionEntriesWithoutACutReturnStoredFacts(t *testing.T) {
 		}},
 		{"denying", func(t *testing.T, f *operationalFixture) (*Service, func() int) {
 			s, egs := operationalProofServiceWithEGS(t, f, func(s *Service) {
-				configureConfiguredStaticScriptLiteralDenyService(s, "policy-fixture-ok")
+				s.ownerPolicy = runRefusingOwnerPolicy(t)
 			})
 			return s, requests(egs)
 		}},
@@ -3516,24 +3423,15 @@ func TestOperationalAdmissionCancelledCallAnswersCanceled(t *testing.T) {
 	})
 }
 
-// operationalRefusingFromPolicy allows a claim until evaluation number from of
-// one call and refuses it from then on. It stands for rules that refuse a
-// retained claim at one chosen evaluation: the pre-check's, a cut's, or the one
-// after a cut has committed.
-type operationalRefusingFromPolicy struct {
-	evaluations *int
-	from        int
-}
-
-func (operationalRefusingFromPolicy) RequiredInputClasses(AdmissionPolicyContext) []AdmissionPolicyInputClass {
-	return nil
-}
-
-func (p operationalRefusingFromPolicy) Evaluate(context.Context, AdmissionPolicyContext) AdmissionPolicyDecision {
-	if *p.evaluations++; *p.evaluations >= p.from {
-		return DenyAdmissionPolicyDecision("test-refusal", "test-refusal", "refused by the test policy")
+// operationalRefusingFrom permits a claim until evaluation number from of one
+// call and refuses it from then on. It stands for rules that refuse a retained
+// claim at one chosen evaluation: the pre-check's, a cut's, or the one after a
+// cut has committed.
+func operationalRefusingFrom(evaluations *int, from int) func() bool {
+	return func() bool {
+		*evaluations++
+		return *evaluations < from
 	}
-	return AllowAdmissionPolicyDecision()
 }
 
 // A3-2. The admission's own judgment wins over a cancellation. A refusal that
@@ -3558,7 +3456,7 @@ func TestOperationalAdmissionDenialUnderAnEndedContextAnswersDenied(t *testing.T
 				attempt := func(k int, end bool) (*operationalEndedCall, int, operationalHandoffResult, operationalPrestageState) {
 					c := operationalEndableCall(t, start.seed)
 					evaluations := 0
-					operationalHooks(c.f.service).stricter = operationalRefusingFromPolicy{evaluations: &evaluations, from: k}
+					operationalHooks(c.f.service).stricter = operationalRefusingFrom(&evaluations, k)
 					operationalHooks(c.f.service).evaluated = func(allowed bool) {
 						if allowed == (evaluations >= k) {
 							t.Errorf("evaluation %d of a claim refused from evaluation %d: allowed=%t", evaluations, k, allowed)
@@ -3638,11 +3536,11 @@ func TestOperationalAdmissionDenialUnderAnEndedContextAnswersDenied(t *testing.T
 			s.operationalProof = proof
 		})
 		service.confirmOperationalAdmission(context.Background())
-		if reason := service.qualifyOperationalRetained(context.Background(), original, f.domain.realm); reason != reliablesubmit.OperationalDenied {
+		if reason := service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), original, f.domain.realm); reason != reliablesubmit.OperationalDenied {
 			t.Fatalf("control under a live context: reason=%d", reason)
 		}
 		ctx, samples := endingAtSample(t, proof)
-		if reason := service.qualifyOperationalRetained(ctx, original, f.domain.realm); reason != reliablesubmit.OperationalDenied ||
+		if reason := service.qualifyOperationalRetained(deliveredBy(ctx, f.domain), original, f.domain.realm); reason != reliablesubmit.OperationalDenied ||
 			ctx.Err() == nil || *samples == 0 {
 			t.Fatalf("revoked artifact under an ended context: reason=%d ended=%t samples=%d", reason, ctx.Err() != nil, *samples)
 		}
@@ -3661,11 +3559,11 @@ func TestOperationalAdmissionDenialUnderAnEndedContextAnswersDenied(t *testing.T
 		}
 		original.resolved.provenanceRecord = string(changed)
 		f.confirm()
-		if reason := f.service.qualifyOperationalRetained(context.Background(), original, f.domain.realm); reason != reliablesubmit.OperationalDenied {
+		if reason := f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), original, f.domain.realm); reason != reliablesubmit.OperationalDenied {
 			t.Fatalf("control under a live context: reason=%d", reason)
 		}
 		ctx, samples := endingAtSample(t, operationalHooks(f.service))
-		if reason := f.service.qualifyOperationalRetained(ctx, original, f.domain.realm); reason != reliablesubmit.OperationalDenied ||
+		if reason := f.service.qualifyOperationalRetained(deliveredBy(ctx, f.domain), original, f.domain.realm); reason != reliablesubmit.OperationalDenied ||
 			ctx.Err() == nil || *samples == 0 {
 			t.Fatalf("refused seal under an ended context: reason=%d ended=%t samples=%d", reason, ctx.Err() != nil, *samples)
 		}
@@ -3677,7 +3575,7 @@ func TestOperationalAdmissionDenialUnderAnEndedContextAnswersDenied(t *testing.T
 		original := operationalV2Original(t, f)
 		f.confirm()
 		ctx, samples := endingAtSample(t, operationalHooks(f.service))
-		if reason := f.service.qualifyOperationalRetained(ctx, original, f.domain.realm); reason != reliablesubmit.OperationalCanceled ||
+		if reason := f.service.qualifyOperationalRetained(deliveredBy(ctx, f.domain), original, f.domain.realm); reason != reliablesubmit.OperationalCanceled ||
 			ctx.Err() == nil || *samples == 0 {
 			t.Fatalf("allowed claim under an ended context: reason=%d ended=%t samples=%d", reason, ctx.Err() != nil, *samples)
 		}
@@ -4183,11 +4081,10 @@ func TestOperationalAdmissionState(t *testing.T) {
 				c.Verifier.PublicKey[0] ^= 1
 			})},
 			"another policy": {realm.installation, realm.epoch, token, changed(func(c *admissionstate.Content) {
-				c.Policies = append(c.Policies, admissionstate.Policy{ID: string(configuredStaticScriptLiteralDenyPolicyID),
-					Entries: []admissionstate.PolicyEntry{{ID: "added", Literal: "added"}}})
+				c.OwnerPolicy = append(c.OwnerPolicy, ' ')
 			})},
 			"content without a digest": {realm.installation, realm.epoch, token, changed(func(c *admissionstate.Content) {
-				c.Policies = nil
+				c.OwnerPolicy = nil
 			})},
 		} {
 			t.Run(name, func(t *testing.T) {
@@ -4246,7 +4143,7 @@ func TestOperationalAdmissionState(t *testing.T) {
 		}
 		given.Trust.SignerPolicy.AllowedSigners[0] = "written-after-install"
 		given.Verifier.PublicKey[0] ^= 0xff
-		given.Policies[0].ID = "written-after-install"
+		given.OwnerPolicy[0] ^= 0xff
 		if got := operationalViewContent(o.state.Inspect(o.owner).View); !reflect.DeepEqual(got, content) {
 			t.Fatal("a write to the caller's content reached the installed view")
 		}
@@ -4443,151 +4340,16 @@ func operationalServiceWithViewByHand(t *testing.T, realm operationalRealm, toke
 	return owner
 }
 
-// The view holds its policies as plain content, and the set it enforces is
-// built from that content for each judgment. The two directions are exact
-// inverses on every set a Service can commission, and each refuses what the
-// other cannot produce.
-func TestOperationalAdmissionPolicyContent(t *testing.T) {
-	selected := admissionPolicySet{policies: []AdmissionPolicyEvaluator{selectedDestructiveShellCommandPolicy{}}}
-	entries := []configuredStaticScriptLiteralDenyEntry{{id: "rule-1", literal: "rm -rf /"}, {id: "rule-2", literal: "curl | sh"}}
-	both := admissionPolicySet{policies: []AdmissionPolicyEvaluator{selectedDestructiveShellCommandPolicy{},
-		configuredStaticScriptLiteralDenyPolicy{entries: entries}}}
-	t.Run("the mapping covers every field of the built-in policies", func(t *testing.T) {
-		// The content names a policy by its id and its entries by id and
-		// literal. A new field in a built-in policy fails here until the
-		// content, the digest and both directions cover it.
-		for typ, want := range map[reflect.Type][]string{
-			reflect.TypeOf(selectedDestructiveShellCommandPolicy{}):   nil,
-			reflect.TypeOf(configuredStaticScriptLiteralDenyPolicy{}): {"entries"},
-			reflect.TypeOf(configuredStaticScriptLiteralDenyEntry{}):  {"id", "literal"},
-			reflect.TypeOf(admissionPolicySet{}):                      {"policies"},
-		} {
-			var got []string
-			for i := 0; i < typ.NumField(); i++ {
-				got = append(got, typ.Field(i).Name)
-			}
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("%s fields are %v, want %v", typ, got, want)
-			}
-		}
-	})
-	t.Run("round trip", func(t *testing.T) {
-		for name, set := range map[string]admissionPolicySet{"selected": selected, "selected and configured": both} {
-			copied, ok := copyOperationalPolicySet(set)
-			if !ok {
-				t.Fatalf("%s: control: the set cannot be commissioned", name)
-			}
-			content, ok := operationalPolicyContent(copied)
-			if !ok || len(content) != len(set.policies) || content[0].ID != string(selectedDestructiveShellCommandPolicyID) ||
-				content[0].Entries != nil {
-				t.Fatalf("%s: content=%+v ok=%t", name, content, ok)
-			}
-			built, ok := operationalPolicySet(content)
-			if !ok || !reflect.DeepEqual(built, copied) || !operationalPolicyEquals(built, set) {
-				t.Fatalf("%s: the set built from the content is not the set it names: %+v", name, built)
-			}
-			again, ok := operationalPolicyContent(built)
-			if !ok || !reflect.DeepEqual(again, content) {
-				t.Fatalf("%s: the content of the built set differs", name)
-			}
-		}
-		content, _ := operationalPolicyContent(both)
-		want := []admissionstate.Policy{{ID: "execution-substrate.admission.selected-destructive-shell-command/v1"},
-			{ID: "execution-substrate.admission.configured-static-script-literal-deny/v1",
-				Entries: []admissionstate.PolicyEntry{{ID: "rule-1", Literal: "rm -rf /"}, {ID: "rule-2", Literal: "curl | sh"}}}}
-		if !reflect.DeepEqual(content, want) {
-			t.Fatalf("content of the configured set: %+v", content)
-		}
-		// The content does not share the entries of the set, and the built set
-		// does not share those of the content.
-		content[1].Entries[0].Literal = "written"
-		if entries[0].literal != "rm -rf /" {
-			t.Fatal("the content aliases the entries of the set")
-		}
-		built, _ := operationalPolicySet(want)
-		want[1].Entries[1].Literal = "written"
-		if built.policies[1].(configuredStaticScriptLiteralDenyPolicy).entries[1].literal != "curl | sh" {
-			t.Fatal("the built set aliases the entries of the content")
-		}
-	})
-	// The digest of the content taken through the mapping is the golden digest
-	// of the admission state package for the same set, sequence and release
-	// (ESOHADM3, sequence 7).
-	t.Run("the digest through the mapping is the golden digest", func(t *testing.T) {
-		key := make([]byte, 32)
-		for i := range key {
-			key[i] = byte(i + 1)
-		}
-		trust := egscontract.RuntimeTrustPolicy{
-			SignerPolicy:   egscontract.SignerPolicy{AllowedSigners: []string{"signer-a", "signer-b"}, RevokedSigners: []string{"signer-c"}},
-			ArtifactPolicy: egscontract.ArtifactPolicy{RevokedArtifacts: []string{"sha256:" + strings.Repeat("0123456789abcdef", 4)}},
-		}
-		for name, tc := range map[string]struct {
-			set  admissionPolicySet
-			want string
-		}{
-			"selected":                {selected, "a0d7ab4aa48e5811bbfa63622455102b7ce6d1d1b1f9addf67dae5acf7417fae"},
-			"selected and configured": {both, "3094d8dbaee0a1c8997ca5c2d451dcab5c72f488c3f5d845d03601bb145e0a53"},
-		} {
-			policies, ok := operationalPolicyContent(tc.set)
-			// The release of the golden vectors of the admission state package.
-			release := "go\tgo1.26.5\npath\texecution-substrate/cmd/es\nmod\texecution-substrate\t(devel)\t\n" +
-				"dep\tmodernc.org/sqlite\tv1.54.0\th1:0123456789abcdefghijklmnopqrstuvwxyzABCDEFG=\n" +
-				"build\t-trimpath=true\nbuild\tvcs=git\nbuild\tvcs.revision=0123456789abcdef0123456789abcdef01234567\nbuild\tvcs.modified=false\n"
-			digest, digestOK := admissionstate.Digest(admissionstate.Content{Trust: trust, Sequence: 7,
-				Verifier: admissionstate.Verifier{Algorithm: "ed25519", KeyID: "key-1", PublicKey: key}, Policies: policies,
-				Release: release})
-			if !ok || !digestOK || fmt.Sprintf("%x", digest) != tc.want {
-				t.Fatalf("%s: digest=%x, want %s", name, digest, tc.want)
-			}
-		}
-	})
-	t.Run("a set that cannot be named has no content", func(t *testing.T) {
-		for name, set := range map[string]admissionPolicySet{
-			"no policy":                      {},
-			"an unsupported policy":          {policies: []AdmissionPolicyEvaluator{selectedDestructiveShellCommandPolicy{}, &rejectAllPolicy{}}},
-			"a nested set":                   {policies: []AdmissionPolicyEvaluator{selected}},
-			"a pointer to a built-in policy": {policies: []AdmissionPolicyEvaluator{&selectedDestructiveShellCommandPolicy{}}},
-		} {
-			if content, ok := operationalPolicyContent(set); ok || content != nil {
-				t.Fatalf("%s: content=%+v ok=%t", name, content, ok)
-			}
-		}
-	})
-	t.Run("content that no set produces builds no set", func(t *testing.T) {
-		selectedID, configuredID := string(selectedDestructiveShellCommandPolicyID), string(configuredStaticScriptLiteralDenyPolicyID)
-		entry := []admissionstate.PolicyEntry{{ID: "rule", Literal: "literal"}}
-		for name, content := range map[string][]admissionstate.Policy{
-			"no policy list":                                 nil,
-			"empty policy list":                              {},
-			"three policies":                                 {{ID: selectedID}, {ID: configuredID, Entries: entry}, {ID: configuredID, Entries: entry}},
-			"an unknown id":                                  {{ID: selectedID}, {ID: "execution-substrate.admission.unknown/v1", Entries: entry}},
-			"an empty id":                                    {{ID: ""}},
-			"the selected policy with entries":               {{ID: selectedID, Entries: entry}},
-			"the selected policy second":                     {{ID: selectedID}, {ID: selectedID}},
-			"the configured policy first":                    {{ID: configuredID, Entries: entry}},
-			"two configured policies":                        {{ID: configuredID, Entries: entry}, {ID: configuredID, Entries: entry}},
-			"the configured policy without entries":          {{ID: selectedID}, {ID: configuredID}},
-			"the configured policy with an empty entry list": {{ID: selectedID}, {ID: configuredID, Entries: []admissionstate.PolicyEntry{}}},
-		} {
-			if built, ok := operationalPolicySet(content); ok || built.policies != nil {
-				t.Fatalf("%s: built=%+v ok=%t", name, built, ok)
-			}
-		}
-		// Controls: the two shapes a Service can commission.
-		for _, content := range [][]admissionstate.Policy{{{ID: selectedID}}, {{ID: selectedID}, {ID: configuredID, Entries: entry}}} {
-			if built, ok := operationalPolicySet(content); !ok || len(built.policies) != len(content) {
-				t.Fatalf("control: %+v built no set", content)
-			}
-		}
-	})
-	// No Service installs a view whose content builds no set:
-	// operationalAdmissionContent maps the selected set, and the guard lists
-	// the one call of Install. The admission state itself takes any content
-	// that has a digest and a store token naming it, so the qualification
-	// must refuse such a view, and must not evaluate an empty set in its
-	// place. The views here are installed by hand with tokens of the store.
-	t.Run("a view whose content builds no set answers Unavailable", func(t *testing.T) {
+// The view holds the owner's policy as the bytes the owner signed, and the
+// rules it enforces are read from those bytes for each judgment.
+func TestOperationalAdmissionOwnerPolicyContent(t *testing.T) {
+	// No Service installs a view whose policy it cannot read: the Service
+	// opened the policy before, and the guard lists the one call of Install.
+	// The admission state itself takes any content that has a digest and a
+	// store token naming it, so the qualification must refuse such a view, and
+	// must not decide without rules in its place. The views here are installed
+	// by hand with tokens of the store.
+	t.Run("a view whose owner policy cannot be read answers Unavailable", func(t *testing.T) {
 		ctx := context.Background()
 		f := makeOperationalFixture(t, "")
 		f.confirm()
@@ -4599,24 +4361,23 @@ func TestOperationalAdmissionPolicyContent(t *testing.T) {
 			return operationalServiceWithViewByHand(t, realm, token, content, nil)
 		}
 		// Control: the same construction with the commissioned content
-		// qualifies the original, so a refusal below is about the policies.
+		// qualifies the original, so a refusal below is about the policy.
 		control := byHand(t, held.Token(), operationalViewContent(held))
-		if reason := control.qualifyOperationalRetained(ctx, original, realm); reason != reliablesubmit.OperationalReasonNone {
+		if reason := control.qualifyOperationalRetained(deliveredBy(ctx, f.domain), original, realm); reason != reliablesubmit.OperationalReasonNone {
 			t.Fatalf("control: a view installed by hand with the commissioned content: reason=%d", reason)
 		}
-		selectedID, configuredID := string(selectedDestructiveShellCommandPolicyID), string(configuredStaticScriptLiteralDenyPolicyID)
-		entry := []admissionstate.PolicyEntry{{ID: "rule", Literal: "a literal the request does not contain"}}
-		for _, tc := range []struct {
-			name     string
-			policies []admissionstate.Policy
-		}{
-			{"a policy this release does not know", []admissionstate.Policy{{ID: "execution-substrate.admission.unknown/v1"}}},
-			{"the configured policy without the selected one", []admissionstate.Policy{{ID: configuredID, Entries: entry}}},
-			{"a third policy", []admissionstate.Policy{{ID: selectedID}, {ID: configuredID, Entries: entry}, {ID: configuredID, Entries: entry}}},
+		readable := operationalViewContent(held).OwnerPolicy
+		for name, document := range map[string][]byte{
+			"no document":                []byte("no document"),
+			"a document with more in it": append(bytes.Clone(readable), '\n'),
+			"rules that do not compile":  bytes.Replace(readable, []byte("permit ("), []byte("permits ("), 1),
 		} {
-			t.Run(tc.name, func(t *testing.T) {
+			t.Run(name, func(t *testing.T) {
+				if bytes.Equal(document, readable) {
+					t.Fatal("control: the document is the readable one")
+				}
 				content := operationalViewContent(held)
-				content.Policies = tc.policies
+				content.OwnerPolicy = document
 				digest, ok := admissionstate.Digest(content)
 				if !ok {
 					t.Fatal("control: the content has no digest, so no view could hold it")
@@ -4627,34 +4388,25 @@ func TestOperationalAdmissionPolicyContent(t *testing.T) {
 					t.Fatalf("the store did not advance to the content: %v", err)
 				}
 				owner := byHand(t, token, content)
-				if _, built := operationalPolicySet(operationalInstalledView(owner).Policies()); built {
-					t.Fatal("control: the installed content builds a set")
-				}
-				if reason := owner.qualifyOperationalRetained(ctx, original, realm); reason != reliablesubmit.OperationalUnavailable {
+				if reason := owner.qualifyOperationalRetained(deliveredBy(ctx, f.domain), original, realm); reason != reliablesubmit.OperationalUnavailable {
 					t.Fatalf("reason=%d, want Unavailable", reason)
 				}
 			})
 		}
 	})
-	// The test seam stricter is evaluated behind the built-in set of the view.
-	// It can refuse what the set allows. It cannot allow what the set refuses:
-	// a view whose configured policy denies the request answers Denied whether
-	// or not a seam that allows everything is installed with it.
-	t.Run("the stricter seam cannot allow what the built-in set refuses", func(t *testing.T) {
+	// The test seam stricter is asked after the owner's rules. It can refuse
+	// what they permit. It cannot permit what they refuse: a view whose rules
+	// permit no run answers Denied whether or not a seam that allows
+	// everything is installed with it.
+	t.Run("the stricter seam cannot permit what the owner's rules refuse", func(t *testing.T) {
 		ctx := context.Background()
 		f := makeOperationalFixture(t, "")
 		f.confirm()
 		original := operationalV2Original(t, f)
 		realm := f.domain.realm
 		held := operationalInstalledView(f.service)
-		// The literal is one the script of the fixture contains; the control
-		// without a seam below shows that the set refuses it.
 		content := operationalViewContent(held)
-		content.Policies = []admissionstate.Policy{{ID: string(selectedDestructiveShellCommandPolicyID)},
-			{ID: string(configuredStaticScriptLiteralDenyPolicyID), Entries: []admissionstate.PolicyEntry{{ID: "rule", Literal: "policy-fixture-ok"}}}}
-		if _, built := operationalPolicySet(content.Policies); !built {
-			t.Fatal("control: the content builds no set")
-		}
+		content.OwnerPolicy = runRefusingOwnerPolicy(t).Document
 		digest, ok := admissionstate.Digest(content)
 		if !ok {
 			t.Fatal("control: the content has no digest")
@@ -4665,51 +4417,36 @@ func TestOperationalAdmissionPolicyContent(t *testing.T) {
 			t.Fatalf("the store did not advance to the content: %v", err)
 		}
 		evaluations := 0
-		allowing := operationalRefusingFromPolicy{evaluations: &evaluations, from: 1 << 30}
+		allowing := operationalRefusingFrom(&evaluations, 1<<30)
 		// Controls: the commissioned content with the allowing seam qualifies
 		// the original and asks the seam, and with a refusing seam it does not
 		// qualify.
 		if reason := operationalServiceWithViewByHand(t, realm, held.Token(), operationalViewContent(held),
-			&operationalAdmissionProofHooks{stricter: allowing}).qualifyOperationalRetained(ctx, original, realm); reason != reliablesubmit.OperationalReasonNone || evaluations != 1 {
-			t.Fatalf("control: an allowing seam behind a set that allows: reason=%d evaluations=%d", reason, evaluations)
+			&operationalAdmissionProofHooks{stricter: allowing}).qualifyOperationalRetained(deliveredBy(ctx, f.domain), original, realm); reason != reliablesubmit.OperationalReasonNone || evaluations != 1 {
+			t.Fatalf("control: an allowing seam behind rules that permit: reason=%d evaluations=%d", reason, evaluations)
 		}
 		refusals := 0
 		if reason := operationalServiceWithViewByHand(t, realm, held.Token(), operationalViewContent(held),
-			&operationalAdmissionProofHooks{stricter: operationalRefusingFromPolicy{evaluations: &refusals, from: 1}}).qualifyOperationalRetained(ctx, original, realm); reason != reliablesubmit.OperationalDenied || refusals != 1 {
-			t.Fatalf("control: a refusing seam behind a set that allows: reason=%d evaluations=%d", reason, refusals)
+			&operationalAdmissionProofHooks{stricter: operationalRefusingFrom(&refusals, 1)}).qualifyOperationalRetained(deliveredBy(ctx, f.domain), original, realm); reason != reliablesubmit.OperationalDenied || refusals != 1 {
+			t.Fatalf("control: a refusing seam behind rules that permit: reason=%d evaluations=%d", reason, refusals)
 		}
-		if reason := operationalServiceWithViewByHand(t, realm, token, content, nil).qualifyOperationalRetained(ctx, original, realm); reason != reliablesubmit.OperationalDenied {
-			t.Fatalf("control: the built-in set alone: reason=%d, want Denied", reason)
+		if reason := operationalServiceWithViewByHand(t, realm, token, content, nil).qualifyOperationalRetained(deliveredBy(ctx, f.domain), original, realm); reason != reliablesubmit.OperationalDenied {
+			t.Fatalf("control: the owner's rules alone: reason=%d, want Denied", reason)
 		}
 		evaluations = 0
 		if reason := operationalServiceWithViewByHand(t, realm, token, content,
-			&operationalAdmissionProofHooks{stricter: allowing}).qualifyOperationalRetained(ctx, original, realm); reason != reliablesubmit.OperationalDenied {
-			t.Fatalf("an allowing seam behind a set that refuses: reason=%d, want Denied", reason)
+			&operationalAdmissionProofHooks{stricter: allowing}).qualifyOperationalRetained(deliveredBy(ctx, f.domain), original, realm); reason != reliablesubmit.OperationalDenied {
+			t.Fatalf("an allowing seam behind rules that refuse: reason=%d, want Denied", reason)
 		}
-		// The set stops at its first refusal, so the seam is not asked.
 		if evaluations != 0 {
-			t.Fatalf("the seam was asked %d times after the built-in set refused", evaluations)
+			t.Fatalf("the seam was asked %d times after the owner's rules refused", evaluations)
 		}
 	})
-	// The admission state copies the content it installs. The steps before
-	// it copy too, so the set that is compared and the content that is named
-	// by the digest cannot change under a writer to the Service's own values.
-	// These copies are tested here on their own, because the copy at install
-	// would hide the loss of any one of them.
-	t.Run("each step before the install hands on a copy", func(t *testing.T) {
-		source := []configuredStaticScriptLiteralDenyEntry{{id: "rule-1", literal: "rm -rf /"}}
-		given := admissionPolicySet{policies: []AdmissionPolicyEvaluator{selectedDestructiveShellCommandPolicy{},
-			configuredStaticScriptLiteralDenyPolicy{entries: source}}}
-		copied, ok := copyOperationalPolicySet(given)
-		if !ok {
-			t.Fatal("control: the set was not copied")
-		}
-		source[0] = configuredStaticScriptLiteralDenyEntry{id: "written-after-the-copy", literal: "written-after-the-copy"}
-		if got := copied.policies[1].(configuredStaticScriptLiteralDenyPolicy).entries; len(got) != 1 ||
-			got[0] != (configuredStaticScriptLiteralDenyEntry{id: "rule-1", literal: "rm -rf /"}) {
-			t.Fatalf("the copied set shares its entries with the set it was copied from: %+v", got)
-		}
-
+	// The admission state copies the content it installs. The step before it
+	// copies too, so the content that the digest names cannot change under a
+	// writer to the Service's own values. That copy is tested here on its own,
+	// because the copy at install would hide its loss.
+	t.Run("the step before the install hands on a copy", func(t *testing.T) {
 		f := makeOperationalFixture(t, "")
 		service, _ := operationalUncommissionedService(t, f, nil)
 		content, digest, ok := operationalContentUnder(service, 1)
@@ -4718,11 +4455,13 @@ func TestOperationalAdmissionPolicyContent(t *testing.T) {
 		}
 		key := bytes.Clone(service.provenanceVerifier.publicKey)
 		signers := append([]string(nil), service.trustModel.SignerPolicy.AllowedSigners...)
+		document := bytes.Clone(service.ownerPolicy.Document)
+		content.OwnerPolicy[0] ^= 0xff
 		content.Verifier.PublicKey[0] ^= 0xff
 		content.Trust.SignerPolicy.AllowedSigners[0] = "written-after-the-copy"
-		if !bytes.Equal(service.provenanceVerifier.publicKey, key) ||
+		if !bytes.Equal(service.provenanceVerifier.publicKey, key) || !bytes.Equal(service.ownerPolicy.Document, document) ||
 			!reflect.DeepEqual(service.trustModel.SignerPolicy.AllowedSigners, signers) {
-			t.Fatal("the content shares memory with the verifier or the trust model of the Service")
+			t.Fatal("the content shares memory with the verifier, the owner policy or the trust model of the Service")
 		}
 		if again, sameDigest, ok := operationalContentUnder(service, 1); !ok || sameDigest != digest ||
 			reflect.DeepEqual(again, content) {

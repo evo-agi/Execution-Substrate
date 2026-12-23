@@ -568,8 +568,8 @@ func TestOperationalHandoffJobNamesTheClaimCallerAsRunSubmitter(t *testing.T) {
 func submittedJobMeta(t *testing.T, ctx context.Context) map[string]string {
 	t.Helper()
 	fixture := newPreparedArtifactFixture(t)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	fixture.evidence.Claims.Admission.Execution.Access.NetworkAccess = false

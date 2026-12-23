@@ -25,6 +25,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/es/ownerpolicy"
 	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/knownkeys"
 )
@@ -737,14 +738,14 @@ func newExecutionRootStartupTestConfig(t *testing.T, stagingRoot string, results
 
 func TestPreparedAdmissionOrdinaryFormattingAndJSONPrivacy(t *testing.T) {
 	prepared := preparedAdmission{
-		admittedRequest:             PrepareRequest{SchemaVersion: "private-schema"},
-		result:                      PrepareResult{Success: true},
-		artifact:                    preparedArtifact{payloadDigest: "private-payload"},
-		workloadVaultPlan:           esconfig.ResolvedWorkloadVaultAuthPlan{Address: "https://private-vault.invalid"},
-		workloadZoneVaultConfigRef:  runtimeconfig.WorkloadZoneVaultConfigRef{Digest: labeledDigest("91")},
-		trustModel:                  egscontract.RuntimeTrustPolicy{SignerPolicy: egscontract.SignerPolicy{AllowedSigners: []string{"private-signer"}}},
-		policyPayloadBytes:          []byte("private-bytes"),
-		policyPayloadBytesAvailable: true,
+		admittedRequest:            PrepareRequest{SchemaVersion: "private-schema"},
+		result:                     PrepareResult{Success: true},
+		artifact:                   preparedArtifact{payloadDigest: "private-payload"},
+		workloadVaultPlan:          esconfig.ResolvedWorkloadVaultAuthPlan{Address: "https://private-vault.invalid"},
+		workloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{Digest: labeledDigest("91")},
+		trustModel:                 egscontract.RuntimeTrustPolicy{SignerPolicy: egscontract.SignerPolicy{AllowedSigners: []string{"private-signer"}}},
+		ownerRun:                   ownerpolicy.Run{Caller: "private-caller"},
+		payloadBytes:               []byte("private-bytes"),
 	}
 
 	values := []any{prepared, &prepared, any(prepared), any(&prepared)}
