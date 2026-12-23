@@ -98,6 +98,27 @@ func TestReplayCustodyNestedFormatLiteralGolden(t *testing.T) {
 	}
 }
 
+// Every material a stored original describes is present (1) or, for a folder's
+// content, inapplicable (2). No material is optional, so 0, once "absent", is
+// refused like any other value.
+func TestReplayMaterialDescriptorStates(t *testing.T) {
+	for state := range 256 {
+		descriptor := make([]byte, 41)
+		descriptor[0] = byte(state)
+		err := (&replayStructure{}).scalar(replayField{id: 1, state: 1, value: descriptor}, 'd', 41, false)
+		if accepted := state == 1 || state == 2; (err == nil) != accepted {
+			t.Errorf("descriptor state %d: error %v", state, err)
+		}
+	}
+	for _, at := range []int{1, 8, 9, 40} {
+		descriptor := make([]byte, 41)
+		descriptor[0], descriptor[at] = 2, 1
+		if err := (&replayStructure{}).scalar(replayField{id: 1, state: 1, value: descriptor}, 'd', 41, false); err == nil {
+			t.Errorf("an inapplicable descriptor with a length or digest (byte %d) is accepted", at)
+		}
+	}
+}
+
 func TestReplayCustodyMountAuthorityFraming(t *testing.T) {
 	mount, err := encodeReplayObject([]replayField{
 		{id: 1, state: 1, value: []byte("a")},

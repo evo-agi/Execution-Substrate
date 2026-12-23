@@ -305,7 +305,7 @@ func (e *privateReplayEncoder) material(material resolvedExecutionMaterial) []by
 }
 
 func (e *privateReplayEncoder) descriptor(d bindingMaterialDescriptor) []byte {
-	if d.state > 2 || d.length < 0 {
+	if d.state != bindingStatePresent && d.state != bindingStateInapplicable || d.length < 0 {
 		e.err = errPrivateReplayInvalidDelivery
 		return nil
 	}
