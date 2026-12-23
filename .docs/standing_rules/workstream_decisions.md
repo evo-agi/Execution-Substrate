@@ -231,13 +231,15 @@ Current bounded decision status for Milestone 2C.1:
     record never says that a run is waiting or running, holds no history of
     states and no list of attempts, and starts, retries, moves and stops
     nothing. The runtime stays the authority on a run that it holds.
-  - ES reads it to answer about a run and to decide who may ask, never to admit
-    or refuse a request or to answer a resent submit.
+  - ES reads it to answer about a run, to decide who may ask, and to tell whether
+    a `cancel` still has anything to stop, never to admit or refuse a request or
+    to answer a resent submit.
   - It is separate from the record of admission decisions (Workstream D
     decision record): that one says what ES decided about a request, this one
     where a run went and how it ended.
   - ES keeps a finished run's result and log for 30 days, a time that the owner
-    can change, and then deletes them. The record stays.
+    can change, and then deletes them, with the run's own result files in the
+    staging folder and nothing else there. The record stays.
   - Whether the owner may read every run through ES, and the names in the record
     and in the answers, are open, and the owner decides them.
 - ES admission composition remains limited to caller auth/allowlist plus ARS

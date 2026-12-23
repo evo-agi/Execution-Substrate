@@ -25,7 +25,10 @@ successful, absent, conflicting, or failed.
 Automatic whole-run-root reclamation is not implemented. Governed staging
 reclamation is an ES-owned `Reopened redesign seam`. It must address disk and
 capacity pressure, sensitive-material residence, and operator burden without
-deriving deletion authority from lifecycle or result facts.
+deriving deletion authority from lifecycle or result facts. One exception is
+accepted and not implemented: the
+[run record](../execution_lifecycle/run_record.md), section 9, deletes a finished
+run's own result files there once the time that the owner set for them is over.
 
 ## Historical v1 treatment
 

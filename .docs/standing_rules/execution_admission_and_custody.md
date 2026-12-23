@@ -639,6 +639,13 @@ by themselves prove the later Nomad/Docker host mount, and captured in-memory
 bytes are not durable replay custody. Image tags do not prove immutable image
 content. One Nomad registration per unkeyed Submit does not deduplicate retries.
 
+One narrow exception is accepted and not implemented, to this rule and to every
+page that repeats it: once the time that the owner set for a finished run's
+result is over, ES deletes that run's own result files in the staging folder,
+under the conditions of the [run record](../execution_lifecycle/run_record.md),
+section 9. The right to delete comes from that time, not from the end of the run
+or from its result. Everything else of a run root stays retained.
+
 **Acceptance boundaries selected on 2026-11-13:** the development-qualified
 source foundation above is an evidence disposition for the exact authenticated
 implementation and selected observations. It is not final product acceptance,
@@ -876,7 +883,9 @@ following bounded slice rules without beginning the later semantic-plan repair:
 - Retained staging increases disk use, sensitive-material residence, capacity
   pressure, and operator burden. Automatic whole-run-root reclamation is not
   implemented; future reclamation requires a separately governed ES-owned
-  design and cannot be inferred from lifecycle or retained-result facts.
+  design and cannot be inferred from lifecycle or retained-result facts. The one
+  accepted exception, not implemented, is a finished run's own result files
+  ([run record](../execution_lifecycle/run_record.md), section 9).
 - Retained-result publication constructs, validates, normalizes, and syncs a
   complete temporary bundle, then publishes it with the existing platform
   no-replace rename primitive. A conflict is idempotent success only after the

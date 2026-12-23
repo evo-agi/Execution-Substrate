@@ -291,7 +291,9 @@ This is intentionally not a general output platform. It does not create callback
   success, failure, cancellation, loss, ambiguity, unknown provider evidence,
   and result-publication success, absence, conflict, or failure grant no
   staging deletion authority, and the current slice attempts no whole-run-root
-  cleanup.
+  cleanup. One exception is accepted and not implemented: the
+  [run record](run_record.md), section 9, deletes a finished run's own result
+  files there once the time that the owner set for them is over.
 - Retained result bundles are ES-owned opaque output artifacts, not durable lifecycle records or orchestration state.
 
 ## 7. Bounded slice rules

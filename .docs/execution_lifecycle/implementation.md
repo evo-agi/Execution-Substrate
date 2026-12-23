@@ -1105,7 +1105,7 @@ How Docker appears in the implementation:
 - Retention is idempotent and safe across repeated `status`, `logs`, and `result` calls.
 - Result bundles are opaque to ES; ES does not parse workload-authored files for Control Plane semantics.
 - Result outcome evidence does not include host paths, archive entry lists, payload interpretation, or provider terminal proof when the request can be served from an already retained bundle without runtime lookup.
-- Result retention and staging retention are independent; result behavior never authorizes staging deletion.
+- Result retention and staging retention are independent; result behavior never authorizes staging deletion. One exception is accepted and not implemented: the [run record](run_record.md), section 9, deletes a finished run's own result files there once the time that the owner set for them is over.
 
 **Current simplification**
 
