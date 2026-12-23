@@ -514,6 +514,10 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 // ownerPolicyMentions is what the documents say in passing about the owner
 // policy and the payload check, by document.
 var ownerPolicyMentions = map[string][]string{
+	"README.md": {
+		"ES then asks the owner's own rules, which the owner has signed, whether this caller may run this package with these limits, network access and mounts. What no rule permits is refused. " +
+			"`prepare` runs these checks, except those of a mounted artifact, without starting anything; `submit` runs them all and then hands the run off.",
+	},
 	".docs/execution_lifecycle/contracts.md": {
 		"C6 is ES's admission policy.",
 		"It is not CP prompt parsing, CP workspace parsing, CP package grammar, decoded workspace archive inspection, binary payload inspection, retained bundle scanning, support-bundle scanning, raw log scanning, model-output scanning, or generated-artifact scanning, and a script that passes has not been found safe.",

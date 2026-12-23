@@ -51,8 +51,11 @@ itself. [Components](#components) below says what each part does.
    and its evidence from ARS and checks them against the signed runtime trust
    that EGS publishes. ES asks EGS for that trust at each admission, so a
    revocation applies to the next request. Missing or
-   corrupt evidence means the request is refused. `prepare` runs these checks without starting anything; `submit`
-   runs them and then hands the run off.
+   corrupt evidence means the request is refused. ES then asks the owner's own
+   rules, which the owner has signed, whether this caller may run this package
+   with these limits, network access and mounts. What no rule permits is
+   refused. `prepare` runs these checks, except those of a mounted artifact,
+   without starting anything; `submit` runs them all and then hands the run off.
 3. **Run.** ES submits a job to Nomad, which starts the workload in a Docker
    container. A workload that needs secrets gets an identity from SPIRE and
    logs in to Vault itself, so ES does not handle the workload's tokens or
