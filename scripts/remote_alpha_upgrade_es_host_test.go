@@ -257,6 +257,11 @@ nomad_up() {
     [[ "$args" == *" --proto =http "* ]] || { echo "curl: plain-HTTP request without --proto =http" >&2; exit 1; }
   fi
 }
+# ES and AGS answer only with the operator's certificate from healthcheck.env.
+health_tls() {
+  [[ "$args" == *" --cacert /etc/execution-substrate/tls/ca.pem --cert /etc/x/operator.pem --key /etc/x/operator-key.pem "* ]] || \
+    { echo "curl: (56) Recv failure: Connection reset by peer" >&2; exit 56; }
+}
 case "$url" in
   http://127.0.0.1:4646/v1/status/leader|https://127.0.0.1:4646/v1/status/leader)
     nomad_up
@@ -273,6 +278,7 @@ case "$url" in
     if [[ ! -e "$s/locked" ]]; then code=400; body='ACL support disabled'
     elif [[ ! -e "$s/anonymous-policy" ]]; then code=404; body='ACL policy not found'; fi ;;
   https://127.0.0.1:8445/*)
+    health_tls
     { [[ -e "$s/inactive-es" ]] || [[ -e "$s/unhealthy" ]]; } && refuse
     # ES answers /health with 200 also while it is not ready: es-health-body
     # holds the answer, and es-health-body-over-https the answer while Nomad
@@ -287,6 +293,7 @@ case "$url" in
     # es-contract-code holds another status for ES's contract alone.
     if [[ "$url" == */v1/executions:contract && -e "$s/es-contract-code" ]]; then code="$(cat "$s/es-contract-code")"; fi ;;
   https://127.0.0.1:8444/*)
+    health_tls
     [[ -e "$s/unhealthy" ]] && refuse
     if [[ "$url" == */health ]]; then
       body='{"status":"healthy","ready":true}'
