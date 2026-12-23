@@ -95,9 +95,10 @@ runtime, IM readiness, sudo readiness, TLS correctness, or governed execution.
 Remote Supported-Host Alpha is the current host/operator reading of
 Milestone 1: Least-Privilege Runtime/Security Boundary Closeout.
 
-Archived v1 evidence records an earlier `es.service` posture of `User=es`,
-`Group=es`, `UMask=0027` and bounded checks from that exercise. It is not a
-current invariant or current host-readiness assertion.
+A supported host runs `es.service` as `User=es`, `Group=es`, `UMask=0027`.
+The ES upgrade refuses a host where the service runs as another user.
+Archived v1 evidence records bounded checks from an earlier hardening
+exercise. Those records are no proof that a given host is ready.
 
 Do not call this milestone `rootless everything` or full ES/runtime de-root.
 
