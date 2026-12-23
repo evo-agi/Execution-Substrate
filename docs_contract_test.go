@@ -923,7 +923,9 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"Another step fails when `gofmt -l .` names a file or exits with an error, so every Go file of the repository, whatever its build constraints, has to be as `gofmt` of that Go version writes it",
 		"Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256 values, and pulls the container images that the tests run by reviewed digest",
 		"It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker official images on Amazon ECR Public, which serves them under the same digests, and tags each with the name that the tests use",
-		"ECR Public takes one pull a second from a client that has not signed in, so a pull that fails waits and tries again, five tries in all",
+		"When ECR Public refuses a pull, the step asks `mirror.gcr.io/library`, Google's cache of Docker Hub images, for the same digest",
+		"When both refuse, it waits and tries again, five tries in all",
+		"Docker checks what it receives against the digest, so neither registry can serve other content",
 		"It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin file that the test of the SPIRE agent script also checks its SPIRE against",
 		"The step reads that file as text and refuses it when any line is not a SHA-256, two spaces and a file name, or when not exactly one line is for the SPIRE file; an `es/app` test runs the step's lines on whole and on broken pin files",
 		"So the `es/app` integration tests that start a Nomad agent with the Docker driver, and the tests of the Remote Alpha scripts that run Vault and SPIRE, run on that runner",
@@ -1027,17 +1029,20 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"echo \"$3  $tools/download/$2\" | sha256sum --check --strict",
 		"run: nomad version && vault version",
 		// The whole function that pulls each test image: by its digest, from
-		// the registry that the baseline doc names, tagged as the tests name
-		// it, with the five tries that the doc states.
+		// the two registries that the baseline doc names, in that order,
+		// tagged as the tests name it, with the five tries that the doc
+		// states.
 		"\n          pull() {\n"+
-			"            local image=\"public.ecr.aws/docker/library/$1@$2\" delay\n"+
+			"            local delay registry\n"+
 			"            for delay in 3 6 12 24 0; do\n"+
-			"              if docker pull --quiet \"$image\"; then\n"+
-			"                docker tag \"$image\" \"$1:$3\"\n"+
-			"                return 0\n"+
-			"              fi\n"+
+			"              for registry in public.ecr.aws/docker/library mirror.gcr.io/library; do\n"+
+			"                if docker pull --quiet \"$registry/$1@$2\"; then\n"+
+			"                  docker tag \"$registry/$1@$2\" \"$1:$3\"\n"+
+			"                  return 0\n"+
+			"                fi\n"+
+			"              done\n"+
 			"              if [ \"$delay\" -eq 0 ]; then\n"+
-			"                echo \"::error::could not pull $image in five tries\" >&2\n"+
+			"                echo \"::error::could not pull $1@$2 from either registry in five tries\" >&2\n"+
 			"                return 1\n"+
 			"              fi\n"+
 			"              sleep \"$delay\"\n"+
