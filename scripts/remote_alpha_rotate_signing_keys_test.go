@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -28,6 +29,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/knownkeys"
+	"execution-substrate/internal/testports"
 )
 
 const (
@@ -187,7 +189,6 @@ listen() {
   [[ -e "$s/listen-delay-$1" ]] && delay=$(cat "$s/listen-delay-$1")
   python3 -I -c '
 import socket, sys, time
-time.sleep(float(sys.argv[2]))
 deadline = time.monotonic() + 5
 while True:
     s = socket.socket()
@@ -200,6 +201,7 @@ while True:
         if time.monotonic() > deadline:
             raise
         time.sleep(0.02)
+time.sleep(float(sys.argv[2]))
 s.listen(64)
 time.sleep(3600)
 ' "$port" "$delay" </dev/null >/dev/null 2>&1 &
@@ -351,16 +353,6 @@ var rotationConfigPaths = map[string]string{
 	"es":  "etc/execution-substrate/es.json",
 }
 
-func freeLocalPort(t *testing.T) int {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
-}
-
 // newRotationHost is the box as the read-only check of 2026-11-27 found it:
 // AGS, EGS and ES on the keys of the example configurations, each config
 // root:<service> 0640 (under the test, the test user and its group stand in
@@ -381,7 +373,7 @@ func newRotationHost(t *testing.T) *rotationHost {
 	if err := os.Chmod(filepath.Join(h.root, "var/lib/ars"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	ports := map[string]int{"ars": freeLocalPort(t), "egs": freeLocalPort(t)}
+	ports := map[string]int{"ars": testports.Reserve(t, testports.Scripts), "egs": testports.Reserve(t, testports.Scripts)}
 	for name, path := range rotationConfigPaths {
 		data, err := os.ReadFile(repoPath(".examples/config/" + name + ".json"))
 		if err != nil {
@@ -414,7 +406,12 @@ func newRotationHost(t *testing.T) *rotationHost {
 			t.Fatal(err)
 		}
 	}
-	t.Cleanup(h.stopListeners)
+	t.Cleanup(func() {
+		h.stopListeners()
+		for _, port := range ports {
+			testports.Release(t, testports.Scripts, port)
+		}
+	})
 	for unit, port := range ports {
 		if err := os.WriteFile(filepath.Join(h.state, "port-"+unit), []byte(strconv.Itoa(port)), 0o644); err != nil {
 			t.Fatal(err)
@@ -477,6 +474,57 @@ func (h *rotationHost) waitAccepting(unit string, want bool) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// listenWithoutReuse tries to bind port on 127.0.0.1 with SO_REUSEADDR
+// cleared, so that it fails while the stand-in holds the port bound without
+// listening.
+func listenWithoutReuse(t *testing.T, port int) (net.Listener, error) {
+	t.Helper()
+	var sockErr error
+	config := net.ListenConfig{Control: func(_, _ string, conn syscall.RawConn) error {
+		if err := conn.Control(func(fd uintptr) {
+			sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 0)
+		}); err != nil {
+			return err
+		}
+		return sockErr
+	}}
+	return config.Listen(context.Background(), "tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+}
+
+// TestSigningKeyRotationDelayedStandInBindsItsPortBeforeWaiting: a stand-in
+// told to delay its listen binds its port at once, refuses connections while
+// it waits, and accepts them once the delay is over.
+func TestSigningKeyRotationDelayedStandInBindsItsPortBeforeWaiting(t *testing.T) {
+	h := newRotationHost(t)
+	h.markWith("listen-delay-egs", "3")
+	restart := exec.Command(filepath.Join(h.bin, "systemctl"), "restart", "egs")
+	restart.Dir = h.state
+	if out, err := restart.CombinedOutput(); err != nil {
+		t.Fatalf("restart the egs stand-in: %v %s", err, out)
+	}
+	port := h.port("egs")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		listener, err := listenWithoutReuse(t, port)
+		if err == nil {
+			listener.Close()
+			if time.Now().After(deadline) {
+				t.Fatal("the delayed egs stand-in did not bind its port before it listened")
+			}
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		if !strings.Contains(err.Error(), "address already in use") {
+			t.Fatalf("bind 127.0.0.1:%d while the delayed egs stand-in waits: %v", port, err)
+		}
+		break
+	}
+	if h.accepting("egs") {
+		t.Fatal("the delayed egs stand-in accepts connections before its delay ended")
+	}
+	h.waitAccepting("egs", true)
 }
 
 // fakeOpenSSL installs the fake openssl, making keys from seedHex when it
