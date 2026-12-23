@@ -862,8 +862,11 @@ following bounded slice rules without beginning the later semantic-plan repair:
 - A mount target is at most 1,024 bytes long, in names of at most 255 bytes.
   One `argv` element, and one environment key with its equals sign and value,
   is at most 131,071 bytes, the most Linux starts a program with.
-- ES stops staging and checking once the request has ended, and then starts no
-  run.
+- ES stops staging and checking once a Submit has ended, and then starts no run.
+  A Submit ends when its caller leaves or sends more on the connection, and at
+  four fifths of `http.write_timeout_seconds`, so ES sends no run to Nomad once
+  it can tell that the caller will not get the answer.
+- `invocation.output_id` is at most 256 bytes long.
 - Runtime-support capture is limited to one stable no-follow regular file of at
   most 32 MiB. Normalized Vault and selected system CA inputs are each limited
   to 256 KiB; the combined bundle is limited to 524,289 bytes.

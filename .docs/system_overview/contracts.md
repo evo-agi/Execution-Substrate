@@ -274,8 +274,10 @@ route, stays with each service and is described in that service's section.
 ### Ownership boundary
 
 - `internal/callerauth` owns caller authentication only, including the
-  namespace issuer rule. It does not own any allowlist, route, policy
-  decision, or service grammar, nor which bindings a service configures.
+  namespace issuer rule, and, because it alone reads ES's accepted
+  connections, tells ES when a caller sends more before its request is
+  answered. It does not own any allowlist, route, policy decision, or service
+  grammar, nor which bindings a service configures.
 - `internal/callerallowlist` owns only the shape of a valid path prefix and
   the prefix match that ARS, AGS, and ES share. It owns no allowlist content
   and no route: which prefixes each of those services configures, and which
@@ -1320,15 +1322,16 @@ Its signed `trust_model` shape:
   to each Prepare and twice to each Submit. The write timeout runs from the
   moment ES has read the request headers, so a caller that sends its whole
   request at once receives the 503 of a hung first read, or `GET /health` its
-  answer, before the write timeout closes the connection. A caller whose
-  request body arrives later than the write timeout minus that wait after its
-  headers (1 s with 5 s for both), and within the read timeout, gets no answer
-  while EGS hangs. A Submit's second read comes after its calls to ARS and
-  Nomad and its staging, so when those and the wait together pass the write
-  timeout, the caller gets no answer while EGS hangs; ES has then sent Nomad
-  no job. The keyed handoff's own trust reads, the confirmation of a
-  delivery and the read that creates its admission view, wait for the EGS
-  timeout only; that path has no caller yet.
+  answer, before the write timeout closes the connection. A caller of Prepare
+  whose request body arrives later than the write timeout minus that wait
+  after its headers (1 s with 5 s for both), and within the read timeout, gets
+  no answer while EGS hangs. A Submit as a whole ends at four fifths of the
+  write timeout after its headers
+  (`.docs/execution_lifecycle/contracts.md`, section 6), which ends either of
+  its reads sooner, so its caller gets the 503 also after a late body and in a
+  hung second read; ES has then sent Nomad no job. The keyed handoff's own
+  trust reads, the confirmation of a delivery and the read that creates its
+  admission view, wait for the EGS timeout only; that path has no caller yet.
 - Limits of this rule: the floor holds only while the installation database
   holds it. A database restored from a copy holds the floor of that copy,
   and a new one starts from the floor it is given, so after a loss or a

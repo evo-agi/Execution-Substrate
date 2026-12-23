@@ -129,6 +129,7 @@ func TestRuntimeMountArchiveCountsEveryFileAndFolderItCreates(t *testing.T) {
 		{name: "one file", entries: []runtimeMountArchiveEntry{mountFile("a")}, want: 1},
 		{name: "one folder", entries: []runtimeMountArchiveEntry{mountDirectory("a")}, want: 1},
 		{name: "folders named only by a path", entries: []runtimeMountArchiveEntry{mountFile("a/b/c")}, want: 3},
+		{name: "folders named only by a folder's path", entries: []runtimeMountArchiveEntry{mountDirectory("a/b/c")}, want: 3},
 		{name: "folders named before their file", entries: []runtimeMountArchiveEntry{mountDirectory("a"), mountDirectory("a/b"), mountFile("a/b/c")}, want: 3},
 		{name: "first folder named, second not", entries: []runtimeMountArchiveEntry{mountDirectory("a"), mountFile("a/b/c")}, want: 3},
 		{name: "second file in a folder named only by a path", entries: []runtimeMountArchiveEntry{mountFile("a/b/c"), mountFile("a/b/d")}, want: 4},
@@ -391,6 +392,8 @@ func TestRuntimeMountTargetLengthLimits(t *testing.T) {
 	for _, test := range []struct{ name, target, want string }{
 		{name: "1024 bytes", target: target(1024)},
 		{name: "1025 bytes", target: target(1025), want: mountTargetTooLongText},
+		{name: "1024 bytes in fewer letters", target: target(1022) + "é"},
+		{name: "1025 bytes in 1024 letters", target: target(1023) + "é", want: mountTargetTooLongText},
 		{name: "last name of 255 bytes", target: named(255)},
 		{name: "last name of 256 bytes", target: named(256), want: mountTargetLongNameText},
 		{name: "middle name of 255 bytes", target: named(255) + "/x"},

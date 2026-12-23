@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -30,11 +31,11 @@ const (
 	// maxRuntimeMountEntries bounds what ES stages for all mounts of one
 	// request: their archives' entries, and the folders that only the
 	// entries' paths name. ES creates each of them on its own and syncs each
-	// file, so without a bound a small archive could keep one request busy for
-	// longer than its caller waits.
+	// file, so without a bound a small archive could make ES work for a long
+	// time.
 	maxRuntimeMountEntries = 4096
 	// maxRuntimeMountPathNames bounds the folder and file names in one
-	// archive path. ES opens each folder on the way to an entry.
+	// archive path. ES holds open each folder on the way to an entry.
 	maxRuntimeMountPathNames = 64
 	// maxLinuxNameBytes is the longest file or folder name Linux creates
 	// (NAME_MAX).
@@ -281,7 +282,7 @@ func materializeValidatedRuntimeMounts(ctx context.Context, custody *stagingCust
 		}
 		if err := materializeValidatedMountEntries(ctx, custody, mountContentsRelative, archive.entries); err != nil {
 			if ctx.Err() != nil {
-				return nil, requestEndedSubmissionError()
+				return nil, requestEndedSubmissionError(ctx)
 			}
 			return nil, mountArtifactError(http.StatusConflict, codeMountArtifactInvalid, err.Error())
 		}
@@ -748,24 +749,32 @@ func readCheckedMountEntry(reader io.Reader, size checkedMountEntrySize) ([]byte
 	return contents, nil
 }
 
-// materializeValidatedMountEntries stages entries in order. It stops at the
-// next entry once ctx has ended.
-func materializeValidatedMountEntries(ctx context.Context, custody *stagingCustody, destinationRoot string, entries []validatedMountEntry) error {
-	for _, entry := range entries {
+// materializeValidatedMountEntries stages entries below destinationRoot, all
+// that lies below a folder together, so that ES opens each folder once. It
+// stops at the next entry once ctx has ended.
+func materializeValidatedMountEntries(ctx context.Context, custody *stagingCustody, destinationRoot string, entries []validatedMountEntry) (resultErr error) {
+	ordered := slices.Clone(entries)
+	slices.SortFunc(ordered, func(a, b validatedMountEntry) int { return compareTreePaths(a.name, b.name) })
+	writer, err := custody.newTreeWriter(destinationRoot, governedMountDirMode)
+	if err != nil {
+		return fmt.Errorf("mount payload directory creation failed")
+	}
+	defer func() {
+		if err := writer.close(); err != nil && resultErr == nil {
+			resultErr = fmt.Errorf("mount payload directory creation failed")
+		}
+	}()
+	for _, entry := range ordered {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		relativePath := destinationRoot + "/" + entry.name
 		if entry.directory {
-			if err := custody.ensureDirectory(relativePath, governedMountDirMode); err != nil {
+			if err := writer.enterDirectory(entry.name); err != nil {
 				return fmt.Errorf("mount payload directory creation failed")
 			}
 			continue
 		}
-		if err := custody.ensureDirectory(pathDir(relativePath), governedMountDirMode); err != nil {
-			return fmt.Errorf("mount payload directory creation failed")
-		}
-		if err := custody.writeFileWithParentMode(relativePath, entry.contents, entry.mode, governedMountDirMode); err != nil {
+		if err := writer.writeFile(entry.name, entry.contents, entry.mode); err != nil {
 			return fmt.Errorf("mount payload file creation failed")
 		}
 	}

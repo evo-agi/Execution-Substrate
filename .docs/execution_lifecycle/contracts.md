@@ -572,7 +572,7 @@ object or scheduler handoff.
 - ES accepts a `:prepare` or `:submit` request body of at most 262,144 bytes (256 KiB, `es/admission.MaxRunRequestBytes`), the bound it gives each JSON answer from ARS and EGS, and refuses a longer one with `413 request_too_large` before it decodes it, having read none of the body when the request declares a longer `Content-Length`, and otherwise at most one byte past the limit. Of a refused body that declares no length, Go's HTTP server may then read and discard up to 524,289 more bytes (2 × 256 KiB + 1); it reads no more than that, and closes the connection if the body is longer. Large inputs go in the artifact payload or a mount, not in `argv`, `env` or `annotations`.
 - `invocation.artifact_digest` must be a labeled SHA-256 digest.
 - `invocation.derivation_spec_digest` must be a labeled SHA-256 digest.
-- `invocation.output_id` is required.
+- `invocation.output_id` is required and is at most 256 bytes. ES refuses a longer one with `400 invalid_request` before it reads the artifact. Nomad puts it, as job meta, in the environment of the run's processes, so with one longer than Linux takes there Nomad would take the run and it could never start.
 - `invocation.derivation_spec_digest` and `invocation.output_id` are the only currently shared derivation authorization inputs ES compares against aggregate artifact evidence during `:prepare`.
 - `timeout_seconds` must be non-negative.
 - If `resources` is present, CPU must be greater than zero and `memory_mb` must be at least 10, the least memory Nomad registers a task with.
@@ -1294,17 +1294,18 @@ ES stages every file and folder of a mount on its own, and syncs each file, so
 the bytes of an archive do not bound its work: headers compress to almost
 nothing. The file-and-folder limit does. All mounts of a request share it, and
 an archive mounted at two targets counts twice, because ES stages it twice.
-4,096 comes from a measurement: ES staged that many files in 1 to 3 seconds on
-a disk that creates and syncs an empty file in 0.2 milliseconds. That is within
-5 seconds, the `http.write_timeout_seconds` of the generated configurations,
-after which the caller gets no answer. A disk that syncs files more slowly
-takes longer. A larger tree is mounted as one archive file inside the mount,
-which the workload unpacks. The 64-name limit bounds the folders ES opens on
-the way to one entry and the descriptors the handoff revalidation holds. A name
-over 255 bytes cannot be created on Linux at all. ES refuses an archive over
-one of these limits with `409 mount_artifact_invalid`, at the first entry that
-breaks it, before it claims a run root. The message names the limit and what to
-change.
+ES stages all that lies below a folder together, so it opens each folder once,
+however deep it lies, and most of the time goes to creating and syncing the
+files. 4,096 comes from a measurement: ES staged the slowest trees within these
+limits in 1 to 2 seconds on a disk that creates and syncs an empty file in 0.2
+milliseconds. A slower disk takes longer, and when a Submit runs out of time
+there ("Error contract" below), ES refuses it and starts no run. A larger
+tree is mounted as one archive file inside the mount, which the workload
+unpacks. The 64-name limit bounds the folders that staging and the handoff
+revalidation hold open at once. A name over 255 bytes cannot be created on Linux
+at all. ES refuses an archive over one of these limits with
+`409 mount_artifact_invalid`, at the first entry that breaks it, before it
+claims a run root. The message names the limit and what to change.
 
 Zero remaining aggregate regular-body budget still permits directories and empty
 regular files when compressed and whole-stream budgets remain available; any positive
@@ -1571,7 +1572,7 @@ Successful response is `202` JSON with these fields:
 | Payload unavailable | `503` | `payload_unavailable` |
 | Execution runtime unavailable | `503` | `execution_runtime_unavailable` |
 | Nomad submission failed | `503` | `submission_failed` |
-| Request ended before ES sent the run to Nomad | `503` | `submission_failed` |
+| Request ended while ES staged or checked the run's files | `500` | `submission_failed` |
 
 B2 preserves every status and code above and the public
 `{success,error,code}` DTO. The selected cause-bearing messages are fixed:
@@ -1583,15 +1584,30 @@ B2 preserves every status and code above and the public
 | Workload Vault trust capture or materialization | `500` | `submission_failed` | `stage workload vault trust material failed` |
 | Platform-state owner derivation | `500` | `submission_failed` | `derive execution platform state owner failed` |
 | Nomad submission transport, bounded read, decode, trailing document, or missing EvalID | `503` | `submission_failed` | `execution submission failed` |
-| The request ended while ES staged or checked the run's files | `503` | `submission_failed` | `the request ended before ES sent the run to Nomad, so no run was started: submit again` |
+| The caller left while ES staged or checked the run's files | `500` | `submission_failed` | `the request ended before ES sent the run to Nomad, so no run was started: submit again` |
+| The Submit ran out of time while ES staged or checked the run's files | `500` | `submission_failed` | `ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats` |
+| The caller sent more while ES staged or checked the run's files | `500` | `submission_failed` | `more data arrived on the connection before ES answered, so no run was started: submit again, and send nothing more until the answer arrives` |
 | Nomad access control not enforced, an anonymous ACL policy present, or ES's own token not a client token | `503` | `execution_runtime_unavailable` | `execution runtime access control check failed` |
 
-A request ends when its caller closes the connection, for example at the
-caller's own time limit. ES's `http.read_timeout_seconds` and
-`http.write_timeout_seconds` do not end it. Once it has ended, ES stages no
-further mount entry and checks no further directory, reads no further trust
-model and sends nothing to Nomad. The run root stays, like that of every other
-failed submission.
+A Submit ends before ES has answered it in three cases:
+
+- Its caller closes the connection, for example at the caller's own time limit.
+- Four fifths of `http.write_timeout_seconds` have passed since ES read the
+  request's headers: 4 seconds with the 5 of the generated configurations. After
+  the whole write timeout ES's HTTP server closes the connection without an
+  answer.
+- More data arrives on the connection after the request. From then on ES's HTTP
+  server no longer notices that the caller leaves. Data that arrives together
+  with the end of the request does not have that effect and ends nothing.
+
+Once it has ended, ES stages no further mount entry and checks no further
+directory, reads no further trust model and sends no job to Nomad. The run root
+stays, like that of every other failed submission. A Submit that ends while ES
+reads from ARS or EGS, or checks Nomad's access control, gets the refusal of
+that step, and no run was started. One that ends while ES waits for Nomad's
+answer to the job gets `503` `execution submission failed`, like every
+submission Nomad did not confirm: the run may have started. A Prepare ends only
+when its caller closes the connection.
 
 No underlying cause, provider body, cause field, diagnostic field, or new code
 is included. Existing safe specific errors outside these families remain
@@ -2394,6 +2410,7 @@ Successful response is `200` JSON with these fields:
 | Result not ready | `result` | `409` | JSON | `result_unavailable` |
 | Terminal execution has no retained result bundle | `result` | `404` | JSON | `result_not_found` |
 | Aggregate artifact evidence unavailable after registration | `:prepare`, `:submit` | `503` | JSON | `artifact_evidence_unavailable` |
+| Submit ended while ES staged or checked the run's files | `:submit` | `500` | JSON | `submission_failed`; no run was started |
 | Nomad unavailable or malformed runtime response | `status`, `logs`, `result` when it still needs terminal lookup, `cancel`, and submit runtime path | `503` | JSON | `execution_runtime_unavailable` or `submission_failed` depending on operation |
 | Workload failure reflected in status | `status` | `200` | JSON | failure is expressed in Nomad-derived fields, not a separate HTTP error |
 

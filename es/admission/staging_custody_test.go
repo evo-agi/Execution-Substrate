@@ -371,7 +371,7 @@ func (mutation *registrationWindowModeMutation) assertRetained(t *testing.T, pat
 	}
 }
 
-func TestStagingCustodyWriteFileWithParentModePreservesPrivateDefault(t *testing.T) {
+func TestStagedMountsAreReadableAndOtherStagedFilesPrivate(t *testing.T) {
 	custody, layout := claimTestStagingCustody(t, physicalTestTempDir(t), "run-0123456789abcdef")
 	if err := custody.writeFile("payload/archive", []byte("private"), stableStageFileMode); err != nil {
 		t.Fatalf("write default private file: %v", err)
@@ -379,7 +379,7 @@ func TestStagingCustodyWriteFileWithParentModePreservesPrivateDefault(t *testing
 	if err := custody.ensureDirectory("mounts", governedMountDirMode); err != nil {
 		t.Fatalf("create mount root: %v", err)
 	}
-	if err := custody.writeFileWithParentMode("mounts/nested/app.conf", []byte("visible"), governedMountFileMode, governedMountDirMode); err != nil {
+	if err := writeMountFileForTest(custody, "mounts", "nested/app.conf", []byte("visible"), governedMountFileMode, governedMountDirMode); err != nil {
 		t.Fatalf("write mount file: %v", err)
 	}
 	for _, check := range []struct {
@@ -401,6 +401,16 @@ func TestStagingCustodyWriteFileWithParentModePreservesPrivateDefault(t *testing
 	}
 }
 
+// writeMountFileForTest stages one file below the claim's directory root, as
+// ES stages the files of a mount.
+func writeMountFileForTest(custody *stagingCustody, root string, relativePath string, content []byte, mode os.FileMode, directoryMode os.FileMode) error {
+	writer, err := custody.newTreeWriter(root, directoryMode)
+	if err != nil {
+		return err
+	}
+	return errors.Join(writer.writeFile(relativePath, content, mode), writer.close())
+}
+
 func TestStagingCustodyRevalidationRejectsRecordedSpecialBitMutation(t *testing.T) {
 	for _, test := range []struct {
 		name       string
@@ -418,7 +428,7 @@ func TestStagingCustodyRevalidationRejectsRecordedSpecialBitMutation(t *testing.
 			if err := custody.ensureDirectory("mounts/00/contents/config", governedMountDirMode); err != nil {
 				t.Fatalf("register governed directory: %v", err)
 			}
-			if err := custody.writeFileWithParentMode("mounts/00/contents/config/app.conf", []byte("retained"), governedMountFileMode, governedMountDirMode); err != nil {
+			if err := writeMountFileForTest(custody, "mounts/00/contents", "config/app.conf", []byte("retained"), governedMountFileMode, governedMountDirMode); err != nil {
 				t.Fatalf("register governed file: %v", err)
 			}
 			target := filepath.Join(layout.stageRootDir, filepath.FromSlash(test.relative))
@@ -1068,22 +1078,29 @@ func TestStagingCustodyRevalidationRejectsEveryUnexpectedChildWithoutMutation(t 
 }
 
 func TestStagingCustodyRevalidationRejectsMissingExpectedChildWithoutCleanup(t *testing.T) {
-	stagingRoot := physicalTestTempDir(t)
-	custody, layout := claimTestStagingCustody(t, stagingRoot, "run-0123456789abcdef")
-	materializeStagingEnumerationFixture(t, custody)
+	for _, missing := range []string{"payload/" + executionPayloadArchiveName, "run/result"} {
+		t.Run(missing, func(t *testing.T) {
+			stagingRoot := physicalTestTempDir(t)
+			custody, layout := claimTestStagingCustody(t, stagingRoot, "run-0123456789abcdef")
+			materializeStagingEnumerationFixture(t, custody)
+			if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
+				t.Fatalf("control: %v", err)
+			}
 
-	missing := filepath.Join(layout.payloadStageDir, executionPayloadArchiveName)
-	if err := os.Remove(missing); err != nil {
-		t.Fatal(err)
+			// Remove takes a file or an empty directory.
+			if err := os.Remove(filepath.Join(layout.stageRootDir, missing)); err != nil {
+				t.Fatal(err)
+			}
+			if err := custody.revalidateBeforeHandoff(context.Background()); err == nil {
+				t.Fatal("revalidation accepted a missing registered child")
+			}
+			if _, err := os.Stat(layout.stageRootDir); err != nil {
+				t.Fatalf("failed revalidation removed the retained run root: %v", err)
+			}
+			assertFileContent(t, layout.runtimeSupportPath, "runtime-support")
+			assertFileContent(t, filepath.Join(layout.mountsStageRootDir, "00", "contents", "config"), "mount")
+		})
 	}
-	if err := custody.revalidateBeforeHandoff(context.Background()); err == nil {
-		t.Fatal("revalidation accepted a missing registered child")
-	}
-	if _, err := os.Stat(layout.stageRootDir); err != nil {
-		t.Fatalf("failed revalidation removed the retained run root: %v", err)
-	}
-	assertFileContent(t, layout.runtimeSupportPath, "runtime-support")
-	assertFileContent(t, filepath.Join(layout.mountsStageRootDir, "00", "contents", "config"), "mount")
 }
 
 func materializeStagingEnumerationFixture(t *testing.T, custody *stagingCustody) {

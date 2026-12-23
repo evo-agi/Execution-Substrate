@@ -1325,6 +1325,9 @@ func validatePrepareRequest(req *PrepareRequest) *Error {
 	if strings.TrimSpace(invocation.OutputID) == "" {
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invocation.output_id is required"}
 	}
+	if len(invocation.OutputID) > maxOutputIDBytes {
+		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("invocation.output_id is longer than %d bytes: publish the artifact with a shorter output_id", maxOutputIDBytes)}
+	}
 	return nil
 }
 
@@ -1391,6 +1394,11 @@ const nomadMinimumMemoryMB = 10
 // accept, stage and register a run with a longer one, and the run could never
 // start.
 const maxProcessStringBytes = 131071
+
+// maxOutputIDBytes bounds invocation.output_id. Nomad puts job meta in the
+// environment of the run's processes, so without a bound a run whose output ID
+// is longer than Linux takes there would be registered and never start.
+const maxOutputIDBytes = 256
 
 func validateInvocationAgainstManifest(invocation ArtifactInvocation, manifest Manifest) *Error {
 	if manifest.ArtifactDigest != invocation.ArtifactDigest {

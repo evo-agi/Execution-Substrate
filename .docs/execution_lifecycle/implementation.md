@@ -835,6 +835,16 @@ Staging custody and retention visible in code:
 - Payload, runtime-support, trust, and mount descendants are created through
   the held descriptor. Direct staging `MkdirAll`, `WriteFile`, path-separated
   `Lstat`/`Lchown`/`Chmod`, and post-hoc `EvalSymlinks` containment are not used.
+- `custodyTreeWriter` stages a mount's entries in tree order
+  (`compareTreePaths`), with everything below a folder together. It keeps the
+  folders on the way to the current entry open, one descriptor for each level,
+  and creates each entry from its open parent, so staging opens each folder
+  once, whatever the order in the archive.
+- `submitContext` ends a Submit's context when the caller leaves, at four
+  fifths of the server's write timeout, and, through
+  `callerauth.UntilMoreData`, when the caller sends more on the connection. Go's
+  HTTP server ends the context for the first only, and no longer once a byte
+  has arrived after the request.
 - Mount staging asks the request context before each entry, and the handoff
   revalidation before each step into or out of a directory. Once the context
   has ended, Submit returns `requestEndedSubmissionError` without a further
@@ -1066,8 +1076,9 @@ How Docker appears in the implementation:
   Inside it, startup stages one directory for each mode in
   `stagedDirectoryModes` beyond `0750` and one regular file for each mode in
   `stagedFileModes` (`probeStagedEntries`), with the checks
-  `stagingCustody.writeFileWithHookAndParentMode` and `ensureDirectory` apply,
-  and those two refuse any mode outside the lists. The lists include the
+  `stagingCustody.createFile` and `ensureChildDirectory` apply,
+  and staging refuses any mode outside the lists before it creates anything
+  (`ensureDirectory`, `writeFile`, `newTreeWriter`). The lists include the
   governed-mount modes (`0755` directories, `0644` and `0755` files), so
   startup refuses a staging file system that cannot keep them even when no
   submission would use governed mounts. Inside the natural result

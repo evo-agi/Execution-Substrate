@@ -8,9 +8,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
+
+	egscontract "execution-substrate/egs/contract"
+	"execution-substrate/internal/callerauth"
 )
 
 // steppedContext is a context whose Err calls step with the number of the
@@ -314,8 +319,15 @@ func TestMountStagingFailureIsNotReportedAsAnEndedRequest(t *testing.T) {
 
 func assertRequestEndedError(t *testing.T, err *Error) {
 	t.Helper()
-	assertAdmissionError(t, err, http.StatusServiceUnavailable, codeSubmissionFailed)
-	if want := "the request ended before ES sent the run to Nomad, so no run was started: submit again"; err.Message != want {
+	assertSubmitEndedError(t, err, "the request ended before ES sent the run to Nomad, so no run was started: submit again")
+}
+
+// The status is 500, not the 503 of a job that Nomad did not confirm, after
+// which the run may have started and the caller must look in Nomad.
+func assertSubmitEndedError(t *testing.T, err *Error, want string) {
+	t.Helper()
+	assertAdmissionError(t, err, http.StatusInternalServerError, codeSubmissionFailed)
+	if err.Message != want {
 		t.Fatalf("message %q, want %q", err.Message, want)
 	}
 }
@@ -369,6 +381,41 @@ func TestSubmitStopsOnceItsRequestEnds(t *testing.T) {
 		}
 	})
 
+	// The answer says why the Submit ended, and what to do about it.
+	for _, test := range []struct {
+		name  string
+		cause error
+		want  string
+	}{
+		{name: "out of time", cause: context.DeadlineExceeded, want: "ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats"},
+		{name: "more data", cause: callerauth.ErrMoreData, want: "more data arrived on the connection before ES answered, so no run was started: submit again, and send nothing more until the answer arrives"},
+	} {
+		for _, stage := range []string{"staging", "checking"} {
+			t.Run(test.name+" while "+stage, func(t *testing.T) {
+				f := newTrustRecheckFixtureWithMountArchives(t, [][]byte{archive}, "/execution/mounts/config")
+				ctx, end := context.WithCancelCause(testCallerContext())
+				defer end(nil)
+				switch stage {
+				case "staging":
+					beforeStagingChildRegistrationStatForTest = func(path string, _ int, _ bool) {
+						if strings.HasSuffix(path, "/file-0009") {
+							end(test.cause)
+						}
+					}
+					defer func() { beforeStagingChildRegistrationStatForTest = nil }()
+				case "checking":
+					beforeStagingHandoffValidationForTest = func(*stagingCustody) { end(test.cause) }
+					defer func() { beforeStagingHandoffValidationForTest = nil }()
+				}
+				result, err := f.service.Submit(ctx, f.request)
+				assertSubmitEndedError(t, err, test.want)
+				if result != (SubmitResult{}) || f.nomad.count() != 0 || f.egs.count() != 1 {
+					t.Fatalf("result=%+v nomad=%d trust reads=%d", result, f.nomad.count(), f.egs.count())
+				}
+			})
+		}
+	}
+
 	t.Run("control: the caller stays", func(t *testing.T) {
 		f := newTrustRecheckFixtureWithMountArchives(t, [][]byte{archive}, "/execution/mounts/config")
 		result, err := f.service.Submit(testCallerContext(), f.request)
@@ -376,4 +423,61 @@ func TestSubmitStopsOnceItsRequestEnds(t *testing.T) {
 			t.Fatalf("result=%+v err=%+v nomad=%d files=%d", result, err, f.nomad.count(), mountFiles(t, f))
 		}
 	})
+}
+
+// waitingRoundTripper answers no request to path, from the given one on, until
+// the request's own context ends, or 10 s have passed.
+type waitingRoundTripper struct {
+	next http.RoundTripper
+	path string
+	from int32
+	seen atomic.Int32
+}
+
+func (w *waitingRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.Path != w.path || w.seen.Add(1) < w.from {
+		return w.next.RoundTrip(request)
+	}
+	select {
+	case <-request.Context().Done():
+		return nil, request.Context().Err()
+	case <-time.After(10 * time.Second):
+		return nil, errors.New("the request had no end")
+	}
+}
+
+// The end of a Submit also ends its wait for EGS, in either trust read, and
+// for Nomad's answer to the job. Only after the last may the run have started,
+// and only then is the answer 503 submission_failed.
+func TestSubmitThatEndsWhileItWaitsStopsWaiting(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		client func(*trustRecheckFixture) *http.Client
+		path   string
+		from   int32
+		code   string
+		reads  int
+	}{
+		{name: "first trust read", client: func(f *trustRecheckFixture) *http.Client { return f.service.egsClient.client }, path: egscontract.NoncedTrustModelPath, from: 1, code: "trust_model_unavailable"},
+		{name: "second trust read", client: func(f *trustRecheckFixture) *http.Client { return f.service.egsClient.client }, path: egscontract.NoncedTrustModelPath, from: 2, code: "trust_model_unavailable", reads: 1},
+		{name: "Nomad", client: func(f *trustRecheckFixture) *http.Client { return f.service.nomadClient.client }, path: "/v1/jobs", from: 1, code: codeSubmissionFailed, reads: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newTrustRecheckFixture(t)
+			client := test.client(f)
+			client.Timeout = 0
+			client.Transport = &waitingRoundTripper{next: client.Transport, path: test.path, from: test.from}
+			ctx, cancel := context.WithTimeout(testCallerContext(), 700*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			result, err := f.service.Submit(ctx, f.request)
+			assertAdmissionError(t, err, http.StatusServiceUnavailable, test.code)
+			if took := time.Since(started); took > 3*time.Second {
+				t.Fatalf("the Submit answered after %v, want soon after its end at 700 ms", took)
+			}
+			if result != (SubmitResult{}) || f.nomad.count() != 0 || f.egs.count() != test.reads {
+				t.Fatalf("result=%+v nomad=%d trust reads=%d, want %d", result, f.nomad.count(), f.egs.count(), test.reads)
+			}
+		})
+	}
 }
