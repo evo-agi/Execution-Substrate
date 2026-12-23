@@ -1,224 +1,50 @@
 package admission
 
-import (
-	"strings"
-
-	esconfig "execution-substrate/es/config"
-)
+import "strings"
 
 const (
-	executionAuthorityPathWorkloadVault          = "workload_identity_endpoint/workload_vault"
-	executionAuthorityIdentityModeEndpoint       = "workload_identity_endpoint"
-	executionAuthorityPathNone                   = "none"
-	executionAuthorityIdentityModeNone           = "none"
-	executionAuthorityJWTSVIDTargetWorkloadVault = "workload_vault"
+	executionAuthorityPathNone         = "none"
+	executionAuthorityIdentityModeNone = "none"
 
 	executionAuthorityEvidenceSourceSubmittedRuntimeSpec = "submitted_runtime_spec"
 	executionAuthorityEvidenceRuntimeProfile             = "es_selected_runtime_profile"
 	executionAuthorityEvidenceIdentityHandoff            = "submitted_runtime_environment"
-	executionAuthorityEvidenceWorkloadVault              = "submitted_runtime_environment"
-	executionAuthorityEvidenceRuntimeConfigRefs          = "submitted_runtime_metadata"
 
-	executionAuthorityMetadataSchemaKey                  = "execution_substrate.authority_handoff.schema"
-	executionAuthorityMetadataSchemaVersion              = "v1"
-	executionAuthorityMetadataRuntimeProfileKey          = "execution_substrate.authority_handoff.runtime_profile"
+	executionAuthorityMetadataSchemaKey         = "execution_substrate.authority_handoff.schema"
+	executionAuthorityMetadataSchemaVersion     = "v1"
+	executionAuthorityMetadataRuntimeProfileKey = "execution_substrate.authority_handoff.runtime_profile"
+	// ES no longer writes this key. The job of a run that an ES from before
+	// runs lost their shared identity submitted has it.
 	executionAuthorityMetadataWorkloadZoneVaultConfigKey = "execution_substrate.authority_handoff.workload_zone_vault_config_digest"
 )
 
-type executionAuthorityHandoffProjection struct {
-	privateExecutionValue
-	runtimeProfileName string
-	// withoutIdentity is resolvedAuthorityPlan.withoutIdentity: every field
-	// below it is then empty.
-	withoutIdentity               bool
-	runtimeIdentity               runtimeIdentityHandoff
-	workloadVault                 resolvedWorkloadVaultPlan
-	workloadZoneVaultConfigDigest string
-	trustMaterial                 stagedWorkloadTrustMaterial
-}
-
-type executionAuthorityMetadataProjection struct {
-	privateExecutionValue
-	runtimeProfileName            string
-	withoutIdentity               bool
-	workloadZoneVaultConfigDigest string
-}
-
-func newExecutionAuthorityHandoffProjection(
-	runtimeProfile executionRuntimeProfile,
-	runtimeIdentity runtimeIdentityHandoff,
-	workloadVaultPlan esconfig.ResolvedWorkloadVaultAuthPlan,
-	workloadZoneVaultConfigDigest string,
-	trustMaterial stagedWorkloadTrustMaterial,
-) executionAuthorityHandoffProjection {
-	runtimeProfileName := strings.TrimSpace(runtimeProfile.name)
-	if runtimeProfileName == "" {
-		runtimeProfileName = runtimeProfileDefaultStaticScript
-	}
-	return executionAuthorityHandoffProjection{
-		runtimeProfileName: runtimeProfileName,
-		runtimeIdentity: runtimeIdentityHandoff{
-			endpointEnvKey: strings.TrimSpace(runtimeIdentity.endpointEnvKey),
-			endpointURI:    strings.TrimSpace(runtimeIdentity.endpointURI),
-		},
-		workloadVault: resolvedWorkloadVaultPlan{
-			mode:        strings.TrimSpace(string(workloadVaultPlan.Mode)),
-			address:     strings.TrimSpace(workloadVaultPlan.Address),
-			authMount:   strings.TrimSpace(workloadVaultPlan.AuthMount),
-			authRole:    strings.TrimSpace(workloadVaultPlan.AuthRole),
-			jwtAudience: strings.TrimSpace(workloadVaultPlan.JWTAudience),
-		},
-		workloadZoneVaultConfigDigest: strings.TrimSpace(workloadZoneVaultConfigDigest),
-		trustMaterial:                 trustMaterial,
-	}
-}
-
-func newExecutionAuthorityHandoffProjectionFromResolvedPlan(plan resolvedAuthorityPlan, runtimeIdentity runtimeIdentityHandoff) executionAuthorityHandoffProjection {
-	return executionAuthorityHandoffProjection{
-		runtimeProfileName: plan.runtimeProfileName,
-		withoutIdentity:    plan.withoutIdentity,
-		runtimeIdentity: runtimeIdentityHandoff{
-			endpointEnvKey: strings.TrimSpace(runtimeIdentity.endpointEnvKey),
-			endpointURI:    strings.TrimSpace(runtimeIdentity.endpointURI),
-		},
-		workloadVault:                 plan.workloadVault,
-		workloadZoneVaultConfigDigest: plan.workloadZoneVaultConfigDigest,
-		trustMaterial:                 plan.trustMaterial,
-	}
-}
-
-func buildResolvedExecutionAuthorityHandoff(projection executionAuthorityHandoffProjection) ExecutionAuthorityHandoff {
-	if projection.withoutIdentity {
-		return ExecutionAuthorityHandoff{
-			AuthorityPath:   executionAuthorityPathNone,
-			RuntimeProfile:  ExecutionAuthorityRuntimeProfile{Name: projection.runtimeProfileName},
-			IdentityHandoff: ExecutionAuthorityIdentityHandoff{Mode: executionAuthorityIdentityModeNone},
-			Evidence: ExecutionAuthorityEvidence{
-				Source:          executionAuthorityEvidenceSourceSubmittedRuntimeSpec,
-				RuntimeProfile:  executionAuthorityEvidenceRuntimeProfile,
-				IdentityHandoff: executionAuthorityEvidenceIdentityHandoff,
-			},
-		}
-	}
-	workloadVault := ExecutionAuthorityWorkloadVault{
-		AuthMode:    projection.workloadVault.mode,
-		Address:     projection.workloadVault.address,
-		AuthMount:   projection.workloadVault.authMount,
-		AuthRole:    projection.workloadVault.authRole,
-		JWTAudience: projection.workloadVault.jwtAudience,
-	}
-	if projection.trustMaterial.vaultCACert {
-		workloadVault.CACertEnv = "VAULT_CACERT"
-		workloadVault.CACertPath = executionRuntimePlatformDir + "/" + executionWorkloadVaultCAName
-	}
-	if projection.trustMaterial.workloadTLSBundle {
-		workloadVault.TLSBundleEnv = "SSL_CERT_FILE"
-		workloadVault.TLSBundlePath = executionRuntimePlatformDir + "/" + executionWorkloadTLSBundleName
-	}
-
+// buildExecutionAuthorityHandoff is the authority handoff of a run on the
+// named runtime profile. No run has a workload identity, so the handoff says
+// that and nothing more.
+func buildExecutionAuthorityHandoff(runtimeProfileName string) ExecutionAuthorityHandoff {
 	return ExecutionAuthorityHandoff{
-		AuthorityPath: executionAuthorityPathWorkloadVault,
-		RuntimeProfile: ExecutionAuthorityRuntimeProfile{
-			Name: projection.runtimeProfileName,
-		},
-		IdentityHandoff: ExecutionAuthorityIdentityHandoff{
-			Mode:          executionAuthorityIdentityModeEndpoint,
-			EndpointEnv:   projection.runtimeIdentity.endpointEnvKey,
-			EndpointURI:   projection.runtimeIdentity.endpointURI,
-			JWTSVIDTarget: executionAuthorityJWTSVIDTargetWorkloadVault,
-		},
-		WorkloadVault: workloadVault,
-		RuntimeConfigRefs: ExecutionAuthorityRuntimeConfigRefs{
-			WorkloadZoneVaultConfig: ExecutionAuthorityRuntimeConfigRef{
-				Digest: projection.workloadZoneVaultConfigDigest,
-			},
-		},
+		AuthorityPath:   executionAuthorityPathNone,
+		RuntimeProfile:  ExecutionAuthorityRuntimeProfile{Name: runtimeProfileName},
+		IdentityHandoff: ExecutionAuthorityIdentityHandoff{Mode: executionAuthorityIdentityModeNone},
 		Evidence: ExecutionAuthorityEvidence{
-			Source:            executionAuthorityEvidenceSourceSubmittedRuntimeSpec,
-			RuntimeProfile:    executionAuthorityEvidenceRuntimeProfile,
-			IdentityHandoff:   executionAuthorityEvidenceIdentityHandoff,
-			WorkloadVault:     executionAuthorityEvidenceWorkloadVault,
-			RuntimeConfigRefs: executionAuthorityEvidenceRuntimeConfigRefs,
+			Source:          executionAuthorityEvidenceSourceSubmittedRuntimeSpec,
+			RuntimeProfile:  executionAuthorityEvidenceRuntimeProfile,
+			IdentityHandoff: executionAuthorityEvidenceIdentityHandoff,
 		},
 	}
 }
 
-func buildExecutionAuthorityHandoff(
-	runtimeProfile executionRuntimeProfile,
-	runtimeIdentity runtimeIdentityHandoff,
-	workloadVaultPlan esconfig.ResolvedWorkloadVaultAuthPlan,
-	workloadZoneVaultConfigDigest string,
-	trustMaterial stagedWorkloadTrustMaterial,
-) ExecutionAuthorityHandoff {
-	return buildResolvedExecutionAuthorityHandoff(newExecutionAuthorityHandoffProjection(
-		runtimeProfile,
-		runtimeIdentity,
-		workloadVaultPlan,
-		workloadZoneVaultConfigDigest,
-		trustMaterial,
-	))
+func executionAuthorityMetadata(authority resolvedAuthorityPlan) map[string]any {
+	return map[string]any{
+		executionAuthorityMetadataSchemaKey:         executionAuthorityMetadataSchemaVersion,
+		executionAuthorityMetadataRuntimeProfileKey: authority.runtimeProfileName,
+	}
 }
 
-func executionAuthorityMetadata(projection executionAuthorityMetadataProjection) map[string]any {
-	metadata := map[string]any{
-		executionAuthorityMetadataSchemaKey:                  executionAuthorityMetadataSchemaVersion,
-		executionAuthorityMetadataRuntimeProfileKey:          projection.runtimeProfileName,
-		executionAuthorityMetadataWorkloadZoneVaultConfigKey: projection.workloadZoneVaultConfigDigest,
-	}
-	// Nomad hands a job's meta to its container as environment variables, so
-	// the job of a run without an identity does not even name the Vault config.
-	if projection.withoutIdentity {
-		delete(metadata, executionAuthorityMetadataWorkloadZoneVaultConfigKey)
-	}
-	return metadata
-}
-
-func executionAuthorityHandoffFromSubmittedRuntimeSpec(runtimeProfileName string, workloadZoneVaultConfigDigest string, env map[string]string) (*ExecutionAuthorityHandoff, bool) {
-	if strings.TrimSpace(runtimeProfileName) == runtimeProfileAgent {
-		return submittedHandoffWithoutIdentity(runtimeProfileAgent, workloadZoneVaultConfigDigest, env)
-	}
-	if strings.TrimSpace(runtimeProfileName) == "" ||
-		strings.TrimSpace(workloadZoneVaultConfigDigest) == "" ||
-		strings.TrimSpace(env[runtimeIdentityEndpointEnvKey]) == "" ||
-		strings.TrimSpace(env["EXEC_WORKLOAD_VAULT_AUTH_MODE"]) == "" ||
-		strings.TrimSpace(env["VAULT_ADDR"]) == "" ||
-		strings.TrimSpace(env["EXEC_WORKLOAD_VAULT_AUTH_MOUNT"]) == "" ||
-		strings.TrimSpace(env["EXEC_WORKLOAD_VAULT_AUTH_ROLE"]) == "" ||
-		strings.TrimSpace(env["EXEC_WORKLOAD_VAULT_JWT_AUDIENCE"]) == "" {
-		return nil, false
-	}
-
-	handoff := buildResolvedExecutionAuthorityHandoff(newExecutionAuthorityHandoffProjection(
-		executionRuntimeProfile{name: strings.TrimSpace(runtimeProfileName)},
-		runtimeIdentityHandoff{
-			endpointEnvKey: runtimeIdentityEndpointEnvKey,
-			endpointURI:    strings.TrimSpace(env[runtimeIdentityEndpointEnvKey]),
-		},
-		esconfig.ResolvedWorkloadVaultAuthPlan{
-			Mode:        esconfig.WorkloadVaultAuthMode(strings.TrimSpace(env["EXEC_WORKLOAD_VAULT_AUTH_MODE"])),
-			Address:     strings.TrimSpace(env["VAULT_ADDR"]),
-			AuthMount:   strings.TrimSpace(env["EXEC_WORKLOAD_VAULT_AUTH_MOUNT"]),
-			AuthRole:    strings.TrimSpace(env["EXEC_WORKLOAD_VAULT_AUTH_ROLE"]),
-			JWTAudience: strings.TrimSpace(env["EXEC_WORKLOAD_VAULT_JWT_AUDIENCE"]),
-		},
-		strings.TrimSpace(workloadZoneVaultConfigDigest),
-		stagedWorkloadTrustMaterial{
-			vaultCACert:       strings.TrimSpace(env["VAULT_CACERT"]) != "",
-			workloadTLSBundle: strings.TrimSpace(env["SSL_CERT_FILE"]) != "",
-		},
-	))
-	if handoff.WorkloadVault.CACertPath != "" {
-		handoff.WorkloadVault.CACertPath = strings.TrimSpace(env["VAULT_CACERT"])
-	}
-	if handoff.WorkloadVault.TLSBundlePath != "" {
-		handoff.WorkloadVault.TLSBundlePath = strings.TrimSpace(env["SSL_CERT_FILE"])
-	}
-	return &handoff, true
-}
-
-// submittedIdentityEnvKeys are the environment variables that hand a run its
-// workload identity, or the workload-zone Vault. A run
-// with an identity has the first six at least; a run without one has none.
+// submittedIdentityEnvKeys are the environment variables that hand a run a
+// workload identity or a Vault. The job of a run that an ES from before runs
+// lost their shared identity submitted has the first six at least. No job of
+// this ES has any, and no caller can set one (reservedRuntimeEnvKeys).
 var submittedIdentityEnvKeys = []string{
 	runtimeIdentityEndpointEnvKey,
 	"VAULT_ADDR",
@@ -230,11 +56,16 @@ var submittedIdentityEnvKeys = []string{
 	"SSL_CERT_FILE",
 }
 
-// submittedHandoffWithoutIdentity recovers the handoff of a run without an
-// identity. A job that also carries part of an identity contradicts itself,
-// so ES reports no handoff for it.
-func submittedHandoffWithoutIdentity(runtimeProfileName string, workloadZoneVaultConfigDigest string, env map[string]string) (*ExecutionAuthorityHandoff, bool) {
-	if strings.TrimSpace(workloadZoneVaultConfigDigest) != "" {
+// executionAuthorityHandoffFromSubmittedRuntimeSpec recovers a run's handoff
+// from its job. ES reports none for a job that carries any part of an
+// identity: that run was submitted by an older ES and has the identity all
+// runs shared, so "none" would be false.
+func executionAuthorityHandoffFromSubmittedRuntimeSpec(jobMeta map[string]string, env map[string]string) (*ExecutionAuthorityHandoff, bool) {
+	runtimeProfileName := strings.TrimSpace(jobMeta[executionAuthorityMetadataRuntimeProfileKey])
+	if runtimeProfileName == "" {
+		return nil, false
+	}
+	if _, present := jobMeta[executionAuthorityMetadataWorkloadZoneVaultConfigKey]; present {
 		return nil, false
 	}
 	for _, key := range submittedIdentityEnvKeys {
@@ -242,9 +73,6 @@ func submittedHandoffWithoutIdentity(runtimeProfileName string, workloadZoneVaul
 			return nil, false
 		}
 	}
-	handoff := buildResolvedExecutionAuthorityHandoff(executionAuthorityHandoffProjection{
-		runtimeProfileName: runtimeProfileName,
-		withoutIdentity:    true,
-	})
+	handoff := buildExecutionAuthorityHandoff(runtimeProfileName)
 	return &handoff, true
 }

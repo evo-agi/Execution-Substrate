@@ -155,11 +155,7 @@ func authorityHandoffFromNomadJob(job nomadJobSummary) (*ExecutionAuthorityHando
 	if !ok {
 		return nil, false
 	}
-	return executionAuthorityHandoffFromSubmittedRuntimeSpec(
-		job.Meta[executionAuthorityMetadataRuntimeProfileKey],
-		job.Meta[executionAuthorityMetadataWorkloadZoneVaultConfigKey],
-		task.Env,
-	)
+	return executionAuthorityHandoffFromSubmittedRuntimeSpec(job.Meta, task.Env)
 }
 
 func (j nomadJobSummary) task(name string) (nomadJobTask, bool) {

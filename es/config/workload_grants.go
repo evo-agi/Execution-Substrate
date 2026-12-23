@@ -138,11 +138,9 @@ func (c WorkloadGrantsConfig) Validate(field string) error {
 }
 
 // validateRuntimeProfileMayUseLane refuses to give the agent runtime profile
-// an egress lane that reaches the workload-zone Vault. An agent run may go
-// before named workload identities (WI-3) only because it is cut off from
-// that Vault: it has no identity, no Vault settings, no SPIRE socket and no
-// route there. ES keeps the first three itself, and this refusal keeps the
-// last, so it holds whether or not the profile is enabled. WI-3 replaces it.
+// an egress lane that reaches the workload-zone Vault. No run has an identity
+// to log in there with, and an agent run has no route there either. The
+// refusal holds whether or not the profile is enabled.
 func validateRuntimeProfileMayUseLane(ruleField string, runtimeProfile string, reachesWorkloadVault bool) error {
 	if runtimeProfile == WorkloadGrantRuntimeProfileAgent && reachesWorkloadVault {
 		return fmt.Errorf("%s must not give runtime_profile %q an egress_lane with reaches_workload_vault true: remove its egress_lane", ruleField, WorkloadGrantRuntimeProfileAgent)

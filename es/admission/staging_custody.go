@@ -1409,11 +1409,6 @@ func measureOperationalStage(c *stagingCustody, material resolvedExecutionMateri
 		{path: "run/platform/es-runtime-support", mode: 0o750, bytes: material.runtimeSupportBytes},
 		{path: "run/result", directory: true, mode: 0o750},
 	}
-	if len(material.trust.vaultCACertBytes) > 0 && len(material.trust.workloadTLSBundleBytes) > 0 {
-		entries = append(entries,
-			operationalStageEntry{path: "run/platform/workload-vault-ca.pem", mode: 0o640, bytes: material.trust.vaultCACertBytes},
-			operationalStageEntry{path: "run/platform/workload-ca-bundle.pem", mode: 0o640, bytes: material.trust.workloadTLSBundleBytes})
-	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].path < entries[j].path })
 	parent, err := qualifyOperationalStageParent(c.stagingRoot, c.parentIdentity, c.owner)
 	var root unix.Stat_t

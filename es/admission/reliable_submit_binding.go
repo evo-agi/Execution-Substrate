@@ -99,8 +99,6 @@ type bindingMaterialIdentities struct {
 	primary bindingMaterialDescriptor
 	support bindingMaterialDescriptor
 	mounts  []bindingMountMaterialIdentity
-	vaultCA bindingMaterialDescriptor
-	tls     bindingMaterialDescriptor
 }
 
 type bindingCapturedPlacement struct {
@@ -108,7 +106,6 @@ type bindingCapturedPlacement struct {
 	stagingRootDir string
 	resultsRootDir string
 	owner          executionPlatformStateOwner
-	spireSourceDir string
 	datacenter     string
 }
 
@@ -167,7 +164,7 @@ func buildReliableSubmitAdmissionBinding(resolved resolvedExecution, family reli
 			return admissionBindingAssessment{}, bindingInvalidFacts()
 		}
 	}
-	if !bindingSupportValid(resolved) || !bindingTmpfsValid(resolved) || !bindingJobEnvelopeValid(resolved) || !bindingTrustValid(resolved) || !bindingPlacementValid(resolved) {
+	if !bindingSupportValid(resolved) || !bindingJobEnvelopeValid(resolved) || !bindingPlacementValid(resolved) {
 		return admissionBindingAssessment{}, bindingInvalidFacts()
 	}
 	// The material parser and its existing budgets have now checked source
@@ -217,7 +214,6 @@ func buildReliableSubmitAdmissionBinding(resolved resolvedExecution, family reli
 			stagingRootDir: resolved.custodyPlacement.stagingRootDir,
 			resultsRootDir: resolved.custodyPlacement.resultsRootDir,
 			owner:          resolved.host.owner,
-			spireSourceDir: resolved.host.spireSourceDir,
 			datacenter:     resolved.host.datacenter,
 		},
 		missingPrerequisites: [5]string{
@@ -238,13 +234,12 @@ func bindingHeader(id string) []byte {
 
 func bindingMaterialBudgetValid(resolved resolvedExecution) bool {
 	material := resolved.material
-	if int64(len(material.payloadBytes)) > maxPrimaryPayloadBytes || int64(len(material.runtimeSupportBytes)) > maxRuntimeSupportBytes ||
-		int64(len(material.trust.vaultCACertBytes)) > maxWorkloadVaultCABytes || int64(len(material.trust.workloadTLSBundleBytes)) > maxWorkloadTLSBundleBytes {
+	if int64(len(material.payloadBytes)) > maxPrimaryPayloadBytes || int64(len(material.runtimeSupportBytes)) > maxRuntimeSupportBytes {
 		return false
 	}
 	return validateResolvedExecutionMaterialBudget(resolvedMaterialFacts{
 		payloadBytes: material.payloadBytes, runtimeSupportBytes: material.runtimeSupportBytes,
-		mounts: material.mounts, trust: material.trust,
+		mounts: material.mounts,
 	}) == nil
 }
 
@@ -290,46 +285,37 @@ func bindingOutputValid(resolved resolvedExecution) bool {
 	return strings.TrimSpace(resolved.plan.outputID) != ""
 }
 
+// boundCommandPrefixLength is how many arguments the command of a bound run
+// has before the caller's own.
+const boundCommandPrefixLength = 13
+
 func bindingCommandValid(resolved resolvedExecution) bool {
 	command := resolved.plan.runtimeCommand
 	args := command.arguments
-	if command.executable != executionRuntimeSupportPath || len(args) < 12 || resolved.plan.timeoutSeconds < 0 {
+	if command.executable != executionRuntimeSupportPath || len(args) < boundCommandPrefixLength || resolved.plan.timeoutSeconds < 0 {
 		return false
 	}
-	prefix := [...]string{
+	prefix := [boundCommandPrefixLength]string{
 		"supervisor", "--payload-archive", executionRuntimePayloadRoot + "/" + executionPayloadArchiveName,
 		"--work-dir", executionRuntimeWorkDir, "--result-dir", executionRuntimeResultDir,
 		"--entrypoint", executionRuntimeEntrypointPath, "--timeout-seconds",
-		strconv.Itoa(resolved.plan.timeoutSeconds), "--",
+		strconv.Itoa(resolved.plan.timeoutSeconds), "--no-identity", "--",
 	}
-	return slices.Equal(args[:12], prefix[:]) && len(args)-12 <= 100
+	return slices.Equal(args[:boundCommandPrefixLength], prefix[:]) && len(args)-boundCommandPrefixLength <= 100
 }
 
+// bindingEnvironmentValid also refuses every variable that would hand the run
+// a workload identity or a Vault: no run has one.
 func bindingEnvironmentValid(resolved resolvedExecution) bool {
 	env := resolved.plan.semanticEnvironment
-	auth := resolved.plan.authority
 	if env == nil || env["EXEC_ARTIFACT_DIGEST"] != resolved.plan.artifactDigest || env["EXEC_WORK_DIR"] != executionRuntimeWorkDir ||
-		env["SERVICE_ID"] != "execution" || env["VAULT_ADDR"] != auth.workloadVault.address ||
-		env["EXEC_WORKLOAD_VAULT_AUTH_MODE"] != auth.workloadVault.mode ||
-		env["EXEC_WORKLOAD_VAULT_AUTH_MOUNT"] != auth.workloadVault.authMount ||
-		env["EXEC_WORKLOAD_VAULT_AUTH_ROLE"] != auth.workloadVault.authRole ||
-		env["EXEC_WORKLOAD_VAULT_JWT_AUDIENCE"] != auth.workloadVault.jwtAudience {
+		env["SERVICE_ID"] != "execution" {
 		return false
 	}
-	for key, present := range map[string]bool{
-		"VAULT_CACERT":  auth.trustMaterial.vaultCACert,
-		"SSL_CERT_FILE": auth.trustMaterial.workloadTLSBundle,
-	} {
-		value, exists := env[key]
-		if exists != present || present && value == "" {
+	for _, key := range submittedIdentityEnvKeys {
+		if _, present := env[key]; present {
 			return false
 		}
-	}
-	if auth.trustMaterial.vaultCACert && env["VAULT_CACERT"] != executionRuntimePlatformDir+"/"+executionWorkloadVaultCAName {
-		return false
-	}
-	if auth.trustMaterial.workloadTLSBundle && env["SSL_CERT_FILE"] != executionRuntimePlatformDir+"/"+executionWorkloadTLSBundleName {
-		return false
 	}
 	return true
 }
@@ -384,18 +370,7 @@ func bindingMountsValid(resolved resolvedExecution) bool {
 }
 
 func bindingAuthorityValid(resolved resolvedExecution) bool {
-	auth := resolved.plan.authority
-	if auth.withoutIdentity || auth.runtimeProfileName != resolved.plan.runtimeProfile.name || !bindingExactDigest(auth.workloadZoneVaultConfigDigest) ||
-		auth.workloadVault.mode != "vault_identity_jwt" || strings.TrimSpace(auth.workloadVault.address) == "" ||
-		strings.TrimSpace(auth.workloadVault.authMount) == "" || strings.TrimSpace(auth.workloadVault.authRole) == "" ||
-		strings.TrimSpace(auth.workloadVault.jwtAudience) == "" ||
-		auth.workloadVault.address != strings.TrimSpace(auth.workloadVault.address) ||
-		auth.workloadVault.authMount != strings.TrimSpace(auth.workloadVault.authMount) ||
-		auth.workloadVault.authRole != strings.TrimSpace(auth.workloadVault.authRole) ||
-		auth.workloadVault.jwtAudience != strings.TrimSpace(auth.workloadVault.jwtAudience) {
-		return false
-	}
-	return true
+	return resolved.plan.authority.runtimeProfileName == resolved.plan.runtimeProfile.name
 }
 
 func bindingSupportValid(resolved resolvedExecution) bool {
@@ -403,15 +378,10 @@ func bindingSupportValid(resolved resolvedExecution) bool {
 		digestBytes(resolved.material.runtimeSupportBytes) == resolved.plan.runtimeSupportDigest
 }
 
-func bindingTmpfsValid(resolved resolvedExecution) bool {
-	return resolved.plan.runtimeIdentityTmpfsSize > 0
-}
-
 // bindingExpectedJobEnvelope returns the job settings a bound run on the named
 // profile must have. It lists the profiles by name: the binding and the
-// private replay format record no agent container and no run without an
-// identity, so a run on the agent profile has no expected envelope and is
-// never bound.
+// private replay format record no agent container, so a run on the agent
+// profile has no expected envelope and is never bound.
 func bindingExpectedJobEnvelope(profileName string) (resolvedJobEnvelope, bool) {
 	switch profileName {
 	case runtimeProfileDefaultStaticScript:
@@ -433,19 +403,12 @@ func bindingJobEnvelopeValid(resolved resolvedExecution) bool {
 		actual.restartPolicy == fixed.restartPolicy && actual.reschedulePolicy == fixed.reschedulePolicy
 }
 
-func bindingTrustValid(resolved resolvedExecution) bool {
-	flags, trust := resolved.plan.authority.trustMaterial, resolved.material.trust
-	return flags.vaultCACert == (len(trust.vaultCACertBytes) > 0) &&
-		flags.workloadTLSBundle == (len(trust.workloadTLSBundleBytes) > 0) &&
-		flags.vaultCACert == flags.workloadTLSBundle
-}
-
 func bindingPlacementValid(resolved resolvedExecution) bool {
 	host, placement := resolved.host, resolved.custodyPlacement
 	if host.stagingRootDir != placement.stagingRootDir || host.owner.UID < 0 || host.owner.GID < 0 || strings.TrimSpace(host.datacenter) == "" || host.datacenter != strings.TrimSpace(host.datacenter) {
 		return false
 	}
-	for _, path := range []string{placement.stagingRootDir, placement.resultsRootDir, host.spireSourceDir} {
+	for _, path := range []string{placement.stagingRootDir, placement.resultsRootDir} {
 		cleaned, err := normalizeAbsoluteSubmitPath("captured placement", path)
 		if err != nil || path != cleaned {
 			return false
@@ -459,8 +422,6 @@ func bindingCaptureMaterialIdentities(resolved resolvedExecution) bindingMateria
 		primary: bindingPresentMaterial(resolved.material.payloadBytes),
 		support: bindingPresentMaterial(resolved.material.runtimeSupportBytes),
 		mounts:  make([]bindingMountMaterialIdentity, len(resolved.material.mounts)),
-		vaultCA: bindingOptionalTrustMaterial(resolved.material.trust.vaultCACertBytes),
-		tls:     bindingOptionalTrustMaterial(resolved.material.trust.workloadTLSBundleBytes),
 	}
 	for index, archive := range resolved.material.mounts {
 		plan := resolved.plan.mounts[index]
@@ -487,13 +448,6 @@ func bindingCaptureMaterialIdentities(resolved resolvedExecution) bindingMateria
 
 func bindingPresentMaterial(content []byte) bindingMaterialDescriptor {
 	return bindingMaterialDescriptor{state: bindingStatePresent, length: int64(len(content)), digest: sha256.Sum256(content)}
-}
-
-func bindingOptionalTrustMaterial(content []byte) bindingMaterialDescriptor {
-	if len(content) == 0 {
-		return bindingMaterialDescriptor{state: bindingStateAbsent}
-	}
-	return bindingPresentMaterial(content)
 }
 
 func bindingInvalidFamily() error {

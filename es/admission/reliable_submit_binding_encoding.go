@@ -39,13 +39,10 @@ const (
 	bindingMountRecord
 	bindingEntryRecord
 	bindingAuthorityRecord
-	bindingVaultRecord
-	bindingTrustFlagsRecord
 	bindingSupportRecord
 	bindingJobRecord
 	bindingRestartRecord
 	bindingRescheduleRecord
-	bindingTrustRecord
 )
 
 func bindingCheckedAdd(current, addition, limit int64) (int64, bool) {
@@ -314,36 +311,7 @@ func bindingRecordFields(encoder *bindingEncoder, kind bindingRecordKind, resolv
 		if err := bindingEmitState(encoder, 1, bindingStatePresent); err != nil {
 			return err
 		}
-		if err := bindingEmitString(encoder, 2, plan.authority.runtimeProfileName); err != nil {
-			return err
-		}
-		if err := bindingEmitRecord(encoder, 3, bindingVaultRecord, resolved, family, 0, 0); err != nil {
-			return err
-		}
-		if err := bindingEmitString(encoder, 4, plan.authority.workloadZoneVaultConfigDigest); err != nil {
-			return err
-		}
-		return bindingEmitRecord(encoder, 5, bindingTrustFlagsRecord, resolved, family, 0, 0)
-	case bindingVaultRecord:
-		vault := plan.authority.workloadVault
-		if err := bindingEmitString(encoder, 1, vault.mode); err != nil {
-			return err
-		}
-		if err := bindingEmitString(encoder, 2, vault.address); err != nil {
-			return err
-		}
-		if err := bindingEmitString(encoder, 3, vault.authMount); err != nil {
-			return err
-		}
-		if err := bindingEmitString(encoder, 4, vault.authRole); err != nil {
-			return err
-		}
-		return bindingEmitString(encoder, 5, vault.jwtAudience)
-	case bindingTrustFlagsRecord:
-		if err := bindingEmitBool(encoder, 1, plan.authority.trustMaterial.vaultCACert); err != nil {
-			return err
-		}
-		return bindingEmitBool(encoder, 2, plan.authority.trustMaterial.workloadTLSBundle)
+		return bindingEmitString(encoder, 2, plan.authority.runtimeProfileName)
 	case bindingSupportRecord:
 		if err := bindingEmitString(encoder, 1, plan.runtimeSupportDigest); err != nil {
 			return err
@@ -406,19 +374,6 @@ func bindingRecordFields(encoder *bindingEncoder, kind bindingRecordKind, resolv
 			return err
 		}
 		return bindingEmitI64(encoder, 5, reschedule.maxDelay)
-	case bindingTrustRecord:
-		vaultState := bindingStateAbsent
-		if len(resolved.material.trust.vaultCACertBytes) > 0 {
-			vaultState = bindingStatePresent
-		}
-		tlsState := bindingStateAbsent
-		if len(resolved.material.trust.workloadTLSBundleBytes) > 0 {
-			tlsState = bindingStatePresent
-		}
-		if err := bindingEmitMaterialDescriptor(encoder, 1, vaultState, resolved.material.trust.vaultCACertBytes); err != nil {
-			return err
-		}
-		return bindingEmitMaterialDescriptor(encoder, 2, tlsState, resolved.material.trust.workloadTLSBundleBytes)
 	}
 	return bindingInvalidFacts()
 }
@@ -673,13 +628,7 @@ func bindingEncodeCanonical(encoder *bindingEncoder, resolved resolvedExecution,
 	if err := bindingEmitRecord(encoder, 15, bindingSupportRecord, resolved, family, 0, 0); err != nil {
 		return err
 	}
-	if err := bindingEmitI64(encoder, 16, plan.runtimeIdentityTmpfsSize); err != nil {
-		return err
-	}
-	if err := bindingEmitRecord(encoder, 17, bindingJobRecord, resolved, family, 0, 0); err != nil {
-		return err
-	}
-	return bindingEmitRecord(encoder, 18, bindingTrustRecord, resolved, family, 0, 0)
+	return bindingEmitRecord(encoder, 16, bindingJobRecord, resolved, family, 0, 0)
 }
 
 func bindingMeasureCanonical(resolved resolvedExecution, family reliableBindingFamily) (int64, error) {
