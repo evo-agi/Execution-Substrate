@@ -385,11 +385,13 @@ func TestRemoteAlphaHostFirewallRejectsInvalidSettings(t *testing.T) {
 		{"service port is ssh", []string{"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_PORTS=22 8445"}, "must not contain SSH_PORT"},
 		{"service ports empty", []string{"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_PORTS= "}, "SERVICE_PORTS must name at least one port"},
 		{"port out of range", []string{"REMOTE_ALPHA_HOST_FIREWALL_VAULT_PORT=70000"}, "outside 1-65535"},
+		{"port 65536", []string{"REMOTE_ALPHA_HOST_FIREWALL_VAULT_PORT=65536"}, "outside 1-65535"},
 		{"port zero", []string{"REMOTE_ALPHA_HOST_FIREWALL_VAULT_PORT=0"}, "outside 1-65535"},
 		{"interface list empty", []string{"REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_INTERFACES= "}, "must name at least one interface"},
 		{"interface with quote", []string{"REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_INTERFACES=docker0 eth\"0"}, "is not an interface name"},
 		{"interface too long", []string{"REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_INTERFACES=abcdefghijklmnop"}, "is not an interface name"},
 		{"interface star inside", []string{"REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_INTERFACES=br*x"}, "is not an interface name"},
+		{"interface 15 with star", []string{"REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_INTERFACES=abcdefghijklmno*"}, "is not an interface name"},
 		{"dns loopback", []string{"REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_DNS_SERVERS=127.0.0.53"}, "loopback resolver"},
 		{"dns mapped loopback", []string{"REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_DNS_SERVERS=::ffff:127.0.0.1"}, "loopback resolver"},
 		{"vault network", []string{"REMOTE_ALPHA_HOST_FIREWALL_VAULT_ADDRESS=172.17.0.1/16"}, "is not an IP address"},
@@ -546,6 +548,54 @@ func TestRemoteAlphaHostFirewallSettingsFilePrecedenceAndEdges(t *testing.T) {
 		t.Fatalf("a last line without a newline must be read: %s", stdout)
 	}
 	hostFirewallRun(t, append(append([]string{}, env...), "REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS=1800"), "--render")
+}
+
+// Accepted limit values and interface names: port 65535, a 14-character
+// prefix plus "*", a 15-character name, repeated interfaces standing once,
+// wildcard-only interfaces and IPv6-only source rules.
+func TestRemoteAlphaHostFirewallRenderLimitsAndNames(t *testing.T) {
+	t.Parallel()
+	stdout := hostFirewallRun(t, hostFirewallBaseEnv(t, "",
+		"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_PORTS=65535",
+		"REMOTE_ALPHA_HOST_FIREWALL_VAULT_PORT=9200",
+		"REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_INTERFACES=docker0 docker0 abcdefghijklmn* abcdefghijklmno",
+	), "--render")
+	assertContainsAll(t, "limits", stdout,
+		"#   service_ports = 65535", "#   vault = 172.17.0.1 tcp/9200",
+		"ip saddr { 10.0.0.30/32 } tcp dport { 65535 } accept",
+		"ip daddr 172.17.0.1 tcp dport 9200 accept",
+		"tcp dport 9200 counter name \"host_to_vault_source_kept\" snat ip to 172.17.0.1",
+		"#   container_interfaces = docker0 abcdefghijklmn* abcdefghijklmno",
+		`iifname { "docker0", "abcdefghijklmno" } goto container_to_host`,
+		`iifname "abcdefghijklmn*" goto container_to_host`,
+		`oifname { "docker0", "abcdefghijklmno" } ct state new counter name "into_container" drop`,
+		`oifname "abcdefghijklmn*" ct state new counter name "into_container" drop`,
+	)
+	if strings.Count(stdout, `"docker0"`) != 3 || strings.Count(stdout, `"abcdefghijklmno"`) != 3 || strings.Count(stdout, `"abcdefghijklmn*"`) != 3 {
+		t.Fatalf("repeated or wildcard interfaces rendered wrong: %s", stdout)
+	}
+	wild := hostFirewallRun(t, hostFirewallBaseEnv(t, "", "REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_INTERFACES=br-*"), "--render")
+	assertContainsNone(t, "wildcard-only interfaces", wild, "iifname {  }", "oifname {  }")
+	if strings.Count(wild, `iifname "br-*"`) != 2 || strings.Count(wild, `oifname "br-*"`) != 1 {
+		t.Fatalf("wildcard-only interfaces rendered wrong: %s", wild)
+	}
+	v4 := hostFirewallRun(t, hostFirewallBaseEnv(t, "",
+		"REMOTE_ALPHA_HOST_FIREWALL_SSH_SOURCES=10.0.0.0/24",
+		"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=10.0.0.30/32",
+	), "--render")
+	assertContainsNone(t, "IPv4-only sources", v4, "ip6 saddr {", "saddr {  }")
+	v6 := hostFirewallRun(t, hostFirewallBaseEnv(t, "",
+		"REMOTE_ALPHA_HOST_FIREWALL_SSH_SOURCES=2001:db8::1/128",
+		"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=2001:db8::2/128",
+		"REMOTE_ALPHA_HOST_FIREWALL_VAULT_ADDRESS=fd00:17::1",
+	), "--render")
+	assertContainsAll(t, "IPv6-only sources", v6,
+		"ip6 saddr { 2001:db8::1/128 } tcp dport 22 accept",
+		"ip6 saddr { 2001:db8::2/128 } tcp dport { 8444, 8445 } accept",
+		"ip6 daddr fd00:17::1 tcp dport 8200 accept",
+		"snat ip6 to [fd00:17::1]",
+	)
+	assertContainsNone(t, "IPv6-only sources", v6, "ip saddr", "saddr {  }", "ip daddr 172.17.0.1")
 }
 
 // TestRemoteAlphaHostFirewallSSHDDropInWithRealSSHD checks the rendered
@@ -758,6 +808,91 @@ udp UNCONN 0 0 0.0.0.0:41641 0.0.0.0:* users:(("chronyd",pid=10,fd=5))
 tcp ESTAB 0 0 10.0.0.10:22 10.0.0.30:50000 users:(("sshd",pid=11,fd=4))
 `
 
+// DNS server duplicates, comments/trailing words on nameserver lines,
+// empty daemon.json dns, non-boolean ipv6 values, and every source label the
+// plan can print.
+func TestRemoteAlphaHostFirewallDNSSettingsAndSources(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	daemon := filepath.Join(dir, "daemon.json")
+	resolv := filepath.Join(dir, "resolv.conf")
+	systemdConf := filepath.Join(dir, "systemd-resolv.conf")
+	auto := hostFirewallBaseEnv(t, "",
+		"REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_DNS_SERVERS=auto",
+		"REMOTE_ALPHA_HOST_FIREWALL_DOCKER_DAEMON_JSON="+daemon,
+		"REMOTE_ALPHA_HOST_FIREWALL_RESOLV_CONF="+resolv,
+		"REMOTE_ALPHA_HOST_FIREWALL_SYSTEMD_RESOLV_CONF="+systemdConf,
+	)
+	describe := func(env []string) string {
+		out, code := runHostFirewallPython(t, env, "", "describe")
+		if code != 0 {
+			t.Fatalf("describe: exit %d: %s", code, out)
+		}
+		return out
+	}
+	explicit := hostFirewallEnvWith(hostFirewallBaseEnv(t, ""), "REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_DNS_SERVERS=10.0.0.1 10.0.0.1")
+	out := hostFirewallRun(t, explicit, "--render")
+	if strings.Count(out, "ip daddr { 10.0.0.1 } udp dport 53 accept") != 1 || strings.Count(out, "ip daddr { 10.0.0.1 } tcp dport 53 accept") != 1 ||
+		!strings.Contains(describe(explicit), "container dns servers: 10.0.0.1 (from REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_DNS_SERVERS)") {
+		t.Fatalf("explicit duplicate DNS servers or source: %s", out)
+	}
+	writeFile(t, daemon, []byte(`{"dns": ["10.0.0.53", "10.0.0.53"]}`), 0o644)
+	out = hostFirewallRun(t, auto, "--render")
+	if strings.Count(out, "ip daddr { 10.0.0.53 } udp dport 53 accept") != 1 || strings.Count(out, "ip daddr { 10.0.0.53 } tcp dport 53 accept") != 1 ||
+		!strings.Contains(describe(auto), "container dns servers: 10.0.0.53 (from "+daemon+")") {
+		t.Fatalf("daemon.json duplicate DNS servers or source: %s", out)
+	}
+	writeFile(t, daemon, []byte(`{}`), 0o644)
+	writeFile(t, resolv, []byte("nameserver 10.0.0.2 # comment\nnameserver 10.0.0.2 extra\nnameserver\n"), 0o644)
+	out = hostFirewallRun(t, auto, "--render")
+	if strings.Count(out, "ip daddr { 10.0.0.2 } udp dport 53 accept") != 1 || strings.Count(out, "ip daddr { 10.0.0.2 } tcp dport 53 accept") != 1 ||
+		!strings.Contains(out, "(from "+resolv+")") {
+		t.Fatalf("resolv.conf duplicate/comment DNS or source: %s", out)
+	}
+	writeFile(t, resolv, []byte("nameserver\n"), 0o644)
+	out = hostFirewallRun(t, auto, "--render")
+	if strings.Contains(out, "dport 53 accept") || !strings.Contains(out, "container_dns_servers = (none)") {
+		t.Fatalf("a bare nameserver line must not name a resolver: %s", out)
+	}
+	writeFile(t, daemon, []byte(`{"dns": []}`), 0o644)
+	writeFile(t, resolv, []byte("nameserver 10.0.0.4\n"), 0o644)
+	if out := hostFirewallRun(t, auto, "--render"); !strings.Contains(out, "ip daddr { 10.0.0.4 } udp dport 53 accept") || !strings.Contains(out, "(from "+resolv+")") {
+		t.Fatalf("empty daemon.json dns list must read resolv.conf: %s", out)
+	}
+	for _, content := range []string{`{"ipv6": "true"}`, `{"ipv6": 1}`} {
+		writeFile(t, daemon, []byte(content), 0o644)
+		writeFile(t, resolv, []byte("nameserver 10.0.0.5\nnameserver fe80::1\n"), 0o644)
+		out := hostFirewallRun(t, auto, "--render")
+		if strings.Contains(out, "fe80::1") || strings.Contains(out, "ip6 daddr { 10.0.0.5") || !strings.Contains(out, "ip daddr { 10.0.0.5 } udp dport 53 accept") {
+			t.Fatalf("daemon.json ipv6=%s must not keep IPv6 resolvers: %s", content, out)
+		}
+	}
+	writeFile(t, daemon, []byte(`{}`), 0o644)
+	writeFile(t, resolv, []byte("nameserver 127.0.0.53\n"), 0o644)
+	writeFile(t, systemdConf, []byte("nameserver 10.0.0.6\n"), 0o644)
+	if desc := describe(auto); !strings.Contains(desc, "container dns servers: 10.0.0.6 (from "+systemdConf+")") {
+		t.Fatalf("systemd-resolved source: %s", desc)
+	}
+	writeFile(t, resolv, []byte("nameserver 10.0.0.7\nnameserver fe80::1\n"), 0o644)
+	if desc := describe(auto); !strings.Contains(desc, "container dns servers: 10.0.0.7 (from "+resolv+", IPv6 resolvers dropped as Docker does without IPv6)") {
+		t.Fatalf("resolv.conf dropped IPv6 source: %s", desc)
+	}
+	if err := os.Remove(resolv); err != nil {
+		t.Fatal(err)
+	}
+	if desc := describe(auto); !strings.Contains(desc, "container dns servers: (none) (from none (Docker falls back to public resolvers))") {
+		t.Fatalf("no source: %s", desc)
+	}
+	writeFile(t, resolv, []byte("nameserver 127.0.0.1\n"), 0o644)
+	if desc := describe(auto); !strings.Contains(desc, "container dns servers: (none) (from none usable in "+resolv+" (Docker falls back to public resolvers))") {
+		t.Fatalf("unusable resolv.conf source: %s", desc)
+	}
+	writeFile(t, resolv, []byte("nameserver 10.0.0.8\n"), 0o644)
+	if desc := describe(auto); !strings.Contains(desc, "container dns servers: 10.0.0.8 (from "+resolv+")") {
+		t.Fatalf("resolv.conf source: %s", desc)
+	}
+}
+
 func TestRemoteAlphaHostFirewallListenerClassification(t *testing.T) {
 	t.Parallel()
 	output, code := runHostFirewallPython(t, hostFirewallBaseEnv(t, ""), hostFirewallSampleListeners, "listeners", "32768")
@@ -801,6 +936,15 @@ func TestRemoteAlphaHostFirewallListenerEdges(t *testing.T) {
 	}
 	if output, code := runHostFirewallPython(t, env, "", "listeners", "32768x"); code != 2 || !strings.Contains(output, "ephemeral port floor is not a number") {
 		t.Fatalf("invalid floor: exit %d: %s", code, output)
+	}
+	accepted := hostFirewallEnvWith(env, "REMOTE_ALPHA_HOST_FIREWALL_ACCEPT_BLOCKED_LISTENERS=udp/0546 udp/05353")
+	output, code = runHostFirewallPython(t, accepted, "udp UNCONN 0 0 0.0.0.0:5353 0.0.0.0:* users:((\"avahi\",pid=8,fd=1))\n", "listeners", "32768")
+	if code != 0 || !strings.Contains(output, "BLOCKED from LAN and containers (accepted in settings)") {
+		t.Fatalf("leading-zero accepted listener: exit %d: %s", code, output)
+	}
+	output, code = runHostFirewallPython(t, accepted, "", "describe")
+	if code != 0 || !strings.Contains(output, "accepted blocked listeners: udp/546 udp/5353") {
+		t.Fatalf("accepted listeners printed unnormalized: exit %d: %s", code, output)
 	}
 }
 
@@ -972,6 +1116,74 @@ func TestRemoteAlphaHostFirewallPythonCommandEdges(t *testing.T) {
 	} {
 		writeFile(t, daemon, []byte(tc.content), 0o644)
 		hostFirewallMustFail(t, auto, "--render", 2, tc.want)
+	}
+}
+
+func TestRemoteAlphaHostFirewallSSHRenderEdges(t *testing.T) {
+	t.Parallel()
+	base := hostFirewallBaseEnv(t, "")
+	keysOnly, code := runHostFirewallPython(t, base, "", "render-sshd")
+	if code != 0 || strings.Contains(keysOnly, "Match Address") || !strings.Contains(keysOnly, "PasswordAuthentication no\nKbdInteractiveAuthentication no\nX11Forwarding no\n") {
+		t.Fatalf("keys-only sshd drop-in: exit %d: %s", code, keysOnly)
+	}
+	withSources := hostFirewallEnvWith(base, "REMOTE_ALPHA_HOST_FIREWALL_SSH_PASSWORD_SOURCES=10.0.0.20/32 fe80::/10")
+	dropIn, code := runHostFirewallPython(t, withSources, "", "render-sshd")
+	if code != 0 || !strings.Contains(dropIn, "PasswordAuthentication no\nKbdInteractiveAuthentication no\nX11Forwarding no\nMatch Address 10.0.0.20/32,fe80::/10\n\tPasswordAuthentication yes\n") {
+		t.Fatalf("two password sources drop-in: exit %d: %s", code, dropIn)
+	}
+}
+
+func TestRemoteAlphaHostFirewallRollbackScript(t *testing.T) {
+	t.Parallel()
+	fakeBin := t.TempDir()
+	for _, name := range []string{"nft", "systemctl"} {
+		writeFile(t, filepath.Join(fakeBin, name), []byte("#!/bin/sh\n"), 0o755)
+	}
+	runDir := t.TempDir()
+	env := hostFirewallBaseEnv(t, fakeBin, "REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR="+runDir)
+	dropIn := hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_SSHD_DROP_IN")
+	internal := filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_host_firewall.sh")
+	write := func() {
+		script := fmt.Sprintf("set -euo pipefail\nsource %q\nremote_alpha_host_firewall_defaults\nremote_alpha_host_firewall_write_rollback_script %q\n", internal, runDir)
+		cmd := exec.Command("/bin/bash", "-c", script)
+		cmd.Dir = executionSubstrateRepoRoot
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("write_rollback_script: %v: %s", err, out)
+		}
+	}
+	nftPath, systemctlPath := filepath.Join(fakeBin, "nft"), filepath.Join(fakeBin, "systemctl")
+	cpPath, err := exec.LookPath("cp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmPath, err := exec.LookPath("rm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(runDir, "unconfirmed")
+	write()
+	scriptPath := filepath.Join(runDir, "rollback.sh")
+	want := strings.Join([]string{
+		"#!/bin/sh",
+		"# Restores the state from before es-host-firewall --apply.",
+		"'" + nftPath + "' -f '" + filepath.Join(runDir, "rollback.nft") + "'",
+		"'" + rmPath + "' -f '" + dropIn + "'",
+		"if '" + systemctlPath + "' is-active --quiet 'ssh.service'; then '" + systemctlPath + "' reload 'ssh.service'; fi",
+		"'" + rmPath + "' -f '" + marker + "'",
+		"",
+	}, "\n")
+	if got := mustRead(t, scriptPath); got != want {
+		t.Fatalf("rollback script without previous drop-in:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	if info, err := os.Stat(scriptPath); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("rollback script mode %v, want 0700 (err %v)", info, err)
+	}
+	writeFile(t, filepath.Join(runDir, "sshd-previous.conf"), []byte("previous\n"), 0o600)
+	write()
+	want = strings.Replace(want, "'"+rmPath+"' -f '"+dropIn+"'", "'"+cpPath+"' -p '"+filepath.Join(runDir, "sshd-previous.conf")+"' '"+dropIn+"'", 1)
+	if got := mustRead(t, scriptPath); got != want {
+		t.Fatalf("rollback script with previous drop-in:\ngot:\n%s\nwant:\n%s", got, want)
 	}
 }
 
