@@ -1,6 +1,7 @@
 package app_test
 
 import (
+	"context"
 	"encoding/json"
 	"io/fs"
 	"os"
@@ -65,6 +66,15 @@ full)
   ( while :; do sleep 1000 & done ) 2>/dev/null
   read -r nothing < left-behind
   ;;
+attack)
+  # Without a pause, try to stop each thread of the supervisor.
+  trap '' TERM
+  threads=$(ls "/proc/$PPID/task")
+  for name in one two three; do
+    ( while :; do kill -STOP $threads; done ) 2>/dev/null &
+  done
+  wait_forever
+  ;;
 pipe)
   mkfifo "$result/pipe"
   ;;
@@ -106,7 +116,9 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 
 	docker := func(t *testing.T, arguments ...string) string {
 		t.Helper()
-		output, err := exec.Command("docker", arguments...).CombinedOutput()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		output, err := exec.CommandContext(ctx, "docker", arguments...).CombinedOutput()
 		if err != nil {
 			t.Fatalf("docker %s: %v\n%s", strings.Join(arguments, " "), err, output)
 		}
@@ -143,11 +155,19 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 			exitCode: 124, end: "timed_out", asked: true, atLeast: 3 * time.Second, atMost: 12 * time.Second},
 		{name: "time limit, the workload does not end", mode: "stubborn", options: []string{"--timeout-seconds", "2", "--time-to-finish-seconds", "3"},
 			exitCode: 124, end: "timed_out", asked: true, atLeast: 5 * time.Second, atMost: 15 * time.Second},
+		{name: "time limit without a time to finish of its own, the workload does not end", mode: "stubborn", options: []string{"--timeout-seconds", "1"},
+			exitCode: 124, end: "timed_out", asked: true, atLeast: 6 * time.Second, atMost: 9 * time.Second},
 		{name: "time limit at the process limit", mode: "full", options: []string{"--timeout-seconds", "2", "--time-to-finish-seconds", "1"},
 			exitCode: 124, end: "timed_out"},
 
 		{name: "time limit, with an identity", mode: "identity", identity: true, options: []string{"--timeout-seconds", "2"},
 			exitCode: 124, end: "timed_out", asked: true, atLeast: 3 * time.Second},
+
+		// The thread that signals the workload has the workload's rights for a
+		// moment. With the workload's real user ID too, most such runs would
+		// never end.
+		{name: "time limit, the workload attacks the supervisor", mode: "attack", options: []string{"--timeout-seconds", "2", "--time-to-finish-seconds", "1"},
+			exitCode: 124, end: "timed_out", atMost: 15 * time.Second},
 
 		{name: "told to stop", mode: "polite", options: []string{"--time-to-finish-seconds", "20"}, act: stop,
 			exitCode: 143, end: "stopped", asked: true, atMost: 10 * time.Second},
@@ -155,7 +175,7 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		// job does not name another time.
 		{name: "told to stop within 5 seconds, the workload does not end", mode: "stubborn",
 			act:      func(t *testing.T, container string) { docker(t, "stop", "--time", "5", container) },
-			exitCode: 143, end: "stopped", asked: true, atLeast: 2 * time.Second},
+			exitCode: 143, end: "stopped", asked: true, atLeast: 2 * time.Second, atMost: 4 * time.Second},
 		// Then the 5 seconds it has at its time limit shrink to 2.
 		{name: "told to stop after the time limit", mode: "stubborn", options: []string{"--timeout-seconds", "2"}, act: stop, actAfter: "asked",
 			exitCode: 124, end: "timed_out", asked: true, atMost: 3500 * time.Millisecond},
