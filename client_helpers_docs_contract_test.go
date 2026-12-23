@@ -18,6 +18,9 @@ func TestClientHelpersDocsSentences(t *testing.T) {
 		},
 		".docs/supported_local_cp_consumer_runbook.md": {
 			"Use `.runbooks/system/Governed Execution ES System Bring-Up.md` for the broader troubleshooting matrix and diagnostics collection.",
+			// Only 503 submission_failed can leave a run behind that the caller
+			// does not know of; every other refusal of a submit comes earlier.
+			"| `:submit` returns `execution_runtime_unavailable`, `submission_failed`, or a Nomad/Docker runtime placement problem after readiness | `execution_runtime_unavailable` or `500 submission_failed`: ES stopped before it sent the job to Nomad. `503 submission_failed`: ES could not confirm whether Nomad took the job, so the run may have started; the operator must look in Nomad before anyone submits again, as \"What do the failures mean?\" in `.runbooks/system/Governed Execution ES System Bring-Up.md` says. A placement problem: the substrate has the job, but could not place or run that workload shape.",
 		},
 		".docs/system_overview/configuration.md": {
 			"- execution failure after successful submit - invalid input - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)",

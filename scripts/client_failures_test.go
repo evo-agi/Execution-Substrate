@@ -40,6 +40,14 @@ const (
 	submitLostAnswerAdvice     = "No answer to submit arrived, so ES may have started this run. Do not submit again yet: that can start a second run. Ask the operator to check Nomad for a new exec-run-... job first."
 )
 
+const logsUnavailableAdvice = "The run has not started yet or its logs are gone: check the run's status, and ask again once it runs."
+
+// clientFailureAdviceEnd is how every next step ends: with the diagnostics
+// command of its category and the runbook that holds the failure matrix.
+func clientFailureAdviceEnd(categoryKey string) string {
+	return " Run scripts/70_diagnostics.sh --category " + categoryKey + " to collect the bounded diagnostics bundle. See \"" + repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md") + "\" for the troubleshooting matrix."
+}
+
 func writeClientFailureTextFile(t *testing.T, name string, text string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)
@@ -111,8 +119,10 @@ func TestAdmissionPolicyRefusalsGetTheirOwnCategory(t *testing.T) {
 func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 	const (
 		readinessRetry = "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying "
-		logsAdvice     = "The run has not started yet or its logs are gone: check the run's status, and ask again once it runs."
+		trustRetry     = "Check the published artifact, aggregate evidence, and EGS trust inputs before retrying "
+		inputRetry     = "Check request JSON, env vars, readable file paths, and run_id values before retrying "
 	)
+	logsAdvice := logsUnavailableAdvice + clientFailureAdviceEnd("readiness")
 	for _, tc := range []struct {
 		name         string
 		phase        string
@@ -129,6 +139,12 @@ func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 		{"prepare trust_model_unavailable", "prepare", "503", "trust_model_unavailable", readinessCategory, readinessRetry + "prepare.", ""},
 		{"submit trust_model_unavailable", "submit", "503", "trust_model_unavailable", readinessCategory, readinessRetry + "submit.", "may have started this run"},
 		{"logs_unavailable", "logs", "409", "logs_unavailable", readinessCategory, logsAdvice, "restore service health"},
+		// Unchanged neighbours: what the registry does not hold, or holds in
+		// a form ES refuses, is still about the artifact, and a refused
+		// request is about the request, not about CA_CERT.
+		{"prepare artifact_evidence_not_found", "prepare", "404", "artifact_evidence_not_found", trustCategory, trustRetry + "prepare.", ""},
+		{"prepare mount_artifact_invalid", "prepare", "409", "mount_artifact_invalid", trustCategory, trustRetry + "prepare.", ""},
+		{"prepare invalid_request", "prepare", "400", "invalid_request", inputCategory, inputRetry + "prepare.", "CA_CERT"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			responsePath := writeClientFailureTextFile(t, "response.json", `{"code":"`+tc.code+`","message":"`+tc.code+`"}`)
@@ -150,9 +166,9 @@ func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		"could not read the artifact's payload or aggregate evidence from the artifact registry (`503 payload_unavailable`, `503 artifact_evidence_unavailable`)",
-		"could not read the trust model at prepare or submit (`503 trust_model_unavailable`)",
-		"A `503 trust_model_unavailable` answer at submit has started nothing",
+		"ES could not read the artifact's payload or aggregate evidence from the artifact registry, or what it read does not match its digest (`503 payload_unavailable`, `503 artifact_evidence_unavailable`), got no trust model it accepts from EGS at prepare or submit (`503 trust_model_unavailable`), or has no logs because the run has not started yet or its logs are gone (`409 logs_unavailable`).",
+		"; for `409 logs_unavailable`, the run's status from `scripts/50_lifecycle.sh`.",
+		"A `503 trust_model_unavailable` answer at submit has started nothing: ES sends the job to Nomad only after its last trust read succeeds. It can have staged the run's files by then: see the staging guidance below this table.",
 		"For `409 logs_unavailable`, the service is fine. The run has not started yet or its logs are gone: check the run's status, and ask again once it runs.",
 	} {
 		if row := bringupMatrixRow(t, readinessCategory); !strings.Contains(row, want) {
@@ -635,7 +651,8 @@ func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) 
 		{"read failure without a certificate alert", "submit", "56", "curl: (56) OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 0", readinessCategory, submitLostAnswerAdvice, true},
 		{"connection reset", "submit", "56", "curl: (56) Recv failure: Connection reset by peer", readinessCategory, submitLostAnswerAdvice, true},
 		{"prepare timeout", "prepare", "28", "curl: (28) Operation timed out after 10000 milliseconds with 0 bytes received", readinessCategory, "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying prepare.", false},
-		{"prepare certificate verify", "prepare", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator. Retry prepare once the certificate verifies.", false},
+		{"prepare certificate verify", "prepare", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, certificateVerifyAdvice + " Retry prepare once the certificate verifies." + clientFailureAdviceEnd("input"), false},
+		{"prepare timeout in the TLS handshake", "prepare", "28", "curl: (28) SSL connection timeout", readinessCategory, "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying prepare.", false},
 		{"empty stderr on certificate verify", "submit", "60", "", inputCategory, certificateVerifyAdvice, false},
 		{"empty stderr on read failure", "submit", "56", "", readinessCategory, submitLostAnswerAdvice, true},
 	} {
@@ -685,6 +702,31 @@ func TestLogsUnavailableAdviceNeedsAReadableServiceCode(t *testing.T) {
 				t.Errorf("next step uses the logs_unavailable advice without a service code: %s", next)
 			}
 		})
+	}
+}
+
+// 50_lifecycle.sh is the only helper that reports a 409 from the logs route,
+// and only for a run that has ended: until then it says to retry later.
+func TestLifecycleScriptReportsLogsThatAreNotThere(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{
+		"RUN_ID":           "run-0123456789abcdef",
+		"STUB_LOGS_STATUS": "409",
+		"STUB_LOGS_BODY":   `{"success":false,"error":"execution logs are not available","code":"logs_unavailable"}`,
+	})
+	if run.exitCode != 22 {
+		t.Fatalf("exit code %d, want 22:\n%s", run.exitCode, run.output)
+	}
+	for _, want := range []string{
+		"logs: failed",
+		"failure category: " + readinessCategory,
+		"http status: 409",
+		"service code: logs_unavailable",
+		"next: " + logsUnavailableAdvice + clientFailureAdviceEnd("readiness"),
+	} {
+		if !strings.Contains(run.output, want+"\n") {
+			t.Errorf("output lacks the line %q:\n%s", want, run.output)
+		}
 	}
 }
 

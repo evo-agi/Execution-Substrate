@@ -90,7 +90,11 @@ elif path == "/v1/executions:submit":
 elif path.endswith("/status"):
     status, answer = 200, {"status": "terminal", "terminal": True, "exit_code": 0}
 elif path.endswith("/logs"):
-    status, answer = 200, "STUB-WORKLOAD-LOG\n"
+    if os.environ.get("STUB_LOGS_STATUS"):
+        status = int(os.environ["STUB_LOGS_STATUS"])
+        answer = os.environ.get("STUB_LOGS_BODY", "")
+    else:
+        status, answer = 200, "STUB-WORKLOAD-LOG\n"
 elif path.endswith(":cancel") and method == "POST":
     status, answer = 200, {"status": "cancel_requested"}
 text = answer if isinstance(answer, str) else json.dumps(answer)
