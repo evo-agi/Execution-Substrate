@@ -80,8 +80,13 @@ func TestRunLogIsCompleteOrRefusedOnRealNomadAndDocker(t *testing.T) {
 				submitted := submitProfileRun(t, stack, test.profile, test.mode, 0)
 				allocation := stack.nomad.waitForTerminalExecutionAllocation(t, submitted.RunID)
 				status := fetchExecutionStatus(t, stack, submitted.RunID)
+				messages := stack.nomad.allocStderrLogs(t, allocation.ID)
 				if status.ExitCode == nil || *status.ExitCode != 0 {
-					t.Fatalf("status %+v, stderr %q", status, stack.nomad.allocStderrLogs(t, allocation.ID))
+					t.Fatalf("status %+v, stderr %q", status, messages)
+				}
+				// A supervisor that does not find Nomad's copy waits in vain, and says so.
+				if strings.Contains(messages, "the run's log is incomplete") {
+					t.Fatalf("the supervisor did not see the whole copy: %q", messages)
 				}
 				log := requireRunLog(t, stack, submitted.RunID, "", "true")
 				if got := strings.Count(log, "\n"); got != test.lines || len(log) != test.lines*len(runLogTestLine) {
@@ -147,7 +152,11 @@ func TestSupervisorCountsTheOutputAndWaitsForItsCopy(t *testing.T) {
 	const (
 		boundary = "RUNTIME-WORKLOAD-BOUNDARY uid=10000 gid=10000 groups=[] cap_eff=0000000000000000 cap_prm=0000000000000000 cap_amb=0000000000000000 cap_bnd=0000000000000000 no_new_privs=true\n"
 		printed  = "what the workload prints\n"
-		ready    = "ready\n"
+		// The supervisor's threads once the workload runs: the nine it
+		// reserves, so that a workload that uses up the process limit cannot
+		// stop it, the one it goes on with, and the Go runtime's monitor.
+		// Without the nine it has eight to ten.
+		leastThreads = 11
 	)
 	for _, test := range []struct {
 		name string
@@ -167,7 +176,7 @@ func TestSupervisorCountsTheOutputAndWaitsForItsCopy(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			container := newSupervisorContainer(t, "#!/bin/sh\necho what the workload prints\necho ready >&2\n"+test.script+"\n")
+			container := newSupervisorContainer(t, "#!/bin/sh\necho what the workload prints\ngrep Threads /proc/$PPID/status >&2\n"+test.script+"\n")
 			allocation := filepath.Join(container.rootDir, "alloc")
 			if err := os.MkdirAll(filepath.Join(allocation, "logs"), 0o755); err != nil {
 				t.Fatal(err)
@@ -190,8 +199,12 @@ func TestSupervisorCountsTheOutputAndWaitsForItsCopy(t *testing.T) {
 				t.Fatal(err)
 			}
 			messages := bufio.NewReader(stderr)
-			if line, err := messages.ReadString('\n'); err != nil || line != ready {
+			line, err := messages.ReadString('\n')
+			if err != nil {
 				t.Fatalf("the workload did not start: %q (%v)", line, err)
+			}
+			if threads, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "Threads:"))); err != nil || threads < leastThreads {
+				t.Errorf("the supervisor has %q, want at least %d threads", line, leastThreads)
 			}
 			started := time.Now()
 			if test.stop {
