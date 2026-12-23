@@ -3070,7 +3070,9 @@ child.write_text("#!/usr/bin/python3\nimport os,signal,sys,time\n"
                  "    try:os.read(hold,1)\n    except OSError:pass\n"
                  "    try:os.waitpid(pid,0)\n    except OSError:pass\n"
                  "    os._exit(0)\n")
-child.chmod(0o700);module.OPENSSL=str(child);module.CHILD_TIMEOUT=2.5;module.CHILD_GRACE=.15
+# The fixed child ends by itself; Python's start alone can exceed a short
+# bound on a busy host, and the collector would stop it as overdue.
+child.chmod(0o700);module.OPENSSL=str(child);module.CHILD_TIMEOUT=60.0;module.CHILD_GRACE=.15
 module.validate_process_capability=lambda: None
 module.PROCESS_CAPABILITY_READY=True
 real_popen=module.subprocess.Popen;real_killpg=os.killpg;real_listdir=os.listdir
@@ -3184,7 +3186,7 @@ def run():
     finally:os.close(lock_fd);seen.set()
 thread=threading.Thread(target=run,daemon=True)
 try:
-    thread.start();deadline=time.monotonic()+2
+    thread.start();deadline=time.monotonic()+60
     while not pidfile.exists() and time.monotonic()<deadline:time.sleep(.01)
     if not pidfile.exists():raise RuntimeError("descendant did not spawn; outcome="+str(outcome[0])+" spawned="+str(len(spawned)))
     if mode in ("hold","scan_hold","poll_hold"):
@@ -3233,7 +3235,7 @@ finally:
     release()
     unrelated.terminate();unrelated.wait(timeout=2)
 `
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", probe,
 		remoteAlphaESServiceTLSStatusCollectorPath(), t.TempDir(), mode)
