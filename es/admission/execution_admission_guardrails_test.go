@@ -363,6 +363,10 @@ func TestFiniteSemanticShapeGuardrails(t *testing.T) {
 		{label: "normalized submit placement", name: "normalizeSubmitPlacementFacts", want: map[string]int{"es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit": 1}},
 		{label: "host context constructor", name: "newHostMaterializationContext", want: map[string]int{"es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit": 1, "es/admission/reliable_submit_replay_hydration.go:privateReplayReader.placement": 1, "es/admission/reliable_submit_operational_format.go:verifyOperationalOriginal": 1}},
 		{label: "semantic plan constructor", name: "newResolvedExecutionPlan", want: map[string]int{"es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit": 1, "es/admission/reliable_submit_replay_hydration.go:decodePrivateReplayOriginal": 1, "es/admission/reliable_submit_operational_format.go:verifyOperationalOriginal": 1}},
+		// The limits the owner's rules judged are the ones the job gets, so
+		// they are resolved once, where the run is stated for the rules.
+		{label: "task limits", name: "resolveTaskResources", want: map[string]int{"es/admission/owner_policy.go:newOwnerRun": 1}},
+		{label: "run stated for the owner's rules", name: "newOwnerRun", want: map[string]int{"es/admission/service.go:Service.prepareAdmission": 1, "es/admission/reliable_submit_operational_admission.go:Service.qualifyOperationalRetained": 1}},
 		{label: "typed command constructor", name: "newResolvedRuntimeCommand", want: map[string]int{"es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit": 1}},
 		{label: "run projection constructor", name: "newResolvedRunProjection", want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_handoff.go:Service.advanceOperational": 1, "es/admission/reliable_submit_operational_handoff.go:operationalDomain.operationalJobOf": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.fits": 1}},
 		{label: "provider projection constructor", method: true, receiver: "resolvedRunProjection", name: "nomadJobProjection", want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.project": 1}},
@@ -5463,9 +5467,8 @@ func TestOperationalGuardProductionFilesHoldNoLineDirective(t *testing.T) {
 // //go:linkname outside a file that imports unsafe, but the list does not
 // rely on either: a verb that is not listed fails a test until it is reviewed
 // and listed. The list is exact in both directions, like the reviewed
-// dependency packages. An embed directive puts the bytes of a file beside the
-// source into the variable below it and runs nothing.
-var operationalGuardReviewedCompilerDirectives = map[string]bool{"build": true, "embed": true}
+// dependency packages.
+var operationalGuardReviewedCompilerDirectives = map[string]bool{"build": true}
 
 // operationalGuardCompilerDirectiveVerb returns the verb of a comment that is
 // a //go: directive or looks like one, "//go:" followed by anything, in any
@@ -9372,6 +9375,7 @@ func validatePlanSemanticProducerFreeze(pkg *typedProductionPackage, fixture ...
 		planBindings: []string{
 			"es/admission/reliable_submit_binding_encoding.go:bindingEncodeCanonical",
 			"es/admission/reliable_submit_binding_encoding.go:bindingRecordFields",
+			"es/admission/reliable_submit_operational_admission.go:Service.qualifyOperationalRetained",
 			"es/admission/reliable_submit_operational_admission.go:operationalEvidenceMatchesOriginal",
 			"es/admission/reliable_submit_operational_format.go:encodeOperationalOriginal",
 			"es/admission/reliable_submit_operational_format.go:validateOperationalPlan",
@@ -10531,7 +10535,6 @@ func validateResolvedPlanSemanticCallFlow(pkg *typedProductionPackage) error {
 		{label: "snapshot configuration", name: "newSubmitConfigSnapshot"},
 		{label: "resolve runtime profile", name: "resolveExecutionRuntimeProfile"},
 		{label: "normalize placement", name: "normalizeSubmitPlacementFacts"},
-		{label: "resolve resources", name: "resolveTaskResources"},
 		{label: "capture runtime support", name: "captureRuntimeSupport"},
 		{label: "resolve mounts", receiver: "Service", name: "resolveRuntimeMounts"},
 		{label: "capture workload trust", name: "captureWorkloadTrustMaterial"},

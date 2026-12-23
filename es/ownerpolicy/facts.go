@@ -1,6 +1,11 @@
-// What ES tells the owner's rules about a run, and what it asks them.
+package ownerpolicy
+
+// FactsSchema is the Cedar schema of the facts ES gives the rules. Cedar's own
+// tools read it too. It is printed whole in
+// .docs/execution_lifecycle/contracts.md, section 5D.
+const FactsSchema = `// What ES tells the owner's rules about a run, and what it asks them.
 //
-// ES checks every rule against this file before it uses one, so a rule that
+// ES checks every rule against this schema before it uses one, so a rule that
 // names a fact ES does not give is refused when it is signed and when it is
 // installed. ES asks one question for each effect a run would have. A rule
 // that says nothing about an effect never permits it.
@@ -63,3 +68,4 @@ namespace ES {
     },
   };
 }
+`

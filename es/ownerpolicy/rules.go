@@ -1,7 +1,6 @@
 package ownerpolicy
 
 import (
-	_ "embed"
 	"errors"
 	"fmt"
 	"regexp"
@@ -27,19 +26,13 @@ const (
 	actionType  = cedar.EntityType("ES::Action")
 
 	// EffectRun, EffectUseNetwork and EffectMount are what the rules can
-	// permit: the actions of factsSchema.
+	// permit: the actions of FactsSchema.
 	EffectRun        = "run"
 	EffectUseNetwork = "use_network"
 	EffectMount      = "mount"
 
 	ruleIDAnnotation = types.Ident("id")
 )
-
-// factsSchema is the Cedar schema of the facts ES gives the rules. It is the
-// text of facts.cedarschema, for Cedar's own tools as well as for ES.
-//
-//go:embed facts.cedarschema
-var factsSchema string
 
 var (
 	// ErrNotPermitted: no rule permits what the run would do.
@@ -51,14 +44,14 @@ var (
 
 var ruleID = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
-// factsValidator checks a rule against factsSchema with Cedar's strict rules.
+// factsValidator checks a rule against FactsSchema with Cedar's strict rules.
 // cedar-go calls that package experimental. ES uses it to refuse a wrong rule
 // early and with a reason, and permits nothing on its word: a wrong rule that
 // it lets through fails when it is evaluated, and that refuses the run.
 var factsValidator = sync.OnceValue(func() *validate.Validator {
 	var facts schema.Schema
-	facts.SetFilename("facts.cedarschema")
-	if err := facts.UnmarshalCedar([]byte(factsSchema)); err != nil {
+	facts.SetFilename("FactsSchema")
+	if err := facts.UnmarshalCedar([]byte(FactsSchema)); err != nil {
 		panic(fmt.Sprintf("ownerpolicy: the schema of ES's facts: %v", err))
 	}
 	resolved, err := facts.Resolve()
