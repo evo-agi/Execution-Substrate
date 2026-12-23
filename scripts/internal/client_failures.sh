@@ -346,11 +346,21 @@ client_run_request() {
   fi
 
   local client_request_status_path
+  local client_request_hup="false"
   local http_status=""
   local curl_exit=0
+  trap 'client_request_hup="true"' HUP
   if ! client_request_status_path="$(mktemp "${TMPDIR:-/tmp}/client-run-request-status.$$.XXXXXXXXXX" 2>/dev/null)"; then
+    trap - HUP
+    if [[ "${client_request_hup}" == "true" ]]; then
+      kill -HUP "$$"
+    fi
     printf 'client_run_request: cannot create a temporary file in %s\n' "${TMPDIR:-/tmp}" >&2
     return 7
+  fi
+  trap - HUP
+  if [[ "${client_request_hup}" == "true" ]]; then
+    kill -HUP "$$"
   fi
   exec 3<>"${client_request_status_path}"
   exec 4<"${client_request_status_path}"
@@ -376,7 +386,7 @@ client_run_request() {
 }
 
 client_cleanup_request_status_files() {
-  rm -f "${TMPDIR:-/tmp}/client-run-request-status.$$".*
+  rm -f "${TMPDIR:-/tmp}/client-run-request-status.$$".* 2>/dev/null || true
 }
 
 client_transport_failure_is_certificate_verify_failure() {

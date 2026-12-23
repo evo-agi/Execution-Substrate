@@ -1311,8 +1311,13 @@ func installWaitingMktemp(t *testing.T, ws clientStubWorkspace) {
 		"        out=\"$(\"" + real + "\" \"$@\")\" || exit $?\n" +
 		"        trap 'exit 130' INT\n" +
 		"        trap 'exit 143' TERM\n" +
-		"        trap 'exit 129' HUP\n" +
+		"        trap 'trap - HUP; kill -HUP 0; exit 129' HUP\n" +
 		"        printf '%s\\n' \"${out}\" > \"${STUB_MKTEMP_WAIT_MARKER}\"\n" +
+		"        if [ -n \"${STUB_MKTEMP_RELEASE:-}\" ]; then\n" +
+		"          while [ ! -e \"${STUB_MKTEMP_RELEASE}\" ]; do sleep 0.05; done\n" +
+		"          printf '%s\\n' \"${out}\"\n" +
+		"          exit 0\n" +
+		"        fi\n" +
 		"        while :; do sleep 1; done\n" +
 		"      fi\n" +
 		"      ;;\n" +
@@ -1342,6 +1347,32 @@ func installWaitingRm(t *testing.T, ws clientStubWorkspace) {
 		"exec \"" + real + "\" \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(ws.bin, "rm"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// writePreTakenStatusFolderWrapper writes a sh wrapper that creates a
+// directory matching the status-file prefix for its PID and then execs bash
+// with the original arguments, keeping the same PID.
+func writePreTakenStatusFolderWrapper(t *testing.T, ws clientStubWorkspace) string {
+	t.Helper()
+	path := filepath.Join(ws.dir, "pre-taken-status-folder.sh")
+	script := "#!/bin/sh\nmkdir \"${TMPDIR}/client-run-request-status.$$.taken\"\nexec bash \"$@\"\n"
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func removeTakenStatusFolders(t *testing.T, ws clientStubWorkspace) {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(ws.dir, "client-run-request-status.*.taken"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range matches {
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -1407,6 +1438,16 @@ func waitingMktempCases() []waitingMktempCase {
 			},
 			wantCalls:             "POST /v1/executions:prepare",
 			wantInterruptedSubmit: true,
+		},
+		{
+			name:   "70_diagnostics",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--run-id", "run-0123456789abcdef"}
+			},
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{}
+			},
 		},
 	}
 }
@@ -1526,6 +1567,138 @@ func TestSubmitRemovesStatusTempFileBeforeRequest(t *testing.T) {
 		t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit", got)
 	}
 	wantNoLeftoverTempFiles(t, ws.dir)
+}
+
+func TestClientRunRequestEndsByHUPWhenStatusMktempSucceeds(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	installWaitingMktemp(t, ws)
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(ws.dir, "mktemp-arrived")
+	release := filepath.Join(ws.dir, "mktemp-release")
+	outputPath := filepath.Join(ws.dir, "helper-output.txt")
+	outputFile, err := os.Create(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", repoPath("scripts/40_submit.sh"))
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(map[string]string{
+		"SUBMIT_JSON":             writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+		"STUB_MKTEMP_WAIT_MARKER": marker,
+		"STUB_MKTEMP_RELEASE":     release,
+	})
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = outputFile
+	cmd.Stderr = outputFile
+	if err := cmd.Start(); err != nil {
+		outputFile.Close()
+		t.Fatalf("start submit helper: %v", err)
+	}
+	pgid := cmd.Process.Pid
+	defer func() {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		_ = outputFile.Close()
+	}()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	const limit = 60 * time.Second
+	deadline := time.Now().Add(limit)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("helper ended before status mktemp arrived: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			<-done
+			t.Fatalf("status mktemp did not arrive within %s", limit)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := syscall.Kill(cmd.Process.Pid, syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var waitErr error
+	timer := time.NewTimer(limit)
+	select {
+	case waitErr = <-done:
+		timer.Stop()
+	case <-timer.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("helper did not end within %s after SIGHUP", limit)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) {
+		t.Fatalf("helper after SIGHUP: %v", waitErr)
+	}
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGHUP {
+		t.Fatalf("helper after SIGHUP: exit code %d, wait status %v; want termination by SIGHUP", exitErr.ExitCode(), status)
+	}
+	wantNoLeftoverTempFiles(t, ws.dir)
+}
+
+func TestHelpersIgnoreUnremovableStatusTempEntry(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	isolateMktemp(t, ws)
+	wrapper := writePreTakenStatusFolderWrapper(t, ws)
+	run := ws.run(t, wrapper, "scripts/40_submit.sh", nil,
+		map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)})
+	if run.exitCode != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+	}
+	if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
+		t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit", got)
+	}
+	for _, want := range []string{"submit: accepted\n", "RUN_ID=run-0123456789abcdef\n"} {
+		if !strings.Contains(run.output, want) {
+			t.Errorf("output lacks %q:\n%s", want, run.output)
+		}
+	}
+	for _, wrong := range []string{"rm:", "is a directory", "client-run-request-status"} {
+		if strings.Contains(strings.ToLower(run.output), strings.ToLower(wrong)) {
+			t.Errorf("output contains %q:\n%s", wrong, run.output)
+		}
+	}
+	removeTakenStatusFolders(t, ws)
+	wantNoLeftoverTempFiles(t, ws.dir)
+
+	ws60 := newClientStubWorkspace(t)
+	isolateMktemp(t, ws60)
+	wrapper60 := writePreTakenStatusFolderWrapper(t, ws60)
+	spec := executeLoopSpec(t, t.TempDir(), false)
+	run60 := ws60.run(t, wrapper60, "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, spec},
+		map[string]string{
+			"WORKDIR_BASE":       filepath.Join(ws60.dir, "workdirs"),
+			"AGS_URL":            "",
+			"STUB_SUBMIT_STATUS": "403",
+			"STUB_SUBMIT_BODY":   `{"code":"network_access_not_granted","message":"refused"}`,
+		})
+	if run60.exitCode != 1 {
+		t.Fatalf("exit code %d, want 1:\n%s", run60.exitCode, run60.output)
+	}
+	summary := readExecuteLoopSummary(t, run60)
+	if summary.OK || summary.FailedPhase != "submit" || summary.FailureCategory != policyRefusalCategory || summary.Message != "refused" {
+		t.Fatalf("summary %+v, want refused submit", summary)
+	}
+	for _, wrong := range []string{"rm:", "is a directory", "client-run-request-status"} {
+		if strings.Contains(strings.ToLower(run60.output), strings.ToLower(wrong)) {
+			t.Errorf("output contains %q:\n%s", wrong, run60.output)
+		}
+	}
+	removeTakenStatusFolders(t, ws60)
+	wantNoLeftoverTempFiles(t, ws60.dir)
 }
 
 // runWithClosedOutputPipeAndSignal starts a client helper with stdout and
