@@ -209,9 +209,13 @@ func TestLoadRulesRefusesWhatESDoesNotTake(t *testing.T) {
 		{"a rule that stops halfway", good + "\n" + `@id("half") permit (principal,`, "the rules are not Cedar: parser error: parse error at <input>:4:31"},
 		{"a template", `@id("t") permit (principal == ?principal, action == ES::Action::"run", resource);`, "the rules are not Cedar"},
 		{"a rule without an id", good + `permit (principal, action == ES::Action::"run", resource);`, "rule 2, on line 3, needs its own @id"},
-		{"an empty id", `@id("") permit (principal, action == ES::Action::"run", resource);`, "rule 1, on line 1, needs its own @id"},
+		{"an empty id", `@id("") permit (principal, action == ES::Action::"run", resource);`, `rule 1, on line 1, needs its own @id("...") of at most 64 lowercase letters, digits, dots, dashes and underscores, starting with a letter or a digit`},
 		{"an id with a space", ownerpolicytest.Rule("two words", "", "run"), "needs its own @id"},
 		{"an id with a capital", ownerpolicytest.Rule("Good", "", "run"), "needs its own @id"},
+		{"an id with a later capital", ownerpolicytest.Rule("gooD", "", "run"), "needs its own @id"},
+		{"an id that starts with a dot", ownerpolicytest.Rule(".good", "", "run"), "needs its own @id"},
+		{"an id that starts with a dash", ownerpolicytest.Rule("-good", "", "run"), "needs its own @id"},
+		{"an id that ends in a line break", ownerpolicytest.Rule(`good\n`, "", "run"), "needs its own @id"},
 		{"a long id", ownerpolicytest.Rule(strings.Repeat("x", 65), "", "run"), "needs its own @id"},
 		{"an id twice", good + good, "two rules have the id good"},
 		{"a forbid", `@id("no") forbid (principal, action == ES::Action::"run", resource);`, "rule no is a forbid"},
@@ -246,6 +250,7 @@ func TestLoadRulesRefusesWhatESDoesNotTake(t *testing.T) {
 	}
 	for name, rules := range map[string]string{
 		"one action":       `@id("a") permit (principal, action == ES::Action::"run", resource);`,
+		"the longest id":   ownerpolicytest.Rule("0._-"+strings.Repeat("z", 60), "", "run"),
 		"a tab":            "\t" + good,
 		"a comment":        "// why\n" + good,
 		"a tilde":          "// ~\n" + good,

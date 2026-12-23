@@ -3,7 +3,6 @@ package ownerpolicy
 import (
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -41,8 +40,6 @@ var (
 	// other rules say, the run is refused.
 	ErrRuleFailed = errors.New("a rule of the owner policy failed")
 )
-
-var ruleID = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
 // factsValidator checks a rule against FactsSchema with Cedar's strict rules.
 // cedar-go calls that package experimental. ES uses it to refuse a wrong rule
@@ -89,8 +86,8 @@ func LoadRules(text string) (*Rules, error) {
 	set := cedar.NewPolicySet()
 	for i, policy := range policies {
 		id := string(policy.Annotations()[ruleIDAnnotation])
-		if !ruleID.MatchString(id) {
-			return nil, fmt.Errorf("rule %d, on line %d, needs its own @id(\"...\") of at most 64 lowercase letters, digits, dots, dashes and underscores", i+1, policy.Position().Line)
+		if !shortName.MatchString(id) {
+			return nil, fmt.Errorf("rule %d, on line %d, needs its own @id(\"...\") of %s", i+1, policy.Position().Line, shortNameForm)
 		}
 		if policy.Effect() != cedar.Permit {
 			return nil, fmt.Errorf("rule %s is a forbid: ES takes only permit rules, so remove what permits it instead", id)

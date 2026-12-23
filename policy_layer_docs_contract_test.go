@@ -98,7 +98,7 @@ var ownerPolicyContract = []string{
 	"ES takes only rules that meet all of these, when a policy is drafted, before its statement is written for signing, when it is installed and when ES starts:",
 	"- Each rule is a `permit`. " +
 		"A `forbid` is refused: with permits only, what a rule gives can be read from that rule alone, and no rule can be lost and take a ban with it.",
-	"- Each rule has its own `@id`, of at most 64 lowercase letters, digits, dots, dashes and underscores. " +
+	"- Each rule has its own `@id`, of at most 64 lowercase letters, digits, dots, dashes and underscores, starting with a letter or a digit. " +
 		"Refusals in ES's log and the decision record name rules by it.",
 	"- Each rule names its actions, with `==` or a list. A rule for every action would also permit an effect that a later ES asks about.",
 	"- Each rule fits the schema above under Cedar's strict validation, so a misspelled fact is refused before anyone relies on it.",
@@ -137,7 +137,7 @@ var ownerPolicyContract = []string{
 	"| `installation` | The ID of the one installation the policy is for, as 64 hexadecimal digits. |",
 	"| `revision` | 1 for the first policy, and one more for each next one. |",
 	"| `previous` | The digest of the revision before, as `sha256:` and 64 hexadecimal digits; 64 zeros in revision 1. |",
-	"| `owner_keys` | The public keys whose signatures ES accepts for the next revision: 2 to 8, each with a `name`, a `role` and `public_key`, the 65 bytes of an uncompressed ECDSA P-256 point in hexadecimal. |",
+	"| `owner_keys` | The public keys whose signatures ES accepts for the next revision: 2 to 8, each with a `name`, spelled like the `@id` of a rule, a `role` and `public_key`, the 65 bytes of an uncompressed ECDSA P-256 point in hexadecimal. |",
 	"| `rules` | The text of the Cedar rules. |",
 	"- The document has exactly one spelling, the one `es policy draft` writes, and ES refuses any other. " +
 		"The digest of a revision is the SHA-256 of those exact bytes, and the owner signs that digest.",

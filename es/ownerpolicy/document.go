@@ -79,9 +79,13 @@ type OwnerKey struct {
 }
 
 var (
-	ownerKeyName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	lowerHex     = regexp.MustCompile(`^[0-9a-f]+$`)
+	// shortName is how the owner spells the name of a key and the @id of a rule.
+	shortName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	lowerHex  = regexp.MustCompile(`^[0-9a-f]+$`)
 )
+
+// shortNameForm says in a message what shortName takes.
+const shortNameForm = "at most 64 lowercase letters, digits, dots, dashes and underscores, starting with a letter or a digit"
 
 // NoRevision is what the first revision names as the one before it.
 var NoRevision = digestText([sha256.Size]byte{})
@@ -168,8 +172,8 @@ func checkOwnerKeys(keys []OwnerKey) error {
 	}
 	everyday := 0
 	for i, key := range keys {
-		if !ownerKeyName.MatchString(key.Name) {
-			return fmt.Errorf("owner key %d has the name %q: use at most 64 lowercase letters, digits, dots, dashes and underscores", i+1, key.Name)
+		if !shortName.MatchString(key.Name) {
+			return fmt.Errorf("owner key %d has the name %q: use %s", i+1, key.Name, shortNameForm)
 		}
 		switch key.Role {
 		case RoleEveryday:

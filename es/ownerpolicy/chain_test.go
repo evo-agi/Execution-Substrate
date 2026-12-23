@@ -162,6 +162,10 @@ func TestTwoPresentKeysSignAChangeOfTheOwnerKeys(t *testing.T) {
 		o.requireRefused(t, document, "signed twice", first, first, added)
 		o.requireRefused(t, document, "may not sign revision 2", first, added, o.unnamed.Sign(t, document, ownerpolicy.RoleSpare))
 		o.requireRefused(t, document, "may not sign revision 2", first, added, o.second.Sign(t, document, ownerpolicy.RoleNew))
+		// Three good signatures do not make up for one that does not verify.
+		wrong := o.second.Sign(t, document, ownerpolicy.RoleEveryday)
+		wrong.Signature = first.Signature
+		o.requireRefused(t, document, "the signature of owner key second in the role everyday does not verify", first, spare, added, wrong)
 		if err := o.chain.Add(document, []ownerpolicy.Signature{first, spare, added}); err != nil {
 			t.Fatal(err)
 		}

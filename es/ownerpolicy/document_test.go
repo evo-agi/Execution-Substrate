@@ -132,7 +132,10 @@ func TestADocumentWithAWrongFieldIsRefused(t *testing.T) {
 			}
 		}},
 		{"owner key 2 has the name", func(d *ownerpolicy.Document) { d.OwnerKeys[1].Name = "" }},
-		{"owner key 2 has the name", func(d *ownerpolicy.Document) { d.OwnerKeys[1].Name = "With Space" }},
+		{`owner key 2 has the name "with space": use at most 64 lowercase letters, digits, dots, dashes and underscores, starting with a letter or a digit`, func(d *ownerpolicy.Document) { d.OwnerKeys[1].Name = "with space" }},
+		{"owner key 2 has the name", func(d *ownerpolicy.Document) { d.OwnerKeys[1].Name = "seconD" }},
+		{"owner key 2 has the name", func(d *ownerpolicy.Document) { d.OwnerKeys[1].Name = "-second" }},
+		{"owner key 2 has the name", func(d *ownerpolicy.Document) { d.OwnerKeys[1].Name = "second\n" }},
 		{"owner key 2 has the name", func(d *ownerpolicy.Document) { d.OwnerKeys[1].Name = strings.Repeat("n", 65) }},
 		{`owner key second has the role "new"`, func(d *ownerpolicy.Document) { d.OwnerKeys[1].Role = ownerpolicy.RoleNew }},
 		{`owner key second has the role ""`, func(d *ownerpolicy.Document) { d.OwnerKeys[1].Role = "" }},
