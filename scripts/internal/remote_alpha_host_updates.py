@@ -538,7 +538,8 @@ def cmd_upgrade_nomad(_args):
         raise Refusal("an earlier upgrade was cut off; run rollback-nomad --backup-dir " + cut_off_upgrades()[0])
     if not active("nomad") or not active("docker"):
         raise Refusal("Nomad and Docker must run before the upgrade, so that a fault it causes can be told from an older one")
-    if active("es") and es_problem():
+    ran = active("es")
+    if ran and es_problem():
         raise Refusal(es_problem())
     refuse_unfinished_runs()
     if now["package"]:
@@ -583,11 +584,15 @@ def cmd_upgrade_nomad(_args):
             finish(backup, f"put back: {exc}")
             raise Failed(f"Nomad {to} did not pass, and Nomad {was} is back") from None
         if es is not None:
+            say(f"the upgrade stops before it changes Nomad: {exc}", sys.stderr)
             systemctl("start", "nomad")
             if es:
                 start_es()
         shutil.rmtree(host(backup))
-        raise Refusal(str(exc) or type(exc).__name__) from None
+        reason = str(exc) or type(exc).__name__
+        if ran and not active("es"):
+            raise Failed(f"Nomad was not changed, but ES is stopped: {reason}") from None
+        raise Refusal(reason) from None
     shutil.rmtree(host(f"{backup}/new"))
     finish(backup, "upgraded")
     say(f"Nomad {to} runs. To go back, which forgets every job since: rollback-nomad --backup-dir {backup}")

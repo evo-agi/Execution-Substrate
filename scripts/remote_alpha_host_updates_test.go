@@ -688,6 +688,36 @@ func TestHostUpdatesUpgradeRefusesBeforeItChangesAnything(t *testing.T) {
 	}
 }
 
+// A refusal says that nothing was changed, so it must not be the answer when
+// a service that was stopped does not start again.
+func TestHostUpdatesUpgradeSaysWhatItLeftStopped(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name, stopped, onStop string
+		want, log             []string
+	}{
+		{"ES", "es", `echo '[{"Names": ["/late-run"]}]' >"$fake/containers"`,
+			[]string{"host updates: failed: Nomad was not changed, but ES is stopped: /usr/bin/systemctl start es failed: start limit hit"},
+			[]string{nomadArchive, "systemctl stop es", "systemctl start es"}},
+		{"Nomad", "nomad", `echo deactivating >"$fake/units/nomad.service/ActiveState"`,
+			[]string{"the upgrade stops before it changes Nomad: nomad did not stop\n", "host updates: failed: /usr/bin/systemctl start nomad failed: start limit hit"},
+			[]string{nomadArchive, "systemctl stop es", "systemctl stop nomad", "systemctl start nomad"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			h := newUpdatesHost(t)
+			h.write("/fake/on/stop-"+test.stopped+".service", "#!/bin/bash\nfake='"+h.path("/fake")+"'\n"+test.onStop+"\n", 0o755)
+			h.write("/fake/fails/start-"+test.stopped+".service", "start limit hit", 0o644)
+			output, code, log := h.run("upgrade-nomad")
+			wantHostUpdates(t, output, code, 1, test.want...)
+			if strings.Contains(output, "nothing was changed") {
+				t.Fatal(output)
+			}
+			h.wantLog(log, test.log...)
+		})
+	}
+}
+
 // Only a backup with a manifest was ever complete, so only that one can be
 // an upgrade that was cut off.
 func TestHostUpdatesIgnoresAnUnfinishedBackup(t *testing.T) {
