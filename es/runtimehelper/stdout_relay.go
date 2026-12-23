@@ -17,9 +17,6 @@ import (
 
 const (
 	stdoutRelayBufferBytes = 64 << 10
-	// maximumPipeBytes is the most a pipe holds unless the host's
-	// administrator allows more (fs.pipe-max-size).
-	maximumPipeBytes = 1 << 20
 
 	// How long the supervisor waits at the end of a run until its output is
 	// copied. When Nomad has told it to stop, Nomad kills the container soon.
@@ -39,7 +36,7 @@ const (
 // from where Docker and then Nomad copy it, and counts it. ES needs the count to
 // tell whether Nomad's copy is complete (contracts.md section 8).
 type stdoutRelay struct {
-	// writer is the stdout of the helper and the workload.
+	// writer is the stdout of the helper and the workload. It stays open.
 	writer *os.File
 	reader *os.File
 	target *os.File
@@ -87,45 +84,45 @@ func (relay *stdoutRelay) copyOutput() error {
 		if errors.Is(err, os.ErrDeadlineExceeded) {
 			break
 		}
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
+		// The relay's own writer stays open, so a read that returns nothing is
+		// not the end of the output.
+		if err != nil && err != io.EOF {
 			return err
 		}
 	}
 
 	// A process that the workload left behind can hold the pipe open and go on
-	// printing, so this neither waits for more nor reads more than was in the
-	// pipe at the workload's end.
-	if err := relay.reader.SetReadDeadline(time.Time{}); err != nil {
-		return err
-	}
-	connection, err := relay.reader.SyscallConn()
+	// printing, so this reads what the pipe holds at the workload's end and
+	// waits for nothing more.
+	held, err := bytesInPipe(relay.reader)
 	if err != nil {
 		return err
 	}
-	for drained := 0; drained < maximumPipeBytes; {
-		var count int
-		var readErr error
-		if err := connection.Read(func(fd uintptr) bool {
-			count, readErr = unix.Read(int(fd), buffer)
-			return true
-		}); err != nil {
+	if err := relay.reader.SetReadDeadline(time.Time{}); err != nil {
+		return err
+	}
+	for drained := 0; drained < held; {
+		count, err := relay.reader.Read(buffer)
+		relay.pass(buffer[:count])
+		if err != nil && err != io.EOF {
 			return err
 		}
-		switch {
-		case readErr == unix.EINTR:
-			continue
-		case readErr == unix.EAGAIN || readErr == nil && count == 0:
-			return nil
-		case readErr != nil:
-			return readErr
-		}
-		relay.pass(buffer[:count])
 		drained += count
 	}
 	return nil
+}
+
+func bytesInPipe(reader *os.File) (int, error) {
+	connection, err := reader.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var count int
+	var countErr error
+	err = connection.Control(func(fd uintptr) {
+		count, countErr = unix.IoctlGetInt(int(fd), bytesInPipeRequest)
+	})
+	return count, errors.Join(err, countErr)
 }
 
 // pass counts output that does not reach the target too: the run printed it, so
@@ -138,7 +135,6 @@ func (relay *stdoutRelay) pass(output []byte) {
 // finish returns the tally of what the run printed until now. The workload has
 // ended.
 func (relay *stdoutRelay) finish(deadline time.Time) (*runlog.Tally, error) {
-	_ = relay.writer.Close()
 	if err := relay.reader.SetReadDeadline(time.Now()); err != nil {
 		return nil, err
 	}
@@ -185,7 +181,7 @@ func finishRunLog(relay *stdoutRelay, platformDir string, stopped bool, signalCh
 	}
 	nomadLog := newNomadLog(filepath.Join(logDirectory, "logs", taskName+".stdout."))
 	defer nomadLog.close()
-	return waitForLogCopy(record, nomadLog, deadline, signalCh)
+	return waitForLogCopy(tally, nomadLog, deadline, signalCh)
 }
 
 func maximumLogCopyWait(stopped bool) time.Duration {
@@ -195,16 +191,16 @@ func maximumLogCopyWait(stopped bool) time.Duration {
 	return logCopyTimeout
 }
 
-// waitForLogCopy returns nil once Nomad's copy is complete, or is so long that
-// ES does not return it.
-func waitForLogCopy(record runlog.Record, nomadLog *nomadLog, deadline time.Time, signalCh <-chan os.Signal) error {
+// waitForLogCopy returns nil once Nomad's copy has all that it can have before
+// the container ends, or is so long that ES does not return it.
+func waitForLogCopy(printed *runlog.Tally, nomadLog *nomadLog, deadline time.Time, signalCh <-chan os.Signal) error {
 	lastProgress := time.Now()
 	for {
 		progress, err := nomadLog.readMore()
 		if err != nil {
 			return fmt.Errorf("read Nomad's copy of the run's stdout: %w", err)
 		}
-		if record.Complete(nomadLog.tally) || nomadLog.tally.Bytes() > runlog.MaximumBytes {
+		if printed.CopiedBeforeTheEnd(nomadLog.tally) || nomadLog.tally.Bytes() > runlog.MaximumBytes {
 			return nil
 		}
 		now := time.Now()
@@ -212,7 +208,7 @@ func waitForLogCopy(record runlog.Record, nomadLog *nomadLog, deadline time.Time
 			lastProgress = now
 		}
 		if now.After(deadline) || now.Sub(lastProgress) > logCopyStallTimeout {
-			return fmt.Errorf("the run's log is incomplete: Nomad copied %d bytes, and not all of the %d bytes the run printed", nomadLog.tally.Bytes(), record.Bytes)
+			return fmt.Errorf("the run's log is incomplete: Nomad copied %d bytes, and not all of the %d bytes the run printed", nomadLog.tally.Bytes(), printed.Bytes())
 		}
 		poll := logCopyPollInterval
 		if progress {

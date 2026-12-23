@@ -18,10 +18,14 @@ import (
 	"execution-substrate/es/internal/runlog"
 )
 
-func stdoutRecordOf(output []byte) runlog.Record {
+func tallyOf(output string) *runlog.Tally {
 	tally := runlog.NewTally()
-	_, _ = tally.Write(output)
-	return runlog.NewRecord("run-0123456789abcdef", "allocation-1", tally)
+	_, _ = tally.Write([]byte(output))
+	return tally
+}
+
+func stdoutRecordOf(output []byte) runlog.Record {
+	return runlog.NewRecord("run-0123456789abcdef", "allocation-1", tallyOf(string(output)))
 }
 
 // relayTo starts a relay whose target is a pipe, and returns the pipe's other
@@ -43,6 +47,7 @@ func relayTo(t *testing.T) (*stdoutRelay, *os.File) {
 		_ = reader.Close()
 		_ = relay.reader.Close()
 		<-relay.done
+		_ = relay.writer.Close()
 		_ = relay.target.Close()
 	})
 	return relay, reader
@@ -471,12 +476,13 @@ func TestWaitForNomadsCopyIsAsLongAsTheContractSays(t *testing.T) {
 // Each wait ends by itself, whatever is in Nomad's folder.
 func TestWaitForNomadsCopyEnds(t *testing.T) {
 	const second = time.Second
-	printed := stdoutRecordOf([]byte("one\ntwo\n"))
 	path := func(folder string, index int) string {
 		return filepath.Join(folder, fmt.Sprintf("task.stdout.%d", index))
 	}
 	for _, test := range []struct {
-		name    string
+		name string
+		// printed is what the run printed: two lines, unless it is given.
+		printed string
 		prepare func(t *testing.T, folder string)
 		timeout time.Duration
 		signal  bool
@@ -492,6 +498,14 @@ func TestWaitForNomadsCopyEnds(t *testing.T) {
 					appendTo(t, path(folder, index), part)
 				}
 			}},
+		// Docker passes the end of these on only after the container's end.
+		{name: "a last line without a line break", printed: "one\ntwo", timeout: 30 * second, most: second,
+			prepare: func(t *testing.T, folder string) { appendTo(t, path(folder, 0), "one\n") }},
+		{name: "one line without a line break", printed: "one", timeout: 30 * second, most: second,
+			prepare: func(*testing.T, string) {}},
+		{name: "a part is missing before a last line without a line break", printed: "one\ntwo\nthree", timeout: 30 * second, least: 5 * second, most: 8 * second,
+			prepare: func(t *testing.T, folder string) { appendTo(t, path(folder, 0), "one\n") },
+			error:   "the run's log is incomplete: Nomad copied 4 bytes, and not all of the 13 bytes the run printed"},
 		{name: "the copy comes slowly", timeout: 30 * second, least: 6 * second, most: 12 * second,
 			prepare: func(t *testing.T, folder string) {
 				go func() {
@@ -554,8 +568,12 @@ func TestWaitForNomadsCopyEnds(t *testing.T) {
 			}
 			log := newNomadLog(filepath.Join(folder, "task.stdout."))
 			defer log.close()
+			printed := test.printed
+			if printed == "" {
+				printed = "one\ntwo\n"
+			}
 			started := time.Now()
-			err := waitForLogCopy(printed, log, started.Add(test.timeout), signals)
+			err := waitForLogCopy(tallyOf(printed), log, started.Add(test.timeout), signals)
 			took := time.Since(started)
 			if (err == nil) != (test.error == "") || err != nil && !strings.Contains(err.Error(), test.error) {
 				t.Errorf("err = %v, want %q", err, test.error)

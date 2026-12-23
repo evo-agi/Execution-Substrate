@@ -2164,19 +2164,23 @@ How ES knows what a run printed:
 - One loss therefore goes unnoticed: that of a part without any ASCII byte,
   so also without a space or a line break, when Docker made the rest of the log
   longer by at least as much.
-- After it has written the record, the supervisor waits until Nomad's copy is
-  complete: at most 30 seconds, at most 5 seconds in which the copy does not
-  grow, and at most 2 seconds once Nomad has told it to stop. The run's status
-  is `running` until then. It does not wait for the copy of more than 64 MiB,
-  and a copy that stays incomplete does not change the run's exit code.
+- After it has written the record, the supervisor waits until Nomad has copied
+  all that Docker passes on before the container ends: at most 30 seconds, at
+  most 5 seconds in which the copy does not grow, and at most 2 seconds once
+  Nomad has told it to stop. The run's status is `running` until then. It does
+  not wait for the copy of more than 64 MiB, and a copy that stays incomplete
+  does not change the run's exit code.
+- Docker passes on a last line without a line break in parts of 16 KiB, and
+  what is left of it only when the container ends. The supervisor cannot wait
+  for that rest. A log in which Nomad has missed it is incomplete.
 - The supervisor counts until every workload process has ended (section 9).
   When one of them cannot be killed, what it prints later can be left out, and
   the record does not count it then.
 - A run has no record when its supervisor was killed before it could write one,
   for example by Nomad after its wait (section 9), or when an ES from before
-  this rule started it. ES then answers `409 logs_incomplete`. A record about another
-  start of the run, or one whose content is not exactly as above, counts as
-  none.
+  this rule started it. ES then answers `409 logs_incomplete`. A record about
+  another start of the run, or one whose content is not exactly as above,
+  counts as none.
 - When ES cannot read the record, or its size, owner or mode is not as above,
   ES tries again up to four times, because the host's mounts can change at that
   moment. When that does not help, ES answers `409 logs_unavailable`.

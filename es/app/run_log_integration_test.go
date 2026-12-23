@@ -28,6 +28,10 @@ case "$APP_MODE" in
 burst)
   print_lines 20000
   ;;
+unfinished)
+  print_lines 20000
+  head -c 49153 /dev/zero | tr '\0' x
+  ;;
 large)
   print_lines 1500000
   ;;
@@ -64,16 +68,23 @@ func TestRunLogIsCompleteOrRefusedOnRealNomadAndDocker(t *testing.T) {
 	}})
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, runLogTestScript))
 
+	// Docker passes it on in parts of 16 KiB, and its last byte at the end.
+	unfinishedLine := strings.Repeat("x", 3<<14+1)
+
 	for _, test := range []struct {
 		name, profile, mode string
 		lines, repeat       int
+		// end is what comes after the last line break.
+		end string
 	}{
 		// The end of such a log went missing in one run of ten.
-		{"burst, agent profile", "agent/v1", "burst", 20000, 5},
-		{"burst, default profile", "", "burst", 20000, 5},
-		{"a log just under the limit", "agent/v1", "large", 1500000, 1},
-		{"no process left to start", "agent/v1", "processes", 20000, 1},
-		{"a process that outlives the workload", "agent/v1", "left-behind", 20000, 1},
+		{"burst, agent profile", "agent/v1", "burst", 20000, 5, ""},
+		{"burst, default profile", "", "burst", 20000, 5, ""},
+		{"no last line break, agent profile", "agent/v1", "unfinished", 20000, 5, unfinishedLine},
+		{"no last line break, default profile", "", "unfinished", 20000, 5, unfinishedLine},
+		{"a log just under the limit", "agent/v1", "large", 1500000, 1, ""},
+		{"no process left to start", "agent/v1", "processes", 20000, 1, ""},
+		{"a process that outlives the workload", "agent/v1", "left-behind", 20000, 1, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			for range test.repeat {
@@ -89,8 +100,9 @@ func TestRunLogIsCompleteOrRefusedOnRealNomadAndDocker(t *testing.T) {
 					t.Fatalf("the supervisor did not see the whole copy: %q", messages)
 				}
 				log := requireRunLog(t, stack, submitted.RunID, "", "true")
-				if got := strings.Count(log, "\n"); got != test.lines || len(log) != test.lines*len(runLogTestLine) {
-					t.Fatalf("the log has %d lines and %d bytes, want %d lines of %d bytes", got, len(log), test.lines, len(runLogTestLine))
+				lines, whole := strings.CutSuffix(log, test.end)
+				if got := strings.Count(lines, "\n"); !whole || got != test.lines || len(lines) != test.lines*len(runLogTestLine) {
+					t.Fatalf("the log has %d lines and %d bytes, want %d lines of %d bytes and %d bytes more", got, len(log), test.lines, len(runLogTestLine), len(test.end))
 				}
 			}
 		})
@@ -151,7 +163,7 @@ func TestRunLogIsCompleteOrRefusedOnRealNomadAndDocker(t *testing.T) {
 func TestSupervisorCountsTheOutputAndWaitsForItsCopy(t *testing.T) {
 	const (
 		boundary = "RUNTIME-WORKLOAD-BOUNDARY uid=10000 gid=10000 groups=[] cap_eff=0000000000000000 cap_prm=0000000000000000 cap_amb=0000000000000000 cap_bnd=0000000000000000 no_new_privs=true\n"
-		printed  = "what the workload prints\n"
+		printed  = "what the workload prints"
 		// The supervisor's threads once the workload runs: the nine it
 		// reserves, so that a workload that uses up the process limit cannot
 		// stop it, the one it goes on with, and the Go runtime's monitor.
@@ -160,29 +172,31 @@ func TestSupervisorCountsTheOutputAndWaitsForItsCopy(t *testing.T) {
 	)
 	for _, test := range []struct {
 		name string
-		// script goes on after it has printed printed.
-		script   string
-		copied   bool
+		// script goes on after the workload has printed printed and lineBreak.
+		lineBreak, script string
+		// copied is what Nomad has copied.
+		copied   string
 		stop     bool
 		exitCode int
 		// least and most are how long the supervisor takes once the workload has
 		// ended or the supervisor is told to stop.
 		least, most time.Duration
 	}{
-		{name: "the copy is there", copied: true, most: 4 * time.Second},
-		{name: "no copy", least: 5 * time.Second, most: 9 * time.Second},
-		{name: "no copy, the workload fails", script: "exit 3", exitCode: 3, least: 5 * time.Second, most: 9 * time.Second},
-		{name: "no copy, a run that is stopped", script: "exec sleep 60", stop: true, exitCode: 143, least: 2 * time.Second, most: 4500 * time.Millisecond},
+		{name: "the copy is there", lineBreak: "\n", copied: boundary + printed + "\n", most: 4 * time.Second},
+		{name: "no last line break", copied: boundary, most: 4 * time.Second},
+		{name: "no copy", lineBreak: "\n", least: 5 * time.Second, most: 9 * time.Second},
+		{name: "no copy, the workload fails", lineBreak: "\n", script: "exit 3", exitCode: 3, least: 5 * time.Second, most: 9 * time.Second},
+		{name: "no copy, a run that is stopped", lineBreak: "\n", script: "exec sleep 60", stop: true, exitCode: 143, least: 2 * time.Second, most: 4500 * time.Millisecond},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			container := newSupervisorContainer(t, "#!/bin/sh\necho what the workload prints\ngrep Threads /proc/$PPID/status >&2\n"+test.script+"\n")
+			container := newSupervisorContainer(t, "#!/bin/sh\nprintf '"+printed+test.lineBreak+"'\ngrep Threads /proc/$PPID/status >&2\n"+test.script+"\n")
 			allocation := filepath.Join(container.rootDir, "alloc")
 			if err := os.MkdirAll(filepath.Join(allocation, "logs"), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if test.copied {
-				if err := os.WriteFile(filepath.Join(allocation, "logs", "task.stdout.0"), []byte(boundary+printed), 0o644); err != nil {
+			if test.copied != "" {
+				if err := os.WriteFile(filepath.Join(allocation, "logs", "task.stdout.0"), []byte(test.copied), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -222,17 +236,18 @@ func TestSupervisorCountsTheOutputAndWaitsForItsCopy(t *testing.T) {
 			if got := command.ProcessState.ExitCode(); got != test.exitCode {
 				t.Errorf("exit code %d, want %d", got, test.exitCode)
 			}
-			if stdout.String() != boundary+printed {
-				t.Errorf("stdout = %q, want %q", stdout.String(), boundary+printed)
+			output := boundary + printed + test.lineBreak
+			if stdout.String() != output {
+				t.Errorf("stdout = %q, want %q", stdout.String(), output)
 			}
-			if incomplete := strings.Contains(string(message), "the run's log is incomplete: Nomad copied 0 bytes, and not all of the "+strconv.Itoa(len(boundary+printed))+" bytes the run printed\n"); incomplete == test.copied {
+			if incomplete := strings.Contains(string(message), "the run's log is incomplete: Nomad copied 0 bytes, and not all of the "+strconv.Itoa(len(output))+" bytes the run printed\n"); incomplete != (test.copied == "") {
 				t.Errorf("stderr = %q", message)
 			}
 			if took < test.least || took > test.most {
 				t.Errorf("the supervisor took %s, want %s to %s", took, test.least, test.most)
 			}
 			record, err := os.ReadFile(filepath.Join(container.rootDir, "run", "platform", "stdout-record.json"))
-			want := fmt.Sprintf(`{"schema":{"name":"execution-substrate.stdout-record","version":"v1"},"run_id":"run-0123456789abcdef","allocation_id":"allocation-1","bytes":%d,"ascii_sha256":"%x"}`+"\n", len(boundary+printed), sha256.Sum256([]byte(boundary+printed)))
+			want := fmt.Sprintf(`{"schema":{"name":"execution-substrate.stdout-record","version":"v1"},"run_id":"run-0123456789abcdef","allocation_id":"allocation-1","bytes":%d,"ascii_sha256":"%x"}`+"\n", len(output), sha256.Sum256([]byte(output)))
 			if err != nil || string(record) != want {
 				t.Errorf("record = %q (%v), want %q", record, err, want)
 			}
