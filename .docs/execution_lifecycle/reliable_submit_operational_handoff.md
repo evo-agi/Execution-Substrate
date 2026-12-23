@@ -239,7 +239,11 @@ constraint in place, and two codec-5 rules change:
   writer can still roll a live row back to an earlier shape before it expires,
   and expiry then seals that shape; so an expired row answers `accepted` or
   `rejected` only from a receipt or a refusal record that expiry verified
-  under the row's keys (below), never from a missing marker.
+  under the row's keys (below), never from a missing marker. A verified
+  refusal record proves that Nomad answered 401 or 403, not by itself that
+  Nomad stored nothing: `rejected` is true only while the premise of
+  `CP-NOMAD-ACL` (§8) holds, that in the qualified Nomad version no path with
+  such an answer reaches the registration's Raft write (§6).
 
 A row that holds a receipt or a refusal record answers `accepted` or
 `rejected` for the life of the installation once it expires, and its custody

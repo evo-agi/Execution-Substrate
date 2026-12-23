@@ -84,7 +84,7 @@ control_plane_binary_path() {
 
 control_plane_container_name() {
   local service=$1
-  python3 -I - <<'PY' "${service}" "${BRINGUP_DIR:-$(bringup_repo_root)/.tmp/bringup}"
+  python3 -I -X utf8 - <<'PY' "${service}" "${BRINGUP_DIR:-$(bringup_repo_root)/.tmp/bringup}"
 import hashlib
 import re
 import sys
@@ -251,7 +251,7 @@ verify_ars_storage_for_operator() {
     mount_specs+=("${spec}")
   done < <(control_plane_mount_specs ars "${config_path}")
 
-  python3 -I - "${config_path}" "${container_user}" "$(control_plane_image_ref)" "$(control_plane_container_name ars)" "${mount_specs[@]}" <<'PY'
+  python3 -I -X utf8 - "${config_path}" "${container_user}" "$(control_plane_image_ref)" "$(control_plane_container_name ars)" "${mount_specs[@]}" <<'PY'
 import json
 import os
 import pathlib
@@ -793,7 +793,7 @@ verify_supported_local_es_root_profile() {
   fi
 
   roots_helper="$(bringup_repo_root)/scripts/internal/supported_local_execution_roots.py"
-  if ! python3 -I "${roots_helper}" check "${proof_dir}" "${SUPPORTED_LOCAL_PROOF_ID}" "${config_path}" >/dev/null 2>&1; then
+  if ! python3 -I -X utf8 "${roots_helper}" check "${proof_dir}" "${SUPPORTED_LOCAL_PROOF_ID}" "${config_path}" >/dev/null 2>&1; then
     echo "${error_prefix}: supported-local root owner, mode, or identity is invalid" >&2
     return 1
   fi
@@ -858,24 +858,42 @@ verify_es_staging_invariant() {
       ;;
   esac
 
-  if ! roots_output="$(python3 -I - "${config_path}" 2>/dev/null <<'PY'
+  if ! roots_output="$(python3 -I -X utf8 - "${config_path}" 2>/dev/null <<'PY'
 import json
 import pathlib
 import sys
+import unicodedata
 
 cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 execution = cfg.get("execution") or {}
-staging_root = (execution.get("staging_root_dir") or "").strip()
-results_root = (execution.get("results_root_dir") or "").strip()
-if not staging_root:
+staging_root = execution.get("staging_root_dir") or ""
+results_root = execution.get("results_root_dir") or ""
+spire_socket = execution.get("spire_workload_api_socket_path") or ""
+if not staging_root.strip():
     raise SystemExit("missing execution.staging_root_dir")
-if not results_root:
+if not results_root.strip():
     raise SystemExit("missing execution.results_root_dir")
+# ES reads these paths with white space around them in one place and without
+# it in another, so no folder made or mounted here would serve both. The
+# other characters are the ones es_state_dir_host_check.py refuses in
+# state.dir, for the same reasons: a control character would end or garble a
+# mount's line, docker run -v reads a colon as a separator, and Python and ES
+# read a lone surrogate or U+FFFD differently. The refusal goes to standard
+# output, which the caller prints; anything else that fails here leaves it
+# empty.
+for name, path in (
+    ("staging_root_dir", staging_root),
+    ("results_root_dir", results_root),
+    ("spire_workload_api_socket_path", spire_socket),
+):
+    if path != path.strip() or any(char in ":\ufffd" or unicodedata.category(char) in ("Cc", "Cs") for char in path):
+        print(f"execution.{name} starts or ends with white space, or holds a colon, a control character, U+FFFD or a lone surrogate: name it by a path without these")
+        raise SystemExit(1)
 print(staging_root)
 print(results_root)
 PY
 )"; then
-    echo "ES staging invariant failed: execution roots config is invalid" >&2
+    echo "ES staging invariant failed: ${roots_output:-execution roots config is invalid}" >&2
     return 1
   fi
   es_roots=()
@@ -897,7 +915,7 @@ PY
     echo "ES staging invariant failed: execution.results_root_dir must be absolute: ${results_root}" >&2
     return 1
   fi
-  if python3 -I - <<'PY' "${staging_root}" "${results_root}"
+  if python3 -I -X utf8 - <<'PY' "${staging_root}" "${results_root}"
 import os
 import sys
 
@@ -958,7 +976,7 @@ PY
 
   proof_path="${BRINGUP_DIR}/staging-invariant.json"
   mkdir -p "$(dirname "${proof_path}")"
-  python3 -I - <<'PY' "${proof_path}" "${staging_root}" "${results_root}" "${roots_profile}"
+  python3 -I -X utf8 - <<'PY' "${proof_path}" "${staging_root}" "${results_root}" "${roots_profile}"
 import json
 import pathlib
 import sys
@@ -1007,7 +1025,7 @@ probe_control_plane_host_loopback() {
   printf 'bringup-host-loopback-ok\n' >"${probe_path}"
   image="$(control_plane_image_ref)"
 
-  port="$(python3 -I - <<'PY'
+  port="$(python3 -I -X utf8 - <<'PY'
 import socket
 
 sock = socket.socket()
@@ -1017,7 +1035,7 @@ sock.close()
 PY
 )"
 
-  python3 -I -m http.server "${port}" --bind 127.0.0.1 --directory "${temp_dir}" >/dev/null 2>&1 &
+  python3 -I -X utf8 -m http.server "${port}" --bind 127.0.0.1 --directory "${temp_dir}" >/dev/null 2>&1 &
   server_pid=$!
   trap cleanup_probe_control_plane_host_loopback RETURN
   sleep 1

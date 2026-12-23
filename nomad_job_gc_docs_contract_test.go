@@ -65,12 +65,15 @@ var nomadJobGCFiles = []string{
 }
 
 // nomadJobGCTestFiles are the only test files that may name a
-// garbage-collection threshold: this check, and the real check in es/app
-// that starts Nomad from each configuration. The walk reads test files
-// too, so a file of any other kind named like a test does not pass unseen.
+// garbage-collection threshold: this check, the real check in es/app that
+// starts Nomad from each configuration, and the check that holds section 17
+// of submitRecoveryDoc, which names job_gc_threshold, word for word. The
+// walk reads test files too, so a file of any other kind named like a test
+// does not pass unseen.
 var nomadJobGCTestFiles = []string{
 	"nomad_job_gc_docs_contract_test.go",
 	"es/app/nomad_supported_config_test.go",
+	"reliable_submit_wiring_docs_contract_test.go",
 }
 
 // nomadGCThresholdSetting matches a Nomad setting whose name ends in

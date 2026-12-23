@@ -1698,15 +1698,14 @@ exit "\${status}"
 EOF
 )"
   script="$(remote_alpha_deploy_es_binaries_stage_remote_batch_with_output_dir_check "${body}")" || return 1
-  set +e
+  # Not set +e and back: set -e before the return would end the whole run
+  # on a failed batch, even where the caller turned it off.
   remote_alpha_deploy_es_binaries_stage_run_remote_batch_with_tty "${script}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" \
     "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGE_STAT_ARTIFACT_PATH}" \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_OUTPUT_ARTIFACT_PATH}"
-  status=$?
-  set -e
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_OUTPUT_ARTIFACT_PATH}" || status=$?
   return "${status}"
 }
 
@@ -1898,14 +1897,13 @@ sudo "\${staged_wrapper}" --apply --summary-path "\${summary_path}" >/dev/null
 EOF
 )"
   script="$(remote_alpha_deploy_es_binaries_stage_remote_batch_with_output_dir_check "${body}")" || return 1
-  set +e
+  # Not set +e and back: set -e before the return would end the whole run
+  # on a failed batch, even where the caller turned it off.
   remote_alpha_deploy_es_binaries_stage_run_remote_batch_with_tty "${script}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" \
     "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH}" \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}"
-  status=$?
-  set -e
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" || status=$?
   return "${status}"
 }
 
@@ -2088,7 +2086,12 @@ remote_alpha_deploy_es_binaries_stage_finalize_on_exit() {
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_RETAINED_FOR_DIAGNOSTICS="true"
   else
     if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" == "interactive" ]]; then
-      remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots >/dev/null 2>&1 || true
+      # The staging folder is not among these: only the interactive batch,
+      # which holds the sudo session, removes it, and a batch that broke off
+      # may not have. So transient_staging_removed stays as it is.
+      if remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots >/dev/null 2>&1; then
+        REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_COMPLETED="true"
+      fi
     elif remote_alpha_deploy_es_binaries_stage_remote_cleanup >/dev/null 2>&1; then
       REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_COMPLETED="true"
       if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT}" != "true" ]]; then
@@ -2188,8 +2191,10 @@ remote_alpha_deploy_es_binaries_stage_main() {
   }
 
   if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" == "interactive" ]]; then
+    set +e
     remote_alpha_deploy_es_binaries_stage_run_interactive_check_sequence
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE=$?
+    set -e
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_OCCURRED="true"
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_RAN="true"
     remote_alpha_deploy_es_binaries_stage_fetch_remote_file \

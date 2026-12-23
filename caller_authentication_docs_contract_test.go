@@ -151,5 +151,8 @@ func TestNamespaceIssuerBindingAndUserCATrustAreDocumented(t *testing.T) {
 		"`revoke` never puts a removal back.",
 		"Revoke by hand.",
 		"The user CA key can sign a certificate for any identity in `execution.internal`, the operator's included.",
+		"**Run on the box and from a Mac, on 2026-12-06 (box run 58, helper and services from `trunk_dev` at `9920aac`):** steps 2 to 7 gave the box its user CA and its first user identity. On the Mac, `request` made an RSA-3072 key, and `install` and `check` ran with macOS's own LibreSSL 3.3.6 and `/usr/bin/python3` 3.9.6. On the box, `status`, `init-ca`, `issue` and `allow` ran; `allow` restarted AGS and then ES. Before `allow`, the ES check gave `client_certificate_refused`; after it, the ES check (`200`) and the AGS check (`400` on the empty body, nothing published) both gave `authorized`, and `status` ended `Result: ok`.",
+		"**Not run on the box:** the network access rule in step 6, removing `issued.crt` in step 7, renewal (step 8) and revocation (step 9).",
 	)
+	assertContainsNone(t, "user identity runbook", runbook, "the steps above have not been run")
 }
