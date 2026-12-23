@@ -76,6 +76,7 @@ func checkStaticScriptPayload(payload []byte) error {
 			return fmt.Errorf("the archive has more than %d entries", maxStaticScriptEntries)
 		}
 
+		// A name comes only once, so there is one entrypoint at most.
 		name, err := namespace.Add(header)
 		if err != nil {
 			return err
@@ -89,18 +90,12 @@ func checkStaticScriptPayload(payload []byte) error {
 			}
 			continue
 		}
-		if foundEntrypoint {
-			return fmt.Errorf("the archive has two entrypoints")
-		}
-		if header.Size < 0 || header.Size > maxStaticScriptEntrypointBytes {
-			return fmt.Errorf("the entrypoint is %d bytes long", header.Size)
-		}
 		text, err := io.ReadAll(io.LimitReader(archive, maxStaticScriptEntrypointBytes+1))
 		if err != nil {
 			return fmt.Errorf("read the entrypoint: %w", err)
 		}
 		if len(text) > maxStaticScriptEntrypointBytes {
-			return fmt.Errorf("the entrypoint is longer than its header says")
+			return fmt.Errorf("the entrypoint is longer than %d bytes", maxStaticScriptEntrypointBytes)
 		}
 		if !utf8.Valid(text) || bytes.IndexByte(text, 0) >= 0 {
 			return fmt.Errorf("the entrypoint is not UTF-8 text")
