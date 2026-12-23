@@ -84,7 +84,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	snapshot := s.service.Health(r.Context())
-	ready := started && snapshot.TrustModelLoaded && snapshot.ArtifactRegistryHealthy
+	ready := started && snapshot.TrustModelLoaded && snapshot.ArtifactRegistryHealthy && snapshot.DecisionRecordAvailable
 	status := "unhealthy"
 	if ready {
 		status = "healthy"
@@ -99,8 +99,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 				ArtifactRegistry: label(snapshot.ArtifactRegistryHealthy, "healthy", "unhealthy"),
 			},
 			Readiness: HealthReadiness{
-				ServerStarted: label(started, "started", "not_started"),
-				TrustModel:    label(snapshot.TrustModelLoaded, "loaded", "missing"),
+				ServerStarted:  label(started, "started", "not_started"),
+				TrustModel:     label(snapshot.TrustModelLoaded, "loaded", "missing"),
+				DecisionRecord: label(snapshot.DecisionRecordAvailable, "available", "unavailable"),
 			},
 		},
 	})

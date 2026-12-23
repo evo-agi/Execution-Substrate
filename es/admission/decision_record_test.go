@@ -627,6 +627,50 @@ func TestESSaysInItsLogWhenTheRecordIsNearlyFull(t *testing.T) {
 	}
 }
 
+// GET /health says that ES is not ready while the record takes no entry,
+// because ES then refuses every request, and names the reason in the log.
+func TestHealthReportsWhetherTheRecordTakesEntries(t *testing.T) {
+	f := newDecisionFixture(t)
+	f.service.arsClient = newResolvedPlanDependencyClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResponse(t, w, http.StatusOK, map[string]any{"status": "healthy", "ready": true})
+	}))
+	logs := captureLog(t)
+	left, leave := context.WithCancel(f.context())
+	leave()
+	available := func() bool { return f.service.Health(left).DecisionRecordAvailable }
+	if !available() || strings.Contains(logs.String(), "the record of admission decisions") {
+		t.Fatalf("health reports no record while it takes entries: %q", logs)
+	}
+	if got := recordedEntries(t, f.record); len(got) != 0 {
+		t.Fatalf("health left %d entries in the record", len(got))
+	}
+	f.service.decisions = checkedRecord{f.record, fmt.Errorf("%w: no space left on device", controlstate.ErrUnavailable)}
+	if available() {
+		t.Fatal("health reports a record that takes no entry")
+	}
+	requireLogLine(t, logs.String(), "es health: the record of admission decisions takes no entry: "+controlstate.ErrUnavailable.Error()+": no space left on device")
+	f.service.decisions = f.record
+	if err := f.record.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if available() {
+		t.Fatal("health reports a record that is closed")
+	}
+	requireLogLine(t, logs.String(), "es health: the record of admission decisions takes no entry: "+controlstate.ErrClosed.Error())
+	f.service.decisions = nil
+	if !available() {
+		t.Fatal("health misses the record of a Service that keeps none")
+	}
+}
+
+// checkedRecord takes no entry, for the reason it is given.
+type checkedRecord struct {
+	controlstate.DecisionRecord
+	failure error
+}
+
+func (r checkedRecord) CheckDecisionRecord(context.Context) error { return r.failure }
+
 // roomyRecord says that the record has room left after each entry.
 type roomyRecord struct {
 	controlstate.DecisionRecord

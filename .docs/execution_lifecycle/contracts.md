@@ -1254,8 +1254,8 @@ one record can then have entries of more than one.
 - The owner reads and trims the record with `es state decisions` and `es state
   trim-decisions`, with ES stopped
   (`.docs/system_overview/configuration.md`, ES, "state"). Only the user ES runs
-  as, and root, can read it: no route serves it, and `GET /health` says nothing
-  about it.
+  as, and root, can read it: no route serves it, and `GET /health` says only
+  whether it takes entries.
 
 ### Without a record there is no admission
 
@@ -1269,14 +1269,25 @@ one record can then have entries of more than one.
   the record. Two answers are not: the second entry of an admitted run, which
   ES tries once and whose failure it only logs, because the answer about the
   run says more; and an answer to a caller that section 4 refuses.
+- When the disk has no room for an entry, because it is full or a quota is used
+  up, nothing was stored. ES answers as above for as long as that lasts, tries the
+  disk again with each request, and goes on without a restart once there is room.
 - When ES cannot tell whether the disk holds an entry, as after a disk error at
-  the last sync of a write or a disk that was full at that moment, the record
-  takes no further entry, and ES answers every `:prepare` and `:submit` as
-  above, until it is restarted: free the disk or check it, then restart ES.
+  the last sync of a write, the record takes no further entry, and ES answers
+  every `:prepare` and `:submit` as above, until it is restarted: check the disk,
+  then restart ES.
 - When the record is full, ES refuses every decision in the same way until the
   owner trims it. When one caller has no room left, ES refuses the requests of
   that caller in the same way until a trim has removed entries of it, and decides
   on those of the other callers as before.
+- `GET /health` answers `"ready": false`, with `"decision_record": "unavailable"`
+  under `readiness`, while the record takes no entry from any caller: after a
+  write of unknown outcome, when the record is full, and after an entry that ES
+  could not store, until it has stored one again. When the disk had no room for
+  that entry, ES is ready again as soon as there is room: to see that, each `GET
+  /health` until then writes a file of 64 KiB to `state.dir`, syncs it and removes
+  it. ES notices a disk without room at the first entry it cannot store, not
+  before.
 - A caller that leaves before the answer does not keep its request out of the
   record.
 
@@ -1332,12 +1343,12 @@ one record can then have entries of more than one.
   key or value, argument, annotation, path or unknown field. A message of ES
   that quotes the request is recorded without the quote.
 - No admission, answer, claim or readiness value reads what an entry says. In
-  admission, ES's code adds entries and has no other use of the record. ES counts
-  the entries, in all and for each caller, only to know whether the record has
-  room for one more.
-- The record is not a public surface: no request field, response field or
-  producer declaration names it, and only the code above tells a caller that it
-  exists.
+  admission, ES's code adds entries, asks whether the record takes them, and has
+  no other use of the record. ES counts the entries, in all and for each caller,
+  only to know whether the record has room for one more.
+- The record is not a public surface: no request field and no producer declaration
+  names it. The code above and `decision_record` in `GET /health` tell a caller
+  that it exists and whether it takes entries, and nothing else does.
 - `sequence`, `previous` and the entry's exact bytes are for checking the
   record. They are no idempotency key, no claim and no proof to a third party.
 

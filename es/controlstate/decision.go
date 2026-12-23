@@ -197,6 +197,11 @@ type DecisionRecord interface {
 	// disk may not hold could be left without it. The entry that follows a run's
 	// admit is stored even when its caller has no room left.
 	AppendDecision(ctx context.Context, decision Decision) (StoredDecision, DecisionRoom, error)
+	// CheckDecisionRecord returns nil when the record takes entries, and
+	// otherwise why it takes none, from any caller. After an entry that the
+	// disk had no room for, it tries the disk again, so that the answer does
+	// not wait for the next entry. It adds nothing to the record.
+	CheckDecisionRecord(ctx context.Context) error
 	// DecisionRange returns the range of entries the record holds.
 	DecisionRange(ctx context.Context) (DecisionRange, error)
 	// Decisions calls visit for each entry with a sequence above after, in
@@ -235,35 +240,23 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 	if s.closed {
 		return StoredDecision{}, DecisionRoom{}, ErrClosed
 	}
-	if s.decisionUnknown {
-		return StoredDecision{}, DecisionRoom{}, fmt.Errorf("%w: of an earlier entry, so the record takes no further one until it is opened again", ErrCommitUnknown)
+	if err := s.decisionsStopped(); err != nil {
+		return StoredDecision{}, DecisionRoom{}, err
 	}
 	if err := decision.check(); err != nil {
+		return StoredDecision{}, DecisionRoom{}, err
+	}
+	ctx, err := uncancelable(ctx)
+	if err != nil {
 		return StoredDecision{}, DecisionRoom{}, err
 	}
 	var stored StoredDecision
 	var caller string
 	var held int64
-	err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		installation, err := loadInstallation(ctx, tx)
+	err = s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		installation, before, previous, err := s.loadDecisionEnd(ctx, tx)
 		if err != nil {
 			return err
-		}
-		before, err := loadDecisionRange(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if before.Count() >= s.maxDecisions {
-			return fmt.Errorf("%w: it holds %d entries", ErrRecordFull, before.Count())
-		}
-		previous := [32]byte{}
-		if before.Last > 0 {
-			var last int64
-			var entry []byte
-			if err := tx.QueryRowContext(ctx, lastDecisionSQL).Scan(&last, &entry); err != nil {
-				return err
-			}
-			previous = sha256.Sum256(entry)
 		}
 		var salt [16]byte
 		rand.Read(salt[:]) // never fails: Go ends the program instead
@@ -286,11 +279,72 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 		return nil
 	})
 	if err != nil {
-		s.decisionUnknown = errors.Is(err, ErrCommitUnknown)
+		// These three say nothing about the next entry: the first two are about
+		// this one, and CheckDecisionRecord looks for the third itself.
+		if !errors.Is(err, ErrCallerRoomUsed) && !errors.Is(err, ErrDecisionTooLong) && !errors.Is(err, ErrRecordFull) {
+			s.decisionFailure = err
+		}
 		return StoredDecision{}, DecisionRoom{}, err
 	}
+	s.decisionFailure = nil
 	s.entriesOf[caller]++
 	return stored, DecisionRoom{Record: s.maxDecisions - held, Caller: max(s.maxDecisionsPerCaller-s.entriesOf[caller], 0)}, nil
+}
+
+func (s *sqliteStore) CheckDecisionRecord(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	if err := s.decisionsStopped(); err != nil {
+		return err
+	}
+	if _, _, _, err := s.loadDecisionEnd(ctx, s.conn); err != nil {
+		return mapError(err)
+	}
+	if errors.Is(s.decisionFailure, errWriteRefused) {
+		// An entry changes a few pages of the database and of its journal beside
+		// the ones it fills.
+		if err := tryWrite(s.dir, 2*MaxDecisionBytes); err != nil {
+			return err
+		}
+		s.decisionFailure = nil
+	}
+	return s.decisionFailure
+}
+
+// decisionsStopped refuses every entry after one whose outcome is unknown. The
+// caller holds mu.
+func (s *sqliteStore) decisionsStopped() error {
+	if errors.Is(s.decisionFailure, ErrCommitUnknown) {
+		return fmt.Errorf("%w: of an earlier entry, so the record takes no further one until it is opened again", ErrCommitUnknown)
+	}
+	return nil
+}
+
+// loadDecisionEnd reads what the next entry follows: the installation, the
+// range of entries and the hash of the newest, zero when there is none. It
+// refuses a record that is full.
+func (s *sqliteStore) loadDecisionEnd(ctx context.Context, q queryer) (installation Installation, held DecisionRange, newest [32]byte, err error) {
+	if installation, err = loadInstallation(ctx, q); err != nil {
+		return installation, held, newest, err
+	}
+	if held, err = loadDecisionRange(ctx, q); err != nil {
+		return installation, held, newest, err
+	}
+	if held.Count() >= s.maxDecisions {
+		return installation, held, newest, fmt.Errorf("%w: it holds %d entries", ErrRecordFull, held.Count())
+	}
+	if held.Last > 0 {
+		var last int64
+		var entry []byte
+		if err = q.QueryRowContext(ctx, lastDecisionSQL).Scan(&last, &entry); err != nil {
+			return installation, held, newest, err
+		}
+		newest = sha256.Sum256(entry)
+	}
+	return installation, held, newest, nil
 }
 
 func (s *sqliteStore) DecisionRange(ctx context.Context) (DecisionRange, error) {

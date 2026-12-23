@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,10 +14,12 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // admitted is the admit of a :submit as run id.
@@ -218,6 +221,7 @@ func (c recordConformance) run(t *testing.T) {
 		if held, err := record.DecisionRange(ctx); err != nil || held.Count() != 0 {
 			t.Fatalf("refused entries left %+v (%v)", held, err)
 		}
+		requireTakesEntries(t, record)
 		unknown := with(admit, func(d *Decision) { d.Outcome, d.Stage, d.Answer = DecisionUnknown, "nomad_register", refusal.Answer })
 		prepared := with(admit, func(d *Decision) { d.Operation, d.Run = DecisionPrepare, nil })
 		refusedSubmit := with(refusal, func(d *Decision) { d.Operation = DecisionSubmit })
@@ -318,6 +322,10 @@ func (c recordConformance) run(t *testing.T) {
 		if _, _, err := record.AppendDecision(ended, refused("artifact_revoked")); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("append on an ended context: %v", err)
 		}
+		if err := record.CheckDecisionRecord(ended); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("check on an ended context: %v", err)
+		}
+		requireTakesEntries(t, record)
 		first := appendTo(t, record, refused("artifact_revoked"))
 		if first.Sequence != 1 {
 			t.Fatalf("the next entry is %d", first.Sequence)
@@ -357,7 +365,8 @@ func (c recordConformance) run(t *testing.T) {
 		_, rangeErr := record.DecisionRange(ctx)
 		readErr := record.Decisions(ctx, 0, func(StoredDecision) error { return nil })
 		_, trimErr := record.TrimDecisions(ctx, 1, [32]byte{})
-		for name, err := range map[string]error{"append": appendErr, "range": rangeErr, "read": readErr, "trim": trimErr} {
+		checkErr := record.CheckDecisionRecord(ctx)
+		for name, err := range map[string]error{"append": appendErr, "range": rangeErr, "read": readErr, "trim": trimErr, "check": checkErr} {
 			if !errors.Is(err, ErrClosed) {
 				t.Errorf("%s after close: %v", name, err)
 			}
@@ -657,6 +666,9 @@ func TestAFullRecordTakesNoEntryUntilItIsTrimmed(t *testing.T) {
 		if _, _, err := store.AppendDecision(ctx, refused("code_4")); !errors.Is(err, ErrRecordFull) || err.Error() != "the record of admission decisions is full: it holds 3 entries" {
 			t.Fatalf("an entry above the limit: %v", err)
 		}
+		if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrRecordFull) || err.Error() != "the record of admission decisions is full: it holds 3 entries" {
+			t.Fatalf("a check of a full record: %v", err)
+		}
 	}
 	if got := sequencesOf(decisionsOf(t, store, 0)); got != "1 2 3" {
 		t.Fatalf("a full record holds %q", got)
@@ -664,8 +676,12 @@ func TestAFullRecordTakesNoEntryUntilItIsTrimmed(t *testing.T) {
 	if _, err := store.TrimDecisions(ctx, 1, first.Hash); err != nil {
 		t.Fatal(err)
 	}
+	requireTakesEntries(t, store)
 	if next := appendTo(t, store, refused("code_4")); next.Sequence != 4 {
 		t.Fatalf("the entry after the trim is %d", next.Sequence)
+	}
+	if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrRecordFull) {
+		t.Fatalf("a check of a record that no request has found full yet: %v", err)
 	}
 	if _, _, err := store.AppendDecision(ctx, refused("code_5")); !errors.Is(err, ErrRecordFull) {
 		t.Fatalf("an entry above the limit after the trim: %v", err)
@@ -697,6 +713,7 @@ func TestACallerWithoutRoomIsRefusedAndTheOthersAreNot(t *testing.T) {
 			if !errors.Is(err, ErrCallerRoomUsed) || errors.Is(err, ErrRecordFull) || err.Error() != noRoom+entries+" entries" || stored.Sequence != 0 || room != (DecisionRoom{}) {
 				t.Fatalf("a decision for a caller without room: %+v, %+v, %v", stored, room, err)
 			}
+			requireTakesEntries(t, store)
 		}
 	}
 	requireRoom := func(decision Decision, want int64) StoredDecision {
@@ -851,13 +868,248 @@ func TestAfterAnUnknownCommitTheRecordTakesNoEntryUntilReopened(t *testing.T) {
 		if _, _, err := store.AppendDecision(ctx, refused("later")); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier entry, so the record takes no further one until it is opened again" {
 			t.Fatalf("an append after an unknown commit: %v", err)
 		}
+		if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier entry, so the record takes no further one until it is opened again" {
+			t.Fatalf("a check after an unknown commit: %v", err)
+		}
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
 	reopened := openAt(t, dir)
+	requireTakesEntries(t, reopened)
 	if next := appendTo(t, reopened, refused("later")); next.Sequence != 2 {
 		t.Fatalf("the entry after the reopen is %d", next.Sequence)
+	}
+}
+
+// codeError is an error of SQLite by its result code.
+type codeError int
+
+func (e codeError) Error() string { return fmt.Sprintf("result code %d", int(e)) }
+func (e codeError) Code() int     { return int(e) }
+
+// failingCommits is the driver of a store whose commits undo their transaction
+// and fail with *fail while that is set.
+type failingCommits struct {
+	path string
+	fail *error
+}
+
+func (c failingCommits) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.Driver().Open(dsn(c.path))
+	return failingConn{conn, c.fail}, err
+}
+
+func (c failingCommits) Driver() driver.Driver { return &sqlite.Driver{} }
+
+type failingConn struct {
+	driver.Conn
+	fail *error
+}
+
+func (c failingConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	return c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
+}
+
+func (c failingConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+}
+
+func (c failingConn) BeginTx(ctx context.Context, options driver.TxOptions) (driver.Tx, error) {
+	tx, err := c.Conn.(driver.ConnBeginTx).BeginTx(ctx, options)
+	return failingTx{tx, c.fail}, err
+}
+
+type failingTx struct {
+	driver.Tx
+	fail *error
+}
+
+func (t failingTx) Commit() error {
+	if *t.fail == nil {
+		return t.Tx.Commit()
+	}
+	return errors.Join(*t.fail, t.Tx.Rollback())
+}
+
+// A commit for which the disk had no room stored nothing, and the record takes
+// the next entry as soon as there is room. After any other failed commit,
+// above all a failed sync, nobody knows what the disk holds, and the record
+// takes no entry until it is opened again.
+func TestOnlyACommitWithoutRoomLetsTheRecordGoOn(t *testing.T) {
+	ctx := context.Background()
+	for _, test := range []struct {
+		name   string
+		fails  error
+		goesOn bool
+	}{
+		{"the disk is full", codeError(sqlite3.SQLITE_FULL), true},
+		{"a write failed, as with a used-up quota", codeError(sqlite3.SQLITE_IOERR_WRITE), true},
+		{"a sync failed", codeError(sqlite3.SQLITE_IOERR_FSYNC), false},
+		{"a sync of the folder failed", codeError(sqlite3.SQLITE_IOERR_DIR_FSYNC), false},
+		{"the file could not be cut", codeError(sqlite3.SQLITE_IOERR_TRUNCATE), false},
+		{"an input or output error of no kind", codeError(sqlite3.SQLITE_IOERR), false},
+		{"another process holds the database", codeError(sqlite3.SQLITE_BUSY), false},
+		{"an error with no code", errors.New("database or disk is full (13)"), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := newFolder(t)
+			initAt(t, dir, 0)
+			var fail error
+			db := sql.OpenDB(failingCommits{filepath.Join(dir, FileName), &fail})
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := &sqliteStore{dir: dir, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
+			t.Cleanup(func() { _ = store.Close() })
+			if err := store.verify(ctx, schemaVersion, schema); err != nil {
+				t.Fatal(err)
+			}
+			appendTo(t, store, refused("before"))
+			fail = test.fails
+			for range 2 {
+				_, _, err = store.AppendDecision(ctx, refused("lost"))
+				if err == nil || errors.Is(err, ErrCommitUnknown) == test.goesOn || errors.Is(err, ErrUnavailable) != test.goesOn {
+					t.Fatalf("an append whose commit failed: %v", err)
+				}
+			}
+			fail = nil
+			if !test.goesOn {
+				if _, _, err := store.AppendDecision(ctx, refused("later")); !errors.Is(err, ErrCommitUnknown) {
+					t.Fatalf("an append after the failed commit: %v", err)
+				}
+				if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrCommitUnknown) {
+					t.Fatalf("a check after the failed commit: %v", err)
+				}
+				return
+			}
+			requireTakesEntries(t, store)
+			if next := appendTo(t, store, refused("later")); next.Sequence != 2 {
+				t.Fatalf("the entry after the failed commit is %d", next.Sequence)
+			}
+			if got := store.entriesOf[refused("").Caller]; got != 2 {
+				t.Fatalf("the caller has %d entries, want 2", got)
+			}
+		})
+	}
+}
+
+// The same with a write that the operating system refuses at a commit: here
+// for a limit on the size of a file, which SQLite reports as it reports a
+// used-up quota. While the limit holds, the record takes no entry and
+// CheckDecisionRecord says so. Once it is gone, both go on, on the open
+// database, and nothing of the try stays in the folder.
+func TestTheRecordGoesOnOnceTheDiskTakesWritesAgain(t *testing.T) {
+	ctx := context.Background()
+	for _, first := range []string{"check", "append"} {
+		t.Run(first+" first", func(t *testing.T) {
+			dir := newFolder(t)
+			initAt(t, dir, 0)
+			store := openAt(t, dir)
+			stored := appendTo(t, store, refused("before"))
+			info, err := os.Stat(filepath.Join(dir, FileName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Size() >= 2*MaxDecisionBytes {
+				t.Fatalf("the database has %d bytes: the limit would not stop the try", info.Size())
+			}
+
+			lift := limitFileSize(t, info.Size())
+			var refusal error
+			for refusal == nil && stored.Sequence < 100 {
+				var next StoredDecision
+				if next, _, refusal = store.AppendDecision(ctx, refused("fills_the_page")); refusal == nil {
+					stored = next
+				}
+			}
+			_, _, again := store.AppendDecision(ctx, refused("later"))
+			checks := []error{store.CheckDecisionRecord(ctx), store.CheckDecisionRecord(ctx)}
+			lift()
+
+			for _, err := range []error{refusal, again} {
+				if !errors.Is(err, errWriteRefused) || !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrCommitUnknown) {
+					t.Fatalf("an append while the disk takes no write: %v", err)
+				}
+			}
+			for _, err := range checks {
+				if !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrCommitUnknown) || !strings.Contains(err.Error(), "write "+filepath.Join(dir, FileName)+"-room-") {
+					t.Fatalf("a check while the disk takes no write: %v", err)
+				}
+			}
+			if first == "check" {
+				requireTakesEntries(t, store)
+			}
+			next := appendTo(t, store, refused("later"))
+			if next.Sequence != stored.Sequence+1 {
+				t.Fatalf("the entry after %d is %d", stored.Sequence, next.Sequence)
+			}
+			requireTakesEntries(t, store)
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if names, err := os.ReadDir(dir); err != nil || len(names) != 1 || names[0].Name() != FileName {
+				t.Fatalf("the folder holds %v (%v)", names, err)
+			}
+			if held := decisionsOf(t, openAt(t, dir), 0); int64(len(held)) != next.Sequence || held[len(held)-1].Hash != next.Hash {
+				t.Fatalf("the record holds %d entries, want %d", len(held), next.Sequence)
+			}
+		})
+	}
+}
+
+// After an entry that failed for another reason than the disk's room, only the
+// next stored entry shows that the record takes entries again.
+func TestAStoredEntryEndsAnEarlierFailure(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir).(*sqliteStore)
+	if _, err := store.conn.ExecContext(ctx, `CREATE TRIGGER refused BEFORE INSERT ON es_decision BEGIN SELECT RAISE(ABORT, 'refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	_, _, failure := store.AppendDecision(ctx, refused("lost"))
+	if failure == nil {
+		t.Fatal("an entry was stored against the trigger")
+	}
+	if _, err := store.conn.ExecContext(ctx, `DROP TRIGGER refused`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CheckDecisionRecord(ctx); err == nil || err.Error() != failure.Error() {
+		t.Fatalf("a check before the next entry: %v, want %v", err, failure)
+	}
+	appendTo(t, store, refused("later"))
+	requireTakesEntries(t, store)
+}
+
+// limitFileSize lets this process write no file beyond size bytes until the
+// returned function is called.
+func limitFileSize(t *testing.T, size int64) (lift func()) {
+	t.Helper()
+	var before syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &before); err != nil {
+		t.Fatal(err)
+	}
+	limited := before
+	limited.Cur = uint64(size)
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limited); err != nil {
+		t.Fatal(err)
+	}
+	lift = sync.OnceFunc(func() {
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &before); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Cleanup(lift)
+	return lift
+}
+
+// requireTakesEntries checks that the record says it takes entries.
+func requireTakesEntries(t *testing.T, record DecisionRecord) {
+	t.Helper()
+	if err := record.CheckDecisionRecord(context.Background()); err != nil {
+		t.Fatalf("the record takes no entry: %v", err)
 	}
 }
 
@@ -1109,6 +1361,12 @@ CREATE TRIGGER removal INSTEAD OF DELETE ON es_decision BEGIN INSERT INTO remove
 			stored, room, appendErr := store.AppendDecision(ctx, refused("later"))
 			if appendErr != nil && (errors.Is(appendErr, ErrCommitUnknown) || stored.Sequence != 0 || room != (DecisionRoom{})) {
 				t.Errorf("append: %+v, %+v, %v", stored, room, appendErr)
+			}
+			// ES says that it is ready only while the record takes entries.
+			for range 2 {
+				if checkErr := store.CheckDecisionRecord(ctx); (checkErr == nil) != (appendErr == nil) || checkErr != nil && !isOwnError(checkErr) {
+					t.Errorf("check: %v after an append that got: %v", checkErr, appendErr)
+				}
 			}
 			readErr := store.Decisions(ctx, 0, func(StoredDecision) error { return nil })
 			held, rangeErr := store.DecisionRange(ctx)

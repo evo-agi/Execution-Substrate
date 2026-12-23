@@ -30,6 +30,10 @@ const (
 	// set: one below the highest sequence EGS can sign, so that EGS can
 	// still publish above it. A floor is never lowered.
 	maxTrustFloor = egscontract.MaxTrustModelSequence - 1
+	// sqliteFull and sqliteWriteFailed are the result codes SQLITE_FULL and
+	// SQLITE_IOERR_WRITE of SQLite.
+	sqliteFull        = 13
+	sqliteWriteFailed = 778
 )
 
 // schema is the whole schema of the current format, statement by statement.
@@ -113,12 +117,14 @@ const (
 // meanwhile. mu orders the calls on that connection.
 type sqliteStore struct {
 	mu     sync.Mutex
+	dir    string
 	db     *sql.DB
 	conn   *sql.Conn
 	closed bool
-	// decisionUnknown says that the outcome of an entry's write is unknown, so
-	// the record takes no further entry (AppendDecision).
-	decisionUnknown bool
+	// decisionFailure is why the record did not take the newest entry it was
+	// given, for a reason that also stops the next one: nil once it takes one.
+	// After ErrCommitUnknown it takes none (AppendDecision).
+	decisionFailure error
 	// entriesOf says how many entries of the record each caller has. The table
 	// is what counts: Open reads it, and each stored entry and trim follows.
 	entriesOf map[string]int64
@@ -475,7 +481,7 @@ func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
 		_ = db.Close()
 		return nil, mapError(err)
 	}
-	store := &sqliteStore{db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
+	store := &sqliteStore{dir: filepath.Dir(path), db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
 	if err := store.settle(ctx); err != nil {
 		_ = store.Close()
 		return nil, err
@@ -665,7 +671,53 @@ func (s *sqliteStore) transaction(ctx context.Context, body func(context.Context
 		return mapError(err)
 	}
 	if err := tx.Commit(); err != nil {
+		if writeRefused(err) {
+			return mapError(err)
+		}
 		return fmt.Errorf("%w: %v", ErrCommitUnknown, err)
+	}
+	return nil
+}
+
+// errWriteRefused marks an error of a transaction that failed because the disk
+// refused a write.
+var errWriteRefused = errors.New("the disk refused a write, so nothing was stored")
+
+// writeRefused says that SQLite failed because the disk refused a write, as a
+// full disk (SQLITE_FULL) and a used-up quota (SQLITE_IOERR_WRITE) do. At a
+// commit too, the outcome is then known: nothing was stored. The last write of
+// a commit clears the header of the journal, and as long as that has not
+// happened SQLite undoes the transaction from the journal before it reads
+// anything again. A sync that fails is no such case: every write was taken, and
+// nobody knows which of them the disk holds.
+func writeRefused(err error) bool {
+	var failed interface{ Code() int }
+	return errors.As(err, &failed) && (failed.Code() == sqliteFull || failed.Code() == sqliteWriteFailed)
+}
+
+// tryWrite says whether the disk that holds dir takes size bytes now: it
+// writes and syncs them to a file that has no name in dir any more, so that
+// nothing stays behind. The bytes are random because a file system that
+// compresses stores others in less room.
+func tryWrite(dir string, size int) error {
+	file, err := os.CreateTemp(dir, FileName+"-room-*")
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	content := make([]byte, size)
+	rand.Read(content) // never fails: Go ends the program instead
+	err = os.Remove(file.Name())
+	if err == nil {
+		_, err = file.Write(content)
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	return nil
 }
@@ -891,6 +943,9 @@ func mapError(err error) error {
 	}
 	if isOwnError(err) {
 		return err
+	}
+	if writeRefused(err) {
+		return fmt.Errorf("%w: %w: %v", ErrUnavailable, errWriteRefused, err)
 	}
 	lower := strings.ToLower(err.Error())
 	switch {
