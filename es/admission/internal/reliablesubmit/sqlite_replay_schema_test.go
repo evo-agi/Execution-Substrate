@@ -585,9 +585,9 @@ provider_observation_at_unix_ns=dispatch_at_unix_ns`)
 	right := step(`phase_tag=6, latest_operation_kind=8, receipt_ref=randomblob(32),
 provider_observation_kind=3, provider_observation_ref=randomblob(32),
 provider_observation_at_unix_ns=updated_at_unix_ns+1`)
-	_, err := f.c.base.store.db.ExecContext(ctx, wrong, rowID)
+	_, err := f.c.base.sqliteStore().db.ExecContext(ctx, wrong, rowID)
 	guardRequireRule(t, "revision 6 provider time", err, "provider_observation_at_unix_ns IS updated_at_unix_ns")
-	_, err = f.c.base.store.db.ExecContext(ctx, right, rowID)
+	_, err = f.c.base.sqliteStore().db.ExecContext(ctx, right, rowID)
 	guardRequireAccepted(t, "revision 6 provider time", err)
 }
 

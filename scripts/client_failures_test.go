@@ -1,6 +1,10 @@
 package scripts_test
 
 import (
+	"bufio"
+	"context"
+	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,7 +12,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"execution-substrate/internal/contracts/evidence"
 )
@@ -615,9 +621,10 @@ func TestSubmitHTTPFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) {
 
 func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) {
 	const (
-		authRetryAdvice         = "Verify CALLER_CERT and CALLER_KEY are your caller identity's certificate and key, and that AGS or ES allows that identity (authorization.allowed_spiffe_path_prefixes), then retry submit."
-		certificateVerifyAdvice = "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator."
-		readinessRetryAdvice    = "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying submit."
+		authRetryAdvice                = "Verify CALLER_CERT and CALLER_KEY are your caller identity's certificate and key, and that AGS or ES allows that identity (authorization.allowed_spiffe_path_prefixes), then retry submit."
+		certificateVerifyAdvice        = "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator."
+		certificateVerifyExpiredAdvice = certificateVerifyAdvice + " If curl names no reason, also check that your own CALLER_CERT has not expired."
+		readinessRetryAdvice           = "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying submit."
 	)
 
 	for _, tc := range []struct {
@@ -635,7 +642,7 @@ func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) 
 		{"never sent 35", "submit", "35", "curl: (35) SSL connect error", authCategory, authRetryAdvice, false},
 		{"never sent 51", "submit", "51", "curl: (51) SSL: no alternative certificate subject name matches target hostname", inputCategory, certificateVerifyAdvice, false},
 		{"never sent 58", "submit", "58", "curl: (58) could not load PEM client certificate", authCategory, authRetryAdvice, false},
-		{"never sent 60", "submit", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, certificateVerifyAdvice, false},
+		{"never sent 60", "submit", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, certificateVerifyExpiredAdvice, false},
 		{"never sent 77", "submit", "77", "curl: (77) error setting certificate verify locations", inputCategory, certificateVerifyAdvice, false},
 		{"certificate alert on read", "submit", "56", "curl: (56) OpenSSL SSL_read: OpenSSL/3.0.2: error:0A000418:SSL routines::tlsv1 alert unknown ca", authCategory, authRetryAdvice, false},
 		{"certificate alert on write", "submit", "55", "curl: (55) OpenSSL SSL_write: OpenSSL/3.0.2: error:0A000418:SSL routines::tlsv1 alert unknown ca", authCategory, authRetryAdvice, false},
@@ -651,9 +658,9 @@ func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) 
 		{"read failure without a certificate alert", "submit", "56", "curl: (56) OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 0", readinessCategory, submitLostAnswerAdvice, true},
 		{"connection reset", "submit", "56", "curl: (56) Recv failure: Connection reset by peer", readinessCategory, submitLostAnswerAdvice, true},
 		{"prepare timeout", "prepare", "28", "curl: (28) Operation timed out after 10000 milliseconds with 0 bytes received", readinessCategory, "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying prepare.", false},
-		{"prepare certificate verify", "prepare", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, certificateVerifyAdvice + " Retry prepare once the certificate verifies." + clientFailureAdviceEnd("input"), false},
+		{"prepare certificate verify", "prepare", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, certificateVerifyExpiredAdvice + " Retry prepare once the certificate verifies." + clientFailureAdviceEnd("input"), false},
 		{"prepare timeout in the TLS handshake", "prepare", "28", "curl: (28) SSL connection timeout", readinessCategory, "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying prepare.", false},
-		{"empty stderr on certificate verify", "submit", "60", "", inputCategory, certificateVerifyAdvice, false},
+		{"empty stderr on certificate verify", "submit", "60", "", inputCategory, certificateVerifyExpiredAdvice, false},
 		{"empty stderr on read failure", "submit", "56", "", readinessCategory, submitLostAnswerAdvice, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -669,7 +676,7 @@ func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) 
 			if !strings.Contains(next, tc.wantAdvice) {
 				t.Errorf("next step lacks %q: %s", tc.wantAdvice, next)
 			}
-			if tc.wantCategory != authCategory && strings.Contains(next, "CALLER_CERT") {
+			if tc.wantCategory != authCategory && strings.Contains(next, "Verify CALLER_CERT and CALLER_KEY") {
 				t.Errorf("next step still gives the caller-certificate advice: %s", next)
 			}
 			if tc.mayStarted {
@@ -680,6 +687,74 @@ func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) 
 				t.Errorf("next step says the run may have started: %s", next)
 			}
 		})
+	}
+}
+
+func TestEveryCurlExitGetsTheCategoryOfItsExitAlone(t *testing.T) {
+	stderrPath := writeClientFailureTextFile(t, "curl.stderr", "curl: SSL certificate problem, TLS, tls\n")
+	const script = `source "$1" || exit 1
+stderr_path=$2
+for (( curl_exit = 1; curl_exit <= 255; curl_exit++ )); do
+  client_category_for_transport_failure "${curl_exit}" "${stderr_path}" || exit 1
+done`
+	cmd := exec.Command("bash", "-c", script, "client-failures-test", repoPath("scripts/internal/client_failures.sh"), stderrPath)
+	cmd.Dir = executionSubstrateRepoRoot
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("categories from one bash: %v\n%s", err, out)
+	}
+	lines := strings.Split(string(out), "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) != 255 {
+		t.Fatalf("bash printed %d answers, want 255:\n%s", len(lines), out)
+	}
+	for curlExit := 1; curlExit <= 255; curlExit++ {
+		want := readinessCategory
+		switch curlExit {
+		case 35, 58:
+			want = authCategory
+		case 51, 60, 77:
+			want = inputCategory
+		}
+		if got := lines[curlExit-1]; got != want {
+			t.Errorf("curl exit %d: category %q, want %q", curlExit, got, want)
+		}
+	}
+}
+
+func TestCurlExit60AdviceAlsoChecksCallerCertExpiry(t *testing.T) {
+	const (
+		certificateVerifyAdvice = "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator."
+		expiredCallerAdvice     = "If curl names no reason, also check that your own CALLER_CERT has not expired."
+	)
+	for _, tc := range []struct {
+		curlExit string
+		want     bool
+	}{
+		{"51", false},
+		{"60", true},
+		{"77", false},
+	} {
+		t.Run("exit_"+tc.curlExit, func(t *testing.T) {
+			stderrPath := writeClientFailureTextFile(t, "curl.stderr", "curl: ("+tc.curlExit+") SSL certificate problem\n")
+			output, err := runClientFailuresFunction(t, "client_report_transport_failure", "submit", tc.curlExit, stderrPath, "https://es.stub.test:8445/v1/executions:submit")
+			if err != nil {
+				t.Fatalf("report: %v\n%s", err, output)
+			}
+			next := clientFailureNextStep(t, output)
+			if !strings.Contains(next, certificateVerifyAdvice) {
+				t.Errorf("next step lacks %q: %s", certificateVerifyAdvice, next)
+			}
+			if got := strings.Contains(next, expiredCallerAdvice); got != tc.want {
+				t.Errorf("next step has expiry advice %t, want %t: %s", got, tc.want, next)
+			}
+		})
+	}
+	const rowSentence = "For exit `60`: If curl names no reason, also check that your own `CALLER_CERT` has not expired."
+	if row := bringupMatrixRow(t, inputCategory); !strings.Contains(row, rowSentence) {
+		t.Errorf("Bring-Up invalid input row lacks %q", rowSentence)
 	}
 }
 
@@ -919,6 +994,1370 @@ func TestSubmitScriptReportsALostAnswerMayHaveStartedARun(t *testing.T) {
 	}
 }
 
+// copySubmitScriptWithMaxTime copies the submit helper and the files it
+// sources, with CLIENT_MAX_TIME_SECONDS lowered to maxTime, so the real
+// curl test can wait for the request limit without waiting for the
+// production limit.
+func copySubmitScriptWithMaxTime(t *testing.T, maxTime string) string {
+	t.Helper()
+	root := t.TempDir()
+	for _, rel := range []string{
+		"scripts/40_submit.sh",
+		"scripts/internal/bringup.sh",
+		"scripts/internal/client_failures.sh",
+		"scripts/internal/control_plane.sh",
+		"scripts/internal/nomad_acl.sh",
+	} {
+		body, err := os.ReadFile(repoPath(rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(body)
+		if rel == "scripts/internal/client_failures.sh" {
+			setting := regexp.MustCompile(`(?m)^CLIENT_MAX_TIME_SECONDS=[0-9]+$`)
+			if got := len(setting.FindAllString(text, -1)); got != 1 {
+				t.Fatalf("%s sets CLIENT_MAX_TIME_SECONDS on its own line %d times, want 1", rel, got)
+			}
+			text = setting.ReplaceAllString(text, "CLIENT_MAX_TIME_SECONDS="+maxTime)
+		}
+		path := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return filepath.Join(root, "scripts/40_submit.sh")
+}
+
+// With the real curl, a service that accepts the connection and never
+// answers must end the submit helper at the lowered request limit, with
+// curl's timeout exit code and the report that says the run may have started.
+func TestSubmitScriptStopsAtTheRequestMaxTimeWithRealCurl(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				<-done
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		close(done)
+		listener.Close()
+	})
+
+	ws := newClientStubWorkspace(t)
+	script := copySubmitScriptWithMaxTime(t, "1")
+	port := listener.Addr().(*net.TCPAddr).Port
+	// Bash, curl and Python can each take seconds to start on a busy machine.
+	const limit = 60 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", script)
+	cmd.Dir = ws.dir
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + ws.dir,
+		"TMPDIR=" + ws.dir,
+		"LANG=C",
+		"ES_URL=http://127.0.0.1:" + strconv.Itoa(port),
+		"CA_CERT=" + filepath.Join(ws.dir, "ca.pem"),
+		"CALLER_CERT=" + filepath.Join(ws.dir, "caller-cert.pem"),
+		"CALLER_KEY=" + filepath.Join(ws.dir, "caller-key.pem"),
+		"SUBMIT_JSON=" + writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+	}
+	// On a timeout, end the whole process group: otherwise the curl child
+	// keeps waiting and holds the output pipes open.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = limit
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("submit helper did not end within %s (%v):\n%s", limit, err, output)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("submit helper: %v\n%s", err, output)
+	}
+	if exitErr.ExitCode() != 28 {
+		t.Fatalf("exit code %d, want 28:\n%s", exitErr.ExitCode(), output)
+	}
+	for _, want := range []string{
+		"submit: failed\n",
+		"failure category: " + readinessCategory + "\n",
+		"message: curl: (28)",
+		"next: " + submitLostAnswerAdvice,
+		"curl stderr:\n",
+	} {
+		if !strings.Contains(string(output), want) {
+			t.Errorf("output lacks %q:\n%s", want, output)
+		}
+	}
+	if strings.Contains(string(output), interruptedSubmitMessage) {
+		t.Errorf("timeout output reports an interrupted submit:\n%s", output)
+	}
+}
+
+// runUntilRequestAndInterrupt starts a helper with the stand-in curl waiting
+// on hangEnv's request, sends sig after the stand-in curl reports that the
+// request arrived, and checks that the helper ends from that signal. With
+// scriptOnly the signal goes to the script's process alone; the left-over
+// curl is killed when the helper returns.
+func (ws clientStubWorkspace) runUntilRequestAndInterrupt(t *testing.T, bash string, script string, args []string, extra map[string]string, hangEnv string, sig syscall.Signal, scriptOnly bool, expectLeftover bool) clientScriptRun {
+	t.Helper()
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(ws.dir, "request-arrived")
+	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	envExtra := map[string]string{hangEnv: marker}
+	for name, value := range extra {
+		envExtra[name] = value
+	}
+	outputPath := filepath.Join(ws.dir, "helper-output.txt")
+	outputFile, err := os.Create(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, append([]string{repoPath(script)}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(envExtra)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = outputFile
+	cmd.Stderr = outputFile
+	if err := cmd.Start(); err != nil {
+		outputFile.Close()
+		t.Fatalf("start %s: %v", script, err)
+	}
+	pgid := cmd.Process.Pid
+	defer func() { _ = syscall.Kill(-pgid, syscall.SIGKILL) }()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	readOutput := func() string {
+		outputFile.Close()
+		output, err := os.ReadFile(outputPath)
+		if err != nil {
+			t.Fatalf("read %s output: %v", script, err)
+		}
+		return string(output)
+	}
+
+	const limit = 60 * time.Second
+	deadline := time.Now().Add(limit)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("%s ended before its request arrived: %v\n%s", script, err, readOutput())
+		default:
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			<-done
+			t.Fatalf("%s: request did not arrive within %s:\n%s", script, limit, readOutput())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	var signalErr error
+	if scriptOnly {
+		signalErr = syscall.Kill(cmd.Process.Pid, sig)
+	} else {
+		signalErr = syscall.Kill(-pgid, sig)
+	}
+	if signalErr != nil {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("send %s to %s: %v", sig, script, signalErr)
+	}
+	var waitErr error
+	timer := time.NewTimer(limit)
+	select {
+	case waitErr = <-done:
+		timer.Stop()
+	case <-timer.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("%s did not end within %s after %s:\n%s", script, limit, sig, readOutput())
+	}
+	output := readOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) {
+		t.Fatalf("%s after %s: %v\n%s", script, sig, waitErr, output)
+	}
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != sig {
+		t.Fatalf("%s after %s: exit code %d, wait status %v; want termination by %s:\n%s", script, sig, exitErr.ExitCode(), status, sig, output)
+	}
+	if expectLeftover {
+		if err := syscall.Kill(-pgid, 0); err != nil {
+			t.Fatalf("%s after %s: the left-over curl ended before cleanup: %v", script, sig, err)
+		}
+	}
+	run := clientScriptRun{output: output, exitCode: exitErr.ExitCode()}
+	run.calls = readStubCurlCalls(t, ws.log)
+	if base, ok := extra["WORKDIR_BASE"]; ok {
+		entries, err := os.ReadDir(base)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			run.workdirs = append(run.workdirs, filepath.Join(base, entry.Name()))
+		}
+	}
+	return run
+}
+
+const interruptedSubmitMessage = "interrupted before an answer to submit arrived"
+
+func interruptedSubmitNextStep() string {
+	return submitLostAnswerAdvice + clientFailureAdviceEnd("readiness")
+}
+
+func wantInterruptedSubmitOutput(t *testing.T, run clientScriptRun) {
+	t.Helper()
+	wantNext := interruptedSubmitNextStep()
+	for _, want := range []string{
+		"submit: failed\n",
+		"failure category: " + readinessCategory + "\n",
+		"message: " + interruptedSubmitMessage + "\n",
+		"next: " + wantNext + "\n",
+	} {
+		if !strings.Contains(run.output, want) {
+			t.Errorf("output lacks %q:\n%s", want, run.output)
+		}
+	}
+	for _, wrong := range []string{"failure category: " + inputCategory, "Check request JSON"} {
+		if strings.Contains(run.output, wrong) {
+			t.Errorf("output contains %q:\n%s", wrong, run.output)
+		}
+	}
+}
+
+func wantNoClientRequestStatusFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "client-run-request-status.") {
+			t.Errorf("left temporary file %s", entry.Name())
+		}
+	}
+}
+
+func wantNoLeftoverTempFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "tmp.") || strings.HasPrefix(entry.Name(), "client-run-request-status.") {
+			t.Errorf("left temporary file %s", entry.Name())
+		}
+	}
+}
+
+func isolateMktemp(t *testing.T, ws clientStubWorkspace) {
+	t.Helper()
+	real, err := exec.LookPath("mktemp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nif [ \"$#\" -gt 0 ]; then\n  exec " + real + " \"$@\"\nfi\nexec " + real + " \"" + filepath.Join(ws.dir, "tmp.XXXXXXXXXX") + "\"\n"
+	if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// installWaitingMktemp installs a mktemp that creates the status file, writes
+// its path to STUB_MKTEMP_WAIT_MARKER, and waits there. Calls without a
+// client-run-request-status template behave like isolateMktemp.
+func installWaitingMktemp(t *testing.T, ws clientStubWorkspace) {
+	t.Helper()
+	real, err := exec.LookPath("mktemp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n" +
+		"if [ \"$#\" -gt 0 ]; then\n" +
+		"  case \"$1\" in\n" +
+		"    *client-run-request-status*)\n" +
+		"      if [ -n \"${STUB_MKTEMP_WAIT_MARKER:-}\" ]; then\n" +
+		"        skip=\"${STUB_MKTEMP_WAIT_SKIP:-0}\"\n" +
+		"        count=\"${STUB_MKTEMP_WAIT_MARKER}.count\"\n" +
+		"        seen=0\n" +
+		"        if [ -f \"${count}\" ]; then seen=\"$(cat \"${count}\")\"; fi\n" +
+		"        if [ \"${seen}\" -lt \"${skip}\" ]; then\n" +
+		"          printf '%s\\n' \"$((seen + 1))\" > \"${count}\"\n" +
+		"          exec \"" + real + "\" \"$@\"\n" +
+		"        fi\n" +
+		"        out=\"$(\"" + real + "\" \"$@\")\" || exit $?\n" +
+		"        trap 'exit 130' INT\n" +
+		"        trap 'exit 143' TERM\n" +
+		"        trap 'trap - HUP; kill -HUP 0; exit 129' HUP\n" +
+		"        printf '%s\\n' \"${out}\" > \"${STUB_MKTEMP_WAIT_MARKER}\"\n" +
+		"        if [ -n \"${STUB_MKTEMP_RELEASE:-}\" ]; then\n" +
+		"          while [ ! -e \"${STUB_MKTEMP_RELEASE}\" ]; do sleep 0.05; done\n" +
+		"          printf '%s\\n' \"${out}\"\n" +
+		"          exit 0\n" +
+		"        fi\n" +
+		"        while :; do sleep 1; done\n" +
+		"      fi\n" +
+		"      ;;\n" +
+		"  esac\n" +
+		"  exec \"" + real + "\" \"$@\"\n" +
+		"fi\n" +
+		"exec \"" + real + "\" \"" + filepath.Join(ws.dir, "tmp.XXXXXXXXXX") + "\"\n"
+	if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// installWaitingRm installs an rm whose first armed call writes
+// STUB_RM_WAIT_MARKER and waits for STUB_RM_RELEASE before removing
+// anything, so a test can signal while the exit handler is still working.
+func installWaitingRm(t *testing.T, ws clientStubWorkspace) {
+	t.Helper()
+	real, err := exec.LookPath("rm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n" +
+		"if [ -n \"${STUB_RM_ARMED:-}\" ] && [ -e \"${STUB_RM_ARMED}\" ] && [ -n \"${STUB_RM_WAIT_MARKER:-}\" ] && [ ! -e \"${STUB_RM_WAIT_MARKER}\" ]; then\n" +
+		"  : > \"${STUB_RM_WAIT_MARKER}\"\n" +
+		"  while [ -n \"${STUB_RM_RELEASE:-}\" ] && [ ! -e \"${STUB_RM_RELEASE}\" ]; do sleep 0.05; done\n" +
+		"fi\n" +
+		"exec \"" + real + "\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(ws.bin, "rm"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writePreTakenStatusFolderWrapper writes a sh wrapper that creates a
+// directory matching the status-file prefix for its PID and then execs bash
+// with the original arguments, keeping the same PID.
+func writePreTakenStatusFolderWrapper(t *testing.T, ws clientStubWorkspace) string {
+	t.Helper()
+	path := filepath.Join(ws.dir, "pre-taken-status-folder.sh")
+	script := "#!/bin/sh\nmkdir \"${TMPDIR}/client-run-request-status.$$.taken\"\nexec bash \"$@\"\n"
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func removeTakenStatusFolders(t *testing.T, ws clientStubWorkspace) {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(ws.dir, "client-run-request-status.*.taken"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range matches {
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func wantInterruptedSubmitSummary(t *testing.T, run clientScriptRun) {
+	t.Helper()
+	summary := readExecuteLoopSummary(t, run)
+	if summary.OK || summary.FailedPhase != "submit" || summary.FailureCategory != readinessCategory || summary.Message != interruptedSubmitMessage || summary.NextStep != interruptedSubmitNextStep() {
+		t.Fatalf("summary %+v, want failed submit, category %q, message %q, next step %q", summary, readinessCategory, interruptedSubmitMessage, interruptedSubmitNextStep())
+	}
+}
+
+type waitingMktempCase struct {
+	name                  string
+	script                string
+	args                  func(t *testing.T, ws clientStubWorkspace) []string
+	extra                 func(t *testing.T, ws clientStubWorkspace) map[string]string
+	wantCalls             string
+	wantInterruptedSubmit bool
+}
+
+func waitingMktempCases() []waitingMktempCase {
+	return []waitingMktempCase{
+		{
+			name:   "20_publish",
+			script: "scripts/20_publish.sh",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"PUBLISH_JSON": writeClientRequest(t, ws, "publish.json", `{"artifact_type":"static-script"}`)}
+			},
+		},
+		{
+			name:   "30_prepare",
+			script: "scripts/30_prepare.sh",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"PREPARE_JSON": writeClientRequest(t, ws, "prepare.json", `{"invocation":{}}`)}
+			},
+		},
+		{
+			name:   "40_submit",
+			script: "scripts/40_submit.sh",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)}
+			},
+		},
+		{
+			name:   "50_lifecycle",
+			script: "scripts/50_lifecycle.sh",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"RUN_ID": "run-0123456789abcdef"}
+			},
+		},
+		{
+			name:   "60_execute_loop",
+			script: "scripts/60_execute_loop.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)}
+			},
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{
+					"WORKDIR_BASE":          filepath.Join(ws.dir, "workdirs"),
+					"AGS_URL":               "",
+					"STUB_MKTEMP_WAIT_SKIP": "1",
+				}
+			},
+			wantCalls:             "POST /v1/executions:prepare",
+			wantInterruptedSubmit: true,
+		},
+		{
+			name:   "70_diagnostics",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--run-id", "run-0123456789abcdef"}
+			},
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{}
+			},
+		},
+	}
+}
+
+func TestHelpersLeaveNoTemporaryFilesWhenSignalArrivesBeforeRequest(t *testing.T) {
+	for _, hc := range waitingMktempCases() {
+		hc := hc
+		for _, tc := range []struct {
+			name   string
+			signal syscall.Signal
+		}{
+			{"SIGINT", syscall.SIGINT},
+			{"SIGTERM", syscall.SIGTERM},
+			{"SIGHUP", syscall.SIGHUP},
+		} {
+			tc := tc
+			t.Run(hc.name+"_closed_pipe_"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				ws := newClientStubWorkspace(t)
+				installWaitingMktemp(t, ws)
+				var args []string
+				if hc.args != nil {
+					args = hc.args(t, ws)
+				}
+				run := ws.runWithClosedOutputPipeAndSignal(t, "bash", hc.script, args, hc.extra(t, ws),
+					"STUB_MKTEMP_WAIT_MARKER", 0, tc.signal, nil)
+				if got := strings.Join(stubCallPaths(run.calls), "\n"); got != hc.wantCalls {
+					t.Fatalf("requests\n  %s\nwant\n  %s", got, hc.wantCalls)
+				}
+				if hc.wantInterruptedSubmit {
+					wantInterruptedSubmitSummary(t, run)
+				}
+				wantNoLeftoverTempFiles(t, ws.dir)
+			})
+		}
+		t.Run(hc.name+"_reader_present", func(t *testing.T) {
+			t.Parallel()
+			ws := newClientStubWorkspace(t)
+			installWaitingMktemp(t, ws)
+			var args []string
+			if hc.args != nil {
+				args = hc.args(t, ws)
+			}
+			run := ws.runUntilRequestAndInterrupt(t, "bash", hc.script, args, hc.extra(t, ws),
+				"STUB_MKTEMP_WAIT_MARKER", syscall.SIGTERM, false, false)
+			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != hc.wantCalls {
+				t.Fatalf("requests\n  %s\nwant\n  %s", got, hc.wantCalls)
+			}
+			if hc.wantInterruptedSubmit {
+				wantInterruptedSubmitSummary(t, run)
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
+}
+
+func TestHelpersFinishCleanupWhenSecondSignalArrives(t *testing.T) {
+	for _, hc := range waitingMktempCases() {
+		hc := hc
+		t.Run(hc.name+"_SIGTERM_twice", func(t *testing.T) {
+			t.Parallel()
+			ws := newClientStubWorkspace(t)
+			installWaitingMktemp(t, ws)
+			installWaitingRm(t, ws)
+			var args []string
+			if hc.args != nil {
+				args = hc.args(t, ws)
+			}
+			run := ws.runWithWaitingMktempAndTwoSignals(t, "bash", hc.script, args, hc.extra(t, ws),
+				syscall.SIGTERM, syscall.SIGTERM)
+			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != hc.wantCalls {
+				t.Fatalf("requests\n  %s\nwant\n  %s", got, hc.wantCalls)
+			}
+			if hc.wantInterruptedSubmit {
+				wantInterruptedSubmitSummary(t, run)
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
+	for _, hc := range waitingMktempCases() {
+		if hc.name != "40_submit" && hc.name != "60_execute_loop" {
+			continue
+		}
+		hc := hc
+		t.Run(hc.name+"_SIGINT_twice", func(t *testing.T) {
+			t.Parallel()
+			ws := newClientStubWorkspace(t)
+			installWaitingMktemp(t, ws)
+			installWaitingRm(t, ws)
+			var args []string
+			if hc.args != nil {
+				args = hc.args(t, ws)
+			}
+			run := ws.runWithWaitingMktempAndTwoSignals(t, "bash", hc.script, args, hc.extra(t, ws),
+				syscall.SIGINT, syscall.SIGINT)
+			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != hc.wantCalls {
+				t.Fatalf("requests\n  %s\nwant\n  %s", got, hc.wantCalls)
+			}
+			if hc.wantInterruptedSubmit {
+				wantInterruptedSubmitSummary(t, run)
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
+}
+
+func TestSubmitRemovesStatusTempFileBeforeRequest(t *testing.T) {
+	t.Parallel()
+	ws := newClientStubWorkspace(t)
+	isolateMktemp(t, ws)
+	run := ws.runWithClosedOutputPipeAndSignal(t, "bash", "scripts/40_submit.sh", nil,
+		map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)},
+		"STUB_SUBMIT_HANG_MARKER", 0, syscall.SIGTERM, func(t *testing.T) {
+			wantNoClientRequestStatusFiles(t, ws.dir)
+		})
+	if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
+		t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit", got)
+	}
+	wantNoLeftoverTempFiles(t, ws.dir)
+}
+
+func TestClientRunRequestEndsByHUPWhenStatusMktempSucceeds(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	installWaitingMktemp(t, ws)
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(ws.dir, "mktemp-arrived")
+	release := filepath.Join(ws.dir, "mktemp-release")
+	outputPath := filepath.Join(ws.dir, "helper-output.txt")
+	outputFile, err := os.Create(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", repoPath("scripts/40_submit.sh"))
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(map[string]string{
+		"SUBMIT_JSON":             writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+		"STUB_MKTEMP_WAIT_MARKER": marker,
+		"STUB_MKTEMP_RELEASE":     release,
+	})
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = outputFile
+	cmd.Stderr = outputFile
+	if err := cmd.Start(); err != nil {
+		outputFile.Close()
+		t.Fatalf("start submit helper: %v", err)
+	}
+	pgid := cmd.Process.Pid
+	defer func() {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		_ = outputFile.Close()
+	}()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	const limit = 60 * time.Second
+	deadline := time.Now().Add(limit)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("helper ended before status mktemp arrived: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			<-done
+			t.Fatalf("status mktemp did not arrive within %s", limit)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := syscall.Kill(cmd.Process.Pid, syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var waitErr error
+	timer := time.NewTimer(limit)
+	select {
+	case waitErr = <-done:
+		timer.Stop()
+	case <-timer.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("helper did not end within %s after SIGHUP", limit)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) {
+		t.Fatalf("helper after SIGHUP: %v", waitErr)
+	}
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGHUP {
+		t.Fatalf("helper after SIGHUP: exit code %d, wait status %v; want termination by SIGHUP", exitErr.ExitCode(), status)
+	}
+	wantNoLeftoverTempFiles(t, ws.dir)
+}
+
+func TestHelpersIgnoreUnremovableStatusTempEntry(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	isolateMktemp(t, ws)
+	wrapper := writePreTakenStatusFolderWrapper(t, ws)
+	run := ws.run(t, wrapper, "scripts/40_submit.sh", nil,
+		map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)})
+	if run.exitCode != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+	}
+	if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
+		t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit", got)
+	}
+	for _, want := range []string{"submit: accepted\n", "RUN_ID=run-0123456789abcdef\n"} {
+		if !strings.Contains(run.output, want) {
+			t.Errorf("output lacks %q:\n%s", want, run.output)
+		}
+	}
+	for _, wrong := range []string{"rm:", "is a directory", "client-run-request-status"} {
+		if strings.Contains(strings.ToLower(run.output), strings.ToLower(wrong)) {
+			t.Errorf("output contains %q:\n%s", wrong, run.output)
+		}
+	}
+	removeTakenStatusFolders(t, ws)
+	wantNoLeftoverTempFiles(t, ws.dir)
+
+	ws60 := newClientStubWorkspace(t)
+	isolateMktemp(t, ws60)
+	wrapper60 := writePreTakenStatusFolderWrapper(t, ws60)
+	spec := executeLoopSpec(t, t.TempDir(), false)
+	run60 := ws60.run(t, wrapper60, "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, spec},
+		map[string]string{
+			"WORKDIR_BASE":       filepath.Join(ws60.dir, "workdirs"),
+			"AGS_URL":            "",
+			"STUB_SUBMIT_STATUS": "403",
+			"STUB_SUBMIT_BODY":   `{"code":"network_access_not_granted","message":"refused"}`,
+		})
+	if run60.exitCode != 1 {
+		t.Fatalf("exit code %d, want 1:\n%s", run60.exitCode, run60.output)
+	}
+	summary := readExecuteLoopSummary(t, run60)
+	if summary.OK || summary.FailedPhase != "submit" || summary.FailureCategory != policyRefusalCategory || summary.Message != "refused" {
+		t.Fatalf("summary %+v, want refused submit", summary)
+	}
+	for _, wrong := range []string{"rm:", "is a directory", "client-run-request-status"} {
+		if strings.Contains(strings.ToLower(run60.output), strings.ToLower(wrong)) {
+			t.Errorf("output contains %q:\n%s", wrong, run60.output)
+		}
+	}
+	removeTakenStatusFolders(t, ws60)
+	wantNoLeftoverTempFiles(t, ws60.dir)
+}
+
+// runWithClosedOutputPipeAndSignal starts a client helper with stdout and
+// stderr on a pipe, waits for markerEnv's marker to appear, runs afterMarker
+// if it is not nil, closes the reading end after delay, sends sig to the
+// process group, and checks that the helper ends from that signal. No output
+// is read after the pipe closes.
+func (ws clientStubWorkspace) runWithClosedOutputPipeAndSignal(t *testing.T, bash string, script string, args []string, extra map[string]string, markerEnv string, delay time.Duration, sig syscall.Signal, afterMarker func(t *testing.T)) clientScriptRun {
+	t.Helper()
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(ws.dir, "request-arrived")
+	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	envExtra := map[string]string{markerEnv: marker}
+	for name, value := range extra {
+		envExtra[name] = value
+	}
+	readEnd, writeEnd, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, append([]string{repoPath(script)}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(envExtra)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = writeEnd
+	cmd.Stderr = writeEnd
+	if err := cmd.Start(); err != nil {
+		writeEnd.Close()
+		readEnd.Close()
+		t.Fatalf("start %s: %v", script, err)
+	}
+	pgid := cmd.Process.Pid
+	defer func() {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		_ = readEnd.Close()
+		_ = writeEnd.Close()
+	}()
+	writeEnd.Close()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	const limit = 60 * time.Second
+	deadline := time.Now().Add(limit)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("%s ended before its request arrived: %v", script, err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			<-done
+			t.Fatalf("%s: request did not arrive within %s", script, limit)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if afterMarker != nil {
+		afterMarker(t)
+	}
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	if err := readEnd.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(-pgid, sig); err != nil {
+		t.Fatal(err)
+	}
+	var waitErr error
+	timer := time.NewTimer(limit)
+	select {
+	case waitErr = <-done:
+		timer.Stop()
+	case <-timer.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("%s did not end within %s after %s", script, limit, sig)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) {
+		t.Fatalf("%s after %s: %v", script, sig, waitErr)
+	}
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != sig {
+		t.Fatalf("%s after %s: exit code %d, wait status %v; want termination by %s", script, sig, exitErr.ExitCode(), status, sig)
+	}
+	run := clientScriptRun{exitCode: exitErr.ExitCode()}
+	run.calls = readStubCurlCalls(t, ws.log)
+	if base, ok := extra["WORKDIR_BASE"]; ok {
+		entries, err := os.ReadDir(base)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			run.workdirs = append(run.workdirs, filepath.Join(base, entry.Name()))
+		}
+	}
+	return run
+}
+
+// runWithWaitingMktempAndTwoSignals starts a client helper with the waiting
+// mktemp and rm stand-ins, sends first after the status file exists, sends
+// second while the exit handler is inside the waiting rm, and checks that the
+// helper ends by one of those signals.
+func (ws clientStubWorkspace) runWithWaitingMktempAndTwoSignals(t *testing.T, bash string, script string, args []string, extra map[string]string, first syscall.Signal, second syscall.Signal) clientScriptRun {
+	t.Helper()
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mktempMarker := filepath.Join(ws.dir, "mktemp-arrived")
+	rmMarker := filepath.Join(ws.dir, "rm-arrived")
+	rmRelease := filepath.Join(ws.dir, "rm-release")
+	for _, path := range []string{mktempMarker, rmMarker, rmRelease, filepath.Join(ws.dir, "rm-armed")} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	envExtra := map[string]string{
+		"STUB_MKTEMP_WAIT_MARKER": mktempMarker,
+		"STUB_RM_WAIT_MARKER":     rmMarker,
+		"STUB_RM_RELEASE":         rmRelease,
+		"STUB_RM_ARMED":           filepath.Join(ws.dir, "rm-armed"),
+	}
+	for name, value := range extra {
+		envExtra[name] = value
+	}
+	readEnd, writeEnd, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, append([]string{repoPath(script)}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(envExtra)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = writeEnd
+	cmd.Stderr = writeEnd
+	if err := cmd.Start(); err != nil {
+		writeEnd.Close()
+		readEnd.Close()
+		t.Fatalf("start %s: %v", script, err)
+	}
+	pgid := cmd.Process.Pid
+	defer func() {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		_ = readEnd.Close()
+		_ = writeEnd.Close()
+	}()
+	writeEnd.Close()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	const limit = 60 * time.Second
+	waitFor := func(path string, what string) {
+		t.Helper()
+		deadline := time.Now().Add(limit)
+		for {
+			if _, err := os.Stat(path); err == nil {
+				return
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("%s ended before %s: %v", script, what, err)
+			default:
+			}
+			if time.Now().After(deadline) {
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+				<-done
+				t.Fatalf("%s: %s did not appear within %s", script, what, limit)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitFor(mktempMarker, "the status mktemp")
+	if err := os.WriteFile(filepath.Join(ws.dir, "rm-armed"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := readEnd.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(-pgid, first); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(rmMarker, "the exit cleanup rm")
+	if err := syscall.Kill(-pgid, second); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if err := os.WriteFile(rmRelease, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var waitErr error
+	timer := time.NewTimer(limit)
+	select {
+	case waitErr = <-done:
+		timer.Stop()
+	case <-timer.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("%s did not end within %s after two signals", script, limit)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) {
+		t.Fatalf("%s after two signals: %v", script, waitErr)
+	}
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || (status.Signal() != first && status.Signal() != second) {
+		t.Fatalf("%s after %s and %s: exit code %d, wait status %v; want termination by one of them", script, first, second, exitErr.ExitCode(), status)
+	}
+	run := clientScriptRun{exitCode: exitErr.ExitCode()}
+	run.calls = readStubCurlCalls(t, ws.log)
+	if base, ok := extra["WORKDIR_BASE"]; ok {
+		entries, err := os.ReadDir(base)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			run.workdirs = append(run.workdirs, filepath.Join(base, entry.Name()))
+		}
+	}
+	return run
+}
+
+// runAfterClosingOutputPipeAfterFirstLine starts a client helper with its
+// output on a pipe, reads one line, closes the reading end without sending
+// a signal, and checks that the helper ends on its own within the limit.
+func (ws clientStubWorkspace) runAfterClosingOutputPipeAfterFirstLine(t *testing.T, bash string, script string, args []string, extra map[string]string) clientScriptRun {
+	t.Helper()
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readEnd, writeEnd, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, append([]string{repoPath(script)}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(extra)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = writeEnd
+	cmd.Stderr = writeEnd
+	if err := cmd.Start(); err != nil {
+		writeEnd.Close()
+		readEnd.Close()
+		t.Fatalf("start %s: %v", script, err)
+	}
+	pgid := cmd.Process.Pid
+	defer func() {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		_ = readEnd.Close()
+		_ = writeEnd.Close()
+	}()
+	writeEnd.Close()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	lineCh := make(chan error, 1)
+	go func() {
+		_, err := bufio.NewReader(readEnd).ReadString('\n')
+		lineCh <- err
+	}()
+	const limit = 60 * time.Second
+	select {
+	case err := <-lineCh:
+		if err != nil {
+			t.Fatalf("%s ended before printing a line: %v", script, err)
+		}
+	case err := <-done:
+		t.Fatalf("%s ended before printing a line: %v", script, err)
+	case <-time.After(limit):
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("%s did not print a line within %s", script, limit)
+	}
+	if err := readEnd.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var waitErr error
+	timer := time.NewTimer(limit)
+	select {
+	case waitErr = <-done:
+		timer.Stop()
+	case <-timer.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("%s did not end within %s after its output reader left", script, limit)
+	}
+	run := clientScriptRun{}
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(waitErr, &exitErr) {
+			t.Fatalf("%s after its output reader left: %v", script, waitErr)
+		}
+		run.exitCode = exitErr.ExitCode()
+	}
+	run.calls = readStubCurlCalls(t, ws.log)
+	if base, ok := extra["WORKDIR_BASE"]; ok {
+		entries, err := os.ReadDir(base)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			run.workdirs = append(run.workdirs, filepath.Join(base, entry.Name()))
+		}
+	}
+	return run
+}
+
+func TestSubmitScriptsFinishCleanupWhenOutputPipeIsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		signal syscall.Signal
+	}{
+		{"SIGINT", syscall.SIGINT},
+		{"SIGTERM", syscall.SIGTERM},
+		{"SIGHUP", syscall.SIGHUP},
+	} {
+		tc := tc
+		t.Run("40_submit_"+tc.name, func(t *testing.T) {
+			for try := 0; try < 6; try++ {
+				try := try
+				t.Run("try_"+strconv.Itoa(try), func(t *testing.T) {
+					t.Parallel()
+					ws := newClientStubWorkspace(t)
+					isolateMktemp(t, ws)
+					run := ws.runWithClosedOutputPipeAndSignal(t, "bash", "scripts/40_submit.sh", nil,
+						map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)},
+						"STUB_SUBMIT_HANG_MARKER", 0, tc.signal, nil)
+					if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
+						t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit", got)
+					}
+					wantNoLeftoverTempFiles(t, ws.dir)
+				})
+			}
+		})
+		t.Run("60_execute_loop_"+tc.name, func(t *testing.T) {
+			for try := 0; try < 6; try++ {
+				try := try
+				t.Run("try_"+strconv.Itoa(try), func(t *testing.T) {
+					t.Parallel()
+					ws := newClientStubWorkspace(t)
+					isolateMktemp(t, ws)
+					spec := executeLoopSpec(t, t.TempDir(), false)
+					run := ws.runWithClosedOutputPipeAndSignal(t, "bash", "scripts/60_execute_loop.sh",
+						[]string{"--artifact-digest", stubRunDigest, spec},
+						map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
+						"STUB_SUBMIT_HANG_MARKER", 0, tc.signal, nil)
+					if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit"; got != want {
+						t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+					}
+					wantInterruptedSubmitSummary(t, run)
+					wantNoLeftoverTempFiles(t, ws.dir)
+				})
+			}
+		})
+	}
+}
+
+func TestExecuteLoopWritesSummaryWhenSignalArrivesDuringStatusSleep(t *testing.T) {
+	for try := 0; try < 6; try++ {
+		try := try
+		t.Run("try_"+strconv.Itoa(try), func(t *testing.T) {
+			t.Parallel()
+			ws := newClientStubWorkspace(t)
+			isolateMktemp(t, ws)
+			spec := executeLoopSpec(t, t.TempDir(), false)
+			run := ws.runWithClosedOutputPipeAndSignal(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, spec},
+				map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
+				"STUB_STATUS_SUBMITTED_MARKER", time.Second, syscall.SIGTERM, nil)
+			if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit\nGET /v1/executions/run-0123456789abcdef/status"; got != want {
+				t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+			}
+			summary := readExecuteLoopSummary(t, run)
+			if summary.Message == interruptedSubmitMessage || strings.Contains(summary.NextStep, "No answer to submit arrived") {
+				t.Fatalf("summary during status sleep reports an interrupted submit: %+v", summary)
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
+}
+
+func TestExecuteLoopEndsWhenOutputReaderLeavesAfterFirstLine(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	isolateMktemp(t, ws)
+	spec := executeLoopSpec(t, t.TempDir(), false)
+	run := ws.runAfterClosingOutputPipeAfterFirstLine(t, "bash", "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, spec},
+		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""})
+	if run.exitCode != 1 {
+		t.Fatalf("exit code %d, want 1 without termination by SIGPIPE", run.exitCode)
+	}
+	summary := readExecuteLoopSummary(t, run)
+	if summary.Message == interruptedSubmitMessage {
+		t.Fatalf("summary after the reader left reports an interrupted submit: %+v", summary)
+	}
+	wantNoLeftoverTempFiles(t, ws.dir)
+}
+
+func TestSubmitEndsWhenOutputReaderLeavesAfterFirstLine(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	isolateMktemp(t, ws)
+	run := ws.runAfterClosingOutputPipeAfterFirstLine(t, "bash", "scripts/40_submit.sh", nil,
+		map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)})
+	if run.exitCode != 1 {
+		t.Fatalf("exit code %d, want 1 without termination by SIGPIPE", run.exitCode)
+	}
+	if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
+		t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit", got)
+	}
+	wantNoLeftoverTempFiles(t, ws.dir)
+}
+
+func TestSubmitScriptsReportAnInterruptedSubmit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		signal syscall.Signal
+	}{
+		{"SIGINT", syscall.SIGINT},
+		{"SIGTERM", syscall.SIGTERM},
+	} {
+		t.Run("40_submit_"+tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			isolateMktemp(t, ws)
+			run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/40_submit.sh", nil,
+				map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)},
+				"STUB_SUBMIT_HANG_MARKER", tc.signal, false, false)
+			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
+				t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit\n%s", got, run.output)
+			}
+			wantInterruptedSubmitOutput(t, run)
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+		t.Run("60_execute_loop_"+tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			spec := executeLoopSpec(t, t.TempDir(), false)
+			run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, spec},
+				map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
+				"STUB_SUBMIT_HANG_MARKER", tc.signal, false, false)
+			if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit"; got != want {
+				t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, want, run.output)
+			}
+			wantInterruptedSubmitSummary(t, run)
+			wantInterruptedSubmitOutput(t, run)
+		})
+	}
+}
+
+// SIGTERM sent to the script's process alone ends it at once while curl still
+// hangs; the SIGINT-alone cases are exercised with delayed answers below.
+func TestSubmitScriptsReportAnInterruptedSubmitToScriptAlone(t *testing.T) {
+	t.Run("40_submit_SIGTERM", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		isolateMktemp(t, ws)
+		run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/40_submit.sh", nil,
+			map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)},
+			"STUB_SUBMIT_HANG_MARKER", syscall.SIGTERM, true, true)
+		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
+			t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit\n%s", got, run.output)
+		}
+		wantInterruptedSubmitOutput(t, run)
+		wantNoLeftoverTempFiles(t, ws.dir)
+	})
+	t.Run("60_execute_loop_SIGTERM", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		spec := executeLoopSpec(t, t.TempDir(), false)
+		run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, spec},
+			map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
+			"STUB_SUBMIT_HANG_MARKER", syscall.SIGTERM, true, true)
+		if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit"; got != want {
+			t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, want, run.output)
+		}
+		wantInterruptedSubmitSummary(t, run)
+		wantInterruptedSubmitOutput(t, run)
+	})
+}
+
+func TestSubmitHelpersHonorSIGINTToScriptAloneDuringRequest(t *testing.T) {
+	t.Run("60_execute_loop_prepare", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		spec := executeLoopSpec(t, t.TempDir(), false)
+		run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, spec},
+			map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
+			"STUB_PREPARE_DELAY_MARKER", syscall.SIGINT, true, false)
+		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:prepare" {
+			t.Fatalf("requests\n  %s\nwant only POST /v1/executions:prepare\n%s", got, run.output)
+		}
+	})
+	t.Run("40_submit_submit", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		isolateMktemp(t, ws)
+		run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/40_submit.sh", nil,
+			map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)},
+			"STUB_SUBMIT_DELAY_MARKER", syscall.SIGINT, true, false)
+		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
+			t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit\n%s", got, run.output)
+		}
+		wantInterruptedSubmitOutput(t, run)
+		wantNoLeftoverTempFiles(t, ws.dir)
+	})
+}
+
+func TestSubmitHelpersTreatAnEmptyStatusAsAnUnconfirmedAnswer(t *testing.T) {
+	wantNext := submitLostAnswerAdvice + clientFailureAdviceEnd("readiness")
+	t.Run("40_submit", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+			"SUBMIT_JSON":           writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+			"STUB_SUBMIT_CURL_EXIT": "0",
+		})
+		if run.exitCode != 23 {
+			t.Fatalf("exit code %d, want 23:\n%s", run.exitCode, run.output)
+		}
+		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
+			t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit\n%s", got, run.output)
+		}
+		if next := clientFailureNextStep(t, run.output); !strings.Contains(next, submitLostAnswerAdvice) || strings.Contains(next, "before retrying submit") {
+			t.Fatalf("next step does not take the may-have-started path: %s", next)
+		}
+	})
+	t.Run("60_execute_loop", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		spec := executeLoopSpec(t, t.TempDir(), false)
+		run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, spec},
+			map[string]string{
+				"WORKDIR_BASE":          filepath.Join(ws.dir, "workdirs"),
+				"AGS_URL":               "",
+				"STUB_SUBMIT_CURL_EXIT": "0",
+			})
+		if run.exitCode != 1 {
+			t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+		}
+		if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit"; got != want {
+			t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, want, run.output)
+		}
+		summary := readExecuteLoopSummary(t, run)
+		if summary.OK || summary.FailedPhase != "submit" || summary.FailureCategory != readinessCategory || summary.NextStep != wantNext {
+			t.Fatalf("summary %+v, want failed submit on the may-have-started path", summary)
+		}
+		if !strings.Contains(run.output, "next: "+wantNext+"\n") || strings.Contains(run.output, "before retrying submit") {
+			t.Fatalf("output does not take the may-have-started path:\n%s", run.output)
+		}
+	})
+}
+
+func TestMissingTemporaryFolderFailsBeforeSubmit(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	isolateMktemp(t, ws)
+	missing := filepath.Join(ws.dir, "missing-tmp")
+	run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+		"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+		"TMPDIR":      missing,
+	})
+	if run.exitCode != 7 {
+		t.Fatalf("exit code %d, want 7:\n%s", run.exitCode, run.output)
+	}
+	if len(run.calls) != 0 {
+		t.Fatalf("made requests %v without a temporary folder:\n%s", stubCallPaths(run.calls), run.output)
+	}
+	wantLine := "client_run_request: cannot create a temporary file in " + missing
+	if got := strings.Count(run.output, wantLine); got != 1 {
+		t.Fatalf("output has %d clear temporary-folder lines, want 1:\n%s", got, run.output)
+	}
+	for _, wrong := range []string{"No such file or directory", "Bad file descriptor", "mktemp:"} {
+		if strings.Contains(run.output, wrong) {
+			t.Errorf("output contains raw error %q:\n%s", wrong, run.output)
+		}
+	}
+	for _, wrong := range []string{"No answer to submit arrived", "may have started this run"} {
+		if strings.Contains(run.output, wrong) {
+			t.Errorf("output says submit may have started without a request:\n%s", run.output)
+		}
+	}
+	if next := clientFailureNextStep(t, run.output); !strings.Contains(next, "before retrying submit.") {
+		t.Errorf("next step is not the ordinary retry path: %s", next)
+	}
+	wantNoLeftoverTempFiles(t, ws.dir)
+
+	ws60 := newClientStubWorkspace(t)
+	spec := executeLoopSpec(t, t.TempDir(), false)
+	run60 := ws60.run(t, "bash", "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, spec},
+		map[string]string{
+			"WORKDIR_BASE": filepath.Join(ws60.dir, "workdirs"),
+			"AGS_URL":      "",
+			"TMPDIR":       filepath.Join(ws60.dir, "missing-tmp"),
+		})
+	if run60.exitCode != 1 || len(run60.calls) != 0 {
+		t.Fatalf("loop exit %d with requests %v, want exit 1 and none:\n%s", run60.exitCode, stubCallPaths(run60.calls), run60.output)
+	}
+	if !strings.Contains(run60.output, "cannot create a temporary file in "+filepath.Join(ws60.dir, "missing-tmp")) ||
+		strings.Contains(run60.output, "may have started this run") {
+		t.Fatalf("loop did not report the missing temporary folder cleanly:\n%s", run60.output)
+	}
+}
+
+func TestExecuteLoopWritesSummaryBeforeInterruptedSubmitReport(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	installWaitingMktemp(t, ws)
+	spec := executeLoopSpec(t, t.TempDir(), false)
+	run := ws.runWithClosedOutputPipeAndSignal(t, "bash", "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, spec},
+		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": "", "STUB_MKTEMP_WAIT_SKIP": "1"},
+		"STUB_MKTEMP_WAIT_MARKER", 0, syscall.SIGINT, nil)
+	if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare"; got != want {
+		t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+	}
+	wantInterruptedSubmitSummary(t, run)
+	wantNoLeftoverTempFiles(t, ws.dir)
+}
+
+func TestLifecycleInterruptLeavesNoTemporaryFiles(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	isolateMktemp(t, ws)
+	run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/50_lifecycle.sh", nil,
+		map[string]string{"RUN_ID": "run-0123456789abcdef"},
+		"STUB_STATUS_HANG_MARKER", syscall.SIGINT, false, false)
+	if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "GET /v1/executions/run-0123456789abcdef/status" {
+		t.Fatalf("requests\n  %s\nwant GET /v1/executions/run-0123456789abcdef/status\n%s", got, run.output)
+	}
+	wantNoLeftoverTempFiles(t, ws.dir)
+}
+
+func TestExecuteLoopInterruptAfterRunIDIsNotASubmitInterrupt(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		signal syscall.Signal
+	}{
+		{"SIGINT", syscall.SIGINT},
+		{"SIGTERM", syscall.SIGTERM},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			spec := executeLoopSpec(t, t.TempDir(), false)
+			run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, spec},
+				map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
+				"STUB_STATUS_HANG_MARKER", tc.signal, false, false)
+			if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit\nGET /v1/executions/run-0123456789abcdef/status"; got != want {
+				t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, want, run.output)
+			}
+			summary := readExecuteLoopSummary(t, run)
+			if summary.Message == interruptedSubmitMessage || strings.Contains(summary.NextStep, "No answer to submit arrived") {
+				t.Fatalf("summary after an interrupt once the run ID is known reports an interrupted submit: %+v", summary)
+			}
+			if strings.Contains(run.output, interruptedSubmitMessage) || strings.Contains(run.output, "No answer to submit arrived") {
+				t.Fatalf("output after an interrupt once the run ID is known reports an interrupted submit:\n%s", run.output)
+			}
+		})
+	}
+}
+
 func TestExecuteLoopReportsAnUnconfirmedSubmissionMayHaveStartedARun(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -998,7 +2437,7 @@ func TestExecuteLoopSubmitTransportErrorSaysWhenTheRunMayHaveStarted(t *testing.
 	}{
 		{"timeout", "28", "curl: (28) Operation timed out after 10000 milliseconds with 0 bytes received", readinessCategory, submitLostAnswerAdvice},
 		{"certificate alert", "56", "curl: (56) OpenSSL SSL_read: error:0A000412:SSL routines::sslv3 alert bad certificate", authCategory, "then retry submit."},
-		{"certificate verify", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator."},
+		{"certificate verify", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", inputCategory, "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator. If curl names no reason, also check that your own CALLER_CERT has not expired."},
 		{"bad record mac", "56", "curl: (56) OpenSSL SSL_read: error:0A000119:SSL routines::decryption failed or bad record mac", readinessCategory, submitLostAnswerAdvice},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

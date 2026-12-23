@@ -118,9 +118,9 @@ const (
 )
 
 const (
-	MaxConfiguredStaticScriptLiteralDenyEntries      = 32
-	MaxConfiguredStaticScriptLiteralDenyLiteralBytes = 256
-	MaxConfiguredStaticScriptLiteralDenyEntryIDBytes = 64
+	maxConfiguredStaticScriptLiteralDenyEntries      = 32
+	maxConfiguredStaticScriptLiteralDenyLiteralBytes = 256
+	maxConfiguredStaticScriptLiteralDenyEntryIDBytes = 64
 )
 
 type ConfiguredStaticScriptLiteralDenyPolicyConfig struct {
@@ -147,6 +147,11 @@ type ConfiguredStaticScriptLiteralDenyEntryConfig struct {
 // minutes for ES's waits before it lists the runs to cancel, and lists them
 // again after Nomad was slow or did not answer.
 const MaxEGSAndNomadTimeoutSeconds = 60
+
+// MaxTimeoutSeconds bounds the HTTP server and dependency timeouts ES turns
+// into a time.Duration. A larger value is refused at startup, so a mistyped
+// number cannot wrap around to a negative duration.
+const MaxTimeoutSeconds = 3600
 
 type NomadConfig struct {
 	// BaseURL is Nomad's HTTPS API on loopback: https://<loopback IP>:<port>.
@@ -274,14 +279,14 @@ func (c Config) Validate() error {
 	if c.HTTP.Port < 0 || c.HTTP.Port > 65535 {
 		return fmt.Errorf("http.port must be between 0 and 65535")
 	}
-	if c.HTTP.ReadTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.read_timeout_seconds must be greater than 0")
+	if err := validateTimeoutSeconds("http.read_timeout_seconds", c.HTTP.ReadTimeoutSeconds); err != nil {
+		return err
 	}
-	if c.HTTP.WriteTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.write_timeout_seconds must be greater than 0")
+	if err := validateTimeoutSeconds("http.write_timeout_seconds", c.HTTP.WriteTimeoutSeconds); err != nil {
+		return err
 	}
-	if c.HTTP.ShutdownTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.shutdown_timeout_seconds must be greater than 0")
+	if err := validateTimeoutSeconds("http.shutdown_timeout_seconds", c.HTTP.ShutdownTimeoutSeconds); err != nil {
+		return err
 	}
 
 	if strings.TrimSpace(c.TLS.CertFile) == "" {
@@ -307,7 +312,7 @@ func (c Config) Validate() error {
 	if err := c.Dependencies.ArtifactRegistry.Validate("dependencies.artifact_registry"); err != nil {
 		return err
 	}
-	if err := c.Dependencies.ExecutionGovernance.Validate("dependencies.execution_governance"); err != nil {
+	if err := c.Dependencies.ExecutionGovernance.validateFields("dependencies.execution_governance"); err != nil {
 		return err
 	}
 	if c.AdmissionPolicy != nil {
@@ -358,6 +363,13 @@ func (c Config) Validate() error {
 		if err := validateNomadTokenFilePlacement(c.Nomad.TokenFile, c.Execution); err != nil {
 			return err
 		}
+	} else if field := c.submitOnlyFieldSet(); field != "" {
+		return fmt.Errorf("%s is set, but submit is not configured: configure submit, or remove the field", field)
+	}
+	// The EGS and Nomad timeout sum rule above runs first, so a submit
+	// configuration above both limits gets that rule's refusal.
+	if err := c.Dependencies.ExecutionGovernance.validateTimeoutLimit("dependencies.execution_governance"); err != nil {
+		return err
 	}
 	if err := c.State.Validate("state", c); err != nil {
 		return err
@@ -425,6 +437,16 @@ func (c RuntimeConfigConfig) Validate() error {
 }
 
 func (c DependencyConfig) Validate(field string) error {
+	if err := c.validateFields(field); err != nil {
+		return err
+	}
+	return c.validateTimeoutLimit(field)
+}
+
+// validateFields checks the dependency settings other than the one-hour limit
+// on timeout_seconds. Config.Validate calls it before the EGS and Nomad
+// timeout sum rule, so that rule answers first when both limits are broken.
+func (c DependencyConfig) validateFields(field string) error {
 	if strings.TrimSpace(c.BaseURL) == "" {
 		return fmt.Errorf("%s.base_url is required", field)
 	}
@@ -446,6 +468,24 @@ func (c DependencyConfig) Validate(field string) error {
 	}
 	if c.TimeoutSeconds <= 0 {
 		return fmt.Errorf("%s.timeout_seconds must be greater than 0", field)
+	}
+	return nil
+}
+
+func (c DependencyConfig) validateTimeoutLimit(field string) error {
+	return refuseTimeoutAboveLimit(field+".timeout_seconds", c.TimeoutSeconds)
+}
+
+func validateTimeoutSeconds(field string, seconds int) error {
+	if seconds <= 0 {
+		return fmt.Errorf("%s must be greater than 0", field)
+	}
+	return refuseTimeoutAboveLimit(field, seconds)
+}
+
+func refuseTimeoutAboveLimit(field string, seconds int) error {
+	if seconds > MaxTimeoutSeconds {
+		return fmt.Errorf("%s is %d, above the limit of %d: lower it", field, seconds, MaxTimeoutSeconds)
 	}
 	return nil
 }
@@ -475,8 +515,8 @@ func (c ConfiguredStaticScriptLiteralDenyPolicyConfig) Validate(field string) er
 		return fmt.Errorf("%s.mode must be disabled or enforce", field)
 	}
 
-	if len(c.Entries) > MaxConfiguredStaticScriptLiteralDenyEntries {
-		return fmt.Errorf("%s.entries must not contain more than %d entries", field, MaxConfiguredStaticScriptLiteralDenyEntries)
+	if len(c.Entries) > maxConfiguredStaticScriptLiteralDenyEntries {
+		return fmt.Errorf("%s.entries must not contain more than %d entries", field, maxConfiguredStaticScriptLiteralDenyEntries)
 	}
 	if ConfiguredStaticScriptLiteralDenyPolicyMode(mode) == ConfiguredStaticScriptLiteralDenyModeEnforce && len(c.Entries) == 0 {
 		return fmt.Errorf("%s.entries is required when mode is enforce", field)
@@ -509,8 +549,8 @@ func (e ConfiguredStaticScriptLiteralDenyEntryConfig) Validate(field string) err
 	if e.Literal == "" || strings.TrimSpace(e.Literal) == "" {
 		return fmt.Errorf("%s.literal must be non-empty printable text", field)
 	}
-	if len(e.Literal) > MaxConfiguredStaticScriptLiteralDenyLiteralBytes {
-		return fmt.Errorf("%s.literal must not exceed %d bytes", field, MaxConfiguredStaticScriptLiteralDenyLiteralBytes)
+	if len(e.Literal) > maxConfiguredStaticScriptLiteralDenyLiteralBytes {
+		return fmt.Errorf("%s.literal must not exceed %d bytes", field, maxConfiguredStaticScriptLiteralDenyLiteralBytes)
 	}
 	if !utf8.ValidString(e.Literal) {
 		return fmt.Errorf("%s.literal must be valid UTF-8 text", field)
@@ -534,8 +574,8 @@ func validateConfiguredStaticScriptLiteralDenyEntryID(field string, id string) e
 	if id != strings.TrimSpace(id) {
 		return fmt.Errorf("%s must not contain leading or trailing whitespace", field)
 	}
-	if len(id) > MaxConfiguredStaticScriptLiteralDenyEntryIDBytes {
-		return fmt.Errorf("%s must not exceed %d bytes", field, MaxConfiguredStaticScriptLiteralDenyEntryIDBytes)
+	if len(id) > maxConfiguredStaticScriptLiteralDenyEntryIDBytes {
+		return fmt.Errorf("%s must not exceed %d bytes", field, maxConfiguredStaticScriptLiteralDenyEntryIDBytes)
 	}
 	if !isConfiguredStaticScriptLiteralDenyEntryIDAlnum(id[0]) || !isConfiguredStaticScriptLiteralDenyEntryIDAlnum(id[len(id)-1]) {
 		return fmt.Errorf("%s must start and end with an ASCII letter or digit", field)
@@ -898,4 +938,24 @@ func (c Config) SubmitConfigured() bool {
 		strings.TrimSpace(c.Execution.RuntimeSupportBinary) != "" ||
 		strings.TrimSpace(c.Execution.SPIREWorkloadAPISocketPath) != "" ||
 		c.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled
+}
+
+// submitOnlyFieldSet names the first field that only submit uses when submit
+// is not configured, or "" when none is set. None of these fields makes submit
+// configured by itself.
+func (c Config) submitOnlyFieldSet() string {
+	for _, field := range []struct {
+		name string
+		set  bool
+	}{
+		{"execution.retained_result_auth.store_id", c.Execution.RetainedResultAuth.StoreID != ""},
+		{"execution.retained_result_auth.key_id", c.Execution.RetainedResultAuth.KeyID != ""},
+		{"execution.retained_result_auth.key_file", c.Execution.RetainedResultAuth.KeyFile != ""},
+		{"execution.runtime_identity_tmpfs_size", c.Execution.RuntimeIdentityTmpfsSize != 0},
+	} {
+		if field.set {
+			return field.name
+		}
+	}
+	return ""
 }
