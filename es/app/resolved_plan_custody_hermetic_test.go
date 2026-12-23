@@ -29,6 +29,7 @@ import (
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/internal/ownershipnorm"
+	"execution-substrate/es/internal/runlog"
 	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
@@ -206,11 +207,13 @@ func TestRetainedResultReviewHermeticTerminalObservationIdempotence(t *testing.T
 			if status.StatusCode != http.StatusOK || !bytes.Contains(statusBody, []byte("terminal")) {
 				t.Fatalf("terminal status %d: status=%d body=%q", attempt, status.StatusCode, statusBody)
 			}
-			logs := executionLogsRequestWithCaller(t, stack, runID, "operator/local")
-			logsBody := mustReadBody(t, logs.Body)
-			_ = logs.Body.Close()
-			if logs.StatusCode != http.StatusOK || !bytes.Contains(logsBody, []byte("synthetic logs")) {
-				t.Fatalf("terminal logs %d: status=%d body=%q", attempt, logs.StatusCode, logsBody)
+			// The record of what the run printed has moved away with the stage.
+			query, complete := "", "true"
+			if phase == 1 {
+				query, complete = "?allow_incomplete=true", "false"
+			}
+			if logs := requireRunLog(t, stack, runID, query, complete); logs != hermeticRunLog {
+				t.Fatalf("terminal logs %d: %q", attempt, logs)
 			}
 			result := executionResultRequestWithCaller(t, stack, runID, "operator/local")
 			resultBody := mustReadBody(t, result.Body)
@@ -277,6 +280,9 @@ type hermeticNomadReads struct {
 	calls, lookups atomic.Int32
 }
 
+// hermeticRunLog is what the run of startHermeticCommittedResult printed.
+const hermeticRunLog = "synthetic logs\n"
+
 func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *hermeticNomadReads) {
 	t.Helper()
 	nomad := &hermeticNomadReads{}
@@ -327,7 +333,7 @@ func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *
 			_, _ = w.Write([]byte(`{"ID":"alloc-success","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/client/fs/logs/alloc-success":
 			nomad.calls.Add(1)
-			_, _ = w.Write([]byte("synthetic logs\n"))
+			_, _ = w.Write([]byte(hermeticRunLog))
 		default:
 			t.Errorf("unexpected fake Nomad request %s %q", r.Method, r.URL.Path)
 		}
@@ -347,13 +353,18 @@ func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *
 	if err := os.WriteFile(resultPath, []byte("synthetic result\n"), 0o640); err != nil {
 		t.Fatalf("write synthetic staged result: %v", err)
 	}
-	// The run's supervisor would write this marker once it handed the files back.
-	marker, err := json.Marshal(ownershipnorm.NewNormalizedMarker(submitted.RunID, os.Geteuid(), os.Getegid(), ownershipnorm.WorkloadExited, time.Now()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(ownershipnorm.MarkerPath(filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run", "platform")), marker, 0o640); err != nil {
+	// The run's supervisor leaves the marker of a finished hand-back and the
+	// record of what the run printed.
+	platformDir := filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run", "platform")
+	marker := mustMarshalJSON(t, ownershipnorm.NewNormalizedMarker(submitted.RunID, os.Geteuid(), os.Getegid(), ownershipnorm.WorkloadExited, time.Now()))
+	if err := os.WriteFile(ownershipnorm.MarkerPath(platformDir), marker, 0o640); err != nil {
 		t.Fatalf("write synthetic marker: %v", err)
+	}
+	printed := runlog.NewTally()
+	_, _ = printed.Write([]byte(hermeticRunLog))
+	record := mustMarshalJSON(t, runlog.NewRecord(submitted.RunID, "alloc-success", printed))
+	if err := os.WriteFile(filepath.Join(platformDir, runlog.RecordFileName), record, 0o640); err != nil {
+		t.Fatalf("write synthetic record of the run's log: %v", err)
 	}
 	first := executionResultRequestWithCaller(t, stack, submitted.RunID, "operator/local")
 	resultBytes := mustReadBody(t, first.Body)
