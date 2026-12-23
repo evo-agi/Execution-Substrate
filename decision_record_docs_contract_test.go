@@ -136,8 +136,10 @@ var decisionRecordProcedures = []string{
 		"`<hash>` is the `previous` value of the entry after `<n>` in your copy. " +
 		"The command removes nothing when entry `<n>` of the record has another hash, so it removes only what you have copied. " +
 		"The newest entry always stays, because the next one names its hash: to remove all others, give the number before the newest entry and the newest entry's `previous` value.",
-	"- The record has room for 1,000,000 entries, and ES deletes none. Once there is room for fewer than 100,000 more, ES says so in its log, every 1,000 entries. " +
-		"A full record stops every admission until you trim it.",
+	"- The record has room for 1,000,000 entries, and ES deletes none. " +
+		"Full, it takes 1 to 2 GB on the disk that holds `state.dir`, and each start of ES, which reads all of it, takes some seconds longer. " +
+		"Once there is room for fewer than 100,000 more, ES says so in its log, every 1,000 entries. " +
+		"A full record stops every admission until you trim it, and any caller ES serves can fill it.",
 	"- When ES answers `503` `decision_record_unavailable`, its log names the cause on a line that starts with `es decision: ES could not record a decision`. " +
 		"On a full record, trim it. " +
 		"When it says that the outcome of an earlier write is unknown, or names a disk error, free or check the disk that holds `state.dir`, then restart ES. " +
