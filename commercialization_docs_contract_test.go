@@ -169,6 +169,7 @@ var commercialSentences = map[string][]string{
 		"Update the [claim ledger](claim-ledger.md) before any public text claims more than it allows.",
 	},
 	".docs/mvp.md": {
+		"| ES Admission Policy Layer v0 | `stable contract` | ES remains the final admission-policy gate for ES-bound executions. The v0 implementation is intentionally small and replaceable, with redacted denials and one bounded selected-pattern static-script content policy, plus one built-in configured static-script literal-deny policy whose inputs come only from ES deployment/admin config. Neither content policy is protection. A client may preflight or render ES decisions, but no client becomes the final ES gate; IM remains readiness/provenance/diagnostics only. This is not a broad policy engine, OPA/Rego, DSL, regex policy config, customer-authored policy bundle path, external evaluator service, CP-defined ES policy input, request-supplied policy entry path, or CGS `id.conf` reuse. | `.docs/standing_rules/workstream_decisions.md`; `.docs/execution_lifecycle/es_execution_admission_model.md`; `.docs/execution_lifecycle/contracts.md` |",
 		"Control Plane was the MVP's UI and orchestration layer when this claim was frozen.",
 		"It is retired as an ES consumer (`PLANS.md`, Current Decision Rules), so the claim no longer includes it, and no other consumer has taken its place.",
 		"The MVP has no UI and no orchestration layer.",
