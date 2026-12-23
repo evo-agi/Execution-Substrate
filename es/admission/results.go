@@ -143,19 +143,21 @@ func releaseResult(bundle ExecutionResultBundle, allowIncomplete bool) (Executio
 	return bundle, nil
 }
 
-// runIsOver says that nothing of the run is or will be running, so that its
-// supervisor writes no marker any more. Nomad calls a cancelled job dead while
-// its allocation still runs, and an allocation lost whose host may come back
-// with it.
+// runIsOver says that nothing of the run runs or will run, so that its
+// supervisor writes no marker any more. It says so only when Nomad shows it:
+// the caller is told to run the work again. Nomad calls a cancelled job dead
+// while its allocation still runs, calls an allocation lost whose host may come
+// back with it, and later removes a lost allocation but keeps the job.
 func runIsOver(job nomadJobSummary, allocation *nomadAllocationDetail) bool {
-	if strings.TrimSpace(job.Status) != "dead" {
+	if strings.TrimSpace(job.Status) != "dead" || allocation == nil {
 		return false
 	}
-	if allocation == nil {
-		return true
+	switch strings.TrimSpace(allocation.ClientStatus) {
+	case "complete", "failed":
+		return allocation.TaskStates[nomadTaskName].endSeen()
+	default:
+		return false
 	}
-	status := strings.TrimSpace(allocation.ClientStatus)
-	return status == "complete" || status == "failed"
 }
 
 func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter runSubmitter, allocation *nomadAllocationDetail) {

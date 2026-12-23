@@ -111,11 +111,17 @@ func TestIncompleteResultIsReturnedOnlyWhenAskedFor(t *testing.T) {
 // one allocation in allocationStatus, or none when that is empty.
 func runNomad(t *testing.T, jobStatus string, allocationStatus string) *nomadClient {
 	t.Helper()
-	const job = "/v1/job/exec-run-0123456789abcdef"
 	task := `{"State":"running"}`
 	if allocationStatus == "complete" || allocationStatus == "failed" {
 		task = `{"State":"dead","Events":[{"Type":"Terminated","ExitCode":1}]}`
 	}
+	return runNomadWithTask(t, jobStatus, allocationStatus, task)
+}
+
+// runNomadWithTask is runNomad with task as Nomad's state of the run's task.
+func runNomadWithTask(t *testing.T, jobStatus string, allocationStatus string, task string) *nomadClient {
+	t.Helper()
+	const job = "/v1/job/exec-run-0123456789abcdef"
 	return newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == job:
@@ -154,7 +160,8 @@ func TestResultWithoutAMarkerIsLostOnlyOnceTheRunIsOver(t *testing.T) {
 		// The host of a lost allocation can come back with the run on it.
 		{"dead", "lost", "result_unavailable"},
 		{"dead", "unknown", "result_unavailable"},
-		{"dead", "", "result_lost"},
+		// Nomad removes a lost allocation before its job.
+		{"dead", "", "result_unavailable"},
 		{"dead", "complete", "result_lost"},
 		{"dead", "failed", "result_lost"},
 	} {
@@ -180,6 +187,43 @@ func TestResultWithoutAMarkerIsLostOnlyOnceTheRunIsOver(t *testing.T) {
 			if bundle, err := service.Result(testCallerContext(), locator.RunID); err != nil || bundle.WorkloadEnd != "exited" {
 				t.Fatalf("with the marker: end %q, %+v", bundle.WorkloadEnd, err)
 			}
+		})
+	}
+}
+
+// When Nomad has not seen the container of a finished task end, the run can
+// still work and hand its files back, so its result is not lost.
+func TestResultIsNotLostWhenNomadDidNotSeeTheRunEnd(t *testing.T) {
+	const started = `"State":"dead","StartedAt":"2026-12-23T20:00:00Z","FinishedAt":"2026-12-23T20:01:00Z"`
+	for name, test := range map[string]struct {
+		allocation, task string
+		want             string
+	}{
+		// The first four are Nomad's own answers: its Docker daemon was
+		// killed, the same right after a cancel, a process of a run that
+		// then ended with 0 was killed for memory, and a cancel.
+		"Docker is gone":                {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"unexpected EOF","oom_killed":"false","signal":"0"}},{"Type":"Not Restarting","Details":{"fails_task":"true"}}]}`, "result_unavailable"},
+		"Docker is gone after a cancel": {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Killing"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"unexpected EOF","oom_killed":"false","signal":"0"}},{"Type":"Killed","Details":{}}]}`, "result_unavailable"},
+		"memory ran out":                {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"OOM Killed","oom_killed":"true","signal":"0"}},{"Type":"Not Restarting","Details":{"fails_task":"true"}}]}`, "result_lost"},
+		"cancelled":                     {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Killing"},{"Type":"Terminated","ExitCode":143,"Details":{"exit_code":"143","exit_message":"Docker container exited with non-zero exit code: 143","oom_killed":"false","signal":"0"}},{"Type":"Killed","Details":{}}]}`, "result_lost"},
+
+		"ended with 0":              {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","oom_killed":"false","signal":"0"}}]}`, "result_lost"},
+		"failed with 0, no message": {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0}]}`, "result_unavailable"},
+		"started, no end reported":  {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Killing"}]}`, "result_unavailable"},
+		"never started":             {"failed", `{"State":"dead","Failed":true,"StartedAt":"0001-01-01T00:00:00Z","Events":[{"Type":"Driver Failure"}]}`, "result_lost"},
+		"never started, null time":  {"failed", `{"State":"dead","Failed":true,"StartedAt":null,"Events":[{"Type":"Driver Failure"}]}`, "result_lost"},
+		"the last end counts":       {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Terminated","ExitCode":7},{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_message":"unexpected EOF"}}]}`, "result_unavailable"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			service, locator, layout := newResultTestService(t)
+			writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("half wri"), 0o600)
+			service.nomadClient = runNomadWithTask(t, "dead", test.allocation, test.task)
+			for _, read := range []resultRead{service.Result, service.ResultAllowingIncomplete} {
+				if bundle, err := read(testCallerContext(), locator.RunID); err == nil || err.Status != http.StatusConflict || err.Code != test.want || bundle.Payload != nil {
+					t.Fatalf("%d bytes, %+v, want 409 %s", len(bundle.Payload), err, test.want)
+				}
+			}
+			assertDirectoryEmpty(t, service.cfg.Execution.ResultsRootDir)
 		})
 	}
 }

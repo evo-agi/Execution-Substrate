@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 const nomadTaskName = "task"
@@ -52,14 +53,16 @@ type nomadAllocationDetail struct {
 }
 
 type nomadTaskState struct {
-	State  string           `json:"State"`
-	Failed bool             `json:"Failed"`
-	Events []nomadTaskEvent `json:"Events"`
+	State     string           `json:"State"`
+	Failed    bool             `json:"Failed"`
+	StartedAt time.Time        `json:"StartedAt"`
+	Events    []nomadTaskEvent `json:"Events"`
 }
 
 type nomadTaskEvent struct {
-	Type     string `json:"Type"`
-	ExitCode int    `json:"ExitCode"`
+	Type     string            `json:"Type"`
+	ExitCode int               `json:"ExitCode"`
+	Details  map[string]string `json:"Details"`
 }
 
 func (s nomadTaskState) exitCode() (int, bool) {
@@ -69,6 +72,26 @@ func (s nomadTaskState) exitCode() (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+// endSeen says that nothing of the task runs any more: Nomad saw its container
+// end, or never started it. When Nomad loses its connection to Docker, it
+// reports exit code 0 with an error as the exit message, although the container
+// can still run. After a cancel it does not even call such a task failed. A
+// task that ended with 0 after memory ran out in it has a message too, and did
+// end.
+func (s nomadTaskState) endSeen() bool {
+	for i := len(s.Events) - 1; i >= 0; i-- {
+		event := s.Events[i]
+		if event.Type != "Terminated" {
+			continue
+		}
+		if event.ExitCode != 0 || event.Details["oom_killed"] == "true" {
+			return true
+		}
+		return !s.Failed && event.Details["exit_message"] == ""
+	}
+	return s.StartedAt.IsZero()
 }
 
 func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResult, *Error) {

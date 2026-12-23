@@ -2256,11 +2256,18 @@ result with the end `not_recorded`.
   the job `dead` is not enough: after a cancel Nomad does so while the
   workload can still be writing.
 - Without a marker, `result` answers `409 result_unavailable` while one can
-  still come. Once Nomad reports the job `dead`, and the run's allocation
-  `complete` or `failed` or none at all, no marker can come: `result` then
-  answers `409 result_lost`, and asking again gives the same answer. The files
-  stay in the run's staging tree. An allocation that Nomad calls `lost` is not
-  over: its host can come back with the run still on it.
+  still come. It answers `409 result_lost` only once Nomad shows that none
+  can: the job is `dead`, the run's allocation is `complete` or `failed`, and
+  Nomad saw the run's container end or never started it. Asking again then
+  gives the same answer. The files stay in the run's staging tree.
+- In these cases Nomad does not show it, so the answer stays
+  `409 result_unavailable`:
+  - The allocation is `lost`. Its host can come back with the run still on it.
+  - The task ended with exit code 0 and an error that is not about memory.
+    That is what Nomad reports when it loses its connection to Docker, and the
+    run's container can still run.
+  - The job has no allocation. Nomad removes a lost allocation before its job.
+    A run that was cancelled before it started looks the same.
 - A plain `GET /v1/executions/{run_id}/result` returns only the result of a
   workload that ended by itself. For an incomplete result it answers
   `409 result_incomplete`, with a message that says how the workload ended. A
