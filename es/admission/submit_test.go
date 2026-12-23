@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -106,6 +107,52 @@ func TestSubmitNomadResponseBoundAndOneDocument(t *testing.T) {
 	}
 	if _, err := transportFailure.submitJob(context.Background(), job); err == nil {
 		t.Fatal("registration transport failure succeeded")
+	}
+	truncated := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
+		return truncatedNomadResponse(`{"EvalID":"eval-`)
+	})
+	if evalID, err := truncated.submitJob(context.Background(), job); err == nil || evalID != "" {
+		t.Fatalf("truncated registration response = evalID %q, err %v; want no result and an error", evalID, err)
+	}
+}
+
+func TestSubmitRefusesTruncatedNomadRegistrationBody(t *testing.T) {
+	fixture := newPreparedArtifactFixture(t)
+	service, _, _ := newAdmissionTestService(t, fixture)
+	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	})
+	fixture = fixture.withPayload(t, policyPayload)
+	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
+	baseURL, err := url.Parse("http://nomad.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfBody := clientTokenSelfBody(testNomadToken, "client", "a1b2c3d4-0000-4000-8000-000000000001")
+	service.nomadClient = &nomadClient{
+		baseURL:    baseURL,
+		datacenter: "dc1",
+		token:      testNomadToken,
+		client: &http.Client{Transport: resolvedPlanRoundTripper(func(request *http.Request) (*http.Response, error) {
+			switch request.URL.Path {
+			case "/v1/acl/token/self":
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(selfBody)), ContentLength: int64(len(selfBody))}, nil
+			case "/v1/acl/policy/anonymous":
+				return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), ContentLength: 0}, nil
+			case "/v1/jobs":
+				return truncatedNomadResponse(`{"EvalID":"eval-`), nil
+			default:
+				t.Fatalf("unexpected Nomad request %s %s", request.Method, request.URL.Path)
+				return nil, nil
+			}
+		})},
+	}
+	result, publicErr := service.Submit(testCallerContext(), fixture.prepareRequest())
+	if publicErr == nil || publicErr.Status != http.StatusServiceUnavailable || publicErr.Code != codeSubmissionFailed || publicErr.Message != "execution submission failed" {
+		t.Fatalf("submit error = %+v, want 503 %s %q", publicErr, codeSubmissionFailed, "execution submission failed")
+	}
+	if result != (SubmitResult{}) {
+		t.Fatalf("failed submit returned result %+v", result)
 	}
 }
 

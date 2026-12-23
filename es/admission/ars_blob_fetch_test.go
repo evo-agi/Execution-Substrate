@@ -10,6 +10,8 @@ import (
 	"go/token"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -464,7 +466,23 @@ func TestFetchPayloadBytesWithinMapsARSTransportAndStatusFailures(t *testing.T) 
 			}
 		})
 	}
-
+	t.Run("request failure", func(t *testing.T) {
+		server := httptest.NewServer(http.NotFoundHandler())
+		baseURL, err := url.Parse(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server.Close()
+		service := &Service{arsClient: &dependencyClient{baseURL: baseURL, client: &http.Client{}}}
+		got, publicErr := service.fetchPayloadBytes(context.Background(), digest)
+		if got != nil || publicErr == nil || publicErr.Status != http.StatusServiceUnavailable || publicErr.Code != codePayloadUnavailable || publicErr.Message != "artifact payload read failed" {
+			t.Fatalf("payload request failure = bytes=%q err=%+v", got, publicErr)
+		}
+		got, cause, publicErr := service.fetchPayloadBytesWithin(context.Background(), digest, 64)
+		if got != nil || cause == nil || publicErr == nil || publicErr.Status != http.StatusServiceUnavailable || publicErr.Code != codePayloadUnavailable || publicErr.Message != "artifact payload read failed" {
+			t.Fatalf("mount payload request failure = bytes=%q cause=%v err=%+v", got, cause, publicErr)
+		}
+	})
 }
 
 // TestWorkloadZoneVaultBlobIsDecodedStrictlyFromVerifiedBytes names each body

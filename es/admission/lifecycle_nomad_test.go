@@ -723,6 +723,92 @@ func TestFetchJobRemainsUnboundedCompatibleAndOneDocument(t *testing.T) {
 	}
 }
 
+func TestFetchProjectedAllocationKeepsHigherModifyIndexAndTrimsID(t *testing.T) {
+	for _, test := range []struct {
+		name, listID                      string
+		listIndex, detailIndex, wantIndex uint64
+	}{
+		{"list index newer", " alloc-1 ", 12, 8, 12},
+		{"detail index newer", "alloc-1", 7, 12, 12},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := fakeNomadClientWithResponse(t, func(request *http.Request) *http.Response {
+				switch request.URL.Path {
+				case "/v1/job/exec-run/allocations":
+					return fakeNomadResponse(http.StatusOK, []byte(fmt.Sprintf(`[{"ID":%q,"ModifyIndex":%d}]`, test.listID, test.listIndex)), -1)
+				case "/v1/allocation/alloc-1":
+					return fakeNomadResponse(http.StatusOK, []byte(fmt.Sprintf(`{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":%d,"TaskStates":{}}`, test.detailIndex)), -1)
+				default:
+					t.Fatalf("unexpected Nomad path %q", request.URL.Path)
+					return nil
+				}
+			})
+			allocation, publicErr := client.fetchProjectedAllocation(context.Background(), "exec-run")
+			if publicErr != nil || allocation == nil || allocation.ID != "alloc-1" || allocation.ModifyIndex != test.wantIndex {
+				t.Fatalf("projected allocation = %+v, err=%+v; want ModifyIndex %d", allocation, publicErr, test.wantIndex)
+			}
+		})
+	}
+}
+
+func TestNomadTruncatedBodiesAreRefusedByCallers(t *testing.T) {
+	const jobPath = "/v1/job/exec-run-0123456789abcdef"
+	const allocationsPath = jobPath + "/allocations"
+	const allocationPath = "/v1/allocation/alloc-1"
+	const logsPath = "/v1/client/fs/logs/alloc-1"
+	jobBody := `{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,` + testSubmitterJobMeta + `}`
+	allocationsBody := `[{"ID":"alloc-1","ModifyIndex":1}]`
+	allocationBody := `{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":2,"TaskStates":{"task":{"State":"running"}}}`
+	for _, test := range []struct {
+		name, brokenPath, wantMessage string
+		logs                          bool
+	}{
+		{"job", jobPath, "execution runtime returned an invalid job response", false},
+		{"allocation list", allocationsPath, "execution runtime returned an invalid allocation response", false},
+		{"allocation detail", allocationPath, "execution runtime returned an invalid allocation response", false},
+		{"logs", logsPath, "execution logs read failed", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := fakeNomadClientWithResponse(t, func(request *http.Request) *http.Response {
+				if request.URL.Path == test.brokenPath {
+					return truncatedNomadResponse(`{"partial":`)
+				}
+				switch request.URL.Path {
+				case jobPath:
+					return fakeNomadResponse(http.StatusOK, []byte(jobBody), int64(len(jobBody)))
+				case allocationsPath:
+					return fakeNomadResponse(http.StatusOK, []byte(allocationsBody), int64(len(allocationsBody)))
+				case allocationPath:
+					return fakeNomadResponse(http.StatusOK, []byte(allocationBody), int64(len(allocationBody)))
+				case logsPath:
+					return fakeNomadResponse(http.StatusOK, []byte("logs"), 4)
+				default:
+					t.Fatalf("unexpected Nomad request %s %s", request.Method, request.URL.Path)
+					return nil
+				}
+			})
+			service := Service{cfg: minimalLifecycleConfig(t), nomadClient: client}
+			if test.logs {
+				result, err := service.Logs(testCallerContext(), "run-0123456789abcdef")
+				if err == nil || err.Status != http.StatusServiceUnavailable || err.Code != codeExecutionRuntimeUnavailable || err.Message != test.wantMessage {
+					t.Fatalf("logs error = %+v, want 503 %s %q", err, codeExecutionRuntimeUnavailable, test.wantMessage)
+				}
+				if len(result.Payload) != 0 || result.OutcomeEvidence != (ExecutionOutcomeEvidence{}) {
+					t.Fatalf("failed logs returned result %+v", result)
+				}
+				return
+			}
+			result, err := service.Status(testCallerContext(), "run-0123456789abcdef")
+			if err == nil || err.Status != http.StatusServiceUnavailable || err.Code != codeExecutionRuntimeUnavailable || err.Message != test.wantMessage {
+				t.Fatalf("status error = %+v, want 503 %s %q", err, codeExecutionRuntimeUnavailable, test.wantMessage)
+			}
+			if result != (ExecutionStatusResult{}) {
+				t.Fatalf("failed status returned result %+v", result)
+			}
+		})
+	}
+}
+
 func TestSuccessfulPublicTaskLogsRemainOpaqueAndUnbounded(t *testing.T) {
 	want := bytes.Repeat([]byte{0x00, 0xff, 'x', '\n'}, int(maxDependencyJSONResponseBytes/4)+1)
 	if len(want) <= int(maxDependencyJSONResponseBytes) {
@@ -784,6 +870,35 @@ func (p *readCloseProbe) Read(buffer []byte) (int, error) {
 func (p *readCloseProbe) Close() error {
 	p.closed = true
 	return nil
+}
+
+type truncatedNomadBody struct {
+	data   []byte
+	offset int
+	closed bool
+}
+
+func (b *truncatedNomadBody) Read(p []byte) (int, error) {
+	if b.offset < len(b.data) {
+		n := copy(p, b.data[b.offset:])
+		b.offset += n
+		return n, nil
+	}
+	return 0, io.ErrUnexpectedEOF
+}
+
+func (b *truncatedNomadBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func truncatedNomadResponse(prefix string) *http.Response {
+	return &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        make(http.Header),
+		Body:          &truncatedNomadBody{data: []byte(prefix)},
+		ContentLength: int64(len(prefix) + 16),
+	}
 }
 
 func paddedJSON(prefix string, suffix string, size int) []byte {
