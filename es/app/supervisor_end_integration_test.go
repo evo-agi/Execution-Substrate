@@ -81,11 +81,40 @@ pipe)
 esac
 `
 
-// buildBeyondSignals builds testdata/beyond-signals for a container.
+// beyondSignalsSource is a process that can change the workload's files and
+// that no signal of the supervisor reaches: only its effective user ID is the
+// workload's, and a signal goes by the real and the saved one. No workload can
+// start such a process. It stands for one that the kernel cannot end, for
+// example while a disk does not answer.
+const beyondSignalsSource = `package main
+
+import (
+	"log"
+	"os"
+	"syscall"
+	"time"
+)
+
+func main() {
+	if err := syscall.Setresuid(0, 10000, 0); err != nil {
+		log.Fatal(err)
+	}
+	if err := os.WriteFile("/execution/run/result/beyond-signals", nil, 0o644); err != nil {
+		log.Fatal(err)
+	}
+	time.Sleep(time.Hour)
+}
+`
+
+// buildBeyondSignals builds beyondSignalsSource for a container.
 func buildBeyondSignals(t *testing.T, folder string) []byte {
 	t.Helper()
+	source := filepath.Join(folder, "beyond_signals.go")
+	if err := os.WriteFile(source, []byte(beyondSignalsSource), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(folder, "beyond-signals")
-	command := exec.Command("go", "build", "-o", path, "./testdata/beyond-signals")
+	command := exec.Command("go", "build", "-o", path, source)
 	command.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("build beyond-signals: %v\n%s", err, output)
