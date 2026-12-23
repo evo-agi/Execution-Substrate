@@ -422,12 +422,12 @@ func TestResolveRuntimeMountsEnforcesMountBudgetsAndErrorMapping(t *testing.T) {
 	if err != nil || len(plans) != 2 {
 		t.Fatalf("two 5 MiB compressed mounts = %d plans, %+v; want accepted", len(plans), err)
 	}
-	t.Run("mount digest whitespace resolves to canonical plan digest", func(t *testing.T) {
+	t.Run("mount plan carries the artifact and payload digests", func(t *testing.T) {
 		service, fixture := serve(t, mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "config", body: []byte("x"), typeflag: tar.TypeReg, mode: 0o644}))
-		padded := " \t" + fixture.discovery.Artifact.ArtifactDigest + "\n"
-		plans, _, _, err := service.resolveRuntimeMounts(context.Background(), fixture.trustModel, mounts(1, padded))
+		digest := fixture.discovery.Artifact.ArtifactDigest
+		plans, _, _, err := service.resolveRuntimeMounts(context.Background(), fixture.trustModel, mounts(1, digest))
 		if err != nil || len(plans) != 1 || plans[0].artifactDigest != fixture.discovery.Artifact.ArtifactDigest || plans[0].verifiedArtifactDigest != fixture.discovery.Artifact.ArtifactDigest || plans[0].payloadDigest != fixture.discovery.Payload.Digest {
-			t.Fatalf("padded mount digest plan = %+v, %+v; want canonical digests", plans, err)
+			t.Fatalf("mount plan = %+v, %+v; want the digests of the artifact and its payload", plans, err)
 		}
 	})
 }

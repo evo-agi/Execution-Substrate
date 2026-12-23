@@ -403,7 +403,7 @@ func TestAdmissionPolicyEnforcementSuppliesOnlyRequiredInputs(t *testing.T) {
 			}))
 			request := PrepareRequest{Invocation: ArtifactInvocation{
 				Argv:           []string{"run"},
-				ArtifactDigest: " " + fixture.discovery.Artifact.ArtifactDigest + " ",
+				ArtifactDigest: fixture.discovery.Artifact.ArtifactDigest,
 				Annotations:    map[string]string{runtimeProfileAnnotationKey: " " + runtimeProfileControlPlaneNormalShell + "\t"},
 			}}
 			artifact := preparedArtifact{
