@@ -14662,6 +14662,7 @@ func operationalStageRule() []struct{ doc, name, sentence, from, to string } {
 		{operationalHandoffOwnerDoc, "LockShared", "The lock is a non-blocking exclusive `flock` on the stage root.", "a non-blocking exclusive", "a shared"},
 		{operationalHandoffOwnerDoc, "LockEndsBeforeTheAttempt", "The attempt holds it until it ends, and the kernel releases it with the process,", "until it ends", "until the stamp"},
 		{operationalHandoffOwnerDoc, "LiveOwnerDisplaced", "An attempt that finds the stage locked changes nothing in it and answers Pending with Occupied.", "changes nothing in it", "takes it over"},
+		{operationalHandoffOwnerDoc, "LockErrorIgnored", "Any other lock error refuses, for example on a file system without locks.", "refuses", "is ignored"},
 		{operationalHandoffOwnerDoc, "MarkerWithoutTheLock", "Only the holder of the stage lock can apply a marker.", "Only the holder", "Not only the holder"},
 		{operationalHandoffOwnerDoc, "MarkedStageChanged", "A cut that finds a marker or a receipt stops the attempt before it changes anything inside the stage.", "stops the attempt before it changes", "lets the attempt change"},
 		{operationalHandoffOwnerDoc, "CompleteFileWrittenAgain", "A file that holds exactly its retained bytes is not written again.", "is not written again", "is written again"},
@@ -14775,6 +14776,10 @@ func TestOperationalSubmitHandoffContractSelection(t *testing.T) {
 	prestageSource := mustRead(t, "es/admission/reliable_submit_operational_handoff.go")
 	if !strings.Contains(prestageSource, "prestage.Disposition() != reliablesubmit.OperationalNoChange ||\n\t\tprestage.Reason() != reliablesubmit.OperationalReasonNone") {
 		t.Fatal("admission lacks the complete positive pre-stage result gate")
+	}
+	// No test can make flock fail in another way than on a held lock.
+	if !strings.Contains(mustRead(t, "es/admission/staging_custody.go"), "\n\t\tif err := unix.Flock(rootFD, unix.LOCK_EX|unix.LOCK_NB); err != nil {\n") {
+		t.Fatal("an error of the stage lock can pass for a held lock")
 	}
 	for _, table := range operationalHandoffTables() {
 		if issue := checkOperationalHandoffTable(docSection(t, owner, table.start, table.end), table); issue != "" {

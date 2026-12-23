@@ -1447,7 +1447,8 @@ gets it in one of two ways:
 The lock is a non-blocking exclusive `flock` on the stage root. The attempt
 holds it until it ends, and the kernel releases it with the process, so a
 stage that can be locked has no live owner. An attempt that finds the stage
-locked changes nothing in it and answers Pending with Occupied.
+locked changes nothing in it and answers Pending with Occupied. Any other lock
+error refuses, for example on a file system without locks.
 
 Only the holder of the stage lock can apply a marker. A row that has no marker
 at a cut made under the lock therefore keeps none while this attempt writes in
