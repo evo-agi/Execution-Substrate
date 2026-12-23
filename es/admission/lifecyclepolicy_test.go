@@ -22,49 +22,70 @@ func TestResolveExecutionLocatorRejectsInvalidRunID(t *testing.T) {
 }
 
 func TestCurrentLifecycleProjectionPolicySelectsAllocation(t *testing.T) {
+	task := func(state string, events ...nomadTaskEvent) map[string]nomadTaskState {
+		return map[string]nomadTaskState{nomadTaskName: {State: state, Events: events}}
+	}
+	started := nomadTaskEvent{Type: "Started"}
+	endedWith := func(code int) nomadTaskEvent { return nomadTaskEvent{Type: "Terminated", ExitCode: code} }
 	for _, tc := range []struct {
-		name            string
-		allocations     []nomadAllocation
-		wantID          string
-		wantOthersEnded bool
+		name         string
+		allocations  []nomadAllocation
+		wantID       string
+		wantAllEnded bool
 	}{
-		{"one that runs", []nomadAllocation{{ID: "a", ClientStatus: "running", ModifyIndex: 3}}, "a", true},
-		{"one that is lost", []nomadAllocation{{ID: "a", ClientStatus: "lost", ModifyIndex: 3}}, "a", true},
-		{"all ended: the latest", []nomadAllocation{
-			{ID: "older", ClientStatus: "complete", ModifyIndex: 2},
-			{ID: "newest", ClientStatus: "failed", ModifyIndex: 7},
-			{ID: "middle", ClientStatus: "complete", ModifyIndex: 5},
+		{"one that runs", []nomadAllocation{{ID: "a", ClientStatus: "running", ModifyIndex: 3}}, "a", false},
+		{"one that has ended", []nomadAllocation{{ID: "a", ClientStatus: "complete", ModifyIndex: 3}}, "a", true},
+		{"none started: the one created last", []nomadAllocation{
+			{ID: "older", ClientStatus: "complete", CreateIndex: 2, ModifyIndex: 9},
+			{ID: "newest", ClientStatus: "failed", CreateIndex: 7, ModifyIndex: 7},
+			{ID: "middle", ClientStatus: "complete", CreateIndex: 5, ModifyIndex: 8},
 		}, "newest", true},
-		{"a lost one before a later one that ended", []nomadAllocation{
-			{ID: "ended", ClientStatus: "failed", ModifyIndex: 9},
-			{ID: "lost", ClientStatus: "lost", ModifyIndex: 4},
-		}, "lost", true},
-		{"an unknown one before a later one that ended", []nomadAllocation{
-			{ID: "unknown", ClientStatus: "unknown", ModifyIndex: 4},
-			{ID: "ended", ClientStatus: "complete", ModifyIndex: 9},
-		}, "unknown", true},
-		{"a pending one before a later one that ended", []nomadAllocation{
-			{ID: "ended", ClientStatus: "complete", ModifyIndex: 9},
-			{ID: "pending", ClientStatus: "pending", ModifyIndex: 4},
-		}, "pending", true},
-		{"a lost one whose client reported the end is an ended one", []nomadAllocation{
-			{ID: "running", ClientStatus: "running", ModifyIndex: 4},
-			{ID: "lost", ClientStatus: "lost", ModifyIndex: 9, TaskStates: map[string]nomadTaskState{nomadTaskName: {State: "dead"}}},
-		}, "running", true},
-		{"two that have not ended: the latest, and another is open", []nomadAllocation{
-			{ID: "lost", ClientStatus: "lost", ModifyIndex: 4},
-			{ID: "ended", ClientStatus: "complete", ModifyIndex: 9},
-			{ID: "running", ClientStatus: "running", ModifyIndex: 6},
-		}, "running", false},
+		{"the one that did the work, not the refused one that Nomad changed last", []nomadAllocation{
+			{ID: "refused", ClientStatus: "failed", CreateIndex: 5, ModifyIndex: 9, TaskStates: task("dead", started, endedWith(125))},
+			{ID: "worked", ClientStatus: "complete", CreateIndex: 2, ModifyIndex: 6, TaskStates: task("dead", started, endedWith(0))},
+		}, "worked", true},
+		{"the one that did the work, although it was created last", []nomadAllocation{
+			{ID: "worked", ClientStatus: "complete", CreateIndex: 7, ModifyIndex: 8, TaskStates: task("dead", started, endedWith(0))},
+			{ID: "refused", ClientStatus: "failed", CreateIndex: 2, ModifyIndex: 9, TaskStates: task("dead", started, endedWith(125))},
+		}, "worked", true},
+		{"the lost one that did the work, while the next one starts", []nomadAllocation{
+			{ID: "next", ClientStatus: "running", CreateIndex: 5, ModifyIndex: 9, TaskStates: task("running", started)},
+			{ID: "lost", ClientStatus: "lost", CreateIndex: 2, ModifyIndex: 6, TaskStates: task("running", started)},
+		}, "lost", false},
+		{"the one that did the work has ended, while the next one waits", []nomadAllocation{
+			{ID: "worked", ClientStatus: "complete", CreateIndex: 2, ModifyIndex: 6, TaskStates: task("dead", started, endedWith(0))},
+			{ID: "next", ClientStatus: "pending", CreateIndex: 5, ModifyIndex: 9},
+		}, "worked", false},
+		{"the one whose task was started again in place and refused", []nomadAllocation{
+			{ID: "refused", ClientStatus: "failed", CreateIndex: 1, ModifyIndex: 9, TaskStates: task("dead", started, endedWith(125))},
+			{ID: "worked", ClientStatus: "failed", CreateIndex: 2, ModifyIndex: 6, TaskStates: task("dead", started, started, endedWith(125))},
+		}, "worked", true},
+		{"one that started, not one that never did", []nomadAllocation{
+			{ID: "never", ClientStatus: "complete", CreateIndex: 2, ModifyIndex: 6},
+			{ID: "started", ClientStatus: "failed", CreateIndex: 5, ModifyIndex: 5, TaskStates: task("dead", started, endedWith(125))},
+			{ID: "never either", ClientStatus: "complete", CreateIndex: 7, ModifyIndex: 9},
+		}, "started", true},
+		{"a workload that itself ended with 125, not the refused start after it", []nomadAllocation{
+			{ID: "refused", ClientStatus: "failed", CreateIndex: 5, ModifyIndex: 9, TaskStates: task("dead", started, endedWith(125))},
+			{ID: "worked", ClientStatus: "failed", CreateIndex: 2, ModifyIndex: 6, TaskStates: task("dead", started, endedWith(125))},
+		}, "worked", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			selected, othersEnded, ok := currentLifecycleProjectionPolicy{}.selectAllocation(tc.allocations)
-			if !ok || selected.ID != tc.wantID || othersEnded != tc.wantOthersEnded {
-				t.Fatalf("selected %+v, othersEnded=%v, ok=%v; want %q, othersEnded=%v", selected, othersEnded, ok, tc.wantID, tc.wantOthersEnded)
+			for range tc.allocations {
+				// The order of Nomad's list decides nothing.
+				tc.allocations = append(tc.allocations[1:], tc.allocations[0])
+				var modifiedAt uint64
+				for _, allocation := range tc.allocations {
+					modifiedAt = max(modifiedAt, allocation.ModifyIndex)
+				}
+				projected := currentLifecycleProjectionPolicy{}.projectAllocations(tc.allocations)
+				if projected == nil || projected.ID != tc.wantID || projected.allEnded != tc.wantAllEnded || projected.modifiedAt != modifiedAt {
+					t.Fatalf("projected %+v; want %q, all ended=%v, modified at %d", projected, tc.wantID, tc.wantAllEnded, modifiedAt)
+				}
 			}
 		})
 	}
-	if selected, othersEnded, ok := (currentLifecycleProjectionPolicy{}).selectAllocation(nil); ok || othersEnded || selected.ID != "" {
-		t.Fatalf("no allocation: selected %+v, othersEnded=%v, ok=%v", selected, othersEnded, ok)
+	if projected := (currentLifecycleProjectionPolicy{}).projectAllocations(nil); projected != nil {
+		t.Fatalf("no allocation: projected %+v", projected)
 	}
 }

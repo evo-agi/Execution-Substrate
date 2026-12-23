@@ -1758,10 +1758,11 @@ Successful response is `200` JSON with these current fields:
   private keys, API keys, proof secrets, secret payloads, lease IDs, or lease
   durations.
 - If the job exists but no allocation is yet selected, status still succeeds with `status = "submitted"`.
-- While an allocation of the run has not ended (section 12), status returns `status = "running"`.
+- While Nomad shows an allocation of the run and the run is not over (section 12), status returns `status = "running"`.
 - Once the run is over (section 12), status returns `status = "terminal"`.
 - Failed workloads still return `200`; failure is expressed through terminal state plus `exit_code` when available. A status that is not terminal has no `exit_code`.
-- `exit_code` `125` says that the runtime started the run's container again and that this start ran nothing (section 12A), unless the workload itself exited with `125`.
+- `exit_code` `125` says that the runtime started the run's container again, that this start ran nothing (section 12A), and that Nomad does not know how the start before it ended, unless the workload itself exited with `125`.
+- `exit_code` `123` says that the run's first start came too late and ran nothing (section 12A), unless the workload itself exited with `123`.
 - ES must not synthesize richer lifecycle phases than the current Nomad-backed projection exposes.
 - `outcome_evidence` is an additive read-only descriptor for the status observation ES just served. In the current slice its `source` is `nomad`; its `observation` label is one of `nomad_job_projection`, `nomad_projected_allocation`, or `nomad_task_state_projection`; its nested `lifecycle_projection` repeats the opaque status read token; and `provider_terminal_observed` says whether this status read observed a terminal provider state.
 - `outcome_evidence` remains bounded evidence/projection; current labels are
@@ -1860,9 +1861,9 @@ Current shape:
 **Bounded slice contract**
 
 - Status is intentionally minimal.
-- Projected-allocation list and allocation-detail responses use the 256 KiB
-  one-document compatible JSON boundary. Unknown provider fields remain
-  accepted; non-success bodies are not read for diagnostics.
+- The projected-allocation list response uses the 256 KiB one-document
+  compatible JSON boundary. Unknown provider fields remain accepted;
+  non-success bodies are not read for diagnostics.
 - Job lookup remains explicitly unbounded but exactly one compatible JSON
   document. The caller environment comes from a `:prepare` or `:submit`
   request body of at most 256 KiB, but Nomad's job summary echoes `Task.Env`
@@ -2330,20 +2331,22 @@ Successful response is `200` JSON with these fields:
 
 **Observed current contract**
 
-- An allocation has ended when Nomad reports its client status as `complete` or `failed`, or its task as `dead`. The client statuses `lost` and `unknown` are not an end: Nomad has no contact with the client that runs the allocation, the workload may still be running, and the client reports how it ended once it is back.
-- A run is over when every one of its allocations has ended. Nomad reports a job as `dead` as soon as it accepts a stop, so the job's status decides only for a run that has no allocation.
-- ES uses one explicit internal projected-allocation policy that selects one allocation for detailed status/log lookup: an allocation that has not ended before one that has, and then the latest by `ModifyIndex`.
+- An allocation has ended when Nomad reports its client status as `complete` or `failed`, or its task as `dead`, and Nomad saw its task end. Nomad did not see that when it started the task and reports no termination of it after its last start, or reports one with exit code `0` and an error other than out of memory. It then lost its connection to Docker, and the workload may still be running.
+- The client statuses `lost` and `unknown` are not an end either: Nomad has no contact with the client that runs the allocation, the workload may still be running, and the client reports how it ended once it is back.
+- A run is over when its job is `dead` and every one of its allocations has ended. It takes both: Nomad reports a job as `dead` as soon as it accepts a stop, while the workload can still run, and Nomad can still place an allocation while the job is not `dead`. ES reads the job before the allocations, because Nomad places none for a job that is `dead`.
+- ES uses one explicit internal projected-allocation policy that selects one allocation for detailed status/log lookup: the one that holds the run's one start, which is a start that the runtime supervisor did not refuse (section 12A), however late Nomad changed another one. When that does not name one allocation, ES takes the one created first of those that started, and when none started, the one created last.
 
-**Current contract invariant**
+**Current contract invariants**
 
 - Current logs and detailed status fields are derived from that selected allocation.
 - Status, logs and result use the same rule for when a run is over, and ES retains no result before.
-- A run whose client does not come back stays `running` until Nomad removes the job; after that, ES answers `execution_not_found`.
+- Nomad removes the allocations of a stopped job before the job itself, also one that had not ended. So when Nomad shows no allocation that holds the run's one start, ES looks into the run's folder before it calls the run over. When the supervisor recorded a start there and no end, the workload may still be running, and ES answers `execution_not_found`, as it does once Nomad has removed the job. When ES cannot read the folder, it answers `execution_runtime_unavailable`.
+- A run whose client does not come back, or whose task's end Nomad did not see, stays `running` until Nomad removes it, also when its workload has ended since. Nomad removes only a job that is `dead`, so the caller must cancel a run that still waits for its client. After that, ES answers `execution_not_found`.
 - That allocation-selection rule does not define public `lifecycle_projection.revision` semantics or a scheduler ordering promise.
 
 **Bounded slice contract**
 
-- This rule is valid only because a run's workload starts at most once (section 12A), so at most one of its allocations ran it. When every allocation has ended, the latest can be one that ran nothing.
+- This rule is valid only because a run's workload starts at most once (section 12A), so at most one of its allocations ran it.
 - It is not a general multi-allocation lifecycle model.
 
 **Reopened lifecycle seam**
@@ -2358,13 +2361,15 @@ Successful response is `200` JSON with these fields:
 - The runtime can start that container again without asking ES, although ES's jobs set restart and reschedule attempts to `0`. Nomad does so when its host lost power and it cannot attach to the container again, when it replaces an allocation whose client it lost contact with, and when an operator restarts or stops the allocation.
 - The runtime supervisor, the container's first process, therefore records the start before it changes anything of the run: it creates the empty file `run-started` in the run's `platform` folder, which the workload cannot write, and syncs the file and the folder to stable storage. Only then does it prepare the run's folders and start the workload.
 - When something already has that name, the supervisor starts nothing, changes nothing the first start left behind, and exits with code `125`.
-- When it cannot create or sync the file, it starts nothing and exits with code `1`.
+- A run can start only within one hour of its admission. Nomad can hold a job for much longer until a client can run it, and nothing sees a revocation in between. The supervisor compares the host's clock with the modification time of its own program, which ES writes for each run before the last trust check of the admission. When more than an hour has passed, or the clock is more than a minute behind that time, it starts nothing and exits with code `123`. It has recorded the start by then, so the run never starts later.
+- When it cannot create or sync the file, or read that time, it starts nothing and exits with code `1`. The file can exist all the same, and a later start then exits with `125` although the workload never ran.
+- ES syncs every file and folder it staged for the run to stable storage before it hands the run to Nomad, so a start after a power cut finds its inputs whole.
 
 **What this contract does not imply**
 
-- Exit code `125` does not say how the first start ended, and a workload can exit with `125` itself.
+- Exit code `125` does not say how the first start ended, and a workload can exit with `123` or `125` itself.
 - A start that ended after the file was written and before the workload started, for example in a power cut, also used up the run. To run the workload then, submit a new run, which ES admits anew.
-- It sets no limit on the time between a run's admission and its first start: Nomad can hold a job until a client can run it.
+- The hour limits when a run can start. It stops no run that has started.
 - It does not cover a run that an ES without this rule submitted.
 
 ## 13. Failure and status-code matrix
@@ -2391,10 +2396,10 @@ Successful response is `200` JSON with these fields:
 | Result not ready | `result` | `409` | JSON | `result_unavailable` |
 | Terminal execution has no retained result bundle | `result` | `404` | JSON | `result_not_found` |
 | Aggregate artifact evidence unavailable after registration | `:prepare`, `:submit` | `503` | JSON | `artifact_evidence_unavailable` |
-| Nomad unavailable or malformed runtime response | `status`, `logs`, `result` when it still needs terminal lookup, `cancel`, and submit runtime path | `503` | JSON | `execution_runtime_unavailable` or `submission_failed` depending on operation |
+| Nomad unavailable or malformed runtime response, or a run folder ES needs and cannot read (section 12) | `status`, `logs`, `result` when it still needs terminal lookup, `cancel`, and submit runtime path | `503` | JSON | `execution_runtime_unavailable` or `submission_failed` depending on operation |
 | Workload failure reflected in status | `status` | `200` | JSON | failure is expressed in Nomad-derived fields, not a separate HTTP error |
 
-`execution_not_found` is a lifecycle observation absence on the current Nomad-backed lookup for the supplied `run_id`, or the same answer to a caller that is not the run's submitter (section 4, run submitter). It is not a producer declaration incompatibility and not, by itself, a submit-readiness or substrate-health result.
+`execution_not_found` is a lifecycle observation absence on the current Nomad-backed lookup for the supplied `run_id`, or the same answer to a caller that is not the run's submitter (section 4, run submitter), or the answer for a run that Nomad no longer shows and that is not known to have ended (section 12). It is not a producer declaration incompatibility and not, by itself, a submit-readiness or substrate-health result.
 
 ## 14. Runtime identity and lifecycle edge
 

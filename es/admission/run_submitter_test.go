@@ -411,17 +411,15 @@ func TestRetainedResultRecordOfTheEmptySubmitterIsNotServedWithoutACaller(t *tes
 // is served the retained result after Nomad removed the job, without Nomad,
 // and another caller then gets execution_not_found.
 func TestStatusAndLogsRetainTheResultForTheCheckedSubmitter(t *testing.T) {
-	const terminalAllocation = `{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`
 	for _, test := range []struct {
 		name        string
 		route       string
 		allocations string
-		allocation  string
 	}{
-		{"status of a finished task", "status", `[{"ID":"alloc-1","ModifyIndex":1}]`, terminalAllocation},
-		{"status of a dead job with no allocation left", "status", `[]`, ""},
-		{"status of a terminal allocation without the task's state", "status", `[{"ID":"alloc-1","ModifyIndex":1}]`, `{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{}}`},
-		{"logs of a finished task", "logs", `[{"ID":"alloc-1","ModifyIndex":1}]`, terminalAllocation},
+		{"status of a finished task", "status", `[{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":1,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0}]}}}]`},
+		{"status of a dead job with no allocation left", "status", `[]`},
+		{"status of a terminal allocation without the task's state", "status", `[{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":1,"TaskStates":{}}]`},
+		{"logs of a finished task", "logs", `[{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":1,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0}]}}}]`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			service, locator, _ := newResultTestService(t)
@@ -445,8 +443,6 @@ func TestStatusAndLogsRetainTheResultForTheCheckedSubmitter(t *testing.T) {
 					_, _ = w.Write([]byte(`{"ID":"exec-` + locator.RunID + `","Status":"dead",` + testSubmitterJobMeta + `}`))
 				case r.URL.Path == "/v1/job/exec-"+locator.RunID+"/allocations":
 					_, _ = w.Write([]byte(test.allocations))
-				case r.URL.Path == "/v1/allocation/alloc-1" && test.allocation != "":
-					_, _ = w.Write([]byte(test.allocation))
 				case r.URL.Path == "/v1/client/fs/logs/alloc-1" && test.route == "logs":
 					_, _ = w.Write([]byte("logs\n"))
 				default:

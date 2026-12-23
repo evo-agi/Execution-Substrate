@@ -1799,6 +1799,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 				"es/admission/results.go:Service.readRetainedResultPair":           1,
 				"es/admission/results.go:Service.reconcileRetainedResultArtifacts": 1,
 				"es/admission/results.go:Service.retainTerminalResultWithHooks":    1,
+				"es/admission/results.go:Service.startedWithoutEnd":                1,
 				"es/admission/submit.go:Service.Submit":                            1,
 			},
 		},
@@ -1817,6 +1818,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			functionName: "openStagingTreeFromQualifiedRoot",
 			want: map[string]int{
 				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
+				"es/admission/results.go:Service.startedWithoutEnd":             1,
 				"es/admission/staging_custody.go:openStagingTree":               1,
 			},
 		},
@@ -1877,7 +1879,10 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			label:        "qualified staging descriptor duplication",
 			receiverName: "qualifiedExecutionRoots",
 			functionName: "duplicateStagingQualifiedDirectory",
-			want:         map[string]int{"es/admission/results.go:Service.retainTerminalResultWithHooks": 1},
+			want: map[string]int{
+				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
+				"es/admission/results.go:Service.startedWithoutEnd":             1,
+			},
 		},
 		{
 			label:        "qualified results descriptor duplication",
@@ -9008,6 +9013,7 @@ es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot->call-throu
 es/admission/staging_custody.go:stagingCustody.ensureDirectory->call-through-beforeStagingChildRegistrationStatForTest 1
 es/admission/staging_custody.go:stagingCustody.ensureDirectory->reviewed-package-global.beforeStagingChildRegistrationStatForTest 2
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->call-through-beforeStagingHandoffValidationForTest 1
+es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->call-through-syncDirectory 2
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->reviewed-package-global.beforeStagingHandoffValidationForTest 2
 es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode->call-through-afterCreate 1
 es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode->call-through-beforeStagingChildRegistrationStatForTest 1
@@ -11038,7 +11044,7 @@ func TestResourceAndFilesystemCustodySourceGuardrails(t *testing.T) {
 	)
 	lifecycleSource := mustReadAdmissionSource(t, "lifecycle.go")
 	assertAdmissionFoundationContainsAll(t, "terminal result attempt remains independent", lifecycleSource,
-		"s.maybeRetainTerminalResult(locator, submitter, allocation)",
+		"s.maybeRetainTerminalResult(locator, submitter)",
 	)
 	assertAdmissionFoundationOmitsAll(t, "lifecycle cannot mutate staging", lifecycleSource,
 		"maybeCleanupSuccessfulStageRoot", "representsUnambiguousSuccessfulCompletion", "openClaimedStagingCustody", "custody.cleanup()", "StagingRootDir",
@@ -11775,9 +11781,7 @@ func TestLifecycleProjectionAndCancelReceiptsHideNomadIdentifiers(t *testing.T) 
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef":
 				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,"Meta":{"` + runSubmitterMetaKey + `":"` + testGrantCaller + `","execution_substrate.authority_handoff.schema":"v1","execution_substrate.authority_handoff.runtime_profile":"static-script/default","execution_substrate.authority_handoff.workload_zone_vault_config_digest":"` + testWorkloadZoneVaultConfigDigest + `"},"TaskGroups":[{"Tasks":[{"Name":"task","Env":{"EXEC_WORKLOAD_IDENTITY_ENDPOINT":"unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint","VAULT_ADDR":"https://vault.internal:8200","EXEC_WORKLOAD_VAULT_AUTH_MODE":"vault_identity_jwt","EXEC_WORKLOAD_VAULT_AUTH_MOUNT":"jwt","EXEC_WORKLOAD_VAULT_AUTH_ROLE":"execution","EXEC_WORKLOAD_VAULT_JWT_AUDIENCE":"vault"}}]}]}`))
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef/allocations":
-				_, _ = w.Write([]byte(`[{"ID":"alloc-new","ModifyIndex":20}]`))
-			case r.Method == http.MethodGet && r.URL.Path == "/v1/allocation/alloc-new":
-				_, _ = w.Write([]byte(`{"ID":"alloc-new","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":7}]}}}`))
+				_, _ = w.Write([]byte(`[{"ID":"alloc-new","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":7}]}}}]`))
 			case r.Method == http.MethodDelete && r.URL.Path == "/v1/job/exec-run-0123456789abcdef":
 				_, _ = w.Write([]byte(`{"EvalID":"eval-1"}`))
 			default:
@@ -11843,9 +11847,7 @@ func TestLifecycleProjectionRevisionIsOpaqueNomadReadCoordinationOnly(t *testing
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef":
 				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":42,` + testSubmitterJobMeta + `}`))
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef/allocations":
-				_, _ = w.Write([]byte(`[{"ID":"alloc-c2-latest","ModifyIndex":314}]`))
-			case r.Method == http.MethodGet && r.URL.Path == "/v1/allocation/alloc-c2-latest":
-				_, _ = w.Write([]byte(`{"ID":"alloc-c2-latest","ClientStatus":"running","ModifyIndex":2718,"TaskStates":{"task":{"State":"running"}}}`))
+				_, _ = w.Write([]byte(`[{"ID":"alloc-c2-latest","ClientStatus":"running","ModifyIndex":2718,"TaskStates":{"task":{"State":"running"}}}]`))
 			default:
 				t.Fatalf("unexpected nomad request %s %q", r.Method, r.URL.Path)
 			}

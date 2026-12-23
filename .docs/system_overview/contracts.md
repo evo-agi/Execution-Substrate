@@ -1083,9 +1083,8 @@ Current successful response shapes:
 - The three governed result-retention failures use only
   `es result retention failed run_id=%s` and the validated public run ID. This
   is a finite call-site contract, not process-wide log noninterference.
-- Nomad Submit registration, projected-allocation list, and allocation-detail
-  JSON are limited to 256 KiB and exactly one compatible JSON document. Unknown
-  provider fields remain accepted. Known oversized bodies are refused before
+- Nomad Submit registration and projected-allocation list JSON are limited to
+  256 KiB and exactly one compatible JSON document. Unknown provider fields remain accepted. Known oversized bodies are refused before
   reading, unknown/chunked bodies use a limit-plus-one read, exact equality is
   accepted, and non-success bodies are not consumed as diagnostics.
 - Nomad job lookup remains explicitly unbounded but one-document because the
@@ -1153,8 +1152,8 @@ Current successful response shapes:
   - ES may include `authority_handoff` in status from submitted runtime handoff metadata/environment, but that fact remains read-only runtime handoff evidence and is not lifecycle state
   - logs are stdout-only for task `task`
   - result bundles are retained opaque output artifacts keyed by `run_id`, not lifecycle-state records
-  - ES uses one explicit projected-allocation policy, and a run is `terminal` only once every one of its allocations has ended: an allocation that Nomad reports `lost` has not (`.docs/execution_lifecycle/contracts.md` section 12)
-  - a run's workload starts at most once, also when Nomad starts the run's container again (`.docs/execution_lifecycle/contracts.md` section 12A)
+  - ES uses one explicit projected-allocation policy, and a run is `terminal` only once its job is `dead` and every one of its allocations has ended: an allocation that Nomad reports `lost`, or whose task it lost sight of, has not (`.docs/execution_lifecycle/contracts.md` section 12)
+  - a run's workload starts at most once, also when Nomad starts the run's container again, and not later than an hour after ES admitted the run (`.docs/execution_lifecycle/contracts.md` section 12A)
 
 ### Ownership boundary
 

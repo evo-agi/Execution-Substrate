@@ -67,7 +67,7 @@ func TestGovernedResultRetentionLogsContainOnlyValidatedRunID(t *testing.T) {
 	if _, publicErr := newService().Result(testCallerContext(), runID); publicErr == nil || publicErr.Code != codeResultUnavailable {
 		t.Fatalf("result did not preserve unavailable mapping: %+v", publicErr)
 	}
-	newService().maybeRetainTerminalResult(newExecutionLocatorFromRunID(runID), testRunSubmitter, terminalSuccessAllocation())
+	newService().maybeRetainTerminalResult(newExecutionLocatorFromRunID(runID), testRunSubmitter)
 
 	wantLine := "es result retention failed run_id=" + runID
 	lines := strings.Split(strings.TrimSpace(captured.String()), "\n")
@@ -503,7 +503,7 @@ func TestResultPublicationConflictRetainsStageRoot(t *testing.T) {
 	}
 	writeRetainedResultBundleBytes(t, service, locator, []byte("invalid final"))
 
-	service.maybeRetainTerminalResult(locator, testRunSubmitter, terminalSuccessAllocation())
+	service.maybeRetainTerminalResult(locator, testRunSubmitter)
 
 	if _, err := os.Stat(layout.stageRootDir); err != nil {
 		t.Fatal("invalid existing final changed retained staging")
@@ -999,9 +999,7 @@ func TestRetainedResultReviewRepeatedTerminalObservationsReuseAuthenticatedPair(
 		case "/v1/job/exec-run-0123456789abcdef":
 			_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead",` + testSubmitterJobMeta + `}`))
 		case "/v1/job/exec-run-0123456789abcdef/allocations":
-			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
-		case "/v1/allocation/alloc-1":
-			_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`))
+			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":1,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0}]}}}]`))
 		case "/v1/client/fs/logs/alloc-1":
 			_, _ = w.Write([]byte("synthetic logs\n"))
 		default:
@@ -1748,9 +1746,7 @@ func TestResultReturnsNotFoundForTerminalExecutionWithoutOutput(t *testing.T) {
 		case "/v1/job/exec-run-0123456789abcdef":
 			_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead",` + testSubmitterJobMeta + `}`))
 		case "/v1/job/exec-run-0123456789abcdef/allocations":
-			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
-		case "/v1/allocation/alloc-1":
-			_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`))
+			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":1,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0}]}}}]`))
 		default:
 			t.Fatalf("unexpected path %q", r.URL.Path)
 		}
@@ -1769,9 +1765,7 @@ func TestResultReturnsConflictBeforeTerminalExecution(t *testing.T) {
 		case "/v1/job/exec-run-0123456789abcdef":
 			_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running",` + testSubmitterJobMeta + `}`))
 		case "/v1/job/exec-run-0123456789abcdef/allocations":
-			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
-		case "/v1/allocation/alloc-1":
-			_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"running"}}}`))
+			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":1,"TaskStates":{"task":{"State":"running"}}}]`))
 		default:
 			t.Fatalf("unexpected path %q", r.URL.Path)
 		}
@@ -1984,8 +1978,8 @@ func TestIntegratedAuthenticatedRetentionPrivacyAndNoRepair(t *testing.T) {
 		wantCalls  int
 	}{
 		{"terminal_status_without_allocation", false, "status", 2},
-		{"terminal_allocation_status", true, "status", 3},
-		{"terminal_allocation_logs", true, "logs", 4},
+		{"terminal_allocation_status", true, "status", 2},
+		{"terminal_allocation_logs", true, "logs", 3},
 		{"terminal_result_attempt", false, "result", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2005,12 +1999,10 @@ func TestIntegratedAuthenticatedRetentionPrivacyAndNoRepair(t *testing.T) {
 						_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead","ModifyIndex":1,` + testSubmitterJobMeta + `}`))
 					case "/v1/job/exec-" + runID + "/allocations":
 						if tc.allocation {
-							_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":2}]`))
+							_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":2,"TaskStates":{"task":{"State":"dead"}}}]`))
 						} else {
 							_, _ = w.Write([]byte(`[]`))
 						}
-					case "/v1/allocation/alloc-1":
-						_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":2,"TaskStates":{"task":{"State":"dead"}}}`))
 					case "/v1/client/fs/logs/alloc-1":
 						_, _ = w.Write([]byte("synthetic-log-body"))
 					default:

@@ -165,7 +165,7 @@ var publicJSONOwners = map[string]reflect.Type{
 	"ErrorResponse":                       reflect.TypeOf(ErrorResponse{}),
 }
 
-// These 18 records freeze only the seven Nomad response/decode structs and
+// These 20 records freeze only the seven Nomad response/decode structs and
 // fields current production consumes. Compatible unknown provider fields are
 // intentionally accepted by behavior below.
 var providerJSONFieldRecords = []jsonFieldRecord{
@@ -180,6 +180,7 @@ var providerJSONFieldRecords = []jsonFieldRecord{
 	{"nomadJobTask", "Env", "map[string]string", "Env", "Env", false, ""},
 	{"nomadAllocation", "ID", "string", "ID", "ID", false, ""},
 	{"nomadAllocation", "ClientStatus", "string", "ClientStatus", "ClientStatus", false, ""},
+	{"nomadAllocation", "CreateIndex", "uint64", "CreateIndex", "CreateIndex", false, ""},
 	{"nomadAllocation", "ModifyIndex", "uint64", "ModifyIndex", "ModifyIndex", false, ""},
 	{"nomadAllocation", "TaskStates", "map[string]admission.nomadTaskState", "TaskStates", "TaskStates", false, "nomadTaskState"},
 	{"nomadTaskState", "State", "string", "State", "State", false, ""},
@@ -187,6 +188,7 @@ var providerJSONFieldRecords = []jsonFieldRecord{
 	{"nomadTaskState", "Events", "[]admission.nomadTaskEvent", "Events", "Events", false, "nomadTaskEvent"},
 	{"nomadTaskEvent", "Type", "string", "Type", "Type", false, ""},
 	{"nomadTaskEvent", "ExitCode", "int", "ExitCode", "ExitCode", false, ""},
+	{"nomadTaskEvent", "Details", "map[string]string", "Details", "Details", false, ""},
 }
 
 var providerJSONOwners = map[string]reflect.Type{
@@ -207,11 +209,11 @@ func TestCompactPublicJSONFieldInventory(t *testing.T) {
 }
 
 func TestCompactProviderJSONFieldInventory(t *testing.T) {
-	if len(providerJSONFieldRecords) != 18 {
-		t.Fatalf("Nomad provider field record count = %d, want 18", len(providerJSONFieldRecords))
+	if len(providerJSONFieldRecords) != 20 {
+		t.Fatalf("Nomad provider field record count = %d, want 20", len(providerJSONFieldRecords))
 	}
-	if got := len(publicJSONFieldRecords) + len(providerJSONFieldRecords); got != 97 {
-		t.Fatalf("direct semantic field record count = %d, want 97", got)
+	if got := len(publicJSONFieldRecords) + len(providerJSONFieldRecords); got != 99 {
+		t.Fatalf("direct semantic field record count = %d, want 99", got)
 	}
 	assertJSONFieldInventory(t, providerJSONFieldRecords, providerJSONOwners)
 }

@@ -1,28 +1,45 @@
 package admission
 
-import "sort"
-
 // currentLifecycleProjectionPolicy keeps the current bounded Nomad-backed
 // lifecycle rules explicit in one place instead of letting them drift through
 // ad hoc helpers.
 type currentLifecycleProjectionPolicy struct{}
 
-// selectAllocation picks the allocation that status, logs and result answer
-// from. A run can have more than one: Nomad places a new allocation when it
-// lost contact with the client that runs the first, although ES's jobs allow
-// no reschedule. An allocation that has not ended goes before one that has,
-// and then the most recently modified one goes first. othersEnded says that
-// every allocation except the selected one has ended.
-func (currentLifecycleProjectionPolicy) selectAllocation(allocations []nomadAllocation) (selected nomadAllocation, othersEnded bool, ok bool) {
+// projectAllocations picks the allocation that status, logs and result answer
+// from; nil when there is none. A run can have more than one: Nomad places a
+// new allocation when it lost contact with the client that runs the first,
+// although ES's jobs allow no reschedule. The allocation that holds the run's
+// one start did the work, so it goes first, however late Nomad changed another
+// one. Two can seem to hold it while Nomad has not yet reported that the later
+// one was refused, and none seems to when the workload itself exited with the
+// code of a refusal: then the one created first of those that started did the
+// work. When none started, the one created last goes first.
+func (currentLifecycleProjectionPolicy) projectAllocations(allocations []nomadAllocation) *projectedAllocation {
 	if len(allocations) == 0 {
-		return nomadAllocation{}, false, false
+		return nil
 	}
-
-	sort.SliceStable(allocations, func(i, j int) bool {
-		if iEnded, jEnded := allocations[i].ended(), allocations[j].ended(); iEnded != jEnded {
-			return jEnded
+	projected := &projectedAllocation{nomadAllocation: allocations[0], allEnded: true}
+	for _, allocation := range allocations {
+		if allocation.answersBefore(projected.nomadAllocation) {
+			projected.nomadAllocation = allocation
 		}
-		return allocations[i].ModifyIndex > allocations[j].ModifyIndex
-	})
-	return allocations[0], len(allocations) == 1 || allocations[1].ended(), true
+		projected.allEnded = projected.allEnded && allocation.ended()
+		projected.modifiedAt = max(projected.modifiedAt, allocation.ModifyIndex)
+	}
+	return projected
+}
+
+func (allocation nomadAllocation) answersBefore(other nomadAllocation) bool {
+	if has := allocation.hasTheStart(); has != other.hasTheStart() {
+		return has
+	}
+	started, _ := allocation.starts()
+	otherStarted, _ := other.starts()
+	if (started > 0) != (otherStarted > 0) {
+		return started > 0
+	}
+	if started > 0 {
+		return allocation.CreateIndex < other.CreateIndex
+	}
+	return allocation.CreateIndex > other.CreateIndex
 }

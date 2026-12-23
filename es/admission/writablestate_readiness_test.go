@@ -644,30 +644,11 @@ func terminalNomadClient(t *testing.T, jobID string, clientStatus string, exitCo
 		case "/v1/job/" + jobID:
 			_, _ = w.Write([]byte(`{"ID":"` + jobID + `","Status":"dead",` + testSubmitterJobMeta + `}`))
 		case "/v1/job/" + jobID + "/allocations":
-			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
-		case "/v1/allocation/alloc-1":
-			_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"` + clientStatus + `","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":` + exitCodeString(exitCode) + `}]}}}`))
+			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"` + clientStatus + `","ModifyIndex":1,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":` + exitCodeString(exitCode) + `}]}}}]`))
 		default:
 			t.Fatalf("unexpected path %q", r.URL.Path)
 		}
 	}))
-}
-
-func terminalSuccessAllocation() *projectedAllocation {
-	return &projectedAllocation{
-		nomadAllocation: nomadAllocation{
-			ClientStatus: "complete",
-			TaskStates: map[string]nomadTaskState{
-				nomadTaskName: {
-					State: "dead",
-					Events: []nomadTaskEvent{
-						{Type: "Terminated", ExitCode: 0},
-					},
-				},
-			},
-		},
-		runEnded: true,
-	}
 }
 
 func mkdirWithMode(t *testing.T, path string, mode os.FileMode) {

@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	"execution-substrate/es/internal/runstart"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -63,21 +65,11 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 		return ExecutionResultBundle{}, retainedErr
 	}
 
-	allocation, err := s.nomadClient.fetchProjectedAllocation(ctx, locator.JobID())
+	_, over, err := s.observeRun(ctx, locator, job)
 	if err != nil {
-		if err.Status == http.StatusConflict {
-			return ExecutionResultBundle{}, resultUnavailableError("execution result is not available yet")
-		}
 		return ExecutionResultBundle{}, err
 	}
-
-	// A job is dead as soon as Nomad accepts its stop, so the job's status
-	// decides only for a run that Nomad never placed.
-	terminal := strings.TrimSpace(job.Status) == "dead"
-	if allocation != nil {
-		terminal = allocation.runEnded
-	}
-	if !terminal {
+	if !over {
 		return ExecutionResultBundle{}, resultUnavailableError("execution is not terminal")
 	}
 
@@ -102,10 +94,56 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 	return bundle, nil
 }
 
-func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter runSubmitter, allocation *projectedAllocation) {
-	if !allocation.runEnded {
-		return
+// startedWithoutEnd reports whether the run's supervisor recorded a start in
+// the run's platform folder and no end: it writes the ownership-normalization
+// marker only after the workload has ended.
+func (s *Service) startedWithoutEnd(locator executionLocator) (bool, error) {
+	roots, err := qualifyExecutionRoots(s.cfg.Execution.StagingRootDir, s.cfg.Execution.ResultsRootDir, nil)
+	if err != nil {
+		return false, err
 	}
+	defer roots.close()
+	if !roots.staging.observed() {
+		return false, nil
+	}
+	stagingRoot, err := roots.duplicateStagingQualifiedDirectory()
+	if err != nil {
+		return false, err
+	}
+	stageTree, err := openStagingTreeFromQualifiedRoot(stagingRoot, locator.RunID)
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer stageTree.close()
+	platformFD, err := stageTree.openDirectory(executionRunStageDirName + "/platform")
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(platformFD)
+	started, err := directoryContains(platformFD, runstart.FileName)
+	if err != nil || !started {
+		return false, err
+	}
+	ended, err := directoryContains(platformFD, ownershipNormalizationMarkerName)
+	return !ended, err
+}
+
+func directoryContains(directoryFD int, name string) (bool, error) {
+	var stat unix.Stat_t
+	err := unix.Fstatat(directoryFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter runSubmitter) {
 	if _, err := s.retainTerminalResult(locator, submitter); err != nil {
 		log.Printf("es result retention failed run_id=%s", locator.RunID)
 	}

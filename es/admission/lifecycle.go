@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"execution-substrate/es/internal/runstart"
 )
 
 const nomadTaskName = "task"
@@ -39,11 +41,12 @@ type nomadJobTask struct {
 	Env  map[string]string `json:"Env"`
 }
 
-// nomadAllocation is one allocation of a job, as Nomad answers it alone and in
-// the job's list of allocations.
+// nomadAllocation is one allocation of a job, as Nomad answers it in the job's
+// list of allocations.
 type nomadAllocation struct {
 	ID           string                    `json:"ID"`
 	ClientStatus string                    `json:"ClientStatus"`
+	CreateIndex  uint64                    `json:"CreateIndex"`
 	ModifyIndex  uint64                    `json:"ModifyIndex"`
 	TaskStates   map[string]nomadTaskState `json:"TaskStates"`
 }
@@ -52,9 +55,11 @@ type nomadAllocation struct {
 // from.
 type projectedAllocation struct {
 	nomadAllocation
-	// runEnded says that the run is over: this allocation and every other
-	// allocation of the run have ended.
-	runEnded bool
+	// allEnded says that this allocation and every other allocation that Nomad
+	// shows for the run have ended.
+	allEnded bool
+	// modifiedAt is the latest ModifyIndex of all of the run's allocations.
+	modifiedAt uint64
 }
 
 type nomadTaskState struct {
@@ -64,17 +69,48 @@ type nomadTaskState struct {
 }
 
 type nomadTaskEvent struct {
-	Type     string `json:"Type"`
-	ExitCode int    `json:"ExitCode"`
+	Type     string            `json:"Type"`
+	ExitCode int               `json:"ExitCode"`
+	Details  map[string]string `json:"Details"`
 }
 
-func (s nomadTaskState) exitCode() (int, bool) {
-	for i := len(s.Events) - 1; i >= 0; i-- {
-		if s.Events[i].Type == "Terminated" {
-			return s.Events[i].ExitCode, true
+// exitCode returns the exit code of the last end that Nomad saw. When Nomad
+// started the task again and the supervisor refused that start, the code of the
+// start before says how the run ended, and the refusal's says nothing.
+func (s nomadTaskState) exitCode() (code int, known bool) {
+	for _, event := range s.Events {
+		if event.showsAnEnd() && !(known && event.ExitCode == runstart.StartedAgainExit) {
+			code, known = event.ExitCode, true
 		}
 	}
-	return 0, false
+	return code, known
+}
+
+// endSeen reports whether Nomad saw the end of the task's last start; also true
+// when the task never started.
+func (s nomadTaskState) endSeen() bool {
+	seen := true
+	for _, event := range s.Events {
+		switch event.Type {
+		case "Started":
+			seen = false
+		case "Terminated":
+			seen = event.showsAnEnd()
+		}
+	}
+	return seen
+}
+
+// showsAnEnd reports whether Nomad saw the task end when it recorded the event.
+// Nomad did not when it lost its connection to Docker, for one because the
+// Docker daemon died. It then gives the task up as if it had ended, without a
+// termination or with one that has exit code 0 and the error it met, and never
+// corrects that, while the workload can run on. A task that ended with 0 after
+// the kernel killed one of its processes for memory has an error too, but did
+// end.
+func (e nomadTaskEvent) showsAnEnd() bool {
+	return e.Type == "Terminated" &&
+		(e.ExitCode != 0 || e.Details["exit_message"] == "" || e.Details["oom_killed"] == "true")
 }
 
 func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResult, *Error) {
@@ -105,29 +141,24 @@ func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResu
 		result.AuthorityHandoff = authorityHandoff
 	}
 
-	allocation, err := s.nomadClient.fetchProjectedAllocation(ctx, locator.JobID())
+	allocation, over, err := s.observeRun(ctx, locator, job)
 	if err != nil {
 		return ExecutionStatusResult{}, err
 	}
+	if over {
+		result.Terminal = true
+		result.Status = executionLifecycleStatusTerminal
+		s.maybeRetainTerminalResult(locator, submitter)
+	}
 	if allocation == nil {
-		result.Terminal = strings.TrimSpace(job.Status) == "dead"
-		if result.Terminal {
-			result.Status = executionLifecycleStatusTerminal
-			if _, retainErr := s.retainTerminalResult(locator, submitter); retainErr != nil {
-				log.Printf("es result retention failed run_id=%s", locator.RunID)
-			}
-		}
 		result.OutcomeEvidence = statusOutcomeEvidence(outcomeObservationNomadJobProjection, result.LifecycleProjection, result.Terminal)
 		return result, nil
 	}
-	result.LifecycleProjection = lifecycleProjectionFromNomad(job.ModifyIndex, allocation.ModifyIndex)
-
-	result.Status = executionLifecycleStatusRunning
-	result.Terminal = allocation.runEnded
-	if result.Terminal {
-		result.Status = executionLifecycleStatusTerminal
-		s.maybeRetainTerminalResult(locator, submitter, allocation)
+	if !over {
+		result.Status = executionLifecycleStatusRunning
 	}
+	result.LifecycleProjection = lifecycleProjectionFromNomad(job.ModifyIndex, allocation.modifiedAt)
+
 	observation := outcomeObservationNomadProjectedAllocation
 	if taskState, ok := allocation.TaskStates[nomadTaskName]; ok {
 		observation = outcomeObservationNomadTaskStateProjection
@@ -184,7 +215,7 @@ func (s *Service) Logs(ctx context.Context, runID string) (ExecutionLogsResult, 
 	}
 	submitter := runSubmitterFrom(ctx)
 
-	allocation, err := s.nomadClient.fetchProjectedAllocation(ctx, locator.JobID())
+	allocation, over, err := s.observeRun(ctx, locator, job)
 	if err != nil {
 		return ExecutionLogsResult{}, err
 	}
@@ -218,9 +249,11 @@ func (s *Service) Logs(ctx context.Context, runID string) (ExecutionLogsResult, 
 	if err != nil {
 		return ExecutionLogsResult{}, err
 	}
-	s.maybeRetainTerminalResult(locator, submitter, allocation)
+	if over {
+		s.maybeRetainTerminalResult(locator, submitter)
+	}
 	return ExecutionLogsResult{
-		OutcomeEvidence: logsOutcomeEvidence(allocation.runEnded),
+		OutcomeEvidence: logsOutcomeEvidence(over),
 		Payload:         logs,
 	}, nil
 }
@@ -261,17 +294,50 @@ func (s *Service) lifecycleRuntimeUnavailableError() *Error {
 	return nil
 }
 
+// starts returns how often Nomad started the allocation's task, and how many
+// of these starts the supervisor refused because the run had already had its
+// one start.
+func (allocation nomadAllocation) starts() (started int, refused int) {
+	for _, event := range allocation.TaskStates[nomadTaskName].Events {
+		switch {
+		case event.Type == "Started":
+			started++
+		case event.Type == "Terminated" && event.ExitCode == runstart.StartedAgainExit:
+			refused++
+		}
+	}
+	return started, refused
+}
+
+// hasTheStart reports whether one of the allocation's starts was the run's
+// one start, as far as Nomad shows.
+func (allocation nomadAllocation) hasTheStart() bool {
+	started, refused := allocation.starts()
+	return started > refused
+}
+
 // ended reports whether the allocation's workload has ended. The client status
 // "lost" or "unknown" does not say so: Nomad has no contact with the client
 // that runs the allocation, the workload may still be running, and the client
-// reports how it ended once it is back.
-func (allocation *nomadAllocation) ended() bool {
+// reports how it ended once it is back. Neither does any other status when Nomad
+// did not see the end of the task.
+func (allocation nomadAllocation) ended() bool {
+	if !allocation.TaskStates[nomadTaskName].endSeen() {
+		return false
+	}
 	switch strings.TrimSpace(allocation.ClientStatus) {
 	case "complete", "failed":
 		return true
 	default:
 		return strings.TrimSpace(allocation.TaskStates[nomadTaskName].State) == "dead"
 	}
+}
+
+// dead reports whether Nomad is done with the job: it was stopped, or nothing
+// of it is left to run or to place. A stopped job is dead at once, while its
+// workload can still run.
+func (job nomadJobSummary) dead() bool {
+	return strings.TrimSpace(job.Status) == "dead"
 }
 
 func (c *nomadClient) fetchJob(ctx context.Context, jobID string) (nomadJobSummary, *Error) {
@@ -295,6 +361,39 @@ func (c *nomadClient) fetchJob(ctx context.Context, jobID string) (nomadJobSumma
 	}
 }
 
+// observeRun reads the run's allocations, selects the one that status, logs and
+// result answer from, nil when Nomad has none, and says whether the run is
+// over: its job is dead and every allocation has ended. While the job is not
+// dead, Nomad can still place an allocation although every one it has shown has
+// ended. job is what Nomad answered about the job before this call, and it must
+// stay before: Nomad places no allocation for a dead job, so the allocations
+// read after it are all that the run will ever have.
+//
+// Nomad removes the allocations of a stopped job earlier than the job, also one
+// whose client was away and never said how the workload ended. So when Nomad
+// does not show the run's one start, the run's folder says whether it has had
+// one that is not known to have ended. The workload may still run then, and ES
+// answers as it does once Nomad has removed the job.
+func (s *Service) observeRun(ctx context.Context, locator executionLocator, job nomadJobSummary) (allocation *projectedAllocation, over bool, err *Error) {
+	allocation, err = s.nomadClient.fetchProjectedAllocation(ctx, locator.JobID())
+	if err != nil {
+		return nil, false, err
+	}
+	over = job.dead() && (allocation == nil || allocation.allEnded)
+	if !over || allocation != nil && allocation.hasTheStart() {
+		return allocation, over, nil
+	}
+	forgotten, readErr := s.startedWithoutEnd(locator)
+	if readErr != nil {
+		log.Printf("es run folder read failed run_id=%s", locator.RunID)
+		return nil, false, nomadUnavailableError("the run's folder could not be read: check the staging root and ask again")
+	}
+	if forgotten {
+		return nil, false, executionNotFoundError()
+	}
+	return allocation, true, nil
+}
+
 func (c *nomadClient) fetchProjectedAllocation(ctx context.Context, jobID string) (*projectedAllocation, *Error) {
 	response, err := c.get(ctx, "/v1/job/"+jobID+"/allocations", nil)
 	if err != nil {
@@ -310,22 +409,7 @@ func (c *nomadClient) fetchProjectedAllocation(ctx context.Context, jobID string
 	if err := decodeBoundedCompatibleJSONDocumentResponse(response, &payload); err != nil {
 		return nil, nomadUnavailableError("execution runtime returned an invalid allocation response")
 	}
-	selected, othersEnded, ok := currentLifecycleProjectionPolicy{}.selectAllocation(payload)
-	if !ok {
-		return nil, nil
-	}
-
-	detail, errResult := c.fetchAllocation(ctx, strings.TrimSpace(selected.ID))
-	if errResult != nil {
-		return nil, errResult
-	}
-	if selected.ModifyIndex > detail.ModifyIndex {
-		detail.ModifyIndex = selected.ModifyIndex
-	}
-	return &projectedAllocation{
-		nomadAllocation: detail,
-		runEnded:        othersEnded && detail.ended(),
-	}, nil
+	return currentLifecycleProjectionPolicy{}.projectAllocations(payload), nil
 }
 
 func lifecycleProjectionFromNomad(indices ...uint64) LifecycleProjection {
@@ -338,31 +422,6 @@ func lifecycleProjectionFromNomad(indices ...uint64) LifecycleProjection {
 	return LifecycleProjection{
 		Source:   lifecycleProjectionSourceNomad,
 		Revision: hex.EncodeToString(sum),
-	}
-}
-
-func (c *nomadClient) fetchAllocation(ctx context.Context, allocationID string) (nomadAllocation, *Error) {
-	response, err := c.get(ctx, "/v1/allocation/"+allocationID, nil)
-	if err != nil {
-		return nomadAllocation{}, nomadUnavailableError("execution runtime is unavailable")
-	}
-	defer response.Body.Close()
-
-	switch response.StatusCode {
-	case http.StatusOK:
-		var payload nomadAllocation
-		if err := decodeBoundedCompatibleJSONDocumentResponse(response, &payload); err != nil {
-			return nomadAllocation{}, nomadUnavailableError("execution runtime returned an invalid allocation response")
-		}
-		return payload, nil
-	case http.StatusNotFound:
-		return nomadAllocation{}, &Error{
-			Status:  http.StatusConflict,
-			Code:    codeLogsUnavailable,
-			Message: "execution allocation is not ready",
-		}
-	default:
-		return nomadAllocation{}, nomadUnavailableError(fmt.Sprintf("execution runtime returned status %d", response.StatusCode))
 	}
 }
 

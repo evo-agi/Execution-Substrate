@@ -307,7 +307,7 @@ This is intentionally not a general output platform. It does not create callback
   exists.
 - A run's workload starts at most once. Nomad can start the run's container again without asking ES, so the runtime supervisor, not the job's restart settings, enforces this ([contracts](contracts.md) section 12A).
 - The current slice assumes one meaningful allocation per execution: the one that ran the workload.
-- ES keeps one explicit internal projected-allocation rule that selects one allocation for detailed status/log lookup only, and counts a run as over when every one of its allocations has ended ([contracts](contracts.md) section 12); that internal rule does not define public `lifecycle_projection.revision` semantics.
+- ES keeps one explicit internal projected-allocation rule that selects one allocation for detailed status/log lookup only, and counts a run as over when its job is `dead` and every one of its allocations has ended ([contracts](contracts.md) section 12); that internal rule does not define public `lifecycle_projection.revision` semantics.
 - The current logs surface is intentionally narrow: task `task`, stdout only, plain text.
 - The current result surface is intentionally narrow: a retained tar.gz bundle of `/execution/run/result` for the `static-script` slice.
 - The current `GET /v1/executions/{run_id}/result` route, public `run_id` lookup, and opaque tar.gz bundle encoding remain the bounded compatibility retrieval path for that retained bundle surface.
@@ -485,9 +485,9 @@ calls retain only the fixed event `es result retention failed run_id=%s` and a
 validated public run ID.
 
 The B2 control-response policy is deliberately non-universal. Submit
-registration, projected-allocation list, and allocation detail use the existing
-256 KiB acquisition boundary and exactly one unknown-field-compatible JSON
-document. Job lookup remains unbounded but one-document because no rule bounds
+registration and the projected-allocation list use the existing 256 KiB
+acquisition boundary and exactly one unknown-field-compatible JSON document.
+Job lookup remains unbounded but one-document because no rule bounds
 Nomad's echo of the job: caller-environment aggregates are bounded by the
 256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's
 own job fields and environment entries. Successful authenticated public Logs

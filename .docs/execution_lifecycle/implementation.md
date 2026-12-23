@@ -583,8 +583,8 @@ Where ES stops and Nomad takes over:
   submitter returns the same `404 execution_not_found` error `fetchJob`
   returns for a job Nomad does not hold, so no allocation, log, stop or
   retention call follows for a caller that is not the run's submitter.
-- `fetchProjectedAllocation` reads the job's allocations, applies the explicit current projected-allocation policy (`selectAllocation`), and says whether the run is over: whether `nomadAllocation.ended` holds for every allocation.
-- `fetchAllocation` retrieves the detailed allocation record.
+- `observeRun` reads the job's allocations, with one request and after `fetchJob`, applies the explicit current projected-allocation policy (`projectAllocations`), and says whether the run is over: whether the job is `dead` and `nomadAllocation.ended` holds for every allocation ([contracts](contracts.md) section 12).
+- When the run is over by that rule and Nomad shows no allocation that holds the run's one start, `observeRun` asks `startedWithoutEnd`, which looks for `run-started` and `ownership-normalization.json` in the run's `platform` folder. A start without an end answers `404 execution_not_found`.
 - The status path derives the public `lifecycle_projection` fact from implementation-private Nomad lifecycle observation inputs, without exposing Nomad job IDs, allocation IDs, or backend revision structure.
 - The lifecycle/result paths attach additive outcome-evidence descriptors for current response facts without exposing Nomad IDs, task IDs, host paths, result filesystem paths, or result payload contents.
 
@@ -623,7 +623,7 @@ Cancel path:
 **Implementation invariants**
 
 - ES does not consult any ES-owned run store for lifecycle lookup.
-- `selectAllocation` is the only allocation-selection logic in the current implementation.
+- `projectAllocations` is the only allocation-selection logic in the current implementation.
 - Post-submit lifecycle reads are read-through from Nomad rather than reconstructed from staging directories or ES memory.
 - The lifecycle projection revision is a same-run status read token only; callers may compare it for the same run, and no lifecycle write path accepts it as a precondition.
 - Outcome-evidence descriptors are response labels only; no lifecycle write path accepts them as preconditions and no descriptor is a scheduler identifier.
@@ -818,6 +818,9 @@ Staging custody and retention visible in code:
   allocator, stack, descriptor, RSS, or secure-erasure claims. Enumeration is
   bounded operation-local completeness validation, not reusable residue
   discovery or reclamation scanning.
+- Every staged file is synced to stable storage as it is written, and that
+  revalidation syncs every directory and then the staging root itself. A failed
+  sync refuses the handoff like a failed check.
 - Regular expected children require link count exactly one. Expected
   directories require a positive link count because their count may grow as
   expected child directories are materialized.
@@ -917,10 +920,9 @@ guarantees.
   source-bounded, and reviewable rather than a general source, logging, alias,
   taint, SSA, or whole-program analyzer.
 
-Structured Nomad registration, projected-allocation-list, and
-allocation-detail responses use the existing 256 KiB control-JSON boundary
-and exactly one compatible JSON document. Unknown provider fields remain
-accepted, and non-success bodies are neither consumed into public errors nor
+Structured Nomad registration and projected-allocation-list responses use the
+existing 256 KiB control-JSON boundary and exactly one compatible JSON
+document. Unknown provider fields remain accepted, and non-success bodies are neither consumed into public errors nor
 ordinary logs. Job-summary reads remain explicitly unbounded but
 one-document because Nomad echoes `Task.Env` and the rest of the job, and no
 rule bounds that echo: caller-environment aggregates are bounded by the
@@ -957,7 +959,7 @@ Current job-spec assumptions:
 
 - restart attempts: `0`
 - reschedule attempts: `0`
-- Neither setting keeps Nomad from starting the run's container again. `claimOnlyStart` (`es/runtimehelper/run_started.go`), which the runtime supervisor calls before `prepareRuntimeFilesystem`, keeps such a start from running the workload ([contracts](contracts.md) section 12A).
+- Neither setting keeps Nomad from starting the run's container again. `claimOnlyStart` (`es/runtimehelper/run_started.go`), which the runtime supervisor calls before `prepareRuntimeFilesystem`, keeps such a start, and a first start that comes too late, from running the workload ([contracts](contracts.md) section 12A).
 - network mode:
   - `none` when signed aggregate evidence execution claims carry
     `network_access=false`
@@ -974,7 +976,6 @@ After submission, ES asks Nomad for:
 
 - job summary
 - job allocations
-- allocation detail
 - task stdout
 - job stop
 
@@ -1118,8 +1119,8 @@ The most important implementation facts are backed by integration tests:
 
 - `es/app/app_integration_test.go` exercises the live `:prepare` path and confirms that ES now returns bounded preflight success without leaking the richer composition data it still assembles internally.
 - `es/app/submit_integration_test.go` confirms the live `:submit` wiring into Nomad and Docker, including network-mode selection, runtime-identity tmpfs mounting, environment injection, governed artifact mounts, and lifecycle still working after submission. Its failed-allocation assertion includes bounded test-owned stdout and stderr when available, without treating logs as success authority.
-- `es/app/run_starts_once_integration_test.go` makes a real Nomad start a run's container again in three ways (Nomad and its helpers killed and the container gone, as after a power cut; an allocation restart; an allocation stop, which Nomad answers with a new allocation) and confirms that the workload started once, that its files are unchanged, and that ES reports the run as terminal with a nonzero exit code.
-- `es/admission/run_ended_test.go` confirms that status, logs and result agree on when a run is over, for allocations that run, have ended, or are `lost` or `unknown`, and that no result is retained before.
+- `es/app/run_starts_once_integration_test.go` makes a real Nomad start a run's container again in three ways (Nomad and its helpers killed and the container gone, as after a power cut; an allocation restart; an allocation stop, which Nomad answers with a new allocation) and confirms that the workload started once, that its files are unchanged, and that ES reports the run as terminal with the log of the start that did the work, and with its exit code when Nomad saw its end. It also confirms on a real Nomad that a run whose next allocation Nomad holds back is not over, that a run whose container Nomad lost sight of stays `running` without a retained result, that a run is over when its workload exits with `0` after it lost a process for memory, and that a start more than an hour after the admission runs nothing.
+- `es/admission/run_ended_test.go` confirms that status, logs and result agree on when a run is over, for jobs that are `dead` or not, for allocations that run, have ended, are `lost` or `unknown`, or whose task's end Nomad did not see, and for what the run's folder records, and that no result is retained before. It also lets Nomad change the run while ES reads.
 - `es/admission/writablestate_readiness_test.go` covers repo-local non-root writable-state readiness using owner-only temp-dir permissions as the future `es:es` stand-in, including submit-side staging, retained-result fail-closed behavior, successful, failed, lost, and canceled terminal-state staging semantics, repeat retained-result reads without staging mutation, preserved independent normalization evidence, pre-dispatch custody refusal without partial deletion, current Alpha-compatible ownership-normalization marker validation, and future non-root-required marker plus expected-owner enforcement.
 - The submit-side staging implementation now reconciles the run-scoped stage root itself to the owner model derived from `execution.staging_root_dir`; future writable-state readiness depends on `<staging_root>/<run_id>` being ES-traversable and ES-deletable, not only on the child `run/platform`, `run/work`, and `run/result` directories.
 - The existing-host writable-state ownership-preparation route at `scripts/internal/remote_alpha_prepare_es_writable_state_ownership.sh` is a fixed, effect-free exit-2 tombstone. It performs no current host or artifact inspection, mutation, repair, quarantine, or evidence production. The six retired internal routes and their unchanged public-wrapper delegators are bounded by `.docs/system_overview/remote_alpha_beta_es_writable_state_ownership.md`; no v2 replacement or current existing-host migration authority exists for this family. Historical ownership-normalization artifacts and old helper tests grant no current operational permission.

@@ -636,9 +636,9 @@ ES does not own:
    fixed public messages, bounded result-retention logging, selected structured
    Nomad response handling, and the second literal profile golden. The three
    governed logs use only `es result retention failed run_id=%s` and the
-   validated run ID. Registration, projected-allocation-list, and
-   allocation-detail JSON use a 256 KiB one-document boundary with unknown
-   fields allowed and non-success bodies suppressed. `fetchJob` remains
+   validated run ID. Registration and projected-allocation-list JSON use a
+   256 KiB one-document boundary with unknown fields allowed and non-success
+   bodies suppressed. `fetchJob` remains
    explicitly unbounded but one-document because no rule bounds Nomad's echo
    of the job, which carries ES's own job fields and environment entries
    besides caller-environment aggregates (those are bounded by the 256 KiB

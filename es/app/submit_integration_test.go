@@ -1486,10 +1486,13 @@ type submitStackOptions struct {
 	// nomadKeepsState starts the stack's real Nomad with its state on disk
 	// (nomadHarnessOptions.keepsState).
 	nomadKeepsState bool
+	// nomadDockerHost is where the stack's real Nomad finds Docker
+	// (nomadHarnessOptions.dockerHost).
+	nomadDockerHost string
 }
 
 func (opts submitStackOptions) nomadHarnessOptions() nomadHarnessOptions {
-	return nomadHarnessOptions{dockerTaskNameLabel: opts.mountedSourceDockerTaskNameLabel, aclDisabled: opts.nomadACLDisabled, keepsState: opts.nomadKeepsState}
+	return nomadHarnessOptions{dockerTaskNameLabel: opts.mountedSourceDockerTaskNameLabel, aclDisabled: opts.nomadACLDisabled, keepsState: opts.nomadKeepsState, dockerHost: opts.nomadDockerHost}
 }
 
 func startSubmitStack(t *testing.T) *submitStack {
@@ -2807,6 +2810,9 @@ type nomadHarnessOptions struct {
 	// its client's tasks on disk, as the supported nomad.service does, and
 	// still knows them when a test starts it again.
 	keepsState bool
+	// dockerHost, when set, is Nomad's DOCKER_HOST, for a test that puts
+	// something between Nomad and Docker.
+	dockerHost string
 	// config, when set, builds the whole configuration Nomad starts with,
 	// in place of the harness's own, from the values a host and the harness
 	// must differ in: such as the supported setup's own configuration with
@@ -2954,6 +2960,9 @@ advertise {
 		readyTimeout = 60 * time.Second
 	}
 	cmd := exec.Command("nomad", arguments...)
+	if opts.dockerHost != "" {
+		cmd.Env = append(os.Environ(), "DOCKER_HOST="+opts.dockerHost)
+	}
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	if err := launch(cmd); err != nil {

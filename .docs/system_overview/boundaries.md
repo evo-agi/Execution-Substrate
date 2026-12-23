@@ -210,9 +210,9 @@ Those absences are current facts, not design commitments.
   public run ID. This is a three-call source inventory, not process-wide log
   noninterference; generic HTTP/TLS errors and observability route identifiers
   remain outside it.
-- Submit registration, projected-allocation list, and allocation-detail
-  responses use a 256 KiB one-document compatible JSON boundary. Unknown Nomad
-  fields remain accepted and non-success bodies are not read for diagnostics.
+- Submit registration and projected-allocation list responses use a 256 KiB
+  one-document compatible JSON boundary. Unknown Nomad fields remain accepted
+  and non-success bodies are not read for diagnostics.
   Job lookup remains explicitly unbounded but one-document because no rule
   bounds Nomad's echo of the job in the job summary: caller-environment
   aggregates are bounded by the 256 KiB `:prepare` and `:submit` request body,

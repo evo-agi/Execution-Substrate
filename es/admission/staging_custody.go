@@ -127,6 +127,9 @@ type stagingCustody struct {
 	rootIdentity    custodyIdentity
 	owner           executionPlatformStateOwner
 	expectedRoot    *custodyExpectedNode
+	// syncDirectory writes a directory through to the disk: unix.Fsync, except
+	// in a test that watches or refuses it.
+	syncDirectory func(directoryFD int) error
 }
 
 // beforeStagingHandoffValidationForTest is a narrow package-test seam used to
@@ -523,6 +526,7 @@ func claimStagingCustodyFromQualifiedRoot(parent *qualifiedDirectory, runID stri
 		rootFD:          -1,
 		parentIdentity:  parent.identity,
 		owner:           owner,
+		syncDirectory:   unix.Fsync,
 	}
 	failAfterCreation := func(cause error) (*stagingCustody, error) {
 		_ = custody.close()
@@ -833,6 +837,10 @@ type custodyDirectoryValidation struct {
 	path string
 }
 
+// revalidateBeforeHandoff checks that the run's folder holds exactly what ES
+// staged, and syncs every directory of it. The files were synced as they were
+// written. The runtime can start the run after its host lost power, and must
+// then find everything, not empty or missing inputs.
 func (custody *stagingCustody) revalidateBeforeHandoff() error {
 	if beforeStagingHandoffValidationForTest != nil {
 		beforeStagingHandoffValidationForTest(custody)
@@ -854,6 +862,9 @@ func (custody *stagingCustody) revalidateBeforeHandoff() error {
 			return fmt.Errorf("staging directory registration changed during handoff validation")
 		}
 		children, validationErr := custody.revalidateDirectoryChildren(currentFD, current.node, current.path)
+		if validationErr == nil {
+			validationErr = custody.syncDirectory(currentFD)
+		}
 		closeErr := unix.Close(currentFD)
 		if validationErr != nil {
 			return validationErr
@@ -863,7 +874,7 @@ func (custody *stagingCustody) revalidateBeforeHandoff() error {
 		}
 		stack = append(stack, children...)
 	}
-	return nil
+	return custody.syncDirectory(custody.parentFD)
 }
 
 func (custody *stagingCustody) revalidateDirectoryChildren(directoryFD int, expectedDirectory *custodyExpectedNode, parentPath string) ([]custodyDirectoryValidation, error) {

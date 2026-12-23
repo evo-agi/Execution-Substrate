@@ -19,9 +19,7 @@ func TestStatusRetainsSuccessfulStageRoot(t *testing.T) {
 			case "/v1/job/exec-run-0123456789abcdef":
 				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
 			case "/v1/job/exec-run-0123456789abcdef/allocations":
-				_, _ = w.Write([]byte(`[{"ID":"alloc-success","ModifyIndex":20}]`))
-			case "/v1/allocation/alloc-success":
-				_, _ = w.Write([]byte(`{"ID":"alloc-success","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`))
+				_, _ = w.Write([]byte(`[{"ID":"alloc-success","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0}]}}}]`))
 			default:
 				t.Fatalf("unexpected path %q", r.URL.Path)
 			}
@@ -81,11 +79,9 @@ func TestStatusRetainsLostStageRootForDebugging(t *testing.T) {
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/v1/job/exec-run-0123456789abcdef":
-				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
+				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
 			case "/v1/job/exec-run-0123456789abcdef/allocations":
-				_, _ = w.Write([]byte(`[{"ID":"alloc-lost","ModifyIndex":20}]`))
-			case "/v1/allocation/alloc-lost":
-				_, _ = w.Write([]byte(`{"ID":"alloc-lost","ClientStatus":"lost","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137}]}}}`))
+				_, _ = w.Write([]byte(`[{"ID":"alloc-lost","ClientStatus":"lost","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137}]}}}]`))
 			default:
 				t.Fatalf("unexpected path %q", r.URL.Path)
 			}

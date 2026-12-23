@@ -195,6 +195,89 @@ func TestSubmitRejectsUnexpectedStagingChildBeforeNomadAndRetainsTree(t *testing
 	}
 }
 
+// The runtime can start a run after its host lost power, so every folder of the
+// run must be on the disk before Nomad knows the run. Each file is synced as it
+// is written; a file whose name is not on the disk is lost all the same.
+func TestSubmitSyncsEveryStagedFolderBeforeNomadKnowsTheRun(t *testing.T) {
+	fixture := newPreparedArtifactFixture(t)
+	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
+	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	})
+	fixture = fixture.withPayload(t, policyPayload)
+	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
+
+	type object struct{ device, inode uint64 }
+	identify := func(stat unix.Stat_t) object { return object{uint64(stat.Dev), stat.Ino} }
+	synced := map[object]string{}
+	refuse := -1 // the sync that fails; -1: none
+	calls := 0
+	t.Cleanup(func() { beforeStagingHandoffValidationForTest = nil })
+	beforeStagingHandoffValidationForTest = func(custody *stagingCustody) {
+		original := custody.syncDirectory
+		custody.syncDirectory = func(fd int) error {
+			if calls++; calls-1 == refuse {
+				return errors.New("sync refused by the test")
+			}
+			var stat unix.Stat_t
+			if err := unix.Fstat(fd, &stat); err != nil {
+				return err
+			}
+			// When the folder was last changed: a name added after the sync is lost.
+			synced[identify(stat)] = fmt.Sprint(stat.Mode, stat.Mtim)
+			return original(fd)
+		}
+	}
+	registers := 0
+	service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		registers++
+		folders := 0
+		if err := filepath.WalkDir(stagingRoot, func(path string, entry os.DirEntry, err error) error {
+			if err != nil || !entry.IsDir() {
+				return err
+			}
+			var stat unix.Stat_t
+			if err := unix.Lstat(path, &stat); err != nil {
+				return err
+			}
+			folders++
+			if got, want := synced[identify(stat)], fmt.Sprint(stat.Mode, stat.Mtim); got != want {
+				t.Errorf("%s is %q when Nomad learns of the run, and was synced as %q", path, want, got)
+			}
+			return nil
+		}); err != nil {
+			t.Error(err)
+		}
+		if folders < 5 || folders != calls {
+			t.Errorf("%d folders are staged and %d were synced", folders, calls)
+		}
+		_, _ = w.Write([]byte(`{"EvalID":"eval-1"}`))
+	}))
+	if _, publicErr := service.Submit(testCallerContext(), fixture.prepareRequest()); publicErr != nil || registers != 1 {
+		t.Fatalf("submit: %+v, %d registers", publicErr, registers)
+	}
+
+	for refuse = calls - 1; refuse >= 0; refuse-- {
+		calls = 0
+		if _, publicErr := service.Submit(testCallerContext(), fixture.prepareRequest()); publicErr == nil || publicErr.Status != http.StatusInternalServerError || publicErr.Code != codeSubmissionFailed {
+			t.Fatalf("submit although sync %d failed: %+v", refuse, publicErr)
+		}
+	}
+	if registers != 1 {
+		t.Fatalf("Nomad learned of %d runs that are not on the disk", registers-1)
+	}
+}
+
+// A real claim syncs folders with the system's own fsync.
+func TestStagedFoldersAreSyncedByTheSystem(t *testing.T) {
+	service, locator, _ := newResultTestService(t)
+	custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+	defer custody.close()
+	if err := custody.syncDirectory(-1); !errors.Is(err, unix.EBADF) {
+		t.Fatalf("syncing no folder: %v, want the system's own refusal", err)
+	}
+}
+
 func TestSubmitRejectsSpecialBitMutationBeforeNomadAndRetainsTree(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
