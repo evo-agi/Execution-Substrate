@@ -730,6 +730,57 @@ func TestLifecycleScriptReportsLogsThatAreNotThere(t *testing.T) {
 	}
 }
 
+// When the logs route refuses, the loop reports that refusal. It does not
+// report logs.txt, which holds what the workload printed: a workload could
+// otherwise put its own code and message where the loop names ES's.
+func TestExecuteLoopReportsTheLogsRoutesOwnAnswer(t *testing.T) {
+	const workloadText = `{"code":"artifact_revoked","message":"text the workload printed"}`
+	for _, running := range []bool{false, true} {
+		for _, tc := range []struct{ status, body, wantCategory, wantCode, wantMessage string }{
+			{"404", `{"success":false,"error":"execution was not found","code":"execution_not_found"}`, inputCategory, "execution_not_found", "execution was not found"},
+			{"503", `{"success":false,"error":"execution runtime is unavailable","code":"execution_runtime_unavailable"}`, substrateCategory, "execution_runtime_unavailable", "execution runtime is unavailable"},
+			{"500", "internal server error", substrateCategory, "", "internal server error"},
+			{"503", "", substrateCategory, "", "execution logs unavailable"},
+		} {
+			t.Run("running="+strconv.FormatBool(running)+"/"+tc.status+" "+tc.wantMessage, func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				env := map[string]string{
+					"WORKDIR_BASE":     filepath.Join(ws.dir, "workdirs"),
+					"AGS_URL":          "",
+					"STUB_LOGS_STATUS": tc.status,
+					"STUB_LOGS_BODY":   tc.body,
+				}
+				if running {
+					env["STUB_RUNNING_LOGS"] = workloadText
+				}
+				run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+					[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)}, env)
+				if run.exitCode != 1 {
+					t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+				}
+				for _, want := range []string{"logs: failed", "http status: " + tc.status, "message: " + tc.wantMessage} {
+					if !strings.Contains(run.output, want+"\n") {
+						t.Errorf("output lacks the line %q:\n%s", want, run.output)
+					}
+				}
+				if strings.Contains(run.output, "workload printed") {
+					t.Errorf("the report shows the workload's output as the service's answer:\n%s", run.output)
+				}
+				summary := readExecuteLoopSummary(t, run)
+				if summary.FailedPhase != "logs" || summary.FailureCategory != tc.wantCategory || summary.ErrorCode != tc.wantCode || summary.LogsAvailable != running {
+					t.Errorf("summary %+v, want failed phase logs, category %q, code %q, logs available %v", summary, tc.wantCategory, tc.wantCode, running)
+				}
+				if running {
+					logs, err := os.ReadFile(filepath.Join(run.workdirs[0], "logs.txt"))
+					if err != nil || string(logs) != workloadText {
+						t.Errorf("logs.txt holds %q (%v), want what the workload printed", logs, err)
+					}
+				}
+			})
+		}
+	}
+}
+
 // A curl exit that is not on the list of "the request was never sent" says
 // that the run may have started, also one that the client does not know. The
 // exits here are a sample of those: curl's own, and the shell's for a curl
