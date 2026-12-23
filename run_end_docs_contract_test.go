@@ -41,7 +41,7 @@ func TestHowARunEndsIsDocumented(t *testing.T) {
 		"- Without a marker, `result` answers `409 result_unavailable` while one can still come. It answers `409 result_lost` only once Nomad shows that none can: the job is `dead`, the run's allocation is `complete` or `failed`, and Nomad saw the run's container end or never started it. Asking again then gives the same answer. The files stay in the run's staging tree.",
 		"- In these cases Nomad does not show it, so the answer stays `409 result_unavailable`:",
 		"- The allocation is `lost`. Its host can come back with the run still on it.",
-		"- The task ended with exit code 0 and an error that is not about memory. That is what Nomad reports when it loses its connection to Docker, and the run's container can still run.",
+		"- Nomad reports no end of the task after its last start, or an end with exit code 0 and an error that is not about memory. That is what it reports when it loses its connection to Docker, and the run's container can still run.",
 		"- The job has no allocation. Nomad removes a lost allocation before its job. A run that was cancelled before it started looks the same.",
 		"- A plain `GET /v1/executions/{run_id}/result` returns only the result of a workload that ended by itself. For an incomplete result it answers `409 result_incomplete`, with a message that says how the workload ended. A client that knows nothing of incomplete results can therefore never take one for a complete result.",
 		"- `GET /v1/executions/{run_id}/result?allow_incomplete=true` returns the result however the workload ended. An `allow_incomplete` with any other value, or given more than once, is `400 invalid_request`.",

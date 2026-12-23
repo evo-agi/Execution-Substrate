@@ -91,7 +91,7 @@ func TestIncompleteResultIsReturnedOnlyWhenAskedFor(t *testing.T) {
 			return err
 		},
 		"logs": func(service *Service, runID string) *Error {
-			_, err := service.Logs(testCallerContext(), runID)
+			_, err := service.LogsAllowingIncomplete(testCallerContext(), runID)
 			return err
 		},
 	} {
@@ -210,8 +210,10 @@ func TestResultIsNotLostWhenNomadDidNotSeeTheRunEnd(t *testing.T) {
 		"ended with 0":              {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","oom_killed":"false","signal":"0"}}]}`, "result_lost"},
 		"failed with 0, no message": {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0}]}`, "result_unavailable"},
 		"started, no end reported":  {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Killing"}]}`, "result_unavailable"},
+		"no start, no end reported": {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Killing"}]}`, "result_unavailable"},
 		"never started":             {"failed", `{"State":"dead","Failed":true,"StartedAt":"0001-01-01T00:00:00Z","Events":[{"Type":"Driver Failure"}]}`, "result_lost"},
 		"never started, null time":  {"failed", `{"State":"dead","Failed":true,"StartedAt":null,"Events":[{"Type":"Driver Failure"}]}`, "result_lost"},
+		"started again, no end":     {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137},{"Type":"Started"},{"Type":"Killing"}]}`, "result_unavailable"},
 		"the last end counts":       {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Terminated","ExitCode":7},{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_message":"unexpected EOF"}}]}`, "result_unavailable"},
 	} {
 		t.Run(name, func(t *testing.T) {
