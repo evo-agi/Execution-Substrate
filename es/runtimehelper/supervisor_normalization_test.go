@@ -252,6 +252,73 @@ func TestPrepareActiveWorkloadVisibilityRejectsSymlinkAndNonRegularTrustFiles(t 
 	requireErrorContaining(t, prepareActiveWorkloadVisibility(cfg.workDir, platformDir), "not a regular file")
 }
 
+func TestWorkloadVisibleTrustPathsChoosesDistinctSortedPlatformChildren(t *testing.T) {
+	platformDir := t.TempDir()
+	a := filepath.Join(platformDir, "a.pem")
+	z := filepath.Join(platformDir, "z.pem")
+	for _, tc := range []struct {
+		name       string
+		dirSuffix  string
+		vault, ssl string
+		want       []string
+		wantErr    string
+	}{
+		{"without any trust file", "", "", "", nil, ""},
+		{"keeps both variables sorted", "", z, a, []string{a, z}, ""},
+		{"deduplicates same file", "", a, a, []string{a}, ""},
+		{"ignores platform directory itself", "", platformDir, a, []string{a}, ""},
+		{"trims and cleans harmless traversal", "", " " + platformDir + string(filepath.Separator) + "nested" + string(filepath.Separator) + ".." + string(filepath.Separator) + "z.pem" + " ", a, []string{a, z}, ""},
+		{"cleans platform directory before comparing", string(filepath.Separator), a, "", []string{a}, ""},
+		{"refuses nested trust path", "", filepath.Join(platformDir, "sub", "ca.pem"), "", nil, "must remain under"},
+		{"refuses outside trust path", "", filepath.Join(filepath.Dir(platformDir), "ca.pem"), "", nil, "must remain under"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("VAULT_CACERT", tc.vault)
+			t.Setenv("SSL_CERT_FILE", tc.ssl)
+			got, err := workloadVisibleTrustPaths(platformDir + tc.dirSuffix)
+			if tc.wantErr != "" {
+				requireRefusal(t, err, tc.wantErr)
+				return
+			}
+			if err != nil || strings.Join(got, "\x00") != strings.Join(tc.want, "\x00") {
+				t.Fatalf("expected trust paths %q, got %q err %v", tc.want, got, err)
+			}
+		})
+	}
+}
+
+func TestPrepareActiveWorkloadVisibilityWithoutTrustFilesAndTrustFileModes(t *testing.T) {
+	cfg, platformDir := newPostWorkloadNormalizationFixture(t, "run-notrust000000000")
+	t.Setenv("VAULT_CACERT", "")
+	t.Setenv("SSL_CERT_FILE", "")
+	trustFile := filepath.Join(platformDir, "workload-ca-bundle.pem")
+	if err := os.Chmod(platformDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(trustFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir); err != nil {
+		t.Fatalf("prepare active workload visibility without trust files: %v", err)
+	}
+	requireMode(t, filepath.Dir(cfg.workDir), 0o711)
+	requireMode(t, platformDir, 0o700)
+	requireMode(t, trustFile, 0o600)
+
+	cfg, platformDir = newPostWorkloadNormalizationFixture(t, "run-trustmode0000000")
+	trustFile = filepath.Join(platformDir, "workload-ca-bundle.pem")
+	t.Setenv("VAULT_CACERT", filepath.Join(platformDir, "workload-vault-ca.pem"))
+	t.Setenv("SSL_CERT_FILE", trustFile)
+	if err := os.Chmod(trustFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir); err != nil {
+		t.Fatalf("prepare active workload visibility with trust files: %v", err)
+	}
+	requireMode(t, trustFile, 0o644)
+	requireMode(t, filepath.Join(platformDir, "workload-vault-ca.pem"), 0o644)
+}
+
 func TestValidateStablePlatformDirChecksTypeOwnerAndWritability(t *testing.T) {
 	dir := t.TempDir()
 	uid, gid := os.Getuid(), os.Getgid()
@@ -297,6 +364,46 @@ func TestNormalizePostWorkloadTreeSkipsSymlinksAndRejectsUnsupportedEntries(t *t
 	requireErrorContaining(t, normalizePostWorkloadTree(root, uid, gid), "unsupported file mode")
 }
 
+func TestNormalizePostWorkloadTreeHonorsAllExecBitsAndRejectsNonDirectoryRoot(t *testing.T) {
+	root := t.TempDir()
+	filePath := filepath.Join(root, "group-exec")
+	if err := os.WriteFile(filePath, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filePath, 0o010); err != nil {
+		t.Fatal(err)
+	}
+	uid, gid := os.Getuid(), os.Getgid()
+	if err := normalizePostWorkloadTree(root, uid, gid); err != nil {
+		t.Fatalf("normalize tree with group-executable file: %v", err)
+	}
+	requireMode(t, filePath, 0o750)
+	for _, tc := range []struct {
+		mode os.FileMode
+		want os.FileMode
+	}{
+		{0o010, 0o750},
+		{0o001, 0o750},
+		{0o100, 0o750},
+		{0o044, 0o640},
+	} {
+		if got := normalizedRegularMode(tc.mode); got != tc.want {
+			t.Fatalf("normalizedRegularMode(%o) = %o, want %o", tc.mode, got, tc.want)
+		}
+	}
+	requireRefusal(t, normalizePostWorkloadTree(filePath, uid, gid), "path is not a directory")
+	t.Run("ownership refusal", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("running as 0:0; cannot observe non-root ownership refusal")
+		}
+		processRoot := t.TempDir()
+		if err := os.WriteFile(filepath.Join(processRoot, "file"), []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		requireRefusal(t, normalizePostWorkloadTree(processRoot, os.Getuid()+1, os.Getgid()), "set ownership")
+	})
+}
+
 func TestEnsureMarkerAuthorityBoundaryRejectsForgeablePlatformDirectory(t *testing.T) {
 	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
 	platformDir := filepath.Join(t.TempDir(), "platform")
@@ -328,6 +435,86 @@ func TestEnsureMarkerAuthorityBoundaryRejectsNonRegularMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireErrorContaining(t, ensureMarkerAuthorityBoundary(platformDir, markerPath, workloadUID, workloadGID), "not a regular file")
+}
+
+func TestSanitizeWorkloadTreeRejectsSymlinkAndOwnershipFailure(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Fatal(err)
+	}
+	requireRefusal(t, sanitizeWorkloadTree(link), "workload tree must not contain symlinks")
+	if os.Geteuid() == 0 {
+		t.Skip("running as 0:0; cannot observe non-root ownership refusal")
+	}
+	filePath := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(filePath, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	requireRefusal(t, sanitizeWorkloadTree(filePath), "sanitize workload ownership")
+}
+
+func TestEnsurePathIsNotWorkloadForgeableRejectsOwnedPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "asset")
+	if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, gid := os.Getuid(), os.Getgid()
+	requireRefusal(t, ensurePathIsNotWorkloadForgeable(path, info, uid, gid+1, true), "must not be workload-owned")
+	requireRefusal(t, ensurePathIsNotWorkloadForgeable(path, info, uid+1, gid, false), "must not be workload-owned")
+}
+
+func requireRefusal(t *testing.T, err error, want string) {
+	t.Helper()
+	t.Logf("refusal: %v", err)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("expected refusal containing %q", want)
+	}
+}
+
+func TestRuntimePlatformStateOwnerValidatesDeclaredOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		schema, uid, gid string
+		wantErr          string
+		wantUID, wantGID int
+	}{
+		{"defaults when all unset", "", "", "", "", os.Geteuid(), os.Getegid()},
+		{"accepts zero owner", "v1", "0", "0", "", 0, 0},
+		{"accepts whitespace padded owner", " v1 ", " 123 ", " 456 ", "", 123, 456},
+		{"refuses missing schema with owner set", "", "123", "456", `schema must be "v1"`, 0, 0},
+		{"refuses missing schema with half pair", "", "123", "", `schema must be "v1"`, 0, 0},
+		{"refuses wrong schema", "v2", "123", "456", `schema must be "v1"`, 0, 0},
+		{"refuses missing uid and gid", "v1", "", "", "uid and gid are required together", 0, 0},
+		{"refuses uid without gid", "v1", "123", "", "uid and gid are required together", 0, 0},
+		{"refuses gid without uid", "v1", "", "456", "uid and gid are required together", 0, 0},
+		{"refuses negative uid", "v1", "-1", "456", "uid is invalid", 0, 0},
+		{"refuses negative gid", "v1", "123", "-1", "gid is invalid", 0, 0},
+		{"refuses nonnumeric uid", "v1", "not-a-number", "456", "uid is invalid", 0, 0},
+		{"refuses nonnumeric gid", "v1", "123", "not-a-number", "gid is invalid", 0, 0},
+		{"refuses too large uid", "v1", "999999999999999999999999999999", "456", "uid is invalid", 0, 0},
+		{"refuses too large gid", "v1", "123", "999999999999999999999999999999", "gid is invalid", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("EXEC_PLATFORM_STATE_OWNER_SCHEMA", tc.schema)
+			t.Setenv("EXEC_PLATFORM_STATE_OWNER_UID", tc.uid)
+			t.Setenv("EXEC_PLATFORM_STATE_OWNER_GID", tc.gid)
+			uid, gid, err := runtimePlatformStateOwner()
+			if tc.wantErr != "" {
+				requireRefusal(t, err, tc.wantErr)
+				if uid != 0 || gid != 0 {
+					t.Fatalf("expected zero owner on refusal, got %d:%d", uid, gid)
+				}
+				return
+			}
+			if err != nil || uid != tc.wantUID || gid != tc.wantGID {
+				t.Fatalf("expected owner %d:%d, got %d:%d err %v", tc.wantUID, tc.wantGID, uid, gid, err)
+			}
+		})
+	}
 }
 
 func newPostWorkloadNormalizationFixture(t *testing.T, runID string) (supervisorConfig, string) {

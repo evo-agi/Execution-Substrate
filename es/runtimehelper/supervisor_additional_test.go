@@ -100,6 +100,23 @@ func TestArchiveDestinationPathRejectsAbsoluteAndEscapingPaths(t *testing.T) {
 			t.Fatalf("canonical destination accepted escaping name %q", name)
 		}
 	}
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"cleans harmless traversal", "bin/../entrypoint", filepath.Join(root, "entrypoint")},
+		{"cleans duplicate separators", "support//data.txt", filepath.Join(root, "support", "data.txt")},
+	} {
+		got, err := archiveDestinationPath(root, tc.input)
+		if err != nil || got != tc.want {
+			t.Fatalf("%s: expected %q, got %q err %v", tc.name, tc.want, got, err)
+		}
+	}
+	for _, input := range []string{"nested/../../escape", " ../escape"} {
+		_, err := archiveDestinationPath(root, input)
+		requireRefusal(t, err, "outside the work tree")
+	}
 }
 
 func TestExtractWorkloadArchiveExtractsFilesAndRejectsUnsupportedEntries(t *testing.T) {
@@ -109,6 +126,7 @@ func TestExtractWorkloadArchiveExtractsFilesAndRejectsUnsupportedEntries(t *test
 	successArchive := writeSupervisorArchive(t,
 		supervisorArchiveEntry{name: "bin", typeflag: tar.TypeDir, mode: 0o755},
 		supervisorArchiveEntry{name: "bin/entrypoint", typeflag: tar.TypeReg, mode: 0o755, body: []byte("#!/bin/sh\necho ok\n")},
+		supervisorArchiveEntry{name: "support/data.txt", typeflag: tar.TypeReg, mode: 0o600, body: []byte("data\n")},
 	)
 	destination := t.TempDir()
 	if err := extractWorkloadArchive(successArchive, destination); err != nil {
@@ -124,6 +142,7 @@ func TestExtractWorkloadArchiveExtractsFilesAndRejectsUnsupportedEntries(t *test
 	}
 	requireMode(t, entrypointPath, 0o755)
 	requireMode(t, filepath.Join(destination, "bin"), 0o755)
+	requireMode(t, filepath.Join(destination, "support"), 0o755)
 
 	unsupportedArchive := writeSupervisorArchive(t,
 		supervisorArchiveEntry{name: "bin/link", typeflag: tar.TypeSymlink, linkname: "entrypoint", mode: 0o777},
@@ -132,6 +151,42 @@ func TestExtractWorkloadArchiveExtractsFilesAndRejectsUnsupportedEntries(t *test
 	if err == nil || !strings.Contains(err.Error(), "unsupported type") {
 		t.Fatalf("expected unsupported entry type error, got %v", err)
 	}
+}
+
+func TestExtractWorkloadArchiveRefusesToOverwriteExistingFile(t *testing.T) {
+	archive := writeSupervisorArchive(t,
+		supervisorArchiveEntry{name: "entrypoint", typeflag: tar.TypeReg, mode: 0o600, body: []byte("archive")},
+	)
+	destination := t.TempDir()
+	target := filepath.Join(destination, "entrypoint")
+	if err := os.WriteFile(target, []byte("existing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := extractWorkloadArchive(archive, destination)
+	requireRefusal(t, err, "file exists")
+	content, readErr := os.ReadFile(target)
+	if readErr != nil || string(content) != "existing" {
+		t.Fatalf("existing destination file changed: content=%q err=%v", content, readErr)
+	}
+}
+
+func TestExtractWorkloadArchiveRejectsMalformedTarHeader(t *testing.T) {
+	payload := make([]byte, 512)
+	copy(payload, "not-a-tar-header")
+	var compressed bytes.Buffer
+	gzipWriter := gzip.NewWriter(&compressed)
+	if _, err := gzipWriter.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzipWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	archivePath := filepath.Join(t.TempDir(), "payload.tar.gz")
+	if err := os.WriteFile(archivePath, compressed.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := extractWorkloadArchive(archivePath, t.TempDir())
+	requireRefusal(t, err, "read workload archive")
 }
 
 func TestWorkloadExitErrorMapsExitCodeAndSignal(t *testing.T) {

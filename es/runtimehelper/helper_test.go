@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -47,6 +50,70 @@ func TestRuntimePathsFromEnvironmentRejectsNonUnixEndpoint(t *testing.T) {
 	}
 }
 
+func TestRequireEnvReadsTrimmedValueAndRefusesMissingOrBlank(t *testing.T) {
+	const key = "EXEC_RUNTIMEHELPER_TEST_REQUIRE_ENV"
+	t.Setenv(key, "")
+	value, err := requireEnv(key)
+	requireRefusal(t, err, "missing required environment variable: "+key)
+	if value != "" {
+		t.Fatalf("expected empty value on refusal, got %q", value)
+	}
+	t.Setenv(key, " \t\n ")
+	value, err = requireEnv(key)
+	requireRefusal(t, err, "missing required environment variable: "+key)
+	if value != "" {
+		t.Fatalf("expected empty value on blank refusal, got %q", value)
+	}
+	t.Setenv(key, " present ")
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal(err)
+	}
+	value, err = requireEnv(key)
+	requireRefusal(t, err, "missing required environment variable: "+key)
+	if value != "" {
+		t.Fatalf("expected empty value on missing refusal, got %q", value)
+	}
+	t.Setenv(key, " \tpadded value\n ")
+	value, err = requireEnv(key)
+	if err != nil || value != "padded value" {
+		t.Fatalf("expected trimmed value, got %q err %v", value, err)
+	}
+}
+
+func TestRuntimePathsFromEnvironmentValidatesEndpointValues(t *testing.T) {
+	const key = "EXEC_WORKLOAD_IDENTITY_ENDPOINT"
+	for _, tc := range []struct {
+		name, value, wantErr string
+	}{
+		{"missing", "", "missing required environment variable"},
+		{"blank", "   ", "missing required environment variable"},
+		{"non-unix scheme", "https://vault.internal/token", "must use unix://"},
+		{"empty path", "unix://", "must include a unix socket path"},
+		{"malformed URL", "unix://%zz", "parse EXEC_WORKLOAD_IDENTITY_ENDPOINT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(key, tc.value)
+			_, err := runtimePathsFromEnvironment()
+			requireRefusal(t, err, tc.wantErr)
+		})
+	}
+	t.Run("white space around value", func(t *testing.T) {
+		const endpoint = "unix:///run/es-runtime-identity/run-0123456789abcdef/public.sock"
+		t.Setenv(key, "  "+endpoint+" \t")
+		paths, err := runtimePathsFromEnvironment()
+		if err != nil || paths.endpointURI != endpoint || paths.endpointPath != "/run/es-runtime-identity/run-0123456789abcdef/public.sock" {
+			t.Fatalf("expected trimmed endpoint %q, got %+v err %v", endpoint, paths, err)
+		}
+	})
+	t.Run("white space in decoded path", func(t *testing.T) {
+		t.Setenv(key, "unix:///run/es-runtime-identity/run-0123456789abcdef/public.sock%20")
+		paths, err := runtimePathsFromEnvironment()
+		if err != nil || paths.endpointPath != "/run/es-runtime-identity/run-0123456789abcdef/public.sock" {
+			t.Fatalf("expected decoded path whitespace trimmed, got %q err %v", paths.endpointPath, err)
+		}
+	})
+}
+
 func TestHelperServerHandleConnectionReturnsCachedJWTForSupportedRequest(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	t.Cleanup(func() {
@@ -80,6 +147,10 @@ func TestHelperServerHandleConnectionReturnsCachedJWTForSupportedRequest(t *test
 	}
 	if raw["jwt"] != "header.payload.signature" || raw["expires_at"] != wantExpiry {
 		t.Fatalf("unexpected endpoint wire fields %#v", raw)
+	}
+	_ = clientConn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected endpoint to close connection after response, got %v", err)
 	}
 }
 
@@ -128,17 +199,131 @@ func TestHelperServerHandleConnectionReportsMalformedRequestsAndUnavailableIdent
 		{validRequest, cachedToken{jwt: "header.payload.signature", expiry: time.Now().Add(-time.Second)}, "identity_unavailable"},
 	} {
 		serverConn, clientConn := net.Pipe()
+		t.Cleanup(func() { _ = clientConn.Close() })
 		go (&helperServer{token: tc.token}).handleConnection(serverConn)
 		_ = clientConn.SetDeadline(time.Now().Add(2 * time.Second))
 		_, _ = clientConn.Write([]byte(tc.request))
-		line, err := bufio.NewReader(clientConn).ReadString('\n')
-		_ = clientConn.Close()
+		reader := bufio.NewReader(clientConn)
+		line, err := reader.ReadString('\n')
 		var response endpointResponse
 		if err != nil || json.Unmarshal([]byte(strings.TrimSpace(line)), &response) != nil ||
 			response.Error != tc.wantError || (tc.wantError == "identity_unavailable" && (response.JWT != "" || response.ExpiresAt != "")) {
 			t.Fatalf("request %q: expected %q error, got %q err %v", tc.request, tc.wantError, line, err)
 		}
+		if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+			t.Fatalf("request %q: expected closed connection after %q response, got %v", tc.request, tc.wantError, err)
+		}
 	}
+}
+
+func startHandleConnectionEndpoint(t *testing.T, server *helperServer) string {
+	t.Helper()
+	socketPath := filepath.Join(shortUnixTempDir(t), "identity.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen on identity socket: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			connection, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go server.handleConnection(connection)
+		}
+	}()
+	return socketPath
+}
+
+func TestHelperServerHandleConnectionReportsReadFailureAndCloses(t *testing.T) {
+	server := &helperServer{token: cachedToken{jwt: "header.payload.signature", expiry: time.Now().Add(time.Minute)}}
+	for _, tc := range []struct {
+		name    string
+		request []byte
+	}{
+		{"sends nothing", nil},
+		{"breaks off mid request", []byte("{\"kind\":")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			socketPath := startHandleConnectionEndpoint(t, server)
+			connection, err := net.Dial("unix", socketPath)
+			if err != nil {
+				t.Fatalf("dial identity socket: %v", err)
+			}
+			defer connection.Close()
+			if len(tc.request) > 0 {
+				if _, err := connection.Write(tc.request); err != nil {
+					t.Fatalf("write partial request: %v", err)
+				}
+			}
+			if err := connection.(*net.UnixConn).CloseWrite(); err != nil {
+				t.Fatalf("close write side: %v", err)
+			}
+			_ = connection.SetReadDeadline(time.Now().Add(2 * time.Second))
+			reader := bufio.NewReader(connection)
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				t.Fatalf("read refusal: %v", err)
+			}
+			var response endpointResponse
+			if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &response); err != nil {
+				t.Fatalf("decode refusal: %v", err)
+			}
+			t.Logf("refusal: %s", response.Error)
+			if response.Error != "read_failed" {
+				t.Fatalf("expected read_failed refusal, got %q", response.Error)
+			}
+			if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+				t.Fatalf("expected closed connection after read_failed, got %v", err)
+			}
+		})
+	}
+}
+
+func TestHelperServerHandleConnectionDropsIdleClientAtReadDeadline(t *testing.T) {
+	server := &helperServer{token: cachedToken{jwt: "header.payload.signature", expiry: time.Now().Add(time.Minute)}}
+	socketPath := startHandleConnectionEndpoint(t, server)
+	connection, err := net.Dial("unix", socketPath)
+	if err != nil {
+		t.Fatalf("dial identity socket: %v", err)
+	}
+	defer connection.Close()
+	_ = connection.SetReadDeadline(time.Now().Add(7 * time.Second))
+	reader := bufio.NewReader(connection)
+	line, err := reader.ReadString('\n')
+	t.Logf("refusal: %v", err)
+	if line != "" || !errors.Is(err, io.EOF) {
+		t.Fatalf("expected closed connection after idle read deadline, got line %q err %v", line, err)
+	}
+}
+
+func TestHelperServerCurrentTokenHonorsExpiryBoundary(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		expiry := time.Now()
+		for _, tc := range []struct {
+			name    string
+			expiry  time.Time
+			wantErr string
+		}{
+			{"one step before expiry", expiry.Add(time.Nanosecond), ""},
+			{"at expiry", expiry, "token expired"},
+			{"one step after expiry", expiry.Add(-time.Nanosecond), "token expired"},
+		} {
+			server := &helperServer{token: cachedToken{jwt: "header.payload.signature", expiry: tc.expiry}}
+			token, err := server.currentToken()
+			if tc.wantErr != "" {
+				requireRefusal(t, err, tc.wantErr)
+				if token.jwt != "" || !token.expiry.IsZero() {
+					t.Fatalf("%s: expected zero cached token, got %+v", tc.name, token)
+				}
+				continue
+			}
+			if err != nil || token.jwt != "header.payload.signature" || !token.expiry.Equal(tc.expiry) {
+				t.Fatalf("%s: expected valid token, got %+v err %v", tc.name, token, err)
+			}
+		}
+	})
 }
 
 func TestWaitForHelperReadinessReturnsHelpfulHelperFailure(t *testing.T) {
