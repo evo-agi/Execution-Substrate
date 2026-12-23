@@ -270,7 +270,11 @@ func TestESTakesACAFileFromItsEnvironment(t *testing.T) {
 // environment, in the packages of this module that they are built from. A
 // variable that names a path belongs into TrustedPaths of the service's
 // config package, like a field of its config. The packages of Go and of
-// other modules are not looked at.
+// other modules are not looked at, so a call that reads the environment
+// inside them is not found: x509.SystemCertPool or a tls.Config without
+// RootCAs (SSL_CERT_FILE, SSL_CERT_DIR), os.TempDir and os.CreateTemp or
+// os.MkdirTemp without a folder (TMPDIR), exec.LookPath and exec.Command with
+// a bare name (PATH), os.UserHomeDir (HOME), and the time zone (TZ).
 var environmentReads = []string{
 	`es/config: os.Getenv("SSL_CERT_FILE")`,
 }

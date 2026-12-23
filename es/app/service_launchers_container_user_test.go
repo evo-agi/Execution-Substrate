@@ -133,6 +133,8 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		// noRuntimeSetting leaves storage.runtime_dir out of the config.
 		runtimeSetting   func(runtime string) string
 		noRuntimeSetting bool
+		// configMode, when set, is the mode of the config file.
+		configMode os.FileMode
 	}
 	identityCases := []testCase{
 		{name: "caller's IDs", idMode: "real", wantUser: callerUser, wantEvents: launchEvents},
@@ -164,52 +166,73 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			refusal: "ARS storage check failed: ARS cannot create files in this directory as 4242:4343", fix: "index directory", hintUser: "4242:4343",
 		},
 		{
-			// The identity may write to the index directory through the
-			// other class but not search it, so ARS could not reach the
-			// index. The index itself is readable through the other class.
+			// The identity owns the index directory and may write to it but
+			// not search it, so ARS could not reach the index. The caller,
+			// who checks ARS's paths on the host, gets the other class.
 			name: "index directory the container identity cannot search refused", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantEvents: checkRefusalEvents,
 			refusal: "ARS storage check failed: ARS cannot search this directory as 4242:4343", fix: "index directory", hintUser: "4242:4343",
-			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o772, index: 0o644} {
-					if err := os.Chmod(path, mode); err != nil {
-						t.Fatal(err)
-					}
-				}
-			},
+			arrange: lendTestIndexDir("4242:4343", 0o655),
 		},
 		{
-			// The identity may create files in the index directory and search
-			// it through the other class, but not list it. ARS opens that
-			// directory for reading to sync it after every write of the
-			// index, so it could not register an artifact.
+			// The identity owns the index directory and may create files in
+			// it and search it, but not list it. ARS opens that directory for
+			// reading to sync it after every write of the index, so it could
+			// not register an artifact.
 			name: "index directory the container identity cannot list refused", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantEvents: checkRefusalEvents,
 			refusal: "ARS storage check failed: ARS cannot list this directory as 4242:4343", fix: "index directory", hintUser: "4242:4343",
-			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o773, index: 0o644} {
-					if err := os.Chmod(path, mode); err != nil {
-						t.Fatal(err)
-					}
-				}
+			arrange: lendTestIndexDir("4242:4343", 0o355),
+		},
+		{
+			// Storage of the identity, which is another UID than the caller.
+			// Python cannot read ACLs here, as on every host but Linux. The
+			// storage check and the check of ARS's paths do not read them, so
+			// that changes nothing.
+			name: "storage of the identity accepted where Python cannot read ACLs", idMode: "fake", fakeUID: "4242", fakeGID: callerGID,
+			wantUser: "4242:" + callerGID, wantEvents: launchEvents, pythonHook: "no-acl-reads",
+			arrange: lendTestStorage("4242:" + callerGID),
+		},
+		{
+			name: "storage of the identity accepted where reading an ACL fails", idMode: "fake", fakeUID: "4242", fakeGID: callerGID,
+			wantUser: "4242:" + callerGID, wantEvents: launchEvents, pythonHook: "acl-read-error",
+			arrange: lendTestStorage("4242:" + callerGID),
+		},
+		// ARS's paths are held to the rule for them before the check starts
+		// its container, which would write into them (configuration.md,
+		// "Paths a service trusts").
+		{
+			name: "storage shared through the caller's group refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS start refused: ", refusalTailFor: testSharedIndexDirRefusalTail,
+			arrange: shareTestStorageThroughGroup, after: requireTestIndexUntouched,
+		},
+		{
+			// The check would write the index anew as a 0600 file of ARS's
+			// identity, so the index has to be judged as it is before that.
+			name: "index that another account owns refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS start refused: storage.index_file ",
+			refusalTailFor: func(storage, index string) string {
+				return index + " on this host belongs to user 4242: give it to root or to user " + strconv.Itoa(os.Getuid()) + ", the user ARS runs as (.docs/system_overview/configuration.md, \"Paths a service trusts\")"
 			},
+			arrange: func(t *testing.T, storage, index string) {
+				lendTestPaths(t, requireTestStorageCheckDocker(t), "4242:4343", 0o644, index)
+			},
+			after: requireTestIndexUntouched, needsNonRoot: true,
 		},
 		{
-			// Storage the caller owns and shares with the identity's GID,
-			// which is the caller's primary GID. The identity is another UID,
-			// so only the group class lets it in. Python cannot read ACLs
-			// here, as on every host but Linux; the storage check no longer
-			// reads them, so that changes nothing: it passes, and the check of
-			// ARS's paths on the host then refuses what the group can write
-			// (configuration.md, "Paths a service trusts").
-			name: "storage shared through the identity's GID refused where Python cannot read ACLs", idMode: "fake", fakeUID: "4242", fakeGID: callerGID,
-			wantEvents: checkRefusalEvents, pythonHook: "no-acl-reads",
-			refusal: "ARS start refused: ", refusalTailFor: testSharedIndexDirRefusalTail,
-			arrange: shareTestStorageThroughGroup,
+			name: "index that group can write refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS start refused: storage.index_file ", refusalTailFor: testIndexModeRefusalTail("0620"),
+			arrange: chmodTestIndex(0o620), after: requireTestIndexUntouched,
 		},
 		{
-			name: "storage shared through the identity's GID refused where reading an ACL fails", idMode: "fake", fakeUID: "4242", fakeGID: callerGID,
-			wantEvents: checkRefusalEvents, pythonHook: "acl-read-error",
-			refusal: "ARS start refused: ", refusalTailFor: testSharedIndexDirRefusalTail,
-			arrange: shareTestStorageThroughGroup,
+			name: "index that others can write refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS start refused: storage.index_file ", refusalTailFor: testIndexModeRefusalTail("0602"),
+			arrange: chmodTestIndex(0o602), after: requireTestIndexUntouched,
+		},
+		{
+			// The config names what the check mounts and writes, so it is
+			// judged before that too.
+			name: "config that others can write refused", idMode: "real", wantEvents: hostRefusalEvents, configMode: 0o606,
+			refusal: "ARS start refused: the config file ", refusalTail: " on this host has mode 0606: remove its group and other write permission (chmod go-w)",
+			after: requireTestIndexUntouched,
 		},
 		{
 			name: "missing index file refused", idMode: "real", wantEvents: hostRefusalEvents,
@@ -886,14 +909,14 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			refusal: "ARS storage check failed: ARS cannot search this directory", fix: "storage",
 			needsNonRoot: true, needsSudo: true, needsSupplementaryGroup: true,
 			arrange: func(t *testing.T, storage, index string) {
-				giveTestStorageToRoot(t, storage, testSupplementaryGroup(t), 0o770, 0o660)
+				giveTestStorageToRoot(t, storage, testSupplementaryGroup(t), 0o750, 0o640)
 			},
 		},
 		{
 			// Root owns the storage and shares it with the caller's primary
 			// group, which the container keeps, so ARS could use it, but so
 			// could everyone else in the group.
-			name: "storage shared through the primary group refused", idMode: "real", wantEvents: checkRefusalEvents,
+			name: "storage shared through the primary group refused", idMode: "real", wantEvents: hostRefusalEvents,
 			refusal: "ARS start refused: storage.root_dir ", refusalTailFor: testSharedStorageRefusalTail,
 			needsNonRoot: true, needsSudo: true,
 			arrange: func(t *testing.T, storage, index string) {
@@ -906,7 +929,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			// caller's UID grants it. The kernel decides by the ACL, and the
 			// group bits of the mode show the ACL's mask, so they tell that
 			// someone other than the owner can write.
-			name: "storage with an access ACL that grants the identity refused", idMode: "real", wantEvents: checkRefusalEvents,
+			name: "storage with an access ACL that grants the identity refused", idMode: "real", wantEvents: hostRefusalEvents,
 			refusal: "ARS start refused: storage.root_dir ", refusalTailFor: testSharedStorageRefusalTail,
 			needsNonRoot: true, needsSudo: true, needsSetfacl: true,
 			arrange: func(t *testing.T, storage, index string) {
@@ -922,7 +945,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			refusal: "ARS storage check failed: ARS cannot search this directory", fix: "storage",
 			needsNonRoot: true, needsSudo: true, needsSetfacl: true,
 			arrange: func(t *testing.T, storage, index string) {
-				giveTestStorageToRoot(t, storage, os.Getegid(), 0o770, 0o640)
+				giveTestStorageToRoot(t, storage, os.Getegid(), 0o750, 0o640)
 				runTestSudo(t, "setfacl", "-m", "u:"+strconv.Itoa(os.Getuid())+":---", storage)
 			},
 		},
@@ -946,11 +969,12 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			refusal: "ARS storage check failed: ARS cannot search this directory on its way to storage.root_dir as 4242:4343: ", storageUnderIndexDir: "data",
 			refusalTail: ". ARS runs as 4242:4343, your UID and primary group, with no supplementary groups; give that identity search permission on this directory, or choose a path it can reach",
 			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o777, index: 0o644, filepath.Dir(storage): 0o700, storage: 0o777} {
+				for path, mode := range map[string]os.FileMode{index: 0o644, filepath.Dir(storage): 0o700} {
 					if err := os.Chmod(path, mode); err != nil {
 						t.Fatal(err)
 					}
 				}
+				lendTestDirs(t, requireTestStorageCheckDocker(t), "4242:4343", storage, filepath.Dir(index))
 			},
 		},
 		{
@@ -987,37 +1011,33 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				return ": " + filepath.Dir(storage) + ". ARS runs as 4242:4343, your UID and primary group, with no supplementary groups; give that identity search permission on this directory, or choose a path it can reach"
 			},
 			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o777, index: 0o644, filepath.Dir(storage): 0o700, storage: 0o777} {
+				for path, mode := range map[string]os.FileMode{index: 0o644, filepath.Dir(storage): 0o700} {
 					if err := os.Chmod(path, mode); err != nil {
 						t.Fatal(err)
 					}
 				}
+				lendTestDirs(t, requireTestStorageCheckDocker(t), "4242:4343", storage, filepath.Dir(index))
 			},
 		},
 		{
-			// Audit finding A12-2 (a): the index directory has the sticky
-			// bit, and the identity owns neither it nor the index. It may
-			// create files there and read the index, but the kernel refuses
-			// to let it rename a file over the index, which is how ARS writes
-			// it. The refusal leaves the index as it was.
-			name: "index in a sticky directory the identity owns neither of refused", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantEvents: checkRefusalEvents,
-			refusal: "ARS storage check failed: ARS cannot rename a new file over the index file as 4242:4343: ", fix: "index", hintUser: "4242:4343",
-			refusalTail: ". ARS writes the index that way. In a directory with the sticky bit, only the owner of the file or of the directory may, and an immutable or append-only attribute on the index or its directory prevents it for everyone. ARS runs as 4242:4343,",
-			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o777 | os.ModeSticky, index: 0o644, storage: 0o777} {
-					if err := os.Chmod(path, mode); err != nil {
-						t.Fatal(err)
-					}
-				}
+			// Audit finding A12-2 (a): the identity may create files in the
+			// index directory and read the index, but the kernel refuses to
+			// let it rename a file over an immutable index, which is how ARS
+			// writes it. The refusal leaves the index as it was.
+			name: "index that cannot be replaced refused", idMode: "real", wantEvents: checkRefusalEvents, needsSudo: true,
+			refusal: "ARS storage check failed: ARS cannot rename a new file over the index file as " + callerUser + ": ",
+			refusalTailFor: func(storage, index string) string {
+				return ": " + index + ". ARS writes the index that way, and an immutable or append-only attribute on the index or its directory prevents it for everyone"
 			},
-			after: requireTestIndexUntouched,
+			arrange: func(t *testing.T, storage, index string) { setTestAttribute(t, "i", index) },
+			after:   requireTestIndexUntouched,
 		},
 		{
 			// The identity owns the index, so the sticky rule lets it replace
-			// it (C24 of the audit) and the storage check passes. But anyone
-			// could put a record of a failed sync beside the index, so the
-			// check of ARS's paths on the host refuses the folder.
-			name: "index the identity owns in a sticky directory refused", idMode: "real", wantEvents: checkRefusalEvents,
+			// it (C24 of the audit). But anyone could put a record of a failed
+			// sync beside the index, so the check of ARS's paths refuses the
+			// folder.
+			name: "index the identity owns in a sticky directory refused", idMode: "real", wantEvents: hostRefusalEvents,
 			refusal: "ARS start refused: the folder of storage.index_file ",
 			refusalTailFor: func(storage, index string) string {
 				return filepath.Dir(index) + " on this host is a folder that other users can write, and its sticky bit does not protect the state in it: name a folder that other users cannot write (.docs/system_overview/configuration.md, \"Paths a service trusts\")"
@@ -1027,7 +1047,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			after: requireTestIndexRewrittenLikeARS,
+			after: requireTestIndexUntouched,
 		},
 		{
 			// O-12-2 (Q07): GID 0 is not root. 4242:0 gets the other class on
@@ -1036,18 +1056,17 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			name: "identity with GID 0 refused on storage only its owner may use", idMode: "fake", fakeUID: "4242", fakeGID: "0", wantEvents: checkRefusalEvents,
 			refusal: "ARS storage check failed: ARS cannot search this directory as 4242:0", fix: "storage", hintUser: "4242:0",
 			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{storage: 0o700, filepath.Dir(index): 0o777, index: 0o644} {
-					if err := os.Chmod(path, mode); err != nil {
-						t.Fatal(err)
-					}
+				if err := os.Chmod(storage, 0o700); err != nil {
+					t.Fatal(err)
 				}
+				lendTestIndexDir("4242:0", 0o755)(t, storage, index)
 			},
 		},
 		{
 			// Docker resolves a bind source that is a symbolic link, so ARS
 			// would work, but whoever owns the link or a folder above its
 			// target could give ARS another storage at its next start.
-			name: "symlinked storage root refused", idMode: "real", wantEvents: checkRefusalEvents, symlinkedStorage: true,
+			name: "symlinked storage root refused", idMode: "real", wantEvents: hostRefusalEvents, symlinkedStorage: true,
 			refusal: "ARS start refused: storage.root_dir ",
 			refusalTailFor: func(storage, index string) string {
 				return "storage.root_dir " + storage + " is a symbolic link on this host: name storage.root_dir by a path with no link in it (.docs/system_overview/configuration.md, \"Paths a service trusts\")"
@@ -1110,7 +1129,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(dir, "sha256:ab"), []byte("blob"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				makeTestDirectoryAppendOnly(t, dir)
+				setTestAttribute(t, "a", dir)
 			},
 			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
 				requireTestIndexUntouchedLeavingOneFileIn(t, storage, index, before, filepath.Join(storage, "sha256", "ab"))
@@ -1124,7 +1143,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			},
 			needsSudo: true,
 			arrange: func(t *testing.T, storage, index string) {
-				makeTestDirectoryAppendOnly(t, filepath.Dir(index))
+				setTestAttribute(t, "a", filepath.Dir(index))
 			},
 			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
 				requireTestIndexUntouchedLeavingOneFileIn(t, storage, index, before, filepath.Dir(index))
@@ -1337,6 +1356,11 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				}
 				if err := os.WriteFile(config, data, 0o600); err != nil {
 					t.Fatal(err)
+				}
+				if test.configMode != 0 {
+					if err := os.Chmod(config, test.configMode); err != nil {
+						t.Fatal(err)
+					}
 				}
 				dockerfile := filepath.Join(proof, "Dockerfile")
 				if err := os.WriteFile(dockerfile, []byte("synthetic fixture\n"), 0o600); err != nil {
@@ -2687,7 +2711,7 @@ func testARSStorageCheckCommand(t *testing.T, docker testStorageCheckDocker, rep
 	if err := os.WriteFile(config, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	command := exec.Command("/bin/bash", "-c", `source "$1/scripts/internal/control_plane.sh" && verify_ars_storage_for_operator "$2" "$3"`,
+	command := exec.Command("/bin/bash", "-c", `source "$1/scripts/internal/bringup.sh" && source "$1/scripts/internal/control_plane.sh" && verify_ars_storage_for_operator "$2" "$3"`,
 		"verify", repo, config, strconv.Itoa(os.Getuid())+":"+strconv.Itoa(os.Getgid()))
 	command.Env = auditControlledScriptEnv(t, append([]string{
 		"PATH=" + auditSafeScriptPath(t),
@@ -2929,21 +2953,69 @@ func giveTestRuntimeDir(t *testing.T, docker testStorageCheckDocker, runtime, ow
 		"--entrypoint", "/bin/chown", testStorageCheckImage, "-R", owner, "/runtime")
 }
 
-// lendTestDirs gives each folder alone, not what it holds, mode 0755 and to
-// owner, as root in a container, and hands it back to the caller for the
-// cleanup, in the reverse order, so that a folder inside another comes first.
-func lendTestDirs(t *testing.T, docker testStorageCheckDocker, owner string, dirs ...string) {
-	t.Helper()
-	give := func(owner, dir string) {
-		docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", dir+":/lent",
-			"--entrypoint", "/bin/chown", testStorageCheckImage, owner, "/lent")
-	}
-	for _, dir := range dirs {
-		if err := os.Chmod(dir, 0o755); err != nil {
+// lendTestIndexDir arranges an index that everyone can read in a folder of
+// owner with mode.
+func lendTestIndexDir(owner string, mode os.FileMode) func(*testing.T, string, string) {
+	return func(t *testing.T, storage, index string) {
+		t.Helper()
+		if err := os.Chmod(index, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		give(owner, dir)
-		t.Cleanup(func() { give(strconv.Itoa(os.Getuid())+":"+strconv.Itoa(os.Getgid()), dir) })
+		lendTestPaths(t, requireTestStorageCheckDocker(t), owner, mode, filepath.Dir(index))
+	}
+}
+
+// lendTestStorage arranges storage and the index's folder of owner.
+func lendTestStorage(owner string) func(*testing.T, string, string) {
+	return func(t *testing.T, storage, index string) {
+		t.Helper()
+		lendTestIndexDir(owner, 0o755)(t, storage, index)
+		lendTestDirs(t, requireTestStorageCheckDocker(t), owner, storage)
+	}
+}
+
+func lendTestDirs(t *testing.T, docker testStorageCheckDocker, owner string, dirs ...string) {
+	t.Helper()
+	lendTestPaths(t, docker, owner, 0o755, dirs...)
+}
+
+// lendTestPaths gives each path alone, not what a folder holds, mode and to
+// owner, as root in a container, and hands it back to the caller for the
+// cleanup, in the reverse order, so that a folder inside another comes first.
+func lendTestPaths(t *testing.T, docker testStorageCheckDocker, owner string, mode os.FileMode, paths ...string) {
+	t.Helper()
+	give := func(owner, path string) {
+		docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", path+":/lent",
+			"--entrypoint", "/bin/chown", testStorageCheckImage, owner, "/lent")
+	}
+	for _, path := range paths {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		give(owner, path)
+		t.Cleanup(func() {
+			give(strconv.Itoa(os.Getuid())+":"+strconv.Itoa(os.Getgid()), path)
+			if err := os.Chmod(path, 0o755); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+func chmodTestIndex(mode os.FileMode) func(*testing.T, string, string) {
+	return func(t *testing.T, storage, index string) {
+		t.Helper()
+		if err := os.Chmod(index, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// testIndexModeRefusalTail is what the check of ARS's paths says about an
+// index with a mode that lets others write it.
+func testIndexModeRefusalTail(mode string) func(storage, index string) string {
+	return func(storage, index string) string {
+		return index + " on this host has mode " + mode + ": remove its group and other write permission (chmod go-w)"
 	}
 }
 
@@ -3155,25 +3227,25 @@ func requireTestIndexUntouched(t *testing.T, storage, index string, before testI
 	requireNoTestStorageCheckLeftovers(t, storage, index)
 }
 
-// makeTestDirectoryAppendOnly gives dir the append-only attribute through
-// passwordless sudo, so that nobody can remove a file from it, and takes it
-// away again when the test ends. It skips where the file system has no such
-// attribute.
-func makeTestDirectoryAppendOnly(t *testing.T, dir string) {
+// setTestAttribute gives path the attribute "a" (append-only: nobody can
+// remove a file from a directory) or "i" (immutable: nobody can replace a
+// file) through passwordless sudo, and takes it away again when the test
+// ends. It skips where the file system has no such attribute.
+func setTestAttribute(t *testing.T, attribute, path string) {
 	t.Helper()
 	if _, err := exec.LookPath("chattr"); err != nil {
-		t.Skip("needs chattr to make a directory append-only")
+		t.Skip("needs chattr to make a path append-only or immutable")
 	}
-	output, err := exec.Command("sudo", "-n", "chattr", "+a", dir).CombinedOutput()
+	output, err := exec.Command("sudo", "-n", "chattr", "+"+attribute, path).CombinedOutput()
 	if err != nil {
 		if strings.Contains(string(output), "Operation not supported") || strings.Contains(string(output), "Inappropriate ioctl") {
-			t.Skipf("the test file system has no append-only attribute: %s", strings.TrimSpace(string(output)))
+			t.Skipf("the test file system has no attribute %s: %s", attribute, strings.TrimSpace(string(output)))
 		}
-		t.Fatalf("sudo chattr +a %s: %v: %s", dir, err, output)
+		t.Fatalf("sudo chattr +%s %s: %v: %s", attribute, path, err, output)
 	}
 	t.Cleanup(func() {
-		if output, err := exec.Command("sudo", "-n", "chattr", "-a", dir).CombinedOutput(); err != nil {
-			t.Errorf("sudo chattr -a %s: %v: %s", dir, err, output)
+		if output, err := exec.Command("sudo", "-n", "chattr", "-"+attribute, path).CombinedOutput(); err != nil {
+			t.Errorf("sudo chattr -%s %s: %v: %s", attribute, path, err, output)
 		}
 	})
 }

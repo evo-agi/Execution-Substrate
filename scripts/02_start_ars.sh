@@ -30,6 +30,8 @@ CONTAINER_USER="$(control_plane_operator_user ARS)"
 ensure_control_plane_image "${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}/logs/control-plane-image-build.log"
 # The storage check runs in a container with ARS's name and writes the index
 # the way ARS does, so the ARS container this launcher replaces goes first.
+# Before that container it holds the host's paths of ARS to the rule for them,
+# as verify_service_paths_on_host does for the other services.
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 # scripts/01_bringup.sh stops this launcher with SIGTERM to its child processes
 # and to the launcher, waits for the launcher to end, and then removes ARS's
@@ -41,10 +43,6 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 verify_ars_storage_for_operator "${ARS_CONFIG}" "${CONTAINER_USER}"
 trap - TERM HUP
-# In the container ARS sees only what is bound into it, so the host's folders
-# above its files are checked here, at every start, once the check above has
-# made the storage directories that were missing.
-verify_service_paths_on_host ars "${ARS_CONFIG}" "${CONTAINER_USER%%:*}"
 # scripts/01_bringup.sh up starts ARS's readiness wait only once this check
 # has passed, because on large storage the check takes a while. It names a file
 # for this launcher to create then. The file only reports a passed check; there

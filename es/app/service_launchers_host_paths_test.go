@@ -25,7 +25,7 @@ func TestLaunchersCheckServicePathsOnTheHost(t *testing.T) {
 		// folders are the config's folders that hold state.
 		folders []string
 	}{
-		{"ars", "02_start_ars.sh", "ARS", "docker image\ndocker rm\ndocker run\n", []string{"storage.root_dir", "storage.runtime_dir"}},
+		{"ars", "02_start_ars.sh", "ARS", "docker image\ndocker rm\n", []string{"storage.root_dir", "storage.runtime_dir"}},
 		{"egs", "03_start_egs.sh", "EGS", "docker image\n", nil},
 		{"ags", "04_start_ags.sh", "AGS", "docker image\n", nil},
 		{"es", "05_start_es.sh", "ES", "docker image\n", []string{"state.dir", "execution.staging_root_dir", "execution.results_root_dir"}},
@@ -120,8 +120,9 @@ exit 97
 					want := service.before + "docker rm\ndocker run\n"
 					if service.name == "ars" {
 						// ARS's launcher removes the old container before
-						// its storage check, which runs one of its own.
-						want = service.before + "docker run\n"
+						// its storage check, which checks the paths and then
+						// runs a container of its own.
+						want = service.before + "docker run\ndocker run\n"
 					}
 					if err != nil || string(called) != want {
 						t.Fatalf("the launcher did not start %s: err=%v events=%q output=%q", service.label, err, called, output)
@@ -145,6 +146,86 @@ exit 97
 				}
 			})
 		}
+	}
+}
+
+// scripts/01_bringup.sh up holds ARS's paths to the same rule before it
+// starts any service and before its storage check writes into them. Like ES's
+// launcher, it reads the paths in UTF-8 whatever the host's locale.
+func TestBringupChecksARSPathsBeforeItStartsAService(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		index   os.FileMode
+		latin1  bool
+		refused string
+	}{
+		{name: "an index only its owner can write starts ARS", index: 0o600},
+		{name: "a key with an accent in its name starts ARS under a Latin-1 locale", index: 0o600, latin1: true},
+		{name: "an index its group can write is refused", index: 0o620, refused: " on this host has mode 0620: remove its group and other write permission (chmod go-w) ("},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var locale []string
+			if test.latin1 {
+				locale = latin1LocaleEnv(t)
+			}
+			workspace, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			index, key, config := filepath.Join(workspace, "index.json"), filepath.Join(workspace, "k\u00e9y.pem"), filepath.Join(workspace, "ars.json")
+			data, err := json.Marshal(map[string]any{
+				"tls":     map[string]string{"key_file": key},
+				"storage": map[string]string{"root_dir": filepath.Join(workspace, "storage"), "index_file": index, "runtime_dir": filepath.Join(workspace, "runtime")},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for path, content := range map[string][]byte{index: []byte("{}\n"), key: nil, config: data} {
+				if err := os.WriteFile(path, content, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(index, test.index); err != nil {
+				t.Fatal(err)
+			}
+			bin := filepath.Join(workspace, "bin")
+			if err := os.Mkdir(bin, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\necho \"docker $1\" >> \"$DOCKER_EVENTS\"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			events := filepath.Join(workspace, "events")
+			// Only the steps that need Docker or ES's config are left out.
+			command := exec.Command("/bin/bash", "-c", `source "$1" --help >/dev/null
+for step in require_bringup_common_env check_docker_ready ensure_control_plane_image probe_control_plane_host_loopback verify_es_staging_invariant; do
+  eval "${step}() { :; }"
+done
+start_managed_service() { echo "start $1"; exit 0; }
+cmd_up`, "bash", filepath.Join(executionPlatformRepoRoot(t), "scripts", "01_bringup.sh"))
+			command.Dir = workspace
+			command.Env = auditControlledScriptEnv(t, append([]string{
+				"PATH=" + bin + string(os.PathListSeparator) + auditSafeScriptPath(t),
+				"DOCKER_EVENTS=" + events,
+				"ARS_CONFIG=" + config, "ES_CONFIG=" + config, "BRINGUP_DIR=" + filepath.Join(workspace, "bringup"),
+				"CONTROL_PLANE_IMAGE=execution-substrate/control-plane:fixture",
+			}, locale...)...)
+			output, err := command.CombinedOutput()
+			called, readErr := os.ReadFile(events)
+			if test.refused == "" {
+				if err != nil || string(output) != "start ars\n" || string(called) != "docker run\n" {
+					t.Fatalf("err=%v output=%q docker=%q, want the storage check's container and then ARS", err, output, called)
+				}
+				return
+			}
+			line := "ARS start refused: storage.index_file " + index + test.refused
+			if err == nil || !strings.HasPrefix(string(output), line) || strings.Count(string(output), "\n") != 1 {
+				t.Fatalf("err=%v output=%q, want one line that begins with %q", err, output, line)
+			}
+			if !os.IsNotExist(readErr) {
+				t.Fatalf("the refused storage check called docker: %q (%v)", called, readErr)
+			}
+		})
 	}
 }
 

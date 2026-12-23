@@ -62,12 +62,13 @@ can write.
 - Certificates and CAs are not secret, but who replaces a CA decides whom the
   service believes. `execution.runtime_support_binary` is a program that ES
   copies into every run.
-- `SSL_CERT_FILE` is the one path that a service takes from its environment.
+- `SSL_CERT_FILE` is the one path from its environment that a service trusts.
   When the workload-zone Vault config carries a CA, ES gives each run a TLS
   bundle of that CA and the system's CAs. It reads the system's CAs from the
   file that `SSL_CERT_FILE` names when ES starts, and without that variable
   from the first of the usual files below `/etc`, which belong to the host.
-  The launchers do not pass the variable to ES.
+  ES checks the named file at every start, also when that config carries no
+  CA. The launchers do not pass the variable to ES.
 - ARS writes its index anew beside the old one, and keeps its record of a
   failed sync there, so the folder of `storage.index_file` holds state.
 - An execution root that is missing is accepted when ES makes it at its start,
@@ -76,11 +77,14 @@ can write.
 - A refusal is one line at startup that names the path, the folder, what is
   wrong with it and what to do. Take the write permission away
   (`chmod go-w <folder>`), give the file or folder to root or to the
-  service's user, or name the path without a link in it.
-- On Ubuntu a user's umask is `002`, so a folder that a user makes, a clone of
-  this repository among them, can be written by that user's group. The
-  scripts of this repository make no folder for a service that way; check
-  the folders you make yourself.
+  service's user, or name the path without a link in it. Where another user
+  could write a file, put a fresh copy in its place instead of changing its
+  owner or mode. Where another user could write a folder that holds state,
+  also look in it for files that are not yours.
+- On Ubuntu a user's umask is `002`, so a file or folder that a user makes, a
+  clone of this repository among them, can be written by that user's group.
+  The scripts of this repository make no folder for a service that way; check
+  the files and folders you make yourself.
 - The mode's group bits show the mask of a POSIX ACL, so a folder that an ACL
   lets someone else write is refused too. ACLs of other systems, such as
   macOS, are not looked at.
@@ -118,6 +122,9 @@ What the rule does not cover:
   leave the option off, which is the default. On macOS a volume that ignores
   ownership shows every user its files as their own: keep no path of a service
   on one.
+- The rule sees the folders above the name in the config. So name a folder
+  itself, and not a bind mount of one that lies below a folder others can
+  write.
 - `execution.spire_workload_api_socket_path` is not on the list: ES does not
   open the socket, and the SPIRE agent may run as another user. Let only root
   and the agent's user write the folders above it.
@@ -128,8 +135,7 @@ What the rule does not cover:
   service's user can put something else there later, as long as what is there
   stays. The sticky bit protects only what exists: once root or the service's
   user removes a file or folder below `/tmp`, as a cleaner of old files does,
-  anyone can make it again. So keep no secret and no state that has to last
-  below `/tmp`.
+  anyone can make it again. So keep no path of a service below `/tmp`.
 - CGS does not hold its paths to the rule. It is retired and will be removed.
 
 ## Workload-Zone Vault Runtime Config
@@ -242,7 +248,7 @@ until then this section describes current behavior.
 - `storage.root_dir` must point to a writable directory
 - `storage.index_file` must point to a writable file path
 - `storage.runtime_dir` must point to an existing directory in which ARS's identity can create, read and write its runtime record `ars-sync-state`; ARS does not start otherwise. The record must be a regular file, not a symbolic link, and group and others must not be able to write the directory or the record (`contracts.md` section 6). ARS records a failed sync there first, so that a restart before the host reboots keeps its writes stopped (`contracts.md` section 6). It belongs to one ARS, and is meant to be on a file system that only a reboot clears, apart from the storage: on Linux a directory under `/run`. Under systemd, give it with `RuntimeDirectory=` and `RuntimeDirectoryPreserve=yes`, or with a `tmpfiles.d` rule, because a runtime directory removed when ARS stops loses the record. The record carries the host's boot ID, so a directory that survives a reboot also works, as in a supported-local proof root, which keeps it at `<proof root>/ars-runtime`
-- in bring-up, ARS runs as the operator's UID and primary GID; before starting ARS, `scripts/02_start_ars.sh` (and `scripts/01_bringup.sh up`, before any service) refuses unless `storage.root_dir` and `storage.index_file` are absolute and in normal form (ARS opens them exactly as written, while its mounts use the normal form), creates a missing storage root as the operator, refuses unless the index file exists as a regular file, not a symbolic link, refuses unless `storage.runtime_dir` is absolute and in normal form and creates it as the operator with mode `0700` when it is missing, refuses a runtime directory, or a runtime record in it, that group or others can write, as ARS does, or that an account other than ARS's identity owns (root may own the directory), refuses a runtime directory that is a symbolic link (whoever owns the link could point it elsewhere before ARS starts), and then does what ARS does with its storage in a short-lived container that runs exactly as ARS will: the same image, the same UID:GID with no supplementary groups, the same mounts, and ARS's container name, so Docker refuses the check while an ARS container still exists. In it, the check searches every directory on the way to the storage root and the index directory, creates and removes a file in the index directory and in every storage directory, finds its file again by listing each storage directory and the index directory (ARS opens each of them for reading to sync it after a write), reads the index and every stored file, refuses any symbolic link or special file below the storage root (ARS never creates one), refuses a runtime record that is a symbolic link or not a regular file, opens ARS's runtime record in the runtime directory for reading and writing, creating it empty with mode `0600` when it is missing, as ARS does at startup, and last rewrites the index the way ARS does (a new `0600` file with the same content, renamed over it), so the kernel decides each step for that identity. The check starts no process per directory and takes seconds even at ARS's full `sha256/xx/yy` fan-out of 65,794 directories, and `scripts/01_bringup.sh up` starts ARS's readiness wait only once ARS's launcher has passed its own run of the check. The launcher then holds ARS's paths to the rule in "Paths a service trusts" on the host, before it starts ARS
+- in bring-up, ARS runs as the operator's UID and primary GID; before starting ARS, `scripts/02_start_ars.sh` (and `scripts/01_bringup.sh up`, before any service) refuses unless `storage.root_dir` and `storage.index_file` are absolute and in normal form (ARS opens them exactly as written, while its mounts use the normal form), creates a missing storage root as the operator, refuses unless the index file exists as a regular file, not a symbolic link, refuses unless `storage.runtime_dir` is absolute and in normal form and creates it as the operator with mode `0700` when it is missing, refuses a runtime directory, or a runtime record in it, that group or others can write, as ARS does, or that an account other than ARS's identity owns (root may own the directory), refuses a runtime directory that is a symbolic link (whoever owns the link could point it elsewhere before ARS starts), then, before anything is written into them, holds ARS's paths to the rule in "Paths a service trusts" on the host, and last does what ARS does with its storage in a short-lived container that runs exactly as ARS will: the same image, the same UID:GID with no supplementary groups, the same mounts, and ARS's container name, so Docker refuses the check while an ARS container still exists. In it, the check searches every directory on the way to the storage root and the index directory, creates and removes a file in the index directory and in every storage directory, finds its file again by listing each storage directory and the index directory (ARS opens each of them for reading to sync it after a write), reads the index and every stored file, refuses any symbolic link or special file below the storage root (ARS never creates one), refuses a runtime record that is a symbolic link or not a regular file, opens ARS's runtime record in the runtime directory for reading and writing, creating it empty with mode `0600` when it is missing, as ARS does at startup, and last rewrites the index the way ARS does (a new `0600` file with the same content, renamed over it), so the kernel decides each step for that identity. The check starts no process per directory and takes seconds even at ARS's full `sha256/xx/yy` fan-out of 65,794 directories, and `scripts/01_bringup.sh up` starts ARS's readiness wait only once ARS's launcher has passed its own run of the check
 - `storage.root_dir`, `storage.index_file` and `storage.runtime_dir` are also held to the rule in "Paths a service trusts". So `storage.root_dir`, and the folder that holds `storage.index_file`, cannot be shared with a group or through an ACL, and neither can be a folder like `/tmp`, although ARS could use them: whoever can write there can change the index, remove blobs or put ARS's record of a failed sync there. Give them to the user ARS runs as, or to root, and take the group's write permission away (`chmod go-w`). `storage.root_dir` cannot be a symbolic link either
 - `security.bootstrap_issuer_common_name` must name the legacy/bootstrap issuer that ARS rejects on both read and write paths
 - `authorization.allowed_spiffe_path_prefixes` must allow ES and other intended readers
