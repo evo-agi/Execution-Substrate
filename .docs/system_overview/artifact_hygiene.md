@@ -219,11 +219,10 @@ tracked:
 | Path | Class | Why it remains tracked | Regeneration or drift guard |
 | --- | --- | --- | --- |
 | `.examples/execution_loop/artifacts/static-script-success.tar.gz` | non-authoritative fixture | Default static-script example payload used by `.examples/execution_loop/static_script_success.input.json` and the direct Control Plane static-script example default. | Regenerate with `.examples/execution_loop/artifacts/package_static_script_success.sh`. |
-| `.examples/runtime_identity_reference/dist/runtime_identity_reference.tar.gz` | non-authoritative fixture | Legacy runtime-identity reference example payload retained for example continuity, not for the current platform-owned runtime identity proof path. | Regenerate with `.examples/runtime_identity_reference/package.sh`. |
 | `.out/Dockerfile` | temporary compatibility edge; generated projection | Current bring-up scripts use a checked-in default service-image Dockerfile projection while retaining `scripts/generate_control_plane_dockerfile.sh` as the source-of-truth generator. | `es/app` generator coverage fails if `.out/Dockerfile` drifts from fresh generator output. |
 
-The example archives contain only an `entrypoint` file. They are current
-fixtures for examples and proofs, not authority over ES admission, lifecycle,
+The example archive contains only an `entrypoint` file. It is a current
+fixture for examples and proofs, not authority over ES admission, lifecycle,
 runtime-profile, runtime-identity, retained-result, or readiness contracts.
 
 ## 4. Disallowed tracked byproducts

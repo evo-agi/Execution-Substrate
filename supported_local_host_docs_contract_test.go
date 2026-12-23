@@ -39,9 +39,6 @@ var macHostRetirementNotes = []struct {
 		"The owner retired the Mac VM as an ES host on 2026-12-18, and no host is qualified for the supported-local path below now; its steps stay here while its scripts are in the repository ([host qualification](../../.docs/system_overview/supported_linux_host_qualification.md) section 5).",
 		"Lima `qemu` + Ubuntu 24.04 arm64 on an Apple Silicon Mac was the supported local reference profile for this path until 2026-12-18; no host is qualified for it now.",
 	}},
-	{".runbooks/execution/Governed Execution ES Submit Runtime Identity Vault Login Workload.md", []string{
-		"No host is qualified for the setup script now ([host qualification](../../.docs/system_overview/supported_linux_host_qualification.md) section 5):",
-	}},
 	{".docs/system_overview/configuration.md", []string{
 		"- the supported-local setup script below ran on the Mac VM, which is no longer an ES host, and no host is qualified to run it now ([host qualification](supported_linux_host_qualification.md) section 5)",
 		"No host is qualified for that path now.",
@@ -311,7 +308,6 @@ func TestDocsClaimNoSupportedLocalHost(t *testing.T) {
 		supportedLocalHostDecisionRecord,
 		".docs/system_overview/supported_linux_host_qualification.md",
 		".runbooks/system/Governed Execution ES System Bring-Up.md",
-		".runbooks/execution/Governed Execution ES Submit Runtime Identity Vault Login Workload.md",
 		".docs/execution_lifecycle/contracts.md",
 		".docs/execution_lifecycle/reliable_submit_operational_handoff.md",
 		".docs/standing_rules/execution_admission_and_custody.md",

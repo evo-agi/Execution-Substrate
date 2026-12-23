@@ -118,8 +118,8 @@ func TestARSBlobVerificationContractNamesEveryCoveredReadAndRule(t *testing.T) {
 	if strings.Contains(section, compactText("ES does not trust ARS for the integrity of the bytes it reads.")) {
 		t.Errorf("contracts.md section 5A claims ES verifies every ARS read, but the discovery record is not verified")
 	}
-	if rows := strings.Count(section, "| `:json` |") + strings.Count(section, "| `:bytes` |"); rows != 5 {
-		t.Errorf("contracts.md section 5A must list exactly five covered reads, found %d", rows)
+	if rows := strings.Count(section, "| `:json` |") + strings.Count(section, "| `:bytes` |"); rows != 4 {
+		t.Errorf("contracts.md section 5A must list exactly four covered reads, found %d", rows)
 	}
 }
 
@@ -127,9 +127,8 @@ func TestARSBlobVerificationContractMessagesMatchTheCode(t *testing.T) {
 	section := compactText(arsBlobVerificationContractSection(t))
 	messages := arsBlobMismatchMessages(t)
 	want := map[string]string{
-		"artifactEvidenceDigestMismatchMessage":      "| Aggregate artifact evidence | `503` | `artifact_evidence_unavailable` | `%s` |",
-		"workloadZoneVaultBlobDigestMismatchMessage": "| Workload-zone Vault runtime config | `503` | `workload_zone_vault_unavailable` | `%s` |",
-		"artifactPayloadDigestMismatchMessage":       "| Primary payload | `503` | `payload_unavailable` | `%s` |",
+		"artifactEvidenceDigestMismatchMessage": "| Aggregate artifact evidence | `503` | `artifact_evidence_unavailable` | `%s` |",
+		"artifactPayloadDigestMismatchMessage":  "| Primary payload | `503` | `payload_unavailable` | `%s` |",
 	}
 	if len(messages) != len(want) {
 		t.Fatalf("expected %d mismatch message constants in ES, found %v", len(want), messages)

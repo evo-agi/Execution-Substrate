@@ -216,15 +216,14 @@ func appendDirectoryArgument(directories *[]string) func(string) error {
 }
 
 // refuseIdentityEnvironment ends a run without an identity whose environment
-// still holds part of one: a workload identity endpoint, a workload-zone
-// Vault setting or a credential location. ES sets none of them for such a
-// run, so one that is there comes from the image, or shows a fault in ES.
+// still holds part of one: a workload identity endpoint or a workload-zone
+// Vault setting. ES sets none of them for such a run, so one that is there
+// comes from the image, or shows a fault in ES.
 func refuseIdentityEnvironment(environment []string) error {
 	for _, entry := range environment {
 		key, _, _ := strings.Cut(entry, "=")
 		if key == identityEndpointEnvKey ||
 			strings.HasPrefix(key, "EXEC_WORKLOAD_VAULT_") ||
-			strings.HasPrefix(key, "EXEC_CODEX_") ||
 			strings.HasPrefix(key, "VAULT_") {
 			return fmt.Errorf("a run without an identity must not have the environment variable %s: remove it from the image", key)
 		}

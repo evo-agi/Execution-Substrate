@@ -51,7 +51,7 @@ func TestParseSupervisorArgsReadsTheOptionsOfARunWithoutAnIdentity(t *testing.T)
 }
 
 func TestRefuseIdentityEnvironmentRefusesEveryPartOfAnIdentity(t *testing.T) {
-	// What an agent run gets from ES, Nomad and Docker.
+	// What a run gets from ES, Nomad and Docker.
 	allowed := []string{
 		"EXEC_ARTIFACT_DIGEST=sha256:aa", "EXEC_RUN_ID=run-1", "EXEC_WORK_DIR=/execution/run/work",
 		"SERVICE_ID=execution", "HOME=/execution/run/home", "TMPDIR=/execution/run/tmp",
@@ -69,7 +69,6 @@ func TestRefuseIdentityEnvironmentRefusesEveryPartOfAnIdentity(t *testing.T) {
 		"EXEC_WORKLOAD_IDENTITY_ENDPOINT=",
 		"EXEC_WORKLOAD_VAULT_AUTH_ROLE=service_execution",
 		"EXEC_WORKLOAD_VAULT_JWT_AUDIENCE=vault",
-		"EXEC_CODEX_CREDENTIAL_SOURCE=workload_vault",
 		"VAULT_ADDR=https://vault.internal:8200",
 		"VAULT_CACERT=/etc/ca.pem",
 		"VAULT_TOKEN=x",

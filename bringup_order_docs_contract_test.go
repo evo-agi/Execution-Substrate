@@ -33,8 +33,8 @@ func (step bringUpFullProfileStep) name() string {
 // in this order, and the bullets must be listed in the same order. Steps in
 // a row share a bullet when that bullet says what each of them does: the
 // ARS bullet holds the storage check, which it says runs before any service
-// starts, and ARS's readiness and Vault blob checks; the Nomad bullet holds
-// the access control and the readiness wait.
+// starts, and ARS's readiness; the Nomad bullet holds the access control and
+// the readiness wait.
 var bringUpFullProfileSteps = []bringUpFullProfileStep{
 	{"check_docker_ready", nil, "- verifies Docker readiness"},
 	{"ensure_control_plane_image", nil, "- regenerates `.out/Dockerfile`"},
@@ -44,7 +44,6 @@ var bringUpFullProfileSteps = []bringUpFullProfileStep{
 	{"start_managed_service", []string{`"ars"`, `"${SCRIPT_DIR}/02_start_ars.sh"`}, "- starts ARS,"},
 	{"wait_for_ars_storage_check", nil, "- starts ARS,"},
 	{"wait_for_service_ready", []string{`"artifact-registry"`}, "- starts ARS,"},
-	{"check_workload_zone_vault_blob", nil, "- starts ARS,"},
 	{"start_managed_service", []string{`"egs"`, `"${SCRIPT_DIR}/03_start_egs.sh"`}, "- starts EGS and AGS"},
 	{"wait_for_service_ready", []string{`"execution-governance"`}, "- starts EGS and AGS"},
 	{"start_managed_service", []string{`"ags"`, `"${SCRIPT_DIR}/04_start_ags.sh"`}, "- starts EGS and AGS"},
@@ -76,7 +75,7 @@ var (
 	bringUpSetupCommands = []string{"require_bringup_common_env", "mkdir", "rm", "echo", "local"}
 	// bringUpStepEnv are the only variables a step line may set for its
 	// command.
-	bringUpStepEnv = []string{"ARS_STORAGE_CHECK_PASSED_FILE", "VERIFY_RUNTIME_CONFIG"}
+	bringUpStepEnv = []string{"ARS_STORAGE_CHECK_PASSED_FILE"}
 	// bringUpWord is one word of a command line: an optional NAME= and then
 	// bare characters or double-quoted text, whose only expansions are
 	// ${NAME} and the two lookups cmd_up uses. There is no ;, &, |, <, >, (,
@@ -355,7 +354,7 @@ func TestBringUpOrderCheckRefusesEachDrift(t *testing.T) {
 		{"script drops the staging proof", strings.Replace(script, "  verify_es_staging_invariant \"${ES_CONFIG}\"\n", "", 1), runbook, "0 times, want once"},
 		{"script adds a launcher step", strings.Replace(script, esStart, esStart+"  start_managed_service \"cgs\" \"${SCRIPT_DIR}/07_start_cgs.sh\"\n", 1), runbook, "no known other line"},
 		{"script adds a check step", strings.Replace(script, esStart, esStart+"  verify_cgs_storage \"${CGS_CONFIG}\"\n", 1), runbook, "no known other line"},
-		{"script calls the health check twice", strings.Replace(script, "  VERIFY_RUNTIME_CONFIG=1 \"${SCRIPT_DIR}/10_health_check.sh\"\n", "  VERIFY_RUNTIME_CONFIG=1 \"${SCRIPT_DIR}/10_health_check.sh\"\n  VERIFY_RUNTIME_CONFIG=1 \"${SCRIPT_DIR}/10_health_check.sh\"\n", 1), runbook, "2 times, want once"},
+		{"script calls the health check twice", strings.Replace(script, "  \"${SCRIPT_DIR}/10_health_check.sh\"\n", "  \"${SCRIPT_DIR}/10_health_check.sh\"\n  \"${SCRIPT_DIR}/10_health_check.sh\"\n", 1), runbook, "2 times, want once"},
 		{"runbook lists ES before Nomad, as before", script, swapLines(runbook, nomadBullet, esBullet), "the full-profile steps are listed as"},
 		{"runbook checks Docker last", script, strings.Replace(strings.Replace(runbook, dockerBullet, "", 1), esBullet, esBullet+dockerBullet, 1), "the full-profile steps are listed as"},
 		{"runbook records the proof after ES", script, strings.Replace(strings.Replace(runbook, proofBullet, "", 1), esBullet, esBullet+proofBullet, 1), "the full-profile steps are listed as"},
@@ -379,7 +378,7 @@ func TestBringUpOrderCheckRefusesEachDrift(t *testing.T) {
 		{"a step in backticks", insertBefore(script, esStart, "  echo \"`start_managed_service cgs`\"\n"), runbook, "has a shape the check does not read"},
 		{"a step in a trap", insertBefore(script, esStart, "  trap \"start_managed_service cgs\" RETURN\n"), runbook, "is no step of the runbook's full-profile list"},
 		{"a comment after a step", strings.Replace(script, "  check_docker_ready\n", "  check_docker_ready # Docker first\n", 1), runbook, "has a shape the check does not read"},
-		{"G5: the Vault blob check after ES", moveLine(script, "  check_workload_zone_vault_blob ", esStart), runbook, "check_workload_zone_vault_blob earlier than the step before it"},
+		{"G5: the staging proof after ES", moveLine(script, "  verify_es_staging_invariant ", esStart), runbook, "verify_es_staging_invariant earlier than the step before it"},
 		{"G6: the Nomad wait after ES", moveLine(script, "    wait_for_nomad_ready ", esStart), runbook, "earlier than the step before it"},
 		{"G8b: a step commented out", strings.Replace(script, "  probe_control_plane_host_loopback\n", "  # probe_control_plane_host_loopback\n", 1), runbook, "probe_control_plane_host_loopback 0 times, want once"},
 		{"G12: a step line that sets another variable", insertBefore(script, esStart, "  CGS_MODE=1 start_managed_service \"cgs\" \"${SCRIPT_DIR}/07_start_cgs.sh\"\n"), runbook, "sets CGS_MODE for its command"},
@@ -389,7 +388,7 @@ func TestBringUpOrderCheckRefusesEachDrift(t *testing.T) {
 		{"an unclosed profile switch", insertBefore(script, esStart, "  if [[ \"${PROFILE}\" == \"full\" ]]; then\n"), runbook, "opens the profile switch inside itself"},
 		{"another if", insertBefore(script, esStart, "  if true; then\n  fi\n"), runbook, "has a shape the check does not read"},
 		{"an upper-case plain assignment", insertBefore(script, esStart, "  ES_CONFIG=\"${BRINGUP_DIR}/es.json\"\n"), runbook, "is not one lower-case local"},
-		{"a setup command after a step's variable", insertBefore(script, esStart, "  VERIFY_RUNTIME_CONFIG=1 echo hi\n"), runbook, "is no step of the runbook's full-profile list"},
+		{"a setup command after a step's variable", insertBefore(script, esStart, "  ARS_STORAGE_CHECK_PASSED_FILE=x echo hi\n"), runbook, "is no step of the runbook's full-profile list"},
 		{"a profile switch that does not close", strings.Replace(script, "    echo \"  scripts/30_prepare.sh   # after exporting PREPARE_JSON and the usual TLS/URL env\"\n  fi\n", "    echo \"  scripts/30_prepare.sh   # after exporting PREPARE_JSON and the usual TLS/URL env\"\n", 1), runbook, "does not close the profile switch"},
 		{"a word that runs into a semicolon", insertBefore(script, esStart, "  echo hi;\n"), runbook, "has a shape the check does not read"},
 		{"H1a: the note bullet with other text before it", script, strings.Replace(runbook, "- ARS, EGS and AGS read their config file", "- Files - ARS, EGS and AGS read their config file", 1), "a bullet no step or note names"},
