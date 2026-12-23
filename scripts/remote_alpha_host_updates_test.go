@@ -712,6 +712,21 @@ func TestHostUpdatesUpgradeNeedsTheClone(t *testing.T) {
 	h.wantLog(log)
 }
 
+// The window's own copy, which has no pin beside it, still reports the rest.
+func TestHostUpdatesCheckWithoutTheClone(t *testing.T) {
+	t.Parallel()
+	h := newUpdatesHost(t)
+	if err := os.Remove(filepath.Join(h.ownClone(), "70_linux_setup.sh")); err != nil {
+		t.Fatal(err)
+	}
+	if output, code, _ := h.run("install-window"); code != 0 {
+		t.Fatal(output)
+	}
+	output, code, log := h.run("check")
+	wantHostUpdates(t, output, code, 0, "ok         Nomad 2.0.0 (/usr/bin/nomad)\n", "ok         update window: ")
+	h.wantLog(log)
+}
+
 // ES gets its time to become ready, and no more than that.
 func TestHostUpdatesWaitsForES(t *testing.T) {
 	t.Parallel()

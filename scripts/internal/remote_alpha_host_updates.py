@@ -741,7 +741,7 @@ def cmd_check(_args):
     if problem := daily_updates_off():
         line(False, problem)
     for name in KEPT_RUNNING:
-        if active(name) and (files := replaced_files(name)):
+        if files := replaced_files(name):
             waits = name in (*RESTARTED, "es")
             line(waits, f"{name} runs files that an update replaced ({', '.join(files)}); "
                  + ("the next window restarts it" if waits else "restart it by hand" + (" and unseal it" if name == "vault" else "")))
