@@ -15,9 +15,7 @@ import (
 // that may leave this repository. Each key is the target resolved against the
 // repository root; such targets are never checked on disk, because what sits
 // next to a checkout differs between machines.
-var externalMarkdownLinkTargets = map[string]string{
-	"../Control Plane/.docs/long-running-operator-mode-contract.md": "the retired Control Plane repository's contract, which Control Plane-era docs link to in a sibling checkout; that repository is not part of this one, and cleaning up Control Plane leftovers needs an explicit decision",
-}
+var externalMarkdownLinkTargets = map[string]string{}
 
 var (
 	markdownFence    = regexp.MustCompile("(?ms)^ {0,3}(```|~~~).*?^ {0,3}(```|~~~)[^\n]*$")

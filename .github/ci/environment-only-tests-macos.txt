@@ -208,9 +208,9 @@ skips-itself execution-substrate/scripts TestAGSUpgradeRunsTheCheckerAsAGSWithNo
 skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot
 
 # The supported-local renderer's signing key tests source
-# scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs it in
-# its Lima guest. Both tests skip themselves on any other system. go.yml runs
-# the first, and runs the second as root.
+# scripts/72_supported_local_setup.sh, which runs on Linux. Both tests
+# skip themselves on any other system. go.yml runs the first, and runs the
+# second as root.
 skips-itself execution-substrate/scripts TestSupportedLocalRendererKeepsTheSigningKeysPrivate
 skips-itself execution-substrate/scripts TestSupportedLocalRendererRefusesASigningKeyFileAnotherUserOwns
 

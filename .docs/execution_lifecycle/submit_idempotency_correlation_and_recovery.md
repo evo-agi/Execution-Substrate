@@ -445,9 +445,8 @@ that emits `<private execution value redacted>` for content-bearing formatting.
 
 Current successful Submit always constructs `authority_handoff`. Its current
 semantic plan therefore has no applicability flag: structural presence means
-applicable. The optional Codex credential-location subcomponent retains its
-real applicability flag. The unwired reliable witness/model and SQLite masks
-are unchanged. The new producer resolves current authority category 14 as
+applicable. The unwired reliable witness/model and SQLite masks are
+unchanged. The new producer resolves current authority category 14 as
 applicable. The generic model's allowance for future execution-kind
 inapplicability is not current Submit truth or runtime authority.
 
@@ -517,7 +516,7 @@ For the current static-script kind, the named validation-to-category map is:
 | `EnvironmentAdditions` | Exact effective environment key/value map after current precedence, including required platform/Vault keys coherent with plan and authority; empty caller additions are concrete. No trim/casefold of effective keys. |
 | `Mounts` | Ordered one-to-one mount plan/material pairing, requested/verified signed artifact equality, signed payload digest versus captured compressed bytes, existing bounded parser revalidation and ordered parsed-entry equality. Empty list remains concrete. |
 | `NetworkPosture` | Concrete admitted network-access flag. |
-| `AuthorityHandoffApplicability` | Current unconditional authority plan and coherent profile, Vault reference, optional Codex credential location, and captured trust flags; category is always resolved. |
+| `AuthorityHandoffApplicability` | Current unconditional authority plan and coherent profile, Vault reference, and captured trust flags; category is always resolved. |
 
 Runtime-support digest/bytes, runtime-identity tmpfs size, fixed job envelope,
 and trust presence/bytes are mandatory additional effect-shaping checks; they
@@ -1125,7 +1124,7 @@ Section 18 selects the retention rule, tombstones and garbage collection of cust
 
 Current submit without the new key remains valid current behavior. Current no-key submit does not gain reliable replay or recovery claims.
 
-Reliable Coordinator-backed dispatch must use the future explicit opt-in. `control-plane-normal-shell/v1` remains unchanged. Current submit, status, logs, result, cancel, `authority_handoff`, and `outcome_evidence` compatibility remain unchanged by this tranche.
+Reliable Coordinator-backed dispatch must use the future explicit opt-in. Current submit, status, logs, result, cancel, `authority_handoff`, and `outcome_evidence` compatibility remain unchanged by this tranche.
 
 Selected target (section 18): once keyed submit is commissioned and proven on the native target, a submit body without `reliable_submit` is refused. The statements above describe current behavior until that change.
 
@@ -1207,7 +1206,7 @@ Disabling the future reliable mode must fail closed for reliable dispatch, not s
 
 Current `POST /v1/executions:prepare` remains the current bounded preflight surface. This tranche does not select a reliable prepare variant, claim creation during prepare, `run_id` allocation during prepare, persistence during prepare, or prepare-to-submit claim transfer.
 
-Current CP/demo and `control-plane-normal-shell/v1` compatibility remains unchanged. Current CP and IM consumers may ignore the additive reliable-submit sub-declaration, while future reliable clients must require it explicitly. CP and IM compatibility evidence does not make CP or IM part of the target autonomous-development topology.
+Current consumers may ignore the additive reliable-submit sub-declaration, while future reliable clients must require it explicitly. IM compatibility evidence does not make IM part of the target autonomous-development topology.
 
 ## 14. Safe Projection And Privacy
 
@@ -1498,8 +1497,8 @@ Once keyed submit is commissioned and proven on the native target, ES refuses
 a submit body without `reliable_submit` with HTTP 400 `submit_key_required`
 and `submission_outcome: rejected`.
 Until that change, the current-behavior statements of section 13 hold. With it,
-these stop being accepted until the keyed shape widens: the `control-plane-normal-shell/v1`
-profile, `sync` mode, caller mounts, workload network access under a grant,
+these stop being accepted until the keyed shape widens: `sync` mode, caller
+mounts, workload network access under a grant,
 and images other than the installation's pinned image. No caller outside this
 repository uses the submit route (checked 2026-12-10 against
 `governed-execution-bridge-core` and `governed-execution-coordinator`

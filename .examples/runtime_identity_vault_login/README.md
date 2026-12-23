@@ -22,7 +22,7 @@ This is the current bounded usefulness proof for slice `1A` and slice `1B`. It k
 
 - `entrypoint`: executable Python 3 workload entrypoint
 - `package.sh`: packages the workload as the generated local artifact `dist/runtime_identity_vault_login.tar.gz`
-- repo-owned proof bootstrap now lives in `scripts/72_supported_local_setup.sh` and `scripts/73_supported_local_proof.sh`
+- repo-owned proof bootstrap now lives in `scripts/72_supported_local_setup.sh`
 
 ## Packaging
 

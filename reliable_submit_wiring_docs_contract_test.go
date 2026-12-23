@@ -84,7 +84,7 @@ var reliableSubmitWiringSelectionRequired = []string{
 	"ES refuses to cancel a keyed run whose receipt it cannot record",
 	"Once keyed submit is commissioned and proven on the native target, ES refuses a submit body without `reliable_submit` with HTTP 400 `submit_key_required` and `submission_outcome: rejected`.",
 	"Until that change, the current-behavior statements of section 13 hold.",
-	"With it, these stop being accepted until the keyed shape widens: the `control-plane-normal-shell/v1` profile, `sync` mode, caller mounts, workload network access under a grant, and images other than the installation's pinned image.",
+	"With it, these stop being accepted until the keyed shape widens: `sync` mode, caller mounts, workload network access under a grant, and images other than the installation's pinned image.",
 	"No caller outside this repository uses the submit route (checked 2026-12-10 against `governed-execution-bridge-core` and `governed-execution-coordinator` `trunk_dev`).",
 }
 
@@ -201,7 +201,7 @@ func reliableSubmitWiringHandoffRule(section string) bool {
 var reliableSubmitWiringStandingRequired = []string{
 	"**Reliable-submit wiring program (selected 2026-12-10):** the public keyed path, the names it settles (the rest of the 202 answer stays open there), retention and ES-side resolution are selected in `.docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md` section 18, and the commissioning answers in `.docs/execution_lifecycle/reliable_submit_operational_handoff.md` section 8.",
 	"The program lands as separate changes in this order: deterministic crash tests; this documentation; the signed trust sequence, the release and Nomad access answers, retention, and the run submitter; commissioning; the public wire; the reconciler; the proven-not-sent dispatch; the client and the native box run; and last the refusal of unkeyed submit.",
-	"That last change is the coordinated compatibility plan the current decision rules require before `control-plane-normal-shell/v1`, `sync` mode, caller mounts, granted workload network access and other images stop being accepted; they return only as the keyed shape widens.",
+	"That last change is the coordinated compatibility plan the current decision rules require before `sync` mode, caller mounts, granted workload network access and other images stop being accepted; they return only as the keyed shape widens.",
 	"Until each change lands, this section's statements about current behavior hold.",
 }
 
