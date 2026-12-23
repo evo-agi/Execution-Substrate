@@ -508,16 +508,20 @@ func TestWhatKeepsMAGSFromStarting(t *testing.T) {
 	if second, err := newApp(cfg, nil, now); err == nil || !strings.Contains(err.Error(), "another process uses this folder") {
 		t.Errorf("a second MAGS on one folder: %v, %v", second, err)
 	}
-	for name, change := range map[string]func() error{
-		"no client issuer": func() error { return os.WriteFile(cfg.TLS.ClientCAFile, []byte("x"), 0o600) },
-		"no client file":   func() error { return os.Remove(cfg.TLS.ClientCAFile) },
-		"no certificate":   func() error { return os.Remove(cfg.TLS.CertFile) },
+	first.listen = listenHere
+	for _, test := range []struct {
+		change func() error
+		want   string
+	}{
+		{func() error { return os.WriteFile(cfg.TLS.ClientCAFile, []byte("x"), 0o600) }, "append client ca file: "},
+		{func() error { return os.Remove(cfg.TLS.ClientCAFile) }, "read client ca file: "},
+		{func() error { return os.Remove(cfg.TLS.CertFile) }, "load tls key pair: "},
 	} {
-		if err := change(); err != nil {
+		if err := test.change(); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := first.Start(); err == nil {
-			t.Errorf("%s: it starts", name)
+		if _, err := first.Start(); err == nil || !strings.HasPrefix(err.Error(), test.want) {
+			t.Errorf("Start: %v, want %s", err, test.want)
 		}
 	}
 }
