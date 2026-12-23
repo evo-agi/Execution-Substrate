@@ -172,9 +172,10 @@ order, and stops at the first that fails:
    vendor cannot read the request differently from the way MAGS did.
 4. It accepts only headers, fields, field values and content types on the
    closed list of the model API. The list is closed at every depth: only the
-   parts that it calls free may hold anything. Names are compared exactly,
-   upper and lower case included. Anything new is refused until the list gains
-   it.
+   parts that it calls free may hold anything. The names of JSON fields are
+   compared exactly, upper and lower case included. The names of headers are
+   compared without regard to case, as HTTP defines them. Anything new is
+   refused until the list gains it.
 5. It checks that the allowance lists the model.
 6. It reserves the most the request can cost (section 9).
 7. It builds a new request to the vendor from the accepted headers, the
@@ -215,8 +216,9 @@ measurement:
 - The measurement used a stand-in for the vendor, which never sent `thinking`.
   It is on the list because a real answer can hold it, and the agent then
   sends it back.
-- Headers about the connection itself, such as the host, the length and the
-  compression, are accepted but not passed on. MAGS sets its own.
+- The header that carries the run token, and headers about the connection
+  itself, such as the host, the length and the compression, are accepted but
+  not passed on. MAGS sets its own.
 - A value of `anthropic-beta` can turn on a feature that this section forbids.
   So each value goes on the list by itself, after a check of what it turns on.
 - Left out on purpose: `defer_loading` on a tool and a probe of the base
