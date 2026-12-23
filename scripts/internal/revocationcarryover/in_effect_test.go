@@ -265,12 +265,31 @@ func TestIsNotInEffectWhileEGSOrESIsNotActive(t *testing.T) {
 	}
 	requireLines(t, out, notInEffectVerdict)
 
+	// A failed ES does not stop the command from asking EGS whether it serves
+	// every revoked digest, and its old start time is not compared with
+	// EGS's while it is not active.
+	f.writeRevoked(append(carriedOverRevocations, unknownDigest)...)
+	f.writeUnit(egsUnit, "ActiveState=active\nExecMainStartTimestampMonotonic=200\n")
+	f.writeUnit(esUnit, "ActiveState=failed\nExecMainStartTimestampMonotonic=100\n")
+	code, out, errOut := f.run("-allow-lapse", unknownDigest)
+	if code != 1 || errOut != "" {
+		t.Fatalf("ES failed beside an unserved digest: exit %d, stderr %q, want 1:\n%s", code, errOut, out)
+	}
+	if got := linesWithPrefix(out, "not in effect: "); len(got) != 1 || got[0] != "not in effect: es.service is failed, not active" {
+		t.Fatalf("ES failed beside an unserved digest: got %q:\n%s", got, out)
+	}
+	requireLines(t, out,
+		"not served: "+unknownDigest+" is in egs.json, but the list EGS serves does not hold it",
+		notInEffectVerdict,
+	)
+	f.writeRevoked(carriedOverRevocations...)
+
 	// A stopped EGS is not asked: the answer would be an error, and the
 	// command says what is not in effect instead.
 	f.restartES()
 	f.stopEGS()
 	f.setUnit(egsUnit, "inactive")
-	code, out, errOut := f.run()
+	code, out, errOut = f.run()
 	if code != 1 || errOut != "" {
 		t.Fatalf("EGS stopped: exit %d, stderr %q, want 1:\n%s", code, errOut, out)
 	}
