@@ -708,6 +708,26 @@ func TestAReservationIsOnDiskBeforeItIsGiven(t *testing.T) {
 	}
 }
 
+// The sync says nothing about bytes that never reached the file.
+func TestALineThatIsNotWrittenIsNoReservation(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	request := f.begin()
+	f.store.sync = func(*os.File) error { return nil }
+	request.run.ledger.Close()
+	var record *RecordError
+	if err := request.Reserve(asked, usd); !errors.As(err, &record) || record.Permanent {
+		t.Fatalf("Reserve = %v", err)
+	}
+	if err := request.Reserve(asked, usd); err != nil {
+		t.Fatalf("after the ledger was opened anew: %v", err)
+	}
+	if got := strings.Count(f.ledger(), "\n"); got != 2 {
+		t.Errorf("the ledger has %d lines", got)
+	}
+}
+
 // A ledger that is open is not read again, so no request of a long run waits
 // for a ledger of many megabytes.
 func TestALedgerIsReadOnce(t *testing.T) {
