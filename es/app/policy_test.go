@@ -602,7 +602,7 @@ func TestStatementRefusesAPolicyThatESWouldRefuse(t *testing.T) {
 		{[]string{"-policy", h.path("policy-1"), "-role", "owner"}, 2, `-role "owner" is not one: give everyday, spare or new`},
 		{[]string{"-policy", h.path("none"), "-role", "new"}, 1, "-policy: open "},
 		{[]string{"-policy", h.path("unusable"), "-role", "new"}, 1, "rule everything is a forbid"},
-		{[]string{"-policy", h.path("policy-1"), "-role", "new", "-rule", "x"}, 2, "flag provided but not defined: -rule\nUsage of es policy statement:\n"},
+		{[]string{"-policy", h.path("policy-1"), "-role", "new", "-rule"}, 2, "flag provided but not defined: -rule\nUsage of es policy statement:\n"},
 	} {
 		if code, stdout, stderr := runPolicy(append([]string{"statement"}, c.args...)...); code != c.code || stdout != "" || !strings.Contains(stderr, c.want) {
 			t.Fatalf("statement %q: exit %d, %q %q", c.args, code, stdout, stderr)
