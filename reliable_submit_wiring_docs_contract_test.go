@@ -810,3 +810,18 @@ func TestReliableSubmitReleaseAnswerRejectsUnsafeMutants(t *testing.T) {
 		})
 	}
 }
+
+// TestReliableSubmitDocsListTheAuthorityFields pins the two format tables that
+// describe a claim's authority facts: the canonical-v1 binding message and the
+// frozen original. The formats have no public route yet, so no stored claim
+// tells a reader that a table is out of date.
+func TestReliableSubmitDocsListTheAuthorityFields(t *testing.T) {
+	recovery := mustRead(t, submitRecoveryDoc)
+	assertContainsAll(t, "canonical-v1 authority record", recovery,
+		"| `14` authority record | `1` applicability state (present for current Submit); `2` runtime profile name; `3` workload Vault record; `4` workload-zone Vault config digest; `5` trust-flag record. Vault record: `1` mode, `2` address, `3` auth mount, `4` auth role, `5` JWT audience (strings). Trust-flag record: `1` Vault-CA present and `2` combined-TLS present (booleans). |",
+	)
+	assertContainsAll(t, "frozen original authority leaves", compactText(recovery),
+		"ID11 authority count-9; ID12 support digest;",
+		"Authority leaves, in order, are profile, Vault mode/address/auth mount/auth role/JWT audience, zone-config digest and CA/TLS applicability. Job leaves,",
+	)
+}

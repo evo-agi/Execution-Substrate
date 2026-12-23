@@ -87,7 +87,7 @@ var callersDecidingLines = map[string]map[string]int{
 		`allowed_callers = ["operator/local"]`: 1,
 		`    "authorization": {"allowed_spiffe_path_prefixes": ["service/execution", "service/artifact-governance", "operator/local"]},`: 1, // ARS's own allowlist
 		`    "authorization": {"allowed_spiffe_path_prefixes": allowed_callers},`:                                                        2, // AGS and ES
-		`        for prefix in allowed_callers`: 1, // ES's workload grants
+		`        for prefix in allowed_callers`:                                                                                          1, // ES's workload grants
 	},
 }
 

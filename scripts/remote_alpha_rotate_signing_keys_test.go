@@ -834,7 +834,7 @@ func TestSigningKeyRotationCheckChangesNothing(t *testing.T) {
 	changes := fmt.Sprint(report["changes"])
 	for _, want := range []string{"ags.json signer", "egs.json signer", "instead of ags-key-1", "revoked_signers: add ags-key-1",
 		"update_revision: 1 to 2", "verification.trust_model", "verification.provenance", "verification.derivation_attestation",
-		"verification.workload_identity_binding", "workload_grants: the new AGS key ID in 2 rule(s)",
+		"verification.workload_identity_binding", "workload_grants: the new AGS key ID in 1 rule(s)",
 		"ARS index /var/lib/ars/index.json: its 3 record(s)", "empty index"} {
 		if !strings.Contains(changes, want) {
 			t.Fatalf("check's changes do not say %q: %s", want, changes)
@@ -1483,6 +1483,10 @@ func TestSigningKeyRotationUpdatesWorkloadGrants(t *testing.T) {
 	}
 	h := newRotationHost(t)
 	h.edit("es", grants("ags-key-1", "ags-key-1"))
+	stdout, stderr, code := h.run("check")
+	if changes := fmt.Sprint(h.report(stdout, stderr, code)["changes"]); !strings.Contains(changes, "workload_grants: the new AGS key ID in 2 rule(s)") {
+		t.Fatalf("check does not say that it changes both rules: %s", changes)
+	}
 	beforeRules := h.doc("es")["admission_policy"].(map[string]any)["workload_grants"].(map[string]any)["rules"].([]any)
 	h.apply()
 	agsID := h.doc("ags")["signer"].(map[string]any)["key_id"]

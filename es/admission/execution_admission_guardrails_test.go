@@ -536,7 +536,7 @@ func TestFiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
 				return validatePlanPayloadProjectionSources(sources)
 			},
 			mutate: func(sources map[string]string) {
-				sources["authorityhandoff.go"] = strings.Replace(sources["authorityhandoff.go"], "\treturn result\n}\n\nfunc buildExecutionAuthorityHandoff", "\tresult.Evidence.Source = \"payload_digest:\" + projection.runtimeProfileName\n\treturn result\n}\n\nfunc buildExecutionAuthorityHandoff", 1)
+				sources["authorityhandoff.go"] = strings.Replace(sources["authorityhandoff.go"], "\t\tAuthorityPath: executionAuthorityPathWorkloadVault,\n", "\t\tAuthorityPath: \"payload_digest:\" + projection.runtimeProfileName,\n", 1)
 			},
 		},
 		{
@@ -9327,7 +9327,7 @@ func validatePlanSemanticProducerFreeze(pkg *typedProductionPackage, fixture ...
 		}
 		retainedFieldWrites = append(retainedFieldWrites, occurrence)
 	}
-	wantHydrationWrites := 34 // Exact reviewed assignments in privateReplayReader.plan.
+	wantHydrationWrites := 29 // Exact reviewed assignments in privateReplayReader.plan.
 	if len(fixture) == 1 {
 		wantHydrationWrites = fixture[0].hydrationWrites
 	}

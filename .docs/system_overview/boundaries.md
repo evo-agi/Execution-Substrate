@@ -164,10 +164,9 @@ Those absences are current facts, not design commitments.
   provider projections own locator, owner/run/endpoint environment, staged and
   host paths, endpoint, datacenter projection, and other derived facts.
 - Current authority handoff is unconditional; the semantic plan has no
-  applicability flag, while Codex credential-location applicability remains a
-  real optional subcomponent. The payload digest is retained privately from
-  the admission-cross-checked discovery/evidence relationship but is neither
-  public nor Nomad metadata and is distinct from raw material bytes.
+  applicability flag. The payload digest is retained privately from the
+  admission-cross-checked discovery/evidence relationship but is neither public
+  nor Nomad metadata and is distinct from raw material bytes.
 - The semantic plan is admitted semantic truth only. Semantic-plan equality
   across qualified host contexts is admitted-semantic equality only, not
   provider-job, provider-effect, dispatch, replay, restart, or safe-host-

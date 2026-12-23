@@ -604,7 +604,7 @@ The eighteen top-level fields and complete nested record field IDs are:
 | `11` map | Exact effective semantic environment key/value strings. |
 | `12` sequence of mount records | Each mount: `1` requested artifact digest; `2` signature-verified returned artifact digest; `3` signed payload digest; `4` source-normalized target string; `5` read-only boolean; `6` compressed material descriptor; `7` ordered sequence of parsed-entry records. Each entry: `1` once-normalized name string; `2` kind string (`directory` or `regular`); `3` full normalized mode integer; `4` content material descriptor. |
 | `13` boolean | Admitted network-access flag. |
-| `14` authority record | `1` applicability state (present for current Submit); `2` runtime profile name; `3` Codex credential-location record; `4` workload Vault record; `5` workload-zone Vault config digest; `6` trust-flag record. Codex record: `1` state (present or inapplicable), and only when present `2` CLI path, `3` credential source, `4` Vault secret path, `5` Vault secret field (strings). Vault record: `1` mode, `2` address, `3` auth mount, `4` auth role, `5` JWT audience (strings). Trust-flag record: `1` Vault-CA present and `2` combined-TLS present (booleans). |
+| `14` authority record | `1` applicability state (present for current Submit); `2` runtime profile name; `3` workload Vault record; `4` workload-zone Vault config digest; `5` trust-flag record. Vault record: `1` mode, `2` address, `3` auth mount, `4` auth role, `5` JWT audience (strings). Trust-flag record: `1` Vault-CA present and `2` combined-TLS present (booleans). |
 | `15` record | `1` captured runtime-support digest string; `2` captured support material descriptor. |
 | `16` integer | Runtime-identity tmpfs size in **bytes**. |
 | `17` job-envelope record | `1` job type, `2` group name, `3` group count, `4` task name, `5` driver, `6` user (strings except count integer); `7` privileged boolean; `8` ordered security-option sequence of strings; `9` restart record; `10` reschedule record. Restart record: `1` attempts integer, `2` mode string, `3` interval integer in **nanoseconds**, `4` delay integer in **nanoseconds**. Reschedule record: `1` attempts integer, `2` unlimited boolean, `3` delay integer in **nanoseconds**, `4` delay-function string, `5` max-delay integer in **nanoseconds**. |
@@ -696,10 +696,9 @@ and image reference; (5) artifact and payload digests; (6) derivation digest
 and output ID; (7) executable and ordered runtime arguments. ID8 is the
 semantic-environment map; ID9 is ordered mounts, each count-5 with requested
 artifact, verified artifact, signed payload digest, normalized target and
-read-only bool. ID10 is network bool; ID11 authority count-14; ID12 support
+read-only bool. ID10 is network bool; ID11 authority count-9; ID12 support
 digest; ID13 identity tmpfs u64; ID14 job envelope count-17. Authority
-leaves, in order, are profile, Codex applicability, CLI path, credential
-source, Vault secret path/field, Vault mode/address/auth mount/auth role/JWT
+leaves, in order, are profile, Vault mode/address/auth mount/auth role/JWT
 audience, zone-config digest and CA/TLS applicability. Job leaves, in order,
 are job/group/count/task/driver/user/privileged/security-option sequence,
 restart attempts/mode/interval/delay and reschedule attempts/unlimited/delay/
