@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"path"
 	"regexp"
@@ -516,9 +517,19 @@ func TestServiceLayoutRefusals(t *testing.T) {
 	}
 }
 
-// readmeServiceViolations checks the places where README.md lists or counts
-// the Go services against services. It returns one line per violation.
-func readmeServiceViolations(readme string, services []string) []string {
+// serviceListDocs are the documents whose lists of the Go services
+// serviceListViolations checks.
+var serviceListDocs = []string{
+	"README.md",
+	"PLANS.md",
+	".docs/system_overview/boundaries.md",
+	".docs/system_overview/contracts.md",
+}
+
+// serviceListViolations checks the places where docs, which maps each of
+// serviceListDocs to its text, list or count the Go services against
+// services. It returns one line per violation.
+func serviceListViolations(docs map[string]string, services []string) []string {
 	numbers := []string{"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"}
 	serviceName := regexp.MustCompile(`[A-Za-z]+`)
 	want := strings.Join(services, " ")
@@ -535,61 +546,85 @@ func readmeServiceViolations(readme string, services []string) []string {
 			violations = append(violations, fmt.Sprintf("%s names the services %q, want %q", place, got, want))
 		}
 	}
-	for _, sentence := range []struct{ place, pattern string }{
-		{"the mutual TLS sentence", `Each of the (?P<count>\S+) services in this repository \((?P<list>[^)]*)\)`},
-		{"the sentence under the Components table", `(?m)^(?P<list>[^.]*) are the Go services in this repository\.`},
-		{"the first line of the Repo Structure list", `(?m)^- (?P<list>.*) for the (?P<count>\S+) Go services, one folder each$`},
-		{"the sentence on where Go code lives", `Go code lives only in the (?P<count>\S+) service folders, `},
+	for _, sentence := range []struct{ file, place, pattern string }{
+		{"README.md", "the mutual TLS sentence", `Each of the (?P<count>\S+) services in this repository \((?P<list>[^)]*)\)`},
+		{"README.md", "the sentence under the Components table", `(?m)^(?P<list>[^.]*) are the Go services in this repository\.`},
+		{"README.md", "the first line of the Repo Structure list", `(?m)^- (?P<list>.*) for the (?P<count>\S+) Go services, one folder each$`},
+		{"README.md", "the sentence on where Go code lives", `Go code lives only in the (?P<count>\S+) service folders, `},
+		{"PLANS.md", "the list of folders that show the architecture", `(?P<list>(?:- \x60[a-z]+/\x60\n)+)- \x60\.docs/system_overview/\x60\n`},
+		{"PLANS.md", "the sentence on the current services", `(?m)^- The repository currently implements (?P<count>\S+) primary service boundaries: (?P<list>[^.]*)\.$`},
+		{"PLANS.md", "the sentence on caller authentication", `(?m)^- (?P<list>[^.]*) authenticate callers through the one shared package`},
+		{".docs/system_overview/boundaries.md", "the internal/callerauth row", `Cross-cutting caller authentication for (?P<list>[^:]*): `},
+		{".docs/system_overview/contracts.md", "the purpose of section 3A", `for every\s+current service boundary: (?P<list>[^.]*)\.`},
+		{".docs/system_overview/contracts.md", "the sentence on caller authentication", `(?m)^- (?P<list>[^.]*) authenticate the caller of every route`},
 	} {
 		pattern := regexp.MustCompile(sentence.pattern)
-		matches := pattern.FindAllStringSubmatch(readme, -1)
+		place := sentence.file + ": " + sentence.place
+		matches := pattern.FindAllStringSubmatch(docs[sentence.file], -1)
 		if len(matches) != 1 {
-			violations = append(violations, fmt.Sprintf("%s is there %d times, want once", sentence.place, len(matches)))
+			violations = append(violations, fmt.Sprintf("%s is there %d times, want once", place, len(matches)))
 			continue
 		}
 		if i := pattern.SubexpIndex("list"); i > 0 {
-			check(sentence.place, matches[0][i])
+			check(place, matches[0][i])
 		}
 		if i := pattern.SubexpIndex("count"); i > 0 && matches[0][i] != numbers[len(services)] {
-			violations = append(violations, fmt.Sprintf("%s counts %q services, want %q", sentence.place, matches[0][i], numbers[len(services)]))
+			violations = append(violations, fmt.Sprintf("%s counts %q services, want %q", place, matches[0][i], numbers[len(services)]))
 		}
 	}
 	// A row of the Components table is a service's when its first cell is a
 	// short name with the long name in parentheses.
 	var rows []string
-	for _, row := range regexp.MustCompile(`(?m)^\| ([A-Z]+) \([^|]*\) \|`).FindAllStringSubmatch(readme, -1) {
+	for _, row := range regexp.MustCompile(`(?m)^\| ([A-Z]+) \([^|]*\) \|`).FindAllStringSubmatch(docs["README.md"], -1) {
 		rows = append(rows, row[1])
 	}
-	check("the Components table", strings.Join(rows, " "))
+	check("README.md: the Components table", strings.Join(rows, " "))
 	return violations
 }
 
-// TestReadmeNamesTheServices ties the README's lists of services to
+// TestDocsNameTheServices ties the documents' lists of services to
 // layoutServices, so that a service that comes or goes changes both.
-func TestReadmeNamesTheServices(t *testing.T) {
-	readme := mustRead(t, "README.md")
-	if violations := readmeServiceViolations(readme, layoutServices); len(violations) > 0 {
-		t.Fatalf("README.md does not match the services in service_layout_test.go:\n%s", strings.Join(violations, "\n"))
+func TestDocsNameTheServices(t *testing.T) {
+	docs := map[string]string{}
+	for _, file := range serviceListDocs {
+		docs[file] = mustRead(t, file)
 	}
-	for name, test := range map[string]struct{ from, to, want string }{
-		"the mutual TLS sentence names another service":    {"(ARS, AGS, EGS and ES)", "(ARS, AGS, EGS, ZGS and ES)", `the mutual TLS sentence names the services "ags ars egs es zgs"`},
-		"the mutual TLS sentence counts another number":    {"Each of the four services", "Each of the five services", `the mutual TLS sentence counts "five"`},
-		"the mutual TLS sentence is gone":                  {"Each of the four services in this repository", "Each service", "the mutual TLS sentence is there 0 times"},
-		"the sentence under the table leaves one out":      {"ARS, AGS, EGS and ES are the Go services", "ARS, AGS and ES are the Go services", `the sentence under the Components table names the services "ags ars es"`},
-		"the folder list names another folder":             {"`egs/`, `es/` for the four", "`egs/`, `zgs/`, `es/` for the four", `the first line of the Repo Structure list names the services "ags ars egs es zgs"`},
-		"the folder list counts another number":            {"for the four Go services", "for the five Go services", `the first line of the Repo Structure list counts "five"`},
-		"the sentence on Go code counts another number":    {"in the four service folders", "in the five service folders", `the sentence on where Go code lives counts "five"`},
-		"the Components table has a row for a new service": {"\n| Nomad |", "\n| ZGS (Zebra Governance Service) | Stripes. |\n| Nomad |", `the Components table names the services "ags ars egs es zgs"`},
-		"the Components table has no row for a service":    {"\n| EGS (Execution Governance Service) |", "\n| Trust |", `the Components table names the services "ags ars es"`},
+	if violations := serviceListViolations(docs, layoutServices); len(violations) > 0 {
+		t.Fatalf("the documents do not match the services in service_layout_test.go:\n%s", strings.Join(violations, "\n"))
+	}
+	const (
+		plans      = "PLANS.md"
+		boundaries = ".docs/system_overview/boundaries.md"
+		contracts  = ".docs/system_overview/contracts.md"
+	)
+	for name, test := range map[string]struct{ file, from, to, want string }{
+		"the mutual TLS sentence names another service":               {"README.md", "(ARS, AGS, EGS and ES)", "(ARS, AGS, EGS, ZGS and ES)", `the mutual TLS sentence names the services "ags ars egs es zgs"`},
+		"the mutual TLS sentence counts another number":               {"README.md", "Each of the four services", "Each of the five services", `the mutual TLS sentence counts "five"`},
+		"the mutual TLS sentence names the wrong service":             {"README.md", "(ARS, AGS, EGS and ES)", "(ARS, AGS, ZGS and ES)", `the mutual TLS sentence names the services "ags ars es zgs"`},
+		"the mutual TLS sentence is gone":                             {"README.md", "Each of the four services in this repository", "Each service", "the mutual TLS sentence is there 0 times"},
+		"the sentence under the table leaves one out":                 {"README.md", "ARS, AGS, EGS and ES are the Go services", "ARS, AGS and ES are the Go services", `the sentence under the Components table names the services "ags ars es"`},
+		"the folder list names another folder":                        {"README.md", "`egs/`, `es/` for the four", "`egs/`, `zgs/`, `es/` for the four", `the first line of the Repo Structure list names the services "ags ars egs es zgs"`},
+		"the folder list counts another number":                       {"README.md", "for the four Go services", "for the five Go services", `the first line of the Repo Structure list counts "five"`},
+		"the sentence on Go code counts another number":               {"README.md", "in the four service folders", "in the five service folders", `the sentence on where Go code lives counts "five"`},
+		"the Components table has a row for a new service":            {"README.md", "\n| Nomad |", "\n| ZGS (Zebra Governance Service) | Stripes. |\n| Nomad |", `the Components table names the services "ags ars egs es zgs"`},
+		"the Components table has no row for a service":               {"README.md", "\n| EGS (Execution Governance Service) |", "\n| Trust |", `the Components table names the services "ags ars es"`},
+		"the plan's folder list has another folder":                   {plans, "- `es/`\n", "- `es/`\n- `zgs/`\n", `the list of folders that show the architecture names the services "ags ars egs es zgs"`},
+		"the plan counts another number":                              {plans, "implements four primary", "implements five primary", `the sentence on the current services counts "five"`},
+		"the plan names another service":                              {plans, "boundaries: ARS, AGS, EGS, and ES.", "boundaries: ARS, AGS, EGS, ZGS, and ES.", `the sentence on the current services names the services "ags ars egs es zgs"`},
+		"the plan leaves a service out of caller authentication":      {plans, "- ARS, AGS, EGS, and ES authenticate callers", "- ARS, AGS, and ES authenticate callers", `the sentence on caller authentication names the services "ags ars es"`},
+		"the boundaries leave a service out of caller authentication": {boundaries, "authentication for ARS, AGS, EGS, and ES: ", "authentication for ARS, AGS, and ES: ", `the internal/callerauth row names the services "ags ars es"`},
+		"the contract's purpose names another service":                {contracts, "boundary: ARS, AGS, EGS, and ES.", "boundary: ARS, AGS, EGS, ZGS, and ES.", `the purpose of section 3A names the services "ags ars egs es zgs"`},
+		"the contract leaves a service out of caller authentication":  {contracts, "- ARS, AGS, EGS, and ES authenticate the caller", "- ARS, AGS, and ES authenticate the caller", `the sentence on caller authentication names the services "ags ars es"`},
 	} {
 		t.Run(name, func(t *testing.T) {
-			changed := strings.Replace(readme, test.from, test.to, 1)
-			if changed == readme {
-				t.Fatalf("README.md has no %q to change", test.from)
+			changed := maps.Clone(docs)
+			changed[test.file] = strings.Replace(docs[test.file], test.from, test.to, 1)
+			if changed[test.file] == docs[test.file] {
+				t.Fatalf("%s has no %q to change", test.file, test.from)
 			}
-			got := readmeServiceViolations(changed, layoutServices)
-			if len(got) != 1 || !strings.HasPrefix(got[0], test.want) {
-				t.Fatalf("got %q, want one violation that starts with %q", got, test.want)
+			got := serviceListViolations(changed, layoutServices)
+			if want := test.file + ": " + test.want; len(got) != 1 || !strings.HasPrefix(got[0], want) {
+				t.Fatalf("got %q, want one violation that starts with %q", got, want)
 			}
 		})
 	}

@@ -121,7 +121,7 @@ func TestRetiredCGSRefusals(t *testing.T) {
 		return map[string]string{
 			"record.md":  "# Record\n\n  - CGS is retired.\n",
 			"history.md": "CGS was a service.\nCGS had id.conf.\n",
-			"code.go":    "// grid.config, id.config and a paid_confirmation; a credential is governed.\n",
+			"code.go":    "// grid.conf, id.config, id-conf and a paid_confirmation; a credential is governed.\n",
 			"go.sum":     "example v1.0.0 h1:abCGSdef=\n",
 		}
 	}

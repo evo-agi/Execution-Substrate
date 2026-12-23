@@ -21,7 +21,9 @@ func TestCallerAuthenticationContractIsDocumentedOnce(t *testing.T) {
 		"Identity failures return `401` before the bootstrap-issuer rule runs.",
 		"`401` plain text `Authenticated caller identity required`",
 		"`403` plain text `Bootstrap PKI callers are not accepted; use a SPIRE-issued identity`",
+		"- After authentication, services authorize the canonical identity only: the path after `spiffe://execution.internal/` for path-prefix and exact-path allowlists, and the full canonical SPIFFE ID where a service compares whole identities (AGS publication caller binding).",
 		"Each service owns its authorization",
+		"ARS read prefixes and its writer path, AGS and ES configured prefixes, and EGS's fixed caller list.",
 		"One trust domain is accepted.",
 		"names fixed SPIFFE ID values in the trust domain `governed-execution.local`.",
 	)
@@ -62,6 +64,9 @@ func TestCallerAuthenticationContractIsDocumentedOnce(t *testing.T) {
 	assertContainsAll(t, "cross-cutting package table", boundaries,
 		"| `internal/callerauth` |",
 		"Authentication only; every allowlist, route, and policy decision (authorization) stays service-local.",
+	)
+	assertContainsAll(t, "architecture", compactText(mustRead(t, ".docs/system_overview/architecture.md")),
+		"- `internal/callerauth` is cross-cutting caller authentication shared by every service; authorization stays in each service.",
 	)
 }
 
