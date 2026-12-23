@@ -13426,7 +13426,7 @@ func TestFoundationAcceptanceBoundaryDocumentation(t *testing.T) {
 		"All-claimed-root retention is a temporary compatibility edge",
 		"Actual running-deployment topology, key exposure and capacity/residence enforcement remain environment-bound",
 		"no admission or Submit authority changes here")
-	configuration := section(".docs/system_overview/configuration.md", "- `execution.staging_root_dir`", "- the runtime identity contract no longer")
+	configuration := section(".docs/system_overview/configuration.md", "- `execution.staging_root_dir`", "- `execution.runtime_support_binary`: absolute path")
 	require("configuration operating scope", configuration,
 		"before environment-bound operational/rollout acceptance",
 		"capacity and residence bounds must be selected and enforced",

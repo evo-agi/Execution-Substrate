@@ -162,9 +162,8 @@ with enough rights can mislead it in two ways:
   therefore need SPIRE 1.16.0 or later, and the setup scripts refuse an older
   one.
 - **The control group.** Every version takes the container from the path of the
-  process's control group. A process that can create control groups can make
-  one below its own, name it after another container and move into it. No
-  SPIRE version closes this.
+  process's control group. That path can be trusted only while no process in a
+  container can create control groups. No SPIRE version closes this.
 
 So SPIRE's version alone does not keep workloads apart. What keeps them apart
 is what a run may do, and that makes this a rule for every runtime profile: a
@@ -285,7 +284,9 @@ Root on the SPIRE host asks the SPIRE server for a token of one minute for
   whoever may use it can ask for the identity of any registered name and read
   that name's secrets. So can whoever reads the file in which the SPIRE server
   keeps its signing keys, because they can sign such an identity themselves.
-  Socket and file stay closed to every other account, and tests check both.
+  The same goes for the SPIRE agent's own key and for the key of the
+  publisher's certificate. The socket and these three key files stay closed to
+  every account but root and the one that uses them, and tests check all four.
 
 The two new SPIFFE IDs, this one and the key publisher's
 `spiffe://execution.internal/jwks`, are not callers. The key publisher's entry
@@ -377,8 +378,8 @@ SPIRE 1.14.4 and 1.16.1, Vault 2.0.0, OpenBao 2.7.4 and Docker 29.10.1.
 | Question | Result |
 | --- | --- |
 | Does a container get its own name's identity and no other? | Yes. A container without a label, one with an unregistered name, one that spells the label in its environment, a process that is not root, and a root process on the host all get nothing |
-| Can a container pose as another by rewriting its list of mounts? | With the right to mount, yes on SPIRE 1.14.4 and no on 1.16.1. With the rights a run has, no on both |
-| Can it do so by moving into a control group named after the other? | With the right to mount, yes on SPIRE 1.16.1. With the rights a run has, no |
+| Can a container pose as another through its list of mounts? | With the right to mount, yes on SPIRE 1.14.4 and no on 1.16.1. With the rights a run has, no on both |
+| Can it do so through its control group? | With the right to mount, yes on SPIRE 1.16.1. With the rights a run has, no |
 | Does a label in the image count? | Yes, unless the container is started with a label of its own, even an empty one |
 | Can the agent work with the lookup service alone, under its own account and without access to Docker? | Yes |
 | Can one name log in with another name's role, or read its secret? | No |

@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -272,7 +273,8 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 	runtimeIdentity := compactDocSection(t, contractsRaw, "## 10. Runtime Identity Handoff Contract", "## 11. Temporary Compatibility Edges")
 	assertContainsAll(t, "runtime identity contract F1 pointer", runtimeIdentity,
 		"The next slice, F1, is decided and recorded in section 11 of `runtime_identity_handoff.md`",
-		"It lands with WI-3. Until then this section describes current behavior.",
+		"No run has a workload identity today. The next slice, F1,",
+		"`named_workload_identities.md` says how it is built, step by step. WI-3e brings identities to ES; until then this section describes current behavior.",
 	)
 
 	admissionModel := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
@@ -294,7 +296,7 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 		"A rule's `signer_key_id` must be `verification.provenance.key_id`, the only key ES admits artifact evidence from, and its `runtime_profile` must be `static-script/default` or `agent/v1`.",
 		"Today's grants, written by the example configurations, `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the lane `unrestricted` to `static-script` runs on the `static-script/default` profile, for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`, where `spiffe://execution.internal/<prefix>` is both the publisher and the caller, signed with the provenance key.",
 		"While any rule grants the lane `unrestricted`, readiness reports `workload_egress_unrestricted=true`: `scripts/10_health_check.sh` prints that line in its \"workload grants\" section.",
-		"Workstream F slice F1 is that replacement (`.docs/system_overview/runtime_identity_handoff.md`, section 11)",
+		"A Remote Supported-Host Alpha box still has the SPIRE entry of the identity all runs shared, `spiffe://execution.internal/workload` with the selectors `unix:uid:0` plus `unix:gid:0`, and scripts for that box still check it. That selector set is broad across root-owned processes. No run uses the entry anymore, and it must be deleted before a run gets an identity again. Workstream F slice F1 replaces it (`.docs/system_overview/runtime_identity_handoff.md`, section 11): one entry per named workload with the selectors `docker:label:execution-substrate.workload-identity:<name>` and `unix:uid:0`, and no entry that matches every root process.",
 	)
 
 	remoteAlpha := compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"))
@@ -334,7 +336,15 @@ var f1StatusSentences = []struct {
 }{
 	{standingWorkstreamsPath, "The network policy is implemented; the identity policy is not yet implemented.",
 		[]string{"identity grants (WI-3e)"}},
-	{standingWorkstreamsPath, "Its caller refusal (WI-3a) and network grants (WI-2) are implemented; the rest is not yet implemented.",
+	{standingWorkstreamsPath, "Its caller refusal (WI-3a), its network grants (WI-2) and the end of the identity all runs shared (WI-3b) are implemented; the rest is not yet implemented.",
+		[]string{"identity grants (WI-3e)"}},
+	{standingWorkstreamsPath, "Until the others land, ES refuses a configuration that names an identity.",
+		[]string{"identity grants (WI-3e)"}},
+	{"PLANS.md", "Until WI-3f, ES refuses to start when a workload grant gives it an egress lane that reaches the workload-zone Vault.",
+		[]string{"identity grants (WI-3e)"}},
+	{"PLANS.md", "- Until WI-3e, no service reads or accepts a workload-zone Vault configuration.",
+		[]string{"identity grants (WI-3e)"}},
+	{"PLANS.md", "- From WI-3e on, its reference and schema are explicit, ES checks the reference at startup before it serves a run that needs it, ARS owns only the blob, and ES is only the consumer.",
 		[]string{"identity grants (WI-3e)"}},
 	{".docs/execution_lifecycle/contracts.md", "The network policy is implemented; the identity policy is not yet implemented and lands with WI-3e.",
 		[]string{"identity grants (WI-3e)"}},
@@ -346,41 +356,35 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3e)"}},
 	{".docs/execution_lifecycle/contracts.md", "- Until WI-3f, ES startup refuses every rule whose `runtime_profile` is `agent/v1` and whose `egress_lane` names a lane with `reaches_workload_vault=true`, whether or not `execution.runtime_profiles.agent.enabled` is set.",
 		[]string{"identity grants (WI-3e)"}},
-	{".docs/execution_lifecycle/contracts.md", "- No run has a workload identity, whatever its runtime profile.",
+	{".docs/execution_lifecycle/contracts.md", "- Until WI-3e, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
+		[]string{"identity grants (WI-3e)"}},
+	{".docs/execution_lifecycle/contracts.md", "Until WI-3e, nothing reads them: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects.",
 		[]string{"identity grants (WI-3e)"}},
 	{".docs/execution_lifecycle/contracts.md", "- The supervisor starts no identity helper.",
 		[]string{"identity grants (WI-3e)"}},
 	{".docs/execution_lifecycle/contracts.md", "- ES configuration has no setting for an identity.",
 		[]string{"identity grants (WI-3e)"}},
-	{".docs/execution_lifecycle/contracts.md", "It says that the run has no workload identity, as no run has one (section 14).",
+	{".docs/execution_lifecycle/es_execution_admission_model.md", "It adds two built-in ES policies that read owner grants from ES deployment/admin config, `admission_policy.workload_grants`: `execution-substrate.admission.network-grant/v1` (reason code `network_access_not_granted`, implemented by WI-2) and `execution-substrate.admission.workload-identity-grant/v1` (reason code `workload_identity_not_granted`, lands with WI-3e).",
 		[]string{"identity grants (WI-3e)"}},
-	{".docs/system_overview/configuration.md", "- Until WI-3, ES refuses to start when a rule for `agent/v1` grants an egress lane with `reaches_workload_vault=true`.",
+	{".docs/system_overview/configuration.md", "It lands with WI-3e (`.docs/system_overview/named_workload_identities.md`), which brings its settings.",
 		[]string{"identity grants (WI-3e)"}},
-	{"PLANS.md", "Until WI-3, ES refuses to start when a workload grant gives it an egress lane that reaches the workload-zone Vault.",
+	{".docs/system_overview/configuration.md", "- Until WI-3f, ES refuses to start when a rule for `agent/v1` grants an egress lane with `reaches_workload_vault=true`.",
 		[]string{"identity grants (WI-3e)"}},
-	{".docs/execution_lifecycle/contracts.md", "- Until WI-3e, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
+	{".docs/system_overview/configuration.md", "- The registered workload identity names (`workload_identities`) and a rule's `workload_identity` land with WI-3e; until then ES refuses both as unknown keys.",
 		[]string{"identity grants (WI-3e)"}},
-	{".docs/execution_lifecycle/contracts.md", "Until WI-3e, nothing reads them: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects.",
+	{".docs/system_overview/contracts.md", "WI-3e brings identities to ES; until then this section describes current behavior.",
 		[]string{"identity grants (WI-3e)"}},
-	{".docs/execution_lifecycle/es_execution_admission_model.md", "It adds two built-in ES policies that read owner grants from ES deployment/admin config, `admission_policy.workload_grants`: `execution-substrate.admission.network-grant/v1` (reason code `network_access_not_granted`, implemented by WI-2) and `execution-substrate.admission.workload-identity-grant/v1` (reason code `workload_identity_not_granted`, lands with WI-3).",
-		[]string{"identity grants (WI-3e)"}},
-	{".docs/system_overview/configuration.md", "It lands with WI-3; until then this section describes current behavior.",
-		[]string{"identity grants (WI-3e)"}},
-	{".docs/system_overview/configuration.md", "- The registered workload identity names (`workload_identities`) and a rule's `workload_identity` land with WI-3; until then ES refuses both as unknown keys.",
-		[]string{"identity grants (WI-3e)"}},
-	{".docs/system_overview/configuration.md", "It lands with WI-3.",
-		[]string{"identity grants (WI-3e)"}},
-	{".docs/system_overview/contracts.md", "It lands with WI-3.",
-		[]string{"identity grants (WI-3e)"}},
-	{".docs/system_overview/contracts.md", "Until then this section describes current behavior.",
+	{".docs/system_overview/contracts.md", "A run gets one only through a workload grant that names an identity, and ES refuses a configuration with such a grant until WI-3e.",
 		[]string{"identity grants (WI-3e)"}},
 	{".docs/system_overview/remote_supported_host_alpha.md", "It lands with WI-3, with a box run and scripted rollback.",
 		[]string{"identity grants (WI-3e)"}},
+	{".docs/system_overview/runtime_identity_handoff.md", "This part is implemented: WI-3b landed it, and until WI-3e it holds for every run, because no rule can name an identity (`.docs/execution_lifecycle/contracts.md`, section 14).",
+		[]string{"identity grants (WI-3e)"}},
+	{namedWorkloadIdentitiesDoc, "ES refuses to start when a grant gives the runtime profile for agents, `agent/v1`, such a lane, and that refusal stays until WI-3f.",
+		[]string{"identity grants (WI-3e)"}},
 	{namedWorkloadIdentitiesDoc, "So from WI-3e on, ES sets the label on every run, and leaves it empty for a run without an identity.",
 		[]string{"identity grants (WI-3e)"}},
-	{namedWorkloadIdentitiesDoc, "Nothing on this page is implemented.",
-		[]string{"identity grants (WI-3e)"}},
-	{standingWorkstreamsPath, "The others wait until a run needs a secret inside the run; until they land, ES refuses a configuration that names an identity.",
+	{namedWorkloadIdentitiesDoc, "Nothing else on this page is implemented.",
 		[]string{"identity grants (WI-3e)"}},
 }
 
@@ -496,7 +500,34 @@ func TestF1StatusSentencesAreAllClassified(t *testing.T) {
 // sentence is still in its document and a marker of a part it speaks for is
 // already in ES Go code: the pull request that lands a part moves that
 // part's status sentences to the current rule in the same change.
+// It also fails when a listed sentence is no longer in its document although
+// none of its parts has landed: otherwise a reworded sentence that the scan
+// does not find would drop out of the check unseen.
 func TestF1StatusSentencesSayNotYetLandedOnlyWhileTrue(t *testing.T) {
+	landed := landedF1Parts(t)
+	for _, known := range f1StatusSentences {
+		if !strings.Contains(compactText(mustRead(t, known.file)), known.sentence) {
+			partLanded := false
+			for _, part := range known.parts {
+				partLanded = partLanded || landed[part] != ""
+			}
+			if !partLanded {
+				t.Errorf("%s no longer says %q, and none of its parts has landed: list the sentence as it reads now", known.file, known.sentence)
+			}
+			continue
+		}
+		for _, part := range known.parts {
+			if evidence, ok := landed[part]; ok {
+				t.Errorf("%s still says %q, but the %s part has landed (%s): move that part's status sentences to the current rule in the same change", known.file, known.sentence, part, evidence)
+			}
+		}
+	}
+}
+
+// landedF1Parts returns the parts of F1 that ES Go code already implements,
+// each with the file that shows it.
+func landedF1Parts(t *testing.T) map[string]string {
+	t.Helper()
 	landed := map[string]string{}
 	for _, root := range []string{"es", "internal", "cmd"} {
 		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
@@ -520,14 +551,74 @@ func TestF1StatusSentencesSayNotYetLandedOnlyWhileTrue(t *testing.T) {
 			t.Fatalf("walk %s: %v", root, err)
 		}
 	}
-	for _, known := range f1StatusSentences {
-		if !strings.Contains(compactText(mustRead(t, known.file)), known.sentence) {
-			continue
-		}
-		for _, part := range known.parts {
-			if evidence, ok := landed[part]; ok {
-				t.Errorf("%s still says %q, but the %s part has landed (%s): move that part's status sentences to the current rule in the same change", known.file, known.sentence, part, evidence)
+	return landed
+}
+
+// noRunHasAnIdentity finds the ways in which the pages say that no run has a
+// workload identity today.
+var noRunHasAnIdentity = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\bno run has (?:a workload |an )?identity\b`),
+	regexp.MustCompile(`(?i)\bno run has (?:one|these paths|today)\b`),
+	regexp.MustCompile(`(?i)\bno run (?:gets|uses) the (?:raw )?(?:SPIRE|helper)\b`),
+	regexp.MustCompile(`(?i)\bno run (?:starts|logs in)\b`),
+	regexp.MustCompile(`(?i)\bhands no run an identity\b`),
+	regexp.MustCompile(`(?i)\btoday is every run\b`),
+	regexp.MustCompile(`(?i)\bholds for every run today\b`),
+	regexp.MustCompile(`(?i)\bthe run has no (?:workload )?identity\b`),
+	regexp.MustCompile(`(?i)\bno service, run or helper calls SPIRE\b`),
+	regexp.MustCompile(`(?i)\bA run gets no identity\b`),
+}
+
+// noIdentityStatements returns every sentence of the pages that
+// noRunHasAnIdentity finds, and how often each expression found one.
+func noIdentityStatements(pages map[string]string) ([]string, []int) {
+	var statements []string
+	hits := make([]int, len(noRunHasAnIdentity))
+	paths := make([]string, 0, len(pages))
+	for path := range pages {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		for _, block := range markdownBlocks(pages[path]) {
+			for _, sentence := range strings.SplitAfter(compactText(block), ". ") {
+				found := false
+				for i, expression := range noRunHasAnIdentity {
+					if expression.MatchString(sentence) {
+						hits[i]++
+						found = true
+					}
+				}
+				if found {
+					statements = append(statements, path+": "+strings.TrimSpace(sentence))
+				}
 			}
+		}
+	}
+	return statements, hits
+}
+
+// TestDocsSayNoRunHasAnIdentityOnlyWhileTrue makes WI-3e correct every page
+// that tells a reader no run has a workload identity. Many pages say it in
+// passing, so this test finds the sentences instead of listing them.
+func TestDocsSayNoRunHasAnIdentityOnlyWhileTrue(t *testing.T) {
+	files, _ := repositoryFiles(t)
+	pages := map[string]string{}
+	for _, path := range files {
+		if strings.HasSuffix(path, ".md") && !strings.HasPrefix(path, ".docs/history/") {
+			pages[path] = mustRead(t, path)
+		}
+	}
+	statements, hits := noIdentityStatements(pages)
+	if evidence, ok := landedF1Parts(t)["identity grants (WI-3e)"]; ok {
+		for _, statement := range statements {
+			t.Errorf("identity grants have landed (%s), but a page still says no run has an identity: %s", evidence, statement)
+		}
+		return
+	}
+	for i, count := range hits {
+		if count == 0 {
+			t.Errorf("no page has a sentence that %q finds: change the expression with the sentence it was for", noRunHasAnIdentity[i])
 		}
 	}
 }
