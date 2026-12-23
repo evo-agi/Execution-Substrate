@@ -211,26 +211,6 @@ client_next_step_for_submit_ambiguity() {
   client_submit_ambiguity_next_step "$1" "ES may have started this run, because it could not confirm whether Nomad took the job."
 }
 
-client_submit_interrupt_message() {
-  printf '%s\n' "interrupted before an answer to submit arrived"
-}
-
-client_submit_interrupt_next_step() {
-  client_submit_ambiguity_next_step "$(client_category_readiness)" "No answer to submit arrived, so ES may have started this run."
-}
-
-client_report_submit_interrupt() {
-  local phase=$1
-  local message
-  local category
-  local next_step
-
-  message="$(client_submit_interrupt_message)"
-  category="$(client_category_readiness)"
-  next_step="$(client_submit_interrupt_next_step)"
-  client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}"
-}
-
 client_trimmed_file() {
   local path=$1
   python3 -I - <<'PY' "$path"
@@ -365,11 +345,19 @@ client_run_request() {
     args+=(-H 'Content-Type: application/json' --data @"${body_path}")
   fi
 
+  local status_path
   local http_status=""
   local curl_exit=0
+  status_path="$(mktemp)"
+  exec 3<>"${status_path}"
+  exec 4<"${status_path}"
+  rm -f "${status_path}"
   set +e
-  http_status="$(curl "${args[@]}" "${url}" 2>"${stderr_path}")"
+  curl "${args[@]}" "${url}" >&3 2>"${stderr_path}"
   curl_exit=$?
+  IFS= read -r -u 4 http_status
+  exec 3>&-
+  exec 4<&-
   set -e
 
   if (( curl_exit != 0 )); then

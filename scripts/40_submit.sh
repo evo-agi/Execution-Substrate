@@ -29,34 +29,35 @@ client_require_json_file_or_die "${PHASE}" "SUBMIT_JSON" "${SUBMIT_JSON}"
 
 tmp_response="$(mktemp)"
 tmp_stderr="$(mktemp)"
-trap 'rm -f "${tmp_response}" "${tmp_stderr}"' EXIT
+SUBMIT_IN_FLIGHT="false"
 
-handle_submit_interrupt() {
-  local signal=$1
-  local code=$2
+cleanup() {
+  local category
+  local next_step
 
-  trap '' INT TERM
-  if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
-    cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null || true
+  if [[ "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
+    if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
+      cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null || true
+    fi
+    category="$(client_category_readiness)"
+    next_step="$(client_submit_ambiguity_next_step "${category}" "No answer to submit arrived, so ES may have started this run.")"
+    client_print_failure_report "${PHASE}" "${category}" "interrupted before an answer to submit arrived" "${next_step}"
   fi
-  client_report_submit_interrupt "${PHASE}"
-  trap - "${signal}"
-  kill -"${signal}" "$$"
-  exit "${code}"
+  rm -f "${tmp_response}" "${tmp_stderr}"
 }
+trap cleanup EXIT
 
 client_print_request_line POST "${SUBMIT_URL}" "${SUBMIT_JSON}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}"
 
 submit_status=""
 submit_request_ok="false"
-trap 'handle_submit_interrupt INT 130' INT
-trap 'handle_submit_interrupt TERM 143' TERM
+SUBMIT_IN_FLIGHT="true"
 if client_run_request POST "${SUBMIT_URL}" "${SUBMIT_JSON}" "${tmp_response}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}" "${tmp_stderr}" submit_status; then
   submit_request_ok="true"
 else
   curl_exit=$?
 fi
-trap - INT TERM
+SUBMIT_IN_FLIGHT="false"
 if [[ "${submit_request_ok}" != "true" ]]; then
   if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
     cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null || true

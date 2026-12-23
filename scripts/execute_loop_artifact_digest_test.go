@@ -80,6 +80,12 @@ if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_HANG_MARKER")
     while True:
         time.sleep(1)
 
+if path.endswith("/status") and os.environ.get("STUB_STATUS_HANG_MARKER"):
+    with open(os.environ["STUB_STATUS_HANG_MARKER"], "w", encoding="utf-8") as marker:
+        marker.write("status request arrived\n")
+    while True:
+        time.sleep(1)
+
 if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_CURL_EXIT"):
     detail = os.environ.get("STUB_SUBMIT_STDERR", "")
     if detail:

@@ -266,6 +266,9 @@ func runClientHelpers(t *testing.T, bash string) {
 		run := ws.run(t, bash, "scripts/40_submit.sh", nil, map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{},"mode":"async"}`)})
 		ws.wantRequests(t, run, "POST /v1/executions:submit")
 		wantOutput(t, run, "RUN_ID=run-0123456789abcdef")
+		if strings.Contains(run.output, interruptedSubmitMessage) {
+			t.Errorf("successful submit reported an interrupted submit:\n%s", run.output)
+		}
 		if got := printedRequestLines(run); got != 1 {
 			t.Errorf("printed %d request lines, want 1:\n%s", got, run.output)
 		}
