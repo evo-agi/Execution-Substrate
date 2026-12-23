@@ -1326,6 +1326,14 @@ func TestHostUpdatesCheck(t *testing.T) {
 			h.write("/fake/packages/docker-ce", "29.4.3", 0o644)
 			h.write("/fake/candidates/docker-ce", "29.10.2", 0o644)
 		}, "attention  docker-ce 29.4.3 is not Ubuntu's, so no automatic update covers it (its repository offers 29.10.2)", false},
+		{"containerd's own package is behind", func(h *updatesHost) {
+			h.write("/fake/packages/containerd.io", "2.2.3-1", 0o644)
+			h.write("/fake/candidates/containerd.io", "2.2.5-1", 0o644)
+		}, "attention  containerd.io 2.2.3-1 is not Ubuntu's, so no automatic update covers it (its repository offers 2.2.5-1)", false},
+		{"Vault is behind", func(h *updatesHost) {
+			h.write("/fake/packages/vault", "2.0.0-1", 0o644)
+			h.write("/fake/candidates/vault", "2.2.3-1", 0o644)
+		}, "attention  vault 2.0.0-1 is not Ubuntu's, so no automatic update covers it (its repository offers 2.2.3-1)", false},
 		{"Docker's own package is current", func(h *updatesHost) {
 			h.write("/fake/packages/docker-ce", "29.10.2", 0o644)
 			h.write("/fake/candidates/docker-ce", "29.10.2", 0o644)
