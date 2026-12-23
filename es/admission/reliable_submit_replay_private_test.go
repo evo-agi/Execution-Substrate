@@ -210,6 +210,43 @@ func TestPrivateReplayKeepsTheMostArgumentsACallerMaySend(t *testing.T) {
 	}
 }
 
+// TestPrivateReplayRefusesAStoredCommandThatIsNotTheCallersRequest: the
+// arguments of a stored run come after ES's own and must be the ones the
+// caller sent.
+func TestPrivateReplayRefusesAStoredCommandThatIsNotTheCallersRequest(t *testing.T) {
+	service, raw, caller, keys, image := privateReplayServiceFixture(t)
+	delivery, err := parsePrivateReplayDelivery(raw, caller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, resolveErr := service.resolveExecutionForSubmit(testCallerContext(), delivery.request)
+	if resolveErr != nil {
+		t.Fatal(resolveErr)
+	}
+	assessment, err := buildReliableSubmitAdmissionBinding(resolved, delivery.family, keys.binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode := func() error {
+		payload, err := encodePrivateReplayPayload(delivery, resolved, assessment, image, keys.bindingID, keys.envelopeID, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = decodePrivateReplayOriginal(payload, keys, 1)
+		return err
+	}
+	if err := decode(); err != nil {
+		t.Fatalf("the caller's own arguments: %v", err)
+	}
+	sent := delivery.originalIntent.argv
+	for _, other := range [][]string{append(slices.Clone(sent.value), "--more"), {"--other"}} {
+		delivery.originalIntent.argv = replayPresence[[]string]{true, other}
+		if err := decode(); err != errPrivateReplayUnavailable {
+			t.Errorf("a run of %q stored for a request of %q: %v", sent.value, other, err)
+		}
+	}
+}
+
 func TestPrivateReplayWinnerOriginalAfterDefaultKeyDrift(t *testing.T) {
 	ctx := testCallerContext()
 	service, raw, caller, original, image := privateReplayServiceFixture(t)
