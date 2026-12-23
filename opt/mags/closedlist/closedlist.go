@@ -137,8 +137,9 @@ func normalizedGrowth(text string) int64 {
 
 // rewrittenGrowth bounds what a value can gain when it is written as JSON
 // again: a space or a line break before and after it, the escaped form of
-// every character outside ASCII, and all digits of a number with an exponent.
-// The text can be brought into NFKC first, and then it has other characters.
+// every character that a JSON writer may escape, and all digits of a number
+// with an exponent. The text can be brought into NFKC first, and then it has
+// other characters.
 func rewrittenGrowth(token json.Token) int64 {
 	const separators, longestNumber = 2, 24
 	growth := separators
@@ -153,12 +154,17 @@ func rewrittenGrowth(token json.Token) int64 {
 	return int64(growth)
 }
 
+// escapedASCII are the printable characters of ASCII, and DEL, that the usual
+// JSON writer of at least one common language escapes.
+const escapedASCII = "\"\\&'+/<=>`\u007f"
+
 // escapedGrowth is by how many bytes text gets longer when every character
-// outside ASCII is escaped.
+// that a JSON writer may escape is written as \u and four digits, the longest
+// form.
 func escapedGrowth(text string) int {
 	growth := 0
 	for _, character := range text {
-		if character >= utf8.RuneSelf {
+		if character < ' ' || character >= utf8.RuneSelf || strings.ContainsRune(escapedASCII, character) {
 			growth += len(`\u0000`)*utf16.RuneLen(character) - utf8.RuneLen(character)
 		}
 	}

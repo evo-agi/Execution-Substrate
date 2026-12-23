@@ -1,8 +1,13 @@
 package closedlist
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf16"
+	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 var testShape = Object{
@@ -190,6 +195,64 @@ func TestTheFactsOfADocument(t *testing.T) {
 	}
 }
 
+// goLength and pythonLength are how long the JSON writers of Go and Python make
+// text with their own settings, quotes included.
+func goLength(t *testing.T, text string) int {
+	written, err := json.Marshal(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(written)
+}
+
+func pythonLength(text string) int {
+	length := len(`""`)
+	for _, character := range text {
+		switch {
+		case strings.ContainsRune("\"\\\n\r\t\f\b", character):
+			length += 2
+		case character >= ' ' && character <= '~':
+			length++
+		default:
+			length += 6 * utf16.RuneLen(character)
+		}
+	}
+	return length
+}
+
+func TestNoCharacterCanBeWrittenLongerThanItCounts(t *testing.T) {
+	t.Parallel()
+
+	for character := rune(0); character <= utf8.MaxRune; character++ {
+		text := string(character)
+		// Outside ASCII, characters that NFKC does not change all count the
+		// same way, so that a part of them is enough.
+		if !utf8.ValidRune(character) || character >= utf8.RuneSelf && norm.NFKC.IsNormalString(text) && character%97 != 0 {
+			continue
+		}
+		longest := 0
+		for _, form := range []string{text, norm.NFKC.String(text)} {
+			longest = max(longest, goLength(t, form), pythonLength(form))
+		}
+		// The shortest way to write it, which is what a run would send.
+		value := `"` + text + `"`
+		if character < ' ' || character == '"' || character == '\\' {
+			written, _ := json.Marshal(text)
+			value = string(written)
+		}
+		for _, field := range []string{"json", "free"} {
+			facts, err := Check([]byte(`{"name":"n","`+field+`":`+value+`}`), testShape)
+			if err != nil {
+				t.Fatalf("U+%04X: %v", character, err)
+			}
+			const separators = 2
+			if want := int64(len(`{"name":"n","":}`) + len(field) + longest + separators); facts.TextBytes < want {
+				t.Errorf("U+%04X in %q counts %d bytes and can take %d", character, field, facts.TextBytes, want)
+			}
+		}
+	}
+}
+
 func TestTextBytesCoverWhatAVendorCanAdd(t *testing.T) {
 	t.Parallel()
 
@@ -214,7 +277,12 @@ func TestTextBytesCoverWhatAVendorCanAdd(t *testing.T) {
 		{`{"name":"n","json":"x"}`, 2},
 		// Two bytes that JSON may write as six, and four as twelve.
 		{`{"name":"n","json":"é"}`, 2 + 4},
-		{`{"name":"n","json":"` + "\u007f\u0080" + `"}`, 2 + 4},
+		{`{"name":"n","json":"` + "\u007e\u007f\u0080" + `"}`, 2 + 5 + 4},
+		// Six bytes too for what only some JSON writers escape, and for what
+		// others escape with one letter.
+		{`{"name":"n","json":"<b> & 'c' = d + e/f ` + "`g`" + `"}`, 2 + 10*5},
+		{`{"name":"n","free":"\"\\\n\u0000\u001f"}`, 2 + 5*5},
+		{`{"name":"n","free":{"<":null}}`, 6 + 5},
 		{`{"name":"n","json":"🙂"}`, 2 + 8},
 		{`{"name":"n","free":"é"}`, 2 + 4},
 		{`{"name":"n","free":{"é":null}}`, 6 + 4},

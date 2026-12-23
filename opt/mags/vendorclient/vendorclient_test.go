@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"execution-substrate/internal/testutil"
@@ -36,6 +37,9 @@ func notSent(err error) bool {
 func TestARequestReachesTheVendorAsItIs(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
 	t.Setenv("ALL_PROXY", "http://127.0.0.1:1")
+	// A machine can exempt the vendor from its proxy, which would hide one here.
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
 
 	var seen *http.Request
 	var body []byte
@@ -298,8 +302,28 @@ func TestThereIsNoAnswerOnceCanceled(t *testing.T) {
 	}
 }
 
-// The stand-in ends its answer in order when the client hangs up, which
-// reaches the client in about one of four tries.
+func TestABodyThatEndsAfterTheCancelNeverLooksWhole(t *testing.T) {
+	t.Parallel()
+
+	cutOff := errors.New("cut off")
+	for name, body := range map[string]io.Reader{
+		"the end comes alone":          strings.NewReader("piece"),
+		"the end comes with the piece": iotest.DataErrReader(strings.NewReader("piece")),
+	} {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cancel(cutOff)
+		text, err := io.ReadAll(vendorclient.AnswerBody(ctx, io.NopCloser(body)))
+		if string(text) != "piece" || !errors.Is(err, cutOff) {
+			t.Errorf("%s: %q, %v", name, text, err)
+		}
+	}
+	if text, err := io.ReadAll(vendorclient.AnswerBody(t.Context(), io.NopCloser(strings.NewReader("whole")))); string(text) != "whole" || err != nil {
+		t.Errorf("without a cancel: %q, %v", text, err)
+	}
+}
+
+// The same over a connection. The stand-in ends its answer in order when the
+// client hangs up, but only a busy machine lets that end reach the client.
 func TestAnAnswerThatIsCutOffNeverLooksWhole(t *testing.T) {
 	t.Parallel()
 

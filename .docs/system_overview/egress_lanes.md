@@ -352,10 +352,11 @@ address outside the lane's own network.
 - **What the vendor rewrites and adds.** The vendor may bring text into the
   Unicode form NFKC, which makes some characters longer, and may write the
   free parts, and the names and descriptions of tools, as JSON in a form of
-  its own. MAGS counts the bytes that this can add. For a request with tools
-  the price table holds the tokens that the vendor adds. For the text that the
-  vendor adds while a model thinks, whose length it does not publish, MAGS
-  takes 4,096 tokens.
+  its own. MAGS counts the bytes that this can add, with the longest escaped
+  form for every character that a common JSON writer escapes. For a request
+  with tools the price table holds the tokens that the vendor adds. For the
+  text that the vendor adds while a model thinks, whose length it does not
+  publish, MAGS takes 4,096 tokens.
 - **Compare.** What the run has spent, what is reserved, and the new
   reservation together must not exceed the cap. Otherwise the request is
   refused and nothing is sent. Comparing and reserving are one step, so two

@@ -109,7 +109,7 @@ var (
 )
 
 // betaValues are the values of anthropic-beta on the closed list. What each
-// one turns on, and where the vendor says so, is on the contract page.
+// one turns on is on the contract page.
 var betaValues = []string{
 	"claude-code-20250219",
 	"context-management-2025-06-27",
