@@ -110,6 +110,15 @@ func TestOwnerPolicyRevisionsAreOnlyAddedInOrder(t *testing.T) {
 	if err := store.OwnerPolicyRevisions(ctx, func(OwnerPolicyRevision) error { return stop }); !errors.Is(err, stop) {
 		t.Fatalf("the visitor's error: %v", err)
 	}
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := store.OwnerPolicyRevisions(ended, func(OwnerPolicyRevision) error { return nil }); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a read whose context has ended: %v", err)
+	}
+	if err := store.AddOwnerPolicy(ended, next, digest); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a revision whose context has ended: %v", err)
+	}
+	requirePolicies(t, store, 2)
 	addPolicy(t, store, 3)
 }
 
