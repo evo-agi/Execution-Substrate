@@ -7,7 +7,7 @@ CANONICALIZE_JSON="${SCRIPT_DIR}/canonicalize_json.py"
 source "${SCRIPT_DIR}/internal/client_failures.sh"
 
 DEFAULT_TIMEOUT_SECONDS=120
-POLL_INTERVAL_SECONDS=2
+POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-2}"
 WORKDIR=""
 SUMMARY_PATH=""
 INPUT_COPY_PATH=""
@@ -44,6 +44,7 @@ STATE=""
 EXIT_CODE_JSON="null"
 TERMINAL="false"
 LOGS_AVAILABLE="false"
+LOGS_RETRY_DEADLINE=""
 RESULT_AVAILABLE="false"
 RESULT_BYTES="0"
 OK="false"
@@ -72,6 +73,7 @@ Required environment variables:
 
 Optional environment variables:
   WORKDIR_BASE   Base directory for per-run output workdirs
+  POLL_INTERVAL_SECONDS  Poll interval in seconds, a whole number from 1 to 3600 (default 2)
   AGS_RESOLVE    Optional curl --resolve value for AGS
   ES_RESOLVE     Optional curl --resolve value for ES
   FETCH_RESULT   Set to 1 to fetch GET /v1/executions/{run_id}/result after terminal success
@@ -482,6 +484,7 @@ require_readable "${CALLER_KEY}" "CALLER_KEY"
 require_readable "${SPEC_PATH}" "input spec"
 require_readable "${CANONICALIZE_JSON}" "canonicalize_json.py"
 client_require_json_file_or_die "internal" "input spec" "${SPEC_PATH}"
+client_validate_integer_setting "internal" "POLL_INTERVAL_SECONDS" "${POLL_INTERVAL_SECONDS}" 1 3600
 
 SPEC_PATH="$(python3 -I - <<'PY' "${SPEC_PATH}"
 import pathlib
@@ -834,7 +837,7 @@ deadline_at=$(( $(date +%s) + deadline_seconds ))
 
 while true; do
   now="$(date +%s)"
-  if (( now > deadline_at )); then
+  if [[ "${TERMINAL}" != "true" ]] && (( now > deadline_at )); then
     fail_local_phase "execution" "$(client_category_execution)" "execution status polling timed out" "execution_timeout"
   fi
 
@@ -866,6 +869,9 @@ while true; do
   STATE="$(printf '%s\n' "${parsed_status}" | sed -n '1p')"
   TERMINAL="$(printf '%s\n' "${parsed_status}" | sed -n '2p')"
   EXIT_CODE_JSON="$(printf '%s\n' "${parsed_status}" | sed -n '3p')"
+  if [[ "${TERMINAL}" == "true" && -z "${LOGS_RETRY_DEADLINE}" ]]; then
+    LOGS_RETRY_DEADLINE=$(( $(date +%s) + POLL_INTERVAL_SECONDS + 10 ))
+  fi
 
   if [[ "${STATE}" == "submitted" ]]; then
     sleep "${POLL_INTERVAL_SECONDS}"
@@ -882,6 +888,10 @@ while true; do
     write_phase_transport_error "logs" "${curl_exit}" "${logs_stderr}" "${ES_URL}/v1/executions/${RUN_ID}/logs"
   fi
   HTTP_STATUS="${logs_http}"
+  logs_code=""
+  if [[ "${logs_http}" == "409" ]]; then
+    logs_code="$(client_response_error_code "${logs_response_path}")"
+  fi
 
   if [[ "${STATE}" == "running" ]]; then
     case "${logs_http}" in
@@ -890,6 +900,9 @@ while true; do
         LOGS_AVAILABLE="true"
         ;;
       409)
+        if [[ "${logs_code}" != "logs_unavailable" ]]; then
+          write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "unexpected logs response"
+        fi
         ;;
       404)
         write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "execution logs not found"
@@ -912,9 +925,20 @@ while true; do
       LOGS_AVAILABLE="true"
       ;;
     409)
+      if [[ "${logs_code}" != "logs_unavailable" ]]; then
+        write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "unexpected logs response"
+      fi
       if [[ "${LOGS_AVAILABLE}" != "true" ]]; then
-        sleep "${POLL_INTERVAL_SECONDS}"
-        continue
+        if [[ "${TERMINAL}" == "true" ]]; then
+          if [[ -n "${LOGS_RETRY_DEADLINE}" ]] && (( $(date +%s) <= LOGS_RETRY_DEADLINE )); then
+            sleep "${POLL_INTERVAL_SECONDS}"
+            continue
+          fi
+          echo "logs: the run has ended and its logs are gone" >&2
+        else
+          sleep "${POLL_INTERVAL_SECONDS}"
+          continue
+        fi
       fi
       ;;
     404)
@@ -947,6 +971,10 @@ while true; do
         write_phase_transport_error "result" "${curl_exit}" "${result_stderr}" "${ES_URL}/v1/executions/${RUN_ID}/result"
       fi
       HTTP_STATUS="${result_http}"
+      result_code=""
+      if [[ "${result_http}" == "409" ]]; then
+        result_code="$(client_response_error_code "${RESULT_PATH}")"
+      fi
       case "${result_http}" in
         200)
           RESULT_AVAILABLE="true"
@@ -954,6 +982,9 @@ while true; do
           break
           ;;
         409)
+          if [[ "${result_code}" != "result_unavailable" ]]; then
+            write_phase_http_error "result" "${result_http}" "${RESULT_PATH}" "execution result unavailable"
+          fi
           if (( $(date +%s) > deadline_at_result )); then
             write_phase_http_error "result" "${result_http}" "${RESULT_PATH}" "execution result unavailable"
           fi
