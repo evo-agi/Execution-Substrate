@@ -871,7 +871,11 @@ func TestSubmitTransportFailureMayHaveStartedUnlessTheRequestWasNeverSent(t *tes
 			if err != nil {
 				t.Fatalf("report: %v\n%s", err, output)
 			}
-			if got := strings.HasPrefix(clientFailureNextStep(t, output), submitLostAnswerAdvice); got == never[exit] {
+			wantAdvice := submitLostAnswerAdvice
+			if exit == 18 || exit == 23 {
+				wantAdvice = "The answer to submit did not arrive in full or could not be saved, so ES may have started this run."
+			}
+			if got := strings.HasPrefix(clientFailureNextStep(t, output), wantAdvice); got == never[exit] {
 				t.Errorf("curl exit %d: may have started = %t:\n%s", exit, got, output)
 			}
 		})
@@ -2472,7 +2476,8 @@ func TestSubmitHelpersHonorSIGINTToScriptAloneDuringRequest(t *testing.T) {
 }
 
 func TestSubmitHelpersTreatAnEmptyStatusAsAnUnconfirmedAnswer(t *testing.T) {
-	wantNext := submitLostAnswerAdvice + clientFailureAdviceEnd("readiness")
+	const partialAnswerAdvice = "The answer to submit did not arrive in full or could not be saved, so ES may have started this run. Do not submit again yet: that can start a second run. Ask the operator to check Nomad for a new exec-run-... job first."
+	wantNext := partialAnswerAdvice + clientFailureAdviceEnd("readiness")
 	t.Run("40_submit", func(t *testing.T) {
 		ws := newClientStubWorkspace(t)
 		run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
@@ -2485,7 +2490,7 @@ func TestSubmitHelpersTreatAnEmptyStatusAsAnUnconfirmedAnswer(t *testing.T) {
 		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
 			t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit\n%s", got, run.output)
 		}
-		if next := clientFailureNextStep(t, run.output); !strings.Contains(next, submitLostAnswerAdvice) || strings.Contains(next, "before retrying submit") {
+		if next := clientFailureNextStep(t, run.output); !strings.Contains(next, partialAnswerAdvice) || strings.Contains(next, "before retrying submit") {
 			t.Fatalf("next step does not take the may-have-started path: %s", next)
 		}
 	})
@@ -2676,9 +2681,15 @@ func TestExecuteLoopReportsAnUnconfirmedSubmissionMayHaveStartedARun(t *testing.
 			if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit"; got != want {
 				t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
 			}
-			wantNext, err := runClientFailuresFunction(t, "client_next_step_for_submit_ambiguity", tc.wantCategory)
-			if err != nil {
-				t.Fatalf("expected next step: %v %s", err, wantNext)
+			wantNext := ""
+			if tc.wantErrorCode == "invalid_submit_response" {
+				wantNext = "ES accepted the submit, but its answer names no run_id that can be read, so ES may have started this run. Do not submit again yet: that can start a second run. Ask the operator to check Nomad for a new exec-run-... job first." + clientFailureAdviceEnd("readiness")
+			} else {
+				var err error
+				wantNext, err = runClientFailuresFunction(t, "client_next_step_for_submit_ambiguity", tc.wantCategory)
+				if err != nil {
+					t.Fatalf("expected next step: %v %s", err, wantNext)
+				}
 			}
 			if !strings.Contains(run.output, "next: "+wantNext+"\n") {
 				t.Errorf("output lacks the next step %q:\n%s", wantNext, run.output)
@@ -2769,7 +2780,7 @@ func TestExecuteLoopTrustModelUnavailableSubmitIsAReadinessFailure(t *testing.T)
 // from when and for how long a missing job counts. The substrate row, which
 // holds 503 submission_failed, points there.
 func TestBringUpRunbookPutsTheMayHaveStartedAdviceBeforeTheMatrix(t *testing.T) {
-	const whenItApplies = "If the `next:` line of `scripts/40_submit.sh` or `scripts/60_execute_loop.sh` says that ES may have started the run, follow it before the row of its category: do not submit again yet, because that can start a second run. As the operator, first look in Nomad, in the namespace `es-submit-v1`, for a new `exec-run-...` job. Both scripts say so after a `503 submission_failed`, after a `5xx` without a service code, and when no answer to the submit arrived, unless curl's error shows that the request was not sent or that the service refused the certificate; `scripts/60_execute_loop.sh` also says so after a `202` without a `run_id`."
+	const whenItApplies = "If the `next:` line of `scripts/40_submit.sh` or `scripts/60_execute_loop.sh` says that ES may have started the run, follow it before the row of its category: do not submit again yet, because that can start a second run. As the operator, first look in Nomad, in the namespace `es-submit-v1`, for a new `exec-run-...` job. Both scripts say so after a `503 submission_failed`, after a `5xx` with a service code other than one ES sends before it hands the job to Nomad (`execution_runtime_unavailable`, `trust_model_unavailable`, `artifact_evidence_unavailable`, `workload_zone_vault_unavailable`, `payload_unavailable`, or `submission_failed`, sent as `500 submission_failed`), or with no service code, after a `2xx` other than `202`, after a `202` whose answer names no readable `run_id`, and when no answer to the submit arrived or the answer did not arrive in full or could not be saved, unless curl's error shows that the request was not sent or that the service refused the certificate."
 	const whatToLookFor = "The run is the job there that was submitted after the failed submit began, with that submit's artifact digest and with its caller as the run submitter. If you find it, do not submit again: the run ID is the job's name without `exec-`, and only the caller that submitted the run can follow it, with `scripts/50_lifecycle.sh`. If there is no such job, do not submit again at once: ES can still hand the run to Nomad, and Nomad can still record it, after the submit failed. Look again two minutes after the submit failed and, if ES or Nomad was slow, restarted or did not answer at any time since the submit, two minutes after both answer normally again. Submit again only if there is still no such job. If a second run must not happen, look once more an hour later first: a Nomad that answers reads while it commits slowly does not look slow. Look within 4 hours of the submit: after that Nomad can have dropped a run that has finished, so a missing job is no longer a reason to submit again. A host set up by `scripts/70_linux_setup.sh` keeps a finished run for 24 hours. Step 5 of [Governed Execution ES Revoke An Artifact Or Signer](Governed%20Execution%20ES%20Revoke%20An%20Artifact%20Or%20Signer.md#5-cancel-runs-that-must-not-finish) has a command that lists these jobs with their run ID, artifact digest and run submitter, but not when they were submitted: `nomad job status`, run with the same settings as that command, shows each job's submit date."
 	runbook, err := os.ReadFile(repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md"))
 	if err != nil {

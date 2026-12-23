@@ -36,6 +36,8 @@ logs_stderr="$(mktemp)"
 cancel_path=""
 cancel_stderr=""
 trap 'trap "" INT TERM HUP PIPE; rm -f "${status_path}" "${logs_path}" "${status_stderr}" "${logs_stderr}" "${cancel_path}" "${cancel_stderr}"; client_cleanup_request_status_files' EXIT
+# A closed output pipe must not end the trap with SIGPIPE before temporary files are removed.
+trap '' PIPE
 
 status_url="${ES_URL}/v1/executions/${RUN_ID}/status"
 logs_url="${ES_URL}/v1/executions/${RUN_ID}/logs"

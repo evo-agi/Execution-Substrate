@@ -30,6 +30,7 @@ client_require_json_file_or_die "${PHASE}" "SUBMIT_JSON" "${SUBMIT_JSON}"
 tmp_response="$(mktemp)"
 tmp_stderr="$(mktemp)"
 SUBMIT_IN_FLIGHT="false"
+submit_response_save_failed="false"
 
 cleanup() {
   local category
@@ -69,33 +70,60 @@ fi
 SUBMIT_IN_FLIGHT="false"
 if [[ "${submit_request_ok}" != "true" ]]; then
   if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
-    cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null || true
+    if [[ -d "${SUBMIT_RESPONSE}" ]]; then
+      submit_response_save_failed="true"
+    elif ! cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null; then
+      submit_response_save_failed="true"
+    fi
   fi
   client_report_transport_failure "${PHASE}" "${curl_exit}" "${tmp_stderr}" "${SUBMIT_URL}"
+  if [[ -n "${SUBMIT_RESPONSE:-}" && "${submit_response_save_failed}" == "true" ]]; then
+    printf 'submit: could not save the response to %s\n' "${SUBMIT_RESPONSE}" >&2
+  fi
   exit "${curl_exit}"
 fi
 
 if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
-  cp "${tmp_response}" "${SUBMIT_RESPONSE}"
-  echo "saved submit response to ${SUBMIT_RESPONSE}"
+  if [[ -d "${SUBMIT_RESPONSE}" ]]; then
+    submit_response_save_failed="true"
+  elif ! cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null; then
+    submit_response_save_failed="true"
+  else
+    echo "saved submit response to ${SUBMIT_RESPONSE}"
+  fi
 fi
 
 if [[ "${submit_status}" != "202" ]]; then
   client_report_http_failure "${PHASE}" "${submit_status}" "${tmp_response}"
+  if [[ "${submit_response_save_failed}" == "true" ]]; then
+    printf 'submit: could not save the response to %s\n' "${SUBMIT_RESPONSE}" >&2
+  fi
   exit 22
+fi
+
+run_id="$(client_submit_response_run_id "${tmp_response}" 2>/dev/null)" || run_id=""
+if [[ -z "${run_id}" ]]; then
+  failure_category="$(client_category_readiness)"
+  failure_next_step="$(client_next_step_for_missing_run_id "${failure_category}")"
+  client_print_failure_report "${PHASE}" "${failure_category}" "submit response omitted run_id" "${failure_next_step}" "${submit_status}" "invalid_submit_response"
+  printf 'response:\n' >&2
+  client_print_payload "${tmp_response}" >&2
+  if [[ "${submit_response_save_failed}" == "true" ]]; then
+    printf 'submit: could not save the response to %s\n' "${SUBMIT_RESPONSE}" >&2
+  fi
+  exit 1
 fi
 
 echo "submit: accepted"
 client_print_payload "${tmp_response}"
 printf '\n'
-
-python3 -I - <<'PY' "${tmp_response}"
-import json, pathlib, sys
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text())
-for key in ("run_id", "status"):
-    value = payload.get(key, "")
-    if value:
-        print(f"{key.upper()}={value}")
-PY
-
+printf 'RUN_ID=%s\n' "${run_id}"
+submit_response_status="$(client_submit_response_status "${tmp_response}" 2>/dev/null || true)"
+if [[ -n "${submit_response_status}" ]]; then
+  printf 'STATUS=%s\n' "${submit_response_status}"
+fi
 echo "note: submit acceptance does not prove runtime success. Use RUN_ID with scripts/50_lifecycle.sh."
+if [[ "${submit_response_save_failed}" == "true" ]]; then
+  printf 'submit: could not save the response to %s; the run goes on. Follow it with RUN_ID=%s scripts/50_lifecycle.sh.\n' "${SUBMIT_RESPONSE}" "${run_id}" >&2
+  exit 1
+fi
