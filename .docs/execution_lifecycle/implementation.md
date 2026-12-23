@@ -1005,7 +1005,7 @@ How Docker appears in the implementation:
 - That post-workload normalization phase now restores the helper-managed host-backed `run/work` and `run/result` trees to the target owner carried in reserved internal `EXEC_PLATFORM_STATE_OWNER_*` runtime env when present, otherwise falling back to the current process owner, keeps `run/platform` as the stable marker authority, and emits `run/platform/ownership-normalization.json` only after the phase succeeds.
 - The same post-workload normalization phase also restores the active runtime widening on the bind-mounted `/execution/run` parent and the staged non-secret trust files under `run/platform` before ES retained-result preflight reads that tree.
 - If marker write or marker validation fails after normalization, the supervisor treats the post-workload normalization phase as failed.
-- The marker also says how the workload ended. The supervisor removes a marker that is already there before it starts the workload, so a marker always comes from the end of this run.
+- The marker also says how the workload ended. The supervisor removes a marker that is already there before it starts the workload, so a marker always comes from the end of this run. It writes the marker as a new file under a temporary name and then renames it.
 - The shared ownership-normalization validator exposes two documented modes. Retention requires the marker, with `target_uid` and `target_gid` equal to the owner of the execution roots. The check of evidence beside an already retained result accepts that there is none, because an older ES retained results without a marker.
 - `Status` attempts retention whenever it observes terminal execution.
 - `Logs` attempts retention whenever it observes a terminal task.

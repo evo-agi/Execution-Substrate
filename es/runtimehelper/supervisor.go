@@ -444,9 +444,7 @@ func prepareRuntimeFilesystem(cfg supervisorConfig, paths runtimePaths) error {
 	if err := validateStablePlatformDir(platformDir, targetUID, targetGID); err != nil {
 		return fmt.Errorf("validate platform runtime dir: %w", err)
 	}
-	// A marker that is already there comes from an earlier start of this run
-	// and says nothing about this one.
-	if err := os.Remove(ownershipnorm.MarkerPath(platformDir)); err != nil && !isNotExist(err) {
+	if err := removeEarlierMarker(platformDir); err != nil {
 		return fmt.Errorf("remove earlier ownership-normalization marker: %w", err)
 	}
 	if err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir, !cfg.noIdentity); err != nil {
@@ -821,11 +819,27 @@ func syncTree(root string) error {
 	})
 }
 
+// temporaryMarkerPath is the marker's name while it is being written.
+func temporaryMarkerPath(platformDir string) string {
+	return ownershipnorm.MarkerPath(platformDir) + ".tmp"
+}
+
+// removeEarlierMarker removes what an earlier start of the run left under the
+// marker's two names: it says nothing about this start.
+func removeEarlierMarker(platformDir string) error {
+	for _, path := range []string{ownershipnorm.MarkerPath(platformDir), temporaryMarkerPath(platformDir)} {
+		if err := os.Remove(path); err != nil && !isNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 // writeOwnershipNormalizationMarker writes the marker beside its final name
 // and renames it, so that ES sees either no marker or the whole one.
 func writeOwnershipNormalizationMarker(platformDir string, runID string, targetUID int, targetGID int, end ownershipnorm.WorkloadEnd) error {
 	markerPath := ownershipnorm.MarkerPath(platformDir)
-	temporaryPath := markerPath + ".tmp"
+	temporaryPath := temporaryMarkerPath(platformDir)
 	marker := ownershipnorm.NewNormalizedMarker(runID, targetUID, targetGID, end, time.Now())
 	if err := ownershipnorm.Validate(marker, ownershipnorm.ValidationOptions{
 		RunID:       runID,
@@ -858,9 +872,10 @@ func writeOwnershipNormalizationMarker(platformDir string, runID string, targetU
 	return os.Rename(temporaryPath, markerPath)
 }
 
-// writeSyncedFile is os.WriteFile that returns once the file is on disk.
+// writeSyncedFile writes a new file and returns once it is on disk. It fails
+// when anything has the file's name already.
 func writeSyncedFile(path string, data []byte, mode os.FileMode) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, mode)
 	if err != nil {
 		return err
 	}

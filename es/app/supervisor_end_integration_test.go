@@ -264,8 +264,9 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 				filepath.Join(platformDir, "beyond-signals"):       {beyondSignals, 0o755},
 				filepath.Join(folder, "staged", "artifact.tar.gz"): {archive, 0o644},
 				// A marker from an earlier start of the run says nothing about
-				// this one.
-				markerPath: {[]byte(`{"workload_end":"earlier"}`), 0o640},
+				// this one, and half of one does not stop this one's.
+				markerPath:          {[]byte(`{"workload_end":"earlier"}`), 0o640},
+				markerPath + ".tmp": {[]byte(`{"workload_end":`), 0o640},
 			} {
 				if err := os.WriteFile(path, file.data, file.mode); err != nil {
 					t.Fatal(err)

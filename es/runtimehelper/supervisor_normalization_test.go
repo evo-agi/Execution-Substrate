@@ -182,6 +182,10 @@ func TestPostWorkloadNormalizationPhaseNamesTheMarkerLast(t *testing.T) {
 		t.Fatalf("a half written marker is in place: %v", err)
 	}
 
+	// The next start of the run begins with this.
+	if err := removeEarlierMarker(platformDir); err != nil {
+		t.Fatal(err)
+	}
 	writeMarkerFile = restore
 	if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadTimedOut); err != nil {
 		t.Fatalf("hand back after a failed attempt: %v", err)
@@ -196,6 +200,91 @@ func TestPostWorkloadNormalizationPhaseNamesTheMarkerLast(t *testing.T) {
 	}
 	if _, err := os.Lstat(markerPath + ".tmp"); !os.IsNotExist(err) {
 		t.Fatalf("the marker's temporary file is left: %v", err)
+	}
+}
+
+// linkKinds are the two ways in which a name can stand for another file.
+var linkKinds = map[string]func(target string, path string) error{"symbolic link": os.Symlink, "hard link": os.Link}
+
+// linkedMarkerFixture is a finished run in whose platform folder path, relative
+// to that folder, is a link to a file. unchanged checks that file.
+func linkedMarkerFixture(t *testing.T, link func(string, string) error, path func(platformDir string) string) (cfg supervisorConfig, platformDir string, unchanged func()) {
+	t.Helper()
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	cfg, platformDir = newPostWorkloadNormalizationFixture(t, "run-deadbeefdeadbeef")
+	target := filepath.Join(filepath.Dir(platformDir), "target")
+	if err := os.WriteFile(target, []byte("target\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := link(target, path(platformDir)); err != nil {
+		t.Fatal(err)
+	}
+	return cfg, platformDir, func() {
+		t.Helper()
+		if data, err := os.ReadFile(target); err != nil || string(data) != "target\n" {
+			t.Fatalf("the link's target holds %q (%v)", data, err)
+		}
+	}
+}
+
+func requireMarkerFile(t *testing.T, platformDir string) {
+	t.Helper()
+	markerPath := ownershipnorm.MarkerPath(platformDir)
+	info, err := os.Lstat(markerPath)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != markerFileMode {
+		t.Fatalf("marker %v (%v), want a file of its own", info, err)
+	}
+	data, err := os.ReadFile(markerPath)
+	var marker ownershipnorm.Marker
+	if err != nil || json.Unmarshal(data, &marker) != nil || marker.End() != ownershipnorm.WorkloadExited {
+		t.Fatalf("marker %s (%v), want the end exited", data, err)
+	}
+}
+
+func TestTheMarkerIsNotWrittenThroughALinkAtItsTemporaryName(t *testing.T) {
+	for kind, link := range linkKinds {
+		t.Run(kind, func(t *testing.T) {
+			cfg, platformDir, unchanged := linkedMarkerFixture(t, link, temporaryMarkerPath)
+			if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("hand back = %v, want an error that the name is taken", err)
+			}
+			unchanged()
+			if _, err := os.Lstat(ownershipnorm.MarkerPath(platformDir)); !os.IsNotExist(err) {
+				t.Fatalf("there is a marker: %v", err)
+			}
+
+			if err := removeEarlierMarker(platformDir); err != nil {
+				t.Fatal(err)
+			}
+			if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err != nil {
+				t.Fatal(err)
+			}
+			unchanged()
+			requireMarkerFile(t, platformDir)
+		})
+	}
+}
+
+func TestTheMarkerIsNotWrittenThroughALinkAtItsName(t *testing.T) {
+	for kind, link := range linkKinds {
+		t.Run(kind, func(t *testing.T) {
+			cfg, platformDir, unchanged := linkedMarkerFixture(t, link, ownershipnorm.MarkerPath)
+			if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err != nil {
+				t.Fatal(err)
+			}
+			unchanged()
+			requireMarkerFile(t, platformDir)
+		})
+		t.Run(kind+" from an earlier start", func(t *testing.T) {
+			_, platformDir, unchanged := linkedMarkerFixture(t, link, ownershipnorm.MarkerPath)
+			if err := removeEarlierMarker(platformDir); err != nil {
+				t.Fatal(err)
+			}
+			unchanged()
+			if _, err := os.Lstat(ownershipnorm.MarkerPath(platformDir)); !os.IsNotExist(err) {
+				t.Fatalf("the link is still there: %v", err)
+			}
+		})
 	}
 }
 
