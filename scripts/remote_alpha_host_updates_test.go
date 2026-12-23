@@ -1440,7 +1440,7 @@ func TestHostUpdatesRunsOnTheHostOnlyAsRoot(t *testing.T) {
 	h := newUpdatesHost(t)
 	clone := h.ownClone()
 	run := func(euid int, command string) string {
-		output, err := exec.Command("python3", "-I", "-B", "-c", `
+		cmd := exec.Command("python3", "-I", "-B", "-c", `
 import importlib.util, os, sys
 spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
 tool = importlib.util.module_from_spec(spec)
@@ -1450,7 +1450,9 @@ for name in dir(tool):
     if name.startswith("cmd_"):
         setattr(tool, name, lambda args: print(args.command, "ran"))
 print("exit", tool.main([sys.argv[3], *sys.argv[4:]]))
-`, h.tool, fmt.Sprint(euid), command, "--backup-dir=/x").CombinedOutput()
+`, h.tool, fmt.Sprint(euid), command, "--backup-dir=/x")
+		cmd.Dir = h.root
+		output, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("%v: %s", err, output)
 		}
