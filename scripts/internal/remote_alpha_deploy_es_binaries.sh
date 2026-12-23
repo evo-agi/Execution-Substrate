@@ -2102,8 +2102,12 @@ remote_alpha_deploy_es_binaries_stage_finalize_on_exit() {
 }
 
 remote_alpha_deploy_es_binaries_stage_main() {
+  remote_alpha_deploy_es_binaries_require_pinned_slice_inputs || return 1
   remote_alpha_deploy_es_binaries_stage_defaults
   remote_alpha_deploy_es_binaries_stage_parse_args "$@" || return $?
+  if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_SHOW_HELP}" == "true" ]]; then
+    return 0
+  fi
   remote_alpha_deploy_es_binaries_stage_finalize_paths
 
   remote_alpha_deploy_es_binaries_require_command python3 || return 1
