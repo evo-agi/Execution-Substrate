@@ -61,14 +61,14 @@ type privateSealPermit struct {
 	privateReplayRedacted
 	mu           sync.Mutex
 	used         bool
-	issuer       *sqliteClaimStore
+	issuer       claimStore
 	keyID        string
 	fingerprint  [32]byte
 	frozenDigest [32]byte
 	sequence     uint64
 }
 
-func (p *privateSealPermit) consume(issuer *sqliteClaimStore, keyID string, fingerprint [32]byte, frozenDigest [32]byte) bool {
+func (p *privateSealPermit) consume(issuer claimStore, keyID string, fingerprint [32]byte, frozenDigest [32]byte) bool {
 	if p == nil {
 		return false
 	}

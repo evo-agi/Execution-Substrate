@@ -15,7 +15,6 @@ import (
 // exact-connection discard below.
 type replayAllocatorTestHooks struct {
 	begin, rollback  func(context.Context, *sql.Conn) error
-	afterCreate      func(int)
 	firstDiscard     func(*sql.Conn) error
 	rescueResponse   func(error) error
 	beforePoolReturn func()
@@ -77,7 +76,8 @@ func (s *sqliteClaimStore) injectClaimCommitFaultForTesting(fault PrivateReplayC
 	return nil
 }
 
-func (s *sqliteClaimStore) runReplayObjectAllocation(ctx context.Context, hooks *replayAllocatorTestHooks, allocate func() error) error {
+func (s *sqliteClaimStore) runReplayObjectAllocation(ctx context.Context, allocate func() error) error {
+	hooks := s.allocatorTest
 	conn, err := s.checkedConn(ctx)
 	if err != nil {
 		return errClaimStoreUnavailable

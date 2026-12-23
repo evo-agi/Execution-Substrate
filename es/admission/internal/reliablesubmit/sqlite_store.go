@@ -39,6 +39,7 @@ type sqliteClaimStore struct {
 	a1ReadCommitAttempt     func(context.Context, *sql.Conn) error // A1 test-only read COMMIT response seam.
 	a1ReadRollbackAttempt   func(context.Context, *sql.Conn) error // A1 test-only read ROLLBACK response seam.
 	a1ReadDiscardAttempt    func(*sql.Conn) error                  // A1 test-only first-discard response seam.
+	allocatorTest           *replayAllocatorTestHooks              // Nil outside allocator tests.
 	pooledReadTest          *sqlitePooledReadTestHooks             // Nil outside pooled-reader tests.
 	progressBeforeCASTest   func()                                 // Nil outside progress concurrency tests.
 	expiryKeysReadTest      func() error                           // Test-only expiry key-classification read response seam; nil in production.

@@ -3003,10 +3003,20 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 	storeAccessInventories := []accessInventory{
 		// The seam that replaces the COMMIT of an admission write in the store's
 		// own tests. No production code sets it: the one place that makes a
-		// custody leaves it nil, and the admission write reads it twice.
+		// custody leaves it nil, and the admission write reads it once.
 		{"OperationalCustody", "admissionCommit", map[string]int{
 			storeHandoff + "OpenProvisionedOperationalCustody|zero-initializer":  1,
 			storeAdmission + "OperationalCustody.operationalAdmissionWrite|read": 1,
+		}},
+		// The admission write carries the commit seam in its turn value. It is
+		// set once by the admission write and read only by the store's write;
+		// the wrapper value's other occurrences are whole-value declarations.
+		{"operationalAdmissionTurn", "commitAttempt", map[string]int{
+			"es/admission/internal/reliablesubmit/sqlite_operational_admission.go:sqliteClaimStore.writeOperationalAdmission|read":          1,
+			"es/admission/internal/reliablesubmit/sqlite_operational_admission.go:sqliteClaimStore.writeOperationalAdmission|read+closure":  1,
+			"es/admission/internal/reliablesubmit/sqlite_operational_admission.go:sqliteClaimStore.writeOperationalAdmission|whole-declare": 1,
+			"es/admission/internal/reliablesubmit/store.go:<package>|whole-declare":                                                         1,
+			storeAdmission + "OperationalCustody.operationalAdmissionWrite|initializer":                                                     1,
 		}},
 	}
 	validateObject := func(views []typedProductionView, inventory fieldInventory) error {

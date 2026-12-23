@@ -915,6 +915,9 @@ func (r operationalTurnResult) check(ctx context.Context) OperationalCheck {
 // complete expected row is saved before COMMIT. Readback has no path to the
 // directly applied marker result.
 func (c *OperationalCustody) operationalTurn(ctx context.Context, op OperationalOperation, step func(claimWriter) operationalTurnResult) operationalTurnResult {
+	if c == nil || c.base == nil {
+		return operationalTurnResult{kind: OperationalRefused}
+	}
 	return c.base.store.runOperationalTurn(ctx, operationalTurnSpec{
 		op: op, step: step, qualify: c.qualify, fault: c.fault, prestageProof: c.prestageProof,
 	})

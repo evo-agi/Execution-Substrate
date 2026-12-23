@@ -1681,7 +1681,7 @@ func TestPrivateReplaySharedObjectAllocation(t *testing.T) {
 			var original uintptr
 			var calls, rescue, release int
 			expired := false
-			c.allocatorTest = &replayAllocatorTestHooks{
+			c.sqliteStore().allocatorTest = &replayAllocatorTestHooks{
 				begin: func(ctx context.Context, conn *sql.Conn) error {
 					original = d1DriverConnIdentity(t, conn)
 					if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
@@ -1691,12 +1691,6 @@ func TestPrivateReplaySharedObjectAllocation(t *testing.T) {
 						return injected
 					}
 					return nil
-				},
-				afterCreate: func(fd int) {
-					createFD = fd
-					if fault == "CancelAfterExclusiveCreate" {
-						stop()
-					}
 				},
 				rollback: func(ctx context.Context, conn *sql.Conn) error {
 					if ctx.Err() != nil {
@@ -1735,8 +1729,15 @@ func TestPrivateReplaySharedObjectAllocation(t *testing.T) {
 				},
 				beforePoolReturn: func() { release++ },
 			}
+			c.allocatorAfterCreate = func(fd int) {
+				createFD = fd
+				if fault == "CancelAfterExclusiveCreate" {
+					stop()
+				}
+			}
 			p, err := c.PublishSealedSynthetic(ctx, frozen, grant)
-			c.allocatorTest = nil
+			c.sqliteStore().allocatorTest = nil
+			c.allocatorAfterCreate = nil
 			if !errors.Is(err, errClaimStoreUnavailable) || p.descriptor.ref != "" || !grant.permit.used {
 				t.Fatalf("failed allocation returned authority: %v", err)
 			}

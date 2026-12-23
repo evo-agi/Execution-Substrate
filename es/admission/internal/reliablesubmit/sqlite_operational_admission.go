@@ -144,7 +144,7 @@ func (s *sqliteClaimStore) writeOperationalAdmission(ctx context.Context, turn o
 			out, outErr = operationalAdmissionRow{}, errClaimStoreUnavailable
 		}
 	}()
-	if (turn.qualify != nil && turn.qualify() != nil) || verifySQLiteStoreCurrent(ctx, conn) != nil {
+	if turn.qualify() != nil || verifySQLiteStoreCurrent(ctx, conn) != nil {
 		return operationalAdmissionRow{}, errClaimStoreUnavailable
 	}
 	row, err := selectOperationalAdmission(ctx, conn)

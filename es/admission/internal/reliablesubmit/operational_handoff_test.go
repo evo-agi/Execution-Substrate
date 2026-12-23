@@ -1407,3 +1407,105 @@ func TestOperationalLocatorShapeHasTheLengthsOfEveryAssignedRun(t *testing.T) {
 		}
 	}
 }
+
+type portIssuerTestStore struct {
+	claimStore
+}
+
+func (s *portIssuerTestStore) reserveReplaySealUseWithScope(ctx context.Context, keys PrivateReplayKeys,
+	frozenDigest [32]byte, isolatedLifetimeProfile bool, operational *PrivateReplayFrozen) (*privateSealPermit, error) {
+	permit, err := s.claimStore.reserveReplaySealUseWithScope(ctx, keys, frozenDigest, isolatedLifetimeProfile, operational)
+	if permit != nil {
+		permit.issuer = s
+	}
+	return permit, err
+}
+
+func (s *portIssuerTestStore) consumeReplaySealPermit(ctx context.Context, keys PrivateReplayKeys,
+	frozenDigest [32]byte, permit *privateSealPermit) error {
+	accepted := permit.consume(s, keys.envelopeID, keys.envelopeFP, frozenDigest)
+	if !keys.valid || !accepted {
+		return errClaimStoreUnavailable
+	}
+	if err := s.claimStore.checkOriginalReplayKeys(ctx, keys, true); err != nil {
+		return errClaimStoreUnavailable
+	}
+	return nil
+}
+
+func TestOperationalCustodyPermitBindsToIssuingStoreValue(t *testing.T) {
+	ctx := context.Background()
+	t.Run("WrappingStoreEstablishes", func(t *testing.T) {
+		f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+		issuer := &portIssuerTestStore{claimStore: f.c.base.store}
+		f.c.base.store = issuer
+		raw := operationalFixturePayload(t, f.base, f.keys, f.root)
+		check := f.c.EstablishOperational(ctx, f.base.claim, f.base.plan, f.keys, raw, f.token)
+		if check.Disposition() != OperationalApplied {
+			t.Fatalf("wrapping store establish disposition=%d reason=%d", check.Disposition(), check.Reason())
+		}
+		record, err := issuer.claimStore.loadClaim(ctx, loadClaimQuery{claim: f.base.claim})
+		if err != nil || record.codecVersion != durableClaimCodecVersionOperational {
+			t.Fatalf("established claim: codec=%d err=%v", record.codecVersion, err)
+		}
+	})
+
+	t.Run("ForeignStorePermitRefusedAndBurned", func(t *testing.T) {
+		root := fixtureReplayRoot(t)
+		custody, err := OpenPrivateReplayCustody(ctx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer custody.Close()
+		frozen := allocatorFrozenFixture(t, 1)
+		grant, err := custody.sqliteStore().reserveReplaySealUse(ctx, frozen.keys, frozen.digest, false)
+		if err != nil || grant == nil {
+			t.Fatalf("reserve grant: %v", err)
+		}
+		custody.store = &portIssuerTestStore{claimStore: custody.store}
+		publication, err := custody.PublishSealedSynthetic(ctx, frozen, PrivateReplaySealPermit{permit: grant})
+		if !errors.Is(err, errClaimStoreUnavailable) || publication.descriptor.valid() || !grant.used {
+			t.Fatalf("foreign permit publication err=%v valid=%t burned=%t", err, publication.descriptor.valid(), grant.used)
+		}
+	})
+}
+
+func TestOperationalTurnAfterCloseRefuses(t *testing.T) {
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	other := f.second()
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ran := false
+	result := other.operationalTurn(context.Background(), OperationalEstablish, func(claimWriter) operationalTurnResult {
+		ran = true
+		return operationalTurnResult{kind: OperationalNoChange}
+	})
+	if result.kind != OperationalRefused || ran {
+		t.Fatalf("closed custody turn kind=%d stepRan=%t", result.kind, ran)
+	}
+}
+
+func TestOperationalEstablishRefusesUnregisteredKeys(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	keys := fixtureReplayKeys(t, 99)
+	registryRows := func() int {
+		t.Helper()
+		var count int
+		if err := f.c.base.sqliteStore().db.QueryRow("SELECT count(*) FROM reliable_submit_key_registry").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	before := registryRows()
+	raw := operationalFixturePayload(t, f.base, keys, f.root)
+	check := f.c.EstablishOperational(ctx, f.base.claim, f.base.plan, keys, raw, f.token)
+	if check.Disposition() != OperationalRefused || registryRows() != before {
+		t.Fatalf("unregistered key establish disposition=%d reason=%d rows=%d want=%d",
+			check.Disposition(), check.Reason(), registryRows(), before)
+	}
+	if claims := f.count("SELECT count(*) FROM reliable_submit_claims WHERE codec_version=5"); claims != 0 {
+		t.Fatalf("unregistered key establish stored %d claims", claims)
+	}
+}

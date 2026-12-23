@@ -4222,7 +4222,8 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"does not wire current submit, HTTP, DTOs, producer contract, staging, Nomad, lifecycle, result handling, Coordinator, Bridge, CP, IM, Git, CI, validation, publication",
 		"global ES configuration, state-path startup wiring",
 		"completed latest-operation source repair preserves the private",
-		"establish/load/CAS `claimStore` port shape and extends that same port over the custody, admission, handoff, expiry and progress operations listed in section 5",
+		"establish/load/CAS `claimStore` port shape",
+		"This port refactoring extends that same port over the custody, admission, handoff, expiry and progress operations listed in section 5",
 		"Later reliable-submit gates remain",
 		"runtime consumption and original-key availability for the now-unwired private v1 binding",
 		"state/store lifecycle and configuration",
@@ -4575,9 +4576,9 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 	storeSource := mustRead(t, "es/admission/internal/reliablesubmit/store.go")
 	claimStoreInterface := docSection(t, storeSource, "type claimStore interface {", "type establishClaimCommand struct {")
 	assertContainsAll(t, "current claimStore port remains establish load CAS", claimStoreInterface,
-		"establishClaim(context.Context, establishClaimCommand)",
-		"loadClaim(context.Context, loadClaimQuery)",
-		"compareAndSwapClaim(context.Context, compareAndSwapClaimCommand)",
+		"establishClaim(ctx context.Context, cmd establishClaimCommand)",
+		"loadClaim(ctx context.Context, query loadClaimQuery)",
+		"compareAndSwapClaim(ctx context.Context, cmd compareAndSwapClaimCommand)",
 	)
 	assertContainsNone(t, "current claimStore port has no backend-specific replay widening", claimStoreInterface,
 		"SQLite",

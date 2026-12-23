@@ -38,7 +38,7 @@ type PrivateReplayCustody struct {
 	testPublicationFault          replayPublicationFault
 	testPublicationCloseAttempts  int
 	testPublicationReopenAttempts int
-	allocatorTest                 *replayAllocatorTestHooks
+	allocatorAfterCreate          func(int)
 }
 
 type replayPublicationFault uint8
@@ -559,7 +559,6 @@ func (c *PrivateReplayCustody) allocateReplayObject(ctx context.Context, name st
 	if ctx.Err() != nil || c.checkParents() != nil || !replayObjectRefValid("objects/v1/"+name) {
 		return -1, unix.Stat_t{}, errClaimStoreUnavailable
 	}
-	hooks := c.allocatorTest
 	owned := replayPublicationOwnedFD{fd: -1, custody: c}
 	defer owned.close(false)
 	var held unix.Stat_t
@@ -579,15 +578,15 @@ func (c *PrivateReplayCustody) allocateReplayObject(ctx context.Context, name st
 			return errClaimStoreUnavailable
 		}
 		owned.fd = fd
-		if hooks != nil && hooks.afterCreate != nil {
-			hooks.afterCreate(fd)
+		if c.allocatorAfterCreate != nil {
+			c.allocatorAfterCreate(fd)
 		}
 		if unix.Fchmod(fd, 0o600) != nil {
 			return errClaimStoreUnavailable
 		}
 		return nil
 	}
-	created := c.store.runReplayObjectAllocation(ctx, hooks, func() error {
+	created := c.store.runReplayObjectAllocation(ctx, func() error {
 		err := create()
 		held, qualifies = c.qualifiedEmptyReplayObject(owned.fd, name)
 		return err

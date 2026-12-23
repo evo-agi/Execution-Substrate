@@ -442,28 +442,28 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		}
 		counts := &countingAdmissionWriter{}
 		row, err := handle.store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
-			step: countAdmissionStep(counts, operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first)),
+			qualify: func() error { return nil }, step: countAdmissionStep(counts, operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first)),
 		})
 		if err != nil || !row.enabled().Valid() || row.enabled() != first || counts.inserts != 1 {
 			t.Fatalf("commission: err=%v token=%+v inserts=%d", err, row.enabled(), counts.inserts)
 		}
 		counts = &countingAdmissionWriter{}
 		repeated, err := handle.store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
-			step: countAdmissionStep(counts, operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first)),
+			qualify: func() error { return nil }, step: countAdmissionStep(counts, operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first)),
 		})
 		if err != nil || repeated.enabled() != first || counts.inserts != 0 || counts.advances != 0 || counts.withdrawals != 0 {
 			t.Fatalf("repeated commission: err=%v token=%+v writes=%d/%d/%d", err, repeated.enabled(), counts.inserts, counts.advances, counts.withdrawals)
 		}
 		counts = &countingAdmissionWriter{}
 		withdrawn, err := handle.store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
-			step: countAdmissionStep(counts, operationalAdmissionWithdrawStep(ctx, first)),
+			qualify: func() error { return nil }, step: countAdmissionStep(counts, operationalAdmissionWithdrawStep(ctx, first)),
 		})
 		if err != nil || withdrawn.enabled().Valid() || counts.withdrawals != 1 {
 			t.Fatalf("withdraw: err=%v enabled=%t withdrawals=%d", err, withdrawn.enabled().Valid(), counts.withdrawals)
 		}
 		counts = &countingAdmissionWriter{}
 		if _, err := handle.store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
-			step: countAdmissionStep(counts, operationalAdmissionWithdrawStep(ctx, first)),
+			qualify: func() error { return nil }, step: countAdmissionStep(counts, operationalAdmissionWithdrawStep(ctx, first)),
 		}); err != nil || counts.withdrawals != 0 {
 			t.Fatalf("repeated withdraw: err=%v withdrawals=%d", err, counts.withdrawals)
 		}
@@ -491,7 +491,7 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		counts = &countingAdmissionWriter{}
 		lost := errors.New("lost commit answer")
 		if _, err := unknownHandle.store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
-			step: countAdmissionStep(counts, operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first)),
+			qualify: func() error { return nil }, step: countAdmissionStep(counts, operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first)),
 			commitAttempt: func(ctx context.Context, commit func() error) error {
 				if err := commit(); err != nil {
 					return err
@@ -506,7 +506,7 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		}
 		counts = &countingAdmissionWriter{}
 		converged, err := unknownHandle.store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
-			step: countAdmissionStep(counts, operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first)),
+			qualify: func() error { return nil }, step: countAdmissionStep(counts, operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first)),
 		})
 		if err != nil || converged.enabled() != first || counts.inserts != 0 {
 			t.Fatalf("converged admission: err=%v token=%+v inserts=%d", err, converged.enabled(), counts.inserts)
@@ -515,7 +515,7 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		defer unknownNoWrite.close(t)
 		counts = &countingAdmissionWriter{}
 		if _, err := unknownNoWrite.store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
-			step: countAdmissionStep(counts, operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first)),
+			qualify: func() error { return nil }, step: countAdmissionStep(counts, operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first)),
 			commitAttempt: func(ctx context.Context, commit func() error) error {
 				return lost
 			},
@@ -527,7 +527,7 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		}
 		counts = &countingAdmissionWriter{}
 		retried, err := unknownNoWrite.store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
-			step: countAdmissionStep(counts, operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first)),
+			qualify: func() error { return nil }, step: countAdmissionStep(counts, operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first)),
 		})
 		if err != nil || retried.enabled() != first || counts.inserts != 1 {
 			t.Fatalf("retried admission: err=%v token=%+v inserts=%d", err, retried.enabled(), counts.inserts)
@@ -537,7 +537,7 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		raceHandle := factory.openCurrent(t)
 		defer raceHandle.close(t)
 		if _, err := raceHandle.store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
-			step: operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first),
+			qualify: func() error { return nil }, step: operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first),
 		}); err != nil {
 			t.Fatalf("race commission: %v", err)
 		}
@@ -554,7 +554,7 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 				nextDigest := [32]byte{byte(i + 1), 0x44}
 				nextToken := OperationalAdmissionToken{installation: installation, epoch: 1, generation: 2, digest: nextDigest}
 				outcomes[i].row, outcomes[i].err = raceHandle.store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
-					step: operationalAdmissionAdvanceStep(ctx, installation, 1, nextDigest, floor, 1, nextToken),
+					qualify: func() error { return nil }, step: operationalAdmissionAdvanceStep(ctx, installation, 1, nextDigest, floor, 1, nextToken),
 				})
 			}(i)
 		}
@@ -620,6 +620,426 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		}
 	})
 
+	t.Run(factory.name+"/operational-writer-reads-keys-and-updates", func(t *testing.T) {
+		if factory.openCurrent == nil {
+			t.Fatal("conformance factory has no current-schema handle")
+		}
+		handle := factory.openCurrent(t)
+		defer handle.close(t)
+		ctx := context.Background()
+		installation := [32]byte{0x71}
+		digest := [32]byte{0x72}
+		floor := OperationalTrustFloor{Sequence: 1, Digest: [32]byte{0x73}}
+		first := OperationalAdmissionToken{installation: installation, epoch: 1, generation: 1, digest: digest}
+		if _, err := handle.store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
+			qualify: func() error { return nil },
+			step:    operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first),
+		}); err != nil {
+			t.Fatalf("commission admission: %v", err)
+		}
+		keys := fixtureReplayKeys(t, 201)
+		conformanceRegisterActiveKeys(t, handle.store, keys)
+		f := newConformanceOperationalFixture(t, 101)
+		record := conformanceOperationalRecord(t, f, keys, 102)
+		before := conformanceInsertOperational(t, handle.store, record)
+
+		var read durableClaimRecord
+		var readErr error
+		result := conformanceTurn(handle.store, 0, func(writer claimWriter) operationalTurnResult {
+			read, readErr = writer.readClaim(ctx, before.claim)
+			return operationalTurnResult{kind: OperationalNoChange}
+		})
+		if result.kind != OperationalNoChange || readErr != nil || !read.equal(before) {
+			t.Fatalf("readClaim present: kind=%d err=%v equal=%t", result.kind, readErr, read.equal(before))
+		}
+		missing := newConformanceOperationalFixture(t, 105)
+		result = conformanceTurn(handle.store, 0, func(writer claimWriter) operationalTurnResult {
+			_, readErr = writer.readClaim(ctx, missing.claim)
+			return operationalTurnResult{kind: OperationalNoChange}
+		})
+		if result.kind != OperationalNoChange || !errors.Is(readErr, errClaimStoreNotFound) {
+			t.Fatalf("readClaim missing: kind=%d err=%v", result.kind, readErr)
+		}
+
+		var slotErr error
+		result = conformanceTurn(handle.store, 0, func(writer claimWriter) operationalTurnResult {
+			slotErr = writer.requireNewOperationalSlot(ctx, before.claim)
+			return operationalTurnResult{kind: OperationalNoChange}
+		})
+		if result.kind != OperationalNoChange || !errors.Is(slotErr, errOperationalOccupied) {
+			t.Fatalf("occupied slot: kind=%d err=%v", result.kind, slotErr)
+		}
+
+		next := conformanceOperationalAssigned(t, before, 1)
+		mismatch := next.clone()
+		mismatch.retention.state = durableRetentionTombstoned
+		var written durableClaimRecord
+		var updateErr error
+		result = conformanceTurn(handle.store, OperationalAssign, func(writer claimWriter) operationalTurnResult {
+			_, updateErr = writer.updateOperationalRow(ctx, before, mismatch)
+			return operationalTurnResult{kind: OperationalRefused}
+		})
+		if result.kind != OperationalRefused || !errors.Is(updateErr, errClaimStoreUnavailable) {
+			t.Fatalf("updateOperationalRow readback mismatch: kind=%d err=%v", result.kind, updateErr)
+		}
+		loadedBefore, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: before.claim})
+		if err != nil || !loadedBefore.equal(before) {
+			t.Fatalf("readback mismatch changed row: err=%v equal=%t", err, loadedBefore.equal(before))
+		}
+		result = conformanceTurn(handle.store, OperationalAssign, func(writer claimWriter) operationalTurnResult {
+			written, updateErr = writer.updateOperationalRow(ctx, before, next)
+			if updateErr != nil {
+				return operationalTurnResult{kind: OperationalRefused}
+			}
+			return operationalTurnResult{kind: OperationalApplied, record: written}
+		})
+		if result.kind != OperationalApplied || updateErr != nil || !written.equal(next) {
+			t.Fatalf("updateOperationalRow current: kind=%d err=%v equal=%t", result.kind, updateErr, written.equal(next))
+		}
+		result = conformanceTurn(handle.store, OperationalAssign, func(writer claimWriter) operationalTurnResult {
+			_, updateErr = writer.updateOperationalRow(ctx, before, next)
+			return operationalTurnResult{kind: OperationalRefused}
+		})
+		if result.kind != OperationalRefused || !errors.Is(updateErr, errClaimStoreUnavailable) {
+			t.Fatalf("updateOperationalRow stale: kind=%d err=%v", result.kind, updateErr)
+		}
+		loaded, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: before.claim})
+		if err != nil || !loaded.equal(next) {
+			t.Fatalf("stale update changed row: err=%v equal=%t", err, loaded.equal(next))
+		}
+
+		keyChecks := func(keys PrivateReplayKeys, activeOnly bool) error {
+			var checkErr error
+			result := conformanceTurn(handle.store, 0, func(writer claimWriter) operationalTurnResult {
+				checkErr = writer.requireOperationalKeys(ctx, keys, activeOnly)
+				return operationalTurnResult{kind: OperationalNoChange}
+			})
+			if result.kind != OperationalNoChange {
+				t.Fatalf("requireOperationalKeys activeOnly=%t turn kind=%d", activeOnly, result.kind)
+			}
+			return checkErr
+		}
+		if err := keyChecks(keys, true); err != nil {
+			t.Fatalf("active keys activeOnly=true: %v", err)
+		}
+		if err := keyChecks(keys, false); err != nil {
+			t.Fatalf("active keys activeOnly=false: %v", err)
+		}
+		missingKeys := fixtureReplayKeys(t, 202)
+		if err := keyChecks(missingKeys, false); !errors.Is(err, errClaimStoreUnavailable) {
+			t.Fatalf("missing keys activeOnly=false error = %v", err)
+		}
+		if err := keyChecks(missingKeys, true); !errors.Is(err, errClaimStoreUnavailable) {
+			t.Fatalf("missing keys activeOnly=true error = %v", err)
+		}
+		if err := handle.store.checkOriginalReplayKeys(ctx, missingKeys, false); !errors.Is(err, errClaimStoreUnavailable) {
+			t.Fatalf("missing keys were registered: %v", err)
+		}
+		if usable, err := handle.store.operationalExpiryKeysUsable(ctx, missingKeys); err != nil || usable {
+			t.Fatalf("missing keys registry state usable=%t err=%v", usable, err)
+		}
+		if err := handle.store.transitionReplayKeyState(ctx, keys.bindingID, replayKeyStateRetired); err != nil {
+			t.Fatalf("retire key: %v", err)
+		}
+		if err := keyChecks(keys, false); err != nil {
+			t.Fatalf("retired keys activeOnly=false: %v", err)
+		}
+		if err := keyChecks(keys, true); !errors.Is(err, errClaimStoreUnavailable) {
+			t.Fatalf("retired keys activeOnly=true error = %v", err)
+		}
+	})
+
+	t.Run(factory.name+"/operational-turn-rollback-commit-outcome-and-fences", func(t *testing.T) {
+		if factory.openCurrent == nil {
+			t.Fatal("conformance factory has no current-schema handle")
+		}
+		ctx := context.Background()
+		newReady := func(t *testing.T) (claimStoreConformanceHandle, durableClaimRecord, PrivateReplayKeys) {
+			t.Helper()
+			handle := factory.openCurrent(t)
+			installation := [32]byte{0x81}
+			digest := [32]byte{0x82}
+			floor := OperationalTrustFloor{Sequence: 1, Digest: [32]byte{0x83}}
+			first := OperationalAdmissionToken{installation: installation, epoch: 1, generation: 1, digest: digest}
+			if _, err := handle.store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
+				qualify: func() error { return nil },
+				step:    operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first),
+			}); err != nil {
+				t.Fatalf("commission admission: %v", err)
+			}
+			keys := fixtureReplayKeys(t, 211)
+			conformanceRegisterActiveKeys(t, handle.store, keys)
+			f := newConformanceOperationalFixture(t, 111)
+			record := conformanceInsertOperational(t, handle.store, conformanceOperationalRecord(t, f, keys, 112))
+			return handle, record, keys
+		}
+
+		t.Run("RealRollback", func(t *testing.T) {
+			handle, before, _ := newReady(t)
+			defer handle.close(t)
+			next := conformanceOperationalAssigned(t, before, 2)
+			result := handle.store.runOperationalTurn(ctx, operationalTurnSpec{
+				op: OperationalAssign,
+				step: func(writer claimWriter) operationalTurnResult {
+					written, err := writer.updateOperationalRow(ctx, before, next)
+					if err != nil {
+						return operationalTurnResult{kind: OperationalRefused}
+					}
+					return operationalTurnResult{kind: OperationalApplied, record: written}
+				},
+				qualify: func() error { return nil },
+				fault:   operationalCommitFault{op: OperationalAssign, rollback: true},
+			})
+			if result.kind != OperationalDefinitelyNotApplied {
+				t.Fatalf("rolled-back turn kind=%d", result.kind)
+			}
+			loaded, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: before.claim})
+			if err != nil || !loaded.equal(before) {
+				t.Fatalf("rolled-back row changed: err=%v equal=%t", err, loaded.equal(before))
+			}
+		})
+
+		t.Run("LostAnswerOwnCommitConfirmed", func(t *testing.T) {
+			handle, before, _ := newReady(t)
+			defer handle.close(t)
+			next := conformanceOperationalAssigned(t, before, 3)
+			lost := 0
+			result := handle.store.runOperationalTurn(ctx, operationalTurnSpec{
+				op: OperationalAssign,
+				step: func(writer claimWriter) operationalTurnResult {
+					written, err := writer.updateOperationalRow(ctx, before, next)
+					if err != nil {
+						return operationalTurnResult{kind: OperationalRefused}
+					}
+					return operationalTurnResult{kind: OperationalApplied, record: written}
+				},
+				qualify: func() error { return nil },
+				fault: operationalCommitFault{op: OperationalAssign, replyLost: func() {
+					lost++
+				}},
+			})
+			if result.kind != OperationalOwnCommitConfirmed || lost != 1 {
+				t.Fatalf("lost answer turn kind=%d replyLost=%d", result.kind, lost)
+			}
+			loaded, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: before.claim})
+			if err != nil || !loaded.equal(next) {
+				t.Fatalf("lost answer row: err=%v equal=%t", err, loaded.equal(next))
+			}
+		})
+
+		t.Run("LostAnswerMarkerNotDirect", func(t *testing.T) {
+			handle, before, _ := newReady(t)
+			defer handle.close(t)
+			next := conformanceOperationalAssigned(t, before, 4)
+			result := handle.store.runOperationalTurn(ctx, operationalTurnSpec{
+				op: OperationalMark,
+				step: func(writer claimWriter) operationalTurnResult {
+					written, err := writer.updateOperationalRow(ctx, before, next)
+					if err != nil {
+						return operationalTurnResult{kind: OperationalRefused}
+					}
+					return operationalTurnResult{kind: OperationalApplied, record: written}
+				},
+				qualify: func() error { return nil },
+				fault:   operationalCommitFault{op: OperationalMark},
+			})
+			if result.kind != OperationalOwnCommitConfirmed {
+				t.Fatalf("lost marker answer kind=%d, want OperationalOwnCommitConfirmed", result.kind)
+			}
+			loaded, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: before.claim})
+			if err != nil || !loaded.equal(next) {
+				t.Fatalf("lost marker row: err=%v equal=%t", err, loaded.equal(next))
+			}
+		})
+
+		t.Run("UnknownStoredRowMismatch", func(t *testing.T) {
+			handle, before, _ := newReady(t)
+			defer handle.close(t)
+			expected := before.clone()
+			expected.revision++
+			result := handle.store.runOperationalTurn(ctx, operationalTurnSpec{
+				op: OperationalEstablish,
+				step: func(claimWriter) operationalTurnResult {
+					return operationalTurnResult{kind: OperationalApplied, record: expected}
+				},
+				qualify: func() error { return nil },
+				fault:   operationalCommitFault{op: OperationalEstablish},
+			})
+			if result.kind != OperationalUnknown {
+				t.Fatalf("unknown mismatch kind=%d, want OperationalUnknown", result.kind)
+			}
+			loaded, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: before.claim})
+			if err != nil || !loaded.equal(before) {
+				t.Fatalf("unknown mismatch changed row: err=%v equal=%t", err, loaded.equal(before))
+			}
+		})
+
+		t.Run("QualifyBeforeLockAndUnderLock", func(t *testing.T) {
+			handle := factory.openCurrent(t)
+			defer handle.close(t)
+			installation := [32]byte{0x91}
+			digest := [32]byte{0x92}
+			floor := OperationalTrustFloor{Sequence: 1, Digest: [32]byte{0x93}}
+			first := OperationalAdmissionToken{installation: installation, epoch: 1, generation: 1, digest: digest}
+			if _, err := handle.store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
+				qualify: func() error { return nil },
+				step:    operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first),
+			}); err != nil {
+				t.Fatalf("commission admission: %v", err)
+			}
+			keys := fixtureReplayKeys(t, 212)
+			conformanceRegisterActiveKeys(t, handle.store, keys)
+			f := newConformanceOperationalFixture(t, 121)
+			record := conformanceOperationalRecord(t, f, keys, 122)
+			beforeLock := errors.New("before-lock qualification failed")
+			stepRuns := 0
+			result := handle.store.runOperationalTurn(ctx, operationalTurnSpec{
+				op: OperationalEstablish,
+				step: func(writer claimWriter) operationalTurnResult {
+					stepRuns++
+					written, err := writer.insertOperationalClaim(ctx, record)
+					if err != nil {
+						return operationalTurnResult{kind: OperationalRefused}
+					}
+					return operationalTurnResult{kind: OperationalApplied, record: written}
+				},
+				qualify: func() error { return beforeLock },
+			})
+			if result.kind != OperationalRefused || stepRuns != 0 {
+				t.Fatalf("before-lock qualify: kind=%d stepRuns=%d", result.kind, stepRuns)
+			}
+			if _, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: record.claim}); !errors.Is(err, errClaimStoreNotFound) {
+				t.Fatalf("before-lock qualify wrote: %v", err)
+			}
+			underLock := errors.New("under-lock qualification failed")
+			qualifyCalls := 0
+			result = handle.store.runOperationalTurn(ctx, operationalTurnSpec{
+				op: OperationalEstablish,
+				step: func(writer claimWriter) operationalTurnResult {
+					stepRuns++
+					written, err := writer.insertOperationalClaim(ctx, record)
+					if err != nil {
+						return operationalTurnResult{kind: OperationalRefused}
+					}
+					return operationalTurnResult{kind: OperationalApplied, record: written}
+				},
+				qualify: func() error {
+					qualifyCalls++
+					if qualifyCalls == 1 {
+						return nil
+					}
+					return underLock
+				},
+			})
+			if result.kind != OperationalRefused || stepRuns != 0 || qualifyCalls != 2 {
+				t.Fatalf("under-lock qualify: kind=%d stepRuns=%d calls=%d", result.kind, stepRuns, qualifyCalls)
+			}
+			if _, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: record.claim}); !errors.Is(err, errClaimStoreNotFound) {
+				t.Fatalf("under-lock qualify wrote: %v", err)
+			}
+		})
+	})
+
+	t.Run(factory.name+"/operational-turn-concurrent-and-scope-reservation", func(t *testing.T) {
+		if factory.openCurrent == nil {
+			t.Fatal("conformance factory has no current-schema handle")
+		}
+		ctx := context.Background()
+		commission := func(t *testing.T, store claimStore) {
+			t.Helper()
+			installation := [32]byte{0xa1}
+			digest := [32]byte{0xa2}
+			floor := OperationalTrustFloor{Sequence: 1, Digest: [32]byte{0xa3}}
+			first := OperationalAdmissionToken{installation: installation, epoch: 1, generation: 1, digest: digest}
+			if _, err := store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
+				qualify: func() error { return nil },
+				step:    operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first),
+			}); err != nil {
+				t.Fatalf("commission admission: %v", err)
+			}
+		}
+
+		t.Run("ConcurrentTurnsOneWinner", func(t *testing.T) {
+			handle := factory.openCurrent(t)
+			defer handle.close(t)
+			commission(t, handle.store)
+			keys := fixtureReplayKeys(t, 221)
+			conformanceRegisterActiveKeys(t, handle.store, keys)
+			f := newConformanceOperationalFixture(t, 131)
+			record := conformanceOperationalRecord(t, f, keys, 132)
+			const writers = 8
+			results := make([]operationalTurnResult, writers)
+			var wg sync.WaitGroup
+			for i := 0; i < writers; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					results[i] = conformanceTurn(handle.store, OperationalEstablish, func(writer claimWriter) operationalTurnResult {
+						if err := writer.requireNewOperationalSlot(ctx, record.claim); err != nil {
+							return operationalTurnResult{kind: OperationalRefused}
+						}
+						written, err := writer.insertOperationalClaim(ctx, record)
+						if err != nil {
+							return operationalTurnResult{kind: OperationalRefused}
+						}
+						return operationalTurnResult{kind: OperationalApplied, record: written}
+					})
+				}(i)
+			}
+			wg.Wait()
+			applied, refused := 0, 0
+			var winning durableClaimRecord
+			for _, result := range results {
+				switch result.kind {
+				case OperationalApplied:
+					applied++
+					winning = result.record
+				case OperationalRefused:
+					refused++
+				default:
+					t.Fatalf("unexpected concurrent turn kind %d", result.kind)
+				}
+			}
+			if applied != 1 || refused != writers-1 {
+				t.Fatalf("concurrent operational turns applied=%d refused=%d", applied, refused)
+			}
+			loaded, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: record.claim})
+			if err != nil || !loaded.equal(winning) {
+				t.Fatalf("concurrent winning record: err=%v equal=%t", err, loaded.equal(winning))
+			}
+		})
+
+		t.Run("ReserveWithOperationalOriginal", func(t *testing.T) {
+			handle := factory.openCurrent(t)
+			defer handle.close(t)
+			commission(t, handle.store)
+			keys := fixtureReplayKeys(t, 222)
+			conformanceRegisterActiveKeys(t, handle.store, keys)
+			f := newConformanceOperationalFixture(t, 141)
+			record := conformanceOperationalRecord(t, f, keys, 142)
+			frozen := conformanceOperationalOriginal(t, record, keys)
+			permit, err := handle.store.reserveReplaySealUseWithScope(ctx, keys, frozen.digest, false, frozen)
+			if err != nil || permit == nil {
+				t.Fatalf("free-slot operational reservation: permit=%t err=%v", permit != nil, err)
+			}
+			conformanceInsertOperational(t, handle.store, record)
+			if _, err := handle.store.reserveReplaySealUseWithScope(ctx, keys, frozen.digest, false, frozen); !errors.Is(err, errOperationalOccupied) {
+				t.Fatalf("occupied-slot operational reservation error = %v", err)
+			}
+			retiredKeys := fixtureReplayKeys(t, 223)
+			conformanceRegisterActiveKeys(t, handle.store, retiredKeys)
+			if err := handle.store.transitionReplayKeyState(ctx, retiredKeys.bindingID, replayKeyStateRetired); err != nil {
+				t.Fatalf("retire operational key: %v", err)
+			}
+			retiredFixture := newConformanceOperationalFixture(t, 145)
+			retiredRecord := conformanceOperationalRecord(t, retiredFixture, retiredKeys, 146)
+			retiredFrozen := conformanceOperationalOriginal(t, retiredRecord, retiredKeys)
+			if _, err := handle.store.reserveReplaySealUseWithScope(ctx, retiredKeys, retiredFrozen.digest, false, retiredFrozen); !errors.Is(err, errClaimStoreUnavailable) {
+				t.Fatalf("retired-key operational reservation error = %v", err)
+			}
+		})
+	})
+
 	t.Run(factory.name+"/permit-fresh-load-budget-and-allocation", func(t *testing.T) {
 		if factory.openCurrent == nil {
 			t.Fatal("conformance factory has no current-schema handle")
@@ -649,13 +1069,13 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		}
 		allocationErr := errors.New("modeled allocation failure")
 		allocs := 0
-		if err := handle.store.runReplayObjectAllocation(ctx, nil, func() error {
+		if err := handle.store.runReplayObjectAllocation(ctx, func() error {
 			allocs++
 			return allocationErr
 		}); !errors.Is(err, allocationErr) || allocs != 1 {
 			t.Fatalf("failed allocation: err=%v calls=%d", err, allocs)
 		}
-		if err := handle.store.runReplayObjectAllocation(ctx, nil, func() error {
+		if err := handle.store.runReplayObjectAllocation(ctx, func() error {
 			allocs++
 			return nil
 		}); err != nil || allocs != 2 {
@@ -663,7 +1083,7 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		}
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()
-		if err := handle.store.runReplayObjectAllocation(canceled, nil, func() error {
+		if err := handle.store.runReplayObjectAllocation(canceled, func() error {
 			allocs++
 			return nil
 		}); !errors.Is(err, errClaimStoreUnavailable) || allocs != 2 {
@@ -760,7 +1180,7 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		floor := OperationalTrustFloor{Sequence: 1, Digest: [32]byte{0x53}}
 		first := OperationalAdmissionToken{installation: installation, epoch: 1, generation: 1, digest: digest}
 		if _, err := handle.store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
-			step: operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first),
+			qualify: func() error { return nil }, step: operationalAdmissionCommissionStep(ctx, installation, 1, digest, floor, first),
 		}); err != nil {
 			t.Fatalf("operational commission: %v", err)
 		}
@@ -834,6 +1254,53 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 			}
 		}
 	})
+}
+
+func conformanceTurn(store claimStore, op OperationalOperation, step func(claimWriter) operationalTurnResult) operationalTurnResult {
+	return store.runOperationalTurn(context.Background(), operationalTurnSpec{
+		op: op, step: step, qualify: func() error { return nil },
+	})
+}
+
+func conformanceRegisterActiveKeys(t *testing.T, store claimStore, keys PrivateReplayKeys) {
+	t.Helper()
+	if _, err := store.reserveReplaySealUse(context.Background(), keys, [32]byte{0x6a}, false); err != nil {
+		t.Fatalf("register replay keys: %v", err)
+	}
+}
+
+func conformanceOperationalOriginal(t *testing.T, record durableClaimRecord, keys PrivateReplayKeys) *PrivateReplayFrozen {
+	t.Helper()
+	raw := operationalFixturePayload(t, record, keys, t.TempDir())
+	frozen, err := freezeReplayOriginal(operationalReplayFormat, record.claim, record.plan, keys, raw)
+	if err != nil {
+		t.Fatalf("freeze operational original: %v", err)
+	}
+	return &frozen
+}
+
+func conformanceOperationalAssigned(t *testing.T, before durableClaimRecord, seed byte) durableClaimRecord {
+	t.Helper()
+	pre, err := NewPendingBeforeAssignment(before.claim, before.plan)
+	if err != nil {
+		t.Fatalf("pending before assignment: %v", err)
+	}
+	run := mustPrivateRunRef(t, []byte("esoh-"+strings.Repeat(string([]byte{byte('a' + seed%26)}), 64)))
+	assigned, err := AssignRun(pre, run)
+	if err != nil {
+		t.Fatalf("assign run: %v", err)
+	}
+	op, err := deriveDurableOperationDescriptor(NewFixtureMutationRef([32]byte{seed}).value,
+		durableOperationAssignRun, before.revision, operationPartRunRef(run))
+	if err != nil {
+		t.Fatalf("assign operation: %v", err)
+	}
+	at := before.updatedAt.Add(time.Second)
+	next, err := before.withPhaseAndOperation(assigned, op, at, someClaimTime(at), before.effects, before.retention)
+	if err != nil {
+		t.Fatalf("assigned operational record: %v", err)
+	}
+	return next
 }
 
 type countingAdmissionWriter struct {
