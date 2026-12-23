@@ -234,7 +234,7 @@ func (s Service) checkFoldersAbove(name, called, path string, followed map[uint6
 			return refuse("%s, above %s, has mode %04o: its group and others must not write it", folder, called, info.Mode().Perm())
 		}
 		if folder == filepath.Dir(folder) {
-			return s.checkMounts(name, path, followed)
+			return s.checkMounts(name, called, path, followed)
 		}
 	}
 }

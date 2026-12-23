@@ -21,14 +21,16 @@ import (
 // name, its source, are held to the rule as well: whoever can write one of
 // them can put something else there for the next mount to take. And a FUSE
 // file system shows the owners and modes that the user who runs it chooses,
-// so that user must be root or the service's user.
+// so that user must be root or the service's user. That goes for a FUSE file
+// system that hides a source too.
 //
 // The table of mounts does not always show the source: a container sees the
 // folders bound into it and not the host's. The launchers' check looks at
 // those on the host (scripts/internal/service_paths_host_check.py).
 //
-// followed holds the mounts whose source is already being looked at.
-func (s Service) checkMounts(name, path string, followed map[uint64]bool) error {
+// called is what a refusal calls path, as in checkFoldersAbove. followed holds
+// the mounts whose source is already being looked at.
+func (s Service) checkMounts(name, called, path string, followed map[uint64]bool) error {
 	mounts, table, err := mountsAbove(path)
 	if err != nil {
 		return err
@@ -38,25 +40,46 @@ func (s Service) checkMounts(name, path string, followed map[uint64]bool) error 
 			continue
 		}
 		followed[mount.ID] = true
-		if mount.Type == "fuseblk" || mount.Type == "fuse" || strings.HasPrefix(mount.Type, "fuse.") {
-			user, err := fuseUser(mount)
-			if err != nil {
-				return err
-			}
-			if !s.trusts(user) {
-				return refuse("%s, on the way to %s, is a FUSE file system that user %d runs: that user decides what it shows, so name %s on another file system", mount.MountPoint, name, user, name)
-			}
+		if err := s.checkFUSE(name, called, mount); err != nil {
+			return err
 		}
-		source, err := sourceOf(mount, table)
+		source, hidden, err := sourceOf(mount, table)
 		if err != nil {
 			return err
 		}
-		if source == "" {
+		if source != "" {
+			if err := s.checkFoldersAbove(name, source+", which "+name+" is mounted from", source, followed); err != nil {
+				return err
+			}
 			continue
 		}
-		if err := s.checkFoldersAbove(name, source+", which "+name+" is mounted from", source, followed); err != nil {
-			return err
+		for _, place := range hidden {
+			covers, _, err := mountsAbove(place)
+			if err != nil {
+				return err
+			}
+			for _, cover := range covers {
+				if err := s.checkFUSE(name, place+", which "+name+" is mounted from", cover); err != nil {
+					return err
+				}
+			}
 		}
+	}
+	return nil
+}
+
+// checkFUSE refuses mount when it is a FUSE file system that a user runs who
+// is neither root nor the service's.
+func (s Service) checkFUSE(name, called string, mount mountinfo.Record) error {
+	if mount.Type != "fuseblk" && mount.Type != "fuse" && !strings.HasPrefix(mount.Type, "fuse.") {
+		return nil
+	}
+	user, err := fuseUser(mount)
+	if err != nil {
+		return err
+	}
+	if !s.trusts(user) {
+		return refuse("%s, on the way to %s, is a FUSE file system that user %d runs: that user decides what it shows, so name %s on another file system", mount.MountPoint, called, user, name)
 	}
 	return nil
 }
@@ -69,7 +92,7 @@ func mountsAbove(path string) ([]mountinfo.Record, []mountinfo.Record, error) {
 	for place := path; ; place = filepath.Dir(place) {
 		id, err := mountID(place)
 		switch {
-		case errors.Is(err, fs.ErrNotExist): // a folder that the service makes
+		case notThere(err): // a folder that the service makes, or a source that is hidden
 		case err != nil:
 			return nil, nil, err
 		default:
@@ -102,10 +125,10 @@ func mountsAbove(path string) ([]mountinfo.Record, []mountinfo.Record, error) {
 }
 
 // mountID is the ID of the mount that holds what path names, not following a
-// link.
+// link. The kernel knows it, so whoever serves the file system is not asked.
 func mountID(path string) (uint64, error) {
 	var stat unix.Statx_t
-	if err := statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_MNT_ID, &stat); err != nil {
+	if err := statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID, &stat); err != nil {
 		return 0, &fs.PathError{Op: "statx", Path: path, Err: err}
 	}
 	if stat.Mask&unix.STATX_MNT_ID == 0 {
@@ -153,16 +176,17 @@ func fuseUser(mount mountinfo.Record) (uint32, error) {
 // mount and another mount shows more of the same file system. Of several, it
 // takes the one that shows the most. It returns "" when nothing shows the
 // source, and when mount shows a whole file system: that comes from its
-// device, and not from a folder that someone could replace.
-func sourceOf(mount mountinfo.Record, table []mountinfo.Record) (string, error) {
+// device, and not from a folder that someone could replace. hidden are the
+// names that the source has by the table and where another mount hides it.
+func sourceOf(mount mountinfo.Record, table []mountinfo.Record) (source string, hidden []string, err error) {
 	if mount.Root == "/" {
-		return "", nil
+		return "", nil, nil
 	}
 	here, err := os.Lstat(mount.MountPoint)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	source, shown := "", ""
+	shown := ""
 	for _, other := range table {
 		below, inside := strings.CutPrefix(mount.Root, strings.TrimSuffix(other.Root, "/")+"/")
 		if !inside || other.Major != mount.Major || other.Minor != mount.Minor || (source != "" && len(other.Root) >= len(shown)) {
@@ -170,15 +194,19 @@ func sourceOf(mount mountinfo.Record, table []mountinfo.Record) (string, error) 
 		}
 		candidate := filepath.Join(other.MountPoint, below)
 		there, err := os.Lstat(candidate)
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENOTDIR) {
-			continue // another mount hides it
+		if err != nil && !notThere(err) {
+			return "", nil, fmt.Errorf("look at %s, which is mounted on %s: %w", candidate, mount.MountPoint, err)
 		}
-		if err != nil {
-			return "", fmt.Errorf("look at %s, which is mounted on %s: %w", candidate, mount.MountPoint, err)
-		}
-		if os.SameFile(here, there) {
+		if err == nil && os.SameFile(here, there) {
 			source, shown = candidate, other.Root
+		} else {
+			hidden = append(hidden, candidate)
 		}
 	}
-	return source, nil
+	return source, hidden, nil
+}
+
+// notThere says that nothing has the name that err is about.
+func notThere(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENOTDIR)
 }

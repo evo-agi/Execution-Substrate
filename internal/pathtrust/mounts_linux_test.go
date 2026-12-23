@@ -282,6 +282,16 @@ func TestCheckFollowsABindMountToItsSource(t *testing.T) {
 			return folder(m.one)
 		}, "check storage.root_dir: /proc/self/mountinfo has no complete record of the mounts on the way to {path}",
 			"cannot check storage.root_dir on this host: /proc/self/mountinfo has no complete record of the mounts on the way to {path}"},
+		{"a source that a removed folder hides", func(m mountTest) Path {
+			m.bind(m.shared+"/kept", m.one)
+			m.mkdir(m.own + "/gone")
+			m.bind(m.own+"/gone", m.shared)
+			if err := os.Remove(m.own + "/gone"); err != nil {
+				m.t.Fatal(err)
+			}
+			return folder(m.one)
+		}, "check storage.root_dir: /proc/self/mountinfo has no complete record of the mounts on the way to {shared}/kept",
+			"cannot check storage.root_dir on this host: /proc/self/mountinfo has no complete record of the mounts on the way to {shared}/kept"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			m := newMountTest(t)
@@ -447,6 +457,122 @@ func TestCheckRefusesAFileSystemThatAnotherUserRuns(t *testing.T) {
 	}
 }
 
+// A FUSE file system that hides the source of a bind mount is held to the same
+// rule as one on the way to the path. The test mounts tmpfs in its place and
+// changes what the table of mounts says about it, so it needs no FUSE.
+func TestCheckRefusesAFileSystemThatHidesASource(t *testing.T) {
+	if !withOwnMounts(t) {
+		return
+	}
+	const other = 1001
+	for _, test := range []struct {
+		name string
+		// arrange returns the path, and where the file system is mounted that
+		// the table calls a FUSE file system of user.
+		arrange func(m mountTest) (path, fuse string)
+		user    int
+		// want is what {fuse} is on the way to, or "" when the path is
+		// accepted. {host} is what the host check adds.
+		want string
+	}{
+		{"over the folder above the source", func(m mountTest) (string, string) {
+			m.bind(m.shared+"/kept", m.one)
+			m.tmpfs(m.shared)
+			return m.one, m.shared
+		}, other, "{shared}/kept, which storage.root_dir{host} is mounted from"},
+		{"over the source itself", func(m mountTest) (string, string) {
+			m.bind(m.shared+"/kept", m.one)
+			m.tmpfs(m.shared + "/kept")
+			return m.one, m.shared + "/kept"
+		}, other, "{shared}/kept, which storage.root_dir{host} is mounted from"},
+		{"with something else by the source's name", func(m mountTest) (string, string) {
+			m.bind(m.shared+"/kept", m.one)
+			m.tmpfs(m.shared)
+			m.mkdir(m.shared + "/kept")
+			return m.one, m.shared
+		}, other, "{shared}/kept, which storage.root_dir{host} is mounted from"},
+		{"with a file by the name of a folder above the source", func(m mountTest) (string, string) {
+			m.bind(m.shared+"/kept/below", m.one)
+			m.tmpfs(m.shared)
+			if err := os.WriteFile(m.shared+"/kept", nil, 0o600); err != nil {
+				m.t.Fatal(err)
+			}
+			return m.one, m.shared
+		}, other, "{shared}/kept/below, which storage.root_dir{host} is mounted from"},
+		{"with root's own file system by the source's name", func(m mountTest) (string, string) {
+			m.bind(m.shared+"/kept", m.one)
+			m.tmpfs(m.shared)
+			m.mkdir(m.shared + "/kept")
+			m.tmpfs(m.shared + "/kept")
+			return m.one, m.shared
+		}, other, "{shared}/kept, which storage.root_dir{host} is mounted from"},
+		{"over the source of the source", func(m mountTest) (string, string) {
+			m.bind(m.own+"/kept", m.two)
+			m.bind(m.two+"/below", m.one)
+			m.tmpfs(m.own)
+			return m.one, m.own
+		}, other, "{own}/kept, which storage.root_dir{host} is mounted from"},
+		{"over one of two names of the source, when nothing shows the other", func(m mountTest) (string, string) {
+			m.tmpfs(m.own)
+			m.mkdir(m.own + "/x")
+			m.bind(m.own+"/x", m.one)
+			m.bind(m.own, m.two)
+			m.tmpfs(m.own)
+			m.tmpfs(m.two)
+			return m.one, m.two
+		}, other, "{two}/x, which storage.root_dir{host} is mounted from"},
+		{"over one of two names of the source, when the other shows it", func(m mountTest) (string, string) {
+			m.tmpfs(m.own)
+			m.mkdir(m.own + "/x")
+			m.bind(m.own+"/x", m.one)
+			m.bind(m.own, m.two)
+			m.tmpfs(m.own)
+			return m.one, m.own
+		}, other, ""},
+		{"of root", func(m mountTest) (string, string) {
+			m.bind(m.shared+"/kept", m.one)
+			m.tmpfs(m.shared)
+			return m.one, m.shared
+		}, 0, ""},
+		{"and one that hides nothing but lies above the source", func(m mountTest) (string, string) {
+			m.tmpfs(m.two)
+			m.mkdir(m.two + "/disk")
+			m.tmpfs(m.two + "/disk")
+			m.mkdir(m.two + "/disk/kept")
+			chmod(m.t, m.two, 0o755)
+			chmod(m.t, m.two+"/disk", 0o755)
+			m.bind(m.two+"/disk/kept", m.one)
+			return m.one, m.two
+		}, other, "{two}/disk/kept, which storage.root_dir{host} is mounted from"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m := newMountTest(t)
+			path, fuse := test.arrange(m)
+			setup, mount := withTable(t, fuse, func(lines []string, held int, _ string, _ int) []string {
+				before, _, _ := strings.Cut(lines[held], " - ")
+				lines[held] = before + " - fuse.sshfs source " + fmt.Sprintf("rw,user_id=%d,group_id=0,allow_other", test.user)
+				return lines
+			})
+			if mount != fuse {
+				t.Fatalf("the test changed the record of %s, not of %s", mount, fuse)
+			}
+			refusal := func(host, end string) string {
+				if test.want == "" {
+					return ""
+				}
+				way := strings.NewReplacer("{shared}", m.shared, "{own}", m.own, "{two}", m.two, "{host}", host).Replace(test.want)
+				return fmt.Sprintf("%s, on the way to %s%s, is a FUSE file system that user %d runs: that user decides what it shows, so name storage.root_dir on another file system", fuse, way, end, test.user)
+			}
+			if got, want := verdict(Service("ARS").Check(folder(path))), refusal("", ""); got != want {
+				t.Errorf("the service: got  %s\nwant %s", got, want)
+			}
+			if got, want := hostVerdict(t, setup, path, os.Geteuid()), refusal(" "+path, " on this host"); got != want {
+				t.Errorf("the host check: got  %s\nwant %s", got, want)
+			}
+		})
+	}
+}
+
 // The table can change while it is read, so it is read up to three times
 // until it has each mount on the way. A source that cannot be looked at is an
 // error, and not a source that something hides.
@@ -493,6 +619,31 @@ func TestCheckNeedsTheWholeTableOfMounts(t *testing.T) {
 	}
 }
 
+// The host check also takes no source for hidden that it only fails to read.
+func TestHostCheckNeedsToReadASource(t *testing.T) {
+	state := newLayout(t).state
+	setup, _ := withTable(t, state, func(lines []string, held int, _ string, _ int) []string {
+		fields := strings.Fields(lines[held])
+		fields[3] = "/a/b"
+		lines[held] = strings.Join(fields, " ")
+		fields[0], fields[3], fields[4] = "999999999", "/a", "/"
+		return append(lines, strings.Join(fields, " "))
+	})
+	setup += `
+import os
+lstat = os.lstat
+def broken(path):
+    if path == "/b":
+        raise OSError(5, "Input/output error", path)
+    return lstat(path)
+os.lstat = broken
+`
+	want := "cannot check storage.root_dir on this host: [Errno 5] Input/output error: '/b'"
+	if got := hostVerdict(t, setup, state, os.Geteuid()); got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
 // A link is held by the mount it lies in, and not by that of its target.
 func TestTheMountOfALinkIsItsOwn(t *testing.T) {
 	top := t.TempDir()
@@ -533,5 +684,16 @@ func TestCheckNeedsTheKernelToNameTheMounts(t *testing.T) {
 	}
 	if got, want := verdict(Service("ARS").Check(folder(state))), "check storage.root_dir: this kernel does not say which mount holds "+state+": Linux 5.8 or later does"; got != want {
 		t.Errorf("no mount ID: got %s, want %s", got, want)
+	}
+	// A file system's server may answer what it likes, so only the kernel is
+	// asked.
+	statx = func(at int, path string, flags int, mask int, stat *unix.Statx_t) error {
+		if flags&unix.AT_STATX_DONT_SYNC == 0 {
+			return syscall.ENOENT
+		}
+		return unix.Statx(at, path, flags, mask, stat)
+	}
+	if id, err := mountID(state); err != nil || id == 0 {
+		t.Errorf("a server that hides its folder: mount %d, %v", id, err)
 	}
 }

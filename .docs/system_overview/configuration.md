@@ -104,7 +104,8 @@ can write.
   Linux 5.8 or later). A bind mount shows a file or folder under a second name,
   so the folders above its source are held to the rule too. A FUSE file system
   shows the owners and modes that the user who runs it chooses, so that user
-  must be root or the service's user.
+  must be root or the service's user, also when the FUSE file system lies over
+  the source of a bind mount and hides it.
 - In a container a service sees only what is bound into it, below folders that
   Docker makes, and neither the host's mounts nor a link in the host's path,
   which Docker follows before the service starts. So `scripts/02_start_ars.sh`

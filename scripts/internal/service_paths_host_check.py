@@ -29,9 +29,10 @@ the operator, who starts that container and so controls it anyway. ES does
 not judge the owner of a file there, so this check is the one that does.
 
 On Linux a bind mount is followed to its source, whose folders are held to
-the same rule, and a FUSE file system must be run by root or the service's
-user (internal/pathtrust, mounts_linux.go). The container does not see the
-host's mounts, so this check is the one that does.
+the same rule, and a FUSE file system on the way, or one that hides such a
+source, must be run by root or the service's user (internal/pathtrust,
+mounts_linux.go). The container does not see the host's mounts, so this check
+is the one that does.
 
 Exit 0: every path is accepted. Exit 1: refused, with one line on standard
 error naming what is wrong and the next action.
@@ -241,7 +242,7 @@ def check_folders_above(path: TrustedPath, called: str, value: str, followed: se
         if others_can_write(info) and not info.st_mode & stat.S_ISVTX:
             path.refuse(f"{where} has mode {stat.S_IMODE(info.st_mode):04o}: remove its group and other write permission, or move {name}")
     if sys.platform == "linux":
-        check_mounts(path, value, followed)
+        check_mounts(path, called, value, followed)
 
 
 class Mount:
@@ -297,13 +298,17 @@ def mount_id(place: str) -> int:
 def mounts_above(value: str) -> tuple[list[Mount], list[Mount]]:
     """The mounts of value and of each folder above it, and the whole table.
 
+    A source that another mount hides, and folders above it, can be missing.
     The table can change while it is read, so it is read again when it lacks
-    one of them.
+    one of the mounts.
     """
-    ids, place = [mount_id(value)], value
-    while os.path.dirname(place) != place:
-        place = os.path.dirname(place)
-        ids.append(mount_id(place))
+    ids, place, below = [], value, ""
+    while place != below:
+        try:
+            ids.append(mount_id(place))
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        place, below = os.path.dirname(place), place
     for _ in range(3):
         table = mount_table()
         mounts = [mount for wanted in ids for mount in table if mount.id == wanted]
@@ -312,46 +317,60 @@ def mounts_above(value: str) -> tuple[list[Mount], list[Mount]]:
     raise OSError(f"{MOUNT_TABLE} has no complete record of the mounts on the way to {value}")
 
 
-def check_mounts(path: TrustedPath, value: str, followed: set[int]) -> None:
+def check_mounts(path: TrustedPath, called: str, value: str, followed: set[int]) -> None:
     mounts, table = mounts_above(value)
     for mount in mounts:
         if mount.id in followed:
             continue
         followed.add(mount.id)
-        if FUSE.fullmatch(mount.type):
-            user = FUSE_USER.search(mount.options)
-            if user is None:
-                raise OSError(f"{MOUNT_TABLE} does not say which user runs the file system on {mount.point}")
-            # Not the launcher's user: the service would refuse that one.
-            if int(user[1]) not in (0, path.service_uid):
-                path.refuse(f"{mount.point}, on the way to {path.name} {path.value} on this host, is a FUSE file system that user {user[1]} runs: that user decides what it shows, so name {path.name} on another file system")
-        source = source_of(mount, table)
+        check_fuse(path, called, mount)
+        source, hidden = source_of(mount, table)
+        mounted_from = f"which {path.name} {path.value} is mounted from on this host"
         if source:
-            check_folders_above(path, f"{source}, which {path.name} {path.value} is mounted from on this host", source, followed)
+            check_folders_above(path, f"{source}, {mounted_from}", source, followed)
+            continue
+        for place in hidden:
+            for cover in mounts_above(place)[0]:
+                check_fuse(path, f"{place}, {mounted_from}", cover)
 
 
-def source_of(mount: Mount, table: list[Mount]) -> str:
+def check_fuse(path: TrustedPath, called: str, mount: Mount) -> None:
+    if not FUSE.fullmatch(mount.type):
+        return
+    user = FUSE_USER.search(mount.options)
+    if user is None:
+        raise OSError(f"{MOUNT_TABLE} does not say which user runs the file system on {mount.point}")
+    # Not the launcher's user: the service would refuse that one.
+    if int(user[1]) not in (0, path.service_uid):
+        path.refuse(f"{mount.point}, on the way to {called}, is a FUSE file system that user {user[1]} runs: that user decides what it shows, so name {path.name} on another file system")
+
+
+def source_of(mount: Mount, table: list[Mount]) -> tuple[str, list[str]]:
     """The first name of what a bind mount shows, or "" when nothing shows it.
 
     Of several mounts that show more of the same file system, the one that
     shows the most counts. A whole file system comes from its device, and not
-    from a folder that someone could replace.
+    from a folder that someone could replace. The list holds the names that
+    the source has by the table and where another mount hides it.
     """
     if mount.root == "/":
-        return ""
+        return "", []
     here, source, shown = os.lstat(mount.point), "", ""
+    hidden = []
     for other in table:
         above = other.root.rstrip("/") + "/"
         if other.device != mount.device or not mount.root.startswith(above) or (source and len(other.root) >= len(shown)):
             continue
         candidate = os.path.join(other.point, mount.root[len(above):])
         try:
-            there = os.lstat(candidate)
+            found = os.path.samestat(here, os.lstat(candidate))
         except (FileNotFoundError, NotADirectoryError):
-            continue  # another mount hides it
-        if os.path.samestat(here, there):
+            found = False
+        if found:
             source, shown = candidate, other.root
-    return source
+        else:
+            hidden.append(candidate)
+    return source, hidden
 
 
 def main(args: list[str]) -> int:
