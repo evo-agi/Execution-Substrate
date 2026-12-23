@@ -114,12 +114,14 @@ section 4 have it off. Three more steps are for those builds. Two run
 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...` and
 `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...`. The third fails when a
 package of the module, or a package that one of them imports outside a test,
-has a file that uses cgo on either architecture, unless it is a package of the
-standard library. The two builds do not see every such package: with cgo off,
-`./...` leaves out a package whose files all use cgo, and a package may have
-other files for that case, which build and then fail when they run. The tests
-run with cgo on, so they use the cgo code of `net` and `os/user`, and a
-CGO-free build uses the other code of those two packages.
+has a file that uses cgo on either architecture, unless it is `net`, `os/user`
+or `runtime/cgo` of the standard library: the first two have a second version
+that works without cgo, and a CGO-free build does not need the third. The two
+builds do not see every such package: with cgo off, `./...` leaves out a
+package whose files all use cgo, and a package may have other files for that
+case, which build and then fail when they run. The tests run with cgo on, so
+they use the cgo code of `net` and `os/user`, and a CGO-free build uses the
+other code of those two packages.
 
 Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and
 SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256

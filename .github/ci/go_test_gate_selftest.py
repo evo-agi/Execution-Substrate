@@ -65,7 +65,8 @@ guarantees depend on: among them that the required check runs after every
 other job whatever happened to them, and that the shards of the matrix are
 exactly those of the shard file. The group for go.yml also checks the steps
 beside the gate: the builds without cgo and the vet for macOS, the check that
-only the standard library uses cgo, whose script it runs in throwaway modules,
+only three packages of the standard library use cgo, whose script it runs in
+throwaway modules,
 the check of the list of go-macos.yml, and the formatting check, whose script
 it runs with a stand-in for gofmt.
 """
@@ -89,7 +90,7 @@ ROOT_STEP = os.path.join(HERE, "go_test_as_root.py")
 WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go.yml")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_workflow_file_is_the_text_that_was_reviewed.
-WORKFLOW_SHA256 = "2a096ee0758f22b3cc81bd369a37c5092a1102aaba544992e7aaffd2113a90d1"
+WORKFLOW_SHA256 = "4563b59bcfc5b519884090a656c4b76e1f36ba6e2919cf7b2119b9e57f0cc816"
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")
@@ -6310,16 +6311,18 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
                 [command for command in commands if "go vet" in command or "go build" in command], builds
             )
 
-    def test_only_the_standard_library_may_use_cgo(self):
+    def test_only_the_named_packages_may_use_cgo(self):
         # Runs the script of the step as the runner does, in throwaway
         # modules. The builds with cgo off do not refuse the command and the
-        # package with a second version: "./..." leaves out a package whose
-        # files all use cgo, and the other builds from its second version.
-        script = self.step_script("Only the standard library uses cgo")
+        # packages with a second version: "./..." leaves out a package whose
+        # files all use cgo, and the others build from their second version.
+        script = self.step_script("Only net, os/user and runtime/cgo use cgo")
         cgo = 'package %s\n\n// int answer(void) { return 7; }\nimport "C"\n\nvar Answer = int(C.answer())\n'
-        # A package of the module that uses net, whose own files use cgo.
-        net = {"cmd/service/main.go": 'package main\n\nimport _ "net"\n\nfunc main() {}\n'}
-        error = "::error::the packages above use cgo on linux/%s, and every release build has cgo off\n"
+        # Every module here has a command that uses the packages on the list.
+        listed = {"cmd/service/main.go": 'package main\n\nimport (\n\t_ "net"\n\t_ "os/user"\n)\n\n'
+                                         'func main() {}\n'}
+        error = ("::error::the packages above use cgo on linux/%s and are not on the list of this step; "
+                 "every release build has cgo off\n")
         for name, files, status, output in (
             ("no cgo", {}, 0, ""),
             ("a command", {"cmd/tool/main.go": cgo % "main" + "\nfunc main() {}\n"},
@@ -6328,6 +6331,8 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
              {"stub/stub.go": cgo % "stub",
               "stub/stub_without_cgo.go": "//go:build !cgo\n\npackage stub\n\nvar Answer = 0\n"},
              1, "synth/stub\n" + error % "amd64"),
+            ("a package of the standard library that is not on the list",
+             {"loads/loads.go": 'package loads\n\nimport _ "plugin"\n'}, 1, "plugin\n" + error % "amd64"),
             ("a package of another module",
              {"go.mod": "module synth\n\ngo 1.21\n\nrequire other v1.0.0\n\nreplace other => ./other\n",
               "uses/uses.go": 'package uses\n\nimport _ "other/driver"\n',
@@ -6336,10 +6341,13 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
             ("one architecture", {"arm/arm_arm64.go": cgo % "arm", "arm/arm.go": "package arm\n"},
              1, "synth/arm\n" + error % "arm64"),
             ("another system", {"mac/mac_darwin.go": cgo % "mac", "mac/mac.go": "package mac\n"}, 0, ""),
+            # Not released: no test runs in a release build.
+            ("only a test", {"tested/tested.go": "package tested\n",
+                             "tested/tested_test.go": 'package tested\n\nimport _ "plugin"\n'}, 0, ""),
             ("a package that is not Go", {"broken/broken.go": "no Go here\n"}, None, None),
         ):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
-                write_module(directory, {}, dict(net, **files))
+                write_module(directory, {}, dict(listed, **files))
                 done = subprocess.run(["bash", "-e", "-c", script], cwd=directory,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 if status is None:

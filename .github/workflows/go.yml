@@ -122,19 +122,21 @@ jobs:
       # Those builds do not see every package that needs cgo. With cgo off,
       # "./..." leaves out a package whose files all need it, and a package
       # may come with a second set of files for that case that builds and
-      # then fails when it runs, as the SQLite driver mattn/go-sqlite3 does.
-      # So this step fails when any package of the module, or any that one of
-      # them imports outside a test, has a file that uses cgo on linux/amd64
-      # or linux/arm64. The standard library may: net and os/user have a full
-      # second version without it.
-      - name: Only the standard library uses cgo
+      # then fails when it runs, as the SQLite driver mattn/go-sqlite3 and the
+      # standard library's own package plugin do. So this step fails when any
+      # package of the module, or any that one of them imports outside a test,
+      # has a file that uses cgo on linux/amd64 or linux/arm64 and is not one
+      # of three packages of the standard library: net and os/user have a
+      # second version that works without cgo, and a build without cgo does
+      # not need runtime/cgo.
+      - name: Only net, os/user and runtime/cgo use cgo
         run: |
           set -euo pipefail
           for arch in amd64 arm64; do
-            cgo="$(CGO_ENABLED=1 GOOS=linux GOARCH="$arch" go list -deps -f '{{if and .CgoFiles (not .Standard)}}{{.ImportPath}}{{end}}' ./...)"
+            cgo="$(CGO_ENABLED=1 GOOS=linux GOARCH="$arch" go list -deps -f '{{if and .CgoFiles (not (eq .ImportPath "net" "os/user" "runtime/cgo"))}}{{.ImportPath}}{{end}}' ./...)"
             if [ -n "$cgo" ]; then
               printf '%s\n' "$cgo"
-              echo "::error::the packages above use cgo on linux/$arch, and every release build has cgo off"
+              echo "::error::the packages above use cgo on linux/$arch and are not on the list of this step; every release build has cgo off"
               exit 1
             fi
           done
