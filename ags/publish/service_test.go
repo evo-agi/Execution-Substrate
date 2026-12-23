@@ -34,6 +34,12 @@ func (f failingSigner) SignDetached([]byte) (string, error) { return "", f.err }
 func (failingSigner) Algorithm() string                     { return "ed25519" }
 func (failingSigner) KeyID() string                         { return "ags-test-signer" }
 
+type failingTransport struct{}
+
+func (failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("registry unreachable")
+}
+
 type capturedPublish struct {
 	result               PublishResult
 	uploaded             map[string][]byte
@@ -92,6 +98,27 @@ func publishCaptured(t *testing.T, caller CallerIdentity, request PublishRequest
 	defer mu.Unlock()
 	capture.result = result
 	return capture, publishErr
+}
+
+// publishWithHandler publishes validPublishRequest to a registry running handler.
+func publishWithHandler(t *testing.T, handler http.Handler) (PublishResult, *Error) {
+	t.Helper()
+	registry := httptest.NewServer(handler)
+	t.Cleanup(registry.Close)
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := sign.NewEd25519Signer("ags-test-signer", hex.EncodeToString(privateKey), hex.EncodeToString(publicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseURL, err := url.Parse(registry.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := Service{arsClient: &dependencyClient{baseURL: baseURL, client: registry.Client()}, signer: signer}
+	return service.Publish(context.Background(), operatorTestCaller(), validPublishRequest())
 }
 
 func operatorTestCaller() CallerIdentity {
@@ -251,6 +278,184 @@ func TestPublishReportsSigningFailureAs500PublishFailed(t *testing.T) {
 	}
 }
 
+// checkReady answers false for an unreachable registry, a status other than
+// 200 (even with a healthy body) and an answer cut off before its end.
+func TestReadinessCheckRefusesUnreachableNon200AndCutAnswer(t *testing.T) {
+	healthy := `{"status":"healthy","ready":true}`
+	for _, tc := range []struct {
+		name      string
+		transport http.RoundTripper
+	}{
+		{"unreachable registry", failingTransport{}},
+		{"another status than 200", &answeringTransport{statuses: map[string]int{"GET /health": http.StatusServiceUnavailable}, answered: "GET /health", body: newEndlessAnswer(healthy, len(healthy))}},
+		{"answer cut off", &cutTransport{body: &cutAnswer{content: strings.NewReader(healthy), err: io.ErrUnexpectedEOF}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := Service{
+				arsClient: &dependencyClient{baseURL: mustParseURL(t, "https://registry.invalid"), client: &http.Client{Timeout: time.Minute, Transport: tc.transport}},
+				signer:    failingSigner{},
+			}
+			if service.Health(context.Background()).ArtifactRegistryHealthy {
+				t.Fatal("readiness check reports the registry ready")
+			}
+		})
+	}
+}
+
+// Each Health field reports both values: the registry ready or not, and the
+// signer ready or not.
+func TestHealthReportsEachFieldWhenReadyOrNot(t *testing.T) {
+	healthy := `{"status":"healthy","ready":true}`
+	transport := func(status int) http.RoundTripper {
+		return &answeringTransport{statuses: map[string]int{"GET /health": status}, answered: "GET /health", body: newEndlessAnswer(healthy, len(healthy))}
+	}
+	for _, tc := range []struct {
+		name      string
+		transport http.RoundTripper
+		signer    sign.Signer
+		want      HealthSnapshot
+	}{
+		{"registry and signer ready", transport(http.StatusOK), failingSigner{}, HealthSnapshot{ArtifactRegistryHealthy: true, SignerReady: true}},
+		{"registry not ready, signer ready", transport(http.StatusServiceUnavailable), failingSigner{}, HealthSnapshot{ArtifactRegistryHealthy: false, SignerReady: true}},
+		{"registry ready, signer not ready", transport(http.StatusOK), nil, HealthSnapshot{ArtifactRegistryHealthy: true, SignerReady: false}},
+		{"neither ready", transport(http.StatusServiceUnavailable), nil, HealthSnapshot{ArtifactRegistryHealthy: false, SignerReady: false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := Service{
+				arsClient: &dependencyClient{baseURL: mustParseURL(t, "https://registry.invalid"), client: &http.Client{Timeout: time.Minute, Transport: tc.transport}},
+				signer:    tc.signer,
+			}
+			if got := service.Health(context.Background()); got != tc.want {
+				t.Fatalf("Health = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A registration whose connection breaks before an answer or part-way
+// through it is an unavailable registry, naming the registration step, and
+// publishes nothing.
+func TestRegistrationConnectionBreakIsUnavailableNotPublished(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		partial string
+	}{
+		{"before the answer", ""},
+		{"in the middle of the answer", "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buffer := captureLog(t)
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/artifacts:register" {
+					w.WriteHeader(http.StatusCreated)
+					return
+				}
+				conn, buffered, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Errorf("hijack: %v", err)
+					return
+				}
+				if tc.partial != "" {
+					if _, err := buffered.WriteString(tc.partial); err != nil {
+						t.Errorf("write partial answer: %v", err)
+					}
+					if err := buffered.Flush(); err != nil {
+						t.Errorf("flush partial answer: %v", err)
+					}
+				}
+				_ = conn.Close()
+			})
+			result, publishErr := publishWithHandler(t, handler)
+			if result.Published || publishErr == nil || publishErr.Status != http.StatusServiceUnavailable || publishErr.Code != "artifact_registry_unavailable" ||
+				!strings.HasPrefix(publishErr.Message, "the artifact registry did not answer the registration of discovery record sha256:") ||
+				!strings.HasSuffix(publishErr.Message, "; publish again once the artifact registry is reachable") {
+				t.Fatalf("result %+v error %+v", result, publishErr)
+			}
+			events := registryFailureEvents(t, buffer)
+			if len(events) != 1 {
+				t.Fatalf("logged %d artifact_registry_failure events, want 1: %q", len(events), buffer.String())
+			}
+			operation, _ := events[0]["operation"].(string)
+			if !strings.HasPrefix(operation, "the registration of discovery record sha256:") || events[0]["error"] == nil {
+				t.Fatalf("logged %v, want one event naming the registration step and the transport error", events)
+			}
+		})
+	}
+}
+
+// The default registry-unavailable error tells the caller nothing about the
+// address, path or key in the cause, and logs the cause.
+func TestUnavailableRegistryDefaultErrorHidesDetailsAndLogsCause(t *testing.T) {
+	buffer := captureLog(t)
+	cause := errors.New("dial tcp 192.0.2.10:8443 failed: open /etc/ags/tls/client-key.pem: permission denied")
+	publishErr := registryUnavailable(context.Background(), cause)
+	const want = "AGS could not send its request to the artifact registry; publish again once the artifact registry is reachable"
+	if publishErr == nil || publishErr.Status != http.StatusServiceUnavailable || publishErr.Code != "artifact_registry_unavailable" || publishErr.Message != want {
+		t.Fatalf("registryUnavailable = %+v, want 503 artifact_registry_unavailable with the default text", publishErr)
+	}
+	for _, leak := range []string{"192.0.2.10", "8443", "/etc/ags", "client-key.pem"} {
+		if strings.Contains(publishErr.Message, leak) {
+			t.Fatalf("caller message %q carries %q", publishErr.Message, leak)
+		}
+	}
+	events := registryFailureEvents(t, buffer)
+	if len(events) != 1 || events[0]["operation"] != nil || events[0]["status"] != nil {
+		t.Fatalf("logged %v, want one event with no operation or status", events)
+	}
+	logged, _ := events[0]["error"].(string)
+	if !strings.Contains(logged, "192.0.2.10:8443") || !strings.Contains(logged, "/etc/ags/tls/client-key.pem") {
+		t.Fatalf("logged error %q does not name the cause %q", logged, cause)
+	}
+}
+
+// Lists that are missing and lists sent empty keep their shape in the stored
+// manifest and evidence (null versus [], mount_targets omitted, policy
+// decisions []), while the signed claims normalize both to [].
+func TestMissingAndEmptyListsInStoredAndSignedEvidence(t *testing.T) {
+	omitted := validPublishRequest()
+	omitted.Admission.Runtime = RuntimeInterface{}
+	omitted.Publication.PolicyDecisions = nil
+	explicit := validPublishRequest()
+	explicit.Admission.Runtime = RuntimeInterface{EnvironmentVariables: []string{}, RequiredCapabilities: []string{}, MountTargets: []string{}}
+	explicit.Publication.PolicyDecisions = []PolicyDecision{}
+	var signed [2]string
+	for i, tc := range []struct {
+		request PublishRequest
+		lists   string
+	}{
+		{omitted, `"environment_variables":null,"required_capabilities":null`},
+		{explicit, `"environment_variables":[],"required_capabilities":[]`},
+	} {
+		capture, publishErr := publishCaptured(t, operatorTestCaller(), tc.request, nil, http.StatusCreated, http.StatusCreated)
+		if publishErr != nil {
+			t.Fatalf("publish = %+v", publishErr)
+		}
+		raw := capture.uploaded[capture.result.EvidenceDigest]
+		if !strings.Contains(string(raw), tc.lists) || !strings.Contains(string(raw), `"policy_decisions":[]`) || strings.Contains(string(raw), "mount_targets") {
+			t.Fatalf("stored evidence = %s, want %s, policy_decisions [] and no mount_targets", raw, tc.lists)
+		}
+		manifest := capture.uploaded[capture.result.ManifestDigest]
+		if !strings.Contains(string(manifest), tc.lists) || strings.Contains(string(manifest), "mount_targets") {
+			t.Fatalf("manifest = %s, want %s and no mount_targets", manifest, tc.lists)
+		}
+		var record evidence.ArtifactEvidence
+		if err := json.Unmarshal(raw, &record); err != nil {
+			t.Fatal(err)
+		}
+		canonical, err := record.CanonicalBytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		signed[i] = string(canonical)
+		if !strings.Contains(signed[i], `"environment_variables":[],"required_capabilities":[]`) || !strings.Contains(signed[i], `"policy_decisions":[]`) || strings.Contains(signed[i], "mount_targets") {
+			t.Fatalf("signed claims = %s, want [] for empty lists and no mount_targets", signed[i])
+		}
+	}
+	if signed[0] != signed[1] {
+		t.Fatalf("signed claims differ:\nmissing %s\nempty   %s", signed[0], signed[1])
+	}
+}
+
 func writeTestClientCertificate(t *testing.T) (certFile, keyFile string) {
 	t.Helper()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
@@ -299,18 +504,48 @@ func TestNewServiceBuildsItsRegistryClientAndRefusesBadSetup(t *testing.T) {
 	if service.arsClient.client.Timeout != 7*time.Second || tlsConfig.MinVersion != tls.VersionTLS12 || tlsConfig.ServerName != "server.ars.test" || len(tlsConfig.Certificates) != 1 || tlsConfig.RootCAs == nil || service.signer == nil {
 		t.Fatalf("timeout %v, TLS %+v, signer %v", service.arsClient.client.Timeout, tlsConfig, service.signer)
 	}
-	cfg := testServiceConfig(t, certFile, keyFile)
-	cfg.Dependencies.ArtifactRegistry.ClientCertFile = filepath.Join(t.TempDir(), "missing.pem")
-	if _, err := NewService(cfg); err == nil || !strings.Contains(err.Error(), "load client certificate") {
-		t.Fatalf("NewService with a missing certificate = %v", err)
-	}
-	cfg = testServiceConfig(t, certFile, keyFile)
-	_, other, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Signer.PublicKeyHex = hex.EncodeToString(other.Public().(ed25519.PublicKey))
-	if _, err := NewService(cfg); err == nil || !strings.Contains(err.Error(), "does not match private key") {
-		t.Fatalf("NewService with mismatched keys = %v", err)
+	for _, tc := range []struct {
+		name string
+		want string
+		edit func(*config.Config)
+	}{
+		{"invalid config", "http.bind_address is required", func(c *config.Config) { c.HTTP.BindAddress = " " }},
+		{"missing client certificate", "load client certificate", func(c *config.Config) {
+			c.Dependencies.ArtifactRegistry.ClientCertFile = filepath.Join(t.TempDir(), "missing.pem")
+		}},
+		{"missing root CA", "read root ca", func(c *config.Config) {
+			c.Dependencies.ArtifactRegistry.RootCAFile = filepath.Join(t.TempDir(), "missing.pem")
+		}},
+		{"empty root CA", "append root ca", func(c *config.Config) {
+			path := filepath.Join(t.TempDir(), "empty.pem")
+			if err := os.WriteFile(path, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			c.Dependencies.ArtifactRegistry.RootCAFile = path
+		}},
+		{"root CA holds no certificate", "append root ca", func(c *config.Config) {
+			path := filepath.Join(t.TempDir(), "no-cert.pem")
+			if err := os.WriteFile(path, []byte("-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			c.Dependencies.ArtifactRegistry.RootCAFile = path
+		}},
+		{"mismatched signer keys", "does not match private key", func(c *config.Config) {
+			_, other, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Signer.PublicKeyHex = hex.EncodeToString(other.Public().(ed25519.PublicKey))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testServiceConfig(t, certFile, keyFile)
+			tc.edit(&cfg)
+			broken, err := NewService(cfg)
+			if broken != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("NewService = %v, %v; want no service and an error containing %q", broken, err, tc.want)
+			}
+			t.Logf("%s: %v", tc.name, err)
+		})
 	}
 }
