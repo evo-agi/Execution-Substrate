@@ -35,7 +35,7 @@ status_stderr="$(mktemp)"
 logs_stderr="$(mktemp)"
 cancel_path=""
 cancel_stderr=""
-trap 'rm -f "${status_path}" "${logs_path}" "${status_stderr}" "${logs_stderr}" "${cancel_path}" "${cancel_stderr}"' EXIT
+trap 'trap "" INT TERM HUP PIPE; rm -f "${status_path}" "${logs_path}" "${status_stderr}" "${logs_stderr}" "${cancel_path}" "${cancel_stderr}"; client_cleanup_request_status_files' EXIT
 
 status_url="${ES_URL}/v1/executions/${RUN_ID}/status"
 logs_url="${ES_URL}/v1/executions/${RUN_ID}/logs"
