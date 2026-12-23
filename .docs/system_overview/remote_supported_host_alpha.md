@@ -5027,20 +5027,22 @@ while they run. A rotation's `rollback` puts its backup back only over the
 configs that rotation wrote or replaced, so it refuses after an `allow` or a
 `revoke`: roll a rotation back before changing user identities.
 
-### AGS upgrade interaction
+### Service upgrade interaction
 
-The AGS upgrade (`scripts/remote_alpha_upgrade_service.sh`, section "Remote AGS
-Upgrade") is how the box gets an AGS that has the binding `allow` writes. It
-writes `ags.json` too, but changes only the allowlist entry `operator`,
-which AGS builds since ES PR #38 refuse, to `operator/local`, so the `user`
-binding and the `user/` allowlist entries come through it unchanged. Its
-`apply` and `rollback` hold the helper's lock for their whole run, from
-before their first read of `ags.json`, and refuse while another run holds
-it; the helper refuses while they run. Its `rollback` puts its backup back
-only over the `ags.json` and AGS binary that upgrade wrote or replaced, so
-it refuses after an `allow` or a `revoke`: the older AGS it would bring
-back refuses the binding at its start. Roll an AGS upgrade back before
-changing user identities.
+The service upgrade (`scripts/remote_alpha_upgrade_service.sh`, section
+"Remote Service Upgrade") with `--service ags` is how the box gets an AGS
+that has the binding `allow` writes. It writes `ags.json` too, but changes
+only the allowlist entry `operator`, which AGS builds since ES PR #38
+refuse, to `operator/local`, so the `user` binding and the `user/`
+allowlist entries come through it unchanged. Its `apply` and `rollback`
+hold the helper's lock for their whole run, for each service, from before
+their first read of the config, and refuse while another run holds it; the
+helper refuses while they run. The AGS upgrade's `rollback` puts its backup
+back only over the `ags.json` and AGS binary that upgrade wrote or
+replaced, so it refuses after an `allow` or a `revoke`: the older AGS it
+would bring back refuses the binding at its start. Roll an AGS upgrade back
+before changing user identities. ARS's and EGS's upgrades write no file the
+helper writes.
 
 ### Network grants for user callers
 
@@ -5759,7 +5761,8 @@ An ARS built from the current tree also needs `storage.runtime_dir`, which
 this step neither sets nor gives a directory for; the box's ARS upgrade adds
 it to `ars.json`, and the directory in its own drop-in, as
 `.docs/system_overview/configuration.md` describes at the end of its list of
-this step's inputs.
+this step's inputs. That upgrade is `scripts/remote_alpha_upgrade_service.sh`
+with `--service ars` (section "Remote Service Upgrade").
 
 `Current invariant`: after the first run the ars account owns its state tree,
 so a rerun must not follow names in it (whole-trunk red-team RT-1,
@@ -6338,18 +6341,18 @@ the box builds nothing:
 
 - The stage step runs the clone's own
   `remote_alpha_deploy_es_binaries_build.py build --out <upload>/payload
-  --commit <HEAD> --go <the go on PATH> --scripts`, unprivileged. Its build is the AGS
-  upgrade's hermetic build, with the AGS upgrade's build inputs block and
-  go build info block word for word (section "Remote AGS Upgrade";
+  --commit <HEAD> --go <the go on PATH> --scripts`, unprivileged. Its build is the service
+  upgrade's hermetic build, with the service upgrade's build inputs block and
+  go build info block word for word (section "Remote Service Upgrade";
   `TestAGSAndESUpgradesCheckTheBuildInputsAlike` holds the deployment's
-  build, the AGS upgrade's and the ES upgrade's together): go and git work
+  build, the service upgrade's and the ES upgrade's together): go and git work
   only in a new build root of its own, with a new clone of the commit, new
   Go folders and an empty `HOME`; modules come only as the commit's
   `go.sum` pins them; and the build judges what still comes from outside
   the root (the go program, `GOROOT`, `/usr/bin`, `/bin`, `git`, the
   temporary folder, the clone's `.git` and the payload folder's place)
   before go builds, every folder and link on the way to each, and on macOS
-  their volumes (section "Remote AGS Upgrade"). It builds `./cmd/es`, `./cmd/es-runtime-support` and
+  their volumes (section "Remote Service Upgrade"). It builds `./cmd/es`, `./cmd/es-runtime-support` and
   the three config checks with `go build -trimpath -buildvcs=true` and
   `go1.26.12`, and each binary's own Go build info must name a clean
   `go1.26.12` build of its package at the commit with exactly the build's
@@ -6400,7 +6403,7 @@ the box builds nothing:
   it no longer builds a payload as root from a tree that holds the sources,
   with whatever `go` and environment root had.
 - Tests. `scripts/remote_alpha_deploy_es_binaries_build_test.go` runs the
-  build against a throwaway git repository with the AGS upgrade's fake `go`
+  build against a throwaway git repository with the service upgrade's fake `go`
   and fixture: the payload and its provenance, also into the clone's
   ignored output folder past untracked files, which the build leaves as
   they were; go building each package once into the build root from its
@@ -8165,7 +8168,7 @@ Operator interface:
   `<sha>`, its package, `go1.26.12` and `vcs.modified=false` and carries
   exactly the build's settings, and writes them, mode `0755`, and
   `provenance.json` with their SHA-256 into the new folder. The build is
-  the AGS upgrade's hermetic build (section "Remote AGS Upgrade"), by the
+  the service upgrade's hermetic build (section "Remote Service Upgrade"), by the
   same rules and the same code (the ES binary deployment's build carries it
   too, and a test holds the three copies together): go and git
   work only in a new build root of their own, with a new clone of the
@@ -8231,8 +8234,8 @@ binary deployment ("Remote ES Binary Deployment Surface").
   running anything), a clean `go1.26.12` build of its package
   (`execution-substrate/cmd/es` or `execution-substrate/cmd/es-runtime-support`)
   at the commit (`vcs.revision=<commit>`, `vcs.modified=false`), or does not
-  carry exactly the build settings `build` writes, each once: the AGS
-  upgrade's list (section "Remote AGS Upgrade"), checked by the same code. A
+  carry exactly the build settings `build` writes, each once: the service
+  upgrade's list (section "Remote Service Upgrade"), checked by the same code. A
   test keeps that reader in agreement with `go version -m`. `apply` repeats the check and installs copies with the
   same SHA-256. `esconfigcheck` is bound by its owner and SHA-256 only, since the
   upgrade runs it and does not install it
@@ -8627,9 +8630,9 @@ writing it. The lock ends with the process, also on a `SIGKILL`.
 `apply` and `rollback` also hold the user identity helper's lock
 (`/run/execution-substrate-remote-alpha-user-identity.lock`, section
 "Remote Alpha User Caller Identities") for their whole run, from before
-their first read of a config: that helper, the ES upgrade, the AGS upgrade
-and the recovery reissue write `ags.json` or `es.json` too and take the same
-lock. While
+their first read of a config: that helper, the ES upgrade, the service
+upgrade and the recovery reissue write `ags.json` or `es.json` too and take
+the same lock. While
 another run holds it, `apply` and `rollback` refuse before they read a
 config or a backup, and change nothing; a second `apply` or `rollback` of
 this rotation is refused on this lock first. An `apply` that fails after it
@@ -8813,23 +8816,57 @@ published before the rotation publishes and prepares again after it, a
 record sealed with the old AGS key is refused, ES refuses an EGS still on
 its old key, and a rollback brings back the old keys and the old index.
 
-## Remote AGS Upgrade
+## Remote Service Upgrade
 
-`Bounded slice rule`: moves the Remote Alpha box's AGS to a build of one
-named commit, made on the box, with a backup and an exact rollback. The user
-identity helper's `allow` writes `security.namespace_issuers` (section
-"Remote Alpha User Caller Identities"), which AGS builds older than that
-helper refuse at startup, and the box's AGS is such a build (a build of April
-2026, read-only inventory of 2026-12-04); no other tool installs AGS. AGS
-builds since ES PR #38 refuse an allowlist entry with one path segment
-(`internal/callerallowlist`), and the box's `ags.json` lists `operator`. The
-only operator identity the box issues is `operator/local`, the identity ES
-already allows and the one `healthcheck.env` uses, so the upgrade moves that
-entry to `operator/local` in the same step. The older build accepts
-`operator/local` too. The upgrade changes only the AGS binary
-(`/usr/local/lib/execution-substrate/bin/ags`) and, when it lists
-`operator`, `ags.json`; it does not change a unit file, TLS material, a
-client CA file, or another service's binary or config.
+`Bounded slice rule`: moves one of the Remote Alpha box's ARS, AGS and EGS to
+a build of one named commit, made on the box, with a backup and an exact
+rollback. One run moves the one service that `--service` names (`ars`, `ags`
+or `egs`), with a payload, a backup and a rollback of its own; ES has its own
+upgrade (section "Remote ES Upgrade And Nomad HTTPS"). Besides the binary
+(`/usr/local/lib/execution-substrate/bin/<service>`) a run changes only what
+a build of the commit does not start without:
+
+| Service | `/etc/execution-substrate/<service>.json` | Unit |
+| --- | --- | --- |
+| `ars` | `operator` becomes `operator/local`; `storage.runtime_dir` `/run/ars` is added | the drop-in `/etc/systemd/system/ars.service.d/20-runtime-directory.conf` is added |
+| `ags` | `operator` becomes `operator/local` | not changed |
+| `egs` | not changed | not changed |
+
+It does not change another service's binary or config, TLS material or a
+client CA file.
+
+- AGS: the user identity helper's `allow` writes
+  `security.namespace_issuers` (section "Remote Alpha User Caller
+  Identities"), which AGS builds older than that helper refuse at startup, and
+  the box's AGS was such a build (a build of April 2026, read-only inventory
+  of 2026-12-04).
+- The allowlist entry: ARS and AGS builds since ES PR #38 refuse an
+  allowlist entry with one path segment (`internal/callerallowlist`), and the
+  box's `ars.json` and `ags.json` list `operator`. The only operator identity
+  the box issues is `operator/local`, the identity ES already allows and the
+  one `healthcheck.env` uses, so the upgrade moves that entry to
+  `operator/local` in the same step. The older builds accept
+  `operator/local` too.
+- ARS's runtime directory: ARS builds since ES PR #117 record a failed sync
+  in `storage.runtime_dir` (`.docs/system_overview/contracts.md`, section 6)
+  and do not start without it, while older builds refuse the field as unknown.
+  The drop-in has systemd create that directory:
+
+  ```ini
+  [Service]
+  RuntimeDirectory=ars
+  RuntimeDirectoryMode=0700
+  RuntimeDirectoryPreserve=yes
+  ```
+
+  Neither ARS build starts with the other's `ars.json`, so the binary and
+  `ars.json` change together, in one run, and go back together.
+- EGS: ES builds since ES PR #109 read the trust lists from EGS's
+  `GET /v2/trust-model` (`.docs/system_overview/contracts.md`, section 8) and
+  do not start on an EGS without that route, and the box's EGS is older than
+  it. An upgraded EGS still serves the older route, so the ES that runs keeps
+  working: upgrade EGS before ES. The other way round, roll ES back before
+  EGS: an EGS older than that route leaves a newer ES without trust lists.
 
 Scripts:
 
@@ -8845,19 +8882,19 @@ user owns passes, and root later runs what it builds.
 
 Operator interface:
 
-- `scripts/remote_alpha_upgrade_service.sh build --service ags --out <dir> --commit <sha>`,
+- `scripts/remote_alpha_upgrade_service.sh build --service <service> --out <dir> --commit <sha>`,
   unprivileged, on the box, from a clone whose `HEAD` is the commit and
   whose tracked files are the commit's (its untracked and ignored files do
-  not matter, since they never reach go). It builds `./cmd/ags` and
-  `./scripts/internal/agsconfigcheck` with `go build -trimpath
+  not matter, since they never reach go). It builds `./cmd/<service>` and
+  `./scripts/internal/<service>configcheck` with `go build -trimpath
   -buildvcs=true` and the box's Go (`/usr/local/go/bin/go`; `--go` names
   another), which must be `go1.26.12`, and writes them and `provenance.json`
   into a new folder outside the clone (schema
-  `execution-substrate.remote-alpha.ags-upgrade-payload.v1`: the commit, the
-  Go version, `vcs_modified: false`, each file's SHA-256 and the time). Each
-  binary's own Go build info must name the commit, its package, `go1.26.12`
-  and `vcs.modified=false`, and carry exactly the build settings such a
-  build writes (below).
+  `execution-substrate.remote-alpha.<service>-upgrade-payload.v1`: the commit,
+  the Go version, `vcs_modified: false`, each file's SHA-256 and the time).
+  Each binary's own Go build info must name the commit, its package,
+  `go1.26.12` and `vcs.modified=false`, and carry exactly the build settings
+  such a build writes (below).
 - The build is hermetic by construction. go and git work only in a new
   folder of the build's own, the build root, which `build` makes in the
   temporary folder (`TMPDIR`, or `/tmp`) with mode `0700` and removes when it
@@ -8974,20 +9011,21 @@ Operator interface:
   dynamic loader. go's builds run with umask `077`.
 - Root then takes the clone and the payload (`chown -R root:root`,
   `chmod -R go-w`), in folders only root can change.
-- `sudo scripts/remote_alpha_upgrade_service.sh check --service ags --payload <dir> --commit <sha>`
+- `sudo scripts/remote_alpha_upgrade_service.sh check --service <service> --payload <dir> --commit <sha>`
   changes nothing: it writes only the two folders of the config check
   (below), and removes them before it ends. It prints a JSON report (schema
-  `execution-substrate.remote-alpha.ags-upgrade.v1`) with the installed
+  `execution-substrate.remote-alpha.<service>-upgrade.v1`) with the installed
   build (Go version, revision and SHA-256), the payload's SHA-256s, the
-  payload's `agsconfigcheck` verdicts on the live `ags.json` and on the one
-  `apply` would write, AGS's state and answer, every change `apply` would
-  make (the binary, from which commit to which, and each allowlist entry it
-  moves), and the problems. It exits 1 with nothing changed when there is
-  one; otherwise the result is `ready`, or `nothing to do` when the binary is
-  the payload's and no entry moves.
-- `sudo scripts/remote_alpha_upgrade_service.sh apply --service ags --payload <dir> --commit <sha>`
+  verdicts of the payload's config checker on the live config and on the one
+  `apply` would write, the service's state and answer and those of the
+  services that ask it, every change `apply` would make (the binary, from
+  which commit to which, each allowlist entry it moves, the field and the
+  drop-in it adds), and the problems. It exits 1 with nothing changed when
+  there is one; otherwise the result is `ready`, or `nothing to do` when the
+  binary is the payload's and nothing else changes.
+- `sudo scripts/remote_alpha_upgrade_service.sh apply --service <service> --payload <dir> --commit <sha>`
   runs the same checks, then the steps below.
-- `sudo scripts/remote_alpha_upgrade_service.sh rollback --service ags --backup-dir <dir>`
+- `sudo scripts/remote_alpha_upgrade_service.sh rollback --service <service> --backup-dir <dir>`
   puts a backup back.
 
 Run `apply` under `systemd-run`, as for the rotation, with `-p
@@ -8998,14 +9036,14 @@ The payload is read once, verified, and installed from the bytes verified:
 its path must be absolute without symbolic links, every folder above it
 root's and writable by neither its group nor others unless it has the
 sticky bit, and the folder root:root, writable by neither group nor others,
-holding exactly `provenance.json`, `ags` and `agsconfigcheck`, each a
+holding exactly `provenance.json`, `<service>` and `<service>configcheck`, each a
 regular file root:root with one link that neither group nor others can
 write. `provenance.json` must have exactly its six fields, the named commit,
 `go1.26.12` and `vcs_modified: false`, and each file's SHA-256 must match it.
-The AGS binary's own Go build info, read from its `.go.buildinfo` section
+The service binary's own Go build info, read from its `.go.buildinfo` section
 without running it as `go version -m` reads it (a test holds the two
 together), must name a clean `go1.26.12` build of
-`execution-substrate/cmd/ags` at the commit, and carry exactly the build
+`execution-substrate/cmd/<service>` at the commit, and carry exactly the build
 settings that `build` writes, each once: `-buildmode=exe`, `-compiler=gc`,
 `-trimpath=true`, `CGO_ENABLED=0`, `GOARCH=amd64`, `GOOS=linux`,
 `GOAMD64=v1`, `vcs=git`, `vcs.revision`, `vcs.time` and
@@ -9014,10 +9052,10 @@ settings that `build` writes, each once: `-buildmode=exe`, `-compiler=gc`,
 `GOAMD64`, changes what runs while the rest of the build info still names
 a clean build of the commit, so `build`, `check` and `apply` refuse it.
 
-Whoever runs `build` is trusted with AGS itself. Root installs the binary
-that account's build made, and `check` and `apply` run the payload's
-`agsconfigcheck` as `ags`, which can read AGS's private signing key, as
-AGS itself can. The checks above guard against accidents and against other
+Whoever runs `build` is trusted with the service itself. Root installs the
+binary that account's build made, and `check` and `apply` run the payload's
+config checker as the service's account, which can read AGS's and EGS's
+private signing key, as each service itself can. The checks above guard against accidents and against other
 accounts (a `go.work` or go env file another account planted, a Go
 toolchain, temporary folder or checkout another account can change, a Go
 cache or module cache of the caller's, which the build does not use, a
@@ -9025,108 +9063,166 @@ module whose bytes the commit's `go.sum` does not pin, a git setting in a
 file another account could change, a payload another account can change,
 a build of another commit or of a modified checkout);
 they do not guard against the builder, who can make a payload
-that passes them. So build only as an account trusted with AGS and its
-signing key, from a clone of a reviewed commit, and run `check` and `apply`
+that passes them. So build only as an account trusted with the service and
+its signing key, from a clone of a reviewed commit, and run `check` and `apply`
 only on such a payload.
 
-The payload's `agsconfigcheck` calls AGS's own `config.Load` and nothing
-else (a test keeps it that thin). `check` and `apply` run it on the config
-`apply` would write and on the live `ags.json` as AGS's account (`ags`, with
-no other groups), never as root, so no code of the payload runs as root.
-Each goes into a new root:ags `0750` folder, removed at once: the config it
-judges (`0640` root:ags) under `/run`, a memory file system on the box, and
-the checker (`0750` root:ags) under `/usr/local/lib/execution-substrate`, on
-the file system AGS itself runs from, since `/run` may not allow running
-programs (Ubuntu mounts it `noexec`). `ags.json` holds AGS's private signing
-key, so the backup holds the only copy written to disk. `check` and `apply` refuse when
-the payload's AGS would refuse the config `apply` would write. A `SIGKILL`
-or a crash during the config check leaves both folders
-(`execution-substrate-ags-upgrade-check.<random>` under `/run` and under
+The payload's config checker calls the service's own `config.Load` and
+nothing else (a test keeps each that thin). `check` and `apply` run it on the
+config `apply` would write and on the live one as the service's account
+(`ars`, `ags` or `egs`, with no other groups), never as root, so no code of
+the payload runs as root. Each goes into a new root:<service> `0750` folder,
+removed at once: the config it judges (`0640` root:<service>) under `/run`, a
+memory file system on the box, and the checker (`0750` root:<service>) under
+`/usr/local/lib/execution-substrate`, on the file system the service itself
+runs from, since `/run` may not allow running programs (Ubuntu mounts it
+`noexec`). `ags.json` and `egs.json` hold a private signing key, so the backup
+holds the only copy written to disk. `check` and `apply` refuse when the
+payload's build would refuse the config `apply` would write. A `SIGKILL` or a
+crash during the config check leaves both folders
+(`execution-substrate-<service>-upgrade-check.<random>` under `/run` and under
 `/usr/local/lib/execution-substrate`) in place, and `check` does not name
-them: the one under `/run` keeps a copy of AGS's private key, readable by
-root and the group `ags` as `ags.json` is, until the next reboot. Remove
-both with `rm -r` once no `check` or `apply` runs.
+them: the one under `/run` keeps a copy of the config, with AGS's or EGS's
+private key, readable by root and the service's group as the config is, until
+the next reboot. Remove both with `rm -r` once no `check` or `apply` runs.
 
-`ags.json` is read as strictly as the rotation reads the configs (a key that
+The config is read as strictly as the rotation reads the configs (a key that
 is not ASCII, keys that differ only in letter case, a repeated key, `NaN`
 or `Infinity`, bytes that are not UTF-8, deeper nesting than a config has,
 half a UTF-16 surrogate pair, or a number too large for a 64-bit float are
-refused). Each entry `operator` of `authorization.allowed_spiffe_path_prefixes`
-becomes `operator/local`. An entry is then dropped when an earlier entry
-already holds its value and a move made one of the two; the first stays.
-Repeats that no move takes part in stay as they are (AGS accepts them).
-Nothing else changes and the key order is kept. An `ags.json`
-without the entry is not written at all.
+refused). In `ars.json` and `ags.json` each entry `operator` of
+`authorization.allowed_spiffe_path_prefixes` becomes `operator/local`. An
+entry is then dropped when an earlier entry already holds its value and a move
+made one of the two; the first stays. Repeats that no move takes part in stay
+as they are (the services accept them). `ars.json` gets
+`"runtime_dir": "/run/ars"` as the last field of `storage` when `storage` has
+no such field; one with another value, or spelled in another letter case, is
+refused, since the drop-in creates `/run/ars` only. Nothing else changes and
+the key order is kept. A config that needs no change is not written at all.
 
 `check` and `apply` refuse a host where:
 
 - a folder from `/` down to `/etc/execution-substrate`,
-  `/usr/local/lib/execution-substrate/bin` or `/run` is not root's, is
-  writable by its group or others, or is not a folder; `ags.json` is not a
-  regular file `root:ags 0640` with one link; the AGS binary is not a
-  regular file `root:root 0755` with one link; or `healthcheck.env` is not a
-  regular file root owns with one link that neither its group nor others
-  can write;
+  `/usr/local/lib/execution-substrate/bin` or `/run`, or for ARS to
+  `/etc/systemd/system/ars.service.d` (which the ARS hardening step makes), is
+  not root's, is writable by its group or others, or is not a folder; the
+  config is not a regular file `root:<service> 0640` with one link; the
+  binary is not a regular file `root:root 0755` with one link; or
+  `healthcheck.env`, or for ARS and EGS `es.json`, is not a regular file root
+  owns with one link that neither its group nor others can write;
 - the installed binary is not, by its own Go build info, a build of
-  `execution-substrate/cmd/ags` from a clean checkout;
-- `ags.service` does not have exactly one `ExecStart`, whose program
-  (systemd's `path=`) is the binary and whose arguments are the binary and
-  `-config /etc/execution-substrate/ags.json`;
-- AGS's main process does not see, at the binary's path and at the
+  `execution-substrate/cmd/<service>` from a clean checkout;
+- the unit does not have exactly one `ExecStart`, whose program (systemd's
+  `path=`) is the binary and whose arguments are the binary and
+  `-config /etc/execution-substrate/<service>.json`;
+- the service's main process does not see, at the binary's path and at the
   config's, the very file the host has there, compared as the rotation
-  compares them, or AGS has no main process;
-- AGS is not active or does not answer `/health` as ready (HTTP 200 with
-  `"status": "healthy"` and `"ready": true`; AGS answers `/health` with 200
-  also while it is not ready), at the address `ags.json` names, with the
-  operator certificate of `healthcheck.env`;
+  compares them, or the service has no main process;
+- the service is not active or does not answer `/health` as ready (HTTP 200
+  with `"status": "healthy"` and `"ready": true`; each service answers
+  `/health` with 200 also while it is not ready), at the address its config
+  names. AGS is asked with the operator certificate of `healthcheck.env`. ARS
+  and EGS are asked as ES asks them: with the client certificate, the CA and
+  the server name of `dependencies.artifact_registry` or
+  `dependencies.execution_governance` in `es.json`. On the box each of the two
+  takes only callers of an internal CA of its own, which did not issue the
+  operator certificate, and its certificate names it, not its address;
 - the payload or the config check refuses (above);
-- an upgrade or a rollback did not finish, or a temporary file of one is
-  left next to the binary or the config, as for the rotation.
+- an upgrade or a rollback of the service did not finish, or a temporary file
+  of one is left next to a file it writes, as for the rotation.
+
+For ARS they also refuse a host where:
+
+- the drop-in is there but is not a regular file `root:root 0644` with one
+  link that holds exactly the four lines above;
+- systemd has not read the unit's files as they are on disk
+  (`NeedDaemonReload=yes`): `apply` has systemd read them again, which would
+  put into effect whatever else changed there;
+- the unit has a `RuntimeDirectory` without the drop-in, or with it other
+  values of the three settings than the drop-in's;
+- `/run/ars` is there but is not a folder `ars:ars 0700`;
+- ARS recorded a failed sync since the host started: `/run/ars/ars-sync-state`
+  holds anything but 4096 spaces (a missing or an empty record is none). Such
+  an ARS must not write before the host reboots, and an older build does not
+  read the record. Reboot the host first. The upgrade reads this record only,
+  not the markers ARS also leaves beside its blobs and its index.
 
 `apply` then:
 
 1. takes the user identity helper's lock before its first read, and, once
    `check`'s reading finds nothing wrong, the lock on
-   `/var/backups/execution-substrate-ags-upgrade`, and reads the backups
+   `/var/backups/execution-substrate-<service>-upgrade`, and reads the backups
    again under it;
-2. copies the binary and `ags.json`, as `check` read them, into a new
-   folder `/var/backups/execution-substrate-ags-upgrade/<UTC time>-<first
+2. copies the binary, the config and, for ARS, the drop-in, as `check` read
+   them, into a new folder
+   `/var/backups/execution-substrate-<service>-upgrade/<UTC time>-<first
    12 digits of the commit>` (`0700`; copies `0600`, with each one's
    SHA-256, owner and mode and the SHA-256 of what will replace it in
-   `manifest.json`). The folder is built under an `.incomplete-` name and
-   gets its final name only once every copy is on disk and both files still
-   hold what `check` read. The copy of `ags.json` holds AGS's private key;
-3. writes `ags.json` first, when an entry moves, then the binary, when it
-   differs, each in one rename with its owner and mode kept, after checking
-   once more that it still holds what `check` read, and reads it back.
-   `ags.json` goes first because the build that runs accepts
-   `operator/local` too, so a stop between the two writes leaves an AGS
-   that starts;
-4. restarts `ags` (a restart, not a start, as for the rotation);
-5. waits up to 60 seconds for AGS to be active and answer `/health` as
-   ready, then
-   compares the files AGS's main process sees with the host's again and
-   requires each file step 3 wrote to still hold those bytes; either
-   failing fails `apply`, which rolls back;
-6. prints the report and writes it as `summary.json` (`0600`) into the
+   `manifest.json`; a drop-in that was not there has no copy, and `null` for
+   its copy, SHA-256 and size). The folder is built under an `.incomplete-`
+   name and gets its final name only once every copy is on disk and every file
+   still holds what `check` read. The copy of `ags.json` or `egs.json` holds
+   the service's private key;
+3. writes what changes, each file in one rename with its owner and mode,
+   after checking once more that it still holds what `check` read, and reads
+   it back: for ARS the drop-in first, after which systemd reads the unit's
+   files again (`systemctl daemon-reload`) and must have exactly the three
+   settings in effect; then the config; then the binary. For AGS the config
+   goes before the binary because the build that runs accepts
+   `operator/local` too, so a stop between the two writes leaves an AGS that
+   starts. For ARS no order does that: a `SIGKILL`, a crash or a power loss
+   between the two writes leaves an ARS that keeps running until it stops and
+   then does not start, until `rollback` has put both back;
+4. restarts the service (a restart, not a start, as for the rotation);
+5. waits up to 60 seconds for the service to be active and answer `/health` as
+   ready, and for each service that asks it and was ready before the restart to
+   be ready again: for ARS AGS and ES, for EGS ES, each with its unit active
+   and its `/health` ready at the address its own config names, asked with the
+   operator certificate. The box's `es.service` has `Requires=` on both, so
+   systemd restarts ES with either. One that is down (`inactive` or `failed`)
+   once the upgraded service is ready is started, once, after a `systemctl
+   reset-failed`, and named under `started` in the report: an ES that ends at
+   each start while ARS or EGS is away can reach systemd's start limit, and
+   then no restart of ARS or EGS starts it. One that was not ready before is
+   reported, not required and not started (ES may be down because it waits for
+   this very upgrade). The report's `before` and `after` name each with what it
+   answered, under `dependents`. No service's `/health` depends on AGS;
+6. for EGS, asks the new EGS once for `GET /v2/trust-model` as ES does (the
+   same certificate as for `/health`), with a new nonce of 32 random bytes. The
+   answer must be a trust model of the format
+   `execution-substrate.egs-trust-model/v2` with that nonce, `egs.json`'s
+   `publication.update_revision` as its sequence, its three trust lists and its
+   signer's key ID. The upgrade does not verify the signature; ES does, on
+   every read;
+7. compares the files the service's main process sees with the host's again
+   and requires the binary and the config to still hold the bytes of step 3,
+   and, for ARS, `/run/ars` to be a folder `ars:ars 0700` that holds
+   `ars-sync-state`. Any of steps 3 to 7 failing fails `apply`, which rolls
+   back;
+8. prints the report and writes it as `summary.json` (`0600`) into the
    backup folder, with the result `upgraded`.
 
 Each file the upgrade replaces is written as a new file next to it, named
-`.<name>.ags-upgrade.<random>`, created exclusively without following a
+`.<name>.<service>-upgrade.<random>`, created exclusively without following a
 link, synced, and renamed over the old one.
 
 From the backup on, any failure puts back the files `apply` wrote. `SIGTERM`,
 `SIGHUP`, `SIGINT` and `SIGQUIT` are recorded while `apply` runs and turn
 into the same rollback at its next step; the rollback does not stop for
 them. The rollback tries every step even when one fails: it removes the
-upgrade's temporary files, puts the files back, restarts `ags`, waits as in
-step 5, and compares the files as in step 5 (a running AGS must see the
-host's files, and each file must still hold the copy put back). The result
-is `upgraded`, `rolled_back`, `rolled_back_unhealthy` (the files are back,
-but the restart failed or AGS does not answer) or `rollback_failed` (a file
-could not be put back, AGS sees other files, or a file no longer holds its
+upgrade's temporary files, puts the binary back, then the config, removes the
+drop-in when it was not there (and has systemd read the unit's files again),
+restarts the service, waits as in step 5, and compares the files as in step 7
+(a running service must see the host's files, and the binary and the config
+must still hold the copy put back). The result is `upgraded`, `rolled_back`,
+`rolled_back_unhealthy` (the files are back, but the restart failed, or the
+service, or one that asks it and was ready before, is not ready) or
+`rollback_failed` (a file could not be put back, systemd could not read the
+unit's files, the service sees other files, or a file no longer holds its
 copy), with the failure and each step's outcome; `apply` exits 1 on any but
-the first. The report is printed before `summary.json` is written, and a
+the first. A rollback leaves `/run/ars` in place until the next reboot: it
+may hold the record of a failed sync, and the upgrade can run again with it
+there. The report is printed before `summary.json` is written, and a
 summary that cannot be written is said on its own line.
 
 A `SIGKILL`, a crash or a power loss can stop `apply` where nothing can
@@ -9143,38 +9239,47 @@ backup root for their whole run, so no second one runs at the same time, and
 `check` names a run that holds it and leaves that run's backup and temporary
 files alone. They also hold the user identity helper's lock
 (`/run/execution-substrate-remote-alpha-user-identity.lock`) for their whole
-run, from before their first read of `ags.json`, since that helper, the ES
-upgrade, the signing key rotation and the recovery reissue write `ags.json`
-too and take the same lock; while another run holds it, they refuse and
+run, from before their first read of the config, since that helper, the ES
+upgrade, the signing key rotation and the recovery reissue write service
+configs too and take the same lock; so no two services are upgraded at the
+same time either. While another run holds it, they refuse and
 change nothing, and like the helper they refuse a lock file that is not a
 regular file root owns or that gives its group or other accounts any
 access. `check` does not take the user identity lock, and takes the backup
 root's lock only for a moment, to see whether a run holds it.
 
 `rollback --backup-dir <dir>` takes only a folder directly under
-`/var/backups/execution-substrate-ags-upgrade`, `0700` and root's, with a
-manifest and copies that match each other, and puts a backup back only
-while the binary and `ags.json` are each what that backup's `apply` wrote or
-what it replaced. So it refuses the backup of an earlier upgrade, and a
-backup whose files were changed since: by the user identity helper's
-`allow` or `revoke` (the older AGS it would bring back refuses the binding
-at its start), by the signing key rotation, or by hand. It refuses a backup
-whose last result is `rolled_back` or `rolled_back_unhealthy`. It writes
+`/var/backups/execution-substrate-<service>-upgrade`, `0700` and root's, with
+a manifest and copies that match each other, and puts a backup back only
+while the binary, the config and the drop-in are each what that backup's
+`apply` wrote or what it replaced. So it refuses the backup of an earlier
+upgrade, and a backup whose files were changed since: by the user identity
+helper's `allow` or `revoke` (the older AGS it would bring back refuses the
+binding at its start), by the signing key rotation, by a revocation written
+into `egs.json`, or by hand. It refuses a backup whose last result is
+`rolled_back` or `rolled_back_unhealthy`. It refuses to roll ARS back while
+ARS's record names a failed sync (above): the older ARS would write again
+before the reboot. The rollback that `apply` makes itself does not wait for
+that, since an ARS that stopped its writes is not ready and is then what
+failed; `check` names the record from then on. It requires what `apply`'s
+rollback requires, of the services that were ready when it started. It writes
 `rollback-started.json` (with an ID) before it changes anything and its
 report, with the same ID, to `rollback.json` when it ends; `check` names a
 rollback that recorded no end, or that ended `rollback_failed`, until a
 later rollback of that folder ends otherwise or, once the host is settled
 by hand, the folder is moved out of the backup root.
 
-Copies of `ags.json` made before the upgrade, such as an ES-upgrade backup
-or a recovery archive, list `operator`, which the upgraded AGS refuses at
-startup: put one back only with the older AGS binary. The upgrade's backup
-folder holds AGS's private key: treat it as secret, and delete it once no
-rollback to the older build is wanted. The Archived-Runbooks Remote Alpha
+Copies of `ars.json` and `ags.json` made before the upgrade, such as an
+ES-upgrade backup or a recovery archive, list `operator`, which the upgraded
+service refuses at startup, and such an `ars.json` has no
+`storage.runtime_dir`: put one back only with the older binary. AGS's and
+EGS's backup folders hold the service's private key: treat them as secret,
+and delete one once no rollback to the older build is wanted. The Archived-Runbooks Remote Alpha
 Linux Recovery runbook's topology check must accept `operator/local` in
 `ags.json`.
 
-The tests (`scripts/remote_alpha_upgrade_service_test.go`) run `check`,
+The tests of what the three services share
+(`scripts/remote_alpha_upgrade_service_test.go`) run AGS's `check`,
 `apply` and `rollback` on a host-shaped folder holding the box's
 `ags.json` (the example config with `operator`, `service/control-plane`
 and a key of its own) and an AGS binary that carries only Go build info,
@@ -9215,7 +9320,39 @@ after its reading) and `rollback` refused while it does; the allowlist
 moves held to entries the current AGS refuses and targets it accepts; and
 the Go build info reader held to `debug/buildinfo` on a synthetic and a
 real binary. The two mutants of the audits that no test can kill are named
-in the test file. `scripts/remote_alpha_upgrade_service_build_test.go` runs
+in the test file.
+
+`scripts/remote_alpha_upgrade_service_ars_test.go` runs ARS's upgrade with a
+fake `systemctl` that reads the drop-ins at each `daemon-reload`, makes the
+runtime directory they name, and starts an ARS only with the `ars.json` its
+build accepts: `check` naming the four changes; `apply` writing the drop-in,
+`ars.json` and the binary in that order, with one `daemon-reload` and one
+restart; a rollback that removes the drop-in and leaves `/run/ars`; a later ARS
+build moved by its binary alone; `apply` rolled back when systemd cannot read
+the drop-in or another one wins over a setting, at `SIGTERM`, at a full disk at
+each write, when the restart fails or ARS does not answer, when AGS or ES is
+not ready again, and when `/run/ars` has another mode, is missing or holds no
+record; an AGS or ES that was not ready before, or an AGS whose config cannot
+be read, reported and not required; an ES that systemd left down started once,
+only when it was ready before and once ARS is ready; `rolled_back_unhealthy`
+for a service that was ready and is not after a rollback; a kill at five points
+of `apply` and three of `rollback`, each settled by a rollback; every host
+refused for ARS above, with nothing changed, and an empty or blank record, a
+runtime directory and a drop-in that are there already accepted; `rollback`
+refused after a failed sync until `/run/ars` is gone; and a drop-in changed by
+hand never written over.
+`scripts/remote_alpha_upgrade_service_egs_test.go` runs EGS's: the binary alone
+changed; one valid nonce of its own for each `apply`, none for `check` or a
+rollback; `apply` rolled back for an EGS without the route and for each field
+of the trust model that differs or is missing; and lists that `egs.json` leaves
+out read as empty. It also has the upgrade ask ARS and EGS as `es.json` says,
+each setting reaching `curl`, and refuse an `es.json` that does not say how.
+`egs/app/service_upgrade_trust_model_test.go` has the upgrade's own code read a
+real EGS over mTLS with the system's `curl`, as ES does, and
+`ars/app/sync_failure_marker_test.go` has it read the runtime record of a real
+ARS, stopped by that record and not.
+
+`scripts/remote_alpha_upgrade_service_build_test.go` runs
 `build` against a throwaway git repository with a fake `go`: the payload
 and its provenance from a checkout with untracked and ignored files, which
 `build` leaves as they were; the go commands, each building into the build
@@ -9274,7 +9411,7 @@ right that writes and every kind of entry, on every system; finds a nested
 that needs a module only the caller's download cache holds, refuses it once
 that module's zip there has changed (`checksum mismatch`), and refuses a
 commit without `go.sum` (`missing go.sum entry`).
-`scripts/remote_alpha_upgrade_build_isolation_test.go` runs the AGS
+`scripts/remote_alpha_upgrade_build_isolation_test.go` runs the service
 upgrade's and the ES upgrade's `build` with the real `go`, from a copy of
 the host's `GOROOT` that only the test's account can change (GitHub's
 runner keeps Go under folders others can write, which `build` refuses),
@@ -9306,8 +9443,8 @@ this order:
    digest in `egs.json`. Done later, an ES on schema `v2` would already admit a
    revoked artifact that its publisher published again.
 2. Upgrade ES (section "Remote ES Binary Deployment Surface") to the schema
-   `v2` commit. Then run step 7 again, and upgrade AGS (section "Remote AGS
-   Upgrade") only once it exits 0 again: that run shows that the upgraded ES
+   `v2` commit. Then run step 7 again, and upgrade AGS (section "Remote
+   Service Upgrade") only once it exits 0 again: that run shows that the upgraded ES
    started after EGS, and it catches a revocation added since step 1. From
    that run until AGS is upgraded, add no revocation; if one must be added,
    run step 7 again before AGS is upgraded. Until then nothing published is

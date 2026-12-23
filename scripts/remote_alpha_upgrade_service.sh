@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Move the Remote Alpha box's AGS to one named commit, built on the box, with
-# the one config change that build needs.
-#   scripts/remote_alpha_upgrade_service.sh build --service ags --out <dir outside the checkout> --commit <sha>
-#   sudo scripts/remote_alpha_upgrade_service.sh check --service ags --payload <dir> --commit <sha>
-#   sudo scripts/remote_alpha_upgrade_service.sh apply --service ags --payload <dir> --commit <sha>
-#   sudo scripts/remote_alpha_upgrade_service.sh rollback --service ags --backup-dir <dir>
+# Move the Remote Alpha box's ARS, AGS or EGS to one named commit, built on the
+# box, with the settings that build needs. <service> is ars, ags or egs.
+#   scripts/remote_alpha_upgrade_service.sh build --service <service> --out <dir outside the checkout> --commit <sha>
+#   sudo scripts/remote_alpha_upgrade_service.sh check --service <service> --payload <dir> --commit <sha>
+#   sudo scripts/remote_alpha_upgrade_service.sh apply --service <service> --payload <dir> --commit <sha>
+#   sudo scripts/remote_alpha_upgrade_service.sh rollback --service <service> --backup-dir <dir>
 # Contract: .docs/system_overview/remote_supported_host_alpha.md, section
-# "Remote AGS Upgrade".
+# "Remote Service Upgrade".
 set -euo pipefail
 
 # A path with ".." is refused before anything else runs. The kernel reads a

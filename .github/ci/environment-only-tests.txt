@@ -278,12 +278,12 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSl
 # the step "Test".
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
-# Scripts package: the service upgrade runs the payload's agsconfigcheck as AGS's
-# account with no other groups, never as root
+# Scripts package: the service upgrade runs the payload's config checker as the
+# service's account with no other groups, never as root
 # (scripts/remote_alpha_upgrade_service_test.go). Starting a program as another
 # account, and the upgrade with a supplementary group it must drop, needs
 # root, so the test skips itself in the step "Test".
-skips-itself execution-substrate/scripts TestAGSUpgradeRunsTheCheckerAsAGSWithNoOtherGroupsAsRoot
+skips-itself execution-substrate/scripts TestServiceUpgradeRunsTheCheckerAsTheServiceWithNoOtherGroupsAsRoot
 
 # Scripts package: the service upgrade's build refuses a Go folder that another
 # account owns (scripts/remote_alpha_upgrade_service_build_test.go). Giving a

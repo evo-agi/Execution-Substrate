@@ -446,9 +446,10 @@ var healthProbeRule = map[string]struct {
 		`result[url] = ready_answer(body, code.strip())`,
 		`and all(answer == ("ready" if url.endswith("/health") else "200") for url, answer in answers.items())`,
 	}},
-	"internal/remote_alpha_upgrade_service.py": {9, []string{
+	"internal/remote_alpha_upgrade_service.py": {11, []string{
 		`    if answer.get("status") == "healthy" and answer.get("ready") is True:` + "\n        return url, \"ready\"",
 		`return state == "active" and answer == "ready", {"unit": state, "health": {url: answer}}`,
+		`seen[name] = {"ready": state == "active" and answer == "ready", "unit": state, "health": {url: answer}}`,
 	}},
 	"internal/remote_alpha_operator_healthcheck_tls_renew.sh": {7, []string{
 		`sys.exit(0 if isinstance(answer, dict) and answer.get("status") == "healthy" and answer.get("ready") is True else 1)`,

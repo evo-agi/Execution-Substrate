@@ -75,7 +75,7 @@ var callersScriptDefaults = []struct {
 	{"scripts/72_supported_local_setup.sh", `        for prefix in operator_and_maybe_control_plane`, `["operator/local", "service/control-plane"]`, "With `1` the setup also writes\n    the ES workload grants for `service/control-plane`"},
 	{"scripts/72_supported_local_setup.sh", `    make_leaf_certificate "${PROOF_DIR}/tls" "${PROOF_DIR}/tls/runtime-ca.pem" "${PROOF_DIR}/tls/runtime-ca-key.pem" "control-plane-client" "client.control-plane" "DNS:client.control-plane,URI:spiffe://execution.internal/service/control-plane"`, `["operator/local", "service/control-plane"]`, "makes that\n    caller's client certificate"},
 	{"scripts/73_supported_local_proof.sh", `    "SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-1}"`, `["operator/local", "service/control-plane"]`, "`scripts/73_supported_local_proof.sh` runs: it hands the setup\n    `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1` when that variable is unset or\n    empty, and passes your value on otherwise"},
-	{"scripts/internal/remote_alpha_upgrade_service.py", `ALLOWLIST_MOVES = {"operator": "operator/local"}`, "", "the AGS upgrade\nchanges only a single-segment `operator` entry, which it turns into\n`operator/local`"},
+	{"scripts/internal/remote_alpha_upgrade_service.py", `ALLOWLIST_MOVES = {"operator": "operator/local"}`, "", "the service upgrade\nchanges only a single-segment `operator` entry of AGS's or ARS's, which it\nturns into `operator/local`"},
 }
 
 // callersDecidingNames are the names whose lines decide which callers a
@@ -159,7 +159,7 @@ var callersAllowlistMentions = map[string]struct {
 }{
 	"scripts/72_supported_local_setup.sh":                                    {3, "listed: the supported-local setup"},
 	"scripts/internal/client_failures.sh":                                    {1, "an error message that names the setting"},
-	"scripts/internal/remote_alpha_upgrade_service.py":                           {5, "listed: moves `operator` to `operator/local` (ALLOWLIST_MOVES)"},
+	"scripts/internal/remote_alpha_upgrade_service.py":                       {5, "listed: moves `operator` to `operator/local` (ALLOWLIST_MOVES)"},
 	"scripts/internal/remote_alpha_upgrade_es.py":                            {5, "listed: reads the allowlist for today's workload grants and checks its keys; writes no entry"},
 	"scripts/internal/remote_alpha_user_identity.py":                         {4, "listed: adds and removes one user/<name>"},
 	".examples/config/ars.json":                                              {1, "ARS's own allowlist, of the callers of ARS, which the list does not cover"},

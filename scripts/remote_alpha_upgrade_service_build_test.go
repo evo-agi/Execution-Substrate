@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -151,6 +152,8 @@ type agsBuildRepo struct {
 	tmp    string // the caller's TMPDIR, where the build makes its root
 	commit string
 	env    []string // the caller's environment beyond the test's, the Go folders and TMPDIR
+	// The service that the service upgrade builds, when it is not AGS.
+	service string
 }
 
 // newAGSBuildRepo makes a throwaway git repository holding the service upgrade
@@ -269,7 +272,11 @@ func upgradeBuildCommand(script string) []string {
 
 func (r *agsBuildRepo) build(goBin, out, commit string, env ...string) (string, string, int) {
 	r.t.Helper()
-	args := append([]string{"-I", "-B", r.script}, upgradeBuildCommand(r.script)...)
+	command := upgradeBuildCommand(r.script)
+	if r.service != "" {
+		command = []string{"build", "--service", r.service}
+	}
+	args := append([]string{"-I", "-B", r.script}, command...)
 	cmd := exec.Command("python3", append(args, "--out", out, "--commit", commit, "--go", goBin)...)
 	cmd.Dir = r.state
 	cmd.Env = append(append(append(os.Environ(), "GOCACHE="+filepath.Join(r.state, "gocache"), "GOMODCACHE="+filepath.Join(r.state, "gomodcache"),
@@ -375,6 +382,43 @@ func TestAGSUpgradeBuildMakesAPayloadFromACleanCheckout(t *testing.T) {
 	// The build did not change the checkout, not even its index.
 	if after := treeListing(t, r.repo); after != before {
 		t.Errorf("the build changed the checkout:\n%s\nwas\n%s", after, before)
+	}
+}
+
+// ARS's and EGS's payloads hold their own two programs, built from their own
+// packages, under a schema of their own.
+func TestServiceUpgradeBuildMakesThePayloadOfTheServiceItNames(t *testing.T) {
+	t.Parallel()
+	for _, service := range []string{"ars", "egs"} {
+		t.Run(service, func(t *testing.T) {
+			t.Parallel()
+			r := newAGSBuildRepo(t)
+			r.service = service
+			out := filepath.Join(r.tmp, "payload")
+			if _, stderr, code := r.build(r.fakeGo("go1.26.12", r.commit, "false"), out, r.commit); code != 0 {
+				t.Fatalf("build: exit %d\n%s", code, stderr)
+			}
+			files := map[string]string{service: "cmd/" + service, service + "configcheck": "scripts/internal/" + service + "configcheck"}
+			entries, err := os.ReadDir(out)
+			if err != nil || len(entries) != len(files)+1 {
+				t.Fatalf("payload holds %v (%v)", entries, err)
+			}
+			sums := map[string]any{}
+			for name, pkg := range files {
+				blob := mustRead(t, filepath.Join(out, name))
+				if !strings.Contains(blob, "path\texecution-substrate/"+pkg+"\n") {
+					t.Errorf("%s is not the build of %s", name, pkg)
+				}
+				sums[name] = sha256Hex([]byte(blob))
+			}
+			var prov map[string]any
+			if err := json.Unmarshal([]byte(mustRead(t, filepath.Join(out, "provenance.json"))), &prov); err != nil {
+				t.Fatal(err)
+			}
+			if prov["schema"] != "execution-substrate.remote-alpha."+service+"-upgrade-payload.v1" || !reflect.DeepEqual(prov["sha256"], sums) {
+				t.Fatalf("provenance %v, want the SHA-256 values %v", prov, sums)
+			}
+		})
 	}
 }
 
@@ -1024,7 +1068,7 @@ func TestAGSUpgradeWrapperGuardMatchesTheRotation(t *testing.T) {
 	if rename.Replace(rotProgram) != agsProgram {
 		t.Fatalf("the embedded programs differ\n--- rotation (names as the service upgrade's)\n%s\n--- service upgrade\n%s", rename.Replace(rotProgram), agsProgram)
 	}
-	if !strings.HasPrefix(strings.SplitN(ags, "\n", 2)[1], "# Move the Remote Alpha box's AGS") || !strings.Contains(ags, "\nset -euo pipefail\n") {
+	if !strings.HasPrefix(strings.SplitN(ags, "\n", 2)[1], "# Move the Remote Alpha box's ARS, AGS or EGS") || !strings.Contains(ags, "\nset -euo pipefail\n") {
 		t.Fatalf("the service upgrade's wrapper does not start as written")
 	}
 }
