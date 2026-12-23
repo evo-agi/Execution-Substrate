@@ -429,6 +429,7 @@ changes only a single-segment `operator` entry, which it turns into
 - `nomad.base_url`, `nomad.server_name`, `nomad.root_ca_file`, `nomad.server_spki_sha256`, `nomad.datacenter`, `nomad.timeout_seconds`, `nomad.token_file` when submit is enabled (see [Nomad HTTPS](#nomad-https))
 - `execution.staging_root_dir`, `execution.results_root_dir`, `execution.base_image`, `execution.runtime_support_binary`, `execution.spire_workload_api_socket_path` and `execution.retained_result_auth.*` when submit is enabled (each is listed for full execution under this section's Minimal valid configuration below); ES refuses to start if any of them is missing
 - `execution.runtime_profiles.control_plane_normal_shell.*` only when the bounded Control Plane normal-shell runtime profile is enabled
+- `execution.runtime_profiles.agent.*` only when the agent runtime profile is enabled
 
 ### Required external dependencies
 
@@ -520,7 +521,11 @@ changes only a single-segment `operator` entry, which it turns into
   no network.
   - A rule's `signer_key_id` must be `verification.provenance.key_id`, the
     only key ES admits artifact evidence from, and its `runtime_profile`
-    must be `static-script/default` or `control-plane-normal-shell/v1`.
+    must be `static-script/default`, `control-plane-normal-shell/v1` or
+    `agent/v1`.
+  - Until WI-3, ES refuses to start when a rule for `agent/v1` grants an
+    egress lane with `reaches_workload_vault=true`. Before WI-4 that is the
+    only kind of lane, so a rule for `agent/v1` grants none.
   - A rule's `caller_principal` must be a caller that
     `authorization.allowed_spiffe_path_prefixes` admits, and both principals
     need at least two path segments. Neither may be a workload identity:
@@ -584,6 +589,13 @@ changes only a single-segment `operator` entry, which it turns into
   - `execution.runtime_profiles.control_plane_normal_shell.codex_cli_path`
   - `execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_path`
   - `execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_field`
+- to enable the agent runtime profile, include:
+  - `execution.runtime_profiles.agent.enabled=true`
+  - `execution.runtime_profiles.agent.image`
+  - `execution.runtime_profiles.agent.max_timeout_seconds`
+  - `execution.runtime_profiles.agent.max_cpu`
+  - `execution.runtime_profiles.agent.max_memory_mb`
+  - `execution.runtime_profiles.agent.max_processes`
 - `execution.staging_root_dir` is a writable host-local staging root
   - the current slice-0 operator path requires that host path to be mounted into the ES container at the exact same absolute path with no translation
   - that same-path requirement is a current deployment constraint of the bounded Nomad/Docker slice, not a client-facing governed-execution contract
@@ -703,6 +715,14 @@ they were not passed or waived.
   - `network_access=true` on the published workload, because Codex and workload-side Vault login need network reachability in this profile
   - the configured profile image must be present in the Docker daemon used by Nomad before the repo-owned full-profile readiness helper claims `submit-ready`; the supported-local setup helper builds this repo-owned image before proof execution
   - ES injects only non-secret metadata for the secret path/field and does not read or broker the credential
+- the agent runtime profile `agent/v1` runs without a workload identity, without workload-zone Vault settings and, until WI-4, without a network; `.docs/execution_lifecycle/contracts.md`, section 6 (agent runtime profile), is its contract. When `execution.runtime_profiles.agent.enabled` is true, ES startup requires:
+  - `execution.runtime_profiles.agent.image`: the image, written `<name>@sha256:<64 lowercase hex digits>` without a tag; `docker image inspect --format '{{index .RepoDigests 0}}' <image>` prints this form for an image that was pulled from a registry
+  - `execution.runtime_profiles.agent.max_timeout_seconds`: the longest time a run may ask for and the time a run gets that asks for none, 1 to 86,400 seconds
+  - `execution.runtime_profiles.agent.max_cpu`: the most CPU a run may ask for, in Nomad's MHz, and what a run gets that asks for none; at least 100
+  - `execution.runtime_profiles.agent.max_memory_mb`: the same for memory, in MiB; at least 64
+  - `execution.runtime_profiles.agent.max_processes`: the most processes and threads one run may have at a time, 32 to 32,768; every run gets this limit
+  - the image must be present in the Docker daemon used by Nomad before `scripts/10_health_check.sh` reports `submit-ready`, and Nomad must keep it (`gc { image = false }`), as for the Control Plane profile image
+  - Nomad must be 2.1.1 or later: Nomad never starts an agent run on an older client, so the run stays `submitted`
 - for the containerized operator bring-up path:
   - the default generated control-plane image now bundles `/usr/local/bin/es-runtime-support`
   - the long-lived ES process keeps `execution.spire_workload_api_socket_path` as a submit/runtime input, may validate only its config shape at startup, and does not need direct raw-socket traversal or `stat(2)` authority there

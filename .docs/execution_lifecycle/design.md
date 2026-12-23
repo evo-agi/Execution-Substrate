@@ -302,6 +302,7 @@ This is intentionally not a general output platform. It does not create callback
 - `GET /v1/executions:contract` is active today as a bounded producer-side compatibility declaration, not as a broad capability registry.
 - Submission is currently async-only.
 - `control-plane-normal-shell/v1` is one explicit opt-in runtime-profile overlay on the current `static-script` package/runtime path. It exists to give the CP-owned remote normal-shell attempt path a governed ES-owned runtime-profile-selection and runtime-identity-delivery contract without moving CP orchestration or review semantics into ES.
+- `agent/v1` is a second explicit opt-in runtime-profile overlay on the same path, for a program its owner does not fully trust. It exists to run one agent inside limits the owner sets, cut off from the workload-zone Vault and, until WI-4, from every network (contracts.md section 6, agent runtime profile). The profile is a separate name rather than a stricter default because the existing profiles serve callers whose runs need an identity and carry no owner limits.
 - `control-plane-normal-shell/v1` and `execution_substrate.runtime_profile`
   compatibility remain preserved unless an explicit migration/versioning plan
   exists.
@@ -490,7 +491,8 @@ document. Job lookup remains unbounded but one-document because no rule bounds
 Nomad's echo of the job: caller-environment aggregates are bounded by the
 256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's
 own job fields and environment entries. Successful authenticated public Logs
-remain unbounded opaque workload bytes. The private
+are opaque workload bytes of at most 64 MiB, and a longer log is refused, never
+cut (contracts.md section 8). The private
 `preparedAdmission` aggregate gains fixed ordinary-formatting redaction and
 ordinary `{}` JSON, and a second complete source-distinct direct literal golden
 covers the `control-plane-normal-shell/v1` provider job and handoff as ES
@@ -612,6 +614,7 @@ ES currently reserves and/or stages these runtime areas as part of submission:
 
 Design-level meaning:
 
+- A run on `agent/v1` has none of this interaction: ES hands it no endpoint, no workload-vault metadata and no trust material, and its handoff fact says so.
 - ES injects the canonical endpoint-discovery environment convention, currently retains a temporary legacy alias, and backs the discovered endpoint with an ES-owned runtime subtree.
 - For `control-plane-normal-shell/v1`, ES also injects non-secret Codex CLI location metadata, workload-vault credential-location metadata, and any configured workload-zone Vault CA trust material. The workload remains responsible for using the existing identity endpoint and workload-vault auth metadata to read the credential material; ES does not become a Vault or Codex token broker.
 - Runtime identity and workload credential handoff remain non-secret and
