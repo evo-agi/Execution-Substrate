@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -298,6 +299,25 @@ func TestCarriesOverRecordsTheBaseAGSSealed(t *testing.T) {
 	}
 }
 
+// TestCarriesOverASealESTrims: ES's evidence.Verify trims white space around
+// the seal's fields, so a record whose seal carries such white space is still
+// the AGS's own record.
+func TestCarriesOverASealESTrims(t *testing.T) {
+	f := newFixture(t)
+	f.rewrite(operatorV1Digest, func(e map[string]any) {
+		seal := e["seal"].(map[string]any)
+		for _, field := range []string{"algorithm", "key_id", "content_digest", "signature"} {
+			seal[field] = " " + seal[field].(string) + "\n"
+		}
+	}, nil)
+	f.revoke(operatorV1Digest)
+	code, out, errOut := f.run()
+	if code != 1 || errOut != "" {
+		t.Fatalf("exit %d, stderr %q, want 1:\n%s", code, errOut, out)
+	}
+	requireLines(t, out, "to add: "+operatorV2Digest+" (carries over "+operatorV1Digest+", publisher "+operatorPrincipal+", registry current)")
+}
+
 func TestRefusesARecordThatFailsACheck(t *testing.T) {
 	otherPublic, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -328,6 +348,11 @@ func TestRefusesARecordThatFailsACheck(t *testing.T) {
 				e["seal"].(map[string]any)["content_digest"] = evidence.ContentDigest(canonical)
 			}, nil)
 		}, "content digest mismatch"},
+		{"a v1 record missing a required claim", func(f *fixture) {
+			f.rewrite(operatorV1Digest, func(e map[string]any) {
+				e["claims"].(map[string]any)["package"].(map[string]any)["publication"].(map[string]any)["builder_service"] = ""
+			}, nil)
+		}, "claims.package.publication.builder_service is required"},
 		{"another record's seal", func(f *fixture) {
 			other := f.readJSONBlob(f.readJSONBlob(f.index()[controlPlaneV1Digest].DiscoveryDigest)["evidence"].(map[string]any)["digest"].(string))
 			f.rewrite(operatorV1Digest, func(e map[string]any) { e["seal"] = other["seal"] }, nil)
@@ -341,6 +366,9 @@ func TestRefusesARecordThatFailsACheck(t *testing.T) {
 		{"signature not base64", func(f *fixture) {
 			f.rewrite(operatorV1Digest, func(e map[string]any) { e["seal"].(map[string]any)["signature"] = "%%%" }, nil)
 		}, "decode signature"},
+		{"sealed with another algorithm", func(f *fixture) {
+			f.rewrite(operatorV1Digest, func(e map[string]any) { e["seal"].(map[string]any)["algorithm"] = "rsa" }, nil)
+		}, "unexpected signing algorithm"},
 		{"index entry names another artifact's record", func(f *fixture) {
 			entries := f.index()
 			entry := entries[operatorV1Digest]
@@ -358,6 +386,21 @@ func TestRefusesARecordThatFailsACheck(t *testing.T) {
 		}, "artifact digest " + operatorV1Digest + " is not the claims schema v1 digest of its payload digest, artifact type and intent digest"},
 		{"discovery record does not match the evidence", func(f *fixture) {
 			f.rewrite(operatorV1Digest, nil, func(d map[string]any) { d["payload"].(map[string]any)["digest"] = unknownDigest })
+		}, "does not match the identity of evidence"},
+		{"discovery record's artifact type does not match the evidence", func(f *fixture) {
+			f.rewrite(operatorV1Digest, nil, func(d map[string]any) { d["artifact"].(map[string]any)["artifact_type"] = "another-type" })
+		}, "does not match the identity of evidence"},
+		{"discovery record's intent digest does not match the evidence", func(f *fixture) {
+			f.rewrite(operatorV1Digest, nil, func(d map[string]any) { d["artifact"].(map[string]any)["intent_digest"] = unknownDigest })
+		}, "does not match the identity of evidence"},
+		{"evidence's payload digest does not match the discovery record", func(f *fixture) {
+			f.rewrite(operatorV1Digest, func(e map[string]any) { identity(e)["payload_digest"] = unknownDigest }, nil)
+		}, "does not match the identity of evidence"},
+		{"evidence's artifact type does not match the discovery record", func(f *fixture) {
+			f.rewrite(operatorV1Digest, func(e map[string]any) { identity(e)["artifact_type"] = "another-type" }, nil)
+		}, "does not match the identity of evidence"},
+		{"evidence's intent digest does not match the discovery record", func(f *fixture) {
+			f.rewrite(operatorV1Digest, func(e map[string]any) { identity(e)["intent_digest"] = unknownDigest }, nil)
 		}, "does not match the identity of evidence"},
 		{"a v1 record that names a publisher_principal", func(f *fixture) {
 			f.rewrite(operatorV1Digest, func(e map[string]any) { identity(e)["publisher_principal"] = operatorPrincipal }, nil)
@@ -381,6 +424,20 @@ func TestRefusesARecordThatFailsACheck(t *testing.T) {
 			}
 			writeFile(t, path, append(mustRead(t, path), ' '))
 		}, "blob digest mismatch"},
+		{"discovery blob changed on disk", func(f *fixture) {
+			path, err := arsstore.ResolvePath(f.rootDir, f.index()[operatorV1Digest].DiscoveryDigest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, path, append(mustRead(t, path), ' '))
+		}, "blob digest mismatch"},
+		{"discovery record not JSON", func(f *fixture) {
+			entries := f.index()
+			entry := entries[operatorV1Digest]
+			entry.DiscoveryDigest = f.writeBlob([]byte("{"))
+			entries[operatorV1Digest] = entry
+			f.writeIndex(entries)
+		}, "unexpected EOF"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -413,6 +470,48 @@ func TestRefusesARecordThatFailsACheck(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRefusesAV1RecordWhoseIdentityIsNotValid: the schema v2 digest is only
+// derived after DeriveArtifactDigest accepts the identity's payload digest,
+// artifact type and intent digest.
+func TestRefusesAV1RecordWhoseIdentityIsNotValid(t *testing.T) {
+	f := newFixture(t)
+	f.writeIndex(map[string]indexEntry{})
+	const badPayload = "not-a-digest"
+	const artifactType = "static-service"
+	intent := "sha256:" + strings.Repeat("aa", 32)
+	v1Digest := deriveV1ArtifactDigest(badPayload, artifactType, intent)
+	evidenceDigest := f.writeBlob(mustMarshal(t, map[string]any{
+		"claims": map[string]any{
+			"schema_version": "v1",
+			"package": map[string]any{
+				"identity": map[string]any{
+					"artifact_digest": v1Digest,
+					"payload_digest":  badPayload,
+					"artifact_type":   artifactType,
+					"intent_digest":   intent,
+				},
+				"publication": map[string]any{"invoker": map[string]any{"principal": operatorPrincipal}},
+			},
+		},
+		"seal": map[string]any{},
+	}))
+	discoveryDigest := f.writeBlob(mustMarshal(t, map[string]any{
+		"schema_version": "v1",
+		"artifact":       map[string]any{"artifact_digest": v1Digest, "artifact_type": artifactType, "intent_digest": intent},
+		"evidence":       map[string]any{"digest": evidenceDigest, "media_type": "application/json"},
+		"payload":        map[string]any{"digest": badPayload, "media_type": "application/octet-stream"},
+	}))
+	f.writeIndex(map[string]indexEntry{v1Digest: {
+		ArtifactDigest: v1Digest, DiscoveryDigest: discoveryDigest, CreatedAt: "2026-12-08T00:00:00Z",
+	}})
+	f.revoke(v1Digest)
+	code, out, errOut := f.run()
+	if code != 1 || errOut != "" {
+		t.Fatalf("exit %d, stderr %q, want 1:\n%s", code, errOut, out)
+	}
+	requireLines(t, out, "refused: "+v1Digest+" in registry current: evidence "+evidenceDigest+": package identity payload_digest: must be a labeled sha256 digest")
 }
 
 func TestReportsARevokedDigestNoRegistryHolds(t *testing.T) {
@@ -451,6 +550,24 @@ func TestReportsARevokedDigestNoRegistryHolds(t *testing.T) {
 		}
 		requireLines(t, out, "refused: -allow-lapse "+misuse+": not a revoked artifact digest that no registry holds")
 	}
+	code, out, _ = f.run("-allow-lapse", unknownDigest, "-allow-lapse", notRevoked, "-allow-lapse", notRevoked)
+	if code != 1 {
+		t.Fatalf("a misuse named twice: exit %d, want 1:\n%s", code, out)
+	}
+	if got := linesWithPrefix(out, "refused: -allow-lapse "+notRevoked+":"); len(got) != 1 {
+		t.Fatalf("want one refusal for a misuse named twice, got %q:\n%s", got, out)
+	}
+
+	// A digest to add beside one no registry holds asks for both.
+	f.revoke(operatorV1Digest, unknownDigest)
+	code, out, _ = f.run()
+	if code != 1 {
+		t.Fatalf("a digest to add beside a missing one: exit %d, want 1:\n%s", code, out)
+	}
+	requireLines(t, out,
+		"to add: "+operatorV2Digest+" (carries over "+operatorV1Digest+", publisher "+operatorPrincipal+", registry current)",
+		`not carried over: resolve each "not found" and "refused" line (see the Revoke runbook), add each "to add" digest, and run this again`,
+	)
 
 	if code, _, errOut := f.run("-allow-lapse", "sha256:ABC"); code != 2 || !strings.Contains(errOut, "is not sha256: and 64 lower-case hex characters") {
 		t.Fatalf("a malformed -allow-lapse: exit %d, stderr %q, want 2", code, errOut)
@@ -557,6 +674,30 @@ func TestRefusesUsageAndInputsItCannotRead(t *testing.T) {
 		{"an argument", nil, []string{"extra"}, `unexpected argument "extra"`},
 		{"an unknown flag", nil, []string{"-index", "x"}, "flag provided but not defined"},
 		{"no EGS config", func() { os.Remove(f.egsPath) }, nil, "read EGS config"},
+		{"no ES config", func() { os.Remove(f.esPath) }, nil, "read ES config"},
+		{"no ARS config", func() { os.Remove(f.arsPath) }, nil, "read ARS config"},
+		{"ARS config not JSON", func() { writeFile(t, f.arsPath, []byte("not json")) }, nil, "ars.json: invalid character"},
+		{"ARS storage without root_dir", func() {
+			writeJSON(t, f.arsPath, map[string]any{"storage": map[string]any{"index_file": f.indexPath}})
+		}, nil, "storage.root_dir and storage.index_file are required"},
+		{"ARS storage without index_file", func() {
+			writeJSON(t, f.arsPath, map[string]any{"storage": map[string]any{"root_dir": f.rootDir}})
+		}, nil, "storage.root_dir and storage.index_file are required"},
+		{"ARS storage with a blank root_dir", func() {
+			writeJSON(t, f.arsPath, map[string]any{"storage": map[string]any{"root_dir": " \t", "index_file": f.indexPath}})
+		}, nil, "storage.root_dir and storage.index_file are required"},
+		{"ARS storage with a blank index_file", func() {
+			writeJSON(t, f.arsPath, map[string]any{"storage": map[string]any{"root_dir": f.rootDir, "index_file": " \t"}})
+		}, nil, "storage.root_dir and storage.index_file are required"},
+		{"ARS root_dir is not a folder", func() {
+			writeJSON(t, f.arsPath, map[string]any{"storage": map[string]any{"root_dir": f.egsPath, "index_file": f.indexPath}})
+		}, nil, "storage.root_dir must be a directory"},
+		{"ARS index not JSON", func() { writeFile(t, f.indexPath, []byte("not json")) }, nil, "decode artifact index"},
+		{"a backup index not JSON", func() {
+			backup := filepath.Join(f.backups, "20261120T120000Z-ags-new")
+			writeFile(t, filepath.Join(backup, backupIndexName), []byte("not json"))
+		}, nil, "decode artifact index"},
+		{"a backups folder that is a file", func() { writeFile(t, f.backups, []byte("not a folder")) }, nil, "read signing key backups"},
 		{"an upper-case revoked digest", func() {
 			writeJSON(t, f.egsPath, map[string]any{"runtime_trust": map[string]any{"artifact_policy": map[string]any{"revoked_artifacts": []string{strings.ToUpper(operatorV1Digest)}}}})
 		}, nil, "lower-case hex"},
@@ -600,6 +741,52 @@ func TestRefusesUsageAndInputsItCannotRead(t *testing.T) {
 				t.Fatalf("exit %d, stdout %q, stderr %q; want 2, no stdout and %q", code, out, errOut, tc.want)
 			}
 		})
+	}
+}
+
+// TestUsageNamesTheDefaultHostPaths pins the paths the command reads when
+// the operator gives no flags, as the Revoke runbook names them.
+func TestUsageNamesTheDefaultHostPaths(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"-h"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("-h: exit %d, want 2", code)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("-h wrote to stdout: %q", stdout.String())
+	}
+	for _, path := range []string{
+		"/etc/execution-substrate/egs.json",
+		"/etc/execution-substrate/ars.json",
+		"/etc/execution-substrate/es.json",
+		"/var/backups/execution-substrate-signing-keys",
+	} {
+		if !strings.Contains(stderr.String(), "(default \""+path+"\")") {
+			t.Errorf("usage does not name the default %s:\n%s", path, stderr.String())
+		}
+	}
+}
+
+// TestMainPassesItsArgumentsToRun runs main in a child test process, because
+// main exits with run's status.
+func TestMainPassesItsArgumentsToRun(t *testing.T) {
+	if os.Getenv("REVOCATIONCARRYOVER_MAIN_CHILD") != "" {
+		os.Args = append([]string{"revocationcarryover"}, strings.Split(os.Getenv("REVOCATIONCARRYOVER_MAIN_ARGS"), "\x00")...)
+		main()
+		return
+	}
+	command := exec.Command(os.Args[0], "-test.run=^TestMainPassesItsArgumentsToRun$")
+	command.Env = append(os.Environ(),
+		"REVOCATIONCARRYOVER_MAIN_CHILD=1",
+		"REVOCATIONCARRYOVER_MAIN_ARGS=-h")
+	var stdout, stderr bytes.Buffer
+	command.Stdout, command.Stderr = &stdout, &stderr
+	err := command.Run()
+	exit, ok := err.(*exec.ExitError)
+	if !ok || exit.ExitCode() != 2 {
+		t.Fatalf("main -h: %v, want exit status 2; stderr: %s", err, stderr.String())
+	}
+	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "Usage of revocationcarryover") || !strings.Contains(stderr.String(), "-egs-config") {
+		t.Fatalf("main -h: stdout %q, stderr %q; want the command's usage on stderr", stdout.String(), stderr.String())
 	}
 }
 
