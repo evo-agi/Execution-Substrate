@@ -45,10 +45,11 @@ unrelated current EGS hardening v2 schema remains current.
 - EGS is already de-rooted in this tranche; preserve the landed `egs:egs`
   service posture and its existing host-local summary/evidence shape.
 - ES config/TLS prep is applied and productized for the live host.
-- Archived v1 files may record that an earlier host had prepared ES writable
-  roots, ran `es.service` as `User=es`, `Group=es`, `UMask=0027`, and passed
-  bounded checks. Those records do not establish current state, readiness, or
-  apply authority and cannot be refreshed by the retired routes.
+- A supported host runs `es.service` as `User=es`, `Group=es`, `UMask=0027`,
+  and the upgrade refuses a host that does not. Archived v1 files may record
+  that an earlier host had prepared ES writable roots and passed bounded
+  checks. Those records are no proof that a given host is ready and give no
+  permission to change a host. The retired routes cannot refresh them.
 - This tranche does not claim full ES/runtime de-root.
 - The root-start runtime helper, Nomad task `User: "0:0"`, helper-private
   SPIRE traversal, broad root selector posture, and Vault/workload-zone
@@ -98,9 +99,10 @@ unrelated current EGS hardening v2 schema remains current.
 `Bounded slice rule`: Milestone 1 is named `least-privilege runtime/security
 boundary closeout`.
 
-Archived v1 evidence records a prior long-lived `es.service` service-user
-change to `User=es`, `Group=es`, `UMask=0027`. That historical record is not a
-current invariant, current readiness proof, or migration authority.
+A supported host runs `es.service` as `User=es`, `Group=es`, `UMask=0027`,
+and the upgrade refuses a host that does not. Archived v1 records of that
+service-user change are no proof that a given host is ready. They give no
+permission to change a host, and the retired routes cannot refresh them.
 
 Do not call this milestone `rootless everything` or full ES/runtime de-root.
 
