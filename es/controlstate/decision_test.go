@@ -478,6 +478,12 @@ func TestOpenRefusesARecordWhoseChainIsBroken(t *testing.T) {
 		{"an entry with another sequence", 3, replaced(`"sequence":3`, `"sequence":4`), "entry 3 of the record of admission decisions does not begin as one"},
 		{"an entry of another schema", 3, replaced(`"version":"v1"`, `"version":"v2"`), "entry 3 of the record of admission decisions does not begin as one"},
 		{"an entry cut short", 3, func(entry string) string { return entry[:120] }, "entry 3 of the record of admission decisions does not begin as one"},
+		{"an entry cut right after the digest it names", 3, func(entry string) string {
+			return entry[:strings.Index(entry, "sha256:")+len("sha256:")+64]
+		}, "entry 3 of the record of admission decisions is of another installation"},
+		{"an entry cut right after its epoch", 3, func(entry string) string {
+			return entry[:strings.Index(entry, `},"time":"`)]
+		}, "entry 3 of the record of admission decisions names an epoch out of order"},
 		{"an entry of another installation", 3, func(entry string) string {
 			at := strings.Index(entry, `"id":"`) + len(`"id":"`)
 			return entry[:at] + strings.Repeat("e", 64) + entry[at+64:]
@@ -508,7 +514,7 @@ func TestOpenRefusesARecordWhoseChainIsBroken(t *testing.T) {
 				}
 				return
 			}
-			if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), test.want) {
+			if !errors.Is(err, ErrCorrupt) || !strings.HasPrefix(err.Error(), ErrCorrupt.Error()+": "+test.want) {
 				t.Fatalf("open: %v, want ErrCorrupt saying %q", err, test.want)
 			}
 		})
@@ -524,7 +530,7 @@ func TestOpenRefusesARecordWhoseChainIsBroken(t *testing.T) {
 			t.Fatal(err)
 		}
 		withoutTriggers(t, dir, `DELETE FROM es_decision WHERE sequence = 3`)
-		if _, err := Open(ctx, dir); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "goes from entry 2 to entry 4") {
+		if _, err := Open(ctx, dir); !errors.Is(err, ErrCorrupt) || err.Error() != ErrCorrupt.Error()+": the record of admission decisions goes from entry 2 to entry 4" {
 			t.Fatalf("open: %v", err)
 		}
 	})
@@ -773,6 +779,35 @@ func TestADamagedDatabaseOfFormatOneIsRefusedUnchanged(t *testing.T) {
 	}
 }
 
+// An upgrade that finds no room leaves format 1 as it was, and says so.
+func TestAnUpgradeWithNoRoomLeavesFormatOne(t *testing.T) {
+	ctx := context.Background()
+	dir := formatOne(t)
+	path := filepath.Join(dir, FileName)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := openSQLite(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// SQLite answers "database or disk is full" at this size.
+	if _, err := store.conn.ExecContext(ctx, "PRAGMA max_page_count = 1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.upgrade(ctx); err == nil || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrCommitUnknown) {
+		t.Fatalf("an upgrade with no room: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
+		t.Fatalf("an upgrade with no room changed the database (%v)", err)
+	}
+	requireFormatOneKept(t, openAt(t, dir))
+}
+
 // ES killed at a random moment of an upgrade leaves format 1 or format 2,
 // each whole: the next open finishes.
 func TestAnUpgradeKilledAtAnyMomentIsFinishedByTheNextOpen(t *testing.T) {
@@ -797,34 +832,63 @@ func TestAnUpgradeKilledAtAnyMomentIsFinishedByTheNextOpen(t *testing.T) {
 	}
 }
 
-// A record that ES cannot read takes no entry, and says so: an error that is
-// passed over here would admit a request that nothing records.
-func TestARecordThatCannotBeReadTakesNoEntry(t *testing.T) {
+// A record that ES cannot read or write takes no entry, and says so: an error
+// that is passed over here would admit a request that nothing records, or
+// report a trim that removed nothing. Each case breaks one step on the open
+// database.
+func TestARecordThatCannotBeReadOrWrittenTakesNoEntry(t *testing.T) {
 	ctx := context.Background()
-	for _, table := range []string{"es_installation", "es_decision"} {
-		t.Run(table, func(t *testing.T) {
+	const view = `ALTER TABLE es_decision RENAME TO kept; CREATE VIEW es_decision AS SELECT `
+	for _, test := range []struct {
+		name   string
+		damage string
+		// works names the calls that do not need the broken step.
+		works string
+	}{
+		{"no installation", `ALTER TABLE es_installation RENAME TO gone`, "range trim"},
+		{"no record", `ALTER TABLE es_decision RENAME TO gone`, ""},
+		{"a newest entry that cannot be read", view + `sequence, CASE sequence WHEN 3 THEN abs(-9223372036854775807 - 1) ELSE entry END AS entry FROM kept`, "range"},
+		{"a sequence that is not a number", view + `CASE sequence WHEN 3 THEN 'x' ELSE sequence END AS sequence, entry FROM kept`, ""},
+		{"a sequence that is not a number once entries were removed", `CREATE TABLE removed (x INTEGER); ` +
+			view + `CASE WHEN sequence = 3 AND EXISTS (SELECT 1 FROM removed) THEN 'x' ELSE sequence END AS sequence, entry FROM kept;
+CREATE TRIGGER removal INSTEAD OF DELETE ON es_decision BEGIN INSERT INTO removed VALUES (1); END`, "read range"},
+		{"an entry that cannot be added", `CREATE TRIGGER refused BEFORE INSERT ON es_decision BEGIN SELECT RAISE(ABORT, 'refused'); END`, "read range trim"},
+		{"entries that cannot be removed", `CREATE TRIGGER refused BEFORE DELETE ON es_decision BEGIN SELECT RAISE(ABORT, 'refused'); END`, "append read range"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			dir := newFolder(t)
 			initAt(t, dir, 0)
 			store := openAt(t, dir).(*sqliteStore)
 			first := appendTo(t, store, refused("before"))
 			appendTo(t, store, refused("before"))
-			if _, err := store.conn.ExecContext(ctx, "ALTER TABLE "+table+" RENAME TO gone"); err != nil {
+			appendTo(t, store, refused("before"))
+			if _, err := store.conn.ExecContext(ctx, test.damage); err != nil {
 				t.Fatal(err)
 			}
-			if stored, held, err := store.AppendDecision(ctx, refused("later")); err == nil || errors.Is(err, ErrCommitUnknown) || stored.Sequence != 0 || held != (DecisionRange{}) {
-				t.Errorf("append: %+v, %+v, %v", stored, held, err)
+			stored, held, appendErr := store.AppendDecision(ctx, refused("later"))
+			if appendErr != nil && (errors.Is(appendErr, ErrCommitUnknown) || stored.Sequence != 0 || held != (DecisionRange{})) {
+				t.Errorf("append: %+v, %+v, %v", stored, held, appendErr)
 			}
-			if err := store.Decisions(ctx, 0, func(StoredDecision) error { return nil }); err == nil {
-				t.Error("the record was read")
+			readErr := store.Decisions(ctx, 0, func(StoredDecision) error { return nil })
+			held, rangeErr := store.DecisionRange(ctx)
+			if rangeErr != nil && held != (DecisionRange{}) {
+				t.Errorf("range: %+v, %v", held, rangeErr)
 			}
-			if table == "es_installation" {
-				return
+			held, trimErr := store.TrimDecisions(ctx, 1, first.Hash)
+			if trimErr != nil && (errors.Is(trimErr, ErrNotInRecord) || held != (DecisionRange{})) {
+				t.Errorf("trim: %+v, %v", held, trimErr)
 			}
-			if held, err := store.DecisionRange(ctx); err == nil || held != (DecisionRange{}) {
-				t.Errorf("range: %+v, %v", held, err)
+			var works []string
+			for _, call := range []struct {
+				name string
+				err  error
+			}{{"append", appendErr}, {"read", readErr}, {"range", rangeErr}, {"trim", trimErr}} {
+				if call.err == nil {
+					works = append(works, call.name)
+				}
 			}
-			if held, err := store.TrimDecisions(ctx, 1, first.Hash); err == nil || errors.Is(err, ErrNotInRecord) || held != (DecisionRange{}) {
-				t.Errorf("trim: %+v, %v", held, err)
+			if got := strings.Join(works, " "); got != test.works {
+				t.Errorf("without an error: %q, want %q (append %v, read %v, range %v, trim %v)", got, test.works, appendErr, readErr, rangeErr, trimErr)
 			}
 		})
 	}
