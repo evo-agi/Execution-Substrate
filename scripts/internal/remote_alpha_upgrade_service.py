@@ -40,8 +40,10 @@ and unit only where that build would not start without it:
   rollback  (root) put back what a backup's apply changed, and nothing else,
             and restart the service, or remove the folder an apply stopped
             before it changed anything. Each copy is written next to its file
-            before the first file changes. After a failed sync, which ARS
-            records until the host reboots, ARS is left stopped. rollback
+            before the first file changes, and ARS is stopped before that
+            too. After a failed sync, which ARS records until the host
+            reboots, systemd does not start ARS until then, and no service
+            is checked, upgraded or rolled back. rollback
             records its start (rollback-started.json) before it changes
             anything and its end, with the same ID, in rollback.json, and it
             refuses a backup when a file that apply changed, or AGS's config
@@ -238,6 +240,21 @@ class Service:
         return ("[Service]\n" + "".join(f"{key}={value}\n" for key, value in self.drop_in_settings)).encode()
 
     @property
+    def hold(self):
+        """The drop-in that keeps systemd from starting the unit until the
+        host reboots, when /run is empty again."""
+        return f"/run/systemd/system/{self.name}.service.d/90-reboot-first.conf"
+
+    @property
+    def hold_data(self):
+        """systemd refuses the start, and with it that of each unit that
+        requires this one, while the file this asks for is missing or, as
+        here, there: the drop-in itself."""
+        return (f"# A sync of {self.label}'s storage failed, and this build of {self.label} would write again before the\n"
+                "# host reboots. The service upgrade wrote this file, and the reboot removes it.\n"
+                f"[Unit]\nAssertPathExists=!{self.hold}\n").encode()
+
+    @property
     def files_text(self):
         """The files a backup of this service lists, for messages."""
         if self.drop_in is None:
@@ -261,6 +278,8 @@ SERVICES = {service.name: service for service in (
     Service("ags", older_can_refuse_config=True),
     Service("egs", dependents=("es",), dependency="execution_governance", allowlist=False, trust_model=True),
 )}
+# The one whose record of a failed sync every run reads.
+ARS = SERVICES["ars"]
 # The service this run is for: --service, set once by main.
 SERVICE = None
 
@@ -1536,14 +1555,14 @@ def service_uid():
 
 
 def open_runtime_dir():
-    """A descriptor of the service's runtime folder, or None when it is not
-    there (systemd makes it when a unit with the drop-in starts)."""
+    """A descriptor of ARS's runtime folder, or None when it is not there
+    (systemd makes it when a unit with the drop-in starts)."""
     try:
-        return open_dir(host(SERVICE.runtime_dir))
+        return open_dir(host(ARS.runtime_dir))
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise Refusal(f"{SERVICE.runtime_dir} is not a folder this upgrade can use ({exc.strerror}): find out what "
+        raise Refusal(f"{ARS.runtime_dir} is not a folder this upgrade can use ({exc.strerror}): find out what "
                       "made it, and remove it") from None
 
 
@@ -1556,7 +1575,7 @@ def runtime_record_blank(dir_fd):
         return True
     try:
         data, _ = read_regular_file(RUNTIME_RECORD, RUNTIME_RECORD_BYTES, dir_fd=dir_fd,
-                                    shown=f"{SERVICE.runtime_dir}/{RUNTIME_RECORD}")
+                                    shown=f"{ARS.runtime_dir}/{RUNTIME_RECORD}")
     except Refusal:
         return False
     return not data or data == b" " * RUNTIME_RECORD_BYTES
@@ -1565,10 +1584,9 @@ def runtime_record_blank(dir_fd):
 def failed_sync():
     """What is wrong when ARS recorded a failed sync since the host started,
     or None: it must not write again before the host reboots, and an older
-    ARS, which does not read the record, would. Read as whatever is not a
-    blank record, since ARS stops for that too."""
-    if not SERVICE.runtime_dir:
-        return None
+    ARS, which does not read the record, would. A run for another service
+    could start that one, through ES, which requires ARS. Read as whatever is
+    not a blank record, since ARS stops for that too."""
     try:
         dir_fd = open_runtime_dir()
     except Refusal:
@@ -1581,7 +1599,7 @@ def failed_sync():
             return None
     finally:
         os.close(dir_fd)
-    return (f"{SERVICE.label} recorded a failed sync in {SERVICE.runtime_dir}/{RUNTIME_RECORD} and must not write again "
+    return (f"{ARS.label} recorded a failed sync in {ARS.runtime_dir}/{RUNTIME_RECORD} and must not write again "
             "before the host reboots")
 
 
@@ -2395,13 +2413,41 @@ def restore_file(entry, copy, tmp):
         raise Failed(f"{path} does not match its backup after the restore")
 
 
-def restore_files(steps, entries):
+def hold_until_reboot():
+    """Have systemd refuse to start the service until the host reboots,
+    whoever asks: an operator, another tool, or ES, which requires ARS. A
+    start that was asked for before systemd read that still goes on, and so
+    do its restarts, so stop the service again."""
+    parent = os.path.dirname(SERVICE.hold)
+    os.makedirs(host(parent), 0o755, exist_ok=True)
+    replace_host_file(SERVICE.hold, SERVICE.hold_data, root_uid(), root_gid(), DROP_IN_MODE)
+    systemctl("daemon-reload")
+    if SERVICE.hold not in unit_properties("DropInPaths").get("DropInPaths", "").split():
+        raise Refusal(f"systemd did not read {SERVICE.hold}")
+    systemctl("stop", SERVICE.name)
+
+
+def stop_before_restore(report, steps):
+    """Stop ARS, and say whether its files can go back. An older ARS does not
+    read the record of a failed sync, and a sync can fail as late as ARS's own
+    stop. So the record is read once ARS is stopped, and until then no older
+    build is there that systemd could start. After a failed sync it cannot
+    start one afterwards either."""
+    if not take_step(steps, f"stop {SERVICE.name}", lambda: systemctl("stop", SERVICE.name), True):
+        return False
+    note_failed_sync(report)
+    return "failed_sync" not in report or take_step(steps, f"keep {SERVICE.name} stopped until the host reboots",
+                                                    hold_until_reboot, True)
+
+
+def restore_files(report, steps, entries):
     """Put the files (entries with their copies) back in their order: (whether
     each step worked, whether the service can be restarted). All copies are
-    written before the first file changes, and a file that did not go back
-    stops the ones after it: most builds do not start with another build's
-    config, so the service is restarted only when the binary and the config
-    are both back. Until then it runs on with what it started with."""
+    written, and ARS is stopped, before the first file changes. A file that
+    did not go back stops the ones after it: most builds do not start with
+    another build's config, so the service is restarted only when the binary
+    and the config are both back. Until then AGS and EGS run on with what
+    they started with."""
     new = {}
 
     def write():
@@ -2412,6 +2458,8 @@ def restore_files(steps, entries):
     worked = True
     try:
         test_point("copies-written")
+        if SERVICE.runtime_dir and not stop_before_restore(report, steps):
+            return False, False
         for entry, copy in entries:
             worked &= take_step(steps, f"{'remove' if copy is None else 'restore'} {entry['path']}",
                                 lambda e=entry, c=copy: restore_file(e, c, new.get(e["path"])), True)
@@ -2427,7 +2475,7 @@ def restore(report, doc, entries, leftovers, needed):
     for it, for each dependent in needed, and for one that ran before to run
     again: ARS's stop here stops ES too. The result says what state the host
     is in, and is rolled_back only when every step worked and they do. After
-    a failed sync ARS is left stopped until the host reboots
+    a failed sync ARS stays stopped until the host reboots
     (rolled_back_reboot). As after apply's restart, the service must see the
     host's files and each file put back must still hold its copy; otherwise
     the result is rollback_failed."""
@@ -2436,22 +2484,18 @@ def restore(report, doc, entries, leftovers, needed):
     if leftovers:
         worked &= take_step(steps, "remove the temporary files a stopped upgrade left",
                             lambda: remove_leftovers(report, leftovers), True)
-    files_back, restart = restore_files(steps, entries)
+    files_back, restart = restore_files(report, steps, entries)
     worked &= files_back
     if restart:
         if any(entry["path"] == SERVICE.drop_in for entry, _ in entries):
             worked &= take_step(steps, "systemctl daemon-reload", lambda: systemctl("daemon-reload"), True)
-        if SERVICE.runtime_dir:
-            # A sync can fail as late as ARS's own stop, and an older ARS would
-            # not read the record of it. So the record is read between the two.
-            worked &= take_step(steps, f"stop {SERVICE.name}", lambda: systemctl("stop", SERVICE.name), True)
-        note_failed_sync(report)
         if "failed_sync" not in report:
             restarted = take_step(steps, f"restart {SERVICE.name}", restart_service, True)
     if not worked or not restart:
         failures = [step["error"] for step in steps if step["result"] == "failed"]
         if not restart:
-            failures.append(f"{SERVICE.name} was not restarted")
+            stopped = {"step": f"stop {SERVICE.name}", "result": "done"} in steps
+            failures.append(f"{SERVICE.name} " + ("is left stopped" if stopped else "was not restarted"))
         report["result"] = "rollback_failed"
         report["rollback_failure"] = "; ".join(failures)
         note_failed_sync(report)
@@ -2512,7 +2556,7 @@ def outcome_text(report, backup_dir, needed):
     wrong = [report[key] for key in ("rollback_failure", "restart_failure", "after_rollback_missing",
                                      "after_rollback_error", "failed_sync") if report.get(key)]
     if report["result"] == "rolled_back_reboot":
-        wrong.append(f"{SERVICE.name} is left stopped until then")
+        wrong.append(f"{SERVICE.name} stays stopped until then ({SERVICE.hold})")
     todo = ["reboot the host now"] if "failed_sync" in report else []
     if report["result"] == "rollback_failed":
         shown = os.path.join(SERVICE.backup_root, os.path.basename(os.path.normpath(backup_dir)))

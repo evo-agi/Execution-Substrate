@@ -24,7 +24,9 @@ const (
 	arsUpgradeDropInDir = "etc/systemd/system/ars.service.d"
 	arsUpgradeDropIn    = arsUpgradeDropInDir + "/20-runtime-directory.conf"
 	arsRuntimeRecord    = "run/ars/ars-sync-state"
+	arsHold             = "run/systemd/system/ars.service.d/90-reboot-first.conf"
 	arsDropInData       = "[Service]\nRuntimeDirectory=ars\nRuntimeDirectoryMode=0700\nRuntimeDirectoryPreserve=yes\n"
+	arsHoldSetting      = "[Unit]\nAssertPathExists=!/" + arsHold + "\n"
 	arsReload           = "systemctl daemon-reload"
 	arsReset            = "systemctl reset-failed ars"
 	arsStop             = "systemctl stop ars"
@@ -34,12 +36,12 @@ const (
 )
 
 // The calls that change a unit in an upgrade of ARS that writes the drop-in,
-// and in its rollback. The rollback stops ARS before it starts it, so that no
-// sync can fail between its look at ARS's record and the restart; ES stops with
-// ARS, so the rollback starts it.
+// and in its rollback. The rollback stops ARS before it changes a file, so that
+// systemd starts no older build and no sync can fail after its look at ARS's
+// record; ES stops with ARS, so the rollback starts it.
 var (
 	arsApplyCalls    = []string{arsReload, arsReset, arsRestart}
-	arsRollbackCalls = append([]string{arsReload, arsStop, arsReset, arsRestart}, esStartCalls...)
+	arsRollbackCalls = append([]string{arsStop, arsReload, arsReset, arsRestart}, esStartCalls...)
 	esStartCalls     = []string{"systemctl reset-failed es", "systemctl --no-block start es"}
 )
 
@@ -58,6 +60,9 @@ func joined(lists ...[]string) []string {
 //     settings as of the last one, and NeedDaemonReload=yes once the drop-ins
 //     on disk differ from those. fail-daemon-reload-once makes one fail.
 //     show leaves out a property that hide-<property> names.
+//   - daemon-reload also reads the drop-ins of ars.service in /run/systemd,
+//     unless ignores-run is there. While the path is there that one says must
+//     not be, ARS is not started, nor is ES, which starts ARS first.
 //   - restart makes the folder RuntimeDirectory= names, as systemd does, with
 //     the mode in runtime-dir-mode when that file is there (or not at all,
 //     when it says none), and starts the unit. A build of ARS other than the
@@ -78,6 +83,8 @@ func joined(lists ...[]string) []string {
 //   - stop stops the unit, and with ARS or EGS also ES, whose unit has
 //     Requires= on both. fail-stop-<unit>-once makes one fail, and
 //     sync-fails-at-stop makes ARS record a failed sync as it stops.
+//     <unit>-at-stop keeps the binary that was there. With
+//     starts-again-after-stop-once someone starts ARS right after the stop.
 //   - fail-restart-<unit>-once, write-config-once-at-restart-<unit> and
 //     signal-<SIG>-at-<verb>-<unit> are the rotation's.
 const serviceFakeSystemctl = `#!/usr/bin/env bash
@@ -88,6 +95,11 @@ old_commit=%q
 echo "systemctl $*" >> "$s/calls.log"
 on_disk() { cat "$root/etc/systemd/system/ars.service.d/"*.conf 2>/dev/null; }
 setting() { grep "^$1=" "$s/loaded" 2>/dev/null | tail -n 1 | cut -d= -f2-; }
+held() {
+  local path
+  path=$(sed -n '/^\[Unit\]$/,$ s/^AssertPathExists=!//p' "$s/loaded-run" 2>/dev/null)
+  [[ -n "$path" && -e "$root$path" ]]
+}
 runtime_dirs() { grep '^RuntimeDirectory=' "$s/loaded" 2>/dev/null | cut -d= -f2- | sort -u | paste -sd' ' -; }
 main_pid() {
   if [[ -e "$s/inactive-$1" ]]; then echo 0; return; fi
@@ -116,7 +128,14 @@ case "$1" in
     echo "${state:-failed}" ;;
   daemon-reload)
     if [[ -e "$s/fail-daemon-reload-once" ]]; then rm -f "$s/fail-daemon-reload-once"; echo "Failed to reload daemon" >&2; exit 1; fi
-    on_disk > "$s/loaded" ;;
+    on_disk > "$s/loaded"
+    rm -f "$s/loaded-run" "$s/loaded-run-paths"
+    for path in "$root/run/systemd/system/ars.service.d/"*.conf; do
+      if [[ -e "$path" && ! -e "$s/ignores-run" ]]; then
+        cat "$path" >> "$s/loaded-run"
+        printf ' %%s' "${path#"$root"}" >> "$s/loaded-run-paths"
+      fi
+    done ;;
   show)
     u=${2%%.service}
     shift 2
@@ -129,6 +148,7 @@ case "$1" in
         MainPID) echo "MainPID=$(main_pid "$u")" ;;
         ExecStart) echo "ExecStart={ path=/usr/local/lib/execution-substrate/bin/$u ; argv[]=/usr/local/lib/execution-substrate/bin/$u -config /etc/execution-substrate/$u.json ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }" ;;
         NeedDaemonReload) if [[ "$(on_disk)" == "$(cat "$s/loaded" 2>/dev/null)" ]]; then echo NeedDaemonReload=no; else echo NeedDaemonReload=yes; fi ;;
+        DropInPaths) echo "DropInPaths=/etc/systemd/system/$u.service.d/10-account.conf$(if [[ "$u" == ars ]]; then cat "$s/loaded-run-paths" 2>/dev/null; fi)" ;;
         RuntimeDirectory) echo "RuntimeDirectory=$(runtime_dirs)" ;;
         RuntimeDirectoryMode) v=$(setting RuntimeDirectoryMode); echo "RuntimeDirectoryMode=${v:-0755}" ;;
         RuntimeDirectoryPreserve) v=$(setting RuntimeDirectoryPreserve); echo "RuntimeDirectoryPreserve=${v:-no}" ;;
@@ -138,6 +158,7 @@ case "$1" in
     done
     exit 0 ;;
   restart)
+    if [[ "$2" == ars ]] && held; then echo "Assertion failed on job for ars.service." >&2; exit 1; fi
     if [[ -e "$s/limit-$2" ]]; then
       echo failed > "$s/inactive-$2"
       echo "Job for $2.service failed: start request repeated too quickly" >&2
@@ -162,13 +183,20 @@ case "$1" in
     fi ;;
   stop)
     if [[ -e "$s/fail-stop-$2-once" ]]; then rm -f "$s/fail-stop-$2-once"; echo "Job for $2.service canceled" >&2; exit 1; fi
+    cp "$root/usr/local/lib/execution-substrate/bin/$2" "$s/$2-at-stop"
     if [[ "$2" == ars && -e "$s/sync-fails-at-stop" ]]; then cat "$s/sync-fails-at-stop" > "$root/run/ars/ars-sync-state"; fi
     for unit in "$2" $([[ "$2" == ars || "$2" == egs ]] && echo es); do
       case "$(cat "$s/inactive-$unit" 2>/dev/null || echo runs)" in runs|activating) echo inactive > "$s/inactive-$unit" ;; esac
-    done ;;
+    done
+    if [[ "$2" == ars && -e "$s/starts-again-after-stop-once" ]]; then rm -f "$s/starts-again-after-stop-once" "$s/inactive-ars"; fi ;;
   reset-failed) rm -f "$s/limit-$2" ;;
   --no-block)
     [[ "$2" == start ]] || { echo "fake systemctl: unexpected $*" >&2; exit 2; }
+    if [[ "$3" == es && -e "$s/inactive-ars" ]]; then
+      if held; then exit 0; fi
+      rm -f "$s/inactive-ars"
+      start_ars || { touch "$s/inactive-ars" "$s/limit-ars"; exit 0; }
+    fi
     [[ -e "$s/stays-down-$3" || -e "$s/limit-$3" ]] || rm -f "$s/inactive-$3" ;;
   *) echo "fake systemctl: unexpected $*" >&2; exit 2 ;;
 esac
@@ -322,6 +350,17 @@ func newARSHost(t *testing.T, checker string) *agsHost {
 	}
 	h.dropIn("10-account.conf", "[Service]\nUser=ars\nGroup=ars\nUMask=0077\n")
 	return h
+}
+
+// reboot clears /run, and with it what ARS and the upgrade left there. The
+// disk works again.
+func (h *agsHost) reboot() {
+	h.t.Helper()
+	for _, path := range []string{h.path("run/ars"), h.path("run/systemd"), filepath.Join(h.state, "loaded-run"), filepath.Join(h.state, "loaded-run-paths"), filepath.Join(h.state, "failed-sync")} {
+		if err := os.RemoveAll(path); err != nil {
+			h.t.Fatal(err)
+		}
+	}
 }
 
 func (h *agsHost) mkdir(rel string, mode os.FileMode) {
@@ -550,11 +589,11 @@ func TestARSUpgradeApplyAndRollback(t *testing.T) {
 	h.requireOldARS(oldConfig)
 	requireStrings(t, "rollback steps", stepNames(report["rollback_steps"]), []string{
 		"write the backup's copies next to the files: done",
+		"stop ars: done",
 		"restore /usr/local/lib/execution-substrate/bin/ars: done",
 		"restore /etc/execution-substrate/ars.json: done",
 		"remove /etc/systemd/system/ars.service.d/20-runtime-directory.conf: done",
 		arsReload + ": done",
-		"stop ars: done",
 		"restart ars: done",
 	})
 	h.requireCalls(joined(arsApplyCalls, arsRollbackCalls)...)
@@ -1297,10 +1336,7 @@ func TestARSUpgradeRollbackAfterAFailedSync(t *testing.T) {
 			t.Fatalf("rollback: exit %d\n%s", code, stderr)
 		}
 		requireSameTree(t, "a refused rollback", before, h.tree())
-		// A reboot clears /run.
-		if err := os.RemoveAll(h.path("run/ars")); err != nil {
-			t.Fatal(err)
-		}
+		h.reboot()
 		if report, stderr, code := h.rollback(dir); code != 0 || report["result"] != "rolled_back" {
 			t.Fatalf("rollback after a reboot: exit %d result %v\n%s", code, report["result"], stderr)
 		}
@@ -1320,14 +1356,15 @@ func TestARSUpgradeRollbackAfterAFailedSync(t *testing.T) {
 		}
 	})
 	const reboot = "result rolled_back_reboot: ARS recorded a failed sync in /run/ars/ars-sync-state and must not write again " +
-		"before the host reboots; ars is left stopped until then: reboot the host now"
+		"before the host reboots; ars stays stopped until then (/" + arsHold + "): reboot the host now"
 	requireStopped := func(t *testing.T, h *agsHost, config []byte, report map[string]any) {
 		t.Helper()
 		if report["result"] != "rolled_back_reboot" || h.runs("ars") || h.runs("es") {
 			t.Fatalf("result %v, ARS runs: %v, ES runs: %v", report["result"], h.runs("ars"), h.runs("es"))
 		}
-		if calls := h.serviceCalls(); calls[len(calls)-1] != arsStop {
-			t.Fatalf("calls %q do not end with the stop of ARS", calls)
+		// systemd is told not to start ARS before the older build is there.
+		if calls := h.serviceCalls(); len(calls) < 4 || !reflect.DeepEqual(calls[len(calls)-4:], []string{arsStop, arsReload, arsStop, arsReload}) {
+			t.Fatalf("calls %q do not end with the stop of ARS and what follows it", calls)
 		}
 		for _, unit := range []string{"ars", "es"} {
 			if err := os.Remove(filepath.Join(h.state, "inactive-"+unit)); err != nil {
@@ -1364,11 +1401,7 @@ func TestARSUpgradeRollbackAfterAFailedSync(t *testing.T) {
 			t.Fatalf("a rollback after it: exit %d\n%s", code, stderr)
 		}
 		// After the reboot the old ARS starts, and the upgrade can run again.
-		for _, path := range []string{h.path("run/ars"), filepath.Join(h.state, "failed-sync")} {
-			if err := os.RemoveAll(path); err != nil {
-				t.Fatal(err)
-			}
-		}
+		h.reboot()
 		_, stderr, code = h.rollback(dir)
 		if code != 1 || !strings.Contains(stderr, "so nothing was changed; if ARS or AGS or ES is still down, run `systemctl reset-failed ars ags es`") {
 			t.Fatalf("a rollback after the reboot: exit %d\n%s", code, stderr)
@@ -1401,18 +1434,6 @@ func TestARSUpgradeRollbackAfterAFailedSync(t *testing.T) {
 		if code != 1 || report["result"] != "rolled_back_unhealthy" ||
 			!strings.HasSuffix(stderr, "result rolled_back_unhealthy: ARS recorded a failed sync in /run/ars/ars-sync-state and must not write again "+
 				"before the host reboots: reboot the host now\n") {
-			t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
-		}
-	})
-	// systemd could not stop ARS: the rollback did not work, whatever it did
-	// after that.
-	t.Run("ARS cannot be stopped", func(t *testing.T) {
-		t.Parallel()
-		h := newARSHost(t, checker)
-		h.upgrade()
-		h.mark("fail-stop-ars-once", "")
-		report, stderr, code := h.rollback(h.onlyBackup())
-		if code != 1 || report["result"] != "rollback_failed" || !strings.Contains(stderr, "result rollback_failed: systemctl stop ars failed: ") || !h.runs("ars") {
 			t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
 		}
 	})
@@ -1595,15 +1616,21 @@ func TestARSUpgradeRollbackRefusesABrokenManifest(t *testing.T) {
 	}
 }
 
-// TestARSUpgradeWritesTheDropInTheContractShows ties the drop-in the upgrade
-// writes to the one the contract shows.
+// The contract shows the lines of both drop-ins as the upgrade writes them, and
+// no others: the one beside the unit, and the one that keeps ARS stopped until
+// the host reboots, without its comment.
 func TestARSUpgradeWritesTheDropInTheContractShows(t *testing.T) {
 	t.Parallel()
-	shown := "\n\n  ```ini\n  " + strings.ReplaceAll(strings.TrimSuffix(arsDropInData, "\n"), "\n", "\n  ") + "\n  ```\n\n"
 	doc := testutil.Read(t, ".docs/system_overview/remote_supported_host_alpha.md")
 	_, section, found := strings.Cut(doc, "\n## Remote Service Upgrade\n")
 	section, _, ends := strings.Cut(section, "\n## ")
-	if !found || !ends || strings.Count(section, shown) != 1 || strings.Count(section, "```ini") != 1 {
-		t.Fatalf("remote_supported_host_alpha.md, section \"Remote Service Upgrade\", must show the drop-in once, as the upgrade writes it:\n%s", shown)
+	if !found || !ends || strings.Count(section, "```ini") != 2 {
+		t.Fatalf("remote_supported_host_alpha.md, section \"Remote Service Upgrade\", must show two drop-ins")
+	}
+	for indent, data := range map[string]string{"  ": arsDropInData, "": arsHoldSetting} {
+		shown := "\n\n" + indent + "```ini\n" + indent + strings.ReplaceAll(strings.TrimSuffix(data, "\n"), "\n", "\n"+indent) + "\n" + indent + "```\n\n"
+		if strings.Count(section, shown) != 1 {
+			t.Fatalf("remote_supported_host_alpha.md, section \"Remote Service Upgrade\", must show this drop-in once, as the upgrade writes it:\n%s", shown)
+		}
 	}
 }

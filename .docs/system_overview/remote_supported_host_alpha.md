@@ -9140,7 +9140,14 @@ the key order is kept. A config that needs no change is not written at all.
 - the payload or the config check refuses (above);
 - a folder of a config check is left (above);
 - an upgrade or a rollback of the service did not finish, or a temporary file
-  of one is left next to a file it writes, as for the rotation.
+  of one is left next to a file it writes, as for the rotation;
+- ARS recorded a failed sync since the host started: `/run/ars/ars-sync-state`
+  holds anything but 4096 spaces (a missing or an empty record is none). Such
+  an ARS must not write before the host reboots, and an older build does not
+  read the record. This refuses AGS and EGS too: their upgrade or rollback can
+  start ES, and with it ARS, which ES requires. Reboot the host first. The
+  upgrade reads this record only, not the markers ARS also leaves beside its
+  blobs and its index.
 
 For ARS they also refuse a host where:
 
@@ -9151,12 +9158,7 @@ For ARS they also refuse a host where:
   put into effect whatever else changed there;
 - the unit has a `RuntimeDirectory` without the drop-in, or with it other
   values of the three settings than the drop-in's;
-- `/run/ars` is there but is not a folder `ars:ars 0700`;
-- ARS recorded a failed sync since the host started: `/run/ars/ars-sync-state`
-  holds anything but 4096 spaces (a missing or an empty record is none). Such
-  an ARS must not write before the host reboots, and an older build does not
-  read the record. Reboot the host first. The upgrade reads this record only,
-  not the markers ARS also leaves beside its blobs and its index.
+- `/run/ars` is there but is not a folder `ars:ars 0700`.
 
 `apply` then:
 
@@ -9242,13 +9244,33 @@ ready or not, and starts one that is down, once. Last, it compares the files
 as in step 7 (a running service must see the host's files, and the binary and
 the config must still hold the copy put back).
 
-A rollback of ARS stops ARS, reads its record of a failed sync (above), and
-only then restarts it, since a sync can fail as late as ARS's own stop and an
-older build does not read the record. With a failed sync on record it leaves
-ARS stopped, and with it the services that require it, until the host reboots:
-the reboot clears the record, and ARS then starts with the host when its unit
-is enabled. A rollback leaves `/run/ars` in place until the next reboot: it
-may hold that record, and the upgrade can run again with it there.
+A rollback of ARS stops ARS once the copies are written and before the first
+file changes, so that systemd, which starts a service again when it ends by
+itself, starts no older build. Only then does it read ARS's record of a failed
+sync (above), since a sync can fail as late as ARS's own stop and an older
+build does not read the record. When the stop fails or takes longer than 120
+seconds, or a file does not go back, it does not start ARS again: the result
+is `rollback_failed`.
+
+With a failed sync on record nothing may start the older build before the host
+reboots, nor ES, which requires ARS and would start it. So before the first
+file changes the rollback writes the drop-in
+`/run/systemd/system/ars.service.d/90-reboot-first.conf` and has systemd read
+it:
+
+```ini
+[Unit]
+AssertPathExists=!/run/systemd/system/ars.service.d/90-reboot-first.conf
+```
+
+While that file is there systemd refuses to start ARS, and with it each
+service that requires ARS, whoever asks. A start asked for before systemd read
+the drop-in still goes on, and so do its restarts, so the rollback then stops
+ARS once more. When systemd does not read it, or that stop fails, no file goes
+back and the result is `rollback_failed`. The reboot clears `/run`, so the
+record and the drop-in are gone, and ARS then starts with the host when its
+unit is enabled. A rollback leaves `/run/ars` in place until the next reboot:
+it may hold that record, and the upgrade can run again with it there.
 
 The result, in the report and in the last line, is one of:
 
@@ -9257,7 +9279,7 @@ The result, in the report and in the last line, is one of:
 | `upgraded` | the service runs the payload's build and is ready, and so is each service that asks it and was ready before |
 | `rolled_back` | the files are back, the service is ready, and so is each service that asks it and was ready before; each other one that ran before runs |
 | `rolled_back_unhealthy` | the files are back, but the restart failed, or the service, or one that asks it, is not as it must be for `rolled_back`; or an ARS that keeps the record of a failed sync has recorded one |
-| `rolled_back_reboot` | ARS only: the files are back and ARS is left stopped, because it recorded a failed sync; reboot the host |
+| `rolled_back_reboot` | ARS only: the files are back and systemd starts neither ARS nor ES before the host reboots, because ARS recorded a failed sync; reboot the host, and start or roll back nothing before |
 | `rollback_failed` | a file could not be put back, systemd could not read the unit's files or stop ARS, the service sees other files, or a file no longer holds its copy; the service, and those that ask it, may be down |
 
 `apply` exits 1 on any but the first, and `rollback` on any but `rolled_back`.
@@ -9310,18 +9332,18 @@ or by hand. When that backup's upgrade or rollback did not finish, the refusal
 and `check` say how to go on: note what changed in the file, put the backup's
 copy back by hand, roll back again, and then make that change again. It
 refuses a backup whose last result is `rolled_back`, `rolled_back_unhealthy`
-or `rolled_back_reboot`. It refuses to roll ARS back while ARS's record names
-a failed sync (above): the older ARS would write again before the reboot. The
-rollback that `apply` makes itself does not wait for that, since an ARS that
-stopped its writes is not ready and is then what failed: it leaves ARS stopped
-(above), and `check` names the record from then on. It requires what `apply`'s
-rollback requires, of the services that were ready before the upgrade
-(`ready_dependents`) or when the rollback started. It writes
-`rollback-started.json` (with an ID) before it changes anything and its
-report, with the same ID, to `rollback.json` when it ends; `check` names a
-rollback that recorded no end, or that ended `rollback_failed`, until a later
-rollback of that folder ends otherwise or, once the host is settled by hand,
-the folder is moved out of the backup root.
+or `rolled_back_reboot`. It refuses to roll any of the three back while ARS's
+record names a failed sync (above): that could start an older ARS, which would
+write again before the reboot. The rollback that `apply` makes itself does not
+wait for that, since an ARS that stopped its writes is not ready and is then
+what failed: it keeps ARS stopped (above), and `check` names the record from
+then on. It requires what `apply`'s rollback requires, of the services that
+were ready before the upgrade (`ready_dependents`) or when the rollback
+started. It writes `rollback-started.json` (with an ID) before it changes
+anything and its report, with the same ID, to `rollback.json` when it ends;
+`check` names a rollback that recorded no end, or that ended
+`rollback_failed`, until a later rollback of that folder ends otherwise or,
+once the host is settled by hand, the folder is moved out of the backup root.
 
 Copies of `ars.json` and `ags.json` made before the upgrade, such as an
 ES-upgrade backup or a recovery archive, list `operator`, which the upgraded
@@ -9394,7 +9416,7 @@ ready, or ran, and is not or does not after a rollback; a kill at five points
 of `apply` and three of `rollback`, each settled by a rollback; every host
 refused for ARS above, with nothing changed, and an empty or blank record, a
 runtime directory and a drop-in that are there already accepted; `rollback`
-refused after a failed sync until `/run/ars` is gone; ARS left stopped by a
+refused after a failed sync until `/run/ars` is gone; ARS kept stopped by a
 rollback of `apply`'s own, or one that ARS's stop makes a sync fail in; and a
 drop-in changed by hand never written over.
 `scripts/remote_alpha_upgrade_service_egs_test.go` runs EGS's: the binary
@@ -9417,12 +9439,17 @@ is back already; ES started again after an upgrade that a kill stopped; a
 manifest whose `ready_dependents` is missing, not in order or not the
 service's refused; a revocation in `egs.json`, and any other file that `apply`
 did not change, left as it is; AGS not rolled back once `ags.json` changed;
-and the advice for a file that changed. The rollback says so when systemd does
-not restart the service, or when `es.json` no longer says how to ask it. It
-also sends `check` and `apply` each of the four signals during the config
-check, which leave no folder, and has a folder that a kill left named, but not
-one of a `check` that runs; and it ends a program that hangs or prints without
-end.
+the advice for a file that changed; ARS stopped before its first file changes,
+and not started again when that stop fails; with a failed sync on record,
+`check`, `apply` and `rollback` of each of the three refused with nothing
+changed, and an ARS that someone starts right after the stop stopped again;
+and after `rolled_back_reboot` a start of ES that starts neither ARS nor ES
+until the reboot, or no file changed when systemd does not read the drop-in
+for that. The rollback says so when systemd does not restart the service, or
+when `es.json` no longer says how to ask it. It also sends `check` and `apply`
+each of the four signals during the config check, which leave no folder, and
+has a folder that a kill left named, but not one of a `check` that runs; and
+it ends a program that hangs or prints without end.
 
 `scripts/remote_alpha_upgrade_service_build_test.go` runs
 `build` against a throwaway git repository with a fake `go`: the payload
