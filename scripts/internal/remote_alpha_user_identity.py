@@ -1940,7 +1940,7 @@ def take_lock(L: Layout):
         # takes it out.
         os.close(fd)
         raise Refusal(f"lock file {L.lock_path} can be opened by other accounts (mode {stat.S_IMODE(st.st_mode):04o}), "
-                      "and any of them could hold it and keep this helper, the ES upgrade, the AGS upgrade, the signing "
+                      "and any of them could hold it and keep this helper, the ES upgrade, the service upgrade, the signing "
                       "key rotation, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue "
                       f"out. Once none of them runs (fuser -v {L.lock_path} lists each process that has it open), remove "
                       "it and run this again: the next run makes it 0600")
@@ -1948,8 +1948,8 @@ def take_lock(L: Layout):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
-        raise Refusal("another run of this helper, the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the AGS upgrade "
-                      "(scripts/remote_alpha_upgrade_ags.sh), the signing key rotation "
+        raise Refusal("another run of this helper, the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the service upgrade "
+                      "(scripts/remote_alpha_upgrade_service.sh), the signing key rotation "
                       "(scripts/remote_alpha_rotate_signing_keys.sh), the host updates "
                       "(scripts/remote_alpha_host_updates.sh), the ES config/TLS preparation "
                       "(scripts/remote_alpha_prepare_es_config_tls.sh), the ARS or EGS hardening "

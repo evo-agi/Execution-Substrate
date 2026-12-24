@@ -59,7 +59,7 @@ func TestRemoteAlphaSetupToolsDocsHoldTheirChecks(t *testing.T) {
 	)
 
 	assertContainsAll(t, "the lock on the service configs", remote,
-		"Every tool that rewrites a service config in `/etc/execution-substrate` holds this lock from its first read of a config to its last write of one, so none puts back what another changed in between: this helper, the ES and AGS upgrades, the signing key rotation, the recovery reissue, the ES config/TLS preparation, and the ARS and EGS hardening.",
+		"Every tool that rewrites a service config in `/etc/execution-substrate` holds this lock from its first read of a config to its last write of one, so none puts back what another changed in between: this helper, the ES upgrade, the service upgrade (of ARS, AGS or EGS), the signing key rotation, the recovery reissue, the ES config/TLS preparation, and the ARS and EGS hardening.",
 		"The last three take it with `remote_alpha_take_user_identity_lock`, a function defined in `scripts/internal/remote_alpha_user_identity_lock.sh`; each carries a copy, because a helper staged to the host has only its own files there.",
 		"`scripts/remote_alpha_service_config_lock_test.go` keeps the copies equal, and fails for a script in `scripts/` that names a service config, or the folder `/etc/execution-substrate`, until it lists the script as one that takes the lock or as one that needs none. It cannot see a script that gets the path from elsewhere, such as from an argument or from a systemd unit.",
 		"Each request that such a tool makes with `curl` has a time limit, so a service that accepts a request and never answers fails its check, and the tool goes on to its end and lets go of the lock. The same test fails for a `curl` call without a limit.",
@@ -75,9 +75,9 @@ func TestRemoteAlphaSetupToolsDocsHoldTheirChecks(t *testing.T) {
 		"That run rewrites `es.json` under the user identity helper's lock "+lockSection,
 	)
 	assertContainsAll(t, "the lock on the service configs", runbook,
-		"requires this helper, the ES upgrade, the AGS upgrade, the signing key rotation, the ES config/TLS preparation and the ARS and EGS hardening each to refuse a lock file another account owns.",
+		"requires this helper, the ES upgrade, the service upgrade, the signing key rotation, the ES config/TLS preparation and the ARS and EGS hardening each to refuse a lock file another account owns.",
 		"so that neither the helper, the ES upgrade, the ES config/TLS preparation, the recovery reissue nor the signing key rotation changes `es.json` meanwhile:",
-		"is the one lock between this helper, the ES upgrade, the AGS upgrade, the signing key rotation, the host updates (`scripts/remote_alpha_host_updates.sh`, each command but `check`), the ES config/TLS preparation, the ARS and EGS hardening, the recovery reissue, the hand edit in step 6 and the removal of a publisher in step 8 of",
+		"is the one lock between this helper, the ES upgrade, the service upgrade (of ARS, AGS or EGS), the signing key rotation, the host updates (`scripts/remote_alpha_host_updates.sh`, each command but `check`), the ES config/TLS preparation, the ARS and EGS hardening, the recovery reissue, the hand edit in step 6 and the removal of a publisher in step 8 of",
 		"So each of these tools refuses a lock file that is not a regular file root owns, or that gives its group or other accounts any access (an ACL entry for another account counts: it shows in the group bits), and changes nothing.",
 		"- **2026-12-23:** the ES config/TLS preparation (`scripts/remote_alpha_prepare_es_config_tls.sh`) and the ARS and EGS hardening (`scripts/remote_alpha_harden_ars_service.sh`, `scripts/remote_alpha_harden_egs_service.sh`) hold this helper's lock too, and each tool names them when it finds the lock held. Not run on the box yet.",
 	)

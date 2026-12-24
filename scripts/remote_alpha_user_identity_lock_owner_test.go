@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// The user identity helper, the ES upgrade, the AGS upgrade, the signing key
+// The user identity helper, the ES upgrade, the service upgrade, the signing key
 // rotation, the host updates tool and the shell tools that rewrite a service
 // config take one lock,
 // /run/execution-substrate-remote-alpha-user-identity.lock, and each refuses
@@ -56,7 +56,7 @@ func TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot(t *testing.T) {
 			"the lock file /run/execution-substrate-remote-alpha-user-identity.lock is not a regular file owned by this user; nothing was changed"},
 		{"the signing key rotation", "rotation", "scripts/internal/remote_alpha_rotate_signing_keys.py",
 			"the lock file /run/execution-substrate-remote-alpha-user-identity.lock is not a regular file owned by this user; nothing was changed"},
-		{"the AGS upgrade", "ags", "scripts/internal/remote_alpha_upgrade_ags.py",
+		{"the service upgrade", "ags", "scripts/internal/remote_alpha_upgrade_service.py",
 			"the lock file /run/execution-substrate-remote-alpha-user-identity.lock is not a regular file owned by this user; nothing was changed"},
 		{"the host updates tool", "updates", hostUpdatesTool,
 			"/run/execution-substrate-remote-alpha-user-identity.lock is not a file that only root can open, so another account could hold it; remove it once no Remote Alpha tool runs"},

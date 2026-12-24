@@ -537,9 +537,9 @@ USER_IDENTITY_WAY = ("revoke every user name and then run revoke --name <the las
                      "scripts/remote_alpha_user_identity.sh (see the user identity runbook), then run this again")
 # The helper, the recovery reissue of the Remote Alpha Linux recovery
 # runbook, the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh),
-# the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh), the ES config/TLS
-# preparation (scripts/remote_alpha_prepare_es_config_tls.sh) and the ARS and
-# EGS hardening (scripts/remote_alpha_harden_ars_service.sh,
+# the service upgrade (scripts/remote_alpha_upgrade_service.sh), the ES
+# config/TLS preparation (scripts/remote_alpha_prepare_es_config_tls.sh) and
+# the ARS and EGS hardening (scripts/remote_alpha_harden_ars_service.sh,
 # scripts/remote_alpha_harden_egs_service.sh) change the service configs and
 # the client CA files only while they hold this lock. restore, rollback and
 # apply hold it from their first read of those files to their last write, so
@@ -654,7 +654,7 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
                       f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep the ES upgrade, "
-                      "the user identity helper, the signing key rotation, the AGS upgrade, the ES config/TLS "
+                      "the user identity helper, the signing key rotation, the service upgrade, the ES config/TLS "
                       "preparation, the ARS and EGS hardening and the recovery reissue out; nothing was changed. "
                       f"Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each "
                       "process that has it open), remove it and run this again: the next run makes it 0600")
@@ -664,8 +664,8 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"another apply, rollback or restore of this upgrade, a run of the user identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the signing key rotation "
-                      f"(scripts/remote_alpha_rotate_signing_keys.sh), of the AGS upgrade "
-                      f"(scripts/remote_alpha_upgrade_ags.sh), of the host updates "
+                      f"(scripts/remote_alpha_rotate_signing_keys.sh), of the service upgrade "
+                      f"(scripts/remote_alpha_upgrade_service.sh), of the host updates "
                       f"(scripts/remote_alpha_host_updates.sh), of the ES config/TLS preparation "
                       f"(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
                       f"(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) "
@@ -1979,7 +1979,7 @@ def cmd_rollback(args):
 # --- go build info ---
 # Go build info, read from a binary without running it: the Go version, the
 # main package and the build settings, as `go version -m` prints them. The
-# AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py), the ES upgrade
+# service upgrade (scripts/internal/remote_alpha_upgrade_service.py), the ES upgrade
 # (scripts/internal/remote_alpha_upgrade_es.py) and the ES binary deployment's
 # build (scripts/internal/remote_alpha_deploy_es_binaries_build.py) carry this
 # block word for word, and a test holds them together. It raises the
@@ -2181,7 +2181,7 @@ def build_settings_problem(blob, what):
 # the binaries (files) come from the clone too, each read once and compared
 # with the commit's tree by its git blob hash and mode before the clone's
 # last comparison, so they are the commit's by construction and never the
-# caller's worktree copies. The AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py),
+# caller's worktree copies. The service upgrade (scripts/internal/remote_alpha_upgrade_service.py),
 # the ES upgrade (scripts/internal/remote_alpha_upgrade_es.py) and the ES
 # binary deployment's build
 # (scripts/internal/remote_alpha_deploy_es_binaries_build.py) carry this

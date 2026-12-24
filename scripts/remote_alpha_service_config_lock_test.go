@@ -240,8 +240,8 @@ var serviceConfigLockTakers = map[string]string{
 	"scripts/internal/remote_alpha_host_updates.py":          "scripts/remote_alpha_host_updates.sh",
 	"scripts/internal/remote_alpha_prepare_es_config_tls.sh": "scripts/remote_alpha_prepare_es_config_tls.sh",
 	"scripts/internal/remote_alpha_rotate_signing_keys.py":   "scripts/remote_alpha_rotate_signing_keys.sh",
-	"scripts/internal/remote_alpha_upgrade_ags.py":           "scripts/remote_alpha_upgrade_ags.sh",
 	"scripts/internal/remote_alpha_upgrade_es.py":            "scripts/remote_alpha_upgrade_es.sh",
+	"scripts/internal/remote_alpha_upgrade_service.py":       "scripts/remote_alpha_upgrade_service.sh",
 	"scripts/internal/remote_alpha_user_identity.py":         "scripts/remote_alpha_user_identity.sh",
 }
 
@@ -379,8 +379,8 @@ func TestEveryServiceConfigWriterTakesTheUserIdentityLock(t *testing.T) {
 // refusals of a held lock and of a lock file other accounts can open.
 func serviceConfigLockBusy(lock string) string {
 	return "remote alpha user identity lock: another run of this step, a run of the user identity helper " +
-		"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the AGS " +
-		"upgrade (scripts/remote_alpha_upgrade_ags.sh), of the signing key rotation " +
+		"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the " +
+		"service upgrade (scripts/remote_alpha_upgrade_service.sh), of the signing key rotation " +
 		"(scripts/remote_alpha_rotate_signing_keys.sh), of the host updates (scripts/remote_alpha_host_updates.sh), " +
 		"of the ES config/TLS preparation " +
 		"(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening " +
@@ -391,7 +391,7 @@ func serviceConfigLockBusy(lock string) string {
 
 func serviceConfigLockLoose(lock string, mode os.FileMode) string {
 	return fmt.Sprintf("remote alpha user identity lock: the lock file %[1]s can be opened by other accounts (mode %04[2]o), "+
-		"and any of them could hold it and keep this step, the user identity helper, the ES upgrade, the AGS upgrade, "+
+		"and any of them could hold it and keep this step, the user identity helper, the ES upgrade, the service upgrade, "+
 		"the signing key rotation, the host updates, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue "+
 		"out; nothing was changed. Once none of them runs (fuser -v %[1]s lists each process that has it open), "+
 		"remove it and run this again: the next run makes it 0600\n", lock, mode)
