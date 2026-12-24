@@ -32,6 +32,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -251,6 +252,17 @@ func fuzzContractRoundTrip[T any](t *testing.T, raw []byte, label string) (T, bo
 	return first, true
 }
 
+func fuzzTrustAllocatedBytes() uint64 {
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	return stats.TotalAlloc
+}
+
+func fuzzTrustAllocationLimit(inputLen int) uint64 {
+	// The first inputs allocate about 27 KiB, or 57 KiB with -race.
+	return uint64(1<<20) + uint64(inputLen)*64
+}
+
 func FuzzTrustModelRecord(f *testing.F) {
 	base := fuzzTrustBaseModel()
 	if err := base.Validate(); err != nil {
@@ -295,9 +307,13 @@ func FuzzTrustModelRecord(f *testing.F) {
 		f.Add(baseJSON, uint8(i), "mutated-"+mutation.name)
 		f.Add(baseJSON, uint8(i), strings.ToUpper(good))
 		f.Add(baseJSON, uint8(i), good+"x")
+		if mutation.name == "runtime_trust.signer_policy.revoked_signers" {
+			f.Add(baseJSON, uint8(i), "zz")
+		}
 	}
 	f.Add(baseJSON, uint8(0), base.Format) // an unchanged signed value
 	f.Fuzz(func(t *testing.T, raw []byte, field uint8, content string) {
+		before := fuzzTrustAllocatedBytes()
 		// Statements 1 and 2: arbitrary JSON through every function and the
 		// JSON reader/writer round trip.
 		_ = contract.ValidNoncedTrustModelNonce(string(raw))
@@ -408,6 +424,11 @@ func FuzzTrustModelRecord(f *testing.F) {
 		}
 		if !sequencedChanged && baseSequencedDigest != mutatedSequencedDigest {
 			t.Fatalf("unchanged sequenced trust field %s gave another digest %x, want %x", mutation.name, mutatedSequencedDigest, baseSequencedDigest)
+		}
+		allocated := fuzzTrustAllocatedBytes() - before
+		if allowed := fuzzTrustAllocationLimit(len(raw) + len(content)); allocated > allowed {
+			t.Fatalf("reading a trust input of %d bytes allocated %d bytes, more than %d",
+				len(raw), allocated, allowed)
 		}
 	})
 }

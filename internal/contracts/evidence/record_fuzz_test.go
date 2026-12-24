@@ -31,6 +31,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -156,23 +157,35 @@ func fuzzRedriveArtifactDigest(record *ArtifactEvidence) {
 	}
 }
 
-func fuzzSetPolicyDecision(e *ArtifactEvidence, content string, changeRule bool) bool {
+func fuzzSetPolicyDecisionAt(e *ArtifactEvidence, content string, changeRule bool, index int) bool {
 	decisions := append([]PolicyDecision(nil), e.Claims.Package.Publication.PolicyDecisions...)
-	if len(decisions) == 0 {
+	if index < 0 || index >= len(decisions) {
 		return false
 	}
 	if changeRule {
-		before := strings.TrimSpace(decisions[0].Rule)
+		before := strings.TrimSpace(decisions[index].Rule)
 		next := fuzzNonBlank(content, before+"-fuzz")
-		decisions[0].Rule = next
+		decisions[index].Rule = next
 		e.Claims.Package.Publication.PolicyDecisions = decisions
 		return strings.TrimSpace(next) != before
 	}
-	before := strings.TrimSpace(decisions[0].Result)
+	before := strings.TrimSpace(decisions[index].Result)
 	next := fuzzNonBlank(content, before+"-fuzz")
-	decisions[0].Result = next
+	decisions[index].Result = next
 	e.Claims.Package.Publication.PolicyDecisions = decisions
 	return strings.TrimSpace(next) != before
+}
+
+func fuzzSetPolicyDecision(e *ArtifactEvidence, content string, changeRule bool) bool {
+	return fuzzSetPolicyDecisionAt(e, content, changeRule, 0)
+}
+
+func fuzzSetLastPolicyDecision(e *ArtifactEvidence, content string, changeRule bool) bool {
+	decisions := e.Claims.Package.Publication.PolicyDecisions
+	if len(decisions) == 0 {
+		return false
+	}
+	return fuzzSetPolicyDecisionAt(e, content, changeRule, len(decisions)-1)
 }
 
 func fuzzSetPolicyRule(e *ArtifactEvidence, content string) bool {
@@ -181,6 +194,14 @@ func fuzzSetPolicyRule(e *ArtifactEvidence, content string) bool {
 
 func fuzzSetPolicyResult(e *ArtifactEvidence, content string) bool {
 	return fuzzSetPolicyDecision(e, content, false)
+}
+
+func fuzzSetLastPolicyRule(e *ArtifactEvidence, content string) bool {
+	return fuzzSetLastPolicyDecision(e, content, true)
+}
+
+func fuzzSetLastPolicyResult(e *ArtifactEvidence, content string) bool {
+	return fuzzSetLastPolicyDecision(e, content, false)
 }
 
 // evidenceFuzzMutation changes one signed claims field and reports whether
@@ -281,6 +302,22 @@ var evidenceFuzzMutations = []evidenceFuzzMutation{
 	}, func(e *ArtifactEvidence, content string) bool {
 		return fuzzSetPolicyResult(e, content)
 	}},
+	{"claims.package.publication.policy_decisions[last].rule", func(e ArtifactEvidence) string {
+		if len(e.Claims.Package.Publication.PolicyDecisions) == 0 {
+			return ""
+		}
+		return e.Claims.Package.Publication.PolicyDecisions[len(e.Claims.Package.Publication.PolicyDecisions)-1].Rule
+	}, func(e *ArtifactEvidence, content string) bool {
+		return fuzzSetLastPolicyRule(e, content)
+	}},
+	{"claims.package.publication.policy_decisions[last].result", func(e ArtifactEvidence) string {
+		if len(e.Claims.Package.Publication.PolicyDecisions) == 0 {
+			return ""
+		}
+		return e.Claims.Package.Publication.PolicyDecisions[len(e.Claims.Package.Publication.PolicyDecisions)-1].Result
+	}, func(e *ArtifactEvidence, content string) bool {
+		return fuzzSetLastPolicyResult(e, content)
+	}},
 	{"claims.package.publication.build_log_digest", func(e ArtifactEvidence) string {
 		return e.Claims.Package.Publication.BuildLogDigest
 	}, func(e *ArtifactEvidence, content string) bool {
@@ -370,6 +407,17 @@ func fuzzExpectRefusal(t *testing.T, err error, want string, what string) {
 	}
 }
 
+func fuzzEvidenceAllocatedBytes() uint64 {
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	return stats.TotalAlloc
+}
+
+func fuzzEvidenceAllocationLimit(inputLen int) uint64 {
+	// The first inputs allocate about 62 KiB, or 177 KiB with -race.
+	return uint64(1<<20) + uint64(inputLen)*64
+}
+
 func FuzzArtifactEvidenceRecord(f *testing.F) {
 	base := fuzzEvidenceBaseRecord(f)
 	signed := fuzzEvidenceSignedRecord(f, base)
@@ -413,6 +461,7 @@ func FuzzArtifactEvidenceRecord(f *testing.F) {
 	}
 	f.Add(validJSON, uint8(0), Version) // an unchanged signed value
 	f.Fuzz(func(t *testing.T, raw []byte, field uint8, content string) {
+		before := fuzzEvidenceAllocatedBytes()
 		// Statements 1 and 2: arbitrary JSON through every function and the
 		// JSON reader/writer round trip.
 		text := string(raw)
@@ -503,6 +552,11 @@ func FuzzArtifactEvidenceRecord(f *testing.F) {
 			"unexpected signing algorithm", "the signed record under another algorithm")
 		if err := Verify(signed, fuzzEvidenceKeyID, fuzzEvidenceAlgorithm, fuzzEvidencePublicKey); err != nil {
 			t.Fatalf("the signed record does not verify: err = %v, want nil", err)
+		}
+		allocated := fuzzEvidenceAllocatedBytes() - before
+		if allowed := fuzzEvidenceAllocationLimit(len(raw) + len(content)); allocated > allowed {
+			t.Fatalf("reading a record of %d bytes allocated %d bytes, more than %d",
+				len(raw), allocated, allowed)
 		}
 	})
 }
