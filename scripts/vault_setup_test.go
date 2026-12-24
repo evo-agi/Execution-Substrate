@@ -1879,11 +1879,13 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				h.write(t, settingsFile, old)
 				for _, action := range []string{"configure", "configure --new-signing-key ags"} {
+					// The run takes away what another service has too much, before it ends.
+					setPolicy("es", `path "secrets/data/*" { capabilities = ["read"] }`)(t, h.root(t))
 					h.run(t, action, [2]string{"paste): ", h.key + "\n"}).requireFailure(t, "vault setup: "+h.path(settingsFile)+" does not name ags-signing-3, with which ags may sign in Vault, "+
 						"so it is an old copy or that of another Vault. Put the newer file back, or see the runbook")
 				}
 				if after := h.inside(t); after != found || !bytes.Equal(old, h.read(t, settingsFile)) {
-					t.Errorf("the refused run changed something: Vault has\n%s\nand had\n%s", after, found)
+					t.Errorf("Vault or the settings are not as they were: Vault has\n%s\nand had\n%s", after, found)
 				}
 			})
 		}
