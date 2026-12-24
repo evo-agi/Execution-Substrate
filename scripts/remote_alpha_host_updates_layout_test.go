@@ -305,6 +305,12 @@ func TestHostUpdatesRefusesAnotherLayout(t *testing.T) {
 			h.link("/usr/local/lib/systemd/system/b.service", "/etc/systemd/system/a-cluster.service")
 			return settings + "/etc/systemd/system/a-.service.d /usr/local/lib/systemd/system/b.service.d"
 		},
+		"settings for names that lead to each other": func(h *host) string {
+			want := unread("/run/systemd/system/other.service.d")(h)
+			h.link("/etc/systemd/system/other.service", "nomad.service")
+			h.link("/run/systemd/system/nomad.service", "other.service")
+			return want
+		},
 		"settings while the unit is gone": func(h *host) string {
 			_ = os.Remove(h.path(nomadUnit))
 			_ = os.RemoveAll(h.path("/fake/units/nomad.service"))
