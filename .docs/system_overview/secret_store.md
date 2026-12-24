@@ -237,8 +237,12 @@ operator are in the runbook
 - **Vault runs with the files as they are.** When Vault was started before one
   of its files was changed, `check` says so and `configure` restarts it.
 - **Only root changes these files.** `check` names one that somebody else can
-  change, and `configure` gives it back its rights. A private key that somebody
-  else could read is replaced.
+  change, or that has an access control list, and `configure` gives it back its
+  rights. A private key that somebody else could read is replaced.
+- **Only the unit's own Vault gets the unseal key.** While `vault.service` does
+  not run, another program could answer in its place, if it ever got hold of
+  Vault's private key. So the script asks for the unseal key only while
+  the unit runs, and its start fails when another program has Vault's port.
 - **Only this host.** Vault listens at `127.0.0.1`, and a role takes a login
   only from there.
 - **Every request is logged.** Vault writes its audit log to the journal of

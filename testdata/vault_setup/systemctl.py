@@ -2,14 +2,16 @@
 # Stands in for systemctl. It knows one unit, reads the unit's drop-in only at
 # daemon-reload, as systemd does, and starts and stops the real Vault. Its
 # state is unit.json beside it. While a file named broken is there too, it
-# fails. In unit.json, override_exec and override_settings are
-# what another drop-in says.
+# fails. In unit.json, override_exec and override_settings are what another
+# drop-in says, and with notify a start waits until the program says that it is
+# ready, and fails when it ends before, as systemd does with Type=notify.
 import datetime
 import json
 import os
 import pwd
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -64,13 +66,26 @@ def main(action, unit):
         account = pwd.getpwnam(unit["user"])
         rights = {"user": account.pw_uid, "group": account.pw_gid, "extra_groups": []} if os.geteuid() == 0 else {}
         if not active:
+            ready = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            ready.bind("")  # the kernel gives it a name
+            ready.settimeout(0.1)
             now = datetime.datetime.now(datetime.timezone.utc)
             unit["started"] = f"{now:%a %Y-%m-%d %H:%M:%S.%f} UTC"
             with open(os.path.join(FOLDER, "journal"), "ab") as journal:
                 # At its end Vault writes a list of its threads to TMPDIR. The
                 # package's unit gives it a /tmp of its own.
                 unit["pid"] = subprocess.Popen(unit["exec"].split(), stdin=subprocess.DEVNULL, stdout=journal, stderr=journal,
-                                               cwd="/", env={"PATH": "/usr/bin:/bin", "TMPDIR": "/nonexistent"}, start_new_session=True, **rights).pid
+                                               cwd="/", start_new_session=True, **rights, env={
+                                                   "PATH": "/usr/bin:/bin", "TMPDIR": "/nonexistent",
+                                                   "NOTIFY_SOCKET": "@" + ready.getsockname()[1:].decode("ascii")}).pid
+            while unit["notify"]:
+                if not running(unit["pid"]):
+                    sys.exit("the program ended before it was ready")
+                try:
+                    if b"READY=1" in ready.recv(4096):
+                        break
+                except TimeoutError:
+                    pass
     elif action != "reset-failed":
         sys.exit(f"the stand-in for systemctl does not know {action}")
 

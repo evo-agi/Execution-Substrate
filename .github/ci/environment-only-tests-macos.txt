@@ -332,6 +332,7 @@ skips-itself execution-substrate/scripts TestVaultSetupFindsAndRepairs
 skips-itself execution-substrate/scripts TestVaultSetupFindsOtherRightsAndSettings
 skips-itself execution-substrate/scripts TestVaultSetupFromEmpty
 skips-itself execution-substrate/scripts TestVaultSetupGivesVaultItsDataFolderAsRoot
+skips-itself execution-substrate/scripts TestVaultSetupGivesTheKeyToNoOtherProgram
 skips-itself execution-substrate/scripts TestVaultSetupInitGoesBack
 skips-itself execution-substrate/scripts TestVaultSetupKeepsToItsSigningKeys
 skips-itself execution-substrate/scripts TestVaultSetupMakesItsRootTokenUndisturbed

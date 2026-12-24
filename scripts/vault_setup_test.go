@@ -10,7 +10,6 @@ package scripts_test
 
 import (
 	"bytes"
-	"context"
 	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
@@ -84,6 +83,9 @@ func newVaultHost(t *testing.T) *vaultHost {
 		t.Skip("needs the vault binary on PATH (CI installs it)")
 	}
 	h := newHostWithoutVault(t, binary)
+	unit := h.unit(t)
+	unit["notify"] = true
+	h.writeUnit(t, unit)
 	t.Cleanup(func() { h.systemctl(t, "stop") })
 	return h
 }
@@ -146,6 +148,7 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 	h.writeUnit(t, map[string]any{
 		"installed": true, "enabled": false, "pid": 0, "user": h.accounts["vault"], "dropin": h.layout["dropin"],
 		"package_exec": command, "exec": command, "override_exec": "", "started": "", "settings": map[string]string{}, "override_settings": map[string]string{},
+		"notify": false,
 	})
 	return h
 }
@@ -758,7 +761,6 @@ func TestVaultSetupFromEmpty(t *testing.T) {
 		h.systemctl(t, "stop")
 		h.run(t, "check").requireFailure(t, "Vault runs as this script set it up: vault.service does not run: run unseal", "Vault is open: Vault does not answer")
 		h.systemctl(t, "start")
-		waitForSealedVault(t, h)
 		sealed := h.run(t, "check")
 		sealed.requireFailure(t, "Vault is open: it is sealed: run unseal")
 		if strings.Contains(sealed.output, "ags") {
@@ -815,7 +817,6 @@ func TestVaultSetupFromEmpty(t *testing.T) {
 		}
 		h.systemctl(t, "stop")
 		h.systemctl(t, "start")
-		waitForSealedVault(t, h)
 		h.key = oldKey
 		back := h.configure(t)
 		back.requireGood(t)
@@ -833,20 +834,6 @@ func (h *vaultHost) dataFolder(t *testing.T) string {
 		t.Fatal("vault.hcl names no data folder")
 	}
 	return string(found[1])
-}
-
-func waitForSealedVault(t *testing.T, h *vaultHost) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
-	for ctx.Err() == nil {
-		if connection, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", h.layout["port"])); err == nil {
-			connection.Close()
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	t.Fatal("Vault does not listen again")
 }
 
 // Until somebody has shown that the new unseal key is kept, init can still
@@ -945,7 +932,6 @@ func TestVaultSetupInitGoesBack(t *testing.T) {
 	if folders, err := os.ReadDir(h.path("var/vault")); err != nil || len(folders) != 1 {
 		t.Errorf("data folders: %v, %v", folders, err)
 	}
-	waitForSealedVault(t, h)
 	h.configure(t).requireGood(t)
 
 	// What can be seen before Vault is stopped does not stop it.
@@ -1129,7 +1115,6 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 			h.replace(t, "etc/vault/vault.hcl", `tls_min_version = "tls13"`, `tls_min_version = "tls12"`)
 			h.systemctl(t, "stop")
 			h.systemctl(t, "start")
-			waitForSealedVault(t, h)
 			h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
 			h.write(t, "etc/vault/vault.hcl", config)
 		}), "Vault runs as this script set it up: it was started before " + h.path("etc/vault/vault.hcl") + " was changed: run configure", ""},
@@ -1178,7 +1163,6 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 		h.replace(t, "etc/vault/vault.hcl", `enable_unauthenticated_access = ["generate-root"]`, "")
 		h.systemctl(t, "stop")
 		h.systemctl(t, "start")
-		waitForSealedVault(t, h)
 		h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
 		h.run(t, "check").requireFailure(t, "Vault's configuration is as this script writes it: it was changed: run configure")
 		h.configure(t).requireFailure(t, "vault setup: Vault makes no root token, because it was started with another configuration. Stop it with systemctl stop vault.service, then run")
@@ -1250,6 +1234,19 @@ func TestVaultSetupFindsOtherRightsAndSettings(t *testing.T) {
 			}
 		}, line + ": " + h.path(name) + " has the mode 666, not 64", ""})
 	}
+	// An access control list can let somebody read a file whose mode shows no
+	// such thing. A folder can give one to every new file.
+	somebody := [][3]uint32{{aclUserObj, 6, aclNoID}, {aclUser, 4, 4242}, {aclGroupObj, 4, aclNoID}, {aclMask, 4, aclNoID}, {aclOther, 0, aclNoID}}
+	damages = append(damages,
+		vaultDamage{"somebody else may read a private key", func(t *testing.T, _ *vaultRoot) {
+			setPosixACL(t, h.path("etc/secret-store/ags-key.pem"), "system.posix_acl_access", somebody...)
+		}, "ags's login certificate: " + h.path("etc/secret-store/ags-key.pem") + " has an access control list, which gives more users rights to it: run configure", "new certificate for secret store login ags"},
+		vaultDamage{"a folder that gives access lists", func(t *testing.T, _ *vaultRoot) {
+			setPosixACL(t, h.path("etc/secret-store"), "system.posix_acl_default", somebody...)
+			if err := os.Remove(h.path("etc/secret-store/es-key.pem")); err != nil {
+				t.Fatal(err)
+			}
+		}, "es's login certificate: " + h.path("etc/secret-store/es-key.pem") + " is missing: run configure", "new certificate for secret store login es"})
 	for _, damage := range damages {
 		h.findAndRepair(t, damage)
 	}
@@ -1505,6 +1502,32 @@ func TestVaultSetupStopsWhileItWaits(t *testing.T) {
 	// must not end those that the tool runs.
 	h = newHostWithoutVault(t, "/bin/false")
 	stopped(h, "init", "new certificate for vault: ", "\x03", "Vault does not answer", vaultInitAnswers[0])
+}
+
+func TestVaultSetupGivesTheKeyToNoOtherProgram(t *testing.T) {
+	t.Parallel()
+	h := newVaultHost(t)
+	h.init(t)
+	h.systemctl(t, "stop")
+	// Somebody who once could read Vault's private key answers in its place.
+	stolen, err := tls.LoadX509KeyPair(h.path("etc/vault/server.pem"), h.path("etc/vault/server-key.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := tls.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", h.layout["port"]), &tls.Config{Certificates: []tls.Certificate{stolen}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, `{"sealed": true}`) }), ErrorLog: log.New(io.Discard, "", 0)}
+	go server.Serve(listener)
+	defer server.Close()
+	for _, action := range []string{"unseal", "configure"} {
+		h.run(t, action).requireFailure(t, "vault setup: systemctl.py start failed: the program ended before it was ready")
+	}
+	h.run(t, "check").requireFailure(t, "Vault runs as this script set it up: vault.service does not run: run unseal")
+	server.Close()
+	h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
+	h.run(t, "check").requireGood(t)
 }
 
 func TestVaultSetupRenewsCertificates(t *testing.T) {

@@ -242,6 +242,11 @@ def read_file(path: str) -> bytes | None:
         raise Failure(f"{path} cannot be read: {exc.strerror}") from None
 
 
+# The attribute that holds a file's access control list. Such a list can give
+# more users rights than the file's mode shows.
+ACCESS_LIST = "system.posix_acl_access"
+
+
 def rights_problem(L: Layout, path: str, mode: int, gid: int) -> str:
     try:
         info = os.lstat(path)
@@ -251,6 +256,8 @@ def rights_problem(L: Layout, path: str, mode: int, gid: int) -> str:
         return f"{path} belongs to {info.st_uid}:{info.st_gid}, not to {L.uid}:{gid}"
     if stat.S_IMODE(info.st_mode) != mode:
         return f"{path} has the mode {stat.S_IMODE(info.st_mode):o}, not {mode:o}"
+    if ACCESS_LIST in os.listxattr(path):
+        return f"{path} has an access control list, which gives more users rights to it"
     return ""
 
 
@@ -272,6 +279,8 @@ def write_file(L: Layout, path: str, data: bytes, mode: int, gid: int | None = N
     try:
         with open(fd, "wb") as handle:
             os.fchown(fd, L.uid, gid)
+            if ACCESS_LIST in os.listxattr(fd):  # the folder gives one to its new files
+                os.removexattr(fd, ACCESS_LIST)
             os.fchmod(fd, mode)
             handle.write(data)
             handle.flush()
@@ -768,6 +777,13 @@ def start_problem(L: Layout, unit: Unit) -> str:
     return ""
 
 
+def own_vault_answers(unit: Unit, vault: Vault) -> bool:
+    """Whether the unit's Vault answers. While it does not run, whoever has
+    ever had its private key could answer in its place and be given the unseal
+    key. While it runs, nobody else can have its port."""
+    return unit.active and vault.answers()
+
+
 def as_account(account: pwd.struct_passwd, task):
     """Run task in a process that has only the rights of account, and return
     what it returns, which must fit in JSON."""
@@ -818,6 +834,8 @@ def require_startable(L: Layout) -> None:
 
 
 def restart_vault(L: Layout, vault: Vault) -> None:
+    """Start Vault with the files as they are now. The unit has Type=notify, so
+    its start fails when another program has Vault's port."""
     require_startable(L)
     run([L.systemctl, "stop", L.unit])
     run([L.systemctl, "reset-failed", L.unit], check=False)
@@ -1203,7 +1221,7 @@ def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Termi
     old_ca = read_file(L.server_ca)
     # Whoever can read Vault's private key can take its place and be given the
     # unseal key, so such a key is replaced before the question.
-    if not vault.answers() or rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid):
+    if not own_vault_answers(unit, vault) or rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid):
         ensure_host_files(L, unit, data)
         restart_vault(L, vault)
     made_by_init = bool(key)
@@ -1324,7 +1342,7 @@ def unseal(L: Layout, terminal: Terminal) -> None:
     problem = rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid)
     if problem:
         raise Failure(f"{problem}: run this script's action configure")
-    if not vault.answers():
+    if not own_vault_answers(unit, vault):
         restart_vault(L, vault)
     if vault.call("GET", "sys/seal-status")["sealed"]:
         for attempt in range(3):
