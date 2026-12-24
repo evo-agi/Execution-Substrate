@@ -8960,9 +8960,8 @@ es/admission/submit.go:stagingClaimSubmissionError
 builtin.append 17
 builtin.copy 3
 builtin.delete 1
-builtin.len 38
-builtin.make 13
-bytes:bytes.Equal 1
+builtin.len 34
+builtin.make 12
 bytes:bytes.NewReader 1
 crypto/rand:crypto/rand.Read 1
 crypto/subtle:crypto/subtle.ConstantTimeCompare 1
@@ -8988,7 +8987,6 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Getfsstat 2
 golang.org/x/sys/unix:golang.org/x/sys/unix.Mkdirat 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Open 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Openat 1
-golang.org/x/sys/unix:golang.org/x/sys/unix.Pread 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Syscall 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
@@ -9031,6 +9029,7 @@ es/admission/nomad_access.go:nomadClient.verifyAccessControl->io:(io.Closer).Clo
 es/admission/staging_custody.go:claimRunRoot->call-through-failAfterCreation 11
 es/admission/staging_custody.go:stagingCustody.ensureDirectory->call-through-beforeStagingChildRegistrationStatForTest 1
 es/admission/staging_custody.go:stagingCustody.ensureDirectory->reviewed-package-global.beforeStagingChildRegistrationStatForTest 2
+es/admission/staging_custody.go:stagingCustody.reopenStagedFile->call-through-fail 3
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->call-through-beforeStagingHandoffValidationForTest 1
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->reviewed-package-global.beforeStagingHandoffValidationForTest 2
 es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode->call-through-afterCreate 1
@@ -9087,9 +9086,9 @@ es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 builtin.append 20
 builtin.copy 3
 builtin.delete 1
-builtin.len 61
-builtin.make 15
-bytes:bytes.Equal 2
+builtin.len 57
+builtin.make 14
+bytes:bytes.Equal 1
 bytes:bytes.NewReader 1
 bytes:bytes.Split 1
 crypto/rand:crypto/rand.Read 1
@@ -9116,7 +9115,6 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Minor 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Mkdirat 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Open 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Openat2 1
-golang.org/x/sys/unix:golang.org/x/sys/unix.Pread 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Statx 2
 golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8

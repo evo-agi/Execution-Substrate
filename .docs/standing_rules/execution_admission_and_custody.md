@@ -354,7 +354,9 @@ A genuinely Submit-disabled service does not acquire run or staging effects.
 canonical generated service remains Submit-configured and still performs key
 loading and root capability qualification before listening.
 Root claim refuses every pre-existing object and never chowns, chmods, adopts,
-recurses through or deletes it. Two missing roots under the same deepest
+recurses through or deletes it; the private keyed handoff's claim of a stopped
+attempt's root is the one exception
+(`../execution_lifecycle/reliable_submit_operational_handoff.md`, section 5). Two missing roots under the same deepest
 existing lookup context reject before provisioning; roots with provably
 disjoint existing parents may be created one component at a time with the pair
 requalified after each creation. Cleanup may remove only an exact object whose

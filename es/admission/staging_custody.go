@@ -767,10 +767,9 @@ func (custody *stagingCustody) writeFileWithHookAndParentMode(relativePath strin
 	if _, exists := parentNode.children[name]; exists {
 		return fmt.Errorf("staging file is already owned")
 	}
-	complete := false
 	fileFD, err := platformOpenAtNoFollow(parentFD, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, uint32(mode.Perm()), true)
 	if custody.takenOver && errors.Is(err, unix.EEXIST) {
-		fileFD, complete, err = custody.reopenStagedFile(parentFD, name, content)
+		fileFD, err = custody.reopenStagedFile(parentFD, name)
 	}
 	if err != nil {
 		return fmt.Errorf("exclusively create staging file: %w", err)
@@ -789,10 +788,8 @@ func (custody *stagingCustody) writeFileWithHookAndParentMode(relativePath strin
 	if err := unix.Fchmod(fileFD, uint32(mode.Perm())); err != nil {
 		return err
 	}
-	if !complete {
-		if err := writeAllDescriptor(fileFD, content); err != nil {
-			return err
-		}
+	if err := writeAllDescriptor(fileFD, content); err != nil {
+		return err
 	}
 	if err := unix.Fsync(fileFD); err != nil {
 		return err
@@ -818,46 +815,33 @@ func (custody *stagingCustody) writeFileWithHookAndParentMode(relativePath strin
 }
 
 // reopenStagedFile opens a file that the stopped attempt left in the run root
-// this claim took over. A file that holds exactly content is complete and is
-// left as it is; any other is emptied, for the caller to write.
-func (custody *stagingCustody) reopenStagedFile(parentFD int, name string, content []byte) (fd int, complete bool, err error) {
-	fd, err = platformOpenAtNoFollow(parentFD, name, unix.O_RDWR, 0, true)
+// this claim took over and empties it, for the caller to write. A file that
+// holds the right bytes is emptied too: they can be in memory only. When a sync
+// fails, Linux reports it once and keeps the bytes, so a later sync says
+// nothing about them, and ext4 can lose them even when they are written over.
+func (custody *stagingCustody) reopenStagedFile(parentFD int, name string) (int, error) {
+	// Opened for reading too, a pipe does not wait for a reader.
+	fd, err := platformOpenAtNoFollow(parentFD, name, unix.O_RDWR, 0, true)
 	if err != nil {
-		return -1, false, err
+		return -1, err
 	}
-	defer func() {
-		if err != nil {
-			_ = unix.Close(fd)
-			fd = -1
-		}
-	}()
+	fail := func(cause error) (int, error) {
+		_ = unix.Close(fd)
+		return -1, cause
+	}
 	var stat unix.Stat_t
 	if err := unix.Fstat(fd, &stat); err != nil {
-		return fd, false, err
+		return fail(err)
 	}
 	identity := custodyIdentityFromStat(stat)
 	if !custodyIdentityIsRegular(identity) || identity.Links != 1 ||
 		identity.Device != custody.rootIdentity.Device || identity.UID != custody.owner.UID {
-		return fd, false, fmt.Errorf("existing staging file has an invalid identity")
+		return fail(fmt.Errorf("existing staging file has an invalid identity"))
 	}
-	if stat.Size == int64(len(content)) {
-		found := make([]byte, len(content))
-		read := 0
-		for read < len(found) {
-			n, err := unix.Pread(fd, found[read:], int64(read))
-			if err != nil {
-				return fd, false, err
-			}
-			if n == 0 {
-				break
-			}
-			read += n
-		}
-		if read == len(found) && bytes.Equal(found, content) {
-			return fd, true, nil
-		}
+	if err := unix.Ftruncate(fd, 0); err != nil {
+		return fail(err)
 	}
-	return fd, false, unix.Ftruncate(fd, 0)
+	return fd, nil
 }
 
 func (custody *stagingCustody) openRegisteredDirectory(relativePath string) (int, error) {

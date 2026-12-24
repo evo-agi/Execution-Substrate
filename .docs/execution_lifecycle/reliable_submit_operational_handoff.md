@@ -666,7 +666,9 @@ trust again.
 A fetch or verification failure changes nothing. Confirmation is attempted at
 most once per invocation and only at three points: before the first authority
 sample of a fresh delivery, and before each of the two pre-checks that precede
-run assignment and intent. Recovery, accepted replay, stamped retries,
+run assignment and intent. The second pre-check also comes before the stage
+and the marker of a claim that already has its intent, so the resend of such a
+claim confirms too, with or without a stamp. Recovery, accepted replay,
 receipt reads and marked reconciliation never confirm and send no trust
 request. A fresh delivery sends one more trust request, outside the
 confirmation: its ordinary resolution reads the trust model as every
@@ -1456,10 +1458,11 @@ the stage, and no run was sent with that stage. A cut that finds a marker or a
 receipt stops the attempt before it changes anything inside the stage.
 
 The attempt then completes the stage in place. It makes the directories that
-are missing. A file that holds exactly its retained bytes is not written
-again. Any other regular file at an allowed path, with one link, on the
-stage's device and owned by the stage's user, is emptied and written. Owner
-and mode are set and everything is synced as in a new stage. So the next
+are missing. Every regular file at an allowed path, with one link, on the
+stage's device and owned by the stage's user, is emptied and written. That
+includes a file that holds its retained bytes already: a sync that failed can
+leave them in memory only, and a second sync does not report it. Owner and mode
+are set and everything is synced as in a new stage. So the next
 submit with the same key finishes a stage that a stopped attempt left at any
 point, with or without a stamp, and makes a stage again that is gone.
 Anything else, such as an unexpected name, a file in the result directory, a

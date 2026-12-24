@@ -6,6 +6,7 @@ package admission
 // a stop can leave it in, and in states only something else can.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -159,9 +160,12 @@ func TestOperationalStageLeftUnfinishedIsCompletedUnderTheSameKey(t *testing.T) 
 				f, first, root := stoppedOperationalStage(t, stamped)
 				want := stagedContent(t, root)
 				left.leave(t, root)
-				before := operationalPrestageStateAt(t, f)
+				before, asked := operationalPrestageStateAt(t, f), f.egs.count()
 				out := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
 				assertOperationalCompleted(t, f, out, "the next submit")
+				if requests := f.egs.count() - asked; requests != 1 {
+					t.Fatalf("the next submit sent %d trust requests, want the one of its confirmation", requests)
+				}
 				if after := operationalPrestageStateAt(t, f); out.run != first.run || after.StageEntries != 1 || after.Claims != 1 || after.Grants != before.Grants {
 					t.Fatalf("the next submit did not finish the same run: %s state=%+v", operationalResultText(out), after)
 				}
@@ -173,23 +177,31 @@ func TestOperationalStageLeftUnfinishedIsCompletedUnderTheSameKey(t *testing.T) 
 	}
 }
 
-// A file that is complete already is not written again.
-func TestOperationalStageCompleteFilesAreLeftAsTheyAre(t *testing.T) {
-	f, _, root := stoppedOperationalStage(t, true)
+// A file that is complete already is written again, in the same object. Its
+// bytes can be in memory only, after a sync that failed, and a second sync does
+// not say so.
+func TestOperationalStageCompleteFilesAreWrittenAgain(t *testing.T) {
+	f, first, root := stoppedOperationalStage(t, true)
 	_, files := stagedPaths(t, root)
-	written := func() string {
-		var lines []string
-		for _, path := range files {
-			var st unix.Stat_t
-			mustOperational(t, unix.Lstat(filepath.Join(root, path), &st))
-			lines = append(lines, fmt.Sprintf("%s inode=%d written=%d.%09d", path, st.Ino, st.Mtim.Sec, st.Mtim.Nsec))
-		}
-		return strings.Join(lines, "\n")
+	old := time.Unix(1, 0)
+	before := map[string]unix.Stat_t{}
+	for _, path := range files {
+		var st unix.Stat_t
+		mustOperational(t, os.Chtimes(filepath.Join(root, path), old, old), unix.Lstat(filepath.Join(root, path), &st))
+		before[path] = st
 	}
-	before := written()
-	assertOperationalCompleted(t, f, f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw), "the next submit")
-	if after := written(); after != before {
-		t.Fatalf("a complete file was written again:\nbefore:\n%s\nafter:\n%s", before, after)
+	want := stagedContent(t, root)
+	out := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
+	assertOperationalCompleted(t, f, out, "the next submit")
+	for _, path := range files {
+		var st unix.Stat_t
+		mustOperational(t, unix.Lstat(filepath.Join(root, path), &st))
+		if st.Ino != before[path].Ino || st.Mtim.Sec <= old.Unix() {
+			t.Errorf("%s: inode %d, before %d; written again: %t", path, st.Ino, before[path].Ino, st.Mtim.Sec > old.Unix())
+		}
+	}
+	if got := stagedContent(t, root); out.run != first.run || got != want {
+		t.Fatalf("run %q, want %q; what the run was sent with:\n%s\nwant:\n%s", out.run, first.run, got, want)
 	}
 }
 
@@ -497,6 +509,62 @@ func TestOperationalStageOfASentRunIsNotTouched(t *testing.T) {
 	}
 }
 
+// A claim is stored for one Nomad and one job template. ES set up for another
+// one, for example after an upgrade of Nomad, sends nothing for a claim without
+// a dispatch record, changes nothing and does not say that it goes on. The
+// claim ends when it expires.
+func TestOperationalClaimStoredForAnotherNomadDoesNotGoOn(t *testing.T) {
+	ctx := context.Background()
+	for _, stop := range []struct {
+		name string
+		at   reliablesubmit.OperationalOperation
+	}{
+		{"established", reliablesubmit.OperationalEstablish}, {"run assigned", reliablesubmit.OperationalAssign},
+		{"intent", reliablesubmit.OperationalIntent}, {"stamped", reliablesubmit.OperationalStamp},
+	} {
+		for _, other := range []string{"Nomad build", "job template"} {
+			t.Run(stop.name+"/another "+other, func(t *testing.T) {
+				f, first, seeded := operationalSeedAt(t, stop.at)
+				template := f.template
+				if other == "job template" {
+					f.template = bytes.Replace(template, []byte(`"Stop":false`), []byte(`"Stop":true`), 1)
+				}
+				domain := changedRealmDomain(t, f, func(realm *operationalRealm) {
+					if other == "Nomad build" {
+						realm.build[0] ^= 1
+					}
+					realm.template = sha256.Sum256(operationalFrame([]byte("ESOHJTPL1"), f.template))
+				})
+				if domain.realm == f.domain.realm {
+					t.Fatal("control: the setup did not change")
+				}
+				f.template = template
+				tree := operationalStageTree(t, f)
+				out := f.service.handoffOperational(ctx, domain, domain.caller, f.raw)
+				assertOperationalRefusal(t, f, seeded, out, reliablesubmit.OperationalIntegrity)
+				if now := operationalStageTree(t, f); now != tree {
+					t.Fatalf("the refused submit changed the stage:\nbefore:\n%s\nnow:\n%s", tree, now)
+				}
+				if stop.at == reliablesubmit.OperationalStamp {
+					count, _, check := domain.expireOperational(ctx, time.Now().Add(time.Hour), 8)
+					expired := f.service.handoffOperational(ctx, domain, domain.caller, f.raw)
+					if posts, _, _ := f.receiver.counts(); count != 1 || check.Disposition() != reliablesubmit.OperationalApplied ||
+						expired.kind != operationalExpired || expired.expired != reliablesubmit.OperationalExpiredUnknown || posts != 0 {
+						t.Fatalf("expired=%d disposition=%d posts=%d %s class=%d", count, check.Disposition(), posts, operationalResultText(expired), expired.expired)
+					}
+					return
+				}
+				// Control: under the setup that it was stored for, it goes on.
+				again := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
+				assertOperationalCompleted(t, f, again, "the submit under the first setup")
+				if first.run != "" && again.run != first.run {
+					t.Fatalf("run %q, want %q", again.run, first.run)
+				}
+			})
+		}
+	}
+}
+
 // Submits with one key at the same time, over a stage that a stopped attempt
 // left or over none, send one POST for one run. A submit that finds a live
 // attempt says pending.
@@ -602,28 +670,36 @@ func TestStagingCustodyReusesEntriesOnlyInATakenOverRoot(t *testing.T) {
 		mustOperational(t, custody.close())
 	}
 	// In a taken-over root, a pipe is no file, and a file of another user or
-	// device is refused unread and unchanged. Owner and device are modelled:
+	// device is refused unchanged. Owner and device are modelled:
 	// only root can give a file away or mount one here.
 	parent, err := openQualifiedDirectoryExact(root)
 	mustOperational(t, err)
 	custody, err := claimRunRoot(parent, "run-1", owner, stoppedKeyedRunRoot)
 	mustOperational(t, err)
 	defer custody.close()
-	refused := func(what, name string, content []byte) {
+	refused := func(what, name string) {
 		t.Helper()
-		if fd, complete, err := custody.reopenStagedFile(custody.rootFD, name, content); err == nil || fd != -1 || complete {
-			t.Fatalf("%s was used: fd=%d complete=%t err=%v", what, fd, complete, err)
+		if fd, err := custody.reopenStagedFile(custody.rootFD, name); err == nil || fd != -1 {
+			t.Fatalf("%s was used: fd=%d err=%v", what, fd, err)
 		}
 	}
 	mustOperational(t, unix.Mkfifo(filepath.Join(root, "run-1", "pipe"), 0o640))
-	refused("a pipe", "pipe", nil)
+	refused("a pipe", "pipe")
 	custody.owner.UID++
-	refused("a file of another user", "file", []byte("other"))
+	refused("a file of another user", "file")
 	custody.owner.UID--
 	custody.rootIdentity.Device++
-	refused("a file of another device", "file", []byte("other"))
+	refused("a file of another device", "file")
 	custody.rootIdentity.Device--
 	if raw, err := os.ReadFile(filepath.Join(root, "run-1", "file")); err != nil || string(raw) != "same" {
 		t.Fatalf("a refused file was changed: %q %v", raw, err)
+	}
+	// ES's own file is emptied before it is written, whatever it holds: ext4
+	// can lose bytes that are written over the ones of a failed sync.
+	fd, err := custody.reopenStagedFile(custody.rootFD, "file")
+	mustOperational(t, err)
+	defer unix.Close(fd)
+	if raw, err := os.ReadFile(filepath.Join(root, "run-1", "file")); err != nil || len(raw) != 0 {
+		t.Fatalf("a file to write again still holds %q: %v", raw, err)
 	}
 }

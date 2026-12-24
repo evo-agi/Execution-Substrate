@@ -14665,9 +14665,10 @@ func operationalStageRule() []struct{ doc, name, sentence, from, to string } {
 		{operationalHandoffOwnerDoc, "LockErrorIgnored", "Any other lock error refuses, for example on a file system without locks.", "refuses", "is ignored"},
 		{operationalHandoffOwnerDoc, "MarkerWithoutTheLock", "Only the holder of the stage lock can apply a marker.", "Only the holder", "Not only the holder"},
 		{operationalHandoffOwnerDoc, "MarkedStageChanged", "A cut that finds a marker or a receipt stops the attempt before it changes anything inside the stage.", "stops the attempt before it changes", "lets the attempt change"},
-		{operationalHandoffOwnerDoc, "CompleteFileWrittenAgain", "A file that holds exactly its retained bytes is not written again.", "is not written again", "is written again"},
-		{operationalHandoffOwnerDoc, "AnyFileReplaced", "Any other regular file at an allowed path, with one link, on the stage's device and owned by the stage's user, is emptied and written.",
+		{operationalHandoffOwnerDoc, "AnyFileReplaced", "Every regular file at an allowed path, with one link, on the stage's device and owned by the stage's user, is emptied and written.",
 			"regular file at an allowed path, with one link, on the stage's device and owned by the stage's user,", "object at an allowed path"},
+		{operationalHandoffOwnerDoc, "CompleteFileLeftAsItIs", "That includes a file that holds its retained bytes already: a sync that failed can leave them in memory only, and a second sync does not report it.",
+			"includes a file that", "excludes a file that"},
 		{operationalHandoffOwnerDoc, "UnsyncedStage", "Owner and mode are set and everything is synced as in a new stage.", " and everything is synced", ""},
 		{operationalHandoffOwnerDoc, "StoppedAttemptStrandsItsKey", "So the next submit with the same key finishes a stage that a stopped attempt left at any point, with or without a stamp, and makes a stage again that is gone.",
 			"with or without a stamp, and makes a stage again that is gone", "if it has no stamp"},
@@ -14733,6 +14734,8 @@ func operationalStageRule() []struct{ doc, name, sentence, from, to string } {
 			" and every object in a stage that no attempt leaves there", ""},
 		{operationalHandoffOwnerDoc, "StoppedStagesNotTested", "Leave the stage of a stopped attempt in every state a stop can leave, partial, complete, stamped and missing, and require the same key to complete it with one POST.",
 			"in every state a stop can leave, partial, complete, stamped and missing,", "complete"},
+		{operationalHandoffOwnerDoc, "ResendUnconfirmed", "The second pre-check also comes before the stage and the marker of a claim that already has its intent, so the resend of such a claim confirms too, with or without a stamp. Recovery, accepted replay, receipt reads and marked reconciliation never confirm and send no trust request.",
+			"with or without a stamp. Recovery, accepted replay,", "without a stamp. Recovery, accepted replay, stamped retries,"},
 		{operationalHandoffOwnerDoc, "KillsNotTested", "Kill the process at each of those points, let submits with one key compete for one stage, and stage other runs beside it during every check.",
 			"Kill the process at each of those points, let", "Let"},
 		{".docs/execution_lifecycle/contracts.md", "OrdinarySubmitReusesARoot", "These are the rules of an ordinary Submit. The private keyed handoff, which has no production caller, completes in place the locked root that a stopped attempt at the same run left ([Operational Handoff](reliable_submit_operational_handoff.md) section 5).",
@@ -14745,6 +14748,18 @@ func operationalStageRule() []struct{ doc, name, sentence, from, to string } {
 			"the lock of the run's one stage and its completion by the next attempt", "a new stage for the next attempt"},
 		{".docs/standing_rules/execution_admission_and_custody.md", "AnyCallerReusesARoot", "Only the private keyed handoff reuses one: it completes in place the locked root that a stopped attempt at the same run left (`../execution_lifecycle/reliable_submit_operational_handoff.md`, section 5).",
 			"Only the private keyed handoff reuses one", "Every Submit may reuse one"},
+		{".docs/standing_rules/execution_admission_and_custody.md", "ClaimWithoutItsException", "Root claim refuses every pre-existing object and never chowns, chmods, adopts, recurses through or deletes it; the private keyed handoff's claim of a stopped attempt's root is the one exception (`../execution_lifecycle/reliable_submit_operational_handoff.md`, section 5).",
+			"is the one exception", "is one exception"},
+		{".docs/execution_lifecycle/es_execution_admission_model.md", "AnyRootTakenOver", "Only the private keyed handoff takes a root over: it completes the one that a stopped attempt at the same run left ([Operational Handoff](reliable_submit_operational_handoff.md) section 5).",
+			"Only the private keyed handoff takes a root over", "Any Submit may take a root over"},
+		{".docs/execution_lifecycle/implementation.md", "ClaimReusesAnyRoot", "A pre-existing object of any type refuses the claim and is never adopted or reopened. Only the private keyed handoff completes the root that a stopped attempt at the same run left ([Operational Handoff](reliable_submit_operational_handoff.md) section 5).",
+			"Only the private keyed handoff completes the root", "Any Submit completes a root"},
+		{".docs/execution_lifecycle/implementation.md", "OrdinarySubmitReopens", "An ordinary Submit has no marker, reopening, adoption, quarantine, scan, or recursive whole-root deletion.",
+			"has no marker, reopening, adoption,", "has no marker,"},
+		{".docs/system_overview/contracts.md", "OrdinaryRootAdopted", "An ordinary Submit does not adopt or reopen a run root. Only the private keyed handoff, which has no production caller, completes the root that a stopped attempt at the same run left ([Operational Handoff](../execution_lifecycle/reliable_submit_operational_handoff.md) section 5). ES does not quarantine, scan, or recursively delete a run root.",
+			"does not adopt or reopen", "may adopt or reopen"},
+		{".docs/system_overview/configuration.md", "ConfiguredRootAdopted", "never adopted or reopened from a pre-existing path; only the private keyed handoff, which has no production caller, completes the root that a stopped attempt at the same run left (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 5)",
+			"only the private keyed handoff, which has no production caller,", "each later Submit"},
 	}
 }
 
@@ -14780,6 +14795,33 @@ func TestOperationalSubmitHandoffContractSelection(t *testing.T) {
 	// No test can make flock fail in another way than on a held lock.
 	if !strings.Contains(mustRead(t, "es/admission/staging_custody.go"), "\n\t\tif err := unix.Flock(rootFD, unix.LOCK_EX|unix.LOCK_NB); err != nil {\n") {
 		t.Fatal("an error of the stage lock can pass for a held lock")
+	}
+	// Nor can one see what reached the disk. The writer of a staged file takes
+	// the steps from the owner to the sync for every file, new or left by a
+	// stopped attempt, one after the other and under no condition. The
+	// measurement that the stamp comes from syncs the folders.
+	for _, step := range []struct{ file, source string }{
+		{"es/admission/staging_custody.go", `
+	if err := unix.Fchown(fileFD, custody.owner.UID, custody.owner.GID); err != nil {
+		return err
+	}
+	if err := unix.Fchmod(fileFD, uint32(mode.Perm())); err != nil {
+		return err
+	}
+	if err := writeAllDescriptor(fileFD, content); err != nil {
+		return err
+	}
+	if err := unix.Fsync(fileFD); err != nil {
+		return err
+	}
+`},
+		{"es/admission/staging_custody.go", "sync && (unix.Fsync(c.rootFD) != nil || unix.Fsync(c.parentFD) != nil) {\n\t\treturn nil, errPrivateReplayUnavailable\n"},
+		{"es/admission/staging_custody.go", "\n\t\tif sync {\n\t\t\tsyncErr = unix.Fsync(fd)\n\t\t}\n\t\tif unix.Close(fd) != nil || statErr != nil || syncErr != nil {\n\t\t\treturn fail()\n"},
+		{"es/admission/reliable_submit_operational_handoff.go", "\n\tfirst, err := measureOperationalStage(held, original.resolved.material, originalRef, runID, intentRef, job.project, true)\n"},
+	} {
+		if !strings.Contains(mustRead(t, step.file), step.source) {
+			t.Fatalf("%s: a stage can be stamped without its owner, mode, bytes or sync: missing\n%s", step.file, step.source)
+		}
 	}
 	for _, table := range operationalHandoffTables() {
 		if issue := checkOperationalHandoffTable(docSection(t, owner, table.start, table.end), table); issue != "" {

@@ -678,7 +678,9 @@ ES does not own:
 
 The run-root claim is host-local descriptor custody, not a new lifecycle
 object. It has no marker, reopening/adoption state, cleanup eligibility, or
-automatic whole-root reclamation. Every exclusively created root is retained,
+automatic whole-root reclamation. Only the private keyed handoff takes a root
+over: it completes the one that a stopped attempt at the same run left
+([Operational Handoff](reliable_submit_operational_handoff.md) section 5). Every exclusively created root is retained,
 including partial, failed, ambiguous, accepted, terminal, and result-publication
 outcomes. Dependency and material acquisition before freeze is explicitly bounded: 256 KiB dependency
 JSON, 32 MiB primary payload, 8/32 MiB compressed mounts, 16/64 MiB complete

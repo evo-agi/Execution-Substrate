@@ -1396,6 +1396,11 @@ A `pending` answer never needs a new key. A resend of the same body and key
 goes on with the same run where the earlier attempt stopped, also after the
 end of the ES process
 ([Operational Handoff](reliable_submit_operational_handoff.md) section 5).
+One kind of claim does not go on: one without a dispatch record that was
+stored for another Nomad or job template than ES is set up for now, for
+example before an upgrade of Nomad. ES sends nothing for it and answers
+`pending` until the claim expires, and `submit_key_expired` with `unknown`
+after that.
 
 A 410 answer does not change on resend; with `unknown`, the caller checks
 whether the work ran before sending it under a new key. Another body under an
