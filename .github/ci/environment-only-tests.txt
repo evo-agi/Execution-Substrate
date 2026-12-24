@@ -264,13 +264,25 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationRollbackSeesAReal
 skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSlashIsTheHostAsRoot
 
 # Scripts package: the user identity helper, the ES upgrade, the service upgrade,
-# the signing key rotation, the ES config/TLS preparation and the ARS and EGS
-# hardening must each refuse a user identity lock file that another account
+# the signing key rotation, the host updates, the ES config/TLS preparation and
+# the ARS and EGS hardening must each refuse a user identity lock file that another account
 # owns, since that account could hold the lock and keep them all out
 # (scripts/remote_alpha_user_identity_lock_owner_test.go).
 # Giving the file to another account needs root, so the test skips itself in
 # the step "Test".
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
+
+# Scripts package: the host updates refuse a host where one of Nomad's or the
+# update window's files or folders is not root's alone
+# (scripts/remote_alpha_host_updates_layout_test.go). Giving them to another
+# account needs root, so the test skips itself in the step "Test".
+skips-itself execution-substrate/scripts TestHostUpdatesRefusesAnotherOwnerAsRoot
+
+# Scripts package: the host updates refuse, before they stop anything, a file
+# or folder that not even root can replace
+# (scripts/remote_alpha_host_updates_layout_test.go). Making one immutable
+# needs root, so the test skips itself in the step "Test".
+skips-itself execution-substrate/scripts TestHostUpdatesRefusesAnImmutableFileAsRoot
 
 # Scripts package: the service upgrade runs the payload's config checker as the
 # service's account with no other groups, never as root
