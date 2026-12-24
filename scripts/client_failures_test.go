@@ -771,7 +771,7 @@ func TestHelpersExplainTheExitCodesOfAStartThatWasRefused(t *testing.T) {
 // ES reports a run as running also when it cannot know that the run ended. A
 // caller who waited in vain must learn that, and that the workload may be done.
 func TestHelpersSayWhyARunMayNeverBecomeTerminal(t *testing.T) {
-	const advice = "The run may still be working: ask for its status again later. If that never changes, the run may have ended without ES knowing, for example in a power cut: ask the operator to check for its container, and for its files under execution.staging_root_dir/<run_id>, before you submit it as a new run. Run scripts/70_diagnostics.sh --run-id <run_id> if you have the run_id"
+	const advice = "The run may still be working: ask for its status again later. If that never changes, cancel the run: that stops it if it still works, and if it had ended before, ES then gives the exit code and the result it ended with. If its status is still running after that, the run may have ended without ES knowing, for example in a power cut: ask the operator to check for its container, and for its files under execution.staging_root_dir/<run_id>, before you submit it as a new run. Run scripts/70_diagnostics.sh --run-id <run_id> if you have the run_id"
 	ws := newClientStubWorkspace(t)
 	specPath := executeLoopSpec(t, t.TempDir(), false)
 	spec, err := os.ReadFile(specPath)

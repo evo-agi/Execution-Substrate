@@ -275,7 +275,12 @@ func TestTheResultIsOnTheDiskBeforeTheEndIsRecorded(t *testing.T) {
 	synced := recordSyncs(t)
 	countSync := syncFile
 	syncFile = func(file *os.File) error {
-		if _, err := os.Lstat(marker); !errors.Is(err, fs.ErrNotExist) {
+		if file.Name() == marker {
+			info, err := file.Stat()
+			if err != nil || info.Size() == 0 || info.Mode().Perm() != markerFileMode {
+				t.Errorf("the marker goes to disk before it is finished: %v, %v", info, err)
+			}
+		} else if _, err := os.Lstat(marker); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("the marker is there before %s is on the disk: %v", file.Name(), err)
 		}
 		return countSync(file)
@@ -292,12 +297,13 @@ func TestTheResultIsOnTheDiskBeforeTheEndIsRecorded(t *testing.T) {
 		filepath.Join(cfg.resultDir, "nested"),
 		filepath.Join(cfg.resultDir, "nested", "runner"),
 		runDir,
+		marker,
 	} {
 		if !slices.Contains(*synced, want) {
 			t.Errorf("%s did not go to disk; %q did", want, *synced)
 		}
 	}
-	for _, path := range []string{filepath.Join(cfg.resultDir, "summary.txt"), runDir} {
+	for _, path := range []string{filepath.Join(cfg.resultDir, "summary.txt"), runDir, marker} {
 		if err := os.Remove(marker); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			t.Fatal(err)
 		}

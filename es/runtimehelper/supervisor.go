@@ -491,6 +491,11 @@ func writeOwnershipNormalizationMarker(platformDir string, runID string, targetU
 	if err := os.Chmod(markerPath, markerFileMode); err != nil {
 		return fmt.Errorf("set marker mode: %w", err)
 	}
+	// ES refuses the result of a run whose marker is there and empty, which a
+	// power loss right after the record of the run's end could leave otherwise.
+	if err := syncPath(markerPath); err != nil {
+		return fmt.Errorf("write marker to disk: %w", err)
+	}
 	if err := ensureMarkerAuthorityBoundary(platformDir, markerPath, workloadUID, workloadGID); err != nil {
 		return err
 	}
