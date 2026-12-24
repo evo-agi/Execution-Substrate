@@ -1212,6 +1212,71 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 		}
 	})
 
+	t.Run("FailedReplaceLeavesHiddenTemporarySummary", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		outputDir := filepath.Join(dir, "summary-target")
+		if err := os.Mkdir(outputDir, 0o755); err != nil {
+			t.Fatalf("mkdir output directory: %v", err)
+		}
+		result := runRemoteAlphaIdentityHelperRules(t, fixture,
+			remoteAlphaIdentityHelperRulesArgs(fixture, outputDir),
+			map[string]string{}, remoteAlphaIdentityHelperRulesSimBase())
+		if result.exitCode != 1 || result.stdout != "" || !strings.Contains(result.stderr, "IsADirectoryError") {
+			t.Fatalf("failed replace exit=%d stdout=%q stderr:\n%s", result.exitCode, result.stdout, result.stderr)
+		}
+		info, err := os.Lstat(outputDir)
+		if err != nil {
+			t.Fatalf("lstat output directory: %v", err)
+		}
+		if !info.IsDir() {
+			t.Fatalf("output path is no longer a directory: %v", info.Mode())
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("read output parent: %v", err)
+		}
+		var tempName string
+		for _, entry := range entries {
+			if entry.Name() == filepath.Base(outputDir) {
+				continue
+			}
+			if tempName != "" {
+				t.Fatalf("failed replace left more than one file: %v", entries)
+			}
+			tempName = entry.Name()
+		}
+		if tempName == "" {
+			t.Fatalf("failed replace did not leave the temporary summary file")
+		}
+		prefix := "." + filepath.Base(outputDir) + ".tmp."
+		if !strings.HasPrefix(tempName, prefix) {
+			t.Fatalf("temporary summary name = %q, want prefix %q", tempName, prefix)
+		}
+		suffix := strings.TrimPrefix(tempName, prefix)
+		if suffix == "" {
+			t.Fatalf("temporary summary name has no pid: %q", tempName)
+		}
+		for _, char := range suffix {
+			if char < '0' || char > '9' {
+				t.Fatalf("temporary summary name suffix is not a pid: %q", tempName)
+			}
+		}
+		tempPath := filepath.Join(dir, tempName)
+		tempInfo, err := os.Lstat(tempPath)
+		if err != nil {
+			t.Fatalf("lstat temporary summary: %v", err)
+		}
+		if tempInfo.Mode().Perm() != 0o644 {
+			t.Fatalf("temporary summary mode = %o, want 644", tempInfo.Mode().Perm())
+		}
+		data, err := os.ReadFile(tempPath)
+		if err != nil {
+			t.Fatalf("read temporary summary: %v", err)
+		}
+		remoteAlphaIdentityHelperRulesDecode(t, data)
+	})
+
 	t.Run("NonASCIIOutputIsWrittenAsUTF8", func(t *testing.T) {
 		t.Parallel()
 		outputPath := filepath.Join(t.TempDir(), "unicode.json")
