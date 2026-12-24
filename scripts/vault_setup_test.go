@@ -1486,6 +1486,17 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 		}
 		h.run(t, "check").requireGood(t)
 	}
+	// Vault removes a file of its own while check looks at them.
+	passing := filepath.Join(data, "raft", "passing")
+	if err := os.WriteFile(passing, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.prefix = []string{"/usr/bin/env", "VANISHING=" + passing}
+	h.run(t, "check").requireGood(t)
+	h.prefix = nil
+	if _, err := os.Lstat(passing); !os.IsNotExist(err) {
+		t.Fatalf("the file did not go away while check looked: %v", err)
+	}
 	// It comes while configure waits, as long as others can write there.
 	h.run(t, "configure", [2]string{"paste): ", "! ln -s raft.db " + link}, [2]string{"", h.key + "\n"}).requireFailure(t, "vault setup: "+notVaults)
 	if err := os.Remove(link); err != nil {

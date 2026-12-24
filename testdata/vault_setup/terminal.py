@@ -69,6 +69,22 @@ def add_group_member(module):
     module.grp.getgrgid = changed
 
 
+def vanishing(module):
+    """VANISHING=FILE removes this file when the tool has its name from the
+    folder and has not looked at it yet. Vault does that with files of its own."""
+    path = os.environ.get("VANISHING")
+    if path:
+        walk = module.os.walk
+
+        def with_vanishing(top):
+            for folder, folders, files in walk(top):
+                if path in [os.path.join(folder, name) for name in files]:
+                    os.unlink(path)
+                yield folder, folders, files
+
+        module.os.walk = with_vanishing
+
+
 def tool():
     spec = importlib.util.spec_from_file_location("vault_setup", MODULE)
     module = importlib.util.module_from_spec(spec)
@@ -76,6 +92,7 @@ def tool():
     spec.loader.exec_module(module)
     watch_memory(module)
     add_group_member(module)
+    vanishing(module)
     return module.main(ARGUMENTS, module.Layout(**json.loads(LAYOUT)))
 
 
