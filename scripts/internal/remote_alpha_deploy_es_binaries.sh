@@ -27,6 +27,9 @@ REMOTE_ALPHA_DEPLOY_ES_BINARIES_TRANSIENT_STAGING_REMOVED="false"
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_RETAINED_FOR_DIAGNOSTICS="false"
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_UPLOAD_PREPARED="false"
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_COMPLETED="false"
+# Set once the interactive cleanup batch has run, so the exit handler does
+# not try the same folders again and report a second time.
+REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_ATTEMPTED="false"
 # Set when apply ran but its summary, in the run's artifact folder, could not
 # be fetched: the cleanup then keeps that folder, the summary's only copy.
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="false"
@@ -1581,14 +1584,31 @@ remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots() {
     'set -euo pipefail
 upload_root=$1
 artifact_root=$2
+staging_root=$3
+host=$4
+left=0
 if [[ -n "${upload_root}" ]]; then
   rm -rf -- "${upload_root}" || true
 fi
 if [[ -n "${artifact_root}" ]]; then
   rm -rf -- "${artifact_root}" || true
+fi
+# The interactive batch removes the root-owned staging folder itself, in
+# its EXIT trap; check it here too, so the record tells the truth about
+# every folder the run had to remove.
+for path in "${upload_root}" "${artifact_root}" "${staging_root}"; do
+  if [[ -e "${path}" || -L "${path}" ]]; then
+    printf "remote alpha ES binary deployment: cleanup left %s on %s\n" "${path}" "${host}" >&2
+    left=1
+  fi
+done
+if [[ "${left}" != "0" ]]; then
+  exit 3
 fi' \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" \
-    "${artifact_root}"
+    "${artifact_root}" \
+    "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}" \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET}"
 }
 
 remote_alpha_deploy_es_binaries_stage_remote_install_staged_tree() {
@@ -1922,6 +1942,8 @@ set -euo pipefail
 staging_root=\$1
 upload_root=\$2
 artifact_root=\$3
+host=\$4
+left=0
 if [[ -n "\${staging_root}" ]] && remote_alpha_prepare_output_dir_as_root "\$(dirname "\${staging_root}")" -n; then
   sudo -n rm -rf -- "\${staging_root}" || true
 fi
@@ -1929,20 +1951,36 @@ rm -rf -- "\${upload_root}" || true
 if [[ -n "\${artifact_root}" ]]; then
   rm -rf -- "\${artifact_root}" || true
 fi
+for path in "\${staging_root}" "\${upload_root}" "\${artifact_root}"; do
+  if [[ -e "\${path}" || -L "\${path}" ]]; then
+    printf 'remote alpha ES binary deployment: cleanup left %s on %s\n' "\${path}" "\${host}" >&2
+    left=1
+  fi
+done
+if [[ "\${left}" != "0" ]]; then
+  exit 3
+fi
 EOF
 )"
   script="$(remote_alpha_deploy_es_binaries_stage_remote_batch_with_output_dir_check "${body}")" || return 1
   remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" \
     "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" \
-    "${artifact_root}"
+    "${artifact_root}" \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET}"
 }
 
 remote_alpha_deploy_es_binaries_stage_visible_cleanup_if_needed() {
   if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" != "interactive" ]]; then
     return 0
   fi
-  if ! remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots; then
+  local status=0
+  remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots || status=$?
+  REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_ATTEMPTED="true"
+  if [[ "${status}" == "3" ]]; then
+    return 0
+  fi
+  if [[ "${status}" != "0" ]]; then
     remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "could not remove remote transient upload or artifact roots after interactive staged ES binary deployment execution"
     return 1
   fi
@@ -2087,12 +2125,26 @@ remote_alpha_deploy_es_binaries_stage_finalize_on_exit() {
   if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_STAGING_ON_FAILURE}" == "true" && "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_WRAPPER_TOOLING_ERROR}" == "true" ]]; then
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_RETAINED_FOR_DIAGNOSTICS="true"
   else
+    local cleanup_status=0
     if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" == "interactive" ]]; then
-      remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots >/dev/null 2>&1 || true
-    elif remote_alpha_deploy_es_binaries_stage_remote_cleanup >/dev/null 2>&1; then
-      REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_COMPLETED="true"
-      if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT}" != "true" ]]; then
-        REMOTE_ALPHA_DEPLOY_ES_BINARIES_TRANSIENT_STAGING_REMOVED="true"
+      if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_ATTEMPTED}" != "true" ]]; then
+        remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots || cleanup_status=$?
+        if [[ "${cleanup_status}" == "0" ]]; then
+          if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_UPLOAD_PREPARED}" == "true" || "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_OCCURRED}" == "true" ]]; then
+            REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_COMPLETED="true"
+            if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT}" != "true" ]]; then
+              REMOTE_ALPHA_DEPLOY_ES_BINARIES_TRANSIENT_STAGING_REMOVED="true"
+            fi
+          fi
+        fi
+      fi
+    else
+      remote_alpha_deploy_es_binaries_stage_remote_cleanup || cleanup_status=$?
+      if [[ "${cleanup_status}" == "0" ]]; then
+        REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_COMPLETED="true"
+        if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT}" != "true" ]]; then
+          REMOTE_ALPHA_DEPLOY_ES_BINARIES_TRANSIENT_STAGING_REMOVED="true"
+        fi
       fi
     fi
   fi

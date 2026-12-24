@@ -136,12 +136,12 @@ if [[ -n "${FAKE_SSH_FAIL_ON_SCRIPT:-}" ]] && grep -qF -- "${FAKE_SSH_FAIL_ON_SC
 fi
 stdout_path="$(mktemp)"
 stderr_path="$(mktemp)"
+status=0
 if ((${#mapped_args[@]} > 0)); then
-  /bin/bash "${script_path}" "${mapped_args[@]}" >"${stdout_path}" 2>"${stderr_path}"
+  /bin/bash "${script_path}" "${mapped_args[@]}" >"${stdout_path}" 2>"${stderr_path}" || status=$?
 else
-  /bin/bash "${script_path}" >"${stdout_path}" 2>"${stderr_path}"
+  /bin/bash "${script_path}" >"${stdout_path}" 2>"${stderr_path}" || status=$?
 fi
-status=$?
 sed "s#${FAKE_REMOTE_ROOT}##g" "${stdout_path}"
 sed "s#${FAKE_REMOTE_ROOT}##g" "${stderr_path}" >&2
 rm -f "${script_path}"

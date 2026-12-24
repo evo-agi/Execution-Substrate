@@ -6643,6 +6643,20 @@ The required operator flow for this binary-deployment surface is:
    the host restarts. `scripts/remote_alpha_stage_es_binaries_test.go`
    holds the summary paths, the fetch, the host's three answers and the
    kept artifact root, with and without `--interactive-sudo`.
+   `remote_cleanup_completed` is `true` only when every folder the run had
+   to remove on the host is gone, in both sudo modes and on the way out
+   after a success, a failed deployment and a failed later step;
+   `transient_staging_removed` follows the same truth, with an artifact
+   root kept on purpose for an unfetched summary not counted as a failed
+   cleanup. The batch on the host tries every folder even when one removal
+   fails, and fails at the end if a folder is still there. When a folder is
+   left, the wrapper says on stderr which folder is left on which host, in
+   one line, and the record says `false`, while the exit status stays the
+   one the deployment or the failed step gave. When nothing had been copied
+   yet, the fields keep their earlier values. In `--interactive-sudo` mode
+   the interactive batch removes the root-owned staging folder itself, and
+   the cleanup checks that folder too so the record says whether it is
+   gone. `--keep-staging-on-failure` leaves all of this unchanged.
 6. Do not widen this helper flow into service-user changes, config/TLS
    rewrites, staging/results ownership changes, Nomad task-user changes,
    helper or selector redesign, Vault handoff redesign, or governed proof.

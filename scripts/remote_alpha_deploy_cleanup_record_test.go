@@ -1,0 +1,451 @@
+package scripts_test
+
+// The staging cleanup record says whether the host cleanup really removed
+// every folder the run had to remove, in both sudo modes and after a
+// success, a failed deployment, a failure before anything was copied and a
+// failure after the copy. A failed removal still tries the other folders,
+// names the folder left behind on stderr and leaves the script's exit code
+// as the deployment or failed step gave it.
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const cleanupRecordLeftPrefix = "remote alpha ES binary deployment: cleanup left "
+
+type cleanupRecordScenario struct {
+	name                string
+	blocked             bool
+	checkExit           int
+	uploadTreeBad       bool
+	installFails        bool
+	failFolder          string
+	wantExit            int
+	wantInteractiveExit int
+}
+
+func writeCleanupRecordFakeRM(t *testing.T, dir, logPath string) {
+	t.Helper()
+	script := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+log_path=%q
+fail_on="${FAKE_REMOTE_RM_FAIL_ON:-}"
+original=("$@")
+targets=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --)
+      shift
+      while [[ $# -gt 0 ]]; do
+        targets+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      shift
+      ;;
+    *)
+      targets+=("$1")
+      shift
+      ;;
+  esac
+done
+for target in "${targets[@]}"; do
+  display="$target"
+  if [[ -n "${FAKE_REMOTE_ROOT:-}" && "${display}" == "${FAKE_REMOTE_ROOT}"* ]]; then
+    display="${display#${FAKE_REMOTE_ROOT}}"
+  fi
+  case "${display}" in
+    /tmp/execution-substrate-es-binary-deployment-*|/var/tmp/execution-substrate-remote-alpha/helper-staging/*)
+      printf '%%s\n' "${display}" >> "${log_path}"
+      ;;
+  esac
+  if [[ -n "${fail_on}" && "${display}" == "${fail_on}" && ( -e "${target}" || -L "${target}" ) ]]; then
+    printf 'simulated rm failure for %%s\n' "${display}" >&2
+    exit 1
+  fi
+done
+exec /bin/rm "${original[@]}"
+`, logPath)
+	writeExecutable(t, dir, "rm", script)
+}
+
+func cleanupRecordCheckOnlyReport(blocked bool) map[string]any {
+	report := goodESBinaryDeploymentStageCheckOnlyReport()
+	if blocked {
+		report["overall_classification"] = "blocker"
+		report["blockers"] = []any{
+			map[string]any{
+				"scope":   "es_service_posture",
+				"summary": "the test makes the deployment check report a blocker",
+			},
+		}
+	}
+	return report
+}
+
+func cleanupRecordLeftLines(stderr string) []string {
+	var lines []string
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.HasPrefix(line, cleanupRecordLeftPrefix) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func cleanupRecordExitCode(t *testing.T, err error) int {
+	t.Helper()
+	if err == nil {
+		return 0
+	}
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("stage did not exit with a status: %v", err)
+	}
+	return exitErr.ExitCode()
+}
+
+func cleanupRecordStageShellBody(uploadTreeOverride, runID, modeFlag, outputDir string) string {
+	return fmt.Sprintf(`
+remote_alpha_deploy_es_binaries_stage_run_remote_batch_with_tty() {
+  local script=$1
+  shift
+  remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" "$@"
+}
+remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
+  local payload_dir=$1
+%s  mkdir -p "$payload_dir"
+  for name in es es-runtime-support esconfigcheck agsconfigcheck egsconfigcheck; do
+    printf '%%s\n' "$name" > "$payload_dir/$name"
+    chmod 0755 "$payload_dir/$name"
+  done
+  printf '{}\n' > "$payload_dir/build-provenance.json"
+}
+%sremote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id %s --apply%s --output-dir %q
+`, esBinaryStageFakeScripts, uploadTreeOverride, runID, modeFlag, outputDir)
+}
+
+func TestRemoteAlphaDeployESBinariesCleanupRecord(t *testing.T) {
+	scenarios := []cleanupRecordScenario{
+		{
+			name:                "success",
+			failFolder:          "artifact",
+			wantExit:            0,
+			wantInteractiveExit: 0,
+		},
+		{
+			name:                "failed deployment",
+			blocked:             true,
+			checkExit:           1,
+			failFolder:          "staging",
+			wantExit:            1,
+			wantInteractiveExit: 1,
+		},
+		{
+			name:                "failure before anything was copied",
+			uploadTreeBad:       true,
+			failFolder:          "upload",
+			wantExit:            1,
+			wantInteractiveExit: 1,
+		},
+		{
+			name:                "failure after the copy",
+			installFails:        true,
+			failFolder:          "upload",
+			wantExit:            1,
+			wantInteractiveExit: 88,
+		},
+	}
+	for _, mode := range []string{"noninteractive", "interactive"} {
+		for _, scenario := range scenarios {
+			for _, leavesFolder := range []bool{false, true} {
+				mode := mode
+				scenario := scenario
+				leavesFolder := leavesFolder
+				outcome := "cleanup works"
+				if leavesFolder {
+					outcome = "cleanup leaves a folder behind"
+				}
+				t.Run(mode+"/"+scenario.name+"/"+outcome, func(t *testing.T) {
+					t.Parallel()
+					runCleanupRecordRow(t, mode, scenario, leavesFolder)
+				})
+			}
+		}
+	}
+}
+
+// An artifact folder kept on purpose because it may hold an apply summary
+// that could not be fetched is not a failed cleanup: the other folders are
+// gone, remote_cleanup_completed is true and transient_staging_removed is
+// false, as it was.
+func TestRemoteAlphaDeployESBinariesCleanupRecordKeepsArtifactForUnfetchedSummary(t *testing.T) {
+	for _, mode := range []string{"noninteractive", "interactive"} {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			runID := "cleanup-kept-summary-" + mode
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(false))
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			rmLogPath := filepath.Join(tmpDir, "rm.log")
+			writeCleanupRecordFakeRM(t, h.remoteBin, rmLogPath)
+			modeFlag := ""
+			if mode == "interactive" {
+				modeFlag = " --interactive-sudo"
+			}
+			outputDir := filepath.Join(tmpDir, "output")
+			artifactRoot := "/tmp/execution-substrate-es-binary-deployment-artifacts-" + runID
+			summaryPath := artifactRoot + "/es-binary-deployment-summary.json"
+			env := h.env("FAKE_SCP_FETCH_FAIL_ON=" + filepath.Base(summaryPath))
+			shellBody := cleanupRecordStageShellBody("", runID, modeFlag, outputDir)
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+			if got := cleanupRecordExitCode(t, err); got != 1 {
+				t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			if record["remote_cleanup_completed"] != true {
+				t.Fatalf("remote_cleanup_completed is %v, want true", record["remote_cleanup_completed"])
+			}
+			if record["transient_staging_removed"] != false {
+				t.Fatalf("transient_staging_removed is %v, want false", record["transient_staging_removed"])
+			}
+			if leftLines := cleanupRecordLeftLines(string(stderr)); len(leftLines) != 0 {
+				t.Fatalf("a kept artifact folder was reported as left behind: %q", leftLines)
+			}
+			if !strings.Contains(string(stderr), "it stays on the host at "+summaryPath+": copy it from there") {
+				t.Fatalf("the operator is not told where the kept summary is:\n%s", stderr)
+			}
+			if _, statErr := os.Stat(fakeRemotePath(h.remoteRoot, summaryPath)); statErr != nil {
+				t.Fatalf("the kept summary is gone: %v", statErr)
+			}
+			for _, gone := range []string{
+				"/tmp/execution-substrate-es-binary-deployment-upload-" + runID,
+				remoteAlphaESBinaryDeploymentStageDefaultStagingRoot + "/" + runID,
+			} {
+				if _, statErr := os.Stat(fakeRemotePath(h.remoteRoot, gone)); !os.IsNotExist(statErr) {
+					t.Fatalf("%s is still on the host: %v", gone, statErr)
+				}
+			}
+		})
+	}
+}
+
+// When the interactive cleanup batch itself cannot run, the wrapper still
+// fails as wrapper_tooling_error and does not claim the cleanup completed.
+func TestRemoteAlphaDeployESBinariesCleanupRecordWhenCleanupBatchFails(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	runID := "cleanup-batch-fails"
+	checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+	applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+	writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(false))
+	writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+	h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+	outputDir := filepath.Join(tmpDir, "output")
+	env := h.env("FAKE_SSH_FAIL_ON_SCRIPT=The interactive batch removes the root-owned staging folder itself")
+	shellBody := cleanupRecordStageShellBody("", runID, " --interactive-sudo", outputDir)
+	stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+	if got := cleanupRecordExitCode(t, err); got != 1 {
+		t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+	}
+	record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+	if record["remote_cleanup_completed"] != false || record["transient_staging_removed"] != false {
+		t.Fatalf("the record claims cleanup completed: %v", record)
+	}
+	if record["wrapper_tooling_error"] != true || record["failure_classification"] != "wrapper_tooling_error" {
+		t.Fatalf("the record does not show the cleanup batch failure: %v", record)
+	}
+	if !strings.Contains(string(stderr), "simulated ssh failure: connection closed") {
+		t.Fatalf("the wrapper did not show why the cleanup batch failed:\n%s", stderr)
+	}
+	artifactRoot := "/tmp/execution-substrate-es-binary-deployment-artifacts-" + runID
+	if _, statErr := os.Stat(fakeRemotePath(h.remoteRoot, artifactRoot)); statErr != nil {
+		t.Fatalf("the artifact folder is gone although cleanup did not run: %v", statErr)
+	}
+}
+
+// When the local payload fails before any folder is copied to the host,
+// there is nothing to remove there: the fields keep the values they had.
+func TestRemoteAlphaDeployESBinariesCleanupRecordWithNothingCopied(t *testing.T) {
+	for _, mode := range []string{"noninteractive", "interactive"} {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			runID := "cleanup-nothing-copied-" + mode
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t,
+				filepath.Join(tmpDir, "unused-check.json"),
+				filepath.Join(tmpDir, "unused-summary.json"),
+			)
+			rmLogPath := filepath.Join(tmpDir, "rm.log")
+			writeCleanupRecordFakeRM(t, h.remoteBin, rmLogPath)
+			modeFlag := ""
+			wantCleanup := true
+			if mode == "interactive" {
+				modeFlag = " --interactive-sudo"
+				wantCleanup = false
+			}
+			outputDir := filepath.Join(tmpDir, "output")
+			shellBody := fmt.Sprintf(`
+remote_alpha_deploy_es_binaries_stage_run_remote_batch_with_tty() {
+  local script=$1
+  shift
+  remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" "$@"
+}
+remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() { return 1; }
+remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id %s --apply%s --output-dir %q
+`, runID, modeFlag, outputDir)
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, h.env(), shellBody)
+			if got := cleanupRecordExitCode(t, err); got != 1 {
+				t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+			}
+			if len(stderr) != 0 {
+				t.Fatalf("stderr is %q, want it empty", stderr)
+			}
+			if got := readIfExists(rmLogPath); got != "<missing>" {
+				t.Fatalf("rm ran when nothing was copied: %q", got)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			if record["remote_cleanup_completed"] != wantCleanup {
+				t.Fatalf("remote_cleanup_completed is %v, want %v", record["remote_cleanup_completed"], wantCleanup)
+			}
+			if record["transient_staging_removed"] != wantCleanup {
+				t.Fatalf("transient_staging_removed is %v, want %v", record["transient_staging_removed"], wantCleanup)
+			}
+		})
+	}
+}
+
+func runCleanupRecordRow(t *testing.T, mode string, scenario cleanupRecordScenario, leavesFolder bool) {
+	t.Helper()
+	tmpDir := t.TempDir()
+	runID := strings.NewReplacer(" ", "-", "_", "-").Replace(mode + "-" + scenario.name)
+	if leavesFolder {
+		runID += "-left"
+	}
+	checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+	applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+	writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(scenario.blocked))
+	writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+	h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+	rmLogPath := filepath.Join(tmpDir, "rm.log")
+	writeCleanupRecordFakeRM(t, h.remoteBin, rmLogPath)
+
+	uploadRoot := "/tmp/execution-substrate-es-binary-deployment-upload-" + runID
+	artifactRoot := "/tmp/execution-substrate-es-binary-deployment-artifacts-" + runID
+	stagingRoot := remoteAlphaESBinaryDeploymentStageDefaultStagingRoot + "/" + runID
+	failPath := map[string]string{
+		"upload":   uploadRoot,
+		"artifact": artifactRoot,
+		"staging":  stagingRoot,
+	}[scenario.failFolder]
+
+	extraEnv := []string{}
+	if scenario.installFails {
+		extraEnv = append(extraEnv, "FAKE_REMOTE_INSTALL_FAIL_ON=/scripts/remote_alpha_deploy_es_binaries.sh")
+	}
+	if scenario.checkExit != 0 {
+		extraEnv = append(extraEnv, fmt.Sprintf("FAKE_REMOTE_CHECK_ONLY_EXIT=%d", scenario.checkExit))
+	}
+	if leavesFolder {
+		extraEnv = append(extraEnv, "FAKE_REMOTE_RM_FAIL_ON="+failPath)
+	}
+
+	modeFlag := ""
+	wantExit := scenario.wantExit
+	if mode == "interactive" {
+		modeFlag = " --interactive-sudo"
+		wantExit = scenario.wantInteractiveExit
+	}
+	uploadTreeOverride := ""
+	if scenario.uploadTreeBad {
+		uploadTreeOverride = "remote_alpha_deploy_es_binaries_stage_upload_remote_tree() { return 1; }\n"
+	}
+	outputDir := filepath.Join(tmpDir, "output")
+	shellBody := cleanupRecordStageShellBody(uploadTreeOverride, runID, modeFlag, outputDir)
+	stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, h.env(extraEnv...), shellBody)
+	gotExit := cleanupRecordExitCode(t, err)
+	if gotExit != wantExit {
+		t.Fatalf("exit status is %d, want %d\nstdout=%s\nstderr=%s", gotExit, wantExit, stdout, stderr)
+	}
+
+	record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+	wantCleanup := !leavesFolder
+	if record["remote_cleanup_completed"] != wantCleanup {
+		t.Fatalf("remote_cleanup_completed is %v, want %v", record["remote_cleanup_completed"], wantCleanup)
+	}
+	if record["transient_staging_removed"] != wantCleanup {
+		t.Fatalf("transient_staging_removed is %v, want %v", record["transient_staging_removed"], wantCleanup)
+	}
+
+	leftLines := cleanupRecordLeftLines(string(stderr))
+	if !leavesFolder {
+		if len(leftLines) != 0 {
+			t.Fatalf("cleanup named a folder left behind when it worked: %q\nstdout=%s\nstderr=%s", leftLines, stdout, stderr)
+		}
+	} else {
+		wantLine := cleanupRecordLeftPrefix + failPath + " on ds@m75q-test"
+		if len(leftLines) != 1 || leftLines[0] != wantLine {
+			t.Fatalf("cleanup named %q on stderr, want one line %q\nstdout=%s\nstderr=%s", leftLines, wantLine, stdout, stderr)
+		}
+	}
+
+	tried := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(readIfExists(rmLogPath)), "\n") {
+		switch line {
+		case "":
+		case uploadRoot:
+			tried["upload"] = true
+		case artifactRoot:
+			tried["artifact"] = true
+		case stagingRoot:
+			tried["staging"] = true
+		default:
+			t.Fatalf("rm was tried on an unexpected path %q", line)
+		}
+	}
+	wantTried := []string{"artifact", "staging", "upload"}
+	if mode == "interactive" && scenario.name == "failure before anything was copied" {
+		wantTried = []string{"artifact", "upload"}
+	}
+	for _, folder := range []string{"artifact", "staging", "upload"} {
+		want := false
+		for _, name := range wantTried {
+			if name == folder {
+				want = true
+			}
+		}
+		if tried[folder] != want {
+			t.Fatalf("rm tried %s is %v, want %v; tried=%v", folder, tried[folder], want, tried)
+		}
+	}
+
+	for _, folder := range []struct {
+		name string
+		path string
+	}{
+		{"upload", uploadRoot},
+		{"artifact", artifactRoot},
+		{"staging", stagingRoot},
+	} {
+		_, statErr := os.Stat(fakeRemotePath(h.remoteRoot, folder.path))
+		wantPresent := leavesFolder && folder.name == scenario.failFolder
+		if wantPresent {
+			if statErr != nil {
+				t.Fatalf("the %s folder %s was not left on the host: %v", folder.name, folder.path, statErr)
+			}
+		} else if !os.IsNotExist(statErr) {
+			t.Fatalf("the %s folder %s is still on the host (stat: %v)", folder.name, folder.path, statErr)
+		}
+	}
+}
