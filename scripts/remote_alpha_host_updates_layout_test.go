@@ -269,13 +269,13 @@ func TestHostUpdatesNamesEachDifference(t *testing.T) {
 	t.Parallel()
 	h := newInstalledHost(t)
 	var want []string
-	for i := range 7 {
+	for i := range 6 {
 		name := fmt.Sprintf("/etc/nomad.d/%d.hcl", i)
 		h.write(name, "", 0o666)
 		want = append(want, name+" is nothing that the setup or Nomad makes; move it away")
 	}
 	output, code, _ := h.run("run-window")
-	if refusal := "host updates: refused, nothing was changed: " + anotherLayout + strings.Join(want[:5], "; ") + "; and 2 more, which check names\n"; code != 1 || output != refusal {
+	if refusal := "host updates: refused, nothing was changed: " + anotherLayout + strings.Join(want[:5], "; ") + "; and 1 more, which check names\n"; code != 1 || output != refusal {
 		t.Fatalf("exit %d, %s\nwant %s", code, output, refusal)
 	}
 	output, code, _ = h.run("check")
