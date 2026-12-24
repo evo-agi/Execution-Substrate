@@ -2021,6 +2021,31 @@ func operationalFloorSnapshot(floor OperationalTrustFloor) string {
 	return fmt.Sprintf(" sequence=%d trust=%x", floor.Sequence, floor.Digest)
 }
 
+func TestOperationalTrustFloorCovers(t *testing.T) {
+	storedDigest := [32]byte(bytes.Repeat([]byte{0x51}, 32))
+	otherDigest := [32]byte(bytes.Repeat([]byte{0x52}, 32))
+	stored := OperationalTrustFloor{Sequence: 5, Digest: storedDigest}
+	for _, tc := range []struct {
+		name  string
+		floor OperationalTrustFloor
+		want  bool
+	}{
+		{"same", OperationalTrustFloor{Sequence: 5, Digest: storedDigest}, true},
+		{"later", OperationalTrustFloor{Sequence: 6, Digest: otherDigest}, true},
+		{"later with same digest", OperationalTrustFloor{Sequence: 6, Digest: storedDigest}, true},
+		{"same number with another digest", OperationalTrustFloor{Sequence: 5, Digest: otherDigest}, false},
+		{"earlier", OperationalTrustFloor{Sequence: 4, Digest: otherDigest}, false},
+		{"earlier with same digest", OperationalTrustFloor{Sequence: 4, Digest: storedDigest}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.floor.covers(stored)
+			if got != tc.want {
+				t.Fatalf("covers(%+v) = %t, want %t", stored, got, tc.want)
+			}
+		})
+	}
+}
+
 // The store keeps the trust floor beside the admission digest. A commission
 // writes it and adopts only the same floor; an advance keeps or raises it and
 // refuses trust below it with its own error, from an enabled or a withdrawn
