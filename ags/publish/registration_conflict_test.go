@@ -150,6 +150,7 @@ func TestRegistrationBlobFailuresAreNotArtifactConflicts(t *testing.T) {
 		"referenced blob is not valid JSON": `{"error":"referenced blob is not valid JSON","artifact_digest":"` + artifactDigest + `","digest":"` + blob + `"}`,
 		"already registered, other digest":  alreadyRegisteredAnswer(testLabeledDigest("dd")),
 		"already registered, no digest":     `{"error":"artifact already registered with different digests"}`,
+		"already registered, bad digest":    `{"error":"artifact already registered with different digests","artifact_digest":"` + artifactDigest + `","digest":5}`,
 		"other spelling":                    `{"error":"Artifact already registered with different digests","artifact_digest":"` + artifactDigest + `"}`,
 		"empty body":                        ``,
 		"not JSON":                          `artifact already registered with different digests ` + artifactDigest,
@@ -158,7 +159,7 @@ func TestRegistrationBlobFailuresAreNotArtifactConflicts(t *testing.T) {
 		if derived != artifactDigest {
 			t.Fatalf("the publish derived %s, want %s", derived, artifactDigest)
 		}
-		if publishErr == nil || publishErr.Status != http.StatusServiceUnavailable || publishErr.Code != codeDependencyError {
+		if publishErr == nil || publishErr.Status != http.StatusServiceUnavailable || publishErr.Code != "artifact_registry_unavailable" {
 			t.Fatalf("%s: got %+v, want 503 artifact_registry_unavailable", name, publishErr)
 		}
 		requireRegistryRefusalMessage(t, publishErr.Message, http.StatusConflict, "the registration of discovery record sha256:", body)
