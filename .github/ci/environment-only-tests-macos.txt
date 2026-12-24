@@ -383,3 +383,6 @@ skips-itself execution-substrate/scripts TestUserIdentityStatusAndReplaceGoOnWit
 skips-itself execution-substrate/scripts TestUserIdentityStatusFlagsDrift
 skips-itself execution-substrate/scripts TestUserIdentityStatusReadsBindingsAndRules
 skips-itself execution-substrate/scripts TestUserIdentityStopSignalsLeaveNoHalfChange
+
+# The row prints the public key to /dev/full, and macOS has no such device.
+skips-itself execution-substrate/scripts/internal/signingkeygen TestCommandRefusesBadUsageFailedWritesAndAFullOutput/output_to_/dev/full
