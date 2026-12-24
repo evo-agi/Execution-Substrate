@@ -975,7 +975,7 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 	if err := validatePrepareRequest(&req); err != nil {
 		return preparedAdmission{}, err
 	}
-	decision.artifact(strings.TrimSpace(req.Invocation.ArtifactDigest))
+	decision.artifact(req.Invocation.ArtifactDigest)
 
 	trustModel, trustErr := s.currentTrustModel(ctx)
 	if trustErr != nil {
