@@ -124,7 +124,8 @@ func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operatio
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(root, "reliable-submit.sqlite3"))
+	// This connection of the test waits for a COMMIT under way, as ES's own do.
+	db, err := sql.Open("sqlite", filepath.Join(root, "reliable-submit.sqlite3")+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}

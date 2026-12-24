@@ -765,7 +765,7 @@ func assertNoSQLiteOutsideReliableSubmitPackage(t *testing.T, repoRoot string) {
 			// temporary file at this named test fixture site.
 			if rel == "es/admission/reliable_submit_operational_handoff_test.go" &&
 				!importsModernCSQLite(t, path, data) &&
-				strings.Count(source, `sql.Open("sqlite", filepath.Join(root, "reliable-submit.sqlite3"))`) == 1 &&
+				strings.Count(source, `sql.Open("sqlite", filepath.Join(root, "reliable-submit.sqlite3")+"?_pragma=busy_timeout(5000)")`) == 1 &&
 				strings.Count(source, `sql.Open("sqlite"`) == 1 {
 				return nil
 			}

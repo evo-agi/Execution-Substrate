@@ -2403,6 +2403,11 @@ func TestOperationalAdmissionFreshness(t *testing.T) {
 				return err
 			}
 			defer conn.Close()
+			// The question is whether the lock is held now, so do not wait.
+			if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout=0"); err != nil {
+				return err
+			}
+			defer conn.ExecContext(ctx, "PRAGMA busy_timeout=5000")
 			if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 				return err
 			}

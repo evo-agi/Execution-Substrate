@@ -156,8 +156,8 @@ func finishWithSurvivor(t *testing.T, f *operationalFixture, before operationalP
 
 // foreignRead reads the store in one transaction of a foreign connection and
 // keeps it open for the given time. A COMMIT waits for it, and it can meet the
-// journal of a killed process, which it then plays back. A busy answer is
-// expected and ignored: the point is the attempt.
+// journal of a killed process, which it then plays back. What it reads does
+// not matter.
 func foreignRead(ctx context.Context, conn *sql.Conn, hold time.Duration) {
 	if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
 		return
