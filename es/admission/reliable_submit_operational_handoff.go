@@ -148,7 +148,7 @@ func newOperationalDomain(c *reliablesubmit.OperationalCustody, p *operationalPr
 	if err != nil {
 		return nil, errPrivateReplayUnavailable
 	}
-	if _, err := qualifyOperationalStageParent(stage, stage.identity, p.realm.owner); err != nil {
+	if err := qualifyOperationalStageParent(stage, stage.identity, p.realm.owner); err != nil {
 		_ = stage.close()
 		return nil, errPrivateReplayUnavailable
 	}
@@ -161,8 +161,7 @@ func (d *operationalDomain) eligible() bool {
 	if d == nil || d.self != d || d.provider == nil || d.realm != d.provider.realm || d.stage == nil {
 		return false
 	}
-	_, err := qualifyOperationalStageParent(d.stage, d.stage.identity, d.realm.owner)
-	return err == nil
+	return qualifyOperationalStageParent(d.stage, d.stage.identity, d.realm.owner) == nil
 }
 
 func (d *operationalDomain) close() error {
@@ -518,7 +517,7 @@ func (s *Service) advanceOperational(ctx context.Context, d *operationalDomain, 
 		}
 		return out
 	}
-	if !advance || stamp != [32]byte{} {
+	if !advance {
 		return out
 	}
 	if !precheck() {
@@ -540,6 +539,30 @@ func (s *Service) advanceOperational(ctx context.Context, d *operationalDomain, 
 		p = current
 		out = operationalReadProjection(p).withWrite(reliablesubmit.OperationalIntent, status)
 	}
+	// Nobody but the holder of the stage lock applies a marker. So a stage that
+	// a stopped attempt left is locked first and the row is read after that: a
+	// row without a marker then stays without one for as long as this attempt
+	// writes in the stage.
+	held, err := d.takeOverOperationalStage(runID)
+	defer func() {
+		if held == nil {
+			return
+		}
+		err := held.close()
+		if d.proof != nil && d.proof.afterStageClose != nil {
+			err = d.proof.afterStageClose(err)
+		}
+		if err != nil {
+			out = out.withhold(reliablesubmit.OperationalClosed)
+		}
+	}()
+	if errors.Is(err, errOperationalStageOccupied) {
+		out.reason = reliablesubmit.OperationalOccupiedReason
+		return out
+	}
+	if err != nil {
+		return out.withhold(reliablesubmit.OperationalIntegrity)
+	}
 	if d.proof != nil && d.proof.beforePrestage != nil {
 		d.proof.beforePrestage()
 	}
@@ -552,26 +575,19 @@ func (s *Service) advanceOperational(ctx context.Context, d *operationalDomain, 
 		}
 		return refused(out.withhold(reason))
 	}
-	if d.proof != nil && d.proof.beforeStageCreate != nil {
-		d.proof.beforeStageCreate()
-	}
-	held, err := d.createOperationalStage(runID)
-	if errors.Is(err, errOperationalStageOccupied) {
-		out.reason = reliablesubmit.OperationalOccupiedReason
-		return out
-	}
-	if err != nil {
-		return out.withhold(reliablesubmit.OperationalIntegrity)
-	}
-	defer func() {
-		err := held.close()
-		if d.proof != nil && d.proof.afterStageClose != nil {
-			err = d.proof.afterStageClose(err)
+	if held == nil {
+		if d.proof != nil && d.proof.beforeStageCreate != nil {
+			d.proof.beforeStageCreate()
+		}
+		held, err = d.claimOperationalStage(runID, newKeyedRunRoot)
+		if errors.Is(err, errOperationalStageOccupied) {
+			out.reason = reliablesubmit.OperationalOccupiedReason
+			return out
 		}
 		if err != nil {
-			out = out.withhold(reliablesubmit.OperationalClosed)
+			return out.withhold(reliablesubmit.OperationalIntegrity)
 		}
-	}()
+	}
 	if d.proof != nil && d.proof.beforeMaterialize != nil {
 		d.proof.beforeMaterialize()
 	}
@@ -581,31 +597,34 @@ func (s *Service) advanceOperational(ctx context.Context, d *operationalDomain, 
 	if d.proof != nil && d.proof.beforeStamp != nil {
 		d.proof.beforeStamp()
 	}
-	var parentLinks uint64
-	first, err := measureOperationalStage(held, original.resolved.material, originalRef, runID, intentRef, job.project, &parentLinks, true)
+	first, err := measureOperationalStage(held, original.resolved.material, originalRef, runID, intentRef, job.project, true)
 	if err != nil {
 		return out.withhold(reliablesubmit.OperationalIntegrity)
 	}
 	stage, err := a.BindOperationalStage(p, job.project, job.locator, first, func() ([]byte, error) {
-		return measureOperationalStage(held, original.resolved.material, originalRef, runID, intentRef, job.project, &parentLinks, false)
+		return measureOperationalStage(held, original.resolved.material, originalRef, runID, intentRef, job.project, false)
 	})
 	if err != nil {
 		return out.withholdAt(ctx, reliablesubmit.OperationalIntegrity)
 	}
-	move, err := reliablesubmit.NewOperationalMutation()
-	if err != nil {
-		return out.withhold(reliablesubmit.OperationalIntegrity)
+	// A stopped attempt may have stamped the row already. BindOperationalStage
+	// then found the same stage ref in it, and only the marker is left.
+	if stamp == [32]byte{} {
+		move, err := reliablesubmit.NewOperationalMutation()
+		if err != nil {
+			return out.withhold(reliablesubmit.OperationalIntegrity)
+		}
+		status, current := a.Apply(ctx, p, move, stage, qualify)
+		if status != reliablesubmit.OperationalApplied {
+			return refused(stoppedOperational(ctx, reliablesubmit.OperationalStamp, status, current))
+		}
+		p = current
+		out = operationalReadProjection(p).withWrite(reliablesubmit.OperationalStamp, status)
 	}
-	status, current := a.Apply(ctx, p, move, stage, qualify)
-	if status != reliablesubmit.OperationalApplied {
-		return refused(stoppedOperational(ctx, reliablesubmit.OperationalStamp, status, current))
-	}
-	p = current
-	out = operationalReadProjection(p).withWrite(reliablesubmit.OperationalStamp, status)
 	if d.proof != nil && d.proof.beforeMarker != nil {
 		d.proof.beforeMarker()
 	}
-	move, err = reliablesubmit.NewOperationalMutation()
+	move, err := reliablesubmit.NewOperationalMutation()
 	if err != nil {
 		return out.withhold(reliablesubmit.OperationalIntegrity)
 	}
@@ -627,7 +646,7 @@ func (s *Service) advanceOperational(ctx context.Context, d *operationalDomain, 
 	}
 	owner := &handoffOwner{domain: d, service: s, admission: admission, stage: held, proof: stage, context: ctx, binding: binding, open: true}
 	var ack operationalAck
-	status, current = a.ApplyFirstMarker(ctx, p, move, candidate, qualify, func(applied reliablesubmit.OperationalProjection) {
+	status, current := a.ApplyFirstMarker(ctx, p, move, candidate, qualify, func(applied reliablesubmit.OperationalProjection) {
 		actualOriginal, _, stageRef, actual, _ := applied.Bindings()
 		actualRun, actualJob, ok := applied.Locator()
 		if !ok || actualOriginal != binding.original || actualRun != binding.run || actualJob != job.name || stageRef != binding.stamp || actual != binding.marker {
@@ -769,29 +788,36 @@ func (d *operationalDomain) recordOperationalRefusal(ctx context.Context, a *rel
 	return stoppedOperational(ctx, reliablesubmit.OperationalRefuse, status, next)
 }
 
+// errOperationalStageOccupied: another live attempt at the same run holds the
+// stage.
 var errOperationalStageOccupied = errors.New("operational stage occupied")
 
-func (d *operationalDomain) createOperationalStage(run string) (*stagingCustody, error) {
-	if !d.eligible() || !validCustodyComponent(run) {
+// takeOverOperationalStage locks the stage that a stopped attempt at run left.
+// It returns nil when there is none.
+func (d *operationalDomain) takeOverOperationalStage(run string) (*stagingCustody, error) {
+	var existing unix.Stat_t
+	if err := unix.Fstatat(d.stage.fd, run, &existing, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	} else if err != nil {
 		return nil, errPrivateReplayUnavailable
 	}
-	var existing unix.Stat_t
-	if err := unix.Fstatat(d.stage.fd, run, &existing, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
-		if err == nil {
-			return nil, errOperationalStageOccupied
-		}
+	return d.claimOperationalStage(run, stoppedKeyedRunRoot)
+}
+
+func (d *operationalDomain) claimOperationalStage(run string, claim runRootClaim) (*stagingCustody, error) {
+	if !d.eligible() || !validCustodyComponent(run) {
 		return nil, errPrivateReplayUnavailable
 	}
 	parent, err := openQualifiedDirectoryExact(d.stage.path)
 	if err != nil {
 		return nil, errPrivateReplayUnavailable
 	}
-	if _, err := qualifyOperationalStageParent(parent, d.stage.identity, d.realm.owner); err != nil {
+	if err := qualifyOperationalStageParent(parent, d.stage.identity, d.realm.owner); err != nil {
 		_ = parent.close()
 		return nil, errPrivateReplayUnavailable
 	}
-	stage, err := claimStagingCustodyFromQualifiedRoot(parent, run, d.realm.owner)
-	if errors.Is(err, unix.EEXIST) {
+	stage, err := claimRunRoot(parent, run, d.realm.owner, claim)
+	if errors.Is(err, unix.EEXIST) || errors.Is(err, runRootBusyError{}) {
 		return nil, errOperationalStageOccupied
 	}
 	return stage, err
