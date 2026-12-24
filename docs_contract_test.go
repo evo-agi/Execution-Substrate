@@ -3711,7 +3711,8 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"`modernc.org/libc v1.74.1`",
 		"CGO-only SQLite driver is excluded",
 		"`CGO_ENABLED=0`",
-		"selects WAL",
+		"selects a rollback journal that SQLite empties at the end of each transaction (`journal_mode=TRUNCATE`)",
+		"`fullfsync=ON`",
 		"`synchronous=FULL`",
 		"`foreign_keys=ON`",
 		"`trusted_schema=OFF`",
@@ -4594,7 +4595,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("glob reliable-submit package files: %v", err)
 	}
-	if got, want := len(reliableSubmitFiles), 43; got != want {
+	if got, want := len(reliableSubmitFiles), 44; got != want {
 		t.Fatalf("reliable-submit package inventory has %d files: %v", got, reliableSubmitFiles)
 	}
 	assertContainsAll(t, "reliable-submit package current file set", strings.Join(reliableSubmitFiles, " "),
@@ -4622,6 +4623,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"es/admission/internal/reliablesubmit/store_conformance_test.go",
 		"es/admission/internal/reliablesubmit/sqlite_store_test.go",
 		"es/admission/internal/reliablesubmit/sqlite_physical_test.go",
+		"es/admission/internal/reliablesubmit/sqlite_durable_commit_test.go",
 		"es/admission/internal/reliablesubmit/replay_custody_file.go",
 		"es/admission/internal/reliablesubmit/replay_custody_file_test.go",
 		"es/admission/internal/reliablesubmit/replay_object_folder_guard_test.go",
@@ -14532,6 +14534,10 @@ func TestProofResultHandoffDocsContract(t *testing.T) {
 
 const operationalHandoffOwnerDoc = ".docs/execution_lifecycle/reliable_submit_operational_handoff.md"
 
+// claimStorePersistenceDoc owns the claim store: its database, files, rows and
+// transactions.
+const claimStorePersistenceDoc = ".docs/execution_lifecycle/reliable_submit_persistence_and_concurrency.md"
+
 type handoffContractRow struct {
 	key        string
 	evidence   string
@@ -14650,8 +14656,8 @@ func checkOperationalHandoffTable(section string, table handoffContractTable) st
 }
 
 // operationalStageRule holds the sentences that say who may write in the
-// stage of a keyed run and when, each with its document and an unsafe
-// rewording.
+// stage of a keyed run and when, and what keeps the marker that this relies
+// on, each with its document and an unsafe rewording.
 func operationalStageRule() []struct{ doc, name, sentence, from, to string } {
 	return []struct{ doc, name, sentence, from, to string }{
 		{operationalHandoffOwnerDoc, "SecondStage", "A run has one stage: the directory of its exact run component under the qualified parent.", "one stage", "a stage for each attempt"},
@@ -14760,6 +14766,22 @@ func operationalStageRule() []struct{ doc, name, sentence, from, to string } {
 			"does not adopt or reopen", "may adopt or reopen"},
 		{".docs/system_overview/configuration.md", "ConfiguredRootAdopted", "never adopted or reopened from a pre-existing path; only the private keyed handoff, which has no production caller, completes the root that a stopped attempt at the same run left (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 5)",
 			"only the private keyed handoff, which has no production caller,", "each later Submit"},
+		{operationalHandoffOwnerDoc, "MarkerCanBeLost", "All of this relies on a stored marker staying stored: a row that has lost its marker looks like one that never had it, and its run would be sent again.",
+			"relies on a stored marker staying stored", "holds without the stored marker"},
+		{operationalHandoffOwnerDoc, "CommitLostAtPowerLoss", "The claim database keeps every finished COMMIT through a crash, a power loss and a disk error ([Persistence](reliable_submit_persistence_and_concurrency.md) section 4).",
+			", a power loss and a disk error", ""},
+		{operationalHandoffOwnerDoc, "OlderDatabasePutBack", "A copy of the database put back from before the marker does not have it. Backup and restore of this database are not specified yet, so nothing may put an older copy back.",
+			"nothing may put an older copy back", "an older copy may be put back"},
+		{claimStorePersistenceDoc, "CommitInALog", "This tranche selects a rollback journal that SQLite empties at the end of each transaction (`journal_mode=TRUNCATE`), `synchronous=FULL`, `fullfsync=ON`,",
+			"a rollback journal that SQLite empties at the end of each transaction (`journal_mode=TRUNCATE`)", "WAL"},
+		{claimStorePersistenceDoc, "CommitMayBeLost", "A finished COMMIT must survive a crash, a power loss and an earlier disk error, because a claim that loses its dispatch record is sent again.",
+			", a power loss and an earlier disk error", ""},
+		{claimStorePersistenceDoc, "CommitReliesOnALog", "So the database file alone holds every finished COMMIT, and no transaction relies on bytes that an earlier one left in a log.",
+			"the database file alone holds", "the database file and its log hold"},
+		{claimStorePersistenceDoc, "LogAllowed", "SQLite's write-ahead log (WAL) does not give that after a failed sync, so the store never uses it.",
+			"never uses it", "empties it now and then"},
+		{claimStorePersistenceDoc, "OpenedWithItsLog", "A database that already has a write-ahead log is moved out of it when the store opens it, and is not opened while another connection keeps the log.",
+			"is not opened while another connection keeps the log", "keeps the log while another connection uses it"},
 	}
 }
 
@@ -15013,7 +15035,7 @@ func operationalAdmissionOutcomeRule(owner string) bool {
 		strings.Contains(owner, "reports the last writer\nattempted in that call") &&
 		strings.Contains(owner, "returns the stored run to the\nauthenticated original caller under any authority and sends no trust request") &&
 		strings.Contains(owner, "so before the marker a denial does not poison the claim") &&
-		strings.Contains(owner, "The caller resends the\nsame body and key and never moves the work to a new key.") &&
+		strings.Contains(owner, "The caller resends the\nsame body and key and does not move the work to a new key.") &&
 		!strings.Contains(owner, "needs a new submit key") &&
 		strings.Contains(owner, "one\nsender already past its release re-read may still POST")
 }
@@ -15583,7 +15605,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 		{"CancellationBeatsDenial", "also when the\ncontext has ended meanwhile", "unless the\ncontext has ended meanwhile"},
 		{"StagingStrandsTheKey", "After staging too,\nthe next submit with the same key finishes the same run in the same stage\n(§5).", "After staging the claim\ncannot stage again."},
 		{"FinishedOnlyAfterDenial", "That holds whatever stopped the call between staging and the marker", "That holds only for a denial between staging and the marker"},
-		{"PendingNeedsANewKey", "The caller resends the\nsame body and key and never moves the work to a new key.", "After staging it\nneeds a new submit key."},
+		{"PendingNeedsANewKey", "The caller resends the\nsame body and key and does not move the work to a new key.", "After staging it\nneeds a new submit key."},
 		{"DenialDisclosesRun", "built-in policy denies | `OperationalDenied` | No |", "built-in policy denies | `OperationalDenied` | Yes |"},
 		{"FenceReportedDenied", "missing bounded payload | `OperationalUnavailable` | No |", "missing bounded payload | `OperationalDenied` | No |"},
 		{"CancellationWins", "at reconciliation and at the final sender entry alike", "except at reconciliation and at the final sender entry"},

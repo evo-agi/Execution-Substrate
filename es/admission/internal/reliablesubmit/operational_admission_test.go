@@ -1517,7 +1517,7 @@ func TestOperationalAdmissionPublishedSchema5ShapeRefused(t *testing.T) {
 		if err := db.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chmod(path, 0o600); err != nil {
+		if err := chmodSQLiteStoreFiles(path); err != nil {
 			t.Fatal(err)
 		}
 		return root, path
@@ -2060,7 +2060,7 @@ SET generation=2, admission_digest=?, updated_at_unix_ns=7 WHERE singleton=1`, o
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
+	if err := chmodSQLiteStoreFiles(path); err != nil {
 		t.Fatal(err)
 	}
 	f := newUncommissionedOperationalStoreFixture(t, root)

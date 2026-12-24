@@ -1191,10 +1191,11 @@ the next submit with the same key finishes the same run in the same stage
 (§5). That holds whatever stopped the call between staging and the marker: a
 denial, a fence, a confirmation deadline that passed while the tree was
 staged, a cancelled call or the end of the ES process. The caller resends the
-same body and key and never moves the work to a new key. No confirmation is attempted between the pre-check and the
-stamp, and a confirmation counts from the instant before its request was
-sent, so a slow EGS answer followed by slow staging can use up the 30
-seconds.
+same body and key and does not move the work to a new key.
+[Submit Idempotency](submit_idempotency_correlation_and_recovery.md) section 18
+names the one exception. No confirmation is attempted between the pre-check and
+the stamp, and a confirmation counts from the instant before its request was
+sent, so a slow EGS answer followed by slow staging can use up the 30 seconds.
 
 Receipt-only verification is outside current admission. Accepted receipt
 verification needs exact caller, authenticated historical realm/original and
@@ -1456,6 +1457,14 @@ Only the holder of the stage lock can apply a marker. A row that has no marker
 at a cut made under the lock therefore keeps none while this attempt writes in
 the stage, and no run was sent with that stage. A cut that finds a marker or a
 receipt stops the attempt before it changes anything inside the stage.
+
+All of this relies on a stored marker staying stored: a row that has lost its
+marker looks like one that never had it, and its run would be sent again. The
+claim database keeps every finished COMMIT through a crash, a power loss and a
+disk error ([Persistence](reliable_submit_persistence_and_concurrency.md)
+section 4). A copy of the database put back from before the marker does not
+have it. Backup and restore of this database are not specified yet, so nothing
+may put an older copy back.
 
 The attempt then completes the stage in place. It makes the directories that
 are missing. Every regular file at an allowed path, with one link, on the
@@ -2121,8 +2130,10 @@ refusal witness compares complete logical state and all retained sealed files.
 At a separate quiescent cut close current pools, capture the exact main
 database, WAL, SHM and journal identities/modes/bytes and explicit absences,
 then invoke the immutable opener. Capture again before any logical read or
-lifecycle observer. Native durability and hostile filesystem qualification
-remain independent.
+lifecycle observer. That opener turns SQLite's write-ahead log on before it
+reads the schema version, so the comparison leaves out the four header fields
+that this changes, and an empty journal counts as an absent one. Native
+durability and hostile filesystem qualification remain independent.
 Precommit rollback and real COMMIT-response loss continue to require exact
 checked disposition.
 

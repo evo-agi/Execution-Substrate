@@ -152,12 +152,35 @@ CGO-free under the current build contract, with `modernc.org/libc v1.74.1` as
 the expected coupled transitive module. A CGO-only SQLite driver is excluded
 while the supported ES build path preserves `CGO_ENABLED=0`.
 
-This tranche selects WAL, `synchronous=FULL`, `foreign_keys=ON`,
-`trusted_schema=OFF`, bounded `busy_timeout`, immediate write-lock acquisition,
-user-versioned forward-only embedded migrations, and fail-closed corruption and
-unsupported-version handling. Online backup/restore, managed backup, destructive
-restore, host replacement, and operator repair remain later operations
-contracts.
+This tranche selects a rollback journal that SQLite empties at the end of each
+transaction (`journal_mode=TRUNCATE`), `synchronous=FULL`, `fullfsync=ON`,
+`foreign_keys=ON`, `trusted_schema=OFF`, bounded `busy_timeout`, immediate
+write-lock acquisition, user-versioned forward-only embedded migrations, and
+fail-closed corruption and unsupported-version handling. Online backup/restore,
+managed backup, destructive restore, host replacement, and operator repair
+remain later operations contracts.
+
+A finished COMMIT must survive a crash, a power loss and an earlier disk error,
+because a claim that loses its dispatch record is sent again. Each COMMIT syncs
+the old pages in the journal, then the new pages in the database file, and then
+empties the journal and syncs it. So the database file alone holds every
+finished COMMIT, and no transaction relies on bytes that an earlier one left in
+a log. A COMMIT that fails is taken back from the journal, by the same
+connection or by the next one.
+
+SQLite's write-ahead log (WAL) does not give that after a failed sync, so the
+store never uses it. Linux reports a failed sync once and then treats the lost
+bytes as stored, and on ext4 a second write to the same place can be lost
+without an error. A log goes on behind the place of the failed COMMIT, so a
+power loss could take away every later COMMIT. A database that already has a
+write-ahead log is moved out of it when the store opens it, and is not opened
+while another connection keeps the log.
+
+The rollback journal costs waiting and time. A COMMIT waits for open reads, and
+a new read waits for a COMMIT, each for at most `busy_timeout`. A COMMIT that
+waits longer ends as unknown, and closing its connection takes it back. A
+COMMIT also makes five syncs instead of one. `fullfsync` matters on macOS only,
+where a plain sync can leave the data in the drive's cache.
 
 The current SQLite implementation claims a zero-version database only through a
 narrow empty-bootstrap gate: before setting the ES application ID or creating any
@@ -1217,7 +1240,8 @@ are compared on open, not accepted merely because a ledger row exists.
 
 Every managed connection, including open/migration, key, claim and reload,
 sets and verifies recursive_triggers=ON before relevant prepare/read/write.
-DSN initialization also requests it; WAL/FULL, foreign_keys=ON and
+DSN initialization also requests it; the rollback journal of section 4,
+synchronous FULL, fullfsync=ON, foreign_keys=ON and
 trusted_schema=OFF remain required. Unknown/unreadable/zero recursive result
 refuses. REPLACE implicitly deletes a conflicting row and its DELETE
 triggers fire only under recursive triggers, so this is necessary for
@@ -1758,9 +1782,10 @@ The pinned driver's exact schema-4 shape SHA-256 is
 `2ae4721c8526ed9b8de35fd3acdfa31448eae9b547ba8662a22ed130035f7c15`.
 Preserve literal bytes and ledger hashes 1–3, exact
 shape hashes 1–3, the application ID 1163088467, and the existing checked
-connection requirements: WAL, synchronous FULL, foreign keys and recursive
-triggers ON, and trusted schema OFF. No disabled checking, writable
-schema, ALTER in place for constraints, or new durable table.
+connection requirements: the rollback journal of section 4, synchronous FULL,
+fullfsync, foreign keys and recursive triggers ON, and trusted schema OFF. No
+disabled checking, writable schema, ALTER in place for constraints, or new
+durable table.
 
 | Schema 4 object | Exact compatibility or selected change |
 | --- | --- |

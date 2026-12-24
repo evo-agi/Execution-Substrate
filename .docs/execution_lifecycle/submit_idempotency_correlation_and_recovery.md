@@ -1392,15 +1392,18 @@ The section 10 classes map as follows.
 | expired or unavailable correlation | 410 | the class its tombstone recorded (`accepted`, `rejected` or `unknown`); `unknown` for a key that names another installation | `submit_key_expired` | no |
 | unauthorized | the current caller-authorization refusal | none | none | no claim disclosed |
 
-A `pending` answer never needs a new key. A resend of the same body and key
+After a `pending` answer the caller resends the same body and key. The resend
 goes on with the same run where the earlier attempt stopped, also after the
 end of the ES process
 ([Operational Handoff](reliable_submit_operational_handoff.md) section 5).
-One kind of claim does not go on: one without a dispatch record that was
-stored for another Nomad or job template than ES is set up for now, for
-example before an upgrade of Nomad. ES sends nothing for it and answers
-`pending` until the claim expires, and `submit_key_expired` with `unknown`
-after that.
+There is one exception: a claim that was stored for another Nomad or job
+template than ES is set up for now, for example before an upgrade of Nomad. ES
+sends nothing for it and cannot read what became of it, so it answers `pending`
+even if Nomad accepted the job. A claim with a receipt or a recorded refusal
+keeps that answer. Any other one answers `submit_key_expired` with `unknown`
+once it has expired. For such a claim `pending` does not prove that the work
+did not run, so the caller checks that in Nomad before sending it under a new
+key.
 
 A 410 answer does not change on resend; with `unknown`, the caller checks
 whether the work ran before sending it under a new key. Another body under an

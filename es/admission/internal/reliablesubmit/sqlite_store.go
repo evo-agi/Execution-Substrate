@@ -841,12 +841,22 @@ func rejectHardlinkedFile(path string) error {
 func sqliteClaimStoreDSN(path string, busyTimeoutMS int) string {
 	uri := url.URL{Scheme: "file", Path: path}
 	query := uri.Query()
+	// A rollback journal that SQLite empties at the end of each transaction,
+	// not a write-ahead log. A COMMIT that returns no error has synced the
+	// database file itself, so that file alone holds the row, and no
+	// transaction relies on what an earlier one left in a log. After a failed
+	// sync that matters: Linux reports the failure once and then takes the
+	// lost bytes for stored, so a log that goes on behind them can lose every
+	// later COMMIT at a power loss, a dispatch record among them. fullfsync
+	// makes SQLite sync with F_FULLFSYNC on macOS, where a plain fsync can
+	// leave the data in the drive's cache; elsewhere it changes nothing.
 	query.Add("_pragma", "busy_timeout("+strconv.Itoa(busyTimeoutMS)+")")
 	query.Add("_pragma", "foreign_keys(ON)")
 	query.Add("_pragma", "recursive_triggers(ON)")
 	query.Add("_pragma", "trusted_schema(OFF)")
 	query.Add("_pragma", "synchronous(FULL)")
-	query.Add("_pragma", "journal_mode(WAL)")
+	query.Add("_pragma", "fullfsync(ON)")
+	query.Add("_pragma", "journal_mode(TRUNCATE)")
 	query.Set("_txlock", "immediate")
 	uri.RawQuery = query.Encode()
 	return uri.String()
@@ -854,13 +864,16 @@ func sqliteClaimStoreDSN(path string, busyTimeoutMS int) string {
 
 func applyAndVerifySQLiteConnectionPragmas(ctx context.Context, conn *sql.Conn) error {
 	var journal string
-	if err := conn.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journal); err != nil {
+	if err := conn.QueryRowContext(ctx, "PRAGMA journal_mode=TRUNCATE").Scan(&journal); err != nil {
 		return mapSQLiteError(err)
 	}
-	if strings.ToLower(journal) != "wal" {
+	if strings.ToLower(journal) != "truncate" {
 		return errClaimStoreUnsupported
 	}
 	if _, err := conn.ExecContext(ctx, "PRAGMA synchronous=FULL"); err != nil {
+		return mapSQLiteError(err)
+	}
+	if _, err := conn.ExecContext(ctx, "PRAGMA fullfsync=ON"); err != nil {
 		return mapSQLiteError(err)
 	}
 	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
@@ -871,6 +884,17 @@ func applyAndVerifySQLiteConnectionPragmas(ctx context.Context, conn *sql.Conn) 
 	}
 	if _, err := conn.ExecContext(ctx, "PRAGMA trusted_schema=OFF"); err != nil {
 		return mapSQLiteError(err)
+	}
+	synchronous, err := pragmaInt(ctx, conn, "synchronous")
+	if err != nil {
+		return err
+	}
+	fullSync, err := pragmaInt(ctx, conn, "fullfsync")
+	if err != nil {
+		return err
+	}
+	if synchronous != 2 || fullSync != 1 {
+		return errClaimStoreUnsupported
 	}
 	foreignKeys, err := pragmaInt(ctx, conn, "foreign_keys")
 	if err != nil {

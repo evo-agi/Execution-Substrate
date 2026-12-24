@@ -565,6 +565,86 @@ func TestOperationalClaimStoredForAnotherNomadDoesNotGoOn(t *testing.T) {
 	}
 }
 
+// The same holds for a claim whose job was sent, also when Nomad accepted it:
+// ES set up for another Nomad cannot read what became of it, sends nothing and
+// names no run. A claim without a receipt expires as unknown. One with a
+// receipt does not expire under this setup, and the setup that it was stored
+// for still reads it.
+func TestOperationalSentClaimStoredForAnotherNomadIsNotRead(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, mode string
+		answer     operationalResultKind
+	}{
+		{"accepted", "", operationalAccepted}, {"answer unknown", "post-status-500", operationalAmbiguous},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := makeOperationalFixture(t, tc.mode)
+			first := f.submit()
+			sent := operationalPrestageStateAt(t, f)
+			if first.kind != tc.answer || sent.Posts != 1 {
+				t.Fatalf("control: the first submit: %s state=%+v", operationalResultText(first), sent)
+			}
+			domain := changedRealmDomain(t, f, func(realm *operationalRealm) { realm.build[0] ^= 1 })
+			submit := func(d *operationalDomain) operationalHandoffResult {
+				return f.service.handoffOperational(ctx, d, d.caller, f.raw)
+			}
+			assertOperationalRefusal(t, f, sent, submit(domain), reliablesubmit.OperationalIntegrity)
+			count, skips, _ := domain.expireOperational(ctx, time.Now().Add(time.Hour), 8)
+			later := submit(domain)
+			if tc.answer == operationalAccepted {
+				if count != 0 || skips.Total() != 1 {
+					t.Fatalf("a claim with a receipt for another Nomad: expired=%d skipped=%d", count, skips.Total())
+				}
+				assertOperationalRefusal(t, f, sent, later, reliablesubmit.OperationalIntegrity)
+				if own := submit(f.reopen()); own.kind != operationalAccepted || own.run != first.run || !own.receipt.Valid() {
+					t.Fatalf("control: under the first setup: %s", operationalResultText(own))
+				}
+			} else if count != 1 || later.kind != operationalExpired || later.expired != reliablesubmit.OperationalExpiredUnknown {
+				t.Fatalf("a claim without a receipt: expired=%d, then %s class=%d", count, operationalResultText(later), later.expired)
+			}
+			if posts, _, _ := f.receiver.counts(); posts != 1 {
+				t.Fatalf("%d POSTs for one key", posts)
+			}
+		})
+	}
+}
+
+// A power loss at any time after the marker's COMMIT leaves at least what that
+// COMMIT synced: the database file. With nothing but that file the next submit
+// with the same key finds the marker and sends nothing.
+func TestOperationalJobIsSentWithItsMarkerInTheDatabaseFile(t *testing.T) {
+	ctx := context.Background()
+	f := makeOperationalFixture(t, "")
+	path := filepath.Join(f.root, "reliable-submit.sqlite3")
+	var atSend []byte
+	f.domain.proof = &operationalHandoffProofHooks{beforeEntrySample: func() {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Error(err)
+		}
+		atSend = raw
+	}}
+	first := f.submit()
+	assertOperationalCompleted(t, f, first, "the first submit")
+	f.db.SetMaxIdleConns(0) // closes the test's own connections; the next query opens a new one
+	mustOperational(t, f.domain.custody.Close())
+	others, err := filepath.Glob(path + "-*")
+	mustOperational(t, err)
+	for _, name := range others {
+		mustOperational(t, os.Remove(name))
+	}
+	mustOperational(t, os.WriteFile(path, atSend, 0o600))
+	if state := operationalPrestageStateAt(t, f); state.Revision != 5 || !state.Marker || state.Receipt {
+		t.Fatalf("the database file holds no marker when the job is sent: %+v", state)
+	}
+	out := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
+	assertOperationalCompleted(t, f, out, "the submit after the power loss") // with the one POST of the first submit
+	if out.run != first.run {
+		t.Fatalf("the submit after the power loss answers for run %q, want %q", out.run, first.run)
+	}
+}
+
 // Submits with one key at the same time, over a stage that a stopped attempt
 // left or over none, send one POST for one run. A submit that finds a live
 // attempt says pending.

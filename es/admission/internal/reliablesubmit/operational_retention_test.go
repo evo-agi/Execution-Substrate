@@ -1222,7 +1222,7 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 			t.Fatal(err)
 		}
 		count, _, check := f.c.ExpireOperational(ctx, future, 8, f.keys, counting)
-		if err := os.Chmod(f.path, 0o600); err != nil {
+		if err := chmodSQLiteStoreFiles(f.path); err != nil {
 			t.Fatal(err)
 		}
 		if count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalIntegrity || opened != 0 {
@@ -1946,7 +1946,7 @@ func TestOperationalMigration7CarriesSchema6Rows(t *testing.T) {
 	// Rebuild the same store at schema 6: the migrations up to 6, then every
 	// row of every table that schema 6 has, copied with its rowid.
 	source := f.path + ".schema7"
-	for _, suffix := range []string{"", "-wal", "-shm"} {
+	for _, suffix := range []string{"", "-journal"} {
 		if err := os.Rename(f.path+suffix, source+suffix); err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
@@ -2006,10 +2006,10 @@ func TestOperationalMigration7CarriesSchema6Rows(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(f.path, 0o600); err != nil {
+	if err := chmodSQLiteStoreFiles(f.path); err != nil {
 		t.Fatal(err)
 	}
-	for _, suffix := range []string{"", "-wal", "-shm"} {
+	for _, suffix := range []string{"", "-journal"} {
 		if err := os.Remove(source + suffix); err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
