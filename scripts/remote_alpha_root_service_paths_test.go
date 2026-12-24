@@ -900,19 +900,24 @@ func byPathOwnershipChangeLines(source string) []string {
 // 600 of the runtime record it has just created, as ARS's identity in its
 // container (not root), in a runtime directory that the host step has
 // required to belong to that identity or to root and that no one else can
-// write.
+// write. Its fifth line is the text of a refusal: the chown by which the
+// operator hands ARS's identity a runtime record that another account owns.
+// The check gives it only after it has required the same of the runtime
+// directory, so that no other account can put a link in the record's place in
+// it, and changes no owner itself. As for the check's other chown advice, the
+// folders above are not checked.
 //
 // remote_alpha_rotate_signing_keys.sh's two lines came with ES PR #76 and
 // are the text of its refusals (the advice to hand the clone to root, and
 // to make it writable by no one else); the wrapper changes no owner or
-// mode itself. remote_alpha_upgrade_ags.sh carries the same check word for
+// mode itself. remote_alpha_upgrade_service.sh carries the same check word for
 // word, and its two lines are the same two refusals.
 var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/01_bringup.sh":                                           1,
 	"scripts/70_linux_setup.sh":                                       8,
 	"scripts/72_supported_local_setup.sh":                             7,
 	"scripts/73_supported_local_proof.sh":                             1,
-	"scripts/internal/control_plane.sh":                               4,
+	"scripts/internal/control_plane.sh":                               5,
 	"scripts/internal/nomad_acl.sh":                                   1,
 	"scripts/internal/remote_alpha_deploy_es_binaries.sh":             14,
 	"scripts/internal/remote_alpha_es_service_tls_renew.sh":           7,
@@ -929,7 +934,7 @@ var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/nomad_acl_setup.sh":                                      1,
 	"scripts/remote_alpha_operator.sh":                                10,
 	"scripts/remote_alpha_rotate_signing_keys.sh":                     2,
-	"scripts/remote_alpha_upgrade_ags.sh":                             2,
+	"scripts/remote_alpha_upgrade_service.sh":                         2,
 	"scripts/remote_alpha_runtime_identity_helper_summary.sh":         2,
 }
 

@@ -172,8 +172,7 @@ type verifier struct {
 // registry is one ARS index with the AGS key that sealed its records.
 type registry struct {
 	label   string
-	records int
-	index   *arsindex.FileIndex
+	entries map[string]arsindex.Entry
 	key     verifier
 }
 
@@ -296,12 +295,7 @@ func carryOver(egsPath, arsPath, esPath, backupsDir string, lapses []string, rol
 	seen := map[[2]string]bool{}
 	for _, digest := range revoked {
 		for _, reg := range registries {
-			entry, ok, err := reg.index.Lookup(digest)
-			if err != nil {
-				out.refused = append(out.refused, fmt.Sprintf("%s in registry %s: %v", digest, reg.label, err))
-				found[digest] = true
-				continue
-			}
+			entry, ok := reg.entries[digest]
 			if !ok {
 				continue
 			}
@@ -678,6 +672,8 @@ func provenanceKey(path string, data []byte) (key verifier, anyoneCanSign bool, 
 	if err != nil {
 		return verifier{}, false, fmt.Errorf("%s: %w", path, err)
 	}
+	// Before Validate, whose refusal of a known key ends this function: until
+	// Validate passes, this key only answers whether anyone can sign with it.
 	keyID, publicKey, keyErr := p.Ed25519Key()
 	anyoneCanSign = keyErr == nil && knownkeys.Check(strings.Join(provenancePart, "."), publicKey) != nil
 	if err := p.Validate(strings.Join(provenancePart, ".")); err != nil {
@@ -691,12 +687,12 @@ func provenanceKey(path string, data []byte) (key verifier, anyoneCanSign bool, 
 
 func loadRegistries(indexPath string, currentKey verifier, backupsDir string) ([]registry, report, error) {
 	var out report
-	current, err := arsindex.Load(indexPath)
+	current, err := arsindex.Read(indexPath)
 	if err != nil {
 		return nil, out, fmt.Errorf("%s: %w", indexPath, err)
 	}
-	registries := []registry{{label: "current", records: current.Count(), index: current, key: currentKey}}
-	out.registries = append(out.registries, fmt.Sprintf("registry current: %s, %d records, AGS key %s", indexPath, current.Count(), currentKey.keyID))
+	registries := []registry{{label: "current", entries: current, key: currentKey}}
+	out.registries = append(out.registries, fmt.Sprintf("registry current: %s, %d records, AGS key %s", indexPath, len(current), currentKey.keyID))
 
 	entries, err := os.ReadDir(backupsDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -733,7 +729,7 @@ func loadRegistries(indexPath string, currentKey verifier, backupsDir string) ([
 			out.registries = append(out.registries, fmt.Sprintf("registry skipped: %s (holds no %s: that rotation did not retire the index)", folder, backupIndexName))
 			continue
 		}
-		index, err := arsindex.Load(backupIndex)
+		index, err := arsindex.Read(backupIndex)
 		if err != nil {
 			return nil, out, fmt.Errorf("%s: %w", backupIndex, err)
 		}
@@ -741,8 +737,8 @@ func loadRegistries(indexPath string, currentKey verifier, backupsDir string) ([
 		if err != nil {
 			return nil, out, err
 		}
-		registries = append(registries, registry{label: name, records: index.Count(), index: index, key: key})
-		out.registries = append(out.registries, fmt.Sprintf("registry %s: %s, %d records, AGS key %s", name, backupIndex, index.Count(), key.keyID))
+		registries = append(registries, registry{label: name, entries: index, key: key})
+		out.registries = append(out.registries, fmt.Sprintf("registry %s: %s, %d records, AGS key %s", name, backupIndex, len(index), key.keyID))
 	}
 	return registries, out, nil
 }

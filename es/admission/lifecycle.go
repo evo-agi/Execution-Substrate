@@ -221,13 +221,13 @@ func (s *Service) Logs(ctx context.Context, runID string) (ExecutionLogsResult, 
 		}
 	}
 
-	logs, err := s.nomadClient.fetchTaskLogs(ctx, allocation.ID, nomadTaskName)
-	if err != nil {
-		return ExecutionLogsResult{}, err
-	}
 	terminalObserved := allocationTerminal(allocation)
 	if terminalObserved {
 		s.maybeRetainTerminalResult(locator, submitter, allocation)
+	}
+	logs, err := s.nomadClient.fetchTaskLogs(ctx, allocation.ID, nomadTaskName)
+	if err != nil {
+		return ExecutionLogsResult{}, err
 	}
 	return ExecutionLogsResult{
 		OutcomeEvidence: logsOutcomeEvidence(terminalObserved),

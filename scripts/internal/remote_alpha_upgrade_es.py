@@ -537,10 +537,10 @@ USER_IDENTITY_WAY = ("revoke every user name and then run revoke --name <the las
                      "scripts/remote_alpha_user_identity.sh (see the user identity runbook), then run this again")
 # The helper, the recovery reissue of the Remote Alpha Linux recovery
 # runbook, the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh)
-# and the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh) change es.json,
+# and the service upgrade (scripts/remote_alpha_upgrade_service.sh) change es.json,
 # ags.json and the client CA files only while they hold this lock. restore,
 # rollback and apply hold it from their first read of those files to their
-# last write, so no allow, revoke, rotation or AGS upgrade lands in between.
+# last write, so no allow, revoke, rotation or service upgrade lands in between.
 USER_IDENTITY_LOCK = "/run/execution-substrate-remote-alpha-user-identity.lock"
 
 # Go's encoding/json matches a key to a struct field without regard to case,
@@ -651,7 +651,7 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
                       f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep the ES upgrade, "
-                      "the user identity helper, the signing key rotation, the AGS upgrade and the recovery reissue "
+                      "the user identity helper, the signing key rotation, the service upgrade and the recovery reissue "
                       f"out; nothing was changed. Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each "
                       "process that has it open), remove it and run this again: the next run makes it 0600")
     try:
@@ -660,8 +660,8 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"another apply, rollback or restore of this upgrade, a run of the user identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the signing key rotation "
-                      f"(scripts/remote_alpha_rotate_signing_keys.sh), of the AGS upgrade "
-                      f"(scripts/remote_alpha_upgrade_ags.sh) or of the recovery reissue, or a shell "
+                      f"(scripts/remote_alpha_rotate_signing_keys.sh), of the service upgrade "
+                      f"(scripts/remote_alpha_upgrade_service.sh) or of the recovery reissue, or a shell "
                       f"opened at step 6 of the user identity runbook (Network access), holds {USER_IDENTITY_LOCK}; "
                       f"nothing was changed. Run this again once it has finished (fuser -v {USER_IDENTITY_LOCK} lists "
                       "each process that has it open)")
@@ -1971,7 +1971,7 @@ def cmd_rollback(args):
 # --- go build info ---
 # Go build info, read from a binary without running it: the Go version, the
 # main package and the build settings, as `go version -m` prints them. The
-# AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py), the ES upgrade
+# service upgrade (scripts/internal/remote_alpha_upgrade_service.py), the ES upgrade
 # (scripts/internal/remote_alpha_upgrade_es.py) and the ES binary deployment's
 # build (scripts/internal/remote_alpha_deploy_es_binaries_build.py) carry this
 # block word for word, and a test holds them together. It raises the
@@ -2173,7 +2173,7 @@ def build_settings_problem(blob, what):
 # the binaries (files) come from the clone too, each read once and compared
 # with the commit's tree by its git blob hash and mode before the clone's
 # last comparison, so they are the commit's by construction and never the
-# caller's worktree copies. The AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py),
+# caller's worktree copies. The service upgrade (scripts/internal/remote_alpha_upgrade_service.py),
 # the ES upgrade (scripts/internal/remote_alpha_upgrade_es.py) and the ES
 # binary deployment's build
 # (scripts/internal/remote_alpha_deploy_es_binaries_build.py) carry this

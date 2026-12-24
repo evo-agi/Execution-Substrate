@@ -32,8 +32,10 @@ func healthOf(t *testing.T, server *Server) contract.HealthResponse {
 // After a failed sync ARS refuses every upload and registration until the
 // host has rebooted and ARS started again (ars/store/durable.go), so its
 // health says that neither storage nor index is ready, and their readiness
-// says stopped, so the operator sees why writes fail. Storage that is gone
-// still says missing. NewServer reads the store's own record of that failure.
+// says stopped, so the operator sees why writes fail. After a sync that an
+// earlier ARS process did not live to see end, it says interrupted instead:
+// whether that sync failed is unknown. Storage that is gone still says
+// missing. NewServer reads the store's own record of that failure.
 func TestHealthIsUnhealthyAfterAFailedSync(t *testing.T) {
 	root := t.TempDir()
 	blobStore, err := store.NewFilesystemStore(root)
@@ -59,25 +61,34 @@ func TestHealthIsUnhealthyAfterAFailedSync(t *testing.T) {
 		t.Fatalf("health without a failed sync = %+v, want healthy", healthy)
 	}
 
-	server.syncFailure = func() error { return store.EarlierSyncFailedError{Err: errors.New("synthetic sync failure")} }
-	got := healthOf(t, server)
-	want := contract.HealthResponse{
-		Status:  "unhealthy",
-		Ready:   false,
-		Service: serviceName,
-		AdditionalProperties: contract.HealthAdditionalProperties{
-			Dependencies: contract.HealthDependencies{Storage: "unhealthy", Index: "unhealthy"},
-			Readiness:    contract.HealthReadiness{Storage: "stopped", Index: "stopped", ServerStarted: "ready"},
-		},
+	refusals := map[string]error{
+		"stopped":     store.EarlierSyncFailedError{Err: errors.New("synthetic sync failure")},
+		"interrupted": store.EarlierSyncInterruptedError{Path: "/storage/sha256"},
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("health after a failed sync = %+v, want %+v", got, want)
+	for readiness, refusal := range refusals {
+		server.syncFailure = func() error { return refusal }
+		got := healthOf(t, server)
+		want := contract.HealthResponse{
+			Status:  "unhealthy",
+			Ready:   false,
+			Service: serviceName,
+			AdditionalProperties: contract.HealthAdditionalProperties{
+				Dependencies: contract.HealthDependencies{Storage: "unhealthy", Index: "unhealthy"},
+				Readiness:    contract.HealthReadiness{Storage: readiness, Index: readiness, ServerStarted: "ready"},
+			},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("health after %v = %+v, want %+v", refusal, got, want)
+		}
 	}
 
 	if err := os.Remove(root); err != nil {
 		t.Fatal(err)
 	}
-	if readiness := healthOf(t, server).AdditionalProperties.Readiness; readiness.Storage != "missing" || readiness.Index != "stopped" {
-		t.Fatalf("readiness with the storage root gone after a failed sync = %+v, want storage missing, index stopped", readiness)
+	for want, refusal := range refusals {
+		server.syncFailure = func() error { return refusal }
+		if readiness := healthOf(t, server).AdditionalProperties.Readiness; readiness.Storage != "missing" || readiness.Index != want {
+			t.Fatalf("readiness with the storage root gone after %v = %+v, want storage missing, index %s", refusal, readiness, want)
+		}
 	}
 }

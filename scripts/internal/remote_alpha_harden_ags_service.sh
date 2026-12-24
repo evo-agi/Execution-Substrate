@@ -638,14 +638,44 @@ remote_alpha_ags_hardening_health_probe_meta() {
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
+    --write-out $'\n%{http_code}' \
     "${url}" >"${response_path}" 2>"${error_path}"; then
-    python3 -I - "${url}" "${response_path}" <<'PY'
+    python3 -I - "${url}" "${response_path}" <<'PY' || return 1
 import json
 import pathlib
 import sys
 
 url = sys.argv[1]
-payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+raw = pathlib.Path(sys.argv[2]).read_bytes()
+body_bytes, _, code_bytes = raw.rpartition(b"\n")
+try:
+    code = code_bytes.strip().decode("ascii")
+except UnicodeDecodeError:
+    code = ""
+if len(code) != 3 or not code.isdigit() or code == "000":
+    code = ""
+if code != "200":
+    print(json.dumps({
+        "status": "fail",
+        "url": url,
+        "error": f"HTTP {code or 'status missing'}",
+    }, sort_keys=True))
+    raise SystemExit(1)
+try:
+    body = body_bytes.decode("utf-8")
+except UnicodeDecodeError:
+    print(json.dumps({
+        "status": "fail",
+        "url": url,
+        "error": "HTTP 200 answer is not valid UTF-8",
+    }, sort_keys=True))
+    raise SystemExit(1)
+try:
+    payload = json.loads(body)
+except ValueError:
+    payload = None
+if not isinstance(payload, dict):
+    payload = {}
 ready = payload.get("ready") is True
 status = "pass" if ready and payload.get("status") == "healthy" else "fail"
 print(json.dumps({
@@ -659,15 +689,25 @@ PY
     return 0
   fi
 
-  python3 -I - "${url}" "${error_path}" <<'PY'
+  python3 -I - "${url}" "${response_path}" "${error_path}" <<'PY'
 import json
 import pathlib
 import sys
 
+response = pathlib.Path(sys.argv[2])
+raw = response.read_bytes() if response.exists() else b""
+_, _, code_bytes = raw.rpartition(b"\n")
+try:
+    code = code_bytes.strip().decode("ascii")
+except UnicodeDecodeError:
+    code = ""
+if len(code) != 3 or not code.isdigit() or code == "000" or code == "200":
+    code = ""
+error = f"HTTP {code}" if code else pathlib.Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace").strip()
 print(json.dumps({
     "status": "fail",
     "url": sys.argv[1],
-    "error": pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip(),
+    "error": error,
 }, sort_keys=True))
 PY
   return 1

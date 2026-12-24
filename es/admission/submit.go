@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 
 	"execution-substrate/es/admission/internal/grantcaller"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/observability"
 )
 
@@ -109,13 +111,16 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResul
 	// receipt. The reserved runtime-identity workspace is provisioned as tmpfs
 	// and is not host-backed by the submit path.
 
-	stage, stageErr := materializeExecutionInputs(custody, run, resolved.material)
+	stage, stageErr := materializeExecutionInputs(ctx, custody, run, resolved.material)
 	if stageErr != nil {
 		return SubmitResult{}, stageErr
 	}
 	authorityHandoff := buildResolvedExecutionAuthorityHandoff(run.authorityHandoff)
 	jobSpec := buildNomadJobSpec(run.nomadJobProjection(stage.mounts))
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(ctx); err != nil {
+		if ctx.Err() != nil {
+			return SubmitResult{}, requestEndedSubmissionError(ctx)
+		}
 		return SubmitResult{}, &Error{
 			Status:  http.StatusInternalServerError,
 			Code:    codeSubmissionFailed,
@@ -144,6 +149,24 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResul
 		Status:           "submitted",
 		AuthorityHandoff: &authorityHandoff,
 	}, nil
+}
+
+// requestEndedSubmissionError answers a Submit whose context ended while ES was
+// staging or checking the run's files. ES has sent nothing to Nomad by then,
+// so the status is 500: with 503, the caller would have to look in Nomad.
+func requestEndedSubmissionError(ctx context.Context) *Error {
+	message := "the request ended before ES sent the run to Nomad, so no run was started: submit again"
+	switch cause := context.Cause(ctx); {
+	case errors.Is(cause, context.DeadlineExceeded):
+		message = "ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats"
+	case errors.Is(cause, callerauth.ErrMoreData):
+		message = "more data arrived on the connection before ES answered, so no run was started: submit again, and send nothing more until the answer arrives"
+	}
+	return &Error{
+		Status:  http.StatusInternalServerError,
+		Code:    codeSubmissionFailed,
+		Message: message,
+	}
 }
 
 func stagingClaimSubmissionError(_ error) *Error {
