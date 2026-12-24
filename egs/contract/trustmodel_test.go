@@ -88,8 +88,18 @@ func TestRuntimeTrustPolicyRefusesEntriesTheRevocationRunbookWarnsAbout(t *testi
 			want:   "runtime_trust.signer_policy.allowed_signers cannot contain duplicate values",
 		},
 		{
+			name:   "duplicate allowed signer with white space first",
+			policy: contract.RuntimeTrustPolicy{SignerPolicy: contract.SignerPolicy{AllowedSigners: []string{" k1 ", "k1"}}},
+			want:   "runtime_trust.signer_policy.allowed_signers cannot contain duplicate values",
+		},
+		{
 			name:   "duplicate revoked signer",
 			policy: contract.RuntimeTrustPolicy{SignerPolicy: contract.SignerPolicy{RevokedSigners: []string{"k1", " k1 "}}},
+			want:   "runtime_trust.signer_policy.revoked_signers cannot contain duplicate values",
+		},
+		{
+			name:   "duplicate revoked signer with white space first",
+			policy: contract.RuntimeTrustPolicy{SignerPolicy: contract.SignerPolicy{RevokedSigners: []string{" k1 ", "k1"}}},
 			want:   "runtime_trust.signer_policy.revoked_signers cannot contain duplicate values",
 		},
 		{

@@ -71,8 +71,12 @@ func rotationProblems(report map[string]any) string { return fmt.Sprint(report["
 // backup that finishes it; rolling that backup back again settles the
 // host (Opus re-audit F3).
 func TestSigningKeyRotationNamesARollbackThatDidNotFinish(t *testing.T) {
+	t.Parallel()
+
 	for _, step := range []string{"stop-ars", "restart-ars", "restart-es"} {
 		t.Run(step, func(t *testing.T) {
+			t.Parallel()
+
 			h := newRotationHost(t)
 			before := h.snapshot()
 			backup := h.apply()["backup_dir"].(string)
@@ -105,6 +109,8 @@ func TestSigningKeyRotationNamesARollbackThatDidNotFinish(t *testing.T) {
 // and check must name it until a second rollback settles it (Sonnet N02,
 // Opus A18 and A52, Opus re-audit F3).
 func TestSigningKeyRotationRollbackSaysWhenItCouldNotPutEverythingBack(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	before := h.snapshot()
 	backup := h.apply()["backup_dir"].(string)
@@ -137,8 +143,11 @@ func TestSigningKeyRotationRollbackSaysWhenItCouldNotPutEverythingBack(t *testin
 // refused rollback leaves every file and folder under the host root, the
 // backup included, as it was.
 func TestSigningKeyRotationDoesNotRollBackTwice(t *testing.T) {
+	// Not parallel: its first case gives the services 1 second so the wait that must give up ends.
+
 	t.Run("after apply rolled itself back", func(t *testing.T) {
 		h := newRotationHost(t)
+		h.env = []string{"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=1"}
 		h.mark("unhealthy-after-es-start-1")
 		stdout, stderr, code := h.run("apply")
 		report := h.report(stdout, stderr, code)
@@ -157,6 +166,8 @@ func TestSigningKeyRotationDoesNotRollBackTwice(t *testing.T) {
 		h.requireReady()
 	})
 	t.Run("after the rollback command", func(t *testing.T) {
+		t.Parallel()
+
 		h := newRotationHost(t)
 		backup := h.apply()["backup_dir"].(string)
 		stdout, stderr, code := h.run("rollback", "--backup-dir", backup)
@@ -172,6 +183,8 @@ func TestSigningKeyRotationDoesNotRollBackTwice(t *testing.T) {
 		}
 	})
 	t.Run("after a rollback whose services did not all answer", func(t *testing.T) {
+		t.Parallel()
+
 		h := newRotationHost(t)
 		backup := h.apply()["backup_dir"].(string)
 		h.mark("fail-stop-es-once")
@@ -194,8 +207,12 @@ func TestSigningKeyRotationDoesNotRollBackTwice(t *testing.T) {
 // The rollback command records TERM, HUP, INT and QUIT and does not stop
 // for them (Sonnet N01, Opus A64).
 func TestSigningKeyRotationRollbackCommandHoldsSignals(t *testing.T) {
+	t.Parallel()
+
 	for sig, step := range map[string]string{"TERM": "stop-ars", "HUP": "restart-ars", "INT": "restart-egs", "QUIT": "restart-es"} {
 		t.Run(sig, func(t *testing.T) {
+			t.Parallel()
+
 			h := newRotationHost(t)
 			before := h.snapshot()
 			backup := h.apply()["backup_dir"].(string)
@@ -216,6 +233,8 @@ func TestSigningKeyRotationRollbackCommandHoldsSignals(t *testing.T) {
 // TERM at the stop of AGS, apply stops nothing more before it rolls back
 // (Sonnet N07).
 func TestSigningKeyRotationRollsBackAtTheStepAfterASignal(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	before := h.snapshot()
 	h.mark("signal-TERM-at-stop-ags")
@@ -236,7 +255,10 @@ func TestSigningKeyRotationRollsBackAtTheStepAfterASignal(t *testing.T) {
 // ARS must accept connections before EGS restarts: apply stops there and
 // rolls back (Sonnet N16; the EGS wait has its own test).
 func TestSigningKeyRotationWaitsForARSBeforeEGS(t *testing.T) {
+	// Not parallel: it gives ARS 1 second so the wait for it gives up.
+
 	h := newRotationHost(t)
+	h.env = []string{"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=1"}
 	h.mark("no-listen-once-ars")
 	stdout, stderr, code := h.run("apply")
 	report := h.report(stdout, stderr, code)
@@ -264,6 +286,8 @@ func TestSigningKeyRotationWaitsForARSBeforeEGS(t *testing.T) {
 // read: a config changed while the copies were written stops apply before
 // anything changes, with no backup left (Sonnet N09: this test point is new).
 func TestSigningKeyRotationRechecksTheConfigsBeforeTheBackupIsNamed(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	var edited []byte
 	stdout, stderr, code := h.runPausedAt("backup-copied", func() {
@@ -285,8 +309,12 @@ func TestSigningKeyRotationRechecksTheConfigsBeforeTheBackupIsNamed(t *testing.T
 // back; a file that does not hold its backup then makes the result
 // rollback_failed (Sonnet N36, Opus A19; these test points are new).
 func TestSigningKeyRotationRollbackReadsEachRestoredFileBack(t *testing.T) {
+	t.Parallel()
+
 	for point, rel := range map[string]string{"restored-ags.json": rotationConfigPaths["ags"], "restored-index": rotationIndex} {
 		t.Run(point, func(t *testing.T) {
+			t.Parallel()
+
 			h := newRotationHost(t)
 			backup := h.apply()["backup_dir"].(string)
 			stdout, stderr, code := h.runPausedAt(point, func() {
@@ -304,6 +332,8 @@ func TestSigningKeyRotationRollbackReadsEachRestoredFileBack(t *testing.T) {
 // changed between the temporary file and the rename makes apply roll back
 // (Opus A12).
 func TestSigningKeyRotationReadsEachWrittenConfigBack(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	original := h.read(rotationConfigPaths["ags"])
 	h.env = []string{"SIGNING_KEY_ROTATION_TEST_TEMP_SUFFIX=fixed"}
@@ -321,6 +351,8 @@ func TestSigningKeyRotationReadsEachWrittenConfigBack(t *testing.T) {
 // rollback puts back only a folder directly under the backup root, even an
 // exact copy of a real backup (Sonnet N34, Opus A25).
 func TestSigningKeyRotationRollbackRefusesABackupOutsideTheRoot(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	backup := h.apply()["backup_dir"].(string)
 	elsewhere := h.path("var/tmp/" + filepath.Base(backup))
@@ -355,6 +387,8 @@ func TestSigningKeyRotationRollbackRefusesABackupOutsideTheRoot(t *testing.T) {
 // (Sonnet N33, Opus A24), and the refusal leaves every file and folder under
 // the host root as it was (audit 39, A39-1).
 func TestSigningKeyRotationRollbackKeepsAnUnfinishedBackupOfAnotherOwner(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	folder := h.path(rotationBackupRoot + "/.incomplete-20261127T000000Z-ags-0000000000000000")
 	if err := os.MkdirAll(folder, 0o700); err != nil {
@@ -373,6 +407,8 @@ func TestSigningKeyRotationRollbackKeepsAnUnfinishedBackupOfAnotherOwner(t *test
 // it was; once root owns it, the same rollback runs (audit 39, O39-1: no
 // test reached this refusal; apply's own check is in the rotation test).
 func TestSigningKeyRotationRollbackRefusesABackupRootOfAnotherOwner(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	backup := h.apply()["backup_dir"].(string)
 	h.env = []string{fmt.Sprintf("SIGNING_KEY_ROTATION_TEST_ROOT_UID=%d", os.Getuid()+1)}
@@ -398,6 +434,8 @@ func TestSigningKeyRotationRollbackRefusesABackupRootOfAnotherOwner(t *testing.T
 // rollback of an .incomplete- folder; the owner case is in the rotation
 // test's TestSigningKeyRotationKeepsOwnersAndGroupsAsRoot).
 func TestSigningKeyRotationRollbackKeepsAnUnfinishedBackupUnderALinkedBackupRoot(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	if err := os.Mkdir(h.path("var/backups/linked-backup-root"), 0o700); err != nil {
 		t.Fatal(err)
@@ -420,6 +458,7 @@ func TestSigningKeyRotationRollbackKeepsAnUnfinishedBackupUnderALinkedBackupRoot
 // started: the rotation starts each in a process group of its own and kills
 // the group (Sonnet N19, Opus A50).
 func TestSigningKeyRotationTimeoutEndsTheWholeProcessGroup(t *testing.T) {
+	// Not parallel: it times a 1-second child timeout and checks the child stops growing after it.
 	dir := t.TempDir()
 	beat := filepath.Join(dir, "beat")
 	script := fmt.Sprintf(`
@@ -451,6 +490,8 @@ print("grows:", os.path.getsize(%q) > first)
 // certificate and key that healthcheck.env names, and ~/.curlrc unread
 // (Sonnet N20, N21, N22).
 func TestSigningKeyRotationHealthCallsUseTheOperatorCertificate(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	// A /health call reads the body: a ready answer, a newline and 200. Its
 	// -w argument holds a newline, which the log shows as \n.
@@ -483,6 +524,8 @@ func TestSigningKeyRotationHealthCallsUseTheOperatorCertificate(t *testing.T) {
 // and the ARS that runs at the end read the empty index (red-team RT10-7).
 // The rollback restarts them the same way.
 func TestSigningKeyRotationRestartsWhatSomethingElseStarted(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	startARS := func() {
 		cmd := exec.Command(filepath.Join(h.bin, "systemctl"), "start", "ars")
@@ -527,6 +570,8 @@ func TestSigningKeyRotationRestartsWhatSomethingElseStarted(t *testing.T) {
 // helper's lock, which the running apply holds too and which they take
 // first.
 func TestSigningKeyRotationRunsOneAtATime(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	earlier := h.apply()["backup_dir"].(string)
 	stdout, stderr, code := h.runPausedAt("config-temp-written:egs", func() {
@@ -564,6 +609,8 @@ func TestSigningKeyRotationRunsOneAtATime(t *testing.T) {
 // rollback would, stops apply and rollback, and check names it; once it
 // is released, both run.
 func TestSigningKeyRotationWaitsForNoOneHoldingTheLock(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	backup := h.apply()["backup_dir"].(string)
 	lock, err := os.Open(h.path(rotationBackupRoot))
@@ -600,6 +647,8 @@ func TestSigningKeyRotationWaitsForNoOneHoldingTheLock(t *testing.T) {
 // replaces in the backup folder, so records ARS took since are not lost
 // with no copy (red-team RT10-3). apply's own rollback keeps it too.
 func TestSigningKeyRotationRollbackKeepsTheIndexItReplaces(t *testing.T) {
+	// Not parallel: its second apply gives the services 1 second so the wait that must give up ends.
+
 	h := newRotationHost(t)
 	backup := h.apply()["backup_dir"].(string)
 	h.writeJSON(rotationIndex, map[string]any{"taken-after-the-rotation": 1}, 0o600)
@@ -622,6 +671,7 @@ func TestSigningKeyRotationRollbackKeepsTheIndexItReplaces(t *testing.T) {
 	}
 
 	h = newRotationHost(t)
+	h.env = []string{"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=1"}
 	h.mark("unhealthy-after-es-start-1")
 	stdout, stderr, code = h.run("apply")
 	report = h.report(stdout, stderr, code)
@@ -640,6 +690,8 @@ func TestSigningKeyRotationRollbackKeepsTheIndexItReplaces(t *testing.T) {
 // removes the files a stopped rotation left beside it, and still says
 // rolled_back (red-team 10 note on local denial of service).
 func TestSigningKeyRotationLeavesAFolderNamedLikeATemporaryFile(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	before := h.snapshot()
 	backup := h.apply()["backup_dir"].(string)
@@ -689,6 +741,8 @@ func TestSigningKeyRotationLeavesAFolderNamedLikeATemporaryFile(t *testing.T) {
 // backup that is not settled; apply reads the backups again under the lock
 // and refuses, changing nothing (red-team RT10-5).
 func TestSigningKeyRotationRereadsTheBackupsUnderTheLock(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	before := h.snapshot()
 	calls := len(h.serviceCalls())
@@ -715,6 +769,8 @@ func TestSigningKeyRotationRereadsTheBackupsUnderTheLock(t *testing.T) {
 // over: it may hold the only record of an unfinished rollback (red-team
 // RT10-9, push mutant P19).
 func TestSigningKeyRotationNamesABackupWhoseRecordsCannotBeRead(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	backup := h.apply()["backup_dir"].(string)
 	summary := filepath.Join(backup, "summary.json")
@@ -739,6 +795,8 @@ func TestSigningKeyRotationNamesABackupWhoseRecordsCannotBeRead(t *testing.T) {
 // artifact published again under the new key differs from the retired one
 // and passes.
 func TestSigningKeyRotationRollsBackWhenAnEarlyARSWritesTheRetiredIndexBack(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	before := h.snapshot()
 	writtenBack := `{"a": 1, "b": 2, "c": 3, "z": 26}` + "\n"
@@ -759,6 +817,8 @@ func TestSigningKeyRotationRollsBackWhenAnEarlyARSWritesTheRetiredIndexBack(t *t
 	h.requireReady()
 
 	t.Run("a record published again since", func(t *testing.T) {
+		t.Parallel()
+
 		h := newRotationHost(t)
 		h.markWith("write-index-once-at-restart-ars", `{"a": {"published": "again, under the new key"}}`+"\n")
 		if r := h.apply(); r["result"] != "rotated" {
@@ -766,6 +826,8 @@ func TestSigningKeyRotationRollsBackWhenAnEarlyARSWritesTheRetiredIndexBack(t *t
 		}
 	})
 	t.Run("an index that is not an object of records", func(t *testing.T) {
+		t.Parallel()
+
 		h := newRotationHost(t)
 		before := h.snapshot()
 		h.markWith("write-index-once-at-restart-ars", "[1, 2, 3]\n")
@@ -786,6 +848,8 @@ func TestSigningKeyRotationRollsBackWhenAnEarlyARSWritesTheRetiredIndexBack(t *t
 // copy and the kept index; check names the backup, and a second rollback
 // settles it, keeping the index it replaces (red-team re-check 19, RT19-1).
 func TestSigningKeyRotationRollbackFailsWhenAnEarlyARSWritesOverTheIndexPutBack(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	before := h.snapshot()
 	backup := h.apply()["backup_dir"].(string)
@@ -820,6 +884,8 @@ func TestSigningKeyRotationRollbackFailsWhenAnEarlyARSWritesOverTheIndexPutBack(
 	h.requireReady()
 
 	t.Run("an index that cannot be read after the restart", func(t *testing.T) {
+		t.Parallel()
+
 		h := newRotationHost(t)
 		before := h.snapshot()
 		backup := h.apply()["backup_dir"].(string)
@@ -843,10 +909,12 @@ func TestSigningKeyRotationRollbackFailsWhenAnEarlyARSWritesOverTheIndexPutBack(
 // rollback settles it (red-team RT10-2's second case; Opus re-audit 21,
 // mutant A01).
 func TestSigningKeyRotationApplyOwnRollbackFailedIsRecordedAndNamed(t *testing.T) {
+	// Not parallel: its cases give the services 1 second so the wait that must give up ends.
+
 	h := newRotationHost(t)
 	before := h.snapshot()
 	h.mark("unhealthy-after-es-start-1")
-	h.env = []string{"SIGNING_KEY_ROTATION_TEST_FAIL_AT=index-replaced-kept"}
+	h.env = []string{"SIGNING_KEY_ROTATION_TEST_FAIL_AT=index-replaced-kept", "SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=1"}
 	stdout, stderr, code := h.run("apply")
 	report := h.report(stdout, stderr, code)
 	if code != 1 || report["result"] != "rollback_failed" {
@@ -875,7 +943,7 @@ func TestSigningKeyRotationApplyOwnRollbackFailedIsRecordedAndNamed(t *testing.T
 		h := newRotationHost(t)
 		before := h.snapshot()
 		h.mark("unhealthy-after-es-start-1")
-		h.env = []string{"SIGNING_KEY_ROTATION_TEST_FAIL_AT=restored-ags.json"}
+		h.env = []string{"SIGNING_KEY_ROTATION_TEST_FAIL_AT=restored-ags.json", "SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=1"}
 		stdout, stderr, code := h.run("apply")
 		report := h.report(stdout, stderr, code)
 		if code != 1 || report["result"] != "rollback_failed" {
@@ -894,6 +962,7 @@ func TestSigningKeyRotationApplyOwnRollbackFailedIsRecordedAndNamed(t *testing.T
 // rollback's wait for it gave up, so AGS and ES were restarted before EGS
 // listened (Opus re-audit 21, mutant A28).
 func TestSigningKeyRotationRollbackNamesAFailedRestartStepEvenWhenTheServicesAnswer(t *testing.T) {
+	// Not parallel: it times a 2-second wait against a 2.6-second listen delay.
 	h := newRotationHost(t)
 	backup := h.apply()["backup_dir"].(string)
 	h.markWith("listen-delay-egs", "2.6")
@@ -916,6 +985,8 @@ func TestSigningKeyRotationRollbackNamesAFailedRestartStepEvenWhenTheServicesAns
 // the folder kept; once the lock is free it goes (Opus re-audit 21 mutant
 // A06, Sonnet re-audit 20 mutant S18).
 func TestSigningKeyRotationRollbackOfAnIncompleteBackupWaitsForTheLock(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	before := h.snapshot()
 	h.env = []string{"SIGNING_KEY_ROTATION_TEST_KILL_AT=backup-written"}
@@ -953,6 +1024,7 @@ func TestSigningKeyRotationRollbackOfAnIncompleteBackupWaitsForTheLock(t *testin
 // apply waits a few seconds for the lock, so a check that holds it for a
 // moment does not refuse the run (Opus re-audit 21, O1 and mutant A36).
 func TestSigningKeyRotationWaitsBrieflyForACheckHoldingTheLock(t *testing.T) {
+	// Not parallel: it holds the lock for 1.5 seconds to test the 3-second lock wait.
 	h := newRotationHost(t)
 	if err := os.MkdirAll(h.path(rotationBackupRoot), 0o700); err != nil {
 		t.Fatal(err)
@@ -962,15 +1034,19 @@ func TestSigningKeyRotationWaitsBrieflyForACheckHoldingTheLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
+	unlocked := make(chan struct{})
 	stdout, stderr, code := h.runPausedAt("inspected", func() {
-		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_SH); err != nil {
+		fd := int(lock.Fd())
+		if err := syscall.Flock(fd, syscall.LOCK_SH); err != nil {
 			t.Fatal(err)
 		}
 		go func() {
+			defer close(unlocked)
 			time.Sleep(1500 * time.Millisecond)
-			_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+			_ = syscall.Flock(fd, syscall.LOCK_UN)
 		}()
 	}, "apply")
+	<-unlocked
 	if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rotated" {
 		t.Fatalf("apply while a check held the lock for a moment: exit %d result %v\n%s", code, r["result"], stderr)
 	}
@@ -979,6 +1055,8 @@ func TestSigningKeyRotationWaitsBrieflyForACheckHoldingTheLock(t *testing.T) {
 // A folder named like a temporary file beside the configs is named by check
 // too, not only one beside the index (Sonnet re-audit 20, mutant P12).
 func TestSigningKeyRotationNamesAFolderNamedLikeATemporaryFileBesideTheConfigs(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	planted := filepath.Join(h.path("etc/execution-substrate"), ".ags.json.signing-key-rotation.planted")
 	if err := os.Mkdir(planted, 0o755); err != nil {

@@ -1,6 +1,7 @@
 package admission
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -370,7 +371,7 @@ func (mutation *registrationWindowModeMutation) assertRetained(t *testing.T, pat
 	}
 }
 
-func TestStagingCustodyWriteFileWithParentModePreservesPrivateDefault(t *testing.T) {
+func TestStagedMountsAreReadableAndOtherStagedFilesPrivate(t *testing.T) {
 	custody, layout := claimTestStagingCustody(t, physicalTestTempDir(t), "run-0123456789abcdef")
 	if err := custody.writeFile("payload/archive", []byte("private"), stableStageFileMode); err != nil {
 		t.Fatalf("write default private file: %v", err)
@@ -378,7 +379,7 @@ func TestStagingCustodyWriteFileWithParentModePreservesPrivateDefault(t *testing
 	if err := custody.ensureDirectory("mounts", governedMountDirMode); err != nil {
 		t.Fatalf("create mount root: %v", err)
 	}
-	if err := custody.writeFileWithParentMode("mounts/nested/app.conf", []byte("visible"), governedMountFileMode, governedMountDirMode); err != nil {
+	if err := writeMountFileForTest(custody, "mounts", "nested/app.conf", []byte("visible"), governedMountFileMode, governedMountDirMode); err != nil {
 		t.Fatalf("write mount file: %v", err)
 	}
 	for _, check := range []struct {
@@ -395,9 +396,19 @@ func TestStagingCustodyWriteFileWithParentModePreservesPrivateDefault(t *testing
 	} {
 		assertStagedExactMode(t, check.path, check.mode, check.directory)
 	}
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 		t.Fatalf("complete-tree revalidation: %v", err)
 	}
+}
+
+// writeMountFileForTest stages one file below the claim's directory root, as
+// ES stages the files of a mount.
+func writeMountFileForTest(custody *stagingCustody, root string, relativePath string, content []byte, mode os.FileMode, directoryMode os.FileMode) error {
+	writer, err := custody.newTreeWriter(root, directoryMode)
+	if err != nil {
+		return err
+	}
+	return errors.Join(writer.writeFile(relativePath, content, mode), writer.close())
 }
 
 func TestStagingCustodyRevalidationRejectsRecordedSpecialBitMutation(t *testing.T) {
@@ -417,12 +428,12 @@ func TestStagingCustodyRevalidationRejectsRecordedSpecialBitMutation(t *testing.
 			if err := custody.ensureDirectory("mounts/00/contents/config", governedMountDirMode); err != nil {
 				t.Fatalf("register governed directory: %v", err)
 			}
-			if err := custody.writeFileWithParentMode("mounts/00/contents/config/app.conf", []byte("retained"), governedMountFileMode, governedMountDirMode); err != nil {
+			if err := writeMountFileForTest(custody, "mounts/00/contents", "config/app.conf", []byte("retained"), governedMountFileMode, governedMountDirMode); err != nil {
 				t.Fatalf("register governed file: %v", err)
 			}
 			target := filepath.Join(layout.stageRootDir, filepath.FromSlash(test.relative))
 			mutated := mutateStagedSpecialBitForTest(t, target, test.mode, test.directory, test.specialBit)
-			if err := custody.revalidateBeforeHandoff(); err == nil {
+			if err := custody.revalidateBeforeHandoff(context.Background()); err == nil {
 				t.Fatal("complete-tree validation accepted a recorded special-bit change")
 			}
 			assertStagedMutationRetained(t, target, mutated)
@@ -463,7 +474,7 @@ func TestStagingCustodyRegistrationWindowRejectsSpecialBitDirectory(t *testing.T
 	if _, registered := custody.expectedRoot.children["window-directory"]; registered {
 		t.Fatal("failed directory entered the expected tree")
 	}
-	if err := custody.revalidateBeforeHandoff(); err == nil || !strings.Contains(err.Error(), "unexpected child") {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err == nil || !strings.Contains(err.Error(), "unexpected child") {
 		t.Fatalf("retained unregistered directory did not fail handoff as unexpected: %v", err)
 	}
 	mutation.assertRetained(t, path, unix.S_IFDIR, uint32(governedMountDirMode), unix.S_ISVTX)
@@ -500,7 +511,7 @@ func TestStagingCustodyRegistrationWindowRejectsSpecialBitFile(t *testing.T) {
 		t.Fatal("failed file entered the expected tree")
 	}
 	assertFileContent(t, path, string(content))
-	if err := custody.revalidateBeforeHandoff(); err == nil || !strings.Contains(err.Error(), "unexpected child") {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err == nil || !strings.Contains(err.Error(), "unexpected child") {
 		t.Fatalf("retained unregistered file did not fail handoff as unexpected: %v", err)
 	}
 	mutation.assertRetained(t, path, unix.S_IFREG, uint32(stableStageFileMode), unix.S_ISGID)
@@ -558,7 +569,7 @@ func TestStagingCustodyCreatesNoMarkerAndCloseRetainsRoot(t *testing.T) {
 	if err := custody.writeFile("payload/file", []byte("owned"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 		t.Fatalf("revalidate expected tree: %v", err)
 	}
 	entries, err := os.ReadDir(layout.stageRootDir)
@@ -596,7 +607,7 @@ func TestStagingCustodyAcceptsDeepIterativeExpectedTree(t *testing.T) {
 	if err := custody.writeFile(deepest+"/leaf", []byte("deep"), stableStageFileMode); err != nil {
 		t.Fatalf("materialize deepest accepted leaf: %v", err)
 	}
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 		t.Fatalf("iteratively validate deepest accepted tree: %v", err)
 	}
 	nodes, directories, ownedSegmentBytes := expectedTreeAccounting(t, custody.expectedRoot)
@@ -642,12 +653,12 @@ func TestResolvedPlanCustodyRepairWideTreeBoundedDescriptors(t *testing.T) {
 			t.Fatalf("create mixed directory %d: %v", index, err)
 		}
 	}
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 		t.Fatalf("warm up wide validation: %v", err)
 	}
 	before := openCustodyTestDescriptorCount(t)
 	for attempt := 0; attempt < 8; attempt++ {
-		if err := custody.revalidateBeforeHandoff(); err != nil {
+		if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 			t.Fatalf("wide validation attempt %d: %v", attempt+1, err)
 		}
 	}
@@ -663,7 +674,7 @@ func TestResolvedPlanCustodyRepairWideTreeBoundedDescriptors(t *testing.T) {
 	if err := os.Symlink(displaced, child); err != nil {
 		t.Fatal(err)
 	}
-	if err := custody.revalidateBeforeHandoff(); err == nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err == nil {
 		t.Fatal("replaced child was accepted")
 	}
 	afterFailure := openCustodyTestDescriptorCount(t)
@@ -754,7 +765,7 @@ func TestStagingCustodyExpectedTreeSharesPrefixesAndOwnsEachEdgeOnce(t *testing.
 			t.Fatalf("materialize shared-prefix path: %v", err)
 		}
 	}
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 		t.Fatalf("validate shared-prefix tree: %v", err)
 	}
 	nodes, directories, ownedSegmentBytes := expectedTreeAccounting(t, custody.expectedRoot)
@@ -924,7 +935,7 @@ func TestStagingCustodyValidationUsesFreshCursorAndIsRepeatable(t *testing.T) {
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := custody.revalidateBeforeHandoff(); err != nil {
+		if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 			t.Fatalf("validation attempt %d after consumed duplicate: %v", attempt+1, err)
 		}
 	}
@@ -933,7 +944,7 @@ func TestStagingCustodyValidationUsesFreshCursorAndIsRepeatable(t *testing.T) {
 func TestStagingCustodyRevalidatesEmptyExpectedDirectory(t *testing.T) {
 	stagingRoot := physicalTestTempDir(t)
 	custody, _ := claimTestStagingCustody(t, stagingRoot, "run-0123456789abcdef")
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 		t.Fatalf("revalidate empty expected root: %v", err)
 	}
 }
@@ -974,7 +985,7 @@ func TestStagingCustodyRevalidationDetectsReplacementAndRetainsBothTrees(t *test
 	if err := os.WriteFile(filepath.Join(layout.stageRootDir, "replacement"), []byte("outside"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := custody.revalidateBeforeHandoff(); err == nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err == nil {
 		t.Fatal("revalidation accepted a replaced visible root")
 	}
 	_ = custody.close()
@@ -1007,7 +1018,7 @@ func TestStagingCustodyRevalidationDetectsHardLinkAndSymlinkReplacement(t *testi
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := custody.revalidateBeforeHandoff(); err == nil {
+			if err := custody.revalidateBeforeHandoff(context.Background()); err == nil {
 				t.Fatalf("revalidation accepted %s replacement", kind)
 			}
 			_ = custody.close()
@@ -1048,7 +1059,7 @@ func TestStagingCustodyRevalidationRejectsEveryUnexpectedChildWithoutMutation(t 
 				t.Fatal(err)
 			}
 
-			if err := custody.revalidateBeforeHandoff(); err == nil {
+			if err := custody.revalidateBeforeHandoff(context.Background()); err == nil {
 				t.Fatalf("revalidation accepted unexpected child %q", test.relativePath)
 			}
 			after, err := os.Lstat(unexpected)
@@ -1067,22 +1078,29 @@ func TestStagingCustodyRevalidationRejectsEveryUnexpectedChildWithoutMutation(t 
 }
 
 func TestStagingCustodyRevalidationRejectsMissingExpectedChildWithoutCleanup(t *testing.T) {
-	stagingRoot := physicalTestTempDir(t)
-	custody, layout := claimTestStagingCustody(t, stagingRoot, "run-0123456789abcdef")
-	materializeStagingEnumerationFixture(t, custody)
+	for _, missing := range []string{"payload/" + executionPayloadArchiveName, "run/result"} {
+		t.Run(missing, func(t *testing.T) {
+			stagingRoot := physicalTestTempDir(t)
+			custody, layout := claimTestStagingCustody(t, stagingRoot, "run-0123456789abcdef")
+			materializeStagingEnumerationFixture(t, custody)
+			if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
+				t.Fatalf("control: %v", err)
+			}
 
-	missing := filepath.Join(layout.payloadStageDir, executionPayloadArchiveName)
-	if err := os.Remove(missing); err != nil {
-		t.Fatal(err)
+			// Remove takes a file or an empty directory.
+			if err := os.Remove(filepath.Join(layout.stageRootDir, missing)); err != nil {
+				t.Fatal(err)
+			}
+			if err := custody.revalidateBeforeHandoff(context.Background()); err == nil {
+				t.Fatal("revalidation accepted a missing registered child")
+			}
+			if _, err := os.Stat(layout.stageRootDir); err != nil {
+				t.Fatalf("failed revalidation removed the retained run root: %v", err)
+			}
+			assertFileContent(t, layout.runtimeSupportPath, "runtime-support")
+			assertFileContent(t, filepath.Join(layout.mountsStageRootDir, "00", "contents", "config"), "mount")
+		})
 	}
-	if err := custody.revalidateBeforeHandoff(); err == nil {
-		t.Fatal("revalidation accepted a missing registered child")
-	}
-	if _, err := os.Stat(layout.stageRootDir); err != nil {
-		t.Fatalf("failed revalidation removed the retained run root: %v", err)
-	}
-	assertFileContent(t, layout.runtimeSupportPath, "runtime-support")
-	assertFileContent(t, filepath.Join(layout.mountsStageRootDir, "00", "contents", "config"), "mount")
 }
 
 func materializeStagingEnumerationFixture(t *testing.T, custody *stagingCustody) {
