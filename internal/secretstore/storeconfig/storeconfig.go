@@ -1,7 +1,7 @@
 // Package storeconfig is the configuration group secret_store of a service,
 // and opens the store that it names. It is the one place that knows which
 // kinds of store there are
-// (.docs/system_overview/secret_store.md, sections 4 and 7).
+// (.docs/system_overview/secret_store.md, sections 4 and 8).
 package storeconfig
 
 import (
