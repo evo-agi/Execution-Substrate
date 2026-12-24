@@ -24,9 +24,13 @@ import (
 const (
 	// applicationID marks an installation database ("ESST").
 	applicationID = 0x45535354
-	// schemaVersion is the one format this ES reads and writes. Open brings a
-	// database of an older format to it, one format at a time (upgradeOf).
+	// schemaVersion is the newest format, which Init makes. Open takes a
+	// database of an older one as it is, and raiseFormat brings it to this one.
 	schemaVersion = 3
+	// decisionFormat and ownerPolicyFormat are the first formats with the
+	// record of admission decisions and with the owner's policy.
+	decisionFormat    = 2
+	ownerPolicyFormat = 3
 	// maxTrustFloor is the highest trust sequence floor Init and Restore
 	// set: one below the highest sequence EGS can sign, so that EGS can
 	// still publish above it. A floor is never lowered.
@@ -106,7 +110,7 @@ WHEN NEW.name IS NOT OLD.name OR NEW.value < OLD.value OR NEW.revision IS NOT OL
 BEGIN SELECT RAISE(ABORT, 'a floor only rises; at the same value it keeps its digest or loses it'); END`},
 }
 
-// decisionSchema is the record of admission decisions, which format 2 adds.
+// decisionSchema is the record of admission decisions, which decisionFormat adds.
 // An INSERT OR REPLACE of a stored entry is refused as an entry out of place.
 var decisionSchema = []schemaObject{
 	{"table", "es_decision", `CREATE TABLE es_decision (
@@ -123,8 +127,8 @@ WHEN OLD.sequence IS NOT (SELECT min(sequence) FROM es_decision) OR OLD.sequence
 BEGIN SELECT RAISE(ABORT, 'only the oldest entry is removed, and never the newest'); END`},
 }
 
-// ownerPolicySchema is the owner's policy, which format 3 adds: every revision
-// this installation has accepted, none ever changed or removed.
+// ownerPolicySchema is the owner's policy, which ownerPolicyFormat adds: every
+// revision this installation has accepted, none ever changed or removed.
 var ownerPolicySchema = []schemaObject{
 	{"table", "es_owner_policy", `CREATE TABLE es_owner_policy (
     revision INTEGER PRIMARY KEY CHECK (revision >= 1),
@@ -217,9 +221,9 @@ type sqliteStore struct {
 // Open opens the installation database in dir, which must exist. It refuses
 // a folder or file that is not safe (checkFolder, checkFile), a database of
 // another kind or format, one that fails SQLite's quick check or this
-// package's rules, and one that another process holds. It brings a database
-// of an older format to the current one; an ES that reads only the older
-// format refuses it from then on.
+// package's rules, and one that another process holds. It leaves a database of
+// an older format as it is, so that an older ES can go on with it: that
+// database has no owner policy, and in format 1 no record of decisions.
 func Open(ctx context.Context, dir string) (Database, error) {
 	path, err := databasePath(dir)
 	if err != nil {
@@ -232,10 +236,6 @@ func Open(ctx context.Context, dir string) (Database, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := store.upgrade(ctx); err != nil {
-		_ = store.Close()
-		return nil, err
-	}
 	if err := store.verify(ctx); err != nil {
 		_ = store.Close()
 		return nil, err
@@ -243,39 +243,33 @@ func Open(ctx context.Context, dir string) (Database, error) {
 	return store, nil
 }
 
-// upgrade brings a database of an older format to the current one, one format
-// at a time: it checks the whole database as the format it has, and adds what
-// the next one has and the new format number in one transaction. It leaves any
-// other database as it is, for verify to judge.
-func (s *sqliteStore) upgrade(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for {
-		var id, version int64
-		if err := s.conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&id); err != nil {
-			return mapError(err)
-		}
-		if err := s.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-			return mapError(err)
-		}
-		steps := upgradeOf(version)
-		if id != applicationID || len(steps) == 0 {
-			return nil
-		}
-		if err := s.verifyLocked(ctx, version); err != nil {
-			return err
-		}
-		if err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			for _, step := range append(steps, fmt.Sprintf("PRAGMA user_version = %d", version+1)) {
-				if _, err := tx.ExecContext(ctx, step); err != nil {
-					return err
-				}
+// loadFormat returns the format that the database has now.
+func loadFormat(ctx context.Context, q queryer) (int64, error) {
+	var format int64
+	if err := q.QueryRowContext(ctx, "PRAGMA user_version").Scan(&format); err != nil {
+		return 0, mapError(err)
+	}
+	return format, nil
+}
+
+// raiseFormat brings a database of an older format to the current one, in the
+// transaction of the write that needs it, after which an older ES refuses the
+// database. verify has judged the whole of it as the format it has. ES's start
+// comes to such a write only with an owner policy it has accepted: an ES that
+// refuses to start leaves the older ES a database that it can go on with.
+func raiseFormat(ctx context.Context, tx *sql.Tx) error {
+	format, err := loadFormat(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for ; format < schemaVersion; format++ {
+		for _, step := range append(upgradeOf(format), fmt.Sprintf("PRAGMA user_version = %d", format+1)) {
+			if _, err := tx.ExecContext(ctx, step); err != nil {
+				return err
 			}
-			return nil
-		}); err != nil {
-			return err
 		}
 	}
+	return nil
 }
 
 // Init makes a new installation database in dir: a new installation ID
@@ -385,8 +379,8 @@ type Floors struct {
 // the newest one stored are then missing, and ES does not start before each is
 // added again. Restore changes nothing when the database knows revision
 // policyFloor by another digest. An installation that never had a policy has
-// the floor 0 and the zero digest. Restore returns the installation, and the
-// floors as stored before and after.
+// the floor 0 and the zero digest, and its database keeps an older format.
+// Restore returns the installation, and the floors as stored before and after.
 func Restore(ctx context.Context, dir string, trustFloor, policyFloor int64, policyDigest [32]byte) (before, after Floors, installation Installation, err error) {
 	if err := checkTrustFloor(trustFloor); err != nil {
 		return Floors{}, Floors{}, Installation{}, err
@@ -411,6 +405,13 @@ func Restore(ctx context.Context, dir string, trustFloor, policyFloor int64, pol
 			return err
 		}
 		if err := execOne(ctx, tx, restoreFloorSQL, trustFloor, string(FloorTrustSequence)); err != nil {
+			return err
+		}
+		format, err := loadFormat(ctx, tx)
+		if err != nil || (policyFloor == 0 && format < ownerPolicyFormat) {
+			return err
+		}
+		if err := raiseFormat(ctx, tx); err != nil {
 			return err
 		}
 		return execOne(ctx, tx, restoreOwnerPolicyFloorSQL, policyFloor, policyFloor, policyDigest[:])
@@ -676,17 +677,13 @@ func (s *sqliteStore) settle(ctx context.Context) error {
 	return nil
 }
 
-// verify checks a whole database against the current format: its kind and
+// verify checks a whole database against the format it has: its kind and
 // format, SQLite's quick check, the schema object by object, and the
 // stored rows against this package's rules.
 func (s *sqliteStore) verify(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.verifyLocked(ctx, schemaVersion)
-}
-
-func (s *sqliteStore) verifyLocked(ctx context.Context, format int64) error {
-	var id, version int64
+	var id int64
 	if err := s.conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&id); err != nil {
 		return mapError(err)
 	}
@@ -697,11 +694,13 @@ func (s *sqliteStore) verifyLocked(ctx context.Context, format int64) error {
 	if id != applicationID {
 		return fmt.Errorf("%w: it is not an installation database (application ID %d)", ErrUnsupported, id)
 	}
-	if err := s.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return mapError(err)
+	format, err := loadFormat(ctx, s.conn)
+	if err != nil {
+		return err
 	}
-	if version != format {
-		return fmt.Errorf("%w: format %d, and this ES reads format %d only", ErrUnsupported, version, schemaVersion)
+	objects := schemaOf(format)
+	if len(objects) == 0 {
+		return fmt.Errorf("%w: format %d, and this ES reads formats 1 to %d", ErrUnsupported, format, schemaVersion)
 	}
 	var check string
 	if err := s.conn.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&check); err != nil {
@@ -733,7 +732,7 @@ func (s *sqliteStore) verifyLocked(ctx context.Context, format int64) error {
 	}
 	// SQLite adds an automatic index for each TEXT primary key.
 	expected := map[string]schemaObject{"sqlite_autoindex_es_floor_1": {kind: "index", name: "sqlite_autoindex_es_floor_1"}}
-	for _, object := range schemaOf(format) {
+	for _, object := range objects {
 		expected[object.name] = object
 	}
 	if len(stored) != len(expected) {
@@ -748,11 +747,7 @@ func (s *sqliteStore) verifyLocked(ctx context.Context, format int64) error {
 	if err != nil {
 		return err
 	}
-	floors := []FloorName{FloorTrustSequence}
-	if format >= 3 {
-		floors = append(floors, FloorOwnerPolicy)
-	}
-	for _, name := range floors {
+	for _, name := range []FloorName{FloorTrustSequence, FloorOwnerPolicy} {
 		floor, err := loadFloor(ctx, s.conn, name)
 		if err != nil {
 			return err
@@ -760,9 +755,6 @@ func (s *sqliteStore) verifyLocked(ctx context.Context, format int64) error {
 		if floor.Epoch > installation.Epoch {
 			return fmt.Errorf("%w: the %s floor names epoch %d, after the installation's %d", ErrCorrupt, name, floor.Epoch, installation.Epoch)
 		}
-	}
-	if format == 1 {
-		return nil
 	}
 	entriesOf := map[string]int64{}
 	if err := s.readDecisions(ctx, 0, func(stored StoredDecision) error {
@@ -880,7 +872,17 @@ func loadInstallation(ctx context.Context, q queryer) (Installation, error) {
 	return installation, nil
 }
 
+// loadFloor returns the stored floor of that name. For the owner's policy, a
+// database from before ownerPolicyFormat has the floor that raiseFormat makes.
 func loadFloor(ctx context.Context, q queryer, name FloorName) (Floor, error) {
+	if name == FloorOwnerPolicy {
+		if format, err := loadFormat(ctx, q); err != nil {
+			return Floor{}, err
+		} else if format < ownerPolicyFormat {
+			installation, err := loadInstallation(ctx, q)
+			return Floor{Revision: 1, Epoch: installation.Epoch}, err
+		}
+	}
 	var digest []byte
 	var floor Floor
 	if err := q.QueryRowContext(ctx, loadFloorSQL, string(name)).Scan(&floor.Value, &digest, &floor.Revision, &floor.Epoch); err != nil {

@@ -902,13 +902,15 @@ of the installation is to join this database rather than a second store.
   caller, `GET /health` says that ES is not ready, with `"decision_record":
   "unavailable"`, and ES logs the cause on a line that starts with `es health: the
   record of admission decisions takes no entry`.
-- The database has a format, 3 since it holds the owner policy. The first ES,
-  `es state` or `es policy` command that opens a database of an older format
-  brings it to format 3, and keeps the installation, the floors and the record. An
-  older ES refuses a database of format 3. So before you upgrade ES on a host
-  where you may go back, stop ES and copy the folder. To go back, stop ES, keep
-  the folder of format 3 elsewhere for its record, put the copy in its place, and
-  apply the restore rule above with the older ES.
+- The database has a format, 3 since it holds the owner policy. ES and its
+  commands leave a database of an older format as it is until there is a policy to
+  store: `es policy install` brings it to format 3 with the first revision, and
+  `es state restore` does with a `-policy-floor` above 0. Both keep the
+  installation, the floors and the record. An older ES refuses a database of
+  format 3. So before you install the first policy on a host where you may go back,
+  stop ES and copy the folder. To go back, stop ES, keep the folder of format 3
+  elsewhere for its record, put the copy in its place, and apply the restore rule
+  above with the older ES.
 
 ### The owner policy
 
@@ -981,6 +983,25 @@ they also run on a machine without an ES, such as the one with the keys.
 
 6. Start ES. Its log names the revision, its digest and the keys on a line that
    starts with `es policy: ES decides by revision`.
+
+**On a host with an ES from before the owner policy**, install the first policy
+before you replace that ES. A new ES without a policy does not start, but it leaves
+the database as it was, so until the install the older ES can start again:
+
+1. Remove `admission_policy.configured_static_script_literal_deny` from `es.json`
+   if it is there, because the new ES and its commands refuse it. The older ES
+   starts without it, and then no longer looks for those texts in scripts.
+2. Put the new `es` on the host beside the older one. Stop ES, run
+   `es policy show -config <es.json>` with the new one, as the user ES runs as,
+   and start the older ES again. The command prints the installation ID.
+3. Write the rules, make revision 1 and sign it, as in steps 2 to 4 above.
+4. Stop ES, copy the folder that `state.dir` names, and install the policy with the
+   new `es`, as in step 5 above. From then on the older ES does not start on this
+   database.
+5. Replace the older `es` with the new one, and start it.
+
+Where the new ES is already in place and does not start, leave it stopped and go
+through the same steps, or put the older `es` back first.
 
 **New rules.** Draft the next revision from the newest one, sign it with one
 everyday key, and install it with ES stopped:

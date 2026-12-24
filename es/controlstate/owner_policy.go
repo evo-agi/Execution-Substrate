@@ -30,7 +30,9 @@ type OwnerPolicies interface {
 	// AddOwnerPolicy stores the revision after the newest one and raises the
 	// floor FloorOwnerPolicy to it, with digest, in one transaction. It leaves
 	// a higher floor as it is, which is what a restore leaves to be reached
-	// again. The caller has checked the revision's signatures.
+	// again. The first revision brings a database of an older format to the
+	// current one in the same transaction, and an older ES then refuses it.
+	// The caller has checked the revision's signatures.
 	// ErrCommitUnknown says that the revision may be stored all the same.
 	AddOwnerPolicy(ctx context.Context, next OwnerPolicyRevision, digest [32]byte) error
 	// OwnerPolicyRevisions calls visit for each revision, oldest first.
@@ -76,6 +78,9 @@ func (s *sqliteStore) AddOwnerPolicy(ctx context.Context, next OwnerPolicyRevisi
 		return ErrClosed
 	}
 	return s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := raiseFormat(ctx, tx); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, addOwnerPolicySQL, next.Revision, next.Document, next.Signatures); err != nil {
 			return err
 		}
@@ -89,6 +94,9 @@ func (s *sqliteStore) OwnerPolicyRevisions(ctx context.Context, visit func(Owner
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
+	}
+	if format, err := loadFormat(ctx, s.conn); err != nil || format < ownerPolicyFormat {
+		return err
 	}
 	rows, err := s.conn.QueryContext(ctx, listOwnerPolicySQL)
 	if err != nil {
@@ -116,8 +124,12 @@ func (s *sqliteStore) OwnerPolicyRevisions(ctx context.Context, visit func(Owner
 
 // checkOwnerPolicyDigest refuses digest for a revision that the database knows
 // by another one: by its floor, or by the stored document. It takes any digest
-// for a revision that the database does not have.
+// for a revision that the database does not have, and it has none under the
+// floor 0.
 func (s *sqliteStore) checkOwnerPolicyDigest(ctx context.Context, floor Floor, revision int64, digest [32]byte) error {
+	if floor.Value == 0 {
+		return nil
+	}
 	known := floor.Digest
 	if revision != floor.Value {
 		var document []byte

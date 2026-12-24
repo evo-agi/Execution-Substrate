@@ -20,6 +20,8 @@ import (
 
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
+
+	"execution-substrate/es/controlstate/controlstatetest"
 )
 
 // admitted is the admit of a :submit as run id.
@@ -1303,24 +1305,7 @@ func formatOne(t *testing.T) string {
 	t.Helper()
 	requireSchemaKept(t, 1, formatOneSHA256)
 	dir := newFolder(t)
-	file, err := os.OpenFile(filepath.Join(dir, FileName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
-	for _, object := range schemaOf(1) {
-		if err := rawExec(t, dir, object.sql); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := rawExec(t, dir, fmt.Sprintf(`INSERT INTO es_installation (singleton, installation_id, epoch) VALUES (1, x'%s', 3);
-INSERT INTO es_floor (name, value, digest, revision, epoch) VALUES ('egs_trust_sequence', 0, NULL, 1, 3);
-UPDATE es_floor SET value = 41, digest = x'%s', revision = 2;
-PRAGMA application_id = %d; PRAGMA user_version = 1`, strings.Repeat("5a", 32), strings.Repeat("c3", 32), applicationID)); err != nil {
-		t.Fatal(err)
-	}
+	controlstatetest.Write(t, filepath.Join(dir, FileName), 1)
 	return dir
 }
 
@@ -1343,49 +1328,15 @@ func requireFormatOneKept(t *testing.T, store Database) {
 	t.Helper()
 	installation, err := store.Installation(context.Background())
 	if err != nil || installation.ID != [32]byte([]byte(strings.Repeat("\x5a", 32))) || installation.Epoch != 3 {
-		t.Fatalf("the upgraded database holds %+v (%v)", installation, err)
+		t.Fatalf("the database holds %+v (%v)", installation, err)
 	}
 	if floor := floorOf(t, store); floor != (Floor{Value: 41, Digest: [32]byte([]byte(strings.Repeat("\xc3", 32))), DigestKnown: true, Revision: 2, Epoch: 3}) {
-		t.Fatalf("the upgraded database holds the floor %+v", floor)
+		t.Fatalf("the database holds the floor %+v", floor)
 	}
-}
-
-// Open brings a database of format 1 to the current format and changes nothing it held.
-func TestOpenUpgradesADatabaseOfFormatOne(t *testing.T) {
-	ctx := context.Background()
-	dir := formatOne(t)
-	store := openAt(t, dir).(*sqliteStore)
-	requireFormatOneKept(t, store)
-	if held, err := store.DecisionRange(ctx); err != nil || held != (DecisionRange{}) {
-		t.Fatalf("the upgraded record: %+v %v", held, err)
-	}
-	appendTo(t, store, refused("first"))
-	// An ES that reads format 1 only judges the database like this.
-	if err := store.verifyLocked(ctx, 1); !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "format 3") {
-		t.Fatalf("an older ES would answer %v", err)
-	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopened := openAt(t, dir)
-	requireFormatOneKept(t, reopened)
-	if got := sequencesOf(decisionsOf(t, reopened, 0)); got != "1" {
-		t.Fatalf("a second open left the entries %q", got)
-	}
-}
-
-// Restore upgrades too: a copy to restore can be older than ES.
-func TestRestoreUpgradesADatabaseOfFormatOne(t *testing.T) {
-	dir := formatOne(t)
-	_, after, installation, err := Restore(context.Background(), dir, 50, 0, [32]byte{})
-	if err != nil || after.Trust != (Floor{Value: 50, Revision: 3, Epoch: 4}) || installation.Epoch != 4 {
-		t.Fatalf("restore of format 1: %+v %+v %v", after, installation, err)
-	}
-	appendTo(t, openAt(t, dir), refused("first"))
 }
 
 // A database of format 1 that breaks format 1's rules is refused and stays
-// as it was: an upgrade never repairs or hides damage.
+// as it was.
 func TestADamagedDatabaseOfFormatOneIsRefusedUnchanged(t *testing.T) {
 	for name, statement := range map[string]string{
 		"a dropped trigger":           `DROP TRIGGER es_floor_kept`,
@@ -1409,62 +1360,9 @@ func TestADamagedDatabaseOfFormatOneIsRefusedUnchanged(t *testing.T) {
 				}
 			}
 			if after, err := os.ReadFile(filepath.Join(dir, FileName)); err != nil || string(after) != string(before) {
-				t.Fatalf("a refused upgrade changed the database (%v)", err)
+				t.Fatalf("a refused open changed the database (%v)", err)
 			}
 		})
-	}
-}
-
-// An upgrade that finds no room leaves format 1 as it was, and says so.
-func TestAnUpgradeWithNoRoomLeavesFormatOne(t *testing.T) {
-	ctx := context.Background()
-	dir := formatOne(t)
-	path := filepath.Join(dir, FileName)
-	before, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, err := openSQLite(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// SQLite answers "database or disk is full" at this size.
-	if _, err := store.conn.ExecContext(ctx, "PRAGMA max_page_count = 1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.upgrade(ctx); err == nil || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrCommitUnknown) {
-		t.Fatalf("an upgrade with no room: %v", err)
-	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
-		t.Fatalf("an upgrade with no room changed the database (%v)", err)
-	}
-	requireFormatOneKept(t, openAt(t, dir))
-}
-
-// ES killed at a random moment of an upgrade leaves a whole database of
-// format 1, 2 or 3: the next open finishes.
-func TestAnUpgradeKilledAtAnyMomentIsFinishedByTheNextOpen(t *testing.T) {
-	ctx := context.Background()
-	rng := rand.New(rand.NewSource(7002))
-	for round := range 20 {
-		dir := formatOne(t)
-		running := startChild(t, "upgrade", dir)
-		time.Sleep(time.Duration(rng.Intn(6_000)) * time.Microsecond)
-		_, lines := running.kill(t)
-		store, err := Open(ctx, dir)
-		if err != nil {
-			t.Fatalf("round %d: open after an interrupted upgrade: %v (child: %v)", round, err, lines)
-		}
-		requireFormatOneKept(t, store)
-		if stored := appendTo(t, store, refused("first")); stored.Sequence != 1 {
-			t.Fatalf("round %d: the first entry is %d", round, stored.Sequence)
-		}
-		if err := store.Close(); err != nil {
-			t.Fatal(err)
-		}
 	}
 }
 

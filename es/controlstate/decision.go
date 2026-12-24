@@ -23,7 +23,7 @@ import (
 const (
 	// DecisionSchemaName and DecisionSchemaVersion are the schema of the
 	// entries ES writes. A record can also hold older ones, of version
-	// earlierDecisionSchemaVersion, which databases of format 2 took.
+	// earlierDecisionSchemaVersion, from before the owner policy.
 	DecisionSchemaName           = "execution-substrate.admission-decision"
 	DecisionSchemaVersion        = "v2"
 	earlierDecisionSchemaVersion = "v1"
@@ -359,8 +359,14 @@ func (s *sqliteStore) decisionsStopped() error {
 
 // loadDecisionEnd reads what the next entry follows: the installation, the
 // range of entries and the hash of the newest, zero when there is none. It
-// refuses a record that is full.
+// refuses a record that is full, and a database of an older format: an older ES
+// would call the record damaged by an entry of this one.
 func (s *sqliteStore) loadDecisionEnd(ctx context.Context, q queryer) (installation Installation, held DecisionRange, newest [32]byte, err error) {
+	if format, err := loadFormat(ctx, q); err != nil {
+		return installation, held, newest, err
+	} else if format < schemaVersion {
+		return installation, held, newest, fmt.Errorf("%w: its record takes entries of this ES in format %d, and it has format %d", ErrUnavailable, schemaVersion, format)
+	}
 	if installation, err = loadInstallation(ctx, q); err != nil {
 		return installation, held, newest, err
 	}
@@ -402,6 +408,9 @@ func (s *sqliteStore) Decisions(ctx context.Context, after int64, visit func(Sto
 // readDecisions reads the whole record and checks each entry against the one
 // before it. The caller holds mu.
 func (s *sqliteStore) readDecisions(ctx context.Context, after int64, visit func(StoredDecision) error) (err error) {
+	if format, err := loadFormat(ctx, s.conn); err != nil || format < decisionFormat {
+		return err
+	}
 	installation, err := loadInstallation(ctx, s.conn)
 	if err != nil {
 		return err
@@ -448,19 +457,19 @@ func (s *sqliteStore) TrimDecisions(ctx context.Context, through int64, hash [32
 	var held DecisionRange
 	var removed map[string]int64
 	err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		var entry []byte
-		err := tx.QueryRowContext(ctx, oneDecisionSQL, through).Scan(&entry)
-		if errors.Is(err, sql.ErrNoRows) {
+		var err error
+		if held, err = loadDecisionRange(ctx, tx); err != nil {
+			return err
+		}
+		if through < held.First || through > held.Last || held.Count() == 0 {
 			return fmt.Errorf("%w: no entry %d", ErrNotInRecord, through)
 		}
-		if err != nil {
+		var entry []byte
+		if err := tx.QueryRowContext(ctx, oneDecisionSQL, through).Scan(&entry); err != nil {
 			return err
 		}
 		if sha256.Sum256(entry) != hash {
 			return fmt.Errorf("%w: entry %d has the hash %s", ErrNotInRecord, through, DigestText(sha256.Sum256(entry)))
-		}
-		if held, err = loadDecisionRange(ctx, tx); err != nil {
-			return err
 		}
 		if through >= held.Last {
 			return fmt.Errorf("%w that a trim can remove: entry %d is the newest, and the next entry names it", ErrNotInRecord, through)
@@ -503,6 +512,9 @@ func countOldDecisions(ctx context.Context, tx *sql.Tx, through int64) (map[stri
 }
 
 func loadDecisionRange(ctx context.Context, q queryer) (DecisionRange, error) {
+	if format, err := loadFormat(ctx, q); err != nil || format < decisionFormat {
+		return DecisionRange{}, err
+	}
 	var held DecisionRange
 	if err := q.QueryRowContext(ctx, decisionRangeSQL).Scan(&held.First, &held.Last); err != nil {
 		return DecisionRange{}, mapError(err)

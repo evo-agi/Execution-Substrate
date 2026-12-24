@@ -1113,8 +1113,8 @@ func TestControlStateChildProcess(t *testing.T) {
 // again, writing "ok <value>" after each raise that RaiseFloor reported
 // stored. "confirm" does the same with ConfirmFloor, writing "ok
 // <revision>", and "append" with AppendDecision, writing "ok <sequence>".
-// "upgrade" writes "start" and opens dir, which brings a database of format 1
-// to the current format. "init" writes "start" and makes the installation database in dir
+// "policy" opens dir, writes "start" and installs revision 1 of the owner's
+// policy, which brings a database of format 1 to the current format. "init" writes "start" and makes the installation database in dir
 // with the trust floor at 7. "read" opens the database file with SQLite
 // itself, as another program would, reads the floor in a transaction it
 // keeps open, writes "start", and holds that read until it is killed.
@@ -1196,15 +1196,20 @@ func runChild(mode, dir string) int {
 			}
 			fmt.Printf("ok %d\n", stored.Sequence)
 		}
-	case "upgrade":
-		fmt.Println("start")
+	case "policy":
 		store, err := Open(ctx, dir)
 		if err != nil {
 			fmt.Printf("open: %v\n", err)
 			return 3
 		}
+		fmt.Println("start")
+		first, digest := policyRevision(1)
+		if err := store.AddOwnerPolicy(ctx, first, digest); err != nil {
+			fmt.Printf("policy: %v\n", err)
+			return 4
+		}
 		_ = store.Close()
-		fmt.Println("ok 2")
+		fmt.Println("ok 1")
 		return 0
 	case "init":
 		fmt.Println("start")

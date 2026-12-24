@@ -1,6 +1,7 @@
 package admission
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/es/controlstate/controlstatetest"
 	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 )
 
@@ -600,6 +602,24 @@ func TestNewServiceStartsOnlyOverItsInstallationDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	refused(t, dir, "state.dir "+dir+" has no owner policy, and ES runs nothing that the owner's rules do not permit: install revision 1 with es policy install")
+	// An ES that does not start for want of a policy leaves the database as it
+	// was, so on a host from before the owner policy the older ES starts again.
+	for _, format := range []int64{1, 2} {
+		older := filepath.Join(workspace, fmt.Sprint("format-", format))
+		if err := os.Mkdir(older, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		database := filepath.Join(older, controlstate.FileName)
+		controlstatetest.Write(t, database, format)
+		before, err := os.ReadFile(database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refused(t, older, "state.dir "+older+" has no owner policy, and ES runs nothing that the owner's rules do not permit: install revision 1 with es policy install")
+		if after, err := os.ReadFile(database); err != nil || !bytes.Equal(after, before) {
+			t.Fatalf("an ES that did not start changed the database of format %d (%v)", format, err)
+		}
+	}
 	ownerpolicytest.Install(t, dir, ownerpolicytest.PermitEverything)
 	cfg.State.Dir = dir
 	service, err := NewService(cfg)

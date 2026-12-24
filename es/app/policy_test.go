@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 
 	esapp "execution-substrate/es/app"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/es/controlstate/controlstatetest"
 	"execution-substrate/es/ownerpolicy"
 	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 )
@@ -385,6 +388,50 @@ func TestPolicyCommandsSayToStopES(t *testing.T) {
 	}
 	if code, _, stderr := runPolicy(install...); code != 0 {
 		t.Fatalf("install once ES is stopped: exit %d, %q", code, stderr)
+	}
+}
+
+// On a host from before the owner policy, the commands that the owner needs
+// before the first install leave the database to the older ES.
+func TestOnlyTheFirstInstallChangesTheDatabaseOfAnOlderES(t *testing.T) {
+	for _, format := range []int64{1, 2} {
+		t.Run(fmt.Sprint("format ", format), func(t *testing.T) {
+			h := newPolicyHost(t)
+			database := filepath.Join(h.stateDir, controlstate.FileName)
+			if err := os.Remove(database); err != nil {
+				t.Fatal(err)
+			}
+			controlstatetest.Write(t, database, format)
+			h.installation = controlstatetest.InstallationID
+			older := h.copyDatabase(t)
+
+			if code, stdout, stderr := runPolicy("show", "-config", h.config); code != 1 || stdout != "" ||
+				stderr != "es policy show: no owner policy is installed: make revision 1 with es policy draft -installation "+h.installation+"\n" {
+				t.Fatalf("es policy show: exit %d, %q %q", code, stdout, stderr)
+			}
+			var stdout, stderr bytes.Buffer
+			if code := esapp.RunState([]string{"decisions", "-config", h.config}, &stdout, &stderr); code != 0 || strings.Count(stdout.String(), "\n") != int(format)-1 {
+				t.Fatalf("es state decisions: exit %d, %q %q", code, stdout.String(), stderr.String())
+			}
+			h.draftFirst(t)
+			signed := h.sign(t, "policy-1", "desk:new", "bag:new", "safe:new")
+			if code, _, stderr := h.install("policy-1", append(signed, h.trusted("desk", "bag")...)...); code != 1 || !strings.Contains(stderr, "-trust-owner-key") {
+				t.Fatalf("an install without a fingerprint: exit %d, %q", code, stderr)
+			}
+			if !bytes.Equal(h.copyDatabase(t), older) {
+				t.Fatal("the database of the older ES changed before the first install")
+			}
+			h.installFirst(t)
+			h.requireNewest(t, "policy-1", 1, 1)
+
+			// The way back is the copy, with the restore rule.
+			if code, _, stderr := h.restore(t, older, "0", ""); code != 0 {
+				t.Fatalf("restore the copy: exit %d, %q", code, stderr)
+			}
+			if held := binary.BigEndian.Uint32(h.copyDatabase(t)[60:]); int64(held) != format {
+				t.Fatalf("a restore without a policy left format %d", held)
+			}
+		})
 	}
 }
 
