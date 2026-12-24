@@ -402,7 +402,10 @@ import pathlib
 import ssl
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
+
+HTTP_TIMEOUT_SECONDS = 10
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -455,6 +458,14 @@ def node_display_name(node):
     return "unknown"
 
 
+def detail_unavailable_reason(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    reason = getattr(error, "reason", error)
+    text = " ".join(str(reason).split())
+    return text or type(error).__name__
+
+
 ready_nodes = [node for node in nodes if node.get("Status") == "ready"]
 if not ready_nodes:
     print("nomad: no ready client nodes", file=sys.stderr)
@@ -484,11 +495,18 @@ for node in ready_nodes:
         reasons.append(f"{node_name}=missing-id")
         continue
     try:
-        request = urllib.request.Request(f"{base_url}/v1/node/{node_id}", headers={"X-Nomad-Token": nomad_token})
-        with nomad_opener.open(request) as response:
+        node_path = urllib.parse.quote(node_id, safe="")
+        request = urllib.request.Request(
+            f"{base_url}/v1/node/{node_path}",
+            headers={"X-Nomad-Token": nomad_token},
+        )
+        with nomad_opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             detail = json.load(response)
-    except urllib.error.URLError as exc:
-        reasons.append(f"{node_name}=detail-unavailable:{exc.reason}")
+    except Exception as exc:
+        reasons.append(f"{node_name}=detail-unavailable:{detail_unavailable_reason(exc)}")
+        continue
+    if not isinstance(detail, dict):
+        reasons.append(f"{node_name}=detail-unavailable:not a JSON object")
         continue
 
     attrs = detail.get("Attributes") or {}
