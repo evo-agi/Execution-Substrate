@@ -152,8 +152,9 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResul
 }
 
 // requestEndedSubmissionError answers a Submit whose context ended while ES was
-// staging or checking the run's files. ES has sent nothing to Nomad by then,
-// so the status is 500: with 503, the caller would have to look in Nomad.
+// staging or checking the run's files, or storing the trust floor of the second
+// trust read. ES has sent nothing to Nomad by then, so the status is 500: with
+// 503, the caller would have to look in Nomad.
 func requestEndedSubmissionError(ctx context.Context) *Error {
 	message := "the request ended before ES sent the run to Nomad, so no run was started: submit again"
 	switch cause := context.Cause(ctx); {

@@ -1854,10 +1854,12 @@ Once it has ended, ES stages no further mount entry and checks no further
 directory, reads no further trust model and sends no job to Nomad. The run root
 stays, like that of every other failed submission. A Submit that ends while ES
 reads from ARS or EGS, or checks Nomad's access control, gets the refusal of
-that step, and no run was started. One that ends while ES waits for Nomad's
-answer to the job gets `503` `execution submission failed`, like every
-submission Nomad did not confirm: the run may have started. A Prepare ends only
-when its caller closes the connection.
+that step, and no run was started. One that ends while ES stores a newer trust
+floor from its second trust read gets one of the three `500` messages above, and
+no run was started. One that ends while ES waits for Nomad's answer to the job
+gets `503` `execution submission failed`, like every submission Nomad did not
+confirm: the run may have started. A Prepare ends only when its caller closes
+the connection.
 
 No underlying cause, provider body, cause field, diagnostic field, or new code
 is included. Existing safe specific errors outside these families remain

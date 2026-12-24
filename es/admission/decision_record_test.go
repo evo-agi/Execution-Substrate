@@ -439,6 +439,39 @@ func TestWhatStopsAnAdmittedRunIsRecordedAfterItsAdmit(t *testing.T) {
 				requireEntries(t, f.record, admit, refusedAt(after, "staging", refusal.Status, refusal.Code, refusal.Message))
 			})
 		}
+		// The disk is slow later, when ES stores the newer trust floor that
+		// its second trust read brought.
+		t.Run(name+"/trust floor", func(t *testing.T) {
+			f := newDecisionFixture(t)
+			attachTrustFloor(t, f.service, newTestStateDir(t))
+			newer := f.revoking(func(trust *egscontract.RuntimeTrustPolicy) {
+				trust.ArtifactPolicy.RevokedArtifacts = []string{labeledDigest("99")}
+			})
+			f.onNomad("/v1/acl/token/self", func(request *http.Request, next http.RoundTripper) (*http.Response, error) {
+				f.egs.serve(newer)
+				return next.RoundTrip(request)
+			})
+			ctx, end := context.WithCancelCause(f.context())
+			f.service.trustFloor = slowTrustFloor{f.service.trustFloor, func(sequence int64) {
+				if sequence == 2 {
+					end(ended.cause)
+				}
+			}}
+			_, refusal := f.service.Submit(ctx, f.request)
+			if refusal == nil || refusal.Status != http.StatusInternalServerError || refusal.Code != codeSubmissionFailed || refusal.Message != ended.message {
+				t.Fatalf("ES answered %+v", refusal)
+			}
+			if f.nomad.count() != 0 {
+				t.Error("ES sent Nomad the job of a Submit that had ended")
+			}
+			admit, after := admitted(t, f)
+			lists, err := trustListsDigest(newer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after.Trust = &controlstate.DecisionTrust{Sequence: 2, ListsDigest: controlstate.DigestText(lists)}
+			requireEntries(t, f.record, admit, refusedAt(after, "trust_recheck", refusal.Status, refusal.Code, refusal.Message))
+		})
 	}
 	for name, answer := range map[string]func() (*http.Response, error){
 		"nomad breaks the connection": func() (*http.Response, error) { return nil, errors.New("the connection broke") },
@@ -460,6 +493,19 @@ func TestWhatStopsAnAdmittedRunIsRecordedAfterItsAdmit(t *testing.T) {
 			requireEntries(t, f.record, admit, after)
 		})
 	}
+}
+
+// slowTrustFloor is a trust floor on a disk that takes its time: stored runs
+// after each new floor is stored and before ES goes on.
+type slowTrustFloor struct {
+	controlstate.Store
+	stored func(sequence int64)
+}
+
+func (s slowTrustFloor) RaiseFloor(ctx context.Context, name controlstate.FloorName, revision, value int64, digest [32]byte) (controlstate.Floor, error) {
+	floor, err := s.Store.RaiseFloor(ctx, name, revision, value, digest)
+	s.stored(value)
+	return floor, err
 }
 
 // scriptedRecord lets a test look at each entry before it is stored, or stop

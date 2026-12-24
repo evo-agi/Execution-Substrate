@@ -871,9 +871,11 @@ type admittedTrustSubject struct {
 // admission still fetches artifacts, asks Nomad or stages files stops the run
 // before Nomad has it. A refused main artifact keeps its own code; a refused
 // mount artifact gets 409 mount_artifact_invalid, as at its first check. An
-// unreadable trust model refuses with 503 trust_model_unavailable. Submit
-// always has the main artifact as a subject: none at all is a defect and
-// refuses.
+// unreadable trust model refuses with 503 trust_model_unavailable. The disk
+// can hold the read up while it stores a new trust floor: a Submit that has
+// ended by then is refused here, because Nomad's client would send nothing and
+// ES would answer that the run may have started. Submit always has the main
+// artifact as a subject: none at all is a defect and refuses.
 func (s *Service) recheckTrustBeforeRegister(ctx context.Context, subjects []admittedTrustSubject) *Error {
 	if len(subjects) == 0 || subjects[0].mount {
 		return &Error{
@@ -899,6 +901,9 @@ func (s *Service) recheckTrustBeforeRegister(ctx context.Context, subjects []adm
 		if err != nil {
 			return err
 		}
+	}
+	if ctx.Err() != nil {
+		return requestEndedSubmissionError(ctx)
 	}
 	return nil
 }
