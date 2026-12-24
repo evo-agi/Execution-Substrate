@@ -1503,8 +1503,6 @@ func TestSQLiteLegacyCASConnectionCleanup(t *testing.T) {
 	})
 }
 
-// ---- draft new tests ----
-
 func TestSQLiteReplayFixtureFileRules(t *testing.T) {
 	write := func(t *testing.T, path string, size int64, mode os.FileMode) {
 		t.Helper()
