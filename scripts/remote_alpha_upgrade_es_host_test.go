@@ -3227,7 +3227,10 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		const heldBy = "another apply, rollback or restore of this upgrade, a run of the user identity helper " +
 			"(scripts/remote_alpha_user_identity.sh), of the signing key rotation " +
 			"(scripts/remote_alpha_rotate_signing_keys.sh), of the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh), " +
-			"of the host updates (scripts/remote_alpha_host_updates.sh) or of the recovery reissue, or a shell opened at " +
+			"of the host updates (scripts/remote_alpha_host_updates.sh), " +
+			"of the ES config/TLS preparation (scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS " +
+			"hardening (scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) " +
+			"or of the recovery reissue, or a shell opened at " +
 			"step 6 of the user identity runbook (Network access), " + held + ". Run this again once it has finished " +
 			"(fuser -v /run/execution-substrate-remote-alpha-user-identity.lock lists each process that has it open)"
 		// The lock comes before the guard's first read (re-check 14, R14-1):
@@ -3336,7 +3339,7 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		modeRefusal := func(mode os.FileMode) string {
 			return fmt.Sprintf("the lock file %[1]s can be opened by other accounts (mode %04[2]o), and any of them "+
 				"could hold it and keep the ES upgrade, the user identity helper, the signing key rotation, the AGS "+
-				"upgrade and the recovery reissue out; nothing was changed. Once none of them runs (fuser -v %[1]s "+
+				"upgrade, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue out; nothing was changed. Once none of them runs (fuser -v %[1]s "+
 				"lists each process that has it open), remove it and run this again: the next run makes it 0600",
 				helperLock[1], mode)
 		}

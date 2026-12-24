@@ -536,11 +536,14 @@ USER_CA_CERT = "/etc/execution-substrate/user-ca/ca-cert.pem"
 USER_IDENTITY_WAY = ("revoke every user name and then run revoke --name <the last one> --remove-ca --apply with "
                      "scripts/remote_alpha_user_identity.sh (see the user identity runbook), then run this again")
 # The helper, the recovery reissue of the Remote Alpha Linux recovery
-# runbook, the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh)
-# and the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh) change es.json,
-# ags.json and the client CA files only while they hold this lock. restore,
-# rollback and apply hold it from their first read of those files to their
-# last write, so no allow, revoke, rotation or AGS upgrade lands in between.
+# runbook, the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh),
+# the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh), the ES config/TLS
+# preparation (scripts/remote_alpha_prepare_es_config_tls.sh) and the ARS and
+# EGS hardening (scripts/remote_alpha_harden_ars_service.sh,
+# scripts/remote_alpha_harden_egs_service.sh) change the service configs and
+# the client CA files only while they hold this lock. restore, rollback and
+# apply hold it from their first read of those files to their last write, so
+# none of the others' changes lands in between.
 USER_IDENTITY_LOCK = "/run/execution-substrate-remote-alpha-user-identity.lock"
 
 # Go's encoding/json matches a key to a struct field without regard to case,
@@ -651,8 +654,9 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
                       f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep the ES upgrade, "
-                      "the user identity helper, the signing key rotation, the AGS upgrade and the recovery reissue "
-                      f"out; nothing was changed. Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each "
+                      "the user identity helper, the signing key rotation, the AGS upgrade, the ES config/TLS "
+                      "preparation, the ARS and EGS hardening and the recovery reissue out; nothing was changed. "
+                      f"Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each "
                       "process that has it open), remove it and run this again: the next run makes it 0600")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -662,7 +666,10 @@ def take_user_identity_lock():
                       f"(scripts/remote_alpha_user_identity.sh), of the signing key rotation "
                       f"(scripts/remote_alpha_rotate_signing_keys.sh), of the AGS upgrade "
                       f"(scripts/remote_alpha_upgrade_ags.sh), of the host updates "
-                      f"(scripts/remote_alpha_host_updates.sh) or of the recovery reissue, or a shell "
+                      f"(scripts/remote_alpha_host_updates.sh), of the ES config/TLS preparation "
+                      f"(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
+                      f"(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) "
+                      f"or of the recovery reissue, or a shell "
                       f"opened at step 6 of the user identity runbook (Network access), holds {USER_IDENTITY_LOCK}; "
                       f"nothing was changed. Run this again once it has finished (fuser -v {USER_IDENTITY_LOCK} lists "
                       "each process that has it open)")

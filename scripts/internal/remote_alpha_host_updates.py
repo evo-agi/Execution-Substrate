@@ -573,7 +573,7 @@ def refuse(*problems):
             raise Refusal(problem)
 
 
-def take_lock():
+def take_user_identity_lock():
     """Keep the other Remote Alpha tools that restart ES out until this
     process ends."""
     try:
@@ -589,7 +589,9 @@ def take_lock():
     except BlockingIOError:
         raise Refusal("another run of this tool, of the user identity helper (scripts/remote_alpha_user_identity.sh), of the "
                       "ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh), "
-                      "of the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh) or of the recovery reissue, or a "
+                      "of the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh), of the ES config/TLS preparation "
+                      "(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
+                      "(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or of the recovery reissue, or a "
                       f"shell opened at step 6 of the user identity runbook (Network access), holds {LOCK}. Run this again once it "
                       f"has finished (fuser -v {LOCK} lists each process that has it open)") from None
 
@@ -1250,7 +1252,7 @@ def install_nomad(backup, pin, now):
 
 
 def cmd_upgrade_nomad(_args):
-    take_lock()
+    take_user_identity_lock()
     pin = pinned_release()
     # First, because it can have left nomad.service without its program.
     if cut_off_upgrades():
@@ -1334,7 +1336,7 @@ def cmd_upgrade_nomad(_args):
 
 
 def cmd_rollback_nomad(args):
-    take_lock()
+    take_user_identity_lock()
     backup = os.path.normpath(args.backup_dir)
     manifest = read_backup(backup)
     refuse(nomads_odd_entries())
@@ -1384,7 +1386,7 @@ def daily_updates_off():
 
 
 def cmd_install_window(_args):
-    take_lock()
+    take_user_identity_lock()
     missing = [name for name in ("needrestart", "unattended-upgrades") if package_version(name) is None]
     if missing:
         raise Refusal(f"install {' and '.join(missing)} first: sudo apt-get install -y {' '.join(missing)}")
@@ -1403,7 +1405,7 @@ def cmd_install_window(_args):
 
 
 def cmd_remove_window(_args):
-    take_lock()
+    take_user_identity_lock()
     systemctl("disable", "--now", f"{WINDOW}.timer", check=False)
     for path in (*window_files(), WINDOW_TIMER_STAMP):
         remove(path)
@@ -1434,7 +1436,7 @@ def cmd_take_back(_args):
     root. A file is written new, as take_back does. What a text file holds the
     operator can check, but not a program, so Nomad's comes from its release
     again."""
-    take_lock()
+    take_user_identity_lock()
     refuse(nomads_odd_entries(), windows_odd_entries())
     if (problem := others_can_change(nomads_state())) and not stopped("nomad"):
         raise Refusal(f"{problem}, but only while Nomad does not run: sudo systemctl stop es nomad, run take-back, and sudo systemctl start nomad es")
@@ -1465,7 +1467,7 @@ def cmd_take_back(_args):
 
 
 def cmd_run_window(_args):
-    take_lock()
+    take_user_identity_lock()
     if cut_off_upgrades():
         raise Refusal("an upgrade was cut off; run rollback-nomad --backup-dir " + cut_off_upgrades()[0])
     forget_unfinished_backups()
