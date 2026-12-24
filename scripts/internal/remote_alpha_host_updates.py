@@ -1366,7 +1366,8 @@ def check_window():
     different = [path for path, data in window_files().items()
                  if not os.path.isfile(host(path)) or contents_of(path) != data]
     # Of files that nobody told it about, systemd still uses the ones before.
-    different = different or [f"systemd has not read {name} since it changed" for name in (f"{WINDOW}.service", f"{WINDOW}.timer")
+    different = different or [f"systemd has not read {name} since it changed"
+                              for name in ("apt-daily-upgrade.service", f"{WINDOW}.service", f"{WINDOW}.timer")
                               if systemctl("show", name, "-p", "NeedDaemonReload", "--value") == "yes"]
     timer = systemctl("show", f"{WINDOW}.timer", "-p", "ActiveState", "--value")
     if different or timer != "active":

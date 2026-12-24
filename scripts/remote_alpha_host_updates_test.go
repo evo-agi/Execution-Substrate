@@ -290,6 +290,11 @@ func newUpdatesHost(t *testing.T) *updatesHost {
 	for _, unit := range []string{"nomad.service", "docker.service", "containerd.service", "es.service", "vault.service", "spire-agent.service", "apt-daily.timer", "apt-daily-upgrade.timer"} {
 		h.write("/fake/units/"+unit+"/ActiveState", "active\n", 0o644)
 	}
+	// They started long ago, also when the computer that runs the test did not:
+	// Nomad gets more time just after its start.
+	for _, unit := range []string{"nomad.service", "docker.service", "containerd.service"} {
+		h.write("/fake/units/"+unit+"/ExecMainStartTimestampMonotonic", "-900000000000000000\n", 0o644)
+	}
 	for _, folder := range []string{"/fake/fails", "/fake/on"} {
 		if err := os.MkdirAll(h.path(folder), 0o755); err != nil {
 			t.Fatal(err)
@@ -2396,6 +2401,10 @@ func TestHostUpdatesCheck(t *testing.T) {
 			h.write("/fake/units/execution-substrate-update-window.timer/NeedDaemonReload", "yes\n", 0o644)
 		}, "attention  the update window is not installed as this version installs it: run install-window (systemd has not read execution-substrate-update-window.service since it changed, " +
 			"systemd has not read execution-substrate-update-window.timer since it changed)", false},
+		// Then the daily run does not hold back containerd and Docker.
+		{"systemd has not read the window's settings for the daily run", func(h *updatesHost) {
+			h.write("/fake/units/apt-daily-upgrade.service/NeedDaemonReload", "yes\n", 0o644)
+		}, "attention  the update window is not installed as this version installs it: run install-window (systemd has not read apt-daily-upgrade.service since it changed)", false},
 		{"the window is overdue", func(h *updatesHost) { age(h, windowRecord, 8.1) }, "overdue, see journalctl -u execution-substrate-update-window", false},
 		{"the window is a week old", func(h *updatesHost) { age(h, windowRecord, 7.9) }, "ok         update window: last succeeded ", true},
 		{"the daily updates are overdue", func(h *updatesHost) { age(h, "/var/lib/apt/periodic/upgrade-stamp", 3.1) }, "overdue, see journalctl -u apt-daily-upgrade", false},
