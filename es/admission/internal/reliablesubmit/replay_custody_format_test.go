@@ -437,3 +437,18 @@ func TestReplayCustodyFreezeRules(t *testing.T) {
 	_, err = freezeReplayOriginal(syntheticReplayFormat, record.claim, record.plan, badKeys, payload)
 	replayRequireErr(t, err, errReplayFormat)
 }
+
+func TestReplayCustodyFixedLengthAndTruncatedMapRefusals(t *testing.T) {
+	fields := []replayField{{id: 1, state: 1, value: []byte{1}}}
+	_, err := replayRequirePresent(fields, 1, 2)
+	t.Logf("fixed length refusal: %v", err)
+	replayRequireErr(t, err, errReplayFormat)
+	truncatedKey := []byte{0, 1, 0}
+	err = (&replayStructure{}).stringMap(replayField{state: 1, value: truncatedKey}, 1, false)
+	t.Logf("truncated key length refusal: %v", err)
+	replayRequireErr(t, err, errReplayFormat)
+	truncatedValue := []byte{0, 1, 0, 1, 'a', 0, 0, 0}
+	err = (&replayStructure{}).stringMap(replayField{state: 1, value: truncatedValue}, 1, false)
+	t.Logf("truncated value length refusal: %v", err)
+	replayRequireErr(t, err, errReplayFormat)
+}

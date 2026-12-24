@@ -20,7 +20,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/cryptotest"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -2814,5 +2816,196 @@ func TestReplayCustodyPublishAndClaimRefusalRules(t *testing.T) {
 		replayRequireOK(t, os.Rename(parent, parent+"-old"))
 		replayRequireOK(t, os.Mkdir(parent, 0o700))
 		replayRequireErr(t, custody.checkParents(), errClaimStoreUnavailable)
+	})
+}
+
+type replayRootReplaceContext struct {
+	context.Context
+	once    sync.Once
+	mu      sync.Mutex
+	step    func() error
+	ran     bool
+	stepErr error
+}
+
+func (c *replayRootReplaceContext) runStep() {
+	c.once.Do(func() {
+		err := c.step()
+		c.mu.Lock()
+		c.ran, c.stepErr = true, err
+		c.mu.Unlock()
+	})
+}
+
+func (c *replayRootReplaceContext) Err() error {
+	c.runStep()
+	return c.Context.Err()
+}
+
+func (c *replayRootReplaceContext) Done() <-chan struct{} {
+	c.runStep()
+	return c.Context.Done()
+}
+
+func (c *replayRootReplaceContext) result() (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ran, c.stepErr
+}
+
+func TestReplayCustodyOpenRefusesReplacedRoot(t *testing.T) {
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	root := fixtureReplayRoot(t)
+	detached := root + "-detached"
+	ctx := &replayRootReplaceContext{Context: base}
+	ctx.step = func() error {
+		if err := os.Rename(root, detached); err != nil {
+			return err
+		}
+		return os.Mkdir(root, 0o700)
+	}
+	custody, err := OpenPrivateReplayCustody(ctx, root)
+	t.Logf("replaced root refusal: %v", err)
+	if custody != nil {
+		_ = custody.Close()
+		t.Fatal("replaced root returned custody")
+	}
+	replayRequireErr(t, err, errClaimStoreUnavailable)
+	ran, stepErr := ctx.result()
+	if !ran || stepErr != nil {
+		t.Fatalf("root replacement step: ran=%t error=%v", ran, stepErr)
+	}
+}
+
+type replayPublishStepStore struct {
+	claimStore
+	t    *testing.T
+	seed uint64
+	step func()
+}
+
+func (s *replayPublishStepStore) reserveReplaySealUse(ctx context.Context, keys PrivateReplayKeys,
+	frozenDigest [32]byte, isolatedLifetimeProfile bool) (*privateSealPermit, error) {
+	permit, err := s.claimStore.reserveReplaySealUse(ctx, keys, frozenDigest, isolatedLifetimeProfile)
+	if permit != nil {
+		permit.issuer = s
+	}
+	return permit, err
+}
+
+func (s *replayPublishStepStore) reserveReplaySealUseWithScope(ctx context.Context, keys PrivateReplayKeys,
+	frozenDigest [32]byte, isolatedLifetimeProfile bool, operational *PrivateReplayFrozen) (*privateSealPermit, error) {
+	permit, err := s.claimStore.reserveReplaySealUseWithScope(ctx, keys, frozenDigest, isolatedLifetimeProfile, operational)
+	if permit != nil {
+		permit.issuer = s
+	}
+	return permit, err
+}
+
+func (s *replayPublishStepStore) consumeReplaySealPermit(ctx context.Context, keys PrivateReplayKeys,
+	frozenDigest [32]byte, permit *privateSealPermit) error {
+	accepted := permit.consume(s, keys.envelopeID, keys.envelopeFP, frozenDigest)
+	if !keys.valid || !accepted {
+		return errClaimStoreUnavailable
+	}
+	if err := s.claimStore.checkOriginalReplayKeys(ctx, keys, true); err != nil {
+		return errClaimStoreUnavailable
+	}
+	if s.step != nil {
+		step := s.step
+		s.step = nil
+		step()
+	}
+	cryptotest.SetGlobalRandom(s.t, s.seed)
+	return nil
+}
+
+func openReplayPublishStepCustody(t *testing.T, root string, seed uint64, step func()) (*PrivateReplayCustody, *replayPublishStepStore) {
+	t.Helper()
+	custody, err := OpenPrivateReplayCustody(context.Background(), root)
+	replayRequireOK(t, err)
+	t.Cleanup(func() { _ = custody.Close() })
+	wrapper := &replayPublishStepStore{claimStore: custody.store, t: t, seed: seed, step: step}
+	custody.store = wrapper
+	return custody, wrapper
+}
+
+func publishReplaySealedBytes(t *testing.T, root string, frozen PrivateReplayFrozen, seed uint64) []byte {
+	t.Helper()
+	custody, _ := openReplayPublishStepCustody(t, root, seed, nil)
+	grant, err := custody.ReserveSealUse(context.Background(), frozen)
+	if err != nil || grant.permit == nil {
+		t.Fatalf("reserve publication permit: %v", err)
+	}
+	pub, err := custody.PublishSealedSynthetic(context.Background(), frozen, grant)
+	replayRequireOK(t, err)
+	raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(pub.descriptor.ref)))
+	replayRequireOK(t, err)
+	return raw
+}
+
+func TestReplayCustodyPublishRefusesReplacedFile(t *testing.T) {
+	const seed = uint64(0x5eed)
+	record, _ := syntheticReplayRecordFixture(t)
+	keys := fixtureReplayKeys(t, 86)
+	frozen, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
+	replayRequireOK(t, err)
+	basename := fmt.Sprintf("%x", frozen.objectID)
+	t.Run("descriptor_replaced_during_write", func(t *testing.T) {
+		firstRoot := fixtureReplayRoot(t)
+		sealed := publishReplaySealedBytes(t, firstRoot, frozen, seed)
+		root := fixtureReplayRoot(t)
+		allocatedFD := -1
+		stepRan := false
+		step := func() {
+			stepRan = true
+			path := filepath.Join(root, "objects", "v1", basename)
+			replayRequireOK(t, os.WriteFile(path, sealed, 0o600))
+			if allocatedFD < 0 {
+				t.Fatal("allocation descriptor was not observed")
+			}
+			replacement := filepath.Join(root, "objects", "v1", "replacement")
+			fd, err := unix.Open(replacement, unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+			replayRequireOK(t, err)
+			replayRequireOK(t, unix.Fchmod(fd, 0o600))
+			replayRequireOK(t, unix.Dup2(fd, allocatedFD))
+			replayRequireOK(t, unix.Close(fd))
+		}
+		custody, _ := openReplayPublishStepCustody(t, root, seed, step)
+		custody.allocatorAfterCreate = func(fd int) { allocatedFD = fd }
+		grant, err := custody.ReserveSealUse(context.Background(), frozen)
+		if err != nil || grant.permit == nil {
+			t.Fatalf("reserve publication permit: %v", err)
+		}
+		pub, err := custody.PublishSealedSynthetic(context.Background(), frozen, grant)
+		t.Logf("replaced descriptor refusal: %v", err)
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		if !stepRan || pub.descriptor.valid() {
+			t.Fatalf("replaced descriptor: stepRan=%t valid=%t error=%v", stepRan, pub.descriptor.valid(), err)
+		}
+	})
+	t.Run("visible_file_renamed_during_write", func(t *testing.T) {
+		firstRoot := fixtureReplayRoot(t)
+		sealed := publishReplaySealedBytes(t, firstRoot, frozen, seed)
+		root := fixtureReplayRoot(t)
+		stepRan := false
+		step := func() {
+			stepRan = true
+			path := filepath.Join(root, "objects", "v1", basename)
+			replayRequireOK(t, os.Rename(path, path+".detached"))
+			replayRequireOK(t, os.WriteFile(path, sealed, 0o600))
+		}
+		custody, _ := openReplayPublishStepCustody(t, root, seed, step)
+		grant, err := custody.ReserveSealUse(context.Background(), frozen)
+		if err != nil || grant.permit == nil {
+			t.Fatalf("reserve publication permit: %v", err)
+		}
+		pub, err := custody.PublishSealedSynthetic(context.Background(), frozen, grant)
+		t.Logf("renamed visible file refusal: %v", err)
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		if !stepRan || pub.descriptor.valid() {
+			t.Fatalf("renamed visible file: stepRan=%t valid=%t error=%v", stepRan, pub.descriptor.valid(), err)
+		}
 	})
 }

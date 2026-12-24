@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -1701,6 +1702,257 @@ func TestReplayCustodyStructureObjectAndSequenceRules(t *testing.T) {
 	}
 }
 
+func progressTestSequence(values ...[]byte) []byte {
+	out := binary.BigEndian.AppendUint16(nil, uint16(len(values)))
+	for _, value := range values {
+		out = binary.BigEndian.AppendUint32(out, uint32(len(value)))
+		out = append(out, value...)
+	}
+	return out
+}
+
+func progressTestStringMap(entries ...string) []byte {
+	if len(entries)%2 != 0 {
+		panic("string map requires key and value pairs")
+	}
+	out := binary.BigEndian.AppendUint16(nil, uint16(len(entries)/2))
+	for i := 0; i < len(entries); i += 2 {
+		key, value := entries[i], entries[i+1]
+		out = binary.BigEndian.AppendUint16(out, uint16(len(key)))
+		out = append(out, key...)
+		out = binary.BigEndian.AppendUint32(out, uint32(len(value)))
+		out = append(out, value...)
+	}
+	return out
+}
+
+func richProgressCustodyPayload(t *testing.T, record durableClaimRecord, keys PrivateReplayKeys) []byte {
+	t.Helper()
+	fields := progressVectorFields(t, progressFixturePayload(t, record, keys)[14:])
+	original := replayFormatDecode(t, fields[1], 15)
+	for _, index := range []int{3, 7, 8, 9, 10, 11, 12, 13, 14} {
+		original[index].state = 1
+	}
+	original[3].value = []byte("original-optional")
+	original[7].value = []byte("original-8")
+	original[8].value = replayU32(7)
+	original[9].value = progressVectorObject(replayU32(11), replayU32(12))
+	original[10].value = progressTestSequence([]byte("one"), []byte("two"))
+	original[11].value = progressTestStringMap("first", "1", "second", "2")
+	original[12].value = progressTestSequence(progressVectorObject(
+		progressVectorObject([]byte("source")), []byte("display"), []byte{0}))
+	original[13].value = progressTestStringMap("left", "a", "right", "b")
+	original[14].value = []byte("original-last")
+	fields[1] = replayFormatEncode(t, original)
+	plan := replayFormatDecode(t, fields[2], 14)
+	plan[6].value = progressVectorObject([]byte("/bin/true"), progressTestSequence([]byte("arg-one"), []byte("arg-two")))
+	plan[7].value = progressTestStringMap("A", "1", "B", "2")
+	plan[8].value = progressTestSequence(progressVectorObject(
+		[]byte("cmd"), []byte("arg"), []byte("dir"), []byte("env"), []byte{0}))
+	job := replayFormatDecode(t, plan[13].value, 17)
+	job[7].value = progressTestSequence([]byte("job-arg-one"), []byte("job-arg-two"))
+	plan[13].value = replayFormatEncode(t, job)
+	fields[2] = replayFormatEncode(t, plan)
+	material := replayFormatDecode(t, fields[3], 5)
+	entry := progressVectorObject([]byte("ref"), []byte{0}, replayU32(1), []byte("blob"))
+	material[2].value = progressTestSequence(progressVectorObject([]byte{1}, progressTestSequence(entry)))
+	material[3].state, material[3].value = 1, []byte{3}
+	material[4].state, material[4].value = 1, []byte{4}
+	fields[3] = replayFormatEncode(t, material)
+	assessment := replayFormatDecode(t, fields[4], 4)
+	materialIDs := replayFormatDecode(t, assessment[3].value, 5)
+	descriptor := make([]byte, 41)
+	descriptor[0] = 1
+	binary.BigEndian.PutUint64(descriptor[1:9], 42)
+	descriptor[9] = 0xab
+	mountEntry := progressVectorObject([]byte("ref"), []byte{0}, replayU32(1), make([]byte, 41))
+	mount := progressVectorObject([]byte("name"), []byte("target"), []byte("type"), descriptor,
+		progressTestSequence(mountEntry))
+	materialIDs[2].value = progressTestSequence(mount)
+	assessment[3].value = replayFormatEncode(t, materialIDs)
+	fields[4] = replayFormatEncode(t, assessment)
+	provenance := replayFormatDecode(t, fields[7], 6)
+	provenance[4].value = progressTestSequence(progressVectorObject(
+		[]byte("source"), []byte("version"), []byte("digest")))
+	fields[7] = replayFormatEncode(t, provenance)
+	return progressVectorPayload(fields)
+}
+
+type progressTree struct {
+	kind     byte
+	field    ProgressOriginalField
+	children []*progressTree
+	mutated  bool
+	value    []byte
+}
+
+func buildProgressTree(t *testing.T, field ProgressOriginalField) *progressTree {
+	t.Helper()
+	kind, err := field.Kind()
+	replayRequireOK(t, err)
+	node := &progressTree{kind: kind, field: field}
+	if kind == 'o' || kind == 'q' {
+		for _, child := range field.Children() {
+			node.children = append(node.children, buildProgressTree(t, child))
+		}
+	}
+	return node
+}
+
+func checkProgressTreeCoverage(t *testing.T, node *progressTree, path string) {
+	t.Helper()
+	if node.kind == 0 {
+		t.Fatalf("field %s is absent from the rich progress fixture", path)
+	}
+	switch node.kind {
+	case 'o', 'q':
+		if len(node.children) == 0 {
+			t.Fatalf("field %s kind %c has no children in the rich progress fixture", path, node.kind)
+		}
+		for i, child := range node.children {
+			checkProgressTreeCoverage(t, child, fmt.Sprintf("%s/%d", path, i))
+		}
+	case 'm':
+		if len(node.field.Strings()) == 0 {
+			t.Fatalf("field %s map is empty in the rich progress fixture", path)
+		}
+	case 's', 'x', 'b', '1', '2', '4', '8', 'd':
+	default:
+		t.Fatalf("field %s has unexpected kind %q", path, node.kind)
+	}
+}
+
+func encodeProgressTreeValue(t *testing.T, node *progressTree) []byte {
+	t.Helper()
+	if node.mutated {
+		return node.value
+	}
+	switch node.kind {
+	case 'o':
+		values := make([][]byte, len(node.children))
+		for i, child := range node.children {
+			values[i] = encodeProgressTreeValue(t, child)
+		}
+		return progressVectorObject(values...)
+	case 'q':
+		values := make([][]byte, len(node.children))
+		for i, child := range node.children {
+			values[i] = encodeProgressTreeValue(t, child)
+		}
+		return progressTestSequence(values...)
+	case 'm':
+		entries := node.field.Strings()
+		keys := make([]string, 0, len(entries))
+		for key := range entries {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		out := binary.BigEndian.AppendUint16(nil, uint16(len(keys)))
+		for _, key := range keys {
+			value := entries[key]
+			out = binary.BigEndian.AppendUint16(out, uint16(len(key)))
+			out = append(out, key...)
+			out = binary.BigEndian.AppendUint32(out, uint32(len(value)))
+			out = append(out, value...)
+		}
+		return out
+	case 's':
+		return []byte(node.field.Text())
+	case 'x':
+		return node.field.Bytes()
+	case 'b', '1', '2', '4', '8':
+		number := node.field.Number()
+		width := 1
+		if node.kind == '2' {
+			width = 2
+		}
+		if node.kind == '4' {
+			width = 4
+		}
+		if node.kind == '8' {
+			width = 8
+		}
+		out := make([]byte, width)
+		for i := width - 1; i >= 0; i-- {
+			out[i] = byte(number)
+			number >>= 8
+		}
+		return out
+	case 'd':
+		state, number, digest := node.field.MaterialDescriptor()
+		out := make([]byte, 41)
+		out[0] = state
+		binary.BigEndian.PutUint64(out[1:9], number)
+		copy(out[9:], digest[:])
+		return out
+	}
+	t.Fatalf("unknown progress tree kind %q", node.kind)
+	return nil
+}
+
+func encodeProgressTreePayload(t *testing.T, root *progressTree) []byte {
+	t.Helper()
+	values := make([][]byte, len(root.children))
+	for i, child := range root.children {
+		values[i] = encodeProgressTreeValue(t, child)
+	}
+	return progressVectorPayload(values)
+}
+
+func invalidProgressTreeValue(kind byte) []byte {
+	switch kind {
+	case 's':
+		return []byte{0xff}
+	case 'x':
+		return make([]byte, 262145)
+	case 'b':
+		return []byte{2}
+	case '1':
+		return []byte{1, 2}
+	case '2', '4', '8', 'd':
+		return []byte{1}
+	case 'o', 'q', 'm':
+		return []byte{0}
+	}
+	return nil
+}
+
+func TestPrivateReplayProgressStructureFieldRefusals(t *testing.T) {
+	record, _ := syntheticReplayRecordFixture(t)
+	keys := fixtureReplayKeys(t, 87)
+	raw := richProgressCustodyPayload(t, record, keys)
+	view, err := progressView(context.Background(), raw)
+	replayRequireOK(t, err)
+	top, err := view.Fields()
+	replayRequireOK(t, err)
+	root := &progressTree{kind: 'o'}
+	for i, field := range top {
+		node := buildProgressTree(t, field)
+		checkProgressTreeCoverage(t, node, fmt.Sprintf("%d", i))
+		root.children = append(root.children, node)
+	}
+	rebuilt := encodeProgressTreePayload(t, root)
+	if !bytes.Equal(rebuilt, raw) {
+		t.Fatal("unchanged progress tree did not encode to the same payload bytes")
+	}
+	var walk func(string, *progressTree)
+	walk = func(path string, node *progressTree) {
+		node.mutated, node.value = true, invalidProgressTreeValue(node.kind)
+		_, viewErr := progressView(context.Background(), encodeProgressTreePayload(t, root))
+		node.mutated, node.value = false, nil
+		if !errors.Is(viewErr, errReplayFormat) {
+			t.Fatalf("field %s kind %c was not refused: %v", path, node.kind, viewErr)
+		}
+		t.Logf("field %s kind %c refused: %v", path, node.kind, viewErr)
+		for i, child := range node.children {
+			walk(fmt.Sprintf("%s/%d", path, i), child)
+		}
+	}
+	for i, node := range root.children {
+		walk(fmt.Sprintf("%d", i), node)
+	}
+}
+
 func TestPrivateReplayProgressInputAndMatchRules(t *testing.T) {
 	record, _ := syntheticReplayRecordFixture(t)
 	keys := fixtureReplayKeys(t, 71)
@@ -2021,8 +2273,6 @@ func TestPrivateReplayProgressNestedStructureTable(t *testing.T) {
 }
 
 func TestPrivateReplayProgressAuthRefusals(t *testing.T) {
-	record, _ := syntheticReplayRecordFixture(t)
-	keys := fixtureReplayKeys(t, 76)
 	f := progressFixture(t)
 	f.establish(FixturePendingBeforeAssignment)
 	otherCustody, err := OpenPrivateReplayProgressCustody(context.Background(), f.root)
@@ -2040,6 +2290,7 @@ func TestPrivateReplayProgressAuthRefusals(t *testing.T) {
 	use := func(*ProgressAccess) error { used = true; return nil }
 	check := func(name string, status FixtureProgressDisposition, err error, want FixtureProgressDisposition, wantErr error) {
 		t.Helper()
+		t.Logf("%s refusal: status=%d error=%v", name, status, err)
 		if status != want {
 			t.Fatalf("%s status=%d want=%d", name, status, want)
 		}
@@ -2068,15 +2319,19 @@ func TestPrivateReplayProgressAuthRefusals(t *testing.T) {
 	badRecord := r.clone()
 	badRecord.claim.caller.ref.value = bytes.Clone(badRecord.claim.caller.ref.value)
 	badRecord.claim.caller.ref.value[0] ^= 1
-	claimAttempt := ProgressAttempt{token: &progressAttemptState{issuer: f.custody, owner: ctx, record: badRecord, disposition: FixtureProgressCurrent}}
+	claimAttempt := ProgressAttempt{token: &progressAttemptState{issuer: f.custody, owner: ctx, record: badRecord,
+		disposition: FixtureProgressWriteUnknown, recoverable: true}}
 	status, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, claimAttempt, f.verify, use)
 	check("attempt_claim", status, err, FixtureProgressRefused, errClaimStoreUnavailable)
 	wrongKeys := fixtureReplayKeys(t, 77)
 	status, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, wrongKeys, f.intent, ProgressAttempt{}, f.verify, use)
 	check("wrong_keys", status, err, FixtureProgressRefused, errClaimStoreUnavailable)
-	status, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, ProgressAttempt{}, func(*ProgressOriginalView) (ProgressOriginalMatch, error) {
-		return ProgressOriginalMatch{}, errors.New("verify failure")
-	}, use)
+	status, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, ProgressAttempt{},
+		func(view *ProgressOriginalView) (ProgressOriginalMatch, error) {
+			match, err := f.verify(view)
+			replayRequireOK(t, err)
+			return match, errors.New("verify failure")
+		}, use)
 	check("verify_error", status, err, FixtureProgressRefused, errClaimStoreUnavailable)
 	status, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, attempt(f.custody, ctx, FixtureProgressWriteUnknown, true), f.verify, nil)
 	check("fallback_exact", status, err, FixtureProgressWriteUnknown, errClaimStoreCommitUnknown)
@@ -2101,8 +2356,6 @@ func TestPrivateReplayProgressAuthRefusals(t *testing.T) {
 	if status != FixtureProgressWriteUnknown || !errors.Is(err, errClaimStoreCommitUnknown) || !used {
 		t.Fatalf("exact use error status=%d err=%v used=%t", status, err, used)
 	}
-	_ = record
-	_ = keys
 }
 
 func TestPrivateReplayProgressEstablishRefusals(t *testing.T) {

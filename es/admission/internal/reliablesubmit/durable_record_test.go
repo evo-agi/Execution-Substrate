@@ -609,17 +609,50 @@ func requireDurableRefusal(t *testing.T, label string, err error, want error) {
 	}
 }
 
-func requireEqualFieldCoverage[V any](t *testing.T, typ reflect.Type, rows map[string]V) {
-	t.Helper()
+func missingEqualFieldCoverage[V any](typ reflect.Type, rows map[string]V) string {
 	for i := 0; i < typ.NumField(); i++ {
 		field := typ.Field(i)
-		if field.Anonymous {
+		if field.Anonymous && field.Type.Size() == 0 {
 			continue
 		}
-		name := field.Name
-		if _, ok := rows[name]; !ok {
-			t.Fatalf("%s equality table is missing a row for field %s", typ.Name(), name)
+		if _, ok := rows[field.Name]; !ok {
+			return field.Name
 		}
+	}
+	return ""
+}
+
+func requireEqualFieldCoverage[V any](t *testing.T, typ reflect.Type, rows map[string]V) {
+	t.Helper()
+	if name := missingEqualFieldCoverage(typ, rows); name != "" {
+		t.Fatalf("%s equality table is missing a row for field %s", typ.Name(), name)
+	}
+}
+
+type durableEmbeddedCoverageData struct {
+	value int
+}
+
+type durableEmbeddedCoverageRecord struct {
+	privateReplayRedacted
+	durableEmbeddedCoverageData
+	zero struct{}
+	own  int
+}
+
+func TestDurableEqualFieldCoverageRequiresEmbeddedDataFields(t *testing.T) {
+	typ := reflect.TypeOf(durableEmbeddedCoverageRecord{})
+	rows := map[string]struct{}{"own": {}}
+	if missing := missingEqualFieldCoverage(typ, rows); missing != "durableEmbeddedCoverageData" {
+		t.Fatalf("missing embedded data field = %q", missing)
+	}
+	rows["durableEmbeddedCoverageData"] = struct{}{}
+	if missing := missingEqualFieldCoverage(typ, rows); missing != "zero" {
+		t.Fatalf("missing named zero-size field = %q", missing)
+	}
+	rows["zero"] = struct{}{}
+	if missing := missingEqualFieldCoverage(typ, rows); missing != "" {
+		t.Fatalf("complete coverage reported missing %q", missing)
 	}
 }
 
@@ -749,7 +782,11 @@ func TestDurableEffectFactsValidationAndCompatibility(t *testing.T) {
 		{"accepted without accepted provider", durableEffectFacts{}, durablePhaseAccepted, false, false},
 		{"reconciliation without intent", durableEffectFacts{reconciliation: noDispatch}, durablePhaseEffectCapableAssigned, false, false},
 		{"no-dispatch reconciliation", durableEffectFacts{intent: intent, reconciliation: noDispatch}, durablePhaseEffectCapableAssigned, false, true},
-		{"no-dispatch reconciliation wrong phase", durableEffectFacts{intent: intent, reconciliation: noDispatch}, durablePhasePendingAfterAssignment, false, false},
+		{
+			"no-dispatch reconciliation wrong phase",
+			durableEffectFacts{intent: intent, reconciliation: noDispatch},
+			durablePhasePendingAfterAssignment, false, false,
+		},
 		{"no-dispatch reconciliation with marker", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: noDispatch}, durablePhaseEffectCapableAssigned, false, false},
 		{"provider pending on pending-after", durableEffectFacts{intent: intent, dispatch: dispatch, provider: providerPending}, durablePhasePendingAfterAssignment, false, true},
 		{"call uncertain on ambiguous-after", durableEffectFacts{intent: intent, dispatch: dispatch, provider: durableProviderObservation{kind: durableProviderObservationCallUncertain, fact: observation}}, durablePhaseAmbiguousAfterAssignment, false, true},
@@ -773,7 +810,8 @@ func TestDurableEffectFactsValidationAndCompatibility(t *testing.T) {
 		{"ambiguous reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationAmbiguous, fact: reconcile}}, durablePhaseAmbiguousAfterAssignment, false, true},
 		{
 			"ambiguous reconciliation wrong phase",
-			durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationAmbiguous, fact: reconcile}},
+			durableEffectFacts{intent: intent, dispatch: dispatch,
+				reconciliation: durableReconciliationFact{kind: durableReconciliationAmbiguous, fact: reconcile}},
 			durablePhasePendingAfterAssignment, false, false,
 		},
 		{"ambiguous reconciliation missing dispatch", durableEffectFacts{intent: intent, reconciliation: durableReconciliationFact{kind: durableReconciliationAmbiguous, fact: reconcile}}, durablePhaseAmbiguousAfterAssignment, false, false},
@@ -781,13 +819,15 @@ func TestDurableEffectFactsValidationAndCompatibility(t *testing.T) {
 		{"accepted reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, provider: durableProviderObservation{kind: durableProviderObservationAccepted, fact: observation}, reconciliation: durableReconciliationFact{kind: durableReconciliationAccepted, fact: reconcile}}, durablePhaseAccepted, false, true},
 		{
 			"accepted reconciliation wrong phase",
-			durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationAccepted, fact: reconcile}},
+			durableEffectFacts{intent: intent, dispatch: dispatch,
+				reconciliation: durableReconciliationFact{kind: durableReconciliationAccepted, fact: reconcile}},
 			durablePhasePendingAfterAssignment, false, false,
 		},
 		{"not-accepted reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationNotAccepted, fact: reconcile}}, durablePhaseProvablyNotAcceptedAfterAssignment, false, true},
 		{
 			"not-accepted reconciliation wrong phase",
-			durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationNotAccepted, fact: reconcile}},
+			durableEffectFacts{intent: intent, dispatch: dispatch,
+				reconciliation: durableReconciliationFact{kind: durableReconciliationNotAccepted, fact: reconcile}},
 			durablePhasePendingAfterAssignment, false, false,
 		},
 		{"not-accepted reconciliation missing dispatch", durableEffectFacts{intent: intent, reconciliation: durableReconciliationFact{kind: durableReconciliationNotAccepted, fact: reconcile}}, durablePhaseProvablyNotAcceptedAfterAssignment, false, false},
