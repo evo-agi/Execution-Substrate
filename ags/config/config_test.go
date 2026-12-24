@@ -47,6 +47,27 @@ func validTestConfig(t *testing.T) Config {
 
 var testSecretStore = storeconfig.Config{Type: "vault", BaseURL: "https://127.0.0.1:8200", ServerName: "127.0.0.1", RootCAFile: "/etc/ags/store/vault-ca.pem", ClientCertFile: "/etc/ags/store/ags.pem", ClientKeyFile: "/etc/ags/store/ags-key.pem", Role: "ags", TimeoutSeconds: 9}
 
+// The limit for the http timeouts has its test in internal/timeoutlimit.
+func TestRegistryTimeoutIsAtMostOneHour(t *testing.T) {
+	const field = "dependencies.artifact_registry.timeout_seconds"
+	for seconds, want := range map[int]string{
+		0:    field + " must be greater than 0",
+		1:    "",
+		3600: "",
+		3601: field + " is 3601, above the limit of 3600: lower it",
+	} {
+		cfg := validTestConfig(t)
+		cfg.Dependencies.ArtifactRegistry.TimeoutSeconds = seconds
+		got := ""
+		if err := cfg.Validate(); err != nil {
+			got = err.Error()
+		}
+		if got != want {
+			t.Errorf("%s = %d: %q, want %q", field, seconds, got, want)
+		}
+	}
+}
+
 // Validate refuses each missing or malformed setting, and admits its boundaries.
 func TestValidateChecksEverySettingAndItsBoundaries(t *testing.T) {
 	const blank = "   "
