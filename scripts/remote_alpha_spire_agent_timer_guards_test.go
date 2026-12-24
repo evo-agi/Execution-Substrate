@@ -160,9 +160,9 @@ try:
             put(os.path.join(root, "fixtures", "fake-agent"), "valid")
             write_units({})
 
-        def agent_list(banned=False, expires="4102444800"):
+        def agent_list(banned=False, expires="4102444800", path="/spire/agent/join_token/0123"):
             record = {
-                "id": {"trust_domain": td, "path": "/spire/agent/join_token/0123"},
+                "id": {"trust_domain": td, "path": path},
                 "x509svid_expires_at": expires,
                 "banned": banned,
                 "can_reattest": True,
@@ -170,8 +170,8 @@ try:
             }
             return json.dumps({"agents": [record]})
 
-        def write_agent_list(banned=False, expires="4102444800"):
-            put(os.path.join(root, "agent-list.json"), agent_list(banned, expires))
+        def write_agent_list(banned=False, expires="4102444800", path="/spire/agent/join_token/0123"):
+            put(os.path.join(root, "agent-list.json"), agent_list(banned, expires, path))
 
         def entries_json():
             entry = {
@@ -346,6 +346,14 @@ try:
             sock.bind(path)
             os.chmod(path, 0o600)
             return sock
+
+        def lock_directory_case(command, mode):
+            healthy_world()
+            lock_dir = os.path.dirname(L.lock_path)
+            os.makedirs(lock_dir, exist_ok=True)
+            os.chmod(lock_dir, mode)
+            code, _, report = run_main(["--json", command, "--apply"], L)
+            return code, report
 
         # Rule: wait_for returns a falsy value when its timeout expires.
         def rule_wait_for_timeout_returns_falsy():
@@ -739,6 +747,7 @@ try:
             check = check_of(report, "agent health")
             ok = code == 1 and report.get("result") == "attention"
             ok = ok and check.get("state") == "fail"
+            ok = ok and "healthcheck" in check.get("detail", "")
             return ok, (code, report.get("result"), check)
 
         # Rule: an inactive unit is attention in status.
@@ -785,16 +794,6 @@ try:
             ok = ok and "is absent although agent.conf names it" in check.get("detail", "")
             return ok, check
 
-        # Rule: a failing healthcheck is fail in status.
-        def rule_status_failing_healthcheck_is_fail_and_attention():
-            healthy_world()
-            put(os.path.join(root, "healthcheck-rc"), "1")
-            code, _, report = run_main(["--json", "status"], L)
-            check = check_of(report, "agent health")
-            ok = code == 1 and report.get("result") == "attention"
-            ok = ok and check.get("state") == "fail"
-            ok = ok and "healthcheck" in check.get("detail", "")
-            return ok, check
 
         # Rule: a missing server record for a valid local SVID is fail.
         def rule_status_missing_server_record_is_fail():
@@ -1028,6 +1027,50 @@ try:
             ok = ok and "not a regular file owned by this user" in got["reason"]
             return ok, got.get("reason", got)
 
+        # Rule: pin refuses a lock directory its group can write.
+        def rule_pin_refuses_a_group_writable_lock_directory():
+            code, report = lock_directory_case("pin", 0o770)
+            lock_dir = os.path.dirname(L.lock_path)
+            message = str(report.get("message"))
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and "lock directory " + lock_dir in message
+            ok = ok and "0770" in message
+            ok = ok and "no one else can write" in message
+            return ok, (code, report.get("result"), message)
+
+        # Rule: refresh refuses a lock directory its group can write.
+        def rule_refresh_refuses_a_group_writable_lock_directory():
+            code, report = lock_directory_case("refresh", 0o770)
+            lock_dir = os.path.dirname(L.lock_path)
+            message = str(report.get("message"))
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and "lock directory " + lock_dir in message
+            ok = ok and "0770" in message
+            ok = ok and "no one else can write" in message
+            return ok, (code, report.get("result"), message)
+
+        # Rule: pin refuses a lock directory everyone can write.
+        def rule_pin_refuses_a_world_writable_lock_directory():
+            code, report = lock_directory_case("pin", 0o702)
+            lock_dir = os.path.dirname(L.lock_path)
+            message = str(report.get("message"))
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and "lock directory " + lock_dir in message
+            ok = ok and "0702" in message
+            ok = ok and "no one else can write" in message
+            return ok, (code, report.get("result"), message)
+
+        # Rule: refresh refuses a lock directory everyone can write.
+        def rule_refresh_refuses_a_world_writable_lock_directory():
+            code, report = lock_directory_case("refresh", 0o702)
+            lock_dir = os.path.dirname(L.lock_path)
+            message = str(report.get("message"))
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and "lock directory " + lock_dir in message
+            ok = ok and "0702" in message
+            ok = ok and "no one else can write" in message
+            return ok, (code, report.get("result"), message)
+
         # Rule: pin refuses an inactive agent before changing anything.
         def rule_pin_refuses_an_inactive_agent():
             healthy_world()
@@ -1051,6 +1094,24 @@ try:
         def rule_pin_refuses_without_an_unbanned_record():
             healthy_world()
             put(os.path.join(root, "agent-list.json"), '{"agents": []}')
+            code, _, report = run_main(["--json", "pin", "--apply"], L)
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and "the server has no unbanned record for the local agent ID" in str(report.get("message"))
+            return ok, (code, report.get("result"), report.get("message"))
+
+        # Rule: pin refuses a banned server record for the local agent.
+        def rule_pin_refuses_a_banned_record():
+            healthy_world()
+            write_agent_list(banned=True)
+            code, _, report = run_main(["--json", "pin", "--apply"], L)
+            ok = code == 1 and report.get("result") == "refused"
+            ok = ok and "the server has no unbanned record for the local agent ID" in str(report.get("message"))
+            return ok, (code, report.get("result"), report.get("message"))
+
+        # Rule: pin refuses a server list that holds only another agent's record.
+        def rule_pin_refuses_another_agents_record():
+            healthy_world()
+            write_agent_list(path="/spire/agent/join_token/OTHER")
             code, _, report = run_main(["--json", "pin", "--apply"], L)
             ok = code == 1 and report.get("result") == "refused"
             ok = ok and "the server has no unbanned record for the local agent ID" in str(report.get("message"))
@@ -1138,12 +1199,20 @@ try:
             ok = ok and backup + " already exists" in str(report.get("message"))
             return ok, (code, report.get("result"), report.get("message"))
 
-        # Rule: verify_after_start refuses a banned record after the start.
-        def rule_verify_after_start_refuses_a_banned_record():
+        def verify_after_start_case(
+            fake_agent="valid",
+            path="/spire/agent/join_token/0123",
+            banned=False,
+            expires="4102444800",
+            expect_agent_id=agent_id,
+        ):
             healthy_world()
-            write_agent_list(banned=True)
-            put(os.path.join(root, "api-output"),
-                "SPIFFE ID: spiffe://execution.internal/workload\n")
+            put(os.path.join(root, "fixtures", "fake-agent"), fake_agent)
+            write_agent_list(banned=banned, expires=expires, path=path)
+            put(
+                os.path.join(root, "api-output"),
+                "SPIFFE ID: spiffe://execution.internal/workload\n",
+            )
             layout = dataclasses.replace(
                 L,
                 agent_health_timeout_seconds=0.05,
@@ -1152,15 +1221,58 @@ try:
             )
             runner = mod.Runner(layout, mod.Report("x", False))
             report = mod.Report("x", False)
-            got = attempt(lambda: mod.verify_after_start(
+            return attempt(lambda: mod.verify_after_start(
                 runner,
                 report,
-                expect_agent_id=agent_id,
+                expect_agent_id=expect_agent_id,
                 dependents_before={},
             ))
+
+        # Rule: verify_after_start refuses a banned record after the start.
+        def rule_verify_after_start_refuses_a_banned_record():
+            got = verify_after_start_case(banned=True)
+            want = "the server has no live record for the agent after the start"
             ok = not got["ok"] and got.get("kind") == "Failure"
-            ok = ok and "no live record" in got["reason"]
+            ok = ok and want in got.get("reason", "")
             return ok, got.get("reason", got)
+
+        # Rule: verify_after_start refuses an expired record after the start.
+        def rule_verify_after_start_refuses_an_expired_record():
+            got = verify_after_start_case(expires="1")
+            want = "the server has no live record for the agent after the start"
+            ok = not got["ok"] and got.get("kind") == "Failure"
+            ok = ok and want in got.get("reason", "")
+            return ok, got.get("reason", got)
+
+        # Rule: verify_after_start refuses another agent's record after the start.
+        def rule_verify_after_start_refuses_another_agents_record():
+            got = verify_after_start_case(path="/spire/agent/join_token/OTHER")
+            want = "the server has no live record for the agent after the start"
+            ok = not got["ok"] and got.get("kind") == "Failure"
+            ok = ok and want in got.get("reason", "")
+            return ok, got.get("reason", got)
+
+        # Rule: verify_after_start refuses another expected agent ID.
+        def rule_verify_after_start_refuses_another_expected_agent_id():
+            other = "spiffe://" + td + "/spire/agent/join_token/OTHER"
+            got = verify_after_start_case(expect_agent_id=other)
+            want = "the agent's identity after the start is not the expected one"
+            ok = not got["ok"] and got.get("kind") == "Failure"
+            ok = ok and want in got.get("reason", "")
+            return ok, got.get("reason", got)
+
+        # Rule: verify_after_start refuses an expired local certificate after the start.
+        def rule_verify_after_start_refuses_an_expired_local_certificate():
+            got = verify_after_start_case(fake_agent="expired")
+            want = "the agent's identity after the start is not the expected one"
+            ok = not got["ok"] and got.get("kind") == "Failure"
+            ok = ok and want in got.get("reason", "")
+            return ok, got.get("reason", got)
+
+        # Rule: verify_after_start accepts a good start.
+        def rule_verify_after_start_accepts_a_good_start():
+            got = verify_after_start_case()
+            return got["ok"] is True, got
 
         # Rule: workload_svid_ok accepts only the configured workload ID.
         def rule_workload_svid_ok_requires_the_workload_id():
@@ -1352,8 +1464,6 @@ try:
             ("status_banned_record_is_fail", rule_status_banned_record_is_fail),
             ("status_missing_bundle_for_pinned_config_is_attention",
              rule_status_missing_bundle_for_pinned_config_is_attention),
-            ("status_failing_healthcheck_is_fail_and_attention",
-             rule_status_failing_healthcheck_is_fail_and_attention),
             ("status_missing_server_record_is_fail", rule_status_missing_server_record_is_fail),
             ("status_record_behind_valid_svid_is_attention",
              rule_status_record_behind_valid_svid_is_attention),
@@ -1379,10 +1489,20 @@ try:
             ("lock_refuses_a_symlinked_lock_file", rule_lock_refuses_a_symlinked_lock_file),
             ("lock_refuses_a_lock_file_owned_by_another_account",
              rule_lock_refuses_a_lock_file_owned_by_another_account),
+            ("pin_refuses_a_group_writable_lock_directory",
+             rule_pin_refuses_a_group_writable_lock_directory),
+            ("refresh_refuses_a_group_writable_lock_directory",
+             rule_refresh_refuses_a_group_writable_lock_directory),
+            ("pin_refuses_a_world_writable_lock_directory",
+             rule_pin_refuses_a_world_writable_lock_directory),
+            ("refresh_refuses_a_world_writable_lock_directory",
+             rule_refresh_refuses_a_world_writable_lock_directory),
             ("pin_refuses_an_inactive_agent", rule_pin_refuses_an_inactive_agent),
             ("pin_refuses_an_invalid_local_state", rule_pin_refuses_an_invalid_local_state),
             ("pin_refuses_without_an_unbanned_record",
              rule_pin_refuses_without_an_unbanned_record),
+            ("pin_refuses_a_banned_record", rule_pin_refuses_a_banned_record),
+            ("pin_refuses_another_agents_record", rule_pin_refuses_another_agents_record),
             ("pin_refuses_a_failing_healthcheck", rule_pin_refuses_a_failing_healthcheck),
             ("recover_refuses_unreadable_local_state",
              rule_recover_refuses_unreadable_local_state),
@@ -1395,6 +1515,16 @@ try:
              rule_recover_refuses_an_existing_backup_directory),
             ("verify_after_start_refuses_a_banned_record",
              rule_verify_after_start_refuses_a_banned_record),
+            ("verify_after_start_refuses_an_expired_record",
+             rule_verify_after_start_refuses_an_expired_record),
+            ("verify_after_start_refuses_another_agents_record",
+             rule_verify_after_start_refuses_another_agents_record),
+            ("verify_after_start_refuses_another_expected_agent_id",
+             rule_verify_after_start_refuses_another_expected_agent_id),
+            ("verify_after_start_refuses_an_expired_local_certificate",
+             rule_verify_after_start_refuses_an_expired_local_certificate),
+            ("verify_after_start_accepts_a_good_start",
+             rule_verify_after_start_accepts_a_good_start),
             ("workload_svid_ok_requires_the_workload_id",
              rule_workload_svid_ok_requires_the_workload_id),
             ("restore_config_checks_its_readback", rule_restore_config_checks_readback),
