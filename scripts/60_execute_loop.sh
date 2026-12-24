@@ -71,7 +71,9 @@ Required environment variables:
 
 Optional environment variables:
   WORKDIR_BASE   Base directory for per-run output workdirs; without it, a
-                 workdir is made as execution-loop-* in $TMPDIR, or in /tmp
+                 workdir is made as execution-loop-* in $TMPDIR, or in /tmp.
+                 A base directory that another account can change is
+                 refused; members of its group are trusted
   AGS_RESOLVE    Optional curl --resolve value for AGS
   ES_RESOLVE     Optional curl --resolve value for ES
   FETCH_RESULT   Set to 1 to fetch GET /v1/executions/{run_id}/result after terminal success
@@ -461,9 +463,7 @@ if [[ -z "${WORKDIR_BASE:-}" ]]; then
   WORKDIR_BASE="${TMPDIR:-/tmp}"
   workdir_name="execution-loop-${workdir_name}"
 fi
-mkdir -p -- "${WORKDIR_BASE}"
-# mktemp makes a new directory with mode 0700, whatever the umask.
-WORKDIR="$(mktemp -d "${WORKDIR_BASE%/}/${workdir_name}-XXXXXX")"
+WORKDIR="$(client_make_output_folder_or_die "internal" "${WORKDIR_BASE}" "${workdir_name}")"
 
 SUMMARY_PATH="${WORKDIR}/summary.json"
 INPUT_COPY_PATH="${WORKDIR}/input.json"

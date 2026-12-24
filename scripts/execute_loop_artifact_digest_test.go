@@ -147,7 +147,12 @@ type clientStubWorkspace struct {
 
 func newClientStubWorkspace(t *testing.T) clientStubWorkspace {
 	t.Helper()
-	dir := t.TempDir()
+	// The helpers print the real path of what they make, and macOS puts
+	// temporary folders behind a link.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	ws := clientStubWorkspace{dir: dir, bin: filepath.Join(dir, "bin"), log: filepath.Join(dir, "curl-requests.jsonl")}
 	if err := os.Mkdir(ws.bin, 0o700); err != nil {
 		t.Fatal(err)

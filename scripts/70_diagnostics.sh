@@ -34,7 +34,9 @@ Options:
   --run-id <run_id>     Collect post-submit diagnostics through the public ES lifecycle path
   --output-dir <path>   Base directory for created bundles; without it, and
                         without DIAGNOSTICS_OUTPUT_DIR, a bundle is made as
-                        client-diagnostics-* in $TMPDIR, or in /tmp
+                        client-diagnostics-* in $TMPDIR, or in /tmp. A base
+                        directory that another account can change is refused;
+                        members of its group are trusted
   -h, --help            Show this help
 
 Notes:
@@ -593,9 +595,7 @@ if [[ -z "${OUTPUT_DIR_BASE}" ]]; then
   OUTPUT_DIR_BASE="${TMPDIR:-/tmp}"
   bundle_name="client-diagnostics-${bundle_name}"
 fi
-mkdir -p -- "${OUTPUT_DIR_BASE}"
-# mktemp makes a new directory with mode 0700, whatever the umask.
-BUNDLE_DIR="$(mktemp -d "${OUTPUT_DIR_BASE%/}/${bundle_name}-${timestamp}-XXXXXX")"
+BUNDLE_DIR="$(client_make_output_folder_or_die "diagnostics" "${OUTPUT_DIR_BASE}" "${bundle_name}-${timestamp}")"
 SUMMARY_PATH="${BUNDLE_DIR}/summary.txt"
 COMPONENTS_PATH="${BUNDLE_DIR}/components.tsv"
 BUNDLE_JSON_PATH="${BUNDLE_DIR}/bundle.json"

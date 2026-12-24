@@ -671,3 +671,53 @@ client_validate_run_id_or_die() {
     exit 1
   fi
 }
+
+# client_make_output_folder_or_die PHASE BASE NAME prints the path of a new
+# folder in BASE: NAME and six random characters, mode 0700. It makes BASE when
+# it is missing, for the caller alone.
+#
+# The folder's own mode is not enough: whoever can change BASE, or a folder
+# above it, can put another folder in its place while the helper runs, and the
+# helper sends requests from it. So each of these folders must belong to the
+# caller, to root or to the user who ran sudo, and may be writable by every
+# account only when it is sticky, as /tmp is. A folder's group is trusted: with
+# umask 002, folders are writable by it.
+client_make_output_folder_or_die() {
+  local phase=$1
+  local base=$2
+  local name=$3
+  local checked
+
+  (umask 077 && mkdir -p -- "${base}") || exit 1
+  # The answer is BASE's real path with a slash at the end: a link on the way
+  # that somebody changes later leads nowhere else.
+  if ! checked="$(python3 -I - "${base}" <<'PY'
+import os
+import stat
+import sys
+
+base = path = os.path.realpath(sys.argv[1])
+trusted = {0, os.geteuid()}
+if os.environ.get("SUDO_UID", "").isdigit():
+    trusted.add(int(os.environ["SUDO_UID"]))
+while True:
+    info = os.stat(path)
+    problem = ""
+    if info.st_uid not in trusted:
+        problem = f"belongs to another account (uid {info.st_uid})"
+    elif info.st_mode & stat.S_IWOTH and not info.st_mode & stat.S_ISVTX:
+        problem = "can be changed by every account"
+    if problem:
+        print(f"the output folder {base} is refused: {path} {problem}")
+        sys.exit(1)
+    if path == "/":
+        break
+    path = os.path.dirname(path)
+print(os.path.join(base, ""))
+PY
+  )"; then
+    client_report_local_failure "${phase}" "$(client_category_input)" "${checked:-cannot check the output folder ${base}}" "Name an output folder that only you can change, then retry."
+    exit 1
+  fi
+  mktemp -d "${checked}${name}-XXXXXX"
+}

@@ -1,10 +1,13 @@
 package scripts_test
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -20,6 +23,8 @@ type clientOutputFolder struct {
 	name   string
 	line   string
 	file   string
+	// help is what --help says about the folder, besides where it is made.
+	help []string
 }
 
 var clientOutputFolders = []clientOutputFolder{
@@ -33,6 +38,7 @@ var clientOutputFolders = []clientOutputFolder{
 		name:   "digest-run",
 		line:   "workdir=",
 		file:   "summary.json",
+		help:   []string{"WORKDIR_BASE Base directory for per-run output workdirs; without it, a workdir is made as "},
 	},
 	{
 		script: "scripts/70_diagnostics.sh",
@@ -42,6 +48,10 @@ var clientOutputFolders = []clientOutputFolder{
 		name:   "input",
 		line:   "bundle_dir=",
 		file:   "summary.txt",
+		help: []string{
+			"--output-dir <path> Base directory for created bundles; without it, and without DIAGNOSTICS_OUTPUT_DIR, a bundle is made as ",
+			"A bundle is a new directory that only the caller can open.",
+		},
 	},
 }
 
@@ -106,9 +116,9 @@ func TestClientHelpersMakeAPrivateOutputFolderForEachRun(t *testing.T) {
 					prefix: tool.prefix,
 				},
 				{
-					name: "in a temporary folder with a slash at the end",
+					name: "in a temporary folder with two slashes at the start and one at the end",
 					extra: func(ws clientStubWorkspace) (map[string]string, string) {
-						return map[string]string{"TMPDIR": ws.dir + "/"}, ws.dir
+						return map[string]string{"TMPDIR": "/" + ws.dir + "/"}, ws.dir
 					},
 					prefix: tool.prefix,
 				},
@@ -125,6 +135,11 @@ func TestClientHelpersMakeAPrivateOutputFolderForEachRun(t *testing.T) {
 					extra, parent := tc.extra(ws)
 					bash := openUmaskBash(t, ws)
 					first := tool.made(t, ws.run(t, bash, tool.script, tool.args(t), extra), parent, tc.prefix)
+					for dir := parent; dir != ws.dir; dir = filepath.Dir(dir) {
+						if info, err := os.Lstat(dir); err != nil || info.Mode() != os.ModeDir|0o700 {
+							t.Errorf("%s was made with mode %v (%v), want a folder with mode 0700", dir, info.Mode(), err)
+						}
+					}
 					second := tool.made(t, ws.run(t, bash, tool.script, tool.args(t), extra), parent, tc.prefix)
 					if first == second {
 						t.Errorf("two runs both made %s", first)
@@ -158,6 +173,119 @@ func TestDiagnosticsOutputDirOptionNamesTheBundlesParent(t *testing.T) {
 	tool.made(t, run, parent, "")
 	if _, err := os.Lstat(filepath.Join(ws.dir, "setting")); !os.IsNotExist(err) {
 		t.Errorf("--output-dir did not take the place of %s: %v", tool.base, err)
+	}
+}
+
+// A helper sends requests from its folder, so it makes none where another
+// account could put a different folder in its place.
+func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
+	const everyone, other = "can be changed by every account", "belongs to another account (uid 65534)"
+	for _, tool := range clientOutputFolders {
+		t.Run(filepath.Base(tool.script), func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				// mode is the mode of the folder "shared", and owner its
+				// owner, when it is not the caller.
+				mode  uint32
+				owner int
+				// base is the named folder, from the workspace on.
+				base string
+				// setting names the folder; the helper's own is the default.
+				setting string
+				// problem is what the refusal says about "shared"; with
+				// none, the helper goes on.
+				problem string
+			}{
+				{name: "one that every account can write", mode: 0o777, base: "shared", problem: everyone},
+				{name: "one below it", mode: 0o777, base: "shared/mine", problem: everyone},
+				{name: "a link to one", mode: 0o777, base: "link", problem: everyone},
+				{name: "the temporary folder", mode: 0o777, base: "shared", setting: "TMPDIR", problem: everyone},
+				{name: "one of the caller's that is sticky", mode: 0o1777, base: "shared"},
+				{name: "one that its group can write", mode: 0o770, base: "shared"},
+				{name: "one of another account", mode: 0o755, owner: remoteAlphaOutputDirOtherAccount, base: "shared/mine", problem: other},
+				{name: "a sticky one of another account", mode: 0o1777, owner: remoteAlphaOutputDirOtherAccount, base: "shared", problem: other},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ws := newClientStubWorkspace(t)
+					shared, mine := filepath.Join(ws.dir, "shared"), filepath.Join(ws.dir, "shared", "mine")
+					for _, dir := range []string{shared, mine} {
+						if err := os.Mkdir(dir, 0o700); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := errors.Join(os.Symlink(mine, filepath.Join(ws.dir, "link")), syscall.Chmod(shared, tc.mode)); err != nil {
+						t.Fatal(err)
+					}
+					if tc.owner != 0 {
+						remoteAlphaOutputDirGive(t, shared, tc.owner, fmt.Sprintf("%04o", tc.mode))
+					}
+					setting := tc.setting
+					if setting == "" {
+						setting = tool.base
+					}
+					base := filepath.Join(ws.dir, tc.base)
+					run := ws.run(t, "bash", tool.script, tool.args(t), map[string]string{setting: base})
+					if tc.problem == "" {
+						tool.made(t, run, base, "")
+						return
+					}
+					want := " is refused: " + shared + " " + tc.problem + "\nnext: Name an output folder that only you can change, then retry.\n"
+					if run.exitCode != 1 || !strings.HasSuffix(run.output, want) || len(run.calls) != 0 {
+						t.Errorf("exit code %d after requests %v, want a refusal that ends with %q and no request:\n%s", run.exitCode, stubCallPaths(run.calls), want, run.output)
+					}
+					requireEmptyDir(t, mine)
+					if entries, err := os.ReadDir(shared); err != nil || len(entries) != 1 {
+						t.Errorf("%s holds %v (%v), want nothing new", shared, entries, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// The folders of the user who ran sudo are as good as root's.
+func TestClientOutputFolderMayBelongToTheUserWhoRanSudo(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	theirs := filepath.Join(dir, "theirs")
+	if err := errors.Join(os.Mkdir(theirs, 0o700), os.Mkdir(filepath.Join(theirs, "mine"), 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	remoteAlphaOutputDirGive(t, theirs, remoteAlphaOutputDirOtherAccount, "0755")
+	for id, want := range map[string]string{"": "refused", "1234": "refused", "65534": "made"} {
+		t.Setenv("SUDO_UID", id)
+		output, err := runClientFailuresFunction(t, "client_make_output_folder_or_die", "test", filepath.Join(theirs, "mine"), "run")
+		got := "refused"
+		if err == nil && filepath.Dir(output) == filepath.Join(theirs, "mine") {
+			got = "made"
+		}
+		if got != want {
+			t.Errorf("SUDO_UID %q: %s, want %s: %v\n%s", id, got, want, err, output)
+		}
+	}
+}
+
+// A link is followed once: the helper prints and uses the path behind it. A
+// name may start with a dash or end with a newline, and an empty SUDO_UID
+// names nobody.
+func TestClientOutputFolderIsNamedByItsRealPath(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(os.Mkdir(filepath.Join(dir, "real"), 0o700), os.Symlink("real", filepath.Join(dir, "link"))); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BASE_PARENT", dir)
+	t.Setenv("SUDO_UID", "")
+	for base, want := range map[string]string{"link": "real", "link/../below": "below", "-dash": "-dash", "newline\n": "newline\n", ".": "."} {
+		t.Setenv("BASE", base)
+		output, err := runClientFailuresFunction(t, "eval", `cd "$BASE_PARENT" && client_make_output_folder_or_die test "$BASE" run`)
+		if err != nil || filepath.Dir(output) != filepath.Join(dir, want) {
+			t.Errorf("in %q it made %q (%v), want a folder in %q", base, output, err, want)
+		}
 	}
 }
 
@@ -236,15 +364,17 @@ exec mktemp "$@"
 }
 
 func TestClientOutputFolderDocs(t *testing.T) {
-	doc := compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md"))
+	assertContainsAll(t, "implementation.md on the helpers' output folders",
+		compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md")),
+		"- two of these helpers keep their output in a folder that each run makes new, with mode `0700`: `scripts/60_execute_loop.sh` makes `execution-loop-*` in `$TMPDIR` (or `/tmp`), and `scripts/70_diagnostics.sh` makes `client-diagnostics-*` in `$TMPDIR` (or `/tmp`).",
+		"With `WORKDIR_BASE`, and with `--output-dir` or `DIAGNOSTICS_OUTPUT_DIR`, they make it in the folder named there, which they make with mode `0700` when it is missing.",
+		"They refuse that folder, or `$TMPDIR`, before their first request when it or a folder above it belongs to an account other than the caller, root or the user who ran sudo, or can be written by every account and is not sticky. Members of its group are trusted.",
+		"They print the new folder's real path as `workdir=` and `bundle_dir=`.",
+	)
 	for _, tool := range clientOutputFolders {
-		want := "`" + tool.script + "` makes `" + tool.prefix + "*` in `$TMPDIR` (or `/tmp`)"
-		if !strings.Contains(doc, want) {
-			t.Errorf("implementation.md does not say %q", want)
-		}
 		ws := newClientStubWorkspace(t)
-		if help := ws.run(t, "bash", tool.script, []string{"--help"}, nil); !strings.Contains(help.output, tool.prefix+"* in $TMPDIR, or in /tmp") || !strings.Contains(help.output, tool.base) {
-			t.Errorf("%s --help does not say where the folder is made:\n%s", tool.script, help.output)
-		}
+		help := compactText(ws.run(t, "bash", tool.script, []string{"--help"}, nil).output)
+		assertContainsAll(t, tool.script+" --help", help, append(tool.help,
+			tool.prefix+"* in $TMPDIR, or in /tmp. A base directory that another account can change is refused; members of its group are trusted")...)
 	}
 }
