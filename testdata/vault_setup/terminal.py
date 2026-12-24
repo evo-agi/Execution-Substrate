@@ -102,6 +102,20 @@ def stranger(module):
             return work(vault, *arguments)
 
         setattr(module, name, with_stranger)
+def vanishing(module):
+    """VANISHING=FILE removes this file when the tool has its name from the
+    folder and has not looked at it yet. Vault does that with files of its own."""
+    path = os.environ.get("VANISHING")
+    if path:
+        walk = module.os.walk
+
+        def with_vanishing(top):
+            for folder, folders, files in walk(top):
+                if path in [os.path.join(folder, name) for name in files]:
+                    os.unlink(path)
+                yield folder, folders, files
+
+        module.os.walk = with_vanishing
 
 
 def tool():
@@ -113,6 +127,7 @@ def tool():
     add_group_member(module)
     cut_off(module)
     stranger(module)
+    vanishing(module)
     return module.main(ARGUMENTS, module.Layout(**json.loads(LAYOUT)))
 
 
