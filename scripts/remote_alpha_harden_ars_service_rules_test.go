@@ -698,6 +698,7 @@ remote_alpha_ars_hardening_expected_service_group=%q
 remote_alpha_ars_hardening_expected_binary_path=%q
 remote_alpha_ars_hardening_expected_config_path=%q
 remote_alpha_ars_hardening_expected_healthcheck_env_path=%q
+remote_alpha_ars_hardening_expected_user_identity_lock_path=%q
 remote_alpha_ars_hardening_expected_service_unit_path=%q
 remote_alpha_ars_hardening_expected_service_dropin_dir=%q
 remote_alpha_ars_hardening_expected_service_dropin_path=%q
@@ -708,7 +709,7 @@ remote_alpha_ars_hardening_expected_bind_address=%q
 remote_alpha_ars_hardening_expected_port=%q
 remote_alpha_ars_hardening_expected_storage_root_dir=%q
 remote_alpha_ars_hardening_expected_storage_index_file=%q
-`, f.serviceUser, f.serviceUser, f.serviceGroup, f.arsBinary, f.configPath, f.healthEnvPath, f.unitPath,
+`, f.serviceUser, f.serviceUser, f.serviceGroup, f.arsBinary, f.configPath, f.healthEnvPath, serviceConfigLockPath(f.configPath), f.unitPath,
 		f.dropinDir, f.dropinPath, f.sourceTLSDir, f.tlsDir, f.agsConfigPath, "127.0.0.1",
 		strconv.Itoa(f.arsPort), f.storageRoot, f.indexFile)
 }
@@ -1074,6 +1075,12 @@ func arsARSHardeningRulesRequireArgPair(t *testing.T, call []string, flag, want 
 	if !arsARSHardeningRulesCallAfterFlag(call, flag, want) {
 		t.Fatalf("call %v has %s=%q, want %q", call, flag, arsARSHardeningRulesValueAfter(call, flag), want)
 	}
+}
+
+func requireARSHardeningRulesCurlTimeLimits(t *testing.T, call []string) {
+	t.Helper()
+	arsARSHardeningRulesRequireArgPair(t, call, "--connect-timeout", "5")
+	arsARSHardeningRulesRequireArgPair(t, call, "--max-time", "20")
 }
 
 func arsARSHardeningRulesReadReachable(t *testing.T, path string) string {
@@ -1722,6 +1729,7 @@ func TestRemoteAlphaARSHardeningRulesHealthProbePassesMTLSAndResolve(t *testing.
 			arsARSHardeningRulesRequireArgPair(t, call, "--cacert", caPath)
 			arsARSHardeningRulesRequireArgPair(t, call, "--cert", certPath)
 			arsARSHardeningRulesRequireArgPair(t, call, "--key", keyPath)
+			requireARSHardeningRulesCurlTimeLimits(t, call)
 			writeOut := arsARSHardeningRulesValueAfter(call, "--write-out")
 			if !strings.Contains(writeOut, "%{http_code}") || !strings.HasPrefix(writeOut, "\\n") {
 				t.Fatalf("health probe write-out %q", writeOut)
@@ -1903,6 +1911,7 @@ func TestRemoteAlphaARSHardeningRulesPublishProbeRequiresPublishedTrueAndReports
 			arsARSHardeningRulesRequireArgPair(t, call, "--cacert", caPath)
 			arsARSHardeningRulesRequireArgPair(t, call, "--cert", certPath)
 			arsARSHardeningRulesRequireArgPair(t, call, "--key", keyPath)
+			requireARSHardeningRulesCurlTimeLimits(t, call)
 			arsARSHardeningRulesRequireArgPair(t, call, "--header", "content-type: application/json")
 			arsARSHardeningRulesRequireArgPair(t, call, "--data", "@"+requestPath)
 			if got := arsARSHardeningRulesValueIndex(call, publishURL); got < 0 {
@@ -2281,17 +2290,26 @@ func arsARSHardeningRulesOtherOwnerParent(t *testing.T) string {
 		return parent
 	}
 	dir := t.TempDir()
-	for parent := filepath.Dir(dir); parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
+	for parent := filepath.Dir(dir); ; parent = filepath.Dir(parent) {
 		info, err := os.Stat(parent)
 		if err != nil {
+			if parent == filepath.Dir(parent) {
+				break
+			}
 			continue
 		}
 		sys, ok := info.Sys().(*syscall.Stat_t)
 		if !ok {
+			if parent == filepath.Dir(parent) {
+				break
+			}
 			continue
 		}
 		if int(sys.Uid) != os.Geteuid() && info.Mode().Perm()&0o022 == 0 && info.Mode().Perm()&0o111 != 0 {
 			return parent
+		}
+		if parent == filepath.Dir(parent) {
+			break
 		}
 	}
 	t.Fatalf("no parent directory owned by another account was found above %s", dir)
@@ -4636,21 +4654,19 @@ remote_alpha_ars_hardening_prepare_tls_material %q
 		t.Fatalf("client CA bytes %q", got)
 	}
 	arsARSHardeningRulesRequireUnixMode(t, f.tlsDir, 0o710)
-	arsARSHardeningRulesRequireUnixMode(t, f.tlsCertPath, 0o640)
-	arsARSHardeningRulesRequireUnixMode(t, f.tlsKeyPath, 0o640)
-	arsARSHardeningRulesRequireUnixMode(t, f.tlsClientCAPath, 0o640)
+	arsARSHardeningRulesRequireModeAndGID(t, f.tlsCertPath, 0o640, f.serviceGID)
+	arsARSHardeningRulesRequireModeAndGID(t, f.tlsKeyPath, 0o640, f.serviceGID)
+	arsARSHardeningRulesRequireModeAndGID(t, f.tlsClientCAPath, 0o640, f.serviceGID)
+	requireFolderHolds(t, f.tlsDir, "ars-server-cert.pem", "ars-server-key.pem", "runtime-ca.pem")
 	chownCalls := findARSHardeningRulesCalls(arsARSHardeningRulesLogCalls(t, f), "chown")
-	seen := map[string]bool{}
+	want := []string{"chown", "root:ars", f.tlsDir}
 	for _, call := range chownCalls {
-		if len(call) != 3 || call[1] != "root:ars" {
-			t.Fatalf("chown call %v", call)
+		if !reflect.DeepEqual(call, want) {
+			t.Fatalf("chown call %v, want %v", call, want)
 		}
-		seen[call[2]] = true
 	}
-	for _, path := range []string{f.tlsDir, f.tlsCertPath, f.tlsKeyPath, f.tlsClientCAPath} {
-		if !seen[path] {
-			t.Fatalf("TLS path %s was not chowned: %v", path, chownCalls)
-		}
+	if len(chownCalls) != 2 {
+		t.Fatalf("chown calls %v, want two calls for the TLS folder", chownCalls)
 	}
 }
 
@@ -4698,11 +4714,13 @@ remote_alpha_ars_hardening_rewrite_config
 		t.Fatalf("storage.root_dir %q", got)
 	}
 	requireARSHardeningRulesNoPath(t, f.configPath+".tmp")
-	arsARSHardeningRulesRequireUnixMode(t, f.configPath, 0o640)
-	chownCalls := findARSHardeningRulesCalls(arsARSHardeningRulesLogCalls(t, f), "chown")
-	want := []string{"chown", "root:ars", f.configPath}
-	if len(chownCalls) != 1 || !reflect.DeepEqual(chownCalls[0], want) {
-		t.Fatalf("chown calls %v, want %v", chownCalls, want)
+	arsARSHardeningRulesRequireModeAndGID(t, f.configPath, 0o640, f.serviceGID)
+	left, err := filepath.Glob(filepath.Join(filepath.Dir(f.configPath), ".ars.json.*.tmp"))
+	if err != nil {
+		t.Fatalf("glob config temp: %v", err)
+	}
+	if len(left) != 0 {
+		t.Fatalf("leftover config temp files %v", left)
 	}
 }
 
@@ -4722,4 +4740,158 @@ func TestRemoteAlphaARSHardeningRulesServiceMetaReadsAllSystemctlProperties(t *t
 	assertJSONPathEquals(t, meta, "fragment_path", f.unitPath)
 	assertJSONPathEquals(t, meta, "exec_start", arsARSHardeningRulesDefaultExecStart(f.arsBinary, f.configPath))
 	assertJSONPathEquals(t, meta, "sub_state", "running")
+}
+
+func TestRemoteAlphaARSHardeningRulesUnknownGroupStopsAndKeepsOldFiles(t *testing.T) {
+	t.Parallel()
+	for _, step := range []string{"prepare tls", "rewrite config"} {
+		step := step
+		t.Run(step, func(t *testing.T) {
+			t.Parallel()
+			f := newARSHardeningRulesFixture(t)
+			if err := os.MkdirAll(f.tlsDir, 0o710); err != nil {
+				t.Fatalf("mkdir tls dir: %v", err)
+			}
+			arsARSHardeningRulesMustChmod(t, f.tlsDir, 0o710)
+			writeHardeningRulesFileWithGroup(t, f.tlsCertPath, "OLD-CERT\n", 0o640, f.serviceGID)
+			writeHardeningRulesFileWithGroup(t, f.tlsKeyPath, "OLD-KEY\n", 0o640, f.serviceGID)
+			writeHardeningRulesFileWithGroup(t, f.tlsClientCAPath, "OLD-CA\n", 0o640, f.serviceGID)
+			paths := []string{f.configPath, f.tlsCertPath, f.tlsKeyPath, f.tlsClientCAPath}
+			before := snapshotARSHardeningRulesPaths(t, paths...)
+			writeExecutable(t, f.fakeBin, "getent", "#!/bin/sh\nexit 2\n")
+			var body string
+			var target string
+			if step == "prepare tls" {
+				target = f.tlsCertPath
+				body = fmt.Sprintf(`
+REMOTE_ALPHA_SERVICE_USER=ars
+REMOTE_ALPHA_SERVICE_GROUP=ars
+REMOTE_ALPHA_TLS_DIR=%q
+REMOTE_ALPHA_TLS_CERT_PATH=%q
+REMOTE_ALPHA_TLS_KEY_PATH=%q
+REMOTE_ALPHA_TLS_CLIENT_CA_PATH=%q
+remote_alpha_ars_hardening_prepare_tls_material %q || exit $?
+`, f.tlsDir, f.tlsCertPath, f.tlsKeyPath, f.tlsClientCAPath, f.configPath)
+			} else {
+				target = f.configPath
+				body = fmt.Sprintf(`
+REMOTE_ALPHA_SERVICE_USER=ars
+REMOTE_ALPHA_SERVICE_GROUP=ars
+REMOTE_ALPHA_CONFIG_PATH=%q
+REMOTE_ALPHA_TLS_CERT_PATH=%q
+REMOTE_ALPHA_TLS_KEY_PATH=%q
+REMOTE_ALPHA_TLS_CLIENT_CA_PATH=%q
+remote_alpha_ars_hardening_rewrite_config || exit $?
+`, f.configPath, f.tlsCertPath, f.tlsKeyPath, f.tlsClientCAPath)
+			}
+			output, err := f.runARSHardeningRulesShell(t, nil, body)
+			requireARSHardeningRulesExitCode(t, err, 1)
+			phrase := "remote alpha service file: the group for " + target +
+				" does not exist or has no numeric ID; the file was not changed"
+			requireARSHardeningRulesRefusalOnce(t, output, phrase)
+			if strings.Contains(output, "Traceback") {
+				t.Fatalf("refusal printed a Python traceback:\n%s", output)
+			}
+			requireARSHardeningRulesSameSnapshots(t, before, snapshotARSHardeningRulesPaths(t, paths...))
+			for _, dir := range []string{f.tlsDir, filepath.Dir(f.configPath)} {
+				left, err := filepath.Glob(filepath.Join(dir, ".*.tmp"))
+				if err != nil {
+					t.Fatalf("glob %s: %v", dir, err)
+				}
+				if len(left) != 0 {
+					t.Fatalf("temp files left in %s: %v", dir, left)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaARSHardeningRulesMainStopsWhenFileWriteFails(t *testing.T) {
+	t.Parallel()
+	rows := []struct {
+		name      string
+		target    func(f arsARSHardeningRulesFixture) string
+		rewritten func(f arsARSHardeningRulesFixture) []string
+	}{
+		{"tls cert", func(f arsARSHardeningRulesFixture) string { return f.tlsCertPath },
+			func(arsARSHardeningRulesFixture) []string { return nil }},
+		{"tls key", func(f arsARSHardeningRulesFixture) string { return f.tlsKeyPath },
+			func(f arsARSHardeningRulesFixture) []string { return []string{f.tlsCertPath} }},
+		{"tls ca", func(f arsARSHardeningRulesFixture) string { return f.tlsClientCAPath },
+			func(f arsARSHardeningRulesFixture) []string { return []string{f.tlsCertPath, f.tlsKeyPath} }},
+		{"config", func(f arsARSHardeningRulesFixture) string { return f.configPath },
+			func(f arsARSHardeningRulesFixture) []string {
+				return []string{f.tlsCertPath, f.tlsKeyPath, f.tlsClientCAPath}
+			}},
+	}
+	for _, row := range rows {
+		row := row
+		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
+			f := newARSHardeningRulesFixture(t)
+			if err := os.MkdirAll(f.tlsDir, 0o710); err != nil {
+				t.Fatalf("mkdir tls dir: %v", err)
+			}
+			arsARSHardeningRulesMustChmod(t, f.tlsDir, 0o710)
+			writeHardeningRulesFileWithGroup(t, f.tlsCertPath, "OLD-CERT\n", 0o640, f.serviceGID)
+			writeHardeningRulesFileWithGroup(t, f.tlsKeyPath, "OLD-KEY\n", 0o640, f.serviceGID)
+			writeHardeningRulesFileWithGroup(t, f.tlsClientCAPath, "OLD-CA\n", 0o640, f.serviceGID)
+			target := row.target(f)
+			writeHardeningRulesWriteFailPython(t, f.fakeBin, target, f.serviceGID)
+			want := snapshotARSHardeningRulesFixtureHost(t, f)
+			newBodies := map[string]string{
+				f.tlsCertPath:     "ARS-SOURCE-CERT-MARKER\n",
+				f.tlsKeyPath:      "ARS-SOURCE-KEY-SECRET-MARKER\n",
+				f.tlsClientCAPath: "ARS-SOURCE-CA-MARKER\n",
+			}
+			for _, path := range row.rewritten(f) {
+				state := want[path].State
+				state.bytes = newBodies[path]
+				want[path] = arsARSHardeningRulesSnap{Exists: true, State: state}
+			}
+			output, err := f.runARSHardeningRulesMain(t, nil, "--summary-path", f.summaryPath)
+			requireARSHardeningRulesExitCode(t, err, 1)
+			phrase := "remote alpha service file: cannot write " + target + ":"
+			requireARSHardeningRulesRefusalOnce(t, output, phrase)
+			requireARSHardeningRulesRefusalOnce(t, output, "the file was not changed")
+			if lines := strings.Split(strings.TrimSpace(output), "\n"); len(lines) != 1 {
+				t.Fatalf("main output has %d lines, want only the write refusal:\n%s", len(lines), output)
+			}
+			if strings.Contains(output, "Traceback") {
+				t.Fatalf("refusal printed a Python traceback:\n%s", output)
+			}
+			requireARSHardeningRulesSameSnapshots(t, want, snapshotARSHardeningRulesFixtureHost(t, f))
+			requireARSHardeningRulesNoPath(t, f.summaryPath)
+			requireARSHardeningRulesNoPath(t, f.dropinPath)
+			arsARSHardeningRulesRequireNoSystemctlMutation(t, arsARSHardeningRulesLogCalls(t, f))
+			arsARSHardeningRulesRequireEmptyDir(t, f.runTmpDir)
+			for _, dir := range []string{f.tlsDir, filepath.Dir(f.configPath)} {
+				left, err := filepath.Glob(filepath.Join(dir, ".*.tmp"))
+				if err != nil {
+					t.Fatalf("glob %s: %v", dir, err)
+				}
+				if len(left) != 0 {
+					t.Fatalf("temp files left in %s: %v", dir, left)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaARSHardeningRulesLockRefusalChangesNothing(t *testing.T) {
+	t.Parallel()
+	f := newARSHardeningRulesFixture(t)
+	lock := serviceConfigLockPath(f.configPath)
+	holdServiceConfigLock(t, lock, syscall.LOCK_EX)
+	before := snapshotARSHardeningRulesFixtureHost(t, f)
+	output, err := f.runARSHardeningRulesMain(t, nil, "--summary-path", f.summaryPath)
+	requireARSHardeningRulesExitCode(t, err, 1)
+	if output != serviceConfigLockBusy(lock) {
+		t.Fatalf("lock refusal output %q, want %q", output, serviceConfigLockBusy(lock))
+	}
+	requireARSHardeningRulesSameSnapshots(t, before, snapshotARSHardeningRulesFixtureHost(t, f))
+	requireARSHardeningRulesNoPath(t, f.summaryPath)
+	calls := arsARSHardeningRulesLogCalls(t, f)
+	requireARSHardeningRulesNoCalls(t, calls, "systemctl", "getent", "groupadd", "useradd", "chown", "chmod", "curl", "stat")
+	arsARSHardeningRulesRequireEmptyDir(t, f.runTmpDir)
 }

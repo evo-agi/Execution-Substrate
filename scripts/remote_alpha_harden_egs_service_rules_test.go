@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -345,8 +346,9 @@ func TestRemoteAlphaEGSHardeningRulesParseArgsUsageAndExitCodes(t *testing.T) {
 		requireEGSHardeningRulesContains(t, "help output", helpOutput, want)
 	}
 
+	summaryPath := filepath.Join(t.TempDir(), "egs-rules-summary.json")
 	pathOutput, pathCode := runEGSHardeningRulesHelper(t, env, strings.Join([]string{
-		"remote_alpha_egs_hardening_parse_args --summary-path /tmp/egs-rules-summary.json",
+		fmt.Sprintf("remote_alpha_egs_hardening_parse_args --summary-path %q", summaryPath),
 		`printf '%s\n' "${REMOTE_ALPHA_SUMMARY_PATH}"`,
 		`printf '%s\n' "${REMOTE_ALPHA_SUMMARY_DIR}"`,
 	}, "\n"))
@@ -354,7 +356,7 @@ func TestRemoteAlphaEGSHardeningRulesParseArgsUsageAndExitCodes(t *testing.T) {
 		t.Fatalf("--summary-path exited %d:\n%s", pathCode, pathOutput)
 	}
 	requireEGSHardeningRulesEqual(t, "--summary-path values", strings.Split(strings.TrimSuffix(pathOutput, "\n"), "\n"),
-		[]string{"/tmp/egs-rules-summary.json", "/tmp"})
+		[]string{summaryPath, filepath.Dir(summaryPath)})
 
 	refused := []struct {
 		name string
@@ -1451,6 +1453,7 @@ func TestRemoteAlphaEGSHardeningRulesPrepareTLSRewriteConfigAndDropin(t *testing
 		}
 		chownLog := filepath.Join(tmpDir, "chown.log")
 		writeExecutable(t, fakeBin, "chown", fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexit 0\n", chownLog))
+		serviceFileGetent(t, fakeBin, "egs", os.Getgid())
 		sourceCert := filepath.Join(tmpDir, "source-cert.pem")
 		sourceKey := filepath.Join(tmpDir, "source-key.pem")
 		sourceCA := filepath.Join(tmpDir, "source-ca.pem")
@@ -1502,22 +1505,21 @@ func TestRemoteAlphaEGSHardeningRulesPrepareTLSRewriteConfigAndDropin(t *testing
 			{keyPath, 0o640},
 			{caPath, 0o640},
 		} {
-			info, err := os.Stat(item.path)
-			if err != nil {
-				t.Fatalf("stat %s: %v", item.path, err)
+			got := rootPathStat(t, item.path)
+			requireEGSHardeningRulesEqual(t, "mode of "+item.path, got.mode, item.mode)
+			requireEGSHardeningRulesEqual(t, "owner of "+item.path, got.uid, os.Geteuid())
+			if item.path != tlsDir {
+				requireEGSHardeningRulesEqual(t, "group of "+item.path, got.gid, os.Getgid())
 			}
-			requireEGSHardeningRulesEqual(t, "mode of "+item.path, info.Mode().Perm(), item.mode)
 		}
 		wantChown := []string{
 			"root:egs " + tlsDir,
-			"root:egs " + certPath,
-			"root:egs " + keyPath,
-			"root:egs " + caPath,
 		}
 		lines := strings.Split(strings.TrimSuffix(readEGSHardeningRulesLog(t, chownLog), "\n"), "\n")
 		sort.Strings(lines)
 		sort.Strings(wantChown)
 		requireEGSHardeningRulesEqual(t, "chown calls", lines, wantChown)
+		requireFolderHolds(t, tlsDir, "egs-server-cert.pem", "egs-server-key.pem", "runtime-ca.pem")
 	})
 
 	t.Run("rewrite config keeps other fields and sets dedicated tls paths", func(t *testing.T) {
@@ -1530,6 +1532,7 @@ func TestRemoteAlphaEGSHardeningRulesPrepareTLSRewriteConfigAndDropin(t *testing
 		}
 		chownLog := filepath.Join(tmpDir, "chown.log")
 		writeExecutable(t, fakeBin, "chown", fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexit 0\n", chownLog))
+		serviceFileGetent(t, fakeBin, "egs", os.Getgid())
 		configPath := filepath.Join(tmpDir, "egs.json")
 		writeJSONFile(t, configPath, map[string]any{
 			"custom_keep": "keep-me",
@@ -1540,9 +1543,6 @@ func TestRemoteAlphaEGSHardeningRulesPrepareTLSRewriteConfigAndDropin(t *testing
 				"min_version":    "1.3",
 			},
 		})
-		if err := os.WriteFile(configPath+".tmp", []byte("stale-temp-junk"), 0o600); err != nil {
-			t.Fatalf("write stale temp: %v", err)
-		}
 		certPath := filepath.Join(tmpDir, "egs-tls", "egs-server-cert.pem")
 		keyPath := filepath.Join(tmpDir, "egs-tls", "egs-server-key.pem")
 		caPath := filepath.Join(tmpDir, "egs-tls", "runtime-ca.pem")
@@ -1564,15 +1564,16 @@ func TestRemoteAlphaEGSHardeningRulesPrepareTLSRewriteConfigAndDropin(t *testing
 		requireEGSHardeningRulesEqual(t, "tls.key_file", tls["key_file"], keyPath)
 		requireEGSHardeningRulesEqual(t, "tls.client_ca_file", tls["client_ca_file"], caPath)
 		requireEGSHardeningRulesEqual(t, "tls.min_version", tls["min_version"], "1.3")
-		info, err := os.Stat(configPath)
+		got := rootPathStat(t, configPath)
+		requireEGSHardeningRulesEqual(t, "config mode", got.mode, os.FileMode(0o640))
+		requireEGSHardeningRulesEqual(t, "config owner", got.uid, os.Geteuid())
+		requireEGSHardeningRulesEqual(t, "config group", got.gid, os.Getgid())
+		left, err := filepath.Glob(filepath.Join(tmpDir, ".egs.json.*.tmp"))
 		if err != nil {
-			t.Fatalf("stat config: %v", err)
+			t.Fatalf("glob config temp: %v", err)
 		}
-		requireEGSHardeningRulesEqual(t, "config mode", info.Mode().Perm(), os.FileMode(0o640))
-		if _, err := os.Stat(configPath + ".tmp"); !os.IsNotExist(err) {
-			t.Fatalf("stale config.tmp remained after rewrite: %v", err)
-		}
-		requireEGSHardeningRulesEqual(t, "chown calls", readEGSHardeningRulesLog(t, chownLog), "root:egs "+configPath+"\n")
+		requireEGSHardeningRulesEqual(t, "leftover config temp files", len(left), 0)
+		requireEGSHardeningRulesEqual(t, "chown calls", readEGSHardeningRulesLog(t, chownLog), "")
 	})
 
 	t.Run("write dropin writes exact content and mode into existing dir", func(t *testing.T) {
@@ -1724,6 +1725,10 @@ func TestRemoteAlphaEGSHardeningRulesHealthProbeTLSArgsAndRules(t *testing.T) {
 			"--fail-with-body",
 			"--silent",
 			"--show-error",
+			"--connect-timeout",
+			"5",
+			"--max-time",
+			"20",
 			"--cacert",
 			"/certs/ca.pem",
 			"--cert",
@@ -1755,6 +1760,10 @@ func TestRemoteAlphaEGSHardeningRulesHealthProbeTLSArgsAndRules(t *testing.T) {
 			"--fail-with-body",
 			"--silent",
 			"--show-error",
+			"--connect-timeout",
+			"5",
+			"--max-time",
+			"20",
 			"--cacert",
 			"/certs/ca.pem",
 			"--cert",
@@ -2114,6 +2123,10 @@ func TestRemoteAlphaEGSHardeningRulesPublishProbe(t *testing.T) {
 		"--fail-with-body",
 		"--silent",
 		"--show-error",
+		"--connect-timeout",
+		"5",
+		"--max-time",
+		"20",
 		"--cacert",
 		"/certs/ca.pem",
 		"--cert",
@@ -2184,6 +2197,10 @@ func TestRemoteAlphaEGSHardeningRulesContractProbe(t *testing.T) {
 		"--fail-with-body",
 		"--silent",
 		"--show-error",
+		"--connect-timeout",
+		"5",
+		"--max-time",
+		"20",
 		"--cacert",
 		"/certs/ca.pem",
 		"--cert",
@@ -3189,10 +3206,10 @@ func newEGSHardeningRulesMainFixture(t *testing.T) *EGSHardeningRulesMainFixture
 		arsBinaryPath,
 		arsConfigPath,
 		"egs",
-		"egs:x:993:",
+		fmt.Sprintf("egs:x:%d:", os.Getgid()),
 		[]string{
-			"egs:x:993:993::/nonexistent:/usr/sbin/nologin",
-			"alice:x:1000:1000::/home/alice:/bin/zsh",
+			fmt.Sprintf("egs:x:993:%d::/nonexistent:/usr/sbin/nologin", os.Getgid()),
+			fmt.Sprintf("alice:x:1000:%d::/home/alice:/bin/zsh", os.Getgid()+1),
 		},
 		ownerships,
 	)
@@ -3420,9 +3437,6 @@ func TestRemoteAlphaEGSHardeningRulesMainAppliesHardening(t *testing.T) {
 	t.Parallel()
 
 	fixture := newEGSHardeningRulesMainFixture(t)
-	if err := os.WriteFile(fixture.EGSConfigPath+".tmp", []byte("stale-config-tmp"), 0o600); err != nil {
-		t.Fatalf("write stale config tmp: %v", err)
-	}
 	output, code := runEGSHardeningRulesMain(t, fixture)
 	if code != 0 {
 		t.Fatalf("main exited %d:\n%s", code, output)
@@ -3451,15 +3465,18 @@ func TestRemoteAlphaEGSHardeningRulesMainAppliesHardening(t *testing.T) {
 		{caPath, 0o640},
 		{fixture.EGSConfigPath, 0o640},
 	} {
-		info, err := os.Stat(item.path)
-		if err != nil {
-			t.Fatalf("stat %s: %v", item.path, err)
+		got := rootPathStat(t, item.path)
+		requireEGSHardeningRulesEqual(t, "mode of "+item.path, got.mode, item.mode)
+		requireEGSHardeningRulesEqual(t, "owner of "+item.path, got.uid, os.Geteuid())
+		if item.path != fixture.DedicatedTLSDir {
+			requireEGSHardeningRulesEqual(t, "group of "+item.path, got.gid, os.Getgid())
 		}
-		requireEGSHardeningRulesEqual(t, "mode of "+item.path, info.Mode().Perm(), item.mode)
 	}
-	if _, err := os.Stat(fixture.EGSConfigPath + ".tmp"); !os.IsNotExist(err) {
-		t.Fatalf("stale config tmp remained: %v", err)
+	left, err := filepath.Glob(filepath.Join(fixture.TmpDir, ".egs.json.*.tmp"))
+	if err != nil {
+		t.Fatalf("glob config temp: %v", err)
 	}
+	requireEGSHardeningRulesEqual(t, "leftover config temp files", len(left), 0)
 	config := readJSONFile(t, fixture.EGSConfigPath)
 	requireEGSHardeningRulesEqual(t, "custom_keep", config["custom_keep"], "keep-me")
 	tls := jsonMap(t, config["tls"])
@@ -3469,10 +3486,6 @@ func TestRemoteAlphaEGSHardeningRulesMainAppliesHardening(t *testing.T) {
 	requireEGSHardeningRulesEqual(t, "tls.client_ca_file", tls["client_ca_file"], caPath)
 	wantChown := []string{
 		"root:egs " + fixture.DedicatedTLSDir,
-		"root:egs " + certPath,
-		"root:egs " + keyPath,
-		"root:egs " + caPath,
-		"root:egs " + fixture.EGSConfigPath,
 	}
 	chownLines := strings.Split(strings.TrimSuffix(readEGSHardeningRulesLog(t, fixture.ChownLog), "\n"), "\n")
 	sort.Strings(chownLines)
@@ -4684,5 +4697,274 @@ exit 2
 			unexpected := jsonStringSlice(t, payload["unexpected_group_members"])
 			requireEGSHardeningRulesEqual(t, "unexpected_group_members", unexpected, tc.wantUnexp)
 		})
+	}
+}
+
+func writeHardeningRulesFileWithGroup(t *testing.T, path, content string, mode os.FileMode, gid int) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	if err := os.Chown(path, -1, gid); err != nil {
+		t.Fatalf("chown group %s: %v", path, err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatalf("chmod %s: %v", path, err)
+	}
+}
+
+func snapshotEGSHardeningRulesFileStates(t *testing.T, paths ...string) map[string]rootPathState {
+	t.Helper()
+	states := make(map[string]rootPathState, len(paths))
+	for _, path := range paths {
+		states[path] = rootPathStat(t, path)
+	}
+	return states
+}
+
+func writeHardeningRulesWriteFailPython(t *testing.T, dir, target string, gid int) {
+	t.Helper()
+	realPython, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("find python3: %v", err)
+	}
+	standin := filepath.Join(t.TempDir(), "fail-replace.py")
+	source := `import errno
+import os
+import sys
+
+program = sys.stdin.read()
+target, gid = sys.argv[1:3]
+sys.argv = ["-", target, gid]
+
+
+def replace(*args, **kwargs):
+    raise OSError(errno.EIO, "simulated write failure")
+
+
+os.replace = replace
+exec(compile(program, "<program>", "exec"), {"__name__": "__main__"})
+`
+	if err := os.WriteFile(standin, []byte(source), 0o600); err != nil {
+		t.Fatalf("write python stand-in: %v", err)
+	}
+	wrapper := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "-I" ] && [ "$2" = "-" ] && [ "$#" -eq 4 ] && [ "$3" = %q ] && [ "$4" = "%d" ]; then
+  exec %q -I %q "$3" "$4"
+fi
+exec %q "$@"
+`, target, gid, realPython, standin, realPython)
+	writeExecutable(t, dir, "python3", wrapper)
+}
+
+func TestRemoteAlphaEGSHardeningRulesUnknownGroupStopsAndKeepsOldFiles(t *testing.T) {
+	t.Parallel()
+	for _, step := range []string{"prepare tls", "rewrite config"} {
+		step := step
+		t.Run(step, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			fakeBin := filepath.Join(tmpDir, "bin")
+			if err := os.Mkdir(fakeBin, 0o755); err != nil {
+				t.Fatalf("mkdir fake bin: %v", err)
+			}
+			writeExecutable(t, fakeBin, "getent", "#!/bin/sh\nexit 2\n")
+			writeExecutable(t, fakeBin, "chown", "#!/bin/sh\nexit 0\n")
+			writeExecutable(t, fakeBin, "chmod", "#!/bin/sh\nexit 0\n")
+			tlsDir := filepath.Join(tmpDir, "egs-tls")
+			if err := os.Mkdir(tlsDir, 0o710); err != nil {
+				t.Fatalf("mkdir tls dir: %v", err)
+			}
+			configPath := filepath.Join(tmpDir, "egs.json")
+			certPath := filepath.Join(tlsDir, "egs-server-cert.pem")
+			keyPath := filepath.Join(tlsDir, "egs-server-key.pem")
+			caPath := filepath.Join(tlsDir, "runtime-ca.pem")
+			writeJSONFile(t, configPath, map[string]any{
+				"custom_keep": "old-keep",
+				"tls": map[string]any{
+					"cert_file":      certPath,
+					"key_file":       keyPath,
+					"client_ca_file": caPath,
+				},
+			})
+			writeHardeningRulesFileWithGroup(t, certPath, "OLD-CERT\n", 0o640, os.Getgid())
+			writeHardeningRulesFileWithGroup(t, keyPath, "OLD-KEY\n", 0o640, os.Getgid())
+			writeHardeningRulesFileWithGroup(t, caPath, "OLD-CA\n", 0o640, os.Getgid())
+			sourceDir := filepath.Join(tmpDir, "source")
+			if err := os.Mkdir(sourceDir, 0o755); err != nil {
+				t.Fatalf("mkdir source dir: %v", err)
+			}
+			certSource := filepath.Join(sourceDir, "egs-server-cert.pem")
+			keySource := filepath.Join(sourceDir, "egs-server-key.pem")
+			caSource := filepath.Join(sourceDir, "runtime-ca.pem")
+			writeHardeningRulesFileWithGroup(t, certSource, "NEW-CERT\n", 0o600, os.Getgid())
+			writeHardeningRulesFileWithGroup(t, keySource, "NEW-KEY\n", 0o600, os.Getgid())
+			writeHardeningRulesFileWithGroup(t, caSource, "NEW-CA\n", 0o600, os.Getgid())
+			metaPath := filepath.Join(tmpDir, "runtime.json")
+			writeJSONFile(t, metaPath, map[string]any{
+				"tls": map[string]any{
+					"cert_file":      certSource,
+					"key_file":       keySource,
+					"client_ca_file": caSource,
+				},
+			})
+			paths := []string{configPath, certPath, keyPath, caPath}
+			before := snapshotEGSHardeningRulesFileStates(t, paths...)
+			env := envWithPath(fakeBin,
+				"REMOTE_ALPHA_SERVICE_GROUP=egs",
+				"REMOTE_ALPHA_TLS_DIR="+tlsDir,
+				"REMOTE_ALPHA_TLS_CERT_PATH="+certPath,
+				"REMOTE_ALPHA_TLS_KEY_PATH="+keyPath,
+				"REMOTE_ALPHA_TLS_CLIENT_CA_PATH="+caPath,
+				"REMOTE_ALPHA_CONFIG_PATH="+configPath,
+				"TMPDIR="+tmpDir,
+			)
+			var body string
+			var target string
+			if step == "prepare tls" {
+				target = certPath
+				body = fmt.Sprintf("umask 0077\nremote_alpha_egs_hardening_prepare_tls_material %q", metaPath)
+			} else {
+				target = configPath
+				body = "umask 0077\nremote_alpha_egs_hardening_rewrite_config"
+			}
+			output, code := runEGSHardeningRulesHelper(t, env, body)
+			if code != 1 {
+				t.Fatalf("exit %d, want 1:\n%s", code, output)
+			}
+			phrase := "remote alpha service file: the group for " + target +
+				" does not exist or has no numeric ID; the file was not changed"
+			if got := strings.Count(output, phrase); got != 1 {
+				t.Fatalf("refusal %q found %d times, want once:\n%s", phrase, got, output)
+			}
+			if strings.Contains(output, "Traceback") {
+				t.Fatalf("refusal printed a Python traceback:\n%s", output)
+			}
+			if after := snapshotEGSHardeningRulesFileStates(t, paths...); !reflect.DeepEqual(after, before) {
+				t.Fatalf("old files changed:\nbefore: %#v\nafter: %#v", before, after)
+			}
+			for _, dir := range []string{tmpDir, tlsDir} {
+				left, err := filepath.Glob(filepath.Join(dir, ".*.tmp"))
+				if err != nil {
+					t.Fatalf("glob %s: %v", dir, err)
+				}
+				requireEGSHardeningRulesEqual(t, "temp files left in "+dir, len(left), 0)
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaEGSHardeningRulesMainStopsWhenFileWriteFails(t *testing.T) {
+	t.Parallel()
+	rows := []struct {
+		name      string
+		target    func(certPath, keyPath, caPath, configPath string) string
+		rewritten func(certPath, keyPath, caPath string) []string
+	}{
+		{"tls cert", func(certPath, _, _, _ string) string { return certPath },
+			func(string, string, string) []string { return nil }},
+		{"tls key", func(_, keyPath, _, _ string) string { return keyPath },
+			func(certPath, _, _ string) []string { return []string{certPath} }},
+		{"tls ca", func(_, _, caPath, _ string) string { return caPath },
+			func(certPath, keyPath, _ string) []string { return []string{certPath, keyPath} }},
+		{"config", func(_, _, _, configPath string) string { return configPath },
+			func(certPath, keyPath, caPath string) []string { return []string{certPath, keyPath, caPath} }},
+	}
+	for _, row := range rows {
+		row := row
+		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
+			fixture := newEGSHardeningRulesMainFixture(t)
+			certPath := filepath.Join(fixture.DedicatedTLSDir, "egs-server-cert.pem")
+			keyPath := filepath.Join(fixture.DedicatedTLSDir, "egs-server-key.pem")
+			caPath := filepath.Join(fixture.DedicatedTLSDir, "runtime-ca.pem")
+			writeHardeningRulesFileWithGroup(t, certPath, "OLD-CERT\n", 0o640, os.Getgid())
+			writeHardeningRulesFileWithGroup(t, keyPath, "OLD-KEY\n", 0o640, os.Getgid())
+			writeHardeningRulesFileWithGroup(t, caPath, "OLD-CA\n", 0o640, os.Getgid())
+			target := row.target(certPath, keyPath, caPath, fixture.EGSConfigPath)
+			writeHardeningRulesWriteFailPython(t, fixture.FakeBin, target, os.Getgid())
+			paths := []string{fixture.EGSConfigPath, certPath, keyPath, caPath}
+			want := snapshotEGSHardeningRulesFileStates(t, paths...)
+			newBodies := map[string]string{
+				certPath: "CERT-PEM-BODY\n",
+				keyPath:  "KEY-PEM-BODY-SECRET\n",
+				caPath:   "CA-PEM-BODY\n",
+			}
+			for _, path := range row.rewritten(certPath, keyPath, caPath) {
+				state := want[path]
+				state.bytes = newBodies[path]
+				want[path] = state
+			}
+			output, code := runEGSHardeningRulesMain(t, fixture)
+			if code != 1 {
+				t.Fatalf("main exited %d, want 1:\n%s", code, output)
+			}
+			phrase := "remote alpha service file: cannot write " + target + ":"
+			if got := strings.Count(output, phrase); got != 1 {
+				t.Fatalf("refusal %q found %d times, want once:\n%s", phrase, got, output)
+			}
+			if got := strings.Count(output, "the file was not changed"); got != 1 {
+				t.Fatalf("file-not-changed refusal found %d times, want once:\n%s", got, output)
+			}
+			if lines := strings.Split(strings.TrimSpace(output), "\n"); len(lines) != 1 {
+				t.Fatalf("main output has %d lines, want only the write refusal:\n%s", len(lines), output)
+			}
+			if strings.Contains(output, "Traceback") {
+				t.Fatalf("refusal printed a Python traceback:\n%s", output)
+			}
+			if after := snapshotEGSHardeningRulesFileStates(t, paths...); !reflect.DeepEqual(after, want) {
+				t.Fatalf("files after failed write:\nwant: %#v\ngot:  %#v", want, after)
+			}
+			if _, err := os.Stat(fixture.DropInPath); err == nil {
+				t.Fatalf("drop-in was written after the failed file write")
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("stat drop-in: %v", err)
+			}
+			if _, err := os.Stat(fixture.SummaryPath); err == nil {
+				t.Fatalf("summary was written after the failed file write")
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("stat summary: %v", err)
+			}
+			systemctlLog := readEGSHardeningRulesLog(t, fixture.SystemctlLog)
+			for _, forbidden := range []string{"daemon-reload", "enable ", "restart "} {
+				requireEGSHardeningRulesEqual(t, "systemctl log mentions "+forbidden,
+					strings.Contains(systemctlLog, forbidden), false)
+			}
+			scratch, err := os.ReadDir(fixture.TmpScratchDir)
+			if err != nil {
+				t.Fatalf("read tmp scratch: %v", err)
+			}
+			requireEGSHardeningRulesEqual(t, "scratch entries", len(scratch), 0)
+			for _, dir := range []string{fixture.TmpDir, fixture.DedicatedTLSDir} {
+				left, err := filepath.Glob(filepath.Join(dir, ".*.tmp"))
+				if err != nil {
+					t.Fatalf("glob %s: %v", dir, err)
+				}
+				requireEGSHardeningRulesEqual(t, "temp files left in "+dir, len(left), 0)
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaEGSHardeningRulesLockRefusalChangesNothing(t *testing.T) {
+	t.Parallel()
+	fixture := newEGSHardeningRulesMainFixture(t)
+	beforeConfig, err := os.ReadFile(fixture.EGSConfigPath)
+	if err != nil {
+		t.Fatalf("read config before run: %v", err)
+	}
+	lock := serviceConfigLockPath(fixture.EGSConfigPath)
+	holdServiceConfigLock(t, lock, syscall.LOCK_EX)
+	output, code := runEGSHardeningRulesMain(t, fixture)
+	if code != 1 {
+		t.Fatalf("main exited %d, want 1:\n%s", code, output)
+	}
+	requireEGSHardeningRulesEqual(t, "lock refusal", output, serviceConfigLockBusy(lock))
+	requireEGSHardeningRulesNoHostChange(t, fixture, beforeConfig)
+	summaryDir := filepath.Dir(fixture.SummaryPath)
+	if _, err := os.Stat(summaryDir); err == nil {
+		t.Fatalf("summary folder %s was created while the lock was held", summaryDir)
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("stat summary folder: %v", err)
 	}
 }
