@@ -11,7 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"execution-substrate/es/controlstate"
+	esapp "execution-substrate/es/app"
+	esconfig "execution-substrate/es/config"
 )
 
 type esBinaryDeploymentFixture struct {
@@ -171,7 +172,7 @@ echo "%s config accepted"
 	if err := os.Mkdir(stateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := controlstate.Init(context.Background(), stateDir, 0); err != nil {
+	if _, err := esapp.InitState(context.Background(), esconfig.Config{State: esconfig.StateConfig{Dir: stateDir}}, 0); err != nil {
 		t.Fatal(err)
 	}
 	configBytes, err := json.MarshalIndent(configPayload, "", "  ")

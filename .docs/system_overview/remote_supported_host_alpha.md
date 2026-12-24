@@ -6556,25 +6556,23 @@ The required operator flow for this binary-deployment surface is:
 3. Use `--apply` only after explicit approval and after the helper reports no
    blockers other than `deployment_needed`, with
    `plan.service_identity_matches_current_supported_posture=true`.
-   The backup that apply makes holds the two binaries and not the installation
-   database, and a new ES can bring that database to a format that the old ES
-   refuses (`.docs/system_overview/configuration.md`, ES, "state"). So before
-   apply, stop `es.service`, copy the folder that `state.dir` in `es.json`
-   names, and start `es.service` again: going back to the old binaries needs
-   that copy.
-   The new ES does not start without an owner policy. Check-only and apply
-   therefore look for one in the installation database that `state.dir` names.
-   A database of a format from before the owner policy, or none at all, is the
-   blocker `owner_policy`, which names what is missing, and apply then installs
-   nothing and restarts nothing. The way out is the first policy, installed as
+   The new ES does not start without an owner policy, so check-only and apply
+   look for one in the installation database that `state.dir` in `es.json` names.
+   A database without one is the blocker `owner_policy`, which says so, and apply
+   then installs nothing and restarts nothing. The way out is the first policy,
+   installed with the new `es` while `es.service` is stopped, as
    `.docs/system_overview/configuration.md` says (ES, "The owner policy", "On a
-   host with an ES from before the owner policy"), with the new `es` and
-   `es.service` stopped. After that the old ES does not start on the database,
-   so leave `es.service` stopped and run check-only and apply again: apply
-   installs the new ES and starts it. A stopped `es.service` is a blocker
-   otherwise. It is only a warning when nothing else is wrong with the unit,
-   there is something to install, and the payload's `es policy show`, which the
-   check then runs as the user `es`, names the policy that the new ES decides by.
+   host with an ES from before the owner policy"). The old ES refuses the
+   database after that, so leave `es.service` stopped and run check-only and
+   apply again: apply installs the new ES and starts it. A stopped `es.service`
+   is a blocker otherwise. It is only a warning when nothing else is wrong with
+   the unit, there is something to install, and the payload's `es policy show`,
+   which the check then runs as the user `es`, names a policy that the new ES
+   starts under.
+   The backup that apply makes holds the two binaries and not the installation
+   database. Going back to an ES from before the owner policy needs a copy of
+   the folder that `state.dir` names from before the first policy was installed
+   (`.docs/system_overview/configuration.md`, ES, "state").
    Check-only and apply both run the payload's three config checks on
    `/etc/execution-substrate/es.json`, `ags.json` and `egs.json` first. Each
    is a thin wrapper around its service's own `config.Load`

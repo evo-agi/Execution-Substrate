@@ -251,6 +251,18 @@ var ownerPolicyProcedures = []string{
 		"Give the fingerprint of each key from your record, not from the policy file: nothing else tells ES that these are your keys.",
 	"```bash es policy install -config <es.json> -policy policy-1.json \\ -signature new:policy-1.desk.sig \\ -signature new:policy-1.laptop.sig \\ -signature new:policy-1.safe.sig \\ -trust-owner-key sha256:<desk> \\ -trust-owner-key sha256:<laptop> \\ -trust-owner-key sha256:<safe> ```",
 	"6. Start ES. Its log names the revision, its digest and the keys on a line that starts with `es policy: ES decides by revision`.",
+	"**On a host with an ES from before the owner policy**, install the first policy before you replace that ES. " +
+		"A new ES without a policy does not start, but it leaves the database as it was, so until the install the older ES can start again:",
+	"1. Remove `admission_policy.configured_static_script_literal_deny` from `es.json` if it is there, because the new ES and its commands refuse it. " +
+		"The older ES starts without it, and then no longer looks for those texts in scripts.",
+	"2. Put the new `es` on the host beside the older one. " +
+		"Stop ES, run `es policy show -config <es.json>` with the new one, as the user ES runs as, and start the older ES again. " +
+		"The command prints the installation ID.",
+	"3. Write the rules, make revision 1 and sign it, as in steps 2 to 4 above.",
+	"4. Stop ES, copy the folder that `state.dir` names, and install the policy with the new `es`, as in step 5 above. " +
+		"From then on the older ES does not start on this database.",
+	"5. Replace the older `es` with the new one, and start it. On a Remote Alpha host `scripts/remote_alpha_deploy_es_binaries.sh` does both.",
+	"Where the new ES is already in place and does not start, leave it stopped and go through the same steps, or put the older `es` back first.",
 	"**New rules.** Draft the next revision from the newest one, sign it with one everyday key, and install it with ES stopped:",
 	"```bash es policy draft -after policy-1.json -rules rules.cedar > policy-2.json es policy statement -policy policy-2.json -role everyday > policy-2.everyday openssl dgst -sha256 -sign desk.key.pem -out policy-2.desk.sig policy-2.everyday es policy install -config <es.json> -policy policy-2.json -signature everyday:policy-2.desk.sig ```",
 	"A revision that takes a permission away does not stop a run that ES has already admitted: cancel it. " +
@@ -712,9 +724,15 @@ var ownerPolicyMentions = map[string][]string{
 			"Then copy `policy-1.json` and the three `.sig` files to ES's host, and install the policy there as the account that runs ES, with the fingerprints from your record: " +
 			"```bash go run ./cmd/es policy install -config \"${ES_CONFIG}\" -policy policy-1.json -signature new:policy-1.desk.sig -signature new:policy-1.laptop.sig -signature new:policy-1.safe.sig -trust-owner-key sha256:<desk> -trust-owner-key sha256:<laptop> -trust-owner-key sha256:<safe> ``` Expect `es policy install: installed revision 1 of the owner policy of installation <id>, digest sha256:<digest>, owner keys: <keys>; start ES to put it in force; keep the policy file, its signatures and the number 1 in your record off this host`. " +
 			"After ES starts, `es.log` holds `es policy: ES decides by revision 1 of the owner policy, digest sha256:<digest>`, with the digest from your record.",
-		"An ES that is upgraded to one with an owner policy does not start before you have installed one: " +
+		"An ES that is upgraded to one with an owner policy does not start before you have installed one, " +
+			"and until then it leaves the database as it was, so the older ES can start again. " +
+			"The first `es policy install` changes the format of a database made before it, and the older ES then refuses the database: " +
+			"if you may go back, stop ES and copy the folder before you install. " +
 			"`go run ./cmd/es policy show -config \"${ES_CONFIG}\"` prints the installation ID for `draft`. " +
-			"It also refuses to start while `es.json` still has `admission_policy.configured_static_script_literal_deny`: remove that.",
+			"The upgraded ES also refuses to start while `es.json` still has `admission_policy.configured_static_script_literal_deny`: remove that. " +
+			"[configuration.md](../../.docs/system_overview/configuration.md), ES, \"The owner policy\", has the order of the steps on such a host.",
+		"- **2026-12-24:** step 1 says that an upgraded ES without an owner policy leaves the installation database as it was, " +
+			"and that the first `es policy install` changes its format, so the copy of the folder is made before the install. No command changed.",
 		"- **2026-12-23:** step 1 makes the owner policy: three keys, the first policy, its signatures and `es policy install`, which ES needs before it starts, and says what an upgraded ES needs; the policy row names the refusals of the owner policy and of a payload with a wrong shape, in place of the two content policies, which are gone. " +
 			"The commands from the keys to `es policy show` were run by hand on 2026-12-23 against a new installation database, without starting ES; step 1 was not run end to end.",
 	},

@@ -195,8 +195,10 @@ var decisionRecordProcedures = []string{
 		"While the record takes no entry from any caller, `GET /health` says that ES is not ready, with `\"decision_record\": " +
 		"\"unavailable\"`, and ES logs the cause on a line that starts with `es health: the record of admission decisions takes no entry`.",
 	"- The database has a format, 3 since it holds the owner policy. " +
-		"The first ES, `es state` or `es policy` command that opens a database of an older format brings it to format 3, and keeps the installation, the floors and the record. " +
-		"An older ES refuses a database of format 3. So before you upgrade ES on a host where you may go back, stop ES and copy the folder. " +
+		"ES and its commands leave a database of an older format as it is until there is a policy to store: " +
+		"`es policy install` brings it to format 3 with the first revision, and `es state restore` does with a `-policy-floor` above 0. " +
+		"Both keep the installation, the floors and the record. " +
+		"An older ES refuses a database of format 3. So before you install the first policy on a host where you may go back, stop ES and copy the folder. " +
 		"To go back, stop ES, keep the folder of format 3 elsewhere for its record, put the copy in its place, and apply the restore rule above with the older ES.",
 }
 
@@ -255,7 +257,7 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 	)
 	assertContainsAll(t, "lock inventory", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
 		"| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, `decisionFailure error`, why the record of admission decisions did not take an entry, which stops further entries after one of unknown outcome, and `entriesOf map[string]int64`, how many entries of that record each caller has | `sqliteStore.Close`; "+
-			"`sqliteStore.AppendDecision`, which writes `decisionFailure` and `entriesOf`; `sqliteStore.CheckDecisionRecord`, which writes `decisionFailure`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AddOwnerPolicy`, `sqliteStore.OwnerPolicyRevisions`, `sqliteStore.AppendDecision`, `sqliteStore.CheckDecisionRecord`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |",
+			"`sqliteStore.AppendDecision`, which writes `decisionFailure` and `entriesOf`; `sqliteStore.CheckDecisionRecord`, which writes `decisionFailure`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AddOwnerPolicy`, `sqliteStore.OwnerPolicyRevisions`, `sqliteStore.AppendDecision`, `sqliteStore.CheckDecisionRecord`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.verify` | One open installation database, one ES process |",
 	)
 	assertContainsAll(t, "map beside a lock", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
 		"It also finds one map, `sqliteStore.entriesOf`: how many entries each caller has in the record of admission decisions. "+
@@ -276,8 +278,14 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 			"The lines carry nothing else of the request or the decision: the record is where the decision is kept, and a log line is no decision.",
 	)
 	assertContainsAll(t, "deployment of the binaries to the Remote Alpha host", compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
-		"The backup that apply makes holds the two binaries and not the installation database, and a new ES can bring that database to a format that the old ES refuses (`.docs/system_overview/configuration.md`, ES, \"state\"). "+
-			"So before apply, stop `es.service`, copy the folder that `state.dir` in `es.json` names, and start `es.service` again: going back to the old binaries needs that copy.",
+		"The new ES does not start without an owner policy, so check-only and apply look for one in the installation database that `state.dir` in `es.json` names. "+
+			"A database without one is the blocker `owner_policy`, which says so, and apply then installs nothing and restarts nothing. "+
+			"The way out is the first policy, installed with the new `es` while `es.service` is stopped, as `.docs/system_overview/configuration.md` says (ES, \"The owner policy\", \"On a host with an ES from before the owner policy\"). "+
+			"The old ES refuses the database after that, so leave `es.service` stopped and run check-only and apply again: apply installs the new ES and starts it. "+
+			"A stopped `es.service` is a blocker otherwise. It is only a warning when nothing else is wrong with the unit, there is something to install, "+
+			"and the payload's `es policy show`, which the check then runs as the user `es`, names a policy that the new ES starts under. "+
+			"The backup that apply makes holds the two binaries and not the installation database. "+
+			"Going back to an ES from before the owner policy needs a copy of the folder that `state.dir` names from before the first policy was installed (`.docs/system_overview/configuration.md`, ES, \"state\").",
 	)
 	for _, script := range []string{"scripts/01_bringup.sh", "scripts/10_health_check.sh"} {
 		assertContainsAll(t, script+", which the operator's procedures say waits 30 seconds", mustRead(t, script), `READY_TIMEOUT_SECONDS="${READY_TIMEOUT_SECONDS:-30}"`)
@@ -286,8 +294,7 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 		"ES keeps its record of every admission decision in the same database: what it admitted and refused for each `:prepare` and `:submit`, and why. "+
 			"Read it with ES stopped, as the account that runs ES: "+
 			"```bash go run ./cmd/es state decisions -config \"${ES_CONFIG}\" > /abs/path/es-decisions.jsonl ``` Expect one JSON object on each line of the file, and on the terminal `es state decisions: installation <id>, epoch <n>: the record has entries 1 to <last> and each names the one before it; printed <count>; entry <last> has the hash sha256:<hash>`, or `the record has no entry` before the first request. "+
-			"ES deletes no entry; [configuration.md](../../.docs/system_overview/configuration.md), ES, \"state\", says how to remove old ones. "+
-			"The first start of an ES that keeps this record or the owner policy changes the format of a database made before it, and an older ES then refuses the database: if you may go back, stop ES and copy the folder before you upgrade.",
+			"ES deletes no entry; [configuration.md](../../.docs/system_overview/configuration.md), ES, \"state\", says how to remove old ones.",
 		"- **2026-12-23:** step 1 says that ES keeps its record of admission decisions in the installation database, how to read it with `es state decisions`, and to copy the folder before an upgrade that may be undone; the readiness row files `503 decision_record_unavailable`, after which nothing was started, under readiness, as the helpers do. "+
 			"No existing command changed. The new command is tested against a running ES (`TestARunningESRecordsItsAnswersToPrepareAndSubmit`); step 1 was not run end to end",
 	)

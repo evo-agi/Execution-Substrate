@@ -13,7 +13,8 @@ import (
 	"syscall"
 	"testing"
 
-	"execution-substrate/es/controlstate"
+	esapp "execution-substrate/es/app"
+	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate/controlstatetest"
 	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 	"execution-substrate/internal/testutil"
@@ -88,11 +89,17 @@ func (h ownerPolicyHost) write(t *testing.T, f esBinaryDeploymentFixture, config
 	}
 }
 
+// stateDatabase is the path of the installation database, which the deployment
+// knows by the same name.
+func (f esBinaryDeploymentFixture) stateDatabase() string {
+	return filepath.Join(f.StateDir, "es-state.sqlite3")
+}
+
 // replaceStateDatabase puts what write makes in the place of the installation
 // database.
 func replaceStateDatabase(t *testing.T, f esBinaryDeploymentFixture, write func(path string)) {
 	t.Helper()
-	path := filepath.Join(f.StateDir, controlstate.FileName)
+	path := f.stateDatabase()
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +109,7 @@ func replaceStateDatabase(t *testing.T, f esBinaryDeploymentFixture, write func(
 // stateDatabaseSum names the bytes of the installation database, if it is a file.
 func stateDatabaseSum(t *testing.T, f esBinaryDeploymentFixture) string {
 	t.Helper()
-	path := filepath.Join(f.StateDir, controlstate.FileName)
+	path := f.stateDatabase()
 	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
 		return "no file"
 	}
@@ -167,7 +174,7 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 		"a file that is no database": {host: content(bytes.Repeat([]byte("not a database "), 100)), classification: "blocker", summary: notADatabase, blockers: "owner_policy"},
 		"an empty file":              {host: content(nil), classification: "blocker", summary: notADatabase, blockers: "owner_policy"},
 		"a database of another program": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
-			path := filepath.Join(f.StateDir, controlstate.FileName)
+			path := f.stateDatabase()
 			other := []byte(readIfExists(path))
 			other[71] ^= 1
 			if err := os.WriteFile(path, other, 0o600); err != nil {
@@ -189,7 +196,7 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 			})
 		}, classification: "blocker", summary: notADatabase, blockers: "owner_policy"},
 		"a link in its place": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
-			path := filepath.Join(f.StateDir, controlstate.FileName)
+			path := f.stateDatabase()
 			if err := os.Rename(path, path+".moved"); err != nil {
 				t.Fatal(err)
 			}
@@ -217,7 +224,8 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 			blockers: "service_posture owner_policy", asked: true},
 		"a stopped ES that lacks a later revision": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
 			installed(t, f)
-			if _, _, _, err := controlstate.Restore(context.Background(), f.StateDir, 0, 2, [32]byte{1}); err != nil {
+			config := esconfig.Config{State: esconfig.StateConfig{Dir: f.StateDir}}
+			if _, err := esapp.RestoreState(context.Background(), config, 0, 2, [32]byte{1}); err != nil {
 				t.Fatal(err)
 			}
 		}, state: "inactive/dead", classification: "blocker", summary: "...the newest one installed; ES starts only under revision 2 or a later one: install the missing ones",
@@ -267,7 +275,7 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 			if stateDatabaseSum(t, fixture) != before {
 				t.Fatal("the check changed the installation database")
 			}
-			database := filepath.Join(fixture.StateDir, controlstate.FileName)
+			database := fixture.stateDatabase()
 			status := nestedMap(t, nestedMap(t, payload, "validation"), "owner_policy")
 			summary := fmt.Sprint(status["summary"])
 			want := strings.NewReplacer("<database>", database, "<state.dir>", fixture.StateDir, "<es.json>", fixture.ConfigPath).Replace(tc.summary)
