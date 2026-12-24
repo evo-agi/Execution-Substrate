@@ -138,12 +138,15 @@ func runLocaleChildTest(t *testing.T, env []string) (string, error) {
 	return string(output), err
 }
 
-// TestMissingLocaleFallsBackToCLocale starts this test binary with a missing
-// LC_ALL and checks that its init sets LC_ALL=C; with a listed UTF-8 locale
-// and that the child keeps it; and with LC_ALL unset and LANG=C and no
-// LC_ALL. When bash on this machine prints no warning for the missing locale,
-// a bash in front of the child's PATH prints one and then starts the real
-// bash, so the first row works everywhere.
+// TestMissingLocaleFallsBackToCLocale starts this test binary as a child in
+// three rows. The missing locale row sets LC_ALL=xx_XX.UTF-8 and checks that
+// the child sees LC_ALL=C. The listed UTF-8 locale row sets LC_ALL to a UTF-8
+// locale that "locale -a" lists, or to C when it lists none, and checks that
+// the child sees that locale unchanged. The no LC_ALL and LANG=C row unsets
+// LC_ALL, sets LANG=C and checks that the child sees no LC_ALL. When bash on
+// this machine prints no warning for xx_XX.UTF-8, a bash in front of the
+// child's PATH prints one and then starts the real bash, so the first row
+// works everywhere.
 func TestMissingLocaleFallsBackToCLocale(t *testing.T) {
 	if path := os.Getenv(localeChildReportVariable); path != "" {
 		writeLocaleChildReport(t, path)

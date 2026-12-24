@@ -430,7 +430,11 @@ by the user's group and those tests fail although nothing is wrong with the
 code; CI and macOS use `0022`. Setting the umask once in `testtmpdir.Main`
 gives every test and every process a test starts the same starting value,
 whatever the shell that started `go test` has. A test that is about another
-umask sets it itself.
+umask sets it itself. A clone that was itself made under umask `0002` has
+folders and files that its group can write. The tests do not change their
+modes, and some tests of `es/app` and `scripts` then fail for that reason.
+The modes of the clone itself stay as they are, and a clone for running the
+tests is made with umask `0022`.
 
 Tests that exercise a refusal of a symbolic link create the link themselves.
 This is test hygiene only. It does not weaken any refusal of a symbolic link
