@@ -921,7 +921,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"One more step runs `GOOS=darwin GOARCH=arm64 go vet ./...`",
 		"It type-checks the files that build only on macOS and runs no test",
 		"Another step fails when `gofmt -l .` names a file or exits with an error, so every Go file of the repository, whatever its build constraints, has to be as `gofmt` of that Go version writes it",
-		"Before the tests, the workflow installs Nomad 2.1.1 and SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256 values, and pulls the container images that the tests run by reviewed digest",
+		"Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256 values, and pulls the container images that the tests run by reviewed digest",
 		"It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker official images on Amazon ECR Public, which serves them under the same digests, and tags each with the name that the tests use",
 		"When ECR Public refuses a pull, the step asks `mirror.gcr.io/library`, Google's cache of Docker Hub images, for the same digest",
 		"When both refuse, it waits and tries again, five tries in all",

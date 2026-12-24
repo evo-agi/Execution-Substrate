@@ -5,13 +5,14 @@
 # The format and the rules are those of environment-only-tests.txt beside
 # this file, which .github/ci/go_test_gate.py reads and documents. The
 # workflow passes the gate the package pattern in TESTED_PACKAGES, and every
-# line here must name a package that the pattern names. The units of the
-# gate's mode gate skip the entries and run everything else in those
-# packages. The units of the mode still-failing fail the run when an entry
-# passes, skips itself or does not run on that runner, so a change that
-# makes a listed test pass on macOS has to delete its line in the same
-# change. The shard jobs of that workflow run the units in their step
-# "Test", as gate-shards-macos.txt gives them.
+# line here must name a package that the pattern names. The workflow go.yml
+# checks on Linux that every line does, and that the package has the test,
+# with the gate's mode check-list. The units of the gate's mode gate skip
+# the entries and run everything else in those packages. The units of the
+# mode still-failing fail the run when an entry passes, skips itself or does
+# not run on that runner, so a change that makes a listed test pass on macOS
+# has to delete its line in the same change. The shard jobs of go-macos.yml
+# run the units in their step "Test", as gate-shards-macos.txt gives them.
 #
 # The entries come first in this file, and the lines for tests that skip
 # themselves after them, under their own heading.
@@ -45,15 +46,12 @@ execution-substrate/scripts TestRemoteAlphaVaultServiceUserMigrationPlanRefusesP
 
 # The output folder check opens each folder with O_PATH, which needs no read
 # permission on it. macOS has no O_PATH, so the check falls back to O_RDONLY
-# and cannot open a folder that it may not read, which these tests expect it
-# to check. The second test runs the check inside the summary-path prepare
-# command of scripts/remote_alpha_operator.sh, a box command, through a fake
-# ssh on the host.
+# and cannot open a folder that it may not read, which this test expects it to
+# check.
 execution-substrate/scripts TestRemoteAlphaOutputDirChecksFoldersItCannotRead
-execution-substrate/scripts TestRemoteAlphaOperatorPrepareSummaryPathHandsOverAnUnreadableFolder
 
 # The box helper that these tests run, require_vault_owned_raft_dir in
-# scripts/remote_alpha_reset_disposable_vault.sh:362, reads the owner of the
+# scripts/remote_alpha_reset_disposable_vault.sh, reads the owner of the
 # raft directory with "sudo stat -c '%U'", which is the stat of GNU
 # coreutils. The stat of macOS has no -c. The helper runs only on the box.
 # The tests themselves read the owner with the stat of the host. The other
