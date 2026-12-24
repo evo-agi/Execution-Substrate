@@ -3752,3 +3752,246 @@ print("ok")
 `
 	HealthcheckTLSRemoteRulesRunPython(t, body)
 }
+
+func TestHealthcheckTLSRemoteRulesSuperviseStdinWriteErrorClosesOnce(t *testing.T) {
+	body := `class SetupBackend:
+    def parent_death_request(self):
+        return lambda: 0
+
+
+class FakeFile:
+    def __init__(self, name, fd):
+        self.name = name
+        self.fd = fd
+        self.close_count = 0
+
+    def fileno(self):
+        return self.fd
+
+    def close(self):
+        self.close_count += 1
+
+
+class FakeProc:
+    def __init__(self):
+        self.pid = 97
+        self.returncode = 0
+        self.waits = 0
+        self.stdin = FakeFile("stdin", 60)
+        self.stdout = FakeFile("stdout", 61)
+        self.stderr = FakeFile("stderr", 62)
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.waits += 1
+        return 0
+
+
+class Key:
+    def __init__(self, fileobj, data):
+        self.fileobj = fileobj
+        self.data = data
+
+
+class FakeSelector:
+    def __init__(self):
+        self.calls = 0
+        self.unregistered = []
+        self.closed = False
+
+    def register(self, fileobj, events, data):
+        pass
+
+    def unregister(self, fileobj):
+        self.unregistered.append(fileobj.name)
+
+    def select(self, timeout):
+        self.calls += 1
+        if self.calls == 1:
+            return [(Key(proc.stdin, "stdin"), None)]
+        return [(Key(proc.stdout, "stdout"), None), (Key(proc.stderr, "stderr"), None)]
+
+    def close(self):
+        self.closed = True
+
+
+proc = FakeProc()
+selector = FakeSelector()
+write_errors = []
+
+
+def failing_write(fd, data):
+    error = OSError(errno.EPIPE, "broken pipe")
+    write_errors.append(error)
+    raise error
+
+
+files = {61: proc.stdout, 62: proc.stderr}
+
+
+def fake_read(fd, size):
+    return b""
+
+
+original_backend = m.DescendantBackend
+original_popen = m.subprocess.Popen
+original_selector = m.selectors.DefaultSelector
+original_set_blocking = m.os.set_blocking
+original_read = m.os.read
+original_write = m.os.write
+try:
+    m.DescendantBackend = lambda: SetupBackend()
+    m.subprocess.Popen = lambda *args, **kwargs: proc
+    m.selectors.DefaultSelector = lambda: selector
+    m.os.set_blocking = lambda fd, flag: None
+    m.os.read = fake_read
+    m.os.write = failing_write
+    spawned = []
+    result = m.supervise_fixed_child((m.OPENSSL, "version"), b"abc", spawned)
+finally:
+    m.DescendantBackend = original_backend
+    m.subprocess.Popen = original_popen
+    m.selectors.DefaultSelector = original_selector
+    m.os.set_blocking = original_set_blocking
+    m.os.read = original_read
+    m.os.write = original_write
+expect("stdin write error once", len(write_errors) == 1 and write_errors[0].errno == errno.EPIPE, write_errors)
+print("refused stdin write: " + str(write_errors[0]))
+expect("stdin write error result", result.returncode == 0 and result.stdout == b"" and result.stderr == b"", result)
+expect("stdin closed once", proc.stdin.close_count == 1, proc.stdin.close_count)
+expect("stdin unregistered once", selector.unregistered.count("stdin") == 1, selector.unregistered)
+print("ok")
+`
+	HealthcheckTLSRemoteRulesRunPython(t, body)
+}
+
+func TestHealthcheckTLSRemoteRulesDERElementRefusesFiveLengthOctets(t *testing.T) {
+	data := []byte{0x30, 0x85, 0x01, 0x00, 0x00, 0x00, 0x00}
+	tmpDir := t.TempDir()
+	dataPath := filepath.Join(tmpDir, "five-length-octets.der")
+	writeFile(t, dataPath, data, 0o600)
+	body := fmt.Sprintf(`data = pathlib.Path(%q).read_bytes()
+end = len(data) + (1 << 32)
+result = m.der_element(data, 0, end)
+expect("five length octets refused", result is None, result)
+print("refused five length octets: " + repr(result))
+print("ok")
+`, dataPath)
+	HealthcheckTLSRemoteRulesRunPython(t, body)
+}
+
+func TestHealthcheckTLSRemoteRulesClassifySubjectKeepsMalformedOutputAuthFlagFalse(t *testing.T) {
+	body := `paths = m.Paths("/cert-placeholder", "/key-placeholder", "/ca-placeholder")
+original_run_fixed = m.run_fixed
+
+
+def fake_run_fixed(args, *, paths, runner):
+    return m.OperationResult(
+        ok=True,
+        stdout=b"\xff",
+        fixed_sudo_used=True,
+        noninteractive_auth_required=True,
+    )
+
+
+m.run_fixed = fake_run_fixed
+try:
+    result = m.classify_subject_and_issuer(
+        paths=paths, runner=lambda args, input_bytes: None
+    )
+finally:
+    m.run_fixed = original_run_fixed
+expect(
+    "malformed utf8 auth flag false",
+    result == ("subject_malformed", "issuer_malformed", None, True, False),
+    result,
+)
+print("refused malformed UTF-8 subject output: " + repr(result))
+print("ok")
+`
+	HealthcheckTLSRemoteRulesRunPython(t, body)
+}
+
+func TestHealthcheckTLSRemoteRulesClassifyIdentityRequiresTrueFlags(t *testing.T) {
+	body := `paths = m.Paths("/cert-placeholder", "/key-placeholder", "/ca-placeholder")
+original_run_fixed = m.run_fixed
+original_decode = m.decode_client_certificate
+
+
+def fake_run_fixed(args, *, paths, runner):
+    return m.OperationResult(
+        ok=True,
+        stdout=b"certificate",
+        fixed_sudo_used=False,
+        noninteractive_auth_required=False,
+    )
+
+
+def decode_end_entity_one(der):
+    return {
+        "uri_sans": [m.EXPECTED_OPERATOR_URI],
+        "end_entity": 1,
+        "client_auth": True,
+    }
+
+
+def decode_client_auth_one(der):
+    return {
+        "uri_sans": [m.EXPECTED_OPERATOR_URI],
+        "end_entity": True,
+        "client_auth": 1,
+    }
+
+
+m.run_fixed = fake_run_fixed
+try:
+    m.decode_client_certificate = decode_end_entity_one
+    report, sudo_used, auth_required = m.classify_identity(
+        paths=paths, runner=lambda args, input_bytes: None
+    )
+    expect(
+        "end entity integer one refused",
+        report["status"] == "fail"
+        and report["classification"] == "identity_not_end_entity"
+        and report["failure_class"] == "identity_mismatch"
+        and sudo_used is False
+        and auth_required is False,
+        report,
+    )
+    print("refused non-boolean end_entity fact: " + repr(report))
+    m.decode_client_certificate = decode_client_auth_one
+    report, sudo_used, auth_required = m.classify_identity(
+        paths=paths, runner=lambda args, input_bytes: None
+    )
+    expect(
+        "client auth integer one refused",
+        report["status"] == "fail"
+        and report["classification"] == "identity_not_for_client_auth"
+        and report["failure_class"] == "identity_mismatch"
+        and sudo_used is False
+        and auth_required is False,
+        report,
+    )
+    print("refused non-boolean client_auth fact: " + repr(report))
+finally:
+    m.run_fixed = original_run_fixed
+    m.decode_client_certificate = original_decode
+print("ok")
+`
+	HealthcheckTLSRemoteRulesRunPython(t, body)
+}
+
+func TestHealthcheckTLSRemoteRulesFirstFailureKeepsEmptyString(t *testing.T) {
+	body := `result = m.first_failure("", "later")
+expect("empty string is a failure", result == "", result)
+print("empty failure kept: " + repr(result))
+result = m.first_failure(None, "")
+expect("empty string before none is kept", result == "", result)
+print("empty failure before none kept: " + repr(result))
+expect("no failure is None", m.first_failure(None, None) is None, None)
+print("ok")
+`
+	HealthcheckTLSRemoteRulesRunPython(t, body)
+}
