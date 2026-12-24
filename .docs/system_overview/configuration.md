@@ -746,7 +746,11 @@ turns into `operator/local`.
     and separately probes results for exclusive temporary creation and
     no-replace publication; failure is a startup error with no fallback
   - each new run root is created exclusively, held by parent/root descriptors,
-    and never adopted or reopened from a pre-existing path
+    and never adopted or reopened from a pre-existing path; only the private
+    keyed handoff, which has no production caller, completes the root that a
+    stopped attempt at the same run left
+    (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`,
+    section 5)
   - it backs run-scoped payload, run, and mount staging, and the same visible
     root remains retained on every post-claim return
   - failed, partial, ambiguous, accepted, terminal, canceled, lost, unknown,
