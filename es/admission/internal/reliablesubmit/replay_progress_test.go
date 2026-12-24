@@ -1774,6 +1774,16 @@ func TestPrivateReplayProgressAuthenticationRules(t *testing.T) {
 		replayRequireOK(t, err)
 		_, err = f.custody.WithAuthenticatedProgressOriginal(ctx, l, f.keys, f.intent, ProgressAttempt{}, f.verify, nil)
 		replayRequireErr(t, err, errClaimStoreUnavailable)
+		foreignCtx, stopForeign := context.WithCancel(context.Background())
+		defer stopForeign()
+		used := false
+		_, err = f.custody.WithAuthenticatedProgressOriginal(foreignCtx, l, f.keys, f.intent, ProgressAttempt{}, f.verify,
+			func(*ProgressAccess) error { used = true; return nil })
+		t.Logf("foreign lookup refusal: %v", err)
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		if used {
+			t.Fatal("foreign lookup ran callback")
+		}
 	})
 	t.Run("use_error_and_callback_close", func(t *testing.T) {
 		f := newProgressTestFixture(t, fixtureReplayRoot(t), record, keys)

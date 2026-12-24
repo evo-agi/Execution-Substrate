@@ -2059,6 +2059,11 @@ func TestReplayCustodyReplacedRootObjectChainRefused(t *testing.T) {
 			}
 			replayRequireOK(t, os.Rename(path, path+"-detached"))
 			replayRequireOK(t, os.Mkdir(path, 0o700))
+			inner := "objects"
+			if target == "objects" {
+				inner = "v1"
+			}
+			replayRequireOK(t, os.Rename(filepath.Join(path+"-detached", inner), filepath.Join(path, inner)))
 			_, err = custody.ReserveSealUse(ctx, frozen)
 			replayRequireErr(t, err, errClaimStoreUnavailable)
 			_, err = custody.LoadSyntheticClaim(ctx, record.claim)
@@ -2092,9 +2097,13 @@ func TestReplayCustodyCheckPublishedRefRules(t *testing.T) {
 	t.Run("altered_bytes", func(t *testing.T) {
 		custody, record, keys, _, d, root := setup(t)
 		object := filepath.Join(root, filepath.FromSlash(d.ref))
+		original, err := os.ReadFile(object)
+		replayRequireOK(t, err)
+		changed := append([]byte(nil), original...)
+		changed[len(changed)-1] ^= 0x80
 		file, err := os.OpenFile(object, os.O_RDWR, 0)
 		replayRequireOK(t, err)
-		_, err = file.WriteAt([]byte{'X'}, 0)
+		_, err = file.WriteAt(changed[len(changed)-1:], int64(len(changed)-1))
 		replayRequireOK(t, err)
 		replayRequireOK(t, file.Close())
 		_, err = custody.checkPublishedRef(context.Background(), record.claim, record.plan, keys, d)
@@ -2127,6 +2136,7 @@ func TestReplayCustodyCheckParentsRules(t *testing.T) {
 	custody, _, _, _, _ := a1ReadCustodyFixture(t)
 	replayRequireOK(t, custody.checkParents())
 	other := t.TempDir()
+	replayRequireOK(t, os.Chmod(other, 0o700))
 	otherFD, err := unix.Open(other, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	replayRequireOK(t, err)
 	defer unix.Close(otherFD)
@@ -2145,7 +2155,7 @@ func TestReplayCustodyCheckParentsRules(t *testing.T) {
 		})
 	}
 }
-func TestReplayCustodyQualificationAndDBRules(t *testing.T) {
+func TestReplayCustodyDBRules(t *testing.T) {
 	dbCases := []struct {
 		name    string
 		prepare func(dir, path string)
@@ -2174,7 +2184,9 @@ func TestReplayCustodyQualificationAndDBRules(t *testing.T) {
 			replayRequireOK(t, os.WriteFile(p, nil, 0o600))
 			replayRequireOK(t, os.Link(p, p+"-link"))
 		}, errClaimStoreUnavailable},
-		{"db_directory", func(_, p string) { replayRequireOK(t, os.Mkdir(p, 0o700)) }, errClaimStoreUnavailable}, {"db_journal", func(_, p string) { replayRequireOK(t, os.WriteFile(p+"-journal", []byte("x"), 0o640)) }, errClaimStoreUnavailable},
+		{"db_directory", func(_, p string) { replayRequireOK(t, os.Mkdir(p, 0o600)) }, errClaimStoreUnavailable},
+		{"db_journal", func(_, p string) { replayRequireOK(t, os.WriteFile(p+"-journal", []byte("x"), 0o640)) }, errClaimStoreUnavailable},
+		{"db_shm", func(_, p string) { replayRequireOK(t, os.WriteFile(p+"-shm", []byte("x"), 0o640)) }, errClaimStoreUnavailable},
 		{"db_fifo", func(_, p string) { replayRequireOK(t, unix.Mkfifo(p, 0o600)) }, errClaimStoreUnavailable},
 	}
 	for _, tc := range dbCases {
@@ -2186,6 +2198,7 @@ func TestReplayCustodyQualificationAndDBRules(t *testing.T) {
 			if tc.wantErr == nil {
 				replayRequireOK(t, err)
 			} else {
+				t.Logf("%s refusal: %v", tc.name, err)
 				replayRequireErr(t, err, tc.wantErr)
 			}
 		})
@@ -2325,6 +2338,33 @@ func TestReplayCustodyAllocateObjectRules(t *testing.T) {
 		if err != nil || info.Size() != 0 {
 			t.Fatalf("canceled allocation object: %v", err)
 		}
+	})
+	t.Run("replaced_after_qualification", func(t *testing.T) {
+		custody, root := newCustody(t)
+		dir := filepath.Join(root, "objects", "v1")
+		target := filepath.Join(dir, name)
+		created := -1
+		custody.allocatorAfterCreate = func(fd int) { created = fd }
+		custody.sqliteStore().allocatorTest = &replayAllocatorTestHooks{
+			rollback: func(context.Context, *sql.Conn) error {
+				if created < 0 {
+					t.Fatal("allocation hook was not called")
+				}
+				replacement := filepath.Join(dir, "replacement")
+				fd, err := unix.Open(replacement, unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+				replayRequireOK(t, err)
+				replayRequireOK(t, unix.Fchmod(fd, 0o600))
+				replayRequireOK(t, unix.Dup2(fd, created))
+				replayRequireOK(t, unix.Close(fd))
+				replayRequireOK(t, os.Rename(replacement, target))
+				return nil
+			},
+		}
+		_, _, err := custody.allocateReplayObject(ctx, name, false)
+		custody.allocatorAfterCreate = nil
+		custody.sqliteStore().allocatorTest = nil
+		t.Logf("replaced allocation refusal: %v", err)
+		replayRequireErr(t, err, errClaimStoreUnavailable)
 	})
 }
 
@@ -2605,10 +2645,11 @@ func TestReplayCustodyAllocatorHookRules(t *testing.T) {
 		if err != nil || info.Size() != 0 {
 			t.Fatalf("rollback object: size=%d err=%v", info.Size(), err)
 		}
-		if created >= 0 {
-			if err := unix.Fstat(created, new(unix.Stat_t)); !errors.Is(err, unix.EBADF) {
-				t.Fatalf("rollback descriptor not closed: %v", err)
-			}
+		if created < 0 {
+			t.Fatal("allocation hook was not called")
+		}
+		if err := unix.Fstat(created, new(unix.Stat_t)); !errors.Is(err, unix.EBADF) {
+			t.Fatalf("rollback descriptor not closed: %v", err)
 		}
 	})
 	t.Run("after_create_write", func(t *testing.T) {
@@ -2622,10 +2663,11 @@ func TestReplayCustodyAllocatorHookRules(t *testing.T) {
 		if err != nil || info.Size() != 1 {
 			t.Fatalf("written object: size=%d err=%v", info.Size(), err)
 		}
-		if created >= 0 {
-			if err := unix.Fstat(created, new(unix.Stat_t)); !errors.Is(err, unix.EBADF) {
-				t.Fatalf("written descriptor not closed: %v", err)
-			}
+		if created < 0 {
+			t.Fatal("allocation hook was not called")
+		}
+		if err := unix.Fstat(created, new(unix.Stat_t)); !errors.Is(err, unix.EBADF) {
+			t.Fatalf("written descriptor not closed: %v", err)
 		}
 	})
 }
@@ -2647,6 +2689,11 @@ func TestReplayCustodyPublishAndClaimRefusalRules(t *testing.T) {
 		}
 		if !grant.permit.used {
 			t.Fatal("failed publish did not burn permit")
+		}
+		entries, err := os.ReadDir(filepath.Join(root, "objects", "v1"))
+		replayRequireOK(t, err)
+		if len(entries) != 0 {
+			t.Fatalf("failed allocation left %d objects", len(entries))
 		}
 		fresh, err := OpenPrivateReplayCustody(ctx, root)
 		replayRequireOK(t, err)

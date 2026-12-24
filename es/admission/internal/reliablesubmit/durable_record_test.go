@@ -612,7 +612,11 @@ func requireDurableRefusal(t *testing.T, label string, err error, want error) {
 func requireEqualFieldCoverage[V any](t *testing.T, typ reflect.Type, rows map[string]V) {
 	t.Helper()
 	for i := 0; i < typ.NumField(); i++ {
-		name := typ.Field(i).Name
+		field := typ.Field(i)
+		if field.Anonymous {
+			continue
+		}
+		name := field.Name
 		if _, ok := rows[name]; !ok {
 			t.Fatalf("%s equality table is missing a row for field %s", typ.Name(), name)
 		}
@@ -721,6 +725,7 @@ func TestDurableEffectFactsValidationAndCompatibility(t *testing.T) {
 	observation, reconcile := newDurableEffectRefTime(f.observation, f.now), newDurableEffectRefTime(f.reconcile, f.now)
 	providerPending := durableProviderObservation{kind: durableProviderObservationPending, fact: observation}
 	providerNotAccepted := durableProviderObservation{kind: durableProviderObservationNotAccepted, fact: observation}
+	providerAccepted := durableProviderObservation{kind: durableProviderObservationAccepted, fact: observation}
 	pendingReconciliation := durableReconciliationFact{kind: durableReconciliationPending, fact: reconcile}
 	noDispatch := durableReconciliationFact{kind: durableReconciliationNoDispatch, fact: reconcile}
 	for _, tc := range []struct {
@@ -744,24 +749,55 @@ func TestDurableEffectFactsValidationAndCompatibility(t *testing.T) {
 		{"accepted without accepted provider", durableEffectFacts{}, durablePhaseAccepted, false, false},
 		{"reconciliation without intent", durableEffectFacts{reconciliation: noDispatch}, durablePhaseEffectCapableAssigned, false, false},
 		{"no-dispatch reconciliation", durableEffectFacts{intent: intent, reconciliation: noDispatch}, durablePhaseEffectCapableAssigned, false, true},
+		{"no-dispatch reconciliation wrong phase", durableEffectFacts{intent: intent, reconciliation: noDispatch}, durablePhasePendingAfterAssignment, false, false},
 		{"no-dispatch reconciliation with marker", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: noDispatch}, durablePhaseEffectCapableAssigned, false, false},
 		{"provider pending on pending-after", durableEffectFacts{intent: intent, dispatch: dispatch, provider: providerPending}, durablePhasePendingAfterAssignment, false, true},
 		{"call uncertain on ambiguous-after", durableEffectFacts{intent: intent, dispatch: dispatch, provider: durableProviderObservation{kind: durableProviderObservationCallUncertain, fact: observation}}, durablePhaseAmbiguousAfterAssignment, false, true},
 		{"accepted provider on accepted", durableEffectFacts{intent: intent, dispatch: dispatch, provider: durableProviderObservation{kind: durableProviderObservationAccepted, fact: observation}}, durablePhaseAccepted, false, true},
+		{
+			"accepted provider on pending-after",
+			durableEffectFacts{intent: intent, dispatch: dispatch, provider: providerAccepted},
+			durablePhasePendingAfterAssignment, false, false,
+		},
 		{"not-accepted provider on not-accepted", durableEffectFacts{intent: intent, dispatch: dispatch, provider: providerNotAccepted}, durablePhaseProvablyNotAcceptedAfterAssignment, false, true},
 		{"not-accepted provider on pending-after", durableEffectFacts{intent: intent, dispatch: dispatch, provider: providerNotAccepted}, durablePhasePendingAfterAssignment, false, false},
 		{"unknown provider kind", durableEffectFacts{intent: intent, dispatch: dispatch, provider: durableProviderObservation{kind: durableProviderObservationKind(99), fact: observation}}, durablePhasePendingAfterAssignment, false, false},
 		{"not-accepted without evidence", durableEffectFacts{}, durablePhaseProvablyNotAcceptedAfterAssignment, false, false},
 		{"pending reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: pendingReconciliation}, durablePhasePendingAfterAssignment, false, true},
+		{
+			"pending reconciliation wrong phase",
+			durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: pendingReconciliation},
+			durablePhaseAmbiguousAfterAssignment, false, false,
+		},
 		{"pending reconciliation missing dispatch", durableEffectFacts{intent: intent, reconciliation: pendingReconciliation}, durablePhasePendingAfterAssignment, false, false},
 		{"ambiguous reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationAmbiguous, fact: reconcile}}, durablePhaseAmbiguousAfterAssignment, false, true},
+		{
+			"ambiguous reconciliation wrong phase",
+			durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationAmbiguous, fact: reconcile}},
+			durablePhasePendingAfterAssignment, false, false,
+		},
 		{"ambiguous reconciliation missing dispatch", durableEffectFacts{intent: intent, reconciliation: durableReconciliationFact{kind: durableReconciliationAmbiguous, fact: reconcile}}, durablePhaseAmbiguousAfterAssignment, false, false},
 		{"inconsistent reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationInconsistent, fact: reconcile}}, durablePhaseAmbiguousAfterAssignment, false, true},
 		{"accepted reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, provider: durableProviderObservation{kind: durableProviderObservationAccepted, fact: observation}, reconciliation: durableReconciliationFact{kind: durableReconciliationAccepted, fact: reconcile}}, durablePhaseAccepted, false, true},
+		{
+			"accepted reconciliation wrong phase",
+			durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationAccepted, fact: reconcile}},
+			durablePhasePendingAfterAssignment, false, false,
+		},
 		{"not-accepted reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationNotAccepted, fact: reconcile}}, durablePhaseProvablyNotAcceptedAfterAssignment, false, true},
+		{
+			"not-accepted reconciliation wrong phase",
+			durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationNotAccepted, fact: reconcile}},
+			durablePhasePendingAfterAssignment, false, false,
+		},
 		{"not-accepted reconciliation missing dispatch", durableEffectFacts{intent: intent, reconciliation: durableReconciliationFact{kind: durableReconciliationNotAccepted, fact: reconcile}}, durablePhaseProvablyNotAcceptedAfterAssignment, false, false},
 		{"unknown reconciliation kind", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationKind(99), fact: reconcile}}, durablePhasePendingAfterAssignment, false, false},
 		{"progress reconciliation before intent", durableEffectFacts{intent: newDurableEffectRefTime(f.intent, f.later), dispatch: dispatch, reconciliation: pendingReconciliation}, durablePhasePendingAfterAssignment, true, false},
+		{
+			"progress pending reconciliation before dispatch",
+			durableEffectFacts{intent: intent, dispatch: newDurableEffectRefTime(f.dispatch, f.later), reconciliation: pendingReconciliation},
+			durablePhasePendingAfterAssignment, true, false,
+		},
 		{"non-progress reconciliation before intent", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationPending, fact: newDurableEffectRefTime(f.reconcile, f.now.Add(-time.Second))}}, durablePhasePendingAfterAssignment, false, true},
 		{"progress no-dispatch at dispatch time", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: noDispatch}, durablePhaseEffectCapableAssigned, true, true},
 		{"progress no-dispatch after dispatch", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationNoDispatch, fact: newDurableEffectRefTime(f.reconcile, f.later)}}, durablePhaseEffectCapableAssigned, true, false},
@@ -955,6 +991,25 @@ func TestDurableNewClaimRecordDefaultsRetentionActive(t *testing.T) {
 		latestOperation: mustDurableOperationDescriptor(t, f.mutation),
 	})
 	requireDurableTrue(t, err == nil && record.retention.state == durableRetentionActive && record.retention.valid(), "new record default retention: %v %+v", err, record.retention)
+}
+
+func TestDurableNewClaimRecordRetainsExpiresAt(t *testing.T) {
+	f := newDurableFixture(t)
+	expires := someClaimTime(f.later)
+	operation, err := deriveDurableOperationDescriptor(
+		f.mutation,
+		durableOperationEstablishClaim,
+		0,
+		operationPartUint16(durableOperationPartInitialPhase, uint16(durablePhasePendingBeforeAssignment)),
+		operationPartOptionalClaimTime(durableOperationPartExpiresAt, expires),
+	)
+	requireDurableTrue(t, err == nil, "deriveDurableOperationDescriptor: %v", err)
+	record, err := newDurableClaimRecord(newDurableClaimRecordInput{
+		phase: mustPrivatePendingBefore(t, f), revision: initialClaimRevision, createdAt: f.now, updatedAt: f.now,
+		expiresAt: expires, latestOperation: operation,
+	})
+	requireDurableTrue(t, err == nil, "newDurableClaimRecord: %v", err)
+	requireDurableTrue(t, record.expiresAt.valid && record.expiresAt.equal(expires), "record expiresAt=%+v, want %+v", record.expiresAt, expires)
 }
 
 func TestDurableOptionalRefEquality(t *testing.T) {

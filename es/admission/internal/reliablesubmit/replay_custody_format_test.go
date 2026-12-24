@@ -379,8 +379,11 @@ func TestReplayCustodySequenceParseRules(t *testing.T) {
 	} {
 		replayRequireErr(t, parseReplaySequence(tc.raw, tc.max, tc.budget, tc.depth, tc.visit), errReplayFormat)
 	}
-	oversize := append(binary.BigEndian.AppendUint16(nil, 1), 0, 0, 0, 0)
-	replayRequireErr(t, parseReplaySequence(append(oversize, make([]byte, replayPayloadLimit-5)...), 8, &replayDecodeBudget{}, 1, noop), errReplayFormat)
+	oversizeElement := uint32(replayPayloadLimit - 5)
+	oversize := binary.BigEndian.AppendUint16(nil, 1)
+	oversize = binary.BigEndian.AppendUint32(oversize, oversizeElement)
+	oversize = append(oversize, make([]byte, oversizeElement)...)
+	replayRequireErr(t, parseReplaySequence(oversize, 8, &replayDecodeBudget{}, 1, noop), errReplayFormat)
 	for _, tc := range []struct {
 		raw []byte
 		max int
