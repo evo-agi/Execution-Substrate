@@ -11,7 +11,7 @@ permissions:
 jobs:
   probe:
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -21,14 +21,13 @@ jobs:
           sw_vers; uname -a; sysctl hw.memsize hw.ncpu
           command -v bash python3; bash --version | head -1; ls -lO /bin/bash
           csrutil status || true
-      - name: Remedies under the bash of macOS
-        run: python3 -I .sigkill-probe/remedies.py /bin/bash 1000
-      - name: Crash reports
+      - name: How often it crashes
+        run: python3 -I .sigkill-probe/rates.py /bin/bash 6000
+      - name: What the crash reports name
+        if: always()
         run: |
-          sleep 20
-          ls ~/Library/Logs/DiagnosticReports | grep -c '^bash-' || true
-          grep -ho 'BUG IN CLIENT[^"]*' ~/Library/Logs/DiagnosticReports/bash-*.ips | sort | uniq -c || true
-      - name: The same under a newer bash
-        run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install bash > /dev/null 2>&1 || true
-          python3 -I .sigkill-probe/remedies.py /opt/homebrew/bin/bash 1000
+          sleep 25
+          cd ~/Library/Logs/DiagnosticReports
+          ls | grep -c '^bash-' || true
+          grep -ho 'BUG IN CLIENT[^"]*' bash-*.ips | sort | uniq -c || true
+          python3 -I "$GITHUB_WORKSPACE/.sigkill-probe/disasm.py" "$PWD"/bash-*.ips
