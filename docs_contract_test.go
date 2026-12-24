@@ -16417,7 +16417,7 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"ES draws a new one for each request.",
 		"EGS answers 400 unless the raw query is exactly `nonce=` and the nonce, compared before anything decodes it",
 		"EGS authorizes the v2 route exactly as it authorizes `GET /v1/trust-model`, signs with the same key",
-		"The sequenced trust bytes of a v2 trust model are its signed bytes without the `nonce` key.",
+		"The sequenced trust bytes of a v2 trust model are its canonical bytes without the `nonce` key.",
 		"whose nonce is not the one it sent, whose sequence is out of range",
 		"Decoding is strict: an unknown field is refused.",
 		"- ES reads the trust model on the v2 route only, never on the v1 route. It asks when it starts, and does not start without a trust model it verifies. It asks again for each admission: each Prepare, each Submit and the resolution of each keyed handoff delivery decide under the answer to their own request, so a change of the lists reaches the next admission without an ES restart. Each Submit asks a second time after it has staged the run and immediately before it sends the job to Nomad, and judges the artifact and every mount again under that answer: a revocation that EGS serves while a Submit is under way refuses it with the code the first read would have given, and an answer ES refuses there refuses it with 503 `trust_model_unavailable`; either way ES registers no job with Nomad. `GET /health` asks the same way and reports the trust model loaded only when an admission would have accepted the answer. -",
