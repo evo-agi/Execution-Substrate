@@ -145,8 +145,8 @@ func TestEveryServiceConfigWriterLimitsItsCurlCalls(t *testing.T) {
 			}
 		}
 	}
-	if calls != 13 {
-		t.Errorf("found %d curl calls in the scripts that take the lock, want 13: after adding or removing one, change the number here", calls)
+	if calls != 15 {
+		t.Errorf("found %d curl calls in the scripts that take the lock, want 15: after adding or removing one, change the number here", calls)
 	}
 	for _, tc := range []struct {
 		text    string
@@ -231,11 +231,13 @@ func TestRemoteAlphaUserIdentityLockCopiesMatch(t *testing.T) {
 }
 
 // serviceConfigLockTakers are the scripts that rewrite a service config on a
-// Remote Alpha host, each with the wrapper an operator runs. They take the
-// lock, and each one's refusal names every other one.
+// Remote Alpha host, and the host updates, which stop and start ES and must
+// not meet one of them halfway, each with the wrapper an operator runs. They
+// take the lock, and each one's refusal names every other one.
 var serviceConfigLockTakers = map[string]string{
 	"scripts/internal/remote_alpha_harden_ars_service.sh":    "scripts/remote_alpha_harden_ars_service.sh",
 	"scripts/internal/remote_alpha_harden_egs_service.sh":    "scripts/remote_alpha_harden_egs_service.sh",
+	"scripts/internal/remote_alpha_host_updates.py":          "scripts/remote_alpha_host_updates.sh",
 	"scripts/internal/remote_alpha_prepare_es_config_tls.sh": "scripts/remote_alpha_prepare_es_config_tls.sh",
 	"scripts/internal/remote_alpha_rotate_signing_keys.py":   "scripts/remote_alpha_rotate_signing_keys.sh",
 	"scripts/internal/remote_alpha_upgrade_es.py":            "scripts/remote_alpha_upgrade_es.sh",
@@ -380,7 +382,8 @@ func serviceConfigLockBusy(lock string) string {
 	return "remote alpha user identity lock: another run of this step, a run of the user identity helper " +
 		"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the " +
 		"service upgrade (scripts/remote_alpha_upgrade_service.sh), of the signing key rotation " +
-		"(scripts/remote_alpha_rotate_signing_keys.sh), of the ES config/TLS preparation " +
+		"(scripts/remote_alpha_rotate_signing_keys.sh), of the host updates (scripts/remote_alpha_host_updates.sh), " +
+		"of the ES config/TLS preparation " +
 		"(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening " +
 		"(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or of the recovery " +
 		"reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds " + lock +
@@ -390,7 +393,7 @@ func serviceConfigLockBusy(lock string) string {
 func serviceConfigLockLoose(lock string, mode os.FileMode) string {
 	return fmt.Sprintf("remote alpha user identity lock: the lock file %[1]s can be opened by other accounts (mode %04[2]o), "+
 		"and any of them could hold it and keep this step, the user identity helper, the ES upgrade, the service upgrade, "+
-		"the signing key rotation, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue "+
+		"the signing key rotation, the host updates, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue "+
 		"out; nothing was changed. Once none of them runs (fuser -v %[1]s lists each process that has it open), "+
 		"remove it and run this again: the next run makes it 0600\n", lock, mode)
 }

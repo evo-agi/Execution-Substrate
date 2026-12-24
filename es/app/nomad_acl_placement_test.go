@@ -20,6 +20,8 @@ type fakeNomadForPlacement struct {
 	nodes       []map[string]any
 	detail      func(call int) map[string]any
 	plan        func(mode string) map[string]any
+	noPlans     bool // the ES token is not one that Nomad knows
+	notLoaded   int  // requests answered as before Nomad has loaded its tokens
 	detailCalls int
 	requests    int
 	plans       []map[string]any
@@ -32,6 +34,11 @@ func (f *fakeNomadForPlacement) ServeHTTP(w http.ResponseWriter, r *http.Request
 	f.requests++
 	token := r.Header.Get("X-Nomad-Token")
 	w.Header().Set("Content-Type", "application/json")
+	if f.requests <= f.notLoaded {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("Permission denied"))
+		return
+	}
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/nodes" && token == testObserverNomadToken:
 		_ = json.NewEncoder(w).Encode(f.nodes)
@@ -39,7 +46,7 @@ func (f *fakeNomadForPlacement) ServeHTTP(w http.ResponseWriter, r *http.Request
 		f.detailCalls++
 		_ = json.NewEncoder(w).Encode(f.detail(f.detailCalls))
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/job/") && strings.HasSuffix(r.URL.Path, "/plan") &&
-		token == testESNomadToken && r.URL.Query().Get("namespace") == nomadACLNamespace:
+		token == testESNomadToken && r.URL.Query().Get("namespace") == nomadACLNamespace && !f.noPlans:
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -199,6 +206,15 @@ func TestNomadACLToolPlacementChecksHostNetworkAndPlans(t *testing.T) {
 		}
 	})
 
+	// Nomad 2.0.0 and 2.1.1 answered so for about a second after a restart.
+	t.Run("waits for the restarted server to load its tokens", func(t *testing.T) {
+		fake := &fakeNomadForPlacement{nodes: []map[string]any{placementNodeStub("eligible")}, detail: healthy, plan: placementPlanPlaced, notLoaded: 2}
+		output, err := run(fake, esConfig, "--wait-seconds", "30")
+		if err != nil || !strings.Contains(output, "nomad placement: ok") || len(fake.plans) != 2 {
+			t.Fatalf("placement while Nomad loads its tokens: %v plans %d output=%s", err, len(fake.plans), output)
+		}
+	})
+
 	for _, test := range []struct {
 		name   string
 		fake   *fakeNomadForPlacement
@@ -206,6 +222,8 @@ func TestNomadACLToolPlacementChecksHostNetworkAndPlans(t *testing.T) {
 		want   []string
 		noPlan bool
 	}{
+		{"Nomad does not take the observer token", &fakeNomadForPlacement{notLoaded: 1 << 30}, nil,
+			[]string{"after 0 s: nomad GET /v1/nodes returned HTTP 403: Permission denied"}, true},
 		{"no client node", &fakeNomadForPlacement{nodes: []map[string]any{}, plan: placementPlanPlaced}, nil,
 			[]string{"(no nodes)"}, true},
 		{"the node has only a bridge network, as the box's did with its cable out",
@@ -228,6 +246,10 @@ func TestNomadACLToolPlacementChecksHostNetworkAndPlans(t *testing.T) {
 				return placementPlanPlaced(mode)
 			}}, nil,
 			[]string{`a plan of ES's jobs in es-submit-v1, datacenter dc-test, places nothing: network_mode bridge: its allocation would fail (ConstraintFiltered {"missing network": 1})`}, false},
+		// The node counts, so only this answer says that no job can be placed.
+		{"Nomad does not take the ES token", &fakeNomadForPlacement{nodes: []map[string]any{placementNodeStub("eligible")},
+			detail: healthy, plan: placementPlanPlaced, noPlans: true}, nil,
+			[]string{"after 0 s: nomad POST /v1/job/", "/plan?namespace=es-submit-v1 returned HTTP 403"}, true},
 		{"a plan places nothing", &fakeNomadForPlacement{nodes: []map[string]any{placementNodeStub("eligible")},
 			detail: healthy, plan: func(string) map[string]any { return map[string]any{} }}, nil,
 			[]string{"network_mode none: would place 0 of 1 | network_mode bridge: would place 0 of 1"}, false},
