@@ -37,6 +37,15 @@ func mustRuleOK(t *testing.T, err error) {
 	}
 }
 
+func requireRuleMode(t *testing.T, path string, want fs.FileMode) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	mustRuleOK(t, err)
+	if got := info.Mode().Perm(); got != want {
+		t.Fatalf("%s has mode %04o, want %04o", path, got, want)
+	}
+}
+
 func mustRuleECKey(t *testing.T) *ecdsa.PrivateKey {
 	t.Helper()
 	k, err := ecdsaP256Key()
@@ -279,13 +288,14 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 	template := newRuleTemplateBox(t)
 	csrBytes := mustReadUserIdentityFile(t, filepath.Join(template.callerDir("claude"), "request.csr"))
 
-	cases := []struct {
+	type ruleRefusal struct {
 		name      string
 		prepare   func(t *testing.T, b *userIdentityBox) []string
 		wantCode  int
 		wantText  string
 		callerCmd bool
-	}{
+	}
+	cases := []ruleRefusal{
 		{"FIFO at CSR path is refused without blocking", func(t *testing.T, b *userIdentityBox) []string {
 			fifo := filepath.Join(b.root, "named.fifo")
 			mustRuleOK(t, syscall.Mkfifo(fifo, 0o600))
@@ -304,9 +314,21 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 			handEditUserIdentityConfig(t, b.esConfig, func(doc map[string]any) { doc["admission_policy"] = map[string]any{"workload_grants": []any{}} })
 			return []string{"allow", "--name", "claude", "--apply"}
 		}, 1, "admission_policy.workload_grants is not an object", false},
-		{"workload grant rule with non-string principal is refused", func(t *testing.T, b *userIdentityBox) []string {
+		{"workload grant rules that are not a list are refused", func(t *testing.T, b *userIdentityBox) []string {
+			handEditUserIdentityConfig(t, b.esConfig, func(doc map[string]any) {
+				doc["admission_policy"] = map[string]any{"workload_grants": map[string]any{"rules": map[string]any{}}}
+			})
+			return []string{"allow", "--name", "claude", "--apply"}
+		}, 1, "workload_grants.rules is not a list", false},
+		{"workload grant rule with non-string caller is refused", func(t *testing.T, b *userIdentityBox) []string {
 			handEditUserIdentityConfig(t, b.esConfig, func(doc map[string]any) {
 				doc["admission_policy"] = map[string]any{"workload_grants": map[string]any{"rules": []any{map[string]any{"caller_principal": 42}}}}
+			})
+			return []string{"allow", "--name", "claude", "--apply"}
+		}, 1, "not an object with string principals", false},
+		{"workload grant rule with non-string publisher is refused", func(t *testing.T, b *userIdentityBox) []string {
+			handEditUserIdentityConfig(t, b.esConfig, func(doc map[string]any) {
+				doc["admission_policy"] = map[string]any{"workload_grants": map[string]any{"rules": []any{map[string]any{"publisher_principal": 42}}}}
 			})
 			return []string{"allow", "--name", "claude", "--apply"}
 		}, 1, "not an object with string principals", false},
@@ -357,6 +379,9 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 		{"issue refuses a relative --out path", func(t *testing.T, b *userIdentityBox) []string {
 			return []string{"issue", "--name", "bob", "--csr", filepath.Join(b.callerDir("claude"), "request.csr"), "--out", "relative.crt", "--apply"}
 		}, 2, "--csr and --out must be absolute paths", false},
+		{"issue refuses a relative --csr path", func(t *testing.T, b *userIdentityBox) []string {
+			return []string{"issue", "--name", "bob", "--csr", "relative.csr", "--out", filepath.Join(b.root, "bob.crt"), "--apply"}
+		}, 2, "--csr and --out must be absolute paths", false},
 		{"issue refuses --out inside a nonexistent directory", func(t *testing.T, b *userIdentityBox) []string {
 			csrPath := filepath.Join(b.root, "bob.csr")
 			writeRulePEM(t, csrPath, "CERTIFICATE REQUEST", mustRuleCSR(t, mustRuleECKey(t), "bob"))
@@ -396,6 +421,12 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 			writeUserIdentityFile(t, filepath.Join(dir, "request.csr"), csrBytes, 0o644)
 			return []string{"request", "--name", "leftover"}
 		}, 1, "exists without a key", true},
+		{"request refuses leftover cert.pem without key.pem", func(t *testing.T, b *userIdentityBox) []string {
+			dir := b.callerDir("leftover")
+			mustRuleOK(t, os.MkdirAll(dir, 0o700))
+			writeUserIdentityFile(t, filepath.Join(dir, "cert.pem"), mustReadUserIdentityFile(t, filepath.Join(b.callerDir("claude"), "cert.pem")), 0o644)
+			return []string{"request", "--name", "leftover"}
+		}, 1, "exists without a key", true},
 		{"check --url refuses non-https URL", func(t *testing.T, _ *userIdentityBox) []string {
 			return []string{"check", "--name", "claude", "--url", "http://127.0.0.1:8443"}
 		}, 2, "must be https://<host>:<port>", true},
@@ -405,6 +436,38 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 		{"check --url refuses when no server CA is installed or passed", func(t *testing.T, _ *userIdentityBox) []string {
 			return []string{"check", "--name", "claude", "--url", "https://127.0.0.1:8443"}
 		}, 1, "no server CA", true},
+	}
+
+	for _, address := range []string{
+		"https://127.0.0.1", "https://caller@127.0.0.1:8443", "https://:secret@127.0.0.1:8443",
+		"https://127.0.0.1:8443?a=b", "https://127.0.0.1:8443#a",
+	} {
+		cases = append(cases, ruleRefusal{"check --url refuses " + address, func(*testing.T, *userIdentityBox) []string {
+			return []string{"check", "--name", "claude", "--url", address}
+		}, 2, "must be https://<host>:<port>", true})
+	}
+	type object = map[string]any
+	for _, registry := range []struct {
+		name, want string
+		edit       func(registry object)
+	}{
+		{"of another trust domain", "does not match this helper's schema", func(r object) { r["trust_domain"] = "other.internal" }},
+		{"of another path namespace", "does not match this helper's schema", func(r object) { r["path_namespace"] = "people" }},
+		{"for another CA key", "does not match this helper's schema", func(r object) { r["ca"].(object)["public_key_sha256"] = strings.Repeat("0", 64) }},
+		{"with a name whose certificates are not a list", "has a malformed entry for 'claude'", func(r object) { r["names"].(object)["claude"].(object)["certificates"] = object{} }},
+		{"with a pending restart of another unit", "has a malformed entry for 'claude'", func(r object) { r["names"].(object)["claude"].(object)["pending_restarts"] = []any{"nomad.service"} }},
+	} {
+		cases = append(cases, ruleRefusal{"registry " + registry.name + " is refused", func(t *testing.T, b *userIdentityBox) []string {
+			editUserIdentityFile(t, b.registryPath(), func(s string) string {
+				var reg object
+				mustRuleOK(t, json.Unmarshal([]byte(s), &reg))
+				registry.edit(reg)
+				out, err := json.Marshal(reg)
+				mustRuleOK(t, err)
+				return string(out)
+			})
+			return []string{"allow", "--name", "claude", "--apply"}
+		}, 1, registry.want, false})
 	}
 
 	for _, tc := range cases {
@@ -669,13 +732,9 @@ func TestUserIdentityRulePermissionsCleanupAndRedaction(t *testing.T) {
 			t.Fatalf("no backup created by allow: %v", err)
 		}
 		backupDir := filepath.Join(b2.userCADir, "backups", backups[0].Name())
-		if info, err := os.Lstat(backupDir); err != nil || info.Mode().Perm() != 0o700 {
-			t.Fatalf("backup dir mode %v %v, want 0700", info.Mode(), err)
-		}
+		requireRuleMode(t, backupDir, 0o700)
 		for _, name := range []string{"ags_config", "es_config", "ags_ca", "es_ca", "manifest.json"} {
-			if info, err := os.Lstat(filepath.Join(backupDir, name)); err != nil || info.Mode().Perm() != 0o600 {
-				t.Fatalf("backup file %s mode %v %v, want 0600", name, info.Mode(), err)
-			}
+			requireRuleMode(t, filepath.Join(backupDir, name), 0o600)
 		}
 		checkNoConfigDigest := func(run userIdentityRun, mode string) {
 			for _, raw := range run.doc["actions"].([]any) {
@@ -704,9 +763,7 @@ func TestUserIdentityRulePermissionsCleanupAndRedaction(t *testing.T) {
 		b := cloneUserIdentityBox(t, template)
 		b.mustOK(b.caller("request", "--name", "claude", "--renew"), "request --renew")
 		pendingDir := filepath.Join(b.callerDir("claude"), "pending")
-		if info, err := os.Lstat(pendingDir); err != nil || info.Mode().Perm() != 0o700 {
-			t.Fatalf("pending/ mode %v %v, want 0700", info.Mode(), err)
-		}
+		requireRuleMode(t, pendingDir, 0o700)
 		ca := parseUserIdentityPEMCert(t, mustReadUserIdentityFile(t, filepath.Join(b.userCADir, "ca-cert.pem")))
 		caKey := userIdentityPrivateKey(t, filepath.Join(b.userCADir, "ca-key.pem"))
 		pendingPub := userIdentityPrivateKey(t, filepath.Join(pendingDir, "key.pem")).Public()
@@ -720,9 +777,7 @@ func TestUserIdentityRulePermissionsCleanupAndRedaction(t *testing.T) {
 		renewCert := filepath.Join(b.root, "renew.crt")
 		writeRulePEM(t, renewCert, "CERTIFICATE", der)
 		b.mustOK(b.caller("install", "--name", "claude", "--cert", renewCert), "install renewal")
-		if info, err := os.Lstat(filepath.Join(b.callerDir("claude"), "previous")); err != nil || info.Mode().Perm() != 0o700 {
-			t.Fatalf("previous/ mode %v %v, want 0700", info.Mode(), err)
-		}
+		requireRuleMode(t, filepath.Join(b.callerDir("claude"), "previous"), 0o700)
 	})
 
 	t.Run("init-ca and request clean up staging and partial files when openssl fails", func(t *testing.T) {
@@ -754,6 +809,14 @@ func TestUserIdentityRulePermissionsCleanupAndRedaction(t *testing.T) {
 				t.Fatalf("failed request left %s behind", leftover)
 			}
 		}
+		before := userIdentityDirDigest(t, b.callerDir("claude"))
+		if renewRun := b.caller("request", "--name", "claude", "--renew"); renewRun.code != 1 || renewRun.result() != "failed" {
+			t.Fatalf("request --renew with failing req: %s", renewRun)
+		}
+		if _, err := os.Lstat(filepath.Join(b.callerDir("claude"), "pending")); !os.IsNotExist(err) {
+			t.Fatalf("failed renewal left pending/ behind (%v), which refuses the next one", err)
+		}
+		requireSameUserIdentitySnapshot(t, before, userIdentityDirDigest(t, b.callerDir("claude")), "failed renewal")
 	})
 
 	t.Run("init-ca --replace fails when retired/<sha>.pem already exists with other bytes", func(t *testing.T) {
