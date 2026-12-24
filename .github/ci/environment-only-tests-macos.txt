@@ -147,7 +147,6 @@ skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallSSHDDropInWi
 # counters in a bash associative array. The runner's /bin/bash is 3.2, which
 # has none.
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallProbeAimsAtTheBoxLANAddress
-skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallWithVaultSwitchedOff
 
 # Tests against a real SPIRE and a real Vault. go.yml installs the pinned
 # Linux releases on its runner; this workflow does not, and the SPIRE
@@ -158,7 +157,7 @@ skips-itself execution-substrate/scripts TestRemoteAlphaSPIREAgentRecoverAgainst
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSignalsWithRealVault
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapUnsealKeyWithRealVault
 
-# The switch for SPIRE and Vault, which runs only on the box. The fake systemd
+# The switch for SPIRE, which runs only on the box. The fake systemd
 # of these tests finds out in /proc which services run, and macOS has none.
 # go.yml runs them.
 skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOff

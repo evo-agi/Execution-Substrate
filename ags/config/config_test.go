@@ -115,3 +115,38 @@ func TestSecurityNamespaceIssuersAreCheckedAtStartup(t *testing.T) {
 		t.Fatalf("Load accepts an unknown field in a namespace_issuers entry: %v", err)
 	}
 }
+
+// signer.public_key_hex must be a 32-byte Ed25519 public key; AGS refuses a
+// 31-byte or 33-byte key and names the field.
+func TestSignerConfigValidateRejectsWrongPublicKeyLength(t *testing.T) {
+	const wantErr = "signer.public_key_hex must be a 32-byte Ed25519 public key"
+
+	control := validTestConfig(t)
+	if err := control.Validate(); err != nil {
+		t.Fatalf("control: valid config rejected: %v", err)
+	}
+
+	key := control.Signer.PublicKeyHex
+	for _, tt := range []struct {
+		name         string
+		publicKeyHex string
+	}{
+		{
+			name:         "33-byte key",
+			publicKeyHex: key + "00",
+		},
+		{
+			name:         "31-byte key",
+			publicKeyHex: key[:(ed25519.PublicKeySize-1)*2],
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := validTestConfig(t)
+			cfg.Signer.PublicKeyHex = tt.publicKeyHex
+			err := cfg.Validate()
+			if err == nil || err.Error() != wantErr {
+				t.Fatalf("Validate() = %v, want %q", err, wantErr)
+			}
+		})
+	}
+}

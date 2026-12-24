@@ -177,9 +177,9 @@ case "$1" in
       elif [[ -e "$s/inactive-$u" ]]; then echo inactive; else echo active; fi
     done ;;
   show)
-    # unit-<service> holds what systemctl show says of vault, spire-server or
+    # unit-<service> holds what systemctl show says of spire-server or
     # spire-agent in place of a running unit that starts at boot.
-    case "$2" in vault|spire-server|spire-agent)
+    case "$2" in spire-server|spire-agent)
       if [[ -e "$s/unit-$2" ]]; then cat "$s/unit-$2"; else printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'; fi
       exit 0 ;;
     esac
@@ -887,8 +887,7 @@ func modeOf(t *testing.T, path string) os.FileMode {
 	return st.Mode().Perm()
 }
 
-// identityService sets what systemd says of vault, spire-server or
-// spire-agent.
+// identityService sets what systemd says of spire-server or spire-agent.
 func (h *upgradeHost) identityService(service, load, active, enabled string) {
 	h.mark("unit-"+service, fmt.Sprintf("LoadState=%s\nActiveState=%s\nUnitFileState=%s\n", load, active, enabled))
 }
@@ -1260,29 +1259,33 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		}, "retained_result_key", "exactly 32 bytes"},
 
 		// Services and Nomad.
-		{"a service is down", func(h *upgradeHost) { h.mark("inactive-egs", "") }, "services", "not every service is active"},
-		{"Vault stopped by itself", func(h *upgradeHost) {
-			h.identityService("vault", "loaded", "inactive", "enabled")
-		}, "services", "SPIRE and Vault are neither all on nor all switched off (vault: inactive and enabled, spire-server: active, spire-agent: active); " +
+		{"a service is down", func(h *upgradeHost) { h.mark("inactive-vault", "") }, "services", "not every service is active"},
+		{"Vault is down beside a SPIRE that is switched off", func(h *upgradeHost) {
+			h.mark("inactive-vault", "")
+			h.identityService("spire-server", "loaded", "inactive", "disabled")
+			h.identityService("spire-agent", "loaded", "inactive", "disabled")
+		}, "services", "not every service is active"},
+		{"the SPIRE server stopped by itself", func(h *upgradeHost) {
+			h.identityService("spire-server", "loaded", "inactive", "enabled")
+		}, "services", "the SPIRE services are neither all on nor all switched off (spire-server: inactive and enabled, spire-agent: active); " +
 			"run sudo scripts/remote_alpha_identity_services.sh off --apply"},
 		{"only the SPIRE agent is switched off", func(h *upgradeHost) {
 			h.identityService("spire-agent", "loaded", "inactive", "disabled")
-		}, "services", "(vault: active, spire-server: active, spire-agent: switched off)"},
-		{"Vault runs although it is disabled", func(h *upgradeHost) {
-			h.identityService("vault", "loaded", "active", "disabled")
-			h.identityService("spire-server", "loaded", "inactive", "disabled")
+		}, "services", "(spire-server: active, spire-agent: switched off)"},
+		{"the SPIRE server runs although it is disabled", func(h *upgradeHost) {
+			h.identityService("spire-server", "loaded", "active", "disabled")
 			h.identityService("spire-agent", "loaded", "inactive", "disabled")
-		}, "services", "(vault: active and disabled, spire-server: switched off, spire-agent: switched off)"},
-		{"a switched off Vault had failed", func(h *upgradeHost) {
-			for _, service := range []string{"vault", "spire-server", "spire-agent"} {
+		}, "services", "(spire-server: active and disabled, spire-agent: switched off)"},
+		{"a switched off SPIRE had failed", func(h *upgradeHost) {
+			for _, service := range []string{"spire-server", "spire-agent"} {
 				h.identityService(service, "loaded", "failed", "disabled")
 			}
-		}, "services", "(vault: failed and disabled, spire-server: failed and disabled, spire-agent: failed and disabled)"},
-		{"systemd says nothing of SPIRE and Vault", func(h *upgradeHost) {
-			for _, service := range []string{"vault", "spire-server", "spire-agent"} {
+		}, "services", "(spire-server: failed and disabled, spire-agent: failed and disabled)"},
+		{"systemd says nothing of SPIRE", func(h *upgradeHost) {
+			for _, service := range []string{"spire-server", "spire-agent"} {
 				h.mark("unit-"+service, "")
 			}
-		}, "services", "(vault: unknown and unknown, spire-server: unknown and unknown, spire-agent: unknown and unknown)"},
+		}, "services", "(spire-server: unknown and unknown, spire-agent: unknown and unknown)"},
 		{"es.service runs ES as root", func(h *upgradeHost) { h.mark("es-user", "root") }, "es_unit", "runs as 'root'"},
 		{"es.service starts another binary", func(h *upgradeHost) {
 			h.mark("es-argv", "/opt/es -config /etc/execution-substrate/es.json")
@@ -1918,12 +1921,12 @@ func TestRemoteAlphaUpgradeESRollbackFailuresAreReported(t *testing.T) {
 	})
 }
 
-// TestRemoteAlphaUpgradeESWithSPIREAndVaultSwitchedOff: ES needs neither, so
-// check and apply go on without them and say that they are switched off. The
-// ES in a backup may need them: rollback asks for them before a service stops.
-func TestRemoteAlphaUpgradeESWithSPIREAndVaultSwitchedOff(t *testing.T) {
+// TestRemoteAlphaUpgradeESWithSPIRESwitchedOff: ES needs no SPIRE, so check
+// and apply go on without it and say that it is switched off. The ES in a
+// backup may need it: rollback asks for it before a service stops.
+func TestRemoteAlphaUpgradeESWithSPIRESwitchedOff(t *testing.T) {
 	helper := buildESConfigCheck(t)
-	services := []string{"vault", "spire-server", "spire-agent"}
+	services := []string{"spire-server", "spire-agent"}
 	set := func(h *upgradeHost, load, active, enabled string) {
 		for _, service := range services {
 			h.identityService(service, load, active, enabled)
@@ -1937,24 +1940,24 @@ func TestRemoteAlphaUpgradeESWithSPIREAndVaultSwitchedOff(t *testing.T) {
 				t.Errorf("%s: %s is %v, want %q", what, service, states[service], want[i])
 			}
 		}
-		if states["es"] != "active" || states["docker"] != "active" {
+		if states["es"] != "active" || states["vault"] != "active" {
 			t.Errorf("%s: %v", what, states)
 		}
 	}
 
-	t.Run("a host without them, or without one of them", func(t *testing.T) {
+	t.Run("a host without SPIRE, or without its agent", func(t *testing.T) {
 		h := newUpgradeHost(t, helper)
 		set(h, "not-found", "inactive", "")
 		report, stderr, code := h.check()
 		if code != 0 {
-			t.Fatalf("check of a host without SPIRE and Vault: exit %d: %s", code, stderr)
+			t.Fatalf("check of a host without SPIRE: exit %d: %s", code, stderr)
 		}
-		says(t, "none of them", report["services"], "absent", "absent", "absent")
-		h.identityService("vault", "loaded", "active", "enabled")
+		says(t, "no SPIRE", report["services"], "absent", "absent")
+		h.identityService("spire-server", "loaded", "active", "enabled")
 		if report, stderr, code = h.check(); code != 0 {
-			t.Fatalf("check of a host with only Vault: exit %d: %s", code, stderr)
+			t.Fatalf("check of a host with only the SPIRE server: exit %d: %s", code, stderr)
 		}
-		says(t, "only Vault", report["services"], "active", "absent", "absent")
+		says(t, "only the server", report["services"], "active", "absent")
 	})
 
 	h := newUpgradeHost(t, helper)
@@ -1963,15 +1966,15 @@ func TestRemoteAlphaUpgradeESWithSPIREAndVaultSwitchedOff(t *testing.T) {
 	if code != 0 || report["result"] != "ready" {
 		t.Fatalf("check: exit %d, result %v: %s", code, report["result"], stderr)
 	}
-	says(t, "check", report["services"], "switched off", "switched off", "switched off")
+	says(t, "check", report["services"], "switched off", "switched off")
 	if _, stderr, code := h.apply(); code != 0 {
 		t.Fatalf("apply exited %d: %s", code, stderr)
 	}
 	backupDir, summary := readSummary(t, h)
-	says(t, "apply", summary["after"].(map[string]any)["services"], "switched off", "switched off", "switched off")
+	says(t, "apply", summary["after"].(map[string]any)["services"], "switched off", "switched off")
 
 	// The backup's es.json names the SPIRE agent's socket.
-	const refusal = "the ES in this backup gives its runs a SPIRE identity, and SPIRE and Vault are not all on; " +
+	const refusal = "the ES in this backup gives its runs a SPIRE identity, and SPIRE is not on; " +
 		"run sudo scripts/remote_alpha_identity_services.sh on --apply first; nothing was changed"
 	migrated := h.snapshot()
 	for _, off := range services {
@@ -1987,7 +1990,7 @@ func TestRemoteAlphaUpgradeESWithSPIREAndVaultSwitchedOff(t *testing.T) {
 	set(h, "loaded", "active", "enabled")
 	stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
 	if code != 0 {
-		t.Fatalf("rollback with SPIRE and Vault on: exit %d: %s", code, stderr)
+		t.Fatalf("rollback with SPIRE on: exit %d: %s", code, stderr)
 	}
 	if !strings.Contains(mustRead(t, h.path("etc/execution-substrate/es.json")), "spire_workload_api_socket_path") {
 		t.Fatal("rollback did not put the older es.json back")
@@ -1996,7 +1999,7 @@ func TestRemoteAlphaUpgradeESWithSPIREAndVaultSwitchedOff(t *testing.T) {
 		t.Fatalf("rollback does not report the SPIRE agent: %s", stdout)
 	}
 
-	// A backup of an ES that gives its runs no identity needs neither.
+	// A backup of an ES that gives its runs no identity needs no SPIRE.
 	h = newUpgradeHost(t, helper)
 	if _, stderr, code := h.apply(); code != 0 {
 		t.Fatalf("apply exited %d: %s", code, stderr)

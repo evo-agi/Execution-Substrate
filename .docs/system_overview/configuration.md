@@ -40,7 +40,7 @@ refuses an `es.json` that still has `runtime_config`, `workload_vault_auth`,
 `execution.runtime_identity_tmpfs_size`: the settings of the identity that all
 runs shared before. `sudo scripts/remote_alpha_upgrade_es.sh
 drop-retired-settings` takes them out of a Remote Alpha box's `es.json`. A
-host that runs ES needs neither SPIRE nor a workload-zone Vault.
+host that runs ES needs no SPIRE.
 
 Workstream F slice F1, recorded in section 11 of the same document, gives each
 named workload an identity of its own, picked by owner grants in
@@ -2008,8 +2008,7 @@ for Vault, and then runs honest post-apply Vault `/v1/sys/health` or
 equivalent local health, ES `/health`, and ES `GET /v1/executions:contract`
 checks. Lowest-cost governed execution smoke must run only when the operator
 supplies the documented smoke profile plus command; otherwise the apply summary
-must record that smoke as `skipped`, not passed. The apply path refuses while
-Vault is switched off, because it restarts Vault. This helper must preserve
+must record that smoke as `skipped`, not passed. This helper must preserve
 workload-side Vault JWT login through `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, must
 keep `es_vault_token_brokerage=false`, must fail closed if its summary would
 persist Vault tokens, root tokens, unseal keys, JWT-SVIDs, PEM private keys,
@@ -2031,8 +2030,8 @@ mutate services, change ownership, restart services, archive files, or delete
 anything. It must classify the current Nomad server/client posture, the
 accepted MVP Nomad-client root dependency, the current Nomad task
 `User: "0:0"` edge, the root-start runtime supervisor posture, whether runs
-have a workload identity (none has), the broad root selector posture, Vault
-service account posture, whether SPIRE and Vault are switched off, Vault
+have a workload identity (none has), the broad root selector posture, whether
+SPIRE is switched off, Vault service account posture, Vault
 root/unseal/client-token leakage checks, the no-ES-Vault-token-brokerage rule,
 and the non-authority status of support/evidence artifacts. It may also emit
 non-secret host/runtime/CVE inventory evidence, including kernel, OS release,

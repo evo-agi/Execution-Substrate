@@ -27,6 +27,10 @@ const (
 
 	// MaximumRecordBytes is far more than a record takes.
 	MaximumRecordBytes = 4 << 10
+
+	// dockerPartBytes is how much of a line without a line break Docker passes
+	// on at once.
+	dockerPartBytes = 16 << 10
 )
 
 // Tally counts output as it is written to it. Docker writes a byte that is not
@@ -35,6 +39,10 @@ const (
 type Tally struct {
 	bytes int64
 	ascii hash.Hash
+	// lines is the digest up to the last line break, and unfinished is how many
+	// bytes came after it.
+	lines      string
+	unfinished int64
 }
 
 func NewTally() *Tally {
@@ -43,7 +51,18 @@ func NewTally() *Tally {
 
 // Write never fails.
 func (tally *Tally) Write(output []byte) (int, error) {
+	end := bytes.LastIndexByte(output, '\n') + 1
+	if end > 0 {
+		tally.add(output[:end])
+		tally.lines, tally.unfinished = tally.asciiDigest(), 0
+	}
+	tally.add(output[end:])
+	return len(output), nil
+}
+
+func (tally *Tally) add(output []byte) {
 	tally.bytes += int64(len(output))
+	tally.unfinished += int64(len(output))
 	for start := 0; start < len(output); {
 		end := start
 		for end < len(output) && output[end] < 0x80 {
@@ -55,12 +74,18 @@ func (tally *Tally) Write(output []byte) (int, error) {
 		}
 		start = end
 	}
-	return len(output), nil
 }
 
 // Bytes is the length of the output so far.
 func (tally *Tally) Bytes() int64 {
 	return tally.bytes
+}
+
+// CopiedBeforeTheEnd says that log is all that a copy can have before the
+// container ends, when the run printed what tally holds: Docker keeps a last
+// line without a line break until then, but for each full part of it.
+func (tally *Tally) CopiedBeforeTheEnd(log *Tally) bool {
+	return log.lines == tally.lines && log.bytes >= tally.bytes-tally.unfinished%dockerPartBytes
 }
 
 // Schema names the format of a record.

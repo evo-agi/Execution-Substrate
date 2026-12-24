@@ -909,10 +909,10 @@ STORE_ID = "remote-alpha"
 KEY_ID = "k1"
 BACKUP_ROOT = "/var/backups/execution-substrate-es-upgrade"
 ES_USER = "es"
-SERVICES = ("ars", "ags", "egs", "es", "nomad", "docker")
-# No ES run has a workload identity, so ES needs none of these.
+SERVICES = ("ars", "ags", "egs", "es", "vault", "nomad", "docker")
+# No ES run has a workload identity, so ES needs neither of these.
 # scripts/remote_alpha_identity_services.sh switches them off and on as one.
-IDENTITY_SERVICES = ("vault", "spire-server", "spire-agent")
+IDENTITY_SERVICES = ("spire-server", "spire-agent")
 PAYLOAD_FILES = ("es", "es-runtime-support", "esconfigcheck")
 PAYLOAD_PACKAGES = {"es": "./cmd/es", "es-runtime-support": "./cmd/es-runtime-support",
                     "esconfigcheck": "./scripts/internal/esconfigcheck"}
@@ -1220,11 +1220,11 @@ def service_states():
 
 
 def identity_services_problem(states):
-    """Why SPIRE and Vault are neither on nor switched off as one, or None."""
+    """Why SPIRE is neither on nor switched off as one, or None."""
     found = {states[service] for service in IDENTITY_SERVICES} - {"absent"}
     if found in (set(), {"active"}, {"switched off"}):
         return None
-    return ("SPIRE and Vault are neither all on nor all switched off (" + ", ".join(f"{s}: {states[s]}" for s in IDENTITY_SERVICES)
+    return ("the SPIRE services are neither all on nor all switched off (" + ", ".join(f"{s}: {states[s]}" for s in IDENTITY_SERVICES)
             + "); run sudo scripts/remote_alpha_identity_services.sh off --apply")
 
 
@@ -2079,13 +2079,13 @@ def cmd_apply(args):
 
 def refuse_without_spire(manifest, backup_dir):
     """Refuse a restore of an ES that mounts the SPIRE agent's socket into its
-    runs while SPIRE or Vault is off. Reads only; raises Refusal."""
+    runs while SPIRE is off. Reads only; raises Refusal."""
     copies = [e["copy"] for e in manifest["files"] if e["exists"] and e["path"] == host(ES_CONFIG)]
     for copy in copies:
         execution = json.loads(read_regular_file(os.path.join(backup_dir, "files", copy))[0]).get("execution")
         if isinstance(execution, dict) and "spire_workload_api_socket_path" in execution \
                 and any(state != "active" for state in identity_services().values()):
-            raise Refusal("the ES in this backup gives its runs a SPIRE identity, and SPIRE and Vault are not all on; "
+            raise Refusal("the ES in this backup gives its runs a SPIRE identity, and SPIRE is not on; "
                           "run sudo scripts/remote_alpha_identity_services.sh on --apply first; nothing was changed")
 
 

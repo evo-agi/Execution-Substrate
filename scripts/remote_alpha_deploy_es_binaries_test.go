@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -536,9 +537,16 @@ remote_alpha_deploy_es_binaries_main --apply --summary-path %q
 	if _, err := os.Stat(filepath.Join(backupPath, "es-runtime-support.pre-apply")); err != nil {
 		t.Fatalf("expected pre-apply runtime-support backup: %v", err)
 	}
-	rollbackNotes, ok := backup["rollback_notes"].([]any)
-	if !ok || len(rollbackNotes) == 0 {
-		t.Fatalf("expected rollback notes, got %+v", backup["rollback_notes"])
+	// The way back, in the order the operator has to follow: the old ES does
+	// not start on an es.json without the settings that drop-retired-settings
+	// takes out, so that file goes back first.
+	if got, want := jsonStringSlice(t, backup["rollback_notes"]), []string{
+		"If drop-retired-settings ran before this deployment, first put its es.json back: sudo scripts/remote_alpha_upgrade_es.sh restore --backup-dir <the folder it printed>. The old ES does not start without those settings.",
+		"Install " + filepath.Join(backupPath, "es.pre-apply") + " back to " + fixture.LiveESBinaryPath + " as root:root mode 0755.",
+		"Install " + filepath.Join(backupPath, "es-runtime-support.pre-apply") + " back to " + fixture.LiveRuntimePath + " as root:root mode 0755.",
+		"Restart es.service once after restoring the old binaries.",
+	}; !slices.Equal(got, want) {
+		t.Fatalf("rollback notes:\n got: %q\nwant: %q", got, want)
 	}
 
 	liveESBytes, err := os.ReadFile(fixture.LiveESBinaryPath)

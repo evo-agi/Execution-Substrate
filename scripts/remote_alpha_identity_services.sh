@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# SPIRE and Vault on the Remote Alpha box, on or off as one.
+# SPIRE on the Remote Alpha box, on or off as one.
 #   sudo scripts/remote_alpha_identity_services.sh status
 #   sudo scripts/remote_alpha_identity_services.sh off [--apply]
 #   sudo scripts/remote_alpha_identity_services.sh on [--apply]
 # Contract: .docs/system_overview/remote_supported_host_alpha.md, section
-# "Remote SPIRE And Vault Off And On".
+# "Remote SPIRE Off And On".
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"

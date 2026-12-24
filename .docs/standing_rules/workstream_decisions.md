@@ -423,13 +423,15 @@ F1 - Named Workload Identities And Workload Grants:
 - WI-3 lands in steps, WI-3b to WI-3g
   (`.docs/system_overview/named_workload_identities.md`). The first has landed
   in ES and its setup scripts: no run has an identity. A host that still has
-  SPIRE and Vault can switch both off. What is left of it are the scripts that
-  set up the identity all runs shared (section 3 of that page). Until the
-  others land, ES refuses a configuration that names an identity. The first
-  step alone does not open a lane that reaches Vault to code the owner does not
-  trust. The page recommends two waits, and the owner has decided neither: the
-  other steps wait until a run needs a secret inside the run, and setting Vault
-  up from empty waits for the last step.
+  SPIRE can switch it off. What is left of it are the scripts that set up the
+  identity all runs shared (section 3 of that page). Until the others land, ES
+  refuses a configuration that names an identity. The first step alone does not
+  open a lane that reaches Vault to code the owner does not trust. Vault stays:
+  the owner has decided that the secrets of ES's services move from files into
+  it, behind one interface. That work sets Vault up from empty and comes before
+  the other steps. The page makes two recommendations that the owner has not
+  decided: the other steps wait until a run needs a secret inside the run, and
+  the runs with an identity then get a Vault of their own.
 - F1 keeps `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, the root-start helper, the Nomad
   task user `0:0`, the fixed `10000:10000` workload user, helper-private SPIRE
   traversal and ES's no-brokering rule. It does not mark full Workstream F
