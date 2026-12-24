@@ -2,6 +2,7 @@
 """Set up, open and check the Vault that keeps the services' secrets.
 
 usage: vault_setup.py init|configure|unseal|check [--account SERVICE=USER]...
+       vault_setup.py configure --new-signing-key ags|egs... [--account ...]...
 
 What Vault has to provide is said in .docs/system_overview/secret_store.md.
 This tool is the one place that makes it so on a host. It runs as root and
@@ -16,7 +17,8 @@ talks to Vault only at 127.0.0.1, over TLS, trusting only the CA it made.
              the engines, one signing key per signing service, and one role,
              one policy and one login certificate per service. Asks for the
              unseal key, makes a root token from it, and revokes that token at
-             the end. Safe to repeat: it keeps keys and certificates.
+             the end. Safe to repeat: it keeps keys and certificates. With
+             --new-signing-key it also makes the service's next signing key.
   unseal     Open Vault after a restart. Asks for the unseal key.
   check      Say whether Vault runs as this tool set it up, and whether each
              service can do its work in it and is refused what is not its
@@ -1054,9 +1056,44 @@ def choose_signing_keys(L: Layout, vault: Vault, service: Service) -> list[str]:
             f"Compare the public keys in the new file with those that the readers of {service.name}'s signatures trust")
     elif service.signs:
         names = [f"{service.name}-signing-1"]
-        vault.call("POST", f"transit/keys/{names[0]}", {"type": "ed25519", "exportable": False, "allow_plaintext_backup": False})
-        say(f"new signing key {names[0]}")
+        make_signing_key(vault, names[0])
     return names
+
+
+def make_signing_key(vault: Vault, name: str) -> None:
+    vault.call("POST", f"transit/keys/{name}", {"type": "ed25519", "exportable": False, "allow_plaintext_backup": False})
+    say(f"new signing key {name}")
+
+
+def add_signing_key(L: Layout, vault: Vault, service: Service) -> list[str]:
+    """Make the service's next signing key, after everything else is as it
+    should be. The earlier ones stay: the service signs with one of them until
+    its configuration names the new one, and again if that is taken back."""
+    keys = recorded_keys(L, service) or []
+    name = f"{service.name}-signing-{int(keys[-1]['name'].rsplit('-', 1)[1]) + 1}"
+    if vault.call("GET", f"transit/keys/{name}", missing_ok=True):
+        raise Failure(f"Vault has a signing key {name} already, and {settings_file(L, service)} does not name it. Find out who made it")
+    # From here on, a run that is cut off leaves behind what it was making.
+    write_file(L, settings_file(L, service), settings_text(L, service, keys, unfinished=name), 0o644)
+    make_signing_key(vault, name)
+    names = [key["name"] for key in keys] + [name]
+    ensure_policy(vault, service, names)
+    write_file(L, settings_file(L, service), settings_text(L, service, look_at_signing_keys(L, vault, service, names)), 0o644)
+    say(f"{service.name} still signs with the key that its configuration names")
+    return names
+
+
+def remove_unfinished_key(L: Layout, vault: Vault, service: Service) -> None:
+    """Delete the key that a run of add_signing_key made when it was cut off.
+    The settings never gave out its public key, so nobody trusts it."""
+    try:
+        name = json.loads(read_file(settings_file(L, service)) or b"").get("unfinished_signing_key", "")
+    except (ValueError, AttributeError):
+        return
+    if signing_keys(service, [name]) and vault.call("GET", f"transit/keys/{name}", missing_ok=True):
+        vault.call("POST", f"transit/keys/{name}/config", {"deletion_allowed": True})
+        vault.call("DELETE", f"transit/keys/{name}")
+        say(f"signing key {name} deleted: the run that made it was cut off")
 
 
 def look_at_signing_keys(L: Layout, vault: Vault, service: Service, names: list[str]) -> list[dict]:
@@ -1085,6 +1122,14 @@ PUBLIC_KEY = re.compile(r"[0-9a-f]{64}", re.ASCII)
 ANOTHER_KEY = "Somebody changed one of them: see the runbook before you go on"
 
 
+def ensure_policy(vault: Vault, service: Service, names: list[str]) -> None:
+    policy = policy_text(service, names)
+    path = f"sys/policies/acl/{service.name}"
+    if vault.call("GET", path, missing_ok=True).get("data", {}).get("policy") != policy:
+        vault.call("PUT", path, {"policy": policy})
+        say(f"policy {service.name} written")
+
+
 def ensure_role(vault: Vault, service: Service, wanted: dict) -> None:
     path = f"auth/cert/certs/{service.name}"
     found = vault.call("GET", path, missing_ok=True).get("data", {})
@@ -1106,11 +1151,7 @@ def ensure_login(L: Layout, vault: Vault, service: Service, account: pwd.struct_
     if ensure_certificate(L, files, f"secret store login {service.name}", "clientAuth", login_san(service), account.pw_gid):
         advise_restart(service.name)
     names = choose_signing_keys(L, vault, service)
-    policy = policy_text(service, names)
-    path = f"sys/policies/acl/{service.name}"
-    if vault.call("GET", path, missing_ok=True).get("data", {}).get("policy") != policy:
-        vault.call("PUT", path, {"policy": policy})
-        say(f"policy {service.name} written")
+    ensure_policy(vault, service, names)
     ensure_role(vault, service, role_document(service, (read_file(files[0]) or b"").decode("ascii")))
     return names
 
@@ -1119,7 +1160,7 @@ def settings_file(L: Layout, service: Service) -> str:
     return f"{L.services_dir}/{service.name}.json"
 
 
-def settings_text(L: Layout, service: Service, keys: list[dict]) -> bytes:
+def settings_text(L: Layout, service: Service, keys: list[dict], unfinished: str = "") -> bytes:
     _, certificate, key = login_files(L, service)
     settings = {
         "secret_store": {
@@ -1134,6 +1175,8 @@ def settings_text(L: Layout, service: Service, keys: list[dict]) -> bytes:
         },
         "signing_keys": keys,
     }
+    if unfinished:
+        settings["unfinished_signing_key"] = unfinished
     return (json.dumps(settings, indent=2) + "\n").encode("ascii")
 
 
@@ -1329,8 +1372,9 @@ def open_with_key(vault: Vault, terminal: Terminal) -> tuple[str, str]:
     raise AssertionError("not reached")
 
 
-def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Terminal, key: str = "") -> bool:
-    """key is given when init has just made this Vault and opened it."""
+def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Terminal, key: str = "", new_keys: tuple[str, ...] = ()) -> bool:
+    """key is given when init has just made this Vault and opened it. new_keys
+    names the services that get another signing key."""
     unit, vault = read_unit(L), Vault(L)
     data = current_data_folder(L)
     require_nothing_foreign(L, unit)
@@ -1356,6 +1400,7 @@ def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Termi
         # First the rights of all services, so that a wrong key, which ends the
         # run, does not leave one of them with more than it should have.
         for service in SERVICES:
+            remove_unfinished_key(L, vault, service)
             names[service.name] = ensure_login(L, vault, service, accounts[service.name])
         for service in SERVICES:
             keys = look_at_signing_keys(L, vault, service, names[service.name])
@@ -1363,6 +1408,9 @@ def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Termi
             if read_file(path) != text:
                 advise_restart(service.name)
             write_file(L, path, text, 0o644)
+        for service in SERVICES:
+            if service.name in new_keys:
+                names[service.name] = add_signing_key(L, vault, service)
         unknown = strangers(vault, {name for of_service in names.values() for name in of_service})
     for name in unknown:
         say(f"[fail] Vault holds something that this script did not make: {name}")
@@ -1487,7 +1535,11 @@ def main(argv: list[str], L: Layout = Layout()) -> int:
     parser.add_argument("action", choices=("init", "configure", "unseal", "check"))
     parser.add_argument("--account", action="append", default=[], metavar="SERVICE=USER",
                         help="the user that a service runs as, when it is not named like the service")
+    parser.add_argument("--new-signing-key", action="append", default=[], choices=[service.name for service in SERVICES if service.signs],
+                        help="with configure: also make this service's next signing key")
     arguments = parser.parse_args(argv)
+    if arguments.new_signing_key and arguments.action != "configure":
+        parser.error("--new-signing-key goes with configure only")
     if os.geteuid() != L.uid:
         say("vault setup: run this as root, with sudo", sys.stderr)
         return 1
@@ -1509,7 +1561,7 @@ def main(argv: list[str], L: Layout = Layout()) -> int:
                 if arguments.action == "init":
                     good = init(L, accounts, terminal)
                 elif arguments.action == "configure":
-                    good = configure(L, accounts, terminal)
+                    good = configure(L, accounts, terminal, new_keys=tuple(arguments.new_signing_key))
                 else:
                     unseal(L, terminal)
                     say("Vault is open. The action check says whether the services can use it")

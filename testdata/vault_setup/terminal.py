@@ -69,6 +69,20 @@ def add_group_member(module):
     module.grp.getgrgid = changed
 
 
+def cut_off(module):
+    """CUT_OFF_AFTER=FUNCTION kills the tool, as a loss of power does, when
+    this function of it has returned."""
+    name = os.environ.get("CUT_OFF_AFTER")
+    if name:
+        work = getattr(module, name)
+
+        def last(*arguments):
+            work(*arguments)
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        setattr(module, name, last)
+
+
 def tool():
     spec = importlib.util.spec_from_file_location("vault_setup", MODULE)
     module = importlib.util.module_from_spec(spec)
@@ -76,6 +90,7 @@ def tool():
     spec.loader.exec_module(module)
     watch_memory(module)
     add_group_member(module)
+    cut_off(module)
     return module.main(ARGUMENTS, module.Layout(**json.loads(LAYOUT)))
 
 

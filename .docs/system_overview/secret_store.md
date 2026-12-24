@@ -203,7 +203,7 @@ operator are in the runbook
 | Action | What it does | What it asks for |
 | --- | --- | --- |
 | `init` | makes a new, empty Vault, then does what `configure` does | a confirmation, and the new unseal key typed back |
-| `configure` | makes everything as this page says, and keeps the signing keys, and the certificates that are good | the unseal key |
+| `configure` | makes everything as this page says, and keeps the signing keys, and the certificates that are good. With `--new-signing-key ags`, or `egs`, or both, it also makes the next signing key | the unseal key |
 | `unseal` | opens Vault after a restart | the unseal key |
 | `check` | says whether Vault runs as the script set it up, and whether each service can do its work in it. It also tries a list of things that the service must not be able to do, as the service's user, and changes nothing | nothing |
 
@@ -273,7 +273,14 @@ operator are in the runbook
   says so when it writes the certificate, and a later run does not say it again.
 - **Signing keys are numbered**, `ags-signing-1` being the first of AGS. Vault
   makes them, with export and plaintext backup off. `configure` makes the first
-  one when a service has none. The script has no action yet that makes the next.
+  one when a service has none, and with `--new-signing-key` the next one.
+- **A new signing key changes nothing by itself.** The service goes on with the
+  key that its configuration names, and its readers trust only that one. The
+  earlier keys stay in Vault, and the service may sign with each of them, so a
+  configuration that is put back works again. The script takes over no key that
+  Vault already has under the next name. Before it makes one, it notes the name
+  in the settings, so that the next `configure` deletes the key of a run that
+  was cut off.
 - **Settings.** `<service>.json` in the second folder holds the group
   `secret_store` for the service's configuration, and the names and public keys
   of its signing keys. It holds nothing secret, and no service reads it.

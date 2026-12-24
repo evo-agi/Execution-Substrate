@@ -8,7 +8,7 @@ The script is `scripts/vault_setup.sh`. Its contract is section 7 of [.docs/syst
 
 Vault encrypts what it stores. The **unseal key** opens it. There is one, `init` shows it once, and it belongs in your password manager and nowhere else. Vault forgets it at every restart, so after a restart of the host someone has to type it in again.
 
-**Run steps 4, 5, 7 and 8 yourself, in your own terminal window.** Do not have an agent run them, and do not run them inside an agent's session: the unseal key is on the screen or typed in, and whoever reads it can open the Vault. An agent can do the other steps.
+**Run steps 4, 5, 7, 8 and 12 yourself, in your own terminal window.** Do not have an agent run them, and do not run them inside an agent's session: the unseal key is on the screen or typed in, and whoever reads it can open the Vault. An agent can do the other steps.
 
 ## What do I need?
 
@@ -171,6 +171,16 @@ ssh "$BOX_SSH" "sudo rm /etc/execution-substrate/secret-store/<service>.pem"
 
 A repair is not enough. With the unseal key, somebody can have copied the signing keys, or can have made a token for themselves that Vault does not list and `configure` cannot revoke. So make a new Vault: step 4. It makes new signing keys. Replace every secret that ES read from the old Vault where it was made, too.
 
+### 12. Make the next signing key
+
+The first half of replacing the signing keys of AGS and EGS:
+
+```bash
+ssh -t "$BOX_SSH" "sudo '$TOOL_DIR/vault_setup.sh' configure --new-signing-key ags --new-signing-key egs$ACCOUNTS"
+```
+
+It does what step 8 does, and then makes one more key for each service that you name. `/etc/execution-substrate/secret-store/ags.json` and `egs.json` name the new keys last, with their public keys. Nothing else is different yet: AGS and EGS sign with the keys that their configurations name. Repeat it only if you want yet another key, also after a run that was cut off: look at `ags.json` and `egs.json` first. Step 8 puts right what such a run left behind.
+
 ## Rolling ES back
 
 The rollback of an ES upgrade (`scripts/remote_alpha_upgrade_es.sh rollback`) can bring back an older ES that gives its runs a login for Vault. That ES starts and answers as ready, and neither the rollback nor a health check says that its runs can no longer read a secret from Vault. So look first, in the folder that you are about to give to `--backup-dir`:
@@ -196,6 +206,7 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | `[fail] <service> can do its work in Vault, and nothing else that was tried: …` | step 8. Someone has changed something in Vault: read the audit log (Notes) |
 | `[fail] going back did not work, look at vault.service: …` | the line says what failed. Put that right, then run step 4 again. If this script made the Vault from before, the next line names its configuration: step 9 |
 | `[fail] Vault holds something that this script did not make: …` | find out who made it. The script leaves it alone |
+| `Vault has a signing key <name> already, and <file> does not name it. …` | find out who made it, or whether the file is an old copy. The script takes no such key over |
 | `[fail] the audit log is written, without tokens: …` | step 8. If it stays, look at `journalctl -u vault` |
 | `… What the journal holds from before can have tokens and secrets as plain text` | someone changed Vault so that its log shows them, and the script has taken that back. The tokens have ended. Replace the secrets that ES has read since, where they were made. The unseal key is not in the log |
 | `the key <name> in Vault is not the one that <file> names. …`<br>`Vault does not have the key <name>, which <file> names. …`<br>`the key <name> in Vault is not one that this script made: …` | someone changed Vault or the file, and to change a key in Vault takes the unseal key or a root token. Find out who and when in the audit log (Notes). If you cannot, do step 11 |
@@ -230,10 +241,10 @@ One more line comes from another script. `scripts/remote_alpha_host_firewall.sh 
 
 ## Test Evidence
 
-- **Automated, in CI on every pull request:** the workflow `go.yml` runs the tests in `scripts/vault_setup_test.go` with a real Vault 2.2.2 and OpenSSL 3, at a terminal that the test controls, and with stand-ins for `systemctl` and `journalctl`. They cover `init` from nothing and over an earlier Vault, stopping it at the unseal key, `unseal` after a restart, signals and a lost terminal at every question, wrong keys, a program that answers in Vault's place, `configure` when nothing has changed, the kinds of damage that `check` has to name and `configure` has to repair, signing keys that somebody replaced, things in Vault that the script did not make, a program that disturbs Vault, the renewal of certificates, and the refusals.
+- **Automated, in CI on every pull request:** the workflow `go.yml` runs the tests in `scripts/vault_setup_test.go` with a real Vault 2.2.2 and OpenSSL 3, at a terminal that the test controls, and with stand-ins for `systemctl` and `journalctl`. They cover `init` from nothing and over an earlier Vault, stopping it at the unseal key, `unseal` after a restart, signals and a lost terminal at every question, wrong keys, a program that answers in Vault's place, `configure` when nothing has changed, the kinds of damage that `check` has to name and `configure` has to repair, signing keys that somebody replaced, the next signing key, things in Vault that the script did not make, a program that disturbs Vault, the renewal of certificates, and the refusals.
 - **By hand, 2026-12-24:** steps 2 to 10 as they are written here, and the look into the backup folder, over SSH as a user with `sudo`, on a real systemd 255 with HashiCorp's unit file and an earlier Vault, in a container of a cloud session. AGS and EGS had users of their own there, and ES ran as root. Step 9 ran in both ways. In step 4 the SSH connection was cut at each question, and the script and Vault were killed at once, as in a loss of power.
-- **Not run:** on a host of its own. Step 11 is step 4 over a Vault that this script made, which ran.
+- **Not run:** on a host of its own. Step 11 is step 4 over a Vault that this script made, which ran. Step 12 ran only in the automated tests.
 
 ## History
 
-- **2026-12-24:** first version, with the script.
+- **2026-12-24:** first version, with the script. Later that day: step 12, for the next signing key.

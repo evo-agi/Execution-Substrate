@@ -299,7 +299,8 @@ func (h *vaultHost) accountOptions() []string {
 	return []string{"--account", "ags=" + h.accounts["ags"], "--account", "egs=" + h.accounts["egs"], "--account", "es=" + h.accounts["es"]}
 }
 
-// run runs one action at a terminal and answers its questions.
+// run runs one action, with its options if it has any, at a terminal and
+// answers its questions.
 func (h *vaultHost) run(t *testing.T, action string, answers ...[2]string) vaultSetupRun {
 	t.Helper()
 	return h.runWith(t, nil, action, answers...)
@@ -312,7 +313,7 @@ func (h *vaultHost) runWith(t *testing.T, changes map[string]any, action string,
 	if answers == nil {
 		answers = [][2]string{}
 	}
-	command := h.command(t, layout, answers, append([]string{action}, h.accountOptions()...)...)
+	command := h.command(t, layout, answers, append(strings.Fields(action), h.accountOptions()...)...)
 	var stderr bytes.Buffer
 	command.Stderr = &stderr
 	out, err := command.Output()
@@ -1172,6 +1173,13 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 		{"another drop-in", file(func(t *testing.T) {
 			h.replace(t, dropin, "MemorySwapMax=0", "MemorySwapMax=infinity")
 		}), "Vault runs as this script set it up: vault.service has other settings: run configure", ""},
+		{"one more line in the drop-in, and a start with it", file(func(t *testing.T) {
+			h.replace(t, dropin, "LimitCORE=0\n", "LimitCORE=0\nEnvironment=GODEBUG=x509sha1=1\n")
+			for _, action := range []string{"daemon-reload", "stop", "start"} {
+				h.systemctl(t, action)
+			}
+			h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
+		}), "Vault runs as this script set it up: vault.service has other settings: run configure", ""},
 		{"systemd has not read the drop-in", file(func(t *testing.T) {
 			unit := h.unit(t)
 			unit["exec"] = unit["package_exec"]
@@ -1552,8 +1560,6 @@ func TestVaultSetupKeepsToItsSigningKeys(t *testing.T) {
 	}
 }
 
-// Everybody on the host can disturb Vault while it makes a root token. That
-// must not look like a wrong unseal key. A signal must not leave a root token.
 // newKeyForImport makes a signing key outside Vault, in the form in which
 // Vault takes one in: an AES key under Vault's public key, and after it the
 // signing key under the AES key (RFC 5649).
@@ -1597,6 +1603,125 @@ func newKeyForImport(t *testing.T, publicKeyPEM string) string {
 	return base64.StdEncoding.EncodeToString(slices.Concat(wrapped, first, text))
 }
 
+// A new signing key is one more key: the service goes on with the one before
+// until its configuration names the new one.
+func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
+	t.Parallel()
+	h := newVaultHost(t)
+	h.init(t)
+	const settingsFile = "etc/secret-store/ags.json"
+	next := func(t *testing.T, services ...string) string {
+		t.Helper()
+		run := h.run(t, "configure --new-signing-key "+strings.Join(services, " --new-signing-key "), [2]string{"paste): ", h.key + "\n"})
+		run.requireGood(t)
+		if strings.Contains(run.output, "restart") {
+			t.Errorf("nothing that a running service has read is different:\n%s", run.output)
+		}
+		return run.output
+	}
+	// requireKeys requires that the service can sign with each key that its
+	// settings name, and that these are number 1 to count.
+	requireKeys := func(t *testing.T, service string, count int) []string {
+		t.Helper()
+		var public []string
+		for i, key := range h.settings(t, service).SigningKeys {
+			if key.Name != fmt.Sprintf("%s-signing-%d", service, i+1) || slices.Contains(public, key.PublicKeyHex) {
+				t.Errorf("key %d of %s is %+v, after %v", i+1, service, key, public)
+			}
+			publicKey, err := hex.DecodeString(key.PublicKeyHex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signer, err := secretstore.NewSigner(h.store(t, service), key.Name, publicKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := signer.Check(t.Context()); err != nil {
+				t.Errorf("%s cannot sign with %s: %v", service, key.Name, err)
+			}
+			public = append(public, key.PublicKeyHex)
+		}
+		if len(public) != count {
+			t.Fatalf("%s has %d signing keys, not %d", service, len(public), count)
+		}
+		return public
+	}
+
+	first, egs := requireKeys(t, "ags", 1), h.read(t, "etc/secret-store/egs.json")
+	output := next(t, "ags")
+	for _, line := range []string{"new signing key ags-signing-2\n", "policy ags written\n", "ags still signs with the key that its configuration names\n"} {
+		if strings.Count(output, line) != 1 {
+			t.Errorf("the output does not have the line %q once:\n%s", line, output)
+		}
+	}
+	second := requireKeys(t, "ags", 2)
+	if second[0] != first[0] {
+		t.Error("the first key of ags has changed")
+	}
+	if !bytes.Equal(egs, h.read(t, "etc/secret-store/egs.json")) {
+		t.Error("egs has other settings, and nobody asked for a key for it")
+	}
+	before := h.inside(t)
+	h.configure(t).requireGood(t)
+	if after := h.inside(t); after != before {
+		t.Errorf("configure without the option changed Vault\nfrom %s\nto %s", before, after)
+	}
+
+	t.Run("a run that is cut off", func(t *testing.T) {
+		h.prefix = []string{"/usr/bin/env", "CUT_OFF_AFTER=make_signing_key"}
+		run := h.run(t, "configure --new-signing-key ags", [2]string{"paste): ", h.key + "\n"})
+		h.prefix = nil
+		if keys := h.root(t).names(t, "transit/keys"); run.code != -9 || !slices.Contains(keys, "ags-signing-3") {
+			t.Fatalf("the run was not cut off after it made the key: exit status %d\n%s", run.code, run.output)
+		}
+		h.run(t, "check").requireFailure(t, "ags's settings: "+h.path(settingsFile)+" is missing or damaged: run configure")
+		repaired := h.configure(t)
+		repaired.requireGood(t)
+		if !strings.Contains(repaired.output, "signing key ags-signing-3 deleted: the run that made it was cut off\n") {
+			t.Errorf("configure does not say what it did with the key:\n%s", repaired.output)
+		}
+		if after := h.inside(t); after != before {
+			t.Errorf("Vault is not as it was before that run\nbut %s\nand was %s", after, before)
+		}
+		if again := requireKeys(t, "ags", 2); !slices.Equal(again, second) {
+			t.Errorf("ags has the keys %v, and had %v", again, second)
+		}
+	})
+
+	t.Run("a key that somebody else made", func(t *testing.T) {
+		const planted = "transit/keys/ags-signing-3"
+		root := h.root(t)
+		root.call(t, http.MethodPost, planted, map[string]any{"type": "ed25519"})
+		found, settings := h.inside(t), h.read(t, settingsFile)
+		h.run(t, "configure --new-signing-key ags", [2]string{"paste): ", h.key + "\n"}).requireFailure(t,
+			"vault setup: Vault has a signing key ags-signing-3 already, and "+h.path(settingsFile)+" does not name it. Find out who made it")
+		if after := h.inside(t); after != found || !bytes.Equal(settings, h.read(t, settingsFile)) {
+			t.Errorf("the refused run changed something: Vault has\n%s\nand had\n%s", after, found)
+		}
+		root = h.root(t)
+		root.call(t, http.MethodPost, planted+"/config", map[string]any{"deletion_allowed": true})
+		root.call(t, http.MethodDelete, planted, nil)
+	})
+
+	t.Run("not while another key is wrong", func(t *testing.T) {
+		good := h.read(t, settingsFile)
+		h.replace(t, settingsFile, h.settings(t, "ags").SigningKeys[0].PublicKeyHex, h.settings(t, "egs").SigningKeys[0].PublicKeyHex)
+		h.run(t, "configure --new-signing-key egs", [2]string{"paste): ", h.key + "\n"}).requireFailure(t, "the key ags-signing-1 in Vault is not the one that ")
+		if keys := h.root(t).names(t, "transit/keys"); len(keys) != 3 {
+			t.Errorf("Vault has the keys %v", keys)
+		}
+		h.write(t, settingsFile, good)
+	})
+
+	t.Run("for both services", func(t *testing.T) {
+		next(t, "egs", "ags")
+		requireKeys(t, "ags", 3)
+		requireKeys(t, "egs", 2)
+	})
+}
+
+// Everybody on the host can disturb Vault while it makes a root token. That
+// must not look like a wrong unseal key. A signal must not leave a root token.
 func TestVaultSetupMakesItsRootTokenUndisturbed(t *testing.T) {
 	t.Parallel()
 	h := newVaultHost(t)
@@ -2151,10 +2276,8 @@ func TestVaultSetupRefusals(t *testing.T) {
 		// 001 is the test's own folder, so the refusal names the file itself and
 		// not the way there.
 		{"a program that others can change, behind a link to its folder", func(t *testing.T, h *vaultHost) {
-			for _, folder := range []string{"links", "real"} {
-				if err := os.Mkdir(h.path(folder), 0o755); err != nil {
-					t.Fatal(err)
-				}
+			if err := errors.Join(os.Mkdir(h.path("links"), 0o755), os.Mkdir(h.path("real"), 0o755)); err != nil {
+				t.Fatal(err)
 			}
 			h.write(t, "real/program", nil)
 			openToOthers(t, h.path("real/program"))
@@ -2299,7 +2422,8 @@ func TestVaultSetupRefusals(t *testing.T) {
 
 	t.Run("arguments", func(t *testing.T) {
 		h := newHostWithoutVault(t, "/bin/false")
-		for _, arguments := range [][]string{{}, {"reset"}, {"check", "--account", "mags=mags"}, {"check", "--account", "ags"}, {"check", "--account", "ags="}} {
+		for _, arguments := range [][]string{{}, {"reset"}, {"check", "--account", "mags=mags"}, {"check", "--account", "ags"}, {"check", "--account", "ags="},
+			{"check", "--new-signing-key", "ags"}, {"configure", "--new-signing-key", "es"}, {"configure", "--new-signing-key"}} {
 			command := h.command(t, h.layout, nil, arguments...)
 			out, _ := command.CombinedOutput()
 			if command.ProcessState.ExitCode() != 2 || !strings.Contains(string(out), "usage: vault_setup.sh") {

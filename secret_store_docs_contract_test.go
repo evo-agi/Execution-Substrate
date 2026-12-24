@@ -167,7 +167,7 @@ var secretStoreRules = []string{
 	"Vault is sealed after every restart, of the host or of Vault alone, until an operator unseals it. Until then no service that uses the store starts, and one that is running can neither read nor sign. Once Vault is unsealed the next call works, without a restart of the service.",
 	"It runs as root on that host, and only from a copy that no other user can change, because whoever can change it can take the unseal key.",
 	"| `init` | makes a new, empty Vault, then does what `configure` does | a confirmation, and the new unseal key typed back |",
-	"| `configure` | makes everything as this page says, and keeps the signing keys, and the certificates that are good | the unseal key |",
+	"| `configure` | makes everything as this page says, and keeps the signing keys, and the certificates that are good. With `--new-signing-key ags`, or `egs`, or both, it also makes the next signing key | the unseal key |",
 	"| `unseal` | opens Vault after a restart | the unseal key |",
 	"| `check` | says whether Vault runs as the script set it up, and whether each service can do its work in it. It also tries a list of things that the service must not be able to do, as the service's user, and changes nothing | nothing |",
 	"| the private key and the configuration: root and Vault's group |",
@@ -187,7 +187,8 @@ var secretStoreRules = []string{
 	"- **Every request is logged.** Vault writes its audit log to the journal of `vault.service`, with tokens, secrets and signatures as keyed hashes. When a setting of Vault makes the log show some of them as plain text, `configure` takes it back and says so. The unseal key is in no such log.",
 	"- **The journal does not keep the audit log for ever.** It drops its oldest lines when it is full, and every user of the host can fill it.",
 	"The service has to be restarted after that, because it reads its certificate only when it starts. The script says so when it writes the certificate, and a later run does not say it again.",
-	"- **Signing keys are numbered**, `ags-signing-1` being the first of AGS. Vault makes them, with export and plaintext backup off. `configure` makes the first one when a service has none. The script has no action yet that makes the next.",
+	"- **Signing keys are numbered**, `ags-signing-1` being the first of AGS. Vault makes them, with export and plaintext backup off. `configure` makes the first one when a service has none, and with `--new-signing-key` the next one.",
+	"- **A new signing key changes nothing by itself.** The service goes on with the key that its configuration names, and its readers trust only that one. The earlier keys stay in Vault, and the service may sign with each of them, so a configuration that is put back works again. The script takes over no key that Vault already has under the next name. Before it makes one, it notes the name in the settings, so that the next `configure` deletes the key of a run that was cut off.",
 	"- **Settings.** `<service>.json` in the second folder holds the group `secret_store` for the service's configuration, and the names and public keys of its signing keys. It holds nothing secret, and no service reads it.",
 	"- **The settings are the record of the signing keys.** `configure` stops when Vault no longer has a key that they name, or has another one under its name, and it does not take over a key that they do not name. When the file is missing or damaged, it takes the keys that Vault has, and says that somebody has to compare their public keys.",
 	"- **After a stolen unseal key only a new Vault helps.** Whoever had the key may have a copy of the signing keys. They may also have a batch token that they made for themselves: Vault stores no such token, so `configure` cannot list or revoke it. `init` makes a new Vault with new signing keys. A secret that ES reads has to be replaced where it was made.",
@@ -346,7 +347,7 @@ func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
 
 	runbook := mustRead(t, vaultSetupRunbook)
 	assertContainsAll(t, vaultSetupRunbook, runbook,
-		"**Run steps 4, 5, 7 and 8 yourself, in your own terminal window.** Do not have an agent run them",
+		"**Run steps 4, 5, 7, 8 and 12 yourself, in your own terminal window.** Do not have an agent run them",
 		"`check` fails from "+field("renew_days")+" days before the end of one.",
 		"sudo rm "+field("dropin")+" &&",
 		"`"+field("data_parent")+"/data-<time>`",
@@ -365,7 +366,7 @@ func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
 			alone = append(alone, number)
 		}
 	}
-	if want := []string{"4", "5", "7", "8"}; !slices.Equal(alone, want) {
+	if want := []string{"4", "5", "7", "8", "12"}; !slices.Equal(alone, want) {
 		t.Errorf("the steps of %s that handle the unseal key are %q, and it names %q as the operator's own", vaultSetupRunbook, alone, want)
 	}
 	// What the runbook says the script prints is what the script prints.
@@ -375,7 +376,7 @@ func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
 		"going back did not work, look at ", " is missing or damaged, so nothing shows that Vault still has the same keys. ", " in Vault is not the one that ", "Vault does not have the key ",
 		" in Vault is not one that this script made: ", "another program on this host disturbed Vault while it made a root token. ", " have the same user ",
 		" has other members, who can read what is meant for ", " says: this systemd has other values for ",
-		" too, so Vault may do something else than this script set up. ", ", which others can change: ", "what ended the run: ",
+		" already, and ", " too, so Vault may do something else than this script set up. ", ", which others can change: ", "what ended the run: ",
 		"Vault does not accept this unseal key", "Vault does not answer at ", "run this from a copy that only root can change. ",
 		"this needs a terminal: ", "another run of this script is under way: ", "can use Vault, as the user ", "if it runs", "Result: everything is as it should be",
 		"Vault is open. The action check says whether the services can use it", " days",
