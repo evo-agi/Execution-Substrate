@@ -125,7 +125,9 @@ These labels matter because implementation shape and public contract are related
 | `es/api/server.go` | HTTP route registration, caller authorization, request decoding, lifecycle path parsing, HTTP error shaping, handler-to-service dispatch | Admission logic, Nomad interaction, lifecycle state | This is where public lifecycle requests first enter ES |
 | `es/app/app.go` | App construction, service/server assembly, TLS HTTP server startup/shutdown, startup initialization sequencing | Admission rules, submit logic, lifecycle projection logic | This is the lifecycle slice's top-level wiring entrypoint |
 | `es/admission/service.go` | Core service construction, dependency clients, verifier setup, runtime-trust initialization, health snapshot, `Prepare` path, shared fetch/verify helpers | Nomad job construction, logs/cancel projection, runtime token ownership | This is the main admission implementation hub |
-| `es/admission/policy.go` and `es/admission/policy_payload.go` | ES-local admission policy seam, typed policy context/decision structures, built-in selected static-script content policy, and bounded static-script payload text extraction | CGS/EGS policy-language redesign, OPA/Rego, customer policy config, external policy services, durable policy-decision storage, CP prompt/workspace parsing | This keeps ES final admission policy local and replaceable without turning policy into a broad language or cross-service authority surface |
+| `es/admission/owner_policy.go` | Opening the owner policy at start, and asking its rules about a run, its network and each of its mounts (`contracts.md`, section 5D). The document, the signatures and the evaluation are in `es/ownerpolicy`, and its storage and floor in `es/controlstate` | Rule text or rule ids in a public answer, rules from a request or from `es.json`, an evaluator outside ES's process | ES decides what may run by what the owner signed, and by nothing a caller or another service can supply |
+| `es/admission/static_script_payload.go` | The one read of a `static-script` payload and the check of its shape | Judging what the script does, CP prompt/workspace parsing | The bytes that were checked are the bytes that run |
+| `es/admission/decision_record.go` | What ES puts into its record of admission decisions for one `:prepare` or `:submit`, the refusal when an entry cannot be stored, and the log line of each entry | How the record is stored, checked and trimmed (`es/controlstate/decision.go`), what a run does after its admission, any decision | This keeps every admit and refusal in one record without letting the record decide |
 | `es/admission/executionpackage.go` | Run-scoped staging layout, container-visible runtime layout, payload staging, reserved result-path staging, and shared mount-spec/wrapper assembly inputs | Artifact verification, lifecycle projection, public DTOs | This localizes the current submit-side package-resolution and staging conventions |
 | `es/admission/runtimeprofile.go` | Bounded runtime-profile selection, validation, image selection, and non-secret profile environment metadata | Package-kind redesign, lifecycle semantics, secret brokerage | This keeps the Control Plane normal-shell runtime contract explicit without moving CP control behavior into ES |
 | `es/admission/authorityhandoff.go` | Bounded non-secret authority handoff DTO assembly and recovery from submitted runtime specs | Live credential state, policy approval state, scheduler identity, lifecycle storage | This keeps the CP-consumable handoff read surface grounded in facts ES selected and injected |
@@ -186,7 +188,7 @@ Observability placement:
 - `app.New` validates config, constructs `admission.Service`, constructs the API server, and builds the TLS HTTP server.
 - `App.Start` calls `service.Initialize(ctx)` before the HTTP listener starts serving.
 - `service.Initialize` fetches the signed runtime-trust payload from EGS, canonicalizes it, verifies its signature, normalizes it, and caches it in memory.
-- `service.Health` checks ARS readiness and combines that check with the cached trust-policy-loaded state.
+- `service.Health` checks ARS readiness, asks EGS for the trust model as an admission does, and asks the record of admission decisions whether it takes entries (contracts section 5C). ES is ready only when all three are.
 
 Dependency wiring:
 
@@ -278,12 +280,24 @@ What the app layer delegates:
    this step, and a request it refuses gets its
    `400 unsupported_runtime_profile` here. It reads ES configuration only,
    so a refused run fetches no payload.
-9. Evaluate ES Admission Policy Layer v0 in the same shared admission helper
-   used by `Prepare` and `Submit`. If an enabled policy requires payload
-   inspection, read only bounded static-script payload text through the
-   explicit payload digest already discovered through ARS and cross-checked
-   against aggregate evidence, from payload bytes that hash to that digest.
-10. Assemble and return `PrepareResult`.
+9. Ask the owner policy, in the same shared admission helper used by `Prepare`
+   and `Submit`, whether the run may run and, for a run that gets a network,
+   whether it may use it through the lane of step 8 (contracts section 5D). A
+   run it does not permit fetches no payload. Then read the payload of a
+   `static-script` through the explicit payload digest already discovered
+   through ARS and cross-checked against aggregate evidence, from bytes that
+   hash to that digest, and check its shape.
+10. Store the admit in the record of admission decisions (contracts section
+    5C), then return the `PrepareResult`. When the entry cannot be stored,
+    refuse with `503 decision_record_unavailable`.
+
+`Prepare` and `Submit` each begin one `decision` (`es/admission/decision_record.go`)
+and hand it down in the request's context. Each step above names its stage
+there and adds the facts it has established, so the entry of a refusal says
+where ES stopped and what it knew by then. `decision.close`, deferred by both,
+stores the entry of a refusal and turns the answer into
+`503 decision_record_unavailable` when it cannot. A body that the ES API cannot
+read as a request reaches the record through `Service.RefuseRequest`.
 
 There is no ACS hop in this runtime-config path.
 
@@ -292,8 +306,9 @@ What `Prepare` reads:
 - ARS runtime-facing discovery plus aggregate artifact evidence from ARS
 - the validated workload-zone Vault config reference from ES startup config
 - the v2 trust model from EGS, asked for by this admission
-- bounded static-script payload text from ARS only when an enabled ES
-  admission policy requires that input class
+- the payload of a `static-script` from ARS, to check its shape
+- the owner policy as `NewService` read and verified it when ES started, not
+  the database again
 - CGS is not a current read dependency of `Prepare` or `Submit`
 
 **Implementation invariants**
@@ -302,12 +317,12 @@ What `Prepare` reads:
 - `Prepare` does not build or submit a Nomad job.
 - `Prepare` does not create local staging directories.
 - `Prepare` does not call CGS or consume a CGS authorize response.
-- `Prepare` may read bounded payload bytes for policy input only through the
+- `Prepare` reads bounded payload bytes only through the
   explicit ARS payload digest carried by the already validated
   discovery/evidence relationship; it does not treat `artifact_digest` as a
   payload locator.
 - Policy denials use stable reason codes and safe messages only. The
-  implementation must not log or return raw payload text, matched content, CP
+  implementation must not log or return raw payload text, CP
   prompt/workspace material, model output, logs, retained bundles, support
   bundles, credentials, environment values, DB contents, process records, or
   cert/key/TLS/SPIFFE/Vault/WebAuthn/passkey/API-key material.
@@ -338,14 +353,15 @@ What `Prepare` reads:
    an ES synchronization guarantee. After the owned copy completes, later
    caller mutation cannot change admitted or submitted state, and downstream
    defensive copies do not create a second mutable authority.
-4. Continue the shared path, including ES
-   Admission Policy Layer v0, and retain the exact workload-zone Vault config
-   reference that selected the successfully fetched config and auth plan.
+4. Continue the shared path, including the owner policy, and retain the exact
+   workload-zone Vault config reference that selected the successfully fetched
+   config and auth plan.
 5. Capture one private immutable submit/config snapshot immediately after
    admission.
 6. Resolve all remaining source-grounded facts before side effects, in this
-   order: submit gates; resources; primary payload bytes (verified against the
-   signed payload digest); runtime-support bytes
+   order: submit gates; the limits the owner policy was asked about; the primary
+   payload bytes that admission read (verified against the signed payload
+   digest); runtime-support bytes
    and content identity; governed mount discovery/evidence/payload plus one
    bounded gzip/tar traversal; normalized Vault and combined trust bytes;
    platform-state owner; and the complete plan, material, and host context.
@@ -366,6 +382,11 @@ What `Prepare` reads:
 9. Generate the current internal execution locator:
   - public `run_id`
   - internal `nomad_job_id = exec-<run_id>`
+
+    Then store the admit, with the run ID, in the record of admission decisions
+    (`decision.admit`, contracts section 5C). When the entry cannot be stored,
+    refuse with `503 decision_record_unavailable`: nothing below happens. A
+    failure of a later step stores a second entry with the same run ID.
 10. Derive the run projection from only the plan, captured host context, and
     locator. The semantic plan is admitted semantic truth only; this host/run
     projection adds additional execution-shaping facts: owner/run/endpoint
@@ -868,7 +889,7 @@ and Linux cross-compilation are not substitutes.
 ### Resource acquisition and material ownership
 
 Dependency JSON bodies are limited to 256 KiB before strict decoding. The
-Admission Policy Layer payload remains 256 KiB, the primary Submit payload is
+payload of a `static-script` is limited to 256 KiB, the primary Submit payload to
 32 MiB, and mount transport is 8 MiB per mount/32 MiB aggregate. Runtime
 support is a stable no-follow regular file limited to 32 MiB. Normalized Vault
 CA and system CA sources are each 256 KiB; the combined bundle is at most
@@ -1154,7 +1175,7 @@ Operator helper ownership in the current slice:
   - substrate failure (Docker / Nomad / runtime availability)
   - execution failure after successful submit
   - invalid input
-  - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)
+  - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted` and `owner_policy_refused`)
 - the compact troubleshooting matrix for those categories lives in `.runbooks/system/Governed Execution ES System Bring-Up.md`; later helpers point operators there for the matching logs, readiness checks, staging-inspection guidance, and next action
 - `scripts/50_lifecycle.sh` now observes execution strictly through public ES lifecycle endpoints rather than through Nomad job/eval IDs.
 
@@ -1164,6 +1185,7 @@ Operator helper ownership in the current slice:
 
 - `Prepare` is a bounded but live code path.
 - `Prepare` and `Submit` now share one internal admission helper instead of maintaining separate admission pipelines.
+- ES stores each admission decision in its installation database and reads none back to decide anything (`es/controlstate/decision.go`, contracts section 5C). The entries are no run state.
 - ES has no lifecycle store and uses one explicit internal execution-locator policy whose current lookup is `run_id -> exec-<run_id>`.
 - Lifecycle uses one explicit projected-allocation policy instead of a broader allocation model.
 - Log retrieval is a minimal latest-allocation stdout path.
@@ -1189,7 +1211,7 @@ These are active implementation choices, not automatically permanent design comm
 - No streaming log implementation
 - No streaming result implementation
 - No result-content interpretation by ES
-- No ES-owned checkpoint or terminal decision persistence
+- No ES-owned checkpoint or terminal decision persistence: the record of admission decisions (section 14) says what ES admitted and refused, not how a run ended
 - No token minting or token population in the ES runtime-identity workspace
 - No scheduler abstraction above Nomad in the current slice
 

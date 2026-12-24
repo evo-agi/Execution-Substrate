@@ -134,7 +134,6 @@ func TestRetainedResultAuthConfigRequiresCanonicalExplicitInputs(t *testing.T) {
 func TestRetainedResultSubmitExamplesPassFullConfigValidation(t *testing.T) {
 	for _, name := range []string{
 		"es.json",
-		"es.configured_literal_policy_demo.json",
 		"es.operator_and_control_plane.json",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -444,285 +443,34 @@ func TestConfigValidateAllowsPrepareOnlyConfiguration(t *testing.T) {
 	}
 }
 
-func TestAdmissionPolicyConfigValidateAcceptsHarmlessStaticScriptLiteralMarker(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-
-	if err := cfg.Validate("admission_policy.configured_static_script_literal_deny"); err != nil {
-		t.Fatalf("expected configured static-script literal deny policy to validate, got %v", err)
-	}
-}
-
-func TestConfiguredLiteralPolicyDemoExampleActivatesAdmissionPolicy(t *testing.T) {
-	examplePath := testutil.Path(filepath.Join(".examples", "config", "es.configured_literal_policy_demo.json"))
-	raw, err := os.ReadFile(examplePath)
-	if err != nil {
-		t.Fatalf("read configured literal policy demo example: %v", err)
-	}
-
-	var cfg Config
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		t.Fatalf("decode configured literal policy demo example: %v", err)
-	}
-	if cfg.AdmissionPolicy == nil || cfg.AdmissionPolicy.ConfiguredStaticScriptLiteralDeny == nil {
-		t.Fatalf("configured literal policy demo example must activate configured_static_script_literal_deny")
-	}
-
-	policy := cfg.AdmissionPolicy.ConfiguredStaticScriptLiteralDeny
-	if policy.Mode != ConfiguredStaticScriptLiteralDenyModeEnforce {
-		t.Fatalf("configured literal policy demo example must use enforce mode")
-	}
-	if len(policy.Entries) != 1 {
-		t.Fatalf("configured literal policy demo example must carry exactly one placeholder entry")
-	}
-	entry := policy.Entries[0]
-	if entry.InputClass != ConfiguredStaticScriptLiteralDenyInputClassStaticScriptPayloadText {
-		t.Fatalf("configured literal policy demo example must use static_script_payload_text")
-	}
-	if strings.TrimSpace(entry.ID) == "" || strings.TrimSpace(entry.Literal) == "" {
-		t.Fatalf("configured literal policy demo example must use a safe ID and placeholder literal")
-	}
-	if err := cfg.AdmissionPolicy.Validate(); err != nil {
-		t.Fatalf("configured literal policy demo admission policy must validate: %v", err)
-	}
-}
-
-func TestAdmissionPolicyConfigValidateRejectsInvalidEntryID(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	cfg.Entries[0].ID = "not safe"
-
-	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
-	if err == nil {
-		t.Fatalf("expected invalid configured literal deny entry ID to fail validation")
-	}
-	if !strings.Contains(err.Error(), "entries[0].id") {
-		t.Fatalf("expected entry ID validation error, got %v", err)
-	}
-}
-
-func TestAdmissionPolicyConfigValidateRejectsDuplicateEntryIDs(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	cfg.Entries = append(cfg.Entries, ConfiguredStaticScriptLiteralDenyEntryConfig{
-		ID:         cfg.Entries[0].ID,
-		InputClass: ConfiguredStaticScriptLiteralDenyInputClassStaticScriptPayloadText,
-		Literal:    "ES_DEMO_LITERAL_MARKER_DUPLICATE",
-	})
-
-	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
-	if err == nil {
-		t.Fatalf("expected duplicate configured literal deny entry ID to fail validation")
-	}
-	if !strings.Contains(err.Error(), "entries[1].id") || !strings.Contains(err.Error(), "unique") {
-		t.Fatalf("expected duplicate entry ID validation error, got %v", err)
-	}
-}
-
-func TestAdmissionPolicyConfigValidateRejectsOversizedLiteralWithoutEchoingValue(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	unsafeLiteral := "ES_PRIVATE_MARKER_" + strings.Repeat("X", MaxConfiguredStaticScriptLiteralDenyLiteralBytes+1)
-	cfg.Entries[0].Literal = unsafeLiteral
-
-	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
-	if err == nil {
-		t.Fatalf("expected oversized configured literal to fail validation")
-	}
-	if !strings.Contains(err.Error(), "entries[0].literal") {
-		t.Fatalf("expected literal validation error, got %v", err)
-	}
-	if strings.Contains(err.Error(), unsafeLiteral) {
-		t.Fatalf("configured literal validation error must not echo the literal value")
-	}
-}
-
-func TestAdmissionPolicyConfigValidateRejectsEmptyLiteral(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	cfg.Entries[0].Literal = ""
-
-	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
-	if err == nil {
-		t.Fatalf("expected empty configured literal to fail validation")
-	}
-	if !strings.Contains(err.Error(), "entries[0].literal") {
-		t.Fatalf("expected literal validation error, got %v", err)
-	}
-}
-
-func TestAdmissionPolicyConfigValidateRejectsWhitespaceOnlyLiteral(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	unsafeLiteral := "   "
-	cfg.Entries[0].Literal = unsafeLiteral
-
-	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
-	if err == nil {
-		t.Fatalf("expected whitespace-only configured literal to fail validation")
-	}
-	if !strings.Contains(err.Error(), "entries[0].literal") {
-		t.Fatalf("expected literal validation error, got %v", err)
-	}
-	assertConfigValidationErrorOmitsLiteral(t, err, unsafeLiteral)
-}
-
-func TestAdmissionPolicyConfigValidateRejectsTooManyEntries(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	for len(cfg.Entries) <= MaxConfiguredStaticScriptLiteralDenyEntries {
-		cfg.Entries = append(cfg.Entries, ConfiguredStaticScriptLiteralDenyEntryConfig{
-			ID:         "marker-extra",
-			InputClass: ConfiguredStaticScriptLiteralDenyInputClassStaticScriptPayloadText,
-			Literal:    "ES_DEMO_LITERAL_MARKER_EXTRA",
+// A configuration that still carries the retired literal search expects a
+// check ES no longer has, so ES refuses the setting whatever it holds: a
+// setting that was switched off is refused too, and so is null.
+func TestLoadRefusesTheRetiredStaticScriptLiteralSetting(t *testing.T) {
+	const want = "decode config: admission_policy.configured_static_script_literal_deny is retired; remove it from es.json"
+	for name, value := range map[string]string{
+		"enforced":     `{"mode": "enforce", "entries": [{"id": "marker", "input_class": "static_script_payload_text", "literal": "ES_DEMO_LITERAL_MARKER"}]}`,
+		"disabled":     `{"mode": "disabled"}`,
+		"empty object": `{}`,
+		"null":         `null`,
+		"other type":   `true`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			document := strings.Replace(validTestConfigJSON(), "{", `{"admission_policy": {"configured_static_script_literal_deny": `+value+`},`, 1)
+			if _, err := Load(writeTempConfig(t, document)); err == nil || err.Error() != want {
+				t.Fatalf("Load returned %v, want %q", err, want)
+			}
 		})
 	}
 
-	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
-	if err == nil {
-		t.Fatalf("expected too many configured literal deny entries to fail validation")
+	// The refusal is about the setting: the same document without it loads,
+	// and a configuration written from Go does not carry the key.
+	if _, err := Load(writeTempConfig(t, strings.Replace(validTestConfigJSON(), "{", `{"admission_policy": {},`, 1))); err != nil {
+		t.Fatalf("the document without the setting: %v", err)
 	}
-	if !strings.Contains(err.Error(), "entries") {
-		t.Fatalf("expected entries validation error, got %v", err)
-	}
-}
-
-func TestAdmissionPolicyConfigValidateRejectsEnforceWithoutEntries(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	cfg.Entries = nil
-
-	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
-	if err == nil {
-		t.Fatalf("expected enforce mode without configured literal entries to fail validation")
-	}
-	if !strings.Contains(err.Error(), "entries") {
-		t.Fatalf("expected entries validation error, got %v", err)
-	}
-}
-
-func TestAdmissionPolicyConfigValidateRejectsInvalidMode(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	cfg.Mode = ConfiguredStaticScriptLiteralDenyPolicyMode("audit")
-
-	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
-	if err == nil {
-		t.Fatalf("expected invalid configured literal deny mode to fail validation")
-	}
-	if !strings.Contains(err.Error(), "mode") {
-		t.Fatalf("expected mode validation error, got %v", err)
-	}
-}
-
-func TestAdmissionPolicyConfigValidateAllowsDisabledWithoutEntries(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	cfg.Mode = ConfiguredStaticScriptLiteralDenyModeDisabled
-	cfg.Entries = nil
-
-	if err := cfg.Validate("admission_policy.configured_static_script_literal_deny"); err != nil {
-		t.Fatalf("expected disabled configured literal deny policy without entries to validate, got %v", err)
-	}
-}
-
-func TestAdmissionPolicyConfigValidateAllowsDisabledWithValidEntries(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	cfg.Mode = ConfiguredStaticScriptLiteralDenyModeDisabled
-
-	if err := cfg.Validate("admission_policy.configured_static_script_literal_deny"); err != nil {
-		t.Fatalf("expected disabled configured literal deny policy with valid entries to validate, got %v", err)
-	}
-}
-
-func TestAdmissionPolicyConfigValidateRejectsDisabledWithInvalidEntries(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	cfg.Mode = ConfiguredStaticScriptLiteralDenyModeDisabled
-	cfg.Entries[0].Literal = ""
-
-	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
-	if err == nil {
-		t.Fatalf("expected disabled configured literal deny policy with invalid entries to fail validation")
-	}
-	if !strings.Contains(err.Error(), "entries[0].literal") {
-		t.Fatalf("expected literal validation error, got %v", err)
-	}
-}
-
-func TestAdmissionPolicyConfigValidateRejectsUnsupportedInputClass(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	cfg.Entries[0].InputClass = ConfiguredStaticScriptLiteralDenyInputClass("workspace_archive")
-
-	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
-	if err == nil {
-		t.Fatalf("expected unsupported configured literal deny input class to fail validation")
-	}
-	if !strings.Contains(err.Error(), "entries[0].input_class") {
-		t.Fatalf("expected input class validation error, got %v", err)
-	}
-}
-
-func TestAdmissionPolicyConfigValidateTreatsRegexLikeLiteralAsLiteralConfig(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	cfg.Entries[0].Literal = "^ES_DEMO_LITERAL_MARKER.*$"
-
-	if err := cfg.Validate("admission_policy.configured_static_script_literal_deny"); err != nil {
-		t.Fatalf("expected regex-looking configured literal to validate as literal text, got %v", err)
-	}
-}
-
-func TestAdmissionPolicyConfigValidateRejectsControlCharactersWithoutEchoingValue(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	unsafeLiteral := "ES_PRIVATE_MARKER_WITH_CONTROL\n"
-	cfg.Entries[0].Literal = unsafeLiteral
-
-	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
-	if err == nil {
-		t.Fatalf("expected configured literal with control character to fail validation")
-	}
-	if !strings.Contains(err.Error(), "entries[0].literal") {
-		t.Fatalf("expected literal validation error, got %v", err)
-	}
-	if strings.Contains(err.Error(), unsafeLiteral) {
-		t.Fatalf("configured literal validation error must not echo the literal value")
-	}
-}
-
-func TestAdmissionPolicyConfigValidateRejectsUnicodeControlAndNonPrintableLiteralsWithoutEchoingValue(t *testing.T) {
-	tests := []struct {
-		name          string
-		unsafeLiteral string
-	}{
-		{name: "non_ascii_control", unsafeLiteral: "ES_PRIVATE_MARKER_\u0085"},
-		{name: "format_invisible", unsafeLiteral: "ES_PRIVATE_MARKER_\u200b"},
-		{name: "unassigned_non_printable", unsafeLiteral: "ES_PRIVATE_MARKER_\u0378"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-			cfg.Entries[0].Literal = tt.unsafeLiteral
-
-			err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
-			if err == nil {
-				t.Fatalf("expected configured literal with non-printable Unicode to fail validation")
-			}
-			if !strings.Contains(err.Error(), "entries[0].literal") {
-				t.Fatalf("expected literal validation error, got %v", err)
-			}
-			assertConfigValidationErrorOmitsLiteral(t, err, tt.unsafeLiteral)
-		})
-	}
-}
-
-func TestAdmissionPolicyConfigValidateRejectsInvalidUTF8Literal(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	unsafeLiteral := string([]byte{0xff})
-	cfg.Entries[0].Literal = unsafeLiteral
-
-	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
-	if err == nil {
-		t.Fatalf("expected configured literal with invalid UTF-8 to fail validation")
-	}
-	if !strings.Contains(err.Error(), "entries[0].literal") {
-		t.Fatalf("expected literal validation error, got %v", err)
-	}
-	assertConfigValidationErrorOmitsLiteral(t, err, unsafeLiteral)
-}
-
-func assertConfigValidationErrorOmitsLiteral(t *testing.T, err error, unsafeLiteral string) {
-	t.Helper()
-	if unsafeLiteral != "" && strings.Contains(err.Error(), unsafeLiteral) {
-		t.Fatalf("configured literal validation error must not echo the literal value")
+	written, err := json.Marshal(AdmissionPolicyConfig{})
+	if err != nil || string(written) != "{}" {
+		t.Fatalf("an empty admission policy is written as %s (%v)", written, err)
 	}
 }
 
@@ -1218,19 +966,6 @@ func validTestSignerVerifierConfig() SignerVerifierConfig {
 		Algorithm:    "ed25519",
 		KeyID:        "test-key",
 		PublicKeyHex: testVerificationPublicKeyHex,
-	}
-}
-
-func validConfiguredStaticScriptLiteralDenyPolicyConfig() ConfiguredStaticScriptLiteralDenyPolicyConfig {
-	return ConfiguredStaticScriptLiteralDenyPolicyConfig{
-		Mode: ConfiguredStaticScriptLiteralDenyModeEnforce,
-		Entries: []ConfiguredStaticScriptLiteralDenyEntryConfig{
-			{
-				ID:         "demo-marker",
-				InputClass: ConfiguredStaticScriptLiteralDenyInputClassStaticScriptPayloadText,
-				Literal:    "ES_DEMO_LITERAL_MARKER",
-			},
-		},
 	}
 }
 

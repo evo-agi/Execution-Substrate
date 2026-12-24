@@ -190,6 +190,17 @@ jobs:
             exit 1
           fi
 
+      # ES admits what the Cedar engine says the owner's rules permit
+      # (.docs/execution_lifecycle/contracts.md, section 5D). The engine's own
+      # tests hold it to the conformance corpus of the Cedar project. They run
+      # here on the exact version that go.mod names and go.sum holds, so an
+      # update of the engine is tested before ES decides by it.
+      - name: Test the Cedar engine
+        run: |
+          set -euo pipefail
+          engine="$(go list -m -f '{{.Dir}}' github.com/cedar-policy/cedar-go)"
+          go -C "$engine" test . ./internal/... ./x/exp/schema/...
+
       # The list of the tests that cannot pass, or that skip themselves, on
       # the macOS runner of go-macos.yml. The gate checks it there, before it
       # runs a test, but macOS runners are few, and a draft pull request gets

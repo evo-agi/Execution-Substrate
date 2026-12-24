@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	egscontract "execution-substrate/egs/contract"
+	"execution-substrate/es/ownerpolicy"
 )
 
 const (
@@ -151,10 +152,11 @@ func resolvedRuntimeMountTargets(mounts []resolvedMountPlan) []string {
 }
 
 // resolveRuntimeMounts fetches and checks each mount's artifact under
-// trustModel. Besides the plans and the archives, it returns what each mount's
-// artifact was judged by, in the mounts' order, for Submit's second trust
-// check (recheckTrustBeforeRegister).
-func (s *Service) resolveRuntimeMounts(ctx context.Context, trustModel egscontract.RuntimeTrustPolicy, mounts []RuntimeMount) ([]resolvedMountPlan, []validatedMountArchive, []admittedTrustSubject, *Error) {
+// trustModel, and asks the owner's rules whether run may read it. Besides the
+// plans and the archives, it returns what each mount's artifact was judged by,
+// in the mounts' order, for Submit's second trust check
+// (recheckTrustBeforeRegister).
+func (s *Service) resolveRuntimeMounts(ctx context.Context, trustModel egscontract.RuntimeTrustPolicy, run ownerpolicy.Run, mounts []RuntimeMount) ([]resolvedMountPlan, []validatedMountArchive, []admittedTrustSubject, *Error) {
 	if mounts == nil {
 		return nil, nil, nil, nil
 	}
@@ -169,12 +171,13 @@ func (s *Service) resolveRuntimeMounts(ctx context.Context, trustModel egscontra
 	subjects := make([]admittedTrustSubject, 0, len(mounts))
 
 	for _, mount := range mounts {
+		decisionFrom(ctx).mount(strings.TrimSpace(mount.Source.ArtifactDigest))
 		remainingArchiveBytes := maxRuntimeMountTotalBytes - totalArchiveBytes
 		if remainingArchiveBytes <= 0 {
 			return nil, nil, nil, mountArtifactError(http.StatusConflict, codeMountArtifactInvalid, "mount payloads exceed the total size limit")
 		}
 		acquisitionLimit := minInt64(maxRuntimeMountBytes, remainingArchiveBytes)
-		payloadBytes, verifiedArtifactDigest, payloadDigest, subject, acquisitionErr, err := s.fetchValidatedMountPayload(ctx, trustModel, mount.Source.ArtifactDigest, acquisitionLimit)
+		payloadBytes, verifiedArtifactDigest, payloadDigest, subject, acquisitionErr, err := s.fetchValidatedMountPayload(ctx, trustModel, run, mount, acquisitionLimit)
 		if err != nil {
 			if boundedResponseTooLarge(acquisitionErr) {
 				if remainingArchiveBytes < maxRuntimeMountBytes {
@@ -248,10 +251,13 @@ func materializeValidatedRuntimeMounts(custody *stagingCustody, layout execution
 	return staged, nil
 }
 
-func (s *Service) fetchValidatedMountPayload(ctx context.Context, trustModel egscontract.RuntimeTrustPolicy, artifactDigest string, limit int64) ([]byte, string, string, admittedTrustSubject, error, *Error) {
-	trimmedDigest := strings.TrimSpace(artifactDigest)
+func (s *Service) fetchValidatedMountPayload(ctx context.Context, trustModel egscontract.RuntimeTrustPolicy, run ownerpolicy.Run, mount RuntimeMount, limit int64) ([]byte, string, string, admittedTrustSubject, error, *Error) {
+	trimmedDigest := strings.TrimSpace(mount.Source.ArtifactDigest)
 	prepared, err := s.prepareMountArtifact(ctx, trustModel, trimmedDigest)
 	if err != nil {
+		return nil, "", "", admittedTrustSubject{}, nil, err
+	}
+	if err := s.permitMount(ctx, run, ownerPackage(prepared), mount.TargetPath); err != nil {
 		return nil, "", "", admittedTrustSubject{}, nil, err
 	}
 
@@ -276,7 +282,7 @@ func (s *Service) prepareMountArtifact(ctx context.Context, trustModel egscontra
 		return preparedArtifact{}, mountArtifactError(http.StatusConflict, codeMountArtifactInvalid, "artifact digest mismatch between mount source and artifact discovery")
 	}
 
-	artifact, err := s.prepareArtifactFromEvidenceRecord(trustModel, discovery.discovery, discovery.evidence)
+	artifact, err := s.prepareArtifactFromEvidenceRecord(ctx, trustModel, discovery.discovery, discovery.evidence)
 	if err != nil {
 		return preparedArtifact{}, remapMountArtifactPreparationError(err)
 	}

@@ -26,6 +26,13 @@ The repository deliberately commits no explicit `toolchain` directive. The Go
 baseline remains exact Go 1.26.12. Reliable-submit SQLite dependency changes are
 owned by the reliable-submit persistence tranche, not by a Go-version upgrade.
 
+`github.com/cedar-policy/cedar-go v1.9.5` evaluates the rules of the owner policy
+(`.docs/execution_lifecycle/contracts.md`, section 5D), and brings
+`github.com/go-json-experiment/json` with it. Only `es/ownerpolicy` imports it. ES
+decides by its answers, so an update of it is a change of ES's admission: the
+continuous integration runs its own tests, with Cedar's shared conformance corpus,
+against the version `go.mod` names.
+
 ## 3. Toolchain-Selection Policy
 
 Supported build-bearing scripts invoke Go with `GOTOOLCHAIN=local` and check
@@ -107,7 +114,10 @@ tests of every package of the module. One more step runs
 `GOOS=darwin GOARCH=arm64 go vet ./...`. It type-checks the files that build
 only on macOS and runs no test. Another step fails when `gofmt -l .` names a
 file or exits with an error, so every Go file of the repository, whatever its
-build constraints, has to be as `gofmt` of that Go version writes it.
+build constraints, has to be as `gofmt` of that Go version writes it. One step
+runs the tests of the Cedar engine, `github.com/cedar-policy/cedar-go`, from the
+module cache, on the version that `go.mod` names. They hold the engine to the
+conformance corpus of the Cedar project.
 
 The runner builds, vets and tests with cgo on, and the CGO-free builds of
 section 4 have it off. Four more steps are for those builds. Two run

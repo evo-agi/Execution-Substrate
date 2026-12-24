@@ -1111,7 +1111,7 @@ Replay and lookup remain caller-authorized operations. Revoked or unauthorized c
 
 Exact replay cannot widen originally accepted execution effects. The contract must distinguish returning a prior receipt from admitting a new execution.
 
-Whether mutable admission policy is re-evaluated for read-only receipt recovery remains open. No replay may create a wider second effect. Workload grants settle this question for themselves only: read-only receipt recovery does not evaluate them, and every delivery that can cause an effect does (`.docs/execution_lifecycle/contracts.md`, section 5B). It stays open for every other mutable admission policy.
+Whether mutable admission policy is re-evaluated for read-only receipt recovery remains open. No replay may create a wider second effect. Workload grants and the owner policy settle this question for themselves only: read-only receipt recovery does not evaluate them, and every delivery that can cause an effect does (`.docs/execution_lifecycle/contracts.md`, sections 5B and 5D). It stays open for every other mutable admission policy.
 
 ## 12. Retention And Expiry
 
@@ -1418,10 +1418,10 @@ claim before it judges a request again, so a caller that sends one delivery of
 a key at a time gets the key's stored outcome on every resend; a caller that
 sends the same key concurrently waits for every answer before it uses a new
 key. "Stored" here means stored as a claim. The record of admission decisions
-that the
-[Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
-accepts, which is not implemented, holds no claim, and ES judges no delivery by
-it.
+([contracts](contracts.md), section 5C) holds no claim, and ES judges no
+delivery by it. The change that wires the keyed path stores an entry there for
+each delivery that ES admits or refuses, not for one that a stored claim
+answers.
 
 ### Declaration, request and configuration
 

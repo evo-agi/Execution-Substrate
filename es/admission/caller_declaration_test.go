@@ -66,7 +66,6 @@ func (h callerDeclarationHarness) run(request PrepareRequest) callerDeclarationO
 
 	newService := func() (*Service, *signedPayloadHandler, string, string) {
 		service, stagingRoot, resultsRoot := newAdmissionTestService(t, h.fixture)
-		service.admissionPolicyEvaluator = payloadBlindAdmissionPolicy{}
 		handler := newSignedPayloadHandler(t, h.fixture, h.payload)
 		if h.mount != nil {
 			handler = handler.withMount(*h.mount, h.archive)

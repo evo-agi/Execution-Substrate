@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -21,6 +22,7 @@ type preparationService interface {
 	ProducerContract(ctx context.Context) admission.ProducerContractDeclaration
 	Prepare(ctx context.Context, req admission.PrepareRequest) (admission.PrepareResult, *admission.Error)
 	Submit(ctx context.Context, req admission.PrepareRequest) (admission.SubmitResult, *admission.Error)
+	RefuseRequest(ctx context.Context, operation string, refusal *admission.Error) *admission.Error
 	Status(ctx context.Context, runID string) (admission.ExecutionStatusResult, *admission.Error)
 	Logs(ctx context.Context, runID string) (admission.ExecutionLogsResult, *admission.Error)
 	Result(ctx context.Context, runID string) (admission.ExecutionResultBundle, *admission.Error)
@@ -82,7 +84,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	snapshot := s.service.Health(r.Context())
-	ready := started && snapshot.TrustModelLoaded && snapshot.ArtifactRegistryHealthy
+	ready := started && snapshot.TrustModelLoaded && snapshot.ArtifactRegistryHealthy && snapshot.DecisionRecordAvailable
 	status := "unhealthy"
 	if ready {
 		status = "healthy"
@@ -97,8 +99,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 				ArtifactRegistry: label(snapshot.ArtifactRegistryHealthy, "healthy", "unhealthy"),
 			},
 			Readiness: HealthReadiness{
-				ServerStarted: label(started, "started", "not_started"),
-				TrustModel:    label(snapshot.TrustModelLoaded, "loaded", "missing"),
+				ServerStarted:  label(started, "started", "not_started"),
+				TrustModel:     label(snapshot.TrustModelLoaded, "loaded", "missing"),
+				DecisionRecord: label(snapshot.DecisionRecordAvailable, "available", "unavailable"),
 			},
 		},
 	})
@@ -113,7 +116,7 @@ func (s *Server) handleProducerContract(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
-	ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r)
+	ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r, admission.OperationPrepare)
 	if !ok {
 		return
 	}
@@ -132,7 +135,7 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
-	ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r)
+	ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r, admission.OperationSubmit)
 	if !ok {
 		return
 	}
@@ -256,31 +259,45 @@ func (s *Server) handleLifecyclePost(w http.ResponseWriter, r *http.Request) {
 // decodeAuthorizedExecutionRequest authorizes the caller and decodes the
 // request. The returned context carries the caller the connection
 // authenticated, which ES admission matches workload grants on: the caller
-// identity comes from the mTLS connection only, never from the body.
-func (s *Server) decodeAuthorizedExecutionRequest(w http.ResponseWriter, r *http.Request) (context.Context, admission.PrepareRequest, bool) {
+// identity comes from the mTLS connection only, never from the body. It also
+// carries the body's digest for the record of admission decisions. A body that
+// ES cannot read as a request is a refusal of operation, and goes into that
+// record as one; a caller that ES does not serve gets no entry there.
+func (s *Server) decodeAuthorizedExecutionRequest(w http.ResponseWriter, r *http.Request, operation string) (context.Context, admission.PrepareRequest, bool) {
 	caller, ok := s.authorizedExecutionCaller(w, r)
 	if !ok {
 		return nil, admission.PrepareRequest{}, false
 	}
+	ctx := admission.WithAuthenticatedCaller(r.Context(), caller)
 
 	var request admission.PrepareRequest
-	if err := httpx.DecodeStrictJSONBody(w, r, admission.MaxRunRequestBytes, &request); err != nil {
-		if httpx.BodyTooLarge(err) {
-			httpx.WriteJSON(w, http.StatusRequestEntityTooLarge, admission.ErrorResponse{
-				Success: false,
-				Error:   fmt.Sprintf("the run request is longer than the %d bytes ES reads of one; pass large inputs in the artifact payload or a mount, not in argv, env or annotations", admission.MaxRunRequestBytes),
-				Code:    "request_too_large",
-			})
-			return nil, admission.PrepareRequest{}, false
-		}
-		httpx.WriteJSON(w, http.StatusBadRequest, admission.ErrorResponse{
-			Success: false,
-			Error:   "invalid request body",
-			Code:    "invalid_request",
-		})
-		return nil, admission.PrepareRequest{}, false
+	body, err := httpx.ReadBody(w, r, admission.MaxRunRequestBytes)
+	if err == nil {
+		ctx = admission.WithRequestBody(ctx, body)
+		err = httpx.DecodeStrictJSON(bytes.NewReader(body), &request)
 	}
-	return admission.WithAuthenticatedCaller(r.Context(), caller), request, true
+	if err == nil {
+		return ctx, request, true
+	}
+	refusal := &admission.Error{
+		Status:  http.StatusBadRequest,
+		Code:    "invalid_request",
+		Message: "invalid request body",
+	}
+	if httpx.BodyTooLarge(err) {
+		refusal = &admission.Error{
+			Status:  http.StatusRequestEntityTooLarge,
+			Code:    "request_too_large",
+			Message: fmt.Sprintf("the run request is longer than the %d bytes ES reads of one; pass large inputs in the artifact payload or a mount, not in argv, env or annotations", admission.MaxRunRequestBytes),
+		}
+	}
+	refusal = s.service.RefuseRequest(ctx, operation, refusal)
+	httpx.WriteJSON(w, refusal.Status, admission.ErrorResponse{
+		Success: false,
+		Error:   refusal.Message,
+		Code:    refusal.Code,
+	})
+	return nil, admission.PrepareRequest{}, false
 }
 
 // authorizedLifecycleContext authorizes the caller of a status, logs,

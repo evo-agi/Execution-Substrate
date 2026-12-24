@@ -37,7 +37,9 @@ type nomadJobRegisterResponse struct {
 	EvalID string `json:"EvalID"`
 }
 
-func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult, *Error) {
+func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResult, refusal *Error) {
+	ctx, decision := s.beginDecision(ctx, OperationSubmit)
+	defer decision.close(ctx, &refusal)
 	// Every run records its submitter, the caller that submitted it
 	// (contracts section 4, run submitter). The ES API always hands
 	// admission the caller of the connection; a context without one submits
@@ -54,6 +56,7 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 	if resolveErr != nil {
 		return SubmitResult{}, resolveErr
 	}
+	decision.at(stageNomadAccess)
 	if accessErr := s.nomadClient.verifyAccessControl(ctx); accessErr != nil {
 		return SubmitResult{}, accessErr
 	}
@@ -64,6 +67,11 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 			Code:    codeSubmissionFailed,
 			Message: "generate run id failed",
 		}
+	}
+	// Every check of the request has passed. The record holds the admit before
+	// ES does anything for the run.
+	if recordErr := decision.admit(ctx, locator); recordErr != nil {
+		return SubmitResult{}, recordErr
 	}
 	run := newResolvedRunProjection(resolved.plan, resolved.host, submitter, locator)
 	roots, rootsErr := qualifyExecutionRoots(resolved.custodyPlacement.stagingRootDir, resolved.custodyPlacement.resultsRootDir, nil)
@@ -122,6 +130,7 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 
 	_, submitErr := s.nomadClient.submitJob(ctx, jobSpec)
 	if submitErr != nil {
+		decision.notConfirmed()
 		return SubmitResult{}, &Error{
 			Status:  http.StatusServiceUnavailable,
 			Code:    codeSubmissionFailed,
@@ -143,11 +152,6 @@ func stagingClaimSubmissionError(_ error) *Error {
 		Code:    codeSubmissionFailed,
 		Message: "claim execution staging root failed",
 	}
-}
-
-func (s *Service) fetchPayloadBytes(ctx context.Context, payloadDigest string) ([]byte, *Error) {
-	payload, _, publicErr := s.fetchPayloadBytesWithin(ctx, payloadDigest, maxPrimaryPayloadBytes)
-	return payload, publicErr
 }
 
 // fetchPayloadBytesWithin returns payload bytes only after they hash to the

@@ -35,27 +35,17 @@ type Verifier struct {
 	PublicKey []byte
 }
 
-// PolicyEntry is one configured entry of a built-in policy.
-type PolicyEntry struct {
-	ID      string
-	Literal string
-}
-
-// Policy names one selected built-in policy and its configured entries.
-type Policy struct {
-	ID      string
-	Entries []PolicyEntry
-}
-
 // Content is the admission content: the normalized trust lists, the sequence
-// of the v2 trust model that carried them, the evidence verifier, the selected
-// built-in policies with every configured entry, and the release of the ES
-// build. It is plain data. A view holds its own copy and hands out copies.
+// of the v2 trust model that carried them, the evidence verifier, the owner's
+// policy and the release of the ES build. It is plain data. A view holds its
+// own copy and hands out copies.
 type Content struct {
 	Trust    egscontract.RuntimeTrustPolicy
 	Sequence int64
 	Verifier Verifier
-	Policies []Policy
+	// OwnerPolicy is the owner's policy as the exact bytes the owner signed,
+	// which name its revision. Content without one has no digest.
+	OwnerPolicy []byte
 	// Release names the ES build: the text form of the build information Go
 	// records in the binary, followed by the SHA-256 of the executable.
 	// Content without one has no digest.
@@ -64,7 +54,7 @@ type Content struct {
 
 func cloneContent(content Content) Content {
 	return Content{Trust: cloneTrust(content.Trust), Sequence: content.Sequence,
-		Verifier: cloneVerifier(content.Verifier), Policies: clonePolicies(content.Policies), Release: content.Release}
+		Verifier: cloneVerifier(content.Verifier), OwnerPolicy: slices.Clone(content.OwnerPolicy), Release: content.Release}
 }
 
 func cloneTrust(trust egscontract.RuntimeTrustPolicy) egscontract.RuntimeTrustPolicy {
@@ -83,17 +73,6 @@ func cloneVerifier(verifier Verifier) Verifier {
 	return Verifier{Algorithm: verifier.Algorithm, KeyID: verifier.KeyID, PublicKey: slices.Clone(verifier.PublicKey)}
 }
 
-func clonePolicies(policies []Policy) []Policy {
-	if policies == nil {
-		return nil
-	}
-	out := make([]Policy, 0, len(policies))
-	for _, policy := range policies {
-		out = append(out, Policy{ID: policy.ID, Entries: slices.Clone(policy.Entries)})
-	}
-	return out
-}
-
 func frame(b, value []byte) []byte {
 	return append(binary.BigEndian.AppendUint32(b, uint32(len(value))), value...)
 }
@@ -107,22 +86,14 @@ func frame(b, value []byte) []byte {
 // they read are byte for byte the same.
 func Digest(content Content) ([32]byte, bool) {
 	sequenced, err := egscontract.SequencedTrustBytes(content.Trust, content.Sequence)
-	if err != nil || len(content.Policies) == 0 || content.Release == "" {
+	if err != nil || len(content.OwnerPolicy) == 0 || content.Release == "" {
 		return [32]byte{}, false
 	}
-	b := frame([]byte("ESOHADM3"), sequenced)
+	b := frame([]byte("ESOHADM4"), sequenced)
 	b = frame(b, []byte(content.Verifier.Algorithm))
 	b = frame(b, []byte(content.Verifier.KeyID))
 	b = frame(b, content.Verifier.PublicKey)
-	b = binary.BigEndian.AppendUint32(b, uint32(len(content.Policies)))
-	for _, policy := range content.Policies {
-		b = frame(b, []byte(policy.ID))
-		b = binary.BigEndian.AppendUint32(b, uint32(len(policy.Entries)))
-		for _, entry := range policy.Entries {
-			b = frame(b, []byte(entry.ID))
-			b = frame(b, []byte(entry.Literal))
-		}
-	}
+	b = frame(b, content.OwnerPolicy)
 	b = frame(b, []byte(content.Release))
 	return sha256.Sum256(b), true
 }
@@ -281,8 +252,8 @@ func (h State) Confirmable(owner any) (View, bool) {
 }
 
 // Confirm compares the trust and sequence EGS served with the content of the
-// view, through the admission digest taken with the view's verifier, policies
-// and release. Equal content records started, the time sampled before the
+// view, through the admission digest taken with the view's verifier, owner
+// policy and release. Equal content records started, the time sampled before the
 // request was sent, unless a later time is already recorded. Different
 // content, the same lists under another sequence included, latches
 // supersession for the life of the state. Trust that has no digest, and a view
@@ -293,7 +264,7 @@ func (h State) Confirm(owner any, confirmed View, trust egscontract.RuntimeTrust
 		return
 	}
 	digest, ok := Digest(Content{Trust: trust, Sequence: sequence, Verifier: confirmed.v.content.Verifier,
-		Policies: confirmed.v.content.Policies, Release: confirmed.v.content.Release})
+		OwnerPolicy: confirmed.v.content.OwnerPolicy, Release: confirmed.v.content.Release})
 	if !ok {
 		return
 	}
@@ -412,12 +383,12 @@ func (v View) Verifier() Verifier {
 	return cloneVerifier(v.v.content.Verifier)
 }
 
-// Policies returns a copy of the selected built-in policies of the view.
-func (v View) Policies() []Policy {
+// OwnerPolicy returns a copy of the owner's policy of the view.
+func (v View) OwnerPolicy() []byte {
 	if v.v == nil {
 		return nil
 	}
-	return clonePolicies(v.v.content.Policies)
+	return slices.Clone(v.v.content.OwnerPolicy)
 }
 
 // Release returns the release of the view's content, or "" for no view.

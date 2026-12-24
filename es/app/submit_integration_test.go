@@ -943,10 +943,9 @@ func TestSubmitFlowRejectsWorkloadArchiveWithSymlinkEntry(t *testing.T) {
 		},
 	}))
 
-	// A link entry anywhere in a static-script archive makes the required
-	// admission policy input unavailable: ES refuses before policy allow, run
-	// assignment, materialization or provider registration
-	// (.docs/execution_lifecycle/contracts.md, static-script policy input).
+	// A static-script archive holds only the one text file, so ES refuses one
+	// with a link entry before run assignment, materialization or provider
+	// registration (.docs/execution_lifecycle/contracts.md, section 5).
 	response := submitExecutionRequest(t, stack, buildSubmitRequestBody(t, stack))
 	defer response.Body.Close()
 	body := strings.TrimSpace(string(mustReadBody(t, response.Body)))
@@ -959,7 +958,7 @@ func TestSubmitFlowRejectsWorkloadArchiveWithSymlinkEntry(t *testing.T) {
 	if err := decoder.Decode(&refusal); err != nil {
 		t.Fatalf("decode refusal body: %v body=%s", err, body)
 	}
-	if refusal.Success || refusal.Code != "admission_policy_input_unavailable" || refusal.Error != "admission policy input unavailable" {
+	if refusal.Success || refusal.Code != "payload_invalid" || !strings.HasPrefix(refusal.Error, "the artifact's payload is not a static-script ES can run: ") {
 		t.Fatalf("unexpected refusal for symlink workload archive: %s", body)
 	}
 	if jobs := listNomadJobIDs(t, stack.nomad); len(jobs) != 0 {

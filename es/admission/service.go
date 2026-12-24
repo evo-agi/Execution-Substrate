@@ -32,8 +32,10 @@ import (
 	arscontract "execution-substrate/ars/contract"
 	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/admission/internal/admissionstate"
+	"execution-substrate/es/admission/internal/grantcaller"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/es/ownerpolicy"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/observability"
@@ -418,9 +420,26 @@ type Error struct {
 	Status  int
 	Code    string
 	Message string
+	// record is Message without the text it quotes from the request. It goes
+	// into the record of admission decisions in place of Message: that record
+	// holds no text a caller chose. quotingRequestError alone sets it.
+	record string
+}
+
+// quotingRequestError is a 400 whose message ends in quoted, a text of the
+// request. Every message that holds such a text is made here.
+func quotingRequestError(code, message, quoted string) *Error {
+	return &Error{Status: http.StatusBadRequest, Code: code, Message: message + quoted, record: message}
 }
 
 func (e *Error) Error() string {
+	return e.Message
+}
+
+func (e *Error) recordedMessage() string {
+	if e.record != "" {
+		return e.record
+	}
 	return e.Message
 }
 
@@ -432,10 +451,13 @@ type Service struct {
 	arsClient                  *dependencyClient
 	egsClient                  *dependencyClient
 
-	trustModelVerifier       *ed25519Verifier
-	provenanceVerifier       *ed25519Verifier
-	nomadClient              *nomadClient
-	admissionPolicyEvaluator AdmissionPolicyEvaluator
+	trustModelVerifier *ed25519Verifier
+	provenanceVerifier *ed25519Verifier
+	nomadClient        *nomadClient
+	// ownerPolicy is the owner's signed policy that ES decides by
+	// (owner_policy.go). NewService reads it once, at start-up. A Service
+	// without one permits nothing.
+	ownerPolicy *ownerpolicy.Policy
 	// operationalRelease names this ES build in the admission digest
 	// (operationalReleaseOf): its build information and the SHA-256 of its
 	// executable. NewService sets it once, at start-up. Empty means the build
@@ -447,6 +469,13 @@ type Service struct {
 	// Service made without NewService, as tests make them, has none and
 	// keeps its floor in memory only.
 	trustFloor controlstate.Store
+	// decisions is the port to the record of admission decisions in the same
+	// database, and decisionConfig and decisionRelease name the es.json and
+	// the build in each entry (decision_record.go). NewService sets them once.
+	// A Service made without NewService has no record and records nothing.
+	decisions       controlstate.DecisionRecord
+	decisionConfig  *controlstate.DecisionConfig
+	decisionRelease *controlstate.DecisionRelease
 
 	mu sync.RWMutex
 	// trustModel and trustModelSequence are the trust lists and the sequence
@@ -546,14 +575,18 @@ type preparedArtifact struct {
 
 type preparedAdmission struct {
 	privateExecutionValue
-	admittedRequest             PrepareRequest
-	result                      PrepareResult
-	artifact                    preparedArtifact
-	workloadVaultPlan           esconfig.ResolvedWorkloadVaultAuthPlan
-	workloadZoneVaultConfigRef  runtimeconfig.WorkloadZoneVaultConfigRef
-	trustModel                  egscontract.RuntimeTrustPolicy
-	policyPayloadBytes          []byte
-	policyPayloadBytesAvailable bool
+	admittedRequest            PrepareRequest
+	result                     PrepareResult
+	artifact                   preparedArtifact
+	workloadVaultPlan          esconfig.ResolvedWorkloadVaultAuthPlan
+	workloadZoneVaultConfigRef runtimeconfig.WorkloadZoneVaultConfigRef
+	trustModel                 egscontract.RuntimeTrustPolicy
+	// ownerRun is the run as the owner's rules permitted it. :submit takes the
+	// run's limits from it and asks about its mounts with it.
+	ownerRun ownerpolicy.Run
+	// payloadBytes is the checked payload of a static-script, and nil for an
+	// artifact of another type, which no :submit runs.
+	payloadBytes []byte
 }
 
 type admissionIntent uint8
@@ -638,6 +671,11 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	ownerPolicy, err := openOwnerPolicy(context.Background(), trustFloor, cfg.State.Dir)
+	if err != nil {
+		_ = trustFloor.Close()
+		return nil, err
+	}
 
 	service := &Service{
 		cfg:                        cfg,
@@ -648,13 +686,16 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		trustModelVerifier:         trustModelVerifier,
 		provenanceVerifier:         provenanceVerifier,
 		nomadClient:                nomadClient,
-		admissionPolicyEvaluator:   admissionPolicyEvaluatorFromConfig(cfg.AdmissionPolicy),
+		ownerPolicy:                ownerPolicy,
 		operationalRelease:         operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256),
 		trustFloor:                 trustFloor,
+		decisions:                  trustFloor,
+		decisionConfig:             decisionConfigOf(cfg),
 		// The floor read at start is not trusted at its own sequence until
 		// confirmTrustFloor has written it again.
 		trustFloorUnconfirmed: true,
 	}
+	service.decisionRelease = decisionReleaseOf(service.operationalRelease)
 	service.setTrustFloor(floor)
 	service.confirmTrustFloor(context.Background())
 	service.operational = admissionstate.New(service)
@@ -784,6 +825,7 @@ func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (egscontrac
 // before the write timeout closes its connection when EGS does not answer. A
 // write timeout of zero sets no limit, as in net/http.
 func (s *Service) currentTrustModel(ctx context.Context) (egscontract.RuntimeTrustPolicy, error) {
+	decisionFrom(ctx).askTrust()
 	if write := s.cfg.WriteTimeout(); write > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, write-write/5)
@@ -813,6 +855,7 @@ func (s *Service) acceptTrustModel(ctx context.Context, served egscontract.Runti
 	if err := s.holdTrustFloor(ctx, sequence, lists); err != nil {
 		return err
 	}
+	decisionFrom(ctx).trusted(sequence, lists)
 	// The floor passed, so an answer under the sequence of the held lists
 	// carries those lists, and the held lists stay as they are.
 	if s.trustModel != nil && sequence <= s.trustModelSequence {
@@ -876,7 +919,8 @@ func (s *Service) recheckTrustBeforeRegister(ctx context.Context, subjects []adm
 
 // Health asks ARS whether it is ready and asks EGS for the trust model the way
 // an admission does, so TrustModelLoaded says whether an admission could get
-// a trust model now.
+// a trust model now. It asks the record of admission decisions whether it
+// takes entries.
 func (s *Service) Health(ctx context.Context) HealthSnapshot {
 	type result struct {
 		ok bool
@@ -892,20 +936,31 @@ func (s *Service) Health(ctx context.Context) HealthSnapshot {
 	if trustErr != nil {
 		log.Printf("es health: trust model unavailable: %v", trustErr)
 	}
+	recordErr := s.checkDecisionRecord(ctx)
+	if recordErr != nil {
+		log.Printf("es health: the record of admission decisions takes no entry: %v", recordErr)
+	}
 	arsResult := <-arsCh
 
 	return HealthSnapshot{
 		ArtifactRegistryHealthy: arsResult.ok,
 		TrustModelLoaded:        trustErr == nil,
+		DecisionRecordAvailable: recordErr == nil,
 	}
 }
 
-func (s *Service) Prepare(ctx context.Context, req PrepareRequest) (PrepareResult, *Error) {
+func (s *Service) Prepare(ctx context.Context, req PrepareRequest) (_ PrepareResult, refusal *Error) {
+	ctx, decision := s.beginDecision(ctx, OperationPrepare)
+	defer decision.close(ctx, &refusal)
 	prepared, err := s.prepareAdmission(ctx, req, admissionIntentPrepare)
 	if err != nil {
 		return PrepareResult{}, err
 	}
+	decision.at(stageExecution)
 	if err := s.validateRuntimeProfileForPrepare(prepared.admittedRequest, prepared); err != nil {
+		return PrepareResult{}, err
+	}
+	if err := decision.admit(ctx, executionLocator{}); err != nil {
 		return PrepareResult{}, err
 	}
 	return prepared.result, nil
@@ -913,6 +968,8 @@ func (s *Service) Prepare(ctx context.Context, req PrepareRequest) (PrepareResul
 
 func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, intent admissionIntent) (preparedAdmission, *Error) {
 	req = snapshotAdmissionRequest(req)
+	decision := decisionFrom(ctx)
+	decision.at(stageRequest)
 	switch intent {
 	case admissionIntentPrepare:
 	case admissionIntentSubmit:
@@ -932,6 +989,7 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 	if err := validatePrepareRequest(&req); err != nil {
 		return preparedAdmission{}, err
 	}
+	decision.artifact(strings.TrimSpace(req.Invocation.ArtifactDigest))
 
 	trustModel, trustErr := s.currentTrustModel(ctx)
 	if trustErr != nil {
@@ -943,11 +1001,13 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 		}
 	}
 
+	decision.at(stageArtifact)
 	artifact, err := s.prepareArtifact(ctx, req, trustModel)
 	if err != nil {
 		return preparedAdmission{}, err
 	}
 
+	decision.at(stageWorkloadVault)
 	workloadVaultRef := s.workloadZoneVaultConfigRef
 	workloadVaultConfig, err := s.fetchWorkloadZoneVaultConfig(ctx, workloadVaultRef)
 	if err != nil {
@@ -963,16 +1023,26 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 		}
 	}
 
-	// Until named identities land, nothing reads the decision itself: the
-	// only egress lane is realized as the network mode the signed
+	// Only the owner's rules read the egress lane that the grant gives: ES
+	// realizes the one lane there is as the network mode that the signed
 	// network_access already selects.
-	if _, grantErr := s.decideWorkloadGrants(ctx, req, artifact); grantErr != nil {
-		return preparedAdmission{}, grantErr
+	decision.at(stageNetworkGrant)
+	runtimeProfile, grant, err := s.decideWorkloadGrants(ctx, req, artifact)
+	if err != nil {
+		return preparedAdmission{}, err
 	}
 
-	policyPayloadBytes, policyPayloadBytesAvailable, policyErr := s.enforceAdmissionPolicy(ctx, req, artifact)
-	if policyErr != nil {
-		return preparedAdmission{}, policyErr
+	ownerRun := newOwnerRun(grantcaller.From(ctx), runtimeProfile, artifact, req)
+	if err := s.permitRun(ctx, ownerRun, artifact.networkAccess, grant.egressLane); err != nil {
+		return preparedAdmission{}, err
+	}
+
+	decision.at(stagePayload)
+	var payloadBytes []byte
+	if artifact.manifest.ArtifactType == "static-script" {
+		if payloadBytes, err = s.readStaticScriptPayload(ctx, artifact.payloadDigest); err != nil {
+			return preparedAdmission{}, err
+		}
 	}
 
 	return preparedAdmission{
@@ -980,12 +1050,12 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 		result: PrepareResult{
 			Success: true,
 		},
-		artifact:                    artifact,
-		workloadVaultPlan:           plan,
-		workloadZoneVaultConfigRef:  workloadVaultRef,
-		trustModel:                  trustModel,
-		policyPayloadBytes:          policyPayloadBytes,
-		policyPayloadBytesAvailable: policyPayloadBytesAvailable,
+		artifact:                   artifact,
+		workloadVaultPlan:          plan,
+		workloadZoneVaultConfigRef: workloadVaultRef,
+		trustModel:                 trustModel,
+		ownerRun:                   ownerRun,
+		payloadBytes:               payloadBytes,
 	}, nil
 }
 
@@ -994,7 +1064,7 @@ func (s *Service) prepareArtifact(ctx context.Context, req PrepareRequest, trust
 	if err != nil {
 		return preparedArtifact{}, err
 	}
-	artifact, err := s.prepareArtifactFromDiscovery(req, trustModel, discovery)
+	artifact, err := s.prepareArtifactFromDiscovery(ctx, req, trustModel, discovery)
 	if err != nil {
 		return preparedArtifact{}, err
 	}
@@ -1017,6 +1087,7 @@ func (s *Service) fetchArtifactDiscovery(ctx context.Context, artifactDigest str
 	if err != nil {
 		return discoveredArtifact{}, err
 	}
+	decisionFrom(ctx).evidenceRead(discovery.Evidence.Digest)
 	return discoveredArtifact{
 		discovery: discovery,
 		evidence:  artifactEvidence,
@@ -1099,7 +1170,7 @@ func (s *Service) fetchArtifactEvidenceBlob(ctx context.Context, artifactDigest 
 	return payload, nil
 }
 
-func (s *Service) prepareArtifactFromDiscovery(req PrepareRequest, trustModel egscontract.RuntimeTrustPolicy, discovery discoveredArtifact) (preparedArtifact, *Error) {
+func (s *Service) prepareArtifactFromDiscovery(ctx context.Context, req PrepareRequest, trustModel egscontract.RuntimeTrustPolicy, discovery discoveredArtifact) (preparedArtifact, *Error) {
 	discoveryRecord := discovery.discovery
 	artifactEvidence := discovery.evidence
 	authorization := artifactEvidence.Claims.Admission.Authorization
@@ -1131,7 +1202,7 @@ func (s *Service) prepareArtifactFromDiscovery(req PrepareRequest, trustModel eg
 			Message: "output_id does not match artifact evidence",
 		}
 	}
-	artifact, err := s.prepareArtifactFromEvidenceRecord(trustModel, discoveryRecord, artifactEvidence)
+	artifact, err := s.prepareArtifactFromEvidenceRecord(ctx, trustModel, discoveryRecord, artifactEvidence)
 	if err != nil {
 		return preparedArtifact{}, err
 	}
@@ -1141,7 +1212,7 @@ func (s *Service) prepareArtifactFromDiscovery(req PrepareRequest, trustModel eg
 	return artifact, nil
 }
 
-func (s *Service) prepareArtifactFromEvidenceRecord(trustModel egscontract.RuntimeTrustPolicy, discovery arscontract.ArtifactDiscovery, artifactEvidence evidence.ArtifactEvidence) (preparedArtifact, *Error) {
+func (s *Service) prepareArtifactFromEvidenceRecord(ctx context.Context, trustModel egscontract.RuntimeTrustPolicy, discovery arscontract.ArtifactDiscovery, artifactEvidence evidence.ArtifactEvidence) (preparedArtifact, *Error) {
 	artifactDigest := strings.TrimSpace(discovery.Artifact.ArtifactDigest)
 	execution := artifactEvidence.Claims.Admission.Execution
 	if artifactEvidence.Claims.Package.Identity.ArtifactDigest != artifactDigest {
@@ -1193,6 +1264,8 @@ func (s *Service) prepareArtifactFromEvidenceRecord(trustModel egscontract.Runti
 			Message: "artifact evidence signature verification failed",
 		}
 	}
+	grantFacts := workloadGrantEvidenceFactsFrom(artifactEvidence)
+	decisionFrom(ctx).evidenceVerified(artifactEvidence.Claims.Package.Identity.ArtifactType, grantFacts, execution.Access.NetworkAccess)
 	if err := enforceTrustModel(trustModel, artifactEvidence.Seal.KeyID, artifactDigest); err != nil {
 		return preparedArtifact{}, err
 	}
@@ -1201,7 +1274,7 @@ func (s *Service) prepareArtifactFromEvidenceRecord(trustModel egscontract.Runti
 		payloadDigest:  strings.TrimSpace(discovery.Payload.Digest),
 		targetPlatform: execution.Workload.TargetPlatform,
 		networkAccess:  execution.Access.NetworkAccess,
-		grantFacts:     workloadGrantEvidenceFactsFrom(artifactEvidence),
+		grantFacts:     grantFacts,
 		trustSubject:   admittedTrustSubject{artifactDigest: artifactDigest, signerKeyID: artifactEvidence.Seal.KeyID},
 	}, nil
 }
@@ -1412,13 +1485,13 @@ func validateInvocationAgainstManifest(invocation ArtifactInvocation, manifest M
 			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invocation.env " + nomadEvaluatedText}
 		}
 		if !isPortableEnvironmentKey(key) {
-			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("environment key must be ASCII letters, digits and underscores, not starting with a digit: %q", key)}
+			return quotingRequestError(codeInvalidRequest, "environment key must be ASCII letters, digits and underscores, not starting with a digit", fmt.Sprintf(": %q", key))
 		}
 		if isReservedRuntimeEnvKey(key) {
-			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("environment key is reserved for runtime identity or control-plane use: %s", key)}
+			return quotingRequestError(codeInvalidRequest, "environment key is reserved for runtime identity or control-plane use", ": "+key)
 		}
 		if _, ok := allowedEnv[key]; !ok {
-			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("environment key is not allowed by the runtime interface: %s", key)}
+			return quotingRequestError(codeInvalidRequest, "environment key is not allowed by the runtime interface", ": "+key)
 		}
 	}
 	if err := validateRuntimeMounts(invocation.Mounts); err != nil {
@@ -1427,7 +1500,7 @@ func validateInvocationAgainstManifest(invocation ArtifactInvocation, manifest M
 	allowedMountTargets := declaredStringSet(manifest.RuntimeInterface.MountTargets)
 	for _, mount := range invocation.Mounts {
 		if _, ok := allowedMountTargets[mount.TargetPath]; !ok {
-			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("mount target_path is not declared by the runtime interface: %s", mount.TargetPath)}
+			return quotingRequestError(codeInvalidRequest, "mount target_path is not declared by the runtime interface", ": "+mount.TargetPath)
 		}
 	}
 	return nil

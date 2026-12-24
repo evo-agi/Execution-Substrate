@@ -169,6 +169,7 @@ var reliableSubmitWiringHandoffRequired = []string{
 	"The observation template is captured from the qualified Nomad version's own read-back and changes only with it",
 	"`NomadTokenID` is compared with ES's own token accessors instead of being fixed in the template",
 	"`CP-PUBLIC-MAPPING`: section 18 there.",
+	"`CP-DECISION-RECORD`: the commissioning change stores these entries under contracts.md section 5C, and lists there the stages this path adds.",
 }
 
 // reliableSubmitWiringHandoffForbidden lists wordings that would make the
@@ -657,8 +658,8 @@ var reliableSubmitReleaseAnswer = []struct {
 }{
 	{operationalHandoffOwnerDoc, []string{
 		"Cooperating instances run one release on that same local domain and present the same admission token; the admission digest covers the release, so a process of another release cannot present it (§3).",
-		"Replacing trust, the provenance verifier, the built-in policy configuration or the ES release does not change the epoch; it advances the admission generation of the admission row below.",
-		"process would use to admit, and the release of the ES build it runs.",
+		"Replacing trust, the provenance verifier, the owner policy or the ES release does not change the epoch; it advances the admission generation of the admission row below.",
+		"and the owner policy (`.docs/execution_lifecycle/contracts.md`, section 5D) a process would use to admit, and the release of the ES build it runs. The owner policy is in it as the exact bytes of the document that the owner signed: its rules, its revision and its owner keys. Its signatures are not, because ES verified them before it used the document and they decide nothing about a run.",
 		"**Release** is the build information Go records in the ES binary (`runtime/debug.ReadBuildInfo`, in its text form): the Go version, the main package and module, the dependencies and the build settings, which include the git revision.",
 		"It ends with the SHA-256 of the executable the process runs, read from `/proc/self/exe`.",
 		"That hash names the bytes the process started from only if nothing changed the file after the start: Linux refuses to open a running executable for writing, but below an overlay mount, such as a container's root file system, a write to its file in the overlay's lower or upper directory goes through and is in the hash.",
@@ -671,16 +672,17 @@ var reliableSubmitReleaseAnswer = []struct {
 		"Any other build has none, and its content has no digest: it cannot commission or advance.",
 		"A host without `/proc/self/exe`, macOS included, gives no build a release.",
 		"`NewService` reads the release once, at start-up; tests supply a fixed one.",
-		"**Admission digest** is SHA-256 over the label `ESOHADM3` followed by length-framed fields:",
-		"every configured entry in order, and last the release.",
-		"The digest covers trust, verifier and policy configuration, and the release (`CP-RELEASE` in §8).",
+		"**Admission digest** is SHA-256 over the label `ESOHADM4` followed by length-framed fields:",
+		"the verifier algorithm, key ID and public key, the document of the owner policy, and last the release. Content without an owner policy has no digest, as content without a release has none.",
+		"The digest covers trust, verifier, owner policy and the release (`CP-RELEASE` in §8). A new revision of the owner policy is other content, also when its rules would permit the same: ES takes it at its next start, and the domain stays closed to it until the owner advances the domain.",
 		"Two ES builds of different releases present different digests for the same configuration.",
 		"A process of another release finds the enabled row's digest different, so Commission refuses it, and only Advance enables the domain for it; the advance fences every process of the earlier release at its next first-effect cut.",
-		"Through the executable's hash the digest covers the compiled behaviour of the built-in policies: two processes present one digest only when the executables they read at start-up are byte for byte the same.",
+		"Through the executable's hash the digest covers the compiled code that evaluates the rules and makes the fixed checks: two processes present one digest only when the executables they read at start-up are byte for byte the same.",
 		"It does not cover what the executable reads when it runs and is not ES's configuration: a process of the same executable started with another `GODEBUG` setting presents the same digest.",
-		"built-in policy entries, and the release; the digest is taken over exactly those retained values, so what is hashed is what is enforced.",
-		"Replacing trust, verifier, policy or the ES release advances the generation in the same epoch and does not invalidate any original:",
-		"Admission content crosses the package boundary as plain data: the normalized trust lists and their sequence, the verifier's algorithm, key ID and public key, each selected built-in policy by its identifier with its configured entries in order, and the release.",
+		"provenance verifier key bytes, the owner policy's document and the release; the digest is taken over exactly those retained values, so what is hashed is what is enforced.",
+		"Replacing trust, verifier, owner policy or the ES release advances the generation in the same epoch and does not invalidate any original:",
+		"Admission content crosses the package boundary as plain data: the normalized trust lists and their sequence, the verifier's algorithm, key ID and public key, the document of the owner policy, and the release. It is copied on the way in and on every way out, so no caller holds memory that a view enforces. `es/admission` reads the rules from the view's document for every evaluation, so what is evaluated is what the digest names. A document whose rules cannot be read makes the path unavailable.",
+		"Under a writer, ES evaluates only the rules that it reads from the document the view holds, with the same code as the ordinary path; there is no evaluator to inject.",
 		"| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. Answered for this path: the admission digest covers the release of the ES build, its build information with a clean git revision and the SHA-256 of its executable, and a build without one cannot commission or advance (§3 \"Admission content, digest, token and view\").",
 		"Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step.",
 		// Check 01 of PR #148 (O3): the gate the first production caller
@@ -695,11 +697,12 @@ var reliableSubmitReleaseAnswer = []struct {
 		"two builds of one release, the same revision built with the same Go version, dependencies and settings, present one digest",
 		"`ESOHADM1`",
 		"`ESOHADM2`",
+		"`ESOHADM3`",
 		"run one qualified release",
 		"two builds present one digest only when their executables are byte for byte the same",
 	}},
 	{".docs/execution_lifecycle/es_execution_admission_model.md", []string{
-		"Service owns a view installed at most once by commissioning or advancing that row: the returned admission token with deep copies of the normalized trust lists and their sequence, the provenance verifier, the supported built-in policy entries and the release of the ES build, which the admission digest also covers.",
+		"Service owns a view installed at most once by commissioning or advancing that row: the returned admission token with deep copies of the normalized trust lists and their sequence, the provenance verifier, the document of the owner policy and the release of the ES build, which the admission digest also covers.",
 		"Service trust-owner, verified, state-handle, release and proof fields",
 		"Replacing trust, verifier, policy or the ES release does not change the epoch. A restarted process advances the generation;",
 	}, []string{
@@ -758,22 +761,25 @@ func TestReliableSubmitReleaseAnswerRejectsUnsafeMutants(t *testing.T) {
 		{"ModifiedBuildReleased", "`vcs.modified=false`) whose executable", "any `vcs.modified`) whose executable"},
 		{"UnreleasedCommissions", "Any other build has none, and its content has no digest: it cannot commission or advance.", "Any other build commissions with an empty release."},
 		{"RevisionOnly", "the Go version, the main package and module, the dependencies and the build settings, which include the git revision", "the git revision alone"},
-		{"OldLabel", "the label `ESOHADM3` followed", "the label `ESOHADM2` followed"},
-		{"OldestLabel", "the label `ESOHADM3` followed", "the label `ESOHADM1` followed"},
-		{"ReleaseNotHashed", "every configured entry in order, and last the release.", "every configured entry in order."},
+		{"OldLabel", "the label `ESOHADM4` followed", "the label `ESOHADM3` followed"},
+		{"OldestLabel", "the label `ESOHADM4` followed", "the label `ESOHADM1` followed"},
+		{"ReleaseNotHashed", "the document of the owner policy, and last the release.", "the document of the owner policy."},
+		{"OwnerPolicyNotHashed", "public key, the document of the owner policy, and last the release", "public key, and last the release"},
+		{"NewRulesNeedNoAdvance", "the domain stays closed to it until the owner advances the domain", "the domain takes it at once"},
+		{"SignaturesHashed", "Its signatures are not, because", "Its signatures are too, because"},
 		{"ExecutableNotHashed", "It ends with the SHA-256 of the executable the process runs", "It ends with the git revision"},
 		{"UnreadExecutableReleased", "`vcs.modified=false`) whose executable could be read has a release", "`vcs.modified=false`) has a release"},
 		{"RuntimeSettingClaimed", "a process of the same executable started with another `GODEBUG` setting presents the same digest", "a process of the same executable presents the same digest whatever its environment"},
-		{"PremiseBack", "The digest covers trust, verifier and policy configuration, and the release", "One qualified release per domain therefore remains a premise. The digest covers trust, verifier and policy configuration, and the release"},
+		{"PremiseBack", "The digest covers trust, verifier, owner policy and the release", "One qualified release per domain therefore remains a premise. The digest covers trust, verifier, owner policy and the release"},
 		{"GateRowUnanswered", "Answered for this path: the admission digest covers the release of the ES build", "Open: the admission digest covers configuration only"},
 		{"OverlayHardeningDropped", "Also open: on an overlay, FUSE or network file system", "Answered: on any file system"},
 		{"UpgradeStepDropped", "Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it", "After an ES upgrade the new release joins"},
-		{"ReleaseNotInView", "built-in policy entries, and the release; the digest is taken over", "built-in policy entries; the digest is taken over"},
-		{"ReleaseNotAcrossBoundary", "configured entries in order, and the release.", "configured entries in order."},
+		{"ReleaseNotInView", "the owner policy's document and the release; the digest is taken over", "the owner policy's document; the digest is taken over"},
+		{"ReleaseNotAcrossBoundary", "the document of the owner policy, and the release.", "the document of the owner policy."},
 		// The content lists name the sequence with the trust (delta audit 02
 		// of PR #111, O1).
 		{"SequenceNotAcrossBoundary", "plain data: the normalized trust lists and their sequence, the verifier's", "plain data: the normalized trust lists, the verifier's"},
-		{"ReleaseKeepsGeneration", "Replacing trust, verifier, policy or the ES release advances the generation", "Replacing trust, verifier or policy advances the generation, and a new ES release keeps it,"},
+		{"ReleaseKeepsGeneration", "Replacing trust, verifier, owner policy or the ES release advances the generation", "Replacing trust, verifier or owner policy advances the generation, and a new ES release keeps it,"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if strings.Count(handoff, tc.from) != 1 {
@@ -792,7 +798,7 @@ func TestReliableSubmitReleaseAnswerRejectsUnsafeMutants(t *testing.T) {
 		{"AdmissionModelViewDropsSequence", ".docs/execution_lifecycle/es_execution_admission_model.md",
 			"deep copies of the normalized trust lists and their sequence, the provenance verifier", "deep copies of the normalized trust lists, the provenance verifier"},
 		{"AdmissionModelViewDropsRelease", ".docs/execution_lifecycle/es_execution_admission_model.md",
-			"the supported built-in policy entries and the release of the ES build, which the admission digest also covers.", "the supported built-in policy entries."},
+			"the document of the owner policy and the release of the ES build, which the admission digest also covers.", "the document of the owner policy."},
 		{"RecoveryGenerationRuleDropsRelease", ".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md",
 			"Replacing trust, verifier, policy or the ES release advances the admission generation", "Replacing trust, verifier or policy advances the admission generation"},
 	} {

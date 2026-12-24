@@ -35,7 +35,6 @@ func TestReadinessReportsWorkloadEgressUnrestricted(t *testing.T) {
 	}{
 		{"es.json", "2"},
 		{"es.operator_and_control_plane.json", "4"},
-		{"es.configured_literal_policy_demo.json", "2"},
 	} {
 		output, err := runWorkloadEgressLine(t, filepath.Join(repoRoot, ".examples", "config", example.file))
 		if err != nil || !strings.HasPrefix(output, "workload_egress_unrestricted=true ("+example.rules+" workload grant rule(s) give the egress lane unrestricted") {

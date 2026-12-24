@@ -407,7 +407,7 @@ func TestOperationalOriginalBindingAndCustody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolved, failure := f.service.resolveExecutionForSubmit(ctx, request.request)
+	resolved, failure := f.service.resolveExecutionForSubmit(deliveredBy(ctx, f.domain), request.request)
 	if failure != nil {
 		t.Fatalf("resolve selected fixture: %s", failure.Code)
 	}
@@ -418,7 +418,7 @@ func TestOperationalOriginalBindingAndCustody(t *testing.T) {
 			resolved.custodyPlacement.resultsRootDir == f.domain.realm.results, resolved.host.spireSourceDir == filepath.Dir(f.domain.realm.spireSocket),
 			resolved.host.owner == f.domain.realm.owner)
 	}
-	original, err := f.service.composeOperationalOriginal(ctx, request, f.domain.keys, f.domain.realm)
+	original, err := f.service.composeOperationalOriginal(deliveredBy(ctx, f.domain), request, f.domain.keys, f.domain.realm)
 	if err != nil {
 		t.Fatalf("compose scope 3 original: %v", err)
 	}
@@ -477,7 +477,7 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 			t.Fatalf("independent full v2 reader: %v", err)
 		}
 		f.confirm()
-		if reason := f.service.qualifyOperationalRetained(context.Background(), read, f.domain.realm); reason != reliablesubmit.OperationalReasonNone {
+		if reason := f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), read, f.domain.realm); reason != reliablesubmit.OperationalReasonNone {
 			t.Fatalf("independent full v2 policy qualification reason=%d", reason)
 		}
 		for name, mutate := range map[string]func([]byte) []byte{

@@ -61,7 +61,7 @@ func TestPrepareRefusesARecordOfTheRetiredClaimsSchemaV1(t *testing.T) {
 	request := fixture.prepareRequest()
 	request.Invocation.ArtifactDigest = v1Digest
 
-	_, err := service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, discovery, retired))
+	_, err := service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifactWithEvidence(t, discovery, retired))
 	if err == nil || err.Status != http.StatusForbidden || err.Code != codeArtifactEvidenceInvalid {
 		t.Fatalf("a schema v1 record must be refused as invalid evidence, got %+v", err)
 	}
@@ -74,14 +74,14 @@ func TestPrepareRefusesARecordOfTheRetiredClaimsSchemaV1(t *testing.T) {
 	for _, version := range []string{"", "v3", "V1", " v1x"} {
 		other := fixture.evidence
 		other.Claims.SchemaVersion = version
-		_, err := service.prepareArtifactFromDiscovery(fixture.prepareRequest(), fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, other))
+		_, err := service.prepareArtifactFromDiscovery(t.Context(), fixture.prepareRequest(), fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, other))
 		if err == nil || err.Code != codeArtifactEvidenceInvalid || err.Message != "artifact evidence is structurally invalid" {
 			t.Fatalf("schema_version %q must get the plain refusal, got %+v", version, err)
 		}
 	}
 
 	// Control: the same fixture in schema v2 prepares.
-	if _, err := service.prepareArtifactFromDiscovery(fixture.prepareRequest(), fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, fixture.evidence)); err != nil {
+	if _, err := service.prepareArtifactFromDiscovery(t.Context(), fixture.prepareRequest(), fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, fixture.evidence)); err != nil {
 		t.Fatalf("the schema v2 fixture must prepare: %+v", err)
 	}
 }

@@ -682,7 +682,7 @@ func TestOperationalAdmissionChangedEvidenceNeverQualifies(t *testing.T) {
 	// thirty seconds. Every refusal below is followed by a control that the
 	// unchanged record still qualifies, so no refusal is an expired view's.
 	f.confirm()
-	if reason := f.service.qualifyOperationalRetained(context.Background(), original, f.domain.realm); reason != reliablesubmit.OperationalReasonNone {
+	if reason := f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), original, f.domain.realm); reason != reliablesubmit.OperationalReasonNone {
 		t.Fatalf("unchanged control did not qualify: reason=%d", reason)
 	}
 	var artifactEvidence evidence.ArtifactEvidence
@@ -696,7 +696,7 @@ func TestOperationalAdmissionChangedEvidenceNeverQualifies(t *testing.T) {
 	qualifies := func(changed string) bool {
 		forged := original
 		forged.resolved.provenanceRecord = changed
-		return f.service.qualifyOperationalRetained(context.Background(), forged, f.domain.realm) == reliablesubmit.OperationalReasonNone
+		return f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), forged, f.domain.realm) == reliablesubmit.OperationalReasonNone
 	}
 	refuse := func(label, changed string) {
 		t.Helper()

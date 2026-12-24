@@ -25,6 +25,8 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/es/ownerpolicy"
+	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/knownkeys"
 )
@@ -351,6 +353,7 @@ write_env_file "$SUPPORTED_LOCAL_PROOF_DIR/env.sh"`, "bash", script)
 	if _, _, err := controlstate.Init(context.Background(), rendered.State.Dir, 0); err != nil {
 		t.Fatalf("create the installation database: %v", err)
 	}
+	ownerpolicytest.Install(t, rendered.State.Dir, ownerpolicytest.PermitEverything)
 	service, err := NewService(rendered)
 	if err != nil || service == nil || service.resultAuth == nil ||
 		service.resultAuth.storeID != auth.StoreID || service.resultAuth.keyID != auth.KeyID ||
@@ -737,14 +740,14 @@ func newExecutionRootStartupTestConfig(t *testing.T, stagingRoot string, results
 
 func TestPreparedAdmissionOrdinaryFormattingAndJSONPrivacy(t *testing.T) {
 	prepared := preparedAdmission{
-		admittedRequest:             PrepareRequest{SchemaVersion: "private-schema"},
-		result:                      PrepareResult{Success: true},
-		artifact:                    preparedArtifact{payloadDigest: "private-payload"},
-		workloadVaultPlan:           esconfig.ResolvedWorkloadVaultAuthPlan{Address: "https://private-vault.invalid"},
-		workloadZoneVaultConfigRef:  runtimeconfig.WorkloadZoneVaultConfigRef{Digest: labeledDigest("91")},
-		trustModel:                  egscontract.RuntimeTrustPolicy{SignerPolicy: egscontract.SignerPolicy{AllowedSigners: []string{"private-signer"}}},
-		policyPayloadBytes:          []byte("private-bytes"),
-		policyPayloadBytesAvailable: true,
+		admittedRequest:            PrepareRequest{SchemaVersion: "private-schema"},
+		result:                     PrepareResult{Success: true},
+		artifact:                   preparedArtifact{payloadDigest: "private-payload"},
+		workloadVaultPlan:          esconfig.ResolvedWorkloadVaultAuthPlan{Address: "https://private-vault.invalid"},
+		workloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{Digest: labeledDigest("91")},
+		trustModel:                 egscontract.RuntimeTrustPolicy{SignerPolicy: egscontract.SignerPolicy{AllowedSigners: []string{"private-signer"}}},
+		ownerRun:                   ownerpolicy.Run{Caller: "private-caller"},
+		payloadBytes:               []byte("private-bytes"),
 	}
 
 	values := []any{prepared, &prepared, any(prepared), any(&prepared)}

@@ -812,6 +812,10 @@ func (s userIdentityESStub) Submit(context.Context, admission.PrepareRequest) (a
 	return admission.SubmitResult{}, s.unexpected("submit")
 }
 
+func (s userIdentityESStub) RefuseRequest(_ context.Context, operation string, _ *admission.Error) *admission.Error {
+	return s.unexpected(operation + " with a body ES cannot read")
+}
+
 func (s userIdentityESStub) Status(context.Context, string) (admission.ExecutionStatusResult, *admission.Error) {
 	return admission.ExecutionStatusResult{}, s.unexpected("status")
 }

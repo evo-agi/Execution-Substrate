@@ -9,8 +9,8 @@ import (
 func TestAdmissionHotPathUsesDiscoveryAndEvidenceNotSupportTupleGrammar(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
-	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	payload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, payload)
 	request := fixture.prepareRequest()
@@ -64,7 +64,7 @@ func TestAdmissionDistinguishesPayloadDigestFromArtifactDigest(t *testing.T) {
 
 	payloadAsArtifactRequest := request
 	payloadAsArtifactRequest.Invocation.ArtifactDigest = fixture.evidence.Claims.Package.Identity.PayloadDigest
-	_, err := service.prepareArtifactFromDiscovery(payloadAsArtifactRequest, fixture.trustModel, discoveredArtifact{
+	_, err := service.prepareArtifactFromDiscovery(t.Context(), payloadAsArtifactRequest, fixture.trustModel, discoveredArtifact{
 		discovery: fixture.discovery,
 		evidence:  fixture.evidence,
 	})
@@ -74,7 +74,7 @@ func TestAdmissionDistinguishesPayloadDigestFromArtifactDigest(t *testing.T) {
 
 	payloadReferenceUsesArtifactDigest := fixture.discovery
 	payloadReferenceUsesArtifactDigest.Payload.Digest = fixture.evidence.Claims.Package.Identity.ArtifactDigest
-	_, err = service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifact{
+	_, err = service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifact{
 		discovery: payloadReferenceUsesArtifactDigest,
 		evidence:  fixture.evidence,
 	})

@@ -16,10 +16,11 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 )
 
-// newTestStateDir makes a folder with a new installation database, its
-// trust floor at 0, for one Service.
+// newTestStateDir makes a folder with a new installation database for one
+// Service: its trust floor at 0, and an owner policy that permits everything.
 func newTestStateDir(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "state")
@@ -29,6 +30,7 @@ func newTestStateDir(t *testing.T) string {
 	if _, _, err := controlstate.Init(context.Background(), dir, 0); err != nil {
 		t.Fatalf("make the test installation database: %v", err)
 	}
+	ownerpolicytest.Install(t, dir, ownerpolicytest.PermitEverything)
 	return dir
 }
 
@@ -597,6 +599,8 @@ func TestNewServiceStartsOnlyOverItsInstallationDatabase(t *testing.T) {
 	if _, _, err := controlstate.Init(context.Background(), dir, 12); err != nil {
 		t.Fatal(err)
 	}
+	refused(t, dir, "state.dir "+dir+" has no owner policy, and ES runs nothing that the owner's rules do not permit: install revision 1 with es policy install")
+	ownerpolicytest.Install(t, dir, ownerpolicytest.PermitEverything)
 	cfg.State.Dir = dir
 	service, err := NewService(cfg)
 	if err != nil {
@@ -727,11 +731,11 @@ func TestARestoredESRefusesTheBackupsListsUnderTheRestoredFloor(t *testing.T) {
 		t.Fatalf("control: an admission under sequence 6: %+v", err)
 	}
 	stopped(t, f.service)
-	before, after, _, err := controlstate.Restore(ctx, dir, 9)
+	before, after, _, err := controlstate.Restore(ctx, dir, 9, 0, [32]byte{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before.Value != 6 || !before.DigestKnown || after.Value != 9 || after.DigestKnown {
+	if before.Trust.Value != 6 || !before.Trust.DigestKnown || after.Trust.Value != 9 || after.Trust.DigestKnown {
 		t.Fatalf("the restore went from %+v to %+v, want 6 with lists to 9 with none", before, after)
 	}
 

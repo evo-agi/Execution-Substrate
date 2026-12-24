@@ -17,6 +17,7 @@ type HealthDependencies struct {
 }
 
 type HealthReadiness struct {
-	ServerStarted string `json:"server_started"`
-	TrustModel    string `json:"trust_model"`
+	ServerStarted  string `json:"server_started"`
+	TrustModel     string `json:"trust_model"`
+	DecisionRecord string `json:"decision_record"`
 }

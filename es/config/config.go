@@ -3,8 +3,10 @@ package config
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -40,6 +42,9 @@ type Config struct {
 	// trust floor (.docs/system_overview/configuration.md, "state"). The
 	// loader accepts a config without it; ES does not start without it.
 	State StateConfig `json:"state,omitempty"`
+
+	// documentDigest is the SHA-256 of the file Load read (DocumentDigest).
+	documentDigest *[sha256.Size]byte
 }
 
 type StateConfig struct {
@@ -100,38 +105,20 @@ type DependencyConfig struct {
 }
 
 type AdmissionPolicyConfig struct {
-	ConfiguredStaticScriptLiteralDeny *ConfiguredStaticScriptLiteralDenyPolicyConfig `json:"configured_static_script_literal_deny,omitempty"`
-	WorkloadGrants                    *WorkloadGrantsConfig                          `json:"workload_grants,omitempty"`
+	WorkloadGrants *WorkloadGrantsConfig `json:"workload_grants,omitempty"`
+	// StaticScriptLiteralDeny is a retired setting. It is a field only so
+	// that Load refuses it by name and says what to do.
+	StaticScriptLiteralDeny retiredStaticScriptLiteralDeny `json:"configured_static_script_literal_deny,omitzero"`
 }
 
-type ConfiguredStaticScriptLiteralDenyPolicyMode string
+// retiredStaticScriptLiteralDeny refuses every value, null included. ES no
+// longer searches scripts for forbidden text: the owner's signed policy
+// decides what may run. An es.json that still carries the setting expects a
+// check that is gone, so it is refused and not ignored.
+type retiredStaticScriptLiteralDeny struct{}
 
-const (
-	ConfiguredStaticScriptLiteralDenyModeDisabled ConfiguredStaticScriptLiteralDenyPolicyMode = "disabled"
-	ConfiguredStaticScriptLiteralDenyModeEnforce  ConfiguredStaticScriptLiteralDenyPolicyMode = "enforce"
-)
-
-type ConfiguredStaticScriptLiteralDenyInputClass string
-
-const (
-	ConfiguredStaticScriptLiteralDenyInputClassStaticScriptPayloadText ConfiguredStaticScriptLiteralDenyInputClass = "static_script_payload_text"
-)
-
-const (
-	MaxConfiguredStaticScriptLiteralDenyEntries      = 32
-	MaxConfiguredStaticScriptLiteralDenyLiteralBytes = 256
-	MaxConfiguredStaticScriptLiteralDenyEntryIDBytes = 64
-)
-
-type ConfiguredStaticScriptLiteralDenyPolicyConfig struct {
-	Mode    ConfiguredStaticScriptLiteralDenyPolicyMode    `json:"mode"`
-	Entries []ConfiguredStaticScriptLiteralDenyEntryConfig `json:"entries,omitempty"`
-}
-
-type ConfiguredStaticScriptLiteralDenyEntryConfig struct {
-	ID         string                                      `json:"id"`
-	InputClass ConfiguredStaticScriptLiteralDenyInputClass `json:"input_class"`
-	Literal    string                                      `json:"literal"`
+func (*retiredStaticScriptLiteralDeny) UnmarshalJSON([]byte) error {
+	return errors.New("admission_policy.configured_static_script_literal_deny is retired; remove it from es.json")
 }
 
 // MaxEGSAndNomadTimeoutSeconds bounds
@@ -264,7 +251,19 @@ func Load(path string) (Config, error) {
 		return Config{}, err
 	}
 
+	digest := sha256.Sum256(document)
+	cfg.documentDigest = &digest
 	return cfg, nil
+}
+
+// DocumentDigest returns the SHA-256 of the exact bytes of the file Load read
+// c from, as sha256sum prints it for that file. It has none when c was not
+// read from a file.
+func (c Config) DocumentDigest() (digest [sha256.Size]byte, ok bool) {
+	if c.documentDigest == nil {
+		return digest, false
+	}
+	return *c.documentDigest, true
 }
 
 func (c Config) Validate() error {
@@ -451,107 +450,12 @@ func (c DependencyConfig) Validate(field string) error {
 }
 
 func (c AdmissionPolicyConfig) Validate() error {
-	if c.ConfiguredStaticScriptLiteralDeny != nil {
-		if err := c.ConfiguredStaticScriptLiteralDeny.Validate("admission_policy.configured_static_script_literal_deny"); err != nil {
-			return err
-		}
-	}
 	if c.WorkloadGrants != nil {
 		if err := c.WorkloadGrants.Validate("admission_policy.workload_grants"); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func (c ConfiguredStaticScriptLiteralDenyPolicyConfig) Validate(field string) error {
-	mode := strings.TrimSpace(string(c.Mode))
-	if mode != string(c.Mode) {
-		return fmt.Errorf("%s.mode must be disabled or enforce", field)
-	}
-	switch ConfiguredStaticScriptLiteralDenyPolicyMode(mode) {
-	case ConfiguredStaticScriptLiteralDenyModeDisabled, ConfiguredStaticScriptLiteralDenyModeEnforce:
-	default:
-		return fmt.Errorf("%s.mode must be disabled or enforce", field)
-	}
-
-	if len(c.Entries) > MaxConfiguredStaticScriptLiteralDenyEntries {
-		return fmt.Errorf("%s.entries must not contain more than %d entries", field, MaxConfiguredStaticScriptLiteralDenyEntries)
-	}
-	if ConfiguredStaticScriptLiteralDenyPolicyMode(mode) == ConfiguredStaticScriptLiteralDenyModeEnforce && len(c.Entries) == 0 {
-		return fmt.Errorf("%s.entries is required when mode is enforce", field)
-	}
-	seenIDs := map[string]struct{}{}
-	for i, entry := range c.Entries {
-		if err := entry.Validate(fmt.Sprintf("%s.entries[%d]", field, i)); err != nil {
-			return err
-		}
-		id := strings.TrimSpace(entry.ID)
-		if _, ok := seenIDs[id]; ok {
-			return fmt.Errorf("%s.entries[%d].id must be unique", field, i)
-		}
-		seenIDs[id] = struct{}{}
-	}
-	return nil
-}
-
-func (e ConfiguredStaticScriptLiteralDenyEntryConfig) Validate(field string) error {
-	if err := validateConfiguredStaticScriptLiteralDenyEntryID(field+".id", e.ID); err != nil {
-		return err
-	}
-	inputClass := strings.TrimSpace(string(e.InputClass))
-	if inputClass != string(e.InputClass) {
-		return fmt.Errorf("%s.input_class must be static_script_payload_text", field)
-	}
-	if ConfiguredStaticScriptLiteralDenyInputClass(inputClass) != ConfiguredStaticScriptLiteralDenyInputClassStaticScriptPayloadText {
-		return fmt.Errorf("%s.input_class must be static_script_payload_text", field)
-	}
-	if e.Literal == "" || strings.TrimSpace(e.Literal) == "" {
-		return fmt.Errorf("%s.literal must be non-empty printable text", field)
-	}
-	if len(e.Literal) > MaxConfiguredStaticScriptLiteralDenyLiteralBytes {
-		return fmt.Errorf("%s.literal must not exceed %d bytes", field, MaxConfiguredStaticScriptLiteralDenyLiteralBytes)
-	}
-	if !utf8.ValidString(e.Literal) {
-		return fmt.Errorf("%s.literal must be valid UTF-8 text", field)
-	}
-	for _, r := range e.Literal {
-		if !isConfiguredStaticScriptLiteralDenyPrintableRune(r) {
-			return fmt.Errorf("%s.literal must contain only printable non-control text", field)
-		}
-	}
-	return nil
-}
-
-func isConfiguredStaticScriptLiteralDenyPrintableRune(r rune) bool {
-	return unicode.IsPrint(r) && !unicode.Is(unicode.Cc, r) && !unicode.Is(unicode.Cf, r)
-}
-
-func validateConfiguredStaticScriptLiteralDenyEntryID(field string, id string) error {
-	if id == "" {
-		return fmt.Errorf("%s is required", field)
-	}
-	if id != strings.TrimSpace(id) {
-		return fmt.Errorf("%s must not contain leading or trailing whitespace", field)
-	}
-	if len(id) > MaxConfiguredStaticScriptLiteralDenyEntryIDBytes {
-		return fmt.Errorf("%s must not exceed %d bytes", field, MaxConfiguredStaticScriptLiteralDenyEntryIDBytes)
-	}
-	if !isConfiguredStaticScriptLiteralDenyEntryIDAlnum(id[0]) || !isConfiguredStaticScriptLiteralDenyEntryIDAlnum(id[len(id)-1]) {
-		return fmt.Errorf("%s must start and end with an ASCII letter or digit", field)
-	}
-	for i := 0; i < len(id); i++ {
-		b := id[i]
-		if isConfiguredStaticScriptLiteralDenyEntryIDAlnum(b) || b == '.' || b == '_' || b == '-' {
-			continue
-		}
-		return fmt.Errorf("%s may contain only ASCII letters, digits, dot, underscore, or hyphen", field)
-	}
-	return nil
-}
-
-func isConfiguredStaticScriptLiteralDenyEntryIDAlnum(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
 func (c NomadConfig) Validate(field string) error {

@@ -34,8 +34,8 @@ func newAdmissionTrustFixture(t *testing.T) *admissionTrustFixture {
 	t.Helper()
 	artifact := newPreparedArtifactFixture(t)
 	service, _, _ := newAdmissionTestService(t, artifact)
-	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	payload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	artifact = artifact.withPayload(t, payload)
 	artifacts := resolvedPlanArtifactHandler(t, artifact, payload, nil)
@@ -634,7 +634,6 @@ func TestARevocationOfAMountArtifactAppliesAtTheNextSubmit(t *testing.T) {
 	}
 	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
 	egs := attachOperationalTrustAuthority(t, service, fixture.trustModel)
-	service.admissionPolicyEvaluator = payloadBlindAdmissionPolicy{}
 	service.arsClient = newResolvedPlanDependencyClient(t, newSignedPayloadHandler(t, fixture, signed).withMount(mount, archive))
 	nomad := &nomadRegistrationLog{}
 	service.nomadClient = newCountingNomadClient(t, nomad)

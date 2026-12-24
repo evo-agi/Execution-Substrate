@@ -25,7 +25,7 @@ import (
 
 const (
 	codeNetworkAccessNotGranted    = "network_access_not_granted"
-	networkGrantPolicyID           = AdmissionPolicyID("execution-substrate.admission.network-grant/v1")
+	networkGrantPolicyID           = "execution-substrate.admission.network-grant/v1"
 	networkAccessNotGrantedMessage = "network access not granted by admission policy"
 )
 
@@ -38,11 +38,12 @@ type workloadGrantEvidenceFacts struct {
 
 // workloadGrantEvidenceFactsFrom reads the grant facts from evidence whose
 // seal ES has verified. The publisher principal is the one AGS publication
-// claim ES admission reads, and it reads it only to match workload grants:
-// it never becomes ES request or response grammar. The signed canonical
-// forms of both values are trimmed, so the trimmed values are the ones the
-// evidence signature covers. A guard test allows the publication field names
-// in this function only.
+// claim ES admission reads, and it reads it only to match workload grants, to
+// state it to the owner's rules and to name the publisher in the record of
+// admission decisions: it never becomes ES request or response grammar. The
+// signed canonical forms of both values are trimmed, so the trimmed values are
+// the ones the evidence signature covers. A guard test allows the publication
+// field names in this function only.
 func workloadGrantEvidenceFactsFrom(artifactEvidence evidence.ArtifactEvidence) workloadGrantEvidenceFacts {
 	return workloadGrantEvidenceFacts{
 		publisherPrincipal: strings.TrimSpace(artifactEvidence.Claims.Package.Publication.Invoker.Principal),
@@ -194,26 +195,28 @@ func AuthenticatedCallerPrincipal(ctx context.Context) string {
 
 // decideWorkloadGrants runs in the shared :prepare and :submit admission
 // path, after evidence verification and the workload-zone Vault config read,
-// and before the content policies, so a refused run fetches no payload for
-// policy inspection.
+// and before the owner's rules, which are told the egress lane it grants, and
+// the payload read, so a refused run fetches no payload.
 //
 // The effective runtime profile comes from the runtime-profile gate itself,
 // resolveExecutionRuntimeProfile, so the grant code keeps no list of profile
 // names: every profile the gate resolves gets a grant decision. When the gate
 // refuses the request (an unknown or disabled profile, or one the artifact
 // does not fit), its own 400 unsupported_runtime_profile is the answer, and
-// it is returned here, before the content policies. So every run leaves
+// it is returned here, before the owner's rules. So every run leaves
 // admission with a grant decision or a refusal, and a request that names a
 // profile ES refuses reads no payload, whoever the caller is (red-team 2,
 // RT73B-2). Prepare and submit run the same gate again later with the same
-// inputs.
-func (s *Service) decideWorkloadGrants(ctx context.Context, req PrepareRequest, artifact preparedArtifact) (workloadGrantDecision, *Error) {
+// inputs. The name of the profile is returned for the owner's rules.
+func (s *Service) decideWorkloadGrants(ctx context.Context, req PrepareRequest, artifact preparedArtifact) (string, workloadGrantDecision, *Error) {
 	profile, profileErr := resolveExecutionRuntimeProfile(s.cfg.Execution, req, artifact)
 	if profileErr != nil {
-		return workloadGrantDecision{}, profileErr
+		return "", workloadGrantDecision{}, profileErr
 	}
+	decisionFrom(ctx).profile(profile.name)
 	facts := newWorkloadGrantFacts(grantcaller.From(ctx), profile.name, artifact)
-	return workloadGrantsFromConfig(s.cfg.AdmissionPolicy).decide(facts)
+	decision, grantErr := workloadGrantsFromConfig(s.cfg.AdmissionPolicy).decide(facts)
+	return profile.name, decision, grantErr
 }
 
 // networkAccessNotGrantedError is the denial of the network grant policy,

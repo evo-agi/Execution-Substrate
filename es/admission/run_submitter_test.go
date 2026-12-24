@@ -547,7 +547,7 @@ func TestOperationalHandoffJobNamesTheClaimCallerAsRunSubmitter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	original, err := f.service.composeOperationalOriginal(context.Background(), delivery, f.domain.keys, f.domain.realm)
+	original, err := f.service.composeOperationalOriginal(deliveredBy(context.Background(), f.domain), delivery, f.domain.keys, f.domain.realm)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -568,8 +568,8 @@ func TestOperationalHandoffJobNamesTheClaimCallerAsRunSubmitter(t *testing.T) {
 func submittedJobMeta(t *testing.T, ctx context.Context) map[string]string {
 	t.Helper()
 	fixture := newPreparedArtifactFixture(t)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	fixture.evidence.Claims.Admission.Execution.Access.NetworkAccess = false

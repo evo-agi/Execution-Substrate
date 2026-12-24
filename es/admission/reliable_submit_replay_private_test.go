@@ -113,8 +113,8 @@ func openPrivateReplayTestCustody(t *testing.T) (*reliablesubmit.PrivateReplayCu
 func privateReplayServiceFixture(t *testing.T) (*Service, []byte, syntheticCallerFact, privateSyntheticKeyBundle, privateSyntheticImagePlacement) {
 	t.Helper()
 	fixture := newPreparedArtifactFixture(t)
-	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	payload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	bindSignedPayload(t, &fixture, payload)
 	service, _, _ := newAdmissionTestService(t, fixture)
@@ -404,11 +404,11 @@ func TestPrivateReplayConcurrentWinnerClassification(t *testing.T) {
 			cfg: firstService.cfg, resultAuth: firstService.resultAuth,
 			workloadZoneVaultConfigRef: firstService.workloadZoneVaultConfigRef,
 			arsClient:                  firstService.arsClient, egsClient: firstService.egsClient,
-			trustModelVerifier:       firstService.trustModelVerifier,
-			provenanceVerifier:       firstService.provenanceVerifier,
-			nomadClient:              firstService.nomadClient,
-			admissionPolicyEvaluator: firstService.admissionPolicyEvaluator,
-			trustModel:               firstService.trustModel,
+			trustModelVerifier: firstService.trustModelVerifier,
+			provenanceVerifier: firstService.provenanceVerifier,
+			nomadClient:        firstService.nomadClient,
+			ownerPolicy:        firstService.ownerPolicy,
+			trustModel:         firstService.trustModel,
 		}
 		secondService.cfg.Execution.BaseImage = "synthetic-drift-image-b"
 		secondService.cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.Image = "synthetic-drift-image-b"

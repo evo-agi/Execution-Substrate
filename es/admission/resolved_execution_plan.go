@@ -443,6 +443,8 @@ func newHostMaterializationContext(stagingRootDir string, _ string, owner execut
 }
 
 func (s *Service) resolveExecutionForSubmit(ctx context.Context, request PrepareRequest) (resolvedExecution, *Error) {
+	decision := decisionFrom(ctx)
+	decision.at(stageRuntime)
 	if s.nomadClient == nil || !s.cfg.SubmitConfigured() {
 		return resolvedExecution{}, &Error{
 			Status:  http.StatusServiceUnavailable,
@@ -457,6 +459,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 	}
 	config := newSubmitConfigSnapshot(s.cfg)
 
+	decision.at(stageExecution)
 	if prepared.artifact.manifest.ArtifactType != "static-script" {
 		return resolvedExecution{}, &Error{
 			Status:  http.StatusBadRequest,
@@ -490,18 +493,13 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 			Message: "derive execution host context failed",
 		}
 	}
-	resources := resolvedTaskResources{}
-	resources.cpu, resources.memoryMB = resolveTaskResources(prepared.admittedRequest.Resources)
+	// The run gets the limits the owner's rules permitted, not a second
+	// reading of the request.
+	resources := resolvedTaskResources{cpu: prepared.ownerRun.CPU, memoryMB: prepared.ownerRun.MemoryMB}
+	timeoutSeconds := prepared.ownerRun.TimeoutSeconds
 
-	payloadBytes := prepared.policyPayloadBytes
-	prepared.policyPayloadBytes = nil
-	if !prepared.policyPayloadBytesAvailable {
-		payload, payloadErr := s.fetchPayloadBytes(ctx, prepared.artifact.payloadDigest)
-		if payloadErr != nil {
-			return resolvedExecution{}, payloadErr
-		}
-		payloadBytes = payload
-	}
+	payloadBytes := prepared.payloadBytes
+	prepared.payloadBytes = nil
 
 	runtimeSupportBytes, runtimeSupportDigest, runtimeSupportErr := captureRuntimeSupport(config.runtimeSupportBinary)
 	if runtimeSupportErr != nil {
@@ -512,7 +510,8 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		}
 	}
 
-	mountPlans, mountMaterial, mountSubjects, mountErr := s.resolveRuntimeMounts(ctx, prepared.trustModel, prepared.admittedRequest.Invocation.Mounts)
+	decision.at(stageMounts)
+	mountPlans, mountMaterial, mountSubjects, mountErr := s.resolveRuntimeMounts(ctx, prepared.trustModel, prepared.ownerRun, prepared.admittedRequest.Invocation.Mounts)
 	if mountErr != nil {
 		return resolvedExecution{}, mountErr
 	}
@@ -524,6 +523,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		}
 	}
 
+	decision.at(stageExecution)
 	trust, trustErr := captureWorkloadTrustMaterial(prepared.workloadVaultPlan)
 	if trustErr != nil {
 		return resolvedExecution{}, &Error{
@@ -571,14 +571,14 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		requestSchemaVersion:    prepared.admittedRequest.SchemaVersion,
 		invocationSchemaVersion: prepared.admittedRequest.Invocation.SchemaVersion,
 		mode:                    prepared.admittedRequest.Mode,
-		timeoutSeconds:          prepared.admittedRequest.TimeoutSeconds,
+		timeoutSeconds:          timeoutSeconds,
 		resources:               resources,
 		runtimeProfile:          profile,
 		artifactDigest:          prepared.admittedRequest.Invocation.ArtifactDigest,
 		payloadDigest:           prepared.artifact.payloadDigest,
 		derivationSpecDigest:    prepared.admittedRequest.Invocation.DerivationSpecDigest,
 		outputID:                prepared.admittedRequest.Invocation.OutputID,
-		runtimeCommand:          newResolvedRuntimeCommand(prepared.admittedRequest.Invocation.Argv, prepared.admittedRequest.TimeoutSeconds),
+		runtimeCommand:          newResolvedRuntimeCommand(prepared.admittedRequest.Invocation.Argv, timeoutSeconds),
 		semanticEnvironment: resolvedSemanticRuntimeEnvironment(
 			prepared.admittedRequest.Invocation.Env,
 			runtimeProfile.env,
