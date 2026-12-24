@@ -1188,6 +1188,38 @@ printf 'status=%s\n' "${CURL_TLS_GET_TO_FILE_STATUS}"
 	}
 }
 
+func TestBringupChecksRulesCurlTLSGetToFilePassesTheURLLast(t *testing.T) {
+	work := t.TempDir()
+	out := filepath.Join(work, "answer")
+	caFile := filepath.Join(work, "ca.pem")
+	certFile := filepath.Join(work, "client.pem")
+	keyFile := filepath.Join(work, "client.key")
+	for _, path := range []string{caFile, certFile, keyFile} {
+		writeFile(t, path, []byte("stand-in\n"), 0o600)
+	}
+	script := `source "$1"
+cd "$2"
+curl_tls_get_to_file "$3" "$4" "" --cert "$5" --key "$6"
+rc=$?
+printf 'rc=%s\n' "$rc"
+printf 'status=[%s]\n' "${CURL_TLS_GET_TO_FILE_STATUS:-}"
+`
+	env := map[string]string{"CA_CERT": caFile, "LC_ALL": "C"}
+	run := BringupChecksRulesExecute(t, script, env, nil,
+		repoPath("scripts/internal/bringup.sh"), work, out, "-K", certFile, keyFile)
+	if run.stdout != "rc=2\nstatus=[]\n" {
+		t.Fatalf("curl helper printed %q, want rc=2 and no status\nstderr:\n%s", run.stdout, run.stderr)
+	}
+	if !strings.Contains(run.stderr, "option -K: requires parameter") {
+		t.Fatalf("curl helper did not let curl refuse the option-like URL as a missing option parameter:\n%s", run.stderr)
+	}
+	if entries, err := os.ReadDir(work); err != nil {
+		t.Fatalf("read work folder: %v", err)
+	} else if len(entries) != 4 {
+		t.Fatalf("work folder holds %d entries, want the four inputs and answer file", len(entries))
+	}
+}
+
 func BringupChecksRulesRunServiceReady(t *testing.T, env map[string]string, url string, resolve string) BringupChecksRulesRun {
 	t.Helper()
 	bins := map[string]string{"curl": BringupChecksRulesCurlStandIn}
