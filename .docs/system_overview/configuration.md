@@ -25,7 +25,7 @@ A service that asks another service has a group for it under `dependencies`. Its
 
 ES and AGS do not follow a redirect from a service they ask. It counts as an answer with an unexpected status, and nothing is sent to the address it names.
 
-In ES and AGS, `http.read_timeout_seconds`, `http.write_timeout_seconds` and `http.shutdown_timeout_seconds` must be at most 3600 (one hour); the service refuses a larger value at startup.
+In ARS, EGS, AGS and ES, `http.read_timeout_seconds`, `http.write_timeout_seconds` and `http.shutdown_timeout_seconds` must be at most 3600 (one hour); the service refuses a larger value at startup.
 
 All path values are expected to be explicit local filesystem paths.
 

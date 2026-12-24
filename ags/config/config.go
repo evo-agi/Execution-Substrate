@@ -14,6 +14,7 @@ import (
 	"execution-substrate/internal/callerallowlist"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/knownkeys"
+	"execution-substrate/internal/timeoutlimit"
 )
 
 type Config struct {
@@ -77,11 +78,6 @@ type SignerConfig struct {
 	PublicKeyHex  string `json:"public_key_hex"`
 }
 
-// MaxTimeoutSeconds bounds each timeout AGS turns into a time.Duration, as in
-// ES. A larger value is refused at startup, so a mistyped number cannot wrap
-// around to a negative duration, or to 0, which is no limit at all.
-const MaxTimeoutSeconds = 3600
-
 func Load(path string) (Config, error) {
 	if strings.TrimSpace(path) == "" {
 		return Config{}, fmt.Errorf("config path is required")
@@ -129,13 +125,13 @@ func (c Config) Validate() error {
 	if c.HTTP.Port < 0 || c.HTTP.Port > 65535 {
 		return fmt.Errorf("http.port must be between 0 and 65535")
 	}
-	if err := validateTimeoutSeconds("http.read_timeout_seconds", c.HTTP.ReadTimeoutSeconds); err != nil {
+	if err := timeoutlimit.Check("http.read_timeout_seconds", c.HTTP.ReadTimeoutSeconds); err != nil {
 		return err
 	}
-	if err := validateTimeoutSeconds("http.write_timeout_seconds", c.HTTP.WriteTimeoutSeconds); err != nil {
+	if err := timeoutlimit.Check("http.write_timeout_seconds", c.HTTP.WriteTimeoutSeconds); err != nil {
 		return err
 	}
-	if err := validateTimeoutSeconds("http.shutdown_timeout_seconds", c.HTTP.ShutdownTimeoutSeconds); err != nil {
+	if err := timeoutlimit.Check("http.shutdown_timeout_seconds", c.HTTP.ShutdownTimeoutSeconds); err != nil {
 		return err
 	}
 
@@ -188,17 +184,7 @@ func (c DependencyConfig) Validate(field string) error {
 	if strings.TrimSpace(c.RootCAFile) == "" {
 		return fmt.Errorf("%s.root_ca_file is required", field)
 	}
-	return validateTimeoutSeconds(field+".timeout_seconds", c.TimeoutSeconds)
-}
-
-func validateTimeoutSeconds(field string, seconds int) error {
-	if seconds <= 0 {
-		return fmt.Errorf("%s must be greater than 0", field)
-	}
-	if seconds > MaxTimeoutSeconds {
-		return fmt.Errorf("%s is %d, above the limit of %d: lower it", field, seconds, MaxTimeoutSeconds)
-	}
-	return nil
+	return timeoutlimit.Check(field+".timeout_seconds", c.TimeoutSeconds)
 }
 
 func (s SignerConfig) Validate() error {
