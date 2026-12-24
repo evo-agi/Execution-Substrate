@@ -22,6 +22,7 @@ CA_CERT=ca.pem
 stub_exit=0
 exec 5>&1
 state() { echo "[$1]" >&5; trap -p >&5; }
+rm() { state "before curl"; command rm "$@"; }
 curl() { state "during curl"; printf 200; return "${stub_exit}"; }
 request() {
   local answer=""
@@ -53,7 +54,7 @@ state "without a temporary folder"`
 		exit = "trap -- ':' EXIT\n"
 		idle = exit + trap("HUP") + trap("INT") + trap("TERM")
 	}
-	during := "[during curl]\n" + exit + trap("INT")
+	during := "[before curl]\n" + idle + "[during curl]\n" + exit + trap("INT")
 	want := "[sourced]\n" + idle +
 		during + "[after curl]\n" + idle +
 		during + "exit 52\n[after a failed curl]\n" + idle +
