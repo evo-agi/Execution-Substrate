@@ -541,6 +541,7 @@ func TestLockAndReleaseRulesNomadSetupRefusesMissingUsersBeforeAnyCall(t *testin
 	}{
 		{"ES_USER", "ghost"},
 		{"OBSERVER_USER", "nogid"},
+		{"NOMAD_USER", "ghost"},
 	} {
 		t.Run(test.variable+" "+test.user, func(t *testing.T) {
 			variable := test.variable
