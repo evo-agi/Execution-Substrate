@@ -24,6 +24,10 @@
 # that a power cut cannot bring the old file back. When only that step fails,
 # FILE has its new content already: the function returns non-zero and says so.
 # It refuses empty input, which is what a reader that failed leaves behind.
+#
+# Give it the content whole, with <"${file}" or <<<"${text}", and never through
+# a pipe from another process: when only that process is stopped, the pipe ends
+# early, and nothing here can tell a part of the content from all of it.
 remote_alpha_write_service_file() {
   local group_id
   group_id="$(getent group "$2" | cut -d: -f3)" || group_id=""
@@ -37,8 +41,11 @@ import sys
 path, group_id = sys.argv[1:3]
 if not group_id.isdigit():
     sys.exit(f"remote alpha service file: the group for {path} does not exist or has no numeric ID; the file was not changed")
-with open(3, "rb") as source:
-    content = source.read()
+try:
+    with open(3, "rb") as source:
+        content = source.read()
+except OSError as exc:
+    sys.exit(f"remote alpha service file: cannot read what to write to {path}: {exc.strerror}; the file was not changed")
 if not content:
     sys.exit(f"remote alpha service file: there is nothing to write to {path}; the file was not changed")
 folder, name = os.path.split(path)

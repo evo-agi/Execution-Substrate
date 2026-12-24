@@ -363,7 +363,7 @@ ExecStart=%s -config %s
 		fmt.Sprintf("egs:x:%d:", os.Getgid()),
 		[]string{
 			fmt.Sprintf("egs:x:993:%d::/nonexistent:/usr/sbin/nologin", os.Getgid()),
-			"alice:x:1000:1000::/home/alice:/bin/zsh",
+			fmt.Sprintf("alice:x:1000:%d::/home/alice:/bin/zsh", os.Getgid()+1),
 		},
 		ownerships,
 	)

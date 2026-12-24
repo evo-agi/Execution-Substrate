@@ -83,13 +83,18 @@ func TestRemoteAlphaOperatorHealthcheckTLSRenewLeavesNoTemporaryFiles(t *testing
 // The step that backs up the operator's certificate and key has to notice each
 // failure itself, because its caller's "|| return" turns errexit off.
 func TestRemoteAlphaOperatorHealthcheckTLSRenewBackupStopsAtAFailure(t *testing.T) {
-	for _, tc := range []struct{ name, failing, says string }{
+	for _, tc := range []struct{ name, failing, kind, says string }{
 		{name: "nothing fails"},
-		{name: "no backup folder", failing: "mktemp */operator-healthcheck-tls-renew-*"},
-		{name: "no folder for the copies", failing: "mkdir */material"},
+		{name: "no backup folder", failing: "mktemp */operator-healthcheck-tls-renew-*", says: "cannot make a backup folder in "},
+		{name: "no folder for the copies", failing: "mkdir */material", says: "cannot make a backup folder in "},
 		{name: "no folder for a copy", failing: "mkdir */material/*", says: "cannot back up "},
 		{name: "a copy fails", failing: "cp *key.pem", says: "cannot back up "},
-		{name: "no description", failing: "python3 */backup.json *"},
+		{name: "a copy is cut off", failing: "cp *key.pem", kind: "fails with half a copy", says: "cannot back up "},
+		{name: "no description", failing: "python3 */backup.json *", says: " is not complete"},
+		{name: "a copy is not made", failing: "cp *key.pem", kind: "succeeds without a copy", says: "/key.pem: the copy is missing"},
+		{name: "the key is a link to nothing", kind: "a link to nothing", says: "cannot back up "},
+		{name: "the key is a folder", kind: "a folder", says: "cannot back up "},
+		{name: "the key's folder is a file", kind: "in a file", says: "/key.pem/key.pem: "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := remoteAlphaOutputDirTempDir(t)
@@ -105,7 +110,10 @@ func TestRemoteAlphaOperatorHealthcheckTLSRenewBackupStopsAtAFailure(t *testing.
 				// Root could write to /material, see runESServiceTLSRenew.
 				writeExecutable(t, bin, name, fmt.Sprintf(`#!/bin/sh
 case "%s $*" in
-  $TEST_FAILING_COMMAND) exit 1 ;;
+  $TEST_FAILING_COMMAND)
+    for last; do :; done
+    [ -z "$TEST_HALF_A_COPY" ] || printf ke >"$last"
+    exit "$TEST_FAILING_STATUS" ;;
   *" /material"*) exit 0 ;;
 esac
 exec %q "$@"
@@ -114,6 +122,23 @@ exec %q "$@"
 			cert, key, missing := filepath.Join(root, "cert.pem"), filepath.Join(root, "key.pem"), filepath.Join(root, "missing.pem")
 			writeFile(t, cert, []byte("certificate\n"), 0o644)
 			writeFile(t, key, []byte("key\n"), 0o600)
+			failingStatus, halfACopy, err := "1", "", error(nil)
+			switch tc.kind {
+			case "fails with half a copy":
+				halfACopy = "yes"
+			case "succeeds without a copy":
+				failingStatus = "0"
+			case "a link to nothing":
+				err = errors.Join(os.Remove(key), os.Symlink(filepath.Join(root, "nothing"), key))
+			case "a folder":
+				err = errors.Join(os.Remove(key), os.Mkdir(key, 0o755))
+			case "in a file":
+				key = filepath.Join(key, "key.pem")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			stops := tc.failing+tc.kind != ""
 			command := exec.Command("/bin/bash", "-c", `set -euo pipefail
 source "$1"
 shift
@@ -122,20 +147,21 @@ shift
 remote_alpha_operator_healthcheck_tls_create_backup "$@" || exit 7
 `, "bash", repoPath("scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh"), backups, filepath.Join(root, "backup.json"), cert, missing, key)
 			command.Dir = executionSubstrateRepoRoot
-			command.Env = envWithPath(bin, "TEST_FAILING_COMMAND="+tc.failing)
+			command.Env = envWithPath(bin, "TEST_FAILING_COMMAND="+tc.failing, "TEST_FAILING_STATUS="+failingStatus, "TEST_HALF_A_COPY="+halfACopy)
 			output, _ := command.CombinedOutput()
-			want := 7
-			if tc.failing == "" {
-				want = 0
+			want := 0
+			if stops {
+				want = 7
 			}
-			if status := command.ProcessState.ExitCode(); status != want || !strings.Contains(string(output), tc.says) {
+			if status := command.ProcessState.ExitCode(); status != want || !strings.Contains(string(output), tc.says) ||
+				strings.Contains(string(output), "; no TLS file was changed\n") != stops {
 				t.Fatalf("status %d, want %d and %q\n%s", status, want, tc.says, output)
 			}
-			_, err := os.Lstat(filepath.Join(root, "backup.json"))
-			if described := err == nil; described != (tc.failing == "") {
+			_, err = os.Lstat(filepath.Join(root, "backup.json"))
+			if described := err == nil; described == stops {
 				t.Errorf("the backup is described: %v (%v)", described, err)
 			}
-			if tc.failing != "" {
+			if stops {
 				return
 			}
 			items := readJSONFile(t, filepath.Join(root, "backup.json"))["items"].([]any)
@@ -175,14 +201,27 @@ type esServiceTLSRenewRun struct {
 	systemctlLog string
 }
 
+// serverKey is the key of the scope's server, one of the files that the
+// renewal replaces.
+func (f *remoteAlphaESServiceTLSFixture) serverKey(scope string) string {
+	if scope == "execution-governance" {
+		return filepath.Join(f.egsTLSDir, "egs-server-key.pem")
+	}
+	return filepath.Join(f.arsTLSDir, "ars-server-key.pem")
+}
+
 // runESServiceTLSRenew runs the renewal of scope. The openssl, install or cp
-// command numbered failAt, counted from 1, fails: failing names which. With
-// failing "signal", that install command ends the renewal with SIGTERM.
+// command numbered failAt, counted from 1, fails, cp with half a copy: failing
+// names which. With failing "signal", that install command ends the renewal
+// with SIGTERM.
 //
 // With failing "mktemp" or "mkdir", the temporary folder or the folder in it
 // for the new keys cannot be made. With failing "backup folder", "backup
 // material folder", "backup file folder" or "backup description", that part
-// of the backup cannot be made.
+// of the backup cannot be made. With failing "hidden key" or "key on a bad
+// disk", the shell does not see the server's key: it has another name from the
+// time that the backup folder is made until the backup is described. In the
+// second case, a look at the key then ends with an input/output error.
 //
 // The public wrapper holds the renewal back, so this runs the helper behind
 // it. "|| exit" turns errexit off in the helper, so it has to notice each
@@ -234,13 +273,18 @@ exec %[2]q "${args[@]}"
 case "$TEST_FAILING_COMMAND $*" in
   *" /material"*) exit 0 ;;
   "mkdir "*/new-material|"backup material folder "*/material|"backup file folder "*/material/*) exit 1 ;;
+  "hidden key "*/material|"key on a bad disk "*/material) /bin/mv -- "$TEST_KEY" "$TEST_KEY.hidden" || exit 1 ;;
 esac
 exec /bin/mkdir "$@"
 `)
 	cpLog := filepath.Join(fixture.root, "cp.log")
 	writeExecutable(t, bin, "cp", fmt.Sprintf(`#!/bin/sh
 echo "$*" >>%[1]q
-[ "$TEST_FAILING_COMMAND" = cp ] && [ "$(wc -l <%[1]q)" -eq "$TEST_FAILING_AT" ] && exit 1
+if [ "$TEST_FAILING_COMMAND" = cp ] && [ "$(wc -l <%[1]q)" -eq "$TEST_FAILING_AT" ]; then
+  for last; do :; done
+  echo half >"$last"
+  exit 1
+fi
 case "$*" in *" /material"*) exit 0 ;; esac
 exec /bin/cp "$@"
 `, cpLog))
@@ -248,10 +292,34 @@ exec /bin/cp "$@"
 	if err != nil {
 		t.Fatal(err)
 	}
+	badDisk := filepath.Join(fixture.root, "bad_disk.py")
+	writeFile(t, badDisk, []byte(`import errno, os, pathlib, sys
+
+lstat = pathlib.Path.lstat
+
+
+def lstat_on_a_bad_disk(path):
+    if str(path) == os.environ["TEST_KEY"]:
+        raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+    return lstat(path)
+
+
+pathlib.Path.lstat = lstat_on_a_bad_disk
+sys.argv = sys.argv[1:]
+exec(compile(sys.stdin.read(), "<program>", "exec"), {"__name__": "__main__"})
+`), 0o600)
 	writeExecutable(t, bin, "python3", fmt.Sprintf(`#!/bin/sh
-case "$TEST_FAILING_COMMAND $3 $4" in "backup description "*/backup.json\ */es-service-tls-renew-*) exit 1 ;; esac
-exec %q "$@"
-`, python))
+case "$TEST_FAILING_COMMAND $3 $4" in
+  "backup description "*/backup.json\ */es-service-tls-renew-*) exit 1 ;;
+  "hidden key "*/backup.json\ */es-service-tls-renew-*) /bin/mv -- "$TEST_KEY.hidden" "$TEST_KEY" || exit 1 ;;
+  "key on a bad disk "*/backup.json\ */es-service-tls-renew-*)
+    /bin/mv -- "$TEST_KEY.hidden" "$TEST_KEY" || exit 1
+    shift
+    exec %[1]q -I %[2]q "$@"
+    ;;
+esac
+exec %[1]q "$@"
+`, python, badDisk))
 	writeExecutable(t, bin, "systemctl", fmt.Sprintf("#!/bin/sh\necho \"$*\" >>%q\n", fixture.systemLog))
 	writeExecutable(t, bin, "curl", "#!/bin/sh\necho '{}'\n")
 
@@ -264,6 +332,7 @@ remote_alpha_es_service_tls_renew_main "$@" || exit $?
 	command.Env = fixture.helperEnv(
 		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"TEST_FAILING_COMMAND="+failing, fmt.Sprintf("TEST_FAILING_AT=%d", failAt),
+		"TEST_KEY="+fixture.serverKey(scope),
 	)
 	output, err := command.CombinedOutput()
 	run.output, run.err = string(output), err
@@ -302,42 +371,50 @@ func TestRemoteAlphaESServiceTLSRenewLeavesNoTemporaryFiles(t *testing.T) {
 			}
 			requireTemporaryFolderUsedAndEmpty(t, run.folder, run.log)
 		})
-		stops := func(t *testing.T, failing string, failAt, openssl, installs int) {
+		stops := func(t *testing.T, failing string, failAt, openssl, installs int, says string) {
 			t.Helper()
 			run := runESServiceTLSRenew(t, scope.name, scope.setup(t, true), "--execute-renew", failing, failAt)
 			if run.err == nil || run.openssl != openssl || run.installs != installs || run.systemctlLog != "" {
 				t.Errorf("%v, %d openssl, %d installs, systemctl %q; want a failure after %d and %d, before any restart\n%s", run.err, run.openssl, run.installs, run.systemctlLog, openssl, installs, run.output)
+			}
+			if !strings.Contains(run.output, says) || strings.Contains(run.output, "; no TLS file was changed\n") != (installs == 0) {
+				t.Errorf("the renewal says %q, want %q and, only before the first install, that no TLS file was changed", run.output, says)
 			}
 			requireTemporaryFolderUsedAndEmpty(t, run.folder, run.log)
 		}
 		for n := 1; n <= scope.openssl; n++ {
 			t.Run(fmt.Sprintf("%s renewal, openssl command %d fails", scope.name, n), func(t *testing.T) {
 				t.Parallel()
-				stops(t, "openssl", n, n, 0)
+				stops(t, "openssl", n, n, 0, "cannot make the new keys and certificates; ")
 			})
 		}
 		for n := 1; n <= scope.installs; n++ {
 			t.Run(fmt.Sprintf("%s renewal, install command %d fails", scope.name, n), func(t *testing.T) {
 				t.Parallel()
-				stops(t, "install", n, scope.openssl, n)
+				stops(t, "install", n, scope.openssl, n, "cannot put every new TLS file in place, so some can be new and some old, and no service was restarted; ")
 			})
 		}
 		// A renewal that cannot keep a copy of the old files makes no new ones.
 		for n := 1; n <= scope.backups; n++ {
 			t.Run(fmt.Sprintf("%s renewal, copy %d of the backup fails", scope.name, n), func(t *testing.T) {
 				t.Parallel()
-				stops(t, "cp", n, 0, 0)
+				stops(t, "cp", n, 0, 0, "cannot back up ")
 			})
 		}
-		for _, part := range []string{"backup folder", "backup material folder", "backup file folder", "backup description"} {
+		for part, says := range map[string]string{
+			"backup folder":          "cannot make a backup folder in ",
+			"backup material folder": "cannot make a backup folder in ",
+			"backup file folder":     "cannot back up ",
+			"backup description":     " is not complete; ",
+		} {
 			t.Run(scope.name+" renewal without the "+part, func(t *testing.T) {
 				t.Parallel()
-				stops(t, part, 0, 0, 0)
+				stops(t, part, 0, 0, 0, says)
 			})
 		}
 		t.Run(scope.name+" renewal without a folder for the new keys", func(t *testing.T) {
 			t.Parallel()
-			stops(t, "mkdir", 0, 0, 0)
+			stops(t, "mkdir", 0, 0, 0, "cannot make a folder for the new keys; ")
 		})
 		t.Run(scope.name+" renewal without a temporary folder", func(t *testing.T) {
 			t.Parallel()
@@ -348,52 +425,67 @@ func TestRemoteAlphaESServiceTLSRenewLeavesNoTemporaryFiles(t *testing.T) {
 		})
 		t.Run(scope.name+" renewal, stopped by a signal", func(t *testing.T) {
 			t.Parallel()
-			stops(t, "signal", scope.installs/2, scope.openssl, scope.installs/2)
+			stops(t, "signal", scope.installs/2, scope.openssl, scope.installs/2, "")
 		})
 	}
 }
 
 // The renewal keeps a copy of every file that it replaces. A file that is not
-// there has none, and the renewal makes it. Anything else that cannot be
-// copied stops the renewal before it makes or replaces a file.
+// there has none, and the renewal makes it. Only "no such file" means that.
+// Anything else that has no copy stops the renewal before it makes or replaces
+// a file.
 func TestRemoteAlphaESServiceTLSRenewKeepsACopyOfWhatItReplaces(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the renewal runs on the Linux host, with its openssl and install")
 	}
 	for _, scope := range esServiceTLSRenewScopes {
-		for _, kind := range []string{"a file", "missing", "a link to nothing", "a folder"} {
+		for _, tc := range []struct{ kind, failing, says string }{
+			{kind: "a file"},
+			{kind: "missing"},
+			{kind: "missing with its folder"},
+			{kind: "a link to nothing", says: "cannot back up KEY; no TLS file was changed\n"},
+			{kind: "a folder", says: "cannot back up KEY; no TLS file was changed\n"},
+			{kind: "in a folder that is a file", says: ": Not a directory\n"},
+			{kind: "not seen at first", failing: "hidden key", says: "cannot back up KEY: the copy is missing\n"},
+			{kind: "on a bad disk", failing: "key on a bad disk", says: "cannot back up KEY: Input/output error\n"},
+		} {
+			kind := tc.kind
 			t.Run(scope.name+", the server's key is "+kind, func(t *testing.T) {
 				t.Parallel()
 				fixture := scope.setup(t, true)
-				key := filepath.Join(fixture.arsTLSDir, "ars-server-key.pem")
-				if scope.name == "execution-governance" {
-					key = filepath.Join(fixture.egsTLSDir, "egs-server-key.pem")
-				}
+				key := fixture.serverKey(scope.name)
 				old := mustRead(t, key)
-				err := os.Remove(key)
+				var err error
 				switch kind {
-				case "a file":
-					err = errors.Join(err, os.WriteFile(key, []byte(old), 0o640))
+				case "missing":
+					err = os.Remove(key)
+				case "missing with its folder":
+					err = os.RemoveAll(filepath.Dir(key))
 				case "a link to nothing":
-					err = errors.Join(err, os.Symlink(filepath.Join(t.TempDir(), "nothing"), key))
+					err = errors.Join(os.Remove(key), os.Symlink(filepath.Join(t.TempDir(), "nothing"), key))
 				case "a folder":
-					err = errors.Join(err, os.Mkdir(key, 0o755))
+					err = errors.Join(os.Remove(key), os.Mkdir(key, 0o755))
+				case "in a folder that is a file":
+					err = errors.Join(os.RemoveAll(filepath.Dir(key)), os.WriteFile(filepath.Dir(key), nil, 0o600))
 				}
 				if err != nil {
 					t.Fatal(err)
 				}
 
-				run := runESServiceTLSRenew(t, scope.name, fixture, "--execute-renew", "", 0)
+				run := runESServiceTLSRenew(t, scope.name, fixture, "--execute-renew", tc.failing, 0)
 				copies, err := filepath.Glob(filepath.Join(fixture.backupRoot, "es-service-tls-renew-*", "material", key))
 				if err != nil {
 					t.Fatal(err)
 				}
-				if kind == "a link to nothing" || kind == "a folder" {
+				if tc.says != "" {
 					if run.err == nil || run.openssl != 0 || run.installs != 0 || run.systemctlLog != "" || len(copies) != 0 {
 						t.Errorf("%v, %d openssl, %d installs, systemctl %q, copies %q; want a failure before anything is made\n%s", run.err, run.openssl, run.installs, run.systemctlLog, copies, run.output)
 					}
-					if !strings.Contains(run.output, "cannot back up "+key+"; no TLS file was changed") {
-						t.Errorf("the renewal does not say which file it cannot back up:\n%s", run.output)
+					if says := strings.ReplaceAll(tc.says, "KEY", key); !strings.Contains(run.output, says) || !strings.Contains(run.output, "; no TLS file was changed\n") {
+						t.Errorf("the renewal says %q, want %q and that no TLS file was changed", run.output, says)
+					}
+					if tc.failing != "" && mustRead(t, key) != old {
+						t.Errorf("the renewal changed %s", key)
 					}
 					return
 				}
@@ -409,11 +501,13 @@ func TestRemoteAlphaESServiceTLSRenewKeepsACopyOfWhatItReplaces(t *testing.T) {
 				}
 				for _, item := range items {
 					item := jsonMap(t, item)
-					if want := item["path"] != key || kind == "a file"; item["exists"] != want {
+					missing := item["path"] == key && kind != "a file" ||
+						kind == "missing with its folder" && filepath.Dir(item["path"].(string)) == filepath.Dir(key)
+					if want := !missing; item["exists"] != want {
 						t.Errorf("the summary says %v about the copy of %v, want %v", item["exists"], item["path"], want)
 					}
 				}
-				if kind == "missing" {
+				if kind != "a file" {
 					if len(copies) != 0 {
 						t.Errorf("a file that was missing has copies: %q", copies)
 					}
@@ -454,10 +548,10 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckLeavesNoTemporaryFiles(t *testin
 		{name: "summary not written", failing: "install", summary: "summary.json"},
 		{name: "stopped by a signal", summary: "summary.json", signal: true},
 	} {
-		if tc.summary == "link.json" && runtime.GOOS != "linux" {
-			continue // another system's install may refuse a link
-		}
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.summary == "link.json" && runtime.GOOS != "linux" {
+				t.Skip("another system's install may refuse a link; the check runs on the Linux host")
+			}
 			t.Parallel()
 			root := remoteAlphaOutputDirTempDir(t)
 			bin, shared, linked := filepath.Join(root, "bin"), filepath.Join(root, "shared"), filepath.Join(root, "linked")
@@ -576,7 +670,7 @@ func TestRemoteAlphaTemporaryFolderDocs(t *testing.T) {
 	assertContainsAll(t, "docs on the tools' temporary folder",
 		compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
 		"- Status and renew remove the helper's private temporary folder when the helper ends, also when it fails or a signal such as Ctrl-C stops it.",
-		"It makes new keys only inside its private temporary folder, which it removes when it ends, also when it fails or a signal such as Ctrl-C stops it. It first copies every file that it replaces into a new backup folder, and makes no key and replaces no file when a copy or the backup's description cannot be written. A file that is not there needs no copy, and the renewal makes it. It stops at the first key, certificate or install that fails, before any service restart.",
+		"It makes new keys only inside its private temporary folder, which it removes when it ends, also when it fails or a signal such as Ctrl-C stops it. It first copies every file that it replaces into a new backup folder, and makes no key and replaces no file when a copy or the backup's description cannot be written. A file that is not there needs no copy, and the renewal makes it; a file that it cannot look up, for example after a disk error, counts as one that it cannot copy. It stops at the first key, certificate or install that fails, before any service restart, and says whether a TLS file can have changed.",
 		"It makes its summary in a private temporary folder, which it removes when it ends, also when it fails or a signal such as Ctrl-C stops it, and prints or writes the summary only once it has passed the check for secrets. The folder of `--summary-path` must first pass `remote_alpha_prepare_output_dir`, and the path must not name a folder.",
 	)
 }

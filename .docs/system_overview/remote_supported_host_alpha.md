@@ -3396,8 +3396,10 @@ keys only inside its private temporary folder, which it removes when it ends,
 also when it fails or a signal such as Ctrl-C stops it. It first copies every
 file that it replaces into a new backup folder, and makes no key and replaces
 no file when a copy or the backup's description cannot be written. A file that
-is not there needs no copy, and the renewal makes it. It stops at the first
-key, certificate or install that fails, before any service restart.
+is not there needs no copy, and the renewal makes it; a file that it cannot
+look up, for example after a disk error, counts as one that it cannot copy. It
+stops at the first key, certificate or install that fails, before any service
+restart, and says whether a TLS file can have changed.
 The fixed remote wrapper is delivered as a bounded, single-quoted SSH remote
 command derived only from source-controlled bytes and validated stage
 directory, custody identity, scope, and digest operands; it is independent of
@@ -5637,6 +5639,11 @@ old one when it is complete and on disk. So:
   refused; a helper that is killed in the middle of a write can leave the new
   file behind, as `.<file name>.<random>.tmp` with the owner and mode it
   already had
+- the function has the whole new content before it starts, from a file or from
+  a text that the helper holds, and never through a pipe from another process,
+  whose early end would look like the end of the content; for a long text, bash
+  uses a temporary file with mode `0600`, which it deletes before the function
+  starts, so that only a kill in between can leave it behind
 - after the rename the helper syncs the folder, so that a power cut cannot
   bring the old file back; when only that fails, the file has its new content
   already, and the helper says so and stops

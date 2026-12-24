@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -89,6 +90,23 @@ func TestRemoteAlphaServiceFileCopiesMatch(t *testing.T) {
 	}
 }
 
+// TestRemoteAlphaServiceFileCallersGiveTheContentWhole allows the callers two
+// ways to give the function its content, both of which have all of it before the
+// function starts: a file, or a text that the shell holds.
+func TestRemoteAlphaServiceFileCallersGiveTheContentWhole(t *testing.T) {
+	call := regexp.MustCompile(`^\s*remote_alpha_write_service_file "\$\{\w+\}" "\$\{\w+\}" <(<<)?"\$\{\w+\}" \|\| return 1$`)
+	for _, path := range remoteAlphaServiceFileCopies {
+		for i, line := range strings.Split(mustRead(t, path), "\n") {
+			if !strings.Contains(line, "remote_alpha_write_service_file") || strings.HasPrefix(line, "#") || line == "remote_alpha_write_service_file() {" {
+				continue
+			}
+			if !call.MatchString(line) {
+				t.Errorf("%s:%d calls the function in another way than with <\"${file}\" or <<<\"${text}\" and \"|| return 1\":\n%s", path, i+1, line)
+			}
+		}
+	}
+}
+
 // TestRemoteAlphaServiceFileDocs pins what the docs say about the files.
 func TestRemoteAlphaServiceFileDocs(t *testing.T) {
 	section := compactDocSection(t, mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"), "### How Root Writes A Service's Config And TLS Files", "### Landed ARS De-root Step")
@@ -99,6 +117,7 @@ func TestRemoteAlphaServiceFileDocs(t *testing.T) {
 		"- a reader sees the old file or the complete new one, and a descriptor opened on the old file never shows the new content",
 		"- a link at the file's name is replaced, not followed",
 		"- a write that fails before the rename leaves the old file as it was and removes the new one, and empty content and a group that does not exist are refused; a helper that is killed in the middle of a write can leave the new file behind, as `.<file name>.<random>.tmp` with the owner and mode it already had",
+		"- the function has the whole new content before it starts, from a file or from a text that the helper holds, and never through a pipe from another process, whose early end would look like the end of the content; for a long text, bash uses a temporary file with mode `0600`, which it deletes before the function starts, so that only a kill in between can leave it behind",
 		"- after the rename the helper syncs the folder, so that a power cut cannot bring the old file back; when only that fails, the file has its new content already, and the helper says so and stops",
 		"The TLS folder has its group and mode `0710` before the first file goes into it, and a helper stops at the first file that it cannot write.",
 		"On a later run the source of each TLS file is the file itself, which is then written again with the same content.",
@@ -318,6 +337,23 @@ func TestRemoteAlphaServiceFileKeepsTheOldFileWhenItCannotWrite(t *testing.T) {
 			t.Errorf("status %d, output %q; want a failure that says %q", status, output, "cannot write")
 		}
 		requireFolderHolds(t, folder)
+	})
+	t.Run("a source that cannot be read", func(t *testing.T) {
+		folder := t.TempDir()
+		file := filepath.Join(folder, "svc.json")
+		if err := os.WriteFile(file, []byte("old\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		output, status := runServiceFileWriter(t, envWithPath(bin), nil,
+			`remote_alpha_write_service_file "$1" svc <"$2" || exit 7`, file, t.TempDir())
+		if want := "cannot read what to write to " + file + ": "; status != 7 || !strings.Contains(output, want) ||
+			!strings.Contains(output, "; the file was not changed") || strings.Contains(output, "Traceback") {
+			t.Errorf("status %d, output %q; want a failure that says %q", status, output, want)
+		}
+		if got := mustRead(t, file); got != "old\n" {
+			t.Errorf("the failed write changed the file to %q", got)
+		}
+		requireFolderHolds(t, folder, "svc.json")
 	})
 }
 
@@ -721,6 +757,22 @@ printf '%%s\n' "%[1]s $*" >>%[2]q
 	return h
 }
 
+// useLongConfig makes the config longer than a pipe holds. The signing key is
+// near its end.
+func (h *serviceFileHelperHost) useLongConfig(t *testing.T) map[string]any {
+	t.Helper()
+	config := readJSONFile(t, h.config)
+	config["a_long_list"] = strings.Repeat("long ", 40_000)
+	data, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.config, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return config
+}
+
 // run sources the helper with its paths on this host and runs body, in which
 // "tls_step META" and "config_step" are the helper's two steps, called as its
 // main calls them.
@@ -852,6 +904,49 @@ func TestRemoteAlphaServiceFileHelpersKeepFilesPrivateFromAReader(t *testing.T) 
 	}
 }
 
+// TestRemoteAlphaServiceFileHelpersWriteTheConfigWhole kills, just before the
+// program that writes the config starts, every other process of the config
+// step. The step's own shell stays. The config that the step leaves is whole.
+func TestRemoteAlphaServiceFileHelpersWriteTheConfigWhole(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, helper := range serviceFileHelpers {
+		t.Run(helper.name, func(t *testing.T) {
+			t.Parallel()
+			h := newServiceFileHelperHost(t, helper)
+			want := h.useLongConfig(t)
+			for _, file := range helper.files {
+				setJSONField(want, file.configField, filepath.Join(h.tls, file.target))
+			}
+			started := filepath.Join(h.bin, "started.log")
+			writeExecutable(t, h.bin, "python3", fmt.Sprintf(`#!/bin/sh
+if [ "$3 $4" = "%[1]s %[2]d" ]; then
+  echo started >>%[3]q
+  ps -A -o pid= -o ppid= | while read -r pid parent; do
+    [ "$parent" = "$SERVICE_FILE_TEST_SHELL" ] && [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && kill -KILL "$pid"
+  done
+fi
+exec %[4]q "$@"
+`, h.config, h.gid, started, python))
+			output, err := h.run(t, "export SERVICE_FILE_TEST_SHELL=$$\nconfig_step")
+			if err != nil || len(output) != 0 {
+				t.Errorf("the config step: %v\n%s", err, output)
+			}
+			if got := readIfExists(started); got != "started\n" {
+				t.Errorf("the program that writes the config started %d times, want once", strings.Count(got, "\n"))
+			}
+			var got map[string]any
+			text := mustRead(t, h.config)
+			if err := json.Unmarshal([]byte(text), &got); err != nil || !reflect.DeepEqual(got, want) {
+				t.Errorf("the config is not the whole new one: %d bytes, %v", len(text), err)
+			}
+			requireFolderHolds(t, h.etc, "svc.json")
+		})
+	}
+}
+
 // TestRemoteAlphaServiceFileHelpersStopWhenAFileCannotBeWritten takes away
 // one source file at a time, and then makes each other part of the two steps
 // fail. The step stops there, and every file is complete or not there.
@@ -914,6 +1009,14 @@ func TestRemoteAlphaServiceFileHelpersStopWhenAFileCannotBeWritten(t *testing.T)
 					t.Fatal(err)
 				}
 				fails(t, h, "config_step")
+				requireFolderHolds(t, h.etc, "svc.json")
+			})
+			t.Run("when the disk has no room for the config", func(t *testing.T) {
+				h := newServiceFileHelperHost(t, helper)
+				h.useLongConfig(t)
+				// The limit is in units of 1024 bytes. A write beyond it fails,
+				// as on a full disk, for the shell too.
+				fails(t, h, "trap '' XFSZ\nulimit -f 32\nconfig_step")
 				requireFolderHolds(t, h.etc, "svc.json")
 			})
 			t.Run("when the group is unknown", func(t *testing.T) {

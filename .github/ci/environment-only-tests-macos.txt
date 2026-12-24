@@ -227,6 +227,11 @@ skips-itself execution-substrate/scripts TestSupportedLocalLeafKeysAreMadePrivat
 skips-itself execution-substrate/scripts TestRemoteAlphaESServiceTLSRenewLeavesNoTemporaryFiles
 skips-itself execution-substrate/scripts TestRemoteAlphaESServiceTLSRenewKeepsACopyOfWhatItReplaces
 
+# This case of the runtime security boundary check writes the summary with the
+# install of the Linux box over a link, which the install of another system may
+# refuse; it skips itself there. go.yml runs it.
+skips-itself execution-substrate/scripts TestRemoteAlphaRuntimeSecurityBoundaryCheckLeavesNoTemporaryFiles/written_over_a_link
+
 # The SPIRE agent helper's pin refusing a copy directory that another account
 # owns, for the reason that environment-only-tests.txt gives: giving a
 # directory another owner needs root, and the runner runs the tests without

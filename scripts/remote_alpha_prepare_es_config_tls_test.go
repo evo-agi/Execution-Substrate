@@ -106,13 +106,13 @@ if [ "$1" = "group" ] && [ "$2" = "es" ]; then
 fi
 if [ "$1" = "passwd" ]; then
   if [ "$prep_state" != "present" ]; then
-    cat <<'EOF'
-root:x:0:1:root:/root:/bin/bash
+    cat <<EOF
+root:x:0:$(($(/usr/bin/id -g) + 1)):root:/root:/bin/bash
 EOF
     exit 0
   fi
   cat <<EOF
-root:x:0:1:root:/root:/bin/bash
+root:x:0:$(($(/usr/bin/id -g) + 1)):root:/root:/bin/bash
 es:x:994:$(/usr/bin/id -g)::/nonexistent:/usr/sbin/nologin
 EOF
   exit 0

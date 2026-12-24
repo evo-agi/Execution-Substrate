@@ -937,15 +937,18 @@ remote_alpha_es_service_tls_renew_create_backup() {
   shift
   timestamp="$(remote_alpha_es_service_tls_renew_timestamp)"
   remote_alpha_prepare_output_dir "${REMOTE_ALPHA_BACKUP_ROOT}" || return 1
-  backup_dir="$(mktemp -d "${REMOTE_ALPHA_BACKUP_ROOT}/es-service-tls-renew-${timestamp}-XXXXXX")" || return 1
+  if ! backup_dir="$(mktemp -d "${REMOTE_ALPHA_BACKUP_ROOT}/es-service-tls-renew-${timestamp}-XXXXXX")" || ! mkdir -p -- "${backup_dir}/material"; then
+    echo "cannot make a backup folder in ${REMOTE_ALPHA_BACKUP_ROOT}; no TLS file was changed" >&2
+    return 1
+  fi
   material_dir="${backup_dir}/material"
-  mkdir -p -- "${material_dir}" || return 1
   chmod 0700 "${backup_dir}" "${material_dir}" 2>/dev/null || true
 
   for path in "$@"; do
     rel="${path#/}"
     target="${material_dir}/${rel}"
-    # A file that is not there needs no copy: the renewal makes it.
+    # A file that is not there needs no copy: the renewal makes it. These tests
+    # say the same when the look itself fails, so the program below looks again.
     if [[ ! -e "${path}" && ! -L "${path}" ]]; then
       continue
     fi
@@ -955,7 +958,7 @@ remote_alpha_es_service_tls_renew_create_backup() {
     fi
   done
 
-  python3 -I - "${backup_meta_path}" "${backup_dir}" "${material_dir}" "$@" <<'PY' || return 1
+  if ! python3 -I - "${backup_meta_path}" "${backup_dir}" "${material_dir}" "$@" <<'PY'; then
 import hashlib
 import json
 import pathlib
@@ -970,6 +973,17 @@ paths = [pathlib.Path(item) for item in sys.argv[4:]]
 items = []
 for path in paths:
     backup_path = material_dir / str(path).lstrip("/")
+    if not backup_path.is_file():
+        # Only a name with nothing at it needs no copy. A name that cannot be
+        # looked up, or that has a file after all, stops the renewal.
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise SystemExit(f"cannot back up {path}: {error.strerror}")
+        else:
+            raise SystemExit(f"cannot back up {path}: the copy is missing")
     is_key = path.name.endswith("-key.pem")
     entry = {
         "path": str(path),
@@ -993,6 +1007,9 @@ payload = {
 }
 backup_meta_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
+    echo "the backup in ${backup_dir} is not complete; no TLS file was changed" >&2
+    return 1
+  fi
 
   if [[ -n "${REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH:-}" ]]; then
     printf '%s\n' "${backup_dir}" >"${REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH}"
@@ -1416,17 +1433,26 @@ remote_alpha_es_service_tls_renew_main() {
   esac
 
   work_dir="${tmpdir}/new-material"
-  mkdir -- "${work_dir}" || return 1
+  if ! mkdir -- "${work_dir}"; then
+    echo "cannot make a folder for the new keys; no TLS file was changed" >&2
+    return 1
+  fi
   case "${REMOTE_ALPHA_TLS_SCOPE}" in
-    artifact-registry)
-      remote_alpha_es_service_tls_renew_generate_material "${work_dir}" || return 1
-      remote_alpha_es_service_tls_renew_install_material "${work_dir}" || return 1
-      ;;
-    execution-governance)
-      remote_alpha_es_governance_tls_renew_generate_material "${work_dir}" || return 1
-      remote_alpha_es_governance_tls_renew_install_material "${work_dir}" || return 1
-      ;;
+    artifact-registry) remote_alpha_es_service_tls_renew_generate_material "${work_dir}" || status=1 ;;
+    execution-governance) remote_alpha_es_governance_tls_renew_generate_material "${work_dir}" || status=1 ;;
   esac
+  if [[ "${status}" -ne 0 ]]; then
+    echo "cannot make the new keys and certificates; no TLS file was changed" >&2
+    return 1
+  fi
+  case "${REMOTE_ALPHA_TLS_SCOPE}" in
+    artifact-registry) remote_alpha_es_service_tls_renew_install_material "${work_dir}" || status=1 ;;
+    execution-governance) remote_alpha_es_governance_tls_renew_install_material "${work_dir}" || status=1 ;;
+  esac
+  if [[ "${status}" -ne 0 ]]; then
+    echo "cannot put every new TLS file in place, so some can be new and some old, and no service was restarted; remove the cause and run the renewal again (the old files are in the newest folder in ${REMOTE_ALPHA_BACKUP_ROOT})" >&2
+    return 1
+  fi
   rm -rf -- "${work_dir}"
 
   case "${REMOTE_ALPHA_TLS_SCOPE}" in
