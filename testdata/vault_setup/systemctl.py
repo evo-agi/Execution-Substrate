@@ -2,7 +2,8 @@
 # Stands in for systemctl. It knows one unit, reads the unit's drop-in only at
 # daemon-reload, as systemd does, and starts and stops the real Vault. Its
 # state is unit.json beside it. While a file named broken is there too, it
-# fails. In unit.json, override_exec and override_settings are what another
+# fails. While one named hold is there, it makes one named held, and waits. In
+# unit.json, override_exec and override_settings are what another
 # drop-in says, and with notify a start waits until the program says that it is
 # ready, and fails when it ends before, as systemd does with Type=notify.
 import datetime
@@ -30,6 +31,9 @@ def running(pid):
 def main(action, unit):
     if os.path.exists(os.path.join(FOLDER, "broken")):
         sys.exit("the stand-in for systemctl is broken")
+    while os.path.exists(os.path.join(FOLDER, "hold")):
+        open(os.path.join(FOLDER, "held"), "w").close()
+        time.sleep(0.05)
     active = running(unit["pid"])
     if action == "daemon-reload":
         text = ""

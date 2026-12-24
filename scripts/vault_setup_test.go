@@ -1610,6 +1610,12 @@ func TestVaultSetupStopsWhileItWaits(t *testing.T) {
 	// must not end those that the tool runs.
 	h = newHostWithoutVault(t, "/bin/false")
 	stopped(h, "init", "new certificate for vault: ", "\x03", "Vault does not answer", vaultInitAnswers[0])
+	h.oneWindow = true
+	run := h.run(t, "init", [2]string{"to go on: ", "! touch systemd/hold"}, [2]string{"", "new vault\n"},
+		[2]string{"", "! until [ -e systemd/held ]; do sleep 0.05; done"}, [2]string{"", "\x03"}, [2]string{"^C", "! rm systemd/hold"})
+	if run.code != 1 || !strings.Contains(run.terminal, "vault setup: stopped by SIGINT") {
+		t.Errorf("Ctrl-C while systemctl runs: exit status %d:\n%s", run.code, run.terminal)
+	}
 }
 
 func TestVaultSetupGivesTheKeyToNoOtherProgram(t *testing.T) {
