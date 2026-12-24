@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -206,10 +207,34 @@ func TestAGSUpgradeRefusesStrictJSONOddities(t *testing.T) {
 
 	t.Run("nested too deeply", func(t *testing.T) {
 		h := newAGSRuleHost(t)
-		deep := strings.Repeat("[", 100000) + strings.Repeat("]", 100000)
-		h.write(agsUpgradeConfig, withMember(t, h.read(agsUpgradeConfig), `"note": `+deep), 0o640)
+		h.write(agsUpgradeConfig, withMember(t, h.read(agsUpgradeConfig), `"note": [[]]`), 0o640)
 		before := h.tree()
-		report, _, code := h.check()
+		// How deep Python's parser goes differs from one Python to the next, and
+		// some read 100,000 lists. So the parser's refusal is a stand-in here.
+		driver := upgradeProbePrelude + `
+real_loads = m.json.loads
+
+def loads(text, **options):
+    if isinstance(text, str) and '"note": [[]]' in text:
+        raise RecursionError("maximum recursion depth exceeded")
+    return real_loads(text, **options)
+
+m.json.loads = loads
+sys.exit(m.main(sys.argv[2:]))
+`
+		cmd := h.command("check", "--payload", h.payload, "--commit", agsUpgradeCommit)
+		script := slices.Index(cmd.Args, repoPath(upgradeAGSPython))
+		if script < 0 {
+			t.Fatalf("no script in %q", cmd.Args)
+		}
+		cmd.Args = slices.Insert(cmd.Args, script, "-c", driver)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
+			t.Fatal(err)
+		}
+		code := cmd.ProcessState.ExitCode()
+		report := h.report(stdout.String(), stderr.String(), code)
 		if code != 1 {
 			t.Fatalf("check exit %d problems %v", code, problemsOf(report))
 		}
