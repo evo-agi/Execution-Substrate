@@ -1922,8 +1922,18 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 		next(t, "egs", "ags")
 		requireKeys(t, "ags", 4)
 		requireKeys(t, "egs", 2)
+		newest := h.read(t, settingsFile)
 		h.write(t, settingsFile, withoutNote)
 		h.configure(t).requireFailure(t, "vault setup: "+h.path(settingsFile)+" does not name ags-signing-3, ags-signing-4, with which ags may sign in Vault")
+		h.write(t, settingsFile, newest)
+	})
+
+	t.Run("with somebody else in Vault while the key is made", func(t *testing.T) {
+		h.prefix = []string{"/usr/bin/env", "STRANGER=make_signing_key"}
+		run := withNewKey(t)
+		h.prefix = nil
+		run.requireFailure(t, "[fail] Vault holds something that this script did not make: policy stranger")
+		requireKeys(t, "ags", 5)
 	})
 }
 

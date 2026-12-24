@@ -90,6 +90,20 @@ def cut_off(module):
         setattr(module, name, counted)
 
 
+def stranger(module):
+    """STRANGER=FUNCTION makes a policy in Vault when this function of the tool
+    is called, as somebody else with all rights could at that moment."""
+    name = os.environ.get("STRANGER")
+    if name:
+        work = getattr(module, name)
+
+        def with_stranger(vault, *arguments):
+            vault.call("PUT", "sys/policies/acl/stranger", {"policy": "# It gives nothing.\n"})
+            return work(vault, *arguments)
+
+        setattr(module, name, with_stranger)
+
+
 def tool():
     spec = importlib.util.spec_from_file_location("vault_setup", MODULE)
     module = importlib.util.module_from_spec(spec)
@@ -98,6 +112,7 @@ def tool():
     watch_memory(module)
     add_group_member(module)
     cut_off(module)
+    stranger(module)
     return module.main(ARGUMENTS, module.Layout(**json.loads(LAYOUT)))
 
 
