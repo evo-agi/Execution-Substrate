@@ -2057,11 +2057,15 @@ How ES knows what a run printed:
 - One loss therefore goes unnoticed: that of a part without any ASCII byte,
   so also without a space or a line break, when Docker made the rest of the log
   longer by at least as much.
-- After it has written the record, the supervisor waits until Nomad's copy is
-  complete: at most 30 seconds, at most 5 seconds in which the copy does not
-  grow, and at most 2 seconds once Nomad has told it to stop. The run's status
-  is `running` until then. It does not wait for the copy of more than 64 MiB,
-  and a copy that stays incomplete does not change the run's exit code.
+- After it has written the record, the supervisor waits until Nomad has copied
+  all that Docker passes on before the container ends: at most 30 seconds, at
+  most 5 seconds in which the copy does not grow, and at most 2 seconds once
+  Nomad has told it to stop. The run's status is `running` until then. It does
+  not wait for the copy of more than 64 MiB, and a copy that stays incomplete
+  does not change the run's exit code.
+- Docker passes on a last line without a line break in parts of 16 KiB, and
+  what is left of it only when the container ends. The supervisor cannot wait
+  for that rest. A log in which Nomad has missed it is incomplete.
 - What a process that outlives the workload prints after the workload's end can
   be left out. The record does not count it then.
 - A run has no record when its supervisor was killed before it could write one,
