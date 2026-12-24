@@ -37,6 +37,7 @@ func writeCleanupRecordFakeRM(t *testing.T, dir, logPath string) {
 set -euo pipefail
 log_path=%q
 fail_on="${FAKE_REMOTE_RM_FAIL_ON:-}"
+fail_after="${FAKE_REMOTE_RM_FAIL_ON_AFTER:-}"
 original=("$@")
 targets=()
 while [[ $# -gt 0 ]]; do
@@ -68,8 +69,17 @@ for target in "${targets[@]}"; do
       ;;
   esac
   if [[ -n "${fail_on}" && "${display}" == "${fail_on}" && ( -e "${target}" || -L "${target}" ) ]]; then
-    printf 'simulated rm failure for %%s\n' "${display}" >&2
-    exit 1
+    fail_this=1
+    if [[ -n "${fail_after}" ]]; then
+      calls=$(grep -c -x -F -- "${display}" "${log_path}" 2>/dev/null || true)
+      if [[ "${calls}" -lt "${fail_after}" ]]; then
+        fail_this=0
+      fi
+    fi
+    if [[ "${fail_this}" == "1" ]]; then
+      printf 'simulated rm failure for %%s\n' "${display}" >&2
+      exit 1
+    fi
   fi
 done
 exec /bin/rm "${original[@]}"
@@ -488,6 +498,139 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordStagingParentMissing(t *testing
 				if _, statErr := os.Stat(hostParent); !os.IsNotExist(statErr) {
 					t.Fatalf("the missing staging parent was created: %v", statErr)
 				}
+			}
+		})
+	}
+}
+
+// A noninteractive staging-folder check that cannot run (sudo refuses with
+// its own message and status 1) is "cannot tell", not "gone", and is not
+// reported as a folder left behind.
+func TestRemoteAlphaDeployESBinariesCleanupRecordSudoRefusedInCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		refuseAll          bool
+		wantStagingPresent bool
+	}{
+		{
+			name:               "sudo refuses everything in cleanup",
+			refuseAll:          true,
+			wantStagingPresent: true,
+		},
+		{
+			name:               "sudo refuses only the check",
+			refuseAll:          false,
+			wantStagingPresent: false,
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			runID := strings.NewReplacer(" ", "-", "_", "-").Replace("cleanup-sudo-refused-" + tc.name)
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(false))
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			rmLogPath := filepath.Join(tmpDir, "rm.log")
+			writeCleanupRecordFakeRM(t, h.remoteBin, rmLogPath)
+			outputDir := filepath.Join(tmpDir, "output")
+			stagingRoot := remoteAlphaESBinaryDeploymentStageDefaultStagingRoot + "/" + runID
+			uploadRoot := "/tmp/execution-substrate-es-binary-deployment-upload-" + runID
+			artifactRoot := "/tmp/execution-substrate-es-binary-deployment-artifacts-" + runID
+			envArgs := []string{}
+			if tc.refuseAll {
+				envArgs = append(envArgs, "FAKE_SSH_REFUSE_SUDO_ON_SCRIPT=artifact_root=$3")
+			} else {
+				envArgs = append(envArgs, "FAKE_REMOTE_SUDO_REFUSE_ON=remote-alpha-cleanup")
+			}
+			shellBody := cleanupRecordStageShellBody("", " --check-only", runID, "", outputDir)
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, h.env(envArgs...), shellBody)
+			if got := cleanupRecordExitCode(t, err); got != 0 {
+				t.Fatalf("exit status is %d, want 0\nstdout=%s\nstderr=%s", got, stdout, stderr)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			if record["remote_cleanup_completed"] != false || record["transient_staging_removed"] != false {
+				t.Fatalf("remote_cleanup_completed=%v transient_staging_removed=%v, want false and false",
+					record["remote_cleanup_completed"], record["transient_staging_removed"])
+			}
+			if !strings.Contains(string(stderr), "sudo: a password is required") {
+				t.Fatalf("the wrapper did not show sudo's refusal:\n%s", stderr)
+			}
+			wantLine := cleanupRecordUnknownPrefix + stagingRoot + " is gone on ds@m75q-test"
+			unknown := cleanupRecordLines(string(stderr), cleanupRecordUnknownPrefix)
+			if len(unknown) != 1 || unknown[0] != wantLine {
+				t.Fatalf("cleanup named %q on stderr, want one line %q\nstderr=%s", unknown, wantLine, stderr)
+			}
+			if left := cleanupRecordLeftLines(string(stderr)); len(left) != 0 {
+				t.Fatalf("cleanup reported a folder left behind instead of unknown: %q", left)
+			}
+			if lines := cleanupRecordLines(string(stderr), cleanupRecordCouldNotRunPrefix); len(lines) != 0 {
+				t.Fatalf("cleanup reported that it could not run: %q", lines)
+			}
+			_, stagingErr := os.Stat(fakeRemotePath(h.remoteRoot, stagingRoot))
+			if stagingPresent := stagingErr == nil; stagingPresent != tc.wantStagingPresent {
+				t.Fatalf("staging folder present is %v, want %v (stat: %v)", stagingPresent, tc.wantStagingPresent, stagingErr)
+			}
+			for _, gone := range []string{uploadRoot, artifactRoot} {
+				if _, statErr := os.Stat(fakeRemotePath(h.remoteRoot, gone)); !os.IsNotExist(statErr) {
+					t.Fatalf("%s is still on the host: %v", gone, statErr)
+				}
+			}
+		})
+	}
+}
+
+// A failed deployment with --keep-staging-on-failure keeps the staging
+// folder on the host and prints no cleanup line; the fields keep their
+// start-commit values.
+func TestRemoteAlphaDeployESBinariesCleanupRecordKeepsStagingOnFailure(t *testing.T) {
+	for _, mode := range []string{"noninteractive", "interactive"} {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			runID := "cleanup-keep-staging-" + mode
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(false))
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			rmLogPath := filepath.Join(tmpDir, "rm.log")
+			writeCleanupRecordFakeRM(t, h.remoteBin, rmLogPath)
+			outputDir := filepath.Join(tmpDir, "output")
+			stagingRoot := remoteAlphaESBinaryDeploymentStageDefaultStagingRoot + "/" + runID
+			modeFlag := " --keep-staging-on-failure"
+			envArgs := []string{"FAKE_SCP_FETCH_FAIL_ON=es-binary-deployment-summary.json"}
+			if mode == "interactive" {
+				modeFlag = " --interactive-sudo --keep-staging-on-failure"
+				envArgs = append(envArgs,
+					"FAKE_REMOTE_RM_FAIL_ON="+stagingRoot,
+					"FAKE_REMOTE_RM_FAIL_ON_AFTER=4",
+				)
+			}
+			shellBody := cleanupRecordStageShellBody("", " --apply", runID, modeFlag, outputDir)
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, h.env(envArgs...), shellBody)
+			if got := cleanupRecordExitCode(t, err); got != 1 {
+				t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			if record["remote_cleanup_completed"] != false || record["transient_staging_removed"] != false {
+				t.Fatalf("remote_cleanup_completed=%v transient_staging_removed=%v, want false and false",
+					record["remote_cleanup_completed"], record["transient_staging_removed"])
+			}
+			for _, prefix := range []string{
+				cleanupRecordLeftPrefix,
+				cleanupRecordUnknownPrefix,
+				cleanupRecordCouldNotRunPrefix,
+			} {
+				if lines := cleanupRecordLines(string(stderr), prefix); len(lines) != 0 {
+					t.Fatalf("cleanup printed %q with --keep-staging-on-failure:\nstdout=%s\nstderr=%s", lines, stdout, stderr)
+				}
+			}
+			if _, statErr := os.Stat(fakeRemotePath(h.remoteRoot, stagingRoot)); statErr != nil {
+				t.Fatalf("the staging folder is gone although --keep-staging-on-failure was given: %v", statErr)
 			}
 		})
 	}

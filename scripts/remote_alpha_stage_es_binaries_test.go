@@ -134,6 +134,9 @@ if [[ -n "${FAKE_SSH_FAIL_ON_SCRIPT:-}" ]] && grep -qF -- "${FAKE_SSH_FAIL_ON_SC
   echo "simulated ssh failure: connection closed" >&2
   exit 255
 fi
+if [[ -n "${FAKE_SSH_REFUSE_SUDO_ON_SCRIPT:-}" ]] && grep -qF -- "${FAKE_SSH_REFUSE_SUDO_ON_SCRIPT}" "${script_path}"; then
+  export FAKE_REMOTE_SUDO_REFUSE_ALL=1
+fi
 stdout_path="$(mktemp)"
 stderr_path="$(mktemp)"
 status=0
@@ -353,6 +356,15 @@ restore_open_dir() {
   fi
 }
 trap restore_open_dir EXIT
+
+if [[ "${FAKE_REMOTE_SUDO_REFUSE_ALL:-}" == "1" ]]; then
+  echo "sudo: a password is required" >&2
+  exit 1
+fi
+if [[ -n "${FAKE_REMOTE_SUDO_REFUSE_ON:-}" && "$*" == *"${FAKE_REMOTE_SUDO_REFUSE_ON}"* ]]; then
+  echo "sudo: a password is required" >&2
+  exit 1
+fi
 
 if [[ "${1:-}" == "-n" ]]; then
   shift

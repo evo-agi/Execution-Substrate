@@ -2012,9 +2012,16 @@ rm -rf -- "\${upload_root}" || true
 if [[ -n "\${artifact_root}" ]]; then
   rm -rf -- "\${artifact_root}" || true
 fi
-if [[ -n "\${staging_root}" ]] && sudo -n /bin/bash -c '[[ -e "\$1" || -L "\$1" ]]' remote-alpha-cleanup "\${staging_root}"; then
-  printf 'remote alpha ES binary deployment: cleanup left %s on %s\n' "\${staging_root}" "\${host}" >&2
-  left=1
+if [[ -n "\${staging_root}" ]]; then
+  staging_check_status=0
+  sudo -n /bin/bash -c 'if [[ -e "\$1" || -L "\$1" ]]; then exit 10; fi; exit 20' remote-alpha-cleanup "\${staging_root}" || staging_check_status=\$?
+  if [[ "\${staging_check_status}" == "10" ]]; then
+    printf 'remote alpha ES binary deployment: cleanup left %s on %s\n' "\${staging_root}" "\${host}" >&2
+    left=1
+  elif [[ "\${staging_check_status}" != "20" ]]; then
+    printf 'remote alpha ES binary deployment: cleanup cannot tell whether %s is gone on %s\n' "\${staging_root}" "\${host}" >&2
+    left=1
+  fi
 fi
 for path in "\${upload_root}" "\${artifact_root}"; do
   if [[ -e "\${path}" || -L "\${path}" ]]; then
