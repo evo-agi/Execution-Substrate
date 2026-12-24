@@ -1,11 +1,13 @@
 package scripts_test
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRemoteAlphaResetDisposableVaultStaticSafety(t *testing.T) {
@@ -203,6 +205,29 @@ func runResetHelperFunctions(t *testing.T, helper, program string, env ...string
 	return string(output), err == nil, string(calls)
 }
 
+// pipeHolding returns the reading end of a pipe that already holds all of
+// text and has no writer left. The bash of macOS (3.2) reads what it sources
+// once, up to the bytes that lie in the pipe at that moment. A strings.Reader
+// as cmd.Stdin fills the pipe while bash starts, so on a busy machine bash
+// sources only the beginning of the helper, or nothing.
+func pipeHolding(t *testing.T, text string) *os.File {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	// Nobody reads yet: a text that doesn't fit runs into this limit.
+	if err := writer.SetWriteDeadline(time.Now().Add(60 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := writer.WriteString(text)
+	if err := errors.Join(writeErr, writer.Close()); err != nil {
+		t.Fatalf("the pipe doesn't hold the whole text of %d bytes: %v", len(text), err)
+	}
+	return reader
+}
+
 // The checker that --post-unseal-check runs with sudo comes from the checkout
 // that holds the helper, or from --workload-auth-checker; it is never looked
 // for in $HOME or anywhere else, whatever $HOME is (audit 02 of PR #121,
@@ -308,7 +333,7 @@ func TestRemoteAlphaResetDisposableVaultTakesTheCheckerFromItsCheckout(t *testin
 	cmd := exec.Command("/bin/bash", "-c", "set -euo pipefail\nsource /dev/stdin\nrequire_safe_workload_auth_checker")
 	cmd.Dir = t.TempDir()
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home}
-	cmd.Stdin = strings.NewReader(mustRead(t, helper))
+	cmd.Stdin = pipeHolding(t, mustRead(t, helper))
 	output, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(output), "--post-unseal-check: this helper is not in an ES checkout; pass --workload-auth-checker") {
 		t.Fatalf("helper read from standard input: err=%v\n%s", err, output)
@@ -674,7 +699,7 @@ func TestRemoteAlphaResetDisposableVaultDryRunReportsTheChecker(t *testing.T) {
 	cmd := exec.Command("/bin/bash", "-c", "set -euo pipefail\nsource /dev/stdin\nreport_workload_auth_checker")
 	cmd.Dir = t.TempDir()
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
-	cmd.Stdin = strings.NewReader(mustRead(t, helper))
+	cmd.Stdin = pipeHolding(t, mustRead(t, helper))
 	output, err := cmd.CombinedOutput()
 	if want := "[WARN] Workload-auth checker: none (this helper is not in an ES checkout and --workload-auth-checker was not given)\n"; err != nil || string(output) != want {
 		t.Fatalf("helper read from standard input: err=%v %q, want %q", err, output, want)
