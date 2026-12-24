@@ -263,7 +263,7 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationRollbackSeesAReal
 # bind mount needs root, so the test skips itself in the step "Test".
 skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSlashIsTheHostAsRoot
 
-# Scripts package: the user identity helper, the ES upgrade, the AGS upgrade,
+# Scripts package: the user identity helper, the ES upgrade, the service upgrade,
 # the signing key rotation, the ES config/TLS preparation and the ARS and EGS
 # hardening must each refuse a user identity lock file that another account
 # owns, since that account could hold the lock and keep them all out
@@ -272,18 +272,24 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSl
 # the step "Test".
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
-# Scripts package: the AGS upgrade runs the payload's agsconfigcheck as AGS's
-# account with no other groups, never as root
-# (scripts/remote_alpha_upgrade_ags_test.go). Starting a program as another
+# Scripts package: the service upgrade runs the payload's config checker as the
+# service's account with no other groups, never as root
+# (scripts/remote_alpha_upgrade_service_test.go). Starting a program as another
 # account, and the upgrade with a supplementary group it must drop, needs
 # root, so the test skips itself in the step "Test".
-skips-itself execution-substrate/scripts TestAGSUpgradeRunsTheCheckerAsAGSWithNoOtherGroupsAsRoot
+skips-itself execution-substrate/scripts TestServiceUpgradeRunsTheCheckerAsTheServiceWithNoOtherGroupsAsRoot
 
-# Scripts package: the AGS upgrade's build refuses a Go folder that another
-# account owns (scripts/remote_alpha_upgrade_ags_build_test.go). Giving a
+# Scripts package: the service upgrade's build refuses a Go folder that another
+# account owns (scripts/remote_alpha_upgrade_service_build_test.go). Giving a
 # folder to another account needs root, so the test skips itself in the
 # step "Test".
 skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot
+
+# Scripts package: the service upgrade does not believe a failure marker or a
+# run mark of ARS that another account owns
+# (scripts/remote_alpha_upgrade_service_marker_test.go). Giving a file to
+# another account needs root, so the test skips itself in the step "Test".
+skips-itself execution-substrate/scripts TestServiceUpgradeDoesNotGoByAnotherAccountsMarksAsRoot
 
 # Scripts package: the setup of Vault refuses files that belong to another
 # account, a Vault whose account cannot read its configuration, and accounts

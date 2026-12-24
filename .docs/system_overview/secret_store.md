@@ -229,14 +229,18 @@ operator are in the runbook
 - **What the script does not know is a fault.** When Vault holds a login
   method, an engine, a role, a policy, a signing key or an audit log that the
   script does not make, `configure` names it, leaves it alone and fails.
+- **Vault's own policies give nothing.** Vault makes `default` and
+  `default-ceiling` itself, and no service has them. `configure` takes all
+  rights from them, because a token that somebody left behind can have one, and
+  Vault does not list every token.
 - **A user and a group for each.** Vault and every service need a user of their
   own, and nobody else may be in the group of one, because a private key is
   for that group. A service may run as root. `init` and `configure` refuse
   other users, and `check` names them.
 - **Vault runs as the script says.** The unit starts Vault with one
   configuration file and no other argument. When Vault was started in another
-  way, or before its program or one of its files was changed, `check` says so
-  and `configure` restarts it.
+  way, or before its program, its unit or one of its files was changed, `check`
+  says so and `configure` restarts it.
 - **Nothing else changes the unit.** Another drop-in for `vault.service` could
   open Vault to the network or start another program. `check` names it, and the
   other actions refuse before they ask for anything. A drop-in that says only
@@ -247,14 +251,24 @@ operator are in the runbook
   change one of them, put another in its place, or turn a link that leads to
   it. The same goes for the folder of Vault's configuration, and for every
   folder in which systemd looks for the unit, for its drop-ins or for what to
-  start with it, also when that folder is empty or not there yet. Otherwise
-  `check` names it, and the other actions refuse. What belongs to the whole
-  host, such as systemd's own settings or `/usr/bin/python3`, is not looked at.
+  start with it, also when that folder is empty or not there yet. A link that
+  starts something with Vault must belong to root too. Otherwise `check` names
+  it, and the other actions refuse. What belongs to the whole host, such as
+  systemd's own settings or `/usr/bin/python3`, is not looked at.
+- **What lies there is what systemd has read.** A unit file, a drop-in or
+  another name for the unit can be new, or changed since systemd read its
+  files. Then the next start takes it, and systemd does not always say so.
+  `check` names it. The other actions have systemd read its files again before
+  they look.
 - **Vault's data is for its user only.** `check` names other rights on the data
   folder, `unseal` refuses, and `configure` takes them back. Only root may be
   able to put another folder in its place, because that would be another Vault.
   When somebody else can, or when the folder is gone or a link, all three
   refuse.
+- **Vault's data is only what Vault made.** Somebody who could write into the
+  data folder may have left a link or a file there, which gives Vault other
+  data at its next start. `check` names what does not belong to Vault's user,
+  and every link, and `configure` and `unseal` refuse.
 - **Only root changes the script's files.** `check` names one that somebody
   else can change, or that has an access control list, and `configure` gives it
   back its rights. A private key that somebody else could read is replaced.
@@ -285,10 +299,18 @@ operator are in the runbook
 - **A new signing key changes nothing by itself.** The service goes on with the
   key that its configuration names, and its readers trust only that one. The
   earlier keys stay in Vault, and the service may sign with each of them, so a
-  configuration that is put back works again. The script takes over no key that
-  Vault already has under the next name. Before it makes one, it notes the name
-  in the settings, so that the next `configure` deletes the key of a run that
-  was cut off.
+  configuration that is put back works again.
+- **A new signing key is one that the script made.** It makes none while Vault
+  holds something that it does not know, such as a key under the next name.
+  First it notes the name in the settings, then it makes the key and names it
+  in the settings, and last it lets the service sign with it. When a run is cut
+  off, the next `configure` deletes a key that is only noted, and finishes one
+  that is named. Whoever has a token with all rights, or the unseal key, at that
+  moment can still put a key of their own in its place: see "After a stolen
+  unseal key".
+- **Old settings take no key away.** When Vault lets a service sign with a key
+  that its settings do not name, the settings are an old copy or those of
+  another Vault. `configure` says so and stops, and the service goes on signing.
 - **Settings.** `<service>.json` in the second folder holds the group
   `secret_store` for the service's configuration, and the names and public keys
   of its signing keys. It holds nothing secret, and no service reads it.
