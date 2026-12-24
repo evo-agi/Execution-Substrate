@@ -1179,9 +1179,10 @@ func assertNoSQLiteOutsideReliableSubmitPackage(t *testing.T, repoRoot string) {
 			// The installation database is the installation's one
 			// control-state database, which the reliable-submit claims are
 			// to join (.docs/standing_rules/workstream_decisions.md,
-			// "Durable trust floor"): only its SQLite backend and that
-			// backend's tests open SQLite there.
-			if rel == "es/controlstate/sqlite.go" || rel == "es/controlstate/controlstate_test.go" || rel == "es/controlstate/decision_test.go" {
+			// "Durable trust floor"): only its SQLite backend, and that
+			// backend's tests with their older databases, open SQLite there.
+			if rel == "es/controlstate/sqlite.go" || rel == "es/controlstate/controlstate_test.go" || rel == "es/controlstate/decision_test.go" ||
+				rel == "es/controlstate/controlstatetest/controlstatetest.go" {
 				return nil
 			}
 			if !strings.HasPrefix(rel, "es/admission/internal/reliablesubmit/") {
