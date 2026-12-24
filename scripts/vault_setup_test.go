@@ -2148,6 +2148,21 @@ func TestVaultSetupRefusals(t *testing.T) {
 			openToOthers(t, h.path("program"))
 			setUnit("package_exec", h.path("program")+" server")(t, h)
 		}, "init", nil, "/program must be a file that belongs to root and that only root can change"},
+		// 001 is the test's own folder, so the refusal names the file itself and
+		// not the way there.
+		{"a program that others can change, behind a link to its folder", func(t *testing.T, h *vaultHost) {
+			for _, folder := range []string{"links", "real"} {
+				if err := os.Mkdir(h.path(folder), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.write(t, "real/program", nil)
+			openToOthers(t, h.path("real/program"))
+			if err := os.Symlink("../real", h.path("links/folder")); err != nil {
+				t.Fatal(err)
+			}
+			setUnit("package_exec", h.path("links/folder/program")+" server")(t, h)
+		}, "init", nil, "/001/real/program must be a file that belongs to root and that only root can change"},
 		{"a program that ends at once", setUnit("package_exec", "/bin/false server -config=/etc/vault.d/vault.hcl"), "init", yes, "Vault does not answer after 1 seconds"},
 		{"nothing to configure", nil, "configure", nil, "this host has no Vault made by this script: run its action init"},
 		{"nothing to unseal", nil, "unseal", nil, "this host has no Vault made by this script: run its action init"},
