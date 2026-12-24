@@ -35,8 +35,8 @@ Options:
   --output-dir <path>   Base directory for created bundles; without it, and
                         without DIAGNOSTICS_OUTPUT_DIR, a bundle is made as
                         client-diagnostics-* in $TMPDIR, or in /tmp. A base
-                        directory that another account can change is refused;
-                        members of its group are trusted
+                        directory that another account can change, also as a
+                        member of its group, is refused
   -h, --help            Show this help
 
 Notes:

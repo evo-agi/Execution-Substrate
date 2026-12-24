@@ -72,8 +72,8 @@ Required environment variables:
 Optional environment variables:
   WORKDIR_BASE   Base directory for per-run output workdirs; without it, a
                  workdir is made as execution-loop-* in $TMPDIR, or in /tmp.
-                 A base directory that another account can change is
-                 refused; members of its group are trusted
+                 A base directory that another account can change, also as
+                 a member of its group, is refused
   AGS_RESOLVE    Optional curl --resolve value for AGS
   ES_RESOLVE     Optional curl --resolve value for ES
   FETCH_RESULT   Set to 1 to fetch GET /v1/executions/{run_id}/result after terminal success

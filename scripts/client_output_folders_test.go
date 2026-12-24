@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -57,6 +59,21 @@ var clientOutputFolders = []clientOutputFolder{
 			"A bundle is a new directory that only the caller can open.",
 		},
 	},
+}
+
+// clientPrivateTempDir is the real path of a new temporary folder that a helper
+// accepts for its output, whatever the caller's umask. The helpers print the
+// real path of what they make, and macOS puts temporary folders behind a link.
+func clientPrivateTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err == nil {
+		err = os.Chmod(dir, 0o700)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 // made returns the folder that a run says it made, after checking that it is
@@ -183,7 +200,7 @@ func TestDiagnosticsOutputDirOptionNamesTheBundlesParent(t *testing.T) {
 // A helper sends requests from its folder, so it makes none where another
 // account could put a different folder in its place.
 func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
-	const everyone, other = "can be changed by every account", "belongs to another account (uid 65534)"
+	const everyone, group, other = "can be changed by every account", "can be changed by its group", "belongs to another account (uid 65534)"
 	for _, tool := range clientOutputFolders {
 		t.Run(filepath.Base(tool.script), func(t *testing.T) {
 			for _, tc := range []struct {
@@ -202,10 +219,15 @@ func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
 			}{
 				{name: "one that every account can write", mode: 0o777, base: "shared", problem: everyone},
 				{name: "one below it", mode: 0o777, base: "shared/mine", problem: everyone},
+				{name: "one further below it", mode: 0o777, base: "shared/mine/new", problem: everyone},
 				{name: "a link to one", mode: 0o777, base: "link", problem: everyone},
 				{name: "the temporary folder", mode: 0o777, base: "shared", setting: "TMPDIR", problem: everyone},
 				{name: "one of the caller's that is sticky", mode: 0o1777, base: "shared"},
-				{name: "one that its group can write", mode: 0o770, base: "shared"},
+				{name: "one that its group can write", mode: 0o770, base: "shared", problem: group},
+				{name: "one below one that its group can write", mode: 0o775, base: "shared/mine", problem: group},
+				{name: "a link to one below one that its group can write", mode: 0o2775, base: "link", problem: group},
+				{name: "one that its group can write and that is sticky", mode: 0o1770, base: "shared"},
+				{name: "one that its group and others can only read", mode: 0o755, base: "shared"},
 				{name: "one of another account", mode: 0o755, owner: remoteAlphaOutputDirOtherAccount, base: "shared/mine", problem: other},
 				{name: "a sticky one of another account", mode: 0o1777, owner: remoteAlphaOutputDirOtherAccount, base: "shared", problem: other},
 			} {
@@ -217,7 +239,8 @@ func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					if err := errors.Join(os.Symlink(mine, filepath.Join(ws.dir, "link")), syscall.Chmod(shared, tc.mode)); err != nil {
+					// The folder has the caller's own group on every system.
+					if err := errors.Join(os.Symlink(mine, filepath.Join(ws.dir, "link")), os.Chown(shared, -1, os.Getegid()), syscall.Chmod(shared, tc.mode)); err != nil {
 						t.Fatal(err)
 					}
 					if tc.owner != 0 {
@@ -236,9 +259,12 @@ func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
 					if tc.base == "link" {
 						base = mine
 					}
-					want := tool.phase + ": failed\nfailure category: invalid input\nmessage: the output folder " + base + " is refused: " + shared + " " + tc.problem + "\nnext: Name an output folder that only you can change, then retry.\n"
+					want := tool.phase + ": failed\nfailure category: invalid input\nmessage: the output folder " + base + " is refused: " + shared + " " + tc.problem + "\nnext: Run chmod go-w on the folder named last if it is yours, or name another output folder, then retry.\n"
 					if run.exitCode != 1 || run.output != want || len(run.calls) != 0 {
 						t.Errorf("exit code %d after requests %v, want no request and this refusal:\n%s\ngot:\n%s", run.exitCode, stubCallPaths(run.calls), want, run.output)
+					}
+					if tc.base == "shared/mine/new" {
+						mine = base
 					}
 					requireEmptyDir(t, mine)
 					if entries, err := os.ReadDir(shared); err != nil || len(entries) != 1 {
@@ -289,10 +315,7 @@ exec(compile(code, "check", "exec"))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir, err := filepath.EvalSymlinks(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
+			dir := clientPrivateTempDir(t)
 			shared, good, third := filepath.Join(dir, "shared"), filepath.Join(dir, "good"), filepath.Join(dir, "shared.third")
 			for _, folder := range []string{filepath.Join(dir, "bin"), shared, filepath.Join(shared, "mine"), good, filepath.Join(good, "mine"), third, filepath.Join(third, "mine")} {
 				if err := os.Mkdir(folder, 0o700); err != nil {
@@ -318,12 +341,123 @@ exec(compile(code, "check", "exec"))
 	}
 }
 
+// The check resolves the path once and then looks once at each folder on it,
+// from / down. When a folder is gone at that moment, the helper stops.
+func TestClientOutputFolderCheckLooksAtEachFolderOnceFromTheRootDown(t *testing.T) {
+	const python = `#!/bin/sh
+PATH=${PATH#*:}
+exec python3 -I -c '
+import os, sys
+code, resolve, look = sys.stdin.read(), os.path.realpath, os.lstat
+def write(line):
+    with open(os.environ["LOOKS"], "a") as log:
+        log.write(line + "\n")
+def noted_look(path, *rest, **more):
+    path = os.fspath(path)
+    write("look at " + path)
+    if path == os.environ["GONE"]:
+        os.rename(path, path + ".gone")
+    return look(path, *rest, **more)
+def noted_resolve(path, *rest, **more):
+    os.lstat = look
+    path = resolve(path, *rest, **more)
+    write("resolve")
+    os.lstat = noted_look
+    return path
+os.path.realpath = noted_resolve
+exec(compile(code, "check", "exec"))
+' "$3"
+`
+	for _, gone := range []string{"nothing", "the folder", "the one above it"} {
+		t.Run(gone+" is gone", func(t *testing.T) {
+			dir := clientPrivateTempDir(t)
+			bin, looks, folder := filepath.Join(dir, "bin"), filepath.Join(dir, "looks"), filepath.Join(dir, "upper", "folder")
+			if err := errors.Join(
+				os.Mkdir(bin, 0o700), os.Mkdir(filepath.Dir(folder), 0o700), os.Mkdir(folder, 0o700),
+				os.WriteFile(filepath.Join(bin, "python3"), []byte(python), 0o700),
+			); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+			t.Setenv("LOOKS", looks)
+			last := folder
+			if gone == "the one above it" {
+				last = filepath.Dir(folder)
+			}
+			t.Setenv("GONE", last)
+			if gone == "nothing" {
+				t.Setenv("GONE", "")
+			}
+			var want []string
+			for path := last; ; path = filepath.Dir(path) {
+				want = append(want, "look at "+path)
+				if path == "/" {
+					break
+				}
+			}
+			want = append(want, "resolve")
+			slices.Reverse(want)
+			output, err := runClientFailuresFunction(t, "client_make_output_folder_or_die", "test", folder, "run")
+			if got := strings.Split(strings.TrimSuffix(mustRead(t, looks), "\n"), "\n"); !slices.Equal(got, want) {
+				t.Errorf("the check did %q, want %q", got, want)
+			}
+			if gone == "nothing" {
+				if err != nil || filepath.Dir(output) != folder {
+					t.Errorf("made %q (%v), want a folder in %s", output, err, folder)
+				}
+			} else if refusal := "message: cannot check the output folder " + folder + "\n"; err == nil || !strings.Contains(output, refusal) {
+				t.Errorf("the check ended with %v, want %q:\n%s", err, refusal, output)
+			}
+		})
+	}
+}
+
+// The env.sh of the supported-local setup names a WORKDIR_BASE that the check
+// accepts, whatever the umask of the account that ran the setup. The setup runs
+// here up to the first step after its folders are made.
+func TestSupportedLocalSetupMakesAWorkdirBaseThatPassesTheCheck(t *testing.T) {
+	const setup = `source "$1"
+uname() { echo Linux; }
+nothing() { :; }
+for step in require_command stop_background_process stop_vault_dev_listener detect_docker_bridge_gateway \
+  $(compgen -A function preflight_supported_local_setup_); do
+  eval "${step}() { nothing; }"
+done
+provision_supported_local_execution_roots() {
+  write_env_file "${PROOF_DIR}/env.sh"
+  exit 0
+}
+umask "$2"
+setup
+`
+	for _, umask := range []string{"000", "002", "022", "077"} {
+		t.Run("umask "+umask, func(t *testing.T) {
+			proof := filepath.Join(clientPrivateTempDir(t), "proof")
+			command := exec.Command("/bin/bash", "-c", setup, "bash", repoPath("scripts/72_supported_local_setup.sh"), umask)
+			command.Dir = repoPath(".")
+			command.Env = append(os.Environ(), "SUPPORTED_LOCAL_PROOF_DIR="+proof)
+			if output, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("setup: %v\n%s", err, output)
+			}
+			command = exec.Command("/bin/bash", "-c", `source "$1" && printf %s "${WORKDIR_BASE}"`, "bash", filepath.Join(proof, "env.sh"))
+			command.Dir = proof
+			base, err := command.Output()
+			if err != nil || !strings.HasPrefix(string(base), proof+"/") {
+				t.Fatalf("env.sh names WORKDIR_BASE %q (%v), want a folder below %s", base, err, proof)
+			}
+			if info, err := os.Stat(string(base)); err != nil || !info.IsDir() {
+				t.Fatalf("the setup did not make %s: %v", base, err)
+			}
+			if output, err := runClientFailuresFunction(t, "client_make_output_folder_or_die", "test", string(base), "run"); err != nil {
+				t.Errorf("no output folder in %s: %v\n%s", base, err, output)
+			}
+		})
+	}
+}
+
 // The folders of the user who ran sudo are as good as root's.
 func TestClientOutputFolderMayBelongToTheUserWhoRanSudo(t *testing.T) {
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := clientPrivateTempDir(t)
 	theirs := filepath.Join(dir, "theirs")
 	if err := errors.Join(os.Mkdir(theirs, 0o700), os.Mkdir(filepath.Join(theirs, "mine"), 0o700)); err != nil {
 		t.Fatal(err)
@@ -346,10 +480,7 @@ func TestClientOutputFolderMayBelongToTheUserWhoRanSudo(t *testing.T) {
 // name may start with a dash or end with a newline, and an empty SUDO_UID
 // names nobody.
 func TestClientOutputFolderIsNamedByItsRealPath(t *testing.T) {
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := clientPrivateTempDir(t)
 	if err := errors.Join(os.Mkdir(filepath.Join(dir, "real"), 0o700), os.Symlink("real", filepath.Join(dir, "link"))); err != nil {
 		t.Fatal(err)
 	}
@@ -370,6 +501,7 @@ func TestClientOutputFolderIsNamedByItsRealPath(t *testing.T) {
 func TestClientHelpersUseNoFolderThatIsThereAlready(t *testing.T) {
 	const date = `#!/bin/sh
 [ "$*" = "-u +%Y%m%dT%H%M%SZ" ] || exec /bin/date "$@"
+umask 022
 for id in "$PPID" "$(ps -o ppid= -p "$PPID" | tr -d ' ')"; do
   mkdir -p "$EARLIER_FOLDER-20260102T030405Z-$id"
   ln -s "$KEPT_FILE" "$EARLIER_FOLDER-20260102T030405Z-$id/$SUMMARY_NAME"
@@ -448,13 +580,13 @@ func TestClientOutputFolderDocs(t *testing.T) {
 		compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md")),
 		"- two of these helpers keep their output in a folder that each run makes new, with mode `0700`: `scripts/60_execute_loop.sh` makes `execution-loop-*` in `$TMPDIR` (or `/tmp`), and `scripts/70_diagnostics.sh` makes `client-diagnostics-*` in `$TMPDIR` (or `/tmp`).",
 		"With `WORKDIR_BASE`, and with `--output-dir` or `DIAGNOSTICS_OUTPUT_DIR`, they make it in the folder named there, which they make with mode `0700` when it is missing.",
-		"They refuse that folder, or `$TMPDIR`, before their first request when it or a folder above it belongs to an account other than the caller, root or the user who ran sudo, or can be written by every account and is not sticky. Members of its group are trusted.",
+		"They refuse that folder, or `$TMPDIR`, before their first request when it or a folder above it belongs to an account other than the caller, root or the user who ran sudo, or can be written by its group or by others and is not sticky. With umask `002`, as on Ubuntu, a folder that the caller made is writable by its group: `chmod go-w` on it is enough. `scripts/72_supported_local_setup.sh` makes the folder that its `env.sh` names as `WORKDIR_BASE`, and those above it, so that only their owner can write them.",
 		"They print the new folder's real path as `workdir=` and `bundle_dir=`.",
 	)
 	for _, tool := range clientOutputFolders {
 		ws := newClientStubWorkspace(t)
 		help := compactText(ws.run(t, "bash", tool.script, []string{"--help"}, nil).output)
 		assertContainsAll(t, tool.script+" --help", help, append(tool.help,
-			tool.prefix+"* in $TMPDIR, or in /tmp. A base directory that another account can change is refused; members of its group are trusted")...)
+			tool.prefix+"* in $TMPDIR, or in /tmp. A base directory that another account can change, also as a member of its group, is refused")...)
 	}
 }
