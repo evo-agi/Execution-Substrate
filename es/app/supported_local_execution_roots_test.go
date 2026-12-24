@@ -132,9 +132,9 @@ func newFullReadinessFixture(t *testing.T) *fullReadinessFixture {
 	}
 	for name, body := range map[string]string{
 		"python3": `#!/bin/sh
-if [ "${1:-}" = -I ] && [ "${2:-}" = "$ROOT_REPO/scripts/internal/supported_local_execution_roots.py" ]; then
-  printf 'root-check %s\n' "$3" >> "$ROOT_EVENTS"
-  [ "$3" = check ] && [ "${ROOT_HELPER_RESULT:-ok}" = ok ] && exit 0
+if [ "${1:-}" = -I ] && [ "${2:-}" = -X ] && [ "${3:-}" = utf8 ] && [ "${4:-}" = "$ROOT_REPO/scripts/internal/supported_local_execution_roots.py" ]; then
+  printf 'root-check %s\n' "$5" >> "$ROOT_EVENTS"
+  [ "$5" = check ] && [ "${ROOT_HELPER_RESULT:-ok}" = ok ] && exit 0
   exit 83
 fi
 exec "$ROOT_REAL_PYTHON" "$@"
@@ -683,7 +683,7 @@ func TestSupportedLocalExecutionRootSharedPreflightProfileAndGeneric(t *testing.
 	body := `
 bringup_repo_root() { printf '%s\n' "$ROOT_REPO"; }
 python3() {
-  if [[ "${1:-}" == -I && "${2:-}" == "$ROOT_REPO/scripts/internal/supported_local_execution_roots.py" ]]; then
+  if [[ "${1:-}" == -I && "${2:-}" == -X && "${3:-}" == utf8 && "${4:-}" == "$ROOT_REPO/scripts/internal/supported_local_execution_roots.py" ]]; then
     printf '%s\n' "$*" >> "$ROOT_HELPER_CALLS"
     return 0
   fi
@@ -954,11 +954,11 @@ esac
 exit 97
 `,
 		"python3": `#!/bin/sh
-if [ "${1:-}" = -I ] && [ "${2:-}" = "$ROOT_REPO/scripts/internal/supported_local_execution_roots.py" ]; then
-  printf 'root-check %s\n' "$3" >> "$ROOT_EVENTS"
+if [ "${1:-}" = -I ] && [ "${2:-}" = -X ] && [ "${3:-}" = utf8 ] && [ "${4:-}" = "$ROOT_REPO/scripts/internal/supported_local_execution_roots.py" ]; then
+  printf 'root-check %s\n' "$5" >> "$ROOT_EVENTS"
   exit 83
 fi
-if [ "$1 $2 $3" = "-I -m http.server" ]; then
+if [ "$1 $2 $3 $4 $5" = "-I -X utf8 -m http.server" ]; then
   printf 'fake-http-server\n' >> "$ROOT_EVENTS"
   exit 0
 fi
