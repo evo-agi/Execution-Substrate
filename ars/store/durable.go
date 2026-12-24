@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"unicode/utf8"
+
+	"execution-substrate/internal/pathtrust"
 )
 
 // ARS answers a write with success only once what it wrote survives a crash
@@ -164,9 +166,10 @@ func setPendingRegistration(artifactDigest string) {
 // regular file that ARS opens without following a symbolic link: a link, to
 // /dev/null for example, would take a failure without holding it for a later
 // start. Neither the directory nor the record may be writable by group or
-// others: another account that could write either could clear a recorded
-// failure, and ARS would write again after a restart in the same boot. ARS
-// checks their mode bits only, not their owner or the directories above.
+// others, and both must belong to root or to ARS's user: another account that
+// could write either could clear a recorded failure, and ARS would write again
+// after a restart in the same boot. The directory's owner and the directories
+// above are checked with ARS's other paths (ars/config, TrustedPaths).
 const (
 	runtimeRecordName = "ars-sync-state"
 	runtimeRecordSize = 4096
@@ -422,6 +425,9 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 	if info.Mode().Perm()&0o022 != 0 {
 		return fmt.Errorf("ARS cannot use its runtime record %s (group or others can write it); remove the group and other write permission from it", recordPath)
 	}
+	if err := pathtrust.Service("ARS").CheckItself(pathtrust.Path{Name: "ARS's runtime record", Value: recordPath}); err != nil {
+		return err
+	}
 	data := make([]byte, runtimeRecordSize+1)
 	n, err := readRuntimeRecordAt(record, data)
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -442,8 +448,15 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 	}
 
 	for _, dir := range markerDirs {
+		// A marker that is no file of ARS's own, or one that another account
+		// left there while it could write dir, says nothing about what ARS
+		// did, so it stops writes until the operator removes it.
 		path := filepath.Join(dir, syncFailureMarkerName)
-		data, err := os.ReadFile(path)
+		err := pathtrust.Service("ARS").CheckItself(pathtrust.Path{Name: "the record of a failed sync", Value: path})
+		var data []byte
+		if err == nil {
+			data, err = os.ReadFile(path)
+		}
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 		case err != nil:

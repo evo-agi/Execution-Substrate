@@ -61,6 +61,7 @@ var revocationScopeSentences = []string{
 	"Putting back any older `ags.json` by hand, such as one from a backup, lets the caller publish again.",
 	"Then revoke with step 2 each copy the caller published whose artifact digest you know (\"What is it?\" says where to find them).",
 	"This runbook gives no command to let the caller publish again.",
+	"A revocation does not stop runs that ES already admitted. Step 5 cancels those. A revocation does not hide what such a run left either: ES still answers its status, logs and retained result to the caller that submitted it, as the record of what ran.",
 }
 
 // revocationStep8Lines are the shell lines of step 8, as the runbook gives
@@ -180,6 +181,12 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 	}
 	if !strings.Contains(step8, "with `sudo -e` or with `cat`") {
 		t.Errorf("step 8 lost its warning about ags.json")
+	}
+
+	// A revocation leaves the lifecycle routes alone: ES reads its trust
+	// only to prepare and submit.
+	for _, path := range []string{"es/admission/lifecycle.go", "es/admission/results.go"} {
+		assertContainsNone(t, path+" reads trust", mustRead(t, path), "rustModel", "recheckTrust")
 	}
 
 	contracts := compactText(mustRead(t, ".docs/system_overview/contracts.md"))

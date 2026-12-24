@@ -11,6 +11,7 @@ import (
 
 	"execution-substrate/egs/contract"
 	"execution-substrate/internal/knownkeys"
+	"execution-substrate/internal/pathtrust"
 	"execution-substrate/internal/timeoutlimit"
 )
 
@@ -60,15 +61,16 @@ func Load(path string) (Config, error) {
 	defer file.Close()
 
 	// This file holds the EGS private signing key, so only the account
-	// that runs the service and root may read it
+	// that runs the service, its group and root may read it, and only its
+	// owner may write it: who writes it chooses the key
 	// (.docs/system_overview/configuration.md, "Signing keys"). The check is
 	// on the opened file, so it judges the file that is read.
 	info, err := file.Stat()
 	if err != nil {
 		return Config{}, fmt.Errorf("inspect config: %w", err)
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o007 != 0 {
-		return Config{}, fmt.Errorf("config holds the private signing key and must be a regular file that other users cannot read or write: mode %04o", info.Mode().Perm())
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o027 != 0 {
+		return Config{}, fmt.Errorf("config holds the private signing key and must be a regular file that other users cannot read or write, and that its group cannot write: mode %04o: set 0600, or 0640 with the service's group", info.Mode().Perm())
 	}
 
 	var cfg Config
@@ -164,6 +166,17 @@ func (s SignerConfig) Validate() error {
 		return err
 	}
 	return knownkeys.Check("signer.public_key_hex", publicKeyBytes)
+}
+
+// TrustedPaths are the paths of c that EGS holds to the parent-folder rule
+// when it starts (internal/pathtrust): its TLS files.
+// The config file itself is not here; cmd/egs checks it.
+func (c Config) TrustedPaths() []pathtrust.Path {
+	return []pathtrust.Path{
+		{Name: "tls.cert_file", Value: c.TLS.CertFile},
+		{Name: "tls.key_file", Value: c.TLS.KeyFile},
+		{Name: "tls.client_ca_file", Value: c.TLS.ClientCAFile},
+	}
 }
 
 func (c Config) ReadTimeout() time.Duration {

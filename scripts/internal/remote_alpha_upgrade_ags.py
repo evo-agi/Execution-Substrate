@@ -33,9 +33,10 @@ its own breaks nothing.
 apply and rollback hold the user identity helper's lock
 (/run/execution-substrate-remote-alpha-user-identity.lock) for their whole
 run, from before their first read of ags.json: that helper, the ES upgrade,
-the signing key rotation and the recovery reissue write ags.json or es.json
-too and take the same lock, so none of them writes ags.json between this
-run's read and write of it, and no rollback of this run puts back an
+the signing key rotation, the ES config/TLS preparation, the ARS and EGS
+hardening and the recovery reissue write a service config too and take the
+same lock, so none of them writes ags.json between this run's read and
+write of it, and no rollback of this run puts back an
 ags.json another wrote since (a rollback refuses then). While another run
 holds it, apply and rollback refuse and change nothing.
 
@@ -1185,8 +1186,8 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
                       f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep this upgrade, "
-                      "the user identity helper, the ES upgrade, the signing key rotation and the recovery reissue "
-                      "out; nothing was changed. "
+                      "the user identity helper, the ES upgrade, the signing key rotation, the ES config/TLS "
+                      "preparation, the ARS and EGS hardening and the recovery reissue out; nothing was changed. "
                       f"Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each process that has it open), "
                       "remove it and run this again: the next run makes it 0600")
     try:
@@ -1195,7 +1196,10 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"another apply or rollback of this upgrade, a run of the user identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), "
-                      f"of the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh) or of the recovery "
+                      f"of the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh), of the ES "
+                      f"config/TLS preparation (scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS "
+                      f"hardening (scripts/remote_alpha_harden_ars_service.sh, "
+                      f"scripts/remote_alpha_harden_egs_service.sh) or of the recovery "
                       f"reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds "
                       f"{USER_IDENTITY_LOCK}; nothing was changed. Run this again once it has finished "
                       f"(fuser -v {USER_IDENTITY_LOCK} lists each process that has it open)") from None
