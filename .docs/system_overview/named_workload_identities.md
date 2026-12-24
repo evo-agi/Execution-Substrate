@@ -298,14 +298,15 @@ Root on the SPIRE host asks the SPIRE server for a token of one minute for
   one and gives away nothing. The owner then adds names again with the unseal
   key.
 - There is no password or token to keep for it: the right to log in is the
-  right to use the SPIRE server's own socket, which WI-3b leaves to root and
-  the SPIRE server's own account. That socket matters more than this role:
-  whoever may use it can ask for the identity of any registered name and read
-  that name's secrets. So can whoever reads the file in which the SPIRE server
-  keeps its signing keys, because they can sign such an identity themselves.
-  The same goes for the SPIRE agent's own key and for the key of the
-  publisher's certificate. The socket and these three key files stay closed to
-  every account but root and the one that uses them, and tests check all four.
+  right to use the SPIRE server's own socket, which the SPIRE setup of WI-3g
+  leaves to root and the SPIRE server's own account. That socket matters more
+  than this role: whoever may use it can ask for the identity of any registered
+  name and read that name's secrets. So can whoever reads the file in which the
+  SPIRE server keeps its signing keys, because they can sign such an identity
+  themselves. The same goes for the SPIRE agent's own key and for the key of
+  the publisher's certificate. The socket and these three key files stay closed
+  to every account but root and the one that uses them, and tests check all
+  four.
 
 The two new SPIFFE IDs, this one and the key publisher's
 `spiffe://execution.internal/jwks`, are not callers. The key publisher's entry
