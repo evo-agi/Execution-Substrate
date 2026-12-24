@@ -80,6 +80,30 @@ func compactDocSection(t *testing.T, doc string, start string, end string) strin
 	return testutil.CompactSection(t, doc, start, end)
 }
 
+// docTextDifference compares a compacted document, or a part of one, with the
+// headings, paragraphs and bullets it must hold word for word, and says where
+// they first differ; it returns "" when they are equal.
+func docTextDifference(got string, want []string) string {
+	whole := strings.Join(want, " ")
+	if got == whole {
+		return ""
+	}
+	i := 0
+	for i < len(got) && i < len(whole) && got[i] == whole[i] {
+		i++
+	}
+	return fmt.Sprintf("byte %d:\n got: %q\nwant: %q", i, got[i:min(len(got), i+120)], whole[i:min(len(whole), i+120)])
+}
+
+// assertDocTextIs holds a compacted document, or a part of one, to a list
+// word for word; list names the list a change of the document updates.
+func assertDocTextIs(t *testing.T, label string, list string, got string, want []string) {
+	t.Helper()
+	if difference := docTextDifference(got, want); difference != "" {
+		t.Errorf("%s differs from its agreed text at %s\nchange it only together with %s", label, difference, list)
+	}
+}
+
 func markedDocSection(t *testing.T, label string, doc string, start string, end string) string {
 	t.Helper()
 
@@ -13103,10 +13127,12 @@ func TestRemoteSupportedHostAlphaESBinaryDeploymentOperatorFlowIsDocumented(t *t
 		}
 	}
 
-	// The health wait after the restart, the summary root writes for the
-	// staged wrapper, and the artifact folder kept for an unfetched summary,
-	// each sentence in its own document.
+	// What the staging record says of a run, the health wait after the
+	// restart, the summary root writes for the staged wrapper, and the
+	// artifact folder kept for an unfetched summary, each sentence in its own
+	// document.
 	for _, required := range []string{
+		"The helper staging record must distinguish `sudo_unavailable` from `wrapper_tooling_error`, record whether staging occurred, whether the check-only helper ran, and whether transient staging was removed. An `--interactive-sudo` run asks for the password, stages and runs the helper in one remote batch, which stops at its first failed step. Its exit status 0 shows that the files were staged and the check ran. After any other exit status the record goes by what the batch left on the host: the files count as staged once all of them are, and the check as run once it left a report that is not empty. `staging_occurred` and `checker_ran` are `null` when the host does not show whether that step ran, for example because the connection broke, or because the check was started and left no report. Apply counts as run unless the host or a refused password shows that it never started. A refused password is `sudo_unavailable`. A run that records that the check or apply never started also keeps it from starting later: right before each of them the batch needs a permit on the host that works once, and the wrapper takes it away. With or without `--interactive-sudo`, a check whose exit status does not fit its report is a `wrapper_tooling_error`, and apply does not run.",
 		"`systemctl restart` returns before ES listens, so after the restart apply probes `/health` once a second until ES answers it as ready: HTTP 200 with `\"status\": \"healthy\"` and `\"ready\": true`, the rule ES applies to a dependency's `/health` itself.",
 		"A 200 alone is not enough, since ES answers `/health` with 200 also while it is not ready.",
 		"No try starts more than 60 seconds after the first, and each has a 10-second limit, so the wait ends within 60 seconds plus one try.",
@@ -13125,6 +13151,7 @@ func TestRemoteSupportedHostAlphaESBinaryDeploymentOperatorFlowIsDocumented(t *t
 		"The one exception is an apply summary in the artifact root that could not be fetched.",
 		"The wrapper then asks the host, as the SSH user, whether the summary is there.",
 		"If it is, or the host cannot tell, the cleanup keeps the artifact root, which may hold the summary's only copy, and the wrapper names the summary's path; if the host shows that apply wrote no summary, the wrapper says so and the cleanup removes the artifact root as always.",
+		"When the connection broke while apply ran, an absent summary counts as an answer the host cannot give, because apply may still write it.",
 		"Either way the wrapper fails as `wrapper_tooling_error`, and when it keeps the artifact root the staging record says transient staging was not removed.",
 		"A kept summary is in `/tmp`, so copy it before the host restarts.",
 		"`scripts/remote_alpha_stage_es_binaries_test.go` holds the summary paths, the fetch, the host's three answers and the kept artifact root, with and without `--interactive-sudo`.",
@@ -16130,7 +16157,7 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 			"`storage.root_dir` and `storage.index_file` must be absolute and written in normal form, as Python's `os.path.normpath` writes it",
 			"because ARS opens both exactly as written while the mounts it gets use the normal form",
 			"creates a file in every directory under the storage root and finds it again by listing that directory",
-			"The check needs `/bin/sh` with `mktemp`, `xargs`, `rm`, `cat`, `chmod` and `mv` in the image",
+			"The check needs `/bin/sh` with `mktemp`, `flock`, `xargs`, `rm`, `wc`, `tr`, `cat`, `chmod` and `mv` in the image, which the generated image's Alpine BusyBox provides.",
 			"starts no process per directory, because ARS's blob layout `sha256/xx/yy/<digest>` grows to 65,794 directories with the root",
 			"`TestARSStorageCheckScalesToARSFullFanOut` pins that cost by structure, not by time: it counts the processes the check starts at that size",
 			"and requires fewer than one per 32 directories",
@@ -16233,7 +16260,8 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		"the trust `Service.Initialize` loaded from `GET /v1/trust-model`")
 	assertContainsAll(t, "README", readme,
 		`ES -->|"read trust<br/>(each admission)"| EGS`,
-		"checks them against the signed runtime trust that EGS publishes. ES asks EGS for that trust at each admission, so a revocation applies to the next request. Missing or corrupt evidence means the request is refused.")
+		"checks them against the signed runtime trust that EGS publishes. ES asks EGS for that trust at each admission, so a revocation applies to the next request. Missing or corrupt evidence means the request is refused.",
+		"Every run gets an identity from SPIRE before its workload starts. A workload that needs secrets logs in to Vault with it itself, so ES does not handle the workload's tokens or secrets.")
 	assertContainsNone(t, "README", readme, "ES loads that trust once, when it starts.", "(at startup)")
 	assertContainsAll(t, "revocation runbook live trust steps", runbook,
 		"**A revocation takes effect once EGS restarts with the new list; ES needs no restart.** EGS reads its config file when it starts ([cmd/egs/main.go](../../cmd/egs/main.go)). ES asks EGS for its signed list at each prepare and submit and decides under that answer, and each submit asks EGS once more right before it hands its run to Nomad, so a request that the restarted EGS answers is refused (functions `currentTrustModel` and `recheckTrustBeforeRegister` in [es/admission/service.go](../../es/admission/service.go)). While EGS is down, ES refuses every request. Step 2 also raises `publication.update_revision` by one: ES refuses a changed list under a value it has already accepted, and then refuses every request until EGS serves a higher one ([.docs/system_overview/contracts.md](../../.docs/system_overview/contracts.md), section 8, \"Trust floor\"). ES keeps the highest value it has seen in its installation database, so an ES restarted meanwhile does not start until then either. The private reliable-submit path, which no production caller uses yet, never applies a new list while running: when EGS's list changes, it stops admitting and stays stopped until ES restarts and that path is commissioned or advanced again ([.docs/execution_lifecycle/reliable_submit_operational_handoff.md](../../.docs/execution_lifecycle/reliable_submit_operational_handoff.md), sections \"Admission content, digest, token and view\" and \"Freshness\").",
@@ -16317,7 +16345,7 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		// Check 01 of PR #146 (C01-F1, C01-N1): a Nomad that was slow or
 		// did not answer can record a run later than two minutes, and EGS
 		// merges a case-variant object field by field.
-		"**A revocation is complete for new runs two minutes after EGS is active again with the new list.**",
+		"A revocation is complete for new runs two minutes after EGS is active again with the new list.",
 		"once no submit that the old EGS answered can still reach Nomad",
 		"the later of the two wins",
 		"so the first request after EGS's restart is refused",
@@ -16334,6 +16362,39 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		"Then run the listing block again until the run's line shows `dead`.",
 		"The Nomad block above then shows the job as `dead`.",
 		"If it says EGS serves an older sequence, or other lists")
+}
+
+// The comment on MaxEGSAndNomadTimeoutSeconds tells whoever changes the limit
+// why the revocation runbook's two-minute wait rests on it and what that wait
+// does not cover, so it is held word for word.
+func TestRevocationWaitCommentSaysWhatTheWaitRestsOn(t *testing.T) {
+	const path = "es/config/config.go"
+	file, err := parser.ParseFile(token.NewFileSet(), path, mustRead(t, path), parser.ParseComments|parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var comments []string
+	for _, declaration := range file.Decls {
+		general, ok := declaration.(*ast.GenDecl)
+		if !ok || general.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range general.Specs {
+			if spec.(*ast.ValueSpec).Names[0].Name == "MaxEGSAndNomadTimeoutSeconds" {
+				comments = append(comments, compactText(general.Doc.Text()))
+			}
+		}
+	}
+	if len(comments) != 1 {
+		t.Fatalf("%s declares MaxEGSAndNomadTimeoutSeconds %d times, want once", path, len(comments))
+	}
+	assertDocTextIs(t, path+"'s comment on MaxEGSAndNomadTimeoutSeconds", "this test, after you check the revocation runbook's \"What is it?\" and step 5", comments[0], []string{
+		"MaxEGSAndNomadTimeoutSeconds bounds dependencies.execution_governance.timeout_seconds plus nomad.timeout_seconds when ES submits.",
+		"A Submit judges its artifacts a last time under a fresh trust read immediately before it sends the job to Nomad.",
+		"An answer under the old lists comes from the EGS process a restart ends, so that read started before the restart and ends within the EGS timeout, and the Nomad request after it within the Nomad timeout: a run admitted under a revoked list reaches Nomad at most this long after EGS is active again with the new list.",
+		"Nomad can still commit a request ES gave up on for as long as it is slow, with no limit of its own.",
+		"The revocation runbook waits two minutes for ES's waits before it lists the runs to cancel, and lists them again after Nomad was slow or did not answer.",
+	})
 }
 
 // The v2 trust model and the trust floor of the reliable-submit admission row
