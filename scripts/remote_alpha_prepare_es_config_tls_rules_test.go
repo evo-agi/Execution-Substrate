@@ -6296,6 +6296,81 @@ remote_alpha_write_service_file() {
 	})
 }
 
+func TestRemoteAlphaESConfigTLSPrepRulesAccountAnswerFailureStops(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		line       int
+		targetCall int
+		answer     string
+	}{
+		{"pre account answer is not JSON", 2117, 1, "not json\n"},
+		{"pre account answer has no status", 2117, 1, "{\"user\":\"es\"}\n"},
+		{"post account answer is not JSON", 2201, 3, "not json\n"},
+		{"post account answer has no status", 2201, 3, "{\"user\":\"es\"}\n"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+			realPython, err := exec.LookPath("python3")
+			if err != nil {
+				t.Fatalf("find python3: %v", err)
+			}
+			badAnswer := filepath.Join(fixture.TmpDir, "bad-answer.txt")
+			if err := os.WriteFile(badAnswer, []byte(tc.answer), 0o600); err != nil {
+				t.Fatalf("write bad account answer: %v", err)
+			}
+			countFile := filepath.Join(fixture.TmpDir, "account-calls.txt")
+			script := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+if [ "$#" -eq 4 ] && [ "$1" = "-I" ] && [ "$2" = "-" ] && [ "$3" = "es" ] && [ "$4" = "es" ]; then
+  count=0
+  if [ -f %q ]; then
+    count="$(cat %q)"
+  fi
+  count=$((count + 1))
+  printf '%%s' "$count" > %q
+  if [ "$count" -eq %d ]; then
+    cat %q
+    echo "account answer failure injected" >&2
+    exit 7
+  fi
+fi
+exec %q "$@"
+`, countFile, countFile, countFile, tc.targetCall, badAnswer, realPython)
+			writeExecutable(t, fixture.FakeBin, "python3", script)
+			env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+			stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", ""))
+			if code != 7 || stdout != "" || stderr != "account answer failure injected\n" {
+				t.Fatalf("apply exited %d stdout %q stderr %q, want exit 7 and only the injected refusal",
+					code, stdout, stderr)
+			}
+			ESConfigTLSPrepRulesAssertConfigUnchanged(t, fixture)
+			if _, err := os.Stat(fixture.DedicatedTLSDir); !os.IsNotExist(err) {
+				t.Fatalf("failed account answer made the TLS folder: %v", err)
+			}
+			if _, err := os.Stat(fixture.SummaryPath); !os.IsNotExist(err) {
+				t.Fatalf("failed account answer wrote a summary: %v", err)
+			}
+			ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
+			sentinelExists := true
+			if _, err := os.Stat(fixture.BackupSentinelPath); os.IsNotExist(err) {
+				sentinelExists = false
+			} else if err != nil {
+				t.Fatalf("stat backup sentinel: %v", err)
+			}
+			if tc.line == 2117 && sentinelExists {
+				t.Fatal("pre-account failure created a backup")
+			}
+			if tc.line == 2201 && !sentinelExists {
+				t.Fatal("post-account failure happened before the backup")
+			}
+		})
+	}
+}
+
 func ESConfigTLSPrepRulesWriteOldTLSState(t *testing.T, fixture *ESConfigTLSPrepRulesApplyFixture) map[string]rootPathState {
 	t.Helper()
 	if err := os.MkdirAll(fixture.DedicatedTLSDir, 0o755); err != nil {

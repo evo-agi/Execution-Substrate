@@ -348,6 +348,28 @@ exit "$status"
 `)
 }
 
+func wrapStageESTLSPrepRulesSshOutputFailure(t *testing.T, h *fakeRemoteStageHarness, text string) {
+	t.Helper()
+	script := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+tmp="$(mktemp)"
+cat >"$tmp"
+status=0
+body="$(cat "$tmp")"
+if [[ "$body" == *%s* ]]
+then
+  @ORIGINAL@ "$@" <"$tmp" || status=$?
+  rm -f "$tmp"
+  echo "ssh: remote step failed" >&2
+  exit 71
+fi
+@ORIGINAL@ "$@" <"$tmp" || status=$?
+rm -f "$tmp"
+exit "$status"
+`, fmt.Sprintf("%q", text))
+	wrapStageESTLSPrepRulesStandIn(t, h.localBin, "ssh", script)
+}
+
 func wrapStageESTLSPrepRulesSshBlocker(t *testing.T, h *fakeRemoteStageHarness) {
 	t.Helper()
 	wrapStageESTLSPrepRulesStandIn(t, h.localBin, "ssh", `#!/usr/bin/env bash
@@ -932,6 +954,407 @@ printf 'reached\n'`
 	missing := filepath.Join(root, "scripts", "internal", "remote_alpha_prepare_es_config_tls.sh")
 	if !strings.Contains(string(output), missing) {
 		t.Fatalf("sourced staging helper error %q does not name the missing dependency %s", output, missing)
+	}
+}
+
+func requireStageESTLSPrepRulesExactFailure(t *testing.T, output []byte, err error, wantExit int, wantText string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("command succeeded with output %q, want exit %d", output, wantExit)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != wantExit {
+		t.Fatalf("command returned %v with output %q, want exit %d", err, output, wantExit)
+	}
+	if string(output) != wantText {
+		t.Fatalf("command output %q, want exactly %q", output, wantText)
+	}
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepStageESTLSPrepRulesStagingStepsFailBeforeProvenance(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name            string
+		runID           string
+		setup           func(t *testing.T, h *fakeRemoteStageHarness)
+		env             []string
+		wantOutput      string
+		wantSCPCalls    int
+		wantInstallRan  bool
+		wantStatChecked bool
+	}{
+		{
+			name:         "upload root preparation ssh fails",
+			runID:        "step-596",
+			setup:        func(t *testing.T, h *fakeRemoteStageHarness) { wrapStageESTLSPrepRulesSshFailure(t, h) },
+			env:          []string{"STAGE_ESTLSPREP_RULES_SSH_FAIL_TEXT=mkdir -m 0700"},
+			wantOutput:   "ssh: remote step failed\n",
+			wantSCPCalls: 0,
+		},
+		{
+			name:         "upload copy scp fails",
+			runID:        "step-597",
+			setup:        func(t *testing.T, h *fakeRemoteStageHarness) { wrapStageESTLSPrepRulesScpFailures(t, h) },
+			env:          []string{"STAGE_ESTLSPREP_RULES_SCP_FAIL_UPLOAD=true"},
+			wantOutput:   "scp: upload failed\n",
+			wantSCPCalls: 0,
+		},
+		{
+			name:         "staged tree install ssh fails",
+			runID:        "step-598",
+			setup:        func(t *testing.T, h *fakeRemoteStageHarness) { wrapStageESTLSPrepRulesSshFailure(t, h) },
+			env:          []string{"STAGE_ESTLSPREP_RULES_SSH_FAIL_TEXT=sudo install -d -m 0755 -o root -g root"},
+			wantOutput:   "ssh: remote step failed\n",
+			wantSCPCalls: 1,
+		},
+		{
+			name:  "stage stat ssh fails",
+			runID: "step-599",
+			setup: func(t *testing.T, h *fakeRemoteStageHarness) {
+				wrapStageESTLSPrepRulesSshOutputFailure(t, h, "sudo stat --printf")
+			},
+			wantOutput:     "ssh: remote step failed\n",
+			wantSCPCalls:   1,
+			wantInstallRan: true,
+		},
+		{
+			name:  "staged stat validation fails",
+			runID: "step-600",
+			setup: func(t *testing.T, h *fakeRemoteStageHarness) { wrapStageESTLSPrepRulesStatEditor(t, h) },
+			env: []string{
+				"STAGE_ESTLSPREP_RULES_STAT_PATH_SUFFIX=/scripts/remote_alpha_prepare_es_config_tls.sh",
+				"STAGE_ESTLSPREP_RULES_STAT_FIELD=owner",
+				"STAGE_ESTLSPREP_RULES_STAT_VALUE=alice",
+			},
+			wantOutput:      "",
+			wantSCPCalls:    1,
+			wantInstallRan:  true,
+			wantStatChecked: true,
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h, _, _ := setupStageESTLSPrepRulesHarness(t, nil)
+			tc.setup(t, h)
+			warmStageESTLSPrepRulesHarness(t, h)
+			env := h.env(tc.env...)
+			outputDir := filepath.Join(t.TempDir(), "output")
+			output, err := runStageESTLSPrepRulesWrapper(t, env,
+				"--ssh-target", "ds@m75q-test", "--run-id", tc.runID, "--output-dir", outputDir)
+			requireStageESTLSPrepRulesExactFailure(t, output, err, 1, tc.wantOutput)
+			for _, path := range []string{
+				filepath.Join(outputDir, remoteAlphaStageHelperStagingRecordName),
+				filepath.Join(outputDir, remoteAlphaStageCheckOnlyArtifactName),
+				filepath.Join(outputDir, remoteAlphaStageApplySummaryArtifactName),
+				filepath.Join(outputDir, remoteAlphaStageApplyStdoutArtifactName),
+			} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("failed staging step left %s: %v", path, err)
+				}
+			}
+			if lines := readStageESTLSPrepRulesLogLines(t, h.helperLogPath); len(lines) != 0 {
+				t.Fatalf("helper ran after failed staging step: %v", lines)
+			}
+			scpLines := readStageESTLSPrepRulesLogLines(t, h.scpLogPath)
+			if len(scpLines) != tc.wantSCPCalls {
+				t.Fatalf("scp calls = %v, want %d", scpLines, tc.wantSCPCalls)
+			}
+			installLines := readStageESTLSPrepRulesLogLines(t, h.installLogPath)
+			if got := len(installLines) != 0; got != tc.wantInstallRan {
+				t.Fatalf("install ran = %v (%d lines), want %v", got, len(installLines), tc.wantInstallRan)
+			}
+			if tc.wantStatChecked {
+				if _, err := os.Stat(h.statVerifiedPath); err != nil {
+					t.Fatalf("staged stat did not run before validation failed: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func writeStageESTLSPrepRulesSourcedRepoCopy(t *testing.T, outputDirState string) string {
+	t.Helper()
+	root := t.TempDir()
+	rels := []string{
+		"scripts/internal/remote_alpha_stage_es_config_tls_prep.sh",
+		"scripts/internal/remote_alpha_prepare_es_config_tls.sh",
+	}
+	for _, rel := range rels {
+		content := mustRead(t, filepath.Join(executionSubstrateRepoRoot, rel))
+		writeStageESTLSPrepRulesRaw(t, filepath.Join(root, rel), content)
+	}
+	helperPath := filepath.Join(root, "scripts", "internal", "remote_alpha_output_dir.sh")
+	switch outputDirState {
+	case "missing":
+	case "broken":
+		if err := os.Mkdir(helperPath, 0o755); err != nil {
+			t.Fatalf("mkdir broken helper path: %v", err)
+		}
+	default:
+		t.Fatalf("unknown output dir helper state %q", outputDirState)
+	}
+	return root
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepStageESTLSPrepRulesBatchBuildFailureSendsNothing(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		helperState string
+		call        string
+	}{
+		{"line 259 missing output dir helper", "missing", "install"},
+		{"line 259 broken output dir helper", "broken", "install"},
+		{"line 517 missing output dir helper", "missing", "cleanup"},
+		{"line 517 broken output dir helper", "broken", "cleanup"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := writeStageESTLSPrepRulesSourcedRepoCopy(t, tc.helperState)
+			fakeBin := filepath.Join(t.TempDir(), "bin")
+			if err := os.Mkdir(fakeBin, 0o755); err != nil {
+				t.Fatalf("mkdir fake bin: %v", err)
+			}
+			sshLog := filepath.Join(t.TempDir(), "ssh.log")
+			sshScript := `#!/bin/sh
+if [ -n "${SSH_LOG:-}" ]; then
+  printf 'ssh' >> "$SSH_LOG"
+  for arg in "$@"; do
+    printf ' %s' "$arg" >> "$SSH_LOG"
+  done
+  printf '\n' >> "$SSH_LOG"
+fi
+cat >/dev/null
+exit 0
+`
+			writeExecutable(t, fakeBin, "ssh", sshScript)
+			env := envWithPath(fakeBin,
+				"REPO_ROOT="+root,
+				"SSH_LOG="+sshLog,
+				"REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SSH_BIN="+filepath.Join(fakeBin, "ssh"),
+			)
+			script := `source "${REPO_ROOT}/scripts/internal/remote_alpha_stage_es_config_tls_prep.sh"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SSH_TARGET="ds@example"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_UPLOAD_ROOT="/tmp/upload"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_STAGING_ROOT="/var/tmp/staging"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_STAGED_WRAPPER_PATH="/var/tmp/staging/scripts/remote_alpha_prepare_es_config_tls.sh"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_STAGED_INTERNAL_PATH="/var/tmp/staging/scripts/internal/remote_alpha_prepare_es_config_tls.sh"
+`
+			if tc.call == "install" {
+				script += "remote_alpha_stage_es_config_tls_prep_remote_install_staged_tree\n"
+			} else {
+				script += "remote_alpha_stage_es_config_tls_prep_cleanup_remote\n"
+			}
+			output, err := runStageESTLSPrepRulesBash(t, env, script)
+			helperPath := filepath.Join(root, "scripts", "internal", "remote_alpha_output_dir.sh")
+			if err == nil {
+				t.Fatalf("command succeeded with output %q, want exit 1 naming %s", output, helperPath)
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("command returned %v with output %q, want exit 1", err, output)
+			}
+			if !strings.Contains(string(output), helperPath) {
+				t.Fatalf("refusal %q does not name the missing or broken helper %s", output, helperPath)
+			}
+			if lines := readStageESTLSPrepRulesLogLines(t, sshLog); len(lines) != 0 {
+				t.Fatalf("ssh was called although the batch could not be built: %v", lines)
+			}
+		})
+	}
+}
+
+func writeStageESTLSPrepRulesCleanupFakes(t *testing.T, bin string) (string, string, string) {
+	t.Helper()
+	sshLog := filepath.Join(t.TempDir(), "ssh.log")
+	rmLog := filepath.Join(t.TempDir(), "rm.log")
+	sudoLog := filepath.Join(t.TempDir(), "sudo.log")
+	sshScript := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+printf 'ssh' >> %q
+for arg in "$@"; do
+  printf ' %%s' "$arg" >> %q
+done
+printf '\n' >> %q
+if [[ "${FAKE_SSH_EXECUTE:-false}" == "true" ]]; then
+  shift
+  exec "$@"
+fi
+cat >/dev/null
+exit 0
+`, sshLog, sshLog, sshLog)
+	writeExecutable(t, bin, "ssh", sshScript)
+	realRM, err := exec.LookPath("rm")
+	if err != nil {
+		t.Fatalf("find rm: %v", err)
+	}
+	rmScript := fmt.Sprintf(`#!/bin/sh
+printf 'rm %%s\n' "$*" >> %q
+exec %q "$@"
+`, rmLog, realRM)
+	writeExecutable(t, bin, "rm", rmScript)
+	sudoScript := fmt.Sprintf(`#!/bin/sh
+printf 'sudo %%s\n' "$*" >> %q
+exec "$@"
+`, sudoLog)
+	writeExecutable(t, bin, "sudo", sudoScript)
+	return sshLog, rmLog, sudoLog
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepStageESTLSPrepRulesCleanupRemoteGuards(t *testing.T) {
+	t.Parallel()
+	runCleanup := func(t *testing.T, target, upload, staging string, execute bool) ([]byte, error, string, string, string) {
+		t.Helper()
+		fakeBin := filepath.Join(t.TempDir(), "bin")
+		if err := os.Mkdir(fakeBin, 0o755); err != nil {
+			t.Fatalf("mkdir fake bin: %v", err)
+		}
+		sshLog, rmLog, sudoLog := writeStageESTLSPrepRulesCleanupFakes(t, fakeBin)
+		env := envWithPath(fakeBin,
+			"REPO_ROOT="+executionSubstrateRepoRoot,
+			"SSH_LOG="+sshLog,
+			"RM_LOG="+rmLog,
+			"SUDO_LOG="+sudoLog,
+			"FAKE_SSH_EXECUTE="+fmt.Sprintf("%t", execute),
+			"REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SSH_BIN="+filepath.Join(fakeBin, "ssh"),
+		)
+		script := `source "${REPO_ROOT}/scripts/internal/remote_alpha_stage_es_config_tls_prep.sh"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SSH_TARGET="$1"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_UPLOAD_ROOT="$2"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_STAGING_ROOT="$3"
+remote_alpha_stage_es_config_tls_prep_cleanup_remote`
+		output, err := runStageESTLSPrepRulesBash(t, env, script, target, upload, staging)
+		return output, err, sshLog, rmLog, sudoLog
+	}
+	t.Run("no target sends nothing", func(t *testing.T) {
+		t.Parallel()
+		output, err, sshLog, rmLog, sudoLog := runCleanup(t, "",
+			"/tmp/should-not-be-cleaned-upload", "/var/tmp/should-not-be-cleaned-staging", false)
+		requireStageESTLSPrepRulesSuccess(t, output, err)
+		if len(output) != 0 {
+			t.Fatalf("cleanup without target printed %q", output)
+		}
+		for _, path := range []string{sshLog, rmLog, sudoLog} {
+			if lines := readStageESTLSPrepRulesLogLines(t, path); len(lines) != 0 {
+				t.Fatalf("cleanup without target ran a command: %v", lines)
+			}
+		}
+	})
+	t.Run("target but no folders sends nothing", func(t *testing.T) {
+		t.Parallel()
+		output, err, sshLog, rmLog, sudoLog := runCleanup(t, "ds@example", "", "", false)
+		requireStageESTLSPrepRulesSuccess(t, output, err)
+		if len(output) != 0 {
+			t.Fatalf("cleanup without folders printed %q", output)
+		}
+		for _, path := range []string{sshLog, rmLog, sudoLog} {
+			if lines := readStageESTLSPrepRulesLogLines(t, path); len(lines) != 0 {
+				t.Fatalf("cleanup without folders ran a command: %v", lines)
+			}
+		}
+	})
+	t.Run("only the set upload folder is cleaned", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		upload := filepath.Join(base, "upload")
+		if err := os.Mkdir(upload, 0o700); err != nil {
+			t.Fatalf("mkdir upload folder: %v", err)
+		}
+		writeStageESTLSPrepRulesRaw(t, filepath.Join(upload, "keep"), "keep\n")
+		untouched := filepath.Join(base, "untouched")
+		writeStageESTLSPrepRulesRaw(t, filepath.Join(untouched, "keep"), "keep\n")
+		output, err, sshLog, rmLog, sudoLog := runCleanup(t, "ds@example", upload, "", true)
+		requireStageESTLSPrepRulesSuccess(t, output, err)
+		requireStageESTLSPrepRulesAllGone(t, []string{upload})
+		if got := readIfExists(filepath.Join(untouched, "keep")); got != "keep\n" {
+			t.Fatalf("cleanup changed the untouched folder: %q", got)
+		}
+		if lines := readStageESTLSPrepRulesLogLines(t, sshLog); len(lines) != 1 {
+			t.Fatalf("ssh calls = %v, want one cleanup call", lines)
+		}
+		rmLines := readStageESTLSPrepRulesLogLines(t, rmLog)
+		if len(rmLines) != 1 || !strings.Contains(rmLines[0], upload) {
+			t.Fatalf("rm calls = %v, want only %s", rmLines, upload)
+		}
+		if lines := readStageESTLSPrepRulesLogLines(t, sudoLog); len(lines) != 0 {
+			t.Fatalf("cleanup without staging used sudo: %v", lines)
+		}
+	})
+	t.Run("only the set staging folder is cleaned", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		staging := filepath.Join(base, "staging")
+		if err := os.Mkdir(staging, 0o700); err != nil {
+			t.Fatalf("mkdir staging folder: %v", err)
+		}
+		writeStageESTLSPrepRulesRaw(t, filepath.Join(staging, "keep"), "keep\n")
+		untouched := filepath.Join(base, "untouched")
+		writeStageESTLSPrepRulesRaw(t, filepath.Join(untouched, "keep"), "keep\n")
+		output, err, sshLog, rmLog, sudoLog := runCleanup(t, "ds@example", "", staging, true)
+		requireStageESTLSPrepRulesSuccess(t, output, err)
+		requireStageESTLSPrepRulesAllGone(t, []string{staging})
+		if got := readIfExists(filepath.Join(untouched, "keep")); got != "keep\n" {
+			t.Fatalf("cleanup changed the untouched folder: %q", got)
+		}
+		if lines := readStageESTLSPrepRulesLogLines(t, sshLog); len(lines) != 1 {
+			t.Fatalf("ssh calls = %v, want one cleanup call", lines)
+		}
+		rmLines := readStageESTLSPrepRulesLogLines(t, rmLog)
+		if len(rmLines) != 1 || !strings.Contains(rmLines[0], staging) {
+			t.Fatalf("rm calls = %v, want only %s", rmLines, staging)
+		}
+		if lines := readStageESTLSPrepRulesLogLines(t, sudoLog); len(lines) == 0 {
+			t.Fatal("cleanup with staging recorded no sudo call")
+		}
+	})
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepStageESTLSPrepRulesProvenanceOutsideRepoUsesBaseName(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	outsideDir := filepath.Join(dir, "outside")
+	if err := os.Mkdir(outsideDir, 0o755); err != nil {
+		t.Fatalf("mkdir outside folder: %v", err)
+	}
+	outside := filepath.Join(outsideDir, "outside-cert.pem")
+	if err := os.WriteFile(outside, []byte("certificate\n"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	localMeta := filepath.Join(dir, "local-meta.json")
+	writeJSONFile(t, localMeta, []map[string]string{{"path": outside, "sha256": "abc123"}})
+	remoteMeta := filepath.Join(dir, "remote-meta.json")
+	writeJSONFile(t, remoteMeta, map[string]any{
+		"items":                       []any{},
+		"root_owned_before_execution": true,
+	})
+	provenancePath := filepath.Join(dir, "provenance.json")
+	script := `source "$1/scripts/internal/remote_alpha_stage_es_config_tls_prep.sh"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_MODE="apply"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SSH_TARGET="ds@example"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_STAGING_ROOT="/var/tmp/staging"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_STAGED_WRAPPER_PATH="/var/tmp/staging/scripts/remote_alpha_prepare_es_config_tls.sh"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_STAGED_INTERNAL_PATH="/var/tmp/staging/scripts/internal/remote_alpha_prepare_es_config_tls.sh"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH="/var/tmp/remote-alpha/es-config-tls-prep-summary.json"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_RUN_ID="outside-test"
+remote_alpha_stage_es_config_tls_prep_write_provenance "$2" "$3" "$4" "abc123"`
+	output, err := runStageESTLSPrepRulesBash(t, nil, script,
+		executionSubstrateRepoRoot, localMeta, remoteMeta, provenancePath)
+	requireStageESTLSPrepRulesSuccess(t, output, err)
+	provenance := readJSONFile(t, provenancePath)
+	stagedFiles, ok := provenance["staged_files"].([]any)
+	if !ok || len(stagedFiles) != 1 {
+		t.Fatalf("staged_files = %v, want one entry", provenance["staged_files"])
+	}
+	entry := jsonMap(t, stagedFiles[0])
+	if got := entry["local_path"]; got != "outside-cert.pem" {
+		t.Fatalf("staged_files[0].local_path = %v, want outside-cert.pem", got)
+	}
+	if got := entry["remote_path"]; got != "/var/tmp/staging/outside-cert.pem" {
+		t.Fatalf("staged_files[0].remote_path = %v, want the staged base name path", got)
 	}
 }
 
