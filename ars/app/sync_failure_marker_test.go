@@ -54,6 +54,9 @@ type syncMarkerCase struct {
 	// registration the failed process was writing, so a stopped ARS must not
 	// serve it; every other ARS that starts serves it.
 	withheld bool
+	// interrupted says that what stops the ARS is the mark of a sync that
+	// never ended, not a failed one: its health says so.
+	interrupted bool
 }
 
 // syncMarkerLayout is the box's: the index in the state root and the blobs
@@ -74,6 +77,34 @@ func writeMarkerIn(t *testing.T, dir, bootID string) string {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// writeMarkIn writes the runtime record of an ARS that was killed while it
+// synced the index directory for the seeded artifact's registration.
+func writeMarkIn(t *testing.T, l syncMarkerLayout, bootID string) string {
+	t.Helper()
+	path := filepath.Join(l.runtimeDir, "ars-sync-state")
+	payload, err := json.Marshal(map[string]string{"boot_id": bootID, "failed_registration": l.seeded.ArtifactDigest, "error": "", "sync_under_way": l.indexDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := []byte(strings.Repeat(" ", 4096))
+	copy(record, payload)
+	if err := os.WriteFile(path, record, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// writeRunMarkIn writes in dir, the storage root, the run mark of an ARS that
+// was killed and whose runtime directory is gone.
+func writeRunMarkIn(t *testing.T, dir, bootID string) string {
+	t.Helper()
+	path := filepath.Join(dir, ".ars-running")
+	if err := os.WriteFile(path, []byte(`{"boot_id":"`+bootID+`","runtime_record":"/run/gone/ars-sync-state"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -136,6 +167,26 @@ var syncMarkerCases = map[string]syncMarkerCase{
 		}
 		return []string{path}, nil
 	}},
+	// This boot's runtime record holds the mark of a sync under way: the
+	// earlier process was killed in it, while it was writing the seeded
+	// artifact's registration.
+	"interrupted-sync": {needs: "boot ID", want: "stopped", withheld: true, interrupted: true, place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
+		return []string{writeMarkIn(t, l, bootID)}, nil
+	}},
+	// The same mark of an earlier boot: after the reboot ARS writes again.
+	"interrupted-sync-earlier-boot": {needs: "boot ID", want: "writes", place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
+		writeMarkIn(t, l, earlierBootID)
+		return nil, nil
+	}},
+	// The earlier process was killed and its runtime record is gone, so
+	// nobody knows whether it was in a sync.
+	"lost-record": {needs: "boot ID", want: "stopped", interrupted: true, place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
+		return []string{writeRunMarkIn(t, l.seeded.RootDir, bootID)}, nil
+	}},
+	// The same before the reboot.
+	"lost-record-earlier-boot": {needs: "boot ID", want: "writes", place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
+		return []string{writeRunMarkIn(t, l.seeded.RootDir, earlierBootID)}, nil
+	}},
 	// An earlier boot's markers name it: after the reboot ARS writes again
 	// and serves what the disk holds.
 	"failed-registration-earlier-boot": {needs: "boot ID", want: "writes", place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
@@ -167,7 +218,9 @@ var syncMarkerCases = map[string]syncMarkerCase{
 // in the same boot with any one of them keeps its writes stopped: health
 // unhealthy, an upload answered 500, and the index not written again, while
 // it still serves reads, except a registration the records name as the one
-// the failed process was writing. An ARS started after a reboot (another
+// the failed process was writing. The mark of a sync that an earlier process
+// never saw end does the same, and so does the run mark of one whose runtime
+// record is gone. An ARS started after a reboot (another
 // boot ID in the markers) removes them, writes again and serves what the
 // disk holds. ARS does not start when it
 // cannot remove an earlier boot's marker or open its runtime record. Each
@@ -246,6 +299,9 @@ func runSyncMarkerChild(t *testing.T, c syncMarkerCase) {
 	var health struct {
 		Status string `json:"status"`
 		Ready  bool   `json:"ready"`
+		More   struct {
+			Readiness map[string]string `json:"readiness"`
+		} `json:"additional_properties"`
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -293,6 +349,9 @@ func runSyncMarkerChild(t *testing.T, c syncMarkerCase) {
 	}
 	if health.Status != "unhealthy" || health.Ready || upload.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("boot ID %q: health %+v, upload %d, want unhealthy and 500", bootID, health, upload.StatusCode)
+	}
+	if want := map[bool]string{false: "stopped", true: "interrupted"}[c.interrupted]; health.More.Readiness["storage"] != want || health.More.Readiness["index"] != want {
+		t.Fatalf("readiness = %v, want storage and index %s", health.More.Readiness, want)
 	}
 	if !os.SameFile(indexBefore, indexAfter) {
 		t.Fatal("ARS wrote the index again although its writes are stopped")
