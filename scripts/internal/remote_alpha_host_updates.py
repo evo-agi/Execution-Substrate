@@ -11,6 +11,8 @@ and it gives the restarts that updates need a planned time, the update window.
                    that ES's jobs can still be placed, and put everything
                    back when any step fails
   rollback-nomad   put the backup of an upgrade-nomad back
+  take-back        make root the only one who can change what Nomad and the
+                   update window use as root, when check says that others can
   install-window   install the weekly update window: Ubuntu's daily security
                    updates stay on, but no longer restart the services ES
                    needs; the window does
@@ -32,9 +34,11 @@ Contract: .docs/system_overview/remote_supported_host_alpha.md, section
 import argparse
 import contextlib
 import datetime
+import errno
 import fcntl
 import filecmp
 import hashlib
+import itertools
 import json
 import os
 import pwd
@@ -70,10 +74,14 @@ TOKENS = ES_CONFIG_DIR + "/nomad-acl"
 BACKUPS = "/var/backups/execution-substrate-nomad-upgrade"
 # Every Remote Alpha tool that writes ES's config or restarts ES holds it.
 LOCK = "/run/execution-substrate-remote-alpha-user-identity.lock"
+# dpkg's journal. It is empty unless dpkg works, or was cut off.
+DPKG_JOURNAL = "/var/lib/dpkg/updates"
 # apt and dpkg hold it while they work. A program that holds it for a dpkg it
 # starts tells that dpkg so in DPKG_FRONTEND_LOCKED.
 DPKG_LOCK = "/var/lib/dpkg/lock-frontend"
 WAIT_SECONDS = 120
+# Nomad looks at Docker every 30 seconds. After this time it has looked again.
+LOOKED_AGAIN_SECONDS = 120
 
 # The window restarts these, in this order, and only when they run files that
 # an update replaced.
@@ -84,6 +92,9 @@ KEPT_RUNNING = RESTARTED + ("es", "ags", "ars", "egs", "vault", "spire-server", 
 HELD_PACKAGES = ("containerd", "docker.io")
 # Packages from other repositories than Ubuntu's: no automatic update takes them.
 UNCOVERED_PACKAGES = ("containerd.io", "docker-ce", "vault")
+
+# linux/fs.h, on amd64 and arm64.
+FS_IOC_GETFLAGS = 0x80086601
 
 LIBEXEC = "/usr/local/libexec/execution-substrate"
 WINDOW = "execution-substrate-update-window"
@@ -153,6 +164,9 @@ WantedBy=timers.target
 """
 
 
+NO_FILE = "not a file or a folder, and root uses it; put the file or folder itself there, or remove it if nothing needs it"
+
+
 class Refusal(Exception):
     """Nothing was changed, apart from the services in STOPPED."""
 
@@ -199,18 +213,21 @@ def say(text, stream=sys.stdout):
 
 def run(*args, timeout=120, env=None, check=True):
     """Run a program of the host and return its result. It gets no input (the
-    nomad CLI would send any as a request), and a timeout ends its whole
-    process group."""
+    nomad CLI would send any as a request), and a timeout or an interrupt ends
+    its whole process group."""
     argv = [host(args[0]), *args[1:]]
     proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, errors="replace", cwd="/", start_new_session=True,
                             env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8", "HOME": "/root", **(env or {})})
     try:
         output, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
+    except BaseException as exc:  # also an interrupt, which must not leave a download at work
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
-        raise Failed(f"{' '.join(args[:3])} did not finish within {timeout} s") from None
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise Failed(f"{' '.join(args[:3])} did not finish within {timeout} s") from None
+        raise
     if check and proc.returncode != 0:
         raise Failed(f"{' '.join(args[:3])} failed: {output.strip()[-600:]}")
     return subprocess.CompletedProcess(args, proc.returncode, output)
@@ -287,20 +304,33 @@ def remove(path):
         sync_folder(os.path.dirname(host(path)))
 
 
-def copy(source, target):
-    """Copy a file, a link or a folder with owners and modes, over what is
-    there."""
-    if os.path.isdir(source) and not os.path.islink(source):
-        os.makedirs(target, exist_ok=True)
-        for name in os.listdir(source):
-            copy(f"{source}/{name}", f"{target}/{name}")
-        shutil.copystat(source, target)
-    else:
-        if os.path.lexists(target):
-            os.unlink(target)
-        shutil.copy2(source, target, follow_symlinks=False)
-    st = os.lstat(source)
-    os.chown(target, st.st_uid, st.st_gid, follow_symlinks=False)
+def copy(source, target, within=None):
+    """Copy a file or a folder, with its owners, modes and times, to a place
+    where nothing is, and refuse anything else. Each entry is opened from its
+    folder, which is still open, and never through a link. So what it copies is
+    what is below source, whatever someone who can write there does meanwhile."""
+    try:
+        fd = os.open(os.path.basename(source) if within else host(source), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=within)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP):  # a link, or a socket
+            raise Refusal(f"{shown(source)} is {NO_FILE}") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            os.mkdir(host(target), 0o700)
+            for name in os.listdir(fd):
+                copy(f"{source}/{name}", f"{target}/{name}", fd)
+        elif stat.S_ISREG(st.st_mode):
+            with open(fd, "rb", closefd=False) as reader, open(os.open(host(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as writer:
+                shutil.copyfileobj(reader, writer, 1 << 20)
+        else:
+            raise Refusal(f"{shown(source)} is {NO_FILE}")
+    finally:
+        os.close(fd)
+    os.chown(host(target), st.st_uid, st.st_gid)
+    os.chmod(host(target), stat.S_IMODE(st.st_mode))
+    os.utime(host(target), ns=(st.st_atime_ns, st.st_mtime_ns))
 
 
 def acls(path):
@@ -351,63 +381,182 @@ def take_back(path):
         remove(path)
 
 
-def roots_alone(path):
-    """Whether only root can change what is at a path."""
+def take_back_step(path):
+    """Make one step of the way to a file root's: a folder, whose other
+    entries stay as they are, a link, or the file."""
     st = os.lstat(host(path))
-    return st.st_uid == os.geteuid() and (stat.S_ISLNK(st.st_mode) or not st.st_mode & 0o022 and not acls(host(path)))
+    if stat.S_ISDIR(st.st_mode):
+        take_folder(path, stat.S_IMODE(st.st_mode) & ~0o022)
+    elif stat.S_ISLNK(st.st_mode):
+        os.chown(host(path), os.geteuid(), os.getegid(), follow_symlinks=False)
+    else:
+        take_back(path)
+
+
+def way_to(path):
+    """Every folder and link that leads to a path, from / on, and last the
+    path itself, without links. Whoever can change one of them can put
+    something else at the path. What is missing counts as a folder."""
+    found, here, rest, links = ["/"], "/", path.split("/"), 0
+    while rest:
+        name = rest.pop(0)
+        if name in ("", "."):
+            continue
+        if name == "..":
+            here = os.path.dirname(here)
+            continue
+        step = os.path.join(here, name)
+        found.append(step)
+        if not os.path.islink(host(step)):
+            here = step
+            continue
+        links += 1
+        if links > 40:
+            raise Refusal(f"{path} leads through too many links")
+        target = os.readlink(host(step))
+        here = "/" if target.startswith("/") else here
+        rest = target.split("/") + rest
+    return [step for step in dict.fromkeys(found) if step != here] + [here]
+
+
+def real(path):
+    """A path without links."""
+    return way_to(path)[-1]
+
+
+def entry(path):
+    """The place that a path names, without links on the way to it. The last
+    name can be a link, which put and remove replace and remove as such."""
+    return os.path.join(real(os.path.dirname(path)), os.path.basename(path))
+
+
+def roots_alone(path):
+    """Whether only root can change what is at a path, or nothing is there."""
+    try:
+        st = os.lstat(host(path))
+        return st.st_uid == os.geteuid() and (stat.S_ISLNK(st.st_mode) or not st.st_mode & 0o022 and not acls(host(path)))
+    except (FileNotFoundError, NotADirectoryError):
+        return True
 
 
 def below(path):
     """A path and everything below it."""
     yield path
     if os.path.isdir(host(path)) and not os.path.islink(host(path)):
-        for name in sorted(os.listdir(host(path))):
+        try:
+            names = sorted(os.listdir(host(path)))
+        except FileNotFoundError:
+            return  # Nomad, which may run, removed it
+        for name in names:
             yield from below(f"{path}/{name}")
 
 
-def odd_entry(top, use, everything=False):
+def mount_points():
+    """Where the host has something mounted."""
+    try:
+        with open(host("/proc/self/mountinfo"), encoding="utf-8", errors="surrogateescape") as handle:
+            fields = [line.split(" ")[4] for line in handle]
+    except FileNotFoundError:
+        return set()  # macOS, where the tests also run, has no such file
+    return {re.sub(r"\\([0-7]{3})", lambda found: chr(int(found.group(1), 8)), field) for field in fields}
+
+
+def locked(path):
+    """Whether a file or folder has the attribute immutable or append-only
+    (chattr +i, +a), which stops root too."""
+    try:
+        fd = os.open(host(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            flags = fcntl.ioctl(fd, FS_IOC_GETFLAGS, bytes(8))
+        finally:
+            os.close(fd)
+    except OSError:
+        return False  # it is gone, or its file system has no attributes
+    return bool(int.from_bytes(flags[:4], sys.byteorder) & 0x30)
+
+
+def odd_entries(top, everything=False):
     """What is wrong when something else than a folder is where one belongs
-    or, with everything, something else than files and folders is in it; None
-    if all is well."""
+    and, with everything, what is wrong with each entry in it that cannot be
+    backed up and written again: neither a file nor a folder, or one that not
+    even root can replace."""
+    mounts = mount_points() if everything else ()
     for path in below(top) if everything else (top,):
-        mode = os.lstat(host(path)).st_mode if os.path.lexists(host(path)) else stat.S_IFDIR
+        try:
+            mode = os.lstat(host(path)).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         if path == top and not stat.S_ISDIR(mode):
-            return f"{path} is not a folder, {use}; put a folder there"
-        if not stat.S_ISDIR(mode) and not stat.S_ISREG(mode):
-            return f"{shown(path)} is not a file or a folder, {use}; remove it, or put a file there"
+            yield f"{path} is not a folder, and root uses it; put the folder itself there"
+        elif not stat.S_ISDIR(mode) and not stat.S_ISREG(mode):
+            yield f"{shown(path)} is {NO_FILE}"
+        elif everything and (problem := fixed_problem(path, mounts if path != NOMAD_CONFIG_DIR else ())):
+            yield problem
+
+
+def fixed_problem(path, mounts):
+    """What keeps root from replacing or removing a file or a folder, or None."""
+    if path in mounts:
+        return f"{shown(path)} is a mount point, so it cannot be replaced; unmount it, and put what it holds there"
+    if locked(path):
+        return f"{shown(path)} is immutable or append-only, so it cannot be replaced; end that with chattr -i -a"
     return None
 
 
-def nomads_odd_entry():
-    """odd_entry of each place that Nomad's configuration and state have."""
-    folders = [path for path, _ in NOMAD_DATA_FOLDERS] + [f"{NOMAD_DATA_DIR}/{name}" for name in NOMAD_STATE]
-    problems = [odd_entry(path, "and Nomad uses it as root", everything=path == NOMAD_CONFIG_DIR) for path in (NOMAD_CONFIG_DIR, *folders)]
-    return next(filter(None, problems), None)
+def nomads_odd_entries():
+    """odd_entries of each place that Nomad's configuration and state have."""
+    for path, everything in ((NOMAD_CONFIG_DIR, True), *((path, False) for path, _ in NOMAD_DATA_FOLDERS), *((f"{NOMAD_DATA_DIR}/{name}", True) for name in NOMAD_STATE)):
+        yield from odd_entries(path, everything)
 
 
-def not_roots_alone(top, use, everything=False):
-    """What is wrong when someone other than root can change a folder, or
-    everything in it, with the command that ends it; None if only root can."""
-    if not os.path.lexists(host(top)):
-        return None
-    found = [path for path in (below(top) if everything else (top,)) if not roots_alone(path)]
+def others_can_change(paths):
+    """What is wrong when someone other than root can change one of these
+    paths, or None."""
+    found = [shown(path) for path in dict.fromkeys(paths) if not roots_alone(path)]
     if not found:
         return None
-    deep = " -R" if everything else ""
-    acl = f" && sudo setfacl{deep} -b {top}" if any(acls(host(path)) for path in found) else ""
     more = f" and {len(found) - 5} more" if len(found) > 5 else ""
-    return f"someone other than root can change {', '.join(shown(path) for path in found[:5])}{more}, {use}: " \
-           f"sudo chown{deep} root:root {top} && sudo chmod{deep} go-w {top}{acl}"
+    return f"someone other than root can change {', '.join(found[:5])}{more}, and root uses it: run take-back, which makes it root's alone"
 
 
-def window_folder_problem():
-    """What is wrong with a folder on the way to the window's root-run files,
-    or None. Whoever can write in one can replace what is below it."""
-    use = "and the window runs a program from below it as root"
-    for path in (os.path.dirname(os.path.dirname(LIBEXEC)), os.path.dirname(LIBEXEC), LIBEXEC):
-        if problem := odd_entry(path, use) or not_roots_alone(path, use):
-            return problem
-    return None
+def ways(*paths):
+    """way_to of each path, without what comes twice."""
+    return list(dict.fromkeys(step for path in paths for step in way_to(path)))
+
+
+def nomads_ways(*files):
+    """What leads to Nomad's configuration, its data, its backups and these
+    files of its. Nomad runs as root, and the backups become its files."""
+    return ways(os.path.dirname(NOMAD_CONFIG_DIR), os.path.dirname(os.path.dirname(NOMAD_DATA_DIR)), BACKUPS, *files)
+
+
+def nomads_files():
+    """Nomad's configuration, its data folders and its state."""
+    return [*below(NOMAD_CONFIG_DIR), *(path for path, _ in NOMAD_DATA_FOLDERS), *nomads_state()]
+
+
+def nomads_state():
+    return [path for name in NOMAD_STATE for path in below(f"{NOMAD_DATA_DIR}/{name}")]
+
+
+def above(path):
+    """The folders above a path, from the top down, without /."""
+    parts = path.split("/")
+    return ["/".join(parts[:count]) for count in range(2, len(parts))]
+
+
+def windows_odd_entries():
+    """odd_entries of the window's own folder and of those above it."""
+    for folder in above(LIBEXEC):
+        yield from odd_entries(folder)
+    yield from odd_entries(LIBEXEC, everything=True)
+
+
+def refuse(*problems):
+    """Refuse for the first of these problems that there is."""
+    for problem in itertools.chain(*problems):
+        if problem:
+            raise Refusal(problem)
 
 
 def take_lock():
@@ -440,6 +589,16 @@ def hold_dpkg():
     except (BlockingIOError, PermissionError):
         raise Refusal("apt or dpkg is at work on this host, most likely the daily update; run this again once it has "
                       f"finished (fuser -v {DPKG_LOCK} lists each process that has it open)") from None
+    if problem := dpkg_problem():
+        raise Refusal(problem)
+
+
+def dpkg_problem():
+    """What is wrong when dpkg was cut off, or None. apt looks at the same
+    folder, and refuses all work until dpkg has finished."""
+    if os.path.isdir(host(DPKG_JOURNAL)) and any(name.isdigit() for name in os.listdir(host(DPKG_JOURNAL))):
+        return "dpkg was cut off, or works now, so apt and the daily security updates may refuse to run: sudo dpkg --configure -a finishes its work"
+    return None
 
 
 # What runs, and whether it is well.
@@ -469,10 +628,22 @@ def replaced_files(name):
     return sorted(path.removesuffix(" (deleted)") for path in found)
 
 
-def nomad_program():
-    """The program nomad.service starts, or None without the unit."""
+def nomads_service():
+    """nomad.service and the program it starts, as far as the host has them."""
     match = re.search(r"path=(\S+) ;", unit("nomad", "ExecStart"))
-    return match.group(1) if match else None
+    return [path for path in (unit("nomad", "FragmentPath"), match and match.group(1)) if path]
+
+
+def nomad_program():
+    """The program nomad.service starts, without links, or None without the
+    unit. This tool runs it, as root, so it refuses one that others can
+    change."""
+    files = nomads_service()
+    if len(files) < 2:
+        return None
+    if problem := others_can_change(way_to(files[1])):
+        raise Refusal(problem)
+    return real(files[1])
 
 
 def nomad_version(program):
@@ -697,12 +868,59 @@ def nomad_acl(command, *args):
     return output.strip()
 
 
-def prove_placement(since, seconds=WAIT_SECONDS):
+def started(name):
+    """When the service's main process started, in seconds of the clock that
+    time.monotonic reads; 0 if it never did."""
+    return int(unit(name, "ExecMainStartTimestampMonotonic") or 0) / 1e6
+
+
+def docker_is_new_to_nomad():
+    """Whether containerd or Docker started after Nomad did, and so lately
+    that what Nomad says of Docker may still be about the one before."""
+    latest = max(started("containerd"), started("docker"))
+    return not stopped("nomad") and latest > started("nomad") and time.monotonic() - latest < LOOKED_AGAIN_SECONDS
+
+
+def prove_nomad(version):
+    """The Nomad that runs has this version, is the program that its unit
+    starts, and keeps its state where a backup takes it from."""
+    pid = unit("nomad", "MainPID")
+    if pid in ("", "0"):
+        raise Failed("Nomad did not keep running")
+    program, runs = nomad_program(), os.readlink(host(f"/proc/{pid}/exe"))
+    if runs == f"{program} (deleted)":
+        raise Failed(f"Nomad still runs a copy of {program} that was replaced; restart it: sudo systemctl restart nomad")
+    if runs != program:
+        raise Failed(f"nomad.service starts {program}, but the program that runs is {shown(runs)}")
+    if (found := nomad_version(program)) != version:
+        raise Failed(f"Nomad {dotted(found)} runs, not {dotted(version)}")
+    if problem := state_problem(pid):
+        raise Failed(problem)
+
+
+def state_problem(pid):
+    """What is wrong when Nomad, which runs as this process, does not keep its
+    state below NOMAD_DATA_DIR, or None. It has files of both parts open."""
+    files = set()
+    for name in os.listdir(host(f"/proc/{pid}/fd")):
+        with contextlib.suppress(FileNotFoundError):  # closed since
+            files.add(os.readlink(host(f"/proc/{pid}/fd/{name}")))
+    for name in NOMAD_STATE:
+        folder = f"{NOMAD_DATA_DIR}/{name}"
+        if not any(path.startswith(folder + "/") for path in files):
+            return f"Nomad keeps no state in {folder}, the place that a backup takes it from and a rollback puts it back: " \
+                   f"its configuration must say data_dir = \"{NOMAD_DATA_DIR}\", with the server and the client enabled"
+    return None
+
+
+def prove_placement(seconds=WAIT_SECONDS):
     """ES's job shapes can be placed on Nomad's node, which has registered
-    again since the Unix time since, its last start; 0 is any time. Return
-    what the proof says."""
+    again since Nomad's last start. That can take a while, so a Nomad that has
+    just started gets WAIT_SECONDS from its start. Return what the proof says."""
     if has_tokens():
-        return nomad_acl("placement", "--es-config", ES_CONFIG, "--fresh-after", str(since), "--wait-seconds", str(seconds))
+        seconds = min(WAIT_SECONDS, max(seconds, int(started("nomad") + WAIT_SECONDS - time.monotonic())))
+        since = systemctl("show", "nomad.service", "-p", "ExecMainStartTimestamp", "--timestamp=unix", "--value").removeprefix("@")
+        return nomad_acl("placement", "--es-config", ES_CONFIG, "--fresh-after", since or "0", "--wait-seconds", str(seconds))
     return "no ES token on this host, so no plan of ES's jobs was made"
 
 
@@ -731,6 +949,14 @@ def pinned_release():
             "unit_text": release_block("nomad_service_unit")}
 
 
+def nomads_places():
+    """nomad.service and its program, where the host has them and where the
+    pinned release puts them. The window's copy of this tool has no clone to
+    say the latter."""
+    pin = pinned_release() if os.path.exists(SETUP_SCRIPT) else None
+    return [*nomads_service(), *((pin["unit"], pin["program"]) if pin else ())]
+
+
 def cut_off_upgrades():
     """Backups of an upgrade-nomad that wrote neither its end nor a rollback."""
     folder = host(BACKUPS)
@@ -744,21 +970,62 @@ def nomad_moves(pin):
     program = nomad_program()
     if program is None:
         raise Refusal("this host has no nomad.service")
-    now = {"version": nomad_version(program), "program": program, "unit": unit("nomad", "FragmentPath"),
+    unit_path, program_path = (entry(path) for path in nomads_service())
+    now = {"version": nomad_version(program), "program": program_path, "unit": unit_path,
            "package": package_version("nomad")}
-    same = (now["version"], now["program"], now["unit"], now["package"]) == (pin["version"], pin["program"], pin["unit"], None) \
-        and read(now["unit"]) == pin["unit_text"]
+    same = (now["version"], real(now["program"]), real(now["unit"]), now["package"]) == (pin["version"], pin["program"], pin["unit"], None) \
+        and read(real(now["unit"])) == pin["unit_text"]
     return not same, now
 
 
-def start_nomad():
-    """Start Nomad with the unit that is on the disk now, and return the Unix
-    time just before."""
+def move_problem(*releases):
+    """What keeps Nomad's program and unit from being replaced, put back or
+    removed at the places that these releases name, or None. Whoever can
+    change one of these places, or what leads to it, could put a program there
+    that runs as root."""
+    files = [release[key] for release in releases for key in ("program", "unit")]
+    mounts = mount_points()
+    for path in files:
+        if os.path.isdir(host(path)):
+            return f"{path} is a folder, where a file belongs; move it away"
+        for step in (os.path.dirname(path), path, real(path)):
+            if problem := fixed_problem(step, mounts if step != os.path.dirname(path) else ()):
+                return problem
+    return others_can_change(nomads_ways(*files))
+
+
+def forget_unfinished_backups():
+    """Remove what a killed upgrade-nomad left of a backup that it had not
+    finished, and what a killed take-back left of its download. Without its
+    manifest nothing uses such a backup, and Nomad had not been changed yet."""
+    folder = host(BACKUPS)
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        if re.fullmatch(r"\d{8}T\d{6}Z-[\d.]+-to-[\d.]+|take-back", name) and not {"manifest.json", "result"} & set(os.listdir(f"{folder}/{name}")):
+            say(f"removing {BACKUPS}/{name}, which a run that was cut off had not finished")
+            shutil.rmtree(f"{folder}/{name}")
+
+
+def fetch_release():
+    """Download the pinned release, check it, and return its program."""
+    folder = f"{BACKUPS}/take-back"
+    clear(host(folder))
+    for path in (BACKUPS, folder):
+        os.makedirs(host(path), mode=0o700, exist_ok=path == BACKUPS)
+    try:
+        release_block(f"nomad_release_fetch '{host(folder)}'")
+        with open(host(f"{folder}/nomad"), "rb") as handle:
+            return handle.read()
+    finally:
+        clear(host(folder))
+
+
+def start_nomad(version):
+    """Start Nomad with the unit that is on the disk now, and require that it
+    is this version."""
     systemctl("daemon-reload")
     systemctl("reenable", "nomad")
-    since = int(time.time())
     systemctl("start", "nomad")
-    return since
+    prove_nomad(version)
 
 
 def contents(backup):
@@ -809,6 +1076,17 @@ def read_backup(backup):
     return manifest
 
 
+def misfit(backup, manifest):
+    """What on the host this backup cannot be put over, or None: a folder where
+    it has a file, or the other way round."""
+    for source in below(f"{backup}/nomad.d"):
+        path = NOMAD_CONFIG_DIR + source.removeprefix(f"{backup}/nomad.d")
+        folder = os.path.isdir(host(source))
+        if os.path.lexists(host(path)) and os.path.isdir(host(path)) != folder and NEW not in path:
+            return f"{shown(path)} is a {'file' if folder else 'folder'}, and the backup has a {'folder' if folder else 'file'} there; move it away"
+    return move_problem(manifest["from"], manifest["to"])
+
+
 def put_nomad_back(backup, es):
     """restore_nomad; if that fails, the message says how to repeat it."""
     try:
@@ -833,21 +1111,24 @@ def restore_nomad(backup, manifest, es):
     # The disk may be full, and the release that the upgrade fetched is of no
     # use now.
     clear(host(f"{backup}/new"))
-    name_what_others_could_change()
+    # What an upgrade that was killed while it wrote one of these left.
+    for path in (was["program"], was["unit"], new["program"], new["unit"]):
+        clear(host(path) + NEW)
+    name_what_others_could_change(nomads_files())
     for path, mode in NOMAD_DATA_FOLDERS:
+        os.makedirs(host(path), mode=mode, exist_ok=True)
         take_folder(path, mode)
     for name in NOMAD_STATE:
-        folder = host(f"{NOMAD_DATA_DIR}/{name}")
-        if os.path.lexists(folder):
-            shutil.rmtree(folder)
-        copy(host(f"{backup}/state/{name}"), folder)
+        clear(host(f"{NOMAD_DATA_DIR}/{name}"))
+        copy(f"{backup}/state/{name}", f"{NOMAD_DATA_DIR}/{name}")
+    take_state_back()
     put_configuration(backup)
     # The old ones are there before the new ones go, so that nomad.service is
     # without its program for as short as possible. One that is still there
-    # needs no second copy.
+    # needs no second copy, but a link can lead to a new one.
     for key, name in (("program", "nomad"), ("unit", "nomad.service")):
-        source = host(f"{backup}/{name}")
-        if not os.path.isfile(host(was[key])) or not filecmp.cmp(source, host(was[key]), shallow=False):
+        source, target = host(f"{backup}/{name}"), host(was[key])
+        if os.path.islink(target) or not os.path.isfile(target) or not filecmp.cmp(source, target, shallow=False):
             with open(source, "rb") as handle:
                 put(was[key], handle.read(), stat.S_IMODE(os.stat(source).st_mode) & 0o755)
     for key in ("unit", "program"):
@@ -858,12 +1139,12 @@ def restore_nomad(backup, manifest, es):
     for path in added:
         say(f"{path} came after this backup, and it stays")
     try:
-        since = start_nomad()
-    except Failed as exc:
+        start_nomad(tuple(was["version"]))
+    except (Refusal, Failed) as exc:
         raise Failed(f"{exc}{hint}") from None
     problems = []
     try:
-        say(prove_placement(since))
+        say(prove_placement())
     except (Refusal, Failed) as exc:
         problems.append(f"ES's jobs cannot be placed on it: {exc}")
         made = os.stat(host(f"{backup}/manifest.json")).st_mtime
@@ -879,6 +1160,8 @@ def restore_nomad(backup, manifest, es):
             problems.append(str(exc))
         if not active("nomad"):
             problems.append("Nomad did not keep running")
+    if problem := dpkg_problem():
+        say(f"attention: {problem}", sys.stderr)
     return problems
 
 
@@ -890,18 +1173,26 @@ def finish(backup, result, problems=()):
         remove(UNFINISHED)
 
 
-def name_what_others_could_change():
-    """Name each path of Nomad's that is not root's alone, before it is taken
-    back, so that the operator can check what it holds, and each that goes."""
-    for path in (*below(NOMAD_CONFIG_DIR), *(path for path, _ in NOMAD_DATA_FOLDERS)):
+def name_what_others_could_change(paths):
+    """Name each path that is not root's alone, before it is taken back, so
+    that the operator can check what it holds, and each entry that goes."""
+    for path in paths:
         if not os.path.lexists(host(path)):
             continue
         st = os.lstat(host(path))
         if path.startswith(NOMAD_CONFIG_DIR) and not stat.S_ISREG(st.st_mode) and not stat.S_ISDIR(st.st_mode):
-            say(f"{shown(path)} is not a file or a folder, and Nomad uses it as root; it is removed")
+            say(f"{shown(path)} is not a file or a folder, and root uses it; it is removed")
         elif not roots_alone(path):
             say(f"someone other than root could change {shown(path)} (uid {st.st_uid}, gid {st.st_gid}, mode {stat.S_IMODE(st.st_mode):04o}), "
-                f"which Nomad uses as root; it is root's now, so check what it holds")
+                f"which root uses; it is root's now, so check what it holds")
+
+
+def take_state_back():
+    """Make Nomad's state root's, if it is not, while Nomad does not run."""
+    for name in NOMAD_STATE:
+        folder = f"{NOMAD_DATA_DIR}/{name}"
+        if not all(roots_alone(path) for path in below(folder)):
+            take_back(folder)
 
 
 def put_configuration(backup):
@@ -926,7 +1217,7 @@ def put_configuration(backup):
 def install_nomad(backup, pin, now):
     """Replace Nomad, which is stopped, with the release in the backup's
     folder new."""
-    name_what_others_could_change()
+    name_what_others_could_change(nomads_files())
     with open(host(f"{backup}/new/nomad"), "rb") as handle:
         put(pin["program"], handle.read(), 0o755)
     put(pin["unit"], pin["unit_text"].encode(), 0o644)
@@ -937,6 +1228,7 @@ def install_nomad(backup, pin, now):
         run("/usr/bin/dpkg", "--purge", "nomad", timeout=300, env={"DPKG_FRONTEND_LOCKED": "1"})
     for path, mode in NOMAD_DATA_FOLDERS:
         take_folder(path, mode)
+    take_state_back()
     put_configuration(backup)
     for key in ("program", "unit"):
         if now[key] != pin[key]:
@@ -949,6 +1241,7 @@ def cmd_upgrade_nomad(_args):
     # First, because it can have left nomad.service without its program.
     if cut_off_upgrades():
         raise Refusal("an earlier upgrade was cut off; run rollback-nomad --backup-dir " + cut_off_upgrades()[0])
+    forget_unfinished_backups()
     needed, now = nomad_moves(pin)
     if not needed:
         say(f"nothing to do: Nomad {dotted(pin['version'])} from its pinned release is installed")
@@ -960,11 +1253,14 @@ def cmd_upgrade_nomad(_args):
         raise Refusal("Nomad and Docker must run before the upgrade, so that a fault it causes can be told from an older one")
     if not stopped("es") and (problem := es_problem()):
         raise Refusal(problem)
-    if problem := nomads_odd_entry():
-        raise Refusal(problem)
+    refuse(nomads_odd_entries(), *(odd_entries(folder) for key in ("program", "unit") for folder in above(pin[key])))
+    refuse([move_problem(now, pin)])
+    if os.path.lexists(host(pin["program"])) and pin["program"] not in way_to(now["program"]):
+        raise Refusal(f"{pin['program']} is there, but nomad.service does not start it, and the upgrade would replace it; move it away")
     refuse_unfinished_runs()
     try:
-        say(prove_placement(0, seconds=10))
+        prove_nomad(now["version"])
+        say(prove_placement(seconds=10))
         prove_access_control()
     except Failed as exc:
         raise Refusal(f"Nomad {was} does not pass the proof that Nomad {to} must pass after the upgrade: {exc}") from None
@@ -988,18 +1284,20 @@ def cmd_upgrade_nomad(_args):
         if fetched != pin["version"]:
             raise Refusal(f"the pinned archive holds Nomad {dotted(fetched)}")
         say(run(f"{backup}/new/nomad", "config", "validate", NOMAD_CONFIG_DIR).stdout.strip())
-        copy(host(now["program"]), host(f"{backup}/nomad"))
-        copy(host(now["unit"]), host(f"{backup}/nomad.service"))
-        copy(host(NOMAD_CONFIG_DIR), host(f"{backup}/nomad.d"))
+        # What a link leads to, because the way back needs it.
+        copy(real(now["program"]), f"{backup}/nomad")
+        copy(real(now["unit"]), f"{backup}/nomad.service")
+        copy(NOMAD_CONFIG_DIR, f"{backup}/nomad.d")
         say(f"moving Nomad {was} to {to}; backup in {backup}")
         es = stop_es("upgrade-nomad")
         stop("nomad")
         for name in NOMAD_STATE:
-            copy(host(f"{NOMAD_DATA_DIR}/{name}"), host(f"{backup}/state/{name}"))
+            copy(f"{NOMAD_DATA_DIR}/{name}", f"{backup}/state/{name}")
         finish_backup(backup, {"from": now, "to": pin, "es": bool(es)})
         complete = True
         install_nomad(backup, pin, now)
-        say(prove_placement(start_nomad()))
+        start_nomad(pin["version"])
+        say(prove_placement())
         prove_access_control()
         start_es(es)
         if not active("nomad"):
@@ -1025,8 +1323,8 @@ def cmd_rollback_nomad(args):
     take_lock()
     backup = os.path.normpath(args.backup_dir)
     manifest = read_backup(backup)
-    if problem := nomads_odd_entry():
-        raise Refusal(problem)
+    refuse(nomads_odd_entries())
+    refuse([misfit(backup, manifest)])
     try:
         es = stop_es("rollback-nomad")
     except Unknown as exc:
@@ -1076,8 +1374,8 @@ def cmd_install_window(_args):
     missing = [name for name in ("needrestart", "unattended-upgrades") if package_version(name) is None]
     if missing:
         raise Refusal(f"install {' and '.join(missing)} first: sudo apt-get install -y {' '.join(missing)}")
-    if problem := window_folder_problem():
-        raise Refusal(problem)
+    refuse(windows_odd_entries())
+    refuse([others_can_change(way_to(LIBEXEC))])
     if systemctl("show", f"{WINDOW}.timer", "-p", "ActiveState", "--value") != "active":
         # With an old time, systemd would run the window at once, to catch up.
         remove(WINDOW_TIMER_STAMP)
@@ -1117,10 +1415,48 @@ def held_updates():
     raise Failed(f"unattended-upgrade --dry-run does not say what it would install: {output.strip()[-300:]}")
 
 
+def cmd_take_back(_args):
+    """Make root the only one who can change what Nomad and the window use as
+    root. A file is written new, as take_back does. What a text file holds the
+    operator can check, but not a program, so Nomad's comes from its release
+    again."""
+    take_lock()
+    refuse(nomads_odd_entries(), windows_odd_entries())
+    if (problem := others_can_change(nomads_state())) and not stopped("nomad"):
+        raise Refusal(f"{problem}, but only while Nomad does not run: sudo systemctl stop es nomad, run take-back, and sudo systemctl start nomad es")
+    program = real(nomads_service()[-1]) if nomads_service() else None
+    if program and not roots_alone(program) and program != pinned_release()["program"]:
+        raise Refusal(f"someone other than root can change {program}, which root runs, so it may be another program by now. take-back can install only "
+                      "the pinned release again, and this is not it: install it again from where it came, for HashiCorp's package with "
+                      "sudo apt-get install --reinstall nomad")
+    leading = list(dict.fromkeys([*nomads_ways(*nomads_places()), *way_to(LIBEXEC)]))
+    name_what_others_could_change(dict.fromkeys([*leading, *nomads_files(), *below(LIBEXEC)]))
+    # From the top down: whoever can change a folder can replace what is in it.
+    for path in leading:
+        if roots_alone(path):
+            continue
+        if path == program:
+            put(program, fetch_release(), 0o755)
+            say(f"{program} is the program of the pinned release again")
+        else:
+            take_back_step(path)
+    for path, mode in NOMAD_DATA_FOLDERS:
+        if os.path.lexists(host(path)):
+            take_folder(path, mode)
+    take_state_back()
+    for path in (NOMAD_CONFIG_DIR, LIBEXEC):
+        if os.path.lexists(host(path)):
+            take_back(path)
+    say("only root can change what Nomad and the update window use")
+
+
 def cmd_run_window(_args):
     take_lock()
     if cut_off_upgrades():
         raise Refusal("an upgrade was cut off; run rollback-nomad --backup-dir " + cut_off_upgrades()[0])
+    forget_unfinished_backups()
+    if problem := others_can_change(nomads_ways(*nomads_service())):
+        raise Refusal(problem)
     earlier = unfinished_work()
     es = earlier["es"] if earlier else ""
     done = []
@@ -1131,8 +1467,7 @@ def cmd_run_window(_args):
             for name in earlier["running"]:
                 systemctl("start", name)
         updates = held_updates()
-        since = 0
-        if updates or any(replaced_files(name) for name in (*RESTARTED, "es")):
+        if updates or docker_is_new_to_nomad() or any(replaced_files(name) for name in (*RESTARTED, "es")):
             es = stop_es("run-window")
             if updates:
                 say(f"installing the security updates that the daily run holds back, of {', '.join(updates)}")
@@ -1141,14 +1476,17 @@ def cmd_run_window(_args):
             for name in RESTARTED:
                 if files := replaced_files(name):
                     say(f"restarting {name}, which runs files that an update replaced: {', '.join(files)}")
-                    since = int(time.time()) if name == "nomad" else since
-                    STOPPED.append(name)
-                    systemctl("restart", name)
-                    done.append(f"restarted {name}")
+                elif name == "nomad" and docker_is_new_to_nomad():
+                    say("restarting nomad, so that it looks at the containerd and the Docker that run now")
+                else:
+                    continue
+                STOPPED.append(name)
+                systemctl("restart", name)
+                done.append(f"restarted {name}")
             if es:
                 done.append("restarted es")
         if not stopped("nomad"):
-            say(prove_placement(since))
+            say(prove_placement())
     except NotBack:
         raise
     except Exception as exc:
@@ -1183,7 +1521,7 @@ def cmd_check(_args):
         if not good:
             attention.append(text)
 
-    for part in (check_unfinished, check_services, check_nomad, check_folders, check_window, check_replaced, check_packages, check_reboot):
+    for part in (check_unfinished, check_folders, check_services, check_nomad, check_window, check_replaced, check_packages, check_reboot):
         try:
             for good, text in part():
                 line(good, text)
@@ -1210,31 +1548,39 @@ def check_services():
         yield True, f"running: {', '.join(here)}" + ("; ES is ready" if "es" in here else "")
     if not stopped("nomad"):
         try:
-            yield True, prove_placement(0, seconds=10)
+            yield True, prove_placement(seconds=10)
         except (Refusal, Failed) as exc:
             yield False, f"ES's jobs cannot be placed: {exc}"
 
 
 def check_nomad():
-    program = nomad_program()
-    if not program:
+    """Whether Nomad is the pinned release, and is where a backup looks."""
+    files = nomads_service()
+    if len(files) < 2:
         return
-    version = dotted(nomad_version(program))
+    if others_can_change(way_to(files[1])):
+        yield False, f"Nomad's version is unknown: {files[1]} was not asked, because someone other than root can change it"
+        return
+    version = dotted(nomad_version(real(files[1])))
+    pid = unit("nomad", "MainPID")
+    if pid not in ("", "0") and (problem := state_problem(pid)):
+        yield False, problem
     if not os.path.exists(SETUP_SCRIPT):
-        yield True, f"Nomad {version} ({program})"
+        yield True, f"Nomad {version} ({files[1]})"
         return
     pin = pinned_release()
     needed, _ = nomad_moves(pin)
-    yield not needed, f"Nomad {version} ({program})" + (f"; upgrade-nomad moves it to the pinned {dotted(pin['version'])}" if needed else ", the pinned version, program and unit")
+    yield not needed, f"Nomad {version} ({files[1]})" + (f"; upgrade-nomad moves it to the pinned {dotted(pin['version'])}" if needed else ", the pinned version, program and unit")
 
 
 def check_folders():
-    """Whether only root can change what Nomad and the window use as root."""
-    problems = [nomads_odd_entry(), window_folder_problem()]
-    for path in (NOMAD_CONFIG_DIR, *(path for path, _ in NOMAD_DATA_FOLDERS)):
-        problems.append(not_roots_alone(path, "which Nomad uses as root", everything=path == NOMAD_CONFIG_DIR))
-    for problem in filter(None, problems):
-        yield False, problem
+    """Whether only root can change what Nomad and the window use as root, and
+    whether a backup of Nomad could be put back."""
+    for problem in (*nomads_odd_entries(), *windows_odd_entries(),
+                    others_can_change([*nomads_ways(*nomads_places()), *nomads_files()]),
+                    others_can_change([*way_to(LIBEXEC), *below(LIBEXEC)])):
+        if problem:
+            yield False, problem
 
 
 def check_window():
@@ -1266,6 +1612,8 @@ def check_replaced():
 
 
 def check_packages():
+    if problem := dpkg_problem():
+        yield False, problem
     for name in UNCOVERED_PACKAGES:
         if installed := package_version(name):
             candidate = re.search(r"Candidate: (\S+)", run("/usr/bin/apt-cache", "policy", name).stdout)
@@ -1302,7 +1650,7 @@ def main(argv):
     parser.add_argument("--host-root", default="/", help=argparse.SUPPRESS)  # the tests' stand-in host
     commands = parser.add_subparsers(dest="command", required=True)
     for name, function in (("check", cmd_check), ("upgrade-nomad", cmd_upgrade_nomad), ("rollback-nomad", cmd_rollback_nomad),
-                           ("install-window", cmd_install_window), ("remove-window", cmd_remove_window),
+                           ("take-back", cmd_take_back), ("install-window", cmd_install_window), ("remove-window", cmd_remove_window),
                            ("run-window", cmd_run_window)):
         command = commands.add_parser(name, allow_abbrev=False)
         command.set_defaults(function=function)

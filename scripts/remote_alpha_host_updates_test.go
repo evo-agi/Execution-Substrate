@@ -68,10 +68,40 @@ loaded() {
   read -r file program <"$record"
 }
 known() { loaded "$1"; [[ -d "$fake/units/$1" || -n $file ]]; }
+# started <unit>: what the kernel and systemd know of a service that starts
+# now: when, and for Nomad its process, with the files of its state open. In
+# the clock of systemd, now is far away, so each start is a recent one.
+started() {
+  local pid data target count=1
+  [[ ! -e $fake/starts ]] || count=$(($(cat "$fake/starts") + 1))
+  echo $count >"$fake/starts"
+  echo $((1000000000000000 + count * 1000000)) >"$fake/units/$1/ExecMainStartTimestampMonotonic"
+  echo "@$(date +%s)" >"$fake/units/$1/ExecMainStartTimestamp"
+  [[ $1 == nomad.service ]] || return 0
+  # The kernel names a program without the links that lead to it.
+  while [[ -L $root$program ]]; do
+    target=$(readlink "$root$program")
+    if [[ $target == /* ]]; then program=$target; else program=${program%/*}/$target; fi
+  done
+  target=$(cd -P "$root${program%/*}" && pwd -P)
+  program=${target#"$root"}/${program##*/}
+  pid=$((4242 + count))
+  data=$(cat "$root"/etc/nomad.d/*.hcl | sed -n 's/^data_dir = "\(.*\)"$/\1/p' | tail -n 1)
+  echo $pid >"$fake/units/$1/MainPID"
+  mkdir -p "$root/proc/$pid/fd"
+  : >"$root/proc/$pid/maps"
+  ln -s "$program" "$root/proc/$pid/exe"
+  ln -s "$data/server/raft/raft.db" "$root/proc/$pid/fd/3"
+  ln -s "$data/client/state.db" "$root/proc/$pid/fd/4"
+}
 case $name in
   systemctl)
     case $1 in
       show)
+        if [[ $* == "show nomad.service -p ExecMainStartTimestamp --timestamp=unix --value" ]]; then
+          cat "$fake/units/$2/$4" 2>/dev/null || echo
+          exit 0
+        fi
         [[ $# == 5 && $3 == -p && $5 == --value ]] || { echo "unexpected systemctl $*"; exit 1; }
         loaded "$2"
         case $4 in
@@ -94,11 +124,13 @@ case $name in
         [[ $1 != disable || -n $(unit_file "$unit") ]] || { echo "Failed to disable unit: Unit file $unit does not exist."; exit 1; }
         [[ -e "$fake/fails/$1-$unit" ]] && ends "$1-$unit"
         mkdir -p "$fake/units/$unit"
+        [[ $1 != restart && $1 != stop ]] || rm -f "$fake/units/$unit/MainPID"
         case $1 in
           stop|disable) echo inactive >"$fake/units/$unit/ActiveState" ;;
-          *) echo active >"$fake/units/$unit/ActiveState" ;;
+          *)
+            [[ $1 == start && $(cat "$fake/units/$unit/ActiveState" 2>/dev/null) == active ]] || started "$unit"
+            echo active >"$fake/units/$unit/ActiveState" ;;
         esac
-        [[ $1 == restart || $1 == stop ]] && rm -f "$fake/units/$unit/MainPID"
         ends "$1-$unit" ;;
       *) log "systemctl $*"; rm -rf "$fake/loaded"; ends "$1" ;;
     esac ;;
@@ -207,6 +239,9 @@ func newUpdatesHost(t *testing.T) *updatesHost {
 	if pin == nil {
 		t.Fatal("the setup pins no amd64 Nomad archive")
 	}
+	if err := os.Chmod(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	h.write("/usr/bin/host-command", updatesHostCommand, 0o755)
 	for _, name := range []string{"systemctl", "dpkg-query", "dpkg", "curl", "sha256sum", "uname", "unzip", "apt-get", "apt-cache",
 		"apt-config", "unattended-upgrade", "bash", "python3"} {
@@ -224,9 +259,7 @@ func newUpdatesHost(t *testing.T) *updatesHost {
 	}
 	h.write("/opt/nomad/data/server/raft/raft.db", "raft 2.0.0\n", 0o600)
 	h.write("/opt/nomad/data/client/client-id", "client\n", 0o600)
-	if err := os.Symlink("client-id", h.path("/opt/nomad/data/client/link")); err != nil {
-		t.Fatal(err)
-	}
+	h.nomadRuns("1234", "/usr/bin/nomad", "/opt/nomad/data")
 	if err := os.Chmod(h.path("/opt/nomad/data"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -260,6 +293,41 @@ func newUpdatesHost(t *testing.T) *updatesHost {
 		}
 	}
 	return h
+}
+
+// nomadRuns is what the kernel knows of the Nomad that runs, as the process
+// pid: its program, and the files of its state that it has open.
+func (h *updatesHost) nomadRuns(pid, program, data string) {
+	h.t.Helper()
+	h.write("/proc/"+pid+"/maps", "", 0o644)
+	if err := os.MkdirAll(h.path("/proc/"+pid+"/fd"), 0o755); err != nil {
+		h.t.Fatal(err)
+	}
+	for name, target := range map[string]string{"exe": program, "fd/3": data + "/server/raft/raft.db", "fd/4": data + "/client/state.db", "fd/5": "socket:[17]"} {
+		h.link("/proc/"+pid+"/"+name, target)
+	}
+	h.write("/fake/units/nomad.service/MainPID", pid+"\n", 0o644)
+}
+
+// link puts a link at a place of the host, over what is there.
+func (h *updatesHost) link(name, target string) {
+	h.t.Helper()
+	if err := os.Remove(h.path(name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		h.t.Fatal(err)
+	}
+	if err := os.Symlink(target, h.path(name)); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// mounts has the kernel say that something is mounted at a place, which can
+// have a space in its name, and makes a file there if there is nothing.
+func (h *updatesHost) mounts(name string) {
+	h.t.Helper()
+	if !h.exists(name) {
+		h.write(name, "", 0o644)
+	}
+	h.write("/proc/self/mountinfo", "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n36 22 8:2 / "+strings.ReplaceAll(name, " ", `\040`)+" rw,noatime shared:7 - ext4 /dev/sdb1 rw\n", 0o444)
 }
 
 // ownClone makes the host run the tool from a copy that the test's own user
@@ -371,7 +439,7 @@ func (h *updatesHost) log() []string {
 }
 
 // files lists the host's own files, with their modes and contents, without
-// the backups, the tool's lock and the stand-in commands' state.
+// the backups, the tool's lock, the processes and the stand-in commands' state.
 func (h *updatesHost) files() string {
 	h.t.Helper()
 	var lines []string
@@ -380,7 +448,7 @@ func (h *updatesHost) files() string {
 			return err
 		}
 		name := strings.TrimPrefix(path, h.root)
-		if name == "/fake" || name == nomadBackups {
+		if name == "/fake" || name == "/proc" || name == nomadBackups {
 			return fs.SkipDir
 		}
 		info, err := entry.Info()
@@ -527,9 +595,6 @@ func TestHostUpdatesUpgradeNomadAndRollback(t *testing.T) {
 	if check, want := h.read("/fake/nomad_acl-check"), strings.Repeat(nomadACL("check")+" --management-token-file /etc/execution-substrate/nomad-acl/management-token\n", 2); check != want {
 		t.Fatalf("check ran as\n%s\nwant\n%s", check, want)
 	}
-	if link, err := os.Readlink(h.path(h.backup() + "/state/client/link")); err != nil || link != "client-id" {
-		t.Fatalf("the backup did not keep a link as a link: %q %v", link, err)
-	}
 	if h.exists(h.backup()+"/new") || h.read(h.backup()+"/result") != "upgraded\n" || h.read(h.backup()+"/state/server/raft/raft.db") != "raft 2.0.0\n" {
 		t.Fatal("the finished backup is not the old Nomad's")
 	}
@@ -579,8 +644,7 @@ func TestHostUpdatesUpgradeNomadAndRollback(t *testing.T) {
 }
 
 // Nomad runs as root, so whatever the upgrade found, only root can change
-// Nomad's configuration and data folder after it, and after a rollback. What
-// is in Nomad's state keeps its owner.
+// Nomad's configuration, data folder and state after it, and after a rollback.
 func TestHostUpdatesMakesNomadsFilesRoots(t *testing.T) {
 	t.Parallel()
 	h := newUpdatesHost(t)
@@ -622,7 +686,7 @@ func TestHostUpdatesMakesNomadsFilesRoots(t *testing.T) {
 	var named strings.Builder
 	for _, path := range [][2]string{{"/etc/nomad.d", "0775"}, {"/etc/nomad.d/nomad.hcl", "0660"}, {"/etc/nomad.d/not-the-package's.json", "0666"},
 		{"/etc/nomad.d/tls", "0777"}, {"/etc/nomad.d/tls/server-key.pem", "0620"}, {"/opt/nomad", "0775"}} {
-		fmt.Fprintf(&named, "someone other than root could change %s (uid %d, gid %d, mode %s), which Nomad uses as root; it is root's now, so check what it holds\n", path[0], os.Getuid(), h.group(path[0]), path[1])
+		fmt.Fprintf(&named, "someone other than root could change %s (uid %d, gid %d, mode %s), which root uses; it is root's now, so check what it holds\n", path[0], os.Getuid(), h.group(path[0]), path[1])
 	}
 	wantHostUpdates(t, output, code, 0, "\n"+named.String())
 	if strings.Count(output, "someone other than root") != 6 {
@@ -681,18 +745,16 @@ func TestHostUpdatesTakesNomadsFilesBackAsRoot(t *testing.T) {
 	// The report needs no upgrade to see them.
 	output, _, _ := h.run("check")
 	wantHostUpdates(t, output, 1, 1,
-		"attention  someone other than root can change /etc/nomad.d, /etc/nomad.d/nomad.env, /etc/nomad.d/nomad.hcl, /etc/nomad.d/tls, /etc/nomad.d/tls/server-key.pem, which Nomad uses as root: "+
-			"sudo chown -R root:root /etc/nomad.d && sudo chmod -R go-w /etc/nomad.d && sudo setfacl -R -b /etc/nomad.d\n",
-		"attention  someone other than root can change /opt/nomad, which Nomad uses as root: sudo chown root:root /opt/nomad && sudo chmod go-w /opt/nomad\n",
-		"attention  someone other than root can change /opt/nomad/data, which Nomad uses as root: sudo chown root:root /opt/nomad/data && sudo chmod go-w /opt/nomad/data && sudo setfacl -b /opt/nomad/data\n")
+		"attention  someone other than root can change /etc/nomad.d, /etc/nomad.d/nomad.env, /etc/nomad.d/nomad.hcl, /etc/nomad.d/tls, /etc/nomad.d/tls/server-key.pem and 3 more, "+
+			"and root uses it: run take-back, which makes it root's alone\n")
 	check := func(when string) {
 		t.Helper()
 		const list = "import os, sys\nfor top in sys.argv[1:]:\n  for folder, _, names in os.walk(top):\n    for path in [folder, *(folder + '/' + name for name in names)]:\n      st = os.lstat(path)\n      if st.st_uid or st.st_gid or os.listxattr(path, follow_symlinks=False): print(path, st.st_uid, st.st_gid, os.listxattr(path, follow_symlinks=False))"
 		cmd := exec.Command("python3", "-I", "-c", list, h.path("/etc/nomad.d"), h.path("/opt"))
 		cmd.Dir = h.root
 		output, err := cmd.CombinedOutput()
-		if want := h.path("/opt/nomad/data/client/client-id") + " 65534 65533 []\n"; err != nil || string(output) != want {
-			t.Fatalf("%s: %v\n%s\nwant only the state's own\n%s", when, err, output, want)
+		if err != nil || string(output) != "" {
+			t.Fatalf("%s these are not root's alone: %v\n%s", when, err, output)
 		}
 	}
 	if output, code, _ := h.run("upgrade-nomad"); code != 0 {
@@ -706,7 +768,7 @@ func TestHostUpdatesTakesNomadsFilesBackAsRoot(t *testing.T) {
 	// A default ACL shows in no mode, and gives away what root puts there later.
 	giveACL("/opt/nomad/data", "default")
 	output, _, _ = h.run("check")
-	wantHostUpdates(t, output, 1, 1, "attention  someone other than root can change /opt/nomad/data, which Nomad uses as root: ")
+	wantHostUpdates(t, output, 1, 1, "attention  someone other than root can change /opt/nomad/data, and root uses it: ")
 	if strings.Count(output, "someone other than root") != 1 {
 		t.Fatal(output)
 	}
@@ -792,7 +854,47 @@ func TestHostUpdatesUpgradeRefusesBeforeItChangesAnything(t *testing.T) {
 			if err := os.Symlink("/srv/tls", h.path("/etc/nomad.d/tls/more")); err != nil {
 				h.t.Fatal(err)
 			}
-		}, "/etc/nomad.d/tls/more is not a file or a folder, and Nomad uses it as root; remove it, or put a file there", nil},
+		}, "/etc/nomad.d/tls/more is not a file or a folder, and root uses it; put the file or folder itself there, or remove it if nothing needs it", nil},
+		{"Nomad's state leads elsewhere", func(h *updatesHost) {
+			_ = os.Rename(h.path("/opt/nomad/data/server/raft"), h.path("/opt/raft"))
+			h.link("/opt/nomad/data/server/raft", "../../../raft")
+		}, "/opt/nomad/data/server/raft is not a file or a folder, and root uses it; put the file or folder itself there, or remove it if nothing needs it\n", nil},
+		{"a socket is in Nomad's state", func(h *updatesHost) {
+			if err := syscall.Mkfifo(h.path("/opt/nomad/data/client/pipe"), 0o600); err != nil {
+				h.t.Fatal(err)
+			}
+		}, "/opt/nomad/data/client/pipe is not a file or a folder, and root uses it; put the file or folder itself there, or remove it if nothing needs it\n", nil},
+		{"Nomad keeps its state elsewhere", func(h *updatesHost) { h.nomadRuns("1235", "/usr/bin/nomad", "/srv/nomad/data") },
+			"Nomad 2.0.0 does not pass the proof that Nomad 2.1.1 must pass after the upgrade: Nomad keeps no state in /opt/nomad/data/server, the place that a backup takes it from and a rollback puts it back: " +
+				"its configuration must say data_dir = \"/opt/nomad/data\", with the server and the client enabled\n", nil},
+		{"Nomad is a server only", func(h *updatesHost) { h.link("/proc/1234/fd/4", "/dev/null") }, "Nomad keeps no state in /opt/nomad/data/client, ", nil},
+		{"Nomad's state is in a folder with a like name", func(h *updatesHost) { h.link("/proc/1234/fd/3", "/opt/nomad/data/server2/raft.db") }, "Nomad keeps no state in /opt/nomad/data/server, ", nil},
+		{"Nomad is the program of an older start", func(h *updatesHost) { h.link("/proc/1234/exe", "/usr/bin/nomad (deleted)") },
+			"after the upgrade: Nomad still runs a copy of /usr/bin/nomad that was replaced; restart it: sudo systemctl restart nomad\n", nil},
+		{"nomad.service starts a script", func(h *updatesHost) { h.link("/proc/1234/exe", "/opt/nomad/real\nnomad") },
+			"after the upgrade: nomad.service starts /usr/bin/nomad, but the program that runs is '/opt/nomad/real\\nnomad'\n", nil},
+		{"Nomad ends", func(h *updatesHost) { h.write("/fake/units/nomad.service/MainPID", "0\n", 0o644) }, "after the upgrade: Nomad did not keep running\n", nil},
+		{"a file of Nomad's configuration is mounted", func(h *updatesHost) { h.mounts("/etc/nomad.d/nomad env") },
+			"/etc/nomad.d/nomad env is a mount point, so it cannot be replaced; unmount it, and put what it holds there\n", nil},
+		{"a part of Nomad's state is mounted", func(h *updatesHost) { h.mounts("/opt/nomad/data/server/raft") }, "/opt/nomad/data/server/raft is a mount point, ", nil},
+		{"Nomad's client state is mounted", func(h *updatesHost) { h.mounts("/opt/nomad/data/client") }, "/opt/nomad/data/client is a mount point, ", nil},
+		{"Nomad's program is mounted", func(h *updatesHost) { h.mounts("/usr/bin/nomad") }, "/usr/bin/nomad is a mount point, ", nil},
+		{"Nomad's unit is mounted", func(h *updatesHost) { h.mounts("/usr/lib/systemd/system/nomad.service") }, "/usr/lib/systemd/system/nomad.service is a mount point, ", nil},
+		{"the pinned program's folder is a link", func(h *updatesHost) {
+			_ = os.MkdirAll(h.path("/usr/local"), 0o755)
+			h.link("/usr/local/bin", "../bin")
+		}, "/usr/local/bin is not a folder, and root uses it; put the folder itself there\n", nil},
+		{"the unit's folder is a link", func(h *updatesHost) {
+			_ = os.MkdirAll(h.path("/srv/system"), 0o755)
+			h.link("/etc/systemd", "../srv")
+		}, "/etc/systemd is not a folder, and root uses it; put the folder itself there\n", nil},
+		{"a folder is at the pinned program's place", func(h *updatesHost) { _ = os.MkdirAll(h.path("/usr/local/bin/nomad"), 0o755) },
+			"/usr/local/bin/nomad is a folder, where a file belongs; move it away\n", nil},
+		{"another program is at the pinned program's place", func(h *updatesHost) { h.write("/usr/local/bin/nomad", "theirs", 0o755) },
+			"/usr/local/bin/nomad is there, but nomad.service does not start it, and the upgrade would replace it; move it away\n", nil},
+		{"links lead in a circle", func(h *updatesHost) { h.link("/usr/bin/nomad", "nomad") }, "/usr/bin/nomad leads through too many links\n", nil},
+		{"dpkg was cut off", func(h *updatesHost) { h.write("/var/lib/dpkg/updates/0001", "", 0o644) },
+			"dpkg was cut off, or works now, so apt and the daily security updates may refuse to run: sudo dpkg --configure -a finishes its work\n", updatesHostProof},
 		{"ES does not answer JSON", func(h *updatesHost) { h.write("/fake/health", "bad\ngateway", 0o644) }, "ES is not ready: bad gateway 200\n", nil},
 		{"Nomad is stopped", func(h *updatesHost) { h.write("/fake/units/nomad.service/ActiveState", "failed\n", 0o644) }, "Nomad and Docker must run before the upgrade", nil},
 		{"Docker is stopped", func(h *updatesHost) { h.write("/fake/units/docker.service/ActiveState", "inactive\n", 0o644) }, "Nomad and Docker must run before the upgrade", nil},
@@ -1065,8 +1167,8 @@ func TestHostUpdatesOnAHostWithoutES(t *testing.T) {
 	h.wantLog(log, append([]string{"systemctl stop nomad"}, restart...)...)
 	h.replaced("docker", "10", replacedLibrary, "/usr/bin/dockerd")
 	output, code, log = h.run("run-window")
-	wantHostUpdates(t, output, code, 0, "restarted docker")
-	h.wantLog(log, "systemctl restart docker")
+	wantHostUpdates(t, output, code, 0, "restarted docker, restarted nomad\n")
+	h.wantLog(log, "systemctl restart docker", "systemctl restart nomad")
 }
 
 // Without ES's tokens there is no proof that would notice a Nomad that ends
@@ -1439,7 +1541,7 @@ watch(os, "sync", lambda: "sync")
 watch(os, "fsync", lambda fd: "fsync " + short(os.readlink("/proc/self/fd/%d" % fd) if os.path.isdir("/proc/self/fd") else "?") + (" before its data" if os.fstat(fd).st_size == 0 else ""))
 watch(os, "rename", lambda source, target: "rename " + short(target))
 watch(os, "unlink", lambda path: "unlink " + short(path))
-watch(tool, "copy", lambda source, target: "copy " + short(target))
+watch(tool, "copy", lambda source, target, within=None: "" if within else "copy " + short(target))
 watch(tool, "systemctl", lambda *args, **kwargs: "systemctl " + " ".join(args) if args[0] != "show" else "")
 code = tool.main(["--host-root", sys.argv[2], *sys.argv[3:]])
 for step in steps:
@@ -1545,9 +1647,9 @@ func TestHostUpdatesTakesNoLinkInNomadsFolders(t *testing.T) {
 	}
 	h.write("/home/alice/z.hcl", "name = \"theirs\"\n", 0o666)
 	for _, test := range []struct{ link, want string }{
-		{"/etc/nomad.d/z.hcl", "/etc/nomad.d/z.hcl is not a file or a folder, and Nomad uses it as root; remove it, or put a file there\n"},
-		{"/opt/nomad/data", "/opt/nomad/data is not a folder, and Nomad uses it as root; put a folder there\n"},
-		{"/opt/nomad/data/client", "/opt/nomad/data/client is not a folder, and Nomad uses it as root; put a folder there\n"},
+		{"/etc/nomad.d/z.hcl", "/etc/nomad.d/z.hcl is not a file or a folder, and root uses it; put the file or folder itself there, or remove it if nothing needs it\n"},
+		{"/opt/nomad/data", "/opt/nomad/data is not a folder, and root uses it; put the folder itself there\n"},
+		{"/opt/nomad/data/client", "/opt/nomad/data/client is not a folder, and root uses it; put the folder itself there\n"},
 	} {
 		_ = os.Rename(h.path(test.link), h.path("/away"))
 		if err := os.Symlink(h.path("/home/alice/z.hcl"), h.path(test.link)); err != nil {
@@ -1564,8 +1666,8 @@ func TestHostUpdatesTakesNoLinkInNomadsFolders(t *testing.T) {
 	h.write("/home/alice/z.hcl", "name = \"theirs\"\n", 0o666)
 	h.write("/fake/on/stop-nomad.service", "#!/bin/bash\nln -s '"+h.path("/home/alice/z.hcl")+"' '"+h.path("/etc/nomad.d/z.hcl")+"'\nmkfifo '"+h.path("/etc/nomad.d/tls/pipe")+"'\n", 0o755)
 	output, code, _ := h.run("upgrade-nomad")
-	wantHostUpdates(t, output, code, 0, "\n/etc/nomad.d/tls/pipe is not a file or a folder, and Nomad uses it as root; it is removed\n",
-		"\n/etc/nomad.d/z.hcl is not a file or a folder, and Nomad uses it as root; it is removed\n")
+	wantHostUpdates(t, output, code, 0, "\n/etc/nomad.d/tls/pipe is not a file or a folder, and root uses it; it is removed\n",
+		"\n/etc/nomad.d/z.hcl is not a file or a folder, and root uses it; it is removed\n")
 	if h.exists("/etc/nomad.d/z.hcl") || h.exists("/etc/nomad.d/tls/pipe") || h.read("/home/alice/z.hcl") != "name = \"theirs\"\n" {
 		t.Fatal("the link or the pipe is still there, or the upgrade wrote through the link")
 	}
@@ -1946,9 +2048,9 @@ func TestHostUpdatesInstallsTheWindowOnlyWhereRootAloneCanWrite(t *testing.T) {
 				h.write(windowStamp, "", 0o644)
 				before := h.files()
 				output, code, log := h.run("install-window")
-				want := folder + " is not a folder, and the window runs a program from below it as root; put a folder there\n"
+				want := folder + " is not a folder, and root uses it; put the folder itself there\n"
 				if mode != 0 {
-					want = "someone other than root can change " + folder + ", and the window runs a program from below it as root: sudo chown root:root " + folder + " && sudo chmod go-w " + folder + "\n"
+					want = "someone other than root can change " + folder + ", and root uses it: run take-back, which makes it root's alone\n"
 				}
 				wantHostUpdates(t, output, code, 1, "refused, nothing was changed: "+want)
 				h.wantLog(log)
@@ -2002,12 +2104,12 @@ for my $unit (@ARGV[1..$#ARGV]) { my @hit = map { $nrconf{override_rc}{$_} } gre
 
 // replaced makes the unit's process run files that an update replaced.
 func (h *updatesHost) replaced(unit, pid string, maps string, exe string) {
+	if unit == "nomad" {
+		h.nomadRuns(pid, exe, "/opt/nomad/data")
+	}
 	h.write("/fake/units/"+unit+".service/MainPID", pid+"\n", 0o644)
 	h.write("/proc/"+pid+"/maps", maps, 0o444)
-	_ = os.Remove(h.path("/proc/" + pid + "/exe"))
-	if err := os.Symlink(exe, h.path("/proc/"+pid+"/exe")); err != nil {
-		h.t.Fatal(err)
-	}
+	h.link("/proc/"+pid+"/exe", exe)
 }
 
 const (
@@ -2035,7 +2137,7 @@ func TestHostUpdatesRunWindow(t *testing.T) {
 		{"a run is in progress and nothing to do", func(h *updatesHost) { h.write("/fake/containers", `[{"Id": "1", "Names": ["/run-1"]}]`, 0o644) }, 0, "nothing to do", proof, "nothing to do"},
 		{"Docker runs a replaced library", func(h *updatesHost) { h.replaced("docker", "10", currentMaps+replacedLibrary, "/usr/bin/dockerd") }, 0,
 			"restarting docker, which runs files that an update replaced: /usr/lib/x86_64-linux-gnu/libc.so.6",
-			[]string{"systemctl stop es", "systemctl restart docker", "nomad_acl placement", "systemctl start es"}, "restarted docker, restarted es"},
+			[]string{"systemctl stop es", "systemctl restart docker", "systemctl restart nomad", "nomad_acl placement", "systemctl start es"}, "restarted docker, restarted nomad, restarted es"},
 		{"all three run replaced files", func(h *updatesHost) {
 			h.replaced("nomad", "10", currentMaps, "/usr/bin/nomad (deleted)")
 			h.replaced("docker", "11", replacedLibrary, "/usr/bin/dockerd")
@@ -2099,17 +2201,17 @@ func TestHostUpdatesRunWindow(t *testing.T) {
 		{"no job can be placed after it", func(h *updatesHost) {
 			h.replaced("docker", "10", replacedLibrary, "/usr/bin/dockerd")
 			h.write("/fake/fails/nomad_acl-placement", "places nothing", 0o644)
-		}, 1, "places nothing", []string{"systemctl stop es", "systemctl restart docker", "nomad_acl placement", "systemctl start es"}, ""},
+		}, 1, "places nothing", []string{"systemctl stop es", "systemctl restart docker", "systemctl restart nomad", "nomad_acl placement", "systemctl start es"}, ""},
 		{"no job can be placed after it, and ES does not start again", func(h *updatesHost) {
 			h.replaced("docker", "10", replacedLibrary, "/usr/bin/dockerd")
 			h.write("/fake/fails/nomad_acl-placement", "places nothing", 0o644)
 			h.write("/fake/fails/start-es.service", "start limit hit", 0o644)
 		}, 1, "places nothing; then /usr/bin/systemctl start es failed: start limit hit\nhost updates: this run stopped es: it is inactive; start it with: sudo systemctl start es\n",
-			[]string{"systemctl stop es", "systemctl restart docker", "nomad_acl placement", "systemctl start es"}, ""},
+			[]string{"systemctl stop es", "systemctl restart docker", "systemctl restart nomad", "nomad_acl placement", "systemctl start es"}, ""},
 		{"ES is stopped", func(h *updatesHost) {
 			h.replaced("docker", "10", replacedLibrary, "/usr/bin/dockerd")
 			h.write("/fake/units/es.service/ActiveState", "inactive\n", 0o644)
-		}, 1, "failed: restarted docker, but es is inactive; start it with: sudo systemctl start es\n", []string{"systemctl restart docker", "nomad_acl placement"}, ""},
+		}, 1, "failed: restarted docker, restarted nomad, but es is inactive; start it with: sudo systemctl start es\n", []string{"systemctl restart docker", "systemctl restart nomad", "nomad_acl placement"}, ""},
 		{"ES is stopped and nothing to do", func(h *updatesHost) { h.write("/fake/units/es.service/ActiveState", "failed\n", 0o644) },
 			1, "failed: nothing to do, but es is failed; start it with: sudo systemctl start es\n", proof, ""},
 		{"ES does not come up and nothing to do", func(h *updatesHost) { h.write("/fake/units/es.service/ActiveState", "activating\n", 0o644) },
@@ -2121,7 +2223,7 @@ func TestHostUpdatesRunWindow(t *testing.T) {
 		{"ES ran but was not ready before", func(h *updatesHost) {
 			h.replaced("docker", "10", replacedLibrary, "/usr/bin/dockerd")
 			h.write("/fake/health", `{"status": "unhealthy", "ready": false}`, 0o644)
-		}, 1, `failed: ES is not ready: {"status": "unhealthy", "ready": false} 200 (after 1 s)` + "\n", []string{"systemctl stop es", "systemctl restart docker", "nomad_acl placement", "systemctl start es"}, ""},
+		}, 1, `failed: ES is not ready: {"status": "unhealthy", "ready": false} 200 (after 1 s)` + "\n", []string{"systemctl stop es", "systemctl restart docker", "systemctl restart nomad", "nomad_acl placement", "systemctl start es"}, ""},
 		{"Nomad is stopped", func(h *updatesHost) {
 			h.replaced("docker", "10", replacedLibrary, "/usr/bin/dockerd")
 			h.write("/fake/units/nomad.service/ActiveState", "inactive\n", 0o644)
@@ -2185,7 +2287,7 @@ func TestHostUpdatesTheNextWindowFinishesOneThatWasKilled(t *testing.T) {
 			[]string{"systemctl start containerd", "systemctl start docker", "systemctl start nomad", "nomad_acl placement", "systemctl start es"}, ""},
 		{"during a restart, with work left", "restart-containerd.service",
 			[]string{"systemctl stop es", "unattended-upgrade -v (APT_CONFIG unset)", "systemctl restart containerd"},
-			[]string{"systemctl start containerd", "systemctl start docker", "systemctl start nomad", "systemctl restart docker", "nomad_acl placement", "systemctl start es"}, ", restarted docker, restarted es"},
+			[]string{"systemctl start containerd", "systemctl start docker", "systemctl start nomad", "systemctl restart docker", "systemctl restart nomad", "nomad_acl placement", "systemctl start es"}, ", restarted docker, restarted nomad, restarted es"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -2256,7 +2358,7 @@ func TestHostUpdatesTheNextWindowStartsOnlyWhatRan(t *testing.T) {
 	h.replaced("docker", "10", replacedLibrary, "/usr/bin/dockerd")
 	h.write("/fake/on/start-es.service", "#!/bin/bash\necho failed >'"+h.path("/fake/units/nomad.service/ActiveState")+"'\n", 0o755)
 	output, code, _ = h.run("run-window")
-	wantHostUpdates(t, output, code, 1, "failed: restarted docker, restarted es, but nomad is failed; start it with: sudo systemctl start nomad\n")
+	wantHostUpdates(t, output, code, 1, "failed: restarted docker, restarted nomad, restarted es, but nomad is failed; start it with: sudo systemctl start nomad\n")
 	if h.exists(windowRecord) {
 		t.Fatal("the window counts as a success although Nomad is down")
 	}
@@ -2332,7 +2434,7 @@ func TestHostUpdatesWindowKnowsHowESRan(t *testing.T) {
 		name, noted, state, ready, want string
 		code                            int
 	}{
-		{"it ran and was not ready, and is down and then ready", "running", "inactive", "true", "restarted docker, restarted es\n", 0},
+		{"it ran and was not ready, and is down and then ready", "running", "inactive", "true", "restarted docker, restarted nomad, restarted es\n", 0},
 		{"it ran and was not ready, and is not", "running", "inactive", "false", `failed: ES is not ready: {"status": "healthy", "ready": false} 200 (after 1 s)`, 1},
 		{"it did not run, and runs now but is not ready", "", "active", "false", `failed: ES is not ready: {"status": "healthy", "ready": false} 200 (after 1 s)`, 1},
 		{"it was ready, and is not", "ready", "active", "false", `failed: ES is not ready: {"status": "healthy", "ready": false} 200 (after 1 s)`, 1},
@@ -2370,7 +2472,7 @@ func TestHostUpdatesUpgradeKnowsHowESRan(t *testing.T) {
 // asks again, but a token that Nomad does not know stays a reason to refuse.
 func TestHostUpdatesWindowAsksAStartingNomadAgain(t *testing.T) {
 	t.Parallel()
-	for answer, want := range map[string]string{"[]": "restarted docker, restarted es\n",
+	for answer, want := range map[string]string{"[]": "restarted docker, restarted nomad, restarted es\n",
 		"Permission denied": "it is unknown whether a run is finished, because Nomad did not say: its list of ES's allocations is 'Permission denied'\n"} {
 		h := newUpdatesHost(t)
 		h.write(unfinishedNote, `{"command": "run-window", "since": "2026-12-27T04:00:00-05:00", "es": "ready", "running": ["nomad"]}`, 0o600)
@@ -2465,17 +2567,17 @@ func TestHostUpdatesCheck(t *testing.T) {
 			h.write("/etc/systemd/system/nomad.service", h.read("/etc/systemd/system/nomad.service")+"# local\n", 0o644)
 		}, "attention  Nomad 2.1.1 (/usr/local/bin/nomad); upgrade-nomad moves it to the pinned 2.1.1", false},
 		{"another account may change Nomad's configuration", func(h *updatesHost) { _ = os.Chmod(h.path("/etc/nomad.d/nomad.env"), 0o664) },
-			"attention  someone other than root can change /etc/nomad.d/nomad.env, which Nomad uses as root: sudo chown -R root:root /etc/nomad.d && sudo chmod -R go-w /etc/nomad.d", false},
+			"attention  someone other than root can change /etc/nomad.d/nomad.env, and root uses it: run take-back, which makes it root's alone", false},
 		{"another account may change Nomad's data folder", func(h *updatesHost) { _ = os.Chmod(h.path("/opt/nomad/data"), 0o702) },
-			"attention  someone other than root can change /opt/nomad/data, which Nomad uses as root: sudo chown root:root /opt/nomad/data && sudo chmod go-w /opt/nomad/data", false},
+			"attention  someone other than root can change /opt/nomad/data, and root uses it: run take-back, which makes it root's alone", false},
 		{"a link in Nomad's configuration", func(h *updatesHost) {
 			h.write("/srv/open", "", 0o666)
 			_ = os.Symlink("../../srv/open", h.path("/etc/nomad.d/li\nnk.hcl"))
-		}, `attention  '/etc/nomad.d/li\nnk.hcl' is not a file or a folder, and Nomad uses it as root; remove it, or put a file there`, false},
+		}, `attention  '/etc/nomad.d/li\nnk.hcl' is not a file or a folder, and root uses it; put the file or folder itself there, or remove it if nothing needs it`, false},
 		{"a link where Nomad's state belongs", func(h *updatesHost) {
 			_ = os.Rename(h.path("/opt/nomad/data/server"), h.path("/opt/server"))
 			_ = os.Symlink("../../server", h.path("/opt/nomad/data/server"))
-		}, "attention  /opt/nomad/data/server is not a folder, and Nomad uses it as root; put a folder there", false},
+		}, "attention  /opt/nomad/data/server is not a folder, and root uses it; put the folder itself there", false},
 		{"Nomad is down", func(h *updatesHost) { h.write("/fake/units/nomad.service/ActiveState", "failed\n", 0o644) },
 			"attention  nomad is failed; start it with: sudo systemctl start nomad", false},
 		{"Docker is down", func(h *updatesHost) { h.write("/fake/units/docker.service/ActiveState", "inactive\n", 0o644) },
@@ -2507,12 +2609,12 @@ func TestHostUpdatesCheck(t *testing.T) {
 			for _, name := range []string{"a\nok         all is well.hcl", "b; reboot #.hcl", "c", "c\u00e9", "d", "e"} {
 				h.write("/etc/nomad.d/"+name, "", 0o666)
 			}
-		}, `attention  someone other than root can change '/etc/nomad.d/a\nok         all is well.hcl', /etc/nomad.d/b; reboot #.hcl, /etc/nomad.d/c, '/etc/nomad.d/c\xe9', /etc/nomad.d/d and 1 more, which Nomad uses as root: sudo chown -R root:root /etc/nomad.d && sudo chmod -R go-w /etc/nomad.d`, false},
+		}, `attention  someone other than root can change '/etc/nomad.d/a\nok         all is well.hcl', /etc/nomad.d/b; reboot #.hcl, /etc/nomad.d/c, '/etc/nomad.d/c\xe9', /etc/nomad.d/d and 1 more, and root uses it: run take-back, which makes it root's alone`, false},
 		{"a window did not end", func(h *updatesHost) {
 			h.write(unfinishedNote, `{"command": "run-window", "since": "2026-12-27T04:00:00-05:00", "es": "ready", "running": []}`, 0o600)
 		}, "attention  run-window of 2026-12-27T04:00:00-05:00 did not bring back what it stopped, or its proof failed: run-window finishes it", false},
 		{"the window's folder is open", func(h *updatesHost) { _ = os.Chmod(h.path("/usr/local/libexec"), 0o777) },
-			"attention  someone other than root can change /usr/local/libexec, and the window runs a program from below it as root: sudo chown root:root /usr/local/libexec && sudo chmod go-w /usr/local/libexec", false},
+			"attention  someone other than root can change /usr/local/libexec, and root uses it: run take-back, which makes it root's alone", false},
 		{"the package is back", func(h *updatesHost) { h.write("/fake/packages/nomad", "2.1.1-1", 0o644) },
 			"attention  Nomad 2.1.1 (/usr/local/bin/nomad); upgrade-nomad moves it to the pinned 2.1.1", false},
 		{"a window file differs", func(h *updatesHost) { h.write(dailyHoldFile, "", 0o644) },

@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -89,8 +90,20 @@ def host_change(args):
             if args[1] == "start" and state(names[0]) == "active":
                 return ""
             write(f"/fake/units/{names[0]}/ActiveState", "inactive" if args[1] in ("stop", "disable") else "active")
-            if args[1] in ("stop", "restart"):
+            if args[1] != "enable":
                 write(f"/fake/units/{names[0]}/MainPID", "0")
+            if args[1] in ("start", "restart"):
+                # In the clock of systemd, now is far away, so each start is a recent one.
+                count = int(text("/fake/starts", "0")) + 1
+                write("/fake/starts", str(count))
+                write(f"/fake/units/{names[0]}/ExecMainStartTimestampMonotonic", str(10**15 + count * 10**6))
+            if args[1] in ("start", "restart") and names[0] == "nomad.service":
+                data = "".join(re.findall(r'^data_dir = "(.*)"$', text("/etc/nomad.d/nomad.hcl"), re.M))
+                write(f"/fake/units/{names[0]}/MainPID", str(4242 + count))
+                write(f"/proc/{4242 + count}/maps", "")
+                os.makedirs(f"{root}/proc/{4242 + count}/fd")
+                for name, target in ("exe", program), ("fd/3", f"{data}/server/raft/raft.db"), ("fd/4", f"{data}/client/state.db"):
+                    os.symlink(target, f"{root}/proc/{4242 + count}/{name}")
     elif args[1:] == ("--purge", "nomad"):
         for name in ("/fake/packages/nomad", "/usr/bin/nomad", "/usr/lib/systemd/system/nomad.service", "/etc/nomad.d/nomad.hcl", "/etc/nomad.d/nomad.env"):
             if os.path.exists(root + name):
@@ -268,8 +281,10 @@ for number in range(1, total + 1):
     if checked not in (0, 1) or "host updates: " in report or "update window" not in report:
         problems.append("check does not get to its end: " + report)
     way = re.search(r"rollback-nomad (--backup-dir) (\S+)$", report, re.M)
-    if way or "run-window finishes it" in report:
-        advice = ["rollback-nomad", *way.groups()] if way else ["run-window"]
+    if what == "take-back" and "run take-back" not in report and {name: data for name, data in files(work).items() if not name.endswith(tool.NEW)} != after:
+        problems.append("check does not say that others can still change something: " + report)
+    if way or "run-window finishes it" in report or what == "take-back":
+        advice = ["rollback-nomad", *way.groups()] if way else ["run-window"] if what != "take-back" else [what]
         again, told, _ = run(work, 0, *advice)
         if again:
             problems.append(f"{advice[0]}, which check names, fails: {told}")
@@ -302,11 +317,34 @@ sys.exit(1 if wrong else 0)
 
 func TestHostUpdatesSurvivesAStopAtEveryStep(t *testing.T) {
 	t.Parallel()
-	for _, what := range []string{"upgrade-nomad", "rollback-nomad", "rollback-nomad after a kill", "run-window"} {
+	for _, what := range []string{"upgrade-nomad", "upgrade-nomad in place", "rollback-nomad", "rollback-nomad after a kill", "run-window", "take-back"} {
 		for _, mode := range []string{"killed", "failed"} {
 			t.Run(what+" "+mode, func(t *testing.T) {
 				t.Parallel()
 				h := newUpdatesHost(t)
+				if what == "upgrade-nomad in place" {
+					// The old release is where the pinned one goes, as at every later pin.
+					for _, name := range []string{"/fake/packages/nomad", "/usr/bin/nomad", "/usr/lib/systemd/system/nomad.service"} {
+						if err := os.Remove(h.path(name)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					h.write("/usr/local/bin/nomad", updatesHostNomad("2.0.0"), 0o755)
+					h.write("/etc/systemd/system/nomad.service", strings.Replace(packagedNomadUnit, "/usr/bin/", "/usr/local/bin/", 1), 0o644)
+					h.nomadRuns("1235", "/usr/local/bin/nomad", "/opt/nomad/data")
+				}
+				if what == "take-back" {
+					for _, command := range []string{"upgrade-nomad", "install-window"} {
+						if output, code, _ := h.run(command); code != 0 {
+							t.Fatal(output)
+						}
+					}
+					for _, name := range []string{"/usr/local/bin", "/usr/local/bin/nomad", "/etc/nomad.d", "/etc/nomad.d/nomad.env", windowLibexec, windowLibexec + "/nomad_acl.py", "/opt/nomad"} {
+						if err := os.Chmod(h.path(name), 0o777); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
 				if what == "run-window" {
 					h.write("/fake/packages/docker.io", "29.1", 0o644)
 					h.write("/fake/apt-simulation", "Inst docker.io [29.1] (29.2 Ubuntu)\n", 0o644)

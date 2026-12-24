@@ -94,6 +94,12 @@ curl() {
   [[ ! -e $ROOT/offline ]] || { echo "curl: no route" >&2; return 7; }
   echo zip >"$8"
 }
+find() {
+  # Whoever runs the test stands in for root, NOT_ROOTS is another account's,
+  # and the folders above ROOT are root's alone.
+  [[ "${*:2:2} ${*:5}" == "-prune -type -user 0 ! -perm -020 ! -perm -002" ]] || return 1
+  if [[ $1 != "$ROOT"/* ]]; then echo "$1"; elif [[ $1 != "$ROOT/${NOT_ROOTS:--}" ]]; then command find "${@:1:4}" "${@:7}"; fi
+}
 sha256sum() { [[ -f $1 ]] || return 1; echo "$DIGEST  $1"; }
 unzip() {
   [[ $1 == -q && -f $2 && $3 == nomad && $4 == -d ]] || return 1
@@ -223,7 +229,7 @@ func TestLinuxSetupInstallsNomadOnlyWhereThereIsNone(t *testing.T) {
 				}
 			}
 			functions := nomadReleaseBlock(t) + linuxSetupFunction(t, "install_nomad_release") +
-				"NOMAD_BINARY=\"$ROOT/local/nomad\"\nNOMAD_UNIT_PATH=\"$ROOT/nomad.service\"\nPATH=\"$ROOT/local:$PATH\"\n"
+				linuxSetupFunction(t, "nomad_binary_is_roots") + "NOMAD_BINARY=\"$ROOT/local/nomad\"\nNOMAD_UNIT_PATH=\"$ROOT/nomad.service\"\nPATH=\"$ROOT/local:$PATH\"\n"
 			output, err := setupHarness(t, root, functions, "umask 027\ninstall_nomad_release\necho went on\n", "MACHINE=x86_64", "DIGEST="+test.digest, "ARCHIVE_VERSION=2.1.1")
 			unit, _ := os.ReadFile(filepath.Join(root, "nomad.service"))
 			log, _ := os.ReadFile(filepath.Join(root, "log"))
@@ -260,6 +266,52 @@ func TestLinuxSetupInstallsNomadOnlyWhereThereIsNone(t *testing.T) {
 			for name, want := range map[string]os.FileMode{"local/nomad": 0o755, "nomad.service": 0o644} {
 				if info, err := os.Stat(filepath.Join(root, name)); err != nil || info.Mode().Perm() != want {
 					t.Fatalf("%s: %v %v, want mode %o", name, info, err, want)
+				}
+			}
+		})
+	}
+}
+
+// Root runs the pinned program, so the setup neither keeps nor writes one that
+// someone else could change.
+func TestLinuxSetupInstallsNomadOnlyWhereOnlyRootCanChangeIt(t *testing.T) {
+	const (
+		file   = "Remove it (sudo rm PATH)"
+		folder = "Put a folder there that only root can change (sudo chown root:root PATH && sudo chmod go-w PATH)"
+	)
+	for name, test := range map[string]struct{ setup, path, notRoots, advice string }{
+		"a folder that a group can change":     {"chmod 775 local", "local", "", folder},
+		"a folder that everyone can change":    {"chmod 757 local", "local", "", folder},
+		"another account's folder":             {":", "local", "local", folder},
+		"another account's folder, no program": {"rm local/nomad", "local", "local", folder},
+		"a link for the folder":                {"mv local there; ln -s there local", "local", "", folder},
+		"a file for the folder":                {"rm -r local; echo >local", "local", "", folder},
+		"an open folder above":                 {"mkdir usr; mv local usr/local; chmod 777 usr", "usr", "", folder},
+		"a program that a group can change":    {"chmod 775 local/nomad", "local/nomad", "", file},
+		"a program that everyone can change":   {"chmod 757 local/nomad", "local/nomad", "", file},
+		"another account's program":            {":", "local/nomad", "local/nomad", file},
+		"a link for the program":               {"mv local/nomad there; ln -s ../there local/nomad", "local/nomad", "", file},
+		"a link to nowhere for the program":    {"ln -sf /nowhere local/nomad", "local/nomad", "", file},
+		"a folder for the program":             {"rm local/nomad; mkdir local/nomad", "local/nomad", "", file},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			binary := "$ROOT/local/nomad"
+			if test.path == "usr" {
+				binary = "$ROOT/usr/local/nomad"
+			}
+			functions := nomadReleaseBlock(t) + linuxSetupFunction(t, "install_nomad_release") + linuxSetupFunction(t, "nomad_binary_is_roots") +
+				"NOMAD_BINARY=\"" + binary + "\"\nNOMAD_UNIT_PATH=\"$ROOT/nomad.service\"\nPATH=\"${NOMAD_BINARY%/*}:$PATH\"\n" +
+				"umask 022\nmkdir local\nprintf '#!/bin/bash\\necho Nomad v2.1.1\\n' >local/nomad\nchmod 755 local local/nomad\n"
+			output, err := setupHarness(t, root, functions, test.setup+"\ninstall_nomad_release\necho went on\n", "MACHINE=x86_64", "DIGEST="+nomadAMD64Digest, "ARCHIVE_VERSION=2.1.1", "NOT_ROOTS="+test.notRoots)
+			path := filepath.Join(root, test.path)
+			want := "nomad: " + path + " is a link, or someone other than root can change it, and root runs " + strings.Replace(binary, "$ROOT", root, 1) + ". " + strings.ReplaceAll(test.advice, "PATH", path) + " and rerun this script.\n"
+			if err == nil || output != want {
+				t.Fatalf("%v\n%s\nwant\n%s", err, output, want)
+			}
+			for _, left := range []string{"log", "nomad.service"} {
+				if _, err := os.Lstat(filepath.Join(root, left)); err == nil {
+					t.Fatalf("the setup went on before it refused: %s", left)
 				}
 			}
 		})

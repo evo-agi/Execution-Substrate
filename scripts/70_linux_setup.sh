@@ -367,6 +367,25 @@ EOF
 }
 # END nomad_release
 
+# Root runs the Nomad at NOMAD_BINARY, so only root may be able to change the
+# file, or a folder above it. upgrade-nomad has the same rule.
+nomad_binary_is_roots() {
+  local path="${NOMAD_BINARY}"
+  local type="f"
+  local advice="Remove it (sudo rm ${path})"
+
+  while :; do
+    if [[ -e "${path}" || -L "${path}" ]] && [[ -z "$(find "${path}" -prune -type "${type}" -user 0 ! -perm -020 ! -perm -002)" ]]; then
+      echo "nomad: ${path} is a link, or someone other than root can change it, and root runs ${NOMAD_BINARY}. ${advice} and rerun this script." >&2
+      return 1
+    fi
+    [[ "${path}" != / ]] || return 0
+    path="$(dirname -- "${path}")"
+    type="d"
+    advice="Put a folder there that only root can change (sudo chown root:root ${path} && sudo chmod go-w ${path})"
+  done
+}
+
 # Install the pinned Nomad and its unit. A host that has another Nomad keeps
 # it and the setup stops: an upgrade needs a backup of Nomad's state, which
 # cannot go back to an older version.
@@ -374,6 +393,7 @@ install_nomad_release() {
   local installed
   local work
 
+  nomad_binary_is_roots || return 1
   if ! installed="$(command -v nomad)"; then
     echo "==> Installing Nomad ${NOMAD_RELEASE}"
     work="$(mktemp -d)"
