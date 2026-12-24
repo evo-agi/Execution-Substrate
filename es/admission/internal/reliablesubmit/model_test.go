@@ -216,7 +216,18 @@ func TestIdentityAndBindingRefsAreOpaqueAndFailClosed(t *testing.T) {
 	if _, err := rs.NewReceiptRef(nil); !errors.Is(err, rs.ErrInvalidReceiptRef) {
 		t.Fatalf("empty receipt ref error = %v", err)
 	}
-
+	one := []byte{0}
+	callerOne, callerOneErr := rs.NewCallerRef(one)
+	submitKeyOne, submitKeyOneErr := rs.NewSubmitKeyRef(one)
+	bindingOne, bindingOneErr := rs.NewPlanBinding(one)
+	runOne, runOneErr := rs.NewRunRef(one)
+	receiptOne, receiptOneErr := rs.NewReceiptRef(one)
+	requireModelTrue(t, callerOneErr == nil && submitKeyOneErr == nil && bindingOneErr == nil && runOneErr == nil && receiptOneErr == nil && callerOne.Valid() && submitKeyOne.Valid() && bindingOne.Valid() && runOne.Valid() && receiptOne.Valid(), "single-byte reference constructors failed")
+	zeroCaller, zeroKey, zeroBinding, zeroRun, zeroReceipt, zeroClaim := rs.CallerRef{}, rs.SubmitKeyRef{}, rs.PlanBinding{}, rs.RunRef{}, rs.ReceiptRef{}, rs.ClaimID{}
+	requireModelTrue(t, !zeroCaller.Valid() && !zeroKey.Valid() && !zeroBinding.Valid() && !zeroRun.Valid() && !zeroReceipt.Valid() && !zeroClaim.Valid(), "zero reference value reported valid")
+	requireModelTrue(t, !zeroCaller.Equal(zeroCaller) && !zeroKey.Equal(zeroKey) && !zeroBinding.Equal(zeroBinding) && !zeroRun.Equal(zeroRun) && !zeroReceipt.Equal(zeroReceipt) && !zeroClaim.Equal(zeroClaim), "zero reference value reported equal to itself")
+	var zeroPlan rs.BoundPlan
+	requireModelTrue(t, !zeroPlan.Valid() && !zeroPlan.Binding().Valid() && !zeroPlan.Witness().Valid() && !zeroPlan.EqualBinding(zeroBinding), "zero bound plan failed closed")
 	callerInput := []byte("caller-private-original")
 	submitKeyInput := []byte("submit-key-private-original")
 	bindingInput := []byte("plan-binding-private-original")
@@ -275,6 +286,12 @@ func TestIdentityAndBindingRefsAreOpaqueAndFailClosed(t *testing.T) {
 	if claim.Equal(otherClaim) {
 		t.Fatalf("claim equality matched a different submit key")
 	}
+	otherCaller := mustCallerRef(t, []byte("caller-private-other"))
+	requireModelTrue(t, !claim.Equal(mustClaimID(t, otherCaller, submitKey)), "claim equality matched a different caller")
+	_, noCallerErr := rs.NewClaimID(rs.CallerRef{}, submitKey)
+	_, noKeyErr := rs.NewClaimID(caller, rs.SubmitKeyRef{})
+	_, noRefsErr := rs.NewClaimID(rs.CallerRef{}, rs.SubmitKeyRef{})
+	requireModelTrue(t, errors.Is(noCallerErr, rs.ErrInvalidClaimID) && errors.Is(noKeyErr, rs.ErrInvalidClaimID) && errors.Is(noRefsErr, rs.ErrInvalidClaimID), "invalid claim errors = %v, %v, %v", noCallerErr, noKeyErr, noRefsErr)
 
 	for _, value := range []any{caller, submitKey, claim, binding, run, receipt} {
 		if _, ok := value.(fmt.Stringer); ok {
@@ -321,6 +338,13 @@ func TestModelErrorsDoNotExposePrivateReferenceValues(t *testing.T) {
 				t.Fatalf("error %q exposed private value %q", err.Error(), secret)
 			}
 		}
+	}
+}
+
+func requireModelTrue(t *testing.T, ok bool, format string, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Fatalf(format, args...)
 	}
 }
 
@@ -700,6 +724,7 @@ func TestExactReplayStoresImmutableValueSnapshot(t *testing.T) {
 
 func TestOpaqueReferencesDoNotLeakThroughFormattingOrMarshaling(t *testing.T) {
 	caller := mustCallerRef(t, []byte("sentinel-caller-private"))
+	requireModelTrue(t, fmt.Sprint(caller) == "CallerRef{opaque}" && fmt.Sprint(rs.CallerRef{}) == "CallerRef{invalid}", "reference formatting status wrong")
 	submitKey := mustSubmitKeyRef(t, []byte("sentinel-submit-key-private"))
 	claim := mustClaimID(t, caller, submitKey)
 	binding := mustPlanBinding(t, []byte("sentinel-binding-private"))
@@ -910,6 +935,22 @@ func TestEffectivePlanWitnessZeroValueAndCopiesInputs(t *testing.T) {
 	}
 }
 
+func TestEffectivePlanWitnessAndBoundPlanRejectInvalidCategoryOrParts(t *testing.T) {
+	fixture := newModelFixture(t)
+	witness := mustCompleteWitness(t)
+	for _, category := range []rs.EffectivePlanCategory{0, rs.EffectivePlanCategoryAuthorityHandoffApplicability + 1} {
+		_, resolvedErr := rs.ResolvedCategory(category)
+		_, inapplicableErr := rs.ExplicitlyInapplicableCategory(category)
+		_, witnessErr := witness.Resolution(category)
+		requireModelTrue(t, errors.Is(resolvedErr, rs.ErrInvalidEffectivePlanCategory) && errors.Is(inapplicableErr, rs.ErrInvalidEffectivePlanCategory) && errors.Is(witnessErr, rs.ErrInvalidEffectivePlanWitness), "invalid category %d errors = %v, %v, %v", category, resolvedErr, inapplicableErr, witnessErr)
+	}
+	_, noBindingErr := rs.NewBoundPlan(rs.PlanBinding{}, witness)
+	_, noWitnessErr := rs.NewBoundPlan(fixture.binding, rs.EffectivePlanWitness{})
+	requireModelTrue(t, errors.Is(noBindingErr, rs.ErrInvalidBoundPlan) && errors.Is(noWitnessErr, rs.ErrInvalidBoundPlan), "invalid bound plan errors = %v, %v", noBindingErr, noWitnessErr)
+	plan, err := rs.NewBoundPlan(fixture.binding, witness)
+	requireModelTrue(t, err == nil && plan.Valid() && plan.Binding().Equal(fixture.binding) && plan.Witness().Valid() && plan.EqualBinding(fixture.binding) && !plan.EqualBinding(fixture.otherBind), "valid bound plan lost binding, witness, or equality: %v", err)
+}
+
 func TestPhaseZeroValuesFailClosed(t *testing.T) {
 	for _, phase := range []rs.ClaimPhase{
 		rs.PendingBeforeAssignment{},
@@ -952,17 +993,21 @@ func TestPhaseZeroValuesFailClosed(t *testing.T) {
 	for _, decision := range []struct {
 		name  string
 		valid bool
+		kind  rs.Kind
 	}{
-		{name: fmt.Sprint(rs.RecoveredAccepted{}), valid: rs.RecoveredAccepted{}.Valid()},
-		{name: fmt.Sprint(rs.ExactReplay{}), valid: rs.ExactReplay{}.Valid()},
-		{name: fmt.Sprint(rs.Conflict{}), valid: rs.Conflict{}.Valid()},
-		{name: fmt.Sprint(rs.Unauthorized{}), valid: rs.Unauthorized{}.Valid()},
-		{name: fmt.Sprint(rs.ExpiredUnavailable{}), valid: rs.ExpiredUnavailable{}.Valid()},
+		{name: fmt.Sprint(rs.RecoveredAccepted{}), valid: rs.RecoveredAccepted{}.Valid(), kind: rs.RecoveredAccepted{}.Kind()},
+		{name: fmt.Sprint(rs.ExactReplay{}), valid: rs.ExactReplay{}.Valid(), kind: rs.ExactReplay{}.Kind()},
+		{name: fmt.Sprint(rs.Conflict{}), valid: rs.Conflict{}.Valid(), kind: rs.Conflict{}.Kind()},
+		{name: fmt.Sprint(rs.Unauthorized{}), valid: rs.Unauthorized{}.Valid(), kind: rs.Unauthorized{}.Kind()},
+		{name: fmt.Sprint(rs.ExpiredUnavailable{}), valid: rs.ExpiredUnavailable{}.Valid(), kind: rs.ExpiredUnavailable{}.Kind()},
 	} {
-		if decision.valid {
-			t.Fatalf("%s zero decision should be invalid", decision.name)
-		}
+		requireModelTrue(t, !decision.valid && decision.kind == rs.KindInvalid, "%s zero decision should be invalid with invalid kind", decision.name)
 	}
+	var zeroRecovered rs.RecoveredAccepted
+	_, recoveredClaim := zeroRecovered.ClaimID()
+	_, recoveredRun := zeroRecovered.AssignedRunRef()
+	_, recoveredReceipt := zeroRecovered.ReceiptRef()
+	requireModelTrue(t, !zeroRecovered.HasAssignedRunRef() && !zeroRecovered.AcceptedSubmissionReferenceAvailable() && zeroRecovered.SameCallerRunRefDisclosure() == rs.RunRefDisclosureForbidden && !recoveredClaim && !recoveredRun && !recoveredReceipt, "zero recovered accepted decision failed closed")
 }
 
 func TestAssignmentRunIdentityAndLocalSnapshotLimitation(t *testing.T) {
@@ -1023,6 +1068,7 @@ func TestAssignmentRunIdentityAndLocalSnapshotLimitation(t *testing.T) {
 	if err := rs.ValidateRunAssignment(assigned, fixture.otherRun); !errors.Is(err, rs.ErrRunAssignmentMismatch) {
 		t.Fatalf("different run reassignment error = %v", err)
 	}
+	requireModelTrue(t, errors.Is(rs.ValidateRunAssignment(assigned, rs.RunRef{}), rs.ErrInvalidPhase) && errors.Is(rs.ValidatePlanBinding(assigned, rs.PlanBinding{}), rs.ErrInvalidPhase), "empty run or binding validation failed")
 
 	secondAssigned := mustAssigned(t, pending, fixture.otherRun)
 	secondRun, ok := secondAssigned.AssignedRunRef()
@@ -1069,6 +1115,9 @@ func TestPendingAmbiguousAcceptedRecoveredAndNotAcceptedPhases(t *testing.T) {
 	if _, err := rs.NewAccepted(assigned, rs.ReceiptRef{}); !errors.Is(err, rs.ErrInvalidPhase) {
 		t.Fatalf("accepted without receipt error = %v", err)
 	}
+	_, pendingAfterErr := rs.NewPendingAfterAssignment(rs.EffectCapableAssigned{})
+	_, ambiguousAfterErr := rs.NewAmbiguousAfterAssignment(rs.EffectCapableAssigned{})
+	requireModelTrue(t, errors.Is(pendingAfterErr, rs.ErrInvalidPhase) && errors.Is(ambiguousAfterErr, rs.ErrInvalidPhase), "invalid after-assignment constructors: %v, %v", pendingAfterErr, ambiguousAfterErr)
 	accepted := mustAccepted(t, pendingAfter, fixture.receipt)
 	if accepted.Kind() != rs.KindAccepted {
 		t.Fatalf("accepted kind = %v", accepted.Kind())
@@ -1076,6 +1125,7 @@ func TestPendingAmbiguousAcceptedRecoveredAndNotAcceptedPhases(t *testing.T) {
 	if !accepted.AcceptedSubmissionReferenceAvailable() {
 		t.Fatalf("accepted must expose accepted submission reference")
 	}
+	requireModelTrue(t, accepted.HasAssignedRunRef() && accepted.SameCallerRunRefDisclosure() == rs.RunRefDisclosureRequiredForSameAuthorizedCaller, "accepted accessors wrong")
 	gotRun, ok := accepted.AssignedRunRef()
 	if !ok || !gotRun.Equal(fixture.run) {
 		t.Fatalf("accepted did not preserve run ref")
@@ -1085,13 +1135,12 @@ func TestPendingAmbiguousAcceptedRecoveredAndNotAcceptedPhases(t *testing.T) {
 		t.Fatalf("accepted did not preserve receipt ref")
 	}
 
+	_, recoveredInvalidErr := rs.NewRecoveredAccepted(rs.Accepted{})
+	requireModelTrue(t, errors.Is(recoveredInvalidErr, rs.ErrInvalidRecoveredAccepted), "recovered accepted without accepted phase error = %v", recoveredInvalidErr)
 	recovered, err := rs.NewRecoveredAccepted(accepted)
-	if err != nil {
-		t.Fatalf("NewRecoveredAccepted: %v", err)
-	}
-	if !recovered.AcceptedSubmissionReferenceAvailable() {
-		t.Fatalf("recovered accepted must expose accepted submission reference")
-	}
+	requireModelTrue(t, err == nil, "NewRecoveredAccepted: %v", err)
+	recoveredClaim, recoveredClaimOK := recovered.ClaimID()
+	requireModelTrue(t, recovered.Valid() && recovered.Kind() == rs.KindRecoveredAccepted && recoveredClaimOK && recoveredClaim.Equal(fixture.claim) && recovered.HasAssignedRunRef() && recovered.SameCallerRunRefDisclosure() == rs.RunRefDisclosureRequiredForSameAuthorizedCaller && recovered.AcceptedSubmissionReferenceAvailable(), "recovered accepted accessors wrong")
 	recoveredRun, ok := recovered.AssignedRunRef()
 	if !ok || !recoveredRun.Equal(fixture.run) {
 		t.Fatalf("recovered accepted did not preserve run")
@@ -1177,6 +1226,9 @@ func TestExactReplayConflictUnauthorizedAndExpiredDecisions(t *testing.T) {
 	}
 	for _, decision := range []struct {
 		name      string
+		valid     bool
+		kind      rs.Kind
+		wantKind  rs.Kind
 		claim     func() (rs.ClaimID, bool)
 		run       func() (rs.RunRef, bool)
 		receipt   func() (rs.ReceiptRef, bool)
@@ -1186,6 +1238,9 @@ func TestExactReplayConflictUnauthorizedAndExpiredDecisions(t *testing.T) {
 	}{
 		{
 			name:      "conflict",
+			valid:     conflict.Valid(),
+			kind:      conflict.Kind(),
+			wantKind:  rs.KindConflict,
 			claim:     conflict.ClaimID,
 			run:       conflict.AssignedRunRef,
 			receipt:   conflict.ReceiptRef,
@@ -1195,6 +1250,9 @@ func TestExactReplayConflictUnauthorizedAndExpiredDecisions(t *testing.T) {
 		},
 		{
 			name:      "unauthorized",
+			valid:     unauthorized.Valid(),
+			kind:      unauthorized.Kind(),
+			wantKind:  rs.KindUnauthorized,
 			claim:     unauthorized.ClaimID,
 			run:       unauthorized.AssignedRunRef,
 			receipt:   unauthorized.ReceiptRef,
@@ -1204,6 +1262,9 @@ func TestExactReplayConflictUnauthorizedAndExpiredDecisions(t *testing.T) {
 		},
 		{
 			name:      "expired unavailable",
+			valid:     expired.Valid(),
+			kind:      expired.Kind(),
+			wantKind:  rs.KindExpiredUnavailable,
 			claim:     expired.ClaimID,
 			run:       expired.AssignedRunRef,
 			receipt:   expired.ReceiptRef,
@@ -1212,6 +1273,7 @@ func TestExactReplayConflictUnauthorizedAndExpiredDecisions(t *testing.T) {
 			policy:    expired.SameCallerRunRefDisclosure,
 		},
 	} {
+		requireModelTrue(t, decision.valid && decision.kind == decision.wantKind, "%s decision valid=%t kind=%v, want %v", decision.name, decision.valid, decision.kind, decision.wantKind)
 		if _, ok := decision.claim(); ok {
 			t.Fatalf("%s exposed existing claim identity", decision.name)
 		}
@@ -1282,4 +1344,37 @@ func TestOnlyAcceptedRecoveredAndAcceptedReplayExposeAcceptedSubmissionReference
 	if !acceptedReplay.AcceptedSubmissionReferenceAvailable() {
 		t.Fatalf("accepted replay must follow underlying accepted reference")
 	}
+}
+
+func TestExactReplayFollowsUnderlyingPhaseDecisions(t *testing.T) {
+	fixture := newModelFixture(t)
+	pendingBefore := mustPendingBefore(t, fixture)
+	assigned := mustAssigned(t, pendingBefore, fixture.run)
+	pendingAfter, ambiguousAfter := mustPendingAfter(t, assigned), mustAmbiguousAfter(t, assigned)
+	accepted := mustAccepted(t, assigned, fixture.receipt)
+	notAccepted, err := rs.NewProvablyNotAcceptedAfterAssignment(ambiguousAfter)
+	requireModelTrue(t, err == nil, "NewProvablyNotAcceptedAfterAssignment: %v", err)
+	for _, tc := range []struct {
+		name  string
+		phase rs.ClaimPhase
+		kind  rs.Kind
+	}{
+		{"pending before", pendingBefore, rs.KindPendingBeforeAssignment}, {"ambiguous before", mustAmbiguousBefore(t, fixture), rs.KindAmbiguousBeforeAssignment},
+		{"assigned", assigned, rs.KindEffectCapableAssigned}, {"pending after", pendingAfter, rs.KindPendingAfterAssignment},
+		{"ambiguous after", ambiguousAfter, rs.KindAmbiguousAfterAssignment}, {"accepted", accepted, rs.KindAccepted},
+		{"not accepted", notAccepted, rs.KindProvablyNotAcceptedAfterAssignment},
+	} {
+		replay, err := rs.NewExactReplay(tc.phase)
+		wantRun, wantHasRun := tc.phase.AssignedRunRef()
+		gotRun, gotHasRun := replay.AssignedRunRef()
+		wantReceipt, wantHasReceipt := tc.phase.ReceiptRef()
+		gotReceipt, gotHasReceipt := replay.ReceiptRef()
+		claim, claimOK := replay.ClaimID()
+		requireModelTrue(t, err == nil && replay.Kind() == rs.KindExactReplay && replay.UnderlyingKind() == tc.kind && claimOK && claim.Equal(fixture.claim) && gotHasRun == wantHasRun && (!gotHasRun || gotRun.Equal(wantRun)) && replay.HasAssignedRunRef() == tc.phase.HasAssignedRunRef() && gotHasReceipt == wantHasReceipt && (!gotHasReceipt || gotReceipt.Equal(wantReceipt)) && replay.SameCallerRunRefDisclosure() == tc.phase.SameCallerRunRefDisclosure() && replay.AcceptedSubmissionReferenceAvailable() == tc.phase.AcceptedSubmissionReferenceAvailable(), "%s: replay mismatch: %v", tc.name, err)
+	}
+	var zero rs.ExactReplay
+	zeroClaim, zeroClaimOK := zero.ClaimID()
+	zeroRun, zeroRunOK := zero.AssignedRunRef()
+	zeroReceipt, zeroReceiptOK := zero.ReceiptRef()
+	requireModelTrue(t, !zero.Valid() && zero.Kind() == rs.KindInvalid && zero.UnderlyingKind() == rs.KindInvalid && !zero.HasAssignedRunRef() && !zero.AcceptedSubmissionReferenceAvailable() && zero.SameCallerRunRefDisclosure() == rs.RunRefDisclosureForbidden && !zeroClaimOK && !zeroRunOK && !zeroReceiptOK && !zeroClaim.Valid() && !zeroRun.Valid() && !zeroReceipt.Valid(), "zero replay failed closed")
 }

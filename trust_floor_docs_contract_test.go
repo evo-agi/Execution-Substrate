@@ -76,7 +76,7 @@ func TestDurableTrustFloorIsDocumented(t *testing.T) {
 	assertContainsNone(t, "trust floor in the owner document", owner,
 		"On the confirmation, an answer older than the trust floor, or one the floor")
 
-	rotation := compactDocSection(t, mustRead(t, remoteAlphaDoc), "## Remote Signing Key Rotation", "## Remote AGS Upgrade")
+	rotation := compactDocSection(t, mustRead(t, remoteAlphaDoc), "## Remote Signing Key Rotation", "## Remote Service Upgrade")
 	assertContainsAll(t, "signing key rotation rollback and the trust floor", rotation,
 		"After each file it puts back, the rollback reads the file again and requires the bytes it wrote: the backup's copy, except that `egs.json` goes back with `publication.update_revision` two above the copy's, one above the rotation's.",
 		"so the old lists go back under a revision ES has not seen. A config that holds what a rollback wrote counts as the one the rotation replaced.",

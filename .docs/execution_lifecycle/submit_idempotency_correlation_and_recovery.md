@@ -62,6 +62,9 @@ unauthorized, unavailable-correlation, same-caller run-reference disclosure
 policy, and Coordinator-progression eligibility. The private persistence source
 in the same package adds a backend-neutral claim-store port, durable semantic
 service, durable-record codec, shared conformance suite, and SQLite
+implementation. The port covers claim establish/load/CAS, fresh load, progress
+writes, replay-key use, operational admission, operational writer turns,
+operational expiry and replay-object allocation; SQLite remains its only
 implementation. It is not wired to current submit. It implements no public DTO,
 producer declaration field, staging behavior, Nomad behavior, recovery route,
 runtime configuration, or runtime integration.
@@ -524,7 +527,8 @@ and trust presence/bytes are mandatory additional effect-shaping checks; they
 do not add model categories or change its masks. The builder applies the
 existing aggregate captured-material budget first. It revalidates each
 already captured compressed mount sequentially with the existing governed
-mount parser and the same per-mount and aggregate body/stream limits, and
+mount parser and the same per-mount and aggregate body/stream limits and shared
+file-and-folder limit, and
 compares ordered parsed names, kinds, full normalized modes, content lengths
 and bytes. It does not refetch, reread signed evidence, write staging, invent
 a signed digest, run a third archive interpreter, or reinterpret a stored name

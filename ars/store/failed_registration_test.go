@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -101,17 +102,24 @@ func TestAFailureOfAnotherWriteRecordsTheRegistrationUnderWay(t *testing.T) {
 	if err := OpenSyncFailureRecords(runtimeDir, storageRoot, indexDir); err != nil {
 		t.Fatal(err)
 	}
-	synced := syncFile
+	var synced string
+	recorded := syncFile
 	syncFile = func(f *os.File) error {
-		if err := synced(f); err != nil {
-			return err
-		}
-		if info, err := f.Stat(); err == nil && !info.IsDir() && strings.HasPrefix(filepath.Base(f.Name()), ".artifact-index-") {
+		synced = f.Name()
+		return recorded(f)
+	}
+	overwrite := overwriteRuntimeRecord
+	t.Cleanup(func() { overwriteRuntimeRecord = overwrite })
+	overwriteRuntimeRecord = func(record *os.File, page []byte) (int, error) {
+		n, err := overwrite(record, page)
+		if strings.HasPrefix(filepath.Base(synced), ".artifact-index-") && bytes.Equal(page, blankRuntimeRecord()) {
 			// A blob write's sync fails right after the new index was synced
-			// (syncLock is held here, as it is around stopWrites).
+			// and its mark cleared (syncLock is held here, as it is around
+			// stopWrites).
+			synced = ""
 			stopWrites(errors.New("synthetic failure of a blob sync"))
 		}
-		return nil
+		return n, err
 	}
 	var refusal EarlierSyncFailedError
 	if err := WriteIndexAtomically(indexPath, []byte("{\"new\": true}\n"), ".artifact-index-", indexDir, registrationA); !errors.As(err, &refusal) {
@@ -411,11 +419,10 @@ func TestADirectoryARSCannotOpenToSyncStopsWrites(t *testing.T) {
 // directory as the last sync of an index write would after the rename. That
 // stops writes like a failed sync, records the registration under way in
 // the runtime record, and a restart in the same boot withholds it. Under
-// real exhaustion ARS cannot read the boot ID or write the markers either,
-// so the record names no boot and the restart stays stopped until the
-// operator removes it, which is the form for a host whose boot ARS cannot
-// see. Adopted from check 02 of ES #144 (C02-N1). It needs no root and no
-// /proc, so it runs on macOS too.
+// real exhaustion ARS cannot write the markers either, but the record names
+// the boot, whose ID ARS read at startup, so that a reboot alone clears it.
+// Adopted from check 02 of ES #144 (C02-N1). It needs no root and no /proc,
+// so it runs on macOS too.
 func TestADirectoryARSCannotOpenForWantOfDescriptorsStopsWrites(t *testing.T) {
 	useBootID(t, bootA)
 	clearSyncFailure(t)
@@ -468,8 +475,8 @@ func TestADirectoryARSCannotOpenForWantOfDescriptorsStopsWrites(t *testing.T) {
 	if SyncFailure() == nil {
 		t.Fatal("ARS writes on after a directory it could not open for want of descriptors")
 	}
-	if marker, found := readRuntimeRecord(t, runtimeDir); !found || marker.FailedRegistration != registrationA {
-		t.Fatalf("runtime record = %+v, %v, want a failure naming registration %s", marker, found, registrationA)
+	if marker, found := readRuntimeRecord(t, runtimeDir); !found || marker.BootID != bootA || marker.FailedRegistration != registrationA {
+		t.Fatalf("runtime record = %+v, %v, want a failure naming boot %s and registration %s", marker, found, bootA, registrationA)
 	}
 
 	setPendingRegistration("")
@@ -478,6 +485,13 @@ func TestADirectoryARSCannotOpenForWantOfDescriptorsStopsWrites(t *testing.T) {
 	}
 	if SyncFailure() == nil || !reflect.DeepEqual(WithheldRegistrations(), []string{registrationA}) {
 		t.Fatalf("after a restart in the same boot: SyncFailure() = %v, withheld %v, want stopped and [%s]", SyncFailure(), WithheldRegistrations(), registrationA)
+	}
+	useBootID(t, bootB)
+	if err := restartARS(t, runtimeDir, storageRoot, indexDir); err != nil {
+		t.Fatal(err)
+	}
+	if SyncFailure() != nil {
+		t.Fatalf("after a reboot: SyncFailure() = %v, want none", SyncFailure())
 	}
 }
 

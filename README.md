@@ -51,12 +51,15 @@ itself. [Components](#components) below says what each part does.
    and its evidence from ARS and checks them against the signed runtime trust
    that EGS publishes. ES asks EGS for that trust at each admission, so a
    revocation applies to the next request. Missing or
-   corrupt evidence means the request is refused. `prepare` runs these checks without starting anything; `submit`
-   runs them and then hands the run off.
+   corrupt evidence means the request is refused. `prepare` runs these checks
+   on the requested package without starting anything; `submit` runs them and
+   then hands the run off. For a mount, `prepare` checks only the form of the
+   mount request: its digest, target path and declared target. It does not look
+   up a mounted artifact, its signature or a revocation; `submit` does.
 3. **Run.** ES submits a job to Nomad, which starts the workload in a Docker
-   container. A workload that needs secrets gets an identity from SPIRE and
-   logs in to Vault itself, so ES does not handle the workload's tokens or
-   secrets.
+   container. Every run gets an identity from SPIRE before its workload
+   starts. A workload that needs secrets logs in to Vault with it itself, so
+   ES does not handle the workload's tokens or secrets.
 4. **Observe.** The caller reads status, logs and the retained result through
    ES, and can ask ES to cancel. Status is derived from what Nomad reports. A
    cancel is a request to stop, not proof that the workload has stopped.

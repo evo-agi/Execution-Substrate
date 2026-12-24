@@ -187,6 +187,8 @@ type validatedMountArchive struct {
 	privateExecutionValue
 	compressedBytes []byte
 	entries         []validatedMountEntry
+	// countedEntries is what the archive uses of maxRuntimeMountEntries.
+	countedEntries int
 }
 
 type resolvedMaterialFacts struct {

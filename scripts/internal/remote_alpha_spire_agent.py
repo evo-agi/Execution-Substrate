@@ -1923,7 +1923,15 @@ class TimerInstall:
         self.rep.check("refresh timer", "info", "; ".join(f"{p} is {s}" for p, s in self.state["files"].items() if s != "matches") or f"{timer_unit} is not enabled and active")
         dirs = f"create {', '.join(self.new_dirs)} as {L.file_owner}:{L.file_group} 0755, " if self.new_dirs else ""
         files = f"write {', '.join(self.writes)} as {L.file_owner}:{L.file_group} 0644 (the helper copy is this helper's own bytes), " if self.writes else ""
-        self.rep.planned(f"install the bundle refresh timer: {dirs}{files}run systemctl daemon-reload and enable --now {timer_unit}, so that systemd runs refresh --apply from {L.installed_helper_path} at {L.refresh_on_calendar}; on a failure put these files back as they were")
+        if len(self.writes) > 1:
+            undo = "put these files back as they were"
+        elif self.writes:
+            undo = "put this file back as it was"
+        elif self.state["timer"].get("UnitFileState") != "enabled":
+            undo = f"disable {timer_unit} again"
+        else:
+            undo = "run systemctl daemon-reload again"
+        self.rep.planned(f"install the bundle refresh timer: {dirs}{files}run systemctl daemon-reload and enable --now {timer_unit}, so that systemd runs refresh --apply from {L.installed_helper_path} at {L.refresh_on_calendar}; on a failure {undo}")
 
     def apply(self) -> bool:
         if not self.needed():
