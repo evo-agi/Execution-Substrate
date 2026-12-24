@@ -5938,9 +5938,10 @@ as `spire` until the new agent's SVID appears (with `-trustBundle`, SPIRE
 itself refuses to start if it still reads `insecure_bootstrap` in
 `agent.conf`, whatever the helper's own scan concluded), deletes the token file at
 once, checks the server lists the new agent, stops that process and removes
-the token directory. It then starts `spire-agent.service` and
-`es.service` and requires the same health, identity, server record,
-workload SVID and unit checks as `pin`. If the attestation fails, it moves
+the token directory. It then removes a socket file that a killed agent left,
+starts `spire-agent.service` and `es.service` and requires the same health,
+identity, server record, workload SVID and unit checks as `pin`. If the
+attestation fails, it moves
 the new data directory aside to `/var/lib/spire/agent.failed-<UTC timestamp>`,
 puts the old one back and leaves both units stopped. An OS error or a stop
 signal (`SIGINT`, `SIGHUP` from an SSH drop, `SIGTERM`) during the swap or
@@ -6010,6 +6011,11 @@ SPIRE program that systemd does not know. The switch, the SPIRE agent helper,
 the ES upgrade and the runtime/security boundary checker judge this with the
 same code.
 
+Only a program that root or the account `spire` runs on the host itself counts
+as a SPIRE program. Any account, and a run in its container, can start a
+program under SPIRE's name. It cannot read SPIRE's data, so it must not hold up
+these tools. A SPIRE that someone runs in a container is not seen.
+
 Operator interface (run as root on the host):
 
 - `sudo scripts/remote_alpha_identity_services.sh status`
@@ -6043,34 +6049,45 @@ runs still use SPIRE.
   is gone
 - a unit other than `es.service`, such as Vault's, needs or starts one of the
   services
-- `es.service` names one of them in a file outside `/etc/systemd/system`, or in
-  a setting that goes on over several lines, or needs one although none of its
-  files says so
+- `es.service` names one of them in a file outside `/etc/systemd/system` or with
+  Windows line ends, or in a setting that goes on over several lines or ends in
+  a backslash, or needs one although none of its files says so
+- `es.service` names one of them, or a SPIRE folder, in any other setting, such
+  as a wait for the agent's socket: ES may not start again without SPIRE
 
-What needs or starts a service it learns from systemd, which knows the units it
-has loaded. So it misses a stopped unit that nothing has loaded yet. It also
-takes a target that wants a service for the usual start at boot: a target whose
-own file says so starts SPIRE again at the next boot, and `status` then reports
-a fault.
+What needs or starts a service it learns from systemd. With `--apply`, `off`
+and `on` first have systemd read every unit file again, because the commands
+that stop and start the services do that too. A plan does not, so it can miss
+what a changed file says. systemd knows the units it has loaded. So `off`
+misses a stopped unit that nothing has loaded yet. It also takes a target that
+wants a service for the usual start at boot: a target whose own file says so
+starts SPIRE again at the next boot, and `status` then reports a fault.
 
 `off --apply` then:
 
 1. Copies each file of `es.service` that names one of the services into a new
    folder under `/var/backups/execution-substrate-identity-services`, takes the
    services out of its `[Unit]` dependencies, and has systemd read it. When a
-   unit still needs one of them after that, it puts the files back and stops.
+   unit still needs one of them after that, or systemd reads anything else in
+   the dependencies of `es.service` differently, it puts the files back and
+   stops.
 2. Stops and disables the timer, the agent and the server, in that order.
 3. Checks that ES and Vault kept running, each with the same main process, and
    that SPIRE is switched off as defined above. Anything else is a failure.
 
-`on --apply` enables and starts the server, the agent and the timer. An agent
-whose identity expired in the meantime gets a new one, as
-`remote_alpha_spire_agent.sh recover --apply` gives it. `es.service` does not
-get its dependency back, because current ES does not need these services. After
-a rollback to an ES that does, put its old unit file back by hand from the
-folder that `off` named, and have systemd read it (`systemctl daemon-reload`).
-Without that dependency ES can start before the agent, and its runs fail until
-the agent is up.
+`on` refuses when a running unit and one of the services exclude each other
+(`Conflicts=`), because starting the one would stop the other. `on --apply`
+enables and starts the server, the agent and the timer. Before each of the
+first two it removes the socket file that a killed SPIRE program left: the unit
+closes the first socket file it sees to other accounts, so the new one would
+stay open. An agent's socket that other accounts can open is a failure of `on`,
+and a fault in `status`. An agent whose identity expired in the meantime gets a
+new one, as `remote_alpha_spire_agent.sh recover --apply` gives it.
+`es.service` does not get its dependency back, because current ES does not need
+these services. After a rollback to an ES that does, put its old unit file back
+by hand from the folder that `off` named, and have systemd read it
+(`systemctl daemon-reload`). Without that dependency ES can start before the
+agent, and its runs fail until the agent is up.
 
 What the other host tools do while SPIRE is switched off:
 

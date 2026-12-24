@@ -1275,7 +1275,7 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		{"the SPIRE server stopped by itself", func(h *upgradeHost) {
 			h.spireUnit("spire-server.service", "loaded", "inactive", "enabled")
 		}, "services", "SPIRE is neither on nor switched off (execution-substrate-spire-bundle-refresh.timer: on, spire-agent.service: on, spire-server.service: inactive and enabled); " +
-			"run sudo scripts/remote_alpha_identity_services.sh off --apply"},
+			"run sudo scripts/remote_alpha_identity_services.sh off --apply or on --apply"},
 		{"only the SPIRE agent is switched off", func(h *upgradeHost) {
 			h.spireUnit("spire-agent.service", "loaded", "inactive", "disabled")
 		}, "services", "(execution-substrate-spire-bundle-refresh.timer: on, spire-agent.service: off, spire-server.service: on)"},
@@ -1970,6 +1970,7 @@ func TestRemoteAlphaUpgradeESWithSPIRESwitchedOff(t *testing.T) {
 			// The process that the fake systemctl gives for the unit.
 			spireProcess(t, h.path("proc"), 100+len(program+".service"), "/usr/local/bin/"+program, "run")
 		}
+		processOf(t, h.path("proc"), 4242, "65534\t65534\t65534\t65534", "host", "spire-agent", "run")
 		report, stderr, code := h.check()
 		if code != 0 {
 			t.Fatalf("check of a host with SPIRE: exit %d: %s", code, stderr)

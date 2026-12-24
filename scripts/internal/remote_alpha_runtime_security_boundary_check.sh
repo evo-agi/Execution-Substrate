@@ -216,6 +216,7 @@ def unit_properties(unit, names, *options):
 SPIRE_UNITS = ("execution-substrate-spire-bundle-refresh.timer", "spire-agent.service", "spire-server.service")
 SPIRE_UNIT_PROPERTIES = ("LoadState", "ActiveState", "UnitFileState", "MainPID")
 SPIRE_PROGRAMS = ("spire-agent", "spire-server")
+SPIRE_ACCOUNT = "spire"
 
 
 def spire_unit_state(props):
@@ -229,7 +230,30 @@ def spire_unit_state(props):
     return {("active", "enabled"): "on", ("inactive", "disabled"): "off"}.get((active, enabled), f"{active} and {enabled}")
 
 
-def spire_processes(proc_dir):
+def spire_may_own(proc_dir, pid, account):
+    """Whether root or SPIRE's account runs the process, on the host itself.
+    Every account, and a run in its container, can start a program under
+    SPIRE's name, but only these two can read SPIRE's data. status gives the
+    account, the real one first: a process can make its files in /proc belong
+    to root."""
+    with open(os.path.join(proc_dir, pid, "status"), "rb") as handle:
+        uid = next(int(line.split()[1]) for line in handle if line.startswith(b"Uid:"))
+    try:
+        accounts = (0, pwd.getpwnam(account).pw_uid)
+    except KeyError:
+        accounts = (0,)  # this host has no such account
+    if uid not in accounts:
+        return False
+    try:
+        namespace, host = (os.readlink(os.path.join(proc_dir, name, "ns", "pid")) for name in (pid, "self"))
+    except (FileNotFoundError, ProcessLookupError):
+        raise
+    except OSError:
+        return True  # only root may look; better one too many than one missed
+    return namespace == host
+
+
+def spire_processes(proc_dir, account):
     """(PID, program) of each SPIRE agent and server that runs, whatever
     started it. Their other commands, such as a health check, do not count."""
     found = []
@@ -237,25 +261,28 @@ def spire_processes(proc_dir):
         try:
             with open(os.path.join(proc_dir, pid, "cmdline"), "rb") as handle:
                 argv = handle.read().split(b"\0")
+            program = os.path.basename(argv[0]).decode("utf-8", "replace")
+            if program in SPIRE_PROGRAMS and argv[1:2] == [b"run"] and spire_may_own(proc_dir, pid, account):
+                found.append((pid, program))
         except (FileNotFoundError, ProcessLookupError):
             continue  # it ended in the meantime
-        program = os.path.basename(argv[0]).decode("utf-8", "replace")
-        if program in SPIRE_PROGRAMS and argv[1:2] == [b"run"]:
-            found.append((pid, program))
     return found
 
 
-def spire_state(show, units=SPIRE_UNITS, proc_dir="/proc"):
+def spire_state(show, units=SPIRE_UNITS, proc_dir="/proc", account=SPIRE_ACCOUNT):
     """(state, units, strays). state is on, off, absent or, when it is none of
     them, mixed. units has the state of each unit, and strays the SPIRE
     programs that run outside the units: with one of those SPIRE is neither on
-    nor off, whatever systemd says. show(unit) gives SPIRE_UNIT_PROPERTIES."""
+    nor off, whatever systemd says. Without the server, the last of units, it is
+    not on. show(unit) gives SPIRE_UNIT_PROPERTIES."""
     props = {unit: show(unit) for unit in units}
     states = {unit: spire_unit_state(p) for unit, p in props.items()}
     main = {p.get("MainPID") for p in props.values()}
-    strays = [(pid, program) for pid, program in spire_processes(proc_dir) if pid not in main]
+    strays = [(pid, program) for pid, program in spire_processes(proc_dir, account) if pid not in main]
     kinds = set(states.values()) - {"absent"} or {"absent"}
     state = "mixed" if strays or len(kinds) > 1 or not kinds <= {"on", "off", "absent"} else kinds.pop()
+    if state == "on" and states[units[-1]] == "absent":
+        state = "mixed"
     return state, states, strays
 
 

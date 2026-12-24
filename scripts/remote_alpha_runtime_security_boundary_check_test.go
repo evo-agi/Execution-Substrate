@@ -1044,6 +1044,10 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckRunIdentities(t *testing.T) {
 		for pid, program := range host.processes {
 			spireProcess(t, proc, pid, "/usr/local/bin/"+program, "run")
 		}
+		if !host.noProc {
+			// A program of another account only calls itself SPIRE.
+			processOf(t, proc, 4300, "65534\t65534\t65534\t65534", "host", "spire-agent", "run")
+		}
 		writeExecutable(t, fakeBin, "systemctl", fmt.Sprintf(`#!/bin/sh
 [ "$1" = show ] || exit 1
 unit() {
@@ -1170,6 +1174,7 @@ printf 'Selector : unix:uid:0\nSelector : unix:gid:0\n'
 		"only the server is on":               {func(host *box) { host.server = on }, "mixed", [3]string{"off", "off", "on"}, nil, true},
 		"an agent that systemd does not know": {func(host *box) { host.processes = map[int]string{42: "spire-agent"} }, "mixed", [3]string{"off", "off", "off"}, []any{map[string]any{"pid": "42", "program": "spire-agent"}}, false},
 		"a server that runs without its unit": {func(host *box) { host.server = "not-found active  99" }, "mixed", [3]string{"off", "off", "active without a unit file"}, nil, true},
+		"only the timer is there":             {func(host *box) { host.timer, host.agent, host.server = on, absent, absent }, "mixed", [3]string{"on", "absent", "absent"}, nil, false},
 		"no SPIRE":                            {func(host *box) { host.timer, host.agent, host.server = absent, absent, absent }, "absent", [3]string{"absent", "absent", "absent"}, nil, false},
 	} {
 		t.Run("not switched off: "+name, func(t *testing.T) {
