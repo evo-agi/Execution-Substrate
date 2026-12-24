@@ -116,6 +116,8 @@ def host_change(args):
 def host_answer(args):
     """What one of the host's programs that only answers says, or None for one that changes something."""
     line = " ".join(args)
+    if args[1:] == ("show", "-p", "UnitPath", "--value"):
+        return "/etc/systemd/system /run/systemd/system /usr/lib/systemd/system"
     if args[1] == "show":
         name, prop = args[2], args[4]
         file, program = loaded(name)

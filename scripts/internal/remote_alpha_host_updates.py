@@ -63,7 +63,8 @@ NOMAD_DATA_DIR = "/opt/nomad/data"
 # Where the setup script puts Nomad's program and unit, and the unit's first
 # line. A test holds the three to the script.
 NOMAD_PROGRAM = "/usr/local/bin/nomad"
-NOMAD_UNIT = "/etc/systemd/system/nomad.service"
+UNIT_FOLDER = "/etc/systemd/system"
+NOMAD_UNIT = UNIT_FOLDER + "/nomad.service"
 NOMAD_UNIT_MARK = "# Managed by Execution Substrate scripts/70_linux_setup.sh.\n"
 # Nomad uses what is in its folder bin. The setup makes none, but another
 # package can.
@@ -114,7 +115,7 @@ NOMAD_NAMES = {
     BACKUPS: BACKUP_NAME,
 }
 WINDOW = "execution-substrate-update-window"
-WINDOW_UNIT = "/etc/systemd/system/" + WINDOW
+WINDOW_UNIT = f"{UNIT_FOLDER}/{WINDOW}"
 WINDOW_RECORD = "/var/lib/" + WINDOW + "/last-success"
 # What a run of this tool stopped and has not brought back yet.
 UNFINISHED = "/var/lib/" + WINDOW + "/unfinished"
@@ -422,11 +423,47 @@ def entry_problem(path, *kinds, mounts=()):
     return None
 
 
-def unit_problems():
-    """What differs from the setup's nomad.service, as systemd has it."""
+def root_wrote(path):
+    """Whether only root can have written a file, or put it there."""
+    return not any(entry_problem(folder, "folder") for folder in above(path)) and not entry_problem(path, "file")
+
+
+def unit_folders():
+    """Where systemd looks for units and their settings, from the folder that
+    counts most to the one that counts least."""
+    folders = systemctl("show", "-p", "UnitPath", "--value").split()
+    if UNIT_FOLDER not in folders:
+        raise Failed(f"systemd does not say where it looks for units: {' '.join(folders)[:200]!r}")
+    return folders
+
+
+def unit_settings(name, folders):
+    """The folders on the disk that hold settings for a unit. Each has the name
+    of the unit, another name of it (a link), a beginning of one that ends in a
+    dash, or only the kind, and .d at its end. What systemd says of a unit
+    (DropInPaths) is not enough: it leaves out what it has not read yet, and
+    has nothing on a unit that is gone."""
+    links = [(entry, os.path.basename(os.readlink(host(f"{folder}/{entry}")))) for folder in folders for entry in names_in(folder)
+             if os.path.islink(host(f"{folder}/{entry}"))]
+    names = [name]
+    for known in names:  # it grows: a link can lead to a link
+        names += [entry for entry, target in links if target == known and entry not in names]
+    kind = name.rpartition(".")[2]
+    beginnings = [entry[:dash.end()] + "." + kind for entry in names for dash in re.finditer("-", entry)]
+    return [path for folder in folders for entry in (*names, *beginnings, kind) if os.path.lexists(host(path := f"{folder}/{entry}.d"))]
+
+
+def unit_problems(folders):
+    """What differs from the setup's nomad.service, on the disk and as systemd
+    has it."""
     if package_version("nomad"):
         yield "HashiCorp's package nomad is installed, which gives Nomad's folders to another account and restarts Nomad at any time; " \
             "set the host up again without it"
+    settings = unit("nomad", "DropInPaths").split()
+    settings += [folder for folder in unit_settings("nomad.service", folders) if not any(path.startswith(folder + "/") for path in settings)]
+    if settings:
+        yield f"nomad.service has settings beside its unit, and the setup makes none; move them away, then run systemctl daemon-reload: " \
+            + " ".join(map(shown, settings))
     state = unit("nomad", "LoadState")
     if state == "not-found":
         return
@@ -437,8 +474,6 @@ def unit_problems():
         yield f"nomad.service is {shown(path) or 'nowhere'}, not {NOMAD_UNIT}"
     elif os.path.isfile(host(NOMAD_UNIT)) and not contents_of(NOMAD_UNIT).startswith(NOMAD_UNIT_MARK.encode()):
         yield f"{NOMAD_UNIT} is not the one that the setup writes"
-    if drop_ins := unit("nomad", "DropInPaths") or os.path.lexists(host(NOMAD_UNIT + ".d")) and NOMAD_UNIT + ".d":
-        yield f"nomad.service has settings beside its unit, and the setup makes none; move them away: {shown(drop_ins)}"
     program = re.search(r"path=(\S+) ;", unit("nomad", "ExecStart"))
     if not program or program.group(1) != NOMAD_PROGRAM:
         yield f"nomad.service starts {shown(program.group(1)) if program else 'no program'}, not {NOMAD_PROGRAM}"
@@ -449,17 +484,29 @@ def layout_problems():
     makes: real files and folders, for root alone, that root can replace, and
     none that neither the setup nor Nomad makes. The rest of this file relies
     on it."""
-    yield from unit_problems()
-    files = (*NOMAD_FILES, *window_files())
-    folders = dict.fromkeys(folder for path in (*files, NOMAD_CACERT, NOMAD_DATA_DIR + "/.", BACKUPS + "/.") for folder in above(path))
+    systemds = unit_folders()
+    yield from unit_problems(systemds)
+    files = (*NOMAD_FILES, *window_files(), WINDOW_RECORD, UNFINISHED)
+    within = (NOMAD_DATA_DIR, BACKUPS, *systemds)
+    folders = dict.fromkeys(folder for path in (*files, NOMAD_CACERT, *(folder + "/." for folder in within)) for folder in above(path))
     for folder in folders:
         if problem := entry_problem(folder, "folder"):
             yield problem
     # What is read, copied, replaced or run.
     entries = [*files]
-    # An operator can have given the window's units settings of their own.
-    for folder in (NETWORK_PLUGINS, LIBEXEC, WINDOW_UNIT + ".service.d", WINDOW_UNIT + ".timer.d"):
+    for folder in (NETWORK_PLUGINS, LIBEXEC):
         entries += below(folder)
+    # An operator can have given the window's units settings of their own.
+    window = (WINDOW + ".service", WINDOW + ".timer")
+    for name in window:
+        for folder in unit_settings(name, systemds):
+            entries += below(folder)
+        for path in systemctl("show", name, "-p", "DropInPaths", "--value").split():
+            if not os.path.lexists(host(path)):
+                yield f"systemd still uses {shown(path)}, which is gone; end that with systemctl daemon-reload"
+    for path in (f"{folder}/{name}" for folder in systemds[:systemds.index(UNIT_FOLDER)] for name in ("nomad.service", *window)):
+        if os.path.lexists(host(path)):
+            yield f"{path} takes the place of the one in {UNIT_FOLDER}; move it away, then run systemctl daemon-reload"
     for folder, names in NOMAD_NAMES.items():
         for name in names_in(folder):
             path = f"{folder}/{name}"
@@ -525,6 +572,12 @@ def package_version(name):
     return version if result.returncode == 0 and status not in ("not-installed", "config-files") else None
 
 
+def program_of(pid):
+    """The program that a process runs. The kernel adds " (deleted)" once
+    another file, or none, is in its place."""
+    return os.readlink(host(f"/proc/{pid}/exe"))
+
+
 def replaced_files(name):
     """The files the service's main process still runs although an update
     replaced them: its program, and the code it has mapped."""
@@ -532,7 +585,7 @@ def replaced_files(name):
     if pid in ("", "0"):
         return []
     found = set()
-    program = os.readlink(host(f"/proc/{pid}/exe"))
+    program = program_of(pid)
     if program.endswith(" (deleted)"):
         found.add(program)
     for line in read(f"/proc/{pid}/maps").splitlines():
@@ -616,7 +669,7 @@ def unfinished_work():
         return None
     try:
         note = json.loads(read(UNFINISHED))
-        return {"command": note["command"], "since": note["since"], "es": note["es"],
+        return {"command": str(note["command"]), "since": str(note["since"]), "es": note["es"],
                 "running": [name for name in RESTARTED if name in note["running"]], "earlier": note.get("earlier")}
     except (OSError, ValueError, KeyError, TypeError):
         raise Refusal(f"{UNFINISHED}, the note of a run that did not end, is damaged, so it does not say what that run stopped. "
@@ -784,15 +837,25 @@ def prove_nomad(version):
     pid = unit("nomad", "MainPID")
     if pid in ("", "0"):
         raise Failed("Nomad did not keep running")
-    runs = os.readlink(host(f"/proc/{pid}/exe"))
-    if runs == f"{NOMAD_PROGRAM} (deleted)":
-        raise Failed(f"Nomad still runs a copy of {NOMAD_PROGRAM} that was replaced; restart it: sudo systemctl restart nomad")
-    if runs != NOMAD_PROGRAM:
-        raise Failed(f"nomad.service starts {NOMAD_PROGRAM}, but the program that runs is {shown(runs)}")
+    if problem := other_nomad_runs():
+        raise Failed(problem)
     if (found := nomad_version(NOMAD_PROGRAM)) != version:
         raise Failed(f"Nomad {dotted(found)} runs, not {dotted(version)}")
     if problem := state_problem(pid):
         raise Failed(problem)
+
+
+def other_nomad_runs():
+    """What is wrong when the Nomad that runs is another program than the one
+    that its next start runs, or None. The other one can be a newer version,
+    which changes the state for good, and only an upgrade makes a backup."""
+    pid = unit("nomad", "MainPID")
+    if pid in ("", "0") or not active("nomad") or (runs := program_of(pid)) == NOMAD_PROGRAM:
+        return None
+    if runs != f"{NOMAD_PROGRAM} (deleted)":
+        return f"nomad.service starts {NOMAD_PROGRAM}, but the program that runs is {shown(runs)}"
+    return f"someone replaced {NOMAD_PROGRAM} while Nomad runs, and a restart would give its state to the new one without a backup. Once no run is " \
+           f"in progress, put the old one back: sudo cp --remove-destination /proc/{pid}/exe {NOMAD_PROGRAM} && sudo systemctl restart nomad"
 
 
 def state_problem(pid):
@@ -982,6 +1045,8 @@ def cmd_upgrade_nomad(_args):
     forget_unfinished_backups()
     if unit("nomad", "LoadState") == "not-found":
         raise Refusal("this host has no nomad.service")
+    if problem := other_nomad_runs():
+        raise Refusal(problem)
     now = nomad_version(NOMAD_PROGRAM)
     was, to = dotted(now), dotted(pin["version"])
     if (now, contents_of(NOMAD_UNIT)) == (pin["version"], pin["unit"]):
@@ -1020,6 +1085,8 @@ def cmd_upgrade_nomad(_args):
         say(run(f"{backup}/new/nomad", "config", "validate", NOMAD_CONFIG_DIR).stdout.strip())
         say(f"moving Nomad {was} to {to}; backup in {backup}")
         es = stop_es("upgrade-nomad")
+        if es == "running":
+            raise Refusal("ES was not ready just before the upgrade, so it could not say whether the new Nomad works")
         stop("nomad")
         # Nothing changes any more, so what is copied is what was looked at.
         refuse_another_layout()
@@ -1153,6 +1220,8 @@ def cmd_run_window(_args):
     refuse_another_layout()
     if cut_off_upgrades():
         raise Refusal("an upgrade was cut off; run rollback-nomad --backup-dir " + cut_off_upgrades()[0])
+    if problem := other_nomad_runs():
+        raise Refusal(problem)
     forget_unfinished_backups()
     earlier = unfinished_work()
     es = earlier["es"] if earlier else ""
@@ -1236,8 +1305,10 @@ def check_unfinished():
     backups = cut_off_upgrades()
     for backup in backups:
         yield False, f"an upgrade or its rollback was cut off, or one runs now: rollback-nomad --backup-dir {backup}"
-    if earlier := unfinished_work():
-        yield False, f"{earlier['command']} of {earlier['since']} did not bring back what it stopped, or its proof failed: " \
+    if not root_wrote(UNFINISHED):
+        yield False, f"{UNFINISHED}, the note of a run that did not end, is not read, because someone other than root could write it"
+    elif earlier := unfinished_work():
+        yield False, f"{shown(earlier['command'])} of {shown(earlier['since'])} did not bring back what it stopped, or its proof failed: " \
             f"{'that rollback' if backups else 'run-window'} finishes it"
 
 
@@ -1260,6 +1331,9 @@ def check_nomad():
     looks. This runs its program, so not on a host with another layout."""
     if unit("nomad", "LoadState") == "not-found" or any(layout_problems()):
         return
+    if problem := other_nomad_runs():
+        yield False, problem
+        return
     version = dotted(nomad_version(NOMAD_PROGRAM))
     pid = unit("nomad", "MainPID")
     if pid not in ("", "0") and (problem := state_problem(pid)):
@@ -1276,7 +1350,7 @@ def check_nomad():
 
 def check_window():
     different = [path for path, data in window_files().items()
-                 if not os.path.exists(host(path)) or open(host(path), "rb").read() != data]
+                 if not os.path.isfile(host(path)) or contents_of(path) != data]
     timer = systemctl("show", f"{WINDOW}.timer", "-p", "ActiveState", "--value")
     if different or timer != "active":
         yield False, "the update window is not installed as this version installs it: run install-window (" \
@@ -1284,6 +1358,9 @@ def check_window():
     else:
         for what, stamp, days, service in (("daily security updates", DAILY_STAMP, DAILY_OVERDUE_DAYS, "apt-daily-upgrade"),
                                            ("update window", WINDOW_RECORD, WINDOW_OVERDUE_DAYS, WINDOW)):
+            if not root_wrote(stamp):
+                yield False, f"{what}: someone other than root could write {stamp}, which says when they last succeeded"
+                continue
             done = os.path.exists(host(stamp))
             since = os.stat(host(stamp if done else WINDOW_UNIT + ".timer")).st_mtime
             when = datetime.datetime.fromtimestamp(since).astimezone().isoformat(timespec="minutes")

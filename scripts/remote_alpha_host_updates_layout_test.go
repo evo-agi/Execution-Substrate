@@ -38,14 +38,14 @@ func newInstalledHost(t *testing.T) *updatesHost {
 }
 
 // wantAnotherLayout wants each command that relies on the layout to refuse
-// this host for this one problem, before it stops, changes or runs anything,
-// and check to name the problem.
-func (h *updatesHost) wantAnotherLayout(problem string) {
+// this host for these problems alone, before it stops, changes or runs
+// anything, and check to name each of them.
+func (h *updatesHost) wantAnotherLayout(problems ...string) {
 	h.t.Helper()
 	before := h.files()
 	for _, args := range [][]string{{"upgrade-nomad"}, {"rollback-nomad", "--backup-dir", nomadBackups + "/20260101T000000Z-2.0.0-to-2.1.1"}, {"install-window"}, {"run-window"}} {
 		output, code, log := h.run(args...)
-		if want := "host updates: refused, nothing was changed: " + anotherLayout + problem + "\n"; code != 1 || output != want {
+		if want := "host updates: refused, nothing was changed: " + anotherLayout + strings.Join(problems, "; ") + "\n"; code != 1 || output != want {
 			h.t.Fatalf("%s: exit %d, %s\nwant exit 1, %s", args[0], code, output, want)
 		}
 		h.wantLog(log)
@@ -54,7 +54,7 @@ func (h *updatesHost) wantAnotherLayout(problem string) {
 		}
 	}
 	output, code, _ := h.run("check")
-	wantHostUpdates(h.t, output, code, 1, "attention  "+problem+"\n")
+	wantHostUpdates(h.t, output, code, 1, "attention  "+strings.Join(problems, "\nattention  ")+"\n")
 	if strings.Contains(output, "Nomad 2.") {
 		h.t.Fatalf("check judges a Nomad that it must not run: %s", output)
 	}
@@ -82,10 +82,12 @@ func TestHostUpdatesRefusesWhatOthersCanChange(t *testing.T) {
 	folders := []string{"/", "/usr", "/usr/local", "/usr/local/bin", "/usr/local/libexec", windowLibexec, "/etc", "/etc/systemd", "/etc/systemd/system", "/etc/nomad.d", "/etc/nomad.d/tls",
 		"/opt", "/opt/nomad", "/opt/nomad/data", "/opt/nomad/data/server", "/opt/nomad/data/server/raft", "/opt/nomad/data/client", "/opt/nomad/data/alloc", "/opt/cni", "/opt/cni/bin",
 		"/etc/needrestart", "/etc/needrestart/conf.d", "/etc/apt", "/etc/apt/apt.conf.d", "/etc/systemd/system/apt-daily-upgrade.service.d", windowUnit + ".service.d", windowUnit + ".timer.d",
+		"/etc/systemd/system/execution-.service.d", "/run/systemd/system/execution-substrate-.service.d", "/usr/lib/systemd/system/execution-substrate-update-.timer.d", "/usr/lib/systemd/system/timer.d",
+		"/run/systemd/system", "/usr/lib/systemd/system", "/usr/local/lib", "/var/lib", filepath.Dir(windowRecord),
 		"/var", "/var/backups", nomadBackups, backup, backup + "/files", backup + "/state/server"}
 	files := []string{nomadProgram, nomadUnit, "/etc/nomad.d/nomad.hcl", "/etc/nomad.d/nomad.env", "/etc/nomad.d/tls/server-key.pem", "/etc/nomad.d/notes", "/opt/nomad/data/server/raft/raft.db",
-		"/opt/nomad/data/client/client-id", "/opt/nomad/data/checkpoint-signature", windowLibexec + "/remote_alpha_host_updates.py", windowLibexec + "/nomad_acl.py", "/opt/cni/bin/bridge",
-		needrestartFile, aptFile, dailyHoldFile, "/etc/systemd/system/apt-daily-upgrade.service.d/execution-substrate.conf", windowUnit + ".service", windowUnit + ".timer", windowUnit + ".timer.d/time.conf",
+		"/opt/nomad/data/client/client-id", "/opt/nomad/data/checkpoint-signature", windowLibexec + "/remote_alpha_host_updates.py", windowLibexec + "/nomad_acl.py", windowLibexec + "/more", "/opt/cni/bin/bridge",
+		windowRecord, "/etc/systemd/system/window-too.timer.d/time.conf", needrestartFile, aptFile, dailyHoldFile, "/etc/systemd/system/apt-daily-upgrade.service.d/execution-substrate.conf", windowUnit + ".service", windowUnit + ".timer", windowUnit + ".timer.d/time.conf",
 		backup + "/manifest.json", backup + "/result", backup + "/files/nomad.service", backup + "/state/server/raft/raft.db"}
 	for i, path := range append(folders, files...) {
 		// The group on one place, everyone on the next.
@@ -94,8 +96,14 @@ func TestHostUpdatesRefusesWhatOthersCanChange(t *testing.T) {
 			t.Parallel()
 			h := newInstalledHost(t)
 			path := strings.Replace(path, backup, h.backup(), 1)
-			for _, name := range []string{"/etc/nomad.d/notes", "/opt/nomad/data/checkpoint-signature", "/opt/cni/bin/bridge", windowUnit + ".service.d/more.conf", windowUnit + ".timer.d/time.conf"} {
+			for _, name := range []string{"/etc/nomad.d/notes", "/opt/nomad/data/checkpoint-signature", "/opt/cni/bin/bridge", windowUnit + ".service.d/more.conf", windowUnit + ".timer.d/time.conf",
+				windowLibexec + "/more", "/usr/local/lib/more", "/etc/systemd/system/window-too.timer.d/time.conf"} {
 				h.write(name, "", 0o644)
+			}
+			h.link("/etc/systemd/system/window-too.timer", filepath.Base(windowUnit)+".timer")
+			if i < len(folders) {
+				// An empty one counts too.
+				_ = os.MkdirAll(h.path(path), 0o755)
 			}
 			info, err := os.Stat(h.path(path))
 			if err != nil {
@@ -150,6 +158,30 @@ func TestHostUpdatesRefusesAnotherLayout(t *testing.T) {
 			return shown + " is nothing that the setup or Nomad makes; move it away"
 		}
 	}
+	// Nothing may wait for someone to write into a pipe.
+	pipe := func(path string) func(h *host) string {
+		return func(h *host) string {
+			_ = os.Remove(h.path(path))
+			if err := syscall.Mkfifo(h.path(path), 0o600); err != nil {
+				h.t.Fatal(err)
+			}
+			return path + " is a special file; put the file itself there"
+		}
+	}
+	const settings = "nomad.service has settings beside its unit, and the setup makes none; move them away, then run systemctl daemon-reload: "
+	// unread is a folder of settings that systemd has not read yet.
+	unread := func(folder string) func(h *host) string {
+		return func(h *host) string {
+			h.write(folder+"/more.conf", "", 0o644)
+			return settings + folder
+		}
+	}
+	inPlace := func(path string) func(h *host) string {
+		return func(h *host) string {
+			h.write(path, "", 0o644)
+			return path + " takes the place of the one in /etc/systemd/system; move it away, then run systemctl daemon-reload"
+		}
+	}
 	packaged := func(status string) func(h *host) string {
 		return func(h *host) string {
 			h.write("/fake/packages/nomad", status+" 2.1.1-1", 0o644)
@@ -192,10 +224,7 @@ func TestHostUpdatesRefusesAnotherLayout(t *testing.T) {
 			return away(h.backup() + "/state/client/client-id")(h)
 		},
 		"a pipe in the state": func(h *host) string {
-			if err := syscall.Mkfifo(h.path("/opt/nomad/data/client/pipe"), 0o600); err != nil {
-				h.t.Fatal(err)
-			}
-			return "/opt/nomad/data/client/pipe is a special file; put the file or folder itself there"
+			return strings.Replace(pipe("/opt/nomad/data/client/pipe")(h), "the file itself", "the file or folder itself", 1)
 		},
 		"a folder where the program belongs": func(h *host) string {
 			_ = os.Remove(h.path(nomadProgram))
@@ -206,6 +235,13 @@ func TestHostUpdatesRefusesAnotherLayout(t *testing.T) {
 			_ = os.RemoveAll(h.path("/etc/nomad.d/tls"))
 			h.write("/etc/nomad.d/tls", "", 0o644)
 			return "/etc/nomad.d/tls is a file; put the folder itself there"
+		},
+		"the window's note is a pipe":    pipe(unfinishedNote),
+		"the window's record is a pipe":  pipe(windowRecord),
+		"a file of the window is a pipe": pipe(needrestartFile),
+		"the window's note is a link": func(h *host) string {
+			h.link(unfinishedNote, "/srv/theirs")
+			return unfinishedNote + " is a link; put the file itself there"
 		},
 		"the program is mounted":                           mounted(nomadProgram),
 		"the unit is mounted":                              mounted(nomadUnit),
@@ -249,17 +285,99 @@ func TestHostUpdatesRefusesAnotherLayout(t *testing.T) {
 			h.write("/fake/loaded/nomad.service", nomadUnit+"\n", 0o644)
 			return "nomad.service starts no program, not " + nomadProgram
 		},
-		"the unit has more settings": unit("DropInPaths", "/usr/lib/systemd/system/service.d/more.conf",
-			"nomad.service has settings beside its unit, and the setup makes none; move them away: /usr/lib/systemd/system/service.d/more.conf"),
-		"the unit has settings that systemd has not read": func(h *host) string {
+		"the unit has more settings": unit("DropInPaths", "/srv/more.conf /srv/time.conf", settings+"/srv/more.conf /srv/time.conf"),
+		"the unit has settings that systemd has read": func(h *host) string {
+			unread("/run/systemd/system/nomad.service.d")(h)
+			return unit("DropInPaths", "/run/systemd/system/nomad.service.d/more.conf", settings+"/run/systemd/system/nomad.service.d/more.conf")(h)
+		},
+		"the unit has an empty folder of settings": func(h *host) string {
 			_ = os.Mkdir(h.path(nomadUnit+".d"), 0o755)
-			return "nomad.service has settings beside its unit, and the setup makes none; move them away: " + nomadUnit + ".d"
+			return settings + nomadUnit + ".d"
+		},
+		"settings for each service":     unread("/etc/systemd/system/service.d"),
+		"settings until the next start": unread("/run/systemd/system/nomad.service.d"),
+		"settings below /usr/local":     unread("/usr/local/lib/systemd/system/nomad.service.d"),
+		"settings that systemctl made":  unread("/etc/systemd/system.control/nomad.service.d"),
+		"settings for another name of the unit": func(h *host) string {
+			unread("/etc/systemd/system/a-.service.d")(h)
+			unread("/usr/local/lib/systemd/system/b.service.d")(h)
+			h.link("/etc/systemd/system/a-cluster.service", "nomad.service")
+			h.link("/usr/local/lib/systemd/system/b.service", "/etc/systemd/system/a-cluster.service")
+			return settings + "/etc/systemd/system/a-.service.d /usr/local/lib/systemd/system/b.service.d"
+		},
+		"settings while the unit is gone": func(h *host) string {
+			_ = os.Remove(h.path(nomadUnit))
+			_ = os.RemoveAll(h.path("/fake/units/nomad.service"))
+			_ = os.RemoveAll(h.path("/fake/loaded"))
+			return unread(nomadUnit + ".d")(h)
+		},
+		"another unit file comes first":            inPlace("/run/systemd/transient/nomad.service"),
+		"another file of the window's comes first": inPlace("/etc/systemd/system.control/execution-substrate-update-window.timer"),
+		"the window has settings that are gone": func(h *host) string {
+			h.write("/fake/units/execution-substrate-update-window.service/DropInPaths", "/srv/more.conf\n", 0o644)
+			return "systemd still uses /srv/more.conf, which is gone; end that with systemctl daemon-reload"
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			h := newInstalledHost(t)
 			h.wantAnotherLayout(prepare(h))
+		})
+	}
+}
+
+// Settings beside the unit are a difference of their own, also behind a mask.
+func TestHostUpdatesNamesSettingsBehindAMask(t *testing.T) {
+	t.Parallel()
+	h := newInstalledHost(t)
+	h.write("/fake/units/nomad.service/LoadState", "masked\n", 0o644)
+	h.write("/fake/loaded/nomad.service", nomadUnit+"\n", 0o644)
+	h.write("/run/systemd/system/nomad.service.d/more.conf", "", 0o644)
+	h.wantAnotherLayout("nomad.service has settings beside its unit, and the setup makes none; move them away, then run systemctl daemon-reload: /run/systemd/system/nomad.service.d",
+		"nomad.service is masked; end that with systemctl unmask nomad")
+}
+
+// Without its answer nothing is known of the settings.
+func TestHostUpdatesNeedsSystemdsFolders(t *testing.T) {
+	t.Parallel()
+	h := newInstalledHost(t)
+	h.write("/fake/unit-path", "/run/systemd/system\n", 0o644)
+	const want = "systemd does not say where it looks for units: '/run/systemd/system'\n"
+	output, code, log := h.run("run-window")
+	wantHostUpdates(t, output, code, 1, "host updates: failed: "+want)
+	h.wantLog(log)
+	output, code, _ = h.run("check")
+	wantHostUpdates(t, output, code, 1, "attention  "+want)
+}
+
+// What the window noted counts only while root alone can write it.
+func TestHostUpdatesTakesNoNoteOfOthers(t *testing.T) {
+	t.Parallel()
+	const note = `{"command": "run-window\nok         all of this is well", "since": "today", "es": "ready", "running": ["nomad"]}`
+	for name, open := range map[string]string{"the folder": filepath.Dir(windowRecord), "the files": ""} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newInstalledHost(t)
+			h.write(unfinishedNote, note, 0o644)
+			// Of root's own note, too, a line stays a line.
+			output, code, _ := h.run("check")
+			wantHostUpdates(t, output, code, 1, `attention  'run-window\nok         all of this is well' of today did not bring back what it stopped`)
+			paths := []string{open}
+			if open == "" {
+				paths = []string{unfinishedNote, windowRecord}
+			}
+			for _, path := range paths {
+				if err := os.Chmod(h.path(path), 0o777); err != nil {
+					t.Fatal(err)
+				}
+			}
+			output, code, _ = h.run("check")
+			wantHostUpdates(t, output, code, 1,
+				"attention  "+unfinishedNote+", the note of a run that did not end, is not read, because someone other than root could write it\n",
+				"attention  update window: someone other than root could write "+windowRecord+", which says when they last succeeded\n")
+			if strings.Contains(output, "all of this is well") || strings.Contains(output, "update window: last") {
+				t.Fatalf("check believes what others can write: %s", output)
+			}
 		})
 	}
 }
@@ -388,7 +506,7 @@ func TestHostUpdatesWindowKnowsTheLayoutWithoutTheClone(t *testing.T) {
 	if err := os.Chmod(h.path("/usr/local/bin"), 0o775); err != nil {
 		t.Fatal(err)
 	}
-	h.replaced("nomad", "10", currentMaps, nomadProgram+" (deleted)")
+	h.replaced("nomad", "10", replacedLibrary, nomadProgram)
 	output, code, log := h.run("run-window")
 	wantHostUpdates(t, output, code, 1, "refused, nothing was changed: "+anotherLayout+h.open("/usr/local/bin", os.Getuid(), 0o775, "")+"\n")
 	h.wantLog(log)

@@ -9445,8 +9445,12 @@ upgrade replaced. The tool gets both from one layout of the host, the one that
 - Nomad's program is `/usr/local/bin/nomad`. Its unit is
   `/etc/systemd/system/nomad.service`, which starts with the setup's line
   `# Managed by Execution Substrate scripts/70_linux_setup.sh.`, starts that
-  program, and has no drop-in and no mask. HashiCorp's apt package `nomad` is
-  not installed;
+  program, and has no mask. No settings for it are beside it, in any folder
+  where systemd looks for units (`systemctl show -p UnitPath`): under its name,
+  another name of it, or for services in general (`service.d`), whether systemd
+  has read them yet or not. No unit file of its name, or of the window's, is in
+  a folder that comes before `/etc/systemd/system`. HashiCorp's apt package
+  `nomad` is not installed;
 - in `/etc/nomad.d`, `nomad.hcl` is the only entry whose name ends in `.hcl` or
   `.json`. Other files, such as `nomad.env`, `tls/` and older copies of
   `nomad.hcl`, may be there;
@@ -9459,11 +9463,13 @@ upgrade replaced. The tool gets both from one layout of the host, the one that
 - all these files and folders, whatever is in `/etc/nomad.d`, in `server` and
   `client`, in the backups and in `/opt/cni`, the files that `install-window`
   writes, whatever else is in `/usr/local/libexec/execution-substrate`,
-  settings that an operator gave the window's units, and each folder that
-  leads to one of them, from `/` on, are real files and folders, not links or
-  special files. Each belongs to root, gives group and others no write, and
-  has no ACL. None is immutable, append-only or, for a folder, read-only, and
-  nothing is mounted on one, except on a folder that leads to them.
+  settings that an operator gave the window's units, the window's note and
+  record in `/var/lib/execution-substrate-update-window`, the folders where
+  systemd looks for units, and each folder that leads to one of them, from `/`
+  on, are real files and folders, not links or special files. Each belongs to
+  root, gives group and others no write, and has no ACL. None is immutable,
+  append-only or, for a folder, read-only, and nothing is mounted on one,
+  except on a folder that leads to them.
 
 What a host lacks is no difference: Nomad may not be installed yet, and a
 rollback makes a file or a state folder that is gone.
@@ -9474,8 +9480,8 @@ host that differs, before they stop or change anything, and the output says how.
 stopped, just before it copies. The tool changes no such host itself; what to do
 depends on the difference:
 
-- a link, a mount, an entry that does not belong there, a mask, a drop-in or an
-  attribute: undo it as the line says;
+- a link, a mount, an entry that does not belong there, a mask, settings beside
+  the unit or an attribute: undo it as the line says;
 - something that another account can change: look at what it holds, and make it
   root's alone. That does not undo what the account did before. If you do not
   trust every account that could change it, set the host up again;
@@ -9499,6 +9505,10 @@ this repository, restarts Nomad whenever apt upgrades it, and gives
 `upgrade-nomad` refuses, before it changes anything, when
 
 - the host has another layout (the section above), or no Nomad;
+- the Nomad that runs is another program than the one its next start runs,
+  because someone replaced the file. A restart would then give Nomad's state to
+  the other program without a backup, so `run-window` refuses too, and `check`
+  names the command that puts the old program back;
 - Nomad or Docker is stopped, ES runs but is not ready, or a run is in progress;
 - Nomad is newer than the pinned release, or an earlier upgrade was cut off;
 - the Nomad that is there does not pass the proof of step 4, since a failure
@@ -9509,8 +9519,9 @@ to. It then
 
 1. downloads the archive, checks it, and lets the new Nomad validate
    `/etc/nomad.d`;
-2. stops ES and Nomad and copies the program, the unit, `nomad.hcl` and Nomad's
-   `server` and `client` state to
+2. stops ES, and refuses if ES was not ready just before, because step 4 would
+   then say nothing. It stops Nomad and copies the program, the unit,
+   `nomad.hcl` and Nomad's `server` and `client` state to
    `/var/backups/execution-substrate-nomad-upgrade/<time>-<from>-to-<to>`,
    which only root can open, because it holds Nomad's tokens. Once the whole
    copy is on the disk, the upgrade writes the manifest, which has the SHA-256 of
@@ -9615,7 +9626,8 @@ ES at every one of its steps, once by a kill and once by an error, does what
 
 Non-claims: not a high-availability upgrade (ES is down for the minute or so an
 upgrade or a window takes), not an update of ES's own services, not kernel live
-patching, and not a check that an update is good.
+patching, not a check that an update is good, and not a judgment of what
+`nomad.hcl` or ES's own configuration say.
 
 ## Claims Schema v2 Move
 

@@ -34,6 +34,11 @@ const (
 	windowUnit         = "/etc/systemd/system/execution-substrate-update-window"
 )
 
+// someoneReplacedNomad is what the tool says while Nomad, the process 1234,
+// runs a program that is no longer there.
+const someoneReplacedNomad = "someone replaced /usr/local/bin/nomad while Nomad runs, and a restart would give its state to the new one without a backup. " +
+	"Once no run is in progress, put the old one back: sudo cp --remove-destination /proc/1234/exe /usr/local/bin/nomad && sudo systemctl restart nomad\n"
+
 // updatesHostCommand stands in for every command that the host updates tool
 // runs. It keeps the host's state in <root>/fake, logs what changes it, fails
 // where <root>/fake/fails names a call, and runs <root>/fake/on/<call> after
@@ -91,6 +96,10 @@ case $name in
       show)
         if [[ $* == "show nomad.service -p ExecMainStartTimestamp --timestamp=unix --value" ]]; then
           cat "$fake/units/$2/$4" 2>/dev/null || echo
+          exit 0
+        fi
+        if [[ $* == "show -p UnitPath --value" ]]; then
+          cat "$fake/unit-path" 2>/dev/null || echo "/etc/systemd/system.control /run/systemd/system.control /run/systemd/transient /run/systemd/generator.early /etc/systemd/system /etc/systemd/system.attached /run/systemd/system /run/systemd/system.attached /run/systemd/generator /usr/local/lib/systemd/system /usr/lib/systemd/system /run/systemd/generator.late"
           exit 0
         fi
         [[ $# == 5 && $3 == -p && $5 == --value ]] || { echo "unexpected systemctl $*"; exit 1; }
@@ -736,10 +745,13 @@ func TestHostUpdatesUpgradeRefusesBeforeItChangesAnything(t *testing.T) {
 				"its configuration must say data_dir = \"/opt/nomad/data\", with the server and the client enabled\n", nil},
 		{"Nomad is a server only", func(h *updatesHost) { h.link("/proc/1234/fd/4", "/dev/null") }, "Nomad keeps no state in /opt/nomad/data/client, ", nil},
 		{"Nomad's state is in a folder with a like name", func(h *updatesHost) { h.link("/proc/1234/fd/3", "/opt/nomad/data/server2/raft.db") }, "Nomad keeps no state in /opt/nomad/data/server, ", nil},
-		{"Nomad is the program of an older start", func(h *updatesHost) { h.link("/proc/1234/exe", nomadProgram+" (deleted)") },
-			"after the upgrade: Nomad still runs a copy of /usr/local/bin/nomad that was replaced; restart it: sudo systemctl restart nomad\n", nil},
+		{"someone replaced Nomad's program", func(h *updatesHost) { h.link("/proc/1234/exe", nomadProgram+" (deleted)") }, someoneReplacedNomad, nil},
+		{"someone put the new Nomad there", func(h *updatesHost) {
+			h.write(nomadProgram, updatesHostNomad("2.1.1"), 0o755)
+			h.link("/proc/1234/exe", nomadProgram+" (deleted)")
+		}, someoneReplacedNomad, nil},
 		{"nomad.service starts a script", func(h *updatesHost) { h.link("/proc/1234/exe", "/opt/nomad/real\nnomad") },
-			"after the upgrade: nomad.service starts /usr/local/bin/nomad, but the program that runs is '/opt/nomad/real\\nnomad'\n", nil},
+			"nothing was changed: nomad.service starts /usr/local/bin/nomad, but the program that runs is '/opt/nomad/real\\nnomad'\n", nil},
 		{"Nomad ends", func(h *updatesHost) { h.write("/fake/units/nomad.service/MainPID", "0\n", 0o644) }, "after the upgrade: Nomad did not keep running\n", nil},
 		{"ES does not answer JSON", func(h *updatesHost) { h.write("/fake/health", "bad\ngateway", 0o644) }, "ES is not ready: bad gateway 200\n", nil},
 		{"Nomad is stopped", func(h *updatesHost) { h.write("/fake/units/nomad.service/ActiveState", "failed\n", 0o644) }, "Nomad and Docker must run before the upgrade", nil},
@@ -777,6 +789,10 @@ func TestHostUpdatesUpgradeRefusesBeforeItChangesAnything(t *testing.T) {
 		{"Nomad still runs after its stop", func(h *updatesHost) {
 			h.write("/fake/on/stop-nomad.service", "#!/bin/bash\necho deactivating >'"+h.path("/fake/units/nomad.service/ActiveState")+"'\n", 0o755)
 		}, "nomad did not stop", []string{"nomad_acl placement", "nomad_acl check", nomadArchive, "systemctl stop es", "systemctl stop nomad", "systemctl start nomad", "systemctl start es"}},
+		{"ES is no longer ready after the download", func(h *updatesHost) {
+			h.write("/fake/on/curl", "#!/bin/bash\necho '{\"status\": \"healthy\", \"ready\": false}' >'"+h.path("/fake/health")+"'\n", 0o755)
+		}, "ES was not ready just before the upgrade, so it could not say whether the new Nomad works\nhost updates: this run stopped es: it runs again, but ES is not ready: ",
+			[]string{"nomad_acl placement", "nomad_acl check", nomadArchive, "systemctl stop es", "systemctl start nomad", "systemctl start es"}},
 		// A run that ES took between the first look and its stop.
 		{"a run starts just before ES stops", func(h *updatesHost) {
 			h.write("/fake/on/stop-es.service", "#!/bin/bash\necho '[{\"Names\": [\"/late-run\"]}]' >'"+h.path("/fake/containers")+"'\n", 0o755)
@@ -1867,12 +1883,16 @@ func TestHostUpdatesRunWindow(t *testing.T) {
 			"restarting docker, which runs files that an update replaced: /usr/lib/x86_64-linux-gnu/libc.so.6",
 			[]string{"systemctl stop es", "systemctl restart docker", "systemctl restart nomad", "nomad_acl placement", "systemctl start es"}, "restarted docker, restarted nomad, restarted es"},
 		{"all three run replaced files", func(h *updatesHost) {
-			h.replaced("nomad", "10", currentMaps, "/usr/local/bin/nomad (deleted)")
+			h.replaced("nomad", "10", replacedLibrary, nomadProgram)
 			h.replaced("docker", "11", replacedLibrary, "/usr/bin/dockerd")
 			h.replaced("containerd", "12", replacedLibrary, "/usr/bin/containerd")
-		}, 0, "restarting nomad, which runs files that an update replaced: /usr/local/bin/nomad",
+		}, 0, "restarting nomad, which runs files that an update replaced: /usr/lib/x86_64-linux-gnu/libc.so.6",
 			[]string{"systemctl stop es", "systemctl restart containerd", "systemctl restart docker", "systemctl restart nomad", "nomad_acl placement", "systemctl start es"},
 			"restarted containerd, restarted docker, restarted nomad, restarted es"},
+		{"someone replaced Nomad's program", func(h *updatesHost) {
+			h.replaced("nomad", "1234", currentMaps, nomadProgram+" (deleted)")
+			h.replaced("docker", "11", replacedLibrary, "/usr/bin/dockerd")
+		}, 1, "refused, nothing was changed: " + someoneReplacedNomad, nil, ""},
 		{"only ES runs a replaced file", func(h *updatesHost) { h.replaced("es", "10", replacedLibrary, "/usr/local/lib/es") }, 0, "ES is ready",
 			[]string{"systemctl stop es", "nomad_acl placement", "systemctl start es"}, "restarted es"},
 		{"Vault and SPIRE run replaced files", func(h *updatesHost) {
@@ -2194,6 +2214,13 @@ func TestHostUpdatesUpgradeKnowsHowESRan(t *testing.T) {
 	output, code, _ := h.runBriefly("upgrade-nomad")
 	wantHostUpdates(t, output, code, 1, `the upgrade failed: ES is not ready: {"status": "healthy", "ready": false} 200 (after 1 s)`,
 		"failed: Nomad 2.1.1 did not pass, and Nomad 2.0.0 is back; ES is not ready: ")
+
+	// An ES that was not ready before proves nothing.
+	h = newUpdatesHost(t)
+	h.write(unfinishedNote, `{"command": "run-window", "since": "2026-12-27T04:00:00-05:00", "es": "running", "running": []}`, 0o600)
+	h.write("/fake/units/es.service/ActiveState", "inactive\n", 0o644)
+	output, code, _ = h.run("upgrade-nomad")
+	wantHostUpdates(t, output, code, 1, "refused, nothing was changed: ES was not ready just before the upgrade, so it could not say whether the new Nomad works\n")
 }
 
 // Nomad denies everything just after its start. A window that has started it
@@ -2292,6 +2319,8 @@ func TestHostUpdatesCheck(t *testing.T) {
 		}, "\nok         nomad placement: ok (host-mode network)", true},
 		{"another Nomad", func(h *updatesHost) { h.write(nomadProgram, updatesHostNomad("2.1.0"), 0o755) },
 			"attention  Nomad 2.1.0; upgrade-nomad moves it to the pinned 2.1.1 and its unit", false},
+		{"someone replaced Nomad's program", func(h *updatesHost) { h.nomadRuns("1234", nomadProgram+" (deleted)", "/opt/nomad/data") },
+			"attention  " + strings.TrimSpace(someoneReplacedNomad), false},
 		{"another unit file", func(h *updatesHost) {
 			h.write(nomadUnit, h.read(nomadUnit)+"# local\n", 0o644)
 		}, "attention  Nomad 2.1.1; upgrade-nomad moves it to the pinned 2.1.1 and its unit", false},
