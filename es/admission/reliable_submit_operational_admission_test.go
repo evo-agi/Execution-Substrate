@@ -303,7 +303,9 @@ func TestOperationalRetainedAdmissionCuts(t *testing.T) {
 		service := operationalProofService(t, f, func(s *Service) {
 			s.ownerPolicy = testOwnerPolicy(t, operationalFixtureRule(t, f))
 		})
+		logs := captureLog(t)
 		out := service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
+		requireFailedRuleLines(t, logs.String(), 0)
 		if state := operationalPrestageStateAt(t, f); out.kind != operationalAccepted || state.Posts != 1 {
 			t.Fatalf("the owner's exact rule: result=%+v state=%+v", out, state)
 		}
