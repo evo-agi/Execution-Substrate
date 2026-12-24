@@ -66,8 +66,9 @@ func fuzzVaultAllocatedBytes() uint64 {
 }
 
 func fuzzVaultAllocationLimit(inputLen int) uint64 {
-	// The first inputs allocate about 22 KiB.
-	return uint64(1<<20) + uint64(inputLen)*64
+	// Vault settings of 21,554 bytes with one certificate repeated allocate
+	// 2,501,784 bytes (116 per byte); the evidence record needs the most, at 165.
+	return uint64(1<<20) + uint64(inputLen)*256
 }
 
 func FuzzWorkloadZoneVaultConfigReader(f *testing.F) {

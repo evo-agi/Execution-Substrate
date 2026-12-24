@@ -259,8 +259,9 @@ func fuzzTrustAllocatedBytes() uint64 {
 }
 
 func fuzzTrustAllocationLimit(inputLen int) uint64 {
-	// The first inputs allocate about 27 KiB, or 57 KiB with -race.
-	return uint64(1<<20) + uint64(inputLen)*64
+	// A trust model of 100,571 bytes allocates 15,315,592 bytes (152 per byte).
+	// The evidence record needs the most, at 165 bytes per input byte.
+	return uint64(1<<20) + uint64(inputLen)*256
 }
 
 func FuzzTrustModelRecord(f *testing.F) {

@@ -414,8 +414,9 @@ func fuzzEvidenceAllocatedBytes() uint64 {
 }
 
 func fuzzEvidenceAllocationLimit(inputLen int) uint64 {
-	// The first inputs allocate about 62 KiB, or 177 KiB with -race.
-	return uint64(1<<20) + uint64(inputLen)*64
+	// An evidence record of 101,554 bytes allocates 16,759,504 bytes,
+	// the largest ratio of the three fuzz limits at 165 bytes per input byte.
+	return uint64(1<<20) + uint64(inputLen)*256
 }
 
 func FuzzArtifactEvidenceRecord(f *testing.F) {
