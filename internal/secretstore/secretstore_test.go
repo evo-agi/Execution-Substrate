@@ -56,12 +56,13 @@ type answeringStore struct {
 	secretstore.Store
 	signature []byte
 	err       error
+	ctx       context.Context
 	key       string
 	message   []byte
 }
 
-func (s *answeringStore) Sign(_ context.Context, key string, message []byte) ([]byte, error) {
-	s.key, s.message = key, message
+func (s *answeringStore) Sign(ctx context.Context, key string, message []byte) ([]byte, error) {
+	s.ctx, s.key, s.message = ctx, key, message
 	return s.signature, s.err
 }
 
@@ -114,6 +115,27 @@ func TestSignerReturnsOnlyWhatItsPublicKeyVerifies(t *testing.T) {
 	}
 }
 
+func TestSignerPassesOnTheCallersContext(t *testing.T) {
+	t.Parallel()
+
+	store := &answeringStore{err: errors.New("enough")}
+	signer, err := secretstore.NewSigner(store, "signing-1", make(ed25519.PublicKey, ed25519.PublicKeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, _ = signer.Sign(ctx, []byte("message"))
+	if store.ctx != ctx {
+		t.Error("Sign gives the store another context than the caller's")
+	}
+	store.ctx = nil
+	_ = signer.Check(ctx)
+	if store.ctx != ctx {
+		t.Error("Check gives the store another context than the caller's")
+	}
+}
+
 func TestSignerPassesOnTheStoresFailure(t *testing.T) {
 	t.Parallel()
 
@@ -130,8 +152,8 @@ func TestSignerPassesOnTheStoresFailure(t *testing.T) {
 	}
 }
 
-// What Check signs must not be a document that a service could be asked to
-// have signed. All of those are JSON.
+// What Check signs must not pass for a document that a service signed. All of
+// those are JSON.
 func TestSignerChecksWithATextThatIsNotJSON(t *testing.T) {
 	t.Parallel()
 

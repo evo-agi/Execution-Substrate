@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"execution-substrate/internal/secretstore"
@@ -112,7 +113,8 @@ func (c Config) Open(service string) (secretstore.Store, error) {
 // to other users. The checks are on the opened file, so they judge the file
 // that is read.
 func readFile(key, path string, private bool) ([]byte, error) {
-	file, err := os.Open(path)
+	// Without O_NONBLOCK, opening a named pipe waits until somebody writes.
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open secret_store.%s: %w", key, err)
 	}

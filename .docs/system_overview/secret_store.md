@@ -31,8 +31,9 @@ described in [runtime identity handoff](runtime_identity_handoff.md).
 
 `Bounded slice rule`
 
-- The private keys that a service signs with. They are made inside the store
-  and cannot be read out of it, by the service or by anyone else.
+- The private keys that a service signs with. They are made inside the store,
+  and no service can read one out of it. Whoever has full rights in the store
+  can (section 6).
 - The values a service presents to another system or uses itself, such as a
   token or a symmetric key. The service reads them.
 
@@ -57,7 +58,7 @@ These stay outside, because nothing could be read from the store without them:
   single hyphens between them, starting with a letter. Any other name is
   refused before the store is asked, so a name cannot lead out of the
   service's folder.
-- A secret is text of 1 byte to 64 KiB. A message to sign is 1 byte to 512 KiB.
+- A secret is text of 1 byte to 64 KiB. A message to sign is 1 byte to 4 KiB.
 - No call returns a private signing key, and no call writes to the store.
   Making keys and storing secrets is the operator's work, not a service's.
 - A failed call says which kind of failure it was, when it is one of these
@@ -65,21 +66,32 @@ These stay outside, because nothing could be read from the store without them:
 
 | Kind | Meaning |
 | --- | --- |
-| unavailable | the store cannot be reached, is sealed, did not answer in time or has a fault of its own |
+| unavailable | the store cannot be reached, is sealed, did not answer in time or has a fault of its own. The same call can work later |
 | refused | the store knows the service and does not allow it this, or does not accept its login |
 | not found | the service's folder holds no secret with this name |
 
-- An error never repeats what the store answered. It names the operation, the
-  secret's or key's name and the HTTP status. What the store knows about the
-  failure is in the store's own log.
+- An error never repeats what the store sent, or what sent something in its
+  place. It names the operation with its secret, key or role, and the HTTP
+  status if there was one. What the store knows about the failure is in the
+  store's own log.
+- When the caller gives up before the answer is there, the error says that. It
+  is of none of the three kinds, because it says nothing about the store.
+
+**A service signs a short statement, not a document.** The statement says what
+kind of document it is about and holds the document's SHA-256. So the message
+stays short however long the document is, and a store whose keys sign only short
+messages will do, such as AWS KMS with at most 4,096 bytes. The statements of
+AGS and EGS are defined in the change that moves their keys into the store.
+Until then both sign whole documents with the keys in their configuration files.
 
 **Signatures are checked.** A service does not call `Sign` itself. It uses the
 interface's signer, which is made for one key name and one public key. The
 signer returns a signature only when it verifies under that public key. So a
 wrong key in the store, or a wrong answer, stops the service instead of
 producing a signature that others refuse. The signer also has a check for the
-start of a service: it signs a fixed text that is not JSON, so that signature
-can never pass for one of a service's own documents, which all are JSON.
+start of a service: it signs a fixed text that is neither JSON, as all
+documents of the services are, nor a statement about a document. So that
+signature can never pass for one of theirs.
 
 ## 4. Configuration
 
@@ -111,8 +123,8 @@ A service that uses the store has one more group in its configuration file,
 }
 ```
 
-The private key file must be a regular file that other users can neither read
-nor write.
+All three files must be regular files. The private key file must be closed to
+other users: they can neither read nor write it.
 
 ## 5. What a service does with it
 
@@ -141,17 +153,26 @@ How the Vault client uses Vault, and so what the setup of Vault has to provide:
 | In Vault | What |
 | --- | --- |
 | auth method `cert/` | one role for each service, named after `role`. It trusts the CA of that service's login certificate |
-| secrets engine `transit/` | the signing keys, type `ed25519`, not exportable |
+| the tokens of each role | batch tokens that live 60 seconds at most, without Vault's policy `default`, and taken only from the host of the service |
+| secrets engine `transit/` | the signing keys, type `ed25519`, with export and plaintext backup off |
 | secrets engine `secrets/` | KV version 2. The secret `nomad-token` of the role `es` is at `es/nomad-token`, in the field `value` |
 | one policy for each role | `update` on `transit/sign/<key>` for each key the service signs with, and `read` on `secrets/data/<role>/*` if it reads secrets. Nothing else |
 | listener | TLS 1.3 |
 
 - **Login.** The client logs in with its certificate for every call and uses
-  the token it gets for that one call. It keeps no token. The role should give
-  out batch tokens that live for a minute: Vault does not store those, so a
-  login costs one short exchange on a connection that stays open. Nothing has
-  to be renewed, and after a restart of Vault the next call works without a
-  restart of the service.
+  the token it gets for that one call. It keeps no token. So a login costs one
+  short exchange on a connection that stays open, and nothing has to be
+  renewed.
+- **The client takes only batch tokens that live 60 seconds at most.** Vault
+  stores every other kind until it ends, by default for 32 days, so each call
+  would leave a token behind that still works. With any other kind of token the
+  call fails. The client cannot see the other two rules for tokens, so the
+  setup of Vault has to check those.
+- **An ended login certificate is a refused login.** The client looks at the
+  dates itself, because Vault answers as if it had a fault of its own.
+- **Whoever has the unseal key can get at the signing keys.** Vault makes a root
+  token for them, and with one a key's export can be turned on. No service can
+  do this: its policy lets it sign and nothing else.
 - **The login certificate is made for this purpose only.** It is not the
   certificate a service shows other services. Those get a new CA at each
   renewal, and Vault would have to be told each time, which takes its unseal
@@ -164,14 +185,16 @@ How the Vault client uses Vault, and so what the setup of Vault has to provide:
 - **Only the store named in the configuration is asked.** The client uses no
   proxy from the environment and follows no redirect.
 
-Vault stays sealed after a restart of the host until an operator unseals it.
-Until then no service that uses the store starts.
+Vault is sealed after every restart, of the host or of Vault alone, until an
+operator unseals it. Until then no service that uses the store starts, and one
+that is running can neither read nor sign. Once Vault is unsealed the next call
+works, without a restart of the service.
 
 ## 7. Another store
 
 A store can take Vault's place when it can do two things: give out a text by
-name to a caller it has authenticated, and sign with an Ed25519 key that it
-does not give out. It then needs:
+name to a caller it has authenticated, and sign a message of 4 KiB with an
+Ed25519 key that it does not give out. It then needs:
 
 1. a package beside `internal/secretstore/vault` that implements the interface;
 2. a value for `type`, and its case in `internal/secretstore/storeconfig`;

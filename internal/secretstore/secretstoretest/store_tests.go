@@ -217,10 +217,12 @@ func testCancelled(t *testing.T, f Fixture) {
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("Read for a caller that is gone: %v, want context.Canceled", err)
 	}
+	wantKind(t, "Read for a caller that is gone", err, nil)
 	_, err = f.Store.Sign(ctx, "signing-1", []byte("message"))
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("Sign for a caller that is gone: %v, want context.Canceled", err)
 	}
+	wantKind(t, "Sign for a caller that is gone", err, nil)
 }
 
 func testSeveralCallers(t *testing.T, f Fixture) {

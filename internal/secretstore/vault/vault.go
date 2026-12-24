@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -28,6 +29,10 @@ import (
 // holds a secret of secretstore.MaxSecretBytes, at most six bytes for each of
 // its bytes as JSON text.
 const maxAnswerBytes = 1 << 20
+
+// maxTokenSeconds is the longest life of a token that the client takes from a
+// login. It uses each token once, at once.
+const maxTokenSeconds = 60
 
 // Settings is what a Store needs to know. New checks all of it.
 type Settings struct {
@@ -53,6 +58,8 @@ type Store struct {
 	role    string
 	timeout time.Duration
 	client  *http.Client
+	// login is the certificate of the client's logins.
+	login *x509.Certificate
 }
 
 var _ secretstore.Store = (*Store)(nil)
@@ -90,10 +97,15 @@ func New(settings Settings) (*Store, error) {
 		return nil, errors.New("the secret store's timeout must be greater than 0")
 	}
 	certificate := settings.Certificate
+	login, err := x509.ParseCertificate(certificate.Certificate[0])
+	if err != nil {
+		return nil, fmt.Errorf("the certificate for the login to the secret store cannot be read: %w", err)
+	}
 	return &Store{
 		baseURL: "https://" + host,
 		role:    settings.Role,
 		timeout: settings.Timeout,
+		login:   login,
 		client: &http.Client{
 			// A redirect is an answer like any other unexpected one: a
 			// followed one would carry the token to where it points.
@@ -112,6 +124,12 @@ func New(settings Settings) (*Store, error) {
 						return &certificate, nil
 					},
 				},
+				// A connection that is being made does not end with the call
+				// that wanted it: net/http lets it go on for a later call.
+				// Without these two limits, each call to a Vault that accepts
+				// connections and says nothing would leave one open.
+				DialContext:         (&net.Dialer{Timeout: settings.Timeout}).DialContext,
+				TLSHandshakeTimeout: settings.Timeout,
 				IdleConnTimeout:     90 * time.Second,
 				MaxIdleConnsPerHost: 4,
 			}),
@@ -210,9 +228,16 @@ func notEd25519Key(key string) error {
 // callWithLogin logs in and makes one request with the token it got. The
 // token is used for nothing else and not kept.
 func (s *Store) callWithLogin(ctx context.Context, operation, method, path string, request, answer any) (int, error) {
+	// Vault answers a certificate that has ended like a fault of its own.
+	if now := time.Now(); now.Before(s.login.NotBefore) || now.After(s.login.NotAfter) {
+		return 0, fmt.Errorf("%w: the login certificate for role %q is valid from %s to %s, and this host's clock says %s; set the clock right, or run the Vault setup again",
+			secretstore.ErrRefused, s.role, s.login.NotBefore.UTC().Format(time.RFC3339), s.login.NotAfter.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339))
+	}
 	var login struct {
 		Auth struct {
-			ClientToken string `json:"client_token"`
+			ClientToken   string `json:"client_token"`
+			TokenType     string `json:"token_type"`
+			LeaseDuration int    `json:"lease_duration"`
 		} `json:"auth"`
 	}
 	loginOperation := fmt.Sprintf("log in as role %q", s.role)
@@ -230,11 +255,13 @@ func (s *Store) callWithLogin(ctx context.Context, operation, method, path strin
 	if !tokenPattern.MatchString(login.Auth.ClientToken) {
 		return 0, unexpectedAnswer(loginOperation)
 	}
+	// Vault stores every token that is not a batch token until it ends, so
+	// each call would leave one there.
+	if login.Auth.TokenType != "batch" || login.Auth.LeaseDuration < 1 || login.Auth.LeaseDuration > maxTokenSeconds {
+		return 0, fmt.Errorf("Vault's role %q does not give out batch tokens that live 1 to %d seconds; run the Vault setup again", s.role, maxTokenSeconds)
+	}
 	return s.call(ctx, operation, method, path, login.Auth.ClientToken, request, answer)
 }
-
-// errSealed is what call returns for the answer of a sealed Vault.
-var errSealed = fmt.Errorf("%w: Vault is sealed; unseal it", secretstore.ErrUnavailable)
 
 // call makes one request and returns the status of the answer. It decodes
 // the body of a 200 into answer and drops every other body.
@@ -264,15 +291,15 @@ func (s *Store) call(ctx context.Context, operation, method, path, token string,
 
 	response, err := s.client.Do(httpRequest)
 	if err != nil {
-		return 0, s.transportError(operation, err)
+		return 0, s.transportError(ctx, operation, err)
 	}
 	defer response.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxAnswerBytes+1))
 	if err != nil {
-		return 0, s.transportError(operation, err)
+		return 0, s.transportError(ctx, operation, err)
 	}
 	if response.StatusCode == http.StatusServiceUnavailable && isSealed(data) {
-		return 0, errSealed
+		return 0, fmt.Errorf("%w: Vault is sealed and cannot %s; unseal it", secretstore.ErrUnavailable, operation)
 	}
 	if response.StatusCode != http.StatusOK {
 		return response.StatusCode, nil
@@ -291,16 +318,48 @@ func isSealed(body []byte) bool {
 	return json.Unmarshal(body, &answer) == nil && len(answer.Errors) == 1 && answer.Errors[0] == "Vault is sealed"
 }
 
-func (s *Store) transportError(operation string, err error) error {
-	// The *url.Error around it repeats the method and the address.
-	var urlError *url.Error
-	if errors.As(err, &urlError) {
-		err = urlError.Err
+// transportError is the error for a request that got no whole answer.
+func (s *Store) transportError(ctx context.Context, operation string, err error) error {
+	var limit interface{ Timeout() bool }
+	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
+		return fmt.Errorf("the caller gave up while Vault at %s was asked to %s: %w", s.baseURL, operation, context.Canceled)
+	case ctx.Err() != nil || errors.As(err, &limit) && limit.Timeout():
+		return fmt.Errorf("%w: Vault at %s did not answer in time to %s; check the vault service: %w", secretstore.ErrUnavailable, s.baseURL, operation, context.DeadlineExceeded)
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("%w: Vault at %s did not answer in time to %s; check the vault service: %w", secretstore.ErrUnavailable, s.baseURL, operation, err)
+	return fmt.Errorf("%w: cannot reach Vault at %s to %s; check the vault service: %s", secretstore.ErrUnavailable, s.baseURL, operation, connectionProblem(err))
+}
+
+// connectionProblem says in words of its own what err is. The text of an error
+// of net/http, crypto/tls or crypto/x509 can repeat what the other side sent:
+// parts of its answer with the token in them, or, before anything shows that
+// it is Vault, names in its certificate with line ends in them. Only the text
+// of a *net.OpError is passed on. It holds the address, and the words that
+// the operating system or crypto/tls has for a fault.
+func connectionProblem(err error) string {
+	var (
+		network     *net.OpError
+		certificate *tls.CertificateVerificationError
+		otherCA     x509.UnknownAuthorityError
+		otherName   x509.HostnameError
+		invalid     x509.CertificateInvalidError
+	)
+	switch {
+	case errors.As(err, &network):
+		return network.Error()
+	case errors.As(err, &otherCA):
+		return "its certificate is not from a configured CA"
+	case errors.As(err, &otherName):
+		return "its certificate is not for the configured server name"
+	case errors.As(err, &invalid) && invalid.Reason == x509.Expired:
+		return "its certificate has ended or is not valid yet"
+	case errors.As(err, &certificate):
+		return "its certificate cannot be trusted"
+	case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF):
+		return "the connection ended before the whole answer was there"
+	default:
+		return "what answers there does not speak HTTPS as Vault does"
 	}
-	return fmt.Errorf("%w: cannot reach Vault at %s to %s; check the vault service: %w", secretstore.ErrUnavailable, s.baseURL, operation, err)
 }
 
 // statusError is the error for an answer that the operation has no own
