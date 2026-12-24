@@ -344,12 +344,9 @@ whose private half is public, or that needs none, proves nothing.
   at startup, and ES refuses one as any `verification` key at startup, all
   through the one shared package `internal/knownkeys`. No service keeps its
   own copy of the rule.
-- `scripts/internal/signingkeygen` generates each host's own AGS and EGS
-  keys, and `scripts/72_supported_local_setup.sh` uses it for every
-  supported-local install (`configuration.md`, "Signing keys").
-  `scripts/remote_alpha_rotate_signing_keys.sh` gives the Remote Alpha box
-  new keys of the same form (`remote_supported_host_alpha.md`, "Remote
-  Signing Key Rotation").
+- `scripts/vault_setup.sh` makes each host's own AGS and EGS keys inside the
+  host's secret store, and `scripts/72_supported_local_setup.sh` does the same
+  for every supported-local install (`configuration.md`, "Signing keys").
 
 ### Public surface
 
@@ -380,16 +377,12 @@ whose private half is public, or that needs none, proves nothing.
   placeholder of zeros is refused like a known key. A test derives the eight
   points from the curve and checks the list against every encoding of them
   under which a signature made without a key verifies.
-- AGS and EGS refuse a 64-byte `signer.private_key_hex` whose second half is
-  not the public key of its first half. Its signatures verify under no key,
-  and they would give the seed away once the same bytes were signed again
-  under the right public key.
 - AGS and EGS refuse a configuration file that other users can read or
-  write, or that is not a regular file, since it holds the private key: the
-  check is on the opened file.
-- AGS and EGS check the public key derived from `signer.private_key_hex`
-  (a 32-byte seed, or a 64-byte private key, whose seed and public half are
-  both checked) and `signer.public_key_hex`. ES checks the `public_key_hex`
+  write, or that is not a regular file, since whoever writes it chooses the
+  key: the check is on the opened file.
+- AGS and EGS check `signer.public_key_hex`, and use no signature that does
+  not verify under it (`secret_store.md`, section 3), so neither can sign with
+  a known key. ES checks the `public_key_hex`
   of `verification.trust_model`, `verification.provenance`,
   `verification.derivation_attestation` and
   `verification.workload_identity_binding`.
@@ -398,9 +391,10 @@ whose private half is public, or that needs none, proves nothing.
   `scripts/internal/esconfigcheck` is one. A host still on known keys is
   stopped by AGS, EGS and ES refusing to start on binaries that have the
   check, whichever path installed them.
-- Outside Go test files, every value given to a signer or verification key
-  field (`private_key_hex`, `public_key_hex`) in the repository is a known
-  key, so no configuration it ships or a script writes can give a real
+- Outside Go test files, every value given to a public key field
+  (`public_key_hex`) in the repository is a known
+  key, and there is no value for a private one (`private_key_hex`), so no
+  configuration it ships or a script writes can give a real
   install a key a service accepts. A test in `internal/knownkeys` scans the
   repository for values given to those fields, and another loads each
   example configuration: refused as it is, with exactly the known-key error,
@@ -435,8 +429,8 @@ whose private half is public, or that needs none, proves nothing.
 
 The services reach the secrets that they do not keep themselves through one
 interface, `internal/secretstore`: read a secret by its name, and have a
-message signed by a key that no service can read. The store is Vault, and only `internal/secretstore/vault` knows that. No service uses the interface
-yet. The contract is on its own page,
+message signed by a key that no service can read. The store is Vault, and only `internal/secretstore/vault` knows that. AGS and
+EGS sign through the interface; ES does not use it yet. The contract is on its own page,
 [secret store](secret_store.md): what belongs in the store, the interface, the
 `secret_store` configuration group, how a service behaves when the store fails,
 and what Vault has to provide.
@@ -1858,7 +1852,7 @@ The following cross-service seams are active today and explicitly not fixed arch
 - The EGS runtime-trust form and response wrapper.
 - The ES/runtime identity handoff surface, including reserved path conventions.
 - The runtime-profile selection vocabulary and whether it remains annotation based.
-- Signing-key custody: AGS and EGS hold their private keys inline in their configuration files, and rotating a key is a configuration change (section 3B).
+- Signing-key rotation: AGS and EGS name one key of the secret store each in their configuration files, so moving to another key is a configuration change and a restart (section 3B).
 
 This section is not a proposal for replacements. It exists to prevent future readers from preserving the current choreography by accident.
 

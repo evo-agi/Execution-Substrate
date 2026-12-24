@@ -57,6 +57,7 @@ can write.
 | --- | --- | --- |
 | all four | the config file, `tls.cert_file`, `tls.key_file`, `tls.client_ca_file` | |
 | ARS | `storage.index_file` | `storage.root_dir`, `storage.runtime_dir`, the folder of `storage.index_file` |
+| AGS and EGS | `secret_store.client_cert_file`, `client_key_file` and `root_ca_file` | |
 | AGS | `dependencies.artifact_registry.client_cert_file`, `client_key_file` and `root_ca_file` | |
 | ES | the same three, and the same three of `dependencies.execution_governance` | `state.dir`, which has stricter rules of its own (ES, "state") |
 | ES with submit configured | `nomad.root_ca_file`, `nomad.token_file`, `execution.retained_result_auth.key_file`, `execution.runtime_support_binary`, the file that `SSL_CERT_FILE` names | `execution.staging_root_dir`, `execution.results_root_dir` |
@@ -134,8 +135,9 @@ What the rule does not cover:
   and the launcher judges them. Whoever owns a file can change it, so where ES
   runs as root without a launcher, give each file to root.
 - Some files have stricter rules of their own: the retained-result key and
-  the Nomad token must belong to ES's user, and AGS and EGS refuse a config
-  that other users can read (see "Signing keys").
+  the Nomad token must belong to ES's user, AGS and EGS refuse a config
+  that other users can read (see "Signing keys"), and other users can neither
+  read nor write the key file of a `secret_store` group.
 - The rule believes the owner and the mode that the file system reports. On
   macOS it looks at no mounts, and a volume that ignores ownership shows every
   user its files as their own: keep no path of a service on one.
@@ -284,6 +286,7 @@ until then this section describes current behavior.
 - `authorization`
 - `dependencies`
 - `signer`
+- `secret_store`
 
 ### Required fields
 
@@ -297,13 +300,14 @@ until then this section describes current behavior.
 - `dependencies.artifact_registry.timeout_seconds`
 - `signer.algorithm`
 - `signer.key_id`
-- `signer.private_key_hex`
+- `signer.key_name`
 - `signer.public_key_hex`
+- every field of `secret_store` ([secret_store.md](secret_store.md#4-configuration))
 
 ### Required external dependencies
 
 - ARS write boundary over HTTPS
-- Ed25519 signer key material
+- the secret store, with the Ed25519 key that `signer.key_name` names
 
 ### Minimal valid configuration
 
@@ -311,7 +315,8 @@ until then this section describes current behavior.
 - `dependencies.artifact_registry.base_url` must be an absolute `https://` URL
 - `authorization.allowed_spiffe_path_prefixes` must contain the SPIFFE path prefixes allowed to call `POST /v1/artifacts:publish`
 - AGS validates each allowed SPIFFE path prefix at startup with the same rule as ARS and ES (see the ES section below and `contracts.md` section 3A)
-- signer key material must match the public key ES verifies and the signer key ID EGS allows
+- `signer.public_key_hex` must be the public key ES verifies with, and `signer.key_id` the signer key ID EGS allows
+- AGS starts only once the store has signed with the key and the signature verifies under `signer.public_key_hex`
 - the signer key must be this host's own: AGS refuses at startup a key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" below)
 - the caller allowlist is deployment-configured rather than hard-coded in AGS; section "Callers the repository's configs allow" below lists the callers each repo-owned config, script and runbook puts in it
 - the first repo-owned non-operator caller activation path uses `service/control-plane`; prefer a narrow allowlist such as `["operator/local", "service/control-plane"]` over a broad `service/` prefix
@@ -331,6 +336,7 @@ AGS no longer exposes a legacy-signing compatibility control. The current publis
 - `tls`
 - `security`
 - `signer`
+- `secret_store`
 - `runtime_trust`
 - `publication`
 
@@ -339,19 +345,22 @@ AGS no longer exposes a legacy-signing compatibility control. The current publis
 - `security.bootstrap_issuer_common_name`
 - `signer.algorithm`
 - `signer.key_id`
-- `signer.private_key_hex`
+- `signer.key_name`
 - `signer.public_key_hex`
+- every field of `secret_store` ([secret_store.md](secret_store.md#4-configuration))
 - `publication.version`
 - `publication.update_revision`
 
 ### Required external dependencies
 
-- none for runtime calls
-- signer key material for runtime-trust signing
+- the secret store, with the Ed25519 key that `signer.key_name` names. EGS
+  signs the trust model for every request that carries a nonce, and ES makes
+  one for every admission, so while the store is unavailable ES admits nothing
 
 ### Minimal valid configuration
 
 - `signer.algorithm` must be `ed25519`
+- EGS starts only once the store has signed with the key and the signature verifies under `signer.public_key_hex`
 - the signer key must be this host's own: EGS refuses at startup a key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" below)
 - `publication.update_revision` must be greater than `0` and at most
   2^53-1 (9007199254740991). EGS signs it as the `sequence` of its v2 trust
@@ -396,35 +405,36 @@ For a minimal active system, `runtime_trust.signer_policy.allowed_signers` must 
 
 ## Signing keys
 
-AGS seals artifact evidence with its signer key and EGS signs the runtime-trust
-policy with its own; ES verifies both with the public keys in its
-`verification` group. Whoever holds the AGS private key can publish as any
-publisher, and whoever holds the EGS private key can allow any signer, so
+AGS seals artifact evidence with its signing key and EGS signs the
+runtime-trust policy with its own; ES verifies both with the public keys in
+its `verification` group. Whoever can sign with the AGS key can publish as any
+publisher, and whoever can sign with the EGS key can allow any signer, so
 ES's publisher checks, including workload grants that name the signer, hold
-only while those keys are secret to the host.
+only while nobody else can use those keys.
 
-- Each host has its own AGS key and its own EGS key, generated on that host.
-  A key is never copied from this repository or from another host.
-- `scripts/internal/signingkeygen` generates one: `go run
-  ./scripts/internal/signingkeygen ags /abs/path/new-file.json` writes a new
-  Ed25519 key from `crypto/rand` as the `signer` object AGS and EGS take,
-  into a new file with mode 0600 in a folder that the user running it or
-  root owns and that no other user can write (or that has the sticky bit),
-  and prints only the public part
-  (`algorithm`, `key_id`, `public_key_hex`) for ES `verification` and the EGS
-  allow list. Its key ID is the role, `ags` or `egs`, a hyphen, and the first
-  16 hex digits of the SHA-256 of the public key, so a new key gets a new key
-  ID; the key ID is a name, and ES verifies the key itself.
-- `scripts/72_supported_local_setup.sh` generates a fresh AGS key and a fresh
-  EGS key for every proof root this way and writes them into `ags.json` and
-  `egs.json`; every config it writes is created new with mode 0600, and the
-  generated key files are removed once the configs hold the keys.
-- The config file that holds a private key is readable only by the account
-  that runs the service and by root: mode 0600 for supported-local, and
-  `root:<service group>` mode 0640 for the Remote Alpha services. AGS and EGS
-  refuse at startup a config that other users can read or write, that its
-  group can write, or that is not a regular file. Whoever writes the config
-  chooses the key.
+- Each host has its own AGS key and its own EGS key. They are made inside the
+  host's secret store and do not leave it: AGS and EGS send what they sign to
+  the store and get a signature back ([secret_store.md](secret_store.md)). No
+  configuration file holds a private key.
+- `signer.key_name` is what the store calls the key, and
+  `signer.public_key_hex` is its public half. A signature that does not verify
+  under it is not used, so a wrong name or a wrong public key stops the
+  service at its start.
+- `signer.key_id` is what EGS and ES call the key. It is a name: ES verifies
+  with the key itself. `scripts/remote_alpha_rotate_signing_keys.sh` and
+  supported-local make it from the role, `ags` or `egs`, a hyphen, and the
+  first 16 hex digits of the SHA-256 of the public key, so a new key gets a
+  new key ID.
+- `scripts/vault_setup.sh` makes the keys and writes the name and the public
+  half of each into `/etc/execution-substrate/secret-store/ags.json` and
+  `egs.json`, beside the `secret_store` group that the service needs. Its
+  `configure --new-signing-key` makes the next key of a service, which changes
+  nothing until the service's configuration names it.
+- Whoever writes the config of AGS or EGS chooses the key and the store, so it
+  is mode 0600 for supported-local, and `root:<service group>` mode 0640 for
+  the Remote Alpha services. AGS and EGS refuse at startup a config that other
+  users can read or write, that its group can write, or that is not a regular
+  file.
 - AGS and EGS refuse at startup a signer key, and ES refuses at startup any
   `verification` key, whose private seed is one byte repeated
   (`.docs/system_overview/contracts.md`, section 3B). That family holds the
@@ -464,12 +474,11 @@ only while those keys are secret to the host.
   that backup's records; the command's refusal names the backup and says
   to move it out of the backups folder, not ES's step of giving the host
   its own key (red-team D of PR #122, RT122-1).
-- AGS and EGS refuse a 64-byte private key whose second half is not the
-  public key of its first half; `signingkeygen` writes 32-byte seeds.
-- `scripts/remote_alpha_rotate_signing_keys.sh` gives the Remote Alpha box
-  new AGS and EGS keys and points EGS and ES at them, with a backup and a
-  rollback (`remote_supported_host_alpha.md`, "Remote Signing Key
-  Rotation").
+- `scripts/remote_alpha_rotate_signing_keys.sh` moves AGS and EGS of the
+  Remote Alpha box to their newest keys in the store and points EGS and ES at
+  them, with a backup and a rollback (`remote_supported_host_alpha.md`,
+  "Remote Signing Key Rotation"). It also moves a host whose private keys are
+  still in `ags.json` and `egs.json` to the store.
 - Changing a host's keys makes ES refuse evidence sealed with the old AGS key,
   so artifacts published before the change must be published again from
   their sources through AGS, into an ARS index that does not hold their old

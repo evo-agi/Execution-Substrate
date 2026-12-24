@@ -98,17 +98,21 @@ func TestSecretStoreImportProblemsFindsEachProblem(t *testing.T) {
 	}
 }
 
-// The documents say that no service uses the store. The first one that does
-// has to change them.
-func TestSecretStoreDocsSayWhetherAServiceUsesIt(t *testing.T) {
+// The documents say which services use the store. The next one that does has
+// to change them.
+func TestSecretStoreDocsSayWhichServicesUseIt(t *testing.T) {
 	_, users := secretStoreImportProblems(moduleImports(t))
-	if len(users) != 0 {
-		t.Errorf("%q use the secret store: say so in %s, section 1, .docs/system_overview/contracts.md, sections 3B and 3C, and PLANS.md, and then change this test", users, secretStoreDoc)
+	var services []string
+	for _, user := range users {
+		services = append(services, strings.Split(user, "/")[0])
+	}
+	if services = slices.Compact(services); !slices.Equal(services, []string{"ags", "egs"}) {
+		t.Errorf("%q use the secret store: say so in %s, section 1, .docs/system_overview/contracts.md, sections 3B and 3C, and PLANS.md, and then change this test", services, secretStoreDoc)
 	}
 	for path, sentence := range map[string]string{
-		secretStoreDoc:                       "No service uses them yet: AGS and EGS still read their signing keys from their configuration files ([Signing keys](configuration.md#signing-keys)), and ES its Nomad token and result key from files.",
-		".docs/system_overview/contracts.md": "No service uses the interface yet.",
-		"PLANS.md":                           "(contract: `.docs/system_overview/secret_store.md`), which `scripts/vault_setup.sh` sets up; no service uses it yet.",
+		secretStoreDoc:                       "AGS and EGS sign through the store ([Signing keys](configuration.md#signing-keys)). ES still reads its Nomad token and result key from files.",
+		".docs/system_overview/contracts.md": "AGS and EGS sign through the interface; ES does not use it yet.",
+		"PLANS.md":                           "(contract: `.docs/system_overview/secret_store.md`), which `scripts/vault_setup.sh` sets up; AGS and EGS sign through it, and ES's secrets are to move there too.",
 	} {
 		assertContainsAll(t, path, compactText(mustRead(t, path)), sentence)
 	}

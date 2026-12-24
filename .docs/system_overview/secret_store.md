@@ -13,12 +13,11 @@ All services reach the store through one Go interface,
 knows that the store is HashiCorp Vault. So another store can take Vault's
 place without a change to a service.
 
-**Status.** The interface, the Vault client and their tests exist. No service
-uses them yet: AGS and EGS still read their signing keys from their
-configuration files ([Signing keys](configuration.md#signing-keys)), and ES
-its Nomad token and result key from files. Each moves in its own change, which
-updates this paragraph. `scripts/vault_setup.sh` sets Vault up for this
-contract (section 7). No supported setup of a host runs it yet.
+**Status.** AGS and EGS sign through the store
+([Signing keys](configuration.md#signing-keys)). ES still reads its Nomad token
+and result key from files. They move in a change of their own, which updates
+this paragraph. `scripts/vault_setup.sh` sets Vault up for this contract
+(section 7).
 
 This contract is about the secrets of the services. It is not about workloads:
 a run never reaches this store, and what a workload gets from Vault is
@@ -284,6 +283,8 @@ operator are in the runbook
 - **Settings.** `<service>.json` in the second folder holds the group
   `secret_store` for the service's configuration, and the names and public keys
   of its signing keys. It holds nothing secret, and no service reads it.
+  The key rotation of a host does
+  ([Remote Signing Key Rotation](remote_supported_host_alpha.md#remote-signing-key-rotation)).
 - **The settings are the record of the signing keys.** `configure` stops when
   Vault no longer has a key that they name, or has another one under its name,
   and it does not take over a key that they do not name. When the file is missing

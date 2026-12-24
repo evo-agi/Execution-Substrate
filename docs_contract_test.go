@@ -15968,11 +15968,11 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		t.Fatalf("contracts.md section 3B's temporary compatibility edges are %q, want only \"- None. The rule refuses; it keeps no old key working.\"", edges)
 	}
 	assertContainsAll(t, "a rotation keeps what the carry-over reads", remote,
-		"Once the rotated host has run its smoke test, delete the backup's copies of `ags.json` and `egs.json`, since they hold the old private keys, and treat any later copy of `/etc/execution-substrate` as secret.",
-		"Keep the rest of the folder: the Revoke runbook's step 7 reads its `ars-index.json` and its `es.json`, which hold no private key, to carry over the revocations of the records this rotation retired.",
+		"A backup of the rotation that moved the host to the store, and every older one, holds private keys: its `ags.json` and `egs.json` have them. Once the rotated host has run its smoke test, delete those two files, and treat any copy of `/etc/execution-substrate` from that time as secret.",
+		"Keep the rest of the folder, of every rotation: the Revoke runbook's step 7 reads its `ars-index.json` and its `es.json`, which hold no private key, to carry over the revocations of the records this rotation retired.",
 		"Without that `ars-index.json` and `es.json`, a revocation of such a record lapses at the move to claims schema v2.",
-		"A backup whose `es.json` trusts the AGS key the repository's example configurations published, as a host's first rotation leaves it, is the exception: anyone could have sealed its records, so step 7 refuses it; delete that folder whole.",
-		"Once `ags.json` and `egs.json` are deleted, the folder can no longer be rolled back, and `check` and `apply` read only a finished rotation's records (`summary.json`, `rollback-started.json`, `rollback.json`), not its copies.")
+		"A backup whose `es.json` trusts the AGS key the repository's example configurations published, as a host's first rotation left it, is the exception: anyone could have sealed its records, so step 7 refuses it; delete that folder whole.",
+		"Once they are deleted, the folder can no longer be rolled back, and `check` and `apply` read only a finished rotation's records (`summary.json`, `rollback-started.json`, `rollback.json`), not its copies.")
 	assertContainsNone(t, "a rotation keeps what the carry-over reads", remote,
 		"delete the rotation's backup folder, since it holds the old private keys")
 	assertContainsAll(t, "ES and EGS boundaries", boundaries,
