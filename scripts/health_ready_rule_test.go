@@ -458,7 +458,8 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusProbeRequiresStatus200(t *testin
 // The pinned text judges the answer's body. How a file judges the HTTP
 // status is not pinned here: the ES upgrade, the rotation, the service upgrade
 // and the operator healthcheck status require exactly 200, and their tests
-// above pin that, as the ES deploy tool's own tests do for it. The
+// above pin that, as the own tests of the ES deploy tool and of the host
+// updates do for those two. The
 // hardening tools, the ES config TLS preparation, the Vault service-user
 // migration and bringup also require exactly 200, and the tests beside each
 // of those tools pin that.
@@ -480,6 +481,9 @@ var healthProbeRule = map[string]struct {
 		`    if answer.get("status") == "healthy" and answer.get("ready") is True:` + "\n        return url, \"ready\"",
 		`return state == "active" and answer == "ready", {"unit": state, "health": {url: answer}}`,
 		`seen[name] = {"ready": state == "active" and answer == "ready", "unit": state, "health": {url: answer}}`,
+	}},
+	"internal/remote_alpha_host_updates.py": {2, []string{
+		`        if result.returncode == 0 and code == "200" and answer["status"] == "healthy" and answer["ready"] is True:` + "\n            return None",
 	}},
 	"internal/remote_alpha_operator_healthcheck_tls_renew.sh": {7, []string{
 		`sys.exit(0 if isinstance(answer, dict) and answer.get("status") == "healthy" and answer.get("ready") is True else 1)`,
