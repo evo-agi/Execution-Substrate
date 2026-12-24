@@ -4318,6 +4318,7 @@ var operationalGuardReviewedDependencyPackages = map[string]string{
 	"github.com/cedar-policy/cedar-go/types":                 "github.com/cedar-policy/cedar-go@v1.9.5",
 	"github.com/cedar-policy/cedar-go/x/exp/ast":             "github.com/cedar-policy/cedar-go@v1.9.5",
 	"github.com/cedar-policy/cedar-go/x/exp/schema":          "github.com/cedar-policy/cedar-go@v1.9.5",
+	"github.com/cedar-policy/cedar-go/x/exp/schema/resolved": "github.com/cedar-policy/cedar-go@v1.9.5",
 	"github.com/cedar-policy/cedar-go/x/exp/schema/validate": "github.com/cedar-policy/cedar-go@v1.9.5",
 	"github.com/go-jose/go-jose/v4":                          "github.com/go-jose/go-jose/v4@v4.1.6",
 	"github.com/go-jose/go-jose/v4/jwt":                      "github.com/go-jose/go-jose/v4@v4.1.6",
