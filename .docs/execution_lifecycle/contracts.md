@@ -2282,7 +2282,7 @@ The marker says how the workload ended:
 | `killed` | was ended by a signal that the supervisor did not send, for example because memory ran out | 128 plus the signal's number | none | none |
 | `timed_out` | was still running at its `timeout_seconds` | `124` | 20 seconds | 5 seconds |
 | `stopped` | was told to stop: a cancel, a stop by the operator, or Nomad's own limit on the run | `143` | 20 seconds | 2 seconds |
-| `identity_lost` | was stopped because the identity helper ended | `1` | has no identity | 5 seconds |
+| `identity_lost` | lost its identity: the identity helper ended, or had no token for it | `1` | has no identity | 5 seconds, or none needed when it has ended |
 
 - The first cause counts. A run that is cancelled while it finishes after its
   time limit stays `timed_out`, and gets at most the time a cancel leaves it.
@@ -2290,6 +2290,12 @@ The marker says how the workload ended:
   the moment its workload ends, or within a quarter of a second after it, is
   `stopped`. A host that shuts down tells every process to stop at once, and a
   workload that ends because of that has not finished its work.
+- A lost identity counts before the workload's own end too. When a workload with
+  an identity has ended by itself, the supervisor asks the identity endpoint
+  (section 14) for a token. If it gets none, the run is `identity_lost`, with any
+  exit code of the workload: a workload that gets no token can end for that
+  reason, and with exit code 0. A run that had just finished its work can be
+  `identity_lost` too.
 - The exit code alone does not tell the end: a workload can itself exit with
   `124` or `143`.
 - A workload has ended by itself once its first process has. The supervisor
@@ -2315,6 +2321,9 @@ The marker says how the workload ended:
   `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, `SIGTERM`, `SIGWINCH` and
   `SIGRTMIN+3` as a stop, and the workload gets `SIGTERM` for each of them.
   With any other signal a stopped run ends without a marker.
+- A stop that comes while the supervisor still prepares the run ends the run at
+  once, with exit code `143`. The workload then never starts, and there is no
+  marker and no result.
 - When memory runs out, the kernel ends a process of the workload before the
   supervisor: the workload's `oom_score_adj` is 500. That holds for the memory
   of the host too, so a workload is among the first to go when that runs out.
@@ -2839,6 +2848,11 @@ Successful response is `200` JSON with these fields:
 - `EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery
   contract only. It is not raw SPIRE socket exposure, Vault token brokerage,
   runtime-config authority, or a secret payload.
+- The endpoint answers a request with the error `identity_unavailable` when it
+  has no valid token, for example because SPIRE has not answered in time. From
+  then on it has none for any request, and the run ends as `identity_lost`
+  (section 9), also when SPIRE answers again: a workload may have given up work
+  because it got no token.
 - ES derives the bounded workload-vault handoff from workload-zone vault runtime fields plus `workload_vault_auth.default_mode`.
 - If that runtime config supplies Vault CA trust material, ES stages it as workload-visible trust files and uses standard TLS environment rather than disabling verification.
 - ES does not turn runtime identity or Vault-auth failures into a distinct ES lifecycle phase.

@@ -111,6 +111,50 @@ func TestHelperServerHandleConnectionRejectsUnsupportedRequest(t *testing.T) {
 	}
 }
 
+// A workload may give up because a request got no token. A token that comes
+// after that must not hide it from the supervisor, which asks last.
+func TestARefusedRequestMeansThatNoLaterOneGetsAToken(t *testing.T) {
+	valid := cachedToken{jwt: "header.payload.signature", expiry: time.Now().Add(time.Minute)}
+	expired := cachedToken{jwt: "header.payload.signature", expiry: time.Now().Add(-time.Second)}
+	ask := func(server *helperServer) string {
+		serverConn, clientConn := net.Pipe()
+		defer clientConn.Close()
+		go server.handleConnection(serverConn)
+		if _, err := clientConn.Write([]byte("{\"kind\":\"jwt_svid\",\"target\":\"workload_vault\"}\n")); err != nil {
+			t.Fatal(err)
+		}
+		line, err := bufio.NewReader(clientConn).ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		var response endpointResponse
+		if err := json.Unmarshal([]byte(line), &response); err != nil {
+			t.Fatal(err)
+		}
+		return response.JWT + response.Error
+	}
+
+	server := &helperServer{token: expired}
+	if got := ask(server); got != "identity_unavailable" {
+		t.Fatalf("an expired token: %q", got)
+	}
+	if err := server.storeToken(valid); err == nil {
+		t.Fatal("the helper goes on with a new token, so the run would not end")
+	}
+	if got := ask(server); got != "identity_unavailable" {
+		t.Fatalf("a request after a refused one: %q", got)
+	}
+
+	// Nobody asked while there was no token, so nobody went without.
+	server = &helperServer{token: expired}
+	if err := server.storeToken(valid); err != nil {
+		t.Fatal(err)
+	}
+	if got := ask(server); got != valid.jwt {
+		t.Fatalf("a request after a new token: %q", got)
+	}
+}
+
 func TestWaitForHelperReadinessReturnsHelpfulHelperFailure(t *testing.T) {
 	helperErrCh := make(chan error, 1)
 	helperErrCh <- fmt.Errorf("boom")
@@ -155,6 +199,47 @@ func TestWaitForHelperReadinessReturnsWhenEndpointServesJWT(t *testing.T) {
 
 	if err := waitForHelperReadiness(socketPath, make(chan error)); err != nil {
 		t.Fatalf("wait for helper readiness: %v", err)
+	}
+}
+
+// Whatever is not a token means that there is none.
+func TestAskIdentityEndpointForTokenWantsAToken(t *testing.T) {
+	folder, err := os.MkdirTemp("/tmp", "es-runtimehelper-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(folder) })
+	if err := askIdentityEndpointForToken(filepath.Join(folder, "missing.sock")); err == nil {
+		t.Error("a token without an endpoint")
+	}
+	for i, test := range []struct {
+		answer string
+		token  bool
+	}{
+		{"{\"jwt\":\"header.payload.signature\"}\n", true},
+		{"{\"error\":\"identity_unavailable\"}\n", false},
+		{"{\"jwt\":\"\"}\n", false},
+		{"{}\n", false},
+		{"", false},
+	} {
+		path := filepath.Join(folder, fmt.Sprintf("%d.sock", i))
+		listener, err := net.Listen("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			connection, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			defer connection.Close()
+			_, _ = bufio.NewReader(connection).ReadString('\n')
+			_, _ = connection.Write([]byte(test.answer))
+		}()
+		if err := askIdentityEndpointForToken(path); (err == nil) != test.token {
+			t.Errorf("the answer %q: %v, want a token: %t", test.answer, err, test.token)
+		}
+		_ = listener.Close()
 	}
 }
 

@@ -44,6 +44,26 @@ identity)
   : > "$result/ready"
   wait_forever
   ;;
+survivor)
+  # The first process ends as soon as it is told to. Another one needs a second.
+  echo "$$" > "$result/first"
+  echo "$PPID" > "$result/supervisor"
+  sh -c 'trap "sleep 1; echo asked > \"$0/asked\"; exit 0" TERM; : > "$0/ready"; while :; do sleep 0.1; done' "$result" &
+  trap 'exit 0' TERM
+  wait_forever
+  ;;
+needs-identity)
+  # It ends politely, with exit code 0, when it gets no token any more.
+  while /execution/run/platform/run-end-program ask-for-token; do : > "$result/ready"; sleep 1; done
+  exit 0
+  ;;
+skips-without-identity)
+  # Without a token it leaves out a part of its work. It goes on with the next.
+  while /execution/run/platform/run-end-program ask-for-token; do : > "$result/ready"; sleep 0.2; done
+  : > "$result/skipped"
+  until /execution/run/platform/run-end-program ask-for-token; do sleep 0.2; done
+  exit 0
+  ;;
 stubborn)
   trap 'echo asked > "$result/asked"' TERM
   : > "$result/ready"
@@ -84,43 +104,65 @@ pipe)
 esac
 `
 
-// beyondSignalsSource is a process that can change the workload's files and
-// that no signal of the supervisor reaches: only its effective user ID is the
+// runEndProgramSource is what the runs need and a shell cannot do.
+//
+// beyond-signals is a process that can change the workload's files and that no
+// signal of the supervisor reaches: only its effective user ID is the
 // workload's, and a signal goes by the real and the saved one. No workload can
 // start such a process. It stands for one that the kernel cannot end, for
 // example while a disk does not answer.
-const beyondSignalsSource = `package main
+//
+// ask-for-token asks the run's identity endpoint once, and fails when it gets
+// no token.
+const runEndProgramSource = `package main
 
 import (
+	"bufio"
 	"log"
+	"net"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 )
 
 func main() {
-	if err := syscall.Setresuid(0, 10000, 0); err != nil {
-		log.Fatal(err)
+	switch os.Args[1] {
+	case "beyond-signals":
+		if err := syscall.Setresuid(0, 10000, 0); err != nil {
+			log.Fatal(err)
+		}
+		if err := os.WriteFile("/execution/run/result/beyond-signals", nil, 0o644); err != nil {
+			log.Fatal(err)
+		}
+		time.Sleep(time.Hour)
+	case "ask-for-token":
+		endpoint, err := net.Dial("unix", strings.TrimPrefix(os.Getenv("EXEC_WORKLOAD_IDENTITY_ENDPOINT"), "unix://"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		if _, err := endpoint.Write([]byte("{\"kind\":\"jwt_svid\",\"target\":\"workload_vault\"}\n")); err != nil {
+			log.Fatal(err)
+		}
+		if answer, err := bufio.NewReader(endpoint).ReadString('\n'); err != nil || !strings.Contains(answer, "\"jwt\"") {
+			log.Fatal("no token: ", answer, err)
+		}
 	}
-	if err := os.WriteFile("/execution/run/result/beyond-signals", nil, 0o644); err != nil {
-		log.Fatal(err)
-	}
-	time.Sleep(time.Hour)
 }
 `
 
-// buildBeyondSignals builds beyondSignalsSource for a container.
-func buildBeyondSignals(t *testing.T, folder string) []byte {
+// buildRunEndProgram builds runEndProgramSource for a container.
+func buildRunEndProgram(t *testing.T, folder string) []byte {
 	t.Helper()
-	source := filepath.Join(folder, "beyond_signals.go")
-	if err := os.WriteFile(source, []byte(beyondSignalsSource), 0o600); err != nil {
+	source := filepath.Join(folder, "run_end_program.go")
+	if err := os.WriteFile(source, []byte(runEndProgramSource), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(folder, "beyond-signals")
+	path := filepath.Join(folder, "run-end-program")
 	command := exec.Command("go", "build", "-o", path, source)
 	command.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
 	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("build beyond-signals: %v\n%s", err, output)
+		t.Fatalf("build run-end-program: %v\n%s", err, output)
 	}
 	program, err := os.ReadFile(path)
 	if err != nil {
@@ -142,9 +184,14 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := buildArchiveFromScript(t, supervisorEndScript)
-	beyondSignals := buildBeyondSignals(t, rootDir)
-	spire := startMockWorkloadAPIServer(t, rootDir, mockWorkloadAPIServerOptions{})
-	t.Cleanup(spire.stop)
+	runEndProgram := buildRunEndProgram(t, rootDir)
+	startSPIRE := func() *mockWorkloadAPIServer {
+		spire := startMockWorkloadAPIServer(t, rootDir, mockWorkloadAPIServerOptions{jwtTTL: 6 * time.Second})
+		t.Cleanup(spire.stop)
+		return spire
+	}
+	spire, spireThatHangs, spireThatComesBack, silentSPIRE := startSPIRE(), startSPIRE(), startSPIRE(), startSPIRE()
+	silentSPIRE.setHangFetch(true)
 
 	docker := func(t *testing.T, arguments ...string) string {
 		t.Helper()
@@ -159,13 +206,14 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 	stop := func(t *testing.T, container string) { docker(t, "kill", "--signal", "TERM", container) }
 
 	type runEnd struct {
-		name     string
-		mode     string
-		identity bool
+		name string
+		mode string
+		// identity is where the run gets its identity, if it has one.
+		identity *mockWorkloadAPIServer
 		// options are the supervisor's, beyond those every run has.
 		options []string
-		// act is what happens to the run once result/ready, or the file that
-		// actAfter names, is there.
+		// act is what happens to the run once result/ready, or the path in
+		// result/ that actAfter names, is there.
 		act      func(t *testing.T, container string)
 		actAfter string
 		exitCode int
@@ -178,13 +226,18 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		// ever comes there. The supervisor waits 2 seconds for one after it was
 		// told to stop, and 5 otherwise.
 		noLogCopy bool
+		// archiveNeverComes gives the run a pipe that nothing writes to, so the
+		// supervisor never gets past unpacking it.
+		archiveNeverComes bool
+		// neverStarts says that the workload does not start.
+		neverStarts bool
 		// atLeast and atMost bound the time from the act, or from the start
 		// without one, to the end of the run.
 		atLeast, atMost time.Duration
 	}
 	tests := []runEnd{
 		{name: "by itself", mode: "finish", exitCode: 3, end: "exited"},
-		{name: "by itself, with an identity", mode: "finish", identity: true, exitCode: 3, end: "exited"},
+		{name: "by itself, with an identity", mode: "finish", identity: spire, exitCode: 3, end: "exited"},
 		{name: "by itself, with processes left", mode: "leftover", exitCode: 0, end: "exited"},
 		{name: "killed", mode: "kill", exitCode: 137, end: "killed"},
 
@@ -199,7 +252,7 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		{name: "time limit at the process limit", mode: "full", options: []string{"--timeout-seconds", "2", "--time-to-finish-seconds", "1"},
 			exitCode: 124, end: "timed_out"},
 
-		{name: "time limit, with an identity", mode: "identity", identity: true, options: []string{"--timeout-seconds", "2"},
+		{name: "time limit, with an identity", mode: "identity", identity: spire, options: []string{"--timeout-seconds", "2"},
 			exitCode: 124, end: "timed_out", asked: true, atLeast: 3 * time.Second},
 
 		{name: "told to stop", mode: "polite", options: []string{"--time-to-finish-seconds", "20"}, act: stop,
@@ -226,21 +279,42 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 			},
 			exitCode: 124, end: "timed_out", asked: true, atMost: 4 * time.Second},
 
-		{name: "the identity helper ends", mode: "polite", identity: true,
+		{name: "the identity helper ends", mode: "polite", identity: spire,
 			act: func(t *testing.T, container string) {
 				docker(t, "exec", container, "pkill", "-9", "-f", "es-runtime-support helper$")
 			},
 			exitCode: 1, end: "identity_lost", asked: true, atMost: 10 * time.Second},
+		// The helper waits longer for SPIRE than its token is valid. In that
+		// time the workload ends, before the helper does.
+		{name: "the workload ends because it gets no identity", mode: "needs-identity", identity: spireThatHangs,
+			act:      func(*testing.T, string) { spireThatHangs.setHangFetch(true) },
+			exitCode: 1, end: "identity_lost"},
+		{name: "the workload got no identity for a while", mode: "skips-without-identity", identity: spireThatComesBack,
+			act: func(t *testing.T, container string) {
+				spireThatComesBack.setHangFetch(true)
+				docker(t, "exec", container, "sh", "-c", "while [ ! -e /execution/run/result/skipped ]; do sleep 0.1; done")
+				spireThatComesBack.setHangFetch(false)
+			},
+			exitCode: 1, end: "identity_lost"},
 
 		{name: "the files cannot be handed back", mode: "pipe", exitCode: 1},
 		// No signal of the supervisor reaches this process, but as the
 		// workload user it can change the workload's files.
 		{name: "a process is left that cannot be killed", mode: "polite", exitCode: 143,
 			act: func(t *testing.T, container string) {
-				docker(t, "exec", "--detach", container, "/execution/run/platform/beyond-signals")
+				docker(t, "exec", "--detach", container, "/execution/run/platform/run-end-program", "beyond-signals")
 				docker(t, "exec", container, "sh", "-c", "while [ ! -e /execution/run/result/beyond-signals ]; do sleep 0.1; done")
 				stop(t, container)
 			}},
+
+		{name: "told to stop while the run waits for its identity", mode: "polite", identity: silentSPIRE, act: stop, actAfter: "../work/entrypoint", neverStarts: true,
+			exitCode: 143, atMost: 4 * time.Second},
+	}
+	// The Go runtime ignores SIGWINCH until a program asks for it.
+	for _, signal := range []string{"SIGTERM", "SIGWINCH"} {
+		tests = append(tests, runEnd{name: "told to stop by " + signal + " while the run is prepared", mode: "polite", archiveNeverComes: true, neverStarts: true, stopSignal: signal,
+			act: func(t *testing.T, container string) { docker(t, "stop", "--time", "20", container) }, actAfter: "../work",
+			exitCode: 143, atMost: 10 * time.Second})
 	}
 	// Nomad has Docker send the stop signal of the image.
 	for _, signal := range []string{"SIGHUP", "SIGINT", "SIGQUIT", "SIGUSR1", "SIGUSR2", "SIGTERM", "SIGWINCH", "SIGRTMIN+3"} {
@@ -249,9 +323,20 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 			exitCode: 143, end: "stopped", asked: true, atMost: 10 * time.Second})
 	}
 	// A host that shuts down tells every process to stop at once. The workload
-	// can then end before the supervisor sees its own signal, but not always,
-	// so this is done often.
-	for round := range 16 {
+	// can then end before the supervisor sees its own signal.
+	for round := range 3 {
+		tests = append(tests, runEnd{name: "the supervisor told to stop after the workload has ended " + strconv.Itoa(round), mode: "survivor", options: []string{"--time-to-finish-seconds", "20"},
+			act: func(t *testing.T, container string) {
+				docker(t, "exec", container, "sh", "-c", `cd /execution/run/result
+first=$(cat first) supervisor=$(cat supervisor)
+kill -TERM "$first"
+while [ -e "/proc/$first" ]; do :; done
+sleep 0.05
+kill -TERM "$supervisor"`)
+			},
+			exitCode: 143, end: "stopped", asked: true, atMost: 10 * time.Second})
+	}
+	for round := range 4 {
 		tests = append(tests, runEnd{name: "every process told to stop at once " + strconv.Itoa(round), mode: "polite", options: []string{"--time-to-finish-seconds", "20"},
 			act:      func(t *testing.T, container string) { docker(t, "exec", container, "sh", "-c", "kill -TERM -1") },
 			exitCode: 143, end: "stopped", asked: true, atMost: 10 * time.Second})
@@ -283,9 +368,8 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 				data []byte
 				mode os.FileMode
 			}{
-				filepath.Join(platformDir, "es-runtime-support"):   {supervisor, 0o755},
-				filepath.Join(platformDir, "beyond-signals"):       {beyondSignals, 0o755},
-				filepath.Join(folder, "staged", "artifact.tar.gz"): {archive, 0o644},
+				filepath.Join(platformDir, "es-runtime-support"): {supervisor, 0o755},
+				filepath.Join(platformDir, "run-end-program"):    {runEndProgram, 0o755},
 				// A marker from an earlier start of the run says nothing about
 				// this one, and half of one does not stop this one's.
 				markerPath:          {[]byte(`{"workload_end":"earlier"}`), 0o640},
@@ -294,6 +378,15 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 				if err := os.WriteFile(path, file.data, file.mode); err != nil {
 					t.Fatal(err)
 				}
+			}
+			archivePath := filepath.Join(folder, "staged", "artifact.tar.gz")
+			if test.archiveNeverComes {
+				err = syscall.Mkfifo(archivePath, 0o644)
+			} else {
+				err = os.WriteFile(archivePath, archive, 0o644)
+			}
+			if err != nil {
+				t.Fatal(err)
 			}
 
 			arguments := []string{
@@ -323,10 +416,10 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 					"--env", "NOMAD_ALLOC_DIR=/alloc", "--env", "NOMAD_ALLOC_ID=allocation-1", "--env", "NOMAD_TASK_NAME=task")
 			}
 			options := test.options
-			if test.identity {
+			if test.identity != nil {
 				const identityFolder = "/run/es-runtime-identity/run-0123456789abcdef"
 				arguments = append(arguments,
-					"--volume", spire.socketDir+":"+identityFolder+"/internal/source:ro",
+					"--volume", test.identity.socketDir+":"+identityFolder+"/internal/source:ro",
 					"--env", "EXEC_WORKLOAD_IDENTITY_ENDPOINT=unix://"+identityFolder+"/identity.sock",
 					"--env", "EXEC_WORKLOAD_VAULT_AUTH_MODE=vault_identity_jwt",
 					"--env", "EXEC_WORKLOAD_VAULT_JWT_AUDIENCE=vault")
@@ -379,6 +472,9 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 			if test.end == "" {
 				if !os.IsNotExist(err) {
 					t.Fatalf("there is a marker, %s (%v), although the files are not back\n%s", data, err, logs)
+				}
+				if _, err := os.Stat(filepath.Join(runDir, "result", "so-far")); (err == nil) == test.neverStarts {
+					t.Errorf("the workload started: %v, want %v\n%s", err == nil, !test.neverStarts, logs)
 				}
 				return
 			}

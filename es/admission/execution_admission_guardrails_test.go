@@ -2756,9 +2756,10 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			typeName:   "helperServer",
 			fieldName:  "mu",
 			want: map[string]int{
-				"es/runtimehelper/helper.go:runHelper|zero-initializer":      1,
-				"es/runtimehelper/helper.go:helperServer.currentToken":       2,
-				"es/runtimehelper/helper.go:helperServer.fetchAndStoreToken": 2,
+				"es/runtimehelper/helper.go:runHelper|zero-initializer":   1,
+				"es/runtimehelper/helper.go:helperServer.currentToken":    2,
+				"es/runtimehelper/helper.go:helperServer.tokenForRequest": 2,
+				"es/runtimehelper/helper.go:helperServer.storeToken":      2,
 			},
 		},
 		{
@@ -2767,9 +2768,21 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			typeName:   "helperServer",
 			fieldName:  "token",
 			want: map[string]int{
-				"es/runtimehelper/helper.go:runHelper|zero-initializer":      1,
-				"es/runtimehelper/helper.go:helperServer.currentToken":       1,
-				"es/runtimehelper/helper.go:helperServer.fetchAndStoreToken": 1,
+				"es/runtimehelper/helper.go:runHelper|zero-initializer":   1,
+				"es/runtimehelper/helper.go:helperServer.currentToken":    1,
+				"es/runtimehelper/helper.go:helperServer.tokenForRequest": 2,
+				"es/runtimehelper/helper.go:helperServer.storeToken":      1,
+			},
+		},
+		{
+			label:      "runtime-helper protected refusal",
+			importPath: "execution-substrate/es/runtimehelper",
+			typeName:   "helperServer",
+			fieldName:  "refused",
+			want: map[string]int{
+				"es/runtimehelper/helper.go:runHelper|zero-initializer":   1,
+				"es/runtimehelper/helper.go:helperServer.tokenForRequest": 2,
+				"es/runtimehelper/helper.go:helperServer.storeToken":      1,
 			},
 		},
 		{

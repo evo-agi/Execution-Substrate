@@ -78,9 +78,17 @@ var (
 		syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2,
 		syscall.SIGTERM, syscall.SIGWINCH, syscall.Signal(37),
 	}
+
+	errToldToStop = newExitError(128+int(syscall.SIGTERM), errors.New("told to stop"))
 )
 
 func runSupervisor(args []string) error {
+	// The Go runtime ignores some of these signals until a program asks for
+	// them, and the workload of a run that is told to stop must not start.
+	signalCh := make(chan os.Signal, 1)
+	signal.Notify(signalCh, stopSignals...)
+	defer signal.Stop(signalCh)
+
 	cfg, err := parseSupervisorArgs(args)
 	if err != nil {
 		return err
@@ -100,7 +108,7 @@ func runSupervisor(args []string) error {
 			return err
 		}
 	}
-	if err := prepareRuntimeFilesystem(cfg, paths); err != nil {
+	if err := unlessToldToStop(signalCh, func() error { return prepareRuntimeFilesystem(cfg, paths) }); err != nil {
 		return err
 	}
 	reserveThreads()
@@ -108,8 +116,6 @@ func runSupervisor(args []string) error {
 	if err != nil {
 		return err
 	}
-	signalCh := make(chan os.Signal, 1)
-	defer signal.Stop(signalCh)
 
 	stopped, outcome := superviseRun(cfg, paths, stdout.writer, signalCh)
 	if err := finishRunLog(stdout, platformDirectory(cfg), stopped, signalCh); err != nil {
@@ -121,15 +127,17 @@ func runSupervisor(args []string) error {
 // superviseRun starts the workload and returns once it has ended and the
 // supervisor has done everything for it but its log. stopped says that Nomad
 // told the supervisor to stop, and kills the container soon.
-func superviseRun(cfg supervisorConfig, paths runtimePaths, stdout *os.File, signalCh chan os.Signal) (stopped bool, outcome error) {
+func superviseRun(cfg supervisorConfig, paths runtimePaths, stdout *os.File, signalCh <-chan os.Signal) (stopped bool, outcome error) {
 	executablePath, err := os.Executable()
 	if err != nil {
 		return false, fmt.Errorf("resolve runtime support path: %w", err)
 	}
 
 	// Without an identity there is no helper: its channel stays nil, which no
-	// receive below ever gets a value from, and stopHelper has nothing to do.
+	// receive below ever gets a value from, stopHelper has nothing to do, and
+	// no token can be missing.
 	var helperErrCh chan error
+	var askForToken func() error
 	stopHelper := func() {}
 	if !cfg.noIdentity {
 		helperCmd := exec.Command(executablePath, "helper")
@@ -149,10 +157,11 @@ func superviseRun(cfg supervisorConfig, paths runtimePaths, stdout *os.File, sig
 			<-helperErrCh
 		}
 
-		if err := waitForHelperReadiness(paths.endpointPath, helperErrCh); err != nil {
+		if err := unlessToldToStop(signalCh, func() error { return waitForHelperReadiness(paths.endpointPath, helperErrCh) }); err != nil {
 			terminateProcess(helperCmd.Process)
-			return false, err
+			return errors.Is(err, errToldToStop), err
 		}
+		askForToken = func() error { return askIdentityEndpointForToken(paths.endpointPath) }
 	}
 
 	workloadArgs := append([]string{"exec-workload", "--entrypoint", cfg.entrypoint, "--work-dir", cfg.workDir, "--"}, cfg.workloadArgv...)
@@ -160,9 +169,6 @@ func superviseRun(cfg supervisorConfig, paths runtimePaths, stdout *os.File, sig
 	workloadCmd.Stdout = stdout
 	workloadCmd.Stderr = os.Stderr
 	workloadCmd.Env = os.Environ()
-	// From here on a signal must not end the supervisor before the workload
-	// is stopped and the run's files are handed back.
-	signal.Notify(signalCh, stopSignals...)
 	if err := workloadCmd.Start(); err != nil {
 		stopHelper()
 		return false, fmt.Errorf("start workload process: %w", err)
@@ -177,10 +183,24 @@ func superviseRun(cfg supervisorConfig, paths runtimePaths, stdout *os.File, sig
 		timeoutCh = time.After(time.Duration(cfg.timeoutSeconds) * time.Second)
 	}
 
-	end, stopped, outcome := waitForWorkloadEnd(cfg, workloadCmd.Process, workloadErrCh, helperErrCh, signalCh, timeoutCh)
+	end, stopped, outcome := waitForWorkloadEnd(cfg, workloadCmd.Process, workloadErrCh, askForToken, helperErrCh, signalCh, timeoutCh)
 	handBackErr := handBackRun(cfg, end)
 	stopHelper()
 	return stopped, combineWorkloadAndNormalizationError(outcome, handBackErr)
+}
+
+// unlessToldToStop does a step that a stop makes pointless. It returns the
+// step's error, or errToldToStop once it took a stop signal from signalCh. The
+// step then goes on beside the supervisor, which ends soon.
+func unlessToldToStop(signalCh <-chan os.Signal, step func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- step() }()
+	select {
+	case <-signalCh:
+		return errToldToStop
+	case err := <-done:
+		return err
+	}
 }
 
 // toldToStopWithin says whether a stop signal is there or comes within wait.
@@ -207,10 +227,13 @@ func toldToStopWithin(signalCh <-chan os.Signal, wait time.Duration) bool {
 // It returns how the workload ended, whether Nomad has told the supervisor to
 // stop, which it can do after another end too, and the supervisor's own outcome.
 // The first process has ended by then; others of the workload can be left.
+// askForToken returns an error when the run's identity endpoint has no token,
+// and is nil for a run without an identity.
 func waitForWorkloadEnd(
 	cfg supervisorConfig,
 	workload *os.Process,
 	workloadErrCh <-chan error,
+	askForToken func() error,
 	helperErrCh <-chan error,
 	signalCh <-chan os.Signal,
 	timeoutCh <-chan time.Time,
@@ -243,13 +266,23 @@ func waitForWorkloadEnd(
 		}
 	}
 	if firstProcessEnded {
-		if stopped = toldToStopWithin(signalCh, stopNoticeTime); !stopped {
+		stopped = toldToStopWithin(signalCh, stopNoticeTime)
+		if !stopped && askForToken != nil {
+			// The workload can have ended because it got no token, and the
+			// helper ends only later. Once a request got none, no later one
+			// gets one.
+			err := unlessToldToStop(signalCh, askForToken)
+			if stopped = errors.Is(err, errToldToStop); !stopped && err != nil {
+				return ownershipnorm.WorkloadIdentityLost, false, fmt.Errorf("the workload ended without its identity: %w", err)
+			}
+		}
+		if !stopped {
 			return workloadEndedByItself(workloadErr), false, workloadExitError(workloadErr)
 		}
 	}
 	if stopped {
 		end = ownershipnorm.WorkloadStopped
-		outcome = newExitError(128+int(syscall.SIGTERM), errors.New("told to stop"))
+		outcome = errToldToStop
 		timeToFinish = cfg.timeToFinishWhenStopped
 	}
 
@@ -1180,16 +1213,28 @@ func waitForHelperReadiness(endpointPath string, helperErrCh <-chan error) error
 		default:
 		}
 
-		response, err := callIdentityEndpoint(endpointPath, endpointRequest{
-			Kind:   endpointRequestKindJWTSVID,
-			Target: endpointRequestTargetWorkload,
-		})
-		if err == nil && strings.TrimSpace(response.JWT) != "" {
+		if askIdentityEndpointForToken(endpointPath) == nil {
 			return nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	return fmt.Errorf("runtime identity helper did not become ready")
+}
+
+// askIdentityEndpointForToken asks as the workload does. It returns an error
+// when it gets no token.
+func askIdentityEndpointForToken(endpointPath string) error {
+	response, err := callIdentityEndpoint(endpointPath, endpointRequest{
+		Kind:   endpointRequestKindJWTSVID,
+		Target: endpointRequestTargetWorkload,
+	})
+	if err != nil {
+		return fmt.Errorf("ask the identity endpoint for a token: %w", err)
+	}
+	if strings.TrimSpace(response.JWT) == "" {
+		return errors.New("the identity endpoint has no token")
+	}
+	return nil
 }
 
 func callIdentityEndpoint(endpointPath string, request endpointRequest) (endpointResponse, error) {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -303,6 +304,49 @@ func TestTheMarkerIsANewFileWhateverHasItsName(t *testing.T) {
 				t.Fatalf("it is still there: %v", err)
 			}
 		})
+	}
+}
+
+// ES keeps a result only while the marker it belongs to stays in place, so a
+// start of the run takes the earlier marker away before it touches the earlier
+// result.
+func TestTheEarlierMarkerGoesBeforeTheEarlierResult(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can empty every folder")
+	}
+	root := t.TempDir()
+	platformDir := filepath.Join(root, "platform")
+	resultDir := filepath.Join(root, "result")
+	locked := filepath.Join(resultDir, "locked")
+	for _, dir := range []string{platformDir, locked} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := ownershipnorm.MarkerPath(platformDir)
+	earlierResult := filepath.Join(locked, "file")
+	for _, path := range []string{marker, earlierResult} {
+		if err := os.WriteFile(path, []byte("earlier\n"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The start stops where it would empty the result folder.
+	if err := os.Chmod(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	t.Setenv(platformStateOwnerSchemaEnvKey, platformStateOwnerSchema)
+	t.Setenv(platformStateOwnerUIDEnvKey, strconv.Itoa(os.Geteuid()))
+	t.Setenv(platformStateOwnerGIDEnvKey, strconv.Itoa(os.Getegid()))
+	cfg := supervisorConfig{noIdentity: true, workDir: filepath.Join(root, "work"), resultDir: resultDir}
+	if err := prepareRuntimeFilesystem(cfg, runtimePaths{}); err == nil || !strings.Contains(err.Error(), "prepare workload result dir") {
+		t.Fatalf("the start ended with %v, not at the result folder", err)
+	}
+	if _, err := os.Lstat(earlierResult); err != nil {
+		t.Fatalf("the earlier result: %v", err)
+	}
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Fatalf("the earlier marker is still there (%v)", err)
 	}
 }
 

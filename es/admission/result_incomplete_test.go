@@ -61,7 +61,7 @@ func TestIncompleteResultIsReturnedOnlyWhenAskedFor(t *testing.T) {
 		"killed":        "the run was ended by a signal, for example because memory ran out, so its result may be incomplete",
 		"timed_out":     "the run was stopped at its time limit, so its result may be incomplete",
 		"stopped":       "the run was told to stop, so its result may be incomplete",
-		"identity_lost": "the run was stopped because its identity helper ended, so its result may be incomplete",
+		"identity_lost": "the run lost its identity, so its result may be incomplete",
 	} {
 		t.Run(string(end), func(t *testing.T) {
 			service, locator := finishedRunWithEnd(t, end)

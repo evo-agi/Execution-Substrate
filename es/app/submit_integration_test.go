@@ -3559,6 +3559,8 @@ type mockWorkloadAPIServer struct {
 	mu        sync.RWMutex
 	jwtTTL    time.Duration
 	failFetch bool
+	// answers is closed once a fetch may be answered.
+	answers chan struct{}
 }
 
 func startMockWorkloadAPIServer(t *testing.T, rootDir string, opts mockWorkloadAPIServerOptions) *mockWorkloadAPIServer {
@@ -3629,12 +3631,33 @@ func (s *mockWorkloadAPIServer) setFailFetch(value bool) {
 	s.failFetch = value
 }
 
+// setHangFetch makes the server take requests and answer none until it is
+// called with false.
+func (s *mockWorkloadAPIServer) setHangFetch(value bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if value {
+		s.answers = make(chan struct{})
+	} else {
+		close(s.answers)
+		s.answers = nil
+	}
+}
+
 func (s *mockWorkloadAPIServer) FetchJWTSVID(ctx context.Context, request *workloadpb.JWTSVIDRequest) (*workloadpb.JWTSVIDResponse, error) {
 	s.mu.RLock()
 	failFetch := s.failFetch
 	jwtTTL := s.jwtTTL
+	answers := s.answers
 	s.mu.RUnlock()
 
+	if answers != nil {
+		select {
+		case <-answers:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if failFetch {
 		return nil, status.Error(codes.Unavailable, "mock workload api is configured to fail fetches")
 	}

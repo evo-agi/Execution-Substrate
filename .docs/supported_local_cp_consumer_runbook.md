@@ -689,6 +689,8 @@ Response on failure:
 {"error":"<bounded error code>"}
 ```
 
+`identity_unavailable` is final: the endpoint has no token for any later request either, and the run ends as `identity_lost`.
+
 Only the `jwt_svid` request for the `workload_vault` target is in the current bounded contract. The raw SPIRE Workload API socket remains helper-private and must not be exposed to the workload.
 
 ### Workload-Vault metadata

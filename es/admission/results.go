@@ -1386,7 +1386,7 @@ func resultIncompleteError(end ownershipnorm.WorkloadEnd) *Error {
 	case ownershipnorm.WorkloadKilled:
 		how = "the run was ended by a signal, for example because memory ran out, so its result may be incomplete"
 	case ownershipnorm.WorkloadIdentityLost:
-		how = "the run was stopped because its identity helper ended, so its result may be incomplete"
+		how = "the run lost its identity, so its result may be incomplete"
 	}
 	return &Error{
 		Status:  http.StatusConflict,
