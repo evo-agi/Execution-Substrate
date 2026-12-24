@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -1092,6 +1093,9 @@ func TestAFailureAfterTheRoomCameBackIsItsOwn(t *testing.T) {
 // the database, or with less room past the end of the database than the longest
 // entry and what goes with it need.
 func TestTheTryNeedsAFileAndTheRoomOfAnEntry(t *testing.T) {
+	if !inOwnProcess(t) {
+		return
+	}
 	ctx := context.Background()
 	store, _ := failingStore(t)
 	size, err := fileSize(filepath.Join(store.dir, FileName))
@@ -1142,6 +1146,9 @@ func TestARefusedCommitOfARaiseIsOfUnknownOutcome(t *testing.T) {
 // Once it is gone, both go on, on the open database, and nothing of the try
 // stays in the folder.
 func TestTheRecordGoesOnOnceTheDiskTakesWritesAgain(t *testing.T) {
+	if !inOwnProcess(t) {
+		return
+	}
 	ctx := context.Background()
 	for _, first := range []string{"check", "append"} {
 		t.Run(first+" first", func(t *testing.T) {
@@ -1224,10 +1231,39 @@ func TestAStoredEntryEndsAnEarlierFailure(t *testing.T) {
 	requireTakesEntries(t, store)
 }
 
+// ownProcessEnv names the test that a process started by inOwnProcess runs.
+const ownProcessEnv = "CONTROLSTATE_TEST_OWN_PROCESS"
+
+// inOwnProcess says whether this process runs only the test t. In any other
+// process it runs t again in one of its own, fails t when that fails, and
+// returns false: t then has nothing left to do.
+func inOwnProcess(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(ownProcessEnv) == t.Name() {
+		return true
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(self, "-test.run=^"+t.Name()+"$", "-test.v")
+	cmd.Env = append(os.Environ(), ownProcessEnv+"="+t.Name())
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()+" ") {
+		t.Fatalf("in a process of its own: %v\n%s", err, out)
+	}
+	return false
+}
+
 // limitFileSize lets this process write no file beyond size bytes until the
-// returned function is called.
+// returned function is called. Only a test inOwnProcess may call it: the limit
+// also holds for the log of opened files that go test has a test process write,
+// and a write of that log that fails fails the whole run.
 func limitFileSize(t *testing.T, size int64) (lift func()) {
 	t.Helper()
+	if name, _, _ := strings.Cut(t.Name(), "/"); os.Getenv(ownProcessEnv) != name {
+		t.Fatal("a limit on the size of a file outside a process of its own")
+	}
 	var before syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &before); err != nil {
 		t.Fatal(err)
