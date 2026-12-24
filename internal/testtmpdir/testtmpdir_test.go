@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -257,6 +258,51 @@ func TestUnresolvableDirectoryRunsNoTest(t *testing.T) {
 			}
 		})
 	}
+	t.Run("removed directory whose name another folder took", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("this row needs Linux /proc/self/fd")
+		}
+		base := physicalTempDir(t)
+		removed := filepath.Join(base, "removed")
+		if err := os.Mkdir(removed, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		held, err := os.Open(removed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := held.Close(); err != nil {
+				t.Errorf("close removed directory: %v", err)
+			}
+		}()
+		if err := os.Remove(removed); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(removed+" (deleted)", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		reportPath := filepath.Join(physicalTempDir(t), "report.json")
+		command := exec.Command(os.Args[0], "-test.run=^TestResolvedDirectoryReachesEveryTestAndChild$", "-test.count=1", "-test.v")
+		command.Env = childEnvironment("TMPDIR=/proc/self/fd/3", childReportVariable+"="+reportPath)
+		command.ExtraFiles = []*os.File{held}
+		output, err := command.CombinedOutput()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != testtmpdir.ExitResolveFailed {
+			t.Fatalf("child exit: %v, want exit status %d\n%s", err, testtmpdir.ExitResolveFailed, output)
+		}
+		t.Logf("child with a removed directory exited %d: %s", exitErr.ExitCode(), output)
+		text := string(output)
+		if !strings.Contains(text, "is not the directory") || !strings.Contains(text, strconv.Quote("/proc/self/fd/3")) {
+			t.Fatalf("child did not name /proc/self/fd/3 and the replaced directory:\n%s", output)
+		}
+		if strings.Contains(text, "=== RUN") {
+			t.Fatalf("child ran a test:\n%s", output)
+		}
+		if _, err := os.Lstat(reportPath); !os.IsNotExist(err) {
+			t.Fatalf("child wrote a report: %v", err)
+		}
+	})
 }
 
 // minimumTestPackages is the number of directories with test files that

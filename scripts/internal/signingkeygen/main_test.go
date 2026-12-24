@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -350,10 +351,11 @@ func runRefusedCommand(t *testing.T, cmd *exec.Cmd) (string, string, int) {
 	return stdout.String(), stderr.String(), exit.ExitCode()
 }
 
-func checkOutputHasNoPrivateKey(t *testing.T, output, privateKey string) {
+func checkOutputHasNoPrivateKey(t *testing.T, output string) {
 	t.Helper()
-	if strings.Contains(output, privateKey) {
-		t.Fatalf("refused output holds the private key %q: %q", privateKey, output)
+	hexRun := regexp.MustCompile(`[0-9a-fA-F]{64}`)
+	if match := hexRun.FindString(output); match != "" {
+		t.Fatalf("refused output holds 64 hex digits in a row %q: %q", match, output)
 	}
 	if strings.Contains(output, `"private_key_hex"`) {
 		t.Fatalf("refused output names private_key_hex: %q", output)
@@ -374,7 +376,6 @@ func TestCommandRefusesBadUsageFailedWritesAndAFullOutput(t *testing.T) {
 	if err := goodCmd.Run(); err != nil {
 		t.Fatalf("good run: %v\nstdout: %s\nstderr: %s", err, goodOut.String(), goodErr.String())
 	}
-	good := readSigner(t, goodPath)
 
 	usageCases := []struct {
 		name string
@@ -401,7 +402,7 @@ func TestCommandRefusesBadUsageFailedWritesAndAFullOutput(t *testing.T) {
 			if !strings.Contains(stderr, "usage:") {
 				t.Fatalf("%s: stderr %q, want the usage message", tc.name, stderr)
 			}
-			checkOutputHasNoPrivateKey(t, stdout+stderr, good.PrivateKeyHex)
+			checkOutputHasNoPrivateKey(t, stdout+stderr)
 			entries, err := os.ReadDir(dir)
 			if err != nil {
 				t.Fatal(err)
@@ -428,7 +429,7 @@ func TestCommandRefusesBadUsageFailedWritesAndAFullOutput(t *testing.T) {
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			t.Fatalf("missing folder: a key was written: %v", err)
 		}
-		checkOutputHasNoPrivateKey(t, stdout+stderr, good.PrivateKeyHex)
+		checkOutputHasNoPrivateKey(t, stdout+stderr)
 	})
 
 	t.Run("file is already there", func(t *testing.T) {
@@ -454,7 +455,7 @@ func TestCommandRefusesBadUsageFailedWritesAndAFullOutput(t *testing.T) {
 		if string(data) != "keep" {
 			t.Fatalf("existing file holds %q, want %q", data, "keep")
 		}
-		checkOutputHasNoPrivateKey(t, stdout+stderr, good.PrivateKeyHex)
+		checkOutputHasNoPrivateKey(t, stdout+stderr)
 	})
 
 	t.Run("output to /dev/full", func(t *testing.T) {
@@ -489,10 +490,9 @@ func TestCommandRefusesBadUsageFailedWritesAndAFullOutput(t *testing.T) {
 		if !strings.Contains(stderr.String(), "write the public part") {
 			t.Fatalf("write to /dev/full: stderr %q, want the refusal to write the public part", stderr.String())
 		}
-		checkOutputHasNoPrivateKey(t, stderr.String(), good.PrivateKeyHex)
+		checkOutputHasNoPrivateKey(t, stderr.String())
 		if _, err := os.Stat(path); err == nil {
-			written := readSigner(t, path)
-			checkOutputHasNoPrivateKey(t, stderr.String(), written.PrivateKeyHex)
+			readSigner(t, path)
 		} else if !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
@@ -524,7 +524,7 @@ func TestCommandRefusesBadUsageFailedWritesAndAFullOutput(t *testing.T) {
 		if len(entries) != 0 {
 			t.Fatalf("ulimit write: left files %v, want none", entries)
 		}
-		checkOutputHasNoPrivateKey(t, stdout+stderr, good.PrivateKeyHex)
+		checkOutputHasNoPrivateKey(t, stdout+stderr)
 	})
 
 	t.Run("folder the program may not write to", func(t *testing.T) {
@@ -557,6 +557,6 @@ func TestCommandRefusesBadUsageFailedWritesAndAFullOutput(t *testing.T) {
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			t.Fatalf("unwritable folder: a key was written: %v", err)
 		}
-		checkOutputHasNoPrivateKey(t, stdout+stderr, good.PrivateKeyHex)
+		checkOutputHasNoPrivateKey(t, stdout+stderr)
 	})
 }

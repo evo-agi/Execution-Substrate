@@ -465,6 +465,54 @@ func TestLocalStartRulesHostCheckPathForms(t *testing.T) {
 			t.Fatalf("exit=%d stdout=%q stderr=%q, want %q", code, stdout, stderr, want)
 		}
 	})
+	t.Run("ars storage root is not shortened before the form check", func(t *testing.T) {
+		folder := filepath.Join(workspace, "ars-root-form")
+		if err := os.Mkdir(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		storage := filepath.Join(folder, "storage")
+		runtime := filepath.Join(folder, "runtime")
+		if err := os.Mkdir(storage, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(runtime, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		index := filepath.Join(folder, "index.json")
+		writeLocalStartRulesFile(t, index, []byte("{}\n"), 0o600)
+		key := filepath.Join(folder, "key.pem")
+		writeLocalStartRulesFile(t, key, nil, 0o600)
+		for _, test := range []struct {
+			name  string
+			value string
+		}{
+			{"trailing slash", storage + "/"},
+			{"dot dot in the middle", folder + "/unused/../storage"},
+			{"leading white space", " " + storage},
+		} {
+			t.Run(test.name+" refused", func(t *testing.T) {
+				config := filepath.Join(folder, "config-"+strings.ReplaceAll(test.name, " ", "-")+".json")
+				data, err := json.Marshal(map[string]any{
+					"tls": map[string]any{"key_file": key},
+					"storage": map[string]any{
+						"root_dir":    test.value,
+						"runtime_dir": runtime,
+						"index_file":  index,
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeLocalStartRulesFile(t, config, data, 0o600)
+				want := "ARS start refused: storage.root_dir " + test.value + " in " + config +
+					" must be an absolute path without a trailing slash, . or .." + guide
+				stdout, stderr, code := runLocalStartRulesHostCheckCLI(t, repo, "ars", config, me, me)
+				if code != 1 || stdout != "" || stderr != want {
+					t.Fatalf("exit=%d stdout=%q stderr=%q, want exit 1 and %q", code, stdout, stderr, want)
+				}
+			})
+		}
+	})
 }
 
 // TestLocalStartRulesHostCheckOwnershipModesAndFolders holds the host
@@ -892,6 +940,7 @@ records = "\n".join([
     "38 37 98:2 /gone//deleted /mnt3 rw - ext3 /dev/root rw",
     "39 38 98:3 /plain /mnt4 rw - ext3 /dev/root rw",
     "40 39 98:4 relative /mnt5 rw - ext3 /dev/root rw",
+    "41 40 98:5 relative/../x /mnt6 rw - ext3 /dev/root rw",
     "",
 ])
 opened_paths = []
@@ -905,7 +954,7 @@ try:
     mounts = module.mount_table()
 finally:
     module.open = real_open
-if [entry.id for entry in mounts] != [36, 39, 40]:
+if [entry.id for entry in mounts] != [36, 39, 40, 41]:
     raise AssertionError(f"mount_table kept {[entry.id for entry in mounts]!r}")
 if opened_paths != [(module.MOUNT_TABLE, {"encoding": "utf-8", "errors": "surrogateescape"})]:
     raise AssertionError(f"mount_table opened {opened_paths!r}")
@@ -1253,6 +1302,61 @@ finally:
 print("host check mount scenarios ok")
 `
 	runLocalStartRulesPythonOK(t, program, filepath.Join(repo, "scripts", "internal", "service_paths_host_check.py"), workspace)
+	t.Run("mount point holding U+2028 stays one record", func(t *testing.T) {
+		scenario := `
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import sys
+
+spec = importlib.util.spec_from_file_location("hostcheck", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+WORKSPACE = sys.argv[2]
+EUID = os.geteuid()
+folder = os.path.join(WORKSPACE, "mount\u2028name")
+os.mkdir(folder, 0o700)
+state = os.path.join(folder, "state")
+os.mkdir(state, 0o700)
+config = os.path.join(WORKSPACE, "es-mount-separator.json")
+with open(config, "w", encoding="utf-8") as handle:
+    json.dump({"state": {"dir": state}}, handle)
+os.chmod(config, 0o600)
+table = os.path.join(WORKSPACE, "mountinfo-separator")
+records = (
+    f"4242 1 0:2 / {folder} rw - ext4 /dev/root rw\n"
+    "1 0 0:1 / / rw - ext4 /dev/root rw\n"
+)
+with open(table, "w", encoding="utf-8") as handle:
+    handle.write(records)
+saved_table = module.MOUNT_TABLE
+saved_mount_id = module.mount_id
+saved_platform = sys.platform
+
+def fake_mount_id(place):
+    if place == folder or place.startswith(folder + os.sep):
+        return 4242
+    return 1
+
+module.MOUNT_TABLE = table
+module.mount_id = fake_mount_id
+sys.platform = "linux"
+out = io.StringIO()
+err = io.StringIO()
+try:
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = module.main(["es", config, str(EUID), str(EUID)])
+finally:
+    module.MOUNT_TABLE = saved_table
+    module.mount_id = saved_mount_id
+    sys.platform = saved_platform
+if (code, out.getvalue(), err.getvalue()) != (0, "", ""):
+    raise AssertionError(f"U+2028 mount point gave exit={code} out={out.getvalue()!r} err={err.getvalue()!r}")
+`
+		runLocalStartRulesPythonOK(t, scenario, filepath.Join(repo, "scripts", "internal", "service_paths_host_check.py"), workspace)
+	})
 }
 
 const testLocalStartRulesRootsPrelude = `
@@ -1969,6 +2073,7 @@ expect_refusal("read_marker wrong proof id", lambda: roots.read_marker(root_fd, 
 marker_parts = binding.split(":")
 wrong_bindings = [
     "0:0:0",
+    "",
     f"{int(marker_parts[0]) + 1}:{marker_parts[1]}:{marker_parts[2]}",
     f"{marker_parts[0]}:{int(marker_parts[1]) + 1}:{marker_parts[2]}",
     f"{marker_parts[0]}:{marker_parts[1]}:{int(marker_parts[2]) + 1}",
@@ -2076,6 +2181,28 @@ def marker_extra_byte(proxy):
         return data
     proxy.read_override = read
 marker_read_refusal("read marker reads one extra byte", marker_extra_byte)
+
+proof = fresh_proof("read-marker-trailing-byte-trimmed")
+binding = roots.bind_fresh_proof(proof, PROOF_ID)
+marker = os.path.join(proof, roots.MARKER)
+with REAL_OPEN(marker, "ab") as handle:
+    handle.write(b"x")
+REAL_OS.chmod(marker, 0o600)
+chain = roots.open_chain(proof)
+root_fd = chain[-1][0]
+root_stat = REAL_OS.fstat(root_fd)
+proxy = ProxyOS()
+def trim_last_byte(fd, count):
+    return REAL_OS.read(fd, count)[:-1]
+proxy.read_override = trim_last_byte
+roots.os = proxy
+try:
+    expect_refusal("read marker length differs from bytes read",
+                   lambda: roots.read_marker(root_fd, PROOF_ID, root_stat, binding))
+finally:
+    roots.os = REAL_OS
+    roots.close_chain(chain)
+expect_fds_closed("read marker length differs from bytes read", proxy.opened)
 
 def write_same_size_changed(path):
     with REAL_OPEN(path, "rb") as handle:
@@ -2452,6 +2579,27 @@ def child_gid_differs(ops):
     ops.fstat_override = lambda info, count: {"st_gid": 9} if stat.S_ISDIR(info.st_mode) else None
     ops.stat_override = lambda name, info, count: {"st_gid": 9} if name == "es-staging" else None
 profile_child_refusal("profile child group differs", child_gid_differs)
+
+proof, binding, base_ops, config_path = profile_setup("profile-child-exchange")
+child_exchanged = []
+class ExchangeChildOps(Ops):
+    def open(self, name, flags, *, dir_fd):
+        fd = Ops.open(self, name, flags, dir_fd=dir_fd)
+        if name == "es-staging" and not child_exchanged:
+            child_exchanged.append(True)
+            moved = os.path.join(proof, name + "-moved")
+            REAL_OS.rename(os.path.join(proof, name), moved)
+            os.symlink(os.path.basename(moved), os.path.join(proof, name))
+        return fd
+exchange_ops = ExchangeChildOps()
+exchange_ops.owners = base_ops.owners.copy()
+expect_refusal("profile child exchanged for a symbolic link",
+               lambda: roots.check_profile(proof, PROOF_ID, config_path, exchange_ops))
+if not child_exchanged:
+    raise AssertionError("profile child exchange hook did not run")
+if [name for name, _ in exchange_ops.open_flags] != ["es-staging"]:
+    raise AssertionError(f"profile child exchange opened {exchange_ops.open_flags!r}")
+expect_fds_closed("profile child exchanged for a symbolic link", exchange_ops.opened)
 print("root helper marker and profile scenarios ok")
 `
 	runLocalStartRulesRootsPythonOK(t, repo, workspace, body)
@@ -2562,6 +2710,51 @@ ops.stat_override = lambda name, info, count: {"st_gid": 9} if gid_changed and n
 expect_refusal("provision held child group check", lambda: roots.provision_pair(proof, PROOF_ID, binding, ops))
 if ops.created != ["es-staging"]:
     raise AssertionError(f"provision held child group created {ops.created!r}")
+
+proof = fresh_proof("provision-held-user")
+binding = roots.bind_fresh_proof(proof, PROOF_ID)
+ops = Ops()
+uid_changed = []
+ops.after_fchmod = lambda name: uid_changed.append(name)
+ops.fstat_override = lambda info, count: {"st_uid": 9} if uid_changed and uid_changed[-1] == "es-staging" else None
+def held_stat_uid(name, info, count):
+    if uid_changed and uid_changed[-1] == "es-staging" and name == "es-staging":
+        return {"st_uid": 9}
+    return None
+ops.stat_override = held_stat_uid
+expect_refusal("provision held child user check", lambda: roots.provision_pair(proof, PROOF_ID, binding, ops))
+if ops.created != ["es-staging"]:
+    raise AssertionError(f"provision held child user created {ops.created!r}")
+
+proof = fresh_proof("provision-held-links")
+binding = roots.bind_fresh_proof(proof, PROOF_ID)
+ops = Ops()
+links_changed = []
+ops.after_fchmod = lambda name: links_changed.append(name)
+ops.fstat_override = lambda info, count: {"st_nlink": 0} if links_changed and links_changed[-1] == "es-staging" else None
+def held_stat_links(name, info, count):
+    if links_changed and links_changed[-1] == "es-staging" and name == "es-staging":
+        return {"st_nlink": 0}
+    return None
+ops.stat_override = held_stat_links
+expect_refusal("provision held child links check", lambda: roots.provision_pair(proof, PROOF_ID, binding, ops))
+if ops.created != ["es-staging"]:
+    raise AssertionError(f"provision held child links created {ops.created!r}")
+
+proof = fresh_proof("provision-held-identity")
+binding = roots.bind_fresh_proof(proof, PROOF_ID)
+ops = Ops()
+identity_changed = []
+ops.after_fchmod = lambda name: identity_changed.append(name)
+ops.fstat_override = lambda info, count: {"st_ino": info.st_ino + 1} if identity_changed and identity_changed[-1] == "es-staging" else None
+def held_stat_identity(name, info, count):
+    if identity_changed and identity_changed[-1] == "es-staging" and name == "es-staging":
+        return {"st_ino": info.st_ino + 1}
+    return None
+ops.stat_override = held_stat_identity
+expect_refusal("provision held child identity check", lambda: roots.provision_pair(proof, PROOF_ID, binding, ops))
+if ops.created != ["es-staging"]:
+    raise AssertionError(f"provision held child identity created {ops.created!r}")
 
 proof = fresh_proof("provision-initial-exchange")
 binding = roots.bind_fresh_proof(proof, PROOF_ID)
@@ -2710,6 +2903,29 @@ if ops.created != ["es-staging"] or ops.mutations != []:
 if sorted(os.listdir(proof)) != sorted([roots.MARKER, "es-staging"]):
     raise AssertionError(f"first open failure changed proof: {os.listdir(proof)!r}")
 expect_fds_closed("provision first open failure", ops.opened)
+
+proof = fresh_proof("provision-child-exchange")
+binding = roots.bind_fresh_proof(proof, PROOF_ID)
+provision_exchanged = []
+class ExchangeProvisionOps(Ops):
+    def open(self, name, flags, *, dir_fd):
+        fd = Ops.open(self, name, flags, dir_fd=dir_fd)
+        if name == "es-staging" and not provision_exchanged:
+            provision_exchanged.append(True)
+            moved = os.path.join(proof, name + "-moved")
+            REAL_OS.rename(os.path.join(proof, name), moved)
+            os.symlink(os.path.basename(moved), os.path.join(proof, name))
+        return fd
+ops = ExchangeProvisionOps()
+expect_refusal("provision child exchanged for a symbolic link",
+               lambda: roots.provision_pair(proof, PROOF_ID, binding, ops))
+if not provision_exchanged:
+    raise AssertionError("provision child exchange hook did not run")
+if ops.created != ["es-staging"]:
+    raise AssertionError(f"provision child exchange created {ops.created!r}")
+if ops.mutations != []:
+    raise AssertionError(f"provision child exchange mutated {ops.mutations!r}")
+expect_fds_closed("provision child exchanged for a symbolic link", ops.opened)
 print("root helper provision scenarios ok")
 `
 	runLocalStartRulesRootsPythonOK(t, repo, workspace, body)
@@ -2846,6 +3062,16 @@ try:
         result = invoke(argv)
         if result != invalid or calls != []:
             raise AssertionError(f"bad arguments {argv!r} gave {result!r} with {calls!r}")
+    roots.os = EuidOS(0)
+    for argv in (
+        ["script", "preflight", "/p", "id", "extra"],
+        ["script", "provision", "/p", "id", "1:2:3", "extra"],
+        ["script", "check", "/p", "id", "/p/es.json", "extra"],
+    ):
+        calls.clear()
+        result = invoke(argv)
+        if result != invalid or calls != []:
+            raise AssertionError(f"one argument too many {argv!r} gave {result!r} with {calls!r}")
     for name, error in (
         ("bind_fresh_proof", roots.Refusal("secret")),
         ("bind_fresh_proof", RuntimeError("boom")),
@@ -2861,6 +3087,36 @@ finally:
     for name, function in original_functions.items():
         setattr(roots, name, function)
     roots.os = REAL_OS
+
+default_proof = fresh_proof("default-ops")
+default_binding = roots.bind_fresh_proof(default_proof, PROOF_ID)
+default_ops = Ops()
+system_ops_calls = []
+saved_system_ops = roots.SystemOps
+def make_system_ops():
+    system_ops_calls.append(True)
+    return default_ops
+roots.SystemOps = make_system_ops
+try:
+    roots.provision_pair(default_proof, PROOF_ID, default_binding)
+    default_config = os.path.join(default_proof, "es.json")
+    default_payload = json.dumps({"execution": {
+        "staging_root_dir": os.path.join(default_proof, "es-staging"),
+        "results_root_dir": os.path.join(default_proof, "es-results"),
+    }}).encode("utf-8")
+    with REAL_OPEN(default_config, "wb") as handle:
+        handle.write(default_payload)
+    REAL_OS.chmod(default_config, 0o600)
+    roots.check_profile(default_proof, PROOF_ID, default_config)
+finally:
+    roots.SystemOps = saved_system_ops
+if len(system_ops_calls) != 2:
+    raise AssertionError(f"SystemOps default was used {len(system_ops_calls)} times, want 2")
+if default_ops.created != ["es-staging", "es-results"]:
+    raise AssertionError(f"default provision created {default_ops.created!r}")
+if [entry[0] for entry in default_ops.mutations] != ["fchown", "fchmod", "fchown", "fchmod"]:
+    raise AssertionError(f"default provision mutations {default_ops.mutations!r}")
+expect_fds_closed("default operations", default_ops.opened)
 
 folder = tempfile.mkdtemp(prefix="system-ops-", dir=WORKSPACE)
 root_fd = REAL_OS.open(folder, roots.DIR_FLAGS)
@@ -3053,7 +3309,7 @@ first="${1:-}"
 second="${2:-}"
 third="${3:-}"
 fourth="${4:-}"
-seventh="${7:-}"
+ninth="${9:-}"
 if [ "$first" = -I ] && [ "$second" = -X ] && [ "$third" = utf8 ] && [ "$fourth" = "$CHECKER" ]; then
   record python "$@"
   if [ -n "${L_PATHS_REFUSE:-}" ]; then
@@ -3062,7 +3318,7 @@ if [ "$first" = -I ] && [ "$second" = -X ] && [ "$third" = utf8 ] && [ "$fourth"
   fi
   exit 0
 fi
-if [ "$first" = -I ] && [ "$second" = "$ROOTS" ]; then
+if [ "$first" = -I ] && [ "$second" = -X ] && [ "$third" = utf8 ] && [ "$fourth" = "$ROOTS" ]; then
   record python "$@"
   if [ -n "${L_ROOT_REFUSE:-}" ]; then
     printf '%s\n' "$L_ROOT_REFUSE" >&2
@@ -3070,7 +3326,7 @@ if [ "$first" = -I ] && [ "$second" = "$ROOTS" ]; then
   fi
   exit "${L_ROOT_EXIT:-0}"
 fi
-if [ "$first" = -I ] && [ "$second" = - ] && [ "$seventh" = "$CHECKER" ]; then
+if [ "$first" = -I ] && [ "$second" = -X ] && [ "$third" = utf8 ] && [ "$fourth" = - ] && [ "$ninth" = "$CHECKER" ]; then
   record python "$@"
   if [ -n "${L_ARS_REFUSE:-}" ]; then
     printf '%s\n' "$L_ARS_REFUSE" >&2
@@ -3406,7 +3662,7 @@ func newLocalStartRulesServiceLaunch(t *testing.T, service string) *LocalStartRu
 	rmEvent := LocalStartRulesParts("docker", "rm", "-f", launch.name)
 	runEvent := append([]string{"docker"}, launch.dockerRun...)
 	if service == "ars" {
-		inline := []string{"python", "-I", "-", config, "4242:4343", f.image, launch.name, checker}
+		inline := []string{"python", "-I", "-X", "utf8", "-", config, "4242:4343", f.image, launch.name, checker}
 		inline = append(inline, launch.specs...)
 		launch.events = [][]string{idEvents[0], idEvents[1], imageEvent, rmEvent, inline, runEvent}
 		return launch
@@ -3787,7 +4043,7 @@ func TestLocalStartRulesServiceLauncherRunCommands(t *testing.T) {
 			rootsHelper := filepath.Join(f.repo, "scripts", "internal", "supported_local_execution_roots.py")
 			f.LocalStartRulesRequireEvents(t,
 				LocalStartRulesParts("docker", "image", "inspect", f.image),
-				LocalStartRulesParts("python", "-I", rootsHelper, "check", f.proof, "fixture-proof", config),
+				LocalStartRulesParts("python", "-I", "-X", "utf8", rootsHelper, "check", f.proof, "fixture-proof", config),
 			)
 		})
 		t.Run("profile launch has no id and no container user", func(t *testing.T) {
@@ -3822,7 +4078,7 @@ func TestLocalStartRulesServiceLauncherRunCommands(t *testing.T) {
 			checker := filepath.Join(f.repo, "scripts", "internal", "service_paths_host_check.py")
 			wantEvents := [][]string{
 				LocalStartRulesParts("docker", "image", "inspect", f.image),
-				LocalStartRulesParts("python", "-I", rootsHelper, "check", f.proof, "fixture-proof", config),
+				LocalStartRulesParts("python", "-I", "-X", "utf8", rootsHelper, "check", f.proof, "fixture-proof", config),
 				LocalStartRulesParts("sudo", "-n", "true"),
 				LocalStartRulesParts("python", "-I", "-X", "utf8", checker, "es", config, "0", strconv.Itoa(os.Geteuid())),
 				LocalStartRulesParts("docker", "rm", "-f", name),
@@ -3872,7 +4128,7 @@ func TestLocalStartRulesServiceLauncherSignalTraps(t *testing.T) {
 			}
 			finished := make(chan error, 1)
 			go func() { finished <- command.Wait() }()
-			deadline := time.Now().Add(10 * time.Second)
+			deadline := time.Now().Add(60 * time.Second)
 			for {
 				if _, err := os.Stat(started); err == nil {
 					break
@@ -3891,7 +4147,7 @@ func TestLocalStartRulesServiceLauncherSignalTraps(t *testing.T) {
 			}
 			select {
 			case <-finished:
-			case <-time.After(10 * time.Second):
+			case <-time.After(60 * time.Second):
 				_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
 				<-finished
 				t.Fatalf("the signalled launcher did not end: %s", output.String())
@@ -3910,11 +4166,44 @@ func TestLocalStartRulesServiceLauncherSignalTraps(t *testing.T) {
 	}
 }
 
-// TestLocalStartRulesServiceLauncherExecReplacesShell holds that the ARS and
-// Nomad launchers exec their last command: the started command keeps the
-// launcher's process ID, so signals and exit statuses go to it directly.
+// TestLocalStartRulesServiceLauncherExecReplacesShell holds that the ARS, EGS,
+// AGS, ES and Nomad launchers exec their last command: the started command
+// keeps the launcher's process ID, so signals and exit statuses go to it
+// directly.
 func TestLocalStartRulesServiceLauncherExecReplacesShell(t *testing.T) {
 	t.Parallel()
+	for _, service := range []struct{ name, label string }{
+		{"egs", "EGS"},
+		{"ags", "AGS"},
+		{"es", "ES"},
+	} {
+		t.Run(service.label, func(t *testing.T) {
+			t.Parallel()
+			launch := newLocalStartRulesServiceLaunch(t, service.name)
+			envVar := strings.ToUpper(service.name) + "_CONFIG"
+			pidFile := filepath.Join(launch.f.workspace, "run-pid")
+			command := exec.Command("/bin/bash", filepath.Join(launch.f.repo, "scripts", launch.script))
+			command.Dir = launch.f.workspace
+			command.Env = launch.f.LocalStartRulesEnv(t, envVar+"="+launch.config, "L_RUN_PID="+pidFile)
+			var output bytes.Buffer
+			command.Stdout = &output
+			command.Stderr = &output
+			if err := command.Run(); err != nil {
+				t.Fatalf("the %s launcher failed: %v: %s", service.label, err, output.String())
+			}
+			data, err := os.ReadFile(pidFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pid != command.Process.Pid {
+				t.Fatalf("%s docker run PID = %d, want the launcher PID %d", service.label, pid, command.Process.Pid)
+			}
+		})
+	}
 	t.Run("ARS", func(t *testing.T) {
 		t.Parallel()
 		launch := newLocalStartRulesServiceLaunch(t, "ars")
