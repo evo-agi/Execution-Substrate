@@ -1468,22 +1468,24 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 	h.run(t, "check").requireGood(t)
 	// Somebody who could write into Vault's data has left a link there.
 	link := filepath.Join(data, "raft", "more")
-	if err := os.Symlink(filepath.Join(data, "raft", "raft.db"), link); err != nil {
-		t.Fatal(err)
-	}
 	notVaults := link + " was not made by Vault, so somebody else could write there. Look where Vault's own file is"
-	run = h.run(t, "check")
-	run.requireFailure(t, "[fail] Vault's data is for its user only: "+notVaults)
-	if strings.Contains(run.output, notVaults+": run configure") {
-		t.Errorf("check advises configure, which refuses this too:\n%s", run.output)
+	for _, target := range []string{filepath.Join(data, "raft", "raft.db"), filepath.Join(data, "raft")} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		run = h.run(t, "check")
+		run.requireFailure(t, "[fail] Vault's data is for its user only: "+notVaults)
+		if strings.Contains(run.output, notVaults+": run configure") {
+			t.Errorf("check advises configure, which refuses this too:\n%s", run.output)
+		}
+		for _, action := range []string{"configure", "unseal"} {
+			h.run(t, action).requireFailure(t, "vault setup: "+notVaults)
+		}
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		h.run(t, "check").requireGood(t)
 	}
-	for _, action := range []string{"configure", "unseal"} {
-		h.run(t, action).requireFailure(t, "vault setup: "+notVaults)
-	}
-	if err := os.Remove(link); err != nil {
-		t.Fatal(err)
-	}
-	h.run(t, "check").requireGood(t)
 	// It comes while configure waits, as long as others can write there.
 	h.run(t, "configure", [2]string{"paste): ", "! ln -s raft.db " + link}, [2]string{"", h.key + "\n"}).requireFailure(t, "vault setup: "+notVaults)
 	if err := os.Remove(link); err != nil {
