@@ -300,10 +300,18 @@ operator are in the runbook
 - **A new signing key changes nothing by itself.** The service goes on with the
   key that its configuration names, and its readers trust only that one. The
   earlier keys stay in Vault, and the service may sign with each of them, so a
-  configuration that is put back works again. The script takes over no key that
-  Vault already has under the next name. Before it makes one, it notes the name
-  in the settings, so that the next `configure` deletes the key of a run that
-  was cut off.
+  configuration that is put back works again.
+- **A new signing key is one that the script made.** It makes none while Vault
+  holds something that it does not know, such as a key under the next name.
+  First it notes the name in the settings, then it makes the key and names it
+  in the settings, and last it lets the service sign with it. When a run is cut
+  off, the next `configure` deletes a key that is only noted, and finishes one
+  that is named. Whoever has a token with all rights, or the unseal key, at that
+  moment can still put a key of their own in its place: see "After a stolen
+  unseal key".
+- **Old settings take no key away.** When Vault lets a service sign with a key
+  that its settings do not name, the settings are an old copy or those of
+  another Vault. `configure` says so and stops, and the service goes on signing.
 - **Settings.** `<service>.json` in the second folder holds the group
   `secret_store` for the service's configuration, and the names and public keys
   of its signing keys. It holds nothing secret, and no service reads it.

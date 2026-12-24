@@ -1145,10 +1145,13 @@ def signing_keys(service: Service, names: list[str]) -> list[str]:
     return [name for _, name in sorted(numbered)] if service.signs else []
 
 
+def policy_in_vault(vault: Vault, name: str) -> str:
+    return vault.call("GET", f"sys/policies/acl/{name}", missing_ok=True).get("data", {}).get("policy", "")
+
+
 def ensure_policy(vault: Vault, name: str, text: str) -> None:
-    path = f"sys/policies/acl/{name}"
-    if vault.call("GET", path, missing_ok=True).get("data", {}).get("policy") != text:
-        vault.call("PUT", path, {"policy": text})
+    if policy_in_vault(vault, name) != text:
+        vault.call("PUT", f"sys/policies/acl/{name}", {"policy": text})
         say(f"policy {name} written")
 
 
@@ -1221,7 +1224,11 @@ def choose_signing_keys(L: Layout, vault: Vault, service: Service) -> list[str]:
     key is made here, inside Vault, which never gives the private part out."""
     recorded = recorded_keys(L, service)
     if recorded is not None:
-        return [key["name"] for key in recorded]
+        # An old copy of the settings does not name a key that the service may
+        # be using by now. It keeps that key, and require_newest_settings ends
+        # the run.
+        in_use = set(vault.names("transit/keys")).intersection(keys_it_may_use(vault, service))
+        return signing_keys(service, sorted(in_use.union(key["name"] for key in recorded)))
     names = signing_keys(service, vault.names("transit/keys"))
     if names:
         say(f"{settings_file(L, service)} is missing or damaged, so nothing shows that Vault still has the same keys. "
@@ -1243,29 +1250,49 @@ def add_signing_key(L: Layout, vault: Vault, service: Service) -> list[str]:
     its configuration names the new one, and again if that is taken back."""
     keys = recorded_keys(L, service) or []
     name = f"{service.name}-signing-{int(keys[-1]['name'].rsplit('-', 1)[1]) + 1}"
-    if vault.call("GET", f"transit/keys/{name}", missing_ok=True):
-        raise Failure(f"Vault has a signing key {name} already, and {settings_file(L, service)} does not name it. Find out who made it")
     # From here on, a run that is cut off leaves behind what it was making.
     write_file(L, settings_file(L, service), settings_text(L, service, keys, unfinished=name), 0o644)
     make_signing_key(vault, name)
     names = [key["name"] for key in keys] + [name]
-    ensure_policy(vault, service.name, policy_text(service, names))
     write_file(L, settings_file(L, service), settings_text(L, service, look_at_signing_keys(L, vault, service, names)), 0o644)
+    # Last, because it says that the key is finished: from here on the service
+    # may sign with it, and no run deletes it any more.
+    ensure_policy(vault, service.name, policy_text(service, names))
     say(f"{service.name} still signs with the key that its configuration names")
     return names
+
+
+def keys_it_may_use(vault: Vault, service: Service) -> list[str]:
+    """What the service may sign with, as its policy in Vault says it."""
+    return re.findall(r'"transit/sign/([^"]*)"', policy_in_vault(vault, service.name))
 
 
 def remove_unfinished_key(L: Layout, vault: Vault, service: Service) -> None:
     """Delete the key that a run of add_signing_key made when it was cut off.
     The settings never gave out its public key, so nobody trusts it."""
     try:
-        name = json.loads(read_file(settings_file(L, service)) or b"").get("unfinished_signing_key", "")
-    except (ValueError, AttributeError):
+        name = json.loads(read_file(settings_file(L, service)) or b"")["unfinished_signing_key"]
+        ours = signing_keys(service, [name])
+    except (ValueError, KeyError, TypeError):
         return
-    if signing_keys(service, [name]) and vault.call("GET", f"transit/keys/{name}", missing_ok=True):
+    # An old copy of the settings can name a key that was finished later. A run
+    # that was cut off leaves the service just the other keys of the settings.
+    in_use = keys_it_may_use(vault, service)
+    if not ours or name in in_use or in_use != [key["name"] for key in recorded_keys(L, service) or []]:
+        return
+    if vault.call("GET", f"transit/keys/{name}", missing_ok=True):
         vault.call("POST", f"transit/keys/{name}/config", {"deletion_allowed": True})
         vault.call("DELETE", f"transit/keys/{name}")
         say(f"signing key {name} deleted: the run that made it was cut off")
+
+
+def require_newest_settings(L: Layout, service: Service, names: list[str]) -> None:
+    """names are the keys that choose_signing_keys has found."""
+    recorded = recorded_keys(L, service)
+    more = [name for name in names if name not in [key["name"] for key in recorded or []]]
+    if recorded and more:
+        raise Failure(f"{settings_file(L, service)} does not name {', '.join(more)}, with which {service.name} may sign in Vault, "
+                      "so it is an old copy or that of another Vault. Put the newer file back, or see the runbook")
 
 
 def look_at_signing_keys(L: Layout, vault: Vault, service: Service, names: list[str]) -> list[dict]:
@@ -1568,15 +1595,21 @@ def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Termi
             remove_unfinished_key(L, vault, service)
             names[service.name] = ensure_login(L, vault, service, accounts[service.name])
         for service in SERVICES:
+            require_newest_settings(L, service, names[service.name])
             keys = look_at_signing_keys(L, vault, service, names[service.name])
             path, text = settings_file(L, service), settings_text(L, service, keys)
             if read_file(path) != text:
                 advise_restart(service.name)
             write_file(L, path, text, 0o644)
-        for service in SERVICES:
-            if service.name in new_keys:
-                names[service.name] = add_signing_key(L, vault, service)
         unknown = strangers(vault, {name for of_service in names.values() for name in of_service})
+        if new_keys and unknown:
+            # Whoever made that could have a hand in the new key.
+            say("[fail] no new signing key was made")
+        elif new_keys:
+            for service in SERVICES:
+                if service.name in new_keys:
+                    names[service.name] = add_signing_key(L, vault, service)
+            unknown = strangers(vault, {name for of_service in names.values() for name in of_service})
     for name in unknown:
         say(f"[fail] Vault holds something that this script did not make: {name}")
     return check(L, accounts) and not unknown

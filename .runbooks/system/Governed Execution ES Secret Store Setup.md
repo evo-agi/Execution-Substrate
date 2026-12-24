@@ -179,7 +179,7 @@ The first half of replacing the signing keys of AGS and EGS:
 ssh -t "$BOX_SSH" "sudo '$TOOL_DIR/vault_setup.sh' configure --new-signing-key ags --new-signing-key egs$ACCOUNTS"
 ```
 
-It does what step 8 does, and then makes one more key for each service that you name. `/etc/execution-substrate/secret-store/ags.json` and `egs.json` name the new keys last, with their public keys. Nothing else is different yet: AGS and EGS sign with the keys that their configurations name. Repeat it only if you want yet another key, also after a run that was cut off: look at `ags.json` and `egs.json` first. Step 8 puts right what such a run left behind.
+It does what step 8 does, and then makes one more key for each service that you name. `/etc/execution-substrate/secret-store/ags.json` and `egs.json` name the new keys last, with their public keys. Nothing else is different yet: AGS and EGS sign with the keys that their configurations name. Repeat it only if you want yet another key. After a run that failed, was stopped or was cut off, look at `ags.json` and `egs.json` first, because the new key may be there already. Step 8 puts right what such a run left behind.
 
 ## Rolling ES back
 
@@ -205,8 +205,9 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | `[fail] …: run unseal` | step 7 |
 | `[fail] <service> can do its work in Vault, and nothing else that was tried: …` | step 8. Someone has changed something in Vault: read the audit log (Notes) |
 | `[fail] going back did not work, look at vault.service: …` | the line says what failed. Put that right, then run step 4 again. If this script made the Vault from before, the next line names its configuration: step 9 |
-| `[fail] Vault holds something that this script did not make: …` | find out who made it. The script leaves it alone |
-| `Vault has a signing key <name> already, and <file> does not name it. …` | find out who made it, or whether the file is an old copy. The script takes no such key over |
+| `[fail] Vault holds something that this script did not make: …` | find out who made it. The script leaves it alone. If it is a signing key, the settings file of its service can also be an old copy: see the line `<file> does not name <key>, …` |
+| `[fail] no new signing key was made` | the next lines name what Vault holds that this script did not make. Find out who made it. When it is gone, do step 12 again |
+| `<file> does not name <key>, with which <service> may sign in Vault, so it is an old copy or that of another Vault. …` | the service goes on signing. Put the newest file of this Vault back, for example from a backup, and do step 8. If you do not have it, remove the file with `sudo rm <file>` and do step 8: it writes the file again with every key that Vault has for the service. Compare their public keys with those that the readers of its signatures trust, as the script says. If nobody put an old file there, somebody changed Vault: look in the audit log (Notes) |
 | `[fail] the audit log is written, without tokens: …` | step 8. If it stays, look at `journalctl -u vault` |
 | `… What the journal holds from before can have tokens and secrets as plain text` | someone changed Vault so that its log shows them, and the script has taken that back. The tokens have ended. Replace the secrets that ES has read since, where they were made. The unseal key is not in the log |
 | `the key <name> in Vault is not the one that <file> names. …`<br>`Vault does not have the key <name>, which <file> names. …`<br>`the key <name> in Vault is not one that this script made: …` | someone changed Vault or the file, and to change a key in Vault takes the unseal key or a root token. Find out who and when in the audit log (Notes). If you cannot, do step 11 |

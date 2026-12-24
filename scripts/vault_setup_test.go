@@ -1743,49 +1743,141 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 		t.Errorf("configure without the option changed Vault\nfrom %s\nto %s", before, after)
 	}
 
+	withNewKey := func(t *testing.T) vaultSetupRun {
+		t.Helper()
+		return h.run(t, "configure --new-signing-key ags", [2]string{"paste): ", h.key + "\n"})
+	}
+	// cutOff ends such a run at a function of the script, as a loss of power
+	// does.
+	cutOff := func(t *testing.T, at string) {
+		t.Helper()
+		h.prefix = []string{"/usr/bin/env", "CUT_OFF=" + at}
+		run := withNewKey(t)
+		h.prefix = nil
+		if run.code != -9 {
+			t.Fatalf("the run was not cut off: exit status %d\n%s", run.code, run.output)
+		}
+	}
+	// requireAsBefore requires that configure brings back what there was
+	// before the run that was cut off.
+	requireAsBefore := func(t *testing.T, deleted bool) {
+		t.Helper()
+		run := h.configure(t)
+		run.requireGood(t)
+		if strings.Contains(run.output, "signing key ags-signing-3 deleted: the run that made it was cut off\n") != deleted || strings.Contains(run.output, "missing or damaged") {
+			t.Errorf("configure does not say what it did with the key, or says something else:\n%s", run.output)
+		}
+		if after := h.inside(t); after != before {
+			t.Errorf("Vault is not as it was before that run\nbut %s\nand was %s", after, before)
+		}
+		if again := requireKeys(t, "ags", 2); !slices.Equal(again, second) {
+			t.Errorf("ags has the keys %v, and had %v", again, second)
+		}
+	}
+	plant := func(t *testing.T) {
+		t.Helper()
+		h.root(t).call(t, http.MethodPost, "transit/keys/ags-signing-3", map[string]any{"type": "ed25519"})
+	}
+	withoutNote := h.read(t, settingsFile)
+	var withNote []byte
 	for when, made := range map[string]bool{"before": false, "after": true} {
 		t.Run("a run that is cut off "+when+" it made the key", func(t *testing.T) {
-			h.prefix = []string{"/usr/bin/env", "CUT_OFF=" + when + " make_signing_key"}
-			run := h.run(t, "configure --new-signing-key ags", [2]string{"paste): ", h.key + "\n"})
-			h.prefix = nil
-			if keys := h.root(t).names(t, "transit/keys"); run.code != -9 || slices.Contains(keys, "ags-signing-3") != made {
-				t.Fatalf("the run was not cut off there: exit status %d, keys %v\n%s", run.code, keys, run.output)
+			cutOff(t, when+" make_signing_key")
+			if keys := h.root(t).names(t, "transit/keys"); slices.Contains(keys, "ags-signing-3") != made {
+				t.Fatalf("the run was not cut off there: %v", keys)
 			}
+			withNote = h.read(t, settingsFile)
 			h.run(t, "check").requireFailure(t, "ags's settings: "+h.path(settingsFile)+" is missing or damaged: run configure")
-			repaired := h.configure(t)
-			repaired.requireGood(t)
-			if strings.Contains(repaired.output, "signing key ags-signing-3 deleted: the run that made it was cut off\n") != made {
-				t.Errorf("configure does not say what it did with the key:\n%s", repaired.output)
-			}
-			if after := h.inside(t); after != before {
-				t.Errorf("Vault is not as it was before that run\nbut %s\nand was %s", after, before)
-			}
-			if again := requireKeys(t, "ags", 2); !slices.Equal(again, second) {
-				t.Errorf("ags has the keys %v, and had %v", again, second)
-			}
+			requireAsBefore(t, made)
 		})
 	}
-
-	t.Run("a key that somebody else made", func(t *testing.T) {
-		const planted = "transit/keys/ags-signing-3"
-		root := h.root(t)
-		root.call(t, http.MethodPost, planted, map[string]any{"type": "ed25519"})
-		found, settings := h.inside(t), h.read(t, settingsFile)
-		h.run(t, "configure --new-signing-key ags", [2]string{"paste): ", h.key + "\n"}).requireFailure(t,
-			"vault setup: Vault has a signing key ags-signing-3 already, and "+h.path(settingsFile)+" does not name it. Find out who made it")
-		if after := h.inside(t); after != found || !bytes.Equal(settings, h.read(t, settingsFile)) {
-			t.Errorf("the refused run changed something: Vault has\n%s\nand had\n%s", after, found)
+	t.Run("a key that somebody else made under the name of the cut-off run", func(t *testing.T) {
+		cutOff(t, "before make_signing_key")
+		plant(t)
+		requireAsBefore(t, true)
+	})
+	t.Run("notes that no run has written", func(t *testing.T) {
+		for _, note := range []string{`null`, `5`, `[]`, `{}`, `""`, `"egs-signing-1"`, `"ags-signing-1"`, `"ags-signing-1/../egs-signing-1"`} {
+			h.write(t, settingsFile, bytes.Replace(withNote, []byte(`"ags-signing-3"`), []byte(note), 1))
+			requireAsBefore(t, false)
 		}
-		root = h.root(t)
-		root.call(t, http.MethodPost, planted+"/config", map[string]any{"deletion_allowed": true})
-		root.call(t, http.MethodDelete, planted, nil)
+	})
+
+	t.Run("not while Vault holds something unknown", func(t *testing.T) {
+		root := h.root(t)
+		for name, change := range map[string]struct{ path, kind string }{
+			"signing key ags-signing-3": {"transit/keys/ags-signing-3", "ed25519"},
+			"login method userpass":     {"sys/auth/userpass", "userpass"},
+		} {
+			root.call(t, http.MethodPost, change.path, map[string]any{"type": change.kind})
+			found := h.inside(t)
+			withNewKey(t).requireFailure(t, "[fail] no new signing key was made", "[fail] Vault holds something that this script did not make: "+name)
+			if after := h.inside(t); after != found || !bytes.Equal(withoutNote, h.read(t, settingsFile)) {
+				t.Errorf("the refused run changed something: Vault has\n%s\nand had\n%s", after, found)
+			}
+			root = h.root(t)
+			if change.kind == "ed25519" {
+				root.call(t, http.MethodPost, change.path+"/config", map[string]any{"deletion_allowed": true})
+			}
+			root.call(t, http.MethodDelete, change.path, nil)
+		}
+	})
+
+	t.Run("a run that is cut off before ags may use the key", func(t *testing.T) {
+		// It writes the policies of Vault's own two, of the three services, and
+		// then that of ags again.
+		cutOff(t, "before ensure_policy 6")
+		if keys := h.settings(t, "ags").SigningKeys; len(keys) != 3 {
+			t.Fatalf("the run was not cut off there: %v", keys)
+		}
+		given := h.read(t, settingsFile)
+		h.run(t, "check").requireFailure(t, "ags can do its work in Vault, and nothing else that was tried: sign with ags-signing-3: HTTP 403, not 200")
+		h.configure(t).requireGood(t)
+		requireKeys(t, "ags", 3)
+		if !bytes.Equal(given, h.read(t, settingsFile)) {
+			t.Error("ags has another new key than the one that its settings gave out")
+		}
+	})
+
+	// From here on, ags signs with its third key.
+	t.Run("an old copy of the settings", func(t *testing.T) {
+		newest, third := h.read(t, settingsFile), requireKeys(t, "ags", 3)
+		found := h.inside(t)
+		otherVault := bytes.ReplaceAll(withNote, []byte(second[0]), []byte(strings.Repeat("ab", 32)))
+		for name, old := range map[string][]byte{"with the note of a cut-off run": withNote, "without a note": withoutNote, "of another Vault": otherVault} {
+			t.Run(name, func(t *testing.T) {
+				h.write(t, settingsFile, old)
+				for _, action := range []string{"configure", "configure --new-signing-key ags"} {
+					h.run(t, action, [2]string{"paste): ", h.key + "\n"}).requireFailure(t, "vault setup: "+h.path(settingsFile)+" does not name ags-signing-3, with which ags may sign in Vault, "+
+						"so it is an old copy or that of another Vault. Put the newer file back, or see the runbook")
+				}
+				if after := h.inside(t); after != found || !bytes.Equal(old, h.read(t, settingsFile)) {
+					t.Errorf("the refused run changed something: Vault has\n%s\nand had\n%s", after, found)
+				}
+			})
+		}
+		// Somebody has also changed what ags may do. Nothing shows that the key
+		// is in use, and nothing that it is not.
+		h.write(t, settingsFile, withNote)
+		setPolicy("ags", `path "transit/sign/*" { capabilities = ["update"] }`)(t, h.root(t))
+		h.configure(t).requireFailure(t, "[fail] Vault holds something that this script did not make: signing key ags-signing-3")
+		// The way out, when nobody has the newest file.
+		h.remove(t, settingsFile)
+		run := h.configure(t)
+		run.requireGood(t)
+		if !strings.Contains(run.output, "Compare the public keys in the new file") {
+			t.Errorf("configure does not say that somebody has to look:\n%s", run.output)
+		}
+		if again := requireKeys(t, "ags", 3); !slices.Equal(again, third) || !bytes.Equal(newest, h.read(t, settingsFile)) {
+			t.Errorf("ags has the keys %v, and had %v", again, third)
+		}
 	})
 
 	t.Run("not while another key is wrong", func(t *testing.T) {
 		good := h.read(t, settingsFile)
 		h.replace(t, settingsFile, h.settings(t, "ags").SigningKeys[0].PublicKeyHex, h.settings(t, "egs").SigningKeys[0].PublicKeyHex)
 		h.run(t, "configure --new-signing-key egs", [2]string{"paste): ", h.key + "\n"}).requireFailure(t, "the key ags-signing-1 in Vault is not the one that ")
-		if keys := h.root(t).names(t, "transit/keys"); len(keys) != 3 {
+		if keys := h.root(t).names(t, "transit/keys"); len(keys) != 4 {
 			t.Errorf("Vault has the keys %v", keys)
 		}
 		h.write(t, settingsFile, good)
@@ -1793,7 +1885,7 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 
 	t.Run("for both services", func(t *testing.T) {
 		next(t, "egs", "ags")
-		requireKeys(t, "ags", 3)
+		requireKeys(t, "ags", 4)
 		requireKeys(t, "egs", 2)
 	})
 }
@@ -2762,7 +2854,7 @@ func TestVaultSetupRefusals(t *testing.T) {
 	t.Run("arguments", func(t *testing.T) {
 		h := newHostWithoutVault(t, "/bin/false")
 		for _, arguments := range [][]string{{}, {"reset"}, {"check", "--account", "mags=mags"}, {"check", "--account", "ags"}, {"check", "--account", "ags="},
-			{"check", "--new-signing-key", "ags"}, {"configure", "--new-signing-key", "es"}, {"configure", "--new-signing-key"}} {
+			{"check", "--new-signing-key", "ags"}, {"init", "--new-signing-key", "ags"}, {"unseal", "--new-signing-key", "ags"}, {"configure", "--new-signing-key", "es"}, {"configure", "--new-signing-key"}} {
 			command := h.command(t, h.layout, nil, arguments...)
 			out, _ := command.CombinedOutput()
 			if command.ProcessState.ExitCode() != 2 || !strings.Contains(string(out), "usage: vault_setup.sh") {
