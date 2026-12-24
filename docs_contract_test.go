@@ -14782,6 +14782,18 @@ func operationalStageRule() []struct{ doc, name, sentence, from, to string } {
 			"never uses it", "empties it now and then"},
 		{claimStorePersistenceDoc, "OpenedWithItsLog", "A database that already has a write-ahead log is moved out of it when the store opens it, and is not opened while another connection keeps the log.",
 			"is not opened while another connection keeps the log", "keeps the log while another connection uses it"},
+		{claimStorePersistenceDoc, "LeftoverJournalKept", "So each write transaction empties a journal that is still there, after it has the writer lock and before its first write.",
+			"empties", "ignores"},
+		{claimStorePersistenceDoc, "LeftoverJournalEmptiedTooEarly", "So each write transaction empties a journal that is still there, after it has the writer lock and before its first write.",
+			"after it has the writer lock and ", ""},
+		{claimStorePersistenceDoc, "OtherJournalMode", "In the same step it refuses if the database has left this journal mode.",
+			"refuses if", "notes that"},
+		{claimStorePersistenceDoc, "DatabaseFileOpenedBesideSQLite", "Only SQLite may open the database file in a process that uses the store.",
+			"Only SQLite may open", "SQLite and ES may open"},
+		{claimStorePersistenceDoc, "InodeNumberReused", "Each operational custody keeps one SQLite connection open for its whole life, so that no other file can get the inode number that it compares.",
+			"keeps one SQLite connection open for its whole life", "opens a SQLite connection when it needs one"},
+		{operationalHandoffOwnerDoc, "OwnDescriptorOfTheDatabase", "The database file is the exception to a descriptor of ES's own: a SQLite connection holds it open, and ES compares the visible file with what it found at open ([Persistence](reliable_submit_persistence_and_concurrency.md) section 4).",
+			"a SQLite connection holds it open", "ES holds one too"},
 	}
 }
 

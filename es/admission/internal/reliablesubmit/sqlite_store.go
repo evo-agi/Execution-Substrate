@@ -999,10 +999,7 @@ func guardedBeginImmediate(ctx context.Context, conn *sql.Conn, attempt func(con
 		}
 	}()
 	if attempt == nil {
-		attempt = func(ctx context.Context, conn *sql.Conn) error {
-			_, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE")
-			return err
-		}
+		attempt = startWrite
 	}
 	if err := attempt(ctx, conn); err != nil {
 		mapped := mapSQLiteError(err)
@@ -1012,6 +1009,43 @@ func guardedBeginImmediate(ctx context.Context, conn *sql.Conn, attempt func(con
 		return mapped
 	}
 	knownBegun = true
+	return nil
+}
+
+// startWrite is the one place that starts a write transaction. An error can
+// leave the transaction open, so the caller then discards the connection.
+//
+// It checks again, now under the writer lock, that the connection uses the
+// rollback journal: another program can have turned the write-ahead log on
+// since the last check. Then it empties a journal that is still there. SQLite
+// has played one back by now if the database needs it. What is left comes from
+// a process that stopped, after a failed sync for example. Such a journal can
+// start with zeros: SQLite ignores it and would write the next one over it in
+// place. On ext4 those bytes can be lost although the next sync succeeds, and
+// a power loss during that COMMIT would leave a half-written database that
+// nothing can repair.
+func startWrite(ctx context.Context, conn *sql.Conn) error {
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	var mode, database string
+	if err := conn.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil {
+		return err
+	}
+	if err := conn.QueryRowContext(ctx, "SELECT file FROM pragma_database_list WHERE name='main'").Scan(&database); err != nil {
+		return err
+	}
+	if mode != "truncate" || database == "" {
+		return errClaimStoreUnavailable
+	}
+	journal := database + "-journal"
+	info, err := os.Lstat(journal)
+	if errors.Is(err, os.ErrNotExist) || err == nil && info.Size() == 0 {
+		return nil
+	}
+	if err != nil || os.Truncate(journal, 0) != nil {
+		return errClaimStoreUnavailable
+	}
 	return nil
 }
 
@@ -1855,7 +1889,7 @@ func (s *sqliteClaimStore) progressWrite(ctx context.Context,
 	if ctx.Err() != nil {
 		return out, errClaimStoreUnavailable
 	}
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if err := startWrite(ctx, conn); err != nil {
 		discard()
 		return out, errClaimStoreUnavailable
 	}

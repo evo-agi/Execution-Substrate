@@ -1,11 +1,14 @@
 package reliablesubmit
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -16,6 +19,8 @@ import (
 // claimInDatabaseFile reads the one claim from a copy of the database file
 // alone, taken while the store is in use. A finished COMMIT must be found
 // there, so the store has no write-ahead log and its journal holds nothing.
+// Reading the file here ends every lock that this process has on it, so call
+// this only between two transactions, see claimDatabaseName.
 func claimInDatabaseFile(t *testing.T, path string) (revision int64, marker bool) {
 	t.Helper()
 	for _, suffix := range []string{"-wal", "-shm"} {
@@ -107,6 +112,19 @@ func limitFileSize(t *testing.T, size uint64) func() {
 // file, is not applied and grants no sender. The store goes on afterwards,
 // and what it commits then is whole in the database file again.
 func TestSQLiteClaimStoreGoesOnAfterAFailedCommit(t *testing.T) {
+	// The limit holds for the whole process, also for the files that go test
+	// itself writes in it. So the test runs in a process of its own.
+	const child = "RELIABLE_SUBMIT_SQLITE_FILE_SIZE_LIMIT_HELPER"
+	if os.Getenv(child) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestSQLiteClaimStoreGoesOnAfterAFailedCommit$", "-test.v")
+		cmd.Env = append(os.Environ(), child+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil || !bytes.Contains(out, []byte("--- PASS: TestSQLiteClaimStoreGoesOnAfterAFailedCommit")) {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		t.Logf("%s", out)
+		return
+	}
 	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
 	if f.establish(f.base) != OperationalApplied {
 		t.Fatal("establish")
@@ -271,5 +289,267 @@ func TestSQLiteClaimStoreLeavesWriteAheadLogging(t *testing.T) {
 	}
 	if revision, _ := claimInDatabaseFile(t, f.path); revision != 1 {
 		t.Fatalf("the database file alone holds revision %d", revision)
+	}
+}
+
+// otherProcessWrites reports whether another process can start a write now.
+func otherProcessWrites(t *testing.T, path string) bool {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSQLiteClaimStoreOtherWriterHelperProcess$")
+	cmd.Env = append(os.Environ(), "RELIABLE_SUBMIT_SQLITE_OTHER_WRITER_PATH="+path)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("the other process: %v\n%s", err, out)
+	}
+	begun, locked := bytes.Contains(out, []byte("other process: begun")), bytes.Contains(out, []byte("other process: locked"))
+	if begun == locked {
+		t.Fatalf("the other process gave no answer:\n%s", out)
+	}
+	return begun
+}
+
+func TestSQLiteClaimStoreOtherWriterHelperProcess(t *testing.T) {
+	path := os.Getenv("RELIABLE_SUBMIT_SQLITE_OTHER_WRITER_PATH")
+	if path == "" {
+		t.Skip("helper process only")
+	}
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(25)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	switch _, err := conn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); {
+	case err == nil:
+		fmt.Println("other process: begun")
+	case errors.Is(mapSQLiteError(err), errClaimStoreBusy):
+		fmt.Println("other process: locked")
+	default:
+		t.Fatal(err)
+	}
+}
+
+// A custody that opens, works and closes while another custody of the same
+// process writes must leave that writer its lock. The kernel takes all locks
+// of a process on a file away when the process closes any descriptor of it, so
+// this holds only while SQLite alone opens the database file.
+func TestOperationalCustodyKeepsTheLockOfAnotherCustody(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	conn, err := f.c.base.store.checkedConn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := beginImmediate(ctx, conn); err != nil {
+		t.Fatal(err)
+	}
+	require := func(when string) {
+		t.Helper()
+		if otherProcessWrites(t, f.path) {
+			t.Fatalf("%s, another process can write in the middle of this write", when)
+		}
+	}
+	require("before the second custody")
+	second, err := OpenProvisionedOperationalCustody(ctx, f.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	require("with the second custody open")
+	if f.borrow(second, f.base, func(*OperationalAccess, OperationalProjection) {}) != OperationalCurrent {
+		t.Fatal("borrow")
+	}
+	require("after the second custody read")
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	require("after the second custody closed")
+	ended, end := context.WithCancel(ctx)
+	end()
+	if c, err := OpenProvisionedOperationalCustody(ended, f.root); err == nil {
+		_ = c.Close()
+		t.Fatal("a custody opened after its request had ended")
+	}
+	require("after an opening that failed")
+	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	if !otherProcessWrites(t, f.path) {
+		t.Fatal("control: another process cannot write after the end of this write")
+	}
+}
+
+// A process that stops after a failed sync can leave a journal of zeros.
+// SQLite does not take it for a journal: it neither plays it back nor empties
+// it, and writes the next one over it in place, which ext4 can lose without an
+// error. So each write empties it first, and before a write nothing touches it.
+func TestSQLiteClaimStoreEmptiesALeftoverJournal(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	journal := f.path + "-journal"
+	size := func() int64 {
+		t.Helper()
+		info, err := os.Lstat(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Size()
+	}
+	conn, err := f.c.base.store.checkedConn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	leave := func() {
+		t.Helper()
+		if err := os.WriteFile(journal, make([]byte, 1<<20), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqliteQuickCheck(ctx, conn); err != nil || size() != 1<<20 {
+			t.Fatalf("control: SQLite did something to a journal of zeros: %d bytes left, %v", size(), err)
+		}
+	}
+	leave()
+	if err := beginImmediate(ctx, conn); err != nil {
+		t.Fatal(err)
+	}
+	if size() != 0 {
+		t.Fatalf("a write starts with %d bytes in the journal", size())
+	}
+	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	// A leftover that cannot be emptied refuses the write.
+	leave()
+	if err := os.Chmod(journal, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() != 0 { // root may empty it all the same
+		if err := beginImmediate(ctx, conn); !errors.Is(err, errClaimStoreUnavailable) || size() != 1<<20 {
+			t.Fatalf("a write over a journal that cannot be emptied, now %d bytes: %v", size(), err)
+		}
+		if conn, err = f.c.base.store.checkedConn(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+	}
+	// Nor does ES empty a file that a link in the journal's place leads to.
+	target := filepath.Join(t.TempDir(), "target")
+	if err := errors.Join(os.Remove(journal), os.WriteFile(target, make([]byte, 100), 0o600), os.Symlink(target, journal)); err != nil {
+		t.Fatal(err)
+	}
+	if err := beginImmediate(ctx, conn); err == nil {
+		t.Fatal("a write with a link in the journal's place")
+	}
+	if info, err := os.Lstat(target); err != nil || info.Size() != 100 {
+		t.Fatalf("the file behind the link: %+v %v", info, err)
+	}
+	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
+	if conn, err = f.c.base.store.checkedConn(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// While another connection writes, the journal is that connection's.
+	other := mustRawSQLiteDB(t, f.path)
+	defer other.Close()
+	other.SetMaxOpenConns(1)
+	for _, statement := range []string{"BEGIN IMMEDIATE", "UPDATE reliable_submit_key_registry SET state=2 WHERE purpose=2"} {
+		if _, err := other.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := size()
+	if held == 0 {
+		t.Fatal("control: the other write has nothing in its journal")
+	}
+	if err := beginImmediate(ctx, conn); !errors.Is(err, errClaimStoreBusy) {
+		t.Fatalf("a write during another one: %v", err)
+	}
+	if size() != held {
+		t.Fatalf("a refused write changed the journal of another one from %d to %d bytes", held, size())
+	}
+	if _, err := other.Exec("ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Another program, an older ES for example, can turn the write-ahead log on
+// after the store checked its connection. The write that follows is refused,
+// not made in that log.
+func TestSQLiteClaimStoreRefusesAWriteInALog(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	store := f.c.base.store
+	conn, err := store.checkedConn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	other := mustRawSQLiteDB(t, f.path)
+	defer other.Close()
+	var mode string
+	if err := other.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil || mode != "wal" {
+		t.Fatalf("control: the other program cannot turn the log on: %q %v", mode, err)
+	}
+	if err := beginImmediate(ctx, conn); !errors.Is(err, errClaimStoreUnavailable) {
+		t.Fatalf("a write in a write-ahead log: %v", err)
+	}
+	if err := conn.PingContext(ctx); !errors.Is(err, sql.ErrConnDone) && !errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("the refused connection is still in use: %v", err)
+	}
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("the store does not go on after the other program ended")
+	}
+	if revision, _ := claimInDatabaseFile(t, f.path); revision != 1 {
+		t.Fatalf("the database file alone holds revision %d", revision)
+	}
+}
+
+// The custody knows its database file by its inode number and opens no
+// descriptor of its own. So one connection stays open for its whole life:
+// while it is open, no other file can get that number.
+func TestOperationalCustodyRefusesAnotherDatabaseFile(t *testing.T) {
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	raw, err := os.ReadFile(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The pool closes every connection that nothing uses.
+	f.c.base.store.db.SetMaxIdleConns(0)
+	if stats := f.c.base.store.db.Stats(); stats.OpenConnections != 1 || stats.MaxOpenConnections != sqliteDefaultMaxOpenConns+1 {
+		t.Fatalf("%d of %d connections keep the database file open, want 1 besides the %d for the work", stats.OpenConnections, stats.MaxOpenConnections, sqliteDefaultMaxOpenConns)
+	}
+	if err := f.c.qualify(); err != nil {
+		t.Fatal(err)
+	}
+	for range 20 {
+		if err := os.Remove(f.path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var now unix.Stat_t
+		if err := unix.Lstat(f.path, &now); err != nil {
+			t.Fatal(err)
+		}
+		if now.Ino == f.c.db.Ino && now.Dev == f.c.db.Dev {
+			t.Fatal("another file has the inode number of the database file")
+		}
+		if f.c.qualify() == nil {
+			t.Fatal("the custody took another file for its database file")
+		}
 	}
 }

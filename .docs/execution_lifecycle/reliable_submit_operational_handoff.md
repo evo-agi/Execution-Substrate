@@ -40,6 +40,10 @@ journal/sidecar directory, custody and staging parent, key registry, installed
 provider identity and paths/mount mappings in §3. Retain qualified parent
 descriptors. Compare visible and held directory/file identities, owner/mode,
 device/mount and required capabilities at open and at each operation boundary.
+The database file is the exception to a descriptor of ES's own: a SQLite
+connection holds it open, and ES compares the visible file with what it found
+at open ([Persistence](reliable_submit_persistence_and_concurrency.md)
+section 4).
 A pathname, copied identity value, stale handle or empty replacement cannot
 establish continuity. Qualify SQLite's local lock and durability semantics,
 including journal/sidecar fidelity, and kernel descriptor-relative semantics by

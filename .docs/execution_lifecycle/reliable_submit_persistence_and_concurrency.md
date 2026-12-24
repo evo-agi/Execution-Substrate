@@ -168,6 +168,23 @@ finished COMMIT, and no transaction relies on bytes that an earlier one left in
 a log. A COMMIT that fails is taken back from the journal, by the same
 connection or by the next one.
 
+A process that stops after a failed sync of the journal can leave a journal that
+starts with zeros. SQLite ignores such a journal and would write the next one
+over it in place, where ext4 can lose it without an error. A power loss during
+that COMMIT would then leave a half-written database file. So each write
+transaction empties a journal that is still there, after it has the writer lock
+and before its first write. In the same step it refuses if the database has left
+this journal mode.
+
+Only SQLite may open the database file in a process that uses the store. SQLite
+locks the file with POSIX record locks, and when a process closes any descriptor
+of a file, the kernel ends all locks that this process has on it. If ES opened
+and closed the file itself, a write of the same process would lose its lock,
+another process could write at the same time, and one key could send two jobs.
+So ES checks the file by its name. Each operational custody keeps one SQLite
+connection open for its whole life, so that no other file can get the inode
+number that it compares.
+
 SQLite's write-ahead log (WAL) does not give that after a failed sync, so the
 store never uses it. Linux reports a failed sync once and then treats the lost
 bytes as stored, and on ext4 a second write to the same place can be lost

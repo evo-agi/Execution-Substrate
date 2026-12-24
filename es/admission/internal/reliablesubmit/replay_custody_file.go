@@ -156,6 +156,15 @@ func (m AuthenticatedClaimMeta) MatchesClaimAndPlan(claim ClaimID, plan BoundPla
 		witnessEqual(m.record.plan.Witness(), plan.Witness())
 }
 
+// claimDatabaseName is the database file in the root of a custody. Only SQLite
+// may open that file in a process that uses the store. Its locks on the file
+// are POSIX record locks: when a process closes any descriptor of a file, the
+// kernel takes away every lock that this process has on it, also the lock of
+// another custody in the middle of a write. SQLite allows for that among its
+// own descriptors only. Another process could then write at the same time, and
+// one submit key could send two jobs. So the store looks at the file by name.
+const claimDatabaseName = "reliable-submit.sqlite3"
+
 func OpenPrivateReplayCustody(ctx context.Context, root string) (*PrivateReplayCustody, error) {
 	return openReplayCustody(ctx, root, false)
 }
@@ -227,7 +236,7 @@ func openReplayCustody(ctx context.Context, root string, operational bool) (*Pri
 	if unix.Fsync(rootFD) != nil || unix.Fsync(objectsFD) != nil || unix.Fsync(parentFD) != nil {
 		return nil, errClaimStoreUnsupported
 	}
-	dbPath := filepath.Join(root, "reliable-submit.sqlite3")
+	dbPath := filepath.Join(root, claimDatabaseName)
 	// The shared opener may initialize modes for files it creates. Existing
 	// fixture files must already qualify; the private path never repairs them.
 	if err := checkReplayDBFiles(dbPath); err != nil {
@@ -621,10 +630,7 @@ func (c *PrivateReplayCustody) allocateReplayObject(ctx context.Context, name st
 		_ = closeConn()
 		return -1, unix.Stat_t{}, errClaimStoreUnavailable
 	}
-	begin := func(ctx context.Context, conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE")
-		return err
-	}
+	begin := startWrite
 	rollback := func(ctx context.Context, conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx, "ROLLBACK")
 		return err

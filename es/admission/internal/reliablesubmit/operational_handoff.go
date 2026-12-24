@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -446,8 +447,8 @@ type OperationalCustody struct {
 	privateReplayRedacted
 	self          *OperationalCustody
 	base          *PrivateReplayCustody
-	dbFD          int
 	db            unix.Stat_t
+	open          *sql.Conn // Keeps the file of db open, so that no other file can get its inode number.
 	mu            sync.RWMutex
 	fault         operationalCommitFault
 	prestageProof OperationalPrestageProofHooks
@@ -481,19 +482,25 @@ func (c *OperationalCustody) ConfigureOperationalPrestageProofForProof(proof Ope
 	return nil
 }
 
+// OpenProvisionedOperationalCustody looks at the database file before SQLite
+// opens it and again, in qualify, when SQLite has it open.
 func OpenProvisionedOperationalCustody(ctx context.Context, root string) (*OperationalCustody, error) {
+	var db unix.Stat_t
+	looked := unix.Lstat(filepath.Join(root, claimDatabaseName), &db)
 	base, err := openReplayCustody(ctx, root, true)
 	if err != nil {
 		return nil, err
 	}
-	fd, err := openReplayReadOnlyCandidate(base.rootFD, "reliable-submit.sqlite3")
+	// The custody keeps one connection for itself, so the pool gets one more.
+	base.store.db.SetMaxOpenConns(sqliteDefaultMaxOpenConns + 1)
+	open, err := base.store.db.Conn(ctx)
 	if err != nil {
 		_ = base.Close()
 		return nil, errClaimStoreUnavailable
 	}
-	c := &OperationalCustody{base: base, dbFD: fd}
+	c := &OperationalCustody{base: base, db: db, open: open}
 	c.self = c
-	if unix.Fstat(fd, &c.db) != nil || c.qualify() != nil {
+	if looked != nil || c.qualify() != nil {
 		_ = c.Close()
 		return nil, errClaimStoreUnavailable
 	}
@@ -501,15 +508,13 @@ func OpenProvisionedOperationalCustody(ctx context.Context, root string) (*Opera
 }
 
 func (c *OperationalCustody) qualify() error {
-	if c == nil || c.self != c || c.base == nil || c.dbFD < 0 ||
+	if c == nil || c.self != c || c.base == nil || c.open == nil ||
 		c.base.checkParents() != nil || c.base.checkFixtureDBBudget() != nil {
 		return errClaimStoreUnavailable
 	}
-	var held, visible unix.Stat_t
-	if unix.Fstat(c.dbFD, &held) != nil ||
-		unix.Fstatat(c.base.rootFD, "reliable-submit.sqlite3", &visible, unix.AT_SYMLINK_NOFOLLOW) != nil ||
-		!replayFileQualified(held) || !replayFileQualified(visible) || !sameReplayIdentity(held, c.db) ||
-		!sameReplayIdentity(held, visible) || held.Dev != c.base.rootStat.Dev {
+	var visible unix.Stat_t
+	if unix.Fstatat(c.base.rootFD, claimDatabaseName, &visible, unix.AT_SYMLINK_NOFOLLOW) != nil ||
+		!replayFileQualified(visible) || !sameReplayIdentity(visible, c.db) || visible.Dev != c.base.rootStat.Dev {
 		return errClaimStoreUnavailable
 	}
 	return nil
@@ -524,11 +529,11 @@ func (c *OperationalCustody) Close() error {
 	if c.base == nil {
 		return nil
 	}
-	fd, base := c.dbFD, c.base
-	c.dbFD, c.base = -1, nil
+	open, base := c.open, c.base
+	c.open, c.base = nil, nil
 	c.prestageProof = OperationalPrestageProofHooks{}
 	c.releaseProof = nil
-	return errors.Join(unix.Close(fd), base.Close())
+	return errors.Join(open.Close(), base.Close())
 }
 
 type OperationalDisposition uint8
