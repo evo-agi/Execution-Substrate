@@ -72,6 +72,8 @@ var reliableSubmitRefusalAndExpiry = []struct {
 		// Check 01 of PR #149 (C01-F1): what X does not stop, and why only
 		// verified evidence gives a definite class.
 		"Such a writer can still roll a live row back to an earlier shape before it expires, and expiry then seals that shape; so an expired row answers `accepted` or `rejected` only from a receipt or a refusal record that expiry verified under the row's keys (below), never from a missing marker.",
+		// `rejected` rests on a premise about Nomad that no key can check.
+		"A verified refusal record proves that Nomad answered 401 or 403, not by itself that Nomad stored nothing: `rejected` is true only while the premise of `CP-NOMAD-ACL` (§8) holds, that in the qualified Nomad version no path with such an answer reaches the registration's Raft write (§6).",
 		"A row that holds a receipt or a refusal record answers `accepted` or `rejected` for the life of the installation once it expires, and its custody object may then be gone.",
 		"So before such a row expires, expiry verifies the receipt or the refusal record against the row's authenticated custody original, as a resend does.",
 		"The job it checks them against names the same run submitter as the resend's: the one caller whose deliveries the private path accepts, so the caller of every claim it holds.",
@@ -174,6 +176,7 @@ func TestReliableSubmitRefusalAndExpiryRejectsUnsafeMutants(t *testing.T) {
 		{"RefusalResent", operationalHandoffOwnerDoc, "That registration is never sent again", "That registration may be sent again"},
 		{"RefusalInferredLater", operationalHandoffOwnerDoc, "ES never infers the refusal later", "a later 404 records the refusal"},
 		{"RefusalAfterRaft", operationalHandoffOwnerDoc, "ends before the registration's Raft write", "may end after the registration's Raft write"},
+		{"RefusalRecordProvesNoEffect", operationalHandoffOwnerDoc, "answered 401 or 403, not by itself that Nomad stored nothing", "answered 401 or 403, and so that Nomad stored nothing"},
 		{"RefusalWithReceipt", operationalHandoffOwnerDoc, "leaves the receipt NULL and moves the revision to 6", "writes a receipt and moves the revision to 6"},
 		{"RefusalReadsNomad", operationalHandoffOwnerDoc, "every resend answers the stored refusal without reading Nomad", "every resend reads Nomad again"},
 		{"RefusalUnbound", operationalHandoffOwnerDoc, "a reference that binds the run, marker, request digest and HTTP status", "a reference"},
