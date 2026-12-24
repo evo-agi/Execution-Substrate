@@ -160,10 +160,12 @@ provision_bringup_nomad_acl() {
   else
     es_owner="$(control_plane_operator_user ES)" || return 1
   fi
-  mkdir -p "${acl_dir}"
+  # The mode set below is the last folder's alone. ES refuses a folder above
+  # its token that its group or others can write.
+  (umask g-w,o-w && mkdir -p "${acl_dir}") || return 1
   chmod 0700 "${acl_dir}"
   if [[ ! -d "$(dirname "${es_token_file}")" ]]; then
-    mkdir -p -m 0700 "$(dirname "${es_token_file}")"
+    (umask g-w,o-w && mkdir -p -m 0700 "$(dirname "${es_token_file}")") || return 1
   fi
   wait_for_nomad_leader "${READY_TIMEOUT_SECONDS}" || return 1
   # This profile started Nomad itself, as the current user.

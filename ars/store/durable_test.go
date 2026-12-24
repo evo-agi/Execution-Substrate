@@ -1196,7 +1196,9 @@ func TestARSDoesNotStartWhenAnACLLetsAnotherAccountWriteItsRuntimeDirectory(t *t
 	for entry, refused := range map[string]bool{"u:4242:rwx": true, "u:4242:r-x": false} {
 		clearSyncFailure(t)
 		dir := t.TempDir()
-		if output, err := exec.Command(setfacl, "-m", entry, dir).CombinedOutput(); err != nil {
+		command := exec.Command(setfacl, "-m", entry, dir)
+		command.Dir = dir
+		if output, err := command.CombinedOutput(); err != nil {
 			t.Skipf("setfacl -m %s: %v: %s", entry, err, output)
 		}
 		err := OpenSyncFailureRecords(dir, storageRoot)
@@ -1283,6 +1285,7 @@ func TestARSDoesNotStartWhenItCannotWriteItsRuntimeRecord(t *testing.T) {
 	}
 	runtimeDir := t.TempDir()
 	command := exec.Command(os.Args[0], "-test.run=^TestARSDoesNotStartWhenItCannotWriteItsRuntimeRecord$", "-test.count=1", "-test.v")
+	command.Dir = t.TempDir()
 	command.Env = append(os.Environ(), runtimeRecordWriteChild+"="+runtimeDir)
 	output, err := command.CombinedOutput()
 	if err != nil || !strings.Contains(string(output), "--- PASS: TestARSDoesNotStartWhenItCannotWriteItsRuntimeRecord ") {

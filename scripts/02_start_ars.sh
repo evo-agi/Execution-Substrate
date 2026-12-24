@@ -30,6 +30,8 @@ CONTAINER_USER="$(control_plane_operator_user ARS)"
 ensure_control_plane_image "${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}/logs/control-plane-image-build.log"
 # The storage check runs in a container with ARS's name and writes the index
 # the way ARS does, so the ARS container this launcher replaces goes first.
+# Before that container it holds the host's paths of ARS to the rule for them,
+# as verify_service_paths_on_host does for the other services.
 # docker stop gives an ARS that still runs 10 s to end by itself: docker rm -f
 # alone would kill it, and an ARS killed while it syncs its storage leaves the
 # next one with its writes stopped until the host reboots.

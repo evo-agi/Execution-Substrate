@@ -123,8 +123,8 @@ func durableGuardRepoRoot(t *testing.T) string {
 // ARS write path can skip its syncs. The rule reads source text, so it pins
 // the ordinary ways to write a file from Go; a write inside a package outside
 // ars/ that ARS calls is not checked (today ARS imports only internal/callerauth,
-// internal/callerallowlist, internal/httpx and internal/observability, and none
-// writes files).
+// internal/callerallowlist, internal/httpx, internal/observability and
+// internal/pathtrust, and none writes files).
 func TestEveryARSWriteGoesThroughTheDurableWriter(t *testing.T) {
 	root := durableGuardRepoRoot(t)
 	var files []string
