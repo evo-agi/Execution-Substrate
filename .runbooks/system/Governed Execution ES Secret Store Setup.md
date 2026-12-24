@@ -195,7 +195,7 @@ One more line comes from another script. `scripts/remote_alpha_host_firewall.sh 
 ## Test Evidence
 
 - **Automated, in CI on every pull request:** the workflow `go.yml` runs the tests in `scripts/vault_setup_test.go` with a real Vault 2.2.2 and OpenSSL 3, at a terminal that the test controls, and with stand-ins for `systemctl` and `journalctl`. They cover `init` from nothing and over an earlier Vault, stopping it at the unseal key, `unseal` after a restart, wrong keys, `configure` when nothing has changed, 25 kinds of damage that `check` has to name and `configure` has to repair, things in Vault that the script did not make, the renewal of certificates, and the refusals.
-- **By hand, 2026-12-24:** steps 4 to 9 on a real systemd 255 with HashiCorp's unit file, an earlier Vault, and a user of its own for each service, in a container of a cloud session.
+- **By hand, 2026-12-24:** steps 3 to 10, without step 3's search for the users, and the look into the backup folder, on a real systemd 255 with HashiCorp's unit file, an earlier Vault, and a user of its own for each service, in a container of a cloud session.
 - **Not run:** on a host of its own, and over SSH.
 
 ## History
