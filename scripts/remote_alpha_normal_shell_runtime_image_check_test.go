@@ -368,14 +368,16 @@ func TestRemoteAlphaRuntimeImageCheckRejectsSliceOverrideEnv(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name    string
-		env     string
-		snippet string
+		name     string
+		env      string
+		snippet  string
+		wantLine string
 	}{
 		{
-			name:    "runtime image ref",
-			env:     "REMOTE_ALPHA_RUNTIME_IMAGE_REF=alternate:image",
-			snippet: "REMOTE_ALPHA_RUNTIME_IMAGE_REF",
+			name:     "runtime image ref",
+			env:      "REMOTE_ALPHA_RUNTIME_IMAGE_REF=alternate:image",
+			snippet:  "REMOTE_ALPHA_RUNTIME_IMAGE_REF",
+			wantLine: "remote alpha normal-shell runtime image check does not accept REMOTE_ALPHA_RUNTIME_IMAGE_REF: it always uses execution-substrate/control-plane-normal-shell:supported-local (got alternate:image)",
 		},
 		{
 			name:    "codex cli path",
@@ -407,6 +409,11 @@ func TestRemoteAlphaRuntimeImageCheckRejectsSliceOverrideEnv(t *testing.T) {
 			if !strings.Contains(string(output), tc.snippet) {
 				t.Fatalf("expected output to mention %q, got %q", tc.snippet, output)
 			}
+			if tc.wantLine != "" {
+				if got := strings.TrimSpace(string(output)); got != tc.wantLine {
+					t.Fatalf("expected output line %q, got %q", tc.wantLine, got)
+				}
+			}
 		})
 	}
 }
@@ -415,14 +422,16 @@ func TestRemoteAlphaRuntimeImageCheckRejectsSliceOverrideFlags(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name    string
-		body    string
-		snippet string
+		name     string
+		body     string
+		snippet  string
+		wantLine string
 	}{
 		{
-			name:    "image ref",
-			body:    "remote_alpha_runtime_image_check_main --image-ref alternate:image",
-			snippet: "--image-ref",
+			name:     "image ref",
+			body:     "remote_alpha_runtime_image_check_main --image-ref alternate:image",
+			snippet:  "--image-ref",
+			wantLine: "remote alpha normal-shell runtime image check does not accept --image-ref: it always uses the value in this repository",
 		},
 		{
 			name:    "codex cli path",
@@ -442,6 +451,11 @@ func TestRemoteAlphaRuntimeImageCheckRejectsSliceOverrideFlags(t *testing.T) {
 			}
 			if !strings.Contains(string(output), tc.snippet) {
 				t.Fatalf("expected output to mention %q, got %q", tc.snippet, output)
+			}
+			if tc.wantLine != "" {
+				if got := strings.TrimSpace(string(output)); got != tc.wantLine {
+					t.Fatalf("expected output line %q, got %q", tc.wantLine, got)
+				}
 			}
 		})
 	}
