@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,10 @@ func TestRemoteAlphaToolsHelpExitsZeroForANormalUser(t *testing.T) {
 	fakeBin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(fakeBin, "id"), []byte("#!/bin/sh\nif [ \"$1\" = \"-u\" ] && [ $# -eq 1 ]; then echo 1000; exit 0; fi\nexec /usr/bin/id \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
+	}
+	toolCalls := filepath.Join(t.TempDir(), "tool-calls.log")
+	for _, name := range []string{"ssh", "scp", "go"} {
+		writeExecutable(t, fakeBin, name, fmt.Sprintf("#!/bin/sh\nprintf '%%s %%s\\n' %q \"$*\" >> %q\nexit 0\n", name, toolCalls))
 	}
 	run := func(t *testing.T, args ...string) (string, string, int) {
 		t.Helper()
@@ -115,6 +120,30 @@ remote_alpha_deploy_es_binaries_host_main "$2"`
 			if code != 0 || !strings.HasPrefix(stdout, "Usage:") || stderr != "" {
 				t.Errorf("%s: exit %d, stdout %q, stderr %q; want exit 0, the usage on stdout and nothing on stderr", flag, code, stdout, stderr)
 			}
+		}
+	})
+	// A wrapper whose route goes over SSH prints its help and stops before it
+	// looks for or calls ssh, scp or go, wherever the flag sits in the options.
+	t.Run("SSH routes stop for help before calling a tool", func(t *testing.T) {
+		t.Parallel()
+		outputDir := filepath.Join(t.TempDir(), "output")
+		for _, wrapper := range []string{
+			"scripts/remote_alpha_deploy_es_binaries.sh",
+			"scripts/remote_alpha_stage_es_config_tls_prep.sh",
+		} {
+			for _, args := range [][]string{
+				{"--help", "--ssh-target", "ds@m75q-test", "--apply", "--output-dir", outputDir},
+				{"--ssh-target", "ds@m75q-test", "--apply", "--output-dir", outputDir, "--help"},
+				{"--ssh-target", "ds@m75q-test", "--apply", "--output-dir", outputDir, "-h"},
+			} {
+				stdout, stderr, code := run(t, append([]string{repoPath(wrapper)}, args...)...)
+				if code != 0 || !strings.HasPrefix(stdout, "Usage:") || stderr != "" {
+					t.Errorf("%s %v: exit %d, stdout %q, stderr %q; want exit 0, the usage on stdout and nothing on stderr", wrapper, args, code, stdout, stderr)
+				}
+			}
+		}
+		if got := readIfExists(toolCalls); got != "<missing>" {
+			t.Errorf("help ran a tool: %q", got)
 		}
 	})
 }
