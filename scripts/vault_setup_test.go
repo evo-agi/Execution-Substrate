@@ -10,10 +10,15 @@ package scripts_test
 
 import (
 	"bytes"
+	"crypto/aes"
 	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -160,8 +165,8 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 func accountsWithAGroupOfTheirOwn(t *testing.T) []string {
 	t.Helper()
 	members := map[string]int{}
-	table := func(name string) (lines [][]string) {
-		data, err := os.ReadFile(name)
+	table := func(file string) (lines [][]string) {
+		data, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -983,6 +988,7 @@ func TestVaultSetupInitGoesBack(t *testing.T) {
 	if !strings.Contains(run.output, "the Vault from before was not stopped. check now asks for configure") || h.unit(t)["pid"] != process {
 		t.Errorf("init stopped the running Vault:\n%s", run.output)
 	}
+	h.run(t, "check").requireFailure(t, "Vault runs as this script set it up: vault.service has other settings: run configure")
 	h.overrideSettings(t, nil)
 	h.run(t, "check").requireFailure(t, "Vault runs as this script set it up: it was started before "+h.path("etc/vault/vault.hcl")+" was changed: run configure")
 	h.configure(t).requireGood(t)
@@ -1257,6 +1263,7 @@ func TestVaultSetupFindsOtherRightsAndSettings(t *testing.T) {
 	settings := string(h.read(t, "etc/secret-store/ags.json"))
 	for name, text := range map[string]string{
 		"nothing": "", "a part": settings[:len(settings)/2], "no object": "[]", "no keys": "{}", "keys that are none": `{"signing_keys": [{}]}`,
+		"an empty list of keys":     regexp.MustCompile(`(?s)"signing_keys": \[.*\]`).ReplaceAllString(settings, `"signing_keys": []`),
 		"a key of another service":  strings.Replace(settings, "ags-signing-1", "egs-signing-1", 1),
 		"a public key that is none": strings.Replace(settings, h.settings(t, "ags").SigningKeys[0].PublicKeyHex, "zz", 1),
 		"another timeout":           strings.Replace(settings, `"timeout_seconds": 5`, `"timeout_seconds": 50`, 1),
@@ -1451,6 +1458,12 @@ func TestVaultSetupKeepsToItsSigningKeys(t *testing.T) {
 			remove(t)
 			h.root(t).call(t, http.MethodPost, key, map[string]any{"type": "ecdsa-p256"})
 		}, notOurs, otherSignature},
+		{"a key that somebody else has a copy of", func(t *testing.T) {
+			remove(t)
+			root := h.root(t)
+			wrapping := root.call(t, http.MethodGet, "transit/wrapping_key", nil)["data"].(map[string]any)["public_key"].(string)
+			root.call(t, http.MethodPost, key+"/import", map[string]any{"type": "ed25519", "ciphertext": newKeyForImport(t, wrapping)})
+		}, notOurs, otherSignature},
 		{"no engine for keys", func(t *testing.T) {
 			h.root(t).call(t, http.MethodDelete, "sys/mounts/transit", nil)
 		}, missing, ""},
@@ -1484,6 +1497,49 @@ func TestVaultSetupKeepsToItsSigningKeys(t *testing.T) {
 
 // Everybody on the host can disturb Vault while it makes a root token. That
 // must not look like a wrong unseal key. A signal must not leave a root token.
+// newKeyForImport makes a signing key outside Vault, in the form in which
+// Vault takes one in: an AES key under Vault's public key, and after it the
+// signing key under the AES key (RFC 5649).
+func newKeyForImport(t *testing.T, publicKeyPEM string) string {
+	t.Helper()
+	block, _ := pem.Decode([]byte(publicKeyPEM))
+	if block == nil {
+		t.Fatalf("Vault's wrapping key is no PEM: %q", publicKeyPEM)
+	}
+	wrapping, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := x509.MarshalPKCS8PrivateKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aesKey := make([]byte, 32)
+	rand.Read(aesKey)
+	wrapped, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, wrapping.(*rsa.PublicKey), aesKey, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := aes.NewCipher(aesKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := binary.BigEndian.AppendUint32([]byte{0xa6, 0x59, 0x59, 0xa6}, uint32(len(text)))
+	text = append(text, make([]byte, -len(text)&7)...)
+	for step := range 6 * len(text) / 8 {
+		place := step * 8 % len(text)
+		both := append(first, text[place:place+8]...)
+		cipher.Encrypt(both, both)
+		first = binary.BigEndian.AppendUint64(nil, binary.BigEndian.Uint64(both)^uint64(step+1))
+		copy(text[place:], both[8:])
+	}
+	return base64.StdEncoding.EncodeToString(slices.Concat(wrapped, first, text))
+}
+
 func TestVaultSetupMakesItsRootTokenUndisturbed(t *testing.T) {
 	t.Parallel()
 	h := newVaultHost(t)
@@ -1697,6 +1753,22 @@ func TestVaultSetupRenewsCertificates(t *testing.T) {
 	run = h.configure(t)
 	run.requireGood(t)
 	restarts(run)
+
+	// unseal starts a Vault again that has another certificate than the files,
+	// as a run leaves it that ended in the middle.
+	files := map[string][]byte{"etc/vault/server.pem": nil, "etc/vault/server-key.pem": nil, "etc/secret-store/vault-ca.pem": nil}
+	for name := range files {
+		files[name] = h.read(t, name)
+	}
+	if err := os.Remove(h.path("etc/vault/server.pem")); err != nil {
+		t.Fatal(err)
+	}
+	h.configure(t).requireGood(t)
+	for name, data := range files {
+		h.write(t, name, data)
+	}
+	h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
+	h.run(t, "check").requireGood(t)
 }
 
 func TestVaultSetupRefusals(t *testing.T) {
