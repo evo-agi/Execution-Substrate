@@ -338,10 +338,14 @@ func TestValidateStablePlatformDirChecksTypeOwnerAndWritability(t *testing.T) {
 	requireErrorContaining(t, validateStablePlatformDir(filePath, uid, gid), "not a directory")
 	requireErrorContaining(t, validateStablePlatformDir(dir, uid+1, gid), "not owned")
 	requireErrorContaining(t, validateStablePlatformDir(dir, uid, gid+1), "not owned")
-	if err := os.Chmod(dir, 0o770); err != nil {
-		t.Fatal(err)
+	for _, mode := range []os.FileMode{0o770, 0o702} {
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		err := validateStablePlatformDir(dir, uid, gid)
+		t.Logf("mode %#o refusal: %v", mode, err)
+		requireErrorContaining(t, err, "group- or world-writable")
 	}
-	requireErrorContaining(t, validateStablePlatformDir(dir, uid, gid), "group- or world-writable")
 }
 
 func TestNormalizePostWorkloadTreeSkipsSymlinksAndRejectsUnsupportedEntries(t *testing.T) {
@@ -491,6 +495,7 @@ func TestRuntimePlatformStateOwnerValidatesDeclaredOwner(t *testing.T) {
 		{"refuses missing uid and gid", "v1", "", "", "uid and gid are required together", 0, 0},
 		{"refuses uid without gid", "v1", "123", "", "uid and gid are required together", 0, 0},
 		{"refuses gid without uid", "v1", "", "456", "uid and gid are required together", 0, 0},
+		{"refuses gid only without schema and uid", "", "", "456", `schema must be "v1"`, 0, 0},
 		{"refuses negative uid", "v1", "-1", "456", "uid is invalid", 0, 0},
 		{"refuses negative gid", "v1", "123", "-1", "gid is invalid", 0, 0},
 		{"refuses nonnumeric uid", "v1", "not-a-number", "456", "uid is invalid", 0, 0},
