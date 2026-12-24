@@ -1279,7 +1279,7 @@ def spire_state(show, units=SPIRE_UNITS, proc_dir="/proc", account=SPIRE_ACCOUNT
 def spire_stray_text(strays):
     """One line that names the programs and how to end them."""
     return (", ".join(f"process {pid} runs {program}" for pid, program in strays) + " outside systemd's units; end "
-            f"{'it' if len(strays) == 1 else 'them'} with sudo kill {' '.join(pid for pid, _ in strays)}")
+            f"{'it' if len(strays) == 1 else 'them'} with sudo kill -9 {' '.join(pid for pid, _ in strays)}")
 
 
 # --- end of SPIRE's state ---

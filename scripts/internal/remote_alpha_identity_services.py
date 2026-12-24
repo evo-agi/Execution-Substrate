@@ -284,11 +284,11 @@ def settings(text: str):
 def without_services(text: str, L: Layout, path: str) -> tuple[str, set]:
     """A unit file's text without the services in its [Unit] dependencies, and
     the (key, service) pairs that went. Refuses a file that names SPIRE in any
-    other setting, such as a wait for the agent's socket: the unit may not start
-    again without SPIRE."""
+    other setting, in whatever spelling, such as a wait for the agent's socket:
+    the unit may not start again without SPIRE."""
     services = L.units()
     # systemd ends a line at each of these two as well.
-    if any(end in text for end in "\r\0") and any(service in text for service in services):
+    if any(end in text for end in "\r\0") and "spire" in text.lower():
         raise Refusal(f"{path} has other line ends than newlines, which this helper does not edit; take them out (cat -v {path} shows them)")
     kept, gone, section = [], set(), ""
     for lines, setting in settings(text):
@@ -306,10 +306,9 @@ def without_services(text: str, L: Layout, path: str) -> tuple[str, set]:
             lines = [f"{key}={' '.join(words)}"] if words else []
             if any(goes_on(line) for line in lines):
                 raise Refusal(f"{path} has a backslash at the end of its {key}=, which would join it to the next line once the services are out; take the backslash out")
-        elif not section.startswith("[X-"):  # systemd skips those sections
-            for name in (*services, *spire_folders(L)):
-                if name in setting:
-                    raise Refusal(f"{path} names {name} in its {key}=, so its unit may not start again without SPIRE; take that out by hand")
+        # What is left of it. systemd skips the sections that start with X-.
+        if not section.startswith("[X-") and any("spire" in word.lower() for word in words):
+            raise Refusal(f"{path} names SPIRE in its {key}=, so its unit may not start again without SPIRE; take that out by hand")
         kept += lines
     return "\n".join(kept), gone
 
@@ -436,6 +435,22 @@ def mode_status(r, rep) -> None:
         rep.result, rep.message = "absent", "this host has no SPIRE"
 
 
+def main_pids(r) -> dict:
+    """The main process of ES and of Vault, before the steps."""
+    return {unit: main_pid(r, unit) for unit in (r.L.es_unit, r.L.vault_unit)}
+
+
+def require_kept_running(r, rep, pids: dict) -> None:
+    """Neither off nor on may stop ES or Vault, not even through a third unit."""
+    for unit, pid in pids.items():
+        if pid in ("", "0"):
+            rep.check(unit, "ok", "was not running before")
+        elif main_pid(r, unit) != pid:
+            raise Failure(f"{unit} stopped or restarted during these steps; look at it with systemctl status {unit}")
+        else:
+            rep.check(unit, "ok", "kept running")
+
+
 def switch_off(r, rep, unit: str) -> None:
     L = r.L
     r.run([L.systemctl_bin, "disable", "--now", unit], timeout=120)
@@ -451,6 +466,9 @@ def mode_off(r, rep, apply: bool) -> None:
     L = r.L
     if apply:
         read_unit_files(r, rep)
+    loaded = r.unit(L.es_unit).get("LoadState")
+    if loaded != "loaded":
+        raise Refusal(f"systemd says {loaded} for {L.es_unit}, so ES cannot start again; repair its unit file first (systemctl status {L.es_unit})")
     todo = [unit for unit, state in survey(r, rep).items() if state not in ("off", "absent")]
     require_no_user(r, rep)
     edits = es_unit_edits(r)
@@ -477,15 +495,12 @@ def mode_off(r, rep, apply: bool) -> None:
     if not apply:
         rep.result, rep.message = "planned", "no changes made; rerun with --apply"
         return
-    pids = {unit: main_pid(r, unit) for unit in (L.es_unit, L.vault_unit)}
+    pids = main_pids(r)
     if edits:
         edit_es_unit(r, rep, edits)
     for unit in todo:
         switch_off(r, rep, unit)
-    for unit, pid in pids.items():
-        if main_pid(r, unit) != pid:
-            raise Failure(f"{unit} stopped or restarted during these steps; look at it with systemctl status {unit}")
-        rep.check(unit, "ok", "kept running" if pid not in ("", "0") else "was not running before either")
+    require_kept_running(r, rep, pids)
     require_state(r, ("off", "absent"))
     rep.result, rep.message = "off", f"their data and configuration are untouched; sudo {PUBLIC_SCRIPT} on --apply switches them on"
 
@@ -524,6 +539,7 @@ def mode_on(r, rep, apply: bool) -> None:
     if not apply:
         rep.result, rep.message = "planned", "no changes made; rerun with --apply"
         return
+    pids = main_pids(r)
     if server in todo:
         spire.remove_left_socket(r, rep, server, L.server_socket)
         switch_on(r, rep, server)
@@ -539,6 +555,7 @@ def mode_on(r, rep, apply: bool) -> None:
             switch_on(r, rep, agent)
     if timer in todo:
         switch_on(r, rep, timer)
+    require_kept_running(r, rep, pids)
     require_state(r, ("on",))
     if spire.open_socket_text(r):
         raise Failure(spire.open_socket_text(r))

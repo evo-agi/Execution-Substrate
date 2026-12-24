@@ -344,6 +344,8 @@ if len(args) == 3 and args[0] in ("enable", "disable") and args[1] == "--now":
     if cfg[unit].get("leaves"):
         # Something the unit started lives on: a folder that turns up in /proc.
         os.rename(*cfg[unit]["leaves"])
+    if cfg[unit].get("stops"):
+        stop(cfg[unit]["stops"])
     sys.exit(rc)
 cmd, unit = args[0], args[1]
 if unit not in cfg:
@@ -399,16 +401,16 @@ sys.exit(1)
 const spireAgentHelperFakeSetpriv = `import ctypes, json, os, sys
 LOG, USER, GROUP = %q, %q, %q
 args = sys.argv[1:]
-expected = ["--reuid=" + USER, "--regid=" + GROUP, "--init-groups", "--reset-env"] + ["--pdeathsig=TERM"] * ("-joinTokenFile" in args) + ["--"]
+expected = ["--reuid=" + USER, "--regid=" + GROUP, "--init-groups", "--reset-env"] + ["--pdeathsig=KILL"] * ("-joinTokenFile" in args) + ["--"]
 command = args[len(expected):]
 if args[:len(expected)] != expected or not command:
     sys.stderr.write("fake setpriv: unexpected arguments %%r\n" %% (args,))
     sys.exit(97)
 with open(LOG, "a") as fh:
     fh.write(json.dumps({"tool": "setpriv", "argv": args}) + "\n")
-if "--pdeathsig=TERM" in expected:
-    PR_SET_PDEATHSIG, SIGTERM = 1, 15
-    ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, SIGTERM)
+if "--pdeathsig=KILL" in expected:
+    PR_SET_PDEATHSIG, SIGKILL = 1, 9
+    ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, SIGKILL)
 os.execve(command[0], command, {"PATH": "/usr/local/bin:/bin:/usr/bin", "HOME": "/", "USER": USER, "LOGNAME": USER})
 `
 
@@ -2079,7 +2081,8 @@ func TestRemoteAlphaSPIREAgentRecoverLeavesNoAgentWhenKilled(t *testing.T) {
 	}
 	kill()
 
-	// An agent that already serves its socket takes the socket with it.
+	// An agent that already serves its socket ends too, also while another
+	// account holds a connection.
 	if err := os.Remove(b.holdAttest); err != nil {
 		t.Fatal(err)
 	}
@@ -2093,9 +2096,14 @@ func TestRemoteAlphaSPIREAgentRecoverLeavesNoAgentWhenKilled(t *testing.T) {
 	forget()
 	helper, _ = b.startHelper("recover", "--apply")
 	b.waitFor("the agent's new identity", 60*time.Second, attested)
+	held, err := net.Dial("unix", b.agentSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
 	kill()
-	if _, err := os.Lstat(b.agentSock); !os.IsNotExist(err) {
-		t.Errorf("the ended agent left its socket: %v", err)
+	if info, err := os.Lstat(b.agentSock); err != nil || info.Mode().Perm() == 0o600 {
+		t.Errorf("the ended agent's socket: %v, %v; want it left open, for the next recover to remove", info, err)
 	}
 
 	// The helper ends an agent that does not react to TERM with KILL. The
