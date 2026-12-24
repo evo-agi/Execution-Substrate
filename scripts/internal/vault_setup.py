@@ -1143,6 +1143,13 @@ def signing_keys(service: Service, names: list[str]) -> list[str]:
     return [name for _, name in sorted(numbered)] if service.signs else []
 
 
+def ensure_policy(vault: Vault, name: str, text: str) -> None:
+    path = f"sys/policies/acl/{name}"
+    if vault.call("GET", path, missing_ok=True).get("data", {}).get("policy") != text:
+        vault.call("PUT", path, {"policy": text})
+        say(f"policy {name} written")
+
+
 VAULTS_POLICIES = ("default", "default-ceiling")
 NO_RIGHTS = "# No service has this policy, and it gives no rights.\n"
 
@@ -1151,9 +1158,7 @@ def empty_vaults_policies(vault: Vault) -> None:
     """Take all rights from the policies that Vault makes itself. A token that
     somebody left behind can have one, and Vault does not list every token."""
     for name in VAULTS_POLICIES:
-        if vault.call("GET", f"sys/policies/acl/{name}", missing_ok=True).get("data", {}).get("policy") != NO_RIGHTS:
-            vault.call("PUT", f"sys/policies/acl/{name}", {"policy": NO_RIGHTS})
-            say(f"policy {name} written")
+        ensure_policy(vault, name, NO_RIGHTS)
 
 
 def ensure_engines(vault: Vault) -> None:
@@ -1273,11 +1278,7 @@ def ensure_login(L: Layout, vault: Vault, service: Service, account: pwd.struct_
     if ensure_certificate(L, files, f"secret store login {service.name}", "clientAuth", login_san(service), account.pw_gid):
         advise_restart(service.name)
     names = choose_signing_keys(L, vault, service)
-    policy = policy_text(service, names)
-    path = f"sys/policies/acl/{service.name}"
-    if vault.call("GET", path, missing_ok=True).get("data", {}).get("policy") != policy:
-        vault.call("PUT", path, {"policy": policy})
-        say(f"policy {service.name} written")
+    ensure_policy(vault, service.name, policy_text(service, names))
     ensure_role(vault, service, role_document(service, (read_file(files[0]) or b"").decode("ascii")))
     return names
 
