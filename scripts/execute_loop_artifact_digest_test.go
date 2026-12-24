@@ -564,12 +564,13 @@ func TestExecuteLoopRefusesABadArtifactDigestOptionBeforeAnyRequest(t *testing.T
 }
 
 // The loop refuses a malformed --artifact-digest locally only so that it
-// does not send ES what ES would refuse, so it must check the value with ES
-// admission's own pattern (es/admission/service.go
-// labeledSHA256DigestPattern), in the C locale, where the pattern means what
-// it means to Go's regexp (TestExecuteLoopRefusesANonASCIIDigestCharacterInAUTF8Locale).
-// ES trims surrounding space before matching and the loop does not, so the
-// loop is stricter only there.
+// does not send ES what ES would refuse, and it uses the same shared rule
+// for the digest in a publish answer. That rule must be ES admission's own
+// pattern (es/admission/service.go labeledSHA256DigestPattern), in the C
+// locale, where the pattern means what it means to Go's regexp
+// (TestExecuteLoopRefusesANonASCIIDigestCharacterInAUTF8Locale). ES trims
+// surrounding space before matching and the client does not, so the client
+// is stricter only there.
 func TestExecuteLoopChecksTheArtifactDigestWithESAdmissionsPattern(t *testing.T) {
 	read := func(rel string) string {
 		body, err := os.ReadFile(repoPath(rel))
@@ -578,13 +579,13 @@ func TestExecuteLoopChecksTheArtifactDigestWithESAdmissionsPattern(t *testing.T)
 		}
 		return string(body)
 	}
-	loop := regexp.MustCompile(`(?m)^if \[\[ "\$\{RUN_BY_DIGEST\}" == "true" \]\] && ! \(LC_ALL=C; \[\[ "\$\{ARTIFACT_DIGEST_OPTION\}" =~ (\S+) \]\]\); then$`).FindAllStringSubmatch(read("scripts/60_execute_loop.sh"), -1)
+	client := regexp.MustCompile(`(?m)^  \(LC_ALL=C; \[\[ "\$\{digest\}" =~ (\S+) \]\]\)$`).FindAllStringSubmatch(read("scripts/internal/client_failures.sh"), -1)
 	es := regexp.MustCompile("(?m)^\\s*labeledSHA256DigestPattern\\s*=\\s*regexp\\.MustCompile\\(`([^`]+)`\\)$").FindAllStringSubmatch(read("es/admission/service.go"), -1)
-	if len(loop) != 1 || len(es) != 1 {
-		t.Fatalf("found %d digest checks in scripts/60_execute_loop.sh and %d labeledSHA256DigestPattern in es/admission/service.go, want 1 and 1", len(loop), len(es))
+	if len(client) != 1 || len(es) != 1 {
+		t.Fatalf("found %d digest checks in scripts/internal/client_failures.sh and %d labeledSHA256DigestPattern in es/admission/service.go, want 1 and 1", len(client), len(es))
 	}
-	if loop[0][1] != es[0][1] {
-		t.Fatalf("scripts/60_execute_loop.sh checks --artifact-digest with %q, ES admission with %q", loop[0][1], es[0][1])
+	if client[0][1] != es[0][1] {
+		t.Fatalf("scripts/internal/client_failures.sh checks artifact_digest with %q, ES admission with %q", client[0][1], es[0][1])
 	}
 }
 

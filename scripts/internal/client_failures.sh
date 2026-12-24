@@ -313,9 +313,116 @@ print(printable(str(message).strip()))
 PY
 }
 
+# client_artifact_digest_is_valid VALUE is true when VALUE has the one
+# labeled SHA-256 form ES accepts: sha256: and 64 lower-case hex characters.
+# It matches in the C locale, where [0-9a-f] is ASCII only, as in ES: under
+# a locale such as en_US.UTF-8 the C library's ranges follow collation order
+# and also match letters such as "á" and digits such as "٣".
+client_artifact_digest_is_valid() {
+  local digest=$1
+
+  (LC_ALL=C; [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]])
+}
+
+# client_run_id_is_valid VALUE is true when VALUE has the one form ES makes
+# and accepts: run- and 16 lower-case hex characters. It matches in the C
+# locale for the same reason as client_artifact_digest_is_valid.
+client_run_id_is_valid() {
+  local run_id=$1
+
+  (LC_ALL=C; [[ "${run_id}" =~ ^run-[0-9a-f]{16}$ ]])
+}
+
+# client_publish_response_artifact_digest PATH prints the artifact_digest of
+# a publish answer when it is a string in the form ES accepts, and returns 0.
+# It returns 1 when the answer has no non-empty artifact_digest, and 2 when
+# the field has another form; for 2 it prints a display of the value with at
+# most 100 characters and no control characters, so the caller can say what
+# it refused without copying control bytes into its report.
+client_publish_response_artifact_digest() {
+  local path=$1
+  local extracted=""
+  local status=0
+  local display
+  local value
+
+  if extracted="$(python3 -I - <<'PY' "$path"
+import json
+import pathlib
+import sys
+
+def display(value):
+    if isinstance(value, str):
+        text = value
+    else:
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    parts = []
+    for ch in text[:100]:
+        code = ord(ch)
+        control = code < 0x20 or 0x7f <= code <= 0x9f
+        separator = code in (0x2028, 0x2029)
+        surrogate = 0xd800 <= code <= 0xdfff
+        if control or separator or surrogate:
+            parts.append(ch.encode("unicode_escape").decode("ascii"))
+        else:
+            parts.append(ch)
+    return "".join(parts)[:100]
+
+payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+if not isinstance(payload, dict):
+    raise AttributeError("publish response is not an object")
+value = payload.get("artifact_digest")
+if value is None or value == "":
+    raise SystemExit(10)
+if isinstance(value, str) and "\x00" not in value:
+    try:
+        value.encode("utf-8", "strict")
+    except UnicodeEncodeError:
+        pass
+    else:
+        sys.stdout.buffer.write((display(value) + "\n").encode("utf-8"))
+        sys.stdout.buffer.write((value + "__END__\n").encode("utf-8"))
+        raise SystemExit(0)
+sys.stdout.buffer.write((display(value) + "\n").encode("utf-8"))
+raise SystemExit(11)
+PY
+)"; then
+    status=0
+  else
+    status=$?
+  fi
+
+  display=${extracted%%$'\n'*}
+  case "${status}" in
+    0)
+      value=${extracted#*$'\n'}
+      value=${value%__END__}
+      if client_artifact_digest_is_valid "${value}"; then
+        printf '%s\n' "${value}"
+        return 0
+      fi
+      printf '%s\n' "${display}"
+      return 2
+      ;;
+    11)
+      printf '%s\n' "${display}"
+      return 2
+      ;;
+    10)
+      return 1
+      ;;
+    *)
+      return 3
+      ;;
+  esac
+}
+
 client_submit_response_run_id() {
   local path=$1
-  python3 -I - <<'PY' "$path"
+  local extracted
+  local run_id
+
+  if ! extracted="$(python3 -I - <<'PY' "$path"
 import json
 import pathlib
 import sys
@@ -329,12 +436,22 @@ if not isinstance(payload, dict):
 run_id = payload.get("run_id")
 if not isinstance(run_id, str) or run_id == "":
     raise SystemExit(1)
+if "\x00" in run_id:
+    raise SystemExit(1)
 try:
     run_id.encode("utf-8", "strict")
 except UnicodeEncodeError:
     raise SystemExit(1)
-print(run_id)
+sys.stdout.buffer.write((run_id + "__END__\n").encode("utf-8"))
 PY
+)"; then
+    return 1
+  fi
+  run_id=${extracted%__END__}
+  if ! client_run_id_is_valid "${run_id}"; then
+    return 1
+  fi
+  printf '%s\n' "${run_id}"
 }
 
 client_submit_response_status() {
@@ -672,28 +789,41 @@ client_next_step_for_transport_failure() {
   local curl_exit=$2
   local detail=$3
   local category=$4
+  local advice
+  local suffix=""
+
+  case "${curl_exit}" in
+    52|55|56)
+      suffix=" If this keeps happening, check that CALLER_CERT is valid and signed by the CA that the service trusts."
+      ;;
+  esac
 
   if [[ "${phase}" == "submit" ]]; then
     case "${curl_exit}" in
       18|23)
-        client_submit_ambiguity_next_step "${category}" "The answer to submit did not arrive in full or could not be saved, so ES may have started this run."
+        local partial_answer="The answer to submit did not arrive in full or could not be saved, so ES may have started this run."
+        advice="$(client_submit_ambiguity_next_step "${category}" "${partial_answer}")"
+        printf '%s%s\n' "${advice}" "${suffix}"
         return 0
         ;;
     esac
   fi
   if client_transport_failure_may_have_started_submit "${phase}" "${curl_exit}" "${detail}"; then
-    client_submit_ambiguity_next_step "${category}" "No answer to submit arrived, so ES may have started this run."
+    advice="$(client_submit_ambiguity_next_step "${category}" "No answer to submit arrived, so ES may have started this run.")"
+    printf '%s%s\n' "${advice}" "${suffix}"
     return 0
   fi
   if client_transport_failure_is_certificate_verify_failure "${curl_exit}"; then
     if [[ "${curl_exit}" == "60" ]]; then
-      client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify_60"
+      advice="$(client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify_60")"
     else
-      client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify"
+      advice="$(client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify")"
     fi
+    printf '%s%s\n' "${advice}" "${suffix}"
     return 0
   fi
-  client_next_step_for_category "${category}" "${phase}"
+  advice="$(client_next_step_for_category "${category}" "${phase}")"
+  printf '%s%s\n' "${advice}" "${suffix}"
 }
 
 client_print_failure_report() {
@@ -820,10 +950,7 @@ client_validate_run_id_or_die() {
   local phase=$1
   local run_id=$2
 
-  # In the C locale, where [0-9a-f] is ASCII only, as in ES: under a locale
-  # such as en_US.UTF-8 the C library's ranges follow collation order and
-  # also match letters such as "á" and digits such as "٣".
-  if ! (LC_ALL=C; [[ "${run_id}" =~ ^run-[0-9a-f]{16}$ ]]); then
+  if ! client_run_id_is_valid "${run_id}"; then
     client_report_local_failure "${phase}" "$(client_category_input)" "RUN_ID must match run-<16 hex characters>: ${run_id}"
     exit 1
   fi
