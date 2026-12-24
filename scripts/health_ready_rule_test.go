@@ -74,6 +74,7 @@ var healthRecords = func() []struct{ name, code, body, record string } {
 	return []struct{ name, code, body, record string }{
 		{"503 with a ready body", "503", `{"status":"healthy","ready":true}`, "503"},
 		{"500 with a ready body", "500", `{"status":"healthy","ready":true}`, "500"},
+		{"201 with a ready body", "201", `{"status":"healthy","ready":true}`, "201"},
 		{"200 not ready", "200", `{"status":"unhealthy", "ready":false}`, `200, not ready: {"ready":false,"status":"unhealthy"}`},
 		{"200 not JSON", "200", `ok`, "200, not ready: the answer is not a JSON object"},
 		{"200 not ready, longer than 400 characters", "200", `{"status":"unhealthy","ready":false,"service":"` + long + `"}`, "200, not ready: " + compact[:400]},

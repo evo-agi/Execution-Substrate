@@ -79,11 +79,11 @@ func TestRetiredRemoteAlphaProtectedWrappersAndHistoricalFixturesRemainExact(t *
 		size int
 		sha  string
 	}{
-		"scripts/remote_alpha_check_es_writable_state_readiness.sh":                                                     {0o644, 325, "8a6f6a24fc241e4f21a80523b5702f70242b0fefa24137fa9aef09ed9313b2d9"},
+		"scripts/remote_alpha_check_es_writable_state_readiness.sh":                                                     {0o755, 325, "8a6f6a24fc241e4f21a80523b5702f70242b0fefa24137fa9aef09ed9313b2d9"},
 		"scripts/remote_alpha_es_service_user_rollback_rehearsal.sh":                                                    {0o755, 328, "d83664c34cf0b0f80f09ea5790343512ab5e9d0dd186ab1d2c5efa78eb7a4f7a"},
-		"scripts/remote_alpha_migrate_es_service_user.sh":                                                               {0o644, 295, "095af1659a41922f7c53c727ee840d9794a2ff890533e200c97d47c0f6f433f7"},
-		"scripts/remote_alpha_plan_old_root_cleanup.sh":                                                                 {0o644, 289, "e9772b2c281bf59476f06a1c52a010b9f8bcfe7d87595508fd556fa57d2aa660"},
-		"scripts/remote_alpha_prepare_es_writable_state_ownership.sh":                                                   {0o644, 331, "790ea14659380c4559bbacffaa0e9f152b61b4931f7c69ba411652566dc5b4d4"},
+		"scripts/remote_alpha_migrate_es_service_user.sh":                                                               {0o755, 295, "095af1659a41922f7c53c727ee840d9794a2ff890533e200c97d47c0f6f433f7"},
+		"scripts/remote_alpha_plan_old_root_cleanup.sh":                                                                 {0o755, 289, "e9772b2c281bf59476f06a1c52a010b9f8bcfe7d87595508fd556fa57d2aa660"},
+		"scripts/remote_alpha_prepare_es_writable_state_ownership.sh":                                                   {0o755, 331, "790ea14659380c4559bbacffaa0e9f152b61b4931f7c69ba411652566dc5b4d4"},
 		"scripts/remote_alpha_stage_es_writable_state_readiness_check.sh":                                               {0o755, 343, "1c2dbb77957a15734f684c898e78c5873e10fad2c900f4c16f347144f527e3d2"},
 		"testdata/remote_alpha_es_service_user_rollback_rehearsal/blocker/es-service-user-migration-apply-summary.json": {0o644, 2013, "9d340920603b01e51b7e54d7f936ecd9674258301911468b3f729a39af5cbc16"},
 		"testdata/remote_alpha_es_service_user_rollback_rehearsal/blocker/es-service-user-migration-check-only.json":    {0o644, 732, "5722b2f89094a1ea451871b9b39d07ae8814b6da242d1a326f53b9d82bde2b3e"},

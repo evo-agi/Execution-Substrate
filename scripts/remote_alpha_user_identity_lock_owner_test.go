@@ -73,7 +73,7 @@ func TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot(t *testing.T) {
 				}
 				take := func() string {
 					t.Helper()
-					cmd := exec.Command("python3", "-I", "-c", userIdentityLockOwnerDriver, repoPath(tool.source), root, tool.which)
+					cmd := exec.Command("python3", "-I", "-B", "-c", userIdentityLockOwnerDriver, repoPath(tool.source), root, tool.which)
 					if tool.name == shellTools {
 						cmd = serviceConfigLockShell(t, `if refusal="$(`+takeServiceConfigLock+` 2>&1)"; then echo took the lock; else echo "refused: $refusal"; fi`, lock)
 					}

@@ -1212,7 +1212,12 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveHelperCannotStartAfterTheR
 			outputDir, runEnded, batchStatus := filepath.Join(tmpDir, "output"), filepath.Join(tmpDir, "run-ended"), filepath.Join(tmpDir, "batch-status")
 			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(), interactiveESBinaryDeploymentStageShellWithBatch("late-batch", outputDir, tc.batch, fmt.Sprintf(`
     (
-      for ((i = 0; i < 600; i++)); do [[ -e %q ]] && break; sleep 0.1; done
+      found=0
+      for ((i = 0; i < 600; i++)); do
+        if [[ -e %q ]]; then found=1; break; fi
+        sleep 0.1
+      done
+      if (( ! found )); then echo 'late batch timed out waiting for the run to end' >&2; exit 1; fi
       status=0
       remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" "$@" || status=$?
       printf '%%s\n' "${status}" >%q.new

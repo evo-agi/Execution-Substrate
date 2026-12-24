@@ -510,8 +510,12 @@ if cmd == "restart":
     if os.path.exists(hold):
         with open(os.path.join(STATE, "held-restarts"), "a") as fh:
             fh.write(unit + "\n")
-        while os.path.exists(hold):
+        deadline = time.time() + 110
+        while os.path.exists(hold) and time.time() < deadline:
             time.sleep(0.05)
+        if os.path.exists(hold):
+            sys.stderr.write("fake systemctl timed out waiting for its restart hold to clear\n")
+            sys.exit(1)
     rc = start(unit)
     for d in deps:
         rc = rc or start(d)
@@ -575,12 +579,23 @@ if LINGER and args[:1] == ["run"] and ("-joinTokenFile" in args or "-joinToken" 
         deadline = time.time() + 30
         while os.path.exists(LINGER) and time.time() < deadline:
             time.sleep(0.05)
+        if os.path.exists(LINGER):
+            sys.stderr.write("stand-in spire-agent timed out waiting for its linger marker to clear\n")
+            os._exit(1)
         sys.exit(0)
     signal.signal(signal.SIGTERM, linger)
-while HOLD_ATTEST and args[:1] == ["run"] and ("-joinTokenFile" in args or "-joinToken" in args) and os.path.exists(HOLD_ATTEST):
+deadline = time.time() + 110
+while HOLD_ATTEST and args[:1] == ["run"] and ("-joinTokenFile" in args or "-joinToken" in args) and os.path.exists(HOLD_ATTEST) and time.time() < deadline:
     time.sleep(0.05)
-while HOLD_VALIDATE and args[:1] == ["validate"] and os.path.exists(HOLD_VALIDATE):
+if HOLD_ATTEST and args[:1] == ["run"] and ("-joinTokenFile" in args or "-joinToken" in args) and os.path.exists(HOLD_ATTEST):
+    sys.stderr.write("stand-in spire-agent timed out waiting for its attest hold to clear\n")
+    sys.exit(1)
+deadline = time.time() + 110
+while HOLD_VALIDATE and args[:1] == ["validate"] and os.path.exists(HOLD_VALIDATE) and time.time() < deadline:
     time.sleep(0.05)
+if HOLD_VALIDATE and args[:1] == ["validate"] and os.path.exists(HOLD_VALIDATE):
+    sys.stderr.write("stand-in spire-agent timed out waiting for its validate hold to clear\n")
+    sys.exit(1)
 if FAIL_VALIDATE and args[:1] == ["validate"] and os.path.exists(FAIL_VALIDATE):
     print("SPIRE agent configuration file is invalid: injected by the test")
     sys.exit(1)
@@ -861,10 +876,6 @@ func newSPIREAgentHelperBox(t *testing.T, svidTTL string) *spireAgentHelperBox {
 
 	b.systemctl = filepath.Join(root, "bin", "systemctl")
 	b.write(b.systemctl, "#!"+python+"\n"+fmt.Sprintf(spireAgentHelperFakeSystemctl, b.stateDir), 0o755)
-	sleepBin, err := exec.LookPath("sleep")
-	if err != nil {
-		t.Fatalf("sleep: %v", err)
-	}
 	b.layoutPath = filepath.Join(root, "layout.json")
 	driver := filepath.Join(root, "driver.py")
 	b.write(driver, spireAgentHelperDriver, 0o644)
@@ -877,7 +888,7 @@ func newSPIREAgentHelperBox(t *testing.T, svidTTL string) *spireAgentHelperBox {
 	units := map[string]any{
 		"spire-server.service": map[string]any{"argv": []string{b.realServer, "run", "-config", b.serverConf}, "requires": []string{}, "socket": b.serverSock},
 		"spire-agent.service":  map[string]any{"argv": []string{b.realAgent, "run", "-config", b.agentConf}, "requires": []string{"spire-server.service"}, "socket": b.agentSock},
-		"es.service":           map[string]any{"argv": []string{sleepBin, "100000"}, "requires": []string{"spire-agent.service"}},
+		"es.service":           map[string]any{"argv": []string{python, "-I", "-B", "-c", "import sys, time\ntime.sleep(110)\nsys.stderr.write(\"stand-in es.service timed out\\n\")\nsys.exit(1)"}, "requires": []string{"spire-agent.service"}},
 		// The refresh service runs refresh --apply with the test Layout; the
 		// unit text pin writes names the box paths, which
 		// TestRemoteAlphaSPIREAgentRefreshUnitTexts pins.

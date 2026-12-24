@@ -490,6 +490,8 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 		}, 1, registry.want, false})
 	}
 
+	// The FIFO row must not block on a named pipe nobody opens.
+	limited := map[string]time.Duration{"FIFO at CSR path is refused without blocking": 60 * time.Second}
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -501,6 +503,8 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 			var run userIdentityRun
 			if tc.callerCmd {
 				run = b.caller(args...)
+			} else if limit := limited[tc.name]; limit > 0 {
+				run = b.boxWithin(limit, args...)
 			} else {
 				run = b.box(args...)
 			}

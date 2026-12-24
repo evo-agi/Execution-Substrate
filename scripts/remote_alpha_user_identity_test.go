@@ -475,8 +475,25 @@ func (b *userIdentityBox) boxWithFault(fault string, args ...string) userIdentit
 
 func (b *userIdentityBox) runDriver(python string, lead []string, args ...string) userIdentityRun {
 	b.t.Helper()
+	return b.runDriverWithin(0, python, lead, args...)
+}
+
+func (b *userIdentityBox) runDriverWithin(limit time.Duration, python string, lead []string, args ...string) userIdentityRun {
+	b.t.Helper()
 	argv := append(append([]string{"-I", "-B", "-c", userIdentityDriver, userIdentityModule}, lead...), args...)
-	cmd := exec.Command(python, argv...)
+	var cmd *exec.Cmd
+	var ctx context.Context
+	if limit > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), limit)
+		defer cancel()
+		cmd = exec.CommandContext(ctx, python, argv...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		cmd.WaitDelay = 5 * time.Second
+	} else {
+		cmd = exec.Command(python, argv...)
+	}
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
 	cmd.Dir = b.root
 	var stdout, stderr bytes.Buffer
@@ -490,6 +507,9 @@ func (b *userIdentityBox) runDriver(python string, lead []string, args ...string
 			b.t.Fatalf("run %v: %v", args, err)
 		}
 		run.code = exitErr.ExitCode()
+	}
+	if ctx != nil && ctx.Err() != nil {
+		b.t.Fatalf("run %v exceeded %s: %v\n%s", args, limit, ctx.Err(), run)
 	}
 	if strings.Contains(run.stdout+run.stderr, "PRIVATE KEY") {
 		b.t.Fatalf("helper output carries private key text:\n%s", run)
@@ -512,6 +532,12 @@ func (b *userIdentityBox) runDriver(python string, lead []string, args ...string
 func (b *userIdentityBox) box(args ...string) userIdentityRun {
 	b.t.Helper()
 	return b.runWith("/usr/bin/python3", append(args, "--json")...)
+}
+
+func (b *userIdentityBox) boxWithin(limit time.Duration, args ...string) userIdentityRun {
+	b.t.Helper()
+	args = append(args, "--json")
+	return b.runDriverWithin(limit, "/usr/bin/python3", []string{b.layout}, args...)
 }
 
 // caller runs a caller mode with the caller interpreter.
@@ -2857,7 +2883,8 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 			t.Fatal("the shell the runbook's command opens does not hold the lock")
 		}
 		pidFile := filepath.Join(filepath.Dir(fresh), "background.pid")
-		if _, err := fmt.Fprintf(shell, "sleep 300 </dev/null >/dev/null 2>&1 & echo $! > %s\n", userIdentityShellQuote(pidFile)); err != nil {
+		background := "python3 -I -B -c 'import sys,time; time.sleep(110); sys.stderr.write(\"stand-in background process timed out\\n\"); sys.exit(1)'"
+		if _, err := fmt.Fprintf(shell, "%s </dev/null >/dev/null 2>&1 & echo $! > %s\n", background, userIdentityShellQuote(pidFile)); err != nil {
 			t.Fatal(err)
 		}
 		var pid int

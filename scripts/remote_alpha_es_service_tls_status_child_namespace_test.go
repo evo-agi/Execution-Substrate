@@ -674,7 +674,7 @@ func TestRemoteAlphaESServiceTLSStatusChildNamespaceFixedCommand(t *testing.T) {
 root=pathlib.Path(sys.argv[2]);child=root/"fixed-openssl"
 child.write_text("#!/bin/sh\nprintf fixed\n");child.chmod(0o700);module.OPENSSL=str(child)
 slow=root/"slow-openssl"
-slow.write_text("#!/bin/sh\nexec sleep 30\n");slow.chmod(0o700)
+slow.write_text("#!/bin/sh\nsleep 110\necho 'stand-in slow child timed out' >&2\nexit 1\n");slow.chmod(0o700)
 order=[];made=[];plan={};spawned=[];at_release=[];ended=[]
 class Recorder:
     def __init__(self):made.append(self)
@@ -1274,6 +1274,7 @@ const remoteAlphaESChildNamespaceFixedChild = `
 child=root/"fixed-openssl"
 child.write_text('''#!/usr/bin/python3 -I
 import os,signal,sys,time
+signal.alarm(118)
 mode,fifo,release=sys.argv[1:4]
 lapse=float(sys.argv[4]) if len(sys.argv)>4 else 60.0
 out=os.open(fifo,os.O_WRONLY)
@@ -1291,7 +1292,7 @@ def detach(label,ignore=True,keep=()):
 def stay():
     end=time.monotonic()+60
     while time.monotonic()<end and not os.path.exists(release):time.sleep(0.02)
-    os._exit(0)
+    os._exit(0 if os.path.exists(release) else 1)
 say("fixed")
 if mode=="slow":
     time.sleep(1.0);sys.stdout.write("fixed");sys.stdout.flush();sys.exit(0)
@@ -1310,7 +1311,7 @@ if os.fork()==0:
             os.setsid();detach("escaped",keep=(1,) if mode=="zombie-out" else ());end=time.monotonic()+lapse
             while time.monotonic()<end and not os.path.exists(release):time.sleep(0.02)
             if not os.path.exists(release):say("lapsed")
-            os.close(out);os.waitpid(held,0);os._exit(0)
+            os.close(out);os.waitpid(held,0);os._exit(0 if os.path.exists(release) else 1)
         if mode in ("setsid","linger"):os.setsid();detach("escaped");stay()
         if mode=="setpgid":os.setpgid(0,0);detach("escaped");stay()
         if mode=="daemon":
@@ -1322,7 +1323,7 @@ if os.fork()==0:
             while time.monotonic()<end and not os.path.exists(release):
                 if os.fork()>0:os._exit(0)
                 time.sleep(0.005)
-            os._exit(0)
+            os._exit(0 if os.path.exists(release) else 1)
         if mode=="group":detach("stayed",ignore=False);stay()
     except BaseException:pass
     os._exit(1)
@@ -1651,6 +1652,7 @@ const remoteAlphaESChildNamespaceHostileChild = remoteAlphaESChildNamespaceFixed
 hostile=root/"hostile-openssl"
 hostile.write_text('''#!/usr/bin/python3 -I
 import ctypes,os,signal,sys,time
+signal.alarm(118)
 mode,fifo,release=sys.argv[1:4]
 lapse=float(sys.argv[4]) if len(sys.argv)>4 else 60.0
 out=os.open(fifo,os.O_WRONLY)
@@ -1661,7 +1663,9 @@ def say(label,first=None):
 def stay():
     end=time.monotonic()+lapse
     while time.monotonic()<end and not os.path.exists(release):time.sleep(0.02)
-    if not os.path.exists(release):say("lapsed")
+    if not os.path.exists(release):
+        say("lapsed")
+        os._exit(1)
 def deaf():
     for fd in (0,1,2,ready_r):os.close(fd)
     signal.signal(signal.SIGTERM,signal.SIG_IGN);signal.signal(signal.SIGHUP,signal.SIG_IGN)

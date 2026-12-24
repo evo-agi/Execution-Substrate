@@ -652,7 +652,7 @@ def no_child():
     except ChildProcessError:return True
     return False
 def standin(body):
-    return (sys.executable,"-c","import os,signal,sys,time\nw=os.open(%r,os.O_WRONLY);os.write(w,b'x')\n"%fifo+body)
+    return (sys.executable,"-c","import os,signal,sys,time\nsignal.alarm(118)\nw=os.open(%r,os.O_WRONLY);os.write(w,b'x')\n"%fifo+body)
 `
 
 // Each stand-in for a fixed command starts descendants that ignore TERM and
@@ -709,7 +709,7 @@ stay="""
 signal.signal(signal.SIGTERM,signal.SIG_IGN)
 if os.fork()==0:
     %s
-    os.close(1);os.close(2);time.sleep(60);os._exit(0)
+    os.close(1);os.close(2);time.sleep(60);os._exit(1)
 print('ok')
 """
 for label,leave in (("in the group","pass"),("leaving the group","os.setsid()")):
@@ -726,6 +726,7 @@ for generation in range(40):
     %s
     time.sleep(0.005)
 time.sleep(60)
+os._exit(1)
 """
 for label,leave in (("in the group","pass"),("leaving the group","os.setsid()")):
     fd=watch()
@@ -740,7 +741,7 @@ try:
     result=m.run_command(standin("""
 signal.signal(signal.SIGTERM,signal.SIG_IGN)
 if os.fork()==0:
-    os.setsid();time.sleep(60);os._exit(0)
+    os.setsid();time.sleep(60);os._exit(1)
 os._exit(0)
 """))
     record("a descendant that holds the output after the fixed child ended is ended at the timeout",
@@ -750,8 +751,8 @@ os._exit(0)
     result=m.run_command(standin("""
 signal.signal(signal.SIGTERM,signal.SIG_IGN)
 if os.fork()==0:
-    os.setsid();os.close(1);os.close(2);time.sleep(60);os._exit(0)
-time.sleep(60)
+    os.setsid();os.close(1);os.close(2);time.sleep(60);os._exit(1)
+time.sleep(60);os._exit(1)
 """))
     record("a descendant that leaves the group of a fixed child that ignores TERM is ended at the timeout",
            result.timed_out and gone(fd) and no_child(),result)
@@ -768,7 +769,7 @@ time.sleep(60)
     m.wait_for_child_exit=lambda proc,grace:False
     m.reap_child=lambda proc:m.ChildLifecycleResult(resolved=False,returncode=None)
     fd=watch()
-    try:result=m.run_command(standin("signal.signal(signal.SIGTERM,signal.SIG_IGN)\ntime.sleep(60)\n"))
+    try:result=m.run_command(standin("signal.signal(signal.SIGTERM,signal.SIG_IGN)\ntime.sleep(60)\nos._exit(1)\n"))
     finally:m.subprocess.Popen,m.reap_child,m.wait_for_child_exit=RealPopen,RealReap,RealWait
     record("a fixed child that the lifecycle leaves unreaped is reaped through its own handle by the drain",
            result.runtime_failed and len(handles)==1 and handles[0].returncode==-signal.SIGKILL
@@ -1063,10 +1064,10 @@ wait="""
 def wait():
     end=time.monotonic()+60
     while time.monotonic()<end and not os.path.exists(%r):time.sleep(0.02)
-    os._exit(0)
+    os._exit(0 if os.path.exists(%r) else 1)
 signal.signal(signal.SIGTERM,signal.SIG_IGN)
 ready_r,ready_w=os.pipe()
-"""%release
+"""%(release,release)
 chain=wait+"""
 if os.fork()==0:
     os.close(0);os.close(1);os.close(2);os.close(ready_r);os.setsid()
@@ -1172,9 +1173,9 @@ if pid==0:
         if os.fork()!=0:break
     end=time.monotonic()+60
     while time.monotonic()<end and not os.path.exists(%r):time.sleep(0.02)
-    os._exit(0)
+    os._exit(0 if os.path.exists(%r) else 1)
 print('started')
-"""%release
+"""%(release,release)
 fd=watch()
 result=m.run_command(standin("import errno\n"+chain))
 record("an unprivileged fixed child cannot start a process, so a chain never starts and nothing is left",
@@ -1227,7 +1228,8 @@ release=os.path.join(sys.argv[2],"release")
 # Not standin(): this one ignores TERM before it writes its byte.
 stay=(sys.executable,"-c",("import os,signal,sys,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
       "w=os.open(%r,os.O_WRONLY);os.write(w,b'x')\nend=time.monotonic()+60\n"
-      "while time.monotonic()<end and not os.path.exists(%r):time.sleep(0.02)\n")%(fifo,release))
+      "while time.monotonic()<end and not os.path.exists(%r):time.sleep(0.02)\n"
+      "sys.exit(0 if os.path.exists(%r) else 1)\n")%(fifo,release,release))
 head="""import importlib.util,json,sys
 spec=importlib.util.spec_from_file_location("remote_collector_death",sys.argv[1])
 m=importlib.util.module_from_spec(spec);sys.modules[spec.name]=m;spec.loader.exec_module(m)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -287,4 +288,195 @@ func assertContainsAll(t *testing.T, label string, text string, required ...stri
 func assertContainsNone(t *testing.T, label string, text string, forbidden ...string) {
 	t.Helper()
 	testutil.ContainsNone(t, label, text, forbidden...)
+}
+
+// Every script in scripts/ is started by name by a runbook or another
+// script, so each top-level shell script must be an executable regular file,
+// both in the checkout and in Git (mode 100755), and the mode a source
+// archive keeps is the one the checkout has.
+func TestEveryTopLevelShellScriptIsExecutable(t *testing.T) {
+	paths, err := filepath.Glob(filepath.Join(testPackageDir, "*.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) == 0 {
+		t.Fatal("no scripts/*.sh found: the executable check would pass without looking at anything")
+	}
+	want := map[string]bool{}
+	for _, path := range paths {
+		name := filepath.Base(path)
+		want[name] = true
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm() != 0o755 {
+			t.Errorf("scripts/%s has mode %s, want a regular file with mode 0755", name, info.Mode())
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(executionSubstrateRepoRoot, ".git")); os.IsNotExist(err) {
+		return
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "-C", executionSubstrateRepoRoot, "ls-files", "-s", "--", "scripts")
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git ls-files scripts: %v", err)
+	}
+	checked := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 4 || !strings.HasPrefix(fields[3], "scripts/") || strings.Count(fields[3], "/") != 1 || !strings.HasSuffix(fields[3], ".sh") {
+			continue
+		}
+		name := strings.TrimPrefix(fields[3], "scripts/")
+		if !want[name] {
+			continue
+		}
+		checked++
+		if fields[0] != "100755" {
+			t.Errorf("scripts/%s is committed with mode %s, want 100755", name, fields[0])
+		}
+	}
+	if checked != len(paths) {
+		t.Errorf("git tracks %d of the %d scripts/*.sh files, want all of them", checked, len(paths))
+	}
+}
+
+func standInLoopIsBounded(block string) bool {
+	for _, token := range []string{
+		"deadline", "time.monotonic", "time.time", "SECONDS", "alarm(",
+		"break", "return", "raise", "exit", "_exit", " -lt ", " -le ", " -gt ", " -ge ",
+	} {
+		if strings.Contains(block, token) {
+			return true
+		}
+	}
+	return false
+}
+
+// standInLoopFault reports an endless loop in a stand-in program: a shell
+// loop over true or :, a shell loop that waits for a file, a Python while
+// True, or a Python loop that waits for a path to appear or disappear,
+// without a limit or another end in its body.
+func standInLoopFault(text string) string {
+	lines := strings.Split(text, "\n")
+	trimmed := func(line string) string { return strings.TrimSpace(line) }
+	comment := func(line string) bool {
+		s := trimmed(line)
+		return strings.HasPrefix(s, "#") || strings.HasPrefix(s, "//") || strings.HasPrefix(s, "*")
+	}
+	for i, line := range lines {
+		if comment(line) {
+			continue
+		}
+		s := trimmed(line)
+		// Shell loops and Python loops at the start of a line; a shell loop
+		// can also sit after "(" or ";" in a one-line command.
+		python := strings.HasPrefix(s, "while ")
+		shell := strings.HasPrefix(s, "while ") || strings.Contains(s, "(while ") || strings.Contains(s, "; while ")
+		if !python && !shell {
+			continue
+		}
+		fault := ""
+		switch {
+		case shell && (strings.Contains(s, "while true") || strings.Contains(s, "while :")):
+			fault = "shell loop without a limit"
+		case shell && strings.Contains(s, "while") &&
+			(strings.Contains(s, "! -e ") || strings.Contains(s, "! -s ") || strings.Contains(s, "! -f ")):
+			fault = "shell wait for a file without a limit"
+		case python && (strings.Contains(s, "while True:") || strings.Contains(s, "while 1:")):
+			fault = "Python loop without a limit"
+		case python && strings.Contains(s, "while ") &&
+			(strings.Contains(s, "os.path.exists(") || strings.Contains(s, "os.path.lexists(") || strings.Contains(s, ".exists()")):
+			fault = "Python wait for a file without a limit"
+		}
+		if fault == "" {
+			continue
+		}
+		block := line
+		if python {
+			indent := len(line) - len(strings.TrimLeft(line, " \t"))
+			for j := i + 1; j < len(lines); j++ {
+				next := lines[j]
+				if trimmed(next) == "" {
+					continue
+				}
+				nextIndent := len(next) - len(strings.TrimLeft(next, " \t"))
+				if nextIndent <= indent {
+					break
+				}
+				block += "\n" + next
+			}
+		} else {
+			if !strings.Contains(s, "done") {
+				for j := i + 1; j < len(lines); j++ {
+					block += "\n" + lines[j]
+					if strings.Contains(trimmed(lines[j]), "done") {
+						break
+					}
+				}
+			}
+		}
+		if !standInLoopIsBounded(block) {
+			return fmt.Sprintf("%s at line %d", fault, i+1)
+		}
+	}
+	return ""
+}
+
+// TestStandInLoopsHaveALimit reads every string expression in the scripts
+// test files and refuses a stand-in loop with no limit. The shapes are the
+// ones this package's stand-ins had; the repaired forms are the ones the
+// stand-ins use now. The guard cannot see a blocking open or read of a named
+// pipe, or a sleep, because neither is an endless loop in the text.
+func TestStandInLoopsHaveALimit(t *testing.T) {
+	scripts, unresolved := remoteAlphaESStatusFixtureScripts(t)
+	scanned, sawLoop := 0, 0
+	for _, script := range append(scripts, unresolved...) {
+		if script.file == "helpers_test.go" {
+			continue
+		}
+		scanned++
+		if strings.Contains(script.text, "\nwhile ") {
+			sawLoop++
+		}
+		if fault := standInLoopFault(script.text); fault != "" {
+			t.Errorf("%s: %s", script, fault)
+		}
+	}
+	if scanned == 0 || sawLoop == 0 {
+		t.Fatalf("read %d scripts test string expressions and saw %d loops", scanned, sawLoop)
+	}
+
+	for _, tc := range []struct {
+		name, text, want string
+	}{
+		{"shell loop over true", "#!/bin/sh\nwhile true\ndo\n    sleep 1\ndone\n", "shell loop without a limit"},
+		{"shell loop over colon", "#!/bin/sh\nwhile :; do sleep 1; done\n", "shell loop without a limit"},
+		{"shell wait for a file", "#!/bin/sh\nwhile [ ! -e release ]; do sleep 0.05; done\n", "shell wait for a file without a limit"},
+		{"shell wait for a file with doubled brackets", "#!/bin/bash\nwhile [[ ! -e release ]]\ndo\n    sleep 0.01\ndone\n", "shell wait for a file without a limit"},
+		{"shell wait for a non-empty file", "#!/bin/sh\nwhile [ ! -s pidfile ]\ndo\n    sleep 0.01\ndone\n", "shell wait for a file without a limit"},
+		{"Python loop over True", "import time\nwhile True:\n    time.sleep(1)\n", "Python loop without a limit"},
+		{"Python wait for a path to appear", "import os, time\nwhile not os.path.exists(release):\n    time.sleep(0.02)\n", "Python wait for a file without a limit"},
+		{"Python wait for a release or a path", "import os, time\nwhile not release or not os.path.exists(release):\n    time.sleep(0.02)\n", "Python wait for a file without a limit"},
+		{"Python wait for a command argument path", "import os, time\nwhile not os.path.exists(sys.argv[3]):\n    time.sleep(0.01)\n", "Python wait for a file without a limit"},
+		{"Python wait for a path to disappear", "import os, time\nwhile os.path.exists(hold):\n    time.sleep(0.05)\n", "Python wait for a file without a limit"},
+		{"shell repaired loop", "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 1100 ]\ndo\n    sleep 0.1\n    i=$((i + 1))\ndone\nexit 1\n", ""},
+		{"shell repaired wait", "#!/bin/sh\ndeadline=$(( $(date +%s) + 110 ))\nwhile [ ! -e release ] && [ \"$(date +%s)\" -lt \"$deadline\" ]; do sleep 0.05; done\nexit 1\n", ""},
+		{"shell repaired wait with SECONDS", "#!/bin/bash\nstart=$SECONDS\nwhile [[ ! -e release ]] && (( SECONDS - start < 110 )); do sleep 0.05; done\nexit 1\n", ""},
+		{"Python repaired loop", "import time\ndeadline = time.monotonic() + 110\nwhile time.monotonic() < deadline:\n    time.sleep(1)\nraise SystemExit(1)\n", ""},
+		{"Python repaired wait", "import os, time\ndeadline = time.monotonic() + 110\nwhile not os.path.exists(release) and time.monotonic() < deadline:\n    time.sleep(0.02)\nif not os.path.exists(release):\n    raise SystemExit(1)\n", ""},
+		{"Python loop that ends on a condition", "import os\nwhile True:\n    if os.path.exists(release):\n        break\n", ""},
+		{"Python argument scan loop", "import sys\nwhile index < len(sys.argv):\n    index += 1\n", ""},
+		{"shell input loop", "#!/bin/sh\nwhile IFS= read -r line; do echo \"$line\"; done\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := standInLoopFault(tc.text)
+			if (tc.want == "") != (got == "") || (tc.want != "" && !strings.Contains(got, tc.want)) {
+				t.Fatalf("loop fault = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
