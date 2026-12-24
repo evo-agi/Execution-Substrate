@@ -1350,6 +1350,7 @@ For local operator bring-up against this practical minimum:
 
 - the supported-local setup and proof scripts below ran on the Mac VM, which is no longer an ES host, and no host is qualified to run them now ([host qualification](supported_linux_host_qualification.md) section 5)
 - `scripts/72_supported_local_setup.sh setup` is the guest-side repo-owned proof-environment helper; it writes the current Dockerfile/TLS/config/blob assets, installs the `es-runtime-support` binary path used by ES submit config, builds the repo-owned Control Plane normal-shell runtime-profile image, boots a proof-scoped real SPIRE server/agent path and real Workload API socket, derives proof-only Vault JWT validation material from the SPIRE bundle, starts and configures the proof-scoped real Vault dev/test target, explicitly ensures the proof JWT auth mount plus the proof-owned KV v2 secret mount needed by the bounded credential-flow and Codex credential-material proofs, writes `managed-secrets.conf`, writes `env.sh`, and replaces the earlier out-of-repo `/tmp` harnesses
+- that setup makes the SPIRE server and agent logs, the Vault dev log, `spire-join-token.txt` and `managed-secrets.conf` of the proof root as new files with mode `0600`, whatever the caller's umask, before their first byte, because each can hold a token or another secret; it stops when the name exists already
 - `scripts/73_supported_local_proof.sh run` is the host-side supported-local proof wrapper for the Mac VM; it records proof workspaces under `.out/es-proof-<id>/`, packages the bounded runtime-identity Vault-login workload and the Control Plane normal-shell runtime-contract workload, stages a fresh snapshot of the current host worktree into guest bootstrap scratch, cleans stale proof-owned guest `/tmp/es-proof-*` scratch from earlier wrapper runs, runs the supported-host qualification path, runs the higher-value useful credential-flow proof, runs the bounded Control Plane normal-shell runtime-profile proof, fetches and validates the retained result bundle, and copies the resulting guest evidence back into that canonical workspace
 - the wrapper uses guest `/tmp/es-proof-<id>` plus `/tmp/es-proof-<id>.bootstrap` internally because the Lima-mounted repo tree is read-only inside the `qemu` guest; those guest paths are proof-owned transient implementation detail, not the canonical proof workspace, and successful current-run guest scratch is removed after host evidence has been preserved
 - use `BRINGUP_PROFILE=prepare-only scripts/01_bringup.sh up`, then `BRINGUP_PROFILE=full scripts/01_bringup.sh check`, as the clean supported-host proof path when Nomad is already running as a pre-managed non-dev service at `NOMAD_ADDR`
@@ -1581,6 +1582,10 @@ ownership model for this step is:
 - a systemd drop-in or equivalent unit configuration setting `User=ars`,
   `Group=ars`, and `UMask=0027`
 
+The helper writes the config and the three TLS files as
+[root writes every service's files](remote_supported_host_alpha.md#how-root-writes-a-services-config-and-tls-files):
+each has its owner, group and mode before its first byte.
+
 The host-local summary for that slice is
 `execution-substrate.remote-alpha.ars-service-hardening-summary.v1` at
 `/var/tmp/execution-substrate-remote-alpha/ars-service-hardening-summary.json`.
@@ -1682,6 +1687,11 @@ The EGS-readable ownership model for this step is:
 - no EGS-local writable state paths
 - a systemd drop-in or equivalent unit configuration setting `User=egs`,
   `Group=egs`, and `UMask=0027`
+
+The helper writes the config, which holds EGS's signer, and the three TLS
+files as
+[root writes every service's files](remote_supported_host_alpha.md#how-root-writes-a-services-config-and-tls-files):
+each has its owner, group and mode before its first byte.
 
 The host-local summary for that slice is
 `execution-substrate.remote-alpha.egs-service-hardening-summary.v2` at
@@ -1937,7 +1947,8 @@ covering the pre-apply source TLS path, size, owner, group, mode, and sha256
 for each current ES TLS/dependency input path, whether the `es` prep user and
 group existed before apply, the current `es.service` `User`, `Group`,
 `ActiveState`, and `SubState`, and rollback notes for restoring the pre-apply
-ES config/TLS posture.
+ES config/TLS posture. The helper syncs that directory to disk before it goes
+on, and stops when it cannot.
 
 If the target host already has an `es` user/group, the helper must prove that
 the pre-existing prep account is still acceptably narrow for this slice before
@@ -1979,6 +1990,12 @@ The ES-readable ownership model for this prep slice is:
   in this slice
 - current staging and retained-results ownership remain unchanged in this
   slice
+
+The helper writes the config and the nine TLS files as
+[root writes every service's files](remote_supported_host_alpha.md#how-root-writes-a-services-config-and-tls-files):
+each has its owner, group and mode before its first byte. Its copies of
+`es.json`, the one in the backup directory included, are `root:root` mode
+`0600` from the start.
 
 The host-local apply summary for that prep slice is
 `execution-substrate.remote-alpha.es-config-tls-prep-summary.v1` at
