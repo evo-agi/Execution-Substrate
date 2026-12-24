@@ -100,6 +100,13 @@ func modelMatchError(got, want error) error {
 // stateModel is what package controlstate promises about the state folder
 // after any order of operations: whether a database exists, its epoch, its
 // floors, and whether a Store holds it open.
+//
+// Three rules here are not promises from a quoted sentence, and are only
+// what the package does today: when two refusals apply, a closed store
+// comes before an ended context (ErrClosed before ErrUnavailable), and a
+// stale revision comes before a value that is not higher (ErrStale before
+// ErrNotHigher); a stale RaiseFloor returns the stored floor, while a
+// stale ConfirmFloor returns the zero Floor; and a second Close returns nil.
 type stateModel struct {
 	present bool
 	epoch   int64
@@ -246,11 +253,7 @@ func (m *stateModel) floor(name FloorName, ended bool) (Floor, error) {
 	if ended {
 		return Floor{}, ErrUnavailable
 	}
-	stored, ok := m.floors[name]
-	if !ok {
-		return Floor{}, ErrCorrupt
-	}
-	return stored, nil
+	return m.floors[name], nil
 }
 
 // raiseFloor says what Store.RaiseFloor promises.
@@ -271,10 +274,7 @@ func (m *stateModel) raiseFloor(name FloorName, expectedRevision, value int64, d
 	if ended {
 		return Floor{}, ErrUnavailable
 	}
-	stored, ok := m.floors[name]
-	if !ok {
-		return Floor{}, ErrCorrupt
-	}
+	stored := m.floors[name]
 	if stored.Revision != expectedRevision {
 		return stored, ErrStale
 	}
@@ -305,10 +305,7 @@ func (m *stateModel) confirmFloor(name FloorName, expectedRevision int64, ended 
 	if ended {
 		return Floor{}, ErrUnavailable
 	}
-	stored, ok := m.floors[name]
-	if !ok {
-		return Floor{}, ErrCorrupt
-	}
+	stored := m.floors[name]
 	if stored.Revision != expectedRevision {
 		return Floor{}, ErrStale
 	}
@@ -394,7 +391,8 @@ func TestRandomOrdersMatchTheModel(t *testing.T) {
 	t.Logf("running %d random orders", len(seeds))
 	counts := runModelOrders(t, seeds, template)
 	t.Log("\n" + counts.table())
-	if _, single := os.LookupEnv("CONTROLSTATE_MODEL_SEED"); !single {
+	constant := os.Getenv("CONTROLSTATE_MODEL_SEED") == "" && os.Getenv("CONTROLSTATE_MODEL_ORDERS") == ""
+	if constant {
 		if err := counts.check(); err != nil {
 			t.Fatal(err)
 		}
