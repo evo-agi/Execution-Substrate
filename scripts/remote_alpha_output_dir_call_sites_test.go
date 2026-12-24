@@ -86,6 +86,9 @@ func TestRemoteAlphaOutputDirCallsCheckTheFoldersTheyWrite(t *testing.T) {
 		"scripts/internal/remote_alpha_harden_egs_service.sh":               {{summary, 2}},
 		"scripts/internal/remote_alpha_normal_shell_runtime_image_check.sh": {{summary, 2}},
 		"scripts/internal/remote_alpha_vault_workload_auth_check.sh":        {{summary, 2}},
+		"scripts/internal/remote_alpha_runtime_security_boundary_check.sh": {
+			{`remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}")"`, 2},
+		},
 		"scripts/internal/remote_alpha_migrate_vault_service_user.sh": {
 			{summary, 2},
 			{`remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_PRECHECK_PATH}")"`, 1},
@@ -94,9 +97,6 @@ func TestRemoteAlphaOutputDirCallsCheckTheFoldersTheyWrite(t *testing.T) {
 		"scripts/internal/remote_alpha_prepare_es_config_tls.sh": {
 			{summary, 1},
 			{`remote_alpha_prepare_output_dir "${remote_alpha_es_config_tls_prep_backup_root_dir}"`, 1},
-		},
-		"scripts/internal/remote_alpha_runtime_security_boundary_check.sh": {
-			{`remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}")"`, 1},
 		},
 		"scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh": {
 			{`remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_BOOTSTRAP_SUMMARY_PATH}")"`, 1},
