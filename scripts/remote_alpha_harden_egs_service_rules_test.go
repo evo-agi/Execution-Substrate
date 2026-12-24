@@ -416,7 +416,7 @@ func TestRemoteAlphaEGSHardeningRulesJSONFieldTypes(t *testing.T) {
 		{"nested", "nested.value", 0, "7\n"},
 		{"object", "nested", 0, `{"value": 7}` + "\n"},
 		{"list", "list", 0, `["a", "b"]` + "\n"},
-		{"missing", "missing.path", 1, ""},
+		{"missing", "missing.path", 1, fmt.Sprintf("remote alpha EGS hardening: %s has no missing.path\n", jsonPath)},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -2455,6 +2455,7 @@ type EGSHardeningRulesSummaryFixture struct {
 	ServiceGroup          string
 	DropInPath            string
 	SchemaVersion         string
+	OverallOK             string
 }
 
 func newEGSHardeningRulesSummaryFixture(t *testing.T) *EGSHardeningRulesSummaryFixture {
@@ -2557,7 +2558,28 @@ func newEGSHardeningRulesSummaryFixture(t *testing.T) *EGSHardeningRulesSummaryF
 			"governed_execution_contract": "governed-execution-producer/v1",
 			"governed_execution_enabled":  true,
 		},
-		Ownership: map[string]any{"status": "pass", "items": []any{}},
+		Ownership: map[string]any{"status": "pass", "items": []any{
+			map[string]any{
+				"path": "/etc/execution-substrate/egs.json", "expected_owner": "root:egs-group",
+				"expected_mode": "0640", "actual_owner": "root:egs-group", "actual_mode": "0640", "status": "pass",
+			},
+			map[string]any{
+				"path": "/etc/execution-substrate/egs-tls", "expected_owner": "root:egs-group",
+				"expected_mode": "0710", "actual_owner": "root:egs-group", "actual_mode": "0710", "status": "pass",
+			},
+			map[string]any{
+				"path": "/etc/execution-substrate/egs-tls/egs-server-cert.pem", "expected_owner": "root:egs-group",
+				"expected_mode": "0640", "actual_owner": "root:egs-group", "actual_mode": "0640", "status": "pass",
+			},
+			map[string]any{
+				"path": "/etc/execution-substrate/egs-tls/egs-server-key.pem", "expected_owner": "root:egs-group",
+				"expected_mode": "0640", "actual_owner": "root:egs-group", "actual_mode": "0640", "status": "pass",
+			},
+			map[string]any{
+				"path": "/etc/execution-substrate/egs-tls/runtime-ca.pem", "expected_owner": "root:egs-group",
+				"expected_mode": "0640", "actual_owner": "root:egs-group", "actual_mode": "0640", "status": "pass",
+			},
+		}},
 		ServiceAccount: map[string]any{
 			"status":                   "pass",
 			"primary_group":            "egs-group",
@@ -2570,9 +2592,59 @@ func newEGSHardeningRulesSummaryFixture(t *testing.T) *EGSHardeningRulesSummaryF
 		PasswordlessSudoForDS: "false",
 		ServiceUser:           "egs-user",
 		ServiceGroup:          "egs-group",
-		DropInPath:            "/etc/systemd/system/egs.service.d/10-account.conf",
+		DropInPath:            filepath.Join(dir, "egs.service.d", "10-account.conf"),
 		SchemaVersion:         "execution-substrate.remote-alpha.egs-service-hardening-summary.v2",
+		OverallOK:             "true",
 	}
+}
+
+type egsHardeningRulesWriteSummaryCall struct {
+	SummaryPath           string
+	RuntimePath           string
+	EGSPath               string
+	AGSPath               string
+	ARSPath               string
+	ESPath                string
+	EGSHealthPath         string
+	AGSHealthPath         string
+	AGSPublishPath        string
+	ESHealthPath          string
+	ESContractPath        string
+	OwnershipPath         string
+	ServiceAccountPath    string
+	DSNotInDockerGroup    string
+	PasswordlessSudoForDS string
+	OverallOK             string
+}
+
+func (call *egsHardeningRulesWriteSummaryCall) command() string {
+	arguments := []string{
+		call.SummaryPath,
+		call.RuntimePath,
+		call.EGSPath,
+		call.AGSPath,
+		call.ARSPath,
+		call.ESPath,
+		call.EGSHealthPath,
+		call.AGSHealthPath,
+		call.AGSPublishPath,
+		call.ESHealthPath,
+		call.ESContractPath,
+		call.OwnershipPath,
+		call.ServiceAccountPath,
+		call.DSNotInDockerGroup,
+		call.PasswordlessSudoForDS,
+		call.OverallOK,
+	}
+	lines := []string{"remote_alpha_egs_hardening_write_summary \\"}
+	for index, argument := range arguments {
+		suffix := " \\"
+		if index == len(arguments)-1 {
+			suffix = ""
+		}
+		lines = append(lines, fmt.Sprintf("  %q%s", argument, suffix))
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (f *EGSHardeningRulesSummaryFixture) writeEGSHardeningRulesSummaryFixture(t *testing.T) (map[string]any, string, string, int) {
@@ -2611,45 +2683,38 @@ func (f *EGSHardeningRulesSummaryFixture) writeEGSHardeningRulesSummaryFixture(t
 		writeJSONFile(t, path, payloads[index])
 		paths = append(paths, path)
 	}
+	if err := os.MkdirAll(filepath.Dir(f.DropInPath), 0o755); err != nil {
+		t.Fatalf("mkdir drop-in dir: %v", err)
+	}
+	if err := os.WriteFile(f.DropInPath, []byte("[Service]\nUser=egs-user\nGroup=egs-group\nUMask=0027\n"), 0o644); err != nil {
+		t.Fatalf("write drop-in: %v", err)
+	}
+	call := &egsHardeningRulesWriteSummaryCall{
+		SummaryPath:           f.SummaryPath,
+		RuntimePath:           paths[0],
+		EGSPath:               paths[1],
+		AGSPath:               paths[2],
+		ARSPath:               paths[3],
+		ESPath:                paths[4],
+		EGSHealthPath:         paths[5],
+		AGSHealthPath:         paths[6],
+		AGSPublishPath:        paths[7],
+		ESHealthPath:          paths[8],
+		ESContractPath:        paths[9],
+		OwnershipPath:         paths[10],
+		ServiceAccountPath:    paths[11],
+		DSNotInDockerGroup:    f.DSNotInDockerGroup,
+		PasswordlessSudoForDS: f.PasswordlessSudoForDS,
+		OverallOK:             f.OverallOK,
+	}
 	helperPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_harden_egs_service.sh")
-	args := []string{
-		f.SummaryPath,
-		paths[0],
-		paths[1],
-		paths[2],
-		paths[3],
-		paths[4],
-		paths[5],
-		paths[6],
-		paths[7],
-		paths[8],
-		paths[9],
-		paths[10],
-		paths[11],
-		f.DSNotInDockerGroup,
-		f.PasswordlessSudoForDS,
-		f.ServiceUser,
-		f.ServiceGroup,
-		f.DropInPath,
-		f.SchemaVersion,
-	}
-	lines := []string{
-		fmt.Sprintf("source %q", helperPath),
-		"remote_alpha_egs_hardening_write_summary \\",
-	}
-	for index, arg := range args {
-		suffix := " \\"
-		if index == len(args)-1 {
-			suffix = ""
-		}
-		lines = append(lines, fmt.Sprintf("  %q%s", arg, suffix))
-	}
+	body := fmt.Sprintf("source %q\n%s", helperPath, call.command())
 	env := envWithPath(f.Dir,
 		"REMOTE_ALPHA_SERVICE_USER="+f.ServiceUser,
 		"REMOTE_ALPHA_SERVICE_GROUP="+f.ServiceGroup,
 		"REMOTE_ALPHA_SERVICE_DROPIN_PATH="+f.DropInPath,
 	)
-	output, code := runEGSHardeningRulesShell(t, env, strings.Join(lines, "\n"))
+	output, code := runEGSHardeningRulesShell(t, env, body)
 	if code != 0 {
 		return nil, "", output, code
 	}
@@ -2820,6 +2885,10 @@ func TestRemoteAlphaEGSHardeningRulesWriteSummaryReportsAllFields(t *testing.T) 
 		"es_public_contract_changes":   "not_claimed",
 		"spire_selector_model_changes": "not_claimed",
 		"new_remote_happy_path_proof":  "not_claimed",
+	})
+	requireEGSHardeningRulesEqual(t, "result", jsonMap(t, summary["result"]), map[string]any{
+		"status": "pass",
+		"ok":     true,
 	})
 	if strings.Contains(raw, "private_key_hex") {
 		t.Fatalf("summary records private_key_hex:\n%s", raw)
@@ -4083,6 +4152,41 @@ func runEGSHardeningRulesMainWithValidationStubs(t *testing.T, f *EGSHardeningRu
 	agsServiceMeta := serviceMetaJSON("ags", "ags.service")
 	arsServiceMeta := serviceMetaJSON("ars", "ars.service")
 	esServiceMeta := serviceMetaJSON("es", "es.service")
+	ownershipItem := func(path, owner, mode string) map[string]any {
+		return map[string]any{
+			"path":           path,
+			"expected_owner": owner,
+			"expected_mode":  mode,
+			"actual_owner":   owner,
+			"actual_mode":    mode,
+			"status":         "pass",
+		}
+	}
+	ownershipItemsPass := []any{
+		ownershipItem(f.EGSConfigPath, "root:egs", "0640"),
+		ownershipItem(f.DedicatedTLSDir, "root:egs", "0710"),
+		ownershipItem(certPath, "root:egs", "0640"),
+		ownershipItem(keyPath, "root:egs", "0640"),
+		ownershipItem(caPath, "root:egs", "0640"),
+	}
+	ownershipItemsFail := []any{
+		ownershipItem(f.EGSConfigPath, "root:egs", "0640"),
+		ownershipItem(f.DedicatedTLSDir, "root:egs", "0710"),
+		ownershipItem(certPath, "root:egs", "0640"),
+		ownershipItem(keyPath, "root:egs", "0640"),
+		ownershipItem(caPath, "root:egs", "0640"),
+	}
+	failedConfig := ownershipItemsFail[0].(map[string]any)
+	failedConfig["actual_owner"] = "root:other"
+	failedConfig["status"] = "fail"
+	ownershipPass, err := json.Marshal(map[string]any{"status": "pass", "items": ownershipItemsPass})
+	if err != nil {
+		t.Fatalf("marshal ownership pass: %v", err)
+	}
+	ownershipFail, err := json.Marshal(map[string]any{"status": "fail", "items": ownershipItemsFail})
+	if err != nil {
+		t.Fatalf("marshal ownership fail: %v", err)
+	}
 	overrides := strings.Join([]string{
 		fmt.Sprintf(`remote_alpha_egs_hardening_json_field() {
   local content
@@ -4130,7 +4234,12 @@ func runEGSHardeningRulesMainWithValidationStubs(t *testing.T, f *EGSHardeningRu
 		"remote_alpha_egs_hardening_ensure_user() {\n  return 0\n}",
 		"remote_alpha_egs_hardening_prepare_tls_material() {\n  return 0\n}",
 		"remote_alpha_egs_hardening_rewrite_config() {\n  return 0\n}",
-		"remote_alpha_egs_hardening_write_dropin() {\n  return 0\n}",
+		fmt.Sprintf(`remote_alpha_egs_hardening_write_dropin() {
+  mkdir -p "$REMOTE_ALPHA_SERVICE_DROPIN_DIR" || return 1
+  dropin_user="$REMOTE_ALPHA_SERVICE_USER"
+  dropin_group="$REMOTE_ALPHA_SERVICE_GROUP"
+  printf '[Service]\nUser=%%s\nGroup=%%s\nUMask=0027\n' "$dropin_user" "$dropin_group" > "$REMOTE_ALPHA_SERVICE_DROPIN_PATH" || return 1
+}`),
 		"remote_alpha_prepare_output_dir() {\n  return 0\n}",
 		`remote_alpha_egs_hardening_health_probe_meta() {
   local status=pass
@@ -4156,14 +4265,14 @@ func runEGSHardeningRulesMainWithValidationStubs(t *testing.T, f *EGSHardeningRu
   printf '{"status":"%s"}\n' "$status"
   return 0
 }`,
-		`remote_alpha_egs_hardening_ownership_meta() {
-  local status=pass
+		fmt.Sprintf(`remote_alpha_egs_hardening_ownership_meta() {
   if [ "${FAKE_FAIL_OWNERSHIP:-}" = "1" ]; then
-    status=fail
+    printf '%%s\n' %s
+  else
+    printf '%%s\n' %s
   fi
-  printf '{"status":"%s","items":[]}\n' "$status"
   return 0
-}`,
+}`, AGSHardeningRulesShellQuote(string(ownershipFail)), AGSHardeningRulesShellQuote(string(ownershipPass))),
 	}, "\n")
 	envArgs := []string{
 		"REMOTE_ALPHA_SUMMARY_PATH=" + f.SummaryPath,
@@ -5119,8 +5228,8 @@ func TestRemoteAlphaEGSHardeningRulesMainStopsWhenDropinCannotBeWritten(t *testi
 	if code == 0 {
 		t.Fatalf("main succeeded although the drop-in cannot be written:\n%s", output)
 	}
-	if !strings.Contains(output, fixture.DropInPath) {
-		t.Fatalf("drop-in refusal output %q does not name %s", output, fixture.DropInPath)
+	if !strings.Contains(output, fixture.DropInDir) {
+		t.Fatalf("drop-in refusal output %q does not name %s", output, fixture.DropInDir)
 	}
 	if got := mustRead(t, fixture.DropInDir); got != "not a directory\n" {
 		t.Fatalf("file at dropin dir changed to %q", got)

@@ -2695,6 +2695,7 @@ type arsARSHardeningRulesSummaryInputs struct {
 	dropinPath     string
 	dsNotDocker    string
 	passwordless   string
+	overallOK      string
 }
 
 func newARSHardeningRulesSummaryInputs(t *testing.T) arsARSHardeningRulesSummaryInputs {
@@ -2713,6 +2714,8 @@ func newARSHardeningRulesSummaryInputs(t *testing.T) arsARSHardeningRulesSummary
 	dropinPath := filepath.Join(base, "ars.service.d", "10-account.conf")
 	arsARSHardeningRulesMustMkdir(t, tlsDir, 0o755)
 	arsARSHardeningRulesMustWrite(t, keyPath, "SUMMARY-SECRET-KEY-MARKER\n", 0o600)
+	arsARSHardeningRulesMustMkdir(t, filepath.Dir(dropinPath), 0o755)
+	arsARSHardeningRulesMustWrite(t, dropinPath, "[Service]\nUser=ars\nGroup=ars\nUMask=0027\n", 0o644)
 	baseURL := fmt.Sprintf("https://127.0.0.1:%d", port)
 	agsURL := fmt.Sprintf("https://10.0.0.10:%d", port+1)
 	runtime := map[string]any{
@@ -2781,9 +2784,28 @@ func newARSHardeningRulesSummaryInputs(t *testing.T) arsARSHardeningRulesSummary
 		"published":       true,
 		"artifact_digest": "sha256:direct-summary-test",
 	}
+	summarizedOwnershipItem := func(path, owner, mode string) map[string]any {
+		return map[string]any{
+			"path":           path,
+			"expected_owner": owner,
+			"expected_mode":  mode,
+			"actual_owner":   owner,
+			"actual_mode":    mode,
+			"status":         "pass",
+		}
+	}
 	stateOwnership := map[string]any{
 		"status": "pass",
-		"items":  []any{},
+		"items": []any{
+			summarizedOwnershipItem(configPath, "root:ars", "0640"),
+			summarizedOwnershipItem(tlsDir, "root:ars", "0710"),
+			summarizedOwnershipItem(certPath, "root:ars", "0640"),
+			summarizedOwnershipItem(keyPath, "root:ars", "0640"),
+			summarizedOwnershipItem(caPath, "root:ars", "0640"),
+			summarizedOwnershipItem(stateRoot, "ars:ars", "0750"),
+			summarizedOwnershipItem(storageRoot, "ars:ars", "0750"),
+			summarizedOwnershipItem(indexFile, "ars:ars", "0600"),
+		},
 	}
 	return arsARSHardeningRulesSummaryInputs{
 		runtime:        runtime,
@@ -2800,7 +2822,43 @@ func newARSHardeningRulesSummaryInputs(t *testing.T) arsARSHardeningRulesSummary
 		dropinPath:     dropinPath,
 		dsNotDocker:    "true",
 		passwordless:   "false",
+		overallOK:      "true",
 	}
+}
+
+type arsARSHardeningRulesWriteSummaryCall struct {
+	SummaryPath           string
+	RuntimePath           string
+	ARSPath               string
+	AGSPath               string
+	EGSPath               string
+	ESPath                string
+	ARSHealthPath         string
+	AGSHealthPath         string
+	AGSPublishPath        string
+	StateOwnershipPath    string
+	DSNotInDockerGroup    string
+	PasswordlessSudoForDS string
+	OverallOK             string
+}
+
+func (call *arsARSHardeningRulesWriteSummaryCall) command() string {
+	return fmt.Sprintf(
+		"remote_alpha_ars_hardening_write_summary %q %q %q %q %q %q %q %q %q %q %q %q %q",
+		call.SummaryPath,
+		call.RuntimePath,
+		call.ARSPath,
+		call.AGSPath,
+		call.EGSPath,
+		call.ESPath,
+		call.ARSHealthPath,
+		call.AGSHealthPath,
+		call.AGSPublishPath,
+		call.StateOwnershipPath,
+		call.DSNotInDockerGroup,
+		call.PasswordlessSudoForDS,
+		call.OverallOK,
+	)
 }
 
 func runARSHardeningRulesWriteSummary(t *testing.T, inputs arsARSHardeningRulesSummaryInputs) (map[string]any, []byte, error) {
@@ -2827,27 +2885,31 @@ func runARSHardeningRulesWriteSummary(t *testing.T, inputs arsARSHardeningRulesS
 		paths = append(paths, path)
 	}
 	summaryPath := filepath.Join(base, "var", "tmp", "summary.json")
+	call := &arsARSHardeningRulesWriteSummaryCall{
+		SummaryPath:           summaryPath,
+		RuntimePath:           paths[0],
+		ARSPath:               paths[1],
+		AGSPath:               paths[2],
+		EGSPath:               paths[3],
+		ESPath:                paths[4],
+		ARSHealthPath:         paths[5],
+		AGSHealthPath:         paths[6],
+		AGSPublishPath:        paths[7],
+		StateOwnershipPath:    paths[8],
+		DSNotInDockerGroup:    inputs.dsNotDocker,
+		PasswordlessSudoForDS: inputs.passwordless,
+		OverallOK:             inputs.overallOK,
+	}
 	body := fmt.Sprintf(`
 REMOTE_ALPHA_SERVICE_USER=%q
 REMOTE_ALPHA_SERVICE_GROUP=%q
 REMOTE_ALPHA_SERVICE_DROPIN_PATH=%q
-remote_alpha_ars_hardening_write_summary %q %q %q %q %q %q %q %q %q %q %q %q
+%s
 `,
 		inputs.serviceUser,
 		inputs.serviceGroup,
 		inputs.dropinPath,
-		summaryPath,
-		paths[0],
-		paths[1],
-		paths[2],
-		paths[3],
-		paths[4],
-		paths[5],
-		paths[6],
-		paths[7],
-		paths[8],
-		inputs.dsNotDocker,
-		inputs.passwordless,
+		call.command(),
 	)
 	output, err := runSourcedARSHardeningHelper(t, arsARSHardeningRulesEnvWithPath(fakeBin), body)
 	if err != nil {
@@ -2968,6 +3030,8 @@ func TestRemoteAlphaARSHardeningRulesWriteSummaryMapsAllFieldsAndClaims(t *testi
 	assertJSONPathEquals(t, summary, "validation.es_service_posture.effective_user", "es")
 	assertJSONPathEquals(t, summary, "validation.mac_ags_health_probe", "not_exercised")
 	assertJSONPathEquals(t, summary, "validation.mac_ags_publish_probe", "not_exercised")
+	assertJSONPathEquals(t, summary, "result.status", "pass")
+	assertJSONPathEquals(t, summary, "result.ok", true)
 	if strings.Contains(string(raw), "SUMMARY-SECRET-KEY-MARKER") {
 		t.Fatalf("summary leaked key bytes:\n%s", raw)
 	}
@@ -3138,6 +3202,34 @@ func arsARSHardeningRulesServiceMetaMap(user, group string, active, enabled bool
 	}
 }
 
+func arsARSHardeningRulesFastStateOwnership(f arsARSHardeningRulesFixture) map[string]any {
+	item := func(path, owner, mode string) map[string]any {
+		return map[string]any{
+			"path":           path,
+			"expected_owner": owner,
+			"expected_mode":  mode,
+			"actual_owner":   owner,
+			"actual_mode":    mode,
+			"status":         "pass",
+		}
+	}
+	group := "root:" + f.serviceGroup
+	stateOwner := f.serviceUser + ":" + f.serviceGroup
+	return map[string]any{
+		"status": "pass",
+		"items": []any{
+			item(f.configPath, group, "0640"),
+			item(f.tlsDir, group, "0710"),
+			item(f.tlsCertPath, group, "0640"),
+			item(f.tlsKeyPath, group, "0640"),
+			item(f.tlsClientCAPath, group, "0640"),
+			item(f.stateRoot, stateOwner, "0750"),
+			item(f.storageRoot, stateOwner, "0750"),
+			item(f.indexFile, stateOwner, "0600"),
+		},
+	}
+}
+
 func arsARSHardeningRulesFastDefaultEnv(t *testing.T, f arsARSHardeningRulesFixture) []string {
 	t.Helper()
 	arsURL := fmt.Sprintf("https://127.0.0.1:%d/health", f.arsPort)
@@ -3201,10 +3293,7 @@ func arsARSHardeningRulesFastDefaultEnv(t *testing.T, f arsARSHardeningRulesFixt
 		"published":       true,
 		"artifact_digest": "sha256:ars-posture-test-artifact",
 	})
-	stateOwnershipJSON := arsARSHardeningRulesEncodeJSON(map[string]any{
-		"status": "pass",
-		"items":  []any{},
-	})
+	stateOwnershipJSON := arsARSHardeningRulesEncodeJSON(arsARSHardeningRulesFastStateOwnership(f))
 	return []string{
 		"REMOTE_ALPHA_SUMMARY_PATH=" + f.summaryPath,
 		"FAKE_ARSHARDENING_RULES_RUNTIME_FIRST_JSON=" + runtimeJSON,
@@ -3385,7 +3474,11 @@ remote_alpha_ars_hardening_apply_state_permissions() {
 }
 remote_alpha_ars_hardening_write_dropin() {
   ars_hardening_rules_stub_args write_dropin
-  ars_hardening_rules_stub_refusal "${FAKE_ARSHARDENING_RULES_WRITE_DROPIN_EXIT:-0}" write_dropin
+  ars_hardening_rules_stub_refusal "${FAKE_ARSHARDENING_RULES_WRITE_DROPIN_EXIT:-0}" write_dropin || return 1
+  mkdir -p "$REMOTE_ALPHA_SERVICE_DROPIN_DIR" || return 1
+  dropin_user="$REMOTE_ALPHA_SERVICE_USER"
+  dropin_group="$REMOTE_ALPHA_SERVICE_GROUP"
+  printf '[Service]\nUser=%s\nGroup=%s\nUMask=0027\n' "$dropin_user" "$dropin_group" > "$REMOTE_ALPHA_SERVICE_DROPIN_PATH" || return 1
 }
 remote_alpha_ars_hardening_service_meta() {
   ars_hardening_rules_stub_args service_meta "$1"
@@ -4653,10 +4746,13 @@ func TestRemoteAlphaARSHardeningRulesFastMainPostureAndValidationChecks(t *testi
 		{
 			name: "state ownership wrong",
 			configure: func(t *testing.T, f arsARSHardeningRulesFixture) []string {
-				return []string{"FAKE_ARSHARDENING_RULES_STATE_OWNERSHIP_JSON=" + arsARSHardeningRulesEncodeJSON(map[string]any{
-					"status": "fail",
-					"items":  []any{},
-				})}
+				ownership := arsARSHardeningRulesFastStateOwnership(f)
+				ownership["status"] = "fail"
+				items := ownership["items"].([]any)
+				item := items[0].(map[string]any)
+				item["actual_owner"] = "root:other"
+				item["status"] = "fail"
+				return []string{"FAKE_ARSHARDENING_RULES_STATE_OWNERSHIP_JSON=" + arsARSHardeningRulesEncodeJSON(ownership)}
 			},
 			wantPath:  "validation.state_ownership.status",
 			wantValue: "fail",

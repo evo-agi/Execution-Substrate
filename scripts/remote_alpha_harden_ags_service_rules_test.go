@@ -141,7 +141,7 @@ func AGSHardeningRulesSharedBin(t *testing.T) string {
 		}
 		for _, name := range []string{
 			"id", "getent", "groupadd", "useradd", "chown", "chmod",
-			"systemctl", "curl", "sudo", "nologin", "mktemp",
+			"systemctl", "curl", "sudo", "nologin", "mktemp", "stat",
 		} {
 			if _, err := os.Lstat(filepath.Join(dir, name)); errors.Is(err, os.ErrNotExist) {
 				if err := os.Symlink(dispatcher, filepath.Join(dir, name)); err != nil {
@@ -232,6 +232,15 @@ case "${0##*/}" in
     ;;
   chown)
     printf 'chown %s\n' "$*" >> "${LOG_PATH}"
+    exit 0
+    ;;
+  stat)
+    for path in "$@"; do :; done
+    if [ ! -e "$path" ]; then
+      exit 1
+    fi
+    mode=$({{REAL_PYTHON}} -I -c 'import os, stat, sys; print(format(stat.S_IMODE(os.stat(sys.argv[1]).st_mode), "o"))' "$path") || exit 1
+    printf '%s %s %s\n' "${STAT_OWNER:-root:${SERVICE_GROUP:-}}" "$mode" "$path"
     exit 0
     ;;
   chmod)
@@ -457,6 +466,17 @@ func newAGSHardeningRulesFixture(t *testing.T) *AGSHardeningRulesFixture {
 		}
 	}
 	f.writeAGSHardeningRulesConfig(t)
+	if err := os.Chmod(f.configPath, 0o640); err != nil {
+		t.Fatalf("chmod config: %v", err)
+	}
+	if err := os.Chmod(f.tlsDir, 0o710); err != nil {
+		t.Fatalf("chmod tls dir: %v", err)
+	}
+	for _, path := range []string{f.tlsCert, f.tlsKey, f.tlsCA, f.arsCert, f.arsKey, f.arsCA} {
+		if err := os.Chmod(path, 0o640); err != nil {
+			t.Fatalf("chmod tls file %s: %v", path, err)
+		}
+	}
 	f.writeAGSHardeningRulesHealthEnv(t)
 	if err := os.WriteFile(f.unitPath, []byte(fmt.Sprintf("[Service]\nExecStart=%s -config %s\n", f.binaryPath, f.configPath)), 0o644); err != nil {
 		t.Fatalf("write unit file: %v", err)
@@ -554,6 +574,7 @@ func (f *AGSHardeningRulesFixture) writeAGSHardeningRulesFakeCommands(t *testing
 		"CURL_HEALTH_BODY":             f.healthBody,
 		"CURL_PUBLISH_STATUS":          f.publishStatus,
 		"CURL_PUBLISH_BODY":            f.publishBody,
+		"STAT_OWNER":                   "root:" + f.serviceGroup,
 	}
 	for _, name := range []string{"ags", "ars", "egs", "es"} {
 		svc := f.services[name]
@@ -704,7 +725,12 @@ func AGSHardeningRulesStubFunctions(t *testing.T, f *AGSHardeningRulesFixture, k
 		b.WriteString("remote_alpha_ags_hardening_apply_permissions() {\n  return 0\n}\n")
 	}
 	if !keepDropin {
-		b.WriteString("remote_alpha_ags_hardening_write_dropin() {\n  return 0\n}\n")
+		b.WriteString("remote_alpha_ags_hardening_write_dropin() {\n")
+		b.WriteString("  mkdir -p \"${REMOTE_ALPHA_SERVICE_DROPIN_DIR}\" || return 1\n")
+		b.WriteString("  dropin_user=${REMOTE_ALPHA_SERVICE_USER}\n")
+		b.WriteString("  dropin_group=${REMOTE_ALPHA_SERVICE_GROUP}\n")
+		b.WriteString("  printf '[Service]\\nUser=%s\\nGroup=%s\\n' \"$dropin_user\" \"$dropin_group\" > \"${REMOTE_ALPHA_SERVICE_DROPIN_PATH}\" || return 1\n")
+		b.WriteString("}\n")
 	}
 	b.WriteString("remote_alpha_ags_hardening_service_meta() {\n  case \"$1\" in\n")
 	postures := map[string]string{}
@@ -733,6 +759,7 @@ func AGSHardeningRulesStubFunctions(t *testing.T, f *AGSHardeningRulesFixture, k
 	AGSHardeningRulesFieldStub("health-env.json:status", "pass")
 	AGSHardeningRulesFieldStub("health-meta.json:status", f.healthMetaStatus)
 	AGSHardeningRulesFieldStub("publish-meta.json:status", f.publishMetaStatus)
+	AGSHardeningRulesFieldStub("ownership.json:status", "pass")
 	for _, name := range []string{"ags", "ars", "egs", "es"} {
 		svc := f.services[name]
 		effectiveUser := svc.User
@@ -2426,18 +2453,78 @@ func TestRemoteAlphaAGSHardeningRulesPublishRequestIsStable(t *testing.T) {
 	}
 }
 
+type agsHardeningRulesSummaryFixture struct {
+	SummaryPath           string
+	RuntimePath           string
+	AGSPath               string
+	ARSPath               string
+	EGSPath               string
+	ESPath                string
+	HealthPath            string
+	PublishPath           string
+	OwnershipPath         string
+	DropInPath            string
+	DSNotInDockerGroup    string
+	PasswordlessSudoForDS string
+	OverallOK             string
+}
+
+func newAGSHardeningRulesSummaryFixture(t *testing.T) *agsHardeningRulesSummaryFixture {
+	t.Helper()
+	dir := t.TempDir()
+	return &agsHardeningRulesSummaryFixture{
+		SummaryPath:           filepath.Join(dir, "nested", "summary", "ags-service-hardening-summary.json"),
+		RuntimePath:           filepath.Join(dir, "runtime.json"),
+		AGSPath:               filepath.Join(dir, "ags.json"),
+		ARSPath:               filepath.Join(dir, "ars.json"),
+		EGSPath:               filepath.Join(dir, "egs.json"),
+		ESPath:                filepath.Join(dir, "es.json"),
+		HealthPath:            filepath.Join(dir, "health.json"),
+		PublishPath:           filepath.Join(dir, "publish.json"),
+		OwnershipPath:         filepath.Join(dir, "ownership.json"),
+		DropInPath:            filepath.Join(dir, "ags.service.d", "10-account.conf"),
+		DSNotInDockerGroup:    "true",
+		PasswordlessSudoForDS: "false",
+		OverallOK:             "true",
+	}
+}
+
+func (f *agsHardeningRulesSummaryFixture) command() string {
+	return fmt.Sprintf(
+		"remote_alpha_ags_hardening_write_summary %q %q %q %q %q %q %q %q %q %q %q %q",
+		f.SummaryPath,
+		f.RuntimePath,
+		f.AGSPath,
+		f.ARSPath,
+		f.EGSPath,
+		f.ESPath,
+		f.HealthPath,
+		f.PublishPath,
+		f.DSNotInDockerGroup,
+		f.PasswordlessSudoForDS,
+		f.OwnershipPath,
+		f.OverallOK,
+	)
+}
+
 func TestRemoteAlphaAGSHardeningRulesWriteSummaryRecordsSlice(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	summaryPath := filepath.Join(dir, "nested", "summary", "ags-service-hardening-summary.json")
+	f := newAGSHardeningRulesSummaryFixture(t)
+	f.DSNotInDockerGroup = "ds-custom"
+	f.PasswordlessSudoForDS = "pass-custom"
+	dir := filepath.Dir(f.SummaryPath)
+	if err := os.MkdirAll(filepath.Dir(f.DropInPath), 0o755); err != nil {
+		t.Fatalf("mkdir drop-in dir: %v", err)
+	}
+	if err := os.WriteFile(f.DropInPath, []byte("[Service]\nUser=svc-user\nGroup=svc-group\n"), 0o644); err != nil {
+		t.Fatalf("write drop-in: %v", err)
+	}
 	env := envWithPath(dir,
 		"REMOTE_ALPHA_SERVICE_USER=svc-user",
 		"REMOTE_ALPHA_SERVICE_GROUP=svc-group",
-		"REMOTE_ALPHA_SERVICE_DROPIN_PATH=/etc/systemd/system/ags.service.d/10-account.conf",
-		"REMOTE_ALPHA_CONFIG_PATH=/etc/execution-substrate/ags.json",
+		"REMOTE_ALPHA_SERVICE_DROPIN_PATH="+f.DropInPath,
 	)
-	runtimePath := filepath.Join(dir, "runtime.json")
-	writeJSONFile(t, runtimePath, map[string]any{
+	writeJSONFile(t, f.RuntimePath, map[string]any{
 		"binary_path": "/usr/local/lib/execution-substrate/bin/ags",
 		"config_path": "/etc/execution-substrate/ags.json",
 		"health_url":  "https://10.0.0.10:8444/health",
@@ -2459,38 +2546,50 @@ func TestRemoteAlphaAGSHardeningRulesWriteSummaryRecordsSlice(t *testing.T) {
 		"log_sink":          "journald",
 		"dependencies":      map[string]any{"ars": true, "egs": false, "es": false},
 	})
-	writeAGSHardeningRulesSummaryMeta := func(name string, user, group, active, enabled string) string {
-		path := filepath.Join(dir, name+".json")
+	writeAGSHardeningRulesSummaryMeta := func(path, name, user, group, active, enabled string) {
 		writeJSONFile(t, path, map[string]any{
 			"service": name, "user": user, "group": group, "exec_start": name + "-exec-start",
 			"fragment_path": "/etc/systemd/system/" + name + ".service", "active": active == "true",
 			"enabled": enabled == "true", "sub_state": "running",
 			"effective_user": user, "effective_group": group,
 		})
-		return path
 	}
-	agsPath := writeAGSHardeningRulesSummaryMeta("ags", "svc-user", "svc-group", "true", "false")
-	arsPath := writeAGSHardeningRulesSummaryMeta("ars", "ars", "ars", "true", "true")
-	egsPath := writeAGSHardeningRulesSummaryMeta("egs", "egs", "egs", "true", "true")
-	esPath := writeAGSHardeningRulesSummaryMeta("es", "es", "es", "true", "true")
-	healthPath := filepath.Join(dir, "health.json")
-	writeJSONFile(t, healthPath, map[string]any{
+	writeAGSHardeningRulesSummaryMeta(f.AGSPath, "ags", "svc-user", "svc-group", "true", "false")
+	writeAGSHardeningRulesSummaryMeta(f.ARSPath, "ars", "ars", "ars", "true", "true")
+	writeAGSHardeningRulesSummaryMeta(f.EGSPath, "egs", "egs", "egs", "true", "true")
+	writeAGSHardeningRulesSummaryMeta(f.ESPath, "es", "es", "es", "true", "true")
+	writeJSONFile(t, f.HealthPath, map[string]any{
 		"status": "pass", "url": "https://10.0.0.10:8444/health", "ready": true, "service": "artifact-governance",
 	})
-	publishPath := filepath.Join(dir, "publish.json")
-	writeJSONFile(t, publishPath, map[string]any{
+	writeJSONFile(t, f.PublishPath, map[string]any{
 		"status": "pass", "url": "https://10.0.0.10:8444/v1/artifacts:publish", "published": true,
 		"artifact_digest": "sha256:test-artifact",
 	})
-	body := fmt.Sprintf(
-		"remote_alpha_ags_hardening_write_summary %q %q %q %q %q %q %q %q ds-custom pass-custom",
-		summaryPath, runtimePath, agsPath, arsPath, egsPath, esPath, healthPath, publishPath,
-	)
-	stdout, stderr, code := runAGSHardeningRulesCommand(t, env, body)
+	ownershipItem := func(path, owner, mode string) map[string]any {
+		return map[string]any{
+			"path": path, "expected_owner": owner, "expected_mode": mode,
+			"actual_owner": owner, "actual_mode": mode, "status": "pass",
+		}
+	}
+	ownership := map[string]any{
+		"status": "pass",
+		"items": []any{
+			ownershipItem("/etc/execution-substrate/ags.json", "root:svc-group", "0640"),
+			ownershipItem("/etc/execution-substrate/tls", "root:svc-group", "0710"),
+			ownershipItem("/etc/execution-substrate/tls/ags-server-cert.pem", "root:svc-group", "0640"),
+			ownershipItem("/etc/execution-substrate/tls/ags-server-key.pem", "root:svc-group", "0640"),
+			ownershipItem("/etc/execution-substrate/tls/combined-service-ca-bundle.pem", "root:svc-group", "0640"),
+			ownershipItem("/etc/execution-substrate/tls/ags-client-cert.pem", "root:svc-group", "0640"),
+			ownershipItem("/etc/execution-substrate/tls/ags-client-key.pem", "root:svc-group", "0640"),
+			ownershipItem("/etc/execution-substrate/tls/runtime-ca.pem", "root:svc-group", "0640"),
+		},
+	}
+	writeJSONFile(t, f.OwnershipPath, ownership)
+	stdout, stderr, code := runAGSHardeningRulesCommand(t, env, f.command())
 	if code != 0 || stdout != "" || stderr != "" {
 		t.Fatalf("write_summary exited %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
-	raw, err := os.ReadFile(summaryPath)
+	raw, err := os.ReadFile(f.SummaryPath)
 	if err != nil {
 		t.Fatalf("read summary: %v", err)
 	}
@@ -2564,15 +2663,15 @@ func TestRemoteAlphaAGSHardeningRulesWriteSummaryRecordsSlice(t *testing.T) {
 			},
 			"tls_files": tlsFiles,
 			"systemd_dropin": map[string]any{
-				"path": "/etc/systemd/system/ags.service.d/10-account.conf",
-				"user": "svc-user", "group": "svc-group",
+				"path": f.DropInPath, "user": "svc-user", "group": "svc-group",
 			},
 		},
 		"validation": map[string]any{
 			"local_health": health, "local_publish_probe": publish,
-			"ars_service_posture": readJSONFile(t, arsPath),
-			"egs_service_posture": readJSONFile(t, egsPath),
-			"es_service_posture":  readJSONFile(t, esPath),
+			"ownership":           ownership,
+			"ars_service_posture": readJSONFile(t, f.ARSPath),
+			"egs_service_posture": readJSONFile(t, f.EGSPath),
+			"es_service_posture":  readJSONFile(t, f.ESPath),
 			"mac_health_probe":    "not_exercised", "mac_publish_probe": "not_exercised",
 		},
 		"preserved_remote_path": map[string]any{
@@ -2590,6 +2689,10 @@ func TestRemoteAlphaAGSHardeningRulesWriteSummaryRecordsSlice(t *testing.T) {
 			"submit_runtime_profile_changes": "not_claimed",
 			"spire_selector_model_changes":   "not_claimed",
 			"new_remote_happy_path_proof":    "not_claimed",
+		},
+		"result": map[string]any{
+			"status": "pass",
+			"ok":     true,
 		},
 	}
 	if !reflect.DeepEqual(got, want) {

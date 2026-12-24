@@ -3817,6 +3817,7 @@ type ESConfigTLSPrepRulesSummaryFixture struct {
 	RuntimeTLSFiles       []string
 	RuntimeTLSDir         string
 	SourceTLSFiles        []string
+	RestartResult         string
 }
 
 func ESConfigTLSPrepRulesSummaryRuntimeMeta(tlsBase, configPath, healthURL, contractURL string) map[string]any {
@@ -4136,6 +4137,7 @@ func ESConfigTLSPrepRulesNewSummaryFixture(t *testing.T) *ESConfigTLSPrepRulesSu
 		RuntimeTLSFiles:       tlsFiles,
 		RuntimeTLSDir:         tlsDir,
 		SourceTLSFiles:        sourceFiles,
+		RestartResult:         "done",
 	}
 }
 
@@ -4147,46 +4149,105 @@ func ESConfigTLSPrepRulesAnySlice(values []string) []any {
 	return result
 }
 
+type esConfigTLSPrepRulesWriteSummaryCall struct {
+	SummaryPath           string
+	SourceRuntimePath     string
+	RuntimePath           string
+	HealthEnvPath         string
+	ESPath                string
+	AGSPath               string
+	ARSPath               string
+	EGSPath               string
+	ESHealthPath          string
+	ESContractPath        string
+	OwnershipPath         string
+	ServiceAccountPath    string
+	PreServiceAccountPath string
+	RewriteScopePath      string
+	DSNotInDockerGroup    string
+	PasswordlessSudoForDS string
+	OperationMode         string
+	PlannedSummaryPath    string
+	HealthcheckEnvPath    string
+	ServiceUnitPath       string
+	PreESPath             string
+	BackupMetaPath        string
+	BackupParentDir       string
+	PrepUser              string
+	PrepGroup             string
+	RestartResult         string
+}
+
+func (call *esConfigTLSPrepRulesWriteSummaryCall) command() string {
+	arguments := []string{
+		call.SummaryPath,
+		call.SourceRuntimePath,
+		call.RuntimePath,
+		call.HealthEnvPath,
+		call.ESPath,
+		call.AGSPath,
+		call.ARSPath,
+		call.EGSPath,
+		call.ESHealthPath,
+		call.ESContractPath,
+		call.OwnershipPath,
+		call.ServiceAccountPath,
+		call.PreServiceAccountPath,
+		call.RewriteScopePath,
+		call.DSNotInDockerGroup,
+		call.PasswordlessSudoForDS,
+		call.OperationMode,
+		call.PlannedSummaryPath,
+		call.HealthcheckEnvPath,
+		call.ServiceUnitPath,
+		call.PreESPath,
+		call.BackupMetaPath,
+		call.BackupParentDir,
+		call.RestartResult,
+	}
+	quoted := make([]string, len(arguments))
+	for index, argument := range arguments {
+		quoted[index] = fmt.Sprintf("%q", argument)
+	}
+	return fmt.Sprintf("REMOTE_ALPHA_PREP_USER=%q\nREMOTE_ALPHA_PREP_GROUP=%q\nremote_alpha_es_config_tls_prep_write_summary \\\n  %s",
+		call.PrepUser, call.PrepGroup, strings.Join(quoted, " \\\n  "))
+}
+
 func ESConfigTLSPrepRulesRunSummary(t *testing.T, fixture *ESConfigTLSPrepRulesSummaryFixture) map[string]any {
 	t.Helper()
 	for key, value := range fixture.Meta {
 		writeJSONFile(t, fixture.Paths[key], value)
 	}
-	args := []string{
-		fixture.SummaryPath,
-		fixture.Paths["source_runtime"],
-		fixture.Paths["runtime"],
-		fixture.Paths["health_env"],
-		fixture.Paths["es"],
-		fixture.Paths["ags"],
-		fixture.Paths["ars"],
-		fixture.Paths["egs"],
-		fixture.Paths["es_health"],
-		fixture.Paths["es_contract"],
-		fixture.Paths["ownership"],
-		fixture.Paths["service_account"],
-		fixture.Paths["pre_service_account"],
-		fixture.Paths["rewrite_scope"],
-		fixture.DSNotInDockerGroup,
-		fixture.PasswordlessSudoForDS,
-		fixture.OperationMode,
-		fixture.PlannedSummaryPath,
-		fixture.HealthcheckEnvPath,
-		fixture.ServiceUnitPath,
-		fixture.Paths["pre_es"],
-		fixture.BackupMetaArg,
-		fixture.BackupParentDir,
+	call := &esConfigTLSPrepRulesWriteSummaryCall{
+		SummaryPath:           fixture.SummaryPath,
+		SourceRuntimePath:     fixture.Paths["source_runtime"],
+		RuntimePath:           fixture.Paths["runtime"],
+		HealthEnvPath:         fixture.Paths["health_env"],
+		ESPath:                fixture.Paths["es"],
+		AGSPath:               fixture.Paths["ags"],
+		ARSPath:               fixture.Paths["ars"],
+		EGSPath:               fixture.Paths["egs"],
+		ESHealthPath:          fixture.Paths["es_health"],
+		ESContractPath:        fixture.Paths["es_contract"],
+		OwnershipPath:         fixture.Paths["ownership"],
+		ServiceAccountPath:    fixture.Paths["service_account"],
+		PreServiceAccountPath: fixture.Paths["pre_service_account"],
+		RewriteScopePath:      fixture.Paths["rewrite_scope"],
+		DSNotInDockerGroup:    fixture.DSNotInDockerGroup,
+		PasswordlessSudoForDS: fixture.PasswordlessSudoForDS,
+		OperationMode:         fixture.OperationMode,
+		PlannedSummaryPath:    fixture.PlannedSummaryPath,
+		HealthcheckEnvPath:    fixture.HealthcheckEnvPath,
+		ServiceUnitPath:       fixture.ServiceUnitPath,
+		PreESPath:             fixture.Paths["pre_es"],
+		BackupMetaPath:        fixture.BackupMetaArg,
+		BackupParentDir:       fixture.BackupParentDir,
+		PrepUser:              fixture.PrepUser,
+		PrepGroup:             fixture.PrepGroup,
+		RestartResult:         fixture.RestartResult,
 	}
-	quoted := make([]string, len(args))
-	for index, arg := range args {
-		quoted[index] = fmt.Sprintf("%q", arg)
-	}
-	body := fmt.Sprintf(`REMOTE_ALPHA_PREP_USER=%q
-REMOTE_ALPHA_PREP_GROUP=%q
-remote_alpha_es_config_tls_prep_write_summary \
-  %s`, fixture.PrepUser, fixture.PrepGroup, strings.Join(quoted, " \\\n  "))
 	env := ESConfigTLSPrepRulesEnv(t, t.TempDir(), "REMOTE_ALPHA_TEST_BACKUP_ROOT=")
-	stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, body)
+	stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, call.command())
 	if code != 0 {
 		t.Fatalf("write_summary exited %d: %s%s", code, stdout, stderr)
 	}
@@ -4955,15 +5016,15 @@ func TestRemoteAlphaESConfigTLSPrepRulesSummaryWarningsAndBlockers(t *testing.T)
 		if got := modelPrep["group"]; got != "esgroup" {
 			t.Fatalf("ownership_model.prep_account.group = %v, want esgroup", got)
 		}
-		if got := jsonMap(t, model["config_file"])["owner"]; got != "root:esgroup" {
-			t.Fatalf("ownership_model.config_file.owner = %v, want root:esgroup", got)
+		if got := jsonMap(t, model["config_file"])["owner"]; got != "root:es" {
+			t.Fatalf("ownership_model.config_file.owner = %v, want root:es", got)
 		}
-		if got := jsonMap(t, model["tls_directory"])["owner"]; got != "root:esgroup" {
-			t.Fatalf("ownership_model.tls_directory.owner = %v, want root:esgroup", got)
+		if got := jsonMap(t, model["tls_directory"])["owner"]; got != "root:es" {
+			t.Fatalf("ownership_model.tls_directory.owner = %v, want root:es", got)
 		}
 		for index, raw := range model["tls_files"].([]any) {
-			if got := jsonMap(t, raw)["owner"]; got != "root:esgroup" {
-				t.Fatalf("ownership_model.tls_files[%d].owner = %v, want root:esgroup", index, got)
+			if got := jsonMap(t, raw)["owner"]; got != "root:es" {
+				t.Fatalf("ownership_model.tls_files[%d].owner = %v, want root:es", index, got)
 			}
 		}
 	})
