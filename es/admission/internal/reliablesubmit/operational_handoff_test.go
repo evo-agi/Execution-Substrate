@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestOperationalHandoffMigrationCompatibility(t *testing.T) {
@@ -3056,4 +3058,506 @@ func TestOperationalNewRecordNormalizationAndWireDomain(t *testing.T) {
 			t.Fatalf("establishment binding = %x, want %x", got.latestOperation.binding.value, want)
 		}
 	})
+}
+
+type beforeTurnClaimStore struct {
+	claimStore
+	before func()
+}
+
+func (s *beforeTurnClaimStore) reserveReplaySealUseWithScope(ctx context.Context, keys PrivateReplayKeys,
+	frozenDigest [32]byte, isolatedLifetimeProfile bool, operational *PrivateReplayFrozen) (*privateSealPermit, error) {
+	permit, err := s.claimStore.reserveReplaySealUseWithScope(ctx, keys, frozenDigest, isolatedLifetimeProfile, operational)
+	if permit != nil {
+		permit.issuer = s
+	}
+	return permit, err
+}
+
+func (s *beforeTurnClaimStore) consumeReplaySealPermit(ctx context.Context, keys PrivateReplayKeys,
+	frozenDigest [32]byte, permit *privateSealPermit) error {
+	accepted := permit.consume(s, keys.envelopeID, keys.envelopeFP, frozenDigest)
+	if !keys.valid || !accepted {
+		return errClaimStoreUnavailable
+	}
+	if err := s.claimStore.checkOriginalReplayKeys(ctx, keys, true); err != nil {
+		return errClaimStoreUnavailable
+	}
+	return nil
+}
+
+func (s *beforeTurnClaimStore) runOperationalTurn(ctx context.Context, turn operationalTurnSpec) operationalTurnResult {
+	if s.before != nil {
+		before := s.before
+		s.before = nil
+		before()
+	}
+	return s.claimStore.runOperationalTurn(ctx, turn)
+}
+
+type retryingOperationalTurnStore struct {
+	claimStore
+	turns int
+}
+
+func (s *retryingOperationalTurnStore) runOperationalTurn(ctx context.Context, turn operationalTurnSpec) operationalTurnResult {
+	s.turns++
+	first := turn
+	first.fault = operationalCommitFault{op: turn.op, rollback: true}
+	_ = s.claimStore.runOperationalTurn(ctx, first)
+	s.turns++
+	return s.claimStore.runOperationalTurn(ctx, turn)
+}
+
+type recordOverrideClaimStore struct {
+	claimStore
+	override func(durableClaimRecord) durableClaimRecord
+}
+
+func (s *recordOverrideClaimStore) loadClaim(ctx context.Context, query loadClaimQuery) (durableClaimRecord, error) {
+	record, err := s.claimStore.loadClaim(ctx, query)
+	if err != nil || s.override == nil {
+		return record, err
+	}
+	return s.override(record), nil
+}
+
+func TestOperationalDNSNameLengthBoundary(t *testing.T) {
+	valid253 := strings.Join([]string{strings.Repeat("a", 63), strings.Repeat("b", 63),
+		strings.Repeat("c", 63), strings.Repeat("d", 61)}, ".")
+	invalid254 := strings.Join([]string{strings.Repeat("a", 63), strings.Repeat("b", 63),
+		strings.Repeat("c", 63), strings.Repeat("d", 62)}, ".")
+	if len(valid253) != 253 || len(invalid254) != 254 {
+		t.Fatalf("DNS name lengths = %d and %d", len(valid253), len(invalid254))
+	}
+	if !operationalDNSName([]byte(valid253)) {
+		t.Fatal("253-byte DNS name was refused")
+	}
+	if operationalDNSName([]byte(invalid254)) {
+		t.Fatal("254-byte DNS name was accepted")
+	}
+}
+
+func TestOperationalActiveProgressRejectsRevisionBelowTwo(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	f.driveOperational(f.base, 2, "")
+	record, err := f.c.base.store.loadClaim(ctx, loadClaimQuery{claim: f.base.claim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.revision = 0
+	err = record.validateActiveOperationalProgress()
+	t.Logf("active progress revision zero error: %v", err)
+	if !errors.Is(err, errInvalidDurableRecord) {
+		t.Fatalf("active progress revision zero error = %v", err)
+	}
+}
+
+func TestOperationalCloseRefusesNilAndCopiedCustody(t *testing.T) {
+	var nilCustody *OperationalCustody
+	if err := nilCustody.Close(); !errors.Is(err, errClaimStoreUnavailable) {
+		t.Fatalf("nil custody close error = %v", err)
+	}
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	copied := operationalTestCopiedCustody(f.c)
+	if err := copied.Close(); !errors.Is(err, errClaimStoreUnavailable) {
+		t.Fatalf("copied custody close error = %v", err)
+	}
+	if err := f.c.Close(); err != nil {
+		t.Fatalf("original custody after copied close: %v", err)
+	}
+}
+
+func TestOperationalBorrowAcceptsTwoByteIntentLength(t *testing.T) {
+	ctx := context.Background()
+	f := operationalTestEstablished(t)
+	raw := operationalFixturePayload(t, f.base, f.keys, f.root)
+	verifyCalls, useCalls := 0, 0
+	verify := func(*OperationalOriginalView) (OperationalOriginalMatch, error) {
+		verifyCalls++
+		return MatchOperationalOriginal(f.base.claim, f.base.plan, raw)
+	}
+	use := func(*OperationalAccess, OperationalProjection) {
+		useCalls++
+	}
+	check := f.c.WithOperationalOriginal(ctx, f.base.claim, f.keys, []byte{0x01, 0x02},
+		OperationalRetainedRead, verify, use)
+	t.Logf("two-byte intent borrow disposition=%d reason=%d", check.Disposition(), check.Reason())
+	if check.Disposition() != OperationalConflict || check.Reason() != OperationalIntentConflict ||
+		verifyCalls != 1 || useCalls != 0 {
+		t.Fatalf("two-byte intent borrow: disposition=%d reason=%d verify=%d use=%d",
+			check.Disposition(), check.Reason(), verifyCalls, useCalls)
+	}
+}
+
+func TestOperationalAuthenticateObjectRejectsCanceledContext(t *testing.T) {
+	f := operationalTestEstablished(t)
+	operationalTestBorrowed(t, f, func(a *OperationalAccess, _ OperationalProjection) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		defer cancel()
+		raw, header, err := a.authenticateObject(ctx)
+		t.Logf("canceled object authentication error: %v", err)
+		if !errors.Is(err, errClaimStoreUnavailable) || raw != nil || header != nil {
+			t.Fatalf("canceled object authentication raw=%d header=%d err=%v", len(raw), len(header), err)
+		}
+	})
+}
+
+func TestOperationalAuthenticateObjectDetectsReadError(t *testing.T) {
+	f := operationalTestEstablished(t)
+	operationalTestBorrowed(t, f, func(a *OperationalAccess, _ OperationalProjection) {
+		rel := a.record.replay.ref[11:]
+		fd, err := unix.Openat(f.c.base.parentFD, rel, unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatalf("open write-only object handle: %v", err)
+		}
+		defer func() {
+			if closeErr := unix.Close(fd); closeErr != nil {
+				t.Errorf("close write-only object handle: %v", closeErr)
+			}
+		}()
+		probe := &OperationalAccess{
+			issuer: a.issuer, record: a.record.clone(), keys: a.keys, life: a.life,
+			objectFD: fd, object: a.object,
+		}
+		probe.self = probe
+		raw, header, authErr := probe.authenticateObject(context.Background())
+		t.Logf("write-only object authentication error: %v", authErr)
+		if !errors.Is(authErr, errClaimStoreUnavailable) || raw != nil || header != nil {
+			t.Fatalf("write-only object authentication raw=%d header=%d err=%v", len(raw), len(header), authErr)
+		}
+	})
+}
+
+func TestOperationalEstablishRefusesChangedOriginal(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	raw := operationalFixturePayload(t, f.base, f.keys, f.root)
+	original := f.c.base.store
+	wrapper := &beforeTurnClaimStore{claimStore: original, before: func() {
+		raw[len(raw)-1] ^= 0x01
+	}}
+	f.c.base.store = wrapper
+	check := f.c.EstablishOperational(ctx, f.base.claim, f.base.plan, f.keys, raw, f.token)
+	f.c.base.store = original
+	claims := f.count("SELECT count(*) FROM reliable_submit_claims WHERE codec_version=5")
+	t.Logf("changed original establish disposition=%d reason=%d claims=%d", check.Disposition(), check.Reason(), claims)
+	if check.Disposition() != OperationalRefused || check.Reason() != OperationalUnavailable || claims != 0 {
+		t.Fatalf("changed original establish disposition=%d reason=%d claims=%d",
+			check.Disposition(), check.Reason(), claims)
+	}
+}
+
+func TestOperationalEstablishPostCheckFailureIsNotApplied(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	store := f.c.base.sqliteStore()
+	reads := 0
+	store.a1ReadBeginAttempt = func(ctx context.Context, conn *sql.Conn) error {
+		reads++
+		if reads == 2 {
+			a1ReadRetireIndependently(t, store, f.keys)
+		}
+		return beginRead(ctx, conn)
+	}
+	t.Cleanup(func() {
+		store.a1ReadBeginAttempt = nil
+	})
+	raw := operationalFixturePayload(t, f.base, f.keys, f.root)
+	check := f.c.EstablishOperational(ctx, f.base.claim, f.base.plan, f.keys, raw, f.token)
+	t.Logf("post-check failure establish disposition=%d reason=%d reads=%d", check.Disposition(), check.Reason(), reads)
+	if check.Disposition() != OperationalAppliedReleaseFailed || reads != 2 {
+		t.Fatalf("post-check failure establish disposition=%d reason=%d reads=%d",
+			check.Disposition(), check.Reason(), reads)
+	}
+	loaded, err := store.loadClaim(ctx, loadClaimQuery{claim: f.base.claim})
+	if err != nil || loaded.codecVersion != durableClaimCodecVersionOperational {
+		t.Fatalf("post-check failure claim codec=%d err=%v", loaded.codecVersion, err)
+	}
+}
+
+func TestOperationalBindMarkerRefusesStageForAnotherRun(t *testing.T) {
+	ctx := context.Background()
+	f := operationalTestEstablished(t)
+	operationalTestBorrowed(t, f, func(a *OperationalAccess, p OperationalProjection) {
+		status, p := a.Apply(ctx, p, operationalTestMutation(t), operationalTestAssign(t), testOperationalQualification(a))
+		if status != OperationalApplied {
+			t.Fatalf("assign: %d", status)
+		}
+		intent, err := a.BindOperationalIntent(p, [32]byte{31})
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, p = a.Apply(ctx, p, operationalTestMutation(t), intent, testOperationalQualification(a))
+		if status != OperationalApplied {
+			t.Fatalf("intent: %d", status)
+		}
+		raw := testOperationalStagePreimage(p)
+		stage, err := a.BindOperationalStage(p, [32]byte{32}, [32]byte{31}, raw, func() ([]byte, error) {
+			return bytes.Clone(raw), nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, p = a.Apply(ctx, p, operationalTestMutation(t), stage, testOperationalQualification(a))
+		if status != OperationalApplied {
+			t.Fatalf("stamp: %d", status)
+		}
+		before := f.row(f.base)
+		badStage := *stage
+		badStage.self = &badStage
+		badStage.projection.run = p.run + "-other"
+		marker, err := a.BindOperationalMarker(p, operationalTestMutation(t), &badStage)
+		t.Logf("stage for another run error: %v", err)
+		if !errors.Is(err, errClaimStoreUnavailable) || marker != nil || !reflect.DeepEqual(before, f.row(f.base)) {
+			t.Fatalf("stage for another run marker=%v err=%v", marker, err)
+		}
+	})
+}
+
+func TestOperationalProjectionEqualComparesIntent(t *testing.T) {
+	base := OperationalProjection{
+		revision: 5, run: "esoh-" + strings.Repeat("0", 63) + "1",
+		original: [32]byte{1}, intent: [32]byte{2}, stamp: [32]byte{3},
+		dispatch: [32]byte{4}, observation: [32]byte{5},
+	}
+	if !operationalProjectionEqual(base, base) {
+		t.Fatal("identical projections did not compare equal")
+	}
+	other := base
+	other.intent[0] ^= 0x01
+	if operationalProjectionEqual(base, other) {
+		t.Fatal("projection equality ignored intent")
+	}
+}
+
+func TestOperationalCopiedAccessPrestageRefused(t *testing.T) {
+	ctx := context.Background()
+	f := operationalTestEstablished(t)
+	operationalTestBorrowed(t, f, func(a *OperationalAccess, p OperationalProjection) {
+		p = operationalDriveTo(t, a, p, 3, f.token)
+		before := f.row(f.base)
+		copied := &OperationalAccess{
+			issuer: a.issuer, record: a.record.clone(), keys: a.keys, life: a.life,
+			objectFD: a.objectFD, object: a.object, header: a.header, digest: a.digest,
+		}
+		copied.self = a
+		check := copied.Prestage(ctx, p, testOperationalQualification(copied))
+		t.Logf("copied access prestage disposition=%d reason=%d", check.Disposition(), check.Reason())
+		if check.Disposition() != OperationalRefused || check.Reason() != OperationalClosed ||
+			!reflect.DeepEqual(before, f.row(f.base)) {
+			t.Fatalf("copied access prestage disposition=%d reason=%d", check.Disposition(), check.Reason())
+		}
+		original := a.Prestage(ctx, p, testOperationalQualification(a))
+		if original.Disposition() != OperationalNoChange || original.Reason() != OperationalReasonNone {
+			t.Fatalf("original access prestage disposition=%d reason=%d", original.Disposition(), original.Reason())
+		}
+	})
+}
+
+func TestOperationalCommandShapeRejectsInvalidAssignRun(t *testing.T) {
+	f := operationalTestEstablished(t)
+	operationalTestBorrowed(t, f, func(a *OperationalAccess, p OperationalProjection) {
+		before := f.row(f.base)
+		shape, err := a.operationalCommandShape(p, operationalTestMutation(t), AssignOperationalRun{})
+		t.Logf("invalid assign run shape error: %v", err)
+		if !errors.Is(err, errInvalidDurableRecord) || shape.op != 0 || shape.transition != nil ||
+			!reflect.DeepEqual(before, f.row(f.base)) {
+			t.Fatalf("invalid assign run shape op=%d err=%v", shape.op, err)
+		}
+	})
+}
+
+func TestOperationalAcceptanceShapeRechecksProjection(t *testing.T) {
+	ctx := context.Background()
+	f := operationalTestEstablished(t)
+	operationalTestBorrowed(t, f, func(a *OperationalAccess, p OperationalProjection) {
+		p = operationalDriveTo(t, a, p, 5, f.token)
+		proof := operationalTestAcceptance(t, a, p)
+		shape, err := a.operationalCommandShape(p, operationalTestMutation(t), proof)
+		if err != nil {
+			t.Fatalf("acceptance shape: %v", err)
+		}
+		record, err := f.c.base.store.loadClaim(ctx, loadClaimQuery{claim: f.base.claim})
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := f.row(f.base)
+		tampered := record.clone()
+		last := tampered.replay.ref[len(tampered.replay.ref)-1]
+		replacement := byte('0')
+		if last == '0' {
+			replacement = '1'
+		}
+		tampered.replay.ref = tampered.replay.ref[:len(tampered.replay.ref)-1] + string(replacement)
+		actual, projectErr := projectOperational(tampered, a.header, a.keys)
+		if projectErr != nil || operationalProjectionEqual(actual, proof.projection) {
+			t.Fatalf("tampered record projection err=%v equal=%t", projectErr, operationalProjectionEqual(actual, proof.projection))
+		}
+		phase, _, _, transitionErr := shape.transition(tampered, time.Now())
+		t.Logf("acceptance transition for another projection error: %v", transitionErr)
+		if !errors.Is(transitionErr, errInvalidDurableRecord) || phase != nil || !reflect.DeepEqual(before, f.row(f.base)) {
+			t.Fatalf("acceptance transition phase=%v err=%v", phase, transitionErr)
+		}
+	})
+}
+
+func TestOperationalFactStepPropagatesHydrationError(t *testing.T) {
+	ctx := context.Background()
+	f := operationalTestEstablished(t)
+	f.driveOperational(f.base, 2, "")
+	record, err := f.c.base.store.loadClaim(ctx, loadClaimQuery{claim: f.base.claim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	crafted := record.clone()
+	crafted.phase.run = RunRef{}
+	shape, err := operationalFactStep(OperationalIntent, [32]byte{0x51}, nil)
+	if err != nil {
+		t.Fatalf("operationalFactStep: %v", err)
+	}
+	phase, _, _, transitionErr := shape.transition(crafted, time.Now())
+	t.Logf("fact step hydration error: %v", transitionErr)
+	if !errors.Is(transitionErr, errInvalidDurableRecord) || phase != nil {
+		t.Fatalf("fact step phase=%v err=%v", phase, transitionErr)
+	}
+}
+
+func TestOperationalExpiryRefusesNilCustody(t *testing.T) {
+	var custody *OperationalCustody
+	count, skips, check := custody.ExpireOperational(context.Background(), time.Now().Add(time.Hour), 1,
+		PrivateReplayKeys{}, nil)
+	t.Logf("nil custody expiry disposition=%d reason=%d", check.Disposition(), check.Reason())
+	if count != 0 || skips.Total() != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalClosed {
+		t.Fatalf("nil custody expiry count=%d skips=%d disposition=%d reason=%d",
+			count, skips.Total(), check.Disposition(), check.Reason())
+	}
+}
+
+func TestOperationalExpiryCountsEachRowOnceWhenTurnRetries(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	bases := []durableClaimRecord{f.base, operationalTestClaim(t, f, 221), operationalTestClaim(t, f, 222)}
+	for _, base := range bases {
+		if f.establish(base) != OperationalApplied {
+			t.Fatal("establish")
+		}
+	}
+	original := f.c.base.store
+	retry := &retryingOperationalTurnStore{claimStore: original}
+	f.c.base.store = retry
+	count, skips, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck())
+	f.c.base.store = original
+	t.Logf("retried expiry count=%d disposition=%d reason=%d skips=%d turns=%d",
+		count, check.Disposition(), check.Reason(), skips.Total(), retry.turns)
+	if retry.turns != 2 || count != len(bases) || check.Disposition() != OperationalApplied ||
+		check.Reason() != OperationalReasonNone || skips.Total() != 0 {
+		t.Fatalf("retried expiry count=%d disposition=%d reason=%d skips=%d turns=%d",
+			count, check.Disposition(), check.Reason(), skips.Total(), retry.turns)
+	}
+	for _, base := range bases {
+		if f.row(base)["retention_state"] != int64(3) {
+			t.Fatalf("claim was not expired: retention=%v", f.row(base)["retention_state"])
+		}
+	}
+}
+
+func TestOperationalExpirySelectionRechecksRecordShape(t *testing.T) {
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour)
+	rows := []struct {
+		name   string
+		mutate func(*durableClaimRecord)
+	}{
+		{"codec version", func(r *durableClaimRecord) {
+			r.codecVersion = durableClaimCodecVersionProgress
+		}},
+		{"retention state", func(r *durableClaimRecord) {
+			r.retention = durableRetentionFact{
+				state: durableRetentionTombstoned, unavailableAt: someClaimTime(r.updatedAt), reason: operationalRetentionReason,
+			}
+		}},
+		{"cutoff", func(r *durableClaimRecord) {
+			r.updatedAt = future
+		}},
+	}
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+			if f.establish(f.base) != OperationalApplied {
+				t.Fatal("establish")
+			}
+			before := f.row(f.base)
+			original := f.c.base.store
+			mutate := tc.mutate
+			f.c.base.store = &recordOverrideClaimStore{claimStore: original, override: func(r durableClaimRecord) durableClaimRecord {
+				altered := r.clone()
+				mutate(&altered)
+				return altered
+			}}
+			selected, skips, reason := f.c.selectOperationalExpiry(ctx, future, 8, f.keys, f.expiryCheck())
+			f.c.base.store = original
+			if len(selected) != 0 || skips.Total() != 0 || reason != OperationalReasonNone ||
+				!reflect.DeepEqual(before, f.row(f.base)) {
+				t.Fatalf("selection selected=%d skips=%d reason=%d", len(selected), skips.Total(), reason)
+			}
+		})
+	}
+}
+
+func TestOperationalExpiredRecordRequiresActiveRetention(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	f.driveOperational(f.base, 5, "")
+	record, err := f.c.base.store.loadClaim(ctx, loadClaimQuery{claim: f.base.claim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := f.row(f.base)
+	now := time.Now().UTC()
+	baseline, err := expiredOperationalRecord(record, now, f.keys)
+	if err != nil || baseline.validate() != nil {
+		t.Fatalf("control expiry error=%v", err)
+	}
+	crafted := record.clone()
+	crafted.retention = durableRetentionFact{
+		state: durableRetentionTombstoned, unavailableAt: someClaimTime(record.updatedAt), reason: operationalRetentionReason,
+	}
+	expired, err := expiredOperationalRecord(crafted, now, f.keys)
+	t.Logf("expired record from non-active retention error: %v", err)
+	if !errors.Is(err, errInvalidDurableRecord) || expired.revision != 0 || expired.claim.Valid() ||
+		!reflect.DeepEqual(before, f.row(f.base)) {
+		t.Fatalf("expired record from non-active retention revision=%d err=%v", expired.revision, err)
+	}
+}
+
+func TestOperationalExpiryAuthenticatorRejectsInvalidWitness(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	f.driveOperational(f.base, 5, "")
+	record, err := f.c.base.store.loadClaim(ctx, loadClaimQuery{claim: f.base.claim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hash, err := operationalExpiryAuthenticator(f.keys, record); err != nil || hash == ([32]byte{}) {
+		t.Fatalf("control authenticator hash=%x err=%v", hash, err)
+	}
+	crafted := record.clone()
+	crafted.plan.witness = EffectivePlanWitness{}
+	hash, err := operationalExpiryAuthenticator(f.keys, crafted)
+	t.Logf("invalid witness authenticator error: %v", err)
+	if !errors.Is(err, errInvalidDurableRecord) || hash != ([32]byte{}) {
+		t.Fatalf("invalid witness authenticator hash=%x err=%v", hash, err)
+	}
 }

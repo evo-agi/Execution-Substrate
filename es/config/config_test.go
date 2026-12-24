@@ -2404,3 +2404,65 @@ func TestSignerVerifierConfigValidateRejectsWrongPublicKeyLength(t *testing.T) {
 		})
 	}
 }
+
+func TestNomadBaseURLParseFailureNamesSettingWithoutPanic(t *testing.T) {
+	for _, raw := range []string{
+		"https://[::1:4646",
+		"https://127.0.0.1:4646/\x00",
+		"https://127.0.0.1:4646/%zz",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			cfg := validSubmitTestConfig()
+			cfg.Nomad.BaseURL = raw
+			err := cfg.Validate()
+			t.Logf("nomad.base_url %q validation error: %v", raw, err)
+			if err == nil || !strings.Contains(err.Error(), "nomad.base_url") {
+				t.Fatalf("Validate() error = %v, want a nomad.base_url refusal", err)
+			}
+		})
+	}
+}
+
+func TestConfiguredLiteralDenyEntryIDRangeBoundaries(t *testing.T) {
+	for _, ch := range []string{"a", "z", "A", "Z", "0", "9"} {
+		for _, id := range []string{ch, ch + "m", "m" + ch} {
+			policy := validConfiguredStaticScriptLiteralDenyPolicyConfig()
+			policy.Entries[0].ID = id
+			if err := policy.Validate("policy"); err != nil {
+				t.Fatalf("valid entry ID %q refused: %v", id, err)
+			}
+		}
+	}
+	boundaries := []struct {
+		name string
+		ch   string
+	}{
+		{"backtick before a", "`"},
+		{"brace after z", "{"},
+		{"at sign before A", "@"},
+		{"bracket after Z", "["},
+		{"slash before 0", "/"},
+		{"colon after 9", ":"},
+	}
+	for _, boundary := range boundaries {
+		for _, tc := range []struct {
+			position string
+			id       string
+			want     string
+		}{
+			{"start", boundary.ch + "m", "must start and end with an ASCII letter or digit"},
+			{"end", "m" + boundary.ch, "must start and end with an ASCII letter or digit"},
+			{"middle", "m" + boundary.ch + "m", "may contain only ASCII letters, digits, dot, underscore, or hyphen"},
+		} {
+			t.Run(boundary.name+"/"+tc.position, func(t *testing.T) {
+				policy := validConfiguredStaticScriptLiteralDenyPolicyConfig()
+				policy.Entries[0].ID = tc.id
+				err := policy.Validate("policy")
+				t.Logf("boundary entry ID %q error: %v", tc.id, err)
+				if err == nil || !strings.Contains(err.Error(), "entries[0].id") || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("Validate() = %v, want an entries[0].id error containing %q", err, tc.want)
+				}
+			})
+		}
+	}
+}
