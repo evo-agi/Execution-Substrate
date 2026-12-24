@@ -211,7 +211,7 @@ func (s *Service) resolveRuntimeMounts(ctx context.Context, trustModel egscontra
 		totalExtractedBytes += extractedBytes
 		totalStreamBytes += streamBytes
 		plans = append(plans, resolvedMountPlan{
-			artifactDigest:         strings.TrimSpace(mount.Source.ArtifactDigest),
+			artifactDigest:         mount.Source.ArtifactDigest,
 			verifiedArtifactDigest: verifiedArtifactDigest,
 			payloadDigest:          payloadDigest,
 			targetPath:             mount.TargetPath,
@@ -252,8 +252,7 @@ func materializeValidatedRuntimeMounts(custody *stagingCustody, layout execution
 }
 
 func (s *Service) fetchValidatedMountPayload(ctx context.Context, trustModel egscontract.RuntimeTrustPolicy, run ownerpolicy.Run, mount RuntimeMount, limit int64) ([]byte, string, string, admittedTrustSubject, error, *Error) {
-	trimmedDigest := strings.TrimSpace(mount.Source.ArtifactDigest)
-	prepared, err := s.prepareMountArtifact(ctx, trustModel, trimmedDigest)
+	prepared, err := s.prepareMountArtifact(ctx, trustModel, mount.Source.ArtifactDigest)
 	if err != nil {
 		return nil, "", "", admittedTrustSubject{}, nil, err
 	}

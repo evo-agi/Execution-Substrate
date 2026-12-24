@@ -630,7 +630,7 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 var ownerPolicyMentions = map[string][]string{
 	"README.md": {
 		"ES then asks the owner's own rules, which the owner has signed, whether this caller may run this package with these limits, network access and mounts. What no rule permits is refused. " +
-			"`prepare` runs these checks, except those of a mounted artifact, without starting anything; `submit` runs them all and then hands the run off.",
+			"`prepare` runs these checks on the requested package without starting anything; `submit` runs them and then hands the run off.",
 	},
 	".docs/execution_lifecycle/contracts.md": {
 		"C6 is ES's admission policy.",

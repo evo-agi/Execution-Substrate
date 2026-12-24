@@ -183,7 +183,7 @@ func TestWorkloadGrantsRefuseInvalidConfiguration(t *testing.T) {
 		"control in type":   {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static\x00script" }, "artifact_type must contain only printable non-control text"},
 		"invalid utf8 type": {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static\xffscript" }, "artifact_type must be valid UTF-8 text"},
 		"long type": {func(g *WorkloadGrantsConfig) {
-			g.Rules[0].ArtifactType = strings.Repeat("a", MaxWorkloadGrantMatchValueBytes+1)
+			g.Rules[0].ArtifactType = strings.Repeat("a", maxWorkloadGrantMatchValueBytes+1)
 		}, "artifact_type must not exceed"},
 		"unknown profile":     {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "static-script/other" }, "runtime_profile must be"},
 		"profile case":        {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "Static-Script/Default" }, "runtime_profile must be"},
@@ -193,7 +193,7 @@ func TestWorkloadGrantsRefuseInvalidConfiguration(t *testing.T) {
 		"signer not verified": {func(g *WorkloadGrantsConfig) { g.Rules[0].SignerKeyID = "other-key" }, "rules[0].signer_key_id must be verification.provenance.key_id"},
 		"too many rules": {func(g *WorkloadGrantsConfig) {
 			g.Rules = nil
-			for i := 0; i <= MaxWorkloadGrantRules; i++ {
+			for i := 0; i <= maxWorkloadGrantRules; i++ {
 				g.Rules = append(g.Rules, WorkloadGrantRuleConfig{
 					ID: fmt.Sprintf("rule-%d", i), PublisherPrincipal: fmt.Sprintf("spiffe://execution.internal/operator/p%d", i),
 					CallerPrincipal: "spiffe://execution.internal/operator/local", SignerKeyID: "test-key", ArtifactType: "static-script", RuntimeProfile: WorkloadGrantRuntimeProfileDefault,
@@ -257,7 +257,7 @@ func TestWorkloadGrantSignerKeyIsComparedWithTheTrimmedProvenanceKey(t *testing.
 func TestWorkloadGrantsAtTheRuleLimitValidate(t *testing.T) {
 	grants := validWorkloadGrantsConfig()
 	grants.Rules = nil
-	for i := 0; i < MaxWorkloadGrantRules; i++ {
+	for i := 0; i < maxWorkloadGrantRules; i++ {
 		grants.Rules = append(grants.Rules, WorkloadGrantRuleConfig{
 			ID: fmt.Sprintf("rule-%d", i), PublisherPrincipal: fmt.Sprintf("spiffe://execution.internal/operator/p%d", i),
 			CallerPrincipal: "spiffe://execution.internal/operator/local", SignerKeyID: "test-key", ArtifactType: "static-script", RuntimeProfile: WorkloadGrantRuntimeProfileDefault,
@@ -265,7 +265,7 @@ func TestWorkloadGrantsAtTheRuleLimitValidate(t *testing.T) {
 		})
 	}
 	if err := configWithWorkloadGrants(grants).Validate(); err != nil {
-		t.Fatalf("%d rules: %v", MaxWorkloadGrantRules, err)
+		t.Fatalf("%d rules: %v", maxWorkloadGrantRules, err)
 	}
 }
 

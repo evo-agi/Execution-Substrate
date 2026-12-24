@@ -919,7 +919,8 @@ func TestTheRecordedArtifactTypeIsAShortName(t *testing.T) {
 func TestTheLongestEntryFitsTheRecord(t *testing.T) {
 	f := newDecisionFixture(t)
 	longestID := "spiffe://" + strings.Repeat("i", 2048-len("spiffe://"))
-	facts := workloadGrantEvidenceFacts{publisherPrincipal: longestID, signerKeyID: strings.Repeat("k", esconfig.MaxWorkloadGrantMatchValueBytes)}
+	const longestGrantValueBytes = 256 // the longest signer key ID that es/config takes in a grant
+	facts := workloadGrantEvidenceFacts{publisherPrincipal: longestID, signerKeyID: strings.Repeat("k", longestGrantValueBytes)}
 	judge := func(d *decision) {
 		d.evidenceRead(labeledDigest("e1"))
 		d.evidenceVerified(strings.Repeat("t", 128), facts, true)

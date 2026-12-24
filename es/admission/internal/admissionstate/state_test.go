@@ -452,7 +452,8 @@ func TestContentIsCopied(t *testing.T) {
 func TestNoViewAnswersNothing(t *testing.T) {
 	var none View
 	if none.Installed() || none.Token() != (reliablesubmit.OperationalAdmissionToken{}) || none.Token().Valid() ||
-		!reflect.DeepEqual(none.Trust(), egscontract.RuntimeTrustPolicy{}) || !reflect.DeepEqual(none.Verifier(), Verifier{}) ||
+		!reflect.DeepEqual(none.Trust(), egscontract.RuntimeTrustPolicy{}) || none.Sequence() != 0 ||
+		!reflect.DeepEqual(none.Verifier(), Verifier{}) ||
 		none.OwnerPolicy() != nil || none.Release() != "" || none.Proof() != nil {
 		t.Fatal("the zero view handle answers as a view")
 	}
@@ -540,6 +541,16 @@ func TestZeroAndForeignHandlesAreClosed(t *testing.T) {
 		}
 		if a, b := New(owner), New(owner); a.s == nil || a == b || a.s.owner != any(owner) {
 			t.Fatal("New did not make a state of its own for the owner")
+		}
+	})
+	t.Run("a typed nil pointer is an owner", func(t *testing.T) {
+		var nilOwner *testOwner
+		h := New(nilOwner)
+		if h.s == nil || h == (State{}) || h.Commissioned() || !h.Installable(nilOwner) {
+			t.Fatal("a typed nil pointer owner did not get a real state")
+		}
+		if h.Installable((*int)(nil)) {
+			t.Fatal("a typed nil pointer owner of another type is served")
 		}
 	})
 	t.Run("another owner, a copy of the owner and no owner", func(t *testing.T) {

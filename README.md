@@ -54,8 +54,11 @@ itself. [Components](#components) below says what each part does.
    corrupt evidence means the request is refused. ES then asks the owner's own
    rules, which the owner has signed, whether this caller may run this package
    with these limits, network access and mounts. What no rule permits is
-   refused. `prepare` runs these checks, except those of a mounted artifact,
-   without starting anything; `submit` runs them all and then hands the run off.
+   refused. `prepare` runs these checks on the requested package without
+   starting anything; `submit` runs them and then hands the run off. For a
+   mount, `prepare` checks only the form of the mount request: its digest,
+   target path and declared target. It does not look up a mounted artifact, its
+   signature or a revocation, and does not ask the rules about it; `submit` does.
 3. **Run.** ES submits a job to Nomad, which starts the workload in a Docker
    container. A workload that needs secrets gets an identity from SPIRE and
    logs in to Vault itself, so ES does not handle the workload's tokens or

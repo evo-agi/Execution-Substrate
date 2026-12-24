@@ -87,7 +87,7 @@ remote_alpha_runtime_image_reject_slice_override_env() {
   fi
 
   if [[ "${actual}" != "${expected}" ]]; then
-    printf 'remote alpha normal-shell runtime image check does not accept %s override for this sealed slice; expected repo-owned value %q (got %q)\n' "${name}" "${expected}" "${actual}" >&2
+    printf 'remote alpha normal-shell runtime image check does not accept %s: it always uses %q (got %q)\n' "${name}" "${expected}" "${actual}" >&2
     return 1
   fi
 
@@ -116,11 +116,11 @@ remote_alpha_runtime_image_parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --image-ref)
-        echo "remote alpha normal-shell runtime image check does not accept --image-ref for this sealed slice" >&2
+        echo "remote alpha normal-shell runtime image check does not accept --image-ref: it always uses the value in this repository" >&2
         return 2
         ;;
       --codex-cli-path)
-        echo "remote alpha normal-shell runtime image check does not accept --codex-cli-path for this sealed slice" >&2
+        echo "remote alpha normal-shell runtime image check does not accept --codex-cli-path: it always uses the value in this repository" >&2
         return 2
         ;;
       --summary-path)
