@@ -1477,7 +1477,7 @@ statement is written for signing, when it is installed and when ES starts:
   any length, because the fact is `timeout_seconds`. ES refuses that rule.
 - A caller is compared only with callers, a package with packages, an action with
   actions and a value with values. `context` is used one fact at a time. Tags,
-  record values and `isEmpty()` are refused: no fact here needs them.
+  record values, empty sets and `isEmpty()` are refused: no fact here needs them.
 - The rules are plain ASCII text, so that what the owner reads is what Cedar
   reads. A character outside it is written as a Cedar escape, such as `\u{e9}`. A
   comment starts with `//` on each of its lines. Cedar has no `/* */`.
