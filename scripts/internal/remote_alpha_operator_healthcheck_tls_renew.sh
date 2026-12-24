@@ -985,6 +985,12 @@ PY
     return 1
   fi
 
+  # After a power cut the copy can be the only whole file.
+  if ! sync -f -- "${backup_dir}"; then
+    echo "the backup in ${backup_dir} cannot be synced to disk; no TLS file was changed" >&2
+    return 1
+  fi
+
   if [[ -n "${REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH:-}" ]]; then
     printf '%s\n' "${backup_dir}" >"${REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH}"
   fi

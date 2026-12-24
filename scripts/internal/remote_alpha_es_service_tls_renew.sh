@@ -1011,6 +1011,13 @@ PY
     return 1
   fi
 
+  # After a power cut the copy can be the only whole file.
+  if ! sync -f -- "${backup_dir}"; then
+    echo "the backup in ${backup_dir} cannot be synced to disk; no TLS file was changed" >&2
+    return 1
+  fi
+
+  REMOTE_ALPHA_BACKUP_DIR="${backup_dir}"
   if [[ -n "${REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH:-}" ]]; then
     printf '%s\n' "${backup_dir}" >"${REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH}"
   fi
@@ -1450,7 +1457,7 @@ remote_alpha_es_service_tls_renew_main() {
     execution-governance) remote_alpha_es_governance_tls_renew_install_material "${work_dir}" || status=1 ;;
   esac
   if [[ "${status}" -ne 0 ]]; then
-    echo "cannot put every new TLS file in place, so some can be new and some old, and no service was restarted; remove the cause and run the renewal again (the old files are in the newest folder in ${REMOTE_ALPHA_BACKUP_ROOT})" >&2
+    echo "cannot put every new TLS file in place, so some can be new and some old, and no service was restarted; remove the cause and run the renewal again (${REMOTE_ALPHA_BACKUP_DIR} holds the files from before this run; when earlier runs ended like this, the folder of the first one holds the original files)" >&2
     return 1
   fi
   rm -rf -- "${work_dir}"

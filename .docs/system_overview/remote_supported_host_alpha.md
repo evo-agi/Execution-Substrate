@@ -3395,12 +3395,15 @@ wrapper fails locally and does not source the old internal helper. The old
 internal helper remains committed, historical, and undispatched. It makes new
 keys only inside its private temporary folder, which it removes when it ends,
 also when it fails or a signal such as Ctrl-C stops it. It first copies every
-file that it replaces into a new backup folder, and makes no key and replaces
-no file when a copy or the backup's description cannot be written. A file that
-is not there needs no copy, and the renewal makes it; a file that it cannot
-look up, for example after a disk error, counts as one that it cannot copy. It
-stops at the first key, certificate or install that fails, before any service
-restart, and says whether a TLS file can have changed.
+file that it replaces into a new backup folder and syncs that folder to disk.
+It makes no key and replaces no file when a copy or the backup's description
+cannot be written, or when the sync fails. A file that is not there needs no
+copy, and the renewal makes it; a file that it cannot look up, for example
+after a disk error, counts as one that it cannot copy. It stops at the first
+key, certificate or install that fails, before any service restart, and says
+whether a TLS file can have changed. When several runs in a row stop while
+they put new files in place, the backup folder of the first one holds the
+original files.
 The fixed remote wrapper is delivered as a bounded, single-quoted SSH remote
 command derived only from source-controlled bytes and validated stage
 directory, custody identity, scope, and digest operands; it is independent of

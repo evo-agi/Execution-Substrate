@@ -53,6 +53,8 @@ exit 0
 func setupFakeESConfigTLSPrepCommands(t *testing.T, dir, esUnitPath, esConfigPath, esBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsConfigPath, esGroups, dsGroups string, ownerships map[string]string) {
 	t.Helper()
 
+	// The helper runs on Linux, whose sync takes its options.
+	writeExecutable(t, dir, "sync", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "id", fmt.Sprintf(`#!/bin/sh
 prep_state="${REMOTE_ALPHA_TEST_FAKE_PREP_ACCOUNT_STATE:-present}"
 if [ -n "${REMOTE_ALPHA_TEST_PREP_ACCOUNT_STATE_FILE:-}" ] && [ -f "${REMOTE_ALPHA_TEST_PREP_ACCOUNT_STATE_FILE}" ]; then
@@ -1689,8 +1691,11 @@ func TestRemoteAlphaESConfigTLSPrepBackupFailsUnlessItIsWhole(t *testing.T) {
 		// before runs ahead of the step.
 		before string
 		whole  bool
+		// says is what the step says when only the sync to disk fails.
+		says string
 	}{
-		{name: "whole", whole: true},
+		{name: "whole", whole: true, before: `sync() { echo "synced $* $(ls "$3" | wc -l)"; [ "$(uname)" != Linux ] || command sync "$@"; }`},
+		{name: "not on disk", before: `sync() { return 1; }`, says: " cannot be synced to disk; es.json and the TLS files were not changed\n"},
 		{name: "no copy of the config", before: `remote_alpha_es_config_tls_prep_capture_config_copy() { echo partial >"$2"; return 1; }`},
 		{name: "a TLS file that the snapshot cannot describe", before: `rm "${tmp}/tls-file"`},
 	} {
@@ -1720,12 +1725,23 @@ remote_alpha_es_config_tls_prep_create_backup_snapshot "${tmp}/backup.json" "${t
 			if tc.whole && err != nil || !tc.whole && (!errors.As(err, &exit) || exit.ExitCode() != 7) {
 				t.Fatalf("%v, want success: %v, and exit status 7 otherwise\n%s", err, tc.whole, output)
 			}
+			if tc.says != "" {
+				if !strings.Contains(string(output), tc.says) {
+					t.Errorf("the step says %q, want %q", output, tc.says)
+				}
+				return
+			}
 			if _, err := os.Lstat(filepath.Join(tmpDir, "backup.json")); os.IsNotExist(err) == tc.whole {
 				t.Errorf("the step says that there is a backup: %v (%v), want %v", !os.IsNotExist(err), err, tc.whole)
 			}
 			manifests, err := filepath.Glob(filepath.Join(backupRoot, "*", "pre-apply-snapshot.json"))
 			if err != nil || (len(manifests) == 1) != tc.whole {
 				t.Errorf("the step wrote the snapshots %q (%v)", manifests, err)
+			}
+			if tc.whole {
+				if got, want := strings.Join(strings.Fields(string(output)), " "), fmt.Sprintf("synced -f -- %s 2", filepath.Dir(manifests[0])); got != want {
+					t.Errorf("synced to disk %q, want the folder with the copy and the snapshot, %q", got, want)
+				}
 			}
 		})
 	}

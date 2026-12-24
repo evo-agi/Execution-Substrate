@@ -990,6 +990,11 @@ snapshot_manifest_path.write_text(json.dumps(snapshot, indent=2, sort_keys=True)
 backup_meta_path.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
+  if ! sync -f -- "${backup_dir}"; then
+    echo "the backup in ${backup_dir} cannot be synced to disk; es.json and the TLS files were not changed" >&2
+    return 1
+  fi
+
   if [[ -n "${REMOTE_ALPHA_TEST_BACKUP_PATH_FILE:-}" ]]; then
     printf '%s\n' "${backup_dir}" > "${REMOTE_ALPHA_TEST_BACKUP_PATH_FILE}"
   fi

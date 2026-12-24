@@ -91,18 +91,23 @@ func TestRemoteAlphaOperatorHealthcheckTLSRenewBackupStopsAtAFailure(t *testing.
 		{name: "a copy fails", failing: "cp *key.pem", says: "cannot back up "},
 		{name: "a copy is cut off", failing: "cp *key.pem", kind: "fails with half a copy", says: "cannot back up "},
 		{name: "no description", failing: "python3 */backup.json *", says: " is not complete"},
+		{name: "the backup is not on disk", failing: "sync *", says: " cannot be synced to disk"},
 		{name: "a copy is not made", failing: "cp *key.pem", kind: "succeeds without a copy", says: "/key.pem: the copy is missing"},
 		{name: "the key is a link to nothing", kind: "a link to nothing", says: "cannot back up "},
 		{name: "the key is a folder", kind: "a folder", says: "cannot back up "},
 		{name: "the key's folder is a file", kind: "in a file", says: "/key.pem/key.pem: "},
+		{name: "the key's folder is closed", kind: "in a closed folder", says: "/closed/key.pem: Permission denied"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.kind == "in a closed folder" && os.Geteuid() == 0 {
+				t.Skip("no folder is closed to root")
+			}
 			root := remoteAlphaOutputDirTempDir(t)
-			bin, backups := filepath.Join(root, "bin"), filepath.Join(root, "backups")
+			bin, backups, syncLog := filepath.Join(root, "bin"), filepath.Join(root, "backups"), filepath.Join(root, "sync.log")
 			if err := os.Mkdir(bin, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			for _, name := range []string{"mktemp", "mkdir", "cp", "python3"} {
+			for _, name := range []string{"mktemp", "mkdir", "cp", "python3", "sync"} {
 				real, err := exec.LookPath(name)
 				if err != nil {
 					t.Fatal(err)
@@ -115,9 +120,10 @@ case "%s $*" in
     [ -z "$TEST_HALF_A_COPY" ] || printf ke >"$last"
     exit "$TEST_FAILING_STATUS" ;;
   *" /material"*) exit 0 ;;
+  "sync "*) echo "$* $(find "$3" -type f | wc -l)" >>%q; [ "$(uname)" = Linux ] || exit 0 ;;
 esac
 exec %q "$@"
-`, name, real))
+`, name, syncLog, real))
 			}
 			cert, key, missing := filepath.Join(root, "cert.pem"), filepath.Join(root, "key.pem"), filepath.Join(root, "missing.pem")
 			writeFile(t, cert, []byte("certificate\n"), 0o644)
@@ -134,6 +140,9 @@ exec %q "$@"
 				err = errors.Join(os.Remove(key), os.Mkdir(key, 0o755))
 			case "in a file":
 				key = filepath.Join(key, "key.pem")
+			case "in a closed folder":
+				key = filepath.Join(root, "closed", "key.pem")
+				err = os.Mkdir(filepath.Dir(key), 0)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -158,13 +167,17 @@ remote_alpha_operator_healthcheck_tls_create_backup "$@" || exit 7
 				t.Fatalf("status %d, want %d and %q\n%s", status, want, tc.says, output)
 			}
 			_, err = os.Lstat(filepath.Join(root, "backup.json"))
-			if described := err == nil; described == stops {
+			if described, synced := err == nil, !strings.HasPrefix(tc.failing, "sync "); described == (stops && synced) {
 				t.Errorf("the backup is described: %v (%v)", described, err)
 			}
 			if stops {
 				return
 			}
-			items := readJSONFile(t, filepath.Join(root, "backup.json"))["items"].([]any)
+			backup := readJSONFile(t, filepath.Join(root, "backup.json"))
+			if got, want := readIfExists(syncLog), fmt.Sprintf("-f -- %s 2\n", backup["path"]); strings.Join(strings.Fields(got), " ")+"\n" != want {
+				t.Errorf("synced to disk %q, want the folder with both copies, %q", got, want)
+			}
+			items := backup["items"].([]any)
 			for i, want := range []string{"certificate\n", "", "key\n"} {
 				item := jsonMap(t, items[i])
 				if item["exists"] != (want != "") || want != "" && mustRead(t, item["backup_path"].(string)) != want {
@@ -199,6 +212,9 @@ type esServiceTLSRenewRun struct {
 	openssl      int
 	installs     int
 	systemctlLog string
+	// synced are the arguments of each sync command and the number of files
+	// in its folder at that time.
+	synced string
 }
 
 // serverKey is the key of the scope's server, one of the files that the
@@ -218,10 +234,11 @@ func (f *remoteAlphaESServiceTLSFixture) serverKey(scope string) string {
 // With failing "mktemp" or "mkdir", the temporary folder or the folder in it
 // for the new keys cannot be made. With failing "backup folder", "backup
 // material folder", "backup file folder" or "backup description", that part
-// of the backup cannot be made. With failing "hidden key" or "key on a bad
-// disk", the shell does not see the server's key: it has another name from the
-// time that the backup folder is made until the backup is described. In the
-// second case, a look at the key then ends with an input/output error.
+// of the backup cannot be made, and with "sync" it cannot be synced to disk.
+// With failing "hidden key" or "key on a bad disk", the shell does not see the
+// server's key: it has another name from the time that the backup folder is
+// made until the backup is described. In the second case, a look at the key
+// then ends with an input/output error.
 //
 // The public wrapper holds the renewal back, so this runs the helper behind
 // it. "|| exit" turns errexit off in the helper, so it has to notice each
@@ -320,6 +337,8 @@ case "$TEST_FAILING_COMMAND $3 $4" in
 esac
 exec %[1]q "$@"
 `, python, badDisk))
+	syncLog := filepath.Join(fixture.root, "sync.log")
+	writeExecutable(t, bin, "sync", fmt.Sprintf("#!/bin/sh\necho \"$* $(find \"$3\" -type f | wc -l)\" >>%q\n[ \"$TEST_FAILING_COMMAND\" != sync ]\n", syncLog))
 	writeExecutable(t, bin, "systemctl", fmt.Sprintf("#!/bin/sh\necho \"$*\" >>%q\n", fixture.systemLog))
 	writeExecutable(t, bin, "curl", "#!/bin/sh\necho '{}'\n")
 
@@ -344,8 +363,10 @@ remote_alpha_es_service_tls_renew_main "$@" || exit $?
 		return strings.Count(string(data), "\n")
 	}
 	run.openssl, run.installs = lines(opensslLog), lines(fixture.installLog)
-	if data, err := os.ReadFile(fixture.systemLog); err == nil {
-		run.systemctlLog = string(data)
+	for path, text := range map[string]*string{fixture.systemLog: &run.systemctlLog, syncLog: &run.synced} {
+		if data, err := os.ReadFile(path); err == nil {
+			*text = string(data)
+		}
 	}
 	return run
 }
@@ -380,6 +401,12 @@ func TestRemoteAlphaESServiceTLSRenewLeavesNoTemporaryFiles(t *testing.T) {
 			if !strings.Contains(run.output, says) || strings.Contains(run.output, "; no TLS file was changed\n") != (installs == 0) {
 				t.Errorf("the renewal says %q, want %q and, only before the first install, that no TLS file was changed", run.output, says)
 			}
+			if failing == "install" {
+				folders, err := filepath.Glob(filepath.Join(run.fixture.backupRoot, "es-service-tls-renew-*"))
+				if err != nil || len(folders) != 1 || !strings.Contains(run.output, "("+folders[0]+" holds the files from before this run; when earlier runs ended like this, the folder of the first one holds the original files)\n") {
+					t.Errorf("the renewal says %q, want the name of its backup folder, %q (%v)", run.output, folders, err)
+				}
+			}
 			requireTemporaryFolderUsedAndEmpty(t, run.folder, run.log)
 		}
 		for n := 1; n <= scope.openssl; n++ {
@@ -406,6 +433,7 @@ func TestRemoteAlphaESServiceTLSRenewLeavesNoTemporaryFiles(t *testing.T) {
 			"backup material folder": "cannot make a backup folder in ",
 			"backup file folder":     "cannot back up ",
 			"backup description":     " is not complete; ",
+			"sync":                   " cannot be synced to disk; ",
 		} {
 			t.Run(scope.name+" renewal without the "+part, func(t *testing.T) {
 				t.Parallel()
@@ -446,12 +474,16 @@ func TestRemoteAlphaESServiceTLSRenewKeepsACopyOfWhatItReplaces(t *testing.T) {
 			{kind: "a link to nothing", says: "cannot back up KEY; no TLS file was changed\n"},
 			{kind: "a folder", says: "cannot back up KEY; no TLS file was changed\n"},
 			{kind: "in a folder that is a file", says: ": Not a directory\n"},
+			{kind: "in a closed folder", says: ": Permission denied\n"},
 			{kind: "not seen at first", failing: "hidden key", says: "cannot back up KEY: the copy is missing\n"},
 			{kind: "on a bad disk", failing: "key on a bad disk", says: "cannot back up KEY: Input/output error\n"},
 		} {
 			kind := tc.kind
 			t.Run(scope.name+", the server's key is "+kind, func(t *testing.T) {
 				t.Parallel()
+				if kind == "in a closed folder" && os.Geteuid() == 0 {
+					t.Skip("no folder is closed to root")
+				}
 				fixture := scope.setup(t, true)
 				key := fixture.serverKey(scope.name)
 				old := mustRead(t, key)
@@ -467,6 +499,9 @@ func TestRemoteAlphaESServiceTLSRenewKeepsACopyOfWhatItReplaces(t *testing.T) {
 					err = errors.Join(os.Remove(key), os.Mkdir(key, 0o755))
 				case "in a folder that is a file":
 					err = errors.Join(os.RemoveAll(filepath.Dir(key)), os.WriteFile(filepath.Dir(key), nil, 0o600))
+				case "in a closed folder":
+					err = os.Chmod(filepath.Dir(key), 0)
+					t.Cleanup(func() { os.Chmod(filepath.Dir(key), 0o700) })
 				}
 				if err != nil {
 					t.Fatal(err)
@@ -495,7 +530,8 @@ func TestRemoteAlphaESServiceTLSRenewKeepsACopyOfWhatItReplaces(t *testing.T) {
 				if now := mustRead(t, key); now == old || !strings.Contains(now, "PRIVATE KEY") {
 					t.Errorf("%s does not hold a new key", key)
 				}
-				items := jsonMap(t, readJSONFile(t, fixture.summary)["backup"])["items"].([]any)
+				backup := jsonMap(t, readJSONFile(t, fixture.summary)["backup"])
+				items, kept := backup["items"].([]any), 0
 				if len(items) != scope.backups {
 					t.Errorf("the summary names %d files, want %d", len(items), scope.backups)
 				}
@@ -506,6 +542,12 @@ func TestRemoteAlphaESServiceTLSRenewKeepsACopyOfWhatItReplaces(t *testing.T) {
 					if want := !missing; item["exists"] != want {
 						t.Errorf("the summary says %v about the copy of %v, want %v", item["exists"], item["path"], want)
 					}
+					if !missing {
+						kept++
+					}
+				}
+				if got, want := strings.Join(strings.Fields(run.synced), " "), fmt.Sprintf("-f -- %s %d", backup["path"], kept); got != want {
+					t.Errorf("synced to disk %q, want the folder with all copies, %q", got, want)
 				}
 				if kind != "a file" {
 					if len(copies) != 0 {
@@ -670,7 +712,7 @@ func TestRemoteAlphaTemporaryFolderDocs(t *testing.T) {
 	assertContainsAll(t, "docs on the tools' temporary folder",
 		compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
 		"- Status and renew remove the helper's private temporary folder when the helper ends, also when it fails or a signal such as Ctrl-C stops it.",
-		"It makes new keys only inside its private temporary folder, which it removes when it ends, also when it fails or a signal such as Ctrl-C stops it. It first copies every file that it replaces into a new backup folder, and makes no key and replaces no file when a copy or the backup's description cannot be written. A file that is not there needs no copy, and the renewal makes it; a file that it cannot look up, for example after a disk error, counts as one that it cannot copy. It stops at the first key, certificate or install that fails, before any service restart, and says whether a TLS file can have changed.",
+		"It makes new keys only inside its private temporary folder, which it removes when it ends, also when it fails or a signal such as Ctrl-C stops it. It first copies every file that it replaces into a new backup folder and syncs that folder to disk. It makes no key and replaces no file when a copy or the backup's description cannot be written, or when the sync fails. A file that is not there needs no copy, and the renewal makes it; a file that it cannot look up, for example after a disk error, counts as one that it cannot copy. It stops at the first key, certificate or install that fails, before any service restart, and says whether a TLS file can have changed. When several runs in a row stop while they put new files in place, the backup folder of the first one holds the original files.",
 		"It makes its summary in a private temporary folder, which it removes when it ends, also when it fails or a signal such as Ctrl-C stops it, and prints or writes the summary only once it has passed the check for secrets. The folder of `--summary-path` must first pass `remote_alpha_prepare_output_dir`, and the path must not name a folder.",
 	)
 }

@@ -70,32 +70,39 @@ func TestRemoteAlphaServiceFileCopiesMatch(t *testing.T) {
 			t.Errorf("%s holds a copy of remote_alpha_write_service_file but never calls it", path)
 		}
 	}
+	for _, path := range shellScripts(t) {
+		if strings.Contains(mustRead(t, path), "remote_alpha_write_service_file()") &&
+			path != remoteAlphaServiceFileDefinitionPath && !slices.Contains(remoteAlphaServiceFileCopies, path) {
+			t.Errorf("%s holds a copy of remote_alpha_write_service_file that is not listed in remoteAlphaServiceFileCopies", path)
+		}
+	}
+}
+
+// shellScripts are the .sh files below scripts, named from the repository's
+// root.
+func shellScripts(t *testing.T) []string {
+	t.Helper()
+	var paths []string
 	err := filepath.WalkDir(repoPath("scripts"), func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".sh") {
 			return err
 		}
 		rel, err := filepath.Rel(executionSubstrateRepoRoot, path)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if strings.Contains(mustRead(t, rel), "remote_alpha_write_service_file()") &&
-			rel != remoteAlphaServiceFileDefinitionPath && !slices.Contains(remoteAlphaServiceFileCopies, rel) {
-			t.Errorf("%s holds a copy of remote_alpha_write_service_file that is not listed in remoteAlphaServiceFileCopies", rel)
-		}
-		return nil
+		paths = append(paths, filepath.ToSlash(rel))
+		return err
 	})
 	if err != nil {
 		t.Fatalf("walk scripts: %v", err)
 	}
+	return paths
 }
 
-// TestRemoteAlphaServiceFileCallersGiveTheContentWhole allows the callers two
+// TestRemoteAlphaServiceFileCallersGiveTheContentWhole allows every script two
 // ways to give the function its content, both of which have all of it before the
 // function starts: a file, or a text that the shell holds.
 func TestRemoteAlphaServiceFileCallersGiveTheContentWhole(t *testing.T) {
 	call := regexp.MustCompile(`^\s*remote_alpha_write_service_file "\$\{\w+\}" "\$\{\w+\}" <(<<)?"\$\{\w+\}" \|\| return 1$`)
-	for _, path := range remoteAlphaServiceFileCopies {
+	for _, path := range shellScripts(t) {
 		for i, line := range strings.Split(mustRead(t, path), "\n") {
 			if !strings.Contains(line, "remote_alpha_write_service_file") || strings.HasPrefix(line, "#") || line == "remote_alpha_write_service_file() {" {
 				continue
@@ -130,6 +137,7 @@ func TestRemoteAlphaServiceFileDocs(t *testing.T) {
 		"The helper writes the config and the three TLS files "+link,
 		"The helper writes the config, which holds EGS's signer, and the three TLS files "+link,
 		"The helper writes the config and the nine TLS files "+link+" Its copies of `es.json`, the one in the backup directory included, are `root:root` mode `0600` from the start.",
+		"and rollback notes for restoring the pre-apply ES config/TLS posture. The helper syncs that directory to disk before it goes on, and stops when it cannot.",
 	)
 }
 

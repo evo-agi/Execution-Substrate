@@ -1788,7 +1788,8 @@ covering the pre-apply source TLS path, size, owner, group, mode, and sha256
 for each current ES TLS/dependency input path, whether the `es` prep user and
 group existed before apply, the current `es.service` `User`, `Group`,
 `ActiveState`, and `SubState`, and rollback notes for restoring the pre-apply
-ES config/TLS posture.
+ES config/TLS posture. The helper syncs that directory to disk before it goes
+on, and stops when it cannot.
 
 If the target host already has an `es` user/group, the helper must prove that
 the pre-existing prep account is still acceptably narrow for this slice before
