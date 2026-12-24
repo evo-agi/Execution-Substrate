@@ -139,10 +139,13 @@ func TestRemoteAlphaServiceFileDocs(t *testing.T) {
 
 	migration := compactDocSection(t, mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"), "### Remote Vault service-user migration", "The Vault health check asks the URL")
 	assertContainsAll(t, "docs on Vault's files", migration,
+		"Apply opens every path without following links, checks all of them before changing any, takes a config or TLS file's directory to `root:<vault group>` before the file, changes only regular files with one link, and refuses anything else with a summary that says whether a path had already changed.",
 		"It installs the drop-in, lets systemd load it and stops Vault. Then it checks all paths again, changes them, and restarts Vault.",
 		"Once the unit runs as the Vault user, or the drop-in of an earlier apply is there, a process of that account may have moved or renamed entries in the directories it owns, so the plan and the apply also refuse a config or TLS file that vault cannot read now, and the apply refuses a storage entry vault does not own, instead of opening either up to vault",
+		"Before that, those files are root's by design and the apply hands them over.",
 		"`Current invariant`: Vault as the Vault user cannot use a storage file that belongs to another account.",
 		"So when the storage directory has the owner and mode that an apply gives it (`0750`), the plan has the blocker `storage_access` for such files, and the apply changes nothing. After the restart the apply looks once more, and fails when there is one.",
+		"The messages give the number of the files, the command that lists them, and the commands that stop Vault and hand them over; the summary is open to every account, and the names of files in the storage can be the names of secrets.",
 		"that Vault's main process runs as the dedicated account with umask `0027` (`vault_process`), and that every file in a local storage path belongs to that account (`vault_storage`).",
 	)
 
