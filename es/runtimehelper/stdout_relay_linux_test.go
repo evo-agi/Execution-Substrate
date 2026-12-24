@@ -227,6 +227,33 @@ func TestRelaySleepsUntilThereIsOutput(t *testing.T) {
 	}
 }
 
+// A signal can end poll(2), and pieces that the supervisor then overlooks could
+// keep it waiting. Here a file limit of zero makes poll(2) fail.
+func TestRelayLooksAgainWhenItCannotLookIntoThePipe(t *testing.T) {
+	var pipe [2]int
+	if err := unix.Pipe2(pipe[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = unix.Close(pipe[0]), unix.Close(pipe[1]) }()
+	if holdsPieces(pipe[0]) {
+		t.Fatal("an empty pipe holds something")
+	}
+	var limit unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: 0, Max: limit.Max}); err != nil {
+		t.Fatal(err)
+	}
+	looksAgain := holdsPieces(pipe[0])
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if !looksAgain {
+		t.Fatal("the supervisor takes a failed look for an empty pipe")
+	}
+}
+
 func TestRelayKeepsItsOwnPipeToItself(t *testing.T) {
 	relay, _ := relayTo(t)
 	own := relay.output.(*splicedOutput).own
