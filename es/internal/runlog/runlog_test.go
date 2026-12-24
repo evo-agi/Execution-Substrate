@@ -50,6 +50,62 @@ func TestCompleteTellsALossFromWhatDockerChanges(t *testing.T) {
 	}
 }
 
+// Docker keeps a last line without a line break until the container ends, and
+// passes on 16 KiB of it at a time.
+func TestCopiedBeforeTheEndLeavesOutWhatDockerKeeps(t *testing.T) {
+	const part = 16 << 10
+	x := func(count int) string { return strings.Repeat("x", count) }
+	for _, test := range []struct {
+		name    string
+		printed string
+		log     string
+		copied  bool
+	}{
+		{"nothing", "", "", true},
+		{"everything", "one\ntwo\n", "one\ntwo\n", true},
+		{"a byte that is not UTF-8", "a\xffb\ntwo", "a\ufffdb\n", true},
+		{"the last line is missing", "one\ntwo\n", "one\n", false},
+		{"the last line is there without its line break", "one\ntwo\n", "one\ntwo", false},
+		{"characters without an ASCII byte are missing", "one\n東京\n", "one\n\n", false},
+		{"the unfinished last line is missing", "one\ntwo", "one\n", true},
+		{"the unfinished last line is there", "one\ntwo", "one\ntwo", true},
+		{"the only line is unfinished and missing", "one", "", true},
+		{"a line is missing before the unfinished one", "one\ntwo\nthree", "one\n", false},
+		{"another line of the same length before the unfinished one", "one\ntwo", "six\n", false},
+		{"everything is missing, with an unfinished last line", "one\ntwo", "", false},
+		{"less than a part is missing", "one\n" + x(part-1), "one\n", true},
+		{"a full part is missing", "one\n" + x(part), "one\n", false},
+		{"a full part is there", "one\n" + x(part), "one\n" + x(part), true},
+		{"the last of three parts is missing", "one\n" + x(3*part+1), "one\n" + x(2*part), false},
+		{"the rest after three parts is missing", "one\n" + x(3*part+1), "one\n" + x(3*part), true},
+		{"a finished line of many parts misses its rest", x(3*part+1) + "\n", x(3 * part), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, size := range []int{1, 7, part, len(test.printed) + 1} {
+				if got := tallyInPieces(t, test.printed, size).CopiedBeforeTheEnd(tallyOf(test.log)); got != test.copied {
+					t.Errorf("printed in pieces of %d: copied = %t, want %t", size, got, test.copied)
+				}
+				if got := tallyOf(test.printed).CopiedBeforeTheEnd(tallyInPieces(t, test.log, size)); got != test.copied {
+					t.Errorf("read in pieces of %d: copied = %t, want %t", size, got, test.copied)
+				}
+			}
+		})
+	}
+}
+
+func tallyInPieces(t *testing.T, output string, size int) *Tally {
+	t.Helper()
+	tally := NewTally()
+	for output != "" {
+		piece := output[:min(size, len(output))]
+		output = output[len(piece):]
+		if count, err := tally.Write([]byte(piece)); count != len(piece) || err != nil {
+			t.Fatalf("write: %d, %v", count, err)
+		}
+	}
+	return tally
+}
+
 // The supervisor and ES read the same output in other pieces.
 func TestTallyDoesNotDependOnThePieces(t *testing.T) {
 	const output = "one\n東京\xff two\x00\x7f\x80\nthree€"
@@ -61,15 +117,7 @@ func TestTallyDoesNotDependOnThePieces(t *testing.T) {
 		t.Fatalf("ASCII digest %s, want %s", want.ASCIISHA256, ascii)
 	}
 	for size := 1; size < len(output); size++ {
-		tally := NewTally()
-		for rest := output; rest != ""; {
-			piece := rest[:min(size, len(rest))]
-			rest = rest[len(piece):]
-			if count, err := tally.Write([]byte(piece)); count != len(piece) || err != nil {
-				t.Fatalf("write: %d, %v", count, err)
-			}
-		}
-		if got := NewRecord("run-1", "allocation-1", tally); got != want {
+		if got := NewRecord("run-1", "allocation-1", tallyInPieces(t, output, size)); got != want {
 			t.Fatalf("in pieces of %d: %+v, want %+v", size, got, want)
 		}
 	}

@@ -6441,7 +6441,10 @@ The required operator flow for this binary-deployment surface is:
    `es.json` no longer lets apply probe the restarted ES, both are blockers
    too, never a pass that was not observed. Either way the installed
    binaries stay in place, and the summary holds the backup path and
-   rollback notes. `scripts/remote_alpha_deploy_es_binaries_test.go` holds
+   rollback notes. After a `drop-retired-settings` the way back starts with
+   its `restore --backup-dir <dir>` ("The retired settings" below), because
+   the old ES does not start on the new `es.json`, and the rollback notes say
+   so first. `scripts/remote_alpha_deploy_es_binaries_test.go` holds
    the wait, the tool's own 60-second limit, each kind of answer ES's rule
    refuses, the order of the calls, the blockers, and the refusal of a
    test's wait over 60 seconds before anything is installed.
