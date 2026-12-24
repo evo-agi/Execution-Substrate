@@ -195,3 +195,11 @@ func TestTheFileSystemCheckReadsTheRealFileSystem(t *testing.T) {
 		t.Fatalf("%s, on %s: %v", refused, read.name, err)
 	}
 }
+
+func TestCheckFileSystemOfAnUnreadablePathIsUnavailable(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	err := checkFileSystem(missing, "x")
+	if !errors.Is(err, ErrUnavailable) || !strings.HasPrefix(err.Error(), "the installation database could not be read or written: read the file system of "+missing+": ") {
+		t.Fatalf("checkFileSystem of a missing path: %v, want ErrUnavailable naming the path", err)
+	}
+}

@@ -2,6 +2,7 @@ package admission
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -303,7 +304,7 @@ func (l executionPackageLayout) runtimeMountSpecs(inputs resolvedRuntimeMountInp
 	return mounts
 }
 
-func materializeExecutionInputs(custody *stagingCustody, run resolvedRunProjection, material resolvedExecutionMaterial) (stagedExecutionInputs, *Error) {
+func materializeExecutionInputs(ctx context.Context, custody *stagingCustody, run resolvedRunProjection, material resolvedExecutionMaterial) (stagedExecutionInputs, *Error) {
 	stage := stagedExecutionInputs{layout: run.layout}
 	if err := stage.layout.stagePayload(custody, material.payloadBytes); err != nil {
 		return stagedExecutionInputs{}, &Error{Status: http.StatusInternalServerError, Code: codeSubmissionFailed, Message: "stage artifact payload failed"}
@@ -311,7 +312,7 @@ func materializeExecutionInputs(custody *stagingCustody, run resolvedRunProjecti
 	if err := stage.layout.stageCapturedRuntimeSupportBinary(custody, material.runtimeSupportBytes); err != nil {
 		return stagedExecutionInputs{}, &Error{Status: http.StatusInternalServerError, Code: codeSubmissionFailed, Message: "stage artifact payload failed"}
 	}
-	mounts, mountErr := materializeValidatedRuntimeMounts(custody, stage.layout, run.mounts, material.mounts)
+	mounts, mountErr := materializeValidatedRuntimeMounts(ctx, custody, stage.layout, run.mounts, material.mounts)
 	if mountErr != nil {
 		return stagedExecutionInputs{}, mountErr
 	}

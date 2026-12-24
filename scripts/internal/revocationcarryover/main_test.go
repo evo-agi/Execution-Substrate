@@ -569,6 +569,18 @@ func TestReportsARevokedDigestNoRegistryHolds(t *testing.T) {
 		`not carried over: resolve each "not found" and "refused" line (see the Revoke runbook), add each "to add" digest, and run this again`,
 	)
 
+	// A digest to add beside a refused one asks for both.
+	f.revoke(operatorV1Digest)
+	code, out, _ = f.run("-allow-lapse", notRevoked)
+	if code != 1 {
+		t.Fatalf("a digest to add beside a refusal: exit %d, want 1:\n%s", code, out)
+	}
+	requireLines(t, out,
+		"to add: "+operatorV2Digest+" (carries over "+operatorV1Digest+", publisher "+operatorPrincipal+", registry current)",
+		"refused: -allow-lapse "+notRevoked+": not a revoked artifact digest that no registry holds",
+		`not carried over: resolve each "not found" and "refused" line (see the Revoke runbook), add each "to add" digest, and run this again`,
+	)
+
 	if code, _, errOut := f.run("-allow-lapse", "sha256:ABC"); code != 2 || !strings.Contains(errOut, "is not sha256: and 64 lower-case hex characters") {
 		t.Fatalf("a malformed -allow-lapse: exit %d, stderr %q, want 2", code, errOut)
 	}
@@ -770,7 +782,14 @@ func TestUsageNamesTheDefaultHostPaths(t *testing.T) {
 // main exits with run's status.
 func TestMainPassesItsArgumentsToRun(t *testing.T) {
 	if os.Getenv("REVOCATIONCARRYOVER_MAIN_CHILD") != "" {
-		os.Args = append([]string{"revocationcarryover"}, strings.Split(os.Getenv("REVOCATIONCARRYOVER_MAIN_ARGS"), "\x00")...)
+		if systemctl := os.Getenv("REVOCATIONCARRYOVER_SYSTEMCTL"); systemctl != "" {
+			systemctlPath = systemctl
+		}
+		var args []string
+		if err := json.Unmarshal([]byte(os.Getenv("REVOCATIONCARRYOVER_MAIN_ARGS")), &args); err != nil {
+			t.Fatal(err)
+		}
+		os.Args = append([]string{"revocationcarryover"}, args...)
 		main()
 		return
 	}
@@ -778,21 +797,42 @@ func TestMainPassesItsArgumentsToRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	command := exec.Command(executable, "-test.run=^TestMainPassesItsArgumentsToRun$")
-	command.Dir = t.TempDir()
-	command.Env = append(os.Environ(),
-		"REVOCATIONCARRYOVER_MAIN_CHILD=1",
-		"REVOCATIONCARRYOVER_MAIN_ARGS=-h")
-	var stdout, stderr bytes.Buffer
-	command.Stdout, command.Stderr = &stdout, &stderr
-	err = command.Run()
-	exit, ok := err.(*exec.ExitError)
-	if !ok || exit.ExitCode() != 2 {
-		t.Fatalf("main -h: %v, want exit status 2; stderr: %s", err, stderr.String())
+	runMain := func(args []string, env ...string) (int, string, string) {
+		t.Helper()
+		encoded, err := json.Marshal(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		command := exec.Command(executable, "-test.run=^TestMainPassesItsArgumentsToRun$")
+		command.Dir = t.TempDir()
+		command.Env = append(os.Environ(),
+			"REVOCATIONCARRYOVER_MAIN_CHILD=1",
+			"REVOCATIONCARRYOVER_MAIN_ARGS="+string(encoded))
+		command.Env = append(command.Env, env...)
+		var stdout, stderr bytes.Buffer
+		command.Stdout, command.Stderr = &stdout, &stderr
+		err = command.Run()
+		exit, ok := err.(*exec.ExitError)
+		if !ok {
+			t.Fatalf("main %v: %v, want an exit status; stderr: %s", args, err, stderr.String())
+		}
+		return exit.ExitCode(), stdout.String(), stderr.String()
 	}
-	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "Usage of revocationcarryover") || !strings.Contains(stderr.String(), "-egs-config") {
-		t.Fatalf("main -h: stdout %q, stderr %q; want the command's usage on stderr", stdout.String(), stderr.String())
+	code, stdout, stderr := runMain([]string{"-h"})
+	if code != 2 || stdout != "" || !strings.Contains(stderr, "Usage of revocationcarryover") || !strings.Contains(stderr, "-egs-config") {
+		t.Fatalf("main -h: exit %d, stdout %q, stderr %q; want exit 2 and the command's usage on stderr", code, stdout, stderr)
 	}
+
+	f := newFixture(t)
+	f.revoke(operatorV1Digest, unknownDigest)
+	code, stdout, stderr = runMain(f.args(), "REVOCATIONCARRYOVER_SYSTEMCTL="+systemctlPath)
+	if code != 1 || stderr != "" {
+		t.Fatalf("main on a host with work left: exit %d, stderr %q, want 1 and nothing on stderr", code, stderr)
+	}
+	requireLines(t, stdout,
+		"to add: "+operatorV2Digest+" (carries over "+operatorV1Digest+", publisher "+operatorPrincipal+", registry current)",
+		"not found: "+unknownDigest+" is in no registry index read, so no claims schema v2 digest can be derived for it",
+	)
 }
 
 func mustRead(t *testing.T, path string) []byte {

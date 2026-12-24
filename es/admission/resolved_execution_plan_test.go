@@ -388,7 +388,7 @@ func TestResolvedExecutionMaterialOwnsBytesBeforeHostMaterialization(t *testing.
 		t.Fatal("claim staging custody failed")
 	}
 	defer custody.close()
-	stage, err := materializeExecutionInputs(custody, run, material)
+	stage, err := materializeExecutionInputs(context.Background(), custody, run, material)
 	if err != nil {
 		t.Fatal("materialize captured execution inputs failed")
 	}
@@ -668,7 +668,7 @@ func TestRuntimeSupportMaterialIdentityMatchesCapturedBytes(t *testing.T) {
 		t.Fatal("claim staging custody failed")
 	}
 	defer custody.close()
-	stage, stageErr := materializeExecutionInputs(custody, run, material)
+	stage, stageErr := materializeExecutionInputs(context.Background(), custody, run, material)
 	if stageErr != nil {
 		t.Fatal("captured runtime-support materialization failed")
 	}
@@ -1475,6 +1475,70 @@ func TestDefaultProfileLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
 		actualPretty, _ := json.MarshalIndent(actualHandoff, "", "  ")
 		expectedPretty, _ := json.MarshalIndent(expandedHandoff, "", "  ")
 		t.Fatalf("literal authority handoff changed: %v\nactual:\n%s\nexpected:\n%s", compareErr, actualPretty, expectedPretty)
+	}
+}
+
+// The whole Nomad job of a run with a network is the literal job of a run
+// without one, except for its network mode. Only a run with a network can hold
+// a named identity, so this is the test that keeps such a run from getting a
+// right that a run without a network does not have.
+func TestDefaultProfileNomadJobWithANetworkDiffersOnlyInTheNetwork(t *testing.T) {
+	fixture := newPreparedArtifactFixture(t)
+	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	})
+	fixture = fixture.withPayload(t, policyPayload)
+	if !fixture.evidence.Claims.Admission.Execution.Access.NetworkAccess {
+		t.Fatal("the fixture's evidence no longer requests the network")
+	}
+	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
+	request := fixture.prepareRequest()
+	request.Mode = ""
+	request.TimeoutSeconds = 0
+	request.Resources = nil
+	request.Invocation.Argv = []string{}
+	request.Invocation.Env = map[string]string{}
+	request.Invocation.Mounts = []RuntimeMount{}
+	request.Invocation.Annotations = map[string]string{}
+	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
+	var submittedBody []byte
+	service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var readErr error
+		if submittedBody, readErr = io.ReadAll(r.Body); readErr != nil {
+			t.Error(readErr)
+		}
+		_, _ = w.Write([]byte(`{"EvalID":"eval-network"}`))
+	}))
+	result, submitErr := service.Submit(testCallerContext(), request)
+	if submitErr != nil {
+		t.Fatalf("submit of a run with a network failed: %+v", submitErr)
+	}
+
+	var actualJob, literalJob any
+	if err := json.Unmarshal(submittedBody, &actualJob); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(planDefaultNomadJobGolden), &literalJob); err != nil {
+		t.Fatal(err)
+	}
+	stagingInfo, err := os.Stat(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagingStat, ok := stagingInfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("golden fixture did not expose native owner metadata")
+	}
+	values := planDefaultGoldenTokenValues(result.RunID, stagingRoot, service.cfg.Execution.SPIREWorkloadAPISocketPath, int(stagingStat.Uid), int(stagingStat.Gid))
+	wantJob, err := expandPlanExpectedGolden(literalJob, planDefaultNomadJobTokenLedger, values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := planSetJSONPointer(wantJob, "/Job/TaskGroups/0/Tasks/0/Config/network_mode", "bridge"); err != nil {
+		t.Fatal(err)
+	}
+	if err := planCompareCompleteGolden(actualJob, wantJob); err != nil {
+		t.Fatalf("the Nomad job of a run with a network differs in more than its network mode: %v", err)
 	}
 }
 
