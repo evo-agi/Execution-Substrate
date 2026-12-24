@@ -1381,7 +1381,12 @@ func (s *scriptedClaimStore) compareAndSwapClaim(ctx context.Context, cmd compar
 	}
 	return s.claimStore.compareAndSwapClaim(ctx, cmd)
 }
-func expectedEstablishOperation(t *testing.T, mutation durableMutationRef, initial durablePhaseTag, expiresAt optionalClaimTime) durableLatestOperationDescriptor {
+func expectedEstablishOperation(
+	t *testing.T,
+	mutation durableMutationRef,
+	initial durablePhaseTag,
+	expiresAt optionalClaimTime,
+) durableLatestOperationDescriptor {
 	t.Helper()
 	tag := initial
 	if tag == 0 {
@@ -1400,7 +1405,8 @@ func expectedEstablishOperation(t *testing.T, mutation durableMutationRef, initi
 	return operation
 }
 func TestDurableServiceConstructionRequiresStore(t *testing.T) {
-	if service, err := newDurableClaimService(nil, fixedClaimClock{}); service != nil || !errors.Is(err, errClaimStoreInternal) {
+	service, err := newDurableClaimService(nil, fixedClaimClock{})
+	if service != nil || !errors.Is(err, errClaimStoreInternal) {
 		t.Fatalf("nil store constructor: service=%v err=%v", service, err)
 	}
 }
@@ -1423,7 +1429,10 @@ func TestDurableServiceEstablishPhaseDescriptorExpiryAndLoadedReplay(t *testing.
 	if err != nil {
 		t.Fatalf("establish replay: %v", err)
 	}
-	if replayed.kind != durableClaimOutcomeExactReplay || !replayed.hasRecord || replayed.observationKind != KindExactReplay || replayed.underlyingReplayKind != KindPendingBeforeAssignment {
+	if replayed.kind != durableClaimOutcomeExactReplay ||
+		!replayed.hasRecord ||
+		replayed.observationKind != KindExactReplay ||
+		replayed.underlyingReplayKind != KindPendingBeforeAssignment {
 		t.Fatalf("establish replay outcome = %+v", replayed)
 	}
 	if !replayed.record.equal(created.record) || !replayed.record.lastMutation.equal(f.mutation) {
@@ -1476,10 +1485,13 @@ func TestDurableServiceEstablishPhaseDescriptorExpiryAndLoadedReplay(t *testing.
 	invalidFixture.submitKey = mustPrivateSubmitKeyRef(t, []byte("private-invalid-initial-key"))
 	invalidFixture.claim = mustPrivateClaimID(t, invalidFixture.caller, invalidFixture.submitKey)
 	beforeRecords := len(store.records)
-	if _, err := service.establishOrLoadClaim(context.Background(), establishClaimRequest{
-		claim: invalidFixture.claim, plan: invalidFixture.plan, mutation: mustPrivateMutationRef(t, []byte("private-invalid-initial-mutation")),
+	_, err = service.establishOrLoadClaim(context.Background(), establishClaimRequest{
+		claim:        invalidFixture.claim,
+		plan:         invalidFixture.plan,
+		mutation:     mustPrivateMutationRef(t, []byte("private-invalid-initial-mutation")),
 		initialPhase: durablePhaseAccepted,
-	}); !errors.Is(err, errInvalidDurableRecord) {
+	})
+	if !errors.Is(err, errInvalidDurableRecord) {
 		t.Fatalf("invalid initial phase error = %v", err)
 	}
 	if len(store.records) != beforeRecords {
@@ -1529,7 +1541,13 @@ func TestDurableServiceStoreErrorReloadAndCASOutcomes(t *testing.T) {
 	}
 	initial := mustPrivateRecord(t, mustPrivatePendingBefore(t, f), f)
 	assign := func(t *testing.T, service *durableClaimService, revision claimRevision) (durableClaimOutcome, error) {
-		return service.assignRun(context.Background(), assignRunRequest{claim: f.claim, binding: f.binding, expectedRevision: revision, run: f.run, mutation: f.nextMut})
+		return service.assignRun(context.Background(), assignRunRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: revision,
+			run:              f.run,
+			mutation:         f.nextMut,
+		})
 	}
 	t.Run("establish commit unknown reloads committed claim", func(t *testing.T) {
 		base := newMemoryClaimStore()
@@ -1625,7 +1643,14 @@ func TestDurableServiceStoreErrorReloadAndCASOutcomes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("conflict loser phase: %v", err)
 			}
-			winner, err := newDurableClaimRecord(newDurableClaimRecordInput{phase: phase, revision: cmd.next.revision, createdAt: f.now, updatedAt: f.now, retention: activeDurableRetention(), latestOperation: cmd.next.latestOperation})
+			winner, err := newDurableClaimRecord(newDurableClaimRecordInput{
+				phase:           phase,
+				revision:        cmd.next.revision,
+				createdAt:       f.now,
+				updatedAt:       f.now,
+				retention:       activeDurableRetention(),
+				latestOperation: cmd.next.latestOperation,
+			})
 			if err != nil {
 				t.Fatalf("conflict loser record: %v", err)
 			}
@@ -1633,7 +1658,13 @@ func TestDurableServiceStoreErrorReloadAndCASOutcomes(t *testing.T) {
 		}}
 		service := mustDurableService(t, store, fixedClaimClock{now: f.now})
 		created := mustServiceEstablish(t, service, f)
-		outcome, err := service.assignRun(context.Background(), assignRunRequest{claim: f.claim, binding: f.binding, expectedRevision: created.record.revision, run: f.run, mutation: f.nextMut})
+		outcome, err := service.assignRun(context.Background(), assignRunRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: created.record.revision,
+			run:              f.run,
+			mutation:         f.nextMut,
+		})
 		check(t, outcome, err, nil, durableClaimOutcomeConflict, false)
 	})
 	t.Run("CAS loser different mutation is stale", func(t *testing.T) {
@@ -1650,7 +1681,13 @@ func TestDurableServiceStoreErrorReloadAndCASOutcomes(t *testing.T) {
 		}}
 		service := mustDurableService(t, store, fixedClaimClock{now: f.now})
 		created := mustServiceEstablish(t, service, f)
-		outcome, err := service.assignRun(context.Background(), assignRunRequest{claim: f.claim, binding: f.binding, expectedRevision: created.record.revision, run: f.run, mutation: f.nextMut})
+		outcome, err := service.assignRun(context.Background(), assignRunRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: created.record.revision,
+			run:              f.run,
+			mutation:         f.nextMut,
+		})
 		check(t, outcome, err, nil, durableClaimOutcomeStale, true)
 	})
 	t.Run("mutate commit unknown reload missing reports unavailable", func(t *testing.T) {
@@ -1728,15 +1765,36 @@ func TestDurableServiceStoreErrorReloadAndCASOutcomes(t *testing.T) {
 		service := mustDurableService(t, newMemoryClaimStore(), fixedClaimClock{now: f.now})
 		created := mustServiceEstablish(t, service, f)
 		assigned := mustServiceAssign(t, service, f, created.record.revision)
-		outcome, err := service.recordProviderCallObservation(context.Background(), recordProviderCallObservationRequest{claim: f.claim, binding: f.binding, expectedRevision: assigned.record.revision, run: RunRef{}, kind: durableProviderObservationPending, observation: f.observation, mutation: mustPrivateMutationRef(t, []byte("private-zero-run-observation"))})
+		outcome, err := service.recordProviderCallObservation(context.Background(), recordProviderCallObservationRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: assigned.record.revision,
+			run:              RunRef{},
+			kind:             durableProviderObservationPending,
+			observation:      f.observation,
+			mutation:         mustPrivateMutationRef(t, []byte("private-zero-run-observation")),
+		})
 		check(t, outcome, err, ErrInvalidPhase, durableClaimOutcomeInvalid, false)
 	})
 	t.Run("accept and reject without dispatch are invalid record", func(t *testing.T) {
 		service := mustDurableService(t, newMemoryClaimStore(), fixedClaimClock{now: f.now})
 		created := mustServiceEstablish(t, service, f)
-		accepted, err := service.acceptWithReceipt(context.Background(), acceptWithReceiptRequest{claim: f.claim, binding: f.binding, expectedRevision: created.record.revision, receipt: f.receipt, accepted: f.observation, mutation: mustPrivateMutationRef(t, []byte("private-accept-before-dispatch"))})
+		accepted, err := service.acceptWithReceipt(context.Background(), acceptWithReceiptRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: created.record.revision,
+			receipt:          f.receipt,
+			accepted:         f.observation,
+			mutation:         mustPrivateMutationRef(t, []byte("private-accept-before-dispatch")),
+		})
 		check(t, accepted, err, errInvalidDurableRecord, durableClaimOutcomeInvalid, false)
-		rejected, err := service.recordProvablyNotAccepted(context.Background(), recordProvablyNotAcceptedRequest{claim: f.claim, binding: f.binding, expectedRevision: created.record.revision, notAccepted: f.observation, mutation: mustPrivateMutationRef(t, []byte("private-reject-before-dispatch"))})
+		rejected, err := service.recordProvablyNotAccepted(context.Background(), recordProvablyNotAcceptedRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: created.record.revision,
+			notAccepted:      f.observation,
+			mutation:         mustPrivateMutationRef(t, []byte("private-reject-before-dispatch")),
+		})
 		check(t, rejected, err, errInvalidDurableRecord, durableClaimOutcomeInvalid, false)
 	})
 	t.Run("accept and reject after terminal decision return candidate phase error", func(t *testing.T) {
@@ -1745,13 +1803,33 @@ func TestDurableServiceStoreErrorReloadAndCASOutcomes(t *testing.T) {
 		assigned := mustServiceAssign(t, service, f, created.record.revision)
 		intent := mustServiceIntent(t, service, f, assigned.record.revision)
 		dispatch := mustServiceDispatch(t, service, f, intent.record.revision)
-		accepted, err := service.acceptWithReceipt(context.Background(), acceptWithReceiptRequest{claim: f.claim, binding: f.binding, expectedRevision: dispatch.record.revision, receipt: f.receipt, accepted: f.observation, mutation: mustPrivateMutationRef(t, []byte("private-accept-terminal"))})
+		accepted, err := service.acceptWithReceipt(context.Background(), acceptWithReceiptRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: dispatch.record.revision,
+			receipt:          f.receipt,
+			accepted:         f.observation,
+			mutation:         mustPrivateMutationRef(t, []byte("private-accept-terminal")),
+		})
 		if err != nil || accepted.kind != durableClaimOutcomeAccepted {
 			t.Fatalf("accept terminal precondition outcome=%+v err=%v", accepted, err)
 		}
-		again, err := service.acceptWithReceipt(context.Background(), acceptWithReceiptRequest{claim: f.claim, binding: f.binding, expectedRevision: accepted.record.revision, receipt: f.receipt, accepted: f.observation, mutation: mustPrivateMutationRef(t, []byte("private-accept-after-accepted"))})
+		again, err := service.acceptWithReceipt(context.Background(), acceptWithReceiptRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: accepted.record.revision,
+			receipt:          f.receipt,
+			accepted:         f.observation,
+			mutation:         mustPrivateMutationRef(t, []byte("private-accept-after-accepted")),
+		})
 		check(t, again, err, ErrInvalidProviderOutcomeCandidatePhase, durableClaimOutcomeInvalid, false)
-		reject, err := service.recordProvablyNotAccepted(context.Background(), recordProvablyNotAcceptedRequest{claim: f.claim, binding: f.binding, expectedRevision: accepted.record.revision, notAccepted: f.observation, mutation: mustPrivateMutationRef(t, []byte("private-reject-after-accepted"))})
+		reject, err := service.recordProvablyNotAccepted(context.Background(), recordProvablyNotAcceptedRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: accepted.record.revision,
+			notAccepted:      f.observation,
+			mutation:         mustPrivateMutationRef(t, []byte("private-reject-after-accepted")),
+		})
 		check(t, reject, err, ErrInvalidProviderOutcomeCandidatePhase, durableClaimOutcomeInvalid, false)
 	})
 	t.Run("nil operation input builder is refused without apply or CAS", func(t *testing.T) {
@@ -1759,10 +1837,17 @@ func TestDurableServiceStoreErrorReloadAndCASOutcomes(t *testing.T) {
 		service := mustDurableService(t, store, fixedClaimClock{now: f.now})
 		created := mustServiceEstablish(t, service, f)
 		casBefore, applied := store.compareAndSwapCount(), false
-		outcome, err := service.mutate(context.Background(), mutationRequest{claim: f.claim, binding: f.binding, expectedRevision: created.record.revision, mutation: f.nextMut, operationKind: durableOperationAssignRun, successKind: durableClaimOutcomeAssigned, apply: func(record durableClaimRecord, _ time.Time, _ durableLatestOperationDescriptor) (durableClaimRecord, error) {
-			applied = true
-			return record, nil
-		}})
+		outcome, err := service.mutate(context.Background(), mutationRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: created.record.revision,
+			mutation:         f.nextMut,
+			operationKind:    durableOperationAssignRun,
+			successKind:      durableClaimOutcomeAssigned,
+			apply: func(record durableClaimRecord, _ time.Time, _ durableLatestOperationDescriptor) (durableClaimRecord, error) {
+				applied = true
+				return record, nil
+			}})
 		check(t, outcome, err, errInvalidDurableOperationInputBinding, durableClaimOutcomeInvalid, false)
 		if applied || store.compareAndSwapCount() != casBefore {
 			t.Fatalf("nil operation input applied=%t cas=%d", applied, store.compareAndSwapCount())
@@ -1794,51 +1879,112 @@ func prepareServiceDispatch(t *testing.T, service *durableClaimService, f durabl
 }
 func callServiceAssign(run func(durableFixture) RunRef) serviceMutationCall {
 	return func(_ *testing.T, service *durableClaimService, f durableFixture, mutation durableMutationRef, revision claimRevision) (durableClaimOutcome, error) {
-		return service.assignRun(context.Background(), assignRunRequest{claim: f.claim, binding: f.binding, expectedRevision: revision, mutation: mutation, run: run(f)})
+		return service.assignRun(context.Background(), assignRunRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: revision,
+			mutation:         mutation,
+			run:              run(f),
+		})
 	}
 }
 func callServiceIntent(fact func(durableFixture) durableFactRef) serviceMutationCall {
 	return func(_ *testing.T, service *durableClaimService, f durableFixture, mutation durableMutationRef, revision claimRevision) (durableClaimOutcome, error) {
-		return service.recordProviderEffectIntent(context.Background(), recordProviderEffectIntentRequest{claim: f.claim, binding: f.binding, expectedRevision: revision, mutation: mutation, intent: fact(f)})
+		return service.recordProviderEffectIntent(context.Background(), recordProviderEffectIntentRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: revision,
+			mutation:         mutation,
+			intent:           fact(f),
+		})
 	}
 }
 func callServiceStaging(fact func(durableFixture) durableFactRef) serviceMutationCall {
 	return func(_ *testing.T, service *durableClaimService, f durableFixture, mutation durableMutationRef, revision claimRevision) (durableClaimOutcome, error) {
-		return service.recordStagingEvidence(context.Background(), recordStagingEvidenceRequest{claim: f.claim, binding: f.binding, expectedRevision: revision, mutation: mutation, staging: fact(f)})
+		return service.recordStagingEvidence(context.Background(), recordStagingEvidenceRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: revision,
+			mutation:         mutation,
+			staging:          fact(f),
+		})
 	}
 }
 func callServiceDispatch(fact func(durableFixture) durableFactRef) serviceMutationCall {
 	return func(_ *testing.T, service *durableClaimService, f durableFixture, mutation durableMutationRef, revision claimRevision) (durableClaimOutcome, error) {
-		return service.recordProviderDispatchAttempt(context.Background(), recordProviderDispatchAttemptRequest{claim: f.claim, binding: f.binding, expectedRevision: revision, mutation: mutation, dispatch: fact(f)})
+		return service.recordProviderDispatchAttempt(context.Background(), recordProviderDispatchAttemptRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: revision,
+			mutation:         mutation,
+			dispatch:         fact(f),
+		})
 	}
 }
 func callServiceProvider(run func(durableFixture) RunRef, kind durableProviderObservationKind, fact func(durableFixture) durableFactRef) serviceMutationCall {
 	return func(_ *testing.T, service *durableClaimService, f durableFixture, mutation durableMutationRef, revision claimRevision) (durableClaimOutcome, error) {
-		return service.recordProviderCallObservation(context.Background(), recordProviderCallObservationRequest{claim: f.claim, binding: f.binding, expectedRevision: revision, mutation: mutation, run: run(f), kind: kind, observation: fact(f)})
+		return service.recordProviderCallObservation(context.Background(), recordProviderCallObservationRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: revision,
+			mutation:         mutation,
+			run:              run(f),
+			kind:             kind,
+			observation:      fact(f),
+		})
 	}
 }
 func callServiceReconciliation(run func(durableFixture) RunRef, kind durableReconciliationKind, fact func(durableFixture) durableFactRef) serviceMutationCall {
 	return func(_ *testing.T, service *durableClaimService, f durableFixture, mutation durableMutationRef, revision claimRevision) (durableClaimOutcome, error) {
-		return service.recordReconciliationEvidence(context.Background(), recordReconciliationEvidenceRequest{claim: f.claim, binding: f.binding, expectedRevision: revision, mutation: mutation, run: run(f), kind: kind, reconciliation: fact(f)})
+		return service.recordReconciliationEvidence(context.Background(), recordReconciliationEvidenceRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: revision,
+			mutation:         mutation,
+			run:              run(f),
+			kind:             kind,
+			reconciliation:   fact(f),
+		})
 	}
 }
 func callServiceAccept(receipt func(durableFixture) ReceiptRef, fact func(durableFixture) durableFactRef) serviceMutationCall {
 	return func(_ *testing.T, service *durableClaimService, f durableFixture, mutation durableMutationRef, revision claimRevision) (durableClaimOutcome, error) {
-		return service.acceptWithReceipt(context.Background(), acceptWithReceiptRequest{claim: f.claim, binding: f.binding, expectedRevision: revision, mutation: mutation, receipt: receipt(f), accepted: fact(f)})
+		return service.acceptWithReceipt(context.Background(), acceptWithReceiptRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: revision,
+			mutation:         mutation,
+			receipt:          receipt(f),
+			accepted:         fact(f),
+		})
 	}
 }
 func callServiceReject(fact func(durableFixture) durableFactRef) serviceMutationCall {
 	return func(_ *testing.T, service *durableClaimService, f durableFixture, mutation durableMutationRef, revision claimRevision) (durableClaimOutcome, error) {
-		return service.recordProvablyNotAccepted(context.Background(), recordProvablyNotAcceptedRequest{claim: f.claim, binding: f.binding, expectedRevision: revision, mutation: mutation, notAccepted: fact(f)})
+		return service.recordProvablyNotAccepted(context.Background(), recordProvablyNotAcceptedRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: revision,
+			mutation:         mutation,
+			notAccepted:      fact(f),
+		})
 	}
 }
 func callServiceTombstone(state durableRetentionState, reason string) serviceMutationCall {
 	return func(_ *testing.T, service *durableClaimService, f durableFixture, mutation durableMutationRef, revision claimRevision) (durableClaimOutcome, error) {
-		return service.tombstoneOrExpire(context.Background(), tombstoneClaimRequest{claim: f.claim, binding: f.binding, expectedRevision: revision, mutation: mutation, state: state, reason: reason})
+		return service.tombstoneOrExpire(context.Background(), tombstoneClaimRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: revision,
+			mutation:         mutation,
+			state:            state,
+			reason:           reason,
+		})
 	}
 }
 func TestDurableServiceSameMutationChangedInputConflicts(t *testing.T) {
 	otherReceipt := mustPrivateReceiptRef(t, []byte("private-receipt-reference-other"))
+	fixedStagingFact := durableFactRef{ref: opaqueRef{value: []byte("fixed-conflict-staging-evidence")}}
 	fixtureRun := func(f durableFixture) RunRef { return f.run }
 	otherRun := func(f durableFixture) RunRef { return f.otherRun }
 	fixtureIntent := func(f durableFixture) durableFactRef { return f.intent }
@@ -1848,29 +1994,237 @@ func TestDurableServiceSameMutationChangedInputConflicts(t *testing.T) {
 	fixtureReconcile := func(f durableFixture) durableFactRef { return f.reconcile }
 	fixtureReceipt := func(f durableFixture) ReceiptRef { return f.receipt }
 	otherReceiptRef := func(durableFixture) ReceiptRef { return otherReceipt }
+	fixedStagingFirst := func(
+		_ *testing.T,
+		service *durableClaimService,
+		f durableFixture,
+		mutation durableMutationRef,
+		revision claimRevision,
+	) (durableClaimOutcome, error) {
+		return service.recordStagingEvidence(context.Background(), recordStagingEvidenceRequest{
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: revision,
+			mutation:         mutation,
+			staging:          fixedStagingFact,
+		})
+	}
+	fixedStagingPart := func(durableFixture) []durableOperationInputPart {
+		return []durableOperationInputPart{
+			{
+				tag:   durableOperationPartFactRef,
+				value: []byte("fixed-conflict-staging-evidence"),
+			},
+		}
+	}
 	cases := []struct {
 		name     string
 		setup    serviceMutationSetup
 		first    serviceMutationCall
 		second   serviceMutationCall
+		parts    func(durableFixture) []durableOperationInputPart
 		wantKind durableClaimOutcomeKind
 		wantOp   durableOperationKind
 	}{
-		{"assign run", prepareServiceEstablished, callServiceAssign(fixtureRun), callServiceAssign(otherRun), durableClaimOutcomeAssigned, durableOperationAssignRun},
-		{"intent fact", prepareServiceAssigned, callServiceIntent(fixtureIntent), callServiceIntent(fixtureStaging), durableClaimOutcomeEffectIntentRecorded, durableOperationRecordProviderEffectIntent},
-		{"staging fact", prepareServiceIntent, callServiceStaging(fixtureStaging), callServiceStaging(fixtureDispatch), durableClaimOutcomeStagingEvidenceRecorded, durableOperationRecordStagingEvidence},
-		{"dispatch fact", prepareServiceIntent, callServiceDispatch(fixtureDispatch), callServiceDispatch(fixtureObservation), durableClaimOutcomeDispatchAttemptRecorded, durableOperationRecordProviderDispatchAttempt},
-		{"provider observation run", prepareServiceDispatch, callServiceProvider(fixtureRun, durableProviderObservationPending, fixtureObservation), callServiceProvider(otherRun, durableProviderObservationPending, fixtureObservation), durableClaimOutcomeProviderObservationRecorded, durableOperationRecordProviderCallObservation},
-		{"provider observation kind", prepareServiceDispatch, callServiceProvider(fixtureRun, durableProviderObservationPending, fixtureObservation), callServiceProvider(fixtureRun, durableProviderObservationAmbiguous, fixtureObservation), durableClaimOutcomeProviderObservationRecorded, durableOperationRecordProviderCallObservation},
-		{"provider observation fact", prepareServiceDispatch, callServiceProvider(fixtureRun, durableProviderObservationPending, fixtureObservation), callServiceProvider(fixtureRun, durableProviderObservationPending, fixtureIntent), durableClaimOutcomeProviderObservationRecorded, durableOperationRecordProviderCallObservation},
-		{"reconciliation run", prepareServiceDispatch, callServiceReconciliation(fixtureRun, durableReconciliationPending, fixtureReconcile), callServiceReconciliation(otherRun, durableReconciliationPending, fixtureReconcile), durableClaimOutcomeReconciliationRecorded, durableOperationRecordReconciliationEvidence},
-		{"reconciliation kind", prepareServiceDispatch, callServiceReconciliation(fixtureRun, durableReconciliationPending, fixtureReconcile), callServiceReconciliation(fixtureRun, durableReconciliationAmbiguous, fixtureReconcile), durableClaimOutcomeReconciliationRecorded, durableOperationRecordReconciliationEvidence},
-		{"reconciliation fact", prepareServiceDispatch, callServiceReconciliation(fixtureRun, durableReconciliationPending, fixtureReconcile), callServiceReconciliation(fixtureRun, durableReconciliationPending, fixtureIntent), durableClaimOutcomeReconciliationRecorded, durableOperationRecordReconciliationEvidence},
-		{"accept receipt", prepareServiceDispatch, callServiceAccept(fixtureReceipt, fixtureObservation), callServiceAccept(otherReceiptRef, fixtureObservation), durableClaimOutcomeAccepted, durableOperationAcceptWithReceipt},
-		{"accept evidence fact", prepareServiceDispatch, callServiceAccept(fixtureReceipt, fixtureObservation), callServiceAccept(fixtureReceipt, fixtureIntent), durableClaimOutcomeAccepted, durableOperationAcceptWithReceipt},
-		{"reject fact", prepareServiceDispatch, callServiceReject(fixtureObservation), callServiceReject(fixtureIntent), durableClaimOutcomeProvablyNotAccepted, durableOperationRecordProvablyNotAccepted},
-		{"tombstone state", prepareServiceEstablished, callServiceTombstone(durableRetentionTombstoned, "retention elapsed"), callServiceTombstone(durableRetentionExpired, "retention elapsed"), durableClaimOutcomeExpiredUnavailable, durableOperationTombstoneOrExpire},
-		{"tombstone reason", prepareServiceEstablished, callServiceTombstone(durableRetentionTombstoned, "retention elapsed"), callServiceTombstone(durableRetentionTombstoned, "other retention reason"), durableClaimOutcomeExpiredUnavailable, durableOperationTombstoneOrExpire},
+		{
+			name:   "assign run",
+			setup:  prepareServiceEstablished,
+			first:  callServiceAssign(fixtureRun),
+			second: callServiceAssign(otherRun),
+			parts: func(f durableFixture) []durableOperationInputPart {
+				return []durableOperationInputPart{operationPartRunRef(f.run)}
+			},
+			wantKind: durableClaimOutcomeAssigned,
+			wantOp:   durableOperationAssignRun,
+		},
+		{
+			name:   "intent fact",
+			setup:  prepareServiceAssigned,
+			first:  callServiceIntent(fixtureIntent),
+			second: callServiceIntent(fixtureStaging),
+			parts: func(f durableFixture) []durableOperationInputPart {
+				return []durableOperationInputPart{operationPartFactRef(f.intent)}
+			},
+			wantKind: durableClaimOutcomeEffectIntentRecorded,
+			wantOp:   durableOperationRecordProviderEffectIntent,
+		},
+		{
+			name:     "staging fact",
+			setup:    prepareServiceIntent,
+			first:    fixedStagingFirst,
+			second:   callServiceStaging(fixtureDispatch),
+			parts:    fixedStagingPart,
+			wantKind: durableClaimOutcomeStagingEvidenceRecorded,
+			wantOp:   durableOperationRecordStagingEvidence,
+		},
+		{
+			name:   "dispatch fact",
+			setup:  prepareServiceIntent,
+			first:  callServiceDispatch(fixtureDispatch),
+			second: callServiceDispatch(fixtureObservation),
+			parts: func(f durableFixture) []durableOperationInputPart {
+				return []durableOperationInputPart{operationPartFactRef(f.dispatch)}
+			},
+			wantKind: durableClaimOutcomeDispatchAttemptRecorded,
+			wantOp:   durableOperationRecordProviderDispatchAttempt,
+		},
+		{
+			name:   "provider observation run",
+			setup:  prepareServiceDispatch,
+			first:  callServiceProvider(fixtureRun, durableProviderObservationPending, fixtureObservation),
+			second: callServiceProvider(otherRun, durableProviderObservationPending, fixtureObservation),
+			parts: func(f durableFixture) []durableOperationInputPart {
+				return []durableOperationInputPart{
+					operationPartRunRef(f.run),
+					operationPartUint16(durableOperationPartObservationKind, uint16(durableProviderObservationPending)),
+					operationPartFactRef(f.observation),
+				}
+			},
+			wantKind: durableClaimOutcomeProviderObservationRecorded,
+			wantOp:   durableOperationRecordProviderCallObservation,
+		},
+		{
+			name:   "provider observation kind",
+			setup:  prepareServiceDispatch,
+			first:  callServiceProvider(fixtureRun, durableProviderObservationPending, fixtureObservation),
+			second: callServiceProvider(fixtureRun, durableProviderObservationAmbiguous, fixtureObservation),
+			parts: func(f durableFixture) []durableOperationInputPart {
+				return []durableOperationInputPart{
+					operationPartRunRef(f.run),
+					operationPartUint16(durableOperationPartObservationKind, uint16(durableProviderObservationPending)),
+					operationPartFactRef(f.observation),
+				}
+			},
+			wantKind: durableClaimOutcomeProviderObservationRecorded,
+			wantOp:   durableOperationRecordProviderCallObservation,
+		},
+		{
+			name:   "provider observation fact",
+			setup:  prepareServiceDispatch,
+			first:  callServiceProvider(fixtureRun, durableProviderObservationPending, fixtureObservation),
+			second: callServiceProvider(fixtureRun, durableProviderObservationPending, fixtureIntent),
+			parts: func(f durableFixture) []durableOperationInputPart {
+				return []durableOperationInputPart{
+					operationPartRunRef(f.run),
+					operationPartUint16(durableOperationPartObservationKind, uint16(durableProviderObservationPending)),
+					operationPartFactRef(f.observation),
+				}
+			},
+			wantKind: durableClaimOutcomeProviderObservationRecorded,
+			wantOp:   durableOperationRecordProviderCallObservation,
+		},
+		{
+			name:   "reconciliation run",
+			setup:  prepareServiceDispatch,
+			first:  callServiceReconciliation(fixtureRun, durableReconciliationPending, fixtureReconcile),
+			second: callServiceReconciliation(otherRun, durableReconciliationPending, fixtureReconcile),
+			parts: func(f durableFixture) []durableOperationInputPart {
+				return []durableOperationInputPart{
+					operationPartRunRef(f.run),
+					operationPartUint16(durableOperationPartReconciliationKind, uint16(durableReconciliationPending)),
+					operationPartFactRef(f.reconcile),
+				}
+			},
+			wantKind: durableClaimOutcomeReconciliationRecorded,
+			wantOp:   durableOperationRecordReconciliationEvidence,
+		},
+		{
+			name:   "reconciliation kind",
+			setup:  prepareServiceDispatch,
+			first:  callServiceReconciliation(fixtureRun, durableReconciliationPending, fixtureReconcile),
+			second: callServiceReconciliation(fixtureRun, durableReconciliationAmbiguous, fixtureReconcile),
+			parts: func(f durableFixture) []durableOperationInputPart {
+				return []durableOperationInputPart{
+					operationPartRunRef(f.run),
+					operationPartUint16(durableOperationPartReconciliationKind, uint16(durableReconciliationPending)),
+					operationPartFactRef(f.reconcile),
+				}
+			},
+			wantKind: durableClaimOutcomeReconciliationRecorded,
+			wantOp:   durableOperationRecordReconciliationEvidence,
+		},
+		{
+			name:   "reconciliation fact",
+			setup:  prepareServiceDispatch,
+			first:  callServiceReconciliation(fixtureRun, durableReconciliationPending, fixtureReconcile),
+			second: callServiceReconciliation(fixtureRun, durableReconciliationPending, fixtureIntent),
+			parts: func(f durableFixture) []durableOperationInputPart {
+				return []durableOperationInputPart{
+					operationPartRunRef(f.run),
+					operationPartUint16(durableOperationPartReconciliationKind, uint16(durableReconciliationPending)),
+					operationPartFactRef(f.reconcile),
+				}
+			},
+			wantKind: durableClaimOutcomeReconciliationRecorded,
+			wantOp:   durableOperationRecordReconciliationEvidence,
+		},
+		{
+			name:   "accept receipt",
+			setup:  prepareServiceDispatch,
+			first:  callServiceAccept(fixtureReceipt, fixtureObservation),
+			second: callServiceAccept(otherReceiptRef, fixtureObservation),
+			parts: func(f durableFixture) []durableOperationInputPart {
+				return []durableOperationInputPart{
+					operationPartReceiptRef(f.receipt),
+					operationPartFactRef(f.observation),
+				}
+			},
+			wantKind: durableClaimOutcomeAccepted,
+			wantOp:   durableOperationAcceptWithReceipt,
+		},
+		{
+			name:   "accept evidence fact",
+			setup:  prepareServiceDispatch,
+			first:  callServiceAccept(fixtureReceipt, fixtureObservation),
+			second: callServiceAccept(fixtureReceipt, fixtureIntent),
+			parts: func(f durableFixture) []durableOperationInputPart {
+				return []durableOperationInputPart{
+					operationPartReceiptRef(f.receipt),
+					operationPartFactRef(f.observation),
+				}
+			},
+			wantKind: durableClaimOutcomeAccepted,
+			wantOp:   durableOperationAcceptWithReceipt,
+		},
+		{
+			name:   "reject fact",
+			setup:  prepareServiceDispatch,
+			first:  callServiceReject(fixtureObservation),
+			second: callServiceReject(fixtureIntent),
+			parts: func(f durableFixture) []durableOperationInputPart {
+				return []durableOperationInputPart{operationPartFactRef(f.observation)}
+			},
+			wantKind: durableClaimOutcomeProvablyNotAccepted,
+			wantOp:   durableOperationRecordProvablyNotAccepted,
+		},
+		{
+			name:   "tombstone state",
+			setup:  prepareServiceEstablished,
+			first:  callServiceTombstone(durableRetentionTombstoned, "retention elapsed"),
+			second: callServiceTombstone(durableRetentionExpired, "retention elapsed"),
+			parts: func(durableFixture) []durableOperationInputPart {
+				return []durableOperationInputPart{
+					operationPartUint16(durableOperationPartRetentionState, uint16(durableRetentionTombstoned)),
+					operationPartString(durableOperationPartRetentionReason, "retention elapsed"),
+				}
+			},
+			wantKind: durableClaimOutcomeExpiredUnavailable,
+			wantOp:   durableOperationTombstoneOrExpire,
+		},
+		{
+			name:   "tombstone reason",
+			setup:  prepareServiceEstablished,
+			first:  callServiceTombstone(durableRetentionTombstoned, "retention elapsed"),
+			second: callServiceTombstone(durableRetentionTombstoned, "other retention reason"),
+			parts: func(durableFixture) []durableOperationInputPart {
+				return []durableOperationInputPart{
+					operationPartUint16(durableOperationPartRetentionState, uint16(durableRetentionTombstoned)),
+					operationPartString(durableOperationPartRetentionReason, "retention elapsed"),
+				}
+			},
+			wantKind: durableClaimOutcomeExpiredUnavailable,
+			wantOp:   durableOperationTombstoneOrExpire,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1888,21 +2242,18 @@ func TestDurableServiceSameMutationChangedInputConflicts(t *testing.T) {
 			if err != nil {
 				t.Fatalf("first call: %v", err)
 			}
-			if first.kind != tc.wantKind || !first.hasRecord || first.record.latestOperation.kind != tc.wantOp || store.compareAndSwapCount() != casBefore+1 {
+			if first.kind != tc.wantKind ||
+				!first.hasRecord ||
+				first.record.latestOperation.kind != tc.wantOp ||
+				store.compareAndSwapCount() != casBefore+1 {
 				t.Fatalf("first outcome=%+v cas=%d wantOp=%v", first, store.compareAndSwapCount(), tc.wantOp)
 			}
-			if tc.wantOp == durableOperationAssignRun || tc.wantOp == durableOperationRecordProviderDispatchAttempt {
-				part := operationPartRunRef(f.run)
-				if tc.wantOp == durableOperationRecordProviderDispatchAttempt {
-					part = operationPartFactRef(f.dispatch)
-				}
-				expectedOperation, err := deriveDurableOperationDescriptor(mutation, tc.wantOp, revision, part)
-				if err != nil {
-					t.Fatalf("derive operation descriptor: %v", err)
-				}
-				if !first.record.latestOperation.equal(expectedOperation) {
-					t.Fatal("operation descriptor did not bind the committed predecessor revision or inputs")
-				}
+			expectedOperation, err := deriveDurableOperationDescriptor(mutation, tc.wantOp, revision, tc.parts(f)...)
+			if err != nil {
+				t.Fatalf("derive operation descriptor: %v", err)
+			}
+			if !first.record.latestOperation.equal(expectedOperation) {
+				t.Fatal("operation descriptor did not bind the committed predecessor revision and inputs")
 			}
 			var effectAt optionalClaimTime
 			switch tc.wantOp {
@@ -1912,7 +2263,9 @@ func TestDurableServiceSameMutationChangedInputConflicts(t *testing.T) {
 				effectAt = first.record.effects.staging.at
 			case durableOperationRecordProviderDispatchAttempt:
 				effectAt = first.record.effects.dispatch.at
-			case durableOperationRecordProviderCallObservation, durableOperationAcceptWithReceipt, durableOperationRecordProvablyNotAccepted:
+			case durableOperationRecordProviderCallObservation,
+				durableOperationAcceptWithReceipt,
+				durableOperationRecordProvablyNotAccepted:
 				effectAt = first.record.effects.provider.fact.at
 			case durableOperationRecordReconciliationEvidence:
 				effectAt = first.record.effects.reconciliation.fact.at
@@ -1929,9 +2282,12 @@ func TestDurableServiceSameMutationChangedInputConflicts(t *testing.T) {
 			if err != nil {
 				t.Fatalf("second call: %v", err)
 			}
-			if conflict.kind != durableClaimOutcomeConflict || conflict.hasRecord ||
-				conflict.observationKind != KindConflict || conflict.runRefDisclosure != RunRefDisclosureForbidden ||
-				conflict.acceptedReferenceAvailable || store.compareAndSwapCount() != casBefore+1 {
+			if conflict.kind != durableClaimOutcomeConflict ||
+				conflict.hasRecord ||
+				conflict.observationKind != KindConflict ||
+				conflict.runRefDisclosure != RunRefDisclosureForbidden ||
+				conflict.acceptedReferenceAvailable ||
+				store.compareAndSwapCount() != casBefore+1 {
 				t.Fatalf("second outcome=%+v cas=%d", conflict, store.compareAndSwapCount())
 			}
 			loaded, err := base.loadClaim(context.Background(), loadClaimQuery{claim: f.claim})
@@ -1946,22 +2302,33 @@ func TestDurableServiceSameMutationChangedInputConflicts(t *testing.T) {
 		assigned := prepareServiceAssigned(t, service, f)
 		mutation := mustPrivateMutationRef(t, []byte("private-cross-kind"))
 		first, err := service.recordProviderEffectIntent(context.Background(), recordProviderEffectIntentRequest{
-			claim: f.claim, binding: f.binding, expectedRevision: assigned.record.revision, mutation: mutation, intent: f.intent,
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: assigned.record.revision,
+			mutation:         mutation,
+			intent:           f.intent,
 		})
 		if err != nil {
 			t.Fatalf("intent call: %v", err)
 		}
 		conflict, err := service.recordStagingEvidence(context.Background(), recordStagingEvidenceRequest{
-			claim: f.claim, binding: f.binding, expectedRevision: assigned.record.revision, mutation: mutation, staging: f.intent,
+			claim:            f.claim,
+			binding:          f.binding,
+			expectedRevision: assigned.record.revision,
+			mutation:         mutation,
+			staging:          f.intent,
 		})
 		if err != nil {
 			t.Fatalf("staging call: %v", err)
 		}
-		if conflict.kind != durableClaimOutcomeConflict || conflict.hasRecord || conflict.observationKind != KindConflict {
+		if conflict.kind != durableClaimOutcomeConflict ||
+			conflict.hasRecord ||
+			conflict.observationKind != KindConflict {
 			t.Fatalf("cross-kind outcome first=%+v conflict=%+v", first, conflict)
 		}
 	})
 }
+
 func TestDurableServiceExistingEffectDuplicatesAndConflicts(t *testing.T) {
 	type effectCall func(*testing.T, *durableClaimService, durableFixture, durableMutationRef, claimRevision, durableFactRef) (durableClaimOutcome, error)
 	cases := []struct {
@@ -1974,40 +2341,109 @@ func TestDurableServiceExistingEffectDuplicatesAndConflicts(t *testing.T) {
 	}{
 		{
 			name: "intent", setup: prepareServiceAssigned,
-			call: func(_ *testing.T, service *durableClaimService, f durableFixture, mutation durableMutationRef, revision claimRevision, fact durableFactRef) (durableClaimOutcome, error) {
-				return service.recordProviderEffectIntent(context.Background(), recordProviderEffectIntentRequest{claim: f.claim, binding: f.binding, expectedRevision: revision, mutation: mutation, intent: fact})
+			call: func(
+				_ *testing.T,
+				service *durableClaimService,
+				f durableFixture,
+				mutation durableMutationRef,
+				revision claimRevision,
+				fact durableFactRef,
+			) (durableClaimOutcome, error) {
+				return service.recordProviderEffectIntent(context.Background(), recordProviderEffectIntentRequest{
+					claim:            f.claim,
+					binding:          f.binding,
+					expectedRevision: revision,
+					mutation:         mutation,
+					intent:           fact,
+				})
 			},
 			fact: func(f durableFixture) durableFactRef { return f.intent }, altFact: func(f durableFixture) durableFactRef { return f.staging },
 			wantKind: durableClaimOutcomeEffectIntentRecorded,
 		},
 		{
 			name: "staging", setup: prepareServiceIntent,
-			call: func(_ *testing.T, service *durableClaimService, f durableFixture, mutation durableMutationRef, revision claimRevision, fact durableFactRef) (durableClaimOutcome, error) {
-				return service.recordStagingEvidence(context.Background(), recordStagingEvidenceRequest{claim: f.claim, binding: f.binding, expectedRevision: revision, mutation: mutation, staging: fact})
+			call: func(
+				_ *testing.T,
+				service *durableClaimService,
+				f durableFixture,
+				mutation durableMutationRef,
+				revision claimRevision,
+				fact durableFactRef,
+			) (durableClaimOutcome, error) {
+				return service.recordStagingEvidence(context.Background(), recordStagingEvidenceRequest{
+					claim:            f.claim,
+					binding:          f.binding,
+					expectedRevision: revision,
+					mutation:         mutation,
+					staging:          fact,
+				})
 			},
 			fact: func(f durableFixture) durableFactRef { return f.staging }, altFact: func(f durableFixture) durableFactRef { return f.dispatch },
 			wantKind: durableClaimOutcomeStagingEvidenceRecorded,
 		},
 		{
 			name: "dispatch", setup: prepareServiceIntent,
-			call: func(_ *testing.T, service *durableClaimService, f durableFixture, mutation durableMutationRef, revision claimRevision, fact durableFactRef) (durableClaimOutcome, error) {
-				return service.recordProviderDispatchAttempt(context.Background(), recordProviderDispatchAttemptRequest{claim: f.claim, binding: f.binding, expectedRevision: revision, mutation: mutation, dispatch: fact})
+			call: func(
+				_ *testing.T,
+				service *durableClaimService,
+				f durableFixture,
+				mutation durableMutationRef,
+				revision claimRevision,
+				fact durableFactRef,
+			) (durableClaimOutcome, error) {
+				return service.recordProviderDispatchAttempt(context.Background(), recordProviderDispatchAttemptRequest{
+					claim:            f.claim,
+					binding:          f.binding,
+					expectedRevision: revision,
+					mutation:         mutation,
+					dispatch:         fact,
+				})
 			},
 			fact: func(f durableFixture) durableFactRef { return f.dispatch }, altFact: func(f durableFixture) durableFactRef { return f.observation },
 			wantKind: durableClaimOutcomeDispatchAttemptRecorded,
 		},
 		{
 			name: "provider observation", setup: prepareServiceDispatch,
-			call: func(_ *testing.T, service *durableClaimService, f durableFixture, mutation durableMutationRef, revision claimRevision, fact durableFactRef) (durableClaimOutcome, error) {
-				return service.recordProviderCallObservation(context.Background(), recordProviderCallObservationRequest{claim: f.claim, binding: f.binding, expectedRevision: revision, mutation: mutation, run: f.run, kind: durableProviderObservationPending, observation: fact})
+			call: func(
+				_ *testing.T,
+				service *durableClaimService,
+				f durableFixture,
+				mutation durableMutationRef,
+				revision claimRevision,
+				fact durableFactRef,
+			) (durableClaimOutcome, error) {
+				return service.recordProviderCallObservation(context.Background(), recordProviderCallObservationRequest{
+					claim:            f.claim,
+					binding:          f.binding,
+					expectedRevision: revision,
+					mutation:         mutation,
+					run:              f.run,
+					kind:             durableProviderObservationPending,
+					observation:      fact,
+				})
 			},
 			fact: func(f durableFixture) durableFactRef { return f.observation }, altFact: func(f durableFixture) durableFactRef { return f.intent },
 			wantKind: durableClaimOutcomeProviderObservationRecorded,
 		},
 		{
 			name: "reconciliation", setup: prepareServiceDispatch,
-			call: func(_ *testing.T, service *durableClaimService, f durableFixture, mutation durableMutationRef, revision claimRevision, fact durableFactRef) (durableClaimOutcome, error) {
-				return service.recordReconciliationEvidence(context.Background(), recordReconciliationEvidenceRequest{claim: f.claim, binding: f.binding, expectedRevision: revision, mutation: mutation, run: f.run, kind: durableReconciliationPending, reconciliation: fact})
+			call: func(
+				_ *testing.T,
+				service *durableClaimService,
+				f durableFixture,
+				mutation durableMutationRef,
+				revision claimRevision,
+				fact durableFactRef,
+			) (durableClaimOutcome, error) {
+				return service.recordReconciliationEvidence(context.Background(), recordReconciliationEvidenceRequest{
+					claim:            f.claim,
+					binding:          f.binding,
+					expectedRevision: revision,
+					mutation:         mutation,
+					run:              f.run,
+					kind:             durableReconciliationPending,
+					reconciliation:   fact,
+				})
 			},
 			fact: func(f durableFixture) durableFactRef { return f.reconcile }, altFact: func(f durableFixture) durableFactRef { return f.intent },
 			wantKind: durableClaimOutcomeReconciliationRecorded,
@@ -2057,11 +2493,24 @@ func TestDurableServiceTombstonePreservesRequestedRetentionState(t *testing.T) {
 	service := mustDurableService(t, newMemoryClaimStore(), clock)
 	created := mustServiceEstablish(t, service, f)
 	clock.now = f.later
-	outcome, err := service.tombstoneOrExpire(context.Background(), tombstoneClaimRequest{claim: f.claim, binding: f.binding, expectedRevision: created.record.revision, state: durableRetentionExpired, reason: "retention elapsed", mutation: f.nextMut})
+	outcome, err := service.tombstoneOrExpire(context.Background(), tombstoneClaimRequest{
+		claim:            f.claim,
+		binding:          f.binding,
+		expectedRevision: created.record.revision,
+		state:            durableRetentionExpired,
+		reason:           "retention elapsed",
+		mutation:         f.nextMut,
+	})
 	if err != nil {
 		t.Fatalf("tombstone expiry: %v", err)
 	}
-	if outcome.kind != durableClaimOutcomeExpiredUnavailable || !outcome.hasRecord || outcome.acceptedReferenceAvailable || outcome.record.retention.state != durableRetentionExpired || !outcome.record.retention.unavailableAt.equal(someClaimTime(f.later)) || !outcome.record.updatedAt.Equal(f.later) || outcome.record.retention.reason != "retention elapsed" {
+	if outcome.kind != durableClaimOutcomeExpiredUnavailable ||
+		!outcome.hasRecord ||
+		outcome.acceptedReferenceAvailable ||
+		outcome.record.retention.state != durableRetentionExpired ||
+		!outcome.record.retention.unavailableAt.equal(someClaimTime(f.later)) ||
+		!outcome.record.updatedAt.Equal(f.later) ||
+		outcome.record.retention.reason != "retention elapsed" {
 		t.Fatalf("tombstone expiry outcome = %+v", outcome)
 	}
 }
@@ -2085,21 +2534,26 @@ func TestDurableServiceTerminalEvidenceConstructorsRequireEveryField(t *testing.
 		{"accepted zero claim", ClaimID{}, validRun, validMarker, validFact, validReceipt, false},
 		{"accepted zero run", validClaim, FixtureRunRef{}, validMarker, validFact, validReceipt, false},
 		{"accepted zero marker", validClaim, validRun, FixtureFactRef{}, validFact, validReceipt, false},
+		{"accepted zero fact", validClaim, validRun, validMarker, FixtureFactRef{}, validReceipt, false},
+		{"accepted zero receipt", validClaim, validRun, validMarker, validFact, FixtureReceiptRef{}, false},
 		{"not-accepted zero claim", ClaimID{}, validRun, validMarker, validFact, FixtureReceiptRef{}, true},
 		{"not-accepted zero run", validClaim, FixtureRunRef{}, validMarker, validFact, FixtureReceiptRef{}, true},
 		{"not-accepted zero marker", validClaim, validRun, FixtureFactRef{}, validFact, FixtureReceiptRef{}, true},
+		{"not-accepted zero fact", validClaim, validRun, validMarker, FixtureFactRef{}, FixtureReceiptRef{}, true},
 	}
 	for _, tc := range cases {
-		var err error
-		if tc.notAccept {
-			_, err = NewFixtureNotAcceptedEvidence(tc.claim, tc.run, tc.marker, tc.fact)
-		} else {
-			_, err = NewFixtureAcceptedEvidence(tc.claim, tc.run, tc.marker, tc.fact, tc.receipt)
-		}
-		t.Logf("%s error: %v", tc.name, err)
-		if !errors.Is(err, errClaimStoreUnavailable) {
-			t.Fatalf("%s error = %v", tc.name, err)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			if tc.notAccept {
+				_, err = NewFixtureNotAcceptedEvidence(tc.claim, tc.run, tc.marker, tc.fact)
+			} else {
+				_, err = NewFixtureAcceptedEvidence(tc.claim, tc.run, tc.marker, tc.fact, tc.receipt)
+			}
+			t.Logf("%s error: %v", tc.name, err)
+			if !errors.Is(err, errClaimStoreUnavailable) {
+				t.Fatalf("%s error = %v", tc.name, err)
+			}
+		})
 	}
 }
 func TestDurableServiceMalformedFixtureCommands(t *testing.T) {
@@ -2136,6 +2590,7 @@ func TestDurableServiceMalformedFixtureCommands(t *testing.T) {
 		{"provider zero run", marked, 4, FixtureRecordProvider{Run: FixtureRunRef{}, Kind: FixtureProviderPending, Fact: fact}},
 		{"provider zero fact", marked, 4, FixtureRecordProvider{Run: run, Kind: FixtureProviderPending, Fact: FixtureFactRef{}}},
 		{"reconciliation invalid kind", marked, 4, FixtureRecordReconciliation{Run: run, Kind: FixtureReconciliationKind(0), Fact: fact}},
+		{"reconciliation high kind", marked, 4, FixtureRecordReconciliation{Run: run, Kind: FixtureReconciliationKind(7), Fact: fact}},
 		{"reconciliation zero run", marked, 4, FixtureRecordReconciliation{Run: FixtureRunRef{}, Kind: FixtureReconciledPending, Fact: fact}},
 		{"reconciliation zero fact", marked, 4, FixtureRecordReconciliation{Run: run, Kind: FixtureReconciledPending, Fact: FixtureFactRef{}}},
 		{"unknown command", pending, 1, nil},
@@ -2203,7 +2658,8 @@ func TestDurableServiceApplyFixtureProgressRefusesInvalidIdentityAndConfirmation
 		l, frozen, published := f.prepare(ctx, FixturePendingBeforeAssignment)
 		store := f.custody.custody.sqliteStore()
 		store.claimCommit = func(callCtx context.Context, conn *sql.Conn) error {
-			if err := commit(callCtx, conn); err != nil {
+			err := commit(callCtx, conn)
+			if err != nil {
 				return err
 			}
 			return errors.New("lost establishment commit response")
@@ -2246,17 +2702,360 @@ func TestDurableServiceMutationRechecksOriginalAfterCommit(t *testing.T) {
 		}
 		return f.verify(view)
 	}
-	_, _ = f.use(verify, func(ctx context.Context, access *ProgressAccess) error {
-		state, p, opErr = f.custody.ApplyFixtureProgress(ctx, access, 3, NewFixtureMutationRef([32]byte{55}), f.markerCommand())
+	outer, outerErr := f.use(verify, func(ctx context.Context, access *ProgressAccess) error {
+		state, p, opErr = f.custody.ApplyFixtureProgress(
+			ctx,
+			access,
+			3,
+			NewFixtureMutationRef([32]byte{55}),
+			f.markerCommand(),
+		)
 		return opErr
 	})
 	if calls != 2 {
 		t.Fatalf("original verify calls = %d", calls)
 	}
+	t.Logf("outer use status=%d error=%v", outer, outerErr)
+	if outer != FixtureProgressCurrent || outerErr != errClaimStoreUnavailable {
+		t.Fatalf("outer use status=%d error=%v", outer, outerErr)
+	}
 	if state != FixtureProgressCommitted || p.Revision() != 0 || !errors.Is(opErr, errClaimStoreUnavailable) {
 		t.Fatalf("post-commit verification failure outcome=%d revision=%d err=%v", state, p.Revision(), opErr)
 	}
-	if r := f.record(); r.revision != 4 || !r.effects.dispatch.present() {
+	r := f.record()
+	if r.revision != 4 || !r.effects.dispatch.present() {
 		t.Fatalf("committed mutation was not retained: revision=%d", r.revision)
+	}
+}
+
+func runFixtureServiceWithRecord(
+	t *testing.T,
+	f *progressTestFixture,
+	crafted durableClaimRecord,
+	call func(context.Context, *durableClaimService, *progressAccessState) (durableClaimOutcome, error),
+) (durableClaimOutcome, error) {
+	t.Helper()
+	original := f.record()
+	baseStore := f.custody.custody.store
+	override := &scriptedClaimStore{
+		claimStore: baseStore,
+		loadFn: func(context.Context, loadClaimQuery) (durableClaimRecord, error) {
+			return crafted.clone(), nil
+		},
+	}
+	f.custody.custody.store = override
+	defer func() {
+		f.custody.custody.store = baseStore
+	}()
+	state := &progressAccessState{
+		issuer:   f.custody,
+		life:     &progressOriginalLifetime{ctx: context.Background()},
+		original: original,
+		keys:     f.keys,
+	}
+	service, err := newDurableClaimService(override, fixedClaimClock{now: original.updatedAt})
+	if err != nil {
+		t.Fatalf("newDurableClaimService: %v", err)
+	}
+	return call(context.Background(), service, state)
+}
+
+func TestDurableServiceEarlyEffectChecksRefuseExistingEffectOnInconsistentRecord(t *testing.T) {
+	t.Run("staging requires intent", func(t *testing.T) {
+		f := progressFixture(t)
+		f.assignAndIntent(FixturePendingBeforeAssignment)
+		original := f.record()
+		fact := NewFixtureFactRef([32]byte{0x31}).value
+		crafted := original.clone()
+		crafted.effects = durableEffectFacts{
+			staging: newDurableEffectRefTime(fact, original.updatedAt),
+		}
+		request := recordStagingEvidenceRequest{
+			claim:            original.claim,
+			binding:          original.plan.Binding(),
+			expectedRevision: crafted.revision,
+			mutation:         durableMutationRef{ref: opaqueRef{value: []byte("fixed-staging-without-intent")}},
+			staging:          fact,
+		}
+		outcome, err := runFixtureServiceWithRecord(
+			t,
+			f,
+			crafted,
+			func(ctx context.Context, service *durableClaimService, state *progressAccessState) (durableClaimOutcome, error) {
+				request.progress = state
+				return service.recordStagingEvidence(ctx, request)
+			},
+		)
+		t.Logf("staging without intent error: %v", err)
+		if !errors.Is(err, errInvalidDurableRecord) || outcome.hasRecord {
+			t.Fatalf("staging without intent outcome=%+v err=%v", outcome, err)
+		}
+		if !original.equal(f.record()) {
+			t.Fatal("staging without intent changed the stored record")
+		}
+	})
+	t.Run("provider observation requires intent", func(t *testing.T) {
+		f := progressFixture(t)
+		f.assignAndIntent(FixturePendingBeforeAssignment)
+		original := f.record()
+		dispatchFact := NewFixtureFactRef([32]byte{0x32}).value
+		observationFact := NewFixtureFactRef([32]byte{0x33}).value
+		crafted := original.clone()
+		crafted.effects = durableEffectFacts{
+			dispatch: newDurableEffectRefTime(dispatchFact, original.updatedAt),
+			provider: durableProviderObservation{
+				kind: durableProviderObservationPending,
+				fact: newDurableEffectRefTime(observationFact, original.updatedAt),
+			},
+		}
+		request := recordProviderCallObservationRequest{
+			claim:            original.claim,
+			binding:          original.plan.Binding(),
+			expectedRevision: crafted.revision,
+			mutation:         durableMutationRef{ref: opaqueRef{value: []byte("fixed-provider-without-intent")}},
+			run:              f.run.value,
+			kind:             durableProviderObservationPending,
+			observation:      observationFact,
+		}
+		outcome, err := runFixtureServiceWithRecord(
+			t,
+			f,
+			crafted,
+			func(ctx context.Context, service *durableClaimService, state *progressAccessState) (durableClaimOutcome, error) {
+				request.progress = state
+				return service.recordProviderCallObservation(ctx, request)
+			},
+		)
+		t.Logf("provider observation without intent error: %v", err)
+		if !errors.Is(err, errInvalidDurableRecord) || outcome.hasRecord {
+			t.Fatalf("provider observation without intent outcome=%+v err=%v", outcome, err)
+		}
+		if !original.equal(f.record()) {
+			t.Fatal("provider observation without intent changed the stored record")
+		}
+	})
+	t.Run("provider observation requires dispatch", func(t *testing.T) {
+		f := progressFixture(t)
+		f.assignAndIntent(FixturePendingBeforeAssignment)
+		original := f.record()
+		observationFact := NewFixtureFactRef([32]byte{0x34}).value
+		crafted := original.clone()
+		crafted.effects.provider = durableProviderObservation{
+			kind: durableProviderObservationPending,
+			fact: newDurableEffectRefTime(observationFact, original.updatedAt),
+		}
+		request := recordProviderCallObservationRequest{
+			claim:            original.claim,
+			binding:          original.plan.Binding(),
+			expectedRevision: crafted.revision,
+			mutation:         durableMutationRef{ref: opaqueRef{value: []byte("fixed-provider-without-dispatch")}},
+			run:              f.run.value,
+			kind:             durableProviderObservationPending,
+			observation:      observationFact,
+		}
+		outcome, err := runFixtureServiceWithRecord(
+			t,
+			f,
+			crafted,
+			func(ctx context.Context, service *durableClaimService, state *progressAccessState) (durableClaimOutcome, error) {
+				request.progress = state
+				return service.recordProviderCallObservation(ctx, request)
+			},
+		)
+		t.Logf("provider observation without dispatch error: %v", err)
+		if !errors.Is(err, errInvalidDurableRecord) || outcome.hasRecord {
+			t.Fatalf("provider observation without dispatch outcome=%+v err=%v", outcome, err)
+		}
+		if !original.equal(f.record()) {
+			t.Fatal("provider observation without dispatch changed the stored record")
+		}
+	})
+	t.Run("reconciliation requires intent", func(t *testing.T) {
+		f := progressFixture(t)
+		f.assignAndIntent(FixturePendingBeforeAssignment)
+		original := f.record()
+		dispatchFact := NewFixtureFactRef([32]byte{0x35}).value
+		reconciliationFact := NewFixtureFactRef([32]byte{0x36}).value
+		crafted := original.clone()
+		crafted.effects = durableEffectFacts{
+			dispatch: newDurableEffectRefTime(dispatchFact, original.updatedAt),
+			reconciliation: durableReconciliationFact{
+				kind: durableReconciliationPending,
+				fact: newDurableEffectRefTime(reconciliationFact, original.updatedAt),
+			},
+		}
+		request := recordReconciliationEvidenceRequest{
+			claim:            original.claim,
+			binding:          original.plan.Binding(),
+			expectedRevision: crafted.revision,
+			mutation:         durableMutationRef{ref: opaqueRef{value: []byte("fixed-reconciliation-without-intent")}},
+			run:              f.run.value,
+			kind:             durableReconciliationPending,
+			reconciliation:   reconciliationFact,
+		}
+		outcome, err := runFixtureServiceWithRecord(
+			t,
+			f,
+			crafted,
+			func(ctx context.Context, service *durableClaimService, state *progressAccessState) (durableClaimOutcome, error) {
+				request.progress = state
+				return service.recordReconciliationEvidence(ctx, request)
+			},
+		)
+		t.Logf("reconciliation without intent error: %v", err)
+		if !errors.Is(err, errInvalidDurableRecord) || outcome.hasRecord {
+			t.Fatalf("reconciliation without intent outcome=%+v err=%v", outcome, err)
+		}
+		if !original.equal(f.record()) {
+			t.Fatal("reconciliation without intent changed the stored record")
+		}
+	})
+}
+
+func TestDurableServiceProviderCallObservationRefusesTerminalKindsOnExistingProvider(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		kind     durableProviderObservationKind
+		accepted bool
+	}{
+		{"accepted", durableProviderObservationAccepted, true},
+		{"not accepted", durableProviderObservationNotAccepted, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDurableFixture(t)
+			service := mustDurableService(t, newMemoryClaimStore(), fixedClaimClock{now: f.now})
+			created := mustServiceEstablish(t, service, f)
+			assigned := mustServiceAssign(t, service, f, created.record.revision)
+			intent := mustServiceIntent(t, service, f, assigned.record.revision)
+			dispatch := mustServiceDispatch(t, service, f, intent.record.revision)
+			var terminal durableClaimOutcome
+			var err error
+			if tc.accepted {
+				terminal, err = service.acceptWithReceipt(context.Background(), acceptWithReceiptRequest{
+					claim:            f.claim,
+					binding:          f.binding,
+					expectedRevision: dispatch.record.revision,
+					mutation:         mustPrivateMutationRef(t, []byte("private-terminal-accept-before-kind")),
+					receipt:          f.receipt,
+					accepted:         f.observation,
+				})
+			} else {
+				terminal, err = service.recordProvablyNotAccepted(context.Background(), recordProvablyNotAcceptedRequest{
+					claim:            f.claim,
+					binding:          f.binding,
+					expectedRevision: dispatch.record.revision,
+					mutation:         mustPrivateMutationRef(t, []byte("private-terminal-reject-before-kind")),
+					notAccepted:      f.observation,
+				})
+			}
+			if err != nil {
+				t.Fatalf("terminal precondition: %v", err)
+			}
+			outcome, err := service.recordProviderCallObservation(context.Background(), recordProviderCallObservationRequest{
+				claim:            f.claim,
+				binding:          f.binding,
+				expectedRevision: terminal.record.revision,
+				mutation:         mustPrivateMutationRef(t, []byte("private-provider-terminal-kind")),
+				run:              f.run,
+				kind:             tc.kind,
+				observation:      f.observation,
+			})
+			t.Logf("terminal provider observation kind error: %v", err)
+			if !errors.Is(err, errInvalidDurableRecord) || outcome.hasRecord {
+				t.Fatalf("terminal provider observation kind outcome=%+v err=%v", outcome, err)
+			}
+		})
+	}
+}
+
+func TestDurableServiceApplyFixtureProgressRefusesClosedCustody(t *testing.T) {
+	f := progressFixture(t)
+	f.establish(FixturePendingBeforeAssignment)
+	var state FixtureProgressDisposition
+	var progress FixtureProgress
+	var opErr error
+	outer, err := f.use(f.verify, func(ctx context.Context, access *ProgressAccess) error {
+		err := f.custody.Close()
+		if err != nil {
+			return err
+		}
+		state, progress, opErr = f.custody.ApplyFixtureProgress(
+			ctx,
+			access,
+			1,
+			NewFixtureMutationRef([32]byte{0x60}),
+			FixtureAssignRun{Run: f.run},
+		)
+		return nil
+	})
+	if outer != FixtureProgressCurrent || err != nil {
+		t.Fatalf("outer closed custody use: status=%d err=%v", outer, err)
+	}
+	t.Logf("closed custody error: %v", opErr)
+	if !errors.Is(opErr, errClaimStoreUnavailable) || state != FixtureProgressRefused || progress.Revision() != 0 {
+		t.Fatalf("closed custody outcome=%d revision=%d err=%v", state, progress.Revision(), opErr)
+	}
+}
+
+func TestDurableServiceFixtureMutationRejectsEndedAccessLifetimeBeforeCAS(t *testing.T) {
+	f := progressFixture(t)
+	f.assignAndIntent(FixturePendingBeforeAssignment)
+	before := f.record()
+	var state FixtureProgressDisposition
+	var progress FixtureProgress
+	var opErr error
+	outer, err := f.use(f.verify, func(ctx context.Context, access *ProgressAccess) error {
+		store := f.custody.custody.sqliteStore()
+		store.progressBeforeCASTest = func() {
+			access.state.life.closed.Store(true)
+		}
+		state, progress, opErr = f.custody.ApplyFixtureProgress(
+			ctx,
+			access,
+			3,
+			NewFixtureMutationRef([32]byte{0x61}),
+			FixtureRecordStaging{Fact: NewFixtureFactRef([32]byte{0x62})},
+		)
+		store.progressBeforeCASTest = nil
+		return nil
+	})
+	if outer != FixtureProgressCurrent || err != nil {
+		t.Fatalf("outer ended lifetime use: status=%d err=%v", outer, err)
+	}
+	t.Logf("ended lifetime error: %v", opErr)
+	if !errors.Is(opErr, errClaimStoreUnavailable) || state != FixtureProgressRefused || progress.Revision() != 0 {
+		t.Fatalf("ended lifetime outcome=%d revision=%d err=%v", state, progress.Revision(), opErr)
+	}
+	if !before.equal(f.record()) {
+		t.Fatal("ended lifetime changed the stored record")
+	}
+}
+
+func TestDurableServiceFixtureMutationRejectsUnqualifiedCustodyBeforeCAS(t *testing.T) {
+	f := progressFixture(t)
+	f.assignAndIntent(FixturePendingBeforeAssignment)
+	var state FixtureProgressDisposition
+	var progress FixtureProgress
+	var opErr error
+	outer, err := f.use(f.verify, func(ctx context.Context, access *ProgressAccess) error {
+		store := f.custody.custody.sqliteStore()
+		store.progressBeforeCASTest = func() {
+			_ = f.custody.Close()
+		}
+		state, progress, opErr = f.custody.ApplyFixtureProgress(
+			ctx,
+			access,
+			3,
+			NewFixtureMutationRef([32]byte{0x63}),
+			FixtureRecordStaging{Fact: NewFixtureFactRef([32]byte{0x64})},
+		)
+		return nil
+	})
+	if outer != FixtureProgressCurrent || err != nil {
+		t.Fatalf("outer unqualified custody use: status=%d err=%v", outer, err)
+	}
+	t.Logf("unqualified custody error: %v", opErr)
+	if !errors.Is(opErr, errClaimStoreUnavailable) || state != FixtureProgressRefused || progress.Revision() != 0 {
+		t.Fatalf("unqualified custody outcome=%d revision=%d err=%v", state, progress.Revision(), opErr)
 	}
 }
