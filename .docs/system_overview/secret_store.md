@@ -79,7 +79,7 @@ kind of document it is about and holds the document's SHA-256. So the message
 stays short however long the document is, and a store whose keys sign only short
 messages will do, such as AWS KMS with at most 4,096 bytes. AGS and EGS sign
 the statements of the [contracts](contracts.md), section 3, "Signed
-statements", still with the keys in their configuration files.
+statements".
 
 **Signatures are checked.** A service does not call `Sign` itself. It uses the
 interface's signer, which is made for one key name and one public key. The

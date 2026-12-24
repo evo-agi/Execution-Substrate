@@ -396,6 +396,7 @@ skips-itself execution-substrate/scripts TestVaultSetupGivesVaultItsDataFolderAs
 skips-itself execution-substrate/scripts TestVaultSetupGivesTheKeyToNoOtherProgram
 skips-itself execution-substrate/scripts TestVaultSetupInitGoesBack
 skips-itself execution-substrate/scripts TestVaultSetupKeepsToItsSigningKeys
+skips-itself execution-substrate/scripts TestVaultSetupKnowsAVaultThatNoLongerListens
 skips-itself execution-substrate/scripts TestVaultSetupMakesItsRootTokenUndisturbed
 skips-itself execution-substrate/scripts TestVaultSetupNamesWhatElseStartsVault
 skips-itself execution-substrate/scripts TestVaultSetupNamesWhatIsNotItsOwn
