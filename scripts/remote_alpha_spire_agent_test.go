@@ -156,10 +156,12 @@ sys.exit(mod.main(sys.argv[3:], mod.Layout(**overrides)))
 // while it is enabled (<unit>.fail-next-enable makes the next enable fail
 // once); a "oneshot" unit's start runs its argv to the end and
 // records its result and start time; "daemon-reload" is logged and records
-// what it loaded. Such a unit reports its file as FragmentPath, the .conf
-// files in <unit file>.d as DropInPaths, and NeedDaemonReload=yes while its
-// file or drop-ins differ from what the last daemon-reload loaded. A unit
-// with "reads_requires" follows the Requires= lines of what was loaded. While
+// what it loaded, and "enable --now" and "disable --now" load the files too.
+// Such a unit reports its file as FragmentPath, the .conf files in
+// <unit file>.d as DropInPaths, and NeedDaemonReload=yes while its file or
+// drop-ins differ from what was loaded last. A unit with "reads_requires"
+// follows the Requires= lines of what was loaded, and has the properties
+// "props_without_spire" once none of these lines names SPIRE. While
 // <unit>.failed exists, a unit that does not run is failed; reset-failed
 // removes it.
 const spireAgentHelperFakeSystemctl = `import json, os, signal, stat, subprocess, sys, time
@@ -292,6 +294,10 @@ def definition(u):
             parts.append(path + "\0absent")
     return "\n".join(parts)
 
+def load():
+    for u in cfg:
+        open(os.path.join(STATE, u + ".loaded-definition"), "w").write(definition(u))
+
 args = sys.argv[1:]
 if args == ["daemon-reload"]:
     with open(os.path.join(STATE, "daemon-reloads"), "a") as fh:
@@ -307,8 +313,7 @@ if args == ["daemon-reload"]:
             fh.write("reload\n")
         while os.path.exists(hold):
             time.sleep(0.05)
-    for u in cfg:
-        open(os.path.join(STATE, u + ".loaded-definition"), "w").write(definition(u))
+    load()
     sys.exit(0)
 if len(args) == 3 and args[0] in ("enable", "disable") and args[1] == "--now":
     unit = args[2]
@@ -323,6 +328,7 @@ if len(args) == 3 and args[0] in ("enable", "disable") and args[1] == "--now":
         open(marker, "w").close()
     elif os.path.exists(marker):
         os.unlink(marker)
+    load()
     rc = 0 if cfg[unit].get("timer") else start(unit) if args[0] == "enable" else stop(unit)
     if cfg[unit].get("leaves"):
         # Something the unit started lives on: a folder that turns up in /proc.
@@ -348,6 +354,8 @@ if cmd == "show":
               "DropInPaths": " ".join(dropins(unit)),
               "NeedDaemonReload": "yes" if cfg[unit].get("unit_file") and loaded(unit) and definition(unit) != state_file(unit, "loaded-definition", None) else "no"}
     values.update(cfg[unit].get("props", {}))
+    if not [u for u in requires(unit) if u.startswith("spire-")]:
+        values.update(cfg[unit].get("props_without_spire", {}))
     for p in props:
         print(p + "=" + values.get(p, ""))
     sys.exit(0)
@@ -796,8 +804,9 @@ func newSPIREAgentHelperBox(t *testing.T, svidTTL string) *spireAgentHelperBox {
 	return b
 }
 
-// emptyProcDir is a /proc without a process. The tests start SPIRE themselves,
-// which the helpers would take for programs that systemd does not know.
+// emptyProcDir is a /proc without a process other than the reader. The tests
+// start SPIRE themselves, which the helpers would take for programs that
+// systemd does not know.
 func emptyProcDir(t *testing.T, root string) string {
 	t.Helper()
 	dir := filepath.Join(root, "proc")

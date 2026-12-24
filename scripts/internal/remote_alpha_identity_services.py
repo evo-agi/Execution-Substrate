@@ -16,8 +16,9 @@ run again after a failure: they do what is still missing. Neither touches the
 data or the configuration of SPIRE, other than what recover does, or Vault.
 
 No ES run has a workload identity, so nothing on the box uses these services.
-"Off" is what systemd calls disabled and inactive. A service that is stopped
-but still enabled, or that failed, is not off: something stopped it.
+"Off" is what systemd calls disabled and inactive, with no SPIRE program left
+outside its units. A service that is stopped but still enabled, or that failed,
+is not off: something else stopped it.
 The contract is in .docs/system_overview/remote_supported_host_alpha.md,
 section "Remote SPIRE Off And On".
 """
@@ -63,6 +64,8 @@ UNIT_TIES = {
 UNIT_DEPENDENCY_KEYS = (*UNIT_TIES, "After")
 # TriggeredBy: a path, socket or timer unit that starts it.
 UNIT_REVERSE_PROPERTIES = (*UNIT_TIES.values(), "TriggeredBy")
+# Starting one of two units that conflict stops the other.
+UNIT_CONFLICT_PROPERTIES = ("Conflicts", "ConflictedBy")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -83,6 +86,14 @@ class Layout(spire.Layout):
     def units(self) -> tuple:
         """In the order off stops them. on starts the timer last."""
         return (self.refresh_unit_name + ".timer", self.agent_unit, self.server_unit)
+
+
+def read_unit_files(r, rep) -> None:
+    """Have systemd read every unit file. systemctl enable and disable do that
+    too, so a tie in a file that systemd has not read yet, such as a new
+    drop-in, would take effect only after this helper had looked for ties."""
+    r.run([r.L.systemctl_bin, "daemon-reload"], timeout=120)
+    rep.check("unit files", "ok", "systemd has read them again")
 
 
 def unit_state(r, unit: str) -> str:
@@ -194,9 +205,13 @@ def container_mounts(r, container: str) -> list[str]:
         return []
 
 
+def spire_folders(L: Layout) -> tuple:
+    return (os.path.dirname(L.agent_socket), os.path.dirname(L.server_socket), "/run/spire")
+
+
 def has_spire_folder(L: Layout, mounts: list[str]) -> bool:
     """Whether one of the paths lies in a SPIRE folder or holds one."""
-    folders = {os.path.realpath(f) + "/" for f in (os.path.dirname(L.agent_socket), os.path.dirname(L.server_socket), "/run/spire")}
+    folders = {os.path.realpath(f) + "/" for f in spire_folders(L)}
     paths = [os.path.realpath(m).rstrip("/") + "/" for m in mounts if m]
     return any(p.startswith(f) or f.startswith(p) for p in paths for f in folders)
 
@@ -238,6 +253,11 @@ def ties(r) -> list[tuple[str, str, str]]:
     return found
 
 
+def goes_on(line: str) -> bool:
+    """Whether systemd joins the line with the next one."""
+    return (len(line) - len(line.rstrip("\\"))) % 2 == 1
+
+
 def settings(text: str):
     """(its lines, what systemd reads) for each setting of a unit file. A line
     that ends in a backslash goes on in the next one. Comments are left out
@@ -251,7 +271,7 @@ def settings(text: str):
                 yield [line], ""
             continue
         lines.append(line)
-        if (len(line) - len(line.rstrip("\\"))) % 2:
+        if goes_on(line):
             joined += line[:-1] + " "
             continue
         yield lines, joined + line
@@ -260,9 +280,12 @@ def settings(text: str):
         yield lines, joined
 
 
-def without_services(text: str, services: tuple, path: str) -> tuple[str, set]:
+def without_services(text: str, L: Layout, path: str) -> tuple[str, set]:
     """A unit file's text without the services in its [Unit] dependencies, and
-    the (key, service) pairs that went."""
+    the (key, service) pairs that went. Refuses a file that names SPIRE in any
+    other setting, such as a wait for the agent's socket: the unit may not start
+    again without SPIRE."""
+    services = L.units()
     kept, gone, section = [], set(), ""
     for lines, setting in settings(text):
         stripped = setting.strip()
@@ -277,6 +300,12 @@ def without_services(text: str, services: tuple, path: str) -> tuple[str, set]:
             gone |= named
             words = [word for word in words if word not in services]
             lines = [f"{key}={' '.join(words)}"] if words else []
+            if any(goes_on(line) for line in lines):
+                raise Refusal(f"{path} has a backslash at the end of its {key}=, which would join it to the next line once the services are out; take the backslash out")
+        elif not section.startswith("[X-"):  # systemd skips those sections
+            for name in (*services, *spire_folders(L)):
+                if name in setting:
+                    raise Refusal(f"{path} names {name} in its {key}=, so its unit may not start again without SPIRE; take that out by hand")
         kept += lines
     return "\n".join(kept), gone
 
@@ -302,7 +331,7 @@ def es_unit_edits(r) -> list[UnitFile]:
             raise Refusal(f"{path} of {L.es_unit} is not there")
         data, st = read
         try:
-            text, gone = without_services(data.decode("utf-8"), L.units(), path)
+            text, gone = without_services(data.decode("utf-8"), L, path)
         except UnicodeDecodeError:
             raise Refusal(f"{path} is not UTF-8 text") from None
         if not gone:
@@ -328,11 +357,19 @@ def new_backup_dir(r) -> str:
     return path
 
 
+def es_unit_as_read(r) -> dict:
+    """What systemd has read about ES's unit, the services left out."""
+    props = r.unit_props(r.L.es_unit, ["LoadState", *UNIT_DEPENDENCY_KEYS])
+    return {key: sorted(set(value.split()) - set(r.L.units())) for key, value in props.items()}
+
+
 def edit_es_unit(r, rep, edits: list[UnitFile]) -> None:
     """Write the edits, have systemd read them, and check that ES is free of
-    the services. Puts the old files back when it is not."""
+    the services and otherwise the same. Puts the old files back when it is
+    not."""
     L = r.L
-    backup = new_backup_dir(r) if edits else ""
+    before = es_unit_as_read(r)
+    backup = new_backup_dir(r)
     for edit in edits:
         spire.create_exclusive(os.path.join(backup, os.path.basename(edit.path)), edit.old, 0o600, os.geteuid(), os.getegid())
     try:
@@ -342,17 +379,16 @@ def edit_es_unit(r, rep, edits: list[UnitFile]) -> None:
         left = ties(r)
         if left:
             raise Failure(f"{left[0][0]} still needs {left[0][1]} after the edit")
+        for key, value in es_unit_as_read(r).items():
+            if value != before.get(key):
+                raise Failure(f"the edit changed the {key}= of {L.es_unit} from {' '.join(before.get(key, [])) or 'nothing'} to {' '.join(value) or 'nothing'}")
     except (CommandError, Failure, OSError):
         with spire.signals_deferred():
             for edit in edits:
                 spire.atomic_write(edit.path, edit.old, stat.S_IMODE(edit.st.st_mode), edit.st.st_uid, edit.st.st_gid)
             r.run([L.systemctl_bin, "daemon-reload"], timeout=120)
-            if edits:
-                rep.action(f"put {', '.join(e.path for e in edits)} back as before")
+            rep.action(f"put {', '.join(e.path for e in edits)} back as before")
         raise
-    if not edits:
-        rep.action(f"had systemd read {L.es_unit} again; it no longer needs these services")
-        return
     rep.action(f"{L.es_unit} no longer needs these services; the file{'s' if len(edits) > 1 else ''} from before {'are' if len(edits) > 1 else 'is'} in {backup}")
 
 
@@ -407,6 +443,8 @@ def switch_off(r, rep, unit: str) -> None:
 
 def mode_off(r, rep, apply: bool) -> None:
     L = r.L
+    if apply:
+        read_unit_files(r, rep)
     todo = [unit for unit, state in survey(r, rep).items() if state not in ("off", "absent")]
     require_no_user(r, rep)
     edits = es_unit_edits(r)
@@ -417,24 +455,24 @@ def mode_off(r, rep, apply: bool) -> None:
             raise Refusal(f"{unit} needs {service}; this helper only takes {L.es_unit} off it")
         if (name, service) not in gone:
             left.append((service, name))
-    # An off that ended before systemd read the edited file leaves such a tie.
-    reread = bool(left) and r.unit_props(L.es_unit, ["NeedDaemonReload"]).get("NeedDaemonReload") == "yes"
-    if left and not reread:
+    # An off that ended before systemd read the edited file leaves such a tie,
+    # until --apply has systemd read it.
+    unread = bool(left) and r.unit_props(L.es_unit, ["NeedDaemonReload"]).get("NeedDaemonReload") == "yes"
+    if left and not unread:
         raise Refusal(f"{L.es_unit} is in {left[0][1]}= of {left[0][0]}, and no line of its unit file that this helper can edit says so; take it out by hand (systemctl cat {L.es_unit} shows its files)")
-    if not todo and not edits and not reread:
+    if not todo and not edits and not unread:
         rep.result, rep.message = "off", "nothing to change"
         return
+    rep.planned("have systemd read every unit file again")
     for edit in edits:
         rep.planned(f"take {', '.join(L.units()[1:])} out of the [Unit] dependencies in {edit.path}, keep the old file in a new folder under {L.backup_root}, and have systemd read it (ES keeps running)")
-    if reread and not edits:
-        rep.planned(f"have systemd read the changed files of {L.es_unit} (ES keeps running)")
     for unit in todo:
         rep.planned(f"stop and disable {unit}")
     if not apply:
         rep.result, rep.message = "planned", "no changes made; rerun with --apply"
         return
     pids = {unit: main_pid(r, unit) for unit in (L.es_unit, L.vault_unit)}
-    if edits or reread:
+    if edits:
         edit_es_unit(r, rep, edits)
     for unit in todo:
         switch_off(r, rep, unit)
@@ -457,6 +495,8 @@ def switch_on(r, rep, unit: str) -> None:
 def mode_on(r, rep, apply: bool) -> None:
     L = r.L
     timer, agent, server = L.units()
+    if apply:
+        read_unit_files(r, rep)
     states = survey(r, rep)
     for unit in (server, agent):
         if states[unit] == "absent":
@@ -465,6 +505,12 @@ def mode_on(r, rep, apply: bool) -> None:
     if not todo:
         rep.result, rep.message = "on", "nothing to change"
         return
+    for unit in todo:
+        props = r.unit_props(unit, list(UNIT_CONFLICT_PROPERTIES))
+        for other in " ".join(props.values()).split():
+            if r.unit_props(other, ["ActiveState"]).get("ActiveState") not in ("inactive", "failed"):
+                raise Refusal(f"{unit} and {other} exclude each other, so starting {unit} would stop {other}; take that Conflicts= out by hand (systemctl cat {unit} {other} shows their files)")
+    rep.planned("have systemd read every unit file again")
     for unit in todo:
         rep.planned(f"enable and start {unit}" + (", with a new identity if the old one has expired" if unit == agent else ""))
     if not apply:
