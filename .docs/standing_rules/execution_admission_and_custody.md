@@ -359,7 +359,9 @@ A genuinely Submit-disabled service does not acquire run or staging effects.
 canonical generated service remains Submit-configured and still performs key
 loading and root capability qualification before listening.
 Root claim refuses every pre-existing object and never chowns, chmods, adopts,
-recurses through or deletes it. Two missing roots under the same deepest
+recurses through or deletes it; the private keyed handoff's claim of a stopped
+attempt's root is the one exception
+(`../execution_lifecycle/reliable_submit_operational_handoff.md`, section 5). Two missing roots under the same deepest
 existing lookup context reject before provisioning; roots with provably
 disjoint existing parents may be created one component at a time with the pair
 requalified after each creation. Cleanup may remove only an exact object whose
@@ -877,7 +879,10 @@ following bounded slice rules without beginning the later semantic-plan repair:
   without symlink traversal. Submit exclusively creates the descriptor-held
   run-root name and refuses every pre-existing object type. It never adopts,
   mutates, quarantines, renames, or recursively deletes a pre-existing run
-  root. General residue discovery and cleanup scanning remain prohibited. The
+  root. Only the private keyed handoff reuses one: it completes in place the
+  locked root that a stopped attempt at the same run left
+  (`../execution_lifecycle/reliable_submit_operational_handoff.md`, section
+  5). General residue discovery and cleanup scanning remain prohibited. The
   sole enumeration exception is the bounded operation-local direct-child
   completeness check immediately before handoff; it neither follows nor
   changes an unexpected entry.

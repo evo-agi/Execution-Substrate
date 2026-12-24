@@ -154,6 +154,52 @@ func TestNewRefusesABlobFolderThatOthersCanWrite(t *testing.T) {
 	}
 }
 
+// The check of the paths ARS trusts comes before ARS opens its runtime record,
+// so it is what the operator reads when the runtime directory is missing or
+// refused. A new directory has no record of a sync that failed or that ARS
+// was killed in, so the refusal says to reboot first. No other path's does.
+func TestTheRefusalOfTheRuntimeDirectorySaysToRebootFirst(t *testing.T) {
+	const advice = "; if an ARS ran since the host started, reboot the host before you make a new runtime directory or name another one"
+	fixture := newTLSFixture(t)
+	for name, test := range map[string]struct {
+		arrange func(above string, cfg config.Config) error
+		want    string
+	}{
+		"missing": {func(above string, cfg config.Config) error {
+			return os.Remove(cfg.Storage.RuntimeDir)
+		}, "check storage.runtime_dir: lstat {dir}: no such file or directory" + advice},
+		"its group can write it": {func(above string, cfg config.Config) error {
+			return os.Chmod(cfg.Storage.RuntimeDir, 0o770)
+		}, "storage.runtime_dir {dir} has mode 0770: remove its group and other write permission (chmod go-w)" + advice},
+		"like /tmp": {func(above string, cfg config.Config) error {
+			return os.Chmod(cfg.Storage.RuntimeDir, 0o777|os.ModeSticky)
+		}, "storage.runtime_dir {dir} is a folder that other users can write, and its sticky bit does not protect the state in it: name a folder that other users cannot write" + advice},
+		"below a folder its group can write": {func(above string, cfg config.Config) error {
+			return os.Chmod(above, 0o770)
+		}, "{above}, above storage.runtime_dir, has mode 0770: its group and others must not write it" + advice},
+		"another path": {func(above string, cfg config.Config) error {
+			return os.Chmod(cfg.Storage.RootDir, 0o770)
+		}, "storage.root_dir {root} has mode 0770: remove its group and other write permission (chmod go-w)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			seeded := seedStorageFixture(t)
+			above := filepath.Join(t.TempDir(), "above")
+			runtimeDir := filepath.Join(above, "runtime")
+			if err := os.MkdirAll(runtimeDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cfg := buildConfig(fixture, seeded.RootDir, seeded.IndexPath, runtimeDir)
+			if err := test.arrange(above, cfg); err != nil {
+				t.Fatal(err)
+			}
+			want := strings.NewReplacer("{dir}", runtimeDir, "{above}", above, "{root}", seeded.RootDir).Replace(test.want)
+			if _, err := app.New(cfg); err == nil || err.Error() != want {
+				t.Fatalf("app.New = %v, want %s", err, want)
+			}
+		})
+	}
+}
+
 func TestBlobUploadStoresAndServesUploadedBlob(t *testing.T) {
 	fixture := newTLSFixture(t)
 	service, _ := startTestApp(t, fixture, seedEmptyStorageFixture(t))

@@ -53,8 +53,8 @@ func TestSignedStatementsAreDocumented(t *testing.T) {
 		"| `internal/contracts/signedstatement`, the message AGS and EGS sign | `kernel-level shared contract` |",
 		"`mount_targets` is omitted from the canonical bytes when empty, so the canonical bytes of a record from before it existed are the same.")
 	assertContainsAll(t, "boundaries", mustRead(t, ".docs/system_overview/boundaries.md"), "| `internal/contracts/signedstatement` |")
-	upgrade := compactDocSection(t, mustRead(t, remoteAlphaDoc), "## Remote AGS Upgrade", "## Claims Schema v2 Move")
-	assertContainsAll(t, "Remote AGS Upgrade", upgrade,
-		"AGS, EGS and ES have to agree on what a signature is over (`contracts.md`, section 3, \"Signed statements\"). An AGS built before that rule may move to a build with it only together with EGS and ES, with a new AGS signing key and all artifacts published again. This upgrade moves AGS alone and looks only at AGS, so its success does not say that ES takes what the new AGS signs.")
+	upgrade := compactDocSection(t, mustRead(t, remoteAlphaDoc), "## Remote Service Upgrade", "## Claims Schema v2 Move")
+	assertContainsAll(t, "Remote Service Upgrade", upgrade,
+		"AGS, EGS and ES have to agree on what a signature is over (`contracts.md`, section 3, \"Signed statements\"). An AGS or EGS built before that rule may move to a build with it only together with the other one and ES, with a new AGS signing key and all artifacts published again. For that move it is not enough to upgrade EGS before ES. One run of this upgrade moves one service and looks only at that one, so its success does not say that ES takes what the new AGS or EGS signs.")
 	assertContainsAll(t, "evidence seal", compactText(contracts), "- AGS signs a statement about the canonical aggregate evidence bytes (\"Signed statements\" below), and ES reconstructs those bytes and the statement before verifying the evidence `seal`.")
 }

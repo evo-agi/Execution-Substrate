@@ -131,6 +131,9 @@ func (c Config) Validate() error {
 	return nil
 }
 
+// RuntimeDirPath is the name of the runtime directory in TrustedPaths.
+const RuntimeDirPath = "storage.runtime_dir"
+
 // TrustedPaths are the paths of c that ARS holds to the parent-folder rule
 // when it starts (internal/pathtrust): its TLS files and its storage. The
 // folder of the index holds state too: ARS writes each new index and its
@@ -144,7 +147,7 @@ func (c Config) TrustedPaths() []pathtrust.Path {
 		{Name: "storage.root_dir", Value: c.Storage.RootDir, Folder: true},
 		{Name: "storage.index_file", Value: c.Storage.IndexFile},
 		{Name: "the folder of storage.index_file", Value: filepath.Dir(c.Storage.IndexFile), Folder: true},
-		{Name: "storage.runtime_dir", Value: c.Storage.RuntimeDir, Folder: true},
+		{Name: RuntimeDirPath, Value: c.Storage.RuntimeDir, Folder: true},
 	}
 }
 
