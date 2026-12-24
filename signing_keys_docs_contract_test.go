@@ -1,0 +1,86 @@
+package executionsubstrate_test
+
+import "testing"
+
+// TestSigningKeysInTheStoreAreDocumented holds what the pages promise, refuse
+// and limit about the signing keys of AGS and EGS, whose private halves only
+// the secret store has.
+func TestSigningKeysInTheStoreAreDocumented(t *testing.T) {
+	t.Parallel()
+	const configuration, contracts = ".docs/system_overview/configuration.md", ".docs/system_overview/contracts.md"
+	for _, section := range []struct {
+		page, from, to string
+		sentences      []string
+	}{
+		{configuration, "### Paths a service trusts", "## Workload-Zone Vault Runtime Config", []string{
+			"AGS and EGS refuse a config that other users can read (see \"Signing keys\"), and other users can neither read nor write the key file of a `secret_store` group.",
+		}},
+		{configuration, "## AGS", "## EGS", []string{
+			"- the secret store, with the Ed25519 key that `signer.key_name` names",
+			"- `signer.public_key_hex` must be the public key ES verifies with, and `signer.key_id` the signer key ID EGS allows",
+			"- AGS starts only once the store has signed with the key and the signature verifies under `signer.public_key_hex`",
+		}},
+		{configuration, "## EGS", "## Signing keys", []string{
+			"- the secret store, with the Ed25519 key that `signer.key_name` names. EGS signs the trust model for every request that carries a nonce, and ES makes one for every admission, so while the store is unavailable ES admits nothing",
+			"- EGS starts only once the store has signed with the key and the signature verifies under `signer.public_key_hex`",
+		}},
+		{configuration, "## Signing keys", "## Callers the repository's configs allow", []string{
+			"Whoever can sign with the AGS key can publish as any publisher, and whoever can sign with the EGS key can allow any signer, so ES's publisher checks, including workload grants that name the signer, hold only while nobody else can use those keys.",
+			"- Each host has its own AGS key and its own EGS key. They are made inside the host's secret store and do not leave it: AGS and EGS send what they sign to the store and get a signature back ([secret_store.md](secret_store.md)). No configuration file holds a private key.",
+			"A signature that does not verify under it is not used, so a wrong name or a wrong public key stops the service at its start.",
+			"It is a name: ES verifies with the key itself.",
+			"make it from the role, `ags` or `egs`, a hyphen, and the first 16 hex digits of the SHA-256 of the public key, so a new key gets a new key ID.",
+			"Its `configure --new-signing-key` makes the next key of a service, which changes nothing until the service's configuration names it.",
+			"- Whoever writes the config of AGS or EGS chooses the key and the store, so it is mode 0600 for supported-local, and `root:<service group>` mode 0640 for the Remote Alpha services. AGS and EGS refuse at startup a config that other users can read or write, that its group can write, or that is not a regular file.",
+			"moves AGS and EGS of the Remote Alpha box to their newest keys in the store and points EGS and ES at them, with a backup and a rollback",
+			"It also moves a host whose private keys are still in `ags.json` and `egs.json` to the store.",
+		}},
+		{contracts, "## 3B. Known Signing Key Contract", "## 3C. Secret Store Contract", []string{
+			"- `scripts/vault_setup.sh` makes each host's own AGS and EGS keys inside the host's secret store, and `scripts/72_supported_local_setup.sh` does the same for every supported-local install (`configuration.md`, \"Signing keys\").",
+			"or that is not a regular file, since whoever writes it chooses the key: the check is on the opened file.",
+			"- AGS and EGS check `signer.public_key_hex`, and use no signature that does not verify under it (`secret_store.md`, section 3), so neither can sign with a known key.",
+			"and there is no value for a private one (`private_key_hex`), so no configuration it ships or a script writes can give a real",
+		}},
+		{".docs/system_overview/remote_supported_host_alpha.md", "## Remote Signing Key Rotation", "After the rotation ES refuses evidence sealed with the old AGS key.", []string{
+			"The rotation changes only `ags.json`, `egs.json`, `es.json` and ARS's index file; it does not change a binary, a unit file, TLS material, `ars.json`, a key in the store, or a blob ARS stores.",
+			"where both then wait, unused, for the rotation: ```bash sudo scripts/vault_setup.sh configure --new-signing-key ags --new-signing-key egs ```",
+			"AGS, EGS and ES that sign and verify this way refuse the old configs, and older ones refuse the new configs. So the new binaries of the three services have to be in place, without a restart, before `apply`, which restarts all of them.",
+			"When that `apply` rolls back, it ends `rolled_back_unhealthy`, because the new binaries refuse the configs that it puts back: put the old binaries back and restart the services.",
+			"- AGS's or EGS's `signer` is not exactly an Ed25519 key with its four fields, or AGS and EGS share a key;",
+			"where `configure` writes the way to the store and the service's signing keys, is not such a file of root's that nobody else can write, names a key that is not finished, or has another `secret_store` than the service's config;",
+			"- AGS or EGS signs with a key that is not in that file, or with the last one there: there is no newer key to move to, and `check` names the command that makes one.",
+			"- EGS revokes the key ID that AGS would get;",
+			"The key ID is the role, a hyphen, and the first 16 hex digits of the SHA-256 of the public key. The rotation never sees a private key;",
+			"AGS and EGS listen only once the store has signed with the key that their config names;",
+			"The old keys stay in the store, so a rollback can sign with them.",
+		}},
+		{".docs/system_overview/remote_supported_host_alpha.md", "Other copies of the configs are out of date too.", "stand-in listeners for ARS and EGS", []string{
+			"none of them is a valid rollback target after the rotation.",
+			"A backup of the rotation that moved the host to the store, and every older one, holds private keys: its `ags.json` and `egs.json` have them. Once the rotated host has run its smoke test, delete those two files, and treat any copy of `/etc/execution-substrate` from that time as secret.",
+			"Once they are deleted, the folder can no longer be rolled back, and `check` and `apply` read only a finished rotation's records (`summary.json`, `rollback-started.json`, `rollback.json`), not its copies.",
+			"Roll back only while the box runs binaries that accept the old configs, so after the move to the store, put the old binaries back first: otherwise the rollback ends `rolled_back_unhealthy` with the services down.",
+		}},
+		{".docs/system_overview/observability.md", "AGS and EGS log one more event when they get no signature", "", []string{
+			"it carries the `error`, one line that says which operation failed and what to do, and nothing that the store sent (`.docs/system_overview/secret_store.md`, section 3). Their callers read only that there is no signature, and whether another try can work.",
+		}},
+		{".docs/system_overview/secret_store.md", "**Status.**", "## 2. What belongs in the store", []string{
+			"ES still reads its Nomad token and result key from files. They move in a change of their own, which updates this paragraph.",
+		}},
+		{".examples/config/README.md", "`scripts/vault_setup.sh`", "", []string{
+			"which makes them in the host's Vault",
+			"refuse a config file that other users can read or write, so a copy for a real host must be mode 0600, or 0640 for a group the service runs in.",
+		}},
+		{".runbooks/system/Governed Execution ES System Bring-Up.md", "The current bounded system still assumes:", "## Test Evidence", []string{
+			"both refuse to start while Vault is sealed or cannot be reached. AGS, EGS and ES refuse the keys of the example templates",
+			"That makes the keys inside Vault, where they stay.",
+			"Nothing in it is secret.",
+			"Whoever writes `ags.json` or `egs.json` chooses the key, so make each readable only by the account that runs its service (for example `chmod 0600`): AGS and EGS refuse to start on a config that other users can read or that its group can write.",
+		}},
+		{".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md", "Revoking a signer revokes every artifact", "", []string{
+			"None prints a Nomad token or the value of any other field of the config files. Do not change `egs.json` in an editor: whoever writes it chooses the lists and the key that EGS signs with, and the commands below change one entry and nothing else.",
+			"Do not change `ags.json` in an editor: whoever writes it chooses the key that AGS signs with, and the blocks below change the allowlist and nothing else. They print only the allowlist.",
+		}},
+	} {
+		assertContainsAll(t, section.page+", "+section.from, compactDocSection(t, mustRead(t, section.page), section.from, section.to), section.sentences...)
+	}
+}
