@@ -342,7 +342,6 @@ func TestARunMarkARSDoesNotBelieveStopsWrites(t *testing.T) {
 		mode    os.FileMode
 		want    string
 	}{
-		"empty":               {"", 0o600, " is not a run mark ARS wrote"},
 		"cut short":           {`{"boot_id":"` + bootA + `","runtime_rec`, 0o600, " is not a run mark ARS wrote"},
 		"no runtime record":   {`{"boot_id":"` + bootA + `"}`, 0o600, " is not a run mark ARS wrote"},
 		"others can write it": {`{"boot_id":"` + bootA + `","runtime_record":"` + recordPath + `"}`, 0o606, " has mode 0606: "},
@@ -361,5 +360,63 @@ func TestARunMarkARSDoesNotBelieveStopsWrites(t *testing.T) {
 		if got := readOrAbsent(t, path); got != c.content {
 			t.Fatalf("%s: run mark = %q, want %q left alone", name, got, c.content)
 		}
+	}
+}
+
+// A run mark that ARS cannot read or believe now may be believed later, once a
+// disk error passed or the operator took a permission away. So the ARS that it
+// stops leaves an empty runtime record empty. Filled, the record would pass
+// for the lost one, and the next ARS of the same boot would write again.
+func TestAnARSThatDoesNotBelieveTheRunMarkLeavesTheRecordEmpty(t *testing.T) {
+	useBootID(t, bootA)
+	clearSyncFailure(t)
+	runtimeDir, storageRoot := t.TempDir(), t.TempDir()
+	recordPath := filepath.Join(runtimeDir, runtimeRecordName)
+	path := writeRunMarkAt(t, storageRoot, bootA, recordPath)
+	must(t, os.Chmod(path, 0o620))
+	captureLog(t)
+	for start := 1; start <= 2; start++ {
+		must(t, restartARS(t, runtimeDir, storageRoot))
+		var failed EarlierSyncFailedError
+		if err := SyncFailure(); !errors.As(err, &failed) || !strings.Contains(err.Error(), path+" has mode 0620: ") {
+			t.Fatalf("start %d: SyncFailure() = %v, want the run mark refused", start, err)
+		}
+		if got := readOrAbsent(t, recordPath); got != "" {
+			t.Fatalf("start %d: the runtime record of the stopped ARS holds %d bytes, want none", start, len(got))
+		}
+	}
+	must(t, os.Chmod(path, 0o600))
+	logged := captureLog(t)
+	must(t, restartARS(t, runtimeDir, storageRoot))
+	requireLostRecord(t, "once the run mark is believed", logged.String(), recordPath)
+}
+
+// Only a power loss leaves an empty run mark, so the host booted since, and
+// ARS writes again without a step from the operator, also where it can read no
+// boot ID. An empty one that others can write is not believed either.
+func TestAnEmptyRunMarkCountsAsNone(t *testing.T) {
+	clearSyncFailure(t)
+	for _, bootID := range []string{bootB, ""} {
+		useBootID(t, bootID)
+		runtimeDir, storageRoot := t.TempDir(), t.TempDir()
+		path := filepath.Join(storageRoot, runMarkName)
+		must(t, os.WriteFile(path, nil, 0o600))
+		must(t, restartARS(t, runtimeDir, storageRoot))
+		if err := SyncFailure(); err != nil {
+			t.Fatalf("boot ID %q: SyncFailure() = %v, want none", bootID, err)
+		}
+		want := `{"boot_id":"` + bootID + `","runtime_record":"` + filepath.Join(runtimeDir, runtimeRecordName) + `"}`
+		if got := readOrAbsent(t, path); got != want {
+			t.Fatalf("boot ID %q: run mark = %q, want this ARS's own, %q", bootID, got, want)
+		}
+	}
+	storageRoot := t.TempDir()
+	path := filepath.Join(storageRoot, runMarkName)
+	must(t, os.WriteFile(path, nil, 0o600))
+	must(t, os.Chmod(path, 0o606))
+	captureLog(t)
+	must(t, restartARS(t, t.TempDir(), storageRoot))
+	if err := SyncFailure(); err == nil || !strings.Contains(err.Error(), path+" has mode 0606: ") {
+		t.Fatalf("SyncFailure() = %v, want an empty run mark that others can write refused", err)
 	}
 }

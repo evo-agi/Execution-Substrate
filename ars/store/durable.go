@@ -261,8 +261,10 @@ func clearSyncMark(path string) error {
 //
 // Every sync this process started has then ended, so it takes away its run
 // mark, unless its writes are stopped: then the next process has to stop too,
-// also when the runtime record is lost. It leaves a run mark that it did not
-// write, such as that of another ARS process that runs.
+// also when the runtime record is lost. A process that wrote no run mark, such
+// as one that another ARS kept from starting, leaves the one it found. One
+// that wrote its own removes what is at that path now. That is another ARS's
+// only when two started on one storage at the same moment.
 func FinishSyncs() {
 	finishingSyncs.Store(true)
 	syncLock.Lock()
@@ -350,7 +352,8 @@ func (m runMark) content() []byte {
 }
 
 // readRunMark returns the run mark at path. The error is os.ErrNotExist when
-// there is none, and says what is wrong with one that ARS does not believe.
+// there is none or an empty one, and says what is wrong with one that ARS does
+// not believe.
 func readRunMark(path string) (runMark, error) {
 	if err := pathtrust.Service("ARS").CheckItself(pathtrust.Path{Name: "the run mark", Value: path}); err != nil {
 		return runMark{}, err
@@ -358,6 +361,12 @@ func readRunMark(path string) (runMark, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return runMark{}, err
+	}
+	// ARS renames its run mark into place whole, so an empty one is what a
+	// power loss left: the name reached the disk and the content did not. The
+	// host booted since, so it says no more than none.
+	if len(data) == 0 {
+		return runMark{}, os.ErrNotExist
 	}
 	var mark runMark
 	if err := json.Unmarshal(data, &mark); err != nil || mark.RuntimeRecord == "" {
@@ -614,12 +623,13 @@ func decodeRuntimeRecord(path string, data []byte) syncFailureMarker {
 //
 // A run mark in the first of storageDirs, the storage root, that names this
 // boot and a runtime record which is not the one opened, or which was missing
-// or empty, stops writes too (runMark). Nothing is written then, so that each
-// later start in this boot finds the same. A process that may write leaves
+// or empty, stops writes too (runMark). A start whose writes are stopped
+// leaves the runtime record and the run mark as they are, so that each later
+// start in this boot finds the same. A process that may write leaves
 // its own run mark there. It does so twice: first without a sync, as a marker
 // is written, so that the mark is there before the first sync that a kill
 // could cut off, and then as WriteFileAtomically writes, because a file that
-// was never synced can be empty after a power loss, and ARS cannot date it.
+// was never synced can be empty after a power loss, and then says nothing.
 func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 	if err := openSyncFailureRecords(runtimeDir, storageDirs); err != nil {
 		return err
@@ -762,12 +772,8 @@ func openSyncFailureRecords(runtimeDir string, storageDirs []string) error {
 			consider(runMarkAt, syncFailureMarker{Error: err.Error()})
 		case ofEarlierBoot(mark.BootID):
 		default:
-			if mark.RuntimeRecord != recordPath || len(data) == 0 {
-				if interrupted == nil {
-					interrupted = &EarlierSyncInterruptedError{LostRecord: mark.RuntimeRecord}
-				}
-				// An empty record that ARS filled would pass for the lost one.
-				clearRecord = false
+			if (mark.RuntimeRecord != recordPath || len(data) == 0) && interrupted == nil {
+				interrupted = &EarlierSyncInterruptedError{LostRecord: mark.RuntimeRecord}
 			}
 			// A reboot does not outdate this mark, and can lose its record. So
 			// the operator removes it with whatever else stops writes.
@@ -800,7 +806,10 @@ func openSyncFailureRecords(runtimeDir string, storageDirs []string) error {
 			return fmt.Errorf("remove %s, which an ARS process left before the host rebooted: %w", path, err)
 		}
 	}
-	if clearRecord {
+	// An ARS whose writes are stopped starts no sync, so it needs no filled
+	// record, and it must not fill an empty one: that would pass for the lost
+	// one at a later start, also where this start could not read the run mark.
+	if clearRecord && refusal == nil {
 		if err := writeRuntimeRecord(record, recordPath, blankRuntimeRecord()); err != nil {
 			return fmt.Errorf("ARS cannot write its runtime record %s (%v); %s", recordPath, err, newRuntimeDirAdvice)
 		}
