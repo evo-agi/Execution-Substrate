@@ -664,6 +664,18 @@ try:
     out["walk_lstat"] = path_case(walkroot, walk=True)
 finally:
     m.os.walk = real_walk
+acl_calls = []
+real_acl = m.build_acl_problem
+def fake_acl(path, st, builder, any_list=False):
+    if path == good:
+        acl_calls.append(path)
+    return None
+m.build_acl_problem = fake_acl
+try:
+    out["dedup_problems"] = m.build_path_problems(os.path.join(good, "..", "good"), me, sticky_ok=True)
+finally:
+    m.build_acl_problem = real_acl
+out["dedup_acl_calls"] = len(acl_calls)
 print(json.dumps(out))`
 	var got map[string]any
 	runDeployBuildRulesProbe(t, probe, &got)
@@ -727,6 +739,12 @@ print(json.dumps(out))`
 	requireContains("walk_sticky", "link is a symbolic link")
 	requireContains("walk_error", "bad: Permission denied")
 	requireContains("walk_lstat", "missing: No such file or directory")
+	if got["dedup_acl_calls"] != float64(1) {
+		t.Errorf("dedup_acl_calls: %v, want the repeated folder judged once", got["dedup_acl_calls"])
+	}
+	if list, ok := got["dedup_problems"].([]any); !ok || len(list) != 0 {
+		t.Errorf("dedup_problems: %v, want no problems", got["dedup_problems"])
+	}
 }
 
 func TestRemoteAlphaDeployESBinariesBuildDeployBuildRulesBuildInputsAndRefusalLimits(t *testing.T) {
@@ -1644,7 +1662,7 @@ func TestRemoteAlphaDeployESBinariesBuildDeployBuildRulesCmdBuildBrokenLinks(t *
 func TestRemoteAlphaDeployESBinariesBuildDeployBuildRulesWritePayloadAndScripts(t *testing.T) {
 	t.Parallel()
 	probe := DeployBuildRulesOutcomePrelude + `
-import stat
+import errno, stat
 base = os.path.realpath(os.getcwd())
 out = {}
 def mode(path):
@@ -1672,6 +1690,19 @@ try:
 finally:
     os.umask(old_umask)
 out["wp_umask_mode"] = mode(os.path.join(second, "a"))
+failing_root = os.path.join(parent, "fchmod-fails")
+real_fchmod = m.os.fchmod
+def failing_fchmod(fd, mode):
+    raise OSError(errno.EIO, os.strerror(errno.EIO))
+m.os.fchmod = failing_fchmod
+old_umask = os.umask(0o022)
+try:
+    out["wp_fchmod_fail"] = DeployBuildRulesOutcome(lambda: m.write_payload(failing_root, {"a": b"alpha"}))
+finally:
+    os.umask(old_umask)
+    m.os.fchmod = real_fchmod
+left = os.path.join(failing_root, "a")
+out["wp_fchmod_left"] = [os.path.exists(left), mode(left) if os.path.exists(left) else "", read(left) if os.path.exists(left) else ""]
 real_mkdir = m.os.mkdir
 out_target = os.path.join(base, "outside")
 with open(out_target, "wb") as handle:
@@ -1788,6 +1819,16 @@ print(json.dumps(out))`
 	}
 	if got["wp_umask_mode"] != "0o755" {
 		t.Errorf("payload file mode under umask 077: %v, want 0o755", got["wp_umask_mode"])
+	}
+	fchmodFail, ok := got["wp_fchmod_fail"].([]any)
+	if !ok || len(fchmodFail) != 2 || fchmodFail[0] != false ||
+		!strings.Contains(fmt.Sprint(fchmodFail[1]), "OSError") ||
+		!strings.Contains(fmt.Sprint(fchmodFail[1]), "Errno 5") {
+		t.Fatalf("wp_fchmod_fail: %v, want the fchmod OSError", got["wp_fchmod_fail"])
+	}
+	left, ok := got["wp_fchmod_left"].([]any)
+	if !ok || len(left) != 3 || left[0] != true || left[1] != "0o755" || left[2] != "" {
+		t.Errorf("wp_fchmod_left: %v, want the empty payload file left with mode 0755", got["wp_fchmod_left"])
 	}
 	for name, kind := range map[string]string{
 		"wp_symlink": "FileExistsError",
