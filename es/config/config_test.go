@@ -122,8 +122,6 @@ func TestRetainedResultAuthConfigRequiresCanonicalExplicitInputs(t *testing.T) {
 		{"missing key path", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "" }},
 		{"relative key path", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "key" }},
 		{"unclean key path", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "/tmp/es-auth/../key" }},
-		{"key in results", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "/tmp/es-results/key" }},
-		{"key in staging", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "/tmp/es-stage/key" }},
 		{"missing key id", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyID = "" }},
 		{"key path with trailing whitespace", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "/tmp/es-auth/key " }},
 		{"key path with NUL", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "/tmp/es-auth/key\x00" }},
@@ -144,7 +142,7 @@ func TestRetainedResultAuthIdentifierShapeAndBounds(t *testing.T) {
 		"a", "z", "a0", "a9", "az", "test_store", "a1", "a-b", "a_b", strings.Repeat("a", 32),
 	} {
 		cfg := RetainedResultAuthConfig{StoreID: id, KeyID: id, KeyFile: "/tmp/external-auth/key"}
-		if err := cfg.Validate("execution.retained_result_auth", "/tmp/stage", "/tmp/results"); err != nil {
+		if err := cfg.Validate("execution.retained_result_auth"); err != nil {
 			t.Fatalf("valid retained result identifier %q refused: %v", id, err)
 		}
 	}
@@ -163,7 +161,7 @@ func TestRetainedResultAuthIdentifierShapeAndBounds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := RetainedResultAuthConfig{StoreID: tc.id, KeyID: "test_key", KeyFile: "/tmp/external-auth/key"}
-			err := cfg.Validate("execution.retained_result_auth", "/tmp/stage", "/tmp/results")
+			err := cfg.Validate("execution.retained_result_auth")
 			t.Logf("retained result identifier %q error: %v", tc.id, err)
 			if err == nil || !strings.Contains(err.Error(), "retained_result_auth.store_id") || !strings.Contains(err.Error(), "canonical 1-32 byte identifier") {
 				t.Fatalf("Validate() = %v, want the store_id identifier refusal", err)
@@ -215,12 +213,12 @@ func TestRetainedResultSubmitExamplesPassFullConfigValidation(t *testing.T) {
 
 func TestRetainedResultRootParentIsOutsideSupportedPlacement(t *testing.T) {
 	cfg := RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/tmp/external-auth/key"}
-	if err := cfg.Validate("execution.retained_result_auth", "/tmp/stage", "/tmp/results"); err != nil {
+	if err := cfg.Validate("execution.retained_result_auth"); err != nil {
 		t.Fatalf("nested external key rejected: %v", err)
 	}
 	for _, path := range []string{"/key", "/"} {
 		cfg.KeyFile = path
-		err := cfg.Validate("execution.retained_result_auth", "/tmp/stage", "/tmp/results")
+		err := cfg.Validate("execution.retained_result_auth")
 		if err == nil || !strings.Contains(err.Error(), "execution.retained_result_auth.key_file") ||
 			!strings.Contains(err.Error(), "non-root parent") || strings.Contains(err.Error(), path) {
 			t.Fatalf("root-parent key did not fail with bounded field reason: %v", err)
@@ -228,22 +226,20 @@ func TestRetainedResultRootParentIsOutsideSupportedPlacement(t *testing.T) {
 	}
 }
 
-func TestRetainedResultReviewKeyExclusionUsesEffectivePaddedRoots(t *testing.T) {
-	valid := ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage ",
-		ResultsRootDir:             " /tmp/es-results ",
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
-		RetainedResultAuth:         RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/tmp/es-auth /key"},
-	}
-	if err := valid.Validate("execution"); err != nil {
+// The placement check compares paths with the execution roots as ES opens
+// them: without white space around them.
+func TestPlacementUsesExecutionRootsWithoutPadding(t *testing.T) {
+	valid := validSubmitTestConfig()
+	valid.Execution.StagingRootDir = "/tmp/es-stage "
+	valid.Execution.ResultsRootDir = " /tmp/es-results "
+	valid.Execution.RetainedResultAuth.KeyFile = "/tmp/es-auth /key"
+	if err := valid.Validate(); err != nil {
 		t.Fatalf("distinct canonical key parent was rejected: %v", err)
 	}
 	for _, keyPath := range []string{"/tmp/es-stage/auth/key", "/tmp/es-results/auth/key"} {
 		cfg := valid
-		cfg.RetainedResultAuth.KeyFile = keyPath
-		if err := cfg.Validate("execution"); err == nil || !strings.Contains(err.Error(), "retained_result_auth.key_file") {
+		cfg.Execution.RetainedResultAuth.KeyFile = keyPath
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "retained_result_auth.key_file") {
 			t.Fatalf("key inside normalized execution root was accepted: %v", err)
 		}
 	}
@@ -2065,23 +2061,84 @@ func TestNomadTokenFileMustBeACleanAbsolutePathWithANonRootParent(t *testing.T) 
 	}
 }
 
-func TestNomadTokenFileMustStayOutsideExecutionStorageAndDifferFromTheResultKey(t *testing.T) {
-	for _, path := range []string{
-		"/tmp/es-stage/nomad-token",
-		"/tmp/es-stage",
-		"/tmp/es-results/nomad/token",
-		"/external/private/retained-result-auth/key",
-		"/run/spire/sockets/es-token",
-		"/run/spire/sockets/nomad/es-token",
-	} {
-		t.Run(path, func(t *testing.T) {
-			cfg := validSubmitTestConfig()
-			cfg.Nomad.TokenFile = path
-			err := cfg.Validate()
-			if err == nil || !strings.Contains(err.Error(), "nomad.token_file") {
-				t.Fatalf("misplaced nomad.token_file %q accepted or misreported: %v", path, err)
+func TestNomadTokenFileMustDifferFromTheResultKey(t *testing.T) {
+	cfg := validSubmitTestConfig()
+	cfg.Nomad.TokenFile = cfg.Execution.RetainedResultAuth.KeyFile
+	if err := cfg.Validate(); err == nil || err.Error() != "nomad.token_file must differ from execution.retained_result_auth.key_file" {
+		t.Fatalf("one file for the token and the key: %v", err)
+	}
+}
+
+// SPIRE-DIR-PLACEMENT: one check keeps every path ES trusts out of the
+// folders that runs can reach, and those folders out of it.
+func TestTrustedPathsMustStayOutsideTheFoldersRunsReach(t *testing.T) {
+	set := map[string]func(*Config, string){
+		"tls.cert_file":      func(c *Config, v string) { c.TLS.CertFile = v },
+		"tls.key_file":       func(c *Config, v string) { c.TLS.KeyFile = v },
+		"tls.client_ca_file": func(c *Config, v string) { c.TLS.ClientCAFile = v },
+		"dependencies.artifact_registry.client_cert_file":    func(c *Config, v string) { c.Dependencies.ArtifactRegistry.ClientCertFile = v },
+		"dependencies.artifact_registry.client_key_file":     func(c *Config, v string) { c.Dependencies.ArtifactRegistry.ClientKeyFile = v },
+		"dependencies.artifact_registry.root_ca_file":        func(c *Config, v string) { c.Dependencies.ArtifactRegistry.RootCAFile = v },
+		"dependencies.execution_governance.client_cert_file": func(c *Config, v string) { c.Dependencies.ExecutionGovernance.ClientCertFile = v },
+		"dependencies.execution_governance.client_key_file":  func(c *Config, v string) { c.Dependencies.ExecutionGovernance.ClientKeyFile = v },
+		"dependencies.execution_governance.root_ca_file":     func(c *Config, v string) { c.Dependencies.ExecutionGovernance.RootCAFile = v },
+		"nomad.root_ca_file":                                 func(c *Config, v string) { c.Nomad.RootCAFile = v },
+		"nomad.token_file":                                   func(c *Config, v string) { c.Nomad.TokenFile = v },
+		"execution.retained_result_auth.key_file":            func(c *Config, v string) { c.Execution.RetainedResultAuth.KeyFile = v },
+		"execution.runtime_support_binary":                   func(c *Config, v string) { c.Execution.RuntimeSupportBinary = v },
+		"state.dir":                                          func(c *Config, v string) { c.State.Dir = v },
+		"environment variable SSL_CERT_FILE":                 func(c *Config, v string) { c.SystemCABundleFile = v },
+	}
+	base := validSubmitTestConfig()
+	base.SystemCABundleFile = "/srv/es-own/ca.pem"
+	names := map[string]bool{"state.dir": true}
+	for _, path := range base.TrustedPaths() {
+		if !path.MadeAtStart {
+			names[path.Name] = true
+		}
+	}
+	for name := range names {
+		if set[name] == nil {
+			t.Errorf("no case for %s", name)
+		}
+	}
+	for name, setPath := range set {
+		if !names[name] {
+			t.Errorf("%s is not a trusted path", name)
+		}
+		control := validSubmitTestConfig()
+		setPath(&control, "/srv/es-own/path")
+		if err := control.Validate(); err != nil {
+			t.Errorf("control: %s outside every folder runs reach: %v", name, err)
+		}
+		for _, folder := range []struct{ name, path string }{
+			{"execution.staging_root_dir", "/srv/reached/es-stage"},
+			{"execution.results_root_dir", "/srv/reached/es-results"},
+			{"the folder of execution.spire_workload_api_socket_path", "/srv/reached/sockets"},
+		} {
+			want := name + " must be outside " + folder.name + ", and " + folder.name + " outside it: runs can reach that folder"
+			for _, path := range []string{folder.path + "/own/path", folder.path, "/srv/reached"} {
+				cfg := validSubmitTestConfig()
+				switch folder.name {
+				case "execution.staging_root_dir":
+					cfg.Execution.StagingRootDir = folder.path
+				case "execution.results_root_dir":
+					cfg.Execution.ResultsRootDir = folder.path
+				default:
+					cfg.Execution.SPIREWorkloadAPISocketPath = folder.path + "/agent.sock"
+				}
+				setPath(&cfg, path)
+				if err := cfg.Validate(); err == nil || err.Error() != want {
+					t.Errorf("%s at %s, %s at %s: %v, want %q", name, path, folder.name, folder.path, err, want)
+				}
 			}
-		})
+		}
+	}
+	// Without Submit no run reaches anything.
+	prepareOnly := validTestConfig()
+	prepareOnly.State.Dir = "/srv/reached"
+	if err := prepareOnly.Validate(); err != nil {
+		t.Errorf("control: a config without Submit: %v", err)
 	}
 }
 
