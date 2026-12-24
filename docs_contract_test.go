@@ -3383,7 +3383,7 @@ func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 	)
 	assertContainsAll(t, "current submit handler source", serverSource,
 		"func (s *Server) handleSubmit",
-		"ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r, admission.OperationSubmit)",
+		"ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r.WithContext(submitCtx), admission.OperationSubmit)",
 		"result, err := s.service.Submit(ctx, request)",
 	)
 	assertContainsAll(t, "current schema version default source", serviceSource,

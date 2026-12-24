@@ -871,7 +871,7 @@ func TestReliableSubmitFoundationDoesNotAlterCurrentPublicDeclarationOrConfig(t 
 	)
 	assertAdmissionFoundationContainsAll(t, "server strict submit path", serverSource,
 		"func (s *Server) handleSubmit",
-		"ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r, admission.OperationSubmit)",
+		"ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r.WithContext(submitCtx), admission.OperationSubmit)",
 		"result, err := s.service.Submit(ctx, request)",
 	)
 	assertAdmissionFoundationContainsAll(t, "strict decoder", httpxSource,
