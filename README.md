@@ -57,9 +57,9 @@ itself. [Components](#components) below says what each part does.
    mount request: its digest, target path and declared target. It does not look
    up a mounted artifact, its signature or a revocation; `submit` does.
 3. **Run.** ES submits a job to Nomad, which starts the workload in a Docker
-   container. A workload that needs secrets gets an identity from SPIRE and
-   logs in to Vault itself, so ES does not handle the workload's tokens or
-   secrets.
+   container. Every run gets an identity from SPIRE before its workload
+   starts. A workload that needs secrets logs in to Vault with it itself, so
+   ES does not handle the workload's tokens or secrets.
 4. **Observe.** The caller reads status, logs and the retained result through
    ES, and can ask ES to cancel. Status is derived from what Nomad reports. A
    cancel is a request to stop, not proof that the workload has stopped.
@@ -182,7 +182,7 @@ High-level layout:
 
 - `ars/`, `ags/`, `egs/`, `cgs/`, `es/` for the five Go services, one folder each
 - `cmd/` for the programs: one per service, plus `es-runtime-support` and `es-workload-api-mock`
-- `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, the refusal of signing keys anyone can know in `internal/knownkeys/`, the services' way to the store that holds their secrets in `internal/secretstore/`, and test helpers in `internal/testports/`, `internal/testtmpdir/` and `internal/testutil/`
+- `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, the refusal of signing keys anyone can know in `internal/knownkeys/`, the services' way to the store that holds their secrets in `internal/secretstore/`, the limit for configured timeouts in `internal/timeoutlimit/`, and test helpers in `internal/testports/`, `internal/testtmpdir/` and `internal/testutil/`
 - `.docs/` for authoritative design, contract, boundary, lifecycle, and governance docs
 - `.runbooks/` for operator-facing bring-up and verification steps
 - `scripts/` and `.examples/` for local verification helpers and inputs

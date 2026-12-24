@@ -21,7 +21,11 @@ All current services require:
 - `tls.key_file`
 - `tls.client_ca_file`
 
-In ES, `http.read_timeout_seconds`, `http.write_timeout_seconds` and `http.shutdown_timeout_seconds` must be at most 3600 (one hour); ES refuses a larger value at startup.
+A service that asks another service has a group for it under `dependencies`. Its `timeout_seconds` limits each request, and each connection that is being made: once for the connection and once for its TLS handshake. A connection needs limits of its own, because it can go on after the request that wanted it has ended. ES's `nomad.timeout_seconds` limits the request only; a connection to Nomad has fixed limits.
+
+ES and AGS do not follow a redirect from a service they ask. It counts as an answer with an unexpected status, and nothing is sent to the address it names.
+
+In ARS, EGS, AGS and ES, `http.read_timeout_seconds`, `http.write_timeout_seconds` and `http.shutdown_timeout_seconds` must be at most 3600 (one hour); the service refuses a larger value at startup.
 
 All path values are expected to be explicit local filesystem paths.
 
@@ -299,6 +303,8 @@ until then this section describes current behavior.
 - `signer.key_id`
 - `signer.private_key_hex`
 - `signer.public_key_hex`
+
+`dependencies.artifact_registry.timeout_seconds` must be at most 3600 (one hour), the same limit as the `http.*_timeout_seconds` fields (see "Shared Conventions"); AGS refuses a larger value at startup.
 
 ### Required external dependencies
 
