@@ -143,13 +143,19 @@ else
   exit "${curl_exit}"
 fi
 
+logs_failed="false"
 if [[ "${logs_http}" == "200" ]]; then
   print_logs
-elif [[ "${logs_http}" == "409" && "${terminal_state}" != "true" ]]; then
+elif [[ "${logs_http}" == "409" && "${terminal_state}" != "true" && "$(client_response_error_code "${logs_path}")" == "logs_unavailable" ]]; then
   echo "logs: not ready yet (current execution status is ${current_status}); retry later or set WAIT_FOR_TERMINAL=1" >&2
 else
   client_report_http_failure "logs" "${logs_http}" "${logs_path}"
-  exit 22
+  # What a run prints must not keep it from being canceled: ES refuses a log
+  # that is too large while the run still goes on.
+  if [[ "${terminal_state}" == "true" ]]; then
+    exit 22
+  fi
+  logs_failed="true"
 fi
 
 if [[ "${terminal_state}" == "true" ]]; then
@@ -181,4 +187,8 @@ if [[ "${DO_CANCEL}" == "1" ]]; then
   fi
   client_print_request_line POST "${cancel_url}" "" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}"
   client_print_payload "${cancel_path}"
+fi
+
+if [[ "${logs_failed}" == "true" ]]; then
+  exit 22
 fi

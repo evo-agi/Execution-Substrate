@@ -2071,7 +2071,9 @@ than choosing one.
 The query parameter `allow_incomplete=true` asks for what there is of a log
 that ES otherwise refuses as incomplete or too large. `true` is its only
 value: ES refuses any other, and the parameter given twice, with
-`400 invalid_request`.
+`400 invalid_request`. ES refuses a query that it cannot read whole in
+the same way, for example one with a broken percent escape or a semicolon,
+because the part it cannot read may be this parameter.
 
 ### Response contract
 
@@ -2187,7 +2189,7 @@ How ES knows what the log of a run has to be:
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
 | Invalid `run_id` | `400` | `invalid_run_id` |
-| `allow_incomplete` given twice, or with a value other than `true` | `400` | `invalid_request` |
+| `allow_incomplete` given twice, or with a value other than `true`, or a query that ES cannot read whole | `400` | `invalid_request` |
 | Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |
 | Allocation or logs not ready, or the stdout record not readable | `409` | `logs_unavailable` |
 | Logs longer than 64 MiB, without `allow_incomplete=true` | `409` | `logs_too_large` |
@@ -2628,7 +2630,7 @@ Successful response is `200` JSON with these fields:
 | Aggregate artifact evidence not registered for admission | `:prepare`, `:submit` | `404` | JSON | `artifact_evidence_not_found` |
 | Invalid `run_id` | `status`, `logs`, `result`, `cancel` | `400` | JSON | `invalid_run_id` |
 | Execution not found, or the caller is not the run's submitter | `status`, `logs`, `result`, `cancel` | `404` | JSON | `execution_not_found` |
-| `allow_incomplete` given twice, or with a value other than `true` | `logs` | `400` | JSON | `invalid_request` |
+| `allow_incomplete` given twice, or with a value other than `true`, or a query that ES cannot read whole | `logs` | `400` | JSON | `invalid_request` |
 | Logs not ready | `logs` | `409` | JSON | `logs_unavailable` |
 | Logs longer than 64 MiB | `logs` | `409` | JSON | `logs_too_large` |
 | Logs of a run that has ended not complete, or not known to be | `logs` | `409` | JSON | `logs_incomplete` |

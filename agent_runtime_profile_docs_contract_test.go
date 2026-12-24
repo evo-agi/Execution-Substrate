@@ -101,7 +101,7 @@ func TestOutputLimitsAreDocumented(t *testing.T) {
 func TestCompleteAndIncompleteLogsAreDocumented(t *testing.T) {
 	assertContainsAll(t, "complete and incomplete logs", compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/contracts.md"), "## 8. Logs contract", "## 9."),
 		"### Complete and incomplete logs",
-		"The query parameter `allow_incomplete=true` asks for what there is of a log that ES otherwise refuses as incomplete or too large. `true` is its only value: ES refuses any other, and the parameter given twice, with `400 invalid_request`.",
+		"The query parameter `allow_incomplete=true` asks for what there is of a log that ES otherwise refuses as incomplete or too large. `true` is its only value: ES refuses any other, and the parameter given twice, with `400 invalid_request`. ES refuses a query that it cannot read whole in the same way, for example one with a broken percent escape or a semicolon, because the part it cannot read may be this parameter.",
 		"- Successful Logs bytes are opaque authenticated workload output of at most 64 MiB (67,108,864 bytes), on every runtime profile. They are the bytes Nomad holds, including empty bodies: ES normalizes nothing, and cuts a log at 64 MiB only for a request with `allow_incomplete=true`.",
 		"The output of a run reaches ES through Docker's log and Nomad's copy of it, and both can lose parts. Docker drops its older log file when the run prints faster than Nomad copies. Nomad stops copying within milliseconds of the container's end, and keeps at most 10 files of 10 MB of a run's stdout, of which it drops the oldest. ES therefore compares each log with what the run printed. These rules hold on every runtime profile:",
 		"- `Execution-Substrate-Logs-Complete: true` says that the run has ended and that nothing it printed is missing. `false` says that the run still goes on, or that parts of its log are missing or may be.",
@@ -121,12 +121,12 @@ func TestCompleteAndIncompleteLogsAreDocumented(t *testing.T) {
 		"- A run has no record when its supervisor was killed before it could write one, for example by Nomad's own time limit, or when an ES from before this rule started it. ES then answers `409 logs_incomplete`. A record about another start of the run, or one whose content is not exactly as above, counts as none.",
 		"- When ES cannot read the record, or its size, owner or mode is not as above, ES tries again up to four times, because the host's mounts can change at that moment. When that does not help, ES answers `409 logs_unavailable`.",
 		"- The record is evidence about the log and nothing else: it holds none of the output, and ES reads no lifecycle state from it.",
-		"| `allow_incomplete` given twice, or with a value other than `true` | `400` | `invalid_request` |",
+		"| `allow_incomplete` given twice, or with a value other than `true`, or a query that ES cannot read whole | `400` | `invalid_request` |",
 		"| Logs longer than 64 MiB, without `allow_incomplete=true` | `409` | `logs_too_large` |",
 		"| Logs of a run that has ended with parts missing, or that ES cannot tell to be complete, without `allow_incomplete=true` | `409` | `logs_incomplete` |",
 	)
 	assertContainsAll(t, "complete and incomplete logs outside their own section", compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md")),
-		"| `allow_incomplete` given twice, or with a value other than `true` | `logs` | `400` | JSON | `invalid_request` |",
+		"| `allow_incomplete` given twice, or with a value other than `true`, or a query that ES cannot read whole | `logs` | `400` | JSON | `invalid_request` |",
 	)
 }
 

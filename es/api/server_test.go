@@ -70,9 +70,10 @@ func TestLifecycleHeadersExposeOutcomeEvidenceForLogsAndResult(t *testing.T) {
 // asked for the one kind of log and gets the other. Every log says what it is.
 func TestLogsReadAllowIncompleteFromTheQuery(t *testing.T) {
 	for _, test := range []struct {
-		query   string
-		allowed bool
-		refused bool
+		query      string
+		allowed    bool
+		refused    bool
+		unreadable bool
 	}{
 		{query: ""},
 		{query: "?"},
@@ -87,6 +88,15 @@ func TestLogsReadAllowIncompleteFromTheQuery(t *testing.T) {
 		{query: "?allow_incomplete=TRUE", refused: true},
 		{query: "?allow_incomplete=true&allow_incomplete=true", refused: true},
 		{query: "?allow_incomplete=true&allow_incomplete=false", refused: true},
+		// url.ParseQuery leaves out what it cannot read, and goes on.
+		{query: "?allow_incomplete=%ZZ", unreadable: true},
+		{query: "?allow_incomplete=false%ZZ", unreadable: true},
+		{query: "?allow_incomplete=true&allow_incomplete=%ZZ", unreadable: true},
+		{query: "?allow_incomplete=%ZZ&allow_incomplete=true", unreadable: true},
+		{query: "?allow_incomplete=true&allow_incomplete=false;x", unreadable: true},
+		{query: "?allow_incomplete=true;allow_incomplete=true", unreadable: true},
+		{query: "?allow_%ZZ=false&allow_incomplete=true", unreadable: true},
+		{query: "?other=%ZZ", unreadable: true},
 	} {
 		for _, complete := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s complete=%t", test.query, complete), func(t *testing.T) {
@@ -98,10 +108,14 @@ func TestLogsReadAllowIncompleteFromTheQuery(t *testing.T) {
 				}, "bootstrap", []string{"operator/local"}, func() bool { return true })
 				recorder := httptest.NewRecorder()
 				server.Handler().ServeHTTP(recorder, authorizedLifecycleRequest(http.MethodGet, "/v1/executions/run-0123456789abcdef/logs"+test.query))
-				if test.refused {
+				if test.refused || test.unreadable {
+					message := "allow_incomplete must be given once, as allow_incomplete=true, or left out"
+					if test.unreadable {
+						message = "the query cannot be read: give allow_incomplete=true, or no query"
+					}
 					if recorder.Code != http.StatusBadRequest || calls != 0 ||
 						!strings.Contains(recorder.Body.String(), `"code":"invalid_request"`) ||
-						!strings.Contains(recorder.Body.String(), "allow_incomplete must be given once, as allow_incomplete=true, or left out") {
+						!strings.Contains(recorder.Body.String(), message) {
 						t.Fatalf("HTTP %d after %d calls: %s", recorder.Code, calls, recorder.Body.String())
 					}
 					return

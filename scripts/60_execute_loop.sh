@@ -938,7 +938,8 @@ while true; do
           break
           ;;
         409)
-          if (( $(date +%s) > deadline_at_result )); then
+          # For a result that is too large, asking again gives the same answer.
+          if [[ "$(client_response_error_code "${RESULT_PATH}")" == "result_too_large" ]] || (( $(date +%s) > deadline_at_result )); then
             write_phase_http_error "result" "${result_http}" "${RESULT_PATH}" "execution result unavailable"
           fi
           sleep "${POLL_INTERVAL_SECONDS}"

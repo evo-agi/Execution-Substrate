@@ -854,17 +854,22 @@ func TestLogsUnavailableAdviceNeedsAReadableServiceCode(t *testing.T) {
 	}
 }
 
-// 50_lifecycle.sh is the only helper that reports a 409 from the logs route,
-// and only for a run that has ended: until then it says to retry later.
+// Logs that are not there are a failure for 50_lifecycle.sh only once the run
+// has ended: until then it says to retry later.
 func TestLifecycleScriptReportsLogsThatAreNotThere(t *testing.T) {
 	ws := newClientStubWorkspace(t)
 	run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{
 		"RUN_ID":           "run-0123456789abcdef",
+		"DO_CANCEL":        "1",
 		"STUB_LOGS_STATUS": "409",
 		"STUB_LOGS_BODY":   `{"success":false,"error":"execution logs are not available","code":"logs_unavailable"}`,
 	})
 	if run.exitCode != 22 {
 		t.Fatalf("exit code %d, want 22:\n%s", run.exitCode, run.output)
+	}
+	// There is nothing left to cancel.
+	if got := stubCallPaths(run.calls); len(got) != 2 || strings.Contains(strings.Join(got, " "), ":cancel") {
+		t.Errorf("made requests %q, want one for the status and one for the logs", got)
 	}
 	for _, want := range []string{
 		"logs: failed",
@@ -875,6 +880,69 @@ func TestLifecycleScriptReportsLogsThatAreNotThere(t *testing.T) {
 	} {
 		if !strings.Contains(run.output, want+"\n") {
 			t.Errorf("output lacks the line %q:\n%s", want, run.output)
+		}
+	}
+}
+
+// While a run goes on, only logs that are not there yet are worth asking for
+// again. 50_lifecycle.sh reports every other refusal of ES and exits 22, and
+// still sends a cancel that was asked for: a run could otherwise keep itself
+// from being canceled with what it prints.
+func TestLifecycleScriptReportsRefusedLogsOfARunThatGoesOn(t *testing.T) {
+	const runPath = "/v1/executions/run-0123456789abcdef"
+	refusal := func(code string) string {
+		return `{"success":false,"error":"refused by ES","code":"` + code + `"}`
+	}
+	for _, tc := range []struct {
+		name, status, body string
+		wantExit           int
+		wantOut            []string
+	}{
+		{"not there yet", "409", refusal("logs_unavailable"), 0, []string{
+			"logs: not ready yet (current execution status is running); retry later or set WAIT_FOR_TERMINAL=1"}},
+		{"too large", "409", refusal("logs_too_large"), 22, []string{
+			"logs: failed", "failure category: " + executionFailureCategory, "http status: 409", "service code: logs_too_large", "message: refused by ES"}},
+		// The run can end between the request for its status and this one.
+		{"incomplete", "409", refusal("logs_incomplete"), 22, []string{
+			"logs: failed", "failure category: " + executionFailureCategory, "http status: 409", "service code: logs_incomplete", "message: refused by ES"}},
+		{"no code", "409", "", 22, []string{"logs: failed", "http status: 409"}},
+		{"no runtime", "503", refusal("execution_runtime_unavailable"), 22, []string{
+			"logs: failed", "failure category: " + substrateCategory, "http status: 503", "service code: execution_runtime_unavailable"}},
+	} {
+		for _, cancel := range []bool{false, true} {
+			t.Run(tc.name+"/cancel="+strconv.FormatBool(cancel), func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				env := map[string]string{
+					"RUN_ID":           "run-0123456789abcdef",
+					"STUB_RUNNING":     "1",
+					"STUB_LOGS_STATUS": tc.status,
+					"STUB_LOGS_BODY":   tc.body,
+				}
+				wantCalls := []string{"GET " + runPath + "/status", "GET " + runPath + "/logs"}
+				if cancel {
+					env["DO_CANCEL"] = "1"
+					wantCalls = append(wantCalls, "POST "+runPath+":cancel")
+				}
+				run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, env)
+				if run.exitCode != tc.wantExit {
+					t.Errorf("exit code %d, want %d:\n%s", run.exitCode, tc.wantExit, run.output)
+				}
+				if got := stubCallPaths(run.calls); strings.Join(got, "\n") != strings.Join(wantCalls, "\n") {
+					t.Errorf("made requests %q, want %q", got, wantCalls)
+				}
+				for _, want := range tc.wantOut {
+					if !strings.Contains(run.output, want+"\n") {
+						t.Errorf("output lacks the line %q:\n%s", want, run.output)
+					}
+				}
+				if tc.wantExit != 0 && strings.Contains(run.output, "not ready yet") {
+					t.Errorf("output says to retry later:\n%s", run.output)
+				}
+				// The Revoke runbook tells the operator to look for this at the end.
+				if cancel && !strings.HasSuffix(run.output, "{\n    \"status\": \"cancel_requested\"\n}\n") {
+					t.Errorf("output does not end with the answer to the cancel:\n%s", run.output)
+				}
+			})
 		}
 	}
 }
@@ -972,7 +1040,7 @@ func TestExecuteLoopNeverTakesPartOfALogForTheWholeLog(t *testing.T) {
 			if !strings.Contains(run.output, tc.wantOut) {
 				t.Errorf("output lacks %q:\n%s", tc.wantOut, run.output)
 			}
-			if got := countStubLogRequests(run.calls); got != wantLogRequests {
+			if got := countStubRequests(run.calls, "/logs"); got != wantLogRequests {
 				t.Errorf("%d requests for the log, want %d", got, wantLogRequests)
 			}
 			summary := readExecuteLoopSummary(t, run)
@@ -1001,7 +1069,7 @@ func TestExecuteLoopWaitsForTheWholeLog(t *testing.T) {
 	if run.exitCode != 0 {
 		t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
 	}
-	if got := countStubLogRequests(run.calls); got != 3 {
+	if got := countStubRequests(run.calls, "/logs"); got != 3 {
 		t.Errorf("%d requests for the log, want 3", got)
 	}
 	logs, err := os.ReadFile(filepath.Join(run.workdirs[0], "logs.txt"))
@@ -1013,10 +1081,54 @@ func TestExecuteLoopWaitsForTheWholeLog(t *testing.T) {
 	}
 }
 
-func countStubLogRequests(calls []stubCurlCall) int {
+// A result that is too large stays too large, so the loop reports it at once.
+// One that is not there yet is worth asking for again.
+func TestExecuteLoopAsksAgainOnlyForAResultThatIsNotThereYet(t *testing.T) {
+	for _, tc := range []struct {
+		code, refusedUpTo            string
+		wantExit, wantResultRequests int
+	}{
+		{"result_too_large", "1", 1, 1},
+		{"result_unavailable", "1", 0, 2},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
+				map[string]string{
+					"WORKDIR_BASE":              filepath.Join(ws.dir, "workdirs"),
+					"AGS_URL":                   "",
+					"FETCH_RESULT":              "1",
+					"STUB_RESULT_CODE":          tc.code,
+					"STUB_RESULT_REFUSED_UP_TO": tc.refusedUpTo,
+				})
+			if run.exitCode != tc.wantExit {
+				t.Fatalf("exit code %d, want %d:\n%s", run.exitCode, tc.wantExit, run.output)
+			}
+			if got := countStubRequests(run.calls, "/result"); got != tc.wantResultRequests {
+				t.Errorf("%d requests for the result, want %d", got, tc.wantResultRequests)
+			}
+			summary := readExecuteLoopSummary(t, run)
+			if tc.wantExit == 0 {
+				if !summary.OK || !strings.Contains(run.output, "result: success bytes=11\n") {
+					t.Errorf("summary %+v, want ok with the result:\n%s", summary, run.output)
+				}
+				return
+			}
+			if summary.OK || summary.FailedPhase != "result" || summary.FailureCategory != executionFailureCategory || summary.ErrorCode != tc.code || summary.HTTPStatus != 409 {
+				t.Errorf("summary %+v, want failed phase result, code %s, http status 409", summary, tc.code)
+			}
+			if !strings.Contains(run.output, "run it again with less output") {
+				t.Errorf("output does not say what helps:\n%s", run.output)
+			}
+		})
+	}
+}
+
+func countStubRequests(calls []stubCurlCall, suffix string) int {
 	count := 0
 	for _, path := range stubCallPaths(calls) {
-		if strings.HasSuffix(path, "/logs") {
+		if strings.HasSuffix(path, suffix) {
 			count++
 		}
 	}

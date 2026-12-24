@@ -129,7 +129,7 @@ elif path == "/v1/executions:submit":
 elif path.endswith("/status"):
     status, answer = 200, {"status": "terminal", "terminal": True, "exit_code": int(os.environ.get("STUB_EXIT_CODE", "0"))}
     ended = os.environ.get("STUB_ENDS_AFTER_RUNNING_LOGS") and requests_of(path[:-len("/status")] + "/logs") > 0
-    if os.environ.get("STUB_RUNNING_LOGS") and not ended:
+    if (os.environ.get("STUB_RUNNING_LOGS") and not ended) or os.environ.get("STUB_RUNNING"):
         status, answer = 200, {"status": "running", "terminal": False}
     if os.environ.get("STUB_STATUS_SUBMITTED_MARKER"):
         status, answer = 200, {"status": "submitted", "terminal": False}
@@ -143,6 +143,10 @@ elif path.endswith("/logs"):
         answer = os.environ.get("STUB_LOGS_BODY", "")
     else:
         status, answer = 200, "STUB-WORKLOAD-LOG\n"
+elif path.endswith("/result") and os.environ.get("STUB_RESULT_CODE"):
+    status, answer = 200, "STUB-RESULT"
+    if requests_of(path) <= int(os.environ.get("STUB_RESULT_REFUSED_UP_TO", sys.maxsize)):
+        status, answer = 409, {"success": False, "error": "refused by ES", "code": os.environ["STUB_RESULT_CODE"]}
 elif path.endswith(":cancel") and method == "POST":
     status, answer = 200, {"status": "cancel_requested"}
 if isinstance(answer, str):

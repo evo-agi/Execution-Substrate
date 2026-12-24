@@ -177,7 +177,7 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 		}
 		httpx.WriteJSON(w, http.StatusOK, result)
 	case "logs":
-		allowIncomplete, queryErr := allowIncompleteFromQuery(r.URL.Query())
+		allowIncomplete, queryErr := allowIncompleteFromQuery(r.URL.RawQuery)
 		if queryErr != nil {
 			httpx.WriteJSON(w, http.StatusBadRequest, admission.ErrorResponse{
 				Success: false,
@@ -227,7 +227,13 @@ const queryAllowIncomplete = "allow_incomplete"
 
 // allowIncompleteFromQuery reads queryAllowIncomplete. "true" is its only
 // value: a misspelled one must not look like a request for a complete log.
-func allowIncompleteFromQuery(query url.Values) (bool, error) {
+// url.ParseQuery leaves out each part that it cannot read, which could be this
+// parameter, so ES refuses the whole query then.
+func allowIncompleteFromQuery(rawQuery string) (bool, error) {
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return false, fmt.Errorf("the query cannot be read: give %s=true, or no query", queryAllowIncomplete)
+	}
 	values, given := query[queryAllowIncomplete]
 	if !given {
 		return false, nil
