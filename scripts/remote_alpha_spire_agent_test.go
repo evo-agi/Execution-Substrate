@@ -1321,7 +1321,8 @@ func TestRemoteAlphaSPIREAgentPinAgainstRealSPIRE(t *testing.T) {
 	plan := b.helper("pin")
 	plan.expect(t, 0, "planned")
 	if steps, _ := plan.report["plan"].([]any); len(steps) != 5 || !strings.Contains(fmt.Sprint(steps[0]), "write the server bundle") ||
-		!strings.Contains(fmt.Sprint(steps[0]), "(current file: absent)") || !strings.Contains(fmt.Sprint(steps[4]), "install the bundle refresh timer") {
+		!strings.Contains(fmt.Sprint(steps[0]), "(current file: absent)") || !strings.Contains(fmt.Sprint(steps[4]), "install the bundle refresh timer") ||
+		!strings.HasSuffix(fmt.Sprint(steps[4]), "; on a failure put these files back as they were") {
 		t.Fatalf("expected 5 planned steps (bundle for an absent file, boot rule, config, restart, refresh timer):\n%s", plan)
 	}
 	if !bytes.Equal(spireAgentHelperRead(t, b.agentConf), original) || len(spireAgentHelperGlob(t, b.bundlePath)) != 0 || len(spireAgentHelperGlob(t, filepath.Join(b.tmpfilesDir, "etc/tmpfiles.d/*"))) != 0 ||

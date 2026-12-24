@@ -9,6 +9,7 @@ import (
 )
 
 type memoryClaimStore struct {
+	claimStore
 	mu               sync.Mutex
 	records          map[string]durableClaimRecord
 	commitUnknownCAS bool
@@ -84,6 +85,7 @@ func (s *countingClaimStore) compareAndSwapCount() int {
 }
 
 type fixedLoadClaimStore struct {
+	claimStore
 	record   durableClaimRecord
 	loadErr  error
 	casCount int
@@ -1259,6 +1261,7 @@ func TestDurableServiceCommitUnknownDoesNotFalsePositive(t *testing.T) {
 }
 
 type scriptedCommitUnknownStore struct {
+	claimStore
 	mu       sync.Mutex
 	current  durableClaimRecord
 	has      bool
