@@ -274,8 +274,8 @@ func TestInitMakesANewInstallationWithTheGivenFloor(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if storedApplicationID != 0x45535354 || storedVersion != 1 {
-		t.Fatalf("the database has application ID 0x%x and format %d, want 0x45535354 and format 1", storedApplicationID, storedVersion)
+	if storedApplicationID != 0x45535354 || storedVersion != 2 {
+		t.Fatalf("the database has application ID 0x%x and format %d, want 0x45535354 and format 2", storedApplicationID, storedVersion)
 	}
 	store := openAt(t, dir)
 	stored, err := store.Installation(context.Background())
