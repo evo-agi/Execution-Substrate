@@ -427,6 +427,11 @@ func TestHostUpdatesTakesTheSetupsLayout(t *testing.T) {
 		},
 		"network plugins of a package": func(h *updatesHost) { h.write("/opt/cni/bin/bridge", "", 0o755) },
 		"the window's time is changed": func(h *updatesHost) { h.write(windowUnit+".timer.d/time.conf", "[Timer]\n", 0o644) },
+		"other services have settings": func(h *updatesHost) {
+			h.write("/etc/systemd/system/docker.service.d/more.conf", "", 0o644)
+			h.write("/etc/systemd/system/container-tool.service.d/more.conf", "", 0o644)
+			h.link("/etc/systemd/system/container-tool.service", "docker.service")
+		},
 		"/opt is a disk":               func(h *updatesHost) { h.mounts("/opt") },
 		"the data folder is a disk":    func(h *updatesHost) { h.mounts("/opt/nomad/data") },
 		"the backups are a disk":       func(h *updatesHost) { h.mounts(nomadBackups) },
