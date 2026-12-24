@@ -1,6 +1,7 @@
 package admission
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -438,6 +439,76 @@ func TestResolvedPlanCustodyRepairMountNamesSubmitHandoff(t *testing.T) {
 	contents := filepath.Join(stagingRoot, result.RunID, "mounts", "00", "contents")
 	assertFileContent(t, filepath.Join(contents, "dir ", "a"), "space")
 	assertFileContent(t, filepath.Join(contents, "dir", "a"), "plain")
+}
+
+func TestSubmitRejectsOccupiedMountEntryBeforeNomad(t *testing.T) {
+	const occupiedName = "blocked"
+	for _, test := range []struct {
+		name        string
+		typeflag    byte
+		wantMessage string
+	}{
+		{"file", tar.TypeReg, "mount payload file creation failed"},
+		{"directory", tar.TypeDir, "mount payload directory creation failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newPreparedArtifactFixture(t).withMountTargets(t, "/execution/mounts/config")
+			archive := mustRuntimeMountArchiveBytes(t,
+				runtimeMountArchiveEntry{name: staticScriptEntrypointName, body: []byte(benignPolicyFixtureText()), typeflag: tar.TypeReg, mode: 0o755},
+				runtimeMountArchiveEntry{name: occupiedName, typeflag: test.typeflag, mode: 0o755},
+			)
+			fixture = fixture.withPayload(t, archive)
+			service, _, _ := newAdmissionTestService(t, fixture)
+			request := fixture.prepareRequest()
+			request.Invocation.Mounts = []RuntimeMount{{
+				Source:     MountSource{ArtifactDigest: fixture.discovery.Artifact.ArtifactDigest},
+				TargetPath: "/execution/mounts/config",
+				ReadOnly:   true,
+			}}
+			service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, archive, nil))
+			prepared, prepareErr := service.Prepare(testCallerContext(), request)
+			if prepareErr != nil || !prepared.Success {
+				t.Fatalf("Prepare refused the request before staging: prepared=%+v err=%+v", prepared, prepareErr)
+			}
+			nomadCalls := 0
+			service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				nomadCalls++
+				t.Fatalf("occupied mount entry must precede Nomad registration, got %s %q", request.Method, request.URL.Path)
+			}))
+			if beforeStagingChildRegistrationStatForTest != nil {
+				t.Fatal("staging registration hook is already installed")
+			}
+			hookCalls := 0
+			var occupyErr error
+			beforeStagingChildRegistrationStatForTest = func(relativePath string, fd int, directory bool) {
+				if !directory || relativePath != executionMountsStageDirName+"/00/contents" {
+					return
+				}
+				hookCalls++
+				occupiedFD, openErr := unix.Openat(fd, occupiedName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0o600)
+				if openErr != nil {
+					occupyErr = openErr
+					return
+				}
+				occupyErr = unix.Close(occupiedFD)
+			}
+			t.Cleanup(func() { beforeStagingChildRegistrationStatForTest = nil })
+			result, publicErr := service.Submit(testCallerContext(), request)
+			if occupyErr != nil {
+				t.Fatalf("occupy staged mount entry: %v", occupyErr)
+			}
+			if hookCalls != 1 {
+				t.Fatalf("staging registration hook calls = %d, want 1", hookCalls)
+			}
+			if result != (SubmitResult{}) {
+				t.Fatalf("failed mount staging returned a result: %+v", result)
+			}
+			if nomadCalls != 0 {
+				t.Fatalf("failed mount staging made %d Nomad calls", nomadCalls)
+			}
+			assertFixedPublicError(t, publicErr, http.StatusConflict, codeMountArtifactInvalid, test.wantMessage)
+		})
+	}
 }
 
 func TestSubmitRejectsRootTopologyDriftBeforeStagingClaimAndNomad(t *testing.T) {

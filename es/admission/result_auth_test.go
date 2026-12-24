@@ -167,6 +167,16 @@ func TestRetainedResultAuthKeyLoadRejectsUnsafeFiles(t *testing.T) {
 	if err == nil || badAuth != nil {
 		t.Fatalf("group-writable key parent directory was accepted: auth=%v err=%v", badAuth != nil, err)
 	}
+	if err := os.Chmod(keyDir, 0o702); err != nil {
+		t.Fatal(err)
+	}
+	badAuth, err = loadRetainedResultAuthenticator(cfg)
+	if err := os.Chmod(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err == nil || badAuth != nil {
+		t.Fatalf("world-writable key parent directory was accepted: auth=%v err=%v", badAuth != nil, err)
+	}
 	if err := os.WriteFile(keyPath, bytes.Repeat([]byte{0x44}, 32), 0o600); err != nil {
 		t.Fatal(err)
 	}

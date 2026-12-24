@@ -956,6 +956,29 @@ func TestRuntimeMountArchiveRejectsDirectoryBody(t *testing.T) {
 	}
 }
 
+func TestRuntimeMountArchiveRejectsDamagedGzipTrailer(t *testing.T) {
+	valid := mustRuntimeMountArchiveBytes(t,
+		runtimeMountArchiveEntry{name: "config", typeflag: tar.TypeReg, mode: 0o644, body: []byte("payload")},
+	)
+	checksumChanged := bytes.Clone(valid)
+	checksumChanged[len(checksumChanged)-8] ^= 0x01
+	truncated := bytes.Clone(valid[:len(valid)-4])
+	for _, test := range []struct {
+		name    string
+		archive []byte
+	}{
+		{"changed gzip checksum", checksumChanged},
+		{"last four bytes cut off", truncated},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, _, err := validateRuntimeMountArchive(test.archive, maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
+			if err == nil || err.Error() != "mount payload archive could not be read" {
+				t.Fatalf("%s: validateRuntimeMountArchive = %v, want %q", test.name, err, "mount payload archive could not be read")
+			}
+		})
+	}
+}
+
 func mustRuntimeMountDirectoryBodyArchive(t *testing.T, body []byte) []byte {
 	t.Helper()
 	var stream bytes.Buffer

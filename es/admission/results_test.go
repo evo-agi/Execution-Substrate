@@ -127,6 +127,58 @@ func TestRetainTerminalResultPackagesResultDirectory(t *testing.T) {
 	}
 }
 
+func TestRetainTerminalResultKeepsNestedFileAndFileBeforeEmptyDirectory(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		prepare func(t *testing.T, layout executionPackageLayout)
+		entries map[string]string
+	}{
+		{
+			name: "only file in a subfolder",
+			prepare: func(t *testing.T, layout executionPackageLayout) {
+				nested := filepath.Join(layout.resultStageDir, "nested")
+				if err := os.MkdirAll(nested, 0o755); err != nil {
+					t.Fatalf("mkdir nested result directory: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(nested, "result.json"), []byte("{\"status\":\"ok\"}\n"), 0o644); err != nil {
+					t.Fatalf("write nested result file: %v", err)
+				}
+			},
+			entries: map[string]string{"nested/result.json": "{\"status\":\"ok\"}\n"},
+		},
+		{
+			name: "file before an empty folder",
+			prepare: func(t *testing.T, layout executionPackageLayout) {
+				empty := filepath.Join(layout.resultStageDir, "b")
+				if err := os.MkdirAll(empty, 0o755); err != nil {
+					t.Fatalf("mkdir empty result folder: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(layout.resultStageDir, "a.txt"), []byte("ok\n"), 0o644); err != nil {
+					t.Fatalf("write a.txt: %v", err)
+				}
+			},
+			entries: map[string]string{"a.txt": "ok\n"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service, locator, layout := newResultTestService(t)
+			test.prepare(t, layout)
+			retained, err := service.retainTerminalResult(locator, testRunSubmitter)
+			if err != nil || !retained {
+				t.Fatalf("retainTerminalResult = retained:%t err:%v, want retained bundle", retained, err)
+			}
+			bundle, ok, readErr := service.readRetainedResultBundle(locator, testRunSubmitter)
+			if readErr != nil || !ok {
+				t.Fatalf("readRetainedResultBundle = ok:%t err:%v, want retained bundle", ok, readErr)
+			}
+			entries := readAdmissionResultBundleEntries(t, bundle.Payload)
+			if !reflect.DeepEqual(entries, test.entries) {
+				t.Fatalf("retained result entries = %#v, want %#v", entries, test.entries)
+			}
+		})
+	}
+}
+
 func TestRetainedResultBundleRemainsESOwnedOpaqueOutput(t *testing.T) {
 	service, locator, layout := newResultTestService(t)
 	for _, dir := range []string{
@@ -945,6 +997,53 @@ func TestRetainedResultAuthConflictingPublisherDoesNotOverwrite(t *testing.T) {
 	}
 	if bundle, resultErr := service.Result(testCallerContext(), locator.RunID); resultErr != nil || !bytes.Equal(bundle.Payload, beforeFinal) {
 		t.Fatalf("winner's committed bytes unavailable: err=%+v", resultErr)
+	}
+}
+
+func TestRetainedResultPublicationSecondPublisherInsideBeforePublishHook(t *testing.T) {
+	service, locator, _ := newResultTestService(t)
+	newRetainedResultStage(t, service, locator)
+	var secondRetained bool
+	var secondErr error
+	var finishedFinal os.FileInfo
+	var finishedRecord os.FileInfo
+	secondCalls := 0
+	retained, err := service.retainTerminalResultWithHooks(locator, testRunSubmitter, retainedResultInstallHooks{
+		beforePublish: func() error {
+			secondCalls++
+			secondRetained, secondErr = service.retainTerminalResult(locator, testRunSubmitter)
+			if secondErr != nil {
+				return secondErr
+			}
+			finishedFinal, secondErr = os.Lstat(service.retainedResultBundlePath(locator))
+			if secondErr != nil {
+				return secondErr
+			}
+			finishedRecord, secondErr = os.Lstat(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName))
+			return secondErr
+		},
+	})
+	if secondCalls != 1 || !secondRetained || secondErr != nil {
+		t.Fatalf("second publisher = calls:%d retained:%t err:%v, want one completed publication", secondCalls, secondRetained, secondErr)
+	}
+	if err != nil || !retained {
+		t.Fatalf("first publisher = retained:%t err:%v, want success with the finished pair", retained, err)
+	}
+	afterFinal, err := os.Lstat(service.retainedResultBundlePath(locator))
+	if err != nil || !os.SameFile(finishedFinal, afterFinal) {
+		t.Fatalf("first publisher replaced the second publisher's final: err=%v", err)
+	}
+	afterRecord, err := os.Lstat(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName))
+	if err != nil || !os.SameFile(finishedRecord, afterRecord) {
+		t.Fatalf("first publisher replaced the second publisher's record: err=%v", err)
+	}
+	bundle, ok, readErr := service.readRetainedResultBundle(locator, testRunSubmitter)
+	if readErr != nil || !ok {
+		t.Fatalf("finished retained pair = ok:%t err:%v, want readable", ok, readErr)
+	}
+	entries := readAdmissionResultBundleEntries(t, bundle.Payload)
+	if entries["summary.txt"] != "ok\n" {
+		t.Fatalf("retained bundle entries = %#v, want summary.txt", entries)
 	}
 }
 
@@ -1800,6 +1899,111 @@ func TestResultReturnsConflictBeforeTerminalExecution(t *testing.T) {
 	}
 }
 
+func TestResultAnswersMatchJobAndAllocationState(t *testing.T) {
+	const jobPath = "/v1/job/exec-run-0123456789abcdef"
+	allocationList := func(w http.ResponseWriter) {
+		_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
+	}
+	finishedAllocation := func(w http.ResponseWriter) {
+		_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead"}}}`))
+	}
+	runningAllocation := func(w http.ResponseWriter) {
+		_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"running"}}}`))
+	}
+	for _, test := range []struct {
+		name        string
+		jobStatus   string
+		allocations func(http.ResponseWriter)
+		allocation  func(http.ResponseWriter)
+		wantBundle  bool
+		wantStatus  int
+		wantCode    string
+		wantMessage string
+	}{
+		{
+			name:        "dead job without allocation",
+			jobStatus:   "dead",
+			allocations: func(w http.ResponseWriter) { _, _ = w.Write([]byte(`[]`)) },
+			wantBundle:  true,
+		},
+		{
+			name:        "dead job with running allocation",
+			jobStatus:   "dead",
+			allocations: allocationList,
+			allocation:  runningAllocation,
+			wantBundle:  true,
+		},
+		{
+			name:        "running job with finished allocation",
+			jobStatus:   "running",
+			allocations: allocationList,
+			allocation:  finishedAllocation,
+			wantBundle:  true,
+		},
+		{
+			name:        "running job with running allocation",
+			jobStatus:   "running",
+			allocations: allocationList,
+			allocation:  runningAllocation,
+			wantStatus:  http.StatusConflict,
+			wantCode:    codeResultUnavailable,
+			wantMessage: "execution is not terminal",
+		},
+		{
+			name:        "allocation list fails",
+			jobStatus:   "running",
+			allocations: func(w http.ResponseWriter) { w.WriteHeader(http.StatusBadGateway) },
+			wantStatus:  http.StatusServiceUnavailable,
+			wantCode:    codeExecutionRuntimeUnavailable,
+			wantMessage: "execution runtime returned status 502",
+		},
+		{
+			name:        "allocation is gone",
+			jobStatus:   "running",
+			allocations: allocationList,
+			allocation:  func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) },
+			wantStatus:  http.StatusConflict,
+			wantCode:    codeResultUnavailable,
+			wantMessage: "execution result is not available yet",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service, locator, _ := newResultTestService(t)
+			newRetainedResultStage(t, service, locator)
+			service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case jobPath:
+					job := `{"ID":"exec-run-0123456789abcdef","Status":"` + test.jobStatus + `",` + testSubmitterJobMeta + `}`
+					_, _ = w.Write([]byte(job))
+				case jobPath + "/allocations":
+					test.allocations(w)
+				case "/v1/allocation/alloc-1":
+					if test.allocation == nil {
+						t.Fatalf("unexpected allocation detail request")
+					}
+					test.allocation(w)
+				default:
+					t.Fatalf("unexpected Nomad path %q", r.URL.Path)
+				}
+			}))
+			bundle, publicErr := service.Result(testCallerContext(), locator.RunID)
+			if test.wantBundle {
+				if publicErr != nil || bundle.MediaType != resultBundleMediaType || len(bundle.Payload) == 0 {
+					t.Fatalf("Result = bundle:%q err:%+v, want retained bundle", bundle.Payload, publicErr)
+				}
+				entries := readAdmissionResultBundleEntries(t, bundle.Payload)
+				if entries["summary.txt"] != "ok\n" {
+					t.Fatalf("retained bundle entries = %#v, want summary.txt", entries)
+				}
+				return
+			}
+			if publicErr == nil || publicErr.Status != test.wantStatus || publicErr.Code != test.wantCode || publicErr.Message != test.wantMessage {
+				t.Fatalf("Result error = %+v, want %d %s %q", publicErr, test.wantStatus, test.wantCode, test.wantMessage)
+			}
+		})
+	}
+}
+
 func newResultTestService(t *testing.T) (*Service, executionLocator, executionPackageLayout) {
 	t.Helper()
 
@@ -2384,24 +2588,68 @@ func TestRetainedResultRevalidationAndEffectFailuresAreRefused(t *testing.T) {
 		}
 	})
 	t.Run("create temp visibility", func(t *testing.T) {
-		directory, runPath := newRetainedResultDirectoryFixture(t)
-		calls := 0
-		directory.verifyEffect = func() error {
-			calls++
-			if calls == 1 {
-				return injected
-			}
-			return nil
+		for failAt := 1; failAt <= 3; failAt++ {
+			t.Run(fmt.Sprintf("call %d", failAt), func(t *testing.T) {
+				directory, runPath := newRetainedResultDirectoryFixture(t)
+				calls := 0
+				directory.verifyEffect = func() error {
+					calls++
+					if calls == failAt {
+						return injected
+					}
+					return nil
+				}
+				name, file, err := directory.createTempFile()
+				if file != nil {
+					_ = file.Close()
+				}
+				if name != "" || file != nil || !errors.Is(err, injected) {
+					t.Fatalf("createTempFile failAt=%d = %q file:%t err:%v, want injected refusal", failAt, name, file != nil, err)
+				}
+				if calls != failAt {
+					t.Fatalf("createTempFile failAt=%d verify calls=%d, want %d", failAt, calls, failAt)
+				}
+				if failAt == 1 {
+					if matches, globErr := filepath.Glob(filepath.Join(runPath, ".result-*")); globErr != nil || len(matches) != 0 {
+						t.Fatalf("failed createTempFile stored temporaries: %v err=%v", matches, globErr)
+					}
+				}
+			})
 		}
-		name, file, err := directory.createTempFile()
-		if file != nil {
-			_ = file.Close()
-		}
-		if name != "" || file != nil || !errors.Is(err, injected) {
-			t.Fatalf("createTempFile = %q file:%t err:%v, want injected refusal", name, file != nil, err)
-		}
-		if matches, globErr := filepath.Glob(filepath.Join(runPath, ".result-*")); globErr != nil || len(matches) != 0 {
-			t.Fatalf("failed createTempFile stored temporaries: %v err=%v", matches, globErr)
+	})
+	t.Run("normalization evidence visibility", func(t *testing.T) {
+		const runID = "run-0123456789abcdef"
+		for failAt := 1; failAt <= 3; failAt++ {
+			t.Run(fmt.Sprintf("call %d", failAt), func(t *testing.T) {
+				directory, runPath := newRetainedResultDirectoryFixture(t)
+				marker := validOwnershipNormalizationMarker(runID)
+				markerBytes, err := json.Marshal(marker)
+				if err != nil {
+					t.Fatal(err)
+				}
+				markerBytes = append(markerBytes, '\n')
+				calls := 0
+				directory.verifyEffect = func() error {
+					calls++
+					if calls == failAt {
+						return injected
+					}
+					return nil
+				}
+				err = directory.ensureNormalizationEvidenceWithHook(&marker, markerBytes, ownershipExpectationsForRun(runID, directory.owner, false), nil)
+				if !errors.Is(err, injected) {
+					t.Fatalf("ensureNormalizationEvidenceWithHook failAt=%d = %v, want injected refusal", failAt, err)
+				}
+				if calls != failAt {
+					t.Fatalf("ensureNormalizationEvidenceWithHook failAt=%d verify calls=%d, want %d", failAt, calls, failAt)
+				}
+				markerPath := filepath.Join(runPath, ownershipNormalizationMarkerName)
+				if failAt == 1 {
+					if _, statErr := os.Lstat(markerPath); !os.IsNotExist(statErr) {
+						t.Fatalf("failed normalization evidence stored marker: %v", statErr)
+					}
+				}
+			})
 		}
 	})
 	t.Run("create temp chown", func(t *testing.T) {
