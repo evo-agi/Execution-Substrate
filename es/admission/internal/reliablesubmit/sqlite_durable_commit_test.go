@@ -167,7 +167,7 @@ func TestSQLiteClaimStoreGoesOnAfterAFailedCommit(t *testing.T) {
 			} else if inDatabase++; inDatabase%2 == 0 {
 				// The next connection writes at once. It has to put the old
 				// pages back too, not to empty the journal that holds them.
-				conn, err := f.c.base.store.checkedConn(context.Background())
+				conn, err := f.c.base.sqliteStore().checkedConn(context.Background())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -362,7 +362,7 @@ func TestOperationalCustodyKeepsTheLockOfAnotherCustody(t *testing.T) {
 	if f.establish(f.base) != OperationalApplied {
 		t.Fatal("establish")
 	}
-	conn, err := f.c.base.store.checkedConn(ctx)
+	conn, err := f.c.base.sqliteStore().checkedConn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +421,7 @@ func TestSQLiteClaimStoreEmptiesALeftoverJournal(t *testing.T) {
 		}
 		return info.Size()
 	}
-	conn, err := f.c.base.store.checkedConn(ctx)
+	conn, err := f.c.base.sqliteStore().checkedConn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,7 +454,7 @@ func TestSQLiteClaimStoreEmptiesALeftoverJournal(t *testing.T) {
 		if err := beginImmediate(ctx, conn); !errors.Is(err, errClaimStoreUnavailable) || size() != 1<<20 {
 			t.Fatalf("a write over a journal that cannot be emptied, now %d bytes: %v", size(), err)
 		}
-		if conn, err = f.c.base.store.checkedConn(ctx); err != nil {
+		if conn, err = f.c.base.sqliteStore().checkedConn(ctx); err != nil {
 			t.Fatal(err)
 		}
 		defer conn.Close()
@@ -473,7 +473,7 @@ func TestSQLiteClaimStoreEmptiesALeftoverJournal(t *testing.T) {
 	if err := os.Remove(journal); err != nil {
 		t.Fatal(err)
 	}
-	if conn, err = f.c.base.store.checkedConn(ctx); err != nil {
+	if conn, err = f.c.base.sqliteStore().checkedConn(ctx); err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
@@ -510,7 +510,7 @@ func TestSQLiteClaimStoreEmptiesALeftoverJournal(t *testing.T) {
 func TestSQLiteClaimStoreRefusesAWriteInALog(t *testing.T) {
 	ctx := context.Background()
 	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
-	store := f.c.base.store
+	store := f.c.base.sqliteStore()
 	conn, err := store.checkedConn(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -549,8 +549,8 @@ func TestOperationalCustodyRefusesAnotherDatabaseFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The pool closes every connection that nothing uses.
-	f.c.base.store.db.SetMaxIdleConns(0)
-	if stats := f.c.base.store.db.Stats(); stats.OpenConnections != 1 || stats.MaxOpenConnections != sqliteDefaultMaxOpenConns+1 {
+	f.c.base.sqliteStore().db.SetMaxIdleConns(0)
+	if stats := f.c.base.sqliteStore().db.Stats(); stats.OpenConnections != 1 || stats.MaxOpenConnections != sqliteDefaultMaxOpenConns+1 {
 		t.Fatalf("%d of %d connections keep the database file open, want 1 besides the %d for the work", stats.OpenConnections, stats.MaxOpenConnections, sqliteDefaultMaxOpenConns)
 	}
 	if err := f.c.qualify(); err != nil {

@@ -6,11 +6,9 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/binary"
 	"errors"
-	"net/url"
-	"path/filepath"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -276,62 +274,10 @@ func (r durableClaimRecord) validateActiveOperationalProgress() error {
 	return nil
 }
 
-func (s *sqliteClaimStore) requireNewOperationalSlot(ctx context.Context, conn *sql.Conn, claim ClaimID) error {
-	var occupied int
-	err := conn.QueryRowContext(ctx, `SELECT 1 FROM reliable_submit_claims WHERE caller_ref=? AND submit_key_ref=?`,
-		claim.caller.ref.value, claim.submitKey.ref.value).Scan(&occupied)
-	if err == nil {
-		return errOperationalOccupied
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return mapSQLiteError(err)
-	}
-	count, err := operationalClaimCount(ctx, conn)
-	if err != nil {
-		return err
-	}
-	if count >= 4 {
-		return errOperationalCapacity
-	}
-	return nil
-}
-
-func operationalClaimCount(ctx context.Context, conn *sql.Conn) (int, error) {
-	var count int
-	err := conn.QueryRowContext(ctx, `SELECT count(*) FROM reliable_submit_claims WHERE codec_version=5`).Scan(&count)
-	return count, mapSQLiteError(err)
-}
-
 var (
 	errOperationalOccupied = errors.New("operational handoff: occupied")
 	errOperationalCapacity = errors.New("operational handoff: capacity")
 )
-
-func (s *sqliteClaimStore) requireOperationalKeys(ctx context.Context, conn *sql.Conn, keys PrivateReplayKeys, activeOnly bool) error {
-	if !keys.valid {
-		return errClaimStoreUnavailable
-	}
-	for _, key := range []struct {
-		id      string
-		purpose int
-		fp      [32]byte
-	}{
-		{keys.bindingID, replayKeyPurposeBinding, keys.bindingFP},
-		{keys.envelopeID, replayKeyPurposeEnvelope, keys.envelopeFP},
-	} {
-		if err := s.registerOrCompareReplayKey(ctx, conn, key.id, key.purpose, key.fp, false); err != nil {
-			return err
-		}
-		if activeOnly {
-			var state int
-			if err := conn.QueryRowContext(ctx, `SELECT state FROM reliable_submit_key_registry WHERE key_id=? COLLATE BINARY`, key.id).Scan(&state); err != nil ||
-				state != replayKeyStateActive {
-				return errClaimStoreUnavailable
-			}
-		}
-	}
-	return nil
-}
 
 func randomOperationalMutation() (durableMutationRef, error) {
 	var b [32]byte
@@ -386,61 +332,6 @@ func newOperationalRecord(claim ClaimID, plan BoundPlan, d replayClaimDescriptor
 	return r, r.validate()
 }
 
-func openProvisionedOperationalSQLite(ctx context.Context, path string) (*sqliteClaimStore, error) {
-	u, err := url.Parse(sqliteClaimStoreDSN(path, sqliteDefaultBusyTimeoutMS))
-	if err != nil {
-		return nil, errClaimStoreUnavailable
-	}
-	query := u.Query()
-	query.Set("mode", "rw")
-	u.RawQuery = query.Encode()
-	db, err := sql.Open("sqlite", u.String())
-	if err != nil {
-		return nil, errClaimStoreUnavailable
-	}
-	db.SetMaxOpenConns(sqliteDefaultMaxOpenConns)
-	s := &sqliteClaimStore{db: db, path: path, dsn: u.String()}
-	conn, err := s.checkedConn(ctx)
-	if err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	err = qualifyOperationalOpening(ctx, conn)
-	if releaseErr := conn.Close(); releaseErr != nil || err != nil {
-		_ = db.Close()
-		if errors.Is(err, errOperationalCapacity) && releaseErr == nil {
-			return nil, err
-		}
-		return nil, errClaimStoreUnavailable
-	}
-	return s, nil
-}
-
-func qualifyOperationalOpening(ctx context.Context, conn *sql.Conn) (out error) {
-	if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
-		return errClaimStoreUnavailable
-	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := conn.ExecContext(cleanup, "ROLLBACK"); err != nil {
-			_ = discardUncertainSQLiteConn(conn)
-			out = errClaimStoreUnavailable
-		}
-	}()
-	if err := verifySQLiteStoreCurrent(ctx, conn); err != nil {
-		return err
-	}
-	count, err := operationalClaimCount(ctx, conn)
-	if err != nil {
-		return err
-	}
-	if count > 4 {
-		return errOperationalCapacity
-	}
-	return ctx.Err()
-}
-
 // OperationalCustody holds its own database and custody anchors. A fixture
 // custody value cannot construct it or supply any successful operational fact.
 type OperationalCustody struct {
@@ -448,7 +339,7 @@ type OperationalCustody struct {
 	self          *OperationalCustody
 	base          *PrivateReplayCustody
 	db            unix.Stat_t
-	open          *sql.Conn // Keeps the file of db open, so that no other file can get its inode number.
+	open          io.Closer // Keeps the file of db open, so that no other file can get its inode number.
 	mu            sync.RWMutex
 	fault         operationalCommitFault
 	prestageProof OperationalPrestageProofHooks
@@ -456,7 +347,7 @@ type OperationalCustody struct {
 	// admissionCommit replaces the COMMIT of an admission write in the store's
 	// own tests of an unknown COMMIT outcome. It is nil everywhere else and no
 	// function sets it.
-	admissionCommit func(context.Context, *sql.Conn) error
+	admissionCommit func(context.Context, func() error) error
 }
 
 // OperationalPrestageProofHooks observes only the read-only pre-stage turn. Its
@@ -482,42 +373,23 @@ func (c *OperationalCustody) ConfigureOperationalPrestageProofForProof(proof Ope
 	return nil
 }
 
-// OpenProvisionedOperationalCustody looks at the database file before SQLite
-// opens it and again, in qualify, when SQLite has it open.
 func OpenProvisionedOperationalCustody(ctx context.Context, root string) (*OperationalCustody, error) {
-	var db unix.Stat_t
-	looked := unix.Lstat(filepath.Join(root, claimDatabaseName), &db)
 	base, err := openReplayCustody(ctx, root, true)
 	if err != nil {
 		return nil, err
 	}
-	// The custody keeps one connection for itself, so the pool gets one more.
-	base.store.db.SetMaxOpenConns(sqliteDefaultMaxOpenConns + 1)
-	open, err := base.store.db.Conn(ctx)
+	db, open, err := openOperationalDatabaseAnchor(ctx, base)
 	if err != nil {
 		_ = base.Close()
 		return nil, errClaimStoreUnavailable
 	}
 	c := &OperationalCustody{base: base, db: db, open: open}
 	c.self = c
-	if looked != nil || c.qualify() != nil {
+	if c.qualify() != nil {
 		_ = c.Close()
 		return nil, errClaimStoreUnavailable
 	}
 	return c, nil
-}
-
-func (c *OperationalCustody) qualify() error {
-	if c == nil || c.self != c || c.base == nil || c.open == nil ||
-		c.base.checkParents() != nil || c.base.checkFixtureDBBudget() != nil {
-		return errClaimStoreUnavailable
-	}
-	var visible unix.Stat_t
-	if unix.Fstatat(c.base.rootFD, claimDatabaseName, &visible, unix.AT_SYMLINK_NOFOLLOW) != nil ||
-		!replayFileQualified(visible) || !sameReplayIdentity(visible, c.db) || visible.Dev != c.base.rootStat.Dev {
-		return errClaimStoreUnavailable
-	}
-	return nil
 }
 
 func (c *OperationalCustody) Close() error {
@@ -998,7 +870,7 @@ type operationalCommitFault struct {
 
 // ConfigureOperationalCommitFaultForProof selects a single real transaction
 // outcome witness. It can withhold an acknowledgement or roll back; it cannot
-// substitute successful communication with SQLite.
+// substitute successful communication with the store.
 func (c *OperationalCustody) ConfigureOperationalCommitFaultForProof(op OperationalOperation, rollback bool, afterAcknowledgedCommit ...func()) error {
 	if c == nil || c.self != c || len(afterAcknowledgedCommit) > 1 || rollback && len(afterAcknowledgedCommit) != 0 {
 		return errClaimStoreUnavailable
@@ -1043,108 +915,13 @@ func (r operationalTurnResult) check(ctx context.Context) OperationalCheck {
 // operationalTurn owns the writer and its response classification. The
 // complete expected row is saved before COMMIT. Readback has no path to the
 // directly applied marker result.
-func (c *OperationalCustody) operationalTurn(ctx context.Context, op OperationalOperation, step func(*sql.Conn) operationalTurnResult) operationalTurnResult {
-	if ctx.Err() != nil || c.qualify() != nil {
+func (c *OperationalCustody) operationalTurn(ctx context.Context, op OperationalOperation, step func(claimWriter) operationalTurnResult) operationalTurnResult {
+	if c == nil || c.base == nil {
 		return operationalTurnResult{kind: OperationalRefused}
 	}
-	s := c.base.store
-	conn, err := s.checkedConn(ctx)
-	if err != nil {
-		return operationalTurnResult{kind: OperationalRefused}
-	}
-	release := true
-	defer func() {
-		if release {
-			_ = conn.Close()
-		}
-	}()
-	discard := func() bool {
-		release = false
-		if discardUncertainSQLiteConn(conn) == nil || discardUncertainSQLiteConn(conn) == nil {
-			release = true
-		}
-		return release
-	}
-	if err := beginImmediate(ctx, conn); err != nil {
-		discard()
-		return operationalTurnResult{kind: OperationalRefused}
-	}
-	rollback := func() bool {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, err := conn.ExecContext(cleanup, "ROLLBACK")
-		timely := cleanup.Err() == nil
-		cancel()
-		if err != nil || !timely {
-			discard()
-			return false
-		}
-		return true
-	}
-	if c.qualify() != nil || verifySQLiteStoreCurrent(ctx, conn) != nil {
-		rollback()
-		return operationalTurnResult{kind: OperationalRefused}
-	}
-	result := step(conn)
-	if op == 0 && result.kind == OperationalNoChange && c.prestageProof.AfterSemantic != nil {
-		c.prestageProof.AfterSemantic()
-	}
-	if result.kind != OperationalApplied {
-		if op == 0 && result.kind == OperationalNoChange &&
-			(c.prestageProof.AfterRollback != nil || c.prestageProof.AfterRelease != nil) {
-			rolledBack := rollback()
-			modeledRollbackFailure := false
-			if c.prestageProof.AfterRollback != nil {
-				modeledRollbackFailure = c.prestageProof.AfterRollback(rolledBack)
-			}
-			if !rolledBack || modeledRollbackFailure {
-				return operationalTurnResult{kind: result.kind, reason: operationalFailureReason(ctx, OperationalClosed)}
-			}
-			closeErr := conn.Close()
-			modeledFailure := false
-			if c.prestageProof.AfterRelease != nil {
-				modeledFailure = c.prestageProof.AfterRelease(closeErr == nil)
-			}
-			if closeErr != nil || modeledFailure || ctx.Err() != nil {
-				return operationalTurnResult{kind: result.kind, reason: operationalFailureReason(ctx, OperationalClosed)}
-			}
-			release = false
-			return result
-		}
-		if !rollback() || conn.Close() != nil || ctx.Err() != nil {
-			return operationalTurnResult{kind: result.kind, reason: operationalFailureReason(ctx, OperationalClosed)}
-		}
-		release = false
-		return result
-	}
-	if ctx.Err() != nil || c.fault.op == op && c.fault.rollback {
-		if rollback() {
-			return operationalTurnResult{kind: OperationalDefinitelyNotApplied}
-		}
-		return operationalTurnResult{kind: OperationalUnknown}
-	}
-	if err := commit(ctx, conn); err != nil || c.fault.op == op {
-		if err == nil && c.fault.replyLost != nil {
-			c.fault.replyLost()
-		}
-		kind := OperationalUnknown
-		if discard() && ctx.Err() == nil && c.qualify() == nil {
-			observation, err := s.loadClaim(ctx, loadClaimQuery{claim: result.record.claim})
-			if err == nil && observation.equal(result.record) {
-				kind = OperationalOwnCommitConfirmed
-			}
-		}
-		result.kind = kind
-		return result
-	}
-	if err := conn.Close(); err != nil || ctx.Err() != nil || c.qualify() != nil {
-		discard()
-		return operationalTurnResult{kind: OperationalAppliedReleaseFailed}
-	}
-	release = false
-	if op == OperationalMark {
-		result.kind = OperationalMarkerDirect
-	}
-	return result
+	return c.base.store.runOperationalTurn(ctx, operationalTurnSpec{
+		op: op, step: step, qualify: c.qualify, fault: c.fault, prestageProof: c.prestageProof,
+	})
 }
 
 func (c *OperationalCustody) EstablishOperational(ctx context.Context, claim ClaimID, plan BoundPlan, keys PrivateReplayKeys, raw []byte,
@@ -1167,7 +944,7 @@ func (c *OperationalCustody) EstablishOperational(ctx context.Context, claim Cla
 	s := c.base.store
 	// A hint only: it keeps a process that does not know it is fenced from
 	// charging a nonrefundable reservation. The turn below is the authority.
-	if hint, ok := s.pooledOperationalAdmission(ctx); !ok || !admission.Valid() || hint != admission {
+	if hint, ok := s.operationalAdmissionHint(ctx); !ok || !admission.Valid() || hint != admission {
 		return operationalRefusal(operationalFailureReason(ctx, OperationalUnavailable))
 	}
 	permit, err := s.reserveReplaySealUseWithScope(ctx, keys, frozen.digest, false, &frozen)
@@ -1189,38 +966,25 @@ func (c *OperationalCustody) EstablishOperational(ctx context.Context, claim Cla
 	if err != nil {
 		return operationalRefusal(operationalFailureReason(ctx, OperationalIntegrity))
 	}
-	result := c.operationalTurn(ctx, OperationalEstablish, func(conn *sql.Conn) operationalTurnResult {
-		err := s.requireNewOperationalSlot(ctx, conn, claim)
+	result := c.operationalTurn(ctx, OperationalEstablish, func(writer claimWriter) operationalTurnResult {
+		err := writer.requireNewOperationalSlot(ctx, claim)
 		if errors.Is(err, errOperationalOccupied) {
 			return operationalTurnResult{kind: OperationalOccupied, reason: OperationalOccupiedReason}
 		}
 		if err != nil {
 			return operationalTurnResult{kind: OperationalRefused, reason: operationalStorageReason(ctx, err)}
 		}
-		if current, ok := operationalAdmissionForTurn(ctx, conn); !ok || !admission.Valid() || current != admission {
+		if current, ok := writer.operationalAdmission(ctx); !ok || !admission.Valid() || current != admission {
 			return operationalTurnResult{kind: OperationalRefused, reason: operationalFailureReason(ctx, OperationalUnavailable)}
 		}
-		if s.requireOperationalKeys(ctx, conn, keys, true) != nil {
+		if writer.requireOperationalKeys(ctx, keys, true) != nil {
 			return operationalTurnResult{kind: OperationalRefused, reason: operationalFailureReason(ctx, OperationalIntegrity)}
 		}
 		if original, err := c.base.checkPublishedRef(ctx, claim, plan, keys, r.replay); err != nil || !hmac.Equal(original, raw) {
 			return operationalTurnResult{kind: OperationalRefused}
 		}
-		args, err := sqliteRecordArgs(r)
+		written, err := writer.insertOperationalClaim(ctx, r)
 		if err != nil {
-			return operationalTurnResult{kind: OperationalRefused}
-		}
-		res, err := conn.ExecContext(ctx, sqliteInsertReplayClaimSQL, args...)
-		if err != nil {
-			return operationalTurnResult{kind: OperationalRefused}
-		}
-		id, err := res.LastInsertId()
-		if id <= 0 || err != nil {
-			return operationalTurnResult{kind: OperationalRefused}
-		}
-		r.progressRowID = id
-		written, err := s.selectSQLiteClaim(ctx, conn, r.claim)
-		if err != nil || !written.equal(r) {
 			return operationalTurnResult{kind: OperationalRefused}
 		}
 		return operationalTurnResult{kind: OperationalApplied, record: written}
@@ -1239,13 +1003,12 @@ func (c *OperationalCustody) EstablishOperational(ctx context.Context, claim Cla
 	return result.check(ctx)
 }
 
-func (a *OperationalAccess) currentForTurn(ctx context.Context, conn *sql.Conn, rev int64, active bool) (durableClaimRecord, OperationalDisposition) {
-	s := a.issuer.base.store
-	r, err := s.selectSQLiteClaim(ctx, conn, a.record.claim)
+func (a *OperationalAccess) currentForTurn(ctx context.Context, writer claimWriter, rev int64, active bool) (durableClaimRecord, OperationalDisposition) {
+	r, err := writer.readClaim(ctx, a.record.claim)
 	if err != nil || r.codecVersion != durableClaimCodecVersionOperational || r.progressRowID != a.record.progressRowID ||
 		!r.replay.equal(a.record.replay) || !r.claim.Equal(a.record.claim) || !r.createdAt.Equal(a.record.createdAt) ||
 		!r.plan.EqualBinding(a.record.plan.Binding()) || !witnessEqual(r.plan.Witness(), a.record.plan.Witness()) ||
-		!progressKeysMatch(r.replay, a.keys) || s.requireOperationalKeys(ctx, conn, a.keys, active) != nil {
+		!progressKeysMatch(r.replay, a.keys) || writer.requireOperationalKeys(ctx, a.keys, active) != nil {
 		return durableClaimRecord{}, OperationalRefused
 	}
 	if _, header, err := a.authenticateObject(ctx); err != nil || !hmac.Equal(header, a.header) {
@@ -1623,8 +1386,8 @@ func (a *OperationalAccess) Prestage(ctx context.Context, projection Operational
 		return operationalRefusal(operationalFailureReason(ctx, OperationalClosed))
 	}
 	defer a.busy.Store(false)
-	result := a.issuer.operationalTurn(ctx, 0, func(conn *sql.Conn) operationalTurnResult {
-		r, k := a.currentForTurn(ctx, conn, projection.revision, true)
+	result := a.issuer.operationalTurn(ctx, 0, func(writer claimWriter) operationalTurnResult {
+		r, k := a.currentForTurn(ctx, writer, projection.revision, true)
 		if k != OperationalCurrent {
 			return operationalTurnResult{kind: k, reason: operationalFailureReason(ctx, OperationalIntegrity)}
 		}
@@ -1632,7 +1395,7 @@ func (a *OperationalAccess) Prestage(ctx context.Context, projection Operational
 		if err != nil || !operationalProjectionEqual(p, projection) || r.revision != 3 && r.revision != 4 {
 			return operationalTurnResult{kind: OperationalRefused, reason: operationalFailureReason(ctx, OperationalIntegrity)}
 		}
-		current, ok := operationalAdmissionForTurn(ctx, conn)
+		current, ok := writer.operationalAdmission(ctx)
 		if !ok || !a.qualifiesOriginal(current, qualify) {
 			return operationalTurnResult{kind: OperationalRefused, reason: operationalFailureReason(ctx, OperationalIntegrity)}
 		}
@@ -1672,8 +1435,8 @@ func (a *OperationalAccess) applyOperational(ctx context.Context, p OperationalP
 	if err != nil {
 		return OperationalRefused, OperationalProjection{}
 	}
-	result := a.issuer.operationalTurn(ctx, shape.op, func(conn *sql.Conn) operationalTurnResult {
-		r, k := a.currentForTurn(ctx, conn, p.revision, operationalFirstEffect(shape.op))
+	result := a.issuer.operationalTurn(ctx, shape.op, func(writer claimWriter) operationalTurnResult {
+		r, k := a.currentForTurn(ctx, writer, p.revision, operationalFirstEffect(shape.op))
 		if k == OperationalStale {
 			switch compareDurableLatestOperation(r.latestOperation, latest) {
 			case durableOperationReplayExact:
@@ -1694,7 +1457,7 @@ func (a *OperationalAccess) applyOperational(ctx context.Context, p OperationalP
 			// with the row read through this turn's connection. Accept with
 			// receipt and the refusal record answer a POST already sent and
 			// are not admission cuts.
-			current, ok := operationalAdmissionForTurn(ctx, conn)
+			current, ok := writer.operationalAdmission(ctx)
 			if !ok || !a.qualifiesOriginal(current, qualify) {
 				return operationalTurnResult{kind: OperationalRefused}
 			}
@@ -1714,7 +1477,7 @@ func (a *OperationalAccess) applyOperational(ctx context.Context, p OperationalP
 		if err != nil {
 			return operationalTurnResult{kind: OperationalRefused}
 		}
-		written, err := a.issuer.base.store.updateOperationalRow(ctx, conn, r, next)
+		written, err := writer.updateOperationalRow(ctx, r, next)
 		if err != nil {
 			return operationalTurnResult{kind: OperationalRefused}
 		}
@@ -1780,7 +1543,7 @@ func (a *OperationalAccess) operationalReleaseQualified(ctx context.Context, op 
 	if operationalFirstEffect(op) {
 		// The admission row is read again beside the key state: an advance or a
 		// withdrawal committed after this write's COMMIT releases nothing.
-		current, ok := a.issuer.base.store.pooledOperationalAdmission(ctx)
+		current, ok := a.issuer.base.store.operationalAdmissionHint(ctx)
 		if !ok || !a.qualifiesOriginal(current, qualify) {
 			return false
 		}
@@ -1907,43 +1670,4 @@ func operationalFactStep(op OperationalOperation, raw [32]byte, stage *Operation
 			}
 			return phase, facts, r.assignedAt, err
 		}}, nil
-}
-
-const sqliteUpdateOperationalSQL = `
-UPDATE reliable_submit_claims
-SET phase_tag=?, run_ref=?, receipt_ref=?, revision=?, updated_at_unix_ns=?,
-    assigned_at_unix_ns=?, effect_intent_ref=?, effect_intent_at_unix_ns=?,
-    staging_ref=?, staging_at_unix_ns=?, dispatch_ref=?, dispatch_at_unix_ns=?,
-    provider_observation_kind=?, provider_observation_ref=?, provider_observation_at_unix_ns=?,
-    last_mutation_ref=?, latest_operation_kind=?, latest_operation_input_digest=?
-WHERE claim_rowid=? AND codec_version=5 AND revision=? AND retention_state=1`
-
-// operationalUpdateArgs binds one row update. It is separate from the
-// statement's execution so a test can present the same row to the store
-// triggers without the checks that precede it in a writer turn.
-func operationalUpdateArgs(before, next durableClaimRecord) []any {
-	f := next.effects
-	return []any{int64(next.phase.tag), optionalOpaqueSQL(next.phase.run.ref),
-		optionalOpaqueSQL(next.phase.receipt.ref), int64(next.revision), next.updatedAt.UnixNano(), optionalTimeSQL(next.assignedAt),
-		optionalFactSQL(f.intent.ref), optionalTimeSQL(f.intent.at), optionalFactSQL(f.staging.ref), optionalTimeSQL(f.staging.at),
-		optionalFactSQL(f.dispatch.ref), optionalTimeSQL(f.dispatch.at), int64(f.provider.kind), optionalFactSQL(f.provider.fact.ref),
-		optionalTimeSQL(f.provider.fact.at), mutationRefBytes(next.lastMutation), operationKindSQL(next.latestOperation),
-		operationInputBindingSQL(next.latestOperation), before.progressRowID, int64(before.revision)}
-}
-
-func (s *sqliteClaimStore) updateOperationalRow(ctx context.Context, conn *sql.Conn,
-	before, next durableClaimRecord) (durableClaimRecord, error) {
-	result, err := conn.ExecContext(ctx, sqliteUpdateOperationalSQL, operationalUpdateArgs(before, next)...)
-	if err != nil {
-		return durableClaimRecord{}, mapSQLiteError(err)
-	}
-	applied, err := result.RowsAffected()
-	if err != nil || applied != 1 {
-		return durableClaimRecord{}, errClaimStoreUnavailable
-	}
-	observed, err := s.selectSQLiteClaim(ctx, conn, next.claim)
-	if err != nil || !observed.equal(next) {
-		return durableClaimRecord{}, errClaimStoreUnavailable
-	}
-	return observed, nil
 }
