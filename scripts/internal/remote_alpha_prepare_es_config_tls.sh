@@ -95,7 +95,7 @@ if mode & 0o077:
     # open the file can hold the lock and keep every tool that takes it out.
     sys.exit(
         f"remote alpha user identity lock: the lock file {path} can be opened by other accounts (mode {mode:04o}), "
-        "and any of them could hold it and keep this step, the user identity helper, the ES upgrade, the AGS upgrade, "
+        "and any of them could hold it and keep this step, the user identity helper, the ES upgrade, the service upgrade, "
         "the signing key rotation, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue "
         f"out; nothing was changed. Once none of them runs (fuser -v {path} lists each process that has it open), "
         "remove it and run this again: the next run makes it 0600"
@@ -105,8 +105,8 @@ try:
 except BlockingIOError:
     sys.exit(
         "remote alpha user identity lock: another run of this step, a run of the user identity helper "
-        "(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the AGS "
-        "upgrade (scripts/remote_alpha_upgrade_ags.sh), of the signing key rotation "
+        "(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the "
+        "service upgrade (scripts/remote_alpha_upgrade_service.sh), of the signing key rotation "
         "(scripts/remote_alpha_rotate_signing_keys.sh), of the ES config/TLS preparation "
         "(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
         "(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or of the recovery "
