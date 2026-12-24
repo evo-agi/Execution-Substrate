@@ -143,7 +143,9 @@ func TestRemoteAlphaVaultStorageChangesHandsWhileVaultIsStopped(t *testing.T) {
 		// first runs before each call, with a write to the storage for %[2]s and
 		// a new pipe there for %[4]s.
 		first string
-		env   []string
+		// program runs in python before the migration's program.
+		program string
+		env     []string
 		// want is in the summary's result after a failure.
 		want string
 		// left is the number of files that stay another account's.
@@ -172,6 +174,18 @@ func TestRemoteAlphaVaultStorageChangesHandsWhileVaultIsStopped(t *testing.T) {
 			calls: []string{reload, allThere, stop, reload, start, "start a.service"},
 		},
 		{
+			name: "the disk fails before the last file", left: 1, undone: true,
+			program: `import errno
+def fchown_all_but_one(fd, uid, gid, change=os.fchown):
+    if len(others()) == 1:
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+    change(fd, uid, gid)
+os.fchown = fchown_all_but_one`,
+			want: "[Errno 5] Input/output error; some Vault paths may already have changed, compare them with snapshot-manifest.json in the backup; " +
+				"vault.service runs without the change",
+			calls: []string{reload, allThere, stop, reload, start},
+		},
+		{
 			name: "Vault does not stop", first: fails(stop), left: 4, undone: true,
 			want:  "cannot stop vault.service: systemctl: no; vault.service runs without the change",
 			calls: []string{reload, allThere, reload, start},
@@ -193,7 +207,7 @@ func TestRemoteAlphaVaultStorageChangesHandsWhileVaultIsStopped(t *testing.T) {
 			t.Parallel()
 			f := newVaultMigrationFixture(t)
 			f.mustBeReady(t)
-			owners := newVaultStorageOwners(t, f.fakeBin)
+			owners := newVaultStorageOwners(t, f.fakeBin, tc.program)
 			owners.giveToOther(t, filepath.Join(f.StorageDir, "vault.db"), filepath.Join(f.StorageDir, "raft"), filepath.Join(f.StorageDir, "raft", "raft.db"))
 			first := strings.NewReplacer("%[2]s", owners.write(filepath.Join(f.StorageDir, "after"), false), "%[4]s", owners.write(filepath.Join(f.StorageDir, "zz-pipe"), true)).Replace(tc.first)
 			// Vault writes one more file as it ends.
@@ -283,6 +297,9 @@ func TestRemoteAlphaVaultStorageKeepsFilesOfAnotherAccount(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			if os.Geteuid() == 0 && slices.Contains(tc.foreign, ".") {
+				t.Skip("as root the migration first gives the folder above the storage to root, and then it refuses a storage that is not vault's")
+			}
 			f := newVaultMigrationFixture(t)
 			tc.prepare(t, f)
 			f.mustBeReady(t)
