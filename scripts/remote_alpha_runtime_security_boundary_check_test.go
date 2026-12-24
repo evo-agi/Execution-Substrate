@@ -1215,7 +1215,10 @@ case "$n" in
 systemctl) [ "$1" = show ] && [ -f "$d/systemctl/$2" ] && { cat "$d/systemctl/$2"; exit 0; }; exit 1;;
 spire-server) [ "$1" = entry ] && [ "$2" = show ] && [ -f "$d/spire-selectors" ] && { cat "$d/spire-selectors"; exit 0; }; exit 1;;
 pro) [ "$1" = fix ] && [ "$3" = --dry-run ] && [ -f "$d/pro/$2" ] && { cat "$d/pro/$2"; exit 0; }; exit 1;;
-python3) sed -e "s|\"/etc/modprobe.d\", \"/lib/modprobe.d\", \"/usr/lib/modprobe.d\"|\"$FAKE_DATA_DIR/modprobe.d\",|" -e "s|https://127.0.0.1:4646|https://127.0.0.1:${FAKE_NOMAD_PORT:-1}|" | exec __REAL_PYTHON__ "$@";;
+python3)
+  modprobe_dirs="\"$d/etc/modprobe.d\", \"$d/lib/modprobe.d\", \"$d/usr/lib/modprobe.d\""
+  sed -e "s|\"/etc/modprobe.d\", \"/lib/modprobe.d\", \"/usr/lib/modprobe.d\"|${modprobe_dirs}|" \
+    -e "s|https://127.0.0.1:4646|https://127.0.0.1:${FAKE_NOMAD_PORT:-1}|" | exec __REAL_PYTHON__ "$@";;
 dnf|yum) [ "$1" = updateinfo ] && [ "$2" = info ] && [ -f "$d/$n/$4" ] && { cat "$d/$n/$4"; exit "$(cat "$d/$n-rc" 2>/dev/null || echo 0)"; }; exit 1;;
 lsmod) if [ -f "$d/lsmod" ]; then cat "$d/lsmod"; else echo Header; fi; exit 0;;
 modinfo) [ -f "$d/modinfo" ] && { cat "$d/modinfo"; exit 0; }; exit 1;;
@@ -1453,6 +1456,29 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 			}
 		}
 	})
+	t.Run("vendor evidence summary lines keep each phrase without the CVE number", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		for _, tc := range []struct {
+			name, line, want string
+		}{
+			{"affected source package", "affected source package is listed", "unknown"},
+			{"packages are still affected", "packages are still affected", "vulnerable"},
+			{"no fix is available yet", "no fix is available yet", "vulnerable"},
+			{"is not resolved", "is not resolved", "vulnerable"},
+			{"is resolved", "is resolved", "fixed"},
+			{"not affected", "not affected", "not_affected"},
+		} {
+			writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", tc.line+"\n")
+			payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+			cve := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "cve_2026_31431")
+			lines := jsonStringSlice(t, cve["summary_lines"])
+			if cve["classification"] != tc.want || len(lines) != 1 || lines[0] != tc.line {
+				t.Fatalf("%s: cve=%v lines=%v, want classification=%s with exactly [%q]", tc.name, cve, lines, tc.want, tc.line)
+			}
+		}
+	})
 	t.Run("proc modules is authoritative and accepts hyphenated module names", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
@@ -1478,6 +1504,8 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 			{"blacklist only", "blacklist algif_aead\n", "insmod /x.ko\n", true},
 			{"showconfig install only", "install algif_aead /bin/false\n", "insmod /x.ko\n", true},
 			{"dryrun install only", "", "install /bin/false\n", true},
+			{"dryrun true command", "", "install /bin/true\n", true},
+			{"dryrun colon command", "", "install :\n", true},
 			{"dryrun nonblocking install command", "", "install /bin/echo harmless\n", false},
 			{"true command", "install algif_aead /usr/bin/true\n", "insmod /x.ko\n", true},
 			{"colon command", "install algif_aead :\n", "insmod /x.ko\n", true},
@@ -1499,7 +1527,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
 		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
-		policyPath := filepath.Join(dataDir, "modprobe.d", "algif.conf")
+		policyPath := filepath.Join(dataDir, "etc", "modprobe.d", "algif.conf")
 		for _, tc := range []struct {
 			name, command string
 			want          bool
@@ -1507,13 +1535,101 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 			{"nonblocking command does not block", "install algif_aead /bin/echo", false},
 			{"false command blocks", "install algif_aead /bin/false", true},
 		} {
-			writeRuntimeSecurityBoundaryTestFile(t, dataDir, "modprobe.d/algif.conf", tc.command+"\n")
+			writeRuntimeSecurityBoundaryTestFile(t, dataDir, "etc/modprobe.d/algif.conf", tc.command+"\n")
 			payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
 			algif := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "algif_aead")
 			sources := jsonStringSlice(t, algif["algif_aead_policy_checked_sources"])
-			if algif["algif_aead_autoload_blocked"] != tc.want || len(sources) != 3 || sources[0] != policyPath {
-				t.Fatalf("%s: algif=%v sources=%v, want blocked=%v with three checked sources starting at %q", tc.name, algif, sources, tc.want, policyPath)
+			missingLib := filepath.Join(dataDir, "lib", "modprobe.d") + ":not_present"
+			missingUsrLib := filepath.Join(dataDir, "usr", "lib", "modprobe.d") + ":not_present"
+			if algif["algif_aead_autoload_blocked"] != tc.want ||
+				len(sources) != 5 ||
+				sources[0] != policyPath ||
+				sources[1] != missingLib ||
+				sources[2] != missingUsrLib {
+				t.Fatalf(
+					"%s: algif=%v sources=%v, want blocked=%v with the policy first and missing folders reported",
+					tc.name,
+					algif,
+					sources,
+					tc.want,
+				)
 			}
+		}
+	})
+	t.Run("modprobe policy third folder counts when first two are missing", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "usr/lib/modprobe.d/algif.conf", "blacklist algif_aead\n")
+		thirdPath := filepath.Join(dataDir, "usr", "lib", "modprobe.d", "algif.conf")
+		payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+		algif := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "algif_aead")
+		checked := jsonStringSlice(t, algif["algif_aead_policy_checked_sources"])
+		missingEtc := filepath.Join(dataDir, "etc", "modprobe.d") + ":not_present"
+		missingLib := filepath.Join(dataDir, "lib", "modprobe.d") + ":not_present"
+		if algif["algif_aead_autoload_blocked"] != true ||
+			algif["algif_aead_mitigation_verified"] != true ||
+			!strings.HasPrefix(fmt.Sprint(algif["algif_aead_blocking_policy_source"]), thirdPath+":1:") ||
+			len(checked) != 5 ||
+			checked[0] != missingEtc ||
+			checked[1] != missingLib ||
+			checked[2] != thirdPath {
+			t.Fatalf(
+				"third folder policy: algif=%v checked=%v, want blocked from %q after missing first two folders",
+				algif,
+				checked,
+				thirdPath,
+			)
+		}
+	})
+	t.Run("modprobe policy read failure continues to next file", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
+		policyDir := filepath.Join(dataDir, "etc", "modprobe.d")
+		unreadablePath := filepath.Join(policyDir, "00-unreadable.conf")
+		if err := os.MkdirAll(unreadablePath, 0o755); err != nil {
+			t.Fatalf("mkdir unreadable conf folder: %v", err)
+		}
+		nextPath := filepath.Join(policyDir, "zz-policy.conf")
+		if err := os.WriteFile(nextPath, []byte("blacklist algif_aead\n"), 0o644); err != nil {
+			t.Fatalf("write next conf: %v", err)
+		}
+		payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+		algif := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "algif_aead")
+		checked := jsonStringSlice(t, algif["algif_aead_policy_checked_sources"])
+		if algif["algif_aead_autoload_blocked"] != true ||
+			!strings.HasPrefix(fmt.Sprint(algif["algif_aead_blocking_policy_source"]), nextPath+":1:") ||
+			len(checked) < 2 ||
+			checked[0] != unreadablePath ||
+			checked[1] != nextPath {
+			t.Fatalf(
+				"unreadable conf: algif=%v checked=%v, want next file %q to block load",
+				algif,
+				checked,
+				nextPath,
+			)
+		}
+	})
+	t.Run("modprobe policy ignores files not ending in conf", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
+		ignoredPath := filepath.Join(dataDir, "etc", "modprobe.d", "algif.conf.disabled")
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "etc/modprobe.d/algif.conf.disabled", "blacklist algif_aead\n")
+		payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+		algif := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "algif_aead")
+		checked := jsonStringSlice(t, algif["algif_aead_policy_checked_sources"])
+		for _, path := range checked {
+			if path == ignoredPath {
+				t.Fatalf("conf filter read %q: algif=%v checked=%v", ignoredPath, algif, checked)
+			}
+		}
+		if algif["algif_aead_autoload_blocked"] != false || fmt.Sprint(algif["algif_aead_blocking_policy_source"]) != "" {
+			t.Fatalf("non-conf file changed policy: algif=%v checked=%v, want not blocked", algif, checked)
 		}
 	})
 	t.Run("mitigation requires the module to be not loaded", func(t *testing.T) {
@@ -1711,16 +1827,55 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 			writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", class)+"\n")
 			payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
 			surface := mustJSONMapField(t, mustJSONMapField(t, payload, "surfaces"), "cve_2026_31431_readiness")
+			findings := arrayMapBySurface(t, mustJSONArray(t, payload, "least_privilege_findings"))
 			_, blocked := arrayMapBySurface(t, mustJSONArray(t, payload, "blockers"))["cve_2026_31431_readiness"]
-			if surface["classification"] != "evidence_only" || surface["classification_value"] != class || blocked {
-				t.Fatalf("non-Linux %s surface=%v blocked=%v, want evidence_only not blocked", class, surface, blocked)
+			if surface["classification"] != "evidence_only" ||
+				surface["classification_value"] != class ||
+				findings["cve_2026_31431_readiness"]["severity"] != "info" ||
+				blocked {
+				t.Fatalf(
+					"non-Linux %s surface=%v finding=%v blocked=%v, want evidence_only info not blocked",
+					class,
+					surface,
+					findings["cve_2026_31431_readiness"],
+					blocked,
+				)
 			}
 		}
 	})
+	t.Run("non-Linux mitigated host reports no blocker or warning", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "uname-a", "Darwin m75q-test 24.0.0 arm64\n")
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "uname-r", "24.0.0\n")
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "modprobe-showconfig", "blacklist algif_aead\n")
+		payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+		cve := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "cve_2026_31431")
+		surface := mustJSONMapField(t, mustJSONMapField(t, payload, "surfaces"), "cve_2026_31431_readiness")
+		findings := arrayMapBySurface(t, mustJSONArray(t, payload, "least_privilege_findings"))
+		_, blocked := arrayMapBySurface(t, mustJSONArray(t, payload, "blockers"))["cve_2026_31431_readiness"]
+		if cve["classification"] != "mitigated_not_fixed" ||
+			surface["classification"] != "evidence_only" ||
+			surface["classification_value"] != "mitigated_not_fixed" ||
+			findings["cve_2026_31431_readiness"]["severity"] != "info" ||
+			blocked {
+			t.Fatalf(
+				"non-Linux mitigated cve=%v surface=%v finding=%v blocked=%v, want evidence_only info not blocked",
+				cve,
+				surface,
+				findings["cve_2026_31431_readiness"],
+				blocked,
+			)
+		}
+	})
 	for _, tc := range [][5]string{
+		{"dnf not found", "dnf", "package not found\n", "0", "not_affected"},
 		{"dnf fixed", "dnf", "No matching packages to update\n", "0", "not_affected"},
 		{"dnf vulnerable", "dnf", "CVE-2026-31431 update available\n", "0", "vulnerable"},
 		{"dnf tool failure", "dnf", "Error: metadata unavailable\n", "1", "unknown"},
+		{"yum not found", "yum", "package not found\n", "0", "not_affected"},
 		{"yum fixed", "yum", "No matching packages to update\n", "0", "not_affected"},
 		{"yum vulnerable", "yum", "CVE-2026-31431 update available\n", "0", "vulnerable"},
 		{"yum tool failure", "yum", "Error: metadata unavailable\n", "1", "unknown"},
@@ -1805,8 +1960,20 @@ func TestRemoteAlphaRuntimeSecurityBoundaryNomadAPI(t *testing.T) {
 	tokenPath := filepath.Join(t.TempDir(), "observer-token")
 	writeRuntimeSecurityBoundaryTestFile(t, filepath.Dir(tokenPath), filepath.Base(tokenPath), token+"\n")
 	otherCA := repoPath("testdata/remote_alpha_es_tls_status/openssl3_public_cert.pem")
-	run := func(t *testing.T, caPath, port string) ([]byte, map[string]any) {
-		output, err := runRuntimeSecurityBoundaryFakeHost(t, host.binDir, dataDir, []string{"NOMAD_CACERT=" + caPath, "NOMAD_TOKEN_FILE=" + tokenPath, "FAKE_NOMAD_PORT=" + port, "HTTPS_PROXY=http://127.0.0.1:1", "https_proxy=http://127.0.0.1:1", "NO_PROXY=", "no_proxy="}, args...)
+	wantRequests := "/v1/agent/self||" + token + "\n/v1/nodes||" + token + "\n/v1/node/node-1||" + token
+	run := func(t *testing.T, caPath, port string, extraEnv ...string) ([]byte, map[string]any) {
+		t.Helper()
+		env := []string{
+			"NOMAD_CACERT=" + caPath,
+			"NOMAD_TOKEN_FILE=" + tokenPath,
+			"FAKE_NOMAD_PORT=" + port,
+			"HTTPS_PROXY=http://127.0.0.1:1",
+			"https_proxy=http://127.0.0.1:1",
+			"NO_PROXY=",
+			"no_proxy=",
+		}
+		env = append(env, extraEnv...)
+		output, err := runRuntimeSecurityBoundaryFakeHost(t, host.binDir, dataDir, env, args...)
 		if err == nil {
 			t.Fatal("expected checker to exit non-zero while blockers are present")
 		}
@@ -1874,8 +2041,13 @@ func TestRemoteAlphaRuntimeSecurityBoundaryNomadAPI(t *testing.T) {
 			got := standIn.take()
 			apiError := fmt.Sprint(nomad["api_error"])
 			if tc.wantOK {
-				want := "/v1/agent/self||" + token + "\n/v1/nodes||" + token + "\n/v1/node/node-1||" + token
-				if strings.Join(got, "\n") != want || nomad["agent_api_observed"] != true || nomad["node_api_observed"] != true || !strings.Contains(fmt.Sprint(nomad), "nomad-one") || !strings.Contains(fmt.Sprint(nomad), "node-one") || apiError != "" || strings.Contains(string(output), token) {
+				if strings.Join(got, "\n") != wantRequests ||
+					nomad["agent_api_observed"] != true ||
+					nomad["node_api_observed"] != true ||
+					!strings.Contains(fmt.Sprint(nomad), "nomad-one") ||
+					!strings.Contains(fmt.Sprint(nomad), "node-one") ||
+					apiError != "" ||
+					strings.Contains(string(output), token) {
 					t.Fatalf("requests=%q nomad=%v, want three requests with header token only", got, nomad)
 				}
 				return
@@ -1884,6 +2056,78 @@ func TestRemoteAlphaRuntimeSecurityBoundaryNomadAPI(t *testing.T) {
 				t.Fatalf("%s: requests=%q agent_observed=%v node_observed=%v api_error=%q secondHit=%d, want %d request(s) refused with API error %q", tc.name, got, nomad["agent_api_observed"], nomad["node_api_observed"], apiError, secondHit.Load(), tc.requests, tc.wantError)
 			}
 		})
+	}
+	t.Run("NOMAD_ADDR is ignored and the usual address is asked", func(t *testing.T) {
+		t.Parallel()
+		standIn := &runtimeSecurityBoundaryNomadStandIn{}
+		caPath, port := startRuntimeSecurityBoundaryNomadServer(t, http.HandlerFunc(standIn.handler), "tls13")
+		closedListener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen for unused NOMAD_ADDR: %v", err)
+		}
+		unusedAddress := closedListener.Addr().String()
+		if err := closedListener.Close(); err != nil {
+			t.Fatalf("close unused NOMAD_ADDR listener: %v", err)
+		}
+		output, payload := run(t, caPath, port, "NOMAD_ADDR=https://"+unusedAddress)
+		nomad := mustJSONMapField(t, mustJSONMapField(t, payload, "runtime_chain"), "nomad")
+		got := standIn.take()
+		apiError := fmt.Sprint(nomad["api_error"])
+		if strings.Join(got, "\n") != wantRequests ||
+			nomad["agent_api_observed"] != true ||
+			nomad["node_api_observed"] != true ||
+			apiError != "" ||
+			!strings.Contains(fmt.Sprint(nomad), "nomad-one") ||
+			!strings.Contains(fmt.Sprint(nomad), "node-one") ||
+			strings.Contains(string(output), token) {
+			t.Fatalf(
+				"NOMAD_ADDR unused %s: requests=%q nomad=%v, want usual address asked with header token only",
+				unusedAddress,
+				got,
+				nomad,
+			)
+		}
+	})
+}
+
+func TestRemoteAlphaRuntimeSecurityBoundaryNomadObserverTokenNamedPipe(t *testing.T) {
+	t.Parallel()
+	host := newRuntimeSecurityBoundaryFakeHost(t)
+	dataDir := newRuntimeSecurityBoundaryFakeData(t)
+	_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+	fifoPath := filepath.Join(t.TempDir(), "observer-token")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo observer token: %v", err)
+	}
+	env := runtimeSecurityBoundaryFakeHostEnvironment(t, host.binDir, dataDir, "NOMAD_TOKEN_FILE="+fifoPath)
+	cmd, done, stdout, stderr := startRuntimeSecurityBoundaryScript(t, env, args...)
+	var runErr error
+	select {
+	case runErr = <-done:
+	case <-time.After(60 * time.Second):
+		if killErr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); killErr != nil {
+			t.Fatalf("kill stuck checker: %v", killErr)
+		}
+		t.Fatalf("checker did not refuse the named-pipe observer token file within 60 seconds")
+	}
+	if runErr == nil {
+		t.Fatalf("checker exited 0 for a named-pipe observer token file: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	payload := parseRuntimeSecurityBoundaryOutput(t, []byte(stdout.String()))
+	nomad := mustJSONMapField(t, mustJSONMapField(t, payload, "runtime_chain"), "nomad")
+	apiError := fmt.Sprint(nomad["api_error"])
+	runtimeInventory := mustJSONMapField(t, payload, "runtime_inventory")
+	if !strings.Contains(apiError, "not a regular file") ||
+		nomad["agent_api_observed"] != false ||
+		nomad["node_api_observed"] != false ||
+		!strings.Contains(fmt.Sprint(runtimeInventory["uname"]), "Linux") {
+		t.Fatalf(
+			"named-pipe observer token: api_error=%q agent_observed=%v node_observed=%v uname=%q, want refusal and check to continue",
+			apiError,
+			nomad["agent_api_observed"],
+			nomad["node_api_observed"],
+			runtimeInventory["uname"],
+		)
 	}
 }
 
