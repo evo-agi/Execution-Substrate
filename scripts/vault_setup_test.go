@@ -98,7 +98,8 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 	}
 	h := &vaultHost{folder: t.TempDir(), accounts: map[string]string{"vault": current.Username, "ags": current.Username, "egs": current.Username, "es": current.Username}}
 	if os.Geteuid() == 0 {
-		h.accounts = map[string]string{"vault": "news", "ags": "daemon", "egs": "bin", "es": "sys"}
+		own := accountsWithAGroupOfTheirOwn(t)
+		h.accounts = map[string]string{"vault": own[0], "ags": own[1], "egs": own[2], "es": own[3]}
 		// The other accounts have to reach the folder.
 		for above := h.folder; above != filepath.Dir(os.TempDir()) && above != "/"; above = filepath.Dir(above) {
 			if info, err := os.Stat(above); err != nil || info.Mode().Perm()&0o011 != 0o011 {
@@ -151,6 +152,46 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 		"notify": false,
 	})
 	return h
+}
+
+// accountsWithAGroupOfTheirOwn names four accounts of the system whose group
+// has no other member. Which ones have, depends on the system: on Ubuntu's
+// cloud images, for one, the group daemon is also that of pollinate.
+func accountsWithAGroupOfTheirOwn(t *testing.T) []string {
+	t.Helper()
+	members := map[string]int{}
+	table := func(name string) (lines [][]string) {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for line := range strings.Lines(string(data)) {
+			lines = append(lines, strings.Split(strings.TrimSpace(line), ":"))
+		}
+		return lines
+	}
+	groupOf := map[string]string{}
+	for _, account := range table("/etc/passwd") {
+		if len(account) > 3 {
+			groupOf[account[0]] = account[3]
+			members[account[3]]++
+		}
+	}
+	for _, group := range table("/etc/group") {
+		if len(group) > 3 && group[3] != "" {
+			members[group[2]]++
+		}
+	}
+	var own []string
+	for _, name := range []string{"news", "bin", "sys", "uucp", "irc", "list", "man", "lp", "mail", "proxy", "backup"} {
+		if group, found := groupOf[name]; found && members[group] == 1 {
+			own = append(own, name)
+		}
+	}
+	if len(own) < 4 {
+		t.Fatalf("this test needs four accounts whose group has no other member, and found %v", own)
+	}
+	return own
 }
 
 func (h *vaultHost) path(parts ...string) string {
@@ -1250,6 +1291,17 @@ func TestVaultSetupFindsOtherRightsAndSettings(t *testing.T) {
 	for _, damage := range damages {
 		h.findAndRepair(t, damage)
 	}
+	t.Run("no CA of Vault", func(t *testing.T) {
+		if err := os.Remove(h.path("etc/secret-store/vault-ca.pem")); err != nil {
+			t.Fatal(err)
+		}
+		h.run(t, "check").requireFailure(t, "Vault's certificate: "+h.path("etc/secret-store/vault-ca.pem")+" is missing: run configure")
+		run := h.configure(t)
+		run.requireGood(t)
+		if !strings.Contains(run.output, "restart ags if it runs") {
+			t.Errorf("configure did not say that AGS has to read the new CA:\n%s", run.output)
+		}
+	})
 }
 
 // What somebody else put into Vault stays there, and configure names it.
