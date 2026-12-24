@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"time"
 )
@@ -310,8 +311,13 @@ func (s *sqliteStore) CheckDecisionRecord(ctx context.Context) error {
 	}
 	if errors.Is(s.decisionFailure, errWriteRefused) {
 		// An entry changes a few pages of the database and of its journal beside
-		// the ones it fills.
-		if err := tryWrite(s.dir, 2*MaxDecisionBytes); err != nil {
+		// the ones it fills. The try writes where the database ends, because a
+		// limit on the size of a file refuses only what lies past it.
+		size, err := fileSize(filepath.Join(s.dir, FileName))
+		if err != nil {
+			return err
+		}
+		if err := tryWrite(s.dir, size, 2*MaxDecisionBytes); err != nil {
 			return err
 		}
 		s.decisionFailure = nil
