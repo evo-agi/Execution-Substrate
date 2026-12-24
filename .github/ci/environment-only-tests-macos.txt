@@ -163,13 +163,6 @@ skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstr
 # passwordless sudo. The upgrade runs only on the box. go.yml runs the test.
 skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS
 
-# The signing key rotation makes its keys with the box's /usr/bin/openssl,
-# which is OpenSSL. The /usr/bin/openssl of macOS is LibreSSL, whose genpkey
-# has no Ed25519, so the test that runs the rotation with the machine's own
-# /usr/bin/openssl skips itself on any system other than Linux. The rotation
-# runs only on the box. go.yml runs the test.
-skips-itself execution-substrate/scripts TestSigningKeyRotationKeysFromOpenSSL
-
 # The signing key rotation's owner and group test gives files to other
 # owners and groups, which needs root. The macOS runner runs the tests
 # without root, so it skips itself. go.yml runs it as root.
@@ -222,23 +215,24 @@ skips-itself execution-substrate/scripts TestAGSUpgradeRunsTheCheckerAsAGSWithNo
 # it as root.
 skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot
 
-# The supported-local renderer's signing key tests source
-# scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs it in
-# its Lima guest. Both tests skip themselves on any other system. go.yml runs
-# the first, and runs the second as root.
-
 # The tests of the files that the supported-local setup writes secrets into
-# source the same script, for the same reason. go.yml runs all four.
-skips-itself execution-substrate/scripts TestSupportedLocalScriptsStopTheSecretStore
+# source scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs
+# it in its Lima guest. They skip themselves on any other system. go.yml runs
+# all four.
 skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesAreMadePrivate
 skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesRefuseAnExistingName
+skips-itself execution-substrate/scripts TestSupportedLocalSetupStopsWithoutAJoinToken
+skips-itself execution-substrate/scripts TestSupportedLocalLeafKeysAreMadePrivate
+
+# The tests of the Vault that the same setup starts for AGS and EGS, and of
+# what the setup and the proof do with it, skip themselves for the same
+# reason. go.yml runs all six.
+skips-itself execution-substrate/scripts TestSupportedLocalScriptsStopTheSecretStore
 skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreKeepsNothingThatOpensIt
 skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreRefusals
 skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreSignsForItsServices
 skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreStopsItsVaultWhenItIsStopped
 skips-itself execution-substrate/scripts TestSupportedLocalSetupGivesAGSAndEGSTheirSecretStore
-skips-itself execution-substrate/scripts TestSupportedLocalSetupStopsWithoutAJoinToken
-skips-itself execution-substrate/scripts TestSupportedLocalLeafKeysAreMadePrivate
 
 # These tests run the ES service TLS renewal's internal helper, which works
 # with the openssl and install of the Linux box; each skips itself on any other
