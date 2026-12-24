@@ -232,10 +232,6 @@ def service_show(service_name):
         "root_managed": user in {"root", "0"},
         "active_state": active_state,
         "unit_file_state": unit_file_state,
-        # Stopped, and not started at boot: how
-        # scripts/remote_alpha_identity_services.sh off leaves SPIRE and Vault.
-        # A service that failed or stopped by itself is not switched off.
-        "switched_off": active_state == "inactive" and unit_file_state == "disabled",
     }, ""
 
 
@@ -1014,7 +1010,12 @@ spire_socket = socket_meta(spire_socket_path)
 nomad_service, nomad_service_error = service_show("nomad")
 vault_service, vault_service_error = service_show("vault")
 spire_server_service, spire_server_error = service_show("spire-server")
-spire_switched_off = bool(spire_server_service and spire_server_service["switched_off"])
+# Stopped, and not started at boot: how
+# scripts/remote_alpha_identity_services.sh off leaves SPIRE. A service that
+# failed or stopped by itself is not switched off.
+spire_switched_off = bool(spire_server_service) and (
+    (spire_server_service["active_state"], spire_server_service["unit_file_state"]) == ("inactive", "disabled")
+)
 selector_info, selector_error = (None, "") if spire_switched_off else spire_selectors()
 nomad_role_context = collect_nomad_role_evidence(nomad_service)
 
@@ -1337,8 +1338,6 @@ if vault_service is None:
     vault_service_details["observation_reason"] = vault_service_error
 else:
     vault_service_details.update(vault_service)
-    if vault_service.get("switched_off"):
-        vault_service_summary = "Vault is switched off: it is stopped and not started at boot, and no run uses it."
     if vault_service.get("root_managed"):
         vault_service_severity = "warning"
         vault_service_summary = (

@@ -162,7 +162,7 @@ var retirementSentences = map[string][]string{
 		"So `drop-retired-settings` has to run before the ES binary deployment brings a current ES; the deployment's config check stops it otherwise.",
 		"An ES that still gives runs that identity does not start on the result, so do not restart ES between this command and the deployment.",
 		"To go back to such an ES, put the old file back first (`restore --backup-dir <dir>`), then the old binaries.",
-		"`restore` refuses that file while SPIRE and Vault are not all on.",
+		"`restore` refuses that file while SPIRE is not on.",
 		"`drop-retired-settings` takes out that block, also when it is disabled, every grant whose `runtime_profile` is `control-plane-normal-shell/v1`, and those settings of the shared identity.",
 		"The config of any other profile stays.",
 		"It adds nothing: the box's ES already enforces grants, so a grant that is not in the file is a network that the caller does not have.",

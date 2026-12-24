@@ -274,7 +274,6 @@ ExecStart={ path=/usr/bin/vault ; argv[]=/usr/bin/vault server -config=%s ; igno
 FragmentPath=%s
 ActiveState=${REMOTE_ALPHA_TEST_VAULT_ACTIVE_STATE:-active}
 SubState=${REMOTE_ALPHA_TEST_VAULT_SUB_STATE:-running}
-UnitFileState=${REMOTE_ALPHA_TEST_VAULT_UNIT_FILE_STATE:-enabled}
 EOF
     exit 0
     ;;
@@ -643,75 +642,6 @@ remote_alpha_migrate_vault_service_user_main --apply --summary-path %q --preflig
 	}
 	if _, err := os.Stat(mutationLogPath); !os.IsNotExist(err) {
 		t.Fatalf("mutation log should not exist when apply is blocked, got %q", mutationLogPath)
-	}
-}
-
-// TestRemoteAlphaVaultServiceUserMigrationRefusesASwitchedOffVault: apply
-// restarts Vault, so it refuses one that is switched off, also when the check
-// it goes by was made while Vault ran. A Vault that stopped by itself is not
-// switched off.
-func TestRemoteAlphaVaultServiceUserMigrationRefusesASwitchedOffVault(t *testing.T) {
-	t.Parallel()
-
-	const refusal = "vault is switched off; run sudo scripts/remote_alpha_identity_services.sh on --apply first"
-	off := []string{"REMOTE_ALPHA_TEST_VAULT_ACTIVE_STATE=inactive", "REMOTE_ALPHA_TEST_VAULT_UNIT_FILE_STATE=disabled"}
-	stopped := []string{"REMOTE_ALPHA_TEST_VAULT_ACTIVE_STATE=inactive"}
-	notAtBoot := []string{"REMOTE_ALPHA_TEST_VAULT_UNIT_FILE_STATE=disabled"}
-	for _, tc := range []struct {
-		name           string
-		check, apply   []string
-		ready, applied bool
-	}{
-		{"switched off", off, off, false, false},
-		{"switched off after the check", nil, off, true, false},
-		{"stopped by itself", stopped, stopped, true, true},
-		{"running but not started at boot", notAtBoot, notAtBoot, true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tmpDir := t.TempDir()
-			fakeBin := filepath.Join(tmpDir, "bin")
-			if err := os.MkdirAll(fakeBin, 0o755); err != nil {
-				t.Fatalf("mkdir fake bin: %v", err)
-			}
-			fixture := setupVaultServiceUserMigrationFixture(t, tmpDir)
-			mutationLogPath := filepath.Join(tmpDir, "mutations.log")
-			setupFakeVaultServiceUserMigrationCommands(t, fakeBin, fakeVaultServiceUserAccount{
-				Present:   true,
-				UID:       os.Getuid(),
-				GID:       os.Getgid(),
-				GroupName: "vault",
-			}, fixture, mutationLogPath)
-			checkPath, applyPath := filepath.Join(tmpDir, "check.json"), filepath.Join(tmpDir, "apply.json")
-			run := func(state []string, args string) (map[string]any, bool) {
-				t.Helper()
-				shellBody := fmt.Sprintf("\nremote_alpha_migrate_vault_service_user_main %s --es-config-path %q --healthcheck-env-path %q\n", args, fixture.ESConfigPath, fixture.HealthEnvPath)
-				env := append([]string{"REMOTE_ALPHA_TEST_MUTATION_LOG_PATH=" + mutationLogPath}, state...)
-				_, err := runSourcedVaultServiceUserMigrationHelper(t, envWithPath(fakeBin, env...), shellBody)
-				path := checkPath
-				if strings.HasPrefix(args, "--apply") {
-					path = applyPath
-				}
-				return readJSONFile(t, path), err == nil
-			}
-
-			checked, _ := run(tc.check, fmt.Sprintf("--summary-path %q", checkPath))
-			blocked := strings.Contains(fmt.Sprint(checked["blockers"]), "vault_switched_off") && strings.Contains(fmt.Sprint(checked["blockers"]), refusal)
-			if nestedMap(t, checked, "plan")["apply_ready"] != tc.ready || blocked == tc.ready {
-				t.Fatalf("check: apply_ready %v, blockers %v", nestedMap(t, checked, "plan")["apply_ready"], checked["blockers"])
-			}
-			applied, ok := run(tc.apply, fmt.Sprintf("--apply --summary-path %q --preflight-path %q", applyPath, checkPath))
-			_, err := os.Stat(mutationLogPath)
-			if ok != tc.applied || os.IsNotExist(err) == tc.applied {
-				t.Fatalf("apply passed: %v, changed the host: %v: %v", ok, !os.IsNotExist(err), applied["result"])
-			}
-			// An apply whose check was refused points to that check.
-			if tc.ready && !tc.applied && !strings.Contains(fmt.Sprint(applied["result"]), refusal+"; no path was changed") {
-				t.Errorf("apply does not say why it stopped: %v", applied["result"])
-			}
-			if _, err := os.Stat(fixture.ServiceDropInPath); os.IsNotExist(err) == tc.applied {
-				t.Errorf("the drop-in was written: %v", !os.IsNotExist(err))
-			}
-		})
 	}
 }
 

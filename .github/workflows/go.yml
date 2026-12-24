@@ -240,18 +240,18 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bindfs=1.14.7-1.1build2
 
       # The es/app integration tests start a Nomad agent with the Docker
-      # driver, tests of the Remote Alpha scripts run SPIRE, and the runner
-      # image has neither. Each download is checked against the SHA-256 that
-      # was reviewed before anything uses it: the Nomad file was checked
-      # against HashiCorp's signed SHA256SUMS, and the SPIRE file against the
-      # unsigned checksum file of its GitHub release.
+      # driver, tests of the Remote Alpha scripts run Vault and SPIRE, and the
+      # runner image has none of them. Each download is checked against the
+      # SHA-256 that was reviewed before anything uses it: the HashiCorp
+      # files were checked against HashiCorp's signed SHA256SUMS, and the
+      # SPIRE file against the unsigned checksum file of its GitHub release.
       # The SPIRE value comes from scripts/internal/spire_release.sha256, the
       # pin file that the test of the SPIRE agent script also checks its SPIRE
       # against. The step reads that file as text and refuses it when any line
       # is not a SHA-256, two spaces and a file name, or when not exactly one
       # line is for the file; es/app's TestCIReadsTheSPIREPinFile runs these
       # lines on whole and on broken pin files.
-      - name: Install Nomad and SPIRE
+      - name: Install Nomad, Vault and SPIRE
         run: |
           set -euo pipefail
           tools="$RUNNER_TEMP/tools"
@@ -261,16 +261,18 @@ jobs:
             echo "$3  $tools/download/$2" | sha256sum --check --strict
           }
           fetch https://releases.hashicorp.com/nomad/2.1.1/nomad_2.1.1_linux_amd64.zip nomad.zip 073084f7690fdaea756ff1eff8b669b25c3a6c17778f19ae0c47606973ed3f39
+          fetch https://releases.hashicorp.com/vault/2.2.2/vault_2.2.2_linux_amd64.zip vault.zip 5700edf139113609962fe371af7d2a53de8ecb720d545dc39b43de204515d3c4
           if LC_ALL=C grep -E -v -x '[0-9a-f]{64}  [^[:space:]/]+' scripts/internal/spire_release.sha256 >/dev/null; then echo "::error::scripts/internal/spire_release.sha256 has a line that is not a SHA-256, two spaces and a file name" >&2; exit 1; fi
           spire_pin="$(LC_ALL=C grep -E -x '[0-9a-f]{64}  spire-1\.14\.4-linux-amd64-musl\.tar\.gz' scripts/internal/spire_release.sha256)" || { echo "::error::scripts/internal/spire_release.sha256 has no line for spire-1.14.4-linux-amd64-musl.tar.gz" >&2; exit 1; }
           case "$spire_pin" in *$'\n'*) echo "::error::scripts/internal/spire_release.sha256 pins spire-1.14.4-linux-amd64-musl.tar.gz more than once" >&2; exit 1 ;; esac
           fetch https://github.com/spiffe/spire/releases/download/v1.14.4/spire-1.14.4-linux-amd64-musl.tar.gz spire.tar.gz "${spire_pin%%  *}"
           unzip -q "$tools/download/nomad.zip" nomad -d "$tools/bin"
+          unzip -q "$tools/download/vault.zip" vault -d "$tools/bin"
           echo "$tools/bin" >> "$GITHUB_PATH"
           echo "SUPPORTED_LOCAL_TEST_SPIRE_TARBALL=$tools/download/spire.tar.gz" >> "$GITHUB_ENV"
 
-      - name: Show Nomad
-        run: nomad version
+      - name: Show Nomad and Vault
+        run: nomad version && vault version
 
       # The images that the tests run, pulled by the digest that was reviewed
       # and tagged with the name that the tests use, so no test pulls a tag.

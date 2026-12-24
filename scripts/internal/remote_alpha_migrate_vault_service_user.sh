@@ -737,7 +737,7 @@ def service_show(service_name):
             "systemctl",
             "show",
             service_name,
-            "--property=User,Group,UMask,ExecStart,FragmentPath,ActiveState,SubState,UnitFileState",
+            "--property=User,Group,UMask,ExecStart,FragmentPath,ActiveState,SubState",
             "--no-pager",
         ]
     )
@@ -750,7 +750,6 @@ def service_show(service_name):
         "fragment_path": "",
         "active_state": "",
         "sub_state": "",
-        "unit_file_state": "",
         "effective_user": "root(default)",
         "effective_group": "root(default)",
     }
@@ -776,22 +775,11 @@ def service_show(service_name):
             values["active_state"] = value
         elif key == "SubState":
             values["sub_state"] = value
-        elif key == "UnitFileState":
-            values["unit_file_state"] = value
     if values["user"]:
         values["effective_user"] = values["user"]
     if values["group"]:
         values["effective_group"] = values["group"]
     return values, ""
-
-
-def switched_off(service_meta):
-    """Why apply, which restarts Vault, must not run, or "": a Vault that
-    scripts/remote_alpha_identity_services.sh switched off (stopped, and not
-    started at boot) would run alone, for this boot only."""
-    if (service_meta["active_state"], service_meta["unit_file_state"]) != ("inactive", "disabled"):
-        return ""
-    return f"{SERVICE_NAME} is switched off; run sudo scripts/remote_alpha_identity_services.sh on --apply first"
 
 
 def systemctl_state(mode, service_name):
@@ -1424,8 +1412,6 @@ def plan_summary():
     account_status = load_service_account()
     if account_status["classification"] == "blocker":
         blockers.append({"name": "service_account", "summary": account_status["summary"]})
-    if switched_off(service_meta):
-        blockers.append({"name": "vault_switched_off", "summary": switched_off(service_meta)})
 
     config_access = {
         "classification": "blocker",
@@ -1857,10 +1843,6 @@ def apply_path_changes(preflight_summary):
         if item.get("classification") == "blocker" or not item.get("apply_adjustment_required") or not item.get("path"):
             continue
         targets.append((kind, item["path"], label))
-    # Again here: the check that apply goes by may be from before.
-    service_meta, service_error = service_show(SERVICE_NAME)
-    if service_meta is not None and switched_off(service_meta):
-        raise PathRefusal(f"{switched_off(service_meta)}; no path was changed")
     if not targets:
         return
 
@@ -1870,6 +1852,7 @@ def apply_path_changes(preflight_summary):
     conflicts = planned_directory_conflicts(config_access, tls_items, storage_access, log_access, audit_access)
     if conflicts:
         raise PathRefusal("; ".join(conflicts) + "; no path was changed")
+    service_meta, service_error = service_show(SERVICE_NAME)
     if service_meta is None:
         raise PathRefusal(f"{service_error}, so this step cannot tell which user Vault runs as; no path was changed")
     keep_existing = vault_runs_as_service_user(service_meta, account)

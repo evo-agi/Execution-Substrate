@@ -210,9 +210,16 @@ generate_supported_local_signing_keys "$SUPPORTED_LOCAL_PROOF_DIR"`); err != nil
 			t.Fatal(err)
 		}
 		hexID := strings.TrimPrefix(signer["key_id"].(string), "ags-")
+		// hexID is random and may contain no a-f letter, which upper-casing
+		// leaves unchanged. Upper-case exactly one letter, replacing a digit
+		// when there is none, so the letter's case is its only fault.
+		upperID := "A" + hexID[1:]
+		if i := strings.IndexAny(hexID, "abcdef"); i >= 0 {
+			upperID = hexID[:i] + strings.ToUpper(hexID[i:i+1]) + hexID[i+1:]
+		}
 		for name, change := range map[string]func(map[string]any){
 			"the published key ID":    func(m map[string]any) { m["key_id"] = "ags-key-1" },
-			"an upper-case key ID":    func(m map[string]any) { m["key_id"] = "ags-" + strings.ToUpper(hexID) },
+			"an upper-case key ID":    func(m map[string]any) { m["key_id"] = "ags-" + upperID },
 			"the other role's key ID": func(m map[string]any) { m["key_id"] = "egs-" + hexID },
 			"a longer key ID":         func(m map[string]any) { m["key_id"] = "ags-" + hexID + "0" },
 			"a 64-byte private key": func(m map[string]any) {

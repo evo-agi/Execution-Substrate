@@ -7440,7 +7440,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 
 	assertContainsAll(t, "configuration runtime-identity F0 alignment", configuration,
 		"The Workstream F F0 ownership decision is recorded in `.docs/system_overview/runtime_identity_handoff.md`.",
-		"No run has a workload identity, and no service has a setting for one. ES refuses an `es.json` that still has `runtime_config`, `workload_vault_auth`, `execution.spire_workload_api_socket_path` or `execution.runtime_identity_tmpfs_size`: the settings of the identity that all runs shared before. `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes them out of a Remote Alpha box's `es.json`. A host that runs ES needs neither SPIRE nor a workload-zone Vault.",
+		"No run has a workload identity, and no service has a setting for one. ES refuses an `es.json` that still has `runtime_config`, `workload_vault_auth`, `execution.spire_workload_api_socket_path` or `execution.runtime_identity_tmpfs_size`: the settings of the identity that all runs shared before. `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes them out of a Remote Alpha box's `es.json`. A host that runs ES needs no SPIRE.",
 	)
 
 	assertContainsAll(t, "admission model runtime-identity F0 alignment", admissionModel,
@@ -11886,6 +11886,7 @@ func TestRemoteSupportedHostAlphaESBinaryDeploymentOperatorFlowIsDocumented(t *t
 		"When ES is not ready in time, `health` is a blocker that gives ES's last answer, `contract` is a blocker that says the probe was skipped, and apply exits 1.",
 		"When `healthcheck.env` or the address in `es.json` no longer lets apply probe the restarted ES, both are blockers too, never a pass that was not observed.",
 		"Either way the installed binaries stay in place, and the summary holds the backup path and rollback notes.",
+		"After a `drop-retired-settings` the way back starts with its `restore --backup-dir <dir>` (\"The retired settings\" below), because the old ES does not start on the new `es.json`, and the rollback notes say so first.",
 		"`scripts/remote_alpha_deploy_es_binaries_test.go` holds the wait, the tool's own 60-second limit, each kind of answer ES's rule refuses, the order of the calls, the blockers, and the refusal of a test's wait over 60 seconds before anything is installed.",
 		"Root writes the apply summary as mode `0644`, whatever its umask, to `es-binary-deployment-summary.json` in the run's artifact folder, `/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`, which the SSH user makes `0700`, so the SSH user can read it, unless `--remote-summary-path` names another file; the wrapper then fetches it to `es-binary-deployment-apply-summary.json`.",
 		"Root refuses to write the summary through a symbolic link, and then names the backup path in its error instead.",

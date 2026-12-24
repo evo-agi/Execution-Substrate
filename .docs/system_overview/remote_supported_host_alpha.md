@@ -226,7 +226,7 @@ The checker must classify these current surfaces explicitly:
   `workload_visible_identity_endpoint_contract` and
   `workload_zone_handoff_posture`, read from the ES configuration
 - broad root selector posture, or that SPIRE is switched off
-- Vault service account posture, or that Vault is switched off
+- Vault service account posture
 - Vault root/unseal/client-token leakage checks
 - whether ES is brokering Vault tokens, which must remain false
 - whether support/evidence artifacts remain non-authoritative
@@ -245,9 +245,9 @@ The current expected classifications for the active Alpha posture are:
   says so as a warning
 - without an ES configuration to read, these three surfaces are
   `not_evaluated`, not passed
-- SPIRE and Vault that are switched off (section "Remote SPIRE And Vault Off
-  And On") are reported as switched off, not as a fault: `services` gives
-  `active_state`, `unit_file_state` and `switched_off` for each service
+- SPIRE that is switched off (section "Remote SPIRE Off And On") is reported as
+  switched off, not as a fault; `services` gives `active_state` and
+  `unit_file_state` for each service
 - ES Vault token brokerage must remain false
 - support bundles and related evidence artifacts remain non-authoritative
 - CVE/runtime inventory evidence must not claim service health, submit
@@ -4949,7 +4949,10 @@ The required operator flow for this binary-deployment surface is:
    `es.json` no longer lets apply probe the restarted ES, both are blockers
    too, never a pass that was not observed. Either way the installed
    binaries stay in place, and the summary holds the backup path and
-   rollback notes. `scripts/remote_alpha_deploy_es_binaries_test.go` holds
+   rollback notes. After a `drop-retired-settings` the way back starts with
+   its `restore --backup-dir <dir>` ("The retired settings" below), because
+   the old ES does not start on the new `es.json`, and the rollback notes say
+   so first. `scripts/remote_alpha_deploy_es_binaries_test.go` holds
    the wait, the tool's own 60-second limit, each kind of answer ES's rule
    refuses, the order of the calls, the blockers, and the refusal of a
    test's wait over 60 seconds before anything is installed.
@@ -5436,12 +5439,12 @@ The active repo-derived inputs for this migration helper remain:
 
 ## Remote Vault
 
-No run logs in to Vault today, so nothing in ES uses the Vault of a Remote
-Alpha host, and such a host switches it off (section "Remote SPIRE And Vault
-Off And On"). This section holds its posture, its reset and the move to its own
-service account. No script in this repository sets up a Vault login for runs or
-checks one. The login of a named workload comes with WI-3d
-(`.docs/system_overview/named_workload_identities.md`).
+No run logs in to Vault today. Vault stays on a Remote Alpha host, because the
+secrets of ES's services move into it
+(`.docs/system_overview/named_workload_identities.md`, section 5). This section
+holds its posture, its reset and the move to its own service account. No script
+in this repository sets up a Vault login for runs or checks one. The login of a
+named workload comes with WI-3d of the same page.
 
 ### Alpha Vault posture
 
@@ -5524,10 +5527,6 @@ Mac-side Infrastructure Manager refresh command. It must not move the raft path,
 `vault operator init`, create reset backups, or ask for the destructive reset
 confirmation phrase.
 
-Both `--execute-reset` and `--unseal-only` refuse while Vault is switched off
-(section "Remote SPIRE And Vault Off And On"): they would start it without
-SPIRE, and only until the next boot.
-
 After a manual reset/rebootstrap, operators refresh Infrastructure Manager
 evidence from the Mac side:
 
@@ -5574,9 +5573,6 @@ Default behavior must stay `check_only` and non-mutating. That preflight must:
 - fail closed if the summary would persist Vault tokens, root tokens, unseal
   keys, JWT-SVIDs, PEM private keys, API keys, Codex credentials, or raw
   secret payloads
-- report a Vault that is switched off (section "Remote SPIRE And Vault Off And
-  On") as the blocker `vault_switched_off`; the apply path looks again before
-  it changes a path, and refuses
 
 When that non-mutating check-only collection cannot actually run because the
 documented root prerequisite is missing, the helper must still emit the same
@@ -5704,9 +5700,9 @@ status: 0 for success, a plan, or a status with nothing to act on; 1 for a
 refusal, a failure or a status that needs attention; 2 for a usage error or
 a caller that is not root.
 
-While both SPIRE services are switched off (section "Remote SPIRE And Vault Off
-And On"), `status` says so, looks at nothing else and exits 0, and `pin`,
-`recover` and `refresh` refuse.
+While both SPIRE services are switched off (section "Remote SPIRE Off And On"),
+`status` says so, looks at nothing else and exits 0, and `pin`, `recover` and
+`refresh` refuse.
 
 `status` is read-only. It reports the states of `spire-server.service`,
 `spire-agent.service` and `es.service`; the admin socket
@@ -5991,14 +5987,15 @@ re-attest so that expiry heals itself, expiry alerting from the Maintenance
 Agent, issuing the services' certificates from SPIRE, and reproducing the
 host's SPIRE configuration from a repository.
 
-## Remote SPIRE And Vault Off And On
+## Remote SPIRE Off And On
 
 Classification: **Bounded slice rule** for one operator-owned host helper. No
-ES run has a workload identity, so nothing on the host uses SPIRE or Vault, and
-a service that nothing uses is only something to attack. The helper switches
-the bundle refresh timer, `spire-agent.service`, `spire-server.service` and
-`vault.service` off, and on again, as one. Their data and configuration stay on
-the host as they are.
+ES run has a workload identity, so nothing on the host uses SPIRE, and a
+service that nothing uses is only something to attack. The helper switches the
+bundle refresh timer, `spire-agent.service` and `spire-server.service` off, and
+on again, as one. Their data and configuration stay on the host as they are. It
+never stops, starts or changes Vault: Vault stays on, and the ES upgrade
+refuses a host on which it does not run.
 
 Switched off means that systemd reports a service as `inactive` and
 `disabled`: it is stopped, and does not start at boot. A service that failed, or
@@ -6025,7 +6022,7 @@ failure: it does what is still missing.
 - the ES configuration names the SPIRE agent's socket, or cannot be read: that
   ES still gives its runs an identity, so upgrade it first
 - a running container still has a SPIRE folder mounted
-- a unit other than `es.service` needs one of the services
+- a unit other than `es.service`, such as Vault's, needs one of the services
 - `es.service` names one of them in a file outside `/etc/systemd/system`, or in
   a line that goes on in the next one
 
@@ -6035,33 +6032,28 @@ failure: it does what is still missing.
    folder under `/var/backups/execution-substrate-identity-services`, takes the
    services out of its `[Unit]` dependencies, and has systemd read it. When a
    unit still needs one of them after that, it puts the files back and stops.
-2. Stops and disables the timer, the agent, the server and Vault, in that
-   order. ES keeps running: a changed main process of `es.service` is a failure.
+2. Stops and disables the timer, the agent and the server, in that order. ES
+   keeps running: a changed main process of `es.service` is a failure.
 
-`on --apply` enables and starts the server, the agent, the timer and Vault. An
-agent whose identity expired in the meantime gets a new one, as
-`remote_alpha_spire_agent.sh recover --apply` gives it. Vault starts sealed;
-`scripts/remote_alpha_operator.sh recovery-session vault-unseal-existing`
-unseals it. `es.service` does not get its dependency back, because ES does not
-need these services.
+`on --apply` enables and starts the server, the agent and the timer. An agent
+whose identity expired in the meantime gets a new one, as
+`remote_alpha_spire_agent.sh recover --apply` gives it. `es.service` does not
+get its dependency back, because ES does not need these services.
 
-What the other host tools do while the services are switched off:
+What the other host tools do while SPIRE is switched off:
 
-- the ES upgrade's `check` and `apply` go on, and refuse when the services are
-  neither all on nor all switched off
-- the ES upgrade's `rollback` to an ES that still gives its runs an identity
-  refuses until the services are on
-- the runtime/security boundary checker and the host firewall's `--probe`
-  report them as switched off
+- the ES upgrade's `check` and `apply` go on, and refuse when the SPIRE
+  services are neither all on nor all switched off
+- the ES upgrade's `rollback` and `restore` to an ES that still gives its runs
+  an identity refuse until SPIRE is on
+- the runtime/security boundary checker reports SPIRE as switched off
 - `scripts/remote_alpha_spire_agent.sh status` says `switched off` and exits 0;
   its other modes refuse
-- the Vault reset and unseal helper and the Vault service-user migration refuse
 
 Each refusal names the command that brings the services into the state it needs.
 
-Non-claims: not a removal of SPIRE or Vault, not a change to a SPIRE entry, a
-Vault role or a secret, and not a decision on which of them a later version
-uses.
+Non-claims: not a removal of SPIRE, not a change to a SPIRE entry, a Vault role
+or a secret, and not a decision on whether a later version uses SPIRE.
 
 ## Remote Alpha Host Firewall
 
@@ -6239,9 +6231,7 @@ Modes:
   `PROBE_LAN_ADDRESS`, default `auto`: the source address of the default
   IPv4 route, so Wi-Fi or cable alike), the LAN gateway and the other
   container must not; Vault must see the box's own connections from
-  `VAULT_ADDRESS`; the drop counters must move. While Vault is switched off,
-  its port must refuse the connection instead, which still shows that the
-  firewall lets it through, and the source is not checked
+  `VAULT_ADDRESS`; the drop counters must move
 - `--rollback`: removes both tables, the unit, the installed files, the
   records of an earlier `--apply` under `/var/lib/es-host-firewall` and the
   drop-in (only when it carries the script's marker) and reloads sshd; the
@@ -6289,9 +6279,7 @@ Source check (`host-vault-source`, used by `--plan`, `--status` and
 connection to `VAULT_ADDRESS:VAULT_PORT`, sends nothing, and reads the
 accepted side of that connection from `/proc/net/tcp` (or `tcp6`); its
 remote address is what Vault sees. It reports `kept`, `REWRITTEN` (with the
-address Vault sees) or `unknown`, and `not checked` while Vault is switched
-off. The rule for Vault's port stays while Vault is off, so switching Vault on
-needs no change to the firewall.
+address Vault sees) or `unknown`.
 
 Validation:
 
@@ -6437,9 +6425,9 @@ binary deployment ("Remote ES Binary Deployment Surface").
   same SHA-256. `esconfigcheck` is bound by its owner and SHA-256 only, since the
   upgrade runs it and does not install it
 - the named commit is `16cbf739`, or the host has no shape it knows
-- one of `ars`, `ags`, `egs`, `es`, `nomad` and `docker` is not active,
-  `vault`, `spire-server` and `spire-agent` are neither all on nor all switched
-  off (section "Remote SPIRE And Vault Off And On"), or `es.service` does not run
+- one of `ars`, `ags`, `egs`, `es`, `vault`, `nomad` and `docker` is not active,
+  `spire-server` and `spire-agent` are neither both on nor both switched off
+  (section "Remote SPIRE Off And On"), or `es.service` does not run
   `/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json`
   as `es`
 - ES's `/health` and AGS's `/health` do not both answer as ready (HTTP 200
@@ -6534,9 +6522,8 @@ CA that ES's client CA file holds, or the user CA to `user`, or that would
 put back a `user/` allowlist entry `es.json` no longer lists; no backup may
 hold the client CA file, so the user identity helper's binding and its CA
 must not come apart. It also refuses a backup of an ES that still gives its
-runs an identity while SPIRE and Vault are not all on (section "Remote SPIRE And
-Vault Off And On"): every run of that ES would fail while its health answers
-ready. `apply`, `rollback`, `restore` and `drop-retired-settings` hold the
+runs an identity while SPIRE is not on (section "Remote SPIRE Off And On"):
+every run of that ES would fail while its health answers ready. `apply`, `rollback`, `restore` and `drop-retired-settings` hold the
 helper's lock throughout ("ES upgrade rollback interaction" in the user
 identity section). It refuses a backup of ES PR #54's upgrade
 (schema v1), which the script at `16cbf739` restores. Output that can no
@@ -6580,7 +6567,7 @@ a current ES; the deployment's config check stops it otherwise. An ES that
 still gives runs that identity does not start on the result, so do not restart
 ES between this command and the deployment. To go back to such an ES, put the
 old file back first (`restore --backup-dir <dir>`), then the old binaries.
-`restore` refuses that file while SPIRE and Vault are not all on.
+`restore` refuses that file while SPIRE is not on.
 
 `drop-retired-settings` takes out that block, also when it is disabled, every
 grant whose `runtime_profile` is `control-plane-normal-shell/v1`, and those

@@ -1,4 +1,4 @@
-"""SPIRE and Vault on the Remote Alpha box, on or off as one.
+"""SPIRE on the Remote Alpha box, on or off as one.
 
 Run through scripts/remote_alpha_identity_services.sh as root on the box.
 Modes:
@@ -6,20 +6,20 @@ Modes:
   status         read-only report: is each of the services on, off or neither
   off [--apply]  take the SPIRE agent and server out of what es.service
                  requires, then stop and disable the bundle refresh timer, the
-                 SPIRE agent, the SPIRE server and Vault
+                 SPIRE agent and the SPIRE server
   on [--apply]   enable and start them again; an agent whose identity expired
                  in the meantime gets a new one, as `remote_alpha_spire_agent.sh
                  recover` does it
 
 off and on only check and print their plan unless --apply is given. Both may
 run again after a failure: they do what is still missing. Neither touches the
-data or the configuration of SPIRE or Vault, other than what recover does.
+data or the configuration of SPIRE, other than what recover does, or Vault.
 
 No ES run has a workload identity, so nothing on the box uses these services.
 "Off" is what systemd calls disabled and inactive. A service that is stopped
 but still enabled, or that failed, is not off: something stopped it.
 The contract is in .docs/system_overview/remote_supported_host_alpha.md,
-section "Remote SPIRE And Vault Off And On".
+section "Remote SPIRE Off And On".
 """
 
 from __future__ import annotations
@@ -65,7 +65,6 @@ class Layout(spire.Layout):
 
     # recover starts these after the agent. ES no longer needs the agent.
     dependent_units: tuple = ()
-    vault_unit: str = "vault.service"
     es_unit: str = "es.service"
     es_config: str = "/etc/execution-substrate/es.json"
     docker_bin: str = "/usr/bin/docker"
@@ -73,8 +72,8 @@ class Layout(spire.Layout):
     unit_stop_timeout_seconds: int = 60
 
     def units(self) -> tuple:
-        """In the order off stops them. on goes the other way."""
-        return (self.refresh_unit_name + ".timer", self.agent_unit, self.server_unit, self.vault_unit)
+        """In the order off stops them. on starts the timer last."""
+        return (self.refresh_unit_name + ".timer", self.agent_unit, self.server_unit)
 
 
 def unit_state(r, unit: str) -> str:
@@ -261,7 +260,7 @@ def mode_status(r, rep) -> None:
         except Refusal as exc:
             rep.message = str(exc)
     elif not present:
-        rep.result, rep.message = "absent", "this host has neither SPIRE nor Vault"
+        rep.result, rep.message = "absent", "this host has no SPIRE"
     else:
         rep.result, rep.message = "attention", f"neither all on nor all off; run sudo {PUBLIC_SCRIPT} off or on"
 
@@ -321,14 +320,14 @@ def switch_on(r, rep, unit: str) -> None:
 
 def mode_on(r, rep, apply: bool) -> None:
     L = r.L
-    timer, agent, server, vault = L.units()
+    timer, agent, server = L.units()
     states = {unit: unit_state(r, unit) for unit in L.units()}
     for unit, state in states.items():
         rep.check(unit, "info", state)
-    for unit in (server, agent, vault):
+    for unit in (server, agent):
         if states[unit] == "absent":
             raise Refusal(f"{unit} is not on this host")
-    todo = [unit for unit in (server, agent, timer, vault) if states[unit] not in ("on", "absent")]
+    todo = [unit for unit in (server, agent, timer) if states[unit] not in ("on", "absent")]
     if not todo:
         rep.result, rep.message = "on", "nothing to change"
         return
@@ -348,11 +347,9 @@ def mode_on(r, rep, apply: bool) -> None:
         else:
             spire.mode_recover(r, rep, True, False)
             switch_on(r, rep, agent)
-    for unit in (timer, vault):
-        if unit in todo:
-            switch_on(r, rep, unit)
+    if timer in todo:
+        switch_on(r, rep, timer)
     rep.result = "on"
-    rep.message = "Vault starts sealed: unseal it with scripts/remote_alpha_operator.sh recovery-session vault-unseal-existing" if vault in todo else ""
 
 
 # --------------------------------------------------------------------------
@@ -367,11 +364,11 @@ class Report(spire.Report):
 
     def render_text(self) -> str:
         first, _, rest = super().render_text().partition("\n")
-        return f"SPIRE and Vault {self.mode} ({SCHEMA_VERSION})\n{rest}"
+        return f"SPIRE {self.mode} ({SCHEMA_VERSION})\n{rest}"
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog=PUBLIC_SCRIPT, description="Switch SPIRE and Vault on the Remote Alpha box off or on as one. Run with sudo.")
+    parser = argparse.ArgumentParser(prog=PUBLIC_SCRIPT, description="Switch SPIRE on the Remote Alpha box off or on as one. Run with sudo.")
     parser.add_argument("mode", choices=("status", "off", "on"))
     parser.add_argument("--apply", action="store_true", help="off/on: make the changes (default: check and print the plan)")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")

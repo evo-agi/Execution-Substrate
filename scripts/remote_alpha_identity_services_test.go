@@ -19,7 +19,7 @@ import (
 const identityServicesTimer = spireAgentHelperRefreshUnit + ".timer"
 
 // identityServicesUnits are the services in the order off stops them.
-var identityServicesUnits = []string{identityServicesTimer, "spire-agent.service", "spire-server.service", "vault.service"}
+var identityServicesUnits = []string{identityServicesTimer, "spire-agent.service", "spire-server.service"}
 
 // identityServicesDriver runs main of the helper at the first argument with a
 // Layout from the JSON file at the second, or prints the default Layout.
@@ -91,6 +91,7 @@ type identityServicesBox struct {
 	esConfig   string
 	containers string
 	backups    string
+	vaultPID   int
 }
 
 func newIdentityServicesBox(t *testing.T) *identityServicesBox {
@@ -161,8 +162,8 @@ func needsIdentityServicesHost(t *testing.T) {
 }
 
 // withIdentityServices adds what the helper needs beside the SPIRE units: the
-// helper itself, Vault, es.service with a unit file, ES's configuration and
-// docker.
+// helper itself, es.service with a unit file, ES's configuration and docker.
+// It also starts a Vault, which the helper must leave alone.
 func withIdentityServices(b *spireAgentHelperBox) *identityServicesBox {
 	b.t.Helper()
 	box := &identityServicesBox{
@@ -202,7 +203,27 @@ func withIdentityServices(b *spireAgentHelperBox) *identityServicesBox {
 	b.setLayout("backup_root", box.backups)
 	b.ctl("daemon-reload")
 	b.ctl("enable", "--now", "vault.service")
+	box.vaultPID = b.pid("vault.service")
 	return box
+}
+
+// expectVaultUntouched checks that Vault runs on as it did from the start,
+// and that the helper gave systemd no command that names it.
+func (b *identityServicesBox) expectVaultUntouched() {
+	b.t.Helper()
+	_, err := os.Stat(filepath.Join(b.stateDir, "vault.service.enabled"))
+	if pid := b.pid("vault.service"); pid != b.vaultPID || pid == 0 || err != nil {
+		b.t.Errorf("Vault had pid %d and has %d, and it starts at boot: %v", b.vaultPID, pid, err == nil)
+	}
+	named := []string{}
+	for _, line := range strings.Split(string(spireAgentHelperRead(b.t, filepath.Join(b.stateDir, "systemctl.log"))), "\n") {
+		if strings.Contains(line, "vault") {
+			named = append(named, line)
+		}
+	}
+	if want := []string{`["enable", "--now", "vault.service"]`}; !slices.Equal(named, want) {
+		b.t.Errorf("commands that name Vault: %v, want only the test's own %v", named, want)
+	}
 }
 
 func (b *identityServicesBox) services(args ...string) spireAgentHelperRun {
@@ -253,7 +274,7 @@ func (b *identityServicesBox) expectStates(want string) {
 func (b *identityServicesBox) everything() map[string]string {
 	b.t.Helper()
 	seen := map[string]string{}
-	for _, unit := range append([]string{"es.service"}, identityServicesUnits...) {
+	for _, unit := range append([]string{"es.service", "vault.service"}, identityServicesUnits...) {
 		_, err := os.Stat(filepath.Join(b.stateDir, unit+".enabled"))
 		seen[unit] = fmt.Sprintf("pid %d, enabled %v", b.pid(unit), err == nil)
 	}
@@ -288,6 +309,9 @@ func TestRemoteAlphaIdentityServicesOff(t *testing.T) {
 			t.Errorf("the plan does not name %s: %s", want, plan)
 		}
 	}
+	if edit := "take spire-agent.service, spire-server.service out of the [Unit] dependencies in " + b.esUnit; !strings.Contains(fmt.Sprint(plan.report["plan"]), edit) {
+		t.Errorf("the plan does not say %q: %s", edit, plan)
+	}
 
 	off := b.services("off", "--apply")
 	off.expect(t, 0, "off")
@@ -313,6 +337,7 @@ func TestRemoteAlphaIdentityServicesOff(t *testing.T) {
 	if !slices.Equal(stopped, identityServicesUnits) {
 		t.Errorf("off stopped %v, want %v", stopped, identityServicesUnits)
 	}
+	b.expectVaultUntouched()
 	kept := spireAgentHelperGlob(t, filepath.Join(b.backups, "*", "es.service"))
 	if len(kept) != 1 || string(spireAgentHelperRead(t, kept[0])) != identityServicesESUnit {
 		t.Fatalf("the old es.service is not kept: %v", kept)
@@ -362,18 +387,18 @@ func TestRemoteAlphaIdentityServicesOffFinishesWhatIsLeft(t *testing.T) {
 	}
 }
 
-// Every way in which a unit file ties ES to another unit goes, also in a
-// drop-in, and only from the [Unit] section.
+// Every way in which a unit file ties ES to one of the services goes, and only
+// from the [Unit] section. What ties it to another unit stays, Vault included.
 func TestRemoteAlphaIdentityServicesOffRemovesEveryKindOfDependency(t *testing.T) {
 	b := newIdentityServicesBox(t)
 	kinds := []string{"Requires", "Requisite", "BindsTo", "PartOf", "Upholds", "Wants", "After"}
 	unit, want := "[Unit]\n", "[Unit]\n"
 	for _, kind := range kinds {
-		unit += kind + "=ars.service vault.service\n"
-		want += kind + "=ars.service\n"
+		unit += kind + "=vault.service spire-server.service\n"
+		want += kind + "=vault.service\n"
 	}
 	// systemd skips a section whose name starts with X-.
-	const rest = "[X-Notes]\nAfter=vault.service\n"
+	const rest = "[X-Notes]\nAfter=spire-server.service\n"
 	b.write(b.esUnit, unit+rest, 0o644)
 	b.ctl("daemon-reload")
 	b.services("off", "--apply").expect(t, 0, "off")
@@ -387,34 +412,36 @@ func TestRemoteAlphaIdentityServicesOffRemovesEveryKindOfDependency(t *testing.T
 // no user of it.
 func TestRemoteAlphaIdentityServicesOffFindsEveryKindOfUser(t *testing.T) {
 	b := newIdentityServicesBox(t)
-	vault := func(props map[string]string) {
-		b.unit("vault.service", map[string]any{"argv": []string{"/bin/sleep", "100000"}, "requires": []string{}, "props": props})
+	server := func(props map[string]string) {
+		b.unit("spire-server.service", map[string]any{"argv": []string{"/bin/sleep", "100000"}, "requires": []string{}, "props": props})
 	}
 	refused := func(what, user string) {
 		t.Helper()
 		run := b.services("off")
 		run.expect(t, 1, "refused")
-		if message := identityServicesMessage(run); message != user+" needs vault.service; this helper only takes es.service off it; nothing was changed" {
+		if message := identityServicesMessage(run); message != user+" needs spire-server.service; this helper only takes es.service off it; nothing was changed" {
 			t.Errorf("%s: the message is %q", what, message)
 		}
 	}
 	for _, property := range []string{"RequiredBy", "RequisiteOf", "BoundBy", "ConsistsOf", "UpheldBy", "WantedBy"} {
-		vault(map[string]string{property: "backup.service"})
+		server(map[string]string{property: "backup.service"})
 		refused(property, "backup.service")
 	}
-	vault(map[string]string{"RequiredBy": "secrets.target"})
-	refused("a target that requires Vault", "secrets.target")
+	server(map[string]string{"RequiredBy": "identity.target"})
+	refused("a target that requires the server", "identity.target")
+	server(map[string]string{"WantedBy": "vault.service"})
+	refused("a Vault that wants the server", "vault.service")
 
-	vault(map[string]string{"RequiredBy": "backup.service", "WantedBy": "backup.service multi-user.target"})
+	server(map[string]string{"RequiredBy": "backup.service", "WantedBy": "backup.service multi-user.target"})
 	users := []any{}
 	checks, _ := b.services("status").report["checks"].([]any)
 	for _, check := range checks {
-		if check := check.(map[string]any); check["detail"] == "needs vault.service" {
+		if check := check.(map[string]any); check["detail"] == "needs spire-server.service" {
 			users = append(users, check["name"])
 		}
 	}
 	if !reflect.DeepEqual(users, []any{"backup.service"}) {
-		t.Errorf("status lists %v as Vault's users, want backup.service once", users)
+		t.Errorf("status lists %v as the server's users, want backup.service once", users)
 	}
 }
 
@@ -430,10 +457,10 @@ func TestRemoteAlphaIdentityServicesOffFailures(t *testing.T) {
 		change func(*identityServicesBox)
 		want   string
 	}{
-		"Vault does not stop": {
+		"the SPIRE server does not stop": {
 			func(b *identityServicesBox) {
-				b.unit("vault.service", sleeping(map[string]any{"props": map[string]string{"ActiveState": "deactivating"}}))
-			}, "vault.service is deactivating and disabled after systemctl disable --now",
+				b.unit("spire-server.service", sleeping(map[string]any{"props": map[string]string{"ActiveState": "deactivating"}}))
+			}, "spire-server.service is deactivating and disabled after systemctl disable --now",
 		},
 		"ES stops with the SPIRE agent": {
 			func(b *identityServicesBox) {
@@ -485,7 +512,7 @@ func TestRemoteAlphaIdentityServicesOffEditsDropIns(t *testing.T) {
 	if err := os.Mkdir(filepath.Dir(dropIn), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	b.write(dropIn, "[Unit]\nRequires=vault.service\n[Service]\nUser=es\n", 0o644)
+	b.write(dropIn, "[Unit]\nRequires=spire-server.service\n[Service]\nUser=es\n", 0o644)
 	b.ctl("daemon-reload")
 	b.ctl("stop", "es.service")
 	run := b.services("off", "--apply")
@@ -538,10 +565,15 @@ func TestRemoteAlphaIdentityServicesOffRefusals(t *testing.T) {
 				b.writeJSON(b.containers, map[string][]string{"0123456789abcdef": {b.serverSock}, "fedcba9876543210": {b.agentSock}})
 			}, "still have SPIRE's folder mounted",
 		},
-		"another unit needs Vault": {
+		"another unit needs the SPIRE server": {
 			func(b *identityServicesBox) {
-				b.unit("backup.service", map[string]any{"requires": []string{"vault.service"}})
-			}, "backup.service needs vault.service",
+				b.unit("backup.service", map[string]any{"requires": []string{"spire-server.service"}})
+			}, "backup.service needs spire-server.service",
+		},
+		"Vault needs the SPIRE server": {
+			func(b *identityServicesBox) {
+				b.unit("vault.service", map[string]any{"argv": []string{"/bin/sleep", "100000"}, "requires": []string{"spire-server.service"}})
+			}, "vault.service needs spire-server.service",
 		},
 		"a dependency over two lines": {
 			func(b *identityServicesBox) {
@@ -623,25 +655,25 @@ func TestRemoteAlphaIdentityServicesStatus(t *testing.T) {
 
 	// Stopped but still enabled, failed, and running but not enabled: someone
 	// or something else did that, and it is not "off".
-	b.ctl("stop", "vault.service")
+	b.ctl("stop", "spire-server.service")
 	stopped := b.services("status")
 	stopped.expect(t, 1, "attention")
-	if check := stopped.check("vault.service"); check["state"] != "attention" || check["detail"] != "inactive and enabled" {
-		t.Errorf("a stopped Vault is reported as %v", check)
+	if check := stopped.check("spire-server.service"); check["state"] != "attention" || check["detail"] != "inactive and enabled" {
+		t.Errorf("a stopped server is reported as %v", check)
 	}
 	b.services("off", "--apply").expect(t, 0, "off")
-	b.write(filepath.Join(b.stateDir, "vault.service.failed"), "", 0o644)
+	b.write(filepath.Join(b.stateDir, "spire-server.service.failed"), "", 0o644)
 	failed := b.services("status")
 	failed.expect(t, 1, "attention")
-	if check := failed.check("vault.service"); check["detail"] != "failed and disabled" {
-		t.Errorf("a failed Vault is reported as %v", check)
+	if check := failed.check("spire-server.service"); check["detail"] != "failed and disabled" {
+		t.Errorf("a failed server is reported as %v", check)
 	}
 	b.services("off", "--apply").expect(t, 0, "off")
-	b.ctl("start", "vault.service")
+	b.ctl("start", "spire-server.service")
 	unasked := b.services("status")
 	unasked.expect(t, 1, "attention")
-	if check := unasked.check("vault.service"); check["detail"] != "active and disabled" {
-		t.Errorf("a Vault that runs but does not start at boot is reported as %v", check)
+	if check := unasked.check("spire-server.service"); check["detail"] != "active and disabled" {
+		t.Errorf("a server that runs but does not start at boot is reported as %v", check)
 	}
 }
 
@@ -734,14 +766,18 @@ func TestRemoteAlphaIdentityServicesAbsentUnits(t *testing.T) {
 	absent(identityServicesTimer, true)
 	on := b.services("on")
 	on.expect(t, 0, "planned")
-	if plan := fmt.Sprint(on.report["plan"]); strings.Contains(plan, identityServicesTimer) || !strings.Contains(plan, "vault.service") {
+	if plan := fmt.Sprint(on.report["plan"]); strings.Contains(plan, identityServicesTimer) || !strings.Contains(plan, "spire-agent.service") || strings.Contains(plan, "vault") {
 		t.Errorf("without the timer, on plans %s", plan)
 	}
 
 	for _, unit := range identityServicesUnits {
 		absent(unit, true)
 	}
-	b.services("status").expect(t, 0, "absent")
+	status := b.services("status")
+	status.expect(t, 0, "absent")
+	if message := identityServicesMessage(status); message != "this host has no SPIRE" {
+		t.Errorf("status of a host without SPIRE says %q", message)
+	}
 	b.services("off", "--apply").expect(t, 0, "off")
 }
 
@@ -830,7 +866,7 @@ func TestRemoteAlphaIdentityServicesLayoutPinsBoxValues(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]any{
-		"units":           []any{"execution-substrate-spire-bundle-refresh.timer", "spire-agent.service", "spire-server.service", "vault.service"},
+		"units":           []any{"execution-substrate-spire-bundle-refresh.timer", "spire-agent.service", "spire-server.service"},
 		"dependent_units": []any{},
 		"es_unit":         "es.service",
 		"es_config":       "/etc/execution-substrate/es.json",
@@ -870,9 +906,7 @@ func TestRemoteAlphaIdentityServicesOffAndOnAgainstRealSPIRE(t *testing.T) {
 	b.expectStates("off")
 	on := b.services("on", "--apply")
 	on.expect(t, 0, "on")
-	if !strings.Contains(identityServicesMessage(on), "Vault starts sealed") {
-		t.Errorf("on does not say that Vault is sealed: %s", on)
-	}
+	b.expectVaultUntouched()
 	if !strings.Contains(fmt.Sprint(on.report["actions"]), "agent healthy with identity") {
 		t.Errorf("on does not say that it checked the agent: %s", on)
 	}
@@ -907,10 +941,10 @@ func TestRemoteAlphaIdentityServicesOffAndOnAgainstRealSPIRE(t *testing.T) {
 
 	b.services("off", "--apply").expect(t, 0, "off")
 	b.setLayout("dependent_unit_timeout_seconds", 1)
-	b.unit("vault.service", map[string]any{"argv": []string{"/bin/sleep", "100000"}, "requires": []string{}, "props": map[string]string{"ActiveState": "activating"}})
+	b.unit(identityServicesTimer, map[string]any{"timer": true, "requires": []string{}, "props": map[string]string{"ActiveState": "activating"}})
 	stuck := b.services("on", "--apply")
 	stuck.expect(t, 1, "failed")
-	if message := identityServicesMessage(stuck); message != "vault.service is activating and enabled after systemctl enable --now" {
-		t.Errorf("with a Vault that does not come up, on says %q", message)
+	if message := identityServicesMessage(stuck); message != identityServicesTimer+" is activating and enabled after systemctl enable --now" {
+		t.Errorf("with a timer that does not come up, on says %q", message)
 	}
 }

@@ -1007,8 +1007,9 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckMissingToolsStayHonest(t *testin
 }
 
 // TestRemoteAlphaRuntimeSecurityBoundaryCheckRunIdentities: what the checker
-// says of SPIRE, Vault and the runs, by what es.json names and by whether the
-// services run, are switched off or stopped by themselves.
+// says of SPIRE, Vault and the runs, by what es.json names and by whether
+// SPIRE runs, is switched off or stopped by itself. A Vault that is off is
+// never a normal state: the checker has no words for it.
 func TestRemoteAlphaRuntimeSecurityBoundaryCheckRunIdentities(t *testing.T) {
 	t.Parallel()
 
@@ -1019,20 +1020,20 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckRunIdentities(t *testing.T) {
 		failed  = "failed disabled"
 	)
 	surfacesOfRuns := []string{"spire_helper_private_socket_traversal", "workload_visible_identity_endpoint_contract", "workload_zone_handoff_posture"}
-	run := func(t *testing.T, vaultUser, services string, writeConfig func(path string)) map[string]any {
+	run := func(t *testing.T, services string, writeConfig func(path string)) map[string]any {
 		t.Helper()
 		fakeBin := t.TempDir()
 		active, enabled, _ := strings.Cut(services, " ")
 		writeExecutable(t, fakeBin, "systemctl", fmt.Sprintf(`#!/bin/sh
 [ "$1" = show ] || exit 1
 case "$2" in
-  vault) echo User=%s ;;
+  vault) echo User=vault ;;
   spire-server|spire-agent) echo User=spire ;;
   *) echo User=root; echo ActiveState=active; echo UnitFileState=enabled; exit 0 ;;
 esac
 echo ActiveState=%s
 echo UnitFileState=%s
-`, vaultUser, active, enabled))
+`, active, enabled))
 		// The server's socket is there only while the server runs.
 		writeExecutable(t, fakeBin, "spire-server", fmt.Sprintf(`#!/bin/sh
 [ %q = active ] || exit 1
@@ -1083,38 +1084,37 @@ printf 'Selector : unix:uid:0\nSelector : unix:gid:0\n'
 			t.Errorf("Vault logins: %v", handoff)
 		}
 	}
-	switchedOff := func(t *testing.T, payload map[string]any, want bool) {
+	inventory := func(t *testing.T, payload map[string]any, state string) {
 		t.Helper()
 		services := mustJSONMapField(t, mustJSONMapField(t, payload, "runtime_inventory"), "services")
-		for _, name := range []string{"vault", "spire-server", "spire-agent"} {
-			if got := mustJSONMapField(t, services, name); got["switched_off"] != want {
-				t.Errorf("%s: %v, want switched_off %v", name, got, want)
+		for name, want := range map[string]string{"vault": state, "spire-server": state, "spire-agent": state, "es": on} {
+			got := mustJSONMapField(t, services, name)
+			if fmt.Sprintf("%v %v", got["active_state"], got["unit_file_state"]) != want {
+				t.Errorf("%s: %v, want %s", name, got, want)
 			}
-		}
-		if es := mustJSONMapField(t, services, "es"); es["switched_off"] != false || es["active_state"] != "active" || es["unit_file_state"] != "enabled" {
-			t.Errorf("es: %v", es)
 		}
 	}
 	const (
 		rootSelectors = "The current broad root selector posture remains an Alpha-only compatibility edge."
 		vaultOwned    = "Vault service posture is operator-owned"
-		vaultOff      = "Vault is switched off: it is stopped and not started at boot, and no run uses it."
 	)
 
 	t.Run("switched off", func(t *testing.T) {
-		payload := run(t, "vault", off, current)
+		payload := run(t, off, current)
 		runsHaveNone(t, payload)
-		switchedOff(t, payload, true)
+		inventory(t, payload, off)
 		got := says(t, payload, "broad_root_selector_posture", "evidence_only", "info", "SPIRE is switched off, so its broad root selectors give no process an identity.", true)
 		if _, claims := got["selectors"]; claims || got["switched_off"] != true {
 			t.Errorf("selectors of a server that does not run: %v", got)
 		}
-		says(t, payload, "vault_service_account_posture", "operator_owned_posture", "info", vaultOff, true)
+		if vault := says(t, payload, "vault_service_account_posture", "operator_owned_posture", "info", vaultOwned, true); strings.Contains(fmt.Sprint(vault), "switched") {
+			t.Errorf("the checker calls Vault switched off: %v", vault)
+		}
 	})
 	t.Run("switched on", func(t *testing.T) {
-		payload := run(t, "vault", on, current)
+		payload := run(t, on, current)
 		runsHaveNone(t, payload)
-		switchedOff(t, payload, false)
+		inventory(t, payload, on)
 		if got := says(t, payload, "broad_root_selector_posture", "accepted_compatibility_edge", "warning", rootSelectors, true); fmt.Sprint(got["selectors"]) != "[unix:gid:0 unix:uid:0]" || got["switched_off"] != false {
 			t.Errorf("selectors: %v", got)
 		}
@@ -1122,18 +1122,15 @@ printf 'Selector : unix:uid:0\nSelector : unix:gid:0\n'
 	})
 	for _, state := range []string{stopped, failed} {
 		t.Run("neither: "+state, func(t *testing.T) {
-			payload := run(t, "vault", state, current)
-			switchedOff(t, payload, false)
+			payload := run(t, state, current)
+			inventory(t, payload, state)
 			says(t, payload, "broad_root_selector_posture", "accepted_compatibility_edge", "warning", rootSelectors, false)
 			says(t, payload, "vault_service_account_posture", "operator_owned_posture", "info", vaultOwned, true)
 		})
 	}
-	t.Run("a switched off Vault that would run as root", func(t *testing.T) {
-		says(t, run(t, "root", off, current), "vault_service_account_posture", "operator_owned_posture", "warning", "root-managed", true)
-	})
 	t.Run("an older ES", func(t *testing.T) {
 		fixture := newRuntimeSecuritySpireFixture(t)
-		payload := run(t, "vault", on, func(path string) {
+		payload := run(t, on, func(path string) {
 			writeRuntimeSecurityBoundaryConfig(t, path, "/usr/local/bin/es-runtime-support", fixture.socketPath)
 		})
 		for _, surface := range surfacesOfRuns {
@@ -1155,7 +1152,7 @@ printf 'Selector : unix:uid:0\nSelector : unix:gid:0\n'
 		"an es.json without execution": func(path string) { writeJSONFile(t, path, map[string]any{}) },
 	} {
 		t.Run(name, func(t *testing.T) {
-			payload := run(t, "vault", off, writeConfig)
+			payload := run(t, off, writeConfig)
 			for _, surface := range surfacesOfRuns {
 				if got := says(t, payload, surface, "current_invariant", "info", "Not evaluated: only the ES configuration says whether runs have a workload identity.", false); got["runs_have_an_identity"] != "unknown" {
 					t.Errorf("%s: %v", surface, got)
