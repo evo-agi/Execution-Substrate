@@ -71,17 +71,23 @@ def add_group_member(module):
 
 def cut_off(module):
     """CUT_OFF="before FUNCTION" or "after FUNCTION" kills the tool, as a loss
-    of power does, when this function of it is called or has returned."""
-    when, _, name = os.environ.get("CUT_OFF", "").partition(" ")
+    of power does, when this function of it is called or has returned. With a
+    number behind it, that is the call with this number, else the first."""
+    when, name, *number = os.environ.get("CUT_OFF", " ").split(" ")
     if name:
-        work = getattr(module, name)
+        work, calls = getattr(module, name), []
 
-        def last(*arguments):
-            if when == "after":
-                work(*arguments)
-            os.kill(os.getpid(), signal.SIGKILL)
+        def counted(*arguments):
+            calls.append(arguments)
+            its_turn = len(calls) == int(*number or [1])
+            if when == "before" and its_turn:
+                os.kill(os.getpid(), signal.SIGKILL)
+            answer = work(*arguments)
+            if when == "after" and its_turn:
+                os.kill(os.getpid(), signal.SIGKILL)
+            return answer
 
-        setattr(module, name, last)
+        setattr(module, name, counted)
 
 
 def tool():
