@@ -499,6 +499,23 @@ func TestAGSUpgradeRollbackRefusesBackupMetadata(t *testing.T) {
 		{"another copy name", func(t *testing.T, doc map[string]any) {
 			doc["files"].([]any)[0].(map[string]any)["copy"] = "another"
 		}, restoreManifest, "the backup manifest does not list the binary and ags.json in order"},
+		{"another path", func(t *testing.T, doc map[string]any) {
+			doc["files"].([]any)[0].(map[string]any)["path"] = "/usr/local/lib/execution-substrate/bin/another"
+		}, restoreManifest, "the backup manifest does not list the binary and ags.json in order"},
+		{"a SHA-256 that is no hash", func(t *testing.T, doc map[string]any) {
+			doc["files"].([]any)[0].(map[string]any)["sha256"] = "not-a-hash"
+		}, restoreManifest, "has no SHA-256 or size"},
+		{"another copy's SHA-256", func(t *testing.T, doc map[string]any) {
+			doc["files"].([]any)[0].(map[string]any)["sha256"] = strings.Repeat("a", 64)
+		}, restoreManifest, "the backup copy of /usr/local/lib/execution-substrate/bin/ags does not match its manifest"},
+		{"another user", func(t *testing.T, doc map[string]any) {
+			entry := doc["files"].([]any)[0].(map[string]any)
+			entry["uid"] = entry["uid"].(float64) + 1
+		}, restoreManifest, "the backup manifest gives /usr/local/lib/execution-substrate/bin/ags another owner or mode"},
+		{"another group", func(t *testing.T, doc map[string]any) {
+			entry := doc["files"].([]any)[0].(map[string]any)
+			entry["gid"] = entry["gid"].(float64) + 1
+		}, restoreManifest, "the backup manifest gives /usr/local/lib/execution-substrate/bin/ags another owner or mode"},
 		{"another new SHA-256", func(t *testing.T, doc map[string]any) {
 			doc["files"].([]any)[0].(map[string]any)["new_sha256"] = "not-a-hash"
 		}, restoreManifest, "has no SHA-256 or size"},

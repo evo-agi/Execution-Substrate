@@ -1346,6 +1346,17 @@ func TestNomadACLToolProvisionRefusesUnsafeStatesSafely(t *testing.T) {
 			t.Fatalf("refused provision wrote the ES token file: %v", statErr)
 		}
 	})
+	t.Run("a token file that cannot be put in place leaves no temporary file", func(t *testing.T) {
+		managementFile, esTokenFile, fake := rulesProvisionCase(t)
+		rulesMust(t, os.Mkdir(esTokenFile, 0o700))
+		output, err := server.provision(t, fake, managementFile, esTokenFile)
+		rulesExpectRefusal(t, "folder in the place of the ES token file", output, err, "could not write ES token file")
+		// The temporary file held a working ES token.
+		got := strings.Join(rulesDirEntries(t, filepath.Dir(esTokenFile)), " ")
+		if want := filepath.Base(esTokenFile) + " " + filepath.Base(managementFile); got != want {
+			t.Fatalf("the failed write left %q in the token folder, want %q", got, want)
+		}
+	})
 	if os.Geteuid() != 0 {
 		for _, test := range []struct {
 			name, owner string
