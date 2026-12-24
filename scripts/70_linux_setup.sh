@@ -1009,10 +1009,28 @@ nomad_token_curl() {
   nomad_curl --config <(printf 'header = "X-Nomad-Token: %s"\n' "${token}") "$@"
 }
 
-# Bootstrap Nomad's ACLs once. The management secret is written root-only
-# before Nomad sees it, so a lost response never loses it, and a rerun reuses
-# it. Nomad needs a leader to bootstrap; it elects one a few seconds after
-# start, so this is the script's one bounded wait.
+# nomad_management_token_write <path>: write standard input to <path> as a new
+# file, root:root 0600. It gets that name only once its contents are whole and
+# on the disk, so a run that fails or is killed part way never leaves a part
+# of a token there, which every rerun would refuse. A file or link already at
+# <path> is kept, and the write fails: it may hold the only copy of a token
+# that Nomad knows.
+nomad_management_token_write() {
+  local tmp="$1.execution-substrate-new"
+  if ! sudo sh -c 'umask 077 && rm -f -- "$1" && set -C && cat >"$1" && sync -- "$1" && ln -T -- "$1" "$2" && rm -f -- "$1"' sh "${tmp}" "$1"; then
+    sudo rm -f -- "${tmp}" || true
+    return 1
+  fi
+}
+
+# Bootstrap Nomad's ACLs once. The management secret is saved root-only and
+# synced to the disk before Nomad sees it, so a lost response never loses it,
+# and a rerun reuses it. When it cannot be saved, Nomad gets nothing: ACLs
+# bootstrapped with a secret that nobody kept can only be reset. The caller
+# turns errexit off in here (bootstrap_nomad_acl || return 1), so each step
+# says itself that a failure ends the bootstrap. Nomad needs a leader to
+# bootstrap; it elects one a few seconds after start, so this is the script's
+# one bounded wait.
 bootstrap_nomad_acl() {
   local secret=""
   local created=0
@@ -1033,13 +1051,25 @@ bootstrap_nomad_acl() {
   require_nomad_listener || return 1
 
   if ! sudo test -d "${NOMAD_ACL_DIR}"; then
-    sudo install -d -o root -g root -m 0755 "${NOMAD_ACL_DIR}"
+    if ! sudo install -d -o root -g root -m 0755 "${NOMAD_ACL_DIR}"; then
+      echo "nomad acl: could not make ${NOMAD_ACL_DIR} for Nomad's management token, so no token was sent to Nomad; fix the error above, then rerun" >&2
+      return 1
+    fi
   fi
   if sudo test -e "${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}"; then
-    secret="$(sudo cat "${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}")"
+    if ! secret="$(sudo cat "${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}")"; then
+      echo "nomad acl: could not read ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}, so no token was sent to Nomad; fix the error above, then rerun" >&2
+      return 1
+    fi
   else
-    secret="$(python3 -I -c 'import uuid; print(uuid.uuid4())')"
-    printf '%s\n' "${secret}" | sudo sh -c 'umask 077 && cat > "$1"' sh "${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}"
+    if ! secret="$(python3 -I -c 'import uuid; print(uuid.uuid4())')"; then
+      echo "nomad acl: could not make a management token, so no token was sent to Nomad; fix the error above, then rerun" >&2
+      return 1
+    fi
+    if ! printf '%s\n' "${secret}" | nomad_management_token_write "${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}"; then
+      echo "nomad acl: could not save Nomad's management token in ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}, so no token was sent to Nomad; fix the error above, then rerun" >&2
+      return 1
+    fi
     created=1
   fi
   if (LC_ALL=C; [[ ! "${secret}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]); then
@@ -1047,7 +1077,14 @@ bootstrap_nomad_acl() {
     return 1
   fi
 
-  response_path="$(mktemp)"
+  # The name must be on the disk too, also when an earlier run that was cut
+  # off left the file, so this syncs the whole file system it is on.
+  if ! sudo sync -f -- "${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}"; then
+    echo "nomad acl: could not sync ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} to the disk, so no token was sent to Nomad; fix the error above, then rerun" >&2
+    return 1
+  fi
+
+  response_path="$(mktemp)" || return 1
   status="$(nomad_token_curl "${secret}" --silent --output "${response_path}" --write-out '%{http_code}' "${NOMAD_HTTP_ADDR}/v1/acl/token/self")" || status="000"
   if [[ "${status}" == "200" ]] && grep -q '"Type":"management"' "${response_path}"; then
     cleanup_tempfiles "${response_path}"
