@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -51,6 +52,109 @@ func esRulesBlocker(t *testing.T, blockers any, scope, says string) {
 	}
 	t.Fatalf("no %s blocker saying %q in %v", scope, says, blockers)
 }
+
+func esRulesOnlyBlocker(t *testing.T, blockers any, scope, summary string) {
+	t.Helper()
+	list, ok := blockers.([]any)
+	if !ok || len(list) != 1 {
+		t.Fatalf("blockers %v, want one %s blocker %q", blockers, scope, summary)
+	}
+	blocker := list[0].(map[string]any)
+	actual := fmt.Sprint(blocker["summary"])
+	if blocker["scope"] != scope || actual != summary {
+		t.Fatalf("blocker %s: %q, want %s: %q", blocker["scope"], actual, scope, summary)
+	}
+	t.Logf("blocker: %s: %s", scope, actual)
+}
+
+func esRulesCLIRefusal(t *testing.T, stderr, message string) {
+	t.Helper()
+	got := strings.TrimSpace(stderr)
+	t.Logf("refusal: %s", got)
+	want := "remote alpha ES upgrade refused: " + message
+	if got != want {
+		t.Fatalf("refusal %q, want %q", got, want)
+	}
+}
+
+func esRulesWaitForFile(t *testing.T, cmd *exec.Cmd, path string, stdout, stderr *bytes.Buffer) {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		_, err := os.Stat(path)
+		if err == nil {
+			return
+		}
+		if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			if killErr := cmd.Process.Kill(); killErr != nil {
+				t.Fatalf("kill after missing %s: %v\n%s\n%s", path, killErr, stdout.String(), stderr.String())
+			}
+			t.Fatalf("timed out waiting for %s\n%s\n%s", path, stdout.String(), stderr.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func esRulesWaitForProcessGone(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		err := syscall.Kill(pid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		if err != nil && !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("check process %d: %v", pid, err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d still exists after 60 s", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+const esRulesStatPrelude = `
+class EsRulesStat:
+    def __init__(self, real, **changes):
+        for name in dir(real):
+            if name.startswith("st_"):
+                setattr(self, name, getattr(real, name))
+        for name, value in changes.items():
+            setattr(self, name, value)
+
+def es_rules_changed_lstat(target, **changes):
+    real_lstat = os.lstat
+    def wrapped(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if os.fsdecode(path) == target:
+            return EsRulesStat(st, **changes)
+        return st
+    os.lstat = wrapped
+
+def es_rules_changed_stat_name(name, **changes):
+    real_stat = os.stat
+    def wrapped(path, *args, **kwargs):
+        st = real_stat(path, *args, **kwargs)
+        if os.fsdecode(path) == name:
+            return EsRulesStat(st, **changes)
+        return st
+    os.stat = wrapped
+
+def es_rules_changed_fstat(target, **changes):
+    real_stat = os.stat
+    real_fstat = os.fstat
+    target_stat = real_stat(target)
+    target_id = (target_stat.st_dev, target_stat.st_ino)
+    def wrapped(fd):
+        st = real_fstat(fd)
+        if (st.st_dev, st.st_ino) == target_id:
+            return EsRulesStat(st, **changes)
+        return st
+    os.fstat = wrapped
+`
 
 func esRulesRunPythonWithin(t *testing.T, timeout time.Duration, args ...string) (string, string, int) {
 	t.Helper()
@@ -525,6 +629,51 @@ func TestRemoteAlphaUpgradeESRulesBackupAndRestore(t *testing.T) {
 		}
 	})
 
+	for _, tc := range []struct {
+		name  string
+		field string
+	}{
+		{name: "manifest uid", field: "uid"},
+		{name: "manifest gid", field: "gid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "file")
+			write(t, target, "same\n", 0o640)
+			backupDir := backup(t, target)
+			path, manifest := manifestOf(t, backupDir)
+			entries, ok := manifest["files"].([]any)
+			if !ok || len(entries) != 1 {
+				t.Fatalf("manifest files %v", manifest["files"])
+			}
+			entry := entries[0].(map[string]any)
+			value, ok := entry[tc.field].(float64)
+			if !ok {
+				t.Fatalf("manifest %s %v", tc.field, entry[tc.field])
+			}
+			entry[tc.field] = value + 4242
+			writeManifest(t, path, manifest)
+			stdout, stderr, code := runUpgradeESPython(t, "restore", "--backup-dir", backupDir)
+			if code != 0 {
+				t.Fatalf("restore exited %d: %s", code, stderr)
+			}
+			var report struct {
+				Restored []struct {
+					Changed bool `json:"changed"`
+				} `json:"restored"`
+			}
+			if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+				t.Fatal(err)
+			}
+			if len(report.Restored) != 1 || !report.Restored[0].Changed {
+				t.Fatalf("restore report %s, want one changed file", stdout)
+			}
+			if got := mustRead(t, target); got != "same\n" {
+				t.Fatalf("restored file holds %q", got)
+			}
+		})
+	}
+
 	t.Run("repeated and unclean backup paths", func(t *testing.T) {
 		dir := t.TempDir()
 		target := filepath.Join(dir, "file")
@@ -666,6 +815,36 @@ func TestRemoteAlphaUpgradeESRulesRestoreNamespaceAndIdentityBounds(t *testing.T
 			t.Fatalf("restore did not restore the other file: %q", got)
 		}
 	})
+
+	t.Run("a restored entry equal to the bound namespace is refused", func(t *testing.T) {
+		h := esRulesHost(t)
+		writeConfig(h, []string{"operator/local", "user"})
+		backupDir := backup(t, h, h.path(esJSON))
+		writeConfig(h, []string{"operator/local"})
+		before := mustRead(t, h.path(esJSON))
+		_, stderr, code := h.run("restore", "--backup-dir", backupDir)
+		if code != 1 {
+			t.Fatalf("restore exited %d: %s", code, stderr)
+		}
+		message := fmt.Sprintf(
+			"this restore would put user back into the allowlist of %s, which no longer lists it "+
+				"(a revoked name would be admitted again); nothing was changed. The backup is older "+
+				"than that change and cannot be put back as it is",
+			h.path(esJSON),
+		)
+		esRulesCLIRefusal(t, stderr, message)
+		if after := mustRead(t, h.path(esJSON)); after != before {
+			t.Fatal("a refused restore changed es.json")
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(before), &doc); err != nil {
+			t.Fatal(err)
+		}
+		prefixes := fmt.Sprint(doc["authorization"].(map[string]any)["allowed_spiffe_path_prefixes"])
+		if prefixes != "[operator/local]" {
+			t.Fatalf("allowlist after the refused restore is %s, want [operator/local]", prefixes)
+		}
+	})
 }
 
 func TestRemoteAlphaUpgradeESRulesReadyAnswer(t *testing.T) {
@@ -780,6 +959,60 @@ func TestRemoteAlphaUpgradeESRulesPayloadMustBeRootsAndUntampered(t *testing.T) 
 			name: "payload file is world-writable",
 			edit: func(t *testing.T, dir string, _ map[string]any) {
 				if err := os.Chmod(filepath.Join(dir, "es-runtime-support"), 0o757); err != nil {
+					t.Fatal(err)
+				}
+			},
+			says: "the payload file es-runtime-support must be root:root and not writable by group or others",
+		},
+		{
+			name: "payload directory is group-writable only",
+			edit: func(t *testing.T, dir string, _ map[string]any) {
+				if err := os.Chmod(dir, 0o720); err != nil {
+					t.Fatal(err)
+				}
+			},
+			says: "the payload directory must be a directory that root owns (root:root) and group and others cannot write",
+		},
+		{
+			name: "payload directory is world-writable only",
+			edit: func(t *testing.T, dir string, _ map[string]any) {
+				if err := os.Chmod(dir, 0o702); err != nil {
+					t.Fatal(err)
+				}
+			},
+			says: "the payload directory must be a directory that root owns (root:root) and group and others cannot write",
+		},
+		{
+			name: "provenance is group-writable only",
+			edit: func(t *testing.T, dir string, _ map[string]any) {
+				if err := os.Chmod(filepath.Join(dir, "provenance.json"), 0o620); err != nil {
+					t.Fatal(err)
+				}
+			},
+			says: "provenance.json must be root:root and not writable by group or others",
+		},
+		{
+			name: "provenance is world-writable only",
+			edit: func(t *testing.T, dir string, _ map[string]any) {
+				if err := os.Chmod(filepath.Join(dir, "provenance.json"), 0o602); err != nil {
+					t.Fatal(err)
+				}
+			},
+			says: "provenance.json must be root:root and not writable by group or others",
+		},
+		{
+			name: "payload file is group-writable only",
+			edit: func(t *testing.T, dir string, _ map[string]any) {
+				if err := os.Chmod(filepath.Join(dir, "es-runtime-support"), 0o620); err != nil {
+					t.Fatal(err)
+				}
+			},
+			says: "the payload file es-runtime-support must be root:root and not writable by group or others",
+		},
+		{
+			name: "payload file is world-writable only",
+			edit: func(t *testing.T, dir string, _ map[string]any) {
+				if err := os.Chmod(filepath.Join(dir, "es-runtime-support"), 0o602); err != nil {
 					t.Fatal(err)
 				}
 			},
@@ -1400,6 +1633,59 @@ print(json.dumps({"error": error, "calls": calls}))
 			t.Fatalf("install_es wrote files after the refused config: %v", got["calls"])
 		}
 	})
+
+	for _, tc := range []struct {
+		name       string
+		mode       string
+		wantError  string
+		wantWrites bool
+	}{
+		{
+			name:      "refuses a group-readable ES token",
+			mode:      "0o100440",
+			wantError: "the ES Nomad token file is not ES's own 0400/0600 file",
+		},
+		{
+			name:       "accepts a 0600 ES token",
+			mode:       "0o100600",
+			wantWrites: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := esRulesProbe[map[string]any](t, `
+class FakeStat:
+    st_uid = 501
+    st_gid = 20
+    st_mode = `+tc.mode+`
+
+calls = []
+m.user_ids = lambda name: (501, 20)
+m.root_ids = lambda: (0, 0)
+m.group_id = lambda name: 4242
+m.provision_key = lambda *a, **k: "exists"
+m.esconfigcheck = lambda helper, doc: (True, "ok")
+m.read_regular_file = lambda path: (b"", FakeStat())
+m.atomic_replace = lambda path, data, uid, gid, mode: calls.append((path, uid, gid, mode))
+error = ""
+try:
+    m.install_es("/stage", {"a": 1}, lambda msg: None)
+except m.Refusal as exc:
+    error = str(exc)
+print(json.dumps({"error": error, "calls": calls}))
+`)
+			errText := fmt.Sprint(got["error"])
+			if errText != "" {
+				t.Logf("refusal: %s", errText)
+			}
+			if errText != tc.wantError {
+				t.Fatalf("install_es refusal %q, want %q", errText, tc.wantError)
+			}
+			calls, ok := got["calls"].([]any)
+			if !ok || (len(calls) != 0) != tc.wantWrites {
+				t.Fatalf("install_es calls %v, want writes %v", got["calls"], tc.wantWrites)
+			}
+		})
+	}
 }
 
 func TestRemoteAlphaUpgradeESRulesApplyNomadTLSRefusesAChangedHCL(t *testing.T) {
@@ -1587,17 +1873,28 @@ print(json.dumps({"mode": format(os.stat("summary.json").st_mode & 0o777, "04o")
 	}
 }
 
-func TestRemoteAlphaUpgradeESRulesStopServiceAcceptsFailedUnit(t *testing.T) {
-	got := esRulesProbe[struct {
-		Result string `json:"result"`
-		Error  string `json:"error"`
-	}](t, `
+func TestRemoteAlphaUpgradeESRulesStopServiceStates(t *testing.T) {
+	for _, tc := range []struct {
+		state string
+		want  string
+	}{
+		{state: "active", want: "es is 'active' after systemctl stop"},
+		{state: "deactivating", want: "es is 'deactivating' after systemctl stop"},
+		{state: "activating", want: "es is 'activating' after systemctl stop"},
+		{state: "inactive"},
+		{state: "failed"},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			got := esRulesProbe[struct {
+				Result string `json:"result"`
+				Error  string `json:"error"`
+			}](t, `
 def fake_run(args, **kwargs):
     if args[1] == "stop":
         if not kwargs.get("check"):
             raise Exception("systemctl stop was not checked")
         return m.Completed(args, 0, "", "")
-    return m.Completed(args, 0, "failed\n", "")
+    return m.Completed(args, 0, sys.argv[2] + "\n", "")
 
 m.run = fake_run
 error = ""
@@ -1608,12 +1905,21 @@ except m.Refusal as exc:
     error = str(exc)
     result = "refused"
 print(json.dumps({"result": result, "error": error}))
-`)
-	if got.Error != "" {
-		t.Logf("refusal: %s", got.Error)
-	}
-	if got.Result != "accepted" {
-		t.Fatalf("stop_service %s a failed unit after systemctl stop: %s", got.Result, got.Error)
+`, tc.state)
+			if tc.want == "" {
+				if got.Result != "accepted" || got.Error != "" {
+					t.Fatalf("stop_service %s state %q: %v", got.Result, tc.state, got.Error)
+				}
+				return
+			}
+			if got.Result != "refused" {
+				t.Fatalf("stop_service accepted state %q", tc.state)
+			}
+			t.Logf("refusal: %s", got.Error)
+			if got.Error != tc.want {
+				t.Fatalf("stop_service refusal %q, want %q", got.Error, tc.want)
+			}
+		})
 	}
 }
 
@@ -1665,4 +1971,1071 @@ func TestRemoteAlphaUpgradeESRulesBuildAndMigrateDoNotOverwrite(t *testing.T) {
 			t.Fatalf("migrate-config exited %d: %s", code, stderr)
 		}
 	})
+}
+
+func TestRemoteAlphaUpgradeESRulesProvisionKeyAcceptsValidKeyAndRootParent(t *testing.T) {
+	t.Run("root-owned parent", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			Result string `json:"result"`
+			Error  string `json:"error"`
+		}](t, esRulesStatPrelude+`
+import os
+
+parent = os.path.abspath("retained-result-auth")
+os.makedirs(parent, 0o755)
+key = os.path.join(parent, "es.key")
+owner_uid = os.getuid()
+owner_gid = os.getgid()
+es_rules_changed_fstat(parent, st_uid=0)
+error = ""
+try:
+    result = m.provision_key(key, owner_uid, owner_gid, dry_run=True)
+except m.Refusal as exc:
+    result = ""
+    error = str(exc)
+print(json.dumps({"result": result, "error": error}))
+`)
+		if got.Error != "" {
+			t.Logf("refusal: %s", got.Error)
+			t.Fatalf("provision_key refused a root-owned parent: %s", got.Error)
+		}
+		if got.Result != "would create" {
+			t.Fatalf("provision_key with a root-owned parent returned %q", got.Result)
+		}
+	})
+
+	t.Run("0600 key", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			Result string `json:"result"`
+			Error  string `json:"error"`
+		}](t, `
+import os
+
+parent = os.path.abspath("retained-result-auth")
+os.makedirs(parent, 0o755)
+key = os.path.join(parent, "es.key")
+with open(key, "wb") as handle:
+    handle.write(b"x" * 32)
+os.chmod(key, 0o600)
+owner_uid = os.getuid()
+owner_gid = os.getgid()
+error = ""
+try:
+    result = m.provision_key(key, owner_uid, owner_gid)
+except m.Refusal as exc:
+    result = ""
+    error = str(exc)
+print(json.dumps({"result": result, "error": error}))
+`)
+		if got.Error != "" {
+			t.Logf("refusal: %s", got.Error)
+			t.Fatalf("provision_key refused a 0600 key: %s", got.Error)
+		}
+		if got.Result != "exists" {
+			t.Fatalf("provision_key with a 0600 key returned %q", got.Result)
+		}
+	})
+}
+
+func TestRemoteAlphaUpgradeESRulesOwnerChecks(t *testing.T) {
+	t.Run("retained-result key user", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			Error string `json:"error"`
+		}](t, esRulesStatPrelude+`
+import os
+
+key_dir = "retained-result-auth"
+os.makedirs(key_dir, 0o755)
+key = os.path.abspath(os.path.join(key_dir, "es.key"))
+with open(key, "wb") as handle:
+    handle.write(b"x" * 32)
+os.chmod(key, 0o400)
+owner_uid = os.getuid()
+owner_gid = os.getgid()
+es_rules_changed_stat_name("es.key", st_uid=owner_uid + 4242)
+error = ""
+try:
+    m.provision_key(key, owner_uid, owner_gid)
+except m.Refusal as exc:
+    error = str(exc)
+print(json.dumps({"error": error}))
+`)
+		if got.Error == "" {
+			t.Fatal("provision_key accepted a key owned by another user")
+		}
+		t.Logf("refusal: %s", got.Error)
+		if got.Error != "the key file must be owned by ES's user" {
+			t.Fatalf("provision_key refusal %q", got.Error)
+		}
+	})
+
+	t.Run("backup directory user", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			Error string `json:"error"`
+		}](t, esRulesStatPrelude+`
+import os
+
+target = os.path.abspath("target")
+with open(target, "w") as handle:
+    handle.write("x\n")
+os.chmod(target, 0o600)
+backup = os.path.abspath("backup")
+m.backup_files(backup, [target])
+es_rules_changed_lstat(backup, st_uid=os.geteuid() + 4242)
+error = ""
+try:
+    m.load_backup(backup)
+except m.Refusal as exc:
+    error = str(exc)
+print(json.dumps({"error": error}))
+`)
+		if got.Error == "" {
+			t.Fatal("load_backup accepted a backup directory owned by another user")
+		}
+		t.Logf("refusal: %s", got.Error)
+		want := "the backup directory must be a 0700 directory owned by the user running the restore"
+		if got.Error != want {
+			t.Fatalf("load_backup refusal %q, want %q", got.Error, want)
+		}
+	})
+
+	t.Run("lock file user", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			Error string `json:"error"`
+			Lock  string `json:"lock"`
+		}](t, esRulesStatPrelude+`
+import os
+
+root = os.path.abspath("host")
+os.makedirs(os.path.join(root, "run"), 0o755)
+m.HOST_ROOT = root
+lock = m.host(m.USER_IDENTITY_LOCK)
+with open(lock, "w"):
+    pass
+os.chmod(lock, 0o600)
+es_rules_changed_fstat(lock, st_uid=os.geteuid() + 4242)
+error = ""
+try:
+    fd = m.take_user_identity_lock()
+    os.close(fd)
+except m.Refusal as exc:
+    error = str(exc)
+print(json.dumps({"error": error, "lock": m.USER_IDENTITY_LOCK}))
+`)
+		want := fmt.Sprintf(
+			"the lock file %s is not a regular file owned by this user; nothing was changed",
+			got.Lock,
+		)
+		if got.Error == "" {
+			t.Fatal("take_user_identity_lock accepted a lock file owned by another user")
+		}
+		t.Logf("refusal: %s", got.Error)
+		if got.Error != want {
+			t.Fatalf("lock refusal %q, want %q", got.Error, want)
+		}
+	})
+
+	t.Run("check token file user", func(t *testing.T) {
+		h := esRulesHost(t)
+		got := esRulesInspect(t, h, esRulesStatPrelude+`
+token = m.host("/etc/execution-substrate/nomad-acl/es-token")
+es_rules_changed_lstat(token, st_uid=os.getuid() + 4242)
+report, blockers = inspect()
+print(json.dumps({"blockers": blockers}))
+`)
+		want := fmt.Sprintf(
+			"/etc/execution-substrate/nomad-acl/es-token is not a 0400 file of uid %d with one link, "+
+				"as provision left it",
+			os.Getuid(),
+		)
+		esRulesOnlyBlocker(t, got["blockers"], "nomad_acl", want)
+	})
+
+	t.Run("install ES token user", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			Error string `json:"error"`
+			Calls []any  `json:"calls"`
+		}](t, esRulesStatPrelude+`
+import os
+
+root = os.path.abspath("host")
+token = os.path.join(root, "etc/execution-substrate/nomad-acl/es-token")
+os.makedirs(os.path.dirname(token), 0o755)
+with open(token, "wb") as handle:
+    handle.write(b"token")
+os.chmod(token, 0o400)
+m.HOST_ROOT = root
+es_rules_changed_fstat(token, st_uid=os.getuid() + 4242)
+calls = []
+m.root_ids = lambda: (0, 0)
+m.group_id = lambda name: 4242
+m.provision_key = lambda *a, **k: "exists"
+m.esconfigcheck = lambda helper, doc: (True, "ok")
+m.atomic_replace = lambda path, data, uid, gid, mode: calls.append((path, uid, gid, mode))
+error = ""
+try:
+    m.install_es("/stage", {"a": 1}, lambda msg: None)
+except m.Refusal as exc:
+    error = str(exc)
+print(json.dumps({"error": error, "calls": calls}))
+`)
+		if got.Error == "" {
+			t.Fatal("install_es accepted an ES token file owned by another user")
+		}
+		t.Logf("refusal: %s", got.Error)
+		if got.Error != "the ES Nomad token file is not ES's own 0400/0600 file" {
+			t.Fatalf("install_es refusal %q", got.Error)
+		}
+		if len(got.Calls) != 0 {
+			t.Fatalf("install_es wrote files after refusing the token: %v", got.Calls)
+		}
+	})
+
+	t.Run("backup root user", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			Error string `json:"error"`
+			Root  string `json:"root"`
+		}](t, esRulesStatPrelude+`
+import os
+
+root = os.path.abspath("host")
+backup_root = os.path.join(root, "var/backups/execution-substrate-es-upgrade")
+os.makedirs(backup_root)
+os.chmod(backup_root, 0o700)
+m.HOST_ROOT = root
+es_rules_changed_lstat(backup_root, st_uid=os.getuid() + 4242)
+error = ""
+try:
+    m.backup_root_ready()
+except m.Refusal as exc:
+    error = str(exc)
+print(json.dumps({"error": error, "root": m.BACKUP_ROOT}))
+`)
+		want := got.Root + " must be a directory root owns"
+		if got.Error == "" {
+			t.Fatal("backup_root_ready accepted a backup root owned by another user")
+		}
+		t.Logf("refusal: %s", got.Error)
+		if got.Error != want {
+			t.Fatalf("backup_root_ready refusal %q, want %q", got.Error, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		change string
+		uid    int
+		gid    int
+	}{
+		{name: "TLS folder user", change: "st_uid", uid: os.Getuid() + 4242, gid: os.Getgid()},
+		{name: "TLS folder group", change: "st_gid", uid: os.Getuid(), gid: os.Getgid() + 4242},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value := tc.uid
+			if tc.change == "st_gid" {
+				value = tc.gid
+			}
+			wrapper := fmt.Sprintf(
+				"es_rules_changed_lstat(tls, %s=%d)\nuid = %d\ngid = %d\n",
+				tc.change,
+				value,
+				tc.uid,
+				tc.gid,
+			)
+			got := esRulesProbe[struct {
+				Shape *string `json:"shape"`
+				State string  `json:"state"`
+				UID   int     `json:"uid"`
+				GID   int     `json:"gid"`
+			}](t, esRulesStatPrelude+`
+import os
+
+root = os.path.abspath("host")
+tls = os.path.join(root, "etc/nomad.d/tls")
+os.makedirs(tls)
+for name in ("ca.pem", "server-key.pem", "server.pem"):
+    with open(os.path.join(tls, name), "w"):
+        pass
+os.chmod(tls, 0o755)
+m.HOST_ROOT = root
+m.nomad_tls = lambda fn, *args: m.Completed(["nomad-tls", fn], 0, "", "")
+`+wrapper+`
+shape, state = m.tls_dir_shape()
+print(json.dumps({"shape": shape, "state": state, "uid": uid, "gid": gid}))
+`)
+			if got.Shape != nil {
+				t.Fatalf("tls_dir_shape accepted %s: shape %q", tc.name, *got.Shape)
+			}
+			want := fmt.Sprintf(
+				"present, but not root:root 0755 ({'uid': %d, 'gid': %d, 'mode': '0755'})",
+				got.UID,
+				got.GID,
+			)
+			t.Logf("refusal: %s", got.State)
+			if got.State != want {
+				t.Fatalf("tls_dir_shape state %q, want %q", got.State, want)
+			}
+		})
+	}
+
+	payloadCases := []struct {
+		name   string
+		change string
+		target string
+		says   string
+	}{
+		{
+			name:   "payload folder user",
+			change: "lstat",
+			target: "",
+			says:   "the payload directory must be a directory that root owns (root:root) and group and others cannot write",
+		},
+		{
+			name:   "provenance user",
+			change: "fstat",
+			target: "provenance.json",
+			says:   "provenance.json must be root:root and not writable by group or others",
+		},
+		{
+			name:   "payload file user",
+			change: "fstat",
+			target: "es-runtime-support",
+			says:   "the payload file es-runtime-support must be root:root and not writable by group or others",
+		},
+	}
+	for _, tc := range payloadCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, prov := esRulesPayload(t, upgradeTestCommit)
+			if prov["commit"] != upgradeTestCommit {
+				t.Fatalf("fixture commit %v", prov["commit"])
+			}
+			wrapper := `
+es_rules_changed_lstat(payload_dir, st_uid=os.getuid() + 4242)
+`
+			if tc.change == "fstat" {
+				wrapper = `
+es_rules_changed_fstat(os.path.join(payload_dir, "` + tc.target + `"), st_uid=os.getuid() + 4242)
+`
+			}
+			got := esRulesProbe[struct {
+				Error string `json:"error"`
+			}](t, esRulesStatPrelude+`
+import os
+
+m.HOST_ROOT = sys.argv[2]
+payload_dir = sys.argv[3]
+commit = sys.argv[4]
+`+wrapper+`
+error = ""
+try:
+    m.load_payload(payload_dir, commit)
+except m.Refusal as exc:
+    error = str(exc)
+print(json.dumps({"error": error}))
+`, filepath.Dir(dir), dir, upgradeTestCommit)
+			if got.Error == "" {
+				t.Fatalf("load_payload accepted %s", tc.name)
+			}
+			t.Logf("refusal: %s", got.Error)
+			if got.Error != tc.says {
+				t.Fatalf("load_payload refusal %q, want %q", got.Error, tc.says)
+			}
+		})
+	}
+
+	hostCases := []struct {
+		name  string
+		setup func(t *testing.T, h *upgradeHost)
+		body  string
+		scope string
+		says  string
+	}{
+		{
+			name: "es.json user",
+			body: esRulesStatPrelude + `
+es_rules_changed_fstat(m.host(m.ES_CONFIG), st_uid=os.getuid() + 4242)
+report, blockers = inspect()
+print(json.dumps({"blockers": blockers}))
+`,
+			scope: "es_config",
+			says:  "es.json is not root:es 0640",
+		},
+		{
+			name: "nomad.hcl user",
+			body: esRulesStatPrelude + `
+es_rules_changed_fstat(m.host(m.NOMAD_HCL), st_uid=os.getuid() + 4242)
+report, blockers = inspect()
+print(json.dumps({"blockers": blockers}))
+`,
+			scope: "nomad_hcl",
+			says:  "nomad.hcl is not root:root 0640",
+		},
+		{
+			name: "Nomad data directory user",
+			body: esRulesStatPrelude + `
+es_rules_changed_lstat(m.host("/opt/nomad/data"), st_uid=os.getuid() + 4242)
+report, blockers = inspect()
+print(json.dumps({"blockers": blockers}))
+`,
+			scope: "nomad_dirs",
+			says:  "/opt/nomad/data is not a root:root 0700 directory",
+		},
+	}
+	for _, tc := range hostCases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := esRulesHost(t)
+			if tc.setup != nil {
+				tc.setup(t, h)
+			}
+			got := esRulesInspect(t, h, tc.body)
+			esRulesOnlyBlocker(t, got["blockers"], tc.scope, tc.says)
+		})
+	}
+}
+
+func TestRemoteAlphaUpgradeESRulesModeChecks(t *testing.T) {
+	t.Run("backup directory mode", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			mode string
+		}{
+			{name: "group bits", mode: "740"},
+			{name: "other bits", mode: "704"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := esRulesProbe[struct {
+					Error string `json:"error"`
+				}](t, `
+import os
+
+target = os.path.abspath("target")
+with open(target, "w") as handle:
+    handle.write("x\n")
+os.chmod(target, 0o600)
+backup = os.path.abspath("backup")
+m.backup_files(backup, [target])
+os.chmod(backup, int(sys.argv[2], 8))
+error = ""
+try:
+    m.load_backup(backup)
+except m.Refusal as exc:
+    error = str(exc)
+print(json.dumps({"error": error}))
+`, tc.mode)
+				if got.Error == "" {
+					t.Fatalf("load_backup accepted a backup directory of mode 0%s", tc.mode)
+				}
+				t.Logf("refusal: %s", got.Error)
+				want := "the backup directory must be a 0700 directory owned by the user running the restore"
+				if got.Error != want {
+					t.Fatalf("load_backup refusal %q, want %q", got.Error, want)
+				}
+			})
+		}
+	})
+
+	t.Run("lock file mode", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			mode string
+		}{
+			{name: "group bits", mode: "0640"},
+			{name: "other bits", mode: "0604"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := esRulesProbe[struct {
+					Error string `json:"error"`
+					Lock  string `json:"lock"`
+				}](t, `
+import os
+
+root = os.path.abspath("host")
+os.makedirs(os.path.join(root, "run"), 0o755)
+m.HOST_ROOT = root
+lock = m.host(m.USER_IDENTITY_LOCK)
+with open(lock, "w"):
+    pass
+os.chmod(lock, int(sys.argv[2], 8))
+error = ""
+try:
+    fd = m.take_user_identity_lock()
+    os.close(fd)
+except m.Refusal as exc:
+    error = str(exc)
+print(json.dumps({"error": error, "lock": m.USER_IDENTITY_LOCK}))
+`, tc.mode)
+				if got.Error == "" {
+					t.Fatalf("take_user_identity_lock accepted lock mode %s", tc.mode)
+				}
+				t.Logf("refusal: %s", got.Error)
+				want := fmt.Sprintf(
+					"the lock file %[1]s can be opened by other accounts (mode %[2]s), and any of them "+
+						"could hold it and keep the ES upgrade, the user identity helper, the signing key rotation, "+
+						"the AGS upgrade and the recovery reissue out; nothing was changed. Once none of them runs "+
+						"(fuser -v %[1]s lists each process that has it open), remove it and run this again: "+
+						"the next run makes it 0600",
+					got.Lock,
+					tc.mode,
+				)
+				if got.Error != want {
+					t.Fatalf("lock refusal %q, want %q", got.Error, want)
+				}
+			})
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, h *upgradeHost)
+		body  string
+		scope string
+		says  string
+	}{
+		{
+			name: "es.json group mode bits",
+			setup: func(t *testing.T, h *upgradeHost) {
+				if err := os.Chmod(h.path("etc/execution-substrate/es.json"), 0o650); err != nil {
+					t.Fatal(err)
+				}
+			},
+			body: `
+report, blockers = inspect()
+print(json.dumps({"blockers": blockers}))
+`,
+			scope: "es_config",
+			says:  "es.json is not root:es 0640",
+		},
+		{
+			name: "nomad.hcl group mode bits",
+			setup: func(t *testing.T, h *upgradeHost) {
+				if err := os.Chmod(h.path("etc/nomad.d/nomad.hcl"), 0o650); err != nil {
+					t.Fatal(err)
+				}
+			},
+			body: `
+report, blockers = inspect()
+print(json.dumps({"blockers": blockers}))
+`,
+			scope: "nomad_hcl",
+			says:  "nomad.hcl is not root:root 0640",
+		},
+		{
+			name: "Nomad data directory other mode bits",
+			setup: func(t *testing.T, h *upgradeHost) {
+				if err := os.Chmod(h.path("opt/nomad/data"), 0o704); err != nil {
+					t.Fatal(err)
+				}
+			},
+			body: `
+report, blockers = inspect()
+print(json.dumps({"blockers": blockers}))
+`,
+			scope: "nomad_dirs",
+			says:  "/opt/nomad/data is not a root:root 0700 directory",
+		},
+		{
+			name: "management token other mode bits",
+			setup: func(t *testing.T, h *upgradeHost) {
+				path := h.path("etc/execution-substrate/nomad-acl/management-token")
+				if err := os.Chmod(path, 0o604); err != nil {
+					t.Fatal(err)
+				}
+			},
+			body: `
+report, blockers = inspect()
+print(json.dumps({"blockers": blockers}))
+`,
+			scope: "nomad_acl",
+			says: fmt.Sprintf(
+				"/etc/execution-substrate/nomad-acl/management-token is not a 0600 file of uid %d with one link, "+
+					"as provision left it",
+				os.Getuid(),
+			),
+		},
+		{
+			name: "ES token group mode bits",
+			setup: func(t *testing.T, h *upgradeHost) {
+				path := h.path("etc/execution-substrate/nomad-acl/es-token")
+				if err := os.Chmod(path, 0o440); err != nil {
+					t.Fatal(err)
+				}
+			},
+			body: `
+report, blockers = inspect()
+print(json.dumps({"blockers": blockers}))
+`,
+			scope: "nomad_acl",
+			says: fmt.Sprintf(
+				"/etc/execution-substrate/nomad-acl/es-token is not a 0400 file of uid %d with one link, "+
+					"as provision left it",
+				os.Getuid(),
+			),
+		},
+		{
+			name: "ES token other mode bits",
+			setup: func(t *testing.T, h *upgradeHost) {
+				path := h.path("etc/execution-substrate/nomad-acl/es-token")
+				if err := os.Chmod(path, 0o404); err != nil {
+					t.Fatal(err)
+				}
+			},
+			body: `
+report, blockers = inspect()
+print(json.dumps({"blockers": blockers}))
+`,
+			scope: "nomad_acl",
+			says: fmt.Sprintf(
+				"/etc/execution-substrate/nomad-acl/es-token is not a 0400 file of uid %d with one link, "+
+					"as provision left it",
+				os.Getuid(),
+			),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := esRulesHost(t)
+			tc.setup(t, h)
+			got := esRulesInspect(t, h, tc.body)
+			esRulesOnlyBlocker(t, got["blockers"], tc.scope, tc.says)
+		})
+	}
+
+	t.Run("TLS directory mode", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			mode string
+		}{
+			{name: "group bits", mode: "0775"},
+			{name: "other bits", mode: "0757"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := esRulesProbe[struct {
+					Shape *string `json:"shape"`
+					State string  `json:"state"`
+				}](t, `
+import os
+
+root = os.path.abspath("host")
+tls = os.path.join(root, "etc/nomad.d/tls")
+os.makedirs(tls)
+for name in ("ca.pem", "server-key.pem", "server.pem"):
+    with open(os.path.join(tls, name), "w"):
+        pass
+os.chmod(tls, int(sys.argv[2], 8))
+m.HOST_ROOT = root
+m.nomad_tls = lambda fn, *args: m.Completed(["nomad-tls", fn], 0, "", "")
+shape, state = m.tls_dir_shape()
+print(json.dumps({"shape": shape, "state": state}))
+`, tc.mode)
+				if got.Shape != nil {
+					t.Fatalf("tls_dir_shape accepted mode %s: shape %q", tc.mode, *got.Shape)
+				}
+				want := fmt.Sprintf(
+					"present, but not root:root 0755 ({'uid': %d, 'gid': %d, 'mode': '%s'})",
+					os.Getuid(),
+					os.Getgid(),
+					tc.mode,
+				)
+				t.Logf("refusal: %s", got.State)
+				if got.State != want {
+					t.Fatalf("tls_dir_shape state %q, want %q", got.State, want)
+				}
+			})
+		}
+	})
+}
+
+func TestRemoteAlphaUpgradeESRulesTypeChecks(t *testing.T) {
+	t.Run("key parent is not a directory", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			Error string `json:"error"`
+		}](t, `
+import os
+
+with open("parent", "w") as handle:
+    handle.write("x")
+fd = os.open("parent", os.O_RDONLY)
+error = ""
+try:
+    m.check_key_parent(fd, os.getuid())
+except m.Refusal as exc:
+    error = str(exc)
+finally:
+    os.close(fd)
+print(json.dumps({"error": error}))
+`)
+		if got.Error == "" {
+			t.Fatal("check_key_parent accepted a regular file as the key parent")
+		}
+		t.Logf("refusal: %s", got.Error)
+		if got.Error != "the key's parent is not a directory" {
+			t.Fatalf("check_key_parent refusal %q", got.Error)
+		}
+	})
+
+	t.Run("payload path is not a directory", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			Error string `json:"error"`
+		}](t, `
+import os
+
+m.HOST_ROOT = os.path.abspath(".")
+with open("payload", "w") as handle:
+    handle.write("x")
+os.chmod("payload", 0o755)
+error = ""
+try:
+    m.load_payload(os.path.abspath("payload"), "0" * 40)
+except m.Refusal as exc:
+    error = str(exc)
+print(json.dumps({"error": error}))
+`)
+		if got.Error == "" {
+			t.Fatal("load_payload accepted a regular file as the payload directory")
+		}
+		t.Logf("refusal: %s", got.Error)
+		want := "the payload directory must be a directory that root owns (root:root) and group and others cannot write"
+		if got.Error != want {
+			t.Fatalf("load_payload refusal %q, want %q", got.Error, want)
+		}
+	})
+
+	t.Run("backup path is not a directory", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			Error string `json:"error"`
+		}](t, `
+import os
+
+backup = os.path.abspath("backup")
+with open(backup, "w") as handle:
+    handle.write("x")
+os.chmod(backup, 0o700)
+error = ""
+try:
+    m.load_backup(backup)
+except m.Refusal as exc:
+    error = str(exc)
+print(json.dumps({"error": error}))
+`)
+		if got.Error == "" {
+			t.Fatal("load_backup accepted a regular file as the backup directory")
+		}
+		t.Logf("refusal: %s", got.Error)
+		want := "the backup directory must be a 0700 directory owned by the user running the restore"
+		if got.Error != want {
+			t.Fatalf("load_backup refusal %q, want %q", got.Error, want)
+		}
+	})
+
+	t.Run("TLS path is not a directory", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			Shape *string `json:"shape"`
+			State string  `json:"state"`
+		}](t, `
+import os
+
+root = os.path.abspath("host")
+tls = os.path.join(root, "etc/nomad.d/tls")
+os.makedirs(os.path.dirname(tls))
+with open(tls, "w") as handle:
+    handle.write("x")
+os.chmod(tls, 0o755)
+m.HOST_ROOT = root
+shape, state = m.tls_dir_shape()
+print(json.dumps({"shape": shape, "state": state}))
+`)
+		if got.Shape != nil {
+			t.Fatalf("tls_dir_shape accepted a regular file: shape %q", *got.Shape)
+		}
+		t.Logf("refusal: %s", got.State)
+		if got.State != "present, but not a directory" {
+			t.Fatalf("tls_dir_shape state %q, want %q", got.State, "present, but not a directory")
+		}
+	})
+
+	t.Run("token file is not a regular file", func(t *testing.T) {
+		h := esRulesHost(t)
+		token := h.path("etc/execution-substrate/nomad-acl/es-token")
+		if err := os.Remove(token); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(token, 0o400); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(token, 0o400); err != nil {
+			t.Fatal(err)
+		}
+		got := esRulesInspect(t, h, `
+report, blockers = inspect()
+print(json.dumps({"blockers": blockers}))
+`)
+		want := fmt.Sprintf(
+			"/etc/execution-substrate/nomad-acl/es-token is not a 0400 file of uid %d with one link, "+
+				"as provision left it",
+			os.Getuid(),
+		)
+		esRulesOnlyBlocker(t, got["blockers"], "nomad_acl", want)
+	})
+
+	t.Run("Nomad data path is not a directory", func(t *testing.T) {
+		h := esRulesHost(t)
+		path := h.path("opt/nomad/data")
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		got := esRulesInspect(t, h, `
+report, blockers = inspect()
+print(json.dumps({"blockers": blockers}))
+`)
+		esRulesOnlyBlocker(
+			t,
+			got["blockers"],
+			"nomad_dirs",
+			"/opt/nomad/data is not a root:root 0700 directory",
+		)
+	})
+
+	t.Run("lock file is not a regular file", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			Error string `json:"error"`
+			Lock  string `json:"lock"`
+		}](t, `
+import os
+
+root = os.path.abspath("host")
+os.makedirs(os.path.join(root, "run"), 0o755)
+m.HOST_ROOT = root
+lock = m.host(m.USER_IDENTITY_LOCK)
+os.mkfifo(lock, 0o600)
+error = ""
+try:
+    fd = m.take_user_identity_lock()
+    os.close(fd)
+except m.Refusal as exc:
+    error = str(exc)
+print(json.dumps({"error": error, "lock": m.USER_IDENTITY_LOCK}))
+`)
+		want := fmt.Sprintf(
+			"the lock file %s is not a regular file owned by this user; nothing was changed",
+			got.Lock,
+		)
+		if got.Error == "" {
+			t.Fatal("take_user_identity_lock accepted a FIFO lock file")
+		}
+		t.Logf("refusal: %s", got.Error)
+		if got.Error != want {
+			t.Fatalf("lock refusal %q, want %q", got.Error, want)
+		}
+	})
+
+	t.Run("remove_created removes a regular file", func(t *testing.T) {
+		got := esRulesProbe[map[string]any](t, `
+import os
+
+root = os.path.abspath("host")
+path = os.path.join(root, "etc/nomad.d/tls")
+os.makedirs(os.path.dirname(path))
+with open(path, "w") as handle:
+    handle.write("x")
+m.HOST_ROOT = root
+removed = m.remove_created([m.NOMAD_TLS_DIR])
+print(json.dumps({"removed": removed, "exists": os.path.exists(path)}))
+`)
+		if fmt.Sprint(got["removed"]) != "[/etc/nomad.d/tls]" {
+			t.Fatalf("remove_created returned %v", got["removed"])
+		}
+		if exists, ok := got["exists"].(bool); !ok || exists {
+			t.Fatalf("remove_created left the file: %v", got["exists"])
+		}
+	})
+}
+
+func TestRemoteAlphaUpgradeESRulesApplyIgnoresSignalsDuringRollback(t *testing.T) {
+	h := esRulesHost(t)
+	h.mark("nomad-invalid", "")
+	script := `#!/usr/bin/env bash
+set -u
+s="$FAKE_STATE"
+echo "systemctl $*" >> "$s/calls.log"
+if [[ "$1" == "is-active" ]]
+then
+    shift
+    for u in "$@"
+    do
+        if [[ -e "$s/inactive-$u" ]]
+        then
+            echo inactive
+        else
+            echo active
+        fi
+    done
+elif [[ "$1" == "show" ]]
+then
+    printf 'User=es\n'
+    printf 'ExecStart=argv[]=/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json ;\n'
+elif [[ "$1" == "stop" ]]
+then
+    unit="$2"
+    if [[ "$unit" == "es" ]]
+    then
+        if [[ -e "$s/stopped-es-once" ]]
+        then
+            touch "$s/rollback-stop-es"
+            while [[ ! -e "$s/release-rollback" ]]
+            do
+                sleep 0.01
+            done
+        else
+            touch "$s/stopped-es-once"
+        fi
+    fi
+    touch "$s/inactive-$unit"
+elif [[ "$1" == "start" ]]
+then
+    rm -f "$s/inactive-$2"
+    if [[ "$2" == "nomad" ]]
+    then
+        hcl="$FAKE_HOST_ROOT/etc/nomad.d/nomad.hcl"
+        if grep -q '^acl {' "$hcl"
+        then
+            touch "$s/locked"
+        else
+            rm -f "$s/locked"
+        fi
+        if grep -q '^tls {' "$hcl"
+        then
+            touch "$s/tls"
+        else
+            rm -f "$s/tls"
+        fi
+    fi
+else
+    exit 2
+fi
+`
+	if err := os.WriteFile(filepath.Join(h.bin, "systemctl"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	before := h.snapshot()
+	cmd := h.command("apply", "--payload", h.payload, "--commit", h.commit)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(h.state, "rollback-stop-es")
+	esRulesWaitForFile(t, cmd, marker, &stdout, &stderr)
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	release := filepath.Join(h.state, "release-rollback")
+	if err := os.WriteFile(release, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := cmd.Wait()
+	if text := strings.TrimSpace(stderr.String()); text != "" {
+		t.Logf("refusal: %s", text)
+	}
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != 1 || !strings.Contains(stderr.String(), "result rolled_back") {
+		t.Fatalf("apply after SIGTERM during rollback: err %v\nstdout %s\nstderr %s",
+			err, stdout.String(), stderr.String())
+	}
+	assertRestored(t, before, h.snapshot())
+	_, summary := readSummary(t, h)
+	if summary["result"] != "rolled_back" {
+		t.Fatalf("rollback result %v, want rolled_back", summary["result"])
+	}
+}
+
+func TestRemoteAlphaUpgradeESRulesRaiseInterruptedIgnoresSecondSignal(t *testing.T) {
+	dir := t.TempDir()
+	child := filepath.Join(dir, "child.sh")
+	childScript := `#!/bin/bash
+marker="$1"
+pidfile="$2"
+handler() {
+    touch "$marker"
+    trap '' TERM
+}
+trap 'handler' TERM
+echo $$ > "$pidfile"
+while true
+do
+    sleep 0.1
+done
+`
+	if err := os.WriteFile(child, []byte(childScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "term-seen")
+	pidFile := filepath.Join(dir, "child.pid")
+	resultFile := filepath.Join(dir, "result.json")
+	driver := `
+import signal
+
+for signum in m.INTERRUPT_SIGNALS:
+    signal.signal(signum, m.raise_interrupted)
+result = {}
+try:
+    m.run(["bash", sys.argv[2], sys.argv[3], sys.argv[4]], timeout=60)
+    result["outcome"] = "returned"
+    result["message"] = ""
+except m.Interrupted as exc:
+    result["outcome"] = "interrupted"
+    result["message"] = str(exc)
+with open(sys.argv[5], "w") as handle:
+    json.dump(result, handle)
+`
+	cmd := exec.Command(
+		"python3",
+		"-I", "-B",
+		"-c", upgradeProbePrelude+driver,
+		repoPath(upgradeESPython),
+		child,
+		marker,
+		pidFile,
+		resultFile,
+	)
+	cmd.Dir = t.TempDir()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	esRulesWaitForFile(t, cmd, pidFile, &stdout, &stderr)
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	esRulesWaitForFile(t, cmd, marker, &stdout, &stderr)
+	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("signal driver exited %v\nstdout %s\nstderr %s", err, stdout.String(), stderr.String())
+	}
+	var result struct {
+		Outcome string `json:"outcome"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(mustRead(t, resultFile)), &result); err != nil {
+		t.Fatal(err)
+	}
+	wantMessage := fmt.Sprintf("signal %d", int(syscall.SIGTERM))
+	if result.Outcome != "interrupted" || result.Message != wantMessage {
+		t.Fatalf("signal result %+v, want interrupted with %q", result, wantMessage)
+	}
+	t.Logf("result: %s", result.Message)
+	pid, err := strconv.Atoi(strings.TrimSpace(mustRead(t, pidFile)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	esRulesWaitForProcessGone(t, pid)
 }
