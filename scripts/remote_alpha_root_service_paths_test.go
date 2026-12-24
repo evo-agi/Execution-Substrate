@@ -897,7 +897,9 @@ func byPathOwnershipChangeLines(source string) []string {
 // /etc/nomad.d. Its two lines for the pinned Nomad and the update window set
 // the mode of /etc/systemd/system/nomad.service, in a folder that only root
 // can change, and of a copy of the clone's scripts that the same shell has
-// just made as root in its own mktemp -d folder (0700) in /root.
+// just made as root in its own mktemp -d folder (0700) in /root. A third line
+// is the text of a refusal (the advice to give the folder of root's Nomad to
+// root alone); the setup does not run it.
 //
 // control_plane.sh's fourth line (ES #117) is the ARS storage probe's chmod
 // 600 of the runtime record it has just created, as ARS's identity in its
@@ -913,7 +915,7 @@ func byPathOwnershipChangeLines(source string) []string {
 // refusals.
 var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/01_bringup.sh":                                           1,
-	"scripts/70_linux_setup.sh":                                       10,
+	"scripts/70_linux_setup.sh":                                       11,
 	"scripts/72_supported_local_setup.sh":                             7,
 	"scripts/73_supported_local_proof.sh":                             1,
 	"scripts/internal/control_plane.sh":                               4,

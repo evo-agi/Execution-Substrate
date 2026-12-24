@@ -305,10 +305,11 @@ def remove(path):
 
 
 def copy(source, target, within=None):
-    """Copy a file or a folder, with its owners, modes and times, to a place
-    where nothing is, and refuse anything else. Each entry is opened from its
-    folder, which is still open, and never through a link. So what it copies is
-    what is below source, whatever someone who can write there does meanwhile."""
+    """Copy a file or a folder, with its modes and times, to a place where
+    nothing is, and refuse anything else. The copy is root's. Each entry is
+    opened from its folder, which is still open, and never through a link. So
+    what it copies is what is below source, whatever someone who can write
+    there does meanwhile."""
     try:
         fd = os.open(os.path.basename(source) if within else host(source), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=within)
     except OSError as exc:
@@ -328,7 +329,6 @@ def copy(source, target, within=None):
             raise Refusal(f"{shown(source)} is {NO_FILE}")
     finally:
         os.close(fd)
-    os.chown(host(target), st.st_uid, st.st_gid)
     os.chmod(host(target), stat.S_IMODE(st.st_mode))
     os.utime(host(target), ns=(st.st_atime_ns, st.st_mtime_ns))
 
@@ -504,9 +504,15 @@ def fixed_problem(path, mounts):
 
 
 def nomads_odd_entries():
-    """odd_entries of each place that Nomad's configuration and state have."""
-    for path, everything in ((NOMAD_CONFIG_DIR, True), *((path, False) for path, _ in NOMAD_DATA_FOLDERS), *((f"{NOMAD_DATA_DIR}/{name}", True) for name in NOMAD_STATE)):
-        yield from odd_entries(path, everything)
+    """odd_entries of each place that Nomad's configuration and state have,
+    and what keeps root from changing the folders above the state."""
+    yield from odd_entries(NOMAD_CONFIG_DIR, everything=True)
+    for path, _ in NOMAD_DATA_FOLDERS:
+        yield from odd_entries(path)
+        if problem := fixed_problem(path, ()):
+            yield problem
+    for name in NOMAD_STATE:
+        yield from odd_entries(f"{NOMAD_DATA_DIR}/{name}", everything=True)
 
 
 def others_can_change(paths):
@@ -1082,7 +1088,7 @@ def misfit(backup, manifest):
     for source in below(f"{backup}/nomad.d"):
         path = NOMAD_CONFIG_DIR + source.removeprefix(f"{backup}/nomad.d")
         folder = os.path.isdir(host(source))
-        if os.path.lexists(host(path)) and os.path.isdir(host(path)) != folder and NEW not in path:
+        if os.path.lexists(host(path)) and os.path.isdir(host(path)) != folder:
             return f"{shown(path)} is a {'file' if folder else 'folder'}, and the backup has a {'folder' if folder else 'file'} there; move it away"
     return move_problem(manifest["from"], manifest["to"])
 

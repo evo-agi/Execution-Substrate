@@ -327,7 +327,7 @@ func (h *updatesHost) mounts(name string) {
 	if !h.exists(name) {
 		h.write(name, "", 0o644)
 	}
-	h.write("/proc/self/mountinfo", "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n36 22 8:2 / "+strings.ReplaceAll(name, " ", `\040`)+" rw,noatime shared:7 - ext4 /dev/sdb1 rw\n", 0o444)
+	h.write("/proc/self/mountinfo", "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n36 22 8:2 / "+strings.ReplaceAll(name, " ", `\040`)+" rw,noatime shared:7 - ext4 /dev/sdb1 rw\n40 22 8:3 / /mnt/\xff rw - ext4 /dev/sdc1 rw\n", 0o444)
 }
 
 // ownClone makes the host run the tool from a copy that the test's own user

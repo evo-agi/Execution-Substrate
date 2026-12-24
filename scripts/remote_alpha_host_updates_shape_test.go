@@ -160,6 +160,50 @@ func TestHostUpdatesTakeBackEndsOldHandles(t *testing.T) {
 	}
 }
 
+// take-back gives the folders above Nomad's state their own modes, also on a
+// host whose other files are as they should be, and does what is left to do on
+// a host without Nomad.
+func TestHostUpdatesTakesFoldersBack(t *testing.T) {
+	t.Parallel()
+	wantModes := func(h *updatesHost, modes map[string]os.FileMode) {
+		t.Helper()
+		for name := range modes {
+			if err := os.Chmod(h.path(name), 0o777); err != nil {
+				t.Fatal(err)
+			}
+		}
+		output, code, log := h.run("take-back")
+		wantHostUpdates(t, output, code, 0, "only root can change what Nomad and the update window use\n")
+		h.wantLog(log)
+		for name, want := range modes {
+			if info, err := os.Stat(h.path(name)); err != nil || info.Mode().Perm() != want {
+				t.Errorf("%s: %v %v, want mode %o", name, info, err, want)
+			}
+			if !strings.Contains(output, "someone other than root could change "+name+" (") {
+				t.Errorf("take-back does not name %s: %s", name, output)
+			}
+		}
+	}
+	h := newUpdatesHost(t)
+	wantModes(h, map[string]os.FileMode{"/opt/nomad": 0o755, "/opt/nomad/data": 0o700})
+
+	h = newUpdatesHost(t)
+	if output, code, _ := h.run("install-window"); code != 0 {
+		t.Fatal(output)
+	}
+	for _, name := range []string{"/usr/lib/systemd/system/nomad.service", "/usr/bin/nomad", "/fake/packages/nomad", "/fake/units/nomad.service", "/etc/nomad.d", "/opt/nomad"} {
+		if err := os.RemoveAll(h.path(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantModes(h, map[string]os.FileMode{windowLibexec: 0o755})
+	for _, name := range []string{"/etc/nomad.d", "/opt/nomad"} {
+		if h.exists(name) {
+			t.Errorf("take-back made %s", name)
+		}
+	}
+}
+
 // Nomad's state cannot be written new while Nomad uses it.
 func TestHostUpdatesTakesNomadsStateBackWhileNomadIsStopped(t *testing.T) {
 	t.Parallel()
@@ -304,7 +348,7 @@ func TestHostUpdatesRefusesAnImmutableFileAsRoot(t *testing.T) {
 		cmd.Dir = h.root
 		return cmd.Run()
 	}
-	places := []string{"/etc/nomad.d/nomad.hcl", "/etc/nomad.d", "/usr/bin/nomad", "/usr/bin", "/usr/lib/systemd/system/nomad.service", "/opt/nomad/data/client/client-id"}
+	places := []string{"/etc/nomad.d/nomad.hcl", "/etc/nomad.d", "/usr/bin/nomad", "/usr/bin", "/usr/lib/systemd/system/nomad.service", "/opt/nomad/data/client/client-id", "/opt/nomad", "/opt/nomad/data"}
 	refuses := func(args ...string) {
 		t.Helper()
 		for i, path := range places {
@@ -498,10 +542,15 @@ try:
     tool.copy(top + "/from", top + "/again")
 except tool.Refusal as exc:
     print(str(exc).replace(top, ""))
+# Nomad, which runs while check looks, can remove a folder at any time.
+def gone(folder):
+    raise FileNotFoundError(folder)
+os.listdir = gone
+print([path.replace(top, "") for path in tool.below(top + "/to")])
 `, repoPath(hostUpdatesTool), folder)
 	cmd.Dir = folder
 	output, err := cmd.CombinedOutput()
-	if want := "right 0o640 2\n/from/sub is not a file or a folder, and root uses it; put the file or folder itself there, or remove it if nothing needs it\n"; err != nil || string(output) != want {
+	if want := "right 0o640 2\n/from/sub is not a file or a folder, and root uses it; put the file or folder itself there, or remove it if nothing needs it\n['/to']\n"; err != nil || string(output) != want {
 		t.Fatalf("%v %s, want %s", err, output, want)
 	}
 }
@@ -517,6 +566,25 @@ func TestHostUpdatesCheckNamesEachOddEntry(t *testing.T) {
 	output, _, _ := h.run("check")
 	for _, place := range places {
 		wantHostUpdates(t, output, 1, 1, "attention  "+place+" is not a file or a folder, and root uses it; put the file or folder itself there, or remove it if nothing needs it\n")
+	}
+}
+
+// check asks the Nomad that runs where it keeps its state. A Nomad that is
+// down has nothing open, and check says only that it is down.
+func TestHostUpdatesCheckLooksWhereNomadKeepsItsState(t *testing.T) {
+	t.Parallel()
+	const problem = "attention  Nomad keeps no state in /opt/nomad/data/server, the place that a backup takes it from and a rollback puts it back: its configuration must say data_dir = \"/opt/nomad/data\", with the server and the client enabled\n"
+	h := newUpdatesHost(t)
+	for _, test := range []struct {
+		data, pid string
+		want      bool
+	}{{"/opt/nomad/data", "1234", false}, {"/srv/nomad/data", "1234", true}, {"/srv/nomad/data", "0", false}, {"/srv/nomad/data", "", false}} {
+		h.nomadRuns("1234", "/usr/bin/nomad", test.data)
+		h.write("/fake/units/nomad.service/MainPID", test.pid+"\n", 0o644)
+		output, _, _ := h.run("check")
+		if strings.Contains(output, problem) != test.want || strings.Contains(output, "keeps no state") != test.want || !strings.Contains(output, "attention  Nomad 2.0.0 (/usr/bin/nomad); upgrade-nomad moves it") {
+			t.Errorf("state in %s, process %q: want the line %v:\n%s", test.data, test.pid, test.want, output)
+		}
 	}
 }
 
@@ -724,6 +792,32 @@ func TestHostUpdatesWindowHasNomadLookAtTheNewDocker(t *testing.T) {
 	var since int64
 	if _, err := fmt.Sscanf(h.read("/fake/nomad_acl-placement")[strings.Index(h.read("/fake/nomad_acl-placement"), "--fresh-after "):], "--fresh-after %d --wait-seconds 120", &since); err != nil || since < before {
 		t.Fatalf("placement ran as %s (%v), want an answer since %d", h.read("/fake/nomad_acl-placement"), err, before)
+	}
+}
+
+// Nomad's node registers a while after Nomad's start. So the proof waits
+// longer for a Nomad that has just started, and not for one that runs long.
+func TestHostUpdatesGivesAStartingNomadItsTime(t *testing.T) {
+	t.Parallel()
+	cmd := exec.Command("python3", "-I", "-B", "-c", `
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+tool.WAIT_SECONDS = 120
+tool.has_tokens, tool.systemctl, tool.nomad_acl = lambda: True, lambda *args: "@77", lambda *args: " ".join(args[-4:-1]) + " " + str(-(-int(args[-1]) // 5) * 5)
+for age in 0, 30, 100, 115, 4000:
+    tool.unit = lambda name, prop: str(int((time.monotonic() - age) * 1e6)) if (name, prop) == ("nomad", "ExecMainStartTimestampMonotonic") else "0"
+    print(tool.prove_placement(seconds=10), tool.prove_placement()[-3:])
+`, repoPath(hostUpdatesTool))
+	cmd.Dir = t.TempDir()
+	output, err := cmd.CombinedOutput()
+	want := ""
+	for _, seconds := range []string{"120", "90", "20", "10", "10"} {
+		want += "--fresh-after 77 --wait-seconds " + seconds + " 120\n"
+	}
+	if err != nil || string(output) != want {
+		t.Fatalf("%v %s, want %s", err, output, want)
 	}
 }
 
