@@ -937,19 +937,28 @@ remote_alpha_es_service_tls_renew_create_backup() {
   shift
   timestamp="$(remote_alpha_es_service_tls_renew_timestamp)"
   remote_alpha_prepare_output_dir "${REMOTE_ALPHA_BACKUP_ROOT}" || return 1
-  backup_dir="$(mktemp -d "${REMOTE_ALPHA_BACKUP_ROOT}/es-service-tls-renew-${timestamp}-XXXXXX")"
+  if ! backup_dir="$(mktemp -d "${REMOTE_ALPHA_BACKUP_ROOT}/es-service-tls-renew-${timestamp}-XXXXXX")" || ! mkdir -p -- "${backup_dir}/material"; then
+    echo "cannot make a backup folder in ${REMOTE_ALPHA_BACKUP_ROOT}; no TLS file was changed" >&2
+    return 1
+  fi
   material_dir="${backup_dir}/material"
-  mkdir -p -- "${material_dir}"
   chmod 0700 "${backup_dir}" "${material_dir}" 2>/dev/null || true
 
   for path in "$@"; do
     rel="${path#/}"
     target="${material_dir}/${rel}"
-    mkdir -p -- "$(dirname "${target}")"
-    cp -p -- "${path}" "${target}"
+    # A file that is not there needs no copy: the renewal makes it. These tests
+    # say the same when the look itself fails, so the program below looks again.
+    if [[ ! -e "${path}" && ! -L "${path}" ]]; then
+      continue
+    fi
+    if ! mkdir -p -- "$(dirname "${target}")" || ! cp -p -- "${path}" "${target}"; then
+      echo "cannot back up ${path}; no TLS file was changed" >&2
+      return 1
+    fi
   done
 
-  python3 -I - "${backup_meta_path}" "${backup_dir}" "${material_dir}" "$@" <<'PY'
+  if ! python3 -I - "${backup_meta_path}" "${backup_dir}" "${material_dir}" "$@" <<'PY'; then
 import hashlib
 import json
 import pathlib
@@ -964,6 +973,17 @@ paths = [pathlib.Path(item) for item in sys.argv[4:]]
 items = []
 for path in paths:
     backup_path = material_dir / str(path).lstrip("/")
+    if not backup_path.is_file():
+        # Only a name with nothing at it needs no copy. A name that cannot be
+        # looked up, or that has a file after all, stops the renewal.
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise SystemExit(f"cannot back up {path}: {error.strerror}")
+        else:
+            raise SystemExit(f"cannot back up {path}: the copy is missing")
     is_key = path.name.endswith("-key.pem")
     entry = {
         "path": str(path),
@@ -987,7 +1007,17 @@ payload = {
 }
 backup_meta_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
+    echo "the backup in ${backup_dir} is not complete; no TLS file was changed" >&2
+    return 1
+  fi
 
+  # After a power cut the copy can be the only whole file.
+  if ! sync -f -- "${backup_dir}"; then
+    echo "the backup in ${backup_dir} cannot be synced to disk; no TLS file was changed" >&2
+    return 1
+  fi
+
+  REMOTE_ALPHA_BACKUP_DIR="${backup_dir}"
   if [[ -n "${REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH:-}" ]]; then
     printf '%s\n' "${backup_dir}" >"${REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH}"
   fi
@@ -1013,7 +1043,7 @@ EOF
   openssl req -newkey rsa:2048 -nodes \
     -keyout "${work_dir}/${name}-key.pem" \
     -out "${csr_path}" \
-    -subj "/CN=${subject}" >/dev/null 2>&1
+    -subj "/CN=${subject}" >/dev/null 2>&1 || return 1
   openssl x509 -req \
     -in "${csr_path}" \
     -CA "${ca_cert}" \
@@ -1022,7 +1052,7 @@ EOF
     -out "${work_dir}/${name}-cert.pem" \
     -days "${REMOTE_ALPHA_CERT_DAYS}" \
     -sha256 \
-    -extfile "${ext_path}" >/dev/null 2>&1
+    -extfile "${ext_path}" >/dev/null 2>&1 || return 1
 }
 
 remote_alpha_es_service_tls_renew_generate_material() {
@@ -1032,7 +1062,7 @@ remote_alpha_es_service_tls_renew_generate_material() {
     -out "${work_dir}/runtime-ca.pem" \
     -subj "/CN=Remote Alpha Internal Runtime Root CA" \
     -days "${REMOTE_ALPHA_CERT_DAYS}" \
-    -sha256 >/dev/null 2>&1
+    -sha256 >/dev/null 2>&1 || return 1
 
   remote_alpha_es_service_tls_renew_generate_leaf \
     "${work_dir}" \
@@ -1041,7 +1071,7 @@ remote_alpha_es_service_tls_renew_generate_material() {
     "ars-server" \
     "server.artifact-registry.internal" \
     "DNS:server.artifact-registry.internal,IP:127.0.0.1" \
-    "serverAuth"
+    "serverAuth" || return 1
   remote_alpha_es_service_tls_renew_generate_leaf \
     "${work_dir}" \
     "${work_dir}/runtime-ca.pem" \
@@ -1049,7 +1079,7 @@ remote_alpha_es_service_tls_renew_generate_material() {
     "ags-client" \
     "client.service.artifact-governance" \
     "DNS:client.artifact-governance,URI:spiffe://execution.internal/service/artifact-governance" \
-    "clientAuth"
+    "clientAuth" || return 1
   remote_alpha_es_service_tls_renew_generate_leaf \
     "${work_dir}" \
     "${work_dir}/runtime-ca.pem" \
@@ -1057,7 +1087,7 @@ remote_alpha_es_service_tls_renew_generate_material() {
     "es-client" \
     "client.service.execution" \
     "DNS:client.execution,URI:spiffe://execution.internal/service/execution" \
-    "clientAuth"
+    "clientAuth" || return 1
 
   rm -f -- "${work_dir}/runtime-ca-key.pem" "${work_dir}"/*.csr "${work_dir}"/*.srl
 }
@@ -1069,7 +1099,7 @@ remote_alpha_es_governance_tls_renew_generate_material() {
     -out "${work_dir}/runtime-ca.pem" \
     -subj "/CN=Remote Alpha Internal EGS Runtime Root CA" \
     -days "${REMOTE_ALPHA_CERT_DAYS}" \
-    -sha256 >/dev/null 2>&1
+    -sha256 >/dev/null 2>&1 || return 1
 
   remote_alpha_es_service_tls_renew_generate_leaf \
     "${work_dir}" \
@@ -1078,7 +1108,7 @@ remote_alpha_es_governance_tls_renew_generate_material() {
     "egs-server" \
     "server.execution-governance.internal" \
     "DNS:server.execution-governance.internal,IP:127.0.0.1" \
-    "serverAuth"
+    "serverAuth" || return 1
   remote_alpha_es_service_tls_renew_generate_leaf \
     "${work_dir}" \
     "${work_dir}/runtime-ca.pem" \
@@ -1086,7 +1116,7 @@ remote_alpha_es_governance_tls_renew_generate_material() {
     "es-governance-client" \
     "client.service.execution" \
     "DNS:client.execution,URI:spiffe://execution.internal/service/execution" \
-    "clientAuth"
+    "clientAuth" || return 1
 
   rm -f -- "${work_dir}/runtime-ca-key.pem" "${work_dir}"/*.csr "${work_dir}"/*.srl
 }
@@ -1094,36 +1124,36 @@ remote_alpha_es_governance_tls_renew_generate_material() {
 remote_alpha_es_service_tls_renew_install_material() {
   local work_dir=$1
 
-  install -d -o root -g ars -m 0710 "${REMOTE_ALPHA_ARS_TLS_DIR}"
-  install -d -o root -g ags -m 0710 "${REMOTE_ALPHA_AGS_TLS_DIR}"
-  install -d -o root -g es -m 0710 "${REMOTE_ALPHA_ES_TLS_DIR}"
+  install -d -o root -g ars -m 0710 "${REMOTE_ALPHA_ARS_TLS_DIR}" || return 1
+  install -d -o root -g ags -m 0710 "${REMOTE_ALPHA_AGS_TLS_DIR}" || return 1
+  install -d -o root -g es -m 0710 "${REMOTE_ALPHA_ES_TLS_DIR}" || return 1
 
-  install -o root -g ars -m 0640 "${work_dir}/runtime-ca.pem" "${REMOTE_ALPHA_ARS_CA_PATH}"
-  install -o root -g ars -m 0640 "${work_dir}/ars-server-cert.pem" "${REMOTE_ALPHA_ARS_SERVER_CERT_PATH}"
-  install -o root -g ars -m 0640 "${work_dir}/ars-server-key.pem" "${REMOTE_ALPHA_ARS_SERVER_KEY_PATH}"
+  install -o root -g ars -m 0640 "${work_dir}/runtime-ca.pem" "${REMOTE_ALPHA_ARS_CA_PATH}" || return 1
+  install -o root -g ars -m 0640 "${work_dir}/ars-server-cert.pem" "${REMOTE_ALPHA_ARS_SERVER_CERT_PATH}" || return 1
+  install -o root -g ars -m 0640 "${work_dir}/ars-server-key.pem" "${REMOTE_ALPHA_ARS_SERVER_KEY_PATH}" || return 1
 
-  install -o root -g ags -m 0640 "${work_dir}/ags-client-cert.pem" "${REMOTE_ALPHA_AGS_CLIENT_CERT_PATH}"
-  install -o root -g ags -m 0640 "${work_dir}/ags-client-key.pem" "${REMOTE_ALPHA_AGS_CLIENT_KEY_PATH}"
-  install -o root -g ags -m 0640 "${work_dir}/runtime-ca.pem" "${REMOTE_ALPHA_AGS_ROOT_CA_PATH}"
+  install -o root -g ags -m 0640 "${work_dir}/ags-client-cert.pem" "${REMOTE_ALPHA_AGS_CLIENT_CERT_PATH}" || return 1
+  install -o root -g ags -m 0640 "${work_dir}/ags-client-key.pem" "${REMOTE_ALPHA_AGS_CLIENT_KEY_PATH}" || return 1
+  install -o root -g ags -m 0640 "${work_dir}/runtime-ca.pem" "${REMOTE_ALPHA_AGS_ROOT_CA_PATH}" || return 1
 
-  install -o root -g es -m 0640 "${work_dir}/es-client-cert.pem" "${REMOTE_ALPHA_ES_CLIENT_CERT_PATH}"
-  install -o root -g es -m 0640 "${work_dir}/es-client-key.pem" "${REMOTE_ALPHA_ES_CLIENT_KEY_PATH}"
-  install -o root -g es -m 0640 "${work_dir}/runtime-ca.pem" "${REMOTE_ALPHA_ES_ROOT_CA_PATH}"
+  install -o root -g es -m 0640 "${work_dir}/es-client-cert.pem" "${REMOTE_ALPHA_ES_CLIENT_CERT_PATH}" || return 1
+  install -o root -g es -m 0640 "${work_dir}/es-client-key.pem" "${REMOTE_ALPHA_ES_CLIENT_KEY_PATH}" || return 1
+  install -o root -g es -m 0640 "${work_dir}/runtime-ca.pem" "${REMOTE_ALPHA_ES_ROOT_CA_PATH}" || return 1
 }
 
 remote_alpha_es_governance_tls_renew_install_material() {
   local work_dir=$1
 
-  install -d -o root -g egs -m 0710 "${REMOTE_ALPHA_EGS_TLS_DIR}"
-  install -d -o root -g es -m 0710 "${REMOTE_ALPHA_ES_TLS_DIR}"
+  install -d -o root -g egs -m 0710 "${REMOTE_ALPHA_EGS_TLS_DIR}" || return 1
+  install -d -o root -g es -m 0710 "${REMOTE_ALPHA_ES_TLS_DIR}" || return 1
 
-  install -o root -g egs -m 0640 "${work_dir}/runtime-ca.pem" "${REMOTE_ALPHA_EGS_CA_PATH}"
-  install -o root -g egs -m 0640 "${work_dir}/egs-server-cert.pem" "${REMOTE_ALPHA_EGS_SERVER_CERT_PATH}"
-  install -o root -g egs -m 0640 "${work_dir}/egs-server-key.pem" "${REMOTE_ALPHA_EGS_SERVER_KEY_PATH}"
+  install -o root -g egs -m 0640 "${work_dir}/runtime-ca.pem" "${REMOTE_ALPHA_EGS_CA_PATH}" || return 1
+  install -o root -g egs -m 0640 "${work_dir}/egs-server-cert.pem" "${REMOTE_ALPHA_EGS_SERVER_CERT_PATH}" || return 1
+  install -o root -g egs -m 0640 "${work_dir}/egs-server-key.pem" "${REMOTE_ALPHA_EGS_SERVER_KEY_PATH}" || return 1
 
-  install -o root -g es -m 0640 "${work_dir}/es-governance-client-cert.pem" "${REMOTE_ALPHA_ES_GOVERNANCE_CLIENT_CERT_PATH}"
-  install -o root -g es -m 0640 "${work_dir}/es-governance-client-key.pem" "${REMOTE_ALPHA_ES_GOVERNANCE_CLIENT_KEY_PATH}"
-  install -o root -g es -m 0640 "${work_dir}/runtime-ca.pem" "${REMOTE_ALPHA_ES_GOVERNANCE_ROOT_CA_PATH}"
+  install -o root -g es -m 0640 "${work_dir}/es-governance-client-cert.pem" "${REMOTE_ALPHA_ES_GOVERNANCE_CLIENT_CERT_PATH}" || return 1
+  install -o root -g es -m 0640 "${work_dir}/es-governance-client-key.pem" "${REMOTE_ALPHA_ES_GOVERNANCE_CLIENT_KEY_PATH}" || return 1
+  install -o root -g es -m 0640 "${work_dir}/runtime-ca.pem" "${REMOTE_ALPHA_ES_GOVERNANCE_ROOT_CA_PATH}" || return 1
 }
 
 remote_alpha_es_service_tls_renew_restart_services() {
@@ -1354,9 +1384,10 @@ remote_alpha_es_service_tls_renew_main() {
   fi
   remote_alpha_es_service_tls_renew_require_command openssl || return 1
 
-  tmpdir="$(mktemp -d)"
-  work_dir=""
-  trap 'rm -rf -- "${tmpdir:-}" "${work_dir:-}" 2>/dev/null || true' EXIT
+  tmpdir="$(mktemp -d)" || return 1
+  # The trap runs after this function has returned and its locals are gone,
+  # so its text holds the folder's name.
+  trap "rm -rf -- $(printf '%q' "${tmpdir}")" EXIT
   topology_path="${tmpdir}/topology.json"
   backup_meta_path="${tmpdir}/backup.json"
   restart_meta_path="${tmpdir}/restarts.json"
@@ -1408,20 +1439,28 @@ remote_alpha_es_service_tls_renew_main() {
       ;;
   esac
 
-  work_dir="$(mktemp -d)"
-  chmod 0700 "${work_dir}" 2>/dev/null || true
+  work_dir="${tmpdir}/new-material"
+  if ! mkdir -- "${work_dir}"; then
+    echo "cannot make a folder for the new keys; no TLS file was changed" >&2
+    return 1
+  fi
   case "${REMOTE_ALPHA_TLS_SCOPE}" in
-    artifact-registry)
-      remote_alpha_es_service_tls_renew_generate_material "${work_dir}" || return 1
-      remote_alpha_es_service_tls_renew_install_material "${work_dir}" || return 1
-      ;;
-    execution-governance)
-      remote_alpha_es_governance_tls_renew_generate_material "${work_dir}" || return 1
-      remote_alpha_es_governance_tls_renew_install_material "${work_dir}" || return 1
-      ;;
+    artifact-registry) remote_alpha_es_service_tls_renew_generate_material "${work_dir}" || status=1 ;;
+    execution-governance) remote_alpha_es_governance_tls_renew_generate_material "${work_dir}" || status=1 ;;
   esac
+  if [[ "${status}" -ne 0 ]]; then
+    echo "cannot make the new keys and certificates; no TLS file was changed" >&2
+    return 1
+  fi
+  case "${REMOTE_ALPHA_TLS_SCOPE}" in
+    artifact-registry) remote_alpha_es_service_tls_renew_install_material "${work_dir}" || status=1 ;;
+    execution-governance) remote_alpha_es_governance_tls_renew_install_material "${work_dir}" || status=1 ;;
+  esac
+  if [[ "${status}" -ne 0 ]]; then
+    echo "cannot put every new TLS file in place, so some can be new and some old, and no service was restarted; remove the cause and run the renewal again (${REMOTE_ALPHA_BACKUP_DIR} holds the files from before this run; when earlier runs ended like this, the folder of the first one holds the original files)" >&2
+    return 1
+  fi
   rm -rf -- "${work_dir}"
-  work_dir=""
 
   case "${REMOTE_ALPHA_TLS_SCOPE}" in
     artifact-registry)
