@@ -1313,6 +1313,7 @@ func TestVaultSetupFindsOtherRightsAndSettings(t *testing.T) {
 		`path "secrets/data/es/*" { capabilities = ["create", "update"] }`:                            "write a secret of es: HTTP 400, not 403",
 		`path "secrets/data/no-such-service/*" { capabilities = ["read"] }`:                           "read a secret of nobody: HTTP 404, not 403",
 		`path "secrets/metadata/*" { capabilities = ["list"] }`:                                       "list the secrets: HTTP 404, not 403",
+		`path "auth/token/lookup-self" { capabilities = ["read"] }`:                                   "look at its own token: HTTP 200, not 403",
 		`path "*" { capabilities = ["create", "read", "update", "delete", "list", "patch", "sudo"] }`: "sign with ags-signing-1: HTTP 200, not 403; change",
 	} {
 		name, _, _ := strings.Cut(strings.TrimPrefix(more, "path "), " {")
