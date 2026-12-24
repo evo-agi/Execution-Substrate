@@ -286,8 +286,12 @@ func TestAnUnreadableRevisionIsNotAMissingOne(t *testing.T) {
 	if _, err := store.conn.ExecContext(ctx, `ALTER TABLE es_owner_policy RENAME TO kept`); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.checkOwnerPolicyDigest(ctx, policyFloorOf(t, store), 0, [32]byte{1}); err == nil {
+	err := store.checkOwnerPolicyDigest(ctx, policyFloorOf(t, store), 0, [32]byte{1})
+	if err == nil {
 		t.Fatal("a revision that cannot be read counts as one that the database does not have")
+	}
+	if strings.Contains(err.Error(), "has the digest") {
+		t.Fatalf("a revision that cannot be read counts as one with another digest: %v", err)
 	}
 }
 
