@@ -119,15 +119,16 @@ func (d *decision) at(stage string) {
 }
 
 // artifact names the artifact that the request asks to run, once its digest
-// has the form of one. The check of that form lets white space around the
-// digest pass, and the record takes the digest alone.
+// has the form of one. That form allows nothing beside the digest, so no other
+// text of the caller gets into the record with it.
 func (d *decision) artifact(digest string) {
 	if d != nil {
 		d.known.Artifact = &controlstate.DecisionArtifact{Digest: digest}
 	}
 }
 
-// mount names the next mount artifact that ES judges.
+// mount names the next mount artifact that ES judges, by a digest of that same
+// form.
 func (d *decision) mount(digest string) {
 	if d != nil {
 		d.known.Mounts = append(d.known.Mounts, controlstate.DecisionArtifact{Digest: digest})
