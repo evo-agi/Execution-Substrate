@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -15,7 +16,7 @@ import (
 	"testing"
 )
 
-// The AGS upgrade's build runs as the user who builds, on the box, and its
+// The service upgrade's build runs as the user who builds, on the box, and its
 // wrapper guards the clone for every command. These tests run build against
 // a throwaway git repository with a fake go, and start the wrapper of a
 // copied clone.
@@ -151,15 +152,17 @@ type agsBuildRepo struct {
 	tmp    string // the caller's TMPDIR, where the build makes its root
 	commit string
 	env    []string // the caller's environment beyond the test's, the Go folders and TMPDIR
+	// The service that the service upgrade builds, when it is not AGS.
+	service string
 }
 
-// newAGSBuildRepo makes a throwaway git repository holding the AGS upgrade
+// newAGSBuildRepo makes a throwaway git repository holding the service upgrade
 // script at its place in the tree and a .gitignore, with one commit, the
 // fake go's GOROOT (goroot in the state folder), the caller's Go folders
 // (gocache, gomodcache and gopath there, which the build does not use) and
 // the caller's temporary folder, which only this account can change.
 func newAGSBuildRepo(t *testing.T) *agsBuildRepo {
-	return newBuildRepo(t, upgradeAGSPython)
+	return newBuildRepo(t, upgradeServicePython)
 }
 
 // newBuildRepo is newAGSBuildRepo for the upgrade script at script, a path
@@ -257,9 +260,24 @@ func (r *agsBuildRepo) fakeGoEnvJSON(text string) {
 	}
 }
 
+// upgradeBuildCommand is the build command of the upgrade script at script:
+// the service upgrade's names the service, AGS here; the ES upgrade's and the
+// ES binary deployment's build only ES.
+func upgradeBuildCommand(script string) []string {
+	if filepath.Base(script) == filepath.Base(upgradeServicePython) {
+		return []string{"build", "--service", "ags"}
+	}
+	return []string{"build"}
+}
+
 func (r *agsBuildRepo) build(goBin, out, commit string, env ...string) (string, string, int) {
 	r.t.Helper()
-	cmd := exec.Command("python3", "-I", "-B", r.script, "build", "--out", out, "--commit", commit, "--go", goBin)
+	command := upgradeBuildCommand(r.script)
+	if r.service != "" {
+		command = []string{"build", "--service", r.service}
+	}
+	args := append([]string{"-I", "-B", r.script}, command...)
+	cmd := exec.Command("python3", append(args, "--out", out, "--commit", commit, "--go", goBin)...)
 	cmd.Dir = r.state
 	cmd.Env = append(append(append(os.Environ(), "GOCACHE="+filepath.Join(r.state, "gocache"), "GOMODCACHE="+filepath.Join(r.state, "gomodcache"),
 		"GOPATH="+filepath.Join(r.state, "gopath"), "TMPDIR="+r.tmp), r.env...), env...)
@@ -366,6 +384,43 @@ func TestAGSUpgradeBuildMakesAPayloadFromACleanCheckout(t *testing.T) {
 	// The build did not change the checkout, not even its index.
 	if after := treeListing(t, r.repo); after != before {
 		t.Errorf("the build changed the checkout:\n%s\nwas\n%s", after, before)
+	}
+}
+
+// ARS's and EGS's payloads hold their own two programs, built from their own
+// packages, under a schema of their own.
+func TestServiceUpgradeBuildMakesThePayloadOfTheServiceItNames(t *testing.T) {
+	t.Parallel()
+	for _, service := range []string{"ars", "egs"} {
+		t.Run(service, func(t *testing.T) {
+			t.Parallel()
+			r := newAGSBuildRepo(t)
+			r.service = service
+			out := filepath.Join(r.tmp, "payload")
+			if _, stderr, code := r.build(r.fakeGo("go1.26.12", r.commit, "false"), out, r.commit); code != 0 {
+				t.Fatalf("build: exit %d\n%s", code, stderr)
+			}
+			files := map[string]string{service: "cmd/" + service, service + "configcheck": "scripts/internal/" + service + "configcheck"}
+			entries, err := os.ReadDir(out)
+			if err != nil || len(entries) != len(files)+1 {
+				t.Fatalf("payload holds %v (%v)", entries, err)
+			}
+			sums := map[string]any{}
+			for name, pkg := range files {
+				blob := mustRead(t, filepath.Join(out, name))
+				if !strings.Contains(blob, "path\texecution-substrate/"+pkg+"\n") {
+					t.Errorf("%s is not the build of %s", name, pkg)
+				}
+				sums[name] = sha256Hex([]byte(blob))
+			}
+			var prov map[string]any
+			if err := json.Unmarshal([]byte(mustRead(t, filepath.Join(out, "provenance.json"))), &prov); err != nil {
+				t.Fatal(err)
+			}
+			if prov["schema"] != "execution-substrate.remote-alpha."+service+"-upgrade-payload.v1" || !reflect.DeepEqual(prov["sha256"], sums) {
+				t.Fatalf("provenance %v, want the SHA-256 values %v", prov, sums)
+			}
+		})
 	}
 }
 
@@ -591,7 +646,7 @@ func callerGitConfigHome(t *testing.T, repo string) (home, traced string) {
 func TestAGSAndESUpgradesGiveGoOnlyTheBuildRootsFolders(t *testing.T) {
 	t.Parallel()
 
-	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
 			t.Parallel()
 
@@ -997,22 +1052,22 @@ func TestAGSUpgradeBuildRefuses(t *testing.T) {
 	}
 }
 
-// The AGS upgrade's wrapper carries the rotation wrapper's clone check word
+// The service upgrade's wrapper carries the rotation wrapper's clone check word
 // for word, apart from the names: the same `..` refusal and the same
 // embedded program. A repair of one must reach the other.
 func TestAGSUpgradeWrapperGuardMatchesTheRotation(t *testing.T) {
 	t.Parallel()
 
 	rotation := mustRead(t, repoPath(rotateSigningKeysWrapper))
-	ags := mustRead(t, repoPath(upgradeAGSWrapper))
+	ags := mustRead(t, repoPath(upgradeServiceWrapper))
 	parts := func(text string) (string, string) {
 		dotdot := regexp.MustCompile(`(?s)\ncase "/\$\{BASH_SOURCE\[0\]\}/" in\n.*?\nesac\n`).FindString(text)
 		program := regexp.MustCompile(`(?s)\nexec /usr/bin/python3 -I -B -c '\n.*?\n' "\$\{BASH_SOURCE\[0\]\}" "\$@"\n`).FindString(text)
 		return dotdot, program
 	}
 	rename := strings.NewReplacer(
-		"remote alpha signing key rotation refused: ", "remote alpha AGS upgrade refused: ",
-		"remote_alpha_rotate_signing_keys.py", "remote_alpha_upgrade_ags.py",
+		"remote alpha signing key rotation refused: ", "remote alpha service upgrade refused: ",
+		"remote_alpha_rotate_signing_keys.py", "remote_alpha_upgrade_service.py",
 	)
 	rotDotDot, rotProgram := parts(rotation)
 	agsDotDot, agsProgram := parts(ags)
@@ -1020,17 +1075,17 @@ func TestAGSUpgradeWrapperGuardMatchesTheRotation(t *testing.T) {
 		t.Fatalf("a wrapper lacks its `..` refusal or its embedded program")
 	}
 	if rename.Replace(rotDotDot) != agsDotDot {
-		t.Fatalf("the `..` refusals differ\n--- rotation (names as the AGS upgrade's)\n%s\n--- AGS upgrade\n%s", rename.Replace(rotDotDot), agsDotDot)
+		t.Fatalf("the `..` refusals differ\n--- rotation (names as the service upgrade's)\n%s\n--- service upgrade\n%s", rename.Replace(rotDotDot), agsDotDot)
 	}
 	if rename.Replace(rotProgram) != agsProgram {
-		t.Fatalf("the embedded programs differ\n--- rotation (names as the AGS upgrade's)\n%s\n--- AGS upgrade\n%s", rename.Replace(rotProgram), agsProgram)
+		t.Fatalf("the embedded programs differ\n--- rotation (names as the service upgrade's)\n%s\n--- service upgrade\n%s", rename.Replace(rotProgram), agsProgram)
 	}
-	if !strings.HasPrefix(strings.SplitN(ags, "\n", 2)[1], "# Move the Remote Alpha box's AGS") || !strings.Contains(ags, "\nset -euo pipefail\n") {
-		t.Fatalf("the AGS upgrade's wrapper does not start as written")
+	if !strings.HasPrefix(strings.SplitN(ags, "\n", 2)[1], "# Move the Remote Alpha box's ARS, AGS or EGS") || !strings.Contains(ags, "\nset -euo pipefail\n") {
+		t.Fatalf("the service upgrade's wrapper does not start as written")
 	}
 }
 
-// agsClone is a copy of the AGS upgrade's wrapper and helper in a clone that
+// agsClone is a copy of the service upgrade's wrapper and helper in a clone that
 // only the user running the tests can change.
 type agsClone struct {
 	t       *testing.T
@@ -1046,8 +1101,8 @@ func newAGSClone(t *testing.T) *agsClone {
 	t.Helper()
 	base := t.TempDir()
 	c := &agsClone{t: t, base: base, scripts: filepath.Join(base, "clone", "scripts"), host: t.TempDir(), bin: t.TempDir()}
-	c.wrapper = filepath.Join(c.scripts, "remote_alpha_upgrade_ags.sh")
-	c.helper = filepath.Join(c.scripts, "internal", "remote_alpha_upgrade_ags.py")
+	c.wrapper = filepath.Join(c.scripts, "remote_alpha_upgrade_service.sh")
+	c.helper = filepath.Join(c.scripts, "internal", "remote_alpha_upgrade_service.py")
 	stub := filepath.Join(c.bin, "systemctl")
 	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 3\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -1060,7 +1115,7 @@ func newAGSClone(t *testing.T) *agsClone {
 			t.Fatal(err)
 		}
 	}
-	for src, dst := range map[string]string{upgradeAGSWrapper: c.wrapper, upgradeAGSPython: c.helper} {
+	for src, dst := range map[string]string{upgradeServiceWrapper: c.wrapper, upgradeServicePython: c.helper} {
 		mode := os.FileMode(0o644)
 		if dst == c.wrapper {
 			mode = 0o755
@@ -1081,11 +1136,11 @@ func (c *agsClone) start(path string, args ...string) (string, string, int) {
 	cmd.Dir = c.t.TempDir()
 	var env []string
 	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "AGS_UPGRADE_TEST_") {
+		if !strings.HasPrefix(entry, "SERVICE_UPGRADE_TEST_") {
 			env = append(env, entry)
 		}
 	}
-	cmd.Env = append(env, "AGS_UPGRADE_TEST_SYSTEMCTL="+filepath.Join(c.bin, "systemctl"))
+	cmd.Env = append(env, "SERVICE_UPGRADE_TEST_SYSTEMCTL="+filepath.Join(c.bin, "systemctl"))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	code := 0
@@ -1101,10 +1156,10 @@ func (c *agsClone) start(path string, args ...string) (string, string, int) {
 
 func (c *agsClone) check(path string) (string, string, int) {
 	c.t.Helper()
-	return c.start(path, "--host-root", c.host, "check", "--payload", filepath.Join(c.base, "payload"), "--commit", agsUpgradeCommit)
+	return c.start(path, "--host-root", c.host, "check", "--service", "ags", "--payload", filepath.Join(c.base, "payload"), "--commit", agsUpgradeCommit)
 }
 
-const agsDecoyRan = "the AGS upgrade decoy ran"
+const agsDecoyRan = "the service upgrade decoy ran"
 
 func TestAGSUpgradeWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	t.Parallel()
@@ -1118,7 +1173,7 @@ func TestAGSUpgradeWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	refused := func(t *testing.T, label, stdout, stderr string, code int, want string) {
 		t.Helper()
 		if code != 1 || stdout != "" || strings.Contains(stdout+stderr, agsDecoyRan) ||
-			!strings.Contains(stderr, "remote alpha AGS upgrade refused: ") || !strings.Contains(stderr, want) {
+			!strings.Contains(stderr, "remote alpha service upgrade refused: ") || !strings.Contains(stderr, want) {
 			t.Fatalf("%s: want the wrapper's refusal naming %q, got exit %d\nstdout %s\nstderr %s", label, want, code, stdout, stderr)
 		}
 	}
@@ -1143,8 +1198,8 @@ func TestAGSUpgradeWrapperRefusesACloneOthersCanChange(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, args := range [][]string{
-			{"--host-root", c.host, "check", "--payload", "/nonexistent", "--commit", agsUpgradeCommit},
-			{"build", "--out", filepath.Join(c.base, "payload"), "--commit", agsUpgradeCommit},
+			{"--host-root", c.host, "check", "--service", "ags", "--payload", "/nonexistent", "--commit", agsUpgradeCommit},
+			{"build", "--service", "ags", "--out", filepath.Join(c.base, "payload"), "--commit", agsUpgradeCommit},
 		} {
 			stdout, stderr, code := c.start(c.wrapper, args...)
 			refused(t, args[0], stdout, stderr, code, internal+" is writable by its group or others (0775)")
@@ -1167,7 +1222,7 @@ func TestAGSUpgradeWrapperRefusesACloneOthersCanChange(t *testing.T) {
 		t.Parallel()
 
 		c := newAGSClone(t)
-		path := c.scripts + "/internal/../remote_alpha_upgrade_ags.sh"
+		path := c.scripts + "/internal/../remote_alpha_upgrade_service.sh"
 		stdout, stderr, code := c.check(path)
 		refused(t, "dotdot", stdout, stderr, code, `start it by a path without ".." (`+path+`)`)
 	})

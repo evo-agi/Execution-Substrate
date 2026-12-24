@@ -19,7 +19,7 @@ import (
 	"testing"
 )
 
-// The builds of the AGS upgrade and the ES upgrade are hermetic by
+// The builds of the service upgrade and the ES upgrade are hermetic by
 // construction (check 4 of the AGS upgrade, U93-1 to U93-3): each runs go and
 // git in a new build root, with a clone of its own and go folders of its
 // own, and judges only what still comes from outside that root. These tests
@@ -62,7 +62,7 @@ func upgradeProbe(t *testing.T, script, body string, got any, env []string, args
 func TestAGSAndESUpgradesGiveGitTheBuildsOwnHome(t *testing.T) {
 	t.Parallel()
 
-	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
 			t.Parallel()
 
@@ -112,7 +112,7 @@ func TestAGSAndESUpgradesRefuseANestedDotGitInTheClone(t *testing.T) {
 	const probe = `print(json.dumps(m.clone_tree_problems(sys.argv[2], m.build_git_env(sys.argv[3]))))`
 	home := t.TempDir()
 	// The subtests share one repository, which the test changes between the two groups, so they stay in order.
-	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
 			var got []string
 			upgradeProbe(t, script, probe, &got, nil, repo, home)
@@ -132,7 +132,7 @@ func TestAGSAndESUpgradesRefuseANestedDotGitInTheClone(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		t.Run(filepath.Base(script)+" with nested .git", func(t *testing.T) {
 			var got []string
 			upgradeProbe(t, script, probe, &got, nil, repo, home)
@@ -213,7 +213,7 @@ func TestAGSAndESUpgradesReadMacOSAccessControlLists(t *testing.T) {
 		t.Fatal(err)
 	}
 	const probe = `print(json.dumps([m.darwin_acl_write_problem(text, 501) or "" for text in json.loads(sys.argv[2])]))`
-	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
 			t.Parallel()
 
@@ -381,7 +381,7 @@ func TestAGSAndESUpgradesRefuseAccessControlListsOthersCouldWriteThrough(t *test
 	default:
 		t.Fatalf("no access control list cases for %s", runtime.GOOS)
 	}
-	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		for _, tc := range cases {
 			t.Run(filepath.Base(script)+": "+tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -453,7 +453,7 @@ print(json.dumps(answers))`
 		{"/p carries an access control list", ""},
 		{"/p carries an access control list", "/p: an entry of its access control list holds rights build cannot read (0x00800002)"},
 	}
-	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
 			t.Parallel()
 
@@ -544,7 +544,7 @@ func TestAGSAndESUpgradesReadMacOSAccessControlListBits(t *testing.T) {
 		t.Fatal(err)
 	}
 	const probe = `print(json.dumps([m.darwin_acl_bits_problem(bytes.fromhex(h)) or "" for h in json.loads(sys.argv[2])]))`
-	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
 			t.Parallel()
 
@@ -633,7 +633,7 @@ print(json.dumps({
 		}
 		return false
 	}
-	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
 			t.Parallel()
 
@@ -1133,7 +1133,7 @@ print(json.dumps(out))`
 			Killpg    [][2]int `json:"killpg"`
 		} `json:"calls"`
 	}
-	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		for _, how := range []string{"limit", "interrupt", "limit, group gone", "interrupt, group gone"} {
 			t.Run(filepath.Base(script)+"/"+how, func(t *testing.T) {
 				var got result
@@ -1242,7 +1242,7 @@ func TestAGSUpgradeBuildTakesModulesOnlyAsGoSumPinsThem(t *testing.T) {
 		"go.mod":          "module execution-substrate\n\ngo 1.26.12\n\nrequire " + dep + " " + version + "\n",
 		"cmd/ags/main.go": "package main\n\nimport \"" + dep + "\"\n\nfunc main() { println(dep.Name) }\n",
 		"scripts/internal/agsconfigcheck/main.go": "package main\n\nfunc main() {}\n",
-		filepath.FromSlash(upgradeAGSPython):      mustRead(t, repoPath(upgradeAGSPython)),
+		filepath.FromSlash(upgradeServicePython):  mustRead(t, repoPath(upgradeServicePython)),
 	}
 	for name, data := range files {
 		path := filepath.Join(repo, name)
@@ -1294,7 +1294,7 @@ func TestAGSUpgradeBuildTakesModulesOnlyAsGoSumPinsThem(t *testing.T) {
 	build := func(commit string) (string, string, int) {
 		t.Helper()
 		out := filepath.Join(t.TempDir(), "payload")
-		cmd := exec.Command("python3", "-I", "-B", filepath.Join(repo, filepath.FromSlash(upgradeAGSPython)), "build", "--out", out, "--commit", commit, "--go", goBin)
+		cmd := exec.Command("python3", "-I", "-B", filepath.Join(repo, filepath.FromSlash(upgradeServicePython)), "build", "--service", "ags", "--out", out, "--commit", commit, "--go", goBin)
 		cmd.Dir = t.TempDir()
 		cmd.Env = append(os.Environ(), "GOMODCACHE="+modcache, "GOPATH=", "TMPDIR="+tmp, "HOME="+t.TempDir(), "GOROOT="+filepath.Join(base, "no-such-goroot"))
 		var stderr bytes.Buffer
@@ -1417,7 +1417,7 @@ func TestAGSUpgradeBuildTakesAShallowCheckoutWithGoTelemetryOff(t *testing.T) {
 	write("go.mod", "module execution-substrate\n\ngo 1.26.12\n")
 	write("cmd/ags/main.go", "package main\n\nfunc main() {}\n")
 	write("scripts/internal/agsconfigcheck/main.go", "package main\n\nfunc main() {}\n")
-	write(upgradeAGSPython, mustRead(t, repoPath(upgradeAGSPython)))
+	write(upgradeServicePython, mustRead(t, repoPath(upgradeServicePython)))
 	git(repo, "init", "-q")
 	git(repo, "add", ".")
 	git(repo, "commit", "-q", "-m", "one")
@@ -1435,7 +1435,7 @@ func TestAGSUpgradeBuildTakesAShallowCheckoutWithGoTelemetryOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := filepath.Join(t.TempDir(), "payload")
-	cmd := exec.Command("python3", "-I", "-B", filepath.Join(shallow, filepath.FromSlash(upgradeAGSPython)), "build", "--out", out, "--commit", commit, "--go", goBin)
+	cmd := exec.Command("python3", "-I", "-B", filepath.Join(shallow, filepath.FromSlash(upgradeServicePython)), "build", "--service", "ags", "--out", out, "--commit", commit, "--go", goBin)
 	cmd.Dir = t.TempDir()
 	cmd.Env = append(os.Environ(), "GOMODCACHE="+t.TempDir(), "GOPATH=", "TMPDIR="+tmp, "HOME="+t.TempDir())
 	var stderr bytes.Buffer
