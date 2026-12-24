@@ -89,6 +89,7 @@ var layoutCrossServiceExceptions = map[layoutImport]string{
 	{"scripts/internal/esconfigcheck/main.go", "es/config"}:            "the ES upgrade script checks a config with ES's own loader",
 	{"scripts/internal/agsconfigcheck/main.go", "ags/config"}:          "the ES binary deployment checks the AGS config with AGS's own loader",
 	{"scripts/internal/egsconfigcheck/main.go", "egs/config"}:          "the ES binary deployment checks the EGS config with EGS's own loader",
+	{"scripts/internal/arsconfigcheck/main.go", "ars/config"}:          "the service upgrade checks the ARS config with ARS's own loader",
 	{"scripts/remote_alpha_user_identity_test.go", "ags/api"}:          "serves the minted identity through the real AGS handlers",
 	{"scripts/remote_alpha_user_identity_test.go", "ags/publish"}:      "stubs the AGS publish service behind those handlers, whose types live in ags/publish",
 	{"scripts/remote_alpha_user_identity_test.go", "es/admission"}:     "stubs the ES admission service behind the ES handlers, whose types live in es/admission",

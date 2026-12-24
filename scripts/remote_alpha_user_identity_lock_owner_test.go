@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// The user identity helper, the ES upgrade, the AGS upgrade, the signing key
+// The user identity helper, the ES upgrade, the service upgrade, the signing key
 // rotation and the shell tools that rewrite a service config take one lock,
 // /run/execution-substrate-remote-alpha-user-identity.lock, and each refuses a lock file that another account owns: that account could
 // open it, and flock needs only a descriptor open for reading, so it could
@@ -54,7 +54,7 @@ func TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot(t *testing.T) {
 			"the lock file /run/execution-substrate-remote-alpha-user-identity.lock is not a regular file owned by this user; nothing was changed"},
 		{"the signing key rotation", "rotation", "scripts/internal/remote_alpha_rotate_signing_keys.py",
 			"the lock file /run/execution-substrate-remote-alpha-user-identity.lock is not a regular file owned by this user; nothing was changed"},
-		{"the AGS upgrade", "ags", "scripts/internal/remote_alpha_upgrade_ags.py",
+		{"the service upgrade", "ags", "scripts/internal/remote_alpha_upgrade_service.py",
 			"the lock file /run/execution-substrate-remote-alpha-user-identity.lock is not a regular file owned by this user; nothing was changed"},
 		{shellTools, "", serviceConfigLockDefinitionPath,
 			"remote alpha user identity lock: the lock file %s is not a regular file owned by this user; nothing was changed"},

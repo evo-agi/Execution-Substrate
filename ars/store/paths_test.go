@@ -205,6 +205,36 @@ func TestAMarkerThatOthersCanWriteIsNotBelieved(t *testing.T) {
 	}
 }
 
+// A marker that ARS does not believe stops writes until the operator removes
+// it. A mark of a sync that an ARS was killed in still stops them then, until
+// the reboot.
+func TestAMarkOutlastsAMarkerARSDoesNotBelieve(t *testing.T) {
+	useBootID(t, bootA)
+	clearSyncFailure(t)
+	captureLog(t)
+	runtimeDir, storageRoot := t.TempDir(), t.TempDir()
+	writeRuntimeRecordAt(t, runtimeDir, runtimeRecordPage(syncFailureMarker{BootID: bootA, SyncUnderWay: storageRoot}))
+	marker := writeMarkerAt(t, storageRoot, bootA)
+	must(t, os.Chmod(marker, 0o606))
+
+	must(t, restartARS(t, runtimeDir, storageRoot))
+	var failed EarlierSyncFailedError
+	if err := SyncFailure(); !errors.As(err, &failed) || !strings.Contains(err.Error(), marker+" has mode 0606") {
+		t.Fatalf("with a marker others can write: SyncFailure() = %v", err)
+	}
+	must(t, os.Remove(marker))
+	must(t, restartARS(t, runtimeDir, storageRoot))
+	var interrupted EarlierSyncInterruptedError
+	if err := SyncFailure(); !errors.As(err, &interrupted) || interrupted.Path != storageRoot {
+		t.Fatalf("once the marker is gone: SyncFailure() = %v, want the interrupted sync of %s", err, storageRoot)
+	}
+	useBootID(t, bootB)
+	must(t, restartARS(t, runtimeDir, storageRoot))
+	if err := SyncFailure(); err != nil {
+		t.Fatalf("after the reboot: SyncFailure() = %v", err)
+	}
+}
+
 // The owner rule for what lies in ARS's storage. Giving a file or folder
 // away needs root, so ARS's user is root here, and nobody is someone else.
 func TestARSRefusesWhatAnotherUserLeftInItsStorage(t *testing.T) {
@@ -235,5 +265,5 @@ func TestARSRefusesWhatAnotherUserLeftInItsStorage(t *testing.T) {
 	must(t, restartARS(t, runtimeDir, t.TempDir()))
 	record := filepath.Join(runtimeDir, runtimeRecordName)
 	must(t, os.Chown(record, nobody, nobody))
-	requireRefusal(t, "a runtime record of another user", restartARS(t, runtimeDir, t.TempDir()), "ARS's runtime record "+record+belongs)
+	requireRefusal(t, "a runtime record of another user", restartARS(t, runtimeDir, t.TempDir()), "ARS's runtime record "+record+belongs+"; do not remove it, because it may hold a failed or interrupted sync")
 }
