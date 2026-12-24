@@ -28,6 +28,9 @@ MOUNT_SPECS=()
 CONTAINER_USER="$(control_plane_operator_user AGS)"
 
 ensure_control_plane_image "${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}/logs/control-plane-image-build.log"
+# In the container AGS sees only what is bound into it, so the host's folders
+# above its files are checked here, at every start.
+verify_service_paths_on_host ags "${AGS_CONFIG}" "${CONTAINER_USER%%:*}"
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
 while IFS= read -r spec; do

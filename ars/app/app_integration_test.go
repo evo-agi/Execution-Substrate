@@ -122,8 +122,35 @@ func TestNewRejectsMissingArtifactIndex(t *testing.T) {
 	}
 
 	_, err = app.New(cfg)
-	if err == nil || !strings.Contains(err.Error(), "open artifact index") {
+	if err == nil || !strings.Contains(err.Error(), "storage.index_file") {
 		t.Fatalf("expected missing-index error, got %v", err)
+	}
+}
+
+// ARS looks at the folders of its blobs before it writes anything
+// (store.CheckFolders).
+func TestNewRefusesABlobFolderThatOthersCanWrite(t *testing.T) {
+	t.Parallel()
+
+	seeded := seedStorageFixture(t)
+	runtimeDir := t.TempDir()
+	cfg := buildConfig(newTLSFixture(t), seeded.RootDir, seeded.IndexPath, runtimeDir)
+	folder := filepath.Join(seeded.RootDir, "sha256")
+	if err := os.Chmod(folder, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	want := "the blob folder " + folder + " has mode 0777: remove its group and other write permission (chmod go-w)"
+	if _, err := app.New(cfg); err == nil || err.Error() != want {
+		t.Fatalf("app.New = %v, want %s", err, want)
+	}
+	if entries, err := os.ReadDir(runtimeDir); err != nil || len(entries) != 0 {
+		t.Fatalf("ARS wrote %v (%v) before it refused", entries, err)
+	}
+	if err := os.Chmod(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.New(cfg); err != nil {
+		t.Fatalf("app.New after the repair: %v", err)
 	}
 }
 
