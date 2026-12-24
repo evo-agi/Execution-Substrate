@@ -1,9 +1,12 @@
 package app_test
 
 import (
+	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,9 +45,7 @@ func rulesWriteTLSConfig(t *testing.T, nomad map[string]any) string {
 	path := filepath.Join(t.TempDir(), "es.json")
 	data, err := json.Marshal(map[string]any{"nomad": nomad})
 	rulesMust(t, err)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	rulesMust(t, os.WriteFile(path, data, 0o600))
 	return path
 }
 
@@ -56,6 +57,33 @@ func rulesRunTLSIdentityInDir(t *testing.T, dir string, args ...string) (string,
 	command.Env = []string{"PATH=" + os.Getenv("PATH")}
 	output, err := command.CombinedOutput()
 	return string(output), err
+}
+
+func TestNomadTLSIdentityGivesAHandshakeEnoughTime(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "tls")
+	if output, err := nomadTLSSetupFunctions(`nomad_tls_issue "$1"`, nil, dir); err != nil {
+		t.Fatalf("issue material: %v: %s", err, output)
+	}
+	material, err := loadNomadTLSMaterial(dir)
+	rulesMust(t, err)
+	certificate, err := tls.LoadX509KeyPair(material.certFile, material.keyFile)
+	rulesMust(t, err)
+	handler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	server := httptest.NewUnstartedServer(handler)
+	server.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{certificate},
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			time.Sleep(2 * time.Second)
+			return nil, nil
+		},
+	}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	tokenFile := filepath.Join(t.TempDir(), "unused-token")
+	config := rulesWriteTLSConfig(t, material.esNomadConfigJSON(server.URL, tokenFile))
+	output, err := runNomadTLSIdentity(t, "check", config, server.URL)
+	rulesExpectSuccess(t, "slow handshake", output, err, "nomad tls: tls=1.3")
 }
 
 func TestNomadTLSIdentityChecksTheRemainingValidityBoundary(t *testing.T) {
@@ -91,22 +119,40 @@ func TestNomadTLSIdentityChecksTheRemainingValidityBoundary(t *testing.T) {
 
 func TestNomadTLSIdentityRefusesMalformedConfigAndAddress(t *testing.T) {
 	var requests int
-	server, material := startNomadTLSStandIn(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests++ }))
+	server, material := startNomadTLSStandIn(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		requests++
+	}))
 	tokenFile := filepath.Join(t.TempDir(), "unused-token")
 	port := strings.TrimPrefix(server.URL, "https://127.0.0.1:")
-	good := func() map[string]any { return material.esNomadConfigJSON(server.URL, tokenFile) }
+	good := func() map[string]any {
+		return material.esNomadConfigJSON(server.URL, tokenFile)
+	}
 	for _, test := range []struct {
 		name, baseURL string
 		change        func(map[string]any)
 		want          string
 	}{
-		{"a server name that is not a string", "", func(c map[string]any) { c["server_name"] = 7 }, "must be the DNS name in Nomad's server certificate"},
+		{
+			"a server name that is not a string",
+			"",
+			func(c map[string]any) {
+				c["server_name"] = 7
+			},
+			"must be the DNS name in Nomad's server certificate",
+		},
 		{"a base URL with a user name", "https://user@127.0.0.1:" + port, nil, "nomad.base_url must be https://<loopback IP>:<port>"},
 		{"a base URL with a path", server.URL + "/other", nil, "nomad.base_url must be https://<loopback IP>:<port>"},
 		{"a base URL with a query", server.URL + "?x=1", nil, "nomad.base_url must be https://<loopback IP>:<port>"},
 		{"a base URL with a fragment", server.URL + "#frag", nil, "nomad.base_url must be https://<loopback IP>:<port>"},
 		{"a base URL without a port", "https://127.0.0.1", nil, "nomad.base_url must be https://<loopback IP>:<port>"},
-		{"missing base URL", "", func(c map[string]any) { delete(c, "base_url") }, "nomad.base_url is missing"},
+		{
+			"missing base URL",
+			"",
+			func(c map[string]any) {
+				delete(c, "base_url")
+			},
+			"nomad.base_url is missing",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			config, addr := good(), server.URL
@@ -124,9 +170,7 @@ func TestNomadTLSIdentityRefusesMalformedConfigAndAddress(t *testing.T) {
 		caData, err := os.ReadFile(material.caFile)
 		rulesMust(t, err)
 		caDir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(caDir, "ca.pem"), caData, 0o644); err != nil {
-			t.Fatal(err)
-		}
+		rulesMust(t, os.WriteFile(filepath.Join(caDir, "ca.pem"), caData, 0o644))
 		config := good()
 		config["root_ca_file"] = "ca.pem"
 		output, err := rulesRunTLSIdentityInDir(t, caDir, "check", rulesWriteTLSConfig(t, config), server.URL)
@@ -140,6 +184,37 @@ func TestNomadTLSIdentityRefusesMalformedConfigAndAddress(t *testing.T) {
 		output, err := runNomadTLSIdentity(t, "check", filepath.Join(t.TempDir(), "missing.json"), server.URL)
 		rulesExpectRefusal(t, "missing config", output, err, "ES config could not be read")
 	})
+	t.Run("config top level is not an object", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "es.json")
+		rulesMust(t, os.WriteFile(path, []byte("[]\n"), 0o600))
+		output, err := runNomadTLSIdentity(t, "check", path, server.URL)
+		rulesExpectRefusal(t, "top-level config", output, err, "no nomad block")
+	})
+	t.Run("nomad block is not an object", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "es.json")
+		rulesMust(t, os.WriteFile(path, []byte(`{"nomad": []}`+"\n"), 0o600))
+		output, err := runNomadTLSIdentity(t, "check", path, server.URL)
+		rulesExpectRefusal(t, "nonobject nomad block", output, err, "no nomad block")
+	})
+	for _, test := range []struct {
+		name string
+		args []string
+	}{
+		{
+			"extra arguments are a usage error",
+			[]string{"check", rulesWriteTLSConfig(t, good()), server.URL, "extra"},
+		},
+		{"no arguments is a usage error", nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			output, err := runNomadTLSIdentity(t, test.args...)
+			rulesExpectRefusal(t, test.name, output, err, "usage: nomad_tls_identity.py check")
+			exit, ok := err.(*exec.ExitError)
+			if !ok || exit.ExitCode() != 2 {
+				t.Fatalf("%s exited with %v, want status 2: %s", test.name, err, output)
+			}
+		})
+	}
 	if requests != 0 {
 		t.Fatalf("the malformed configurations sent %d HTTP request(s)", requests)
 	}
@@ -158,9 +233,7 @@ func rulesWriteACLTokenFiles(t *testing.T, dir string) (string, string, string) 
 	observerTokenFile, err := writeNomadTokenFileAt(dir, "observer-token", testObserverNomadToken)
 	rulesMust(t, err)
 	managementFile := filepath.Join(filepath.Dir(esTokenFile), "management-token")
-	if err := os.WriteFile(managementFile, []byte(fakeACLManagementToken+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	rulesMust(t, os.WriteFile(managementFile, []byte(fakeACLManagementToken+"\n"), 0o600))
 	return esTokenFile, observerTokenFile, managementFile
 }
 
@@ -185,7 +258,12 @@ func (f *rulesACLCheckFixture) run(t *testing.T, observer, management bool, extr
 	return runNomadACLTool(t, append(args, extra...)...)
 }
 
-func (f *rulesACLCheckFixture) runWithDeviation(t *testing.T, deviate func(http.ResponseWriter, *http.Request, string) bool, observer, management bool) (string, error) {
+func (f *rulesACLCheckFixture) runWithDeviation(
+	t *testing.T,
+	deviate func(http.ResponseWriter, *http.Request, string) bool,
+	observer bool,
+	management bool,
+) (string, error) {
 	f.fake.setDeviation(deviate)
 	defer f.fake.setDeviation(nil)
 	return f.run(t, observer, management)
@@ -252,19 +330,64 @@ func TestNomadACLToolCheckRefusesMalformedAnswers(t *testing.T) {
 			rulesRawAnswer("/v1/acl/policies", fakeACLManagementToken, http.StatusNoContent, ""), true, true, "returned HTTP 204"},
 		{"a policy list that is not JSON",
 			rulesRawAnswer("/v1/acl/policies", fakeACLManagementToken, http.StatusOK, "not json"), true, true, "returned a body that is not JSON"},
-		{"a response one byte over the size limit", rulesRawAnswer("/v1/acl/policies", fakeACLManagementToken, http.StatusOK, "[]"+strings.Repeat(" ", (1<<20)-1)), true, true, "is too large"},
+		{
+			"a response one byte over the size limit",
+			rulesRawAnswer(
+				"/v1/acl/policies",
+				fakeACLManagementToken,
+				http.StatusOK,
+				"[]"+strings.Repeat(" ", (1<<20)-1),
+			),
+			true,
+			true,
+			"is too large",
+		},
 		{"a token list that is not a list",
 			rulesAnswer("/v1/acl/tokens", fakeACLManagementToken, http.StatusOK, map[string]any{}), true, true, "did not return a list"},
 		{"an anonymous-policy check answered with HTTP 403",
 			rulesAnswer("/v1/acl/policy/anonymous", "", http.StatusForbidden, map[string]string{"error": "denied"}), true, true, "anonymous returned HTTP 403"},
-		{"an error reading the observer policy with a management token",
-			rulesAnswer("/v1/acl/policy/es-observer-v1", fakeACLManagementToken, http.StatusInternalServerError, map[string]string{"error": "boom"}), false, true, "returned HTTP 500"},
+		{
+			"an error reading the observer policy with a management token",
+			rulesAnswer(
+				"/v1/acl/policy/es-observer-v1",
+				fakeACLManagementToken,
+				http.StatusInternalServerError,
+				map[string]string{"error": "boom"},
+			),
+			false,
+			true,
+			"returned HTTP 500",
+		},
 		{"a non-JSON observer policy with a management token",
 			rulesRawAnswer("/v1/acl/policy/es-observer-v1", fakeACLManagementToken, http.StatusOK, "not json"), false, true, "returned a body that is not JSON"},
 		{"an observer policy missing while the observer token is checked",
 			rulesRawAnswer("/v1/acl/policy/es-observer-v1", fakeACLManagementToken, http.StatusNotFound, ""), true, true, "es-observer-v1 policy's rules differ"},
 		{"an auth-methods answer that is not a list",
 			rulesAnswer("/v1/acl/auth-methods", fakeACLManagementToken, http.StatusOK, map[string]any{"methods": []any{}}), true, true, "did not return a list"},
+		{
+			"a policy list entry without a name",
+			rulesAnswer(
+				"/v1/acl/policies",
+				fakeACLManagementToken,
+				http.StatusOK,
+				[]map[string]any{{"Name": nil}},
+			),
+			true,
+			true,
+			"policies returned an entry without a name",
+		},
+		{
+			"a role list entry without an ID or name",
+			rulesAnswer(
+				"/v1/acl/roles",
+				fakeACLManagementToken,
+				http.StatusOK,
+				[]map[string]any{{"ID": nil, "Name": "broken"}},
+			),
+			true,
+			true,
+			"roles returned an entry without an ID and a name",
+		},
 		{"an expired management token written with a +05:00 offset",
 			rulesAnswer("/v1/acl/tokens", fakeACLManagementToken, http.StatusOK, rulesACLTokens(map[string]any{
 				"AccessorID": "offset-management", "Type": "management", "ExpirationTime": offsetExpiry,
@@ -283,6 +406,11 @@ func TestNomadACLToolCheckRefusesMalformedAnswers(t *testing.T) {
 			rulesExpectRefusal(t, test.name, output, err, test.want)
 		})
 	}
+	t.Run("observer policy may be absent without an observer token", func(t *testing.T) {
+		deviate := rulesRawAnswer("/v1/acl/policy/es-observer-v1", fakeACLManagementToken, http.StatusNotFound, "")
+		output, err := f.runWithDeviation(t, deviate, false, true)
+		rulesExpectSuccess(t, "observer policy absent", output, err, "nomad acl: ok")
+	})
 }
 
 func TestNomadACLToolCheckRequiresExactPlanAndNodeStatuses(t *testing.T) {
@@ -292,11 +420,31 @@ func TestNomadACLToolCheckRequiresExactPlanAndNodeStatuses(t *testing.T) {
 		deviate func(http.ResponseWriter, *http.Request, string) bool
 		want    string
 	}{
-		{"a plan without a token answered with HTTP 500", rulesPlanAnswer("", "es-submit-v1", http.StatusInternalServerError), "a plan without a token in es-submit-v1 returned HTTP 500, want 403"},
-		{"a plan with the ES token answered with HTTP 500", rulesPlanAnswer(testESNomadToken, "es-submit-v1", http.StatusInternalServerError), "a plan with the ES token in es-submit-v1 returned HTTP 500, want 200"},
-		{"a plan with the ES token in default answered with HTTP 500", rulesPlanAnswer(testESNomadToken, "default", http.StatusInternalServerError), "a plan with the ES token in namespace default returned HTTP 500, want 403"},
-		{"a node read with the ES token answered with HTTP 500", rulesAnswer("/v1/nodes", testESNomadToken, http.StatusInternalServerError, nil), "the ES token could read nodes (HTTP 500)"},
-		{"a plan with the observer token answered with HTTP 500", rulesPlanAnswer(testObserverNomadToken, "es-submit-v1", http.StatusInternalServerError), "the observer token could plan jobs in es-submit-v1 (HTTP 500)"},
+		{
+			"a plan without a token answered with HTTP 500",
+			rulesPlanAnswer("", "es-submit-v1", http.StatusInternalServerError),
+			"a plan without a token in es-submit-v1 returned HTTP 500, want 403",
+		},
+		{
+			"a plan with the ES token answered with HTTP 500",
+			rulesPlanAnswer(testESNomadToken, "es-submit-v1", http.StatusInternalServerError),
+			"a plan with the ES token in es-submit-v1 returned HTTP 500, want 200",
+		},
+		{
+			"a plan with the ES token in default answered with HTTP 500",
+			rulesPlanAnswer(testESNomadToken, "default", http.StatusInternalServerError),
+			"a plan with the ES token in namespace default returned HTTP 500, want 403",
+		},
+		{
+			"a node read with the ES token answered with HTTP 500",
+			rulesAnswer("/v1/nodes", testESNomadToken, http.StatusInternalServerError, nil),
+			"the ES token could read nodes (HTTP 500)",
+		},
+		{
+			"a plan with the observer token answered with HTTP 500",
+			rulesPlanAnswer(testObserverNomadToken, "es-submit-v1", http.StatusInternalServerError),
+			"the observer token could plan jobs in es-submit-v1 (HTTP 500)",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			output, err := f.runWithDeviation(t, test.deviate, true, true)
@@ -308,10 +456,19 @@ func TestNomadACLToolCheckRequiresExactPlanAndNodeStatuses(t *testing.T) {
 func TestNomadACLToolCheckDeletesAMalformedProbeToken(t *testing.T) {
 	esTokenFile, observerTokenFile, managementFile := rulesWriteACLTokenFiles(t, t.TempDir())
 	malformed := &fakeNomadForACLCheck{}
+	created := map[string]bool{}
 	deleted := 0
 	server, material := startNomadTLSStandIn(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/acl/token" &&
+			r.Header.Get("X-Nomad-Token") == fakeACLManagementToken {
+			created["probe"] = true
+		}
 		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/acl/token/") {
-			deleted++
+			accessor := strings.TrimPrefix(r.URL.Path, "/v1/acl/token/")
+			if created[accessor] {
+				deleted++
+				delete(created, accessor)
+			}
 		}
 		malformed.ServeHTTP(w, r)
 	}))
@@ -329,6 +486,61 @@ func TestNomadACLToolCheckDeletesAMalformedProbeToken(t *testing.T) {
 	rulesExpectRefusal(t, "probe token without a secret", output, err, "nomad did not return a usable probe token")
 	if deleted == 0 {
 		t.Fatal("the malformed probe token was not deleted")
+	}
+}
+
+func TestNomadACLToolCheckProbeTokensAreShortLivedAndRemoved(t *testing.T) {
+	esTokenFile, observerTokenFile, managementFile := rulesWriteACLTokenFiles(t, t.TempDir())
+	fake := &fakeNomadForACLCheck{}
+	var mu sync.Mutex
+	liveProbes := map[string]bool{}
+	var ttls []string
+	created := 0
+	deleted := 0
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/acl/token" &&
+			r.Header.Get("X-Nomad-Token") == fakeACLManagementToken {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			var document struct {
+				ExpirationTTL string `json:"ExpirationTTL"`
+			}
+			_ = json.Unmarshal(body, &document)
+			mu.Lock()
+			ttls = append(ttls, document.ExpirationTTL)
+			liveProbes["probe"] = true
+			created++
+			mu.Unlock()
+		}
+		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/acl/token/") {
+			accessor := strings.TrimPrefix(r.URL.Path, "/v1/acl/token/")
+			mu.Lock()
+			if liveProbes[accessor] {
+				deleted++
+				delete(liveProbes, accessor)
+			}
+			mu.Unlock()
+		}
+		fake.ServeHTTP(w, r)
+	})
+	server, material := startNomadTLSStandIn(t, handler)
+	output, err := runNomadACLTool(t, "check", "--addr", server.URL, "--ca-file", material.caFile,
+		"--es-token-file", esTokenFile, "--observer-token-file", observerTokenFile,
+		"--management-token-file", managementFile)
+	rulesExpectSuccess(t, "probe token TTL", output, err, "no other grant holds capabilities there")
+	mu.Lock()
+	createdCopy := created
+	deletedCopy := deleted
+	ttlCopy := append([]string(nil), ttls...)
+	mu.Unlock()
+	if createdCopy == 0 || deletedCopy != createdCopy {
+		t.Fatalf("probe tokens: created=%d deleted existing=%d", createdCopy, deletedCopy)
+	}
+	for _, ttl := range ttlCopy {
+		duration, parseErr := time.ParseDuration(ttl)
+		if ttl == "" || parseErr != nil || duration <= 0 || duration > 5*time.Minute {
+			t.Fatalf("a probe token TTL is %q, want a short positive TTL up to 5m: %v", ttl, parseErr)
+		}
 	}
 }
 
@@ -354,7 +566,8 @@ func TestNomadACLToolRefusesUnsafeNomadAddresses(t *testing.T) {
 	f.addr = f.server
 	output, err = runNomadACLTool(t, "check", "--addr", f.addr, "--ca-file", f.caFile, "--es-token-file", f.esTokenFile, "--nomad-uid=-1")
 	rulesExpectRefusal(t, "negative uid", output, err, "must be a non-negative integer")
-	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 2 {
+	exit, ok := err.(*exec.ExitError)
+	if !ok || exit.ExitCode() != 2 {
 		t.Fatalf("negative uid exited with %v, want status 2: %s", err, output)
 	}
 }
@@ -366,47 +579,29 @@ func TestNomadACLToolCheckTokenFileRules(t *testing.T) {
 	writeToken := func(t *testing.T, content string, mode os.FileMode) string {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "es-token")
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(path, mode); err != nil {
-			t.Fatal(err)
-		}
+		rulesMust(t, os.WriteFile(path, []byte(content), 0o600))
+		rulesMust(t, os.Chmod(path, mode))
 		return path
 	}
 	linkedParent := func(t *testing.T) string {
 		realDir := filepath.Join(t.TempDir(), "real")
-		if err := os.Mkdir(realDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(realDir, "es-token"), []byte(testESNomadToken+"\n"), 0o400); err != nil {
-			t.Fatal(err)
-		}
+		rulesMust(t, os.Mkdir(realDir, 0o700))
+		rulesMust(t, os.WriteFile(filepath.Join(realDir, "es-token"), []byte(testESNomadToken+"\n"), 0o400))
 		link := filepath.Join(t.TempDir(), "link")
-		if err := os.Symlink(realDir, link); err != nil {
-			t.Fatal(err)
-		}
+		rulesMust(t, os.Symlink(realDir, link))
 		return filepath.Join(link, "es-token")
 	}
 	openParent := func(t *testing.T) string {
 		parent := filepath.Join(t.TempDir(), "open")
-		if err := os.Mkdir(parent, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(parent, 0o777); err != nil {
-			t.Fatal(err)
-		}
+		rulesMust(t, os.Mkdir(parent, 0o700))
+		rulesMust(t, os.Chmod(parent, 0o777))
 		path := filepath.Join(parent, "es-token")
-		if err := os.WriteFile(path, []byte(testESNomadToken+"\n"), 0o400); err != nil {
-			t.Fatal(err)
-		}
+		rulesMust(t, os.WriteFile(path, []byte(testESNomadToken+"\n"), 0o400))
 		return path
 	}
 	hardLinked := func(t *testing.T) string {
 		path := writeToken(t, testESNomadToken+"\n", 0o400)
-		if err := os.Link(path, filepath.Join(filepath.Dir(path), "other-name")); err != nil {
-			t.Fatal(err)
-		}
+		rulesMust(t, os.Link(path, filepath.Join(filepath.Dir(path), "other-name")))
 		return path
 	}
 	type row struct {
@@ -418,13 +613,45 @@ func TestNomadACLToolCheckTokenFileRules(t *testing.T) {
 		{"path starting with //", func(*testing.T) []string {
 			return []string{"--es-token-file", "//" + strings.TrimPrefix(f.esTokenFile, "/")}
 		}, "clean absolute path"},
-		{"path with a dot segment", func(*testing.T) []string { return []string{"--es-token-file", dir + "/./es-token"} }, "clean absolute path"},
-		{"parent directory is a symbolic link", func(t *testing.T) []string { return []string{"--es-token-file", linkedParent(t)} }, "parent directory"},
-		{"parent directory writable by others", func(t *testing.T) []string { return []string{"--es-token-file", openParent(t)} }, "must not be writable by group or others"},
+		{
+			"path with a dot segment",
+			func(*testing.T) []string {
+				return []string{"--es-token-file", dir + "/./es-token"}
+			},
+			"clean absolute path",
+		},
+		{"path directly in root", func(*testing.T) []string {
+			return []string{"--es-token-file", "/es-acl-rules-token"}
+		}, "must be a clean absolute path with a non-root parent directory"},
+		{"path with a newline", func(t *testing.T) []string {
+			path := filepath.Join(t.TempDir(), "es\ntoken")
+			rulesMust(t, os.WriteFile(path, []byte(testESNomadToken+"\n"), 0o600))
+			return []string{"--es-token-file", path}
+		}, "must be a clean absolute path with a non-root parent directory"},
+		{
+			"parent directory is a symbolic link",
+			func(t *testing.T) []string {
+				return []string{"--es-token-file", linkedParent(t)}
+			},
+			"parent directory",
+		},
+		{
+			"parent directory writable by others",
+			func(t *testing.T) []string {
+				return []string{"--es-token-file", openParent(t)}
+			},
+			"must not be writable by group or others",
+		},
 		{"token owner has trailing text", func(*testing.T) []string {
 			return []string{"--es-token-file", f.esTokenFile, "--es-token-owner", owner + ":extra"}
 		}, "token owner must be <uid>:<gid>"},
-		{"token file has a hard link", func(t *testing.T) []string { return []string{"--es-token-file", hardLinked(t)} }, "must be a regular file with one link"},
+		{
+			"token file has a hard link",
+			func(t *testing.T) []string {
+				return []string{"--es-token-file", hardLinked(t)}
+			},
+			"must be a regular file with one link",
+		},
 		{"token file owned by another uid", func(*testing.T) []string {
 			return []string{"--es-token-file", f.esTokenFile, "--es-token-owner", strconv.Itoa(os.Geteuid()+1) + ":" + strconv.Itoa(os.Getegid())}
 		}, "owned by uid"},
@@ -450,9 +677,7 @@ func TestNomadACLToolCheckTokenFileRules(t *testing.T) {
 func rulesWriteESConfig(t *testing.T, body string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "es.json")
-	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	rulesMust(t, os.WriteFile(path, []byte(body), 0o600))
 	return path
 }
 func TestNomadACLToolPlacementRules(t *testing.T) {
@@ -474,7 +699,9 @@ func TestNomadACLToolPlacementRules(t *testing.T) {
 		return runNomadACLTool(t, args...)
 	}
 	now := time.Now().Unix()
-	healthy := func(int) map[string]any { return placementNodeDetail(now, true, "bridge", "host") }
+	healthy := func(int) map[string]any {
+		return placementNodeDetail(now, true, "bridge", "host")
+	}
 	downStub := placementNodeStub("eligible")
 	downStub["Status"] = "down"
 	startedAt := now - 5
@@ -491,7 +718,13 @@ func TestNomadACLToolPlacementRules(t *testing.T) {
 		{"a node updated exactly at fresh_after counts", "", "--fresh-after",
 			"nomad placement: ok",
 			&fakeNomadForPlacement{nodes: []map[string]any{placementNodeStub("eligible")},
-				detail: func(int) map[string]any { return placementNodeDetail(startedAt, true, "bridge", "host") }, plan: placementPlanPlaced}, true},
+				detail: func(int) map[string]any {
+					return placementNodeDetail(startedAt, true, "bridge", "host")
+				},
+				plan: placementPlanPlaced,
+			},
+			true,
+		},
 		{"a truthy non-boolean Docker health does not count", "", "", "node-a=docker-unhealthy",
 			&fakeNomadForPlacement{nodes: []map[string]any{placementNodeStub("eligible")},
 				detail: func(int) map[string]any {
@@ -501,16 +734,49 @@ func TestNomadACLToolPlacementRules(t *testing.T) {
 				}, plan: placementPlanPlaced}, false},
 		{"a non-bridge network mode is not a host network", "", "", "node-a=no-host-network",
 			&fakeNomadForPlacement{nodes: []map[string]any{placementNodeStub("eligible")},
-				detail: func(int) map[string]any { return placementNodeDetail(now, true, "public") }, plan: placementPlanPlaced}, false},
+				detail: func(int) map[string]any {
+					return placementNodeDetail(now, true, "public")
+				},
+				plan: placementPlanPlaced,
+			},
+			false,
+		},
 		{"a plan that places zero allocations fails", "", "", "network_mode none: would place 0 of 1",
 			&fakeNomadForPlacement{nodes: []map[string]any{placementNodeStub("eligible")}, detail: healthy,
-				plan: func(string) map[string]any { return place(0) }}, false},
+				plan: func(string) map[string]any {
+					return place(0)
+				},
+			},
+			false,
+		},
+		{"a failed plan with no NodesAvailable reports the datacenter", "", "", "no node in datacenter dc-test",
+			&fakeNomadForPlacement{nodes: []map[string]any{placementNodeStub("eligible")}, detail: healthy,
+				plan: func(string) map[string]any {
+					result := place(1)
+					result["FailedTGAllocs"] = map[string]any{
+						"probe": map[string]any{
+							"NodesEvaluated":     1,
+							"ConstraintFiltered": map[string]any{"missing network": 1},
+						},
+					}
+					return result
+				}}, false},
 		{"a null nomad block is refused", `{"nomad": null}`, "", "names no valid nomad.datacenter",
 			&fakeNomadForPlacement{nodes: []map[string]any{placementNodeStub("eligible")}, detail: healthy, plan: placementPlanPlaced}, false},
 		{"an oversized ES config is refused", `{"nomad": {"datacenter": "dc-test"}}` + strings.Repeat(" ", (1<<20)+100), "", "is too large",
 			&fakeNomadForPlacement{nodes: []map[string]any{placementNodeStub("eligible")}, detail: healthy, plan: placementPlanPlaced}, false},
-		{"a datacenter name one character over the limit is refused", `{"nomad": {"datacenter": "` + strings.Repeat("d", 129) + `"}}`, "", "names no valid nomad.datacenter",
-			&fakeNomadForPlacement{nodes: []map[string]any{placementNodeStub("eligible")}, detail: healthy, plan: placementPlanPlaced}, false},
+		{
+			"a datacenter name one character over the limit is refused",
+			`{"nomad": {"datacenter": "` + strings.Repeat("d", 129) + `"}}`,
+			"",
+			"names no valid nomad.datacenter",
+			&fakeNomadForPlacement{
+				nodes:  []map[string]any{placementNodeStub("eligible")},
+				detail: healthy,
+				plan:   placementPlanPlaced,
+			},
+			false,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			config := esConfig
@@ -657,7 +923,8 @@ func (f *rulesProvisionNomad) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		}
 		f.tokens[secret] = doc
 		if f.grantPolicy != "" {
-			if policies, ok := body["Policies"].([]any); ok {
+			policies, isPolicies := body["Policies"].([]any)
+			if isPolicies {
 				for _, policy := range policies {
 					if policy == f.grantPolicy {
 						f.grantProbeSecret = secret
@@ -718,9 +985,7 @@ func (s *rulesProvisionServer) provision(t *testing.T, fake *rulesProvisionNomad
 func rulesProvisionCase(t *testing.T) (string, string, *rulesProvisionNomad) {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "nomad-acl")
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	rulesMust(t, os.Mkdir(dir, 0o700))
 	return filepath.Join(dir, "management-token"), filepath.Join(dir, "es-token"), newRulesProvisionNomad()
 }
 
@@ -769,19 +1034,60 @@ func TestNomadACLToolProvisionChecksBootstrapAndTokenAnswers(t *testing.T) {
 		}
 		output, err := server.provision(t, fake, managementFile, esTokenFile)
 		rulesExpectRefusal(t, "client token from bootstrap", output, err, "does not hold a working Nomad management token")
-		if _, statErr := os.Lstat(esTokenFile); !os.IsNotExist(statErr) {
+		_, statErr := os.Lstat(esTokenFile)
+		if !os.IsNotExist(statErr) {
 			t.Fatalf("refused provision wrote the ES token file: %v", statErr)
 		}
 	})
 	t.Run("already bootstrapped in mixed case removes the new management file", func(t *testing.T) {
 		managementFile, esTokenFile, fake := rulesProvisionCase(t)
+		existedAtBootstrap := false
 		fake.bootstrap = func(string) (int, any) {
+			_, statErr := os.Lstat(managementFile)
+			existedAtBootstrap = statErr == nil
 			return http.StatusBadRequest, map[string]string{"error": "Bootstrap already done"}
 		}
 		output, err := server.provision(t, fake, managementFile, esTokenFile)
 		rulesExpectRefusal(t, "mixed case bootstrap done", output, err, "already bootstrapped by someone else")
-		if _, statErr := os.Lstat(managementFile); !os.IsNotExist(statErr) {
+		if !existedAtBootstrap {
+			t.Fatal("the management token file was not written before bootstrap")
+		}
+		_, statErr := os.Lstat(managementFile)
+		if !os.IsNotExist(statErr) {
 			t.Fatalf("refused provision left its management token file: %v", statErr)
+		}
+	})
+	t.Run("a server error carrying the bootstrap-done text keeps the management file", func(t *testing.T) {
+		managementFile, esTokenFile, fake := rulesProvisionCase(t)
+		existedAtBootstrap := false
+		keptSecret := ""
+		fake.bootstrap = func(string) (int, any) {
+			data, readErr := os.ReadFile(managementFile)
+			existedAtBootstrap = readErr == nil && strings.TrimSpace(string(data)) != ""
+			keptSecret = strings.TrimSpace(string(data))
+			return http.StatusInternalServerError, map[string]string{"error": "bootstrap already done"}
+		}
+		output, err := server.provision(t, fake, managementFile, esTokenFile)
+		rulesExpectRefusal(t, "500 bootstrap done text", output, err, "returned HTTP 500")
+		if !existedAtBootstrap {
+			t.Fatal("the management token file was not written before bootstrap")
+		}
+		data, readErr := os.ReadFile(managementFile)
+		if readErr != nil || strings.TrimSpace(string(data)) != keptSecret {
+			t.Fatalf("provision changed or removed the management token file after HTTP 500: %v", readErr)
+		}
+	})
+	t.Run("a created token answer without an accessor is refused", func(t *testing.T) {
+		managementFile, esTokenFile, fake := rulesProvisionCase(t)
+		secret := newRandomNomadToken()
+		fake.createToken = func(map[string]any) (int, any) {
+			return http.StatusOK, map[string]any{"SecretID": secret, "Type": "client"}
+		}
+		output, err := server.provision(t, fake, managementFile, esTokenFile)
+		rulesExpectRefusal(t, "created token without accessor", output, err, "nomad did not return a usable token")
+		_, statErr := os.Lstat(esTokenFile)
+		if !os.IsNotExist(statErr) {
+			t.Fatalf("refused provision wrote the ES token file: %v", statErr)
 		}
 	})
 	for _, test := range []struct {
@@ -794,13 +1100,15 @@ func TestNomadACLToolProvisionChecksBootstrapAndTokenAnswers(t *testing.T) {
 		t.Run("existing ES token with "+test.name+" is replaced", func(t *testing.T) {
 			managementFile, esTokenFile, fake := rulesProvisionCase(t)
 			managementSecret, staleSecret := newRandomNomadToken(), newRandomNomadToken()
-			if err := os.WriteFile(managementFile, []byte(managementSecret+"\n"), 0o600); err != nil {
-				t.Fatal(err)
+			rulesMust(t, os.WriteFile(managementFile, []byte(managementSecret+"\n"), 0o600))
+			rulesMust(t, os.WriteFile(esTokenFile, []byte(staleSecret+"\n"), 0o400))
+			fake.tokens[managementSecret] = map[string]any{
+				"AccessorID": "management",
+				"SecretID":   managementSecret,
+				"Type":       "management",
+				"Name":       "management-token",
+				"Policies":   []string{},
 			}
-			if err := os.WriteFile(esTokenFile, []byte(staleSecret+"\n"), 0o400); err != nil {
-				t.Fatal(err)
-			}
-			fake.tokens[managementSecret] = map[string]any{"AccessorID": "management", "SecretID": managementSecret, "Type": "management", "Name": "management-token", "Policies": []string{}}
 			doc := map[string]any{"AccessorID": "stale-accessor", "SecretID": staleSecret}
 			for key, value := range test.fields {
 				doc[key] = value
@@ -816,13 +1124,15 @@ func TestNomadACLToolProvisionChecksBootstrapAndTokenAnswers(t *testing.T) {
 	t.Run("a management token in the ES token file is replaced", func(t *testing.T) {
 		managementFile, esTokenFile, fake := rulesProvisionCase(t)
 		secret := newRandomNomadToken()
-		if err := os.WriteFile(managementFile, []byte(secret+"\n"), 0o600); err != nil {
-			t.Fatal(err)
+		rulesMust(t, os.WriteFile(managementFile, []byte(secret+"\n"), 0o600))
+		rulesMust(t, os.WriteFile(esTokenFile, []byte(secret+"\n"), 0o400))
+		fake.tokens[secret] = map[string]any{
+			"AccessorID": "management",
+			"SecretID":   secret,
+			"Type":       "management",
+			"Name":       "es-submit-v1",
+			"Policies":   []string{"es-submit-v1"},
 		}
-		if err := os.WriteFile(esTokenFile, []byte(secret+"\n"), 0o400); err != nil {
-			t.Fatal(err)
-		}
-		fake.tokens[secret] = map[string]any{"AccessorID": "management", "SecretID": secret, "Type": "management", "Name": "es-submit-v1", "Policies": []string{"es-submit-v1"}}
 		output, err := server.provision(t, fake, managementFile, esTokenFile)
 		rulesExpectSuccess(t, "management token in ES file", output, err, "wrote a new es-submit-v1 token")
 		if readNomadTokenFile(t, esTokenFile) == secret {
@@ -833,6 +1143,25 @@ func TestNomadACLToolProvisionChecksBootstrapAndTokenAnswers(t *testing.T) {
 
 func TestNomadACLToolProvisionRefusesUnsafeStatesSafely(t *testing.T) {
 	server := startRulesProvisionServer(t)
+	owner := strconv.Itoa(os.Geteuid()) + ":" + strconv.Itoa(os.Getegid())
+	t.Run("relative token path is refused before any request", func(t *testing.T) {
+		managementFile, esTokenFile, fake := rulesProvisionCase(t)
+		output, err := server.provision(t, fake, filepath.Base(managementFile), esTokenFile)
+		rulesExpectRefusal(t, "relative path", output, err, "must be a clean absolute path")
+		requests := fake.snapshotRequests()
+		if len(requests) != 0 {
+			t.Fatalf("a relative token path sent requests to Nomad: %v", requests)
+		}
+	})
+	t.Run("observer owner without observer token file is refused before any request", func(t *testing.T) {
+		managementFile, esTokenFile, fake := rulesProvisionCase(t)
+		output, err := server.provision(t, fake, managementFile, esTokenFile, "--observer-token-owner", owner)
+		rulesExpectRefusal(t, "observer owner without file", output, err, "needs --observer-token-file")
+		requests := fake.snapshotRequests()
+		if len(requests) != 0 {
+			t.Fatalf("observer owner without file sent requests to Nomad: %v", requests)
+		}
+	})
 	t.Run("duplicate token file paths are refused before any request", func(t *testing.T) {
 		managementFile, _, fake := rulesProvisionCase(t)
 		output, err := server.provision(t, fake, managementFile, managementFile)
@@ -840,7 +1169,8 @@ func TestNomadACLToolProvisionRefusesUnsafeStatesSafely(t *testing.T) {
 		if len(fake.snapshotRequests()) != 0 {
 			t.Fatalf("duplicate token paths sent requests to Nomad: %v", fake.snapshotRequests())
 		}
-		if _, statErr := os.Lstat(managementFile); !os.IsNotExist(statErr) {
+		_, statErr := os.Lstat(managementFile)
+		if !os.IsNotExist(statErr) {
 			t.Fatalf("duplicate token paths wrote %s: %v", managementFile, statErr)
 		}
 	})
@@ -866,7 +1196,8 @@ func TestNomadACLToolProvisionRefusesUnsafeStatesSafely(t *testing.T) {
 				t.Fatalf("provision created the ES token before refusing the unsafe grant: %v", request.Body)
 			}
 		}
-		if _, statErr := os.Lstat(esTokenFile); !os.IsNotExist(statErr) {
+		_, statErr := os.Lstat(esTokenFile)
+		if !os.IsNotExist(statErr) {
 			t.Fatalf("refused provision wrote the ES token file: %v", statErr)
 		}
 	})
@@ -876,10 +1207,12 @@ func TestNomadACLToolProvisionRefusesUnsafeStatesSafely(t *testing.T) {
 			other := strconv.Itoa(os.Geteuid()+1) + ":" + strconv.Itoa(os.Getegid()+1)
 			output, err := server.provision(t, fake, managementFile, esTokenFile, "--es-token-owner", other)
 			rulesExpectRefusal(t, "owner mismatch write", output, err, "only root can write ES token file")
-			if _, statErr := os.Lstat(esTokenFile); !os.IsNotExist(statErr) {
+			_, statErr := os.Lstat(esTokenFile)
+			if !os.IsNotExist(statErr) {
 				t.Fatalf("refused provision wrote the ES token file: %v", statErr)
 			}
-			if names := rulesDirEntries(t, filepath.Dir(managementFile)); len(names) != 1 || names[0] != "management-token" {
+			names := rulesDirEntries(t, filepath.Dir(managementFile))
+			if len(names) != 1 || names[0] != "management-token" {
 				t.Fatalf("refused provision left files behind: %v", names)
 			}
 		})
