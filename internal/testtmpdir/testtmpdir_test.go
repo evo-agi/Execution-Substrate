@@ -199,25 +199,53 @@ func TestUnresolvableDirectoryRunsNoTest(t *testing.T) {
 	if err := os.Symlink(file, filepath.Join(base, "file-link")); err != nil {
 		t.Fatal(err)
 	}
+	blockedParent := filepath.Join(base, "blocked")
+	if err := os.Mkdir(blockedParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	blockedDir := filepath.Join(blockedParent, "tmp")
+	if err := os.Mkdir(blockedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blockedParent, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(blockedParent, 0o700); err != nil {
+			t.Errorf("restore mode of %s: %v", blockedParent, err)
+		}
+	})
+	blockedSkip := ""
+	if _, err := os.Stat(blockedDir); err == nil {
+		blockedSkip = "the test user can stat a folder inside a parent with mode 000"
+	} else if !errors.Is(err, fs.ErrPermission) {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name   string
 		tmpdir string
 		reason string
+		skip   string
 	}{
-		{"missing directory", filepath.Join(base, "missing"), "no such file or directory"},
-		{"relative path", "relative/tmp", "is not an absolute path"},
-		{"regular file", file, "is not a directory"},
-		{"dangling symbolic link", filepath.Join(base, "dangling"), "no such file or directory"},
-		{"symbolic link to a file", filepath.Join(base, "file-link"), "is not a directory"},
+		{"missing directory", filepath.Join(base, "missing"), "no such file or directory", ""},
+		{"relative path", "relative/tmp", "is not an absolute path", ""},
+		{"regular file", file, "is not a directory", ""},
+		{"dangling symbolic link", filepath.Join(base, "dangling"), "no such file or directory", ""},
+		{"symbolic link to a file", filepath.Join(base, "file-link"), "is not a directory", ""},
+		{"unreadable folder", blockedDir, "permission denied", blockedSkip},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.skip != "" {
+				t.Skip(tc.skip)
+			}
 			reportPath := filepath.Join(physicalTempDir(t), "report.json")
 			output, err := runChild(t, childEnvironment("TMPDIR="+tc.tmpdir, childReportVariable+"="+reportPath))
 			var exitErr *exec.ExitError
 			if !errors.As(err, &exitErr) || exitErr.ExitCode() != testtmpdir.ExitResolveFailed {
 				t.Fatalf("child exit: %v, want exit status %d\n%s", err, testtmpdir.ExitResolveFailed, output)
 			}
+			t.Logf("child with TMPDIR %q exited %d: %s", tc.tmpdir, exitErr.ExitCode(), output)
 			if !strings.Contains("\n"+output, "\ntesttmpdir: ") || !strings.Contains(output, strconv.Quote(tc.tmpdir)) || !strings.Contains(output, tc.reason) {
 				t.Fatalf("child did not name the directory %q and the reason %q:\n%s", tc.tmpdir, tc.reason, output)
 			}

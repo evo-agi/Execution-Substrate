@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -332,4 +333,230 @@ func TestCheckFolderRefusesAPathThatIsNotAFolder(t *testing.T) {
 	if err := checkFolder(filepath.Join(dir, "missing"), os.Geteuid()); err == nil || !strings.Contains(err.Error(), "inspect the folder") {
 		t.Errorf("a folder that does not exist: got %v, want the refusal to inspect it", err)
 	}
+}
+
+// runRefusedCommand runs cmd, which must refuse and exit with a status, and
+// returns its captured output and status.
+func runRefusedCommand(t *testing.T, cmd *exec.Cmd) (string, string, int) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("run %v: %v, want a refusal exit status\nstdout: %q\nstderr: %q", cmd.Args, err, stdout.String(), stderr.String())
+	}
+	t.Logf("run %v exited %d; stdout=%q stderr=%q", cmd.Args, exit.ExitCode(), stdout.String(), stderr.String())
+	return stdout.String(), stderr.String(), exit.ExitCode()
+}
+
+func checkOutputHasNoPrivateKey(t *testing.T, output, privateKey string) {
+	t.Helper()
+	if strings.Contains(output, privateKey) {
+		t.Fatalf("refused output holds the private key %q: %q", privateKey, output)
+	}
+	if strings.Contains(output, `"private_key_hex"`) {
+		t.Fatalf("refused output names private_key_hex: %q", output)
+	}
+}
+
+// TestCommandRefusesBadUsageFailedWritesAndAFullOutput starts the built
+// command for each refusal and checks its exit status, the reason on its
+// error stream, that it writes nothing to its output stream where the case
+// names one, that no part of a key file stays behind, and that no output
+// holds a private key.
+func TestCommandRefusesBadUsageFailedWritesAndAFullOutput(t *testing.T) {
+	bin := buildCommand(t)
+	goodPath := filepath.Join(t.TempDir(), "ags.json")
+	goodCmd := exec.Command(bin, "ags", goodPath)
+	var goodOut, goodErr bytes.Buffer
+	goodCmd.Stdout, goodCmd.Stderr = &goodOut, &goodErr
+	if err := goodCmd.Run(); err != nil {
+		t.Fatalf("good run: %v\nstdout: %s\nstderr: %s", err, goodOut.String(), goodErr.String())
+	}
+	good := readSigner(t, goodPath)
+
+	usageCases := []struct {
+		name string
+		args func(dir string) []string
+	}{
+		{"no argument", func(string) []string { return nil }},
+		{"one argument", func(string) []string { return []string{"ags"} }},
+		{"three arguments", func(dir string) []string { return []string{"ags", filepath.Join(dir, "x.json"), "extra"} }},
+		{"service other than ags and egs", func(dir string) []string { return []string{"cgs", filepath.Join(dir, "x.json")} }},
+		{"path that is not absolute", func(string) []string { return []string{"ags", "relative.json"} }},
+	}
+	for _, tc := range usageCases {
+		t.Run("usage: "+tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cmd := exec.Command(bin, tc.args(dir)...)
+			cmd.Dir = dir
+			stdout, stderr, exit := runRefusedCommand(t, cmd)
+			if exit != 2 {
+				t.Fatalf("%s: exit status %d, want 2; stderr: %s", tc.name, exit, stderr)
+			}
+			if stdout != "" {
+				t.Fatalf("%s: stdout %q, want nothing", tc.name, stdout)
+			}
+			if !strings.Contains(stderr, "usage:") {
+				t.Fatalf("%s: stderr %q, want the usage message", tc.name, stderr)
+			}
+			checkOutputHasNoPrivateKey(t, stdout+stderr, good.PrivateKeyHex)
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("%s: wrote %v, want no new file", tc.name, entries)
+			}
+		})
+	}
+
+	t.Run("folder does not exist", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "missing", "ags.json")
+		stdout, stderr, exit := runRefusedCommand(t, exec.Command(bin, "ags", path))
+		if exit != 1 {
+			t.Fatalf("missing folder: exit status %d, want 1; stderr: %s", exit, stderr)
+		}
+		if stdout != "" {
+			t.Fatalf("missing folder: stdout %q, want nothing", stdout)
+		}
+		folder := filepath.Dir(path)
+		if !strings.Contains(stderr, "inspect the folder") || !strings.Contains(stderr, folder) {
+			t.Fatalf("missing folder: stderr %q, want the refusal to inspect the folder %s", stderr, folder)
+		}
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("missing folder: a key was written: %v", err)
+		}
+		checkOutputHasNoPrivateKey(t, stdout+stderr, good.PrivateKeyHex)
+	})
+
+	t.Run("file is already there", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "existing.json")
+		if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, exit := runRefusedCommand(t, exec.Command(bin, "ags", path))
+		if exit != 1 {
+			t.Fatalf("existing file: exit status %d, want 1; stderr: %s", exit, stderr)
+		}
+		if stdout != "" {
+			t.Fatalf("existing file: stdout %q, want nothing", stdout)
+		}
+		if !strings.Contains(stderr, "create "+path) || !strings.Contains(stderr, "file exists") {
+			t.Fatalf("existing file: stderr %q, want the refusal to create %s because it exists", stderr, path)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != "keep" {
+			t.Fatalf("existing file holds %q, want %q", data, "keep")
+		}
+		checkOutputHasNoPrivateKey(t, stdout+stderr, good.PrivateKeyHex)
+	})
+
+	t.Run("output to /dev/full", func(t *testing.T) {
+		if _, err := os.Stat("/dev/full"); os.IsNotExist(err) {
+			t.Skip("/dev/full does not exist on this system")
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := full.Close(); err != nil {
+				t.Errorf("close /dev/full: %v", err)
+			}
+		}()
+		path := filepath.Join(t.TempDir(), "ags.json")
+		cmd := exec.Command(bin, "ags", path)
+		var stderr bytes.Buffer
+		cmd.Stdout = full
+		cmd.Stderr = &stderr
+		err = cmd.Run()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Fatalf("write to /dev/full: %v, want exit status 1; stderr: %s", err, stderr.String())
+		}
+		t.Logf("write to /dev/full exited %d; stderr=%q", exit.ExitCode(), stderr.String())
+		if exit.ExitCode() != 1 {
+			t.Fatalf("write to /dev/full: exit status %d, want 1; stderr: %s", exit.ExitCode(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "write the public part") {
+			t.Fatalf("write to /dev/full: stderr %q, want the refusal to write the public part", stderr.String())
+		}
+		checkOutputHasNoPrivateKey(t, stderr.String(), good.PrivateKeyHex)
+		if _, err := os.Stat(path); err == nil {
+			written := readSigner(t, path)
+			checkOutputHasNoPrivateKey(t, stderr.String(), written.PrivateKeyHex)
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("write fails after the file is created", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "ags.json")
+		script := "ulimit -f 0\nexec \"$1\" ags \"$2\"\n"
+		cmd := exec.Command("/bin/sh", "-c", script, "sh", bin, path)
+		cmd.Dir = dir
+		stdout, stderr, exit := runRefusedCommand(t, cmd)
+		if exit != 1 {
+			t.Fatalf("ulimit write: exit status %d, want 1; stderr: %s", exit, stderr)
+		}
+		if stdout != "" {
+			t.Fatalf("ulimit write: stdout %q, want nothing", stdout)
+		}
+		if !strings.Contains(stderr, "write "+path) || !strings.Contains(stderr, "file too large") {
+			t.Fatalf("ulimit write: stderr %q, want the refusal of the write to %s", stderr, path)
+		}
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("ulimit write: part of a key file stays behind: %v", err)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("ulimit write: left files %v, want none", entries)
+		}
+		checkOutputHasNoPrivateKey(t, stdout+stderr, good.PrivateKeyHex)
+	})
+
+	t.Run("folder the program may not write to", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("running as root may write a folder whose mode forbids writing")
+		}
+		dir := filepath.Join(t.TempDir(), "readonly")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Errorf("restore mode of %s: %v", dir, err)
+			}
+		})
+		path := filepath.Join(dir, "ags.json")
+		stdout, stderr, exit := runRefusedCommand(t, exec.Command(bin, "ags", path))
+		if exit != 1 {
+			t.Fatalf("unwritable folder: exit status %d, want 1; stderr: %s", exit, stderr)
+		}
+		if stdout != "" {
+			t.Fatalf("unwritable folder: stdout %q, want nothing", stdout)
+		}
+		if !strings.Contains(stderr, "create "+path) || !strings.Contains(stderr, "permission denied") {
+			t.Fatalf("unwritable folder: stderr %q, want the refusal to create %s", stderr, path)
+		}
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("unwritable folder: a key was written: %v", err)
+		}
+		checkOutputHasNoPrivateKey(t, stdout+stderr, good.PrivateKeyHex)
+	})
 }
