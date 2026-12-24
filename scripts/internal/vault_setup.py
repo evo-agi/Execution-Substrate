@@ -854,6 +854,9 @@ def try_service(L: Layout, service: Service, keys: dict[str, list[dict]]) -> dic
     # The services' client takes no other token.
     if auth["token_type"] != "batch" or auth["lease_duration"] != ROLE_TOKEN_SECONDS:
         wrong.append(f"its login gives a {auth['token_type']} token for {auth['lease_duration']} seconds, not a batch token for {ROLE_TOKEN_SECONDS}")
+    # Vault names every policy of the token here, whoever gave it.
+    if auth["policies"] != [service.name]:
+        wrong.append(f"its login gives the policies {', '.join(auth['policies'] or ['(none)'])}, not only {service.name}")
 
     def expect(wanted: int, what: str, method: str, path: str, body: dict | None = None) -> dict:
         found, answer = vault.request(method, path, body, token=token)

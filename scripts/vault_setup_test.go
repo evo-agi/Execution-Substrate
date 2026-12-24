@@ -901,7 +901,11 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 			role["allowed_uri_sans"] = []string{"spiffe://execution.internal/secret-store-login/*"}
 		}), "es can do in Vault what it should, and no more: log in as ags: HTTP 200, not 400 or 403"},
 		{"the role of es gives the default policy too", role("es", func(role map[string]any) { role["token_no_default_policy"] = false }),
-			"es can do in Vault what it should, and no more: look at its own token: HTTP 200, not 403"},
+			"es can do in Vault what it should, and no more: its login gives the policies default, es, not only es; look at its own token: HTTP 200, not 403"},
+		{"the role of es gives a policy that nobody made", role("es", func(role map[string]any) { role["token_policies"] = []string{"es", "operator"} }),
+			"es can do in Vault what it should, and no more: its login gives the policies es, operator, not only es"},
+		{"the role of es gives no policy", role("es", func(role map[string]any) { role["token_policies"] = []string{} }),
+			"es can do in Vault what it should, and no more: its login gives the policies (none), not only es; read a secret of es: HTTP 403, not 404"},
 		{"the role of es has lost its certificate", role("es", func(role map[string]any) {
 			role["certificate"] = string(h.read(t, "etc/secret-store/ags-ca.pem"))
 		}), "es can use Vault, as the user " + h.accounts["es"] + ": Vault refused the login with HTTP 400: run this script's action configure"},
