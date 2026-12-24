@@ -206,6 +206,7 @@ func requireExitCode(t *testing.T, err error, want int, output string) {
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeExactSSHArgvAndSuccessSchema(t *testing.T) {
+	t.Parallel()
 	h := setupP0vRuntimeHarness(t, "success")
 	payload, output, err := runP0vRuntime(t, h, "--ssh-target", "ds@m75q-test", "--format", "json")
 	requireExitCode(t, err, 0, output)
@@ -283,8 +284,10 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeExactSSHArg
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveStructuredTargetPrivacyAllowsVocabularyAliases(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{"operator", "status", "remote", "ds@m75q-test"} {
 		t.Run(target, func(t *testing.T) {
+			t.Parallel()
 			h := setupP0vRuntimeHarness(t, "success")
 			payload, output, err := runP0vRuntime(t, h, "--ssh-target", target, "--format", "json")
 			requireExitCode(t, err, 0, output)
@@ -303,6 +306,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveStructuredTargetPr
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDoesNotInvokeGit(t *testing.T) {
+	t.Parallel()
 	h := setupP0vRuntimeHarness(t, "success")
 	marker := filepath.Join(t.TempDir(), "fake-git-invoked")
 	fakeGit := filepath.Join(h.binDir, "git")
@@ -318,6 +322,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDoesNotInvokeGit(t
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeFailureMapping(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		mode      string
 		exit      int
@@ -343,6 +348,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeFailureMapp
 		{mode: "oversized_stderr", exit: 1, failure: "unexpected_output_shape", status: "not_available", available: false},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
+			t.Parallel()
 			h := setupP0vRuntimeHarness(t, tc.mode)
 			payload, output, err := runP0vRuntime(t, h, "--ssh-target", "ds@m75q-test", "--format", "json")
 			requireExitCode(t, err, tc.exit, output)
@@ -371,8 +377,10 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeFailureMapp
 // that fail among them, reaches the final document as the collector sent it,
 // with the failure class identity_mismatch.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeKeepsEachIdentityClassification(t *testing.T) {
+	t.Parallel()
 	for _, classification := range []string{"identity_mismatch", "legacy_operator_identity", "identity_malformed", "identity_not_end_entity", "identity_not_for_client_auth"} {
 		t.Run(classification, func(t *testing.T) {
+			t.Parallel()
 			h := setupP0vRuntimeHarness(t, "identity_refused:"+classification)
 			payload, output, err := runP0vRuntime(t, h, "--ssh-target", "ds@m75q-test", "--format", "json")
 			requireExitCode(t, err, 1, output)
@@ -387,6 +395,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeKeepsEachId
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveLocalRuntimeFailureIsTyped(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		mode                 string
 		liveContactAttempted bool
@@ -397,6 +406,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveLocalRuntimeFailur
 		{mode: "cleanup_after_valid_success", liveContactAttempted: true},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
+			t.Parallel()
 			h := setupP0vRuntimeHarness(t, tc.mode)
 			payload, output, err := runP0vRuntime(t, h, "--ssh-target", "ds@m75q-test", "--format", "json")
 			requireExitCode(t, err, 1, output)
@@ -410,8 +420,10 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveLocalRuntimeFailur
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveFinalEmitterInvariantFailureNoJSON(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"final_schema_reject", "final_redaction_reject", "final_size_reject"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			h := setupP0vRuntimeHarness(t, mode)
 			stdout, stderr, err := runP0vRuntimeRaw(t, h, "--ssh-target", "operator", "--format", "json")
 			requireExitCode(t, err, 1, stdout+stderr)
@@ -431,6 +443,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveFinalEmitterInvari
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveFinalSchemaValidatorRejectsTampering(t *testing.T) {
+	t.Parallel()
 	code := fmt.Sprintf(`
 import copy
 import importlib.util
@@ -529,6 +542,7 @@ func jsonValueContainsString(value any, needle string) bool {
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeUsageExit2NoJSON(t *testing.T) {
+	t.Parallel()
 	h := setupP0vRuntimeHarness(t, "success")
 	cmd := exec.Command("python3", "-I", "-S", "-B", p0vLocalRuntimePath(), "--ssh-target=ds@m75q-test", "--format", "json")
 	cmd.Dir = executionSubstrateRepoRoot
@@ -543,6 +557,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeUsageExit2N
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeRefusesUnisolatedDirectInvocation(t *testing.T) {
+	t.Parallel()
 	h := setupP0vRuntimeHarness(t, "success")
 	cmd := exec.Command("python3", "-B", p0vLocalRuntimePath(), "--ssh-target", "ds@m75q-test", "--format", "json")
 	cmd.Dir = executionSubstrateRepoRoot
@@ -557,6 +572,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeRefusesUnis
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeSourceMode(t *testing.T) {
+	t.Parallel()
 	info, err := os.Stat(p0vLocalRuntimePath())
 	if err != nil {
 		t.Fatalf("stat local runtime: %v", err)
@@ -570,6 +586,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeSourceMode(
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeRejectsSecretLikeTargetsBeforeContact(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{
 		"hvs.abcdefghijklmnopqrstuvwxyz",
 		"hvb.abcdefghijklmnopqrstuvwxyz",
@@ -579,6 +596,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeRejectsSecr
 		"s.example-host",
 	} {
 		t.Run(target, func(t *testing.T) {
+			t.Parallel()
 			h := setupP0vRuntimeHarness(t, "success")
 			payload, output, err := runP0vRuntime(t, h, "--ssh-target", target, "--format", "json")
 			if target == "s.example-host" {
@@ -599,6 +617,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeRejectsSecr
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractivePythonIsolationFlagsSuppressAmbientStartup(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	sentinel := filepath.Join(tmp, "sentinel")
 	if err := os.WriteFile(filepath.Join(tmp, "sitecustomize.py"), []byte("import pathlib; pathlib.Path("+fmt.Sprintf("%q", sentinel)+").write_text('site')\n"), 0o644); err != nil {
@@ -628,6 +647,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractivePythonIsolationFla
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeBoundsAndTermination(t *testing.T) {
+	// Not parallel: it depends on the short child process timeouts it tests.
 	code := fmt.Sprintf(`
 import importlib.util
 import sys
@@ -745,6 +765,7 @@ print("ok")
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRemoteCollectorPureFunctions(t *testing.T) {
+	// Not parallel: it looks through the whole temporary folder for residue.
 	tmpDir := t.TempDir()
 	// Certificates made by Go's x509 package, so that the collector's DER
 	// decoding is checked against real certificates and not only against the
@@ -1393,6 +1414,7 @@ print("ok")
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRemoteCollectorHardBounds(t *testing.T) {
+	// Not parallel: it depends on the short command timeout it tests.
 	tmpDir := t.TempDir()
 	code := fmt.Sprintf(`
 import hashlib
@@ -1473,6 +1495,7 @@ print("ok")
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRemoteCollectorLifecycleOrdering(t *testing.T) {
+	t.Parallel()
 	code := fmt.Sprintf(`
 import errno
 import importlib.util
@@ -1817,6 +1840,7 @@ print("ok")
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveLocalRuntimePipeReadSemantics(t *testing.T) {
+	t.Parallel()
 	code := fmt.Sprintf(`
 import errno
 import importlib.util
@@ -2114,6 +2138,7 @@ print("ok")
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveStaticSourceGuards(t *testing.T) {
+	t.Parallel()
 	bash := mustRead(t, remoteAlphaOperatorScriptPath())
 	runtime := mustRead(t, p0vLocalRuntimePath())
 	collector := mustRead(t, p0vRemoteCollectorPath())
@@ -2248,6 +2273,7 @@ func remoteAlphaClientCertificateDecoderBlock(t *testing.T, path string) string 
 // certificate decoder. The two copies must be the same code, so that both
 // operator status tools judge the operator certificate the same way.
 func TestRemoteAlphaOperatorHealthcheckTLSCertificateDecoderCopiesMatch(t *testing.T) {
+	t.Parallel()
 	collector := remoteAlphaClientCertificateDecoderBlock(t, p0vRemoteCollectorPath())
 	renew := remoteAlphaClientCertificateDecoderBlock(t, filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_operator_healthcheck_tls_renew.sh"))
 	if collector != renew {

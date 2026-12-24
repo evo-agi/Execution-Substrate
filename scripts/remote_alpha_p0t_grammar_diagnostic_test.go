@@ -93,6 +93,8 @@ func runGrammarPython(t *testing.T, body string) {
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticSourceAndPublicationBoundary(t *testing.T) {
+	t.Parallel()
+
 	source := mustRead(t, filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_es_tls_status.py"))
 	facade := mustRead(t, remoteAlphaOperatorScriptPath())
 	schemaPath := filepath.Join(executionSubstrateRepoRoot, "testdata", "remote_alpha_es_tls_status",
@@ -182,6 +184,8 @@ print("OK")
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticTenSites(t *testing.T) {
+	t.Parallel()
+
 	runGrammarPython(t, `
 baseline, expected_calls, failure = traverse()
 assert failure is None and baseline.fixed_call_attempts == 18
@@ -234,6 +238,8 @@ print("OK")
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticTokenStreamBoundaries(t *testing.T) {
+	t.Parallel()
+
 	runGrammarPython(t, `
 issuer = b"error 20 at 0 depth lookup: unable to get local issuer certificate\n"
 expired = b"error 10 at 0 depth lookup: certificate has expired\n"
@@ -295,6 +301,8 @@ print("OK")
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticResultSemanticConsistency(t *testing.T) {
+	t.Parallel()
+
 	runGrammarPython(t, `
 shape = lambda raw: m._diagnostic_stream_shape(raw, m.MAX_OUTPUT)
 for raw in (b"", b"\n", b"a", b"a\n", b"\r\n", b"\x00\n",
@@ -439,6 +447,8 @@ print("OK")
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticNonpublishingMatrix(t *testing.T) {
+	t.Parallel()
+
 	runGrammarPython(t, `
 for prior_state, target, bad, expected_outcome in [
     (m._PriorSummaryState.ABSENT, 0, None, "no_grammar_rejection_reached"),
@@ -528,6 +538,8 @@ print("OK")
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticOutputPrivacy(t *testing.T) {
+	t.Parallel()
+
 	runGrammarPython(t, `
 for secret in (b"subject-secret", b"provider-secret", b"-----BEGIN PRIVATE KEY-----",
                b"\x00\xff DER secret", b"exception-secret"):
@@ -574,6 +586,8 @@ print("OK")
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticCustodyAndEffects(t *testing.T) {
+	t.Parallel()
+
 	runGrammarPython(t, `
 from types import SimpleNamespace
 def info(kind=stat.S_IFREG, uid=0, gid=0, mode=0o600, nlink=1, size=0, ino=7):
@@ -707,6 +721,8 @@ print("OK")
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticOwnershipComposition(t *testing.T) {
+	t.Parallel()
+
 	runGrammarPython(t, `
 # Exercise the actual owner/termination loop with a controlled process model:
 # terminal leader remains reserved while one descendant is live.
@@ -767,6 +783,8 @@ print("OK")
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticBootstrapLifecycleComposition(t *testing.T) {
+	t.Parallel()
+
 	source := filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_es_tls_status.py")
 	facade := remoteAlphaOperatorScriptPath()
 	cmd := exec.Command("/usr/bin/python3", "-I", "-B", "-c", grammarBootstrapCompositionFixture, source, facade)
@@ -1124,6 +1142,8 @@ print("OK")
 `
 
 func TestRemoteAlphaP0tGrammarDiagnosticVerifySuccessPredicateShape(t *testing.T) {
+	t.Parallel()
+
 	runGrammarPython(t, `
 for purpose, role, hostname in (
         ("sslclient", m.DIAGNOSTIC_VERIFY_CLIENT, ""),
@@ -1238,6 +1258,8 @@ print("OK")
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticPriorReaderCloseSuppression(t *testing.T) {
+	t.Parallel()
+
 	runGrammarPython(t, `
 from types import SimpleNamespace
 
@@ -1467,6 +1489,8 @@ func runGrammarProducerPython(t *testing.T, body string) {
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticV2VerifyProjection(t *testing.T) {
+	t.Parallel()
+
 	runGrammarProducerPython(t, `
 issuer=b"error 20 at 0 depth lookup: unable to get local issuer certificate\n"
 expired=b"error 10 at 0 depth lookup: certificate has expired\n"
@@ -1532,6 +1556,8 @@ print("OK")
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticV2ProjectionSemanticConsistency(t *testing.T) {
+	t.Parallel()
+
 	runGrammarProducerPython(t, `
 issuer=b"error 20 at 0 depth lookup: unable to get local issuer certificate\n"
 source,_=v2_case(b"",issuer+b"\n")
@@ -1663,6 +1689,8 @@ print("OK")
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticV2ProjectionLimitsAndPrivacy(t *testing.T) {
+	t.Parallel()
+
 	runGrammarProducerPython(t, `
 issuer=b"error 20 at 0 depth lookup: unable to get local issuer certificate\n"
 for code,depth,reason,kind in ((1,0,b"x","unknown_numeric"),(999,9,b"x"*128,"unknown_numeric"),
@@ -1758,6 +1786,8 @@ print("OK")
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticV2VersionedBootstrap(t *testing.T) {
+	t.Parallel()
+
 	runGrammarProducerPython(t, `
 for outcome,other in (("no_grammar_rejection_reached",None),("incomplete_other","other_unproved")):
     record=dict(schema_version="es-p0t-openssl-grammar-diagnostic/v2",

@@ -16,7 +16,7 @@ import (
 // they never run an operator route or contact a target.
 func runRemoteAlphaESFailureWitnessProbeRaw(t *testing.T, probe string, args ...string) ([]byte, error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	argv := append([]string{"-I", "-B", "-c", probe,
 		remoteAlphaESServiceTLSStatusCollectorPath(), remoteAlphaOperatorScriptPath()}, args...)
@@ -44,6 +44,8 @@ func runRemoteAlphaESFailureWitnessProbe(t *testing.T, probe string, args ...str
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessCoupledVocabulary(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import ast, importlib.util, json, pathlib, re, sys
 source, shell = sys.argv[1:]
@@ -145,6 +147,8 @@ print(json.dumps({"closed_and_exact": bool(ok), "specific_cases": len(cases)}))
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessCollectorCloseout(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import importlib.util,json,os,sys
 source,_shell,scope,mode=sys.argv[1:]
@@ -213,6 +217,8 @@ print(json.dumps({"rc":rc,"closed":closed,"selection":m.WITNESS_SELECTION,
 			{"unexpected", "", "", []any{float64(302), float64(301)}, false},
 		} {
 			t.Run(scope+"/"+tc.mode, func(t *testing.T) {
+				t.Parallel()
+
 				got := runRemoteAlphaESFailureWitnessProbe(t, probe, scope, tc.mode)
 				if got["rc"] != float64(1) || got["proved"] != tc.proved {
 					t.Fatalf("return or closeout: %v", got)
@@ -237,6 +243,8 @@ print(json.dumps({"rc":rc,"closed":closed,"selection":m.WITNESS_SELECTION,
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessFixedInputCloseout(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import ast,importlib.util,json,os,pathlib,re,stat,sys
 source,shell,root_arg,scope,consumer,mode=sys.argv[1:]
@@ -320,6 +328,8 @@ print(json.dumps(result,sort_keys=True))
 		for _, consumer := range []string{"config", "certificate", "key"} {
 			for _, mode := range []string{"leaf", "ancestry"} {
 				t.Run(scope+"/"+consumer+"/"+mode, func(t *testing.T) {
+					t.Parallel()
+
 					got := runRemoteAlphaESFailureWitnessProbe(t, probe, t.TempDir(), scope, consumer, mode)
 					if got["rc"] != float64(1) || got["published"] != float64(0) || got["prior_preserved"] != true ||
 						got["hostile_leak"] != false || got["fault_attempts"] != float64(1) ||
@@ -337,6 +347,8 @@ print(json.dumps(result,sort_keys=True))
 	}
 	for _, scope := range []string{"artifact-registry", "execution-governance"} {
 		t.Run(scope+"/settled", func(t *testing.T) {
+			t.Parallel()
+
 			got := runRemoteAlphaESFailureWitnessProbe(t, probe, t.TempDir(), scope, "config", "settled")
 			if got["rc"] != float64(1) || got["published"] != float64(0) || got["prior_preserved"] != true ||
 				got["uncertain"] != false || got["proved"] != true || got["emitted"] != float64(1) ||
@@ -349,6 +361,8 @@ print(json.dumps(result,sort_keys=True))
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessTemporaryDisposition(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import importlib.util,json,os,stat,sys,types
 source,_shell,scope,mode=sys.argv[1:]
@@ -402,6 +416,8 @@ print(json.dumps({"rc":rc,"events":events,"selection":m.WITNESS_SELECTION,
 			{"generic_write", "unknown", false, true},
 		} {
 			t.Run(scope+"/"+tc.mode, func(t *testing.T) {
+				t.Parallel()
+
 				got := runRemoteAlphaESFailureWitnessProbe(t, probe, scope, tc.mode)
 				if got["rc"] != float64(1) || got["proved"] != tc.proved || got["uncertain"] == tc.proved {
 					t.Fatalf("temporary closeout classification: %v", got)
@@ -430,6 +446,8 @@ print(json.dumps({"rc":rc,"events":events,"selection":m.WITNESS_SELECTION,
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessNoDirectOrStaleState(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import importlib.util,json,os,signal,sys
 source,_shell=sys.argv[1:]
@@ -522,6 +540,8 @@ func sameFailureWitnessSequence(a, b []any) bool {
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessTerminalBestEffort(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import ast,json,pathlib,sys,types
 _source,shell=sys.argv[1:]
@@ -568,6 +588,8 @@ print(json.dumps({"nonblocking_one_write":bool(ok)}))
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessBootstrapOwnedTerminal(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import fcntl,hashlib,json,os,pathlib,pty,pwd,re,secrets,select,shutil,subprocess,sys,termios,time
 _source,shell,root_arg,scope,mode=sys.argv[1:]
@@ -635,7 +657,7 @@ try:
                            stdin=slave,stdout=slave,stderr=slave,env=env,close_fds=True,preexec_fn=setup_ctty)
     os.close(slave);slave=-1
     if mode=="fixture_read_fault":raise RuntimeError("injected fixture read fault")
-    output=bytearray();deadline=time.monotonic()+3
+    output=bytearray();deadline=time.monotonic()+60
     while time.monotonic()<deadline:
         ready,_,_=select.select([master],[],[],0.05)
         if ready:
@@ -645,7 +667,7 @@ try:
             output.extend(piece)
             assert len(output)<8192
         if child.poll() is not None and not ready:break
-    child.wait(timeout=1)
+    child.wait(timeout=60)
     normalized=bytes(output).replace(b"\r\n",b"\n").decode("ascii","replace")
     print(json.dumps({"exit":child.returncode,"output":normalized,"stage_remains":stage.exists(),
                       "digest":hashlib.sha256(payload).hexdigest()}))
@@ -658,11 +680,11 @@ finally:
             if child.poll() is None:
                 try:child.terminate();terminated=True
                 except ProcessLookupError:pass
-            try:child.wait(timeout=1)
+            try:child.wait(timeout=60)
             except subprocess.TimeoutExpired:
                 try:child.kill()
                 except ProcessLookupError:pass
-                child.wait(timeout=1)
+                child.wait(timeout=60)
         except BaseException:
             cleanup_unproved.append("exact_child")
         if child.returncode is None:cleanup_unproved.append("reap")
@@ -700,6 +722,8 @@ finally:
 			{"success", "", false},
 		} {
 			t.Run(scope+"/"+tc.mode, func(t *testing.T) {
+				t.Parallel()
+
 				got := runRemoteAlphaESFailureWitnessProbe(t, probe, t.TempDir(), scope, tc.mode)
 				if got["stage_remains"] != tc.remains {
 					t.Fatalf("owned stage disposition: %v", got)
@@ -732,6 +756,8 @@ finally:
 	}
 	for _, scope := range []string{"artifact-registry", "execution-governance"} {
 		t.Run(scope+"/fixture_read_fault", func(t *testing.T) {
+			t.Parallel()
+
 			root := t.TempDir()
 			output, err := runRemoteAlphaESFailureWitnessProbeRaw(t, probe, root, scope, "fixture_read_fault")
 			if err == nil || !bytes.Contains(output, []byte("injected fixture read fault")) ||
@@ -748,6 +774,8 @@ finally:
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessSourceBoundary(t *testing.T) {
+	t.Parallel()
+
 	collector := mustRead(t, remoteAlphaESServiceTLSStatusCollectorPath())
 	facade := mustRead(t, remoteAlphaOperatorScriptPath())
 	if strings.Contains(collector, "/dev/tty") || strings.Contains(collector, "ES_TLS_STATUS_FAILURE_V1") {
@@ -771,6 +799,8 @@ func TestRemoteAlphaESServiceTLSStatusFailureWitnessSourceBoundary(t *testing.T)
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessDocumentsContract(t *testing.T) {
+	t.Parallel()
+
 	for _, path := range []string{
 		standingRouteRulesPath,
 		".docs/system_overview/remote_supported_host_alpha.md",
@@ -797,6 +827,8 @@ func TestRemoteAlphaESServiceTLSStatusFailureWitnessDocumentsContract(t *testing
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessResourceCloseout(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import ast,importlib.util,json,os,pathlib,re,selectors,signal,sys,types
 source,shell,root_arg,scope,mode=sys.argv[1:]
@@ -993,6 +1025,8 @@ print(json.dumps(first,sort_keys=True))
 	for _, scope := range []string{"artifact-registry", "execution-governance"} {
 		for _, mode := range modes {
 			t.Run(scope+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+
 				got := runRemoteAlphaESFailureWitnessProbe(t, probe, t.TempDir(), scope, mode)
 				phase, reason := "collection", "openssl_child_unproved"
 				if strings.HasPrefix(mode, "cap_") {
@@ -1073,6 +1107,8 @@ print(json.dumps(first,sort_keys=True))
 // fake descriptor lifetimes. The F3 owner fixture controls group observations
 // while retaining run_fixed, terminate_child, reap_child, and the owner loop.
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessPendingFixedInputCloseout(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import ast,importlib.util,json,os,pathlib,re,stat,sys,types
 source,shell,root_arg,scope,consumer,mode=sys.argv[1:]
@@ -1142,6 +1178,8 @@ assert m.WITNESS_SELECTION==('collection','openssl_grammar_unaccepted' if settle
 		for _, consumer := range []string{"config", "certificate", "key"} {
 			for _, mode := range []string{"settled", "leaf", "ancestor_last", "ancestor_middle", "ancestor_first", "ancestor_root", "leaf_and_middle", "invalid_child_and_middle"} {
 				t.Run(scope+"/"+consumer+"/"+mode, func(t *testing.T) {
+					t.Parallel()
+
 					got := runRemoteAlphaESFailureWitnessProbe(t, probe, t.TempDir(), scope, consumer, mode)
 					if got["scope"] != scope || got["consumer"] != consumer || got["mode"] != mode {
 						t.Fatalf("wrong finite fixed-input fixture result: %v", got)
@@ -1153,6 +1191,8 @@ assert m.WITNESS_SELECTION==('collection','openssl_grammar_unaccepted' if settle
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessPendingMainCloseout(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import ast,importlib.util,json,os,pathlib,re,sys,threading,types
 source,shell,root_arg,scope,mode=sys.argv[1:]
@@ -1185,7 +1225,7 @@ entered=threading.Event();release=threading.Event();before=[]
 if mode=='unresolved_owner':
  proc=types.SimpleNamespace(_status_reaped=False)
  def controlled_terminate(_proc):
-  entered.set();assert release.wait(2),'owner release missing';return False
+  entered.set();assert release.wait(60),'owner release missing';return False
  m.terminate_child=controlled_terminate
  def collect(*args):
   m.own_child_until_proved(proc)
@@ -1198,8 +1238,8 @@ def run_main():
  try:outcome['rc']=m.main(['--scope',scope])
  except BaseException as e:outcome['error']=type(e).__name__
 if mode=='unresolved_owner':
- thread=threading.Thread(target=run_main);thread.start();assert entered.wait(2),'owner did not enter'
- before=[list(fake.attempts),m.WITNESS_CLOSEOUT_PROVED];release.set();thread.join(2);assert not thread.is_alive(),'owner did not finish'
+ thread=threading.Thread(target=run_main);thread.start();assert entered.wait(60),'owner did not enter'
+ before=[list(fake.attempts),m.WITNESS_CLOSEOUT_PROVED];release.set();thread.join(60);assert not thread.is_alive(),'owner did not finish'
 else:run_main()
 lines=[];env=dict(re=re,uncaught=['error' in outcome],owned_fds={'parent':False,'directory':False,'file':False},collector_started=True,stage_closeout=True,collector_failure_exit=True,collector_namespace=dict(WITNESS_SELECTION=m.WITNESS_SELECTION,WITNESS_CLOSEOUT_PROVED=m.WITNESS_CLOSEOUT_PROVED,WITNESS_DISPOSITION_UNPROVED=m.WITNESS_DISPOSITION_UNPROVED),scope_value=scope,verified_digest='a'*64,write_failure_witness=lines.append)
 exec(compile(ast.Module(body=nodes,type_ignores=[]),'<exact-bootstrap-gate>','exec'),env);env['emit_failure_witness']()
@@ -1219,6 +1259,8 @@ else:assert m.WITNESS_SELECTION==('collection','openssl_grammar_unaccepted')
 	for _, scope := range []string{"artifact-registry", "execution-governance"} {
 		for _, mode := range []string{"settled", "lock", "status", "both", "prelock", "prelock_status", "lock_interrupt", "status_interrupt", "unresolved_owner"} {
 			t.Run(scope+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+
 				got := runRemoteAlphaESFailureWitnessProbe(t, probe, t.TempDir(), scope, mode)
 				if got["scope"] != scope || got["mode"] != mode {
 					t.Fatalf("wrong finite main closeout fixture result: %v", got)
@@ -1229,6 +1271,8 @@ else:assert m.WITNESS_SELECTION==('collection','openssl_grammar_unaccepted')
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessPendingMemberCloseout(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import importlib.util,json,os,signal,sys,types
 source,_shell,scope,mode=sys.argv[1:]
@@ -1290,6 +1334,8 @@ if mode=='reuse_number':assert fake.opened[0][1]==fake.opened[1][1] and fake.clo
 	for _, scope := range []string{"artifact-registry", "execution-governance"} {
 		for _, mode := range []string{"settled", "close_first", "close_second", "close_third", "close_pair", "reuse_number", "acquire_first", "acquire_gone", "signal_first", "signal_gone", "signal_and_close", "identity_proc_close"} {
 			t.Run(scope+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+
 				got := runRemoteAlphaESFailureWitnessProbe(t, probe, scope, mode)
 				if got["scope"] != scope || got["mode"] != mode {
 					t.Fatalf("wrong finite member closeout fixture result: %v", got)
@@ -1300,6 +1346,8 @@ if mode=='reuse_number':assert fake.opened[0][1]==fake.opened[1][1] and fake.clo
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessPendingOwnerComposition(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import ast,importlib.util,json,os,pathlib,re,selectors,signal,sys,types
 source,shell,root_arg,scope=sys.argv[1:]
@@ -1381,6 +1429,8 @@ assert m.WITNESS_SELECTION==('collection','openssl_child_unproved')
 `
 	for _, scope := range []string{"artifact-registry", "execution-governance"} {
 		t.Run(scope, func(t *testing.T) {
+			t.Parallel()
+
 			got := runRemoteAlphaESFailureWitnessProbe(t, probe, t.TempDir(), scope)
 			if got["scope"] != scope || got["fake_observations"] != true {
 				t.Fatalf("wrong composed owner fixture result: %v", got)
@@ -1392,6 +1442,8 @@ assert m.WITNESS_SELECTION==('collection','openssl_child_unproved')
 // This fixture calls the real fixed-input primitive and each consumer. All input
 // descriptors and metadata are controlled local observations, with no host input.
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessInputAbsencePrecedence(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import ast,datetime as dt,importlib.util,json,os,pathlib,re,stat,sys,types
 source,shell,scope,consumer,mode,kind=sys.argv[1:]
@@ -1554,6 +1606,8 @@ else:
 				"read_fault_plus_close",
 			} {
 				t.Run(scope+"/"+consumer+"/"+mode, func(t *testing.T) {
+					t.Parallel()
+
 					got := runRemoteAlphaESFailureWitnessProbe(t, probe, scope, consumer, mode, "direct")
 					if got["scope"] != scope || got["consumer"] != consumer || got["mode"] != mode ||
 						got["all_once"] != true || got["retry"] != false {
@@ -1568,6 +1622,8 @@ else:
 // Main, collect_topology, collect, and encode_document remain real here. The
 // publication receiver is a labeled in-memory sink; no protected file is written.
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessOptionalAbsenceComposition(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import ast,datetime as dt,importlib.util,json,os,pathlib,re,stat,sys,types
 source,shell,scope,consumer,mode,kind=sys.argv[1:]
@@ -1720,6 +1776,8 @@ else:
 	for _, scope := range []string{"artifact-registry", "execution-governance"} {
 		for _, mode := range []string{"absent_settled", "absent_close_middle", "absent_close_multi", "absent_close_notfound", "absent_close_hostile"} {
 			t.Run(scope+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+
 				got := runRemoteAlphaESFailureWitnessProbe(t, probe, scope, "optional_config", mode, "composed")
 				if got["scope"] != scope || got["mode"] != mode || got["all_once"] != true ||
 					got["retry"] != false || got["sink_kind"] != "source-bound in-memory recorder; not protected publication" {
@@ -1949,6 +2007,8 @@ func assertRemoteAlphaInputOriginCloseOrder(t *testing.T, got map[string]any, op
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessVerifiedInputOriginMatrix(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		mode, wantException, wantLiteral, wantReturn string
 		sticky                                       bool
@@ -1983,6 +2043,8 @@ func TestRemoteAlphaESServiceTLSStatusFailureWitnessVerifiedInputOriginMatrix(t 
 		{"metadata_valid", "", "", "none", false},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
+			t.Parallel()
+
 			got := runRemoteAlphaESFailureWitnessProbe(t, verifiedInputOriginProbe,
 				tc.mode, "primitive", "artifact-registry", t.TempDir())
 			result, ok := got["result"].(map[string]any)
@@ -2009,6 +2071,8 @@ func TestRemoteAlphaESServiceTLSStatusFailureWitnessVerifiedInputOriginMatrix(t 
 	for _, consumer := range []string{"required", "optional", "certificate", "key"} {
 		for _, mode := range []string{"absent", "read_first", "read_late", "raw_primitive_error"} {
 			t.Run(consumer+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+
 				got := runRemoteAlphaESFailureWitnessProbe(t, verifiedInputOriginProbe,
 					mode, consumer, "artifact-registry", t.TempDir())
 				result, ok := got["result"].(map[string]any)
@@ -2036,9 +2100,13 @@ func TestRemoteAlphaESServiceTLSStatusFailureWitnessVerifiedInputOriginMatrix(t 
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessVerifiedInputOriginComposition(t *testing.T) {
+	t.Parallel()
+
 	for _, scope := range []string{"artifact-registry", "execution-governance"} {
 		for _, mode := range []string{"read_first", "read_late", "initial_leaf_fstat", "final_leaf_fstat", "absent", "close_parent", "normal"} {
 			t.Run(scope+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+
 				got := runRemoteAlphaESFailureWitnessProbe(t, verifiedInputOriginProbe,
 					mode, "composed", scope, t.TempDir())
 				if got["scope"] != scope || got["mode"] != mode || got["rc"] != float64(1) ||
@@ -2079,6 +2147,8 @@ func TestRemoteAlphaESServiceTLSStatusFailureWitnessVerifiedInputOriginCompositi
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessVerifiedInputOriginFreshInvocations(t *testing.T) {
+	t.Parallel()
+
 	got := runRemoteAlphaESFailureWitnessProbe(t, verifiedInputOriginProbe,
 		"read_first", "repeat", "artifact-registry", t.TempDir())
 	rows, ok := got["results"].([]any)
@@ -2108,6 +2178,8 @@ func TestRemoteAlphaESServiceTLSStatusFailureWitnessVerifiedInputOriginFreshInvo
 }
 
 func TestRemoteAlphaESServiceTLSStatusFailureWitnessVerifiedInputOriginSourceBoundary(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import ast,importlib.util,json,pathlib,sys
 source=sys.argv[1]

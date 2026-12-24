@@ -9,7 +9,7 @@ import (
 // A prepare or submit request names two digests, invocation.artifact_digest
 // and invocation.derivation_spec_digest. ES admits each only as a labeled
 // SHA-256 digest: "sha256:" and 64 lower-case hex digits, nothing more
-// (labeledSHA256DigestPattern; surrounding white space is trimmed first). A
+// (labeledSHA256DigestPattern), with no white space before or after. A
 // value that is not one is refused with 400 invalid_request, with a message
 // that names the field, on prepare and on submit alike, before ES asks ARS or
 // Nomad anything and before it stages anything. The rows below are near
@@ -21,14 +21,15 @@ import (
 // middle and the last digit. So a check that widens any part of the pattern,
 // or that one path skips, fails here (#119 check 03 O1: only a value that
 // looks like no digest at all was tested; check 01 of #128: no multi-line
-// row, and the class pinned only by example). None of this decides what
-// happens to a real digest with white space around it: validation trims it,
-// and the rest of prepare uses the value as sent.
+// row, and the class pinned only by example). A real digest with a blank
+// before it, a blank after it or a line end after it is one of those near
+// misses and is refused the same way.
 
 // requestDigestNearMisses are values one rule away from a labeled SHA-256
 // digest.
 func requestDigestNearMisses() map[string]string {
 	hex := strings.Repeat("0123456789abcdef", 4)
+	digest := "sha256:" + hex
 	return map[string]string{
 		"empty":                               "",
 		"the label alone":                     "sha256:",
@@ -53,9 +54,51 @@ func requestDigestNearMisses() map[string]string {
 		"a newline between label and digits":  "sha256:\n" + hex,
 		"a digest on the first of two lines":  "sha256:" + hex + "\nx",
 		"a digest on the second of two lines": "x\nsha256:" + hex,
+		"a blank before the label":            " " + digest,
+		"a blank after the digits":            digest + " ",
+		"a line end after the digits":         digest + "\n",
 		"a slash as the first digit":          "sha256:/" + hex[1:],
 		"a percent sign as a middle digit":    "sha256:" + hex[:31] + "%" + hex[32:],
 		"a dollar sign as the last digit":     "sha256:" + hex[:63] + "$",
+	}
+}
+
+// A mount's source.artifact_digest is validated like the invocation's two
+// digests, and a padded one is refused with the same status, code and
+// message as another malformed digest in that field, on prepare and on
+// submit alike, before the payload or any mount artifact is read, anything
+// is staged or Nomad is contacted.
+func TestPrepareAndSubmitRefuseAPaddedMountDigest(t *testing.T) {
+	base, signed := signedStaticScriptFixture(t)
+	fixture := base.withMountTargets(t, "/execution/mounts/config")
+	archive := mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "config.txt", body: []byte("signed mount"), typeflag: '0', mode: 0o644})
+	mount := fixture.withPayload(t, archive)
+	digest := mount.discovery.Artifact.ArtifactDigest
+	request := baseCallerDeclarationRequest(fixture)
+	request.Invocation.Mounts = []RuntimeMount{{
+		Source:     MountSource{ArtifactDigest: digest},
+		TargetPath: "/execution/mounts/config",
+		ReadOnly:   true,
+	}}
+	harness := callerDeclarationHarness{t: t, fixture: fixture, payload: signed, mount: &mount, archive: archive}
+	harness.run(cloneCallerDeclarationRequest(request)).admitted(t)
+
+	message := "mount source.artifact_digest must be a labeled sha256 digest"
+	harness.run(func() PrepareRequest {
+		request := cloneCallerDeclarationRequest(request)
+		request.Invocation.Mounts[0].Source.ArtifactDigest = "sha256:not-a-digest"
+		return request
+	}()).refusedBeforeAnyEffect(t, message)
+	for name, padded := range map[string]string{
+		"blank before":   " " + digest,
+		"blank after":    digest + " ",
+		"line end after": digest + "\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			request := cloneCallerDeclarationRequest(request)
+			request.Invocation.Mounts[0].Source.ArtifactDigest = padded
+			harness.run(request).refusedBeforeAnyEffect(t, message)
+		})
 	}
 }
 

@@ -272,17 +272,13 @@ func bindingProfileValid(resolved resolvedExecution) bool {
 	return profile.name == runtimeProfileDefaultStaticScript || profile.name == runtimeProfileControlPlaneNormalShell
 }
 
-func bindingExactDigest(value string) bool {
-	return value == strings.TrimSpace(value) && isLabeledSHA256Digest(value)
-}
-
 func bindingPrimaryValid(resolved resolvedExecution) bool {
-	return bindingExactDigest(resolved.plan.artifactDigest) && bindingExactDigest(resolved.plan.payloadDigest) &&
+	return isLabeledSHA256Digest(resolved.plan.artifactDigest) && isLabeledSHA256Digest(resolved.plan.payloadDigest) &&
 		resolved.material.payloadBytes != nil && digestBytes(resolved.material.payloadBytes) == resolved.plan.payloadDigest
 }
 
 func bindingDerivationValid(resolved resolvedExecution) bool {
-	return bindingExactDigest(resolved.plan.derivationSpecDigest)
+	return isLabeledSHA256Digest(resolved.plan.derivationSpecDigest)
 }
 func bindingOutputValid(resolved resolvedExecution) bool {
 	return strings.TrimSpace(resolved.plan.outputID) != ""
@@ -353,10 +349,11 @@ func bindingMountsValid(resolved resolvedExecution) bool {
 		return false
 	}
 	var totalCompressed, totalBody, totalStream int64
+	remainingEntries := maxRuntimeMountEntries
 	targets := make([]string, 0, len(resolved.plan.mounts))
 	for index, mount := range resolved.plan.mounts {
 		archive := resolved.material.mounts[index]
-		if !bindingExactDigest(mount.artifactDigest) || !bindingExactDigest(mount.verifiedArtifactDigest) || !bindingExactDigest(mount.payloadDigest) ||
+		if !isLabeledSHA256Digest(mount.artifactDigest) || !isLabeledSHA256Digest(mount.verifiedArtifactDigest) || !isLabeledSHA256Digest(mount.payloadDigest) ||
 			mount.artifactDigest != mount.verifiedArtifactDigest || !mount.readOnly || archive.compressedBytes == nil ||
 			digestBytes(archive.compressedBytes) != mount.payloadDigest {
 			return false
@@ -373,13 +370,14 @@ func bindingMountsValid(resolved resolvedExecution) bool {
 		}
 		parsed, body, stream, err := validateRuntimeMountArchiveWithinBudgets(
 			archive.compressedBytes, maxRuntimeMountBytes, maxRuntimeMountTotalBytes-totalBody,
-			maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes-totalStream, nil,
+			maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes-totalStream, remainingEntries, nil,
 		)
 		if err != nil || len(parsed.entries) != len(archive.entries) {
 			return false
 		}
 		totalBody += body
 		totalStream += stream
+		remainingEntries -= parsed.countedEntries
 		for entryIndex, expected := range parsed.entries {
 			captured := archive.entries[entryIndex]
 			if captured.name != expected.name || captured.directory != expected.directory || captured.mode != expected.mode ||
@@ -403,7 +401,7 @@ func bindingNetworkValid(resolved resolvedExecution) bool {
 
 func bindingAuthorityValid(resolved resolvedExecution) bool {
 	auth := resolved.plan.authority
-	if auth.runtimeProfileName != resolved.plan.runtimeProfile.name || !bindingExactDigest(auth.workloadZoneVaultConfigDigest) ||
+	if auth.runtimeProfileName != resolved.plan.runtimeProfile.name || !isLabeledSHA256Digest(auth.workloadZoneVaultConfigDigest) ||
 		auth.workloadVault.mode != "vault_identity_jwt" || strings.TrimSpace(auth.workloadVault.address) == "" ||
 		strings.TrimSpace(auth.workloadVault.authMount) == "" || strings.TrimSpace(auth.workloadVault.authRole) == "" ||
 		strings.TrimSpace(auth.workloadVault.jwtAudience) == "" ||
@@ -427,7 +425,7 @@ func bindingAuthorityValid(resolved resolvedExecution) bool {
 }
 
 func bindingSupportValid(resolved resolvedExecution) bool {
-	return bindingExactDigest(resolved.plan.runtimeSupportDigest) && resolved.material.runtimeSupportBytes != nil &&
+	return isLabeledSHA256Digest(resolved.plan.runtimeSupportDigest) && resolved.material.runtimeSupportBytes != nil &&
 		digestBytes(resolved.material.runtimeSupportBytes) == resolved.plan.runtimeSupportDigest
 }
 
