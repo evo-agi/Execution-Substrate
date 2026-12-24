@@ -257,6 +257,11 @@ stop_managed_service() {
   fi
   if ! pid_is_running "${pid}"; then
     if [[ -n "${container_name}" ]]; then
+      # The launcher is gone but its container may still run. docker stop lets
+      # the service end by itself, as the signal below does through a launcher
+      # that still runs: an ARS killed while it syncs its storage leaves the
+      # next one with its writes stopped until the host reboots.
+      docker stop "${container_name}" >/dev/null 2>&1 || true
       docker rm -f "${container_name}" >/dev/null 2>&1 || true
     fi
     rm -f "${pid_file}"

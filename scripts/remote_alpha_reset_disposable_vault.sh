@@ -541,7 +541,7 @@ detect_workload_auth_checker() {
 # and exit 0 when nobody else can. The checker sources files from the
 # scripts folder that holds it, so the whole folder counts, as in the root
 # helpers' checkout check (checkout_problems in
-# scripts/internal/remote_alpha_upgrade_ags.py): every folder from / down to
+# scripts/internal/remote_alpha_upgrade_service.py): every folder from / down to
 # it belongs to root or this user and is writable by neither its group nor
 # others unless it has the sticky bit (as /tmp has); everything in it belongs
 # to root or this user, is a folder or a regular file, and is writable by

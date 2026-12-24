@@ -9,10 +9,46 @@ import (
 
 const submitRecoveryDoc = ".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md"
 
+// submitOpenSeamsText and submitDeclarationText are section 17 of the submit
+// and recovery document and section 18's subsection on the declaration, the
+// request and the configuration, one heading, paragraph or bullet per entry,
+// with the whitespace collapsed. A list of open questions, or of fields the
+// public route accepts, says as much by what it leaves out as by what it
+// holds, so these two are held word for word: a bullet or sentence added,
+// dropped or reworded fails until the change updates the list here too.
+var submitOpenSeamsText = []string{
+	"## 17. Open Seams",
+	"Section 18 closes the seams it selects: the public response schema identifier and declaration rollout, recovery fields (resend only), replay-only versus query route (replay only), the public outcome and error vocabulary, the state-path config key, TTL, tombstone and garbage collection (except the default retention window and how the caps are set, below), and the Nomad reconciliation mechanism.",
+	"The following seams remain open:",
+	"- runtime consumption of the private v1 binding and witness, with original-key availability and unknown-version refusal;",
+	"- full original explicit-intent/presence capture and key-only exact-retry lookup, separately from effective binding equality;",
+	"- durable material custody and host-context replay treatment;",
+	"- plan snapshot versus immutable references;",
+	"- deterministic versus random assigned `run_id`;",
+	"- bootstrap exception;",
+	"- caller namespace refinement beyond authenticated identity;",
+	"- how the claim and tombstone caps are set, and the default retention window, whose floor is not open: the window must be longer than 24 hours, the `job_gc_threshold` of the supported Nomad configuration (section 18, Retention);",
+	"- the fields of the 202 answer's receipt;",
+	"- the name of the keyed request's invocation format (section 18);",
+	"- whether the keyed 202 answer carries the run's authority handoff;",
+	"- later Coordinator consumer mapping.",
+}
+
+var submitDeclarationText = []string{
+	"### Declaration, request and configuration",
+	"- The producer declaration's `reliable_submit` sub-contract says `enabled` only while the installation is commissioned and gives `disabled_reason` otherwise. Its one recovery mode is `resend`; there is no query route.",
+	"- There is no enable configuration key: commissioning is the switch, and an uncommissioned ES answers `reliable_submit_unavailable`.",
+	"- The keyed request names its installation in `reliable_submit.installation`, the identifier the producer declaration publishes. A key that names another installation answers `submit_key_expired`, so a key sent before a store loss or restore cannot run again after it.",
+	"- The keyed request and the producer declaration's `reliable_submit` sub-contract name their format and contract in `schema` objects ([naming rules](../system_overview/naming.md) section 5). The request carries `\"schema\": {\"name\": \"execution-substrate.reliable-submit-request\", \"version\": \"v1\"}` at its top level and `\"schema\": {\"name\": \"execution-substrate.reliable-submit\", \"version\": \"v1\"}` inside `reliable_submit`; the declaration's sub-contract names the same contract the same way. The request's `invocation` names its own format in a `schema` object too, whose `version` is `\"v1\"`; the name of that format is still open (section 17). Section 13's private request shape names the three in other fields. The change that wires the keyed path into the public route moves all three into these objects, so the public route never accepts those fields. The unkeyed request keeps its own fields until the review of [naming rules](../system_overview/naming.md) section 8.",
+	"- Configuration keys: `reliable_submit.state_dir`, the separate ES-owned state path of the persistence ADR section 12, and `reliable_submit.retention_days`.",
+	"- Every new run records its submitter, and status, logs, result and cancel answer only that caller. The run-submitter change owns that contract.",
+	"- The first native target is the Remote Alpha host (Ubuntu 24.04, linux/amd64) instead of supported-local arm64.",
+}
+
 // reliableSubmitWiringSelectionRequired lists the sentences of section 18 of
 // the submit and recovery document that carry a safety or owner decision of
-// the reliable-submit wiring program. Each must appear exactly once in the
-// section.
+// the reliable-submit wiring program, outside the subsection that
+// submitDeclarationText holds. Each must appear exactly once in the section.
 var reliableSubmitWiringSelectionRequired = []string{
 	"Status: selection only.",
 	"The reliable-submit wiring program selects the public keyed path below (owner decisions of 2026-12-10).",
@@ -51,21 +87,6 @@ var reliableSubmitWiringSelectionRequired = []string{
 	"A refusal that stores nothing speaks for that delivery only.",
 	"ES reads a stored claim before it judges a request again, so a caller that sends one delivery of a key at a time gets the key's stored outcome on every resend;",
 	"a caller that sends the same key concurrently waits for every answer before it uses a new key.",
-	"The producer declaration's `reliable_submit` sub-contract says `enabled` only while the installation is commissioned and gives `disabled_reason` otherwise.",
-	"Its one recovery mode is `resend`; there is no query route.",
-	"There is no enable configuration key: commissioning is the switch, and an uncommissioned ES answers `reliable_submit_unavailable`.",
-	"The keyed request names its installation in `reliable_submit.installation`, the identifier the producer declaration publishes.",
-	"A key that names another installation answers `submit_key_expired`, so a key sent before a store loss or restore cannot run again after it.",
-	"The keyed request and the producer declaration's `reliable_submit` sub-contract name their format and contract in `schema` objects ([naming rules](../system_overview/naming.md) section 5).",
-	"The request carries `\"schema\": {\"name\": \"execution-substrate.reliable-submit-request\", \"version\": \"v1\"}` at its top level and `\"schema\": {\"name\": \"execution-substrate.reliable-submit\", \"version\": \"v1\"}` inside `reliable_submit`; the declaration's sub-contract names the same contract the same way.",
-	"The request's `invocation` names its own format in a `schema` object too, whose `version` is `\"v1\"`; the name of that format is still open (section 17).",
-	"Section 13's private request shape names the three in other fields.",
-	"The change that wires the keyed path into the public route moves all three into these objects, so the public route never accepts those fields.",
-	"The unkeyed request keeps its own fields until the review of [naming rules](../system_overview/naming.md) section 8.",
-	"Configuration keys: `reliable_submit.state_dir`, the separate ES-owned state path of the persistence ADR section 12, and `reliable_submit.retention_days`.",
-	"Every new run records its submitter, and status, logs, result and cancel answer only that caller.",
-	"The run-submitter change owns that contract.",
-	"The first native target is the Remote Alpha host (Ubuntu 24.04, linux/amd64) instead of supported-local arm64.",
 	"Claim and tombstone caps are configured; the proof's four claims do not carry over.",
 	"How the caps are set and the default retention window are still open (section 17).",
 	"A claim older than the retention window whose outcome can no longer change (accepted, rejected, or ambiguous) becomes a tombstone that holds the caller and key references, the intent commitment, the `run_id` and the outcome class; its custody objects are deleted.",
@@ -132,6 +153,9 @@ var reliableSubmitWiringSelectionForbidden = []string{
 }
 
 func reliableSubmitWiringSelectionRule(section string) bool {
+	if strings.Count(section, strings.Join(submitDeclarationText, " ")+" ### Retention") != 1 {
+		return false
+	}
 	for _, s := range reliableSubmitWiringSelectionRequired {
 		if strings.Count(section, s) != 1 {
 			return false
@@ -301,10 +325,6 @@ var reliableSubmitWiringAlignment = []struct {
 			"section 18 adds `installation`, the installation identifier the producer declaration publishes (not implemented yet).",
 			"Section 18 also moves the request schema identifier, the nested contract and the invocation's `schema_version` into `schema` objects, in the change that wires the keyed path into the public route (not implemented yet).",
 			"The later declaration should use a `schema` object that names the reliable-submit contract (section 18), `enabled`, `disabled_reason` when disabled, request and response schema identifiers in that object's form, required discriminator,",
-			"- how the claim and tombstone caps are set, and the default retention window, whose floor is not open:",
-			"- the fields of the 202 answer's receipt;",
-			"- the name of the keyed request's invocation format (section 18);",
-			"- whether the keyed 202 answer carries the run's authority handoff;",
 			"| Public only through bounded `run.authority` in the keyed 202 answer (section 18) or `authority_handoff` in the unkeyed submit and status answers, when selected |",
 			"section 18 selects the HTTP status codes, the error codes and some of the public JSON field names, and keeps the existing route.",
 			"Provably not accepted after assignment retains the assigned `RunRef` internally.",
@@ -314,7 +334,6 @@ var reliableSubmitWiringAlignment = []struct {
 			"- retention and expiry decision (made: section 18, except the default window and how the caps are set);",
 			"Section 18 selects the retention rule, tombstones and garbage collection of custody objects for the keyed path; the default retention window, how the caps are set, and archival remain open.",
 			"Section 18 selects the public outcome and error vocabulary and the HTTP/public outcome mapping.",
-			"TTL, tombstone and garbage collection (except the default retention window and how the caps are set, below)",
 		},
 		forbidden: []string{
 			"Recovery-by-key or query-route shape remains open",
@@ -422,6 +441,11 @@ func reliableSubmitWiringSelection(t *testing.T) string {
 	return compactDocSection(t, mustRead(t, submitRecoveryDoc), "## 18. Selected Public Wiring", "")
 }
 
+func submitOpenSeams(t *testing.T) string {
+	t.Helper()
+	return compactDocSection(t, mustRead(t, submitRecoveryDoc), "## 17. Open Seams", "## 18. Selected Public Wiring")
+}
+
 func reliableSubmitWiringHandoffAnswers(t *testing.T) string {
 	t.Helper()
 	return compactDocSection(t, mustRead(t, operationalHandoffOwnerDoc), "## 8. Capacity, disposal and later gates", "## 9. Future integrated proof and bounded path map")
@@ -435,6 +459,9 @@ func TestReliableSubmitWiringSelectionDocsContract(t *testing.T) {
 		}
 	}
 	assertContainsNone(t, "section 18 weakened wording", selection, reliableSubmitWiringSelectionForbidden...)
+	assertDocTextIs(t, "section 18's declaration, request and configuration", "submitDeclarationText",
+		compactDocSection(t, mustRead(t, submitRecoveryDoc), "### Declaration, request and configuration", "### Retention"), submitDeclarationText)
+	assertDocTextIs(t, "section 17", "submitOpenSeamsText", submitOpenSeams(t), submitOpenSeamsText)
 
 	answers := reliableSubmitWiringHandoffAnswers(t)
 	for _, s := range reliableSubmitWiringHandoffRequired {
@@ -582,6 +609,12 @@ func TestReliableSubmitWiringSelectionRejectsUnsafeMutants(t *testing.T) {
 		{"SchemaReopened", "The fields of the receipt are still open (section 17).", "The field that carries the response schema identifier is open too. The fields of the receipt are still open (section 17)."},
 		{"ConfigKeysDropped", "and `reliable_submit.retention_days`.", "and no retention key."},
 		{"ReobserveOnlyAfterACL", "After a lost, failed or inconclusive registration answer", "After a Nomad 401 or 403 answer"},
+		// Each adds a sentence and leaves the required and forbidden ones
+		// alone, so only the word-for-word subsection refuses it.
+		{"PrivateShapeMeanwhile", "naming.md) section 8.", "naming.md) section 8. Until then a caller may also send the private shape."},
+		{"InvocationFormatNamed", "so the public route never accepts those fields.", "so the public route never accepts those fields. The invocation format is `execution-substrate.artifact-invocation`."},
+		{"InvocationOldFieldAccepted", "naming.md) section 8.", "naming.md) section 8. Until the review, the public route also accepts the invocation's old field."},
+		{"UnkeyedInvocationMovesToo", "naming.md) section 8.", "naming.md) section 8. The unkeyed request's `invocation` moves in the same change."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if strings.Count(selection, tc.from) != 1 {
@@ -589,6 +622,26 @@ func TestReliableSubmitWiringSelectionRejectsUnsafeMutants(t *testing.T) {
 			}
 			if reliableSubmitWiringSelectionRule(strings.Replace(selection, tc.from, tc.to, 1)) {
 				t.Fatal("unsafe section 18 mutation survived")
+			}
+		})
+	}
+
+	openSeams := submitOpenSeams(t)
+	if difference := docTextDifference(openSeams, submitOpenSeamsText); difference != "" {
+		t.Fatalf("real section 17 fails its own rule: %s", difference)
+	}
+	for _, tc := range []struct{ name, from, to string }{
+		{"AnswerFormatOpen", "- the fields of the 202 answer's receipt;", "- the fields of the 202 answer's receipt; - the field that names the 202 answer's format;"},
+		{"RequestFormatFieldOpen", "- the name of the keyed request's invocation format (section 18);", "- the name of the keyed request's invocation format (section 18); - the field that names the keyed request's format;"},
+		{"HandoffSettled", "- whether the keyed 202 answer carries the run's authority handoff; ", ""},
+		{"FloorOpen", ", whose floor is not open: the window must be longer than 24 hours,", ", whose floor is open too: the window is longer than 24 hours,"},
+	} {
+		t.Run("OpenSeams"+tc.name, func(t *testing.T) {
+			if strings.Count(openSeams, tc.from) != 1 {
+				t.Fatalf("mutation anchor count %d", strings.Count(openSeams, tc.from))
+			}
+			if docTextDifference(strings.Replace(openSeams, tc.from, tc.to, 1), submitOpenSeamsText) == "" {
+				t.Fatal("unsafe section 17 mutation survived")
 			}
 		})
 	}
