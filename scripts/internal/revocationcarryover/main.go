@@ -794,7 +794,9 @@ func checkRecord(digest string, entry arsindex.Entry, blobs *arsstore.Filesystem
 
 	switch artifactEvidence.Claims.SchemaVersion {
 	case evidence.Version:
-		if err := evidence.Verify(artifactEvidence, key.keyID, key.algorithm, key.publicKey); err != nil {
+		// A record sealed before AGS signed statements is the key's as well,
+		// and a revocation of it must not get lost.
+		if err := evidence.Verify(artifactEvidence, key.keyID, key.algorithm, key.publicKey); err != nil && !errors.Is(err, evidence.ErrRetiredSeal) {
 			return recordResult{}, fmt.Errorf("evidence %s: %v", discovery.Evidence.Digest, err)
 		}
 		// Verify checked that digest is the v2 digest of these inputs, so
@@ -899,6 +901,8 @@ func v1CanonicalBytes(claims evidence.Claims, v1Digest, v2Digest, publisher stri
 }
 
 // verifySeal makes the checks evidence.Verify makes, on given canonical bytes.
+// AGS sealed schema v1 records over the record itself, before it signed
+// statements about them.
 func verifySeal(seal evidence.Seal, canonical []byte, key verifier) error {
 	if strings.TrimSpace(seal.KeyID) != key.keyID {
 		return fmt.Errorf("sealed with key %q, not the registry's AGS key %q", strings.TrimSpace(seal.KeyID), key.keyID)
