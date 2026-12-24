@@ -34,6 +34,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -52,6 +53,9 @@ type vaultHost struct {
 	key      string // the unseal key that init showed last
 	// prefix goes before the command that runs the tool.
 	prefix []string
+	// oneWindow makes the tool print to its terminal, as in an operator's
+	// window. Then terminal in vaultSetupRun has everything, and output nothing.
+	oneWindow bool
 }
 
 // vaultSetupRun is what one run of the tool did.
@@ -92,7 +96,7 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 	}
 	h := &vaultHost{folder: t.TempDir(), accounts: map[string]string{"vault": current.Username, "ags": current.Username, "egs": current.Username, "es": current.Username}}
 	if os.Geteuid() == 0 {
-		h.accounts = map[string]string{"vault": "nobody", "ags": "daemon", "egs": "bin", "es": "sys"}
+		h.accounts = map[string]string{"vault": "news", "ags": "daemon", "egs": "bin", "es": "sys"}
 		// The other accounts have to reach the folder.
 		for above := h.folder; above != filepath.Dir(os.TempDir()) && above != "/"; above = filepath.Dir(above) {
 			if info, err := os.Stat(above); err != nil || info.Mode().Perm()&0o011 != 0o011 {
@@ -141,7 +145,7 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 	command := binary + " server -config=/etc/vault.d/vault.hcl"
 	h.writeUnit(t, map[string]any{
 		"installed": true, "enabled": false, "pid": 0, "user": h.accounts["vault"], "dropin": h.layout["dropin"],
-		"package_exec": command, "exec": command, "override_exec": "",
+		"package_exec": command, "exec": command, "override_exec": "", "started": "", "settings": map[string]string{}, "override_settings": map[string]string{},
 	})
 	return h
 }
@@ -213,8 +217,12 @@ func (h *vaultHost) command(t *testing.T, layout map[string]any, answers any, ar
 	if err != nil {
 		t.Fatal(err)
 	}
+	output := h.path("run/output")
+	if h.oneWindow {
+		output = ""
+	}
 	line := append(slices.Clone(h.prefix), "/usr/bin/python3", "-I", filepath.Join(executionSubstrateRepoRoot, "testdata/vault_setup/terminal.py"),
-		h.path("tool/internal/vault_setup.py"), string(layoutJSON), string(answersJSON), h.path("run/output"))
+		h.path("tool/internal/vault_setup.py"), string(layoutJSON), string(answersJSON), output)
 	line = append(line, arguments...)
 	command := exec.Command(line[0], line[1:]...)
 	command.Dir = h.folder
@@ -258,7 +266,10 @@ func (h *vaultHost) runWith(t *testing.T, changes map[string]any, action string,
 	if err := json.Unmarshal(out, &result); err != nil {
 		t.Fatal(err)
 	}
-	run := vaultSetupRun{code: result.Code, output: string(h.read(t, "run/output")), terminal: result.Terminal}
+	run := vaultSetupRun{code: result.Code, terminal: result.Terminal}
+	if !h.oneWindow {
+		run.output = string(h.read(t, "run/output"))
+	}
 	if result.Problem != "" {
 		t.Fatalf("%s: %s\nterminal:\n%s\noutput:\n%s", action, result.Problem, result.Terminal, run.output)
 	}
@@ -331,6 +342,7 @@ func (h *vaultHost) root(t *testing.T) *vaultRoot {
 	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}}
 	t.Cleanup(transport.CloseIdleConnections)
 	r := &vaultRoot{address: fmt.Sprintf("https://127.0.0.1:%d", h.layout["port"]), client: &http.Client{Timeout: 30 * time.Second, Transport: transport}}
+	r.call(t, http.MethodDelete, "sys/generate-root/attempt", nil)
 	attempt := r.call(t, http.MethodPut, "sys/generate-root/attempt", map[string]any{})
 	answer := r.call(t, http.MethodPut, "sys/generate-root/update", map[string]any{"key": h.key, "nonce": attempt["nonce"]})
 	mixed, err := base64.RawStdEncoding.DecodeString(answer["encoded_token"].(string))
@@ -395,6 +407,27 @@ func (h *vaultHost) rights(t *testing.T) string {
 		}
 		delete(role, "certificate")
 		found = append(found, role, r.call(t, http.MethodGet, "sys/policies/acl/"+service, nil)["data"])
+	}
+	text, err := json.MarshalIndent(found, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(text)
+}
+
+// inside is what Vault holds: roles, policies, signing keys, engines, audit
+// logs and the names of secrets.
+func (h *vaultHost) inside(t *testing.T) string {
+	t.Helper()
+	r := h.root(t)
+	found := map[string]any{"secrets": r.names(t, "secrets/metadata")}
+	for _, path := range []string{"sys/audit", "sys/auth", "sys/mounts", "auth/cert/certs/ags", "auth/cert/certs/egs", "auth/cert/certs/es"} {
+		found[path] = r.call(t, http.MethodGet, path, nil)["data"]
+	}
+	for _, folder := range []string{"sys/policies/acl", "transit/keys"} {
+		for _, name := range r.names(t, folder) {
+			found[folder+"/"+name] = r.call(t, http.MethodGet, folder+"/"+name, nil)["data"]
+		}
 	}
 	text, err := json.MarshalIndent(found, "", " ")
 	if err != nil {
@@ -594,9 +627,10 @@ func TestVaultSetupFromEmpty(t *testing.T) {
 		config := h.path("etc/vault/vault.hcl")
 		command, _, _ := strings.Cut(h.unit(t)["package_exec"].(string), " ")
 		want := "# Written by scripts/vault_setup.sh.\n[Unit]\nConditionFileNotEmpty=\nConditionFileNotEmpty=" + config +
-			"\n\n[Service]\nEnvironmentFile=\nExecStart=\nExecStart=" + command + " server -config=" + config + "\nMemorySwapMax=0\n"
-		if got := string(h.read(t, "etc/systemd/vault.service.d/50-execution-substrate.conf")); got != want {
-			t.Errorf("the drop-in is\n%s\nand not\n%s", got, want)
+			"\n\n[Service]\nEnvironmentFile=\nExecStart=\nExecStart=" + command + " server -config=" + config + "\nLimitCORE=0\nMemorySwapMax=0\n"
+		text := string(h.read(t, dropin))
+		if got, log, _ := strings.Cut(text, "# journald "); got != want || !strings.HasSuffix(log, "\nLogRateLimitIntervalSec=1s\nLogRateLimitBurst=1000000\n") {
+			t.Errorf("the drop-in is\n%s\nand does not start with\n%s", text, want)
 		}
 	})
 
@@ -722,7 +756,7 @@ func TestVaultSetupFromEmpty(t *testing.T) {
 
 	t.Run("a restart seals it", func(t *testing.T) {
 		h.systemctl(t, "stop")
-		h.run(t, "check").requireFailure(t, "Vault is open: Vault does not answer")
+		h.run(t, "check").requireFailure(t, "Vault runs as this script set it up: vault.service does not run: run unseal", "Vault is open: Vault does not answer")
 		h.systemctl(t, "start")
 		waitForSealedVault(t, h)
 		sealed := h.run(t, "check")
@@ -755,7 +789,12 @@ func TestVaultSetupFromEmpty(t *testing.T) {
 
 	t.Run("init again makes another Vault and keeps the data of this one", func(t *testing.T) {
 		oldFolder, oldKey, oldConfig, oldSettings := h.dataFolder(t), h.key, h.read(t, "etc/vault/vault.hcl"), h.settings(t, "ags")
-		h.init(t)
+		again := h.init(t)
+		for _, service := range []string{"ags", "egs", "es"} {
+			if !strings.Contains(again.output, "restart "+service+" if it runs") {
+				t.Errorf("nothing says that %s has to be restarted:\n%s", service, again.output)
+			}
+		}
 		if h.key == oldKey || h.dataFolder(t) == oldFolder || h.settings(t, "ags").SigningKeys[0] == oldSettings.SigningKeys[0] {
 			t.Error("the new Vault has something of the old one")
 		}
@@ -765,6 +804,23 @@ func TestVaultSetupFromEmpty(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(oldFolder, "vault.db")); err != nil {
 			t.Errorf("the old data: %v", err)
+		}
+
+		// The way back, as in step 9 of the runbook.
+		h.write(t, "etc/vault/vault.hcl", saved)
+		for _, service := range []string{"ags", "egs", "es"} {
+			if err := os.Remove(h.path("etc/secret-store/" + service + ".json")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.systemctl(t, "stop")
+		h.systemctl(t, "start")
+		waitForSealedVault(t, h)
+		h.key = oldKey
+		back := h.configure(t)
+		back.requireGood(t)
+		if h.dataFolder(t) != oldFolder || h.settings(t, "ags").SigningKeys[0] != oldSettings.SigningKeys[0] || !strings.Contains(back.output, "ags.json is missing or damaged, so nothing shows that Vault still has the same keys. Compare") {
+			t.Errorf("this is not the Vault from before:\n%s", back.output)
 		}
 	})
 }
@@ -822,8 +878,8 @@ func TestVaultSetupInitGoesBack(t *testing.T) {
 	if strings.Contains(first.output, "runs again") {
 		t.Errorf("no Vault ran before, and init started one:\n%s", first.output)
 	}
-	if h.unit(t)["exec"] != h.unit(t)["package_exec"] {
-		t.Errorf("the unit still starts %v", h.unit(t)["exec"])
+	if h.unit(t)["exec"] != h.unit(t)["package_exec"] || h.unit(t)["enabled"] != false {
+		t.Errorf("the unit still starts %v, or with the host", h.unit(t)["exec"])
 	}
 	for path := range state() {
 		if strings.HasPrefix(path, h.path("var")) || strings.Contains(path, "vault.hcl") || strings.HasSuffix(path, ".conf") {
@@ -832,8 +888,38 @@ func TestVaultSetupInitGoesBack(t *testing.T) {
 	}
 	h.systemctl(t, "stop") // a second stop shows that nothing hangs
 
+	// A lost connection takes the terminal away, and what the tool prints has
+	// nowhere to go. Signals can come at any time too, also while it goes back.
+	files := state()
+	const show, typeBack = "when it is saved. ", "paste it here (not shown): "
+	signals := "! kill -HUP $TOOL; kill -TERM $TOOL; kill -INT $TOOL"
+	h.oneWindow = true
+	for name, answers := range map[string][][2]string{
+		"terminal lost while the key is shown":    {vaultInitAnswers[0], {show, "HANG UP"}},
+		"terminal lost while the key is asked":    {vaultInitAnswers[0], vaultInitAnswers[1], {typeBack, "HANG UP"}},
+		"signals while the key is shown":          {vaultInitAnswers[0], {show, signals}},
+		"signals while it goes back":              {vaultInitAnswers[0], {show, stop}, {"going back to how it was before", signals}},
+		"terminal lost while it goes back":        {vaultInitAnswers[0], {show, stop}, {"going back to how it was before", "HANG UP"}},
+		"the end of the input, which is Ctrl-D":   {vaultInitAnswers[0], {show, "\x04"}},
+		"another key, and then the terminal lost": {vaultInitAnswers[0], vaultInitAnswers[1], {typeBack, "no key\n"}, {show, "HANG UP"}},
+	} {
+		if run := h.run(t, "init", answers...); run.code != 1 {
+			t.Errorf("%s: exit status %d\n%s", name, run.code, run.terminal)
+		}
+		if unit := h.unit(t); !maps.Equal(files, state()) || unit["exec"] != unit["package_exec"] || unit["enabled"] != false {
+			t.Errorf("%s: something of the new Vault stayed: %v, %v", name, unit, slices.Collect(maps.Keys(state())))
+		}
+		if folders, err := os.ReadDir(h.path("var/vault")); err != nil || len(folders) != 0 {
+			t.Errorf("%s: data folders: %v, %v", name, folders, err)
+		}
+		if connection, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", h.layout["port"])); err == nil {
+			connection.Close()
+			t.Errorf("%s: the new Vault still runs", name)
+		}
+	}
+	h.oneWindow = false
+
 	h.init(t)
-	const dropin = "etc/systemd/vault.service.d/50-execution-substrate.conf"
 	changed := append([]byte("# changed by hand\n"), h.read(t, dropin)...)
 	h.write(t, dropin, changed)
 	key, config, unit := h.key, h.read(t, "etc/vault/vault.hcl"), h.unit(t)["exec"]
@@ -858,7 +944,87 @@ func TestVaultSetupInitGoesBack(t *testing.T) {
 		t.Errorf("data folders: %v, %v", folders, err)
 	}
 	waitForSealedVault(t, h)
-	h.run(t, "configure", [2]string{"paste): ", h.key + "\n"}).requireGood(t)
+	h.configure(t).requireGood(t)
+
+	// What can be seen before Vault is stopped does not stop it.
+	process := h.unit(t)["pid"]
+	h.overrideSettings(t, map[string]string{"LimitCORE": "infinity"})
+	run = h.run(t, "init", vaultInitAnswers[0])
+	run.requireFailure(t, "vault setup: vault.service does not start as "+h.path(dropin)+" says: another file in "+filepath.Dir(h.path(dropin))+" changes LimitCORE")
+	if !strings.Contains(run.output, "the Vault from before was not stopped. check now asks for configure") || h.unit(t)["pid"] != process {
+		t.Errorf("init stopped the running Vault:\n%s", run.output)
+	}
+	h.overrideSettings(t, nil)
+	h.run(t, "check").requireFailure(t, "Vault runs as this script set it up: it was started before "+h.path("etc/vault/vault.hcl")+" was changed: run configure")
+	h.configure(t).requireGood(t)
+
+	// Where going back fails, the first error is still said, and what is left.
+	broken := h.path("systemd/broken")
+	run = h.run(t, "init", vaultInitAnswers[0], [2]string{show, "! touch " + broken}, [2]string{"", stop})
+	if err := os.Remove(broken); err != nil {
+		t.Fatal(err)
+	}
+	run.requireFailure(t, "vault setup: stopped by SIGINT", "[fail] going back did not work, look at vault.service: systemctl.py daemon-reload failed: the stand-in for systemctl is broken")
+	saved, err := filepath.Glob(h.path("etc/vault/vault.hcl.before-data-*"))
+	if err != nil || len(saved) != 1 || !strings.Contains(run.output, "the configuration of the Vault from before is in "+saved[0]+"\n") {
+		t.Errorf("%v, %v:\n%s", saved, err, run.output)
+	}
+}
+
+// overrideSettings is another drop-in, which systemd reads after the tool's.
+func (h *vaultHost) overrideSettings(t *testing.T, settings map[string]string) {
+	t.Helper()
+	unit := h.unit(t)
+	unit["override_settings"] = settings
+	h.writeUnit(t, unit)
+	h.systemctl(t, "daemon-reload")
+}
+
+const dropin = "etc/systemd/vault.service.d/50-execution-substrate.conf"
+
+// vaultDamage is something that check should find and configure repair.
+type vaultDamage struct {
+	name   string
+	breaks func(t *testing.T, r *vaultRoot)
+	// wanted is what check says. It is empty for what only somebody with a
+	// root token can see: there check passes, and configure repairs it.
+	wanted string
+	// repair is what configure says about it.
+	repair string
+}
+
+func setPolicy(service, text string) func(*testing.T, *vaultRoot) {
+	return func(t *testing.T, r *vaultRoot) {
+		r.call(t, http.MethodPut, "sys/policies/acl/"+service, map[string]any{"policy": text})
+	}
+}
+
+func (h *vaultHost) findAndRepair(t *testing.T, damage vaultDamage) {
+	t.Run(damage.name, func(t *testing.T) {
+		rights, settings := h.rights(t), string(h.read(t, "etc/secret-store/ags.json"))
+		damage.breaks(t, h.root(t))
+		inside := h.inside(t)
+		broken := h.run(t, "check")
+		if damage.wanted == "" {
+			broken.requireGood(t)
+		} else {
+			broken.requireFailure(t, damage.wanted)
+		}
+		if after := h.inside(t); after != inside {
+			t.Errorf("check changed something in Vault:\n%s\nand before\n%s", after, inside)
+		}
+		repaired := h.configure(t)
+		repaired.requireGood(t)
+		if !strings.Contains(repaired.output, damage.repair) {
+			t.Errorf("configure did not say %q:\n%s", damage.repair, repaired.output)
+		}
+		if after := string(h.read(t, "etc/secret-store/ags.json")); after != settings {
+			t.Errorf("the settings of ags are\n%s\nand were\n%s", after, settings)
+		}
+		if after := h.rights(t); after != rights {
+			t.Errorf("the rights are\n%s\nand were\n%s", after, rights)
+		}
+	})
 }
 
 // check says what is wrong, and configure puts it right.
@@ -866,11 +1032,6 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 	t.Parallel()
 	h := newVaultHost(t)
 	h.init(t)
-	policy := func(service, text string) func(*testing.T, *vaultRoot) {
-		return func(t *testing.T, r *vaultRoot) {
-			r.call(t, http.MethodPut, "sys/policies/acl/"+service, map[string]any{"policy": text})
-		}
-	}
 	role := func(service string, change func(role map[string]any)) func(*testing.T, *vaultRoot) {
 		return func(t *testing.T, r *vaultRoot) {
 			found := r.call(t, http.MethodGet, "auth/cert/certs/"+service, nil)["data"].(map[string]any)
@@ -881,131 +1042,203 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 	file := func(change func(t *testing.T)) func(*testing.T, *vaultRoot) {
 		return func(t *testing.T, _ *vaultRoot) { change(t) }
 	}
-	for _, test := range []struct {
-		name   string
-		breaks func(t *testing.T, r *vaultRoot)
-		// wanted is what check says. It is empty for what only somebody with
-		// a root token can see: there check passes, and configure repairs it.
-		wanted string
-	}{
-		{"ags signs with every key", policy("ags", `path "transit/sign/*" { capabilities = ["update"] }`),
-			"ags can do in Vault what it should, and no more: sign with egs-signing-1: HTTP 200, not 403"},
-		{"es reads every service's secrets", policy("es", `path "secrets/data/*" { capabilities = ["read"] }`),
-			"es can do in Vault what it should, and no more: read a secret of ags: HTTP 404, not 403; read a secret of egs: HTTP 404, not 403"},
-		{"es lists the audit logs", policy("es", `path "secrets/data/es/*" { capabilities = ["read"] }`+"\n"+`path "sys/audit" { capabilities = ["read", "sudo"] }`),
-			"es can do in Vault what it should, and no more: list the audit logs: HTTP 200, not 403"},
-		{"egs may do nothing", policy("egs", `path "nothing" { capabilities = ["read"] }`),
-			"sign with egs-signing-1: HTTP 403, not 200; the signature of egs-signing-1 does not fit the public key in"},
+	damages := []vaultDamage{
+		{"ags signs with every key", setPolicy("ags", `path "transit/sign/*" { capabilities = ["update"] }`),
+			"ags can do its work in Vault, and nothing else that was tried: sign with egs-signing-1: HTTP 200, not 403", "policy ags written"},
+		{"es reads every service's secrets", setPolicy("es", `path "secrets/data/*" { capabilities = ["read"] }`),
+			"es can do its work in Vault, and nothing else that was tried: read a secret of ags: HTTP 404, not 403; read a secret of egs: HTTP 404, not 403; read a secret of nobody: HTTP 404, not 403", "policy es written"},
+		{"es lists the audit logs", setPolicy("es", `path "secrets/data/es/*" { capabilities = ["read"] }`+"\n"+`path "sys/audit" { capabilities = ["read", "sudo"] }`),
+			"es can do its work in Vault, and nothing else that was tried: list the audit logs: HTTP 200, not 403", "policy es written"},
+		{"egs may do nothing", setPolicy("egs", `path "nothing" { capabilities = ["read"] }`),
+			"sign with egs-signing-1: HTTP 403, not 200; the signature of egs-signing-1 does not fit the public key in", "policy egs written"},
 		{"the role of ags takes the certificate of es", role("ags", func(role map[string]any) {
 			role["certificate"] = string(h.read(t, "etc/secret-store/es-ca.pem"))
 			role["allowed_uri_sans"] = []string{"spiffe://execution.internal/secret-store-login/*"}
-		}), "es can do in Vault what it should, and no more: log in as ags: HTTP 200, not 400 or 403"},
+		}), "es can do its work in Vault, and nothing else that was tried: log in as ags: HTTP 200, not 400 or 403", "role ags written"},
 		{"the role of es gives the default policy too", role("es", func(role map[string]any) { role["token_no_default_policy"] = false }),
-			"es can do in Vault what it should, and no more: its login gives the policies default, es, not only es; look at its own token: HTTP 200, not 403"},
+			"es can do its work in Vault, and nothing else that was tried: its login gives the policies default, es, not only es; look at its own token: HTTP 200, not 403", "role es written"},
 		{"the role of es gives a policy that nobody made", role("es", func(role map[string]any) { role["token_policies"] = []string{"es", "operator"} }),
-			"es can do in Vault what it should, and no more: its login gives the policies es, operator, not only es"},
+			"es can do its work in Vault, and nothing else that was tried: its login gives the policies es, operator, not only es", "role es written"},
 		{"the role of es gives no policy", role("es", func(role map[string]any) { role["token_policies"] = []string{} }),
-			"es can do in Vault what it should, and no more: its login gives the policies (none), not only es; read a secret of es: HTTP 403, not 404"},
+			"es can do its work in Vault, and nothing else that was tried: its login gives the policies (none), not only es; read a secret of es: HTTP 403, not 404", "role es written"},
 		{"the role of es has lost its certificate", role("es", func(role map[string]any) {
 			role["certificate"] = string(h.read(t, "etc/secret-store/ags-ca.pem"))
-		}), "es can use Vault, as the user " + h.accounts["es"] + ": Vault refused the login with HTTP 400: run this script's action configure"},
+		}), "es can use Vault, as the user " + h.accounts["es"] + ": Vault refused the login with HTTP 400: run this script's action configure", "role es written"},
 		{"the tokens of es live for a day", role("es", func(role map[string]any) { role["token_ttl"], role["token_max_ttl"] = 86400, 86400 }),
-			"es can do in Vault what it should, and no more: its login gives a batch token for 86400 seconds, not a batch token for 60"},
+			"es can do its work in Vault, and nothing else that was tried: its login gives a batch token for 86400 seconds, not a batch token for 60", "role es written"},
 		{"Vault stores the tokens of es", role("es", func(role map[string]any) { role["token_type"] = "service" }),
-			"es can do in Vault what it should, and no more: its login gives a service token for 60 seconds, not a batch token for 60"},
-		{"es may log in from everywhere", role("es", func(role map[string]any) { role["token_bound_cidrs"] = nil }), ""},
-		{"es has to have a common name", role("es", func(role map[string]any) { role["allowed_common_names"] = []string{"secret store login es"} }), ""},
+			"es can do its work in Vault, and nothing else that was tried: its login gives a service token for 60 seconds, not a batch token for 60", "role es written"},
+		{"es may log in from everywhere", role("es", func(role map[string]any) { role["token_bound_cidrs"] = nil }), "", "role es written"},
+		{"es has to have a common name", role("es", func(role map[string]any) { role["allowed_common_names"] = []string{"secret store login es"} }), "", "role es written"},
 		{"no audit log", func(t *testing.T, r *vaultRoot) { r.call(t, http.MethodDelete, "sys/audit/stdout", nil) },
-			"the audit log is written: the journal of vault.service has no line for a login of this check: run configure"},
+			"the audit log is written, without tokens: the journal of vault.service has no line for a login of this check: run configure", "audit log stdout added"},
 		{"the key of another certificate", file(func(t *testing.T) {
 			h.write(t, "etc/secret-store/ags-key.pem", h.read(t, "etc/secret-store/es-key.pem"))
 		}),
-			"ags's login certificate: " + h.path("etc/secret-store/ags-key.pem") + " is not the key of " + h.path("etc/secret-store/ags.pem")},
+			"ags's login certificate: " + h.path("etc/secret-store/ags-key.pem") + " is not the key of " + h.path("etc/secret-store/ags.pem"), "restart ags if it runs"},
 		{"the certificate of another service", file(func(t *testing.T) {
 			for _, part := range []string{"-key.pem", ".pem", "-ca.pem"} {
 				h.write(t, "etc/secret-store/ags"+part, h.read(t, "etc/secret-store/es"+part))
 			}
-		}), "ags.pem does not name URI:spiffe://execution.internal/secret-store-login/ags"},
+		}), "ags.pem does not name URI:spiffe://execution.internal/secret-store-login/ags", "role ags written"},
 		{"a login certificate from another CA", file(func(t *testing.T) {
 			h.write(t, "etc/secret-store/egs-ca.pem", h.read(t, "etc/secret-store/es-ca.pem"))
-		}), "egs's login certificate: " + h.path("etc/secret-store/egs.pem") + " is not valid under " + h.path("etc/secret-store/egs-ca.pem")},
+		}), "egs's login certificate: " + h.path("etc/secret-store/egs.pem") + " is not valid under " + h.path("etc/secret-store/egs-ca.pem"), "restart egs if it runs"},
 		{"no login certificate", file(func(t *testing.T) {
 			if err := os.Remove(h.path("etc/secret-store/es.pem")); err != nil {
 				t.Fatal(err)
 			}
-		}), "es's login certificate: " + h.path("etc/secret-store/es.pem") + " is missing"},
-		{"another public key in the settings", file(func(t *testing.T) {
-			key := h.settings(t, "ags").SigningKeys[0].PublicKeyHex
-			h.replace(t, "etc/secret-store/ags.json", key, h.settings(t, "egs").SigningKeys[0].PublicKeyHex)
-		}), "the signature of ags-signing-1 does not fit the public key in " + h.path("etc/secret-store/ags.json")},
+		}), "es's login certificate: " + h.path("etc/secret-store/es.pem") + " is missing", "restart es if it runs"},
 		{"a private key that everybody can read", file(func(t *testing.T) {
 			if err := os.Chmod(h.path("etc/secret-store/ags-key.pem"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-		}), "ags's login certificate: " + h.path("etc/secret-store/ags-key.pem") + " has the mode 644, not 640"},
-		{"Vault's private key for root alone", file(func(t *testing.T) {
-			if err := os.Chmod(h.path("etc/vault/server-key.pem"), 0o600); err != nil {
+		}), "ags's login certificate: " + h.path("etc/secret-store/ags-key.pem") + " has the mode 644, not 640", "new certificate for secret store login ags"},
+		{"Vault's private key for everybody", file(func(t *testing.T) {
+			if err := os.Chmod(h.path("etc/vault/server-key.pem"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-		}), "Vault's certificate: " + h.path("etc/vault/server-key.pem") + " has the mode 600, not 640"},
+			// Somebody with this key could be asking for the unseal key.
+			h.run(t, "unseal").requireFailure(t, h.path("etc/vault/server-key.pem")+" has the mode 644, not 640: run this script's action configure")
+		}), "Vault's certificate: " + h.path("etc/vault/server-key.pem") + " has the mode 644, not 640", "restart es if it runs"},
 		{"no settings", file(func(t *testing.T) {
 			if err := os.Remove(h.path("etc/secret-store/egs.json")); err != nil {
 				t.Fatal(err)
 			}
-		}), "egs: " + h.path("etc/secret-store/egs.json") + " is missing: run configure"},
+		}), "egs's settings: " + h.path("etc/secret-store/egs.json") + " is missing or damaged: run configure",
+			h.path("etc/secret-store/egs.json") + " is missing or damaged, so nothing shows that Vault still has the same keys. Compare the public keys"},
 		{"another configuration", file(func(t *testing.T) { h.replace(t, "etc/vault/vault.hcl", "ui = false", "ui = true") }),
-			"Vault's configuration is as this script writes it: it was changed: run configure"},
-		{"started with another configuration", file(func(t *testing.T) {
-			h.replace(t, "etc/vault/vault.hcl", `enable_unauthenticated_access = ["generate-root"]`, "")
-			h.systemctl(t, "stop")
-			h.systemctl(t, "start")
-			waitForSealedVault(t, h)
-			h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
-		}), "Vault's configuration is as this script writes it: it was changed: run configure"},
+			"Vault's configuration is as this script writes it: it was changed: run configure", ""},
 		{"another drop-in", file(func(t *testing.T) {
-			h.replace(t, "etc/systemd/vault.service.d/50-execution-substrate.conf", "MemorySwapMax=0", "MemorySwapMax=infinity")
-		}), "Vault's service starts with the configuration of this script: it does not: run configure"},
+			h.replace(t, dropin, "MemorySwapMax=0", "MemorySwapMax=infinity")
+		}), "Vault runs as this script set it up: vault.service has other settings: run configure", ""},
 		{"systemd has not read the drop-in", file(func(t *testing.T) {
 			unit := h.unit(t)
 			unit["exec"] = unit["package_exec"]
 			h.writeUnit(t, unit)
-		}), "Vault's service starts with the configuration of this script: it does not: run configure"},
+		}), "Vault runs as this script set it up: vault.service has other settings: run configure", ""},
 		{"not started with the host", file(func(t *testing.T) {
 			unit := h.unit(t)
 			unit["enabled"] = false
 			h.writeUnit(t, unit)
-		}), "Vault's service starts with the configuration of this script: it does not: run configure"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			before := h.rights(t)
-			test.breaks(t, h.root(t))
-			broken := h.run(t, "check")
-			if test.wanted == "" {
-				broken.requireGood(t)
-			} else {
-				broken.requireFailure(t, test.wanted)
-			}
-			if test.name == "started with another configuration" {
-				h.configure(t).requireFailure(t, "vault setup: Vault makes no root token, because it was started with another configuration. Stop it with systemctl stop vault.service, then run")
-				h.systemctl(t, "stop")
-			}
-			repair := h.configure(t)
-			repair.requireGood(t)
-			if test.wanted == "" && !strings.Contains(repair.output, "role es written\n") {
-				t.Errorf("configure did not repair it:\n%s", repair.output)
-			}
-			if after := h.rights(t); after != before {
-				t.Errorf("the rights are\n%s\nand were\n%s", after, before)
+		}), "Vault runs as this script set it up: vault.service has other settings: run configure", ""},
+		{"started with a configuration that is gone", file(func(t *testing.T) {
+			config := h.read(t, "etc/vault/vault.hcl")
+			h.replace(t, "etc/vault/vault.hcl", `tls_min_version = "tls13"`, `tls_min_version = "tls12"`)
+			h.systemctl(t, "stop")
+			h.systemctl(t, "start")
+			waitForSealedVault(t, h)
+			h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
+			h.write(t, "etc/vault/vault.hcl", config)
+		}), "Vault runs as this script set it up: it was started before " + h.path("etc/vault/vault.hcl") + " was changed: run configure", ""},
+		{"an audit log that shows everything", func(t *testing.T, r *vaultRoot) {
+			r.call(t, http.MethodDelete, "sys/audit/stdout", nil)
+			r.call(t, http.MethodPut, "sys/audit/stdout", map[string]any{"type": "file", "options": map[string]string{"file_path": "stdout", "log_raw": "true"}})
+		}, "the audit log is written, without tokens: it shows tokens as plain text: run configure",
+			"audit log stdout had other settings. What the journal holds from before can have tokens and secrets as plain text"},
+		{"an audit log that goes nowhere", func(t *testing.T, r *vaultRoot) {
+			r.call(t, http.MethodDelete, "sys/audit/stdout", nil)
+			r.call(t, http.MethodPut, "sys/audit/stdout", map[string]any{"type": "file", "options": map[string]string{"file_path": "discard"}})
+		}, "the audit log is written, without tokens: the journal of vault.service has no line", "audit log stdout had other settings. "},
+		{"an audit log that shows the secrets", func(t *testing.T, r *vaultRoot) {
+			r.call(t, http.MethodPost, "sys/mounts/secrets/tune", map[string]any{"audit_non_hmac_response_keys": []string{"data"}})
+		}, "", "sys/mounts/secrets/ no longer shows fields in the audit log. What the journal holds from before can have"},
+		{"an audit log that shows what is signed", func(t *testing.T, r *vaultRoot) {
+			r.call(t, http.MethodPost, "sys/auth/cert/tune", map[string]any{"audit_non_hmac_request_keys": []string{"name"}})
+		}, "", "sys/auth/cert/ no longer shows fields in the audit log. "},
+		{"a signing key that Vault changes by itself", func(t *testing.T, r *vaultRoot) {
+			r.call(t, http.MethodPost, "transit/keys/ags-signing-1/config", map[string]any{"auto_rotate_period": "24h"})
+		}, "", "key ags-signing-1: Vault no longer changes it by itself, and nobody can delete it"},
+		{"a signing key that can be deleted", func(t *testing.T, r *vaultRoot) {
+			r.call(t, http.MethodPost, "transit/keys/egs-signing-1/config", map[string]any{"deletion_allowed": true})
+		}, "", "key egs-signing-1: Vault no longer changes it by itself, and nobody can delete it"},
+	}
+	for _, name := range []string{dropin, "etc/vault/vault.hcl", "etc/vault/server.pem", "etc/vault/server-key.pem"} {
+		// What is in it now can be right, while Vault still uses something else.
+		damages = append(damages, vaultDamage{"written again since the start: " + filepath.Base(name), file(func(t *testing.T) { h.write(t, name, h.read(t, name)) }),
+			"Vault runs as this script set it up: it was started before " + h.path(name) + " was changed: run configure", ""})
+	}
+	for _, damage := range damages {
+		h.findAndRepair(t, damage)
+	}
+
+	t.Run("nobody is asked for the key while others have Vault's own", func(t *testing.T) {
+		if err := os.Chmod(h.path("etc/vault/server-key.pem"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		old := h.path("etc/vault/server-key.pem.old")
+		h.write(t, "etc/vault/server-key.pem.old", h.read(t, "etc/vault/server-key.pem"))
+		defer os.Remove(old)
+		run := h.run(t, "configure", [2]string{"paste): ", "! ! cmp -s " + old + " " + h.path("etc/vault/server-key.pem")}, [2]string{"", h.key + "\n"})
+		run.requireGood(t)
+	})
+	t.Run("started with another configuration", func(t *testing.T) {
+		h.replace(t, "etc/vault/vault.hcl", `enable_unauthenticated_access = ["generate-root"]`, "")
+		h.systemctl(t, "stop")
+		h.systemctl(t, "start")
+		waitForSealedVault(t, h)
+		h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
+		h.run(t, "check").requireFailure(t, "Vault's configuration is as this script writes it: it was changed: run configure")
+		h.configure(t).requireFailure(t, "vault setup: Vault makes no root token, because it was started with another configuration. Stop it with systemctl stop vault.service, then run")
+		h.systemctl(t, "stop")
+		h.configure(t).requireGood(t)
+	})
+	if os.Geteuid() == 0 {
+		t.Run("a user in a group that is not theirs", func(t *testing.T) {
+			h.prefix = []string{"/usr/bin/env", "GROUP_MEMBER=" + h.accounts["egs"] + ":games"}
+			defer func() { h.prefix = nil }()
+			run := h.run(t, "check")
+			run.requireFailure(t, "egs's login certificate: the group of the user "+h.accounts["egs"]+" has other members, who can read what is meant for egs: games")
+			if strings.Count(run.output, "\n[fail] ") != 1 {
+				t.Errorf("more than that failed:\n%s", run.output)
 			}
 		})
-	}
-	if os.Geteuid() == 0 {
 		t.Run("a folder that only root can open", func(t *testing.T) {
 			if err := os.Chmod(h.path("etc"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			h.run(t, "check").requireFailure(t, "ags can use Vault, as the user "+h.accounts["ags"]+": ")
 		})
+	}
+}
+
+// check finds rights and settings that are wider or other than they should be,
+// and changes nothing while it tries them.
+func TestVaultSetupFindsOtherRightsAndSettings(t *testing.T) {
+	t.Parallel()
+	h := newVaultHost(t)
+	h.init(t)
+	var damages []vaultDamage
+	// Each of these is one more thing that es may do. check finds it by doing
+	// it, in a way that changes nothing.
+	for more, found := range map[string]string{
+		`path "transit/keys/+/config" { capabilities = ["update"] }`:                                  "change the settings of ags-signing-1: HTTP 200, not 403; change the settings of egs-signing-1: HTTP 200, not 403",
+		`path "transit/export/*" { capabilities = ["read"] }`:                                         "export ags-signing-1: HTTP 400, not 403; export egs-signing-1: HTTP 400, not 403",
+		`path "transit/backup/*" { capabilities = ["read"] }`:                                         "back ags-signing-1 up: HTTP 500, not 403; back egs-signing-1 up: HTTP 500, not 403",
+		`path "sys/policies/acl/*" { capabilities = ["create", "update"] }`:                           "write the policy ags: HTTP 400, not 403; write the policy egs: HTTP 400, not 403; write the policy es: HTTP 400, not 403",
+		`path "auth/cert/certs/*" { capabilities = ["create", "update"] }`:                            "write the role ags: HTTP 400, not 403; write the role egs: HTTP 400, not 403; write the role es: HTTP 400, not 403",
+		`path "secrets/data/es/*" { capabilities = ["create", "update"] }`:                            "write a secret of es: HTTP 400, not 403",
+		`path "secrets/data/no-such-service/*" { capabilities = ["read"] }`:                           "read a secret of nobody: HTTP 404, not 403",
+		`path "secrets/metadata/*" { capabilities = ["list"] }`:                                       "list the secrets: HTTP 404, not 403",
+		`path "*" { capabilities = ["create", "read", "update", "delete", "list", "patch", "sudo"] }`: "sign with ags-signing-1: HTTP 200, not 403; change",
+	} {
+		name, _, _ := strings.Cut(strings.TrimPrefix(more, "path "), " {")
+		damages = append(damages, vaultDamage{"es may use " + name, setPolicy("es", `path "secrets/data/es/*" { capabilities = ["read"] }`+"\n"+more),
+			"es can do its work in Vault, and nothing else that was tried: " + found, "policy es written"})
+	}
+	// check reads the settings, and configure writes them again.
+	settings := string(h.read(t, "etc/secret-store/ags.json"))
+	for name, text := range map[string]string{
+		"nothing": "", "a part": settings[:len(settings)/2], "no object": "[]", "no keys": "{}", "keys that are none": `{"signing_keys": [{}]}`,
+		"a key of another service":  strings.Replace(settings, "ags-signing-1", "egs-signing-1", 1),
+		"a public key that is none": strings.Replace(settings, h.settings(t, "ags").SigningKeys[0].PublicKeyHex, "zz", 1),
+		"another timeout":           strings.Replace(settings, `"timeout_seconds": 5`, `"timeout_seconds": 50`, 1),
+	} {
+		damages = append(damages, vaultDamage{"settings with " + name, func(t *testing.T, _ *vaultRoot) { h.write(t, "etc/secret-store/ags.json", []byte(text)) },
+			"ags's settings: " + h.path("etc/secret-store/ags.json") + " is missing or damaged: run configure", ""})
+	}
+	for _, damage := range damages {
+		h.findAndRepair(t, damage)
 	}
 }
 
@@ -1056,25 +1289,11 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 	}
 
 	// What has the right name and is of another kind stops the run.
-	for path, kind := range map[string]string{"sys/audit/stdout": "audit log stdout", "sys/mounts/transit": "secrets engine transit", "sys/mounts/secrets": "secrets engine secrets"} {
-		root = h.root(t)
-		var wrong, right map[string]any
-		switch path {
-		case "sys/audit/stdout":
-			wrong = map[string]any{"type": "file", "options": map[string]string{"file_path": "discard"}}
-			right = map[string]any{"type": "file", "options": map[string]string{"file_path": "stdout"}}
-		case "sys/mounts/transit":
-			wrong, right = map[string]any{"type": "kv"}, map[string]any{"type": "transit"}
-		default:
-			wrong, right = map[string]any{"type": "kv"}, map[string]any{"type": "kv", "options": map[string]string{"version": "2"}}
-		}
-		root.call(t, http.MethodDelete, path, nil)
-		root.call(t, http.MethodPost, path, wrong)
-		h.configure(t).requireFailure(t, "vault setup: Vault has a "+kind+" of another kind: this script cannot go on while it is there")
-		root = h.root(t)
-		root.call(t, http.MethodDelete, path, nil)
-		root.call(t, http.MethodPost, path, right)
-	}
+	root = h.root(t)
+	root.call(t, http.MethodDelete, "sys/mounts/secrets", nil)
+	root.call(t, http.MethodPost, "sys/mounts/secrets", map[string]any{"type": "kv"})
+	h.configure(t).requireFailure(t, "vault setup: Vault has a secrets engine secrets of another kind: this script cannot go on while it is there")
+	h.root(t).call(t, http.MethodDelete, "sys/mounts/secrets", nil)
 	h.configure(t).requireGood(t)
 
 	// An answer that Vault refuses is the end of the run, and no "there is
@@ -1082,8 +1301,21 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 	root = h.root(t)
 	root.call(t, http.MethodPost, "sys/quotas/rate-limit/slow", map[string]any{"path": "transit/", "rate": 1, "interval": "1h"})
 	root.names(t, "transit/keys")
+	const agsSettings, egsSettings = "etc/secret-store/ags.json", "etc/secret-store/egs.json"
+	settings := h.read(t, agsSettings)
+	remove := func(name string) {
+		t.Helper()
+		if err := os.Remove(h.path(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remove(agsSettings)
 	h.configure(t).requireFailure(t, "vault setup: Vault refused GET transit/keys?list=true with HTTP 429: ")
 	h.root(t).call(t, http.MethodDelete, "sys/quotas/rate-limit/slow", nil)
+	h.configure(t).requireGood(t)
+	if !bytes.Equal(settings, h.read(t, agsSettings)) {
+		t.Errorf("the settings of ags are now %s and were %s", h.read(t, agsSettings), settings)
+	}
 
 	// A root token that stays valid is the first thing to know about a run.
 	root, second = h.root(t), h.root(t)
@@ -1095,34 +1327,171 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 		t.Errorf("the token of the run before and that of the test are not mentioned:\n%s", run.output)
 	}
 
-	// A second key of a service's own is one more key to sign with.
+	// The settings say which keys a service has. Another key with a fitting
+	// name is a stranger, until they are gone.
 	h.root(t).call(t, http.MethodPost, "transit/keys/ags-signing-2", map[string]any{"type": "ed25519"})
-	h.configure(t).requireGood(t)
-	keys := h.settings(t, "ags").SigningKeys
-	if len(keys) != 2 || keys[0].Name != "ags-signing-1" || keys[1].Name != "ags-signing-2" {
-		t.Errorf("ags has the signing keys %v", keys)
+	h.configure(t).requireFailure(t, "[fail] Vault holds something that this script did not make: signing key ags-signing-2")
+	if !bytes.Equal(settings, h.read(t, agsSettings)) {
+		t.Errorf("ags would sign with a key that somebody else made: %s", h.read(t, agsSettings))
 	}
+	remove(agsSettings)
+	for range 2 {
+		h.configure(t).requireGood(t)
+		keys := h.settings(t, "ags").SigningKeys
+		if len(keys) != 2 || keys[0].Name != "ags-signing-1" || keys[1].Name != "ags-signing-2" {
+			t.Errorf("ags has the signing keys %v", keys)
+		}
+	}
+}
 
-	// A key that can leave Vault, or that was rotated in place, is not one to
-	// sign with. The run fails and still revokes its root token.
-	for name, spoil := range map[string]func(){
-		"egs-signing-2": func() {
-			h.root(t).call(t, http.MethodPost, "transit/keys/egs-signing-2", map[string]any{"type": "ed25519", "exportable": true})
-		},
-		"ags-signing-1": func() { h.root(t).call(t, http.MethodPost, "transit/keys/ags-signing-1/rotate", nil) },
-	} {
-		spoil()
-		h.configure(t).requireFailure(t, "vault setup: the key "+name+" in Vault is not one that this script made")
-		if name == "ags-signing-1" {
-			h.run(t, "check").requireFailure(t, "ags can do in Vault what it should, and no more: the signature of ags-signing-1 does not fit the public key in "+h.path("etc/secret-store/ags.json"))
-		}
-		if tokens := h.root(t).names(t, "auth/token/accessors"); len(tokens) != 1 {
-			t.Errorf("%d tokens are valid after a failed run, and only the test's own should be", len(tokens))
-		}
-		root = h.root(t)
-		root.call(t, http.MethodPost, "transit/keys/"+name+"/config", map[string]any{"deletion_allowed": true})
-		root.call(t, http.MethodDelete, "transit/keys/"+name, nil)
+// Only a new Vault gives a service other signing keys. Whatever else is under
+// the name of one was put there by somebody.
+func TestVaultSetupKeepsToItsSigningKeys(t *testing.T) {
+	t.Parallel()
+	h := newVaultHost(t)
+	h.init(t)
+	const key, settingsFile = "transit/keys/ags-signing-1", "etc/secret-store/ags.json"
+	settings := h.read(t, settingsFile)
+	remove := func(t *testing.T) {
+		root := h.root(t)
+		root.call(t, http.MethodPost, key+"/config", map[string]any{"deletion_allowed": true})
+		root.call(t, http.MethodDelete, key, nil)
 	}
+	replaced := "the key ags-signing-1 in Vault is not the one that " + h.path(settingsFile) + " names. Somebody changed one of them: see the runbook before you go on"
+	missing := "Vault does not have the key ags-signing-1, which " + h.path(settingsFile) + " names. Somebody changed one of them: see the runbook before you go on"
+	const notOurs = "the key ags-signing-1 in Vault is not one that this script made: it must be an Ed25519 key with one version that cannot be exported"
+	const otherSignature = "ags can do its work in Vault, and nothing else that was tried: the signature of ags-signing-1 does not fit the public key in "
+	for _, test := range []struct {
+		name          string
+		change        func(t *testing.T)
+		wanted, check string
+	}{
+		{"another public key in the settings", func(t *testing.T) {
+			h.replace(t, settingsFile, h.settings(t, "ags").SigningKeys[0].PublicKeyHex, h.settings(t, "egs").SigningKeys[0].PublicKeyHex)
+		}, replaced, otherSignature},
+		{"rotated in place", func(t *testing.T) {
+			h.write(t, settingsFile, settings)
+			h.root(t).call(t, http.MethodPost, key+"/rotate", nil)
+		}, notOurs, otherSignature},
+		{"gone", remove, missing, "sign with ags-signing-1: HTTP 4"},
+		{"another key under the same name", func(t *testing.T) {
+			h.root(t).call(t, http.MethodPost, key, map[string]any{"type": "ed25519"})
+		}, replaced, otherSignature},
+		{"a key that can leave Vault", func(t *testing.T) {
+			remove(t)
+			h.root(t).call(t, http.MethodPost, key, map[string]any{"type": "ed25519", "exportable": true})
+		}, notOurs, otherSignature},
+		{"a key with a backup as plain text", func(t *testing.T) {
+			remove(t)
+			h.root(t).call(t, http.MethodPost, key, map[string]any{"type": "ed25519", "allow_plaintext_backup": true})
+		}, notOurs, otherSignature},
+		{"a key of another kind", func(t *testing.T) {
+			remove(t)
+			h.root(t).call(t, http.MethodPost, key, map[string]any{"type": "ecdsa-p256"})
+		}, notOurs, otherSignature},
+		{"no engine for keys", func(t *testing.T) {
+			h.root(t).call(t, http.MethodDelete, "sys/mounts/transit", nil)
+		}, missing, ""},
+		{"another engine in its place", func(t *testing.T) {
+			root := h.root(t)
+			root.call(t, http.MethodDelete, "sys/mounts/transit", nil)
+			root.call(t, http.MethodPost, "sys/mounts/transit", map[string]any{"type": "kv"})
+		}, "Vault has a secrets engine transit of another kind: this script cannot go on while it is there", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			test.change(t)
+			before := h.read(t, settingsFile)
+			h.run(t, "check").requireFailure(t, test.check)
+			// This run fails, and it still takes from es what es should not have.
+			h.root(t).call(t, http.MethodPut, "sys/policies/acl/es", map[string]any{"policy": `path "*" { capabilities = ["read"] }`})
+			h.configure(t).requireFailure(t, "vault setup: "+test.wanted)
+			if !bytes.Equal(before, h.read(t, settingsFile)) {
+				t.Errorf("configure wrote other settings: %s", h.read(t, settingsFile))
+			}
+			root := h.root(t)
+			if tokens := root.names(t, "auth/token/accessors"); len(tokens) != 1 {
+				t.Errorf("%d tokens are valid after a failed run, and only the test's own should be", len(tokens))
+			}
+			policy := root.call(t, http.MethodGet, "sys/policies/acl/es", nil)["data"].(map[string]any)["policy"]
+			if !strings.Contains(test.wanted, "engine") && policy != `path "secrets/data/es/*" { capabilities = ["read"] }`+"\n" {
+				t.Errorf("es still has the policy %s", policy)
+			}
+		})
+	}
+}
+
+// Everybody on the host can disturb Vault while it makes a root token. That
+// must not look like a wrong unseal key. A signal must not leave a root token.
+func TestVaultSetupMakesItsRootTokenUndisturbed(t *testing.T) {
+	t.Parallel()
+	h := newVaultHost(t)
+	h.init(t)
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		nobody := h.root(t)
+		nobody.token = ""
+		// No request is given up half way: Vault could still carry it out
+		// after the flood.
+		var stop atomic.Bool
+		var flood sync.WaitGroup
+		for range 4 {
+			flood.Go(func() {
+				for !stop.Load() {
+					request, _ := http.NewRequest(method, nobody.address+"/v1/sys/generate-root/attempt", strings.NewReader("{}"))
+					if response, err := nobody.client.Do(request); err == nil {
+						io.Copy(io.Discard, response.Body)
+						response.Body.Close()
+					}
+				}
+			})
+		}
+		var run vaultSetupRun
+		for range 20 {
+			if run = h.configure(t); run.code != 0 {
+				break
+			}
+		}
+		stop.Store(true)
+		flood.Wait()
+		run.requireFailure(t, "vault setup: another program on this host disturbed Vault while it made a root token. This says nothing about the unseal key: run this again")
+	}
+	h.configure(t).requireGood(t)
+
+	h.root(t)
+	h.oneWindow = true
+	run := h.run(t, "configure", [2]string{"paste): ", h.key + "\n"}, [2]string{"old tokens revoked: 1", "! kill -TERM $TOOL"})
+	h.oneWindow = false
+	if run.code != 1 || !strings.Contains(run.terminal, "vault setup: stopped by SIGTERM") {
+		t.Errorf("exit status %d:\n%s", run.code, run.terminal)
+	}
+	if tokens := h.root(t).names(t, "auth/token/accessors"); len(tokens) != 1 {
+		t.Errorf("%d tokens are valid after a stopped run, and only the test's own should be", len(tokens))
+	}
+}
+
+// A signal ends a run soon, also where the tool waits for something else than
+// an answer.
+func TestVaultSetupStopsWhileItWaits(t *testing.T) {
+	t.Parallel()
+	h := newVaultHost(t)
+	h.init(t)
+	const interrupt = "! kill -INT $TOOL"
+	stopped := func(h *vaultHost, action, before, signal, unwanted string, answers ...[2]string) {
+		t.Helper()
+		h.oneWindow = true
+		run := h.run(t, action, append(answers, [2]string{before, signal})...)
+		if run.code != 1 || !strings.Contains(run.terminal, "vault setup: stopped by SIGINT") || strings.Contains(run.terminal, unwanted) {
+			t.Errorf("%s: exit status %d:\n%s", action, run.code, run.terminal)
+		}
+		h.oneWindow = false
+	}
+	stopped(h, "check", "[ok] Vault is open", interrupt, "es can do its work")
+	h.root(t).call(t, http.MethodDelete, "sys/audit/stdout", nil)
+	stopped(h, "check", "[ok] es can do its work", interrupt, "the audit log is written")
+
+	// This Vault never answers. Ctrl-C goes to all programs in the window, and
+	// must not end those that the tool runs.
+	h = newHostWithoutVault(t, "/bin/false")
+	stopped(h, "init", "new certificate for vault: ", "\x03", "Vault does not answer", vaultInitAnswers[0])
 }
 
 func TestVaultSetupRenewsCertificates(t *testing.T) {
@@ -1155,9 +1524,17 @@ func TestVaultSetupRenewsCertificates(t *testing.T) {
 		"ags's login certificate: ", "egs's login certificate: ", "es's login certificate: "+h.path("etc/secret-store/es.pem")+" ends in less than 3651 days")
 	key := h.settings(t, "ags").SigningKeys[0]
 	run := h.runWith(t, late, "configure", [2]string{"paste): ", h.key + "\n"})
-	if !strings.Contains(run.output, "restart egs if it runs") {
-		t.Errorf("nothing says that the services have to be restarted:\n%s", run.output)
+	restarts := func(run vaultSetupRun, want ...string) {
+		t.Helper()
+		var found []string
+		for _, line := range regexp.MustCompile(`(?m)^restart (\w+) if it runs: `).FindAllStringSubmatch(run.output, -1) {
+			found = append(found, line[1])
+		}
+		if !slices.Equal(found, want) {
+			t.Errorf("configure says to restart %v, not %v:\n%s", found, want, run.output)
+		}
 	}
+	restarts(run, "ags", "egs", "es")
 	h.run(t, "check").requireGood(t)
 	for _, name := range names {
 		if bytes.Equal(before[name], h.read(t, name)) {
@@ -1167,9 +1544,21 @@ func TestVaultSetupRenewsCertificates(t *testing.T) {
 	if h.settings(t, "ags").SigningKeys[0] != key {
 		t.Error("new certificates changed the signing key")
 	}
+	// Every service trusts the CA of Vault's certificate, and one has each of
+	// the others.
+	for name, want := range map[string][]string{"etc/vault/server.pem": {"ags", "egs", "es"}, "etc/secret-store/egs.pem": {"egs"}} {
+		if err := os.Remove(h.path(name)); err != nil {
+			t.Fatal(err)
+		}
+		run := h.configure(t)
+		run.requireGood(t)
+		restarts(run, want...)
+	}
 	// configure starts a Vault that does not run.
 	h.systemctl(t, "stop")
-	h.configure(t).requireGood(t)
+	run = h.configure(t)
+	run.requireGood(t)
+	restarts(run)
 }
 
 func TestVaultSetupRefusals(t *testing.T) {
@@ -1195,7 +1584,10 @@ func TestVaultSetupRefusals(t *testing.T) {
 		{"Vault without a user", setUnit("user", ""), "init", nil, "vault.service runs as root"},
 		{"Vault as nobody we know", setUnit("user", "no-such-user"), "init", nil, "the user no-such-user does not exist on this host"},
 		{"another file decides what starts", setUnit("override_exec", "/bin/true server -config=/etc/other.hcl"), "init", yes,
-			"vault.service does not start with "},
+			" changes ExecStart"},
+		{"another file changes other settings", setUnit("override_settings", map[string]string{
+			"LimitCORE": "infinity", "MemorySwapMax": "infinity", "LogRateLimitIntervalUSec": "30s", "LogRateLimitBurst": "10000",
+		}), "init", yes, "/vault.service.d changes LimitCORE, MemorySwapMax, LogRateLimitIntervalUSec, LogRateLimitBurst"},
 		{"a program that ends at once", setUnit("package_exec", "/bin/false server -config=/etc/vault.d/vault.hcl"), "init", yes, "Vault does not answer after 1 seconds"},
 		{"nothing to configure", nil, "configure", nil, "this host has no Vault made by this script: run its action init"},
 		{"nothing to unseal", nil, "unseal", nil, "this host has no Vault made by this script: run its action init"},
@@ -1354,7 +1746,7 @@ func TestVaultSetupSeesThatVaultCannotReadItsFilesAsRoot(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.run(t, "init", vaultInitAnswers[0]).requireFailure(t,
-			"the user nobody cannot read "+h.path("etc/vault/vault.hcl")+" (Permission denied): look at the folders above it")
+			"the user "+h.accounts["vault"]+" cannot read "+h.path("etc/vault/vault.hcl")+" (Permission denied): look at the folders above it")
 	}
 }
 
@@ -1373,7 +1765,7 @@ func TestVaultSetupGivesVaultItsDataFolderAsRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.runWith(t, map[string]any{"wait_seconds": 5}, "init", vaultInitAnswers[0]).requireFailure(t, "Vault does not answer after 5 seconds")
-	account, err := user.Lookup("nobody")
+	account, err := user.Lookup(h.accounts["vault"])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1381,8 +1773,46 @@ func TestVaultSetupGivesVaultItsDataFolderAsRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "data folder: nobody " + group.Name + " 700\n"; !strings.Contains(string(h.read(t, "systemd/journal")), want) {
+	if want := "data folder: " + account.Username + " " + group.Name + " 700\n"; !strings.Contains(string(h.read(t, "systemd/journal")), want) {
 		t.Errorf("Vault did not say %q:\n%s", want, h.read(t, "systemd/journal"))
+	}
+}
+
+// A file for one service is for its user and for that user's group.
+func TestVaultSetupRefusesSharedAccountsAsRoot(t *testing.T) {
+	t.Parallel()
+	needsLinuxHost(t)
+	if os.Geteuid() != 0 {
+		t.Skip("needs root, whose services have users of their own")
+	}
+	h := newHostWithoutVault(t, "/bin/false")
+	no := [2]string{"to go on: ", "no\n"}
+	accounts := maps.Clone(h.accounts)
+	for _, test := range []struct {
+		name, service, account, member, wanted string
+	}{
+		{"as it should be", "", "", "", ""},
+		// The service unit of ES names no user yet.
+		{"es as root", "es", "root", "", ""},
+		{"two services as one user", "egs", accounts["ags"], "", "ags and egs have the same user " + accounts["ags"] + ": each needs a user of its own"},
+		{"a service as Vault's user", "ags", accounts["vault"], "", "vault and ags have the same user " + accounts["vault"]},
+		{"a group that is the first one of others", "ags", "nobody", "", "the group of the user nobody has other members, who can read what is meant for ags: "},
+		{"a group with another member", "", "", accounts["egs"] + ":games", "the group of the user " + accounts["egs"] + " has other members, who can read what is meant for egs: games"},
+		{"Vault's group with another member", "", "", accounts["vault"] + ":games", "the group of the user " + accounts["vault"] + " has other members, who can read what is meant for vault: games"},
+		{"a group with root and the user itself", "", "", accounts["egs"] + ":root", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h.accounts = maps.Clone(accounts)
+			if test.service != "" {
+				h.accounts[test.service] = test.account
+			}
+			h.prefix = []string{"/usr/bin/env", "GROUP_MEMBER=" + test.member}
+			if test.wanted == "" {
+				h.run(t, "init", no).requireFailure(t, "vault setup: nothing was changed")
+				return
+			}
+			h.run(t, "init").requireFailure(t, "vault setup: "+test.wanted)
+		})
 	}
 }
 
@@ -1430,6 +1860,13 @@ func TestVaultSetupChecksOwnersAsRoot(t *testing.T) {
 		give("etc/vault/server-key.pem", owner[0], owner[1])
 		h.run(t, "check").requireFailure(t, fmt.Sprintf("Vault's certificate: %s belongs to %d:%d, not to 0:%d", h.path("etc/vault/server-key.pem"), owner[0], owner[1], group))
 	}
+	give("etc/vault/server-key.pem", 0, group)
+	shared := "the group of the user " + h.accounts["vault"] + " has other members, who can read what is meant for vault: games"
+	h.prefix = []string{"/usr/bin/env", "GROUP_MEMBER=" + h.accounts["vault"] + ":games"}
+	h.run(t, "check").requireFailure(t, "Vault's certificate: "+shared)
+	// Neither asks for the unseal key.
+	h.run(t, "unseal").requireFailure(t, "vault setup: "+shared)
+	h.run(t, "configure").requireFailure(t, "vault setup: "+shared)
 }
 
 func (h *vaultHost) certificate(t *testing.T, name string) *x509.Certificate {

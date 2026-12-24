@@ -5,9 +5,14 @@
 #
 # LAYOUT and STEPS are JSON: the Layout's fields that differ, and a list of
 # [text to wait for, reply]. $KEY in a reply is the unseal key that the
-# terminal showed last. What the tool prints goes to the file OUTPUT, apart
-# from the terminal. Prints what happened as JSON. When STEPS is null, the
-# tool runs without a terminal, and its output is this program's.
+# terminal showed last. The reply HANG UP closes the terminal, as a lost
+# connection does, and a reply that starts with "! " is a shell command to run
+# instead; $TOOL in it is the tool's process. What the tool prints goes to the
+# file OUTPUT, apart from the terminal. When OUTPUT is empty, it goes to the
+# terminal, as it does in an operator's window. Prints what happened as JSON.
+# When STEPS is null, the tool runs without a terminal, and its output is this
+# program's.
+import contextlib
 import ctypes
 import importlib.util
 import json
@@ -16,6 +21,7 @@ import pty
 import re
 import select
 import signal
+import subprocess
 import sys
 import termios
 import time
@@ -51,19 +57,33 @@ def watch_memory(module):
     module.os.fork, module.try_service = open_fork, watched
 
 
+def add_group_member(module):
+    """GROUP_MEMBER=GROUP:USER adds a user to a group for the tool alone."""
+    group, _, user = os.environ.get("GROUP_MEMBER", "").partition(":")
+    getgrgid = module.grp.getgrgid
+
+    def changed(gid):
+        entry = getgrgid(gid)
+        return entry if entry.gr_name != group else module.grp.struct_group((*entry[:3], [*entry.gr_mem, user]))
+
+    module.grp.getgrgid = changed
+
+
 def tool():
     spec = importlib.util.spec_from_file_location("vault_setup", MODULE)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     watch_memory(module)
+    add_group_member(module)
     return module.main(ARGUMENTS, module.Layout(**json.loads(LAYOUT)))
 
 
 def child():
-    fd = os.open(OUTPUT, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.dup2(fd, 1)
-    os.dup2(fd, 2)
+    if OUTPUT:
+        fd = os.open(OUTPUT, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.dup2(fd, 1)
+        os.dup2(fd, 2)
     code = 99
     try:
         code = tool()
@@ -73,11 +93,12 @@ def child():
     except SystemExit as exc:
         code = exc.code
     finally:
-        if not termios.tcgetattr(0)[3] & termios.ECHO:
-            print("the terminal no longer shows what is typed")
-            code = 97
-        sys.stdout.flush()
-        sys.stderr.flush()
+        with contextlib.suppress(termios.error, OSError):  # the terminal is gone
+            if not termios.tcgetattr(0)[3] & termios.ECHO:
+                print("the terminal no longer shows what is typed")
+                code = 97
+            sys.stdout.flush()
+            sys.stderr.flush()
         os._exit(code)
 
 
@@ -87,6 +108,8 @@ class Session:
         self.deadline = time.monotonic() + 100
 
     def read_more(self):
+        if self.terminal is None:
+            return False
         if time.monotonic() > self.deadline:
             raise TimeoutError("the tool did not end")
         if not select.select([self.terminal], [], [], 0.1)[0]:
@@ -105,6 +128,13 @@ class Session:
         self.place = self.seen.index(question.encode(), self.place) + len(question)
         shown = re.findall(rb"\n    ([A-Za-z0-9+/]{43}=)\r?\n", self.seen[:self.place])
         self.key = shown[-1].decode() if shown else ""
+        if reply == "HANG UP":
+            os.close(self.terminal)
+            self.terminal = None
+            return
+        if reply.startswith("! "):
+            subprocess.run(reply[2:], shell=True, check=True, stdout=subprocess.DEVNULL, env={**os.environ, "TOOL": str(pid)})
+            return
         # The tool turns the echo off before it asks, so an answer that comes
         # at once is as hidden as one that takes a while.
         os.write(self.terminal, reply.replace("$KEY", self.key).encode())

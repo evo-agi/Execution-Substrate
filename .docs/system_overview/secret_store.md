@@ -20,9 +20,6 @@ its Nomad token and result key from files. Each moves in its own change, which
 updates this paragraph. `scripts/vault_setup.sh` sets Vault up for this
 contract (section 7). No supported setup of a host runs it yet.
 
-The configuration keys on this page are proposed. The owner has not agreed to
-their names yet ([naming rules](naming.md), section 1).
-
 This contract is about the secrets of the services. It is not about workloads:
 a run never reaches this store, and what a workload gets from Vault is
 described in [runtime identity handoff](runtime_identity_handoff.md).
@@ -206,9 +203,9 @@ operator are in the runbook
 | Action | What it does | What it asks for |
 | --- | --- | --- |
 | `init` | makes a new, empty Vault, then does what `configure` does | a confirmation, and the new unseal key typed back |
-| `configure` | makes everything as this page says, and keeps the keys and certificates that are good | the unseal key |
+| `configure` | makes everything as this page says, and keeps the signing keys, and the certificates that are good | the unseal key |
 | `unseal` | opens Vault after a restart | the unseal key |
-| `check` | says whether each service can do in Vault what it should and no more. It tries this as the service's user, and changes nothing | nothing |
+| `check` | says whether Vault runs as the script set it up, and whether each service can do its work in it. It also tries a list of things that the service must not be able to do, as the service's user, and changes nothing | nothing |
 
 | Place on the host | What | Who can read it |
 | --- | --- | --- |
@@ -217,9 +214,13 @@ operator are in the runbook
 | `/var/lib/execution-substrate-vault/data-<time>/` | what a Vault stores, encrypted by Vault | Vault's user |
 | `/etc/systemd/system/vault.service.d/50-execution-substrate.conf` | makes `vault.service` of HashiCorp's package start with this configuration | everyone |
 
+- **`check` tries, and `configure` compares.** `check` has no root token. It sees
+  what a service can do of the things that it tries, and not every right that
+  the service has. Only `configure` compares all roles, policies and engines
+  with what the script makes.
 - **One unseal key.** `init` shows it once, at the operator's terminal, and
   goes on only when it has been typed back. If the operator stops before that,
-  the host gets back the Vault it had. The key is not printed to the output,
+  or the terminal is lost, the host gets back the Vault it had. The key is not printed to the output,
   logged, written to a file or put on a command line, and it is asked for at a
   terminal only. Without it, everything in that Vault is lost: the services
   then need new signing keys from a new `init`.
@@ -229,20 +230,41 @@ operator are in the runbook
 - **What the script does not know is a fault.** When Vault holds a login
   method, an engine, a role, a policy, a signing key or an audit log that the
   script does not make, `configure` names it, leaves it alone and fails.
+- **A user and a group for each.** Vault and every service need a user of their
+  own, and nobody else may be in the group of one, because a private key is
+  for that group. A service may run as root. `init` and `configure` refuse
+  other users, and `check` names them.
+- **Vault runs with the files as they are.** When Vault was started before one
+  of its files was changed, `check` says so and `configure` restarts it.
 - **Only this host.** Vault listens at `127.0.0.1`, and a role takes a login
   only from there.
 - **Every request is logged.** Vault writes its audit log to the journal of
-  `vault.service`, with tokens, secrets and signatures as keyed hashes.
+  `vault.service`, with tokens, secrets and signatures as keyed hashes. When a
+  setting of Vault makes the log show some of them as plain text, `configure`
+  takes it back and says so. The unseal key is in no such log.
+- **The journal does not keep the audit log for ever.** It drops its oldest
+  lines when it is full, and every user of the host can fill it. Who needs
+  the log for longer has to copy it to another host.
 - **Certificates last 10 years**, and the CA of each lasts a day longer, so the
   certificate is what ends first. `check` fails when one has less than 90 days
   left, and `configure` then makes a new one. The service has to be restarted
   after that, because it reads its certificate only when it starts.
 - **Signing keys are numbered**, `ags-signing-1` being the first of AGS. Vault
   makes them, with export and plaintext backup off. `configure` makes the first
-  one when a service has none.
+  one when a service has none. The script has no action yet that makes the next.
 - **Settings.** `<service>.json` in the second folder holds the group
   `secret_store` for the service's configuration, and the names and public keys
   of its signing keys. It holds nothing secret, and no service reads it.
+- **The settings are the record of the signing keys.** `configure` stops when
+  Vault no longer has a key that they name, or has another one under its name,
+  and it does not take over a key that they do not name. When the file is missing
+  or damaged, it takes the keys that Vault has, and says that somebody has to
+  compare their public keys.
+- **After a stolen unseal key only a new Vault helps.** Whoever had the key may
+  have a copy of the signing keys. They may also have a batch token that they
+  made for themselves: Vault stores no such token, so `configure` cannot list or
+  revoke it. `init` makes a new Vault with new signing keys. A secret that ES
+  reads has to be replaced where it was made.
 - **An earlier Vault** on the host is stopped, and neither its data nor its
   configuration is deleted.
 - **Runs lose their Vault.** An ES whose `es.json` has the setting

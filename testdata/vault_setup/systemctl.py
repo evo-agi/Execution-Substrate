@@ -1,7 +1,10 @@
 #!/usr/bin/python3 -I
 # Stands in for systemctl. It knows one unit, reads the unit's drop-in only at
 # daemon-reload, as systemd does, and starts and stops the real Vault. Its
-# state is unit.json beside it.
+# state is unit.json beside it. While a file named broken is there too, it
+# fails. In unit.json, override_exec and override_settings are
+# what another drop-in says.
+import datetime
 import json
 import os
 import pwd
@@ -23,6 +26,8 @@ def running(pid):
 
 
 def main(action, unit):
+    if os.path.exists(os.path.join(FOLDER, "broken")):
+        sys.exit("the stand-in for systemctl is broken")
     active = running(unit["pid"])
     if action == "daemon-reload":
         text = ""
@@ -32,18 +37,24 @@ def main(action, unit):
         unit["exec"] = (re.findall(r"^ExecStart=(.+)$", text, re.MULTILINE) or [unit["package_exec"]])[-1]
         if unit["override_exec"]:
             unit["exec"] = unit["override_exec"]
+        settings = dict(re.findall(r"^(\w+)=(\w+)$", text, re.MULTILINE))
+        unit["settings"] = {name.replace("Sec", "USec"): value for name, value in settings.items()} | (unit["override_settings"] or {})
     elif action == "show":
         shown = {
             "LoadState": "loaded" if unit["installed"] else "not-found",
             "ActiveState": "active" if active else "inactive",
             "UnitFileState": "enabled" if unit["enabled"] else "disabled",
             "User": unit["user"],
+            "ExecMainStartTimestamp": unit["started"],
+            # Without the drop-in, these are systemd's own values.
+            "LimitCORE": "infinity", "MemorySwapMax": "infinity", "LogRateLimitIntervalUSec": "0", "LogRateLimitBurst": "0",
+            **unit["settings"],
             "ExecStart": f"{{ path={unit['exec'].split()[0]} ; argv[]={unit['exec']} ; ignore_errors=no ; pid=0 }}",
         }
         for name in sys.argv[-1].removeprefix("--property=").split(","):
             print(f"{name}={shown[name]}")
-    elif action == "enable":
-        unit["enabled"] = True
+    elif action in ("enable", "disable"):
+        unit["enabled"] = action == "enable"
     elif action == "stop":
         if active:
             os.kill(unit["pid"], signal.SIGINT)
@@ -53,9 +64,13 @@ def main(action, unit):
         account = pwd.getpwnam(unit["user"])
         rights = {"user": account.pw_uid, "group": account.pw_gid, "extra_groups": []} if os.geteuid() == 0 else {}
         if not active:
+            now = datetime.datetime.now(datetime.timezone.utc)
+            unit["started"] = f"{now:%a %Y-%m-%d %H:%M:%S.%f} UTC"
             with open(os.path.join(FOLDER, "journal"), "ab") as journal:
+                # At its end Vault writes a list of its threads to TMPDIR. The
+                # package's unit gives it a /tmp of its own.
                 unit["pid"] = subprocess.Popen(unit["exec"].split(), stdin=subprocess.DEVNULL, stdout=journal, stderr=journal,
-                                               cwd="/", env={"PATH": "/usr/bin:/bin"}, start_new_session=True, **rights).pid
+                                               cwd="/", env={"PATH": "/usr/bin:/bin", "TMPDIR": "/nonexistent"}, start_new_session=True, **rights).pid
     elif action != "reset-failed":
         sys.exit(f"the stand-in for systemctl does not know {action}")
 
