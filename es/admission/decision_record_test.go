@@ -406,6 +406,40 @@ func TestWhatStopsAnAdmittedRunIsRecordedAfterItsAdmit(t *testing.T) {
 		after.Trust = nil
 		requireEntries(t, f.record, admit, refusedAt(after, "trust_recheck", refusal.Status, refusal.Code, refusal.Message))
 	})
+	// The admit is on the disk, and then the Submit has ended: its caller has
+	// left, or its time is over because the disk was slow. ES starts no run.
+	for name, ended := range map[string]struct {
+		cause   error
+		message string
+	}{
+		"the caller leaves": {context.Canceled, "the request ended before ES sent the run to Nomad, so no run was started: submit again"},
+		"the time is over":  {context.DeadlineExceeded, "ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats"},
+	} {
+		for _, mounts := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s/%d mounts", name, mounts), func(t *testing.T) {
+				f := newDecisionFixture(t)
+				ctx, end := context.WithCancelCause(f.context())
+				f.service.decisions = scriptedRecord{f.record, func(context.Context, controlstate.Decision) error {
+					end(ended.cause)
+					return nil
+				}}
+				request := f.request
+				request.Invocation.Mounts = request.Invocation.Mounts[:mounts]
+				_, refusal := f.service.Submit(ctx, request)
+				if refusal == nil || refusal.Status != http.StatusInternalServerError || refusal.Code != codeSubmissionFailed || refusal.Message != ended.message {
+					t.Fatalf("ES answered %+v", refusal)
+				}
+				if f.nomad.count() != 0 {
+					t.Error("ES sent Nomad the job of a Submit that had ended")
+				}
+				admit, after := admitted(t, f)
+				if mounts == 0 {
+					admit.Mounts, after.Mounts = nil, nil
+				}
+				requireEntries(t, f.record, admit, refusedAt(after, "staging", refusal.Status, refusal.Code, refusal.Message))
+			})
+		}
+	}
 	for name, answer := range map[string]func() (*http.Response, error){
 		"nomad breaks the connection": func() (*http.Response, error) { return nil, errors.New("the connection broke") },
 		"nomad cannot be reached": func() (*http.Response, error) {
@@ -691,14 +725,15 @@ func (r roomyRecord) AppendDecision(ctx context.Context, decision controlstate.D
 // canary in one place that ES's answer quotes or could quote.
 func TestTheRecordHoldsNoTextTheCallerChose(t *testing.T) {
 	const canary = "CANARY_41c9"
-	// The messages that quote the request: what the record holds, and the quote
-	// that only the answer has after it.
-	quoting := map[string][2]string{
-		"environment key":   {"environment key is not allowed by the runtime interface", ": " + canary},
-		"malformed env key": {"environment key must be ASCII letters, digits and underscores, not starting with a digit", `: "` + canary + `-"`},
-		"reserved env key":  {"environment key is reserved for runtime identity or control-plane use", ": EXEC_" + canary},
-		"runtime profile":   {"unsupported runtime profile", ` "` + canary + `"`},
-		"mount target":      {"mount target_path is not declared by the runtime interface", ": /execution/mounts/" + canary},
+	// The messages that quote the request: the quote, which only the answer has,
+	// and what stands before and after it, which the record holds too.
+	quoting := map[string]struct{ before, quote, after string }{
+		"environment key":   {"environment key is not allowed by the runtime interface", ": " + canary, ""},
+		"malformed env key": {"environment key must be ASCII letters, digits and underscores, not starting with a digit", `: "` + canary + `-"`, ""},
+		"reserved env key":  {"environment key is reserved for runtime identity or control-plane use", ": EXEC_" + canary, ""},
+		"runtime profile":   {"unsupported runtime profile", ` "` + canary + `"`, ""},
+		"mount target":      {"mount target_path is not declared by the runtime interface", ": /execution/mounts/" + canary, ""},
+		"long env entry":    {"environment entry", " APP_MODE", " is longer than 131071 bytes, which Linux cannot start a program with: put the value in a mount"},
 	}
 	for name, change := range map[string]func(*PrepareRequest){
 		"schema version":    func(r *PrepareRequest) { r.SchemaVersion = canary },
@@ -711,6 +746,9 @@ func TestTheRecordHoldsNoTextTheCallerChose(t *testing.T) {
 		"malformed env key": func(r *PrepareRequest) { r.Invocation.Env = map[string]string{canary + "-": "x"} },
 		"reserved env key":  func(r *PrepareRequest) { r.Invocation.Env = map[string]string{"EXEC_" + canary: "x"} },
 		"env value":         func(r *PrepareRequest) { r.Invocation.Env = map[string]string{"APP_MODE": canary + "${env}"} },
+		"long env entry": func(r *PrepareRequest) {
+			r.Invocation.Env = map[string]string{"APP_MODE": canary + strings.Repeat("x", maxProcessStringBytes)}
+		},
 		"runtime profile": func(r *PrepareRequest) {
 			r.Invocation.Annotations = map[string]string{runtimeProfileAnnotationKey: canary}
 		},
@@ -743,8 +781,8 @@ func TestTheRecordHoldsNoTextTheCallerChose(t *testing.T) {
 				}
 				if want, quotes := quoting[name]; quotes {
 					answer := recordedEntries(t, f.record)[0].Answer
-					if refusal == nil || refusal.Message != want[0]+want[1] || answer == nil || answer.Message != want[0] {
-						t.Errorf("ES answered %+v and recorded %+v, want the message %q, with %q after it in the answer alone", refusal, answer, want[0], want[1])
+					if refusal == nil || refusal.Message != want.before+want.quote+want.after || answer == nil || answer.Message != want.before+want.after {
+						t.Errorf("ES answered %+v and recorded %+v, want the message %q, with %q after its first %d bytes in the answer alone", refusal, answer, want.before+want.after, want.quote, len(want.before))
 					}
 				}
 			})
@@ -1022,6 +1060,7 @@ func TestEveryMessageThatIsNotFixedIsKnown(t *testing.T) {
 			`quotingRequestError(quoted): ": " + key`,
 			`quotingRequestError(quoted): ": " + key`,
 			`quotingRequestError(quoted): ": " + mount.TargetPath`,
+			`quotingRequestError(quoted): " " + key`,
 			// A status number of a dependency's answer.
 			`fetchPayloadBytesWithin: "artifact payload read returned status %d" of fetchErr.status`,
 			`fetchAllocation: "execution runtime returned status %d" of response.StatusCode`,
@@ -1037,9 +1076,11 @@ func TestEveryMessageThatIsNotFixedIsKnown(t *testing.T) {
 			`resolveExecutionForSubmit: reservedErr.Error()`,
 			`resolveRuntimeMounts: archiveErr.Error()`,
 			`validateRuntimeMounts: err.Error()`,
-			// A content policy's message, fixed where the policy denies
+			// A content policy's message, fixed where the policy denies, and one
+			// of the fixed messages for a Submit that has ended
 			// (requireFixedErrors).
 			`policyDenialError: message`,
+			`requestEndedSubmissionError: message`,
 		}
 		sortedWant := append([]string(nil), want...)
 		slices.Sort(sortedWant)
@@ -1149,7 +1190,7 @@ func messagesNotFixed(t *testing.T, pkg *typedProductionPackage) []string {
 					}
 					for i := range signature.Params().Len() {
 						switch signature.Params().At(i).Name() {
-						case "message":
+						case "message", "before", "after":
 							add(function.Name.Name, node.Args[i])
 						case "quoted":
 							if text := message(node.Args[i]); text != "" {
@@ -1171,12 +1212,28 @@ func messagesNotFixed(t *testing.T, pkg *typedProductionPackage) []string {
 
 // requireFixedErrors requires that every error made in the files whose errors
 // become messages is fixed text, a format that takes in nothing but constants,
-// and that a content policy denies with a fixed message.
+// that a content policy denies with a fixed message, and that the message for a
+// Submit that has ended is one of fixed ones.
 func requireFixedErrors(t *testing.T, pkg *typedProductionPackage) {
 	t.Helper()
-	made, denials := 0, 0
+	made, denials, endings := 0, 0, 0
 	for name, file := range pkg.files {
 		base := filepath.Base(name)
+		for _, declaration := range file.Decls {
+			if function, ok := declaration.(*ast.FuncDecl); ok && function.Name.Name == "requestEndedSubmissionError" {
+				ast.Inspect(function, func(node ast.Node) bool {
+					assignment, ok := node.(*ast.AssignStmt)
+					if !ok || types.ExprString(assignment.Lhs[0]) != "message" {
+						return true
+					}
+					endings++
+					if len(assignment.Rhs) != 1 || pkg.info.Types[assignment.Rhs[0]].Value == nil {
+						t.Errorf("%s: a text for a Submit that has ended is not fixed", base)
+					}
+					return true
+				})
+			}
+		}
 		ast.Inspect(file, func(node ast.Node) bool {
 			call, ok := node.(*ast.CallExpr)
 			if !ok {
@@ -1200,7 +1257,7 @@ func requireFixedErrors(t *testing.T, pkg *typedProductionPackage) {
 			return true
 		})
 	}
-	if made < 30 || denials < 2 {
-		t.Errorf("control: read %d errors in mounts.go and runtimeidentity.go and %d denials", made, denials)
+	if made < 30 || denials < 2 || endings != 3 {
+		t.Errorf("control: read %d errors in mounts.go and runtimeidentity.go, %d denials and %d texts for a Submit that has ended", made, denials, endings)
 	}
 }

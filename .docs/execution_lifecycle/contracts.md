@@ -1328,9 +1328,10 @@ one record can then have entries of more than one.
   answered its caller `decision_record_unavailable`. If it is an admit, ES did
   not start that run.
 - `time` follows the host's clock, which can step. `sequence` gives the order.
-- A disk that hangs holds the request, past `http.write_timeout_seconds` too.
-  When the disk goes on, ES goes on: it can start an admitted run whose caller can
-  no longer get the answer.
+- A disk that hangs holds the request, past `http.write_timeout_seconds` too. When
+  the disk goes on, ES goes on with it, but starts no run for a `:submit` that has
+  ended by then (section 6). If ES had admitted that run, a second entry says that
+  it refused it.
 - A caller that section 4 accepts can use up its own room in the record with
   requests, and ten such callers together can fill the record for everyone. A
   caller is one SPIFFE ID, so whoever can issue client certificates below an
