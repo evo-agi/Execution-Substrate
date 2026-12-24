@@ -213,19 +213,32 @@ def require_trusted_folder(L: Layout, path: str) -> None:
 
 
 def require_trusted_file(L: Layout, path: str) -> None:
-    """Nobody but root may be able to change the file path or put another in
-    its place."""
-    require_trusted_folder(L, os.path.dirname(path))
-    info = os.lstat(path)  # everyone may write to a link
+    """Nobody but root may be able to change the file path, put another in its
+    place, or turn a link on the way to it."""
+    os.stat(path)  # fails when the links lead nowhere, so the walk ends
+    place, steps = "/", path.split("/")
+    while steps:
+        step = steps.pop(0)
+        following = os.path.normpath(os.path.join(place, step))
+        link = os.path.islink(following)
+        if link or step == "..":  # what is left here plays no part below
+            require_trusted_folder(L, place)
+        if link:
+            target = os.readlink(following)
+            steps = target.split("/") + steps
+            following = "/" if target.startswith("/") else place
+        place = following
+    require_trusted_folder(L, os.path.dirname(place))
+    info = os.lstat(place)
     if info.st_uid not in (0, L.uid) or info.st_mode & 0o022:
-        raise Failure(f"{path} must be a file that belongs to root and that only root can change")
+        raise Failure(f"{place} must be a file that belongs to root and that only root can change")
 
 
 def require_trusted_code(L: Layout) -> None:
     """Whoever can change this code can take the unseal key at its next run.
     This finds no change that was made already. It refuses the places where
     one can be made, such as a checkout in someone's home folder."""
-    own = os.path.realpath(__file__)
+    own = os.path.abspath(__file__)
     try:
         for path in (own, os.path.join(os.path.dirname(os.path.dirname(own)), "vault_setup.sh")):
             require_trusted_file(L, path)
@@ -655,6 +668,7 @@ class Unit:
     account: pwd.struct_passwd
     binary: str
     command: str  # the whole command, the program included
+    file: str  # the unit file
     dropins: tuple[str, ...]  # the files besides the unit file that change the unit
     reload_due: bool  # whether one of its files was changed since systemd read them
     started: float  # when Vault's process started, in seconds since 1970
@@ -678,8 +692,8 @@ def find_account(name: str) -> pwd.struct_passwd:
 
 def read_unit(L: Layout) -> Unit:
     shown = run([L.systemctl, "show", L.unit, "--no-pager", "--timestamp=us+utc",
-                 "--property=" + ",".join(("LoadState", "ActiveState", "UnitFileState", "User", "ExecStart", "DropInPaths", "NeedDaemonReload", "MainPID",
-                                              "ExecMainStartTimestamp", *UNIT_SETTINGS))])
+                 "--property=" + ",".join(("LoadState", "ActiveState", "UnitFileState", "User", "ExecStart", "FragmentPath", "DropInPaths", "NeedDaemonReload",
+                                              "MainPID", "ExecMainStartTimestamp", *UNIT_SETTINGS))])
     values = dict(line.split("=", 1) for line in shown.stdout.decode("utf-8", "replace").splitlines() if "=" in line)
     command = re.search(r"path=(/\S+) ; argv\[\]=(.*?) ;", values.get("ExecStart", ""))
     if values.get("LoadState") != "loaded" or command is None:
@@ -689,7 +703,7 @@ def read_unit(L: Layout) -> Unit:
         raise Failure(f"{L.unit} runs as root: it needs User=vault, as in HashiCorp's package")
     return Unit(active=values.get("ActiveState") == "active", enabled=values.get("UnitFileState") == "enabled",
                 pid=int(values.get("MainPID") or 0), account=account, binary=command.group(1), command=command.group(2),
-                dropins=tuple(values.get("DropInPaths", "").split()), reload_due=values.get("NeedDaemonReload") != "no",
+                file=values.get("FragmentPath", ""), dropins=tuple(values.get("DropInPaths", "").split()), reload_due=values.get("NeedDaemonReload") != "no",
                 started=seconds_since_1970(values.get("ExecMainStartTimestamp", "")),
                 other_settings=tuple(name for name, value in UNIT_SETTINGS.items() if values.get(name) != value))
 
@@ -812,16 +826,19 @@ def says_only_the_account(path: str) -> bool:
 
 
 def foreign_problem(L: Layout, unit: Unit) -> str:
-    """What somebody else has to do with the program that the unit starts, or
-    ''. This script neither repairs that nor writes it into its own files."""
+    """What somebody else has to do with how the unit starts Vault, or ''.
+    This script neither repairs that nor writes it into its own files."""
     others = [path for path in unit.dropins if path != L.dropin and not says_only_the_account(path)]
     if others:
         return (f"{', '.join(others)} changes {L.unit} too, so Vault may do something else than this script set up. "
                 "Look what it is for, remove it, and run systemctl daemon-reload")
-    try:
-        require_trusted_file(L, os.path.realpath(unit.binary))
-    except Failure as exc:
-        return f"{L.unit} starts {unit.binary}, which others can change: {exc}"
+    # What the unit is made of. configure puts the script's own drop-in right.
+    parts = [("comes from", path) for path in (unit.file, *unit.dropins) if path != L.dropin]
+    for how, path in (*parts, ("starts", unit.binary)):
+        try:
+            require_trusted_file(L, path)
+        except Failure as exc:
+            return f"{L.unit} {how} {path}, which others can change: {exc}"
     return ""
 
 

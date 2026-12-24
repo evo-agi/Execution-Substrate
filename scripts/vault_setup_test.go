@@ -57,6 +57,8 @@ type vaultHost struct {
 	key      string // the unseal key that init showed last
 	// prefix goes before the command that runs the tool.
 	prefix []string
+	// tool is the tool's own folder.
+	tool string
 	// oneWindow makes the tool print to its terminal, as in an operator's
 	// window. Then terminal in vaultSetupRun has everything, and output nothing.
 	oneWindow bool
@@ -134,9 +136,9 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(h.path("systemd", "journal"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	h.tool = h.path("tool")
+	h.write(t, "systemd/journal", nil)
+	h.write(t, unitFile, nil)
 	h.layout = map[string]any{
 		"dropin":         h.path(dropin),
 		"server_dir":     h.path("etc/vault"),
@@ -152,7 +154,7 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 	}
 	command := binary + " server -config=/etc/vault.d/vault.hcl"
 	h.writeUnit(t, map[string]any{
-		"installed": true, "enabled": false, "pid": 0, "user": h.accounts["vault"], "folder": h.path(dropinFolder),
+		"installed": true, "enabled": false, "pid": 0, "user": h.accounts["vault"], "file": h.path(unitFile), "folder": h.path(dropinFolder),
 		"package_exec": command, "exec": command, "started": "", "settings": map[string]string{}, "unknown_settings": []string{},
 		"dropins": []string{}, "dropins_written": "0", "notify": false,
 	})
@@ -246,6 +248,15 @@ func (h *vaultHost) write(t *testing.T, name string, data []byte) {
 	}
 }
 
+// openToOthers lets others change path. For the tool, everybody but the test's
+// own user is another.
+func openToOthers(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Chmod(path, 0o775); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // replace changes a file that the tool made and keeps its owner and mode.
 func (h *vaultHost) replace(t *testing.T, name, old, new string) {
 	t.Helper()
@@ -271,7 +282,7 @@ func (h *vaultHost) command(t *testing.T, layout map[string]any, answers any, ar
 		output = ""
 	}
 	line := append(slices.Clone(h.prefix), "/usr/bin/python3", "-I", filepath.Join(executionSubstrateRepoRoot, "testdata/vault_setup/terminal.py"),
-		h.path("tool/internal/vault_setup.py"), string(layoutJSON), string(answersJSON), output)
+		filepath.Join(h.tool, "internal/vault_setup.py"), string(layoutJSON), string(answersJSON), output)
 	line = append(line, arguments...)
 	command := exec.Command(line[0], line[1:]...)
 	command.Dir = h.folder
@@ -1028,6 +1039,7 @@ const (
 	dropinFolder = "etc/systemd/vault.service.d"
 	dropin       = dropinFolder + "/50-execution-substrate.conf"
 	otherDropin  = dropinFolder + "/90-more.conf"
+	unitFile     = "systemd/vault.service"
 )
 
 // vaultDamage is something that check should find and configure repair.
@@ -1855,6 +1867,46 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 		h.configure(t).requireGood(t)
 	})
 
+	t.Run("a link that others can turn", func(t *testing.T) {
+		own := h.read(t, dropin)
+		program, _, _ := strings.Cut(command, " ")
+		link := h.path("open/vault")
+		if err := os.Mkdir(h.path("open"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(program, link); err != nil {
+			t.Fatal(err)
+		}
+		openToOthers(t, h.path("open"))
+		h.replace(t, dropin, "\nExecStart="+program+" ", "\nExecStart="+link+" ")
+		h.systemctl(t, "daemon-reload")
+		everyAction(t, "vault.service starts "+link+", which others can change: "+h.path("open")+" must be a folder that belongs to root and that only root can change")
+		h.write(t, dropin, own)
+		h.systemctl(t, "daemon-reload")
+		h.configure(t).requireGood(t)
+	})
+
+	t.Run("files of the unit that others can change", func(t *testing.T) {
+		h.write(t, otherDropin, []byte("[Service]\nUMask=0027\n"))
+		h.systemctl(t, "daemon-reload")
+		h.configure(t).requireGood(t)
+		for _, file := range []string{otherDropin, unitFile} {
+			openToOthers(t, h.path(file))
+			everyAction(t, "vault.service comes from "+h.path(file)+", which others can change: "+h.path(file)+" must be a file that belongs to root and that only root can change")
+			if err := os.Chmod(h.path(file), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.run(t, "check").requireGood(t)
+		// configure puts the script's own right.
+		openToOthers(t, h.path(dropin))
+		h.run(t, "check").requireFailure(t, "[fail] Vault's configuration is as this script writes it: ")
+		h.configure(t).requireGood(t)
+		h.remove(t, otherDropin)
+		h.systemctl(t, "daemon-reload")
+		h.configure(t).requireGood(t)
+	})
+
 	// startAs starts the unit with a command that no file says any more.
 	startAs := func(t *testing.T, command string) {
 		t.Helper()
@@ -2035,6 +2087,23 @@ func TestVaultSetupRefusals(t *testing.T) {
 			h.write(t, otherDropin, []byte(text))
 		}
 	}
+	// starts makes the unit start a link, in a folder that is open to others
+	// when it is called open.
+	starts := func(link, target string) func(*testing.T, *vaultHost) {
+		return func(t *testing.T, h *vaultHost) {
+			folder := filepath.Dir(h.path(link))
+			if err := os.MkdirAll(folder, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, h.path(link)); err != nil {
+				t.Fatal(err)
+			}
+			if filepath.Base(folder) == "open" {
+				openToOthers(t, folder)
+			}
+			setUnit("package_exec", h.path(link)+" server")(t, h)
+		}
+	}
 	yes := vaultInitAnswers[:1]
 	for _, test := range []struct {
 		name    string
@@ -2052,12 +2121,31 @@ func TestVaultSetupRefusals(t *testing.T) {
 		{"another file whose user goes on in the next line", more("[Service]\nUser=nobody\\\nGroup=nobody\n"), "init", nil, "/vault.service.d/90-more.conf changes vault.service too"},
 		{"a systemd that knows less", setUnit("unknown_settings", []string{"LimitCORE", "MemorySwapMax", "LogRateLimitIntervalSec", "LogRateLimitBurst"}), "init", yes,
 			"/50-execution-substrate.conf says: this systemd has other values for LimitCORE, MemorySwapMax, LogRateLimitIntervalUSec, LogRateLimitBurst"},
-		{"a program that is not there", setUnit("package_exec", "/no/such/vault server"), "init", nil, "vault setup: /no: No such file or directory"},
-		{"a program that others can change", func(t *testing.T, h *vaultHost) {
-			h.write(t, "program", nil)
-			if err := os.Chmod(h.path("program"), 0o775); err != nil {
+		{"a program that is not there", setUnit("package_exec", "/no/such/vault server"), "init", nil, "vault setup: /no/such/vault: No such file or directory"},
+		{"a program behind links that lead nowhere", starts("tool/vault", "vault"), "init", nil, "tool/vault: Too many levels of symbolic links"},
+		{"a program behind links that only root can turn", starts("tool/vault", "/bin/false"), "init", yes, "Vault does not answer after 1 seconds"},
+		{"a program behind a link that others can turn", starts("open/vault", "/bin/false"), "init", nil, "/open must be a folder that belongs to root and that only root can change"},
+		{"a program behind a link to such a link", func(t *testing.T, h *vaultHost) {
+			starts("open/vault", "/bin/false")(t, h)
+			starts("tool/vault", "../open/vault")(t, h)
+		}, "init", nil, "/tool/vault, which others can change: "},
+		{"a way to the program through a folder that others can change", func(t *testing.T, h *vaultHost) {
+			if err := os.MkdirAll(h.path("open/inner"), 0o755); err != nil {
 				t.Fatal(err)
 			}
+			setUnit("package_exec", h.path("open")+"/inner/../../../../../../../../../../bin/false server")(t, h)
+			openToOthers(t, h.path("open"))
+		}, "init", nil, "/open must be a folder that belongs to root and that only root can change"},
+		{"a unit file that others can change", func(t *testing.T, h *vaultHost) {
+			openToOthers(t, h.path(unitFile))
+		}, "init", nil, "/vault.service must be a file that belongs to root and that only root can change"},
+		{"an account file that others can change", func(t *testing.T, h *vaultHost) {
+			more("[Service]\nUMask=0027\n")(t, h)
+			openToOthers(t, h.path(otherDropin))
+		}, "init", nil, "/90-more.conf must be a file that belongs to root and that only root can change"},
+		{"a program that others can change", func(t *testing.T, h *vaultHost) {
+			h.write(t, "program", nil)
+			openToOthers(t, h.path("program"))
 			setUnit("package_exec", h.path("program")+" server")(t, h)
 		}, "init", nil, "/program must be a file that belongs to root and that only root can change"},
 		{"a program that ends at once", setUnit("package_exec", "/bin/false server -config=/etc/vault.d/vault.hcl"), "init", yes, "Vault does not answer after 1 seconds"},
@@ -2117,6 +2205,27 @@ func TestVaultSetupRefusals(t *testing.T) {
 			}
 		}
 		h.run(t, "check").requireFailure(t, "this host has no Vault made by this script")
+
+		// The next run could find another tool behind the link.
+		if err := os.Mkdir(h.path("open"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(h.path("tool"), h.path("open/link")); err != nil {
+			t.Fatal(err)
+		}
+		h.tool = h.path("open/link")
+		h.run(t, "check").requireFailure(t, "this host has no Vault made by this script")
+		openToOthers(t, h.path("open"))
+		h.run(t, "check").requireFailure(t, "run this from a copy that only root can change. "+h.path("open")+" must be a folder that belongs to root")
+
+		// The wrapper leaves the link in the path.
+		h.write(t, "tool/internal/vault_setup.py", []byte("print(__file__)\n"))
+		command := exec.Command("bash", h.path("open/link/vault_setup.sh"))
+		command.Dir = h.folder
+		out, err := command.CombinedOutput()
+		if err != nil || string(out) != h.path("open/link/internal/vault_setup.py")+"\n" {
+			t.Errorf("the wrapper started %s, %v", out, err)
+		}
 	})
 
 	t.Run("without a terminal", func(t *testing.T) {

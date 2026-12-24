@@ -241,12 +241,15 @@ operator are in the runbook
 - **Nothing else changes the unit.** Another drop-in for `vault.service` could
   open Vault to the network or start another program. `check` names it, and the
   other actions refuse before they ask for anything. A drop-in that says only
-  which user Vault has is allowed. Vault's program must belong to root, and
-  nobody else may be able to change it. The unit file itself, from HashiCorp's
-  package, is taken as it is.
-- **Only root changes these files.** `check` names one that somebody else can
-  change, or that has an access control list, and `configure` gives it back its
-  rights. A private key that somebody else could read is replaced.
+  which user Vault has is allowed. What the unit file itself says, which comes
+  with HashiCorp's package, is taken as it is.
+- **Only root decides what Vault starts with.** The unit file, a drop-in that is
+  allowed, and Vault's program must belong to root. Nobody else may be able to
+  change one of them, put another in its place, or turn a link that leads to
+  it. Otherwise `check` names it, and the other actions refuse.
+- **Only root changes the script's files.** `check` names one that somebody
+  else can change, or that has an access control list, and `configure` gives it
+  back its rights. A private key that somebody else could read is replaced.
 - **Only the unit's own Vault gets the unseal key.** While `vault.service` does
   not run, or runs with another configuration, another program could answer at
   Vault's address, if it ever got hold of Vault's private key. So before

@@ -62,6 +62,7 @@ def main(action, unit):
             "UnitFileState": "enabled" if unit["enabled"] else "disabled",
             "User": unit["user"],
             "MainPID": unit["pid"] if active else 0,
+            "FragmentPath": unit["file"],
             "DropInPaths": " ".join(unit["dropins"]),
             "NeedDaemonReload": "no" if list(dropins_now(unit["folder"])) == [unit["dropins"], unit["dropins_written"]] else "yes",
             "ExecMainStartTimestamp": unit["started"],

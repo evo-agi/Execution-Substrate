@@ -8,7 +8,7 @@
 # Contract: .docs/system_overview/secret_store.md
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"  # with its links, which the tool checks
 # -I: ignore PYTHON* variables, the user site directory and the script's
 # directory on the import path. -B: write no bytecode next to the script.
 exec /usr/bin/python3 -I -B "${SCRIPT_DIR}/internal/vault_setup.py" "$@"
