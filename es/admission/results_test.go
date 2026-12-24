@@ -899,7 +899,7 @@ func TestRetainedResultAuthConflictingPublisherDoesNotOverwrite(t *testing.T) {
 	select {
 	case <-firstPrepared:
 	case outcome := <-firstOutcome:
-		t.Fatalf("first publisher failed before candidate preparation: %+v", outcome)
+		t.Fatalf("first publisher failed before candidate preparation: retained=%t err=%v", outcome.retained, outcome.err)
 	}
 	stagePath := filepath.Join(service.cfg.Execution.StagingRootDir, locator.RunID, "run", "result", "summary.txt")
 	if err := os.WriteFile(stagePath, []byte("other"), stableStageFileMode); err != nil {
@@ -917,11 +917,11 @@ func TestRetainedResultAuthConflictingPublisherDoesNotOverwrite(t *testing.T) {
 	select {
 	case <-secondPrepared:
 	case outcome := <-secondOutcome:
-		t.Fatalf("second publisher failed before candidate preparation: %+v", outcome)
+		t.Fatalf("second publisher failed before candidate preparation: retained=%t err=%v", outcome.retained, outcome.err)
 	}
 	releaseFirst()
 	if outcome := <-firstOutcome; outcome.err != nil || !outcome.retained {
-		t.Fatalf("first prepared candidate failed: %+v", outcome)
+		t.Fatalf("first prepared candidate failed: retained=%t err=%v", outcome.retained, outcome.err)
 	}
 	beforeFinal, err := os.ReadFile(service.retainedResultBundlePath(locator))
 	if err != nil {
@@ -933,7 +933,7 @@ func TestRetainedResultAuthConflictingPublisherDoesNotOverwrite(t *testing.T) {
 	}
 	releaseSecond()
 	if outcome := <-secondOutcome; outcome.err == nil || outcome.retained {
-		t.Fatalf("conflicting prepared publisher reported a win: %+v", outcome)
+		t.Fatalf("conflicting prepared publisher reported a win: retained=%t err=%v", outcome.retained, outcome.err)
 	}
 	afterFinal, err := os.ReadFile(service.retainedResultBundlePath(locator))
 	if err != nil || !bytes.Equal(afterFinal, beforeFinal) {

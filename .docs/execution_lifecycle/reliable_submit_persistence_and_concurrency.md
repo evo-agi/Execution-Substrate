@@ -211,10 +211,25 @@ contradict the model's claim phases, replay views, or non-disclosing decisions.
 
 The private port expresses reliable-submit durable semantics only:
 establish-or-load by `ClaimID`, load by `ClaimID`, and compare-and-swap by
-expected revision. It must not expose `*sql.DB`, `*sql.Tx`, pgx types, SQL
-strings, SQLite result codes, SQLSTATE, database paths, DSNs, raw opaque
-reference bytes outside the private codec, public DTOs, Coordinator identities,
-or Bridge identities. Backup is not part of the common port.
+expected revision. The same port also carries fresh load, replay-key
+verification and state transition, seal-use reservation and permit
+consumption, progress establishment and compare-and-swap, fixture
+storage-budget checks, the operational admission hint and admission write,
+the operational writer turn with its claim-slot, key, claim-insert,
+row-update and row-expiration operations, operational expiry key usability,
+unverifiable counts and candidate paging, and the replay-object allocation
+turn. Each port operation states its backend-neutral guarantee, including
+writer-lock scope, rollback, and what the caller learns when a commit outcome
+is unknown. Its test-only seams (claim commit-fault injection, the
+pre-progress-CAS observation, the admission-write commit replacement, and the
+operational turn's fault and prestage-proof fields) are private and have no
+production effect. Custody still opens and checks the local database file
+itself (`openOperationalDatabaseAnchor` and `OperationalCustody.qualify`), so a
+store that is not one local file needs more than this port. SQLite remains the
+only implementation of this port. It must not expose `*sql.DB`, `*sql.Tx`, pgx
+types, SQL strings, SQLite result codes, SQLSTATE, database paths, DSNs, raw
+opaque reference bytes outside the private codec, public DTOs, Coordinator
+identities, or Bridge identities. Backup is not part of the common port.
 
 ### Pure-Model Phase Versus Provider-Effect Facts
 
@@ -924,11 +939,15 @@ durable service derives and compares operation descriptors. SQLite row scan,
 write, CAS, physical constraints, and migrations persist them. Shared backend
 conformance covers the same semantics.
 
-The private `claimStore` port remains establish/load/CAS. No PostgreSQL-specific
-type, SQLSTATE, DSN, advisory-lock, TLS, credential, schema, or operational
-behavior enters the private port. A future PostgreSQL backend may implement the
-same private service contract and conformance suite without leaking backend
-details into service semantics.
+The private `claimStore` port carries claim establishment, load and
+compare-and-swap together with fresh load, replay-key use, progress writes,
+operational admission, the operational writer turn, operational expiry and
+replay-object allocation; SQL text and connection handling stay in the
+SQLite-named implementation files. No PostgreSQL-specific type, SQLSTATE, DSN,
+advisory-lock, TLS, credential, schema, or operational behavior enters the
+private port. SQLite remains the only implementation. A future PostgreSQL
+backend may implement the same private service contract and conformance suite
+without leaking backend details into service semantics.
 
 Implementation ordering is frozen:
 
@@ -1096,7 +1115,9 @@ ES-owned reliable-submit state-path configuration addition remain a later
 tranche.
 
 The completed latest-operation source repair preserves the private
-establish/load/CAS `claimStore` port shape. Later reliable-submit gates remain
+establish/load/CAS `claimStore` port shape. This port refactoring extends that
+same port over the custody, admission, handoff, expiry and progress operations
+listed in section 5. Later reliable-submit gates remain
 runtime consumption and original-key availability for the now-unwired private
 v1 binding, durable material custody, state/store lifecycle and configuration,
 Nomad reconciliation, and public runtime enablement. Those later
@@ -1889,7 +1910,7 @@ out-of-band database replacement.
 | Allocation boundary | Required action and disposition |
 | --- | --- |
 | Publisher entry | Check custody/permit/frozen identity and request before allocation. Scope 1 first qualifies custody/parents, the frozen value and permit presence. Then arrange irreversible burn before checking permit ownership or allocation. Scope 2 retains its wrapper burn rules. The allocator itself neither consumes a permit nor changes a grant. |
-| Acquire and establish release ownership | Acquire one exact connection via `c.store.checkedConn(ctx)`. Install an allocator-local release guard before BEGIN dispatch. If canceled before dispatch, normally release any unused connection and refuse. An acquisition or qualification error also refuses. |
+| Acquire and establish release ownership | The store acquires one exact connection and installs the allocator-local release guard before BEGIN dispatch inside `runReplayObjectAllocation`. If canceled before dispatch, normally release any unused connection and refuse. An acquisition or qualification error also refuses. |
 | BEGIN dispatched | On the caller context issue exactly one raw `BEGIN IMMEDIATE` on that connection. A nil response enters the known-open critical section. An uncertain response forbids ordinary release and goes to exact discard, with no ROLLBACK or second BEGIN. |
 | Count and exclusive create | In the known transaction, validate the held and visible root/objects/v1 identity chain. Count every name other than dot entries on a fresh no-follow descriptor for that same directory, reading at most 33 names. Inert and orphan names count. At 32 or more, refuse. Below that bound, use only the preselected validated basename and one descriptor-relative `Openat(O_CREAT\|O_EXCL\|O_RDWR\|O_NOFOLLOW\|O_CLOEXEC, 0600)`. Collision, I/O failure, suspected drift or observed cancellation refuses, without retry or adopting the name. |
 | Record descriptor ownership | Own any created FD immediately, before checks or cancellation branches. Normalize mode only on that freshly owned FD. Require a regular empty owner/group-matching file with mode 0600 and link count 1. Compare held FD and no-follow visible name by device/inode, owner/group, type, mode and link count. Verify the directory identity chain. Close the count descriptor on every path. |
@@ -2106,8 +2127,9 @@ Open decisions:
 - exact Nomad reconciliation query and evidence rules;
 - exact runtime submit integration tranche.
 
-A future PostgreSQL backend may implement the same private claim-store port and
-shared conformance suite only after a separately accepted requirement justifies
-managed database operation. That later backend must preserve active claims,
+SQLite remains the only implemented claim-store backend; this port refactoring
+adds no second database implementation. A future PostgreSQL backend may
+implement the same private claim-store port and shared conformance suite only
+after a separately accepted requirement justifies managed database operation. That later backend must preserve active claims,
 tombstones, immutable `RunRef` values, receipts, revisions, effect facts,
 ambiguity, and no-reuse semantics through a separate contract and audit.

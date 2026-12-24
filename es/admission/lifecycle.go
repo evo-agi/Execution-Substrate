@@ -254,13 +254,13 @@ func (s *Service) logs(ctx context.Context, runID string, allowIncomplete bool) 
 		}
 	}
 
-	fetched, err := s.nomadClient.fetchTaskLogs(ctx, allocation.ID, nomadTaskName)
-	if err != nil {
-		return ExecutionLogsResult{}, err
-	}
 	terminalObserved := allocationTerminal(allocation)
 	if terminalObserved {
 		s.maybeRetainTerminalResult(locator, submitter, allocation)
+	}
+	fetched, err := s.nomadClient.fetchTaskLogs(ctx, allocation.ID, nomadTaskName)
+	if err != nil {
+		return ExecutionLogsResult{}, err
 	}
 
 	// The log of a run that goes on is not complete, and needs no refusal for

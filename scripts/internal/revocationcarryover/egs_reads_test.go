@@ -62,6 +62,7 @@ func TestReadsEGSJSONAsEGSDoes(t *testing.T) {
 		{"an unknown field inside runtime_trust", head + `"runtime_trust":{` + signers + `,"artifact_policy":{"revoked_artifacts":["` + operatorV1Digest + `"]},"extra":1}}`},
 		{"an unknown top-level field", head + `"extra":1,"runtime_trust":` + with + `}`},
 		{"a second document after the first", head + `"runtime_trust":` + with + `}{}`},
+		{"two revoked digests in reverse order", head + `"runtime_trust":{` + signers + `,"artifact_policy":{"revoked_artifacts":["` + controlPlaneV1Digest + `","` + operatorV1Digest + `"]}}}`},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "egs.json")
