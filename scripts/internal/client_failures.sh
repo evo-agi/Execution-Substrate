@@ -10,6 +10,37 @@ CLIENT_MAX_TIME_SECONDS=300
 # trap knows whether the caller still has to be told.
 CLIENT_FAILURE_REPORTED="false"
 
+# client_default_signals SIGNAL... lets these signals end the script, as they do
+# without a trap.
+#
+# Without a trap, bash only notes the signal at first. If a child ends next, as
+# the one in "$(...)" does, bash runs the EXIT trap inside its handler for ended
+# children, perhaps in the middle of its own memory allocation. macOS then kills
+# its bash 3.2, and the EXIT trap leaves no report. With a trap for the signal,
+# that bash ends the script between two commands.
+#
+# Bash 5.2 can crash the same way, but far less often than a trap fails there:
+# one that runs during "$(...)" can end the script with a syntax error.
+client_default_signals() {
+  local name
+
+  for name in "$@"; do
+    if (( BASH_VERSINFO[0] < 4 )); then
+      trap "trap - ${name}; kill -${name} \"\$\$\"" "${name}"
+    else
+      trap - "${name}"
+    fi
+  done
+}
+
+if (( BASH_VERSINFO[0] < 4 )); then
+  # "trap - SIGNAL" goes back to what the signal did before its first trap. Only
+  # if there was an EXIT trap by then does the signal still run one, and the
+  # scripts set theirs later.
+  trap : EXIT
+  client_default_signals INT TERM HUP
+fi
+
 CLIENT_FAILURES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLIENT_FAILURES_REPO_ROOT="$(cd "${CLIENT_FAILURES_DIR}/../.." && pwd)"
 CLIENT_TROUBLESHOOTING_RUNBOOK="${CLIENT_FAILURES_REPO_ROOT}/.runbooks/system/Governed Execution ES System Bring-Up.md"
@@ -375,14 +406,14 @@ client_run_request() {
   local curl_exit=0
   trap 'client_request_hup="true"' HUP
   if ! client_request_status_path="$(mktemp "${TMPDIR:-/tmp}/client-run-request-status.$$.XXXXXXXXXX" 2>/dev/null)"; then
-    trap - HUP
+    client_default_signals HUP
     if [[ "${client_request_hup}" == "true" ]]; then
       kill -HUP "$$"
     fi
     printf 'client_run_request: cannot create a temporary file in %s\n' "${TMPDIR:-/tmp}" >&2
     return 7
   fi
-  trap - HUP
+  client_default_signals HUP
   if [[ "${client_request_hup}" == "true" ]]; then
     kill -HUP "$$"
   fi
@@ -390,6 +421,9 @@ client_run_request() {
   exec 4<"${client_request_status_path}"
   rm -f "${client_request_status_path}"
   trap 'trap - INT; kill -INT "$$"' INT
+  # No trap for these two while curl runs: bash would wait for curl to end
+  # before it runs one.
+  trap - TERM HUP
   set +e
   curl "${args[@]}" "${url}" >&3 2>"${stderr_path}"
   curl_exit=$?
@@ -397,7 +431,7 @@ client_run_request() {
   exec 3>&-
   exec 4<&-
   set -e
-  trap - INT
+  client_default_signals INT TERM HUP
 
   if (( curl_exit != 0 )); then
     return "${curl_exit}"
