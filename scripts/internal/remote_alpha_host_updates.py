@@ -237,6 +237,14 @@ def systemctl(*args, check=True):
     return run("/usr/bin/systemctl", *args, timeout=300, check=check).stdout.strip()
 
 
+def start(name, how="start"):
+    """Start or restart a service, also one that failed again and again just
+    now. systemd counts those starts and soon refuses one more, but this one
+    comes after a repair."""
+    systemctl("reset-failed", name, check=False)
+    systemctl(how, name)
+
+
 def unit(name, prop):
     return systemctl("show", f"{name}.service", "-p", prop, "--value")
 
@@ -769,7 +777,7 @@ def bring_back(reason, es, *names):
     problems = []
     for name in names:
         try:
-            systemctl("start", name)
+            start(name)
         except Failed as exc:
             problems.append(str(exc))
     try:
@@ -820,7 +828,7 @@ def es_problem():
 def start_es(was="ready"):
     """Start ES if it ran, and wait until it is ready if it was."""
     if was:
-        systemctl("start", "es")
+        start("es")
     if was == "ready":
         wait_for_es()
 
@@ -1030,7 +1038,7 @@ def start_nomad(version):
     is this version."""
     systemctl("daemon-reload")
     systemctl("reenable", "nomad")
-    systemctl("start", "nomad")
+    start("nomad")
     prove_nomad(version)
 
 
@@ -1471,7 +1479,7 @@ def cmd_run_window(_args):
             done.append(f"finished the {earlier['command']} of {earlier['since']}")
             say(f"{earlier['command']} of {earlier['since']} did not bring back what it stopped; starting what is down")
             for name in earlier["running"]:
-                systemctl("start", name)
+                start(name)
         updates = held_updates()
         if updates or docker_is_new_to_nomad() or any(replaced_files(name) for name in (*RESTARTED, "es")):
             es = stop_es("run-window")
@@ -1487,7 +1495,7 @@ def cmd_run_window(_args):
                 else:
                     continue
                 STOPPED.append(name)
-                systemctl("restart", name)
+                start(name, "restart")
                 done.append(f"restarted {name}")
             if es:
                 done.append("restarted es")
@@ -1552,7 +1560,7 @@ def check_services():
     if not problems:
         here = [name for name in KEPT_RUNNING if unit(name, "LoadState") != "not-found"]
         yield True, f"running: {', '.join(here)}" + ("; ES is ready" if "es" in here else "")
-    if not stopped("nomad"):
+    if active("nomad"):
         try:
             yield True, prove_placement(seconds=10)
         except (Refusal, Failed) as exc:

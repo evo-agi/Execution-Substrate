@@ -85,6 +85,8 @@ def host_change(args):
             shutil.rmtree(root + "/fake/loaded", ignore_errors=True)
         if args[1] in ("start", "restart", "stop", "enable", "disable"):
             program = loaded(names[0])[1]
+            if args[1] in ("start", "restart"):
+                os.unlink(f"{root}/fake/reset/{names[0]}")  # as in the stand-in systemctl
             if args[1] in ("start", "restart") and program and not os.path.exists(root + program):
                 return "no such program"
             if args[1] == "start" and state(names[0]) == "active":
@@ -147,6 +149,10 @@ def host_answer(args):
     raise AssertionError(args)
 
 def host_run(*args, timeout=120, env=None, check=True):
+    if args[1] == "reset-failed":
+        with silence():
+            write(f"/fake/reset/{args[2]}.service", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
     changes = args[0].endswith("systemctl") and args[1] != "show" or args[0].endswith("dpkg") or "nomad_release_fetch" in args[-1] \
         or args[0].endswith("unattended-upgrade") and "--dry-run" not in args
     name = " ".join(args[:3])

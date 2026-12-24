@@ -115,10 +115,17 @@ case $name in
           *) cat "$fake/units/$2/$4" 2>/dev/null ;;
         esac
         exit 0 ;;
+      reset-failed)
+        mkdir -p "$fake/reset"; : >"$fake/reset/$2.service"
+        # What systemd says of a unit that it has forgotten.
+        echo "Failed to reset failed state of unit $2.service: Unit $2.service not loaded."; exit 1 ;;
       start|stop|restart|enable|disable)
         log "systemctl $*"
         for unit in "$@"; do :; done
         [[ $unit == *.* ]] || unit=$unit.service
+        # This systemd has seen so many starts that it refuses each one that
+        # does not come after reset-failed.
+        [[ $1 != start && $1 != restart ]] || rm "$fake/reset/$unit" 2>/dev/null || { echo "Job for $unit failed because start of the service was attempted too often."; exit 1; }
         [[ $1 != *able ]] || rm -rf "$fake/loaded"
         known "$unit" || { echo "Failed to $1 $unit: Unit $unit not loaded."; exit 5; }
         [[ $1 != disable || -n $(unit_file "$unit") ]] || { echo "Failed to disable unit: Unit file $unit does not exist."; exit 1; }
@@ -2591,6 +2598,8 @@ func TestHostUpdatesCheck(t *testing.T) {
 		}, "attention  this host has no nomad.service", false},
 		{"the host has no containerd", func(h *updatesHost) { _ = os.RemoveAll(h.path("/fake/units/containerd.service")) },
 			"attention  this host has no containerd.service", false},
+		{"Nomad starts again and again", func(h *updatesHost) { h.write("/fake/units/nomad.service/ActiveState", "activating\n", 0o644) },
+			"attention  nomad is activating; start it with: sudo systemctl start nomad", false},
 		{"ES starts again and again", func(h *updatesHost) { h.write("/fake/units/es.service/ActiveState", "activating\n", 0o644) },
 			"attention  es is activating; start it with: sudo systemctl start es", false},
 		{"ES is not ready", func(h *updatesHost) { h.write("/fake/health", `{"status": "unhealthy", "ready": false}`, 0o644) },
@@ -2670,8 +2679,9 @@ func TestHostUpdatesCheck(t *testing.T) {
 			test.prepare(h)
 			before := h.files()
 			output, code, log := h.run("check")
-			// A plan is only a question. A Nomad that is down is not asked.
-			if strings.HasPrefix(test.want, "attention  nomad is failed") || strings.Contains(test.want, "no Nomad token") || strings.Contains(test.want, "no nomad.service") {
+			// A plan is only a question. A Nomad that does not run is not asked,
+			// because that would wait for it.
+			if strings.HasPrefix(test.want, "attention  nomad is ") || strings.Contains(test.want, "no Nomad token") || strings.Contains(test.want, "no nomad.service") {
 				h.wantLog(log)
 			} else {
 				h.wantLog(log, "nomad_acl placement")
