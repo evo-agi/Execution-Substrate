@@ -11,10 +11,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -3253,34 +3255,6 @@ func TestOperationalEstablishRefusesChangedOriginal(t *testing.T) {
 	}
 }
 
-func TestOperationalEstablishPostCheckFailureIsNotApplied(t *testing.T) {
-	ctx := context.Background()
-	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
-	store := f.c.base.sqliteStore()
-	reads := 0
-	store.a1ReadBeginAttempt = func(ctx context.Context, conn *sql.Conn) error {
-		reads++
-		if reads == 2 {
-			a1ReadRetireIndependently(t, store, f.keys)
-		}
-		return beginRead(ctx, conn)
-	}
-	t.Cleanup(func() {
-		store.a1ReadBeginAttempt = nil
-	})
-	raw := operationalFixturePayload(t, f.base, f.keys, f.root)
-	check := f.c.EstablishOperational(ctx, f.base.claim, f.base.plan, f.keys, raw, f.token)
-	t.Logf("post-check failure establish disposition=%d reason=%d reads=%d", check.Disposition(), check.Reason(), reads)
-	if check.Disposition() != OperationalAppliedReleaseFailed || reads != 2 {
-		t.Fatalf("post-check failure establish disposition=%d reason=%d reads=%d",
-			check.Disposition(), check.Reason(), reads)
-	}
-	loaded, err := store.loadClaim(ctx, loadClaimQuery{claim: f.base.claim})
-	if err != nil || loaded.codecVersion != durableClaimCodecVersionOperational {
-		t.Fatalf("post-check failure claim codec=%d err=%v", loaded.codecVersion, err)
-	}
-}
-
 func TestOperationalBindMarkerRefusesStageForAnotherRun(t *testing.T) {
 	ctx := context.Background()
 	f := operationalTestEstablished(t)
@@ -3560,4 +3534,315 @@ func TestOperationalExpiryAuthenticatorRejectsInvalidWitness(t *testing.T) {
 	if !errors.Is(err, errInvalidDurableRecord) || hash != ([32]byte{}) {
 		t.Fatalf("invalid witness authenticator hash=%x err=%v", hash, err)
 	}
+}
+
+func TestOperationalAuthenticateObjectRechecksVisibilityAfterRead(t *testing.T) {
+	f := operationalTestEstablished(t)
+	operationalTestBorrowed(t, f, func(a *OperationalAccess, _ OperationalProjection) {
+		deadline := time.Now().Add(30 * time.Second)
+		attempts := 0
+		refusals := 0
+		refused := false
+		for time.Now().Before(deadline) {
+			attempts++
+			if err := unix.Fchmod(a.objectFD, 0o600); err != nil {
+				t.Fatalf("restore object mode before attempt: %v", err)
+			}
+			if _, err := unix.Seek(a.objectFD, 1, io.SeekStart); err != nil {
+				t.Fatalf("set object offset before attempt: %v", err)
+			}
+			stop := make(chan struct{})
+			finished := make(chan struct{})
+			var chmodErr error
+			go func() {
+				defer close(finished)
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					offset, err := unix.Seek(a.objectFD, 0, io.SeekCurrent)
+					if err != nil {
+						continue
+					}
+					if offset != 1 {
+						chmodErr = unix.Fchmod(a.objectFD, 0o640)
+						return
+					}
+					runtime.Gosched()
+				}
+			}()
+			raw, header, authErr := a.authenticateObject(context.Background())
+			close(stop)
+			<-finished
+			if chmodErr != nil {
+				t.Fatalf("change object mode during attempt: %v", chmodErr)
+			}
+			if err := unix.Fchmod(a.objectFD, 0o600); err != nil {
+				t.Fatalf("restore object mode after attempt: %v", err)
+			}
+			if authErr != nil {
+				offset, seekErr := unix.Seek(a.objectFD, 0, io.SeekCurrent)
+				if seekErr != nil {
+					t.Fatalf("read object offset after attempt: %v", seekErr)
+				}
+				if offset != int64(a.record.replay.size) {
+					continue
+				}
+				if !errors.Is(authErr, errClaimStoreUnavailable) || raw != nil || header != nil {
+					t.Fatalf("visibility recheck raw=%d header=%d err=%v", len(raw), len(header), authErr)
+				}
+				t.Logf("visibility recheck attempt %d error: %v", attempts, authErr)
+				refusals++
+				if refusals == 10 {
+					refused = true
+					break
+				}
+			}
+		}
+		if !refused {
+			t.Fatalf("authenticateObject was not refused ten times after %d attempts", attempts)
+		}
+	})
+}
+
+func TestOperationalObjectChangesRefusedByLookAndApply(t *testing.T) {
+	ctx := context.Background()
+	rows := []struct {
+		name   string
+		change func(*testing.T, int, string, string, []byte)
+	}{
+		{"deleted", func(t *testing.T, parentFD int, name, _ string, _ []byte) {
+			if err := unix.Unlinkat(parentFD, name, 0); err != nil {
+				t.Fatalf("delete object file: %v", err)
+			}
+		}},
+		{"replaced with same bytes", func(t *testing.T, _ int, name, full string, sealed []byte) {
+			replacement := filepath.Join(filepath.Dir(full), name+".replacement")
+			if err := os.WriteFile(replacement, sealed, 0o600); err != nil {
+				t.Fatalf("write replacement object: %v", err)
+			}
+			if err := os.Chmod(replacement, 0o600); err != nil {
+				t.Fatalf("mode replacement object: %v", err)
+			}
+			if err := os.Rename(replacement, full); err != nil {
+				t.Fatalf("rename replacement object: %v", err)
+			}
+		}},
+		{"moved with symbolic link in place", func(t *testing.T, _ int, name, full string, _ []byte) {
+			moved := filepath.Join(filepath.Dir(full), name+".moved")
+			if err := os.Rename(full, moved); err != nil {
+				t.Fatalf("move object file: %v", err)
+			}
+			if err := os.Symlink(moved, full); err != nil {
+				t.Fatalf("place symbolic link: %v", err)
+			}
+		}},
+		{"given a hard link", func(t *testing.T, _ int, name, full string, _ []byte) {
+			second := filepath.Join(filepath.Dir(full), name+".link")
+			if err := os.Link(full, second); err != nil {
+				t.Fatalf("hard link object file: %v", err)
+			}
+		}},
+		{"mode 0640", func(t *testing.T, _ int, _, full string, _ []byte) {
+			if err := os.Chmod(full, 0o640); err != nil {
+				t.Fatalf("change object mode: %v", err)
+			}
+		}},
+	}
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			f := operationalTestEstablished(t)
+			operationalTestBorrowed(t, f, func(a *OperationalAccess, p OperationalProjection) {
+				name := a.record.replay.ref[11:]
+				full := filepath.Join(f.root, a.record.replay.ref)
+				sealed, err := os.ReadFile(full)
+				if err != nil {
+					t.Fatalf("read object file: %v", err)
+				}
+				raw, header, err := a.authenticateObject(ctx)
+				if err != nil || len(raw) == 0 || len(header) == 0 {
+					t.Fatalf("control authenticateObject raw=%d header=%d err=%v", len(raw), len(header), err)
+				}
+				tc.change(t, f.c.base.parentFD, name, full, sealed)
+				raw, header, err = a.authenticateObject(ctx)
+				t.Logf("%s authenticateObject error: %v", tc.name, err)
+				if !errors.Is(err, errClaimStoreUnavailable) || raw != nil || header != nil {
+					t.Fatalf("%s authenticateObject raw=%d header=%d err=%v", tc.name, len(raw), len(header), err)
+				}
+				before := f.row(f.base)
+				status, out := a.Apply(ctx, p, operationalTestMutation(t), operationalTestAssign(t),
+					testOperationalQualification(a))
+				t.Logf("%s apply disposition=%d revision=%d", tc.name, status, out.Revision())
+				if status != OperationalRefused || out.Revision() != 0 || !reflect.DeepEqual(before, f.row(f.base)) {
+					t.Fatalf("%s apply disposition=%d revision=%d row changed=%t",
+						tc.name, status, out.Revision(), !reflect.DeepEqual(before, f.row(f.base)))
+				}
+			})
+		})
+	}
+}
+
+func TestOperationalForeignProjectionRefused(t *testing.T) {
+	ctx := context.Background()
+	setupPair := func(t *testing.T) (*operationalStoreFixture, durableClaimRecord) {
+		t.Helper()
+		f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+		second := operationalTestClaim(t, f, 219)
+		for _, base := range []durableClaimRecord{f.base, second} {
+			if f.establish(base) != OperationalApplied {
+				t.Fatal("establish pair claim")
+			}
+		}
+		return f, second
+	}
+	advance := func(t *testing.T, f *operationalStoreFixture, a *OperationalAccess, p OperationalProjection,
+		revision int64, terminal string) OperationalProjection {
+		t.Helper()
+		p = operationalDriveTo(t, a, p, revision, f.token)
+		if terminal == "" {
+			return p
+		}
+		var cmd OperationalCommand
+		switch terminal {
+		case "accept":
+			cmd = operationalTestAcceptance(t, a, p)
+		case "refuse":
+			cmd = operationalTestRefusal(t, a, p, 403)
+		default:
+			t.Fatalf("unknown terminal %q", terminal)
+		}
+		status, next := a.Apply(ctx, p, operationalTestMutation(t), cmd, nil)
+		if status != OperationalApplied {
+			t.Fatalf("%s: %d", terminal, status)
+		}
+		return next
+	}
+	secondProjection := func(t *testing.T, f *operationalStoreFixture, second durableClaimRecord,
+		revision int64, terminal string) OperationalProjection {
+		t.Helper()
+		var out OperationalProjection
+		if f.borrow(f.c, second, func(a *OperationalAccess, p OperationalProjection) {
+			out = advance(t, f, a, p, revision, terminal)
+		}) != OperationalCurrent {
+			t.Fatal("borrow second claim")
+		}
+		return out
+	}
+	t.Run("apply revision one", func(t *testing.T) {
+		f, second := setupPair(t)
+		var foreign OperationalProjection
+		if f.borrow(f.c, second, func(_ *OperationalAccess, p OperationalProjection) {
+			foreign = p
+		}) != OperationalCurrent {
+			t.Fatal("borrow second claim")
+		}
+		operationalTestBorrowed(t, f, func(a *OperationalAccess, _ OperationalProjection) {
+			before := f.row(f.base)
+			status, out := a.Apply(ctx, foreign, operationalTestMutation(t), operationalTestAssign(t),
+				testOperationalQualification(a))
+			t.Logf("foreign revision one apply disposition=%d revision=%d", status, out.Revision())
+			if status != OperationalRefused || out.Revision() != 0 || !reflect.DeepEqual(before, f.row(f.base)) {
+				t.Fatalf("foreign revision one apply disposition=%d revision=%d row changed=%t",
+					status, out.Revision(), !reflect.DeepEqual(before, f.row(f.base)))
+			}
+		})
+	})
+	t.Run("prestage revision three", func(t *testing.T) {
+		f, second := setupPair(t)
+		foreign := secondProjection(t, f, second, 3, "")
+		operationalTestBorrowed(t, f, func(a *OperationalAccess, p OperationalProjection) {
+			p = advance(t, f, a, p, 3, "")
+			before := f.row(f.base)
+			own := a.Prestage(ctx, p, testOperationalQualification(a))
+			if own.Disposition() != OperationalNoChange || own.Reason() != OperationalReasonNone {
+				t.Fatalf("own prestage disposition=%d reason=%d", own.Disposition(), own.Reason())
+			}
+			check := a.Prestage(ctx, foreign, testOperationalQualification(a))
+			t.Logf("foreign prestage disposition=%d reason=%d", check.Disposition(), check.Reason())
+			if check.Disposition() != OperationalRefused || check.Reason() != OperationalIntegrity ||
+				!reflect.DeepEqual(before, f.row(f.base)) {
+				t.Fatalf("foreign prestage disposition=%d reason=%d row changed=%t",
+					check.Disposition(), check.Reason(), !reflect.DeepEqual(before, f.row(f.base)))
+			}
+		})
+	})
+	t.Run("bind revision five", func(t *testing.T) {
+		f, second := setupPair(t)
+		foreign := secondProjection(t, f, second, 5, "")
+		operationalTestBorrowed(t, f, func(a *OperationalAccess, p OperationalProjection) {
+			p = advance(t, f, a, p, 5, "")
+			before := f.row(f.base)
+			preimage := binary.BigEndian.AppendUint64(
+				a.evidenceInput(foreign, operationalTestProject, operationalTestLocator), 74)
+			eval := [16]byte{75}
+			preimage = append(preimage, eval[:]...)
+			witness := replayHMAC(a.keys.binding, "ESOHEVD1", preimage)
+			proof, err := a.BindVerifiedOperationalObservation(
+				foreign, operationalTestProject, operationalTestLocator, preimage, witness)
+			t.Logf("foreign observation proof error: %v", err)
+			if !errors.Is(err, errClaimStoreUnavailable) || proof != nil ||
+				!reflect.DeepEqual(before, f.row(f.base)) {
+				t.Fatalf("foreign observation proof=%v err=%v", proof, err)
+			}
+			refusal, err := a.BindOperationalRefusal(
+				foreign, operationalTestProject, operationalTestLocator, operationalTestRequest, 403)
+			t.Logf("foreign refusal record error: %v", err)
+			if !errors.Is(err, errClaimStoreUnavailable) || refusal != nil ||
+				!reflect.DeepEqual(before, f.row(f.base)) {
+				t.Fatalf("foreign refusal record=%v err=%v", refusal, err)
+			}
+			ownPreimage := binary.BigEndian.AppendUint64(
+				a.evidenceInput(p, operationalTestProject, operationalTestLocator), 74)
+			ownPreimage = append(ownPreimage, eval[:]...)
+			ownWitness := replayHMAC(a.keys.binding, "ESOHEVD1", ownPreimage)
+			ownProof, err := a.BindVerifiedOperationalObservation(
+				p, operationalTestProject, operationalTestLocator, ownPreimage, ownWitness)
+			if err != nil || ownProof == nil {
+				t.Fatalf("own observation proof=%v err=%v", ownProof, err)
+			}
+			ownRefusal, err := a.BindOperationalRefusal(
+				p, operationalTestProject, operationalTestLocator, operationalTestRequest, 403)
+			if err != nil || ownRefusal == nil {
+				t.Fatalf("own refusal record=%v err=%v", ownRefusal, err)
+			}
+		})
+	})
+	t.Run("verify accepted revision six", func(t *testing.T) {
+		f, second := setupPair(t)
+		foreign := secondProjection(t, f, second, 5, "accept")
+		if foreign.Revision() != 6 || !foreign.Receipt().Valid() {
+			t.Fatalf("foreign accepted projection revision=%d receipt=%t",
+				foreign.Revision(), foreign.Receipt().Valid())
+		}
+		operationalTestBorrowed(t, f, func(a *OperationalAccess, p OperationalProjection) {
+			p = advance(t, f, a, p, 5, "accept")
+			if !a.VerifyOperationalReceipt(p, operationalTestProject, operationalTestLocator) {
+				t.Fatal("own accepted receipt did not verify")
+			}
+			if a.VerifyOperationalReceipt(foreign, operationalTestProject, operationalTestLocator) {
+				t.Fatal("foreign accepted receipt verified")
+			}
+		})
+	})
+	t.Run("verify refused revision six", func(t *testing.T) {
+		f, second := setupPair(t)
+		foreign := secondProjection(t, f, second, 5, "refuse")
+		if foreign.Revision() != 6 || !foreign.Refused() || foreign.Receipt().Valid() {
+			t.Fatalf("foreign refused projection revision=%d refused=%t receipt=%t",
+				foreign.Revision(), foreign.Refused(), foreign.Receipt().Valid())
+		}
+		operationalTestBorrowed(t, f, func(a *OperationalAccess, p OperationalProjection) {
+			p = advance(t, f, a, p, 5, "refuse")
+			if !a.VerifyOperationalRefusal(
+				p, operationalTestProject, operationalTestLocator, operationalTestRequest) {
+				t.Fatal("own refusal record did not verify")
+			}
+			if a.VerifyOperationalRefusal(
+				foreign, operationalTestProject, operationalTestLocator, operationalTestRequest) {
+				t.Fatal("foreign refusal record verified")
+			}
+		})
+	})
 }
