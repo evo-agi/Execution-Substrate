@@ -10,11 +10,11 @@
 #
 # Every tool that rewrites a service config in /etc/execution-substrate
 # holds one lock for its whole run, from before its first read of a config:
-# the user identity helper, the ES and AGS upgrades, the signing key
-# rotation, the recovery reissue and the helpers with a copy of this
-# function. Each of them reads a config and later replaces the whole file,
-# so without the lock one of them can put back what another one changed in
-# between, such as a revocation.
+# the user identity helper, the ES upgrade, the service upgrade (of ARS, AGS
+# or EGS), the signing key rotation, the recovery reissue and the helpers
+# with a copy of this function. Each of them reads a config and later
+# replaces the whole file, so without the lock one of them can put back what
+# another one changed in between, such as a revocation.
 #
 # The function takes that lock without waiting, on file descriptor 9 of the
 # calling shell, which keeps it until the shell ends. It refuses, before
@@ -48,7 +48,7 @@ if mode & 0o077:
     # open the file can hold the lock and keep every tool that takes it out.
     sys.exit(
         f"remote alpha user identity lock: the lock file {path} can be opened by other accounts (mode {mode:04o}), "
-        "and any of them could hold it and keep this step, the user identity helper, the ES upgrade, the AGS upgrade, "
+        "and any of them could hold it and keep this step, the user identity helper, the ES upgrade, the service upgrade, "
         "the signing key rotation, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue "
         f"out; nothing was changed. Once none of them runs (fuser -v {path} lists each process that has it open), "
         "remove it and run this again: the next run makes it 0600"
@@ -58,8 +58,8 @@ try:
 except BlockingIOError:
     sys.exit(
         "remote alpha user identity lock: another run of this step, a run of the user identity helper "
-        "(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the AGS "
-        "upgrade (scripts/remote_alpha_upgrade_ags.sh), of the signing key rotation "
+        "(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the "
+        "service upgrade (scripts/remote_alpha_upgrade_service.sh), of the signing key rotation "
         "(scripts/remote_alpha_rotate_signing_keys.sh), of the ES config/TLS preparation "
         "(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
         "(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or of the recovery "

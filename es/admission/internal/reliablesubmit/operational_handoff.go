@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -337,8 +338,8 @@ type OperationalCustody struct {
 	privateReplayRedacted
 	self          *OperationalCustody
 	base          *PrivateReplayCustody
-	dbFD          int
 	db            unix.Stat_t
+	open          io.Closer // Keeps the file of db open, so that no other file can get its inode number.
 	mu            sync.RWMutex
 	fault         operationalCommitFault
 	prestageProof OperationalPrestageProofHooks
@@ -377,14 +378,14 @@ func OpenProvisionedOperationalCustody(ctx context.Context, root string) (*Opera
 	if err != nil {
 		return nil, err
 	}
-	fd, err := openOperationalDatabaseAnchor(base)
+	db, open, err := openOperationalDatabaseAnchor(ctx, base)
 	if err != nil {
 		_ = base.Close()
 		return nil, errClaimStoreUnavailable
 	}
-	c := &OperationalCustody{base: base, dbFD: fd}
+	c := &OperationalCustody{base: base, db: db, open: open}
 	c.self = c
-	if unix.Fstat(fd, &c.db) != nil || c.qualify() != nil {
+	if c.qualify() != nil {
 		_ = c.Close()
 		return nil, errClaimStoreUnavailable
 	}
@@ -400,11 +401,11 @@ func (c *OperationalCustody) Close() error {
 	if c.base == nil {
 		return nil
 	}
-	fd, base := c.dbFD, c.base
-	c.dbFD, c.base = -1, nil
+	open, base := c.open, c.base
+	c.open, c.base = nil, nil
 	c.prestageProof = OperationalPrestageProofHooks{}
 	c.releaseProof = nil
-	return errors.Join(unix.Close(fd), base.Close())
+	return errors.Join(open.Close(), base.Close())
 }
 
 type OperationalDisposition uint8
@@ -1107,43 +1108,38 @@ func (*OperationalStageProof) operationalCommand() {}
 
 func (a *OperationalAccess) BindOperationalStage(p OperationalProjection, project, locator [32]byte, first []byte,
 	measure func() ([]byte, error)) (*OperationalStageProof, error) {
-	if !a.canBind(p, 3) || project == [32]byte{} || locator == [32]byte{} ||
+	// Revision 4 is a row that a stopped attempt stamped. The attempt that goes
+	// on writes no second stamp, so it must have measured the stored one.
+	ref := sha256.Sum256(first)
+	if p.revision != 3 && (p.revision != 4 || ref != p.stamp) || !a.canBind(p, p.revision) || project == [32]byte{} || locator == [32]byte{} ||
 		p.intent != operationalIntentRef(p, locator) || measure == nil || !validOperationalStagePreimage(p, project, first) {
 		return nil, errClaimStoreUnavailable
 	}
 	stage := &OperationalStageProof{access: a, projection: p, project: project, locator: locator,
-		ref: sha256.Sum256(first), preimage: bytes.Clone(first), measure: measure}
+		ref: ref, preimage: bytes.Clone(first), measure: measure}
 	stage.self = stage
 	return stage, nil
 }
 
 func validOperationalStagePreimage(p OperationalProjection, project [32]byte, raw []byte) bool {
-	prefix := operationalAppendFrame(append([]byte("ESOHSTG1"), p.original[:]...), []byte(p.run))
+	prefix := operationalAppendFrame(append([]byte("ESOHSTG2"), p.original[:]...), []byte(p.run))
 	prefix = append(prefix, p.intent[:]...)
 	prefix = append(prefix, project[:]...)
-	const identitySize = 37
-	if len(raw) < len(prefix)+2*identitySize+2 || len(raw) > 2048 || !bytes.HasPrefix(raw, prefix) {
+	// Each entry's metadata is its type, owner, group and mode.
+	const metadataSize = 13
+	if len(raw) < len(prefix)+metadataSize+2 || len(raw) > 2048 || !bytes.HasPrefix(raw, prefix) {
 		return false
 	}
 	raw = raw[len(prefix):]
-	parent := raw[:identitySize]
-	root := raw[identitySize : 2*identitySize]
-	inodes := make(map[uint64]bool, 10)
-	matchesIdentity := func(identity []byte, tag byte, mode uint32) bool {
-		inode := binary.BigEndian.Uint64(identity[9:17])
-		links := binary.BigEndian.Uint64(identity[29:37])
-		valid := identity[0] == tag && bytes.Equal(identity[1:9], parent[1:9]) &&
-			inode != 0 && !inodes[inode] && bytes.Equal(identity[17:25], parent[17:25]) &&
-			binary.BigEndian.Uint32(identity[25:29]) == mode && links > 0 && (tag != 2 || links == 1)
-		inodes[inode] = true
-		return valid
+	root := raw[:metadataSize]
+	matchesMetadata := func(metadata []byte, tag byte, mode uint32) bool {
+		return metadata[0] == tag && bytes.Equal(metadata[1:9], root[1:9]) && binary.BigEndian.Uint32(metadata[9:13]) == mode
 	}
-	mode := binary.BigEndian.Uint32(parent[25:29])
-	if mode > 0o7777 || mode&0o022 != 0 || !matchesIdentity(parent, 1, mode) || !matchesIdentity(root, 1, 0o750) {
+	if !matchesMetadata(root, 1, 0o750) {
 		return false
 	}
-	count := binary.BigEndian.Uint16(raw[2*identitySize:])
-	raw = raw[2*identitySize+2:]
+	count := binary.BigEndian.Uint16(raw[metadataSize:])
+	raw = raw[metadataSize+2:]
 	type child struct {
 		name string
 		tag  byte
@@ -1164,8 +1160,8 @@ func validOperationalStagePreimage(p OperationalProjection, project [32]byte, ra
 	var total uint64
 	for _, entry := range layout {
 		name := operationalAppendFrame(nil, []byte(entry.name))
-		size := len(name) + identitySize + 8 + 32
-		if len(raw) < size || !bytes.HasPrefix(raw, name) || !matchesIdentity(raw[len(name):], entry.tag, entry.mode) {
+		size := len(name) + metadataSize + 8 + 32
+		if len(raw) < size || !bytes.HasPrefix(raw, name) || !matchesMetadata(raw[len(name):], entry.tag, entry.mode) {
 			return false
 		}
 		length := binary.BigEndian.Uint64(raw[size-40:])
@@ -1396,7 +1392,7 @@ func (a *OperationalAccess) Prestage(ctx context.Context, projection Operational
 			return operationalTurnResult{kind: k, reason: operationalFailureReason(ctx, OperationalIntegrity)}
 		}
 		p, err := projectOperational(r, a.header, a.keys)
-		if err != nil || !operationalProjectionEqual(p, projection) || r.revision != 3 {
+		if err != nil || !operationalProjectionEqual(p, projection) || r.revision != 3 && r.revision != 4 {
 			return operationalTurnResult{kind: OperationalRefused, reason: operationalFailureReason(ctx, OperationalIntegrity)}
 		}
 		current, ok := writer.operationalAdmission(ctx)
