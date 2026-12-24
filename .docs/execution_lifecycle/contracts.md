@@ -1475,6 +1475,10 @@ statement is written for signing, when it is installed and when ES starts:
   alone answers a question about any other name with a no and says nothing. So
   `unless { context has timeout && context.timeout > 3600 }` would permit a run of
   any length, because the fact is `timeout_seconds`. ES refuses that rule.
+- A rule asks for the facts of `resource` and of `context.package` only. A package
+  that it writes out by its digest can be compared with those two, as in
+  `resource == ES::Package::"sha256:..."`. ES gives no facts about it, and Cedar
+  answers `has` with a no there too.
 - A caller is compared only with callers, a package with packages, an action with
   actions and a value with values. `context` is used one fact at a time. Tags,
   record values, empty sets and `isEmpty()` are refused: no fact here needs them.

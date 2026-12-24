@@ -220,10 +220,11 @@ func (n ruleNames) kindOfLiteral(value types.Value) (kind, error) {
 
 // kindOfFact returns the kind of the fact called name that ES gives about a
 // part of a rule: about the run in context, for one of the rule's actions at
-// least, or about a package.
+// least, or about a package of the request.
 func (n ruleNames) kindOfFact(about cedarast.IsNode, name types.String) (kind, error) {
 	given := resolved.RecordType{}
 	var whose string
+	requested := true
 	if variable, _ := about.(cedarast.NodeTypeVariable); variable.Name == "context" {
 		var names []string
 		for _, action := range n.actions {
@@ -238,15 +239,33 @@ func (n ruleNames) kindOfFact(about cedarast.IsNode, name types.String) (kind, e
 		}
 		whose = string(entity)
 		given = n.facts.Entities[types.EntityType(entity)].Shape
+		requested = isPackageOfTheRequest(about)
 	}
 	fact, ok := given[name]
 	if !ok {
 		return "", fmt.Errorf("%s has no %q: it has %s", whose, name, listed(given))
 	}
+	if !requested {
+		return "", fmt.Errorf("it asks for the %q of a package that is neither resource nor context.package, and ES gives facts about those two only", name)
+	}
 	if entity, ok := fact.Type.(resolved.EntityType); ok {
 		return kind(entity), nil
 	}
 	return aValue, nil
+}
+
+// isPackageOfTheRequest says whether part is a package that ES gives Cedar the
+// facts of. Of any other, such as one that the rule writes out by its digest,
+// Cedar knows nothing: it answers "has" with a no there too.
+func isPackageOfTheRequest(part cedarast.IsNode) bool {
+	switch part := part.(type) {
+	case cedarast.NodeTypeVariable:
+		return part.Name == "resource"
+	case cedarast.NodeTypeAccess:
+		about, _ := part.Arg.(cedarast.NodeTypeVariable)
+		return about.Name == "context" && part.Value == "package"
+	}
+	return false
 }
 
 func listed(facts resolved.RecordType) string {

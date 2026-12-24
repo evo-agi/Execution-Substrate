@@ -60,6 +60,21 @@ func TestLoadRulesRefusesAQuestionAboutANameESNeverGives(t *testing.T) {
 		`ES::Package has no "publsher": it has artifact_type, publisher, signer_key_id`)
 }
 
+// ES gives Cedar the facts of the two packages of a request. About any other,
+// Cedar answers "has" with a no as well, although the name is right.
+func TestLoadRulesRefusesAFactOfAPackageOutsideTheRequest(t *testing.T) {
+	for _, condition := range []string{
+		`ES::Package::"sha256:0b" has publisher && resource.publisher == ES::Package::"sha256:0b".publisher`,
+		`resource.publisher == ES::Package::"sha256:0b".publisher`,
+		`false && ES::Package::"sha256:0b" has publisher`,
+		`(if context.cpu > 1 then ES::Package::"sha256:0b" else resource) has publisher`,
+		`(if context.cpu > 1 then resource else context.package).publisher == "a"`,
+	} {
+		requireRefused(t, condition, ruleFor("unless { "+condition+" }", "mount"),
+			`it asks for the "publisher" of a package that is neither resource nor context.package, and ES gives facts about those two only`)
+	}
+}
+
 // ES finds such a name wherever it stands in a rule, also where Cedar's
 // validation does not look: behind a part that is always false.
 func TestLoadRulesChecksTheNamesInEveryPartOfARule(t *testing.T) {
@@ -126,6 +141,8 @@ func TestLoadRulesTakesEachFormOfCedarItKnows(t *testing.T) {
 		`!(context has timeout_seconds) || context has timeout_seconds && context.timeout_seconds > 600`: false,
 		`resource has publisher && resource.publisher != "one"`:                                          true,
 		`context has package && context.package.publisher == "one"`:                                      true,
+		`context has package && context.package has publisher && context.package.publisher == "two"`:     false,
+		`resource == ES::Package::"sha256:02" && resource != ES::Package::"sha256:0b"`:                   true,
 		`context has package && context.package != resource && context.package is ES::Package`:           true,
 		`principal is ES::Caller && resource is ES::Package && action is ES::Action`:                     true,
 		`principal is ES::Caller in ES::Caller::"spiffe://example.test/operator/alice"`:                  true,
@@ -182,7 +199,7 @@ func TestTheFactsAreWhatCheckNamesReliesOn(t *testing.T) {
 		}
 	}
 	for name, entity := range facts.Entities {
-		if name != callerType && name != packageType || entity.Tags != nil || len(entity.ParentTypes) != 0 {
+		if name != callerType && name != packageType || entity.Tags != nil || len(entity.ParentTypes) != 0 || name != packageType && len(entity.Shape) != 0 {
 			t.Errorf("checkNames does not know the entity type %s as it is: %+v", name, entity)
 		}
 		for attribute, fact := range entity.Shape {
@@ -191,7 +208,11 @@ func TestTheFactsAreWhatCheckNamesReliesOn(t *testing.T) {
 	}
 	for name, fact := range kinds {
 		switch fact.(type) {
-		case resolved.StringType, resolved.LongType, resolved.EntityType:
+		case resolved.EntityType:
+			if name != "package" {
+				t.Errorf("%s is an entity, and isPackageOfTheRequest does not know it", name)
+			}
+		case resolved.StringType, resolved.LongType:
 		default:
 			t.Errorf("%s is a %T, and kindOfFact would take it for a value", name, fact)
 		}

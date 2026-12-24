@@ -145,8 +145,8 @@ func checkRulesText(text string) error {
 }
 
 // opensBlockComment says whether line has /* outside a string and outside a
-// comment. A string of Cedar ends on the line it starts on, and a backslash
-// stands only in one.
+// comment. It looks at one line because cedar-go takes no string with a line
+// break in it. A backslash stands only in a string.
 func opensBlockComment(line string) bool {
 	quoted := false
 	for i := 0; i < len(line); i++ {
