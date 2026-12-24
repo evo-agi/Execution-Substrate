@@ -908,8 +908,8 @@ func TestVaultSetupInitGoesBack(t *testing.T) {
 	// The second one comes while the first one's cleanup is under way.
 	first := h.run(t, "init", vaultInitAnswers[0], [2]string{"when it is saved. ", quit}, [2]string{"\x1b[?1049l", stop})
 	first.requireFailure(t, "stopped by SIGQUIT")
-	if strings.Contains(first.output, "runs again") {
-		t.Errorf("no Vault ran before, and init started one:\n%s", first.output)
+	if strings.Contains(first.output, "runs again") || strings.Contains(first.output, "going back did not work") {
+		t.Errorf("no Vault ran before, and init started one, or tried to:\n%s", first.output)
 	}
 	if h.unit(t)["exec"] != h.unit(t)["package_exec"] || h.unit(t)["enabled"] != false {
 		t.Errorf("the unit still starts %v, or with the host", h.unit(t)["exec"])
