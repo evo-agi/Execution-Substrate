@@ -132,7 +132,9 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
-	ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r)
+	submitCtx, stop := submitContext(r)
+	defer stop()
+	ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r.WithContext(submitCtx))
 	if !ok {
 		return
 	}
@@ -148,6 +150,26 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httpx.WriteJSON(w, http.StatusAccepted, result)
+}
+
+// submitContext returns the context of a Submit, which must not start a run
+// once its caller can no longer get the answer. Besides when the caller leaves,
+// it ends when the caller sends more on the connection, after which Go's HTTP
+// server no longer notices that the caller leaves, and at four fifths of the
+// server's write timeout, after which the server closes the connection without
+// an answer. A write timeout of zero sets no limit, as in net/http. Call it
+// before r's body is read.
+func submitContext(r *http.Request) (context.Context, context.CancelFunc) {
+	ctx, stop := callerauth.UntilMoreData(r)
+	server, ok := r.Context().Value(http.ServerContextKey).(*http.Server)
+	if !ok || server.WriteTimeout <= 0 {
+		return ctx, stop
+	}
+	ctx, cancel := context.WithTimeout(ctx, server.WriteTimeout-server.WriteTimeout/5)
+	return ctx, func() {
+		cancel()
+		stop()
+	}
 }
 
 func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {

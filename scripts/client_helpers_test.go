@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -130,6 +131,18 @@ func (ws clientStubWorkspace) wantCallerCredential(t *testing.T, calls []stubCur
 	}
 }
 
+func (ws clientStubWorkspace) wantRequestTimeLimits(t *testing.T, run clientScriptRun) {
+	t.Helper()
+	if len(run.calls) == 0 {
+		t.Fatalf("made no requests:\n%s", run.output)
+	}
+	for _, call := range run.calls {
+		if call.ConnectTimeout != "10" || call.MaxTime != "300" {
+			t.Errorf("%s %s passed --connect-timeout %q and --max-time %q, want 10 and 300", call.Method, call.Path, call.ConnectTimeout, call.MaxTime)
+		}
+	}
+}
+
 func wantOutput(t *testing.T, run clientScriptRun, want ...string) {
 	t.Helper()
 	for _, text := range want {
@@ -137,6 +150,50 @@ func wantOutput(t *testing.T, run clientScriptRun, want ...string) {
 			t.Errorf("output lacks %q:\n%s", text, run.output)
 		}
 	}
+}
+
+// Every request through client_run_request passes both curl time limits
+// named at the top of scripts/internal/client_failures.sh. The health check
+// uses bringup's curl helper instead, so it is not part of this test.
+func TestClientHelpersPassBothRequestTimeLimits(t *testing.T) {
+	t.Run("20_publish", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, "bash", "scripts/20_publish.sh", nil, map[string]string{"PUBLISH_JSON": writeClientRequest(t, ws, "publish.json", `{"artifact_type":"static-script"}`)})
+		ws.wantRequests(t, run, "POST /v1/artifacts:publish")
+		ws.wantRequestTimeLimits(t, run)
+	})
+	t.Run("30_prepare", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, "bash", "scripts/30_prepare.sh", nil, map[string]string{"PREPARE_JSON": writeClientRequest(t, ws, "prepare.json", `{"invocation":{}}`)})
+		ws.wantRequests(t, run, "POST /v1/executions:prepare")
+		ws.wantRequestTimeLimits(t, run)
+	})
+	t.Run("40_submit", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{},"mode":"async"}`)})
+		ws.wantRequests(t, run, "POST /v1/executions:submit")
+		ws.wantRequestTimeLimits(t, run)
+	})
+	t.Run("50_lifecycle", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{"RUN_ID": "run-0123456789abcdef", "DO_CANCEL": "1"})
+		ws.wantRequests(t, run, "GET /v1/executions/run-0123456789abcdef/status", "GET /v1/executions/run-0123456789abcdef/logs", "POST /v1/executions/run-0123456789abcdef:cancel")
+		ws.wantRequestTimeLimits(t, run)
+	})
+	t.Run("60_execute_loop", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
+			map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""})
+		ws.wantRequests(t, run, "POST /v1/executions:prepare", "POST /v1/executions:submit", "GET /v1/executions/run-0123456789abcdef/status", "GET /v1/executions/run-0123456789abcdef/logs")
+		ws.wantRequestTimeLimits(t, run)
+	})
+	t.Run("70_diagnostics", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, "bash", "scripts/70_diagnostics.sh", []string{"--run-id", "run-0123456789abcdef"}, nil)
+		ws.wantRequests(t, run, "GET /v1/executions/run-0123456789abcdef/status", "GET /v1/executions/run-0123456789abcdef/logs")
+		ws.wantRequestTimeLimits(t, run)
+	})
 }
 
 // runClientHelpers runs each client helper with the given bash against the
@@ -153,6 +210,84 @@ func runClientHelpers(t *testing.T, bash string) {
 		run := ws.run(t, bash, "scripts/10_health_check.sh", nil, healthEnv)
 		ws.wantRequests(t, run, "GET /health", "GET /health", "GET /health", "GET /health")
 		wantOutput(t, run, "execution: status=ok ready=true", "submit-ready: skipped (BRINGUP_PROFILE=prepare-only)")
+	})
+	t.Run("10_health_check_refuses_other_health_answers", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			status     string
+			setBody    bool
+			body       string
+			omitStatus bool
+			curlExit   string
+			curlStderr string
+			bodyHex    string
+		}{
+			{name: "201 with a ready answer", status: "201"},
+			{name: "302 with a ready answer", status: "302"},
+			{name: "503 with a ready answer", status: "503"},
+			{name: "200 not ready", status: "200", setBody: true, body: `{"status":"ok","ready":false}`},
+			{name: "200 with an empty answer", status: "200", setBody: true, body: ""},
+			{name: "200 with an answer that is not JSON", status: "200", setBody: true, body: "ok"},
+			{name: "200 with a JSON list", status: "200", setBody: true, body: `[{"status":"ok","ready":true}]`},
+			{name: "200 with ready as a string", status: "200", setBody: true, body: `{"status":"ok","ready":"true"}`},
+			{name: "200 without a status", status: "200", setBody: true, body: "{\"status\":\"ok\",\n\"ready\":true}", omitStatus: true},
+			{name: "200 with a ready answer that is not valid UTF-8", status: "200", bodyHex: hex.EncodeToString([]byte("{\"status\":\"ok\",\"ready\":true,\"service\":\"exec" + string([]byte{0xff}) + "\"}"))},
+			{name: "curl fails", status: "200", curlExit: "7"},
+			{name: "200 with a ready answer cut off by curl", status: "200", curlExit: "18", curlStderr: "curl: (18) transfer closed with 1 bytes remaining to read"},
+		} {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				env := map[string]string{"STUB_HEALTH_STATUS": tc.status}
+				if tc.setBody {
+					if tc.body == "" {
+						env["STUB_HEALTH_EMPTY_ANSWER"] = "1"
+					} else {
+						env["STUB_HEALTH_BODY"] = tc.body
+					}
+				}
+				if tc.omitStatus {
+					env["STUB_HEALTH_OMIT_STATUS"] = "1"
+				}
+				if tc.bodyHex != "" {
+					env["STUB_HEALTH_BODY_HEX"] = tc.bodyHex
+				}
+				if tc.curlExit != "" {
+					env["STUB_HEALTH_CURL_EXIT"] = tc.curlExit
+				}
+				if tc.curlStderr != "" {
+					env["STUB_HEALTH_STDERR"] = tc.curlStderr
+				}
+				for name, value := range healthEnv {
+					env[name] = value
+				}
+				run := ws.run(t, bash, "scripts/10_health_check.sh", nil, env)
+				if run.exitCode == 0 {
+					t.Fatalf("health check accepted %s:\n%s", tc.name, run.output)
+				}
+				if tc.status != "200" {
+					wantOutput(t, run, "HTTP "+tc.status)
+				}
+				if tc.omitStatus {
+					wantOutput(t, run, "status missing")
+				}
+				if tc.bodyHex != "" {
+					wantOutput(t, run, "not valid UTF-8")
+					if strings.Contains(run.output, "Traceback") {
+						t.Fatalf("invalid UTF-8 printed a Python traceback:\n%s", run.output)
+					}
+				}
+				if tc.curlExit != "" {
+					wantOutput(t, run, "health request failed for")
+					if tc.curlStderr != "" {
+						wantOutput(t, run, tc.curlStderr)
+					}
+					if strings.Contains(run.output, "HTTP ") {
+						t.Fatalf("transport failure named an HTTP status:\n%s", run.output)
+					}
+				}
+			})
+		}
 	})
 	t.Run("10_health_check_refuses_the_retired_names", func(t *testing.T) {
 		ws := newClientStubWorkspace(t)
@@ -210,6 +345,9 @@ func runClientHelpers(t *testing.T, bash string) {
 		run := ws.run(t, bash, "scripts/40_submit.sh", nil, map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{},"mode":"async"}`)})
 		ws.wantRequests(t, run, "POST /v1/executions:submit")
 		wantOutput(t, run, "RUN_ID=run-0123456789abcdef")
+		if strings.Contains(run.output, interruptedSubmitMessage) {
+			t.Errorf("successful submit reported an interrupted submit:\n%s", run.output)
+		}
 		if got := printedRequestLines(run); got != 1 {
 			t.Errorf("printed %d request lines, want 1:\n%s", got, run.output)
 		}
@@ -313,11 +451,11 @@ func runClientHelpers(t *testing.T, bash string) {
 		wantOutput(t, summary, "invalid input")
 	})
 	t.Run("70_diagnostics_for_a_run", func(t *testing.T) {
-		// Without --output-dir the bundle goes under $TMPDIR/client-diagnostics.
+		// Without --output-dir the bundle is made in $TMPDIR.
 		ws := newClientStubWorkspace(t)
 		run := ws.run(t, bash, "scripts/70_diagnostics.sh", []string{"--run-id", "run-0123456789abcdef"}, nil)
 		ws.wantRequests(t, run, "GET /v1/executions/run-0123456789abcdef/status", "GET /v1/executions/run-0123456789abcdef/logs")
-		wantOutput(t, run, "diagnostics bundle ready", "bundle_status=complete", "bundle_dir="+filepath.Join(ws.dir, "client-diagnostics", "run-0123456789abcdef-"))
+		wantOutput(t, run, "diagnostics bundle ready", "bundle_status=complete", "bundle_dir="+filepath.Join(ws.dir, "client-diagnostics-run-0123456789abcdef-"))
 	})
 }
 

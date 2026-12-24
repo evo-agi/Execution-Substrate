@@ -135,9 +135,12 @@ func spireAgentDataCheckAgentList(a *spireAgentGuardRoot, agentID, expiry string
 }
 
 func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
+	t.Parallel()
+
 	const placeholder = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
 
 	t.Run("the_parsers_refuse_to_run_in_roots_process", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentDataCheckRoot(t)
 		_, doc := a.run("root-parse")
 		for _, name := range []string{"pem", "openssl"} {
@@ -152,6 +155,7 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 	})
 
 	t.Run("every_openssl_run_is_in_the_spire_data_check", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentDataCheckRoot(t)
 		// A bundle file that differs from the server bundle, so that the
 		// check reads the server bundle, the file and how the file covers
@@ -202,6 +206,7 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 	})
 
 	t.Run("root_writes_the_checked_pem_without_parsing_it", func(t *testing.T) {
+		t.Parallel()
 		// The SPIRE account already decides what the server bundle is. Root
 		// takes the PEM text it is given and parses none of it: here it is
 		// not a certificate at all, and root writes it unchanged.
@@ -221,6 +226,7 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 	})
 
 	t.Run("a_reply_root_does_not_accept_writes_nothing", func(t *testing.T) {
+		t.Parallel()
 		for _, c := range []struct{ name, reply, rc, want string }{
 			{"extra_key", `{"server": {"ok": true, "pem": "` + strings.ReplaceAll(placeholder, "\n", `\n`) + `", "count": 1}, "file": null, "x": 1}`, "", "not one root accepts"},
 			{"escape_in_pem", `{"server": {"ok": true, "pem": "-----BEGIN CERTIFICATE-----\n\u001b[2J\n-----END CERTIFICATE-----\n", "count": 1}, "file": null}`, "", "PEM characters only"},
@@ -229,7 +235,9 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 			{"not_an_object", `[]`, "", "printed JSON that is not an object"},
 			{"non_zero_exit", `{}`, "3", "exited 3"},
 		} {
+			c := c
 			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
 				a := newSPIREAgentDataCheckRoot(t)
 				a.write(filepath.Join(a.root, "view-reply-bundle"), c.reply, 0o644)
 				if c.rc != "" {
@@ -248,6 +256,7 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 	})
 
 	t.Run("the_check_is_stopped_at_its_output_bound_and_time_limit", func(t *testing.T) {
+		// The parent test is parallel, so this subtest runs beside other tests though not its siblings; it allows 30 seconds for the check's 1-second time limit.
 		a := newSPIREAgentDataCheckRoot(t)
 		limit := 2*(1<<20) + (64 << 10)
 		a.write(filepath.Join(a.root, "view-reply-bundle"), strings.Repeat(" ", limit+1), 0o644)
@@ -286,6 +295,7 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 	})
 
 	t.Run("sixteen_server_certificates_pass_and_seventeen_do_not", func(t *testing.T) {
+		t.Parallel()
 		for _, n := range []int{16, 17} {
 			a := newSPIREAgentDataCheckRoot(t)
 			var b strings.Builder
@@ -309,6 +319,7 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 	})
 
 	t.Run("a_bundle_file_of_exactly_1_mib_goes_to_the_check", func(t *testing.T) {
+		t.Parallel()
 		// Up to 1 MiB the file's bytes go to the SPIRE data check; one byte
 		// more is oversized by lstat, and never read.
 		for _, c := range []struct {
@@ -330,6 +341,7 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 	})
 
 	t.Run("root_checks_every_field_of_a_reply", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentDataCheckRoot(t)
 		pemText := strings.ReplaceAll(placeholder, "\n", `\n`)
 		okServer := `{"ok": true, "pem": "` + pemText + `", "count": 1}`
@@ -435,6 +447,7 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 	})
 
 	t.Run("the_agent_svid_is_read_in_the_spire_data_check", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentDataCheckRoot(t)
 		agentID, notAfter := spireAgentDataCheckAgent(t, a)
 		_, doc := a.run("agent")
@@ -486,6 +499,7 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 	// root's open and fstat (re-check 31, R31-1). Here the test user owns
 	// agent-data.json and the layout names another SPIRE account.
 	t.Run("agent_data_another_account_owns_is_not_passed_on", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentDataCheckRoot(t)
 		spireAgentDataCheckAgent(t, a)
 		other, err := user.Lookup("nobody")
@@ -521,6 +535,7 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 	})
 
 	t.Run("root_checks_the_size_and_reads_the_bytes_back", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentDataCheckRoot(t)
 		_, doc := a.run("write-checks")
 		for _, name := range []string{"empty", "oversized"} {
@@ -535,6 +550,7 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 	})
 
 	t.Run("a_missing_python_for_the_check_is_refused_up_front", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentDataCheckRoot(t)
 		missing := filepath.Join(a.root, "bin", "no-python")
 		a.layout["python_argv"] = []string{missing}
@@ -546,6 +562,7 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 	})
 
 	t.Run("the_check_refuses_to_run_as_another_account", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentDataCheckRoot(t)
 		_, doc := a.run("view-other-account")
 		reason, _ := doc["reason"].(string)
@@ -648,6 +665,8 @@ print(json.dumps({"agent": mod.read_local_agent(r), "path_uid": path_uid}))
 // that takes the bytes from a second open of the path, or from the path
 // after the decision, sees the other file and does not give valid.
 func TestRemoteAlphaSPIREAgentOwnerRootChecksIsTheOpenedFilesNotThePathsOwner(t *testing.T) {
+	t.Parallel()
+
 	cur, err := user.Current()
 	if err != nil {
 		t.Fatal(err)
@@ -660,7 +679,9 @@ func TestRemoteAlphaSPIREAgentOwnerRootChecksIsTheOpenedFilesNotThePathsOwner(t 
 		name string
 		uid  int
 	}{{"the_spire_account_owns_the_opened_file", -1}, {"root_owns_the_opened_file", 0}, {"another_account_owns_the_opened_file", curUID + 1}, {"the_file_at_the_path_is_swapped_after_the_open", -2}, {"the_path_names_another_file_after_the_open", -3}} {
+		c := c
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			if c.uid == curUID {
 				t.Skip("the test user is the account that owns the opened file")
 			}
@@ -717,8 +738,11 @@ func TestRemoteAlphaSPIREAgentOwnerRootChecksIsTheOpenedFilesNotThePathsOwner(t 
 // text report escapes every character a detail quotes that could start a
 // line or reach the terminal as a control sequence.
 func TestRemoteAlphaSPIREAgentRootHandlesSPIREJSONStrictly(t *testing.T) {
+	t.Parallel()
+
 	const expiryRule = "printed an SVID expiry that is not a whole number of seconds from 0 to 253402300799"
 	t.Run("agent_list", func(t *testing.T) {
+		t.Parallel()
 		record := func(expiry string) string {
 			return `{"agents": [{"id": {"trust_domain": "t", "path": "/p"}` + expiry + `}]}`
 		}
@@ -766,7 +790,9 @@ func TestRemoteAlphaSPIREAgentRootHandlesSPIREJSONStrictly(t *testing.T) {
 			{"expiry_absent", record(``), "", 0},
 			{"id_parts_not_text", `{"agents": [{"id": {"trust_domain": ["t"], "path": {"p": 1}}}]}`, "", 0},
 		} {
+			c := c
 			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
 				a := newSPIREAgentDataCheckRoot(t)
 				a.write(filepath.Join(a.root, "agent-list.json"), c.out, 0o644)
 				_, doc := a.run("list-agents")
@@ -793,6 +819,7 @@ func TestRemoteAlphaSPIREAgentRootHandlesSPIREJSONStrictly(t *testing.T) {
 	})
 
 	t.Run("entry_show", func(t *testing.T) {
+		t.Parallel()
 		const idRule = "printed an entry ID that is not 1 to 255 printable ASCII characters without spaces"
 		ids := `"spiffe_id": {"trust_domain": "t", "path": "/w"}, "parent_id": {"trust_domain": "t", "path": "/a"}`
 		for _, c := range []struct{ name, id, want string }{
@@ -807,7 +834,9 @@ func TestRemoteAlphaSPIREAgentRootHandlesSPIREJSONStrictly(t *testing.T) {
 			{"id_255_characters", `"id": "` + strings.Repeat("a", 255) + `", `, ""},
 			{"id_a_uuid", `"id": "0f6f2c1e-4b7a-4c1d-9a51-2f0e8d3c7b6a", `, ""},
 		} {
+			c := c
 			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
 				a := newSPIREAgentDataCheckRoot(t)
 				a.write(filepath.Join(a.root, "entry-show.json"), `{"entries": [{`+c.id+ids+`}]}`, 0o644)
 				_, doc := a.run("list-entries")
@@ -831,6 +860,7 @@ func TestRemoteAlphaSPIREAgentRootHandlesSPIREJSONStrictly(t *testing.T) {
 	})
 
 	t.Run("text_report_escapes_what_it_quotes", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentDataCheckRoot(t)
 		_, doc := a.run("render")
 		text, _ := doc["text"].(string)
@@ -852,8 +882,11 @@ func TestRemoteAlphaSPIREAgentRootHandlesSPIREJSONStrictly(t *testing.T) {
 	// list or in the check's reply is a failing check in a report, never a
 	// traceback; the last second of the year 9999 still prints.
 	t.Run("status_reports_times_out_of_range", func(t *testing.T) {
+		t.Parallel()
 		for _, expiry := range []string{`"253402300800"`, `"99999999999999"`, `"9223372036854775807"`, `"-99999999999999"`, `1e15`, `1e18`} {
+			expiry := expiry
 			t.Run("agent_list_"+strings.Trim(expiry, `"`), func(t *testing.T) {
+				t.Parallel()
 				a := newSPIREAgentDataCheckRoot(t)
 				agentID, _ := spireAgentDataCheckAgent(t, a)
 				spireAgentDataCheckAgentList(a, agentID, expiry)
@@ -873,7 +906,9 @@ func TestRemoteAlphaSPIREAgentRootHandlesSPIREJSONStrictly(t *testing.T) {
 			}
 		}
 		for _, notAfter := range []string{"253402300800", "-1", "-1e15", "1e12", "1e300", "1" + strings.Repeat("0", 400), strings.Repeat("9", 400)} {
+			notAfter := notAfter
 			t.Run("check_reply_"+notAfter[:min(len(notAfter), 12)], func(t *testing.T) {
+				t.Parallel()
 				a := newSPIREAgentDataCheckRoot(t)
 				agentID, _ := spireAgentDataCheckAgent(t, a)
 				spireAgentDataCheckAgentList(a, agentID, `"4102444800"`)
@@ -900,8 +935,12 @@ func TestRemoteAlphaSPIREAgentRootHandlesSPIREJSONStrictly(t *testing.T) {
 // refused or could not read, a reply root refuses, and a bundle file with
 // more certificates than the helper accepts.
 func TestRemoteAlphaSPIREAgentStatusReportsEachOutcomeOfTheSPIREDataCheck(t *testing.T) {
+	t.Parallel()
+
 	for _, c := range []struct{ name, kind string }{{"server_bundle_refused", "refusal"}, {"server_bundle_failed", "command"}} {
+		c := c
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			a := newSPIREAgentDataCheckRoot(t)
 			agentID, _ := spireAgentDataCheckAgent(t, a)
 			spireAgentDataCheckAgentList(a, agentID, `"4102444800"`)
@@ -914,6 +953,7 @@ func TestRemoteAlphaSPIREAgentStatusReportsEachOutcomeOfTheSPIREDataCheck(t *tes
 	}
 
 	t.Run("a_reply_root_refuses_is_one_failing_check", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentDataCheckRoot(t)
 		agentID, _ := spireAgentDataCheckAgent(t, a)
 		spireAgentDataCheckAgentList(a, agentID, `"4102444800"`)
@@ -935,6 +975,7 @@ func TestRemoteAlphaSPIREAgentStatusReportsEachOutcomeOfTheSPIREDataCheck(t *tes
 	})
 
 	t.Run("a_bundle_file_with_17_certificates", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentDataCheckRoot(t)
 		agentID, _ := spireAgentDataCheckAgent(t, a)
 		spireAgentDataCheckAgentList(a, agentID, `"4102444800"`)
