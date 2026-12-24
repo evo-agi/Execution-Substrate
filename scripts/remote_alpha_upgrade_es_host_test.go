@@ -1990,6 +1990,11 @@ func TestRemoteAlphaUpgradeESWithSPIRESwitchedOff(t *testing.T) {
 			t.Fatalf("check of a host with only the SPIRE server: exit %d: %s", code, stderr)
 		}
 		says(t, "only the server", report["services"], "absent", "absent", "on")
+		h.spireUnit(identityServicesTimer, "loaded", "active", "enabled")
+		h.spireUnit("spire-server.service", "not-found", "inactive", "")
+		if report, stderr, code = h.check(); code != 1 || !strings.Contains(fmt.Sprint(report["blockers"]), "SPIRE is neither on nor switched off ("+identityServicesTimer+": on, spire-agent.service: absent, spire-server.service: absent)") {
+			t.Fatalf("check of a host with only the refresh timer: exit %d: %s\n%v", code, stderr, report["blockers"])
+		}
 	})
 
 	h := newUpgradeHost(t, helper)
