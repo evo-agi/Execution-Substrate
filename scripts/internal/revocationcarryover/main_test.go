@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	arsstore "execution-substrate/ars/store"
@@ -647,6 +650,73 @@ func TestFindsARecordAKeyRotationRetired(t *testing.T) {
 	writeFile(t, filepath.Join(f.backups, "notes.txt"), []byte("x"))
 	if code, _, errOut = f.run(); code != 2 || !strings.Contains(errOut, "is not a folder") {
 		t.Fatalf("a file among the backups: exit %d, stderr %q, want 2", code, errOut)
+	}
+}
+
+// The command prints and changes no file (Revoke runbook, step 7). It runs as
+// root beside the ARS and the AGS whose files it reads, so each index, the
+// current one and a backup's, stays the same file, with its owner, mode,
+// times and bytes, and nothing is left in a folder.
+func TestChangesNoFileOnTheHost(t *testing.T) {
+	f := newFixture(t)
+	f.revoke(operatorV1Digest)
+	backup := filepath.Join(f.backups, "20261120T120000Z-ags-new")
+	if err := os.MkdirAll(backup, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeJSON(t, filepath.Join(backup, backupIndexName), f.index())
+	f.writeESConfig(filepath.Join(backup, backupESConfigName), f.keyID, f.keyHex)
+
+	hostFiles := func() map[string]string {
+		t.Helper()
+		files := map[string]string{}
+		for _, root := range []string{filepath.Dir(f.indexPath), f.backups, f.egsPath, f.arsPath, f.esPath} {
+			if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				info, err := entry.Info()
+				if err != nil {
+					return err
+				}
+				var data []byte
+				if info.Mode().IsRegular() {
+					if data, err = os.ReadFile(path); err != nil {
+						return err
+					}
+				}
+				stat := info.Sys().(*syscall.Stat_t)
+				files[path] = fmt.Sprintf("inode %d, owner %d:%d, mode %v, changed %v, sha256 %x", stat.Ino, stat.Uid, stat.Gid, info.Mode(), info.ModTime(), sha256.Sum256(data))
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return files
+	}
+	before := hostFiles()
+	if len(before) < 10 {
+		t.Fatalf("host files = %v, want ARS's storage, a backup and the three configs", before)
+	}
+	for _, extra := range [][]string{nil, {"-rollback"}} {
+		code, out, errOut := f.run(extra...)
+		if code == 2 {
+			t.Fatalf("run %v: exit 2, stderr %q, want both indexes read", extra, errOut)
+		}
+		requireLines(t, out,
+			"registry current: "+f.indexPath+", 2 records, AGS key "+f.keyID,
+			"registry 20261120T120000Z-ags-new: "+filepath.Join(backup, backupIndexName)+", 2 records, AGS key "+f.keyID,
+		)
+		after := hostFiles()
+		for path, was := range before {
+			if after[path] != was {
+				t.Errorf("run %v changed %s:\n was %s\n now %s", extra, path, was, after[path])
+			}
+			delete(after, path)
+		}
+		for path := range after {
+			t.Errorf("run %v left %s", extra, path)
+		}
 	}
 }
 

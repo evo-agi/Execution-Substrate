@@ -1099,14 +1099,19 @@ func TestFetchVerifiedARSBlobIsTheOnlyARSBlobReadInES(t *testing.T) {
 		t.Fatalf("the ARS client is declared, built or stored outside its one field and NewService: %+v", clientIdentifiers)
 	}
 	// The ARS dependency config may build only the one ARS client; a second
-	// client would read ARS without going through arsClient.
+	// client would read ARS without going through arsClient. TrustedPaths
+	// names the client's three files for the parent-folder rule and builds
+	// nothing.
 	wantRegistryConfigUses := []site{
 		{file: "admission/service.go", fn: "NewService"},
+		{file: "config/config.go", fn: "TrustedPaths"},
+		{file: "config/config.go", fn: "TrustedPaths"},
+		{file: "config/config.go", fn: "TrustedPaths"},
 		{file: "config/config.go", fn: "Validate"},
 	}
 	slices.SortFunc(registryConfigUses, func(a, b site) int { return strings.Compare(a.file+" "+a.fn, b.file+" "+b.fn) })
 	if !slices.Equal(registryConfigUses, wantRegistryConfigUses) {
-		t.Fatalf("the ARS dependency config is read outside NewService and its validation: %+v", registryConfigUses)
+		t.Fatalf("the ARS dependency config is read outside NewService, its validation and the list of trusted paths: %+v", registryConfigUses)
 	}
 	// The discovery record is not verified, so every caller of the discovery
 	// read must refuse a record that names another artifact than the one it

@@ -228,10 +228,10 @@ func TestResolvedRuntimeCommandExactVectors(t *testing.T) {
 func TestWorkloadTrustMaterialCaptureWritesVaultAndCombinedBundles(t *testing.T) {
 	rootDir := physicalTestTempDir(t)
 	systemBundlePath := filepath.Join(rootDir, "system-ca.pem")
-	if err := os.WriteFile(systemBundlePath, []byte("-----BEGIN CERTIFICATE-----\nsystem\n-----END CERTIFICATE-----\n"), 0o600); err != nil {
+	systemBundle := []byte("-----BEGIN CERTIFICATE-----\nsystem\n-----END CERTIFICATE-----\n")
+	if err := os.WriteFile(systemBundlePath, systemBundle, 0o600); err != nil {
 		t.Fatal("write system bundle failed")
 	}
-	t.Setenv("SSL_CERT_FILE", systemBundlePath)
 
 	stagingRoot := filepath.Join(rootDir, "stage")
 	if err := os.Mkdir(stagingRoot, 0o700); err != nil {
@@ -240,16 +240,18 @@ func TestWorkloadTrustMaterialCaptureWritesVaultAndCombinedBundles(t *testing.T)
 	custody, layout := claimTestStagingCustody(t, stagingRoot, "run-0123456789abcdef")
 	captured, err := captureWorkloadTrustMaterial(esconfig.ResolvedWorkloadVaultAuthPlan{
 		CABundlePEM: "-----BEGIN CERTIFICATE-----\nvault\n-----END CERTIFICATE-----",
-	})
+	}, systemBundlePath)
 	if err != nil {
 		t.Fatal("capture workload vault trust material failed")
+	}
+	if !bytes.HasPrefix(captured.workloadTLSBundleBytes, systemBundle) {
+		t.Fatal("the combined bundle does not start with the CAs of the named system bundle")
 	}
 	expectedVaultDigest := digestBytes(captured.vaultCACertBytes)
 	expectedCombinedDigest := digestBytes(captured.workloadTLSBundleBytes)
 	if err := os.WriteFile(systemBundlePath, []byte("mutated-system-source"), 0o600); err != nil {
 		t.Fatal("mutate system bundle source failed")
 	}
-	t.Setenv("SSL_CERT_FILE", filepath.Join(rootDir, "removed-system-source.pem"))
 	if err := custody.ensureDirectory(executionRunStageDirName+"/platform", stableStageDirMode); err != nil {
 		t.Fatal("create platform directory failed")
 	}
@@ -329,32 +331,29 @@ func TestReadSystemCABundleEnforcesConfiguredAndFallbackRules(t *testing.T) {
 		}
 		return path
 	}
-	mustFail := func(name string) {
-		if _, err := readSystemCABundle(); err == nil {
+	mustFail := func(name, configured string) {
+		if _, err := readSystemCABundle(configured); err == nil {
 			t.Fatalf("%s: system CA bundle accepted", name)
 		}
 	}
 	whitespace := write("whitespace.pem", []byte(" \n\t "))
-	t.Setenv("SSL_CERT_FILE", whitespace)
-	mustFail("whitespace-only configured bundle")
-	t.Setenv("SSL_CERT_FILE", write("at-limit.pem", bytes.Repeat([]byte{'s'}, int(maxSystemCABundleBytes))))
-	mustFail("configured bundle over normalized limit")
+	mustFail("whitespace-only configured bundle", whitespace)
+	mustFail("configured bundle over normalized limit",
+		write("at-limit.pem", bytes.Repeat([]byte{'s'}, int(maxSystemCABundleBytes))))
 	good, missing := write("good.pem", []byte("  system-ca\n")), filepath.Join(root, "missing.pem")
 	previous := systemCABundleCandidatePaths
 	t.Cleanup(func() { systemCABundleCandidatePaths = previous })
 	systemCABundleCandidatePaths = []string{missing, whitespace, good}
-	t.Setenv("SSL_CERT_FILE", "  \t ")
-	if got, err := readSystemCABundle(); err != nil || string(got) != "system-ca\n" {
+	if got, err := readSystemCABundle(""); err != nil || string(got) != "system-ca\n" {
 		t.Fatalf("candidate fallback = %q, %v; want normalized good candidate", got, err)
 	}
 	overLimitCandidate := write("over-limit.pem", bytes.Repeat([]byte{'c'}, int(maxSystemCABundleBytes)))
 	systemCABundleCandidatePaths = []string{overLimitCandidate, good}
-	if got, err := readSystemCABundle(); err != nil || string(got) != "system-ca\n" {
+	if got, err := readSystemCABundle(""); err != nil || string(got) != "system-ca\n" {
 		t.Fatalf("candidate over-limit fallback = %q, %v; want next candidate", got, err)
 	}
 	systemCABundleCandidatePaths = []string{missing, whitespace}
-	t.Setenv("SSL_CERT_FILE", "")
-	mustFail("no usable candidate")
+	mustFail("no usable candidate", "")
 }
 
 func TestMaterializeExecutionInputsReportsFixedStageFailures(t *testing.T) {

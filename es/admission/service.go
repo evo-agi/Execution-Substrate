@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -1521,15 +1522,20 @@ func newDependencyClient(cfg esconfig.DependencyConfig, dependencyName string) (
 		Certificates: []tls.Certificate{certificate},
 	}
 
+	// The client's Timeout does not end a connection that is being made:
+	// net/http goes on with it for a later request. These two limits do.
+	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
 	transport := &http.Transport{
-		TLSClientConfig: tlsConfig,
+		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
+		TLSHandshakeTimeout: timeout,
+		TLSClientConfig:     tlsConfig,
 	}
 
 	return &dependencyClient{
 		dependencyName: strings.TrimSpace(dependencyName),
 		baseURL:        baseURL,
 		client: &http.Client{
-			Timeout:   time.Duration(cfg.TimeoutSeconds) * time.Second,
+			Timeout:   timeout,
 			Transport: observability.WrapRoundTripper("execution", strings.TrimSpace(dependencyName), true, transport),
 			// A redirect is the dependency's answer, never an instruction:
 			// following one would let a compromised ARS or EGS make ES send
