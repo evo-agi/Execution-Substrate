@@ -12,7 +12,7 @@ import (
 	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 )
 
-const operator = "spiffe://example.test/operator/alice"
+const operator = "spiffe://execution.internal/operator/alice"
 
 func testRun() ownerpolicy.Run {
 	return ownerpolicy.Run{

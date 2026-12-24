@@ -1382,9 +1382,9 @@ namespace ES {
   // A caller that ES has authenticated. Its id is the caller's SPIFFE ID.
   entity Caller;
 
-  // An artifact. Its id is the artifact digest, sha256: and 64 hexadecimal
-  // digits. The rest comes from the artifact's evidence, and ES has verified
-  // the signature of that evidence before it asks.
+  // An artifact. Its id is the artifact digest, sha256: and 64 lowercase
+  // hexadecimal digits. The rest comes from the artifact's evidence, and ES has
+  // verified the signature of that evidence before it asks.
   entity Package = {
     artifact_type: String,
     publisher: String,
@@ -1447,11 +1447,11 @@ without an ES.
 ```cedar
 @id("team-builds")
 permit (
-  principal == ES::Caller::"spiffe://example.org/user/alice",
+  principal == ES::Caller::"spiffe://execution.internal/user/alice",
   action == ES::Action::"run",
   resource
 ) when {
-  resource.publisher == "spiffe://example.org/service/ci" &&
+  resource.publisher == "spiffe://execution.internal/service/ci" &&
   context has timeout_seconds && context.timeout_seconds <= 3600 &&
   context.memory_mb <= 2048
 };
@@ -1473,12 +1473,23 @@ statement is written for signing, when it is installed and when ES starts:
   action the rule names, each fact of a package is in the schema, each type is
   that of what it is asked about, and each action is one the rule names. Cedar
   alone answers a question about any other name with a no and says nothing. So
-  `unless { context has timeout && context.timeout > 3600 }` would permit a run of
-  any length, because the fact is `timeout_seconds`. ES refuses that rule.
+  `unless { context has memory && context.memory > 2048 }` would permit a run of
+  any size, because the fact is `memory_mb`. ES refuses that rule.
 - A rule asks for the facts of `resource` and of `context.package` only. A package
   that it writes out by its digest can be compared with those two, as in
   `resource == ES::Package::"sha256:..."`. ES gives no facts about it, and Cedar
   answers `has` with a no there too.
+- A package that a rule writes out is `sha256:` and 64 lowercase hexadecimal
+  digits. A caller is the whole SPIFFE ID of a caller that ES's allowlist can let
+  in (section 4), as in `ES::Caller::"spiffe://execution.internal/user/alice"`.
+  Cedar compares ids byte for byte, and ES never gives one in another form. So
+  `unless { resource == ES::Package::"sha256:AB..." }`, with the digest in
+  capitals, would permit the package it names. ES refuses that rule.
+- `in` stands before a list, in a condition such as `principal in
+  [ES::Caller::"...", ES::Caller::"..."]`, and asks whether the list has it. ES
+  gives no groups, so after `in` one caller would stand for itself alone and not
+  for the callers below its path. ES refuses a rule that has one caller, package
+  or action there.
 - A caller is compared only with callers, a package with packages, an action with
   actions and a value with values. `context` is used one fact at a time. Tags,
   record values, empty sets and `isEmpty()` are refused: no fact here needs them.
@@ -1488,8 +1499,29 @@ statement is written for signing, when it is installed and when ES starts:
 - There are at most 256 rules, and at most 128 KiB of text. A policy without a
   rule is valid and permits nothing.
 
-ES cannot see a mistake in a value, such as a misspelled publisher, nor that a
-condition says something else than the owner meant.
+ES cannot see a mistake in a value, such as a misspelled publisher or the digest
+of another package, nor that a condition says something else than the owner meant.
+After `when`, such a mistake refuses a run that was meant to be permitted. After
+`unless` or `!` it permits one that was meant to be refused, so say what a rule
+permits, after `when`, wherever that can be said.
+
+A run without a time limit has no `timeout_seconds`, and a rule that limits the
+time has to refuse it as well. After `when`, `team-builds` above does. After
+`unless`, "at most an hour" is:
+
+```cedar
+@id("at-most-an-hour")
+permit (
+  principal == ES::Caller::"spiffe://execution.internal/user/alice",
+  action == ES::Action::"run",
+  resource
+) unless {
+  !(context has timeout_seconds && context.timeout_seconds <= 3600)
+};
+```
+
+With `unless { context has timeout_seconds && context.timeout_seconds > 3600 }`,
+the rule would permit a run without a time limit.
 
 ### How ES decides
 
@@ -1629,8 +1661,8 @@ which rule failed. The rule that failed, and why, is in ES's log.
 - The rules are as good as the facts. `publisher` is what AGS signed about who
   published, and `signer_key_id` is AGS's key.
 - `cpu` is in MHz, as Nomad counts it.
-- A time limit is what the request asks for. A rule that is to rule out runs
-  without one has to say `context has timeout_seconds`.
+- A time limit is what the request asks for. The rules decide whether ES admits
+  a run without one ("What a rule looks like" above).
 
 ### Guardrails
 

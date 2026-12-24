@@ -94,7 +94,7 @@ var ownerPolicyContract = []string{
 	ownerPolicyFactsSchemaBlock,
 	"Cedar's own tools can read this schema, so rules can be checked and tried without an ES.",
 	"### What a rule looks like",
-	"```cedar @id(\"team-builds\") permit ( principal == ES::Caller::\"spiffe://example.org/user/alice\", action == ES::Action::\"run\", resource ) when { resource.publisher == \"spiffe://example.org/service/ci\" && context has timeout_seconds && context.timeout_seconds <= 3600 && context.memory_mb <= 2048 }; ```",
+	"```cedar @id(\"team-builds\") permit ( principal == ES::Caller::\"spiffe://execution.internal/user/alice\", action == ES::Action::\"run\", resource ) when { resource.publisher == \"spiffe://execution.internal/service/ci\" && context has timeout_seconds && context.timeout_seconds <= 3600 && context.memory_mb <= 2048 }; ```",
 	"ES takes only rules that meet all of these, when a policy is drafted, before its statement is written for signing, when it is installed and when ES starts:",
 	"- Each rule is a `permit`. " +
 		"A `forbid` is refused: with permits only, what a rule gives can be read from that rule alone, and no rule can be lost and take a ban with it.",
@@ -104,17 +104,29 @@ var ownerPolicyContract = []string{
 	"- Each rule fits the schema above under Cedar's strict validation.",
 	"- Each name in a rule is one that ES gives: each fact of `context` is one of an action the rule names, each fact of a package is in the schema, each type is that of what it is asked about, and each action is one the rule names. " +
 		"Cedar alone answers a question about any other name with a no and says nothing. " +
-		"So `unless { context has timeout && context.timeout > 3600 }` would permit a run of any length, because the fact is `timeout_seconds`. " +
-		"ES refuses that rule.",
+		"So `unless { context has memory && context.memory > 2048 }` would permit a run of any size, because the fact is `memory_mb`. ES refuses that rule.",
 	"- A rule asks for the facts of `resource` and of `context.package` only. " +
 		"A package that it writes out by its digest can be compared with those two, as in `resource == ES::Package::\"sha256:...\"`. " +
 		"ES gives no facts about it, and Cedar answers `has` with a no there too.",
+	"- A package that a rule writes out is `sha256:` and 64 lowercase hexadecimal digits. " +
+		"A caller is the whole SPIFFE ID of a caller that ES's allowlist can let in (section 4), as in `ES::Caller::\"spiffe://execution.internal/user/alice\"`. " +
+		"Cedar compares ids byte for byte, and ES never gives one in another form. " +
+		"So `unless { resource == ES::Package::\"sha256:AB...\" }`, with the digest in capitals, would permit the package it names. ES refuses that rule.",
+	"- `in` stands before a list, in a condition such as `principal in [ES::Caller::\"...\", ES::Caller::\"...\"]`, and asks whether the list has it. " +
+		"ES gives no groups, so after `in` one caller would stand for itself alone and not for the callers below its path. " +
+		"ES refuses a rule that has one caller, package or action there.",
 	"- A caller is compared only with callers, a package with packages, an action with actions and a value with values. " +
 		"`context` is used one fact at a time. Tags, record values, empty sets and `isEmpty()` are refused: no fact here needs them.",
 	"- The rules are plain ASCII text, so that what the owner reads is what Cedar reads. " +
 		"A character outside it is written as a Cedar escape, such as `\\u{e9}`. A comment starts with `//` on each of its lines. Cedar has no `/* */`.",
 	"- There are at most 256 rules, and at most 128 KiB of text. A policy without a rule is valid and permits nothing.",
-	"ES cannot see a mistake in a value, such as a misspelled publisher, nor that a condition says something else than the owner meant.",
+	"ES cannot see a mistake in a value, such as a misspelled publisher or the digest of another package, nor that a condition says something else than the owner meant. " +
+		"After `when`, such a mistake refuses a run that was meant to be permitted. " +
+		"After `unless` or `!` it permits one that was meant to be refused, so say what a rule permits, after `when`, wherever that can be said.",
+	"A run without a time limit has no `timeout_seconds`, and a rule that limits the time has to refuse it as well. After `when`, `team-builds` above does. " +
+		"After `unless`, \"at most an hour\" is:",
+	"```cedar @id(\"at-most-an-hour\") permit ( principal == ES::Caller::\"spiffe://execution.internal/user/alice\", action == ES::Action::\"run\", resource ) unless { !(context has timeout_seconds && context.timeout_seconds <= 3600) }; ```",
+	"With `unless { context has timeout_seconds && context.timeout_seconds > 3600 }`, the rule would permit a run without a time limit.",
 	"### How ES decides",
 	"- ES evaluates the rules in its own process with the Go library `cedar-go`. It asks no other service and reads no file or clock for a decision.",
 	"- One rule that permits is enough for its question. More rules never take anything away.",
@@ -199,7 +211,7 @@ var ownerPolicyContract = []string{
 		"The digest of the policy in ES's log and in the decision record, compared with the owner's own record, shows that.",
 	"- The rules are as good as the facts. `publisher` is what AGS signed about who published, and `signer_key_id` is AGS's key.",
 	"- `cpu` is in MHz, as Nomad counts it.",
-	"- A time limit is what the request asks for. A rule that is to rule out runs without one has to say `context has timeout_seconds`.",
+	"- A time limit is what the request asks for. The rules decide whether ES admits a run without one (\"What a rule looks like\" above).",
 	"### Guardrails",
 	"- There is no other rule language, no evaluator outside ES's process, no rule in a request or in `es.json`, and no reason code or message that the owner or a caller defines.",
 	"- Nothing in ES reads the text of a rule except to check and evaluate it.",
@@ -227,8 +239,8 @@ var ownerPolicyProcedures = []string{
 	"1. On ES's host, make the installation database (`es state init`, above) and note the installation ID it prints. " +
 		"On a host that already has one, `es policy show -config <es.json>` prints the ID.",
 	"2. Write the rules. `.examples/config/owner_policy.cedar` is a start. " +
-		"ES refuses a rule that names a fact it does not give, but it cannot see a wrong value, or a condition that says something else than you mean. " +
-		"Try a rule with `unless` or `!` on a run that it must refuse, with Cedar's own tools and the schema in section 5D.",
+		"ES refuses a rule that names a fact it does not give, or a caller or a package in a form it never gives, but it cannot see a wrong value, or a condition that says something else than you mean. " +
+		"Try a rule with `unless` or `!` on a run that it must refuse, also on one without a time limit, with Cedar's own tools and the schema in section 5D.",
 	"3. Make revision 1 and read it, because that file is what you sign:",
 	"```bash es policy draft -installation <id> -rules rules.cedar \\ -owner-key everyday:desk:desk.pub.pem \\ -owner-key everyday:laptop:laptop.pub.pem \\ -owner-key spare:safe:safe.pub.pem > policy-1.json ```",
 	"It prints the fingerprint of each key. Write them into your own record.",
@@ -281,18 +293,75 @@ func TestTheOwnersProceduresForTheOwnerPolicyArePinned(t *testing.T) {
 	requireDocSection(t, "\"The owner policy\"", compactDocSection(t, mustRead(t, ".docs/system_overview/configuration.md"), "\n### The owner policy\n", "\n### Retired Remote Alpha existing-host ES helpers\n"), ownerPolicyProcedures)
 }
 
+// shownRules are the blocks of rules that section 5D shows.
+func shownRules(t *testing.T) []string {
+	t.Helper()
+	var shown []string
+	for _, block := range regexp.MustCompile("(?s)\n```cedar\n(.*?)```\n").FindAllStringSubmatch(mustRead(t, ".docs/execution_lifecycle/contracts.md"), -1) {
+		shown = append(shown, block[1])
+	}
+	if len(shown) != 2 {
+		t.Fatalf("the contracts show %d blocks of rules, want 2", len(shown))
+	}
+	return shown
+}
+
 // The rules the docs show are rules that ES takes.
 func TestTheRulesInTheDocsAndTheExampleAreValid(t *testing.T) {
-	shown := regexp.MustCompile("(?s)\n```cedar\n(.*?)```\n").FindAllStringSubmatch(mustRead(t, ".docs/execution_lifecycle/contracts.md"), -1)
-	if len(shown) != 1 {
-		t.Fatalf("the contracts show %d blocks of rules, want 1", len(shown))
-	}
-	for label, text := range map[string]string{"section 5D": shown[0][1], ".examples/config/owner_policy.cedar": mustRead(t, ".examples/config/owner_policy.cedar")} {
+	shown := shownRules(t)
+	for label, text := range map[string]string{"section 5D": shown[0], "section 5D, on the time": shown[1], ".examples/config/owner_policy.cedar": mustRead(t, ".examples/config/owner_policy.cedar")} {
 		rules, err := ownerpolicy.LoadRules(text)
 		if err != nil {
 			t.Errorf("%s: %v", label, err)
 		} else if rules.Count() == 0 {
 			t.Errorf("%s has no rule", label)
+		}
+	}
+}
+
+// Section 5D says of each "unless" it quotes whether ES takes it, and which
+// rules leave out a run without a time limit.
+func TestTheRulesInTheDocsDecideAsTheDocsSay(t *testing.T) {
+	const alice = "spiffe://execution.internal/user/alice"
+	section := compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/contracts.md"), "\n## 5D. ", "\n## 6. ")
+	quoted := func(condition string) string {
+		if !strings.Contains(section, "`"+condition+"`") {
+			t.Fatalf("section 5D does not quote %s", condition)
+		}
+		return `@id("quoted") permit (principal, action == ES::Action::"run", resource) ` + condition + `;`
+	}
+	for condition, want := range map[string]string{
+		`unless { context has memory && context.memory > 2048 }`: `context has no "memory"`,
+		`unless { resource == ES::Package::"sha256:AB..." }`:     `no package has that id`,
+	} {
+		if _, err := ownerpolicy.LoadRules(quoted(condition)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %s", condition, err, want)
+		}
+	}
+
+	shown := shownRules(t)
+	for name, test := range map[string]struct {
+		rules     string
+		unlimited bool
+	}{
+		"the first rule":                  {shown[0], false},
+		"the rule with unless":            {shown[1], false},
+		"the rule that forgets the limit": {quoted(`unless { context has timeout_seconds && context.timeout_seconds > 3600 }`), true},
+	} {
+		rules, err := ownerpolicy.LoadRules(test.rules)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		for seconds, want := range map[int]bool{0: test.unlimited, 1: true, 3600: true, 3601: false, 86400: false} {
+			run := ownerpolicy.Run{
+				Caller:         alice,
+				Package:        ownerpolicy.Package{Digest: "sha256:" + strings.Repeat("a", 64), ArtifactType: "static-script", Publisher: "spiffe://execution.internal/service/ci", SignerKeyID: "key-1"},
+				RuntimeProfile: "static-script/default", CPU: 100, MemoryMB: 2048, TimeoutSeconds: seconds,
+			}
+			if _, err := rules.PermitRun(run); (err == nil) != want {
+				t.Errorf("%s, for %d seconds: %v, want permitted %t", name, seconds, err, want)
+			}
 		}
 	}
 }

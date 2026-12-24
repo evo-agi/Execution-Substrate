@@ -29,12 +29,25 @@ func requireRefused(t *testing.T, name, text, want string) {
 
 const runFacts = "cpu, memory_mb, runtime_profile, timeout_seconds"
 
+// Three packages and two callers as a rule writes them out.
+const (
+	digestOne   = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	digestTwo   = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	packageOne  = `ES::Package::"` + digestOne + `"`
+	packageTwo  = `ES::Package::"` + digestTwo + `"`
+	packageElse = `ES::Package::"sha256:0000000000000000000000000000000000000000000000000000000000000000"`
+	idAlice     = "spiffe://execution.internal/operator/alice"
+	callerAlice = `ES::Caller::"` + idAlice + `"`
+	callerElse  = `ES::Caller::"spiffe://execution.internal/service/else"`
+)
+
 // A question about a name that ES never gives is refused. Cedar would answer
 // it with a no for every run, so behind "unless" the rule would permit what it
 // was written to refuse.
 func TestLoadRulesRefusesAQuestionAboutANameESNeverGives(t *testing.T) {
 	for _, c := range []struct{ name, condition, want string }{
 		{"a misspelled fact", `context has timeout && context.timeout > 3600`, `for run, context has no "timeout": it has ` + runFacts},
+		{"a misspelled fact that is always there", `context has memory && context.memory > 2048`, `for run, context has no "memory": it has ` + runFacts},
 		{"a misspelled fact before the right one", `context has timeout && context.timeout_seconds > 3600`, `for run, context has no "timeout": it has ` + runFacts},
 		{"a fact of another effect", `context has egress_lane && context.egress_lane == "a"`, `for run, context has no "egress_lane": it has ` + runFacts},
 		{"a fact with a line break in its name", `context has "a\nb"`, `for run, context has no "a\nb": it has ` + runFacts},
@@ -46,7 +59,7 @@ func TestLoadRulesRefusesAQuestionAboutANameESNeverGives(t *testing.T) {
 		{"a misspelled type", `principal is ES::Callr`, `it asks for the type ES::Callr where ES::Caller stands, and the answer is always no`},
 		{"a misspelled type of actions", `action is ES::Actoin`, `it asks for the type ES::Actoin where ES::Action stands, and the answer is always no`},
 		{"the type of something else", `resource is ES::Caller`, `it asks for the type ES::Caller where ES::Package stands, and the answer is always no`},
-		{"the type of something else, in one", `resource is ES::Caller in ES::Caller::"a"`, `it asks for the type ES::Caller where ES::Package stands, and the answer is always no`},
+		{"the type of something else, in one", `resource is ES::Caller in [` + callerElse + `]`, `it asks for the type ES::Caller where ES::Package stands, and the answer is always no`},
 		{"an action the rule does not name", `action == ES::Action::"mount"`, `it asks about ES::Action::"mount", which is not one of its actions`},
 	} {
 		requireRefused(t, c.name, ruleFor("unless { "+c.condition+" }", "run"), c.want)
@@ -64,10 +77,10 @@ func TestLoadRulesRefusesAQuestionAboutANameESNeverGives(t *testing.T) {
 // Cedar answers "has" with a no as well, although the name is right.
 func TestLoadRulesRefusesAFactOfAPackageOutsideTheRequest(t *testing.T) {
 	for _, condition := range []string{
-		`ES::Package::"sha256:0b" has publisher && resource.publisher == ES::Package::"sha256:0b".publisher`,
-		`resource.publisher == ES::Package::"sha256:0b".publisher`,
-		`false && ES::Package::"sha256:0b" has publisher`,
-		`(if context.cpu > 1 then ES::Package::"sha256:0b" else resource) has publisher`,
+		packageElse + ` has publisher && resource.publisher == ` + packageElse + `.publisher`,
+		`resource.publisher == ` + packageElse + `.publisher`,
+		`false && ` + packageElse + ` has publisher`,
+		`(if context.cpu > 1 then ` + packageElse + ` else resource) has publisher`,
 		`(if context.cpu > 1 then resource else context.package).publisher == "a"`,
 	} {
 		requireRefused(t, condition, ruleFor("unless { "+condition+" }", "mount"),
@@ -88,11 +101,91 @@ func TestOnlyResourceAndContextPackageArePackagesOfTheRequest(t *testing.T) {
 		{"another fact of context", cedarast.Context().Access("parent"), false},
 		{"a package of a package", cedarast.Resource().Access("package"), false},
 		{"principal", cedarast.Principal(), false},
-		{"a package written out", cedarast.EntityUID(packageType, "sha256:0b"), false},
+		{"a package written out", cedarast.EntityUID(packageType, digestOne), false},
 	} {
 		if got := isPackageOfTheRequest(c.part.AsIsNode()); got != c.want {
 			t.Errorf("%s: %t, want %t", c.name, got, c.want)
 		}
+	}
+}
+
+// ES compares ids byte for byte. One in a form that ES never gives equals
+// nothing, so behind "unless" the rule would permit what it names.
+func TestLoadRulesRefusesAnIDThatESNeverGives(t *testing.T) {
+	digits := strings.TrimPrefix(digestOne, "sha256:")
+	noPackage := func(id string) string {
+		return `it names ES::Package::"` + id + `", and no package has that id: write sha256: and 64 lowercase hexadecimal digits`
+	}
+	noCaller := func(id string) string {
+		return `it names ES::Caller::"` + id + `", and ES lets no caller with that id in: write a caller's whole SPIFFE ID, as in spiffe://execution.internal/user/alice`
+	}
+	refused := func(entity, variable, id, want string) {
+		t.Helper()
+		written := variable + ` == ` + entity + `::"` + id + `"`
+		requireRefused(t, written, ruleFor("unless { "+written+" }", "run"), want)
+		requireRefused(t, written+" behind a no", ruleFor("when { false && "+written+" }", "run"), want)
+		scope := strings.Replace(ruleFor("", "run"), variable, written, 1)
+		requireRefused(t, written+" before the conditions", scope, want)
+	}
+	for _, id := range []string{
+		"sha256:" + strings.ToUpper(digits), "SHA256:" + digits, digits, "sha256:" + digits[1:], "sha256:" + digits + "0", digestOne + " ", " " + digestOne,
+		"sha256:" + digits[1:] + "g", "sha512:" + digits, "sha256:", "",
+	} {
+		refused("ES::Package", "resource", id, noPackage(id))
+	}
+	for _, id := range []string{
+		"user/alice", "alice", "spiffe://execution.internal/user/alice/", "spiffe://execution.internal/user/alice ", "SPIFFE://execution.internal/user/alice",
+		"spiffe://execution.internal/user//alice", "spiffe://execution.internal/user/*", "spiffe://execution.internal/user", "spiffe://execution.internal",
+		"spiffe://example.org/user/alice", "spiffe://execution.internal/workload/alice", "",
+	} {
+		refused("ES::Caller", "principal", id, noCaller(id))
+	}
+	requireRefused(t, "in a list", ruleFor(`unless { resource in [resource, ES::Package::"`+digits+`"] }`, "run"), noPackage(digits))
+	requireRefused(t, "in a list after is", ruleFor(`unless { principal is ES::Caller in [`+callerElse+`, ES::Caller::"user/alice"] }`, "run"), noCaller("user/alice"))
+	for _, text := range []string{
+		ruleFor(`unless { resource == `+packageOne+` || principal == `+callerElse+` }`, "run"),
+		`@id("a") permit (principal == ` + callerAlice + `, action == ES::Action::"run", resource == ` + packageOne + `);`,
+		`@id("a") permit (principal is ES::Caller, action == ES::Action::"run", resource is ES::Package);`,
+	} {
+		if _, err := LoadRules(text); err != nil {
+			t.Errorf("%s: %v", text, err)
+		}
+	}
+}
+
+// What stands before the conditions has the type that belongs there.
+func TestLoadRulesRefusesTheTypeOfSomethingElseBeforeTheConditions(t *testing.T) {
+	for _, scope := range []string{
+		`principal == ` + packageOne + `, action == ES::Action::"run", resource`,
+		`principal, action == ES::Action::"run", resource == ` + callerElse,
+		`principal is ES::Package, action == ES::Action::"run", resource`,
+		`principal is ES::Callr, action == ES::Action::"run", resource`,
+		`principal, action == ES::Action::"run", resource is ES::Caller`,
+	} {
+		if _, err := LoadRules(`@id("a") permit (` + scope + `);`); err == nil || !strings.HasPrefix(err.Error(), "rule a does not fit the facts ES gives: ") {
+			t.Errorf("%s: %v", scope, err)
+		}
+	}
+}
+
+// Cedar takes what stands after "in" for a group. ES gives no groups, so one
+// caller there would be that caller alone, and not those below its path.
+func TestLoadRulesRefusesInWithOneCallerPackageOrAction(t *testing.T) {
+	const want = "it has one caller, package or action after in, and ES gives no groups: write == for that one, or, in a condition, in [...] with each one"
+	for _, condition := range []string{
+		`principal in ` + callerElse, `principal is ES::Caller in ` + callerElse, `resource in ` + packageOne, `resource is ES::Package in context.package`,
+		`action in ES::Action::"mount"`, `principal in (if context.cpu > 1 then principal else ` + callerElse + `)`,
+	} {
+		requireRefused(t, condition, ruleFor("unless { "+condition+" }", "mount"), want)
+		requireRefused(t, condition+" behind a no", ruleFor("when { false && "+condition+" }", "mount"), want)
+	}
+	for _, scope := range []string{
+		`principal in ` + callerElse + `, action == ES::Action::"run", resource`,
+		`principal is ES::Caller in ` + callerElse + `, action == ES::Action::"run", resource`,
+		`principal, action == ES::Action::"run", resource in ` + packageOne,
+		`principal, action == ES::Action::"run", resource is ES::Package in ` + packageOne,
+	} {
+		requireRefused(t, scope, `@id("a") permit (`+scope+`);`, want)
 	}
 }
 
@@ -106,8 +199,8 @@ func TestLoadRulesChecksTheNamesInEveryPartOfARule(t *testing.T) {
 		`if X then true else true`, `if true then X else true`, `if true then true else X`,
 		`[X].contains(1)`, `[1].contains(X)`, `[1, X].contains(1)`, `[X].containsAll([1])`, `[1].containsAll([X])`, `[X].containsAny([1])`, `[1].containsAny([X])`,
 		`decimal("1.0").lessThan(X)`, `X.lessThan(decimal("1.0"))`,
-		`X.publisher == "a"`, `X has publisher`, `X is ES::Package`, `X is ES::Package in resource`, `resource is ES::Package in X`,
-		`X in resource`, `resource in X`, `resource in [X]`,
+		`X.publisher == "a"`, `X has publisher`, `X is ES::Package`, `X is ES::Package in [resource]`, `resource is ES::Package in X`,
+		`X in [resource]`, `resource in X`, `resource in [X]`,
 	} {
 		requireRefused(t, form, ruleFor("unless { false && ("+strings.ReplaceAll(form, "X", "context.typo")+") }", "run"), `for run, context has no "typo": it has `+runFacts)
 	}
@@ -118,14 +211,15 @@ func TestLoadRulesRefusesAMixOfCallersPackagesActionsAndValues(t *testing.T) {
 	uses := func(got, want string) string { return "it uses " + got + " where only " + want + " can stand" }
 	for condition, want := range map[string]string{
 		`principal == resource`:                                          uses("ES::Package", "ES::Caller"),
-		`resource != ES::Caller::"a"`:                                    uses("ES::Caller", "ES::Package"),
+		`resource != ` + callerElse:                                      uses("ES::Caller", "ES::Package"),
 		`action == principal`:                                            uses("ES::Caller", "ES::Action"),
 		`resource == "sha256:00"`:                                        uses("a value", "ES::Package"),
 		`context.cpu == resource`:                                        uses("ES::Package", "a value"),
-		`principal in resource`:                                          uses("ES::Package", "ES::Caller"),
-		`principal in [ES::Package::"a"]`:                                uses("a set of ES::Package", "ES::Caller"),
-		`principal is ES::Caller in ES::Package::"a"`:                    uses("ES::Package", "ES::Caller"),
-		`principal is ES::Caller in [ES::Package::"a"]`:                  uses("a set of ES::Package", "ES::Caller"),
+		`principal in resource`:                                          uses("ES::Package", "a set of ES::Caller"),
+		`resource.publisher in ["a"]`:                                    uses("a value", "a caller, a package or an action"),
+		`principal in [` + packageOne + `]`:                              uses("a set of ES::Package", "a set of ES::Caller"),
+		`principal is ES::Caller in ` + packageOne:                       uses("ES::Package", "a set of ES::Caller"),
+		`principal is ES::Caller in [` + packageOne + `]`:                uses("a set of ES::Package", "a set of ES::Caller"),
 		`[principal] == [resource]`:                                      uses("a set of ES::Package", "a set of ES::Caller"),
 		`[principal, resource].contains(principal)`:                      uses("ES::Package", "ES::Caller"),
 		`[principal].contains(resource)`:                                 uses("a set of ES::Caller", "a set of ES::Package"),
@@ -150,11 +244,11 @@ func TestLoadRulesRefusesAMixOfCallersPackagesActionsAndValues(t *testing.T) {
 // as they read.
 func TestLoadRulesTakesEachFormOfCedarItKnows(t *testing.T) {
 	run := Run{
-		Caller:         "spiffe://example.test/operator/alice",
-		Package:        Package{Digest: "sha256:01", ArtifactType: "static-script", Publisher: "one", SignerKeyID: "key-one"},
+		Caller:         idAlice,
+		Package:        Package{Digest: digestOne, ArtifactType: "static-script", Publisher: "one", SignerKeyID: "key-one"},
 		RuntimeProfile: "operator-static-script/v1", CPU: 100, MemoryMB: 256, TimeoutSeconds: 600,
 	}
-	mounted := Package{Digest: "sha256:02", ArtifactType: "source-tree", Publisher: "two", SignerKeyID: "key-two"}
+	mounted := Package{Digest: digestTwo, ArtifactType: "source-tree", Publisher: "two", SignerKeyID: "key-two"}
 	for condition, want := range map[string]bool{
 		`context has timeout_seconds && context.timeout_seconds <= 600`:                                  true,
 		`context has timeout_seconds && context.timeout_seconds < 600`:                                   false,
@@ -163,21 +257,21 @@ func TestLoadRulesTakesEachFormOfCedarItKnows(t *testing.T) {
 		`resource has publisher && resource.publisher != "one"`:                                          true,
 		`context has package && context.package.publisher == "one"`:                                      true,
 		`context has package && context.package has publisher && context.package.publisher == "two"`:     false,
-		`resource == ES::Package::"sha256:02" && resource != ES::Package::"sha256:0b"`:                   true,
+		`resource == ` + packageTwo + ` && resource != ` + packageElse:                                   true,
 		`context has package && context.package != resource && context.package is ES::Package`:           true,
 		`principal is ES::Caller && resource is ES::Package && action is ES::Action`:                     true,
-		`principal is ES::Caller in ES::Caller::"spiffe://example.test/operator/alice"`:                  true,
-		`principal is ES::Caller in [ES::Caller::"a", ES::Caller::"b"]`:                                  false,
-		`principal in [ES::Caller::"a", ES::Caller::"spiffe://example.test/operator/alice"]`:             true,
-		`principal in ES::Caller::"a"`:                                                                   false,
+		`principal is ES::Caller in [` + callerAlice + `]`:                                               true,
+		`principal is ES::Caller in [` + callerElse + `]`:                                                false,
+		`principal in [` + callerElse + `, ` + callerAlice + `]`:                                         true,
+		`principal in [` + callerElse + `]`:                                                              false,
 		`action == ES::Action::"mount"`:                                                                  true,
 		`action in [ES::Action::"run"]`:                                                                  false,
-		`[ES::Package::"sha256:01", ES::Package::"sha256:02"].contains(resource)`:                        true,
+		`[` + packageOne + `, ` + packageTwo + `].contains(resource)`:                                    true,
 		`["one", "three"].contains(resource.publisher)`:                                                  false,
 		`[1, 2].containsAll([2]) && [1, 2].containsAny([2, 3]) && [principal] == [principal]`:            true,
 		`context.cpu + 1 == 101 && context.cpu - 1 == 99 && context.cpu * 2 == 200`:                      true,
 		`-context.cpu == -100 && context.memory_mb >= 256`:                                               true,
-		`(if context.cpu > 1000 then ES::Package::"a" else ES::Package::"sha256:02") == resource`:        true,
+		`(if context.cpu > 1000 then ` + packageElse + ` else ` + packageTwo + `) == resource`:           true,
 		`if context.cpu > 1000 then false else true`:                                                     true,
 		`decimal("1.0").lessThan(decimal("2.0"))`:                                                        true,
 		`false`: false,
@@ -196,10 +290,22 @@ func TestLoadRulesTakesEachFormOfCedarItKnows(t *testing.T) {
 // The parser never makes a set or a record of constants into one value. If it
 // did, a caller or a package in it would go unseen, so ES would refuse it.
 func TestCheckNamesRefusesAConstantItCannotLookInto(t *testing.T) {
-	inside := cedarast.Value(types.NewSet(types.NewEntityUID(packageType, "a")))
+	inside := cedarast.Value(types.NewSet(types.NewEntityUID(packageType, digestOne)))
 	rule := cedarast.Permit().When(inside.Contains(cedarast.Principal()))
 	if err := checkNames(rule, nil); err == nil || !strings.HasPrefix(err.Error(), "it uses a form of Cedar that ES does not take (") {
 		t.Fatalf("a set in one constant: %v", err)
+	}
+}
+
+// Cedar's validation refuses a type that is not in the schema, and the parser
+// takes no list after a caller. checkNames relies on neither.
+func TestCheckNamesTakesOnlyWhatItLists(t *testing.T) {
+	group := cedarast.EntityUID("ES::Group", "a")
+	if err := checkNames(cedarast.Permit().When(group.Equal(group)), nil); err == nil || err.Error() != `it names ES::Group::"a", and ES has nothing of that type` {
+		t.Errorf("a type ES does not have: %v", err)
+	}
+	if err := (ruleNames{}).scope(cedarast.ScopeTypeInSet{}); err == nil || err.Error() != "it uses a form of Cedar that ES does not take (ast.ScopeTypeInSet)" {
+		t.Errorf("a list before the conditions: %v", err)
 	}
 }
 

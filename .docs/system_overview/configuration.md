@@ -938,10 +938,11 @@ they also run on a machine without an ES, such as the one with the keys.
    the installation ID it prints. On a host that already has one,
    `es policy show -config <es.json>` prints the ID.
 2. Write the rules. `.examples/config/owner_policy.cedar` is a start. ES refuses a
-   rule that names a fact it does not give, but it cannot see a wrong value, or a
-   condition that says something else than you mean. Try a rule with `unless` or
-   `!` on a run that it must refuse, with Cedar's own tools and the schema in
-   section 5D.
+   rule that names a fact it does not give, or a caller or a package in a form it
+   never gives, but it cannot see a wrong value, or a condition that says
+   something else than you mean. Try a rule with `unless` or `!` on a run that it
+   must refuse, also on one without a time limit, with Cedar's own tools and the
+   schema in section 5D.
 3. Make revision 1 and read it, because that file is what you sign:
 
    ```bash

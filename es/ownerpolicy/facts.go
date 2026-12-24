@@ -13,9 +13,9 @@ namespace ES {
   // A caller that ES has authenticated. Its id is the caller's SPIFFE ID.
   entity Caller;
 
-  // An artifact. Its id is the artifact digest, sha256: and 64 hexadecimal
-  // digits. The rest comes from the artifact's evidence, and ES has verified
-  // the signature of that evidence before it asks.
+  // An artifact. Its id is the artifact digest, sha256: and 64 lowercase
+  // hexadecimal digits. The rest comes from the artifact's evidence, and ES has
+  // verified the signature of that evidence before it asks.
   entity Package = {
     artifact_type: String,
     publisher: String,

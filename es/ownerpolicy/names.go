@@ -10,6 +10,9 @@ import (
 	"github.com/cedar-policy/cedar-go/types"
 	cedarast "github.com/cedar-policy/cedar-go/x/exp/ast"
 	"github.com/cedar-policy/cedar-go/x/exp/schema/resolved"
+
+	"execution-substrate/internal/callerallowlist"
+	"execution-substrate/internal/callerauth"
 )
 
 // Cedar answers a question about a name it does not know with a no. A rule
@@ -17,9 +20,11 @@ import (
 // correct Cedar: the answer is false for every run, Cedar's validation accepts
 // it and does not look at what depends on it, and nothing fails when the rule
 // is evaluated. After "unless" or "!", that no permits what the rule was
-// written to refuse. So ES looks at every name in a rule itself, also in the
-// parts that Cedar's validation skips, and takes only what is listed here: a
-// form of Cedar that this file does not know is refused.
+// written to refuse. The same holds for the id of a caller or a package in a
+// form that ES never gives, and for one caller after "in", where Cedar looks
+// for a group and ES gives none. So ES looks at every name in a rule itself,
+// also in the parts that Cedar's validation skips, and takes only what is
+// listed here: a form of Cedar that this file does not know is refused.
 
 // kind says what a part of a rule stands for: a value, one entity type, or a
 // set of what another kind stands for.
@@ -47,12 +52,32 @@ type ruleNames struct {
 // another of these belongs.
 func checkNames(rule *cedarast.Policy, actions []types.EntityUID) error {
 	names := ruleNames{facts: factsSchema(), actions: actions}
+	for _, scope := range []cedarast.IsScopeNode{rule.Principal, rule.Resource} {
+		if err := names.scope(scope); err != nil {
+			return err
+		}
+	}
 	for _, condition := range rule.Conditions {
 		if err := names.values(condition.Body); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// scope checks what a rule says about its caller or its package before the
+// conditions.
+func (n ruleNames) scope(scope cedarast.IsScopeNode) error {
+	switch scope := scope.(type) {
+	case cedarast.ScopeTypeAll, cedarast.ScopeTypeIs:
+		return nil
+	case cedarast.ScopeTypeEq:
+		_, err := n.kindOfLiteral(scope.Entity)
+		return err
+	case cedarast.ScopeTypeIn, cedarast.ScopeTypeIsIn:
+		return errNoGroups
+	}
+	return notTaken(scope)
 }
 
 func (n ruleNames) kindOf(part cedarast.IsNode) (kind, error) {
@@ -82,7 +107,7 @@ func (n ruleNames) kindOf(part cedarast.IsNode) (kind, error) {
 		if err := n.ofItsType(part.NodeTypeIs); err != nil {
 			return "", err
 		}
-		return aValue, n.alike(part.Entity, kind(part.EntityType), setOf(kind(part.EntityType)))
+		return aValue, n.listOf(kind(part.EntityType), part.Entity)
 	case cedarast.NodeTypeEquals:
 		return aValue, n.sameKind(part.Left, part.Right)
 	case cedarast.NodeTypeNotEquals:
@@ -96,7 +121,7 @@ func (n ruleNames) kindOf(part cedarast.IsNode) (kind, error) {
 		if err != nil {
 			return "", err
 		}
-		return aValue, n.alike(part.Right, left, setOf(left))
+		return aValue, n.listOf(left, part.Right)
 	case cedarast.NodeTypeContains:
 		element, err := n.kindOf(part.Right)
 		if err != nil {
@@ -158,6 +183,8 @@ func (n ruleNames) kindOf(part cedarast.IsNode) (kind, error) {
 	return "", notTaken(part)
 }
 
+var errNoGroups = errors.New("it has one caller, package or action after in, and ES gives no groups: write == for that one, or, in a condition, in [...] with each one")
+
 func notTaken(part any) error {
 	return fmt.Errorf("it uses a form of Cedar that ES does not take (%s)", strings.TrimPrefix(fmt.Sprintf("%T", part), "ast.NodeType"))
 }
@@ -180,16 +207,35 @@ func (n ruleNames) sameKind(left, right cedarast.IsNode) error {
 	return n.alike(right, want)
 }
 
-// alike checks part, which has to be of one of the kinds.
-func (n ruleNames) alike(part cedarast.IsNode, kinds ...kind) error {
+// alike checks part, which has to be of the kind want.
+func (n ruleNames) alike(part cedarast.IsNode, want kind) error {
 	got, err := n.kindOf(part)
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(kinds, got) {
-		return fmt.Errorf("it uses %s where only %s can stand", got, kinds[0])
+	return mustBe(got, want)
+}
+
+func mustBe(got, want kind) error {
+	if got != want {
+		return fmt.Errorf("it uses %s where only %s can stand", got, want)
 	}
 	return nil
+}
+
+// listOf checks what stands after in, which has to be a list of element.
+func (n ruleNames) listOf(element kind, part cedarast.IsNode) error {
+	if element == aValue {
+		return mustBe(element, "a caller, a package or an action")
+	}
+	got, err := n.kindOf(part)
+	if err != nil {
+		return err
+	}
+	if got == element {
+		return errNoGroups
+	}
+	return mustBe(got, setOf(element))
 }
 
 // ofItsType checks a question about the type of an entity. Each entity in a
@@ -210,12 +256,33 @@ func (n ruleNames) kindOfLiteral(value types.Value) (kind, error) {
 	case types.String, types.Long, types.Boolean:
 		return aValue, nil
 	case types.EntityUID:
-		if value.Type == actionType && !slices.Contains(n.actions, value) {
-			return "", fmt.Errorf("it asks about %s, which is not one of its actions", value)
-		}
-		return kind(value.Type), nil
+		return kind(value.Type), n.canBe(value)
 	}
 	return "", notTaken(value)
+}
+
+// canBe refuses a caller, a package or an action that ES never asks a rule
+// about. Cedar compares ids byte for byte, so one in another form than ES's
+// own equals nothing.
+func (n ruleNames) canBe(entity types.EntityUID) error {
+	switch entity.Type {
+	case actionType:
+		if !slices.Contains(n.actions, entity) {
+			return fmt.Errorf("it asks about %s, which is not one of its actions", entity)
+		}
+	case packageType:
+		if !isDigest(string(entity.ID)) {
+			return fmt.Errorf("it names %s, and no package has that id: write sha256: and 64 lowercase hexadecimal digits", entity)
+		}
+	case callerType:
+		id, err := callerauth.ParseSPIFFEID(string(entity.ID))
+		if err != nil || callerallowlist.ValidatePrefix(id.Path()) != nil {
+			return fmt.Errorf("it names %s, and ES lets no caller with that id in: write a caller's whole SPIFFE ID, as in spiffe://%s/user/alice", entity, callerauth.TrustDomain)
+		}
+	default:
+		return fmt.Errorf("it names %s, and ES has nothing of that type", entity)
+	}
+	return nil
 }
 
 // kindOfFact returns the kind of the fact called name that ES gives about a

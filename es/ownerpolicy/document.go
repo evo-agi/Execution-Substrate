@@ -100,6 +100,13 @@ func digestText(digest [sha256.Size]byte) string {
 	return digestLabel + hex.EncodeToString(digest[:])
 }
 
+// isDigest says whether text is a digest as digestText writes one, which is
+// how ES writes every digest.
+func isDigest(text string) bool {
+	digits, labeled := strings.CutPrefix(text, digestLabel)
+	return labeled && len(digits) == 2*sha256.Size && lowerHex.MatchString(digits)
+}
+
 // Encode returns the bytes of a document, after checking its fields. It does
 // not check the rules: LoadRules does.
 func (d Document) Encode() ([]byte, error) {
@@ -156,8 +163,7 @@ func (d Document) check() error {
 	if d.Revision < 1 {
 		return fmt.Errorf("the revision is %d: the first is 1", d.Revision)
 	}
-	previous, labeled := strings.CutPrefix(d.Previous, digestLabel)
-	if !labeled || len(previous) != 2*sha256.Size || !lowerHex.MatchString(previous) {
+	if !isDigest(d.Previous) {
 		return fmt.Errorf("previous %q is not sha256: and 64 hexadecimal digits", d.Previous)
 	}
 	if (d.Revision == 1) != (d.Previous == NoRevision) {
