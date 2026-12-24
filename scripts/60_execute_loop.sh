@@ -50,7 +50,11 @@ OK="false"
 
 RUN_BY_DIGEST="false"
 ARTIFACT_DIGEST_OPTION=""
+# "true" from just before submit is sent until its outcome is recorded: the
+# run ID, or every field of the failure. An end in between, as when a signal
+# ends curl before it reaches this script, must not read as invalid input.
 SUBMIT_IN_FLIGHT="false"
+submit_status=""
 
 usage() {
   cat <<'EOF'
@@ -154,11 +158,14 @@ finalize() {
 
   if [[ "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
     FAILED_PHASE="submit"
-    MESSAGE="interrupted before an answer to submit arrived"
-    ERROR_CODE="curl_error"
-    HTTP_STATUS=""
+    MESSAGE="$(client_interrupted_submit_message "${submit_status}")"
+    ERROR_CODE=""
+    if [[ -z "${submit_status}" ]]; then
+      ERROR_CODE="curl_error"
+    fi
+    HTTP_STATUS="${submit_status}"
     FAILURE_CATEGORY="$(client_category_readiness)"
-    NEXT_STEP="$(client_submit_ambiguity_next_step "${FAILURE_CATEGORY}" "No answer to submit arrived, so ES may have started this run.")"
+    NEXT_STEP="$(client_interrupted_submit_next_step "${FAILURE_CATEGORY}" "${submit_status}")"
     OK="false"
   fi
 
@@ -180,8 +187,8 @@ finalize() {
   fi
 
   write_summary
-  if [[ "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
-    client_print_failure_report "submit" "${FAILURE_CATEGORY}" "${MESSAGE}" "${NEXT_STEP}"
+  if [[ "${FAILED_PHASE}" == "submit" && "${CLIENT_FAILURE_REPORTED}" != "true" ]]; then
+    client_print_failure_report "submit" "${FAILURE_CATEGORY}" "${MESSAGE}" "${NEXT_STEP}" "${HTTP_STATUS}" "${HTTP_STATUS:+${ERROR_CODE}}"
   fi
   exit "${exit_code}"
 }
@@ -191,7 +198,7 @@ trap finalize EXIT
 # trap with SIGPIPE before it has written summary.json and exited cleanly.
 trap '' PIPE
 
-fail_phase() {
+record_failure() {
   local phase=$1
   local message=$2
   local error_code=${3:-}
@@ -206,6 +213,12 @@ fail_phase() {
   FAILURE_CATEGORY="${failure_category}"
   NEXT_STEP="${next_step}"
   OK="false"
+  # Last, so that an end before this line still finds submit in flight.
+  SUBMIT_IN_FLIGHT="false"
+}
+
+fail_phase() {
+  record_failure "$@"
   exit 1
 }
 
@@ -298,10 +311,11 @@ write_phase_http_error() {
 
   category="$(client_category_for_http_failure "${phase}" "${status}" "${code}" "${body}")"
   next_step="$(client_next_step_for_http_failure "${phase}" "${status}" "${code}" "${category}")"
+  record_failure "${phase}" "${message}" "${code}" "${status}" "${category}" "${next_step}"
   client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${status}" "${code}"
   printf 'response:\n' >&2
   client_print_payload "${response_path}" >&2
-  fail_phase "${phase}" "${message}" "${code}" "${status}" "${category}" "${next_step}"
+  exit 1
 }
 
 write_phase_transport_error() {
@@ -320,12 +334,13 @@ write_phase_transport_error() {
   fi
   next_step="$(client_next_step_for_transport_failure "${phase}" "${curl_exit}" "${detail}" "${category}")"
 
+  record_failure "${phase}" "${detail}" "curl_error" "" "${category}" "${next_step}"
   client_print_failure_report "${phase}" "${category}" "${detail}" "${next_step}"
   if [[ -s "${stderr_path}" ]]; then
     printf 'curl stderr:\n' >&2
     cat "${stderr_path}" >&2
   fi
-  fail_phase "${phase}" "${detail}" "curl_error" "" "${category}" "${next_step}"
+  exit 1
 }
 
 fail_local_phase() {
@@ -340,8 +355,9 @@ fail_local_phase() {
   if [[ -z "${next_step}" ]]; then
     next_step="$(client_next_step_for_category "${category}" "${phase}")"
   fi
+  record_failure "${phase}" "${message}" "${error_code}" "${http_status}" "${category}" "${next_step}"
   client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${http_status}" "${error_code}"
-  fail_phase "${phase}" "${message}" "${error_code}" "${http_status}" "${category}" "${next_step}"
+  exit 1
 }
 
 parse_status_snapshot() {
@@ -767,31 +783,27 @@ if [[ "${prepare_success}" != "True" ]]; then
 fi
 echo "prepare: success"
 
-submit_status=""
 submit_stderr="${WORKDIR}/submit.stderr"
 SUBMIT_IN_FLIGHT="true"
 if curl_json POST "${ES_URL}/v1/executions:submit" "${SUBMIT_JSON_PATH}" "${SUBMIT_RESPONSE_PATH}" "${ES_RESOLVE:-}" "${submit_stderr}" submit_status; then
   :
 else
   curl_exit=$?
-  SUBMIT_IN_FLIGHT="false"
   write_phase_transport_error "submit" "${curl_exit}" "${submit_stderr}" "${ES_URL}/v1/executions:submit"
 fi
 HTTP_STATUS="${submit_status}"
 if [[ "${submit_status}" != "202" ]]; then
-  SUBMIT_IN_FLIGHT="false"
   write_phase_http_error "submit" "${submit_status}" "${SUBMIT_RESPONSE_PATH}" "submit request failed"
 fi
 
 # ES answered 202, so a body that json_get cannot read is a missing run_id:
 # the run may have started, and the loop must say so instead of stopping here.
 RUN_ID="$(json_get "${SUBMIT_RESPONSE_PATH}" 'payload.get("run_id", "")' 2>/dev/null)" || RUN_ID=""
-SUBMIT_IN_FLIGHT="false"
-
 if [[ -z "${RUN_ID}" ]]; then
   submit_ambiguity_next_step="$(client_next_step_for_submit_ambiguity "$(client_category_readiness)")"
   fail_local_phase "submit" "$(client_category_readiness)" "submit response omitted run_id" "invalid_submit_response" "${submit_status}" "${submit_ambiguity_next_step}"
 fi
+SUBMIT_IN_FLIGHT="false"
 echo "submit: accepted run_id=${RUN_ID}"
 
 deadline_seconds="$(python3 -I - <<'PY' "${SUBMIT_JSON_PATH}" "${DEFAULT_TIMEOUT_SECONDS}"
