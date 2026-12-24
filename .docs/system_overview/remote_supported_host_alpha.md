@@ -7665,9 +7665,10 @@ as `spire` until the new agent's SVID appears (with `-trustBundle`, SPIRE
 itself refuses to start if it still reads `insecure_bootstrap` in
 `agent.conf`, whatever the helper's own scan concluded), deletes the token file at
 once, checks the server lists the new agent, stops that process and removes
-the token directory. It then starts `spire-agent.service` and
-`es.service` and requires the same health, identity, server record,
-workload SVID and unit checks as `pin`. If the attestation fails, it moves
+the token directory. It then removes a socket file that a killed agent left,
+starts `spire-agent.service` and `es.service` and requires the same health,
+identity, server record, workload SVID and unit checks as `pin`. If the
+attestation fails, it moves
 the new data directory aside to `/var/lib/spire/agent.failed-<UTC timestamp>`,
 puts the old one back and leaves both units stopped. An OS error or a stop
 signal (`SIGINT`, `SIGHUP` from an SSH drop, `SIGTERM`) during the swap or
@@ -7803,13 +7804,17 @@ starts SPIRE again at the next boot, and `status` then reports a fault.
 
 `on` refuses when a running unit and one of the services exclude each other
 (`Conflicts=`), because starting the one would stop the other. `on --apply`
-enables and starts the server, the agent and the timer. An agent whose identity
-expired in the meantime gets a new one, as
-`remote_alpha_spire_agent.sh recover --apply` gives it. `es.service` does not get its dependency back, because
-current ES does not need these services. After a rollback to an ES that does,
-put its old unit file back by hand from the folder that `off` named, and have
-systemd read it (`systemctl daemon-reload`). Without that dependency ES can
-start before the agent, and its runs fail until the agent is up.
+enables and starts the server, the agent and the timer. Before each of the
+first two it removes the socket file that a killed SPIRE program left: the unit
+closes the first socket file it sees to other accounts, so the new one would
+stay open. An agent's socket that other accounts can open is a failure of `on`,
+and a fault in `status`. An agent whose identity expired in the meantime gets a
+new one, as `remote_alpha_spire_agent.sh recover --apply` gives it.
+`es.service` does not get its dependency back, because current ES does not need
+these services. After a rollback to an ES that does, put its old unit file back
+by hand from the folder that `off` named, and have systemd read it
+(`systemctl daemon-reload`). Without that dependency ES can start before the
+agent, and its runs fail until the agent is up.
 
 What the other host tools do while SPIRE is switched off:
 

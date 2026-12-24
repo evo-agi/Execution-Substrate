@@ -229,8 +229,6 @@ def start(u):
         if start(dep) != 0:
             return 1
     sock = cfg[u].get("socket")
-    if sock and os.path.lexists(sock):
-        os.unlink(sock)
     with open(os.path.join(STATE, u + ".log"), "ab") as log:
         p = subprocess.Popen(cfg[u]["argv"], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, cwd="/")
     open(pidfile(u), "w").write(str(p.pid))
@@ -238,8 +236,9 @@ def start(u):
         deadline = time.time() + 5
         while time.time() < deadline:
             try:
+                # The first socket file it sees, as the box's units do it.
                 if stat.S_ISSOCK(os.lstat(sock).st_mode):
-                    os.chmod(sock, 0o600)
+                    os.chmod(sock, cfg[u].get("socket_mode", 0o600))
                     return 0
             except OSError:
                 pass
@@ -343,7 +342,7 @@ if cmd == "show":
     enabled = os.path.exists(os.path.join(STATE, unit + ".enabled"))
     active = enabled if cfg[unit].get("timer") else bool(pid)
     failed = os.path.exists(os.path.join(STATE, unit + ".failed"))
-    values = {"RequiredBy": " ".join(dependents(unit)), "WantedBy": "multi-user.target" if enabled else "",
+    values = {"Requires": " ".join(requires(unit)), "RequiredBy": " ".join(dependents(unit)), "WantedBy": "multi-user.target" if enabled else "",
               "ActiveState": "active" if active else "failed" if failed else "inactive", "SubState": "running" if pid else "dead",
               "MainPID": str(pid), "NRestarts": "0", "RuntimeDirectory": cfg[unit].get("runtime_directory", ""),
               "LoadState": "loaded" if loaded(unit) else "not-found",
@@ -388,16 +387,16 @@ sys.exit(1)
 const spireAgentHelperFakeSetpriv = `import ctypes, json, os, sys
 LOG, USER, GROUP = %q, %q, %q
 args = sys.argv[1:]
-expected = ["--reuid=" + USER, "--regid=" + GROUP, "--init-groups", "--reset-env"] + ["--pdeathsig=KILL"] * ("-joinTokenFile" in args) + ["--"]
+expected = ["--reuid=" + USER, "--regid=" + GROUP, "--init-groups", "--reset-env"] + ["--pdeathsig=TERM"] * ("-joinTokenFile" in args) + ["--"]
 command = args[len(expected):]
 if args[:len(expected)] != expected or not command:
     sys.stderr.write("fake setpriv: unexpected arguments %%r\n" %% (args,))
     sys.exit(97)
 with open(LOG, "a") as fh:
     fh.write(json.dumps({"tool": "setpriv", "argv": args}) + "\n")
-if "--pdeathsig=KILL" in expected:
-    PR_SET_PDEATHSIG, SIGKILL = 1, 9
-    ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, SIGKILL)
+if "--pdeathsig=TERM" in expected:
+    PR_SET_PDEATHSIG, SIGTERM = 1, 15
+    ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, SIGTERM)
 os.execve(command[0], command, {"PATH": "/usr/local/bin:/bin:/usr/bin", "HOME": "/", "USER": USER, "LOGNAME": USER})
 `
 
@@ -2025,32 +2024,87 @@ func (w *spireAgentHelperProcWatch) finish() map[string]bool {
 // a new identity, and systemd does not know that agent. It ends with the helper.
 func TestRemoteAlphaSPIREAgentRecoverLeavesNoAgentWhenKilled(t *testing.T) {
 	t.Parallel()
-	b := newSPIREAgentHelperBox(t, "15s")
+	b := newSPIREAgentHelperBox(t, "60s")
 	b.bootstrapLikeTheBox()
 	b.helper("pin", "--apply").expect(t, 0, "ok")
-	b.expireAgent()
+	b.ctl("stop", "spire-agent.service")
+	// recover gives a new identity to an agent that has none.
+	forget := func() {
+		t.Helper()
+		for _, path := range spireAgentHelperGlob(t, filepath.Join(b.dataDir, "*")) {
+			if err := os.RemoveAll(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(1100 * time.Millisecond) // the name of recover's backup is a second
+	}
+	forget()
 	// The shim holds the agent at its start, still under the helper's account.
 	b.write(b.holdAttest, "", 0o644)
 	helper, _ := b.startHelper("recover", "--apply")
 	b.waitFor("the held attesting run", 60*time.Second, func() bool { return b.attestingRuns() == 1 })
-	attesting := func() []string {
-		found := []string{}
+	attesting := func() []int {
+		found := []int{}
 		procs, _ := filepath.Glob("/proc/[0-9]*/cmdline")
 		for _, p := range procs {
 			if data, err := os.ReadFile(p); err == nil && strings.Contains(string(data), "-joinTokenFile\x00"+b.scratch) {
-				found = append(found, strings.ReplaceAll(string(data), "\x00", " "))
+				pid, _ := strconv.Atoi(filepath.Base(filepath.Dir(p)))
+				found = append(found, pid)
 			}
 		}
 		return found
 	}
 	if len(attesting()) != 1 {
-		t.Fatalf("while the helper waits for its agent, these run: %q", attesting())
+		t.Fatalf("while the helper waits for its agent, these run: %v", attesting())
 	}
-	if err := helper.Process.Kill(); err != nil {
+	kill := func() {
+		t.Helper()
+		if err := helper.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		_ = helper.Wait()
+		b.waitFor("the agent to end with its helper", 20*time.Second, func() bool { return len(attesting()) == 0 })
+	}
+	kill()
+
+	// An agent that already serves its socket takes the socket with it.
+	if err := os.Remove(b.holdAttest); err != nil {
 		t.Fatal(err)
 	}
-	_ = helper.Wait()
-	b.waitFor("the agent to end with its helper", 10*time.Second, func() bool { return len(attesting()) == 0 })
+	// Time for the test between the new identity and the helper's next look.
+	b.setLayout("poll_interval_seconds", 4)
+	attested := func() bool {
+		id, _ := b.localAgentID(b.dataDir)
+		_, err := os.Lstat(b.agentSock)
+		return id != "" && err == nil && len(attesting()) == 1
+	}
+	forget()
+	helper, _ = b.startHelper("recover", "--apply")
+	b.waitFor("the agent's new identity", 60*time.Second, attested)
+	kill()
+	if _, err := os.Lstat(b.agentSock); !os.IsNotExist(err) {
+		t.Errorf("the ended agent left its socket: %v", err)
+	}
+
+	// The helper ends an agent that does not react to TERM with KILL. The
+	// socket that this one leaves is gone before the unit starts, so the
+	// unit closes the new one.
+	forget()
+	helper, out := b.startHelper("recover", "--apply")
+	b.waitFor("the agent's next identity", 60*time.Second, attested)
+	if err := syscall.Kill(attesting()[0], syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	if err := helper.Wait(); err != nil {
+		t.Fatalf("recover with an agent that does not end: %v\n%s", err, out)
+	}
+	if want := "removed " + b.agentSock + ", left by a program that was killed"; !strings.Contains(out.String(), want) {
+		t.Errorf("recover does not say %q:\n%s", want, out)
+	}
+	info, err := os.Lstat(b.agentSock)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("the agent's socket after recover: %v, %v; want mode 0600", info, err)
+	}
 }
 
 // expireAgent stops the agent unit and waits until its SVID has expired.

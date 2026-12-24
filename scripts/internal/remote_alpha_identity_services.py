@@ -62,8 +62,9 @@ UNIT_TIES = {
     "Upholds": "UpheldBy", "Wants": "WantedBy", "StopPropagatedFrom": "PropagatesStopTo",
 }
 UNIT_DEPENDENCY_KEYS = (*UNIT_TIES, "After")
-# TriggeredBy: a path, socket or timer unit that starts it.
-UNIT_REVERSE_PROPERTIES = (*UNIT_TIES.values(), "TriggeredBy")
+# TriggeredBy: a path, socket or timer unit that starts it. The last two: a
+# unit that starts it when that unit ends.
+UNIT_REVERSE_PROPERTIES = (*UNIT_TIES.values(), "TriggeredBy", "OnSuccessOf", "OnFailureOf")
 # Starting one of two units that conflict stops the other.
 UNIT_CONFLICT_PROPERTIES = ("Conflicts", "ConflictedBy")
 
@@ -416,6 +417,8 @@ def mode_status(r, rep) -> None:
         rep.result, rep.message = "attention", "neither all on nor all off: " + spire.spire_stray_text(strays)
     elif state == "mixed":
         rep.result, rep.message = "attention", f"neither all on nor all off; run sudo {PUBLIC_SCRIPT} off or on"
+    elif state == "on" and spire.open_socket_text(r):
+        rep.result, rep.message = "attention", spire.open_socket_text(r)
     elif state == "on":
         rep.result = "on"
         if unread or uses:
@@ -505,6 +508,8 @@ def mode_on(r, rep, apply: bool) -> None:
         if states[unit] == "absent":
             raise Refusal(f"{unit} is not on this host")
     todo = [unit for unit in (server, agent, timer) if states[unit] not in ("on", "absent")]
+    if agent not in todo and spire.open_socket_text(r):
+        raise Refusal(spire.open_socket_text(r))
     if not todo:
         rep.result, rep.message = "on", "nothing to change"
         return
@@ -520,11 +525,13 @@ def mode_on(r, rep, apply: bool) -> None:
         rep.result, rep.message = "planned", "no changes made; rerun with --apply"
         return
     if server in todo:
+        spire.remove_left_socket(r, rep, server, L.server_socket)
         switch_on(r, rep, server)
     spire.require_server(r, rep)
     if agent in todo:
         local = spire.read_local_agent(r)
         if local["state"] == "valid":
+            spire.remove_left_socket(r, rep, agent, L.agent_socket)
             switch_on(r, rep, agent)
             spire.verify_after_start(r, rep, expect_agent_id=local["agent_id"], dependents_before={})
         else:
@@ -533,6 +540,8 @@ def mode_on(r, rep, apply: bool) -> None:
     if timer in todo:
         switch_on(r, rep, timer)
     require_state(r, ("on",))
+    if spire.open_socket_text(r):
+        raise Failure(spire.open_socket_text(r))
     rep.result = "on"
 
 

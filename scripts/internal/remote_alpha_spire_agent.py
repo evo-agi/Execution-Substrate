@@ -1452,6 +1452,36 @@ def workload_svid_ok(r: Runner) -> bool:
     return r.L.workload_spiffe_id in ids
 
 
+def remove_left_socket(r: Runner, rep: Report, unit: str, path: str) -> None:
+    """Remove the socket file of a SPIRE program that was killed, before its
+    unit starts. The unit closes the first socket file it sees to other
+    accounts. That would be the old one, and the new one would stay open."""
+    if r.unit(unit).get("ActiveState") not in ("inactive", "failed"):
+        return
+    folder, name = os.path.split(path)
+    # Through a descriptor: the folder belongs to the SPIRE account.
+    try:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
+    try:
+        if stat.S_ISSOCK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+            os.unlink(name, dir_fd=fd)
+            rep.action(f"removed {path}, left by a program that was killed")
+    except FileNotFoundError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def open_socket_text(r: Runner) -> str:
+    """What to do when other accounts can open the agent's socket, or ''."""
+    st = lstat_or_none(r.L.agent_socket)
+    if st is None or not stat.S_IMODE(st.st_mode) & 0o077:
+        return ""
+    return f"other accounts can open {r.L.agent_socket} (mode {stat.S_IMODE(st.st_mode):04o}); run sudo systemctl restart {r.L.agent_unit}, which makes a new one"
+
+
 def unit_active(r: Runner, unit: str) -> bool:
     return r.unit(unit).get("ActiveState") == "active"
 
@@ -1531,13 +1561,19 @@ def spire_may_own(proc_dir, pid, account):
     to root."""
     with open(os.path.join(proc_dir, pid, "status"), "rb") as handle:
         uid = next(int(line.split()[1]) for line in handle if line.startswith(b"Uid:"))
-    namespace, host = (os.readlink(os.path.join(proc_dir, name, "ns", "pid")) for name in (pid, "self"))
-    if namespace != host:
+    try:
+        accounts = (0, pwd.getpwnam(account).pw_uid)
+    except KeyError:
+        accounts = (0,)  # this host has no such account
+    if uid not in accounts:
         return False
     try:
-        return uid in (0, pwd.getpwnam(account).pw_uid)
-    except KeyError:
-        return uid == 0  # this host has no such account
+        namespace, host = (os.readlink(os.path.join(proc_dir, name, "ns", "pid")) for name in (pid, "self"))
+    except (FileNotFoundError, ProcessLookupError):
+        raise
+    except OSError:
+        return True  # only root may look; better one too many than one missed
+    return namespace == host
 
 
 def spire_processes(proc_dir, account):
@@ -1560,13 +1596,16 @@ def spire_state(show, units=SPIRE_UNITS, proc_dir="/proc", account=SPIRE_ACCOUNT
     """(state, units, strays). state is on, off, absent or, when it is none of
     them, mixed. units has the state of each unit, and strays the SPIRE
     programs that run outside the units: with one of those SPIRE is neither on
-    nor off, whatever systemd says. show(unit) gives SPIRE_UNIT_PROPERTIES."""
+    nor off, whatever systemd says. Without the server, the last of units, it is
+    not on. show(unit) gives SPIRE_UNIT_PROPERTIES."""
     props = {unit: show(unit) for unit in units}
     states = {unit: spire_unit_state(p) for unit, p in props.items()}
     main = {p.get("MainPID") for p in props.values()}
     strays = [(pid, program) for pid, program in spire_processes(proc_dir, account) if pid not in main]
     kinds = set(states.values()) - {"absent"} or {"absent"}
     state = "mixed" if strays or len(kinds) > 1 or not kinds <= {"on", "off", "absent"} else kinds.pop()
+    if state == "on" and states[units[-1]] == "absent":
+        state = "mixed"
     return state, states, strays
 
 
@@ -2421,6 +2460,7 @@ def mode_recover(r: Runner, rep: Report, apply: bool, evict_old: bool) -> None:
         reason = f"{exc.strerror}: {exc.filename}" if isinstance(exc, OSError) else str(exc)
         raise Failure(f"attestation failed: {reason}") from None
 
+    remove_left_socket(r, rep, L.agent_unit, L.agent_socket)
     r.unit_action("start", L.agent_unit)
     rep.action(f"started {L.agent_unit}")
     verify_after_start(r, rep, expect_agent_id=new_id, dependents_before={}, start_dependents=True)
@@ -2479,11 +2519,12 @@ def attest_once(r: Runner, rep: Report, old_id: str, alias: str, spire_uid: int,
                 # of agent.conf still has insecure_bootstrap ("only one of ...").
                 # --pdeathsig ends this agent with this process, also when a
                 # SIGKILL leaves no time to stop it: systemd does not know it.
-                # Only a SIGKILL in the few milliseconds before setpriv has
-                # asked for that leaves the agent running.
+                # TERM lets it remove its socket. Only a SIGKILL in the few
+                # milliseconds before setpriv has asked for that leaves the
+                # agent running.
                 r.as_spire([L.spire_agent_bin, "run", "-config", L.agent_config,
                             "-trustBundle", L.bundle_path, "-trustBundleFormat", "pem",
-                            "-joinTokenFile", token_path], "--pdeathsig=KILL"),
+                            "-joinTokenFile", token_path], "--pdeathsig=TERM"),
                 stdin=subprocess.DEVNULL, stdout=log_fd, stderr=subprocess.STDOUT,
                 env=r.env(), cwd="/", start_new_session=True,
                 preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask),
