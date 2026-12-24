@@ -388,7 +388,7 @@ func TestResolvedExecutionMaterialOwnsBytesBeforeHostMaterialization(t *testing.
 		t.Fatal("claim staging custody failed")
 	}
 	defer custody.close()
-	stage, err := materializeExecutionInputs(custody, run, material)
+	stage, err := materializeExecutionInputs(context.Background(), custody, run, material)
 	if err != nil {
 		t.Fatal("materialize captured execution inputs failed")
 	}
@@ -668,7 +668,7 @@ func TestRuntimeSupportMaterialIdentityMatchesCapturedBytes(t *testing.T) {
 		t.Fatal("claim staging custody failed")
 	}
 	defer custody.close()
-	stage, stageErr := materializeExecutionInputs(custody, run, material)
+	stage, stageErr := materializeExecutionInputs(context.Background(), custody, run, material)
 	if stageErr != nil {
 		t.Fatal("captured runtime-support materialization failed")
 	}

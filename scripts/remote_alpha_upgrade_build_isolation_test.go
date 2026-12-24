@@ -344,16 +344,22 @@ func (c *isolationClone) requireUntouched(t *testing.T, out string, names []stri
 }
 
 func TestAGSUpgradeBuildIgnoresAGoWorkAndAGoEnvFile(t *testing.T) {
+	t.Parallel()
+
 	c := newIsolationClone(t, upgradeAGSPython, []string{"cmd/ags", "scripts/internal/agsconfigcheck"})
 	c.requireUntouched(t, c.build(t), []string{"ags", "agsconfigcheck"})
 }
 
 func TestRemoteAlphaUpgradeESBuildIgnoresAGoWorkAndAGoEnvFile(t *testing.T) {
+	t.Parallel()
+
 	c := newIsolationClone(t, upgradeESPython, []string{"cmd/es", "cmd/es-runtime-support", "scripts/internal/esconfigcheck"})
 	c.requireUntouched(t, c.build(t), []string{"es", "es-runtime-support", "esconfigcheck"})
 }
 
 func TestRemoteAlphaDeployESBinariesBuildIgnoresAGoWorkAndAGoEnvFile(t *testing.T) {
+	t.Parallel()
+
 	c := newIsolationClone(t, deployBuildPython, []string{"cmd/es", "cmd/es-runtime-support", "scripts/internal/esconfigcheck",
 		"scripts/internal/agsconfigcheck", "scripts/internal/egsconfigcheck"})
 	c.requireUntouched(t, c.build(t), []string{"es", "es-runtime-support", "esconfigcheck", "agsconfigcheck", "egsconfigcheck"})
@@ -372,6 +378,8 @@ var sharedBuildBlocks = [][2]string{
 var sharedBuildBlockCarriers = []string{upgradeAGSPython, upgradeESPython, deployBuildPython}
 
 func TestAGSAndESUpgradesCheckTheBuildInputsAlike(t *testing.T) {
+	t.Parallel()
+
 	for _, markers := range sharedBuildBlocks {
 		start, end := markers[0], markers[1]
 		var blocks []string
@@ -418,8 +426,12 @@ print(json.dumps(m.build_input_problems(os.geteuid(), a["goroot"], a["tmpdir"], 
 // or git writable would change the host, so this test points the block's
 // BUILD_PATH at folders of its own (check 3 of the AGS upgrade, S93D-2).
 func TestAGSAndESUpgradesCheckThePathFoldersAndGit(t *testing.T) {
+	t.Parallel()
+
 	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
+			t.Parallel()
+
 			base := t.TempDir()
 			folder := func(name string) string {
 				path := filepath.Join(base, name)

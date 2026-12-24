@@ -455,6 +455,10 @@ changes only a single-segment `operator` entry, which it turns into
   caller that sends its whole request at once gets ES's answer before the
   write timeout closes the connection (`.docs/system_overview/contracts.md`,
   section 8)
+- a Submit as a whole also ends at four fifths of `http.write_timeout_seconds`
+  after its headers, its wait for Nomad included
+  (`.docs/execution_lifecycle/contracts.md`, section 6), so a disk or a Nomad
+  that needs longer needs a longer write timeout
 - when submit is configured, `dependencies.execution_governance.timeout_seconds`
   plus `nomad.timeout_seconds` must be at most 60: a Submit judges its
   artifacts under a second trust read immediately before it sends the job to
@@ -1808,6 +1812,8 @@ accept `REMOTE_ALPHA_SERVICE_NAME`, `REMOTE_ALPHA_PREP_USER`,
 helper must fail fast instead of silently retargeting the slice away from the
 repo-owned ES posture. Only `--summary-path` and `REMOTE_ALPHA_SUMMARY_PATH`
 may vary for output placement.
+The repo-side staging wrapper must refuse the same seven `REMOTE_ALPHA_*`
+variables before it stages anything, with the same message and exit status.
 
 The ES-readable ownership model for this prep slice is:
 

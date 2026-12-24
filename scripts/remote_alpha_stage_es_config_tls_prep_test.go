@@ -911,6 +911,49 @@ remote_alpha_stage_es_config_tls_prep_validate_stage_stat %[4]q %[5]q
 	}
 }
 
+func TestRemoteAlphaStageESConfigTLSPrepRejectsPinnedOverrideEnv(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, env, wantLine string
+	}{
+		{"service name", "REMOTE_ALPHA_SERVICE_NAME=other", "remote alpha ES config/TLS prep does not accept REMOTE_ALPHA_SERVICE_NAME: it always uses es (got other)"},
+		{"prep user", "REMOTE_ALPHA_PREP_USER=root", "remote alpha ES config/TLS prep does not accept REMOTE_ALPHA_PREP_USER: it always uses es (got root)"},
+		{"prep group", "REMOTE_ALPHA_PREP_GROUP=root", "remote alpha ES config/TLS prep does not accept REMOTE_ALPHA_PREP_GROUP: it always uses es (got root)"},
+		{"binary path", "REMOTE_ALPHA_BINARY_PATH=/tmp/not-es", "remote alpha ES config/TLS prep does not accept REMOTE_ALPHA_BINARY_PATH: it always uses /usr/local/lib/execution-substrate/bin/es (got /tmp/not-es)"},
+		{"config path", "REMOTE_ALPHA_CONFIG_PATH=/tmp/not-es.json", "remote alpha ES config/TLS prep does not accept REMOTE_ALPHA_CONFIG_PATH: it always uses /etc/execution-substrate/es.json (got /tmp/not-es.json)"},
+		{"healthcheck env path", "REMOTE_ALPHA_HEALTHCHECK_ENV_PATH=/tmp/not-healthcheck.env", "remote alpha ES config/TLS prep does not accept REMOTE_ALPHA_HEALTHCHECK_ENV_PATH: it always uses /etc/execution-substrate/healthcheck.env (got /tmp/not-healthcheck.env)"},
+		{"service unit path", "REMOTE_ALPHA_SERVICE_UNIT_PATH=/tmp/not-es.service", "remote alpha ES config/TLS prep does not accept REMOTE_ALPHA_SERVICE_UNIT_PATH: it always uses /etc/systemd/system/es.service (got /tmp/not-es.service)"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			h := setupFakeRemoteStageHarness(t, filepath.Join(tmpDir, "unused-check.json"), filepath.Join(tmpDir, "unused-summary.json"))
+			outputDir := filepath.Join(tmpDir, "output")
+			output, err := runRemoteAlphaStageWrapper(t, h.env(tc.env),
+				"--ssh-target", "ds@m75q-test", "--apply", "--output-dir", outputDir)
+			if err == nil {
+				t.Fatalf("expected slice override rejection for %s, got success\n%s", tc.name, output)
+			}
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit status 1 for %s, got %v\n%s", tc.name, err, output)
+			}
+			if got := string(output); got != tc.wantLine+"\n" {
+				t.Fatalf("expected refusal %q for %s, got %q", tc.wantLine+"\n", tc.name, got)
+			}
+			for _, path := range []string{h.sshLogPath, h.scpLogPath} {
+				if got := readIfExists(path); got != "<missing>" {
+					t.Fatalf("%s ran for %s: %q", filepath.Base(path), tc.name, got)
+				}
+			}
+			if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+				t.Fatalf("the output folder was made for %s: %v", tc.name, err)
+			}
+		})
+	}
+}
+
 func TestRemoteAlphaStageESConfigTLSPrepDoesNotRunGovernedProof(t *testing.T) {
 	t.Parallel()
 

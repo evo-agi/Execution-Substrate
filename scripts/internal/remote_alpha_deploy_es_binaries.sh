@@ -2163,8 +2163,12 @@ remote_alpha_deploy_es_binaries_stage_finalize_on_exit() {
 }
 
 remote_alpha_deploy_es_binaries_stage_main() {
+  remote_alpha_deploy_es_binaries_require_pinned_slice_inputs || return 1
   remote_alpha_deploy_es_binaries_stage_defaults
   remote_alpha_deploy_es_binaries_stage_parse_args "$@" || return $?
+  if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_SHOW_HELP}" == "true" ]]; then
+    return 0
+  fi
   remote_alpha_deploy_es_binaries_stage_finalize_paths
 
   # An output folder can be used again: an earlier apply's summary must not

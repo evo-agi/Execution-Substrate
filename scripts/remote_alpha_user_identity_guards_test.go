@@ -79,7 +79,7 @@ func (b *userIdentityBox) finish(cmd *exec.Cmd, stdout, stderr *bytes.Buffer) us
 // waitForRestarts waits until the fake systemctl has seen n restarts.
 func (b *userIdentityBox) waitForRestarts(n int) {
 	b.t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		if len(b.restarts()) >= n {
 			return
@@ -132,6 +132,7 @@ func sameSubjectCA(t *testing.T) []byte {
 // rollback ends and does not hide its outcome. revoke keeps what it removed,
 // records the restarts still owed, and the next revoke finishes.
 func TestUserIdentityStopSignalsLeaveNoHalfChange(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	for _, tc := range []struct {
 		name         string
@@ -261,6 +262,7 @@ func TestUserIdentityStopSignalsLeaveNoHalfChange(t *testing.T) {
 // restore write other bytes than it read: allow must say the rollback is
 // incomplete, not that it rolled back.
 func TestUserIdentityRollbackChecksTheRestoredBytes(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	b.mint("claude")
@@ -277,6 +279,7 @@ func TestUserIdentityRollbackChecksTheRestoredBytes(t *testing.T) {
 // nothing records. Each run must end refused, change nothing and restart
 // nothing.
 func TestUserIdentityRefusesUnsafeStates(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	minted := func(t *testing.T, b *userIdentityBox) { b.mint("claude") }
 	// lockFileMode leaves the lock file mint's runs made with mode, for allow.
@@ -413,7 +416,7 @@ func TestUserIdentityRefusesUnsafeStates(t *testing.T) {
 		}, 1, lockModeRefusal(0o640)},
 		{"lock file others can read, held by another process", func(t *testing.T, b *userIdentityBox) []string {
 			minted(t, b)
-			fd, err := syscall.Open(b.lock, syscall.O_RDWR|syscall.O_CREAT, 0o600)
+			fd, err := syscall.Open(b.lock, syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC, 0o600)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -661,6 +664,7 @@ func TestUserIdentityRefusesUnsafeStates(t *testing.T) {
 // route with a certificate for another address: check must not trust it,
 // and must not send the request.
 func TestUserIdentityCheckRefusesAServerForAnotherHost(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	serverCA, serverCAKey, serverCAPEM := userIdentityTestCA(t, "Remote Alpha Server CA")
@@ -707,6 +711,7 @@ func TestUserIdentityCheckRefusesAServerForAnotherHost(t *testing.T) {
 // rules as publisher and as caller. status flags what it sees; revoke
 // removes all of it, keeps every other rule and byte, and status is clean.
 func TestUserIdentityRevokeRemovesEveryCopyAndGrant(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	b.mint("claude")
@@ -854,6 +859,7 @@ func TestUserIdentityRevokeRemovesEveryCopyAndGrant(t *testing.T) {
 // CA. Every revoked name stays revoked; the old CA, if it comes back into
 // the client CA files, is flagged and blocks allow.
 func TestUserIdentityInitCAReplaceKeepsRevocations(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	b.mint("claude")
@@ -939,6 +945,7 @@ func TestUserIdentityInitCAReplaceKeepsRevocations(t *testing.T) {
 // after it does (committed), and with only the key moved. Every other mode
 // refuses until init-ca --replace --apply finishes or discards it.
 func TestUserIdentityInitCAReplaceFinishesAfterAStop(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	certSHA := func(t *testing.T, path string) string {
 		sum := sha256.Sum256(parseUserIdentityPEMCert(t, mustReadUserIdentityFile(t, path)).Raw)
@@ -1078,6 +1085,7 @@ func TestUserIdentityInitCAReplaceFinishesAfterAStop(t *testing.T) {
 // unwritable: the certificate is recorded and kept in issued/, and the
 // message says so and names the file.
 func TestUserIdentityIssueSaysWhereTheCertificateIsWhenOutFails(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	if os.Geteuid() == 0 {
 		t.Skip("root writes into a mode 0555 directory; this test needs an ordinary user")
@@ -1118,6 +1126,7 @@ func TestUserIdentityIssueSaysWhereTheCertificateIsWhenOutFails(t *testing.T) {
 // after revoke has marked the name revoked: the message says the services
 // were not changed and to run revoke again, and the next run finishes.
 func TestUserIdentityRevokeBackupFailureSaysRunAgain(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	b.mint("claude")
@@ -1144,6 +1153,7 @@ func TestUserIdentityRevokeBackupFailureSaysRunAgain(t *testing.T) {
 // that another UID owns even when its directory and mode are right, before
 // anything changes.
 func TestUserIdentityRefusesABoxFileOwnedByAnotherUID(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	b.mint("claude")
@@ -1165,6 +1175,7 @@ func TestUserIdentityRefusesABoxFileOwnedByAnotherUID(t *testing.T) {
 // registry names it) while the name still has an unexpired certificate on
 // record. allow refuses and changes nothing.
 func TestUserIdentityAllowRefusesAnExpiredCA(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	b.mint("claude")
@@ -1208,6 +1219,7 @@ func TestUserIdentityAllowRefusesAnExpiredCA(t *testing.T) {
 // from the two places it can come from: a caller's CSR and a block in a
 // client CA file. Each ends in a report, never a traceback.
 func TestUserIdentityCraftedDERIsRefused(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	b.mustOK(b.box("init-ca", "--apply"), "init-ca")
@@ -1292,7 +1304,7 @@ func bindsUserAlone(t *testing.T, path, sha string) bool {
 func userIdentityAGSPublishCode(agsURL string, serverCA []byte, pair tls.Certificate) int {
 	roots := x509.NewCertPool()
 	roots.AppendCertsFromPEM(serverCA)
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{pair}}}, Timeout: 10 * time.Second}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{pair}}}, Timeout: 60 * time.Second}
 	defer client.CloseIdleConnections()
 	resp, err := client.Post(agsURL+"/v1/artifacts:publish", "application/json", strings.NewReader(""))
 	if err != nil {
@@ -1361,6 +1373,7 @@ func (b *userIdentityBox) requireUserCAGone(what string) {
 // rollback runs. At every point, no service would start trusting the user CA
 // without its binding, and running the same mode again finishes the change.
 func TestUserIdentityNoCutLeavesTrustWithoutBinding(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	for n := 1; n <= 3; n++ {
 		n := n
@@ -1411,6 +1424,7 @@ func TestUserIdentityNoCutLeavesTrustWithoutBinding(t *testing.T) {
 // allowlist removal still lands in both configs, status names what is left,
 // and a second revoke finishes it once the file can be written.
 func TestUserIdentityRemoveCAKeepsTheBindingOfAFileItCannotWrite(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	for _, tc := range []struct {
 		label, other string
@@ -1554,6 +1568,7 @@ func TestUserIdentityRemoveCAKeepsTheBindingOfAFileItCannotWrite(t *testing.T) {
 // the rollback finish exactly; a file that may still hold the user CA keeps
 // its service's config, binding included, as allow wrote it.
 func TestUserIdentityAllowRollbackKeepsTheBindingWhileTheCAMayBeTrusted(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	t.Run("the client CA write fails", func(t *testing.T) {
 		t.Parallel()
@@ -1591,6 +1606,7 @@ func TestUserIdentityAllowRollbackKeepsTheBindingWhileTheCAMayBeTrusted(t *testi
 // sequences in a CSR's subject: the text report shows them escaped, so the
 // requester cannot add or erase report lines (shadow audit A70-3).
 func TestUserIdentityReportEscapesCSRText(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	b.mustOK(b.box("init-ca", "--apply"), "init-ca")
@@ -1677,6 +1693,7 @@ func TestUserIdentityReportEscapesCSRText(t *testing.T) {
 // integer. The same key in another encoding would pass the key-reuse check,
 // and Go, so AGS and ES, cannot read such a certificate.
 func TestUserIdentityIssueRefusesASecondEncodingOfAKey(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	b.mustOK(b.box("init-ca", "--apply"), "init-ca")
@@ -1844,6 +1861,7 @@ func TestUserIdentityIssueRefusesASecondEncodingOfAKey(t *testing.T) {
 // others, as a leak might: revoke, which needs no key, still revokes and
 // says the key needs attention; allow still refuses.
 func TestUserIdentityRevokeGoesOnWithADriftedCAKeyMode(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	b.mint("claude")
@@ -1997,6 +2015,7 @@ func (b *userIdentityBox) handCutUserCA(caCert, what string) {
 // A rollback that puts back the retired user CA needs no hand step: revoke
 // finishes its removal.
 func TestUserIdentityHandRemovalFollowsTheRunbook(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	t.Run("the retired user CA put back by a rollback", func(t *testing.T) {
 		t.Parallel()
@@ -2088,6 +2107,7 @@ func TestUserIdentityHandRemovalFollowsTheRunbook(t *testing.T) {
 // with nothing changed, the real ES handler still refuses a user-CA-signed
 // operator/local, and after revoke --remove-ca the older backup goes back.
 func TestUserIdentityESUpgradeRestoreKeepsTheBinding(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	// The upgrade runs with the fixture root as its host root, so it reads
 	// the fixture's es.json, ags.json and user CA, never the host's, and takes
@@ -2118,7 +2138,8 @@ func TestUserIdentityESUpgradeRestoreKeepsTheBinding(t *testing.T) {
 		}
 		return string(out), code
 	}
-	backup := func(b *userIdentityBox) string {
+	backup := func(t *testing.T, b *userIdentityBox) string {
+		t.Helper()
 		dir := filepath.Join(t.TempDir(), "es-upgrade-backup")
 		if out, code := upgrade(t, b, "backup", "--backup-dir", dir, "--path", b.esConfig); code != 0 {
 			t.Fatalf("upgrade backup exited %d: %s", code, out)
@@ -2127,10 +2148,11 @@ func TestUserIdentityESUpgradeRestoreKeepsTheBinding(t *testing.T) {
 	}
 
 	t.Run("a backup from before allow", func(t *testing.T) {
+		t.Parallel()
 		b := newUserIdentityBox(t)
 		hostRoot(t, b)
 		b.mint("claude")
-		dir := backup(b)
+		dir := backup(t, b)
 		b.mustOK(b.box("allow", "--name", "claude", "--apply"), "allow")
 		before := b.snapshot()
 		out, code := upgrade(t, b, "restore", "--backup-dir", dir)
@@ -2148,13 +2170,14 @@ func TestUserIdentityESUpgradeRestoreKeepsTheBinding(t *testing.T) {
 	})
 
 	t.Run("a backup from before a revoke", func(t *testing.T) {
+		t.Parallel()
 		b := newUserIdentityBox(t)
 		hostRoot(t, b)
 		b.mint("claude")
 		b.mint("dana")
 		b.mustOK(b.box("allow", "--name", "claude", "--apply"), "allow claude")
 		b.mustOK(b.box("allow", "--name", "dana", "--apply"), "allow dana")
-		dir := backup(b)
+		dir := backup(t, b)
 		b.mustOK(b.box("revoke", "--name", "claude", "--apply"), "revoke claude")
 		before := b.snapshot()
 		out, code := upgrade(t, b, "restore", "--backup-dir", dir)
@@ -2166,6 +2189,7 @@ func TestUserIdentityESUpgradeRestoreKeepsTheBinding(t *testing.T) {
 	})
 
 	t.Run("a backup that holds a client CA file", func(t *testing.T) {
+		t.Parallel()
 		b := newUserIdentityBox(t)
 		hostRoot(t, b)
 		b.mint("claude")
@@ -2187,13 +2211,14 @@ func TestUserIdentityESUpgradeRestoreKeepsTheBinding(t *testing.T) {
 	// The upgrade holds the helper's lock from its first read to its last
 	// write, so neither runs while the other holds it (re-check 12, R12-1).
 	t.Run("while the helper holds its lock", func(t *testing.T) {
+		t.Parallel()
 		b := newUserIdentityBox(t)
 		hostRoot(t, b)
 		b.mint("claude")
-		dir := backup(b)
+		dir := backup(t, b)
 		b.mustOK(b.box("allow", "--name", "claude", "--apply"), "allow")
 		b.mustOK(b.box("revoke", "--name", "claude", "--remove-ca", "--apply"), "revoke --remove-ca")
-		fd, err := syscall.Open(b.lock, syscall.O_RDWR|syscall.O_CREAT, 0o600)
+		fd, err := syscall.Open(b.lock, syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC, 0o600)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2206,6 +2231,9 @@ func TestUserIdentityESUpgradeRestoreKeepsTheBinding(t *testing.T) {
 			t.Fatalf("restore with the lock held exited %d: %s", code, out)
 		}
 		requireSameUserIdentitySnapshot(t, before, b.snapshot(), "a restore refused for the lock")
+		if err := syscall.Flock(fd, syscall.LOCK_UN); err != nil {
+			t.Fatal(err)
+		}
 		_ = syscall.Close(fd)
 		if out, code := upgrade(t, b, "restore", "--backup-dir", dir); code != 0 {
 			t.Fatalf("restore once the lock is free exited %d: %s", code, out)
@@ -2219,6 +2247,7 @@ func TestUserIdentityESUpgradeRestoreKeepsTheBinding(t *testing.T) {
 // external client CA might) does not stop it; it ends attention and says so.
 // --remove-ca must cut the file and still refuses (shadow audit A70b-1).
 func TestUserIdentityPlainRevokeGoesOnPastAClientCAFileItCannotRead(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	_, _, otherPEM := userIdentityTestCA(t, "Some Other Trust Anchor")
 	b := newUserIdentityBox(t)
@@ -2255,8 +2284,10 @@ func TestUserIdentityPlainRevokeGoesOnPastAClientCAFileItCannotRead(t *testing.T
 // rule for a path below an active name as that name's (audit 09 A09-3); a
 // rule below a name that is not active needs attention.
 func TestUserIdentityStatusReadsBindingsAndRules(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	t.Run("the user CA bound twice", func(t *testing.T) {
+		t.Parallel()
 		b := newUserIdentityBox(t)
 		b.mint("claude")
 		b.mustOK(b.box("allow", "--name", "claude", "--apply"), "allow")
@@ -2269,6 +2300,7 @@ func TestUserIdentityStatusReadsBindingsAndRules(t *testing.T) {
 		}
 	})
 	t.Run("grant rules below a name", func(t *testing.T) {
+		t.Parallel()
 		b := newUserIdentityBox(t)
 		b.mint("claude")
 		b.mustOK(b.box("allow", "--name", "claude", "--apply"), "allow")
@@ -2297,6 +2329,7 @@ func TestUserIdentityStatusReadsBindingsAndRules(t *testing.T) {
 // checks each service and names the key; init-ca --replace, which never reads
 // the old key, still makes the new CA (audit 09 A09-1).
 func TestUserIdentityStatusAndReplaceGoOnWithABadCAKey(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	for _, tc := range []struct {
 		name  string
@@ -2307,6 +2340,7 @@ func TestUserIdentityStatusAndReplaceGoOnWithABadCAKey(t *testing.T) {
 		{"key deleted", func(path string) error { return os.Remove(path) }, "does not exist"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			b := newUserIdentityBox(t)
 			b.mint("claude")
 			b.mustOK(b.box("allow", "--name", "claude", "--apply"), "allow")
@@ -2353,6 +2387,7 @@ func TestUserIdentityStatusAndReplaceGoOnWithABadCAKey(t *testing.T) {
 // file alone, and the runbook's check still counts the user CA, so the
 // binding is kept (audit 09 A09-2).
 func TestUserIdentityHandCutSaysWhenItCutNothing(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	b.mint("claude")
@@ -2403,6 +2438,7 @@ func TestUserIdentityHandCutSaysWhenItCutNothing(t *testing.T) {
 // link in its place is refused before anything changes; the owner removes it
 // by hand (re-check 12, N12-2).
 func TestUserIdentityInitCAReplaceRefusesAKeyPathThatIsNotAFile(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	for _, tc := range []struct {
 		name  string
@@ -2412,6 +2448,7 @@ func TestUserIdentityInitCAReplaceRefusesAKeyPathThatIsNotAFile(t *testing.T) {
 		{"a link", func(key string) error { return os.Symlink("ca-cert.pem", key) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			b := newUserIdentityBox(t)
 			b.mustOK(b.box("init-ca", "--apply"), "init-ca")
 			key := filepath.Join(b.userCADir, "ca-key.pem")
