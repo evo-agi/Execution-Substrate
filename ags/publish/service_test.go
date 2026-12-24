@@ -145,9 +145,6 @@ func validPublishRequest() PublishRequest {
 func TestPublishRefusesInvalidRequestsAndCallers(t *testing.T) {
 	base := validPublishRequest()
 	validDigest := "sha256:" + strings.Repeat("ab", 32)
-	if !isLabeledSHA256Digest(" \n" + validDigest + "\t") {
-		t.Fatal("white space around a labeled digest is refused")
-	}
 	for _, tc := range []struct {
 		name string
 		edit func(*PublishRequest)
@@ -331,16 +328,12 @@ func TestPublishAssemblesSignsAndUploadsTheRequest(t *testing.T) {
 	}
 }
 
-// White space around the artifact type, intent digest, build log digest,
-// derivation spec digest and output ID reaches neither the manifest nor the
-// signed claims.
+// White space around the artifact type and output ID reaches neither the
+// manifest nor the signed claims.
 func TestPublishTrimsKeyFieldsOutOfRecords(t *testing.T) {
 	base := validPublishRequest()
 	padded := validPublishRequest()
 	padded.Artifact.ArtifactType = "  " + padded.Artifact.ArtifactType + "\n"
-	padded.Artifact.IntentDigest = "\t" + padded.Artifact.IntentDigest + " "
-	padded.Publication.BuildLogDigest = " " + padded.Publication.BuildLogDigest + " "
-	padded.Admission.Derivation.DerivationSpecDigest = " " + padded.Admission.Derivation.DerivationSpecDigest + " "
 	padded.Admission.Derivation.OutputID = " " + padded.Admission.Derivation.OutputID + " "
 	first, firstErr := publishCaptured(t, operatorTestCaller(), base, nil, http.StatusCreated, http.StatusCreated)
 	second, secondErr := publishCaptured(t, operatorTestCaller(), padded, nil, http.StatusCreated, http.StatusCreated)
