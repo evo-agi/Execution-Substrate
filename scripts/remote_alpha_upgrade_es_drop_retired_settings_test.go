@@ -283,6 +283,127 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsBackupNeedsSPIRE(t *testing.T) {
 	}
 }
 
+// The backup is as old as the command. Once the owner has changed es.json since,
+// restore refuses it: a network grant taken out would quietly be back. A file
+// that only looks different, or is gone, holds no change to lose.
+func TestRemoteAlphaUpgradeESDropRetiredSettingsBackupUndoesNoLaterChange(t *testing.T) {
+	// config is what the command makes of es.json, with one later change. It
+	// allows no user: a user name taken out has a refusal of its own.
+	config := func(change func(doc map[string]any)) string {
+		doc := httpsBoxESConfig(t)
+		doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator/local", "service/control-plane"}}
+		doc["admission_policy"] = exampleWorkloadGrantsFor(t, "operator/local")
+		doc["a_switch"] = true
+		change(doc)
+		return jsonText(t, doc)
+	}
+	made := config(func(map[string]any) {})
+	old := config(func(doc map[string]any) {
+		addRetiredRuntimeProfile(doc)
+		addWorkloadIdentitySettings(doc)
+	})
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, []byte(made)); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name, now string
+		refused   bool
+	}{
+		{"as the command left it", made, false},
+		{"with other white space", compact.String(), false},
+		{"with the keys in another order", strings.TrimSuffix(strings.Replace(made, "\n  \"a_switch\": true,", "", 1), "\n}\n") + ",\n  \"a_switch\": true\n}\n", false},
+		{"already put back", old, false},
+		{"gone", "", false},
+		{"a grant taken out", config(func(doc map[string]any) {
+			doc["admission_policy"].(map[string]any)["workload_grants"].(map[string]any)["rules"] = []any{}
+		}), true},
+		{"an allowed caller taken out", config(func(doc map[string]any) {
+			doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator/local"}}
+		}), true},
+		{"a setting added", config(func(doc map[string]any) { doc["added"] = "x" }), true},
+		// Python takes these two for equal.
+		{"true turned into 1", config(func(doc map[string]any) { doc["a_switch"] = 1 }), true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := dropSettingsHost(t, old)
+			backupDir := dropSettings(t, h).BackupDir
+			if c.now == "" {
+				if err := os.Remove(h.path(dropSettingsESConfig)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				h.write(dropSettingsESConfig, c.now, 0o640)
+			}
+			if c.refused {
+				// This refusal comes before the one for SPIRE, so that nobody
+				// switches SPIRE on for a restore that then does not run.
+				h.identityService("spire-server", "loaded", "inactive", "disabled")
+			}
+			before := h.snapshot()
+			_, stderr, code := h.run("restore", "--backup-dir", backupDir)
+			if !c.refused {
+				if code != 0 {
+					t.Fatalf("exit %d: %s", code, stderr)
+				}
+				if got := mustRead(t, h.path(dropSettingsESConfig)); got != old {
+					t.Fatalf("es.json after the restore:\n%s\nwant\n%s", got, old)
+				}
+				return
+			}
+			want := "/etc/execution-substrate/es.json has changed since drop-retired-settings made this backup, and the old file would undo that, such as a network grant taken out since; nothing was changed. " +
+				"Only to go back to the ES from before that command: make the same change in a copy of " + filepath.Join(backupDir, "files", "00-es.json") + " and install the copy by hand"
+			if code != 1 || !strings.Contains(stderr, want) {
+				t.Fatalf("exit %d: %s; want a refusal with %q", code, stderr, want)
+			}
+			assertRestored(t, before, h.snapshot())
+		})
+	}
+}
+
+// Any other backup is put back whatever changed since: undoing a change is what
+// it is for.
+func TestRemoteAlphaUpgradeESRestoreUndoesALaterChangeFromAnotherBackup(t *testing.T) {
+	doc := httpsBoxESConfig(t)
+	made := jsonText(t, doc)
+	doc["added"] = true
+	later := jsonText(t, doc)
+	delete(doc, "added")
+	addRetiredRuntimeProfile(doc)
+	const other = "etc/execution-substrate/other.json"
+	for _, c := range []struct {
+		name, old string
+		paths     []string
+	}{
+		{"es.json without a retired setting", made, []string{dropSettingsESConfig}},
+		{"es.json beside another file", jsonText(t, doc), []string{dropSettingsESConfig, other}},
+		{"another file", made, []string{other}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := dropSettingsHost(t, c.old)
+			h.write(other, "old\n", 0o640)
+			backupDir := h.path("var/backups/one")
+			args := []string{"backup", "--backup-dir", backupDir}
+			for _, path := range c.paths {
+				args = append(args, "--path", h.path(path))
+			}
+			if _, stderr, code := h.run(args...); code != 0 {
+				t.Fatalf("backup exited %d: %s", code, stderr)
+			}
+			h.write(dropSettingsESConfig, later, 0o640)
+			h.write(other, "new\n", 0o640)
+			if _, stderr, code := h.run("restore", "--backup-dir", backupDir); code != 0 {
+				t.Fatalf("restore exited %d: %s", code, stderr)
+			}
+			for _, path := range c.paths {
+				if got := mustRead(t, h.path(path)); got != map[string]string{dropSettingsESConfig: c.old, other: "old\n"}[path] {
+					t.Errorf("%s after the restore:\n%s", path, got)
+				}
+			}
+		})
+	}
+}
+
 // The file keeps its key order, and a value outside ASCII is not escaped.
 func TestRemoteAlphaUpgradeESDropRetiredSettingsKeepsTheKeyOrder(t *testing.T) {
 	want := strings.Replace(mustRead(t, repoPath(".examples/config/es.json")), "Bootstrap Root CA Example", "Bootstrap Root CA é", 1)

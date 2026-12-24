@@ -47,7 +47,9 @@ and the host-independent pieces they are built on:
   backup          copy named files, with owner, mode and SHA-256, into a
                   new root-only backup directory
   restore         put every file of such a backup back exactly, with the
-                  same refusal as rollback
+                  same refusal as rollback; refuse also the es.json that
+                  drop-retired-settings backed up once es.json has changed
+                  since, because the old file would undo the change
 
 apply, rollback, restore and drop-retired-settings hold the user identity
 helper's lock from their first read of es.json to their last write, and refuse
@@ -846,6 +848,7 @@ def cmd_restore(args):
     take_user_identity_lock()
     manifest = load_backup(args.backup_dir)
     refuse_split_trust(manifest, args.backup_dir)
+    refuse_lost_changes(manifest, args.backup_dir)
     refuse_without_spire(manifest, args.backup_dir)
     print(json.dumps(restore_files(args.backup_dir)))
 
@@ -2075,6 +2078,27 @@ def cmd_apply(args):
     write_summary(summary_path, report)
     say(json.dumps(report, indent=2, sort_keys=True))
     log("summary written to " + summary_path)
+
+
+def refuse_lost_changes(manifest, backup_dir):
+    """Refuse to put back the es.json that drop-retired-settings backed up once
+    es.json is neither that file nor what the command made of it: the old file
+    would undo what the owner changed since, such as a network grant taken out.
+    Reads only; raises Refusal."""
+    if [e["path"] for e in manifest["files"] if e["exists"]] != [host(ES_CONFIG)]:
+        return
+    copy = os.path.join(backup_dir, "files", next(e["copy"] for e in manifest["files"] if e["exists"]))
+    old = json.loads(read_regular_file(copy)[0])
+    made, retired = drop_retired_settings(old)
+    try:
+        now = json.loads(read_regular_file(host(ES_CONFIG))[0])
+    except FileNotFoundError:
+        return
+    # As text, because Python takes 1 and true for equal.
+    if retired and json.dumps(now, sort_keys=True) not in {json.dumps(doc, sort_keys=True) for doc in (old, made)}:
+        raise Refusal(f"{ES_CONFIG} has changed since drop-retired-settings made this backup, and the old file would undo "
+                      "that, such as a network grant taken out since; nothing was changed. Only to go back to the ES from "
+                      f"before that command: make the same change in a copy of {copy} and install the copy by hand")
 
 
 def refuse_without_spire(manifest, backup_dir):

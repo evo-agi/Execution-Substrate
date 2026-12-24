@@ -4949,10 +4949,13 @@ The required operator flow for this binary-deployment surface is:
    `es.json` no longer lets apply probe the restarted ES, both are blockers
    too, never a pass that was not observed. Either way the installed
    binaries stay in place, and the summary holds the backup path and
-   rollback notes. After a `drop-retired-settings` the way back starts with
-   its `restore --backup-dir <dir>` ("The retired settings" below), because
-   the old ES does not start on the new `es.json`, and the rollback notes say
-   so first. `scripts/remote_alpha_deploy_es_binaries_test.go` holds
+   rollback notes. When the deployment came right after
+   `drop-retired-settings`, the way back starts with that command's
+   `restore --backup-dir <dir>` ("The retired settings" below), because the
+   ES before it does not start on the new `es.json`. The rollback notes say
+   so first, and for which case. After any later deployment, leave that step
+   out: the ES before it refuses the old file.
+   `scripts/remote_alpha_deploy_es_binaries_test.go` holds
    the wait, the tool's own 60-second limit, each kind of answer ES's rule
    refuses, the order of the calls, the blockers, and the refusal of a
    test's wait over 60 seconds before anything is installed.
@@ -6567,7 +6570,9 @@ a current ES; the deployment's config check stops it otherwise. An ES that
 still gives runs that identity does not start on the result, so do not restart
 ES between this command and the deployment. To go back to such an ES, put the
 old file back first (`restore --backup-dir <dir>`), then the old binaries.
-`restore` refuses that file while SPIRE is not on.
+`restore` refuses that file while SPIRE is not on. It also refuses the file
+once `es.json` has changed since the command ran, because the old file would
+undo the change, such as a network grant that the owner took out.
 
 `drop-retired-settings` takes out that block, also when it is disabled, every
 grant whose `runtime_profile` is `control-plane-normal-shell/v1`, and those
