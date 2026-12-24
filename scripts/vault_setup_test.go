@@ -37,6 +37,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -155,6 +156,7 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 	command := binary + " server -config=/etc/vault.d/vault.hcl"
 	h.writeUnit(t, map[string]any{
 		"installed": true, "enabled": false, "pid": 0, "user": h.accounts["vault"], "file": h.path(unitFile), "folder": h.path(dropinFolder),
+		"names": []string{"vault.service"}, "searched": []string{h.path(filepath.Dir(dropinFolder)), h.path("run/systemd"), h.path(filepath.Dir(unitFile))},
 		"package_exec": command, "exec": command, "started": "", "settings": map[string]string{}, "unknown_settings": []string{},
 		"dropins": []string{}, "dropins_written": "0", "notify": false,
 	})
@@ -1343,7 +1345,19 @@ func TestVaultSetupFindsOtherRightsAndSettings(t *testing.T) {
 			if err := os.Remove(h.path("etc/secret-store/es-key.pem")); err != nil {
 				t.Fatal(err)
 			}
-		}, "es's login certificate: " + h.path("etc/secret-store/es-key.pem") + " is missing: run configure", "new certificate for secret store login es"})
+		}, "es's login certificate: " + h.path("etc/secret-store/es-key.pem") + " is missing: run configure", "new certificate for secret store login es"},
+		vaultDamage{"everybody may use Vault's data folder", func(t *testing.T, _ *vaultRoot) {
+			if err := os.Chmod(h.dataFolder(t), 0o777); err != nil {
+				t.Fatal(err)
+			}
+			// Somebody could have put the data of a Vault of their own there.
+			h.run(t, "unseal").requireFailure(t, "vault setup: "+h.dataFolder(t)+" has the mode 777, not 700: run this script's action configure")
+		}, "Vault's data is for its user only: " + h.dataFolder(t) + " has the mode 777, not 700: run configure", ""},
+		vaultDamage{"somebody else may read Vault's data folder", func(t *testing.T, _ *vaultRoot) {
+			// The group's rights in the mode are then the most that the list gives.
+			setPosixACL(t, h.dataFolder(t), "system.posix_acl_access",
+				[3]uint32{aclUserObj, 7, aclNoID}, [3]uint32{aclUser, 5, 4242}, [3]uint32{aclGroupObj, 0, aclNoID}, [3]uint32{aclMask, 5, aclNoID}, [3]uint32{aclOther, 0, aclNoID})
+		}, "Vault's data is for its user only: " + h.dataFolder(t) + " has the mode 750, not 700: run configure", ""})
 	for _, damage := range damages {
 		h.findAndRepair(t, damage)
 	}
@@ -1376,8 +1390,8 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 
 	run := h.configure(t)
 	run.requireFailure(t, "login method userpass", "secrets engine more", "audit log second", "policy everyth?ng", "role somebody", "signing key es-signing-1")
-	if count := strings.Count(run.output, "\n[fail] ") + strings.Count(run.output, "\n[ok] "); count != 6+11 {
-		t.Errorf("%d results, not 6 names and 11 passed checks:\n%s", count, run.output)
+	if count := strings.Count(run.output, "\n[fail] ") + strings.Count(run.output, "\n[ok] "); count != 6+12 {
+		t.Errorf("%d results, not 6 names and 12 passed checks:\n%s", count, run.output)
 	}
 	if !strings.Contains(run.output, "old tokens revoked: 2\n") {
 		t.Errorf("the two root tokens of the test are not mentioned:\n%s", run.output)
@@ -1401,16 +1415,48 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 	root.call(t, http.MethodDelete, "transit/keys/es-signing-1", nil)
 	h.configure(t).requireGood(t)
 
-	// Somebody else could swap the files in such a folder.
-	for _, folder := range []string{"etc/vault", "etc/secret-store"} {
-		if err := os.Chmod(h.path(folder), 0o777); err != nil {
-			t.Fatal(err)
+	// Somebody else could swap the files in such a folder, or Vault's data. No
+	// action goes on, and nobody is asked for anything.
+	data := h.dataFolder(t)
+	for _, folder := range []string{h.path("etc/vault"), h.path("etc/secret-store"), filepath.Dir(data)} {
+		openToOthers(t, folder)
+		for _, action := range []string{"check", "configure", "unseal"} {
+			h.run(t, action).requireFailure(t, "vault setup: "+folder+" must be a folder that belongs to root and that only root can change")
 		}
-		h.run(t, "check").requireFailure(t, "vault setup: "+h.path(folder)+" must be a folder that belongs to root and that only root can change")
-		if err := os.Chmod(h.path(folder), 0o755); err != nil {
+		if err := os.Chmod(folder, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// A folder that is gone is nothing that others can change: configure makes it.
+	services := h.path("etc/secret-store")
+	if err := os.Rename(services, services+"-away"); err != nil {
+		t.Fatal(err)
+	}
+	h.run(t, "check").requireFailure(t, "Vault's certificate: "+services+"/vault-ca.pem is missing: run configure")
+	if err := os.Rename(services+"-away", services); err != nil {
+		t.Fatal(err)
+	}
+	// Vault's data that is somewhere else, or gone.
+	if err := os.Rename(data, data+"-away"); err != nil {
+		t.Fatal(err)
+	}
+	for _, there := range []string{"nothing", "a link"} {
+		if there == "a link" {
+			if err := os.Symlink(data+"-away", data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, action := range []string{"check", "configure", "unseal"} {
+			h.run(t, action).requireFailure(t, "vault setup: "+data+" must be the folder with Vault's data, and no link. Put it back.")
+		}
+	}
+	if err := os.Remove(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(data+"-away", data); err != nil {
+		t.Fatal(err)
+	}
+	h.run(t, "check").requireGood(t)
 
 	// What has the right name and is of another kind stops the run.
 	root = h.root(t)
@@ -2037,6 +2083,104 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 		h.configure(t).requireGood(t)
 	})
 
+	// Whoever can make a file in a folder where systemd looks for the unit
+	// decides what runs at its next start. No such file is there yet.
+	settingsFrom := func(looked, open string) string {
+		return "vault.service can get settings from " + looked + ", which others can change: " + open + " must be a folder that belongs to root and that only root can change"
+	}
+	t.Run("a folder where systemd looks that others can change", func(t *testing.T) {
+		names := func(names ...string) {
+			unit := h.unit(t)
+			unit["names"] = names
+			h.writeUnit(t, unit)
+		}
+		names("vault.service", "the-store.service")
+		h.run(t, "check").requireGood(t)
+		for name, place := range map[string]struct{ looked, open string }{
+			"with the script's own drop-in":         {dropinFolder, dropinFolder},
+			"above it":                              {"etc/systemd", "etc/systemd"},
+			"another place for drop-ins":            {"run/systemd/vault.service.d", "run/systemd/vault.service.d"},
+			"drop-ins of every service":             {"run/systemd/service.d", "run/systemd/service.d"},
+			"drop-ins of another name":              {"systemd/the-store.service.d", "systemd/the-store.service.d"},
+			"drop-ins of names that start alike":    {"systemd/the-.service.d", "systemd/the-.service.d"},
+			"what starts with it":                   {"run/systemd/vault.service.wants", "run/systemd/vault.service.wants"},
+			"what has to start with it":             {"run/systemd/vault.service.requires", "run/systemd/vault.service.requires"},
+			"what has to run as long as it does":    {"run/systemd/vault.service.upholds", "run/systemd/vault.service.upholds"},
+			"one that is not there, in an open one": {"run/systemd", "run"},
+		} {
+			t.Run(name, func(t *testing.T) {
+				if err := os.MkdirAll(h.path(place.open), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				openToOthers(t, h.path(place.open))
+				everyAction(t, settingsFrom(h.path(place.looked), h.path(place.open)))
+				if err := os.Chmod(h.path(place.open), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				h.configure(t).requireGood(t) // Vault starts again when its own folder was changed
+				if err := os.RemoveAll(h.path("run/systemd")); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+		names("vault.service")
+	})
+
+	t.Run("a link to a folder where systemd looks", func(t *testing.T) {
+		looked, open := h.path("run/systemd/vault.service.d"), h.path("elsewhere")
+		for _, folder := range []string{filepath.Dir(looked), open} {
+			if err := os.Mkdir(folder, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink("../../elsewhere/more", looked); err != nil {
+			t.Fatal(err)
+		}
+		h.run(t, "check").requireGood(t)
+		openToOthers(t, open) // and could make the folder more
+		everyAction(t, settingsFrom(looked, open))
+		if err := os.Mkdir(filepath.Join(open, "more"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		everyAction(t, settingsFrom(looked, open))
+		if err := os.Chmod(open, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		h.run(t, "check").requireGood(t)
+		openToOthers(t, filepath.Dir(looked)) // and could turn the link
+		everyAction(t, settingsFrom(filepath.Dir(looked), filepath.Dir(looked)))
+		if err := os.Chmod(filepath.Dir(looked), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Remove(looked); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("vault.service.d", looked); err != nil {
+			t.Fatal(err)
+		}
+		h.run(t, "check").requireFailure(t, "vault setup: "+looked+": Too many levels of symbolic links")
+		if err := os.RemoveAll(filepath.Dir(looked)); err != nil {
+			t.Fatal(err)
+		}
+		h.run(t, "check").requireGood(t)
+	})
+
+	t.Run("a systemd that does not say where it looks", func(t *testing.T) {
+		for _, field := range []string{"searched", "names"} {
+			unit := h.unit(t)
+			known := unit[field]
+			unit[field] = []string{}
+			h.writeUnit(t, unit)
+			for _, action := range []string{"check", "init", "configure", "unseal"} {
+				h.run(t, action).requireFailure(t, "vault setup: systemd does not say where it looks for vault.service")
+			}
+			unit[field] = known
+			h.writeUnit(t, unit)
+		}
+		h.run(t, "check").requireGood(t)
+	})
+
 	t.Run("files of the unit that others can change", func(t *testing.T) {
 		h.write(t, otherDropin, []byte("[Service]\nUMask=0027\n"))
 		h.systemctl(t, "daemon-reload")
@@ -2320,10 +2464,10 @@ func TestVaultSetupRefusals(t *testing.T) {
 			if err := os.MkdirAll(h.path("etc/vault"), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Chmod(h.path("etc"), 0o777); err != nil {
+			if err := os.Chmod(h.path("etc/vault"), 0o777); err != nil {
 				t.Fatal(err)
 			}
-		}, "init", yes, "etc must be a folder that belongs to root and that only root can change"},
+		}, "init", yes, "etc/vault must be a folder that belongs to root and that only root can change"},
 		{"a link instead of a folder", func(t *testing.T, h *vaultHost) {
 			if err := os.MkdirAll(h.path("etc"), 0o755); err != nil {
 				t.Fatal(err)
@@ -2406,7 +2550,11 @@ func TestVaultSetupRefusals(t *testing.T) {
 		h := newHostWithoutVault(t, "/bin/false")
 		// This Vault never starts, but the CA that vouches for it stays.
 		h.runWith(t, map[string]any{"wait_seconds": 1}, "init", yes...).requireFailure(t, "Vault does not answer after 1 seconds")
-		h.write(t, "etc/vault/vault.hcl", []byte("  path    = \"/nowhere\"\n"))
+		data := h.path("var/vault/data-1")
+		if err := os.Mkdir(data, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		h.write(t, "etc/vault/vault.hcl", []byte("  path    = \""+data+"\"\n"))
 		listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", h.layout["port"]))
 		if err != nil {
 			t.Fatal(err)
@@ -2597,7 +2745,25 @@ func TestVaultSetupChecksOwnersAsRoot(t *testing.T) {
 
 	// This Vault never starts, but its certificate stays.
 	h.runWith(t, map[string]any{"wait_seconds": 1}, "init", vaultInitAnswers[0]).requireFailure(t, "Vault does not answer after 1 seconds")
-	h.write(t, "etc/vault/vault.hcl", []byte("  path    = \"/nowhere\"\n"))
+	account, err := user.Lookup(h.accounts["vault"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := h.path("var/vault/data-1")
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.write(t, "etc/vault/vault.hcl", []byte("  path    = \""+data+"\"\n"))
+	h.run(t, "check").requireFailure(t, "[fail] Vault's data is for its user only: "+data+" belongs to 0:0, not to "+account.Uid+":"+account.Gid+": run configure")
+	vaultUID, err := strconv.Atoi(account.Uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vaultGID, err := strconv.Atoi(account.Gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	give("var/vault/data-1", vaultUID, vaultGID)
 	group := h.fileGroup(t, "etc/vault/server-key.pem")
 	if run := h.run(t, "check"); !strings.Contains(run.output, "[ok] Vault's certificate\n") {
 		t.Fatalf("the certificate is not good to begin with:\n%s", run.output)

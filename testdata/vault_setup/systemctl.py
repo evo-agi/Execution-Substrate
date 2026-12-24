@@ -55,6 +55,8 @@ def main(action, unit):
         unit["exec"] = (re.findall(r"^ExecStart=(.+)$", text, re.MULTILINE) or [unit["package_exec"]])[-1]
         unit["settings"] = {name.replace("Sec", "USec"): value for name, value in re.findall(r"^(\w+)=(\w+)$", text, re.MULTILINE)
                             if name not in unit["unknown_settings"]}
+    elif action == "show" and "--property=UnitPath" in sys.argv:  # a setting of systemd, not of a unit
+        print(" ".join(unit["searched"]))
     elif action == "show":
         shown = {
             "LoadState": "loaded" if unit["installed"] else "not-found",
@@ -62,6 +64,7 @@ def main(action, unit):
             "UnitFileState": "enabled" if unit["enabled"] else "disabled",
             "User": unit["user"],
             "MainPID": unit["pid"] if active else 0,
+            "Names": " ".join(unit["names"]),
             "FragmentPath": unit["file"],
             "DropInPaths": " ".join(unit["dropins"]),
             "NeedDaemonReload": "no" if list(dropins_now(unit["folder"])) == [unit["dropins"], unit["dropins_written"]] else "yes",

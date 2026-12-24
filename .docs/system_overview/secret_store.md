@@ -245,7 +245,16 @@ operator are in the runbook
 - **Only root decides what Vault starts with.** The unit file, a drop-in that is
   allowed, and Vault's program must belong to root. Nobody else may be able to
   change one of them, put another in its place, or turn a link that leads to
-  it. Otherwise `check` names it, and the other actions refuse.
+  it. The same goes for the folder of Vault's configuration, and for every
+  folder in which systemd looks for the unit, for its drop-ins or for what to
+  start with it, also when that folder is empty or not there yet. Otherwise
+  `check` names it, and the other actions refuse. What belongs to the whole
+  host, such as systemd's own settings or `/usr/bin/python3`, is not looked at.
+- **Vault's data is for its user only.** `check` names other rights on the data
+  folder, `unseal` refuses, and `configure` takes them back. Only root may be
+  able to put another folder in its place, because that would be another Vault.
+  When somebody else can, or when the folder is gone or a link, all three
+  refuse.
 - **Only root changes the script's files.** `check` names one that somebody
   else can change, or that has an access control list, and `configure` gives it
   back its rights. A private key that somebody else could read is replaced.

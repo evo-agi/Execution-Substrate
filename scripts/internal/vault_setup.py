@@ -214,10 +214,9 @@ def require_trusted_folder(L: Layout, path: str) -> None:
             raise Failure(f"{folder} must be a folder that belongs to root and that only root can change")
 
 
-def require_trusted_file(L: Layout, path: str) -> None:
-    """Nobody but root may be able to change the file path, put another in its
-    place, or turn a link on the way to it."""
-    os.stat(path)  # fails when the links lead nowhere, so the walk ends
+def follow(L: Layout, path: str) -> str:
+    """Where path leads. Nobody but root may be able to turn a link on the way.
+    It never ends when the links go round in a circle: os.stat tells before."""
     place, steps = "/", path.split("/")
     while steps:
         step = steps.pop(0)
@@ -230,10 +229,29 @@ def require_trusted_file(L: Layout, path: str) -> None:
             steps = target.split("/") + steps
             following = "/" if target.startswith("/") else place
         place = following
+    return place
+
+
+def require_trusted_file(L: Layout, path: str) -> None:
+    """Nobody but root may be able to change the file path, put another in its
+    place, or turn a link on the way to it."""
+    os.stat(path)
+    place = follow(L, path)
     require_trusted_folder(L, os.path.dirname(place))
     info = os.lstat(place)
     if info.st_uid not in (0, L.uid) or info.st_mode & 0o022:
         raise Failure(f"{place} must be a file that belongs to root and that only root can change")
+
+
+def require_trusted_place(L: Layout, path: str) -> None:
+    """Nobody but root may be able to put a file into the folder path, or to
+    make that folder when it is not there."""
+    with contextlib.suppress(FileNotFoundError):
+        os.stat(path)
+    place = follow(L, path)
+    while not os.path.lexists(place):
+        place = os.path.dirname(place)
+    require_trusted_folder(L, place)
 
 
 def require_trusted_code(L: Layout) -> None:
@@ -268,13 +286,14 @@ def read_file(path: str) -> bytes | None:
 ACCESS_LIST = "system.posix_acl_access"
 
 
-def rights_problem(L: Layout, path: str, mode: int, gid: int) -> str:
+def rights_problem(L: Layout, path: str, mode: int, gid: int, uid: int | None = None) -> str:
+    uid = L.uid if uid is None else uid
     try:
         info = os.lstat(path)
     except FileNotFoundError:
         return f"{path} is missing"
-    if (info.st_uid, info.st_gid) != (L.uid, gid):
-        return f"{path} belongs to {info.st_uid}:{info.st_gid}, not to {L.uid}:{gid}"
+    if (info.st_uid, info.st_gid) != (uid, gid):
+        return f"{path} belongs to {info.st_uid}:{info.st_gid}, not to {uid}:{gid}"
     if stat.S_IMODE(info.st_mode) != mode:
         return f"{path} has the mode {stat.S_IMODE(info.st_mode):o}, not {mode:o}"
     if ACCESS_LIST in os.listxattr(path):
@@ -288,6 +307,13 @@ def public_files_problem(L: Layout, *paths: str) -> str:
     return next(filter(None, (rights_problem(L, path, 0o644, os.getegid()) for path in paths)), "")
 
 
+def set_rights(fd: int, mode: int, gid: int, uid: int) -> None:
+    os.fchown(fd, uid, gid)
+    if ACCESS_LIST in os.listxattr(fd):  # a folder can give one to all that is made in it
+        os.removexattr(fd, ACCESS_LIST)
+    os.fchmod(fd, mode)
+
+
 def write_file(L: Layout, path: str, data: bytes, mode: int, gid: int | None = None) -> bool:
     """Make path hold data, with this mode and group. Returns whether that
     changed anything. The file never has other rights than these, and a reader
@@ -299,10 +325,7 @@ def write_file(L: Layout, path: str, data: bytes, mode: int, gid: int | None = N
     fd, temporary = tempfile.mkstemp(prefix=f".{name}.", dir=folder)
     try:
         with open(fd, "wb") as handle:
-            os.fchown(fd, L.uid, gid)
-            if ACCESS_LIST in os.listxattr(fd):  # the folder gives one to its new files
-                os.removexattr(fd, ACCESS_LIST)
-            os.fchmod(fd, mode)
+            set_rights(fd, mode, gid, L.uid)
             handle.write(data)
             handle.flush()
             os.fsync(fd)
@@ -670,6 +693,7 @@ class Unit:
     account: pwd.struct_passwd
     binary: str
     command: str  # the whole command, the program included
+    names: tuple[str, ...]  # its own, and those of links to it
     file: str  # the unit file
     dropins: tuple[str, ...]  # the files besides the unit file that change the unit
     reload_due: bool  # whether one of its files was changed since systemd read them
@@ -694,7 +718,7 @@ def find_account(name: str) -> pwd.struct_passwd:
 
 def read_unit(L: Layout) -> Unit:
     shown = run([L.systemctl, "show", L.unit, "--no-pager", "--timestamp=us+utc",
-                 "--property=" + ",".join(("LoadState", "ActiveState", "UnitFileState", "User", "ExecStart", "FragmentPath", "DropInPaths", "NeedDaemonReload",
+                 "--property=" + ",".join(("LoadState", "ActiveState", "UnitFileState", "User", "ExecStart", "Names", "FragmentPath", "DropInPaths", "NeedDaemonReload",
                                               "MainPID", "ExecMainStartTimestamp", *UNIT_SETTINGS))])
     values = dict(line.split("=", 1) for line in shown.stdout.decode("utf-8", "replace").splitlines() if "=" in line)
     command = re.search(r"path=(/\S+) ; argv\[\]=(.*?) ;", values.get("ExecStart", ""))
@@ -705,7 +729,7 @@ def read_unit(L: Layout) -> Unit:
         raise Failure(f"{L.unit} runs as root: it needs User=vault, as in HashiCorp's package")
     return Unit(active=values.get("ActiveState") == "active", enabled=values.get("UnitFileState") == "enabled",
                 pid=int(values.get("MainPID") or 0), account=account, binary=command.group(1), command=command.group(2),
-                file=values.get("FragmentPath", ""), dropins=tuple(values.get("DropInPaths", "").split()), reload_due=values.get("NeedDaemonReload") != "no",
+                names=tuple(values.get("Names", "").split()), file=values.get("FragmentPath", ""), dropins=tuple(values.get("DropInPaths", "").split()), reload_due=values.get("NeedDaemonReload") != "no",
                 started=seconds_since_1970(values.get("ExecMainStartTimestamp", "")),
                 other_settings=tuple(name for name, value in UNIT_SETTINGS.items() if values.get(name) != value))
 
@@ -798,16 +822,37 @@ LogRateLimitBurst=1000000
 
 
 def current_data_folder(L: Layout) -> str:
+    """The folder in which Vault stores everything. Only root may be able to
+    put another one in its place, or another configuration or CA of Vault."""
+    for folder in (L.server_dir, L.services_dir):
+        if os.path.lexists(folder):  # configure makes one that is missing
+            require_trusted_folder(L, folder)
     text = read_file(L.config)
     found = DATA_FOLDER.search(text.decode("utf-8", "replace")) if text is not None else None
     if found is None:
         raise Failure("this host has no Vault made by this script: run its action init")
-    return found.group(1)
+    data = found.group(1)
+    require_trusted_folder(L, os.path.dirname(data))
+    if os.path.islink(data) or not os.path.isdir(data):
+        raise Failure(f"{data} must be the folder with Vault's data, and no link. Put it back. "
+                      "If it is lost, this script's action init makes a new, empty Vault")
+    return data
+
+
+def data_problem(L: Layout, unit: Unit, data: str) -> str:
+    """What lets somebody besides Vault's user into the folder data, or ''."""
+    return rights_problem(L, data, 0o700, unit.account.pw_gid, unit.account.pw_uid)
 
 
 def ensure_host_files(L: Layout, unit: Unit, data: str) -> None:
-    """Vault's certificate, configuration and unit. start_problem says whether
-    Vault has to be restarted to use them."""
+    """Vault's certificate, configuration and unit, and the rights on its data.
+    start_problem says whether Vault has to be restarted to use them."""
+    if data_problem(L, unit, data):
+        fd = os.open(data, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            set_rights(fd, 0o700, unit.account.pw_gid, unit.account.pw_uid)
+        finally:
+            os.close(fd)
     for folder in (L.server_dir, L.services_dir, os.path.dirname(L.dropin)):
         make_folder(L, folder)
     if ensure_certificate(L, server_files(L), "vault", "serverAuth", f"IP:{SERVER_NAME}", unit.account.pw_gid):
@@ -827,6 +872,21 @@ def says_only_the_account(path: str) -> bool:
     return data is not None and all(ACCOUNT_LINE.fullmatch(line) for line in data.splitlines())
 
 
+def unit_folders(L: Layout, unit: Unit) -> list[str]:
+    """Every folder from which systemd takes the unit, its drop-ins, and what
+    it starts together with the unit, as systemd.unit(5) says. Most of them are
+    not there. Whoever can make a file in one decides what runs at the next start."""
+    searched = run([L.systemctl, "show", "--no-pager", "--property=UnitPath", "--value"]).stdout.decode("utf-8", "replace").split()
+    if not searched or not unit.names:
+        raise Failure(f"systemd does not say where it looks for {L.unit}")
+    kind = L.unit.rpartition(".")[2]
+    names = {kind, *unit.names}
+    for name in unit.names:  # a drop-in for a-.service is one for a-b.service too
+        names |= {f"{name[:at + 1]}.{kind}" for at, sign in enumerate(name) if sign == "-"}
+    inside = [f"/{name}.{what}" for name in sorted(names) for what in ("d", "wants", "requires", "upholds")]
+    return [folder + rest for folder in searched for rest in ("", *inside)]
+
+
 def foreign_problem(L: Layout, unit: Unit) -> str:
     """What somebody else has to do with how the unit starts Vault, or ''.
     This script neither repairs that nor writes it into its own files."""
@@ -841,6 +901,11 @@ def foreign_problem(L: Layout, unit: Unit) -> str:
             require_trusted_file(L, path)
         except Failure as exc:
             return f"{L.unit} {how} {path}, which others can change: {exc}"
+    for path in unit_folders(L, unit):
+        try:
+            require_trusted_place(L, path)
+        except Failure as exc:
+            return f"{L.unit} can get settings from {path}, which others can change: {exc}"
     return ""
 
 
@@ -1299,13 +1364,12 @@ def check(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
     since = int(time.time())
     unit = read_unit(L)
     data = current_data_folder(L)
-    for folder in (L.server_dir, L.services_dir):
-        require_trusted_folder(L, folder)
     everybody = {"vault": unit.account, **accounts}
     report("Vault runs as this script set it up", start_problem(L, unit))
     report("Vault's configuration is as this script writes it", for_configure(
         "it was changed" if read_file(L.config) != config_text(L, data)
         else rights_problem(L, L.config, 0o640, unit.account.pw_gid) or public_files_problem(L, L.dropin)))
+    report("Vault's data is for its user only", for_configure(data_problem(L, unit, data)))
     report("Vault's certificate", for_configure(
         certificate_problem(L, server_files(L), f"IP:{SERVER_NAME}")
         or rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid)
@@ -1437,7 +1501,6 @@ def init(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Terminal) 
     os.mkdir(data, 0o700)
     stopped = False
     try:
-        os.chown(data, unit.account.pw_uid, unit.account.pw_gid)
         # Now, and not at the end: a host that loses its power has it too.
         if before[L.config] is not None:
             write_file(L, kept_config, before[L.config], 0o640, unit.account.pw_gid)
@@ -1496,13 +1559,13 @@ def go_back(L: Layout, unit: Unit, before: dict[str, bytes | None], data: str, s
 
 
 def unseal(L: Layout, terminal: Terminal) -> None:
-    current_data_folder(L)
+    data = current_data_folder(L)
     unit, vault = read_unit(L), Vault(L)
     # Whoever can read Vault's private key can take its place and be given the
     # unseal key.
     require_nothing_foreign(L, unit)
     require_separate_accounts(L, unit, {})
-    problem = rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid)
+    problem = rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid) or data_problem(L, unit, data)
     if problem:
         raise Failure(f"{problem}: run this script's action configure")
     if unit.command != wanted_command(L, unit):
