@@ -248,13 +248,14 @@ func (c recordConformance) run(t *testing.T) {
 		for name, trim := range map[string]struct {
 			through int64
 			hash    [32]byte
+			want    string
 		}{
-			"another entry's hash": {3, entries[1].Hash},
-			"an entry never made":  {9, entries[2].Hash},
-			"no entry":             {0, [32]byte{}},
-			"the newest entry":     {5, entries[4].Hash},
+			"another entry's hash": {3, entries[1].Hash, "entry 3 has the hash " + DigestText(entries[2].Hash)},
+			"an entry never made":  {9, entries[2].Hash, "no entry 9"},
+			"no entry":             {0, [32]byte{}, "no entry 0"},
+			"the newest entry":     {5, entries[4].Hash, "entry 5 is the newest"},
 		} {
-			if _, err := record.TrimDecisions(ctx, trim.through, trim.hash); !errors.Is(err, ErrNotInRecord) {
+			if _, err := record.TrimDecisions(ctx, trim.through, trim.hash); !errors.Is(err, ErrNotInRecord) || !strings.Contains(err.Error(), trim.want) {
 				t.Fatalf("%s: %v", name, err)
 			}
 		}

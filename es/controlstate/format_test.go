@@ -70,8 +70,10 @@ func TestOnlyTheOwnerPolicyChangesAnOlderFormat(t *testing.T) {
 			if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), want) {
 				t.Fatalf("check the record: %v", err)
 			}
-			if _, err := store.TrimDecisions(ctx, 1, [32]byte{}); !errors.Is(err, ErrNotInRecord) {
-				t.Fatalf("trim: %v", err)
+			for _, through := range []int64{0, 1} {
+				if _, err := store.TrimDecisions(ctx, through, [32]byte{}); !errors.Is(err, ErrNotInRecord) {
+					t.Fatalf("trim up to entry %d: %v", through, err)
+				}
 			}
 			// A revision that is not stored leaves the format too.
 			second, digest := policyRevision(2)

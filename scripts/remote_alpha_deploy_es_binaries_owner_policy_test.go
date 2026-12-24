@@ -53,8 +53,27 @@ func newOwnerPolicyHost(t *testing.T) ownerPolicyHost {
 	return ownerPolicyHost{esBinary: esBinary, config: testutil.WithFreshSigningKeys(t, example)}
 }
 
+// fakeSetpriv is the setpriv of a fixture whose folder of fake commands is dir.
+func fakeSetpriv(t *testing.T, f esBinaryDeploymentFixture, script string) {
+	t.Helper()
+	writeExecutable(t, filepath.Join(filepath.Dir(f.StateDir), "bin"), "setpriv", script)
+}
+
+// setprivSaw is what the fake setpriv of prepare writes about the process it
+// is: ES's program gets nothing of root's, neither the environment nor the
+// terminal, which the standard input and the session would give it.
+const setprivSaw = ` | {'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'} in / with /dev/null, a session of its own` + "\n"
+
+const setprivSees = `import os, stat, sys
+own = {name: value for name, value in os.environ.items() if name in ("PATH", "LC_ALL") or name.startswith("REMOTE_ALPHA")}
+null = stat.S_ISCHR(os.fstat(0).st_mode) and os.fstat(0).st_rdev == os.stat("/dev/null").st_rdev
+print(" ".join(sys.argv[1:]), "|", dict(sorted(own.items())), "in", os.getcwd(), "with", "/dev/null," if null else "another input,",
+      "a session of its own" if os.getsid(0) == os.getppid() else "the session of the check")
+`
+
 // prepare puts the payload's es and es.json in place. The fake setpriv keeps
-// its arguments in the file it returns, and runs the command as this user.
+// its arguments and what it sees in the file that prepare returns, and runs the
+// command as this user.
 func (h ownerPolicyHost) prepare(t *testing.T, f esBinaryDeploymentFixture) (setprivLog string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(f.PayloadDir, "es"), h.esBinary, 0o755); err != nil {
@@ -69,12 +88,20 @@ func (h ownerPolicyHost) prepare(t *testing.T, f esBinaryDeploymentFixture) (set
 	config["state"] = map[string]any{"dir": f.StateDir}
 	h.write(t, f, config)
 	setprivLog = filepath.Join(filepath.Dir(f.StateDir), "setpriv.log")
-	writeExecutable(t, filepath.Join(filepath.Dir(f.StateDir), "bin"), "setpriv", fmt.Sprintf(`#!/bin/sh
-printf '%%s\n' "$*" >> %q
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sees := filepath.Join(filepath.Dir(f.StateDir), "setpriv.py")
+	if err := os.WriteFile(sees, []byte(setprivSees), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeSetpriv(t, f, fmt.Sprintf(`#!/bin/sh
+%q -I %q "$@" >> %q
 while [ "$1" != "--" ]; do shift; done
 shift
 exec "$@"
-`, setprivLog))
+`, python, sees, setprivLog))
 	return setprivLog
 }
 
@@ -181,13 +208,21 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, classification: "blocker", summary: notADatabase, blockers: "owner_policy"},
+		"a file with the header of a database and another first byte": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			installed(t, f)
+			other := []byte(readIfExists(f.stateDatabase()))
+			other[0] ^= 1
+			if err := os.WriteFile(f.stateDatabase(), other, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, classification: "blocker", summary: notADatabase, blockers: "owner_policy"},
 		"a folder in its place": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
 			replaceStateDatabase(t, f, func(path string) {
 				if err := os.Mkdir(path, 0o700); err != nil {
 					t.Fatal(err)
 				}
 			})
-		}, classification: "blocker", summary: "could not read <database>, so nothing is installed: ", blockers: "owner_policy"},
+		}, classification: "blocker", summary: "could not read <database>, so nothing is installed: Is a directory", blockers: "owner_policy"},
 		"a pipe in its place": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
 			replaceStateDatabase(t, f, func(path string) {
 				if err := syscall.Mkfifo(path, 0o600); err != nil {
@@ -213,6 +248,18 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, classification: "not_observed", summary: "<es.json> could not be read, so the owner policy was not looked for", blockers: "runtime_config"},
+		"no es.json": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			if err := os.Remove(f.ConfigPath); err != nil {
+				t.Fatal(err)
+			}
+		}, classification: "not_observed", summary: "<es.json> could not be read, so the owner policy was not looked for", blockers: "runtime_config"},
+		"a stopped ES and no payload": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			installed(t, f)
+			if err := os.Remove(filepath.Join(f.PayloadDir, "es")); err != nil {
+				t.Fatal(err)
+			}
+		}, state: "inactive/dead", classification: "not_observed", summary: "no payload, so the owner policy was not looked for",
+			blockers: "local_payload service_posture"},
 		// A running ES holds its database, so nothing is asked.
 		"a running ES with a policy": {host: installed, classification: "pass", summary: "es.service runs under an owner policy"},
 		"a stopped ES with a policy": {host: installed, state: "inactive/dead", classification: "pass",
@@ -232,13 +279,28 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 			blockers: "service_posture owner_policy", asked: true},
 		"es policy show cannot run": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
 			installed(t, f)
-			writeExecutable(t, filepath.Join(filepath.Dir(f.StateDir), "bin"), "setpriv", "#!/bin/sh\necho \"setpriv: $2 refused\" >&2\nexit 127\n")
+			fakeSetpriv(t, f, "#!/bin/sh\necho \"setpriv: $2 refused\" >&2\nexit 127\n")
 		}, state: "inactive/dead", classification: "blocker", summary: "the new ES would not start, so nothing is installed: setpriv: --regid=es refused",
 			blockers: "service_posture owner_policy"},
 		"es policy show says nothing": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
 			installed(t, f)
-			writeExecutable(t, filepath.Join(filepath.Dir(f.StateDir), "bin"), "setpriv", "#!/bin/sh\nexit 0\n")
+			fakeSetpriv(t, f, "#!/bin/sh\nexit 0\n")
 		}, state: "inactive/dead", classification: "blocker", summary: "the new ES would not start, so nothing is installed: es policy show ended with 0",
+			blockers: "service_posture owner_policy"},
+		"es policy show names a policy and fails": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			installed(t, f)
+			fakeSetpriv(t, f, "#!/bin/sh\necho 'revision 1; the newest one installed, which ES decides by' >&2\nexit 1\n")
+		}, state: "inactive/dead", classification: "blocker", summary: "the new ES would not start, so nothing is installed: revision 1; the newest one",
+			blockers: "service_posture owner_policy"},
+		"es policy show says too much": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			installed(t, f)
+			fakeSetpriv(t, f, "#!/bin/sh\nprintf 'cut%0600d' 1 >&2\nexit 1\n")
+		}, state: "inactive/dead", classification: "blocker", summary: "the new ES would not start, so nothing is installed: " + strings.Repeat("0", 599) + "1",
+			blockers: "service_posture owner_policy"},
+		"setpriv cannot be started": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			installed(t, f)
+			fakeSetpriv(t, f, "no program")
+		}, state: "inactive/dead", classification: "blocker", summary: "the new es policy show could not run, so nothing is installed: ",
 			blockers: "service_posture owner_policy"},
 		// systemd is about to start ES again, which would then hold its database.
 		"an ES between two starts": {host: installed, state: "activating/auto-restart", classification: "not_observed",
@@ -246,6 +308,8 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 		// The stopped unit is let through only when that is its one fault.
 		"a stopped ES of another user": {host: installed, state: "inactive/dead", env: []string{"REMOTE_ALPHA_TEST_SYSTEMCTL_USER=root"},
 			classification: "pass", summary: "es policy show: revision 1 ", blockers: "service_posture", asked: true},
+		"a running ES of another user": {host: installed, env: []string{"REMOTE_ALPHA_TEST_SYSTEMCTL_USER=root"},
+			classification: "pass", summary: "es.service runs under an owner policy", blockers: "service_posture"},
 		// Apply starts nothing when it has nothing to install.
 		"a stopped ES that is the new one": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
 			installed(t, f)
@@ -303,7 +367,7 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 			}
 			wantAsked := "<missing>"
 			if tc.asked {
-				wantAsked = "--reuid=es --regid=es --init-groups --no-new-privs -- " + filepath.Join(fixture.PayloadDir, "es") + " policy show -config " + fixture.ConfigPath + "\n"
+				wantAsked = "--reuid=es --regid=es --init-groups --no-new-privs -- " + filepath.Join(fixture.PayloadDir, "es") + " policy show -config " + fixture.ConfigPath + setprivSaw
 			}
 			if got := readIfExists(setprivLog); got != wantAsked {
 				t.Fatalf("setpriv ran as %q, want %q", got, wantAsked)
@@ -311,7 +375,7 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 			// A stopped unit that apply starts is a warning.
 			warned := strings.Contains(fmt.Sprint(payload["warnings"]), "es.service is stopped, and apply starts it with the new ES")
 			posture := nestedMap(t, nestedMap(t, payload, "validation"), "es_service_posture")
-			if lets := tc.state != "" && tc.blockers == ""; warned != lets || (lets && posture["classification"] != "warning") {
+			if lets := tc.state != "" && tc.blockers == ""; warned != lets || (lets && (posture["classification"] != "warning" || len(posture["blockers"].([]any)) != 0)) {
 				t.Fatalf("the unit is %v, the warnings are %v", posture, payload["warnings"])
 			}
 		})

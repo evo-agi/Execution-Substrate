@@ -805,8 +805,8 @@ def state_database_format(path):
     file, or 0 when the file is no installation database. It takes no lock, so
     it can run beside ES."""
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
-        header = handle.read(100)
-    if len(header) < 100 or not header.startswith(b"SQLite format 3\0") or header[68:72] != STATE_DATABASE_ID:
+        header = handle.read(72)
+    if not header.startswith(b"SQLite format 3\0") or header[68:] != STATE_DATABASE_ID:
         return 0
     return int.from_bytes(header[60:64], "big")
 
@@ -816,35 +816,33 @@ def check_owner_policy(payload, service):
     start. An ES that runs on a database of OWNER_POLICY_FORMAT has started
     under one. While ES is stopped, the payload's es policy show says it, run
     as ES's user, because root's own files are not in state.dir."""
-    fields = {"database": ""}
     advice = 'install the first owner policy as .docs/system_overview/configuration.md says, ES, "The owner policy"'
     if payload is None:
-        return make_status("not_observed", "no payload, so the owner policy was not looked for", **fields)
+        return make_status("not_observed", "no payload, so the owner policy was not looked for")
     try:
         config = json.loads(pathlib.Path(CONFIG_PATH).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return make_status("not_observed", f"{CONFIG_PATH} could not be read, so the owner policy was not looked for", **fields)
+        return make_status("not_observed", f"{CONFIG_PATH} could not be read, so the owner policy was not looked for")
     try:
         state_dir = config["state"]["dir"]
-        database = fields["database"] = os.path.join(state_dir, STATE_DATABASE_NAME)
+        database = os.path.join(state_dir, STATE_DATABASE_NAME)
     except (KeyError, TypeError):
-        return make_status("blocker", f"{CONFIG_PATH} names no state.dir, so the new ES would not start, and nothing is installed: set it", **fields)
+        return make_status("blocker", f"{CONFIG_PATH} names no state.dir, so the new ES would not start, and nothing is installed: set it")
     try:
         found = state_database_format(database)
     except FileNotFoundError:
         return make_status("blocker", f"{state_dir} has no installation database, so the new ES would not start, and nothing is installed: "
-                           f"run es state init there, then {advice}", **fields)
+                           f"run es state init there, then {advice}")
     except OSError as exc:
-        return make_status("blocker", f"could not read {database}, so nothing is installed: {exc.strerror}", **fields)
-    fields["format"] = found
+        return make_status("blocker", f"could not read {database}, so nothing is installed: {exc.strerror}")
     if found == 0:
-        return make_status("blocker", f"{database} is not an installation database, so the new ES would not start, and nothing is installed", **fields)
+        return make_status("blocker", f"{database} is not an installation database, so the new ES would not start, and nothing is installed")
     if found < OWNER_POLICY_FORMAT:
-        return make_status("blocker", f"{database} has no owner policy, so the new ES would not start, and nothing is installed: {advice}", **fields)
+        return make_status("blocker", f"{database} has no owner policy, so the new ES would not start, and nothing is installed: {advice}")
     if service["active_state"] == "active":
-        return make_status("pass", "es.service runs under an owner policy", **fields)
+        return make_status("pass", "es.service runs under an owner policy")
     if service["active_state"] not in ("inactive", "failed"):
-        return make_status("not_observed", "es.service neither runs nor is stopped, so the owner policy was not looked for", **fields)
+        return make_status("not_observed", "es.service neither runs nor is stopped, so the owner policy was not looked for")
     user, group = CURRENT_SUPPORTED_SERVICE_IDENTITY
     try:
         proc = subprocess.run([shutil.which("setpriv") or "setpriv", f"--reuid={user}", f"--regid={group}", "--init-groups", "--no-new-privs",
@@ -852,11 +850,11 @@ def check_owner_policy(payload, service):
                               capture_output=True, text=True, stdin=subprocess.DEVNULL, start_new_session=True, cwd="/",
                               env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, timeout=OWNER_POLICY_TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
-        return make_status("blocker", f"the new es policy show could not run, so nothing is installed: {exc}", **fields)
+        return make_status("blocker", f"the new es policy show could not run, so nothing is installed: {exc}")
     said = proc.stderr.strip()
     if proc.returncode == 0 and said.endswith(OWNER_POLICY_IN_FORCE):
-        return make_status("pass", said, **fields)
-    return make_status("blocker", f"the new ES would not start, so nothing is installed: {said[-600:] or f'es policy show ended with {proc.returncode}'}", **fields)
+        return make_status("pass", said)
+    return make_status("blocker", f"the new ES would not start, so nothing is installed: {said[-600:] or f'es policy show ended with {proc.returncode}'}")
 
 
 def compute_check_summary():

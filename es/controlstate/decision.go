@@ -461,7 +461,7 @@ func (s *sqliteStore) TrimDecisions(ctx context.Context, through int64, hash [32
 		if held, err = loadDecisionRange(ctx, tx); err != nil {
 			return err
 		}
-		if through < held.First || through > held.Last || held.Count() == 0 {
+		if through < max(held.First, 1) || through > held.Last {
 			return fmt.Errorf("%w: no entry %d", ErrNotInRecord, through)
 		}
 		var entry []byte
