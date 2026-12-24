@@ -3,6 +3,7 @@ package scripts_test
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,6 +18,7 @@ const remoteAlphaESBinaryDeploymentStageHelperStagingRecordName = "es-binary-dep
 type fakeRemoteESBinaryDeploymentStageHarness struct {
 	*fakeRemoteStageHarness
 	uploadLogPath string
+	goLogPath     string
 }
 
 func goodESBinaryDeploymentStageCheckOnlyReport() map[string]any {
@@ -93,15 +95,17 @@ func setupFakeRemoteESBinaryDeploymentStageHarness(t *testing.T, checkOnlyReport
 			metadataPath:   filepath.Join(tmpDir, "remote-metadata.json"),
 		},
 		uploadLogPath: filepath.Join(tmpDir, "uploaded-paths.log"),
+		goLogPath:     filepath.Join(tmpDir, "go.log"),
 	}
 
-	writeExecutable(t, localBin, "go", `#!/bin/sh
+	writeExecutable(t, localBin, "go", fmt.Sprintf(`#!/bin/sh
+printf 'go %%s\n' "$*" >> %q
 if [ "$1" = "version" ]; then
   echo "go version go1.26.12 linux/amd64"
   exit 0
 fi
 exit 0
-`)
+`, h.goLogPath))
 	writeExecutable(t, localBin, "ssh", fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 target="$1"
@@ -390,9 +394,14 @@ if [[ "${1:-}" == */scripts/remote_alpha_deploy_es_binaries.sh ]]; then
   fi
 
   printf 'apply\t%%s\n' "$(unmap_path "${summary_path}")" >> %q
+  printf '%%s' "${FAKE_REMOTE_APPLY_STDERR:-}" >&2
   if [[ -n "${summary_path}" && -f %q ]]; then
     mkdir -p "$(dirname "${summary_path}")"
     cp %q "${summary_path}"
+    if [[ -z "${FAKE_REMOTE_APPLY_UNNAMED:-}" ]]; then
+      printf '%%s\n' "$(unmap_path "${summary_path}")"
+    fi
+    printf '%%s' "${FAKE_REMOTE_APPLY_LAST_LINE:-}"
   fi
   exit "${FAKE_REMOTE_APPLY_EXIT:-0}"
 fi
@@ -678,6 +687,7 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id in
 // hold it, its only copy with the backup path and rollback notes, and the
 // operator is told where it is; if apply wrote none, the operator is told
 // that, and the folder goes. The staging and upload folders go as always.
+// An earlier run's summary never stays in the output folder as this run's.
 func TestRemoteAlphaESBinaryDeploymentStageApplyFetchesTheSummaryRootWrote(t *testing.T) {
 	t.Parallel()
 	const artifactRoot = "/tmp/execution-substrate-es-binary-deployment-artifacts-apply-run"
@@ -720,6 +730,13 @@ func TestRemoteAlphaESBinaryDeploymentStageApplyFetchesTheSummaryRootWrote(t *te
 			}
 			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
 			outputDir := filepath.Join(tmpDir, "output")
+			localSummary := filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName)
+			if err := os.MkdirAll(outputDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(localSummary, []byte("an earlier run's\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
 			var extraEnv []string
 			switch tc.unfetched {
 			case present:
@@ -755,7 +772,6 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id ap
 			if record["apply_ran"] != true {
 				t.Fatalf("the staging record says apply did not run: %v", record)
 			}
-			localSummary := filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName)
 			remoteSummary := fakeRemotePath(h.remoteRoot, tc.summary)
 			blocker, _ := record["sudo_or_preflight_blocker"].(string)
 			var wantBlocker, wantMessage string
@@ -771,10 +787,13 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id ap
 				wantBlocker = "remote ES binary deployment apply wrote no summary at " + tc.summary
 				wantMessage = "remote alpha ES binary deployment: apply wrote no summary at " + tc.summary + "; read apply's error output above\n"
 			case unknown, broken:
-				wantBlocker = "could not fetch remote ES binary deployment apply summary " + tc.summary + "; if apply wrote it, it stays on the host"
-				wantMessage = "remote alpha ES binary deployment: could not fetch the apply summary or see whether apply wrote it; if it did, it stays on the host at " + tc.summary + ": look there\n"
+				wantBlocker = "could not fetch remote ES binary deployment apply summary " + tc.summary + "; if apply wrote it, it stays on the host; a file there can be an earlier run's"
+				wantMessage = "remote alpha ES binary deployment: could not fetch the apply summary or see whether apply wrote it; if it did, it stays on the host at " + tc.summary + ": look there; a file there can be an earlier run's\n"
 			}
 			if tc.unfetched != "" {
+				if got := readIfExists(localSummary); got != "<missing>" {
+					t.Fatalf("the output folder holds the apply summary %q, though this run's was not fetched", got)
+				}
 				if record["failure_classification"] != "wrapper_tooling_error" || blocker != wantBlocker {
 					t.Fatalf("the staging record's blocker is %q (%v), want %q", blocker, record["failure_classification"], wantBlocker)
 				}
@@ -996,7 +1015,7 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveEarlyStopRecordsOnlyWhatRa
 		noUploadFolder   = "could not prepare remote upload root for interactive ES binary deployment apply staging"
 		noUpload         = "could not copy staged ES binary deployment helper tree for interactive apply"
 		unfetchedSummary = "could not fetch remote ES binary deployment apply summary " + summary + "; it stays on the host"
-		unseenSummary    = "could not fetch remote ES binary deployment apply summary " + summary + "; if apply wrote it, it stays on the host"
+		unseenSummary    = "could not fetch remote ES binary deployment apply summary " + summary + "; if apply wrote it, it stays on the host; a file there can be an earlier run's"
 		noSummary        = "remote ES binary deployment apply wrote no summary at " + summary
 	)
 	const afterCheck = "FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK=1"
@@ -1405,6 +1424,71 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveApplyFetchesTheSummaryRoot
 	}
 }
 
+// With --apply the wrapper runs root's apply also when check-only found the
+// binaries in place: that apply is what looks at the running ES. The wrapper
+// passes only when it does, and fetches its summary.
+func TestRemoteAlphaESBinaryDeploymentStageApplyRunsWithTheBinariesInPlace(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                    string
+		interactive, applyFails bool
+	}{
+		{"apply passes", false, false},
+		{"apply fails", false, true},
+		{"apply passes, interactive sudo", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			report := goodESBinaryDeploymentStageCheckOnlyReport()
+			nestedMap(t, report, "plan")["deployment_needed"] = false
+			report["warnings"] = []any{}
+			report["overall_classification"] = "pass"
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, report)
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			outputDir := filepath.Join(tmpDir, "output")
+			var args string
+			if tc.interactive {
+				args = "--interactive-sudo"
+			}
+			var extraEnv []string
+			if tc.applyFails {
+				extraEnv = append(extraEnv, "FAKE_REMOTE_APPLY_EXIT=1")
+			}
+			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(extraEnv...), fmt.Sprintf(`
+remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
+  local payload_dir=$1
+`+esBinaryStageFakeScripts+`  mkdir -p "$payload_dir"
+  for name in es es-runtime-support esconfigcheck agsconfigcheck egsconfigcheck; do
+    printf '%%s\n' "$name" > "$payload_dir/$name"
+    chmod 0755 "$payload_dir/$name"
+  done
+  printf '{}\n' > "$payload_dir/build-provenance.json"
+}
+remote_alpha_deploy_es_binaries_stage_run_remote_batch_with_tty() {
+  local script=$1
+  shift
+  remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" "$@"
+}
+remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id in-place-run --apply --output-dir %q %s
+`, outputDir, args))
+			if (err != nil) != tc.applyFails {
+				t.Fatalf("stage apply returned %v, want a failure only when root's apply fails\n%s", err, output)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			if record["apply_ran"] != true {
+				t.Fatalf("the staging record says apply did not run: %v", record)
+			}
+			if got, want := readIfExists(filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName)), readIfExists(applySummaryPath); got != want {
+				t.Fatalf("the fetched summary is %q, want root's %q", got, want)
+			}
+		})
+	}
+}
+
 // What the wrapper asks the host after a failed fetch, as the SSH user: a
 // regular file is present, or empty without content; nothing in a folder it can search is absent;
 // anything else (a link, a folder, a folder it cannot search, that is not
@@ -1570,6 +1654,57 @@ remote_alpha_deploy_es_binaries_stage_helper_start_state %d %s
 			}
 			if _, err := os.Stat(fakeRemotePath(h.remoteRoot, permit)); tc.want == "not_started" && tc.env == "" && !os.IsNotExist(err) {
 				t.Errorf("the permit is still there: %v", err)
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaESBinaryDeploymentStageRejectsPinnedOverrideEnv(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, env, wantLine string
+	}{
+		{"service name", "REMOTE_ALPHA_SERVICE_NAME=other", "remote alpha ES binary deployment does not accept REMOTE_ALPHA_SERVICE_NAME: it always uses es (got other)"},
+		{"binary path", "REMOTE_ALPHA_BINARY_PATH=/tmp/not-es", "remote alpha ES binary deployment does not accept REMOTE_ALPHA_BINARY_PATH: it always uses /usr/local/lib/execution-substrate/bin/es (got /tmp/not-es)"},
+		{"runtime support path", "REMOTE_ALPHA_RUNTIME_SUPPORT_PATH=/tmp/not-es-runtime-support", "remote alpha ES binary deployment does not accept REMOTE_ALPHA_RUNTIME_SUPPORT_PATH: it always uses /usr/local/bin/es-runtime-support (got /tmp/not-es-runtime-support)"},
+		{"config path", "REMOTE_ALPHA_CONFIG_PATH=/tmp/not-es.json", "remote alpha ES binary deployment does not accept REMOTE_ALPHA_CONFIG_PATH: it always uses /etc/execution-substrate/es.json (got /tmp/not-es.json)"},
+		{"healthcheck env path", "REMOTE_ALPHA_HEALTHCHECK_ENV_PATH=/tmp/not-healthcheck.env", "remote alpha ES binary deployment does not accept REMOTE_ALPHA_HEALTHCHECK_ENV_PATH: it always uses /etc/execution-substrate/healthcheck.env (got /tmp/not-healthcheck.env)"},
+		{"service unit path", "REMOTE_ALPHA_SERVICE_UNIT_PATH=/tmp/not-es.service", "remote alpha ES binary deployment does not accept REMOTE_ALPHA_SERVICE_UNIT_PATH: it always uses /etc/systemd/system/es.service (got /tmp/not-es.service)"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, filepath.Join(tmpDir, "unused-check.json"), filepath.Join(tmpDir, "unused-summary.json"))
+			outputDir := filepath.Join(tmpDir, "output")
+			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(tc.env), fmt.Sprintf(`
+remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
+  local payload_dir=$1
+`+esBinaryStageFakeScripts+`  mkdir -p "$payload_dir"
+  for name in es es-runtime-support esconfigcheck agsconfigcheck egsconfigcheck; do
+    printf x > "$payload_dir/$name"
+  done
+  printf '{}\n' > "$payload_dir/build-provenance.json"
+}
+remote_alpha_deploy_es_binaries_main --ssh-target ds@m75q-test --apply --output-dir %q
+`, outputDir))
+			if err == nil {
+				t.Fatalf("expected slice override rejection for %s, got success\n%s", tc.name, output)
+			}
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit status 1 for %s, got %v\n%s", tc.name, err, output)
+			}
+			if got := string(output); got != tc.wantLine+"\n" {
+				t.Fatalf("expected refusal %q for %s, got %q", tc.wantLine+"\n", tc.name, got)
+			}
+			for _, path := range []string{h.sshLogPath, h.scpLogPath, h.goLogPath} {
+				if got := readIfExists(path); got != "<missing>" {
+					t.Fatalf("%s ran for %s: %q", filepath.Base(path), tc.name, got)
+				}
+			}
+			if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+				t.Fatalf("the output folder was made for %s: %v", tc.name, err)
 			}
 		})
 	}

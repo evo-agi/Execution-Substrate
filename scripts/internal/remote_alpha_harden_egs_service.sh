@@ -61,6 +61,57 @@ finally:
 REMOTE_ALPHA_OUTPUT_DIR_PY
 }
 
+# Copy of remote_alpha_take_user_identity_lock from
+# scripts/internal/remote_alpha_user_identity_lock.sh, which explains it;
+# TestRemoteAlphaUserIdentityLockCopiesMatch keeps the two identical.
+remote_alpha_take_user_identity_lock() {
+  # Judged before the open below, which would follow a link, make the file it
+  # names, and wait at a named pipe.
+  if [[ -L "$1" || (-e "$1" && ! -f "$1") ]]; then
+    echo "remote alpha user identity lock: the lock file $1 is not a regular file owned by this user; nothing was changed" >&2
+    return 1
+  fi
+  if ! (umask 077 && : >>"$1") || ! exec 9<>"$1"; then
+    echo "remote alpha user identity lock: cannot open the lock file $1; nothing was changed" >&2
+    return 1
+  fi
+  python3 -I - "$1" <<'REMOTE_ALPHA_USER_IDENTITY_LOCK_PY'
+import fcntl
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+info = os.fstat(9)
+mode = stat.S_IMODE(info.st_mode)
+if info.st_uid != os.geteuid():
+    sys.exit(f"remote alpha user identity lock: the lock file {path} is not a regular file owned by this user; nothing was changed")
+if mode & 0o077:
+    # flock needs only a descriptor open for reading, so an account that can
+    # open the file can hold the lock and keep every tool that takes it out.
+    sys.exit(
+        f"remote alpha user identity lock: the lock file {path} can be opened by other accounts (mode {mode:04o}), "
+        "and any of them could hold it and keep this step, the user identity helper, the ES upgrade, the AGS upgrade, "
+        "the signing key rotation, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue "
+        f"out; nothing was changed. Once none of them runs (fuser -v {path} lists each process that has it open), "
+        "remove it and run this again: the next run makes it 0600"
+    )
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(
+        "remote alpha user identity lock: another run of this step, a run of the user identity helper "
+        "(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the AGS "
+        "upgrade (scripts/remote_alpha_upgrade_ags.sh), of the signing key rotation "
+        "(scripts/remote_alpha_rotate_signing_keys.sh), of the ES config/TLS preparation "
+        "(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
+        "(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or of the recovery "
+        f"reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds {path}; nothing was "
+        f"changed. Run this again once it has finished (fuser -v {path} lists each process that has it open)"
+    )
+REMOTE_ALPHA_USER_IDENTITY_LOCK_PY
+}
+
 remote_alpha_egs_hardening_init_expected_slice_inputs() {
   remote_alpha_egs_hardening_expected_service_name="${remote_alpha_egs_hardening_expected_service_name:-egs}"
   remote_alpha_egs_hardening_expected_service_user="${remote_alpha_egs_hardening_expected_service_user:-egs}"
@@ -68,6 +119,7 @@ remote_alpha_egs_hardening_init_expected_slice_inputs() {
   remote_alpha_egs_hardening_expected_binary_path="${remote_alpha_egs_hardening_expected_binary_path:-/usr/local/lib/execution-substrate/bin/egs}"
   remote_alpha_egs_hardening_expected_config_path="${remote_alpha_egs_hardening_expected_config_path:-/etc/execution-substrate/egs.json}"
   remote_alpha_egs_hardening_expected_healthcheck_env_path="${remote_alpha_egs_hardening_expected_healthcheck_env_path:-/etc/execution-substrate/healthcheck.env}"
+  remote_alpha_egs_hardening_expected_user_identity_lock_path="${remote_alpha_egs_hardening_expected_user_identity_lock_path:-/run/execution-substrate-remote-alpha-user-identity.lock}"
   remote_alpha_egs_hardening_expected_service_unit_path="${remote_alpha_egs_hardening_expected_service_unit_path:-/etc/systemd/system/egs.service}"
   remote_alpha_egs_hardening_expected_service_dropin_dir="${remote_alpha_egs_hardening_expected_service_dropin_dir:-/etc/systemd/system/egs.service.d}"
   remote_alpha_egs_hardening_expected_service_dropin_path="${remote_alpha_egs_hardening_expected_service_dropin_path:-/etc/systemd/system/egs.service.d/10-account.conf}"
@@ -1026,50 +1078,101 @@ remote_alpha_egs_hardening_health_probe_meta() {
   fi
 
   if [[ ${#curl_args[@]} -gt 0 ]]; then
-    if ! curl --fail-with-body --silent --show-error \
+    if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
       --cacert "${ca_cert}" \
       --cert "${operator_cert}" \
       --key "${operator_key}" \
+      --write-out $'\n%{http_code}' \
       "${curl_args[@]}" \
       "${url}" >"${response_path}" 2>"${error_path}"; then
-      python3 -I - "${url}" "${error_path}" <<'PY'
+      python3 -I - "${url}" "${response_path}" "${error_path}" <<'PY'
 import json
 import pathlib
 import sys
 
+response = pathlib.Path(sys.argv[2])
+raw = response.read_bytes() if response.exists() else b""
+_, _, code_bytes = raw.rpartition(b"\n")
+try:
+    code = code_bytes.strip().decode("ascii")
+except UnicodeDecodeError:
+    code = ""
+if len(code) != 3 or not code.isdigit() or code == "000" or code == "200":
+    code = ""
+error = f"HTTP {code}" if code else pathlib.Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace").strip()
 print(json.dumps({
     "status": "fail",
     "url": sys.argv[1],
-    "error": pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip(),
+    "error": error,
 }, sort_keys=True))
 PY
       return 1
     fi
-  elif ! curl --fail-with-body --silent --show-error \
+  elif ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
+    --write-out $'\n%{http_code}' \
     "${url}" >"${response_path}" 2>"${error_path}"; then
-    python3 -I - "${url}" "${error_path}" <<'PY'
+    python3 -I - "${url}" "${response_path}" "${error_path}" <<'PY'
 import json
 import pathlib
 import sys
 
+response = pathlib.Path(sys.argv[2])
+raw = response.read_bytes() if response.exists() else b""
+_, _, code_bytes = raw.rpartition(b"\n")
+try:
+    code = code_bytes.strip().decode("ascii")
+except UnicodeDecodeError:
+    code = ""
+if len(code) != 3 or not code.isdigit() or code == "000" or code == "200":
+    code = ""
+error = f"HTTP {code}" if code else pathlib.Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace").strip()
 print(json.dumps({
     "status": "fail",
     "url": sys.argv[1],
-    "error": pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip(),
+    "error": error,
 }, sort_keys=True))
 PY
     return 1
   fi
 
-  python3 -I - "${url}" "${response_path}" "${dependency_field}" <<'PY'
+  python3 -I - "${url}" "${response_path}" "${dependency_field}" <<'PY' || return 1
 import json
 import pathlib
 import sys
 
-payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+raw = pathlib.Path(sys.argv[2]).read_bytes()
+body_bytes, _, code_bytes = raw.rpartition(b"\n")
+try:
+    code = code_bytes.strip().decode("ascii")
+except UnicodeDecodeError:
+    code = ""
+if len(code) != 3 or not code.isdigit() or code == "000":
+    code = ""
+if code != "200":
+    print(json.dumps({
+        "status": "fail",
+        "url": sys.argv[1],
+        "error": f"HTTP {code or 'status missing'}",
+    }, sort_keys=True))
+    raise SystemExit(1)
+try:
+    body = body_bytes.decode("utf-8")
+except UnicodeDecodeError:
+    print(json.dumps({
+        "status": "fail",
+        "url": sys.argv[1],
+        "error": "HTTP 200 answer is not valid UTF-8",
+    }, sort_keys=True))
+    raise SystemExit(1)
+try:
+    payload = json.loads(body)
+except ValueError:
+    payload = None
+if not isinstance(payload, dict):
+    payload = {}
 dependencies = ((payload.get("additional_properties") or {}).get("dependencies") or {})
 dependency_field = sys.argv[3].strip()
 result = {
@@ -1164,7 +1267,7 @@ remote_alpha_egs_hardening_publish_probe_meta() {
 
   remote_alpha_egs_hardening_write_publish_request "${request_path}"
 
-  if curl --fail-with-body --silent --show-error \
+  if curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1215,7 +1318,7 @@ remote_alpha_egs_hardening_contract_probe_meta() {
   operator_cert="$(remote_alpha_egs_hardening_json_field "${health_env_meta_path}" "operator_cert")"
   operator_key="$(remote_alpha_egs_hardening_json_field "${health_env_meta_path}" "operator_key")"
 
-  if ! curl --fail-with-body --silent --show-error \
+  if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1604,6 +1707,10 @@ remote_alpha_egs_hardening_main() {
   remote_alpha_egs_hardening_require_root || return 1
 
   remote_alpha_egs_hardening_require_command python3 || return 1
+  # Before the first read of a config, and held until this process ends, so
+  # each curl below has a time limit: a service that never answers must not
+  # keep the other tools out.
+  remote_alpha_take_user_identity_lock "${remote_alpha_egs_hardening_expected_user_identity_lock_path}" || return 1
   remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")" || return 1
   remote_alpha_egs_hardening_require_command curl || return 1
   remote_alpha_egs_hardening_require_command systemctl || return 1

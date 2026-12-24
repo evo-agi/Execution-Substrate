@@ -51,8 +51,11 @@ itself. [Components](#components) below says what each part does.
    and its evidence from ARS and checks them against the signed runtime trust
    that EGS publishes. ES asks EGS for that trust at each admission, so a
    revocation applies to the next request. Missing or
-   corrupt evidence means the request is refused. `prepare` runs these checks without starting anything; `submit`
-   runs them and then hands the run off.
+   corrupt evidence means the request is refused. `prepare` runs these checks
+   on the requested package without starting anything; `submit` runs them and
+   then hands the run off. For a mount, `prepare` checks only the form of the
+   mount request: its digest, target path and declared target. It does not look
+   up a mounted artifact, its signature or a revocation; `submit` does.
 3. **Run.** ES submits a job to Nomad, which starts the workload in a Docker
    container. Every run gets an identity from SPIRE before its workload
    starts. A workload that needs secrets logs in to Vault with it itself, so
@@ -223,5 +226,6 @@ Supporting references:
 - `.docs/standing_rules/` for the standing rules that moved out of `PLANS.md`: [the Workstream C admission and custody rules](.docs/standing_rules/execution_admission_and_custody.md), [the Remote Alpha operator route rules P0i to P0v and access contract v1](.docs/standing_rules/remote_alpha_operator_routes.md), [the decision records of Workstreams A to F](.docs/standing_rules/workstream_decisions.md) and [the host and runtime boundary slice rules](.docs/standing_rules/host_and_runtime_boundary.md)
 - [.docs/history/plans-record.md](.docs/history/plans-record.md) for the closed dated record that moved out of `PLANS.md` on 2026-11-24 (status entries and selection history); it is historical evidence, so read it only when a change touches a surface it names
 - [.docs/system_overview/configuration.md](.docs/system_overview/configuration.md) for current config requirements
+- [.docs/system_overview/named_workload_identities.md](.docs/system_overview/named_workload_identities.md) for the planned build of named workload identities: the order of the work, SPIRE, Vault and what the owner has to do
 - [.docs/system_overview/observability.md](.docs/system_overview/observability.md) for observability rules
 - [.docs/system_overview/capability_probing.md](.docs/system_overview/capability_probing.md) for capability-sensitive validation rules

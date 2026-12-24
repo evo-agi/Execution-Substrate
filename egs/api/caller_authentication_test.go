@@ -14,22 +14,30 @@ import (
 const testBootstrapIssuer = "bootstrap-ca"
 
 type countingSigner struct {
-	mu    sync.Mutex
-	calls int
+	mu           sync.Mutex
+	calls        int
+	lastTrust    contract.RuntimeTrustPolicy
+	lastNonced   contract.NoncedTrustModel
+	signResult   sign.Result
+	signErr      error
+	noncedResult sign.NoncedTrustModelResult
+	noncedErr    error
 }
 
-func (s *countingSigner) Sign(contract.RuntimeTrustPolicy) (sign.Result, error) {
+func (s *countingSigner) Sign(trust contract.RuntimeTrustPolicy) (sign.Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
-	return sign.Result{}, nil
+	s.lastTrust = trust
+	return s.signResult, s.signErr
 }
 
-func (s *countingSigner) SignNoncedTrustModel(contract.NoncedTrustModel) (sign.NoncedTrustModelResult, error) {
+func (s *countingSigner) SignNoncedTrustModel(model contract.NoncedTrustModel) (sign.NoncedTrustModelResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
-	return sign.NoncedTrustModelResult{}, nil
+	s.lastNonced = model
+	return s.noncedResult, s.noncedErr
 }
 
 func (s *countingSigner) Algorithm() string { return "test" }

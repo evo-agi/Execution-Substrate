@@ -62,7 +62,7 @@ exit 2
 	writeExecutable(t, dir, "useradd", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "chown", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "systemctl", fmt.Sprintf(`#!/bin/sh
-case "$1" in
+`+serviceConfigLockHeldAtRestart(egsConfigPath)+`case "$1" in
   daemon-reload|restart|enable)
     exit 0
     ;;
@@ -124,10 +124,20 @@ EOF
 esac
 exit 1
 `, egsBinaryPath, egsBinaryPath, egsConfigPath, egsUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsBinaryPath, arsConfigPath))
-	writeExecutable(t, dir, "curl", `#!/bin/sh
-url=""
+	writeExecutable(t, dir, "curl", `#!/bin/bash
+`+serviceConfigCurlTimeLimits+`url=""
+wformat=""
+prev=""
 for arg in "$@"; do
+  if [ "$prev" = "--write-out" ]; then
+    wformat="$arg"
+    prev=""
+    continue
+  fi
   case "$arg" in
+    --write-out)
+      prev="--write-out"
+      ;;
     http://*|https://*)
       url="$arg"
       ;;
@@ -164,6 +174,10 @@ EOF
     exit 1
     ;;
 esac
+if [ -n "$wformat" ]; then
+  http_code='%{http_code}'
+  printf '%s' "${wformat//"$http_code"/200}"
+fi
 `)
 	writeExecutable(t, dir, "stat", fmt.Sprintf(`#!/bin/sh
 if [ "$1" != "-c" ]; then
@@ -188,6 +202,7 @@ func egsHardeningExpectedSliceShell(binaryPath, configPath, healthcheckEnvPath, 
 remote_alpha_egs_hardening_expected_binary_path=%q
 remote_alpha_egs_hardening_expected_config_path=%q
 remote_alpha_egs_hardening_expected_healthcheck_env_path=%q
+remote_alpha_egs_hardening_expected_user_identity_lock_path=%q
 remote_alpha_egs_hardening_expected_service_unit_path=%q
 remote_alpha_egs_hardening_expected_service_dropin_dir=%q
 remote_alpha_egs_hardening_expected_service_dropin_path=%q
@@ -197,12 +212,19 @@ remote_alpha_egs_hardening_expected_ags_config_path=%q
 remote_alpha_egs_hardening_expected_es_config_path=%q
 remote_alpha_egs_hardening_expected_bind_address=%q
 remote_alpha_egs_hardening_expected_port=%q
-`, binaryPath, configPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sharedTLSDir, tlsDir, agsConfigPath, esConfigPath, "127.0.0.1", "8443")
+`, binaryPath, configPath, healthcheckEnvPath, serviceConfigLockPath(configPath), unitPath, dropInDir, dropInPath, sharedTLSDir, tlsDir, agsConfigPath, esConfigPath, "127.0.0.1", "8443")
 }
 
 func TestRemoteAlphaEGSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 	t.Parallel()
+	runEGSHardening(t, "")
+}
 
+// runEGSHardening runs the whole tool and checks what it writes. With silentURL,
+// the service at that URL accepts the call and never answers: then it checks
+// only that the tool ends and lets go of the lock.
+func runEGSHardening(t *testing.T, silentURL string) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -368,10 +390,14 @@ ExecStart=%s -config %s
 		ownerships,
 	)
 
-	output, err := runSourcedEGSHardeningHelper(t, envWithPath(fakeBin,
+	output, err := runSourcedEGSHardeningHelper(t, envWithPath(fakeBin, append(serviceConfigSilentService(t, silentURL),
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
-	), egsHardeningExpectedSliceShell(egsBinaryPath, egsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, esConfigPath)+"remote_alpha_egs_hardening_main")
+	)...), egsHardeningExpectedSliceShell(egsBinaryPath, egsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, esConfigPath)+"remote_alpha_egs_hardening_main")
+	if silentURL != "" {
+		requireServiceConfigToolEndedAfterASilentService(t, serviceConfigLockPath(egsConfigPath), summaryPath, output, err)
+		return
+	}
 	if err != nil {
 		t.Fatalf("EGS hardening helper failed: %v\n%s", err, output)
 	}
@@ -1140,5 +1166,45 @@ exec /usr/bin/id "$@"
 	}
 	if !strings.Contains(string(output), "must run as root") {
 		t.Fatalf("expected root failure message, got %q", output)
+	}
+}
+
+func TestRemoteAlphaEGSHardeningHealthProbeRequiresStatus200(t *testing.T) {
+	t.Parallel()
+
+	for _, resolve := range []struct {
+		name  string
+		value string
+	}{
+		{name: "with resolve", value: "127.0.0.1:8443:127.0.0.1"},
+		{name: "without resolve", value: ""},
+	} {
+		resolve := resolve
+		for _, tc := range healthProbeStatusCases {
+			tc := tc
+			t.Run(resolve.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				tmpDir := t.TempDir()
+				fakeBin := filepath.Join(tmpDir, "bin")
+				if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+					t.Fatalf("mkdir fake bin: %v", err)
+				}
+				writeHealthProbeCurlStandIn(t, fakeBin)
+				healthEnvMetaPath := filepath.Join(tmpDir, "health-env-meta.json")
+				writeHealthEnvMeta(t, healthEnvMetaPath, tmpDir)
+
+				output, err := runSourcedEGSHardeningHelper(t, envWithPath(fakeBin, healthProbeCaseEnv(tc)...), fmt.Sprintf(
+					"remote_alpha_egs_hardening_health_probe_meta %q %q %q %q %q %q || exit $?",
+					"https://127.0.0.1:8443/health",
+					resolve.value,
+					healthEnvMetaPath,
+					filepath.Join(tmpDir, "health.out"),
+					filepath.Join(tmpDir, "health.err"),
+					"artifact_registry",
+				))
+				checkHealthProbeStatusCase(t, tc, output, err)
+			})
+		}
 	}
 }
