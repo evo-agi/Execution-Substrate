@@ -1270,3 +1270,241 @@ func TestServiceUpgradeRulesRestoreFailureRecordsFailedSync(t *testing.T) {
 		t.Fatalf("restore failed_sync %q, want ARS failed to sync", got.FailedSync)
 	}
 }
+
+const serviceUpgradeRulesHoldsNoCopyScript = `
+import importlib.util, json, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+upgrade = importlib.util.module_from_spec(spec)
+sys.modules["upgrade"] = upgrade
+spec.loader.exec_module(upgrade)
+upgrade.choose_service("ars")
+upgrade.set_host_root(sys.argv[2])
+path = "/etc/execution-substrate/ars.json"
+full = os.path.join(sys.argv[2], path.lstrip("/"))
+os.makedirs(os.path.dirname(full), exist_ok=True)
+entry = {"path": path, "uid": os.getuid(), "gid": os.getgid(), "mode": "0640"}
+absent = upgrade.holds_copy(entry, None)
+with open(full, "wb") as handle:
+    handle.write(b"x")
+os.chmod(full, 0o640)
+present = upgrade.holds_copy(entry, None)
+print(json.dumps({"absent": absent, "present": present}))
+`
+
+const serviceUpgradeRulesHoldsLimitScript = `
+import importlib.util, json, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+upgrade = importlib.util.module_from_spec(spec)
+sys.modules["upgrade"] = upgrade
+spec.loader.exec_module(upgrade)
+upgrade.choose_service("ars")
+upgrade.set_host_root(sys.argv[2])
+path = "/etc/execution-substrate/ars.json"
+full = os.path.join(sys.argv[2], path.lstrip("/"))
+os.makedirs(os.path.dirname(full), exist_ok=True)
+entry = {"path": path, "uid": os.getuid(), "gid": os.getgid(), "mode": "0640"}
+limit = 1024 * 1024
+data = b"a" * limit
+with open(full, "wb") as handle:
+    handle.write(data)
+os.chmod(full, 0o640)
+reads = []
+limits = []
+real = upgrade.read_open_file
+
+def wrapped(fd, shown, lim):
+    limits.append(lim)
+    result = real(fd, shown, lim)
+    reads.append(len(result[0]))
+    return result
+
+upgrade.read_open_file = wrapped
+exact = upgrade.holds_copy(entry, data)
+exact_result = {"result": exact, "read": reads[:], "limit": limits[:]}
+reads.clear()
+limits.clear()
+with open(full, "wb") as handle:
+    handle.write(data + b"b")
+os.chmod(full, 0o640)
+over = upgrade.holds_copy(entry, data)
+over_result = {"result": over, "read": reads[:], "limit": limits[:]}
+print(json.dumps({"exact": exact_result, "over": over_result}))
+`
+
+const serviceUpgradeRulesKnownFailedSyncScript = `
+import importlib.util, json, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+upgrade = importlib.util.module_from_spec(spec)
+sys.modules["upgrade"] = upgrade
+spec.loader.exec_module(upgrade)
+upgrade.choose_service("ars")
+report = {"failed_sync": "earlier"}
+steps = []
+result = upgrade.hold_after_failed_sync(report, steps)
+print(json.dumps({"result": result, "report": report, "steps": steps}))
+`
+
+const serviceUpgradeRulesFilesBackNoRestartScript = `
+import importlib.util, json, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+upgrade = importlib.util.module_from_spec(spec)
+sys.modules["upgrade"] = upgrade
+spec.loader.exec_module(upgrade)
+upgrade.choose_service("egs")
+upgrade.set_host_root(sys.argv[2])
+upgrade.restore_files = lambda report, steps, entries: (True, False)
+upgrade.failed_sync = lambda kept=None: None
+upgrade.view_problems = lambda *args, **kwargs: []
+report = {}
+error = ""
+try:
+    upgrade.restore(report, {}, [], [], [])
+except Exception as exc:
+    error = type(exc).__name__ + ": " + str(exc)
+print(json.dumps({"error": error, "report": report, "host_files": os.listdir(sys.argv[2])}))
+`
+
+const serviceUpgradeRulesEmptyBackupNameScript = `
+import argparse, importlib.util, json, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+upgrade = importlib.util.module_from_spec(spec)
+sys.modules["upgrade"] = upgrade
+spec.loader.exec_module(upgrade)
+upgrade.choose_service("ars")
+upgrade.host = lambda path: "/"
+
+def reached():
+    raise upgrade.Refusal("REACHED_LOCK")
+
+upgrade.take_user_identity_lock = reached
+error = ""
+try:
+    upgrade.cmd_rollback(argparse.Namespace(backup_dir="/"))
+except upgrade.Refusal as exc:
+    error = str(exc)
+print(json.dumps({"error": error}))
+`
+
+func serviceUpgradeRulesRunPython(t *testing.T, script string, args ...string) []byte {
+	t.Helper()
+	cmdArgs := append([]string{"-I", "-B", "-c", script, repoPath(upgradeServicePython)}, args...)
+	cmd := exec.Command("python3", cmdArgs...)
+	cmd.Dir = t.TempDir()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("python script: %v\n%s", err, out)
+	}
+	return out
+}
+
+func TestServiceUpgradeRulesMarkerInStorageRootStopsRollback(t *testing.T) {
+	t.Parallel()
+	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h.upgrade()
+	dir := h.onlyBackup()
+	h.put(arsBlobMarker, syncMarker(thisBoot))
+	before := h.tree()
+	_, stderr, code := h.rollback(dir)
+	want := markerProblem(arsBlobMarker) + ": reboot the host first; nothing was changed"
+	if code != 1 || !strings.Contains(stderr, want) {
+		t.Fatalf("rollback: exit %d\n%s", code, stderr)
+	}
+	requireSameTree(t, "a refused rollback", before, h.tree())
+}
+
+func TestServiceUpgradeRulesHoldsCopyRequiresAbsentFileWhenNoCopy(t *testing.T) {
+	t.Parallel()
+	out := serviceUpgradeRulesRunPython(t, serviceUpgradeRulesHoldsNoCopyScript, t.TempDir())
+	var got struct {
+		Absent  bool
+		Present bool
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("holds_copy output %q: %v", out, err)
+	}
+	if !got.Absent || got.Present {
+		t.Fatalf("holds_copy without a copy: absent %v, present %v; want true, false", got.Absent, got.Present)
+	}
+}
+
+func TestServiceUpgradeRulesHoldsCopyReadsUpToLimit(t *testing.T) {
+	t.Parallel()
+	out := serviceUpgradeRulesRunPython(t, serviceUpgradeRulesHoldsLimitScript, t.TempDir())
+	var got struct {
+		Exact struct {
+			Result bool
+			Read   []int
+			Limit  []int
+		}
+		Over struct {
+			Result bool
+			Read   []int
+			Limit  []int
+		}
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("holds_copy output %q: %v", out, err)
+	}
+	limit := 1024 * 1024
+	if !got.Exact.Result || !reflect.DeepEqual(got.Exact.Read, []int{limit}) ||
+		!reflect.DeepEqual(got.Exact.Limit, []int{limit}) {
+		t.Fatalf("holds_copy at the limit: %+v, want result true, read [%d], limit [%d]", got.Exact, limit, limit)
+	}
+	if got.Over.Result || len(got.Over.Read) != 0 || !reflect.DeepEqual(got.Over.Limit, []int{limit}) {
+		t.Fatalf("holds_copy over the limit: %+v, want result false, nothing read, limit [%d]", got.Over, limit)
+	}
+}
+
+func TestServiceUpgradeRulesKnownFailedSyncNeedsNoHold(t *testing.T) {
+	t.Parallel()
+	out := serviceUpgradeRulesRunPython(t, serviceUpgradeRulesKnownFailedSyncScript)
+	var got struct {
+		Result bool
+		Report map[string]any
+		Steps  []any
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("hold_after_failed_sync output %q: %v", out, err)
+	}
+	if !got.Result || got.Report["failed_sync"] != "earlier" || len(got.Steps) != 0 {
+		t.Fatalf("hold_after_failed_sync on a known failed sync: %+v, want true and no changes", got)
+	}
+}
+
+func TestServiceUpgradeRulesRestoreFailureWhenFilesBackButNotRestartable(t *testing.T) {
+	t.Parallel()
+	out := serviceUpgradeRulesRunPython(t, serviceUpgradeRulesFilesBackNoRestartScript, t.TempDir())
+	var got struct {
+		Error    string
+		Report   map[string]any
+		HostFile []string `json:"host_files"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("restore output %q: %v", out, err)
+	}
+	if got.Error != "" || got.Report["result"] != "rollback_failed" ||
+		got.Report["rollback_failure"] != "egs was not restarted" || len(got.HostFile) != 0 {
+		t.Fatalf("restore with files back and no restart: %+v, want rollback_failed and egs was not restarted", got)
+	}
+}
+
+func TestServiceUpgradeRulesRollbackRefusesEmptyBackupName(t *testing.T) {
+	t.Parallel()
+	out := serviceUpgradeRulesRunPython(t, serviceUpgradeRulesEmptyBackupNameScript)
+	var got struct {
+		Error string
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("cmd_rollback output %q: %v", out, err)
+	}
+	want := "/ is not a folder directly under /var/backups/execution-substrate-ars-upgrade"
+	t.Logf("empty backup name refusal: %s", got.Error)
+	if got.Error != want {
+		t.Fatalf("cmd_rollback with empty backup name refused with %q, want %q", got.Error, want)
+	}
+}
