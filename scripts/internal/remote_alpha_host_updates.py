@@ -333,8 +333,8 @@ def shown(path):
 def take_back(path):
     """Make a folder and everything in it root's, with no write for anyone
     else and no ACL. A file is written new, so that a handle someone opened
-    before does not reach it. Anything else goes: what a link leads to can
-    still be someone else's."""
+    before does not reach it. Anything else goes: the setup makes only files
+    and folders there."""
     st = os.lstat(host(path))
     mode = stat.S_IMODE(st.st_mode) & 0o755
     if stat.S_ISDIR(st.st_mode):
@@ -368,7 +368,7 @@ def below(path):
 def odd_entry(top, use, everything=False):
     """What is wrong when something else than a folder is where one belongs
     or, with everything, something else than files and folders is in it; None
-    if all is well. Root would follow a link there to what may be anyone's."""
+    if all is well."""
     for path in below(top) if everything else (top,):
         mode = os.lstat(host(path)).st_mode if os.path.lexists(host(path)) else stat.S_IFDIR
         if path == top and not stat.S_ISDIR(mode):
@@ -592,6 +592,7 @@ def bring_back(reason, es, *names):
         start_es(es)
     except Failed as exc:
         problems.append(str(exc))
+    problems = problems or [f"{name} did not keep running" for name in names if not active(name)]
     if problems:
         raise NotBack("; then ".join([str(reason), *problems]))
     if earlier := unfinished_work()["earlier"]:
@@ -869,6 +870,8 @@ def restore_nomad(backup, manifest, es):
             start_es()
         except Failed as exc:
             problems.append(str(exc))
+        if not active("nomad"):
+            problems.append("Nomad did not keep running")
     return problems
 
 

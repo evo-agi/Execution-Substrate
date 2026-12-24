@@ -9408,9 +9408,10 @@ before it stops ES, it removes the unfinished backup and starts what it
 stopped. If anything fails after step 2, it puts the old Nomad back from the backup and
 says so. If that fails too, the output names the `rollback-nomad` command that
 repeats it, and no later upgrade starts before it has succeeded. Once the old
-Nomad runs again, it is back: if ES's jobs still cannot be placed on it, or ES
-is not ready, ES is started all the same, the command fails and says what is
-wrong, and repeating the rollback would not help.
+Nomad runs again, it is back: if ES's jobs still cannot be placed on it, ES is
+not ready, or Nomad ends while ES starts, ES is started all the same, the
+command fails and says what is wrong, and repeating the rollback would not
+help.
 
 A rollback first compares the backup with its manifest, and refuses a damaged
 one before it stops anything. It refuses, as the upgrade does, when Nomad's

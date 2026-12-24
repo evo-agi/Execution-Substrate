@@ -261,6 +261,9 @@ for number in range(1, total + 1):
         unnamed = [name for name in down(work) if f"this run stopped {name}: it is inactive" not in output and code]
         if before and unnamed or down(work) and not code:
             problems.append(f"it does not say that {unnamed or down(work)} is down")
+        left = [name for name in files(work) if name.endswith(tool.NEW)]
+        if left:
+            problems.append(f"the failed step leaves {left}")
     checked, report, _ = run(work, 0, "check")
     if checked not in (0, 1) or "host updates: " in report or "update window" not in report:
         problems.append("check does not get to its end: " + report)

@@ -160,6 +160,7 @@ case $name in
     [[ "$1 $2 $3" == "-I -B "* ]] || expects "-I -B TOOL..."
     log "nomad_acl $4"
     printf '%s\n' "$*" >>"$fake/nomad_acl-$4"
+    [[ ! -e "$fake/nomad_acl-says" ]] || cat "$fake/nomad_acl-says"
     ends "nomad_acl-$4" ;;
   *) echo "unknown command $name"; exit 99 ;;
 esac
@@ -822,6 +823,7 @@ func TestHostUpdatesUpgradeRefusesBeforeItChangesAnything(t *testing.T) {
 		}, "apt or dpkg is at work on this host, most likely the daily update; run this again once it has finished (fuser -v " + dpkgLock, updatesHostProof},
 		{"an upgrade was cut off", func(h *updatesHost) {
 			h.write(nomadBackups+"/20260101T000000Z-2.0.0-to-2.1.1/manifest.json", "{}", 0o600)
+			_ = os.Remove(h.path("/usr/bin/nomad")) // the unit's program can be gone then
 		}, "an earlier upgrade was cut off; run rollback-nomad --backup-dir " + nomadBackups + "/20260101T000000Z-2.0.0-to-2.1.1", nil},
 		{"the download fails", func(h *updatesHost) { h.write("/fake/fails/curl", "no route", 0o644) },
 			"nothing was changed: /usr/bin/bash -euo pipefail failed: no route\n", []string{"nomad_acl placement", "nomad_acl check", nomadArchive}},
@@ -1120,7 +1122,45 @@ func TestHostUpdatesFailedUpgradePutsNomadBack(t *testing.T) {
 			if result := h.read(h.backup() + "/result"); !strings.HasPrefix(result, "put back: ") || !strings.Contains(result, test.want) {
 				t.Fatalf("result %q", result)
 			}
+			if h.exists(h.backup() + "/new") {
+				t.Fatal("the release that did not pass still takes room on the disk")
+			}
 		})
+	}
+}
+
+// A Nomad that ends while ES starts has not passed, and an old one that does
+// so is no complete rollback. The next window has the note to go by.
+func TestHostUpdatesNoticesThatNomadEndsWhileESStarts(t *testing.T) {
+	t.Parallel()
+	h := newUpdatesHost(t)
+	h.write("/fake/on/start-es.service", "#!/bin/bash\necho failed >'"+h.path("/fake/units/nomad.service/ActiveState")+"'\n", 0o755)
+	const ends = "Nomad 2.0.0 is back; Nomad did not keep running\nhost updates: this run stopped es: it runs again and is ready\n"
+	output, code, _ := h.run("upgrade-nomad")
+	wantHostUpdates(t, output, code, 1, "the upgrade failed: Nomad did not keep running\n", "failed: Nomad 2.1.1 did not pass, and "+ends+
+		"host updates: this run stopped nomad: it is failed; start it with: sudo systemctl start nomad\n")
+	output, code, _ = h.run("rollback-nomad", "--backup-dir", h.backup())
+	wantHostUpdates(t, output, code, 1, "failed: "+ends)
+	output, code, _ = h.run("run-window")
+	wantHostUpdates(t, output, code, 1, "finished the rollback-nomad of ", ", but nomad is failed; start it with: ")
+	if !h.exists(unfinishedNote) {
+		t.Fatal("the note is gone")
+	}
+	_ = os.Remove(h.path("/fake/on/start-es.service"))
+	output, code, _ = h.run("run-window")
+	wantHostUpdates(t, output, code, 0, "finished the rollback-nomad of ")
+	if h.exists(unfinishedNote) {
+		t.Fatal("the note is still there")
+	}
+
+	// The same for an upgrade that ends before it changes anything.
+	h = newUpdatesHost(t)
+	h.write("/fake/on/start-es.service", "#!/bin/bash\necho failed >'"+h.path("/fake/units/nomad.service/ActiveState")+"'\n", 0o755)
+	h.write("/fake/on/stop-nomad.service", "#!/bin/bash\necho deactivating >'"+h.path("/fake/units/nomad.service/ActiveState")+"'\n", 0o755)
+	output, code, _ = h.run("upgrade-nomad")
+	wantHostUpdates(t, output, code, 1, "refused, nothing was changed but the services below: nomad did not stop; then nomad did not keep running\n")
+	if !h.exists(unfinishedNote) {
+		t.Fatal("the note is gone")
 	}
 }
 
@@ -1395,7 +1435,7 @@ def B():
     found = os.listdir(tool.host(tool.BACKUPS)) if os.path.isdir(tool.host(tool.BACKUPS)) else []
     return "B/" + found[0] if found else "B"
 watch(os, "sync", lambda: "sync")
-watch(os, "fsync", lambda fd: "fsync " + short(os.readlink("/proc/self/fd/%d" % fd) if os.path.isdir("/proc/self/fd") else "?"))
+watch(os, "fsync", lambda fd: "fsync " + short(os.readlink("/proc/self/fd/%d" % fd) if os.path.isdir("/proc/self/fd") else "?") + (" before its data" if os.fstat(fd).st_size == 0 else ""))
 watch(os, "rename", lambda source, target: "rename " + short(target))
 watch(os, "unlink", lambda path: "unlink " + short(path))
 watch(tool, "copy", lambda source, target: "copy " + short(target))
@@ -1441,7 +1481,9 @@ sys.exit(code)
 	if output, err = rollback.CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, output)
 	}
-	inOrder(string(output), "systemctl stop es", "unlink B/result\n", "fsync B\n", "systemctl stop nomad", "copy /opt/nomad/data/server\n", "systemctl start es\n", "sync\n", "rename B/result\n")
+	inOrder(string(output), "systemctl stop es", "unlink B/result\n", "fsync B\n", "systemctl stop nomad", "copy /opt/nomad/data/server\n",
+		"rename /usr/bin/nomad\n", "rename /usr/lib/systemd/system/nomad.service\n", "unlink /etc/systemd/system/nomad.service\n", "unlink /usr/local/bin/nomad\n",
+		"systemctl start es\n", "sync\n", "rename B/result\n")
 }
 
 // ES is pinned to Nomad's certificate, so a rollback leaves the TLS files of
@@ -1491,23 +1533,23 @@ func TestHostUpdatesRollbackNamesWhatWasAdded(t *testing.T) {
 	}
 }
 
-// Root follows a link in Nomad's configuration to what may be anyone's. A
-// rollback refuses one that it finds, whoever owns it, and changes nothing. One
-// that comes later, while the folder may still be another account's, goes.
+// Nomad's configuration holds files and folders only, as the setup made it. A
+// rollback refuses anything else that it finds, as the upgrade does, and
+// changes nothing. What comes there later goes.
 func TestHostUpdatesTakesNoLinkInNomadsFolders(t *testing.T) {
 	t.Parallel()
 	h := newUpdatesHost(t)
 	if output, code, _ := h.run("upgrade-nomad"); code != 0 {
 		t.Fatal(output)
 	}
-	h.write("/home/someone/z.hcl", "name = \"theirs\"\n", 0o666)
+	h.write("/home/alice/z.hcl", "name = \"theirs\"\n", 0o666)
 	for _, test := range []struct{ link, want string }{
 		{"/etc/nomad.d/z.hcl", "/etc/nomad.d/z.hcl is not a file or a folder, and Nomad uses it as root; remove it, or put a file there\n"},
 		{"/opt/nomad/data", "/opt/nomad/data is not a folder, and Nomad uses it as root; put a folder there\n"},
 		{"/opt/nomad/data/client", "/opt/nomad/data/client is not a folder, and Nomad uses it as root; put a folder there\n"},
 	} {
 		_ = os.Rename(h.path(test.link), h.path("/away"))
-		if err := os.Symlink(h.path("/home/someone/z.hcl"), h.path(test.link)); err != nil {
+		if err := os.Symlink(h.path("/home/alice/z.hcl"), h.path(test.link)); err != nil {
 			t.Fatal(err)
 		}
 		output, code, log := h.run("rollback-nomad", "--backup-dir", h.backup())
@@ -1518,24 +1560,24 @@ func TestHostUpdatesTakesNoLinkInNomadsFolders(t *testing.T) {
 	}
 
 	h = newUpdatesHost(t)
-	h.write("/home/someone/z.hcl", "name = \"theirs\"\n", 0o666)
-	h.write("/fake/on/stop-nomad.service", "#!/bin/bash\nln -s '"+h.path("/home/someone/z.hcl")+"' '"+h.path("/etc/nomad.d/z.hcl")+"'\nmkfifo '"+h.path("/etc/nomad.d/tls/pipe")+"'\n", 0o755)
+	h.write("/home/alice/z.hcl", "name = \"theirs\"\n", 0o666)
+	h.write("/fake/on/stop-nomad.service", "#!/bin/bash\nln -s '"+h.path("/home/alice/z.hcl")+"' '"+h.path("/etc/nomad.d/z.hcl")+"'\nmkfifo '"+h.path("/etc/nomad.d/tls/pipe")+"'\n", 0o755)
 	output, code, _ := h.run("upgrade-nomad")
 	wantHostUpdates(t, output, code, 0, "\n/etc/nomad.d/tls/pipe is not a file or a folder, and Nomad uses it as root; it is removed\n",
 		"\n/etc/nomad.d/z.hcl is not a file or a folder, and Nomad uses it as root; it is removed\n")
-	if h.exists("/etc/nomad.d/z.hcl") || h.exists("/etc/nomad.d/tls/pipe") || h.read("/home/someone/z.hcl") != "name = \"theirs\"\n" {
+	if h.exists("/etc/nomad.d/z.hcl") || h.exists("/etc/nomad.d/tls/pipe") || h.read("/home/alice/z.hcl") != "name = \"theirs\"\n" {
 		t.Fatal("the link or the pipe is still there, or the upgrade wrote through the link")
 	}
 
 	// The data folder, swapped for a link: what it leads to stays as it is.
 	h = newUpdatesHost(t)
-	if err := os.Mkdir(h.path("/home/"), 0o755); err != nil {
+	if err := os.MkdirAll(h.path("/home/alice"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	h.write("/fake/on/dpkg", "#!/bin/bash\nmkdir -m 755 '"+h.path("/home/theirs")+"'\nmv '"+h.path("/opt/nomad/data")+"' '"+h.path("/home/away")+"'\nln -s '"+h.path("/home/theirs")+"' '"+h.path("/opt/nomad/data")+"'\n", 0o755)
+	h.write("/fake/on/dpkg", "#!/bin/bash\nmkdir -m 755 '"+h.path("/home/alice/theirs")+"'\nmv '"+h.path("/opt/nomad/data")+"' '"+h.path("/home/alice/away")+"'\nln -s '"+h.path("/home/alice/theirs")+"' '"+h.path("/opt/nomad/data")+"'\n", 0o755)
 	output, code, _ = h.run("upgrade-nomad")
 	wantHostUpdates(t, output, code, 1, "the upgrade failed: ", "back failed: ")
-	if info, err := os.Stat(h.path("/home/theirs")); err != nil || info.Mode().Perm() != 0o755 {
+	if info, err := os.Stat(h.path("/home/alice/theirs")); err != nil || info.Mode().Perm() != 0o755 {
 		t.Fatalf("the upgrade changed what the link leads to: %v %v", info, err)
 	}
 }
@@ -1547,13 +1589,15 @@ func TestHostUpdatesRollbackClearsWhatAKilledRunLeft(t *testing.T) {
 	for name, leave := range map[string]func(path string) error{
 		"a file":   func(path string) error { return os.WriteFile(path, []byte("half"), 0o600) },
 		"a folder": func(path string) error { return os.MkdirAll(filepath.Join(path, "sub"), 0o755) },
-		"a link":   func(path string) error { return os.Symlink("/nonexistent", path) },
+		"a link":   func(path string) error { return os.Symlink(t.TempDir(), path) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			h := newUpdatesHost(t)
 			before := h.files()
-			if output, code, _ := h.run("upgrade-nomad"); code != 0 {
+			// The backup has this one.
+			h.write("/etc/nomad.d/nomad.env.execution-substrate-new", "half", 0o600)
+			if output, code, _ := h.run("upgrade-nomad"); code != 0 || h.exists("/etc/nomad.d/nomad.env.execution-substrate-new") {
 				t.Fatal(output)
 			}
 			paths := []string{"/etc/nomad.d/nomad.hcl", "/etc/nomad.d/gone.hcl", "/etc/nomad.d/tls/server-key.pem", "/usr/bin/nomad", "/usr/local/bin/nomad",
@@ -1567,6 +1611,15 @@ func TestHostUpdatesRollbackClearsWhatAKilledRunLeft(t *testing.T) {
 				if err := leave(h.path(path) + ".execution-substrate-new"); err != nil {
 					t.Fatal(err)
 				}
+			}
+			// Half a program can have the size and the time of the whole one.
+			h.write("/usr/bin/nomad", strings.Repeat("x", len(updatesHostNomad("2.0.0"))), 0o755)
+			whole, err := os.Stat(h.path(h.backup() + "/nomad"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(h.path("/usr/bin/nomad"), whole.ModTime(), whole.ModTime()); err != nil {
+				t.Fatal(err)
 			}
 			output, code, _ := h.run("rollback-nomad", "--backup-dir", h.backup())
 			wantHostUpdates(t, output, code, 0, "the rollback is complete")
@@ -2280,6 +2333,7 @@ func TestHostUpdatesWindowKnowsHowESRan(t *testing.T) {
 	}{
 		{"it ran and was not ready, and is down and then ready", "running", "inactive", "true", "restarted docker, restarted es\n", 0},
 		{"it ran and was not ready, and is not", "running", "inactive", "false", `failed: ES is not ready: {"status": "healthy", "ready": false} 200 (after 1 s)`, 1},
+		{"it did not run, and runs now but is not ready", "", "active", "false", `failed: ES is not ready: {"status": "healthy", "ready": false} 200 (after 1 s)`, 1},
 		{"it was ready, and is not", "ready", "active", "false", `failed: ES is not ready: {"status": "healthy", "ready": false} 200 (after 1 s)`, 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -2298,6 +2352,19 @@ func TestHostUpdatesWindowKnowsHowESRan(t *testing.T) {
 	}
 }
 
+// An upgrade that finds ES down also knows from the note that it was ready, so
+// ES must be ready again.
+func TestHostUpdatesUpgradeKnowsHowESRan(t *testing.T) {
+	t.Parallel()
+	h := newUpdatesHost(t)
+	h.write(unfinishedNote, `{"command": "run-window", "since": "2026-12-27T04:00:00-05:00", "es": "ready", "running": []}`, 0o600)
+	h.write("/fake/units/es.service/ActiveState", "inactive\n", 0o644)
+	h.write("/fake/health", `{"status": "healthy", "ready": false}`, 0o644)
+	output, code, _ := h.runBriefly("upgrade-nomad")
+	wantHostUpdates(t, output, code, 1, `the upgrade failed: ES is not ready: {"status": "healthy", "ready": false} 200 (after 1 s)`,
+		"failed: Nomad 2.1.1 did not pass, and Nomad 2.0.0 is back; ES is not ready: ")
+}
+
 // Stopping ES undoes itself when a run began in the meantime. The window does
 // not wait for ES a second time then, but it starts an ES that an earlier run
 // left down also when it never came to stopping it.
@@ -2313,9 +2380,9 @@ func TestHostUpdatesWindowMeetsALateRun(t *testing.T) {
 	h.wantLog(log, "systemctl start docker", "systemctl stop es", "systemctl start es")
 
 	// ES comes back, so this window has undone what it did. What the one
-	// before it left to do is still to do.
+	// before it left to do is still to do. That one knew what was left before it.
 	h = newUpdatesHost(t)
-	h.write(unfinishedNote, note, 0o600)
+	h.write(unfinishedNote, strings.TrimSuffix(note, "}")+`, "earlier": {"command": "upgrade-nomad"}}`, 0o600)
 	h.replaced("docker", "10", replacedLibrary, "/usr/bin/dockerd")
 	h.write("/fake/on/stop-es.service", "#!/bin/bash\necho '[{\"Names\": [\"/run-late\"]}]' >'"+h.path("/fake/containers")+"'\n", 0o755)
 	output, code, log = h.run("run-window")
@@ -2364,7 +2431,9 @@ func TestHostUpdatesCheck(t *testing.T) {
 		want    string // the end of the one line that is not the well host's, or its start up to a space, or ""
 		good    bool
 	}{
-		{"all is well", func(*updatesHost) {}, "", true},
+		{"all is well", func(h *updatesHost) {
+			h.write("/fake/nomad_acl-says", "nomad placement: ok (host-mode network)\n", 0o644)
+		}, "\nok         nomad placement: ok (host-mode network)", true},
 		{"another Nomad", func(h *updatesHost) { h.write("/usr/local/bin/nomad", updatesHostNomad("2.1.0"), 0o755) },
 			"attention  Nomad 2.1.0 (/usr/local/bin/nomad); upgrade-nomad moves it to the pinned 2.1.1", false},
 		{"another unit file", func(h *updatesHost) {
@@ -2388,6 +2457,11 @@ func TestHostUpdatesCheck(t *testing.T) {
 			"attention  docker is inactive; start it with: sudo systemctl start docker", false},
 		{"containerd is down", func(h *updatesHost) { h.write("/fake/units/containerd.service/ActiveState", "failed\n", 0o644) },
 			"attention  containerd is failed; start it with: sudo systemctl start containerd", false},
+		{"the host has no Nomad", func(h *updatesHost) {
+			for _, name := range []string{"/fake/units/nomad.service", "/fake/loaded", "/etc/systemd/system/nomad.service"} {
+				_ = os.RemoveAll(h.path(name))
+			}
+		}, "attention  this host has no nomad.service", false},
 		{"the host has no containerd", func(h *updatesHost) { _ = os.RemoveAll(h.path("/fake/units/containerd.service")) },
 			"attention  this host has no containerd.service", false},
 		{"ES starts again and again", func(h *updatesHost) { h.write("/fake/units/es.service/ActiveState", "activating\n", 0o644) },
@@ -2470,7 +2544,7 @@ func TestHostUpdatesCheck(t *testing.T) {
 			before := h.files()
 			output, code, log := h.run("check")
 			// A plan is only a question. A Nomad that is down is not asked.
-			if strings.HasPrefix(test.want, "attention  nomad is failed") || strings.Contains(test.want, "no Nomad token") {
+			if strings.HasPrefix(test.want, "attention  nomad is failed") || strings.Contains(test.want, "no Nomad token") || strings.Contains(test.want, "no nomad.service") {
 				h.wantLog(log)
 			} else {
 				h.wantLog(log, "nomad_acl placement")
