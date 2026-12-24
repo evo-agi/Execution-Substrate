@@ -1442,7 +1442,7 @@ func TestLifecycleRoutesHandAdmissionTheCallerOfTheConnection(t *testing.T) {
 
 func TestHealthReportsReadinessFromStartedTrustAndRegistry(t *testing.T) {
 	yes, no := func() bool { return true }, func() bool { return false }
-	healthy := admission.HealthSnapshot{TrustModelLoaded: true, ArtifactRegistryHealthy: true}
+	healthy := admission.HealthSnapshot{TrustModelLoaded: true, ArtifactRegistryHealthy: true, DecisionRecordAvailable: true}
 	for _, tt := range []struct {
 		name, wantStatus, wantStarted, wantTrust, wantRegistry string
 		isStarted                                              func() bool
@@ -1451,8 +1451,8 @@ func TestHealthReportsReadinessFromStartedTrustAndRegistry(t *testing.T) {
 	}{
 		{"ready", "healthy", "started", "loaded", "healthy", yes, healthy, true},
 		{"not started", "unhealthy", "not_started", "loaded", "healthy", no, healthy, false},
-		{"trust missing", "unhealthy", "started", "missing", "healthy", yes, admission.HealthSnapshot{ArtifactRegistryHealthy: true}, false},
-		{"registry unhealthy", "unhealthy", "started", "loaded", "unhealthy", yes, admission.HealthSnapshot{TrustModelLoaded: true}, false},
+		{"trust missing", "unhealthy", "started", "missing", "healthy", yes, admission.HealthSnapshot{ArtifactRegistryHealthy: true, DecisionRecordAvailable: true}, false},
+		{"registry unhealthy", "unhealthy", "started", "loaded", "unhealthy", yes, admission.HealthSnapshot{TrustModelLoaded: true, DecisionRecordAvailable: true}, false},
 		{"no starter probe", "unhealthy", "not_started", "loaded", "healthy", nil, healthy, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1469,7 +1469,7 @@ func TestHealthReportsReadinessFromStartedTrustAndRegistry(t *testing.T) {
 				"status": tt.wantStatus, "ready": tt.wantReady, "service": "execution",
 				"additional_properties": map[string]any{
 					"dependencies": map[string]any{"artifact_registry": tt.wantRegistry},
-					"readiness":    map[string]any{"server_started": tt.wantStarted, "trust_model": tt.wantTrust},
+					"readiness":    map[string]any{"server_started": tt.wantStarted, "trust_model": tt.wantTrust, "decision_record": "available"},
 				},
 			}
 			if !reflect.DeepEqual(got, want) {
@@ -1526,7 +1526,7 @@ func TestNewServerCopiesNamespaceIssuerList(t *testing.T) {
 
 func TestNewServerUsesLiveServiceAndStartedProbe(t *testing.T) {
 	started := false
-	service := &fakeLifecycleService{healthSnapshot: admission.HealthSnapshot{TrustModelLoaded: true, ArtifactRegistryHealthy: true}}
+	service := &fakeLifecycleService{healthSnapshot: admission.HealthSnapshot{TrustModelLoaded: true, ArtifactRegistryHealthy: true, DecisionRecordAvailable: true}}
 	server := NewServer(service, "bootstrap-ca", []string{"operator/local"}, func() bool { return started })
 	health := func() (string, bool) {
 		t.Helper()
@@ -1545,7 +1545,7 @@ func TestNewServerUsesLiveServiceAndStartedProbe(t *testing.T) {
 	if status, ready := health(); status != "healthy" || !ready {
 		t.Fatalf("health after start = %q %t, want healthy true", status, ready)
 	}
-	service.healthSnapshot = admission.HealthSnapshot{TrustModelLoaded: true}
+	service.healthSnapshot = admission.HealthSnapshot{TrustModelLoaded: true, DecisionRecordAvailable: true}
 	if status, ready := health(); status != "unhealthy" || ready {
 		t.Fatalf("health after service change = %q %t, want unhealthy false", status, ready)
 	}
