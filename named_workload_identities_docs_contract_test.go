@@ -49,7 +49,7 @@ var namedWorkloadIdentitiesText = []string{
 	"- While SPIRE is off it issues no identity to anyone. So once the last one it issued has expired, nothing can log in with the Vault role that all runs shared.",
 	"- The shared SPIRE entry stays in SPIRE's data and the role in Vault's. The ES upgrade's rollback can bring an older ES back much later. Every run of that ES needs the entry, and a run that reads a secret from Vault needs the role.",
 	"- The setup of the services' Vault starts Vault from empty (section 5), which ends the role: from then on a run of an older ES can no longer read a secret from Vault. WI-3g starts SPIRE from empty, which ends the entry. So neither reaches a host with named identities.",
-	"- Switched on again, SPIRE gives the shared identity only to a process of root on the host that can open the SPIRE agent's socket. No run has that socket.",
+	"- Switched on again, SPIRE gives an identity to each process on the host that an entry in its data selects and that can open the SPIRE agent's socket. The shared entry selects the processes of root. No run has that socket.",
 	"- The scripts that set up and check the shared Vault role leave in a change of their own.",
 	"After that change, a test proves that the setup scripts leave no SPIRE entry that selects a workload by user or group alone.",
 	"## 4. How SPIRE tells runs apart",

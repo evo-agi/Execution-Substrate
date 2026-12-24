@@ -1909,8 +1909,8 @@ func TestAGSUpgradeTakesTheUserIdentityLock(t *testing.T) {
 	checker := buildConfigCheck(t, "agsconfigcheck")
 	busy := "another apply or rollback of this upgrade, a run of the user identity helper " +
 		"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), " +
-		"of the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh) or of the recovery " +
-		"reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds " +
+		"of the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh), of the recovery " +
+		"reissue or of the SPIRE switch (scripts/remote_alpha_identity_services.sh), or a shell opened at step 6 of the user identity runbook (Network access), holds " +
 		"/run/execution-substrate-remote-alpha-user-identity.lock; nothing was changed."
 
 	for _, how := range []struct {
@@ -2003,7 +2003,7 @@ func TestAGSUpgradeTakesTheUserIdentityLock(t *testing.T) {
 		h.write(agsUpgradeLock, nil, 0o644)
 		before := h.tree()
 		_, stderr, code := h.run("apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
-		if code != 1 || !strings.Contains(stderr, "can be opened by other accounts (mode 0644), and any of them could hold it and keep this upgrade, the user identity helper, the ES upgrade, the signing key rotation and the recovery reissue out") {
+		if code != 1 || !strings.Contains(stderr, "can be opened by other accounts (mode 0644), and any of them could hold it and keep this upgrade, the user identity helper, the ES upgrade, the signing key rotation, the recovery reissue and the SPIRE switch out") {
 			t.Fatalf("apply: exit %d\n%s", code, stderr)
 		}
 		requireSameTree(t, "a refused apply", before, h.tree())

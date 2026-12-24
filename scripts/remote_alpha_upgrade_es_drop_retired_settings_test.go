@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 const (
@@ -49,6 +50,7 @@ func dropSettingsHost(t *testing.T, config string) *upgradeHost {
 		t.Fatal(err)
 	}
 	h.mkdir("run", 0o755)
+	h.mkdir("proc", 0o755)
 	h.mkdir("var/backups", 0o755)
 	h.write(dropSettingsESConfig, config, 0o640)
 	return h
@@ -268,13 +270,15 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsBackupNeedsSPIRE(t *testing.T) {
 	old := jsonText(t, doc)
 	h := dropSettingsHost(t, old)
 	backupDir := dropSettings(t, h).BackupDir
-	h.identityService("spire-server", "loaded", "inactive", "disabled")
+	h.spireOff()
 	before := h.snapshot()
 	if _, stderr, code := h.run("restore", "--backup-dir", backupDir); code != 1 || !strings.Contains(stderr, "run sudo scripts/remote_alpha_identity_services.sh on --apply first; nothing was changed") {
-		t.Fatalf("restore with the SPIRE server switched off: exit %d: %s", code, stderr)
+		t.Fatalf("restore with SPIRE switched off: exit %d: %s", code, stderr)
 	}
 	assertRestored(t, before, h.snapshot())
-	h.identityService("spire-server", "loaded", "active", "enabled")
+	for _, unit := range identityServicesUnits {
+		h.spireUnit(unit, "loaded", "active", "enabled")
+	}
 	if _, stderr, code := h.run("restore", "--backup-dir", backupDir); code != 0 {
 		t.Fatalf("restore with SPIRE on: exit %d: %s", code, stderr)
 	}
@@ -285,7 +289,7 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsBackupNeedsSPIRE(t *testing.T) {
 
 // The backup is as old as the command. Once the owner has changed es.json since,
 // restore refuses it: a network grant taken out would quietly be back. A file
-// that only looks different, or is gone, holds no change to lose.
+// that only looks different holds no change to lose; one that is gone may have.
 func TestRemoteAlphaUpgradeESDropRetiredSettingsBackupUndoesNoLaterChange(t *testing.T) {
 	// config is what the command makes of es.json, with one later change. It
 	// allows no user: a user name taken out has a refusal of its own.
@@ -314,7 +318,7 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsBackupUndoesNoLaterChange(t *tes
 		{"with other white space", compact.String(), false},
 		{"with the keys in another order", strings.TrimSuffix(strings.Replace(made, "\n  \"a_switch\": true,", "", 1), "\n}\n") + ",\n  \"a_switch\": true\n}\n", false},
 		{"already put back", old, false},
-		{"gone", "", false},
+		{"gone", "", true},
 		{"a grant taken out", config(func(doc map[string]any) {
 			doc["admission_policy"].(map[string]any)["workload_grants"].(map[string]any)["rules"] = []any{}
 		}), true},
@@ -338,7 +342,7 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsBackupUndoesNoLaterChange(t *tes
 			if c.refused {
 				// This refusal comes before the one for SPIRE, so that nobody
 				// switches SPIRE on for a restore that then does not run.
-				h.identityService("spire-server", "loaded", "inactive", "disabled")
+				h.spireOff()
 			}
 			before := h.snapshot()
 			_, stderr, code := h.run("restore", "--backup-dir", backupDir)
@@ -351,14 +355,102 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsBackupUndoesNoLaterChange(t *tes
 				}
 				return
 			}
-			want := "/etc/execution-substrate/es.json has changed since drop-retired-settings made this backup, and the old file would undo that, such as a network grant taken out since; nothing was changed. " +
-				"Only to go back to the ES from before that command: make the same change in a copy of " + filepath.Join(backupDir, "files", "00-es.json") + " and install the copy by hand"
+			want := "/etc/execution-substrate/es.json is gone or has changed since drop-retired-settings made this backup, and the old file could undo a change, such as a network grant taken out; nothing was changed. " +
+				"Only to go back to the ES from before that command: switch SPIRE on (sudo scripts/remote_alpha_identity_services.sh on --apply), make the same change in a copy of " +
+				filepath.Join(backupDir, "files", "00-es.json") + " and install the copy by hand"
 			if code != 1 || !strings.Contains(stderr, want) {
 				t.Fatalf("exit %d: %s; want a refusal with %q", code, stderr, want)
 			}
 			assertRestored(t, before, h.snapshot())
 		})
 	}
+}
+
+// The command makes the same es.json of two old files that differ only in a
+// retired setting, a network grant for a retired profile included. So once it
+// has run again, only its last backup goes back.
+func TestRemoteAlphaUpgradeESDropRetiredSettingsRestoresItsLastBackup(t *testing.T) {
+	config := func(change func(doc map[string]any)) string {
+		doc := httpsBoxESConfig(t)
+		addRetiredRuntimeProfile(doc)
+		change(doc)
+		return jsonText(t, doc)
+	}
+	first := config(addWorkloadIdentitySettings)
+	second := config(func(map[string]any) {})
+	refusal := func(newest string) string {
+		return newest + " is a newer backup of drop-retired-settings with another es.json, and this older one would undo what changed between them, such as a network grant taken out; nothing was changed. Restore the newer one"
+	}
+	// dropAgain runs the command on another es.json, one second or more after
+	// the last time, because the second names the backup.
+	dropAgain := func(t *testing.T, h *upgradeHost, last, now string) string {
+		t.Helper()
+		h.write(dropSettingsESConfig, now, 0o640)
+		for start := time.Now(); time.Since(start) < 5*time.Second && filepath.Base(last)[:16] >= time.Now().UTC().Format("20060102T150405Z"); {
+			time.Sleep(20 * time.Millisecond)
+		}
+		return dropSettings(t, h).BackupDir
+	}
+	refused := func(t *testing.T, h *upgradeHost, backupDir, want string) {
+		t.Helper()
+		before := h.snapshot()
+		if _, stderr, code := h.run("restore", "--backup-dir", backupDir); code != 1 || !strings.Contains(stderr, want) {
+			t.Fatalf("exit %d: %s; want a refusal with %q", code, stderr, want)
+		}
+		assertRestored(t, before, h.snapshot())
+	}
+	restored := func(t *testing.T, h *upgradeHost, backupDir, want string) {
+		t.Helper()
+		if _, stderr, code := h.run("restore", "--backup-dir", backupDir); code != 0 {
+			t.Fatalf("restore exited %d: %s", code, stderr)
+		}
+		if got := mustRead(t, h.path(dropSettingsESConfig)); got != want {
+			t.Fatalf("es.json after the restore:\n%s\nwant\n%s", got, want)
+		}
+	}
+
+	t.Run("an older backup with another es.json", func(t *testing.T) {
+		h := dropSettingsHost(t, first)
+		older := dropSettings(t, h).BackupDir
+		newest := dropAgain(t, h, older, second)
+		refused(t, h, older, refusal(newest))
+		restored(t, h, newest, second)
+		refused(t, h, older, refusal(newest))
+	})
+
+	t.Run("an older backup with the same es.json", func(t *testing.T) {
+		h := dropSettingsHost(t, first)
+		older := dropSettings(t, h).BackupDir
+		dropAgain(t, h, older, first)
+		restored(t, h, older, first)
+	})
+
+	// The command changes es.json only once its backup has a manifest.
+	t.Run("a newer folder that never became a backup", func(t *testing.T) {
+		h := dropSettingsHost(t, first)
+		backupDir := dropSettings(t, h).BackupDir
+		h.mkdir("var/backups/execution-substrate-es-upgrade/99990101T000000Z-drop-retired-settings", 0o700)
+		h.mkdir("var/backups/execution-substrate-es-upgrade/99990101T000000Z-other", 0o700)
+		h.write("var/backups/execution-substrate-es-upgrade/99990101T000000Z-other/manifest.json", "{}", 0o600)
+		restored(t, h, backupDir, first)
+	})
+
+	// restore takes the last name for the last backup, so a clock that was
+	// turned back must not give a later backup an earlier name.
+	t.Run("the clock is behind the last backup", func(t *testing.T) {
+		h := dropSettingsHost(t, first)
+		last := dropSettings(t, h).BackupDir
+		future := filepath.Join(filepath.Dir(last), "99990101T000000Z-drop-retired-settings")
+		if err := os.Rename(last, future); err != nil {
+			t.Fatal(err)
+		}
+		h.write(dropSettingsESConfig, second, 0o640)
+		before := h.snapshot()
+		if _, stderr, code := h.run("drop-retired-settings"); code != 1 || !strings.Contains(stderr, "the clock is not past the last backup, "+future+"; nothing was changed. Set the clock right and run this again") {
+			t.Fatalf("exit %d: %s", code, stderr)
+		}
+		assertRestored(t, before, h.snapshot())
+	})
 }
 
 // Any other backup is put back whatever changed since: undoing a change is what

@@ -1185,8 +1185,8 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
                       f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep this upgrade, "
-                      "the user identity helper, the ES upgrade, the signing key rotation and the recovery reissue "
-                      "out; nothing was changed. "
+                      "the user identity helper, the ES upgrade, the signing key rotation, the recovery reissue "
+                      "and the SPIRE switch out; nothing was changed. "
                       f"Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each process that has it open), "
                       "remove it and run this again: the next run makes it 0600")
     try:
@@ -1195,8 +1195,8 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"another apply or rollback of this upgrade, a run of the user identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), "
-                      f"of the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh) or of the recovery "
-                      f"reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds "
+                      f"of the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh), of the recovery "
+                      f"reissue or of the SPIRE switch (scripts/remote_alpha_identity_services.sh), or a shell opened at step 6 of the user identity runbook (Network access), holds "
                       f"{USER_IDENTITY_LOCK}; nothing was changed. Run this again once it has finished "
                       f"(fuser -v {USER_IDENTITY_LOCK} lists each process that has it open)") from None
     except OSError as exc:

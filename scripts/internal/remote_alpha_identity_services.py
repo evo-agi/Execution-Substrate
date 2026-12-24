@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import fcntl
 import importlib.util
 import json
 import os
@@ -51,12 +52,17 @@ Refusal, Failure, CommandError = spire.Refusal, spire.Failure, spire.CommandErro
 SCHEMA_VERSION = "execution-substrate.remote-alpha.identity-services.v1"
 PUBLIC_SCRIPT = spire.SWITCH_SCRIPT
 
-# A unit that has one of these keys for another unit stops with it, or
-# starts it. After= only orders the two, but it goes too: it names a unit that
-# is off.
-UNIT_DEPENDENCY_KEYS = ("Requires", "Requisite", "BindsTo", "PartOf", "Upholds", "Wants", "After")
-# The same from the other unit's side, without After=.
-UNIT_REVERSE_PROPERTIES = ("RequiredBy", "RequisiteOf", "BoundBy", "ConsistsOf", "UpheldBy", "WantedBy")
+# A unit that has one of these keys for another unit stops with it or starts
+# it, and systemd shows the tie from the other unit's side under the name on the
+# right. After= only orders the two, but it goes too: it names a unit that is
+# off.
+UNIT_TIES = {
+    "Requires": "RequiredBy", "Requisite": "RequisiteOf", "BindsTo": "BoundBy", "PartOf": "ConsistsOf",
+    "Upholds": "UpheldBy", "Wants": "WantedBy", "StopPropagatedFrom": "PropagatesStopTo",
+}
+UNIT_DEPENDENCY_KEYS = (*UNIT_TIES, "After")
+# TriggeredBy: a path, socket or timer unit that starts it.
+UNIT_REVERSE_PROPERTIES = (*UNIT_TIES.values(), "TriggeredBy")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -67,6 +73,9 @@ class Layout(spire.Layout):
     dependent_units: tuple = ()
     es_unit: str = "es.service"
     es_config: str = "/etc/execution-substrate/es.json"
+    # Vault does not depend on SPIRE; off checks that it kept running.
+    vault_unit: str = "vault.service"
+    config_lock_path: str = "/run/execution-substrate-remote-alpha-user-identity.lock"
     docker_bin: str = "/usr/bin/docker"
     backup_root: str = "/var/backups/execution-substrate-identity-services"
     unit_stop_timeout_seconds: int = 60
@@ -77,20 +86,74 @@ class Layout(spire.Layout):
 
 
 def unit_state(r, unit: str) -> str:
-    """on, off, absent, or what systemd says when it is none of them."""
-    props = r.unit_props(unit, ["LoadState", "ActiveState", "UnitFileState"])
-    active, enabled = props.get("ActiveState", ""), props.get("UnitFileState", "")
-    if props.get("LoadState") == "not-found":
-        return "absent"
-    if (active, enabled) == ("active", "enabled"):
-        return "on"
-    if (active, enabled) == ("inactive", "disabled"):
-        return "off"
-    return f"{active or 'unknown'} and {enabled or 'unknown'}"
+    return spire.spire_unit_state(r.unit_props(unit, list(spire.SPIRE_UNIT_PROPERTIES)))
 
 
 def main_pid(r, unit: str) -> str:
     return r.unit(unit).get("MainPID", "")
+
+
+def take_config_lock(L: Layout):
+    """The lock that everything holds while it changes es.json, the ES upgrade
+    included, so that no restore puts the es.json of an older ES back while
+    off is at work. Opened as the ES upgrade opens it."""
+    path = L.config_lock_path
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+    st = os.fstat(fd)
+    if st.st_uid != os.geteuid() or not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) & 0o077:
+        os.close(fd)
+        raise Refusal(f"the lock file {path} is {spire.describe(st)}; it must be a file of root that no one else can open")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise Refusal("the user identity helper (scripts/remote_alpha_user_identity.sh), the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh), "
+                      "the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh) or the recovery reissue, or a shell opened at step 6 of the user identity runbook (Network access), "
+                      f"holds {path}; run this again once it has finished (fuser -v {path} lists each process that has it open)") from None
+    return fd
+
+
+def survey(r, rep) -> dict:
+    """The state of each unit. Refuses a SPIRE that systemd does not control,
+    because stopping and starting the units would leave it as it is."""
+    _, units, strays = spire.read_spire_state(r)
+    for unit, state in units.items():
+        rep.check(unit, "info", state)
+    if strays:
+        raise Refusal(f"{spire.spire_stray_text(strays)}, then run this again")
+    for unit, state in units.items():
+        if state.endswith(" without a unit file"):
+            raise Refusal(f"{unit} is {state}; run sudo systemctl {'reset-failed' if state.startswith('failed') else 'stop'} {unit}, then run this again")
+    return units
+
+
+def require_state(r, wanted: tuple) -> None:
+    state, units, strays = spire.read_spire_state(r)
+    if state not in wanted:
+        raise Failure("SPIRE is not " + wanted[0] + " after these steps: " + (spire.spire_stray_text(strays) if strays else ", ".join(f"{unit} is {said}" for unit, said in units.items())))
+
+
+# --- the running ES ---
+# Whether es.json says what the running ES does. The SPIRE switch
+# (scripts/internal/remote_alpha_identity_services.py) and the runtime security
+# boundary checker
+# (scripts/internal/remote_alpha_runtime_security_boundary_check.sh) carry this
+# block word for word, and a test holds them together.
+ES_START_PROPERTIES = ("MainPID", "ExecMainStartTimestamp")
+
+
+def es_may_predate_its_config(props, changed):
+    """Whether an ES runs that may have started before its configuration last
+    changed, at the time changed (its st_ctime), and so still does what the
+    file said before. props are ES_START_PROPERTIES as `systemctl show
+    --timestamp=unix` prints them: the second of the start, cut off, so a start
+    in the second of the change counts as earlier."""
+    start = props.get("ExecMainStartTimestamp", "")
+    after = start.startswith("@") and start[1:].isdigit() and int(start[1:]) >= changed
+    return props.get("MainPID") != "0" and not after
+
+
+# --- end of the running ES ---
 
 
 # --------------------------------------------------------------------------
@@ -110,21 +173,47 @@ def es_uses_spire(L: Layout) -> bool:
         raise Refusal(f"{L.es_config} is not an ES configuration") from None
 
 
+def es_is_older_than_its_config(r) -> bool:
+    L = r.L
+    out = r.text([L.systemctl_bin, "show", L.es_unit, "--property=" + ",".join(ES_START_PROPERTIES), "--timestamp=unix"])
+    props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    return es_may_predate_its_config(props, os.stat(L.es_config).st_ctime)
+
+
+def running_containers(r) -> list[str]:
+    return r.text([r.L.docker_bin, "ps", "--quiet", "--no-trunc"]).split()
+
+
+def container_mounts(r, container: str) -> list[str]:
+    """The host paths a container has, none for one that ended meanwhile."""
+    try:
+        return r.text([r.L.docker_bin, "inspect", "--format", "{{range .Mounts}}{{println .Source}}{{end}}", container]).splitlines()
+    except CommandError:
+        if container in running_containers(r):
+            raise
+        return []
+
+
+def has_spire_folder(L: Layout, mounts: list[str]) -> bool:
+    """Whether one of the paths lies in a SPIRE folder or holds one."""
+    folders = {os.path.realpath(f) + "/" for f in (os.path.dirname(L.agent_socket), os.path.dirname(L.server_socket), "/run/spire")}
+    paths = [os.path.realpath(m).rstrip("/") + "/" for m in mounts if m]
+    return any(p.startswith(f) or f.startswith(p) for p in paths for f in folders)
+
+
 def require_no_user(r, rep) -> None:
-    """Nothing on the box asks SPIRE for an identity: ES's configuration
-    names no SPIRE socket, and no container of an older ES still has it."""
+    """Nothing on the box asks SPIRE for an identity: the running ES has a
+    configuration that names no SPIRE socket, and no container of an older ES
+    still has it."""
     L = r.L
     if es_uses_spire(L):
         raise Refusal(f"{L.es_config} names the SPIRE agent's socket, so ES's runs still use it; upgrade ES first with scripts/remote_alpha_upgrade_es.sh")
+    if es_is_older_than_its_config(r):
+        raise Refusal(f"{L.es_unit} may have started before {L.es_config} last changed, so its runs may still use SPIRE; finish the ES binary deployment, which restarts ES, or restart it if it is up to date")
     rep.check("ES configuration", "ok", f"{L.es_config} names no SPIRE socket")
 
-    ids = r.text([L.docker_bin, "ps", "--quiet", "--no-trunc"]).split()
-    folders = {os.path.dirname(L.agent_socket), os.path.dirname(L.server_socket), "/run/spire"}
-    users = []
-    for container in ids:
-        mounts = r.text([L.docker_bin, "inspect", "--format", "{{range .Mounts}}{{println .Source}}{{end}}", container])
-        if any(m == f or m.startswith(f + "/") for m in mounts.splitlines() for f in folders):
-            users.append(container[:12])
+    ids = running_containers(r)
+    users = [container[:12] for container in ids if has_spire_folder(L, container_mounts(r, container))]
     if users:
         raise Refusal(f"container{'s' if len(users) > 1 else ''} {', '.join(users)} still ha{'ve' if len(users) > 1 else 's'} SPIRE's folder mounted; wait until the run{'s' if len(users) > 1 else ''} of the older ES end{'' if len(users) > 1 else 's'}")
     rep.check("running containers", "ok", f"none of {len(ids)} has SPIRE's folder mounted")
@@ -134,39 +223,62 @@ def require_no_user(r, rep) -> None:
 # es.service no longer requires the SPIRE agent
 
 
-def other_units_that_need(r) -> list[tuple[str, str]]:
-    """(unit, one of the services) for every unit that is not one of the
-    services and stops with one or starts one. The target that starts the
-    service at boot is its enabled state, not a user."""
+def ties(r) -> list[tuple[str, str, str]]:
+    """(unit, one of the services, systemd's name for the tie) for every unit
+    that is not one of the services and stops with one or starts one. The
+    target that starts the service at boot is its enabled state, not a user."""
     services = r.L.units()
-    needs = []
+    found = []
     for service in services:
         props = r.unit_props(service, list(UNIT_REVERSE_PROPERTIES))
         for key in UNIT_REVERSE_PROPERTIES:
             for unit in props.get(key, "").split():
-                if unit not in services and not (key == "WantedBy" and unit.endswith(".target")) and (unit, service) not in needs:
-                    needs.append((unit, service))
-    return needs
+                if unit not in services and not (key == "WantedBy" and unit.endswith(".target")):
+                    found.append((unit, service, key))
+    return found
 
 
-def without_services(text: str, services: tuple, path: str) -> str:
-    """A unit file's text without the services in its [Unit] dependencies."""
-    lines, section = [], ""
+def settings(text: str):
+    """(its lines, what systemd reads) for each setting of a unit file. A line
+    that ends in a backslash goes on in the next one. Comments are left out
+    wherever they stand, as systemd does it, and come alone."""
+    lines, joined = [], ""
     for line in text.split("\n"):
-        stripped = line.strip()
+        if line.lstrip()[:1] in ("#", ";"):
+            if lines:
+                lines.append(line)
+            else:
+                yield [line], ""
+            continue
+        lines.append(line)
+        if (len(line) - len(line.rstrip("\\"))) % 2:
+            joined += line[:-1] + " "
+            continue
+        yield lines, joined + line
+        lines, joined = [], ""
+    if lines:
+        yield lines, joined
+
+
+def without_services(text: str, services: tuple, path: str) -> tuple[str, set]:
+    """A unit file's text without the services in its [Unit] dependencies, and
+    the (key, service) pairs that went."""
+    kept, gone, section = [], set(), ""
+    for lines, setting in settings(text):
+        stripped = setting.strip()
         if stripped.startswith("[") and stripped.endswith("]"):
             section = stripped
-        key, sep, value = line.partition("=")
-        words = value.split()
-        if section == "[Unit]" and sep and key.strip() in UNIT_DEPENDENCY_KEYS and any(s in words for s in services):
-            if words[-1] == "\\":
-                raise Refusal(f"{path} breaks its {key.strip()}= over two lines, which this helper does not edit; put it on one line")
-            words = [w for w in words if w not in services]
-            if not words:
-                continue
-            line = f"{key.strip()}={' '.join(words)}"
-        lines.append(line)
-    return "\n".join(lines)
+        key, _, value = setting.partition("=")
+        key, words = key.strip(), value.split()
+        named = {(key, word) for word in words if word in services}
+        if section == "[Unit]" and key in UNIT_DEPENDENCY_KEYS and named:
+            if len(lines) > 1:
+                raise Refusal(f"{path} breaks its {key}= over several lines, which this helper does not edit; put it on one line")
+            gone |= named
+            words = [word for word in words if word not in services]
+            lines = [f"{key}={' '.join(words)}"] if words else []
+        kept += lines
+    return "\n".join(kept), gone
 
 
 @dataclasses.dataclass
@@ -174,6 +286,7 @@ class UnitFile:
     path: str
     old: bytes
     new: bytes
+    gone: set
     st: os.stat_result
 
 
@@ -189,14 +302,14 @@ def es_unit_edits(r) -> list[UnitFile]:
             raise Refusal(f"{path} of {L.es_unit} is not there")
         data, st = read
         try:
-            new = without_services(data.decode("utf-8"), L.units(), path).encode("utf-8")
+            text, gone = without_services(data.decode("utf-8"), L.units(), path)
         except UnicodeDecodeError:
             raise Refusal(f"{path} is not UTF-8 text") from None
-        if new == data:
+        if not gone:
             continue
         if not path.startswith(L.systemd_unit_dir + "/"):
             raise Refusal(f"{path} is not in {L.systemd_unit_dir}, so this helper does not edit it")
-        edits.append(UnitFile(path, data, new, st))
+        edits.append(UnitFile(path, data, text.encode("utf-8"), gone, st))
     return edits
 
 
@@ -219,14 +332,14 @@ def edit_es_unit(r, rep, edits: list[UnitFile]) -> None:
     """Write the edits, have systemd read them, and check that ES is free of
     the services. Puts the old files back when it is not."""
     L = r.L
-    backup = new_backup_dir(r)
+    backup = new_backup_dir(r) if edits else ""
     for edit in edits:
         spire.create_exclusive(os.path.join(backup, os.path.basename(edit.path)), edit.old, 0o600, os.geteuid(), os.getegid())
     try:
         for edit in edits:
             spire.atomic_write(edit.path, edit.new, stat.S_IMODE(edit.st.st_mode), edit.st.st_uid, edit.st.st_gid)
         r.run([L.systemctl_bin, "daemon-reload"], timeout=120)
-        left = other_units_that_need(r)
+        left = ties(r)
         if left:
             raise Failure(f"{left[0][0]} still needs {left[0][1]} after the edit")
     except (CommandError, Failure, OSError):
@@ -234,8 +347,12 @@ def edit_es_unit(r, rep, edits: list[UnitFile]) -> None:
             for edit in edits:
                 spire.atomic_write(edit.path, edit.old, stat.S_IMODE(edit.st.st_mode), edit.st.st_uid, edit.st.st_gid)
             r.run([L.systemctl_bin, "daemon-reload"], timeout=120)
-        rep.action(f"put {', '.join(e.path for e in edits)} back as before")
+        if edits:
+            rep.action(f"put {', '.join(e.path for e in edits)} back as before")
         raise
+    if not edits:
+        rep.action(f"had systemd read {L.es_unit} again; it no longer needs these services")
+        return
     rep.action(f"{L.es_unit} no longer needs these services; the file{'s' if len(edits) > 1 else ''} from before {'are' if len(edits) > 1 else 'is'} in {backup}")
 
 
@@ -244,25 +361,37 @@ def edit_es_unit(r, rep, edits: list[UnitFile]) -> None:
 
 
 def mode_status(r, rep) -> None:
-    states = {unit: unit_state(r, unit) for unit in r.L.units()}
-    present = {unit: state for unit, state in states.items() if state != "absent"}
-    kinds = set(present.values())
-    for unit, state in states.items():
-        rep.check(unit, "ok" if state in ("on", "off") and len(kinds) == 1 else "info" if state == "absent" else "attention", state)
-    for unit, service in other_units_that_need(r):
+    L = r.L
+    state, units, strays = spire.read_spire_state(r)
+    for unit, said in units.items():
+        rep.check(unit, "info" if said == "absent" else "ok" if said in ("on", "off") and len(set(units.values()) - {"absent"}) == 1 else "attention", said)
+    if strays:
+        rep.check("SPIRE programs", "attention", spire.spire_stray_text(strays))
+    for unit, service in dict.fromkeys((unit, service) for unit, service, _ in ties(r)):
         rep.check(unit, "info", f"needs {service}")
-    if kinds == {"off"}:
-        rep.result, rep.message = "off", f"switched off on purpose; sudo {PUBLIC_SCRIPT} on --apply switches them on"
-    elif kinds == {"on"}:
-        rep.result = "on"
-        try:
-            rep.message = "ES's runs use them" if es_uses_spire(r.L) else "no ES run uses them"
-        except Refusal as exc:
-            rep.message = str(exc)
-    elif not present:
-        rep.result, rep.message = "absent", "this host has no SPIRE"
-    else:
+    try:
+        uses, unread = es_uses_spire(L), ""
+    except Refusal as exc:
+        uses, unread = False, str(exc)
+    if strays:
+        rep.result, rep.message = "attention", "neither all on nor all off: " + spire.spire_stray_text(strays)
+    elif state == "mixed":
         rep.result, rep.message = "attention", f"neither all on nor all off; run sudo {PUBLIC_SCRIPT} off or on"
+    elif state == "on":
+        rep.result = "on"
+        if unread or uses:
+            rep.message = unread or "ES's runs use them"
+        elif es_is_older_than_its_config(r):
+            rep.message = f"{L.es_unit} may have started before {L.es_config} last changed, so its runs may still use them"
+        else:
+            rep.message = "no ES run uses them"
+    elif uses:
+        rep.result, rep.message = "attention", f"{L.es_config} names the SPIRE agent's socket, so every run of this ES fails without SPIRE; " + (
+            f"run sudo {PUBLIC_SCRIPT} on --apply" if state == "off" else "upgrade ES with scripts/remote_alpha_upgrade_es.sh")
+    elif state == "off":
+        rep.result, rep.message = "off", f"switched off on purpose; sudo {PUBLIC_SCRIPT} on --apply switches them on" + (f"; {unread}" if unread else "")
+    else:
+        rep.result, rep.message = "absent", "this host has no SPIRE"
 
 
 def switch_off(r, rep, unit: str) -> None:
@@ -278,35 +407,42 @@ def switch_off(r, rep, unit: str) -> None:
 
 def mode_off(r, rep, apply: bool) -> None:
     L = r.L
-    todo = []
-    for unit in L.units():
-        state = unit_state(r, unit)
-        rep.check(unit, "info", state)
-        if state not in ("off", "absent"):
-            todo.append(unit)
+    todo = [unit for unit, state in survey(r, rep).items() if state not in ("off", "absent")]
     require_no_user(r, rep)
     edits = es_unit_edits(r)
-    strangers = [need for need in other_units_that_need(r) if need[0] != L.es_unit]
-    if strangers:
-        raise Refusal(f"{strangers[0][0]} needs {strangers[0][1]}; this helper only takes {L.es_unit} off it")
-    if not todo and not edits:
+    gone = {(UNIT_TIES.get(key), service) for edit in edits for key, service in edit.gone}
+    left = []
+    for unit, service, name in ties(r):
+        if unit != L.es_unit:
+            raise Refusal(f"{unit} needs {service}; this helper only takes {L.es_unit} off it")
+        if (name, service) not in gone:
+            left.append((service, name))
+    # An off that ended before systemd read the edited file leaves such a tie.
+    reread = bool(left) and r.unit_props(L.es_unit, ["NeedDaemonReload"]).get("NeedDaemonReload") == "yes"
+    if left and not reread:
+        raise Refusal(f"{L.es_unit} is in {left[0][1]}= of {left[0][0]}, and no line of its unit file that this helper can edit says so; take it out by hand (systemctl cat {L.es_unit} shows its files)")
+    if not todo and not edits and not reread:
         rep.result, rep.message = "off", "nothing to change"
         return
     for edit in edits:
         rep.planned(f"take {', '.join(L.units()[1:])} out of the [Unit] dependencies in {edit.path}, keep the old file in a new folder under {L.backup_root}, and have systemd read it (ES keeps running)")
+    if reread and not edits:
+        rep.planned(f"have systemd read the changed files of {L.es_unit} (ES keeps running)")
     for unit in todo:
         rep.planned(f"stop and disable {unit}")
     if not apply:
         rep.result, rep.message = "planned", "no changes made; rerun with --apply"
         return
-    es_pid = main_pid(r, L.es_unit)
-    if edits:
+    pids = {unit: main_pid(r, unit) for unit in (L.es_unit, L.vault_unit)}
+    if edits or reread:
         edit_es_unit(r, rep, edits)
     for unit in todo:
         switch_off(r, rep, unit)
-    if main_pid(r, L.es_unit) != es_pid:
-        raise Failure(f"{L.es_unit} stopped or restarted during these steps; look at it with systemctl status {L.es_unit}")
-    rep.check(L.es_unit, "ok", "kept running" if es_pid not in ("", "0") else "was not running before either")
+    for unit, pid in pids.items():
+        if main_pid(r, unit) != pid:
+            raise Failure(f"{unit} stopped or restarted during these steps; look at it with systemctl status {unit}")
+        rep.check(unit, "ok", "kept running" if pid not in ("", "0") else "was not running before either")
+    require_state(r, ("off", "absent"))
     rep.result, rep.message = "off", f"their data and configuration are untouched; sudo {PUBLIC_SCRIPT} on --apply switches them on"
 
 
@@ -321,9 +457,7 @@ def switch_on(r, rep, unit: str) -> None:
 def mode_on(r, rep, apply: bool) -> None:
     L = r.L
     timer, agent, server = L.units()
-    states = {unit: unit_state(r, unit) for unit in L.units()}
-    for unit, state in states.items():
-        rep.check(unit, "info", state)
+    states = survey(r, rep)
     for unit in (server, agent):
         if states[unit] == "absent":
             raise Refusal(f"{unit} is not on this host")
@@ -349,6 +483,7 @@ def mode_on(r, rep, apply: bool) -> None:
             switch_on(r, rep, agent)
     if timer in todo:
         switch_on(r, rep, timer)
+    require_state(r, ("on",))
     rep.result = "on"
 
 
@@ -400,7 +535,7 @@ def main(argv: list[str], layout: Layout) -> int:
     os.umask(0o077)
     rep = Report(args.mode, args.apply)
     runner = spire.Runner(layout, rep)
-    code, lock_fd = 0, None
+    code, lock_fds = 0, []
     try:
         try:
             for sig in spire._STOP_SIGNALS:
@@ -411,7 +546,10 @@ def main(argv: list[str], layout: Layout) -> int:
                 code = 1 if rep.result == "attention" else 0
             else:
                 # The SPIRE agent helper's lock: neither runs while the other does.
-                lock_fd = spire.take_lock(layout)
+                lock_fds.append(spire.take_lock(layout))
+                if args.mode == "off":
+                    # Held from the first read of es.json to the end.
+                    lock_fds.append(take_config_lock(layout))
                 (mode_off if args.mode == "off" else mode_on)(runner, rep, args.apply)
         except Refusal as exc:
             changed = "; the changes above were made" if rep.actions else "; nothing was changed"
@@ -424,8 +562,8 @@ def main(argv: list[str], layout: Layout) -> int:
     finally:
         for sig in spire._STOP_SIGNALS:
             signal.signal(sig, signal.SIG_IGN)
-        if lock_fd is not None:
-            os.close(lock_fd)
+        for fd in lock_fds:
+            os.close(fd)
     sys.stdout.write(json.dumps(rep.document(), indent=2, sort_keys=True) + "\n" if args.json else rep.render_text())
     sys.stdout.flush()
     return code

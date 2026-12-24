@@ -177,10 +177,10 @@ case "$1" in
       elif [[ -e "$s/inactive-$u" ]]; then echo inactive; else echo active; fi
     done ;;
   show)
-    # unit-<service> holds what systemctl show says of spire-server or
-    # spire-agent in place of a running unit that starts at boot.
-    case "$2" in spire-server|spire-agent)
-      if [[ -e "$s/unit-$2" ]]; then cat "$s/unit-$2"; else printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'; fi
+    # unit-<unit> holds what systemctl show says of one of SPIRE's units in
+    # place of a running one that starts at boot.
+    case "$2" in spire-server.service|spire-agent.service|execution-substrate-spire-bundle-refresh.timer)
+      if [[ -e "$s/unit-$2" ]]; then cat "$s/unit-$2"; else printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nMainPID=1%s\n' "${#2}"; fi
       exit 0 ;;
     esac
     printf 'User=%s\n' "$(cat "$s/es-user" 2>/dev/null || echo es)"
@@ -628,6 +628,7 @@ func newUpgradeHost(t *testing.T, helper string) *upgradeHost {
 	h.mkdir("var/backups", 0o755)
 	// Where apply, rollback and restore take the user identity helper's lock.
 	h.mkdir("run", 0o755)
+	h.mkdir("proc", 0o755)
 	// Nomad runs, on plain HTTP, and enforces ACLs.
 	h.mark("locked", "")
 
@@ -887,9 +888,16 @@ func modeOf(t *testing.T, path string) os.FileMode {
 	return st.Mode().Perm()
 }
 
-// identityService sets what systemd says of spire-server or spire-agent.
-func (h *upgradeHost) identityService(service, load, active, enabled string) {
-	h.mark("unit-"+service, fmt.Sprintf("LoadState=%s\nActiveState=%s\nUnitFileState=%s\n", load, active, enabled))
+// spireUnit sets what systemd says of one of SPIRE's units.
+func (h *upgradeHost) spireUnit(unit, load, active, enabled string) {
+	h.mark("unit-"+unit, fmt.Sprintf("LoadState=%s\nActiveState=%s\nUnitFileState=%s\n", load, active, enabled))
+}
+
+// spireOff switches SPIRE off.
+func (h *upgradeHost) spireOff() {
+	for _, unit := range identityServicesUnits {
+		h.spireUnit(unit, "loaded", "inactive", "disabled")
+	}
 }
 
 // onlyReads fails when the calls since the last clearCalls stopped or
@@ -1262,30 +1270,37 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		{"a service is down", func(h *upgradeHost) { h.mark("inactive-vault", "") }, "services", "not every service is active"},
 		{"Vault is down beside a SPIRE that is switched off", func(h *upgradeHost) {
 			h.mark("inactive-vault", "")
-			h.identityService("spire-server", "loaded", "inactive", "disabled")
-			h.identityService("spire-agent", "loaded", "inactive", "disabled")
+			h.spireOff()
 		}, "services", "not every service is active"},
 		{"the SPIRE server stopped by itself", func(h *upgradeHost) {
-			h.identityService("spire-server", "loaded", "inactive", "enabled")
-		}, "services", "the SPIRE services are neither all on nor all switched off (spire-server: inactive and enabled, spire-agent: active); " +
+			h.spireUnit("spire-server.service", "loaded", "inactive", "enabled")
+		}, "services", "SPIRE is neither on nor switched off (execution-substrate-spire-bundle-refresh.timer: on, spire-agent.service: on, spire-server.service: inactive and enabled); " +
 			"run sudo scripts/remote_alpha_identity_services.sh off --apply"},
 		{"only the SPIRE agent is switched off", func(h *upgradeHost) {
-			h.identityService("spire-agent", "loaded", "inactive", "disabled")
-		}, "services", "(spire-server: active, spire-agent: switched off)"},
+			h.spireUnit("spire-agent.service", "loaded", "inactive", "disabled")
+		}, "services", "(execution-substrate-spire-bundle-refresh.timer: on, spire-agent.service: off, spire-server.service: on)"},
 		{"the SPIRE server runs although it is disabled", func(h *upgradeHost) {
-			h.identityService("spire-server", "loaded", "active", "disabled")
-			h.identityService("spire-agent", "loaded", "inactive", "disabled")
-		}, "services", "(spire-server: active and disabled, spire-agent: switched off)"},
+			h.spireUnit("spire-server.service", "loaded", "active", "disabled")
+			h.spireUnit("spire-agent.service", "loaded", "inactive", "disabled")
+		}, "services", "(execution-substrate-spire-bundle-refresh.timer: on, spire-agent.service: off, spire-server.service: active and disabled)"},
 		{"a switched off SPIRE had failed", func(h *upgradeHost) {
-			for _, service := range []string{"spire-server", "spire-agent"} {
-				h.identityService(service, "loaded", "failed", "disabled")
+			for _, service := range identityServicesUnits {
+				h.spireUnit(service, "loaded", "failed", "disabled")
 			}
-		}, "services", "(spire-server: failed and disabled, spire-agent: failed and disabled)"},
+		}, "services", "(execution-substrate-spire-bundle-refresh.timer: failed and disabled, spire-agent.service: failed and disabled, spire-server.service: failed and disabled)"},
+		{"only the refresh timer is still on", func(h *upgradeHost) {
+			h.spireOff()
+			h.spireUnit(identityServicesTimer, "loaded", "active", "enabled")
+		}, "services", "(execution-substrate-spire-bundle-refresh.timer: on, spire-agent.service: off, spire-server.service: off)"},
+		{"a SPIRE agent runs although SPIRE is switched off", func(h *upgradeHost) {
+			h.spireOff()
+			spireProcess(h.t, h.path("proc"), 4242, "/usr/local/bin/spire-agent", "run", "-config", "agent.conf")
+		}, "services", "SPIRE is neither on nor switched off: process 4242 runs spire-agent outside systemd's units; end it with sudo kill 4242"},
 		{"systemd says nothing of SPIRE", func(h *upgradeHost) {
-			for _, service := range []string{"spire-server", "spire-agent"} {
+			for _, service := range identityServicesUnits {
 				h.mark("unit-"+service, "")
 			}
-		}, "services", "(spire-server: unknown and unknown, spire-agent: unknown and unknown)"},
+		}, "services", "(execution-substrate-spire-bundle-refresh.timer: unknown and unknown, spire-agent.service: unknown and unknown, spire-server.service: unknown and unknown)"},
 		{"es.service runs ES as root", func(h *upgradeHost) { h.mark("es-user", "root") }, "es_unit", "runs as 'root'"},
 		{"es.service starts another binary", func(h *upgradeHost) {
 			h.mark("es-argv", "/opt/es -config /etc/execution-substrate/es.json")
@@ -1926,18 +1941,18 @@ func TestRemoteAlphaUpgradeESRollbackFailuresAreReported(t *testing.T) {
 // backup may need it: rollback asks for it before a service stops.
 func TestRemoteAlphaUpgradeESWithSPIRESwitchedOff(t *testing.T) {
 	helper := buildESConfigCheck(t)
-	services := []string{"spire-server", "spire-agent"}
 	set := func(h *upgradeHost, load, active, enabled string) {
-		for _, service := range services {
-			h.identityService(service, load, active, enabled)
+		for _, unit := range identityServicesUnits {
+			h.spireUnit(unit, load, active, enabled)
 		}
 	}
+	// want has one state for every unit, or one for each.
 	says := func(t *testing.T, what string, report any, want ...string) {
 		t.Helper()
 		states := report.(map[string]any)
-		for i, service := range services {
-			if states[service] != want[i] {
-				t.Errorf("%s: %s is %v, want %q", what, service, states[service], want[i])
+		for i, unit := range identityServicesUnits {
+			if states[unit] != want[i%len(want)] {
+				t.Errorf("%s: %s is %v, want %q", what, unit, states[unit], want[i%len(want)])
 			}
 		}
 		if states["es"] != "active" || states["vault"] != "active" {
@@ -1952,12 +1967,12 @@ func TestRemoteAlphaUpgradeESWithSPIRESwitchedOff(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("check of a host without SPIRE: exit %d: %s", code, stderr)
 		}
-		says(t, "no SPIRE", report["services"], "absent", "absent")
-		h.identityService("spire-server", "loaded", "active", "enabled")
+		says(t, "no SPIRE", report["services"], "absent")
+		h.spireUnit("spire-server.service", "loaded", "active", "enabled")
 		if report, stderr, code = h.check(); code != 0 {
 			t.Fatalf("check of a host with only the SPIRE server: exit %d: %s", code, stderr)
 		}
-		says(t, "only the server", report["services"], "active", "absent")
+		says(t, "only the server", report["services"], "absent", "absent", "on")
 	})
 
 	h := newUpgradeHost(t, helper)
@@ -1966,28 +1981,39 @@ func TestRemoteAlphaUpgradeESWithSPIRESwitchedOff(t *testing.T) {
 	if code != 0 || report["result"] != "ready" {
 		t.Fatalf("check: exit %d, result %v: %s", code, report["result"], stderr)
 	}
-	says(t, "check", report["services"], "switched off", "switched off")
+	says(t, "check", report["services"], "off")
 	if _, stderr, code := h.apply(); code != 0 {
 		t.Fatalf("apply exited %d: %s", code, stderr)
 	}
 	backupDir, summary := readSummary(t, h)
-	says(t, "apply", summary["after"].(map[string]any)["services"], "switched off", "switched off")
+	says(t, "apply", summary["after"].(map[string]any)["services"], "off")
 
 	// The backup's es.json names the SPIRE agent's socket.
 	const refusal = "the ES in this backup gives its runs a SPIRE identity, and SPIRE is not on; " +
 		"run sudo scripts/remote_alpha_identity_services.sh on --apply first; nothing was changed"
 	migrated := h.snapshot()
-	for _, off := range services {
-		set(h, "loaded", "active", "enabled")
-		h.identityService(off, "loaded", "inactive", "disabled")
+	refused := func(what string) {
+		t.Helper()
 		h.clearCalls()
 		if _, stderr, code := h.run("rollback", "--backup-dir", backupDir); code != 1 || !strings.Contains(stderr, refusal) {
-			t.Fatalf("rollback with %s switched off: exit %d: %s", off, code, stderr)
+			t.Fatalf("rollback with %s: exit %d: %s", what, code, stderr)
 		}
 		onlyReads(t, h, "a refused rollback")
 		assertRestored(t, migrated, h.snapshot())
 	}
+	refused("SPIRE switched off")
+	for _, unit := range identityServicesUnits {
+		set(h, "loaded", "active", "enabled")
+		h.spireUnit(unit, "loaded", "inactive", "disabled")
+		refused(unit + " switched off")
+	}
+	for _, unit := range identityServicesUnits[1:] {
+		set(h, "loaded", "active", "enabled")
+		h.spireUnit(unit, "not-found", "inactive", "")
+		refused("no " + unit)
+	}
 	set(h, "loaded", "active", "enabled")
+	h.spireUnit(identityServicesTimer, "not-found", "inactive", "")
 	stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
 	if code != 0 {
 		t.Fatalf("rollback with SPIRE on: exit %d: %s", code, stderr)
@@ -1995,7 +2021,7 @@ func TestRemoteAlphaUpgradeESWithSPIRESwitchedOff(t *testing.T) {
 	if !strings.Contains(mustRead(t, h.path("etc/execution-substrate/es.json")), "spire_workload_api_socket_path") {
 		t.Fatal("rollback did not put the older es.json back")
 	}
-	if !strings.Contains(stdout, `"spire-agent": "active"`) {
+	if !strings.Contains(stdout, `"spire-agent.service": "on"`) {
 		t.Fatalf("rollback does not report the SPIRE agent: %s", stdout)
 	}
 
@@ -2010,7 +2036,7 @@ func TestRemoteAlphaUpgradeESWithSPIRESwitchedOff(t *testing.T) {
 	if stdout, stderr, code = h.run("rollback", "--backup-dir", backupDir); code != 0 {
 		t.Fatalf("rollback to an ES without identities: exit %d: %s", code, stderr)
 	}
-	if !strings.Contains(stdout, `"spire-agent": "switched off"`) {
+	if !strings.Contains(stdout, `"spire-agent.service": "off"`) {
 		t.Fatalf("rollback does not say that the SPIRE agent is switched off: %s", stdout)
 	}
 }
@@ -3467,8 +3493,8 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		// N20-1).
 		const heldBy = "another apply, rollback, restore or drop-retired-settings of this upgrade, a run of the user identity helper " +
 			"(scripts/remote_alpha_user_identity.sh), of the signing key rotation " +
-			"(scripts/remote_alpha_rotate_signing_keys.sh), of the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh) " +
-			"or of the recovery reissue, or a shell opened at " +
+			"(scripts/remote_alpha_rotate_signing_keys.sh), of the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh), " +
+			"of the recovery reissue or of the SPIRE switch (scripts/remote_alpha_identity_services.sh), or a shell opened at " +
 			"step 6 of the user identity runbook (Network access), " + held + ". Run this again once it has finished " +
 			"(fuser -v /run/execution-substrate-remote-alpha-user-identity.lock lists each process that has it open)"
 		// The lock comes before the guard's first read (re-check 14, R14-1):
@@ -3577,7 +3603,7 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		modeRefusal := func(mode os.FileMode) string {
 			return fmt.Sprintf("the lock file %[1]s can be opened by other accounts (mode %04[2]o), and any of them "+
 				"could hold it and keep the ES upgrade, the user identity helper, the signing key rotation, the AGS "+
-				"upgrade and the recovery reissue out; nothing was changed. Once none of them runs (fuser -v %[1]s "+
+				"upgrade, the recovery reissue and the SPIRE switch out; nothing was changed. Once none of them runs (fuser -v %[1]s "+
 				"lists each process that has it open), remove it and run this again: the next run makes it 0600",
 				helperLock[1], mode)
 		}

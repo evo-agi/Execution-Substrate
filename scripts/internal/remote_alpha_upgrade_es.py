@@ -49,7 +49,8 @@ and the host-independent pieces they are built on:
   restore         put every file of such a backup back exactly, with the
                   same refusal as rollback; refuse also the es.json that
                   drop-retired-settings backed up once es.json has changed
-                  since, because the old file would undo the change
+                  since or a newer such backup differs, because the old
+                  file would undo the change
 
 apply, rollback, restore and drop-retired-settings hold the user identity
 helper's lock from their first read of es.json to their last write, and refuse
@@ -728,8 +729,8 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
                       f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep the ES upgrade, "
-                      "the user identity helper, the signing key rotation, the AGS upgrade and the recovery reissue "
-                      f"out; nothing was changed. Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each "
+                      "the user identity helper, the signing key rotation, the AGS upgrade, the recovery reissue and "
+                      f"the SPIRE switch out; nothing was changed. Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each "
                       "process that has it open), remove it and run this again: the next run makes it 0600")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -739,7 +740,8 @@ def take_user_identity_lock():
                       f"identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the signing key rotation "
                       f"(scripts/remote_alpha_rotate_signing_keys.sh), of the AGS upgrade "
-                      f"(scripts/remote_alpha_upgrade_ags.sh) or of the recovery reissue, or a shell "
+                      f"(scripts/remote_alpha_upgrade_ags.sh), of the recovery reissue or of the SPIRE switch "
+                      f"(scripts/remote_alpha_identity_services.sh), or a shell "
                       f"opened at step 6 of the user identity runbook (Network access), holds {USER_IDENTITY_LOCK}; "
                       f"nothing was changed. Run this again once it has finished (fuser -v {USER_IDENTITY_LOCK} lists "
                       "each process that has it open)")
@@ -913,9 +915,6 @@ KEY_ID = "k1"
 BACKUP_ROOT = "/var/backups/execution-substrate-es-upgrade"
 ES_USER = "es"
 SERVICES = ("ars", "ags", "egs", "es", "vault", "nomad", "docker")
-# No ES run has a workload identity, so ES needs neither of these.
-# scripts/remote_alpha_identity_services.sh switches them off and on as one.
-IDENTITY_SERVICES = ("spire-server", "spire-agent")
 PAYLOAD_FILES = ("es", "es-runtime-support", "esconfigcheck")
 PAYLOAD_PACKAGES = {"es": "./cmd/es", "es-runtime-support": "./cmd/es-runtime-support",
                     "esconfigcheck": "./scripts/internal/esconfigcheck"}
@@ -1197,37 +1196,88 @@ def services_active():
     return dict(zip(SERVICES, proc.stdout.split()))
 
 
-def identity_services():
-    """The state of each of IDENTITY_SERVICES: active (and started at boot),
-    switched off (stopped and not started at boot), absent, or what systemd
-    says. Stopped but still started at boot is not switched off: something
-    else stopped it."""
-    states = {}
-    for service in IDENTITY_SERVICES:
-        proc = run(["systemctl", "show", service, "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState"])
-        props = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
-        active, enabled = props.get("ActiveState") or "unknown", props.get("UnitFileState") or "unknown"
-        if props.get("LoadState") == "not-found":
-            states[service] = "absent"
-        elif (active, enabled) == ("active", "enabled"):
-            states[service] = "active"
-        elif (active, enabled) == ("inactive", "disabled"):
-            states[service] = "switched off"
-        else:
-            states[service] = f"{active} and {enabled}"
-    return states
+# --- SPIRE's state ---
+# Whether SPIRE is on, switched off or neither on this host. The SPIRE agent
+# helper (scripts/internal/remote_alpha_spire_agent.py, which the SPIRE switch
+# uses), the ES upgrade (scripts/internal/remote_alpha_upgrade_es.py) and the
+# runtime security boundary checker
+# (scripts/internal/remote_alpha_runtime_security_boundary_check.sh) carry this
+# block word for word, and a test holds them together.
+SPIRE_UNITS = ("execution-substrate-spire-bundle-refresh.timer", "spire-agent.service", "spire-server.service")
+SPIRE_UNIT_PROPERTIES = ("LoadState", "ActiveState", "UnitFileState", "MainPID")
+SPIRE_PROGRAMS = ("spire-agent", "spire-server")
+
+
+def spire_unit_state(props):
+    """on, off, absent, or what systemd says when it is none of them. Off is
+    stopped and not started at boot. A unit that is stopped but still starts at
+    boot, or that failed, is not off: something else stopped it. A unit without
+    a file is absent only when it does not run either."""
+    active, enabled = props.get("ActiveState") or "unknown", props.get("UnitFileState") or "unknown"
+    if props.get("LoadState") == "not-found":
+        return "absent" if active == "inactive" else f"{active} without a unit file"
+    return {("active", "enabled"): "on", ("inactive", "disabled"): "off"}.get((active, enabled), f"{active} and {enabled}")
+
+
+def spire_processes(proc_dir):
+    """(PID, program) of each SPIRE agent and server that runs, whatever
+    started it. Their other commands, such as a health check, do not count."""
+    found = []
+    for pid in sorted((name for name in os.listdir(proc_dir) if name.isdigit()), key=int):
+        try:
+            with open(os.path.join(proc_dir, pid, "cmdline"), "rb") as handle:
+                argv = handle.read().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it ended in the meantime
+        program = os.path.basename(argv[0]).decode("utf-8", "replace")
+        if program in SPIRE_PROGRAMS and argv[1:2] == [b"run"]:
+            found.append((pid, program))
+    return found
+
+
+def spire_state(show, units=SPIRE_UNITS, proc_dir="/proc"):
+    """(state, units, strays). state is on, off, absent or, when it is none of
+    them, mixed. units has the state of each unit, and strays the SPIRE
+    programs that run outside the units: with one of those SPIRE is neither on
+    nor off, whatever systemd says. show(unit) gives SPIRE_UNIT_PROPERTIES."""
+    props = {unit: show(unit) for unit in units}
+    states = {unit: spire_unit_state(p) for unit, p in props.items()}
+    main = {p.get("MainPID") for p in props.values()}
+    strays = [(pid, program) for pid, program in spire_processes(proc_dir) if pid not in main]
+    kinds = set(states.values()) - {"absent"} or {"absent"}
+    state = "mixed" if strays or len(kinds) > 1 or not kinds <= {"on", "off", "absent"} else kinds.pop()
+    return state, states, strays
+
+
+def spire_stray_text(strays):
+    """One line that names the programs and how to end them."""
+    return (", ".join(f"process {pid} runs {program}" for pid, program in strays) + " outside systemd's units; end "
+            f"{'it' if len(strays) == 1 else 'them'} with sudo kill {' '.join(pid for pid, _ in strays)}")
+
+
+# --- end of SPIRE's state ---
+
+
+def read_spire_state():
+    """SPIRE's state. No ES run has a workload identity, so ES needs no SPIRE;
+    scripts/remote_alpha_identity_services.sh switches it off and on."""
+    def show(unit):
+        proc = run(["systemctl", "show", unit, "--property=" + ",".join(SPIRE_UNIT_PROPERTIES)])
+        return dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+    return spire_state(show, proc_dir=host("/proc"))
 
 
 def service_states():
-    return {**services_active(), **identity_services()}
+    return {**services_active(), **read_spire_state()[1]}
 
 
-def identity_services_problem(states):
-    """Why SPIRE is neither on nor switched off as one, or None."""
-    found = {states[service] for service in IDENTITY_SERVICES} - {"absent"}
-    if found in (set(), {"active"}, {"switched off"}):
+def spire_problem(state, units, strays):
+    """Why SPIRE is neither on nor switched off, or None."""
+    if state != "mixed":
         return None
-    return ("the SPIRE services are neither all on nor all switched off (" + ", ".join(f"{s}: {states[s]}" for s in IDENTITY_SERVICES)
+    if strays:
+        return "SPIRE is neither on nor switched off: " + spire_stray_text(strays)
+    return ("SPIRE is neither on nor switched off (" + ", ".join(f"{unit}: {said}" for unit, said in units.items())
             + "); run sudo scripts/remote_alpha_identity_services.sh off --apply")
 
 
@@ -1579,11 +1629,11 @@ def inspect_host(payload_dir, commit):
     if shape is None:
         block("shape", "the host is in no shape this upgrade knows; it takes locked-http to https: " + describe_parts(parts))
 
-    active, identity = services_active(), identity_services()
-    report["services"] = {**active, **identity}
+    active, spire = services_active(), read_spire_state()
+    report["services"] = {**active, **spire[1]}
     if len(active) != len(SERVICES) or any(state != "active" for state in active.values()):
         block("services", "not every service is active")
-    problem = identity_services_problem(identity)
+    problem = spire_problem(*spire)
     if problem:
         block("services", problem)
     for problem in es_unit_problems():
@@ -2080,25 +2130,62 @@ def cmd_apply(args):
     log("summary written to " + summary_path)
 
 
+DROPPED_BACKUP = "-drop-retired-settings"
+
+
+def newest_dropped_backup():
+    """The folder of the last backup that drop-retired-settings finished, or
+    None. The command replaces es.json only once its backup has a manifest, so
+    a folder without one holds nothing that was lost."""
+    root = host(BACKUP_ROOT)
+    names = os.listdir(root) if os.path.isdir(root) else []
+    done = [name for name in names if name.endswith(DROPPED_BACKUP)
+            and os.path.lexists(os.path.join(root, name, BACKUP_MANIFEST))]
+    return os.path.join(root, max(done)) if done else None
+
+
 def refuse_lost_changes(manifest, backup_dir):
-    """Refuse to put back the es.json that drop-retired-settings backed up once
-    es.json is neither that file nor what the command made of it: the old file
-    would undo what the owner changed since, such as a network grant taken out.
-    Reads only; raises Refusal."""
+    """Refuse to put back an es.json that drop-retired-settings backed up when
+    that would undo what the owner changed since, such as a network grant taken
+    out. The file must be the one that the command found last, because the
+    command makes the same es.json of two old files that differ in a retired
+    setting. And es.json must still be that file, or what the command made of
+    it; what a missing one held is unknown. Reads only; raises Refusal."""
     if [e["path"] for e in manifest["files"] if e["exists"]] != [host(ES_CONFIG)]:
         return
     copy = os.path.join(backup_dir, "files", next(e["copy"] for e in manifest["files"] if e["exists"]))
     old = json.loads(read_regular_file(copy)[0])
     made, retired = drop_retired_settings(old)
+    if not retired:
+        return
+
+    def text(doc):
+        # As text, because Python takes 1 and true for equal.
+        return json.dumps(doc, sort_keys=True)
+
+    newest = newest_dropped_backup()
+    if newest and not os.path.samefile(newest, backup_dir):
+        last = os.path.join(newest, "files", next(e["copy"] for e in load_backup(newest)["files"] if e["exists"]))
+        if text(json.loads(read_regular_file(last)[0])) != text(old):
+            raise Refusal(f"{newest} is a newer backup of drop-retired-settings with another es.json, and this older one "
+                          "would undo what changed between them, such as a network grant taken out; nothing was changed. "
+                          "Restore the newer one")
     try:
         now = json.loads(read_regular_file(host(ES_CONFIG))[0])
     except FileNotFoundError:
-        return
-    # As text, because Python takes 1 and true for equal.
-    if retired and json.dumps(now, sort_keys=True) not in {json.dumps(doc, sort_keys=True) for doc in (old, made)}:
-        raise Refusal(f"{ES_CONFIG} has changed since drop-retired-settings made this backup, and the old file would undo "
-                      "that, such as a network grant taken out since; nothing was changed. Only to go back to the ES from "
-                      f"before that command: make the same change in a copy of {copy} and install the copy by hand")
+        now = None
+    if now is None or text(now) not in (text(old), text(made)):
+        raise Refusal(f"{ES_CONFIG} is gone or has changed since drop-retired-settings made this backup, and the old file "
+                      "could undo a change, such as a network grant taken out; nothing was changed. Only to go back to the "
+                      "ES from before that command: switch SPIRE on (sudo scripts/remote_alpha_identity_services.sh on "
+                      f"--apply), make the same change in a copy of {copy} and install the copy by hand")
+
+
+def runs_can_get_identities():
+    """Whether SPIRE is on with both its server and its agent; without either,
+    an ES that gives its runs a SPIRE identity starts none."""
+    state, units, _ = read_spire_state()
+    return state == "on" and units["spire-server.service"] == units["spire-agent.service"] == "on"
 
 
 def refuse_without_spire(manifest, backup_dir):
@@ -2108,7 +2195,7 @@ def refuse_without_spire(manifest, backup_dir):
     for copy in copies:
         execution = json.loads(read_regular_file(os.path.join(backup_dir, "files", copy))[0]).get("execution")
         if isinstance(execution, dict) and "spire_workload_api_socket_path" in execution \
-                and any(state != "active" for state in identity_services().values()):
+                and not runs_can_get_identities():
             raise Refusal("the ES in this backup gives its runs a SPIRE identity, and SPIRE is not on; "
                           "run sudo scripts/remote_alpha_identity_services.sh on --apply first; nothing was changed")
 
@@ -2149,8 +2236,12 @@ def cmd_drop_retired_settings(args):
     new_doc, changes = drop_retired_settings(json.loads(data))
     report = {"changes": changes}
     if changes and not args.dry_run:
-        report["backup_dir"] = os.path.join(backup_root_ready(),
-                                            time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-drop-retired-settings")
+        report["backup_dir"] = os.path.join(backup_root_ready(), time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + DROPPED_BACKUP)
+        newest = newest_dropped_backup()
+        if newest and report["backup_dir"] <= newest:
+            # restore takes the last name for the last backup.
+            raise Refusal(f"the clock is not past the last backup, {newest}; nothing was changed. Set the clock right and "
+                          "run this again")
         backup_files(report["backup_dir"], [path])
         atomic_replace(path, render_json(new_doc).encode(), st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
     say(json.dumps(report))

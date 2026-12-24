@@ -296,6 +296,12 @@ args = sys.argv[1:]
 if args == ["daemon-reload"]:
     with open(os.path.join(STATE, "daemon-reloads"), "a") as fh:
         fh.write("reload\n")
+    hold = os.path.join(STATE, "hold-reload")
+    if os.path.exists(hold):
+        with open(os.path.join(STATE, "held-reloads"), "a") as fh:
+            fh.write("reload\n")
+        while os.path.exists(hold):
+            time.sleep(0.05)
     for u in cfg:
         open(os.path.join(STATE, u + ".loaded-definition"), "w").write(definition(u))
     sys.exit(0)
@@ -314,7 +320,11 @@ if len(args) == 3 and args[0] in ("enable", "disable") and args[1] == "--now":
         os.unlink(marker)
     if cfg[unit].get("timer"):
         sys.exit(0)
-    sys.exit(start(unit) if args[0] == "enable" else stop(unit))
+    rc = start(unit) if args[0] == "enable" else stop(unit)
+    if cfg[unit].get("leaves"):
+        # Something the unit started lives on: a folder that turns up in /proc.
+        os.rename(*cfg[unit]["leaves"])
+    sys.exit(rc)
 cmd, unit = args[0], args[1]
 if unit not in cfg:
     sys.exit(5)
@@ -362,17 +372,22 @@ sys.exit(1)
 `
 
 // The fake setpriv accepts exactly the argument form the helper uses, for
-// the expected account, logs it and runs the command as the test user.
-const spireAgentHelperFakeSetpriv = `import json, os, sys
+// the expected account, logs it and runs the command as the test user. The one
+// agent that the helper starts itself must end with the helper.
+const spireAgentHelperFakeSetpriv = `import ctypes, json, os, sys
 LOG, USER, GROUP = %q, %q, %q
 args = sys.argv[1:]
-expected = ["--reuid=" + USER, "--regid=" + GROUP, "--init-groups", "--reset-env", "--"]
-if args[:5] != expected or len(args) < 6:
+expected = ["--reuid=" + USER, "--regid=" + GROUP, "--init-groups", "--reset-env"] + ["--pdeathsig=KILL"] * ("-joinTokenFile" in args) + ["--"]
+command = args[len(expected):]
+if args[:len(expected)] != expected or not command:
     sys.stderr.write("fake setpriv: unexpected arguments %%r\n" %% (args,))
     sys.exit(97)
 with open(LOG, "a") as fh:
     fh.write(json.dumps({"tool": "setpriv", "argv": args}) + "\n")
-os.execve(args[5], args[5:], {"PATH": "/usr/local/bin:/bin:/usr/bin", "HOME": "/", "USER": USER, "LOGNAME": USER})
+if "--pdeathsig=KILL" in expected:
+    PR_SET_PDEATHSIG, SIGKILL = 1, 9
+    ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, SIGKILL)
+os.execve(command[0], command, {"PATH": "/usr/local/bin:/bin:/usr/bin", "HOME": "/", "USER": USER, "LOGNAME": USER})
 `
 
 // A shim in front of a real SPIRE binary logs its argv, and for
@@ -759,6 +774,7 @@ func newSPIREAgentHelperBox(t *testing.T, svidTTL string) *spireAgentHelperBox {
 		"spire_server_bin":      shimServer,
 		"spire_agent_bin":       shimAgent,
 		"systemctl_bin":         b.systemctl,
+		"proc_dir":              emptyProcDir(t, root),
 		"setpriv_bin":           setpriv,
 		"openssl_bin":           openssl,
 		"tmpfiles_bin":          tmpfiles,
@@ -775,6 +791,17 @@ func newSPIREAgentHelperBox(t *testing.T, svidTTL string) *spireAgentHelperBox {
 	}
 	b.writeJSON(b.layoutPath, layout)
 	return b
+}
+
+// emptyProcDir is a /proc without a process. The tests start SPIRE themselves,
+// which the helpers would take for programs that systemd does not know.
+func emptyProcDir(t *testing.T, root string) string {
+	t.Helper()
+	dir := filepath.Join(root, "proc")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 func (b *spireAgentHelperBox) write(path, content string, mode os.FileMode) {
@@ -1982,6 +2009,38 @@ func (w *spireAgentHelperProcWatch) finish() map[string]bool {
 	return w.lines
 }
 
+// A SIGKILL leaves the helper no time to stop the agent that it started to get
+// a new identity, and systemd does not know that agent. It ends with the helper.
+func TestRemoteAlphaSPIREAgentRecoverLeavesNoAgentWhenKilled(t *testing.T) {
+	t.Parallel()
+	b := newSPIREAgentHelperBox(t, "15s")
+	b.bootstrapLikeTheBox()
+	b.helper("pin", "--apply").expect(t, 0, "ok")
+	b.expireAgent()
+	// The shim holds the agent at its start, still under the helper's account.
+	b.write(b.holdAttest, "", 0o644)
+	helper, _ := b.startHelper("recover", "--apply")
+	b.waitFor("the held attesting run", 60*time.Second, func() bool { return b.attestingRuns() == 1 })
+	attesting := func() []string {
+		found := []string{}
+		procs, _ := filepath.Glob("/proc/[0-9]*/cmdline")
+		for _, p := range procs {
+			if data, err := os.ReadFile(p); err == nil && strings.Contains(string(data), "-joinTokenFile\x00"+b.scratch) {
+				found = append(found, strings.ReplaceAll(string(data), "\x00", " "))
+			}
+		}
+		return found
+	}
+	if len(attesting()) != 1 {
+		t.Fatalf("while the helper waits for its agent, these run: %q", attesting())
+	}
+	if err := helper.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = helper.Wait()
+	b.waitFor("the agent to end with its helper", 10*time.Second, func() bool { return len(attesting()) == 0 })
+}
+
 // expireAgent stops the agent unit and waits until its SVID has expired.
 // The agent's own SVID can be newer than the server's record: SPIRE
 // promotes a renewed SVID in the record only when the agent first presents
@@ -2463,6 +2522,7 @@ func TestRemoteAlphaSPIREAgentLayoutPinsBoxValues(t *testing.T) {
 		"spire_server_bin":       "/usr/local/bin/spire-server",
 		"spire_agent_bin":        "/usr/local/bin/spire-agent",
 		"systemctl_bin":          "/usr/bin/systemctl",
+		"proc_dir":               "/proc",
 		"setpriv_bin":            "/usr/bin/setpriv",
 		"openssl_bin":            "/usr/bin/openssl",
 		"tmpfiles_bin":           "/usr/bin/systemd-tmpfiles",

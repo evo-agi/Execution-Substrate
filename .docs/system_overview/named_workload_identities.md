@@ -135,8 +135,9 @@ Off And On"). Vault stays on:
   ends the role: from then on a run of an older ES can no longer read a secret
   from Vault. WI-3g starts SPIRE from empty, which ends the entry. So neither
   reaches a host with named identities.
-- Switched on again, SPIRE gives the shared identity only to a process of root
-  on the host that can open the SPIRE agent's socket. No run has that socket.
+- Switched on again, SPIRE gives an identity to each process on the host that an
+  entry in its data selects and that can open the SPIRE agent's socket. The
+  shared entry selects the processes of root. No run has that socket.
 - The scripts that set up and check the shared Vault role leave in a change of
   their own.
 

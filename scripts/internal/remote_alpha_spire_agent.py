@@ -120,6 +120,7 @@ class Layout:
     spire_server_bin: str = "/usr/local/bin/spire-server"
     spire_agent_bin: str = "/usr/local/bin/spire-agent"
     systemctl_bin: str = "/usr/bin/systemctl"
+    proc_dir: str = "/proc"
     setpriv_bin: str = "/usr/bin/setpriv"
     openssl_bin: str = "/usr/bin/openssl"
     tmpfiles_bin: str = "/usr/bin/systemd-tmpfiles"
@@ -552,7 +553,7 @@ class Runner:
     def env(self) -> dict:
         return {"PATH": self.L.command_path_env, "LC_ALL": "C"}
 
-    def as_spire(self, argv: list[str]) -> list[str]:
+    def as_spire(self, argv: list[str], *options: str) -> list[str]:
         if _IN_SPIRE_VIEW:
             # The SPIRE data check already runs as the SPIRE account.
             return list(argv)
@@ -562,6 +563,7 @@ class Runner:
             f"--regid={self.L.spire_group}",
             "--init-groups",
             "--reset-env",
+            *options,
             "--",
         ] + argv
 
@@ -1497,21 +1499,81 @@ def take_lock(L: Layout):
     return fd
 
 
+# --- SPIRE's state ---
+# Whether SPIRE is on, switched off or neither on this host. The SPIRE agent
+# helper (scripts/internal/remote_alpha_spire_agent.py, which the SPIRE switch
+# uses), the ES upgrade (scripts/internal/remote_alpha_upgrade_es.py) and the
+# runtime security boundary checker
+# (scripts/internal/remote_alpha_runtime_security_boundary_check.sh) carry this
+# block word for word, and a test holds them together.
+SPIRE_UNITS = ("execution-substrate-spire-bundle-refresh.timer", "spire-agent.service", "spire-server.service")
+SPIRE_UNIT_PROPERTIES = ("LoadState", "ActiveState", "UnitFileState", "MainPID")
+SPIRE_PROGRAMS = ("spire-agent", "spire-server")
+
+
+def spire_unit_state(props):
+    """on, off, absent, or what systemd says when it is none of them. Off is
+    stopped and not started at boot. A unit that is stopped but still starts at
+    boot, or that failed, is not off: something else stopped it. A unit without
+    a file is absent only when it does not run either."""
+    active, enabled = props.get("ActiveState") or "unknown", props.get("UnitFileState") or "unknown"
+    if props.get("LoadState") == "not-found":
+        return "absent" if active == "inactive" else f"{active} without a unit file"
+    return {("active", "enabled"): "on", ("inactive", "disabled"): "off"}.get((active, enabled), f"{active} and {enabled}")
+
+
+def spire_processes(proc_dir):
+    """(PID, program) of each SPIRE agent and server that runs, whatever
+    started it. Their other commands, such as a health check, do not count."""
+    found = []
+    for pid in sorted((name for name in os.listdir(proc_dir) if name.isdigit()), key=int):
+        try:
+            with open(os.path.join(proc_dir, pid, "cmdline"), "rb") as handle:
+                argv = handle.read().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it ended in the meantime
+        program = os.path.basename(argv[0]).decode("utf-8", "replace")
+        if program in SPIRE_PROGRAMS and argv[1:2] == [b"run"]:
+            found.append((pid, program))
+    return found
+
+
+def spire_state(show, units=SPIRE_UNITS, proc_dir="/proc"):
+    """(state, units, strays). state is on, off, absent or, when it is none of
+    them, mixed. units has the state of each unit, and strays the SPIRE
+    programs that run outside the units: with one of those SPIRE is neither on
+    nor off, whatever systemd says. show(unit) gives SPIRE_UNIT_PROPERTIES."""
+    props = {unit: show(unit) for unit in units}
+    states = {unit: spire_unit_state(p) for unit, p in props.items()}
+    main = {p.get("MainPID") for p in props.values()}
+    strays = [(pid, program) for pid, program in spire_processes(proc_dir) if pid not in main]
+    kinds = set(states.values()) - {"absent"} or {"absent"}
+    state = "mixed" if strays or len(kinds) > 1 or not kinds <= {"on", "off", "absent"} else kinds.pop()
+    return state, states, strays
+
+
+def spire_stray_text(strays):
+    """One line that names the programs and how to end them."""
+    return (", ".join(f"process {pid} runs {program}" for pid, program in strays) + " outside systemd's units; end "
+            f"{'it' if len(strays) == 1 else 'them'} with sudo kill {' '.join(pid for pid, _ in strays)}")
+
+
+# --- end of SPIRE's state ---
+
+
 SWITCH_SCRIPT = "scripts/remote_alpha_identity_services.sh"
 
 
-def switched_off(r: Runner, *units: str) -> bool:
-    """Whether every one of the units is stopped and not started at boot, as
-    SWITCH_SCRIPT leaves them. One that failed or stopped by itself is not
-    switched off."""
-    states = [r.unit_props(unit, ["ActiveState", "UnitFileState"]) for unit in units]
-    return all((s.get("ActiveState"), s.get("UnitFileState")) == ("inactive", "disabled") for s in states)
+def read_spire_state(r: Runner) -> tuple[str, dict, list]:
+    L = r.L
+    units = (L.refresh_unit_name + ".timer", L.agent_unit, L.server_unit)
+    return spire_state(lambda unit: r.unit_props(unit, list(SPIRE_UNIT_PROPERTIES)), units, L.proc_dir)
 
 
 def require_server(r: Runner, rep: Report) -> None:
     unit = r.unit(r.L.server_unit)
     if unit.get("ActiveState") != "active":
-        if switched_off(r, r.L.server_unit):
+        if read_spire_state(r)[0] == "off":
             raise Refusal(f"{r.L.server_unit} is switched off; run sudo {SWITCH_SCRIPT} on --apply first")
         raise Refusal(f"{r.L.server_unit} is {unit.get('ActiveState', 'unknown')}; start it first")
     check_server_socket(r)
@@ -2011,11 +2073,14 @@ class TimerInstall:
 
 def mode_status(r: Runner, rep: Report) -> None:
     L = r.L
-    if switched_off(r, L.server_unit, L.agent_unit):
-        for unit in (L.server_unit, L.agent_unit):
-            rep.check(unit, "ok", "switched off")
+    spire, units, strays = read_spire_state(r)
+    if spire == "off":
+        for unit, state in units.items():
+            rep.check(unit, "ok", "switched off" if state == "off" else state)
         rep.result, rep.message = "switched off", f"SPIRE is switched off on purpose; sudo {SWITCH_SCRIPT} on --apply switches it on. Nothing else was checked"
         return
+    if strays:
+        rep.check("SPIRE programs", "attention", spire_stray_text(strays))
     now = utc_now()
     for unit in (L.server_unit, L.agent_unit) + tuple(L.dependent_units):
         props = r.unit(unit)
@@ -2394,9 +2459,11 @@ def attest_once(r: Runner, rep: Report, old_id: str, alias: str, spire_uid: int,
             proc = subprocess.Popen(
                 # -trustBundle makes SPIRE refuse to start if its own reading
                 # of agent.conf still has insecure_bootstrap ("only one of ...").
+                # --pdeathsig ends this agent with this process, also when a
+                # SIGKILL leaves no time to stop it: systemd does not know it.
                 r.as_spire([L.spire_agent_bin, "run", "-config", L.agent_config,
                             "-trustBundle", L.bundle_path, "-trustBundleFormat", "pem",
-                            "-joinTokenFile", token_path]),
+                            "-joinTokenFile", token_path], "--pdeathsig=KILL"),
                 stdin=subprocess.DEVNULL, stdout=log_fd, stderr=subprocess.STDOUT,
                 env=r.env(), cwd="/", start_new_session=True,
                 preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask),
