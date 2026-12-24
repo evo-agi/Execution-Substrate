@@ -8364,6 +8364,15 @@ included, and a result the older ES retained is never served through ES
 submitter, `execution_not_found` otherwise); the operator can still read
 both on the host.
 
+A rollback to an ES that gives its runs a login for Vault (`es.json` has
+`workload_vault_auth`) brings back that login's settings and not the Vault it
+was for. Where `scripts/vault_setup.sh` has set up the services' own Vault
+since ([secret store](secret_store.md), section 7), a run of that ES that reads
+a secret from Vault fails, while the ES answers as ready. The runbook
+[Secret Store Setup](../../.runbooks/system/Governed%20Execution%20ES%20Secret%20Store%20Setup.md),
+"Rolling ES back", says how to find out before a rollback and what the ways out
+are.
+
 The tests (`scripts/remote_alpha_upgrade_es_test.go`,
 `scripts/remote_alpha_upgrade_es_host_test.go` and
 `scripts/remote_alpha_upgrade_es_config_check_test.go`) run `check`,

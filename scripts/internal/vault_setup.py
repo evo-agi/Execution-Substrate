@@ -79,7 +79,7 @@ class Layout:
     dropin: str = "/etc/systemd/system/vault.service.d/50-execution-substrate.conf"
     # Vault's own folder: its configuration, certificate and key. Not
     # /etc/vault.d, which HashiCorp's package gives to Vault's account.
-    server_dir: str = "/etc/execution-substrate/vault"
+    server_dir: str = "/etc/execution-substrate/vault-server"
     # What the services get: Vault's CA, their login certificates and keys,
     # and for each one the settings for its configuration.
     services_dir: str = "/etc/execution-substrate/secret-store"
@@ -848,8 +848,12 @@ def try_service(L: Layout, service: Service, keys: dict[str, list[dict]]) -> dic
     status, document = vault.request("POST", "auth/cert/login", {"name": service.name}, login=login)
     if status != 200:
         raise Failure(f"Vault refused the login with HTTP {status}: run this script's action configure")
-    token = document["auth"]["client_token"]
+    auth = document["auth"]
+    token = auth["client_token"]
     wrong, signatures = [], {}
+    # The services' client takes no other token.
+    if auth["token_type"] != "batch" or auth["lease_duration"] != ROLE_TOKEN_SECONDS:
+        wrong.append(f"its login gives a {auth['token_type']} token for {auth['lease_duration']} seconds, not a batch token for {ROLE_TOKEN_SECONDS}")
 
     def expect(wanted: int, what: str, method: str, path: str, body: dict | None = None) -> dict:
         found, answer = vault.request(method, path, body, token=token)

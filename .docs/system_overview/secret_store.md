@@ -186,7 +186,7 @@ operator are in the runbook
 
 | Place on the host | What | Who can read it |
 | --- | --- | --- |
-| `/etc/execution-substrate/vault/` | Vault's configuration, certificate and private key | the private key and the configuration: root and Vault's group |
+| `/etc/execution-substrate/vault-server/` | Vault's configuration, certificate and private key | the private key and the configuration: root and Vault's group |
 | `/etc/execution-substrate/secret-store/` | Vault's CA; for each service its login certificate with CA and private key, and its settings | a private key: root and that service's group. The rest: everyone |
 | `/var/lib/execution-substrate-vault/data-<time>/` | what a Vault stores, encrypted by Vault | Vault's user |
 | `/etc/systemd/system/vault.service.d/50-execution-substrate.conf` | makes `vault.service` of HashiCorp's package start with this configuration | everyone |
@@ -217,8 +217,16 @@ operator are in the runbook
   `secret_store` for the service's configuration, and the names and public keys
   of its signing keys. It holds nothing secret, and no service reads it.
 - **An earlier Vault** on the host is stopped, and neither its data nor its
-  configuration is deleted. The older scripts for the Vault of Remote Alpha
-  (`scripts/remote_alpha_reset_disposable_vault.sh` and
+  configuration is deleted.
+- **Runs lose their Vault.** An ES whose `es.json` has the setting
+  `workload_vault_auth` gives its runs a login for the earlier Vault. The new
+  one has no login method, role or secret for runs, and no run can reach
+  `127.0.0.1` of the host. So a run of such an ES that reads a secret from
+  Vault fails. This is also true for an older ES that the rollback of an
+  upgrade brings back later: it starts and answers as ready, and only those
+  runs fail.
+- **Two Vaults, two sets of scripts.** The older scripts for the Vault of
+  Remote Alpha (`scripts/remote_alpha_reset_disposable_vault.sh` and
   `scripts/remote_alpha_vault_workload_auth_bootstrap.sh`) are for that Vault
   and must not be used on this one.
 

@@ -376,6 +376,27 @@ func (r *vaultRoot) call(t *testing.T, method, path string, body any) map[string
 	return answer
 }
 
+// rights are the roles and policies of the services as Vault has them, without
+// the CA of each role, which has to be the one in the service's file.
+func (h *vaultHost) rights(t *testing.T) string {
+	t.Helper()
+	r := h.root(t)
+	var found []any
+	for _, service := range []string{"ags", "egs", "es"} {
+		role := r.call(t, http.MethodGet, "auth/cert/certs/"+service, nil)["data"].(map[string]any)
+		if role["certificate"] != string(h.read(t, "etc/secret-store/"+service+"-ca.pem")) {
+			t.Errorf("the role %s takes another CA than that of its login certificate", service)
+		}
+		delete(role, "certificate")
+		found = append(found, role, r.call(t, http.MethodGet, "sys/policies/acl/"+service, nil)["data"])
+	}
+	text, err := json.MarshalIndent(found, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(text)
+}
+
 func (r *vaultRoot) names(t *testing.T, path string) []string {
 	t.Helper()
 	status, answer := r.request(t, http.MethodGet, path+"?list=true", nil)
@@ -447,6 +468,12 @@ func TestVaultSetupFromEmpty(t *testing.T) {
 	h := newVaultHost(t)
 	first := h.init(t)
 
+	// The root token that Vault gives out with a new unseal key is not a token
+	// from before: init itself has revoked it.
+	if strings.Contains(first.output, "old tokens revoked") {
+		t.Errorf("init left the first root token to configure:\n%s", first.output)
+	}
+
 	t.Run("the unseal key goes only to the terminal", func(t *testing.T) {
 		if len(h.key) != 44 {
 			t.Fatalf("the unseal key has %d characters", len(h.key))
@@ -515,6 +542,41 @@ func TestVaultSetupFromEmpty(t *testing.T) {
 		h.root(t).call(t, http.MethodPost, "secrets/data/es/nomad-token", map[string]any{"data": map[string]string{"value": "a token"}})
 		if secret, err := es.Read(t.Context(), "nomad-token"); err != nil || secret != "a token" {
 			t.Errorf("es reads %q, %v", secret, err)
+		}
+	})
+
+	t.Run("each service's rights, word by word", func(t *testing.T) {
+		root := h.root(t)
+		for service, policy := range map[string]string{
+			"ags": `path "transit/sign/ags-signing-1" { capabilities = ["update"] }` + "\n",
+			"egs": `path "transit/sign/egs-signing-1" { capabilities = ["update"] }` + "\n",
+			"es":  `path "secrets/data/es/*" { capabilities = ["read"] }` + "\n",
+		} {
+			if got := root.call(t, http.MethodGet, "sys/policies/acl/"+service, nil)["data"].(map[string]any)["policy"]; got != policy {
+				t.Errorf("the policy %s is %q", service, got)
+			}
+			role := root.call(t, http.MethodGet, "auth/cert/certs/"+service, nil)["data"].(map[string]any)
+			ca := h.certificate(t, "etc/secret-store/"+service+"-ca.pem")
+			if block, rest := pem.Decode([]byte(role["certificate"].(string))); block == nil || !bytes.Equal(block.Bytes, ca.Raw) || len(bytes.TrimSpace(rest)) != 0 {
+				t.Errorf("the role %s does not take its own CA alone: %v", service, role["certificate"])
+			}
+			san := h.certificate(t, "etc/secret-store/"+service+".pem").URIs
+			if len(san) != 1 {
+				t.Fatalf("the login certificate of %s names %v", service, san)
+			}
+			for field, want := range map[string]string{
+				"allowed_uri_sans":        "[" + san[0].String() + "]",
+				"token_policies":          "[" + service + "]",
+				"token_bound_cidrs":       "[127.0.0.1]",
+				"token_type":              "batch",
+				"token_ttl":               "60",
+				"token_max_ttl":           "60",
+				"token_no_default_policy": "true",
+			} {
+				if got := fmt.Sprint(role[field]); got != want {
+					t.Errorf("the role %s has %s %s, not %s", service, field, got, want)
+				}
+			}
 		}
 	})
 
@@ -828,7 +890,10 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 		{"the role of es has lost its certificate", role("es", func(role map[string]any) {
 			role["certificate"] = string(h.read(t, "etc/secret-store/ags-ca.pem"))
 		}), "es can use Vault, as the user " + h.accounts["es"] + ": Vault refused the login with HTTP 400: run this script's action configure"},
-		{"the tokens of es live for a day", role("es", func(role map[string]any) { role["token_ttl"], role["token_max_ttl"] = 86400, 86400 }), ""},
+		{"the tokens of es live for a day", role("es", func(role map[string]any) { role["token_ttl"], role["token_max_ttl"] = 86400, 86400 }),
+			"es can do in Vault what it should, and no more: its login gives a batch token for 86400 seconds, not a batch token for 60"},
+		{"Vault stores the tokens of es", role("es", func(role map[string]any) { role["token_type"] = "service" }),
+			"es can do in Vault what it should, and no more: its login gives a service token for 60 seconds, not a batch token for 60"},
 		{"es may log in from everywhere", role("es", func(role map[string]any) { role["token_bound_cidrs"] = nil }), ""},
 		{"es has to have a common name", role("es", func(role map[string]any) { role["allowed_common_names"] = []string{"secret store login es"} }), ""},
 		{"no audit log", func(t *testing.T, r *vaultRoot) { r.call(t, http.MethodDelete, "sys/audit/stdout", nil) },
@@ -881,6 +946,11 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 		{"another drop-in", file(func(t *testing.T) {
 			h.replace(t, "etc/systemd/vault.service.d/50-execution-substrate.conf", "MemorySwapMax=0", "MemorySwapMax=infinity")
 		}), "Vault's service starts with the configuration of this script: it does not: run configure"},
+		{"systemd has not read the drop-in", file(func(t *testing.T) {
+			unit := h.unit(t)
+			unit["exec"] = unit["package_exec"]
+			h.writeUnit(t, unit)
+		}), "Vault's service starts with the configuration of this script: it does not: run configure"},
 		{"not started with the host", file(func(t *testing.T) {
 			unit := h.unit(t)
 			unit["enabled"] = false
@@ -888,6 +958,7 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 		}), "Vault's service starts with the configuration of this script: it does not: run configure"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			before := h.rights(t)
 			test.breaks(t, h.root(t))
 			broken := h.run(t, "check")
 			if test.wanted == "" {
@@ -903,6 +974,9 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 			repair.requireGood(t)
 			if test.wanted == "" && !strings.Contains(repair.output, "role es written\n") {
 				t.Errorf("configure did not repair it:\n%s", repair.output)
+			}
+			if after := h.rights(t); after != before {
+				t.Errorf("the rights are\n%s\nand were\n%s", after, before)
 			}
 		})
 	}
@@ -942,6 +1016,17 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 	root.call(t, http.MethodPost, "transit/keys/es-signing-1/config", map[string]any{"deletion_allowed": true})
 	root.call(t, http.MethodDelete, "transit/keys/es-signing-1", nil)
 	h.configure(t).requireGood(t)
+
+	// Somebody else could swap the files in such a folder.
+	for _, folder := range []string{"etc/vault", "etc/secret-store"} {
+		if err := os.Chmod(h.path(folder), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		h.run(t, "check").requireFailure(t, "vault setup: "+h.path(folder)+" must be a folder that belongs to root and that only root can change")
+		if err := os.Chmod(h.path(folder), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	// What has the right name and is of another kind stops the run.
 	for path, kind := range map[string]string{"sys/audit/stdout": "audit log stdout", "sys/mounts/transit": "secrets engine transit", "sys/mounts/secrets": "secrets engine secrets"} {
@@ -1001,6 +1086,9 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 	} {
 		spoil()
 		h.configure(t).requireFailure(t, "vault setup: the key "+name+" in Vault is not one that this script made")
+		if name == "ags-signing-1" {
+			h.run(t, "check").requireFailure(t, "ags can do in Vault what it should, and no more: the signature of ags-signing-1 does not fit the public key in "+h.path("etc/secret-store/ags.json"))
+		}
 		if tokens := h.root(t).names(t, "auth/token/accessors"); len(tokens) != 1 {
 			t.Errorf("%d tokens are valid after a failed run, and only the test's own should be", len(tokens))
 		}

@@ -174,7 +174,9 @@ var secretStoreRules = []string{
 	"The service has to be restarted after that, because it reads its certificate only when it starts.",
 	"- **Signing keys are numbered**, `ags-signing-1` being the first of AGS. Vault makes them and never gives out the private part. `configure` makes the first one when a service has none.",
 	"- **Settings.** `<service>.json` in the second folder holds the group `secret_store` for the service's configuration, and the names and public keys of its signing keys. It holds nothing secret, and no service reads it.",
-	"- **An earlier Vault** on the host is stopped, and neither its data nor its configuration is deleted. The older scripts for the Vault of Remote Alpha",
+	"- **An earlier Vault** on the host is stopped, and neither its data nor its configuration is deleted.",
+	"- **Runs lose their Vault.** An ES whose `es.json` has the setting `workload_vault_auth` gives its runs a login for the earlier Vault. The new one has no login method, role or secret for runs, and no run can reach `127.0.0.1` of the host. So a run of such an ES that reads a secret from Vault fails. This is also true for an older ES that the rollback of an upgrade brings back later: it starts and answers as ready, and only those runs fail.",
+	"- **Two Vaults, two sets of scripts.** The older scripts for the Vault of Remote Alpha",
 	"are for that Vault and must not be used on this one.",
 	"1. a package beside `internal/secretstore/vault` that implements the interface;",
 	"2. a value for `type`, and its case in `internal/secretstore/storeconfig`;",
@@ -357,8 +359,25 @@ func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
 		}
 	}
 
+	// The runbook's note about the probe of the host firewall has to go when
+	// the probe no longer looks for Vault.
+	firewall := mustRead(t, "scripts/internal/remote_alpha_host_firewall.py")
+	assertContainsAll(t, "scripts/internal/remote_alpha_host_firewall.py", firewall,
+		`{"label": "vault", "kind": "tcp", "host": vault, "port": settings["vault_port"], "expect": "connected"},`, `print(f"host to Vault source: unknown (no connection to `)
+	assertContainsAll(t, vaultSetupRunbook, runbook, "so it prints `FAIL vault` and `FAIL host to Vault source: unknown` once the new Vault runs.")
+
 	assertContainsAll(t, ".docs/system_overview/remote_supported_host_alpha.md", compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
-		"The reset helper and the workload-auth bootstrap must not be used on it.")
+		"The reset helper and the workload-auth bootstrap must not be used on it.",
+		"a run of that ES that reads a secret from Vault fails, while the ES answers as ready. The runbook [Secret Store Setup](../../.runbooks/system/Governed%20Execution%20ES%20Secret%20Store%20Setup.md), \"Rolling ES back\", says how to find out before a rollback and what the ways out are.")
+	// A rollback of ES cannot say that its runs have lost their Vault, so the
+	// two places where an operator decides about it do.
+	assertContainsAll(t, vaultSetupRunbook, compactText(runbook),
+		"- **Runs that read secrets from that Vault fail from then on.** Find out in step 3 whether the host has such runs. An older ES can bring them back later: read \"Rolling ES back\" below before you roll an ES upgrade back.",
+		"So after step 4 every run that reads a secret from Vault fails, and all others work as before. If you need runs that read secrets, stop here.",
+		"## Rolling ES back The rollback of an ES upgrade (`scripts/remote_alpha_upgrade_es.sh rollback`) can bring back an older ES that gives its runs a login for Vault. That ES starts and answers as ready, and neither the rollback nor a health check says that its runs can no longer read a secret from Vault.",
+		"- As long as no service uses the new Vault, bring the Vault from before back too: step 9, then open it with its own unseal key.",
+		"ssh \"$BOX_SSH\" \"sudo rm "+field("services_dir")+"/<service>.pem\"",
+	)
 	assertContainsAll(t, ".docs/system_overview/boundaries.md", mustRead(t, ".docs/system_overview/boundaries.md"),
 		"The Vault that keeps the services' own secrets is not part of this proof: its setup is `scripts/vault_setup.sh` ([secret store](secret_store.md), section 7)")
 }

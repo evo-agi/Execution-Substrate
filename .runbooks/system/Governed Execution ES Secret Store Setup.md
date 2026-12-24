@@ -13,7 +13,8 @@ Vault encrypts what it stores. The **unseal key** opens it. There is one, `init`
 ## What do I need?
 
 - **No service uses this Vault yet.** AGS and EGS still sign with the keys in their configuration files. Until the version that changes this is installed, this runbook changes nothing for them.
-- **The Vault that runs on the host now will be stopped.** Workloads that log in to it cannot do so any more. Its data and its configuration stay where they are, and step 9 brings it back.
+- **The Vault that runs on the host now will be stopped.** Its data and its configuration stay where they are, and step 9 brings it back. It comes back sealed, so make sure that you still have its own unseal key.
+- **Runs that read secrets from that Vault fail from then on.** Find out in step 3 whether the host has such runs. An older ES can bring them back later: read "Rolling ES back" below before you roll an ES upgrade back.
 - A Linux host with systemd, HashiCorp's package `vault` (`scripts/70_linux_setup.sh` installs it; tried with version 2.2.2), OpenSSL 3, and Python 3.10 or later at `/usr/bin/python3`.
 - An SSH login to the host that may use `sudo`, and an Execution-Substrate checkout of the merged commit on your machine.
 - Your password manager, open.
@@ -58,6 +59,14 @@ echo "$ACCOUNTS"
 ```
 
 Expect one line like ` --account ags=ags --account egs=egs --account es=es`. Each service gets a private key for Vault that only root and its own user can read, so the names have to be right. A service that is not installed yet shows as `root`: write the name of the user it will run as in `ACCOUNTS` instead.
+
+Then look whether the ES on the host gives its runs a login for Vault:
+
+```bash
+ssh "$BOX_SSH" "sudo grep -c '\"workload_vault_auth\"' /etc/execution-substrate/es.json"
+```
+
+`0` means that no run uses Vault, and nothing changes for runs. `1` means that runs can log in to the Vault of today. The new one has no login and no secrets for runs, and a run cannot reach it. So after step 4 every run that reads a secret from Vault fails, and all others work as before. If you need runs that read secrets, stop here.
 
 ### 4. Make the Vault
 
@@ -129,6 +138,29 @@ ssh "$BOX_SSH" "sudo rm /etc/systemd/system/vault.service.d/50-execution-substra
 
 Expect `active`. The Vault from before is sealed and takes its own unseal key. To use the new Vault again, run step 8: `configure` puts the file back.
 
+### 10. If somebody else may have read a login key
+
+Whoever has a service's private key in `/etc/execution-substrate/secret-store/` can log in to Vault as that service, from this host. Remove the certificate, then run step 8:
+
+```bash
+ssh "$BOX_SSH" "sudo rm /etc/execution-substrate/secret-store/<service>.pem"
+```
+
+`configure` makes a new key and a new certificate, and Vault takes only those from then on. It cannot take back what was signed or read with the old one.
+
+## Rolling ES back
+
+The rollback of an ES upgrade (`scripts/remote_alpha_upgrade_es.sh rollback`) can bring back an older ES that gives its runs a login for Vault. That ES starts and answers as ready, and neither the rollback nor a health check says that its runs can no longer read a secret from Vault. So look first, in the folder that you are about to give to `--backup-dir`:
+
+```bash
+ssh "$BOX_SSH" "sudo grep -rlI '\"workload_vault_auth\"' '<backup folder>/files'"
+```
+
+No output: this does not concern you. If it names a file and your runs read secrets from Vault, there are two ways:
+
+- Roll back all the same, do without those runs, and upgrade ES again soon.
+- As long as no service uses the new Vault, bring the Vault from before back too: step 9, then open it with its own unseal key. Once AGS and EGS sign through the new Vault this way is closed, because they could not sign any more.
+
 ## What do the failures mean?
 
 The script ends with exit status 0 when everything is as it should be, 1 when something is not, and 2 when the command was mistyped. A line that starts with `[fail]` or `vault setup:` says what is wrong.
@@ -150,17 +182,19 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | `another run of this script is under way: …` | wait for it. If its window is gone, `sudo fuser -v /run/execution-substrate-vault-setup.lock` names it |
 | `<service> can use Vault, as the user <name>: …` | a wrong name in `ACCOUNTS` (step 3), or a folder above the files that this user cannot enter |
 
+One more line comes from another script. `scripts/remote_alpha_host_firewall.sh --probe` still expects that a container can reach Vault, so it prints `FAIL vault` and `FAIL host to Vault source: unknown` once the new Vault runs. That is as it should be: containers cannot reach the new Vault. Every other line of the probe has to say `PASS`.
+
 ## Notes
 
 - **A lost unseal key cannot be replaced.** As long as Vault is open, the services go on. After the next restart nobody can open it, and what it holds is lost. The services then need new signing keys from a new `init` (step 4).
-- **`init` never deletes a Vault.** The data of each one is in a folder with the time in its name, `/var/lib/execution-substrate-vault/data-<time>`. The configuration that named the last one is kept as `/etc/execution-substrate/vault/vault.hcl.before-data-<time>`. Delete old ones by hand once you are sure.
+- **`init` never deletes a Vault.** The data of each one is in a folder with the time in its name, `/var/lib/execution-substrate-vault/data-<time>`. The configuration that named the last one is kept as `/etc/execution-substrate/vault-server/vault.hcl.before-data-<time>`. Delete old ones by hand once you are sure.
 - **There is no root token to keep.** `configure` has Vault make one from the unseal key and revokes it before it ends.
 - **The audit log** is in the journal of `vault.service`: `sudo journalctl -u vault -o cat | grep '"type":"response"'`. It names who asked for what and when. Tokens, secrets and signatures appear only as hashes. The journal drops lines when a unit writes more than its limit, by default 10,000 lines in 30 seconds. One signature takes four lines.
 - **Do not use the older Vault scripts** `scripts/remote_alpha_reset_disposable_vault.sh` and `scripts/remote_alpha_vault_workload_auth_bootstrap.sh` on this Vault. They are for the one that workloads log in to.
 
 ## Test Evidence
 
-- **Automated, in CI on every pull request:** the workflow `go.yml` runs the tests in `scripts/vault_setup_test.go` with a real Vault 2.2.2 and OpenSSL 3, at a terminal that the test controls, and with stand-ins for `systemctl` and `journalctl`. They cover `init` from nothing and over an earlier Vault, stopping it at the unseal key, `unseal` after a restart, wrong keys, `configure` when nothing has changed, 23 kinds of damage that `check` has to name and `configure` has to repair, things in Vault that the script did not make, the renewal of certificates, and the refusals.
+- **Automated, in CI on every pull request:** the workflow `go.yml` runs the tests in `scripts/vault_setup_test.go` with a real Vault 2.2.2 and OpenSSL 3, at a terminal that the test controls, and with stand-ins for `systemctl` and `journalctl`. They cover `init` from nothing and over an earlier Vault, stopping it at the unseal key, `unseal` after a restart, wrong keys, `configure` when nothing has changed, 25 kinds of damage that `check` has to name and `configure` has to repair, things in Vault that the script did not make, the renewal of certificates, and the refusals.
 - **By hand, 2026-12-24:** steps 4 to 9 on a real systemd 255 with HashiCorp's unit file, an earlier Vault, and a user of its own for each service, in a container of a cloud session.
 - **Not run:** on a host of its own, and over SSH.
 
