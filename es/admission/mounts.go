@@ -169,7 +169,7 @@ func (s *Service) resolveRuntimeMounts(ctx context.Context, trustModel egscontra
 	subjects := make([]admittedTrustSubject, 0, len(mounts))
 
 	for _, mount := range mounts {
-		decisionFrom(ctx).mount(strings.TrimSpace(mount.Source.ArtifactDigest))
+		decisionFrom(ctx).mount(mount.Source.ArtifactDigest)
 		remainingArchiveBytes := maxRuntimeMountTotalBytes - totalArchiveBytes
 		if remainingArchiveBytes <= 0 {
 			return nil, nil, nil, mountArtifactError(http.StatusConflict, codeMountArtifactInvalid, "mount payloads exceed the total size limit")

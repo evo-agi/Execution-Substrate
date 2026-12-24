@@ -748,43 +748,36 @@ func TestTheRecordHoldsNoTextTheCallerChose(t *testing.T) {
 	}
 }
 
-// The check of a digest's form lets white space around it pass. The entry holds
-// the digest alone, so that space brings no text of the caller into the record,
-// and no amount of it keeps a request out.
-func TestTheRecordHoldsADigestWithoutTheSpaceAroundIt(t *testing.T) {
+// ES refuses a digest with white space around it, and the entry then names no
+// artifact by it. So that space brings no text of the caller into the record,
+// and no amount of it keeps the refusal out. ES looks at the digest of a mount
+// once it has verified the artifact.
+func TestADigestWithSpaceAroundItIsRefusedAndNotRecorded(t *testing.T) {
 	for name, space := range map[string]string{
 		"a little": " \t \t\t\n\u2003\u2028\u00a0",
 		"a lot":    strings.Repeat(" ", controlstate.MaxDecisionBytes+1),
 		"escaped":  strings.Repeat("\u2028", controlstate.MaxDecisionBytes/6+1),
 	} {
-		for _, operation := range []string{OperationPrepare, OperationSubmit} {
-			t.Run(name+"/artifact/"+operation, func(t *testing.T) {
-				for _, around := range [][2]string{{space, ""}, {"", space}} {
-					f := newDecisionFixture(t)
-					f.request.Invocation.ArtifactDigest = around[0] + f.request.Invocation.ArtifactDigest + around[1]
-					f.arsFailing("/v1/artifacts/"+f.request.Invocation.ArtifactDigest+"/discovery", http.StatusNotFound)
-					_, refusal := f.run(operation)
-					assertAdmissionError(t, refusal, http.StatusServiceUnavailable, codeArtifactEvidenceUnavailable)
-					requireEntries(t, f.record, refusedAt(f.entry(operation, knowsTrust), "artifact", refusal.Status, refusal.Code, "artifact evidence is unavailable"))
-				}
-			})
-			t.Run(name+"/mount/"+operation, func(t *testing.T) {
-				for _, around := range [][2]string{{space, ""}, {"", space}} {
-					f := newDecisionFixture(t)
-					source := &f.request.Invocation.Mounts[0].Source
-					source.ArtifactDigest = around[0] + source.ArtifactDigest + around[1]
-					runID, refusal := f.run(operation)
-					if refusal != nil {
-						t.Fatal(refusal)
+		for _, test := range []struct {
+			field, stage string
+			known        int
+			digestOf     func(*PrepareRequest) *string
+		}{
+			{"invocation.artifact_digest", "request", knowsRequest, func(r *PrepareRequest) *string { return &r.Invocation.ArtifactDigest }},
+			{"mount source.artifact_digest", "artifact", knowsPublisher, func(r *PrepareRequest) *string { return &r.Invocation.Mounts[0].Source.ArtifactDigest }},
+		} {
+			for _, operation := range []string{OperationPrepare, OperationSubmit} {
+				t.Run(name+"/"+test.field+"/"+operation, func(t *testing.T) {
+					for _, around := range [][2]string{{space, ""}, {"", space}} {
+						f := newDecisionFixture(t)
+						digest := test.digestOf(&f.request)
+						*digest = around[0] + *digest + around[1]
+						_, refusal := f.run(operation)
+						assertAdmissionError(t, refusal, http.StatusBadRequest, codeInvalidRequest)
+						requireEntries(t, f.record, refusedAt(f.entry(operation, test.known), test.stage, refusal.Status, refusal.Code, test.field+" must be a labeled sha256 digest"))
 					}
-					want := f.entry(operation, knowsProfile)
-					if operation == OperationSubmit {
-						want = f.entry(operation, knowsMountPublisher)
-						want.Run = &controlstate.DecisionRun{ID: runID}
-					}
-					requireEntries(t, f.record, want)
-				}
-			})
+				})
+			}
 		}
 	}
 }
