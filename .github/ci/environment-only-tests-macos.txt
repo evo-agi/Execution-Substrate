@@ -183,6 +183,11 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationSeesTheFilesEachS
 skips-itself execution-substrate/scripts TestSigningKeyRotationRollbackSeesARealMountNamespaceAsRoot
 skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSlashIsTheHostAsRoot
 
+# The signing key rotation's test of the settings that scripts/vault_setup.sh
+# writes runs that script, which is for Linux only (see the setup of Vault
+# below), so it skips itself. go.yml runs it.
+skips-itself execution-substrate/scripts TestSigningKeyRotationTakesWhatVaultSetupWrites
+
 # The test that the user identity lock's holders refuse a lock file of
 # another owner gives the file to another account, which needs root. The
 # macOS runner runs the tests without root, so it skips itself. go.yml runs
