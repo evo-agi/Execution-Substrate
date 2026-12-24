@@ -29,10 +29,16 @@ client_require_json_file_or_die "${PHASE}" "SUBMIT_JSON" "${SUBMIT_JSON}"
 
 tmp_response="$(mktemp)"
 tmp_stderr="$(mktemp)"
+# "true" from just before submit is sent until the script says that ES accepted
+# it. An end in between without a failure report, as when a signal ends curl
+# before it reaches this script, must not leave the caller without a word
+# about the run.
 SUBMIT_IN_FLIGHT="false"
+submit_status=""
 
 cleanup() {
   local category
+  local message
   local next_step
 
   trap '' INT TERM HUP
@@ -40,14 +46,15 @@ cleanup() {
   # already ignored before the signal; clear it first so setting it re-installs SIG_IGN.
   trap - PIPE; trap '' PIPE
   client_cleanup_request_status_files
-  if [[ "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
+  if [[ "${SUBMIT_IN_FLIGHT}" == "true" && "${CLIENT_FAILURE_REPORTED}" != "true" ]]; then
     if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
       cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null || true
     fi
     rm -f "${tmp_response}" "${tmp_stderr}"
     category="$(client_category_readiness)"
-    next_step="$(client_submit_ambiguity_next_step "${category}" "No answer to submit arrived, so ES may have started this run.")"
-    client_print_failure_report "${PHASE}" "${category}" "interrupted before an answer to submit arrived" "${next_step}"
+    message="$(client_interrupted_submit_message "${submit_status}")"
+    next_step="$(client_interrupted_submit_next_step "${category}" "${submit_status}")"
+    client_print_failure_report "${PHASE}" "${category}" "${message}" "${next_step}" "${submit_status}"
   fi
   rm -f "${tmp_response}" "${tmp_stderr}"
 }
@@ -58,7 +65,6 @@ trap '' PIPE
 
 client_print_request_line POST "${SUBMIT_URL}" "${SUBMIT_JSON}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}"
 
-submit_status=""
 submit_request_ok="false"
 SUBMIT_IN_FLIGHT="true"
 if client_run_request POST "${SUBMIT_URL}" "${SUBMIT_JSON}" "${tmp_response}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}" "${tmp_stderr}" submit_status; then
@@ -66,7 +72,6 @@ if client_run_request POST "${SUBMIT_URL}" "${SUBMIT_JSON}" "${tmp_response}" "$
 else
   curl_exit=$?
 fi
-SUBMIT_IN_FLIGHT="false"
 if [[ "${submit_request_ok}" != "true" ]]; then
   if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
     cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null || true
@@ -86,6 +91,7 @@ if [[ "${submit_status}" != "202" ]]; then
 fi
 
 echo "submit: accepted"
+SUBMIT_IN_FLIGHT="false"
 client_print_payload "${tmp_response}"
 printf '\n'
 
