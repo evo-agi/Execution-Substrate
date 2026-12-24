@@ -1373,6 +1373,8 @@ def check_window():
 
 def check_replaced():
     for name in KEPT_RUNNING:
+        if name == "nomad" and other_nomad_runs():
+            continue  # the window refuses this one, and check_nomad says what to do
         if files := replaced_files(name):
             waits = name in (*RESTARTED, "es")
             yield waits, f"{name} runs files that an update replaced ({', '.join(files)}); " \

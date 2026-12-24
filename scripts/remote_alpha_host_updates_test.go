@@ -2436,6 +2436,9 @@ func TestHostUpdatesCheck(t *testing.T) {
 			if attention := strings.Count(output, "attention  "); attention > 1 || (attention == 0) != test.good {
 				t.Fatalf("%d lines ask for attention: %s", attention, output)
 			}
+			if strings.Contains(output, someoneReplacedNomad) && strings.Contains(output, "the next window restarts it") {
+				t.Fatalf("check promises a restart that the window refuses: %s", output)
+			}
 			for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
 				if !strings.HasPrefix(line, "ok         ") && !strings.HasPrefix(line, "attention  ") {
 					t.Fatalf("a line is neither ok nor attention: %q", line)
