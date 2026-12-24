@@ -1,23 +1,215 @@
 package scripts_test
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"execution-substrate/internal/testutil"
 )
 
-// The tests here start the repository's scripts with bash and its helpers. A
+// The tests here start the repository's scripts with bash and Python. A
 // developer's shell can name a locale the machine does not have, and bash
 // then warns on standard error before the script's own output, which fails a
 // test that reads the first line or parses the combined output although
-// nothing is wrong with the script. Start every child in the C locale; a
-// test that is about a locale sets LC_ALL or LANG for its own child instead.
+// nothing is wrong with the script. Set LC_ALL=C only when bash prints such a
+// warning with the test process's environment: a normal user and CI run in
+// C.UTF-8 or en_US.UTF-8, where bash and Python treat ranges such as [a-z],
+// upper and lower case and characters outside ASCII differently, so always
+// using C would hide faults that show only there. A test that is about a
+// locale sets LC_ALL or LANG for its own child.
 func init() {
+	if !testBashWarnsOnLocale() {
+		return
+	}
 	if err := os.Setenv("LC_ALL", "C"); err != nil {
 		panic(err)
+	}
+}
+
+// testBashWarnsOnLocale starts "bash -c :" once with the environment of the
+// test process and a time limit of 60 seconds, and reports whether it printed
+// anything to standard error.
+func testBashWarnsOnLocale() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var stderr bytes.Buffer
+	command := exec.CommandContext(ctx, "bash", "-c", ":")
+	command.Dir = testPackageDir
+	command.Stderr = &stderr
+	_ = command.Run()
+	return stderr.Len() > 0
+}
+
+const localeChildReportVariable = "SCRIPTS_TEST_LOCALE_REPORT"
+
+type localeChildReport struct {
+	LC_ALLSet bool   `json:"lc_all_set"`
+	LC_ALL    string `json:"lc_all"`
+}
+
+// localeFreeEnvironment returns the test process environment without any
+// locale variables, so a test row controls the locale its child starts with.
+func localeFreeEnvironment() []string {
+	var env []string
+	for _, entry := range os.Environ() {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || key == "LC_ALL" || key == "LANG" || key == "LANGUAGE" || strings.HasPrefix(key, "LC_") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return env
+}
+
+// environmentWithValues replaces or adds the given entries in env.
+func environmentWithValues(env []string, overrides ...string) []string {
+	keys := map[string]bool{}
+	for _, entry := range overrides {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok {
+			keys[key] = true
+		}
+	}
+	out := make([]string, 0, len(env)+len(overrides))
+	for _, entry := range env {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && keys[key] {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, overrides...)
+}
+
+// listedUTF8Locale returns a UTF-8 locale that "locale -a" lists, or "C" when
+// it lists none.
+func listedUTF8Locale(t *testing.T) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, "locale", "-a")
+	command.Dir = t.TempDir()
+	output, err := command.Output()
+	if err != nil {
+		t.Fatalf("locale -a: %v", err)
+	}
+	for _, line := range strings.Split(string(output), "\n") {
+		locale := strings.TrimSpace(line)
+		lower := strings.ToLower(locale)
+		if locale != "" && (strings.Contains(lower, "utf-8") || strings.Contains(lower, "utf8")) {
+			return locale
+		}
+	}
+	return "C"
+}
+
+func writeLocaleChildReport(t *testing.T, path string) {
+	t.Helper()
+	value, set := os.LookupEnv("LC_ALL")
+	encoded, err := json.Marshal(localeChildReport{LC_ALLSet: set, LC_ALL: value})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runLocaleChildTest(t *testing.T, env []string) (string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	command := exec.CommandContext(ctx, os.Args[0],
+		"-test.run=^TestMissingLocaleFallsBackToCLocale$", "-test.count=1", "-test.v")
+	command.Dir = testPackageDir
+	command.Env = env
+	output, err := command.CombinedOutput()
+	if ctx.Err() != nil {
+		return string(output), ctx.Err()
+	}
+	return string(output), err
+}
+
+// TestMissingLocaleFallsBackToCLocale starts this test binary with a missing
+// LC_ALL and checks that its init sets LC_ALL=C; with a listed UTF-8 locale
+// and that the child keeps it; and with LC_ALL unset and LANG=C and no
+// LC_ALL. When bash on this machine prints no warning for the missing locale,
+// a bash in front of the child's PATH prints one and then starts the real
+// bash, so the first row works everywhere.
+func TestMissingLocaleFallsBackToCLocale(t *testing.T) {
+	if path := os.Getenv(localeChildReportVariable); path != "" {
+		writeLocaleChildReport(t, path)
+		return
+	}
+	const missingLocale = "xx_XX.UTF-8"
+	base := localeFreeEnvironment()
+	realBash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatalf("find bash: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	var stderr bytes.Buffer
+	probe := exec.CommandContext(ctx, realBash, "-c", ":")
+	probe.Dir = testPackageDir
+	probe.Env = environmentWithValues(base, "LC_ALL="+missingLocale)
+	probe.Stderr = &stderr
+	err = probe.Run()
+	cancel()
+	if err != nil && stderr.Len() == 0 {
+		t.Fatalf("bash -c : with LC_ALL=%s: %v", missingLocale, err)
+	}
+	var fakeBin string
+	if stderr.Len() == 0 {
+		fakeBin = t.TempDir()
+		writeExecutable(t, fakeBin, "bash",
+			"#!/bin/sh\necho 'bash: warning: setlocale: LC_ALL: cannot change locale' >&2\nexec "+
+				userIdentityShellQuote(realBash)+" \"$@\"\n")
+	}
+	utf8Locale := listedUTF8Locale(t)
+	missingEnv := environmentWithValues(base, "LC_ALL="+missingLocale)
+	if fakeBin != "" {
+		missingEnv = environmentWithValues(missingEnv,
+			"PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
+	rows := []struct {
+		name    string
+		env     []string
+		wantSet bool
+		want    string
+	}{
+		{"missing locale", missingEnv, true, "C"},
+		{"listed UTF-8 locale", environmentWithValues(base, "LC_ALL="+utf8Locale), true, utf8Locale},
+		{"no LC_ALL and LANG=C", environmentWithValues(base, "LANG=C"), false, ""},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			reportPath := filepath.Join(t.TempDir(), "locale-report.json")
+			env := append(append([]string(nil), row.env...), localeChildReportVariable+"="+reportPath)
+			output, err := runLocaleChildTest(t, env)
+			if err != nil {
+				t.Fatalf("child run: %v\n%s", err, output)
+			}
+			data, err := os.ReadFile(reportPath)
+			if err != nil {
+				t.Fatalf("child wrote no report: %v\n%s", err, output)
+			}
+			var report localeChildReport
+			if err := json.Unmarshal(data, &report); err != nil {
+				t.Fatal(err)
+			}
+			if report.LC_ALLSet != row.wantSet || (row.wantSet && report.LC_ALL != row.want) {
+				t.Fatalf("child LC_ALL: set=%t value=%q, want set=%t value=%q",
+					report.LC_ALLSet, report.LC_ALL, row.wantSet, row.want)
+			}
+		})
 	}
 }
 
