@@ -37,12 +37,15 @@ const (
 
 // The calls that change a unit in an upgrade of ARS that writes the drop-in,
 // and in its rollback. The rollback stops ARS before it changes a file, so that
-// systemd starts no older build and no sync can fail after its look at ARS's
-// record; ES stops with ARS, so the rollback starts it.
+// systemd starts no older build, and again once the binary is back, so that no
+// sync can fail after its last look at ARS's record; ES stops with ARS, so the
+// rollback starts it.
 var (
 	arsApplyCalls    = []string{arsReload, arsReset, arsRestart}
-	arsRollbackCalls = append([]string{arsStop, arsReload, arsReset, arsRestart}, esStartCalls...)
-	esStartCalls     = []string{"systemctl reset-failed es", "systemctl --no-block start es"}
+	arsRollbackCalls = append([]string{arsStop}, arsEarlyRollbackCalls...)
+	// Of an apply that failed before it wrote the binary, so that no newer ARS ran.
+	arsEarlyRollbackCalls = append([]string{arsStop, arsReload, arsReset, arsRestart}, esStartCalls...)
+	esStartCalls          = []string{"systemctl reset-failed es", "systemctl --no-block start es"}
 )
 
 func joined(lists ...[]string) []string {
@@ -83,8 +86,11 @@ func joined(lists ...[]string) []string {
 //   - stop stops the unit, and with ARS or EGS also ES, whose unit has
 //     Requires= on both. fail-stop-<unit>-once makes one fail, and
 //     sync-fails-at-stop makes ARS record a failed sync as it stops.
-//     <unit>-at-stop keeps the binary that was there. With
-//     starts-again-after-stop-once someone starts ARS right after the stop.
+//     <unit>-at-first-stop keeps the binary that was there at the first
+//     stop, and <unit>-at-stop and <unit>.json-at-stop the binary and the
+//     config at the last one. With starts-again-after-stop-once someone starts
+//     ARS right after the stop, and ARS records what that file holds, if
+//     anything, as a failed sync when it is stopped again.
 //   - fail-restart-<unit>-once, write-config-once-at-restart-<unit> and
 //     signal-<SIG>-at-<verb>-<unit> are the rotation's.
 const serviceFakeSystemctl = `#!/usr/bin/env bash
@@ -184,11 +190,16 @@ case "$1" in
   stop)
     if [[ -e "$s/fail-stop-$2-once" ]]; then rm -f "$s/fail-stop-$2-once"; echo "Job for $2.service canceled" >&2; exit 1; fi
     cp "$root/usr/local/lib/execution-substrate/bin/$2" "$s/$2-at-stop"
+    cp "$root/etc/execution-substrate/$2.json" "$s/$2.json-at-stop"
+    [[ -e "$s/$2-at-first-stop" ]] || cp "$s/$2-at-stop" "$s/$2-at-first-stop"
     if [[ "$2" == ars && -e "$s/sync-fails-at-stop" ]]; then cat "$s/sync-fails-at-stop" > "$root/run/ars/ars-sync-state"; fi
     for unit in "$2" $([[ "$2" == ars || "$2" == egs ]] && echo es); do
       case "$(cat "$s/inactive-$unit" 2>/dev/null || echo runs)" in runs|activating) echo inactive > "$s/inactive-$unit" ;; esac
     done
-    if [[ "$2" == ars && -e "$s/starts-again-after-stop-once" ]]; then rm -f "$s/starts-again-after-stop-once" "$s/inactive-ars"; fi ;;
+    if [[ "$2" == ars && -e "$s/starts-again-after-stop-once" ]]; then
+      if [[ -s "$s/starts-again-after-stop-once" ]]; then cp "$s/starts-again-after-stop-once" "$s/sync-fails-at-stop"; fi
+      rm -f "$s/starts-again-after-stop-once" "$s/inactive-ars"
+    fi ;;
   reset-failed) rm -f "$s/limit-$2" ;;
   --no-block)
     [[ "$2" == start ]] || { echo "fake systemctl: unexpected $*" >&2; exit 2; }
@@ -591,6 +602,7 @@ func TestARSUpgradeApplyAndRollback(t *testing.T) {
 		"write the backup's copies next to the files: done",
 		"stop ars: done",
 		"restore /usr/local/lib/execution-substrate/bin/ars: done",
+		"stop ars again: done",
 		"restore /etc/execution-substrate/ars.json: done",
 		"remove /etc/systemd/system/ars.service.d/20-runtime-directory.conf: done",
 		arsReload + ": done",
@@ -649,35 +661,36 @@ func TestARSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 		prepare func(h *agsHost)
 		failure string
 		calls   []string // apply's before the rollback
+		undone  []string // the rollback's
 	}{
 		{"systemd does not read the drop-in", func(h *agsHost) { h.mark("fail-daemon-reload-once", "") },
-			"systemctl daemon-reload failed", []string{arsReload}},
+			"systemctl daemon-reload failed", []string{arsReload}, arsEarlyRollbackCalls},
 		{"another drop-in wins over a setting", func(h *agsHost) {
 			h.dropIn("30-other.conf", "[Service]\nRuntimeDirectoryPreserve=no\n")
 		}, "systemd has RuntimeDirectoryPreserve=no for ars.service, not RuntimeDirectory=ars, RuntimeDirectoryMode=0700, RuntimeDirectoryPreserve=yes",
-			[]string{arsReload}},
+			[]string{arsReload}, arsEarlyRollbackCalls},
 		{"SIGTERM as systemd reads the drop-in", func(h *agsHost) { h.mark("signal-TERM-at-daemon-reload-", "") },
-			"SIGTERM received", []string{arsReload}},
+			"SIGTERM received", []string{arsReload}, arsEarlyRollbackCalls},
 		{"a full disk as the drop-in is written", failAt("temp-written:20-runtime-directory.conf"),
-			"No space left on device", nil},
+			"No space left on device", nil, arsEarlyRollbackCalls},
 		{"a full disk as ars.json is written", failAt("temp-written:ars.json"),
-			"No space left on device", []string{arsReload}},
+			"No space left on device", []string{arsReload}, arsEarlyRollbackCalls},
 		{"a full disk as the binary is written", failAt("temp-written:ars"),
-			"No space left on device", []string{arsReload}},
+			"No space left on device", []string{arsReload}, arsRollbackCalls},
 		{"the restart fails", func(h *agsHost) { h.mark("fail-restart-ars-once", "") },
-			"systemctl restart ars failed", arsApplyCalls},
+			"systemctl restart ars failed", arsApplyCalls, arsRollbackCalls},
 		{"ARS does not answer", func(h *agsHost) { h.mark("unhealthy-ars-after-restart-1", "") },
-			"ARS does not run and answer /health as ready after the restart", arsApplyCalls},
+			"ARS does not run and answer /health as ready after the restart", arsApplyCalls, arsRollbackCalls},
 		{"AGS is not ready again", func(h *agsHost) { h.mark("unhealthy-ags-after-restart-1", "") },
-			"AGS was ready before and is not now", arsApplyCalls},
+			"AGS was ready before and is not now", arsApplyCalls, arsRollbackCalls},
 		{"ES is not ready again", func(h *agsHost) { h.mark("unhealthy-es-after-restart-1", "") },
-			"ES was ready before and is not now", arsApplyCalls},
+			"ES was ready before and is not now", arsApplyCalls, arsRollbackCalls},
 		{"systemd makes the folder with another mode", func(h *agsHost) { h.mark("runtime-dir-mode", "0750") },
-			"/run/ars is not a folder ars:ars 0700", arsApplyCalls},
+			"/run/ars is not a folder ars:ars 0700", arsApplyCalls, arsRollbackCalls},
 		{"systemd makes no folder", func(h *agsHost) { h.mark("runtime-dir-mode", "none") },
-			"/run/ars is not there although ARS runs", arsApplyCalls},
+			"/run/ars is not there although ARS runs", arsApplyCalls, arsRollbackCalls},
 		{"ARS writes no record", func(h *agsHost) { h.mark("no-record", "") },
-			"/run/ars holds no ars-sync-state although ARS runs", arsApplyCalls},
+			"/run/ars holds no ars-sync-state although ARS runs", arsApplyCalls, arsRollbackCalls},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -689,7 +702,7 @@ func TestARSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 				t.Fatalf("apply: exit %d result %v failure %v steps %v\nstderr %s", code, report["result"], report["failure"], report["rollback_steps"], stderr)
 			}
 			h.requireOldARS(oldConfig)
-			h.requireCalls(joined(tc.calls, arsRollbackCalls)...)
+			h.requireCalls(joined(tc.calls, tc.undone)...)
 			if summary := h.record(h.onlyBackup(), "summary.json"); summary["result"] != "rolled_back" {
 				t.Fatalf("summary %v", summary)
 			}

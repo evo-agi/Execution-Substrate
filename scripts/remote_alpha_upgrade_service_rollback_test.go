@@ -210,9 +210,10 @@ func TestARSUpgradeRollbackStopsAtAFileThatDoesNotGoBack(t *testing.T) {
 		name       string
 		file       string
 		binaryBack bool
+		calls      []string
 	}{
-		{"the binary", "usr/local/lib/execution-substrate/bin/ars", false},
-		{"ars.json", "etc/execution-substrate/ars.json", true},
+		{"the binary", "usr/local/lib/execution-substrate/bin/ars", false, []string{arsStop}},
+		{"ars.json", "etc/execution-substrate/ars.json", true, []string{arsStop, arsStop}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -236,7 +237,7 @@ func TestARSUpgradeRollbackStopsAtAFileThatDoesNotGoBack(t *testing.T) {
 			if !h.there(arsUpgradeDropIn) {
 				t.Fatalf("the drop-in is gone")
 			}
-			h.requireCalls(arsStop)
+			h.requireCalls(tc.calls...)
 			h.requireNoTemporaryFile()
 		})
 	}
@@ -512,7 +513,7 @@ func TestServiceUpgradeRollbackLeavesWhatTheUpgradeDidNotChange(t *testing.T) {
 		if !bytes.Equal(h.read(h.config()), changed) || !bytes.Equal(h.read(arsUpgradeDropIn), dropIn) || !bytes.Equal(h.read(h.binary()), later) {
 			t.Fatalf("the rollback did not leave ars.json and the drop-in alone and put the binary back")
 		}
-		h.requireCalls(joined([]string{arsStop, arsReset, arsRestart}, esStartCalls)...)
+		h.requireCalls(joined([]string{arsStop, arsStop, arsReset, arsRestart}, esStartCalls)...)
 	})
 	t.Run("the binary", func(t *testing.T) {
 		t.Parallel()
@@ -903,6 +904,43 @@ func TestServiceUpgradeRT8NothingStartsARSAfterAFailedSync(t *testing.T) {
 			t.Fatalf("the older build was there before the last stop (%v)", err)
 		}
 	})
+	// A sync can also fail in an ARS that someone starts after the record was
+	// read, while the newer build is still there. ARS is stopped and the record
+	// read again before ars.json goes back, since the older build could start
+	// from then on.
+	t.Run("a start right after the stop, and then a failed sync", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, checker)
+		oldConfig := h.read(h.config())
+		h.upgrade()
+		newConfig := h.read(h.config())
+		h.mark("starts-again-after-stop-once", arsFailedSyncRecord)
+		report, stderr, code := h.rollback(h.onlyBackup())
+		if code != 1 || report["result"] != "rolled_back_reboot" || h.runs("ars") || h.runs("es") {
+			t.Fatalf("rollback: exit %d result %v, ARS runs: %v, ES runs: %v\n%s", code, report["result"], h.runs("ars"), h.runs("es"), stderr)
+		}
+		requireStrings(t, "the first rollback steps", stepNames(report["rollback_steps"])[:6], []string{
+			"write the backup's copies next to the files: done",
+			"stop ars: done",
+			"restore /" + h.binary() + ": done",
+			"stop ars again: done",
+			"keep ars stopped until the host reboots: done",
+			"restore /" + h.config() + ": done",
+		})
+		if atStop, err := os.ReadFile(filepath.Join(h.state, "ars.json-at-stop")); err != nil || !bytes.Equal(atStop, newConfig) {
+			t.Fatalf("the older ars.json was there before the last stop (%v)", err)
+		}
+		h.startES()
+		if h.runs("ars") || h.runs("es") {
+			t.Fatalf("after a start of ES, ARS runs: %v, ES runs: %v", h.runs("ars"), h.runs("es"))
+		}
+		h.reboot()
+		h.startES()
+		if !h.runs("ars") {
+			t.Fatalf("ARS does not run after the reboot")
+		}
+		h.requireOldARS(oldConfig)
+	})
 	// The older build does not go back while systemd could start it.
 	for name, prepare := range map[string]func(h *agsHost){
 		"systemd does not read the drop-in":   func(h *agsHost) { h.mark("ignores-run", "") },
@@ -958,7 +996,7 @@ func TestARSUpgradeRT9RollbackStopsARSBeforeItsFilesChange(t *testing.T) {
 			if want := map[string]string{"": "rolled_back", arsFailedSyncRecord: "rolled_back_reboot"}[record]; code != 1 || report["result"] != want {
 				t.Fatalf("apply: exit %d result %v, want %s\n%s", code, report["result"], want, stderr)
 			}
-			atStop, err := os.ReadFile(filepath.Join(h.state, "ars-at-stop"))
+			atStop, err := os.ReadFile(filepath.Join(h.state, "ars-at-first-stop"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -996,4 +1034,47 @@ func TestARSUpgradeRT10RollbackDoesNotRestartAnARSThatDidNotStop(t *testing.T) {
 		t.Fatalf("a second rollback: exit %d result %v\n%s", code, report["result"], stderr)
 	}
 	h.requireOldARS(oldConfig)
+}
+
+// The same for the stop once the binary is back: ars.json stays, so that the
+// older build does not start. An upgrade from a build that has the runtime
+// folder already changed the binary alone; ARS is not restarted then either.
+func TestARSUpgradeRT10RollbackDoesNotGoOnWhenTheSecondStopFails(t *testing.T) {
+	t.Parallel()
+	checker := buildConfigCheck(t, "arsconfigcheck")
+	for _, tc := range []struct {
+		name  string
+		later bool
+	}{{"the binary, ars.json and the drop-in", false}, {"the binary alone", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newARSHost(t, checker)
+			if tc.later {
+				h.upgrade()
+				h.write(h.binary(), stampedBinary("ars", "go1.26.12", arsLaterCommit, "false"), 0o755)
+				h.dropBackups()
+			}
+			oldBinary, oldConfig := h.read(h.binary()), h.read(h.config())
+			h.upgrade()
+			dir, newConfig := h.onlyBackup(), h.read(h.config())
+			h.mark("calls.log", "")
+			resume := h.pausedRun("restored-ars", "rollback", "--backup-dir", dir)
+			h.mark("fail-stop-ars-once", "")
+			out, code := resume()
+			if code != 1 || !strings.Contains(out, "rollback result rollback_failed: systemctl stop ars failed: Job for ars.service canceled; ars was not restarted: `rollback ") {
+				t.Fatalf("rollback: exit %d\n%s", code, out)
+			}
+			h.requireCalls(arsStop, arsStop)
+			if !bytes.Equal(h.read(h.binary()), oldBinary) || !bytes.Equal(h.read(h.config()), newConfig) || !h.there(arsUpgradeDropIn) {
+				t.Fatalf("the rollback went on after the binary")
+			}
+			h.requireNoTemporaryFile()
+			if report, stderr, code := h.rollback(dir); code != 0 || report["result"] != "rolled_back" {
+				t.Fatalf("a second rollback: exit %d result %v\n%s", code, report["result"], stderr)
+			}
+			if !bytes.Equal(h.read(h.config()), oldConfig) || h.there(arsUpgradeDropIn) != tc.later || !h.runs("ars") {
+				t.Fatalf("the second rollback did not put everything back")
+			}
+		})
+	}
 }

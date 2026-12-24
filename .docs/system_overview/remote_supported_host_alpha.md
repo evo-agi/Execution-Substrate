@@ -9248,13 +9248,22 @@ A rollback of ARS stops ARS once the copies are written and before the first
 file changes, so that systemd, which starts a service again when it ends by
 itself, starts no older build. Only then does it read ARS's record of a failed
 sync (above), since a sync can fail as late as ARS's own stop and an older
-build does not read the record. When the stop fails or takes longer than 120
-seconds, or a file does not go back, it does not start ARS again: the result
-is `rollback_failed`.
+build does not read the record.
+
+Someone can start ARS again after that stop, while the newer binary is still
+there, and a sync can fail in it. So once the binary is back, and before
+`ars.json` goes back, the rollback stops ARS and reads the record again. That
+reading is the last one needed: the newer build is gone, and an older build
+that does not read the record does not start with the newer build's `ars.json`
+either, since it does not know `runtime_dir`.
+
+When a stop of ARS fails or takes longer than 120 seconds, or a file does not
+go back, the rollback does not start ARS again: the result is
+`rollback_failed`.
 
 With a failed sync on record nothing may start the older build before the host
-reboots, nor ES, which requires ARS and would start it. So before the first
-file changes the rollback writes the drop-in
+reboots, nor ES, which requires ARS and would start it. So before another file
+changes the rollback writes the drop-in
 `/run/systemd/system/ars.service.d/90-reboot-first.conf` and has systemd read
 it:
 
@@ -9266,11 +9275,11 @@ AssertPathExists=!/run/systemd/system/ars.service.d/90-reboot-first.conf
 While that file is there systemd refuses to start ARS, and with it each
 service that requires ARS, whoever asks. A start asked for before systemd read
 the drop-in still goes on, and so do its restarts, so the rollback then stops
-ARS once more. When systemd does not read it, or that stop fails, no file goes
-back and the result is `rollback_failed`. The reboot clears `/run`, so the
-record and the drop-in are gone, and ARS then starts with the host when its
-unit is enabled. A rollback leaves `/run/ars` in place until the next reboot:
-it may hold that record, and the upgrade can run again with it there.
+ARS once more. When systemd does not read it, or that stop fails, no further
+file goes back and the result is `rollback_failed`. The reboot clears `/run`,
+so the record and the drop-in are gone, and ARS then starts with the host when
+its unit is enabled. A rollback leaves `/run/ars` in place until the next
+reboot: it may hold that record, and the upgrade can run again with it there.
 
 The result, in the report and in the last line, is one of:
 
@@ -9440,12 +9449,13 @@ is back already; ES started again after an upgrade that a kill stopped; a
 manifest whose `ready_dependents` is missing, not in order or not the
 service's refused; a revocation in `egs.json`, and any other file that `apply`
 did not change, left as it is; AGS not rolled back once `ags.json` changed;
-the advice for a file that changed; ARS stopped before its first file changes,
-and not started again when that stop fails; with a failed sync on record,
-`check`, `apply` and `rollback` of each of the three refused with nothing
-changed, and an ARS that someone starts right after the stop stopped again;
-and after `rolled_back_reboot` a start of ES that starts neither ARS nor ES
-until the reboot, or no file changed when systemd does not read the drop-in
+the advice for a file that changed; ARS stopped before its first file changes
+and again once its binary is back, and not started again when either stop
+fails; with a failed sync on record, `check`, `apply` and `rollback` of each
+of the three refused with nothing changed, and an ARS that someone starts
+right after the first stop stopped again, also when a sync fails only in that
+one; and after `rolled_back_reboot` a start of ES that starts neither ARS nor
+ES until the reboot, or no file changed when systemd does not read the drop-in
 for that. The rollback says so when systemd does not restart the service, or
 when `es.json` no longer says how to ask it. It also sends `check` and `apply`
 each of the four signals during the config check, which leave no folder, and

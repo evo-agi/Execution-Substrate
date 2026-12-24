@@ -41,9 +41,10 @@ and unit only where that build would not start without it:
             and restart the service, or remove the folder an apply stopped
             before it changed anything. Each copy is written next to its file
             before the first file changes, and ARS is stopped before that
-            too. After a failed sync, which ARS records until the host
-            reboots, systemd does not start ARS until then, and no service
-            is checked, upgraded or rolled back. rollback
+            too, and again once its binary is back. After a failed sync,
+            which ARS records until the host reboots, systemd does not start
+            ARS until then, and no service is checked, upgraded or rolled
+            back. rollback
             records its start (rollback-started.json) before it changes
             anything and its end, with the same ID, in rollback.json, and it
             refuses a backup when a file that apply changed, or AGS's config
@@ -2427,13 +2428,13 @@ def hold_until_reboot():
     systemctl("stop", SERVICE.name)
 
 
-def stop_before_restore(report, steps):
+def stop_and_read_record(report, steps, step):
     """Stop ARS, and say whether its files can go back. An older ARS does not
     read the record of a failed sync, and a sync can fail as late as ARS's own
     stop. So the record is read once ARS is stopped, and until then no older
-    build is there that systemd could start. After a failed sync it cannot
-    start one afterwards either."""
-    if not take_step(steps, f"stop {SERVICE.name}", lambda: systemctl("stop", SERVICE.name), True):
+    build is there that could start. After a failed sync systemd starts none
+    afterwards either."""
+    if not take_step(steps, step, lambda: systemctl("stop", SERVICE.name), True):
         return False
     note_failed_sync(report)
     return "failed_sync" not in report or take_step(steps, f"keep {SERVICE.name} stopped until the host reboots",
@@ -2447,7 +2448,13 @@ def restore_files(report, steps, entries):
     did not go back stops the ones after it: most builds do not start with
     another build's config, so the service is restarted only when the binary
     and the config are both back. Until then AGS and EGS run on with what
-    they started with."""
+    they started with.
+
+    Someone else can start ARS between its stop and the moment its binary is
+    back, and a sync of that newer build can fail. So ARS is stopped and its
+    record read again right then. From there on the record is final: the newer
+    build is gone, and an older one that does not read the record does not
+    start either while the newer build's config is there."""
     new = {}
 
     def write():
@@ -2458,13 +2465,16 @@ def restore_files(report, steps, entries):
     worked = True
     try:
         test_point("copies-written")
-        if SERVICE.runtime_dir and not stop_before_restore(report, steps):
+        if SERVICE.runtime_dir and not stop_and_read_record(report, steps, f"stop {SERVICE.name}"):
             return False, False
         for entry, copy in entries:
             worked &= take_step(steps, f"{'remove' if copy is None else 'restore'} {entry['path']}",
                                 lambda e=entry, c=copy: restore_file(e, c, new.get(e["path"])), True)
             if not holds_copy(entry, copy):
                 break
+            if (SERVICE.runtime_dir and entry["path"] == SERVICE.binary and "failed_sync" not in report
+                    and not stop_and_read_record(report, steps, f"stop {SERVICE.name} again")):
+                return False, False
     finally:
         remove_copies(new)
     return worked, all(holds_copy(entry, copy) for entry, copy in entries if entry["path"] != SERVICE.drop_in)
@@ -2494,8 +2504,8 @@ def restore(report, doc, entries, leftovers, needed):
     if not worked or not restart:
         failures = [step["error"] for step in steps if step["result"] == "failed"]
         if not restart:
-            stopped = {"step": f"stop {SERVICE.name}", "result": "done"} in steps
-            failures.append(f"{SERVICE.name} " + ("is left stopped" if stopped else "was not restarted"))
+            stops = [step["result"] for step in steps if step["step"].startswith(f"stop {SERVICE.name}")]
+            failures.append(f"{SERVICE.name} " + ("is left stopped" if stops[-1:] == ["done"] else "was not restarted"))
         report["result"] = "rollback_failed"
         report["rollback_failure"] = "; ".join(failures)
         note_failed_sync(report)
