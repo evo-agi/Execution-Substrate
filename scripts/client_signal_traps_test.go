@@ -122,23 +122,42 @@ func TestExecuteLoopWritesItsSummaryWhenASignalToTheGroupCutsAValueShort(t *test
 }
 
 // The values that the exit handler fills in are for a run that was cut short.
-// A successful run without a result size must not get one.
-func TestExecuteLoopDoesNotCallARunWithoutAResultSizeASuccess(t *testing.T) {
+// A run that succeeded has the size of its result, or it is no success.
+func TestExecuteLoopNeedsTheSizeOfAResultForASuccess(t *testing.T) {
+	loop := func(t *testing.T, ws clientStubWorkspace) (clientScriptRun, string) {
+		t.Helper()
+		run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
+			map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": "", "FETCH_RESULT": "1"})
+		if len(run.workdirs) != 1 {
+			t.Fatalf("workdirs %v, want one:\n%s", run.workdirs, run.output)
+		}
+		body, err := os.ReadFile(filepath.Join(run.workdirs[0], "summary.json"))
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return run, string(body)
+	}
+
+	run, summary := loop(t, newClientStubWorkspace(t))
+	if run.exitCode != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+	}
+	for _, line := range []string{`"ok": true,`, `"exit_code": 0,`, `"result_available": true,`, `"result_bytes": 12,`} {
+		if !strings.Contains(summary, line) {
+			t.Errorf("summary.json lacks %s:\n%s", line, summary)
+		}
+	}
+
 	ws := newClientStubWorkspace(t)
 	if err := os.WriteFile(filepath.Join(ws.bin, "wc"), []byte("#!/bin/sh\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
-		[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
-		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": "", "FETCH_RESULT": "1"})
+	run, summary = loop(t, ws)
 	if run.exitCode == 0 || !strings.Contains(run.output, "result: success bytes=\n") {
 		t.Fatalf("exit code %d, want a failure after an empty result size:\n%s", run.exitCode, run.output)
 	}
-	if len(run.workdirs) != 1 {
-		t.Fatalf("workdirs %v, want one", run.workdirs)
-	}
-	body, err := os.ReadFile(filepath.Join(run.workdirs[0], "summary.json"))
-	if err == nil && strings.Contains(string(body), `"ok": true`) {
-		t.Errorf("summary.json calls the run a success:\n%s", body)
+	if strings.Contains(summary, `"ok": true`) {
+		t.Errorf("summary.json calls the run a success:\n%s", summary)
 	}
 }
