@@ -38,10 +38,12 @@ type fuzzArchiveOutcome struct {
 // CleanName do not panic, hang or allocate out of proportion to the input and
 // the decoded limit; that the reader returns no more body bytes than the
 // limit; that every returned name is the name CleanName gives for its tar
-// header; and that a one-byte-at-a-time source yields the same entries in the
-// same order as the whole source. Entries are admitted through Namespace as
-// both production callers do, so sparse metadata, unsupported types and bad
-// names stop the read before any logical body is requested.
+// header; and that a source delivering one to five bytes at a time yields the
+// same entries in the same order as the whole source. Valid testcorpus cases
+// are checked before f.Fuzz to read to their end with every entry and body.
+// Entries are admitted through Namespace as both production callers do, so
+// sparse metadata, unsupported types and bad names stop the read before any
+// logical body is requested.
 func FuzzStaticArchiveReader(f *testing.F) {
 	for _, fixture := range testcorpus.Cases() {
 		compressed, err := testcorpus.Archive(fixture.Entries, nil)
@@ -82,22 +84,33 @@ func FuzzStaticArchiveReader(f *testing.F) {
 	for _, seed := range [][]byte{nil, {}, []byte("not gzip"), {0xff}, {0x1f, 0x8b, 0x08}} {
 		f.Add(seed)
 	}
-	if archive, err := staticarchive.Open(fuzzFailingReader{}, fuzzArchiveDecodedLimit); err == nil {
-		_ = archive
+	if _, err := staticarchive.Open(fuzzFailingReader{}, fuzzArchiveDecodedLimit); err != nil {
+		// Refusal is required for an unreadable source.
+	} else {
 		f.Fatal("Open accepted an unreadable source")
 	}
+	fuzzCheckValidArchiveCases(f)
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		generated := fuzzGeneratedArchive(data)
+		generated, generatedErr := fuzzGeneratedArchive(data)
+		if generatedErr != nil {
+			// An arbitrary generated name can be unusable as a tar header; the
+			// direct raw input is still checked below.
+			generated = nil
+		}
 		before := fuzzAllocatedBytes()
-		_, _ = staticarchive.CleanName(string(data))
+		cleaned, cleanErr := staticarchive.CleanName(string(data))
+		if cleanErr == nil && cleaned == "" {
+			t.Fatalf("CleanName returned an empty name without an error: %s", fuzzDataSummary(data))
+		}
 
 		whole := fuzzReadArchive(bytes.NewReader(data), fuzzArchiveDecodedLimit)
 		pieces := fuzzReadArchive(&fuzzPieceReader{data: data, step: 1}, fuzzArchiveDecodedLimit)
 		fuzzCheckArchiveOutcome(t, data, "raw archive", whole)
 		fuzzCheckArchiveOutcome(t, data, "raw archive in small pieces", pieces)
 		if !reflect.DeepEqual(whole, pieces) {
-			t.Fatalf("raw archive changed with small pieces: whole %s; pieces %s; input %s", fuzzOutcomeSummary(whole), fuzzOutcomeSummary(pieces), fuzzDataSummary(data))
+			t.Fatalf("raw archive changed with small pieces: whole %s; pieces %s; input %s",
+				fuzzOutcomeSummary(whole), fuzzOutcomeSummary(pieces), fuzzDataSummary(data))
 		}
 
 		if generated != nil {
@@ -106,15 +119,53 @@ func FuzzStaticArchiveReader(f *testing.F) {
 			fuzzCheckArchiveOutcome(t, data, "generated archive", wholeGenerated)
 			fuzzCheckArchiveOutcome(t, data, "generated archive in small pieces", piecesGenerated)
 			if !reflect.DeepEqual(wholeGenerated, piecesGenerated) {
-				t.Fatalf("generated archive changed with small pieces: whole %s; pieces %s; input %s", fuzzOutcomeSummary(wholeGenerated), fuzzOutcomeSummary(piecesGenerated), fuzzDataSummary(data))
+				t.Fatalf("generated archive changed with small pieces: whole %s; pieces %s; input %s",
+					fuzzOutcomeSummary(wholeGenerated), fuzzOutcomeSummary(piecesGenerated), fuzzDataSummary(data))
 			}
 		}
 
 		allocated := fuzzAllocatedBytes() - before
 		if allowed := fuzzArchiveAllocationLimit(len(data), len(generated)); allocated > allowed {
-			t.Fatalf("reading %d input bytes allocated %d bytes, more than %d: input %s", len(data), allocated, allowed, fuzzDataSummary(data))
+			t.Fatalf("reading %d input bytes allocated %d bytes, more than %d: input %s",
+				len(data), allocated, allowed, fuzzDataSummary(data))
 		}
 	})
+}
+
+func fuzzCheckValidArchiveCases(f *testing.F) {
+	for _, fixture := range testcorpus.Cases() {
+		if !fixture.Valid {
+			continue
+		}
+		compressed, err := testcorpus.Archive(fixture.Entries, nil)
+		if err != nil {
+			f.Fatalf("valid case %s archive: %v", fixture.Name, err)
+		}
+		outcome := fuzzReadArchive(bytes.NewReader(compressed), fuzzArchiveDecodedLimit)
+		if outcome.openErr != "" || outcome.stopErr != "" || outcome.finishErr != "" || outcome.overflow {
+			f.Fatalf("valid case %s was not read to its end: open=%q stop=%q finish=%q overflow=%t",
+				fixture.Name, outcome.openErr, outcome.stopErr, outcome.finishErr, outcome.overflow)
+		}
+		if len(outcome.entries) != len(fixture.Entries) {
+			f.Fatalf("valid case %s returned %d entries, want %d",
+				fixture.Name, len(outcome.entries), len(fixture.Entries))
+		}
+		for i, entry := range fixture.Entries {
+			got := outcome.entries[i]
+			wantName, cleanErr := staticarchive.CleanName(entry.Name)
+			if cleanErr != nil {
+				f.Fatalf("valid case %s entry %d name refused: %v", fixture.Name, i, cleanErr)
+			}
+			wantType := entry.Type
+			if wantType == 0 {
+				wantType = tar.TypeReg
+			}
+			if got.Name != wantName || got.Typeflag != wantType || !bytes.Equal(got.Body, entry.Body) {
+				f.Fatalf("valid case %s entry %d = name %q type %d body %d; want name %q type %d body %d",
+					fixture.Name, i, got.Name, got.Typeflag, len(got.Body), wantName, wantType, len(entry.Body))
+			}
+		}
+	}
 }
 
 func fuzzAllocatedBytes() uint64 {
@@ -166,7 +217,7 @@ func (r *fuzzPieceReader) Read(out []byte) (int, error) {
 	return n, nil
 }
 
-func fuzzGeneratedArchive(data []byte) []byte {
+func fuzzGeneratedArchive(data []byte) ([]byte, error) {
 	fixture := data
 	if len(fixture) > fuzzArchiveFixtureBytes {
 		fixture = fixture[:fuzzArchiveFixtureBytes]
@@ -176,24 +227,29 @@ func fuzzGeneratedArchive(data []byte) []byte {
 		{Name: "entrypoint", Body: fixture},
 	}, nil)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	compressed, err := testcorpus.Gzip(decoded)
-	if err != nil {
-		return nil
-	}
-	return compressed
+	return testcorpus.Gzip(decoded)
 }
 
-func fuzzReadArchive(source io.Reader, maxDecoded int64) fuzzArchiveOutcome {
+func fuzzReadArchive(source io.Reader, maxDecoded int64) (outcome fuzzArchiveOutcome) {
 	archive, err := staticarchive.Open(source, maxDecoded)
 	if err != nil {
-		return fuzzArchiveOutcome{openErr: err.Error()}
+		outcome.openErr = err.Error()
+		return outcome
 	}
-	defer archive.Close()
+	defer func() {
+		closeErr := archive.Close()
+		if closeErr != nil {
+			if outcome.finishErr == "" {
+				outcome.finishErr = "close: " + closeErr.Error()
+			} else {
+				outcome.finishErr += "; close: " + closeErr.Error()
+			}
+		}
+	}()
 
 	var namespace staticarchive.Namespace
-	outcome := fuzzArchiveOutcome{}
 	var total int64
 	for {
 		header, err := archive.Next()
@@ -256,19 +312,22 @@ func fuzzErrorText(err error) string {
 func fuzzCheckArchiveOutcome(t *testing.T, data []byte, label string, outcome fuzzArchiveOutcome) {
 	t.Helper()
 	if outcome.overflow || outcome.bytesReturned > fuzzArchiveDecodedLimit {
-		t.Fatalf("%s returned %d body bytes, beyond the %d byte limit: input %s", label, outcome.bytesReturned, fuzzArchiveDecodedLimit, fuzzDataSummary(data))
+		t.Fatalf("%s returned %d body bytes, beyond the %d byte limit: input %s",
+			label, outcome.bytesReturned, fuzzArchiveDecodedLimit, fuzzDataSummary(data))
 	}
 	for _, entry := range outcome.entries {
 		cleaned, err := staticarchive.CleanName(entry.HeaderName)
 		if err != nil || cleaned != entry.Name {
-			t.Fatalf("%s returned name %q for header %q; CleanName gives %q, %v: input %s", label, entry.Name, entry.HeaderName, cleaned, err, fuzzDataSummary(data))
+			t.Fatalf("%s returned name %q for header %q; CleanName gives %q, %v: input %s",
+				label, entry.Name, entry.HeaderName, cleaned, err, fuzzDataSummary(data))
 		}
 	}
 }
 
 func fuzzOutcomeSummary(outcome fuzzArchiveOutcome) string {
 	var out strings.Builder
-	fmt.Fprintf(&out, "bytes=%d overflow=%t open=%q stop=%q finish=%q entries=[", outcome.bytesReturned, outcome.overflow, outcome.openErr, outcome.stopErr, outcome.finishErr)
+	fmt.Fprintf(&out, "bytes=%d overflow=%t open=%q stop=%q finish=%q entries=[",
+		outcome.bytesReturned, outcome.overflow, outcome.openErr, outcome.stopErr, outcome.finishErr)
 	for i, entry := range outcome.entries {
 		if i > 0 {
 			out.WriteByte(' ')

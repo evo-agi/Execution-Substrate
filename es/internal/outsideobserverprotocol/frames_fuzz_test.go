@@ -25,13 +25,41 @@ type protocolFuzzShape struct {
 }
 
 var protocolFuzzShapes = []protocolFuzzShape{
-	{"EvidenceFrame", func(raw []byte) (any, error) { return ParseEvidenceFrame(raw) }, func(v any) ([]byte, error) { return fuzzWriteEvidenceFrame(v.(EvidenceFrame)) }},
-	{"Ack", func(raw []byte) (any, error) { return ParseAck(raw) }, func(v any) ([]byte, error) { return fuzzWriteAck(v.(Ack)) }},
-	{"JournalHeader", func(raw []byte) (any, error) { return ParseJournalHeader(raw) }, func(v any) ([]byte, error) { return fuzzWriteJournalHeader(v.(JournalHeader)) }},
-	{"JournalFrame", func(raw []byte) (any, error) { return ParseJournalFrame(raw) }, func(v any) ([]byte, error) { return fuzzWriteJournalFrame(v.(JournalFrame)) }},
-	{"JournalCommit", func(raw []byte) (any, error) { return ParseJournalCommit(raw) }, func(v any) ([]byte, error) { return fuzzWriteJournalCommit(v.(JournalCommit)) }},
-	{"ObserverHello", func(raw []byte) (any, error) { return ParseObserverHello(raw) }, func(v any) ([]byte, error) { return fuzzWriteObserverHello(v.(ObserverHello)) }},
-	{"ReceiverHello", func(raw []byte) (any, error) { return ParseReceiverHello(raw) }, func(v any) ([]byte, error) { return fuzzWriteReceiverHello(v.(ReceiverHello)) }},
+	{
+		"EvidenceFrame",
+		func(raw []byte) (any, error) { return ParseEvidenceFrame(raw) },
+		func(v any) ([]byte, error) { return fuzzWriteEvidenceFrame(v.(EvidenceFrame)) },
+	},
+	{
+		"Ack",
+		func(raw []byte) (any, error) { return ParseAck(raw) },
+		func(v any) ([]byte, error) { return fuzzWriteAck(v.(Ack)) },
+	},
+	{
+		"JournalHeader",
+		func(raw []byte) (any, error) { return ParseJournalHeader(raw) },
+		func(v any) ([]byte, error) { return fuzzWriteJournalHeader(v.(JournalHeader)) },
+	},
+	{
+		"JournalFrame",
+		func(raw []byte) (any, error) { return ParseJournalFrame(raw) },
+		func(v any) ([]byte, error) { return fuzzWriteJournalFrame(v.(JournalFrame)) },
+	},
+	{
+		"JournalCommit",
+		func(raw []byte) (any, error) { return ParseJournalCommit(raw) },
+		func(v any) ([]byte, error) { return fuzzWriteJournalCommit(v.(JournalCommit)) },
+	},
+	{
+		"ObserverHello",
+		func(raw []byte) (any, error) { return ParseObserverHello(raw) },
+		func(v any) ([]byte, error) { return fuzzWriteObserverHello(v.(ObserverHello)) },
+	},
+	{
+		"ReceiverHello",
+		func(raw []byte) (any, error) { return ParseReceiverHello(raw) },
+		func(v any) ([]byte, error) { return fuzzWriteReceiverHello(v.(ReceiverHello)) },
+	},
 }
 
 // FuzzProtocolMessages checks that the seven selected parsers never panic,
@@ -39,7 +67,8 @@ var protocolFuzzShapes = []protocolFuzzShape{
 // message is exactly the canonical bytes its parsed value writes; and that a
 // message with one byte changed is refused or has a different parsed value.
 func FuzzProtocolMessages(f *testing.F) {
-	addSeeds := func(raw []byte, needles ...string) {
+	addSeeds := func(shape protocolFuzzShape, raw []byte, needles ...string) {
+		fuzzRequireFirstInput(f, shape, raw)
 		f.Add(raw, uint64(0))
 		seen := map[uint64]bool{0: true}
 		addEdit := func(edit uint64) {
@@ -79,9 +108,10 @@ func FuzzProtocolMessages(f *testing.F) {
 		}
 	}
 
+	frameShape := fuzzProtocolShape(f, "EvidenceFrame")
 	for _, kind := range []string{"SupervisorStarted", "SupervisorExitObserved", "SupervisorReaped", "NamespaceDrained", "SourceComplete"} {
 		frame := testFrame(f, kind)
-		addSeeds(testJSON(f, frame), `"qualified_clock_ref":"`)
+		addSeeds(frameShape, testJSON(f, frame), `"qualified_clock_ref":"`)
 	}
 	signaled := testFrame(f, "SupervisorExitObserved")
 	signaledPayload := testPayload("SupervisorExitObserved")
@@ -90,14 +120,14 @@ func FuzzProtocolMessages(f *testing.F) {
 	signaledPayload["signal"] = 1
 	signaledPayload["core_dumped"] = true
 	setTestFramePayload(f, signaled, signaledPayload)
-	addSeeds(testJSON(f, signaled), `"qualified_clock_ref":"`)
+	addSeeds(frameShape, testJSON(f, signaled), `"qualified_clock_ref":"`)
 
-	addSeeds(testJSON(f, testAck()), `"commit_id":"`)
-	addSeeds(testJSON(f, testHeader(f)), `"run_id":"`)
-	addSeeds(testJSON(f, testJournalFrame(f)), `"journal_identity_sha256":"`)
-	addSeeds(testJSON(f, testCommit(f)), `"previous_commit_hash":"`)
-	addSeeds(testJSON(f, testObserverHello()), `"run_id":"`)
-	addSeeds(testJSON(f, testReceiverHello()), `"entry_digest":"`)
+	addSeeds(fuzzProtocolShape(f, "Ack"), testJSON(f, testAck()), `"commit_id":"`)
+	addSeeds(fuzzProtocolShape(f, "JournalHeader"), testJSON(f, testHeader(f)), `"run_id":"`)
+	addSeeds(fuzzProtocolShape(f, "JournalFrame"), testJSON(f, testJournalFrame(f)), `"journal_identity_sha256":"`)
+	addSeeds(fuzzProtocolShape(f, "JournalCommit"), testJSON(f, testCommit(f)), `"previous_commit_hash":"`)
+	addSeeds(fuzzProtocolShape(f, "ObserverHello"), testJSON(f, testObserverHello()), `"run_id":"`)
+	addSeeds(fuzzProtocolShape(f, "ReceiverHello"), testJSON(f, testReceiverHello()), `"entry_digest":"`)
 
 	for _, raw := range [][]byte{
 		{}, []byte("null"), []byte("{}"), []byte("[]"), []byte("0"),
@@ -135,6 +165,89 @@ func FuzzProtocolMessages(f *testing.F) {
 			t.Fatalf("parsing %d bytes allocated %d bytes, more than %d: input %s", len(raw), allocated, allowed, fuzzBytesSummary(raw))
 		}
 	})
+}
+
+func fuzzProtocolShape(tb testing.TB, name string) protocolFuzzShape {
+	for _, shape := range protocolFuzzShapes {
+		if shape.name == name {
+			return shape
+		}
+	}
+	tb.Fatalf("unknown protocol shape %q", name)
+	return protocolFuzzShape{}
+}
+
+func fuzzRequireFirstInput(tb testing.TB, shape protocolFuzzShape, raw []byte) {
+	parsed, err := shape.parse(raw)
+	if err != nil {
+		tb.Fatalf("%s first input refused: %v: input %s", shape.name, err, fuzzBytesSummary(raw))
+	}
+	written, writeErr := shape.write(parsed)
+	if writeErr != nil || !bytes.Equal(written, raw) {
+		tb.Fatalf("%s first input writer does not reproduce bytes (%v): input %s", shape.name, writeErr, fuzzBytesSummary(raw))
+	}
+	for pos := 0; pos < len(raw); pos++ {
+		for _, replacement := range fuzzByteReplacements(raw[pos]) {
+			mutated := append([]byte(nil), raw...)
+			mutated[pos] = replacement
+			changed, parseErr := shape.parse(mutated)
+			if parseErr != nil || !reflect.DeepEqual(parsed, changed) {
+				continue
+			}
+			tb.Fatalf("%s accepted one-byte change at %d to %02x as the same value: input %s",
+				shape.name, pos, replacement, fuzzBytesSummary(raw))
+		}
+		spaced, escaped := fuzzAlternateSpellings(raw, pos)
+		fuzzRequireSpellingRefusedOrExact(tb, shape, raw, spaced, "space before byte")
+		fuzzRequireSpellingRefusedOrExact(tb, shape, raw, escaped, "escape")
+	}
+}
+
+func fuzzByteReplacements(original byte) []byte {
+	candidates := []byte{'0', '2', original + 1}
+	replacements := make([]byte, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate == original {
+			continue
+		}
+		duplicate := false
+		for _, existing := range replacements {
+			if existing == candidate {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			replacements = append(replacements, candidate)
+		}
+	}
+	return replacements
+}
+
+func fuzzAlternateSpellings(raw []byte, pos int) (spaced, escaped []byte) {
+	spaced = make([]byte, len(raw)+1)
+	copy(spaced, raw[:pos])
+	spaced[pos] = ' '
+	copy(spaced[pos+1:], raw[pos:])
+	const digits = "0123456789abcdef"
+	escaped = make([]byte, 0, len(raw)+5)
+	escaped = append(escaped, raw[:pos]...)
+	escaped = append(escaped, '\\', 'u', '0', '0', digits[raw[pos]>>4], digits[raw[pos]&15])
+	escaped = append(escaped, raw[pos+1:]...)
+	return spaced, escaped
+}
+
+func fuzzRequireSpellingRefusedOrExact(tb testing.TB, shape protocolFuzzShape, original, altered []byte, spelling string) {
+	parsed, err := shape.parse(altered)
+	if err != nil {
+		return
+	}
+	written, writeErr := shape.write(parsed)
+	if writeErr == nil && bytes.Equal(written, altered) {
+		return
+	}
+	tb.Fatalf("%s accepted %s spelling but writes other bytes (%v): original %s, altered %s",
+		shape.name, spelling, writeErr, fuzzBytesSummary(original), fuzzBytesSummary(altered))
 }
 
 func fuzzAllocatedBytes() uint64 {
