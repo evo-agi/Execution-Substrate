@@ -48,7 +48,7 @@ const (
 	submitLostAnswerAdvice     = "No answer to submit arrived, so ES may have started this run. Do not submit again yet: that can start a second run. Ask the operator to check Nomad for a new exec-run-... job first."
 )
 
-const logsUnavailableAdvice = "The run has not started yet or its logs are gone: check the run's status, and ask again once it runs."
+const logsUnavailableAdvice = "The run has not started yet or its logs are gone: check the run's status; if the run has not ended, ask again later, and if it has ended, the lifecycle helpers report that its logs are gone and how the run ended."
 
 // clientFailureAdviceEnd is how every next step ends: with the diagnostics
 // command of its category and the runbook that holds the failure matrix.
@@ -174,10 +174,10 @@ func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		"ES could not read the artifact's payload or aggregate evidence from the artifact registry, or what it read does not match its digest (`503 payload_unavailable`, `503 artifact_evidence_unavailable`), got no trust model it accepts from EGS at prepare or submit (`503 trust_model_unavailable`), or has no logs because the run has not started yet or its logs are gone (`409 logs_unavailable`).",
-		"; for `409 logs_unavailable`, the run's status from `scripts/50_lifecycle.sh`.",
+		"ES could not read the artifact's payload or aggregate evidence from the artifact registry, or what it read does not match its digest (`503 payload_unavailable`, `503 artifact_evidence_unavailable`), got no trust model it accepts from EGS at prepare or submit (`503 trust_model_unavailable`), has no logs because the run has not started yet or its logs are gone (`409 logs_unavailable`), or has no result to hand out for a run right now (`409 result_unavailable`).",
+		"; for `409 logs_unavailable`, the run's status from `scripts/50_lifecycle.sh`; for `409 result_unavailable`, the response message and `scripts/50_lifecycle.sh`, plus `es.log` when ES could not store the result.",
 		"A `503 trust_model_unavailable` answer at submit has started nothing: ES sends the job to Nomad only after its last trust read succeeds. It can have staged the run's files by then: see the staging guidance below this table.",
-		"For `409 logs_unavailable`, the service is fine. The run has not started yet or its logs are gone: check the run's status, and ask again once it runs.",
+		"For `409 logs_unavailable`, the service is fine. " + logsUnavailableAdvice,
 	} {
 		if row := bringupMatrixRow(t, readinessCategory); !strings.Contains(row, want) {
 			t.Errorf("Bring-Up readiness row lacks %q", want)
@@ -782,8 +782,8 @@ func TestLogsUnavailableAdviceNeedsAReadableServiceCode(t *testing.T) {
 	}
 }
 
-// 50_lifecycle.sh is the only helper that reports a 409 from the logs route,
-// and only for a run that has ended: until then it says to retry later.
+// A run that has ended with its logs gone still reports how it ended: the
+// lifecycle helper says the logs are gone and succeeds when the exit code is 0.
 func TestLifecycleScriptReportsLogsThatAreNotThere(t *testing.T) {
 	ws := newClientStubWorkspace(t)
 	run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{
@@ -791,19 +791,19 @@ func TestLifecycleScriptReportsLogsThatAreNotThere(t *testing.T) {
 		"STUB_LOGS_STATUS": "409",
 		"STUB_LOGS_BODY":   `{"success":false,"error":"execution logs are not available","code":"logs_unavailable"}`,
 	})
-	if run.exitCode != 22 {
-		t.Fatalf("exit code %d, want 22:\n%s", run.exitCode, run.output)
+	if run.exitCode != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
 	}
 	for _, want := range []string{
-		"logs: failed",
-		"failure category: " + readinessCategory,
-		"http status: 409",
-		"service code: logs_unavailable",
-		"next: " + logsUnavailableAdvice + clientFailureAdviceEnd("readiness"),
+		"logs: the run has ended and its logs are gone",
+		"lifecycle: execution completed successfully",
 	} {
 		if !strings.Contains(run.output, want+"\n") {
 			t.Errorf("output lacks the line %q:\n%s", want, run.output)
 		}
+	}
+	if strings.Contains(run.output, "logs: failed") {
+		t.Errorf("ended run with gone logs is reported as a failure:\n%s", run.output)
 	}
 }
 

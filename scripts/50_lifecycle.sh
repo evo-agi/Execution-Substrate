@@ -28,6 +28,8 @@ client_require_readable_file_or_die "lifecycle" "CA_CERT" "${CA_CERT}"
 client_require_readable_file_or_die "lifecycle" "CALLER_CERT" "${CALLER_CERT}"
 client_require_readable_file_or_die "lifecycle" "CALLER_KEY" "${CALLER_KEY}"
 client_validate_run_id_or_die "lifecycle" "${RUN_ID}"
+client_validate_integer_setting "lifecycle" "TIMEOUT_SECONDS" "${TIMEOUT_SECONDS}" 0 604800
+client_validate_integer_setting "lifecycle" "POLL_INTERVAL_SECONDS" "${POLL_INTERVAL_SECONDS}" 1 3600
 
 status_path="$(mktemp)"
 logs_path="$(mktemp)"
@@ -102,11 +104,13 @@ deadline=$((SECONDS + TIMEOUT_SECONDS))
 current_status=""
 terminal_state="false"
 exit_code_json="null"
+logs_deadline_at=""
 
 if [[ "${WAIT_FOR_TERMINAL}" == "1" ]]; then
   while true; do
     fetch_status
     if status_terminal; then
+      logs_deadline_at=$((SECONDS + POLL_INTERVAL_SECONDS + 10))
       break
     fi
     parsed_status="$(python3 -I - <<'PY' "${status_path}"
@@ -136,23 +140,38 @@ exit_code_json="$(printf '%s\n' "${parsed_status}" | sed -n '3p')"
 
 print_status_json
 
-logs_http=""
-if client_run_request GET "${logs_url}" "" "${logs_path}" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}" "${logs_stderr}" logs_http; then
-  :
-else
-  curl_exit=$?
-  client_report_transport_failure "logs" "${curl_exit}" "${logs_stderr}" "${logs_url}"
-  exit "${curl_exit}"
-fi
+while true; do
+  logs_http=""
+  if client_run_request GET "${logs_url}" "" "${logs_path}" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}" "${logs_stderr}" logs_http; then
+    :
+  else
+    curl_exit=$?
+    client_report_transport_failure "logs" "${curl_exit}" "${logs_stderr}" "${logs_url}"
+    exit "${curl_exit}"
+  fi
 
-if [[ "${logs_http}" == "200" ]]; then
-  print_logs
-elif [[ "${logs_http}" == "409" && "${terminal_state}" != "true" ]]; then
-  echo "logs: not ready yet (current execution status is ${current_status}); retry later or set WAIT_FOR_TERMINAL=1" >&2
-else
+  if [[ "${logs_http}" == "200" ]]; then
+    print_logs
+    break
+  fi
+  if [[ "${logs_http}" == "409" ]]; then
+    logs_code="$(client_response_error_code "${logs_path}")"
+    if [[ "${logs_code}" == "logs_unavailable" ]]; then
+      if [[ "${terminal_state}" != "true" ]]; then
+        echo "logs: not ready yet (current execution status is ${current_status}); retry later or set WAIT_FOR_TERMINAL=1" >&2
+        break
+      fi
+      if [[ "${WAIT_FOR_TERMINAL}" == "1" && -n "${logs_deadline_at}" ]] && (( SECONDS <= logs_deadline_at )); then
+        sleep "${POLL_INTERVAL_SECONDS}"
+        continue
+      fi
+      echo "logs: the run has ended and its logs are gone" >&2
+      break
+    fi
+  fi
   client_report_http_failure "logs" "${logs_http}" "${logs_path}"
   exit 22
-fi
+done
 
 if [[ "${terminal_state}" == "true" ]]; then
   if [[ "${exit_code_json}" == "null" ]]; then

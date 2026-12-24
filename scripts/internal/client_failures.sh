@@ -144,8 +144,9 @@ client_next_step_for_category() {
   local category=$1
   local phase=${2:-}
   # An optional cause narrows a category whose advice depends on its code:
-  # the HTTP service code logs_unavailable, or the curl certificate-verify
-  # causes curl_certificate_verify and curl_certificate_verify_60.
+  # the HTTP service codes logs_unavailable and result_unavailable, or the
+  # curl certificate-verify causes curl_certificate_verify and
+  # curl_certificate_verify_60.
   local cause=${3:-}
   local certificate_verify_note=""
   local reference
@@ -166,7 +167,9 @@ client_next_step_for_category() {
       ;;
     "$(client_category_readiness)")
       if [[ "${cause}" == "logs_unavailable" ]]; then
-        printf '%s\n' "The run has not started yet or its logs are gone: check the run's status, and ask again once it runs. ${diagnostics} ${reference}"
+        printf '%s\n' "The run has not started yet or its logs are gone: check the run's status; if the run has not ended, ask again later, and if it has ended, the lifecycle helpers report that its logs are gone and how the run ended. ${diagnostics} ${reference}"
+      elif [[ "${cause}" == "result_unavailable" ]]; then
+        printf '%s\n' "ES has no result to hand out for this run right now; the message says why. Asking again for the result is safe and does not start a run. If the message says that the result bundle is not readable or not available, the operator should check ES's results folder (execution.results_root_dir) and look in es.log for a line about this run_id. ${diagnostics} ${reference}"
       else
         printf '%s\n' "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying ${phase}. ${diagnostics} ${reference}"
       fi
@@ -528,7 +531,7 @@ client_category_for_http_failure() {
     execution_runtime_unavailable|submission_failed)
       client_category_substrate
       ;;
-    logs_unavailable|artifact_registry_unavailable|publish_failed|artifact_evidence_unavailable|payload_unavailable|trust_model_unavailable)
+    logs_unavailable|result_unavailable|artifact_registry_unavailable|publish_failed|artifact_evidence_unavailable|payload_unavailable|trust_model_unavailable)
       client_category_readiness
       ;;
     *)
@@ -799,4 +802,20 @@ client_validate_run_id_or_die() {
     client_report_local_failure "${phase}" "$(client_category_input)" "RUN_ID must match run-<16 hex characters>: ${run_id}"
     exit 1
   fi
+}
+
+client_validate_integer_setting() {
+  local phase=$1
+  local name=$2
+  local value=$3
+  local min=$4
+  local max=$5
+  local message
+
+  if (LC_ALL=C; [[ "${value}" =~ ^(0|[1-9][0-9]{0,9})$ ]]) && (( 10#${value} >= min && 10#${value} <= max )); then
+    return 0
+  fi
+  message="${name} must be a whole number from ${min} to ${max}: ${value}"
+  client_report_local_failure "${phase}" "$(client_category_input)" "${message}"
+  exit 1
 }
