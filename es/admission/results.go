@@ -227,7 +227,7 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 	defer unix.Close(platformFD)
 	// Without a marker this opens nothing, and a marker that comes right after
 	// it counts at the next request: whole below fails without the open file.
-	markerFD, err := unix.Openat(platformFD, ownershipNormalizationMarkerName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	markerFD, err := platformOpenAtNoFollow(platformFD, ownershipNormalizationMarkerName, unix.O_RDONLY|unix.O_NONBLOCK, 0, true)
 	if err != nil && !errors.Is(err, unix.ENOENT) {
 		return false, err
 	}

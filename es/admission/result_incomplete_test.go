@@ -358,6 +358,31 @@ func TestResultWithAnUnusableMarkerIsUnavailable(t *testing.T) {
 	}
 }
 
+// Opening a pipe waits for its writer, and ES must not.
+func TestAPipeInPlaceOfTheMarkerDoesNotStopES(t *testing.T) {
+	service, locator := finishedRunWithEnd(t, ownershipnorm.WorkloadExited)
+	markerPath := ownershipnorm.MarkerPath(newExecutionPackageLayout(service.cfg, locator).platformStageDir)
+	if err := os.Remove(markerPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(markerPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	answer := make(chan *Error, 1)
+	go func() {
+		_, err := service.Result(testCallerContext(), locator.RunID)
+		answer <- err
+	}()
+	select {
+	case err := <-answer:
+		if err == nil || err.Code != codeResultUnavailable {
+			t.Fatalf("got %+v, want result_unavailable", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ES waits for the pipe")
+	}
+}
+
 // The supervisor renames the marker into place, so a file under another name
 // is no marker.
 func TestAMarkerThatIsNotInPlaceDoesNotCount(t *testing.T) {

@@ -202,12 +202,6 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		{name: "time limit, with an identity", mode: "identity", identity: true, options: []string{"--timeout-seconds", "2"},
 			exitCode: 124, end: "timed_out", asked: true, atLeast: 3 * time.Second},
 
-		// The thread that signals the workload has the workload's rights for a
-		// moment. With the workload's real user ID too, most such runs would
-		// never end.
-		{name: "time limit, the workload attacks the supervisor", mode: "attack", options: []string{"--timeout-seconds", "2", "--time-to-finish-seconds", "1"},
-			exitCode: 124, end: "timed_out", atMost: 15 * time.Second},
-
 		{name: "told to stop", mode: "polite", options: []string{"--time-to-finish-seconds", "20"}, act: stop,
 			exitCode: 143, end: "stopped", asked: true, atMost: 10 * time.Second},
 		// Nomad kills a container 5 seconds after it told it to stop, when the
@@ -261,6 +255,14 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		tests = append(tests, runEnd{name: "every process told to stop at once " + strconv.Itoa(round), mode: "polite", options: []string{"--time-to-finish-seconds", "20"},
 			act:      func(t *testing.T, container string) { docker(t, "exec", container, "sh", "-c", "kill -TERM -1") },
 			exitCode: 143, end: "stopped", asked: true, atMost: 10 * time.Second})
+	}
+	// The thread that signals the workload has the workload's rights for a
+	// moment. With the workload's real user ID too, most such runs would never
+	// end.
+	for round := range 3 {
+		tests = append(tests, runEnd{name: "time limit, the workload attacks the supervisor " + strconv.Itoa(round), mode: "attack",
+			options:  []string{"--timeout-seconds", "2", "--time-to-finish-seconds", "1"},
+			exitCode: 124, end: "timed_out", atMost: 15 * time.Second})
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
