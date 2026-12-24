@@ -47,6 +47,7 @@ def main(action, unit):
             "ActiveState": "active" if active else "inactive",
             "UnitFileState": "enabled" if unit["enabled"] else "disabled",
             "User": unit["user"],
+            "MainPID": unit["pid"] if active else 0,
             "ExecMainStartTimestamp": unit["started"],
             # Without the drop-in, these are systemd's own values.
             "LimitCORE": "infinity", "MemorySwapMax": "infinity", "LogRateLimitIntervalUSec": "0", "LogRateLimitBurst": "0",

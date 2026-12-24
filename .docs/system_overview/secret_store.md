@@ -240,9 +240,11 @@ operator are in the runbook
   change, or that has an access control list, and `configure` gives it back its
   rights. A private key that somebody else could read is replaced.
 - **Only the unit's own Vault gets the unseal key.** While `vault.service` does
-  not run, another program could answer in its place, if it ever got hold of
-  Vault's private key. So the script asks for the unseal key only while
-  the unit runs, and its start fails when another program has Vault's port.
+  not run, or runs with another configuration, another program could answer at
+  Vault's address, if it ever got hold of Vault's private key. So before
+  it asks for the key, the script looks whether the program that listens there
+  is the unit's. If not, it restarts the unit, whose start fails while another
+  program has Vault's port. It looks again before it sends the key.
 - **Only this host.** Vault listens at `127.0.0.1`, and a role takes a login
   only from there.
 - **Every request is logged.** Vault writes its audit log to the journal of

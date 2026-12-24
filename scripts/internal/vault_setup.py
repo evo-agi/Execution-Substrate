@@ -470,18 +470,27 @@ class Vault:
         except Failure:
             return False
 
+    def is_the_units_own(self) -> bool:
+        """Whether the program at Vault's address is the one that the unit
+        started. Whoever has ever had Vault's private key could answer there
+        instead, while the unit does not run or has another address."""
+        return listens(self.L, read_unit(self.L).pid)
+
+    def send_unseal_key(self, path: str, body: dict) -> tuple[int, dict]:
+        """The only way in which the unseal key leaves this tool."""
+        if not self.is_the_units_own():
+            raise Failure(f"{self.L.unit} no longer runs at {self.L.address}, so another program could take the unseal key. It was not sent: run this again")
+        status, document = self.request("PUT", path, body)
+        if status == 400 and "invalid key" in str(document.get("errors")):
+            raise WrongKey("Vault does not accept this unseal key")
+        return status, document
+
     def unseal(self, key: str) -> None:
         if self.call("GET", "sys/seal-status")["sealed"]:
-            status, document = self.request("PUT", "sys/unseal", {"key": key})
-            self.require_right_key(status, document)
+            status, document = self.send_unseal_key("sys/unseal", {"key": key})
             if status != 200 or document.get("sealed") is not False:
                 raise Failure(f"Vault stayed sealed after the unseal key (HTTP {status})")
         self.wait_for("sys/health", 200, "Vault is unsealed but not ready")
-
-    @staticmethod
-    def require_right_key(status: int, document: dict) -> None:
-        if status == 400 and "invalid key" in str(document.get("errors")):
-            raise WrongKey("Vault does not accept this unseal key")
 
     def make_root_token(self, key: str) -> str:
         """Vault makes a root token for whoever has the unseal key. It hands
@@ -497,8 +506,7 @@ class Vault:
             raise disturbed
         if status != 200:
             raise Failure(f"Vault makes no root token (HTTP {status})")
-        status, answer = self.request("PUT", "sys/generate-root/update", {"key": key, "nonce": attempt["nonce"]})
-        self.require_right_key(status, answer)
+        status, answer = self.send_unseal_key("sys/generate-root/update", {"key": key, "nonce": attempt["nonce"]})
         if status == 400:
             raise disturbed
         if status != 200 or not answer.get("complete"):
@@ -623,6 +631,7 @@ UNIT_SETTINGS = {"LimitCORE": "0", "MemorySwapMax": "0", "LogRateLimitIntervalUS
 class Unit:
     active: bool
     enabled: bool
+    pid: int  # Vault's process, or 0
     account: pwd.struct_passwd
     binary: str
     config: str
@@ -647,7 +656,7 @@ def find_account(name: str) -> pwd.struct_passwd:
 
 def read_unit(L: Layout) -> Unit:
     shown = run([L.systemctl, "show", L.unit, "--no-pager", "--timestamp=us+utc",
-                 "--property=" + ",".join(("LoadState", "ActiveState", "UnitFileState", "User", "ExecStart", "ExecMainStartTimestamp", *UNIT_SETTINGS))])
+                 "--property=" + ",".join(("LoadState", "ActiveState", "UnitFileState", "User", "ExecStart", "MainPID", "ExecMainStartTimestamp", *UNIT_SETTINGS))])
     values = dict(line.split("=", 1) for line in shown.stdout.decode("utf-8", "replace").splitlines() if "=" in line)
     command = re.search(r"path=(/\S+) ; argv\[\]=(.*?) ;", values.get("ExecStart", ""))
     if values.get("LoadState") != "loaded" or command is None:
@@ -657,7 +666,7 @@ def read_unit(L: Layout) -> Unit:
         raise Failure(f"{L.unit} runs as root: it needs User=vault, as in HashiCorp's package")
     config = re.search(r"-config[= ](\S+)", command.group(2))
     return Unit(active=values.get("ActiveState") == "active", enabled=values.get("UnitFileState") == "enabled",
-                account=account, binary=command.group(1), config=config.group(1) if config else "",
+                pid=int(values.get("MainPID") or 0), account=account, binary=command.group(1), config=config.group(1) if config else "",
                 started=seconds_since_1970(values.get("ExecMainStartTimestamp", "")),
                 other_settings=tuple(name for name, value in UNIT_SETTINGS.items() if values.get(name) != value))
 
@@ -777,11 +786,18 @@ def start_problem(L: Layout, unit: Unit) -> str:
     return ""
 
 
-def own_vault_answers(unit: Unit, vault: Vault) -> bool:
-    """Whether the unit's Vault answers. While it does not run, whoever has
-    ever had its private key could answer in its place and be given the unseal
-    key. While it runs, nobody else can have its port."""
-    return unit.active and vault.answers()
+def listens(L: Layout, pid: int) -> bool:
+    """Whether the process pid listens at Vault's address. Then no other can."""
+    address = f"{int.from_bytes(bytes((127, 0, 0, 1)), sys.byteorder):08X}:{L.port:04X}"
+    with open("/proc/net/tcp", encoding="ascii") as table:
+        rows = [line.split() for line in table]
+    sockets = {f"socket:[{row[9]}]" for row in rows if row[1] == address and row[3] == "0A"}  # 0A: it listens
+    with contextlib.suppress(FileNotFoundError):  # the process has ended
+        for name in os.listdir(f"/proc/{pid}/fd"):
+            with contextlib.suppress(FileNotFoundError):  # it has closed this file
+                if os.readlink(f"/proc/{pid}/fd/{name}") in sockets:
+                    return True
+    return False
 
 
 def as_account(account: pwd.struct_passwd, task):
@@ -1221,7 +1237,7 @@ def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Termi
     old_ca = read_file(L.server_ca)
     # Whoever can read Vault's private key can take its place and be given the
     # unseal key, so such a key is replaced before the question.
-    if not own_vault_answers(unit, vault) or rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid):
+    if not (vault.is_the_units_own() and vault.answers()) or rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid):
         ensure_host_files(L, unit, data)
         restart_vault(L, vault)
     made_by_init = bool(key)
@@ -1342,7 +1358,9 @@ def unseal(L: Layout, terminal: Terminal) -> None:
     problem = rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid)
     if problem:
         raise Failure(f"{problem}: run this script's action configure")
-    if not own_vault_answers(unit, vault):
+    if unit.config != L.config:
+        raise Failure(f"{L.unit} starts a Vault with another configuration: run this script's action configure")
+    if not (vault.is_the_units_own() and vault.answers()):
         restart_vault(L, vault)
     if vault.call("GET", "sys/seal-status")["sealed"]:
         for attempt in range(3):

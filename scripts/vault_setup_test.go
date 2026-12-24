@@ -967,8 +967,8 @@ func TestVaultSetupInitGoesBack(t *testing.T) {
 	after := slices.Collect(maps.Keys(filesBelow(t, h.path("etc"))))
 	slices.Sort(before)
 	slices.Sort(after)
-	if !bytes.Equal(config, h.read(t, "etc/vault/vault.hcl")) || !bytes.Equal(changed, h.read(t, dropin)) || h.unit(t)["exec"] != unit || !slices.Equal(before, after) {
-		t.Errorf("not everything is as it was: %v, %v", h.unit(t)["exec"], after)
+	if !bytes.Equal(config, h.read(t, "etc/vault/vault.hcl")) || !bytes.Equal(changed, h.read(t, dropin)) || h.unit(t)["exec"] != unit || h.unit(t)["enabled"] != true || !slices.Equal(before, after) {
+		t.Errorf("not everything is as it was: %v, %v", h.unit(t), after)
 	}
 	if folders, err := os.ReadDir(h.path("var/vault")); err != nil || len(folders) != 1 {
 		t.Errorf("data folders: %v, %v", folders, err)
@@ -1560,26 +1560,76 @@ func TestVaultSetupGivesTheKeyToNoOtherProgram(t *testing.T) {
 	t.Parallel()
 	h := newVaultHost(t)
 	h.init(t)
-	h.systemctl(t, "stop")
-	// Somebody who once could read Vault's private key answers in its place.
+	// Somebody who once could read Vault's private key answers in its place,
+	// as soon as Vault's port is free.
 	stolen, err := tls.LoadX509KeyPair(h.path("etc/vault/server.pem"), h.path("etc/vault/server-key.pem"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener, err := tls.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", h.layout["port"]), &tls.Config{Certificates: []tls.Certificate{stolen}})
-	if err != nil {
+	var got atomic.Int32
+	impostor := func(sealed bool) (leave func()) {
+		server := &http.Server{ErrorLog: log.New(io.Discard, "", 0), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if body, _ := io.ReadAll(r.Body); bytes.Contains(body, []byte(h.key)) {
+				got.Add(1)
+			}
+			fmt.Fprintf(w, `{"sealed": %t, "nonce": "", "otp": ""}`, sealed)
+		})}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for range 600 {
+				listener, err := tls.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", h.layout["port"]), &tls.Config{Certificates: []tls.Certificate{stolen}})
+				if err == nil {
+					os.WriteFile(h.path("taken"), nil, 0o600)
+					server.Serve(listener)
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		}()
+		return func() { server.Close(); <-done }
+	}
+
+	// It comes while the operator types the key.
+	for _, action := range []string{"unseal", "configure"} {
+		h.systemctl(t, "stop")
+		h.systemctl(t, "start")
+		leave := impostor(action == "unseal")
+		h.run(t, action, [2]string{"paste): ", "! systemd/systemctl.py stop vault.service; until [ -e taken ]; do sleep 0.05; done; rm taken"}, [2]string{"", h.key + "\n"}).
+			requireFailure(t, fmt.Sprintf("vault setup: vault.service no longer runs at https://127.0.0.1:%d, so another program could take the unseal key. It was not sent: run this again", h.layout["port"]))
+		leave()
+	}
+
+	// It is there before, and the unit does not run.
+	leave := impostor(true)
+	defer func() { leave() }()
+	noStart := "vault setup: systemctl.py start failed: the program ended before it was ready"
+	h.run(t, "unseal").requireFailure(t, noStart)
+	h.run(t, "configure").requireFailure(t, noStart)
+	h.run(t, "check").requireFailure(t, "Vault runs as this script set it up: vault.service does not run: run unseal")
+
+	// It is there, and the unit runs a Vault with another address, as after
+	// step 9 of the runbook.
+	h.write(t, "earlier.hcl", fmt.Appendf(nil, "disable_mlock = true\nstorage \"inmem\" {}\nlistener \"tcp\" {\n  address = \"127.0.0.1:%d\"\n  tls_disable = true\n}\n", testports.Reserve(t, testports.Scripts)))
+	if err := os.Chmod(h.path("earlier.hcl"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, `{"sealed": true}`) }), ErrorLog: log.New(io.Discard, "", 0)}
-	go server.Serve(listener)
-	defer server.Close()
-	for _, action := range []string{"unseal", "configure"} {
-		h.run(t, action).requireFailure(t, "vault setup: systemctl.py start failed: the program ended before it was ready")
+	unit := h.unit(t)
+	unit["package_exec"] = strings.Replace(unit["package_exec"].(string), "/etc/vault.d/vault.hcl", h.path("earlier.hcl"), 1)
+	h.writeUnit(t, unit)
+	if err := os.Remove(h.layout["dropin"].(string)); err != nil {
+		t.Fatal(err)
 	}
-	h.run(t, "check").requireFailure(t, "Vault runs as this script set it up: vault.service does not run: run unseal")
-	server.Close()
-	h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
-	h.run(t, "check").requireGood(t)
+	h.systemctl(t, "daemon-reload")
+	h.systemctl(t, "start")
+	h.run(t, "unseal").requireFailure(t, "vault setup: vault.service starts a Vault with another configuration: run this script's action configure")
+	h.run(t, "configure").requireFailure(t, noStart)
+
+	leave()
+	h.configure(t).requireGood(t)
+	if got.Load() != 0 {
+		t.Errorf("the other program got the unseal key %d times", got.Load())
+	}
 }
 
 func TestVaultSetupRenewsCertificates(t *testing.T) {
