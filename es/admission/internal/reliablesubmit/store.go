@@ -127,9 +127,11 @@ type claimStore interface {
 
 	// transitionReplayKeyState atomically moves the registered key keyID to
 	// target, which is retired or revoked. An invalid key identifier or target
-	// reports errClaimStoreUnsupported. A missing key or a write matched by
-	// anything other than one row reports errClaimStoreUnavailable, while a
-	// failed read or write returns its store error classification. When a
+	// reports errClaimStoreUnsupported. A revoked key stays revoked, and a
+	// repeated change to its current state is refused. A missing key or a
+	// write matched by anything other than one row reports
+	// errClaimStoreUnavailable, while a failed read or write returns its
+	// store error classification. When a
 	// commit outcome is unknown or the commit returns an error, a confirmed
 	// discard returns that commit error (errClaimStoreCommitUnknown for an
 	// unknown outcome) and an unconfirmed discard reports
