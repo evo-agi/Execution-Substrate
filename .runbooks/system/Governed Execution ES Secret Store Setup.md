@@ -193,7 +193,6 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | `[fail] Vault is open: it is sealed: run unseal` | step 7 |
 | `[fail] …: run configure` | step 8 |
 | `[fail] …: run unseal` | step 7 |
-| `[fail] <certificate> ends in less than 90 days` | step 8 |
 | `[fail] <service> can do its work in Vault, and nothing else that was tried: …` | step 8. Someone has changed something in Vault: read the audit log (Notes) |
 | `[fail] going back did not work, look at vault.service: …` | the line says what failed. Put that right, then run step 4 again. If this script made the Vault from before, the next line names its configuration: step 9 |
 | `[fail] Vault holds something that this script did not make: …` | find out who made it. The script leaves it alone |

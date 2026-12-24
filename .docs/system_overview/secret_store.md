@@ -220,10 +220,10 @@ operator are in the runbook
   with what the script makes.
 - **One unseal key.** `init` shows it once, at the operator's terminal, and
   goes on only when it has been typed back. If the operator stops before that,
-  or the terminal is lost, the host gets back the Vault it had. The key is not printed to the output,
-  logged, written to a file or put on a command line, and it is asked for at a
-  terminal only. Without it, everything in that Vault is lost: the services
-  then need new signing keys from a new `init`.
+  or the terminal is lost, the host gets back the Vault it had. The key is not
+  printed to the output, logged, written to a file or put on a command line,
+  and it is asked for at a terminal only. Without it, everything in that Vault
+  is lost: the services then need new signing keys from a new `init`.
 - **No root token is kept.** `configure` has Vault make one from the unseal
   key. At its end it revokes that token, and at its start every other token
   that Vault has stored.
@@ -236,6 +236,9 @@ operator are in the runbook
   other users, and `check` names them.
 - **Vault runs with the files as they are.** When Vault was started before one
   of its files was changed, `check` says so and `configure` restarts it.
+- **Only root changes these files.** `check` names one that somebody else can
+  change, and `configure` gives it back its rights. A private key that somebody
+  else could read is replaced.
 - **Only this host.** Vault listens at `127.0.0.1`, and a role takes a login
   only from there.
 - **Every request is logged.** Vault writes its audit log to the journal of

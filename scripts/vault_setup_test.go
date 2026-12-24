@@ -892,7 +892,9 @@ func TestVaultSetupInitGoesBack(t *testing.T) {
 	// nowhere to go. Signals can come at any time too, also while it goes back.
 	files := state()
 	const show, typeBack = "when it is saved. ", "paste it here (not shown): "
-	signals := "! kill -HUP $TOOL; kill -TERM $TOOL; kill -INT $TOOL"
+	// Ctrl-Z, signal 20, is one that the tool ignores. The kernel would not
+	// stop it here in any case, because no shell waits for it.
+	signals := "! [ $((0x$(sed -n 's/^SigIgn:[[:space:]]*//p' /proc/$TOOL/status) >> 19 & 1)) = 1 ] && kill -HUP $TOOL && kill -TERM $TOOL && kill -INT $TOOL"
 	h.oneWindow = true
 	for name, answers := range map[string][][2]string{
 		"terminal lost while the key is shown":    {vaultInitAnswers[0], {show, "HANG UP"}},
@@ -1083,7 +1085,7 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 		}), "ags.pem does not name URI:spiffe://execution.internal/secret-store-login/ags", "role ags written"},
 		{"a login certificate from another CA", file(func(t *testing.T) {
 			h.write(t, "etc/secret-store/egs-ca.pem", h.read(t, "etc/secret-store/es-ca.pem"))
-		}), "egs's login certificate: " + h.path("etc/secret-store/egs.pem") + " is not valid under " + h.path("etc/secret-store/egs-ca.pem"), "restart egs if it runs"},
+		}), "egs's login certificate: " + h.path("etc/secret-store/egs.pem") + " is not valid under " + h.path("etc/secret-store/egs-ca.pem") + ": run configure", "restart egs if it runs"},
 		{"no login certificate", file(func(t *testing.T) {
 			if err := os.Remove(h.path("etc/secret-store/es.pem")); err != nil {
 				t.Fatal(err)
@@ -1093,14 +1095,14 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 			if err := os.Chmod(h.path("etc/secret-store/ags-key.pem"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-		}), "ags's login certificate: " + h.path("etc/secret-store/ags-key.pem") + " has the mode 644, not 640", "new certificate for secret store login ags"},
+		}), "ags's login certificate: " + h.path("etc/secret-store/ags-key.pem") + " has the mode 644, not 640: run configure", "new certificate for secret store login ags"},
 		{"Vault's private key for everybody", file(func(t *testing.T) {
 			if err := os.Chmod(h.path("etc/vault/server-key.pem"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			// Somebody with this key could be asking for the unseal key.
 			h.run(t, "unseal").requireFailure(t, h.path("etc/vault/server-key.pem")+" has the mode 644, not 640: run this script's action configure")
-		}), "Vault's certificate: " + h.path("etc/vault/server-key.pem") + " has the mode 644, not 640", "restart es if it runs"},
+		}), "Vault's certificate: " + h.path("etc/vault/server-key.pem") + " has the mode 644, not 640: run configure", "restart es if it runs"},
 		{"no settings", file(func(t *testing.T) {
 			if err := os.Remove(h.path("etc/secret-store/egs.json")); err != nil {
 				t.Fatal(err)
@@ -1236,6 +1238,17 @@ func TestVaultSetupFindsOtherRightsAndSettings(t *testing.T) {
 	} {
 		damages = append(damages, vaultDamage{"settings with " + name, func(t *testing.T, _ *vaultRoot) { h.write(t, "etc/secret-store/ags.json", []byte(text)) },
 			"ags's settings: " + h.path("etc/secret-store/ags.json") + " is missing or damaged: run configure", ""})
+	}
+	for name, line := range map[string]string{
+		"etc/vault/vault.hcl": "Vault's configuration is as this script writes it", dropin: "Vault's configuration is as this script writes it",
+		"etc/vault/server.pem": "Vault's certificate", "etc/secret-store/vault-ca.pem": "Vault's certificate",
+		"etc/secret-store/egs.pem": "egs's login certificate", "etc/secret-store/egs-ca.pem": "egs's login certificate", "etc/secret-store/egs.json": "egs's settings",
+	} {
+		damages = append(damages, vaultDamage{"everybody may change " + filepath.Base(name), func(t *testing.T, _ *vaultRoot) {
+			if err := os.Chmod(h.path(name), 0o666); err != nil {
+				t.Fatal(err)
+			}
+		}, line + ": " + h.path(name) + " has the mode 666, not 64", ""})
 	}
 	for _, damage := range damages {
 		h.findAndRepair(t, damage)

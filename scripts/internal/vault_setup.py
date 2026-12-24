@@ -146,6 +146,8 @@ def note_signals() -> None:
     what has to follow it, such as going back or revoking a root token."""
     for each in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(each, lambda number, _frame: SIGNALS.append(signal.Signals(number).name))
+    # Ctrl-Z would leave everything half done, for as long as nobody goes on.
+    signal.signal(signal.SIGTSTP, signal.SIG_IGN)
 
 
 def stop_if_asked() -> None:
@@ -250,6 +252,12 @@ def rights_problem(L: Layout, path: str, mode: int, gid: int) -> str:
     if stat.S_IMODE(info.st_mode) != mode:
         return f"{path} has the mode {stat.S_IMODE(info.st_mode):o}, not {mode:o}"
     return ""
+
+
+def public_files_problem(L: Layout, *paths: str) -> str:
+    """The first of paths that somebody besides root can change, or that not
+    everyone can read, and what is wrong with it. Or ''."""
+    return next(filter(None, (rights_problem(L, path, 0o644, os.getegid()) for path in paths)), "")
 
 
 def write_file(L: Layout, path: str, data: bytes, mode: int, gid: int | None = None) -> bool:
@@ -1108,6 +1116,9 @@ def check(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
         good = good and not problem
         say(f"[{'fail' if problem else 'ok'}] {name}{': ' + problem if problem else ''}")
 
+    def for_configure(problem: str) -> str:
+        return problem and f"{problem}: run configure"
+
     since = int(time.time())
     unit = read_unit(L)
     data = current_data_folder(L)
@@ -1115,9 +1126,13 @@ def check(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
         require_trusted_folder(L, folder)
     everybody = {"vault": unit.account, **accounts}
     report("Vault runs as this script set it up", start_problem(L, unit))
-    report("Vault's configuration is as this script writes it", "" if read_file(L.config) == config_text(L, data) else "it was changed: run configure")
-    report("Vault's certificate", certificate_problem(L, server_files(L), f"IP:{SERVER_NAME}")
-           or rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid) or sharing_problem(L, "vault", everybody))
+    report("Vault's configuration is as this script writes it", for_configure(
+        "it was changed" if read_file(L.config) != config_text(L, data)
+        else rights_problem(L, L.config, 0o640, unit.account.pw_gid) or public_files_problem(L, L.dropin)))
+    report("Vault's certificate", for_configure(
+        certificate_problem(L, server_files(L), f"IP:{SERVER_NAME}")
+        or rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid)
+        or public_files_problem(L, *server_files(L)[:2])) or sharing_problem(L, "vault", everybody))
 
     vault = Vault(L)
     try:
@@ -1135,13 +1150,18 @@ def check(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
         if recorded is None or read_file(settings_file(L, service)) != settings_text(L, service, recorded):
             report(f"{service.name}'s settings", f"{settings_file(L, service)} is missing or damaged: run configure")
             return False
+        problem = public_files_problem(L, settings_file(L, service))
+        if problem:
+            report(f"{service.name}'s settings", for_configure(problem))
         keys[service.name] = recorded
     logins = []
     for service in SERVICES:
         stop_if_asked()
         account = accounts[service.name]
-        report(f"{service.name}'s login certificate", certificate_problem(L, login_files(L, service), login_san(service))
-               or rights_problem(L, login_files(L, service)[2], PRIVATE_KEY_MODE, account.pw_gid) or sharing_problem(L, service.name, everybody))
+        report(f"{service.name}'s login certificate", for_configure(
+            certificate_problem(L, login_files(L, service), login_san(service))
+            or rights_problem(L, login_files(L, service)[2], PRIVATE_KEY_MODE, account.pw_gid)
+            or public_files_problem(L, *login_files(L, service)[:2])) or sharing_problem(L, service.name, everybody))
         try:
             answer = as_account(account, lambda service=service: try_service(L, service, keys))
         except Failure as exc:
