@@ -339,7 +339,18 @@ func runSyncMarkerChild(t *testing.T, c syncMarkerCase) {
 		t.Fatal(err)
 	}
 	requireFiles(t, kept, removed)
-	requireServiceUpgradeReads(t, upgradeRoot, slices.Contains(kept, filepath.Join(runtimeDir, "ars-sync-state")))
+	upgradeReads := map[bool]string{false: upgradeReadsAFailedSync, true: upgradeReadsAnEndlessOne}[c.interrupted]
+	if c.want == "writes" {
+		upgradeReads = ""
+	} else if c.interrupted && !slices.Contains(kept, filepath.Join(runtimeDir, "ars-sync-state")) {
+		upgradeReads = upgradeReadsAnotherRecord
+	}
+	upgradeMisses := ""
+	if _, err := os.Lstat(filepath.Join(seeded.RootDir, ".ars-running")); os.IsNotExist(err) {
+		upgradeMisses = upgradeReadsNoRunMark
+	}
+	serviceUpgradeStorage(t, upgradeRoot, seeded.RootDir, layout.indexDir)
+	requireServiceUpgradeReads(t, upgradeRoot, upgradeMisses, upgradeReads)
 
 	if c.want == "writes" {
 		if health.Status != "healthy" || !health.Ready || upload.StatusCode != http.StatusCreated {

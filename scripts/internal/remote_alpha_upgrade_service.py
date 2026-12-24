@@ -41,10 +41,10 @@ and unit only where that build would not start without it:
             and restart the service, or remove the folder an apply stopped
             before it changed anything. Each copy is written next to its file
             before the first file changes, and ARS is stopped before that
-            too, and again once its binary is back. After a failed sync,
-            which ARS records until the host reboots, systemd does not start
-            ARS until then, and no service is checked, upgraded or rolled
-            back. rollback
+            too, and again once its binary is back. After a failed sync, or
+            one that ARS did not end, which ARS records until the host
+            reboots, systemd does not start ARS until then, and no service
+            is checked, upgraded or rolled back. rollback
             records its start (rollback-started.json) before it changes
             anything and its end, with the same ID, in rollback.json, and it
             refuses a backup when a file that apply changed, or AGS's config
@@ -252,8 +252,8 @@ class Service:
         """systemd refuses the start, and with it that of each unit that
         requires this one, while the file this asks for is missing or, as
         here, there: the drop-in itself."""
-        return (f"# A sync of {self.label}'s storage failed, and this build of {self.label} would write again before the\n"
-                "# host reboots. The service upgrade wrote this file, and the reboot removes it.\n"
+        return (f"# A sync of {self.label}'s storage may have failed, and this build of {self.label} would write "
+                "again\n# before the host reboots. The service upgrade wrote this file, and the reboot removes it.\n"
                 f"[Unit]\nAssertPathExists=!{self.hold}\n").encode()
 
     @property
@@ -280,7 +280,7 @@ SERVICES = {service.name: service for service in (
     Service("ags", older_can_refuse_config=True),
     Service("egs", dependents=("es",), dependency="execution_governance", allowlist=False, trust_model=True),
 )}
-# The one whose record of a failed sync every run reads.
+# The one whose record of a sync that failed or did not end every run reads.
 ARS = SERVICES["ars"]
 # The service this run is for: --service, set once by main.
 SERVICE = None
@@ -291,11 +291,28 @@ def choose_service(name):
     SERVICE = SERVICES[name]
 
 
-# ARS's record of a failed sync, in its runtime folder: this many spaces
-# while no sync has failed since the host started (ars/store/durable.go; a
-# test holds the two together).
+# ARS's record of its syncs, in its runtime folder: this many spaces while no
+# sync is under way and none has failed since the host started. ARS builds
+# since ES PR #227 name each sync there under this key while it runs, and an
+# ARS that is killed in one leaves the name (ars/store/durable.go; a test
+# holds the two together).
 RUNTIME_RECORD = "ars-sync-state"
 RUNTIME_RECORD_BYTES = 4096
+SYNC_UNDER_WAY = "sync_under_way"
+# How long a sync may take before it counts as one that did not end.
+SYNC_WAIT_SECONDS = 30
+# The markers of a failed sync that ARS also leaves, in its storage root and
+# in its index's folder. They outlast ARS and its runtime folder, and a reboot
+# too, so each names the boot it was left in (ars/store/durable.go; the same
+# test holds the two together).
+FAILED_SYNC_MARKER = ".ars-sync-failed"
+# The mark ARS keeps in its storage root while it runs, and its key for the
+# record the mark goes with. An ARS that ends in order removes the mark; one
+# that is killed leaves it (ars/store/durable.go, the same test).
+RUN_MARK = ".ars-running"
+RUN_MARK_RECORD = "runtime_record"
+BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
+BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 # The trust route ES reads (egs/contract/nonced_trust_model.go; a test holds
 # the two together).
@@ -394,8 +411,8 @@ def wait_seconds(seconds):
 def test_point(name):
     """Under a test host root, end the process at a named point
     (SERVICE_UPGRADE_TEST_KILL_AT), fail there as a full disk would
-    (SERVICE_UPGRADE_TEST_FAIL_AT), or wait there while the file
-    SERVICE_UPGRADE_TEST_PAUSE_MARKER, which it makes, exists
+    (SERVICE_UPGRADE_TEST_FAIL_AT), or wait there, the first time, while the
+    file SERVICE_UPGRADE_TEST_PAUSE_MARKER, which it makes, exists
     (SERVICE_UPGRADE_TEST_PAUSE_AT), so a test can change the host as someone
     else would while the upgrade runs. Outside the tests it does nothing."""
     if test_env("KILL_AT") == name:
@@ -410,6 +427,7 @@ def test_point(name):
             if time.monotonic() > deadline:
                 raise OSError(errno.ETIMEDOUT, f"the test did not remove {marker}")
             time.sleep(0.02)
+        del os.environ["SERVICE_UPGRADE_TEST_PAUSE_AT"]
 
 
 def temp_suffix():
@@ -853,12 +871,45 @@ def unit_problems():
         return [f"{SERVICE.name}.service or a drop-in of it changed on disk after systemd loaded it: look at it with "
                 f"`systemctl cat {SERVICE.name}.service`, then run systemctl daemon-reload"]
     if os.path.lexists(host(SERVICE.drop_in)):
-        return drop_in_setting_problems()
+        # A build that keeps the record may have run with this unit.
+        more = (f", take it out, run systemctl daemon-reload, and reboot the host, since a stop of {SERVICE.label} may "
+                f"have removed {SERVICE.runtime_dir}, and the record of a failed sync with it") \
+            if record_goes_with_service() else ""
+        return [problem + more for problem in drop_in_setting_problems()]
     if found.get("RuntimeDirectory") != "":
         return [f"{SERVICE.name}.service already has RuntimeDirectory={found.get('RuntimeDirectory', '?')} without "
                 f"{SERVICE.drop_in}: take it out of the unit or the drop-in that sets it (`systemctl cat "
                 f"{SERVICE.name}.service`), then run systemctl daemon-reload"]
     return []
+
+
+def record_goes_with_service():
+    """What systemd has for RuntimeDirectoryPreserve when it removes the
+    service's runtime folder, and the record there, with the service, or
+    None."""
+    found = unit_properties("RuntimeDirectory", "RuntimeDirectoryPreserve")
+    if found.get("RuntimeDirectory") == "" or found.get("RuntimeDirectoryPreserve") == "yes":
+        return None
+    return found.get("RuntimeDirectoryPreserve", "?")
+
+
+def lost_record_problems():
+    """Why a rollback must not stop ARS yet: systemd would remove its runtime
+    folder with it, and there the record of a sync that fails as late as that
+    stop. The rollback itself notices that the record went away, but when a
+    SIGKILL ends it during the stop, nothing would tell the next run.
+
+    Taking the setting out does not bring back a record that an earlier stop
+    took with it, and ARS leaves no marker (left_marker) of a sync that it was
+    killed in, so only a reboot makes sure."""
+    preserve = record_goes_with_service() if SERVICE.runtime_dir else None
+    if preserve is None:
+        return []
+    return [f"systemd has RuntimeDirectoryPreserve={preserve} for {SERVICE.name}.service, so it would remove "
+            f"{SERVICE.runtime_dir}, and the record of a failed sync with it, when the rollback stops {SERVICE.label}: "
+            f"find what sets that with `systemctl cat {SERVICE.name}.service`, take it out, run systemctl "
+            f"daemon-reload, reboot the host, since a stop of {SERVICE.label} may have removed such a record already, "
+            "and roll back again"]
 
 
 def load_drop_in():
@@ -1549,10 +1600,10 @@ def config_checks(checker_blob, candidate, live_path):
 
 # ARS's runtime folder.
 
-def service_uid():
-    """The uid of the service's account; under a test host root that names
-    none for it, the user running the tests."""
-    uid = user_id(SERVICE.name)
+def account_uid(service):
+    """The uid of a service's account; under a test host root that names none
+    for it, the user running the tests."""
+    uid = user_id(service.name)
     return os.getuid() if uid is None else uid
 
 
@@ -1568,44 +1619,232 @@ def open_runtime_dir():
                       "made it, and remove it") from None
 
 
-def runtime_record_blank(dir_fd):
-    """Whether ARS's record in its runtime folder says that no sync has
-    failed since the host started: it is missing, empty or all spaces."""
-    try:
-        os.stat(RUNTIME_RECORD, dir_fd=dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return True
-    try:
-        data, _ = read_regular_file(RUNTIME_RECORD, RUNTIME_RECORD_BYTES, dir_fd=dir_fd,
-                                    shown=f"{ARS.runtime_dir}/{RUNTIME_RECORD}")
-    except Refusal:
-        return False
-    return not data or data == b" " * RUNTIME_RECORD_BYTES
+def runtime_record():
+    """(state, bytes, file) of ARS's record in its runtime folder. "blank": no
+    sync is under way and none has failed since the host started. "none": the
+    record, or the folder, is not there, or the record is empty, as before a
+    build that keeps one first runs. "under way": it names a sync that is.
+    "changing": ARS is writing it. "failed": anything else, since ARS stops
+    its writes for that too. file tells the file that holds the record from
+    any other, and is None for "none".
 
-
-def failed_sync():
-    """What is wrong when ARS recorded a failed sync since the host started,
-    or None: it must not write again before the host reboots, and an older
-    ARS, which does not read the record, would. A run for another service
-    could start that one, through ES, which requires ARS. Read as whatever is
-    not a blank record, since ARS stops for that too."""
+    ARS overwrites the record in place, so one read can hold the start of a
+    sync's name and the end of the failure ARS writes over it, and look like
+    the name of another sync. So the record is read twice, and it counts as
+    "changing" unless both reads give the same."""
     try:
         dir_fd = open_runtime_dir()
     except Refusal:
         # Not a folder, so not one a build that keeps the record ran with.
-        return None
+        return "none", b"", None
     if dir_fd is None:
-        return None
+        return "none", b"", None
+    reads = []
     try:
-        if runtime_record_blank(dir_fd):
-            return None
+        for _ in range(2):
+            os.stat(RUNTIME_RECORD, dir_fd=dir_fd, follow_symlinks=False)
+            data, st = read_regular_file(RUNTIME_RECORD, RUNTIME_RECORD_BYTES, dir_fd=dir_fd,
+                                         shown=f"{ARS.runtime_dir}/{RUNTIME_RECORD}")
+            reads.append((data, (st.st_dev, st.st_ino)))
+    except FileNotFoundError:
+        return "none", b"", None
+    except Refusal:
+        return "failed", b"", "not a record"
     finally:
         os.close(dir_fd)
-    return (f"{ARS.label} recorded a failed sync in {ARS.runtime_dir}/{RUNTIME_RECORD} and must not write again "
-            "before the host reboots")
+    data, file = reads[0]
+    if not data:
+        return "none", data, None
+    if reads[1] != reads[0]:
+        return "changing", data, file
+    if data == b" " * RUNTIME_RECORD_BYTES:
+        return "blank", data, file
+    if len(data) != RUNTIME_RECORD_BYTES:
+        return "failed", data, file
+    try:
+        doc = json.loads(data)
+    except (ValueError, RecursionError):
+        return "changing", data, file
+    return "under way" if isinstance(doc, dict) and doc.get(SYNC_UNDER_WAY) else "failed", data, file
+
+
+# The folders marker_folders found at the run's first look, None before it.
+MARKERS = {"folders": None}
+
+
+def marker_folders():
+    """The folders ARS leaves a marker of a failed sync in: its storage root
+    and its index's folder. A run goes by what ars.json says at its first look:
+    whatever stands there later, a rollback still finds the marker."""
+    if MARKERS["folders"] is None:
+        MARKERS["folders"] = read_marker_folders()
+    return MARKERS["folders"]
+
+
+def read_marker_folders():
+    """marker_folders, from ars.json as it is now. None without one, since no
+    ARS starts then."""
+    if not os.path.lexists(host(ARS.config)):
+        return []
+    try:
+        storage = parse_strict(read_regular_file(host(ARS.config), shown=ARS.config)[0], ARS.config).get("storage")
+    except Refusal:
+        storage = None
+    paths = [storage.get(key) for key in ("root_dir", "index_file")] if isinstance(storage, dict) else [None]
+    if not all(isinstance(path, str) and path.startswith("/") and "\0" not in path for path in paths):
+        raise Refusal(f"{ARS.config} does not say, as this upgrade reads it, where {ARS.label} keeps its blobs and its "
+                      "index (storage.root_dir and storage.index_file, each a full path), so a marker of a failed "
+                      "sync there would go unseen: mend that file first")
+    root, index = paths
+    # ARS cleans both paths the same way, without looking at links.
+    return list(dict.fromkeys((os.path.normpath(root), os.path.normpath(os.path.dirname(index)))))
+
+
+def left_behind(path, empty="unknown"):
+    """(when, content) of a file that ARS leaves in its storage and names the
+    host's boot in. when is "none" without the file, "earlier boot", "this
+    boot", or "unknown", and empty for a file without a byte. As in ARS, a file
+    counts as unknown when it or the host names no boot, and when an account
+    other than root and ARS's own could have written it."""
+    try:
+        with open(host(BOOT_ID_PATH), encoding="ascii") as handle:
+            boot = handle.read().strip()
+    except (OSError, ValueError):
+        boot = ""
+    try:
+        os.lstat(host(path))
+        data, st = read_regular_file(host(path), shown=path)
+        if st.st_uid not in (root_uid(), account_uid(ARS)) or stat.S_IMODE(st.st_mode) & 0o022:
+            return "unknown", {}
+        if not data:
+            return empty, {}
+        content = parse_strict(data, path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "none", {}
+    except (OSError, Refusal):
+        return "unknown", {}
+    left_in = content.get("boot_id")
+    if not (BOOT_ID.fullmatch(boot) and isinstance(left_in, str) and BOOT_ID.fullmatch(left_in)):
+        return "unknown", content
+    return "this boot" if left_in == boot else "earlier boot", content
+
+
+def left_marker():
+    """What is wrong when ARS left a marker of a sync that failed since the
+    host started, or None. An ARS that starts after such a sync writes nothing
+    and leaves its new record empty: when systemd removed the record with the
+    earlier ARS, only the markers tell.
+
+    A marker from an earlier boot says nothing about this one: the next ARS
+    that knows markers removes it."""
+    for folder in marker_folders():
+        path = os.path.join(folder, FAILED_SYNC_MARKER)
+        when, _ = left_behind(path)
+        if when == "this boot":
+            return f"{ARS.label} recorded a failed sync in {path} and must not write again before the host reboots"
+        if when == "unknown":
+            return (f"{path} is {ARS.label}'s marker of a failed sync and does not tell in which boot of the host that "
+                    f"was, so {ARS.label} must not write again before the host reboots and that file is removed after "
+                    "it")
+    return None
+
+
+def run_mark():
+    """(path, when, content) of ARS's run mark, or None without an ars.json.
+
+    ARS renames a mark into place whole, so only a power cut leaves an empty
+    one, and the host has booted since: as in ARS, it counts as none."""
+    folders = marker_folders()
+    if not folders:
+        return None
+    path = os.path.join(folders[0], RUN_MARK)
+    return (path, *left_behind(path, empty="none"))
+
+
+def lost_record(mark, state):
+    """What is wrong when an ARS that did not end in order left its run mark
+    (mark, from run_mark) and its record is gone (state, from runtime_record),
+    or None. Only the record knew whether ARS was killed in a sync, and a sync
+    that ARS was killed in leaves no marker (left_marker), so one may have
+    failed unseen.
+
+    mark must be the older look of the two. ARS writes the mark once its record
+    is there, so an ARS that starts between the looks shows no mark yet.
+
+    As in ARS, a mark that names no record, or that ARS may not have written,
+    counts whatever the record holds."""
+    path, when, content = mark or (None, "none", {})
+    record = f"{ARS.runtime_dir}/{RUNTIME_RECORD}"
+    named = content.get(RUN_MARK_RECORD)
+    if not isinstance(named, str):
+        named = ""
+    if when == "none" or named and (when == "earlier boot" or state != "none" and named == record):
+        return None
+    if when == "unknown" or not named:
+        return (f"{ARS.label} may not have ended in order, and {path}, which it leaves then, does not tell in which "
+                f"boot of the host that was or where its record of its syncs is, so a sync may have failed unseen, and "
+                f"{ARS.label} must not write again before the host reboots and that file is removed after it")
+    if named != record:
+        return (f"{path} says that {ARS.label} keeps its record of its syncs in {named}, not in {record}, so a sync may "
+                f"have failed unseen, and {ARS.label} must not write again before storage.runtime_dir in {ARS.config} "
+                f"is {ARS.runtime_dir} and the host reboots")
+    return (f"{ARS.label} did not end in order ({path} is there), and {record} is gone, so a sync may have failed "
+            f"unseen, and {ARS.label} must not write again before the host reboots")
+
+
+def failed_sync(kept=None):
+    """What is wrong when a sync of ARS failed since the host started, or did
+    not end, or None: ARS must not write again before the host reboots, and an
+    older ARS, which does not read the record, would. A run for another
+    service could start that one, through ES, which requires ARS.
+
+    While ARS runs, its record names a sync for as long as that sync takes. So
+    a record that names one is read again until it is blank or names another,
+    which ARS writes only once the first has succeeded. A sync that ARS was
+    killed in, or that hangs, stays there.
+
+    ARS only ever overwrites the record, so a record that goes away, or that
+    another file replaces, took what it said with it, and does not say that a
+    sync ended well. kept is the file that held the record before ARS was
+    stopped: with RuntimeDirectoryPreserve=no systemd removes it with ARS.
+
+    A rollback may have kept ARS stopped (hold_until_reboot) for a record that
+    is gone since, ARS may have left markers beside one (left_marker), and an
+    ARS that was killed leaves its run mark (lost_record)."""
+    deadline = time.monotonic() + wait_seconds(SYNC_WAIT_SECONDS)
+    first = None
+    while True:
+        check_stop()
+        mark = run_mark()
+        test_point("run-mark-read")
+        state, data, file = runtime_record()
+        test_point("record-read")
+        if state == "failed":
+            return (f"{ARS.label} recorded a failed sync in {ARS.runtime_dir}/{RUNTIME_RECORD} and must not write "
+                    "again before the host reboots")
+        if kept not in (None, file):
+            return (f"{ARS.runtime_dir}/{RUNTIME_RECORD} went away or was replaced, so a sync of {ARS.label} may have "
+                    f"failed unseen, and {ARS.label} must not write again before the host reboots")
+        if state in ("none", "blank") or (state == "under way" and first not in (None, data)):
+            if os.path.lexists(host(ARS.hold)):
+                return (f"a rollback keeps {ARS.label} stopped ({ARS.hold}), since a sync of it may have failed, and "
+                        f"{ARS.label} must not write again before the host reboots")
+            return left_marker() or lost_record(mark, state)
+        if time.monotonic() >= deadline:
+            return (f"{ARS.label} did not end the sync that {ARS.runtime_dir}/{RUNTIME_RECORD} names, so it may have "
+                    f"failed, and {ARS.label} must not write again before the host reboots")
+        if state == "under way":
+            first = data
+        kept = file
+        test_point("sync-under-way")
+        time.sleep(0.01)
 
 
 def failed_sync_problems():
+    try:
+        marker_folders()
+    except Refusal as exc:
+        return [str(exc)]
     found = failed_sync()
     return [found + ": reboot the host first"] if found else []
 
@@ -1613,7 +1852,10 @@ def failed_sync_problems():
 def runtime_dir_problems(running=False):
     """Why the service's runtime folder is not one systemd made for it:
     before the restart it may be missing, or left by an earlier run; once
-    the service runs (running) it must be there with the service's record."""
+    the service runs (running) it must be there with the service's record, and
+    the service's storage must hold its run mark. A build without one would
+    leave nothing behind when it is killed in a sync and systemd removes the
+    record, and no later rollback could tell."""
     if not SERVICE.runtime_dir:
         return []
     try:
@@ -1624,13 +1866,15 @@ def runtime_dir_problems(running=False):
         return [f"{SERVICE.runtime_dir} is not there although {SERVICE.label} runs"] if running else []
     try:
         st = os.fstat(dir_fd)
-        if st.st_uid != service_uid() or st.st_gid != group_id(SERVICE.name) or stat.S_IMODE(st.st_mode) != 0o700:
+        if st.st_uid != account_uid(SERVICE) or st.st_gid != group_id(SERVICE.name) or stat.S_IMODE(st.st_mode) != 0o700:
             return [f"{SERVICE.runtime_dir} is not a folder {SERVICE.name}:{SERVICE.name} 0700 (it is uid {st.st_uid}, "
                     f"gid {st.st_gid}, {mode_text(st)}): find out what made it, and remove it"]
         if running and RUNTIME_RECORD not in os.listdir(dir_fd):
             return [f"{SERVICE.runtime_dir} holds no {RUNTIME_RECORD} although {SERVICE.label} runs"]
     finally:
         os.close(dir_fd)
+    if running and run_mark()[1] in ("none", "earlier boot"):
+        return [f"{SERVICE.label} runs without a run mark ({RUN_MARK} in its storage.root_dir)"]
     return []
 
 
@@ -2434,13 +2678,26 @@ def hold_until_reboot():
 
 def stop_and_read_record(report, steps, step):
     """Stop ARS, and say whether its files can go back. An older ARS does not
-    read the record of a failed sync, and a sync can fail as late as ARS's own
-    stop. So the record is read once ARS is stopped, and until then no older
-    build is there that could start. After a failed sync systemd starts none
-    afterwards either."""
-    if not take_step(steps, step, lambda: systemctl("stop", SERVICE.name), True):
-        return False
-    note_failed_sync(report)
+    read its record of a sync that failed or did not end, and a sync can fail
+    as late as ARS's own stop, or the stop can kill ARS in one. So the record
+    is read once ARS is stopped, or did not stop in time, and until then no
+    older build is there that could start. After such a sync systemd starts
+    none afterwards either."""
+    _, _, kept = runtime_record()
+    stopped = take_step(steps, step, lambda: systemctl("stop", SERVICE.name), True)
+    return hold_after_failed_sync(report, steps, kept) and stopped
+
+
+def hold_after_failed_sync(report, steps, kept=None):
+    """Read ARS's record, and after a sync that failed, or may have, keep ARS
+    stopped until the host reboots. That does not wait for the rollback's
+    other steps to work: ARS can end after a stop that failed, and when
+    systemd removes the record with it, only the drop-in tells a later run
+    that the host has to reboot first. Returns whether that worked, or was not
+    needed."""
+    if "failed_sync" in report:
+        return True
+    note_failed_sync(report, kept)
     return "failed_sync" not in report or take_step(steps, f"keep {SERVICE.name} stopped until the host reboots",
                                                     hold_until_reboot, True)
 
@@ -2506,10 +2763,16 @@ def restore(report, doc, entries, leftovers, needed):
         if "failed_sync" not in report:
             restarted = take_step(steps, f"restart {SERVICE.name}", restart_service, True)
     if not worked or not restart:
+        if SERVICE.runtime_dir and not restart:
+            hold_after_failed_sync(report, steps)
         failures = [step["error"] for step in steps if step["result"] == "failed"]
         if not restart:
+            done = [step["step"] for step in steps if step["result"] == "done"]
             stops = [step["result"] for step in steps if step["step"].startswith(f"stop {SERVICE.name}")]
-            failures.append(f"{SERVICE.name} " + ("is left stopped" if stops[-1:] == ["done"] else "was not restarted"))
+            if any(step.startswith(f"keep {SERVICE.name} ") for step in done):
+                failures.append(f"{SERVICE.name} stays stopped until the host reboots ({SERVICE.hold})")
+            else:
+                failures.append(f"{SERVICE.name} " + ("is left stopped" if stops[-1:] == ["done"] else "was not restarted"))
         report["result"] = "rollback_failed"
         report["rollback_failure"] = "; ".join(failures)
         note_failed_sync(report)
@@ -2541,10 +2804,13 @@ def restore(report, doc, entries, leftovers, needed):
     report["result"] = "rolled_back" if ok and restarted and "failed_sync" not in report else "rolled_back_unhealthy"
 
 
-def note_failed_sync(report):
-    found = failed_sync()
-    if found:
-        report["failed_sync"] = found
+def note_failed_sync(report, kept=None):
+    """Put what failed_sync finds into the report. What an earlier look found
+    stays: a later one may no longer see it."""
+    if "failed_sync" not in report:
+        found = failed_sync(kept)
+        if found:
+            report["failed_sync"] = found
 
 
 def ran_before(report):
@@ -2763,14 +3029,16 @@ def cmd_rollback(args):
     result, unfinished = last_outcome(backup_dir, backup_dir)
     if result in ("rolled_back", "rolled_back_unhealthy", "rolled_back_reboot") and not unfinished:
         hint = ""
-        if failed_sync():
-            hint = f"; {failed_sync()}: reboot the host now"
+        failed = failed_sync()
+        if failed:
+            hint = f"; {failed}: reboot the host now"
         elif result != "rolled_back":
             names = " or ".join([SERVICE.label] + [LABELS[name] for name in ready])
             hint = f"; if {names} is still down, {restart_advice(ready)}"
         raise Refusal(f"{backup_dir} was rolled back already (result {result}): its files are back, so nothing was "
                       f"changed{hint}")
-    problems = failed_sync_problems()
+    # After a failed sync the reboot is the one next step.
+    problems = failed_sync_problems() or lost_record_problems()
     if problems:
         raise Refusal("; ".join(problems) + "; nothing was changed")
     copies = {entry["path"]: copy for entry, copy in entries}

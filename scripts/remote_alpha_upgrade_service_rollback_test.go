@@ -7,9 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // What a rollback of ARS or EGS leaves behind when something else goes wrong
@@ -822,15 +824,7 @@ func TestServiceUpgradeRT8NothingStartsARSAfterAFailedSync(t *testing.T) {
 	for _, service := range []string{"ars", "ags", "egs"} {
 		t.Run(service+" waits for the reboot", func(t *testing.T) {
 			t.Parallel()
-			var h *agsHost
-			switch checker := buildConfigCheck(t, service+"configcheck"); service {
-			case "ars":
-				h = newARSHost(t, checker)
-			case "ags":
-				h = newAGSHost(t, checker)
-			case "egs":
-				h = newEGSHost(t, checker)
-			}
+			h := newHostOf(t, service, buildConfigCheck(t, service+"configcheck"))
 			h.upgrade()
 			dir := h.onlyBackup()
 			if service != "ars" {
@@ -873,8 +867,8 @@ func TestServiceUpgradeRT8NothingStartsARSAfterAFailedSync(t *testing.T) {
 		if report, stderr, code := h.rollback(h.onlyBackup()); code != 1 || report["result"] != "rolled_back_reboot" {
 			t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
 		}
-		const want = "# A sync of ARS's storage failed, and this build of ARS would write again before the\n" +
-			"# host reboots. The service upgrade wrote this file, and the reboot removes it.\n" +
+		const want = "# A sync of ARS's storage may have failed, and this build of ARS would write again\n" +
+			"# before the host reboots. The service upgrade wrote this file, and the reboot removes it.\n" +
 			arsHoldSetting
 		if got := string(h.read(arsHold)); got != want || fileMode(t, h.path(arsHold)) != 0o644 {
 			t.Fatalf("the drop-in for systemd is %q, mode %v; want %q", got, fileMode(t, h.path(arsHold)), want)
@@ -1074,6 +1068,605 @@ func TestARSUpgradeRT10RollbackDoesNotGoOnWhenTheSecondStopFails(t *testing.T) {
 			}
 			if !bytes.Equal(h.read(h.config()), oldConfig) || h.there(arsUpgradeDropIn) != tc.later || !h.runs("ars") {
 				t.Fatalf("the second rollback did not put everything back")
+			}
+		})
+	}
+}
+
+// arsMark is ARS's runtime record while it syncs path, as ARS writes it.
+func arsMark(path string) string {
+	return fmt.Sprintf("%-4096s", `{"boot_id":"x","error":"","sync_under_way":"`+path+`"}`)
+}
+
+const (
+	arsSyncDidNotEndProblem = "ARS did not end the sync that /run/ars/ars-sync-state names, so it may have failed, and ARS must not write again before the host reboots"
+	arsRecordLostProblem    = "/run/ars/ars-sync-state went away or was replaced, so a sync of ARS may have failed unseen, and ARS must not write again before the host reboots"
+	arsHeldProblem          = "a rollback keeps ARS stopped (/" + arsHold + "), since a sync of it may have failed, and ARS must not write again before the host reboots"
+)
+
+// overwriteRecord changes ARS's runtime record as ARS does, in place.
+func (h *agsHost) overwriteRecord(data string) {
+	h.t.Helper()
+	if err := os.WriteFile(h.path(arsRuntimeRecord), []byte(data), 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// ARS names each sync in its runtime record while the sync runs (ES PR #227).
+// A sync that ends is no failed one, and one that stays may be: ARS was killed
+// in it, or its disk hangs. What the record holds after the upgrade's first
+// look is written while the upgrade waits.
+func TestServiceUpgradeWaitsForARSToEndASync(t *testing.T) {
+	t.Parallel()
+	blank := strings.Repeat(" ", 4096)
+	mark, next := arsMark("/var/lib/ars/blobs/.tmp-1"), arsMark("/var/lib/ars/blobs")
+	failed := fmt.Sprintf("%-4096s", `{"boot_id":"x","error":"sync /var/lib/ars/blobs: input/output error"}`)
+	// What a reader can see while ARS overwrites one record with another.
+	marking, clearing := mark[:60]+blank[60:], blank[:20]+mark[20:]
+	for _, tc := range []struct {
+		name, record, then string
+		problem            string // "" when the sync counts as one that ended well
+	}{
+		// ARS never does these, so they do not say that the sync ended.
+		{"the record is removed", mark, "", arsRecordLostProblem},
+		{"the record is emptied", mark, "", arsRecordLostProblem},
+		{"another file replaces the record", mark, blank, arsRecordLostProblem},
+		{"it ends", mark, blank, ""}, // this and "it stays" for each service
+		{"the next one starts", mark, next, ""},
+		{"it ends while ARS writes the record", clearing, blank, ""},
+		{"it fails", mark, failed, arsFailedSyncProblem},
+		{"it fails while ARS writes the record", mark[:40] + failed[40:], failed, arsFailedSyncProblem},
+		{"it stays", mark, mark, arsSyncDidNotEndProblem},
+		{"it stays once the record is written", marking, mark, arsSyncDidNotEndProblem},
+		{"a record that was cut short stays", mark, marking, arsSyncDidNotEndProblem},
+		{"the record is one byte short", mark, blank[1:], arsFailedSyncProblem},
+		{"the record is a list", mark, fmt.Sprintf("%-4096s", `["sync_under_way"]`), arsFailedSyncProblem},
+		{"the record is nested without end", mark, strings.Repeat("[", 4096), arsSyncDidNotEndProblem},
+		{"the record names no sync", mark, arsMark(""), arsFailedSyncProblem},
+	} {
+		services := []string{"ars"}
+		if tc.name == "it ends" || tc.name == "it stays" {
+			services = append(services, "ags", "egs")
+		}
+		for _, service := range services {
+			t.Run(service+", "+tc.name, func(t *testing.T) {
+				t.Parallel()
+				h := newHostOf(t, service, buildConfigCheck(t, service+"configcheck"))
+				h.upgrade()
+				dir := h.onlyBackup()
+				if service != "ars" {
+					h.mkdir("run/ars", 0o700)
+				}
+				h.write(arsRuntimeRecord, []byte(tc.record), 0o600)
+				h.mark("calls.log", "")
+				resume := h.pausedRun("sync-under-way", "check", "--payload", h.payload, "--commit", agsUpgradeCommit)
+				switch tc.name {
+				case "the record is removed":
+					if err := os.Remove(h.path(arsRuntimeRecord)); err != nil {
+						t.Fatal(err)
+					}
+				case "another file replaces the record":
+					h.write("run/ars/new", []byte(tc.then), 0o600)
+					if err := os.Rename(h.path("run/ars/new"), h.path(arsRuntimeRecord)); err != nil {
+						t.Fatal(err)
+					}
+				default:
+					h.overwriteRecord(tc.then)
+				}
+				before := h.tree()
+				out, code := resume()
+				if tc.problem == "" {
+					if code != 0 || !strings.Contains(out, `"result": "nothing to do"`) {
+						t.Fatalf("check: exit %d\n%s", code, out)
+					}
+				} else if code != 1 || !strings.Contains(out, "\"problems\": [\n    \""+tc.problem+": reboot the host first\"\n  ]") {
+					t.Fatalf("check: exit %d\n%s", code, out)
+				}
+				h.requireCalls()
+				requireSameTree(t, "check", before, h.tree())
+				// What a lost record said is lost for a later run.
+				if tc.problem == "" || tc.problem == arsRecordLostProblem {
+					return
+				}
+				if report, stderr, code := h.apply(); code != 1 || !strings.HasSuffix(stderr, " upgrade refused: 1 problem(s); nothing was changed\n") {
+					t.Fatalf("apply: exit %d result %v\n%s", code, report["result"], stderr)
+				}
+				if _, stderr, code := h.rollback(dir); code != 1 || !strings.HasSuffix(stderr, " upgrade refused: "+tc.problem+": reboot the host first; nothing was changed\n") {
+					t.Fatalf("rollback: exit %d\n%s", code, stderr)
+				}
+				h.requireCalls()
+				requireSameTree(t, "apply and rollback", before, h.tree())
+			})
+		}
+	}
+	t.Run("a signal ends the wait", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+		h.upgrade()
+		h.write(arsRuntimeRecord, []byte(mark), 0o600)
+		h.env = append(h.env, "SERVICE_UPGRADE_TEST_WAIT_SECONDS=60")
+		start := time.Now()
+		process, resume := h.pausedProcess("sync-under-way", "check", "--payload", h.payload, "--commit", agsUpgradeCommit)
+		if err := process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		if out, code := resume(); code == 0 || !strings.Contains(out, "SIGTERM received") || time.Since(start) > 50*time.Second {
+			t.Fatalf("check: exit %d after %v\n%s", code, time.Since(start), out)
+		}
+	})
+}
+
+// A stop can kill ARS in a sync, which leaves its name in the record. An older
+// ARS would write again then, as after a failed sync. The ARS that a rollback
+// put back may sync at once.
+func TestARSUpgradeRollbackReadsASyncUnderWay(t *testing.T) {
+	t.Parallel()
+	mark := arsMark("/var/lib/ars/blobs")
+	t.Run("the stop kills ARS in a sync", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+		oldConfig := h.read(h.config())
+		h.upgrade()
+		dir := h.onlyBackup()
+		h.mark("sync-fails-at-stop", mark)
+		report, stderr, code := h.rollback(dir)
+		if code != 1 || report["result"] != "rolled_back_reboot" || report["failed_sync"] != arsSyncDidNotEndProblem || h.runs("ars") || h.runs("es") ||
+			!strings.HasSuffix(stderr, "\nremote alpha ARS upgrade: rollback result rolled_back_reboot: "+arsSyncDidNotEndProblem+
+				"; ars stays stopped until then (/"+arsHold+"): reboot the host now\n") {
+			t.Fatalf("rollback: exit %d result %v, ARS runs: %v, ES runs: %v\n%s", code, report["result"], h.runs("ars"), h.runs("es"), stderr)
+		}
+		if _, stderr, code := h.rollback(dir); code != 1 || !strings.HasSuffix(stderr, "so nothing was changed; "+arsSyncDidNotEndProblem+": reboot the host now\n") {
+			t.Fatalf("a rollback after it: exit %d\n%s", code, stderr)
+		}
+		h.reboot()
+		h.startES()
+		h.requireOldARS(oldConfig)
+	})
+	t.Run("the ARS that is back syncs", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+		h.upgrade()
+		h.write(h.binary(), stampedBinary("ars", "go1.26.12", arsLaterCommit, "false"), 0o755)
+		h.dropBackups()
+		h.upgrade()
+		h.mark("failed-sync", mark)
+		resume := h.pausedRun("sync-under-way", "rollback", "--backup-dir", h.onlyBackup())
+		h.overwriteRecord(strings.Repeat(" ", 4096))
+		if out, code := resume(); code != 0 || !strings.Contains(out, `"result": "rolled_back"`) {
+			t.Fatalf("rollback: exit %d\n%s", code, out)
+		}
+	})
+}
+
+// Red-team finding RT-11. ARS overwrites its record in place, so a read that
+// ARS overtakes holds the start of a sync's name and the end of the failure
+// that ARS writes over it. That can be whole JSON and look like the name of
+// another sync, which would say that the first ended well. Nor does a record
+// say that when it is emptied or replaced between any two reads.
+const arsRecordReads = `
+import importlib.util, json, sys, types
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+upgrade = importlib.util.module_from_spec(spec)
+sys.modules["upgrade"] = upgrade
+spec.loader.exec_module(upgrade)
+upgrade.choose_service("ars")
+upgrade.set_host_root(sys.argv[2])
+upgrade.time.sleep = lambda seconds: None
+path = "/var/lib/execution-substrate/ars/blobs/sha256/c1/38/.ars-upload-1698042781"
+
+def record(**fields):
+    return json.dumps(dict({"boot_id": "x"}, **fields), separators=(",", ":")).encode().ljust(4096)
+
+mark = record(error="", sync_under_way=path)
+failure = record(error=f"sync {path}: input/output error")
+blank = b" " * 4096
+file, other = types.SimpleNamespace(st_dev=1, st_ino=1), types.SimpleNamespace(st_dev=1, st_ino=2)
+
+def verdict(reads, last=file):
+    """What failed_sync says when each read gives the next of reads, and the last one, of the file last, from then on."""
+    left = [(data, file) for data in reads[:-1]] + [(reads[-1], last)]
+    upgrade.read_regular_file = lambda *args, **named: left.pop(0) if len(left) > 1 else left[0]
+    return upgrade.failed_sync()
+
+out = {"another": 0, "failed": set(), "ended": set(), "lost": set()}
+for cut in range(len(failure.rstrip()) + 1):
+    for start, end in ((mark, failure), (failure, mark)):
+        torn = start[:cut] + end[cut:]
+        try:
+            out["another"] += torn != mark and bool(json.loads(torn).get("sync_under_way"))
+        except ValueError:
+            pass
+        for before in range(5):
+            out["failed"].add(verdict([mark] * before + [torn, failure]))
+    for start, end in ((mark, blank), (blank, mark)):
+        for before in range(5):
+            out["ended"].add(verdict([mark] * before + [start[:cut] + end[cut:], blank]))
+for before in range(1, 5):
+    out["lost"].add(verdict([mark] * before + [b""]))
+    out["lost"].add(verdict([mark] * before + [blank], last=other))
+print(json.dumps({key: sorted(map(str, value)) if isinstance(value, set) else value for key, value in out.items()}))
+`
+
+func TestServiceUpgradeRT11ReadsARecordThatARSOverwrites(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	record := filepath.Join(root, arsRuntimeRecord)
+	if err := os.MkdirAll(filepath.Dir(record), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(record, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("python3", "-I", "-B", "-c", arsRecordReads, repoPath("scripts/internal/remote_alpha_upgrade_service.py"), root)
+	cmd.Dir = root
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	var got struct {
+		Another             int
+		Failed, Ended, Lost []string
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got.Another == 0 {
+		t.Fatal("no torn read looks like the name of another sync, so this test proves nothing")
+	}
+	requireStrings(t, "what the upgrade says of a sync that fails", got.Failed, []string{arsFailedSyncProblem})
+	requireStrings(t, "what the upgrade says of a sync that ends", got.Ended, []string{"None"})
+	requireStrings(t, "what the upgrade says of a record that is lost", got.Lost, []string{arsRecordLostProblem})
+}
+
+// rollbackWithoutPreserve rolls ARS's only backup back, and once the rollback
+// has looked at the unit, another drop-in sets RuntimeDirectoryPreserve=no. A
+// rollback does not begin with that setting there.
+func rollbackWithoutPreserve(t *testing.T, h *agsHost) (report map[string]any, out string, code int) {
+	t.Helper()
+	dir := h.onlyBackup()
+	resume := h.pausedRun("write-rollback-started.json", "rollback", "--backup-dir", dir)
+	h.dropIn("30-other.conf", "[Service]\nRuntimeDirectoryPreserve=no\n")
+	out, code = resume()
+	data, err := os.ReadFile(filepath.Join(dir, "rollback.json"))
+	if err != nil {
+		t.Fatalf("rollback: exit %d, %v\n%s", code, err, out)
+	}
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatal(err)
+	}
+	return report, out, code
+}
+
+// Red-team finding RT-12. When another drop-in sets
+// RuntimeDirectoryPreserve=no, systemd removes the record with ARS, and with it
+// the name of a sync that the rollback's own stop killed ARS in. An older ARS
+// must not write then either.
+func TestARSUpgradeRT12RollbackNoticesThatTheRecordIsGone(t *testing.T) {
+	t.Parallel()
+	checker := buildConfigCheck(t, "arsconfigcheck")
+	mark := arsMark("/var/lib/ars/blobs")
+	upgraded := func(t *testing.T) (h *agsHost, oldConfig []byte) {
+		h = newARSHost(t, checker)
+		oldConfig = h.read(h.config())
+		h.upgrade()
+		return h, oldConfig
+	}
+	requireHeld := func(t *testing.T, h *agsHost, oldConfig []byte, report map[string]any, stderr string, code int) {
+		t.Helper()
+		if code != 1 || report["result"] != "rolled_back_reboot" || report["failed_sync"] != arsRecordLostProblem || h.there("run/ars") ||
+			!strings.HasSuffix(stderr, "\nremote alpha ARS upgrade: rollback result rolled_back_reboot: "+arsRecordLostProblem+
+				"; ars stays stopped until then (/"+arsHold+"): reboot the host now\n") {
+			t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
+		}
+		h.startES()
+		if h.runs("ars") || h.runs("es") {
+			t.Fatalf("after a start of ES, ARS runs: %v, ES runs: %v", h.runs("ars"), h.runs("es"))
+		}
+		if _, stderr, code := h.rollback(h.onlyBackup()); code != 1 || !strings.HasSuffix(stderr, "so nothing was changed; "+arsHeldProblem+": reboot the host now\n") {
+			t.Fatalf("a rollback after it: exit %d\n%s", code, stderr)
+		}
+		h.reboot()
+		h.startES()
+		h.requireOldARS(oldConfig)
+	}
+	t.Run("the stop kills ARS in a sync", func(t *testing.T) {
+		t.Parallel()
+		h, oldConfig := upgraded(t)
+		h.mark("sync-fails-at-stop", mark)
+		report, stderr, code := rollbackWithoutPreserve(t, h)
+		requireHeld(t, h, oldConfig, report, stderr, code)
+	})
+	t.Run("the second stop does, in an ARS that did not run before", func(t *testing.T) {
+		t.Parallel()
+		h, oldConfig := upgraded(t)
+		for _, path := range []string{"run/ars", arsRunMark} { // it ended in order
+			if err := os.RemoveAll(h.path(path)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.mark("inactive-ars", "")
+		h.mark("starts-again-after-stop-once", mark)
+		report, stderr, code := rollbackWithoutPreserve(t, h)
+		if steps := stepNames(report["rollback_steps"]); len(steps) < 5 || steps[3] != "stop ars again: done" || steps[4] != "keep ars stopped until the host reboots: done" {
+			t.Fatalf("the rollback steps: %q", steps)
+		}
+		requireHeld(t, h, oldConfig, report, stderr, code)
+	})
+	t.Run("ARS ends after the upgrade gave up on its stop", func(t *testing.T) {
+		t.Parallel()
+		h, _ := upgraded(t)
+		h.mark("sync-fails-at-stop", mark)
+		h.mark("fail-stop-ars-once", "late")
+		report, stderr, code := rollbackWithoutPreserve(t, h)
+		if code != 1 || report["result"] != "rollback_failed" || h.there("run/ars") ||
+			!strings.Contains(stderr, "; ars stays stopped until the host reboots (/"+arsHold+"); "+arsRecordLostProblem+": reboot the host now, then `rollback ") {
+			t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
+		}
+		if !bytes.Equal(h.read(h.binary()), newARSBuild) {
+			t.Fatal("the rollback changed the binary")
+		}
+		requireRefusedUntilReboot(t, h, arsHeldProblem)
+	})
+	t.Run("then a file does not go back", func(t *testing.T) {
+		t.Parallel()
+		h, _ := upgraded(t)
+		h.mark("sync-fails-at-stop", mark)
+		h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=restored-ars")
+		report, stderr, code := rollbackWithoutPreserve(t, h)
+		if code != 1 || report["result"] != "rollback_failed" || report["failed_sync"] != arsRecordLostProblem || !h.there(arsHold) {
+			t.Fatalf("rollback: exit %d result %v failed_sync %v\n%s", code, report["result"], report["failed_sync"], stderr)
+		}
+	})
+	// check refuses the drop-in, so only apply's own rollback, which comes
+	// without a look at the record, can meet both.
+	t.Run("a record that ARS cannot have written", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, checker)
+		h.mark("unhealthy-ars-after-restart-1", "")
+		h.mark("failed-sync", strings.Repeat("x", 4097))
+		resume := h.pausedRun("copies-written", "apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
+		h.dropIn("30-other.conf", "[Service]\nRuntimeDirectoryPreserve=no\n")
+		if out, code := resume(); code != 1 || !strings.Contains(out, "result rolled_back_reboot: "+arsRecordLostProblem+"; ") || h.runs("ars") {
+			t.Fatalf("apply: exit %d, ARS runs: %v\n%s", code, h.runs("ars"), out)
+		}
+	})
+}
+
+// requireRefusedUntilReboot requires that check and a rollback of ARS's only
+// backup name problem and change nothing, and that nothing starts ARS; and that
+// the rollback goes through after the reboot, once the disk works again and the
+// other drop-in is gone.
+func requireRefusedUntilReboot(t *testing.T, h *agsHost, problem string) {
+	t.Helper()
+	dir := h.onlyBackup()
+	h.startES()
+	if h.runs("ars") || h.runs("es") {
+		t.Fatalf("after a start of ES, ARS runs: %v, ES runs: %v", h.runs("ars"), h.runs("es"))
+	}
+	before := h.tree()
+	if report, _, code := h.check(); code != 1 || !slices.Contains(problemsOf(report), problem+": reboot the host first") {
+		t.Fatalf("check: exit %d problems %q", code, problemsOf(report))
+	}
+	if report, stderr, code := h.rollback(dir); code != 1 || !strings.HasSuffix(stderr, " upgrade refused: "+problem+": reboot the host first; nothing was changed\n") {
+		t.Fatalf("a second rollback: exit %d result %v\n%s", code, report["result"], stderr)
+	}
+	requireSameTree(t, "check and rollback", before, h.tree())
+	for _, path := range []string{filepath.Join(h.state, "sync-fails-at-stop"), h.path(arsUpgradeDropInDir + "/30-other.conf")} {
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.loadDropIns()
+	h.reboot()
+	h.startES()
+	if report, stderr, code := h.rollback(dir); code != 0 || report["result"] != "rolled_back" {
+		t.Fatalf("a rollback after the reboot: exit %d result %v\n%s", code, report["result"], stderr)
+	}
+}
+
+// Finding K-1 of the check after red-team finding RT-12. A rollback that ends
+// rollback_failed asks for the reboot after a failed sync too. ARS can end
+// later, and systemd can remove its record then, so the rollback keeps ARS
+// stopped here as well, or the same rollback would go through without the
+// reboot and the older ARS would write.
+func TestARSUpgradeRollbackThatFailsKeepsARSStoppedAfterAFailedSync(t *testing.T) {
+	t.Parallel()
+	checker := buildConfigCheck(t, "arsconfigcheck")
+	mark := arsMark("/var/lib/ars/blobs")
+	const stays = "; ars stays stopped until the host reboots (/" + arsHold + "); "
+	t.Run("the first stop fails", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, checker)
+		h.upgrade()
+		h.mark("sync-fails-at-stop", mark)
+		h.mark("fail-stop-ars-once", "late")
+		h.mark("calls.log", "")
+		report, stderr, code := h.rollback(h.onlyBackup())
+		if code != 1 || report["result"] != "rollback_failed" ||
+			!strings.Contains(stderr, ": systemctl stop ars failed: Job for ars.service canceled"+stays+arsSyncDidNotEndProblem+": reboot the host now, then `rollback ") {
+			t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
+		}
+		h.requireCalls(arsStop, arsReload, arsStop)
+		requireRefusedUntilReboot(t, h, arsSyncDidNotEndProblem)
+	})
+	t.Run("the second stop fails", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, checker)
+		h.upgrade()
+		resume := h.pausedRun("restored-ars", "rollback", "--backup-dir", h.onlyBackup())
+		h.dropIn("30-other.conf", "[Service]\nRuntimeDirectoryPreserve=no\n")
+		h.mark("sync-fails-at-stop", mark)
+		h.mark("fail-stop-ars-once", "late")
+		if out, code := resume(); code != 1 || !strings.Contains(out, "result rollback_failed: systemctl stop ars failed: Job for ars.service canceled"+stays+arsRecordLostProblem+": ") {
+			t.Fatalf("rollback: exit %d\n%s", code, out)
+		}
+		requireRefusedUntilReboot(t, h, arsHeldProblem)
+	})
+	t.Run("a copy cannot be written", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, checker)
+		h.upgrade()
+		h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=copy-written:ars")
+		resume := h.pausedRun("write-rollback-started.json", "rollback", "--backup-dir", h.onlyBackup())
+		h.dropIn("30-other.conf", "[Service]\nRuntimeDirectoryPreserve=no\n")
+		h.overwriteRecord(mark)
+		if out, code := resume(); code != 1 || !strings.Contains(out, "No space left on device"+stays+arsSyncDidNotEndProblem+": ") || h.there("run/ars") {
+			t.Fatalf("rollback: exit %d\n%s", code, out)
+		}
+		h.env = h.env[:len(h.env)-1]
+		requireRefusedUntilReboot(t, h, arsHeldProblem)
+	})
+	t.Run("a copy cannot be written, nor the drop-in read", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, checker)
+		h.upgrade()
+		h.mark("ignores-run", "")
+		h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=copy-written:ars")
+		resume := h.pausedRun("write-rollback-started.json", "rollback", "--backup-dir", h.onlyBackup())
+		h.overwriteRecord(mark)
+		if out, code := resume(); code != 1 || !strings.Contains(out, "No space left on device; systemd did not read /"+arsHold+
+			"; ars was not restarted; "+arsSyncDidNotEndProblem+": reboot the host now, then `rollback ") {
+			t.Fatalf("rollback: exit %d\n%s", code, out)
+		}
+	})
+	// The ARS that is back and runs stopped its writes itself, so it runs on.
+	t.Run("the ARS that is back", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, checker)
+		h.upgrade()
+		h.write(h.binary(), stampedBinary("ars", "go1.26.12", arsLaterCommit, "false"), 0o755)
+		h.dropBackups()
+		h.upgrade()
+		h.mark("failed-sync", arsFailedSyncRecord)
+		h.write(filepath.Dir(h.config())+"/.ars.json.ars-upgrade.0123", nil, 0o600)
+		h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=removing-leftovers")
+		report, stderr, code := h.rollback(h.onlyBackup())
+		if code != 1 || report["result"] != "rollback_failed" ||
+			!strings.Contains(stderr, "result rollback_failed: [Errno 28] No space left on device; "+arsFailedSyncProblem+": reboot the host now, then `rollback ") {
+			t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
+		}
+		if h.there(arsHold) || !h.runs("ars") {
+			t.Fatal("the rollback stopped the ARS that it had put back and started")
+		}
+	})
+	// Only ARS's own rollback stops ARS. EGS's names the reboot.
+	t.Run("EGS's rollback", func(t *testing.T) {
+		t.Parallel()
+		h := newEGSHost(t, buildConfigCheck(t, "egsconfigcheck"))
+		h.upgrade()
+		h.mkdir("run/ars", 0o700)
+		h.mark("calls.log", "")
+		h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=copy-written:egs")
+		resume := h.pausedRun("write-rollback-started.json", "rollback", "--backup-dir", h.onlyBackup())
+		h.write(arsRuntimeRecord, []byte(arsFailedSyncRecord), 0o600)
+		if out, code := resume(); code != 1 || !strings.Contains(out, "No space left on device; egs was not restarted; "+arsFailedSyncProblem+": ") {
+			t.Fatalf("rollback: exit %d\n%s", code, out)
+		}
+		h.requireCalls()
+		if h.there(arsHold) || !h.runs("ars") {
+			t.Fatal("EGS's rollback stopped ARS")
+		}
+	})
+}
+
+// A record that systemd removes with ARS is lost for the next run too when a
+// SIGKILL ends the rollback during its stop of ARS. So no rollback of ARS
+// begins while systemd would remove it.
+func TestARSUpgradeRollbackWantsTheRecordToOutliveARS(t *testing.T) {
+	t.Parallel()
+	checker := buildConfigCheck(t, "arsconfigcheck")
+	problem := func(preserve string) string {
+		return "systemd has RuntimeDirectoryPreserve=" + preserve + " for ars.service, so it would remove /run/ars, and the record of a failed sync " +
+			"with it, when the rollback stops ARS: find what sets that with `systemctl cat ars.service`, take it out, run systemctl daemon-reload, reboot the host, " +
+			"since a stop of ARS may have removed such a record already, and roll back again"
+	}
+	ours := func(h *agsHost) {
+		if err := os.Remove(h.path(arsUpgradeDropIn)); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(h *agsHost)
+		want   string
+	}{
+		{"another drop-in says no", func(h *agsHost) { h.dropIn("30-other.conf", "[Service]\nRuntimeDirectoryPreserve=no\n") }, problem("no")},
+		{"another drop-in keeps it over a restart only", func(h *agsHost) { h.dropIn("30-other.conf", "[Service]\nRuntimeDirectoryPreserve=restart\n") }, problem("restart")},
+		{"another drop-in in place of ours", func(h *agsHost) {
+			ours(h)
+			h.dropIn("30-other.conf", "[Service]\nRuntimeDirectory=ars\nRuntimeDirectoryMode=0700\n")
+		}, problem("no")},
+		{"systemd does not say", func(h *agsHost) {
+			h.mark("hide-RuntimeDirectory", "")
+			h.mark("hide-RuntimeDirectoryPreserve", "")
+		}, problem("?")},
+		{"another mode", func(h *agsHost) { h.dropIn("30-other.conf", "[Service]\nRuntimeDirectoryMode=0750\n") }, ""},
+		{"no runtime folder", func(h *agsHost) {
+			ours(h)
+			h.dropIn("30-other.conf", "[Service]\nRuntimeDirectoryPreserve=no\n")
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newARSHost(t, checker)
+			oldConfig := h.read(h.config())
+			h.upgrade()
+			tc.change(h)
+			dir := h.onlyBackup()
+			if tc.want != "" {
+				h.mark("calls.log", "")
+				before := h.tree()
+				if _, stderr, code := h.rollback(dir); code != 1 || !strings.HasSuffix(stderr, "remote alpha ARS upgrade refused: "+tc.want+"; nothing was changed\n") {
+					t.Fatalf("rollback: exit %d\n%s", code, stderr)
+				}
+				h.requireCalls()
+				requireSameTree(t, "a refused rollback", before, h.tree())
+				for _, path := range []string{h.path(arsUpgradeDropInDir + "/30-other.conf"), filepath.Join(h.state, "hide-RuntimeDirectory"),
+					filepath.Join(h.state, "hide-RuntimeDirectoryPreserve")} {
+					if err := os.RemoveAll(path); err != nil {
+						t.Fatal(err)
+					}
+				}
+				h.loadDropIns()
+			}
+			if report, stderr, code := h.rollback(dir); code != 0 || report["result"] != "rolled_back" {
+				t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
+			}
+			h.requireOldARS(oldConfig)
+		})
+	}
+}
+
+// Once a rollback keeps ARS stopped, no run of the three goes on before the
+// reboot, also when ARS's record does not say why, or no longer.
+func TestServiceUpgradeWaitsForTheRebootWhileARSIsKeptStopped(t *testing.T) {
+	t.Parallel()
+	for _, service := range []string{"ars", "ags", "egs"} {
+		t.Run(service, func(t *testing.T) {
+			t.Parallel()
+			h := newHostOf(t, service, buildConfigCheck(t, service+"configcheck"))
+			h.upgrade()
+			dir := h.onlyBackup()
+			if err := os.MkdirAll(h.path(filepath.Dir(arsHold)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			h.write(arsHold, []byte(arsHoldSetting), 0o644)
+			before := h.tree()
+			report, _, code := h.check()
+			if code != 1 {
+				t.Fatalf("check: exit %d", code)
+			}
+			requireStrings(t, "problems", problemsOf(report), []string{arsHeldProblem + ": reboot the host first"})
+			if _, stderr, code := h.apply(); code != 1 || !strings.HasSuffix(stderr, " upgrade refused: 1 problem(s); nothing was changed\n") {
+				t.Fatalf("apply: exit %d\n%s", code, stderr)
+			}
+			if _, stderr, code := h.rollback(dir); code != 1 || !strings.HasSuffix(stderr, " upgrade refused: "+arsHeldProblem+": reboot the host first; nothing was changed\n") {
+				t.Fatalf("rollback: exit %d\n%s", code, stderr)
+			}
+			requireSameTree(t, "check, apply and rollback", before, h.tree())
+			h.reboot()
+			if report, stderr, code := h.rollback(dir); code != 0 || report["result"] != "rolled_back" {
+				t.Fatalf("rollback after the reboot: exit %d result %v\n%s", code, report["result"], stderr)
 			}
 		})
 	}

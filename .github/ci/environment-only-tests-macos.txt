@@ -222,6 +222,12 @@ skips-itself execution-substrate/scripts TestServiceUpgradeRunsTheCheckerAsTheSe
 # it as root.
 skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot
 
+# The test that the service upgrade does not believe a failure marker or a run
+# mark of ARS that another account owns gives a file to another account, which
+# needs root. The macOS runner runs the tests without root, so it skips
+# itself. go.yml runs it as root.
+skips-itself execution-substrate/scripts TestServiceUpgradeDoesNotGoByAnotherAccountsMarksAsRoot
+
 # The supported-local renderer's signing key tests source
 # scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs it in
 # its Lima guest. Both tests skip themselves on any other system. go.yml runs

@@ -291,3 +291,9 @@ skips-itself execution-substrate/scripts TestServiceUpgradeRunsTheCheckerAsTheSe
 # folder to another account needs root, so the test skips itself in the
 # step "Test".
 skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot
+
+# Scripts package: the service upgrade does not believe a failure marker or a
+# run mark of ARS that another account owns
+# (scripts/remote_alpha_upgrade_service_marker_test.go). Giving a file to
+# another account needs root, so the test skips itself in the step "Test".
+skips-itself execution-substrate/scripts TestServiceUpgradeDoesNotGoByAnotherAccountsMarksAsRoot

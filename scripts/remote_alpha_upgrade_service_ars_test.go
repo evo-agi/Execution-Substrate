@@ -72,9 +72,11 @@ func joined(lists ...[]string) []string {
 //     box's (the commit it is built from) runs only when ars.json names a
 //     runtime_dir that is there, and writes its record of a failed sync in
 //     it: 4096 spaces, or failed-sync's content, or nothing while no-record
-//     is there. The box's build runs only when ars.json names none. As with
-//     systemd's Type=simple, a program that ends at once does not fail the
-//     restart: the unit is failed afterwards.
+//     is there. Beside a record it keeps its run mark in storage.root_dir,
+//     unless no-mark is there or it finds the mark of an ARS of this boot
+//     whose record is gone. The box's build runs only when ars.json names
+//     none. As with systemd's Type=simple, a program that ends at once does
+//     not fail the restart: the unit is failed afterwards.
 //   - A unit whose program ends at its start is started again until systemd's
 //     start limit stops that: limit-<unit> then makes systemd refuse to start or
 //     restart it until reset-failed.
@@ -84,8 +86,12 @@ func joined(lists ...[]string) []string {
 //     restarted n times. A
 //     start brings the unit back, unless stays-down-<unit> is there.
 //   - stop stops the unit, and with ARS or EGS also ES, whose unit has
-//     Requires= on both. fail-stop-<unit>-once makes one fail, and
-//     sync-fails-at-stop makes ARS record a failed sync as it stops.
+//     Requires= on both. fail-stop-<unit>-once makes one fail; when that file
+//     says late, ARS ends all the same. sync-fails-at-stop makes ARS record a
+//     failed sync as it stops. An ARS that stops with a blank record removes
+//     its run mark, unless killed-at-stop is there. As systemd does, a stop of
+//     ARS then removes the runtime folder, unless RuntimeDirectoryPreserve=yes
+//     keeps it.
 //     <unit>-at-first-stop keeps the binary that was there at the first
 //     stop, and <unit>-at-stop and <unit>.json-at-stop the binary and the
 //     config at the last one. With starts-again-after-stop-once someone starts
@@ -107,12 +113,25 @@ held() {
   [[ -n "$path" && -e "$root$path" ]]
 }
 runtime_dirs() { grep '^RuntimeDirectory=' "$s/loaded" 2>/dev/null | cut -d= -f2- | sort -u | paste -sd' ' -; }
+storage_root() { sed -n 's/^ *"root_dir": "\(.*\)",*$/\1/p' "$root/etc/execution-substrate/ars.json"; }
+end_ars() {
+  local dir
+  if [[ -e "$s/sync-fails-at-stop" ]]; then cat "$s/sync-fails-at-stop" > "$root/run/ars/ars-sync-state"; fi
+  if [[ ! -e "$s/inactive-ars" && ! -e "$s/killed-at-stop" && -s "$root/run/ars/ars-sync-state" && -z "$(tr -d ' ' < "$root/run/ars/ars-sync-state")" ]]; then
+    rm -f "$root$(storage_root)/.ars-running"
+  fi
+  dir=$(runtime_dirs)
+  if [[ -n "$dir" && -d "$root/run/$dir" && "$(setting RuntimeDirectoryPreserve)" != yes ]]; then
+    rm -f "$root/run/$dir/ars-sync-state"
+    rmdir "$root/run/$dir"
+  fi
+}
 main_pid() {
   if [[ -e "$s/inactive-$1" ]]; then echo 0; return; fi
   case "$1" in ars) echo 4101 ;; egs) echo 4102 ;; ags) echo 4103 ;; es) echo 4104 ;; *) echo 0 ;; esac
 }
 start_ars() {
-  local dir mode configured record
+  local dir mode configured record boot mark
   dir=$(runtime_dirs)
   mode=$(setting RuntimeDirectoryMode)
   [[ -e "$s/runtime-dir-mode" ]] && mode=$(cat "$s/runtime-dir-mode")
@@ -124,8 +143,15 @@ start_ars() {
   fi
   [[ -n "$configured" && -d "$root$configured" ]] || { [[ "$mode" == none ]]; return; }
   record="$root$configured/ars-sync-state"
+  mark="$root$(storage_root)/.ars-running"
+  boot=$(cat "$root/proc/sys/kernel/random/boot_id" 2>/dev/null)
+  if [[ ! -s "$record" ]] && grep -q "\"boot_id\":\"$boot\"" "$mark" 2>/dev/null; then : > "$record"; return; fi
   if [[ -e "$s/failed-sync" ]]; then cat "$s/failed-sync" > "$record"
   elif [[ ! -s "$record" && ! -e "$s/no-record" ]]; then (umask 077; printf '%%4096s' '' > "$record"); fi
+  if [[ ! -e "$s/no-mark" && -s "$record" ]]; then
+    mkdir -p "${mark%%/*}"
+    (umask 077; printf '{"boot_id":"%%s","runtime_record":"%%s"}' "$boot" "$configured/ars-sync-state" > "$mark")
+  fi
 }
 case "$1" in
   is-active)
@@ -188,17 +214,23 @@ case "$1" in
       rm -f "$s/write-config-once-at-restart-$2"
     fi ;;
   stop)
-    if [[ -e "$s/fail-stop-$2-once" ]]; then rm -f "$s/fail-stop-$2-once"; echo "Job for $2.service canceled" >&2; exit 1; fi
+    if [[ -e "$s/fail-stop-$2-once" ]]; then
+      if [[ "$(cat "$s/fail-stop-$2-once")" == late ]]; then end_ars; touch "$s/inactive-$2"; fi
+      rm -f "$s/fail-stop-$2-once"
+      echo "Job for $2.service canceled" >&2
+      exit 1
+    fi
     cp "$root/usr/local/lib/execution-substrate/bin/$2" "$s/$2-at-stop"
     cp "$root/etc/execution-substrate/$2.json" "$s/$2.json-at-stop"
     [[ -e "$s/$2-at-first-stop" ]] || cp "$s/$2-at-stop" "$s/$2-at-first-stop"
-    if [[ "$2" == ars && -e "$s/sync-fails-at-stop" ]]; then cat "$s/sync-fails-at-stop" > "$root/run/ars/ars-sync-state"; fi
+    if [[ "$2" == ars ]]; then end_ars; fi
     for unit in "$2" $([[ "$2" == ars || "$2" == egs ]] && echo es); do
       case "$(cat "$s/inactive-$unit" 2>/dev/null || echo runs)" in runs|activating) echo inactive > "$s/inactive-$unit" ;; esac
     done
     if [[ "$2" == ars && -e "$s/starts-again-after-stop-once" ]]; then
       if [[ -s "$s/starts-again-after-stop-once" ]]; then cp "$s/starts-again-after-stop-once" "$s/sync-fails-at-stop"; fi
       rm -f "$s/starts-again-after-stop-once" "$s/inactive-ars"
+      start_ars || touch "$s/inactive-ars"
     fi ;;
   reset-failed) rm -f "$s/limit-$2" ;;
   --no-block)
@@ -217,7 +249,7 @@ if [[ "$1" == restart ]]; then
     [[ -e "$s/down-$unit-at-restart-$n" ]] && cp "$s/down-$unit-at-restart-$n" "$s/inactive-$unit" && touch "$s/limit-$unit"
   done
 fi
-for sig in TERM HUP INT QUIT; do
+for sig in TERM HUP INT QUIT KILL; do
   if [[ -e "$s/signal-$sig-at-$1-${2:-}" ]]; then rm -f "$s/signal-$sig-at-$1-${2:-}"; kill -s "$sig" "$PPID"; fi
 done
 `
@@ -360,6 +392,7 @@ func newARSHost(t *testing.T, checker string) *agsHost {
 		h.mkdir(dir, 0o755)
 	}
 	h.dropIn("10-account.conf", "[Service]\nUser=ars\nGroup=ars\nUMask=0077\n")
+	h.put(hostBootID, thisBoot+"\n")
 	return h
 }
 
@@ -372,6 +405,7 @@ func (h *agsHost) reboot() {
 			h.t.Fatal(err)
 		}
 	}
+	h.put(hostBootID, newBootID(h.t)+"\n")
 }
 
 func (h *agsHost) mkdir(rel string, mode os.FileMode) {
@@ -691,6 +725,12 @@ func TestARSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 			"/run/ars is not there although ARS runs", arsApplyCalls, arsRollbackCalls},
 		{"ARS writes no record", func(h *agsHost) { h.mark("no-record", "") },
 			"/run/ars holds no ars-sync-state although ARS runs", arsApplyCalls, arsRollbackCalls},
+		{"ARS writes no run mark", func(h *agsHost) { h.mark("no-mark", "") },
+			"ARS runs without a run mark (.ars-running in its storage.root_dir)", arsApplyCalls, arsRollbackCalls},
+		{"ARS leaves the run mark of an earlier boot as it is", func(h *agsHost) {
+			h.mark("no-mark", "")
+			h.put(arsRunMark, runMark(earlierBoot, "/"+arsRuntimeRecord))
+		}, "ARS runs without a run mark (.ars-running in its storage.root_dir)", arsApplyCalls, arsRollbackCalls},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1155,10 +1195,11 @@ func TestARSUpgradeCheckRefuses(t *testing.T) {
 		}
 	}
 	const failedSync = "ARS recorded a failed sync in /run/ars/ars-sync-state and must not write again before the host reboots: reboot the host first"
+	const noStorage = "/etc/execution-substrate/ars.json does not say, as this upgrade reads it, where ARS keeps its blobs and its index "
 	for _, tc := range []struct {
 		name    string
 		prepare func(h *agsHost)
-		problem string // how the problem starts; more than one, each on a line of its own
+		problem string // how the problem starts, or all of it before a $; more than one, each on a line of its own
 	}{
 		{"the drop-in folder is missing", func(h *agsHost) {
 			if err := os.RemoveAll(h.path(arsUpgradeDropInDir)); err != nil {
@@ -1199,7 +1240,13 @@ func TestARSUpgradeCheckRefuses(t *testing.T) {
 		{"the drop-in is there and another sets the mode", func(h *agsHost) {
 			h.dropIn("20-runtime-directory.conf", arsDropInData)
 			h.dropIn("30-other.conf", "[Service]\nRuntimeDirectoryMode=0755\n")
-		}, "systemd has RuntimeDirectoryMode=0755 for ars.service, not "},
+		}, "systemd has RuntimeDirectoryMode=0755 for ars.service, not RuntimeDirectory=ars, RuntimeDirectoryMode=0700, RuntimeDirectoryPreserve=yes: find what else sets it with `systemctl cat ars.service`$"},
+		{"the drop-in is there and another lets the folder go with ARS", func(h *agsHost) {
+			h.dropIn("20-runtime-directory.conf", arsDropInData)
+			h.dropIn("30-other.conf", "[Service]\nRuntimeDirectoryPreserve=no\n")
+		}, "systemd has RuntimeDirectoryPreserve=no for ars.service, not RuntimeDirectory=ars, RuntimeDirectoryMode=0700, RuntimeDirectoryPreserve=yes: " +
+			"find what else sets it with `systemctl cat ars.service`, take it out, run systemctl daemon-reload, and reboot the host, since a stop " +
+			"of ARS may have removed /run/ars, and the record of a failed sync with it"},
 		{"/run/ars is a file", func(h *agsHost) { h.write("run/ars", nil, 0o600) }, "/run/ars is not a folder this upgrade can use"},
 		{"/run/ars is a symbolic link", func(h *agsHost) {
 			h.mkdir("run/elsewhere", 0o700)
@@ -1227,9 +1274,9 @@ func TestARSUpgradeCheckRefuses(t *testing.T) {
 		}, "provenance.json is not one of this upgrade's builds"},
 		{"ars.json is larger than a config", func(h *agsHost) {
 			h.write(h.config(), append(h.read(h.config()), bytes.Repeat([]byte(" "), 1<<20)...), 0o640)
-		}, "/etc/execution-substrate/ars.json is larger than 1048576 bytes"},
+		}, "/etc/execution-substrate/ars.json is larger than 1048576 bytes\n" + noStorage},
 		{"ars.json has no storage", func(h *agsHost) { editConfig(h, func(doc map[string]any) { delete(doc, "storage") }) },
-			"ars.json has no storage object"},
+			noStorage + "\nars.json has no storage object"},
 		{"ars.json names another runtime folder", func(h *agsHost) {
 			editConfig(h, func(doc map[string]any) { doc["storage"].(map[string]any)["runtime_dir"] = "/run/other" })
 		}, "ars.json has storage.runtime_dir '/run/other', and this upgrade sets storage.runtime_dir to '/run/ars' only"},
@@ -1238,7 +1285,7 @@ func TestARSUpgradeCheckRefuses(t *testing.T) {
 		}, "ars.json has storage.Runtime_Dir '/run/ars', and this upgrade sets storage.runtime_dir to '/run/ars' only"},
 		{"ARS would refuse the new config", func(h *agsHost) {
 			editConfig(h, func(doc map[string]any) { doc["storage"].(map[string]any)["root_dir"] = "" })
-		}, "ARS at the payload's commit would refuse the ars.json apply would write: ars config refused: storage.root_dir is required"},
+		}, noStorage + "\nARS at the payload's commit would refuse the ars.json apply would write: ars config refused: storage.root_dir is required"},
 		{"ARS is not ready", func(h *agsHost) { h.mark("unhealthy-ars", "") }, "ARS must run and answer /health as ready before the upgrade"},
 		{"a stopped upgrade left a file beside the drop-in", func(h *agsHost) {
 			h.write(arsUpgradeDropInDir+"/.20-runtime-directory.conf.ars-upgrade.0123", nil, 0o600)
@@ -1254,7 +1301,8 @@ func TestARSUpgradeCheckRefuses(t *testing.T) {
 			want := strings.Split(tc.problem, "\n")
 			same := code == 1 && len(problems) == len(want)
 			for i := range want {
-				same = same && strings.HasPrefix(problems[i], want[i])
+				whole, isWhole := strings.CutSuffix(want[i], "$")
+				same = same && (isWhole && problems[i] == whole || !isWhole && strings.HasPrefix(problems[i], want[i]))
 			}
 			if !same {
 				t.Fatalf("check: exit %d, problems\n%s\nwant them to start\n%s", code, strings.Join(problems, "\n"), tc.problem)
@@ -1355,7 +1403,8 @@ func TestARSUpgradeRollbackAfterAFailedSync(t *testing.T) {
 		}
 		h.requireOldARS(oldConfig)
 	})
-	// Something else at /run/ars holds no record, and an older ARS uses none.
+	// Something else at /run/ars holds no record. An older ARS uses none, but
+	// the newer one had one there, unless it ended in order.
 	t.Run("rollback with a file at /run/ars", func(t *testing.T) {
 		t.Parallel()
 		h := newARSHost(t, checker)
@@ -1364,6 +1413,12 @@ func TestARSUpgradeRollbackAfterAFailedSync(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.write("run/ars", nil, 0o600)
+		if _, stderr, code := h.rollback(h.onlyBackup()); code != 1 || !strings.Contains(stderr, " upgrade refused: "+lostRecordProblem+": reboot the host first; ") {
+			t.Fatalf("rollback: exit %d\n%s", code, stderr)
+		}
+		if err := os.Remove(h.path(arsRunMark)); err != nil {
+			t.Fatal(err)
+		}
 		if report, stderr, code := h.rollback(h.onlyBackup()); code != 0 || report["result"] != "rolled_back" {
 			t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
 		}
@@ -1450,7 +1505,7 @@ func TestARSUpgradeRollbackAfterAFailedSync(t *testing.T) {
 			t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
 		}
 	})
-	// The files stay as they are and ARS is not restarted; a second rollback
+	// The files stay as they are and ARS is kept stopped; a second rollback
 	// waits for the reboot.
 	t.Run("a sync that fails during a rollback that cannot write a copy", func(t *testing.T) {
 		t.Parallel()
@@ -1461,7 +1516,7 @@ func TestARSUpgradeRollbackAfterAFailedSync(t *testing.T) {
 		resume := h.pausedRun("write-rollback-started.json", "rollback", "--backup-dir", dir)
 		h.write(arsRuntimeRecord, []byte(failed), 0o600)
 		out, code := resume()
-		if code != 1 || !strings.Contains(out, "; ars was not restarted; ARS recorded a failed sync in ") ||
+		if code != 1 || !strings.Contains(out, "; ars stays stopped until the host reboots (/"+arsHold+"); ARS recorded a failed sync in ") ||
 			!strings.Contains(out, ": reboot the host now, then `rollback --service ars --backup-dir "+strings.TrimPrefix(dir, h.root)+"` tries again") {
 			t.Fatalf("rollback: exit %d\n%s", code, out)
 		}
