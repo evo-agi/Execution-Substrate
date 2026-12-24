@@ -1314,6 +1314,7 @@ func TestVaultSetupFindsOtherRightsAndSettings(t *testing.T) {
 		`path "secrets/data/es/*" { capabilities = ["create", "update"] }`:                            "write a secret of es: HTTP 400, not 403",
 		`path "secrets/data/no-such-service/*" { capabilities = ["read"] }`:                           "read a secret of nobody: HTTP 404, not 403",
 		`path "secrets/metadata/*" { capabilities = ["list"] }`:                                       "list the secrets: HTTP 404, not 403",
+		`path "auth/token/lookup-self" { capabilities = ["read"] }`:                                   "look at its own token: HTTP 200, not 403",
 		`path "*" { capabilities = ["create", "read", "update", "delete", "list", "patch", "sudo"] }`: "sign with ags-signing-1: HTTP 200, not 403; change",
 	} {
 		name, _, _ := strings.Cut(strings.TrimPrefix(more, "path "), " {")
@@ -1486,6 +1487,17 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.run(t, "check").requireGood(t)
+	}
+	// Vault removes a file of its own while check looks at them.
+	passing := filepath.Join(data, "raft", "passing")
+	if err := os.WriteFile(passing, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.prefix = []string{"/usr/bin/env", "VANISHING=" + passing}
+	h.run(t, "check").requireGood(t)
+	h.prefix = nil
+	if _, err := os.Lstat(passing); !os.IsNotExist(err) {
+		t.Fatalf("the file did not go away while check looked: %v", err)
 	}
 	// It comes while configure waits, as long as others can write there.
 	h.run(t, "configure", [2]string{"paste): ", "! ln -s raft.db " + link}, [2]string{"", h.key + "\n"}).requireFailure(t, "vault setup: "+notVaults)
@@ -2487,6 +2499,27 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 				h.configure(t).requireGood(t)
 			})
 		}
+
+		// A link has a time of its own, and so has the file that it leads to.
+		t.Run("a drop-in that is a link", func(t *testing.T) {
+			linked, target := filepath.Join(filepath.Dir(otherDropin), "90-linked.conf"), "etc/linked.conf"
+			file(t, target)
+			link(h.path(target))(t, linked)
+			h.systemctl(t, "daemon-reload")
+			h.configure(t).requireGood(t)
+			for _, change := range []func(){
+				func() { file(t, target) },
+				func() { h.remove(t, linked); link(h.path(target))(t, linked) },
+			} {
+				change()
+				h.run(t, "check").requireFailure(t, "[fail] "+running+unread(h.path(linked)))
+				h.configure(t).requireGood(t)
+			}
+			h.remove(t, linked)
+			h.remove(t, target)
+			h.systemctl(t, "daemon-reload")
+			h.configure(t).requireGood(t)
+		})
 
 		t.Run("files that change nothing for Vault", func(t *testing.T) {
 			// Another name for Vault, and a file for every unit whose name starts with my-own-.

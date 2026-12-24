@@ -196,6 +196,18 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSl
 # it as root.
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
+# The test that the host updates refuse a host where one of Nomad's or the
+# update window's files or folders is not root's alone gives them to another
+# account, which needs root. The macOS runner runs the tests without root, so
+# it skips itself. go.yml runs it as root.
+skips-itself execution-substrate/scripts TestHostUpdatesRefusesAnotherOwnerAsRoot
+
+# The test that the host updates refuse a file or folder that not even root
+# can replace makes one immutable, which needs root. The
+# macOS runner runs the tests without root, so it skips itself. go.yml runs it
+# as root.
+skips-itself execution-substrate/scripts TestHostUpdatesRefusesAnImmutableFileAsRoot
+
 # The test that the lock function refuses a lock file with a POSIX access
 # control list entry writes the entry as the Linux attribute
 # system.posix_acl_access, which macOS does not have. The other subtests run
