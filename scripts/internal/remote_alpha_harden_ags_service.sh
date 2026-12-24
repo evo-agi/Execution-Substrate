@@ -603,6 +603,20 @@ remote_alpha_ags_hardening_apply_permissions() {
   done
 }
 
+# systemd runs what the files in the drop-in folder say as root. The folder is
+# closed when this looks, and the helper replaces its own drop-in as a whole.
+remote_alpha_ags_hardening_refuse_foreign_dropins() {
+  local foreign=""
+
+  # EUID is root in production, and the test user in tests.
+  foreign="$(find -H "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" -maxdepth 1 ! -name "$(basename "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}")" \
+    \( ! -uid "${EUID}" -o ! -type l \( -perm -020 -o -perm -002 \) \) -print)" || return 1
+  if [[ -n "${foreign}" ]]; then
+    echo "${foreign%%$'\n'*} belongs to another account than root or others can write it, and systemd runs what it says; read it, then remove it or take it over with chown root and chmod go-w, and run this tool again" >&2
+    return 1
+  fi
+}
+
 # systemd takes the service's account from this file, so the file gets its name
 # only when it is whole and on disk. It holds no secret, and every account may
 # read it.
@@ -613,21 +627,21 @@ User=${REMOTE_ALPHA_SERVICE_USER}
 Group=${REMOTE_ALPHA_SERVICE_GROUP}"
 
   install -d -m 0755 "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
+  remote_alpha_ags_hardening_refuse_foreign_dropins || return 1
   remote_alpha_write_service_file "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" "${dropin_group}" <<<"${dropin}" || return 1
   chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" || return 1
 }
 
 # systemd can take a setting from another file too, so this compares what it
-# would use for the service with each line of the drop-in.
-remote_alpha_ags_hardening_dropin_is_loaded() {
-  local shown="" setting=""
+# would use for the service with the drop-in's line of each named setting.
+remote_alpha_ags_hardening_dropin_gives() {
+  local shown="" name="" setting=""
 
   shown="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p User -p Group -p UMask)" || return 1
-  while IFS= read -r setting; do
-    if [[ "${setting}" != "[Service]" ]] && ! grep -Fqx -- "${setting}" <<<"${shown}"; then
-      return 1
-    fi
-  done <"${REMOTE_ALPHA_SERVICE_DROPIN_PATH}"
+  for name in "$@"; do
+    setting="$(grep "^${name}=" "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}")" || return 1
+    grep -Fqx -- "${setting}" <<<"${shown}" || return 1
+  done
 }
 
 # The account of the service's main process, as user:group. The unit says only
@@ -1083,6 +1097,8 @@ remote_alpha_ags_hardening_main() {
 
   remote_alpha_ags_hardening_require_command python3 || return 1
   remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")" || return 1
+  # A run that stops early leaves no summary of an earlier run behind.
+  rm -f -- "${REMOTE_ALPHA_SUMMARY_PATH}" || return 1
   remote_alpha_ags_hardening_require_command curl || return 1
   remote_alpha_ags_hardening_require_command systemctl || return 1
   remote_alpha_ags_hardening_require_command getent || return 1
@@ -1092,6 +1108,7 @@ remote_alpha_ags_hardening_main() {
   remote_alpha_ags_hardening_require_command chmod || return 1
   remote_alpha_ags_hardening_require_command install || return 1
   remote_alpha_ags_hardening_require_command stat || return 1
+  remote_alpha_ags_hardening_require_command find || return 1
 
   tmpdir="$(mktemp -d)"
   trap "rm -rf -- '${tmpdir}'" EXIT
@@ -1135,8 +1152,8 @@ remote_alpha_ags_hardening_main() {
     echo "systemd cannot load ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
     return 1
   fi
-  if ! remote_alpha_ags_hardening_dropin_is_loaded; then
-    echo "systemd does not use every setting in ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}, find the file that overrides it with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+  if ! remote_alpha_ags_hardening_dropin_gives User Group; then
+    echo "systemd does not take the account of ${REMOTE_ALPHA_SERVICE_NAME}.service from ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}, find the file that overrides it with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service, then run this tool again; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
     return 1
   fi
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false

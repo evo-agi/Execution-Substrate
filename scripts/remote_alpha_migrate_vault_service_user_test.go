@@ -244,20 +244,36 @@ case "$1" in
     fi
     # The process gets the unit's account, before it answers its first call.
     account=root:root
-    if [ "$("$0" show "$2" | grep -Ec '^(User|Group)=vault$')" = 2 ]; then
+    if [ "$("$0" show "$2" --property=User,Group | grep -Ec '^(User|Group)=vault$')" = 2 ]; then
       account=vault:vault
     fi
     echo "$account" > "${0%%/*}/vault-process-starts"
     exit 0
     ;;
-  is-active|is-enabled)
+  stop|start)
+    require_backup_ok
+    if [ -n "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH:-}" ]; then
+      printf '%%s\n' "systemctl $*" >> "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH}"
+    fi
     exit 0
+    ;;
+  is-active|is-enabled)
+    [ "$2" != "${REMOTE_ALPHA_TEST_STOPPED_UNIT:-}" ]
+    exit
     ;;
   show)
     service_name="$2"
     if [ "$service_name" != "vault" ] && [ "$service_name" != "vault.service" ]; then
       exit 1
     fi
+    asked=""
+    value_only=false
+    for arg; do
+      case "$arg" in
+        --property=*) asked=",${arg#--property=}," ;;
+        --value) value_only=true ;;
+      esac
+    done
     user=""
     group=""
     umask=""
@@ -272,8 +288,19 @@ case "$1" in
         umask="0027"
       fi
     fi
-    cat <<EOF
+    # Like systemd, it shows nothing that it is not asked for.
+    while IFS= read -r line; do
+      case "$asked" in
+        *",${line%%%%=*},"*)
+          if [ "$value_only" = true ]; then
+            line="${line#*=}"
+          fi
+          printf '%%s\n' "$line"
+          ;;
+      esac
+    done <<EOF
 MainPID=${REMOTE_ALPHA_TEST_VAULT_MAIN_PID-%s}
+BoundBy=${REMOTE_ALPHA_TEST_VAULT_BOUND_BY:-}
 User=${REMOTE_ALPHA_TEST_SYSTEMD_USER-${user}}
 Group=${REMOTE_ALPHA_TEST_SYSTEMD_GROUP-${group}}
 UMask=${REMOTE_ALPHA_TEST_SYSTEMD_UMASK-${umask}}

@@ -9,6 +9,7 @@ package scripts_test
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -33,7 +34,8 @@ const serviceDropinPID = "4242"
 
 // serviceDropinHost is a stand-in for the host of one helper. Its systemctl
 // writes down each call that changes something, with the drop-in's mode and
-// content at that moment. It shows the settings that it loaded last, after
+// content at that moment, and ARS's helper also writes down when the state
+// files change hands. It shows the settings that it loaded last, after
 // which SERVICE_DROPIN_TEST_OTHER_FILE comes, and a process that has their
 // account once the helper's probes have run.
 type serviceDropinHost struct {
@@ -58,13 +60,16 @@ case "$*" in
   "show %[4]s.service -p MainPID --value")
     echo "${SERVICE_DROPIN_TEST_MAIN_PID-%[5]s}"
     ;;
+  "show %[4]s.service -p BoundBy --value")
+    echo "$SERVICE_DROPIN_TEST_BOUND_BY"
+    ;;
   "show %[4]s.service -p "*)
     # systemd has its own order.
     for name in UMask User Group; do
       case "$* " in *" -p $name "*) echo "$name=$(setting "$name")" ;; esac
     done
     ;;
-  daemon-reload | enable* | restart*)
+  daemon-reload | enable* | stop* | restart* | start*)
     {
       printf '%%s, %%s\n' "$*" "$(ls -ld %[1]q 2>&1 | cut -c1-10)"
       cat %[1]q
@@ -74,7 +79,7 @@ esac
 if [ "$1" = daemon-reload ]; then
   { echo UMask=0022; cat %[1]q; echo "$SERVICE_DROPIN_TEST_OTHER_FILE"; } >%[3]q
 fi
-[ "$1" != "$SERVICE_DROPIN_TEST_FAIL" ]
+[ "$1" != "$SERVICE_DROPIN_TEST_FAIL" ] && [ "$*" != "$SERVICE_DROPIN_TEST_FAIL" ]
 `, h.dropin, h.log, filepath.Join(root, "loaded"), helper.service, serviceDropinPID))
 	writeExecutable(t, h.bin, "stat", fmt.Sprintf(`#!/bin/sh
 case "$*" in
@@ -103,7 +108,7 @@ func (h *serviceDropinHost) main(t *testing.T, env ...string) (string, error) {
 %[1]s_expected_service_dropin_path=%[3]q
 for step in $(compgen -A function remote_alpha_); do
   case "${step}" in
-    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_write_dropin | %[1]s_dropin_is_loaded | %[1]s_process_account | remote_alpha_write_service_file) ;;
+    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_dropins | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_write_service_file) ;;
     *) eval "${step}() { return 0; }" ;;
   esac
 done
@@ -121,13 +126,18 @@ done
 %[1]s_ds_not_in_docker_group() { echo true; }
 %[1]s_passwordless_sudo_for_ds() { echo false; }
 %[1]s_health_probe_meta() { : >%[4]q; }
+%[1]s_apply_state_permissions() { echo state >>%[6]q; [ "$(grep -c '^state$' %[6]q)" != "${SERVICE_DROPIN_TEST_FAIL_STATE:-}" ]; }
 umask "${SERVICE_DROPIN_TEST_UMASK:-022}"
-%[1]s_main >%[5]q`, prefix, h.folder, h.dropin, h.probed(), filepath.Join(filepath.Dir(h.folder), "stdout")))
+%[1]s_main >%[5]q`, prefix, h.folder, h.dropin, h.probed(), filepath.Join(filepath.Dir(h.folder), "stdout"), h.log))
 	return string(output), err
 }
 
+// requireSystemctl compares the calls. ARS's state files change hands first.
 func (h *serviceDropinHost) requireSystemctl(t *testing.T, want ...string) {
 	t.Helper()
+	if h.helper.service == "ars" {
+		want = append([]string{"state\n"}, want...)
+	}
 	var got string
 	if data, err := os.ReadFile(h.log); err == nil {
 		got = string(data)
@@ -137,6 +147,16 @@ func (h *serviceDropinHost) requireSystemctl(t *testing.T, want ...string) {
 	if got != strings.Join(want, "") {
 		t.Errorf("systemctl was called like this:\n%swant:\n%s", got, strings.Join(want, ""))
 	}
+}
+
+// restarted are the calls of a helper that restarts its service.
+func (h *serviceDropinHost) restarted() []string {
+	unit, dropin := h.helper.service+".service", ", -rw-r--r--\n"+h.helper.dropin
+	calls := []string{"daemon-reload" + dropin, "enable " + unit + dropin}
+	if h.helper.service == "ars" {
+		calls = append(calls, "stop --job-mode=ignore-dependencies "+unit+dropin, "state\n")
+	}
+	return append(calls, "restart "+unit+dropin)
 }
 
 func TestRemoteAlphaServiceDropinIsInPlaceBeforeTheRestart(t *testing.T) {
@@ -164,11 +184,7 @@ func TestRemoteAlphaServiceDropinIsInPlaceBeforeTheRestart(t *testing.T) {
 				if output, err := h.main(t); err != nil {
 					t.Fatalf("the helper failed: %v\n%s", err, output)
 				}
-				h.requireSystemctl(t,
-					"daemon-reload, -rw-r--r--\n"+helper.dropin,
-					"enable "+helper.service+".service, -rw-r--r--\n"+helper.dropin,
-					"restart "+helper.service+".service, -rw-r--r--\n"+helper.dropin,
-				)
+				h.requireSystemctl(t, h.restarted()...)
 				requireFolderHolds(t, h.folder, "10-account.conf")
 				if info, err := os.Stat(h.folder); err != nil || info.Mode().Perm() != 0o755 {
 					t.Errorf("the drop-in folder: %v, %v; want mode 0755", info, err)
@@ -227,6 +243,13 @@ func TestRemoteAlphaServiceDropinFailureLeavesTheServiceAlone(t *testing.T) {
 				writeExecutable(t, h.bin, "install", "#!/bin/sh\necho 'install: no' >&2\nexit 1\n")
 			},
 			cause: "install: no\n", want: "cannot write ", mode: "-rw-r--r--",
+		},
+		{
+			name: "nobody can tell what else is in the folder",
+			prepare: func(t *testing.T, h *serviceDropinHost) {
+				writeExecutable(t, h.bin, "find", "#!/bin/sh\necho 'find: no' >&2\nexit 1\n")
+			},
+			cause: "find: no\n", want: "cannot write ", mode: "-rw-r--r--",
 		},
 		{
 			name: "no room for the file",
@@ -296,7 +319,7 @@ func TestRemoteAlphaServiceDropinFailureLeavesTheServiceAlone(t *testing.T) {
 }
 
 // Another drop-in, or one of the same name in another folder, can give the
-// service another account or umask.
+// service another account.
 func TestRemoteAlphaServiceDropinThatSystemdDoesNotUseLeavesTheServiceAlone(t *testing.T) {
 	for _, helper := range serviceDropinHelpers {
 		for name, env := range map[string]string{
@@ -304,25 +327,216 @@ func TestRemoteAlphaServiceDropinThatSystemdDoesNotUseLeavesTheServiceAlone(t *t
 			"no user":               "SERVICE_DROPIN_TEST_OTHER_FILE=User=",
 			"a longer user":         "SERVICE_DROPIN_TEST_OTHER_FILE=User=" + helper.service + "2",
 			"another group":         "SERVICE_DROPIN_TEST_OTHER_FILE=Group=root",
-			"another umask":         "SERVICE_DROPIN_TEST_OTHER_FILE=UMask=0022",
 			"systemd does not tell": "SERVICE_DROPIN_TEST_FAIL=show",
 		} {
 			t.Run(name+", "+helper.service, func(t *testing.T) {
 				h := newServiceDropinHost(t, helper)
 				output, err := h.main(t, env)
-				if name == "another umask" && !strings.Contains(helper.dropin, "UMask=") {
-					if err != nil {
-						t.Errorf("the drop-in sets no umask, and the helper failed: %v\n%s", err, output)
-					}
-					return
-				}
 				unit := helper.service + ".service"
-				if want := "systemd does not use every setting in " + h.dropin + ", find the file that overrides it with: systemctl cat " + unit + "; " + unit + " was not restarted\n"; err == nil || output != want {
+				if want := "systemd does not take the account of " + unit + " from " + h.dropin + ", find the file that overrides it with: systemctl cat " + unit + ", then run this tool again; " + unit + " was not restarted\n"; err == nil || output != want {
 					t.Errorf("the helper ended with %v and said %q; want a failure that says %q", err, output, want)
 				}
 				h.requireSystemctl(t, "daemon-reload, -rw-r--r--\n"+helper.dropin)
 			})
 		}
+	}
+}
+
+// The service runs with the account that its files have by then, so another
+// umask does not keep the helper from the restart. The helper reports it.
+func TestRemoteAlphaServiceWithAnotherUmaskFails(t *testing.T) {
+	for _, helper := range serviceDropinHelpers {
+		t.Run(helper.service, func(t *testing.T) {
+			h := newServiceDropinHost(t, helper)
+			output, err := h.main(t, "SERVICE_DROPIN_TEST_OTHER_FILE=UMask=0022")
+			h.requireSystemctl(t, h.restarted()...)
+			if !strings.Contains(helper.dropin, "UMask=") {
+				if err != nil {
+					t.Errorf("the drop-in sets no umask, and the helper failed: %v\n%s", err, output)
+				}
+				return
+			}
+			unit := helper.service + ".service"
+			want := "systemd does not take the umask of " + unit + " from " + h.dropin + ", find the file that overrides it with: systemctl cat " + unit + "\n"
+			if err == nil || !strings.HasPrefix(output, want) || !strings.Contains(output, " hardening finished with validation failures; see ") {
+				t.Errorf("the helper ended with %v and said %q; want a failure that starts with %q", err, output, want)
+			}
+		})
+	}
+}
+
+// serviceDropinNeighbors are what a drop-in folder can hold besides the
+// helper's own drop-in. A refused one is named in the failure.
+var serviceDropinNeighbors = []struct {
+	name, entry string
+	mode        os.FileMode
+	link        bool
+	refused     bool
+}{
+	{name: "a file that root wrote", entry: "50-other.conf", mode: 0o644},
+	{name: "a file that only root reads", entry: "50-other.conf", mode: 0o600},
+	{name: "root's link", entry: "50-other.conf", link: true},
+	{name: "the tool's own drop-in, which everyone could write", entry: "10-account.conf", mode: 0o666},
+	{name: "a file that everyone can write", entry: "50-other.conf", mode: 0o646, refused: true},
+	{name: "a file that a group can write", entry: "50-other.conf", mode: 0o664, refused: true},
+	{name: "a folder that everyone can write", entry: "50-other.conf", mode: os.ModeDir | 0o777, refused: true},
+	{name: "a file of another account", entry: "90-foreign.conf", mode: 0o644, refused: true},
+	{name: "a link of another account", entry: "90-foreign.conf", link: true, refused: true},
+	{name: "a hidden file of another account", entry: ".90-foreign.conf", mode: 0o644, refused: true},
+	// The folder is named, and not also the open file in it.
+	{name: "the folder of another account", entry: ".", refused: true},
+}
+
+const serviceDropinRefusal = " belongs to another account than root or others can write it, and systemd runs what it says; read it, then remove it or take it over with chown root and chmod go-w, and run this tool again"
+
+// serviceDropinNeighbor makes the entry and returns its path.
+func serviceDropinNeighbor(t *testing.T, folder, entry string, mode os.FileMode, link bool) string {
+	t.Helper()
+	path := filepath.Join(folder, entry)
+	// The tool closes the folder before it looks.
+	err := os.Chmod(folder, 0o777)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch {
+	case entry == ".":
+		serviceDropinNeighbor(t, folder, "50-other.conf", 0o666, false)
+	case link:
+		err = os.Symlink("/nonexistent/other.conf", path)
+	case mode.IsDir():
+		if err = os.Mkdir(path, 0o700); err == nil {
+			err = os.Chmod(path, mode.Perm())
+		}
+	case mode != 0:
+		if err = os.WriteFile(path, []byte("[Service]\nExecStartPre=+/bin/false\n"), 0o600); err == nil {
+			err = os.Chmod(path, mode)
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// systemd runs what the other files in the folder say as root, so a helper
+// loads and restarts nothing while somebody else could have written one.
+func TestRemoteAlphaServiceDropinFolderHoldsOnlyRootsFiles(t *testing.T) {
+	find, err := exec.LookPath("find")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, helper := range serviceDropinHelpers {
+		for _, tc := range serviceDropinNeighbors {
+			t.Run(tc.name+", "+helper.service, func(t *testing.T) {
+				h := newServiceDropinHost(t, helper)
+				if err := os.Mkdir(h.folder, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				path := serviceDropinNeighbor(t, h.folder, tc.entry, tc.mode, tc.link)
+				foreign := "*90-foreign.conf"
+				if tc.entry == "." {
+					foreign = filepath.Base(h.folder)
+				}
+				// A name can stand for another account's file, which only root can make.
+				writeExecutable(t, h.bin, "find", fmt.Sprintf(`#!/bin/sh
+for arg; do
+  shift
+  case "$last" in
+    -uid) set -- "$@" "$arg" ! -name '%s' ')' ;;
+    *) if [ "$arg" = -uid ]; then set -- "$@" '('; fi; set -- "$@" "$arg" ;;
+  esac
+  last=$arg
+done
+exec %q "$@"
+`, foreign, find))
+
+				output, err := h.main(t)
+				if !tc.refused {
+					if err != nil {
+						t.Errorf("the helper failed: %v\n%s", err, output)
+					}
+					h.requireSystemctl(t, h.restarted()...)
+					return
+				}
+				if want := path + serviceDropinRefusal + "\ncannot write " + h.dropin + "; " + helper.service + ".service was not restarted\n"; err == nil || output != want {
+					t.Errorf("the helper ended with %v and said %q; want a failure that says %q", err, output, want)
+				}
+				h.requireSystemctl(t)
+				if _, err := os.Lstat(h.dropin); !os.IsNotExist(err) {
+					t.Errorf("the drop-in was written: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// Only ARS keeps files. It writes them as its old account until it ends, so
+// they change hands while it is stopped, and it is started whatever happens.
+func TestRemoteAlphaARSStateChangesHandsWhileARSIsStopped(t *testing.T) {
+	helper := serviceDropinHelpers[0]
+	dropin := ", -rw-r--r--\n" + helper.dropin
+	for _, tc := range []struct {
+		name, env string
+		started   []string
+		ok        bool
+	}{
+		{name: "no unit is bound to it", ok: true},
+		{name: "units are bound to it", env: "SERVICE_DROPIN_TEST_BOUND_BY=a.service b.service", started: []string{"start a.service", "start b.service"}, ok: true},
+		{name: "a unit that is bound to it does not start", env: "SERVICE_DROPIN_TEST_BOUND_BY=a.service b.service\nSERVICE_DROPIN_TEST_FAIL=start a.service", started: []string{"start a.service", "start b.service"}},
+		{name: "a unit that is bound to it does not run", env: "SERVICE_DROPIN_TEST_BOUND_BY=a.service b.service\nSERVICE_DROPIN_TEST_FAIL=is-active --quiet a.service", started: []string{"start b.service"}, ok: true},
+		{name: "ARS does not stop", env: "SERVICE_DROPIN_TEST_FAIL=stop"},
+		{name: "ARS does not start", env: "SERVICE_DROPIN_TEST_FAIL=restart"},
+		{name: "its state is refused", env: "SERVICE_DROPIN_TEST_FAIL_STATE=2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newServiceDropinHost(t, helper)
+			output, err := h.main(t, strings.Split(tc.env, "\n")...)
+			calls := h.restarted()
+			for _, call := range tc.started {
+				calls = append(calls, call+dropin)
+			}
+			h.requireSystemctl(t, calls...)
+			if (err == nil) != tc.ok || !tc.ok && !strings.Contains(output, "ARS hardening finished with validation failures; see ") {
+				t.Errorf("the helper ended with %v and said %q", err, output)
+			}
+		})
+	}
+
+	// A signal goes to the helper and to what it runs, as from a terminal, and
+	// the helper stays for the restart.
+	for _, signal := range []string{"HUP", "INT", "TERM"} {
+		t.Run("a signal while ARS is stopped, "+signal, func(t *testing.T) {
+			h := newServiceDropinHost(t, helper)
+			real := filepath.Join(h.bin, "systemctl-stand-in")
+			if err := os.Rename(filepath.Join(h.bin, "systemctl"), real); err != nil {
+				t.Fatal(err)
+			}
+			writeExecutable(t, h.bin, "systemctl", fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = stop ]; then kill -%s $PPID $$; fi\nexec %q \"$@\"\n", signal, real))
+			if output, err := h.main(t); err != nil {
+				t.Errorf("the helper failed: %v\n%s", err, output)
+			}
+			h.requireSystemctl(t, h.restarted()...)
+		})
+	}
+}
+
+// A run that stops early must not leave the summary of an earlier one, which
+// says that all is well.
+func TestRemoteAlphaServiceDropinFailureLeavesNoOlderSummary(t *testing.T) {
+	for _, helper := range serviceDropinHelpers {
+		t.Run(helper.service, func(t *testing.T) {
+			h := newServiceDropinHost(t, helper)
+			summary := filepath.Join(filepath.Dir(h.folder), "summary.json")
+			if err := os.WriteFile(summary, []byte("{\"status\":\"pass\"}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if output, err := h.main(t, "SERVICE_DROPIN_TEST_FAIL=daemon-reload"); err == nil {
+				t.Fatalf("the helper went on without its drop-in:\n%s", output)
+			}
+			if _, err := os.Lstat(summary); !os.IsNotExist(err) {
+				t.Errorf("the older summary is still there: %v", err)
+			}
+		})
 	}
 }
 
@@ -342,11 +556,7 @@ func TestRemoteAlphaServiceProcessWithAnotherAccountFails(t *testing.T) {
 			t.Run(name+", "+helper.service, func(t *testing.T) {
 				h := newServiceDropinHost(t, helper)
 				output, err := h.main(t, tc.env)
-				h.requireSystemctl(t,
-					"daemon-reload, -rw-r--r--\n"+helper.dropin,
-					"enable "+helper.service+".service, -rw-r--r--\n"+helper.dropin,
-					"restart "+helper.service+".service, -rw-r--r--\n"+helper.dropin,
-				)
+				h.requireSystemctl(t, h.restarted()...)
 				if tc.account == own {
 					if err != nil {
 						t.Errorf("the helper failed: %v\n%s", err, output)
@@ -421,21 +631,21 @@ func TestRemoteAlphaServiceDropinFolderIsClosedToOthers(t *testing.T) {
 func TestRemoteAlphaVaultServiceDropinIsWholeBeforeTheRestart(t *testing.T) {
 	const (
 		old, dropin = "[Service]\nUser=other\n", "[Service]\nUser=vault\nGroup=vault\nUMask=0027\n"
-		notUsed     = "systemd does not use every setting in %[2]s, find the file that overrides it with: systemctl cat vault.service; vault.service was not restarted"
+		notUsed     = "systemd does not take the account of vault.service from %[2]s, find the file that overrides it with: systemctl cat vault.service, then run this tool again; vault.service was not restarted"
 		process     = "the main process of vault.service runs as %s, not as vault:vault; read its unit with: systemctl cat vault.service"
 	)
-	reload := []string{"systemctl daemon-reload"}
-	restart := append(reload, "systemctl restart vault.service")
+	restart := []string{"systemctl daemon-reload", "systemctl stop --job-mode=ignore-dependencies vault.service", "systemctl restart vault.service"}
+	// systemd loads what was there before.
+	undone := []string{"systemctl daemon-reload", "systemctl daemon-reload"}
 	none := func(*testing.T, string, vaultServiceUserMigrationFixture) {}
-	// systemctlFails lets systemctl fail when a condition holds. $log has the
-	// calls so far.
 	systemctlFails := func(when string) func(*testing.T, string, vaultServiceUserMigrationFixture) {
 		return func(t *testing.T, bin string, _ vaultServiceUserMigrationFixture) {
-			real := filepath.Join(bin, "systemctl-stand-in")
-			if err := os.Rename(filepath.Join(bin, "systemctl"), real); err != nil {
-				t.Fatal(err)
-			}
-			writeExecutable(t, bin, "systemctl", fmt.Sprintf("#!/bin/sh\nlog=$REMOTE_ALPHA_TEST_MUTATION_LOG_PATH\nif %s; then\n  echo 'systemctl: no' >&2\n  exit 1\nfi\nexec %q \"$@\"\n", when, real))
+			vaultSystemctlFirst(t, bin, "if "+when+"; then\n  echo 'systemctl: no' >&2\n  exit 1\nfi")
+		}
+	}
+	noDropin := func(t *testing.T, _ string, fixture vaultServiceUserMigrationFixture) {
+		if err := os.RemoveAll(fixture.ServiceDropInDir); err != nil {
+			t.Fatal(err)
 		}
 	}
 	for _, tc := range []struct {
@@ -443,18 +653,15 @@ func TestRemoteAlphaVaultServiceDropinIsWholeBeforeTheRestart(t *testing.T) {
 		prepare func(t *testing.T, bin string, fixture vaultServiceUserMigrationFixture)
 		// want is in the summary's result after a failure, with the drop-in's
 		// folder for %[1]s and its path for %[2]s.
-		want    string
+		want string
+		// content is the drop-in's at the end, and empty without a drop-in.
 		content string
 		env     string
-		// calls are the systemctl calls up to the failure.
+		// calls are the systemctl calls, without those that fail.
 		calls []string
 	}{
 		{name: "an older drop-in", content: dropin, calls: restart, prepare: none},
-		{name: "no drop-in", content: dropin, calls: restart, prepare: func(t *testing.T, _ string, fixture vaultServiceUserMigrationFixture) {
-			if err := os.RemoveAll(fixture.ServiceDropInDir); err != nil {
-				t.Fatal(err)
-			}
-		}},
+		{name: "no drop-in", content: dropin, calls: restart, prepare: noDropin},
 		{name: "a link", content: dropin, calls: restart, prepare: func(t *testing.T, bin string, fixture vaultServiceUserMigrationFixture) {
 			other := filepath.Join(bin, "other.conf")
 			if err := os.Rename(fixture.ServiceDropInPath, other); err != nil {
@@ -488,7 +695,9 @@ func TestRemoteAlphaVaultServiceDropinIsWholeBeforeTheRestart(t *testing.T) {
 			},
 		},
 		{
-			name: "the folder is not synced", want: "%[2]s is written, but its folder cannot be synced to disk: No space left on device; vault.service was not restarted", content: dropin,
+			name: "the folder is not synced", content: old, calls: undone[:1],
+			want: "%[2]s is written, but its folder cannot be synced to disk: No space left on device; " +
+				"undoing %[2]s failed: %[2]s is written, but its folder cannot be synced to disk: No space left on device; vault.service was not restarted",
 			prepare: func(t *testing.T, bin string, _ vaultServiceUserMigrationFixture) {
 				serviceFilePython(t, bin, fmt.Sprintf(serviceDropinFullDisk, "True"))
 			},
@@ -509,16 +718,46 @@ exec(compile(sys.stdin.read(), "<program>", "exec"), {"__name__": "__main__"})
 `)
 			},
 		},
-		{name: "another file gives the user", want: notUsed, content: dropin, env: "REMOTE_ALPHA_TEST_SYSTEMD_USER=root", calls: reload, prepare: none},
-		{name: "another file gives the group", want: notUsed, content: dropin, env: "REMOTE_ALPHA_TEST_SYSTEMD_GROUP=root", calls: reload, prepare: none},
-		{name: "another file gives the umask", want: notUsed, content: dropin, env: "REMOTE_ALPHA_TEST_SYSTEMD_UMASK=0022", calls: reload, prepare: none},
-		{name: "a file of the same name hides it", want: notUsed, content: dropin, env: "REMOTE_ALPHA_TEST_SYSTEMCTL_IGNORE_DROPIN=true", calls: reload, prepare: none},
+		{name: "another file gives the user", want: notUsed, content: old, env: "REMOTE_ALPHA_TEST_SYSTEMD_USER=root", calls: undone, prepare: none},
+		{name: "another file gives the group", want: notUsed, content: old, env: "REMOTE_ALPHA_TEST_SYSTEMD_GROUP=root", calls: undone, prepare: none},
+		{
+			name: "another file gives the umask", content: dropin, env: "REMOTE_ALPHA_TEST_SYSTEMD_UMASK=0022", calls: restart, prepare: none,
+			want: "vault.service runs as vault:vault, but with umask 0022, not 0027; find the file that sets it with: systemctl cat vault.service",
+		},
+		{name: "a file of the same name hides it", want: notUsed, content: old, env: "REMOTE_ALPHA_TEST_SYSTEMCTL_IGNORE_DROPIN=true", calls: undone, prepare: none},
+		{name: "another file gives the user, and there was no drop-in", want: notUsed, env: "REMOTE_ALPHA_TEST_SYSTEMD_USER=root", calls: undone, prepare: noDropin},
+		{
+			name: "another file gives the user, and the removal of the drop-in is not synced", env: "REMOTE_ALPHA_TEST_SYSTEMD_USER=root", calls: undone,
+			want: strings.TrimSuffix(notUsed, "; vault.service was not restarted") + "; undoing %[2]s failed: No space left on device; vault.service was not restarted",
+			prepare: func(t *testing.T, bin string, fixture vaultServiceUserMigrationFixture) {
+				noDropin(t, bin, fixture)
+				serviceFilePython(t, bin, strings.Replace(fmt.Sprintf(serviceDropinFullDisk, "True"), "folder is True", "folder and '10-account.conf' not in os.listdir(fd)", 1))
+			},
+		},
+		{
+			name: "another file gives the user, and everyone could write the drop-in", want: notUsed, env: "REMOTE_ALPHA_TEST_SYSTEMD_USER=root", calls: undone,
+			prepare: func(t *testing.T, _ string, fixture vaultServiceUserMigrationFixture) {
+				if err := os.Chmod(fixture.ServiceDropInPath, 0o646); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "another file gives the user, and the drop-in was another account's", want: notUsed, env: "REMOTE_ALPHA_TEST_SYSTEMD_USER=root", calls: undone,
+			prepare: func(t *testing.T, bin string, fixture vaultServiceUserMigrationFixture) {
+				newVaultStorageOwners(t, bin).giveToOther(t, fixture.ServiceDropInPath)
+			},
+		},
 		{name: "the process is root's", want: fmt.Sprintf(process, "root:root"), content: dropin, env: "REMOTE_ALPHA_TEST_VAULT_PROCESS_ACCOUNT=root:root", calls: restart, prepare: none},
 		{name: "the process has another group", want: fmt.Sprintf(process, "vault:root"), content: dropin, env: "REMOTE_ALPHA_TEST_VAULT_PROCESS_ACCOUNT=vault:root", calls: restart, prepare: none},
+		{
+			name: "the process is root's, with another umask", want: fmt.Sprintf(process, "root:root"), content: dropin, calls: restart, prepare: none,
+			env: "REMOTE_ALPHA_TEST_VAULT_PROCESS_ACCOUNT=root:root\nREMOTE_ALPHA_TEST_SYSTEMD_UMASK=0022",
+		},
 		{name: "the process ended", want: fmt.Sprintf(process, "unknown"), content: dropin, env: "REMOTE_ALPHA_TEST_VAULT_PROCESS_ACCOUNT=", calls: restart, prepare: none},
 		{name: "no process", want: fmt.Sprintf(process, "no account"), content: dropin, env: "REMOTE_ALPHA_TEST_VAULT_MAIN_PID=0", calls: restart, prepare: none},
-		{name: "systemd does not load it", want: "systemd cannot load %[2]s: systemctl: no; vault.service was not restarted", content: dropin, prepare: systemctlFails(`[ "$1" = daemon-reload ]`)},
-		{name: "systemd does not tell what it uses", want: "systemctl show vault failed; vault.service was not restarted", content: dropin, calls: reload, prepare: systemctlFails(`[ "$1" = show ] && grep -q daemon-reload "$log"`)},
+		{name: "systemd does not load it", want: "systemd cannot load %[2]s: systemctl: no; systemd cannot load what was there before %[2]s: systemctl: no; vault.service was not restarted", content: old, prepare: systemctlFails(`[ "$1" = daemon-reload ]`)},
+		{name: "systemd does not tell what it uses", want: "systemctl show vault failed; vault.service was not restarted", content: old, calls: undone, prepare: systemctlFails(`[ "$1" = show ] && grep -q daemon-reload "$log"`)},
 		{name: "systemd does not tell the process", want: "systemctl show vault failed", content: dropin, calls: restart, prepare: systemctlFails(`[ "$1" = show ] && grep -q restart "$log"`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -540,7 +779,7 @@ exec(compile(sys.stdin.read(), "<program>", "exec"), {"__name__": "__main__"})
 			}
 			tc.prepare(t, bin, fixture)
 
-			output, err := runSourcedVaultServiceUserMigrationHelper(t, envWithPath(bin, "REMOTE_ALPHA_TEST_MUTATION_LOG_PATH="+log, tc.env), fmt.Sprintf(
+			output, err := runSourcedVaultServiceUserMigrationHelper(t, envWithPath(bin, append(strings.Split(tc.env, "\n"), "REMOTE_ALPHA_TEST_MUTATION_LOG_PATH="+log)...), fmt.Sprintf(
 				"remote_alpha_migrate_vault_service_user_main --apply --summary-path %q --preflight-path %q --backup-root-dir %q --es-config-path %q --healthcheck-env-path %q",
 				summary, filepath.Join(root, "preflight.json"), fixture.BackupRootDir, fixture.ESConfigPath, fixture.HealthEnvPath))
 			var calls []string
@@ -561,6 +800,13 @@ exec(compile(sys.stdin.read(), "<program>", "exec"), {"__name__": "__main__"})
 			if !slices.Equal(calls, tc.calls) {
 				t.Errorf("systemctl was called with %q, want %q", calls, tc.calls)
 			}
+			if tc.content == "" {
+				if _, err := os.Lstat(fixture.ServiceDropInPath); !os.IsNotExist(err) {
+					t.Errorf("a drop-in is there: %v", err)
+				}
+				requireFolderHolds(t, fixture.ServiceDropInDir)
+				return
+			}
 			if got := mustRead(t, fixture.ServiceDropInPath); got != tc.content {
 				t.Errorf("the drop-in holds %q, want %q", got, tc.content)
 			}
@@ -570,6 +816,41 @@ exec(compile(sys.stdin.read(), "<program>", "exec"), {"__name__": "__main__"})
 			requireFolderHolds(t, fixture.ServiceDropInDir, "10-account.conf")
 			if info, err := os.Stat(fixture.ServiceDropInDir); err != nil || info.Mode().Perm() != 0o755 {
 				t.Errorf("the drop-in folder: %v, %v; want mode 0755", info, err)
+			}
+		})
+	}
+}
+
+// The Vault migration looks through its folder, too.
+func TestRemoteAlphaVaultServiceDropinFolderHoldsOnlyRootsFiles(t *testing.T) {
+	for _, tc := range serviceDropinNeighbors {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newVaultMigrationFixture(t)
+			f.mustBeReady(t)
+			if err := os.Mkdir(f.ServiceDropInDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Clean(serviceDropinNeighbor(t, f.ServiceDropInDir, tc.entry, tc.mode, tc.link))
+			if tc.entry == "." || strings.HasSuffix(tc.entry, "90-foreign.conf") {
+				newVaultStorageOwners(t, f.fakeBin).giveToOther(t, path)
+			}
+			summary, output, err := f.apply(t)
+			result := nestedMap(t, summary, "result")
+			log, _ := os.ReadFile(f.mutations)
+			if !tc.refused {
+				if err != nil || !strings.Contains(string(log), "systemctl restart vault.service\n") {
+					t.Errorf("the migration failed: %v, %v\n%s", err, result, output)
+				}
+				return
+			}
+			if want := path + serviceDropinRefusal + "; vault.service was not restarted"; err == nil || result["summary"] != want {
+				t.Errorf("the migration ended with %v and %v; want a failure that says %q", err, result, want)
+			}
+			if strings.Contains(string(log), "systemctl") {
+				t.Errorf("systemctl was called:\n%s", log)
+			}
+			if _, err := os.Lstat(f.ServiceDropInPath); !os.IsNotExist(err) {
+				t.Errorf("the drop-in was written: %v", err)
 			}
 		})
 	}

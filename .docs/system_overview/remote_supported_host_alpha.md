@@ -5679,24 +5679,48 @@ The ARS, EGS and AGS hardening helpers write the service's systemd drop-in
 with the same function, for the group `root`, and then give it mode `0644`: it
 holds no secret. systemd takes the service's account from it. So a helper
 restarts the service only when the complete drop-in is in place and on disk
-and systemd has loaded it: after the reload, `systemctl show` must give each of
-its settings for the service. Another drop-in can override one of them, and
-`systemctl cat <service>` shows which. When one of these steps fails, the
-helper says that it did not restart the service, and stops. The Vault
-service-user migration writes Vault's drop-in in the same way, as a new file
-with mode `0644` that it syncs and renames over the old one, makes the same
-check, and does not restart Vault when a step up to it fails.
+and systemd has loaded it: after the reload, `systemctl show` must give the
+drop-in's user and group for the service. Another drop-in can override them,
+and `systemctl cat <service>` shows which. When one of these steps fails, the
+helper says that it did not restart the service, and stops; once the cause is
+gone, run it again. A umask that another drop-in gives does not stop it: by
+then the service's files belong to the new account, so the helper restarts the
+service and reports that umask as a failure afterwards.
+
+The Vault service-user migration writes Vault's drop-in in the same way, as a
+new file with mode `0644` that it syncs and renames over the old one, and
+makes the same checks. When it fails before it has restarted Vault, it puts
+the old drop-in back, or leaves none when there was none or when others than
+root could write the old one. So Vault keeps its account then, also when
+something else restarts it.
+
+All four give the systemd drop-in folder mode `0755`, whatever the caller's
+umask is, and then look at what else is in it, because systemd runs what these
+files say as root. When the folder or an entry in it belongs to another
+account than root, or others than root can write it, the tool names it and
+stops before systemd loads anything. The helpers do not set a umask of their
+own: the summary folder that they create must stay readable for the accounts
+that read it. Each of the four removes the summary of an earlier run when it
+starts, so a run that stops early leaves none that says it passed.
+
+A service writes files as the account that it runs under, up to the moment it
+ends. So ARS's state and Vault's storage change hands while the service is
+stopped, and the tool starts the service in any case, also when it refuses a
+file or gets a signal meanwhile. Only a tool that is killed with `SIGKILL` in
+that moment, or a host that goes down, can leave the service stopped; run the
+tool again then. For the units that need the service this is one restart, as
+with `systemctl restart`, and the tool starts those again that are bound to it
+(`BindsTo=`).
 
 The unit says only which account systemd would use. So after the restart and
 the health checks, each of the four also reads the account of the service's
 main process, and fails when it is not the service's own. `service.user` and
 `service.group` in the summaries of the three helpers are that process's
 account, and the apply summary of the Vault migration has it as
-`post_apply_checks.vault_process`.
-
-All four give the systemd drop-in folder mode `0755`, whatever the caller's
-umask is. The helpers do not set a umask of their own: the summary folder that
-they create must stay readable for the accounts that read it.
+`post_apply_checks.vault_process`. It is the process's effective user and
+group. A process that keeps root as its real user, or an older one that a unit
+with `KillMode=process` leaves behind, is not seen; no unit in this repository
+does either.
 
 ### Landed ARS De-root Step
 
@@ -7558,23 +7582,37 @@ such as `/etc` or `/var/log`), a log, audit or storage directory that vault can
 only read now and the apply would make writable by it, a storage directory that
 is not Vault's own or inside one, and a directory the plan would give two
 owners. Apply opens every
-path without following links, checks all of them before changing any, changes
-the path owners before it installs the drop-in, takes a config or TLS file's
-directory to `root:<vault group>` before the file, changes only regular files
-with one link, and refuses anything else with a summary that says whether a
-path had already changed. Once the unit already runs as the Vault user, a
-process of that account may have moved or renamed entries in the directories
-it owns, so the plan and the apply also refuse a config or TLS file that vault
-cannot read now, and the apply refuses a storage entry vault does not own,
-instead of opening either up to vault (red-team re-check 06 of PR #49, RC-1).
-While the unit still runs as root, those files are root's by design and the
-apply hands them over.
+path without following links, checks all of them before changing any, takes a
+config or TLS file's directory to `root:<vault group>` before the file, changes
+only regular files with one link, and refuses anything else with a summary
+that says whether a path had already changed. It installs the drop-in, lets
+systemd load it and stops Vault. Then it checks all paths again, changes them,
+and restarts Vault. Once the unit runs as the Vault user, or the drop-in of an
+earlier apply is there, a process of that account may have moved or renamed
+entries in the directories it owns, so the plan and the apply also refuse a
+config or TLS file that vault cannot read now, and the apply refuses a storage
+entry vault does not own, instead of opening either up to vault (red-team
+re-check 06 of PR #49, RC-1). Before that, those files are root's by design
+and the apply hands them over.
+
+`Current invariant`: Vault as the Vault user cannot use a storage file that
+belongs to another account. Such a file can be Vault's own, from a time when it
+ran as root again, or one that somebody put there, and only the operator can
+tell. So when the storage directory has the owner and mode that an apply gives
+it (`0750`), the plan has the blocker `storage_access` for such files, and the
+apply changes nothing. After the restart the apply looks once more, and fails
+when there is one. The messages give the number of the files, the command that
+lists them, and the commands that stop Vault and hand them over; the summary is
+open to every account, and the names of files in the storage can be the names of
+secrets. `scripts/remote_alpha_vault_storage_owner_test.go` holds this.
 
 The apply summary must record changed paths, backups, rollback path,
 post-apply checks, skipped checks, redaction status, and explicit non-claims.
 Required post-apply checks are Vault `/v1/sys/health` or an equivalent local
-health check, ES `/health`, ES `GET /v1/executions:contract`, and that Vault's
-main process runs as the dedicated account. Lowest-cost
+health check, ES `/health`, ES `GET /v1/executions:contract`, that Vault's
+main process runs as the dedicated account with umask `0027`
+(`vault_process`), and that every file in a local storage path belongs to that
+account (`vault_storage`). Lowest-cost
 governed execution smoke must run only when the operator supplies the
 documented smoke profile plus command; otherwise the summary must record that
 smoke as `skipped`, not passed.
