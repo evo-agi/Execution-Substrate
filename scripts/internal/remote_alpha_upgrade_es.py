@@ -50,6 +50,7 @@ prints key or token material.
 
 import argparse
 import base64
+import contextlib
 import ctypes
 import errno
 import fcntl
@@ -1040,24 +1041,37 @@ class Completed:
 
 def run(args, env=None, timeout=120, check=False, cwd=None, umask=-1):
     """Run a command in a process group of its own. When it times out, or a
-    signal interrupts the wait, the whole group is ended and drained before
-    the exception goes on, so no descendant keeps changing the host during
-    a rollback. Descendants left after a normal exit are ended too. umask:
-    the child's, when not -1."""
-    proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, env=env, cwd=cwd, start_new_session=True, umask=umask)
+    signal arrives before or while it starts, interrupts the wait, or arrives
+    while descendants left after a normal exit are ended, the whole group is
+    ended and drained before the exception goes on, so no descendant keeps
+    changing the host during a rollback. umask: the child's, when not -1."""
+    proc = None
+    drained = False
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except BaseException as exc:
-        stop_process_group(proc)
-        if isinstance(exc, subprocess.TimeoutExpired):
-            raise Refusal(f"{' '.join(args[:3])} did not finish within {timeout} s") from None
+        try:
+            with hold_interrupts():
+                proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True, env=env, cwd=cwd,
+                                        start_new_session=True, umask=umask)
+            stdout, stderr = proc.communicate(timeout=timeout)
+            if group_alive(proc.pid):
+                stop_process_group(proc)
+            drained = True
+            if check and proc.returncode != 0:
+                raise Refusal(f"{' '.join(args[:3])} failed: {(stderr or stdout).strip()[:400]}")
+            return Completed(args, proc.returncode, stdout, stderr)
+        except BaseException as exc:
+            if proc is not None and not drained:
+                stop_process_group(proc)
+                drained = True
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise Refusal(f"{' '.join(args[:3])} did not finish within {timeout} s") from None
+            raise
+    except Interrupted:
+        if proc is not None and not drained:
+            stop_process_group(proc)
+            drained = True
         raise
-    if group_alive(proc.pid):
-        stop_process_group(proc)
-    if check and proc.returncode != 0:
-        raise Refusal(f"{' '.join(args[:3])} failed: {(stderr or stdout).strip()[:400]}")
-    return Completed(args, proc.returncode, stdout, stderr)
 
 
 def stop_service(name):
@@ -1904,10 +1918,37 @@ def ignore_interrupts():
         signal.signal(signum, signal.SIG_IGN)
 
 
+HELD_INTERRUPTS = None
+
+
+@contextlib.contextmanager
+def hold_interrupts():
+    """Record the first interrupt signal and set any later one aside while a
+    command is being started, then raise Interrupted once the command exists
+    or could not start. Signal dispositions stay as they are inside, so a
+    child forked there starts with the same signal settings as before."""
+    global HELD_INTERRUPTS
+    HELD_INTERRUPTS = 0
+    try:
+        yield
+    finally:
+        signum = HELD_INTERRUPTS
+        if signum:
+            ignore_interrupts()
+        HELD_INTERRUPTS = None
+        if signum:
+            raise Interrupted(f"signal {signum}")
+
+
 def raise_interrupted(signum, _frame):
     # The first signal ends the forward path. Any later one is ignored from
     # this point, so it cannot break off the drain of a command or the
     # rollback.
+    global HELD_INTERRUPTS
+    if HELD_INTERRUPTS is not None:
+        if HELD_INTERRUPTS == 0:
+            HELD_INTERRUPTS = signum
+        return
     ignore_interrupts()
     raise Interrupted(f"signal {signum}")
 
