@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"syscall"
@@ -900,6 +902,7 @@ func TestRemoteAlphaEGSHardeningRulesServiceMetaConfigsAndHealthEnv(t *testing.T
 			wantStatus  string
 			wantHealth  string
 			wantPublish string
+			wantError   string
 		}{
 			{
 				name:        "valid",
@@ -917,6 +920,7 @@ func TestRemoteAlphaEGSHardeningRulesServiceMetaConfigsAndHealthEnv(t *testing.T
 				name:       "missing config",
 				missing:    true,
 				wantStatus: "fail",
+				wantError:  "AGS config file does not exist",
 			},
 		}
 		for _, tc := range cases {
@@ -940,6 +944,9 @@ func TestRemoteAlphaEGSHardeningRulesServiceMetaConfigsAndHealthEnv(t *testing.T
 					value, _ := payload["error"].(string)
 					if value == "" {
 						t.Fatalf("error is empty: %v", payload)
+					}
+					if tc.wantError != "" {
+						requireEGSHardeningRulesEqual(t, "error", payload["error"], tc.wantError)
 					}
 					return
 				}
@@ -1286,6 +1293,8 @@ func TestRemoteAlphaEGSHardeningRulesEnsureGroupAndUser(t *testing.T) {
 		}
 		useraddLog := filepath.Join(tmpDir, "useradd.log")
 		mktempDir := filepath.Join(tmpDir, "mktemp")
+		mktempArgsLog := filepath.Join(tmpDir, "mktemp.args")
+		mktempPathLog := filepath.Join(tmpDir, "mktemp.paths")
 		if err := os.Mkdir(mktempDir, 0o700); err != nil {
 			t.Fatalf("mkdir mktemp: %v", err)
 		}
@@ -1328,15 +1337,37 @@ fi
 exit 2
 `))
 		writeExecutable(t, fakeBin, "mktemp", fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
 path=%q
-: > "$path"
+printf '%%s\n' "$path" >> %q
+case " $* " in
+  *" -d "*)
+    mkdir "$path" || exit 1
+    ;;
+  *)
+    : > "$path" || exit 1
+    ;;
+esac
 printf '%%s\n' "$path"
-`, mktempDir+"/tmp.$$"))
+`, mktempArgsLog, mktempDir+"/tmp.$$", mktempPathLog))
 		writeExecutable(t, fakeBin, "useradd", fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
 exit %d
 `, useraddLog, useraddExit))
 		return fakeBin, useraddLog, mktempDir
+	}
+	tmpNamePattern := regexp.MustCompile(`^tmp\.[0-9]+$`)
+	requireMktempUse := func(t *testing.T, tmpDir, mktempDir string) {
+		t.Helper()
+		args := strings.TrimSpace(readEGSHardeningRulesLog(t, filepath.Join(tmpDir, "mktemp.args")))
+		requireEGSHardeningRulesEqual(t, "mktemp arguments", args, "")
+		rawPaths := strings.TrimSpace(readEGSHardeningRulesLog(t, filepath.Join(tmpDir, "mktemp.paths")))
+		paths := strings.Split(rawPaths, "\n")
+		requireEGSHardeningRulesEqual(t, "mktemp path count", len(paths), 1)
+		requireEGSHardeningRulesEqual(t, "mktemp folder", filepath.Dir(paths[0]), mktempDir)
+		if !tmpNamePattern.MatchString(filepath.Base(paths[0])) {
+			t.Fatalf("mktemp name %q does not match %s", filepath.Base(paths[0]), tmpNamePattern.String())
+		}
 	}
 
 	t.Run("existing narrow user does not call useradd and removes temp file", func(t *testing.T) {
@@ -1354,6 +1385,7 @@ exit %d
 			t.Fatalf("exit %d:\n%s", code, output)
 		}
 		requireEGSHardeningRulesEqual(t, "useradd calls", readEGSHardeningRulesLog(t, useraddLog), "")
+		requireMktempUse(t, tmpDir, mktempDir)
 		entries, err := os.ReadDir(mktempDir)
 		if err != nil {
 			t.Fatalf("read mktemp dir: %v", err)
@@ -1376,6 +1408,7 @@ exit %d
 		}
 		requireEGSHardeningRulesContains(t, "broad account refusal", output, "supplementary groups present: docker")
 		requireEGSHardeningRulesEqual(t, "useradd calls", readEGSHardeningRulesLog(t, useraddLog), "")
+		requireMktempUse(t, tmpDir, mktempDir)
 		entries, err := os.ReadDir(mktempDir)
 		if err != nil {
 			t.Fatalf("read mktemp dir: %v", err)
@@ -1900,6 +1933,22 @@ func TestRemoteAlphaEGSHardeningRulesHealthProbeTLSArgsAndRules(t *testing.T) {
 		payload := parseEGSHardeningRulesJSON(t, output)
 		requireEGSHardeningRulesEqual(t, "status", payload["status"], "fail")
 		requireEGSHardeningRulesEqual(t, "error", payload["error"], "HTTP 503")
+	})
+
+	t.Run("missing dependency is reported empty", func(t *testing.T) {
+		t.Parallel()
+
+		tmpDir, fakeBin, healthMetaPath, _, _ := writeFixture(t)
+		body := `{"status":"healthy","ready":true,"service":"execution-governance"}`
+		output, code, _, _, _, _ := run(t, tmpDir, fakeBin, healthMetaPath, body, "200", "")
+		if code != 0 {
+			t.Fatalf("exit %d, want 0:\n%s", code, output)
+		}
+		payload := parseEGSHardeningRulesJSON(t, output)
+		requireEGSHardeningRulesEqual(t, "status", payload["status"], "pass")
+		requireEGSHardeningRulesEqual(t, "ready", payload["ready"], true)
+		requireEGSHardeningRulesEqual(t, "service", payload["service"], "execution-governance")
+		requireEGSHardeningRulesEqual(t, "dependency_artifact_registry", payload["dependency_artifact_registry"], "")
 	})
 }
 
@@ -2616,6 +2665,13 @@ func TestRemoteAlphaEGSHardeningRulesWriteSummaryReportsAllFields(t *testing.T) 
 	summary, raw, output, code := fixture.writeEGSHardeningRulesSummaryFixture(t)
 	if code != 0 {
 		t.Fatalf("write_summary exited %d:\n%s", code, output)
+	}
+	wantRaw, err := json.MarshalIndent(summary, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal summary for raw bytes: %v", err)
+	}
+	if raw != string(wantRaw)+"\n" {
+		t.Fatalf("summary raw bytes differ:\n got: %q\nwant: %q", raw, string(wantRaw)+"\n")
 	}
 	requireEGSHardeningRulesEqual(t, "schema_version", summary["schema_version"], fixture.SchemaVersion)
 	checkedAt, _ := summary["checked_at"].(string)
@@ -4967,4 +5023,276 @@ func TestRemoteAlphaEGSHardeningRulesLockRefusalChangesNothing(t *testing.T) {
 	} else if !os.IsNotExist(err) {
 		t.Fatalf("stat summary folder: %v", err)
 	}
+}
+
+func TestRemoteAlphaEGSHardeningRulesSliceOverrideRefusalStopsBeforeHostChanges(t *testing.T) {
+	t.Parallel()
+	rows := []struct {
+		name     string
+		env      string
+		wantUse  string
+		gotValue bool
+		value    string
+	}{
+		{"service user", "REMOTE_ALPHA_SERVICE_USER", "egs", false, "root"},
+		{"service group", "REMOTE_ALPHA_SERVICE_GROUP", "egs", false, "root"},
+		{
+			"binary path",
+			"REMOTE_ALPHA_BINARY_PATH",
+			"",
+			true,
+			"",
+		},
+		{"config path", "REMOTE_ALPHA_CONFIG_PATH", "", true, ""},
+	}
+	for _, row := range rows {
+		row := row
+		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
+			fixture := newEGSHardeningRulesMainFixture(t)
+			value := row.value
+			if row.gotValue {
+				value = filepath.Join(fixture.TmpDir, "other")
+			}
+			wantUse := row.wantUse
+			if wantUse == "" {
+				if row.env == "REMOTE_ALPHA_BINARY_PATH" {
+					wantUse = fixture.EGSBinaryPath
+				} else {
+					wantUse = fixture.EGSConfigPath
+				}
+			}
+			beforeConfig := mustRead(t, fixture.EGSConfigPath)
+			env := envWithPath(fixture.FakeBin,
+				"REMOTE_ALPHA_SUMMARY_PATH="+fixture.SummaryPath,
+				"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
+				"TMPDIR="+fixture.TmpScratchDir,
+				row.env+"="+value,
+			)
+			body := "exec 2>&1\numask 0077\n" + egsHardeningExpectedSliceShell(
+				fixture.EGSBinaryPath,
+				fixture.EGSConfigPath,
+				fixture.HealthCheckEnvPath,
+				fixture.UnitPath,
+				fixture.DropInDir,
+				fixture.DropInPath,
+				fixture.SourceTLSDir,
+				fixture.DedicatedTLSDir,
+				fixture.AGSConfigPath,
+				fixture.ESConfigPath,
+			) + "code=0\nremote_alpha_egs_hardening_main || code=$?\nprintf 'EXIT=%s\\n' \"${code}\"\n"
+			output, code := runEGSHardeningRulesHelper(t, env, body)
+			if code != 0 {
+				t.Fatalf("shell exited %d, want 0:\n%s", code, output)
+			}
+			want := fmt.Sprintf(
+				"remote alpha EGS hardening does not accept %s: it always uses %s (got %s)\nEXIT=1\n",
+				row.env, wantUse, value)
+			requireEGSHardeningRulesEqual(t, "refusal output", output, want)
+			requireEGSHardeningRulesNoHostChange(t, fixture, []byte(beforeConfig))
+			summaryDir := filepath.Dir(fixture.SummaryPath)
+			if _, err := os.Stat(summaryDir); err == nil {
+				t.Fatalf("summary folder %s was made during refusal:\n%s", summaryDir, output)
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("stat summary folder: %v", err)
+			}
+			lock := serviceConfigLockPath(fixture.EGSConfigPath)
+			if _, err := os.Lstat(lock); err == nil {
+				t.Fatalf("lock file %s was made during refusal:\n%s", lock, output)
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("lstat lock file: %v", err)
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaEGSHardeningRulesMainStopsWhenDropinCannotBeWritten(t *testing.T) {
+	t.Parallel()
+	fixture := newEGSHardeningRulesMainFixture(t)
+	if err := os.RemoveAll(fixture.DropInDir); err != nil {
+		t.Fatalf("remove dropin dir: %v", err)
+	}
+	if err := os.WriteFile(fixture.DropInDir, []byte("not a directory\n"), 0o600); err != nil {
+		t.Fatalf("write file at dropin dir: %v", err)
+	}
+	output, code := runEGSHardeningRulesMain(t, fixture)
+	if code == 0 {
+		t.Fatalf("main succeeded although the drop-in cannot be written:\n%s", output)
+	}
+	if !strings.Contains(output, fixture.DropInPath) {
+		t.Fatalf("drop-in refusal output %q does not name %s", output, fixture.DropInPath)
+	}
+	if got := mustRead(t, fixture.DropInDir); got != "not a directory\n" {
+		t.Fatalf("file at dropin dir changed to %q", got)
+	}
+	if _, err := os.Stat(fixture.DropInPath); err == nil {
+		t.Fatalf("drop-in was written although its folder is a file")
+	} else if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("stat dropin: %v", err)
+	}
+	if _, err := os.Stat(fixture.SummaryPath); err == nil {
+		t.Fatalf("summary was written after the drop-in write failure")
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("stat summary: %v", err)
+	}
+	systemctlLog := readEGSHardeningRulesLog(t, fixture.SystemctlLog)
+	for _, forbidden := range []string{"daemon-reload", "enable ", "restart "} {
+		requireEGSHardeningRulesEqual(t, "systemctl log mentions "+forbidden,
+			strings.Contains(systemctlLog, forbidden), false)
+	}
+	scratch, err := os.ReadDir(fixture.TmpScratchDir)
+	if err != nil {
+		t.Fatalf("read tmp scratch: %v", err)
+	}
+	requireEGSHardeningRulesEqual(t, "scratch entries", len(scratch), 0)
+}
+
+func TestRemoteAlphaEGSHardeningRulesAccountSecondLookFailures(t *testing.T) {
+	t.Parallel()
+	requireStopped := func(t *testing.T, f *EGSHardeningRulesMainFixture, beforeConfig string) {
+		t.Helper()
+		if got := mustRead(t, f.EGSConfigPath); got != beforeConfig {
+			t.Fatalf("config changed:\n%s", got)
+		}
+		entries, err := os.ReadDir(f.DedicatedTLSDir)
+		if err != nil {
+			t.Fatalf("read dedicated tls dir: %v", err)
+		}
+		requireEGSHardeningRulesEqual(t, "dedicated tls entries", len(entries), 0)
+		if _, err := os.Stat(f.DropInPath); err == nil {
+			t.Fatalf("drop-in was written during refusal")
+		} else if !os.IsNotExist(err) {
+			t.Fatalf("stat drop-in: %v", err)
+		}
+		if _, err := os.Stat(f.SummaryPath); err == nil {
+			t.Fatalf("summary was written during refusal")
+		} else if !os.IsNotExist(err) {
+			t.Fatalf("stat summary: %v", err)
+		}
+		systemctlLog := readEGSHardeningRulesLog(t, f.SystemctlLog)
+		for _, forbidden := range []string{"daemon-reload", "enable ", "restart "} {
+			requireEGSHardeningRulesEqual(t, "systemctl log mentions "+forbidden,
+				strings.Contains(systemctlLog, forbidden), false)
+		}
+		scratch, err := os.ReadDir(f.TmpScratchDir)
+		if err != nil {
+			t.Fatalf("read tmp scratch: %v", err)
+		}
+		requireEGSHardeningRulesEqual(t, "scratch entries", len(scratch), 0)
+	}
+
+	t.Run("group creation fails and the second look has group without user", func(t *testing.T) {
+		t.Parallel()
+		fixture := newEGSHardeningRulesMainFixture(t)
+		getentSeen := filepath.Join(fixture.TmpDir, "getent-group-seen")
+		getentScript := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "group" ] && [ "$2" = "egs" ]; then
+  if [ -f %q ]; then
+    printf 'egs:x:%%d:\n' %d
+    exit 0
+  fi
+  : > %q
+  exit 2
+fi
+if [ "$1" = "passwd" ] && [ $# -eq 1 ]; then
+  printf '%%s\n' 'egs:x:993:%d::/nonexistent:/usr/sbin/nologin'
+  exit 0
+fi
+exit 2
+`, getentSeen, os.Getgid(), getentSeen, os.Getgid())
+		writeExecutable(t, fixture.FakeBin, "getent", getentScript)
+		writeExecutable(t, fixture.FakeBin, "groupadd", "#!/bin/sh\nprintf 'GROUPADD-FAILED\\n' >&2\nexit 1\n")
+		writeExecutable(t, fixture.FakeBin, "id", `#!/bin/sh
+if [ "$1" = "-u" ] && [ $# -eq 1 ]; then
+  echo 0
+  exit 0
+fi
+if [ "$1" = "-u" ] && [ "$2" = "egs" ]; then
+  exit 1
+fi
+if [ "$1" = "-gn" ] && [ "$2" = "egs" ]; then
+  echo egs
+  exit 0
+fi
+if [ "$1" = "-nG" ] && [ "$2" = "egs" ]; then
+  echo egs
+  exit 0
+fi
+if [ "$1" = "-nG" ] && [ "$2" = "ds" ]; then
+  echo "ds adm wheel"
+  exit 0
+fi
+exec /usr/bin/id "$@"
+`)
+		writeExecutable(t, fixture.FakeBin, "useradd", fmt.Sprintf(
+			"#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexit 0\n", fixture.UserAddLog))
+		beforeConfig := mustRead(t, fixture.EGSConfigPath)
+		output, code := runEGSHardeningRulesMain(t, fixture)
+		if code != 1 {
+			t.Fatalf("main exited %d, want 1:\n%s", code, output)
+		}
+		requireEGSHardeningRulesEqual(t, "refusal output", output, "GROUPADD-FAILED\n")
+		requireEGSHardeningRulesEqual(t, "useradd calls", readEGSHardeningRulesLog(t, fixture.UserAddLog), "")
+		requireStopped(t, fixture, beforeConfig)
+	})
+
+	t.Run("user creation fails and the second look has user without group", func(t *testing.T) {
+		t.Parallel()
+		fixture := newEGSHardeningRulesMainFixture(t)
+		groupSeen := filepath.Join(fixture.TmpDir, "getent-group-seen")
+		getentScript := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "group" ] && [ "$2" = "egs" ]; then
+  if [ -f %q ]; then
+    exit 2
+  fi
+  : > %q
+  printf 'egs:x:%%d:\n' %d
+  exit 0
+fi
+if [ "$1" = "passwd" ] && [ $# -eq 1 ]; then
+  printf '%%s\n' 'egs:x:993:%d::/nonexistent:/usr/sbin/nologin'
+  exit 0
+fi
+exit 2
+`, groupSeen, groupSeen, os.Getgid(), os.Getgid())
+		writeExecutable(t, fixture.FakeBin, "getent", getentScript)
+		idSeen := filepath.Join(fixture.TmpDir, "id-seen")
+		writeExecutable(t, fixture.FakeBin, "id", fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "-u" ] && [ $# -eq 1 ]; then
+  echo 0
+  exit 0
+fi
+if [ "$1" = "-u" ] && [ "$2" = "egs" ]; then
+  if [ -f %q ]; then
+    echo 993
+    exit 0
+  fi
+  : > %q
+  exit 1
+fi
+if [ "$1" = "-gn" ] && [ "$2" = "egs" ]; then
+  echo egs
+  exit 0
+fi
+if [ "$1" = "-nG" ] && [ "$2" = "egs" ]; then
+  echo egs
+  exit 0
+fi
+if [ "$1" = "-nG" ] && [ "$2" = "ds" ]; then
+  echo "ds adm wheel"
+  exit 0
+fi
+exec /usr/bin/id "$@"
+`, idSeen, idSeen))
+		writeExecutable(t, fixture.FakeBin, "useradd", fmt.Sprintf(
+			"#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nprintf 'USERADD-FAILED\\n' >&2\nexit 1\n",
+			fixture.UserAddLog))
+		beforeConfig := mustRead(t, fixture.EGSConfigPath)
+		output, code := runEGSHardeningRulesMain(t, fixture)
+		if code != 1 {
+			t.Fatalf("main exited %d, want 1:\n%s", code, output)
+		}
+		requireEGSHardeningRulesEqual(t, "refusal output", output, "USERADD-FAILED\n")
+		requireStopped(t, fixture, beforeConfig)
+	})
 }

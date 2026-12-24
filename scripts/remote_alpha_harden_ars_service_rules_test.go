@@ -398,15 +398,20 @@ exec %q "$@"
 	writeExecutable(t, f.fakeBin, "nologin", nologinScript)
 	writeExecutable(t, f.fakeBin, "sudo", fmt.Sprintf(`#!/bin/sh
 %s
-if [ "${FAKE_ARSHARDENING_RULES_PASSWORDLESS:-0}" != "1" ]
+if [ "$1" = "-u" ] && [ "$2" = "ds" ] && [ "$3" = "-H" ] && [ "$4" = "sh" ] && [ "$5" = "-lc" ] && [ "$#" -eq 6 ]
 then
+  exec /bin/sh -c "$6"
+fi
+if [ "$1" = "-n" ] && [ "$2" = "true" ] && [ "$#" -eq 2 ]
+then
+  printf 'SUDO-OUT\n'
+  printf 'SUDO-ERR\n' >&2
+  if [ "${FAKE_ARSHARDENING_RULES_PASSWORDLESS:-0}" = "1" ]
+  then
+    exit 0
+  fi
   exit 1
 fi
-case "$*" in
-  *"sudo -n true"*)
-    exit 0
-    ;;
-esac
 exit 1
 `, arsARSHardeningRulesPOSIXLogLines("sudo")))
 	f.writeARSHardeningRulesSystemctl(t)
@@ -1598,6 +1603,16 @@ func TestRemoteAlphaARSHardeningRulesHealthProbeRequiresReady200(t *testing.T) {
 			wantDepKey:   "dependency_storage",
 			wantDepValue: "healthy",
 		},
+		{
+			name:         "missing dependency is reported empty",
+			body:         `{"status":"healthy","ready":true,"service":"artifact-registry"}`,
+			status:       "200",
+			wantStatus:   "pass",
+			wantReady:    "true",
+			wantService:  "artifact-registry",
+			wantDepKey:   "dependency_storage",
+			wantDepValue: "",
+		},
 		{name: "ready but unhealthy", body: `{"status":"unhealthy","ready":true}`, status: "200", wantStatus: "fail", wantReady: "true"},
 		{name: "ready as number one", body: `{"status":"healthy","ready":1}`, status: "200", wantStatus: "fail", wantReady: "false"},
 		{name: "status 000 is not a status", body: `{"status":"healthy","ready":true}`, status: "000", wantStatus: "fail", wantError: "status missing"},
@@ -1643,6 +1658,9 @@ func TestRemoteAlphaARSHardeningRulesHealthProbeRequiresReady200(t *testing.T) {
 			)
 			raw, err := runSourcedARSHardeningHelper(t, env, body)
 			payload := healthProbeResult(t, raw)
+			if row.wantError == "" && err != nil {
+				t.Fatalf("probe exited %v, want 0:\n%s", err, raw)
+			}
 			if got := arsARSHardeningRulesString(payload["status"]); got != row.wantStatus {
 				t.Fatalf("probe status %q, want %q (err %v)\n%s", got, row.wantStatus, err, raw)
 			}
@@ -2122,9 +2140,51 @@ func TestRemoteAlphaARSHardeningRulesStateOwnershipAppliesGroupAndModes(t *testi
 		f := newARSStateFixture(t)
 		arsARSHardeningRulesSetStateServiceIDs(t, f.fakeBin, os.Geteuid(), targetGID)
 		arsARSHardeningRulesMustRemove(t, f.blobs)
-		output, err := f.run(t)
+		realPython, err := exec.LookPath("python3")
+		if err != nil {
+			t.Fatalf("find python3: %v", err)
+		}
+		mkdirLog := filepath.Join(t.TempDir(), "mkdir-modes.log")
+		standin := filepath.Join(t.TempDir(), "mkdir-mode.py")
+		standinSource := fmt.Sprintf(`import os
+import stat
+import sys
+
+log = open(%q, "a", encoding="utf-8")
+real_mkdir = os.mkdir
+
+def mkdir(name, mode=0o777, *, dir_fd=None):
+    result = real_mkdir(name, mode, dir_fd=dir_fd)
+    info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    log.write(f"%%s %%04o\n" %% (name, stat.S_IMODE(info.st_mode)))
+    log.flush()
+    return result
+
+os.mkdir = mkdir
+program = sys.stdin.read()
+exec(compile(program, "<program>", "exec"), {"__name__": "__main__"})
+`, mkdirLog)
+		if err := os.WriteFile(standin, []byte(standinSource), 0o600); err != nil {
+			t.Fatalf("write python stand-in: %v", err)
+		}
+		writeExecutable(t, f.fakeBin, "python3", fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "-I" ] && [ "$2" = "-" ] && [ "$#" -eq 7 ]; then
+  shift 2
+  exec %q -I %q "$@"
+fi
+exec %q "$@"
+`, realPython, standin, realPython))
+		body := fmt.Sprintf(`umask 022
+REMOTE_ALPHA_SERVICE_USER=ars
+REMOTE_ALPHA_SERVICE_GROUP=ars
+remote_alpha_ars_hardening_apply_state_permissions %q
+`, f.meta)
+		output, err := runSourcedARSHardeningHelper(t, envWithPath(f.fakeBin), body)
 		if err != nil {
 			t.Fatalf("state step could not create missing blob root: %v\n%s", err, output)
+		}
+		if got := arsARSHardeningRulesMustRead(t, mkdirLog); got != "blobs 0750\n" {
+			t.Fatalf("created folders had modes %q, want %q", got, "blobs 0750\n")
 		}
 		for path, wantMode := range map[string]os.FileMode{f.state: 0o750, f.blobs: 0o750, f.index: 0o600} {
 			got := rootPathStat(t, path)
@@ -2475,11 +2535,18 @@ func TestRemoteAlphaARSHardeningRulesPasswordlessSudoProbe(t *testing.T) {
 			}
 			sudoCalls := findARSHardeningRulesCalls(arsARSHardeningRulesLogCalls(t, f), "sudo")
 			if row.wantSudo {
-				if len(sudoCalls) != 1 {
-					t.Fatalf("sudo calls %v, want one", sudoCalls)
+				if len(sudoCalls) != 2 {
+					t.Fatalf("sudo calls %v, want two", sudoCalls)
 				}
-				if !strings.Contains(strings.Join(sudoCalls[0], " "), "sudo -n true") {
-					t.Fatalf("sudo probe call %v", sudoCalls[0])
+				wantOuter := []string{
+					"sudo", "-u", "ds", "-H", "sh", "-lc", "sudo -n true >/dev/null 2>&1",
+				}
+				wantInner := []string{"sudo", "-n", "true"}
+				if !reflect.DeepEqual(sudoCalls[0], wantOuter) {
+					t.Fatalf("sudo outer call %v, want %v", sudoCalls[0], wantOuter)
+				}
+				if !reflect.DeepEqual(sudoCalls[1], wantInner) {
+					t.Fatalf("sudo inner call %v, want %v", sudoCalls[1], wantInner)
 				}
 			} else if len(sudoCalls) != 0 {
 				t.Fatalf("unexpected sudo calls %v", sudoCalls)
@@ -2801,6 +2868,14 @@ func TestRemoteAlphaARSHardeningRulesWriteSummaryMapsAllFieldsAndClaims(t *testi
 	if err != nil {
 		t.Fatalf("write summary: %v", err)
 	}
+	wantRaw, err := json.MarshalIndent(summary, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal summary for raw bytes: %v", err)
+	}
+	wantRaw = append(wantRaw, '\n')
+	if !bytes.Equal(raw, wantRaw) {
+		t.Fatalf("summary raw bytes differ:\n got: %q\nwant: %q", raw, wantRaw)
+	}
 	checkedAt, ok := summary["checked_at"].(string)
 	if !ok || !strings.HasSuffix(checkedAt, "Z") {
 		t.Fatalf("checked_at %v is not UTC Z", summary["checked_at"])
@@ -2912,6 +2987,24 @@ func TestRemoteAlphaARSHardeningRulesWriteSummaryMapsAllFieldsAndClaims(t *testi
 		t.Fatalf("write summary with good ags posture: %v", err)
 	}
 	assertJSONPathEquals(t, summary, "preserved_remote_path.ags_posture_preserved", true)
+
+	for _, tc := range []struct {
+		name    string
+		active  bool
+		enabled bool
+	}{
+		{"inactive but enabled", false, true},
+		{"active but disabled", true, false},
+	} {
+		inputs.arsMeta["active"] = tc.active
+		inputs.arsMeta["enabled"] = tc.enabled
+		summary, _, err = runARSHardeningRulesWriteSummary(t, inputs)
+		if err != nil {
+			t.Fatalf("%s: write summary: %v", tc.name, err)
+		}
+		assertJSONPathEquals(t, summary, "service.active", tc.active)
+		assertJSONPathEquals(t, summary, "service.enabled", tc.enabled)
+	}
 }
 
 func TestRemoteAlphaARSHardeningRulesWriteDropInUsesServiceAccountAndMode(t *testing.T) {
@@ -2960,7 +3053,15 @@ func TestRemoteAlphaARSHardeningRulesVerifyRuntimePathsRefusesMissingPaths(t *te
 	}
 	labels := []string{
 		"binary_path",
+		"config_path",
+		"tls.cert_file",
+		"tls.key_file",
+		"tls.client_ca_file",
+		"storage.root_dir",
+		"storage.index_file",
 		"ags.config_path",
+		"ca_cert",
+		"operator_cert",
 		"operator_key",
 	}
 	for _, label := range labels {
@@ -4740,6 +4841,16 @@ func TestRemoteAlphaARSHardeningRulesServiceMetaReadsAllSystemctlProperties(t *t
 	assertJSONPathEquals(t, meta, "fragment_path", f.unitPath)
 	assertJSONPathEquals(t, meta, "exec_start", arsARSHardeningRulesDefaultExecStart(f.arsBinary, f.configPath))
 	assertJSONPathEquals(t, meta, "sub_state", "running")
+	wantCalls := [][]string{
+		{
+			"systemctl", "show", "ars.service", "-p", "User", "-p", "Group", "-p", "ExecStart",
+			"-p", "FragmentPath", "-p", "ActiveState", "-p", "SubState",
+		},
+		{"systemctl", "is-enabled", "--quiet", "ars.service"},
+	}
+	if calls := arsARSHardeningRulesLogCalls(t, f); !reflect.DeepEqual(calls, wantCalls) {
+		t.Fatalf("systemctl calls %v, want %v", calls, wantCalls)
+	}
 }
 
 func TestRemoteAlphaARSHardeningRulesUnknownGroupStopsAndKeepsOldFiles(t *testing.T) {
@@ -4894,4 +5005,47 @@ func TestRemoteAlphaARSHardeningRulesLockRefusalChangesNothing(t *testing.T) {
 	calls := arsARSHardeningRulesLogCalls(t, f)
 	requireARSHardeningRulesNoCalls(t, calls, "systemctl", "getent", "groupadd", "useradd", "chown", "chmod", "curl", "stat")
 	arsARSHardeningRulesRequireEmptyDir(t, f.runTmpDir)
+}
+
+func TestRemoteAlphaARSHardeningRulesDSNotInDockerGroup(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		groups   string
+		exitCode int
+		want     string
+	}{
+		{"not in docker group", "ds adm wheel", 0, "true"},
+		{"in docker group", "ds docker", 0, "false"},
+		{"docker prefix is not docker", "ds dockerish", 0, "true"},
+		{"id failure is unknown", "", 1, "unknown"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			fakeBin := filepath.Join(tmpDir, "bin")
+			arsARSHardeningRulesMustMkdir(t, fakeBin, 0o755)
+			logPath := filepath.Join(tmpDir, "id.log")
+			writeExecutable(t, fakeBin, "id", fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+if [ %d -ne 0 ]; then
+  exit %d
+fi
+printf '%%s\n' %q
+`, logPath, tc.exitCode, tc.exitCode, tc.groups))
+			output, err := runSourcedARSHardeningHelper(t, arsARSHardeningRulesEnvWithPath(fakeBin),
+				"remote_alpha_ars_hardening_ds_not_in_docker_group\n")
+			if err != nil {
+				t.Fatalf("helper failed: %v\n%s", err, output)
+			}
+			if got := strings.TrimSpace(string(output)); got != tc.want {
+				t.Fatalf("output %q, want %q", got, tc.want)
+			}
+			if got := strings.TrimSpace(arsARSHardeningRulesMustRead(t, logPath)); got != "-nG ds" {
+				t.Fatalf("id call %q, want %q", got, "-nG ds")
+			}
+		})
+	}
 }
