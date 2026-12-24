@@ -26,7 +26,7 @@ var namedWorkloadIdentitiesText = []string{
 	"| WI-3e | The ES side: configuration, grants, the values a run gets, and the helper's check (section 6) | Together with WI-3f |",
 	"| WI-3f | The cut-off of one named workload, with its tests and runbook (section 7) | Audit, red-team and the merge gate, over WI-3d to WI-3f as a whole |",
 	"| WI-3g | Named identities on the Remote Supported Host Alpha box | A box run with scripted rollback, and the rehearsal of the cut-off |",
-	"After WI-3b no run uses SPIRE or Vault, so a host that runs ES needs neither.",
+	"After WI-3b no run uses SPIRE or Vault, so a host that runs ES needs no SPIRE. Vault stays, for the secrets of the services themselves (section 5).",
 	"WI-3b does not open the network to code the owner does not trust. A run that can reach Vault can send it the requests that need no login, and named identities are not there yet. So the rule stays that no such code gets a lane that reaches Vault before WI-3f has landed, unless the owner decides otherwise. An ES that has a runtime profile for agents keeps refusing to start when a grant gives that profile such a lane, and WI-3b does not remove that refusal.",
 	"This page recommends that WI-3c to WI-3g wait until a run needs a secret inside the run. The owner has not decided it. A key for a service on the network does not count: it belongs in a service outside the run, which adds the key to the run's requests, because a run cannot leak a key it never holds. What remains is a secret the run itself has to work with.",
 	"Nothing can use a named identity by accident in the meantime. ES refuses to start when its configuration names one (the grants contract). WI-3d, WI-3e and WI-3f reach `trunk_dev` together, so that ES never accepts a name that the owner could not cut off.",
@@ -70,6 +70,10 @@ var namedWorkloadIdentitiesText = []string{
 	"### Accounts",
 	"The SPIRE server and the SPIRE agent run under two accounts. The helper of a run talks to the agent, while the server holds the keys that sign every identity.",
 	"## 5. Vault",
+	"### The services' Vault comes first",
+	"The owner has decided that Vault stays, that the secrets of ES's services move from files into it, and that the services reach it through one interface, so that another store can take its place. That is work of its own, and it comes before WI-3c to WI-3g. It sets Vault up from empty.",
+	"It gives a run nothing. After WI-3b no run can log in to Vault, and the services' Vault is to listen on the host's loopback address only, which no run reaches.",
+	"So WI-3d starts with one more decision: whether the runs with an identity share that Vault, which would then have to listen where a lane can reach it, or get a Vault of their own. This page recommends a Vault of their own. Then a mistake in the role or policy of a run cannot give away a secret of a service, and the services' Vault stays out of the reach of every run. The owner has not decided it. In the rest of this page, \"Vault\" is the one that runs log in to.",
 	"### Following SPIRE's signing keys",
 	"SPIRE replaces its signing keys regularly and on its own. The setup scripts write a copy of them to Vault once, so logins stop working after the next change. Instead, Vault gets the address of a key publisher and fetches the current keys itself.",
 	"- The key publisher is SPIRE's own OIDC Discovery Provider. It listens on the host's loopback address, runs under its own account and gets the keys from the SPIRE agent.",
@@ -79,15 +83,16 @@ var namedWorkloadIdentitiesText = []string{
 	"- Vault keeps a key it has fetched until it fetches again. It fetches when a login names a key it does not know. So to withdraw a stolen signing key, the owner's script revokes it in SPIRE, waits until the publisher no longer offers it, and then makes one login that names an unknown key. That login fails, and the stolen key stops working.",
 	"### Who may change Vault",
 	"Vault's first root token is revoked at the end of the first setup. After that there are two ways in, one for adding and one for taking away.",
-	"**Adding takes the owner's unseal key.** To add a name, or to enter or change a secret, the owner runs the setup script and types the unseal key and the secret. The script makes a root token from the key, uses it for this one run and revokes it at the end. The script that sets up the shared role today can already do this (`.docs/system_overview/remote_supported_host_alpha.md`, \"Bootstrap authority\"). It leaves with WI-3b, and WI-3d brings that part back. So nothing stored on the host can add a name or write a secret.",
-	"**Cutting off does not.** An emergency must not wait for the key. The first setup therefore creates one more Vault role, `cut-off-workload-identities`. Root on the SPIRE host asks the SPIRE server for a token of one minute for `spiffe://execution.internal/setup/cut-off` and logs in with it.",
+	"**Adding takes the owner's unseal key.** To add a name, or to enter or change a secret, the owner runs the setup script and types the unseal key and the secret. The script makes a root token from the key, uses it for this one run and revokes it at the end. The script that sets up the shared role today can already do this (`.docs/system_overview/remote_supported_host_alpha.md`, \"Bootstrap authority\"). It leaves with WI-3b, and the setup script of the services' Vault does it anew. So nothing stored on the host can add a name or write a secret.",
+	"**Cutting off does not.** An emergency must not wait for the key. The setup of WI-3d therefore creates one more Vault role, `cut-off-workload-identities`. Root on the SPIRE host asks the SPIRE server for a token of one minute for `spiffe://execution.internal/setup/cut-off` and logs in with it.",
 	"- The login is good for five minutes, only from the host itself, and only for the audience `vault-cut-off`.",
 	"- It may list the names of all roles and policies, and delete those whose names start with `workload-`. It may do nothing else: it cannot read or write a secret, a role or a policy, make another token, or change how Vault checks logins. The role leaves out Vault's `default` policy, which a login gets unless its role says otherwise. The check for leftovers uses it too.",
 	"- Whoever misuses it can cut off every name, which stops the runs that need one and gives away nothing. The owner then adds names again with the unseal key.",
 	"- There is no password or token to keep for it: the right to log in is the right to use the SPIRE server's own socket, which WI-3b leaves to root and the SPIRE server's own account. That socket matters more than this role: whoever may use it can ask for the identity of any registered name and read that name's secrets. So can whoever reads the file in which the SPIRE server keeps its signing keys, because they can sign such an identity themselves. The same goes for the SPIRE agent's own key and for the key of the publisher's certificate. The socket and these three key files stay closed to every account but root and the one that uses them, and tests check all four.",
 	"The two new SPIFFE IDs, this one and the key publisher's `spiffe://execution.internal/jwks`, are not callers. The key publisher's entry carries no label, so any process of its account can get its ID. Tests check that no service accepts either ID, and that Vault accepts only the first, for the role above.",
-	"### Vault or OpenBao",
-	"OpenBao is the open-source continuation of Vault. Everything in this section and in section 7 works on both, with one known difference. Neither makes a root token from the unseal key unless a setting allows it. Vault takes that setting up while it runs. OpenBao takes it up only when it restarts, and then the owner has to unseal it as well. The choice is the owner's, and it is best made before WI-3g, because that step sets Vault up from empty.",
+	"### Another store in Vault's place",
+	"The interface of the services does not cover this page. A run logs in to Vault itself, and names are added and cut off with Vault's own requests. So a store that is to replace Vault here has to answer the same requests.",
+	"OpenBao, the open-source continuation of Vault, does. Everything in this section and in section 7 works on both, with one known difference. Neither makes a root token from the unseal key unless a setting allows it. Vault takes that setting up while it runs. OpenBao takes it up only when it restarts, and then the owner has to unseal it as well.",
 	"## 6. ES",
 	"- **Admission.** Steps 4 and 5 of the evaluation in the grants contract land as they are written there.",
 	"- **One value.** Admission yields a name or nothing. Realization turns a name into one value that holds the SPIFFE ID, the container label, the Vault role and the environment. A run has the whole value or none of it, so no run can have half an identity.",
@@ -109,14 +114,14 @@ var namedWorkloadIdentitiesText = []string{
 	"| When | What | Why |",
 	"| --- | --- | --- |",
 	"| WI-3b | Nothing | It changes neither Vault nor SPIRE's keys |",
-	"| Before WI-3g | Choose between Vault and OpenBao | A setup from empty is the moment at which changing costs least |",
-	"| WI-3g | Run the setup on the box once, enter the secrets of the named workloads, and keep the new unseal key | The setup starts SPIRE and Vault from empty, so the old unseal key is not needed. Vault's first root token exists only during the setup, which revokes it at the end |",
-	"| Each restart of Vault | Enter the unseal key | Vault starts sealed. Until then runs with an identity fail, and all others go on |",
+	"| The services' Vault, before WI-3c | Run its setup on the box once, and keep the new unseal key | The setup starts Vault from empty, so the old unseal key is not needed. Vault's first root token exists only during the setup, which revokes it at the end |",
+	"| Start of WI-3d | Choose whether runs with an identity share the services' Vault or get one of their own | A Vault of their own keeps the secrets of the services out of the reach of runs (section 5) |",
+	"| WI-3g | Run the setup of named identities on the box once, and enter the secrets of the named workloads | The setup starts SPIRE from empty. Writing to Vault takes the unseal key. If the runs get a Vault of their own, this step sets it up, and its unseal key is one more to keep |",
+	"| Each restart of Vault | Enter the unseal key | Vault starts sealed. Until then runs with an identity fail |",
 	"| Adding a name, or entering or changing a secret | Run the setup script, and enter the unseal key and the secret | Nothing else may write to Vault (section 5) |",
 	"| Cutting off a name, or a change of SPIRE's keys | No unseal key | The cut-off login and the key publisher cover it |",
 	"| The unseal key is lost | Set Vault up from empty and enter every secret again | Vault goes on until its next restart and then stays sealed. Until then names can be cut off, but none can be added |",
 	"Changing an existing Vault instead would take its unseal key once. Starting from empty is better: after WI-3b no run needs anything that an older Vault holds, and SPIRE does not have to go through every version between the old one and the new one.",
-	"It follows that Vault need not be set up again before WI-3g. That is this page's recommendation. The owner has not decided it.",
 	"## 9. What was tried",
 	"These parts were run against real programs before they were written down: SPIRE 1.14.4 and 1.16.1, Vault 2.0.0, OpenBao 2.7.4 and Docker 29.10.1.",
 	"| Question | Result |",
@@ -147,7 +152,7 @@ var namedWorkloadIdentitiesText = []string{
 	"| A timer that copies SPIRE's keys to Vault | It needs a stored Vault token that may change how Vault checks every login |",
 	"## 12. Still open",
 	"- Which lane reaches Vault once `unrestricted` is gone (section 2). WI-3d to WI-3g need one.",
-	"- Whether ES's Vault scripts run unchanged on OpenBao. That is tried before the owner is asked to choose.",
+	"- Whether the runs with an identity share the services' Vault or get a Vault of their own (section 5).",
 	"- How a runtime other than Docker reports which run is asking.",
 }
 
@@ -195,4 +200,6 @@ const namedWorkloadIdentitiesRecord = "- WI-3 lands in steps, WI-3b to WI-3g (`.
 	"The first gives no identity to a run without a grant and removes the shared one. " +
 	"Until the others land, ES refuses a configuration that names an identity. " +
 	"The first step alone does not open a lane that reaches Vault to code the owner does not trust. " +
-	"The page recommends two waits, and the owner has decided neither: the other steps wait until a run needs a secret inside the run, and setting Vault up from empty waits for the last step."
+	"Vault stays: the owner has decided that the secrets of ES's services move from files into it, behind one interface. " +
+	"That work sets Vault up from empty and comes before the other steps. " +
+	"The page makes two recommendations that the owner has not decided: the other steps wait until a run needs a secret inside the run, and the runs with an identity then get a Vault of their own."
