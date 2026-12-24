@@ -837,6 +837,8 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusRefusesSecretLikeSummary(t *test
 		{"private key heading", "-----BEGIN RSA PRIVATE KEY-----"},
 		{"certificate heading", "-----BEGIN CERTIFICATE-----"},
 		{"vault token", "hvs.abcdefghijklmnopqrstuvwxyz"},
+		{"vault batch token", "hvb.abcdefghijklmnopqrstuvwxyz"},
+		{"older vault token", "s.abcdefghijklmnopqrstuvwxyz"},
 		{"jwt", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJtYWRlLXVwIn0.c2lnbmF0dXJlLW1hZGUtVXA"},
 	} {
 		row := row

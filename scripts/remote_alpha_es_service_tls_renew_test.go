@@ -782,7 +782,7 @@ func TestRemoteAlphaESServiceTLSRenewInternalRefusesMissingRenewCommands(t *test
 			f := setupRemoteAlphaESServiceTLSFixture(t, true)
 			specs := remoteAlphaESArtifactInstallSpecs(f)
 			old := remoteAlphaESReadOldFiles(t, specs)
-			bin := remoteAlphaCommandBin(t, "id", "python3", "openssl", "dirname", "mktemp")
+			bin := remoteAlphaCommandBin(t, "id", "python3", "openssl", "dirname", "mktemp", "rm")
 			for _, name := range []string{"install", "systemctl", "curl"} {
 				if name == missing {
 					continue
@@ -881,6 +881,8 @@ func TestRemoteAlphaESServiceTLSRenewInternalReportsStatusVerdicts(t *testing.T)
 	}{
 		{"private key heading", "-----BEGIN RSA PRIVATE KEY-----"},
 		{"vault token", "hvs.abcdefghijklmnopqrstuvwxyz"},
+		{"vault batch token", "hvb.abcdefghijklmnopqrstuvwxyz"},
+		{"older vault token", "s.abcdefghijklmnopqrstuvwxyz"},
 		{"jwt", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJtYWRlLXVwIn0.c2lnbmF0dXJlLW1hZGUtVXA"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
