@@ -2324,6 +2324,14 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 		}
 		turn("../../elsewhere/back")
 		h.run(t, "check").requireGood(t)
+		// systemd names a file behind the link by its real path.
+		h.write(t, "kept/more.conf", []byte("[Service]\nUMask=0027\n"))
+		h.run(t, "check").requireFailure(t, running+unread(h.path("kept/more.conf")))
+		h.systemctl(t, "daemon-reload")
+		h.configure(t).requireGood(t)
+		h.remove(t, "kept/more.conf")
+		h.systemctl(t, "daemon-reload")
+		h.configure(t).requireGood(t)
 		openToOthers(t, open)
 		everyAction(t, settingsFrom(looked, open))
 		if err := os.Chmod(open, 0o755); err != nil {
