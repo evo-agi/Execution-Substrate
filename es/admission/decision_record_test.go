@@ -26,6 +26,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/observability"
 )
@@ -888,7 +889,7 @@ func TestTheRecordedArtifactTypeIsAShortName(t *testing.T) {
 func TestTheLongestEntryFitsTheRecord(t *testing.T) {
 	f := newDecisionFixture(t)
 	longestID := "spiffe://" + strings.Repeat("i", 2048-len("spiffe://"))
-	facts := workloadGrantEvidenceFacts{publisherPrincipal: longestID, signerKeyID: strings.Repeat("k", esconfig.MaxWorkloadGrantMatchValueBytes)}
+	facts := workloadGrantEvidenceFacts{publisherPrincipal: longestID, signerKeyID: longestSignerKeyID(t)}
 	judge := func(d *decision) {
 		d.evidenceRead(labeledDigest("e1"))
 		d.evidenceVerified(strings.Repeat("t", 128), facts, true)
@@ -919,6 +920,30 @@ func TestTheLongestEntryFitsTheRecord(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// longestSignerKeyID is a signer key ID of 256 bytes, the most that es/config
+// lets a workload grant name.
+func longestSignerKeyID(t *testing.T) string {
+	t.Helper()
+	validate := func(keyID string) error {
+		return esconfig.WorkloadGrantsConfig{Rules: []esconfig.WorkloadGrantRuleConfig{{
+			ID:                 "longest",
+			PublisherPrincipal: "spiffe://" + callerauth.TrustDomain + "/operator/local",
+			CallerPrincipal:    "spiffe://" + callerauth.TrustDomain + "/operator/local",
+			SignerKeyID:        keyID,
+			ArtifactType:       "static-script",
+			RuntimeProfile:     esconfig.WorkloadGrantRuntimeProfileDefault,
+		}}}.Validate("grants")
+	}
+	longest := strings.Repeat("k", 256)
+	if err := validate(longest); err != nil {
+		t.Fatalf("control: a grant with a signer key ID of %d bytes: %v", len(longest), err)
+	}
+	if validate(longest+"k") == nil {
+		t.Fatalf("control: a grant can name a signer key ID longer than %d bytes", len(longest))
+	}
+	return longest
 }
 
 // NewService opens the record in the installation database and names the
