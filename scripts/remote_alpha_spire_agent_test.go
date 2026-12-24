@@ -362,6 +362,9 @@ if len(args) == 3 and args[0] in ("enable", "disable") and args[1] == "--now":
         os.rename(*cfg[unit]["leaves"])
     if cfg[unit].get("stops"):
         stop(cfg[unit]["stops"])
+    if cfg[unit].get("restarts"):
+        stop(cfg[unit]["restarts"])
+        start(cfg[unit]["restarts"])
     sys.exit(rc)
 cmd, unit = args[0], args[1]
 if unit not in cfg:

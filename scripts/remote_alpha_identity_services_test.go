@@ -1126,6 +1126,18 @@ func TestRemoteAlphaIdentityServicesWaitForAJobOfVaultOrES(t *testing.T) {
 		}
 	}
 	b.expectVaultUntouched()
+	// A unit that did not run has nothing to lose, and says nothing about the
+	// other one.
+	b.write(filepath.Join(b.stateDir, "vault.service.job"), "7", 0o644)
+	b.ctl("stop", "es.service")
+	b.services("off", "--apply").expect(t, 1, "failed")
+	b.ctl("stop", "vault.service")
+	b.write(filepath.Join(b.stateDir, "vault.service.job"), "7", 0o644)
+	off := b.services("off", "--apply")
+	off.expect(t, 0, "off")
+	if detail := off.check("vault.service")["detail"]; detail != "was not running before" {
+		t.Errorf("off says of a stopped Vault: %v", detail)
+	}
 }
 
 // Starting a unit stops every running unit that it conflicts with, whichever
@@ -1167,11 +1179,15 @@ func TestRemoteAlphaIdentityServicesOnStopsNoOtherUnit(t *testing.T) {
 	b.expectVaultUntouched()
 }
 
-// A third unit can stop Vault or ES when one of the services starts.
+// A third unit can stop or restart Vault or ES when one of the services starts.
 func TestRemoteAlphaIdentityServicesOnSparesES(t *testing.T) {
 	needsIdentityServicesHost(t)
-	for _, name := range []string{"vault", "es"} {
-		unit := name + ".service"
+	for name, does := range map[string][2]string{
+		"vault":         {"stops", "vault.service"},
+		"es":            {"stops", "es.service"},
+		"vault restart": {"restarts", "vault.service"},
+	} {
+		unit := does[1]
 		t.Run(name, func(t *testing.T) {
 			b := newIdentityServicesBox(t)
 			// Only the timer is off, so on needs no more of SPIRE than the
@@ -1192,7 +1208,7 @@ func TestRemoteAlphaIdentityServicesOnSparesES(t *testing.T) {
 			if err := os.Chmod(b.serverSock, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			b.unit(identityServicesTimer, map[string]any{"timer": true, "requires": []string{}, "stops": unit})
+			b.unit(identityServicesTimer, map[string]any{"timer": true, "requires": []string{}, does[0]: unit})
 			on := b.services("on", "--apply")
 			on.expect(t, 1, "failed")
 			if message := identityServicesMessage(on); message != unit+" stopped or restarted during these steps; look at it with systemctl status "+unit {
