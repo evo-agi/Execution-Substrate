@@ -311,7 +311,12 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 		// These three say nothing about the next entry: the first two are about
 		// this one, and CheckDecisionRecord looks for the third itself.
 		if !errors.Is(err, ErrCallerRoomUsed) && !errors.Is(err, ErrDecisionTooLong) && !errors.Is(err, ErrRecordFull) {
-			s.decisionFailure = err
+			// SQLite undoes a refused write when the next transaction begins, and a
+			// disk without room can refuse that too, with an error of another kind.
+			// The room stays the reason, so that CheckDecisionRecord tries the disk.
+			if !errors.Is(s.decisionFailure, errWriteRefused) || errors.Is(err, ErrCommitUnknown) {
+				s.decisionFailure = err
+			}
 		}
 		return StoredDecision{}, DecisionRoom{}, err
 	}

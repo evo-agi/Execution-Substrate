@@ -894,26 +894,54 @@ type codeError int
 func (e codeError) Error() string { return fmt.Sprintf("result code %d", int(e)) }
 func (e codeError) Code() int     { return int(e) }
 
-// failingCommits is the driver of a store whose commits undo their transaction
-// and fail with *fail while that is set.
-type failingCommits struct {
+// failures are the errors that a failingStore gives in place of a step of a
+// transaction, while they are set.
+type failures struct {
+	begin, insert, commit error
+}
+
+// failingStore opens the record in a fresh folder over a driver that fails as
+// the failures say.
+func failingStore(t *testing.T) (*sqliteStore, *failures) {
+	t.Helper()
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	fail := &failures{}
+	db := sql.OpenDB(failingDriver{filepath.Join(dir, FileName), fail})
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &sqliteStore{dir: dir, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.verify(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return store, fail
+}
+
+type failingDriver struct {
 	path string
-	fail *error
+	fail *failures
 }
 
-func (c failingCommits) Connect(context.Context) (driver.Conn, error) {
-	conn, err := c.Driver().Open(dsn(c.path))
-	return failingConn{conn, c.fail}, err
+func (d failingDriver) Connect(context.Context) (driver.Conn, error) {
+	conn, err := d.Driver().Open(dsn(d.path))
+	return failingConn{conn, d.fail}, err
 }
 
-func (c failingCommits) Driver() driver.Driver { return &sqlite.Driver{} }
+func (d failingDriver) Driver() driver.Driver { return &sqlite.Driver{} }
 
 type failingConn struct {
 	driver.Conn
-	fail *error
+	fail *failures
 }
 
 func (c failingConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if query == appendDecisionSQL && c.fail.insert != nil {
+		return nil, c.fail.insert
+	}
 	return c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
 }
 
@@ -922,20 +950,24 @@ func (c failingConn) QueryContext(ctx context.Context, query string, args []driv
 }
 
 func (c failingConn) BeginTx(ctx context.Context, options driver.TxOptions) (driver.Tx, error) {
+	if c.fail.begin != nil {
+		return nil, c.fail.begin
+	}
 	tx, err := c.Conn.(driver.ConnBeginTx).BeginTx(ctx, options)
 	return failingTx{tx, c.fail}, err
 }
 
 type failingTx struct {
 	driver.Tx
-	fail *error
+	fail *failures
 }
 
+// Commit undoes the transaction when it is to fail.
 func (t failingTx) Commit() error {
-	if *t.fail == nil {
+	if t.fail.commit == nil {
 		return t.Tx.Commit()
 	}
-	return errors.Join(*t.fail, t.Tx.Rollback())
+	return errors.Join(t.fail.commit, t.Tx.Rollback())
 }
 
 // A commit for which the disk had no room stored nothing, and the record takes
@@ -959,28 +991,16 @@ func TestOnlyACommitWithoutRoomLetsTheRecordGoOn(t *testing.T) {
 		{"an error with no code", errors.New("database or disk is full (13)"), false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			dir := newFolder(t)
-			initAt(t, dir, 0)
-			var fail error
-			db := sql.OpenDB(failingCommits{filepath.Join(dir, FileName), &fail})
-			conn, err := db.Conn(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			store := &sqliteStore{dir: dir, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
-			t.Cleanup(func() { _ = store.Close() })
-			if err := store.verify(ctx); err != nil {
-				t.Fatal(err)
-			}
+			store, fail := failingStore(t)
 			appendTo(t, store, refused("before"))
-			fail = test.fails
+			fail.commit = test.fails
 			for range 2 {
-				_, _, err = store.AppendDecision(ctx, refused("lost"))
+				_, _, err := store.AppendDecision(ctx, refused("lost"))
 				if err == nil || errors.Is(err, ErrCommitUnknown) == test.goesOn || errors.Is(err, ErrUnavailable) != test.goesOn {
 					t.Fatalf("an append whose commit failed: %v", err)
 				}
 			}
-			fail = nil
+			fail.commit = nil
 			if !test.goesOn {
 				if _, _, err := store.AppendDecision(ctx, refused("later")); !errors.Is(err, ErrCommitUnknown) {
 					t.Fatalf("an append after the failed commit: %v", err)
@@ -1001,9 +1021,120 @@ func TestOnlyACommitWithoutRoomLetsTheRecordGoOn(t *testing.T) {
 	}
 }
 
-// The same with a write that the operating system refuses at a commit: here
-// for a limit on the size of a file, which SQLite reports as it reports a
-// used-up quota. While the limit holds, the record takes no entry and
+// The disk can refuse a write before the commit too, that of a page to the
+// journal. The record then takes entries again once there is room, before any
+// request comes.
+func TestAWriteRefusedBeforeTheCommitLetsTheRecordGoOn(t *testing.T) {
+	for _, code := range []codeError{sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR_WRITE} {
+		store, fail := failingStore(t)
+		fail.insert = code
+		if _, _, err := store.AppendDecision(context.Background(), refused("lost")); !errors.Is(err, errWriteRefused) || !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("an append with %v: %v", code, err)
+		}
+		fail.insert = nil
+		requireTakesEntries(t, store)
+	}
+}
+
+// SQLite undoes a refused write when the next transaction begins. For that it
+// cuts the file, and btrfs with a used-up quota refuses the cut as well. The
+// record still takes entries again once there is room, before any request
+// comes. A commit of unknown outcome stops it all the same.
+func TestAFailureAfterARefusedWriteDoesNotHideIt(t *testing.T) {
+	ctx := context.Background()
+	store, fail := failingStore(t)
+	fail.commit = codeError(sqlite3.SQLITE_IOERR_WRITE)
+	if _, _, err := store.AppendDecision(ctx, refused("lost")); !errors.Is(err, errWriteRefused) {
+		t.Fatalf("an append while the disk takes no write: %v", err)
+	}
+	fail.begin = codeError(sqlite3.SQLITE_IOERR_TRUNCATE)
+	for range 2 {
+		if _, _, err := store.AppendDecision(ctx, refused("lost")); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("an append while the disk takes no cut: %v", err)
+		}
+	}
+	*fail = failures{}
+	requireTakesEntries(t, store)
+	appendTo(t, store, refused("later"))
+
+	fail.commit = codeError(sqlite3.SQLITE_FULL)
+	if _, _, err := store.AppendDecision(ctx, refused("lost")); !errors.Is(err, errWriteRefused) {
+		t.Fatalf("an append while the disk is full: %v", err)
+	}
+	fail.commit = codeError(sqlite3.SQLITE_IOERR_FSYNC)
+	if _, _, err := store.AppendDecision(ctx, refused("lost")); !errors.Is(err, ErrCommitUnknown) {
+		t.Fatalf("an append whose sync fails: %v", err)
+	}
+	fail.commit = nil
+	if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrCommitUnknown) {
+		t.Fatalf("a check after a failed sync: %v", err)
+	}
+}
+
+// Another failure than a refused write is not hidden by an earlier one that is
+// over, and hides no later one.
+func TestAFailureAfterTheRoomCameBackIsItsOwn(t *testing.T) {
+	ctx := context.Background()
+	store, fail := failingStore(t)
+	fail.insert = codeError(sqlite3.SQLITE_FULL)
+	if _, _, err := store.AppendDecision(ctx, refused("lost")); !errors.Is(err, errWriteRefused) {
+		t.Fatalf("an append while the disk is full: %v", err)
+	}
+	fail.insert = codeError(sqlite3.SQLITE_IOERR_READ)
+	requireTakesEntries(t, store)
+	_, _, failure := store.AppendDecision(ctx, refused("lost"))
+	if err := store.CheckDecisionRecord(ctx); err == nil || failure == nil || err.Error() != failure.Error() {
+		t.Fatalf("a check after a failed read: %v, want %v", err, failure)
+	}
+	fail.insert = codeError(sqlite3.SQLITE_FULL)
+	if _, _, err := store.AppendDecision(ctx, refused("lost")); !errors.Is(err, errWriteRefused) {
+		t.Fatalf("an append while the disk is full again: %v", err)
+	}
+	fail.insert = nil
+	requireTakesEntries(t, store)
+}
+
+// Without a folder that takes a new file the try fails, and so does one with
+// less room than the longest entry and what goes with it need.
+func TestTheTryNeedsAFileAndTheRoomOfAnEntry(t *testing.T) {
+	ctx := context.Background()
+	store, _ := failingStore(t)
+	store.decisionFailure = errWriteRefused
+	lift := limitFileSize(t, 2*MaxDecisionBytes-1)
+	err := store.CheckDecisionRecord(ctx)
+	lift()
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a check with one byte too little room: %v", err)
+	}
+	dir := store.dir
+	store.dir = filepath.Join(dir, "missing")
+	if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a check without a folder: %v", err)
+	}
+	store.dir = dir
+	limitFileSize(t, 2*MaxDecisionBytes)
+	requireTakesEntries(t, store)
+}
+
+// A raise of a floor keeps the older rule: whatever fails its commit leaves the
+// outcome unknown, a refused write too.
+func TestARefusedCommitOfARaiseIsOfUnknownOutcome(t *testing.T) {
+	ctx := context.Background()
+	store, fail := failingStore(t)
+	floor, err := store.Floor(ctx, FloorTrustSequence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []codeError{sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR_WRITE} {
+		fail.commit = code
+		if _, err := store.RaiseFloor(ctx, FloorTrustSequence, floor.Revision, floor.Value+1, [32]byte{1}); !errors.Is(err, ErrCommitUnknown) {
+			t.Fatalf("a raise whose commit fails with %v: %v", code, err)
+		}
+	}
+}
+
+// A real write that the operating system refuses at a commit, here for a limit
+// on the size of a file, which SQLite reports as it reports a used-up quota. While the limit holds, the record takes no entry and
 // CheckDecisionRecord says so. Once it is gone, both go on, on the open
 // database, and nothing of the try stays in the folder.
 func TestTheRecordGoesOnOnceTheDiskTakesWritesAgain(t *testing.T) {

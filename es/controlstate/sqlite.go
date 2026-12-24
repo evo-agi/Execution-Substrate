@@ -199,9 +199,10 @@ type sqliteStore struct {
 	db     *sql.DB
 	conn   *sql.Conn
 	closed bool
-	// decisionFailure is why the record did not take the newest entry it was
-	// given, for a reason that also stops the next one: nil once it takes one.
-	// After ErrCommitUnknown it takes none (AppendDecision).
+	// decisionFailure is why the record did not take an entry, for a reason that
+	// also stops the next one: nil once it takes one, or once CheckDecisionRecord
+	// sees that a disk which refused a write takes one again. After
+	// ErrCommitUnknown it takes none (AppendDecision).
 	decisionFailure error
 	// entriesOf says how many entries of the record each caller has. The table
 	// is what counts: Open reads it, and each stored entry and trim follows.

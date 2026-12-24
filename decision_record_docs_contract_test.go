@@ -122,7 +122,8 @@ var decisionRecordContract = []string{
 	"- `GET /health` answers `\"ready\": false`, with `\"decision_record\": " +
 		"\"unavailable\"` under `readiness`, while the record takes no entry from any caller: after a write of unknown outcome, when the record is full, and after an entry that ES could not store, until it has stored one again. " +
 		"When the disk had no room for that entry, ES is ready again as soon as there is room: to see that, each `GET /health` until then writes a file of 64 KiB to `state.dir`, syncs it and removes it. " +
-		"ES notices a disk without room at the first entry it cannot store, not before.",
+		"That file is not the database, so `GET /health` does not see a limit that stops only the database from growing, such as a limit on the size of a file for the ES process: " +
+		"ES is then ready while it refuses every request. ES notices a disk without room at the first entry it cannot store, not before.",
 	"- A caller that leaves before the answer does not keep its request out of the record.",
 	"### Showing a decision to others",
 	"- An entry is private: it names callers, publishers and artifacts. ES signs none and sends none anywhere. " +
@@ -253,7 +254,7 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 		"- No ES-owned checkpoint or terminal decision persistence: the record of admission decisions (section 14) says what ES admitted and refused, not how a run ended",
 	)
 	assertContainsAll(t, "lock inventory", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
-		"| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, `decisionFailure error`, why the record of admission decisions did not take the newest entry, which stops further entries after one of unknown outcome, and `entriesOf map[string]int64`, how many entries of that record each caller has | `sqliteStore.Close`; "+
+		"| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, `decisionFailure error`, why the record of admission decisions did not take an entry, which stops further entries after one of unknown outcome, and `entriesOf map[string]int64`, how many entries of that record each caller has | `sqliteStore.Close`; "+
 			"`sqliteStore.AppendDecision`, which writes `decisionFailure` and `entriesOf`; `sqliteStore.CheckDecisionRecord`, which writes `decisionFailure`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AddOwnerPolicy`, `sqliteStore.OwnerPolicyRevisions`, `sqliteStore.AppendDecision`, `sqliteStore.CheckDecisionRecord`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |",
 	)
 	assertContainsAll(t, "map beside a lock", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
