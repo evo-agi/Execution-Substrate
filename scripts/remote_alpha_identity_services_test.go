@@ -1669,15 +1669,18 @@ func TestRemoteAlphaIdentityServicesOffAndOnAgainstRealSPIRE(t *testing.T) {
 
 	// on checks SPIRE as a whole at its end.
 	b.setLayout("proc_dir", b.proc)
-	away := filepath.Join(b.root, "away")
-	spireProcess(t, away, 4242, "/usr/local/bin/spire-agent", "run")
-	b.unit(identityServicesTimer, map[string]any{"timer": true, "requires": []string{}, "leaves": []string{filepath.Join(away, "4242"), filepath.Join(b.proc, "4242")}})
+	there, away := filepath.Join(b.proc, "4242"), filepath.Join(b.root, "away")
+	spireProcess(t, b.proc, 4242, "/usr/local/bin/spire-agent", "run")
+	if err := os.Rename(there, away); err != nil {
+		t.Fatal(err)
+	}
+	b.unit(identityServicesTimer, map[string]any{"timer": true, "requires": []string{}, "leaves": []string{away, there}})
 	beside := b.services("on", "--apply")
 	beside.expect(t, 1, "failed")
 	if message := identityServicesMessage(beside); message != "SPIRE is not on after these steps: process 4242 runs spire-agent outside systemd's units; end it with sudo kill 4242" {
 		t.Errorf("with an agent that systemd does not know, on says %q", message)
 	}
-	if err := os.RemoveAll(filepath.Join(b.proc, "4242")); err != nil {
+	if err := os.RemoveAll(there); err != nil {
 		t.Fatal(err)
 	}
 	b.unit(identityServicesTimer, map[string]any{"timer": true, "requires": []string{}})
