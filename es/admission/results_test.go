@@ -990,10 +990,11 @@ func retainedResultReviewInventory(t *testing.T, path string) map[string]retaine
 
 func TestRetainedResultReviewRepeatedTerminalObservationsReuseAuthenticatedPair(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
-	custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+	custody, layout := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 	if err := custody.writeFile("run/result/summary.txt", []byte("first"), stableStageFileMode); err != nil {
 		t.Fatal(err)
 	}
+	writeRunEndRecord(t, layout, runEndRecordForTest(locator.RunID, "alloc-1", "0"))
 	if err := custody.close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1033,7 +1034,8 @@ func TestRetainedResultReviewRepeatedTerminalObservationsReuseAuthenticatedPair(
 			}
 		}
 		for observation := 0; observation < 2; observation++ {
-			if status, err := service.Status(testCallerContext(), locator.RunID); err != nil || !status.Terminal {
+			// Without the run's folder ES does not know that the run ended well.
+			if status, err := service.Status(testCallerContext(), locator.RunID); err != nil || status.Terminal != (phase == 0) {
 				t.Fatalf("repeat status: status=%+v err=%+v", status, err)
 			}
 			if logs, err := service.Logs(testCallerContext(), locator.RunID); err != nil || string(logs.Payload) != "synthetic logs\n" {
@@ -1744,6 +1746,8 @@ func TestResultRuntimeUnavailableErrorResponseExcludesCredentialSecurityFields(t
 
 func TestResultReturnsNotFoundForTerminalExecutionWithoutOutput(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
+	_, layout := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+	writeRunEndRecord(t, layout, runEndRecordForTest(locator.RunID, "alloc-1", "0"))
 	service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/job/exec-run-0123456789abcdef":

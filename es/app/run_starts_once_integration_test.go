@@ -2,10 +2,13 @@ package app_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +18,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"execution-substrate/es/internal/runend"
 )
 
 const (
@@ -162,65 +167,110 @@ func TestARunThatNomadStartsTooLateRunsNothing(t *testing.T) {
 	}
 }
 
-// When the Docker daemon dies, Nomad says that the task failed with exit code
-// 0, and never corrects it, while the container can run on. ES must not take
-// that for an end, nor the 0 for the workload's exit code.
-func TestARunWhoseContainerNomadLostOutOfSightIsNotOver(t *testing.T) {
-	proxy := startDockerProxy(t)
-	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{nomadDockerHost: "unix://" + proxy.path})
-	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
-echo `+workloadStartedLine+`
+// When Nomad or Docker lost sight of the run's container, Nomad says that the
+// task ended with exit code 0 and never corrects it, while the container can run
+// on. Nomad says that it failed when the Docker daemon died, and that it ended
+// well when Docker itself missed the end. When the daemon died as it started the
+// container, Nomad says that nothing ever ran. ES must not take any of these for
+// an end, nor the 0 for the workload's exit code. Only what the supervisor
+// recorded says how the run ended.
+func TestARunWhoseContainerWasLostOutOfSightIsNotOver(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		atStart    bool // lose the container as it starts, not while it runs
+		lose       func(proxy *dockerProxy)
+		wantFailed bool
+		wantEvents string // what Nomad says of the task's start and end
+	}{
+		{"the Docker daemon died", false, (*dockerProxy).cut, true, "Started, Terminated 0"},
+		{"Docker missed the end", false, (*dockerProxy).missTheEnd, false, "Started, Terminated 0"},
+		{"the Docker daemon died as it started the container", true, (*dockerProxy).cut, true, "Driver Failure"},
+	} {
+		// loseContainer returns the run and its container, which runs on although
+		// Nomad says otherwise.
+		loseContainer := func(t *testing.T) (stack *submitStack, runID string, container string) {
+			proxy := startDockerProxy(t)
+			if test.atStart {
+				proxy.onceStarted = test.lose
+			}
+			stack = startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{nomadDockerHost: "unix://" + proxy.path})
+			publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
+touch /execution/run/result/started
 while ! test -e /execution/run/result/end; do sleep 0.2; done
 echo failed > /execution/run/result/how
 exit 7
 `))
-	submitted := submitExecution(t, stack, 10, 128)
-	jobID := stack.nomad.waitForExecutionJob(t, submitted.RunID)
-	allocation := stack.nomad.waitForLatestAllocation(t, jobID)
-	t.Cleanup(func() { removeRunContainers(t, stack.nomad, jobID) })
-	stack.nomad.waitForAllocationLogsContaining(t, allocation.ID, workloadStartedLine, 20*time.Second)
+			runID = submitExecution(t, stack, 10, 128).RunID
+			jobID := stack.nomad.waitForExecutionJob(t, runID)
+			allocation := stack.nomad.waitForLatestAllocation(t, jobID)
+			t.Cleanup(func() { removeRunContainers(t, stack.nomad, jobID) })
+			waitForPath(t, filepath.Join(stack.rootDir, "es-stage", runID, "run", "result", "started"))
 
-	proxy.cut()
-	ended := waitUntilRunEnded(t, stack.nomad, jobID, 1)[0]
-	if task := ended.TaskStates["task"]; !task.Failed || task.exitCode() != 0 {
-		t.Fatalf("Nomad no longer says that the task failed with exit code 0: look again at how ES tells this case: %+v", task)
-	}
-	container := "task-" + allocation.ID
-	if state := containerState(t, container); state != "running 0" {
-		t.Fatalf("the workload's container is %q after Nomad lost Docker, want it to run on", state)
-	}
-	assertExecutionIsNotOver(t, stack, submitted.RunID)
-
-	resultDir := filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run", "result")
-	endWorkload := exec.Command("docker", "exec", container, "touch", "/execution/run/result/end")
-	if output, err := endWorkload.CombinedOutput(); err != nil {
-		t.Fatalf("tell the workload to end: %v output=%s", err, output)
-	}
-	for deadline := time.Now().Add(20 * time.Second); containerState(t, container) != "exited 7"; time.Sleep(200 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("the workload's container is %q, want it to end with 7", containerState(t, container))
+			if !test.atStart {
+				test.lose(proxy)
+			}
+			task := waitUntilRunEnded(t, stack.nomad, jobID, 1)[0].TaskStates["task"]
+			var events []string
+			for _, event := range task.Events {
+				switch event.Type {
+				case "Terminated":
+					events = append(events, "Terminated "+strconv.Itoa(event.ExitCode))
+				case "Started", "Driver Failure":
+					events = append(events, event.Type)
+				}
+			}
+			if said := strings.Join(events, ", "); task.Failed != test.wantFailed || said != test.wantEvents {
+				t.Fatalf("Nomad says failed=%v, %s, and no longer failed=%v, %s: look again at how ES tells this case: %+v", task.Failed, said, test.wantFailed, test.wantEvents, task)
+			}
+			container = "task-" + allocation.ID
+			if state := containerState(t, container); state != "running 0" {
+				t.Fatalf("the workload's container is %q after Nomad lost it, want it to run on", state)
+			}
+			assertExecutionIsNotOver(t, stack, runID)
+			return stack, runID, container
 		}
+
+		t.Run(test.name+" and the workload fails", func(t *testing.T) {
+			stack, runID, container := loseContainer(t)
+			endWorkload := exec.Command("docker", "exec", container, "touch", "/execution/run/result/end")
+			if output, err := endWorkload.CombinedOutput(); err != nil {
+				t.Fatalf("tell the workload to end: %v output=%s", err, output)
+			}
+			waitForContainerState(t, container, "exited 7")
+			if status := fetchExecutionStatus(t, stack, runID); !status.Terminal || status.ExitCode == nil || *status.ExitCode != 7 {
+				t.Fatalf("ES does not report the run as over with the workload's exit code 7: %+v", status)
+			}
+			entries := readResultBundleEntries(t, fetchExecutionResultBundle(t, stack, runID, "operator/local"))
+			if entries["how"] != "failed\n" {
+				t.Fatalf("the result is not the one that the workload ended with: %v", entries)
+			}
+		})
+		t.Run(test.name+" and the container is killed", func(t *testing.T) {
+			stack, runID, container := loseContainer(t)
+			if output, err := exec.Command("docker", "kill", container).CombinedOutput(); err != nil {
+				t.Fatalf("kill the container: %v output=%s", err, output)
+			}
+			waitForContainerState(t, container, "exited 137")
+			assertExecutionIsNotOver(t, stack, runID)
+		})
 	}
-	if how, err := os.ReadFile(filepath.Join(resultDir, "how")); err != nil || string(how) != "failed\n" {
-		t.Fatalf("the workload's result: %q %v", how, err)
-	}
-	assertExecutionIsNotOver(t, stack, submitted.RunID)
 }
 
 // Once a process of the run was killed for memory, Nomad gives the same answer
 // for a workload that ended with 0 and for one that it stopped itself, because
-// it lost Docker for a moment: failed, exit code 0, out of memory. ES must not
-// take that for an end with 0.
-func TestARunWithAProcessKilledForMemoryAndExitCode0IsNotOver(t *testing.T) {
+// it lost Docker for a moment: failed, exit code 0, out of memory. ES must tell
+// them apart.
+func TestARunWithAProcessKilledForMemoryHasTheExitCodeOfItsEnd(t *testing.T) {
 	const killedLine = "the child ended with 137"
 	for _, test := range []struct {
 		name      string
 		then      string // what the workload does after it lost a process
 		interrupt bool
+		wantExit  int
 	}{
 		// The pause lets Docker hear of the killed process before the end.
-		{"the workload ended with 0", "sleep 2\nexit 0\n", false},
-		{"Nomad lost Docker for a moment", "exec sleep 300\n", true},
+		{"the workload ended with 0", "sleep 2\necho well > /execution/run/result/how\nexit 0\n", false, 0},
+		{"Nomad lost Docker for a moment", "echo cut off > /execution/run/result/how\nexec sleep 300\n", true, 143},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			proxy := startDockerProxy(t)
@@ -244,8 +294,97 @@ func TestARunWithAProcessKilledForMemoryAndExitCode0IsNotOver(t *testing.T) {
 			if !task.Failed || task.exitCode() != 0 || !killedForMemory {
 				t.Fatalf("Nomad no longer says that the task failed with exit code 0 and out of memory: look again at how ES tells this case: %+v", task)
 			}
-			assertExecutionIsNotOver(t, stack, submitted.RunID)
+			status := fetchExecutionStatus(t, stack, submitted.RunID)
+			for deadline := time.Now().Add(20 * time.Second); !status.Terminal && time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+				// Nomad can report the end before the container it stops has ended.
+				status = fetchExecutionStatus(t, stack, submitted.RunID)
+			}
+			if !status.Terminal || status.ExitCode == nil || *status.ExitCode != test.wantExit {
+				t.Fatalf("ES does not report the run as over with exit code %d: %+v", test.wantExit, status)
+			}
 		})
+	}
+}
+
+// A stop can reach the supervisor at any moment, also after the workload ended
+// and before the end is recorded. Whatever the moment, the record must be there
+// once the container has ended, and say what the container says.
+func TestAStopNeverKeepsTheSupervisorFromRecordingTheEnd(t *testing.T) {
+	const files = 3000 // enough work after the workload's end to meet a signal
+	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{})
+	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
+echo `+workloadStartedLine+`
+i=0
+while test $i -lt `+strconv.Itoa(files)+`; do echo $i > /execution/run/result/$i; i=$((i+1)); done
+while ! test -e /execution/run/result/end; do :; done
+`))
+	for _, test := range []struct {
+		name string
+		// signalAt says when the stop comes, from what the run's folder shows.
+		signalAt func(runDir string) bool
+		wantExit int
+		// wantStderr is all that the supervisor says about it.
+		wantStderr string
+	}{
+		{"while the workload runs", func(string) bool { return true }, 143, "received terminated\n"},
+		{"after the workload ended", func(runDir string) bool {
+			info, err := os.Lstat(filepath.Join(runDir, "result"))
+			if err != nil {
+				return false
+			}
+			return int(info.Sys().(*syscall.Stat_t).Uid) == os.Getuid() // no longer the workload's
+		}, 0, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			submitted := submitExecution(t, stack, 60, 128)
+			jobID := stack.nomad.waitForExecutionJob(t, submitted.RunID)
+			t.Cleanup(func() { removeRunContainers(t, stack.nomad, jobID) })
+			first := stack.nomad.waitForLatestAllocation(t, jobID)
+			container := "task-" + first.ID
+			stack.nomad.waitForAllocationLogsContaining(t, first.ID, workloadStartedLine, 20*time.Second)
+			runDir := filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run")
+			waitForPath(t, filepath.Join(runDir, "result", strconv.Itoa(files-1)))
+			if test.wantExit == 0 {
+				if output, err := exec.Command("docker", "exec", container, "touch", "/execution/run/result/end").CombinedOutput(); err != nil {
+					t.Fatalf("tell the workload to end: %v output=%s", err, output)
+				}
+			}
+			for deadline := time.Now().Add(20 * time.Second); !test.signalAt(runDir); time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the moment for the stop never came")
+				}
+			}
+			if output, err := exec.Command("docker", "kill", "--signal", "TERM", container).CombinedOutput(); err != nil {
+				t.Fatalf("stop the container: %v output=%s", err, output)
+			}
+
+			task := waitUntilRunEnded(t, stack.nomad, jobID, 1)[0].TaskStates["task"]
+			content, err := os.ReadFile(filepath.Join(runDir, "platform", runend.FileName))
+			if err != nil {
+				t.Fatalf("the supervisor recorded no end: %v", err)
+			}
+			end, err := runend.Parse(content, submitted.RunID)
+			if want := (runend.End{AllocationID: first.ID, ExitCode: test.wantExit}); err != nil || end != want || task.exitCode() != test.wantExit {
+				t.Fatalf("the record says %+v, %v and Nomad says %d; want %+v", end, err, task.exitCode(), want)
+			}
+			if stderr := stack.nomad.allocStderrLogs(t, first.ID); stderr != test.wantStderr {
+				t.Fatalf("the supervisor said %q, want %q", stderr, test.wantStderr)
+			}
+			if status := fetchExecutionStatus(t, stack, submitted.RunID); !status.Terminal || status.ExitCode == nil || *status.ExitCode != test.wantExit {
+				t.Fatalf("ES does not report the run as over with exit code %d: %+v", test.wantExit, status)
+			}
+		})
+	}
+}
+
+func waitForPath(t *testing.T, path string) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Lstat(path); err == nil {
+			return
+		} else if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -274,6 +413,16 @@ func containerState(t *testing.T, container string) string {
 	return strings.TrimSpace(string(output))
 }
 
+func waitForContainerState(t *testing.T, container string, want string) {
+	t.Helper()
+
+	for deadline := time.Now().Add(20 * time.Second); containerState(t, container) != want; time.Sleep(200 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the workload's container is %q, want %q", containerState(t, container), want)
+		}
+	}
+}
+
 // setNodeEligibility tells Nomad whether it may place anything on its one node.
 func setNodeEligibility(t *testing.T, nomad *nomadHarness, eligibility string) {
 	t.Helper()
@@ -293,13 +442,20 @@ func setNodeEligibility(t *testing.T, nomad *nomadHarness, eligibility string) {
 }
 
 // dockerProxy stands between a Nomad and the real Docker, so that a test can
-// take Docker away from that Nomad alone.
+// take Docker away from that Nomad alone, or have Docker tell it alone that every
+// container ended with 0.
 type dockerProxy struct {
 	path     string
 	listener net.Listener
-	mu       sync.Mutex
-	gone     bool
-	open     []net.Conn
+	docker   http.RoundTripper
+	// missed is closed once Docker has missed the end of every container.
+	missed chan struct{}
+	// onceStarted runs when Docker has started a container and before the Nomad
+	// hears of it.
+	onceStarted func(proxy *dockerProxy)
+	mu          sync.Mutex
+	gone        bool
+	open        []net.Conn
 }
 
 func startDockerProxy(t *testing.T) *dockerProxy {
@@ -320,37 +476,139 @@ func startDockerProxy(t *testing.T) *dockerProxy {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(folder) })
-	proxy := &dockerProxy{path: filepath.Join(folder, "s")}
+	proxy := &dockerProxy{path: filepath.Join(folder, "s"), missed: make(chan struct{})}
 	if proxy.listener, err = net.Listen("unix", proxy.path); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(proxy.cut)
-	go func() {
-		for {
-			client, err := proxy.listener.Accept()
-			if err != nil {
-				return
-			}
-			server, err := net.Dial("unix", docker)
-			if err != nil || !proxy.keep(client, server) {
-				_ = client.Close()
-				continue
-			}
-			for _, pair := range [][2]net.Conn{{client, server}, {server, client}} {
-				go func() {
-					_, _ = io.Copy(pair[0], pair[1])
-					_ = pair[0].(*net.UnixConn).CloseWrite()
-				}()
-			}
+	proxy.docker = &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _ string, _ string) (net.Conn, error) {
+			return new(net.Dialer).DialContext(ctx, "unix", docker)
+		},
+	}
+	quiet := log.New(io.Discard, "", 0)
+	forward := &httputil.ReverseProxy{
+		Rewrite: func(request *httputil.ProxyRequest) {
+			request.Out.URL.Scheme = "http"
+			request.Out.URL.Host = "docker"
+		},
+		Transport:     proxy.docker,
+		FlushInterval: -1,
+		ErrorLog:      quiet,
+	}
+	server := &http.Server{ErrorLog: quiet, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !proxy.answerItself(w, r) {
+			forward.ServeHTTP(w, r)
 		}
-	}()
+	})}
+	go func() { _ = server.Serve(proxy) }()
 	return proxy
 }
 
-func (proxy *dockerProxy) keep(connections ...net.Conn) bool {
+// Accept, Close and Addr make the proxy the listener of its own server, so that
+// it can end the connections that it took.
+func (proxy *dockerProxy) Accept() (net.Conn, error) {
+	for {
+		connection, err := proxy.listener.Accept()
+		if err != nil || proxy.keep(connection) {
+			return connection, err
+		}
+		_ = connection.Close()
+	}
+}
+
+func (proxy *dockerProxy) Close() error   { return proxy.listener.Close() }
+func (proxy *dockerProxy) Addr() net.Addr { return proxy.listener.Addr() }
+
+// missTheEnd lets Docker say from now on that every container ended with 0,
+// also to who already waits for one. A real Docker does so when containerd, which
+// watches its containers, died and the container cannot be found again. Nothing
+// happens to the container.
+func (proxy *dockerProxy) missTheEnd() { close(proxy.missed) }
+
+// answerItself answers what the test wants Docker to say wrongly. It returns false
+// for a request that the real Docker is to answer.
+func (proxy *dockerProxy) answerItself(w http.ResponseWriter, r *http.Request) bool {
+	_, request, ofContainer := strings.Cut(r.URL.Path, "/containers/")
+	_, action, _ := strings.Cut(request, "/")
+	missed := false
+	select {
+	case <-proxy.missed:
+		missed = true
+	default:
+	}
+	switch {
+	case !ofContainer:
+		return false
+	case action == "start" && proxy.onceStarted != nil:
+		response, err := proxy.ask(r)
+		if err != nil {
+			return false
+		}
+		_ = response.Body.Close()
+		proxy.onceStarted(proxy)
+		return true
+	case action == "wait":
+		ended := make(chan []byte, 1)
+		go func() {
+			answer := []byte(`{"message":"the test's Docker proxy cannot reach Docker"}`)
+			if response, err := proxy.ask(r); err == nil {
+				answer, _ = io.ReadAll(response.Body)
+				_ = response.Body.Close()
+			}
+			ended <- answer
+		}()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		select {
+		case answer := <-ended:
+			_, _ = w.Write(answer)
+		case <-proxy.missed:
+			_, _ = io.WriteString(w, `{"StatusCode":0}`)
+		case <-r.Context().Done():
+		}
+		return true
+	case !missed:
+		return false
+	case action == "json":
+		response, err := proxy.ask(r)
+		if err != nil {
+			return false
+		}
+		defer response.Body.Close()
+		var container map[string]any
+		if json.NewDecoder(response.Body).Decode(&container) != nil {
+			return false
+		}
+		if state, ok := container["State"].(map[string]any); ok {
+			state["Status"], state["Running"], state["ExitCode"], state["Pid"] = "exited", false, 0, 0
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(container)
+		return true
+	case action == "stop" || action == "kill":
+		w.WriteHeader(http.StatusNotModified) // it does not run any more
+		return true
+	case r.Method == http.MethodDelete:
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
+	return false
+}
+
+func (proxy *dockerProxy) ask(r *http.Request) (*http.Response, error) {
+	request := r.Clone(r.Context())
+	request.RequestURI = ""
+	request.URL.Scheme, request.URL.Host = "http", "docker"
+	return proxy.docker.RoundTrip(request)
+}
+
+func (proxy *dockerProxy) keep(connection net.Conn) bool {
 	proxy.mu.Lock()
 	defer proxy.mu.Unlock()
-	proxy.open = append(proxy.open, connections...)
+	proxy.open = append(proxy.open, connection)
 	return !proxy.gone
 }
 

@@ -1799,7 +1799,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 				"es/admission/results.go:Service.readRetainedResultPair":           1,
 				"es/admission/results.go:Service.reconcileRetainedResultArtifacts": 1,
 				"es/admission/results.go:Service.retainTerminalResultWithHooks":    1,
-				"es/admission/results.go:Service.workloadMayRun":                   1,
+				"es/admission/results.go:Service.readRunFolderOnce":                1,
 				"es/admission/submit.go:Service.Submit":                            1,
 			},
 		},
@@ -1818,7 +1818,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			functionName: "openStagingTreeFromQualifiedRoot",
 			want: map[string]int{
 				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
-				"es/admission/results.go:Service.workloadMayRun":                1,
+				"es/admission/results.go:Service.readRunFolderOnce":             1,
 				"es/admission/staging_custody.go:openStagingTree":               1,
 			},
 		},
@@ -1881,7 +1881,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			functionName: "duplicateStagingQualifiedDirectory",
 			want: map[string]int{
 				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
-				"es/admission/results.go:Service.workloadMayRun":                1,
+				"es/admission/results.go:Service.readRunFolderOnce":             1,
 			},
 		},
 		{
@@ -3088,7 +3088,10 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 	// type. A generic body is the one place where code handles a value without
 	// naming its type, so each is a listed, reviewed declaration.
 	genericInventories := map[string][]string{
-		admissionPath: {"es/admission/reliable_submit_replay_intent.go:<package> type replayPresence[T any]"},
+		admissionPath: {
+			"es/admission/reliable_submit_replay_intent.go:<package> type replayPresence[T any]",
+			"es/admission/results.go:readWithRetries[T any]",
+		},
 	}
 	validateGenerics := func(views []typedProductionView, importPath string) error {
 		want := genericInventories[importPath]

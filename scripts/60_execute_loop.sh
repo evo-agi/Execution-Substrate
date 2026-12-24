@@ -781,7 +781,7 @@ deadline_at=$(( $(date +%s) + deadline_seconds ))
 while true; do
   now="$(date +%s)"
   if (( now > deadline_at )); then
-    fail_local_phase "execution" "$(client_category_execution)" "execution status polling timed out" "execution_timeout"
+    fail_local_phase "execution" "$(client_category_execution)" "execution status polling timed out" "execution_timeout" "" "$(client_next_step_for_category "$(client_category_execution)" "execution" "execution_timeout")"
   fi
 
   status_http=""

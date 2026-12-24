@@ -4,6 +4,7 @@ import (
 	"errors"
 	"go/ast"
 	"go/parser"
+	"go/printer"
 	"go/token"
 	"go/types"
 	"os"
@@ -56,7 +57,7 @@ func TestClaimOnlyStartRefusesWhateverHasTheNameOfItsFile(t *testing.T) {
 	for name, occupy := range map[string]func(path string) error{
 		"file with content": func(path string) error { return os.WriteFile(path, []byte("x"), 0o644) },
 		"folder":            func(path string) error { return os.Mkdir(path, 0o755) },
-		"link to a file":    func(path string) error { return os.Symlink(os.DevNull, path) },
+		"link to a file":    func(path string) error { return os.Symlink(newProgramForTest(t), path) },
 		"link to nothing":   func(path string) error { return os.Symlink(path+"-elsewhere", path) },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -105,7 +106,7 @@ func TestStartedRunIsSyncedByTheSystem(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := syncStartedRun(file); !errors.Is(err, os.ErrClosed) {
+	if err := syncFile(file); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("syncing a closed file: %v, want the system's own refusal", err)
 	}
 }
@@ -152,9 +153,9 @@ func TestClaimOnlyStartRefusesAStartItCannotRecord(t *testing.T) {
 
 func failSyncOf(t *testing.T, path string) {
 	t.Helper()
-	original := syncStartedRun
-	t.Cleanup(func() { syncStartedRun = original })
-	syncStartedRun = func(file *os.File) error {
+	original := syncFile
+	t.Cleanup(func() { syncFile = original })
+	syncFile = func(file *os.File) error {
 		if file.Name() == path {
 			return errors.New("sync refused by the test")
 		}
@@ -237,12 +238,12 @@ func setStartTimeForTest(t *testing.T, now time.Time) {
 func TestAStartThatCouldNotBeSyncedWasTheRunsOnlyOne(t *testing.T) {
 	platformDir := newPlatformDirForTest(t)
 	program := newProgramForTest(t)
-	original := syncStartedRun
+	original := syncFile
 	failSyncOf(t, platformDir)
 	if err := claimOnlyStart(platformDir, program); err == nil {
 		t.Fatal("a start that is not on the disk was allowed")
 	}
-	syncStartedRun = original
+	syncFile = original
 	assertStartRefusedAsSecond(t, claimOnlyStart(platformDir, program))
 }
 
@@ -250,26 +251,42 @@ func TestAStartThatCouldNotBeSyncedWasTheRunsOnlyOne(t *testing.T) {
 // arguments and its surroundings, and nothing else: a second start must find the
 // run's folder and its processes as the first one left them. The test names what
 // is allowed there, so a call that is new there fails it.
-func TestTheSupervisorClaimsTheStartBeforeItTouchesTheRun(t *testing.T) {
-	file, err := parser.ParseFile(token.NewFileSet(), "supervisor.go", nil, 0)
+//
+// After the claim, nothing may end the supervisor without a record of the run's
+// end. So all that is left stands inside the call that writes the record, and
+// once there is a workload, no signal ends the supervisor.
+func TestTheSupervisorClaimsTheStartFirstAndRecordsTheEndLast(t *testing.T) {
+	files := token.NewFileSet()
+	file, err := parser.ParseFile(files, "supervisor.go", nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var supervisor *ast.FuncDecl
+	source := func(node any) string {
+		t.Helper()
+		var text strings.Builder
+		if err := printer.Fprint(&text, files, node); err != nil {
+			t.Fatal(err)
+		}
+		return text.String()
+	}
+	functions := make(map[string]*ast.FuncDecl)
 	for _, declaration := range file.Decls {
-		if function, ok := declaration.(*ast.FuncDecl); ok && function.Name.Name == "runSupervisor" {
-			supervisor = function
+		if function, ok := declaration.(*ast.FuncDecl); ok {
+			functions[function.Name.Name] = function
 		}
 	}
-	if supervisor == nil {
-		t.Fatal("supervisor.go has no runSupervisor")
+	supervisor, supervise := functions["runSupervisor"], functions["superviseRun"]
+	if supervisor == nil || supervise == nil {
+		t.Fatal("supervisor.go has no runSupervisor or no superviseRun")
 	}
+
 	allowed := map[string]bool{
 		"parseSupervisorArgs": true, "runtimePathsFromEnvironment": true,
 		"os.Geteuid": true, "os.Getegid": true, "os.Executable": true,
 		"fmt.Errorf": true, "filepath.Join": true, "filepath.Dir": true,
 	}
-	for _, statement := range supervisor.Body.List {
+	afterClaim := -1
+	for i, statement := range supervisor.Body.List {
 		claims := false
 		ast.Inspect(statement, func(node ast.Node) bool {
 			call, ok := node.(*ast.CallExpr)
@@ -284,18 +301,31 @@ func TestTheSupervisorClaimsTheStartBeforeItTouchesTheRun(t *testing.T) {
 			}
 			return true
 		})
-		if !claims {
-			continue
+		if claims {
+			if want := `if err := claimOnlyStart(platformDir, executablePath); err != nil {
+	return err
+}`; source(statement) != want {
+				t.Fatalf("runSupervisor claims the start with\n%s\nwant\n%s", source(statement), want)
+			}
+			afterClaim = i + 1
+			break
 		}
-		guard, ok := statement.(*ast.IfStmt)
-		if !ok || guard.Else != nil || types.ExprString(guard.Cond) != "err != nil" || len(guard.Body.List) != 1 {
-			t.Fatal("runSupervisor must do nothing but return when the start is refused")
-		}
-		returned, ok := guard.Body.List[0].(*ast.ReturnStmt)
-		if !ok || len(returned.Results) != 1 || types.ExprString(returned.Results[0]) != "err" {
-			t.Fatal("runSupervisor must return the refusal of the start as it is")
-		}
-		return
 	}
-	t.Fatal("runSupervisor never claims the run's one start")
+	if afterClaim < 0 {
+		t.Fatal("runSupervisor never claims the run's one start")
+	}
+	if after, want := source(supervisor.Body.List[afterClaim:]), `signalCh := make(chan os.Signal, 1)
+defer signal.Stop(signalCh)
+return recordEnd(platformDir, superviseRun(cfg, paths, executablePath, signalCh))`; after != want {
+		t.Fatalf("after the claim runSupervisor does\n%s\nwant\n%s", after, want)
+	}
+
+	body := source(supervise.Body)
+	notify := strings.Index(body, "signal.Notify(signalCh, syscall.SIGINT, syscall.SIGTERM)")
+	if start := strings.Index(body, "workloadCmd.Start()"); notify < 0 || start < notify {
+		t.Error("superviseRun must take the signals over before it starts the workload")
+	}
+	if strings.Count(body, "signal.") != 1 {
+		t.Error("superviseRun must keep the signals until the end of the run is recorded")
+	}
 }

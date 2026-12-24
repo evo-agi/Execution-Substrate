@@ -28,13 +28,13 @@ func TestCurrentLifecycleProjectionPolicySelectsAllocation(t *testing.T) {
 	started := nomadTaskEvent{Type: "Started"}
 	endedWith := func(code int) nomadTaskEvent { return nomadTaskEvent{Type: "Terminated", ExitCode: code} }
 	for _, tc := range []struct {
-		name         string
-		allocations  []nomadAllocation
-		wantID       string
-		wantAllEnded bool
+		name        string
+		allocations []nomadAllocation
+		wantID      string
+		wantAllDone bool
 	}{
 		{"one that runs", []nomadAllocation{{ID: "a", ClientStatus: "running", ModifyIndex: 3}}, "a", false},
-		{"one that has ended", []nomadAllocation{{ID: "a", ClientStatus: "complete", ModifyIndex: 3}}, "a", true},
+		{"one that Nomad is done with", []nomadAllocation{{ID: "a", ClientStatus: "complete", ModifyIndex: 3}}, "a", true},
 		{"none started: the one created last", []nomadAllocation{
 			{ID: "older", ClientStatus: "complete", CreateIndex: 2, ModifyIndex: 9},
 			{ID: "newest", ClientStatus: "failed", CreateIndex: 7, ModifyIndex: 7},
@@ -52,7 +52,7 @@ func TestCurrentLifecycleProjectionPolicySelectsAllocation(t *testing.T) {
 			{ID: "next", ClientStatus: "running", CreateIndex: 5, ModifyIndex: 9, TaskStates: task("running", started)},
 			{ID: "lost", ClientStatus: "lost", CreateIndex: 2, ModifyIndex: 6, TaskStates: task("running", started)},
 		}, "lost", false},
-		{"the one that did the work has ended, while the next one waits", []nomadAllocation{
+		{"the one that did the work, while the next one waits", []nomadAllocation{
 			{ID: "worked", ClientStatus: "complete", CreateIndex: 2, ModifyIndex: 6, TaskStates: task("dead", started, endedWith(0))},
 			{ID: "next", ClientStatus: "pending", CreateIndex: 5, ModifyIndex: 9},
 		}, "worked", false},
@@ -79,8 +79,8 @@ func TestCurrentLifecycleProjectionPolicySelectsAllocation(t *testing.T) {
 					modifiedAt = max(modifiedAt, allocation.ModifyIndex)
 				}
 				projected := currentLifecycleProjectionPolicy{}.projectAllocations(tc.allocations)
-				if projected == nil || projected.ID != tc.wantID || projected.allEnded != tc.wantAllEnded || projected.modifiedAt != modifiedAt {
-					t.Fatalf("projected %+v; want %q, all ended=%v, modified at %d", projected, tc.wantID, tc.wantAllEnded, modifiedAt)
+				if projected == nil || projected.ID != tc.wantID || projected.allDone != tc.wantAllDone || projected.modifiedAt != modifiedAt {
+					t.Fatalf("projected %+v; want %q, all done=%v, modified at %d", projected, tc.wantID, tc.wantAllDone, modifiedAt)
 				}
 			}
 		})

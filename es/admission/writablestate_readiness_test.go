@@ -234,6 +234,7 @@ func TestReadRetainedResultBundleFailsClosedWithoutReconcilingExistingFinal(t *t
 func TestStatusTerminalSuccessWithValidNormalizationMarkerRetainsResultAndStage(t *testing.T) {
 	fixture := newSyntheticNormalizedRunFixture(t, "run-1111111111111111")
 	fixture.service.nomadClient = terminalSuccessNomadClient(t, fixture.locator.JobID())
+	writeRunEndRecord(t, fixture.layout, runEndRecordForTest(fixture.locator.RunID, "alloc-1", "0"))
 	marker := validOwnershipNormalizationMarker(fixture.locator.RunID)
 	fixture.writeNormalizedRunState(t, &marker)
 
@@ -282,6 +283,7 @@ func TestStatusTerminalSuccessWithValidNormalizationMarkerRetainsResultAndStage(
 func TestStatusTerminalSuccessWithoutNormalizationMarkerRemainsAlphaCompatible(t *testing.T) {
 	fixture := newSyntheticNormalizedRunFixture(t, "run-2222222222222222")
 	fixture.service.nomadClient = terminalSuccessNomadClient(t, fixture.locator.JobID())
+	writeRunEndRecord(t, fixture.layout, runEndRecordForTest(fixture.locator.RunID, "alloc-1", "0"))
 	fixture.writeNormalizedRunState(t, nil)
 
 	status, err := fixture.service.Status(testCallerContext(), fixture.locator.RunID)
@@ -335,6 +337,7 @@ func TestResultFailsClosedWhenPreservedNormalizationEvidenceIsInvalid(t *testing
 func TestStatusTerminalSuccessWithInvalidNormalizationMarkerSkipsCleanupAndLeavesResultUnavailable(t *testing.T) {
 	fixture := newSyntheticNormalizedRunFixture(t, "run-3333333333333333")
 	fixture.service.nomadClient = terminalSuccessNomadClient(t, fixture.locator.JobID())
+	writeRunEndRecord(t, fixture.layout, runEndRecordForTest(fixture.locator.RunID, "alloc-1", "0"))
 	marker := validOwnershipNormalizationMarker(fixture.locator.RunID)
 	marker.CompletedAt = "not-a-timestamp"
 	fixture.writeNormalizedRunState(t, &marker)

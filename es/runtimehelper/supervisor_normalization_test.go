@@ -174,28 +174,15 @@ func TestCombineWorkloadAndNormalizationErrorMarksSuccessfulWorkloadAsFailed(t *
 	}
 }
 
-// ES takes exit code 125 for a start that the supervisor refused, unless the
-// run's folder records an end. A workload that exits with 125 and keeps its
-// end from being recorded must not look like that.
-func TestAWorkloadsExitCodeIsNoRefusalWhenItsEndIsNotRecorded(t *testing.T) {
-	notRecorded := errors.New("no marker")
-	for _, test := range []struct {
-		workload int
-		err      error
-		want     int
-	}{
-		{7, notRecorded, 7},
-		{runStartedLateExit, notRecorded, runStartedLateExit},
-		{runstart.StartedAgainExit, notRecorded, 1},
-		{runstart.StartedAgainExit, nil, runstart.StartedAgainExit},
-	} {
-		err := combineWorkloadAndNormalizationError(newExitError(test.workload, errors.New("the workload exited")), test.err)
-		var got *exitError
-		if !errors.As(err, &got) || got.code != test.want {
-			t.Errorf("the workload exited with %d and its end was recorded with error %v: %v, want exit code %d", test.workload, test.err, err, test.want)
-		}
-		if !strings.Contains(err.Error(), "the workload exited") {
-			t.Errorf("%q does not say how the workload ended", err)
+// A workload can end with a code that the supervisor also uses. The record of the
+// end tells the two apart, so the code stays the workload's.
+func TestAWorkloadThatFailsKeepsItsExitCode(t *testing.T) {
+	for _, code := range []int{7, runStartedLateExit, runstart.StartedAgainExit} {
+		for _, normalizationErr := range []error{nil, errors.New("marker validation failed")} {
+			err := combineWorkloadAndNormalizationError(newExitError(code, errors.New("the workload exited")), normalizationErr)
+			if got := exitCodeOf(err); got != code {
+				t.Errorf("the workload ended with %d and the supervisor ends with %d (normalization: %v)", code, got, normalizationErr)
+			}
 		}
 	}
 }

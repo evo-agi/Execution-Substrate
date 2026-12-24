@@ -28,6 +28,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/internal/runend"
 	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
@@ -104,6 +105,7 @@ func TestResolvedPlanCustodyHermeticTerminalSuccessRetainsStage(t *testing.T) {
 	if _, err := os.Lstat(stagePath); err != nil {
 		t.Fatalf("stage root missing before terminal observation: %v", err)
 	}
+	writeCleanRunEnd(t, stack, submitted.RunID, "alloc-success")
 	status := fetchExecutionStatus(t, stack, submitted.RunID)
 	if !status.Terminal || status.Status != "terminal" || status.ExitCode == nil || *status.ExitCode != 0 {
 		t.Fatalf("unexpected terminal status: %+v", status)
@@ -274,6 +276,19 @@ type hermeticNomadReads struct {
 	calls, lookups atomic.Int32
 }
 
+// writeCleanRunEnd leaves the record of a run that ended with 0, as its
+// supervisor would. The stand-in Nomads run nothing.
+func writeCleanRunEnd(t *testing.T, stack *submitStack, runID string, allocationID string) {
+	t.Helper()
+	record, err := runend.Format(runID, runend.End{AllocationID: allocationID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stack.rootDir, "es-stage", runID, "run", "platform", runend.FileName), record, 0o600); err != nil {
+		t.Fatalf("write the end of the run: %v", err)
+	}
+}
+
 func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *hermeticNomadReads) {
 	t.Helper()
 	nomad := &hermeticNomadReads{}
@@ -341,6 +356,7 @@ func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *
 	if err := os.WriteFile(resultPath, []byte("synthetic result\n"), 0o640); err != nil {
 		t.Fatalf("write synthetic staged result: %v", err)
 	}
+	writeCleanRunEnd(t, stack, submitted.RunID, "alloc-success")
 	first := executionResultRequestWithCaller(t, stack, submitted.RunID, "operator/local")
 	resultBytes := mustReadBody(t, first.Body)
 	_ = first.Body.Close()

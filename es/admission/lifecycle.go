@@ -55,11 +55,30 @@ type nomadAllocation struct {
 // from.
 type projectedAllocation struct {
 	nomadAllocation
-	// allEnded says that this allocation and every other allocation that Nomad
-	// shows for the run have ended.
+	// allDone says that Nomad is done with this allocation and with every other
+	// one that it shows for the run, and allEnded that it also shows how each of
+	// them ended.
+	allDone  bool
 	allEnded bool
 	// modifiedAt is the latest ModifyIndex of all of the run's allocations.
 	modifiedAt uint64
+	shown      []nomadAllocation
+}
+
+// withID returns the projection on the allocation id instead, nil when Nomad
+// does not show that one.
+func (projected *projectedAllocation) withID(id string) *projectedAllocation {
+	if projected == nil {
+		return nil
+	}
+	for _, allocation := range projected.shown {
+		if allocation.ID == id {
+			other := *projected
+			other.nomadAllocation = allocation
+			return &other
+		}
+	}
+	return nil
 }
 
 type nomadTaskState struct {
@@ -69,21 +88,33 @@ type nomadTaskState struct {
 }
 
 type nomadTaskEvent struct {
-	Type     string            `json:"Type"`
-	ExitCode int               `json:"ExitCode"`
-	Details  map[string]string `json:"Details"`
+	Type     string `json:"Type"`
+	ExitCode int    `json:"ExitCode"`
 }
 
-// exitCode returns the exit code of the last end that Nomad saw. When Nomad
-// started the task again and the supervisor refused that start, the code of the
-// start before says how the run ended, and the refusal's says nothing.
-func (s nomadTaskState) exitCode() (code int, known bool) {
+// observedRun is what Nomad and the run's folder tell about a run.
+type observedRun struct {
+	// allocation is the one that status, logs and result answer from, nil when
+	// Nomad shows none.
+	allocation *projectedAllocation
+	// over says that nothing of the run runs or will run.
+	over bool
+	// exitCode is how the run ended, nil when it is not over or nobody saw how.
+	exitCode *int
+}
+
+// exitCode returns the exit code of the last end that Nomad saw, nil when it
+// saw none. When Nomad started the task again and the supervisor refused that
+// start, the code of the start before says how the run ended, and the refusal's
+// says nothing.
+func (s nomadTaskState) exitCode() *int {
+	var code *int
 	for _, event := range s.Events {
-		if event.showsAnEnd() && !(known && event.ExitCode == runstart.StartedAgainExit) {
-			code, known = event.ExitCode, true
+		if event.showsAnEnd() && (code == nil || event.ExitCode != runstart.StartedAgainExit) {
+			code = &event.ExitCode
 		}
 	}
-	return code, known
+	return code
 }
 
 // endSeen reports whether Nomad saw the end of the task's last start; also true
@@ -101,15 +132,13 @@ func (s nomadTaskState) endSeen() bool {
 	return seen
 }
 
-// showsAnEnd reports whether Nomad saw the task end when it recorded the event.
-// Nomad did not when it lost its connection to Docker, for one because the
-// Docker daemon died. It then gives the task up as if it had ended, without a
-// termination or with one that has exit code 0 and an error, and never corrects
-// that, while the workload can run on. The error does not tell this from an
-// end: once the kernel has killed any process of the task for memory, it is
-// "OOM Killed" in both cases.
+// showsAnEnd reports whether the event proves that the task ended. Exit code 0
+// does not. Nomad reports it, with an error, for a task that it gave up because
+// it lost its connection to Docker, and Docker itself does, without one, for a
+// container whose end it missed. The workload can then still run, or have ended
+// with another code. A run that did end with 0 has the supervisor's record.
 func (e nomadTaskEvent) showsAnEnd() bool {
-	return e.Type == "Terminated" && (e.ExitCode != 0 || e.Details["exit_message"] == "")
+	return e.Type == "Terminated" && e.ExitCode != 0
 }
 
 func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResult, *Error) {
@@ -140,30 +169,29 @@ func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResu
 		result.AuthorityHandoff = authorityHandoff
 	}
 
-	allocation, over, err := s.observeRun(ctx, locator, job)
+	run, err := s.observeRun(ctx, locator, job)
 	if err != nil {
 		return ExecutionStatusResult{}, err
 	}
-	if over {
+	if run.over {
 		result.Terminal = true
 		result.Status = executionLifecycleStatusTerminal
+		result.ExitCode = run.exitCode
 		s.maybeRetainTerminalResult(locator, submitter)
 	}
+	allocation := run.allocation
 	if allocation == nil {
 		result.OutcomeEvidence = statusOutcomeEvidence(outcomeObservationNomadJobProjection, result.LifecycleProjection, result.Terminal)
 		return result, nil
 	}
-	if !over {
+	if !run.over {
 		result.Status = executionLifecycleStatusRunning
 	}
 	result.LifecycleProjection = lifecycleProjectionFromNomad(job.ModifyIndex, allocation.modifiedAt)
 
 	observation := outcomeObservationNomadProjectedAllocation
-	if taskState, ok := allocation.TaskStates[nomadTaskName]; ok {
+	if _, ok := allocation.TaskStates[nomadTaskName]; ok {
 		observation = outcomeObservationNomadTaskStateProjection
-		if exitCode, ok := taskState.exitCode(); ok && result.Terminal {
-			result.ExitCode = &exitCode
-		}
 	}
 	result.OutcomeEvidence = statusOutcomeEvidence(observation, result.LifecycleProjection, result.Terminal)
 
@@ -214,10 +242,11 @@ func (s *Service) Logs(ctx context.Context, runID string) (ExecutionLogsResult, 
 	}
 	submitter := runSubmitterFrom(ctx)
 
-	allocation, over, err := s.observeRun(ctx, locator, job)
+	run, err := s.observeRun(ctx, locator, job)
 	if err != nil {
 		return ExecutionLogsResult{}, err
 	}
+	allocation := run.allocation
 	if allocation == nil {
 		return ExecutionLogsResult{}, &Error{
 			Status:  http.StatusConflict,
@@ -248,11 +277,11 @@ func (s *Service) Logs(ctx context.Context, runID string) (ExecutionLogsResult, 
 	if err != nil {
 		return ExecutionLogsResult{}, err
 	}
-	if over {
+	if run.over {
 		s.maybeRetainTerminalResult(locator, submitter)
 	}
 	return ExecutionLogsResult{
-		OutcomeEvidence: logsOutcomeEvidence(over),
+		OutcomeEvidence: logsOutcomeEvidence(run.over),
 		Payload:         logs,
 	}, nil
 }
@@ -314,6 +343,12 @@ func (allocation nomadAllocation) starts() (started int, refused int) {
 	return started, refused
 }
 
+// showsAStart reports whether Nomad shows that it started the allocation's task.
+func (allocation nomadAllocation) showsAStart() bool {
+	started, _ := allocation.starts()
+	return started > 0
+}
+
 // hasTheStart reports whether one of the allocation's starts was the run's
 // one start, as far as Nomad shows.
 func (allocation nomadAllocation) hasTheStart() bool {
@@ -321,15 +356,11 @@ func (allocation nomadAllocation) hasTheStart() bool {
 	return started > refused
 }
 
-// ended reports whether the allocation's workload has ended. The client status
+// done reports whether Nomad is done with the allocation. The client status
 // "lost" or "unknown" does not say so: Nomad has no contact with the client
 // that runs the allocation, the workload may still be running, and the client
-// reports how it ended once it is back. Neither does any other status when Nomad
-// did not see the end of the task.
-func (allocation nomadAllocation) ended() bool {
-	if !allocation.TaskStates[nomadTaskName].endSeen() {
-		return false
-	}
+// reports how it ended once it is back.
+func (allocation nomadAllocation) done() bool {
 	switch strings.TrimSpace(allocation.ClientStatus) {
 	case "complete", "failed":
 		return true
@@ -367,36 +398,54 @@ func (c *nomadClient) fetchJob(ctx context.Context, jobID string) (nomadJobSumma
 }
 
 // observeRun reads the run's allocations, selects the one that status, logs and
-// result answer from, nil when Nomad has none, and says whether the run is
-// over: its job is dead and every allocation has ended. While the job is not
-// dead, Nomad can still place an allocation although every one it has shown has
-// ended. job is what Nomad answered about the job before this call, and it must
-// stay before: Nomad places no allocation for a dead job, so the allocations
-// read after it are all that the run will ever have.
+// result answer from, and says whether the run is over and how it ended.
 //
-// Nomad removes the allocations of a stopped job earlier than the job, also one
-// whose client was away and never said how the workload ended. So when Nomad
-// does not show the run's one start, the run's folder must rule out that the
-// workload still runs. When it does not, ES answers as it does once Nomad has
-// removed the job.
-func (s *Service) observeRun(ctx context.Context, locator executionLocator, job nomadJobSummary) (allocation *projectedAllocation, over bool, err *Error) {
-	allocation, err = s.nomadClient.fetchProjectedAllocation(ctx, locator.JobID())
+// A run can be over only when its job is dead and Nomad is done with every
+// allocation. While the job is not dead, Nomad can still place an allocation
+// although every one it has shown has ended. job is what Nomad answered about
+// the job before this call, and it must stay before: Nomad places no allocation
+// for a dead job, so the allocations read after it are all that the run will
+// ever have, unless an operator starts the job again by hand.
+//
+// Then the run's folder comes first. The supervisor records there how the run
+// ended and which allocation did the work, and what Nomad says can be wrong: the
+// container can end later than the workload and in another way, and exit code 0
+// can mean that nobody saw the end. Without a record, Nomad must show how every
+// allocation ended.
+//
+// Nomad does not always show the run's one start, and then the folder must not
+// show it either. Nomad says that it could not start the container when Docker
+// died just as it did start it: the run is not over then. And Nomad removes the
+// allocations of a stopped job earlier than the job, also one whose client was
+// away and never said how the workload ended: ES then answers as it does once
+// Nomad has removed the job.
+func (s *Service) observeRun(ctx context.Context, locator executionLocator, job nomadJobSummary) (observedRun, *Error) {
+	allocation, err := s.nomadClient.fetchProjectedAllocation(ctx, locator.JobID())
 	if err != nil {
-		return nil, false, err
+		return observedRun{}, err
 	}
-	over = job.dead() && (allocation == nil || allocation.allEnded)
-	if !over || allocation != nil && allocation.hasTheStart() {
-		return allocation, over, nil
+	notOver := observedRun{allocation: allocation}
+	if !job.dead() || allocation != nil && !allocation.allDone {
+		return notOver, nil
 	}
-	mayRun, readErr := s.workloadMayRun(locator)
-	if readErr != nil {
+	folder, readErr := s.readRunFolder(locator)
+	switch {
+	case readErr != nil:
 		log.Printf("es run folder read failed run_id=%s", locator.RunID)
-		return nil, false, nomadUnavailableError("the run's folder could not be read: check the staging root and ask again")
+		return observedRun{}, nomadUnavailableError("the run's folder could not be read: check the staging root and ask again")
+	case folder.end != nil:
+		return observedRun{allocation: allocation.withID(folder.end.AllocationID), over: true, exitCode: &folder.end.ExitCode}, nil
+	case allocation != nil && !allocation.allEnded:
+		return notOver, nil
+	case folder.mayHaveStarted && allocation != nil && !allocation.showsAStart():
+		return notOver, nil
+	case folder.mayHaveStarted && (allocation == nil || !allocation.hasTheStart()):
+		return observedRun{}, executionNotFoundError()
+	case allocation == nil:
+		return observedRun{over: true}, nil
+	default:
+		return observedRun{allocation: allocation, over: true, exitCode: allocation.TaskStates[nomadTaskName].exitCode()}, nil
 	}
-	if mayRun {
-		return nil, false, executionNotFoundError()
-	}
-	return allocation, true, nil
 }
 
 func (c *nomadClient) fetchProjectedAllocation(ctx context.Context, jobID string) (*projectedAllocation, *Error) {

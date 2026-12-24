@@ -768,6 +768,48 @@ func TestHelpersExplainTheExitCodesOfAStartThatWasRefused(t *testing.T) {
 	}
 }
 
+// ES reports a run as running also when it cannot know that the run ended. A
+// caller who waited in vain must learn that, and that the workload may be done.
+func TestHelpersSayWhyARunMayNeverBecomeTerminal(t *testing.T) {
+	const advice = "The run may still be working: ask for its status again later. If that never changes, the run may have ended without ES knowing, for example in a power cut: ask the operator to check for its container, and for its files under execution.staging_root_dir/<run_id>, before you submit it as a new run. Run scripts/70_diagnostics.sh --run-id <run_id> if you have the run_id"
+	ws := newClientStubWorkspace(t)
+	specPath := executeLoopSpec(t, t.TempDir(), false)
+	spec, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The loop waits for as long as the run may take.
+	short := strings.Replace(string(spec), `"timeout_seconds":60`, `"timeout_seconds":1`, 1)
+	if short == string(spec) {
+		t.Fatalf("the input sets no timeout_seconds of 60: %s", spec)
+	}
+	if err := os.WriteFile(specPath, []byte(short), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const running = "the workload runs"
+	lifecycle := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil,
+		map[string]string{"RUN_ID": "run-0123456789abcdef", "WAIT_FOR_TERMINAL": "1", "TIMEOUT_SECONDS": "0", "STUB_RUNNING_LOGS": running})
+	loop := ws.run(t, "bash", "scripts/60_execute_loop.sh", []string{"--artifact-digest", stubRunDigest, specPath},
+		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": "", "STUB_RUNNING_LOGS": running})
+	for _, run := range []struct {
+		clientScriptRun
+		message string
+	}{
+		{lifecycle, "message: timed out waiting for execution run-0123456789abcdef to become terminal within 0s\n"},
+		{loop, "message: execution status polling timed out\n"},
+	} {
+		if run.exitCode != 1 || !strings.Contains(run.output, run.message) || !strings.Contains(run.output, "failure category: execution failure after successful submit\n") {
+			t.Errorf("exit code %d, want 1, the execution category and %q:\n%s", run.exitCode, run.message, run.output)
+		}
+		if next := clientFailureNextStep(t, run.output); !strings.HasPrefix(next, advice) {
+			t.Errorf("next step %q, want %q", next, advice)
+		}
+	}
+	if !strings.Contains(loop.output, "execution_timeout") {
+		t.Errorf("the loop names no execution_timeout:\n%s", loop.output)
+	}
+}
+
 // When the logs route refuses, the loop reports that refusal. It does not
 // report logs.txt, which holds what the workload printed: a workload could
 // otherwise put its own code and message where the loop names ES's.

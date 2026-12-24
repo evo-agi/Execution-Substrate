@@ -22,7 +22,7 @@ const (
 )
 
 var (
-	syncStartedRun   = (*os.File).Sync
+	syncFile         = (*os.File).Sync
 	currentStartTime = time.Now
 )
 
@@ -57,7 +57,7 @@ func claimOnlyStart(platformDir string, programFile string) error {
 	}
 	defer folder.Close()
 	for _, written := range []*os.File{file, folder} {
-		if err := syncStartedRun(written); err != nil {
+		if err := syncFile(written); err != nil {
 			return fmt.Errorf("record the start of the run: %w", err)
 		}
 	}

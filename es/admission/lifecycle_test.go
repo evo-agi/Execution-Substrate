@@ -33,6 +33,7 @@ func TestStatusRetainsSuccessfulStageRoot(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(layout.stageRootDir, "sentinel"), []byte("retained"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	writeRunEndRecord(t, layout, runEndRecordForTest(locator.RunID, "alloc-success", "0"))
 	result, err := service.Status(testCallerContext(), locator.RunID)
 	if err != nil {
 		t.Fatal(err)

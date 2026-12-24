@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"execution-substrate/es/internal/ownershipnorm"
-	"execution-substrate/es/internal/runstart"
 	"execution-substrate/es/internal/staticarchive"
 )
 
@@ -61,9 +60,20 @@ func runSupervisor(args []string) error {
 	if err != nil {
 		return fmt.Errorf("resolve runtime support path: %w", err)
 	}
-	if err := claimOnlyStart(filepath.Join(filepath.Dir(cfg.workDir), "platform"), executablePath); err != nil {
+	platformDir := filepath.Join(filepath.Dir(cfg.workDir), "platform")
+	if err := claimOnlyStart(platformDir, executablePath); err != nil {
 		return err
 	}
+	// Once the workload runs, a signal must not end the supervisor before it has
+	// recorded the end.
+	signalCh := make(chan os.Signal, 1)
+	defer signal.Stop(signalCh)
+	return recordEnd(platformDir, superviseRun(cfg, paths, executablePath, signalCh))
+}
+
+// superviseRun starts the workload and returns once it has ended and the
+// supervisor has done everything for it but the record of its end.
+func superviseRun(cfg supervisorConfig, paths runtimePaths, executablePath string, signalCh chan os.Signal) error {
 	if err := prepareRuntimeFilesystem(cfg, paths); err != nil {
 		return err
 	}
@@ -90,6 +100,7 @@ func runSupervisor(args []string) error {
 	workloadCmd.Stdout = os.Stdout
 	workloadCmd.Stderr = os.Stderr
 	workloadCmd.Env = os.Environ()
+	signal.Notify(signalCh, syscall.SIGINT, syscall.SIGTERM)
 	if err := workloadCmd.Start(); err != nil {
 		terminateProcess(helperCmd.Process)
 		<-helperErrCh
@@ -99,10 +110,6 @@ func runSupervisor(args []string) error {
 	go func() {
 		workloadErrCh <- workloadCmd.Wait()
 	}()
-
-	signalCh := make(chan os.Signal, 1)
-	signal.Notify(signalCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(signalCh)
 
 	var timeoutCh <-chan time.Time
 	if cfg.timeoutSeconds > 0 {
@@ -346,6 +353,12 @@ func postWorkloadNormalizationPhase(cfg supervisorConfig) error {
 	if err := restoreStableRunRoot(filepath.Dir(cfg.workDir), targetUID, targetGID); err != nil {
 		return fmt.Errorf("normalize runtime run dir: %w", err)
 	}
+	if err := syncTree(cfg.resultDir); err != nil {
+		return fmt.Errorf("write workload result dir to disk: %w", err)
+	}
+	if err := syncPath(filepath.Dir(cfg.workDir)); err != nil {
+		return fmt.Errorf("write runtime run dir to disk: %w", err)
+	}
 	if err := writeOwnershipNormalizationMarker(platformDir, strings.TrimSpace(runID), targetUID, targetGID); err != nil {
 		return fmt.Errorf("write ownership-normalization marker: %w", err)
 	}
@@ -588,13 +601,7 @@ func combineWorkloadAndNormalizationError(workloadErr error, normalizationErr er
 
 	var exitErr *exitError
 	if errors.As(workloadErr, &exitErr) {
-		code := exitErr.code
-		if code == runstart.StartedAgainExit {
-			// The workload chose this code itself. Without the marker, which
-			// records its end, ES would take it for a refused start.
-			code = 1
-		}
-		return newExitError(code, fmt.Errorf("%s; post-workload normalization failed: %v", exitErr.Error(), normalizationErr))
+		return newExitError(exitErr.code, fmt.Errorf("%s; post-workload normalization failed: %v", exitErr.Error(), normalizationErr))
 	}
 	return fmt.Errorf("%w; post-workload normalization failed: %v", workloadErr, normalizationErr)
 }

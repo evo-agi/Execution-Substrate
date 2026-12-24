@@ -139,7 +139,8 @@ client_next_step_for_category() {
   local phase=${2:-}
   # An optional cause narrows a category whose advice depends on its code: the
   # HTTP service code logs_unavailable or execution_not_found,
-  # curl_certificate_verify, or exit_code_<code> of a run that has ended.
+  # curl_certificate_verify, exit_code_<code> of a run that has ended, or
+  # execution_timeout when the helper stopped waiting for a run's end.
   local cause=${3:-}
   local reference
   local diagnostics
@@ -174,6 +175,9 @@ client_next_step_for_category() {
           ;;
         exit_code_125)
           printf '%s\n' "Unless the workload itself exits with 125, ES cannot tell how it ended: the runtime started the run a second time, and ES refused that start. Check what the workload did before you submit it as a new run. ${diagnostics} ${reference}"
+          ;;
+        execution_timeout)
+          printf '%s\n' "The run may still be working: ask for its status again later. If that never changes, the run may have ended without ES knowing, for example in a power cut: ask the operator to check for its container, and for its files under execution.staging_root_dir/<run_id>, before you submit it as a new run. ${diagnostics} ${reference}"
           ;;
         *)
           printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"
