@@ -1167,14 +1167,17 @@ bypass ES admission. ES therefore submits only to a Nomad that enforces them.
   generates its secret, writes it root-only (0600) to
   `/etc/execution-substrate/nomad-acl/management-token` before the bootstrap
   call, and reuses it on later runs. It bootstraps only once Nomad names a
-  leader. If a bootstrap never took effect (no leader yet, a lost
-  response), a rerun of either script offers the saved secret again; Nomad
-  accepts it only while its ACLs are not bootstrapped. Only that script and
-  `scripts/nomad_acl_setup.sh` (as root) read it. It is never given to ES or
-  to an operator check. If Nomad is already bootstrapped and the file is
-  lost or holds another token, both scripts refuse and leave an existing
-  file as it is; recovery is Nomad's ACL bootstrap reset procedure, done by
-  hand.
+  leader, and only once a `/v1/status/leader` request succeeds and names a
+  leader. Before bootstrapping it checks the saved token with
+  `/v1/acl/token/self`; if that request gets no answer, it stops, keeps the
+  token file for a rerun and sends no bootstrap request. If a bootstrap never
+  took effect (no leader yet, a lost response), a rerun of either script
+  offers the saved secret again; Nomad accepts it only while its ACLs are not
+  bootstrapped. Only that script and `scripts/nomad_acl_setup.sh` (as root)
+  read it. It is never given to ES or to an operator check. If Nomad is
+  already bootstrapped and the file is lost or holds another token, both
+  scripts refuse and leave an existing file as it is; recovery is Nomad's ACL
+  bootstrap reset procedure, done by hand.
 - **Port holder guard (second guard)**: while Nomad is down, any local
   account can listen on its port. HTTPS stops such a holder from passing
   for Nomad: it has no certificate from Nomad's CA and cannot read Nomad's
