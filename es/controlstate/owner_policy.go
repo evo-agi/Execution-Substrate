@@ -114,20 +114,24 @@ func (s *sqliteStore) OwnerPolicyRevisions(ctx context.Context, visit func(Owner
 	return mapError(rows.Err())
 }
 
-// ownerPolicyDigest returns the digest by which the database knows a revision:
-// the one its floor names, or that of the stored document. known is false for
-// one it does not have.
-func (s *sqliteStore) ownerPolicyDigest(ctx context.Context, revision int64, floor Floor) (known bool, digest [32]byte, err error) {
-	if revision == floor.Value && floor.DigestKnown {
-		return true, floor.Digest, nil
+// checkOwnerPolicyDigest refuses digest for a revision that the database knows
+// by another one: by its floor, or by the stored document. It takes any digest
+// for a revision that the database does not have.
+func (s *sqliteStore) checkOwnerPolicyDigest(ctx context.Context, floor Floor, revision int64, digest [32]byte) error {
+	known := floor.Digest
+	if revision != floor.Value {
+		var document []byte
+		err := s.conn.QueryRowContext(ctx, ownerPolicyDocumentSQL, revision).Scan(&document)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return mapError(err)
+		}
+		known = ownerpolicy.Digest(document)
 	}
-	var document []byte
-	err = s.conn.QueryRowContext(ctx, ownerPolicyDocumentSQL, revision).Scan(&document)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, digest, nil
+	if digest != known {
+		return fmt.Errorf("its revision %d of the owner policy has the digest %s, not the given %s", revision, DigestText(known), DigestText(digest))
 	}
-	if err != nil {
-		return false, digest, mapError(err)
-	}
-	return true, ownerpolicy.Digest(document), nil
+	return nil
 }

@@ -1,6 +1,7 @@
 package ownerpolicy
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -104,7 +105,7 @@ func (n ruleNames) kindOf(part cedarast.IsNode) (kind, error) {
 		return aValue, n.alike(part.Left, setOf(element))
 	case cedarast.NodeTypeSet:
 		if len(part.Elements) == 0 {
-			return aValue, nil
+			return "", errors.New("it has an empty set, which Cedar does not take in a rule")
 		}
 		element, err := n.kindOf(part.Elements[0])
 		if err != nil {
@@ -152,7 +153,7 @@ func (n ruleNames) kindOf(part cedarast.IsNode) (kind, error) {
 	case cedarast.NodeTypeExtensionCall:
 		return aValue, n.values(part.Args...)
 	case cedarast.NodeTypeHasTag, cedarast.NodeTypeGetTag:
-		return "", fmt.Errorf("it asks for a tag, and ES gives none")
+		return "", errors.New("it asks for a tag, and ES gives none")
 	}
 	return "", notTaken(part)
 }
@@ -223,7 +224,7 @@ func (n ruleNames) kindOfLiteral(value types.Value) (kind, error) {
 func (n ruleNames) kindOfFact(about cedarast.IsNode, name types.String) (kind, error) {
 	given := resolved.RecordType{}
 	var whose string
-	if variable, ok := about.(cedarast.NodeTypeVariable); ok && variable.Name == "context" {
+	if variable, _ := about.(cedarast.NodeTypeVariable); variable.Name == "context" {
 		var names []string
 		for _, action := range n.actions {
 			names = append(names, string(action.ID))

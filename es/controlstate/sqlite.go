@@ -403,12 +403,8 @@ func Restore(ctx context.Context, dir string, trustFloor, policyFloor int64, pol
 	if before, err = store.floors(ctx); err != nil {
 		return Floors{}, Floors{}, Installation{}, err
 	}
-	known, digest, err := store.ownerPolicyDigest(ctx, policyFloor, before.OwnerPolicy)
-	if err != nil {
+	if err := store.checkOwnerPolicyDigest(ctx, before.OwnerPolicy, policyFloor, policyDigest); err != nil {
 		return Floors{}, Floors{}, Installation{}, err
-	}
-	if known && digest != policyDigest {
-		return Floors{}, Floors{}, Installation{}, fmt.Errorf("its revision %d of the owner policy has the digest %s, not the given %s", policyFloor, DigestText(digest), DigestText(policyDigest))
 	}
 	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := execOne(ctx, tx, restoreEpochSQL); err != nil {

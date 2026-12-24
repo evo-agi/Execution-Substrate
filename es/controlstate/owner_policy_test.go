@@ -275,9 +275,9 @@ func TestRestoreSetsTheOwnerPolicyFloor(t *testing.T) {
 	}
 }
 
-// A read of the stored revision that fails ends the restore. It never counts
-// as a revision that the database does not have.
-func TestRestoreFailsWhenAStoredRevisionCannotBeRead(t *testing.T) {
+// A read of the stored revision that fails is an error. It never counts as a
+// revision that the database does not have, which may have any digest.
+func TestAnUnreadableRevisionIsNotAMissingOne(t *testing.T) {
 	ctx := context.Background()
 	dir := newFolder(t)
 	initAt(t, dir, 0)
@@ -286,8 +286,8 @@ func TestRestoreFailsWhenAStoredRevisionCannotBeRead(t *testing.T) {
 	if _, err := store.conn.ExecContext(ctx, `ALTER TABLE es_owner_policy RENAME TO kept`); err != nil {
 		t.Fatal(err)
 	}
-	if known, _, err := store.ownerPolicyDigest(ctx, 1, Floor{Value: 2, DigestKnown: true}); known || err == nil {
-		t.Fatalf("a revision that cannot be read: known %t, %v", known, err)
+	if err := store.checkOwnerPolicyDigest(ctx, policyFloorOf(t, store), 0, [32]byte{1}); err == nil {
+		t.Fatal("a revision that cannot be read counts as one that the database does not have")
 	}
 }
 

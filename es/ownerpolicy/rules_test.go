@@ -223,7 +223,7 @@ func TestLoadRulesRefusesWhatESDoesNotTake(t *testing.T) {
 		{"a rule for actions in a group", `@id("in") permit (principal, action in ES::Action::"run", resource);`, "rule in does not name what it permits"},
 		{"an action ES does not ask about", ownerpolicytest.Rule("new", "", "delete"), "rule new does not fit the facts ES gives"},
 		{"an entity without its namespace", `@id("bare") permit (principal == Caller::"a", action == ES::Action::"run", resource);`, "rule bare does not fit the facts ES gives"},
-		{"a fact ES does not give", ownerpolicytest.Rule("fact", `context.color == "red"`, "run"), "rule fact does not fit the facts ES gives"},
+		{"a fact ES does not give", ownerpolicytest.Rule("fact", `context.color == "red"`, "run"), "rule fact does not fit the facts ES gives: attribute `color` "},
 		{"a fact of another effect", ownerpolicytest.Rule("fact", `context.egress_lane == "a"`, "run", "use_network"), "rule fact does not fit the facts ES gives"},
 		{"a fact compared with another type", ownerpolicytest.Rule("type", `context.cpu == "100"`, "run"), "rule type does not fit the facts ES gives"},
 		{"an attribute ES does not give", ownerpolicytest.Rule("attribute", `resource.name == "a"`, "run"), "rule attribute does not fit the facts ES gives"},
@@ -254,6 +254,7 @@ func TestLoadRulesRefusesWhatESDoesNotTake(t *testing.T) {
 	}
 	for name, rules := range map[string]string{
 		"one action":       `@id("a") permit (principal, action == ES::Action::"run", resource);`,
+		"a fact with ==":   `@id("a") permit (principal, action == ES::Action::"mount", resource) when { context.target_path == "/a" };`,
 		"the longest id":   ownerpolicytest.Rule("0._-"+strings.Repeat("z", 60), "", "run"),
 		"a tab":            "\t" + good,
 		"a comment":        "// why\n" + good,

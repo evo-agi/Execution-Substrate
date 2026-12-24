@@ -52,6 +52,8 @@ func TestLoadRulesRefusesAQuestionAboutANameESNeverGives(t *testing.T) {
 		requireRefused(t, c.name, ruleFor("unless { "+c.condition+" }", "run"), c.want)
 		requireRefused(t, c.name+", in the second condition", ruleFor("when { true } when { !("+c.condition+") }", "run"), c.want)
 	}
+	requireRefused(t, "a misspelled fact in a rule for one action",
+		`@id("a") permit (principal, action == ES::Action::"run", resource) unless { context has timeout && context.timeout > 3600 };`, `for run, context has no "timeout": it has `+runFacts)
 	requireRefused(t, "a fact that neither action has", ruleFor(`unless { context has target_path }`, "run", "use_network"),
 		`for run and use_network, context has no "target_path": it has cpu, egress_lane, memory_mb, runtime_profile, timeout_seconds`)
 	requireRefused(t, "a misspelled attribute of the package that runs", ruleFor(`unless { context.package has publsher }`, "mount"),
@@ -101,6 +103,7 @@ func TestLoadRulesRefusesAMixOfCallersPackagesActionsAndValues(t *testing.T) {
 		`context == context`:                                             `it uses context as a whole: name one fact of it, as in context.cpu`,
 		`(if true then context else context) has cpu`:                    `it uses context as a whole: name one fact of it, as in context.cpu`,
 		`{typo: 1} has typo`:                                             `it uses a form of Cedar that ES does not take (Record)`,
+		`[].contains(1)`:                                                 `it has an empty set, which Cedar does not take in a rule`,
 		`[1].isEmpty()`:                                                  `it uses a form of Cedar that ES does not take (IsEmpty)`,
 	} {
 		requireRefused(t, condition, ruleFor("unless { false && ("+condition+") }", "run"), want)
