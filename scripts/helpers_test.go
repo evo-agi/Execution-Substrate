@@ -319,7 +319,8 @@ func TestEveryTopLevelShellScriptIsExecutable(t *testing.T) {
 	} else if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("git", "-C", executionSubstrateRepoRoot, "ls-files", "-s", "--", "scripts")
+	cmd := exec.Command("git", "ls-files", "-s", "--", "scripts")
+	cmd.Dir = executionSubstrateRepoRoot
 	output, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("git ls-files scripts: %v", err)
@@ -429,8 +430,9 @@ func standInLoopFault(text string) string {
 // TestStandInLoopsHaveALimit reads every string expression in the scripts
 // test files and refuses a stand-in loop with no limit. The shapes are the
 // ones this package's stand-ins had; the repaired forms are the ones the
-// stand-ins use now. The guard cannot see a blocking open or read of a named
-// pipe, or a sleep, because neither is an endless loop in the text.
+// stand-ins use now. It cannot read a blocking open or read (for example of a
+// named pipe), a sleep's duration, or a wait outside these loop forms; those
+// stand-ins are bounded by hand and listed in the report.
 func TestStandInLoopsHaveALimit(t *testing.T) {
 	scripts, unresolved := remoteAlphaESStatusFixtureScripts(t)
 	scanned, sawLoop := 0, 0

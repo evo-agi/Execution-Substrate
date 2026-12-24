@@ -1231,7 +1231,7 @@ func TestRemoteAlphaUpgradeESRulesRunEndsDescendantsAfterANormalExit(t *testing.
 	runnerScript := "#!/bin/sh\n" +
 		"( \"$1\" \"$2\" ) >/dev/null 2>&1 &\n" +
 		"i=0\n" +
-		"while [ ! -s \"$2\" ] && [ \"$i\" -lt 2200 ]\n" +
+		"while [ ! -s \"$2\" ] && [ \"$i\" -lt 11000 ]\n" +
 		"do\n" +
 		"    sleep 0.01\n" +
 		"    i=$((i + 1))\n" +
@@ -1844,7 +1844,11 @@ print(json.dumps(m.main(["--host-root", sys.argv[4], "rollback", "--backup-dir",
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
+		t.Cleanup(func() {
+			if cmd.ProcessState == nil {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+		})
 		deadline := time.Now().Add(60 * time.Second)
 		for {
 			_, err := os.Stat(marker)

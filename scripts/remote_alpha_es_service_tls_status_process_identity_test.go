@@ -109,6 +109,7 @@ def start(name,stay=True):
     if pid==0:
         code=1
         try:
+            signal.signal(signal.SIGALRM, lambda *_args: os._exit(1))
             signal.alarm(118)
             for fd in [ready_r,hold_w]+held:os.close(fd)
             os.setsid()

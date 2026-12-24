@@ -1274,9 +1274,10 @@ const remoteAlphaESChildNamespaceFixedChild = `
 child=root/"fixed-openssl"
 child.write_text('''#!/usr/bin/python3 -I
 import os,signal,sys,time
+signal.signal(signal.SIGALRM, lambda *_args: os._exit(1))
 signal.alarm(118)
 mode,fifo,release=sys.argv[1:4]
-lapse=float(sys.argv[4]) if len(sys.argv)>4 else 60.0
+lapse=float(sys.argv[4]) if len(sys.argv)>4 else 110.0
 out=os.open(fifo,os.O_WRONLY)
 ready_r,ready_w=os.pipe()
 def say(label):
@@ -1290,7 +1291,7 @@ def detach(label,ignore=True,keep=()):
         signal.signal(signal.SIGTERM,signal.SIG_IGN);signal.signal(signal.SIGHUP,signal.SIG_IGN)
     say(label);os.write(ready_w,b"r");os.close(ready_w)
 def stay():
-    end=time.monotonic()+60
+    end=time.monotonic()+110
     while time.monotonic()<end and not os.path.exists(release):time.sleep(0.02)
     os._exit(0 if os.path.exists(release) else 1)
 say("fixed")
@@ -1319,7 +1320,7 @@ if os.fork()==0:
             if os.fork()==0:detach("escaped");stay()
             os._exit(0)
         if mode=="relay":
-            os.setsid();detach("escaped");end=time.monotonic()+60
+            os.setsid();detach("escaped");end=time.monotonic()+110
             while time.monotonic()<end and not os.path.exists(release):
                 if os.fork()>0:os._exit(0)
                 time.sleep(0.005)
@@ -1502,7 +1503,7 @@ record("an orphan that stays in the group is reaped by the anchor and does not h
        result==(0,b"fixed",b"") and raised is None and alive is False and orphans==[]
        and "stayed" in seen and seen["stayed"][2]==2,(result,raised,alive,orphans,seen))
 # The descendant would end by itself only after LAPSE seconds.
-LAPSE=15.0
+LAPSE=110.0
 for mode,label in (("zombie","a descendant outside the group that keeps an ended child unreaped in it"),
                    ("qalive","a descendant outside the group that keeps a living child in it, unreaped once killed")):
     result,raised,alive,released,seen,orphans=command(mode,mode,str(LAPSE))
@@ -1652,9 +1653,10 @@ const remoteAlphaESChildNamespaceHostileChild = remoteAlphaESChildNamespaceFixed
 hostile=root/"hostile-openssl"
 hostile.write_text('''#!/usr/bin/python3 -I
 import ctypes,os,signal,sys,time
+signal.signal(signal.SIGALRM, lambda *_args: os._exit(1))
 signal.alarm(118)
 mode,fifo,release=sys.argv[1:4]
-lapse=float(sys.argv[4]) if len(sys.argv)>4 else 60.0
+lapse=float(sys.argv[4]) if len(sys.argv)>4 else 110.0
 out=os.open(fifo,os.O_WRONLY)
 ready_r,ready_w=os.pipe()
 libc=ctypes.CDLL(None,use_errno=True)
@@ -1827,7 +1829,7 @@ def attacked(mode,seen):
     # The descendant did to the anchor what its mode says, or the kernel refused it.
     if mode.startswith("pipe"):return "kept" in seen and seen["kept"][0]>=1
     return "seized" in seen
-LAPSE=8.0
+LAPSE=110.0
 for mode,label in (("pipe-zombie","a descendant that keeps the control pipe open"),
                    ("stop-zombie","a descendant that stopped the anchor")):
     fifo=root/("events-"+mode);release=root/("release-"+mode)

@@ -576,7 +576,7 @@ if LINGER and args[:1] == ["run"] and ("-joinTokenFile" in args or "-joinToken" 
     import signal
     def linger(signum, frame):
         open(LINGERING, "w").close()
-        deadline = time.time() + 30
+        deadline = time.time() + 110
         while os.path.exists(LINGER) and time.time() < deadline:
             time.sleep(0.05)
         if os.path.exists(LINGER):

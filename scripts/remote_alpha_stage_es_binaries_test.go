@@ -1213,7 +1213,7 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveHelperCannotStartAfterTheR
 			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(), interactiveESBinaryDeploymentStageShellWithBatch("late-batch", outputDir, tc.batch, fmt.Sprintf(`
     (
       found=0
-      for ((i = 0; i < 600; i++)); do
+      for ((i = 0; i < 1100; i++)); do
         if [[ -e %q ]]; then found=1; break; fi
         sleep 0.1
       done
