@@ -8411,8 +8411,10 @@ or `rollback_failed`, with the failure. A `rollback_failed` always records
 once without waiting, in every case (a service that does not stop, a file
 that cannot be put back, a service that does not start, a Nomad without a
 leader); what the restore put back and removed before the failure is in
-the rollback result too. If reading `after_rollback` fails, `rollback_failure`
-keeps the first error and `after_rollback` records the read error.
+the rollback result too. If reading part of the state for `after_rollback`
+fails, `rollback_failure` keeps the first error and `after_rollback` records
+what could be read under its name, with an `error` that names what could not
+be read and why.
 `rollback` does the same from a backup folder, ignoring `SIGHUP`, and exits
 1 on any of those failures. `rollback` and `restore`, run by hand, print
 their JSON result even when the restore fails, then fail with the error

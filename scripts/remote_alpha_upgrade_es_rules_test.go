@@ -653,7 +653,18 @@ func TestRemoteAlphaUpgradeESRulesBackupAndRestore(t *testing.T) {
 			}
 			entry[tc.field] = value + 4242
 			writeManifest(t, path, manifest)
+			beforeInfo, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
 			stdout, stderr, code := runUpgradeESPython(t, "restore", "--backup-dir", backupDir)
+			afterInfo, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if os.SameFile(beforeInfo, afterInfo) {
+				t.Fatalf("restore did not try to write %s: it is the same file afterwards", target)
+			}
 			if os.Geteuid() == 0 {
 				if code != 0 {
 					t.Fatalf("restore exited %d: %s", code, stderr)
@@ -943,6 +954,83 @@ except m.Refusal as exc:
 	if errText != "healthcheck.env has no CA_CERT" {
 		t.Fatalf("refusal %q, want %q", errText, "healthcheck.env has no CA_CERT")
 	}
+}
+
+func TestRemoteAlphaUpgradeESRulesHostStateKeepsWhatItCouldRead(t *testing.T) {
+	t.Run("each read is reported when the other fails", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			WithoutServices map[string]any `json:"without_services"`
+			WithoutHealth   map[string]any `json:"without_health"`
+			WithoutBoth     map[string]any `json:"without_both"`
+		}](t, `
+def no_services():
+    raise m.Refusal("systemctl is-active did not finish")
+def no_health():
+    raise m.Refusal("healthcheck.env is missing")
+m.services_active = no_services
+m.service_health = lambda: {"https://es/health": "ready"}
+without_services = m.host_state()
+m.services_active = lambda: {"es": "active"}
+m.service_health = no_health
+without_health = m.host_state()
+m.services_active = no_services
+m.service_health = no_health
+without_both = m.host_state()
+print(json.dumps({"without_services": without_services, "without_health": without_health, "without_both": without_both}))
+`)
+		withoutServices := got.WithoutServices
+		if len(withoutServices) != 2 || withoutServices["error"] != "services: systemctl is-active did not finish" {
+			t.Fatalf("host_state without services %v, want the health answers and the services error", withoutServices)
+		}
+		if _, ok := withoutServices["health"].(map[string]any); !ok {
+			t.Fatalf("host_state without services %v lost the health answers", withoutServices)
+		}
+		withoutHealth := got.WithoutHealth
+		if len(withoutHealth) != 2 || withoutHealth["error"] != "health: healthcheck.env is missing" {
+			t.Fatalf("host_state without health %v, want the services and the health error", withoutHealth)
+		}
+		if fmt.Sprint(withoutHealth["services"]) != "map[es:active]" {
+			t.Fatalf("host_state without health %v lost the services", withoutHealth)
+		}
+		withoutBoth := got.WithoutBoth
+		want := "services: systemctl is-active did not finish; health: healthcheck.env is missing"
+		if len(withoutBoth) != 1 || withoutBoth["error"] != want {
+			t.Fatalf("host_state without either %v, want only the error %q", withoutBoth, want)
+		}
+	})
+
+	t.Run("a failed wait keeps readable state and its error", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			OK    bool           `json:"ok"`
+			State map[string]any `json:"state"`
+			Calls int            `json:"calls"`
+		}](t, `
+calls = []
+def health():
+    calls.append(1)
+    if len(calls) == 1:
+        raise m.Refusal("health read failed")
+    return {"https://es/health": "ready"}
+m.service_health = health
+m.services_active = lambda: {"es": "active"}
+m.wait_for = lambda predicate, seconds, step=2: predicate()
+ok, state = m.health_after_restore()
+print(json.dumps({"ok": ok, "state": state, "calls": len(calls)}))
+`)
+		if got.OK || got.Calls != 2 {
+			t.Fatalf("health_after_restore after a failed wait returned %v", got)
+		}
+		state := got.State
+		if fmt.Sprint(state["services"]) != "map[es:active]" {
+			t.Fatalf("health_after_restore state %v lost the services", state)
+		}
+		if _, ok := state["health"].(map[string]any); !ok {
+			t.Fatalf("health_after_restore state %v lost the health answers", state)
+		}
+		if state["error"] != "health: health read failed" {
+			t.Fatalf("health_after_restore error %v, want the wait error", state["error"])
+		}
+	})
 }
 
 func TestRemoteAlphaUpgradeESRulesPayloadMustBeRootsAndUntampered(t *testing.T) {

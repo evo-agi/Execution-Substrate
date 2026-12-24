@@ -1891,19 +1891,28 @@ def restore_host(backup_dir, log):
 
 
 def host_state():
-    """The services and health answers, read once and without waiting."""
-    try:
-        return {"services": services_active(), "health": service_health()}
-    except Exception as exc:  # noqa: BLE001 - reported, never raised
-        return {"error": str(exc)}
+    """The services and health answers, each read once and without waiting.
+    A read that fails is named in "error"; the other is still reported."""
+    state, errors = {}, []
+    for name, read in (("services", services_active), ("health", service_health)):
+        try:
+            state[name] = read()
+        except Exception as exc:  # noqa: BLE001 - reported, never raised
+            errors.append(f"{name}: {exc}")
+    if errors:
+        state["error"] = "; ".join(errors)
+    return state
 
 
 def health_after_restore():
     try:
         ok = wait_for(lambda: healthy(service_health()), ES_WAIT_SECONDS)
-        return bool(ok), host_state()
     except Exception as exc:  # noqa: BLE001 - reported, never raised
-        return False, {"error": str(exc)}
+        state = host_state()
+        state.setdefault("error", f"health: {exc}")
+        return False, state
+    state = host_state()
+    return bool(ok) and "error" not in state, state
 
 
 class Interrupted(Exception):

@@ -1164,6 +1164,79 @@ func TestAGSUpgradeRollbackFailsWhenARestoreStepFails(t *testing.T) {
 			t.Fatalf("rollback steps %v lack the restored config step", steps)
 		}
 	})
+
+	t.Run("a restored file changes after restart while a restore step failed", func(t *testing.T) {
+		h := newAGSRuleHost(t)
+		h.upgrade()
+		dir := h.onlyBackup()
+		h.mark("write-config-once-at-restart-ags", "changed after the restart\n")
+		h.env = append(h.env, "AGS_UPGRADE_TEST_FAIL_AT=restored-ags")
+		report, stderr, code := h.rollback(dir)
+		if code != 1 || report["result"] != "rollback_failed" {
+			t.Fatalf("rollback exit %d result %v\n%s", code, report["result"], stderr)
+		}
+		failure := fmt.Sprint(report["rollback_failure"])
+		t.Logf("refusal: %s", failure)
+		if !strings.Contains(failure, "/"+agsUpgradeConfig) {
+			t.Fatalf("rollback_failure %q does not name %s", failure, "/"+agsUpgradeConfig)
+		}
+		if !strings.Contains(failure, "no longer holds what the rollback put back after ags restarted") {
+			t.Fatalf("rollback_failure %q does not name the changed file", failure)
+		}
+		steps, ok := report["rollback_steps"].([]any)
+		if !ok {
+			t.Fatalf("rollback report has no steps: %v", report["rollback_steps"])
+		}
+		found := false
+		for _, raw := range steps {
+			step, ok := raw.(map[string]any)
+			if !ok {
+				t.Fatalf("rollback step %v is not an object", raw)
+			}
+			if step["step"] == "restore /"+agsUpgradeBinary && step["result"] == "failed" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("rollback steps %v lack the failed ags binary step", steps)
+		}
+	})
+
+	t.Run("the wait raises an error after a failed step", func(t *testing.T) {
+		h := newAGSRuleHost(t)
+		h.upgrade()
+		dir := h.onlyBackup()
+		if err := os.Remove(h.path("etc/execution-substrate/healthcheck.env")); err != nil {
+			t.Fatal(err)
+		}
+		h.env = append(h.env, "AGS_UPGRADE_TEST_FAIL_AT=restored-ags.json")
+		report, stderr, code := h.rollback(dir)
+		if code != 1 || report["result"] != "rollback_failed" {
+			t.Fatalf("rollback exit %d result %v\n%s", code, report["result"], stderr)
+		}
+		errText := fmt.Sprint(report["after_rollback_error"])
+		t.Logf("after_rollback_error: %s", errText)
+		if !strings.Contains(errText, "healthcheck.env") {
+			t.Fatalf("after_rollback_error %q does not hold the wait error", errText)
+		}
+		steps, ok := report["rollback_steps"].([]any)
+		if !ok {
+			t.Fatalf("rollback report has no steps: %v", report["rollback_steps"])
+		}
+		found := false
+		for _, raw := range steps {
+			step, ok := raw.(map[string]any)
+			if !ok {
+				t.Fatalf("rollback step %v is not an object", raw)
+			}
+			if step["step"] == "restore /"+agsUpgradeConfig && step["result"] == "failed" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("rollback steps %v lack the failed ags config step", steps)
+		}
+	})
 }
 
 func writeAGSRuleRecord(t *testing.T, path string, doc map[string]any) {

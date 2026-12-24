@@ -153,6 +153,18 @@ func rollbackJSON(t *testing.T, stdout string) map[string]any {
 	return parseJSONOutput(t, "rollback output", stdout[at+1:])
 }
 
+func printedReport(t *testing.T, label, stdout string) map[string]any {
+	t.Helper()
+	at := strings.LastIndex(stdout, "\n{\n")
+	if at < 0 && strings.HasPrefix(stdout, "{\n") {
+		return parseJSONOutput(t, label, stdout)
+	}
+	if at < 0 {
+		t.Fatalf("%s printed no JSON report:\n%s", label, stdout)
+	}
+	return parseJSONOutput(t, label, stdout[at+1:])
+}
+
 func replaceWithNonEmptyDir(t *testing.T, path string) {
 	t.Helper()
 	if err := os.RemoveAll(path); err != nil {
@@ -176,6 +188,60 @@ func wrapACLSetupCheck(t *testing.T, h *upgradeHost, actions string) {
 		"if [[ \"${1:-}\" == \"check\" ]]; then\n" + actions + "\nfi\n" +
 		"exec \"$(dirname \"$0\")/acl-setup-original\" \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(h.bin, "acl-setup"), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// wrapSystemctlForStateRead replaces the fake systemctl with one that fails
+// to give an answer when the multi-unit state read is asked for while the
+// marker services-state-unreadable is present.
+func wrapSystemctlForStateRead(t *testing.T, h *upgradeHost) {
+	t.Helper()
+	original := filepath.Join(h.bin, "systemctl-original")
+	if err := os.Rename(filepath.Join(h.bin, "systemctl"), original); err != nil {
+		t.Fatal(err)
+	}
+	body := `#!/usr/bin/env bash
+set -u
+s="$FAKE_STATE"
+if [[ -e "$s/services-state-unreadable" && "$1" == "is-active" && $# -gt 2 ]]
+then
+  echo "systemctl $*" >> "$s/calls.log"
+  printf '\377\n'
+  exit 0
+fi
+exec "$(dirname "$0")/systemctl-original" "$@"
+`
+	if err := os.WriteFile(filepath.Join(h.bin, "systemctl"), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// wrapCurlForSecondHealthRead replaces the fake curl with one that removes
+// healthcheck.env after the first complete health read, so the second read
+// cannot start.
+func wrapCurlForSecondHealthRead(t *testing.T, h *upgradeHost) {
+	t.Helper()
+	original := filepath.Join(h.bin, "curl-original")
+	if err := os.Rename(filepath.Join(h.bin, "curl"), original); err != nil {
+		t.Fatal(err)
+	}
+	body := `#!/usr/bin/env bash
+set -u
+s="$FAKE_STATE"
+url="${@: -1}"
+if [[ "$url" == */health || "$url" == */v1/executions:contract ]]
+then
+  n=$(( $(cat "$s/health-curl-count" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" > "$s/health-curl-count"
+  if [[ "$n" == 3 ]]
+  then
+    rm -f "$FAKE_HOST_ROOT/etc/execution-substrate/healthcheck.env"
+  fi
+fi
+exec "$(dirname "$0")/curl-original" "$@"
+`
+	if err := os.WriteFile(filepath.Join(h.bin, "curl"), []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -368,6 +434,47 @@ func TestRemoteAlphaUpgradeESRestoreTriesEveryFile(t *testing.T) {
 			if string(data) != "old "+names[i]+"\n" || modeOf(t, full[i]) != 0o640 {
 				t.Fatalf("%s holds %q mode %04o after restore", full[i], data, modeOf(t, full[i]))
 			}
+		}
+	})
+
+	t.Run("five files that fail are all named and the line ends there", func(t *testing.T) {
+		dir := t.TempDir()
+		full := make([]string, 5)
+		for i := range full {
+			full[i] = filepath.Join(dir, fmt.Sprintf("file-%d", i))
+			if err := os.WriteFile(full[i], []byte("old\n"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+		}
+		backupDir := filepath.Join(t.TempDir(), "backup")
+		args := []string{"backup", "--backup-dir", backupDir}
+		for _, path := range full {
+			args = append(args, "--path", path)
+		}
+		if _, stderr, code := runUpgradeESPython(t, args...); code != 0 {
+			t.Fatalf("backup exited %d: %s", code, stderr)
+		}
+		for _, path := range full {
+			replaceWithNonEmptyDir(t, path)
+		}
+		stdout, stderr, code := runUpgradeESPython(t, "restore", "--backup-dir", backupDir)
+		if code != 1 {
+			t.Fatalf("restore exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
+		}
+		t.Logf("refusal: %s", strings.TrimSpace(stderr))
+		report := parseJSONOutput(t, "restore output", stdout)
+		failed := objectList(t, report["failed"])
+		if len(failed) != 5 {
+			t.Fatalf("failed %v, want five paths", failed)
+		}
+		for i, entry := range failed {
+			if entry["path"] != full[i] || fmt.Sprint(entry["error"]) == "" {
+				t.Fatalf("failed[%d] = %v, want %s with an error", i, entry, full[i])
+			}
+		}
+		wantError := "remote alpha ES upgrade refused: restore failed: 5 path(s) not back: " + strings.Join(full, ", ")
+		if got := restoreRefusal(stderr); got != wantError {
+			t.Fatalf("error line %q, want %q", got, wantError)
 		}
 	})
 
@@ -724,16 +831,110 @@ rm -f "$FAKE_HOST_ROOT/etc/execution-substrate/healthcheck.env"`)
 			t.Fatalf("rollback_failure %q lost the first error %s", failure, target)
 		}
 		after := objectValue(t, summary["after_rollback"], "after_rollback")
-		if len(after) != 1 {
-			t.Fatalf("after_rollback %v, want only the read error", summary["after_rollback"])
+		wantState := wantHostState("inactive", "inactive")
+		if !reflect.DeepEqual(after["services"], wantState["services"]) {
+			t.Fatalf("after_rollback services %v, want %v", after["services"], wantState["services"])
 		}
-		if !strings.Contains(fmt.Sprint(after["error"]), "healthcheck.env") {
-			t.Fatalf("after_rollback error %v does not name healthcheck.env", after["error"])
+		if _, ok := after["health"]; ok {
+			t.Fatalf("after_rollback %v holds health answers it could not read", after)
+		}
+		if len(after) != 2 {
+			t.Fatalf("after_rollback %v, want the services and the read error", summary["after_rollback"])
+		}
+		errText := fmt.Sprint(after["error"])
+		t.Logf("after_rollback error: %s", errText)
+		if !strings.HasPrefix(errText, "health: ") || !strings.Contains(errText, "healthcheck.env") {
+			t.Fatalf("after_rollback error %q does not name the unreadable health answers and healthcheck.env", errText)
 		}
 		rollback := objectValue(t, summary["rollback"], "rollback")
 		failed := objectList(t, rollback["failed"])
 		if len(failed) != 1 || failed[0]["path"] != target {
 			t.Fatalf("failed %v, want only %s", failed, target)
+		}
+	})
+
+	t.Run("a folder stands where es.json belongs", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h.mark("acl-check-fails", "")
+		wrapACLSetupCheck(t, h, `rm -rf "$FAKE_HOST_ROOT/etc/execution-substrate/es.json"
+mkdir -p "$FAKE_HOST_ROOT/etc/execution-substrate/es.json"
+printf keep > "$FAKE_HOST_ROOT/etc/execution-substrate/es.json/keep"`)
+		summary := applyRollbackFailure(t, h)
+		target := h.path("etc/execution-substrate/es.json")
+		if !strings.Contains(fmt.Sprint(summary["rollback_failure"]), target) {
+			t.Fatalf("rollback_failure %v does not name %s", summary["rollback_failure"], target)
+		}
+		after := objectValue(t, summary["after_rollback"], "after_rollback")
+		wantServices := wantHostState("inactive", "inactive")["services"]
+		if !reflect.DeepEqual(after["services"], wantServices) {
+			t.Fatalf("after_rollback services %v, want %v", after["services"], wantServices)
+		}
+		if _, ok := after["health"]; ok {
+			t.Fatalf("after_rollback %v holds health answers it could not read", after)
+		}
+		if len(after) != 2 {
+			t.Fatalf("after_rollback %v, want the services and the read error", summary["after_rollback"])
+		}
+		errText := fmt.Sprint(after["error"])
+		t.Logf("after_rollback error: %s", errText)
+		if !strings.HasPrefix(errText, "health: ") || !strings.Contains(errText, "es.json") ||
+			!strings.Contains(errText, "not a regular file") {
+			t.Fatalf("after_rollback error %q does not name health and es.json with its error", errText)
+		}
+	})
+
+	t.Run("the services cannot be read and the health answers can", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		wrapSystemctlForStateRead(t, h)
+		h.env["PYTHONUTF8"] = "1"
+		h.mark("acl-check-fails", "")
+		h.mark("fail-stop-es", "1")
+		wrapACLSetupCheck(t, h, `touch "$FAKE_STATE/services-state-unreadable"`)
+		summary := applyRollbackFailure(t, h)
+		if !strings.Contains(fmt.Sprint(summary["rollback_failure"]), "Failed to stop es") {
+			t.Fatalf("rollback_failure %v is not the stop failure", summary["rollback_failure"])
+		}
+		after := objectValue(t, summary["after_rollback"], "after_rollback")
+		if _, ok := after["services"]; ok {
+			t.Fatalf("after_rollback %v holds services it could not read", after)
+		}
+		wantHealth := wantHostState("active", "active")["health"]
+		if !reflect.DeepEqual(after["health"], wantHealth) {
+			t.Fatalf("after_rollback health %v, want %v", after["health"], wantHealth)
+		}
+		if len(after) != 2 {
+			t.Fatalf("after_rollback %v, want the health answers and the read error", summary["after_rollback"])
+		}
+		errText := fmt.Sprint(after["error"])
+		t.Logf("after_rollback error: %s", errText)
+		if !strings.HasPrefix(errText, "services: ") || !strings.Contains(errText, "codec") {
+			t.Fatalf("after_rollback error %q does not name the unreadable services and why", errText)
+		}
+	})
+
+	t.Run("apply after a failed restore reads the health state once without waiting", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h.mark("acl-check-fails", "")
+		wrapACLSetupCheck(t, h, `: > "$FAKE_STATE/calls.log"
+rm -rf "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support"
+mkdir -p "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support"
+printf keep > "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support/keep"`)
+		summary := applyRollbackFailure(t, h)
+		target := h.path("usr/local/bin/es-runtime-support")
+		if !strings.Contains(fmt.Sprint(summary["rollback_failure"]), target) {
+			t.Fatalf("rollback_failure %v does not name %s", summary["rollback_failure"], target)
+		}
+		wantState := wantHostState("inactive", "inactive")
+		if !reflect.DeepEqual(summary["after_rollback"], wantState) {
+			t.Fatalf("after_rollback %v, want %v", summary["after_rollback"], wantState)
+		}
+		wantCurls := []string{
+			"curl https://127.0.0.1:8445/health",
+			"curl https://127.0.0.1:8445/v1/executions:contract",
+			"curl https://127.0.0.1:8444/health",
+		}
+		if curls := h.calls("curl"); !reflect.DeepEqual(curls, wantCurls) {
+			t.Fatalf("curl calls %v, want one health read %v", curls, wantCurls)
 		}
 	})
 }
@@ -824,6 +1025,45 @@ func TestRemoteAlphaUpgradeESRollbackAndRestoreFailPrintJSON(t *testing.T) {
 		}
 	})
 
+	t.Run("rollback by hand when the health state cannot be read", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		if _, stderr, code := h.apply(); code != 0 {
+			t.Fatalf("apply exited %d: %s", code, stderr)
+		}
+		backupDir, _ := readSummary(t, h)
+		target := h.path("usr/local/bin/es-runtime-support")
+		replaceWithNonEmptyDir(t, target)
+		if err := os.Remove(h.path("etc/execution-substrate/healthcheck.env")); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+		if code != 1 {
+			t.Fatalf("rollback exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
+		}
+		t.Logf("refusal: %s", strings.TrimSpace(stderr))
+		report := rollbackJSON(t, stdout)
+		after := objectValue(t, report["after"], "rollback after")
+		wantServices := wantHostState("inactive", "inactive")["services"]
+		if !reflect.DeepEqual(after["services"], wantServices) {
+			t.Fatalf("after services %v, want %v", after["services"], wantServices)
+		}
+		if _, ok := after["health"]; ok {
+			t.Fatalf("after %v holds health answers it could not read", after)
+		}
+		if len(after) != 2 {
+			t.Fatalf("after %v, want the services and the read error", after)
+		}
+		errText := fmt.Sprint(after["error"])
+		t.Logf("after error: %s", errText)
+		if !strings.HasPrefix(errText, "health: ") || !strings.Contains(errText, "healthcheck.env") {
+			t.Fatalf("after error %q does not name the unreadable health answers and healthcheck.env", errText)
+		}
+		wantError := "remote alpha ES upgrade refused: restore failed: 1 path(s) not back: " + target
+		if got := restoreRefusal(stderr); got != wantError {
+			t.Fatalf("error line %q, want %q", got, wantError)
+		}
+	})
+
 	t.Run("rollback by hand when a service does not stop", func(t *testing.T) {
 		h := newUpgradeHost(t, buildESConfigCheck(t))
 		if _, stderr, code := h.apply(); code != 0 {
@@ -847,6 +1087,158 @@ func TestRemoteAlphaUpgradeESRollbackAndRestoreFailPrintJSON(t *testing.T) {
 		}
 		if want := wantHostState("active", "active"); !reflect.DeepEqual(report["after"], want) {
 			t.Fatalf("after %v, want %v", report["after"], want)
+		}
+	})
+}
+
+func TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReadableState(t *testing.T) {
+	const refusal = "remote alpha ES upgrade refused: ES's and AGS's /health do not both answer ready, " +
+		"or ES's contract does not answer 200, after the rollback"
+
+	t.Run("rollback exits 1 when the services cannot be read after a good restore", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		if _, stderr, code := h.apply(); code != 0 {
+			t.Fatalf("apply exited %d: %s", code, stderr)
+		}
+		backupDir, _ := readSummary(t, h)
+		wrapSystemctlForStateRead(t, h)
+		h.env["PYTHONUTF8"] = "1"
+		h.mark("services-state-unreadable", "")
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+		if code != 1 {
+			t.Fatalf("rollback exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
+		}
+		t.Logf("refusal: %s", strings.TrimSpace(stderr))
+		report := rollbackJSON(t, stdout)
+		after := objectValue(t, report["after"], "rollback after")
+		wantHealth := wantHostState("active", "active")["health"]
+		if !reflect.DeepEqual(after["health"], wantHealth) {
+			t.Fatalf("after health %v, want %v", after["health"], wantHealth)
+		}
+		if _, ok := after["services"]; ok {
+			t.Fatalf("after %v holds services it could not read", after)
+		}
+		if len(after) != 2 {
+			t.Fatalf("after %v, want the health answers and the read error", after)
+		}
+		errText := fmt.Sprint(after["error"])
+		t.Logf("after error: %s", errText)
+		if !strings.HasPrefix(errText, "services: ") || !strings.Contains(errText, "codec") {
+			t.Fatalf("after error %q does not name the unreadable services and why", errText)
+		}
+		if got := strings.TrimSpace(stderr); got != refusal {
+			t.Fatalf("rollback error line %q, want %q", got, refusal)
+		}
+	})
+
+	t.Run("apply records rolled_back_unhealthy when the services cannot be read after a good restore", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		wrapSystemctlForStateRead(t, h)
+		h.env["PYTHONUTF8"] = "1"
+		h.mark("acl-check-fails", "")
+		wrapACLSetupCheck(t, h, `touch "$FAKE_STATE/services-state-unreadable"`)
+		stdout, stderr, code := h.apply()
+		if code != 1 || !strings.Contains(stderr, "apply failed; result rolled_back_unhealthy") {
+			t.Fatalf("apply exited %d\nstdout %s\nstderr %s", code, stdout, stderr)
+		}
+		t.Logf("refusal: %s", strings.TrimSpace(stderr))
+		_, summary := readSummary(t, h)
+		report := printedReport(t, "apply output", stdout)
+		wantHealth := wantHostState("active", "active")["health"]
+		check := func(label string, raw any) {
+			t.Helper()
+			after := objectValue(t, raw, label)
+			if _, ok := after["services"]; ok {
+				t.Fatalf("%s %v holds services it could not read", label, after)
+			}
+			if !reflect.DeepEqual(after["health"], wantHealth) {
+				t.Fatalf("%s health %v, want %v", label, after["health"], wantHealth)
+			}
+			if len(after) != 2 {
+				t.Fatalf("%s %v, want the health answers and the read error", label, after)
+			}
+			errText := fmt.Sprint(after["error"])
+			if !strings.HasPrefix(errText, "services: ") || !strings.Contains(errText, "codec") {
+				t.Fatalf("%s error %q does not name the unreadable services and why", label, errText)
+			}
+		}
+		if summary["result"] != "rolled_back_unhealthy" || report["result"] != "rolled_back_unhealthy" {
+			t.Fatalf("results summary %v printed %v, want rolled_back_unhealthy", summary["result"], report["result"])
+		}
+		if !strings.Contains(fmt.Sprint(summary["failure"]), "nomad_acl_setup.sh check failed") {
+			t.Fatalf("failure %v is not the intended acl check failure", summary["failure"])
+		}
+		check("summary after_rollback", summary["after_rollback"])
+		check("printed after_rollback", report["after_rollback"])
+	})
+
+	t.Run("rollback exits 1 when the health answers cannot be read the second time", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		if _, stderr, code := h.apply(); code != 0 {
+			t.Fatalf("apply exited %d: %s", code, stderr)
+		}
+		backupDir, _ := readSummary(t, h)
+		wrapCurlForSecondHealthRead(t, h)
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+		if code != 1 {
+			t.Fatalf("rollback exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
+		}
+		t.Logf("refusal: %s", strings.TrimSpace(stderr))
+		report := rollbackJSON(t, stdout)
+		after := objectValue(t, report["after"], "rollback after")
+		wantServices := wantHostState("active", "active")["services"]
+		if !reflect.DeepEqual(after["services"], wantServices) {
+			t.Fatalf("after services %v, want %v", after["services"], wantServices)
+		}
+		if _, ok := after["health"]; ok {
+			t.Fatalf("after %v holds health answers it could not read", after)
+		}
+		if len(after) != 2 {
+			t.Fatalf("after %v, want the services and the read error", after)
+		}
+		errText := fmt.Sprint(after["error"])
+		t.Logf("after error: %s", errText)
+		if !strings.HasPrefix(errText, "health: ") || !strings.Contains(errText, "healthcheck.env") {
+			t.Fatalf("after error %q does not name the unreadable health answers and healthcheck.env", errText)
+		}
+		if got := strings.TrimSpace(stderr); got != refusal {
+			t.Fatalf("rollback error line %q, want %q", got, refusal)
+		}
+	})
+
+	t.Run("rollback exits 1 when the health answers cannot be read before they are ready", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		if _, stderr, code := h.apply(); code != 0 {
+			t.Fatalf("apply exited %d: %s", code, stderr)
+		}
+		backupDir, _ := readSummary(t, h)
+		if err := os.Remove(h.path("etc/execution-substrate/healthcheck.env")); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+		if code != 1 {
+			t.Fatalf("rollback exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
+		}
+		t.Logf("refusal: %s", strings.TrimSpace(stderr))
+		report := rollbackJSON(t, stdout)
+		after := objectValue(t, report["after"], "rollback after")
+		wantServices := wantHostState("active", "active")["services"]
+		if !reflect.DeepEqual(after["services"], wantServices) {
+			t.Fatalf("after services %v, want %v", after["services"], wantServices)
+		}
+		if _, ok := after["health"]; ok {
+			t.Fatalf("after %v holds health answers it could not read", after)
+		}
+		if len(after) != 2 {
+			t.Fatalf("after %v, want the services and the read error", after)
+		}
+		errText := fmt.Sprint(after["error"])
+		t.Logf("after error: %s", errText)
+		if !strings.HasPrefix(errText, "health: ") || !strings.Contains(errText, "healthcheck.env") {
+			t.Fatalf("after error %q does not name the unreadable health answers and healthcheck.env", errText)
+		}
+		if got := strings.TrimSpace(stderr); got != refusal {
+			t.Fatalf("rollback error line %q, want %q", got, refusal)
 		}
 	})
 }
