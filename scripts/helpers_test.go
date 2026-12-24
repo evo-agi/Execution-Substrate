@@ -1,12 +1,25 @@
 package scripts_test
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 
 	"execution-substrate/internal/testutil"
 )
+
+// The tests here start the repository's scripts with bash and its helpers. A
+// developer's shell can name a locale the machine does not have, and bash
+// then warns on standard error before the script's own output, which fails a
+// test that reads the first line or parses the combined output although
+// nothing is wrong with the script. Start every child in the C locale; a
+// test that is about a locale sets LC_ALL or LANG for its own child instead.
+func init() {
+	if err := os.Setenv("LC_ALL", "C"); err != nil {
+		panic(err)
+	}
+}
 
 // go test runs these tests in this directory, not at the repository root.
 // They name repository files through the helpers below, which resolve a

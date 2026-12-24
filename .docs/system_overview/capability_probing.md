@@ -408,16 +408,29 @@ and a test that expects a refusal can pass for the wrong reason.
 
 Each package that has tests therefore declares a `TestMain` whose only
 statement is `os.Exit(testtmpdir.Main(m))`, from `internal/testtmpdir`, in a
-file without a build constraint. Before any test runs, `testtmpdir.Main`
-resolves the temporary directory and, when its path goes through a symbolic
-link, sets `TMPDIR` to the physical path of the same directory, so that
-`t.TempDir()` and every process the tests start use that path. It changes
-nothing where the temporary directory is already physical, as on the Linux CI
-runner, an unset `TMPDIR` included. When the directory cannot be resolved, the
-test binary runs no test and exits with status 2. A guard test applies the
-rule to every package of the module that has test files. The package's own
-tests run a test binary under a temporary directory behind a symbolic link and
-check what its tests and the processes they start see.
+file without a build constraint. Before any test runs, `testtmpdir.Main` sets
+the process umask to `0022`, and resolves the temporary directory: when its
+path goes through a symbolic link it sets `TMPDIR` to the physical path of the
+same directory, so that `t.TempDir()` and every process the tests start use
+that path. Its temporary-directory step changes nothing where the temporary
+directory is already physical, as on the Linux CI runner, an unset `TMPDIR`
+included. When the directory cannot be resolved, the test binary runs no test
+and exits with status 2. A guard test applies the rule to every package of the
+module that has test files. The package's own tests run a test binary under a
+temporary directory behind a symbolic link and check what its tests and the
+processes they start see, and run a test binary under umask `0002`, `0077`
+and `0000` and check the mode of a folder it makes and of a file a process it
+starts makes.
+
+The umask is part of the process, and every child process inherits it. ES,
+ARS, EGS and AGS refuse a root whose mode lets its group or others write, and
+many tests check the mode of folders and files they create. On many Linux
+systems a normal user has umask `0002`, with which a new folder is writable
+by the user's group and those tests fail although nothing is wrong with the
+code; CI and macOS use `0022`. Setting the umask once in `testtmpdir.Main`
+gives every test and every process a test starts the same starting value,
+whatever the shell that started `go test` has. A test that is about another
+umask sets it itself.
 
 Tests that exercise a refusal of a symbolic link create the link themselves.
 This is test hygiene only. It does not weaken any refusal of a symbolic link
