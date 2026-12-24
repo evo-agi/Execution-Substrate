@@ -206,9 +206,10 @@ func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
 			for _, tc := range []struct {
 				name string
 				// mode is the mode of the folder "shared", and owner its
-				// owner, when it is not the caller.
-				mode  uint32
-				owner int
+				// owner, when it is neither the caller nor, with ofRoot, root.
+				mode   uint32
+				owner  int
+				ofRoot bool
 				// base is the named folder, from the workspace on.
 				base string
 				// setting names the folder; the helper's own is the default.
@@ -226,6 +227,9 @@ func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
 				{name: "one that its group can write", mode: 0o770, base: "shared", problem: group},
 				{name: "one below one that its group can write", mode: 0o775, base: "shared/mine", problem: group},
 				{name: "a link to one below one that its group can write", mode: 0o2775, base: "link", problem: group},
+				{name: "one that its group can write but not read", mode: 0o730, base: "shared", problem: group},
+				{name: "one that every account can write but not read", mode: 0o703, base: "shared", problem: everyone},
+				{name: "one of root's that its group can write", mode: 0o775, ofRoot: true, base: "shared/mine", problem: group},
 				{name: "one that its group can write and that is sticky", mode: 0o1770, base: "shared"},
 				{name: "one that its group and others can only read", mode: 0o755, base: "shared"},
 				{name: "one of another account", mode: 0o755, owner: remoteAlphaOutputDirOtherAccount, base: "shared/mine", problem: other},
@@ -243,7 +247,7 @@ func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
 					if err := errors.Join(os.Symlink(mine, filepath.Join(ws.dir, "link")), os.Chown(shared, -1, os.Getegid()), syscall.Chmod(shared, tc.mode)); err != nil {
 						t.Fatal(err)
 					}
-					if tc.owner != 0 {
+					if tc.owner != 0 || tc.ofRoot {
 						remoteAlphaOutputDirGive(t, shared, tc.owner, fmt.Sprintf("%04o", tc.mode))
 					}
 					setting := tc.setting
@@ -365,6 +369,8 @@ def noted_resolve(path, *rest, **more):
     os.lstat = noted_look
     return path
 os.path.realpath = noted_resolve
+# Ubuntu reports a program that ends with an error, and resolves its path for that.
+sys.excepthook = sys.__excepthook__
 exec(compile(code, "check", "exec"))
 ' "$3"
 `
@@ -430,7 +436,7 @@ provision_supported_local_execution_roots() {
 umask "$2"
 setup
 `
-	for _, umask := range []string{"000", "002", "022", "077"} {
+	for umask, mode := range map[string]os.FileMode{"000": 0o755, "002": 0o755, "022": 0o755, "077": 0o700} {
 		t.Run("umask "+umask, func(t *testing.T) {
 			proof := filepath.Join(clientPrivateTempDir(t), "proof")
 			command := exec.Command("/bin/bash", "-c", setup, "bash", repoPath("scripts/72_supported_local_setup.sh"), umask)
@@ -445,8 +451,12 @@ setup
 			if err != nil || !strings.HasPrefix(string(base), proof+"/") {
 				t.Fatalf("env.sh names WORKDIR_BASE %q (%v), want a folder below %s", base, err, proof)
 			}
-			if info, err := os.Stat(string(base)); err != nil || !info.IsDir() {
-				t.Fatalf("the setup did not make %s: %v", base, err)
+			for _, folder := range []string{proof, string(base)} {
+				if info, err := os.Stat(folder); err != nil {
+					t.Fatalf("the setup did not make %s: %v", folder, err)
+				} else if info.Mode() != os.ModeDir|mode {
+					t.Errorf("%s has mode %v, want %v", folder, info.Mode(), os.ModeDir|mode)
+				}
 			}
 			if output, err := runClientFailuresFunction(t, "client_make_output_folder_or_die", "test", string(base), "run"); err != nil {
 				t.Errorf("no output folder in %s: %v\n%s", base, err, output)
@@ -455,7 +465,8 @@ setup
 	}
 }
 
-// The folders of the user who ran sudo are as good as root's.
+// The folders of the user who ran sudo are as good as root's, and like root's
+// not when their group can write them.
 func TestClientOutputFolderMayBelongToTheUserWhoRanSudo(t *testing.T) {
 	dir := clientPrivateTempDir(t)
 	theirs := filepath.Join(dir, "theirs")
@@ -463,17 +474,23 @@ func TestClientOutputFolderMayBelongToTheUserWhoRanSudo(t *testing.T) {
 		t.Fatal(err)
 	}
 	remoteAlphaOutputDirGive(t, theirs, remoteAlphaOutputDirOtherAccount, "0755")
-	for id, want := range map[string]string{"": "refused", "1234": "refused", "65534": "made"} {
+	check := func(id, problem string) {
+		t.Helper()
 		t.Setenv("SUDO_UID", id)
 		output, err := runClientFailuresFunction(t, "client_make_output_folder_or_die", "test", filepath.Join(theirs, "mine"), "run")
-		got := "refused"
-		if err == nil && filepath.Dir(output) == filepath.Join(theirs, "mine") {
-			got = "made"
-		}
-		if got != want {
-			t.Errorf("SUDO_UID %q: %s, want %s: %v\n%s", id, got, want, err, output)
+		if problem == "" {
+			if err != nil || filepath.Dir(output) != filepath.Join(theirs, "mine") {
+				t.Errorf("SUDO_UID %q: made %q (%v), want a folder in %s/mine", id, output, err, theirs)
+			}
+		} else if refusal := " is refused: " + theirs + " " + problem + "\n"; err == nil || !strings.Contains(output, refusal) {
+			t.Errorf("SUDO_UID %q: ended with %v, want %q:\n%s", id, err, refusal, output)
 		}
 	}
+	check("", "belongs to another account (uid 65534)")
+	check("1234", "belongs to another account (uid 65534)")
+	check("65534", "")
+	remoteAlphaOutputDirPrivileged(t, "chmod", "0775", theirs)
+	check("65534", "can be changed by its group")
 }
 
 // A link is followed once: the helper prints and uses the path behind it. A
@@ -580,7 +597,7 @@ func TestClientOutputFolderDocs(t *testing.T) {
 		compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md")),
 		"- two of these helpers keep their output in a folder that each run makes new, with mode `0700`: `scripts/60_execute_loop.sh` makes `execution-loop-*` in `$TMPDIR` (or `/tmp`), and `scripts/70_diagnostics.sh` makes `client-diagnostics-*` in `$TMPDIR` (or `/tmp`).",
 		"With `WORKDIR_BASE`, and with `--output-dir` or `DIAGNOSTICS_OUTPUT_DIR`, they make it in the folder named there, which they make with mode `0700` when it is missing.",
-		"They refuse that folder, or `$TMPDIR`, before their first request when it or a folder above it belongs to an account other than the caller, root or the user who ran sudo, or can be written by its group or by others and is not sticky. With umask `002`, as on Ubuntu, a folder that the caller made is writable by its group: `chmod go-w` on it is enough. `scripts/72_supported_local_setup.sh` makes the folder that its `env.sh` names as `WORKDIR_BASE`, and those above it, so that only their owner can write them.",
+		"They refuse that folder, or `$TMPDIR`, before their first request when it or a folder above it belongs to an account other than the caller, root or the user who ran sudo, or can be written by its group or by others and is not sticky. With umask `002`, as on Ubuntu, a folder that the caller made is writable by its group: `chmod go-w` on it is enough. `scripts/72_supported_local_setup.sh` makes its proof folder, and in it the `WORKDIR_BASE` that its `env.sh` names, so that only their owner can write them; a folder above the proof folder keeps its mode.",
 		"They print the new folder's real path as `workdir=` and `bundle_dir=`.",
 	)
 	for _, tool := range clientOutputFolders {
