@@ -148,8 +148,9 @@ client_next_step_for_category() {
   local category=$1
   local phase=${2:-}
   # An optional cause narrows a category whose advice depends on its code:
-  # the HTTP service code logs_unavailable, or the curl certificate-verify
-  # causes curl_certificate_verify and curl_certificate_verify_60.
+  # the HTTP service codes logs_unavailable and result_unavailable, or the
+  # curl certificate-verify causes curl_certificate_verify and
+  # curl_certificate_verify_60.
   local cause=${3:-}
   local certificate_verify_note=""
   local reference
@@ -170,7 +171,9 @@ client_next_step_for_category() {
       ;;
     "$(client_category_readiness)")
       if [[ "${cause}" == "logs_unavailable" ]]; then
-        printf '%s\n' "The run has not started yet or its logs are gone: check the run's status, and ask again once it runs. ${diagnostics} ${reference}"
+        printf '%s\n' "The run has not started yet or its logs are gone: check the run's status; if the run has not ended, ask again later, and if it has ended, the lifecycle helpers report that its logs are gone and how the run ended. ${diagnostics} ${reference}"
+      elif [[ "${cause}" == "result_unavailable" ]]; then
+        printf '%s\n' "ES has no result to hand out for this run right now; the message says why. Asking again for the result is safe and does not start a run. If the message says that the result bundle is not readable or not available, the operator should check ES's results folder (execution.results_root_dir) and look in es.log for a line about this run_id. ${diagnostics} ${reference}"
       else
         printf '%s\n' "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying ${phase}. ${diagnostics} ${reference}"
       fi
@@ -215,6 +218,10 @@ client_next_step_for_submit_ambiguity() {
   client_submit_ambiguity_next_step "$1" "ES may have started this run, because it could not confirm whether Nomad took the job."
 }
 
+client_next_step_for_missing_run_id() {
+  client_submit_ambiguity_next_step "$1" "ES accepted the submit, but its answer names no run_id that can be read, so ES may have started this run."
+}
+
 # client_interrupted_submit_message STATUS and client_interrupted_submit_next_step
 # CATEGORY STATUS are for a script that ends after it sent submit and before it
 # has said what the outcome was. STATUS is the HTTP status of ES's answer, or
@@ -257,6 +264,9 @@ import json
 import pathlib
 import sys
 
+def printable(value):
+    return value.encode("utf-8", "backslashreplace").decode("utf-8")
+
 path = pathlib.Path(sys.argv[1])
 if not path.exists():
     print("")
@@ -270,7 +280,7 @@ except Exception:
     raise SystemExit(0)
 
 code = payload.get("code") if isinstance(payload, dict) else None
-print("" if code is None else str(code).strip())
+print(printable("" if code is None else str(code).strip()))
 PY
 }
 
@@ -280,6 +290,9 @@ client_response_error_message() {
 import json
 import pathlib
 import sys
+
+def printable(value):
+    return value.encode("utf-8", "backslashreplace").decode("utf-8")
 
 path = pathlib.Path(sys.argv[1])
 if not path.exists():
@@ -296,7 +309,53 @@ if not isinstance(payload, dict):
     raise SystemExit(0)
 
 message = payload.get("message") or payload.get("error") or ""
-print(str(message).strip())
+print(printable(str(message).strip()))
+PY
+}
+
+client_submit_response_run_id() {
+  local path=$1
+  python3 -I - <<'PY' "$path"
+import json
+import pathlib
+import sys
+
+try:
+    payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+if not isinstance(payload, dict):
+    raise SystemExit(1)
+run_id = payload.get("run_id")
+if not isinstance(run_id, str) or run_id == "":
+    raise SystemExit(1)
+try:
+    run_id.encode("utf-8", "strict")
+except UnicodeEncodeError:
+    raise SystemExit(1)
+print(run_id)
+PY
+}
+
+client_submit_response_status() {
+  local path=$1
+  python3 -I - <<'PY' "$path"
+import json
+import pathlib
+import sys
+
+def printable(value):
+    return value.encode("utf-8", "backslashreplace").decode("utf-8")
+
+try:
+    payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+if not isinstance(payload, dict):
+    raise SystemExit(0)
+status = payload.get("status", "")
+if status:
+    print(printable(str(status)))
 PY
 }
 
@@ -496,7 +555,7 @@ client_category_for_http_failure() {
     execution_runtime_unavailable|submission_failed)
       client_category_substrate
       ;;
-    logs_unavailable|artifact_registry_unavailable|publish_failed|artifact_evidence_unavailable|payload_unavailable|trust_model_unavailable)
+    logs_unavailable|result_unavailable|artifact_registry_unavailable|publish_failed|artifact_evidence_unavailable|payload_unavailable|trust_model_unavailable)
       client_category_readiness
       ;;
     *)
@@ -515,6 +574,15 @@ client_category_for_http_failure() {
   esac
 }
 
+client_submit_5xx_code_is_before_nomad() {
+  case "$1" in
+    execution_runtime_unavailable|trust_model_unavailable|artifact_evidence_unavailable|workload_zone_vault_unavailable|payload_unavailable|submission_failed)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 client_http_failure_may_have_started_submit() {
   local phase=$1
   local status=$2
@@ -523,16 +591,25 @@ client_http_failure_may_have_started_submit() {
   if [[ "${phase}" != "submit" ]]; then
     return 1
   fi
-  if [[ "${status}" == "503" && "${code}" == "submission_failed" ]]; then
-    return 0
-  fi
-  if [[ -z "${code}" ]]; then
-    case "${status}" in
-      5[0-9][0-9])
+  case "${status}" in
+    202)
+      return 1
+      ;;
+    2[0-9][0-9])
+      return 0
+      ;;
+  esac
+  case "${status}" in
+    5[0-9][0-9])
+      if [[ "${code}" == "submission_failed" && "${status}" != "500" ]]; then
         return 0
-        ;;
-    esac
-  fi
+      fi
+      if client_submit_5xx_code_is_before_nomad "${code}"; then
+        return 1
+      fi
+      return 0
+      ;;
+  esac
   return 1
 }
 
@@ -596,6 +673,14 @@ client_next_step_for_transport_failure() {
   local detail=$3
   local category=$4
 
+  if [[ "${phase}" == "submit" ]]; then
+    case "${curl_exit}" in
+      18|23)
+        client_submit_ambiguity_next_step "${category}" "The answer to submit did not arrive in full or could not be saved, so ES may have started this run."
+        return 0
+        ;;
+    esac
+  fi
   if client_transport_failure_may_have_started_submit "${phase}" "${curl_exit}" "${detail}"; then
     client_submit_ambiguity_next_step "${category}" "No answer to submit arrived, so ES may have started this run."
     return 0
@@ -798,4 +883,20 @@ PY
     exit 1
   fi
   mktemp -d "${checked}${name}-XXXXXX"
+}
+
+client_validate_integer_setting() {
+  local phase=$1
+  local name=$2
+  local value=$3
+  local min=$4
+  local max=$5
+  local message
+
+  if (LC_ALL=C; [[ "${value}" =~ ^(0|[1-9][0-9]{0,9})$ ]]) && (( 10#${value} >= min && 10#${value} <= max )); then
+    return 0
+  fi
+  message="${name} must be a whole number from ${min} to ${max}: ${value}"
+  client_report_local_failure "${phase}" "$(client_category_input)" "${message}"
+  exit 1
 }
