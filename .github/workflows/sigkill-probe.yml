@@ -11,53 +11,24 @@ permissions:
 jobs:
   probe:
     runs-on: macos-26
-    timeout-minutes: 25
-    env:
-      GOTOOLCHAIN: local
-      GOFLAGS: -mod=readonly
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false
       - name: Versions
         run: |
           sw_vers; uname -a; sysctl hw.memsize hw.ncpu
           command -v bash python3; bash --version | head -1; ls -lO /bin/bash
           csrutil status || true
-      - name: Build the test binary
-        run: go test -c -o "$RUNNER_TEMP/scripts.test" ./scripts
-      - name: Watch who sends SIGKILL and how processes end
+      - name: Remedies under the bash of macOS
+        run: python3 -I .sigkill-probe/remedies.py /bin/bash 1000
+      - name: Crash reports
         run: |
-          sudo sh -c 'dtrace -q -x stackframes=30 -n "
-            proc:::signal-send /args[2] == 9/ { printf(\"%Y SEND9 %s(%d) -> %s(%d)\n\", walltimestamp, execname, pid, args[1]->pr_fname, args[1]->pr_pid); stack(); ustack(); }
-            proc:::exit /execname == \"bash\" && arg0 != 1/ { printf(\"%Y EXIT %s(%d) reason=%d\n\", walltimestamp, execname, pid, (int)arg0); stack(); ustack(); }
-            " > /tmp/dtrace.out 2> /tmp/dtrace.err' > /dev/null 2>&1 &
-          sleep 8; cat /tmp/dtrace.err || true
-      - name: The failing test, many times
+          sleep 20
+          ls ~/Library/Logs/DiagnosticReports | grep -c '^bash-' || true
+          grep -ho 'BUG IN CLIENT[^"]*' ~/Library/Logs/DiagnosticReports/bash-*.ips | sort | uniq -c || true
+      - name: The same under a newer bash
         run: |
-          cd scripts
-          for round in 1 2 3; do
-            "$RUNNER_TEMP/scripts.test" -test.run '^TestExecuteLoopSignaledWhileItHandlesTheEndOfSubmit$' -test.count=12 -test.v > "$RUNNER_TEMP/loop-$round.txt" 2>&1 || true
-            echo "loop $round: pass $(grep -c '^ *--- PASS: .*/' "$RUNNER_TEMP/loop-$round.txt" || true) fail $(grep -c '^ *--- FAIL: .*/' "$RUNNER_TEMP/loop-$round.txt" || true)"
-            grep -A5 'want termination by' "$RUNNER_TEMP/loop-$round.txt" || true
-          done
-          "$RUNNER_TEMP/scripts.test" -test.run '^TestSubmitSignaledWhileItHandlesTheEndOfSubmit$' -test.count=30 -test.v > "$RUNNER_TEMP/submit.txt" 2>&1 || true
-          echo "40_submit: pass $(grep -c '^ *--- PASS: .*/' "$RUNNER_TEMP/submit.txt" || true) fail $(grep -c '^ *--- FAIL: .*/' "$RUNNER_TEMP/submit.txt" || true)"
-          grep -A5 'want termination by' "$RUNNER_TEMP/submit.txt" || true
-      - name: Small scripts
-        run: python3 -I .sigkill-probe/variants.py /bin/bash 3000
-      - name: What the system says
-        if: always()
-        run: |
-          sudo pkill dtrace || true; sleep 2
-          echo "dtrace errors:"; head -20 /tmp/dtrace.err || true
-          echo "SIGKILL senders:"; grep -c SEND9 /tmp/dtrace.out || true
-          grep -A45 SEND9 /tmp/dtrace.out | head -200 || true
-          echo "bash ends:"; grep EXIT /tmp/dtrace.out | sed 's/.*reason/reason/' | sort | uniq -c || true
-          ls -lt ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports | head -40 || true
-          for f in $(sudo find ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports -name '*bash*' | head -3); do echo "== $f"; sudo head -c 9000 "$f"; done
-          log show --last 20m --style compact --predicate 'process == "kernel" AND (eventMessage CONTAINS "bash" OR eventMessage CONTAINS[c] "memorystatus: killing")' | tail -60 || true
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install bash > /dev/null 2>&1 || true
+          python3 -I .sigkill-probe/remedies.py /opt/homebrew/bin/bash 1000
