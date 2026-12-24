@@ -125,17 +125,21 @@ func TestVaultClientRefusesAWrongSetupOfARealVault(t *testing.T) {
 		}
 	})
 	t.Run("a role with another kind of token", func(t *testing.T) {
-		for role, change := range map[string]map[string]any{
-			"stored":     {"token_type": "default"},
-			"long-lived": {"token_ttl": "61s"},
+		for role, wrong := range map[string]struct {
+			change map[string]any
+			want   string
+		}{
+			"stored":     {map[string]any{"token_type": "default"}, "does not give out batch tokens that live 1 to 60 seconds"},
+			"long-lived": {map[string]any{"token_ttl": "61s"}, "does not give out batch tokens that live 1 to 60 seconds"},
+			"more-power": {map[string]any{"token_no_default_policy": false}, `gives out tokens with Vault's policy "default"`},
 		} {
 			f := v.fixture(t, role)
 			f.PutSecret(t, "token", "value")
 			if _, err := f.Store.Read(t.Context(), "token"); err != nil {
 				t.Fatalf("%s: before the change: %v", role, err)
 			}
-			v.call(t, http.MethodPost, "auth/cert/certs/"+role, change)
-			if _, err := f.Store.Read(t.Context(), "token"); err == nil || err.Error() != `Vault's role "`+role+`" does not give out batch tokens that live 1 to 60 seconds; run the Vault setup again` {
+			v.call(t, http.MethodPost, "auth/cert/certs/"+role, wrong.change)
+			if _, err := f.Store.Read(t.Context(), "token"); err == nil || err.Error() != `Vault's role "`+role+`" `+wrong.want+"; run the Vault setup again" {
 				t.Errorf("%s: Read: %v", role, err)
 			}
 		}

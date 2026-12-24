@@ -121,7 +121,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.tokens[token] = true
 	s.mu.Unlock()
-	answerJSON(w, http.StatusOK, map[string]any{"auth": map[string]any{"client_token": token, "token_type": "batch", "lease_duration": 60}})
+	answerJSON(w, http.StatusOK, map[string]any{"auth": map[string]any{"client_token": token, "token_type": "batch", "lease_duration": 60, "policies": []string{s.role}}})
 }
 
 // withToken lets a request through that brings a token from a login, and

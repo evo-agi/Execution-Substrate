@@ -128,7 +128,11 @@ func loginAnswer(token string) string {
 }
 
 func loginAnswerOfKind(token, kind string, seconds int) string {
-	encoded, err := json.Marshal(map[string]any{"auth": map[string]any{"client_token": token, "token_type": kind, "lease_duration": seconds}})
+	return loginAnswerWithPolicies(token, kind, seconds, "ags")
+}
+
+func loginAnswerWithPolicies(token, kind string, seconds int, policies ...string) string {
+	encoded, err := json.Marshal(map[string]any{"auth": map[string]any{"client_token": token, "token_type": kind, "lease_duration": seconds, "policies": policies}})
 	if err != nil {
 		panic(err)
 	}
@@ -276,6 +280,7 @@ func TestFailuresSayWhatIsWrongAndRepeatNoAnswer(t *testing.T) {
 	} {
 		loginTests = append(loginTests, test{name, 200, body, nil, `Vault's role "ags" does not give out batch tokens that live 1 to 60 seconds; run the Vault setup again`})
 	}
+	loginTests = append(loginTests, test{"a token with Vault's own policy", 200, loginAnswerWithPolicies(leak, "batch", 60, "ags", "default"), nil, `Vault's role "ags" gives out tokens with Vault's policy "default"; run the Vault setup again`})
 	readTests := []test{
 		{"sealed", 503, sealed, secretstore.ErrUnavailable, `secret store unavailable: Vault is sealed and cannot read secret "token" of role "ags"; unseal it`},
 		{"forbidden", 403, words, secretstore.ErrRefused, `secret store refused: Vault does not allow the service to read secret "token" of role "ags"; run the Vault setup again`},
@@ -594,6 +599,27 @@ func TestALoginCertificateOutsideItsTimeIsRefused(t *testing.T) {
 	}
 }
 
+// The file of a login certificate can hold a chain. The first certificate is
+// the one that logs in.
+func TestTheDatesOfALoginCertificateAreThoseOfTheFirstInItsFile(t *testing.T) {
+	t.Parallel()
+
+	s := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/auth/cert/login" {
+			answer(w, http.StatusOK, loginAnswer(token))
+			return
+		}
+		answer(w, http.StatusOK, `{"data":{"data":{"value":"secret"}}}`)
+	})
+	now := time.Now()
+	ended := selfSigned(t, &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-2 * time.Hour), NotAfter: now.Add(-time.Hour)})
+	good := s.settings.Certificate.Certificate
+	s.settings.Certificate.Certificate = [][]byte{good[0], ended.Certificate[0]}
+	if secret, err := s.store(t).Read(t.Context(), "token"); err != nil || secret != "secret" {
+		t.Errorf("Read = %q, %v", secret, err)
+	}
+}
+
 // A connection that net/http is making goes on after the call that wanted it.
 // It must not stay for as long as the other side likes.
 func TestACallThatGaveUpLeavesNoConnection(t *testing.T) {
@@ -649,7 +675,8 @@ func TestACallThatGaveUpLeavesNoConnection(t *testing.T) {
 }
 
 // fullListener returns the address of a socket that listens and whose queue is
-// full, so the system answers no further connection.
+// full, so the system answers no further connection. It skips the test on a
+// system whose queue does not fill up.
 func fullListener(t *testing.T) string {
 	t.Helper()
 	socket, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
@@ -660,7 +687,8 @@ func fullListener(t *testing.T) string {
 	if err := syscall.Bind(socket, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Listen(socket, 0); err != nil {
+	// macOS takes a queue of 0 as the longest it has.
+	if err := syscall.Listen(socket, 1); err != nil {
 		t.Fatal(err)
 	}
 	name, err := syscall.Getsockname(socket)
@@ -675,7 +703,7 @@ func fullListener(t *testing.T) string {
 		}
 		t.Cleanup(func() { _ = connection.Close() })
 	}
-	t.Fatal("the queue of the socket does not fill up")
+	t.Skip("this system's queue for a listening socket does not fill up")
 	return ""
 }
 

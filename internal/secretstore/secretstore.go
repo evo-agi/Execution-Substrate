@@ -1,6 +1,6 @@
 // Package secretstore is how a service gets at the secrets it does not keep
 // itself: it reads a secret by its name, and has a message signed by a key
-// that never leaves the store.
+// that no service can read.
 //
 // A service asks for a Store with storeconfig.Open and signs with a Signer.
 // Which product the store is, only the package that implements Store for it
