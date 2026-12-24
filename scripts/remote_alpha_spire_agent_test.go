@@ -296,8 +296,13 @@ args = sys.argv[1:]
 if args == ["daemon-reload"]:
     with open(os.path.join(STATE, "daemon-reloads"), "a") as fh:
         fh.write("reload\n")
+    # hold-reload holds how many reloads still go through before one is held.
     hold = os.path.join(STATE, "hold-reload")
-    if os.path.exists(hold):
+    through = int(open(hold).read()) if os.path.exists(hold) else 1
+    if through:
+        if os.path.exists(hold):
+            open(hold, "w").write(str(through - 1))
+    else:
         with open(os.path.join(STATE, "held-reloads"), "a") as fh:
             fh.write("reload\n")
         while os.path.exists(hold):
@@ -318,9 +323,7 @@ if len(args) == 3 and args[0] in ("enable", "disable") and args[1] == "--now":
         open(marker, "w").close()
     elif os.path.exists(marker):
         os.unlink(marker)
-    if cfg[unit].get("timer"):
-        sys.exit(0)
-    rc = start(unit) if args[0] == "enable" else stop(unit)
+    rc = 0 if cfg[unit].get("timer") else start(unit) if args[0] == "enable" else stop(unit)
     if cfg[unit].get("leaves"):
         # Something the unit started lives on: a folder that turns up in /proc.
         os.rename(*cfg[unit]["leaves"])

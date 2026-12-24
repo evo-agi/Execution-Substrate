@@ -1288,6 +1288,10 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 				h.spireUnit(service, "loaded", "failed", "disabled")
 			}
 		}, "services", "(execution-substrate-spire-bundle-refresh.timer: failed and disabled, spire-agent.service: failed and disabled, spire-server.service: failed and disabled)"},
+		{"the SPIRE agent runs without a unit file", func(h *upgradeHost) {
+			h.spireOff()
+			h.spireUnit("spire-agent.service", "not-found", "active", "")
+		}, "services", "(execution-substrate-spire-bundle-refresh.timer: off, spire-agent.service: active without a unit file, spire-server.service: off)"},
 		{"only the refresh timer is still on", func(h *upgradeHost) {
 			h.spireOff()
 			h.spireUnit(identityServicesTimer, "loaded", "active", "enabled")
@@ -1960,6 +1964,18 @@ func TestRemoteAlphaUpgradeESWithSPIRESwitchedOff(t *testing.T) {
 		}
 	}
 
+	t.Run("SPIRE is on, with its programs", func(t *testing.T) {
+		h := newUpgradeHost(t, helper)
+		for _, program := range []string{"spire-agent", "spire-server"} {
+			// The process that the fake systemctl gives for the unit.
+			spireProcess(t, h.path("proc"), 100+len(program+".service"), "/usr/local/bin/"+program, "run")
+		}
+		report, stderr, code := h.check()
+		if code != 0 {
+			t.Fatalf("check of a host with SPIRE: exit %d: %s", code, stderr)
+		}
+		says(t, "SPIRE on", report["services"], "on")
+	})
 	t.Run("a host without SPIRE, or without its agent", func(t *testing.T) {
 		h := newUpgradeHost(t, helper)
 		set(h, "not-found", "inactive", "")
