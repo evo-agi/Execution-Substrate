@@ -889,26 +889,30 @@ nomad_token_curl() {
 
 # Bootstrap Nomad's ACLs once. The management secret is written root-only
 # before Nomad sees it, so a lost response never loses it, and a rerun reuses
-# it. Nomad needs a leader to bootstrap; it elects one a few seconds after
-# start, so this is the script's one bounded wait.
+# it. A leader request must succeed and name a leader to end the wait. If the
+# saved token check gets no answer, it stops, keeps the secret file and can be
+# run again. Nomad elects a leader a few seconds after start, so this is the
+# script's one bounded wait.
 bootstrap_nomad_acl() {
   local secret=""
   local created=0
   local status
   local response_path
   local leader=""
+  local got_leader=0
   local deadline=$((SECONDS + NOMAD_LEADER_WAIT_SECONDS))
 
-  # Nomad answers "" while it elects a leader; only a named leader counts.
+  # Nomad answers "" while it elects a leader; only a successful request that
+  # names a leader counts.
   while ((SECONDS < deadline)); do
-    leader=""
     if leader="$(nomad_curl --fail --silent "${NOMAD_HTTP_ADDR}/v1/status/leader" 2>/dev/null)" &&
       (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); then
+      got_leader=1
       break
     fi
     sleep 1
   done
-  if (LC_ALL=C; [[ ! "${leader}" =~ ^\"[^\"]+\"$ ]]); then
+  if (( got_leader == 0 )); then
     echo "nomad: no leader within ${NOMAD_LEADER_WAIT_SECONDS}s, so ACLs cannot be bootstrapped" >&2
     return 1
   fi
@@ -931,6 +935,11 @@ bootstrap_nomad_acl() {
 
   response_path="$(mktemp)"
   status="$(nomad_token_curl "${secret}" --silent --output "${response_path}" --write-out '%{http_code}' "${NOMAD_HTTP_ADDR}/v1/acl/token/self")" || status="000"
+  if [[ "${status}" == "000" ]]; then
+    cleanup_tempfiles "${response_path}"
+    echo "nomad acl: the management token check got no answer; ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} is kept, and the script can be run again" >&2
+    return 1
+  fi
   if [[ "${status}" == "200" ]] && grep -q '"Type":"management"' "${response_path}"; then
     cleanup_tempfiles "${response_path}"
     NOMAD_QUALIFY_TOKEN="${secret}"

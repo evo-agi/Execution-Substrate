@@ -125,8 +125,10 @@ func NomadCheckTimeLimitWriteHalf(w http.ResponseWriter, r *http.Request, body s
 }
 
 type NomadCheckTimeLimitTLSMaterial struct {
-	Certificate tls.Certificate
-	CAFile      string
+	Certificate   tls.Certificate
+	CAFile        string
+	caKey         *ecdsa.PrivateKey
+	caCertificate *x509.Certificate
 }
 
 func NomadCheckTimeLimitIssueTLSMaterial(t *testing.T) NomadCheckTimeLimitTLSMaterial {
@@ -177,8 +179,42 @@ func NomadCheckTimeLimitIssueTLSMaterial(t *testing.T) NomadCheckTimeLimitTLSMat
 		t.Fatal(err)
 	}
 	return NomadCheckTimeLimitTLSMaterial{
-		Certificate: tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey},
-		CAFile:      caFile,
+		Certificate:   tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey},
+		CAFile:        caFile,
+		caKey:         caKey,
+		caCertificate: caCertificate,
+	}
+}
+
+func NomadCheckTimeLimitOtherHostMaterial(t *testing.T, material NomadCheckTimeLimitTLSMaterial) NomadCheckTimeLimitTLSMaterial {
+	t.Helper()
+	if material.caKey == nil || material.caCertificate == nil {
+		t.Fatal("TLS material lacks its CA key or certificate")
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(3),
+		Subject:               pkix.Name{CommonName: "other.invalid"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.2")},
+		DNSNames:              []string{"other.invalid"},
+		BasicConstraintsValid: true,
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, material.caCertificate, &leafKey.PublicKey, material.caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NomadCheckTimeLimitTLSMaterial{
+		Certificate:   tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey},
+		CAFile:        material.CAFile,
+		caKey:         material.caKey,
+		caCertificate: material.caCertificate,
 	}
 }
 
@@ -330,6 +366,7 @@ func NomadCheckTimeLimitRunBash(t *testing.T, script string, args []string, env 
 	command := exec.CommandContext(ctx, "bash", commandArgs...)
 	command.Dir = executionSubstrateRepoRoot
 	command.Env = append([]string{"PATH=" + os.Getenv("PATH")}, env...)
+	command.WaitDelay = 5 * time.Second
 	output, err := command.CombinedOutput()
 	if ctx.Err() != nil {
 		t.Fatalf("bash timed out: %v\n%s", ctx.Err(), output)
@@ -1661,6 +1698,7 @@ func TestNomadCheckTimeLimitDetailReasonIsBoundedAndEscaped(t *testing.T) {
 		{"blank first line", "\n\n", "", ""},
 		{"long first line", strings.Repeat("x", 5000) + "\n\n", "", strings.Repeat("x", 200)},
 		{"escape character", "junk\x1b[31m\n\n", "\\x1b", ""},
+		{"200 escape characters", strings.Repeat("\x1b", 200) + "\n\n", "", strings.Repeat("\\x1b", 50)},
 	}
 	for _, payload := range payloads {
 		t.Run(payload.name, func(t *testing.T) {
@@ -1899,7 +1937,7 @@ func TestNomadCheckTimeLimitNodeProgramsKeepHTTPSRules(t *testing.T) {
 		"qualify_supported_substrate":             NomadCheckTimeLimitReadyDetail,
 		"report_nomad_cpu_visibility_diagnostics": NomadCheckTimeLimitZeroCPUDetail,
 	}
-	rules := []string{"redirect", "proxy", "tls12", "other-ca"}
+	rules := []string{"redirect", "proxy", "tls12", "other-ca", "other-host"}
 	for _, rule := range rules {
 		for _, kind := range kinds {
 			t.Run(rule+"/"+kind, func(t *testing.T) {
@@ -2005,8 +2043,275 @@ func TestNomadCheckTimeLimitNodeProgramsKeepHTTPSRules(t *testing.T) {
 					} else {
 						NomadCheckTimeLimitRequireFailure(t, rule+" "+kind, output, err)
 					}
+				case "other-host":
+					otherHost := NomadCheckTimeLimitOtherHostMaterial(t, material)
+					server, recorder := NomadCheckTimeLimitTLSServer(t, otherHost,
+						tls.VersionTLS13, tls.VersionTLS13, NomadCheckTimeLimitValidNomadHandler(detailBody))
+					output, err := NomadCheckTimeLimitRunNodeProgram(t, kind, program, server.URL, material.CAFile)
+					NomadCheckTimeLimitRequireExitCode(t, rule+" "+kind, err, 1)
+					NomadCheckTimeLimitRequireNoTraceback(t, rule+" "+kind, output)
+					if got := recorder.NomadCheckTimeLimitRequests(); len(got) != 0 {
+						t.Fatalf("other host server got %d request(s), want 0: %v\n%s", len(got), got, output)
+					}
+					if kind == "report_nomad_cpu_visibility_diagnostics" {
+						if strings.TrimSpace(output) != "" {
+							t.Fatalf("diagnostics program printed on another host refusal: %q", output)
+						}
+					} else {
+						NomadCheckTimeLimitRequireFailure(t, rule+" "+kind, output, err)
+					}
 				}
 			})
 		}
 	}
+}
+
+func NomadCheckTimeLimitLeaderRequestStandIn(t *testing.T, mode string) (*httptest.Server, string, *NomadCheckTimeLimitRecorder) {
+	t.Helper()
+	material := NomadCheckTimeLimitIssueTLSMaterial(t)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/status/leader" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", "40")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `"127.0.0.1:4647"`)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		if mode == "close" {
+			panic(http.ErrAbortHandler)
+		}
+		NomadCheckTimeLimitWait(r, 5*time.Second)
+	})
+	server, recorder := NomadCheckTimeLimitTLSServer(t, material, tls.VersionTLS13, tls.VersionTLS13, handler)
+	return server, material.CAFile, recorder
+}
+
+func NomadCheckTimeLimitTokenSelfStandIn(t *testing.T, mode string) (*httptest.Server, string, *NomadCheckTimeLimitRecorder) {
+	t.Helper()
+	material := NomadCheckTimeLimitIssueTLSMaterial(t)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/status/leader":
+			_, _ = io.WriteString(w, "\"127.0.0.1:4647\"\n")
+		case "/v1/acl/token/self":
+			switch mode {
+			case "stall":
+				NomadCheckTimeLimitWait(r, 5*time.Second)
+			case "break":
+				w.Header().Set("Content-Length", "40")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"Type":"`)
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				panic(http.ErrAbortHandler)
+			default:
+				http.NotFound(w, r)
+			}
+		case "/v1/acl/bootstrap":
+			_, _ = io.WriteString(w, `{"SecretID":"bootstrapped","Type":"management"}`+"\n")
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	server, recorder := NomadCheckTimeLimitTLSServer(t, material, tls.VersionTLS13, tls.VersionTLS13, handler)
+	return server, material.CAFile, recorder
+}
+
+func NomadCheckTimeLimitEmptyLeaderStandIn(t *testing.T) (*httptest.Server, string, *NomadCheckTimeLimitRecorder) {
+	t.Helper()
+	material := NomadCheckTimeLimitIssueTLSMaterial(t)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/status/leader" {
+			_, _ = io.WriteString(w, "\"\"\n")
+			return
+		}
+		http.NotFound(w, r)
+	})
+	server, recorder := NomadCheckTimeLimitTLSServer(t, material, tls.VersionTLS13, tls.VersionTLS13, handler)
+	return server, material.CAFile, recorder
+}
+
+func TestNomadCheckTimeLimitLeaderRequestMustSucceed(t *testing.T) {
+	for _, mode := range []string{"close", "stall"} {
+		t.Run(mode, func(t *testing.T) {
+			NomadCheckTimeLimitRequireCurlTLS13(t)
+			server, caFile, recorder := NomadCheckTimeLimitLeaderRequestStandIn(t, mode)
+			aclDir := t.TempDir()
+			management := filepath.Join(aclDir, "management-token")
+			script := NomadCheckTimeLimitBootstrapHarness(t) + "\nbootstrap_nomad_acl || exit $?\n"
+			output, err := NomadCheckTimeLimitRunBash(t, script, nil,
+				"NOMAD_HTTP_ADDR="+server.URL,
+				"NOMAD_CACERT="+caFile,
+				"NOMAD_ACL_DIR="+aclDir,
+				"NOMAD_ACL_MANAGEMENT_TOKEN_FILE="+management,
+				"NOMAD_LEADER_WAIT_SECONDS=2",
+				"NOMAD_SERVICE_UID="+strconv.Itoa(os.Geteuid()),
+			)
+			NomadCheckTimeLimitRequireExitCode(t, "leader request "+mode, err, 1)
+			NomadCheckTimeLimitRequireNoTraceback(t, "leader request "+mode, output)
+			want := "nomad: no leader within 2s, so ACLs cannot be bootstrapped"
+			if !strings.Contains(output, want) {
+				t.Fatalf("bootstrap did not refuse a failed leader request (%s): %v output=%s", mode, err, output)
+			}
+			requests := recorder.NomadCheckTimeLimitRequests()
+			if len(requests) == 0 {
+				t.Fatalf("bootstrap sent no leader request (%s)", mode)
+			}
+			for _, request := range requests {
+				if request.Target != "/v1/status/leader" {
+					t.Fatalf("bootstrap sent %s %s after a failed leader request, want only leader requests", request.Method, request.Target)
+				}
+			}
+			if _, err := os.Lstat(management); !os.IsNotExist(err) {
+				t.Fatalf("bootstrap saved a secret after a failed leader request (%s): %v", mode, err)
+			}
+		})
+	}
+}
+
+func TestNomadCheckTimeLimitBootstrapTokenCheckNoAnswerStops(t *testing.T) {
+	cases := []struct {
+		name  string
+		mode  string
+		saved bool
+	}{
+		{"never answers with a saved secret", "stall", true},
+		{"never answers without a saved secret", "stall", false},
+		{"status line then breaks off", "break", true},
+	}
+	uuidPattern := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			NomadCheckTimeLimitRequireCurlTLS13(t)
+			server, caFile, recorder := NomadCheckTimeLimitTokenSelfStandIn(t, test.mode)
+			aclDir := t.TempDir()
+			tmpDir := t.TempDir()
+			management := filepath.Join(aclDir, "management-token")
+			saved := ""
+			if test.saved {
+				saved = NomadCheckTimeLimitToken + "\n"
+				if err := os.WriteFile(management, []byte(saved), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			script := NomadCheckTimeLimitBootstrapHarness(t) + "\nbootstrap_nomad_acl || exit $?\n"
+			output, err := NomadCheckTimeLimitRunBash(t, script, nil,
+				"NOMAD_HTTP_ADDR="+server.URL,
+				"NOMAD_CACERT="+caFile,
+				"NOMAD_ACL_DIR="+aclDir,
+				"NOMAD_ACL_MANAGEMENT_TOKEN_FILE="+management,
+				"NOMAD_LEADER_WAIT_SECONDS=5",
+				"NOMAD_SERVICE_UID="+strconv.Itoa(os.Geteuid()),
+				"TMPDIR="+tmpDir,
+			)
+			NomadCheckTimeLimitRequireExitCode(t, "token self "+test.name, err, 1)
+			NomadCheckTimeLimitRequireNoTraceback(t, "token self "+test.name, output)
+			want := "nomad acl: the management token check got no answer; " + management +
+				" is kept, and the script can be run again"
+			lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+			if len(lines) != 1 || lines[0] != want {
+				t.Fatalf("token self no-answer message was %q, want one line %q: %v", output, want, err)
+			}
+			requests := recorder.NomadCheckTimeLimitRequests()
+			wantPaths := "/v1/status/leader, /v1/acl/token/self"
+			if got := strings.Join(NomadCheckTimeLimitRequestPaths(requests), ", "); got != wantPaths {
+				t.Fatalf("token self requests were %q, want %q:\n%s", got, wantPaths, output)
+			}
+			data, err := os.ReadFile(management)
+			if err != nil {
+				t.Fatalf("token self no-answer path removed the secret file: %v output=%s", err, output)
+			}
+			if test.saved {
+				if string(data) != saved {
+					t.Fatalf("saved secret changed from %q to %q", saved, string(data))
+				}
+			} else {
+				secret := strings.TrimSuffix(string(data), "\n")
+				if !uuidPattern.MatchString(secret) || string(data) != secret+"\n" {
+					t.Fatalf("generated secret file holds %q, want one token and a newline", string(data))
+				}
+			}
+			secret := strings.TrimSuffix(string(data), "\n")
+			if requests[1].Token != secret {
+				t.Fatalf("token self request carried %q, want the secret %q", requests[1].Token, secret)
+			}
+			for _, request := range requests {
+				if strings.Contains(request.Target, secret) {
+					t.Fatalf("secret appeared in request target %q", request.Target)
+				}
+			}
+			entries, err := os.ReadDir(tmpDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("token self no-answer path left temporary files: %v", entries)
+			}
+		})
+	}
+}
+
+func TestNomadCheckTimeLimitLeaderWaitPausesBetweenTries(t *testing.T) {
+	const waitSeconds = 2
+	t.Run("bootstrap_nomad_acl", func(t *testing.T) {
+		NomadCheckTimeLimitRequireCurlTLS13(t)
+		server, caFile, recorder := NomadCheckTimeLimitEmptyLeaderStandIn(t)
+		aclDir := t.TempDir()
+		management := filepath.Join(aclDir, "management-token")
+		script := NomadCheckTimeLimitBootstrapHarness(t) + "\nbootstrap_nomad_acl || exit $?\n"
+		output, err := NomadCheckTimeLimitRunBash(t, script, nil,
+			"NOMAD_HTTP_ADDR="+server.URL,
+			"NOMAD_CACERT="+caFile,
+			"NOMAD_ACL_DIR="+aclDir,
+			"NOMAD_ACL_MANAGEMENT_TOKEN_FILE="+management,
+			"NOMAD_LEADER_WAIT_SECONDS="+strconv.Itoa(waitSeconds),
+			"NOMAD_SERVICE_UID="+strconv.Itoa(os.Geteuid()),
+		)
+		NomadCheckTimeLimitRequireExitCode(t, "bootstrap pause", err, 1)
+		NomadCheckTimeLimitRequireNoTraceback(t, "bootstrap pause", output)
+		if want := "nomad: no leader within 2s, so ACLs cannot be bootstrapped"; !strings.Contains(output, want) {
+			t.Fatalf("bootstrap empty-leader wait lacked %q: %v output=%s", want, err, output)
+		}
+		requests := recorder.NomadCheckTimeLimitRequests()
+		if len(requests) == 0 || len(requests) > waitSeconds+1 {
+			t.Fatalf("bootstrap empty-leader wait made %d requests, want 1 to %d", len(requests), waitSeconds+1)
+		}
+		for _, request := range requests {
+			if request.Target != "/v1/status/leader" {
+				t.Fatalf("bootstrap empty-leader wait sent %s %s", request.Method, request.Target)
+			}
+		}
+	})
+	t.Run("wait_for_nomad_leader", func(t *testing.T) {
+		NomadCheckTimeLimitRequireCurlTLS13(t)
+		server, caFile, recorder := NomadCheckTimeLimitEmptyLeaderStandIn(t)
+		script := NomadCheckTimeLimitBringupFunctions(t, "wait_for_nomad_leader") +
+			"\nwait_for_nomad_leader 2 || exit $?\n"
+		output, err := NomadCheckTimeLimitRunBash(t, script, nil,
+			"NOMAD_ADDR="+server.URL,
+			"NOMAD_CACERT="+caFile,
+		)
+		NomadCheckTimeLimitRequireExitCode(t, "wait_for_nomad_leader pause", err, 1)
+		NomadCheckTimeLimitRequireNoTraceback(t, "wait_for_nomad_leader pause", output)
+		want := "nomad: no leader at " + server.URL + " within 2s"
+		if !strings.Contains(output, want) {
+			t.Fatalf("wait_for_nomad_leader lacked %q: %v output=%s", want, err, output)
+		}
+		requests := recorder.NomadCheckTimeLimitRequests()
+		if len(requests) == 0 || len(requests) > waitSeconds+1 {
+			t.Fatalf("wait_for_nomad_leader made %d requests, want 1 to %d", len(requests), waitSeconds+1)
+		}
+		for _, request := range requests {
+			if request.Target != "/v1/status/leader" {
+				t.Fatalf("wait_for_nomad_leader sent %s %s", request.Method, request.Target)
+			}
+		}
+	})
 }
