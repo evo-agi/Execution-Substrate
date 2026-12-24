@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -2600,5 +2601,1134 @@ func TestRetainedResultFilesProbeRefusesStaleResultsRootBeforeCreating(t *testin
 	}
 	if closeErr := roots.close(); closeErr != nil {
 		t.Fatal(closeErr)
+	}
+}
+
+func TestQualifiedExecutionRootsReportVisibleAncestryRefusal(t *testing.T) {
+	base := physicalTestTempDir(t)
+	root := filepath.Join(base, "root")
+	child := filepath.Join(root, "child")
+	if err := os.MkdirAll(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testCases := []struct {
+		name    string
+		staging string
+		results string
+		want    string
+	}{
+		{
+			name: "equal roots", staging: root, results: root,
+			want: "execution staging root aliases or contains execution results root",
+		},
+		{
+			name: "staging ancestor", staging: root, results: child,
+			want: "execution staging root aliases or contains execution results root",
+		},
+		{
+			name: "results ancestor", staging: child, results: root,
+			want: "execution results root aliases or contains execution staging root",
+		},
+		{
+			name: "missing results inside staging", staging: root, results: filepath.Join(root, "missing", "results"),
+			want: "execution staging root aliases or contains execution results root",
+		},
+		{
+			name: "dual missing one parent", staging: filepath.Join(base, "Area"), results: filepath.Join(base, "area"),
+			want: "dual-missing execution roots share one unobserved lookup context",
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			roots, err := qualifyExecutionRoots(testCase.staging, testCase.results, nil)
+			if roots != nil {
+				_ = roots.close()
+			}
+			if err == nil {
+				t.Fatal("conflicting visible roots were accepted")
+			}
+			t.Logf("%s refusal: %v", testCase.name, err)
+			if !strings.Contains(err.Error(), testCase.want) {
+				t.Fatalf("%s refusal = %v, want message %q", testCase.name, err, testCase.want)
+			}
+		})
+	}
+}
+
+func TestQualifiedExecutionRootsCloseLeavesClosedCustodyUntouched(t *testing.T) {
+	root := physicalTestTempDir(t)
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := &qualifiedExecutionRoots{
+		closed:  true,
+		staging: &executionRootPlan{existingFD: fd, parentFD: -1},
+		results: &executionRootPlan{existingFD: -1, parentFD: -1},
+	}
+	if err := roots.close(); err != nil {
+		_ = unix.Close(fd)
+		t.Fatalf("closed qualified roots close: %v", err)
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		t.Fatalf("close on closed custody closed its descriptor: %v", err)
+	}
+	if err := unix.Close(fd); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQualifiedExecutionRootsReobserveReportsPlatformObservationFailure(t *testing.T) {
+	resultsRoot := filepath.Join(physicalTestTempDir(t), "results")
+	if err := os.Mkdir(resultsRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resultsPlan, err := planExecutionRoot(resultsRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resultsPlan.componentIdentities = nil
+	resultsPlan.platform = executionRootPlatformObservation{
+		presentation: "/results-synthetic",
+		filesystemID: "3:4",
+		mountedOn:    "/other-mount",
+		sourceDevice: "2:2",
+		sourcePath:   "/results-source",
+	}
+	rootFD, err := unix.Open(string(os.PathSeparator), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		_ = resultsPlan.close()
+		t.Fatal(err)
+	}
+	parentFD, err := unix.Open(string(os.PathSeparator), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		_ = unix.Close(rootFD)
+		_ = resultsPlan.close()
+		t.Fatal(err)
+	}
+	var rootStat unix.Stat_t
+	if err := unix.Fstat(rootFD, &rootStat); err != nil {
+		_ = unix.Close(rootFD)
+		_ = unix.Close(parentFD)
+		_ = resultsPlan.close()
+		t.Fatal(err)
+	}
+	rootIdentity := custodyIdentityFromStat(rootStat)
+	stagingPlan := &executionRootPlan{
+		existingFD:       rootFD,
+		existingIdentity: rootIdentity,
+		parentFD:         parentFD,
+		parentIdentity:   rootIdentity,
+		leafName:         ".",
+		platform: executionRootPlatformObservation{
+			presentation: "/",
+			filesystemID: "1:2",
+			mountedOn:    "/",
+			sourceDevice: "1:1",
+			sourcePath:   "/staging-source",
+		},
+	}
+	roots := &qualifiedExecutionRoots{staging: stagingPlan, results: resultsPlan}
+	err = roots.reobserve()
+	if err == nil {
+		_ = roots.close()
+		t.Fatal("reobserve accepted a platform observation failure")
+	}
+	t.Logf("platform observation failure refusal: %v", err)
+	if !strings.Contains(err.Error(), "could not be proven physically separate") {
+		_ = roots.close()
+		t.Fatalf("platform observation failure refused for another reason: %v", err)
+	}
+	if closeErr := roots.close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+}
+
+func TestQualifiedExecutionRootsReobserveReportsPlatformClassificationFailure(t *testing.T) {
+	root := physicalTestTempDir(t)
+	stagingPlan, err := planExecutionRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resultsPlan, err := planExecutionRoot(root)
+	if err != nil {
+		_ = stagingPlan.close()
+		t.Fatal(err)
+	}
+	stagingPlan.componentIdentities = nil
+	resultsPlan.componentIdentities = nil
+	roots := &qualifiedExecutionRoots{staging: stagingPlan, results: resultsPlan}
+	err = roots.reobserve()
+	if err == nil {
+		_ = roots.close()
+		t.Fatal("reobserve accepted a platform classification failure")
+	}
+	t.Logf("platform classification failure refusal: %v", err)
+	if !strings.Contains(err.Error(), "equal or ancestor-related physical coordinates") {
+		_ = roots.close()
+		t.Fatalf("platform classification failure refused for another reason: %v", err)
+	}
+	if closeErr := roots.close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+}
+
+type scriptedRandomReader struct {
+	data []byte
+}
+
+func (reader *scriptedRandomReader) Read(p []byte) (int, error) {
+	return copy(p, reader.data), nil
+}
+
+func executionRootSequenceToken(attempt int) []byte {
+	token := make([]byte, 16)
+	value := uint64(attempt) + 1
+	for index := range token {
+		token[index] = byte(value>>(8*(index%8))) ^ byte(index)
+	}
+	return token
+}
+
+func TestExecutionRootProbeRefusesSymlinkSwappedBeforeOpen(t *testing.T) {
+	testCases := []struct {
+		name   string
+		action string
+		want   string
+	}{
+		{
+			name: "replaced by directory", action: "directory",
+			want: "no-follow open unexpectedly traversed a staging probe symlink",
+		},
+		{
+			name: "removed", action: "remove",
+			want: "no-follow open did not prove staging symlink refusal",
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			_, roots := newQualifiedExecutionRootsForTest(t)
+			defer func() {
+				if err := roots.close(); err != nil {
+					t.Errorf("close execution roots: %v", err)
+				}
+			}()
+			owner, err := roots.owner()
+			if err != nil {
+				t.Fatal(err)
+			}
+			previous := cryptorand.Reader
+			reader := &scriptedRandomReader{}
+			cryptorand.Reader = reader
+			defer func() { cryptorand.Reader = previous }()
+			staging := roots.staging.configuredPath
+			results := roots.results.configuredPath
+			start := time.Now()
+			met := 0
+			for attempt := 0; met < 3 && time.Since(start) < 20*time.Second; attempt++ {
+				tokenBytes := executionRootSequenceToken(attempt)
+				reader.data = tokenBytes
+				token := fmt.Sprintf("%x", tokenBytes)
+				probeName := ".execution-substrate-staging-probe-" + token
+				probeDir := filepath.Join(staging, probeName)
+				linkPath := filepath.Join(staging, probeName+"-symlink")
+				resultDir := filepath.Join(results, ".execution-substrate-result-dir-probe-"+token)
+				stop := make(chan struct{})
+				acted := make(chan bool, 1)
+				go func() {
+					for {
+						select {
+						case <-stop:
+							acted <- false
+							return
+						default:
+						}
+						if _, err := os.Lstat(linkPath); err != nil {
+							continue
+						}
+						var actionErr error
+						switch testCase.action {
+						case "directory":
+							actionErr = os.Remove(linkPath)
+							if actionErr == nil {
+								actionErr = os.Mkdir(linkPath, 0o750)
+							}
+						case "remove":
+							actionErr = os.Remove(linkPath)
+						}
+						acted <- actionErr == nil
+						return
+					}
+				}()
+				probeErr := roots.probeCapabilities(owner)
+				close(stop)
+				didAct := <-acted
+				if probeErr != nil {
+					if didAct {
+						t.Logf("%s refusal: %v", testCase.name, probeErr)
+						if strings.Contains(probeErr.Error(), testCase.want) {
+							met++
+						} else if testCase.action == "directory" &&
+							strings.Contains(probeErr.Error(), "no-follow open did not prove staging symlink refusal") {
+							// The remove/mkdir gap let open observe the name absent; retry.
+						} else {
+							t.Fatalf("%s refused for another reason: %v", testCase.name, probeErr)
+						}
+					}
+				} else if _, statErr := os.Lstat(resultDir); os.IsNotExist(statErr) {
+					t.Fatalf("%s probe accepted without its natural probe after symlink swap", testCase.name)
+				}
+				for _, path := range []string{probeDir, linkPath, resultDir} {
+					if err := os.RemoveAll(path); err != nil {
+						t.Fatalf("remove symlink swap fixture %s: %v", path, err)
+					}
+				}
+			}
+			if met < 3 {
+				t.Logf("%s symlink swap met %d times in 20s", testCase.name, met)
+			}
+		})
+	}
+}
+
+func TestRetainedResultFilesProbeReportsIdentityChangeAfterRename(t *testing.T) {
+	_, roots := newQualifiedExecutionRootsForTest(t)
+	defer func() {
+		if err := roots.close(); err != nil {
+			t.Errorf("close execution roots: %v", err)
+		}
+	}()
+	owner, err := roots.owner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := roots.results.configuredPath
+	start := time.Now()
+	met := 0
+	for attempt := 0; met < 3 && time.Since(start) < 20*time.Second; attempt++ {
+		directory := filepath.Join(results, fmt.Sprintf("identity-change-%d", attempt))
+		if err := os.Mkdir(directory, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		directoryFD, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := make(chan struct{})
+		changed := make(chan bool, 1)
+		go func() {
+			bundlePath := filepath.Join(directory, "bundle")
+			evidencePath := filepath.Join(directory, "evidence")
+			for {
+				select {
+				case <-stop:
+					changed <- false
+					return
+				default:
+				}
+				if _, err := os.Lstat(evidencePath); err != nil {
+					continue
+				}
+				changed <- os.Chmod(bundlePath, 0o644) == nil
+				return
+			}
+		}()
+		probeErr := roots.probeRetainedResultFiles(directoryFD, owner)
+		close(stop)
+		didChange := <-changed
+		if err := unix.Close(directoryFD); err != nil {
+			t.Fatal(err)
+		}
+		if didChange {
+			if probeErr == nil {
+				t.Fatal("probe accepted a result file whose mode changed before the final check")
+			}
+			t.Logf("changed result file refusal: %v", probeErr)
+			if !strings.Contains(probeErr.Error(), "no-replace rename did not keep the result probe file") {
+				t.Fatalf("changed result file refused for another reason: %v", probeErr)
+			}
+			met++
+		}
+		if err := os.RemoveAll(directory); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if met < 3 {
+		t.Logf("result file identity change race met %d times in 20s", met)
+	}
+}
+
+func TestRetainedResultFilesProbeReportsMissingBundleBeforeFirstRename(t *testing.T) {
+	_, roots := newQualifiedExecutionRootsForTest(t)
+	defer func() {
+		if err := roots.close(); err != nil {
+			t.Errorf("close execution roots: %v", err)
+		}
+	}()
+	owner, err := roots.owner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := roots.results.configuredPath
+	start := time.Now()
+	met := 0
+	for attempt := 0; met < 3 && time.Since(start) < 20*time.Second; attempt++ {
+		directory := filepath.Join(results, fmt.Sprintf("missing-bundle-%d", attempt))
+		if err := os.Mkdir(directory, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		directoryFD, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := make(chan struct{})
+		early := make(chan bool, 1)
+		go func() {
+			bundlePath := filepath.Join(directory, "bundle")
+			bundleAway := filepath.Join(directory, "bundle-away")
+			evidencePath := filepath.Join(directory, "evidence")
+			collisionPath := filepath.Join(directory, "collision")
+			for {
+				select {
+				case <-stop:
+					early <- false
+					return
+				default:
+				}
+				if _, err := os.Lstat(evidencePath); err != nil {
+					continue
+				}
+				if err := os.Rename(bundlePath, bundleAway); err != nil {
+					early <- false
+					return
+				}
+				_, statErr := os.Lstat(collisionPath)
+				early <- os.IsNotExist(statErr)
+				return
+			}
+		}()
+		probeErr := roots.probeRetainedResultFiles(directoryFD, owner)
+		close(stop)
+		didEarly := <-early
+		if err := unix.Close(directoryFD); err != nil {
+			t.Fatal(err)
+		}
+		if didEarly {
+			if probeErr == nil {
+				t.Fatal("probe accepted after the bundle disappeared before the first rename")
+			}
+			t.Logf("missing bundle refusal: %v", probeErr)
+			if !strings.Contains(probeErr.Error(), "no-replace rename onto an existing result name did not report it as existing") {
+				t.Fatalf("missing bundle refused for another reason: %v", probeErr)
+			}
+			met++
+		}
+		if err := os.RemoveAll(directory); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if met < 3 {
+		t.Logf("missing bundle race met %d times in 20s", met)
+	}
+}
+
+func TestRetainedResultFilesProbeReportsUnexpectedReplacement(t *testing.T) {
+	_, roots := newQualifiedExecutionRootsForTest(t)
+	defer func() {
+		if err := roots.close(); err != nil {
+			t.Errorf("close execution roots: %v", err)
+		}
+	}()
+	owner, err := roots.owner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := roots.results.configuredPath
+	start := time.Now()
+	met := 0
+	for attempt := 0; met < 3 && time.Since(start) < 20*time.Second; attempt++ {
+		directory := filepath.Join(results, fmt.Sprintf("replaced-collision-%d", attempt))
+		if err := os.Mkdir(directory, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		directoryFD, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := make(chan struct{})
+		removed := make(chan bool, 1)
+		go func() {
+			collisionPath := filepath.Join(directory, "collision")
+			for {
+				select {
+				case <-stop:
+					removed <- false
+					return
+				default:
+				}
+				if _, err := os.Lstat(collisionPath); err != nil {
+					continue
+				}
+				removed <- os.Remove(collisionPath) == nil
+				return
+			}
+		}()
+		probeErr := roots.probeRetainedResultFiles(directoryFD, owner)
+		close(stop)
+		<-removed
+		if err := unix.Close(directoryFD); err != nil {
+			t.Fatal(err)
+		}
+		if probeErr == nil {
+			if _, statErr := os.Lstat(filepath.Join(directory, "renamed")); statErr != nil {
+				t.Fatalf("probe accepted without renamed result probe file: %v", statErr)
+			}
+		} else {
+			t.Logf("unexpected replacement refusal: %v", probeErr)
+			if !strings.Contains(probeErr.Error(), "no-replace rename unexpectedly replaced a result probe destination") {
+				t.Fatalf("unexpected replacement refused for another reason: %v", probeErr)
+			}
+			met++
+		}
+		if err := os.RemoveAll(directory); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if met < 3 {
+		t.Logf("unexpected replacement race met %d times in 20s", met)
+	}
+}
+
+func TestRetainedResultFilesProbeReportsSwappedResultFile(t *testing.T) {
+	_, roots := newQualifiedExecutionRootsForTest(t)
+	defer func() {
+		if err := roots.close(); err != nil {
+			t.Errorf("close execution roots: %v", err)
+		}
+	}()
+	owner, err := roots.owner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := roots.results.configuredPath
+	start := time.Now()
+	met := 0
+	for attempt := 0; met < 3 && time.Since(start) < 20*time.Second; attempt++ {
+		directory := filepath.Join(results, fmt.Sprintf("swapped-result-%d", attempt))
+		if err := os.Mkdir(directory, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		decoyPath := filepath.Join(directory, "decoy")
+		if err := os.WriteFile(decoyPath, []byte("decoy"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		directoryFD, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := make(chan struct{})
+		swapped := make(chan bool, 1)
+		go func() {
+			renamedPath := filepath.Join(directory, "renamed")
+			for {
+				select {
+				case <-stop:
+					swapped <- false
+					return
+				default:
+				}
+				if _, err := os.Lstat(renamedPath); err != nil {
+					continue
+				}
+				swapped <- os.Rename(decoyPath, renamedPath) == nil
+				return
+			}
+		}()
+		probeErr := roots.probeRetainedResultFiles(directoryFD, owner)
+		close(stop)
+		<-swapped
+		if err := unix.Close(directoryFD); err != nil {
+			t.Fatal(err)
+		}
+		if probeErr != nil {
+			t.Logf("swapped result file refusal: %v", probeErr)
+			if strings.Contains(probeErr.Error(), "retained result file mode 0600 is unavailable") {
+				t.Fatalf("swapped result file reached the final identity check: %v", probeErr)
+			}
+			if strings.HasSuffix(probeErr.Error(), "no-replace rename did not move the result probe file") {
+				met++
+			} else if !strings.Contains(probeErr.Error(), "no-replace rename did not keep the result probe file: retained result file has an invalid identity") {
+				t.Fatalf("swapped result file refused for another reason: %v", probeErr)
+			}
+		}
+		if err := os.RemoveAll(directory); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if met < 3 {
+		t.Logf("result file swap race met %d times in 20s", met)
+	}
+}
+
+func TestExecutionRootProbeRechecksChangedRootBeforeLink(t *testing.T) {
+	_, roots := newQualifiedExecutionRootsForTest(t)
+	defer func() {
+		if err := roots.close(); err != nil {
+			t.Errorf("close execution roots: %v", err)
+		}
+	}()
+	owner, err := roots.owner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	staging := roots.staging.configuredPath
+	decoy := staging + "-swap-decoy"
+	away := staging + "-swap-away"
+	if err := os.Mkdir(decoy, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, path := range []string{decoy, away} {
+			if err := os.RemoveAll(path); err != nil {
+				t.Errorf("remove swap fixture %s: %v", path, err)
+			}
+		}
+	}()
+	previous := cryptorand.Reader
+	reader := &scriptedRandomReader{}
+	cryptorand.Reader = reader
+	defer func() { cryptorand.Reader = previous }()
+	fileModes := stagedFileModes()
+	firstFileName := fmt.Sprintf("file-%04o", uint32(fileModes[0]))
+	lastFileName := fmt.Sprintf("file-%04o", uint32(fileModes[len(fileModes)-1]))
+	start := time.Now()
+	met := 0
+	for attempt := 0; met < 3 && time.Since(start) < 20*time.Second; attempt++ {
+		tokenBytes := executionRootSequenceToken(attempt)
+		reader.data = tokenBytes
+		token := fmt.Sprintf("%x", tokenBytes)
+		probeName := ".execution-substrate-staging-probe-" + token
+		probeDir := filepath.Join(staging, probeName)
+		nestedDir := filepath.Join(probeDir, nestedStagingProbeName)
+		triggerPath := filepath.Join(nestedDir, firstFileName)
+		lastPathAway := filepath.Join(away, probeName, nestedStagingProbeName, lastFileName)
+		stop := make(chan struct{})
+		type swapResult struct {
+			swapped bool
+			early   bool
+		}
+		result := make(chan swapResult, 1)
+		go func() {
+			for {
+				select {
+				case <-stop:
+					result <- swapResult{}
+					return
+				default:
+				}
+				if _, err := os.Lstat(triggerPath); err != nil {
+					continue
+				}
+				if err := os.Rename(staging, away); err != nil {
+					result <- swapResult{}
+					return
+				}
+				if err := os.Rename(decoy, staging); err != nil {
+					_ = os.Rename(away, staging)
+					result <- swapResult{}
+					return
+				}
+				_, statErr := os.Lstat(lastPathAway)
+				result <- swapResult{swapped: true, early: os.IsNotExist(statErr)}
+				return
+			}
+		}()
+		probeErr := roots.probeCapabilities(owner)
+		close(stop)
+		swapped := <-result
+		violation := ""
+		if swapped.swapped && swapped.early {
+			linkPathAway := filepath.Join(away, probeName+"-symlink")
+			_, linkErr := os.Lstat(linkPathAway)
+			if probeErr == nil {
+				violation = "probe accepted after the staging root changed before linking"
+			} else if linkErr == nil {
+				violation = fmt.Sprintf("probe created the staging symlink after a changed-root check: %v", probeErr)
+			} else {
+				t.Logf("changed root before link refusal: %v", probeErr)
+				if !strings.Contains(probeErr.Error(), "execution staging root changed") {
+					violation = fmt.Sprintf("changed root before link refused for another reason: %v", probeErr)
+				}
+			}
+		}
+		if swapped.swapped {
+			if err := os.Rename(staging, decoy); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(away, staging); err != nil {
+				t.Fatal(err)
+			}
+		} else if probeErr != nil {
+			t.Fatalf("probe failed without a root swap: %v", probeErr)
+		}
+		resultDir := filepath.Join(roots.results.configuredPath, ".execution-substrate-result-dir-probe-"+token)
+		for _, path := range []string{probeDir, filepath.Join(staging, probeName+"-symlink"), resultDir} {
+			if err := os.RemoveAll(path); err != nil {
+				t.Fatalf("remove changed-root fixture %s: %v", path, err)
+			}
+		}
+		if violation != "" {
+			t.Fatal(violation)
+		}
+		if swapped.swapped && swapped.early && probeErr != nil && strings.Contains(probeErr.Error(), "execution staging root changed") {
+			met++
+		}
+	}
+	if met < 3 {
+		t.Logf("changed root before link race met %d times in 20s", met)
+	}
+}
+
+func supplementalTestGroup(t *testing.T) int {
+	t.Helper()
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range groups {
+		if group != os.Getegid() && group != os.Getgid() {
+			return group
+		}
+	}
+	t.Skip("this process has no supplementary group other than its effective GID")
+	return -1
+}
+
+func TestExecutionRootProbeRechecksChangedRootBeforeStagedFiles(t *testing.T) {
+	_, roots := newQualifiedExecutionRootsForTest(t)
+	defer func() {
+		if err := roots.close(); err != nil {
+			t.Errorf("close execution roots: %v", err)
+		}
+	}()
+	group := supplementalTestGroup(t)
+	owner := executionPlatformStateOwner{UID: os.Geteuid(), GID: group}
+	staging := roots.staging.configuredPath
+	decoy := staging + "-swap-decoy"
+	away := staging + "-swap-away"
+	if err := os.Mkdir(decoy, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, path := range []string{decoy, away} {
+			if err := os.RemoveAll(path); err != nil {
+				t.Errorf("remove swap fixture %s: %v", path, err)
+			}
+		}
+	}()
+	oldUmask := syscall.Umask(0o077)
+	defer syscall.Umask(oldUmask)
+	directoryName := fmt.Sprintf("directory-%04o", uint32(governedMountDirMode))
+	firstFileName := fmt.Sprintf("file-%04o", uint32(stagedFileModes()[0]))
+	start := time.Now()
+	met := 0
+	for attempt := 0; met < 3 && time.Since(start) < 20*time.Second; attempt++ {
+		nestedName := fmt.Sprintf("nested-%d", attempt)
+		nestedDir := filepath.Join(staging, nestedName)
+		if err := os.Mkdir(nestedDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		nestedFD, err := unix.Open(nestedDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		triggerPath := filepath.Join(nestedDir, directoryName)
+		firstFilePathAway := filepath.Join(away, nestedName, firstFileName)
+		stop := make(chan struct{})
+		ready := make(chan struct{})
+		type stagedSwapResult struct {
+			swapped bool
+			late    bool
+		}
+		swapped := make(chan stagedSwapResult, 1)
+		go func() {
+			first := true
+			for {
+				select {
+				case <-stop:
+					swapped <- stagedSwapResult{}
+					return
+				default:
+				}
+				var stat unix.Stat_t
+				err := unix.Lstat(triggerPath, &stat)
+				if first {
+					first = false
+					close(ready)
+				}
+				if err != nil || int(stat.Gid) != owner.GID {
+					continue
+				}
+				if err := os.Rename(staging, away); err != nil {
+					swapped <- stagedSwapResult{}
+					return
+				}
+				if err := os.Rename(decoy, staging); err != nil {
+					_ = os.Rename(away, staging)
+					swapped <- stagedSwapResult{}
+					return
+				}
+				_, fileErr := os.Lstat(firstFilePathAway)
+				swapped <- stagedSwapResult{swapped: true, late: fileErr == nil}
+				return
+			}
+		}()
+		<-ready
+		probeErr := roots.probeStagedEntries(nestedFD, owner)
+		close(stop)
+		swap := <-swapped
+		if err := unix.Close(nestedFD); err != nil {
+			t.Fatal(err)
+		}
+		violation := ""
+		if swap.swapped && !swap.late {
+			nestedUnderA := filepath.Join(away, nestedName)
+			entries, readErr := os.ReadDir(nestedUnderA)
+			if readErr != nil {
+				violation = fmt.Sprintf("read changed-root nested probe directory: %v", readErr)
+			} else {
+				hasFiles := false
+				for _, entry := range entries {
+					if strings.HasPrefix(entry.Name(), "file-") {
+						hasFiles = true
+					}
+				}
+				var childStat unix.Stat_t
+				childPath := filepath.Join(nestedUnderA, directoryName)
+				childErr := unix.Lstat(childPath, &childStat)
+				if hasFiles {
+					violation = fmt.Sprintf("probe created staged files after changed root check: %v", probeErr)
+				} else if probeErr == nil {
+					violation = "probe accepted after the staging root changed before staged files"
+				} else if childErr == nil && os.FileMode(childStat.Mode).Perm() == governedMountDirMode {
+					t.Logf("changed root before staged files refusal: %v", probeErr)
+					met++
+				}
+			}
+		}
+		if swap.swapped {
+			if err := os.Rename(staging, decoy); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(away, staging); err != nil {
+				t.Fatal(err)
+			}
+		} else if probeErr != nil {
+			violation = fmt.Sprintf("probe failed without a root swap: %v", probeErr)
+		}
+		if err := os.RemoveAll(nestedDir); err != nil {
+			t.Fatal(err)
+		}
+		if swap.swapped {
+			if err := os.RemoveAll(filepath.Join(away, nestedName)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if violation != "" {
+			t.Fatal(violation)
+		}
+	}
+	if met < 3 {
+		t.Logf("changed root before staged files race met %d times in 20s", met)
+	}
+}
+
+func TestStagedDirectoryProbeReportsChangedRootAfterOwnership(t *testing.T) {
+	_, roots := newQualifiedExecutionRootsForTest(t)
+	defer func() {
+		if err := roots.close(); err != nil {
+			t.Errorf("close execution roots: %v", err)
+		}
+	}()
+	group := supplementalTestGroup(t)
+	owner := executionPlatformStateOwner{UID: os.Geteuid(), GID: group}
+	staging := roots.staging.configuredPath
+	decoy := staging + "-swap-decoy"
+	hidden := staging + "-swap-hidden"
+	if err := os.Mkdir(decoy, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(hidden, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(hidden, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Chmod(hidden, 0o700); err != nil {
+			t.Errorf("restore hidden fixture mode: %v", err)
+		}
+		for _, path := range []string{decoy, hidden} {
+			if err := os.RemoveAll(path); err != nil {
+				t.Errorf("remove swap fixture %s: %v", path, err)
+			}
+		}
+	}()
+	oldUmask := syscall.Umask(0o077)
+	defer syscall.Umask(oldUmask)
+	start := time.Now()
+	met := 0
+	for attempt := 0; met < 3 && time.Since(start) < 20*time.Second; attempt++ {
+		nestedName := fmt.Sprintf("staged-nested-%d", attempt)
+		nestedDir := filepath.Join(staging, nestedName)
+		if err := os.Mkdir(nestedDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		nestedFD, err := unix.Open(nestedDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		childName := "probe"
+		childPath := filepath.Join(nestedDir, childName)
+		childPathAway := filepath.Join(hidden, "away", nestedName, childName)
+		stop := make(chan struct{})
+		ready := make(chan struct{})
+		type ownerSwapResult struct {
+			swapped bool
+			late    bool
+		}
+		swapped := make(chan ownerSwapResult, 1)
+		go func() {
+			first := true
+			for {
+				select {
+				case <-stop:
+					swapped <- ownerSwapResult{}
+					return
+				default:
+				}
+				var stat unix.Stat_t
+				err := unix.Lstat(childPath, &stat)
+				if first {
+					first = false
+					close(ready)
+				}
+				if err != nil || int(stat.Gid) != owner.GID {
+					continue
+				}
+				if err := os.Rename(staging, filepath.Join(hidden, "away")); err != nil {
+					swapped <- ownerSwapResult{}
+					return
+				}
+				if err := os.Rename(decoy, staging); err != nil {
+					_ = os.Rename(filepath.Join(hidden, "away"), staging)
+					swapped <- ownerSwapResult{}
+					return
+				}
+				var childStat unix.Stat_t
+				late := false
+				if err := unix.Lstat(childPathAway, &childStat); err == nil {
+					late = os.FileMode(childStat.Mode).Perm() == stableStageDirMode
+				}
+				swapped <- ownerSwapResult{swapped: true, late: late}
+				return
+			}
+		}()
+		<-ready
+		probeFD, probeErr := roots.probeStagedDirectory(nestedFD, childName, stableStageDirMode, owner, "staged changed-root probe")
+		close(stop)
+		swap := <-swapped
+		if probeFD >= 0 {
+			if err := unix.Close(probeFD); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := unix.Close(nestedFD); err != nil {
+			t.Fatal(err)
+		}
+		violation := ""
+		if swap.swapped {
+			if probeErr == nil {
+				if !swap.late {
+					violation = "probe accepted a staged directory after the root changed before the post-ownership recheck"
+				}
+			} else {
+				t.Logf("changed root after ownership refusal: %v", probeErr)
+				met++
+			}
+			if err := os.Chmod(hidden, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(staging, decoy); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(hidden, "away"), staging); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(hidden, 0o300); err != nil {
+				t.Fatal(err)
+			}
+		} else if probeErr != nil {
+			violation = fmt.Sprintf("probe failed without a root swap: %v", probeErr)
+		}
+		if err := os.RemoveAll(nestedDir); err != nil {
+			t.Fatal(err)
+		}
+		if violation != "" {
+			t.Fatal(violation)
+		}
+	}
+	if met < 3 {
+		t.Logf("changed root after ownership race met %d times in 20s", met)
+	}
+}
+
+func TestStagedDirectoryProbeReportsChangedRootAfterOwnerCheck(t *testing.T) {
+	_, roots := newQualifiedExecutionRootsForTest(t)
+	defer func() {
+		if err := roots.close(); err != nil {
+			t.Errorf("close execution roots: %v", err)
+		}
+	}()
+	group := supplementalTestGroup(t)
+	owner := executionPlatformStateOwner{UID: os.Geteuid(), GID: group}
+	staging := roots.staging.configuredPath
+	decoy := staging + "-swap-decoy"
+	hidden := staging + "-swap-hidden"
+	if err := os.Mkdir(decoy, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(hidden, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(hidden, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Chmod(hidden, 0o700); err != nil {
+			t.Errorf("restore hidden fixture mode: %v", err)
+		}
+		for _, path := range []string{decoy, hidden} {
+			if err := os.RemoveAll(path); err != nil {
+				t.Errorf("remove swap fixture %s: %v", path, err)
+			}
+		}
+	}()
+	oldUmask := syscall.Umask(0o077)
+	defer syscall.Umask(oldUmask)
+	start := time.Now()
+	met := 0
+	for attempt := 0; met < 3 && time.Since(start) < 20*time.Second; attempt++ {
+		nestedName := fmt.Sprintf("owner-nested-%d", attempt)
+		nestedDir := filepath.Join(staging, nestedName)
+		if err := os.Mkdir(nestedDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		nestedFD, err := unix.Open(nestedDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		childName := "probe"
+		childPath := filepath.Join(nestedDir, childName)
+		childPathAway := filepath.Join(hidden, "away", nestedName, childName)
+		stop := make(chan struct{})
+		ready := make(chan struct{})
+		type ownerCheckSwapResult struct {
+			swapped   bool
+			gidAtSwap int
+			lateMode  bool
+		}
+		swapped := make(chan ownerCheckSwapResult, 1)
+		go func() {
+			first := true
+			for {
+				select {
+				case <-stop:
+					swapped <- ownerCheckSwapResult{}
+					return
+				default:
+				}
+				_, err := os.Lstat(childPath)
+				if first {
+					first = false
+					close(ready)
+				}
+				if err != nil {
+					continue
+				}
+				if err := os.Rename(staging, filepath.Join(hidden, "away")); err != nil {
+					swapped <- ownerCheckSwapResult{}
+					return
+				}
+				if err := os.Rename(decoy, staging); err != nil {
+					_ = os.Rename(filepath.Join(hidden, "away"), staging)
+					swapped <- ownerCheckSwapResult{}
+					return
+				}
+				result := ownerCheckSwapResult{swapped: true}
+				var childStat unix.Stat_t
+				if err := unix.Lstat(childPathAway, &childStat); err == nil {
+					result.gidAtSwap = int(childStat.Gid)
+					result.lateMode = os.FileMode(childStat.Mode).Perm() == stableStageDirMode
+				}
+				swapped <- result
+				return
+			}
+		}()
+		<-ready
+		probeFD, probeErr := roots.probeStagedDirectory(nestedFD, childName, stableStageDirMode, owner, "staged owner-check probe")
+		close(stop)
+		swap := <-swapped
+		if probeFD >= 0 {
+			if err := unix.Close(probeFD); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := unix.Close(nestedFD); err != nil {
+			t.Fatal(err)
+		}
+		violation := ""
+		if swap.swapped {
+			if probeErr == nil {
+				// Only a late swap after the last recheck can succeed here.
+			} else if swap.lateMode || swap.gidAtSwap == owner.GID {
+				// The swap happened after this recheck; do not judge it here.
+			} else {
+				var childStat unix.Stat_t
+				statErr := unix.Lstat(childPathAway, &childStat)
+				if statErr != nil {
+					violation = fmt.Sprintf("stat changed-root child directory: %v", statErr)
+				} else if int(childStat.Gid) != owner.GID {
+					t.Logf("changed root after owner check refusal: %v", probeErr)
+					met++
+				} else {
+					violation = fmt.Sprintf("probe changed ownership after the changed-root owner check: %v", probeErr)
+				}
+			}
+			if err := os.Chmod(hidden, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(staging, decoy); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(hidden, "away"), staging); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(hidden, 0o300); err != nil {
+				t.Fatal(err)
+			}
+		} else if probeErr != nil {
+			violation = fmt.Sprintf("probe failed without a root swap: %v", probeErr)
+		}
+		if err := os.RemoveAll(nestedDir); err != nil {
+			t.Fatal(err)
+		}
+		if violation != "" {
+			t.Fatal(violation)
+		}
+	}
+	if met < 3 {
+		t.Logf("changed root after owner check race met %d times in 20s", met)
 	}
 }
