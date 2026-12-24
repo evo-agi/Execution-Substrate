@@ -952,16 +952,19 @@ except OSError as exc:
 PY
 }
 
+# systemd takes the service's account from this file, so the file gets its name
+# only when it is whole and on disk. It holds no secret, and every account may
+# read it.
 remote_alpha_ars_hardening_write_dropin() {
-  mkdir -p "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}"
-
-  cat >"${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" <<EOF
-[Service]
+  local dropin_group="root"
+  local dropin="[Service]
 User=${REMOTE_ALPHA_SERVICE_USER}
 Group=${REMOTE_ALPHA_SERVICE_GROUP}
-UMask=0027
-EOF
-  chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}"
+UMask=0027"
+
+  mkdir -p "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" "${dropin_group}" <<<"${dropin}" || return 1
+  chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" || return 1
 }
 
 remote_alpha_ars_hardening_service_meta() {
@@ -1609,9 +1612,15 @@ remote_alpha_ars_hardening_main() {
   fi
 
   remote_alpha_ars_hardening_apply_state_permissions "${runtime_meta_path}" || return 1
-  remote_alpha_ars_hardening_write_dropin || return 1
+  if ! remote_alpha_ars_hardening_write_dropin; then
+    echo "cannot write ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
 
-  systemctl daemon-reload
+  if ! systemctl daemon-reload; then
+    echo "systemd cannot load ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
   systemctl restart "${REMOTE_ALPHA_SERVICE_NAME}.service" || overall_ok=false
 

@@ -51,6 +51,10 @@ fi
 exec /usr/bin/id "$@"
 `)
 	writeExecutable(t, dir, "getent", `#!/bin/sh
+if [ "$1" = "group" ] && [ "$2" = "root" ]; then
+  echo "root:x:$(/usr/bin/id -g):"
+  exit 0
+fi
 if [ "$1" = "group" ] && [ "$2" = "ars" ]; then
   echo "ars:x:$(/usr/bin/id -g):"
   exit 0

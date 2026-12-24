@@ -5645,11 +5645,11 @@ The active repo-derived AGS service inputs for that landed step remain:
 `Current invariant`: the ARS and EGS hardening helpers and the ES config/TLS
 preparation write a service's config and the files of its TLS folder only with
 `remote_alpha_write_service_file`
-(`scripts/internal/remote_alpha_service_file.sh`; each of the three carries an
-identical copy, because a helper is staged on its own, and a test keeps the
-copies identical). It writes a new file in the same folder, gives it the
-service's group and mode `0640` before the first byte, and renames it over the
-old one when it is complete and on disk. So:
+(`scripts/internal/remote_alpha_service_file.sh`; each helper that uses it
+carries an identical copy, because a helper is staged on its own, and a test
+keeps the copies identical). It writes a new file in the same folder, gives it
+the service's group and mode `0640` before the first byte, and renames it over
+the old one when it is complete and on disk. So:
 
 - no account but root and the service's group can open the new content at any
   time
@@ -5674,6 +5674,16 @@ The TLS folder has its group and mode `0710` before the first file goes into
 it, and a helper stops at the first file that it cannot write. On a later run
 the source of each TLS file is the file itself, which is then written again
 with the same content.
+
+The ARS, EGS and AGS hardening helpers write the service's systemd drop-in
+with the same function, for the group `root`, and then give it mode `0644`: it
+holds no secret. systemd takes the service's account from it. So a helper
+restarts the service only when the complete drop-in is in place and on disk
+and systemd has loaded it. When one of these steps fails, the helper says that
+it did not restart the service, and stops. The Vault service-user migration
+writes Vault's drop-in in the same way, as a new file with mode `0644` that it
+syncs and renames over the old one, and does not restart Vault when a step up
+to the reload fails.
 
 The helpers do not set a umask of their own: the summary folder and the
 systemd drop-in folder that they create must stay readable for the accounts

@@ -61,6 +61,56 @@ finally:
 REMOTE_ALPHA_OUTPUT_DIR_PY
 }
 
+# Copy of remote_alpha_write_service_file from
+# scripts/internal/remote_alpha_service_file.sh, which explains it;
+# TestRemoteAlphaServiceFileCopiesMatch keeps the two identical.
+remote_alpha_write_service_file() {
+  local group_id
+  group_id="$(getent group "$2" | cut -d: -f3)" || group_id=""
+  # The program below takes standard input, so the content moves to
+  # descriptor 3 first.
+  python3 -I - "$1" "${group_id}" 3<&0 <<'REMOTE_ALPHA_SERVICE_FILE_PY'
+import contextlib
+import os
+import sys
+
+path, group_id = sys.argv[1:3]
+if not group_id.isdigit():
+    sys.exit(f"remote alpha service file: the group for {path} does not exist or has no numeric ID; the file was not changed")
+try:
+    with open(3, "rb") as source:
+        content = source.read()
+except OSError as exc:
+    sys.exit(f"remote alpha service file: cannot read what to write to {path}: {exc.strerror}; the file was not changed")
+if not content:
+    sys.exit(f"remote alpha service file: there is nothing to write to {path}; the file was not changed")
+folder, name = os.path.split(path)
+new_name = f".{name}.{os.urandom(8).hex()}.tmp"
+try:
+    folder_fd = os.open(folder, os.O_RDONLY)
+    new_fd = os.open(new_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder_fd)
+    try:
+        with os.fdopen(new_fd, "wb") as new_file:
+            os.fchown(new_fd, -1, int(group_id))
+            os.fchmod(new_fd, 0o640)
+            new_file.write(content)
+            new_file.flush()
+            os.fsync(new_fd)
+        os.replace(new_name, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+    except BaseException:
+        # A signal can arrive just after the new file took FILE's name.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(new_name, dir_fd=folder_fd)
+        raise
+except OSError as exc:
+    sys.exit(f"remote alpha service file: cannot write {path}: {exc.strerror}; the file was not changed")
+try:
+    os.fsync(folder_fd)
+except OSError as exc:
+    sys.exit(f"remote alpha service file: {path} was replaced, but its folder cannot be synced to disk: {exc.strerror}; a power cut may bring the old file back, so check the disk and run this again")
+REMOTE_ALPHA_SERVICE_FILE_PY
+}
+
 remote_alpha_ags_hardening_init_expected_slice_inputs() {
   remote_alpha_ags_hardening_expected_service_name="${remote_alpha_ags_hardening_expected_service_name:-ags}"
   remote_alpha_ags_hardening_expected_service_user="${remote_alpha_ags_hardening_expected_service_user:-ags}"
@@ -553,15 +603,18 @@ remote_alpha_ags_hardening_apply_permissions() {
   done
 }
 
+# systemd takes the service's account from this file, so the file gets its name
+# only when it is whole and on disk. It holds no secret, and every account may
+# read it.
 remote_alpha_ags_hardening_write_dropin() {
-  mkdir -p "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}"
-
-  cat >"${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" <<EOF
-[Service]
+  local dropin_group="root"
+  local dropin="[Service]
 User=${REMOTE_ALPHA_SERVICE_USER}
-Group=${REMOTE_ALPHA_SERVICE_GROUP}
-EOF
-  chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}"
+Group=${REMOTE_ALPHA_SERVICE_GROUP}"
+
+  mkdir -p "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" "${dropin_group}" <<<"${dropin}" || return 1
+  chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" || return 1
 }
 
 remote_alpha_ags_hardening_service_meta() {
@@ -1046,9 +1099,15 @@ remote_alpha_ags_hardening_main() {
   remote_alpha_ags_hardening_ensure_group || return 1
   remote_alpha_ags_hardening_ensure_user || return 1
   remote_alpha_ags_hardening_apply_permissions "${runtime_meta_path}" || return 1
-  remote_alpha_ags_hardening_write_dropin || return 1
+  if ! remote_alpha_ags_hardening_write_dropin; then
+    echo "cannot write ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
 
-  systemctl daemon-reload
+  if ! systemctl daemon-reload; then
+    echo "systemd cannot load ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
   systemctl restart "${REMOTE_ALPHA_SERVICE_NAME}.service" || overall_ok=false
 

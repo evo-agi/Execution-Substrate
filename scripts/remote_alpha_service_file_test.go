@@ -3,7 +3,8 @@ package scripts_test
 // Tests for remote_alpha_write_service_file, which the ARS and EGS hardening
 // helpers and the ES config/TLS preparation use for every file that a service
 // account reads: the service's config, which can hold signing keys, and the
-// certificates and keys in the service's TLS folder. Such a file is written
+// certificates and keys in the service's TLS folder. The tests for the systemd
+// drop-ins are in remote_alpha_service_dropin_test.go. Such a file is written
 // as a new file that has its group and mode before its first byte, and takes
 // its name when it is complete.
 //
@@ -37,6 +38,7 @@ const remoteAlphaServiceFileDefinitionPath = "scripts/internal/remote_alpha_serv
 // remote_alpha_write_service_file because they are staged to the host without
 // the rest of the repository.
 var remoteAlphaServiceFileCopies = []string{
+	"scripts/internal/remote_alpha_harden_ags_service.sh",
 	"scripts/internal/remote_alpha_harden_ars_service.sh",
 	"scripts/internal/remote_alpha_harden_egs_service.sh",
 	"scripts/internal/remote_alpha_prepare_es_config_tls.sh",
@@ -118,7 +120,7 @@ func TestRemoteAlphaServiceFileCallersGiveTheContentWhole(t *testing.T) {
 func TestRemoteAlphaServiceFileDocs(t *testing.T) {
 	section := compactDocSection(t, mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"), "### How Root Writes A Service's Config And TLS Files", "### Landed ARS De-root Step")
 	assertContainsAll(t, "docs on how root writes service files", section,
-		"`Current invariant`: the ARS and EGS hardening helpers and the ES config/TLS preparation write a service's config and the files of its TLS folder only with `remote_alpha_write_service_file` (`scripts/internal/remote_alpha_service_file.sh`; each of the three carries an identical copy, because a helper is staged on its own, and a test keeps the copies identical).",
+		"`Current invariant`: the ARS and EGS hardening helpers and the ES config/TLS preparation write a service's config and the files of its TLS folder only with `remote_alpha_write_service_file` (`scripts/internal/remote_alpha_service_file.sh`; each helper that uses it carries an identical copy, because a helper is staged on its own, and a test keeps the copies identical).",
 		"It writes a new file in the same folder, gives it the service's group and mode `0640` before the first byte, and renames it over the old one when it is complete and on disk.",
 		"- no account but root and the service's group can open the new content at any time",
 		"- a reader sees the old file or the complete new one, and a descriptor opened on the old file never shows the new content",
@@ -128,6 +130,9 @@ func TestRemoteAlphaServiceFileDocs(t *testing.T) {
 		"- after the rename the helper syncs the folder, so that a power cut cannot bring the old file back; when only that fails, the file has its new content already, and the helper says so and stops",
 		"The TLS folder has its group and mode `0710` before the first file goes into it, and a helper stops at the first file that it cannot write.",
 		"On a later run the source of each TLS file is the file itself, which is then written again with the same content.",
+		"The ARS, EGS and AGS hardening helpers write the service's systemd drop-in with the same function, for the group `root`, and then give it mode `0644`: it holds no secret.",
+		"So a helper restarts the service only when the complete drop-in is in place and on disk and systemd has loaded it. When one of these steps fails, the helper says that it did not restart the service, and stops.",
+		"The Vault service-user migration writes Vault's drop-in in the same way, as a new file with mode `0644` that it syncs and renames over the old one, and does not restart Vault when a step up to the reload fails.",
 		"The helpers do not set a umask of their own: the summary folder and the systemd drop-in folder that they create must stay readable for the accounts that read them.",
 	)
 

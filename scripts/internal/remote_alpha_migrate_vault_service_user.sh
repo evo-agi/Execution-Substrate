@@ -1699,13 +1699,30 @@ def touch_backup_sentinel():
 
 
 def run_install_dropin(dropin_path):
-    temp_path = SUMMARY_PATH.parent / ".vault-service-user-dropin.tmp"
-    temp_path.write_text(SERVICE_DROPIN_TEXT, encoding="utf-8")
-    run_command(["install", "-d", "-m", "0755", str(pathlib.Path(dropin_path).parent)])
-    proc = run_command(["install", "-m", "0644", str(temp_path), dropin_path])
-    temp_path.unlink(missing_ok=True)
+    # systemd takes Vault's account from this file, so the file gets its name
+    # only when it is whole and on disk, and a failure here comes before the
+    # restart.
+    folder, name = os.path.split(dropin_path)
+    proc = run_command(["install", "-d", "-m", "0755", folder])
     if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "failed to install Vault service drop-in")
+        raise RuntimeError(f"cannot make {folder}: {proc.stderr.strip()}; {SERVICE_NAME}.service was not restarted")
+    new_path = os.path.join(folder, f".{name}.{os.urandom(8).hex()}.tmp")
+    try:
+        with open(os.open(new_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as new_file:
+            os.fchmod(new_file.fileno(), 0o644)
+            new_file.write(SERVICE_DROPIN_TEXT)
+            new_file.flush()
+            os.fsync(new_file.fileno())
+        os.replace(new_path, dropin_path)
+        folder_fd = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(folder_fd)
+        finally:
+            os.close(folder_fd)
+    except OSError as exc:
+        raise RuntimeError(f"cannot write {dropin_path}: {exc.strerror}; {SERVICE_NAME}.service was not restarted") from exc
+    finally:
+        pathlib.Path(new_path).unlink(missing_ok=True)
 
 
 def run_simple_command(args, error_summary):

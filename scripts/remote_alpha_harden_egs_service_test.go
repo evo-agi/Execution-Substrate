@@ -46,6 +46,10 @@ fi
 exec /usr/bin/id "$@"
 `, egsGroups))
 	writeExecutable(t, dir, "getent", `#!/bin/sh
+if [ "$1" = "group" ] && [ "$2" = "root" ]; then
+  echo "root:x:$(/usr/bin/id -g):"
+  exit 0
+fi
 if [ "$1" = "group" ] && [ "$2" = "egs" ]; then
   echo `+fmt.Sprintf("%q", egsGroupEntry)+`
   exit 0
