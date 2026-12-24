@@ -19,7 +19,10 @@ package contract_test
 // compare normalized list content.
 //
 // To fuzz:
-//   go test ./egs/contract/ -run '^$' -fuzz '^FuzzTrustModelRecord$' -fuzztime 10m
+//   go test ./egs/contract/ -run '^$' -fuzz '^FuzzTrustModelRecord$' -fuzztime 10m -fuzzminimizetime 1s
+//
+// A fuzz run minimizes interesting inputs by default; without a short
+// -fuzzminimizetime a run can spend most of its time making one input smaller.
 
 import (
 	"bytes"
@@ -29,13 +32,18 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
 	"execution-substrate/egs/contract"
 )
 
-const fuzzTrustDigest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+const (
+	fuzzTrustDigestA = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	fuzzTrustDigestB = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	fuzzTrustDigestC = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+)
 
 func fuzzTrustBaseModel() contract.NoncedTrustModel {
 	return contract.NoncedTrustModel{
@@ -43,11 +51,11 @@ func fuzzTrustBaseModel() contract.NoncedTrustModel {
 		Nonce:  base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{5}, contract.NoncedTrustModelNonceBytes)),
 		RuntimeTrust: contract.RuntimeTrustPolicy{
 			SignerPolicy: contract.SignerPolicy{
-				AllowedSigners: []string{"allowed-a", "allowed-b"},
-				RevokedSigners: []string{"revoked-a"},
+				AllowedSigners: []string{"allowed-a", "allowed-b", "allowed-c"},
+				RevokedSigners: []string{"revoked-a", "revoked-b", "revoked-c"},
 			},
 			ArtifactPolicy: contract.ArtifactPolicy{
-				RevokedArtifacts: []string{fuzzTrustDigest},
+				RevokedArtifacts: []string{fuzzTrustDigestA, fuzzTrustDigestB, fuzzTrustDigestC},
 			},
 		},
 		Sequence: 7,
@@ -86,6 +94,27 @@ func fuzzTrustUniqueDigest(values []string, content string) string {
 	}
 }
 
+func fuzzTrustFirst(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	return values[0]
+}
+
+func fuzzTrustReplaceFirstUpper(values []string) ([]string, bool) {
+	if len(values) == 0 {
+		return values, false
+	}
+	before := strings.TrimSpace(values[0])
+	upper := strings.ToUpper(before)
+	if upper == before {
+		return values, false
+	}
+	next := append([]string(nil), values...)
+	next[0] = upper
+	return next, true
+}
+
 func fuzzTrustNonceFrom(content string) string {
 	sum := sha256.Sum256([]byte(content))
 	return base64.RawURLEncoding.EncodeToString(sum[:])
@@ -102,43 +131,69 @@ func fuzzTrustSequenceFrom(content string, current int64) int64 {
 
 type fuzzTrustFieldMutation struct {
 	name   string
+	good   func(contract.RuntimeTrustPolicy) string
 	mutate func(*contract.RuntimeTrustPolicy, string) bool
 }
 
 var fuzzTrustFieldMutations = []fuzzTrustFieldMutation{
-	{"signer_policy.allowed_signers", func(trust *contract.RuntimeTrustPolicy, content string) bool {
+	{"signer_policy.allowed_signers", func(trust contract.RuntimeTrustPolicy) string {
+		return fuzzTrustFirst(trust.SignerPolicy.AllowedSigners)
+	}, func(trust *contract.RuntimeTrustPolicy, content string) bool {
 		next := append([]string(nil), trust.SignerPolicy.AllowedSigners...)
 		next = append(next, fuzzTrustUniqueString(next, content))
 		trust.SignerPolicy.AllowedSigners = next
 		return true
 	}},
-	{"signer_policy.revoked_signers", func(trust *contract.RuntimeTrustPolicy, content string) bool {
+	{"signer_policy.revoked_signers", func(trust contract.RuntimeTrustPolicy) string {
+		return fuzzTrustFirst(trust.SignerPolicy.RevokedSigners)
+	}, func(trust *contract.RuntimeTrustPolicy, content string) bool {
 		next := append([]string(nil), trust.SignerPolicy.RevokedSigners...)
 		next = append(next, fuzzTrustUniqueString(next, content))
 		trust.SignerPolicy.RevokedSigners = next
 		return true
 	}},
-	{"artifact_policy.revoked_artifacts", func(trust *contract.RuntimeTrustPolicy, content string) bool {
+	{"artifact_policy.revoked_artifacts", func(trust contract.RuntimeTrustPolicy) string {
+		return fuzzTrustFirst(trust.ArtifactPolicy.RevokedArtifacts)
+	}, func(trust *contract.RuntimeTrustPolicy, content string) bool {
 		next := append([]string(nil), trust.ArtifactPolicy.RevokedArtifacts...)
 		next = append(next, fuzzTrustUniqueDigest(next, content))
 		trust.ArtifactPolicy.RevokedArtifacts = next
 		return true
 	}},
+	{"signer_policy.allowed_signers.first_entry_upper", func(trust contract.RuntimeTrustPolicy) string {
+		return fuzzTrustFirst(trust.SignerPolicy.AllowedSigners)
+	}, func(trust *contract.RuntimeTrustPolicy, _ string) bool {
+		next, changed := fuzzTrustReplaceFirstUpper(trust.SignerPolicy.AllowedSigners)
+		trust.SignerPolicy.AllowedSigners = next
+		return changed
+	}},
+	{"signer_policy.revoked_signers.first_entry_upper", func(trust contract.RuntimeTrustPolicy) string {
+		return fuzzTrustFirst(trust.SignerPolicy.RevokedSigners)
+	}, func(trust *contract.RuntimeTrustPolicy, _ string) bool {
+		next, changed := fuzzTrustReplaceFirstUpper(trust.SignerPolicy.RevokedSigners)
+		trust.SignerPolicy.RevokedSigners = next
+		return changed
+	}},
 }
 
 type fuzzModelMutation struct {
 	name   string
+	good   func(contract.NoncedTrustModel) string
 	mutate func(*contract.NoncedTrustModel, string) (modelChanged, trustChanged bool)
 }
 
 func fuzzTrustModelMutations() []fuzzModelMutation {
 	mutations := []fuzzModelMutation{
-		{"format", func(model *contract.NoncedTrustModel, content string) (bool, bool) {
+		{"format", func(model contract.NoncedTrustModel) string {
+			return model.Format
+		}, func(model *contract.NoncedTrustModel, content string) (bool, bool) {
 			before := model.Format
 			model.Format = content
 			return content != before, false
 		}},
-		{"nonce", func(model *contract.NoncedTrustModel, content string) (bool, bool) {
+		{"nonce", func(model contract.NoncedTrustModel) string {
+			return model.Nonce
+		}, func(model *contract.NoncedTrustModel, content string) (bool, bool) {
 			before := model.Nonce
 			next := fuzzTrustNonceFrom(content)
 			if next == before {
@@ -150,17 +205,29 @@ func fuzzTrustModelMutations() []fuzzModelMutation {
 	}
 	for _, trustMutation := range fuzzTrustFieldMutations {
 		trustMutation := trustMutation
-		mutations = append(mutations, fuzzModelMutation{"runtime_trust." + trustMutation.name, func(model *contract.NoncedTrustModel, content string) (bool, bool) {
-			changed := trustMutation.mutate(&model.RuntimeTrust, content)
-			return changed, changed
-		}})
+		mutations = append(mutations, fuzzModelMutation{
+			name: "runtime_trust." + trustMutation.name,
+			good: func(model contract.NoncedTrustModel) string {
+				return trustMutation.good(model.RuntimeTrust)
+			},
+			mutate: func(model *contract.NoncedTrustModel, content string) (bool, bool) {
+				changed := trustMutation.mutate(&model.RuntimeTrust, content)
+				return changed, changed
+			},
+		})
 	}
-	return append(mutations, fuzzModelMutation{"sequence", func(model *contract.NoncedTrustModel, content string) (bool, bool) {
-		before := model.Sequence
-		next := fuzzTrustSequenceFrom(content, before)
-		model.Sequence = next
-		return next != before, false
-	}})
+	return append(mutations, fuzzModelMutation{
+		name: "sequence",
+		good: func(model contract.NoncedTrustModel) string {
+			return strconv.FormatInt(model.Sequence, 10)
+		},
+		mutate: func(model *contract.NoncedTrustModel, content string) (bool, bool) {
+			before := model.Sequence
+			next := fuzzTrustSequenceFrom(content, before)
+			model.Sequence = next
+			return next != before, false
+		},
+	})
 }
 
 func fuzzContractRoundTrip[T any](t *testing.T, raw []byte, label string) (T, bool) {
@@ -178,8 +245,8 @@ func fuzzContractRoundTrip[T any](t *testing.T, raw []byte, label string) (T, bo
 	if err := json.Unmarshal(encoded, &second); err != nil {
 		t.Fatalf("the reader accepted %s %q, written as %q, but could not read it again: %v", label, raw, encoded, err)
 	}
-	if !reflect.DeepEqual(first, second) {
-		t.Fatalf("the reader accepted %s %q, written out and read again gave another value:\n before %+v\n after  %+v", label, raw, first, second)
+	if got, want := second, first; !reflect.DeepEqual(got, want) {
+		t.Fatalf("the reader accepted %s %q, written out and read again gave %+v, want %+v", label, raw, got, want)
 	}
 	return first, true
 }
@@ -197,6 +264,13 @@ func FuzzTrustModelRecord(f *testing.F) {
 	if err != nil {
 		f.Fatalf("marshal base trust model: %v", err)
 	}
+	var decodedBase contract.NoncedTrustModel
+	if err := json.Unmarshal(baseJSON, &decodedBase); err != nil {
+		f.Fatalf("read the base trust model: %v", err)
+	}
+	if got, want := decodedBase, base; !reflect.DeepEqual(got, want) {
+		f.Fatalf("the written base trust model read again = %+v, want %+v", got, want)
+	}
 	for _, seed := range [][]byte{
 		baseJSON,
 		[]byte{},
@@ -205,15 +279,22 @@ func FuzzTrustModelRecord(f *testing.F) {
 		[]byte(`[]`),
 		[]byte(`"x"`),
 		[]byte(`{"version":"v1","update_revision":7}`),
-		[]byte(`{"signer_policy":{"allowed_signers":["a"],"revoked_signers":[]},"artifact_policy":{"revoked_artifacts":[]}}`),
-		[]byte(`{"format":"` + contract.NoncedTrustModelFormat + `","nonce":"!!!","runtime_trust":{"signer_policy":{"allowed_signers":["a","a"]},"artifact_policy":{"revoked_artifacts":["bad"]}},"sequence":9007199254740992}`),
+		[]byte(`{"signer_policy":{"allowed_signers":["a"],"revoked_signers":[]},` +
+			`"artifact_policy":{"revoked_artifacts":[]}}`),
+		[]byte(`{"format":"` + contract.NoncedTrustModelFormat + `","nonce":"!!!",` +
+			`"runtime_trust":{"signer_policy":{"allowed_signers":["a","a"]},` +
+			`"artifact_policy":{"revoked_artifacts":["bad"]}},"sequence":9007199254740992}`),
 		[]byte(" {\n} "),
 	} {
 		f.Add(seed, uint8(0), "mutated")
 	}
 	mutations := fuzzTrustModelMutations()
 	for i := range mutations {
-		f.Add(baseJSON, uint8(i), "mutated-"+mutations[i].name)
+		mutation := mutations[i]
+		good := mutation.good(base)
+		f.Add(baseJSON, uint8(i), "mutated-"+mutation.name)
+		f.Add(baseJSON, uint8(i), strings.ToUpper(good))
+		f.Add(baseJSON, uint8(i), good+"x")
 	}
 	f.Add(baseJSON, uint8(0), base.Format) // an unchanged signed value
 	f.Fuzz(func(t *testing.T, raw []byte, field uint8, content string) {
@@ -322,8 +403,11 @@ func FuzzTrustModelRecord(f *testing.F) {
 		if !sequencedChanged && !bytes.Equal(baseSequenced, mutatedSequenced) {
 			t.Fatalf("unchanged sequenced trust field %s gave other sequenced bytes %s, want %s", mutation.name, mutatedSequenced, baseSequenced)
 		}
-		if sequencedChanged == (baseSequencedDigest == mutatedSequencedDigest) {
+		if sequencedChanged && baseSequencedDigest == mutatedSequencedDigest {
 			t.Fatalf("changed sequenced trust field %s to %q gave the same digest %x", mutation.name, content, baseSequencedDigest)
+		}
+		if !sequencedChanged && baseSequencedDigest != mutatedSequencedDigest {
+			t.Fatalf("unchanged sequenced trust field %s gave another digest %x, want %x", mutation.name, mutatedSequencedDigest, baseSequencedDigest)
 		}
 	})
 }

@@ -13,7 +13,10 @@ package runtimeconfig
 // to it.
 //
 // To fuzz:
-//   go test ./internal/contracts/runtimeconfig/ -run '^$' -fuzz '^FuzzWorkloadZoneVaultConfigReader$' -fuzztime 10m
+//   go test ./internal/contracts/runtimeconfig/ -run '^$' -fuzz '^FuzzWorkloadZoneVaultConfigReader$' -fuzztime 10m -fuzzminimizetime 1s
+//
+// A fuzz run minimizes interesting inputs by default; without a short
+// -fuzzminimizetime a run can spend most of its time making one input smaller.
 
 import (
 	"encoding/json"
@@ -56,7 +59,7 @@ func fuzzRuntimeConfigRoundTrip[T any](t *testing.T, document []byte, label stri
 }
 
 func FuzzWorkloadZoneVaultConfigReader(f *testing.F) {
-	validBlobJSON, err := json.Marshal(WorkloadZoneVaultConfigBlob{
+	baseBlob := WorkloadZoneVaultConfigBlob{
 		VaultConfig: WorkloadZoneVaultConfig{
 			Address:     "https://vault.internal:8200",
 			AuthMount:   "jwt",
@@ -64,13 +67,22 @@ func FuzzWorkloadZoneVaultConfigReader(f *testing.F) {
 			JWTAudience: "vault",
 			CABundlePEM: fuzzVaultCertificatePEM,
 		},
-	})
+	}
+	validBlobJSON, err := json.Marshal(baseBlob)
 	if err != nil {
 		f.Fatalf("marshal the valid vault config blob seed: %v", err)
 	}
+	var decodedBase WorkloadZoneVaultConfigBlob
+	if err := json.Unmarshal(validBlobJSON, &decodedBase); err != nil {
+		f.Fatalf("read the base vault config blob: %v", err)
+	}
+	if got, want := decodedBase, baseBlob; !reflect.DeepEqual(got, want) {
+		f.Fatalf("the written base vault config blob read again = %+v, want %+v", got, want)
+	}
 	for _, document := range [][]byte{
 		validBlobJSON,
-		[]byte(`{"vault_config":{"address":" https://vault.internal:8200 ","auth_mount":" jwt ","auth_role":" execution ","jwt_audience":" vault ","ca_bundle_pem":"not pem"}}`),
+		[]byte(`{"vault_config":{"address":" https://vault.internal:8200 ","auth_mount":" jwt ",` +
+			`"auth_role":" execution ","jwt_audience":" vault ","ca_bundle_pem":"not pem"}}`),
 		[]byte(`{"vault_config":{"address":"https://vault.internal:8200","auth_mount":"jwt","auth_role":"execution","jwt_audience":"vault"},"extra":true}`),
 		[]byte(`{"digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}`),
 		[]byte(`{"address":"https://vault.internal:8200","auth_mount":"jwt","auth_role":"execution","jwt_audience":"vault"}`),
