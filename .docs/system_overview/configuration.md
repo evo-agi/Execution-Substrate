@@ -1480,9 +1480,10 @@ The host-local summary for that slice is
 `execution-substrate.remote-alpha.ags-service-hardening-summary.v1` at
 `/var/tmp/execution-substrate-remote-alpha/ags-service-hardening-summary.json`.
 It is a hardening slice record, not a new happy-path proof. It must record the
-AGS service user, AGS ownership model, preserved direct HTTPS/mTLS plus
-no-bridge/no-shared-filesystem facts, local AGS health and publish-probe
-results, and explicit non-claim fields:
+AGS service user, AGS ownership model as
+[read back from the files](remote_supported_host_alpha.md#how-the-hardening-helpers-stop-and-what-they-record),
+preserved direct HTTPS/mTLS plus no-bridge/no-shared-filesystem facts, local
+AGS health and publish-probe results, and explicit non-claim fields:
 
 - `not_claimed.es_runtime_hardening`
 - `not_claimed.submit_runtime_profile_changes`
@@ -1587,9 +1588,11 @@ The host-local summary for that slice is
 `execution-substrate.remote-alpha.ars-service-hardening-summary.v1` at
 `/var/tmp/execution-substrate-remote-alpha/ars-service-hardening-summary.json`.
 It is a hardening slice record, not a new happy-path proof. It must record the
-ARS service user, ARS config/TLS/state ownership model, preserved direct
-HTTPS/mTLS plus no-bridge/no-shared-filesystem facts, local ARS health plus
-local AGS health and publish-probe results, and explicit non-claim fields:
+ARS service user, ARS config/TLS/state ownership model as
+[read back from the files](remote_supported_host_alpha.md#how-the-hardening-helpers-stop-and-what-they-record),
+preserved direct HTTPS/mTLS plus no-bridge/no-shared-filesystem facts, local
+ARS health plus local AGS health and publish-probe results, and explicit
+non-claim fields:
 
 - `not_claimed.es_or_egs_hardening`
 - `not_claimed.es_public_contract_changes`
@@ -1694,12 +1697,13 @@ The host-local summary for that slice is
 `execution-substrate.remote-alpha.egs-service-hardening-summary.v2` at
 `/var/tmp/execution-substrate-remote-alpha/egs-service-hardening-summary.json`.
 It is a hardening slice record, not a new happy-path proof. It must record the
-EGS service user, EGS config/TLS ownership model, the fact that signer,
-runtime-trust, and publication material remain config-local, that EGS has no
-dedicated writable state, preserved direct HTTPS/mTLS plus
-no-bridge/no-shared-filesystem facts, local EGS health plus preserved local AGS
-health/publish and local ES health/contract results, and explicit non-claim
-fields:
+EGS service user, EGS config/TLS ownership model as
+[read back from the files](remote_supported_host_alpha.md#how-the-hardening-helpers-stop-and-what-they-record),
+the fact that signer, runtime-trust, and publication material remain
+config-local, that EGS has no dedicated writable state, preserved direct
+HTTPS/mTLS plus no-bridge/no-shared-filesystem facts, local EGS health plus
+preserved local AGS health/publish and local ES health/contract results, and
+explicit non-claim fields:
 
 - `not_claimed.es_de_root`
 - `not_claimed.es_public_contract_changes`

@@ -5588,6 +5588,7 @@ Required summary fields for
 - `ownership_model.systemd_dropin`
 - `validation.local_health`
 - `validation.local_publish_probe`
+- `validation.ownership`
 - `validation.ars_service_posture`
 - `validation.egs_service_posture`
 - `validation.es_service_posture`
@@ -5678,6 +5679,27 @@ with the same content.
 The helpers do not set a umask of their own: the summary folder and the
 systemd drop-in folder that they create must stay readable for the accounts
 that read them.
+
+### How The Hardening Helpers Stop And What They Record
+
+`Current invariant`: the AGS, ARS and EGS hardening helpers stop at the first
+step that fails, whether that step reads a setting, sets an owner or a mode, or
+writes a file or the systemd drop-in. The helper then exits with status 1,
+before it restarts the service and without writing a summary. What the earlier
+steps changed stays changed. Every step can be repeated, so remove the cause
+and run the helper again.
+
+After the restart and the health checks, each helper reads the owner and mode
+of the service's config, TLS folder and TLS files, and of ARS's state, from
+the files themselves:
+
+- `ownership_model` holds what was read, never what the helper meant to set. A
+  file that could not be read has an empty owner and mode there.
+- `ownership_model.systemd_dropin` holds the account, and for ARS and EGS the
+  umask, that the drop-in file gives.
+- `validation.ownership` (ARS: `validation.state_ownership`) compares each file
+  with the owner and mode that it must have. When one differs, the helper
+  exits with status 1.
 
 ### Landed ARS De-root Step
 

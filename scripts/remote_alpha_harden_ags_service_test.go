@@ -257,6 +257,14 @@ ExecStart=%s -config %s
 	summaryPath := filepath.Join(tmpDir, "ags-service-hardening-summary.json")
 
 	setupFakeAGSHardeningCommands(t, fakeBin, unitPath, configPath, binaryPath)
+	// The chown stand-in changes nothing, so stat gives the owners that the tool
+	// asked for. remote_alpha_harden_step_failures_test.go covers other answers.
+	writeExecutable(t, fakeBin, "stat", fmt.Sprintf(`#!/bin/sh
+case "$4" in
+  %q) echo "root:ags 710 $4" ;;
+  *) echo "root:ags 640 $4" ;;
+esac
+`, tlsDir))
 
 	output, err := runSourcedAGSHardeningHelper(t, envWithPath(fakeBin,
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,

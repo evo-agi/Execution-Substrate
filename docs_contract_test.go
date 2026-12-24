@@ -12656,6 +12656,28 @@ func TestRemoteSupportedHostAlphaAGSServiceHardeningSliceIsDocumented(t *testing
 	}
 }
 
+// The behavior itself is tested in
+// scripts/remote_alpha_harden_step_failures_test.go.
+func TestRemoteSupportedHostAlphaHardeningHelpersStopAndReadBackIsDocumented(t *testing.T) {
+	remote := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
+	const heading = "### How The Hardening Helpers Stop And What They Record"
+	assertContainsAll(t, heading, compactDocSection(t, remote, heading, "### Landed ARS De-root Step"),
+		"the AGS, ARS and EGS hardening helpers stop at the first step that fails",
+		"exits with status 1, before it restarts the service and without writing a summary",
+		"`ownership_model` holds what was read, never what the helper meant to set",
+		"A file that could not be read has an empty owner and mode there",
+		"`validation.ownership` (ARS: `validation.state_ownership`) compares each file with the owner and mode that it must have. When one differs, the helper exits with status 1.",
+	)
+	const seal = "### Landed AGS Seal Step"
+	assertContainsAll(t, seal, compactDocSection(t, remote, seal, "### How Root Writes A Service's Config And TLS Files"), "`validation.ownership`")
+
+	configuration := mustRead(t, ".docs/system_overview/configuration.md")
+	const link = "ownership model as\n[read back from the files](remote_supported_host_alpha.md#how-the-hardening-helpers-stop-and-what-they-record)"
+	if got := strings.Count(configuration, link); got != 3 {
+		t.Errorf("configuration.md says %d times that a hardening summary holds what was read back, want once each for AGS, ARS and EGS", got)
+	}
+}
+
 func TestRemoteSupportedHostAlphaARSServiceHardeningSliceIsDocumented(t *testing.T) {
 	remote := compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"))
 	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))

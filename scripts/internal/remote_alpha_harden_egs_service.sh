@@ -333,7 +333,7 @@ for part in sys.argv[2].split("."):
         value = None
         break
 if value is None:
-    sys.exit(1)
+    sys.exit(f"remote alpha EGS hardening: {sys.argv[1]} has no {sys.argv[2]}")
 if isinstance(value, bool):
     print("true" if value else "false")
 elif isinstance(value, (dict, list)):
@@ -940,7 +940,7 @@ remote_alpha_egs_hardening_ensure_user() {
     local account_status=""
     local account_error=""
 
-    account_meta_path="$(mktemp)"
+    account_meta_path="$(mktemp)" || return 1
     remote_alpha_egs_hardening_service_account_meta >"${account_meta_path}"
     account_status="$(remote_alpha_egs_hardening_json_field "${account_meta_path}" "status" 2>/dev/null || true)"
     if [[ "${account_status}" != "pass" ]]; then
@@ -975,9 +975,9 @@ remote_alpha_egs_hardening_prepare_tls_material() {
   local runtime_meta_path=$1
   local cert_source key_source ca_source
 
-  cert_source="$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "tls.cert_file")"
-  key_source="$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "tls.key_file")"
-  ca_source="$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "tls.client_ca_file")"
+  cert_source="$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "tls.cert_file")" || return 1
+  key_source="$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "tls.key_file")" || return 1
+  ca_source="$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "tls.client_ca_file")" || return 1
 
   # The folder gets its group and mode before any file goes into it.
   mkdir -p -- "${REMOTE_ALPHA_TLS_DIR}" || return 1
@@ -1020,15 +1020,15 @@ PY
 }
 
 remote_alpha_egs_hardening_write_dropin() {
-  mkdir -p "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}"
+  mkdir -p "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
 
-  cat >"${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" <<EOF
+  cat >"${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" <<EOF || return 1
 [Service]
 User=${REMOTE_ALPHA_SERVICE_USER}
 Group=${REMOTE_ALPHA_SERVICE_GROUP}
 UMask=0027
 EOF
-  chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}"
+  chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" || return 1
 }
 
 remote_alpha_egs_hardening_service_meta() {
@@ -1575,6 +1575,18 @@ else:
         "unexpected_group_members": service_account.get("unexpected_group_members") or [],
     }
 
+# What the files have, and not what this helper set, in the order of the
+# ownership check.
+config_file, tls_directory, *tls_files = [
+    {"path": item["path"], "owner": item["actual_owner"], "mode": item["actual_mode"]}
+    for item in ownership["items"]
+]
+dropin = dict(
+    line.split("=", 1)
+    for line in pathlib.Path(dropin_path).read_text(encoding="utf-8").splitlines()
+    if "=" in line
+)
+
 summary = {
     "schema_version": schema_version,
     "checked_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -1616,42 +1628,18 @@ summary = {
             "group_members": service_account.get("group_members") or [],
             "narrow_dedicated_account": service_account.get("narrow_dedicated_account") is True,
         },
-        "config_file": {
-            "path": runtime["config_path"],
-            "owner": f"root:{service_group}",
-            "mode": "0640",
-        },
-        "tls_directory": {
-            "path": str(pathlib.Path(runtime["tls"]["cert_file"]).parent),
-            "owner": f"root:{service_group}",
-            "mode": "0710",
-        },
-        "tls_files": [
-            {
-                "path": runtime["tls"]["cert_file"],
-                "owner": f"root:{service_group}",
-                "mode": "0640",
-            },
-            {
-                "path": runtime["tls"]["key_file"],
-                "owner": f"root:{service_group}",
-                "mode": "0640",
-            },
-            {
-                "path": runtime["tls"]["client_ca_file"],
-                "owner": f"root:{service_group}",
-                "mode": "0640",
-            },
-        ],
+        "config_file": config_file,
+        "tls_directory": tls_directory,
+        "tls_files": tls_files,
         "runtime_state": {
             "required": False,
             "paths": runtime["local_state_paths"],
         },
         "systemd_dropin": {
             "path": dropin_path,
-            "user": service_user,
-            "group": service_group,
-            "umask": "0027",
+            "user": dropin.get("User", ""),
+            "group": dropin.get("Group", ""),
+            "umask": dropin.get("UMask", ""),
         },
     },
     "validation": {

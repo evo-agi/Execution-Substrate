@@ -333,7 +333,7 @@ for part in sys.argv[2].split("."):
         value = None
         break
 if value is None:
-    sys.exit(1)
+    sys.exit(f"remote alpha ARS hardening: {sys.argv[1]} has no {sys.argv[2]}")
 if isinstance(value, bool):
     print("true" if value else "false")
 elif isinstance(value, (dict, list)):
@@ -770,9 +770,9 @@ remote_alpha_ars_hardening_prepare_tls_material() {
   local runtime_meta_path=$1
   local cert_source key_source ca_source
 
-  cert_source="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "tls.cert_file")"
-  key_source="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "tls.key_file")"
-  ca_source="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "tls.client_ca_file")"
+  cert_source="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "tls.cert_file")" || return 1
+  key_source="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "tls.key_file")" || return 1
+  ca_source="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "tls.client_ca_file")" || return 1
 
   # The folder gets its group and mode before any file goes into it.
   mkdir -p -- "${REMOTE_ALPHA_TLS_DIR}" || return 1
@@ -818,9 +818,9 @@ remote_alpha_ars_hardening_apply_state_permissions() {
   local runtime_meta_path=$1
   local state_root_dir blob_root index_file
 
-  state_root_dir="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "storage.state_root_dir")"
-  blob_root="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "storage.root_dir")"
-  index_file="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "storage.index_file")"
+  state_root_dir="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "storage.state_root_dir")" || return 1
+  blob_root="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "storage.root_dir")" || return 1
+  index_file="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "storage.index_file")" || return 1
 
   local service_uid service_gid
   service_uid="$(id -u "${REMOTE_ALPHA_SERVICE_USER}")" || return 1
@@ -953,15 +953,15 @@ PY
 }
 
 remote_alpha_ars_hardening_write_dropin() {
-  mkdir -p "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}"
+  mkdir -p "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
 
-  cat >"${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" <<EOF
+  cat >"${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" <<EOF || return 1
 [Service]
 User=${REMOTE_ALPHA_SERVICE_USER}
 Group=${REMOTE_ALPHA_SERVICE_GROUP}
 UMask=0027
 EOF
-  chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}"
+  chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" || return 1
 }
 
 remote_alpha_ars_hardening_service_meta() {
@@ -1383,6 +1383,18 @@ service_group = sys.argv[14]
 dropin_path = sys.argv[15]
 schema_version = sys.argv[16]
 
+# What the files have, and not what this helper set, in the order of the
+# ownership check.
+config_file, tls_directory, *tls_files, state_root, blob_root, index_file = [
+    {"path": item["path"], "owner": item["actual_owner"], "mode": item["actual_mode"]}
+    for item in state_ownership["items"]
+]
+dropin = dict(
+    line.split("=", 1)
+    for line in pathlib.Path(dropin_path).read_text(encoding="utf-8").splitlines()
+    if "=" in line
+)
+
 summary = {
     "schema_version": schema_version,
     "checked_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -1419,53 +1431,17 @@ summary = {
             "user": service_user,
             "group": service_group,
         },
-        "config_file": {
-            "path": runtime["config_path"],
-            "owner": f"root:{service_group}",
-            "mode": "0640",
-        },
-        "tls_directory": {
-            "path": str(pathlib.Path(runtime["tls"]["cert_file"]).parent),
-            "owner": f"root:{service_group}",
-            "mode": "0710",
-        },
-        "tls_files": [
-            {
-                "path": runtime["tls"]["cert_file"],
-                "owner": f"root:{service_group}",
-                "mode": "0640",
-            },
-            {
-                "path": runtime["tls"]["key_file"],
-                "owner": f"root:{service_group}",
-                "mode": "0640",
-            },
-            {
-                "path": runtime["tls"]["client_ca_file"],
-                "owner": f"root:{service_group}",
-                "mode": "0640",
-            },
-        ],
-        "state_root": {
-            "path": runtime["storage"]["state_root_dir"],
-            "owner": f"{service_user}:{service_group}",
-            "mode": "0750",
-        },
-        "blob_root": {
-            "path": runtime["storage"]["root_dir"],
-            "owner": f"{service_user}:{service_group}",
-            "mode": "0750",
-        },
-        "index_file": {
-            "path": runtime["storage"]["index_file"],
-            "owner": f"{service_user}:{service_group}",
-            "mode": "0600",
-        },
+        "config_file": config_file,
+        "tls_directory": tls_directory,
+        "tls_files": tls_files,
+        "state_root": state_root,
+        "blob_root": blob_root,
+        "index_file": index_file,
         "systemd_dropin": {
             "path": dropin_path,
-            "user": service_user,
-            "group": service_group,
-            "umask": "0027",
+            "user": dropin.get("User", ""),
+            "group": dropin.get("Group", ""),
+            "umask": dropin.get("UMask", ""),
         },
     },
     "validation": {
