@@ -1,6 +1,7 @@
 package sign
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -53,17 +54,18 @@ func TestNothingIsSignedWithoutTheStore(t *testing.T) {
 		Nonce:    base64.RawURLEncoding.EncodeToString(make([]byte, contract.NoncedTrustModelNonceBytes)),
 		Sequence: 1,
 	}
+	ctx := t.Context()
 	calls := map[string]func() error{
-		"Check": func() error { return signer.Check(t.Context()) },
+		"Check": func() error { return signer.Check(ctx) },
 		"Sign": func() error {
-			result, err := signer.Sign(t.Context(), contract.RuntimeTrustPolicy{})
+			result, err := signer.Sign(ctx, contract.RuntimeTrustPolicy{})
 			if err != nil && result.Signature+result.KeyID != "" {
 				t.Errorf("Sign() returns %+v with its error", result)
 			}
 			return err
 		},
 		"SignNoncedTrustModel": func() error {
-			result, err := signer.SignNoncedTrustModel(t.Context(), model)
+			result, err := signer.SignNoncedTrustModel(ctx, model)
 			if err != nil && result.Signature+result.KeyID != "" {
 				t.Errorf("SignNoncedTrustModel() returns %+v with its error", result)
 			}
@@ -84,6 +86,16 @@ func TestNothingIsSignedWithoutTheStore(t *testing.T) {
 	for name, call := range calls {
 		if err := call(); err == nil || !strings.Contains(err.Error(), "does not verify under the configured public key") {
 			t.Errorf("%s with another key in the store: %v, want the refusal", name, err)
+		}
+	}
+
+	// The caller has gone: the store is asked for nothing.
+	var cancel context.CancelFunc
+	ctx, cancel = context.WithCancel(t.Context())
+	cancel()
+	for name, call := range calls {
+		if err := call(); !errors.Is(err, context.Canceled) {
+			t.Errorf("%s for a caller that has gone: %v", name, err)
 		}
 	}
 }

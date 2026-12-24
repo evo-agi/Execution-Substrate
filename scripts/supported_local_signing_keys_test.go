@@ -185,11 +185,11 @@ func TestSupportedLocalSetupGivesAGSAndEGSTheirSecretStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	for service, config := range map[string]struct {
-		store                 storeconfig.Config
-		keyName, publicKeyHex string
+		store                        storeconfig.Config
+		keyID, keyName, publicKeyHex string
 	}{
-		"ags": {ags.SecretStore, ags.Signer.KeyName, ags.Signer.PublicKeyHex},
-		"egs": {egs.SecretStore, egs.Signer.KeyName, egs.Signer.PublicKeyHex},
+		"ags": {ags.SecretStore, ags.Signer.KeyID, ags.Signer.KeyName, ags.Signer.PublicKeyHex},
+		"egs": {egs.SecretStore, egs.Signer.KeyID, egs.Signer.KeyName, egs.Signer.PublicKeyHex},
 	} {
 		store, err := config.store.Open(service)
 		if err != nil {
@@ -205,6 +205,11 @@ func TestSupportedLocalSetupGivesAGSAndEGSTheirSecretStore(t *testing.T) {
 		}
 		if err := signer.Check(t.Context()); err != nil || config.keyName != service+"-signing-1" {
 			t.Errorf("%s cannot sign with its key %s: %v", service, config.keyName, err)
+		}
+		// The same key ID as the key rotation of a host makes
+		// (configuration.md, "Signing keys").
+		if want := service + "-" + sha256Hex(public)[:16]; config.keyID != want {
+			t.Errorf("%s calls its key %s, want %s", service, config.keyID, want)
 		}
 	}
 	// ARS records a failed sync in its runtime directory first and does not

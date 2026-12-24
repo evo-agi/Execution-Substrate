@@ -1,10 +1,12 @@
 package scripts_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"execution-substrate/internal/secretstore/storeconfig"
 	"execution-substrate/internal/testports"
@@ -93,6 +96,18 @@ func TestSupportedLocalSecretStoreSignsForItsServices(t *testing.T) {
 	if output, err := startProofStore(t, proof, testports.Reserve(t, testports.Scripts)); err != nil {
 		t.Fatalf("%v\n%s", err, output)
 	}
+	// Ctrl-C and a closed terminal reach the session of the shell that ran
+	// setup. The Vault has its own, so it goes on.
+	pid := proofStoreProcess(t, proof)
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, fields, _ := strings.Cut(string(stat), ") ") // state, parent, process group, session
+	if got := strings.Fields(fields); len(got) < 4 || got[3] != strconv.Itoa(pid) {
+		t.Errorf("the Vault %d is not the first process of a session of its own: %q", pid, stat)
+	}
+
 	message := []byte("a statement")
 	keys := map[string]string{}
 	for _, service := range []string{"ags", "egs"} {
@@ -207,5 +222,128 @@ func TestSupportedLocalSecretStoreRefusals(t *testing.T) {
 		if output, err := command.CombinedOutput(); command.ProcessState.ExitCode() != 2 || !strings.HasPrefix(string(output), "usage: ") {
 			t.Errorf("arguments %q: %v, output %q; want exit status 2 and the usage", arguments, err, output)
 		}
+	}
+}
+
+// TestSupportedLocalSecretStoreStopsItsVaultWhenItIsStopped: a signal while
+// the Vault does not answer yet ends the run, and the Vault with it.
+func TestSupportedLocalSecretStoreStopsItsVaultWhenItIsStopped(t *testing.T) {
+	needsVaultOnLinux(t)
+	bin, proof := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "vault"), []byte("#!/bin/sh\nexec sleep 600\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command("python3", "-I", repoPath(proofStoreTool), proof, strconv.Itoa(testports.Reserve(t, testports.Scripts)))
+	command.Dir = t.TempDir()
+	command.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+	var output bytes.Buffer
+	command.Stdout, command.Stderr = &output, &output
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(proof, "secret-store.pid")
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if data, err := os.ReadFile(pidFile); err == nil && strings.HasSuffix(string(data), "\n") {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = command.Process.Kill()
+			_ = command.Wait()
+			t.Fatalf("no %s after 30 seconds; output %q", pidFile, output.String())
+		}
+	}
+	stopProofStoreAtTheEnd(t, proof)
+	if err := command.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	_ = command.Wait()
+	if status, want := command.ProcessState.ExitCode(), "supported-local secret store: stopped by SIGTERM\n"; status != 1 || !strings.HasSuffix(output.String(), want) {
+		t.Errorf("exit status %d, output %q; want 1 and an output that ends with %q", status, output.String(), want)
+	}
+	if err := syscall.Kill(proofStoreProcess(t, proof), 0); err == nil {
+		t.Error("the stopped run left its Vault running")
+	}
+}
+
+// TestSupportedLocalScriptsStopTheSecretStore: a proof's Vault ends with the
+// proof, whichever script ends it. The process here only carries the name that
+// ps shows for such a Vault.
+func TestSupportedLocalScriptsStopTheSecretStore(t *testing.T) {
+	skipUnlessSupportedLocalHost(t)
+	const (
+		newSetup = `source "$1/72_supported_local_setup.sh"
+for step in require_command detect_docker_bridge_gateway $(compgen -A function preflight_supported_local_setup_); do
+  eval "${step}() { :; }"
+done
+stop_vault_dev_listener() { exit 0; }
+setup`
+		endOfAProof = `source "$1/73_supported_local_proof.sh"
+run_guest_stdin() { GUEST_PROOF_DIR="${PROOF}" GUEST_BOOTSTRAP_DIR="${PROOF}.bootstrap" bash -seuo pipefail; }
+cleanup_control_plane`
+		oldProofs = `exec bash "$1/internal/supported_local_proof_cleanup.sh" cleanup-stale`
+	)
+	for name, test := range map[string]struct {
+		script string
+		of     string // the proof whose Vault runs, when it is another one
+		stops  bool
+		folder bool // whether the proof's folder stays
+	}{
+		"a new setup in the same place":              {newSetup, "", true, true},
+		"the end of a proof":                         {endOfAProof, "", true, true},
+		"the cleanup of old proofs":                  {oldProofs, "", true, false},
+		"the cleanup meets the Vault of another one": {oldProofs, "/elsewhere/es-proof-2", false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			proof := filepath.Join(t.TempDir(), "es-proof-1")
+			if err := os.Mkdir(proof, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			of := test.of
+			if of == "" {
+				of = proof
+			}
+			vault := exec.Command("sleep", "600")
+			vault.Args[0] = "vault server -config=" + of + "/secret-store/vault.hcl"
+			if err := vault.Start(); err != nil {
+				t.Fatal(err)
+			}
+			ended := make(chan struct{})
+			go func() { _ = vault.Wait(); close(ended) }()
+			t.Cleanup(func() { _ = vault.Process.Kill(); <-ended })
+			if err := os.WriteFile(filepath.Join(proof, "secret-store.pid"), []byte(strconv.Itoa(vault.Process.Pid)+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			bin := t.TempDir()
+			if err := os.WriteFile(filepath.Join(bin, "sudo"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			command := exec.Command("/bin/bash", "-c", test.script, "bash", repoPath("scripts"))
+			command.Dir = repoPath(".")
+			command.Env = append(os.Environ(), "PROOF="+proof, "SUPPORTED_LOCAL_PROOF_DIR="+proof, "PATH="+bin+":"+os.Getenv("PATH"))
+			if test.script == oldProofs {
+				command.Env = append(command.Env, "SUPPORTED_LOCAL_PROOF_DIR=", "SUPPORTED_LOCAL_PROOF_PARENT="+filepath.Dir(proof),
+					"SUPPORTED_LOCAL_ES_STATE_PARENT="+t.TempDir(), "SUPPORTED_LOCAL_CLEANUP_RUN_BRINGUP_DOWN=0")
+			}
+			if output, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("%v\n%s", err, output)
+			}
+			patience := 5 * time.Second
+			if !test.stops {
+				patience = 0
+			}
+			select {
+			case <-ended:
+				if !test.stops {
+					t.Error("the Vault of another proof was stopped")
+				}
+			case <-time.After(patience):
+				if test.stops {
+					t.Error("the Vault still runs")
+				}
+			}
+			if _, err := os.Lstat(proof); (err == nil) != test.folder {
+				t.Errorf("the proof's folder: %v, want it to stay: %t", err, test.folder)
+			}
+		})
 	}
 }

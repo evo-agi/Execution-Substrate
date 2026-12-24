@@ -26,6 +26,7 @@ import (
 	"execution-substrate/ags/sign"
 	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/observability"
 	"execution-substrate/internal/secretstore"
 	"execution-substrate/internal/secretstore/secretstoretest"
 )
@@ -384,6 +385,17 @@ func TestPublishWithoutASignature(t *testing.T) {
 				t.Errorf("AGS logged %q, want one line %s", got, want)
 			}
 		})
+	}
+}
+
+// The log line carries the inbound request's trace ID, so the operator can
+// match it to AGS's inbound_request_complete event.
+func TestSigningFailureEventCarriesTheTrace(t *testing.T) {
+	logged := captureLog(t)
+	signingFailed(observability.WithTraceContext(t.Context(), observability.TraceContext{TraceID: "0123456789abcdef0123456789abcdef", RequestID: "0123456789abcdef"}), errors.New("no signature"))
+	want := `{"event":"signing_failure","trace_id":"0123456789abcdef0123456789abcdef","request_id":"0123456789abcdef","service":"artifact-governance","dependency":"secret-store","error":"no signature"}` + "\n"
+	if got := logged.String(); !strings.HasSuffix(got, " "+want) || strings.Count(got, "\n") != 1 {
+		t.Errorf("AGS logged %q, want one line that ends with %s", got, want)
 	}
 }
 

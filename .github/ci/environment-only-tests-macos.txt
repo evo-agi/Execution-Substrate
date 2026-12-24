@@ -229,11 +229,13 @@ skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAn
 
 # The tests of the files that the supported-local setup writes secrets into
 # source the same script, for the same reason. go.yml runs all four.
+skips-itself execution-substrate/scripts TestSupportedLocalScriptsStopTheSecretStore
 skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesAreMadePrivate
 skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesRefuseAnExistingName
 skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreKeepsNothingThatOpensIt
 skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreRefusals
 skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreSignsForItsServices
+skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreStopsItsVaultWhenItIsStopped
 skips-itself execution-substrate/scripts TestSupportedLocalSetupGivesAGSAndEGSTheirSecretStore
 skips-itself execution-substrate/scripts TestSupportedLocalSetupStopsWithoutAJoinToken
 skips-itself execution-substrate/scripts TestSupportedLocalLeafKeysAreMadePrivate

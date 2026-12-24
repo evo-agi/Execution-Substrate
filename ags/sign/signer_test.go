@@ -1,6 +1,7 @@
 package sign
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
@@ -53,6 +54,16 @@ func TestSignDetachedSignsExactBytesWithTheKeyInTheStore(t *testing.T) {
 		if err != nil || !ed25519.Verify(public, []byte(message), decoded) {
 			t.Fatalf("the signature %q of %q does not verify: %v", signature, message, err)
 		}
+	}
+
+	// The caller has gone: the store is asked for nothing.
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	if signature, err := signer.SignDetached(gone, []byte("one")); signature != "" || !errors.Is(err, context.Canceled) {
+		t.Errorf("SignDetached() for a caller that has gone = %q, %v", signature, err)
+	}
+	if err := signer.Check(gone); !errors.Is(err, context.Canceled) {
+		t.Errorf("Check() for a caller that has gone = %v", err)
 	}
 
 	// Each call asks the store: nothing is left to sign with while it is away.
