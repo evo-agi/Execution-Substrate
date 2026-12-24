@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -264,7 +265,8 @@ func runSyncMarkerChild(t *testing.T, c syncMarkerCase) {
 		t.Fatal(err)
 	}
 	seeded.IndexPath = indexPath
-	layout := syncMarkerLayout{seeded: seeded, indexDir: filepath.Dir(indexPath), runtimeDir: t.TempDir()}
+	upgradeRoot, runtimeDir := serviceUpgradeRuntimeDir(t)
+	layout := syncMarkerLayout{seeded: seeded, indexDir: filepath.Dir(indexPath), runtimeDir: runtimeDir}
 	kept, removed := c.place(t, layout, bootID)
 	indexBefore, err := os.Stat(seeded.IndexPath)
 	if err != nil {
@@ -337,6 +339,18 @@ func runSyncMarkerChild(t *testing.T, c syncMarkerCase) {
 		t.Fatal(err)
 	}
 	requireFiles(t, kept, removed)
+	upgradeReads := map[bool]string{false: upgradeReadsAFailedSync, true: upgradeReadsAnEndlessOne}[c.interrupted]
+	if c.want == "writes" {
+		upgradeReads = ""
+	} else if c.interrupted && !slices.Contains(kept, filepath.Join(runtimeDir, "ars-sync-state")) {
+		upgradeReads = upgradeReadsAnotherRecord
+	}
+	upgradeMisses := ""
+	if _, err := os.Lstat(filepath.Join(seeded.RootDir, ".ars-running")); os.IsNotExist(err) {
+		upgradeMisses = upgradeReadsNoRunMark
+	}
+	serviceUpgradeStorage(t, upgradeRoot, seeded.RootDir, layout.indexDir)
+	requireServiceUpgradeReads(t, upgradeRoot, upgradeMisses, upgradeReads)
 
 	if c.want == "writes" {
 		if health.Status != "healthy" || !health.Ready || upload.StatusCode != http.StatusCreated {

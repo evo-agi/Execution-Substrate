@@ -21,7 +21,11 @@ All current services require:
 - `tls.key_file`
 - `tls.client_ca_file`
 
-In ES, `http.read_timeout_seconds`, `http.write_timeout_seconds` and `http.shutdown_timeout_seconds` must be at most 3600 (one hour); ES refuses a larger value at startup.
+A service that asks another service has a group for it under `dependencies`. Its `timeout_seconds` limits each request, and each connection that is being made: once for the connection and once for its TLS handshake. A connection needs limits of its own, because it can go on after the request that wanted it has ended. ES's `nomad.timeout_seconds` limits the request only; a connection to Nomad has fixed limits.
+
+ES and AGS do not follow a redirect from a service they ask. It counts as an answer with an unexpected status, and nothing is sent to the address it names.
+
+In ARS, EGS, AGS and ES, `http.read_timeout_seconds`, `http.write_timeout_seconds` and `http.shutdown_timeout_seconds` must be at most 3600 (one hour); the service refuses a larger value at startup.
 
 All path values are expected to be explicit local filesystem paths.
 
@@ -308,6 +312,8 @@ until then this section describes current behavior.
 - `signer.private_key_hex`
 - `signer.public_key_hex`
 
+`dependencies.artifact_registry.timeout_seconds` must be at most 3600 (one hour), the same limit as the `http.*_timeout_seconds` fields (see "Shared Conventions"); AGS refuses a larger value at startup.
+
 ### Required external dependencies
 
 - ARS write boundary over HTTPS
@@ -531,9 +537,9 @@ example configs and to the scripts' defaults.
   bare `user` prefix.
 
 No other repo-owned script or runbook adds a caller to either allowlist. The
-Remote Alpha ES upgrade does not write the allowlist, and the AGS upgrade
-changes only a single-segment `operator` entry, which it turns into
-`operator/local`.
+Remote Alpha ES upgrade does not write the allowlist, and the service upgrade
+changes only a single-segment `operator` entry of AGS's or ARS's, which it
+turns into `operator/local`.
 
 ## ES
 
@@ -1537,7 +1543,10 @@ drop-in of their own, such as
 `/etc/systemd/system/ars.service.d/20-runtime-directory.conf`, not in
 `10-account.conf`, because a later run of this step writes `10-account.conf`
 again with only `User`, `Group` and `UMask`. One upgrade step changes the
-binary, the `ars.json` field and that drop-in together.
+binary, the `ars.json` field and that drop-in together:
+`scripts/remote_alpha_upgrade_service.sh` with `--service ars`
+(`.docs/system_overview/remote_supported_host_alpha.md`, section "Remote
+Service Upgrade").
 
 The repo-owned host-local hardening command for that landed ARS de-root step is
 `scripts/remote_alpha_harden_ars_service.sh`. It must be run as root,
