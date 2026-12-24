@@ -6493,9 +6493,11 @@ real_open = pathlib.Path.open
 def traced_open(self, *args, **kwargs):
     opened = real_open(self, *args, **kwargs)
     if self.name == "source-es-config.json":
-        mode = stat.S_IMODE(os.fstat(opened.fileno()).st_mode)
-        with open(log, "a", encoding="utf-8") as out:
-            out.write(f"copy {self.name} {mode:04o}\n")
+        info = os.fstat(opened.fileno())
+        if stat.S_ISREG(info.st_mode):
+            mode = stat.S_IMODE(info.st_mode)
+            with open(log, "a", encoding="utf-8") as out:
+                out.write(f"copy {self.name} {mode:04o}\n")
     return opened
 
 
@@ -6512,9 +6514,11 @@ import stat
 import sys
 
 log = os.environ["ES_CONFIG_TLS_PREP_RULES_PROBE_LOG"]
-mode = stat.S_IMODE(os.fstat(1).st_mode)
-with open(log, "a", encoding="utf-8") as out:
-    out.write(f"render {mode:04o}\n")
+info = os.fstat(1)
+if stat.S_ISREG(info.st_mode):
+    mode = stat.S_IMODE(info.st_mode)
+    with open(log, "a", encoding="utf-8") as out:
+        out.write(f"render {mode:04o}\n")
 sys.argv = ["-"] + sys.argv[1:]
 exec(compile(sys.stdin.read(), "<program>", "exec"), {"__name__": "__main__"})
 `
