@@ -423,7 +423,14 @@ def atomic_replace(path, data, uid, gid, mode):
         os.unlink(tmp)
         raise
     os.close(fd)
-    os.rename(tmp, path)
+    try:
+        os.rename(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
     dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(dir_fd)
@@ -500,26 +507,48 @@ def restore_files(backup_dir):
     """Put every backed-up file back with its bytes, owner and mode.
 
     The whole backup is verified before anything is written. Files that
-    were absent at backup time are left as they are and reported."""
+    were absent at backup time are left as they are and reported. Every
+    other file is tried: a failure is recorded with its path and error, and
+    the next file follows."""
     manifest = load_backup(backup_dir)
-    restored, left = [], []
+    restored, left, failed = [], [], []
     for entry in manifest["files"]:
         if not entry["exists"]:
             left.append(entry["path"])
             continue
         try:
-            current, _ = file_record(entry["path"])
-        except Refusal:
-            current = {}  # a link or a non-file now stands there: replace it
-        same = all(current.get(k) == entry[k] for k in ("exists", "sha256", "mode", "uid", "gid"))
-        if not same:
-            copy, _ = read_regular_file(os.path.join(backup_dir, "files", entry["copy"]))
-            atomic_replace(entry["path"], copy, entry["uid"], entry["gid"], int(entry["mode"], 8))
-        after, _ = file_record(entry["path"])
-        if after.get("sha256") != entry["sha256"] or after.get("mode") != entry["mode"]:
-            raise Refusal(f"{entry['path']} does not match its backup after the restore")
+            try:
+                current, _ = file_record(entry["path"])
+            except Refusal:
+                current = {}  # a link or a non-file now stands there: replace it
+            same = all(current.get(k) == entry[k] for k in ("exists", "sha256", "mode", "uid", "gid"))
+            if not same:
+                copy, _ = read_regular_file(os.path.join(backup_dir, "files", entry["copy"]))
+                atomic_replace(entry["path"], copy, entry["uid"], entry["gid"], int(entry["mode"], 8))
+            after, _ = file_record(entry["path"])
+            if any(after.get(k) != entry[k] for k in ("sha256", "mode", "uid", "gid")):
+                raise Refusal(f"{entry['path']} does not match its backup after the restore")
+        except Exception as exc:  # noqa: BLE001 - every file is tried and recorded
+            failed.append({"path": entry["path"], "error": str(exc)})
+            continue
         restored.append({"path": entry["path"], "changed": not same})
-    return {"restored": restored, "absent_at_backup": left}
+    result = {"restored": restored, "absent_at_backup": left}
+    if failed:
+        result["failed"] = failed
+    return result
+
+
+def restore_failed_message(failed):
+    """One line naming the files that are not back: at most five, then how
+    many others there are."""
+    shown = ", ".join(item["path"] for item in failed[:5])
+    others = len(failed) - 5
+    more = f" and {others} others" if others > 0 else ""
+    return f"restore failed: {len(failed)} path(s) not back: {shown}{more}"
+
+
+def empty_restore_result():
+    return {"restored": [], "absent_at_backup": [], "removed": []}
 
 
 # A service config binds a path namespace to one client CA
@@ -776,7 +805,10 @@ def cmd_backup(args):
 def cmd_restore(args):
     take_user_identity_lock()
     refuse_split_trust(load_backup(args.backup_dir), args.backup_dir)
-    print(json.dumps(restore_files(args.backup_dir)))
+    result = restore_files(args.backup_dir)
+    print(json.dumps(result))
+    if result.get("failed"):
+        raise Refusal(restore_failed_message(result["failed"]))
 
 
 def cmd_migrate_config(args):
@@ -1628,18 +1660,22 @@ def load_created(backup_dir):
 
 
 def remove_created(created):
-    removed = []
+    removed, failed = [], []
     for path in created:
         try:
-            st = os.lstat(host(path))
-        except FileNotFoundError:
+            try:
+                st = os.lstat(host(path))
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                shutil.rmtree(host(path))
+            else:
+                os.unlink(host(path))
+        except Exception as exc:  # noqa: BLE001 - every path is tried and recorded
+            failed.append({"path": path, "error": str(exc)})
             continue
-        if stat.S_ISDIR(st.st_mode):
-            shutil.rmtree(host(path))
-        else:
-            os.unlink(host(path))
         removed.append(path)
-    return removed
+    return {"removed": removed, "failed": failed}
 
 
 def acl_setup_sudo():
@@ -1790,6 +1826,14 @@ def live_nomad_addr():
     return nomad_https_addr() if text.endswith(NOMAD_TLS_BLOCK.encode()) else nomad_http_addr()
 
 
+class RestoreFailed(Refusal):
+    """A restore that did not finish; result holds what it did before."""
+
+    def __init__(self, message, result):
+        super().__init__(message)
+        self.result = result
+
+
 def restore_host(backup_dir, log):
     """Put back every file the backup holds and remove every path apply
     created, then start Nomad and ES. Nomad's ACL policies stay as provision
@@ -1797,31 +1841,53 @@ def restore_host(backup_dir, log):
     # The whole backup is verified before a service is touched.
     load_backup(backup_dir)
     created = load_created(backup_dir)
+    result = empty_restore_result()
     # Nothing is put back under a running service: if either will not stop,
     # the restore stops here and reports it.
     stop_service("es")
     stop_service("nomad")
     log("es and nomad stopped for the restore")
-    result = restore_files(backup_dir)
-    result["removed"] = remove_created(created)
+    files = restore_files(backup_dir)
+    removed = remove_created(created)
+    result["restored"] = files["restored"]
+    result["absent_at_backup"] = files["absent_at_backup"]
+    result["removed"] = removed["removed"]
+    failed = list(files.get("failed", [])) + list(removed.get("failed", []))
+    if failed:
+        result["failed"] = failed
     log(f"files restored from {backup_dir}; removed {result['removed']}")
-    run(["systemctl", "start", "nomad"], timeout=120, check=True)
-    addr = live_nomad_addr()
-    leader = bool(wait_for(lambda: nomad_leader_named(addr), LEADER_WAIT_SECONDS))
-    run(["systemctl", "start", "es"], timeout=120, check=True)
+    if failed:
+        # Old and new files side by side must not start, and a host with a
+        # failed removal is not left running either.
+        raise RestoreFailed(restore_failed_message(failed), result)
+    try:
+        run(["systemctl", "start", "nomad"], timeout=120, check=True)
+        addr = live_nomad_addr()
+        leader = bool(wait_for(lambda: nomad_leader_named(addr), LEADER_WAIT_SECONDS))
+        run(["systemctl", "start", "es"], timeout=120, check=True)
+    except Exception as exc:  # noqa: BLE001 - reported with what was put back
+        raise RestoreFailed(str(exc), result) from None
     log("nomad and es started")
     # ES's /health does not ask Nomad, so a Nomad without a leader fails
     # the restore here rather than passing unseen.
     if not leader:
-        raise Refusal(f"Nomad named no leader at {addr} within {LEADER_WAIT_SECONDS} s of the restore")
+        raise RestoreFailed(f"Nomad named no leader at {addr} within {LEADER_WAIT_SECONDS} s of the restore", result)
     log(f"nomad has a named leader at {addr}")
     return result
+
+
+def host_state():
+    """The services and health answers, read once and without waiting."""
+    try:
+        return {"services": services_active(), "health": service_health()}
+    except Exception as exc:  # noqa: BLE001 - reported, never raised
+        return {"error": str(exc)}
 
 
 def health_after_restore():
     try:
         ok = wait_for(lambda: healthy(service_health()), ES_WAIT_SECONDS)
-        return bool(ok), {"services": services_active(), "health": service_health()}
+        return bool(ok), host_state()
     except Exception as exc:  # noqa: BLE001 - reported, never raised
         return False, {"error": str(exc)}
 
@@ -1940,9 +2006,16 @@ def cmd_apply(args):
         report["failure"] = repr(failure)
         try:
             report["rollback"] = restore_host(backup_dir, log)
+        except RestoreFailed as rexc:
+            report["result"] = "rollback_failed"
+            report["rollback"] = rexc.result
+            report["rollback_failure"] = repr(rexc)
+            report["after_rollback"] = host_state()
         except Exception as rexc:  # noqa: BLE001
             report["result"] = "rollback_failed"
+            report["rollback"] = empty_restore_result()
             report["rollback_failure"] = repr(rexc)
+            report["after_rollback"] = host_state()
         else:
             ok, report["after_rollback"] = health_after_restore()
             report["result"] = "rolled_back" if ok else "rolled_back_unhealthy"
@@ -1968,7 +2041,14 @@ def cmd_rollback(args):
     # cannot: apply refuses a box with a binding, holds the lock from its first
     # read, and its backup is its own).
     refuse_split_trust(load_backup(args.backup_dir), args.backup_dir)
-    result = restore_host(args.backup_dir, say)
+    try:
+        result = restore_host(args.backup_dir, say)
+    except RestoreFailed as exc:
+        say(json.dumps({"restored": exc.result, "after": host_state()}, indent=2, sort_keys=True))
+        raise Refusal(str(exc)) from None
+    except Exception as exc:  # noqa: BLE001
+        say(json.dumps({"restored": empty_restore_result(), "after": host_state()}, indent=2, sort_keys=True))
+        raise Refusal(str(exc)) from None
     ok, after = health_after_restore()
     say(json.dumps({"restored": result, "after": after}, indent=2, sort_keys=True))
     if not ok:

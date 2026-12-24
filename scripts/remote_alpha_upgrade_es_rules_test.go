@@ -654,19 +654,40 @@ func TestRemoteAlphaUpgradeESRulesBackupAndRestore(t *testing.T) {
 			entry[tc.field] = value + 4242
 			writeManifest(t, path, manifest)
 			stdout, stderr, code := runUpgradeESPython(t, "restore", "--backup-dir", backupDir)
-			if code != 0 {
-				t.Fatalf("restore exited %d: %s", code, stderr)
-			}
-			var report struct {
-				Restored []struct {
-					Changed bool `json:"changed"`
-				} `json:"restored"`
-			}
-			if err := json.Unmarshal([]byte(stdout), &report); err != nil {
-				t.Fatal(err)
-			}
-			if len(report.Restored) != 1 || !report.Restored[0].Changed {
-				t.Fatalf("restore report %s, want one changed file", stdout)
+			if os.Geteuid() == 0 {
+				if code != 0 {
+					t.Fatalf("restore exited %d: %s", code, stderr)
+				}
+				var report struct {
+					Restored []struct {
+						Changed bool `json:"changed"`
+					} `json:"restored"`
+				}
+				if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+					t.Fatal(err)
+				}
+				if len(report.Restored) != 1 || !report.Restored[0].Changed {
+					t.Fatalf("restore report %s, want one changed file", stdout)
+				}
+			} else {
+				t.Logf("refusal: %s", strings.TrimSpace(stderr))
+				if code != 1 {
+					t.Fatalf("restore exited %d, want 1: %s", code, stderr)
+				}
+				var report struct {
+					Restored []any `json:"restored"`
+					Failed   []struct {
+						Path  string `json:"path"`
+						Error string `json:"error"`
+					} `json:"failed"`
+				}
+				if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+					t.Fatal(err)
+				}
+				if len(report.Restored) != 0 || len(report.Failed) != 1 || report.Failed[0].Path != target ||
+					!strings.Contains(report.Failed[0].Error, "does not match its backup after the restore") {
+					t.Fatalf("restore report %s, want the file failed after the write", stdout)
+				}
 			}
 			if got := mustRead(t, target); got != "same\n" {
 				t.Fatalf("restored file holds %q", got)
@@ -1304,8 +1325,8 @@ except m.Refusal as exc:
     manifest_error = str(exc)
 os.mkdir("host")
 m.HOST_ROOT = os.path.abspath("host")
-removed = m.remove_created([m.NOMAD_TLS_DIR])
-print(json.dumps({"manifest_error": manifest_error, "removed": removed}))
+answer = m.remove_created([m.NOMAD_TLS_DIR])
+print(json.dumps({"manifest_error": manifest_error, "removed": answer["removed"], "failed": answer["failed"]}))
 `)
 	errText := fmt.Sprint(got["manifest_error"])
 	t.Logf("refusal: %s", errText)
@@ -1314,6 +1335,9 @@ print(json.dumps({"manifest_error": manifest_error, "removed": removed}))
 	}
 	if fmt.Sprint(got["removed"]) != "[]" {
 		t.Fatalf("remove_created of an absent path returned %v", got["removed"])
+	}
+	if fmt.Sprint(got["failed"]) != "[]" {
+		t.Fatalf("remove_created of an absent path failed %v", got["failed"])
 	}
 }
 
@@ -2844,11 +2868,14 @@ os.makedirs(os.path.dirname(path))
 with open(path, "w") as handle:
     handle.write("x")
 m.HOST_ROOT = root
-removed = m.remove_created([m.NOMAD_TLS_DIR])
-print(json.dumps({"removed": removed, "exists": os.path.exists(path)}))
+answer = m.remove_created([m.NOMAD_TLS_DIR])
+print(json.dumps({"removed": answer["removed"], "failed": answer["failed"], "exists": os.path.exists(path)}))
 `)
 		if fmt.Sprint(got["removed"]) != "[/etc/nomad.d/tls]" {
 			t.Fatalf("remove_created returned %v", got["removed"])
+		}
+		if fmt.Sprint(got["failed"]) != "[]" {
+			t.Fatalf("remove_created failed %v", got["failed"])
 		}
 		if exists, ok := got["exists"].(bool); !ok || exists {
 			t.Fatalf("remove_created left the file: %v", got["exists"])

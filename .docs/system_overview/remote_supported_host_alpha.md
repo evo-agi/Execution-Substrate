@@ -8391,18 +8391,37 @@ copy's SHA-256, and that `created.json` names only `/etc/nomad.d/tls`)
 before it touches a service, stops ES and Nomad and confirms that both are
 stopped (if either will not stop, nothing is put back and the result is
 `rollback_failed`), puts every backed-up file back with its owner and mode,
-removes `/etc/nomad.d/tls`, starts Nomad and ES, and requires Nomad to name
-a leader within 90 seconds at the address the restored `nomad.hcl` serves
-(plain HTTP after a full restore), because ES's `/health` does not ask
-Nomad. It records `rolled_back`, `rolled_back_unhealthy` when ES's and
-AGS's `/health` do not answer as ready, or ES's contract does not answer
-200, within 60 seconds, or `rollback_failed`, with the failure.
+and removes every path `apply` created. Every file and every created path
+is tried: after verifying the backup, a file that cannot be put back or
+does not match its backup afterwards in bytes, mode, owner or group, or a
+created path that cannot be removed, is recorded with its path and error
+and the restore goes on with the next one. The result names the paths put
+back in `restored` (with `changed`), absent at the backup in
+`absent_at_backup`, removed in `removed`, and failed in `failed`, each with
+its error; a result with any failed path is a failed restore. An incomplete restore starts
+nothing: Nomad and ES stay stopped, because old and new files side by side
+must not run. Only a restore with every file back and every created path
+removed starts Nomad and ES, and requires Nomad to name a leader within 90
+seconds at the address the restored `nomad.hcl` serves (plain HTTP after a
+full restore), because ES's `/health` does not ask Nomad. It records
+`rolled_back`, `rolled_back_unhealthy` when ES's and AGS's `/health` do not
+answer as ready, or ES's contract does not answer 200, within 60 seconds,
+or `rollback_failed`, with the failure. A `rollback_failed` always records
+`after_rollback`: the state of the services and the health answers, read
+once without waiting, in every case (a service that does not stop, a file
+that cannot be put back, a service that does not start, a Nomad without a
+leader); what the restore put back and removed before the failure is in
+the rollback result too. If reading `after_rollback` fails, `rollback_failure`
+keeps the first error and `after_rollback` records the read error.
 `rollback` does the same from a backup folder, ignoring `SIGHUP`, and exits
-1 on any of those failures. Before it stops anything, `rollback` (and
-`restore`) refuses a backup whose `es.json` would not bind a namespace to a
-CA that ES's client CA file holds, or the user CA to `user`, or that would
-put back a `user/` allowlist entry `es.json` no longer lists; no backup may
-hold the client CA file, so the user identity helper's binding and its CA
+1 on any of those failures. `rollback` and `restore`, run by hand, print
+their JSON result even when the restore fails, then fail with the error
+line and exit 1; the error line names the files that are not back, at most
+five of them and then the number of the others. Before it stops anything,
+`rollback` (and `restore`) refuses a backup whose `es.json` would not bind a
+namespace to a CA that ES's client CA file holds, or the user CA to `user`,
+or that would put back a `user/` allowlist entry `es.json` no longer lists;
+no backup may hold the client CA file, so the user identity helper's binding and its CA
 must not come apart. `apply`, `rollback` and `restore` hold the helper's
 lock throughout ("ES upgrade rollback interaction" in the user identity
 section). It refuses a backup of ES PR #54's upgrade
@@ -8431,7 +8450,8 @@ submitter, `execution_not_found` otherwise); the operator can still read
 both on the host.
 
 The tests (`scripts/remote_alpha_upgrade_es_test.go`,
-`scripts/remote_alpha_upgrade_es_host_test.go` and
+`scripts/remote_alpha_upgrade_es_host_test.go`,
+`scripts/remote_alpha_upgrade_es_rollback_report_test.go` and
 `scripts/remote_alpha_upgrade_es_config_check_test.go`) run `check`,
 `apply`, the in-place check of a migrated host, the automatic rollback, an
 interrupted apply and `rollback` on a host-shaped folder with fake
@@ -8441,8 +8461,11 @@ part; payload binaries whose Go build info names another commit, another Go
 or a modified build; payload files of another owner or group; a validation
 warning about unreadable TLS files; failures at each step after the backup;
 damaged backups; an `apply` whose terminal hangs up and one whose output
-pipe closes; and `build` with a fake Go against a dirty checkout and build
-info that names another commit or a modified build.
+pipe closes; every-file and every-created-path restore attempts, failed
+paths in the result and error line, the whole `after_rollback` state on each
+`rollback_failed` case, and the rollback output kept as before; and `build`
+with a fake Go against a dirty checkout and build info that names another
+commit or a modified build.
 `TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS` runs `check`, `apply`, the
 in-place check and `rollback` against a real Nomad agent started on the
 box's own `nomad.hcl` (with a data folder, free ports and the TLS paths under

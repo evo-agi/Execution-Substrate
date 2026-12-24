@@ -1,0 +1,962 @@
+package scripts_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+const goodRollbackStdout = `es and nomad stopped for the restore
+files restored from <ROOT>/var/backups/execution-substrate-es-upgrade/<BACKUP>; removed ['/etc/nomad.d/tls']
+nomad and es started
+nomad has a named leader at http://127.0.0.1:4646
+{
+  "after": {
+    "health": {
+      "https://127.0.0.1:8444/health": "ready",
+      "https://127.0.0.1:8445/health": "ready",
+      "https://127.0.0.1:8445/v1/executions:contract": "200"
+    },
+    "services": {
+      "ags": "active",
+      "ars": "active",
+      "docker": "active",
+      "egs": "active",
+      "es": "active",
+      "nomad": "active",
+      "spire-agent": "active",
+      "spire-server": "active",
+      "vault": "active"
+    }
+  },
+  "restored": {
+    "absent_at_backup": [],
+    "removed": [
+      "/etc/nomad.d/tls"
+    ],
+    "restored": [
+      {
+        "changed": true,
+        "path": "<ROOT>/etc/execution-substrate/es.json"
+      },
+      {
+        "changed": true,
+        "path": "<ROOT>/usr/local/lib/execution-substrate/bin/es"
+      },
+      {
+        "changed": true,
+        "path": "<ROOT>/usr/local/bin/es-runtime-support"
+      },
+      {
+        "changed": true,
+        "path": "<ROOT>/etc/nomad.d/nomad.hcl"
+      }
+    ]
+  }
+}
+`
+
+func normalizeUpgradeOutput(h *upgradeHost, text string) string {
+	text = strings.ReplaceAll(text, h.root, "<ROOT>")
+	text = strings.ReplaceAll(text, h.state, "<STATE>")
+	backup := regexp.MustCompile(`\d{8}T\d{6}Z-[0-9a-f]{12}`)
+	text = backup.ReplaceAllString(text, "<BACKUP>")
+	timestamps := regexp.MustCompile(`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ`)
+	text = timestamps.ReplaceAllString(text, "<TIME>")
+	pin := regexp.MustCompile(`server key SHA-256 [0-9a-f]{64}`)
+	return pin.ReplaceAllString(text, "server key SHA-256 <PIN>")
+}
+
+func stringList(t *testing.T, value any) []string {
+	t.Helper()
+	raw, ok := value.([]any)
+	if !ok {
+		t.Fatalf("value %v is not a list", value)
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		text, ok := item.(string)
+		if !ok {
+			t.Fatalf("list entry %v is not a string", item)
+		}
+		out = append(out, text)
+	}
+	return out
+}
+
+func boolList(t *testing.T, value any) []bool {
+	t.Helper()
+	raw, ok := value.([]any)
+	if !ok {
+		t.Fatalf("value %v is not a list", value)
+	}
+	out := make([]bool, 0, len(raw))
+	for _, item := range raw {
+		flag, ok := item.(bool)
+		if !ok {
+			t.Fatalf("list entry %v is not a bool", item)
+		}
+		out = append(out, flag)
+	}
+	return out
+}
+
+func objectList(t *testing.T, value any) []map[string]any {
+	t.Helper()
+	raw, ok := value.([]any)
+	if !ok {
+		t.Fatalf("value %v is not a list", value)
+	}
+	out := make([]map[string]any, 0, len(raw))
+	for _, item := range raw {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("list entry %v is not an object", item)
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func objectValue(t *testing.T, value any, label string) map[string]any {
+	t.Helper()
+	object, ok := value.(map[string]any)
+	if !ok {
+		t.Fatalf("%s is %v, not an object", label, value)
+	}
+	return object
+}
+
+func parseJSONOutput(t *testing.T, label, text string) map[string]any {
+	t.Helper()
+	var report map[string]any
+	if err := json.Unmarshal([]byte(text), &report); err != nil {
+		t.Fatalf("%s is not JSON: %v\n%s", label, err, text)
+	}
+	return report
+}
+
+func rollbackJSON(t *testing.T, stdout string) map[string]any {
+	t.Helper()
+	at := strings.Index(stdout, "\n{\n")
+	if at < 0 && strings.HasPrefix(stdout, "{\n") {
+		return parseJSONOutput(t, "rollback output", stdout)
+	}
+	if at < 0 {
+		t.Fatalf("rollback printed no JSON report:\n%s", stdout)
+	}
+	return parseJSONOutput(t, "rollback output", stdout[at+1:])
+}
+
+func replaceWithNonEmptyDir(t *testing.T, path string) {
+	t.Helper()
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "keep"), []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wrapACLSetupCheck(t *testing.T, h *upgradeHost, actions string) {
+	t.Helper()
+	original := filepath.Join(h.bin, "acl-setup-original")
+	if err := os.Rename(filepath.Join(h.bin, "acl-setup"), original); err != nil {
+		t.Fatal(err)
+	}
+	body := "#!/usr/bin/env bash\nset -u\n" +
+		"if [[ \"${1:-}\" == \"check\" ]]; then\n" + actions + "\nfi\n" +
+		"exec \"$(dirname \"$0\")/acl-setup-original\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(h.bin, "acl-setup"), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wantHostState(es, nomad string) map[string]any {
+	services := map[string]any{
+		"ags": "active", "ars": "active", "docker": "active", "egs": "active", "es": es,
+		"nomad": nomad, "spire-agent": "active", "spire-server": "active", "vault": "active",
+	}
+	esHealth, contract := "ready", "200"
+	if es != "active" {
+		esHealth = "error: curl: (7) Failed to connect"
+		contract = esHealth
+	}
+	health := map[string]any{
+		"https://127.0.0.1:8444/health":                 "ready",
+		"https://127.0.0.1:8445/health":                 esHealth,
+		"https://127.0.0.1:8445/v1/executions:contract": contract,
+	}
+	return map[string]any{"services": services, "health": health}
+}
+
+func restoreRefusal(stderr string) string {
+	return strings.TrimSuffix(stderr, "\n")
+}
+
+func applyRollbackFailure(t *testing.T, h *upgradeHost) map[string]any {
+	t.Helper()
+	stdout, stderr, code := h.apply()
+	if code != 1 || !strings.Contains(stderr, "result rollback_failed") {
+		t.Fatalf("apply exited %d, want rollback_failed\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	t.Logf("refusal: %s", strings.TrimSpace(stderr))
+	_, summary := readSummary(t, h)
+	if summary["result"] != "rollback_failed" {
+		t.Fatalf("summary result %v, want rollback_failed", summary["result"])
+	}
+	return summary
+}
+
+func restoredEntries(t *testing.T, value any) []map[string]any {
+	return objectList(t, value)
+}
+
+func TestRemoteAlphaUpgradeESRestoreTriesEveryFile(t *testing.T) {
+	t.Run("a middle file that cannot be put back leaves the others back and services stopped", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		before := h.snapshot()
+		if _, stderr, code := h.apply(); code != 0 {
+			t.Fatalf("apply exited %d: %s", code, stderr)
+		}
+		backupDir, _ := readSummary(t, h)
+		h.clearCalls()
+		middleRel := "usr/local/bin/es-runtime-support"
+		middle := h.path(middleRel)
+		replaceWithNonEmptyDir(t, middle)
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+		if code != 1 {
+			t.Fatalf("rollback exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
+		}
+		t.Logf("refusal: %s", strings.TrimSpace(stderr))
+		report := rollbackJSON(t, stdout)
+		result := objectValue(t, report["restored"], "rollback restored")
+		if got := stringList(t, result["absent_at_backup"]); len(got) != 0 {
+			t.Fatalf("absent_at_backup %v, want none", got)
+		}
+		if got := stringList(t, result["removed"]); !reflect.DeepEqual(got, []string{"/etc/nomad.d/tls"}) {
+			t.Fatalf("removed %v, want [/etc/nomad.d/tls]", got)
+		}
+		failed := objectList(t, result["failed"])
+		if len(failed) != 1 || failed[0]["path"] != middle || fmt.Sprint(failed[0]["error"]) == "" {
+			t.Fatalf("failed %v, want only %s with an error", failed, middle)
+		}
+		restored := restoredEntries(t, result["restored"])
+		var paths []string
+		for _, entry := range restored {
+			if entry["changed"] != true {
+				t.Fatalf("restored entry %v, want changed true", entry)
+			}
+			paths = append(paths, fmt.Sprint(entry["path"]))
+		}
+		wantPaths := []string{
+			h.path("etc/execution-substrate/es.json"),
+			h.path("usr/local/lib/execution-substrate/bin/es"),
+			h.path("etc/nomad.d/nomad.hcl"),
+		}
+		if !reflect.DeepEqual(paths, wantPaths) {
+			t.Fatalf("restored %v, want %v", paths, wantPaths)
+		}
+		if want := wantHostState("inactive", "inactive"); !reflect.DeepEqual(report["after"], want) {
+			t.Fatalf("after %v, want %v", report["after"], want)
+		}
+		wantError := "remote alpha ES upgrade refused: restore failed: 1 path(s) not back: " + middle
+		if got := restoreRefusal(stderr); got != wantError {
+			t.Fatalf("error line %q, want %q", got, wantError)
+		}
+		after := h.snapshot()
+		for path, entry := range before {
+			if path == middleRel || strings.HasPrefix(path, middleRel+"/") {
+				continue
+			}
+			if after[path] != entry {
+				t.Errorf("%s: before %q, after %q", path, entry, after[path])
+			}
+		}
+		for path := range after {
+			if _, ok := before[path]; ok {
+				continue
+			}
+			if upgradeLeftovers.MatchString(path) || path == middleRel || strings.HasPrefix(path, middleRel+"/") {
+				continue
+			}
+			t.Errorf("%s is new after the failed rollback", path)
+		}
+		wantStops := []string{"systemctl stop es", "systemctl stop nomad"}
+		if stops := h.calls("systemctl stop"); !reflect.DeepEqual(stops, wantStops) {
+			t.Fatalf("stop calls %v, want es and nomad once each", stops)
+		}
+		if starts := h.calls("systemctl start"); len(starts) != 0 {
+			t.Fatalf("the failed rollback started services: %v", starts)
+		}
+		if active := h.calls("systemctl is-active"); len(active) != 3 {
+			t.Fatalf("is-active calls %v, want 3 (one proof per stop and one state read)", active)
+		}
+		if curls := h.calls("curl"); len(curls) != 3 {
+			t.Fatalf("curl calls %v, want 3 (one health state read)", curls)
+		}
+	})
+
+	t.Run("two files that fail are both named", func(t *testing.T) {
+		dir := t.TempDir()
+		names := []string{"a", "b", "c", "d"}
+		full := make([]string, len(names))
+		for i, name := range names {
+			full[i] = filepath.Join(dir, name)
+			if err := os.WriteFile(full[i], []byte("old "+name+"\n"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+		}
+		backupDir := filepath.Join(t.TempDir(), "backup")
+		args := []string{"backup", "--backup-dir", backupDir}
+		for _, path := range full {
+			args = append(args, "--path", path)
+		}
+		if _, stderr, code := runUpgradeESPython(t, args...); code != 0 {
+			t.Fatalf("backup exited %d: %s", code, stderr)
+		}
+		for _, i := range []int{0, 3} {
+			if err := os.WriteFile(full[i], []byte("new "+names[i]+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		replaceWithNonEmptyDir(t, full[1])
+		replaceWithNonEmptyDir(t, full[2])
+		stdout, stderr, code := runUpgradeESPython(t, "restore", "--backup-dir", backupDir)
+		if code != 1 {
+			t.Fatalf("restore exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
+		}
+		t.Logf("refusal: %s", strings.TrimSpace(stderr))
+		report := parseJSONOutput(t, "restore output", stdout)
+		var restoredPaths []string
+		for _, entry := range objectList(t, report["restored"]) {
+			if entry["changed"] != true {
+				t.Fatalf("restored entry %v, want changed true", entry)
+			}
+			restoredPaths = append(restoredPaths, fmt.Sprint(entry["path"]))
+		}
+		if !reflect.DeepEqual(restoredPaths, []string{full[0], full[3]}) {
+			t.Fatalf("restored %v, want %v", restoredPaths, []string{full[0], full[3]})
+		}
+		var failedPaths []string
+		for _, entry := range objectList(t, report["failed"]) {
+			if fmt.Sprint(entry["error"]) == "" {
+				t.Fatalf("failed entry %v has no error", entry)
+			}
+			failedPaths = append(failedPaths, fmt.Sprint(entry["path"]))
+		}
+		if !reflect.DeepEqual(failedPaths, []string{full[1], full[2]}) {
+			t.Fatalf("failed %v, want %v", failedPaths, []string{full[1], full[2]})
+		}
+		wantError := "remote alpha ES upgrade refused: restore failed: 2 path(s) not back: " + full[1] + ", " + full[2]
+		if got := restoreRefusal(stderr); got != wantError {
+			t.Fatalf("error line %q, want %q", got, wantError)
+		}
+		for _, i := range []int{0, 3} {
+			data, err := os.ReadFile(full[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != "old "+names[i]+"\n" || modeOf(t, full[i]) != 0o640 {
+				t.Fatalf("%s holds %q mode %04o after restore", full[i], data, modeOf(t, full[i]))
+			}
+		}
+	})
+
+	t.Run("seven files that fail name five and count the others", func(t *testing.T) {
+		dir := t.TempDir()
+		full := make([]string, 7)
+		for i := range full {
+			full[i] = filepath.Join(dir, fmt.Sprintf("file-%d", i))
+			if err := os.WriteFile(full[i], []byte("old\n"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+		}
+		backupDir := filepath.Join(t.TempDir(), "backup")
+		args := []string{"backup", "--backup-dir", backupDir}
+		for _, path := range full {
+			args = append(args, "--path", path)
+		}
+		if _, stderr, code := runUpgradeESPython(t, args...); code != 0 {
+			t.Fatalf("backup exited %d: %s", code, stderr)
+		}
+		for _, path := range full {
+			replaceWithNonEmptyDir(t, path)
+		}
+		direct := esRulesProbe[map[string]any](t, `
+import json, sys
+print(json.dumps(m.restore_files(sys.argv[2])))
+`, backupDir)
+		if failed := objectList(t, direct["failed"]); len(failed) != 7 {
+			t.Fatalf("direct restore_files failed %v, want seven paths", failed)
+		}
+		if restored := stringList(t, direct["restored"]); len(restored) != 0 {
+			t.Fatalf("direct restore_files restored %v, want none", restored)
+		}
+		stdout, stderr, code := runUpgradeESPython(t, "restore", "--backup-dir", backupDir)
+		if code != 1 {
+			t.Fatalf("restore exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
+		}
+		t.Logf("refusal: %s", strings.TrimSpace(stderr))
+		report := parseJSONOutput(t, "restore output", stdout)
+		failed := objectList(t, report["failed"])
+		if len(failed) != 7 {
+			t.Fatalf("failed %v, want seven paths", failed)
+		}
+		for i, entry := range failed {
+			if entry["path"] != full[i] || fmt.Sprint(entry["error"]) == "" {
+				t.Fatalf("failed[%d] = %v, want %s with an error", i, entry, full[i])
+			}
+		}
+		wantError := "remote alpha ES upgrade refused: restore failed: 7 path(s) not back: " +
+			strings.Join(full[:5], ", ") + " and 2 others"
+		if got := restoreRefusal(stderr); got != wantError {
+			t.Fatalf("error line %q, want %q", got, wantError)
+		}
+	})
+}
+
+func TestRemoteAlphaUpgradeESRestoreChecksModeOwnerAndGroupAfterWrite(t *testing.T) {
+	for _, field := range []string{"sha256", "mode", "uid", "gid"} {
+		t.Run(field, func(t *testing.T) {
+			got := esRulesProbe[map[string]any](t, `
+import json, os, sys
+field = sys.argv[2]
+os.mkdir("host")
+m.HOST_ROOT = os.path.abspath("host")
+target = os.path.abspath("target")
+with open(target, "w") as handle:
+    handle.write("old\n")
+os.chmod(target, 0o640)
+backup = os.path.abspath("backup")
+m.backup_files(backup, [target])
+with open(target, "w") as handle:
+    handle.write("new\n")
+os.chmod(target, 0o600)
+real_record = m.file_record
+calls = []
+def changed_record(path):
+    record, data = real_record(path)
+    calls.append(path)
+    if len(calls) == 2:
+        if field == "mode":
+            record["mode"] = "0600"
+        elif field == "sha256":
+            record["sha256"] = "0" * 64
+        elif field == "uid":
+            record["uid"] = record["uid"] + 4242
+        else:
+            record["gid"] = record["gid"] + 4242
+    return record, data
+m.file_record = changed_record
+result = m.restore_files(backup)
+with open(target) as handle:
+    current = handle.read()
+mode = format(os.stat(target).st_mode & 0o777, "04o")
+print(json.dumps({"result": result, "calls": len(calls), "current": current, "mode": mode, "target": target}))
+`, field)
+			if got["calls"] != float64(2) {
+				t.Fatalf("file_record calls %v, want 2", got["calls"])
+			}
+			if got["current"] != "old\n" || got["mode"] != "0640" {
+				t.Fatalf("the file holds %q mode %v, want old content mode 0640", got["current"], got["mode"])
+			}
+			result := objectValue(t, got["result"], "restore_files result")
+			if restored := objectList(t, result["restored"]); len(restored) != 0 {
+				t.Fatalf("restored %v, want none", restored)
+			}
+			failed := objectList(t, result["failed"])
+			if len(failed) != 1 || failed[0]["path"] != got["target"] {
+				t.Fatalf("failed %v, want %v", failed, got["target"])
+			}
+			if !strings.Contains(fmt.Sprint(failed[0]["error"]), "does not match its backup after the restore") {
+				t.Fatalf("failed error %q does not name the mismatch", failed[0]["error"])
+			}
+			t.Logf("failed: %s", failed[0]["error"])
+		})
+	}
+}
+
+func TestRemoteAlphaUpgradeESRemoveCreatedTriesEveryPath(t *testing.T) {
+	t.Run("every created path is tried", func(t *testing.T) {
+		got := esRulesProbe[map[string]any](t, `
+import json, os
+root = os.path.abspath("host")
+m.HOST_ROOT = root
+for name in ("a", "b", "c"):
+    os.makedirs(os.path.join(root, name, "dir"))
+    with open(os.path.join(root, name, "dir", "keep"), "w") as handle:
+        handle.write("keep")
+real_rmtree = m.shutil.rmtree
+failed_path = os.path.join(root, "b", "dir")
+def rmtree(path, *args, **kwargs):
+    if path == failed_path:
+        raise OSError("cannot remove b")
+    return real_rmtree(path, *args, **kwargs)
+m.shutil.rmtree = rmtree
+result = m.remove_created(["/a/dir", "/b/dir", "/c/dir"])
+exists = [os.path.exists(os.path.join(root, name, "dir")) for name in ("a", "b", "c")]
+print(json.dumps({"result": result, "exists": exists}))
+`)
+		result := objectValue(t, got["result"], "remove_created result")
+		if removed := stringList(t, result["removed"]); !reflect.DeepEqual(removed, []string{"/a/dir", "/c/dir"}) {
+			t.Fatalf("removed %v, want [/a/dir /c/dir]", removed)
+		}
+		failed := objectList(t, result["failed"])
+		if len(failed) != 1 || failed[0]["path"] != "/b/dir" || fmt.Sprint(failed[0]["error"]) != "cannot remove b" {
+			t.Fatalf("failed %v, want /b/dir with its error", failed)
+		}
+		if exists := boolList(t, got["exists"]); !reflect.DeepEqual(exists, []bool{false, true, false}) {
+			t.Fatalf("exists %v, want [false true false]", exists)
+		}
+	})
+
+	t.Run("a created path that cannot be removed fails the restore", func(t *testing.T) {
+		got := esRulesProbe[map[string]any](t, `
+import json, os
+root = os.path.abspath("host")
+m.HOST_ROOT = root
+os.makedirs(os.path.join(root, "etc"))
+target = os.path.join(root, "target")
+with open(target, "w") as handle:
+    handle.write("old\n")
+os.chmod(target, 0o600)
+backup = os.path.abspath("backup")
+m.backup_files(backup, [target])
+with open(target, "w") as handle:
+    handle.write("new\n")
+paths = ["/a/dir", "/b/dir", "/c/dir"]
+m.CREATED_BY_APPLY = tuple(paths)
+for name in ("a", "b", "c"):
+    os.makedirs(os.path.join(root, name, "dir"))
+    with open(os.path.join(root, name, "dir", "keep"), "w") as handle:
+        handle.write("keep")
+m.write_new_file(os.path.join(backup, "created.json"), json.dumps(paths) + "\n")
+starts = []
+m.stop_service = lambda name: None
+def fake_run(args, **kwargs):
+    starts.append(args)
+    return m.Completed(args, 0, "active\n", "")
+m.run = fake_run
+m.wait_for = lambda pred, seconds, step=2: pred()
+m.live_nomad_addr = lambda: "http://127.0.0.1:4646"
+m.nomad_leader_named = lambda addr: True
+real_rmtree = m.shutil.rmtree
+failed_path = os.path.join(root, "b", "dir")
+def rmtree(path, *args, **kwargs):
+    if path == failed_path:
+        raise OSError("cannot remove b")
+    return real_rmtree(path, *args, **kwargs)
+m.shutil.rmtree = rmtree
+answer = {}
+try:
+    m.restore_host(backup, lambda message: None)
+except m.RestoreFailed as exc:
+    answer = {"error": str(exc), "result": exc.result}
+with open(target) as handle:
+    restored_data = handle.read()
+exists = [os.path.exists(os.path.join(root, name, "dir")) for name in ("a", "b", "c")]
+print(json.dumps({"answer": answer, "starts": len(starts), "restored_data": restored_data, "exists": exists}))
+`)
+		answer := objectValue(t, got["answer"], "restore_host answer")
+		if answer["error"] != "restore failed: 1 path(s) not back: /b/dir" {
+			t.Fatalf("restore_host error %v", answer["error"])
+		}
+		result := objectValue(t, answer["result"], "restore_host result")
+		if restored := stringList(t, result["absent_at_backup"]); len(restored) != 0 {
+			t.Fatalf("absent_at_backup %v, want none", restored)
+		}
+		if removed := stringList(t, result["removed"]); !reflect.DeepEqual(removed, []string{"/a/dir", "/c/dir"}) {
+			t.Fatalf("removed %v, want [/a/dir /c/dir]", removed)
+		}
+		failed := objectList(t, result["failed"])
+		if len(failed) != 1 || failed[0]["path"] != "/b/dir" || fmt.Sprint(failed[0]["error"]) != "cannot remove b" {
+			t.Fatalf("failed %v, want /b/dir with its error", failed)
+		}
+		if got["restored_data"] != "old\n" {
+			t.Fatalf("target holds %q, want old content", got["restored_data"])
+		}
+		if got["starts"] != float64(0) {
+			t.Fatalf("restore started %v services, want none", got["starts"])
+		}
+		if exists := boolList(t, got["exists"]); !reflect.DeepEqual(exists, []bool{false, true, false}) {
+			t.Fatalf("exists %v, want [false true false]", exists)
+		}
+	})
+}
+
+func TestRemoteAlphaUpgradeESRollbackFailedReportsAfterRollback(t *testing.T) {
+	t.Run("a service that does not stop", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h.mark("acl-check-fails", "")
+		h.mark("fail-stop-es", "1")
+		summary := applyRollbackFailure(t, h)
+		if !strings.Contains(fmt.Sprint(summary["rollback_failure"]), "Failed to stop es") {
+			t.Fatalf("rollback_failure %v", summary["rollback_failure"])
+		}
+		if want := wantHostState("active", "active"); !reflect.DeepEqual(summary["after_rollback"], want) {
+			t.Fatalf("after_rollback %v, want %v", summary["after_rollback"], want)
+		}
+		wantRollback := map[string]any{"restored": []any{}, "absent_at_backup": []any{}, "removed": []any{}}
+		if !reflect.DeepEqual(summary["rollback"], wantRollback) {
+			t.Fatalf("rollback %v, want nothing put back in it", summary["rollback"])
+		}
+	})
+
+	t.Run("a file that cannot be put back", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h.mark("acl-check-fails", "")
+		wrapACLSetupCheck(t, h, `rm -rf "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support"
+mkdir -p "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support"
+printf keep > "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support/keep"`)
+		target := h.path("usr/local/bin/es-runtime-support")
+		summary := applyRollbackFailure(t, h)
+		if want := wantHostState("inactive", "inactive"); !reflect.DeepEqual(summary["after_rollback"], want) {
+			t.Fatalf("after_rollback %v, want %v", summary["after_rollback"], want)
+		}
+		if !strings.Contains(fmt.Sprint(summary["rollback_failure"]), target) {
+			t.Fatalf("rollback_failure %v does not name %s", summary["rollback_failure"], target)
+		}
+		rollback := objectValue(t, summary["rollback"], "rollback")
+		if removed := stringList(t, rollback["removed"]); !reflect.DeepEqual(removed, []string{"/etc/nomad.d/tls"}) {
+			t.Fatalf("removed %v, want [/etc/nomad.d/tls]", removed)
+		}
+		failed := objectList(t, rollback["failed"])
+		if len(failed) != 1 || failed[0]["path"] != target || fmt.Sprint(failed[0]["error"]) == "" {
+			t.Fatalf("failed %v, want only %s with an error", failed, target)
+		}
+		var restoredPaths []string
+		for _, entry := range objectList(t, rollback["restored"]) {
+			if entry["changed"] != true {
+				t.Fatalf("restored entry %v, want changed true", entry)
+			}
+			restoredPaths = append(restoredPaths, fmt.Sprint(entry["path"]))
+		}
+		wantPaths := []string{
+			h.path("etc/execution-substrate/es.json"),
+			h.path("usr/local/lib/execution-substrate/bin/es"),
+			h.path("etc/nomad.d/nomad.hcl"),
+		}
+		if !reflect.DeepEqual(restoredPaths, wantPaths) {
+			t.Fatalf("restored %v, want %v", restoredPaths, wantPaths)
+		}
+	})
+
+	t.Run("a service that does not start", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h.mark("placement-fails", "")
+		h.mark("fail-start-es-once", "")
+		summary := applyRollbackFailure(t, h)
+		if !strings.Contains(fmt.Sprint(summary["rollback_failure"]), "systemctl start es failed") {
+			t.Fatalf("rollback_failure %v", summary["rollback_failure"])
+		}
+		if want := wantHostState("inactive", "active"); !reflect.DeepEqual(summary["after_rollback"], want) {
+			t.Fatalf("after_rollback %v, want %v", summary["after_rollback"], want)
+		}
+		rollback := objectValue(t, summary["rollback"], "rollback")
+		if failed, ok := rollback["failed"]; ok && len(objectList(t, failed)) != 0 {
+			t.Fatalf("rollback failed %v, want none", failed)
+		}
+		if removed := stringList(t, rollback["removed"]); !reflect.DeepEqual(removed, []string{"/etc/nomad.d/tls"}) {
+			t.Fatalf("removed %v, want [/etc/nomad.d/tls]", removed)
+		}
+		restored := objectList(t, rollback["restored"])
+		if len(restored) != 4 {
+			t.Fatalf("restored %v, want four files", restored)
+		}
+	})
+
+	t.Run("a Nomad without a leader", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h.mark("acl-check-fails", "")
+		h.mark("leader-starts", "1")
+		summary := applyRollbackFailure(t, h)
+		if !strings.Contains(fmt.Sprint(summary["rollback_failure"]), "named no leader at http://127.0.0.1:4646") {
+			t.Fatalf("rollback_failure %v", summary["rollback_failure"])
+		}
+		if want := wantHostState("active", "active"); !reflect.DeepEqual(summary["after_rollback"], want) {
+			t.Fatalf("after_rollback %v, want %v", summary["after_rollback"], want)
+		}
+		rollback := objectValue(t, summary["rollback"], "rollback")
+		if failed, ok := rollback["failed"]; ok && len(objectList(t, failed)) != 0 {
+			t.Fatalf("rollback failed %v, want none", failed)
+		}
+		if removed := stringList(t, rollback["removed"]); !reflect.DeepEqual(removed, []string{"/etc/nomad.d/tls"}) {
+			t.Fatalf("removed %v, want [/etc/nomad.d/tls]", removed)
+		}
+		restoredPaths := []string{}
+		for _, entry := range objectList(t, rollback["restored"]) {
+			if entry["changed"] != true {
+				t.Fatalf("restored entry %v, want changed true", entry)
+			}
+			restoredPaths = append(restoredPaths, fmt.Sprint(entry["path"]))
+		}
+		wantPaths := []string{
+			h.path("etc/execution-substrate/es.json"),
+			h.path("usr/local/lib/execution-substrate/bin/es"),
+			h.path("usr/local/bin/es-runtime-support"),
+			h.path("etc/nomad.d/nomad.hcl"),
+		}
+		if !reflect.DeepEqual(restoredPaths, wantPaths) {
+			t.Fatalf("restored %v, want %v", restoredPaths, wantPaths)
+		}
+	})
+
+	t.Run("the state cannot be read after a failed restore", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h.mark("acl-check-fails", "")
+		wrapACLSetupCheck(t, h, `rm -rf "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support"
+mkdir -p "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support"
+printf keep > "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support/keep"
+rm -f "$FAKE_HOST_ROOT/etc/execution-substrate/healthcheck.env"`)
+		target := h.path("usr/local/bin/es-runtime-support")
+		summary := applyRollbackFailure(t, h)
+		failure := fmt.Sprint(summary["rollback_failure"])
+		if !strings.Contains(failure, target) || strings.Contains(failure, "healthcheck.env") {
+			t.Fatalf("rollback_failure %q lost the first error %s", failure, target)
+		}
+		after := objectValue(t, summary["after_rollback"], "after_rollback")
+		if len(after) != 1 {
+			t.Fatalf("after_rollback %v, want only the read error", summary["after_rollback"])
+		}
+		if !strings.Contains(fmt.Sprint(after["error"]), "healthcheck.env") {
+			t.Fatalf("after_rollback error %v does not name healthcheck.env", after["error"])
+		}
+		rollback := objectValue(t, summary["rollback"], "rollback")
+		failed := objectList(t, rollback["failed"])
+		if len(failed) != 1 || failed[0]["path"] != target {
+			t.Fatalf("failed %v, want only %s", failed, target)
+		}
+	})
+}
+
+func TestRemoteAlphaUpgradeESRollbackAndRestoreFailPrintJSON(t *testing.T) {
+	t.Run("restore by hand", func(t *testing.T) {
+		dir := t.TempDir()
+		names := []string{"before", "middle", "after"}
+		full := make([]string, len(names))
+		for i, name := range names {
+			full[i] = filepath.Join(dir, name)
+			if err := os.WriteFile(full[i], []byte("old "+name+"\n"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+		}
+		backupDir := filepath.Join(t.TempDir(), "backup")
+		args := []string{"backup", "--backup-dir", backupDir}
+		for _, path := range full {
+			args = append(args, "--path", path)
+		}
+		if _, stderr, code := runUpgradeESPython(t, args...); code != 0 {
+			t.Fatalf("backup exited %d: %s", code, stderr)
+		}
+		for _, i := range []int{0, 2} {
+			if err := os.WriteFile(full[i], []byte("new\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		replaceWithNonEmptyDir(t, full[1])
+		stdout, stderr, code := runUpgradeESPython(t, "restore", "--backup-dir", backupDir)
+		if code != 1 {
+			t.Fatalf("restore exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
+		}
+		t.Logf("refusal: %s", strings.TrimSpace(stderr))
+		report := parseJSONOutput(t, "restore output", stdout)
+		failed := objectList(t, report["failed"])
+		if len(failed) != 1 || failed[0]["path"] != full[1] || fmt.Sprint(failed[0]["error"]) == "" {
+			t.Fatalf("failed %v, want only %s with an error", failed, full[1])
+		}
+		var restoredPaths []string
+		for _, entry := range objectList(t, report["restored"]) {
+			if entry["changed"] != true {
+				t.Fatalf("restored entry %v, want changed true", entry)
+			}
+			restoredPaths = append(restoredPaths, fmt.Sprint(entry["path"]))
+		}
+		if !reflect.DeepEqual(restoredPaths, []string{full[0], full[2]}) {
+			t.Fatalf("restored %v, want %v", restoredPaths, []string{full[0], full[2]})
+		}
+		wantError := "remote alpha ES upgrade refused: restore failed: 1 path(s) not back: " + full[1]
+		if got := restoreRefusal(stderr); got != wantError {
+			t.Fatalf("error line %q, want %q", got, wantError)
+		}
+	})
+
+	t.Run("rollback by hand", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		if _, stderr, code := h.apply(); code != 0 {
+			t.Fatalf("apply exited %d: %s", code, stderr)
+		}
+		backupDir, _ := readSummary(t, h)
+		h.clearCalls()
+		target := h.path("usr/local/bin/es-runtime-support")
+		replaceWithNonEmptyDir(t, target)
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+		if code != 1 {
+			t.Fatalf("rollback exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
+		}
+		t.Logf("refusal: %s", strings.TrimSpace(stderr))
+		report := rollbackJSON(t, stdout)
+		result := objectValue(t, report["restored"], "rollback restored")
+		failed := objectList(t, result["failed"])
+		if len(failed) != 1 || failed[0]["path"] != target || fmt.Sprint(failed[0]["error"]) == "" {
+			t.Fatalf("restored.failed %v, want only %s with an error", failed, target)
+		}
+		if want := wantHostState("inactive", "inactive"); !reflect.DeepEqual(report["after"], want) {
+			t.Fatalf("after %v, want %v", report["after"], want)
+		}
+		if !strings.Contains(stdout, "es and nomad stopped for the restore") {
+			t.Fatalf("rollback did not print its events before the JSON:\n%s", stdout)
+		}
+		wantError := "remote alpha ES upgrade refused: restore failed: 1 path(s) not back: " + target
+		if got := restoreRefusal(stderr); got != wantError {
+			t.Fatalf("error line %q, want %q", got, wantError)
+		}
+		if starts := h.calls("systemctl start"); len(starts) != 0 {
+			t.Fatalf("the failed rollback started services: %v", starts)
+		}
+	})
+
+	t.Run("rollback by hand when a service does not stop", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		if _, stderr, code := h.apply(); code != 0 {
+			t.Fatalf("apply exited %d: %s", code, stderr)
+		}
+		backupDir, _ := readSummary(t, h)
+		h.clearCalls()
+		h.mark("fail-stop-es", "0")
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+		if code != 1 {
+			t.Fatalf("rollback exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
+		}
+		t.Logf("refusal: %s", strings.TrimSpace(stderr))
+		if !strings.Contains(stderr, "Failed to stop es") {
+			t.Fatalf("error line %q does not name the stop failure", stderr)
+		}
+		report := rollbackJSON(t, stdout)
+		wantResult := map[string]any{"restored": []any{}, "absent_at_backup": []any{}, "removed": []any{}}
+		if !reflect.DeepEqual(report["restored"], wantResult) {
+			t.Fatalf("restored %v, want nothing put back", report["restored"])
+		}
+		if want := wantHostState("active", "active"); !reflect.DeepEqual(report["after"], want) {
+			t.Fatalf("after %v, want %v", report["after"], want)
+		}
+	})
+}
+
+func TestRemoteAlphaUpgradeESGoodRollbackOutputIsUnchanged(t *testing.T) {
+	t.Run("restore by hand prints and acts as before", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "es.json")
+		if err := os.WriteFile(target, []byte("old\n"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		backupDir := filepath.Join(t.TempDir(), "backup")
+		args := []string{"backup", "--backup-dir", backupDir, "--path", target}
+		if _, stderr, code := runUpgradeESPython(t, args...); code != 0 {
+			t.Fatalf("backup exited %d: %s", code, stderr)
+		}
+		if err := os.WriteFile(target, []byte("new\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := runUpgradeESPython(t, "restore", "--backup-dir", backupDir)
+		if code != 0 || stderr != "" {
+			t.Fatalf("restore exited %d stderr %q\nstdout %s", code, stderr, stdout)
+		}
+		want := fmt.Sprintf("{\"restored\": [{\"path\": %q, \"changed\": true}], \"absent_at_backup\": []}\n", target)
+		if stdout != want {
+			t.Fatalf("restore stdout changed:\n%s\nwant\n%s", stdout, want)
+		}
+		data, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != "old\n" || modeOf(t, target) != 0o640 {
+			t.Fatalf("restored file holds %q mode %04o", data, modeOf(t, target))
+		}
+	})
+
+	t.Run("rollback by hand prints and acts as before", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		if _, stderr, code := h.apply(); code != 0 {
+			t.Fatalf("apply exited %d: %s", code, stderr)
+		}
+		backupDir, _ := readSummary(t, h)
+		h.clearCalls()
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+		if code != 0 || stderr != "" {
+			t.Fatalf("rollback exited %d stderr %q\nstdout %s", code, stderr, stdout)
+		}
+		if got := normalizeUpgradeOutput(h, stdout); got != goodRollbackStdout {
+			t.Fatalf("rollback stdout changed:\n%s\nwant\n%s", got, goodRollbackStdout)
+		}
+	})
+
+	t.Run("apply records the same good rollback", func(t *testing.T) {
+		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h.mark("acl-check-fails", "")
+		_, stderr, code := h.apply()
+		if code != 1 || !strings.Contains(stderr, "result rolled_back") {
+			t.Fatalf("apply exited %d: %s", code, stderr)
+		}
+		t.Logf("refusal: %s", strings.TrimSpace(stderr))
+		_, summary := readSummary(t, h)
+		if summary["result"] != "rolled_back" {
+			t.Fatalf("result %v, want rolled_back", summary["result"])
+		}
+		if !strings.Contains(fmt.Sprint(summary["failure"]), "nomad_acl_setup.sh check failed") {
+			t.Fatalf("failure %v is not the intended acl check failure", summary["failure"])
+		}
+		wantRollback := map[string]any{
+			"absent_at_backup": []any{},
+			"removed":          []any{"/etc/nomad.d/tls"},
+			"restored": []any{
+				map[string]any{"path": h.path("etc/execution-substrate/es.json"), "changed": true},
+				map[string]any{"path": h.path("usr/local/lib/execution-substrate/bin/es"), "changed": true},
+				map[string]any{"path": h.path("usr/local/bin/es-runtime-support"), "changed": true},
+				map[string]any{"path": h.path("etc/nomad.d/nomad.hcl"), "changed": true},
+			},
+		}
+		if !reflect.DeepEqual(summary["rollback"], wantRollback) {
+			t.Fatalf("rollback record %v, want %v", summary["rollback"], wantRollback)
+		}
+		if want := wantHostState("active", "active"); !reflect.DeepEqual(summary["after_rollback"], want) {
+			t.Fatalf("after_rollback %v, want %v", summary["after_rollback"], want)
+		}
+		var events []string
+		for _, event := range objectList(t, summary["events"]) {
+			events = append(events, normalizeUpgradeOutput(h, fmt.Sprint(event["event"])))
+		}
+		wantEvents := []string{
+			"backup written to <ROOT>/var/backups/execution-substrate-es-upgrade/<BACKUP>",
+			"es stopped",
+			"Nomad's TLS material issued in /etc/nomad.d/tls; server key SHA-256 <PIN>",
+			"nomad.hcl with the tls block validated",
+			"nomad stopped",
+			"tls block added to nomad.hcl",
+			"nomad started on HTTPS with a named leader",
+			"nomad ACLs provisioned again (nomad_acl_setup.sh provision, which ends with its check)",
+			"nomad can place ES's jobs (nomad_acl_setup.sh placement)",
+			"es.json migrated",
+			"es and es-runtime-support installed",
+			"es started",
+			"ES's and AGS's /health answer ready and ES's contract 200",
+			"nomad tls: tls=1.3 server_name=server.global.nomad key=pinned",
+			"apply failed: Refusal('nomad_acl_setup.sh check failed: nomad acl check: failed'); rolling back",
+			"es and nomad stopped for the restore",
+			"files restored from <ROOT>/var/backups/execution-substrate-es-upgrade/<BACKUP>; removed ['/etc/nomad.d/tls']",
+			"nomad and es started",
+			"nomad has a named leader at http://127.0.0.1:4646",
+		}
+		if !reflect.DeepEqual(events, wantEvents) {
+			t.Fatalf("events changed:\n%q\nwant\n%q", events, wantEvents)
+		}
+	})
+}

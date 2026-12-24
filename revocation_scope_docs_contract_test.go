@@ -227,7 +227,8 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 		`block("services", "not every service is active")`)
 	upgradeES := mustRead(t, "scripts/internal/remote_alpha_upgrade_es.py")
 	assertContainsAll(t, "ES upgrade rollback without AGS", upgradeES,
-		"    result = restore_host(args.backup_dir, say)\n    ok, after = health_after_restore()",
+		"        result = restore_host(args.backup_dir, say)\n",
+		"    ok, after = health_after_restore()\n",
 		`raise Refusal("ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200, after the rollback")`,
 		"    except Refusal as exc:\n        say(f\"remote alpha ES upgrade refused: {exc}\", sys.stderr)\n        return 1\n")
 	// Every line of the ES upgrade that names systemctl is on this exact list,
