@@ -155,11 +155,11 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 	}
 	command := binary + " server -config=/etc/vault.d/vault.hcl"
 	h.writeUnit(t, map[string]any{
-		"installed": true, "enabled": false, "pid": 0, "user": h.accounts["vault"], "file": h.path(unitFile), "folder": h.path(dropinFolder),
-		"names": []string{"vault.service"}, "searched": []string{h.path(filepath.Dir(dropinFolder)), h.path("run/systemd"), h.path(filepath.Dir(unitFile))},
-		"package_exec": command, "exec": command, "started": "", "settings": map[string]string{}, "unknown_settings": []string{},
-		"dropins": []string{}, "dropins_written": "0", "notify": false,
+		"installed": true, "enabled": false, "pid": 0, "user": h.accounts["vault"],
+		"searched":     []string{h.path(filepath.Dir(dropinFolder)), h.path("run/systemd"), h.path(filepath.Dir(unitFile))},
+		"package_exec": command, "started": "", "booted": "", "unknown_settings": []string{}, "silent": []string{}, "notify": false,
 	})
+	h.systemctl(t, "daemon-reload")
 	return h
 }
 
@@ -687,6 +687,14 @@ func TestVaultSetupFromEmpty(t *testing.T) {
 				}
 			}
 		}
+		// A new Vault lets a token with one of these look at itself.
+		for _, policy := range []string{"default", "default-ceiling"} {
+			answer := root.call(t, http.MethodPost, "auth/token/create-orphan", map[string]any{"type": "batch", "policies": []string{policy}, "no_default_policy": true})
+			token := &vaultRoot{address: root.address, client: root.client, token: answer["auth"].(map[string]any)["client_token"].(string)}
+			if status, _ := token.request(t, http.MethodGet, "auth/token/lookup-self", nil); status != http.StatusForbidden {
+				t.Errorf("a token with Vault's policy %s looks at itself: HTTP %d", policy, status)
+			}
+		}
 	})
 
 	t.Run("systemd starts it with its own configuration", func(t *testing.T) {
@@ -1001,11 +1009,10 @@ func TestVaultSetupInitGoesBack(t *testing.T) {
 	}
 	h.configure(t).requireGood(t)
 
-	// What can be seen before Vault is stopped does not stop it. systemd has
-	// not read this file yet when init starts.
+	// What can be seen before Vault is stopped does not stop it. This file is
+	// not there yet when init starts.
 	process := h.unit(t)["pid"]
-	h.write(t, otherDropin, []byte("[Service]\nLimitCORE=infinity\n"))
-	run = h.run(t, "init", vaultInitAnswers[0])
+	run = h.run(t, "init", [2]string{vaultInitAnswers[0][0], "! printf '[Service]\\nLimitCORE=infinity\\n' > " + h.path(otherDropin)}, [2]string{"", vaultInitAnswers[0][1]})
 	run.requireFailure(t, "vault setup: "+h.path(otherDropin)+" changes vault.service too")
 	if !strings.Contains(run.output, "the Vault from before was not stopped. check now asks for configure") || h.unit(t)["pid"] != process {
 		t.Errorf("init stopped the running Vault:\n%s", run.output)
@@ -1118,7 +1125,10 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 			role["allowed_uri_sans"] = []string{"spiffe://execution.internal/secret-store-login/*"}
 		}), "es can do its work in Vault, and nothing else that was tried: log in as ags: HTTP 200, not 400 or 403", "role ags written"},
 		{"the role of es gives the default policy too", role("es", func(role map[string]any) { role["token_no_default_policy"] = false }),
-			"es can do its work in Vault, and nothing else that was tried: its login gives the policies default, es, not only es; look at its own token: HTTP 200, not 403", "role es written"},
+			"es can do its work in Vault, and nothing else that was tried: its login gives the policies default, es, not only es", "role es written"},
+		// check cannot see what a policy says that no service has.
+		{"Vault's own policy default gives every right", setPolicy("default", `path "*" { capabilities = ["read", "update", "sudo"] }`), "", "policy default written"},
+		{"Vault's own policy default-ceiling gives every right", setPolicy("default-ceiling", `path "*" { capabilities = ["read", "update", "sudo"] }`), "", "policy default-ceiling written"},
 		{"the role of es gives a policy that nobody made", role("es", func(role map[string]any) { role["token_policies"] = []string{"es", "operator"} }),
 			"es can do its work in Vault, and nothing else that was tried: its login gives the policies es, operator, not only es", "role es written"},
 		{"the role of es gives no policy", role("es", func(role map[string]any) { role["token_policies"] = []string{} }),
@@ -1456,6 +1466,26 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.run(t, "check").requireGood(t)
+	// Somebody who could write into Vault's data has left a link there.
+	link := filepath.Join(data, "raft", "more")
+	if err := os.Symlink(filepath.Join(data, "raft", "raft.db"), link); err != nil {
+		t.Fatal(err)
+	}
+	notVaults := link + " was not made by Vault, so somebody else could write there. Look where Vault's own file is"
+	h.run(t, "check").requireFailure(t, "[fail] Vault's data is for its user only: "+notVaults)
+	for _, action := range []string{"configure", "unseal"} {
+		h.run(t, action).requireFailure(t, "vault setup: "+notVaults)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	h.run(t, "check").requireGood(t)
+	// It comes while configure waits, as long as others can write there.
+	h.run(t, "configure", [2]string{"paste): ", "! ln -s raft.db " + link}, [2]string{"", h.key + "\n"}).requireFailure(t, "vault setup: "+notVaults)
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	h.configure(t).requireGood(t)
 
 	// What has the right name and is of another kind stops the run.
 	root = h.root(t)
@@ -1726,6 +1756,20 @@ func TestVaultSetupStopsWhileItWaits(t *testing.T) {
 	if run.code != 1 || !strings.Contains(run.terminal, "vault setup: stopped by SIGINT") {
 		t.Errorf("Ctrl-C while systemctl runs: exit status %d:\n%s", run.code, run.terminal)
 	}
+
+	// A program is in the tool's session for a moment, and Ctrl-C reaches it
+	// there. Too short to hit it in a test: so look that the signals wait.
+	h.oneWindow = false
+	h.write(t, "systemd/waiting", nil)
+	h.run(t, "init", [2]string{"to go on: ", "no\n"}).requireFailure(t, "vault setup: nothing was changed")
+	for line := range strings.Lines(string(h.read(t, "systemd/waiting"))) {
+		if line != "SIGHUP SIGINT SIGQUIT SIGTERM\n" {
+			t.Errorf("a program was started where these signals wait: %s", line)
+		}
+	}
+	if len(h.read(t, "systemd/waiting")) == 0 {
+		t.Error("the stand-in for systemctl did not run")
+	}
 }
 
 func TestVaultSetupGivesTheKeyToNoOtherProgram(t *testing.T) {
@@ -1858,6 +1902,10 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 		}
 	}
 
+	unread := func(path string) string {
+		return path + " is new or was changed since systemd read its files, and the next start takes it. Look what it is for. Remove it if it does not belong there, and run systemctl daemon-reload"
+	}
+
 	// A second configuration file could open Vault to the network.
 	h.write(t, "more.hcl", fmt.Appendf(nil, "listener \"tcp\" {\n  address = \"127.0.0.1:%d\"\n  tls_disable = true\n}\n", testports.Reserve(t, testports.Scripts)))
 	for name, text := range map[string]string{
@@ -1869,7 +1917,7 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			h.write(t, otherDropin, []byte(text))
-			h.run(t, "check").requireFailure(t, running+"vault.service has other settings: run configure") // systemd has not read it
+			h.run(t, "check").requireFailure(t, running+unread(h.path(otherDropin)))
 			h.systemctl(t, "daemon-reload")
 			everyAction(t, h.path(otherDropin)+" changes vault.service too, so Vault may do something else than this script set up. Look what it is for, remove it, and run systemctl daemon-reload")
 			h.remove(t, otherDropin)
@@ -1882,10 +1930,10 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 	}
 	h.configure(t).requireGood(t)
 
-	t.Run("a file that systemd has not read yet", func(t *testing.T) {
-		h.write(t, otherDropin, []byte("[Service]\nLimitCORE=infinity\n"))
+	t.Run("a file that comes while configure waits", func(t *testing.T) {
 		process := h.unit(t)["pid"]
-		h.configure(t).requireFailure(t, "vault setup: "+h.path(otherDropin)+" changes vault.service too")
+		run := h.run(t, "configure", [2]string{"paste): ", "! printf '[Service]\\nLimitCORE=infinity\\n' > " + h.path(otherDropin)}, [2]string{"", h.key + "\n"})
+		run.requireFailure(t, "vault setup: "+h.path(otherDropin)+" changes vault.service too")
 		if h.unit(t)["pid"] != process {
 			t.Error("configure stopped a Vault that it could not start as it should")
 		}
@@ -1969,12 +2017,10 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 		return "vault.service can get settings from " + looked + ", which others can change: " + open + " must be a folder that belongs to root and that only root can change"
 	}
 	t.Run("a folder where systemd looks that others can change", func(t *testing.T) {
-		names := func(names ...string) {
-			unit := h.unit(t)
-			unit["names"] = names
-			h.writeUnit(t, unit)
+		if err := os.Symlink("vault.service", h.path("systemd/the-store.service")); err != nil {
+			t.Fatal(err)
 		}
-		names("vault.service", "the-store.service")
+		h.systemctl(t, "daemon-reload")
 		h.run(t, "check").requireGood(t)
 		for name, place := range map[string]struct{ looked, open string }{
 			"with the script's own drop-in":         {dropinFolder, dropinFolder},
@@ -2003,7 +2049,8 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 				}
 			})
 		}
-		names("vault.service")
+		h.remove(t, "systemd/the-store.service")
+		h.systemctl(t, "daemon-reload")
 	})
 
 	t.Run("a link to a folder where systemd looks", func(t *testing.T) {
@@ -2033,12 +2080,32 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := os.Remove(looked); err != nil {
+		// The folder at the end is only root's, but others can turn a link on
+		// the way.
+		if err := os.Symlink("../kept", filepath.Join(open, "back")); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink("vault.service.d", looked); err != nil {
+		if err := os.Mkdir(h.path("kept"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		turn := func(target string) {
+			t.Helper()
+			if err := os.Remove(looked); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, looked); err != nil {
+				t.Fatal(err)
+			}
+		}
+		turn("../../elsewhere/back")
+		h.run(t, "check").requireGood(t)
+		openToOthers(t, open)
+		everyAction(t, settingsFrom(looked, open))
+		if err := os.Chmod(open, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		turn("vault.service.d")
 		h.run(t, "check").requireFailure(t, "vault setup: "+looked+": Too many levels of symbolic links")
 		if err := os.RemoveAll(filepath.Dir(looked)); err != nil {
 			t.Fatal(err)
@@ -2046,19 +2113,117 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 		h.run(t, "check").requireGood(t)
 	})
 
-	t.Run("a systemd that does not say where it looks", func(t *testing.T) {
-		for _, field := range []string{"searched", "names"} {
+	t.Run("a systemd that does not say what it has read", func(t *testing.T) {
+		silent := func(names ...string) {
+			t.Helper()
 			unit := h.unit(t)
-			known := unit[field]
-			unit[field] = []string{}
-			h.writeUnit(t, unit)
-			for _, action := range []string{"check", "init", "configure", "unseal"} {
-				h.run(t, action).requireFailure(t, "vault setup: systemd does not say where it looks for vault.service")
-			}
-			unit[field] = known
+			unit["silent"], unit["booted"] = append([]string{}, names...), unit["loaded"]
 			h.writeUnit(t, unit)
 		}
+		for _, names := range [][]string{{"UnitPath"}, {"Names"}, {"UnitsLoadTimestamp", "UnitsLoadStartTimestamp"}} {
+			silent(names...)
+			for _, action := range []string{"check", "init", "configure", "unseal"} {
+				h.run(t, action).requireFailure(t, "vault setup: systemd does not say which files it has read for vault.service")
+			}
+		}
+		// Until it reads them again, only the second time is there.
+		silent("UnitsLoadTimestamp")
 		h.run(t, "check").requireGood(t)
+		silent()
+	})
+
+	// The next start takes these files, and systemctl does not say that systemd
+	// has not read them.
+	t.Run("what systemd has not read", func(t *testing.T) {
+		link := func(target string) func(t *testing.T, name string) {
+			return func(t *testing.T, name string) {
+				t.Helper()
+				if err := os.Symlink(target, h.path(name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		file := func(t *testing.T, name string) {
+			t.Helper()
+			h.write(t, name, []byte("[Service]\nUMask=0027\n"))
+		}
+		started := func(name string) string {
+			return "it was started before " + h.path(name) + " was changed: run configure"
+		}
+		for name, test := range map[string]struct {
+			place string
+			put   func(t *testing.T, name string)
+			then  string // what check says when systemd has read it
+		}{
+			"a drop-in in a new folder":       {"run/systemd/vault.service.d/more.conf", file, started("run/systemd/vault.service.d/more.conf")},
+			"a drop-in for every service":     {"run/systemd/service.d/more.conf", file, started("run/systemd/service.d/more.conf")},
+			"a unit file that comes first":    {"etc/systemd/vault.service", file, started("etc/systemd/vault.service")},
+			"a unit that is switched off":     {"etc/systemd/vault.service", link("/dev/null"), ""},
+			"another name":                    {"etc/systemd/the-store.service", link("vault.service"), ""},
+			"another name with its full path": {"etc/systemd/the-store.service", link(h.path(unitFile)), ""},
+		} {
+			t.Run(name, func(t *testing.T) {
+				if err := os.MkdirAll(filepath.Dir(h.path(test.place)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				test.put(t, test.place)
+				h.run(t, "check").requireFailure(t, "[fail] "+running+unread(h.path(test.place)))
+				h.systemctl(t, "daemon-reload")
+				if test.then != "" {
+					h.run(t, "check").requireFailure(t, "[fail] "+running+test.then)
+				}
+				if err := os.RemoveAll(h.path(test.place)); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.RemoveAll(h.path("run/systemd")); err != nil {
+					t.Fatal(err)
+				}
+				h.systemctl(t, "daemon-reload")
+				h.run(t, "check").requireGood(t)
+			})
+		}
+
+		h.write(t, otherDropin, []byte("[Service]\nUMask=0027\n"))
+		h.systemctl(t, "daemon-reload")
+		h.configure(t).requireGood(t)
+		for _, name := range []string{otherDropin, unitFile} {
+			t.Run("a change with the old time in "+filepath.Base(name), func(t *testing.T) {
+				before, err := os.Stat(h.path(name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.write(t, name, h.read(t, name))
+				if err := os.Chtimes(h.path(name), before.ModTime(), before.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+				h.run(t, "check").requireFailure(t, "[fail] "+running+unread(h.path(name)))
+				h.systemctl(t, "daemon-reload")
+				h.run(t, "check").requireFailure(t, "[fail] "+running+started(name))
+				h.configure(t).requireGood(t)
+			})
+		}
+
+		t.Run("files that change nothing for Vault", func(t *testing.T) {
+			for _, name := range []string{
+				"run/systemd/vault.service.d/" + filepath.Base(dropin), "run/systemd/vault.service.d/" + filepath.Base(otherDropin), // others come first
+				"run/systemd/vault.service.d/read.me", "run/systemd/vault.service.wants/es.service", "run/systemd/es.service", "systemd/es.service.d/more.conf", unitFile + ".old",
+			} {
+				if err := os.MkdirAll(filepath.Dir(h.path(name)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				file(t, name)
+			}
+			link("es.service")(t, "run/systemd/ags.service")
+			link("vault.service")(t, "run/systemd/vault.socket")
+			h.run(t, "check").requireGood(t)
+			for _, name := range []string{"run/systemd", "systemd/es.service.d", unitFile + ".old", otherDropin} {
+				if err := os.RemoveAll(h.path(name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.systemctl(t, "daemon-reload")
+			h.configure(t).requireGood(t)
+		})
 	})
 
 	t.Run("files of the unit that others can change", func(t *testing.T) {
@@ -2072,7 +2237,7 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		h.run(t, "check").requireGood(t)
+		h.configure(t).requireGood(t) // Vault was started before these changes
 		// configure puts the script's own right.
 		openToOthers(t, h.path(dropin))
 		h.run(t, "check").requireFailure(t, "[fail] Vault's configuration is as this script writes it: ")
@@ -2093,13 +2258,13 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 		h.systemctl(t, "daemon-reload")
 	}
 	t.Run("one more argument that no file says any more", func(t *testing.T) {
-		unit := h.unit(t)
-		unit["exec"] = command + " -log-level=trace"
-		h.writeUnit(t, unit)
-		h.run(t, "check").requireFailure(t, running+"vault.service has other settings: run configure")
+		own := h.read(t, dropin)
+		h.write(t, dropin, bytes.Replace(own, []byte(command), []byte(command+" -log-level=trace"), 1))
+		// systemd has not read it when unseal starts.
 		h.run(t, "unseal").requireFailure(t, "vault setup: vault.service starts a Vault with another configuration: run this script's action configure")
-		h.systemctl(t, "daemon-reload")
-		h.run(t, "check").requireGood(t)
+		h.write(t, dropin, own)
+		h.run(t, "check").requireFailure(t, running+"vault.service has other settings: run configure")
+		h.configure(t).requireGood(t)
 	})
 	t.Run("a Vault that was started with another command", func(t *testing.T) {
 		startAs(t, command+" -log-level=trace")
@@ -2643,6 +2808,37 @@ func TestVaultSetupChecksOwnersAsRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	give("var/vault/data-1", vaultUID, vaultGID)
+	if err := os.Mkdir(filepath.Join(data, "raft"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.write(t, "var/vault/data-1/raft/raft.db", nil)
+	give("var/vault/data-1/raft", vaultUID, vaultGID)
+	give("var/vault/data-1/raft/raft.db", other, vaultGID)
+	h.run(t, "check").requireFailure(t, "[fail] Vault's data is for its user only: "+data+"/raft/raft.db was not made by Vault")
+	give("var/vault/data-1/raft/raft.db", vaultUID, 0)
+	if run := h.run(t, "check"); !strings.Contains(run.output, "[ok] Vault's data is for its user only\n") {
+		t.Fatalf("Vault's own files are not good:\n%s", run.output)
+	}
+	// What somebody else made to start together with Vault.
+	together := h.path("run/systemd/vault.service.wants/more.service")
+	if err := os.MkdirAll(filepath.Dir(together), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../../systemd/more.service", together); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Lchown(together, other, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"check", "init", "configure", "unseal"} {
+		h.run(t, action).requireFailure(t, together+" starts something together with vault.service, and does not belong to root. Look what it is for, and remove it")
+	}
+	if err := os.Lchown(together, 0, other); err != nil {
+		t.Fatal(err)
+	}
+	if run := h.run(t, "check"); strings.Contains(run.output, together) {
+		t.Errorf("check names a link of root's:\n%s", run.output)
+	}
 	group := h.fileGroup(t, "etc/vault/server-key.pem")
 	if run := h.run(t, "check"); !strings.Contains(run.output, "[ok] Vault's certificate\n") {
 		t.Fatalf("the certificate is not good to begin with:\n%s", run.output)
