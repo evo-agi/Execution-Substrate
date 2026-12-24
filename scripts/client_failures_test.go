@@ -100,6 +100,7 @@ func TestAdmissionPolicyRefusalsGetTheirOwnCategory(t *testing.T) {
 		// about the request's artifact; an unavailable registry is readiness.
 		{"publish", "409", "artifact_fact_conflict", inputCategory},
 		{"publish", "503", "artifact_registry_unavailable", readinessCategory},
+		{"publish", "503", "secret_store_unavailable", readinessCategory},
 		// A request or payload larger than AGS, ARS or ES reads or stores
 		// (413 request_too_large) is about the request; the 4xx fallback
 		// files it so.

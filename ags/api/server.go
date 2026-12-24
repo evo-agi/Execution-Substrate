@@ -69,7 +69,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			},
 			Readiness: HealthReadiness{
 				ServerStarted: label(started, "started", "not_started"),
-				Signer:        label(snapshot.SignerReady, "initialized", "missing"),
+				Signer:        label(snapshot.SignerReady, "ready", "unavailable"),
 			},
 		},
 	})

@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"execution-substrate/internal/pathtrust"
 	"execution-substrate/internal/secretstore"
 	"execution-substrate/internal/secretstore/vault"
 )
@@ -68,6 +69,16 @@ func (c Config) Validate() error {
 		return fmt.Errorf("secret_store.timeout_seconds must be between 1 and %d", maxTimeoutSeconds)
 	}
 	return nil
+}
+
+// TrustedPaths are the files that c names, which a service holds to the
+// parent-folder rule with its others before it opens any (internal/pathtrust).
+func (c Config) TrustedPaths() []pathtrust.Path {
+	return []pathtrust.Path{
+		{Name: "secret_store.root_ca_file", Value: c.RootCAFile},
+		{Name: "secret_store.client_cert_file", Value: c.ClientCertFile},
+		{Name: "secret_store.client_key_file", Value: c.ClientKeyFile},
+	}
 }
 
 // Open reads the files that the configuration names and returns the store.

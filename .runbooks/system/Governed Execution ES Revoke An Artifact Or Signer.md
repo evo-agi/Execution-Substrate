@@ -494,7 +494,7 @@ except json.JSONDecodeError as exc:
 if not isinstance(doc, dict):
     sys.exit("the file is not a JSON object")
 # EGS reads a field whose name differs from one it knows only in letter case as that field.
-for name in sorted(set(doc) - {"http", "tls", "security", "signer", "runtime_trust", "publication"}):
+for name in sorted(set(doc) - {"http", "tls", "security", "signer", "secret_store", "runtime_trust", "publication"}):
     print("unknown field:", name)
 publication = doc.get("publication")
 if isinstance(publication, dict):

@@ -131,11 +131,12 @@ func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 			BootstrapIssuerCommonName: fixture.bootstrapCACN,
 		},
 		Signer: egsconfig.SignerConfig{
-			Algorithm:     "ed25519",
-			KeyID:         fixture.egsKeyID,
-			PrivateKeyHex: fixture.egsPrivateKeyHex,
-			PublicKeyHex:  fixture.egsPublicKeyHex,
+			Algorithm:    "ed25519",
+			KeyID:        fixture.egsKeyID,
+			KeyName:      "egs-signing-1",
+			PublicKeyHex: fixture.egsPublicKeyHex,
 		},
+		SecretStore: fixture.egsStore.Config(),
 		RuntimeTrust: egscontract.RuntimeTrustPolicy{
 			SignerPolicy: egscontract.SignerPolicy{
 				AllowedSigners: []string{fixture.agsKeyID},
@@ -181,11 +182,12 @@ func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 			},
 		},
 		Signer: agsconfig.SignerConfig{
-			Algorithm:     "ed25519",
-			KeyID:         fixture.agsKeyID,
-			PrivateKeyHex: fixture.agsPrivateKeyHex,
-			PublicKeyHex:  fixture.agsPublicKeyHex,
+			Algorithm:    "ed25519",
+			KeyID:        fixture.agsKeyID,
+			KeyName:      "ags-signing-1",
+			PublicKeyHex: fixture.agsPublicKeyHex,
 		},
+		SecretStore: fixture.agsStore.Config(),
 	}
 
 	// Bring-up starts this Nomad from NOMAD_CONFIG, with the TLS material

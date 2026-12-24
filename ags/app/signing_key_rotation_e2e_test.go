@@ -254,10 +254,11 @@ func newRotationE2EHost(t *testing.T) *rotationE2EHost {
 	}, 0o640)
 	arsURL := fmt.Sprintf("https://127.0.0.1:%d", h.ports["ars"])
 	h.writeJSON(h.config("egs"), egsconfig.Config{
-		HTTP:     egsconfig.HTTPConfig{BindAddress: "127.0.0.1", Port: h.ports["egs"], ReadTimeoutSeconds: 5, WriteTimeoutSeconds: 5, ShutdownTimeoutSeconds: 5},
-		TLS:      egsconfig.TLSConfig{CertFile: fixture.egsServerCertPath, KeyFile: fixture.egsServerKeyPath, ClientCAFile: fixture.clientCAPath},
-		Security: egsconfig.SecurityConfig{BootstrapIssuerCommonName: fixture.bootstrapCACN},
-		Signer:   egsconfig.SignerConfig{Algorithm: "ed25519", KeyID: fixture.egsKeyID, PrivateKeyHex: fixture.egsPrivateKeyHex[:64], PublicKeyHex: fixture.egsPublicKeyHex},
+		HTTP:        egsconfig.HTTPConfig{BindAddress: "127.0.0.1", Port: h.ports["egs"], ReadTimeoutSeconds: 5, WriteTimeoutSeconds: 5, ShutdownTimeoutSeconds: 5},
+		TLS:         egsconfig.TLSConfig{CertFile: fixture.egsServerCertPath, KeyFile: fixture.egsServerKeyPath, ClientCAFile: fixture.clientCAPath},
+		Security:    egsconfig.SecurityConfig{BootstrapIssuerCommonName: fixture.bootstrapCACN},
+		Signer:      egsconfig.SignerConfig{Algorithm: "ed25519", KeyID: fixture.egsKeyID, KeyName: "egs-signing-1", PublicKeyHex: fixture.egsPublicKeyHex},
+		SecretStore: fixture.egsStore.Config(),
 		RuntimeTrust: egscontract.RuntimeTrustPolicy{
 			SignerPolicy:   egscontract.SignerPolicy{AllowedSigners: []string{fixture.agsKeyID}, RevokedSigners: []string{}},
 			ArtifactPolicy: egscontract.ArtifactPolicy{RevokedArtifacts: []string{}},
@@ -272,7 +273,8 @@ func newRotationE2EHost(t *testing.T) *rotationE2EHost {
 		Dependencies: agsconfig.DependenciesConfig{ArtifactRegistry: agsconfig.DependencyConfig{
 			BaseURL: arsURL, ServerName: fixture.arsServerName, ClientCertFile: fixture.agsClientCertPath,
 			ClientKeyFile: fixture.agsClientKeyPath, RootCAFile: fixture.runtimeCAPath, TimeoutSeconds: 5}},
-		Signer: agsconfig.SignerConfig{Algorithm: "ed25519", KeyID: fixture.agsKeyID, PrivateKeyHex: fixture.agsPrivateKeyHex[:64], PublicKeyHex: fixture.agsPublicKeyHex},
+		Signer:      agsconfig.SignerConfig{Algorithm: "ed25519", KeyID: fixture.agsKeyID, KeyName: "ags-signing-1", PublicKeyHex: fixture.agsPublicKeyHex},
+		SecretStore: fixture.agsStore.Config(),
 	}, 0o640)
 	agsVerifier := esconfig.SignerVerifierConfig{Algorithm: "ed25519", KeyID: fixture.agsKeyID, PublicKeyHex: fixture.agsPublicKeyHex}
 	dependency := func(baseURL, serverName string) esconfig.DependencyConfig {

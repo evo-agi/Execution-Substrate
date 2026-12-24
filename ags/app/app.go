@@ -79,11 +79,12 @@ func (a *App) Addr() string {
 }
 
 func (a *App) Start(ctx context.Context) (string, error) {
-	_ = ctx
-
 	tlsConfig, err := a.loadTLSConfig()
 	if err != nil {
 		return "", err
+	}
+	if err := a.service.CheckSigner(ctx); err != nil {
+		return "", fmt.Errorf("check the signing key: %w", err)
 	}
 
 	listener, err := net.Listen("tcp", a.httpServer.Addr)

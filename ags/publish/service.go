@@ -26,12 +26,14 @@ import (
 	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/observability"
+	"execution-substrate/internal/secretstore"
 )
 
 const (
 	codeInvalidRequest   = "invalid_request"
 	codePublishFailed    = "publish_failed"
 	codeDependencyError  = "artifact_registry_unavailable"
+	codeStoreUnavailable = "secret_store_unavailable"
 	codePublishForbidden = "publish_forbidden"
 	codeArtifactConflict = "artifact_fact_conflict"
 	codeRequestTooLarge  = "request_too_large"
@@ -99,7 +101,15 @@ func NewService(cfg config.Config) (*Service, error) {
 		return nil, fmt.Errorf("build artifact registry client: %w", err)
 	}
 
-	signer, err := sign.NewEd25519Signer(cfg.Signer.KeyID, cfg.Signer.PrivateKeyHex, cfg.Signer.PublicKeyHex)
+	publicKey, err := cfg.Signer.PublicKey()
+	if err != nil {
+		return nil, err
+	}
+	store, err := cfg.SecretStore.Open(builderServiceName)
+	if err != nil {
+		return nil, err
+	}
+	signer, err := sign.NewStoreSigner(store, strings.TrimSpace(cfg.Signer.KeyID), cfg.Signer.KeyName, publicKey)
 	if err != nil {
 		return nil, err
 	}
@@ -111,10 +121,18 @@ func NewService(cfg config.Config) (*Service, error) {
 	}, nil
 }
 
+// CheckSigner shows that the secret store signs with the configured key. AGS
+// does not listen before it has.
+func (s *Service) CheckSigner(ctx context.Context) error {
+	return s.signer.Check(ctx)
+}
+
+// Health asks both things that a publish needs: the artifact registry, and the
+// secret store for a signature.
 func (s *Service) Health(ctx context.Context) HealthSnapshot {
 	return HealthSnapshot{
 		ArtifactRegistryHealthy: s.arsClient.checkReady(ctx),
-		SignerReady:             s.signer != nil,
+		SignerReady:             s.signer.Check(ctx) == nil,
 	}
 }
 
@@ -148,7 +166,11 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 		OutputID:             strings.TrimSpace(req.Admission.Derivation.OutputID),
 	}
 
-	artifactEvidence, err := s.buildArtifactEvidence(identity, manifest, metadata, req, validation.invoker)
+	artifactEvidence, err := s.buildArtifactEvidence(ctx, identity, manifest, metadata, req, validation.invoker)
+	var unsigned *signingError
+	if errors.As(err, &unsigned) {
+		return PublishResult{}, signingFailed(ctx, unsigned.err)
+	}
 	if err != nil {
 		return PublishResult{}, &Error{Status: http.StatusInternalServerError, Code: codePublishFailed, Message: err.Error()}
 	}
@@ -367,6 +389,39 @@ func registryUnavailable(ctx context.Context, err error) *Error {
 	return &Error{Status: http.StatusServiceUnavailable, Code: codeDependencyError, Message: message}
 }
 
+// signingError is a signature that the secret store did not give.
+type signingError struct{ err error }
+
+func (e *signingError) Error() string { return e.err.Error() }
+
+// signingFailed is the publish error for evidence that AGS could not seal. AGS
+// has uploaded nothing then. Its message says whether another try can work,
+// and nothing about the store: the reason goes into AGS's log, as one
+// signing_failure event with the inbound request's trace ID.
+func signingFailed(ctx context.Context, err error) *Error {
+	event := signingFailureEvent{Event: "signing_failure", Service: builderServiceName, Dependency: "secret-store", Error: err.Error()}
+	if trace, ok := observability.TraceContextFromContext(ctx); ok {
+		event.TraceID, event.RequestID = trace.TraceID, trace.RequestID
+	}
+	if line, marshalErr := json.Marshal(event); marshalErr == nil {
+		log.Print(string(line))
+	}
+	if errors.Is(err, secretstore.ErrUnavailable) {
+		return &Error{Status: http.StatusServiceUnavailable, Code: codeStoreUnavailable, Message: "AGS got no signature, because the secret store is not available; publish again once it is"}
+	}
+	return &Error{Status: http.StatusInternalServerError, Code: codePublishFailed, Message: "AGS cannot sign the artifact evidence; its operator finds the reason in the signing_failure line of AGS's log"}
+}
+
+// signingFailureEvent is the log line signingFailed writes.
+type signingFailureEvent struct {
+	Event      string `json:"event"`
+	TraceID    string `json:"trace_id,omitempty"`
+	RequestID  string `json:"request_id,omitempty"`
+	Service    string `json:"service"`
+	Dependency string `json:"dependency"`
+	Error      string `json:"error"`
+}
+
 // maxLogFieldBytes bounds each free-text field of registryFailureEvent.
 const maxLogFieldBytes = 512
 
@@ -397,6 +452,7 @@ type registryFailureEvent struct {
 }
 
 func (s *Service) buildArtifactEvidence(
+	ctx context.Context,
 	identity evidence.ArtifactIdentity,
 	manifest Manifest,
 	metadata DerivationMetadata,
@@ -450,9 +506,9 @@ func (s *Service) buildArtifactEvidence(
 	if err != nil {
 		return evidence.ArtifactEvidence{}, err
 	}
-	signature, err := s.signer.SignDetached(signed)
+	signature, err := s.signer.SignDetached(ctx, signed)
 	if err != nil {
-		return evidence.ArtifactEvidence{}, err
+		return evidence.ArtifactEvidence{}, &signingError{err}
 	}
 	record.Seal = evidence.NewSeal(canonical, s.signer.KeyID(), s.signer.Algorithm(), signature)
 	return record, nil

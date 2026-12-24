@@ -1,10 +1,14 @@
 package api_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"net/http"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -12,6 +16,7 @@ import (
 	"execution-substrate/egs/contract"
 	"execution-substrate/egs/sign"
 	"execution-substrate/internal/callerauth/callerauthtest"
+	"execution-substrate/internal/secretstore"
 )
 
 // The v1 trust model route signs the configured trust lists in normalized
@@ -48,26 +53,6 @@ func TestEGSTrustModelSignsTheNormalizedConfigurationAndAnswersTheResult(t *test
 	}
 	if signer.count() != 1 || !reflect.DeepEqual(signer.lastTrust, trust.Normalized()) {
 		t.Fatalf("signer saw trust %+v in %d call(s), want %+v", signer.lastTrust, signer.count(), trust.Normalized())
-	}
-}
-
-// A v1 signing failure is a 500 with the failure message, not a signed answer.
-func TestEGSTrustModelAnswersSignerFailure(t *testing.T) {
-	signer := &countingSigner{signErr: errors.New("synthetic signer failure")}
-	server := api.NewServer(contract.RuntimeTrustPolicy{}, contract.PublicationMetadata{}, signer, testBootstrapIssuer, func() bool { return true })
-	state := callerauthtest.State(callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer, callerauthtest.SPIFFEID("service/execution")))
-	response := callerauthtest.Serve(t, server.Handler(), http.MethodGet, "/v1/trust-model", "", state)
-
-	var got api.ErrorResponse
-	if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil {
-		t.Fatalf("answer %q: %v", response.Body.String(), err)
-	}
-	want := api.ErrorResponse{Error: "failed to sign trust model"}
-	if response.Code != http.StatusInternalServerError || got != want || signer.count() != 1 {
-		t.Fatalf("signer failure answered %d %+v with %d signer call(s), want 500 %+v", response.Code, got, signer.count(), want)
-	}
-	if wantBody := "{\"error\":\"failed to sign trust model\"}\n"; response.Body.String() != wantBody {
-		t.Fatalf("signer failure body %q, want %q", response.Body.String(), wantBody)
 	}
 }
 
@@ -116,19 +101,38 @@ func TestEGSNoncedTrustModelSignsTheRequestAndAnswersTheResult(t *testing.T) {
 	}
 }
 
-// A v2 signing failure is a 500 with the failure message, not a signed answer.
-func TestEGSNoncedTrustModelAnswersSignerFailure(t *testing.T) {
-	signer := &countingSigner{noncedErr: errors.New("synthetic signer failure")}
-	server := api.NewServer(contract.RuntimeTrustPolicy{}, contract.PublicationMetadata{UpdateRevision: 1}, signer, testBootstrapIssuer, func() bool { return true })
+// Without a signature neither route answers a trust model. The caller learns
+// whether another try can work, and the reason goes into EGS's log only.
+func TestEGSTrustModelRoutesWithoutASignature(t *testing.T) {
 	state := callerauthtest.State(callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer, callerauthtest.SPIFFEID("service/execution")))
-	response := callerauthtest.Serve(t, server.Handler(), http.MethodGet, contract.NoncedTrustModelPath+"?nonce="+testNonce, "", state)
-
-	var got api.ErrorResponse
-	if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil {
-		t.Fatalf("answer %q: %v", response.Body.String(), err)
-	}
-	want := api.ErrorResponse{Error: "failed to sign trust model"}
-	if response.Code != http.StatusInternalServerError || got != want || signer.count() != 1 {
-		t.Fatalf("signer failure answered %d %+v with %d signer call(s), want 500 %+v", response.Code, got, signer.count(), want)
+	const (
+		away    = `{"error":"EGS got no signature, because the secret store is not available; ask again once it is"}` + "\n"
+		refused = `{"error":"EGS cannot sign the trust model; its operator finds the reason in the signing_failure line of EGS's log"}` + "\n"
+	)
+	for _, target := range []string{"/v1/trust-model", contract.NoncedTrustModelPath + "?nonce=" + testNonce} {
+		for _, tc := range []struct {
+			err    error
+			status int
+			body   string
+		}{
+			{fmt.Errorf("%w: it is sealed", secretstore.ErrUnavailable), http.StatusServiceUnavailable, away},
+			{fmt.Errorf("%w: role egs", secretstore.ErrRefused), http.StatusInternalServerError, refused},
+			{errors.New("does not verify"), http.StatusInternalServerError, refused},
+		} {
+			var logged bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&logged)
+			signer := &countingSigner{signErr: tc.err, noncedErr: tc.err}
+			server := api.NewServer(contract.RuntimeTrustPolicy{}, contract.PublicationMetadata{UpdateRevision: 1}, signer, testBootstrapIssuer, func() bool { return true })
+			response := callerauthtest.Serve(t, server.Handler(), http.MethodGet, target, "", state)
+			log.SetOutput(previous)
+			if response.Code != tc.status || response.Body.String() != tc.body || signer.count() != 1 {
+				t.Errorf("%s, %v: %d %q after %d signer call(s), want %d %q", target, tc.err, response.Code, response.Body.String(), signer.count(), tc.status, tc.body)
+			}
+			line := regexp.MustCompile(`\{"event":"signing_failure","trace_id":"[0-9a-f]{32}","request_id":"[0-9a-f]{16}","service":"execution-governance","dependency":"secret-store","error":"` + tc.err.Error() + `"\}`)
+			if len(line.FindAllString(logged.String(), -1)) != 1 {
+				t.Errorf("%s, %v: EGS logged %q, want one line %s", target, tc.err, logged.String(), line)
+			}
+		}
 	}
 }

@@ -42,6 +42,7 @@ import (
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/contracts/runtimeconfig"
+	"execution-substrate/internal/secretstore/secretstoretest"
 )
 
 const (
@@ -639,11 +640,12 @@ func startDependencyStackWithTrust(t *testing.T, allowedPrefixes []string, names
 			BootstrapIssuerCommonName: fixture.bootstrapCACN,
 		},
 		Signer: egsconfig.SignerConfig{
-			Algorithm:     "ed25519",
-			KeyID:         fixture.egsKeyID,
-			PrivateKeyHex: fixture.egsPrivateKeyHex,
-			PublicKeyHex:  fixture.egsPublicKeyHex,
+			Algorithm:    "ed25519",
+			KeyID:        fixture.egsKeyID,
+			KeyName:      "egs-signing-1",
+			PublicKeyHex: fixture.egsPublicKeyHex,
 		},
+		SecretStore: fixture.egsStore.Config(),
 		RuntimeTrust: egscontract.RuntimeTrustPolicy{
 			SignerPolicy: egscontract.SignerPolicy{
 				AllowedSigners: []string{fixture.agsKeyID},
@@ -696,11 +698,12 @@ func startDependencyStackWithTrust(t *testing.T, allowedPrefixes []string, names
 			},
 		},
 		Signer: agsconfig.SignerConfig{
-			Algorithm:     "ed25519",
-			KeyID:         fixture.agsKeyID,
-			PrivateKeyHex: fixture.agsPrivateKeyHex,
-			PublicKeyHex:  fixture.agsPublicKeyHex,
+			Algorithm:    "ed25519",
+			KeyID:        fixture.agsKeyID,
+			KeyName:      "ags-signing-1",
+			PublicKeyHex: fixture.agsPublicKeyHex,
 		},
+		SecretStore: fixture.agsStore.Config(),
 	}
 	if namespaceIssuers != nil {
 		agsCfg.Security.NamespaceIssuers = namespaceIssuers(fixture)
@@ -1271,16 +1274,24 @@ type tlsFixture struct {
 	agsClientCertPath       string
 	agsClientKeyPath        string
 
-	egsKeyID         string
-	egsPublicKeyHex  string
-	egsPrivateKeyHex string
+	egsKeyID        string
+	egsPublicKeyHex string
+	egsStore        *secretstoretest.Server
 
-	agsKeyID         string
-	agsPublicKeyHex  string
-	agsPrivateKey    ed25519.PrivateKey
-	agsPrivateKeyHex string
+	agsKeyID        string
+	agsPublicKeyHex string
+	agsPrivateKey   ed25519.PrivateKey
+	agsStore        *secretstoretest.Server
 
 	bootstrapCACN string
+}
+
+// storeWithKey starts the secret store of a service that signs with key.
+func storeWithKey(t *testing.T, service string, key ed25519.PrivateKey) *secretstoretest.Server {
+	t.Helper()
+	store := secretstoretest.NewServer(t, service)
+	store.Memory.PutSigningKey(service+"-signing-1", key)
+	return store
 }
 
 func newTLSFixture(t *testing.T) *tlsFixture {
@@ -1352,11 +1363,11 @@ func newTLSFixture(t *testing.T) *tlsFixture {
 		agsClientKeyPath:        agsClientKeyPath,
 		egsKeyID:                "egs-trust-model-signer",
 		egsPublicKeyHex:         hex.EncodeToString(egsPublicKey),
-		egsPrivateKeyHex:        hex.EncodeToString(egsPrivateKey),
+		egsStore:                storeWithKey(t, "egs", egsPrivateKey),
 		agsKeyID:                "ags-artifact-fact-signer",
 		agsPublicKeyHex:         hex.EncodeToString(agsPublicKey),
 		agsPrivateKey:           agsPrivateKey,
-		agsPrivateKeyHex:        hex.EncodeToString(agsPrivateKey),
+		agsStore:                storeWithKey(t, "ags", agsPrivateKey),
 		bootstrapCACN:           "bootstrap-ca",
 	}
 }

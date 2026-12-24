@@ -3,9 +3,7 @@ package publish
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -15,7 +13,6 @@ import (
 	"strings"
 	"testing"
 
-	"execution-substrate/ags/sign"
 	"execution-substrate/internal/contracts/evidence"
 )
 
@@ -23,14 +20,7 @@ import (
 // interface and returns the uploaded evidence and manifest bytes.
 func publishRuntimeInterface(t *testing.T, runtime RuntimeInterface) (ed25519.PublicKey, []byte, []byte) {
 	t.Helper()
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := sign.NewEd25519Signer("ags-artifact-fact-signer", hex.EncodeToString(privateKey), hex.EncodeToString(publicKey))
-	if err != nil {
-		t.Fatal(err)
-	}
+	publicKey, signer := newTestSigner(t, "ags-artifact-fact-signer")
 	uploaded := map[string][]byte{}
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v1/blobs/") {

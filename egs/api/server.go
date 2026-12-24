@@ -1,6 +1,9 @@
 package api
 
 import (
+	"encoding/json"
+	"errors"
+	"log"
 	"net/http"
 	"strings"
 
@@ -9,9 +12,11 @@ import (
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/httpx"
 	"execution-substrate/internal/observability"
+	"execution-substrate/internal/secretstore"
 )
 
-const serviceName = "execution-governance"
+// ServiceName is what the log lines and GET /health call EGS.
+const ServiceName = "execution-governance"
 
 type Server struct {
 	runtimeTrust contract.RuntimeTrustPolicy
@@ -42,17 +47,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /v1/trust-model", s.handleTrustModel)
 	mux.HandleFunc("GET /v2/trust-model", s.handleNoncedTrustModel)
-	return observability.WrapHandler(serviceName, mux)
+	return observability.WrapHandler(ServiceName, mux)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	_ = r
-
 	started := false
 	if s.isStarted != nil {
 		started = s.isStarted()
 	}
-	signerReady := s.signer != nil
+	signerReady := s.signer.Check(r.Context()) == nil
 	trustModelReady := s.runtimeTrust.Validate() == nil
 	ready := started && signerReady && trustModelReady
 
@@ -64,10 +67,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, HealthResponse{
 		Status:  status,
 		Ready:   ready,
-		Service: serviceName,
+		Service: ServiceName,
 		AdditionalProperties: HealthAdditionalProperties{
 			Readiness: HealthReadiness{
-				Signer:     readinessLabel(signerReady, "initialized", "missing"),
+				Signer:     readinessLabel(signerReady, "ready", "unavailable"),
 				TrustModel: readinessLabel(trustModelReady, "loaded", "missing"),
 			},
 		},
@@ -84,11 +87,9 @@ func (s *Server) handleTrustModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := s.signer.Sign(s.runtimeTrust)
+	result, err := s.signer.Sign(r.Context(), s.runtimeTrust)
 	if err != nil {
-		httpx.WriteJSON(w, http.StatusInternalServerError, ErrorResponse{
-			Error: "failed to sign trust model",
-		})
+		signingFailed(w, r, err)
 		return
 	}
 
@@ -121,16 +122,14 @@ func (s *Server) handleNoncedTrustModel(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
-	result, err := s.signer.SignNoncedTrustModel(contract.NoncedTrustModel{
+	result, err := s.signer.SignNoncedTrustModel(r.Context(), contract.NoncedTrustModel{
 		Format:       contract.NoncedTrustModelFormat,
 		Nonce:        nonce,
 		RuntimeTrust: s.runtimeTrust,
 		Sequence:     int64(s.publication.UpdateRevision),
 	})
 	if err != nil {
-		httpx.WriteJSON(w, http.StatusInternalServerError, ErrorResponse{
-			Error: "failed to sign trust model",
-		})
+		signingFailed(w, r, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, SignedNoncedTrustModelResponse{
@@ -139,6 +138,39 @@ func (s *Server) handleNoncedTrustModel(w http.ResponseWriter, r *http.Request) 
 		KeyID:      result.KeyID,
 		Signature:  result.Signature,
 	})
+}
+
+// signingFailed answers a request for a trust model that EGS could not sign.
+// The answer says whether another try can work, and nothing about the secret
+// store: the reason goes into EGS's log, as one signing_failure event with
+// the request's trace ID.
+func signingFailed(w http.ResponseWriter, r *http.Request, err error) {
+	event := signingFailureEvent{Event: "signing_failure", Service: ServiceName, Dependency: "secret-store", Error: err.Error()}
+	if trace, ok := observability.TraceContextFromContext(r.Context()); ok {
+		event.TraceID, event.RequestID = trace.TraceID, trace.RequestID
+	}
+	if line, marshalErr := json.Marshal(event); marshalErr == nil {
+		log.Print(string(line))
+	}
+	if errors.Is(err, secretstore.ErrUnavailable) {
+		httpx.WriteJSON(w, http.StatusServiceUnavailable, ErrorResponse{
+			Error: "EGS got no signature, because the secret store is not available; ask again once it is",
+		})
+		return
+	}
+	httpx.WriteJSON(w, http.StatusInternalServerError, ErrorResponse{
+		Error: "EGS cannot sign the trust model; its operator finds the reason in the signing_failure line of EGS's log",
+	})
+}
+
+// signingFailureEvent is the log line signingFailed writes.
+type signingFailureEvent struct {
+	Event      string `json:"event"`
+	TraceID    string `json:"trace_id,omitempty"`
+	RequestID  string `json:"request_id,omitempty"`
+	Service    string `json:"service"`
+	Dependency string `json:"dependency"`
+	Error      string `json:"error"`
 }
 
 // noncedTrustModelNonce returns the request's nonce when the raw query is

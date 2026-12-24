@@ -2,17 +2,13 @@ package publish
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 
-	"execution-substrate/ags/sign"
 	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/internal/contracts/evidence"
 )
@@ -49,14 +45,7 @@ func publishAgainstRegistry(t *testing.T, blobStatus int, registerStatus int, re
 
 func publishToRegistryURL(t *testing.T, registryURL string, client *http.Client) (*Error, string) {
 	t.Helper()
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := sign.NewEd25519Signer("ags-artifact-fact-signer", hex.EncodeToString(privateKey), hex.EncodeToString(publicKey))
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, signer := newTestSigner(t, "ags-artifact-fact-signer")
 	baseURL, err := url.Parse(registryURL)
 	if err != nil {
 		t.Fatal(err)
