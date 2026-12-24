@@ -7786,11 +7786,13 @@ runs still use SPIRE.
 What needs or starts a service it learns from systemd. With `--apply`, `off`
 and `on` first have systemd read every unit file again, because the commands
 that stop and start the services do that too. A plan does not, so it can miss
-what a changed file says. systemd knows the units it has loaded. So `off`
-misses a stopped unit that nothing has loaded yet. It also takes a target that
-wants a service for the usual start at boot: a target whose own file says so
-starts SPIRE again at the next boot, and `status` then reports a fault. A
-script that `es.service` starts, and that waits for SPIRE itself, is not seen.
+what a changed file says. Reading alone can stop ES or Vault, when a changed
+file ties it to a service that is off: `off` and `on` then say so and go no
+further. systemd knows the units it has loaded. So `off` misses a stopped unit
+that nothing has loaded yet. It also takes a target that wants a service for
+the usual start at boot: a target whose own file says so starts SPIRE again at
+the next boot, and `status` then reports a fault. A script that `es.service`
+starts, and that waits for SPIRE itself, is not seen.
 
 `off --apply` then:
 
@@ -7801,8 +7803,9 @@ script that `es.service` starts, and that waits for SPIRE itself, is not seen.
    the dependencies of `es.service` differently, it puts the files back and
    stops.
 2. Stops and disables the timer, the agent and the server, in that order.
-3. Checks that ES and Vault kept running, each with the same main process, and
-   that SPIRE is switched off as defined above. Anything else is a failure.
+3. Waits until systemd has no job left for ES and Vault, then checks that both
+   kept running, each with the same main process, and that SPIRE is switched
+   off as defined above. Anything else is a failure.
 
 `on` refuses when a running unit and one of the services exclude each other
 (`Conflicts=`), because starting the one would stop the other. `on --apply`
@@ -7812,12 +7815,12 @@ closes the first socket file it sees to other accounts, so the new one would
 stay open. An agent's socket that other accounts can open is a failure of `on`,
 and a fault in `status`. An agent whose identity expired in the meantime gets a
 new one, as `remote_alpha_spire_agent.sh recover --apply` gives it. Like `off`,
-it checks at the end that ES and Vault kept running, because a third unit can
-stop them too. `es.service` does not get its dependency back, because current
-ES does not need these services. After a rollback to an ES that does, put its
-old unit file back by hand from the folder that `off` named, and have systemd
-read it (`systemctl daemon-reload`). Without that dependency ES can start
-before the agent, and its runs fail until the agent is up.
+it waits and checks at the end that ES and Vault kept running, because a third
+unit can stop them too. `es.service` does not get its dependency back, because
+current ES does not need these services. After a rollback to an ES that does,
+put its old unit file back by hand from the folder that `off` named, and have
+systemd read it (`systemctl daemon-reload`). Without that dependency ES can
+start before the agent, and its runs fail until the agent is up.
 
 What the other host tools do while SPIRE is switched off:
 
