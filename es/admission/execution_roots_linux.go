@@ -60,18 +60,7 @@ func platformObserveExecutionRoots(staging *executionRootPlan, results *executio
 }
 
 func readStableLinuxMountInfo() ([]byte, error) {
-	first, err := readBoundedLinuxMountInfo()
-	if err != nil {
-		return nil, err
-	}
-	second, err := readBoundedLinuxMountInfo()
-	if err != nil {
-		return nil, err
-	}
-	if !bytes.Equal(first, second) {
-		return nil, fmt.Errorf("mountinfo changed during acquisition")
-	}
-	return first, nil
+	return readStableMountTable(readBoundedLinuxMountInfo, bytes.Equal, fmt.Errorf("mountinfo changed during acquisition"))
 }
 
 func readBoundedLinuxMountInfo() ([]byte, error) {
