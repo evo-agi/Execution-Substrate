@@ -71,11 +71,12 @@ These stay outside, because nothing could be read from the store without them:
 | not found | the service's folder holds no secret with this name |
 
 - An error never repeats what the store sent, or what sent something in its
-  place. It names the operation with its secret, key or role, and the HTTP
-  status if there was one. What the store knows about the failure is in the
-  store's own log.
+  place. It names the operation with its secret, key or role, and gives the HTTP
+  status where the words do not already say what the store answered. What the
+  store knows about the failure is in the store's own log.
 - When the caller gives up before the answer is there, the error says that. It
-  is of none of the three kinds, because it says nothing about the store.
+  is of none of the three kinds, because it says nothing about the store. A time
+  limit of the caller that runs out counts as "did not answer in time".
 
 **A service signs a short statement, not a document.** The statement says what
 kind of document it is about and holds the document's SHA-256. So the message
@@ -163,11 +164,12 @@ How the Vault client uses Vault, and so what the setup of Vault has to provide:
   the token it gets for that one call. It keeps no token. So a login costs one
   short exchange on a connection that stays open, and nothing has to be
   renewed.
-- **The client takes only batch tokens that live 60 seconds at most.** Vault
-  stores every other kind until it ends, by default for 32 days, so each call
-  would leave a token behind that still works. With any other kind of token the
-  call fails. The client cannot see the other two rules for tokens, so the
-  setup of Vault has to check those.
+- **The client takes only batch tokens that live 60 seconds at most, without the
+  policy `default`.** Vault stores every other kind until it ends, by default
+  for 32 days, so each call would leave a token behind that still works. And
+  Vault adds `default` to every token unless the role says not to. With any
+  other token the call fails. The client cannot see whether a token is taken
+  only from the host of the service, so the setup of Vault has to check that.
 - **An ended login certificate is a refused login.** The client looks at the
   dates itself, because Vault answers as if it had a fault of its own.
 - **Whoever has the unseal key can get at the signing keys.** Vault makes a root

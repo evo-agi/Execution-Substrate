@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"time"
 
 	"execution-substrate/internal/observability"
@@ -235,9 +236,10 @@ func (s *Store) callWithLogin(ctx context.Context, operation, method, path strin
 	}
 	var login struct {
 		Auth struct {
-			ClientToken   string `json:"client_token"`
-			TokenType     string `json:"token_type"`
-			LeaseDuration int    `json:"lease_duration"`
+			ClientToken   string   `json:"client_token"`
+			TokenType     string   `json:"token_type"`
+			LeaseDuration int      `json:"lease_duration"`
+			Policies      []string `json:"policies"`
 		} `json:"auth"`
 	}
 	loginOperation := fmt.Sprintf("log in as role %q", s.role)
@@ -259,6 +261,11 @@ func (s *Store) callWithLogin(ctx context.Context, operation, method, path strin
 	// each call would leave one there.
 	if login.Auth.TokenType != "batch" || login.Auth.LeaseDuration < 1 || login.Auth.LeaseDuration > maxTokenSeconds {
 		return 0, fmt.Errorf("Vault's role %q does not give out batch tokens that live 1 to %d seconds; run the Vault setup again", s.role, maxTokenSeconds)
+	}
+	// Vault adds this policy to every token unless the role says not to. It
+	// allows more than the service needs.
+	if slices.Contains(login.Auth.Policies, "default") {
+		return 0, fmt.Errorf("Vault's role %q gives out tokens with Vault's policy \"default\"; run the Vault setup again", s.role)
 	}
 	return s.call(ctx, operation, method, path, login.Auth.ClientToken, request, answer)
 }

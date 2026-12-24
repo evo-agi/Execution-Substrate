@@ -131,8 +131,8 @@ var secretStoreRules = []string{
 	"| unavailable | the store cannot be reached, is sealed, did not answer in time or has a fault of its own. The same call can work later |",
 	"| refused | the store knows the service and does not allow it this, or does not accept its login |",
 	"| not found | the service's folder holds no secret with this name |",
-	"- An error never repeats what the store sent, or what sent something in its place. It names the operation with its secret, key or role, and the HTTP status if there was one.",
-	"- When the caller gives up before the answer is there, the error says that. It is of none of the three kinds, because it says nothing about the store.",
+	"- An error never repeats what the store sent, or what sent something in its place. It names the operation with its secret, key or role, and gives the HTTP status where the words do not already say what the store answered.",
+	"- When the caller gives up before the answer is there, the error says that. It is of none of the three kinds, because it says nothing about the store. A time limit of the caller that runs out counts as \"did not answer in time\".",
 	"**A service signs a short statement, not a document.** The statement says what kind of document it is about and holds the document's SHA-256.",
 	"The statements of AGS and EGS are defined in the change that moves their keys into the store. Until then both sign whole documents with the keys in their configuration files.",
 	"A service does not call `Sign` itself. It uses the interface's signer, which is made for one key name and one public key. The signer returns a signature only when it verifies under that public key.",
@@ -157,7 +157,7 @@ var secretStoreRules = []string{
 	"| one policy for each role | `update` on `transit/sign/<key>` for each key the service signs with, and `read` on `secrets/data/<role>/*` if it reads secrets. Nothing else |",
 	"| listener | TLS 1.3 |",
 	"The client logs in with its certificate for every call and uses the token it gets for that one call. It keeps no token.",
-	"- **The client takes only batch tokens that live 60 seconds at most.** Vault stores every other kind until it ends, by default for 32 days, so each call would leave a token behind that still works. With any other kind of token the call fails. The client cannot see the other two rules for tokens, so the setup of Vault has to check those.",
+	"- **The client takes only batch tokens that live 60 seconds at most, without the policy `default`.** Vault stores every other kind until it ends, by default for 32 days, so each call would leave a token behind that still works. And Vault adds `default` to every token unless the role says not to. With any other token the call fails. The client cannot see whether a token is taken only from the host of the service, so the setup of Vault has to check that.",
 	"- **An ended login certificate is a refused login.** The client looks at the dates itself,",
 	"- **Whoever has the unseal key can get at the signing keys.** Vault makes a root token for them, and with one a key's export can be turned on. No service can do this: its policy lets it sign and nothing else.",
 	"- **The login certificate is made for this purpose only.** It is not the certificate a service shows other services.",
@@ -194,7 +194,7 @@ func TestSecretStoreDocsMatchTheCode(t *testing.T) {
 		assertContainsAll(t, secretStoreDoc, doc, heading+"\n\n"+class+"\n")
 	}
 	assertContainsAll(t, ".docs/system_overview/contracts.md", compactText(mustRead(t, ".docs/system_overview/contracts.md")),
-		"## 3C. Secret Store Contract `Bounded slice rule` The services reach the secrets that they do not keep themselves through one interface, `internal/secretstore`: read a secret by its name, and have a message signed by a key that never leaves the store. The store is Vault, and only `internal/secretstore/vault` knows that.",
+		"## 3C. Secret Store Contract `Bounded slice rule` The services reach the secrets that they do not keep themselves through one interface, `internal/secretstore`: read a secret by its name, and have a message signed by a key that no service can read. The store is Vault, and only `internal/secretstore/vault` knows that.",
 		"The contract is on its own page, [secret store](secret_store.md)",
 		"The secret store contract (section 3C) replaces that: the keys move into a store that signs. AGS and EGS do not use it yet.",
 	)
