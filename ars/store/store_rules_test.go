@@ -141,6 +141,9 @@ func TestStoreRulesEveryBlobOperationRefusesAnInvalidDigest(t *testing.T) {
 	if !errors.As(err, &invalid) {
 		t.Fatalf("Exists error type = %T, want InvalidDigestError", err)
 	}
+	if err.Error() != "invalid digest: sha256:not-a-digest" {
+		t.Fatalf("Exists error = %q, want %q", err.Error(), "invalid digest: sha256:not-a-digest")
+	}
 	data, err := blobStore.Read(bad)
 	requireStoreRulesError(t, "Read of an invalid digest", err)
 	if data != nil {
@@ -182,6 +185,9 @@ func TestStoreRulesBlobReadReportsMissingAndCorruptBlobs(t *testing.T) {
 	if !errors.Is(err, ErrBlobNotFound) {
 		t.Fatalf("Read of a missing blob = %v, want ErrBlobNotFound", err)
 	}
+	if err.Error() != "blob not found" {
+		t.Fatalf("Read of a missing blob error = %q, want %q", err.Error(), "blob not found")
+	}
 	content := []byte("stored bytes\n")
 	digest := DigestBytes(content)
 	created, err := blobStore.Write(digest, content)
@@ -214,6 +220,10 @@ func TestStoreRulesBlobReadReportsMissingAndCorruptBlobs(t *testing.T) {
 	if corruptErr.Actual != DigestBytes(corrupt) {
 		t.Fatalf("BlobCorruptError.Actual = %q, want %q", corruptErr.Actual, DigestBytes(corrupt))
 	}
+	wantCorrupt := "stored blob digest mismatch: expected=" + digest + " actual=" + DigestBytes(corrupt)
+	if err.Error() != wantCorrupt {
+		t.Fatalf("corrupt blob error = %q, want %q", err.Error(), wantCorrupt)
+	}
 }
 
 func TestStoreRulesBlobWriteRefusesMismatchAndCorruptStoredBlob(t *testing.T) {
@@ -239,6 +249,10 @@ func TestStoreRulesBlobWriteRefusesMismatchAndCorruptStoredBlob(t *testing.T) {
 	}
 	if mismatch.Actual != DigestBytes(uploaded) {
 		t.Fatalf("BlobDigestMismatchError.Actual = %q, want %q", mismatch.Actual, DigestBytes(uploaded))
+	}
+	wantMismatch := "blob digest does not match request path: expected=" + requested + " actual=" + DigestBytes(uploaded)
+	if err.Error() != wantMismatch {
+		t.Fatalf("mismatch error = %q, want %q", err.Error(), wantMismatch)
 	}
 	exists, err := blobStore.Exists(requested)
 	if err != nil {
@@ -741,5 +755,154 @@ func TestStoreRulesDirectorySyncConfirmsOnlyWhenToldTo(t *testing.T) {
 	}
 	if got := pendingRegistration; got != registrationA {
 		t.Fatalf("pending registration after a non-confirming sync = %q, want %q", got, registrationA)
+	}
+}
+
+func TestStoreRulesWriteRuntimeRecordReportsAStatFailure(t *testing.T) {
+	openedPath := filepath.Join(t.TempDir(), "opened")
+	if err := os.WriteFile(openedPath, []byte("record\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	record, err := os.OpenFile(openedPath, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := record.Close(); err != nil {
+		t.Fatal(err)
+	}
+	targetPath := filepath.Join(t.TempDir(), runtimeRecordName)
+	previous := overwriteRuntimeRecord
+	t.Cleanup(func() { overwriteRuntimeRecord = previous })
+	overwriteRuntimeRecord = func(_ *os.File, page []byte) (int, error) { return len(page), nil }
+	err = writeRuntimeRecord(record, targetPath, blankRuntimeRecord())
+	requireStoreRulesError(t, "writeRuntimeRecord with a record whose Stat fails", err)
+	if !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("writeRuntimeRecord error = %v, want the closed record's Stat error", err)
+	}
+}
+
+func TestStoreRulesEarlierBootRuntimeRecordIsClearedWithoutStorageDirs(t *testing.T) {
+	useBootID(t, bootB)
+	clearSyncFailure(t)
+	runtimeDir := t.TempDir()
+	stale := syncFailureMarker{BootID: bootA, Error: "earlier boot failure"}
+	writeRuntimeRecordAt(t, runtimeDir, runtimeRecordPage(stale))
+	if err := OpenSyncFailureRecords(runtimeDir); err != nil {
+		t.Fatal(err)
+	}
+	if refusal := SyncFailure(); refusal != nil {
+		t.Fatalf("SyncFailure after an earlier boot's record = %v, want none", refusal)
+	}
+	marker, found := readRuntimeRecord(t, runtimeDir)
+	if found {
+		t.Fatalf("runtime record still holds %+v after an earlier boot's record was cleared", marker)
+	}
+	data, err := os.ReadFile(filepath.Join(runtimeDir, runtimeRecordName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 4096 {
+		t.Fatalf("runtime record holds %d bytes, want 4096", len(data))
+	}
+	if len(bytes.TrimRight(data, " ")) != 0 {
+		t.Fatalf("runtime record holds %q, want 4096 spaces", bytes.TrimRight(data, " "))
+	}
+}
+
+func TestStoreRulesPendingRegistrationClearsBeforeTheLastSyncUnlocks(t *testing.T) {
+	clearSyncFailure(t)
+	root := t.TempDir()
+	path := filepath.Join(root, "index.json")
+	previous := syncFile
+	t.Cleanup(func() { syncFile = previous })
+	previousProcs := runtime.GOMAXPROCS(2)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousProcs) })
+	for attempt := 1; attempt <= 5; attempt++ {
+		started := make(chan struct{})
+		read := make(chan string, 1)
+		done := make(chan struct{})
+		inserted := false
+		syncFile = func(f *os.File) error {
+			info, err := f.Stat()
+			if err != nil {
+				return err
+			}
+			if info.IsDir() && !inserted {
+				inserted = true
+				go func() {
+					attempted := syncLock.TryLock()
+					close(started)
+					for !attempted {
+						attempted = syncLock.TryLock()
+					}
+					read <- pendingRegistration
+					syncLock.Unlock()
+					close(done)
+				}()
+				<-started
+			}
+			return nil
+		}
+		err := writeFileAtomically(path, []byte("{}\n"), ".store-rules-", root, registrationA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := <-read
+		<-done
+		if seen != "" {
+			t.Fatalf("attempt %d: pending registration after the last sync unlocked = %q, want empty", attempt, seen)
+		}
+	}
+}
+
+func TestStoreRulesSyncDirectoriesRefusesARootItCannotReach(t *testing.T) {
+	clearSyncFailure(t)
+	root := t.TempDir()
+	previous := syncFile
+	t.Cleanup(func() { syncFile = previous })
+	syncFile = func(*os.File) error { return nil }
+	err := syncDirectoriesUpTo(string(filepath.Separator), root, false)
+	requireStoreRulesError(t, "syncDirectoriesUpTo with a root below the directory", err)
+	if !strings.Contains(err.Error(), "is not below") {
+		t.Fatalf("syncDirectoriesUpTo error = %v, want the unreachable root refusal", err)
+	}
+}
+
+func TestStoreRulesTemporaryFileCloseErrorFailsTheWrite(t *testing.T) {
+	clearSyncFailure(t)
+	root := t.TempDir()
+	target := filepath.Join(root, "file")
+	previous := syncFile
+	t.Cleanup(func() { syncFile = previous })
+	syncFile = func(f *os.File) error {
+		if err := f.Close(); err != nil {
+			return err
+		}
+		return nil
+	}
+	err := WriteFileAtomically(target, []byte("content\n"), ".store-rules-", root)
+	requireStoreRulesError(t, "write when closing the temporary file fails", err)
+	if !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("WriteFileAtomically error = %v, want the close error", err)
+	}
+	if got := readOrAbsent(t, target); got != absent {
+		t.Fatalf("%s holds %q after a failed close", target, got)
+	}
+	requireNoTemporaryFiles(t, root, ".store-rules-")
+}
+
+func TestStoreRulesDirectoryCloseErrorDoesNotFailTheSync(t *testing.T) {
+	clearSyncFailure(t)
+	dir := t.TempDir()
+	previous := syncFile
+	t.Cleanup(func() { syncFile = previous })
+	syncFile = func(f *os.File) error {
+		if err := f.Close(); err != nil {
+			return err
+		}
+		return nil
+	}
+	if err := syncDirectory(dir, false); err != nil {
+		t.Fatalf("syncDirectory with a close error = %v, want nil", err)
 	}
 }

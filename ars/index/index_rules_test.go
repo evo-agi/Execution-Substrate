@@ -257,6 +257,10 @@ func TestIndexRulesRegisterReportsIdempotentRegistrationAndConflicts(t *testing.
 		if conflict.ArtifactDigest != testArtifactDigest {
 			t.Fatalf("%s: ConflictError.ArtifactDigest = %q, want %q", row.name, conflict.ArtifactDigest, testArtifactDigest)
 		}
+		wantMessage := "artifact " + testArtifactDigest + " already registered with different digests"
+		if err.Error() != wantMessage {
+			t.Fatalf("%s: error = %q, want %q", row.name, err.Error(), wantMessage)
+		}
 		if len(*calls) != 1 {
 			t.Fatalf("%s: Register wrote the index (%d writes), want none", row.name, len(*calls))
 		}
@@ -468,6 +472,10 @@ func TestIndexRulesReadAndLoadRefuseAnInvalidEntry(t *testing.T) {
 	invalidDescriptor.DescriptorDigest = "bad"
 	invalidDiscovery := base
 	invalidDiscovery.DiscoveryDigest = "bad"
+	whitespaceDiscovery := base
+	whitespaceDiscovery.DiscoveryDigest = "   "
+	emptyArtifactDigest := base
+	emptyArtifactDigest.ArtifactDigest = ""
 	missingDiscovery := base
 	missingDiscovery.DiscoveryDigest = ""
 	blankCreatedAt := base
@@ -482,11 +490,13 @@ func TestIndexRulesReadAndLoadRefuseAnInvalidEntry(t *testing.T) {
 		invalidError bool
 		badDigest    string
 	}{
+		{"missing artifact digest", testArtifactDigest, emptyArtifactDigest, "missing artifact_digest", false, ""},
 		{"invalid key", "not-a-digest", invalidKey, "validate artifact index key", true, "not-a-digest"},
 		{"mismatched artifact digest", testArtifactDigest, mismatched, "mismatched artifact_digest", false, ""},
 		{"invalid descriptor digest", testArtifactDigest, invalidDescriptor, "descriptor_digest", true, "bad"},
 		{"invalid discovery digest", testArtifactDigest, invalidDiscovery, "discovery_digest", true, "bad"},
-		{"missing discovery digest", testArtifactDigest, missingDiscovery, "discovery_digest", false, ""},
+		{"missing discovery digest", testArtifactDigest, missingDiscovery, "missing discovery_digest", false, ""},
+		{"whitespace discovery digest", testArtifactDigest, whitespaceDiscovery, "missing discovery_digest", false, ""},
 		{"blank created_at", testArtifactDigest, blankCreatedAt, "created_at", false, ""},
 		{"empty created_at", testArtifactDigest, emptyCreatedAt, "created_at", false, ""},
 	}
@@ -599,5 +609,97 @@ func TestIndexRulesParseKindAcceptsOnlyTheFourKinds(t *testing.T) {
 		if ok || got != "" {
 			t.Fatalf("ParseKind(%q) = %q, %v, want an unknown kind", value, got, ok)
 		}
+	}
+}
+
+func TestIndexRulesReadReturnsAnEmptyMapForNullIndex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.json")
+	writeIndexRulesFile(t, path, "null\n")
+	entries, err := Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries == nil {
+		t.Fatal("Read of a null index returned a nil map, want an empty map")
+	}
+	if len(entries) != 0 {
+		t.Fatalf("Read of a null index returned %d entries, want none", len(entries))
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Count() != 0 {
+		t.Fatalf("Load of a null index Count = %d, want 0", loaded.Count())
+	}
+	entry, found, err := loaded.Lookup(testArtifactDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found || entry != (Entry{}) {
+		t.Fatalf("Lookup in a null index = %+v, %v, want no entry", entry, found)
+	}
+}
+
+func TestIndexRulesWhitespaceDescriptorDigestIsAccepted(t *testing.T) {
+	entry := Entry{
+		ArtifactDigest:   testArtifactDigest,
+		DiscoveryDigest:  testDiscoveryDigest,
+		DescriptorDigest: "   ",
+		CreatedAt:        "2026-12-23T00:00:00Z",
+	}
+	path := filepath.Join(t.TempDir(), "index.json")
+	writeIndexRulesFile(t, path, entryJSONIndexRules(t, map[string]Entry{testArtifactDigest: entry}))
+	entries, err := Read(path)
+	if err != nil {
+		t.Fatalf("Read of a whitespace descriptor digest = %v, want nil", err)
+	}
+	if _, found := entries[testArtifactDigest]; !found {
+		t.Fatal("Read of a whitespace descriptor digest lost the entry")
+	}
+	regPath := writeEmptyIndex(t)
+	fileIndex, err := Load(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := fileIndex.Register(entry)
+	if err != nil {
+		t.Fatalf("Register of a whitespace descriptor digest = %v, want nil", err)
+	}
+	if !created {
+		t.Fatal("Register of a whitespace descriptor digest did not report it created")
+	}
+}
+
+func TestIndexRulesPersistedIndexIsIndentedAndEndsWithNewline(t *testing.T) {
+	path := writeEmptyIndex(t)
+	fileIndex, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := Entry{
+		ArtifactDigest:   testArtifactDigest,
+		DiscoveryDigest:  testDiscoveryDigest,
+		DescriptorDigest: descriptorDigestIndexRules,
+		CreatedAt:        "2026-12-23T00:00:00Z",
+	}
+	created, err := fileIndex.Register(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !created {
+		t.Fatal("Register did not report the entry created")
+	}
+	stored, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err := json.MarshalIndent(map[string]Entry{testArtifactDigest: entry}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected = append(expected, '\n')
+	if string(stored) != string(expected) {
+		t.Fatalf("stored index = %q, want %q", stored, expected)
 	}
 }
