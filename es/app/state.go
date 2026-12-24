@@ -145,8 +145,15 @@ func TrimDecisions(ctx context.Context, cfg config.Config, through int64, hash [
 	if err != nil {
 		return "", fmt.Errorf("trim the record: %w; nothing was removed", err)
 	}
+	return trimmedMessage(before.First, through, after), nil
+}
+
+// trimmedMessage says what a trim removed and what the record has now. What
+// became of an admitted run is stored past the limit too, so a record can have
+// more entries than its limit, and then has room for none.
+func trimmedMessage(first, through int64, after controlstate.DecisionRange) string {
 	return fmt.Sprintf("es state trim-decisions: removed entries %d to %d; the record has entries %d to %d and room for %d more",
-		before.First, through, after.First, after.Last, controlstate.MaxDecisions-after.Count()), nil
+		first, through, after.First, after.Last, max(controlstate.MaxDecisions-after.Count(), 0))
 }
 
 // stateUsage is how `es state` is called.

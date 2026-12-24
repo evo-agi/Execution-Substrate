@@ -181,6 +181,8 @@ var decisionRecordProcedures = []string{
 		"ES refuses a caller that has no room left until you trim the record, and goes on with the others. " +
 		"A trim gives a caller back the room of the entries of that caller that it removes. Find out first why the caller sent that many requests. " +
 		"When it should not have, stop it: `authorization.allowed_spiffe_path_prefixes` says which callers ES serves.",
+	"- ES stores what became of a run that it admitted also when its caller, or the whole record, has no room left. " +
+		"So a caller and the record can have more entries than these limits: at most one for each run that ES had admitted and Nomad had not confirmed when the room ran out.",
 	"- When ES answers `503` `decision_record_unavailable`, its log names the cause on a line that starts with `es decision: ES could not record a decision`. " +
 		"When the record is full, or the caller has no room left in it, trim it. " +
 		"When the log says that the disk refused a write, make room on the disk that holds `state.dir`, or raise the quota there: ES goes on by itself. " +

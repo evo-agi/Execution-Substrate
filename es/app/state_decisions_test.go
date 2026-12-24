@@ -299,6 +299,21 @@ func TestRunStateTrimsTheRecordUpToAnEntryItIsShown(t *testing.T) {
 	}
 }
 
+// A record that holds more than its limit has no room, also when a trim
+// removes fewer entries than it holds too many.
+func TestATrimNamesNoNegativeRoom(t *testing.T) {
+	for last, room := range map[int64]string{
+		controlstate.MaxDecisions:     "1",
+		controlstate.MaxDecisions + 1: "0",
+		controlstate.MaxDecisions + 5: "0",
+	} {
+		want := fmt.Sprintf("es state trim-decisions: removed entries 1 to 1; the record has entries 2 to %d and room for %s more", last, room)
+		if got := esapp.TrimmedMessage(1, 1, controlstate.DecisionRange{First: 2, Last: last}); got != want {
+			t.Errorf("got  %s\nwant %s", got, want)
+		}
+	}
+}
+
 func TestTheRecordCommandsNeedAnInstallationDatabase(t *testing.T) {
 	ctx := context.Background()
 	_, dir := exampleConfigWithStateDir(t)
