@@ -53,10 +53,19 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 		}
 	}
 	resolved, resolveErr := s.resolveExecutionForSubmit(ctx, req)
+	// A refusal returned while the request was still live keeps its own answer.
+	// Once the context has ended, the request-ended answer replaces any step's.
+	if ctx.Err() != nil {
+		return SubmitResult{}, requestEndedSubmissionError(ctx)
+	}
 	if resolveErr != nil {
 		return SubmitResult{}, resolveErr
 	}
-	if accessErr := s.nomadClient.verifyAccessControl(ctx); accessErr != nil {
+	accessErr := s.nomadClient.verifyAccessControl(ctx)
+	if ctx.Err() != nil {
+		return SubmitResult{}, requestEndedSubmissionError(ctx)
+	}
+	if accessErr != nil {
 		return SubmitResult{}, accessErr
 	}
 	locator, locatorErr := newExecutionLocator()
@@ -142,9 +151,10 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 	}, nil
 }
 
-// requestEndedSubmissionError answers a Submit whose context ended while ES was
-// staging or checking the run's files. ES has sent nothing to Nomad by then,
-// so the status is 500: with 503, the caller would have to look in Nomad.
+// requestEndedSubmissionError answers a Submit whose context ended while ES
+// resolved the run, checked Nomad's access control, or staged or checked the
+// run's files. ES has sent nothing to Nomad by then, so the status is 500:
+// with 503, the caller would have to look in Nomad.
 func requestEndedSubmissionError(ctx context.Context) *Error {
 	message := "the request ended before ES sent the run to Nomad, so no run was started: submit again"
 	switch cause := context.Cause(ctx); {

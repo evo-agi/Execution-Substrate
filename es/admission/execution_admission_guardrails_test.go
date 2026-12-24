@@ -9098,7 +9098,7 @@ es/admission/staging_custody.go:stagingCustody.createFile->reviewed-package-glob
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->call-through-validateExpected 1
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->execution-substrate/es/admission:(execution-substrate/es/admission.directoryEntryReader).ReadDir 1
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->io/fs:(io/fs.DirEntry).Name 1
-es/admission/submit.go:Service.Submit#post-freeze->context:(context.Context).Err 1
+es/admission/submit.go:Service.Submit#post-freeze->context:(context.Context).Err 3
 es/admission/submit.go:Service.Submit#post-freeze->reviewed-trust-recheck.recheckTrustBeforeRegister 1
 es/admission/submit.go:nomadClient.submitJob->io:(io.Closer).Close 1
 `),
