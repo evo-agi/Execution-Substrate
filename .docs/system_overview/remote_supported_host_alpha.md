@@ -9312,15 +9312,20 @@ Scripts:
 Operator interface, each `sudo scripts/remote_alpha_host_updates.sh <command>`
 from a clone that root owns:
 
-- `check` changes nothing. It prints one line for each part, starting `ok` or
-  `attention`, and exits 1 if any needs attention: Nomad's version, program and
-  unit against the pinned release, whether only root can change Nomad's
-  configuration, data folder and the window's root-run files, an upgrade or a
-  window that did not end, the window's files and timer against this version,
+- `check` changes nothing. It prints lines that start `ok` or `attention`, and
+  exits 1 if any needs attention. It looks, in this order, at: an upgrade, a
+  rollback or a window that did not end, with the command that finishes it;
+  whether containerd, Docker and Nomad run, and ES, AGS, ARS, EGS, Vault and
+  SPIRE where the host has them, whether ES is ready, and whether Nomad can
+  place ES's jobs now; Nomad's version, program and unit against the pinned
+  release; whether only root can change Nomad's configuration, data folder and
+  the window's root-run files, and whether a link, say, is where one of their
+  files or folders belongs; the window's files and timer against this version;
   when the daily updates and the window last succeeded (3 and 8 days are too
-  long ago), whether apt's daily updates are on, services that still run files
-  an update replaced, packages that no automatic update covers, and a pending
-  reboot
+  long ago), and whether apt's daily updates are on; services that still run
+  files an update replaced; packages that no automatic update covers; and a
+  pending reboot. A part that it cannot look at is one more line that asks for
+  attention, and the other parts are reported all the same
 - `upgrade-nomad` moves Nomad to the pinned release
 - `rollback-nomad --backup-dir <dir>` puts the Nomad of one backup back
 - `install-window` installs or refreshes the update window, and
@@ -9342,11 +9347,18 @@ Before one of these three stops ES, it notes on disk what ran
 note back only once ES and the rest are as they were. So a run that was killed,
 or that failed after it stopped ES, is known: `check` reports it, and the next
 `run-window`, by its timer or by hand, starts what the note names and repeats
-the proof that ES's jobs can be placed. ES is started again after a step
-fails, and if it was ready before, the tool waits until it is ready again. A
-run that fails after it stopped a service ends with one line for each: whether
-it runs again, whether ES is ready, or how to start it. "Refused, nothing was
-changed" means that no service was stopped either.
+the proof that ES's jobs can be placed. A run that refuses because another run
+began while it stopped ES undoes only its own part: the note of an earlier one
+stays. ES is started again after a step fails, and if it was ready before, the
+tool waits until it is ready again. A run that fails after it stopped a service
+ends with one line for each: whether it runs again, whether ES is ready, or how
+to start it; while an upgrade is cut off, only its rollback is the way back.
+"Refused, nothing was changed" means that no service was stopped either.
+
+A file is written whole or not at all: the tool writes it under a temporary
+name (`.execution-substrate-new` at its end) and renames it. One that a killed
+run left goes at the next write of that file, and a rollback clears those that
+an upgrade left.
 
 ### Nomad's release
 
@@ -9363,7 +9375,8 @@ gives `/etc/nomad.d` to another account each time
 `upgrade-nomad` refuses, before it changes anything, when Nomad or Docker is
 stopped, ES runs but is not ready, a run is in progress, Nomad is newer than
 the pinned release, an earlier upgrade was cut off, `/etc/nomad.d` holds
-something other than files and folders, or, on a host whose Nomad is
+something other than files and folders (or something else is where that folder,
+or one of Nomad's data folders, belongs), or, on a host whose Nomad is
 HashiCorp's package, apt or dpkg is at work; it keeps those two out until it
 ends. It also refuses when the Nomad that is there does not pass the proof of
 step 4, since a failure after the upgrade would then say nothing about the
@@ -9383,13 +9396,16 @@ upgrade. The observer token may belong to any account that
    `/etc/nomad.d`, everything in it, and Nomad's data folder root's, as the
    setup does ([configuration.md](configuration.md#nomad-requirements)); the
    output names each path that someone other than root could change, so that
-   the operator can check what it holds;
+   the operator can check what it holds, and it removes, and names, a link or
+   another special entry that came there since step 1;
 4. starts Nomad, and requires that ES's job shapes can be placed
    (`nomad_acl.py placement`), that access control is as designed
-   (`nomad_acl.py check`), and, if ES ran before, that ES reports itself
-   healthy and ready.
+   (`nomad_acl.py check`), if ES ran before, that ES reports itself healthy
+   and ready, and that Nomad still runs then.
 
-If anything fails after step 2, it puts the old Nomad back from the backup and
+If a step fails before the backup is complete, or a signal ends the command
+before it stops ES, it removes the unfinished backup and starts what it
+stopped. If anything fails after step 2, it puts the old Nomad back from the backup and
 says so. If that fails too, the output names the `rollback-nomad` command that
 repeats it, and no later upgrade starts before it has succeeded. Once the old
 Nomad runs again, it is back: if ES's jobs still cannot be placed on it, or ES
@@ -9397,19 +9413,24 @@ is not ready, ES is started all the same, the command fails and says what is
 wrong, and repeating the rollback would not help.
 
 A rollback first compares the backup with its manifest, and refuses a damaged
-one before it stops anything. It restores Nomad's state as it was, since an
-older Nomad cannot read the state of a newer one. So it forgets every job since
-the upgrade, and every token: after a rotation (`nomad_acl_setup.sh rotate`)
-since then, the rollback fails its proof, and the output names the command that
-makes new tokens. Nomad's TLS files stay as they are on the host, because ES is
-pinned to them; a rollback brings back only one that is missing. A rollback
-cannot ask a Nomad that hangs whether a run is in progress, so it refuses; stop
-Nomad first (`sudo systemctl stop nomad`), and only Docker's containers count.
-A Nomad that came from HashiCorp's package runs after a rollback as it did
-before, but dpkg no longer lists it, the package's account `nomad`, which this
-setup does not use, is gone, and its configuration and data folder stay root's
-(a rollback takes back and names what is not, as the upgrade does).
-Backups are kept until the operator removes them.
+one before it stops anything. It refuses, as the upgrade does, when Nomad's
+configuration holds something other than files and folders, and names it. It
+restores Nomad's state as it was, since an older Nomad cannot read the state of
+a newer one. So it forgets every job since the upgrade, and every token: after
+a rotation (`nomad_acl_setup.sh rotate`) since then, the rollback fails its
+proof, and the output names the command that makes new tokens. Nomad's TLS
+files stay as they are on the host, because ES is pinned to them; a rollback
+brings back only one that is missing. A file that was added to `/etc/nomad.d`
+since the backup stays too. The output names it before it starts the old Nomad,
+which may not understand it: if that Nomad does not start, correct or remove
+the file and repeat the rollback. A rollback cannot ask a Nomad that hangs
+whether a run is in progress, so it refuses; stop Nomad first (`sudo systemctl
+stop nomad`), and only Docker's containers count. A Docker that does not answer
+must be restarted first. A Nomad that came from HashiCorp's package runs after
+a rollback as it did before, but dpkg no longer lists it, the package's account
+`nomad`, which this setup does not use, is gone, and its configuration and data
+folder stay root's (a rollback takes back and names what is not, as the upgrade
+does). Backups are kept until the operator removes them.
 
 ### The update window
 
@@ -9435,15 +9456,21 @@ update that `unattended-upgrade --dry-run` would install, the window runs
 Nomad, each only if it still runs files that an update replaced, checks that
 ES's jobs can be placed, and starts ES. A window that finds nothing to do stops
 nothing, one that has work refuses while a run is in progress, and one that
-finds an upgrade cut off refuses and names the rollback. A window that finds
-the note of a run that did not end is not one with nothing to do: it succeeds
-only once the services run and the proof passes. `check` says so once no window
-has succeeded for 8 days.
+finds an upgrade cut off refuses and names the rollback.
+
+A window succeeds only when, at its end, containerd, Docker and Nomad run,
+ES's jobs can be placed, and, on a host that has ES, ES runs, is ready and has
+its Nomad token. That holds for every window, also one that finds nothing to
+do. It starts what the note of a run that did not end names. It does not start
+a service that was down before it, since an operator may have stopped it: it
+fails and names the service, and so does `check`.
 
 A host that is off on Sunday runs the window at its next start
-(`Persistent=true`). Installing the window never starts it: `remove-window`
-removes the time systemd remembers for the timer, and `install-window` does too
-when the timer is not active.
+(`Persistent=true`). ES may not become ready then until an operator has
+unsealed Vault, and the window fails; run `run-window` once ES is ready.
+Installing the window never starts it: `remove-window` removes the time systemd
+remembers for the timer, and `install-window` does too when the timer is not
+active.
 
 The trade-off: a service named above can run up to a week with the old copy of
 a library whose fix is already on disk, and a security update of Ubuntu's
@@ -9459,6 +9486,9 @@ covers and `check` compares with their repository.
 Proof surface: `scripts/remote_alpha_host_updates_test.go` runs every command
 on a stand-in host, with each refusal, a failure after each step, the rollback
 and its repetition, signals, and every file of the window byte for byte;
+`scripts/remote_alpha_host_updates_stops_test.go` ends each command that stops
+ES at every one of its steps, once by a kill and once by an error, does what
+`check` then says, and wants the host whole;
 `scripts/linux_setup_nomad_release_test.go` runs the setup's functions.
 
 Non-claims: not a high-availability upgrade (ES is down for the minute or so an
