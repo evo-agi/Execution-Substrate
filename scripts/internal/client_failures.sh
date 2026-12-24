@@ -338,7 +338,9 @@ client_run_id_is_valid() {
 # It returns 1 when the answer has no non-empty artifact_digest, and 2 when
 # the field has another form; for 2 it prints a display of the value with at
 # most 100 characters and no control characters, so the caller can say what
-# it refused without copying control bytes into its report.
+# it refused without copying control bytes into its report. It returns 3
+# when the publish answer is not a JSON object and 4 when Python could not
+# read it at all.
 client_publish_response_artifact_digest() {
   local path=$1
   local extracted=""
@@ -357,7 +359,7 @@ def display(value):
     else:
         text = json.dumps(value, ensure_ascii=False, sort_keys=True)
     parts = []
-    for ch in text[:100]:
+    for ch in text:
         code = ord(ch)
         control = code < 0x20 or 0x7f <= code <= 0x9f
         separator = code in (0x2028, 0x2029)
@@ -368,9 +370,12 @@ def display(value):
             parts.append(ch)
     return "".join(parts)[:100]
 
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+try:
+    payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(12)
 if not isinstance(payload, dict):
-    raise AttributeError("publish response is not an object")
+    raise SystemExit(12)
 value = payload.get("artifact_digest")
 if value is None or value == "":
     raise SystemExit(10)
@@ -411,8 +416,11 @@ PY
     10)
       return 1
       ;;
-    *)
+    12)
       return 3
+      ;;
+    *)
+      return 4
       ;;
   esac
 }

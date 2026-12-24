@@ -779,12 +779,17 @@ else
       publish_digest_message="publish response did not include artifact_digest"
       fail_local_phase "publish" "$(client_category_readiness)" "${publish_digest_message}" "invalid_publish_response" "${publish_status}"
       ;;
+    2)
+      publish_digest_message="AGS publish answer is not usable: artifact_digest must be sha256: and 64 lower-case hex characters: ${publish_digest}"
+      fail_local_phase "publish" "$(client_category_readiness)" "${publish_digest_message}" "invalid_publish_response" "${publish_status}"
+      ;;
+    3)
+      publish_digest_message="AGS answer to publish is not usable because it is not a JSON object"
+      fail_local_phase "publish" "$(client_category_readiness)" "${publish_digest_message}" "invalid_publish_response" "${publish_status}"
+      ;;
     *)
-      if [[ "${publish_digest_status}" == "2" ]]; then
-        publish_digest_message="AGS publish answer is not usable: artifact_digest must be sha256: and 64 lower-case hex characters: ${publish_digest}"
-        fail_local_phase "publish" "$(client_category_readiness)" "${publish_digest_message}" "invalid_publish_response" "${publish_status}"
-      fi
-      exit 1
+      publish_digest_message="AGS answer to publish could not be read because the JSON reader failed"
+      fail_local_phase "publish" "$(client_category_readiness)" "${publish_digest_message}" "invalid_publish_response" "${publish_status}"
       ;;
   esac
   progress_line "publish" "publish: success artifact_digest=${ARTIFACT_DIGEST}"

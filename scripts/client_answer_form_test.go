@@ -61,6 +61,13 @@ func requireNoControlCharacters(t *testing.T, label string, text string) {
 	}
 }
 
+func requireNoTracebackInStderr(t *testing.T, name string, run answerRun) {
+	t.Helper()
+	if strings.Contains(run.stderr, "Traceback") {
+		t.Fatalf("%s printed a Python traceback on stderr:\n%s", name, run.stderr)
+	}
+}
+
 func readAnswerLoopSummary(t *testing.T, run answerRun) executeLoopSummary {
 	t.Helper()
 	if len(run.workdirs) != 1 {
@@ -85,20 +92,31 @@ func TestExecuteLoopRefusesUnusableArtifactDigestInPublishAnswer(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		value       any
+		rawBody     string
 		wantDisplay string
 	}{
-		{"upper-case hex", "sha256:" + strings.Repeat("A", 64), "sha256:" + strings.Repeat("A", 64)},
-		{"63 hex characters", "sha256:" + strings.Repeat("a", 63), "sha256:" + strings.Repeat("a", 63)},
-		{"65 hex characters", "sha256:" + strings.Repeat("a", 65), "sha256:" + strings.Repeat("a", 65)},
-		{"another algorithm", "sha512:" + strings.Repeat("a", 64), "sha512:" + strings.Repeat("a", 64)},
-		{"space at end", "sha256:" + goodHex + " ", "sha256:" + goodHex + " "},
-		{"line break", "sha256:" + goodHex + "\n", "sha256:" + goodHex + `\n`},
-		{"not a string", 7, "7"},
-		{"long value", longValue, "sha256:" + strings.Repeat("a", 93)},
-		{"control characters", controlValue, "sha256:" + strings.Repeat("a", 20) + `\t\x1b\x00`},
+		{"upper-case hex", "sha256:" + strings.Repeat("A", 64), "", "sha256:" + strings.Repeat("A", 64)},
+		{"63 hex characters", "sha256:" + strings.Repeat("a", 63), "", "sha256:" + strings.Repeat("a", 63)},
+		{"65 hex characters", "sha256:" + strings.Repeat("a", 65), "", "sha256:" + strings.Repeat("a", 65)},
+		{"another algorithm", "sha512:" + strings.Repeat("a", 64), "", "sha512:" + strings.Repeat("a", 64)},
+		{"space at end", "sha256:" + goodHex + " ", "", "sha256:" + goodHex + " "},
+		{"line break", "sha256:" + goodHex + "\n", "", "sha256:" + goodHex + `\n`},
+		{"not a string", 7, "", "7"},
+		{"artifact_digest is a list", []any{"sha256:" + goodHex}, "", "[\"sha256:" + goodHex + "\"]"},
+		{"artifact_digest is false", false, "", "false"},
+		{"artifact_digest is 0", 0, "", "0"},
+		{"artifact_digest is an object", map[string]any{"a": 1}, "", `{"a": 1}`},
+		{"artifact_digest has a lone surrogate", nil, "{\"artifact_digest\":\"sha256:" + goodHex + "\\ud800\"}", "sha256:" + goodHex + `\ud800`},
+		{"artifact_digest has a NUL character", "sha256:" + goodHex + "\x00", "", "sha256:" + goodHex + `\x00`},
+		{"60 control characters", strings.Repeat("\x01", 60), "", strings.Repeat(`\x01`, 25)},
+		{"long value", longValue, "", "sha256:" + strings.Repeat("a", 93)},
+		{"control characters", controlValue, "", "sha256:" + strings.Repeat("a", 20) + `\t\x1b\x00`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body := answerFieldBody(t, "artifact_digest", tc.value)
+			body := tc.rawBody
+			if body == "" {
+				body = answerFieldBody(t, "artifact_digest", tc.value)
+			}
 			server := startPublishAnswerServer(t, body)
 			ws := newAnswerWorkspace(t)
 			extra := map[string]string{
@@ -111,6 +129,7 @@ func TestExecuteLoopRefusesUnusableArtifactDigestInPublishAnswer(t *testing.T) {
 				t.Fatalf("60_execute_loop exit code %d signaled %t, want 1:\n%s", run.exitCode, run.signaled, run.output())
 			}
 			requireNoTraceback(t, "60_execute_loop", run)
+			requireNoTracebackInStderr(t, "60_execute_loop", run)
 			if got, want := strings.Join(answerRequestLines(run.requests), "\n"), "POST /v1/artifacts:publish"; got != want {
 				t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
 			}
@@ -135,7 +154,120 @@ func TestExecuteLoopRefusesUnusableArtifactDigestInPublishAnswer(t *testing.T) {
 			if strings.Contains(run.output(), "publish: success") {
 				t.Fatalf("unusable publish digest was reported as a success:\n%s", run.output())
 			}
+			saved, err := os.ReadFile(filepath.Join(run.workdirs[0], "publish-response.json"))
+			if err != nil || string(saved) != body {
+				t.Fatalf("saved publish response %q (error %v), want raw body %q", saved, err, body)
+			}
 		})
+	}
+}
+
+func TestExecuteLoopRefusesUnreadablePublishAnswer(t *testing.T) {
+	const wantMessage = "AGS answer to publish is not usable because it is not a JSON object"
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"not JSON", "not json"},
+		{"empty body", ""},
+		{"JSON array", "[]"},
+		{"JSON null", "null"},
+		{"JSON string", `"not an object"`},
+		{"JSON number", "7"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := startPublishAnswerServer(t, tc.body)
+			ws := newAnswerWorkspace(t)
+			extra := map[string]string{
+				"AGS_URL":      server.URL(),
+				"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"),
+			}
+			spec := executeLoopSpec(t, t.TempDir(), true)
+			run := ws.runAnswerScript(t, server, "scripts/60_execute_loop.sh", []string{spec}, extra)
+			if run.exitCode != 1 || run.signaled {
+				t.Fatalf("60_execute_loop exit code %d signaled %t, want 1:\n%s", run.exitCode, run.signaled, run.output())
+			}
+			requireNoTraceback(t, "60_execute_loop", run)
+			requireNoTracebackInStderr(t, "60_execute_loop", run)
+			if got, want := strings.Join(answerRequestLines(run.requests), "\n"), "POST /v1/artifacts:publish"; got != want {
+				t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+			}
+			summary := run.readSummary(t)
+			if summary.OK ||
+				summary.FailedPhase != "publish" ||
+				summary.FailureCategory != readinessCategory ||
+				summary.ErrorCode != "invalid_publish_response" ||
+				summary.Message != wantMessage ||
+				summary.HTTPStatus == nil ||
+				*summary.HTTPStatus != http.StatusOK {
+				t.Fatalf("summary %+v, want failed publish with message %q and HTTP 200", summary, wantMessage)
+			}
+			if !strings.Contains(summary.NextStep, "before retrying publish.") {
+				t.Fatalf("next step lacks the ordinary publish retry: %s", summary.NextStep)
+			}
+			if got := strings.Count(run.stderr, "message: "+wantMessage+"\n"); got != 1 {
+				t.Fatalf("failure message printed %d times, want 1:\n%s", got, run.stderr)
+			}
+			saved, err := os.ReadFile(filepath.Join(run.workdirs[0], "publish-response.json"))
+			if err != nil || string(saved) != tc.body {
+				t.Fatalf("saved publish response %q (error %v), want raw body %q", saved, err, tc.body)
+			}
+		})
+	}
+}
+
+func TestExecuteLoopReportsPythonFailureWhileReadingPublishAnswer(t *testing.T) {
+	const wantMessage = "AGS answer to publish could not be read because the JSON reader failed"
+	digest := "sha256:" + strings.Repeat("0123456789abcdef", 4)
+	body := `{"artifact_digest":"` + digest + `"}`
+	server := startPublishAnswerServer(t, body)
+	ws := newAnswerWorkspace(t)
+	realPython, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := "#!/bin/sh\n" +
+		"last=\"\"\n" +
+		"for arg in \"$@\"; do last=\"$arg\"; done\n" +
+		"case \"${last}\" in\n" +
+		"  */publish-response.json)\n" +
+		"    exit 127\n" +
+		"    ;;\n" +
+		"esac\n" +
+		"exec " + shellQuote(realPython) + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(ws.binDir, "python3"), []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	extra := map[string]string{
+		"AGS_URL":      server.URL(),
+		"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"),
+	}
+	spec := executeLoopSpec(t, t.TempDir(), true)
+	run := ws.runAnswerScript(t, server, "scripts/60_execute_loop.sh", []string{spec}, extra)
+	if run.exitCode != 1 || run.signaled {
+		t.Fatalf("60_execute_loop exit code %d signaled %t, want 1:\n%s", run.exitCode, run.signaled, run.output())
+	}
+	requireNoTraceback(t, "60_execute_loop", run)
+	requireNoTracebackInStderr(t, "60_execute_loop", run)
+	if got, want := strings.Join(answerRequestLines(run.requests), "\n"), "POST /v1/artifacts:publish"; got != want {
+		t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+	}
+	summary := run.readSummary(t)
+	if summary.OK ||
+		summary.FailedPhase != "publish" ||
+		summary.FailureCategory != readinessCategory ||
+		summary.ErrorCode != "invalid_publish_response" ||
+		summary.Message != wantMessage ||
+		summary.HTTPStatus == nil ||
+		*summary.HTTPStatus != http.StatusOK {
+		t.Fatalf("summary %+v, want failed publish with message %q and HTTP 200", summary, wantMessage)
+	}
+	if got := strings.Count(run.stderr, "message: "+wantMessage+"\n"); got != 1 {
+		t.Fatalf("failure message printed %d times, want 1:\n%s", got, run.stderr)
+	}
+	saved, err := os.ReadFile(filepath.Join(run.workdirs[0], "publish-response.json"))
+	if err != nil || string(saved) != body {
+		t.Fatalf("saved publish response %q (error %v), want raw body %q", saved, err, body)
 	}
 }
 
@@ -231,6 +363,7 @@ func requireUnusableRunIDAnswerRefused(t *testing.T, runs map[string]answerRun, 
 			t.Fatalf("%s exit code %d signaled %t, want 1:\n%s", name, run.exitCode, run.signaled, run.output())
 		}
 		requireNoTraceback(t, name, run)
+		requireNoTracebackInStderr(t, name, run)
 		if strings.Contains(run.output(), "submit: accepted") {
 			t.Fatalf("%s printed submit: accepted for an unusable run_id:\n%s", name, run.output())
 		}
@@ -266,20 +399,30 @@ func requireUnusableRunIDAnswerRefused(t *testing.T, runs map[string]answerRun, 
 
 func TestSubmitScriptsTreatUnusableRunIDInAnswerLikeMissing(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		value any
+		name       string
+		value      any
+		rawBody    string
+		useRawBody bool
 	}{
-		{"15 hex characters", "run-0123456789abcde"},
-		{"17 hex characters", "run-0123456789abcdef0"},
-		{"upper-case hex", "run-0123456789abcdeF"},
-		{"another beginning", "exec-0123456789abcdef"},
-		{"path traversal", "run-0123456789ab/../"},
-		{"space at end", "run-0123456789abcdef "},
-		{"line break at end", "run-0123456789abcdef\n"},
-		{"number instead of string", 123},
+		{"15 hex characters", "run-0123456789abcde", "", false},
+		{"17 hex characters", "run-0123456789abcdef0", "", false},
+		{"upper-case hex", "run-0123456789abcdeF", "", false},
+		{"another beginning", "exec-0123456789abcdef", "", false},
+		{"path traversal", "run-0123456789ab/../", "", false},
+		{"space at end", "run-0123456789abcdef ", "", false},
+		{"line break at end", "run-0123456789abcdef\n", "", false},
+		{"number instead of string", 123, "", false},
+		{"run_id with NUL character", "run-0123456789abcdef\x00", "", false},
+		{"body not JSON", nil, "not json", true},
+		{"empty body", nil, "", true},
+		{"JSON array", nil, "[]", true},
+		{"run_id with lone surrogate", nil, `{"run_id":"run-0123456789abcdef\ud800","status":"submitted"}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body := answerFieldBody(t, "run_id", tc.value)
+			body := tc.rawBody
+			if !tc.useRawBody {
+				body = answerFieldBody(t, "run_id", tc.value)
+			}
 			server := startSubmitAnswerServer(t, func(conn net.Conn) {
 				writeAnswer(conn, http.StatusAccepted, body)
 			})
