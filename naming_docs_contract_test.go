@@ -1,9 +1,6 @@
 package executionsubstrate_test
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
 const namingRulesDoc = ".docs/system_overview/naming.md"
 
@@ -52,15 +49,7 @@ var namingRulesText = []string{
 // TestMain guard and files its Go section uses as examples exist as it
 // describes them.
 func TestNamingRulesDocsContract(t *testing.T) {
-	got := compactText(mustRead(t, namingRulesDoc))
-	want := strings.Join(namingRulesText, " ")
-	if got != want {
-		i := 0
-		for i < len(got) && i < len(want) && got[i] == want[i] {
-			i++
-		}
-		t.Errorf("%s differs from the agreed naming rules at byte %d:\n got: %q\nwant: %q\nchange a rule only with the owner's agreement, and update namingRulesText in the same change", namingRulesDoc, i, got[i:min(len(got), i+120)], want[i:min(len(want), i+120)])
-	}
+	assertDocTextIs(t, namingRulesDoc, "namingRulesText, with the owner's agreement", compactText(mustRead(t, namingRulesDoc)), namingRulesText)
 	assertContainsAll(t, "AGENTS.md section 8", compactText(mustRead(t, "AGENTS.md")),
 		"- follow the naming rules in `.docs/system_overview/naming.md` when you choose a name")
 	assertContainsAll(t, "example test", mustRead(t, "scripts/remote_alpha_root_service_paths_test.go"),

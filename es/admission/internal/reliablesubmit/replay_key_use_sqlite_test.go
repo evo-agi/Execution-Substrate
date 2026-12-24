@@ -63,7 +63,7 @@ func a1ReadClearHooks(store *sqliteClaimStore) {
 }
 
 // Read through a separately guarded, nonmigrating connection. The snapshot
-// contains only logical state, never raw key material or WAL file bytes.
+// contains only logical state, never raw key material or file bytes.
 func a1ReadSnapshot(t *testing.T, store *sqliteClaimStore, keys PrivateReplayKeys) a1ReadFacts {
 	t.Helper()
 	db, err := sql.Open("sqlite", store.dsn)
@@ -195,6 +195,31 @@ func a1ReadAssertRecovery(t *testing.T, store *sqliteClaimStore, keys PrivateRep
 	}
 }
 
+// a1ReadWaitForCommit returns once another connection's COMMIT waits for the
+// readers of the database: no new read may start then.
+func a1ReadWaitForCommit(t *testing.T, store *sqliteClaimStore, committed <-chan struct{}) {
+	t.Helper()
+	db, err := sql.Open("sqlite", store.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		select {
+		case <-committed:
+			t.Fatal("a COMMIT finished while a paired read was open")
+		default:
+		}
+		var count int
+		if err := db.QueryRow("SELECT count(*) FROM reliable_submit_key_registry").Scan(&count); errors.Is(mapSQLiteError(err), errClaimStoreBusy) {
+			return
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("no COMMIT waits for the paired read")
+}
+
 func TestReplayOriginalKeyReadCleanup(t *testing.T) {
 	t.Run("key_lifecycle_and_invalid_precedence", func(t *testing.T) {
 		store, keys, _, _ := a1ReadFixture(t)
@@ -240,9 +265,16 @@ func TestReplayOriginalKeyReadCleanup(t *testing.T) {
 		store, keys, _, _ := a1ReadFixture(t)
 		before := a1ReadSnapshot(t, store, keys)
 		reached := false
+		// The transition starts between the two key reads. Its COMMIT waits
+		// for the paired read to end.
+		retired := make(chan struct{})
 		store.a1ReadAfterFirstKey = func(*sql.Conn) error {
 			reached = true
-			a1ReadRetireIndependently(t, store, keys)
+			go func() {
+				defer close(retired)
+				a1ReadRetireIndependently(t, store, keys)
+			}()
+			a1ReadWaitForCommit(t, store, retired)
 			return nil
 		}
 		ctx, cancel := a1ReadContext(t)
@@ -252,6 +284,7 @@ func TestReplayOriginalKeyReadCleanup(t *testing.T) {
 		if !reached || err != nil {
 			t.Errorf("paired snapshot: reached=%t error=%v", reached, err)
 		}
+		<-retired
 		after := a1ReadSnapshot(t, store, keys)
 		if after.bindingState != before.bindingState || after.envelopeState != replayKeyStateRetired || after.grants != before.grants || after.claims != before.claims {
 			t.Errorf("committed transition facts=%+v", after)
