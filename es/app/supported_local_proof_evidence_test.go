@@ -235,6 +235,9 @@ func TestSupportedLocalProofSafeEvidenceCollector(t *testing.T) {
 			"env.sh":                                         []byte(proofAPIKeyCanary),
 			"vault-dev-cluster.json":                         []byte(proofRootTokenCanary),
 			"vault-dev.log":                                  []byte(proofSecretCanary),
+			"secret-store/ags-login-key.pem":                 []byte(proofAPIKeyCanary),
+			"secret-store/ags.json":                          []byte(proofSecretCanary),
+			"secret-store.log":                               []byte(proofRootTokenCanary),
 			"spire-agent.log":                                []byte(proofAPIKeyCanary),
 			"tls/client-key.pem":                             []byte(proofAPIKeyCanary),
 			"spire-data/server/private.key":                  []byte(proofRootTokenCanary),
@@ -303,7 +306,7 @@ func TestSupportedLocalProofSafeEvidenceCollector(t *testing.T) {
 				t.Fatal("secret canary entered safe archive or manifest")
 			}
 		}
-		for _, forbidden := range []string{"managed-secrets.conf", "env.sh", "vault-dev", "spire-data", "tls", "es-staging", "es-results", "workdirs", "payload", "bin", "logs.txt", "run-id.txt", "result.tar.gz", "nomad-agent-self.json", "systemctl-status-nomad.txt", "docker-info.txt"} {
+		for _, forbidden := range []string{"managed-secrets.conf", "env.sh", "vault-dev", "secret-store", "spire-data", "tls", "es-staging", "es-results", "workdirs", "payload", "bin", "logs.txt", "run-id.txt", "result.tar.gz", "nomad-agent-self.json", "systemctl-status-nomad.txt", "docker-info.txt"} {
 			for name := range files {
 				if name == forbidden || strings.Contains(name, forbidden) {
 					t.Fatalf("forbidden path %q entered safe archive", name)
