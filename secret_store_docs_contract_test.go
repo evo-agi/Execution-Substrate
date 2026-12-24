@@ -180,7 +180,9 @@ var secretStoreRules = []string{
 	"- **A user and a group for each.** Vault and every service need a user of their own, and nobody else may be in the group of one, because a private key is for that group. A service may run as root. `init` and `configure` refuse other users, and `check` names them.",
 	"- **Vault runs as the script says.** The unit starts Vault with one configuration file and no other argument. When Vault was started in another way, or before its program or one of its files was changed, `check` says so and `configure` restarts it.",
 	"- **Nothing else changes the unit.** Another drop-in for `vault.service` could open Vault to the network or start another program. `check` names it, and the other actions refuse before they ask for anything. A drop-in that says only which user Vault has is allowed. What the unit file itself says, which comes with HashiCorp's package, is taken as it is.",
-	"- **Only root decides what Vault starts with.** The unit file, a drop-in that is allowed, and Vault's program must belong to root. Nobody else may be able to change one of them, put another in its place, or turn a link that leads to it. Otherwise `check` names it, and the other actions refuse.",
+	"- **Only root decides what Vault starts with.** The unit file, a drop-in that is allowed, and Vault's program must belong to root. Nobody else may be able to change one of them, put another in its place, or turn a link that leads to it. The same goes for the folder of Vault's configuration, and for every folder in which systemd looks for the unit, for its drop-ins or for what to start with it, also when that folder is empty or not there yet. Otherwise `check` names it, and the other actions refuse. What belongs to the whole host, such as systemd's own settings or `/usr/bin/python3`, is not looked at.",
+	"- **Vault's data is for its user only.** `check` names other rights on the data folder, `unseal` refuses, and `configure` takes them back. Only root may be able to put another folder in its place, because that would be another Vault. When somebody else can, or when the folder is gone or a link, all three refuse.",
+	"- **Only root changes the script's files.** `check` names one that somebody else can change, or that has an access control list, and `configure` gives it back its rights. A private key that somebody else could read is replaced.",
 	"- **Only the unit's own Vault gets the unseal key.**",
 	"the script looks whether the program that listens there is the unit's, started as the script says.",
 	"- **Only this host.** Vault listens at `127.0.0.1`, and a role takes a login only from there.",
@@ -376,13 +378,26 @@ func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
 		"going back did not work, look at ", " is missing or damaged, so nothing shows that Vault still has the same keys. ", " in Vault is not the one that ", "Vault does not have the key ",
 		" in Vault is not one that this script made: ", "another program on this host disturbed Vault while it made a root token. ", " have the same user ",
 		" has other members, who can read what is meant for ", " says: this systemd has other values for ",
-		" already, and ", " too, so Vault may do something else than this script set up. ", ", which others can change: ", "what ended the run: ",
+		" already, and ", " too, so Vault may do something else than this script set up. ", " can get settings from ", ", which others can change: ",
+		" must be a folder that belongs to root and that only root can change", " must be the folder with Vault's data, and no link. Put it back. ", "what ended the run: ",
 		"Vault does not accept this unseal key", "Vault does not answer at ", "run this from a copy that only root can change. ",
 		"this needs a terminal: ", "another run of this script is under way: ", "can use Vault, as the user ", "if it runs", "Result: everything is as it should be",
 		"Vault is open. The action check says whether the services can use it", " days",
 	} {
 		if !strings.Contains(script, line) || !strings.Contains(runbook, line) {
 			t.Errorf("%q: in the script: %v, in the runbook: %v", line, strings.Contains(script, line), strings.Contains(runbook, line))
+		}
+	}
+
+	assertContainsAll(t, vaultSetupRunbook, runbook,
+		"| `vault.service comes from <file>, which others can change: …` | the line names the file or folder.",
+		"| `vault.service starts <program>, which others can change: …` | the line names the file or folder.",
+		"| `vault.service can get settings from <folder>, which others can change: …` | the end of the line names the folder that is open.",
+		"| `<folder> must be a folder that belongs to root and that only root can change` |",
+		"| `<folder> must be the folder with Vault's data, and no link. Put it back. …` |")
+	for _, line := range []string{`("comes from", path)`, `("starts", unit.binary)`, `f"{L.unit} {how} {path}, which others can change: {exc}"`} {
+		if !strings.Contains(script, line) {
+			t.Errorf("the script no longer has %s, which the runbook goes by", line)
 		}
 	}
 
