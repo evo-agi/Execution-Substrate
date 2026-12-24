@@ -15934,7 +15934,7 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 			"`storage.root_dir` and `storage.index_file` must be absolute and written in normal form, as Python's `os.path.normpath` writes it",
 			"because ARS opens both exactly as written while the mounts it gets use the normal form",
 			"creates a file in every directory under the storage root and finds it again by listing that directory",
-			"The check needs `/bin/sh` with `mktemp`, `xargs`, `rm`, `cat`, `chmod` and `mv` in the image",
+			"The check needs `/bin/sh` with `mktemp`, `flock`, `xargs`, `rm`, `wc`, `tr`, `cat`, `chmod` and `mv` in the image, which the generated image's Alpine BusyBox provides.",
 			"starts no process per directory, because ARS's blob layout `sha256/xx/yy/<digest>` grows to 65,794 directories with the root",
 			"`TestARSStorageCheckScalesToARSFullFanOut` pins that cost by structure, not by time: it counts the processes the check starts at that size",
 			"and requires fewer than one per 32 directories",
