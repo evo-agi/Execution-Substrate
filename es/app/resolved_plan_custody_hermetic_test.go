@@ -360,9 +360,9 @@ func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *
 	if err := os.WriteFile(ownershipnorm.MarkerPath(platformDir), marker, 0o640); err != nil {
 		t.Fatalf("write synthetic marker: %v", err)
 	}
-	printed := runlog.NewTally()
-	_, _ = printed.Write([]byte(hermeticRunLog))
-	record := mustMarshalJSON(t, runlog.NewRecord(submitted.RunID, "alloc-success", printed))
+	log := runlog.NewDockerLog()
+	_, _ = log.Write([]byte(hermeticRunLog))
+	record := mustMarshalJSON(t, runlog.NewRecord(submitted.RunID, "alloc-success", log.End()))
 	if err := os.WriteFile(filepath.Join(platformDir, runlog.RecordFileName), record, 0o640); err != nil {
 		t.Fatalf("write synthetic record of the run's log: %v", err)
 	}

@@ -24,7 +24,7 @@ const (
 func (s *Service) compareWithStdoutRecord(runID string, allocationID string, fetched taskLog) (bool, *Error) {
 	record, err := s.readStdoutRecord(runID, allocationID)
 	switch {
-	case fetched.tooLong || err == nil && record.Bytes > runlog.MaximumBytes:
+	case fetched.tooLong || err == nil && record.Log.Bytes > runlog.MaximumBytes:
 		// Of a log over the limit, Nomad can hold less than the limit.
 		return false, logsTooLargeError()
 	case errors.Is(err, errNoStdoutRecord):
@@ -32,9 +32,9 @@ func (s *Service) compareWithStdoutRecord(runID string, allocationID string, fet
 	case err != nil:
 		return false, logsUnavailableError("ES could not read its record of what the run printed: ask again")
 	}
-	tally := runlog.NewTally()
-	_, _ = tally.Write(fetched.payload)
-	if !record.Complete(tally) {
+	log := runlog.NewTally()
+	_, _ = log.Write(fetched.payload)
+	if log.Sum() != record.Log {
 		return false, logsIncompleteError("parts of the run's log are missing")
 	}
 	return true, nil
