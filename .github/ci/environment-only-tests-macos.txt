@@ -322,3 +322,16 @@ skips-itself execution-substrate/scripts TestUserIdentityStatusAndReplaceGoOnWit
 skips-itself execution-substrate/scripts TestUserIdentityStatusFlagsDrift
 skips-itself execution-substrate/scripts TestUserIdentityStatusReadsBindingsAndRules
 skips-itself execution-substrate/scripts TestUserIdentityStopSignalsLeaveNoHalfChange
+
+# The setup of Vault is for the Linux hosts that run the services. Its tests
+# start a real Vault through a stand-in for systemctl that finds the process
+# in /proc, which macOS does not have, so they skip themselves. go.yml runs
+# them, those whose names end with AsRoot as root.
+skips-itself execution-substrate/scripts TestVaultSetupChecksOwnersAsRoot
+skips-itself execution-substrate/scripts TestVaultSetupFindsAndRepairs
+skips-itself execution-substrate/scripts TestVaultSetupFromEmpty
+skips-itself execution-substrate/scripts TestVaultSetupInitGoesBack
+skips-itself execution-substrate/scripts TestVaultSetupNamesWhatIsNotItsOwn
+skips-itself execution-substrate/scripts TestVaultSetupRefusals
+skips-itself execution-substrate/scripts TestVaultSetupRenewsCertificates
+skips-itself execution-substrate/scripts TestVaultSetupSeesThatVaultCannotReadItsFilesAsRoot

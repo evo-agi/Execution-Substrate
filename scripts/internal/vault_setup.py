@@ -1,0 +1,1126 @@
+#!/usr/bin/env -S python3 -I
+"""Set up, open and check the Vault that keeps the services' secrets.
+
+usage: vault_setup.py init|configure|unseal|check [--account SERVICE=USER]...
+
+What Vault has to provide is said in .docs/system_overview/secret_store.md.
+This tool is the one place that makes it so on a host. It runs as root and
+talks to Vault only at 127.0.0.1, over TLS, trusting only the CA it made.
+
+  init       Make a new, empty Vault with one unseal key, then do what
+             configure does. The unseal key is shown once, at the terminal
+             only, and has to be typed back before anything goes on. A Vault
+             that ran before is stopped. Its data and its configuration stay
+             where they are.
+  configure  Bring the running Vault to what this tool says: the audit log,
+             the engines, one signing key per signing service, and one role,
+             one policy and one login certificate per service. Asks for the
+             unseal key, makes a root token from it, and revokes that token at
+             the end. Safe to repeat: it keeps keys and certificates.
+  unseal     Open Vault after a restart. Asks for the unseal key.
+  check      Say whether the services can use Vault and can do no more with it
+             than they should. Each service's part runs as that service's
+             account. Asks for nothing and changes nothing.
+
+Nothing secret is printed, logged, written to a file or put on a command line,
+except the private keys of the login certificates and of Vault's own
+certificate, which are files by nature.
+
+Exit status: 0 on success, 1 when something failed or is not as it should be,
+2 on usage.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import contextlib
+import ctypes
+import dataclasses
+import datetime
+import fcntl
+import http.client
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+
+@dataclasses.dataclass(frozen=True)
+class Service:
+    name: str  # its role, its policy and its folder in Vault
+    signs: bool  # it signs with keys of its own
+    reads: bool  # it reads the secrets in its folder
+
+
+SERVICES = (
+    Service("ags", signs=True, reads=False),
+    Service("egs", signs=True, reads=False),
+    Service("es", signs=False, reads=True),
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class Layout:
+    """Everything the tool touches on a host. Tests use other places."""
+
+    unit: str = "vault.service"
+    # Read after the package's unit and after the drop-in of
+    # scripts/remote_alpha_migrate_vault_service_user.sh (10-account.conf).
+    dropin: str = "/etc/systemd/system/vault.service.d/50-execution-substrate.conf"
+    # Vault's own folder: its configuration, certificate and key. Not
+    # /etc/vault.d, which HashiCorp's package gives to Vault's account.
+    server_dir: str = "/etc/execution-substrate/vault"
+    # What the services get: Vault's CA, their login certificates and keys,
+    # and for each one the settings for its configuration.
+    services_dir: str = "/etc/execution-substrate/secret-store"
+    data_parent: str = "/var/lib/execution-substrate-vault"
+    # A folder in memory for the short life of the CA keys.
+    scratch_parent: str = "/run"
+    lock: str = "/run/execution-substrate-vault-setup.lock"
+    port: int = 8200
+    cluster_port: int = 8201
+    certificate_days: int = 3650
+    # From this many days before its end, check calls a certificate a problem
+    # and configure replaces it.
+    renew_days: int = 90
+    systemctl: str = "/usr/bin/systemctl"
+    journalctl: str = "/usr/bin/journalctl"
+    openssl: str = "/usr/bin/openssl"
+    # The user that runs the tool and owns what it writes.
+    uid: int = 0
+    wait_seconds: int = 60
+
+    @property
+    def config(self) -> str:
+        return f"{self.server_dir}/vault.hcl"
+
+    @property
+    def address(self) -> str:
+        return f"https://127.0.0.1:{self.port}"
+
+    @property
+    def server_ca(self) -> str:
+        return f"{self.services_dir}/vault-ca.pem"
+
+
+SERVER_NAME = "127.0.0.1"
+AUDIT_DEVICE = "stdout"
+ROLE_TOKEN_SECONDS = 60
+PROBE_TEXT = b"execution-substrate: this signature only shows that the setup of Vault works"
+UNSEAL_KEY = re.compile(r"[A-Za-z0-9+/]{43}=", re.ASCII)
+DATA_FOLDER = re.compile(r'^  path    = "([^"\n]+)"$', re.MULTILINE)
+CONFIRMATION = "new vault"
+
+
+class Failure(Exception):
+    """One line for the operator: what is wrong, and the next step if there is one."""
+
+
+class WrongKey(Failure):
+    """Vault does not accept the unseal key."""
+
+
+class Stopped(BaseException):
+    """A signal asked the tool to stop."""
+
+
+def stop_on_signals() -> None:
+    signals = (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP)
+
+    def stop(number, _frame):
+        # A second signal must not cut the cleanup short.
+        for each in signals:
+            signal.signal(each, signal.SIG_IGN)
+        raise Stopped(signal.Signals(number).name)
+
+    for each in signals:
+        signal.signal(each, stop)
+
+
+def keep_memory_private() -> None:
+    """The unseal key passes through this process. No crash may write its
+    memory to a file, and no other process of its user may look into it."""
+    pr_set_dumpable = 4
+    try:
+        failed = ctypes.CDLL(None).prctl(pr_set_dumpable, *[ctypes.c_ulong(0)] * 4)
+    except AttributeError:
+        failed = True
+    if failed:
+        raise Failure("this system cannot keep the unseal key out of a memory dump")
+
+
+def say(text: str, file=None) -> None:
+    # Some of the text comes from other programs. It must not reach the
+    # terminal as a control sequence or start a line of its own.
+    print("".join(ch if " " <= ch <= "~" else "?" for ch in text), file=file, flush=True)
+
+
+# --- commands and files -----------------------------------------------------
+
+
+def run(argv: list[str], stdin: bytes | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+    try:
+        done = subprocess.run(argv, input=stdin, stdin=subprocess.DEVNULL if stdin is None else None,
+                              capture_output=True, env=env, timeout=120, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Failure(f"{argv[0]} {argv[1]} could not run or did not end: {type(exc).__name__}") from None
+    if check and done.returncode != 0:
+        lines = done.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise Failure(f"{os.path.basename(argv[0])} {argv[1]} failed: {lines[-1][:300] if lines else 'no message'}")
+    return done
+
+
+def require_trusted_folder(L: Layout, path: str) -> None:
+    """Nobody but root may be able to change path or a folder above it."""
+    parts = [part for part in path.split("/") if part]
+    for count in range(len(parts) + 1):
+        folder = "/" + "/".join(parts[:count])
+        info = os.lstat(folder)
+        shared = info.st_mode & 0o022 and not (count < len(parts) and info.st_mode & stat.S_ISVTX)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, L.uid) or shared:
+            raise Failure(f"{folder} must be a folder that belongs to root and that only root can change")
+
+
+def require_trusted_code(L: Layout) -> None:
+    """Whoever can change this code can take the unseal key at its next run.
+    This finds no change that was made already. It refuses the places where
+    one can be made, such as a checkout in someone's home folder."""
+    own = os.path.realpath(__file__)
+    folder = os.path.dirname(own)
+    try:
+        require_trusted_folder(L, folder)
+        for path in (own, os.path.join(os.path.dirname(folder), "vault_setup.sh")):
+            info = os.lstat(path)  # everyone may write to a link
+            if info.st_uid not in (0, L.uid) or info.st_mode & 0o022:
+                raise Failure(f"{path} must be a file that belongs to root and that only root can change")
+    except Failure as exc:
+        raise Failure(f"run this from a copy that only root can change. {exc}") from None
+
+
+def make_folder(L: Layout, path: str) -> None:
+    os.makedirs(path, 0o755, exist_ok=True)
+    require_trusted_folder(L, path)
+
+
+def read_file(path: str) -> bytes | None:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise Failure(f"{path} cannot be read: {exc.strerror}") from None
+
+
+def rights_problem(L: Layout, path: str, mode: int, gid: int) -> str:
+    info = os.lstat(path)
+    if (info.st_uid, info.st_gid) != (L.uid, gid):
+        return f"{path} belongs to {info.st_uid}:{info.st_gid}, not to {L.uid}:{gid}"
+    if stat.S_IMODE(info.st_mode) != mode:
+        return f"{path} has the mode {stat.S_IMODE(info.st_mode):o}, not {mode:o}"
+    return ""
+
+
+def write_file(L: Layout, path: str, data: bytes, mode: int, gid: int | None = None) -> bool:
+    """Make path hold data, with this mode and group. Returns whether that
+    changed anything. The file never has other rights than these, and a reader
+    sees the old content or the new."""
+    gid = os.getegid() if gid is None else gid
+    if read_file(path) == data and not rights_problem(L, path, mode, gid):
+        return False
+    folder, name = os.path.split(path)
+    fd, temporary = tempfile.mkstemp(prefix=f".{name}.", dir=folder)
+    try:
+        with open(fd, "wb") as handle:
+            os.fchown(fd, L.uid, gid)
+            os.fchmod(fd, mode)
+            handle.write(data)
+            handle.flush()
+            os.fsync(fd)
+        os.rename(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+    sync_folder(folder)
+    return True
+
+
+def remove_file(path: str) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+        sync_folder(os.path.dirname(path))
+
+
+def sync_folder(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def only_one_run(L: Layout):
+    fd = os.open(L.lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Failure("another run of this script is under way: wait until it has ended") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+# --- the terminal -----------------------------------------------------------
+
+
+class Terminal:
+    """The operator's terminal, opened by name. The unseal key goes to it and
+    comes from it, so it reaches neither a pipe nor a log of the output."""
+
+    def __init__(self) -> None:
+        try:
+            self.fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+        except OSError:
+            raise Failure("this needs a terminal: run it by hand, with ssh -t if the host is remote") from None
+
+    def write(self, text: str) -> None:
+        os.write(self.fd, text.encode("ascii"))
+
+    def ask(self, question: str) -> str:
+        self.write(question)
+        line = b""
+        while not line.endswith(b"\n"):
+            chunk = os.read(self.fd, 1024)
+            if not chunk:
+                raise Failure("the terminal was closed")
+            line += chunk
+        return line.decode("utf-8", "replace").strip()
+
+    def ask_hidden(self, question: str) -> str:
+        before = termios.tcgetattr(self.fd)
+        hidden = termios.tcgetattr(self.fd)
+        hidden[3] &= ~termios.ECHO
+        try:
+            termios.tcsetattr(self.fd, termios.TCSAFLUSH, hidden)
+            return self.ask(question)
+        finally:
+            termios.tcsetattr(self.fd, termios.TCSAFLUSH, before)
+            self.write("\n")
+
+    def ask_unseal_key(self) -> str:
+        while True:
+            key = self.ask_hidden("Unseal key (not shown while you type or paste): ")
+            if UNSEAL_KEY.fullmatch(key):
+                return key
+            self.write("That does not look like an unseal key: it has 44 characters and ends with =\n")
+
+    def hand_over(self, key: str) -> None:
+        """Show the new unseal key until the operator has shown that it is kept."""
+        while True:
+            # The alternate screen: what is on it leaves no trace in the
+            # window's history once it is left.
+            self.write("\x1b[?1049h\x1b[2J\x1b[H")
+            try:
+                self.ask("This is the unseal key of the new Vault:\n\n"
+                         f"    {key}\n\n"
+                         "Save it in your password manager now. Nobody can show it again later,\n"
+                         "and without it everything in this Vault is lost.\n\n"
+                         "Press Enter when it is saved. ")
+            finally:
+                self.write("\x1b[2J\x1b[H\x1b[?1049l")
+            if self.ask_hidden("Now copy it from the password manager and paste it here (not shown): ") == key:
+                return
+            self.write("That is not the key. It is shown once more.\n")
+            time.sleep(2)
+
+
+# --- Vault ------------------------------------------------------------------
+
+
+class Vault:
+    def __init__(self, L: Layout) -> None:
+        self.L = L
+        self.token = ""
+
+    def request(self, method: str, path: str, body: dict | None = None, token: str = "",
+                login: tuple[str, str] | None = None) -> tuple[int, dict]:
+        """One request. login is the certificate file and key file to show."""
+        try:
+            context = ssl.create_default_context(cafile=self.L.server_ca)
+            if login is not None:
+                context.load_cert_chain(*login)
+        except (OSError, ssl.SSLError) as exc:
+            raise Failure(f"the certificate files for Vault cannot be used: {getattr(exc, 'strerror', None) or exc}") from None
+        connection = http.client.HTTPSConnection("127.0.0.1", self.L.port, timeout=60, context=context)
+        try:
+            headers = {"X-Vault-Request": "true"}
+            if token or self.token:
+                headers["X-Vault-Token"] = token or self.token
+            connection.request(method, f"/v1/{path}", None if body is None else json.dumps(body), headers)
+            response = connection.getresponse()
+            data = response.read(1 << 20)
+        except (OSError, http.client.HTTPException) as exc:
+            raise Failure(f"Vault does not answer at {self.L.address}: {getattr(exc, 'strerror', None) or type(exc).__name__}. "
+                          f"See: journalctl -u {self.L.unit}") from None
+        finally:
+            connection.close()
+        try:
+            document = json.loads(data) if data else {}
+        except ValueError:
+            document = {}
+        return response.status, document if isinstance(document, dict) else {}
+
+    def call(self, method: str, path: str, body: dict | None = None, missing_ok: bool = False) -> dict:
+        status, document = self.request(method, path, body)
+        if status == 404 and missing_ok:
+            return {}
+        if status // 100 != 2:
+            raise Failure(f"Vault refused {method} {path} with HTTP {status}: {'; '.join(map(str, document.get('errors') or []))[:300]}")
+        return document
+
+    def names(self, path: str) -> list[str]:
+        """The names below path. Vault answers 404 when there are none."""
+        return self.call("GET", f"{path}?list=true", missing_ok=True).get("data", {}).get("keys", [])
+
+    def wait_for(self, path: str, wanted: int, what: str) -> None:
+        deadline = time.monotonic() + self.L.wait_seconds
+        while True:
+            try:
+                status = self.request("GET", path)[0]
+                problem = f"HTTP {status}"
+            except Failure as exc:
+                status, problem = 0, str(exc)
+            if status == wanted:
+                return
+            if time.monotonic() > deadline:
+                raise Failure(f"{what} after {self.L.wait_seconds} seconds: {problem}")
+            time.sleep(0.2)
+
+    def answers(self) -> bool:
+        try:
+            return self.request("GET", "sys/seal-status")[0] == 200
+        except Failure:
+            return False
+
+    def unseal(self, key: str) -> None:
+        if self.call("GET", "sys/seal-status")["sealed"]:
+            status, document = self.request("PUT", "sys/unseal", {"key": key})
+            if status == 400:
+                raise WrongKey("Vault does not accept this unseal key")
+            if status != 200 or document.get("sealed") is not False:
+                raise Failure(f"Vault stayed sealed after the unseal key (HTTP {status})")
+        self.wait_for("sys/health", 200, "Vault is unsealed but not ready")
+
+    def make_root_token(self, key: str) -> str:
+        """Vault makes a root token for whoever has the unseal key. It hands
+        the token out combined with a one-time code that only this caller got."""
+        if self.request("DELETE", "sys/generate-root/attempt")[0] == 403:
+            raise Failure("Vault makes no root token, because it was started with another configuration. "
+                          f"Stop it with systemctl stop {self.L.unit}, then run this script's action configure")
+        attempt = self.call("PUT", "sys/generate-root/attempt", {})
+        status, answer = self.request("PUT", "sys/generate-root/update", {"key": key, "nonce": attempt["nonce"]})
+        if status == 400:
+            raise WrongKey("Vault does not accept this unseal key")
+        if status != 200 or not answer.get("complete"):
+            raise Failure(f"Vault made no root token from the unseal key (HTTP {status})")
+        encoded = answer["encoded_token"]
+        try:
+            mixed = base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
+        except binascii.Error:
+            raise Failure("Vault answered with a root token that does not decode") from None
+        return bytes(a ^ b for a, b in zip(mixed, attempt["otp"].encode("ascii"), strict=True)).decode("ascii")
+
+
+@contextlib.contextmanager
+def root_access(vault: Vault, token: str):
+    """Use a root token and revoke it, whatever happens in between."""
+    vault.token = token
+    try:
+        yield
+    finally:
+        try:
+            status = vault.request("POST", "auth/token/revoke-self")[0]
+        except Failure as exc:
+            status = 0
+            say(str(exc))
+        if status != 204:
+            raise Failure("the root token of this run could not be revoked: run this script's action configure, which revokes every old token")
+
+
+# --- certificates -----------------------------------------------------------
+
+
+def certificate_problem(L: Layout, files: tuple[str, str, str], san: str) -> str:
+    """What is wrong with a certificate made by make_certificate, or ''.
+    files are those of its CA, the certificate and its private key."""
+    ca, certificate, key = files
+    for path in files:
+        if read_file(path) is None:
+            return f"{path} is missing"
+    if run([L.openssl, "verify", "-CAfile", ca, "-no-CApath", "-no-CAstore", certificate], check=False).returncode != 0:
+        return f"{certificate} is not valid under {ca}"
+    if run([L.openssl, "x509", "-noout", "-in", certificate, "-checkend", str(L.renew_days * 86400)], check=False).returncode != 0:
+        return f"{certificate} ends in less than {L.renew_days} days"
+    names = run([L.openssl, "x509", "-noout", "-in", certificate, "-ext", "subjectAltName"]).stdout.decode("ascii", "replace")
+    if [line.strip() for line in names.splitlines()[1:]] != [san.replace("IP:", "IP Address:")]:
+        return f"{certificate} does not name {san}"
+    of_key = run([L.openssl, "pkey", "-in", key, "-pubout"], check=False).stdout
+    if of_key != run([L.openssl, "x509", "-noout", "-in", certificate, "-pubkey"]).stdout:
+        return f"{key} is not the key of {certificate}"
+    return ""
+
+
+def make_certificate(L: Layout, name: str, usage: str, san: str) -> tuple[bytes, bytes, bytes]:
+    """Make a CA, one certificate from it and that certificate's private key,
+    all as PEM. The CA's key is gone when this returns, so no other
+    certificate can ever come from this CA."""
+    config = ("[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nO = Execution Substrate\n"
+              f"CN = {name}\n"
+              "[ca]\nbasicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign\n"
+              "subjectKeyIdentifier = hash\n"
+              "[leaf]\nbasicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\n"
+              f"extendedKeyUsage = {usage}\nsubjectAltName = {san}\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid\n")
+    new_key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"]
+    with tempfile.TemporaryDirectory(prefix="execution-substrate-vault-", dir=L.scratch_parent) as scratch:
+        def path(file: str) -> str:
+            return os.path.join(scratch, file)
+
+        with open(path("openssl.cnf"), "w", encoding="ascii") as handle:
+            handle.write(config)
+        # The CA lasts longer than its certificate, which is made after it.
+        run([L.openssl, "req", "-x509", *new_key, "-keyout", path("ca-key.pem"), "-out", path("ca.pem"), "-sha256",
+             "-days", str(L.certificate_days + 1), "-config", path("openssl.cnf"), "-extensions", "ca"])
+        run([L.openssl, "req", "-new", *new_key, "-keyout", path("key.pem"), "-out", path("request.pem"), "-sha256",
+             "-config", path("openssl.cnf")])
+        run([L.openssl, "x509", "-req", "-in", path("request.pem"), "-CA", path("ca.pem"), "-CAkey", path("ca-key.pem"),
+             "-CAcreateserial", "-days", str(L.certificate_days), "-sha256", "-extfile", path("openssl.cnf"),
+             "-extensions", "leaf", "-out", path("certificate.pem")])
+        made = tuple(read_file(path(file)) or b"" for file in ("ca.pem", "certificate.pem", "key.pem"))
+    return made
+
+
+def login_files(L: Layout, service: Service) -> tuple[str, str, str]:
+    base = f"{L.services_dir}/{service.name}"
+    return f"{base}-ca.pem", f"{base}.pem", f"{base}-key.pem"
+
+
+def login_san(service: Service) -> str:
+    return f"URI:spiffe://execution.internal/secret-store-login/{service.name}"
+
+
+def server_files(L: Layout) -> tuple[str, str, str]:
+    return L.server_ca, f"{L.server_dir}/server.pem", f"{L.server_dir}/server-key.pem"
+
+
+PRIVATE_KEY_MODE = 0o640
+
+
+def ensure_certificate(L: Layout, files: tuple[str, str, str], name: str, usage: str, san: str, gid: int) -> bool:
+    """Make sure a certificate, its key and its CA are there and good, and
+    that only root and the group gid can read the key. Returns whether the
+    certificate is a new one."""
+    problem = certificate_problem(L, files, san)
+    if problem:
+        ca, certificate, key = make_certificate(L, name, usage, san)
+        say(f"new certificate for {name}: {problem}")
+    else:
+        ca, certificate, key = (read_file(path) or b"" for path in files)
+    write_file(L, files[2], key, PRIVATE_KEY_MODE, gid)
+    write_file(L, files[1], certificate, 0o644)
+    write_file(L, files[0], ca, 0o644)
+    return bool(problem)
+
+
+# --- the host ---------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class Unit:
+    active: bool
+    enabled: bool
+    account: pwd.struct_passwd
+    binary: str
+    config: str
+
+
+def find_account(name: str) -> pwd.struct_passwd:
+    try:
+        return pwd.getpwnam(name)
+    except KeyError:
+        raise Failure(f"the user {name} does not exist on this host") from None
+
+
+def read_unit(L: Layout) -> Unit:
+    shown = run([L.systemctl, "show", L.unit, "--no-pager", "--property=LoadState,ActiveState,UnitFileState,User,ExecStart"])
+    values = dict(line.split("=", 1) for line in shown.stdout.decode("utf-8", "replace").splitlines() if "=" in line)
+    command = re.search(r"path=(/\S+) ; argv\[\]=(.*?) ;", values.get("ExecStart", ""))
+    if values.get("LoadState") != "loaded" or command is None:
+        raise Failure(f"{L.unit} is not installed: install HashiCorp's package vault, as scripts/70_linux_setup.sh does")
+    account = find_account(values.get("User") or "root")
+    if account.pw_uid == 0:
+        raise Failure(f"{L.unit} runs as root: it needs User=vault, as in HashiCorp's package")
+    config = re.search(r"-config[= ](\S+)", command.group(2))
+    return Unit(active=values.get("ActiveState") == "active", enabled=values.get("UnitFileState") == "enabled",
+                account=account, binary=command.group(1), config=config.group(1) if config else "")
+
+
+def config_text(L: Layout, data: str) -> bytes:
+    _, certificate, key = server_files(L)
+    return f"""# Written by scripts/vault_setup.sh, whose action configure undoes other changes.
+ui = false
+
+# Vault cannot lock its memory with this kind of storage. The unit's
+# MemorySwapMax=0 keeps the memory out of the swap space instead.
+disable_mlock = true
+
+# Whoever has the unseal key can have a root token made. The action configure
+# does that, and revokes the token at its end. No root token is kept.
+enable_unauthenticated_access = ["generate-root"]
+
+storage "raft" {{
+  path    = "{data}"
+  node_id = "execution-substrate"
+}}
+
+listener "tcp" {{
+  address         = "127.0.0.1:{L.port}"
+  cluster_address = "127.0.0.1:{L.cluster_port}"
+  tls_cert_file   = "{certificate}"
+  tls_key_file    = "{key}"
+  tls_min_version = "tls13"
+}}
+
+api_addr     = "{L.address}"
+cluster_addr = "https://127.0.0.1:{L.cluster_port}"
+""".encode("ascii")
+
+
+def dropin_text(L: Layout, unit: Unit) -> bytes:
+    return f"""# Written by scripts/vault_setup.sh.
+[Unit]
+ConditionFileNotEmpty=
+ConditionFileNotEmpty={L.config}
+
+[Service]
+EnvironmentFile=
+ExecStart=
+ExecStart={unit.binary} server -config={L.config}
+MemorySwapMax=0
+""".encode("ascii")
+
+
+def current_data_folder(L: Layout) -> str:
+    text = read_file(L.config)
+    found = DATA_FOLDER.search(text.decode("utf-8", "replace")) if text is not None else None
+    if found is None:
+        raise Failure("this host has no Vault made by this script: run its action init")
+    return found.group(1)
+
+
+def ensure_host_files(L: Layout, unit: Unit, data: str) -> bool:
+    """Vault's certificate, configuration and unit. Returns whether Vault has
+    to be restarted to use them."""
+    for folder in (L.server_dir, L.services_dir, os.path.dirname(L.dropin)):
+        make_folder(L, folder)
+    changed = [
+        ensure_certificate(L, server_files(L), "vault", "serverAuth", f"IP:{SERVER_NAME}", unit.account.pw_gid),
+        write_file(L, L.config, config_text(L, data), 0o640, unit.account.pw_gid),
+        write_file(L, L.dropin, dropin_text(L, unit), 0o644),
+    ]
+    return any(changed)
+
+
+def as_account(account: pwd.struct_passwd, task):
+    """Run task in a process that has only the rights of account, and return
+    what it returns, which must fit in JSON."""
+    read_end, write_end = os.pipe()
+    child = os.fork()
+    if child == 0:
+        with contextlib.suppress(BaseException), open(write_end, "w", encoding="ascii") as pipe:
+            try:
+                if os.geteuid() == 0:
+                    os.initgroups(account.pw_name, account.pw_gid)
+                    os.setgid(account.pw_gid)
+                    os.setuid(account.pw_uid)
+                # The other user must not find the unseal key in the copy of
+                # the memory. A change of the user can undo this setting.
+                keep_memory_private()
+                answer = {"returned": task()}
+            except Failure as exc:
+                answer = {"failed": str(exc)}
+            json.dump(answer, pipe)
+        os._exit(0)
+    os.close(write_end)
+    with open(read_end, encoding="ascii") as pipe:
+        text = pipe.read()
+    os.waitpid(child, 0)
+    answer = json.loads(text) if text else {"failed": f"the check stopped while it ran as {account.pw_name}"}
+    if "failed" in answer:
+        raise Failure(answer["failed"])
+    return answer["returned"]
+
+
+def require_readable(paths: list[str]) -> None:
+    for path in paths:
+        try:
+            os.close(os.open(path, os.O_RDONLY | os.O_CLOEXEC))
+        except OSError as exc:
+            raise Failure(f"the user {pwd.getpwuid(os.geteuid()).pw_name} cannot read {path} ({exc.strerror}): look at the folders above it") from None
+
+
+def restart_vault(L: Layout, vault: Vault) -> Unit:
+    run([L.systemctl, "daemon-reload"])
+    unit = read_unit(L)
+    if unit.config != L.config:
+        raise Failure(f"{L.unit} does not start with {L.config}: another file in {os.path.dirname(L.dropin)} overrides ExecStart")
+    as_account(unit.account, lambda: require_readable([L.config, *server_files(L)[1:]]))
+    run([L.systemctl, "stop", L.unit])
+    run([L.systemctl, "reset-failed", L.unit], check=False)
+    run([L.systemctl, "start", L.unit])
+    run([L.systemctl, "enable", L.unit])
+    vault.wait_for("sys/seal-status", 200, "Vault does not answer")
+    return unit
+
+
+# --- what is inside Vault ---------------------------------------------------
+
+
+def policy_text(service: Service, keys: list[str]) -> str:
+    lines = [f'path "transit/sign/{key}" {{ capabilities = ["update"] }}\n' for key in keys]
+    if service.reads:
+        lines.append(f'path "secrets/data/{service.name}/*" {{ capabilities = ["read"] }}\n')
+    return "".join(lines)
+
+
+def role_document(service: Service, ca: str) -> dict:
+    return {
+        "certificate": ca,
+        "allowed_uri_sans": [login_san(service).removeprefix("URI:")],
+        "token_policies": [service.name],
+        "token_no_default_policy": True,
+        "token_type": "batch",
+        "token_ttl": ROLE_TOKEN_SECONDS,
+        "token_max_ttl": ROLE_TOKEN_SECONDS,
+        "token_bound_cidrs": ["127.0.0.1"],
+    }
+
+
+def signing_keys(service: Service, names: list[str]) -> list[str]:
+    """The service's keys among names, oldest first."""
+    numbered = [(int(name.rsplit("-", 1)[1]), name) for name in names
+                if re.fullmatch(rf"{service.name}-signing-[1-9][0-9]{{0,5}}", name, re.ASCII)]
+    return [name for _, name in sorted(numbered)] if service.signs else []
+
+
+def ensure_engines(vault: Vault) -> None:
+    for kind, path, name, method, body in (
+        # First the audit log, so that it holds everything after it.
+        ("audit log", "sys/audit", AUDIT_DEVICE, "PUT", {"type": "file", "options": {"file_path": "stdout"}}),
+        ("login method", "sys/auth", "cert", "POST", {"type": "cert"}),
+        ("secrets engine", "sys/mounts", "transit", "POST", {"type": "transit"}),
+        ("secrets engine", "sys/mounts", "secrets", "POST", {"type": "kv", "options": {"version": "2"}}),
+    ):
+        found = vault.call("GET", path)["data"].get(f"{name}/")
+        if found is None:
+            vault.call(method, f"{path}/{name}", body)
+            say(f"{kind} {name} added")
+        elif found["type"] != body["type"] or not body.get("options", {}).items() <= (found.get("options") or {}).items():
+            raise Failure(f"Vault has a {kind} {name} of another kind: this script cannot go on while it is there")
+    vault.wait_for("secrets/config", 200, "Vault's engine for secrets is not ready")
+
+
+def ensure_signing_keys(vault: Vault, service: Service) -> list[dict]:
+    """The service's signing keys, made inside Vault. One is made when there
+    is none. Vault never gives the private part out."""
+    names = signing_keys(service, vault.names("transit/keys"))
+    if service.signs and not names:
+        names = [f"{service.name}-signing-1"]
+        vault.call("POST", f"transit/keys/{names[0]}", {"type": "ed25519", "exportable": False, "allow_plaintext_backup": False})
+        say(f"new signing key {names[0]}")
+    keys = []
+    for name in names:
+        found = vault.call("GET", f"transit/keys/{name}")["data"]
+        shape = (found["type"], found["exportable"], found["allow_plaintext_backup"], sorted(found["keys"]))
+        if shape != ("ed25519", False, False, ["1"]):
+            raise Failure(f"the key {name} in Vault is not one that this script made: it must be an Ed25519 key with one version that cannot be exported")
+        keys.append({"name": name, "public_key_hex": base64.b64decode(found["keys"]["1"]["public_key"]).hex()})
+    return keys
+
+
+def ensure_role(vault: Vault, service: Service, wanted: dict) -> None:
+    path = f"auth/cert/certs/{service.name}"
+    found = vault.call("GET", path, missing_ok=True).get("data", {})
+    # Vault 2.2 fills these in itself. Everything else that wanted does not
+    # name has to be empty.
+    wanted_back = {"display_name": service.name, "ocsp_max_retries": 4, **wanted}
+    if all((found.get(key) or None) == (wanted_back.get(key) or None) for key in found | wanted_back):
+        return
+    # Vault keeps what a second write does not mention, so an old role goes.
+    vault.call("DELETE", path)
+    vault.call("POST", path, wanted)
+    say(f"role {service.name} written")
+
+
+def ensure_service(L: Layout, vault: Vault, service: Service, account: pwd.struct_passwd) -> None:
+    files = login_files(L, service)
+    renewed = ensure_certificate(L, files, f"secret store login {service.name}", "clientAuth", login_san(service), account.pw_gid)
+    keys = ensure_signing_keys(vault, service)
+    policy = policy_text(service, [key["name"] for key in keys])
+    path = f"sys/policies/acl/{service.name}"
+    if vault.call("GET", path, missing_ok=True).get("data", {}).get("policy") != policy:
+        vault.call("PUT", path, {"policy": policy})
+        say(f"policy {service.name} written")
+    ensure_role(vault, service, role_document(service, (read_file(files[0]) or b"").decode("ascii")))
+    write_file(L, settings_file(L, service), settings_text(L, service, keys), 0o644)
+    if renewed:
+        say(f"restart {service.name} if it runs: it reads its login certificate only when it starts")
+
+
+def settings_file(L: Layout, service: Service) -> str:
+    return f"{L.services_dir}/{service.name}.json"
+
+
+def settings_text(L: Layout, service: Service, keys: list[dict]) -> bytes:
+    _, certificate, key = login_files(L, service)
+    settings = {
+        "secret_store": {
+            "type": "vault",
+            "base_url": L.address,
+            "server_name": SERVER_NAME,
+            "root_ca_file": L.server_ca,
+            "client_cert_file": certificate,
+            "client_key_file": key,
+            "role": service.name,
+            "timeout_seconds": 5,
+        },
+        "signing_keys": keys,
+    }
+    return (json.dumps(settings, indent=2) + "\n").encode("ascii")
+
+
+def revoke_other_tokens(vault: Vault) -> None:
+    """The services' tokens are not stored, so every other token that Vault
+    knows is left from an earlier run or was made by someone else."""
+    own = vault.call("GET", "auth/token/lookup-self")["data"]["accessor"]
+    others = [accessor for accessor in vault.names("auth/token/accessors") if accessor != own]
+    for accessor in others:
+        vault.call("POST", "auth/token/revoke-accessor", {"accessor": accessor})
+    if others:
+        say(f"old tokens revoked: {len(others)}")
+
+
+def strangers(vault: Vault) -> list[str]:
+    """What Vault holds besides what this script makes and what a new Vault
+    2.2 has by itself."""
+    roles = {service.name for service in SERVICES}
+    keys = vault.names("transit/keys")
+    found = [
+        ("audit log", vault.call("GET", "sys/audit")["data"], {f"{AUDIT_DEVICE}/"}),
+        ("login method", vault.call("GET", "sys/auth")["data"], {"token/", "cert/"}),
+        ("secrets engine", vault.call("GET", "sys/mounts")["data"], {"cubbyhole/", "identity/", "sys/", "agent-registry/", "transit/", "secrets/"}),
+        ("role", vault.names("auth/cert/certs"), roles),
+        ("policy", vault.names("sys/policies/acl"), {"default", "default-ceiling", "root"} | roles),
+        ("signing key", keys, {key for service in SERVICES for key in signing_keys(service, keys)}),
+    ]
+    return [f"{kind} {name.rstrip('/')}" for kind, names, known in found for name in sorted(names) if name not in known]
+
+
+# --- check ------------------------------------------------------------------
+
+
+def try_service(L: Layout, service: Service, keys: dict[str, list[dict]]) -> dict:
+    """Log in as the service and try what it may and what it may not do."""
+    vault = Vault(L)
+    login = login_files(L, service)[1:]
+    status, document = vault.request("POST", "auth/cert/login", {"name": service.name}, login=login)
+    if status != 200:
+        raise Failure(f"Vault refused the login with HTTP {status}: run this script's action configure")
+    token = document["auth"]["client_token"]
+    wrong, signatures = [], {}
+
+    def expect(wanted: int, what: str, method: str, path: str, body: dict | None = None) -> dict:
+        found, answer = vault.request(method, path, body, token=token)
+        if found != wanted:
+            wrong.append(f"{what}: HTTP {found}, not {wanted}")
+        return answer
+
+    for other in SERVICES:
+        if other != service:
+            found = vault.request("POST", "auth/cert/login", {"name": other.name}, login=login)[0]
+            if found not in (400, 403):
+                wrong.append(f"log in as {other.name}: HTTP {found}, not 400 or 403")
+        for key in keys[other.name]:
+            answer = expect(200 if other == service else 403, f"sign with {key['name']}", "POST", f"transit/sign/{key['name']}",
+                            {"input": base64.b64encode(PROBE_TEXT).decode("ascii")})
+            if other == service:
+                signatures[key["name"]] = answer.get("data", {}).get("signature", "")
+        # No secret has this name, so 404 says that the service may read here.
+        expect(404 if other == service and service.reads else 403, f"read a secret of {other.name}", "GET", f"secrets/data/{other.name}/no-such-secret")
+    expect(403, "list the audit logs", "GET", "sys/audit")
+    expect(403, "look at its own token", "GET", "auth/token/lookup-self")
+    return {"wrong": wrong, "signatures": signatures, "request_id": document["request_id"]}
+
+
+def signature_is_good(L: Layout, public_key_hex: str, signature: str) -> bool:
+    # The fixed start of an Ed25519 public key in DER (RFC 8410).
+    der = bytes.fromhex("302a300506032b6570032100") + bytes.fromhex(public_key_hex)
+    if not signature.startswith("vault:v1:"):
+        return False
+    with tempfile.TemporaryDirectory(prefix="execution-substrate-vault-", dir=L.scratch_parent) as scratch:
+        for name, data in (("key", der), ("text", PROBE_TEXT), ("signature", base64.b64decode(signature.removeprefix("vault:v1:")))):
+            with open(os.path.join(scratch, name), "wb") as handle:
+                handle.write(data)
+        return run([L.openssl, "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", f"{scratch}/key", "-rawin",
+                    "-in", f"{scratch}/text", "-sigfile", f"{scratch}/signature"], check=False).returncode == 0
+
+
+def audit_log_has(L: Layout, request_id: str, since: int) -> bool:
+    for _ in range(25):
+        lines = run([L.journalctl, "--unit", L.unit, "--since", f"@{since}", "--output", "cat", "--no-pager", "--quiet"]).stdout
+        if request_id.encode("ascii") in lines:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def check(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
+    good = True
+
+    def report(name: str, problem: str) -> None:
+        nonlocal good
+        good = good and not problem
+        say(f"[{'fail' if problem else 'ok'}] {name}{': ' + problem if problem else ''}")
+
+    since = int(time.time())
+    unit = read_unit(L)
+    data = current_data_folder(L)
+    for folder in (L.server_dir, L.services_dir):
+        require_trusted_folder(L, folder)
+    report("Vault's service starts with the configuration of this script",
+           "" if unit.config == L.config and unit.enabled and read_file(L.dropin) == dropin_text(L, unit) else "it does not: run configure")
+    report("Vault's configuration is as this script writes it", "" if read_file(L.config) == config_text(L, data) else "it was changed: run configure")
+    report("Vault's certificate", certificate_problem(L, server_files(L), f"IP:{SERVER_NAME}")
+           or rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid))
+
+    vault = Vault(L)
+    try:
+        status = vault.request("GET", "sys/health")[0]
+        problem = {200: "", 501: "it is empty: run init", 503: "it is sealed: run unseal"}.get(status, f"HTTP {status}")
+    except Failure as exc:
+        problem = str(exc)
+    report("Vault is open", problem)
+    if problem:
+        return False
+
+    keys = {}
+    for service in SERVICES:
+        settings = read_file(settings_file(L, service))
+        if settings is None:
+            report(service.name, f"{settings_file(L, service)} is missing: run configure")
+            return False
+        keys[service.name] = json.loads(settings)["signing_keys"]
+    logins = []
+    for service in SERVICES:
+        account = accounts[service.name]
+        report(f"{service.name}'s login certificate", certificate_problem(L, login_files(L, service), login_san(service))
+               or rights_problem(L, login_files(L, service)[2], PRIVATE_KEY_MODE, account.pw_gid))
+        try:
+            answer = as_account(account, lambda service=service: try_service(L, service, keys))
+        except Failure as exc:
+            report(f"{service.name} can use Vault, as the user {account.pw_name}", str(exc))
+            continue
+        logins.append(answer["request_id"])
+        for key in keys[service.name]:
+            if not signature_is_good(L, key["public_key_hex"], answer["signatures"].get(key["name"], "")):
+                answer["wrong"].append(f"the signature of {key['name']} does not fit the public key in {settings_file(L, service)}")
+        report(f"{service.name} can do in Vault what it should, and no more", "; ".join(answer["wrong"]))
+    for request_id in logins[-1:]:
+        report("the audit log is written", "" if audit_log_has(L, request_id, since) else f"the journal of {L.unit} has no line for a login of this check: run configure")
+    return good
+
+
+# --- the actions ------------------------------------------------------------
+
+
+def open_with_key(vault: Vault, terminal: Terminal) -> tuple[str, str]:
+    """Ask for the unseal key until Vault accepts it. Returns it with a root
+    token, which the caller must revoke."""
+    for attempt in range(3):
+        key = terminal.ask_unseal_key()
+        try:
+            vault.unseal(key)
+            return key, vault.make_root_token(key)
+        except WrongKey as exc:
+            if attempt == 2:
+                raise
+            say(str(exc))
+    raise AssertionError("not reached")
+
+
+def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Terminal, key: str = "") -> bool:
+    """key is given when init has just made this Vault and opened it."""
+    unit, vault = read_unit(L), Vault(L)
+    data = current_data_folder(L)
+    if not vault.answers():
+        ensure_host_files(L, unit, data)
+        restart_vault(L, vault)
+    if key:
+        token = vault.make_root_token(key)
+    else:
+        key, token = open_with_key(vault, terminal)
+    with root_access(vault, token):
+        # Not before the key has been shown to be right: a restart seals Vault.
+        if ensure_host_files(L, unit, data) or unit.config != L.config or not unit.enabled:
+            restart_vault(L, vault)
+            vault.unseal(key)
+        revoke_other_tokens(vault)
+        ensure_engines(vault)
+        for service in SERVICES:
+            ensure_service(L, vault, service, accounts[service.name])
+        unknown = strangers(vault)
+    for name in unknown:
+        say(f"[fail] Vault holds something that this script did not make: {name}")
+    return check(L, accounts) and not unknown
+
+
+def init(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Terminal) -> bool:
+    unit, vault = read_unit(L), Vault(L)
+    terminal.write("This makes a new, empty Vault for AGS, EGS and ES on this host.\n\n"
+                   "  - A Vault that runs here now is stopped. Its data is not deleted.\n"
+                   "  - AGS and EGS get new signing keys. What the old keys signed has to be\n"
+                   "    signed again.\n"
+                   "  - You get one unseal key. Have your password manager open.\n\n")
+    if terminal.ask(f'Type "{CONFIRMATION}" to go on: ') != CONFIRMATION:
+        raise Failure("nothing was changed")
+    make_folder(L, L.data_parent)
+    for folder in (L.server_dir, os.path.dirname(L.dropin)):
+        make_folder(L, folder)
+    before = {path: read_file(path) for path in (L.config, L.dropin)}
+    data = f"{L.data_parent}/data-{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}"
+    os.mkdir(data, 0o700)
+    try:
+        os.chown(data, unit.account.pw_uid, unit.account.pw_gid)
+        ensure_host_files(L, unit, data)
+        restart_vault(L, vault)
+        made = vault.call("PUT", "sys/init", {"secret_shares": 1, "secret_threshold": 1})
+        key = made["keys_base64"][0]
+        terminal.hand_over(key)
+    except BaseException:
+        go_back(L, unit, before, data)
+        raise
+    old_config = before[L.config]
+    if old_config is not None:
+        write_file(L, f"{L.config}.before-{os.path.basename(data)}", old_config, 0o640, unit.account.pw_gid)
+    vault.unseal(key)
+    # This token is revoked at once, and configure makes its own from the
+    # unseal key: so the way that every later run takes is tried today.
+    with root_access(vault, made["root_token"]):
+        pass
+    return configure(L, accounts, terminal, key)
+
+
+def go_back(L: Layout, unit: Unit, before: dict[str, bytes | None], data: str) -> None:
+    """Undo init while nobody has the new unseal key."""
+    say("going back to how it was before")
+    run([L.systemctl, "stop", L.unit], check=False)
+    if before[L.config] is None:
+        remove_file(L.config)
+    else:
+        write_file(L, L.config, before[L.config], 0o640, unit.account.pw_gid)
+    if before[L.dropin] is None:
+        remove_file(L.dropin)
+    else:
+        write_file(L, L.dropin, before[L.dropin], 0o644)
+    shutil.rmtree(data)
+    run([L.systemctl, "daemon-reload"])
+    if unit.active:
+        run([L.systemctl, "reset-failed", L.unit], check=False)
+        run([L.systemctl, "start", L.unit])
+        say("the Vault from before runs again. It is sealed, as after every start")
+
+
+def unseal(L: Layout, terminal: Terminal) -> None:
+    current_data_folder(L)
+    vault = Vault(L)
+    if not vault.answers():
+        restart_vault(L, vault)
+    if vault.call("GET", "sys/seal-status")["sealed"]:
+        for attempt in range(3):
+            try:
+                vault.unseal(terminal.ask_unseal_key())
+                break
+            except WrongKey as exc:
+                if attempt == 2:
+                    raise
+                say(str(exc))
+
+
+def parse_accounts(values: list[str]) -> dict[str, pwd.struct_passwd]:
+    names = {service.name: service.name for service in SERVICES}
+    for value in values:
+        service, separator, user = value.partition("=")
+        if service not in names or not separator or not user:
+            raise ValueError(f"--account {value}: write it as SERVICE=USER, with one of the services {', '.join(names)}")
+        names[service] = user
+    return {service: find_account(user) for service, user in names.items()}
+
+
+def main(argv: list[str], L: Layout = Layout()) -> int:
+    parser = argparse.ArgumentParser(prog="vault_setup.sh", description="Set up, open and check the Vault that keeps the services' secrets.")
+    parser.add_argument("action", choices=("init", "configure", "unseal", "check"))
+    parser.add_argument("--account", action="append", default=[], metavar="SERVICE=USER",
+                        help="the user that a service runs as, when it is not named like the service")
+    arguments = parser.parse_args(argv)
+    if os.geteuid() != L.uid:
+        say("vault setup: run this as root, with sudo", sys.stderr)
+        return 1
+    os.umask(0o022)
+    stop_on_signals()
+    try:
+        keep_memory_private()
+        require_trusted_code(L)
+        accounts = parse_accounts(arguments.account)
+        if arguments.action == "check":
+            good = check(L, accounts)
+        else:
+            with only_one_run(L):
+                terminal = Terminal()
+                good = True
+                if arguments.action == "init":
+                    good = init(L, accounts, terminal)
+                elif arguments.action == "configure":
+                    good = configure(L, accounts, terminal)
+                else:
+                    unseal(L, terminal)
+                    say("Vault is open. The action check says whether the services can use it")
+                    return 0
+    except ValueError as exc:
+        parser.error(str(exc))
+    except Failure as exc:
+        say(f"vault setup: {exc}", sys.stderr)
+        return 1
+    except Stopped as exc:
+        say(f"vault setup: stopped by {exc}", sys.stderr)
+        return 1
+    except OSError as exc:
+        say(f"vault setup: {exc.filename or 'the system'}: {exc.strerror}", sys.stderr)
+        return 1
+    say("Result: everything is as it should be" if good else "Result: something needs attention, see the lines with [fail]")
+    return 0 if good else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

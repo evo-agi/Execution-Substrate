@@ -7163,6 +7163,13 @@ material must remain root-only on the remote host. It must not be copied into:
 If init or unseal material cannot be handled that way, the slice must stop
 instead of widening evidence or secret persistence.
 
+This posture, the reset helper below and the workload-auth bootstrap are for
+the Vault that workloads log in to. The Vault that keeps the services' own
+secrets is another one, with a setup, an unseal key and rules of its own:
+`scripts/vault_setup.sh`, in the contract [secret store](secret_store.md),
+section 7. A host runs one Vault at a time, so setting that one up stops this
+one. The reset helper and the workload-auth bootstrap must not be used on it.
+
 ### Disposable Vault reset/rebootstrap helper
 
 When the Remote Alpha Vault contents are disposable and the Shamir unseal key

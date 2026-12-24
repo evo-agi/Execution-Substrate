@@ -284,7 +284,7 @@ Keep the bounded supported-local proof honest about what this repo bootstraps fo
 **Explicit non-ownership**
 
 - Long-lived Nomad, Vault, or SPIRE lifecycle management for a real environment
-- Production Vault policy, secrets-engine, auth-method, or token lifecycle management
+- Production Vault policy, secrets-engine, auth-method, or token lifecycle management. The Vault that keeps the services' own secrets is not part of this proof: its setup is `scripts/vault_setup.sh` ([secret store](secret_store.md), section 7)
 - General machine orchestration, shared ecosystem infra reconciliation, or cross-repo environment ownership
 
 **Boundary note**

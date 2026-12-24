@@ -17,8 +17,8 @@ place without a change to a service.
 uses them yet: AGS and EGS still read their signing keys from their
 configuration files ([Signing keys](configuration.md#signing-keys)), and ES
 its Nomad token and result key from files. Each moves in its own change, which
-updates this paragraph. A script that sets Vault up for this contract does not
-exist yet either; section 6 says what it has to make.
+updates this paragraph. `scripts/vault_setup.sh` sets Vault up for this
+contract (section 7). No supported setup of a host runs it yet.
 
 The configuration keys on this page are proposed. The owner has not agreed to
 their names yet ([naming rules](naming.md), section 1).
@@ -42,7 +42,7 @@ These stay outside, because nothing could be read from the store without them:
   included. A service has to prove who it is before the store answers it, so
   one secret for each service is always on the disk;
 - whatever opens the store itself after a restart, such as Vault's unseal key.
-  It is never on the host.
+  It is never stored on the host.
 
 ## 3. The interface
 
@@ -167,7 +167,62 @@ How the Vault client uses Vault, and so what the setup of Vault has to provide:
 Vault stays sealed after a restart of the host until an operator unseals it.
 Until then no service that uses the store starts.
 
-## 7. Another store
+## 7. The setup of Vault
+
+`Bounded slice rule`
+
+`scripts/vault_setup.sh` gives a host the Vault of section 6, for AGS, EGS and
+ES. It runs as root on that host, and only from a copy that no other user can
+change, because whoever can change it can take the unseal key. The steps for an
+operator are in the runbook
+[Secret Store Setup](../../.runbooks/system/Governed%20Execution%20ES%20Secret%20Store%20Setup.md).
+
+| Action | What it does | What it asks for |
+| --- | --- | --- |
+| `init` | makes a new, empty Vault, then does what `configure` does | a confirmation, and the new unseal key typed back |
+| `configure` | makes everything as this page says, and keeps the keys and certificates that are good | the unseal key |
+| `unseal` | opens Vault after a restart | the unseal key |
+| `check` | says whether each service can do in Vault what it should and no more. It tries this as the service's user, and changes nothing | nothing |
+
+| Place on the host | What | Who can read it |
+| --- | --- | --- |
+| `/etc/execution-substrate/vault/` | Vault's configuration, certificate and private key | the private key and the configuration: root and Vault's group |
+| `/etc/execution-substrate/secret-store/` | Vault's CA; for each service its login certificate with CA and private key, and its settings | a private key: root and that service's group. The rest: everyone |
+| `/var/lib/execution-substrate-vault/data-<time>/` | what a Vault stores, encrypted by Vault | Vault's user |
+| `/etc/systemd/system/vault.service.d/50-execution-substrate.conf` | makes `vault.service` of HashiCorp's package start with this configuration | everyone |
+
+- **One unseal key.** `init` shows it once, at the operator's terminal, and
+  goes on only when it has been typed back. If the operator stops before that,
+  the host gets back the Vault it had. The key is not printed to the output,
+  logged, written to a file or put on a command line, and it is asked for at a
+  terminal only. Without it, everything in that Vault is lost: the services
+  then need new signing keys from a new `init`.
+- **No root token is kept.** `configure` has Vault make one from the unseal
+  key. At its end it revokes that token, and at its start every other token
+  that Vault has stored.
+- **What the script does not know is a fault.** When Vault holds a login
+  method, an engine, a role, a policy, a signing key or an audit log that the
+  script does not make, `configure` names it, leaves it alone and fails.
+- **Only this host.** Vault listens at `127.0.0.1`, and a role takes a login
+  only from there.
+- **Every request is logged.** Vault writes its audit log to the journal of
+  `vault.service`, with tokens, secrets and signatures as keyed hashes.
+- **Certificates last 10 years.** `check` fails when one has less than 90 days
+  left, and `configure` then makes a new one. The service has to be restarted
+  after that, because it reads its certificate only when it starts.
+- **Signing keys are numbered**, `ags-signing-1` being the first of AGS. Vault
+  makes them and never gives out the private part. `configure` makes the first
+  one when a service has none.
+- **Settings.** `<service>.json` in the second folder holds the group
+  `secret_store` for the service's configuration, and the names and public keys
+  of its signing keys. It holds nothing secret, and no service reads it.
+- **An earlier Vault** on the host is stopped, and neither its data nor its
+  configuration is deleted. The older scripts for the Vault of Remote Alpha
+  (`scripts/remote_alpha_reset_disposable_vault.sh` and
+  `scripts/remote_alpha_vault_workload_auth_bootstrap.sh`) are for that Vault
+  and must not be used on this one.
+
+## 8. Another store
 
 A store can take Vault's place when it can do two things: give out a text by
 name to a caller it has authenticated, and sign with an Ed25519 key that it
@@ -183,7 +238,7 @@ does not give out. It then needs:
 Nothing that only Vault has may reach the interface. In particular, no service
 asks for Vault's short-lived Nomad tokens.
 
-## 8. Ownership
+## 9. Ownership
 
 - `internal/secretstore` owns the interface, the rules for names and sizes, and
   the checked signer. It owns no secret and decides nothing about who may have
@@ -193,9 +248,10 @@ asks for Vault's short-lived Nomad tokens.
   services' own secrets.
 - Each service owns which secrets it asks for, under which names, and what a
   failure means to its callers.
-- The operator's setup owns the keys, roles and policies in the store.
+- The operator's setup owns the keys, roles and policies in the store. For Vault
+  that is `scripts/vault_setup.sh`, and no other script may change them.
 
-## 9. Open questions
+## 10. Open questions
 
 `Reopened redesign seam`
 
