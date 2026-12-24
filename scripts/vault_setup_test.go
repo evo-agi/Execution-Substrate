@@ -1472,7 +1472,11 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 		t.Fatal(err)
 	}
 	notVaults := link + " was not made by Vault, so somebody else could write there. Look where Vault's own file is"
-	h.run(t, "check").requireFailure(t, "[fail] Vault's data is for its user only: "+notVaults)
+	run = h.run(t, "check")
+	run.requireFailure(t, "[fail] Vault's data is for its user only: "+notVaults)
+	if strings.Contains(run.output, notVaults+": run configure") {
+		t.Errorf("check advises configure, which refuses this too:\n%s", run.output)
+	}
 	for _, action := range []string{"configure", "unseal"} {
 		h.run(t, action).requireFailure(t, "vault setup: "+notVaults)
 	}
@@ -2204,8 +2208,18 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 		}
 
 		t.Run("files that change nothing for Vault", func(t *testing.T) {
+			// Another name for Vault, and a file for every unit whose name starts with my-own-.
+			link("vault.service")(t, "systemd/my-own-vault.service")
+			if err := os.Mkdir(h.path("systemd/my-own-.service.d"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			file(t, "systemd/my-own-.service.d/50-shared.conf")
+			h.systemctl(t, "daemon-reload")
+			h.configure(t).requireGood(t)
 			for _, name := range []string{
-				"run/systemd/vault.service.d/" + filepath.Base(dropin), "run/systemd/vault.service.d/" + filepath.Base(otherDropin), // others come first
+				// A file with the same name comes first.
+				"run/systemd/vault.service.d/" + filepath.Base(dropin), "run/systemd/vault.service.d/" + filepath.Base(otherDropin),
+				"run/systemd/service.d/" + filepath.Base(otherDropin), "systemd/my-.service.d/50-shared.conf",
 				"run/systemd/vault.service.d/read.me", "run/systemd/vault.service.wants/es.service", "run/systemd/es.service", "systemd/es.service.d/more.conf", unitFile + ".old",
 			} {
 				if err := os.MkdirAll(filepath.Dir(h.path(name)), 0o755); err != nil {
@@ -2216,7 +2230,10 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 			link("es.service")(t, "run/systemd/ags.service")
 			link("vault.service")(t, "run/systemd/vault.socket")
 			h.run(t, "check").requireGood(t)
-			for _, name := range []string{"run/systemd", "systemd/es.service.d", unitFile + ".old", otherDropin} {
+			for _, name := range []string{
+				"run/systemd", "systemd/es.service.d", unitFile + ".old", otherDropin,
+				"systemd/my-own-vault.service", "systemd/my-own-.service.d", "systemd/my-.service.d",
+			} {
 				if err := os.RemoveAll(h.path(name)); err != nil {
 					t.Fatal(err)
 				}
