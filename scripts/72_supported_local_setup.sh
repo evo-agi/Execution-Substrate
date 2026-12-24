@@ -1705,6 +1705,11 @@ EOF
 }
 
 setup() {
+  # The services refuse a path whose folders their group or others can write
+  # (.docs/system_overview/configuration.md, "Paths a service trusts"), so
+  # nothing made here is, whatever the caller's umask.
+  umask g-w,o-w
+
   require_command openssl
   require_command python3
   require_command curl
