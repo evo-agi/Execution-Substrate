@@ -1168,6 +1168,80 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		}
 	})
 
+	t.Run(factory.name+"/progress-claim-missing-or-another-original", func(t *testing.T) {
+		if factory.openCurrent == nil {
+			t.Fatal("conformance factory has no current-schema handle")
+		}
+		handle := factory.openCurrent(t)
+		defer handle.close(t)
+		ctx := context.Background()
+		keys := fixtureReplayKeys(t, 161)
+		if _, err := handle.store.reserveReplaySealUse(ctx, keys, [32]byte{0x65}, false); err != nil {
+			t.Fatalf("reserve progress keys: %v", err)
+		}
+		progressNext := func(t *testing.T, before durableClaimRecord) durableClaimRecord {
+			t.Helper()
+			pre, err := NewPendingBeforeAssignment(before.claim, before.plan)
+			if err != nil {
+				t.Fatalf("pending before assignment: %v", err)
+			}
+			run := mustPrivateRunRef(t, bytes.Repeat([]byte{0x74}, 32))
+			assigned, err := AssignRun(pre, run)
+			if err != nil {
+				t.Fatalf("assign run: %v", err)
+			}
+			op, err := deriveDurableOperationDescriptor(NewFixtureMutationRef([32]byte{0x75}).value,
+				durableOperationAssignRun, before.revision, operationPartRunRef(run))
+			if err != nil {
+				t.Fatalf("assign operation: %v", err)
+			}
+			at := someClaimTime(before.createdAt)
+			next, err := before.withPhaseAndOperation(assigned, op, before.createdAt, at, before.effects, before.retention)
+			if err != nil {
+				t.Fatalf("next progress record: %v", err)
+			}
+			return next
+		}
+		missingFixture := newConformanceOperationalFixture(t, 33)
+		missingDescriptor := conformanceProgressDescriptor(t, keys, 34)
+		missingBefore, err := newProgressInitialClaim(
+			missingFixture.claim, missingFixture.plan, durablePhasePendingBeforeAssignment, missingDescriptor, missingFixture.now)
+		if err != nil {
+			t.Fatalf("missing progress initial: %v", err)
+		}
+		missingBefore.progressRowID = 1
+		missingNext := progressNext(t, missingBefore)
+		reply, err := handle.store.compareAndSwapProgress(ctx, missingBefore, missingNext, keys)
+		if !errors.Is(err, errClaimStoreUnavailable) || reply.applied || reply.occupied || reply.unknown {
+			t.Fatalf("missing progress claim: reply=%+v error=%v", reply, err)
+		}
+		if _, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: missingBefore.claim}); !errors.Is(err, errClaimStoreNotFound) {
+			t.Fatalf("missing progress claim was written: %v", err)
+		}
+		storedFixture := newConformanceOperationalFixture(t, 35)
+		storedDescriptor := conformanceProgressDescriptor(t, keys, 36)
+		storedInitial, err := newProgressInitialClaim(
+			storedFixture.claim, storedFixture.plan, durablePhasePendingBeforeAssignment, storedDescriptor, storedFixture.now)
+		if err != nil {
+			t.Fatalf("stored progress initial: %v", err)
+		}
+		stored, err := handle.store.establishProgressRow(ctx, storedInitial)
+		if err != nil || !stored.applied {
+			t.Fatalf("establish stored progress: applied=%t error=%v", stored.applied, err)
+		}
+		otherBefore := stored.record.clone()
+		otherBefore.replay.intentMAC[0] ^= 0xff
+		otherNext := progressNext(t, otherBefore)
+		reply, err = handle.store.compareAndSwapProgress(ctx, otherBefore, otherNext, keys)
+		if !errors.Is(err, errClaimStoreUnavailable) || reply.applied || reply.occupied || reply.unknown {
+			t.Fatalf("another progress original: reply=%+v error=%v", reply, err)
+		}
+		loaded, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: stored.record.claim})
+		if err != nil || !loaded.equal(stored.record) {
+			t.Fatalf("another progress original changed stored claim: equal=%t error=%v", loaded.equal(stored.record), err)
+		}
+	})
+
 	t.Run(factory.name+"/operational-full-store-and-expired-row", func(t *testing.T) {
 		if factory.openCurrent == nil {
 			t.Fatal("conformance factory has no current-schema handle")

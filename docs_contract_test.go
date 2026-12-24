@@ -14988,8 +14988,15 @@ func TestOperationalSubmitHandoffContractSelection(t *testing.T) {
 	if !strings.Contains(prestageSource, "prestage.Disposition() != reliablesubmit.OperationalNoChange ||\n\t\tprestage.Reason() != reliablesubmit.OperationalReasonNone") {
 		t.Fatal("admission lacks the complete positive pre-stage result gate")
 	}
-	// No test can make flock fail in another way than on a held lock.
-	if !strings.Contains(mustRead(t, "es/admission/staging_custody.go"), "\n\t\tif err := unix.Flock(rootFD, unix.LOCK_EX|unix.LOCK_NB); err != nil {\n") {
+	// No test can make flock fail in another way than on a held lock, so the
+	// whole branch that classifies only EWOULDBLOCK as a held lock is held here.
+	lockBranch := "\n\t\tif err := unix.Flock(rootFD, unix.LOCK_EX|unix.LOCK_NB); err != nil {\n" +
+		"\t\t\tif errors.Is(err, unix.EWOULDBLOCK) {\n" +
+		"\t\t\t\terr = runRootBusyError{}\n" +
+		"\t\t\t}\n" +
+		"\t\t\treturn failAfterCreation(fmt.Errorf(\"lock run staging root: %w\", err))\n" +
+		"\t\t}\n"
+	if !strings.Contains(mustRead(t, "es/admission/staging_custody.go"), lockBranch) {
 		t.Fatal("an error of the stage lock can pass for a held lock")
 	}
 	// Nor can one see what reached the disk. The writer of a staged file takes

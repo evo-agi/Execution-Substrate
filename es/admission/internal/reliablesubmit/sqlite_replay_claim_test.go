@@ -91,6 +91,32 @@ func TestSQLiteV3TargetedSameKeyClaimLoad(t *testing.T) {
 	}
 }
 
+func TestSQLiteEstablishClaimPreCommitCleanupFailure(t *testing.T) {
+	ctx := context.Background()
+	store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "establish-cleanup.sqlite3"))
+	defer store.close()
+	store.db.SetMaxOpenConns(1)
+	store.db.SetMaxIdleConns(1)
+	record, descriptor := syntheticReplayRecordFixture(t)
+	registerSyntheticRecordKeys(t, store, descriptor)
+	if _, err := store.db.ExecContext(ctx, `CREATE TRIGGER test_establish_precommit_rollback
+BEFORE INSERT ON reliable_submit_claims
+BEGIN SELECT RAISE(ROLLBACK, 'synthetic establish pre-commit rollback'); END`); err != nil {
+		t.Fatal(err)
+	}
+	result, err := store.establishClaim(ctx, establishClaimCommand{record: record})
+	if !errors.Is(err, errClaimStoreCommitUnknown) || result.created || result.record.claim.Valid() {
+		t.Fatalf("failed pre-commit cleanup result=%+v error=%v", result, err)
+	}
+	if _, err := store.db.ExecContext(ctx, "DROP TRIGGER test_establish_precommit_rollback"); err != nil {
+		t.Fatal(err)
+	}
+	created, err := store.establishClaim(ctx, establishClaimCommand{record: record})
+	if err != nil || !created.created || !created.record.equal(record) {
+		t.Fatalf("later establishClaim failed: created=%t error=%v", created.created, err)
+	}
+}
+
 func TestSQLiteV3OrdinaryInsertLoadRetireAndIncrement(t *testing.T) {
 	ctx := context.Background()
 	store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "synthetic.sqlite3"))

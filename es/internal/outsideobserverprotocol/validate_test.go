@@ -415,6 +415,20 @@ func TestJournalLocalSelfConsistencyDoesNotNeedHistory(t *testing.T) {
 	closeoutRefreshCommitHashes(t, c)
 	closeoutExpectField(t, closeoutParseShape("JournalCommit", testJSON(t, c)), "next_source_state")
 	for _, tc := range []struct {
+		kind  string
+		wrong []string
+	}{
+		{"COMPLETE", []string{"OPEN", "ABORTED"}},
+		{"ABORT", []string{"OPEN", "COMPLETE"}},
+	} {
+		for _, state := range tc.wrong {
+			c := testCommit(t)
+			setFixture(c, "transaction_kind", tc.kind, "next_source_state", state)
+			closeoutRefreshCommitHashes(t, c)
+			closeoutExpectField(t, closeoutParseShape("JournalCommit", testJSON(t, c)), "next_source_state")
+		}
+	}
+	for _, tc := range []struct {
 		failure bool
 		kind    string
 	}{{false, "COMPLETE"}, {true, "ABORT"}} {
