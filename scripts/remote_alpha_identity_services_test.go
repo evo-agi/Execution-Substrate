@@ -204,7 +204,7 @@ func withIdentityServices(b *spireAgentHelperBox) *identityServicesBox {
 	box.es(nil)
 	b.write(box.esUnit, identityServicesESUnit, 0o644)
 	b.writeJSON(box.esConfig, map[string]any{"execution": map[string]any{}})
-	b.writeJSON(box.containers, map[string][]string{"c0ffee0000000000": {"/srv/execution/staging/run-1", filepath.Dir(b.agentSock) + "-notes"}})
+	b.writeJSON(box.containers, map[string][]string{"c0ffee0000000000": {"/srv/execution/staging/run-1", filepath.Dir(b.agentSock) + "-notes", strings.TrimSuffix(filepath.Dir(b.agentSock), "s")}})
 	docker := filepath.Join(b.root, "bin", "docker")
 	b.write(docker, "#!"+b.python+"\n"+fmt.Sprintf(identityServicesFakeDocker, box.containers), 0o755)
 	source := filepath.Join(b.root, "src")
@@ -433,6 +433,12 @@ func TestRemoteAlphaIdentityServicesOffFinishesWhatIsLeft(t *testing.T) {
 			t.Errorf("with only the timer off, %s is reported as %v", unit, check)
 		}
 	}
+	b.services("off", "--apply").expect(t, 0, "off")
+	b.expectStates("off")
+
+	// Someone started two of them again. ES's unit file needs no edit now.
+	b.ctl("enable", "--now", "spire-server.service")
+	b.ctl("enable", "--now", "spire-agent.service")
 	b.services("off", "--apply").expect(t, 0, "off")
 	b.expectStates("off")
 
@@ -809,46 +815,69 @@ func TestRemoteAlphaIdentityServicesOffPutsTheUnitFileBack(t *testing.T) {
 	}
 }
 
-// A stop signal ends off, and a second one does not end it before the old file
-// is back and systemd has read it.
-func TestRemoteAlphaIdentityServicesOffPutsTheUnitFileBackThroughASecondSignal(t *testing.T) {
-	b := newIdentityServicesBox(t)
-	before := b.everything()
-	heldReloads := func() int {
-		data, _ := os.ReadFile(filepath.Join(b.stateDir, "held-reloads"))
-		return strings.Count(string(data), "\n")
-	}
-	hold := filepath.Join(b.stateDir, "hold-reload")
-	b.write(hold, "", 0o644)
-	cmd := b.servicesCommand("off", "--apply")
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	b.waitFor("systemd to read the edited file", 20*time.Second, func() bool { return heldReloads() == 1 })
-	if got := string(spireAgentHelperRead(t, b.esUnit)); got != identityServicesESUnitAfter {
-		t.Fatalf("es.service is not edited yet:\n%s", got)
-	}
-	_ = cmd.Process.Signal(syscall.SIGTERM)
-	b.waitFor("systemd to read the old file", 20*time.Second, func() bool { return heldReloads() == 2 })
-	for _, sig := range []os.Signal{syscall.SIGTERM, syscall.SIGHUP, os.Interrupt} {
-		_ = cmd.Process.Signal(sig)
-	}
-	time.Sleep(200 * time.Millisecond)
-	if err := os.Remove(hold); err != nil {
-		t.Fatal(err)
-	}
-	_ = cmd.Wait()
-	var report map[string]any
-	if err := json.Unmarshal(out.Bytes(), &report); err != nil || report["result"] != "failed" || report["message"] != "stopped by SIGTERM" || !strings.Contains(fmt.Sprint(report["actions"]), "put "+b.esUnit+" back as before") {
-		t.Errorf("the stopped off reports (%v) %s", err, out.String())
-	}
-	delete(before, b.backups)
-	after := b.everything()
-	delete(after, b.backups)
-	if !reflect.DeepEqual(before, after) {
-		t.Errorf("a stopped off changed\n%v\nto\n%v", before, after)
+// A stop signal ends off, but not before the old file is back and systemd has
+// read it: neither a second signal, nor a first one that comes while off puts
+// the file back for another reason.
+func TestRemoteAlphaIdentityServicesOffPutsTheUnitFileBackThroughASignal(t *testing.T) {
+	for name, tc := range map[string]struct {
+		tied   bool // systemd still ties ES to SPIRE after the edit
+		signal bool // while systemd reads the edited file
+	}{
+		"a second signal":                {signal: true},
+		"a first signal after a failure": {tied: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newIdentityServicesBox(t)
+			if tc.tied {
+				b.es(map[string]any{"requires": []string{"spire-agent.service"}, "reads_requires": false})
+			}
+			before := b.everything()
+			held := func(n int) func() bool {
+				return func() bool {
+					data, _ := os.ReadFile(filepath.Join(b.stateDir, "held-reloads"))
+					return strings.Count(string(data), "\n") == n
+				}
+			}
+			hold := filepath.Join(b.stateDir, "hold-reload")
+			b.write(hold, map[bool]string{true: "0", false: "1"}[tc.signal], 0o644)
+			cmd := b.servicesCommand("off", "--apply")
+			var out bytes.Buffer
+			cmd.Stdout = &out
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			n := 1
+			if tc.signal {
+				b.waitFor("systemd to read the edited file", 20*time.Second, held(n))
+				if got := string(spireAgentHelperRead(t, b.esUnit)); got != identityServicesESUnitAfter {
+					t.Fatalf("es.service is not edited yet:\n%s", got)
+				}
+				_ = cmd.Process.Signal(syscall.SIGTERM)
+				n++
+			}
+			b.waitFor("systemd to read the old file", 20*time.Second, held(n))
+			for _, sig := range []os.Signal{syscall.SIGTERM, syscall.SIGHUP, os.Interrupt} {
+				_ = cmd.Process.Signal(sig)
+				time.Sleep(100 * time.Millisecond)
+			}
+			if err := os.Remove(hold); err != nil {
+				t.Fatal(err)
+			}
+			_ = cmd.Wait()
+			var report map[string]any
+			if err := json.Unmarshal(out.Bytes(), &report); err != nil || report["result"] != "failed" || !strings.HasPrefix(fmt.Sprint(report["message"]), "stopped by SIG") || !strings.Contains(fmt.Sprint(report["actions"]), "put "+b.esUnit+" back as before") {
+				t.Errorf("the stopped off reports (%v) %s", err, out.String())
+			}
+			delete(before, b.backups)
+			after := b.everything()
+			delete(after, b.backups)
+			if !reflect.DeepEqual(before, after) {
+				t.Errorf("a stopped off changed\n%v\nto\n%v", before, after)
+			}
+			if loaded := string(spireAgentHelperRead(t, filepath.Join(b.stateDir, "es.service.loaded-definition"))); !strings.Contains(loaded, fmt.Sprintf("%x", identityServicesESUnit)) {
+				t.Error("systemd has not read the old file")
+			}
+		})
 	}
 }
 
@@ -1059,6 +1088,14 @@ func TestRemoteAlphaIdentityServicesStatus(t *testing.T) {
 		t.Errorf("a failed server is reported as %v", check)
 	}
 	b.services("off", "--apply").expect(t, 0, "off")
+	for _, unit := range identityServicesUnits {
+		b.sleeping(unit, map[string]any{"props": map[string]string{"ActiveState": "failed"}})
+	}
+	b.services("status").expect(t, 1, "attention")
+	for _, unit := range identityServicesUnits {
+		b.sleeping(unit, map[string]any{"timer": unit == identityServicesTimer})
+	}
+	b.services("status").expect(t, 0, "off")
 	b.ctl("start", "spire-server.service")
 	unasked := b.services("status")
 	unasked.expect(t, 1, "attention")
@@ -1154,6 +1191,7 @@ func TestRemoteAlphaIdentityServicesAbsentUnits(t *testing.T) {
 		absent(unit, false)
 	}
 	absent(identityServicesTimer, true)
+	b.services("status").expect(t, 0, "off")
 	on := b.services("on")
 	on.expect(t, 0, "planned")
 	if plan := fmt.Sprint(on.report["plan"]); strings.Contains(plan, identityServicesTimer) || !strings.Contains(plan, "spire-agent.service") || strings.Contains(plan, "vault") {

@@ -347,8 +347,8 @@ def edit_es_unit(r, rep, edits: list[UnitFile]) -> None:
             for edit in edits:
                 spire.atomic_write(edit.path, edit.old, stat.S_IMODE(edit.st.st_mode), edit.st.st_uid, edit.st.st_gid)
             r.run([L.systemctl_bin, "daemon-reload"], timeout=120)
-        if edits:
-            rep.action(f"put {', '.join(e.path for e in edits)} back as before")
+            if edits:
+                rep.action(f"put {', '.join(e.path for e in edits)} back as before")
         raise
     if not edits:
         rep.action(f"had systemd read {L.es_unit} again; it no longer needs these services")

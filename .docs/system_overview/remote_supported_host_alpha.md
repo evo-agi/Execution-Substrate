@@ -6006,7 +6006,8 @@ Switched off means that systemd reports each of the three as `inactive` and
 them. So each is stopped, and does not start at boot. One that failed, or that
 is stopped but still starts at boot, is not switched off. Something else
 stopped it, and every check below treats that as a fault, just as it does a
-SPIRE program that systemd does not know. All host tools judge this with the
+SPIRE program that systemd does not know. The switch, the SPIRE agent helper,
+the ES upgrade and the runtime/security boundary checker judge this with the
 same code.
 
 Operator interface (run as root on the host):
