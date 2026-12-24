@@ -334,16 +334,10 @@ exit 1
 	}
 
 	for _, name := range []string{"ssh", "chown", "chmod", "rm", "tar", "install", "mv"} {
-		ownFolder := ""
-		if name == "rm" {
-			// The checker removes one thing: its own temporary folder.
-			ownFolder = `case "$#:$1 $2 $3" in "3:-rf -- "*/tmp.*) exec /bin/rm "$@" ;; esac`
-		}
 		writeExecutable(t, dir, name, fmt.Sprintf(`#!/bin/sh
-%s
 printf '%%s\n' %q >> %q
 exit 97
-`, ownFolder, name, mutationLogPath))
+`, name, mutationLogPath))
 	}
 }
 

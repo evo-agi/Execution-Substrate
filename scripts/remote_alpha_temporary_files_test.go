@@ -575,7 +575,8 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckLeavesNoTemporaryFiles(t *testin
 		prints  bool   // the summary is printed, and written to a summary path
 		signal  bool
 		says    string
-		early   bool // it ends before it makes a temporary folder
+		early   bool   // it ends before it makes a temporary folder
+		during  string // done while the check runs
 	}{
 		{name: "printed", prints: true},
 		{name: "written", summary: "new/summary.json", prints: true},
@@ -588,7 +589,11 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckLeavesNoTemporaryFiles(t *testin
 		{name: "a link at the summary's name", summary: "link.json", says: "link.json is a symbolic link; refusing to write it", early: true},
 		{name: "a link to a folder at the summary's name", summary: "folder-link", says: "folder-link is a symbolic link; refusing to write it", early: true},
 		{name: "a folder at the summary's name", summary: "linked", says: "linked is a directory; refusing to write it", early: true},
+		{name: "summary not copied", failing: "cat", summary: "summary.json"},
+		{name: "summary's mode not set", failing: "chmod", summary: "summary.json"},
 		{name: "summary not written", failing: "mv", summary: "summary.json"},
+		{name: "a link put at the summary's name", during: `ln -s "$TEST_ROOT/file" "$TEST_ROOT/new.json"`, summary: "new.json", says: "new.json is a symbolic link; refusing to write it"},
+		{name: "a folder opened to others", during: `/bin/chmod 0777 "$TEST_ROOT/linked"`, summary: "linked/summary.json", says: "linked can be written by its group or others"},
 		{name: "stopped by a signal", summary: "summary.json", signal: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -639,6 +644,12 @@ exec %[3]q "$@"
 			if tc.signal {
 				writeExecutable(t, bin, "systemctl", "#!/bin/sh\nkill -TERM 0\n")
 			}
+			if tc.during != "" {
+				writeExecutable(t, bin, "systemctl", "#!/bin/sh\n"+tc.during+" 2>/dev/null\nexit 1\n")
+			}
+			if tc.failing == "cat" {
+				writeExecutable(t, bin, "cat", "#!/bin/sh\necho '{'\nexit 1\n")
+			}
 			target := filepath.Join(root, "file")
 			writeFile(t, target, []byte(untouched), 0o644)
 			if err := os.Symlink(target, filepath.Join(root, "link.json")); err != nil {
@@ -656,7 +667,7 @@ exec %[3]q "$@"
 			}
 			command := exec.Command("/bin/bash", args...)
 			command.Dir = executionSubstrateRepoRoot
-			command.Env = envWithPath(bin, "TMPDIR="+folder, "TEST_FAILING_COMMAND="+tc.failing)
+			command.Env = envWithPath(bin, "TMPDIR="+folder, "TEST_FAILING_COMMAND="+tc.failing, "TEST_ROOT="+root)
 			command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			var stderr strings.Builder
 			command.Stderr = &stderr
