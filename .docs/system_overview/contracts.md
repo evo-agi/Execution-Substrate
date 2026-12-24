@@ -424,9 +424,22 @@ whose private half is public, or that needs none, proves nothing.
 `Reopened redesign seam`
 
 - Private signer keys are held inline in the AGS and EGS configuration
-  files, protected by the file's owner and mode. A separate key file or
-  key-custody service with its own checks, and key rotation as a service
-  operation rather than a configuration change, are not designed.
+  files, protected by the file's owner and mode. The secret store contract
+  (section 3C) replaces that: the keys move into a store that signs. AGS and
+  EGS do not use it yet. Key rotation as a service operation rather than a
+  configuration change is not designed.
+
+## 3C. Secret Store Contract
+
+`Bounded slice rule`
+
+The services reach the secrets that they do not keep themselves through one
+interface, `internal/secretstore`: read a secret by its name, and have a
+message signed by a key that no service can read. The store is Vault, and only `internal/secretstore/vault` knows that. No service uses the interface
+yet. The contract is on its own page,
+[secret store](secret_store.md): what belongs in the store, the interface, the
+`secret_store` configuration group, how a service behaves when the store fails,
+and what Vault has to provide.
 
 ## 4. Workload-Zone Vault Runtime-Config Contract
 
