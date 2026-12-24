@@ -234,8 +234,16 @@ operator are in the runbook
   own, and nobody else may be in the group of one, because a private key is
   for that group. A service may run as root. `init` and `configure` refuse
   other users, and `check` names them.
-- **Vault runs with the files as they are.** When Vault was started before one
-  of its files was changed, `check` says so and `configure` restarts it.
+- **Vault runs as the script says.** The unit starts Vault with one
+  configuration file and no other argument. When Vault was started in another
+  way, or before its program or one of its files was changed, `check` says so
+  and `configure` restarts it.
+- **Nothing else changes the unit.** Another drop-in for `vault.service` could
+  open Vault to the network or start another program. `check` names it, and the
+  other actions refuse before they ask for anything. A drop-in that says only
+  which user Vault has is allowed. Vault's program must belong to root, and
+  nobody else may be able to change it. The unit file itself, from HashiCorp's
+  package, is taken as it is.
 - **Only root changes these files.** `check` names one that somebody else can
   change, or that has an access control list, and `configure` gives it back its
   rights. A private key that somebody else could read is replaced.
@@ -243,8 +251,9 @@ operator are in the runbook
   not run, or runs with another configuration, another program could answer at
   Vault's address, if it ever got hold of Vault's private key. So before
   it asks for the key, the script looks whether the program that listens there
-  is the unit's. If not, it restarts the unit, whose start fails while another
-  program has Vault's port. It looks again before it sends the key.
+  is the unit's, started as the script says. If not, it restarts the unit,
+  whose start fails while another program has Vault's port. It looks again
+  before it sends the key.
 - **Only this host.** Vault listens at `127.0.0.1`, and a role takes a login
   only from there.
 - **Every request is logged.** Vault writes its audit log to the journal of
@@ -257,7 +266,8 @@ operator are in the runbook
 - **Certificates last 10 years**, and the CA of each lasts a day longer, so the
   certificate is what ends first. `check` fails when one has less than 90 days
   left, and `configure` then makes a new one. The service has to be restarted
-  after that, because it reads its certificate only when it starts.
+  after that, because it reads its certificate only when it starts. The script
+  says so when it writes the certificate, and a later run does not say it again.
 - **Signing keys are numbered**, `ags-signing-1` being the first of AGS. Vault
   makes them, with export and plaintext backup off. `configure` makes the first
   one when a service has none. The script has no action yet that makes the next.

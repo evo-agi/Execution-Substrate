@@ -41,6 +41,7 @@ import ctypes
 import dataclasses
 import datetime
 import fcntl
+import functools
 import grp
 import http.client
 import json
@@ -211,18 +212,23 @@ def require_trusted_folder(L: Layout, path: str) -> None:
             raise Failure(f"{folder} must be a folder that belongs to root and that only root can change")
 
 
+def require_trusted_file(L: Layout, path: str) -> None:
+    """Nobody but root may be able to change the file path or put another in
+    its place."""
+    require_trusted_folder(L, os.path.dirname(path))
+    info = os.lstat(path)  # everyone may write to a link
+    if info.st_uid not in (0, L.uid) or info.st_mode & 0o022:
+        raise Failure(f"{path} must be a file that belongs to root and that only root can change")
+
+
 def require_trusted_code(L: Layout) -> None:
     """Whoever can change this code can take the unseal key at its next run.
     This finds no change that was made already. It refuses the places where
     one can be made, such as a checkout in someone's home folder."""
     own = os.path.realpath(__file__)
-    folder = os.path.dirname(own)
     try:
-        require_trusted_folder(L, folder)
-        for path in (own, os.path.join(os.path.dirname(folder), "vault_setup.sh")):
-            info = os.lstat(path)  # everyone may write to a link
-            if info.st_uid not in (0, L.uid) or info.st_mode & 0o022:
-                raise Failure(f"{path} must be a file that belongs to root and that only root can change")
+        for path in (own, os.path.join(os.path.dirname(os.path.dirname(own)), "vault_setup.sh")):
+            require_trusted_file(L, path)
     except Failure as exc:
         raise Failure(f"run this from a copy that only root can change. {exc}") from None
 
@@ -471,10 +477,11 @@ class Vault:
             return False
 
     def is_the_units_own(self) -> bool:
-        """Whether the program at Vault's address is the one that the unit
-        started. Whoever has ever had Vault's private key could answer there
-        instead, while the unit does not run or has another address."""
-        return listens(self.L, read_unit(self.L).pid)
+        """Whether the program at Vault's address is the unit's, started as the
+        unit says now. Whoever has ever had Vault's private key could answer
+        there instead, while the unit does not run or has another address."""
+        unit = read_unit(self.L)
+        return started_as_now(self.L, unit) and listens(self.L, unit.pid)
 
     def send_unseal_key(self, path: str, body: dict) -> tuple[int, dict]:
         """The only way in which the unseal key leaves this tool."""
@@ -523,8 +530,12 @@ class Vault:
 def root_access(vault: Vault, token: str):
     """Use a root token and revoke it, whatever happens in between."""
     vault.token = token
+    first = None
     try:
         yield
+    except BaseException as exc:
+        first = exc
+        raise
     finally:
         try:
             status = vault.request("POST", "auth/token/revoke-self")[0]
@@ -532,6 +543,8 @@ def root_access(vault: Vault, token: str):
             status = 0
             say(str(exc))
         if status != 204:
+            if first is not None:
+                say(f"what ended the run: {first}")
             raise Failure("the root token of this run could not be revoked: run this script's action configure, which revokes every old token")
 
 
@@ -603,6 +616,13 @@ def server_files(L: Layout) -> tuple[str, str, str]:
 PRIVATE_KEY_MODE = 0o640
 
 
+@functools.cache
+def advise_restart(service: str) -> None:
+    """Said at once, because a run that ends early has changed the files too,
+    and only once in a run."""
+    say(f"restart {service} if it runs: it reads its settings, its login certificate and Vault's CA only when it starts")
+
+
 def ensure_certificate(L: Layout, files: tuple[str, str, str], name: str, usage: str, san: str, gid: int) -> bool:
     """Make sure a certificate, its key and its CA are there and good, and
     that only root and the group gid can read the key. Returns whether the
@@ -634,7 +654,9 @@ class Unit:
     pid: int  # Vault's process, or 0
     account: pwd.struct_passwd
     binary: str
-    config: str
+    command: str  # the whole command, the program included
+    dropins: tuple[str, ...]  # the files besides the unit file that change the unit
+    reload_due: bool  # whether one of its files was changed since systemd read them
     started: float  # when Vault's process started, in seconds since 1970
     other_settings: tuple[str, ...]  # those of UNIT_SETTINGS that have another value
 
@@ -656,7 +678,8 @@ def find_account(name: str) -> pwd.struct_passwd:
 
 def read_unit(L: Layout) -> Unit:
     shown = run([L.systemctl, "show", L.unit, "--no-pager", "--timestamp=us+utc",
-                 "--property=" + ",".join(("LoadState", "ActiveState", "UnitFileState", "User", "ExecStart", "MainPID", "ExecMainStartTimestamp", *UNIT_SETTINGS))])
+                 "--property=" + ",".join(("LoadState", "ActiveState", "UnitFileState", "User", "ExecStart", "DropInPaths", "NeedDaemonReload", "MainPID",
+                                              "ExecMainStartTimestamp", *UNIT_SETTINGS))])
     values = dict(line.split("=", 1) for line in shown.stdout.decode("utf-8", "replace").splitlines() if "=" in line)
     command = re.search(r"path=(/\S+) ; argv\[\]=(.*?) ;", values.get("ExecStart", ""))
     if values.get("LoadState") != "loaded" or command is None:
@@ -664,9 +687,9 @@ def read_unit(L: Layout) -> Unit:
     account = find_account(values.get("User") or "root")
     if account.pw_uid == 0:
         raise Failure(f"{L.unit} runs as root: it needs User=vault, as in HashiCorp's package")
-    config = re.search(r"-config[= ](\S+)", command.group(2))
     return Unit(active=values.get("ActiveState") == "active", enabled=values.get("UnitFileState") == "enabled",
-                pid=int(values.get("MainPID") or 0), account=account, binary=command.group(1), config=config.group(1) if config else "",
+                pid=int(values.get("MainPID") or 0), account=account, binary=command.group(1), command=command.group(2),
+                dropins=tuple(values.get("DropInPaths", "").split()), reload_due=values.get("NeedDaemonReload") != "no",
                 started=seconds_since_1970(values.get("ExecMainStartTimestamp", "")),
                 other_settings=tuple(name for name, value in UNIT_SETTINGS.items() if values.get(name) != value))
 
@@ -734,6 +757,10 @@ cluster_addr = "https://127.0.0.1:{L.cluster_port}"
 """.encode("ascii")
 
 
+def wanted_command(L: Layout, unit: Unit) -> str:
+    return f"{unit.binary} server -config={L.config}"
+
+
 def dropin_text(L: Layout, unit: Unit) -> bytes:
     return f"""# Written by scripts/vault_setup.sh.
 [Unit]
@@ -743,7 +770,7 @@ ConditionFileNotEmpty={L.config}
 [Service]
 EnvironmentFile=
 ExecStart=
-ExecStart={unit.binary} server -config={L.config}
+ExecStart={wanted_command(L, unit)}
 LimitCORE=0
 MemorySwapMax=0
 # journald drops the lines of a unit above its limit, by default 10000 in 30
@@ -767,22 +794,77 @@ def ensure_host_files(L: Layout, unit: Unit, data: str) -> None:
     Vault has to be restarted to use them."""
     for folder in (L.server_dir, L.services_dir, os.path.dirname(L.dropin)):
         make_folder(L, folder)
-    ensure_certificate(L, server_files(L), "vault", "serverAuth", f"IP:{SERVER_NAME}", unit.account.pw_gid)
+    if ensure_certificate(L, server_files(L), "vault", "serverAuth", f"IP:{SERVER_NAME}", unit.account.pw_gid):
+        for service in SERVICES:
+            advise_restart(service.name)
     write_file(L, L.config, config_text(L, data), 0o640, unit.account.pw_gid)
     write_file(L, L.dropin, dropin_text(L, unit), 0o644)
 
 
+# A line of the drop-in with which scripts/remote_alpha_migrate_vault_service_user.sh
+# gives Vault its user.
+ACCOUNT_LINE = re.compile(rb"\[Service\]|(User|Group|UMask)=[\w.-]*|", re.ASCII)
+
+
+def says_only_the_account(path: str) -> bool:
+    data = read_file(path)
+    return data is not None and all(ACCOUNT_LINE.fullmatch(line) for line in data.splitlines())
+
+
+def foreign_problem(L: Layout, unit: Unit) -> str:
+    """What somebody else has to do with the program that the unit starts, or
+    ''. This script neither repairs that nor writes it into its own files."""
+    others = [path for path in unit.dropins if path != L.dropin and not says_only_the_account(path)]
+    if others:
+        return (f"{', '.join(others)} changes {L.unit} too, so Vault may do something else than this script set up. "
+                "Look what it is for, remove it, and run systemctl daemon-reload")
+    try:
+        require_trusted_file(L, os.path.realpath(unit.binary))
+    except Failure as exc:
+        return f"{L.unit} starts {unit.binary}, which others can change: {exc}"
+    return ""
+
+
+def require_nothing_foreign(L: Layout, unit: Unit) -> None:
+    problem = foreign_problem(L, unit)
+    if problem:
+        raise Failure(problem)
+
+
+def other_settings(L: Layout, unit: Unit) -> list[str]:
+    """What the unit has that the script's drop-in says differently."""
+    return [*(["ExecStart"] if unit.command != wanted_command(L, unit) else []), *unit.other_settings]
+
+
+def started_as_now(L: Layout, unit: Unit) -> bool:
+    """Whether Vault's process has the program and the command that this script
+    gives the unit. What systemctl shows is only what the next start takes."""
+    with contextlib.suppress(OSError):  # the process has ended
+        with open(f"/proc/{unit.pid}/cmdline", "rb") as handle:
+            command = handle.read().split(b"\0")
+        # Not the path of exe: the unit can see the files at other paths.
+        return command == [*map(os.fsencode, wanted_command(L, unit).split()), b""] and os.path.samefile(f"/proc/{unit.pid}/exe", unit.binary)
+    return False
+
+
 def start_problem(L: Layout, unit: Unit) -> str:
     """Why Vault does not run with the files as they are now, or ''."""
-    if unit.config != L.config or unit.other_settings or not unit.enabled or read_file(L.dropin) != dropin_text(L, unit):
+    problem = foreign_problem(L, unit)
+    if problem:
+        return problem
+    if other_settings(L, unit) or unit.reload_due or not unit.enabled or read_file(L.dropin) != dropin_text(L, unit):
         return f"{L.unit} has other settings: run configure"
     if not unit.active:
         return f"{L.unit} does not run: run unseal"
-    for path in (L.dropin, L.config, *server_files(L)[1:]):
+    # The folder changes when a file comes into it or goes, such as a drop-in
+    # that Vault was started with.
+    for path in (L.dropin, L.config, *server_files(L)[1:], os.path.realpath(unit.binary), os.path.dirname(L.dropin)):
         with contextlib.suppress(FileNotFoundError):
             # The time of the last change, which a copy or touch cannot set.
             if os.lstat(path).st_ctime >= unit.started:
                 return f"it was started before {path} was changed: run configure"
+    if not started_as_now(L, unit):
+        return "it was started with another command: run configure"
     return ""
 
 
@@ -842,10 +924,10 @@ def require_startable(L: Layout) -> None:
     """Have systemd read the unit again, and see that Vault can start as it should."""
     run([L.systemctl, "daemon-reload"])
     unit = read_unit(L)
-    other = [] if unit.config == L.config else ["ExecStart"]
-    other += unit.other_settings
+    require_nothing_foreign(L, unit)
+    other = other_settings(L, unit)
     if other:
-        raise Failure(f"{L.unit} does not start as {L.dropin} says: another file in {os.path.dirname(L.dropin)} changes {', '.join(other)}")
+        raise Failure(f"{L.unit} does not start as {L.dropin} says: this systemd has other values for {', '.join(other)}")
     as_account(unit.account, lambda: require_readable([L.config, *server_files(L)[1:]]))
 
 
@@ -1000,11 +1082,12 @@ def ensure_role(vault: Vault, service: Service, wanted: dict) -> None:
     say(f"role {service.name} written")
 
 
-def ensure_login(L: Layout, vault: Vault, service: Service, account: pwd.struct_passwd) -> tuple[bool, list[str]]:
-    """The service's login certificate, role and policy. Returns whether the
-    certificate is a new one, and the names of the service's signing keys."""
+def ensure_login(L: Layout, vault: Vault, service: Service, account: pwd.struct_passwd) -> list[str]:
+    """The service's login certificate, role and policy. Returns the names of
+    the service's signing keys."""
     files = login_files(L, service)
-    renewed = ensure_certificate(L, files, f"secret store login {service.name}", "clientAuth", login_san(service), account.pw_gid)
+    if ensure_certificate(L, files, f"secret store login {service.name}", "clientAuth", login_san(service), account.pw_gid):
+        advise_restart(service.name)
     names = choose_signing_keys(L, vault, service)
     policy = policy_text(service, names)
     path = f"sys/policies/acl/{service.name}"
@@ -1012,7 +1095,7 @@ def ensure_login(L: Layout, vault: Vault, service: Service, account: pwd.struct_
         vault.call("PUT", path, {"policy": policy})
         say(f"policy {service.name} written")
     ensure_role(vault, service, role_document(service, (read_file(files[0]) or b"").decode("ascii")))
-    return renewed, names
+    return names
 
 
 def settings_file(L: Layout, service: Service) -> str:
@@ -1233,19 +1316,18 @@ def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Termi
     """key is given when init has just made this Vault and opened it."""
     unit, vault = read_unit(L), Vault(L)
     data = current_data_folder(L)
+    require_nothing_foreign(L, unit)
     require_separate_accounts(L, unit, accounts)
-    old_ca = read_file(L.server_ca)
     # Whoever can read Vault's private key can take its place and be given the
     # unseal key, so such a key is replaced before the question.
     if not (vault.is_the_units_own() and vault.answers()) or rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid):
         ensure_host_files(L, unit, data)
         restart_vault(L, vault)
-    made_by_init = bool(key)
-    if made_by_init:
+    if key:
         token = vault.make_root_token(key)
     else:
         key, token = open_with_key(vault, terminal)
-    names, new_logins = {}, set()
+    names = {}
     with root_access(vault, token):
         # Not before the key has been shown to be right: a restart seals Vault.
         ensure_host_files(L, unit, data)
@@ -1257,16 +1339,14 @@ def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Termi
         # First the rights of all services, so that a wrong key, which ends the
         # run, does not leave one of them with more than it should have.
         for service in SERVICES:
-            renewed, names[service.name] = ensure_login(L, vault, service, accounts[service.name])
-            if renewed:
-                new_logins.add(service.name)
+            names[service.name] = ensure_login(L, vault, service, accounts[service.name])
         for service in SERVICES:
             keys = look_at_signing_keys(L, vault, service, names[service.name])
-            write_file(L, settings_file(L, service), settings_text(L, service, keys), 0o644)
+            path, text = settings_file(L, service), settings_text(L, service, keys)
+            if read_file(path) != text:
+                advise_restart(service.name)
+            write_file(L, path, text, 0o644)
         unknown = strangers(vault, {name for of_service in names.values() for name in of_service})
-    for service in SERVICES:
-        if made_by_init or service.name in new_logins or read_file(L.server_ca) != old_ca:
-            say(f"restart {service.name} if it runs: it reads its settings, its login certificate and Vault's CA only when it starts")
     for name in unknown:
         say(f"[fail] Vault holds something that this script did not make: {name}")
     return check(L, accounts) and not unknown
@@ -1274,6 +1354,7 @@ def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Termi
 
 def init(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Terminal) -> bool:
     unit, vault = read_unit(L), Vault(L)
+    require_nothing_foreign(L, unit)
     require_separate_accounts(L, unit, accounts)
     terminal.write("This makes a new, empty Vault for AGS, EGS and ES on this host.\n\n"
                    "  - A Vault that runs here now is stopped. Its data is not deleted.\n"
@@ -1354,11 +1435,12 @@ def unseal(L: Layout, terminal: Terminal) -> None:
     unit, vault = read_unit(L), Vault(L)
     # Whoever can read Vault's private key can take its place and be given the
     # unseal key.
+    require_nothing_foreign(L, unit)
     require_separate_accounts(L, unit, {})
     problem = rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid)
     if problem:
         raise Failure(f"{problem}: run this script's action configure")
-    if unit.config != L.config:
+    if unit.command != wanted_command(L, unit):
         raise Failure(f"{L.unit} starts a Vault with another configuration: run this script's action configure")
     if not (vault.is_the_units_own() and vault.answers()):
         restart_vault(L, vault)

@@ -129,7 +129,7 @@ Run this when `check` says so. The certificates last 10 years, and `check` fails
 ssh -t "$BOX_SSH" "sudo '$TOOL_DIR/vault_setup.sh' configure$ACCOUNTS"
 ```
 
-It asks for the unseal key, puts right what is not as it should be, says what it changed, and checks everything. It keeps the signing keys, and certificates that are still good. It restarts Vault only when Vault does not run with the files as they are now. If it says `restart <service> if it runs`, restart that service.
+It asks for the unseal key, puts right what is not as it should be, says what it changed, and checks everything. It keeps the signing keys, and certificates that are still good. It restarts Vault only when Vault does not run with the files as they are now. If it says `restart <service> if it runs`, restart that service, also when the run then failed or was cut off: the next run does not say it again. If you could not read what it said, because the connection or the power was gone, restart all three.
 
 ### 9. Go back to the Vault from before
 
@@ -203,7 +203,10 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | `another program on this host disturbed Vault while it made a root token. …` | run the step again. If it stays, somebody on the host keeps asking Vault: `sudo ss -tnp dst 127.0.0.1:8200` names the program |
 | `<name> and <name> have the same user <user>: …` | give each a user of its own, and correct `ACCOUNTS` (step 3) |
 | `the group of the user <user> has other members, who can read what is meant for <name>: …` | take them out of the group: `sudo gpasswd -d <member> <group>`. They could read the private key until now, so then do step 10 for a service. For `vault`, `sudo rm /etc/execution-substrate/vault-server/server.pem` and step 8 |
-| `vault.service does not start as … says: another file in … changes …` | `systemctl cat vault` shows all files. Remove the setting from the other one, then run the step again |
+| `<file> changes vault.service too, so Vault may do something else than this script set up. …` | `systemctl cat vault` shows what the file says. Find out who needs it. Then remove it, run `sudo systemctl daemon-reload`, and run the step again. If Vault ran with it, do step 8 |
+| `vault.service starts <program>, which others can change: …` | the line names the file or folder. If it is the program of HashiCorp's package, install the package again. If it is another program, find out who put it there. Remove `/etc/systemd/system/vault.service.d/50-execution-substrate.conf`, run `sudo systemctl daemon-reload`, and do step 8 |
+| `vault.service does not start as … says: this systemd has other values for …` | this systemd does not know these settings. It was tried with systemd 255 |
+| `what ended the run: …` | the first thing that went wrong. Put that right, then do step 8, which also revokes the root token that is left |
 | `Vault has a <kind> <name> of another kind: …` | someone made a part of Vault with the name that this script uses. Find out who needs it before you remove it, then step 8 |
 | `Vault makes no root token, because it was started with another configuration. …` | the line says it: `sudo systemctl stop vault.service`, then step 8 |
 | `systemctl start failed: …` | `journalctl -u vault` on the host says why. If it says `address already in use`, `sudo ss -tlnp 'sport = :8200'` names the program that has Vault's port. Stop it, find out who started it, and do not type the unseal key anywhere before it is gone. Then remove `/etc/execution-substrate/vault-server/server.pem` and run step 8, because the program may have Vault's private key |
