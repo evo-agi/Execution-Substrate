@@ -732,7 +732,8 @@ try:
     record=json.loads(sys.stdin.read(), object_pairs_hook=module._unique_pairs)
     module.validate_document(record, sys.argv[2], sys.argv[3] or None)
 except Exception as exc:
-    print(type(exc).__name__)
+    reason=exc.args[0] if exc.args else ""
+    print(type(exc).__name__+":"+str(reason))
     sys.exit(1)
 `
 	encoded, err := json.Marshal(record)
@@ -820,6 +821,22 @@ func TestRemoteAlphaESServiceTLSStatusReaderDocumentAcceptance(t *testing.T) {
 			}
 		})
 	}
+	t.Run("unknown scope name", func(t *testing.T) {
+		err := validateRemoteAlphaESTLSStatusDocument(t, pass, "unknown-scope", "", passFixture.root)
+		if err == nil || !strings.Contains(err.Error(), "Incomplete:record_scope") {
+			t.Fatalf("unknown scope refusal: %v", err)
+		}
+	})
+	t.Run("unknown record status", func(t *testing.T) {
+		record := copyRemoteAlphaESTLSRecord(t, pass)
+		record["topology"].([]any)[0].(map[string]any)["status"] = "unknown"
+		record["blockers"] = []any{"pass"}
+		record["result"] = map[string]any{"status": "fail", "ok": false}
+		err := validateRemoteAlphaESTLSStatusDocument(t, record, "artifact-registry", "", passFixture.root)
+		if err == nil || !strings.Contains(err.Error(), "Incomplete:record_status") {
+			t.Fatalf("unknown record status refusal: %v", err)
+		}
+	})
 }
 
 func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
@@ -1059,6 +1076,20 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 			t.Fatal("contradictory governance record accepted")
 		}
 	})
+	t.Run("artifact-registry resettle control", func(t *testing.T) {
+		record := copyRemoteAlphaESTLSRecord(t, arsPass)
+		resettle(record)
+		if err := validateRemoteAlphaESTLSStatusDocument(t, record, "artifact-registry", "", ars.root); err != nil {
+			t.Fatalf("resettled pass record refused: %v", err)
+		}
+	})
+	t.Run("execution-governance resettle control", func(t *testing.T) {
+		record := copyRemoteAlphaESTLSRecord(t, egsPass)
+		resettle(record)
+		if err := validateRemoteAlphaESTLSStatusDocument(t, record, "execution-governance", "", egs.root); err != nil {
+			t.Fatalf("resettled pass record refused: %v", err)
+		}
+	})
 }
 
 func TestRemoteAlphaESServiceTLSStatusBoundedChildRunner(t *testing.T) {
@@ -1278,6 +1309,15 @@ finally:
     module.os.killpg=real_killpg;module.reap_child=real_reap;module.prove_group_absent=real_prove
     module.leader_terminal=real_leader;module.scan_group_members=real_scan_members;module.CHILD_GRACE=old_grace
 results["terminate_group_absence_proved"]=(terminated is True and proof_calls==[4242])
+real_waitpid=module.os.waitpid
+module.os.waitpid=lambda _pid,_options:(_ for _ in ()).throw(ChildProcessError())
+try:
+    module.reap_child(types.SimpleNamespace(pid=4242))
+    results["reap_fault_reason"]="returned"
+except module.Incomplete as exc:
+    results["reap_fault_reason"]=exc.args[0] if exc.args else "Incomplete"
+finally:
+    module.os.waitpid=real_waitpid
 module.open_fixed_regular=lambda *_args,**_kwargs: b"fixture"
 module.run_fixed=lambda *_args,**_kwargs: (0,b"unexpected grammar",b"")
 try: module.cert_metadata("/fixed/public-cert.pem"); results["unexpected_grammar_refused"]=False
@@ -1296,7 +1336,13 @@ print(json.dumps(results,sort_keys=True))
 	if err := json.Unmarshal(output, &result); err != nil {
 		t.Fatalf("runner result: %v\n%s", err, output)
 	}
-	for key, want := range map[string]string{"timeout": "child_timeout", "stdout": "child_output_overflow", "stderr": "child_output_overflow", "signal": "child_interrupted"} {
+	for key, want := range map[string]string{
+		"timeout":           "child_timeout",
+		"stdout":            "child_output_overflow",
+		"stderr":            "child_output_overflow",
+		"signal":            "child_interrupted",
+		"reap_fault_reason": "child_reap_unproved",
+	} {
 		if result[key] != want {
 			t.Fatalf("%s = %v, want %s", key, result[key], want)
 		}
@@ -2160,6 +2206,10 @@ elif mode == "latched": module.LATCHED_SIGNAL=signal.SIGTERM
 elif mode == "pending":
     signal.pthread_sigmask(signal.SIG_BLOCK,module.SIGNALS)
     os.kill(os.getpid(),signal.SIGTERM)
+elif mode == "mask_failure":
+    def fail_mask(*_args,**_kwargs):
+        raise OSError("signal boundary blocked")
+    module.signal.pthread_sigmask=fail_mask
 elif mode == "creation_mode_changed":
     real_open=os.open
     def tamper_open(path,flags,*args,**kwargs):
@@ -2213,7 +2263,8 @@ try:
     module.publish(fd,"artifact-registry",b"new_generation\n")
     (root/"postreplace_callback").write_text("unexpected")
 except (module.Incomplete,OSError) as exc:
-    if mode == "pass": print(type(exc).__name__, str(exc))
+    if mode in ("pass", "mask_failure"):
+        print(type(exc).__name__, str(exc))
     sys.exit(1)
 finally:
     os.close(fd)
@@ -2221,7 +2272,11 @@ finally:
         existing=root/(".es-service-tls-status-summary.json."+"a"*32+".tmp")
         if existing.exists():existing.unlink()
 `
-	for _, mode := range []string{"pass", "write", "fsync", "chmod", "precommit", "replace", "latched", "pending", "existing_temp", "creation_mode_changed", "size_changed", "temp_swapped"} {
+	for _, mode := range []string{
+		"pass", "write", "fsync", "chmod", "precommit", "replace", "latched",
+		"pending", "existing_temp", "creation_mode_changed", "size_changed",
+		"temp_swapped", "mask_failure",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			cmd := exec.Command("/usr/bin/python3", "-I", "-B", "-c", probe,
@@ -2235,7 +2290,11 @@ finally:
 			if mode != "pass" && err == nil {
 				t.Fatalf("incomplete publication succeeded: %s", output)
 			}
-			if len(output) != 0 {
+			if mode == "mask_failure" {
+				if string(output) != "Incomplete signal_boundary_unproved\n" {
+					t.Fatalf("signal boundary refusal = %q", output)
+				}
+			} else if len(output) != 0 {
 				t.Fatalf("publication emitted output: %q", output)
 			}
 			canonical := filepath.Join(root, "es-service-tls-status-summary.json")
@@ -2722,12 +2781,17 @@ try:
     module.os.open=fake_open_status;module.os.close=fake_close_status
     module.check_protected_dir=lambda _fd,_mode=None:types.SimpleNamespace()
     module.WITNESS_DISPOSITION_UNPROVED=False
+    refusal="accepted"
     try:
-        try:module.open_status_dir();outer_failed=False
-        except (module.Incomplete,OSError):outer_failed=True
+        try:
+            module.open_status_dir()
+        except module.Incomplete as exc:
+            refusal="Incomplete:"+str(exc)
+        except OSError as exc:
+            refusal="OSError:"+str(exc)
     finally:
         module.os.open=real_open_status;module.os.close=real_close_status;module.check_protected_dir=real_check_dir
-    results["status_outer_close_unproved"]=(outer_failed and module.WITNESS_DISPOSITION_UNPROVED)
+    results["status_outer_close_unproved"]=refusal+"|unproved="+str(module.WITNESS_DISPOSITION_UNPROVED)
 finally: os.close(fd)
 print(json.dumps(results,sort_keys=True))
 `
@@ -2739,12 +2803,18 @@ print(json.dumps(results,sort_keys=True))
 	if err != nil {
 		t.Fatalf("custody probe: %v\n%s", err, output)
 	}
-	var results map[string]bool
+	var results map[string]any
 	if err := json.Unmarshal(output, &results); err != nil {
 		t.Fatalf("custody result: %v\n%s", err, output)
 	}
-	for key, ok := range results {
-		if !ok {
+	for key, value := range results {
+		if key == "status_outer_close_unproved" {
+			if value != "OSError:outer close fault|unproved=True" {
+				t.Fatalf("custody check %s = %v", key, value)
+			}
+			continue
+		}
+		if value != true {
 			t.Fatalf("custody check %s failed", key)
 		}
 	}
@@ -2972,6 +3042,16 @@ results={}
 def accepted():
     try: module.read_accepted_status("artifact-registry","0"*32);return True
     except (module.Incomplete,OSError,ValueError):return False
+def refusal():
+    try:
+        module.read_accepted_status("artifact-registry","0"*32)
+        return "accepted"
+    except module.Incomplete as exc:
+        return exc.args[0] if exc.args else "Incomplete"
+    except OSError as exc:
+        return type(exc).__name__
+    except ValueError as exc:
+        return type(exc).__name__
 results["fresh_pass"]=accepted()
 original_bytes=target.read_bytes();target.write_bytes(original_bytes+b" "*64)
 real_read=os.read
@@ -2988,7 +3068,7 @@ def changing_metadata_read(fd,count):
     return block
 target.write_bytes(original_bytes);target.chmod(0o644)
 module.os.read=changing_metadata_read
-results["after_read_metadata_refused"]=not accepted()
+results["after_read_metadata_refused"]=refusal()
 module.os.read=real_read
 target.write_bytes(original_bytes);target.chmod(0o644)
 backup=root/"canonical-backup";swapped_read=[False]
@@ -3000,12 +3080,16 @@ def swapping_read(fd,count):
         target.write_bytes(original_bytes);target.chmod(0o644)
     return block
 module.os.read=swapping_read
-results["after_read_swap_refused"]=not accepted()
+results["after_read_swap_refused"]=refusal()
 module.os.read=real_read
 if backup.exists():backup.unlink()
 target.write_bytes(original_bytes);target.chmod(0o644)
 target.chmod(0o666);results["unsafe_mode_refused"]=not accepted();target.chmod(0o644)
 link=root/"hardlink";os.link(target,link);results["multiple_links_refused"]=not accepted();link.unlink()
+summary_link=root/"summary-hardlink"
+os.link(target,summary_link)
+results["summary_hardlink_refusal"]=refusal()
+summary_link.unlink()
 module.check_extended=lambda _fd: (_ for _ in ()).throw(module.Incomplete("acl_unproved"))
 results["acl_refused"]=not accepted();module.check_extended=lambda _fd: None
 module.open_status_dir=lambda: (_ for _ in ()).throw(module.Incomplete("unsafe_ancestry"))
@@ -3020,6 +3104,20 @@ def summary_read(raw):
     except module.Incomplete as exc:return exc.args[0] if exc.args else None
 results["summary_limit_exact"]=(summary_read(b"x"*1048576)==("read",1048576))
 results["summary_limit_over_error"]=summary_read(b"x"*1048577)
+target.write_bytes(b"x"*1048576)
+target.chmod(0o644)
+growth_once=[False]
+real_growth_read=os.read
+def growth_read(fd,count):
+    block=real_growth_read(fd,count)
+    if block and not growth_once[0]:
+        growth_once[0]=True
+        with open(target,"ab") as handle:
+            handle.write(b" ")
+    return block
+module.os.read=growth_read
+results["after_stat_growth_refusal"]=refusal()
+module.os.read=real_growth_read
 os.close(status_fd)
 target.unlink()
 (root/"legacy").write_text(json.dumps(record))
@@ -3039,18 +3137,25 @@ print(json.dumps(results,sort_keys=True))
 	if err := json.Unmarshal(output, &result); err != nil {
 		t.Fatalf("protected reader result: %v\n%s", err, output)
 	}
-	for key, ok := range result {
-		if key == "summary_limit_over_error" {
-			if ok != "unsafe_existing_summary" {
-				t.Fatalf("protected reader check %s = %v, want unsafe_existing_summary", key, ok)
+	wantStrings := map[string]string{
+		"summary_limit_over_error":    "unsafe_existing_summary",
+		"after_read_metadata_refused": "record_changed",
+		"after_read_swap_refused":     "leaf_identity_changed",
+		"summary_hardlink_refusal":    "unsafe_existing_summary",
+		"after_stat_growth_refusal":   "record_size",
+	}
+	for key, value := range result {
+		if want, isString := wantStrings[key]; isString {
+			if value != want {
+				t.Fatalf("protected reader check %s = %v, want %s", key, value, want)
 			}
 			continue
 		}
-		if ok != true {
+		if value != true {
 			t.Fatalf("protected reader check %s failed", key)
 		}
 	}
-	if len(result) != 12 {
+	if len(result) != 14 {
 		t.Fatalf("protected reader skipped checks: %v", result)
 	}
 }
@@ -3090,7 +3195,10 @@ for name in (required,optional):
         ("invalid_utf8",b'{"x":"\xff"}'),("trailing",b'{} {}'),
         ("dependency_list",b'{"dependencies":{"artifact_registry":[]}}')):
         path.write_bytes(payload)
-        results[name+"_"+label]=(module.read_config(name,name==required)[1]==expected)
+        if label=="dependency_list":
+            results[name+"_"+label]=module.read_config(name,name==required)[1]
+        else:
+            results[name+"_"+label]=(module.read_config(name,name==required)[1]==expected)
     document=json.loads(original)
     document["finite_control"]={"integer":42,"decimal":1.25}
     path.write_text(json.dumps(document))
@@ -3148,8 +3256,11 @@ required_path.unlink()
 try: results["required_missing_reported"]=(module.read_config(required,True)[1]=="config_missing")
 finally: required_path.write_bytes(required_original)
 try:
-    module.encode_document({},"artifact-registry");results["encode_rejects_invalid"]=False
-except module.Incomplete:results["encode_rejects_invalid"]=True
+    module.encode_document({},"artifact-registry")
+    results["encode_rejects_invalid"]="accepted"
+except module.Incomplete as exc:
+    results["encode_rejects_invalid"]=exc.args[0] if exc.args else "Incomplete"
+results["nested_non_dict_returns_none"]=(module.nested({"tls":5},("tls","cert_file")) is None)
 print(json.dumps(results,sort_keys=True))
 `
 			cmd := exec.Command("/usr/bin/python3", "-I", "-B", "-c", probe,
@@ -3160,19 +3271,30 @@ print(json.dumps(results,sort_keys=True))
 			if err != nil {
 				t.Fatalf("strict JSON and paths probe: %v\n%s", err, output)
 			}
-			var results map[string]bool
+			var results map[string]any
 			if err := json.Unmarshal(output, &results); err != nil {
 				t.Fatalf("strict JSON and paths result: %v\n%s", err, output)
 			}
-			want := 49
+			want := 50
 			if tc.scope == "execution-governance" {
-				want = 51
+				want = 52
 			}
 			if len(results) != want {
 				t.Fatalf("missing strict cases: %v", results)
 			}
-			for label, ok := range results {
-				if !ok {
+			wantStrings := map[string]string{
+				tc.required + "_dependency_list": "config_malformed",
+				tc.optional + "_dependency_list": "related_config_malformed",
+				"encode_rejects_invalid":         "record_shape",
+			}
+			for label, value := range results {
+				if want, isString := wantStrings[label]; isString {
+					if value != want {
+						t.Fatalf("strict JSON check %s = %v, want %s", label, value, want)
+					}
+					continue
+				}
+				if value != true {
 					t.Errorf("%s accepted malformed input", label)
 				}
 			}
@@ -3217,6 +3339,13 @@ if mode=="boundary":
       "duplicate":b'{"x":0,"x":1}',"invalid_utf8":b'{"x":"\xff"}',
       "trailing":b'{} {}'}
     for label,raw in controls.items(): results[label]=json_rejected(raw)
+    def json_reason(raw):
+        try:
+            module.strict_json(raw)
+            return "accepted"
+        except module.StrictJSONRejected as exc:
+            return exc.args[0] if exc.args else "rejected"
+    results["nan_reason_constant"]=(json_reason(b'{"x":NaN}')=="non_json_constant")
     module.open_fixed_regular=lambda path,limit:b'[]'
     results["nonobject_config"]=(module.read_config("ags",True)[1]=="config_malformed")
 elif mode=="config":
@@ -3363,7 +3492,7 @@ print(json.dumps(results,sort_keys=True))
 			"constant", "object64", "object65", "array64", "array65", "mixed64", "mixed65",
 			"nested994", "nested3000", "shallow", "finite_int_decimal", "overflow_pos",
 			"overflow_neg", "nested_overflow", "nan", "inf", "neg_inf", "duplicate",
-			"invalid_utf8", "trailing", "nonobject_config",
+			"invalid_utf8", "trailing", "nonobject_config", "nan_reason_constant",
 		})
 	})
 	for _, scope := range []string{"artifact-registry", "execution-governance"} {

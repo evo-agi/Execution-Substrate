@@ -461,6 +461,10 @@ try:
 except m.Incomplete as exc:
     signal_refused=exc.args==("interrupted",)
 m.LATCHED_SIGNAL=None
+m._latch(signal.SIGHUP,None)
+m._latch(signal.SIGTERM,None)
+first_signal_retained=(m.LATCHED_SIGNAL==signal.SIGHUP)
+m.LATCHED_SIGNAL=None
 m.ES_TLS_STATUS_BOOTSTRAP_INTERRUPTED=[False]
 m.open_status_dir=lambda:(_ for _ in ()).throw(AssertionError("status opened before latched signal"))
 m.LATCHED_SIGNAL=signal.SIGTERM
@@ -486,6 +490,7 @@ print(json.dumps({"direct":direct,"direct_clean":direct_clean,"failed":failed,
                   "interrupted":interrupted,"reached":reached,
                   "malformed_list":malformed_list,"malformed_list_clean":malformed_list_clean,
                   "signal_quiet":signal_quiet,"signal_refused":signal_refused,
+                  "first_signal_retained":first_signal_retained,
                   "prelatched":prelatched,"prelatched_ok":prelatched_ok,
                   "after_collect":after_collect,"after_collect_ok":after_collect_ok}))
 `
@@ -497,6 +502,7 @@ print(json.dumps({"direct":direct,"direct_clean":direct_clean,"failed":failed,
 		got["interrupted"] != float64(1) || got["reached"] != true ||
 		got["malformed_list"] != float64(1) || got["malformed_list_clean"] != true ||
 		got["signal_quiet"] != true || got["signal_refused"] != true ||
+		got["first_signal_retained"] != true ||
 		got["prelatched"] != float64(1) || got["prelatched_ok"] != true ||
 		got["after_collect"] != float64(1) || got["after_collect_ok"] != true {
 		t.Fatalf("direct or stale state could become privileged witness: %v", got)
