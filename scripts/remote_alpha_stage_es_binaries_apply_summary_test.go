@@ -32,6 +32,7 @@ func TestRemoteAlphaESBinaryDeploymentStageSavesOnlyThisRunsApplySummary(t *test
 	)
 	const applyFails = "FAKE_REMOTE_APPLY_EXIT=1"
 	const connectionBreaks = "FAKE_REMOTE_APPLY_EXIT=255"
+	const signalEndsSSH = "FAKE_REMOTE_APPLY_EXIT=137"
 	const applyError = "an error that apply prints\n"
 	for _, tc := range []struct {
 		name        string
@@ -54,11 +55,15 @@ func TestRemoteAlphaESBinaryDeploymentStageSavesOnlyThisRunsApplySummary(t *test
 		{name: "apply stops before its summary, named path", summary: named, env: []string{applyFails}, noSummary: true, want: notNamed},
 		{name: "apply passes without a summary, named path", summary: named, noSummary: true, want: notNamed},
 		{name: "apply passes without a summary, interactive sudo", summary: named, interactive: true, noSummary: true, want: notNamed},
+		{name: "apply stops before its summary, interactive sudo", summary: named, interactive: true, env: []string{applyFails}, noSummary: true, want: notNamed},
 		{name: "apply does not name its summary", summary: byDefault, env: []string{applyFails, "FAKE_REMOTE_APPLY_UNNAMED=true"}, want: notNamed},
 		{name: "apply names its summary before its last line", summary: byDefault, env: []string{applyFails, "FAKE_REMOTE_APPLY_LAST_LINE=more\n"}, want: notNamed},
 		{name: "the connection breaks after apply named its summary", summary: named, env: []string{connectionBreaks}, want: saved},
 		{name: "the connection breaks", summary: byDefault, env: []string{connectionBreaks}, noSummary: true, want: notSeen},
 		{name: "the connection breaks, named path", summary: named, env: []string{connectionBreaks}, noSummary: true, want: notSeen},
+		{name: "the connection breaks, interactive sudo", summary: named, interactive: true, env: []string{connectionBreaks}, noSummary: true, want: notSeen},
+		{name: "a signal ends ssh", summary: byDefault, env: []string{signalEndsSSH}, noSummary: true, want: notSeen},
+		{name: "a signal ends ssh, named path", summary: named, env: []string{signalEndsSSH}, noSummary: true, want: notSeen},
 		{name: "apply's stdout cannot be fetched", summary: byDefault, env: []string{"FAKE_SCP_FETCH_FAIL_ON=es-binary-deployment-apply-stdout.txt"}, want: notSeen},
 		{name: "apply's stdout cannot be fetched, named path", summary: named, env: []string{"FAKE_SCP_FETCH_FAIL_ON=es-binary-deployment-apply-stdout.txt"}, want: notSeen},
 
