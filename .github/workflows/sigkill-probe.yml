@@ -11,7 +11,7 @@ permissions:
 jobs:
   probe:
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -21,13 +21,40 @@ jobs:
           sw_vers; uname -a; sysctl hw.memsize hw.ncpu
           command -v bash python3; bash --version | head -1; ls -lO /bin/bash
           csrutil status || true
-      - name: How often it crashes
-        run: python3 -I .sigkill-probe/rates.py /bin/bash 6000
-      - name: What the crash reports name
-        if: always()
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build the tests with and without the repair
         run: |
-          sleep 25
-          cd ~/Library/Logs/DiagnosticReports
-          ls | grep -c '^bash-' || true
-          grep -ho 'BUG IN CLIENT[^"]*' bash-*.ips | sort | uniq -c || true
-          python3 -I "$GITHUB_WORKSPACE/.sigkill-probe/disasm.py" "$PWD"/bash-*.ips
+          cp -R "$GITHUB_WORKSPACE" "$RUNNER_TEMP/without"
+          cd "$RUNNER_TEMP/without"
+          curl -fsS -o scripts/internal/client_failures.sh https://raw.githubusercontent.com/evo-agi/Execution-Substrate/fb78b286144220beeb1f74c684b24660d533b77a/scripts/internal/client_failures.sh
+          grep -c client_default_signals scripts/internal/client_failures.sh || true
+          GOFLAGS=-mod=readonly go test -c -o "$RUNNER_TEMP/without.test" ./scripts
+          cd "$GITHUB_WORKSPACE"
+          grep -c client_default_signals scripts/internal/client_failures.sh
+          GOFLAGS=-mod=readonly go test -c -o "$RUNNER_TEMP/with.test" ./scripts
+      - name: The new test
+        run: cd scripts && "$RUNNER_TEMP/with.test" -test.run '^TestClientHelpersTrapSignalsOnlyInTheBashOfMacOS$' -test.v
+      - name: The two cases that failed, 600 times each, with and without the repair
+        run: |
+          for part in 1 2 3 4; do
+            for kind in without with; do
+              if [ "$kind" = with ]; then cd "$GITHUB_WORKSPACE/scripts"; else cd "$RUNNER_TEMP/without/scripts"; fi
+              for half in a b c; do
+                "$RUNNER_TEMP/$kind.test" -test.run '^TestExecuteLoopSignaledWhileItHandlesTheEndOfSubmit$/^(accepted_without_run_id|curl_ended_by_SIGTERM_first)$' -test.count=50 -test.v > "$RUNNER_TEMP/$kind-$part$half.txt" 2>&1 &
+              done
+              wait
+            done
+          done
+          for kind in without with; do
+            echo "$kind the repair: pass $(cat "$RUNNER_TEMP/$kind"-*.txt | grep -c '^ *--- PASS: .*/') fail $(cat "$RUNNER_TEMP/$kind"-*.txt | grep -c '^ *--- FAIL: .*/')"
+            cat "$RUNNER_TEMP/$kind"-*.txt | grep -o 'signal: [a-z /]*; want.*' | sort | uniq -c
+          done
+      - name: All tests of signals, 12 times, with the repair
+        run: |
+          cd scripts
+          "$RUNNER_TEMP/with.test" -test.run '^(TestExecuteLoopSignaled|TestSubmit|TestHelpers|TestLifecycle|TestClientRunRequest|TestExecuteLoopInterrupt|TestExecuteLoopWritesSummary)' -test.count=12 -test.v > "$RUNNER_TEMP/all.txt" 2>&1 || true
+          echo "pass $(grep -c '^ *--- PASS' "$RUNNER_TEMP/all.txt") fail $(grep -c '^ *--- FAIL' "$RUNNER_TEMP/all.txt" || true)"
+          grep -A8 '^ *--- FAIL' "$RUNNER_TEMP/all.txt" | head -60 || true
