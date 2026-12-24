@@ -36,8 +36,14 @@ func New(cfg config.Config) (*App, error) {
 		return nil, err
 	}
 	// Before the first of them is opened (internal/pathtrust).
-	if err := pathtrust.Service("ARS").Check(cfg.TrustedPaths()...); err != nil {
-		return nil, err
+	for _, path := range cfg.TrustedPaths() {
+		err := pathtrust.Service("ARS").Check(path)
+		if err != nil && path.Name == config.RuntimeDirPath {
+			err = store.RuntimeDirRefused(err)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	blobStore, err := store.NewFilesystemStore(cfg.Storage.RootDir)
