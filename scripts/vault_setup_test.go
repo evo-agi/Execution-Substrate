@@ -1810,12 +1810,14 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 		}
 	})
 
-	t.Run("a policy that names keys which are not there or not the service's", func(t *testing.T) {
+	t.Run("a policy that names other keys than those of ags, or none", func(t *testing.T) {
 		var text strings.Builder
 		for _, name := range []string{"ags-signing-1", "ags-signing-2", "ags-signing-9", "egs-signing-1"} {
 			fmt.Fprintf(&text, "path \"transit/sign/%s\" {\n  capabilities = [\"update\"]\n}\n", name)
 		}
 		setPolicy("ags", text.String())(t, h.root(t))
+		requireAsBefore(t, false)
+		h.root(t).call(t, http.MethodDelete, "sys/policies/acl/ags", nil)
 		requireAsBefore(t, false)
 	})
 
