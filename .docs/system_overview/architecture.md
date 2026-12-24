@@ -138,7 +138,7 @@ ES exposes lifecycle and log endpoints, but it does so by deriving state from No
 
 Selected for the reliable keyed path ([submit and recovery](../execution_lifecycle/submit_idempotency_correlation_and_recovery.md) section 18): one ES-owned, observe-only reconciler that records the registration receipts of ES's own keyed claims. It records no lifecycle state; status, logs and results stay derived from Nomad. Not implemented yet; the previous paragraph describes current behavior.
 
-Accepted for every run, also not implemented: a [run record](../execution_lifecycle/run_record.md), which holds the submitter, the handoff and the end of each run that ES admits. The runtime stays the authority on a run that it holds, and ES answers from its own copy only once the run has ended, never started, or is no longer held by the runtime.
+Accepted for every run, also not implemented: a [run record](../execution_lifecycle/run_record.md), which holds the submitter, the handoff and the end of each run that ES admits. The runtime stays the authority on whether a run that it holds goes on, and ES answers from its own copy only once the run has ended, never started, or is no longer held by the runtime.
 
 ### Policy / authorization flow
 

@@ -229,12 +229,13 @@ Current bounded decision status for Milestone 2C.1:
   retrieval remains ES-owned opaque bundle access.
 - Run record (accepted direction, not implemented): ES is to keep one record of
   its own for each run that it admits: its submitter, its handoff to a runtime,
-  the runtime's final report, and what ES kept of the output. Its contract is
-  `.docs/execution_lifecycle/run_record.md`.
+  one final report of how it ended, and what ES kept of the output. Its contract
+  is `.docs/execution_lifecycle/run_record.md`.
   - It narrows the ban on a broad ES lifecycle store and does not lift it. The
     record never says that a run is waiting or running, holds no history of
     states and no list of attempts, and starts, retries, moves and stops
-    nothing. The runtime stays the authority on a run that it holds.
+    nothing. The runtime stays the authority on whether a run that it holds goes
+    on.
   - ES reads it to answer about a run, to decide who may ask, and to tell whether
     a `cancel` still has anything to stop, never to admit or refuse a request or
     to answer a resent submit.
