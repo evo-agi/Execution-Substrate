@@ -1053,6 +1053,21 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 		{"chain unavailable with available certs", arsPass, ars.root, func(r map[string]any) {
 			setFailure(r, r["verification"].([]any)[0].(map[string]any), "certificate_unavailable")
 		}},
+		{"topology record with extra field", arsPass, ars.root, func(r map[string]any) {
+			r["topology"].([]any)[0].(map[string]any)["extra"] = true
+		}},
+		{"verification record with extra field", arsPass, ars.root, func(r map[string]any) {
+			r["verification"].([]any)[0].(map[string]any)["extra"] = true
+		}},
+		{"key pair record with extra field", arsPass, ars.root, func(r map[string]any) {
+			r["key_pairs"].([]any)[0].(map[string]any)["extra"] = true
+		}},
+		{"verification record names another purpose", arsPass, ars.root, func(r map[string]any) {
+			r["verification"].([]any)[0].(map[string]any)["purpose"] = "sslserver"
+		}},
+		{"verification record names another hostname", arsPass, ars.root, func(r map[string]any) {
+			r["verification"].([]any)[2].(map[string]any)["hostname"] = "other.artifact-registry.internal"
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1060,6 +1075,49 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 			tc.mutate(record)
 			if err := validateRemoteAlphaESTLSStatusDocument(t, record, "artifact-registry", "", tc.root); err == nil {
 				t.Fatal("contradictory record accepted")
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]any)
+		want   string
+	}{
+		{"document missing field reason", func(r map[string]any) { delete(r, "finalized") }, "Incomplete:record_shape"},
+		{"topology record missing field reason", func(r map[string]any) {
+			delete(r["topology"].([]any)[0].(map[string]any), "code")
+		}, "Incomplete:record_topology_shape"},
+		{"certificate record missing field reason", func(r map[string]any) {
+			delete(r["certificates"].([]any)[0].(map[string]any), "san_match")
+		}, "Incomplete:record_certificate_shape"},
+		{"verification record missing field reason", func(r map[string]any) {
+			delete(r["verification"].([]any)[0].(map[string]any), "hostname")
+		}, "Incomplete:record_verification_shape"},
+		{"key pair record missing field reason", func(r map[string]any) {
+			delete(r["key_pairs"].([]any)[0].(map[string]any), "matches")
+		}, "Incomplete:record_pair_shape"},
+		{"key pair matches non-boolean reason", func(r map[string]any) {
+			r["key_pairs"].([]any)[0].(map[string]any)["matches"] = 1
+		}, "Incomplete:record_pair_shape"},
+		{"result record extra field reason", func(r map[string]any) {
+			r["result"].(map[string]any)["extra"] = true
+		}, "Incomplete:record_result"},
+		{"result record missing field reason", func(r map[string]any) {
+			delete(r["result"].(map[string]any), "ok")
+		}, "Incomplete:record_result"},
+		{"non_effects missing field reason", func(r map[string]any) {
+			delete(r["non_effects"].(map[string]any), "renewal_attempted")
+		}, "Incomplete:record_effects"},
+		{"security missing field reason", func(r map[string]any) {
+			delete(r["security"].(map[string]any), "raw_config_included")
+		}, "Incomplete:record_security"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record := copyRemoteAlphaESTLSRecord(t, arsPass)
+			tc.mutate(record)
+			err := validateRemoteAlphaESTLSStatusDocument(t, record, "artifact-registry", "", ars.root)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("shape refusal = %v, want %s", err, tc.want)
 			}
 		})
 	}
@@ -2240,6 +2298,20 @@ elif mode == "temp_swapped":
                 temp.unlink();(root/"backup-temp").rename(temp)
         return real_stat_os(path,*args,**kwargs)
     module.os.stat=swap_stat
+elif mode == "cleanup_type_changed":
+    def fail_existing(*_args,**_kwargs):
+        raise module.Incomplete("precommit validation blocked")
+    module.check_existing=fail_existing
+    real_cleanup_stat=module.os.stat
+    def fifo_temp_stat(path,*args,**kwargs):
+        value=real_cleanup_stat(path,*args,**kwargs)
+        if isinstance(path,str) and path.startswith(".") and path.endswith(".tmp"):
+            temp_mode=stat.S_IFIFO|stat.S_IMODE(value.st_mode)
+            return os.stat_result((temp_mode,value.st_ino,value.st_dev,value.st_nlink,
+                                   value.st_uid,value.st_gid,value.st_size,
+                                   value.st_atime,value.st_mtime,value.st_ctime))
+        return value
+    module.os.stat=fifo_temp_stat
 elif mode == "existing_temp":
     temp_name=".es-service-tls-status-summary.json."+"a"*32+".tmp"
     (root/temp_name).write_bytes(b"preexisting\n");(root/temp_name).chmod(0o600)
@@ -2275,7 +2347,7 @@ finally:
 	for _, mode := range []string{
 		"pass", "write", "fsync", "chmod", "precommit", "replace", "latched",
 		"pending", "existing_temp", "creation_mode_changed", "size_changed",
-		"temp_swapped", "mask_failure",
+		"temp_swapped", "mask_failure", "cleanup_type_changed",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
@@ -2313,7 +2385,22 @@ finally:
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(entries) != 1 || entries[0].Name() != "es-service-tls-status-summary.json" {
+			if mode == "cleanup_type_changed" {
+				foundCanonical := false
+				foundTemp := false
+				for _, entry := range entries {
+					if entry.Name() == "es-service-tls-status-summary.json" {
+						foundCanonical = true
+					}
+					if strings.HasPrefix(entry.Name(), ".es-service-tls-status-summary.json.") &&
+						strings.HasSuffix(entry.Name(), ".tmp") {
+						foundTemp = true
+					}
+				}
+				if len(entries) != 2 || !foundCanonical || !foundTemp {
+					t.Fatalf("cleanup type probe entries: %v", entries)
+				}
+			} else if len(entries) != 1 || entries[0].Name() != "es-service-tls-status-summary.json" {
 				t.Fatalf("publication left scratch or callback: %v", entries)
 			}
 		})
@@ -2628,6 +2715,7 @@ results["ancestor_safe"]=ancestor_outcome(stat.S_IFDIR|0o755,0)=="pass"
 results["ancestor_writable_refused"]=ancestor_outcome(stat.S_IFDIR|0o775,0)=="unsafe_input_ancestor"
 results["ancestor_owner_refused"]=ancestor_outcome(stat.S_IFDIR|0o755,1)=="unsafe_input_ancestor"
 results["ancestor_file_refused"]=ancestor_outcome(stat.S_IFREG|0o755,0)=="unsafe_input_ancestor"
+results["ancestor_other_writable_refused"]=ancestor_outcome(stat.S_IFDIR|0o757,0)=="unsafe_input_ancestor"
 had_listxattr=hasattr(module.os,"listxattr");saved_listxattr=getattr(module.os,"listxattr",None)
 def acl_outcome(value):
     def fake(_fd):
@@ -2662,6 +2750,29 @@ try:
     results["protected_dir_writable_refused"]=(protected_dir_outcome(types.SimpleNamespace(st_mode=stat.S_IFDIR|0o775,st_uid=0,st_gid=0))=="unsafe_protected_ancestor")
     results["protected_dir_exact_mode_refused"]=(protected_dir_outcome(types.SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=0,st_gid=0),0o775)=="unsafe_protected_ancestor")
     results["protected_dir_owner_refused"]=(protected_dir_outcome(types.SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=1,st_gid=0))=="unsafe_protected_ancestor")
+    protected_dir_other=types.SimpleNamespace(st_mode=stat.S_IFDIR|0o757,st_uid=0,st_gid=0)
+    results["protected_dir_other_writable_refused"]=(protected_dir_outcome(protected_dir_other)=="unsafe_protected_ancestor")
+    protected_dir_gid=types.SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=0,st_gid=1)
+    results["protected_dir_gid_refused"]=(protected_dir_outcome(protected_dir_gid)=="unsafe_protected_ancestor")
+    protected_dir_file=types.SimpleNamespace(st_mode=stat.S_IFREG|0o755,st_uid=0,st_gid=0)
+    results["protected_dir_not_directory_refused"]=(protected_dir_outcome(protected_dir_file)=="unsafe_protected_ancestor")
+    def protected_file_outcome(metadata):
+        saved_fstat=module.os.fstat
+        module.os.fstat=lambda _fd: metadata
+        try:
+            try:
+                module.check_protected_file(1,0o600)
+                return "pass"
+            except module.Incomplete as exc:
+                return exc.args[0] if exc.args else None
+        finally:
+            module.os.fstat=saved_fstat
+    protected_file_dir=types.SimpleNamespace(st_mode=stat.S_IFDIR|0o600,st_uid=0,st_gid=0,st_nlink=1)
+    results["protected_file_not_regular_refused"]=(protected_file_outcome(protected_file_dir)=="unsafe_protected_file")
+    protected_file_uid=types.SimpleNamespace(st_mode=stat.S_IFREG|0o600,st_uid=1,st_gid=0,st_nlink=1)
+    results["protected_file_uid_refused"]=(protected_file_outcome(protected_file_uid)=="unsafe_protected_file")
+    protected_file_gid=types.SimpleNamespace(st_mode=stat.S_IFREG|0o600,st_uid=0,st_gid=1,st_nlink=1)
+    results["protected_file_gid_refused"]=(protected_file_outcome(protected_file_gid)=="unsafe_protected_file")
     acl_fds=[]
     protected_record=status/"protected-record"; protected_record.write_bytes(b""); protected_record.chmod(0o600)
     record_fd=os.open(protected_record,os.O_RDONLY)
@@ -2722,6 +2833,20 @@ try:
     try: module.open_scope_lock(fd,lock_path.name); results["unsafe_lock_refused"]=False
     except module.Incomplete: results["unsafe_lock_refused"]=True
     lock_path.unlink()
+    hardlink_lock=status/"hardlink-lock"
+    hardlink_lock.write_bytes(b"")
+    hardlink_lock.chmod(0o600)
+    hardlink_extra=root/"hardlink-lock-extra"
+    os.link(hardlink_lock,hardlink_extra)
+    try:
+        try:
+            module.open_scope_lock(fd,hardlink_lock.name)
+            results["hardlink_lock_refused"]=False
+        except module.Incomplete as exc:
+            results["hardlink_lock_refused"]=(exc.args==("unsafe_lock",))
+    finally:
+        hardlink_lock.unlink()
+        hardlink_extra.unlink()
     target=status/"es-service-tls-status-summary.json"; target.write_text("fixture"); target.chmod(0o644)
     module.check_existing(fd,target.name); results["safe_target"]=True
     target.chmod(0o666)
@@ -2771,6 +2896,34 @@ try:
     finally:
         module.check_protected_file=real_check_file;module.os.stat=real_stat_open
         p0t_path.unlink(missing_ok=True)
+    p0t_path.write_bytes(b"")
+    p0t_path.chmod(0o600)
+    def existing_lock_outcome(mode=None,uid=0,gid=0,nlink=1,size=0):
+        saved_stat=module.os.stat
+        base=saved_stat(p0t_name,dir_fd=fd)
+        entry_mode=base.st_mode if mode is None else mode
+        entry=os.stat_result((entry_mode,base.st_ino,base.st_dev,nlink,uid,gid,size,
+                              base.st_atime,base.st_mtime,base.st_ctime))
+        def fake_stat(path,*args,**kwargs):
+            if path==p0t_name and kwargs.get("dir_fd")==fd:
+                return entry
+            return saved_stat(path,*args,**kwargs)
+        module.os.stat=fake_stat
+        try:
+            try:
+                module.open_existing_scope_lock(fd)
+                return "pass"
+            except module.Incomplete as exc:
+                return exc.args[0] if exc.args else None
+        finally:
+            module.os.stat=saved_stat
+    results["existing_lock_type_refusal"]=(existing_lock_outcome(mode=stat.S_IFIFO|0o600)=="diagnostic_lock_unsafe")
+    results["existing_lock_owner_refusal"]=(existing_lock_outcome(uid=1)=="diagnostic_lock_unsafe")
+    results["existing_lock_group_refusal"]=(existing_lock_outcome(gid=1)=="diagnostic_lock_unsafe")
+    results["existing_lock_mode_refusal"]=(existing_lock_outcome(mode=stat.S_IFREG|0o644)=="diagnostic_lock_unsafe")
+    results["existing_lock_nlink_refusal"]=(existing_lock_outcome(nlink=2)=="diagnostic_lock_unsafe")
+    results["existing_lock_size_refusal"]=(existing_lock_outcome(size=1)=="diagnostic_lock_unsafe")
+    p0t_path.unlink(missing_ok=True)
     real_open_status=module.os.open;real_close_status=module.os.close;real_check_dir=module.check_protected_dir
     def fake_open_status(name,flags,dir_fd=None):
         if name=="/":return 50
@@ -2818,7 +2971,7 @@ print(json.dumps(results,sort_keys=True))
 			t.Fatalf("custody check %s failed", key)
 		}
 	}
-	if len(results) != 31 {
+	if len(results) != 45 {
 		t.Fatalf("custody probe skipped checks: %v", results)
 	}
 }
@@ -3014,6 +3167,7 @@ source,root,fixture=sys.argv[1:]
 spec=importlib.util.spec_from_file_location("status_reader_file",source)
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 ` + remoteAlphaESStatusLocalProcessBoundary + `prefix="/etc/execution-substrate/"
+import datetime
 def relocate(value):
     if isinstance(value,str) and value.startswith(prefix): return fixture+"/etc/execution-substrate/"+value[len(prefix):]
     if isinstance(value,tuple): return tuple(relocate(item) for item in value)
@@ -3042,9 +3196,9 @@ results={}
 def accepted():
     try: module.read_accepted_status("artifact-registry","0"*32);return True
     except (module.Incomplete,OSError,ValueError):return False
-def refusal():
+def refusal(previous="0"*32):
     try:
-        module.read_accepted_status("artifact-registry","0"*32)
+        module.read_accepted_status("artifact-registry",previous)
         return "accepted"
     except module.Incomplete as exc:
         return exc.args[0] if exc.args else "Incomplete"
@@ -3052,7 +3206,38 @@ def refusal():
         return type(exc).__name__
     except ValueError as exc:
         return type(exc).__name__
+def entry_refusal(kind=stat.S_IFREG,uid=0,gid=0,nlink=1,permission=0o644):
+    original_stat=module.os.stat
+    base=real_stat(target)
+    entry=os.stat_result((kind|permission,base.st_ino,base.st_dev,nlink,uid,gid,
+                          base.st_size,base.st_atime,base.st_mtime,base.st_ctime))
+    def fake_stat(path,*args,**kwargs):
+        if str(path)==name:
+            return entry
+        return original_stat(path,*args,**kwargs)
+    module.os.stat=fake_stat
+    try:
+        return refusal()
+    finally:
+        module.os.stat=original_stat
 results["fresh_pass"]=accepted()
+results["summary_entry_type_refusal"]=entry_refusal(kind=stat.S_IFDIR)
+results["summary_entry_owner_refusal"]=entry_refusal(uid=1)
+results["summary_entry_group_refusal"]=entry_refusal(gid=1)
+results["summary_entry_mode_refusal"]=entry_refusal(permission=0o640)
+generation=record["generation"]
+other_generation="0"*32 if generation!="0"*32 else "1"*32
+results["reused_generation_refusal"]=refusal(generation)
+results["fresh_generation_accepted"]=refusal(other_generation)
+checked_at=record["checked_at"]
+record["checked_at"]=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(minutes=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+target.write_text(json.dumps(record))
+target.chmod(0o644)
+results["stale_time_refusal"]=refusal(other_generation)
+record["checked_at"]=checked_at
+target.write_text(json.dumps(record))
+target.chmod(0o644)
+results["fresh_time_accepted"]=refusal(other_generation)
 original_bytes=target.read_bytes();target.write_bytes(original_bytes+b" "*64)
 real_read=os.read
 def short_read(fd,count):return real_read(fd,count)[:len(original_bytes)]
@@ -3143,6 +3328,14 @@ print(json.dumps(results,sort_keys=True))
 		"after_read_swap_refused":     "leaf_identity_changed",
 		"summary_hardlink_refusal":    "unsafe_existing_summary",
 		"after_stat_growth_refusal":   "record_size",
+		"reused_generation_refusal":   "record_generation",
+		"fresh_generation_accepted":   "accepted",
+		"stale_time_refusal":          "record_freshness",
+		"fresh_time_accepted":         "accepted",
+		"summary_entry_type_refusal":  "unsafe_existing_summary",
+		"summary_entry_owner_refusal": "unsafe_existing_summary",
+		"summary_entry_group_refusal": "unsafe_existing_summary",
+		"summary_entry_mode_refusal":  "unsafe_existing_summary",
 	}
 	for key, value := range result {
 		if want, isString := wantStrings[key]; isString {
@@ -3155,7 +3348,7 @@ print(json.dumps(results,sort_keys=True))
 			t.Fatalf("protected reader check %s failed", key)
 		}
 	}
-	if len(result) != 14 {
+	if len(result) != 22 {
 		t.Fatalf("protected reader skipped checks: %v", result)
 	}
 }
@@ -3761,6 +3954,23 @@ exact=safe/"exact.bin";exact.write_bytes(b"x"*1048576)
 over=safe/"over.bin";over.write_bytes(b"x"*1048577)
 results["input_limit_exact"]=result(exact)=="read"
 results["input_limit_over"]=result(over)=="incomplete"
+results["input_limit_over_refusal"]=refusal(over)
+results["symlink_leaf_refusal"]=refusal(safe/"leaf-link.pem")
+negative=safe/"negative.bin"
+negative.write_bytes(b"x")
+real_stat_leaf=module.os.stat
+def negative_size_stat(name,dir_fd=None,follow_symlinks=True):
+    value=real_stat_leaf(name,dir_fd=dir_fd,follow_symlinks=follow_symlinks)
+    if name=="negative.bin":
+        return os.stat_result((value.st_mode,value.st_ino,value.st_dev,value.st_nlink,
+                               value.st_uid,value.st_gid,-1,value.st_atime,
+                               value.st_mtime,value.st_ctime))
+    return value
+module.os.stat=negative_size_stat
+try:
+    results["negative_size_refusal"]=refusal(negative)
+finally:
+    module.os.stat=real_stat_leaf
 hardlink=safe/"hardlink.pem";os.link(safe/"good.pem",hardlink)
 results["hardlink_refusal"]=refusal(hardlink)
 def ident(**kw):
@@ -3770,6 +3980,10 @@ def ident(**kw):
 base=ident()
 results["file_identity_binds_device"]=(module.file_identity(base)!=module.file_identity(ident(st_dev=2)))
 results["leaf_identity_binds_mode"]=(module.leaf_identity(base)!=module.leaf_identity(ident(st_mode=stat.S_IFREG|0o640)))
+results["leaf_identity_binds_type"]=(module.leaf_identity(base)!=module.leaf_identity(ident(st_mode=stat.S_IFIFO|0o600)))
+results["leaf_identity_binds_owner"]=(module.leaf_identity(base)!=module.leaf_identity(ident(st_uid=1)))
+results["leaf_identity_binds_group"]=(module.leaf_identity(base)!=module.leaf_identity(ident(st_gid=1)))
+results["leaf_identity_binds_nlink"]=(module.leaf_identity(base)!=module.leaf_identity(ident(st_nlink=2)))
 race=safe/"race.pem";race.write_bytes(b"a")
 dir_fd=os.open(safe,os.O_RDONLY|os.O_DIRECTORY)
 try:
@@ -3843,13 +4057,19 @@ print(json.dumps(results,sort_keys=True))
 	if err := json.Unmarshal(output, &results); err != nil {
 		t.Fatalf("safe absence result: %v\n%s", err, output)
 	}
-	if len(results) != 19 {
+	if len(results) != 26 {
 		t.Fatalf("missing safe absence cases: %v", results)
 	}
+	wantStrings := map[string]string{
+		"hardlink_refusal":         "unsafe_fixed_input",
+		"input_limit_over_refusal": "unsafe_fixed_input",
+		"symlink_leaf_refusal":     "unsafe_fixed_input",
+		"negative_size_refusal":    "unsafe_fixed_input",
+	}
 	for label, ok := range results {
-		if label == "hardlink_refusal" {
-			if ok != "unsafe_fixed_input" {
-				t.Fatalf("hardlink refusal = %v, want unsafe_fixed_input", ok)
+		if want, isString := wantStrings[label]; isString {
+			if ok != want {
+				t.Fatalf("%s = %v, want %s", label, ok, want)
 			}
 			continue
 		}
