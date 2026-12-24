@@ -131,6 +131,9 @@ type stagingCustody struct {
 	rootIdentity    custodyIdentity
 	owner           executionPlatformStateOwner
 	expectedRoot    *custodyExpectedNode
+	// takenOver: the run root was made by an attempt that stopped, so entries
+	// this claim stages may exist already (claimRunRoot).
+	takenOver bool
 }
 
 // beforeStagingHandoffValidationForTest is a narrow package-test seam used to
@@ -509,6 +512,35 @@ func claimStagingCustody(stagingRootPath string, runID string, owner executionPl
 }
 
 func claimStagingCustodyFromQualifiedRoot(parent *qualifiedDirectory, runID string, owner executionPlatformStateOwner) (*stagingCustody, error) {
+	return claimRunRoot(parent, runID, owner, newRunRoot)
+}
+
+// runRootClaim says how a claim gets its run root.
+type runRootClaim uint8
+
+const (
+	// newRunRoot makes the root of a run that only this call knows.
+	newRunRoot runRootClaim = iota
+	// newKeyedRunRoot makes and locks the root of a keyed run, which another
+	// submit with the same key may look for at any time.
+	newKeyedRunRoot
+	// stoppedKeyedRunRoot locks the root that an earlier attempt at the same
+	// keyed run left behind.
+	stoppedKeyedRunRoot
+)
+
+// runRootBusyError: another live claim holds the lock of the keyed run root.
+type runRootBusyError struct{}
+
+func (runRootBusyError) Error() string { return "run staging root is in use" }
+
+// claimRunRoot is the only constructor of a stagingCustody.
+//
+// A keyed run root is locked for as long as the custody is open. The kernel
+// ends the lock with the process that holds it, so a root that can be locked
+// has no live owner. Nothing in the root changes before the lock is held: a
+// live owner compares the metadata of what it staged.
+func claimRunRoot(parent *qualifiedDirectory, runID string, owner executionPlatformStateOwner, claim runRootClaim) (*stagingCustody, error) {
 	if !validCustodyComponent(runID) {
 		if parent != nil {
 			_ = parent.close()
@@ -527,6 +559,7 @@ func claimStagingCustodyFromQualifiedRoot(parent *qualifiedDirectory, runID stri
 		rootFD:          -1,
 		parentIdentity:  parent.identity,
 		owner:           owner,
+		takenOver:       claim == stoppedKeyedRunRoot,
 	}
 	failAfterCreation := func(cause error) (*stagingCustody, error) {
 		_ = custody.close()
@@ -536,9 +569,11 @@ func claimStagingCustodyFromQualifiedRoot(parent *qualifiedDirectory, runID stri
 		_ = custody.close()
 		return nil, err
 	}
-	if err := unix.Mkdirat(custody.parentFD, runID, uint32(stableStageDirMode)); err != nil {
-		_ = custody.close()
-		return nil, fmt.Errorf("exclusively create run staging root: %w", err)
+	if !custody.takenOver {
+		if err := unix.Mkdirat(custody.parentFD, runID, uint32(stableStageDirMode)); err != nil {
+			_ = custody.close()
+			return nil, fmt.Errorf("exclusively create run staging root: %w", err)
+		}
 	}
 	var claimedStat unix.Stat_t
 	if err := unix.Fstatat(custody.parentFD, runID, &claimedStat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
@@ -559,6 +594,14 @@ func claimStagingCustodyFromQualifiedRoot(parent *qualifiedDirectory, runID stri
 	}
 	if !sameCustodyObject(custody.rootIdentity, custodyIdentityFromStat(openedStat)) {
 		return failAfterCreation(fmt.Errorf("exclusive run staging claim identity changed"))
+	}
+	if claim != newRunRoot {
+		if err := unix.Flock(rootFD, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			if errors.Is(err, unix.EWOULDBLOCK) {
+				err = runRootBusyError{}
+			}
+			return failAfterCreation(fmt.Errorf("lock run staging root: %w", err))
+		}
 	}
 	if err := requireOpenedDirectoryOwnedByRootsUser(rootFD, owner, "claimed staging root"); err != nil {
 		return failAfterCreation(err)
@@ -585,6 +628,7 @@ func claimStagingCustodyFromQualifiedRoot(parent *qualifiedDirectory, runID stri
 	custody.expectedRoot = newCustodyExpectedDirectory(custody.rootIdentity)
 	return custody, nil
 }
+
 func (custody *stagingCustody) ensureDirectory(relativePath string, mode os.FileMode) error {
 	if !stagedModeProbedAtStartup(stagedDirectoryModes(), mode) {
 		return fmt.Errorf("staging directory mode %04o is not proved by the startup probe", uint32(mode))
@@ -633,7 +677,8 @@ func (custody *stagingCustody) ensureChildDirectory(parentFD int, parent *custod
 		return -1, nil, fmt.Errorf("staging directory registration conflicts with an owned child")
 	}
 	if !known {
-		if err := unix.Mkdirat(parentFD, name, uint32(mode.Perm())); err != nil {
+		err := unix.Mkdirat(parentFD, name, uint32(mode.Perm()))
+		if err != nil && !(custody.takenOver && errors.Is(err, unix.EEXIST)) {
 			return -1, nil, fmt.Errorf("exclusively create staging directory: %w", err)
 		}
 	}
@@ -723,6 +768,9 @@ func (custody *stagingCustody) createFile(parentFD int, parent *custodyExpectedN
 		return fmt.Errorf("staging file is already owned")
 	}
 	fileFD, err := platformOpenAtNoFollow(parentFD, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, uint32(mode.Perm()), true)
+	if custody.takenOver && errors.Is(err, unix.EEXIST) {
+		fileFD, err = custody.reopenStagedFile(parentFD, name)
+	}
 	if err != nil {
 		return fmt.Errorf("exclusively create staging file: %w", err)
 	}
@@ -764,6 +812,36 @@ func (custody *stagingCustody) createFile(parentFD int, parent *custodyExpectedN
 	}
 	parent.children[strings.Clone(name)] = newCustodyExpectedFile(identity)
 	return nil
+}
+
+// reopenStagedFile opens a file that the stopped attempt left in the run root
+// this claim took over and empties it, for the caller to write. A file that
+// holds the right bytes is emptied too: they can be in memory only. When a sync
+// fails, Linux reports it once and keeps the bytes, so a later sync says
+// nothing about them, and ext4 can lose them even when they are written over.
+func (custody *stagingCustody) reopenStagedFile(parentFD int, name string) (int, error) {
+	// Opened for reading too, a pipe does not wait for a reader.
+	fd, err := platformOpenAtNoFollow(parentFD, name, unix.O_RDWR, 0, true)
+	if err != nil {
+		return -1, err
+	}
+	fail := func(cause error) (int, error) {
+		_ = unix.Close(fd)
+		return -1, cause
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return fail(err)
+	}
+	identity := custodyIdentityFromStat(stat)
+	if !custodyIdentityIsRegular(identity) || identity.Links != 1 ||
+		identity.Device != custody.rootIdentity.Device || identity.UID != custody.owner.UID {
+		return fail(fmt.Errorf("existing staging file has an invalid identity"))
+	}
+	if err := unix.Ftruncate(fd, 0); err != nil {
+		return fail(err)
+	}
+	return fd, nil
 }
 
 // custodyTreeWriter writes below one directory of a claim and holds open the
@@ -1538,18 +1616,19 @@ type operationalStageEntry struct {
 	bytes     []byte
 }
 
-func qualifyOperationalStageParent(d *qualifiedDirectory, anchor custodyIdentity, owner executionPlatformStateOwner) (unix.Stat_t, error) {
-	var held, visible, final unix.Stat_t
+// qualifyOperationalStageParent compares the staging parent, held and visible,
+// with the domain's anchor by object, mode and owner. The parent is shared:
+// its link count, size and times change whenever another run is staged, so
+// they are no evidence about this one.
+func qualifyOperationalStageParent(d *qualifiedDirectory, anchor custodyIdentity, owner executionPlatformStateOwner) error {
+	var held, visible unix.Stat_t
 	if d == nil || d.verifyVisible() != nil || unix.Fstat(d.fd, &held) != nil ||
-		unix.Fstatat(d.parentFD, d.leafName, &visible, unix.AT_SYMLINK_NOFOLLOW) != nil || unix.Fstat(d.fd, &final) != nil {
-		return unix.Stat_t{}, errPrivateReplayUnavailable
+		unix.Fstatat(d.parentFD, d.leafName, &visible, unix.AT_SYMLINK_NOFOLLOW) != nil ||
+		!operationalStageParentIdentityMatches(custodyIdentityFromStat(held), anchor, owner) ||
+		!operationalStageParentIdentityMatches(custodyIdentityFromStat(visible), anchor, owner) {
+		return errPrivateReplayUnavailable
 	}
-	identity := custodyIdentityFromStat(held)
-	if !operationalStageParentIdentityMatches(identity, anchor, owner) ||
-		identity != custodyIdentityFromStat(visible) || !platformStatSnapshotStable(held, final) {
-		return unix.Stat_t{}, errPrivateReplayUnavailable
-	}
-	return held, nil
+	return nil
 }
 
 func operationalStageParentIdentityMatches(identity, anchor custodyIdentity, owner executionPlatformStateOwner) bool {
@@ -1557,13 +1636,16 @@ func operationalStageParentIdentityMatches(identity, anchor custodyIdentity, own
 		sameCustodyRecordedMode(identity.Mode, anchor.Mode) && identity.UID == owner.UID && identity.GID == owner.GID
 }
 
-// measureOperationalStage checks and describes the stage of a keyed submit,
-// which has no mounts: at most eight files and folders. It finishes the check
-// even when the request has ended, because the keyed handoff decides itself
-// what an ended request means for its claim.
+// measureOperationalStage checks the held stage against its inputs and returns
+// the preimage of the durable stage ref. The preimage holds what was staged,
+// not which inodes hold it, so an attempt that takes the stage over, or has to
+// make it again, measures the same ref. The stage of a keyed submit has no
+// mounts: at most eight files and folders. The check goes on to its end even
+// when the request has ended, because the keyed handoff decides itself what an
+// ended request means for its claim.
 func measureOperationalStage(c *stagingCustody, material resolvedExecutionMaterial, original [32]byte,
-	run string, intent, project [32]byte, parentLinks *uint64, sync bool) ([]byte, error) {
-	if c == nil || c.rootFD < 0 || run != c.runID || parentLinks == nil || !sync && *parentLinks == 0 || c.revalidateBeforeHandoff(context.Background()) != nil {
+	run string, intent, project [32]byte, sync bool) ([]byte, error) {
+	if c == nil || c.rootFD < 0 || run != c.runID || c.revalidateBeforeHandoff(context.Background()) != nil {
 		return nil, errPrivateReplayUnavailable
 	}
 	entries := []operationalStageEntry{
@@ -1580,22 +1662,16 @@ func measureOperationalStage(c *stagingCustody, material resolvedExecutionMateri
 			operationalStageEntry{path: "run/platform/workload-ca-bundle.pem", mode: 0o640, bytes: material.trust.workloadTLSBundleBytes})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].path < entries[j].path })
-	parent, err := qualifyOperationalStageParent(c.stagingRoot, c.parentIdentity, c.owner)
 	var root unix.Stat_t
-	if err != nil || unix.Fstat(c.rootFD, &root) != nil || uint32(root.Mode)&0o7777 != 0o750 ||
+	if qualifyOperationalStageParent(c.stagingRoot, c.parentIdentity, c.owner) != nil || unix.Fstat(c.rootFD, &root) != nil || uint32(root.Mode)&0o7777 != 0o750 ||
 		sync && (unix.Fsync(c.rootFD) != nil || unix.Fsync(c.parentFD) != nil) {
 		return nil, errPrivateReplayUnavailable
 	}
-	out := append([]byte("ESOHSTG1"), original[:]...)
+	out := append([]byte("ESOHSTG2"), original[:]...)
 	out = operationalFrame(out, []byte(run))
 	out = append(out, intent[:]...)
 	out = append(out, project[:]...)
-	parentIdentity := custodyIdentityFromStat(parent)
-	if !sync {
-		parentIdentity.Links = *parentLinks
-	}
-	out = appendOperationalStageIdentity(out, parentIdentity, true)
-	out = appendOperationalStageIdentity(out, custodyIdentityFromStat(root), true)
+	out = appendOperationalStageMetadata(out, custodyIdentityFromStat(root), true)
 	out = binary.BigEndian.AppendUint16(out, uint16(len(entries)))
 	total := 0
 	for _, entry := range entries {
@@ -1605,18 +1681,14 @@ func measureOperationalStage(c *stagingCustody, material resolvedExecutionMateri
 		if err != nil || total > 1048576 {
 			return nil, errPrivateReplayUnavailable
 		}
-		out = appendOperationalStageIdentity(out, identity, entry.directory)
+		out = appendOperationalStageMetadata(out, identity, entry.directory)
 		out = binary.BigEndian.AppendUint64(out, uint64(len(entry.bytes)))
 		out = append(out, digest[:]...)
 	}
 	var finalRoot unix.Stat_t
-	finalParent, err := qualifyOperationalStageParent(c.stagingRoot, c.parentIdentity, c.owner)
-	if err != nil || c.revalidateBeforeHandoff(context.Background()) != nil || unix.Fstat(c.rootFD, &finalRoot) != nil ||
-		!platformStatSnapshotStable(root, finalRoot) || !platformStatSnapshotStable(parent, finalParent) {
+	if c.revalidateBeforeHandoff(context.Background()) != nil || qualifyOperationalStageParent(c.stagingRoot, c.parentIdentity, c.owner) != nil ||
+		unix.Fstat(c.rootFD, &finalRoot) != nil || !platformStatSnapshotStable(root, finalRoot) {
 		return nil, errPrivateReplayUnavailable
-	}
-	if sync {
-		*parentLinks = parentIdentity.Links
 	}
 	return out, nil
 }
@@ -1666,16 +1738,13 @@ func (c *stagingCustody) operationalStageEntry(entry operationalStageEntry, sync
 	return identity, digest, nil
 }
 
-func appendOperationalStageIdentity(out []byte, identity custodyIdentity, directory bool) []byte {
+func appendOperationalStageMetadata(out []byte, identity custodyIdentity, directory bool) []byte {
 	tag := byte(2)
 	if directory {
 		tag = 1
 	}
 	out = append(out, tag)
-	out = binary.BigEndian.AppendUint64(out, identity.Device)
-	out = binary.BigEndian.AppendUint64(out, identity.Inode)
 	out = binary.BigEndian.AppendUint32(out, uint32(identity.UID))
 	out = binary.BigEndian.AppendUint32(out, uint32(identity.GID))
-	out = binary.BigEndian.AppendUint32(out, identity.Mode&0o7777)
-	return binary.BigEndian.AppendUint64(out, identity.Links)
+	return binary.BigEndian.AppendUint32(out, identity.Mode&0o7777)
 }
