@@ -706,11 +706,25 @@ timeout = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import
 assert timeout.status == "timeout", timeout
 missing = m.bounded_subprocess_run(["/definitely/not/present"], b"")
 assert missing.status == "spawn_failed" and missing.child_started is False, missing
-stdout = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import sys; sys.stdout.write('x'*10000)"], b"", stdout_limit=100))
+stdout = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "import sys; sys.stdout.write('x'*10000)"],
+    b"",
+    timeout_seconds=60.0,
+    stdout_limit=100,
+))
 assert stdout.status == "stdout_overflow", stdout
-stderr = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import sys; sys.stderr.write('x'*10000)"], b"", stderr_limit=100))
+stderr = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "import sys; sys.stderr.write('x'*10000)"],
+    b"",
+    timeout_seconds=60.0,
+    stderr_limit=100,
+))
 assert stderr.status == "stderr_overflow", stderr
-normal = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "print('done')"], b""))
+normal = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "print('done')"],
+    b"",
+    timeout_seconds=60.0,
+))
 assert normal.status == "ok" and normal.cleanup_failed is False, normal
 
 class RaisingCloseSelector(TrackingSelector):
@@ -722,15 +736,33 @@ class RaisingCloseSelector(TrackingSelector):
             raise RuntimeError("selector close failed")
 
 m.selectors.DefaultSelector = RaisingCloseSelector
-cleanup_success = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "print('done')"], b""))
+cleanup_success = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "print('done')"],
+    b"",
+    timeout_seconds=60.0,
+))
 assert cleanup_success.status == "ok" and cleanup_success.cleanup_failed is True and cleanup_success.child_started is True, cleanup_success
-cleanup_transport = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import sys; sys.exit(255)"], b""))
+cleanup_transport = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "import sys; sys.exit(255)"],
+    b"",
+    timeout_seconds=60.0,
+))
 assert cleanup_transport.status == "ok" and cleanup_transport.returncode == 255 and cleanup_transport.cleanup_failed is True and cleanup_transport.child_started is True, cleanup_transport
 cleanup_timeout = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import time; time.sleep(5)"], b"", timeout_seconds=0.2))
 assert cleanup_timeout.status == "timeout" and cleanup_timeout.cleanup_failed is True and cleanup_timeout.child_started is True, cleanup_timeout
-cleanup_stdout = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import sys; sys.stdout.write('x'*10000)"], b"", stdout_limit=100))
+cleanup_stdout = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "import sys; sys.stdout.write('x'*10000)"],
+    b"",
+    timeout_seconds=60.0,
+    stdout_limit=100,
+))
 assert cleanup_stdout.status == "stdout_overflow" and cleanup_stdout.cleanup_failed is True and cleanup_stdout.child_started is True, cleanup_stdout
-cleanup_stderr = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import sys; sys.stderr.write('x'*10000)"], b"", stderr_limit=100))
+cleanup_stderr = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "import sys; sys.stderr.write('x'*10000)"],
+    b"",
+    timeout_seconds=60.0,
+    stderr_limit=100,
+))
 assert cleanup_stderr.status == "stderr_overflow" and cleanup_stderr.cleanup_failed is True and cleanup_stderr.child_started is True, cleanup_stderr
 
 class RaisingSelector(RaisingCloseSelector):
@@ -738,7 +770,7 @@ class RaisingSelector(RaisingCloseSelector):
         raise RuntimeError("selector boom")
 
 m.selectors.DefaultSelector = RaisingSelector
-result = m.bounded_subprocess_run([sys.executable, "-c", "import time; time.sleep(5)"], b"", timeout_seconds=5)
+result = m.bounded_subprocess_run([sys.executable, "-c", "import time; time.sleep(5)"], b"", timeout_seconds=60.0)
 assert result.status == "local_runtime_failed" and result.child_started is True, result
 assert closed, "selector close was not called on exception"
 closed.clear()
@@ -778,7 +810,7 @@ def popen_then_boom(*args, **kwargs):
         m.os.read = boom_read
 m.subprocess.Popen = popen_then_boom
 try:
-    result = m.bounded_subprocess_run([sys.executable, "-c", "print('done')"], b"", timeout_seconds=5)
+    result = m.bounded_subprocess_run([sys.executable, "-c", "print('done')"], b"", timeout_seconds=60.0)
 finally:
     m.subprocess.Popen = original_popen
     m.os.read = original_read

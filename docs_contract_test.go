@@ -10574,6 +10574,7 @@ func TestRemoteAlphaOperatorP0vDocsOperatorHealthcheckTLSNoninteractiveStatusDes
 	privilege := compactDocSection(t, designRaw, "## 9. Remote Privilege Posture", "## 10. Final Route Schema")
 	finalSchema := compactDocSection(t, designRaw, "## 10. Final Route Schema", "## 11. Failure Mapping")
 	failures := compactDocSection(t, designRaw, "## 11. Failure Mapping", "## 12. Exit Semantics")
+	exitSemantics := compactDocSection(t, designRaw, "## 12. Exit Semantics", "## 13. Consumer And Authority Boundaries")
 	boundaries := compactDocSection(t, designRaw, "## 13. Consumer And Authority Boundaries", "## 14. Validation And Later Gates")
 	remoteRaw := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
 	p0vSection := compactDocSection(t, remoteRaw, "### P0v Operator Healthcheck TLS Noninteractive Status Implementation", "### Remote Alpha Maintenance Monitor Boundary")
@@ -10664,6 +10665,7 @@ func TestRemoteAlphaOperatorP0vDocsOperatorHealthcheckTLSNoninteractiveStatusDes
 		"JSON constants such as NaN and Infinity rejection",
 		"fixed failure-class vocabulary",
 		"closed enum vocabularies",
+		"that an `ok` answer is taken only when its parts pass and agree with each other",
 		"The runtime distinguishes a valid remote protocol document from a transport failure by the protocol marker and collector digest",
 		"SSH process exit code must agree with `helper_exit_code`",
 	)
@@ -10727,8 +10729,20 @@ func TestRemoteAlphaOperatorP0vDocsOperatorHealthcheckTLSNoninteractiveStatusDes
 		"`identity_mismatch`",
 		"`key_pair_mismatch`",
 		"`local_runtime_failed`",
+		"`result.summary_label` is not `remote_status_passed`",
+		"`not_before` and `not_after` not null with `not_after` not before `not_before`",
+		"`public_fingerprint_sha256`, `file_sha256`, and `public_key_sha256` not null",
+		"`cert_public_key_sha256` not null, equal to `key_public_key_sha256`, and equal to certificate `public_key_sha256`",
+		"`issuer_digest_sha256` equal to certificate `issuer_digest_sha256` (both may be null)",
 		"Unexpected local selector, pipe, spawn, or process-management failure",
 		"Failure classes do not authorize retries, mutation, renewal, profile acceptance, scheduling, or run-control.",
+	)
+	assertContainsAll(t, "Remote Alpha operator P0v exit semantics", exitSemantics,
+		"`certificate.not_before` and `certificate.not_after` are not null",
+		"`certificate.public_fingerprint_sha256`, `certificate.file_sha256`, and `certificate.public_key_sha256` are not null",
+		"`key_pair.cert_public_key_sha256` is not null, equals `key_pair.key_public_key_sha256`, and equals certificate `public_key_sha256`",
+		"`trust_chain.issuer_digest_sha256` equals certificate `issuer_digest_sha256` (both may be null)",
+		"output whose parts contradict its result",
 	)
 	assertContainsAll(t, "Remote Alpha operator P0v boundaries", boundaries,
 		"CP consumes nothing in this tranche.",

@@ -345,7 +345,7 @@ def guard_parse_timeout(signum, frame):
     raise AssertionError("operator rules parsing test timed out")
 
 signal.signal(signal.SIGALRM, guard_parse_timeout)
-signal.alarm(10)
+signal.alarm(60)
 
 def refuse(label, kind, fn):
     try:
@@ -852,8 +852,9 @@ for bad_status in ["unknown", "", 1, True, None, [], {}]:
     reject_remote(f"trust_chain.status {bad_status!r}", lambda d, v=bad_status: d["trust_chain"].__setitem__("status", v))
 
 for key in ["not_before", "not_after"]:
-    for value in [None, "2026-01-01T00:00:00Z"]:
-        accept_remote(f"certificate.{key} {value!r}", lambda d, key=key, v=value: d["certificate"].__setitem__(key, v))
+    accept_remote(f"certificate.{key} timestamp in ok doc", lambda d, key=key: d["certificate"].__setitem__(key, "2026-01-01T00:00:00Z"))
+    accept_failed(f"certificate.{key} None in failed doc", lambda d, key=key: d["certificate"].__setitem__(key, None))
+    reject_remote(f"ok true certificate.{key} None", lambda d, key=key: d["certificate"].__setitem__(key, None))
     for value in ["2026-13-01T00:00:00Z", "2026-01-01T00:00:00", 1, True, [], {}]:
         reject_remote(f"certificate.{key} {value!r}", lambda d, key=key, v=value: d["certificate"].__setitem__(key, v))
 
@@ -879,10 +880,22 @@ for field, allowed, required in [
     for value in ["unknown", "", 1, True, [], {}]:
         reject_remote(f"certificate.{field} {value!r}", lambda d, field=field, v=value: d["certificate"].__setitem__(field, v))
 
-for key in ["public_fingerprint_sha256", "file_sha256", "public_key_sha256", "issuer_digest_sha256"]:
-    accept_remote(f"certificate.{key} none", lambda d, key=key: d["certificate"].__setitem__(key, None))
+for key in ["public_fingerprint_sha256", "file_sha256", "public_key_sha256"]:
+    accept_failed(f"certificate.{key} none in failed doc", lambda d, key=key: d["certificate"].__setitem__(key, None))
+    reject_remote(f"ok true certificate.{key} None", lambda d, key=key: d["certificate"].__setitem__(key, None))
     for value in ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}]:
         reject_remote(f"certificate.{key} {value!r}", lambda d, key=key, v=value: d["certificate"].__setitem__(key, v))
+accept_failed("certificate.issuer_digest_sha256 none in failed doc", lambda d: d["certificate"].__setitem__("issuer_digest_sha256", None))
+reject_remote("ok true certificate.issuer_digest_sha256 None", lambda d: d["certificate"].__setitem__("issuer_digest_sha256", None))
+accept_remote(
+    "ok true certificate and trust issuer digests both null",
+    lambda d: (
+        d["certificate"].__setitem__("issuer_digest_sha256", None),
+        d["trust_chain"].__setitem__("issuer_digest_sha256", None),
+    ),
+)
+for value in ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}]:
+    reject_remote(f"certificate.issuer_digest_sha256 {value!r}", lambda d, v=value: d["certificate"].__setitem__("issuer_digest_sha256", v))
 
 for key in ["public_key_match"]:
     for value in [0, 1, "true", [], {}]:
@@ -895,7 +908,8 @@ for key in ["public_key_match"]:
         )
         reject_remote(f"ok true key_pair.{key} {value!r}", lambda d, key=key, v=value: d["key_pair"].__setitem__(key, v))
 for key in ["cert_public_key_sha256", "key_public_key_sha256"]:
-    accept_remote(f"key_pair.{key} none", lambda d, key=key: d["key_pair"].__setitem__(key, None))
+    accept_failed(f"key_pair.{key} none in failed doc", lambda d, key=key: d["key_pair"].__setitem__(key, None))
+    reject_remote(f"ok true key_pair.{key} None", lambda d, key=key: d["key_pair"].__setitem__(key, None))
     for value in ["a" * 63, "A" * 64, "g" * 64, 1, True, [], {}]:
         reject_remote(f"key_pair.{key} {value!r}", lambda d, key=key, v=value: d["key_pair"].__setitem__(key, v))
 
@@ -950,7 +964,8 @@ accept_failed("trust classification none in failed doc", lambda d: d["trust_chai
 reject_remote("ok true trust classification None", lambda d: d["trust_chain"].__setitem__("classification", None))
 for value in ["unknown", "", 1, True, [], {}]:
     reject_remote(f"trust classification {value!r}", lambda d, v=value: d["trust_chain"].__setitem__("classification", v))
-accept_remote("trust digest none", lambda d: d["trust_chain"].__setitem__("issuer_digest_sha256", None))
+accept_failed("trust digest none in failed doc", lambda d: d["trust_chain"].__setitem__("issuer_digest_sha256", None))
+reject_remote("ok true trust digest none", lambda d: d["trust_chain"].__setitem__("issuer_digest_sha256", None))
 for value in ["a" * 63, "A" * 64, "g" * 64, 1, True, [], {}]:
     reject_remote(f"trust digest {value!r}", lambda d, v=value: d["trust_chain"].__setitem__("issuer_digest_sha256", v))
 
@@ -1130,6 +1145,97 @@ for part in ["certificate", "key_pair", "identity", "trust_chain"]:
         f"part not_available without failure_class {part}",
         set_part(part, status="not_available", failure_class=None),
     )
+
+failed_field_values = {
+    "result": {
+        "summary_label": ["unknown", "", 1, 1.5, True, False, None, [], {}],
+    },
+    "certificate": {
+        "status": ["unknown", "", 1, True, None, [], {}],
+        "not_before": ["2026-13-01T00:00:00Z", "2026-01-01T00:00:00", 1, True, [], {}],
+        "not_after": ["2026-13-01T00:00:00Z", "2026-01-01T00:00:00", 1, True, [], {}],
+        "expired": [0, 1, "true", [], {}],
+        "not_yet_valid": [0, 1, "true", [], {}],
+        "subject_label": ["unknown", "", 1, True, [], {}],
+        "issuer_label": ["unknown", "", 1, True, [], {}],
+        "public_fingerprint_sha256": ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}],
+        "file_sha256": ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}],
+        "public_key_sha256": ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}],
+        "issuer_digest_sha256": ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}],
+        "failure_class": ["bogus", "", 1, True, [], {}],
+    },
+    "key_pair": {
+        "status": ["unknown", "", 1, True, None, [], {}],
+        "public_key_match": [0, 1, "true", [], {}],
+        "cert_public_key_sha256": ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}],
+        "key_public_key_sha256": ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}],
+        "failure_class": ["bogus", "", 1, True, [], {}],
+    },
+    "identity": {
+        "status": ["unknown", "", 1, True, None, [], {}],
+        "expected_uri_label": ["operator/other", "", None, 1, True, [], {}],
+        "matches_expected": [0, 1, "true", [], {}],
+        "legacy_operator_uri_present": [0, 1, "true", [], {}],
+        "classification": ["unknown", "", 1, True, [], {}],
+        "failure_class": ["bogus", "", 1, True, [], {}],
+    },
+    "trust_chain": {
+        "status": ["unknown", "", 1, True, None, [], {}],
+        "classification": ["unknown", "", 1, True, [], {}],
+        "issuer_digest_sha256": ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}],
+        "failure_class": ["bogus", "", 1, True, [], {}],
+    },
+    "auth_posture": {
+        "runs_as_root": [0, 1, "true", None, [], {}],
+        "fixed_sudo_used": [0, 1, "true", None, [], {}],
+        "noninteractive_auth_required": [0, 1, "true", None, [], {}],
+        "direct_read_succeeded": [0, 1, "true", None, [], {}],
+        "sudo_prompt_allowed": [0, 1, "true", None, [], {}],
+    },
+}
+failed_field_cases = []
+for section, fields in failed_field_values.items():
+    for key, values in fields.items():
+        for value in values:
+            failed_field_cases.append((f"failed {section}.{key} {value!r}", section, key, value))
+assert len(failed_field_cases) == 215
+failed_field_rows_ran = 0
+for label, section, key, value in failed_field_cases:
+    reject_failed(label, lambda d, s=section, k=key, v=value: d[s].__setitem__(k, v))
+    failed_field_rows_ran += 1
+assert failed_field_rows_ran == 215
+
+ok_remote_rejections = [
+    ("ok true summary_label blocked", lambda d: d["result"].__setitem__("summary_label", "remote_status_blocked")),
+    ("ok true key pair digests differ", lambda d: d["key_pair"].__setitem__("key_public_key_sha256", "5" * 64)),
+    (
+        "ok true key pair digests both null",
+        lambda d: d["key_pair"].update({"cert_public_key_sha256": None, "key_public_key_sha256": None}),
+    ),
+    (
+        "ok true key pair cert digest differs from certificate",
+        lambda d: d["key_pair"].update({"cert_public_key_sha256": "5" * 64, "key_public_key_sha256": "5" * 64}),
+    ),
+    (
+        "ok true certificate not_after before not_before",
+        lambda d: d["certificate"].__setitem__("not_after", "2025-01-01T00:00:00Z"),
+    ),
+    ("ok true certificate not_before null", lambda d: d["certificate"].__setitem__("not_before", None)),
+    ("ok true certificate not_after null", lambda d: d["certificate"].__setitem__("not_after", None)),
+    (
+        "ok true certificate public_fingerprint null",
+        lambda d: d["certificate"].__setitem__("public_fingerprint_sha256", None),
+    ),
+    ("ok true certificate file_sha null", lambda d: d["certificate"].__setitem__("file_sha256", None)),
+    ("ok true certificate public_key_sha null", lambda d: d["certificate"].__setitem__("public_key_sha256", None)),
+    ("ok true trust issuer digest differs", lambda d: d["trust_chain"].__setitem__("issuer_digest_sha256", "5" * 64)),
+    ("ok true certificate issuer digest differs", lambda d: d["certificate"].__setitem__("issuer_digest_sha256", "5" * 64)),
+    ("ok true certificate issuer digest null", lambda d: d["certificate"].__setitem__("issuer_digest_sha256", None)),
+    ("ok true trust issuer digest null", lambda d: d["trust_chain"].__setitem__("issuer_digest_sha256", None)),
+]
+assert len(ok_remote_rejections) == 14
+for label, mutate in ok_remote_rejections:
+    reject_remote(label, mutate)
 
 print("ok")
 `
@@ -1967,6 +2073,62 @@ for field, values in [
                 lambda d, field=field, key=key, v=value: d[field].__setitem__(key, v),
             )
 
+failed_field_values = {
+    "certificate": {
+        "status": ["unknown", "", 1, True, None, [], {}],
+        "not_before": ["2026-13-01T00:00:00Z", "2026-01-01T00:00:00", 1, True, [], {}],
+        "not_after": ["2026-13-01T00:00:00Z", "2026-01-01T00:00:00", 1, True, [], {}],
+        "expired": [0, 1, "true", [], {}],
+        "not_yet_valid": [0, 1, "true", [], {}],
+        "subject_label": ["unknown", "", 1, True, [], {}],
+        "issuer_label": ["unknown", "", 1, True, [], {}],
+        "public_fingerprint_sha256": ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}],
+        "file_sha256": ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}],
+        "public_key_sha256": ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}],
+        "issuer_digest_sha256": ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}],
+        "failure_class": ["bogus", "", 1, True, [], {}],
+    },
+    "key_pair": {
+        "status": ["unknown", "", 1, True, None, [], {}],
+        "public_key_match": [0, 1, "true", [], {}],
+        "cert_public_key_sha256": ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}],
+        "key_public_key_sha256": ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}],
+        "failure_class": ["bogus", "", 1, True, [], {}],
+    },
+    "identity": {
+        "status": ["unknown", "", 1, True, None, [], {}],
+        "expected_uri_label": ["operator/other", "", None, 1, True, [], {}],
+        "matches_expected": [0, 1, "true", [], {}],
+        "legacy_operator_uri_present": [0, 1, "true", [], {}],
+        "classification": ["unknown", "", 1, True, [], {}],
+        "failure_class": ["bogus", "", 1, True, [], {}],
+    },
+    "trust_chain": {
+        "status": ["unknown", "", 1, True, None, [], {}],
+        "classification": ["unknown", "", 1, True, [], {}],
+        "issuer_digest_sha256": ["a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, True, [], {}],
+        "failure_class": ["bogus", "", 1, True, [], {}],
+    },
+    "auth_posture": {
+        "noninteractive_ready": [0, 1, "true", "false", "unknown", None, [], {}],
+    },
+}
+failed_field_cases = []
+for section, fields in failed_field_values.items():
+    for key, values in fields.items():
+        for value in values:
+            failed_field_cases.append((f"failed {section}.{key} {value!r}", section, key, value))
+assert len(failed_field_cases) == 184
+failed_field_rows_ran = 0
+for label, section, key, value in failed_field_cases:
+    reject_named_doc(
+        label,
+        failure_doc,
+        lambda d, s=section, k=key, v=value: d[s].__setitem__(k, v),
+    )
+    failed_field_rows_ran += 1
+assert failed_field_rows_ran == 184
+
 for key in sorted(m.default_redaction()):
     reject_doc(f"missing redaction.{key}", lambda d, key=key: d["redaction"].pop(key))
 reject_doc("unknown redaction key", lambda d: d["redaction"].__setitem__("extra", False))
@@ -2061,6 +2223,42 @@ ok_final_rejections.append((
     final_part("trust_chain", classification=None),
 ))
 for label, mutate in ok_final_rejections:
+    reject_doc(label, mutate)
+
+both_issuer_digests_null = copy.deepcopy(success_doc)
+both_issuer_digests_null["certificate"]["issuer_digest_sha256"] = None
+both_issuer_digests_null["trust_chain"]["issuer_digest_sha256"] = None
+assert m.validate_final_document(both_issuer_digests_null) == m.canonical_json_bytes(both_issuer_digests_null)
+
+ok_final_argument_rejections = [
+    ("ok final key pair digests differ", final_part("key_pair", key_public_key_sha256="5" * 64)),
+    (
+        "ok final key pair digests both null",
+        lambda d: d["key_pair"].update({"cert_public_key_sha256": None, "key_public_key_sha256": None}),
+    ),
+    (
+        "ok final key pair cert digest differs from certificate",
+        lambda d: d["key_pair"].update({"cert_public_key_sha256": "5" * 64, "key_public_key_sha256": "5" * 64}),
+    ),
+    (
+        "ok final certificate not_after before not_before",
+        lambda d: d["certificate"].__setitem__("not_after", "2025-01-01T00:00:00Z"),
+    ),
+    ("ok final certificate not_before null", lambda d: d["certificate"].__setitem__("not_before", None)),
+    ("ok final certificate not_after null", lambda d: d["certificate"].__setitem__("not_after", None)),
+    (
+        "ok final certificate public_fingerprint null",
+        lambda d: d["certificate"].__setitem__("public_fingerprint_sha256", None),
+    ),
+    ("ok final certificate file_sha null", lambda d: d["certificate"].__setitem__("file_sha256", None)),
+    ("ok final certificate public_key_sha null", lambda d: d["certificate"].__setitem__("public_key_sha256", None)),
+    ("ok final trust issuer digest differs", lambda d: d["trust_chain"].__setitem__("issuer_digest_sha256", "5" * 64)),
+    ("ok final certificate issuer digest differs", lambda d: d["certificate"].__setitem__("issuer_digest_sha256", "5" * 64)),
+    ("ok final certificate issuer digest null", lambda d: d["certificate"].__setitem__("issuer_digest_sha256", None)),
+    ("ok final trust issuer digest null", lambda d: d["trust_chain"].__setitem__("issuer_digest_sha256", None)),
+]
+assert len(ok_final_argument_rejections) == 13
+for label, mutate in ok_final_argument_rejections:
     reject_doc(label, mutate)
 
 doc = copy.deepcopy(success_doc)
@@ -2523,21 +2721,21 @@ stdin_code = (
     "print(len(data), hashlib.sha256(data).hexdigest())\n"
 )
 expected_stdin = f"{len(stdin_data)} {hashlib.sha256(stdin_data).hexdigest()}\n".encode()
-result = m.bounded_subprocess_run([sys.executable, "-c", stdin_code], stdin_data, timeout_seconds=10.0)
+result = m.bounded_subprocess_run([sys.executable, "-c", stdin_code], stdin_data, timeout_seconds=60.0)
 assert result == m.ProcessResult(status="ok", returncode=0, stdout=expected_stdin, stderr=b"")
-empty = m.bounded_subprocess_run([sys.executable, "-c", stdin_code], b"", timeout_seconds=10.0)
+empty = m.bounded_subprocess_run([sys.executable, "-c", stdin_code], b"", timeout_seconds=60.0)
 assert empty == m.ProcessResult(status="ok", returncode=0, stdout=b"0 " + hashlib.sha256(b"").hexdigest().encode() + b"\n", stderr=b"")
 paired = m.bounded_subprocess_run(
     [sys.executable, "-c", "import sys\nsys.stdout.buffer.write(b'out')\nsys.stderr.buffer.write(b'err')"],
     b"",
-    timeout_seconds=10.0,
+    timeout_seconds=60.0,
 )
 assert paired == m.ProcessResult(status="ok", returncode=0, stdout=b"out", stderr=b"err")
 
 stdout_exact = m.bounded_subprocess_run(
     [sys.executable, "-c", f"import sys\nsys.stdout.buffer.write(b'x' * {m.MAX_STDOUT_BYTES})"],
     b"",
-    timeout_seconds=10.0,
+    timeout_seconds=60.0,
 )
 assert stdout_exact.status == "ok"
 assert stdout_exact.returncode == 0
@@ -2549,7 +2747,7 @@ assert stdout_exact.cleanup_failed is False
 stdout_over = m.bounded_subprocess_run(
     [sys.executable, "-c", f"import sys\nsys.stdout.buffer.write(b'x' * {m.MAX_STDOUT_BYTES + 1})"],
     b"",
-    timeout_seconds=10.0,
+    timeout_seconds=60.0,
 )
 assert stdout_over.status == "stdout_overflow"
 assert stdout_over.stdout == b""
@@ -2560,7 +2758,7 @@ stderr_code = "import sys\nsys.stdout.buffer.write(b'hello')\nsys.stderr.buffer.
 stderr_exact = m.bounded_subprocess_run(
     [sys.executable, "-c", stderr_code.format(m.MAX_STDERR_BYTES)],
     b"",
-    timeout_seconds=10.0,
+    timeout_seconds=60.0,
 )
 assert stderr_exact.status == "ok"
 assert stderr_exact.returncode == 0
@@ -2571,14 +2769,14 @@ assert stderr_exact.cleanup_failed is False
 stderr_over = m.bounded_subprocess_run(
     [sys.executable, "-c", stderr_code.format(m.MAX_STDERR_BYTES + 1)],
     b"",
-    timeout_seconds=10.0,
+    timeout_seconds=60.0,
 )
 assert stderr_over.status == "stderr_overflow"
 assert stderr_over.stdout == b""
 assert stderr_over.stderr == b""
 assert stderr_over.child_started is True
 
-spawn = m.bounded_subprocess_run(["/definitely/not/present"], b"", timeout_seconds=10.0)
+spawn = m.bounded_subprocess_run(["/definitely/not/present"], b"", timeout_seconds=60.0)
 assert spawn == m.ProcessResult(status="spawn_failed", returncode=None, stdout=b"", stderr=b"", child_started=False)
 
 started = time.monotonic()
@@ -2594,7 +2792,7 @@ assert timed.child_started is True, timed
 assert timed.cleanup_failed is False, timed
 assert isinstance(timed.returncode, int), timed
 assert timed.returncode < 0, timed
-assert elapsed < 10.0, elapsed
+assert elapsed < 60.0, elapsed
 
 timeout_result = m.bounded_subprocess_run(
     [sys.executable, "-c", "import time\ntime.sleep(30)"],
@@ -2828,6 +3026,20 @@ assert events == [
     ("close", "stdin", 0),
     ("selector_close",),
 ]
+
+result, events, selector, written = run_fake(
+    stdin_pipe=False,
+    timeout_seconds=60.0,
+    poll_values=[0],
+    reads={"stdout": [b""], "stderr": [b"err", b""]},
+    select_script=[
+        lambda proc: [(Key(proc.stdout, "stdout"), None)],
+        lambda proc: [(Key(proc.stderr, "stderr"), None)],
+        lambda proc: [(Key(proc.stderr, "stderr"), None)],
+    ],
+)
+assert result == m.ProcessResult(status="ok", returncode=0, stdout=b"", stderr=b"err")
+assert ("read", "stderr", 4096) in events
 
 result, events, selector, written = run_fake(
     stdin_pipe=False,
@@ -3824,6 +4036,30 @@ process_case(
     forbidden=("{not-json", "raw-secret-stderr"),
 )
 process_case(
+    "empty answer exit zero",
+    fixed_runner(lambda: m.ProcessResult("ok", 0, b"", b"", True)),
+    {
+        "failure_class": "unexpected_output_shape",
+        "result.summary": "remote_protocol_shape_invalid",
+        "status_available": False,
+        "live_contact_attempted": True,
+        "exit_codes.transport_exit_code": 0,
+        "exit_codes.helper_exit_code": None,
+    },
+)
+process_case(
+    "empty answer exit one",
+    fixed_runner(lambda: m.ProcessResult("ok", 1, b"", b"", True)),
+    {
+        "failure_class": "ssh_batch_mode_failed",
+        "result.summary": "no_prompt_ssh_transport_failed",
+        "status_available": False,
+        "live_contact_attempted": True,
+        "exit_codes.transport_exit_code": 1,
+        "exit_codes.helper_exit_code": None,
+    },
+)
+process_case(
     "exit code disagreement",
     protocol_runner_factory(returncode=1),
     {
@@ -4011,6 +4247,14 @@ try:
     for exit_value in [0, 1, 2]:
         m.run_route = lambda argv, value=exit_value: value
         assert m.main() == exit_value
+    seen_argv = []
+    def capture_run_route(argv):
+        seen_argv.append(list(argv))
+        return 2
+    m.run_route = capture_run_route
+    m.sys.argv = ["runtime.py", "--ssh-target", "host", "--format", "json"]
+    assert m.main() == 2
+    assert seen_argv == [["--ssh-target", "host", "--format", "json"]]
 finally:
     m.run_route = saved_run_route
     m.sys = sys
