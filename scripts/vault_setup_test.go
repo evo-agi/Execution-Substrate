@@ -1667,26 +1667,28 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 		t.Errorf("configure without the option changed Vault\nfrom %s\nto %s", before, after)
 	}
 
-	t.Run("a run that is cut off", func(t *testing.T) {
-		h.prefix = []string{"/usr/bin/env", "CUT_OFF_AFTER=make_signing_key"}
-		run := h.run(t, "configure --new-signing-key ags", [2]string{"paste): ", h.key + "\n"})
-		h.prefix = nil
-		if keys := h.root(t).names(t, "transit/keys"); run.code != -9 || !slices.Contains(keys, "ags-signing-3") {
-			t.Fatalf("the run was not cut off after it made the key: exit status %d\n%s", run.code, run.output)
-		}
-		h.run(t, "check").requireFailure(t, "ags's settings: "+h.path(settingsFile)+" is missing or damaged: run configure")
-		repaired := h.configure(t)
-		repaired.requireGood(t)
-		if !strings.Contains(repaired.output, "signing key ags-signing-3 deleted: the run that made it was cut off\n") {
-			t.Errorf("configure does not say what it did with the key:\n%s", repaired.output)
-		}
-		if after := h.inside(t); after != before {
-			t.Errorf("Vault is not as it was before that run\nbut %s\nand was %s", after, before)
-		}
-		if again := requireKeys(t, "ags", 2); !slices.Equal(again, second) {
-			t.Errorf("ags has the keys %v, and had %v", again, second)
-		}
-	})
+	for when, made := range map[string]bool{"before": false, "after": true} {
+		t.Run("a run that is cut off "+when+" it made the key", func(t *testing.T) {
+			h.prefix = []string{"/usr/bin/env", "CUT_OFF=" + when + " make_signing_key"}
+			run := h.run(t, "configure --new-signing-key ags", [2]string{"paste): ", h.key + "\n"})
+			h.prefix = nil
+			if keys := h.root(t).names(t, "transit/keys"); run.code != -9 || slices.Contains(keys, "ags-signing-3") != made {
+				t.Fatalf("the run was not cut off there: exit status %d, keys %v\n%s", run.code, keys, run.output)
+			}
+			h.run(t, "check").requireFailure(t, "ags's settings: "+h.path(settingsFile)+" is missing or damaged: run configure")
+			repaired := h.configure(t)
+			repaired.requireGood(t)
+			if strings.Contains(repaired.output, "signing key ags-signing-3 deleted: the run that made it was cut off\n") != made {
+				t.Errorf("configure does not say what it did with the key:\n%s", repaired.output)
+			}
+			if after := h.inside(t); after != before {
+				t.Errorf("Vault is not as it was before that run\nbut %s\nand was %s", after, before)
+			}
+			if again := requireKeys(t, "ags", 2); !slices.Equal(again, second) {
+				t.Errorf("ags has the keys %v, and had %v", again, second)
+			}
+		})
+	}
 
 	t.Run("a key that somebody else made", func(t *testing.T) {
 		const planted = "transit/keys/ags-signing-3"
