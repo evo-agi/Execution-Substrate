@@ -182,7 +182,7 @@ High-level layout:
 
 - `ars/`, `ags/`, `egs/`, `cgs/`, `es/` for the five Go services, one folder each
 - `cmd/` for the programs: one per service, plus `es-runtime-support` and `es-workload-api-mock`
-- `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, the refusal of signing keys anyone can know in `internal/knownkeys/`, and test helpers in `internal/testports/`, `internal/testtmpdir/` and `internal/testutil/`
+- `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, the refusal of signing keys anyone can know in `internal/knownkeys/`, the services' way to the store that holds their secrets in `internal/secretstore/`, and test helpers in `internal/testports/`, `internal/testtmpdir/` and `internal/testutil/`
 - `.docs/` for authoritative design, contract, boundary, lifecycle, and governance docs
 - `.runbooks/` for operator-facing bring-up and verification steps
 - `scripts/` and `.examples/` for local verification helpers and inputs
@@ -226,5 +226,7 @@ Supporting references:
 - `.docs/standing_rules/` for the standing rules that moved out of `PLANS.md`: [the Workstream C admission and custody rules](.docs/standing_rules/execution_admission_and_custody.md), [the Remote Alpha operator route rules P0i to P0v and access contract v1](.docs/standing_rules/remote_alpha_operator_routes.md), [the decision records of Workstreams A to F](.docs/standing_rules/workstream_decisions.md) and [the host and runtime boundary slice rules](.docs/standing_rules/host_and_runtime_boundary.md)
 - [.docs/history/plans-record.md](.docs/history/plans-record.md) for the closed dated record that moved out of `PLANS.md` on 2026-11-24 (status entries and selection history); it is historical evidence, so read it only when a change touches a surface it names
 - [.docs/system_overview/configuration.md](.docs/system_overview/configuration.md) for current config requirements
+- [.docs/system_overview/secret_store.md](.docs/system_overview/secret_store.md) for how the services get their secrets and signatures from a secret store
+- [.docs/system_overview/named_workload_identities.md](.docs/system_overview/named_workload_identities.md) for the planned build of named workload identities: the order of the work, SPIRE, Vault and what the owner has to do
 - [.docs/system_overview/observability.md](.docs/system_overview/observability.md) for observability rules
 - [.docs/system_overview/capability_probing.md](.docs/system_overview/capability_probing.md) for capability-sensitive validation rules

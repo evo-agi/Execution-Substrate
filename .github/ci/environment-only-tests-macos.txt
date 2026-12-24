@@ -196,6 +196,20 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSl
 # it as root.
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
+# The test that the lock function refuses a lock file with a POSIX access
+# control list entry writes the entry as the Linux attribute
+# system.posix_acl_access, which macOS does not have. The other subtests run
+# here.
+skips-itself execution-substrate/scripts TestRemoteAlphaUserIdentityLockRefusals/access_control_list
+
+# The ES binary deployment's apply reads the program that a real process runs
+# from /proc, and the ES config/TLS preparation's wrapper reads the staged
+# files with "stat --printf" of GNU coreutils. macOS has neither. Both
+# happen only on the box; the tests beside these two use stand-ins and run
+# here.
+skips-itself execution-substrate/scripts TestRemoteAlphaESBinaryDeploymentApplyReadsTheRunningBinaryFromProc
+skips-itself execution-substrate/scripts TestRemoteAlphaStageESConfigTLSPrepReadsTheRealStat
+
 # The test that the AGS upgrade runs the payload's agsconfigcheck as AGS's
 # account with no other groups starts a program as another account, which
 # needs root. The macOS runner runs the tests without root, so it skips
@@ -214,6 +228,24 @@ skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAn
 # the first, and runs the second as root.
 skips-itself execution-substrate/scripts TestSupportedLocalRendererKeepsTheSigningKeysPrivate
 skips-itself execution-substrate/scripts TestSupportedLocalRendererRefusesASigningKeyFileAnotherUserOwns
+
+# The tests of the files that the supported-local setup writes secrets into
+# source the same script, for the same reason. go.yml runs all four.
+skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesAreMadePrivate
+skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesRefuseAnExistingName
+skips-itself execution-substrate/scripts TestSupportedLocalSetupStopsWithoutAJoinToken
+skips-itself execution-substrate/scripts TestSupportedLocalLeafKeysAreMadePrivate
+
+# These tests run the ES service TLS renewal's internal helper, which works
+# with the openssl and install of the Linux box; each skips itself on any other
+# system. go.yml runs both.
+skips-itself execution-substrate/scripts TestRemoteAlphaESServiceTLSRenewLeavesNoTemporaryFiles
+skips-itself execution-substrate/scripts TestRemoteAlphaESServiceTLSRenewKeepsACopyOfWhatItReplaces
+
+# This case of the runtime security boundary check writes the summary with the
+# install of the Linux box over a link, which the install of another system may
+# refuse; it skips itself there. go.yml runs it.
+skips-itself execution-substrate/scripts TestRemoteAlphaRuntimeSecurityBoundaryCheckLeavesNoTemporaryFiles/written_over_a_link
 
 # The SPIRE agent helper's pin refusing a copy directory that another account
 # owns, for the reason that environment-only-tests.txt gives: giving a

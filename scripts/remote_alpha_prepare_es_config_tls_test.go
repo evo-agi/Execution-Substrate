@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -52,6 +53,8 @@ exit 0
 func setupFakeESConfigTLSPrepCommands(t *testing.T, dir, esUnitPath, esConfigPath, esBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsConfigPath, esGroups, dsGroups string, ownerships map[string]string) {
 	t.Helper()
 
+	// The helper runs on Linux, whose sync takes its options.
+	writeExecutable(t, dir, "sync", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "id", fmt.Sprintf(`#!/bin/sh
 prep_state="${REMOTE_ALPHA_TEST_FAKE_PREP_ACCOUNT_STATE:-present}"
 if [ -n "${REMOTE_ALPHA_TEST_PREP_ACCOUNT_STATE_FILE:-}" ] && [ -f "${REMOTE_ALPHA_TEST_PREP_ACCOUNT_STATE_FILE}" ]; then
@@ -88,6 +91,9 @@ if [ "$1" = "-nG" ] && [ "$2" = "ds" ]; then
 fi
 exec /usr/bin/id "$@"
 `, esGroups, dsGroups))
+	// The service's group is the caller's own, so that the helper can give it to
+	// the files of the test. Root is in another group here: the helper refuses a
+	// service group with other members, and the caller may be root.
 	writeExecutable(t, dir, "getent", `#!/bin/sh
 prep_state="${REMOTE_ALPHA_TEST_FAKE_PREP_ACCOUNT_STATE:-present}"
 if [ -n "${REMOTE_ALPHA_TEST_PREP_ACCOUNT_STATE_FILE:-}" ] && [ -f "${REMOTE_ALPHA_TEST_PREP_ACCOUNT_STATE_FILE}" ]; then
@@ -97,19 +103,19 @@ if [ "$1" = "group" ] && [ "$2" = "es" ]; then
   if [ "$prep_state" = "missing" ]; then
     exit 2
   fi
-  echo "es:x:994:"
+  echo "es:x:$(/usr/bin/id -g):"
   exit 0
 fi
 if [ "$1" = "passwd" ]; then
   if [ "$prep_state" != "present" ]; then
-    cat <<'EOF'
-root:x:0:0:root:/root:/bin/bash
+    cat <<EOF
+root:x:0:$(($(/usr/bin/id -g) + 1)):root:/root:/bin/bash
 EOF
     exit 0
   fi
-  cat <<'EOF'
-root:x:0:0:root:/root:/bin/bash
-es:x:994:994::/nonexistent:/usr/sbin/nologin
+  cat <<EOF
+root:x:0:$(($(/usr/bin/id -g) + 1)):root:/root:/bin/bash
+es:x:994:$(/usr/bin/id -g)::/nonexistent:/usr/sbin/nologin
 EOF
   exit 0
 fi
@@ -120,7 +126,7 @@ exit 2
 	writeExecutable(t, dir, "chown", esConfigTLSPrepMutationScript("chown", ""))
 	writeExecutable(t, dir, "chmod", esConfigTLSPrepMutationScript("chmod", ""))
 	writeExecutable(t, dir, "systemctl", fmt.Sprintf(`#!/bin/sh
-case "$1" in
+`+serviceConfigLockHeldAtRestart(esConfigPath)+`case "$1" in
   restart)
     if [ "${REMOTE_ALPHA_TEST_FORBID_MUTATIONS:-false}" = "true" ]; then
       echo "systemctl restart should not be called in check-only mode" >&2
@@ -191,7 +197,7 @@ esac
 exit 1
 `, esBinaryPath, esBinaryPath, esConfigPath, esUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsBinaryPath, egsConfigPath))
 	writeExecutable(t, dir, "curl", `#!/bin/bash
-url=""
+`+serviceConfigCurlTimeLimits+`url=""
 wformat=""
 prev=""
 for arg in "$@"; do
@@ -253,9 +259,10 @@ func esConfigTLSPrepExpectedSliceShell(binaryPath, configPath, healthcheckEnvPat
 remote_alpha_es_config_tls_prep_expected_binary_path=%q
 remote_alpha_es_config_tls_prep_expected_config_path=%q
 remote_alpha_es_config_tls_prep_expected_healthcheck_env_path=%q
+remote_alpha_es_config_tls_prep_expected_user_identity_lock_path=%q
 remote_alpha_es_config_tls_prep_expected_service_unit_path=%q
 remote_alpha_es_config_tls_prep_expected_tls_dir=%q
-`, binaryPath, configPath, healthcheckEnvPath, unitPath, tlsDir)
+`, binaryPath, configPath, healthcheckEnvPath, serviceConfigLockPath(configPath), unitPath, tlsDir)
 }
 
 func slicesContain(values []string, want string) bool {
@@ -269,7 +276,30 @@ func slicesContain(values []string, want string) bool {
 
 func TestRemoteAlphaESConfigTLSPrepPassWritesSummaryAndRewritesConfig(t *testing.T) {
 	t.Parallel()
+	runESConfigTLSPrep(t, "")
+}
 
+// The wrapper on another machine fetches whatever is at the path that the
+// tool names last on stdout, so the tool must not name a summary that it
+// could not write.
+func TestRemoteAlphaESConfigTLSPrepDoesNotNameASummaryItCannotWrite(t *testing.T) {
+	t.Parallel()
+	runESConfigTLSPrepWith(t, "", true)
+}
+
+// runESConfigTLSPrep runs the whole tool and checks what it writes. With silentURL,
+// the service at that URL accepts the call and never answers: then it checks
+// only that the tool ends and lets go of the lock.
+func runESConfigTLSPrep(t *testing.T, silentURL string) {
+	t.Helper()
+	runESConfigTLSPrepWith(t, silentURL, false)
+}
+
+// runESConfigTLSPrepWith is runESConfigTLSPrep, and with summaryIsFolder a
+// folder stands where the tool writes its summary: then it checks only that
+// the tool fails and names no summary.
+func runESConfigTLSPrepWith(t *testing.T, silentURL string, summaryIsFolder bool) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -467,6 +497,7 @@ ExecStart=%s -config %s
 	backupPathFile := filepath.Join(tmpDir, "backup-path.txt")
 	mutationLogPath := filepath.Join(tmpDir, "mutation.log")
 	backupTimestamp := "20260425T120304Z"
+	comparedPath := filepath.Join(tmpDir, "compared.txt")
 
 	ownerships := map[string]string{
 		esConfigPath:    fmt.Sprintf("root:es 640 %s", esConfigPath),
@@ -484,15 +515,49 @@ ExecStart=%s -config %s
 
 	setupFakeESConfigTLSPrepCommands(t, fakeBin, unitPath, esConfigPath, esBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsConfigPath, "es", "ds adm wheel", ownerships)
 
-	output, err := runSourcedESConfigTLSPrepHelper(t, envWithPath(fakeBin,
+	call := "remote_alpha_es_config_tls_prep_main"
+	if summaryIsFolder {
+		if err := os.Mkdir(summaryPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if silentURL != "" || summaryIsFolder {
+		call += " | sed 's/^/stdout: /'"
+	}
+	output, err := runSourcedESConfigTLSPrepHelper(t, envWithPath(fakeBin, append(serviceConfigSilentService(t, silentURL),
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
+
 		"REMOTE_ALPHA_TEST_BACKUP_ROOT="+backupRoot,
 		"REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH="+backupSentinelPath,
 		"REMOTE_ALPHA_TEST_BACKUP_PATH_FILE="+backupPathFile,
 		"REMOTE_ALPHA_TEST_BACKUP_TIMESTAMP="+backupTimestamp,
 		"REMOTE_ALPHA_TEST_MUTATION_LOG_PATH="+mutationLogPath,
-	), esConfigTLSPrepExpectedSliceShell(esBinaryPath, esConfigPath, healthcheckEnvPath, unitPath, dedicatedTLSDir)+"remote_alpha_es_config_tls_prep_main")
+		// The helper compares its copies of the config in its temporary
+		// folder; the wrapper below writes down their modes first.
+		"COMPARED_PATH="+comparedPath,
+	)...), esConfigTLSPrepExpectedSliceShell(esBinaryPath, esConfigPath, healthcheckEnvPath, unitPath, dedicatedTLSDir)+`
+eval "original_$(declare -f remote_alpha_es_config_tls_prep_config_rewrite_scope_meta)"
+remote_alpha_es_config_tls_prep_config_rewrite_scope_meta() {
+  ls -ld -- "$1" "$2" >>"${COMPARED_PATH}"
+  original_remote_alpha_es_config_tls_prep_config_rewrite_scope_meta "$@"
+}
+`+call)
+	if summaryIsFolder {
+		if err == nil || !strings.Contains(string(output), "Is a directory") || strings.Contains(string(output), "stdout: "+summaryPath) {
+			t.Fatalf("the tool returned %v with a folder at its summary's path, want a failure that says so and names no summary:\n%s", err, output)
+		}
+		return
+	}
+	if silentURL != "" {
+		requireServiceConfigToolEndedAfterASilentService(t, serviceConfigLockPath(esConfigPath), summaryPath, output, err)
+		// The wrapper for another machine fetches a summary only when stdout
+		// names it, after failed checks too.
+		if !strings.Contains(string(output), "stdout: "+summaryPath+"\n") {
+			t.Errorf("stdout does not name the summary that the tool wrote:\n%s", output)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatalf("ES config/TLS prep helper failed: %v\n%s", err, output)
 	}
@@ -514,8 +579,25 @@ ExecStart=%s -config %s
 	if !strings.Contains(filepath.Base(backupPath), backupTimestamp) {
 		t.Fatalf("backup path %q missing timestamp %q", backupPath, backupTimestamp)
 	}
-	if got := mustRead(t, filepath.Join(backupPath, "es.json")); got != originalConfig {
-		t.Fatalf("backup config copy mismatch:\nwant=%s\ngot=%s", originalConfig, got)
+	backupConfig := rootPathStat(t, filepath.Join(backupPath, "es.json"))
+	if backupConfig.bytes != originalConfig {
+		t.Fatalf("backup config copy mismatch:\nwant=%s\ngot=%s", originalConfig, backupConfig.bytes)
+	}
+	if backupConfig.mode != 0o600 {
+		t.Fatalf("backup config copy has mode %04o, want 0600", backupConfig.mode)
+	}
+	compared := strings.Split(strings.TrimSpace(mustRead(t, comparedPath)), "\n")
+	if len(compared) != 4 {
+		t.Fatalf("compared %q, want the copy of the config with the planned and then with the new config", compared)
+	}
+	for i, want := range []string{"-rw------- source-es-config.json", "-rw------- planned-es-config.json", "-rw------- source-es-config.json", "-rw-r----- es.json"} {
+		mode, name, _ := strings.Cut(want, " ")
+		// ls sorts its arguments, so a pair may come in either order.
+		if !slices.ContainsFunc(compared[i/2*2:i/2*2+2], func(line string) bool {
+			return strings.HasPrefix(line, mode) && strings.HasSuffix(line, "/"+name)
+		}) {
+			t.Errorf("compared %q, want %s among the files of comparison %d", compared, want, i/2+1)
+		}
 	}
 	mutationLog := strings.Fields(mustRead(t, mutationLogPath))
 	if len(mutationLog) == 0 {
@@ -1644,6 +1726,73 @@ ExecStart=%s -config %s
 	}
 	if got := jsonMap(t, validation["es_service_posture"])["effective_user"]; got != "root(default)" {
 		t.Fatalf("unexpected es posture %v", got)
+	}
+}
+
+// A backup needs the config's copy and the snapshot that describes it. The step
+// fails without either, so that the caller doesn't go on to change the config,
+// and says only of a whole backup that there is one.
+func TestRemoteAlphaESConfigTLSPrepBackupFailsUnlessItIsWhole(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// before runs ahead of the step.
+		before string
+		whole  bool
+		// says is what the step says when only the sync to disk fails.
+		says string
+	}{
+		{name: "whole", whole: true, before: `sync() { echo "synced $* $(ls "$3" | wc -l)"; [ "$(uname)" != Linux ] || command sync "$@"; }`},
+		{name: "not on disk", before: `sync() { return 1; }`, says: " cannot be synced to disk; es.json and the TLS files were not changed\n"},
+		{name: "no copy of the config", before: `remote_alpha_es_config_tls_prep_capture_config_copy() { echo partial >"$2"; return 1; }`},
+		{name: "a TLS file that the snapshot cannot describe", before: `rm "${tmp}/tls-file"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tmpDir := t.TempDir()
+			runtimeMeta := map[string]any{}
+			for _, helper := range serviceFileHelpers {
+				if helper.prefix == "remote_alpha_es_config_tls_prep" {
+					for _, file := range helper.files {
+						setJSONField(runtimeMeta, file.metaField, filepath.Join(tmpDir, "tls-file"))
+					}
+				}
+			}
+			writeJSONFile(t, filepath.Join(tmpDir, "runtime.json"), runtimeMeta)
+			writeFile(t, filepath.Join(tmpDir, "tls-file"), []byte("certificate\n"), 0o600)
+			writeFile(t, filepath.Join(tmpDir, "es.json"), []byte("{}\n"), 0o600)
+			backupRoot := filepath.Join(tmpDir, "backup-root")
+			output, err := runSourcedESConfigTLSPrepHelper(t, append(os.Environ(), "REMOTE_ALPHA_TEST_BACKUP_ROOT="+backupRoot), fmt.Sprintf(`
+tmp=%q
+remote_alpha_es_config_tls_prep_defaults
+%s
+remote_alpha_es_config_tls_prep_create_backup_snapshot "${tmp}/backup.json" "${tmp}/runtime.json" "${tmp}/es.json" "${tmp}/es.json" "${tmp}/es.json" || exit 7
+`, tmpDir, tc.before))
+			var exit *exec.ExitError
+			if tc.whole && err != nil || !tc.whole && (!errors.As(err, &exit) || exit.ExitCode() != 7) {
+				t.Fatalf("%v, want success: %v, and exit status 7 otherwise\n%s", err, tc.whole, output)
+			}
+			if tc.says != "" {
+				if !strings.Contains(string(output), tc.says) {
+					t.Errorf("the step says %q, want %q", output, tc.says)
+				}
+				return
+			}
+			if _, err := os.Lstat(filepath.Join(tmpDir, "backup.json")); os.IsNotExist(err) == tc.whole {
+				t.Errorf("the step says that there is a backup: %v (%v), want %v", !os.IsNotExist(err), err, tc.whole)
+			}
+			manifests, err := filepath.Glob(filepath.Join(backupRoot, "*", "pre-apply-snapshot.json"))
+			if err != nil || (len(manifests) == 1) != tc.whole {
+				t.Errorf("the step wrote the snapshots %q (%v)", manifests, err)
+			}
+			if tc.whole {
+				if got, want := strings.Join(strings.Fields(string(output)), " "), fmt.Sprintf("synced -f -- %s 2", filepath.Dir(manifests[0])); got != want {
+					t.Errorf("synced to disk %q, want the folder with the copy and the snapshot, %q", got, want)
+				}
+			}
+		})
 	}
 }
 

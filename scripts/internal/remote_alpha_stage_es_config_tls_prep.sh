@@ -274,7 +274,8 @@ staging_root=$1
 staged_wrapper=$2
 staged_internal=$3
 
-sudo stat -c '%U\t%G\t%a\t%n' \
+# Not stat -c, which prints \t as two characters.
+sudo stat --printf '%U\t%G\t%a\t%n\n' \
   "${staging_root}" \
   "${staging_root}/scripts" \
   "${staging_root}/scripts/internal" \
@@ -481,20 +482,6 @@ sudo "${staged_wrapper}" --summary-path "${remote_summary_path}"
 EOF
 }
 
-remote_alpha_stage_es_config_tls_prep_remote_path_exists() {
-  local remote_path=$1
-
-  remote_alpha_stage_es_config_tls_prep_ssh /bin/bash -s -- "${remote_path}" <<'EOF'
-set -euo pipefail
-remote_path=$1
-
-if [[ -e "${remote_path}" ]]; then
-  exit 0
-fi
-exit 1
-EOF
-}
-
 remote_alpha_stage_es_config_tls_prep_fetch_remote_file() {
   local remote_path=$1
   local local_path=$2
@@ -569,6 +556,12 @@ remote_alpha_stage_es_config_tls_prep_main() {
   fi
   remote_alpha_stage_es_config_tls_prep_finalize_paths
 
+  # An output folder can be used again: an earlier apply's files must not
+  # stay in it when this run stops, wherever that is.
+  if [[ "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_MODE}" == "apply" ]]; then
+    rm -f -- "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_SUMMARY_OUTPUT_PATH}" "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_STDOUT_OUTPUT_PATH}" || return 1
+  fi
+
   remote_alpha_stage_es_config_tls_prep_require_command python3 || return 1
   remote_alpha_stage_es_config_tls_prep_require_command "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SSH_BIN}" || return 1
   remote_alpha_stage_es_config_tls_prep_require_command "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SCP_BIN}" || return 1
@@ -631,18 +624,23 @@ remote_alpha_stage_es_config_tls_prep_main() {
     return 0
   fi
 
-  remote_alpha_stage_es_config_tls_prep_run_remote_apply "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_STDOUT_OUTPUT_PATH}" || {
-    if remote_alpha_stage_es_config_tls_prep_remote_path_exists "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}"; then
-      remote_alpha_stage_es_config_tls_prep_fetch_remote_file "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_SUMMARY_OUTPUT_PATH}" || true
-    fi
-    return 1
-  }
+  local apply_status=0
+  remote_alpha_stage_es_config_tls_prep_run_remote_apply "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_STDOUT_OUTPUT_PATH}" || apply_status=1
 
-  remote_alpha_stage_es_config_tls_prep_remote_path_exists "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" || {
-    echo "remote apply did not leave the expected summary at ${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" >&2
+  # Every run writes its summary to the same path on the host. Apply names it
+  # last on stdout once it has written it, so without that line a summary
+  # there is an earlier run's, or that of a run that holds the lock now.
+  if [[ "$(tail -n 1 -- "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_STDOUT_OUTPUT_PATH}")" != "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" ]]; then
+    echo "remote apply did not report that it wrote its summary, so none was saved; read its error output above. If the connection broke, apply may still run and write ${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH} on the host; a file there can be an earlier run's" >&2
+    return 1
+  fi
+  remote_alpha_stage_es_config_tls_prep_fetch_remote_file "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_SUMMARY_OUTPUT_PATH}" || {
+    echo "could not fetch the apply summary; it stays on the host at ${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" >&2
     return 1
   }
-  remote_alpha_stage_es_config_tls_prep_fetch_remote_file "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_SUMMARY_OUTPUT_PATH}" || return 1
+  if [[ "${apply_status}" -ne 0 ]]; then
+    return 1
+  fi
 
   printf '%s\n' "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_SUMMARY_OUTPUT_PATH}"
 }

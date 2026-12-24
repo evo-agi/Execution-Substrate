@@ -194,7 +194,6 @@ remote_alpha_runtime_security_boundary_main() {
     return 0
   fi
   remote_alpha_runtime_security_boundary_require_command python3 || return 1
-
   if [[ -n "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}" ]]; then
     remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}")" || return 1
     remote_alpha_runtime_security_boundary_require_summary_path || return 1
@@ -213,7 +212,7 @@ remote_alpha_runtime_security_boundary_main() {
     "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH}" \
     "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_WORKLOAD_ZONE_CONFIG_PATH}" \
     "${summary_tmp_path}" \
-    "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_ACCEPT_CVE_31431_MITIGATION_RISK}" <<'PY'
+    "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_ACCEPT_CVE_31431_MITIGATION_RISK}" <<'PY' || return 1
 import json
 import os
 import pathlib
@@ -1601,7 +1600,7 @@ summary = {
 SUMMARY_PATH.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
-  remote_alpha_runtime_security_boundary_validate_summary_file "${summary_tmp_path}"
+  remote_alpha_runtime_security_boundary_validate_summary_file "${summary_tmp_path}" || return 1
 
   if [[ -n "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}" ]]; then
     remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}")" || return 1
