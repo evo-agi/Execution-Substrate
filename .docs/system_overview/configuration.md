@@ -21,6 +21,8 @@ All current services require:
 - `tls.key_file`
 - `tls.client_ca_file`
 
+A service that asks another service has a group for it under `dependencies`. Its `timeout_seconds` limits each request, and each connection that is being made: once for the connection and once for its TLS handshake. A connection needs limits of its own, because it can go on after the request that wanted it has ended.
+
 All path values are expected to be explicit local filesystem paths.
 
 For the current slice-0 operator path, ARS, EGS, AGS, and ES run as containers. Their config files, referenced TLS files, and any writable host state are mounted into those containers at the same absolute paths named in config. Relative paths are therefore not valid for the primary bring-up path.

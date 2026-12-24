@@ -68,6 +68,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -550,15 +551,20 @@ func servedRevocations(d esconfig.DependencyConfig) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ask EGS for its list: %v", err)
 	}
-	transport := &http.Transport{TLSClientConfig: &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		RootCAs:      rootCAs,
-		ServerName:   d.ServerName,
-		Certificates: []tls.Certificate{certificate},
-	}}
+	timeout := time.Duration(d.TimeoutSeconds) * time.Second
+	transport := &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
+		TLSHandshakeTimeout: timeout,
+		TLSClientConfig: &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			RootCAs:      rootCAs,
+			ServerName:   d.ServerName,
+			Certificates: []tls.Certificate{certificate},
+		},
+	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{
-		Timeout:   time.Duration(d.TimeoutSeconds) * time.Second,
+		Timeout:   timeout,
 		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse

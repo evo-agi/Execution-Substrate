@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -530,9 +531,15 @@ func newDependencyClient(cfg config.DependencyConfig) (*dependencyClient, error)
 		return nil, fmt.Errorf("parse dependency url: %w", err)
 	}
 
+	// The client's Timeout does not end a connection that is being made:
+	// net/http goes on with it for a later request. The transport's two
+	// limits do.
+	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
 	client := &http.Client{
-		Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second,
+		Timeout: timeout,
 		Transport: observability.WrapRoundTripper(builderServiceName, "artifact-registry", true, &http.Transport{
+			DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
+			TLSHandshakeTimeout: timeout,
 			TLSClientConfig: &tls.Config{
 				MinVersion:   tls.VersionTLS12,
 				Certificates: []tls.Certificate{certificate},
