@@ -59,16 +59,16 @@ func TestCIReadsTheSPIREPinFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The SPIRE lines are those after the Vault download, up to and with the
+	// The SPIRE lines are those after the Nomad download, up to and with the
 	// SPIRE download.
 	const indent = "          "
 	lines := strings.Split(string(workflow), "\n")
 	start, end := -1, -1
 	for i, line := range lines {
 		switch {
-		case strings.HasPrefix(line, indent+"fetch https://releases.hashicorp.com/vault/"):
+		case strings.HasPrefix(line, indent+"fetch https://releases.hashicorp.com/nomad/"):
 			if start >= 0 {
-				t.Fatal("go.yml downloads Vault twice")
+				t.Fatal("go.yml downloads Nomad twice")
 			}
 			start = i + 1
 		case strings.HasPrefix(line, indent+"fetch https://github.com/spiffe/spire/"):
@@ -79,7 +79,7 @@ func TestCIReadsTheSPIREPinFile(t *testing.T) {
 		}
 	}
 	if start < 0 || end <= start {
-		t.Fatalf("go.yml has no SPIRE lines after the Vault download (start %d, end %d)", start, end)
+		t.Fatalf("go.yml has no SPIRE lines after the Nomad download (start %d, end %d)", start, end)
 	}
 	var step strings.Builder
 	step.WriteString("set -euo pipefail\nfetch() { printf '%s\\n' \"$3\"; }\n")
