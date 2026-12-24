@@ -342,7 +342,7 @@ PY
 	writeExecutable(t, remoteBin, "rmdir", fmt.Sprintf(`#!/usr/bin/env bash
 if [[ -n "${FAKE_REMOTE_BATCH_ENDS_AT:-}" && "${*: -1}" == *"${FAKE_REMOTE_BATCH_ENDS_AT}" && ! -e %q ]]; then
   : >%q
-  exit 90
+  exit "${FAKE_REMOTE_BATCH_END_STATUS:-90}"
 fi
 exec /bin/rmdir "$@"
 `, h.helperLogPath+".ended", h.helperLogPath+".ended"))
@@ -390,6 +390,9 @@ if [[ "${1:-}" == */scripts/remote_alpha_deploy_es_binaries.sh ]]; then
   if [[ "$check_only" == "true" ]]; then
     printf 'check_only\t%%s\n' "$(unmap_path "${summary_path}")" >> %q
     cat %q
+    if [[ -n "${FAKE_REMOTE_CHECK_REMOVES:-}" ]]; then
+      rm -f -- "${FAKE_REMOTE_ROOT}${FAKE_REMOTE_CHECK_REMOVES}"
+    fi
     exit "${FAKE_REMOTE_CHECK_ONLY_EXIT:-0}"
   fi
 
@@ -1016,6 +1019,7 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveEarlyStopRecordsOnlyWhatRa
 		noUpload         = "could not copy staged ES binary deployment helper tree for interactive apply"
 		unfetchedSummary = "could not fetch remote ES binary deployment apply summary " + summary + "; it stays on the host"
 		unseenSummary    = "could not fetch remote ES binary deployment apply summary " + summary + "; if apply wrote it, it stays on the host; a file there can be an earlier run's"
+		unnamedSummary   = "remote ES binary deployment apply did not report that it wrote its summary; the file at " + summary + " on the host is incomplete or an earlier run's"
 		noSummary        = "remote ES binary deployment apply wrote no summary at " + summary
 	)
 	const afterCheck = "FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK=1"
@@ -1055,6 +1059,10 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveEarlyStopRecordsOnlyWhatRa
 			helper: none, staged: true, check: false, detail: fmt.Sprintf(noCheck, 91)},
 		{name: "the batch ends right before the check", env: []string{"FAKE_REMOTE_BATCH_ENDS_AT=/check-permit"},
 			helper: none, staged: true, check: false, detail: fmt.Sprintf(noCheck, 90)},
+		{name: "the connection ends right before the check", env: []string{"FAKE_REMOTE_BATCH_ENDS_AT=/check-permit", "FAKE_REMOTE_BATCH_END_STATUS=255"},
+			helper: none, staged: true, check: false, detail: fmt.Sprintf(noCheck, 255)},
+		{name: "the check leaves no report file", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=1", "FAKE_REMOTE_CHECK_REMOVES=" + filepath.Dir(summary) + "/" + report},
+			helper: checked, staged: true, check: nil, detail: fmt.Sprintf(noReport, 1)},
 		{name: "the check leaves an empty report", report: "empty", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=126"},
 			helper: checked, staged: true, check: nil, detail: fmt.Sprintf(emptyReport, 126)},
 		{name: "an empty report cannot be fetched", report: "empty", env: []string{"FAKE_REMOTE_CHECK_ONLY_EXIT=126", "FAKE_SCP_FETCH_FAIL_ON=" + report},
@@ -1103,8 +1111,12 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveEarlyStopRecordsOnlyWhatRa
 			helper: checked, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 255.0, kept: true, detail: unseenSummary},
 		{name: "the connection ends during apply", report: "no summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=255"},
 			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 255.0, kept: true, detail: unseenSummary},
+		{name: "a signal ends ssh during apply", report: "no summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=137"},
+			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 137.0, kept: true, detail: unseenSummary},
 		{name: "the connection ends after apply", env: []string{"FAKE_REMOTE_APPLY_EXIT=255"},
 			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 255.0},
+		{name: "apply stops with an empty summary", report: "empty summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=1", "FAKE_REMOTE_APPLY_UNNAMED=true"},
+			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 1.0, kept: true, detail: unnamedSummary},
 		{name: "an empty summary cannot be fetched", report: "empty summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=1", "FAKE_SCP_FETCH_FAIL_ON=" + filepath.Base(summary)},
 			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 1.0, kept: true, detail: unfetchedSummary},
 		{name: "apply stops before it writes its summary", report: "no summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=1"},
@@ -1436,6 +1448,7 @@ func TestRemoteAlphaESBinaryDeploymentStageApplyRunsWithTheBinariesInPlace(t *te
 		{"apply passes", false, false},
 		{"apply fails", false, true},
 		{"apply passes, interactive sudo", true, false},
+		{"apply fails, interactive sudo", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

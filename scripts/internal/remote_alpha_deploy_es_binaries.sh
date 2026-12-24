@@ -1629,13 +1629,14 @@ remote_alpha_deploy_es_binaries_stage_expect_apply() {
 # once it has written it. Returns 2 when apply ended without naming it: a file
 # at its path is then cut short or, with --remote-summary-path, an earlier
 # run's. Returns 3 when that cannot be seen: apply's stdout cannot be fetched,
-# or the connection broke (ssh's exit status 255) and apply may still run.
+# or the connection broke (ssh's exit status 255) or a signal ended ssh (128
+# and up), and apply may still run.
 remote_alpha_deploy_es_binaries_stage_fetch_apply_summary() {
   local local_stdout=$1
   remote_alpha_deploy_es_binaries_stage_fetch_remote_file \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STDOUT_ARTIFACT_PATH}" "${local_stdout}" || return 3
   if [[ "$(tail -n 1 -- "${local_stdout}")" != "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" ]]; then
-    if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}" == "255" ]]; then
+    if ((REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE >= 128)); then
       return 3
     fi
     return 2
