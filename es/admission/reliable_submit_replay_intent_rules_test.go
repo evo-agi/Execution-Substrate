@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,13 +107,14 @@ func TestPrivateReplayIntentRefusesInvalidGrammarAndFields(t *testing.T) {
 		"unknown outer field":                    func(d map[string]any) { d["extra"] = true },
 		"unknown reliable field":                 privateReplayRuleRelField("extra", true),
 		"unknown invocation field":               privateReplayRuleInvField("extra", true),
-		"resources not an object":                privateReplayRuleResources([]any{}),
-		"resources missing memory":               privateReplayRuleResources(map[string]any{"cpu": 1}),
+		"resources object has an extra field":    privateReplayRuleResources(map[string]any{"cpu": 1, "memory_mb": 2, "extra": 3}),
+		"resources memory is not a number":       privateReplayRuleResources(map[string]any{"cpu": 1, "memory_mb": "1"}),
 		"resources cpu zero":                     privateReplayRuleResources(map[string]any{"cpu": 0, "memory_mb": 2}),
 		"resources cpu too large":                privateReplayRuleResources(map[string]any{"cpu": 2147483648, "memory_mb": 2}),
 		"resources memory zero":                  privateReplayRuleResources(map[string]any{"cpu": 1, "memory_mb": 0}),
 		"resources memory too large":             privateReplayRuleResources(map[string]any{"cpu": 1, "memory_mb": 2147483648}),
 		"timeout not a number":                   func(d map[string]any) { d["timeout_seconds"] = "1" },
+		"timeout too large":                      func(d map[string]any) { d["timeout_seconds"] = 2147483648 },
 		"sync mode":                              func(d map[string]any) { d["mode"] = "sync" },
 		"mode not a string":                      func(d map[string]any) { d["mode"] = 1 },
 		"argv not an array":                      privateReplayRuleInvField("argv", "x"),
@@ -127,7 +129,11 @@ func TestPrivateReplayIntentRefusesInvalidGrammarAndFields(t *testing.T) {
 		"annotations too many entries":           privateReplayRuleInvField("annotations", privateReplayRuleManyMap("k", 129)),
 		"mounts not an array":                    privateReplayRuleInvField("mounts", 1),
 		"mounts too many": func(d map[string]any) {
-			privateReplayRuleInvocation(d)["mounts"] = []any{privateReplayRuleMount(nil), privateReplayRuleMount(nil), privateReplayRuleMount(nil), privateReplayRuleMount(nil), privateReplayRuleMount(nil), privateReplayRuleMount(nil), privateReplayRuleMount(nil), privateReplayRuleMount(nil), privateReplayRuleMount(nil)}
+			mounts := make([]any, 9)
+			for i := range mounts {
+				mounts[i] = privateReplayRuleMount(nil)
+			}
+			privateReplayRuleInvocation(d)["mounts"] = mounts
 		},
 		"mount unknown field":          privateReplayRuleSingleMount(map[string]any{"extra": true}),
 		"mount source unknown field":   privateReplayRuleSingleMount(map[string]any{"source": map[string]any{"artifact_digest": "a", "extra": true}}),
@@ -136,8 +142,10 @@ func TestPrivateReplayIntentRefusesInvalidGrammarAndFields(t *testing.T) {
 		"mount target missing":         privateReplayRuleSingleMount(map[string]any{"target_path": ""}),
 		"mount target relative":        privateReplayRuleSingleMount(map[string]any{"target_path": "relative/path"}),
 		"mount target outside root":    privateReplayRuleSingleMount(map[string]any{"target_path": "/etc/passwd"}),
-		"mount target too long":        privateReplayRuleSingleMount(map[string]any{"target_path": "/execution/mounts/" + strings.Repeat("a", 4097-len("/execution/mounts/"))}),
-		"mount read_only not boolean":  privateReplayRuleSingleMount(map[string]any{"read_only": "true"}),
+		"mount target too long": privateReplayRuleSingleMount(map[string]any{
+			"target_path": "/execution/mounts/" + strings.Repeat("a", 4097-len("/execution/mounts/")),
+		}),
+		"mount read_only not boolean": privateReplayRuleSingleMount(map[string]any{"read_only": "true"}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := privateReplayRuleParse(t, privateReplayRuleDocument(t, mutate))
@@ -315,9 +323,13 @@ func TestPrivateReplayIntentAcceptsBoundaryValuesAndPreservesPresence(t *testing
 			request.Invocation.Annotations[runtimeProfileAnnotationKey] != "profile" {
 			t.Fatal("top-level request or invocation fields were not mapped")
 		}
-		if len(request.Invocation.Mounts) != 2 ||
-			request.Invocation.Mounts[0].Source.ArtifactDigest != "sha256:m" || request.Invocation.Mounts[0].TargetPath != "/execution/mounts/m" || request.Invocation.Mounts[0].ReadOnly ||
-			request.Invocation.Mounts[1].Source.ArtifactDigest != "sha256:n" || request.Invocation.Mounts[1].TargetPath != "/execution/mounts/n" || !request.Invocation.Mounts[1].ReadOnly {
+		if len(request.Invocation.Mounts) != 2 {
+			t.Fatal("mount source, target or read_only was not preserved")
+		}
+		first := request.Invocation.Mounts[0]
+		second := request.Invocation.Mounts[1]
+		if first.Source.ArtifactDigest != "sha256:m" || first.TargetPath != "/execution/mounts/m" || first.ReadOnly ||
+			second.Source.ArtifactDigest != "sha256:n" || second.TargetPath != "/execution/mounts/n" || !second.ReadOnly {
 			t.Fatal("mount source, target or read_only was not preserved")
 		}
 		delivery := parse(t, raw)
@@ -327,9 +339,9 @@ func TestPrivateReplayIntentAcceptsBoundaryValuesAndPreservesPresence(t *testing
 		}
 	})
 	t.Run("JSON string escapes decode", func(t *testing.T) {
-		raw := []byte(`{"schema_version":` + string(mustJSON(t, reliableSubmitRequestSchema)) +
-			`,"reliable_submit":{"contract":` + string(mustJSON(t, reliableSubmitContract)) +
-			`,"submit_key":` + string(mustJSON(t, privateReplayRuleKey())) +
+		raw := []byte(`{"schema_version":` + string(privateReplayRuleMustJSON(t, reliableSubmitRequestSchema)) +
+			`,"reliable_submit":{"contract":` + string(privateReplayRuleMustJSON(t, reliableSubmitContract)) +
+			`,"submit_key":` + string(privateReplayRuleMustJSON(t, privateReplayRuleKey())) +
 			`},"invocation":{"artifact_digest":"sha256:a","derivation_spec_digest":"sha256:b","output_id":"o",` +
 			`"env":{"esc":"\"\\\/\b\f\n\r\t","hex":"\u00e9\u00C9","pair":"\uD83D\uDE00"}}}`)
 		env := parse(t, raw).request.Invocation.Env
@@ -339,7 +351,7 @@ func TestPrivateReplayIntentAcceptsBoundaryValuesAndPreservesPresence(t *testing
 	})
 }
 
-func mustJSON(t *testing.T, value any) []byte {
+func privateReplayRuleMustJSON(t *testing.T, value any) []byte {
 	t.Helper()
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -499,6 +511,7 @@ func TestPrivateReplayProgressInvalidDeliveryRefusal(t *testing.T) {
 		}
 	})
 }
+
 func TestPrivateReplayProgressErrorMapping(t *testing.T) {
 	callbackErr := errors.New("progress callback failed")
 	for _, test := range []struct {
@@ -622,7 +635,7 @@ func TestPrivateReplayExistingClaimWithoutOriginalKeyRefuses(t *testing.T) {
 	}
 }
 
-func prefillReplayObjects(t *testing.T, root string) {
+func privateReplayRulePrefillObjects(t *testing.T, root string) {
 	t.Helper()
 	objects := filepath.Join(root, "objects", "v1")
 	for i := 0; i < 32; i++ {
@@ -632,7 +645,7 @@ func prefillReplayObjects(t *testing.T, root string) {
 	}
 }
 
-func privateReplayTestFrozen(t *testing.T, service *Service, delivery privateReplayDelivery, keys privateSyntheticKeyBundle,
+func privateReplayRuleTestFrozen(t *testing.T, service *Service, delivery privateReplayDelivery, keys privateSyntheticKeyBundle,
 	image privateSyntheticImagePlacement, mutateIntent func(*privateReplayOriginalIntent)) reliablesubmit.PrivateReplayFrozen {
 	t.Helper()
 	ctx := testCallerContext()
@@ -673,7 +686,7 @@ func TestPrivateReplaySyntheticAdmissionStorageFailuresAreUnavailable(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-		frozen := privateReplayTestFrozen(t, service, delivery, keys, image, nil)
+		frozen := privateReplayRuleTestFrozen(t, service, delivery, keys, image, nil)
 		for i := 0; i < 32; i++ {
 			if _, err := custody.ReserveSealUse(ctx, frozen); err != nil {
 				t.Fatalf("reserve %d: %v", i, err)
@@ -697,7 +710,7 @@ func TestPrivateReplaySyntheticAdmissionStorageFailuresAreUnavailable(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-		prefillReplayObjects(t, root)
+		privateReplayRulePrefillObjects(t, root)
 		result, err := service.admitPrivateSyntheticReplay(ctx, custody, raw, caller, catalog, image)
 		if err == nil {
 			t.Fatal("publication failure was accepted")
@@ -796,7 +809,7 @@ func TestPrivateReplayProgressAdmissionStorageFailuresAreUnavailable(t *testing.
 		}
 		root := privateReplayTestRoot(t)
 		custody := openProgress(t, root)
-		prefillReplayObjects(t, root)
+		privateReplayRulePrefillObjects(t, root)
 		state, projection, err := service.admitPrivateProgressReplay(testCallerContext(), custody, raw, caller, catalog, image,
 			reliablesubmit.FixturePendingBeforeAssignment)
 		if err == nil {
@@ -816,7 +829,7 @@ func TestPrivateReplaySyntheticStoredOriginalVerificationFailureIsUnavailable(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	frozen := privateReplayTestFrozen(t, service, delivery, keys, image, func(intent *privateReplayOriginalIntent) {
+	frozen := privateReplayRuleTestFrozen(t, service, delivery, keys, image, func(intent *privateReplayOriginalIntent) {
 		intent.outputID = "different-output"
 	})
 	custody, _ := openPrivateReplayTestCustody(t)
@@ -895,5 +908,313 @@ func TestPrivateReplayConcurrentChangedOriginalIsConflict(t *testing.T) {
 	}
 	if counts[privateReplayEstablished] != 1 || counts[privateReplayConflict] != 1 || len(counts) != 2 {
 		t.Fatalf("concurrent changed-intent classifications: %v", counts)
+	}
+}
+
+func TestPrivateReplayIntentRefusesInvalidCallerFactAndDerivation(t *testing.T) {
+	const validURI = "spiffe://execution.internal/operator/local"
+	valid, err := newSyntheticCallerFact(validURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalidFact := valid
+	invalidFact.valid = false
+	invalidURI := valid
+	invalidURI.canonicalURI = "not-a-spiffe-uri"
+	for name, caller := range map[string]syntheticCallerFact{
+		"invalid caller fact":              invalidFact,
+		"caller URI refused by derivation": invalidURI,
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := privateReplayRuleDocument(t, nil)
+			_, err := parsePrivateReplayDelivery(raw, caller)
+			if err == nil {
+				t.Fatal("invalid caller was accepted")
+			}
+			t.Logf("refusal: %v", err)
+			if !errors.Is(err, errPrivateReplayInvalidDelivery) {
+				t.Fatalf("wrong refusal kind: %v", err)
+			}
+		})
+	}
+}
+
+func TestPrivateReplayRuleRequiredStringRefusesNonString(t *testing.T) {
+	value, ok := privateRequiredString(map[string]any{"key": 1}, "key", 8)
+	if ok || value != "" {
+		t.Fatalf("non-string required string was accepted: value=%q ok=%v", value, ok)
+	}
+	t.Logf("refusal: required string rejected non-string value")
+}
+
+func TestPrivateReplayRuleOptionalStringRefusesOverLimit(t *testing.T) {
+	value := strings.Repeat("a", 11)
+	presence, ok := privateOptionalString(map[string]any{"key": value}, "key", 10)
+	if ok || presence.present {
+		t.Fatalf("over-limit optional string was accepted: %+v ok=%v", presence, ok)
+	}
+	t.Logf("refusal: optional string rejected over-limit value")
+	presence, ok = privateOptionalString(map[string]any{"key": strings.Repeat("a", 10)}, "key", 10)
+	if !ok || !presence.present || presence.value != strings.Repeat("a", 10) {
+		t.Fatalf("boundary optional string was refused: %+v ok=%v", presence, ok)
+	}
+}
+
+func TestPrivateReplayRuleRequiredUintRefusesOverflow(t *testing.T) {
+	value, ok := privateRequiredUint(map[string]any{"n": privateJSONNumber("4294967296")}, "n", 0, 4294967295)
+	if ok {
+		t.Fatalf("overflowing number was accepted: %d", value)
+	}
+	t.Logf("refusal: required uint rejected overflowing number")
+}
+
+func TestPrivateReplayJSONParserRefusesDepthOverEight(t *testing.T) {
+	parser := privateJSONParser{raw: []byte("1")}
+	_, err := parser.value(9)
+	if err == nil {
+		t.Fatal("depth nine was accepted")
+	}
+	t.Logf("refusal: %v", err)
+	if !errors.Is(err, errPrivateReplayInvalidDelivery) {
+		t.Fatalf("wrong refusal kind: %v", err)
+	}
+	parser = privateJSONParser{raw: []byte("1")}
+	if _, err := parser.value(8); err != nil {
+		t.Fatalf("depth eight was refused: %v", err)
+	}
+}
+
+func TestPrivateReplayJSONParserRefusesTooManyNodes(t *testing.T) {
+	var raw strings.Builder
+	raw.WriteByte('{')
+	for i := 0; i < 32768; i++ {
+		if i > 0 {
+			raw.WriteByte(',')
+		}
+		fmt.Fprintf(&raw, `"k%d":0`, i)
+	}
+	raw.WriteByte('}')
+	parser := privateJSONParser{raw: []byte(raw.String())}
+	if _, err := parser.value(1); err == nil {
+		t.Fatal("32768 member values were accepted")
+	} else {
+		t.Logf("refusal: %v", err)
+		if !errors.Is(err, errPrivateReplayInvalidDelivery) {
+			t.Fatalf("wrong refusal kind: %v", err)
+		}
+	}
+}
+
+func TestPrivateReplayJSONNumberRefusesTrailingCharacters(t *testing.T) {
+	parser := privateJSONParser{raw: []byte("1e2")}
+	value, err := parser.number()
+	if err == nil {
+		t.Fatalf("number with trailing character was accepted: %q", value)
+	}
+	t.Logf("refusal: %v", err)
+	if !errors.Is(err, errPrivateReplayInvalidDelivery) {
+		t.Fatalf("wrong refusal kind: %v", err)
+	}
+}
+
+func TestPrivateReplayJSONArrayRefusesMoreThan8192Elements(t *testing.T) {
+	raw := "[" + strings.TrimSuffix(strings.Repeat("0,", 8193), ",") + "]"
+	parser := privateJSONParser{raw: []byte(raw)}
+	if _, err := parser.value(1); err == nil {
+		t.Fatal("8193 array elements were accepted")
+	} else {
+		t.Logf("refusal: %v", err)
+		if !errors.Is(err, errPrivateReplayInvalidDelivery) {
+			t.Fatalf("wrong refusal kind: %v", err)
+		}
+	}
+}
+
+func TestPrivateReplayJSONStringRefusesMissingOpeningQuote(t *testing.T) {
+	parser := privateJSONParser{raw: []byte(`x"`)}
+	value, err := parser.string()
+	if err == nil {
+		t.Fatalf("string without opening quote was accepted: %q", value)
+	}
+	t.Logf("refusal: %v", err)
+	if !errors.Is(err, errPrivateReplayInvalidDelivery) {
+		t.Fatalf("wrong refusal kind: %v", err)
+	}
+}
+
+func TestPrivateReplayJSONStringRefusesDecodedValueOverLimit(t *testing.T) {
+	raw := []byte(`"` + strings.Repeat("a", 262144) + `\n"`)
+	parser := privateJSONParser{raw: raw}
+	if _, err := parser.string(); err == nil {
+		t.Fatal("decoded string over 262144 bytes was accepted")
+	} else {
+		t.Logf("refusal: %v", err)
+		if !errors.Is(err, errPrivateReplayInvalidDelivery) {
+			t.Fatalf("wrong refusal kind: %v", err)
+		}
+	}
+}
+
+func TestPrivateReplayIncomingIntentRefusesUnencodableOriginal(t *testing.T) {
+	delivery := privateReplayDelivery{originalIntent: privateReplayOriginalIntent{
+		outerSchema: strings.Repeat("a", 65),
+	}}
+	canonical, err := privateIncomingIntent(delivery)
+	if err == nil {
+		t.Fatal("unencodable original intent was accepted")
+	}
+	t.Logf("refusal: %v", err)
+	if canonical != nil || !errors.Is(err, errPrivateReplayInvalidDelivery) {
+		t.Fatalf("refusal canonical=%v err=%v", canonical, err)
+	}
+}
+
+func TestPrivateReplayProgressOriginalVerificationRefusesInvalidView(t *testing.T) {
+	_, _, _, keys, _ := privateReplayServiceFixture(t)
+	match, err := verifyPrivateProgressOriginal(&reliablesubmit.ProgressOriginalView{}, keys)
+	if err == nil {
+		t.Fatal("invalid progress view was accepted")
+	}
+	t.Logf("refusal: %v", err)
+	if !errors.Is(err, errPrivateReplayUnavailable) {
+		t.Fatalf("wrong refusal kind: %v", err)
+	}
+	_ = match
+}
+
+func TestPrivateReplayProgressOriginalKeysRefusesMissingKeyIDs(t *testing.T) {
+	_, _, _, keys, _ := privateReplayServiceFixture(t)
+	catalog, err := newPrivateSyntheticKeyCatalog(keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := progressOriginalKeys(reliablesubmit.ProgressLookup{}, catalog)
+	if err == nil {
+		t.Fatal("missing progress original key IDs were accepted")
+	}
+	t.Logf("refusal: %v", err)
+	if !errors.Is(err, errPrivateReplayUnavailable) || bundle.bindingID != "" {
+		t.Fatalf("missing key IDs bundle=%+v err=%v", bundle, err)
+	}
+}
+
+func TestPrivateReplayProgressEncoderRefusesUnreadableFieldKind(t *testing.T) {
+	var encoder privateReplayEncoder
+	fields := []reliablesubmit.ProgressOriginalField{{}}
+	encoded := encodeProgressOriginalObject(&encoder, fields)
+	if encoded != nil || encoder.err == nil {
+		t.Fatalf("unreadable field kind was accepted: encoded=%v err=%v", encoded, encoder.err)
+	}
+	t.Logf("refusal: %v", encoder.err)
+	if !errors.Is(encoder.err, errPrivateReplayUnavailable) {
+		t.Fatalf("wrong refusal kind: %v", encoder.err)
+	}
+}
+
+func TestPrivateReplayComposeRefusesInvalidKeyStorage(t *testing.T) {
+	service, raw, caller, keys, image := privateReplayServiceFixture(t)
+	delivery, err := parsePrivateReplayDelivery(raw, caller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := keys
+	broken.storage = reliablesubmit.PrivateReplayKeys{}
+	proposal, err := service.composePrivateSyntheticReplay(testCallerContext(), delivery, broken, image, 1)
+	if err == nil {
+		t.Fatal("invalid key storage was accepted")
+	}
+	t.Logf("refusal: %v", err)
+	if !errors.Is(err, errPrivateReplayUnavailable) {
+		t.Fatalf("wrong refusal kind: %v", err)
+	}
+	_ = proposal
+}
+
+func TestPrivateReplayComposeRefusesNormalizedInvocationSchemaMismatch(t *testing.T) {
+	service, raw, caller, keys, image := privateReplayServiceFixture(t)
+	delivery, err := parsePrivateReplayDelivery(raw, caller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivery.request.Invocation.SchemaVersion = " "
+	proposal, err := service.composePrivateSyntheticReplay(testCallerContext(), delivery, keys, image, 1)
+	if err == nil {
+		t.Fatal("whitespace invocation schema mismatch was accepted")
+	}
+	t.Logf("refusal: %v", err)
+	if !errors.Is(err, errPrivateReplayUnavailable) {
+		t.Fatalf("wrong refusal kind: %v", err)
+	}
+	_ = proposal
+}
+
+func TestPrivateReplaySyntheticLoadErrorPrecedesResolver(t *testing.T) {
+	service, raw, caller, keys, image := privateReplayServiceFixture(t)
+	calls := 0
+	transport := service.arsClient.client.Transport
+	service.arsClient.client.Transport = resolvedPlanRoundTripper(func(request *http.Request) (*http.Response, error) {
+		calls++
+		return transport.RoundTrip(request)
+	})
+	custody, _ := openPrivateReplayTestCustody(t)
+	if err := custody.Close(); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := newPrivateSyntheticKeyCatalog(keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.admitPrivateSyntheticReplay(testCallerContext(), custody, raw, caller, catalog, image)
+	if err == nil {
+		t.Fatal("claim load failure was accepted")
+	}
+	t.Logf("refusal: %v", err)
+	if !errors.Is(err, errPrivateReplayUnavailable) || result.kind != 0 || calls != 0 {
+		t.Fatalf("load failure resolved the request: kind=%d calls=%d err=%v", result.kind, calls, err)
+	}
+}
+
+func TestPrivateReplayComposeRefusesInvalidPreconditionsBeforeResolver(t *testing.T) {
+	for name, mutate := range map[string]func(*privateReplayDelivery, *privateSyntheticKeyBundle, *privateSyntheticImagePlacement, *byte){
+		"invalid claim ID": func(delivery *privateReplayDelivery, _ *privateSyntheticKeyBundle, _ *privateSyntheticImagePlacement, _ *byte) {
+			delivery.refs = reliableSubmitClaimRefs{}
+		},
+		"unvalidated family": func(delivery *privateReplayDelivery, _ *privateSyntheticKeyBundle, _ *privateSyntheticImagePlacement, _ *byte) {
+			delivery.family = reliableBindingFamily{}
+		},
+		"unvalidated binding key": func(_ *privateReplayDelivery, keys *privateSyntheticKeyBundle, _ *privateSyntheticImagePlacement, _ *byte) {
+			keys.binding = privateBindingKey{}
+		},
+		"image without issuer": func(_ *privateReplayDelivery, _ *privateSyntheticKeyBundle, image *privateSyntheticImagePlacement, _ *byte) {
+			image.issuer = ""
+		},
+		"other scope": func(_ *privateReplayDelivery, _ *privateSyntheticKeyBundle, _ *privateSyntheticImagePlacement, scope *byte) {
+			*scope = 3
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			service, raw, caller, keys, image := privateReplayServiceFixture(t)
+			delivery, err := parsePrivateReplayDelivery(raw, caller)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scope := byte(1)
+			mutate(&delivery, &keys, &image, &scope)
+			calls := 0
+			transport := service.arsClient.client.Transport
+			service.arsClient.client.Transport = resolvedPlanRoundTripper(func(request *http.Request) (*http.Response, error) {
+				calls++
+				return transport.RoundTrip(request)
+			})
+			proposal, err := service.composePrivateSyntheticReplay(testCallerContext(), delivery, keys, image, scope)
+			if err == nil {
+				t.Fatal("invalid compose precondition was accepted")
+			}
+			t.Logf("refusal: %v", err)
+			if !errors.Is(err, errPrivateReplayUnavailable) || calls != 0 {
+				t.Fatalf("precondition failure resolved the request: calls=%d err=%v", calls, err)
+			}
+			_ = proposal
+		})
 	}
 }
