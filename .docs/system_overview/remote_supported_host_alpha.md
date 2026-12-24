@@ -8991,6 +8991,12 @@ entry to `operator/local` in the same step. The older build accepts
 `operator`, `ags.json`; it does not change a unit file, TLS material, a
 client CA file, or another service's binary or config.
 
+AGS, EGS and ES have to agree on what a signature is over (`contracts.md`,
+section 3, "Signed statements"). An AGS built before that rule may move to a
+build with it only together with EGS and ES, with a new AGS signing key and
+all artifacts published again. This upgrade moves AGS alone and looks only at
+AGS, so its success does not say that ES takes what the new AGS signs.
+
 Scripts:
 
 - public: `scripts/remote_alpha_upgrade_ags.sh`, which checks the clone and
