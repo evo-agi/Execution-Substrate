@@ -16,7 +16,7 @@ const testZeroHash = "0000000000000000000000000000000000000000000000000000000000
 const testOneHash = "1111111111111111111111111111111111111111111111111111111111111111"
 const testNonce = "00000000000000000000000000000000"
 
-func testJSON(t *testing.T, v any) []byte {
+func testJSON(t testing.TB, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v) // Independent standard-library fixture encoder; values are ASCII.
 	if err != nil {
@@ -62,7 +62,7 @@ func testPayload(kind string) map[string]any {
 	panic("unknown test payload")
 }
 
-func testFrame(t *testing.T, kind string) map[string]any {
+func testFrame(t testing.TB, kind string) map[string]any {
 	t.Helper()
 	payload := testJSON(t, testPayload(kind))
 	f := map[string]any{"schema": "EvidenceFrame", "version": 1, "run_id": "stage-a",
@@ -84,7 +84,7 @@ func testAck() map[string]any {
 		"durable_offset": 1, "source_state": "OPEN", "commit_id": testOneHash}
 }
 
-func testHeader(t *testing.T) map[string]any {
+func testHeader(t testing.TB) map[string]any {
 	t.Helper()
 	core := map[string]any{"endpoint_nonce": testNonce, "entry_digest": testOneHash,
 		"epoch": 1, "observer_session_nonce": testNonce,
@@ -103,7 +103,7 @@ func testHeader(t *testing.T) map[string]any {
 	return core
 }
 
-func testJournalFrame(t *testing.T) map[string]any {
+func testJournalFrame(t testing.TB) map[string]any {
 	t.Helper()
 	f := testFrame(t, "SupervisorStarted")
 	raw := testJSON(t, f)
@@ -115,7 +115,7 @@ func testJournalFrame(t *testing.T) map[string]any {
 		"transaction_kind": "EVIDENCE", "transaction_sequence": 1}
 }
 
-func testCommit(t *testing.T) map[string]any {
+func testCommit(t testing.TB) map[string]any {
 	t.Helper()
 	c := map[string]any{"schema": "JournalCommit", "version": 2,
 		"durable_offset_after_commit": 100, "evidence_record_hash": testOneHash,
@@ -203,16 +203,16 @@ func TestEvidenceFrameSeventeenFieldsAndHashPreimage(t *testing.T) {
 func TestEverySelectedShapeClosedAndTyped(t *testing.T) {
 	shapes := []struct {
 		name   string
-		object func(*testing.T) map[string]any
+		object func(testing.TB) map[string]any
 		parse  func([]byte) error
 		ints   []string
 	}{
-		{"Ack", func(*testing.T) map[string]any { return testAck() }, func(b []byte) error { _, e := ParseAck(b); return e }, []string{"version", "epoch", "sequence", "durable_offset"}},
+		{"Ack", func(testing.TB) map[string]any { return testAck() }, func(b []byte) error { _, e := ParseAck(b); return e }, []string{"version", "epoch", "sequence", "durable_offset"}},
 		{"JournalHeader", testHeader, func(b []byte) error { _, e := ParseJournalHeader(b); return e }, []string{"version", "epoch"}},
 		{"JournalFrame", testJournalFrame, func(b []byte) error { _, e := ParseJournalFrame(b); return e }, []string{"version", "frame_length", "source_sequence", "transaction_sequence"}},
 		{"JournalCommit", testCommit, func(b []byte) error { _, e := ParseJournalCommit(b); return e }, []string{"version", "durable_offset_after_commit", "source_sequence", "transaction_sequence"}},
-		{"ObserverHello", func(*testing.T) map[string]any { return testObserverHello() }, func(b []byte) error { _, e := ParseObserverHello(b); return e }, []string{"version", "epoch"}},
-		{"ReceiverHello", func(*testing.T) map[string]any { return testReceiverHello() }, func(b []byte) error { _, e := ParseReceiverHello(b); return e }, []string{"version"}},
+		{"ObserverHello", func(testing.TB) map[string]any { return testObserverHello() }, func(b []byte) error { _, e := ParseObserverHello(b); return e }, []string{"version", "epoch"}},
+		{"ReceiverHello", func(testing.TB) map[string]any { return testReceiverHello() }, func(b []byte) error { _, e := ParseReceiverHello(b); return e }, []string{"version"}},
 	}
 	for _, s := range shapes {
 		t.Run(s.name, func(t *testing.T) {
@@ -320,7 +320,7 @@ func TestFiveEvidencePayloadsAndLocalRefusals(t *testing.T) {
 	}
 }
 
-func setTestFramePayload(t *testing.T, frame map[string]any, payload map[string]any) {
+func setTestFramePayload(t testing.TB, frame map[string]any, payload map[string]any) {
 	t.Helper()
 	raw := testJSON(t, payload)
 	frame["payload"] = base64.RawURLEncoding.EncodeToString(raw)
