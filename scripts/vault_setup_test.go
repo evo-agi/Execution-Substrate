@@ -2246,6 +2246,27 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 			})
 		}
 
+		// A link has a time of its own, and so has the file that it leads to.
+		t.Run("a drop-in that is a link", func(t *testing.T) {
+			linked, target := filepath.Join(filepath.Dir(otherDropin), "90-linked.conf"), "etc/linked.conf"
+			file(t, target)
+			link(h.path(target))(t, linked)
+			h.systemctl(t, "daemon-reload")
+			h.configure(t).requireGood(t)
+			for _, change := range []func(){
+				func() { file(t, target) },
+				func() { h.remove(t, linked); link(h.path(target))(t, linked) },
+			} {
+				change()
+				h.run(t, "check").requireFailure(t, "[fail] "+running+unread(h.path(linked)))
+				h.configure(t).requireGood(t)
+			}
+			h.remove(t, linked)
+			h.remove(t, target)
+			h.systemctl(t, "daemon-reload")
+			h.configure(t).requireGood(t)
+		})
+
 		t.Run("files that change nothing for Vault", func(t *testing.T) {
 			// Another name for Vault, and a file for every unit whose name starts with my-own-.
 			link("vault.service")(t, "systemd/my-own-vault.service")
