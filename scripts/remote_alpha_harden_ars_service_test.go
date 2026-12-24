@@ -123,10 +123,20 @@ EOF
 esac
 exit 1
 `, arsBinaryPath, arsBinaryPath, arsConfigPath, arsUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath))
-	writeExecutable(t, dir, "curl", `#!/bin/sh
+	writeExecutable(t, dir, "curl", `#!/bin/bash
 `+serviceConfigCurlTimeLimits+`url=""
+wformat=""
+prev=""
 for arg in "$@"; do
+  if [ "$prev" = "--write-out" ]; then
+    wformat="$arg"
+    prev=""
+    continue
+  fi
   case "$arg" in
+    --write-out)
+      prev="--write-out"
+      ;;
     http://*|https://*)
       url="$arg"
       ;;
@@ -153,6 +163,10 @@ EOF
     exit 1
     ;;
 esac
+if [ -n "$wformat" ]; then
+  http_code='%{http_code}'
+  printf '%s' "${wformat//"$http_code"/200}"
+fi
 `)
 	writeExecutable(t, dir, "stat", fmt.Sprintf(`#!/bin/sh
 if [ "$1" != "-c" ]; then
@@ -677,5 +691,46 @@ exec /usr/bin/id "$@"
 	}
 	if !strings.Contains(string(output), "must run as root") {
 		t.Fatalf("expected root failure message, got %q", output)
+	}
+}
+
+func TestRemoteAlphaARSHardeningHealthProbeRequiresStatus200(t *testing.T) {
+	t.Parallel()
+
+	for _, resolve := range []struct {
+		name  string
+		value string
+	}{
+		{name: "with resolve", value: "server.artifact-registry.internal:8442:127.0.0.1"},
+		{name: "without resolve", value: ""},
+	} {
+		resolve := resolve
+		for _, tc := range healthProbeStatusCases {
+			tc := tc
+			t.Run(resolve.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				tmpDir := t.TempDir()
+				fakeBin := filepath.Join(tmpDir, "bin")
+				if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+					t.Fatalf("mkdir fake bin: %v", err)
+				}
+				writeHealthProbeCurlStandIn(t, fakeBin)
+				healthEnvMetaPath := filepath.Join(tmpDir, "health-env-meta.json")
+				writeHealthEnvMeta(t, healthEnvMetaPath, tmpDir)
+
+				output, err := runSourcedARSHardeningHelper(t, envWithPath(fakeBin, healthProbeCaseEnv(tc)...), fmt.Sprintf(
+					"remote_alpha_ars_hardening_health_probe_meta %q %q %q %q %q %q %q || exit $?",
+					"https://server.artifact-registry.internal:8442/health",
+					resolve.value,
+					healthEnvMetaPath,
+					filepath.Join(tmpDir, "health.out"),
+					filepath.Join(tmpDir, "health.err"),
+					"artifact-registry",
+					"storage",
+				))
+				checkHealthProbeStatusCase(t, tc, output, err)
+			})
+		}
 	}
 }

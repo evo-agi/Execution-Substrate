@@ -47,12 +47,15 @@ const (
 )
 
 // The fake curl refuses to run unless -q comes first, logs the URL, and
-// answers 503 while unhealthy is in the state folder, or while
-// unhealthy-after-restart-<n> is and AGS has been restarted n times; 200
-// otherwise, or the status in health-code. It writes the body, unless told
-// to send it to /dev/null, and then what -w asks for with %%{http_code}
-// replaced, as curl does. The body is a ready answer, or the content of
-// health-body, or while AGS has been restarted n times that of
+// answers only when --cacert, --cert and --key carry exactly the three
+// paths of the test host's healthcheck.env; otherwise it writes a curl
+// error to stderr and exits 56, as a service that refuses a caller without
+// a certificate. It answers 503 while unhealthy is in the state folder, or
+// while unhealthy-after-restart-<n> is and AGS has been restarted n times;
+// 200 otherwise, or the status in health-code. It writes the body, unless
+// told to send it to /dev/null, and then what -w asks for with
+// %%{http_code} replaced, as curl does. The body is a ready answer, or the
+// content of health-body, or while AGS has been restarted n times that of
 // health-body-after-restart-<n>: AGS answers /health with 200 also while it
 // is not ready.
 const agsUpgradeFakeCurl = `#!/usr/bin/env bash
@@ -62,6 +65,8 @@ if [[ "${1:-}" != "-q" ]]; then echo "fake curl: -q is not the first argument" >
 url="${@: -1}"
 echo "curl $url" >> "$s/calls.log"
 args=" $* "
+[[ "$args" == *" --cacert /etc/execution-substrate/tls/ca.pem --cert /etc/x/op.pem --key /etc/x/op-key.pem "* ]] || \
+  { echo "curl: (56) Recv failure: Connection reset by peer" >&2; exit 56; }
 wformat="" prev=""
 for arg in "$@"; do [[ "$prev" == "-w" ]] && wformat="$arg"; prev="$arg"; done
 [[ -n "$wformat" ]] || { echo "fake curl: no -w" >&2; exit 98; }
