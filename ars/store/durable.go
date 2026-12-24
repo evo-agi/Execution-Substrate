@@ -289,6 +289,14 @@ const (
 	newRuntimeDirAdvice = rebootFirstAdvice + "give ARS's identity a directory there that only a reboot clears"
 )
 
+// RuntimeDirRefused adds the same advice to err, the refusal of the runtime
+// directory by the check of the paths ARS trusts. That check comes before
+// OpenSyncFailureRecords, also when the directory is missing, and its text
+// says how to repair a path, not that a record is lost with this one.
+func RuntimeDirRefused(err error) error {
+	return fmt.Errorf("%w; if an ARS ran since the host started, reboot the host before you make a new runtime directory or name another one", err)
+}
+
 // syncFailureMarkerName is the marker file a failed sync leaves in each
 // directory ARS syncs up to, the storage root and the index directory.
 const syncFailureMarkerName = ".ars-sync-failed"
@@ -605,7 +613,7 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 		return fmt.Errorf("ARS cannot use its runtime record %s (group or others can write it); remove the group and other write permission from it", recordPath)
 	}
 	if err := pathtrust.Service("ARS").CheckItself(pathtrust.Path{Name: "ARS's runtime record", Value: recordPath}); err != nil {
-		return err
+		return fmt.Errorf("%w; do not remove it, because it may hold a failed or interrupted sync", err)
 	}
 	if err := lockRuntimeRecord(record); errors.Is(err, syscall.EWOULDBLOCK) {
 		return fmt.Errorf("ARS cannot use its runtime record %s (another ARS process or a storage check holds it); stop that one, then start ARS", recordPath)

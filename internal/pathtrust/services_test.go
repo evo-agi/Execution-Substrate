@@ -88,6 +88,10 @@ var services = []service{
 }
 
 // upper is the service's name as its refusals write it.
+// runtimeDirAdvice ends a refusal of ARS's runtime directory, by ARS and by
+// the host check (ars/store, RuntimeDirRefused).
+const runtimeDirAdvice = "; if an ARS ran since the host started, reboot the host before you make a new runtime directory or name another one"
+
 func (s service) upper() string { return strings.ToUpper(s.name) }
 
 // hostConfig is the service's example config, with each path that it names
@@ -210,6 +214,9 @@ func TestEveryServiceRefusesEachPathThatOthersCouldReplace(t *testing.T) {
 					t.Fatal(err)
 				}
 				want := folder + ", above " + path.Name + ", has mode 0775: its group and others must not write it"
+				if path.Name == arsconfig.RuntimeDirPath {
+					want += runtimeDirAdvice
+				}
 				if err := start(); err == nil || err.Error() != want {
 					t.Errorf("%s: got  %v\nwant %s", path.Name, err, want)
 				}
@@ -806,6 +813,10 @@ func TestHostCheckJudgesLikeTheServices(t *testing.T) {
 		{"a state folder that is a link", ars, func(t *testing.T, h hostConfig) { link(t, h, root, h.paths[root], "") }, "is a symbolic link on this host: name storage.root_dir by a path with no link in it"},
 		{"a state folder that is a file", ars, func(t *testing.T, h hostConfig) { h.set(t, root, h.paths[key]) }, "is not a folder on this host"},
 		{"a state folder below a link", ars, func(t *testing.T, h hostConfig) { link(t, h, root, filepath.Dir(h.paths[root]), "/it") }, "on this host, is a symbolic link: name storage.root_dir by a path with no link in it"},
+		// The record of a sync that failed or was cut off is lost with it.
+		{"a runtime directory below a folder its group can write", ars, func(t *testing.T, h hostConfig) {
+			chmod(t, filepath.Dir(h.paths["storage.runtime_dir"]), 0o775)
+		}, "has mode 0775: remove its group and other write permission, or move storage.runtime_dir (.docs/system_overview/configuration.md, \"Paths a service trusts\")" + runtimeDirAdvice},
 		{"an execution root with white space around it", es, func(t *testing.T, h hostConfig) {
 			h.set(t, "execution.staging_root_dir", " "+h.paths["execution.staging_root_dir"]+"/ ")
 		}, ""},
@@ -825,6 +836,9 @@ func TestHostCheckJudgesLikeTheServices(t *testing.T) {
 			}
 			if refused && (code != 1 || !strings.Contains(output, test.refusal) || !strings.HasPrefix(output, test.service.upper()+" start refused: ") || strings.Count(output, "\n") != 1) {
 				t.Fatalf("the host check does not refuse in one line with %q: exit %d, %q", test.refusal, code, output)
+			}
+			if strings.Contains(output, runtimeDirAdvice) != strings.Contains(test.refusal, runtimeDirAdvice) {
+				t.Fatalf("only a refusal of the runtime directory says to reboot first: %q", output)
 			}
 		})
 	}

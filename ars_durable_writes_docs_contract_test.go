@@ -258,6 +258,9 @@ current_tmp=$(mktemp -p "$dir" .artifact-index-check.XXXXXX`,
 	if info.Mode().Perm()&0o022 != 0 {
 		return fmt.Errorf("ARS cannot use its runtime record %s (group or others can write it); remove the group and other write permission from it", recordPath)
 	}
+	if err := pathtrust.Service("ARS").CheckItself(pathtrust.Path{Name: "ARS's runtime record", Value: recordPath}); err != nil {
+		return fmt.Errorf("%w; do not remove it, because it may hold a failed or interrupted sync", err)
+	}
 	if err := lockRuntimeRecord(record); errors.Is(err, syscall.EWOULDBLOCK) {
 		return fmt.Errorf("ARS cannot use its runtime record %s (another ARS process or a storage check holds it); stop that one, then start ARS", recordPath)
 	} else if err != nil {

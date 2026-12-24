@@ -94,6 +94,13 @@ can write.
   could write a file, put a fresh copy in its place instead of changing its
   owner or mode. Where another user could write a folder that holds state,
   also look in it for files that are not yours.
+- ARS's runtime record `ars-sync-state` is an exception: never remove or
+  replace it, because it may hold the only trace of a failed or interrupted
+  sync (`contracts.md` section 6). Give it to ARS's user with `chown`. When an
+  ARS ran since the host started, reboot the host before ARS starts with a new
+  or another `storage.runtime_dir`, and also when another user could write
+  that folder or one above it, because the record may be gone. The refusal of
+  `storage.runtime_dir` says so too, for a new or another folder.
 - On Ubuntu a user's umask is `002`, so a file or folder that a user makes, a
   clone of this repository among them, can be written by that user's group.
   The scripts of this repository make no folder for a service that way; check

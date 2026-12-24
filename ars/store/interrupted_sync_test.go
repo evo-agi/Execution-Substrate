@@ -18,8 +18,12 @@ import (
 	"time"
 )
 
-// interruptedSyncChild names the kill point a child process runs.
-const interruptedSyncChild = "ARS_STORE_INTERRUPTED_SYNC_CHILD"
+// interruptedSyncChild names the kill point a child process runs, and
+// interruptedSyncLayout the directory it keeps its files in.
+const (
+	interruptedSyncChild  = "ARS_STORE_INTERRUPTED_SYNC_CHILD"
+	interruptedSyncLayout = "ARS_STORE_INTERRUPTED_SYNC_LAYOUT"
+)
 
 // killPoint is one moment of a write at which an ARS process is killed, and
 // what the next one must find.
@@ -136,7 +140,7 @@ var killPoints = map[string]killPoint{
 func TestAKilledARSStopsTheNextOneOnlyWhenASyncMayHaveFailed(t *testing.T) {
 	const testName = "TestAKilledARSStopsTheNextOneOnlyWhenASyncMayHaveFailed"
 	if name := os.Getenv(interruptedSyncChild); name != "" {
-		runARSUntilKilled(t, killPoints[name])
+		runARSUntilKilled(t, os.Getenv(interruptedSyncLayout), killPoints[name])
 		return
 	}
 	for name, point := range killPoints {
@@ -156,7 +160,7 @@ func TestAKilledARSStopsTheNextOneOnlyWhenASyncMayHaveFailed(t *testing.T) {
 			command.Dir = layout
 			// The child cannot remove its temporary files, so they go with the
 			// layout.
-			command.Env = append(os.Environ(), interruptedSyncChild+"="+name, "TMPDIR="+layout)
+			command.Env = append(os.Environ(), interruptedSyncChild+"="+name, interruptedSyncLayout+"="+layout, "TMPDIR="+layout)
 			output, err := command.CombinedOutput()
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
@@ -245,13 +249,10 @@ func killedARSLayout(dir string) (runtimeDir, storageRoot, indexDir string) {
 	return filepath.Join(dir, "runtime"), filepath.Join(dir, "storage"), filepath.Join(dir, "index")
 }
 
-// runARSUntilKilled is the child: an ARS process that starts in the current
-// directory's layout, writes, and is killed at point.
-func runARSUntilKilled(t *testing.T, point killPoint) {
-	dir, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
+// runARSUntilKilled is the child: an ARS process that starts in the layout
+// at dir, writes, and is killed at point.
+func runARSUntilKilled(t *testing.T, dir string, point killPoint) {
+	var err error
 	useBootID(t, bootA)
 	runtimeDir, storageRoot, indexDir := killedARSLayout(dir)
 	if err := OpenSyncFailureRecords(runtimeDir, storageRoot, indexDir); err != nil {
