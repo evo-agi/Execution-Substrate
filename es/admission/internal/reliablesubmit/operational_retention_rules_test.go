@@ -20,6 +20,7 @@ type testOperationalRetentionRulesStore struct {
 	candidateCalls    int
 	loadCalls         int
 	unverifiableErr   error
+	afterCandidates   func()
 }
 
 func (s *testOperationalRetentionRulesStore) operationalExpiryKeysUsable(ctx context.Context,
@@ -40,7 +41,13 @@ func (s *testOperationalRetentionRulesStore) operationalExpiryUnverifiable(ctx c
 func (s *testOperationalRetentionRulesStore) operationalExpiryCandidates(ctx context.Context, cutoff time.Time,
 	after operationalExpiryPosition, filter operationalExpiryKeyFilter, limit int) ([]operationalExpiryRow, error) {
 	s.candidateCalls++
-	return s.claimStore.operationalExpiryCandidates(ctx, cutoff, after, filter, limit)
+	page, err := s.claimStore.operationalExpiryCandidates(ctx, cutoff, after, filter, limit)
+	if err == nil && s.afterCandidates != nil {
+		afterCandidates := s.afterCandidates
+		s.afterCandidates = nil
+		afterCandidates()
+	}
+	return page, err
 }
 
 func (s *testOperationalRetentionRulesStore) loadClaim(ctx context.Context,
@@ -1114,5 +1121,321 @@ func TestOperationalRetentionRulesDurableOperationPartEncodings(t *testing.T) {
 	}
 	if operationPartReceiptRef(f.receipt).tag != durableOperationPartReceiptRef {
 		t.Fatal("receipt ref part used another tag")
+	}
+}
+
+func TestOperationalRetentionRulesTerminalCheckNotCalledAfterContextEnds(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	f.driveOperational(f.base, 5, "accept")
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	checkCalls := 0
+	verify := func(view *OperationalOriginalView) (OperationalOriginalMatch,
+		func(*OperationalAccess, OperationalProjection) bool, error) {
+		match, _, err := f.expiryCheck()(view)
+		cancel()
+		return match, func(*OperationalAccess, OperationalProjection) bool {
+			checkCalls++
+			return true
+		}, err
+	}
+	count, skips, check := f.c.ExpireOperational(canceled, time.Now().Add(time.Hour), 8, f.keys, verify)
+	t.Logf("ended verification refusal: disposition=%d reason=%d checks=%d",
+		check.Disposition(), check.Reason(), checkCalls)
+	if count != 0 || skips.Total() != 0 || check.Disposition() != OperationalRefused ||
+		check.Reason() != OperationalCanceled || checkCalls != 0 {
+		t.Fatalf("ended verification: count=%d skips=%d disposition=%d reason=%d checks=%d",
+			count, skips.Total(), check.Disposition(), check.Reason(), checkCalls)
+	}
+}
+
+func TestOperationalRetentionRulesTerminalVerificationRejectsChangedKey(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	f.driveOperational(f.base, 5, "accept")
+	other := fixtureReplayKeys(t, 247)
+	db := f.c.base.sqliteStore().db
+	if _, err := db.Exec(
+		"INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)",
+		other.bindingID, 1, other.bindingFP[:]); err != nil {
+		t.Fatal(err)
+	}
+	rowid := f.row(f.base)["claim_rowid"].(int64)
+	wrapper := &testOperationalRetentionRulesStore{claimStore: f.c.base.store}
+	wrapper.afterCandidates = func() {
+		forgeStoreClaimValues(t, db, rowid,
+			[]string{"binding_key_id"}, []any{other.bindingID}, false)
+	}
+	f.c.base.store = wrapper
+	count, skips, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck())
+	f.c.base.store = wrapper.claimStore
+	claims := skips.Claims()
+	if count != 0 || check.Disposition() != OperationalNoChange || len(claims) != 1 ||
+		claims[0].Rowid() != rowid || skips.Unverifiable() != 0 || f.row(f.base)["retention_state"] != int64(1) {
+		t.Fatalf("changed key terminal claim: count=%d disposition=%d reason=%d skips=%+v",
+			count, check.Disposition(), check.Reason(), claims)
+	}
+}
+
+func TestOperationalRetentionRulesTurnDoesNotQualifyEndedContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	qualifyCalls := 0
+	stepRan := false
+	result := f.c.base.sqliteStore().runOperationalTurn(ctx, operationalTurnSpec{
+		op: 0,
+		qualify: func() error {
+			qualifyCalls++
+			return nil
+		},
+		step: func(claimWriter) operationalTurnResult {
+			stepRan = true
+			return operationalTurnResult{kind: OperationalNoChange}
+		},
+	})
+	t.Logf("ended context turn: kind=%d qualifyCalls=%d stepRan=%t",
+		result.kind, qualifyCalls, stepRan)
+	if result.kind != OperationalRefused || qualifyCalls != 0 || stepRan {
+		t.Fatalf("ended context turn: kind=%d qualifyCalls=%d stepRan=%t",
+			result.kind, qualifyCalls, stepRan)
+	}
+}
+
+func TestOperationalRetentionRulesTurnDoesNotQualifyAfterContextEndsInReplyLoss(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	qualifyCalls := 0
+	result := f.c.base.sqliteStore().runOperationalTurn(ctx, operationalTurnSpec{
+		op: OperationalAssign,
+		qualify: func() error {
+			qualifyCalls++
+			return nil
+		},
+		step: func(claimWriter) operationalTurnResult {
+			return operationalTurnResult{kind: OperationalApplied}
+		},
+		fault: operationalCommitFault{op: OperationalAssign, replyLost: func() { cancel() }},
+	})
+	if result.kind != OperationalUnknown || qualifyCalls != 2 {
+		t.Fatalf("reply-lost turn with ended context: kind=%d qualifyCalls=%d",
+			result.kind, qualifyCalls)
+	}
+}
+
+func TestOperationalRetentionRulesExpiryCutoffExcludesUnreadableRowAtCutoff(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	f.driveOperational(f.base, 5, "")
+	row := f.row(f.base)
+	rowid := row["claim_rowid"].(int64)
+	updated := row["updated_at_unix_ns"].(int64)
+	forgeStoreClaimValue(t, f.c.base.sqliteStore().db, rowid,
+		"run_ref", bytes.Repeat([]byte{0x5a}, 32), true)
+	count, skips, check := f.c.ExpireOperational(ctx, time.Unix(0, updated), 8, f.keys, f.expiryCheck())
+	if count != 0 || skips.Total() != 0 || check.Disposition() != OperationalNoChange ||
+		f.row(f.base)["retention_state"] != int64(1) {
+		t.Fatalf("unreadable row at cutoff: count=%d skips=%d disposition=%d reason=%d",
+			count, skips.Total(), check.Disposition(), check.Reason())
+	}
+}
+
+func TestOperationalRetentionRulesExpireRowRequiresPredecessorRevision(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	f.driveOperational(f.base, 2, "")
+	current := testOperationalRetentionRulesLoad(t, f, f.base.claim)
+	next, err := expiredOperationalRecord(current, time.Now(), f.keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := current.clone()
+	stale.revision = 1
+	var expireErr error
+	testOperationalRetentionRulesTurn(t, f, func(writer claimWriter) operationalTurnResult {
+		_, expireErr = writer.expireOperationalRow(ctx, stale, next)
+		return operationalTurnResult{kind: OperationalNoChange}
+	})
+	t.Logf("stale predecessor expiry: %v", expireErr)
+	if !errors.Is(expireErr, errClaimStoreUnavailable) {
+		t.Fatalf("stale predecessor expiry: err=%v", expireErr)
+	}
+}
+
+func TestOperationalRetentionRulesExpireRowVerifiesQueuedDisposal(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name        string
+		wrongObject bool
+		wrongQueued bool
+	}{
+		{"AnotherObject", true, false},
+		{"AnotherQueuedTime", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+			if f.establish(f.base) != OperationalApplied {
+				t.Fatal("establish")
+			}
+			before := testOperationalRetentionRulesLoad(t, f, f.base.claim)
+			next, err := expiredOperationalRecord(before, time.Now(), f.keys)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := f.c.base.sqliteStore()
+			conn, err := store.checkedConn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := beginImmediate(ctx, conn); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if _, err := conn.ExecContext(cleanup, "ROLLBACK"); err != nil {
+					t.Error(err)
+				}
+				if err := conn.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			for _, statement := range []string{
+				"DROP TRIGGER reliable_submit_claims_queue_custody_disposal",
+				"DROP TRIGGER reliable_submit_custody_disposal_guard_insert",
+			} {
+				if _, err := conn.ExecContext(ctx, statement); err != nil {
+					t.Fatal(err)
+				}
+			}
+			object := next.replay.ref
+			if tc.wrongObject {
+				object = "objects/v1/" + strings.Repeat("0", 64)
+			}
+			queued := next.updatedAt.UnixNano()
+			if tc.wrongQueued {
+				queued--
+			}
+			if _, err := conn.ExecContext(ctx,
+				"INSERT INTO reliable_submit_custody_disposal(object_ref, claim_rowid, queued_at_unix_ns) VALUES (?,?,?)",
+				object, before.progressRowID, queued); err != nil {
+				t.Fatal(err)
+			}
+			writer := &sqliteClaimWriter{store: store, conn: conn}
+			_, expireErr := writer.expireOperationalRow(ctx, before, next)
+			t.Logf("disposal mismatch refusal: %v", expireErr)
+			if !errors.Is(expireErr, errClaimStoreUnavailable) {
+				t.Fatalf("disposal mismatch expiry: err=%v", expireErr)
+			}
+		})
+	}
+}
+
+func TestOperationalRetentionRulesCandidateTieOrderUsesRowidTieBreaker(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	a := f.base
+	b := testOperationalRetentionRulesClaim(t, f, 232, 233)
+	for _, base := range []durableClaimRecord{a, b} {
+		if f.establish(base) != OperationalApplied {
+			t.Fatal("establish")
+		}
+	}
+	store := f.c.base.sqliteStore()
+	tie := time.Now().Add(time.Hour).UnixNano()
+	for _, base := range []durableClaimRecord{a, b} {
+		forgeStoreClaimValues(t, store.db, f.row(base)["claim_rowid"].(int64),
+			[]string{"created_at_unix_ns", "updated_at_unix_ns"}, []any{tie, tie}, false)
+	}
+	rowA := f.row(a)["claim_rowid"].(int64)
+	rowB := f.row(b)["claim_rowid"].(int64)
+	if rowA > rowB {
+		rowA, rowB = rowB, rowA
+	}
+	if _, err := store.db.ExecContext(ctx, "DROP INDEX reliable_submit_operational_active_age"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `CREATE INDEX retention_rules_tie_age
+ON reliable_submit_claims(updated_at_unix_ns, claim_rowid DESC)
+WHERE codec_version=5 AND retention_state=1`); err != nil {
+		t.Fatal(err)
+	}
+	page, err := store.operationalExpiryCandidates(ctx, time.Unix(0, tie+1),
+		operationalExpiryPosition{}, operationalExpiryKeyFilter{usable: true, keys: f.keys}, 10)
+	if err != nil || len(page) != 2 || page[0].position.rowid != rowA || page[1].position.rowid != rowB {
+		t.Fatalf("reversed tie index page: page=%+v err=%v want rowids %d then %d", page, err, rowA, rowB)
+	}
+}
+
+func TestOperationalRetentionRulesFailedCommitDiscardsTurnConnection(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	store := f.c.base.sqliteStore()
+	db := store.db
+	db.SetMaxOpenConns(2)
+	db.SetMaxIdleConns(0)
+	db.SetMaxIdleConns(2)
+	for _, statement := range []string{
+		"CREATE TEMP TABLE tmp_parent(id INTEGER PRIMARY KEY)",
+		`CREATE TEMP TABLE tmp_child(
+id INTEGER PRIMARY KEY,
+parent_id INTEGER NOT NULL REFERENCES tmp_parent(id) DEFERRABLE INITIALLY DEFERRED)`,
+		`CREATE TEMP TRIGGER tmp_claims_fk AFTER UPDATE ON reliable_submit_claims
+BEGIN INSERT INTO tmp_child(parent_id) VALUES (999); END`,
+	} {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := testOperationalRetentionRulesLoad(t, f, f.base.claim)
+	next := conformanceOperationalAssigned(t, before, 5)
+	var updateErr error
+	result := store.runOperationalTurn(ctx, operationalTurnSpec{
+		op:      OperationalAssign,
+		qualify: func() error { return nil },
+		step: func(writer claimWriter) operationalTurnResult {
+			written, err := writer.updateOperationalRow(ctx, before, next)
+			updateErr = err
+			if err != nil {
+				return operationalTurnResult{kind: OperationalRefused}
+			}
+			return operationalTurnResult{kind: OperationalApplied, record: written}
+		},
+	})
+	if result.kind != OperationalUnknown || updateErr != nil {
+		t.Fatalf("failed commit turn: kind=%d updateErr=%v", result.kind, updateErr)
+	}
+	loaded := testOperationalRetentionRulesLoad(t, f, f.base.claim)
+	if !loaded.equal(before) {
+		t.Fatal("a failed COMMIT changed the claim")
+	}
+	ran := false
+	second := store.runOperationalTurn(ctx, operationalTurnSpec{
+		op:      0,
+		qualify: func() error { return nil },
+		step: func(claimWriter) operationalTurnResult {
+			ran = true
+			return operationalTurnResult{kind: OperationalNoChange}
+		},
+	})
+	if second.kind != OperationalNoChange || !ran {
+		t.Fatalf("turn after failed commit: kind=%d ran=%t", second.kind, ran)
 	}
 }
