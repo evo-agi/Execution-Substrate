@@ -199,7 +199,7 @@ type clientStubWorkspace struct {
 
 func newClientStubWorkspace(t *testing.T) clientStubWorkspace {
 	t.Helper()
-	dir := t.TempDir()
+	dir := clientPrivateTempDir(t)
 	ws := clientStubWorkspace{dir: dir, bin: filepath.Join(dir, "bin"), log: filepath.Join(dir, "curl-requests.jsonl")}
 	if err := os.Mkdir(ws.bin, 0o700); err != nil {
 		t.Fatal(err)

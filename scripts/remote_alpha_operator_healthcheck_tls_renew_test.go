@@ -149,6 +149,7 @@ func runStagedRemoteAlphaOperatorHealthcheckTLSRenew(t *testing.T, env []string,
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusDetectsExpiredLegacyOperatorCertAndExpectedIdentity(t *testing.T) {
+	t.Parallel()
 	fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, true, "spiffe://execution.internal/operator")
 	output, err := runRemoteAlphaOperatorHealthcheckTLSRenew(t, fixture.helperEnv("REMOTE_ALPHA_TEST_SKIP_OPERATOR_HEALTHCHECK_TLS_PROBES=1"), "--status", "--summary-path", fixture.summary)
 	if err == nil {
@@ -170,6 +171,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusDetectsExpiredLegacyOperatorCert
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusDetectsLegacyOperatorIdentityMismatch(t *testing.T) {
+	t.Parallel()
 	fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, false, "spiffe://execution.internal/operator")
 	output, err := runRemoteAlphaOperatorHealthcheckTLSRenew(t, fixture.helperEnv("REMOTE_ALPHA_TEST_SKIP_OPERATOR_HEALTHCHECK_TLS_PROBES=1"), "--status", "--summary-path", fixture.summary)
 	if err == nil {
@@ -184,6 +186,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusDetectsLegacyOperatorIdentityMis
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusDetectsValidOperatorCert(t *testing.T) {
+	t.Parallel()
 	fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, false, "spiffe://execution.internal/operator/local")
 	output, err := runRemoteAlphaOperatorHealthcheckTLSRenew(t, fixture.helperEnv("REMOTE_ALPHA_TEST_SKIP_OPERATOR_HEALTHCHECK_TLS_PROBES=1"), "--status", "--summary-path", fixture.summary)
 	if err != nil {
@@ -219,6 +222,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusDetectsValidOperatorCert(t *test
 // the URI SANs is the expected identity. URI SANs are compared whole, not as
 // substrings of the OpenSSL text.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusRequiresExactlyTheExpectedURISAN(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		uris           []string
@@ -232,6 +236,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusRequiresExactlyTheExpectedURISAN
 		{name: "expected as a prefix", uris: []string{"spiffe://execution.internal/operator/local-evil"}, count: 1, classification: "operator_identity_mismatch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, false, tc.uris...)
 			output, err := runRemoteAlphaOperatorHealthcheckTLSRenew(t, fixture.helperEnv("REMOTE_ALPHA_TEST_SKIP_OPERATOR_HEALTHCHECK_TLS_PROBES=1"), "--status", "--summary-path", fixture.summary)
 			if err == nil {
@@ -257,6 +262,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusRequiresExactlyTheExpectedURISAN
 // helper runs from the staged layout, so the decoding needs nothing beyond the
 // two shell scripts the Mac-side route stages.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusDecodesURISANsFromTheCertificate(t *testing.T) {
+	t.Parallel()
 	const expected = "spiffe://execution.internal/operator/local"
 	dns := func(name string) asn1.RawValue {
 		return asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 2, Bytes: []byte(name)}
@@ -277,6 +283,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusDecodesURISANsFromTheCertificate
 		{name: "URI text inside a DNS name and another URI", names: []asn1.RawValue{dns("x, URI:" + expected), uri(expected + "-evil")}, count: float64(1), classification: "operator_identity_mismatch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			rawSAN, err := asn1.Marshal(tc.names)
 			if err != nil {
 				t.Fatalf("encode subjectAltName: %v", err)
@@ -315,6 +322,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusDecodesURISANsFromTheCertificate
 // expected identity, beside a DNS name, as every operator certificate the repo
 // issues carries.
 func TestRemoteAlphaOperatorHealthcheckTLSStagedStatusPassesTheExpectedIdentity(t *testing.T) {
+	t.Parallel()
 	fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, false, "spiffe://execution.internal/operator/local")
 	output, err := runStagedRemoteAlphaOperatorHealthcheckTLSRenew(t, fixture.helperEnv("REMOTE_ALPHA_TEST_SKIP_OPERATOR_HEALTHCHECK_TLS_PROBES=1"), "--status", "--summary-path", fixture.summary)
 	if err != nil {
@@ -333,6 +341,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStagedStatusPassesTheExpectedIdentity(
 // A certificate file that OpenSSL cannot read has no known URI SANs. The
 // status counts none and calls the identity malformed, not a plain mismatch.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusCallsAnUnreadableCertificateMalformed(t *testing.T) {
+	t.Parallel()
 	fixture := setupRemoteAlphaOperatorHealthcheckTLSFixtureWithLeaf(t, false, func(caPEM []byte, caKey *rsa.PrivateKey, notBefore, notAfter time.Time) ([]byte, []byte) {
 		_, key := remoteAlphaGenerateOperatorClientLeaf(t, caPEM, caKey, []string{"spiffe://execution.internal/operator/local"}, notBefore, notAfter)
 		return []byte("not a certificate\n"), key
@@ -366,6 +375,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusCallsAnUnreadableCertificateMalf
 // key usage does not allow client authentication. The staged status refuses
 // them too, although the URI SAN is the expected one (audit 11, A11-4).
 func TestRemoteAlphaOperatorHealthcheckTLSStatusRefusesWhatESRefusesAsAClientCertificate(t *testing.T) {
+	t.Parallel()
 	const expected = "spiffe://execution.internal/operator/local"
 	for _, tc := range []struct {
 		name           string
@@ -385,6 +395,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusRefusesWhatESRefusesAsAClientCer
 		}, endEntity: true, clientAuth: false, classification: "operator_identity_not_for_client_auth", blocker: "operator certificate extended key usage must allow client authentication"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			fixture := setupRemoteAlphaOperatorHealthcheckTLSFixtureWithLeaf(t, false, func(caPEM []byte, caKey *rsa.PrivateKey, notBefore, notAfter time.Time) ([]byte, []byte) {
 				return remoteAlphaGenerateOperatorClientLeafWithSAN(t, caPEM, caKey, []string{expected}, nil, notBefore, notAfter, tc.edit)
 			})
@@ -423,6 +434,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusRefusesWhatESRefusesAsAClientCer
 		{name: "anyExtendedKeyUsage", edit: func(c *x509.Certificate) { c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageAny} }, verification: "fail"},
 	} {
 		t.Run("identity passes: "+tc.name, func(t *testing.T) {
+			t.Parallel()
 			fixture := setupRemoteAlphaOperatorHealthcheckTLSFixtureWithLeaf(t, false, func(caPEM []byte, caKey *rsa.PrivateKey, notBefore, notAfter time.Time) ([]byte, []byte) {
 				return remoteAlphaGenerateOperatorClientLeafWithSAN(t, caPEM, caKey, []string{expected}, nil, notBefore, notAfter, tc.edit)
 			})
@@ -452,6 +464,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusRefusesWhatESRefusesAsAClientCer
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSRenewHelperRejectsSecretLikeArgs(t *testing.T) {
+	t.Parallel()
 	fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, false, "spiffe://execution.internal/operator/local")
 	output, err := runRemoteAlphaOperatorHealthcheckTLSRenew(t, fixture.helperEnv(), "--private-key", "dummy")
 	if err == nil {
@@ -462,6 +475,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSRenewHelperRejectsSecretLikeArgs(t *te
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSRenewFailsBeforeMutationWithoutDocumentedSignerTopology(t *testing.T) {
+	t.Parallel()
 	fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, true, "spiffe://execution.internal/operator")
 
 	output, err := runRemoteAlphaOperatorHealthcheckTLSRenew(t, fixture.helperEnv(), "--execute-renew", "--summary-path", fixture.summary)
@@ -516,6 +530,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSRenewFailsBeforeMutationWithoutDocumen
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSRenewDoesNotUseRetainedRuntimeCAKeyTopology(t *testing.T) {
+	t.Parallel()
 	source := mustRead(t, filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_operator_healthcheck_tls_renew.sh"))
 	assertContainsNone(t, "operator healthcheck renew retained CA-key topology",
 		source,
