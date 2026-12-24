@@ -9012,10 +9012,12 @@ client CA file.
   EGS: an EGS older than that route leaves a newer ES without trust lists.
 
 AGS, EGS and ES have to agree on what a signature is over (`contracts.md`,
-section 3, "Signed statements"). An AGS built before that rule may move to a
-build with it only together with EGS and ES, with a new AGS signing key and
-all artifacts published again. This upgrade moves AGS alone and looks only at
-AGS, so its success does not say that ES takes what the new AGS signs.
+section 3, "Signed statements"). An AGS or EGS built before that rule may move
+to a build with it only together with the other one and ES, with a new AGS
+signing key and all artifacts published again. For that move it is not enough
+to upgrade EGS before ES. One run of this upgrade moves one service and looks
+only at that one, so its success does not say that ES takes what the new AGS
+or EGS signs.
 
 Scripts:
 
