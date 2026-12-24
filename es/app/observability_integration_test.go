@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -88,20 +89,18 @@ func TestObservabilityDoesNotEmitBusinessLogicLogs(t *testing.T) {
 		t.Fatalf("expected 200, got %d body=%s", response.StatusCode, strings.TrimSpace(string(mustReadBody(t, response.Body))))
 	}
 
-	events := capture.Events(t)
-	if len(events) != 1 {
-		t.Fatalf("expected exactly one edge log event, got %d: %+v", len(events), events)
+	// EGS answers the request, and asks the secret store for the signature.
+	var got []string
+	for _, event := range capture.Events(t) {
+		got = append(got, strings.Join([]string{event.Event, event.Service, event.Route, event.Dependency}, "|"))
 	}
-
-	event := events[0]
-	if event.Event != "inbound_request_complete" {
-		t.Fatalf("expected only inbound request completion event, got %+v", event)
+	want := []string{
+		"outbound_dependency_complete|execution-governance|POST /v1/auth/cert/login|secret-store",
+		"outbound_dependency_complete|execution-governance|POST /v1/transit/sign/egs-signing-1|secret-store",
+		"inbound_request_complete|execution-governance|GET /v1/trust-model|",
 	}
-	if event.Service != "execution-governance" {
-		t.Fatalf("unexpected service: %+v", event)
-	}
-	if event.Route != "GET /v1/trust-model" {
-		t.Fatalf("unexpected route: %+v", event)
+	if !slices.Equal(got, want) {
+		t.Fatalf("log events %q, want only %q", got, want)
 	}
 }
 

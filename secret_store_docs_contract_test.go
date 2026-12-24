@@ -110,9 +110,10 @@ func TestSecretStoreDocsSayWhichServicesUseIt(t *testing.T) {
 		t.Errorf("%q use the secret store: say so in %s, section 1, .docs/system_overview/contracts.md, sections 3B and 3C, and PLANS.md, and then change this test", services, secretStoreDoc)
 	}
 	for path, sentence := range map[string]string{
-		secretStoreDoc:                       "AGS and EGS sign through the store ([Signing keys](configuration.md#signing-keys)). ES still reads its Nomad token and result key from files.",
-		".docs/system_overview/contracts.md": "AGS and EGS sign through the interface; ES does not use it yet.",
-		"PLANS.md":                           "(contract: `.docs/system_overview/secret_store.md`), which `scripts/vault_setup.sh` sets up; AGS and EGS sign through it, and ES's secrets are to move there too.",
+		secretStoreDoc:                           "AGS and EGS sign through the store ([Signing keys](configuration.md#signing-keys)). ES still reads its Nomad token and result key from files.",
+		".docs/system_overview/contracts.md":     "AGS and EGS sign through the interface; ES does not use it yet.",
+		".docs/system_overview/observability.md": "AGS and EGS log one more event when they get no signature from the secret store: `signing_failure`.",
+		"PLANS.md":                               "(contract: `.docs/system_overview/secret_store.md`), which `scripts/vault_setup.sh` sets up; AGS and EGS sign through it, and ES's secrets are to move there too.",
 	} {
 		assertContainsAll(t, path, compactText(mustRead(t, path)), sentence)
 	}
