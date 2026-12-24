@@ -23,6 +23,8 @@ type clientOutputFolder struct {
 	name   string
 	line   string
 	file   string
+	// phase is the helper's own name for the step that makes the folder.
+	phase string
 	// help is what --help says about the folder, besides where it is made.
 	help []string
 }
@@ -38,6 +40,7 @@ var clientOutputFolders = []clientOutputFolder{
 		name:   "digest-run",
 		line:   "workdir=",
 		file:   "summary.json",
+		phase:  "internal",
 		help:   []string{"WORKDIR_BASE Base directory for per-run output workdirs; without it, a workdir is made as "},
 	},
 	{
@@ -48,6 +51,7 @@ var clientOutputFolders = []clientOutputFolder{
 		name:   "input",
 		line:   "bundle_dir=",
 		file:   "summary.txt",
+		phase:  "diagnostics",
 		help: []string{
 			"--output-dir <path> Base directory for created bundles; without it, and without DIAGNOSTICS_OUTPUT_DIR, a bundle is made as ",
 			"A bundle is a new directory that only the caller can open.",
@@ -229,15 +233,86 @@ func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
 						tool.made(t, run, base, "")
 						return
 					}
-					want := " is refused: " + shared + " " + tc.problem + "\nnext: Name an output folder that only you can change, then retry.\n"
-					if run.exitCode != 1 || !strings.HasSuffix(run.output, want) || len(run.calls) != 0 {
-						t.Errorf("exit code %d after requests %v, want a refusal that ends with %q and no request:\n%s", run.exitCode, stubCallPaths(run.calls), want, run.output)
+					if tc.base == "link" {
+						base = mine
+					}
+					want := tool.phase + ": failed\nfailure category: invalid input\nmessage: the output folder " + base + " is refused: " + shared + " " + tc.problem + "\nnext: Name an output folder that only you can change, then retry.\n"
+					if run.exitCode != 1 || run.output != want || len(run.calls) != 0 {
+						t.Errorf("exit code %d after requests %v, want no request and this refusal:\n%s\ngot:\n%s", run.exitCode, stubCallPaths(run.calls), want, run.output)
 					}
 					requireEmptyDir(t, mine)
 					if entries, err := os.ReadDir(shared); err != nil || len(entries) != 1 {
 						t.Errorf("%s holds %v (%v), want nothing new", shared, entries, err)
 					}
 				})
+			}
+		})
+	}
+}
+
+// Another account can change its folder while the check runs. The stand-in
+// python3 does that at two moments. After the check has resolved the path, it
+// puts a link to a good folder in the place of "shared". When the check looks
+// at "shared", it can put a third folder there, one that passes, but whose
+// "mine" every account can change. Neither may be taken for the folder that the
+// check resolved.
+func TestClientOutputFolderCheckHoldsWhileAFolderIsReplaced(t *testing.T) {
+	const python = `#!/bin/sh
+PATH=${PATH#*:}
+exec python3 -I -c '
+import os, sys
+code, folder, resolve, look = sys.stdin.read(), os.environ["FOLDER"], os.path.realpath, os.lstat
+def put_then_look(path, *rest, **more):
+    if os.fspath(path) == folder:
+        os.unlink(folder)
+        os.rename(folder + ".third", folder)
+    return look(path, *rest, **more)
+def resolve_then_put(path, *rest, **more):
+    path = resolve(path, *rest, **more)
+    os.rename(folder, folder + ".before")
+    os.rename(folder + ".link", folder)
+    if os.environ["THIRD"]:
+        os.lstat = put_then_look
+    return path
+os.path.realpath = resolve_then_put
+exec(compile(code, "check", "exec"))
+' "$3"
+`
+	for _, tc := range []struct {
+		name, third string
+		// problem is what the refusal says, about a path in the workspace.
+		problem func(dir string) string
+	}{
+		{name: "by a link", problem: func(dir string) string { return filepath.Join(dir, "shared") + " is not a folder" }},
+		{name: "by a link and then by a folder", third: "yes", problem: func(dir string) string {
+			return filepath.Join(dir, "shared", "mine") + " can be changed by every account"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			shared, good, third := filepath.Join(dir, "shared"), filepath.Join(dir, "good"), filepath.Join(dir, "shared.third")
+			for _, folder := range []string{filepath.Join(dir, "bin"), shared, filepath.Join(shared, "mine"), good, filepath.Join(good, "mine"), third, filepath.Join(third, "mine")} {
+				if err := os.Mkdir(folder, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := errors.Join(
+				syscall.Chmod(shared, 0o777),
+				syscall.Chmod(filepath.Join(third, "mine"), 0o777),
+				os.Symlink(good, filepath.Join(dir, "shared.link")),
+				os.WriteFile(filepath.Join(dir, "bin", "python3"), []byte(python), 0o700),
+			); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", filepath.Join(dir, "bin")+":"+os.Getenv("PATH"))
+			t.Setenv("FOLDER", shared)
+			t.Setenv("THIRD", tc.third)
+			output, err := runClientFailuresFunction(t, "client_make_output_folder_or_die", "test", filepath.Join(shared, "mine"), "run")
+			if want := " is refused: " + tc.problem(dir) + "\nnext: "; err == nil || !strings.Contains(output, want) {
+				t.Errorf("the check ended with %v, want a refusal with %q:\n%s", err, want, output)
 			}
 		})
 	}
@@ -355,7 +430,12 @@ exec mktemp "$@"
 				t.Fatal(err)
 			}
 			run := ws.run(t, "bash", tool.script, tool.args(t), map[string]string{"TMPDIR": ""})
-			asked := regexp.MustCompile(`stand-in mktemp: no folder for -d /tmp/` + tool.prefix + tool.name + `-[0-9]{8}T[0-9]{6}Z-XXXXXX\n$`)
+			// macOS has /tmp behind a link, and the helpers use the real path.
+			tmp, err := filepath.EvalSymlinks("/tmp")
+			if err != nil {
+				t.Fatal(err)
+			}
+			asked := regexp.MustCompile(`stand-in mktemp: no folder for -d ` + regexp.QuoteMeta(tmp) + `/` + tool.prefix + tool.name + `-[0-9]{8}T[0-9]{6}Z-XXXXXX\n$`)
 			if run.exitCode == 0 || !asked.MatchString(run.output) || len(run.calls) != 0 {
 				t.Fatalf("exit code %d after requests %v, want a stop at the folder and no request:\n%s", run.exitCode, stubCallPaths(run.calls), run.output)
 			}

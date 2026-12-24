@@ -693,26 +693,29 @@ client_make_output_folder_or_die() {
   # that somebody changes later leads nowhere else.
   if ! checked="$(python3 -I - "${base}" <<'PY'
 import os
+import pathlib
 import stat
 import sys
 
-base = path = os.path.realpath(sys.argv[1])
+base = pathlib.Path(os.path.realpath(sys.argv[1]))
 trusted = {0, os.geteuid()}
 if os.environ.get("SUDO_UID", "").isdigit():
     trusted.add(int(os.environ["SUDO_UID"]))
-while True:
-    info = os.stat(path)
+# From / down: in a folder that passed, no other account can replace a folder
+# that passes next, so each one stays where it was looked at. The path has no
+# link in it, so a link here was put in since then and is refused.
+for path in [*reversed(base.parents), base]:
+    info = os.lstat(path)
     problem = ""
-    if info.st_uid not in trusted:
+    if not stat.S_ISDIR(info.st_mode):
+        problem = "is not a folder"
+    elif info.st_uid not in trusted:
         problem = f"belongs to another account (uid {info.st_uid})"
     elif info.st_mode & stat.S_IWOTH and not info.st_mode & stat.S_ISVTX:
         problem = "can be changed by every account"
     if problem:
         print(f"the output folder {base} is refused: {path} {problem}")
         sys.exit(1)
-    if path == "/":
-        break
-    path = os.path.dirname(path)
 print(os.path.join(base, ""))
 PY
   )"; then
