@@ -603,12 +603,16 @@ func TestESSaysInItsLogWhenTheRecordIsNearlyFull(t *testing.T) {
 		{controlstate.DecisionRoom{Record: 98_999, Caller: plenty}, ""},
 		{controlstate.DecisionRoom{Record: 1_000, Caller: plenty}, fmt.Sprintf(recordLine, "1000")},
 		{controlstate.DecisionRoom{Record: 0, Caller: plenty}, fmt.Sprintf(recordLine, "0")},
+		{controlstate.DecisionRoom{Record: -1, Caller: plenty}, ""},
+		{controlstate.DecisionRoom{Record: -1_000, Caller: plenty}, fmt.Sprintf(recordLine, "0")},
 		{controlstate.DecisionRoom{Record: 500_000, Caller: 11_000}, ""},
 		{controlstate.DecisionRoom{Record: 500_000, Caller: 10_000}, ""},
 		{controlstate.DecisionRoom{Record: 500_000, Caller: 9_001}, ""},
 		{controlstate.DecisionRoom{Record: 500_000, Caller: 9_000}, fmt.Sprintf(callerLine, "9000")},
 		{controlstate.DecisionRoom{Record: 500_000, Caller: 8_999}, ""},
 		{controlstate.DecisionRoom{Record: 500_000, Caller: 0}, fmt.Sprintf(callerLine, "0")},
+		{controlstate.DecisionRoom{Record: 500_000, Caller: -1}, ""},
+		{controlstate.DecisionRoom{Record: 500_000, Caller: -1_000}, fmt.Sprintf(callerLine, "0")},
 	} {
 		t.Run(fmt.Sprintf("%d and %d", test.room.Record, test.room.Caller), func(t *testing.T) {
 			f := newDecisionFixture(t)

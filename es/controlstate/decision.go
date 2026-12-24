@@ -27,7 +27,8 @@ const (
 	DecisionSchemaVersion = "v1"
 	// MaxDecisions is how many entries the record holds. ES deletes none by
 	// itself: at the limit AppendDecision refuses with ErrRecordFull until the
-	// owner trims the record.
+	// owner trims the record. Only the entry that follows a run's admit is stored
+	// past this limit and the next.
 	MaxDecisions = 1_000_000
 	// MaxDecisionsPerCaller is how many of them are of one caller, so that no
 	// caller can fill the record alone: at the limit AppendDecision refuses that
@@ -180,7 +181,8 @@ func (r DecisionRange) Count() int64 {
 }
 
 // DecisionRoom is how many more entries the record takes: of all callers
-// together, and of the caller of the entry it was returned with.
+// together, and of the caller of the entry it was returned with. It is below
+// zero by the entries stored past a limit.
 type DecisionRoom struct {
 	Record, Caller int64
 }
@@ -196,7 +198,7 @@ type DecisionRecord interface {
 	// entry may be stored all the same: after it this record takes no further
 	// entry until it is opened again, because an entry added on top of one the
 	// disk may not hold could be left without it. The entry that follows a run's
-	// admit is stored even when its caller has no room left.
+	// admit is stored even when its caller or the whole record has no room left.
 	AppendDecision(ctx context.Context, decision Decision) (StoredDecision, DecisionRoom, error)
 	// CheckDecisionRecord returns nil when the record takes entries, and
 	// otherwise why it takes none, from any caller. After an entry that the
@@ -255,8 +257,11 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 	var caller string
 	var held int64
 	err = s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		// What became of an admitted run is not left out for want of room: each
+		// admit has room of its own, and at most one such entry.
+		followsAdmit := decision.Run != nil && decision.Outcome != DecisionAdmit
 		installation, before, previous, err := s.loadDecisionEnd(ctx, tx)
-		if err != nil {
+		if err != nil && !(followsAdmit && errors.Is(err, ErrRecordFull)) {
 			return err
 		}
 		var salt [16]byte
@@ -265,9 +270,6 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 		if err != nil {
 			return err
 		}
-		// What became of an admitted run is not left out for want of room: each
-		// admit has room of its own, and at most one such entry.
-		followsAdmit := decision.Run != nil && decision.Outcome != DecisionAdmit
 		caller = decisionCaller(entry)
 		if held := s.entriesOf[caller]; held >= s.maxDecisionsPerCaller && !followsAdmit {
 			return fmt.Errorf("%w: %s has %d entries", ErrCallerRoomUsed, caller, held)
@@ -294,7 +296,7 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 	}
 	s.decisionFailure = nil
 	s.entriesOf[caller]++
-	return stored, DecisionRoom{Record: s.maxDecisions - held, Caller: max(s.maxDecisionsPerCaller-s.entriesOf[caller], 0)}, nil
+	return stored, DecisionRoom{Record: s.maxDecisions - held, Caller: s.maxDecisionsPerCaller - s.entriesOf[caller]}, nil
 }
 
 func (s *sqliteStore) CheckDecisionRecord(ctx context.Context) error {
@@ -335,17 +337,14 @@ func (s *sqliteStore) decisionsStopped() error {
 }
 
 // loadDecisionEnd reads what the next entry follows: the installation, the
-// range of entries and the hash of the newest, zero when there is none. It
-// refuses a record that is full.
+// range of entries and the hash of the newest, zero when there is none. With a
+// record that is full it returns ErrRecordFull beside all of them.
 func (s *sqliteStore) loadDecisionEnd(ctx context.Context, q queryer) (installation Installation, held DecisionRange, newest [32]byte, err error) {
 	if installation, err = loadInstallation(ctx, q); err != nil {
 		return installation, held, newest, err
 	}
 	if held, err = loadDecisionRange(ctx, q); err != nil {
 		return installation, held, newest, err
-	}
-	if held.Count() >= s.maxDecisions {
-		return installation, held, newest, fmt.Errorf("%w: it holds %d entries", ErrRecordFull, held.Count())
 	}
 	if held.Last > 0 {
 		var last int64
@@ -354,6 +353,9 @@ func (s *sqliteStore) loadDecisionEnd(ctx context.Context, q queryer) (installat
 			return installation, held, newest, err
 		}
 		newest = sha256.Sum256(entry)
+	}
+	if held.Count() >= s.maxDecisions {
+		return installation, held, newest, fmt.Errorf("%w: it holds %d entries", ErrRecordFull, held.Count())
 	}
 	return installation, held, newest, nil
 }

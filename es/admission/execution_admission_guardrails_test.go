@@ -8958,6 +8958,7 @@ builtin.copy 3
 builtin.delete 1
 builtin.len 34
 builtin.make 12
+builtin.max 2
 bytes:bytes.NewReader 1
 context:context.WithoutCancel 1
 crypto/rand:crypto/rand.Read 1
@@ -9084,6 +9085,7 @@ builtin.copy 3
 builtin.delete 1
 builtin.len 57
 builtin.make 14
+builtin.max 2
 bytes:bytes.Equal 1
 bytes:bytes.NewReader 1
 bytes:bytes.Split 1

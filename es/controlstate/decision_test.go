@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -44,6 +45,15 @@ func refused(code string) Decision {
 		Answer: &DecisionAnswer{Status: 403, Code: code, Message: "artifact is revoked"},
 		Caller: "spiffe://example.org/agent/caller",
 	}
+}
+
+// stopped is what became of the admitted run id: ES did not start it, or Nomad
+// did not confirm it.
+func stopped(id, outcome string) Decision {
+	decision := admitted(id)
+	decision.Outcome, decision.Stage = outcome, "stage"
+	decision.Answer = &DecisionAnswer{Status: 503, Code: "code", Message: "message"}
+	return decision
 }
 
 // of is decision about a request of caller.
@@ -689,6 +699,63 @@ func TestAFullRecordTakesNoEntryUntilItIsTrimmed(t *testing.T) {
 	}
 }
 
+// What became of a run whose admit took the last places is stored all the same,
+// at the end of the chain, and counts. The record then takes no other entry
+// until a trim has made room for one.
+func TestAFullRecordTakesWhatBecameOfAnAdmittedRun(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	open := func() *sqliteStore {
+		store := openAt(t, dir).(*sqliteStore)
+		store.maxDecisions = 3
+		return store
+	}
+	store := open()
+	requireFull := func(entries string) {
+		t.Helper()
+		full := "the record of admission decisions is full: it holds " + entries + " entries"
+		for _, decision := range []Decision{refused("code"), admitted("run-0000000000000009")} {
+			if _, _, err := store.AppendDecision(ctx, decision); !errors.Is(err, ErrRecordFull) || err.Error() != full {
+				t.Fatalf("a decision for a full record: %v", err)
+			}
+		}
+		if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrRecordFull) || err.Error() != full {
+			t.Fatalf("a check of a full record: %v", err)
+		}
+	}
+	appendTo(t, store, refused("code"))
+	appendTo(t, store, admitted("run-0000000000000001"))
+	appendTo(t, store, admitted("run-0000000000000002"))
+	requireFull("3")
+	for i, outcome := range []string{DecisionRefuse, DecisionUnknown} {
+		_, room, err := store.AppendDecision(ctx, stopped(fmt.Sprintf("run-000000000000000%d", i+1), outcome))
+		if want := -1 - int64(i); err != nil || room.Record != want {
+			t.Fatalf("what became of run %d: room %+v, %v, want %d", i+1, room, err, want)
+		}
+		requireFull(strconv.Itoa(4 + i))
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store = open()
+	requireFull("5")
+	entries := decisionsOf(t, store, 0) // checks the chain
+	if got := sequencesOf(entries); got != "1 2 3 4 5" {
+		t.Fatalf("the record holds the entries %q", got)
+	}
+	if _, err := store.TrimDecisions(ctx, 2, entries[1].Hash); err != nil {
+		t.Fatal(err)
+	}
+	requireFull("3")
+	if _, err := store.TrimDecisions(ctx, 3, entries[2].Hash); err != nil {
+		t.Fatal(err)
+	}
+	if next := appendTo(t, store, refused("code")); next.Sequence != 6 {
+		t.Fatalf("the entry after the trim is %d", next.Sequence)
+	}
+}
+
 // A caller that has used its room is refused, and the others are not, until a
 // trim removes entries of that caller. What became of an admitted run is
 // stored all the same, and counts.
@@ -733,9 +800,7 @@ func TestACallerWithoutRoomIsRefusedAndTheOthersAreNot(t *testing.T) {
 	// ES could not stage one of the admitted runs, and Nomad did not confirm
 	// the other.
 	for i, outcome := range []string{DecisionRefuse, DecisionUnknown} {
-		stopped := of(a, admitted(fmt.Sprintf("run-000000000000000%d", i+1)))
-		stopped.Outcome, stopped.Stage, stopped.Answer = outcome, "stage", &DecisionAnswer{Status: 503, Code: "code", Message: "message"}
-		requireRoom(stopped, 0)
+		requireRoom(of(a, stopped(fmt.Sprintf("run-000000000000000%d", i+1), outcome)), -1-int64(i))
 	}
 	requireRefused("5")
 	// The message of b's refusal looks like the caller field of an entry of a.
@@ -837,6 +902,24 @@ CREATE TRIGGER removal INSTEAD OF DELETE ON es_decision BEGIN DELETE FROM kept W
 	}
 	if held, err := store.DecisionRange(ctx); err != nil || held.Count() != 4 {
 		t.Fatalf("the record has the range %+v, %v, want 4 entries", held, err)
+	}
+}
+
+// Only a full record is passed over for what became of an admitted run: when ES
+// cannot read what the entry follows, it stores nothing.
+func TestWhatBecameOfARunIsNotStoredWithoutTheInstallation(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir).(*sqliteStore)
+	if _, err := store.conn.ExecContext(ctx, `ALTER TABLE es_installation RENAME TO gone`); err != nil {
+		t.Fatal(err)
+	}
+	if stored, _, err := store.AppendDecision(ctx, stopped("run-0000000000000001", DecisionRefuse)); err == nil {
+		t.Fatalf("ES stored %s", stored.Entry)
+	}
+	if held, err := store.DecisionRange(ctx); err != nil || held.Count() != 0 {
+		t.Fatalf("the record has the range %+v, %v, want no entry", held, err)
 	}
 }
 

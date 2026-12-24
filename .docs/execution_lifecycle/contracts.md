@@ -1245,7 +1245,7 @@ one record can then have entries of more than one.
   record alone. Once a caller has room for fewer than 10,000 more, ES says in its
   log, every 1,000 entries of that caller, which caller it is and how much room it
   has left. The second entry of an admitted run counts, but is stored even when
-  its caller has no room left.
+  its caller, or the whole record, has no room left.
 - No request makes an entry too long. Of what a caller or a publisher chooses, an
   entry holds only digests and a trace ID, which have a fixed length, and for each
   artifact a type of at most 128 characters. It also holds SPIFFE IDs: the owner's

@@ -96,7 +96,7 @@ var decisionRecordContract = []string{
 		"Once it has room for fewer than 100,000 more, ES says in its log, every 1,000 entries, how much room is left.",
 	"- At most 100,000 of them are of one caller, so that no caller can fill the record alone. " +
 		"Once a caller has room for fewer than 10,000 more, ES says in its log, every 1,000 entries of that caller, which caller it is and how much room it has left. " +
-		"The second entry of an admitted run counts, but is stored even when its caller has no room left.",
+		"The second entry of an admitted run counts, but is stored even when its caller, or the whole record, has no room left.",
 	"- No request makes an entry too long. " +
 		"Of what a caller or a publisher chooses, an entry holds only digests and a trace ID, which have a fixed length, and for each artifact a type of at most 128 characters. " +
 		"It also holds SPIFFE IDs: the owner's SPIRE registrations choose those, and must keep to the 2,048 bytes that the SPIFFE standard allows, because ES does not check that.",

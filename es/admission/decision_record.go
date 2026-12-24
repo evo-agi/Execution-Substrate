@@ -258,10 +258,10 @@ func (d *decision) write(ctx context.Context, entry controlstate.Decision) bool 
 	}
 	log.Printf("es decision: entry %d, %s: %s, %s, trace %s", stored.Sequence, controlstate.DigestText(stored.Hash), entry.Operation, entry.Outcome, entry.Request.TraceID)
 	if room.Record < decisionRoomWarning && room.Record%decisionRoomStep == 0 {
-		log.Printf("es decision: the record has room for %d more entries, and without room ES admits nothing: copy the oldest entries elsewhere and remove them with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")", room.Record)
+		log.Printf("es decision: the record has room for %d more entries, and without room ES admits nothing: copy the oldest entries elsewhere and remove them with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")", max(room.Record, 0))
 	}
 	if room.Caller < callerRoomWarning && room.Caller%decisionRoomStep == 0 {
-		log.Printf("es decision: the record has room for %d more entries of the caller %s, and without room ES refuses that caller: check why it sends so many requests, and trim the record with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")", room.Caller, entry.Caller)
+		log.Printf("es decision: the record has room for %d more entries of the caller %s, and without room ES refuses that caller: check why it sends so many requests, and trim the record with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")", max(room.Caller, 0), entry.Caller)
 	}
 	return true
 }
