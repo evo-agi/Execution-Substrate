@@ -455,6 +455,10 @@ changes only a single-segment `operator` entry, which it turns into
   caller that sends its whole request at once gets ES's answer before the
   write timeout closes the connection (`.docs/system_overview/contracts.md`,
   section 8)
+- a Submit as a whole also ends at four fifths of `http.write_timeout_seconds`
+  after its headers, its wait for Nomad included
+  (`.docs/execution_lifecycle/contracts.md`, section 6), so a disk or a Nomad
+  that needs longer needs a longer write timeout
 - when submit is configured, `dependencies.execution_governance.timeout_seconds`
   plus `nomad.timeout_seconds` must be at most 60: a Submit judges its
   artifacts under a second trust read immediately before it sends the job to
@@ -1387,7 +1391,10 @@ The repo-owned host-local hardening command for that landed ARS de-root step is
 `scripts/remote_alpha_harden_ars_service.sh`. It must be run as root,
 typically through `sudo`, because the live Alpha posture keeps ARS config, the
 current source TLS material, and ARS writable state root-owned before the slice
-is applied and `ds` must still not rely on passwordless sudo for this path.
+is applied and `ds` must still not rely on passwordless sudo for this path. It
+rewrites `ars.json` under the user identity helper's lock
+(`.docs/system_overview/remote_supported_host_alpha.md`, "Applying, rollback
+and evidence").
 
 That hardening command must reconfigure only `ars.service` to run as dedicated
 `ars:ars`, must preserve the current ARS loopback-only listener posture, must
@@ -1484,7 +1491,10 @@ The repo-owned host-local hardening command for that EGS de-root step is
 typically through `sudo`, because the live Alpha posture keeps EGS config, the
 current source TLS material, and the inline signer material in that config
 root-owned before the slice is applied and `ds` must still not rely on
-passwordless sudo for this path.
+passwordless sudo for this path. It rewrites `egs.json` under the user
+identity helper's lock
+(`.docs/system_overview/remote_supported_host_alpha.md`, "Applying, rollback
+and evidence").
 
 Because the current shared `/etc/execution-substrate/tls` directory remains
 narrowed for the landed AGS seal at `root:ags`, this EGS de-root step must not
@@ -1727,6 +1737,9 @@ The required operator-staged flow for this slice is:
    `/etc/execution-substrate/es-tls`, the files beneath that dedicated TLS
    directory, and the configured summary path.
 5. Run the staged wrapper without `--check-only` only after those gates pass.
+   That run rewrites `es.json` under the user identity helper's lock
+   (`.docs/system_overview/remote_supported_host_alpha.md`, "Applying,
+   rollback and evidence").
 6. Preserve the apply summary, backup path, rollback notes, live
    `es.service` identity, and post-apply `/health` plus
    `GET /v1/executions:contract` status as the bounded post-apply evidence
@@ -1762,6 +1775,9 @@ Those local artifacts are hardening evidence/provenance only. They are not a
 new governed proof, they do not authorize a wider ES prep slice, and they do
 not change the host-local apply summary contract under
 `/var/tmp/execution-substrate-remote-alpha/es-config-tls-prep-summary.json`.
+The wrapper saves `es-config-tls-apply-summary.json` only when this run's apply
+wrote it, and with `--apply` first removes an earlier run's from the output
+folder.
 
 The required first step before any live apply is:
 
@@ -1807,6 +1823,8 @@ accept `REMOTE_ALPHA_SERVICE_NAME`, `REMOTE_ALPHA_PREP_USER`,
 helper must fail fast instead of silently retargeting the slice away from the
 repo-owned ES posture. Only `--summary-path` and `REMOTE_ALPHA_SUMMARY_PATH`
 may vary for output placement.
+The repo-side staging wrapper must refuse the same seven `REMOTE_ALPHA_*`
+variables before it stages anything, with the same message and exit status.
 
 The ES-readable ownership model for this prep slice is:
 
@@ -2048,7 +2066,9 @@ stages through `--ssh-target`, root writes the summary instead to
 `--remote-summary-path` names another file. The SSH user makes that folder
 `0700`, and root writes the summary as mode `0644` whatever its umask, so
 the SSH user can fetch it (section "Remote ES Binary Deployment Surface" of
-`.docs/system_overview/remote_supported_host_alpha.md`).
+`.docs/system_overview/remote_supported_host_alpha.md`). The wrapper saves
+`es-binary-deployment-apply-summary.json` only when this run's apply wrote
+it, and with `--apply` first removes an earlier run's from the output folder.
 
 Check-only must not create that file; instead it must emit stdout JSON in the
 same schema family with `mode.name=check_only`, `mode.non_mutating=true`,
@@ -2065,8 +2085,11 @@ accepted live `es.service` identity for the current host slice, and validate
 probes `/health` until ES answers it as ready (HTTP 200 with
 `"status": "healthy"` and `"ready": true`), with no try starting more than
 60 seconds after the first, before it probes the contract; an ES not ready
-in time, or one it can no longer probe, is a blocker. Historical earlier
-apply evidence may still show `root(default)` because that slice ran before
+in time, or one it can no longer probe, is a blocker. So is an `es.service`
+whose main process does not run the payload's `es`. When both binaries are
+already the payload's, apply installs nothing, makes no backup and restarts
+nothing, but makes the same checks. Historical earlier apply evidence may
+still show `root(default)` because that slice ran before
 service-user migration; current post-migration apply evidence must preserve
 `User=es`, `Group=es`, `UMask=0027` instead of treating it as drift. This is
 a bounded binary deployment record only; it is not governed proof, not
@@ -2159,7 +2182,10 @@ by default, creates backup plus rollback evidence before any mutation, applies
 only the minimum Vault service-account or drop-in or path-owner changes needed
 for Vault, and then runs honest post-apply Vault `/v1/sys/health` or
 equivalent local health, ES `/health`, and ES `GET /v1/executions:contract`
-checks. Lowest-cost governed execution smoke must run only when the operator
+checks. The URL of that Vault check, from `--vault-health-url` or from the
+Vault config, must be a plain `http` or `https` URL with no user name; any
+other is the blocker `vault_health_url`, before anything changes. Lowest-cost
+governed execution smoke must run only when the operator
 supplies the documented smoke profile plus command; otherwise the apply summary
 must record that smoke as `skipped`, not passed. This helper must preserve
 workload-side Vault JWT login through `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, must

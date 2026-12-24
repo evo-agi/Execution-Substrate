@@ -111,7 +111,8 @@ func TestRemoteAlphaOutputDirRootHelpersRefusePlantedOutputFolder(t *testing.T) 
 			run: func(t *testing.T, fakeBin, outputPath string) (string, error) {
 				return runRemoteAlphaOutputDirMain(t, fakeBin,
 					"scripts/internal/remote_alpha_harden_ars_service.sh",
-					"remote_alpha_ars_hardening_main", nil,
+					"remote_alpha_ars_hardening_main",
+					[]string{"remote_alpha_ars_hardening_expected_user_identity_lock_path=" + filepath.Join(t.TempDir(), "user-identity.lock")},
 					"--summary-path", outputPath)
 			},
 		},
@@ -120,7 +121,8 @@ func TestRemoteAlphaOutputDirRootHelpersRefusePlantedOutputFolder(t *testing.T) 
 			run: func(t *testing.T, fakeBin, outputPath string) (string, error) {
 				return runRemoteAlphaOutputDirMain(t, fakeBin,
 					"scripts/internal/remote_alpha_harden_egs_service.sh",
-					"remote_alpha_egs_hardening_main", nil,
+					"remote_alpha_egs_hardening_main",
+					[]string{"remote_alpha_egs_hardening_expected_user_identity_lock_path=" + filepath.Join(t.TempDir(), "user-identity.lock")},
 					"--summary-path", outputPath)
 			},
 		},

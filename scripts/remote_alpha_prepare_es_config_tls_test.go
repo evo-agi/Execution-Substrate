@@ -126,7 +126,7 @@ exit 2
 	writeExecutable(t, dir, "chown", esConfigTLSPrepMutationScript("chown", ""))
 	writeExecutable(t, dir, "chmod", esConfigTLSPrepMutationScript("chmod", ""))
 	writeExecutable(t, dir, "systemctl", fmt.Sprintf(`#!/bin/sh
-case "$1" in
+`+serviceConfigLockHeldAtRestart(esConfigPath)+`case "$1" in
   restart)
     if [ "${REMOTE_ALPHA_TEST_FORBID_MUTATIONS:-false}" = "true" ]; then
       echo "systemctl restart should not be called in check-only mode" >&2
@@ -197,7 +197,7 @@ esac
 exit 1
 `, esBinaryPath, esBinaryPath, esConfigPath, esUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsBinaryPath, egsConfigPath))
 	writeExecutable(t, dir, "curl", `#!/bin/bash
-url=""
+`+serviceConfigCurlTimeLimits+`url=""
 wformat=""
 prev=""
 for arg in "$@"; do
@@ -259,9 +259,10 @@ func esConfigTLSPrepExpectedSliceShell(binaryPath, configPath, healthcheckEnvPat
 remote_alpha_es_config_tls_prep_expected_binary_path=%q
 remote_alpha_es_config_tls_prep_expected_config_path=%q
 remote_alpha_es_config_tls_prep_expected_healthcheck_env_path=%q
+remote_alpha_es_config_tls_prep_expected_user_identity_lock_path=%q
 remote_alpha_es_config_tls_prep_expected_service_unit_path=%q
 remote_alpha_es_config_tls_prep_expected_tls_dir=%q
-`, binaryPath, configPath, healthcheckEnvPath, unitPath, tlsDir)
+`, binaryPath, configPath, healthcheckEnvPath, serviceConfigLockPath(configPath), unitPath, tlsDir)
 }
 
 func slicesContain(values []string, want string) bool {
@@ -275,7 +276,30 @@ func slicesContain(values []string, want string) bool {
 
 func TestRemoteAlphaESConfigTLSPrepPassWritesSummaryAndRewritesConfig(t *testing.T) {
 	t.Parallel()
+	runESConfigTLSPrep(t, "")
+}
 
+// The wrapper on another machine fetches whatever is at the path that the
+// tool names last on stdout, so the tool must not name a summary that it
+// could not write.
+func TestRemoteAlphaESConfigTLSPrepDoesNotNameASummaryItCannotWrite(t *testing.T) {
+	t.Parallel()
+	runESConfigTLSPrepWith(t, "", true)
+}
+
+// runESConfigTLSPrep runs the whole tool and checks what it writes. With silentURL,
+// the service at that URL accepts the call and never answers: then it checks
+// only that the tool ends and lets go of the lock.
+func runESConfigTLSPrep(t *testing.T, silentURL string) {
+	t.Helper()
+	runESConfigTLSPrepWith(t, silentURL, false)
+}
+
+// runESConfigTLSPrepWith is runESConfigTLSPrep, and with summaryIsFolder a
+// folder stands where the tool writes its summary: then it checks only that
+// the tool fails and names no summary.
+func runESConfigTLSPrepWith(t *testing.T, silentURL string, summaryIsFolder bool) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -491,9 +515,19 @@ ExecStart=%s -config %s
 
 	setupFakeESConfigTLSPrepCommands(t, fakeBin, unitPath, esConfigPath, esBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsConfigPath, "es", "ds adm wheel", ownerships)
 
-	output, err := runSourcedESConfigTLSPrepHelper(t, envWithPath(fakeBin,
+	call := "remote_alpha_es_config_tls_prep_main"
+	if summaryIsFolder {
+		if err := os.Mkdir(summaryPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if silentURL != "" || summaryIsFolder {
+		call += " | sed 's/^/stdout: /'"
+	}
+	output, err := runSourcedESConfigTLSPrepHelper(t, envWithPath(fakeBin, append(serviceConfigSilentService(t, silentURL),
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
+
 		"REMOTE_ALPHA_TEST_BACKUP_ROOT="+backupRoot,
 		"REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH="+backupSentinelPath,
 		"REMOTE_ALPHA_TEST_BACKUP_PATH_FILE="+backupPathFile,
@@ -502,13 +536,28 @@ ExecStart=%s -config %s
 		// The helper compares its copies of the config in its temporary
 		// folder; the wrapper below writes down their modes first.
 		"COMPARED_PATH="+comparedPath,
-	), esConfigTLSPrepExpectedSliceShell(esBinaryPath, esConfigPath, healthcheckEnvPath, unitPath, dedicatedTLSDir)+`
+	)...), esConfigTLSPrepExpectedSliceShell(esBinaryPath, esConfigPath, healthcheckEnvPath, unitPath, dedicatedTLSDir)+`
 eval "original_$(declare -f remote_alpha_es_config_tls_prep_config_rewrite_scope_meta)"
 remote_alpha_es_config_tls_prep_config_rewrite_scope_meta() {
   ls -ld -- "$1" "$2" >>"${COMPARED_PATH}"
   original_remote_alpha_es_config_tls_prep_config_rewrite_scope_meta "$@"
 }
-remote_alpha_es_config_tls_prep_main`)
+`+call)
+	if summaryIsFolder {
+		if err == nil || !strings.Contains(string(output), "Is a directory") || strings.Contains(string(output), "stdout: "+summaryPath) {
+			t.Fatalf("the tool returned %v with a folder at its summary's path, want a failure that says so and names no summary:\n%s", err, output)
+		}
+		return
+	}
+	if silentURL != "" {
+		requireServiceConfigToolEndedAfterASilentService(t, serviceConfigLockPath(esConfigPath), summaryPath, output, err)
+		// The wrapper for another machine fetches a summary only when stdout
+		// names it, after failed checks too.
+		if !strings.Contains(string(output), "stdout: "+summaryPath+"\n") {
+			t.Errorf("stdout does not name the summary that the tool wrote:\n%s", output)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatalf("ES config/TLS prep helper failed: %v\n%s", err, output)
 	}
