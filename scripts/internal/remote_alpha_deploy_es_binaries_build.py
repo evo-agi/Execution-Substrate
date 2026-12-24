@@ -11,7 +11,7 @@ of the named commit, which must be this clone's HEAD with its tracked files
 unchanged, with go1.26.12, in the hermetic build of the build inputs block
 below: a new build root with a new clone of the commit and new Go folders,
 modules only as the commit's go.sum pins them, and the outside inputs
-judged first. That block is the AGS upgrade's and the ES upgrade's, word
+judged first. That block is the service upgrade's and the ES upgrade's, word
 for word. Each binary's own Go build info must name its package and the
 commit as a clean build, with exactly the build settings of the go build
 info block. It writes the binaries and build-provenance.json into the new
@@ -82,7 +82,7 @@ def valid_commit(commit):
 # --- go build info ---
 # Go build info, read from a binary without running it: the Go version, the
 # main package and the build settings, as `go version -m` prints them. The
-# AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py), the ES upgrade
+# service upgrade (scripts/internal/remote_alpha_upgrade_service.py), the ES upgrade
 # (scripts/internal/remote_alpha_upgrade_es.py) and the ES binary deployment's
 # build (scripts/internal/remote_alpha_deploy_es_binaries_build.py) carry this
 # block word for word, and a test holds them together. It raises the
@@ -285,7 +285,7 @@ def build_settings_problem(blob, what):
 # the binaries (files) come from the clone too, each read once and compared
 # with the commit's tree by its git blob hash and mode before the clone's
 # last comparison, so they are the commit's by construction and never the
-# caller's worktree copies. The AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py),
+# caller's worktree copies. The service upgrade (scripts/internal/remote_alpha_upgrade_service.py),
 # the ES upgrade (scripts/internal/remote_alpha_upgrade_es.py) and the ES
 # binary deployment's build
 # (scripts/internal/remote_alpha_deploy_es_binaries_build.py) carry this

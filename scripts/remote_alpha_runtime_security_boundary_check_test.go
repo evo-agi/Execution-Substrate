@@ -333,10 +333,16 @@ exit 1
 	}
 
 	for _, name := range []string{"ssh", "chown", "chmod", "rm", "tar", "install", "mv"} {
+		ownFolder := ""
+		if name == "rm" {
+			// The checker removes one thing: its own temporary folder.
+			ownFolder = `case "$#:$1 $2 $3" in "3:-rf -- "*/tmp.*) exec /bin/rm "$@" ;; esac`
+		}
 		writeExecutable(t, dir, name, fmt.Sprintf(`#!/bin/sh
+%s
 printf '%%s\n' %q >> %q
 exit 97
-`, name, mutationLogPath))
+`, ownFolder, name, mutationLogPath))
 	}
 }
 
@@ -1269,7 +1275,7 @@ func newRuntimeSecurityBoundaryFakeHost(t *testing.T) runtimeSecurityBoundaryFak
 }
 func (h runtimeSecurityBoundaryFakeHost) binWithout(t *testing.T, omit ...string) string {
 	dir := t.TempDir()
-	links := map[string]string{"systemctl": h.target, "spire-server": h.target, "pro": h.target, "lsmod": h.target, "modinfo": h.target, "modprobe": h.target, "uname": h.target, "docker": h.target, "ps": h.target, "dnf": h.target, "yum": h.target, "python3": h.pythonPath, "sed": h.sedPath, "cat": "/bin/cat"}
+	links := map[string]string{"systemctl": h.target, "spire-server": h.target, "pro": h.target, "lsmod": h.target, "modinfo": h.target, "modprobe": h.target, "uname": h.target, "docker": h.target, "ps": h.target, "dnf": h.target, "yum": h.target, "python3": h.pythonPath, "sed": h.sedPath, "cat": "/bin/cat", "rm": "/bin/rm", "mktemp": "/usr/bin/mktemp"}
 	for _, name := range omit {
 		delete(links, name)
 	}
