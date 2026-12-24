@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -574,4 +575,88 @@ func TestOperationalCustodyRefusesAnotherDatabaseFile(t *testing.T) {
 			t.Fatal("the custody took another file for its database file")
 		}
 	}
+}
+
+// swapAtAsk swaps the database file when somebody asks the context something
+// for the nth time.
+type swapAtAsk struct {
+	context.Context
+	left *atomic.Int64
+	swap func()
+}
+
+func (c swapAtAsk) asked() {
+	if c.left.Add(-1) == 0 {
+		c.swap()
+	}
+}
+
+func (c swapAtAsk) Done() <-chan struct{} { c.asked(); return c.Context.Done() }
+func (c swapAtAsk) Err() error            { c.asked(); return c.Context.Err() }
+
+// The custody must know the file that SQLite has open, not one that took its
+// name in the meantime. So a swap at any moment of the opening ends in a
+// refusal, or in a custody that works on the file with the name.
+func TestOperationalCustodyRefusesADatabaseFileSwappedWhileItOpens(t *testing.T) {
+	f := newUncommissionedOperationalStoreFixture(t, fixtureReplayRoot(t))
+	read := func() []byte {
+		t.Helper()
+		if err := f.c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(f.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	first := read()
+	var err error
+	if f.c, err = OpenProvisionedOperationalCustody(context.Background(), f.root); err != nil {
+		t.Fatal(err)
+	}
+	// Only the second file holds an admission, which tells the two apart.
+	if _, err := f.c.CommissionOperationalAdmission(context.Background(), operationalStoreFixtureInstallation, operationalStoreFixtureEpoch,
+		operationalStoreFixtureDigest, operationalStoreFixtureFloor); err != nil {
+		t.Fatal(err)
+	}
+	second := read()
+	other := filepath.Join(t.TempDir(), "other.sqlite3")
+	put := func(path string, raw []byte) {
+		t.Helper()
+		if err := errors.Join(os.RemoveAll(path), os.WriteFile(path, raw, 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused := 0
+	for ask := int64(1); ; ask++ {
+		put(f.path, first)
+		put(other, second)
+		swapped, left := false, new(atomic.Int64)
+		left.Store(ask)
+		c, err := OpenProvisionedOperationalCustody(swapAtAsk{context.Background(), left, func() {
+			swapped = os.Rename(other, f.path) == nil
+		}}, f.root)
+		if err != nil {
+			if !swapped {
+				t.Fatalf("refused without a swap at question %d: %v", ask, err)
+			}
+			refused++
+			continue
+		}
+		token, ok := c.base.store.operationalAdmissionHint(context.Background())
+		if closeErr := c.Close(); closeErr != nil || !ok {
+			t.Fatalf("question %d: %v %v", ask, ok, closeErr)
+		}
+		if token.Valid() != swapped {
+			t.Fatalf("after a swap at question %d the custody works on a file that has lost its name", ask)
+		}
+		if !swapped {
+			break
+		}
+	}
+	if refused < 10 {
+		t.Fatalf("only %d swaps were refused", refused)
+	}
+	t.Logf("%d swaps refused", refused)
 }
