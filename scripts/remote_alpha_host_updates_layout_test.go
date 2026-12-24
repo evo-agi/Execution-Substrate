@@ -286,9 +286,9 @@ func TestHostUpdatesRefusesAnotherLayout(t *testing.T) {
 			return "nomad.service starts no program, not " + nomadProgram
 		},
 		"the unit has more settings": unit("DropInPaths", "/srv/more.conf /srv/time.conf", settings+"/srv/more.conf /srv/time.conf"),
-		// As systemd prints names with a space or a backslash.
-		"the unit has settings with odd names": unit("DropInPaths", `"/srv/my time.conf" /srv/more.conf "/srv/it's.conf" "/srv/a\\x2db.conf"`,
-			settings+`/srv/my time.conf /srv/more.conf /srv/it's.conf /srv/a\x2db.conf`),
+		// As systemd prints them.
+		"the unit has settings with odd names": unit("DropInPaths", `"/srv/my time.conf" /srv/more.conf "/srv/it's.conf" "/srv/a\\x2db.conf" "/srv/\"\$c\`+"`"+`.conf" "/srv/d\te\001\\n.conf"`,
+			settings+`/srv/my time.conf /srv/more.conf /srv/it's.conf /srv/a\x2db.conf /srv/"$c`+"`"+`.conf '/srv/d\te\x01\\n.conf'`),
 		"the unit has settings that systemd has read": func(h *host) string {
 			unread("/run/systemd/system/nomad.service.d")(h)
 			return unit("DropInPaths", "/run/systemd/system/nomad.service.d/more.conf", settings+"/run/systemd/system/nomad.service.d/more.conf")(h)

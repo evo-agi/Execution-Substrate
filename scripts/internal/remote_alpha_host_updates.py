@@ -456,8 +456,12 @@ def unit_settings(name, folders):
 
 def listed(answer):
     """The paths in a list that systemctl show prints. It puts one with a space
-    or another odd character in quotes, and a backslash before some of these."""
-    return [re.sub(r"\\(.)", r"\1", quoted) or plain for quoted, plain in re.findall(r'"((?:[^"\\]|\\.)*)"|(\S+)', answer)]
+    or another odd character in quotes, with escapes as in C, and also a
+    backslash before a dollar sign and a backquote."""
+    def meant(escape):
+        return escape[1] if escape[1] in "$`" else escape[0].encode().decode("unicode_escape")
+
+    return [re.sub(r"\\([0-7]{3}|.)", meant, quoted) or plain for quoted, plain in re.findall(r'"((?:[^"\\]|\\.)*)"|(\S+)', answer)]
 
 
 def unit_problems(folders):
