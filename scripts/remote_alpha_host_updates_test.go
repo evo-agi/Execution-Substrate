@@ -2376,6 +2376,8 @@ func TestHostUpdatesCheck(t *testing.T) {
 			"attention  the daily security updates are off: apt-daily-upgrade.timer is not active", false},
 		{"Docker waits for the window", func(h *updatesHost) { h.replaced("docker", "10", replacedLibrary, "/usr/bin/dockerd") },
 			"ok         docker runs files that an update replaced (/usr/lib/x86_64-linux-gnu/libc.so.6); the next window restarts it", true},
+		{"Nomad waits for the window", func(h *updatesHost) { h.replaced("nomad", "10", replacedLibrary, nomadProgram) },
+			"ok         nomad runs files that an update replaced (/usr/lib/x86_64-linux-gnu/libc.so.6); the next window restarts it", true},
 		{"ES waits for the window", func(h *updatesHost) { h.replaced("es", "10", replacedLibrary, "/usr/local/lib/es") },
 			"ok         es runs files that an update replaced (/usr/lib/x86_64-linux-gnu/libc.so.6); the next window restarts it", true},
 		{"Vault needs a restart", func(h *updatesHost) { h.replaced("vault", "10", currentMaps, "/usr/bin/vault (deleted)") },
@@ -2436,8 +2438,8 @@ func TestHostUpdatesCheck(t *testing.T) {
 			if attention := strings.Count(output, "attention  "); attention > 1 || (attention == 0) != test.good {
 				t.Fatalf("%d lines ask for attention: %s", attention, output)
 			}
-			if strings.Contains(output, someoneReplacedNomad) && strings.Contains(output, "the next window restarts it") {
-				t.Fatalf("check promises a restart that the window refuses: %s", output)
+			if strings.Contains(output, someoneReplacedNomad) && (strings.Contains(output, "the next window restarts it") || strings.Contains(output, "ok         Nomad ")) {
+				t.Fatalf("check calls a Nomad well that the window refuses: %s", output)
 			}
 			for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
 				if !strings.HasPrefix(line, "ok         ") && !strings.HasPrefix(line, "attention  ") {
