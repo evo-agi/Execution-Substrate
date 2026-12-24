@@ -3746,6 +3746,10 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"must not define a second persistence phase enum or independent phase algebra",
 		"The private port expresses reliable-submit durable semantics only",
 		"establish-or-load by `ClaimID`, load by `ClaimID`, and compare-and-swap by expected revision",
+		"The same port also carries fresh load, replay-key verification and state transition, seal-use reservation and permit consumption, progress establishment and compare-and-swap",
+		"operational expiry key usability, unverifiable counts and candidate paging, and the replay-object allocation turn",
+		"what the caller learns when a commit outcome is unknown",
+		"SQLite remains the only implementation of this port",
 		"Backup is not part of the common port",
 		"Pure-Model Phase Versus Provider-Effect Facts",
 		"Provider-effect intent is an orthogonal durable fact",
@@ -4088,7 +4092,8 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"later valid distinct mutation may proceed through normal revision and phase rules",
 		"no background rewrite, state deletion, or fabricated replay result is authorized",
 		"unsupported future schema versions fail closed",
-		"claimStore` port remains establish/load/CAS",
+		"The private `claimStore` port carries claim establishment, load and compare-and-swap together with fresh load, replay-key use, progress writes, operational admission, the operational writer turn, operational expiry and replay-object allocation",
+		"SQLite remains the only implementation",
 		"No PostgreSQL-specific type",
 		"The current source repair updates the durable record and codec",
 		"The durable service derives and compares operation descriptors",
@@ -4223,6 +4228,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"global ES configuration, state-path startup wiring",
 		"completed latest-operation source repair preserves the private",
 		"establish/load/CAS `claimStore` port shape",
+		"This port refactoring extends that same port over the custody, admission, handoff, expiry and progress operations listed in section 5",
 		"Later reliable-submit gates remain",
 		"runtime consumption and original-key availability for the now-unwired private v1 binding",
 		"state/store lifecycle and configuration",
@@ -4575,9 +4581,9 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 	storeSource := mustRead(t, "es/admission/internal/reliablesubmit/store.go")
 	claimStoreInterface := docSection(t, storeSource, "type claimStore interface {", "type establishClaimCommand struct {")
 	assertContainsAll(t, "current claimStore port remains establish load CAS", claimStoreInterface,
-		"establishClaim(context.Context, establishClaimCommand)",
-		"loadClaim(context.Context, loadClaimQuery)",
-		"compareAndSwapClaim(context.Context, compareAndSwapClaimCommand)",
+		"establishClaim(ctx context.Context, cmd establishClaimCommand)",
+		"loadClaim(ctx context.Context, query loadClaimQuery)",
+		"compareAndSwapClaim(ctx context.Context, cmd compareAndSwapClaimCommand)",
 	)
 	assertContainsNone(t, "current claimStore port has no backend-specific replay widening", claimStoreInterface,
 		"SQLite",
@@ -4591,7 +4597,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("glob reliable-submit package files: %v", err)
 	}
-	if got, want := len(reliableSubmitFiles), 43; got != want {
+	if got, want := len(reliableSubmitFiles), 47; got != want {
 		t.Fatalf("reliable-submit package inventory has %d files: %v", got, reliableSubmitFiles)
 	}
 	assertContainsAll(t, "reliable-submit package current file set", strings.Join(reliableSubmitFiles, " "),
@@ -4620,6 +4626,10 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"es/admission/internal/reliablesubmit/sqlite_store_test.go",
 		"es/admission/internal/reliablesubmit/sqlite_physical_test.go",
 		"es/admission/internal/reliablesubmit/replay_custody_file.go",
+		"es/admission/internal/reliablesubmit/sqlite_replay_allocation.go",
+		"es/admission/internal/reliablesubmit/sqlite_operational_admission.go",
+		"es/admission/internal/reliablesubmit/sqlite_operational_turn.go",
+		"es/admission/internal/reliablesubmit/sqlite_operational_retention.go",
 		"es/admission/internal/reliablesubmit/replay_custody_file_test.go",
 		"es/admission/internal/reliablesubmit/replay_object_folder_guard_test.go",
 		"es/admission/internal/reliablesubmit/replay_custody_format.go",
@@ -12716,6 +12726,7 @@ func TestRemoteSupportedHostAlphaESConfigTLSPrepSliceIsDocumented(t *testing.T) 
 		"Remote ES Config/TLS Ownership Prep Slice",
 		"`Bounded slice rule`: this slice prepares only ES-readable config/TLS ownership for a later non-root ES step.",
 		"`Temporary compatibility edge`: at that earlier step, the live `es.service` user/group remained `root(default)` while the ES config file and dedicated ES TLS directory were prepared under `root:es` readability for a later de-root slice.",
+		"Those archived records are no proof that a given host is ready and give no permission to change a host.",
 		"The config/TLS, binary-deployment, and writable-state subsections below still describe earlier bounded slices whose own apply summaries intentionally record `root(default)` at those earlier steps.",
 		"preserving the current direct HTTPS/mTLS ES `/health` and `GET /v1/executions:contract` path",
 		"preserving the current SPIRE selector posture, SPIRE socket traversal, and Vault/runtime-helper semantics",
@@ -15773,7 +15784,7 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 			"`storage.root_dir` and `storage.index_file` must be absolute and written in normal form, as Python's `os.path.normpath` writes it",
 			"because ARS opens both exactly as written while the mounts it gets use the normal form",
 			"creates a file in every directory under the storage root and finds it again by listing that directory",
-			"The check needs `/bin/sh` with `mktemp`, `xargs`, `rm`, `cat`, `chmod` and `mv` in the image",
+			"The check needs `/bin/sh` with `mktemp`, `flock`, `xargs`, `rm`, `wc`, `tr`, `cat`, `chmod` and `mv` in the image, which the generated image's Alpine BusyBox provides.",
 			"starts no process per directory, because ARS's blob layout `sha256/xx/yy/<digest>` grows to 65,794 directories with the root",
 			"`TestARSStorageCheckScalesToARSFullFanOut` pins that cost by structure, not by time: it counts the processes the check starts at that size",
 			"and requires fewer than one per 32 directories",
@@ -15945,9 +15956,10 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		"- **2026-12-17:** each submit asks EGS for the list once more right before it hands its run to Nomad, so a revocation served while a submit is under way stops that submit; a submit that the old EGS answered can still reach Nomad for up to two minutes, so step 5 starts two minutes after step 3 (Duet's wave-4 report on revocations in flight, backlog SEC1-i). Step 5 also lists the artifact digests of a run's mounts, which ES now records in the task meta, because it could not find a run that mounts a revoked artifact (SEC1-l).",
 		// Step 7's command reads the v2 route, as ES does since SEC-1.
 		"Step 7's command asks EGS for the list on the v2 trust route, with a fresh nonce, as ES has done since SEC-1, which removed ES's reader of the v1 route; an EGS without that route answers 404, and the command says to upgrade EGS.",
-		"for each of 26 inputs it cannot read: missing or wrong EGS client settings in `es.json`, ES's missing client key, a root CA file without a certificate, a caller EGS refuses (403), a server name EGS's certificate does not hold, an EGS that does not listen, an EGS without the v2 trust route (404), an answer with a field ES does not read, trailing data, more than 256 KiB, a list EGS would refuse, an answer to another nonce, in another format or under sequence 0, a v1 answer, a redirect,")
+		"for each of 28 inputs it cannot read: missing or wrong EGS client settings in `es.json`, ES's missing client key, a root CA file that cannot be read, a root CA file without a certificate, a caller EGS refuses (403), a server name EGS's certificate does not hold, an EGS that does not listen, an EGS without the v2 trust route (404), an answer with a field ES does not read, trailing data, an answer that ends before its `Content-Length`, more than 256 KiB, a list EGS would refuse, an answer to another nonce, in another format or under sequence 0, a v1 answer, a redirect,")
 	assertContainsNone(t, "revocation runbook live trust steps", runbook,
 		"for each of 21 inputs it cannot read",
+		"for each of 26 inputs it cannot read",
 		// Check 02 of PR #150: the exception that read a backup trusting a
 		// known key is gone.
 		"publisher not authenticated",
@@ -16090,6 +16102,24 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"### 3. Restart EGS, then ES",
 		"A revocation takes effect only after EGS restarts and then ES restarts.",
 		"Steps 2 and 6 leave `publication.update_revision` as it is.")
+}
+
+func TestReadmeSaysPrepareLeavesMountedArtifactsUnchecked(t *testing.T) {
+	readme := compactText(mustRead(t, "README.md"))
+	assertContainsAll(t, "README prepare and mounted artifacts", readme,
+		"`prepare` runs these checks on the requested package without starting anything; `submit` runs them and then hands the run off.",
+		"For a mount, `prepare` checks only the form of the mount request: its digest, target path and declared target.",
+		"It does not look up a mounted artifact, its signature or a revocation; `submit` does.",
+	)
+	assertContainsNone(t, "README prepare and mounted artifacts", readme,
+		"`prepare` runs these checks without starting anything",
+		"`prepare` runs all the checks",
+		"`prepare` checks mounted artifacts",
+		"`prepare` checks the mounted artifacts",
+		"`prepare` checks a mounted artifact",
+		"`prepare` verifies a mounted artifact",
+		"`prepare` checks the artifact of a mount",
+	)
 }
 
 // workflowSourcing finds source or "." where a shell command starts: at the
