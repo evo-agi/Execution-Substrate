@@ -1172,6 +1172,13 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 		{"another drop-in", file(func(t *testing.T) {
 			h.replace(t, dropin, "MemorySwapMax=0", "MemorySwapMax=infinity")
 		}), "Vault runs as this script set it up: vault.service has other settings: run configure", ""},
+		{"one more line in the drop-in, and a start with it", file(func(t *testing.T) {
+			h.replace(t, dropin, "LimitCORE=0\n", "LimitCORE=0\nEnvironment=GODEBUG=x509sha1=1\n")
+			for _, action := range []string{"daemon-reload", "stop", "start"} {
+				h.systemctl(t, action)
+			}
+			h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
+		}), "Vault runs as this script set it up: vault.service has other settings: run configure", ""},
 		{"systemd has not read the drop-in", file(func(t *testing.T) {
 			unit := h.unit(t)
 			unit["exec"] = unit["package_exec"]
@@ -2148,6 +2155,19 @@ func TestVaultSetupRefusals(t *testing.T) {
 			openToOthers(t, h.path("program"))
 			setUnit("package_exec", h.path("program")+" server")(t, h)
 		}, "init", nil, "/program must be a file that belongs to root and that only root can change"},
+		// 001 is the test's own folder, so the refusal names the file itself and
+		// not the way there.
+		{"a program that others can change, behind a link to its folder", func(t *testing.T, h *vaultHost) {
+			if err := errors.Join(os.Mkdir(h.path("links"), 0o755), os.Mkdir(h.path("real"), 0o755)); err != nil {
+				t.Fatal(err)
+			}
+			h.write(t, "real/program", nil)
+			openToOthers(t, h.path("real/program"))
+			if err := os.Symlink("../real", h.path("links/folder")); err != nil {
+				t.Fatal(err)
+			}
+			setUnit("package_exec", h.path("links/folder/program")+" server")(t, h)
+		}, "init", nil, "/001/real/program must be a file that belongs to root and that only root can change"},
 		{"a program that ends at once", setUnit("package_exec", "/bin/false server -config=/etc/vault.d/vault.hcl"), "init", yes, "Vault does not answer after 1 seconds"},
 		{"nothing to configure", nil, "configure", nil, "this host has no Vault made by this script: run its action init"},
 		{"nothing to unseal", nil, "unseal", nil, "this host has no Vault made by this script: run its action init"},
