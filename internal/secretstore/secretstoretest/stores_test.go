@@ -125,14 +125,14 @@ func TestVaultClientRefusesAWrongSetupOfARealVault(t *testing.T) {
 		}
 	})
 	t.Run("a secret without its value", func(t *testing.T) {
-		v.call(t, http.MethodPost, "services/data/ags/empty", map[string]any{"data": map[string]string{"other": "text"}})
+		v.call(t, http.MethodPost, "secrets/data/ags/empty", map[string]any{"data": map[string]string{"other": "text"}})
 		if _, err := f.Store.Read(t.Context(), "empty"); err == nil || errors.Is(err, secretstore.ErrNotFound) || !strings.Contains(err.Error(), "is 0 bytes") {
 			t.Fatalf("Read: %v", err)
 		}
 	})
 	t.Run("a deleted secret", func(t *testing.T) {
 		f.PutSecret(t, "deleted", "value")
-		v.call(t, http.MethodDelete, "services/data/ags/deleted", nil)
+		v.call(t, http.MethodDelete, "secrets/data/ags/deleted", nil)
 		if _, err := f.Store.Read(t.Context(), "deleted"); !errors.Is(err, secretstore.ErrNotFound) {
 			t.Fatalf("Read: %v, want ErrNotFound", err)
 		}
@@ -224,8 +224,8 @@ cluster_addr = "https://127.0.0.1:%d"
 	v.unseal(t)
 	v.call(t, http.MethodPost, "sys/auth/cert", map[string]any{"type": "cert"})
 	v.call(t, http.MethodPost, "sys/mounts/transit", map[string]any{"type": "transit"})
-	v.call(t, http.MethodPost, "sys/mounts/services", map[string]any{"type": "kv", "options": map[string]string{"version": "2"}})
-	v.waitFor(t, "services/config")
+	v.call(t, http.MethodPost, "sys/mounts/secrets", map[string]any{"type": "kv", "options": map[string]string{"version": "2"}})
+	v.waitFor(t, "secrets/config")
 	return v
 }
 
@@ -296,7 +296,7 @@ func (v *realVault) allow(t *testing.T, role, key string) {
 func (v *realVault) writePolicy(t *testing.T, role string) {
 	t.Helper()
 	var policy strings.Builder
-	fmt.Fprintf(&policy, "path \"services/data/%s/*\" { capabilities = [\"read\"] }\n", role)
+	fmt.Fprintf(&policy, "path \"secrets/data/%s/*\" { capabilities = [\"read\"] }\n", role)
 	for _, key := range v.keys[role] {
 		fmt.Fprintf(&policy, "path \"transit/sign/%s\" { capabilities = [\"update\"] }\n", key)
 	}
@@ -324,7 +324,7 @@ func (v *realVault) fixture(t *testing.T, role string) secretstoretest.Fixture {
 	}
 	put := func(t *testing.T, role, name, secret string) {
 		t.Helper()
-		v.call(t, http.MethodPost, "services/data/"+role+"/"+name, map[string]any{"data": map[string]string{"value": secret}})
+		v.call(t, http.MethodPost, "secrets/data/"+role+"/"+name, map[string]any{"data": map[string]string{"value": secret}})
 	}
 	addKey := func(t *testing.T, name string) ed25519.PublicKey {
 		t.Helper()

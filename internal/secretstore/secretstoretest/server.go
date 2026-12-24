@@ -14,7 +14,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 
@@ -30,10 +29,9 @@ type Server struct {
 	// Memory holds what the service may read and sign with.
 	Memory *Memory
 
-	server   *httptest.Server
-	role     string
-	loginCAs *x509.CertPool
-	config   storeconfig.Config
+	server *httptest.Server
+	role   string
+	config storeconfig.Config
 
 	mu     sync.Mutex
 	tokens map[string]bool
@@ -51,12 +49,28 @@ func NewServer(t testing.TB, role string) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{Memory: NewMemory(), role: role, loginCAs: x509.NewCertPool(), tokens: map[string]bool{}}
-	s.loginCAs.AppendCertsFromPEM(login.CA)
+	s := &Server{Memory: NewMemory(), role: role, tokens: map[string]bool{}}
+	loginCAs := x509.NewCertPool()
+	loginCAs.AppendCertsFromPEM(login.CA)
 
-	s.server = httptest.NewUnstartedServer(http.HandlerFunc(s.serve))
-	// Vault asks every client for a certificate, and checks it at the login.
-	s.server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{pair}, ClientAuth: tls.RequestClientCert}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/auth/cert/login", s.login)
+	mux.HandleFunc("POST /v1/transit/sign/{key}", s.withToken(s.sign))
+	mux.HandleFunc("GET /v1/secrets/data/"+role+"/{name}", s.withToken(s.read))
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		answerErrors(w, http.StatusForbidden, "permission denied")
+	})
+	s.server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.Memory.available() {
+			answerErrors(w, http.StatusServiceUnavailable, "Vault is sealed")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
+	// Vault lets every client connect and answers a login with a certificate
+	// it does not know with 400. This server does not let one connect without
+	// the right certificate, so it reads no certificate itself.
+	s.server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{pair}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: loginCAs}
 	// A client that refuses the server is part of some tests.
 	s.server.Config.ErrorLog = log.New(io.Discard, "", 0)
 	s.server.StartTLS()
@@ -92,35 +106,6 @@ func WriteConfig(t testing.TB, baseURL, role string, server, login Certificate) 
 	}
 }
 
-func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
-	if !s.Memory.available() {
-		answerErrors(w, http.StatusServiceUnavailable, "Vault is sealed")
-		return
-	}
-	path, found := strings.CutPrefix(r.URL.Path, "/v1/")
-	if !found {
-		answerErrors(w, http.StatusNotFound)
-		return
-	}
-	if path == "auth/cert/login" {
-		s.login(w, r)
-		return
-	}
-	if !s.useToken(r.Header.Get("X-Vault-Token")) {
-		answerErrors(w, http.StatusForbidden, "permission denied")
-		return
-	}
-	if key, found := strings.CutPrefix(path, "transit/sign/"); found && r.Method == http.MethodPost {
-		s.sign(w, r, key)
-		return
-	}
-	if name, found := strings.CutPrefix(path, "services/data/"+s.role+"/"); found && r.Method == http.MethodGet {
-		s.read(w, r, name)
-		return
-	}
-	answerErrors(w, http.StatusForbidden, "permission denied")
-}
-
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Name string `json:"name"`
@@ -128,12 +113,8 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if !decodeRequest(w, r, &request) {
 		return
 	}
-	if len(r.TLS.PeerCertificates) == 0 || request.Name != s.role {
+	if request.Name != s.role {
 		answerErrors(w, http.StatusBadRequest, "invalid certificate or no client certificate supplied")
-		return
-	}
-	if _, err := r.TLS.PeerCertificates[0].Verify(x509.VerifyOptions{Roots: s.loginCAs, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
-		answerErrors(w, http.StatusBadRequest, "failed to match all constraints for this login certificate")
 		return
 	}
 	token := "hvb." + rand.Text()
@@ -143,17 +124,25 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	answerJSON(w, http.StatusOK, map[string]any{"auth": map[string]any{"client_token": token, "token_type": "batch", "lease_duration": 60}})
 }
 
-// useToken takes back the token. Vault's lives a minute; here a client that
-// uses one twice fails its test, because the contract says it does not.
-func (s *Server) useToken(token string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	known := s.tokens[token]
-	delete(s.tokens, token)
-	return known
+// withToken lets a request through that brings a token from a login, and
+// takes the token back. Vault's lives a minute; here a client that uses one
+// twice fails its test, because the contract says it does not.
+func (s *Server) withToken(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token := r.Header.Get("X-Vault-Token")
+		s.mu.Lock()
+		known := s.tokens[token]
+		delete(s.tokens, token)
+		s.mu.Unlock()
+		if !known {
+			answerErrors(w, http.StatusForbidden, "permission denied")
+			return
+		}
+		next(w, r)
+	}
 }
 
-func (s *Server) sign(w http.ResponseWriter, r *http.Request, key string) {
+func (s *Server) sign(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Input string `json:"input"`
 	}
@@ -165,7 +154,7 @@ func (s *Server) sign(w http.ResponseWriter, r *http.Request, key string) {
 		answerErrors(w, http.StatusBadRequest, "unable to decode input as base64")
 		return
 	}
-	signature, err := s.Memory.Sign(r.Context(), key, message)
+	signature, err := s.Memory.Sign(r.Context(), r.PathValue("key"), message)
 	if err != nil {
 		answerError(w, err)
 		return
@@ -176,8 +165,8 @@ func (s *Server) sign(w http.ResponseWriter, r *http.Request, key string) {
 	}})
 }
 
-func (s *Server) read(w http.ResponseWriter, r *http.Request, name string) {
-	secret, err := s.Memory.Read(r.Context(), name)
+func (s *Server) read(w http.ResponseWriter, r *http.Request) {
+	secret, err := s.Memory.Read(r.Context(), r.PathValue("name"))
 	if err != nil {
 		answerError(w, err)
 		return

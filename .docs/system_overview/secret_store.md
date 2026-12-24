@@ -142,8 +142,8 @@ How the Vault client uses Vault, and so what the setup of Vault has to provide:
 | --- | --- |
 | auth method `cert/` | one role for each service, named after `role`. It trusts the CA of that service's login certificate |
 | secrets engine `transit/` | the signing keys, type `ed25519`, not exportable |
-| secrets engine `services/` | KV version 2. The secret `nomad-token` of the role `es` is at `es/nomad-token`, in the field `value` |
-| one policy for each role | `update` on `transit/sign/<key>` for each key the service signs with, and `read` on `services/data/<role>/*` if it reads secrets. Nothing else |
+| secrets engine `secrets/` | KV version 2. The secret `nomad-token` of the role `es` is at `es/nomad-token`, in the field `value` |
+| one policy for each role | `update` on `transit/sign/<key>` for each key the service signs with, and `read` on `secrets/data/<role>/*` if it reads secrets. Nothing else |
 | listener | TLS 1.3 |
 
 - **Login.** The client logs in with its certificate for every call and uses

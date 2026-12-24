@@ -162,7 +162,7 @@ func TestRequestsCarryTheTokenOnlyWhereItIsNeeded(t *testing.T) {
 		{http.MethodPost, "/v1/auth/cert/login", ""},
 		{http.MethodPost, "/v1/transit/sign/signing-1", token},
 		{http.MethodPost, "/v1/auth/cert/login", ""},
-		{http.MethodGet, "/v1/services/data/ags/nomad-token", token},
+		{http.MethodGet, "/v1/secrets/data/ags/nomad-token", token},
 	}
 	seen := s.seen()
 	if len(seen) != len(want) {
@@ -348,7 +348,7 @@ func TestARedirectIsNotFollowed(t *testing.T) {
 			switch r.URL.Path {
 			case "/v1/auth/cert/login":
 				answer(w, http.StatusOK, loginAnswer(token))
-			case "/v1/services/data/ags/token":
+			case "/v1/secrets/data/ags/token":
 				http.Redirect(w, r, "/elsewhere", status)
 			default:
 				answer(w, http.StatusOK, `{"data":{"data":{"value":"secret"}}}`)
@@ -536,7 +536,7 @@ func TestTheLogNamesTheRequestAndHoldsNoSecret(t *testing.T) {
 	logged := lines.String()
 	for _, want := range []string{
 		`"route":"POST /v1/auth/cert/login","dependency":"secret-store","status":"success"`,
-		`"route":"GET /v1/services/data/ags/nomad-token","dependency":"secret-store","status":"success"`,
+		`"route":"GET /v1/secrets/data/ags/nomad-token","dependency":"secret-store","status":"success"`,
 		`"service":"ags"`,
 	} {
 		if !strings.Contains(logged, want) {

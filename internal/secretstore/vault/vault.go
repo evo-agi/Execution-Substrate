@@ -135,7 +135,7 @@ func (s *Store) Read(ctx context.Context, name string) (string, error) {
 			} `json:"data"`
 		} `json:"data"`
 	}
-	status, err := s.callWithLogin(ctx, operation, http.MethodGet, "services/data/"+s.role+"/"+name, nil, &answer)
+	status, err := s.callWithLogin(ctx, operation, http.MethodGet, "/v1/secrets/data/"+s.role+"/"+name, nil, &answer)
 	if err != nil {
 		return "", err
 	}
@@ -173,7 +173,7 @@ func (s *Store) Sign(ctx context.Context, key string, message []byte) ([]byte, e
 		} `json:"data"`
 	}
 	request := map[string]string{"input": base64.StdEncoding.EncodeToString(message)}
-	status, err := s.callWithLogin(ctx, operation, http.MethodPost, "transit/sign/"+key, request, &answer)
+	status, err := s.callWithLogin(ctx, operation, http.MethodPost, "/v1/transit/sign/"+key, request, &answer)
 	if err != nil {
 		return nil, err
 	}
@@ -216,7 +216,7 @@ func (s *Store) callWithLogin(ctx context.Context, operation, method, path strin
 		} `json:"auth"`
 	}
 	loginOperation := fmt.Sprintf("log in as role %q", s.role)
-	status, err := s.call(ctx, loginOperation, http.MethodPost, "auth/cert/login", "", map[string]string{"name": s.role}, &login)
+	status, err := s.call(ctx, loginOperation, http.MethodPost, "/v1/auth/cert/login", "", map[string]string{"name": s.role}, &login)
 	if err != nil {
 		return 0, err
 	}
@@ -247,7 +247,7 @@ func (s *Store) call(ctx context.Context, operation, method, path, token string,
 		}
 		body = bytes.NewReader(encoded)
 	}
-	httpRequest, err := http.NewRequestWithContext(ctx, method, s.baseURL+"/v1/"+path, body)
+	httpRequest, err := http.NewRequestWithContext(ctx, method, s.baseURL+path, body)
 	if err != nil {
 		return 0, fmt.Errorf("build the request to %s: %w", operation, err)
 	}
