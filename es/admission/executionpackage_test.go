@@ -2,6 +2,7 @@ package admission
 
 import (
 	"bytes"
+	"context"
 	"log"
 	"net/http"
 	"os"
@@ -32,6 +33,7 @@ func TestTrustMaterializationCauseUsesFixedPublicError(t *testing.T) {
 	})
 
 	_, publicErr := materializeExecutionInputs(
+		context.Background(),
 		custody,
 		resolvedRunProjection{layout: layout},
 		resolvedExecutionMaterial{
@@ -76,14 +78,14 @@ func (s *Service) stageExecutionInputs(locator executionLocator, payloadBytes []
 		return stagedExecutionInputs{}, err
 	}
 	defer func() { _ = custody.close() }()
-	stage, publicErr := materializeExecutionInputs(custody, run, resolvedExecutionMaterial{
+	stage, publicErr := materializeExecutionInputs(context.Background(), custody, run, resolvedExecutionMaterial{
 		payloadBytes:        append([]byte(nil), payloadBytes...),
 		runtimeSupportBytes: runtimeSupportBytes,
 	})
 	if publicErr != nil {
 		return stagedExecutionInputs{}, publicErr
 	}
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 		return stagedExecutionInputs{}, err
 	}
 	return stage, nil
