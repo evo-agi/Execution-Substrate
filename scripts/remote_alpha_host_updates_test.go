@@ -2319,8 +2319,10 @@ func TestHostUpdatesCheck(t *testing.T) {
 		}, "\nok         nomad placement: ok (host-mode network)", true},
 		{"another Nomad", func(h *updatesHost) { h.write(nomadProgram, updatesHostNomad("2.1.0"), 0o755) },
 			"attention  Nomad 2.1.0; upgrade-nomad moves it to the pinned 2.1.1 and its unit", false},
-		{"someone replaced Nomad's program", func(h *updatesHost) { h.nomadRuns("1234", nomadProgram+" (deleted)", "/opt/nomad/data") },
-			"attention  " + strings.TrimSpace(someoneReplacedNomad), false},
+		{"someone replaced Nomad's program", func(h *updatesHost) {
+			h.nomadRuns("1234", nomadProgram+" (deleted)", "/opt/nomad/data")
+			h.replaced("docker", "10", replacedLibrary, "/usr/bin/dockerd")
+		}, "attention  " + strings.TrimSpace(someoneReplacedNomad), false},
 		{"another unit file", func(h *updatesHost) {
 			h.write(nomadUnit, h.read(nomadUnit)+"# local\n", 0o644)
 		}, "attention  Nomad 2.1.1; upgrade-nomad moves it to the pinned 2.1.1 and its unit", false},
@@ -2438,8 +2440,13 @@ func TestHostUpdatesCheck(t *testing.T) {
 			if attention := strings.Count(output, "attention  "); attention > 1 || (attention == 0) != test.good {
 				t.Fatalf("%d lines ask for attention: %s", attention, output)
 			}
-			if strings.Contains(output, someoneReplacedNomad) && (strings.Contains(output, "the next window restarts it") || strings.Contains(output, "ok         Nomad ")) {
-				t.Fatalf("check calls a Nomad well that the window refuses: %s", output)
+			if strings.Contains(output, someoneReplacedNomad) {
+				if strings.Contains(output, "nomad runs files") || strings.Contains(output, "ok         Nomad ") {
+					t.Fatalf("check calls a Nomad well that the window refuses: %s", output)
+				}
+				if !strings.Contains(output, "docker runs files") {
+					t.Fatalf("check does not name the other service that runs old files: %s", output)
+				}
 			}
 			for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
 				if !strings.HasPrefix(line, "ok         ") && !strings.HasPrefix(line, "attention  ") {
