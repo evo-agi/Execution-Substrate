@@ -141,13 +141,14 @@ class Stopped(BaseException):
     """A signal asked the tool to stop."""
 
 
+NOTED = (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP)
 SIGNALS: list[str] = []
 
 
 def note_signals() -> None:
     """Only note a signal, and go on. So no signal can come between a step and
     what has to follow it, such as going back or revoking a root token."""
-    for each in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
+    for each in NOTED:
         signal.signal(each, lambda number, _frame: SIGNALS.append(signal.Signals(number).name))
     # Ctrl-Z would leave everything half done, for as long as nobody goes on.
     signal.signal(signal.SIGTSTP, signal.SIG_IGN)
@@ -191,12 +192,17 @@ def say(text: str, file=None) -> None:
 
 def run(argv: list[str], stdin: bytes | None = None, check: bool = True) -> subprocess.CompletedProcess:
     env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+    # In a session of its own, Ctrl-C and a closed terminal do not reach the
+    # program. Until it has that session, it is safe because it inherits that
+    # these signals wait.
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, NOTED)
     try:
-        # In a session of its own, Ctrl-C and a closed terminal do not reach it.
         done = subprocess.run(argv, input=stdin, stdin=subprocess.DEVNULL if stdin is None else None,
                               capture_output=True, env=env, timeout=120, check=False, start_new_session=True)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise Failure(f"{argv[0]} {argv[1]} could not run or did not end: {type(exc).__name__}") from None
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
     if check and done.returncode != 0:
         lines = done.stderr.decode("utf-8", "replace").strip().splitlines()
         raise Failure(f"{os.path.basename(argv[0])} {argv[1]} failed: {lines[-1][:300] if lines else 'no message'}")
@@ -694,6 +700,8 @@ class Unit:
     binary: str
     command: str  # the whole command, the program included
     names: tuple[str, ...]  # its own, and those of links to it
+    searched: tuple[str, ...]  # the folders in which systemd looks for units; the first file with a name counts
+    read: float  # when systemd last read its files, in seconds since 1970
     file: str  # the unit file
     dropins: tuple[str, ...]  # the files besides the unit file that change the unit
     reload_due: bool  # whether one of its files was changed since systemd read them
@@ -716,11 +724,16 @@ def find_account(name: str) -> pwd.struct_passwd:
         raise Failure(f"the user {name} does not exist on this host") from None
 
 
+def systemd_says(L: Layout, names: tuple[str, ...], *unit: str) -> dict[str, str]:
+    """The settings names of a unit, or of systemd itself."""
+    shown = run([L.systemctl, "show", *unit, "--no-pager", "--timestamp=us+utc", "--property=" + ",".join(names)])
+    return dict(line.split("=", 1) for line in shown.stdout.decode("utf-8", "replace").splitlines() if "=" in line)
+
+
 def read_unit(L: Layout) -> Unit:
-    shown = run([L.systemctl, "show", L.unit, "--no-pager", "--timestamp=us+utc",
-                 "--property=" + ",".join(("LoadState", "ActiveState", "UnitFileState", "User", "ExecStart", "Names", "FragmentPath", "DropInPaths", "NeedDaemonReload",
-                                              "MainPID", "ExecMainStartTimestamp", *UNIT_SETTINGS))])
-    values = dict(line.split("=", 1) for line in shown.stdout.decode("utf-8", "replace").splitlines() if "=" in line)
+    systemd = systemd_says(L, ("UnitPath", "UnitsLoadTimestamp", "UnitsLoadStartTimestamp"))
+    values = systemd_says(L, ("LoadState", "ActiveState", "UnitFileState", "User", "ExecStart", "Names", "FragmentPath", "DropInPaths", "NeedDaemonReload",
+                              "MainPID", "ExecMainStartTimestamp", *UNIT_SETTINGS), L.unit)
     command = re.search(r"path=(/\S+) ; argv\[\]=(.*?) ;", values.get("ExecStart", ""))
     if values.get("LoadState") != "loaded" or command is None:
         raise Failure(f"{L.unit} is not installed: install HashiCorp's package vault, as scripts/70_linux_setup.sh does")
@@ -729,8 +742,11 @@ def read_unit(L: Layout) -> Unit:
         raise Failure(f"{L.unit} runs as root: it needs User=vault, as in HashiCorp's package")
     return Unit(active=values.get("ActiveState") == "active", enabled=values.get("UnitFileState") == "enabled",
                 pid=int(values.get("MainPID") or 0), account=account, binary=command.group(1), command=command.group(2),
-                names=tuple(values.get("Names", "").split()), file=values.get("FragmentPath", ""), dropins=tuple(values.get("DropInPaths", "").split()), reload_due=values.get("NeedDaemonReload") != "no",
-                started=seconds_since_1970(values.get("ExecMainStartTimestamp", "")),
+                names=tuple(values.get("Names", "").split()), searched=tuple(systemd.get("UnitPath", "").split()),
+                file=values.get("FragmentPath", ""), dropins=tuple(values.get("DropInPaths", "").split()),
+                # The first is empty until systemd reads its files again after its own start.
+                read=seconds_since_1970(systemd.get("UnitsLoadTimestamp") or systemd.get("UnitsLoadStartTimestamp", "")),
+                reload_due=values.get("NeedDaemonReload") != "no", started=seconds_since_1970(values.get("ExecMainStartTimestamp", "")),
                 other_settings=tuple(name for name, value in UNIT_SETTINGS.items() if values.get(name) != value))
 
 
@@ -844,6 +860,25 @@ def data_problem(L: Layout, unit: Unit, data: str) -> str:
     return rights_problem(L, data, 0o700, unit.account.pw_gid, unit.account.pw_uid)
 
 
+def foreign_data_problem(unit: Unit, data: str) -> str:
+    """What in the folder data Vault did not make, or ''. Somebody who could
+    write there may have left a link. It can lead to Vault's own files now,
+    and to those of another Vault at the next start."""
+    for folder, folders, files in os.walk(data):
+        for path in sorted(os.path.join(folder, name) for name in (*folders, *files)):
+            with contextlib.suppress(FileNotFoundError):  # Vault removes files while it runs
+                info = os.lstat(path)
+                if stat.S_ISLNK(info.st_mode) or info.st_uid != unit.account.pw_uid:
+                    return f"{path} was not made by Vault, so somebody else could write there. Look where Vault's own file is"
+    return ""
+
+
+def require_own_data(unit: Unit, data: str) -> None:
+    problem = foreign_data_problem(unit, data)
+    if problem:
+        raise Failure(problem)
+
+
 def ensure_host_files(L: Layout, unit: Unit, data: str) -> None:
     """Vault's certificate, configuration and unit, and the rights on its data.
     start_problem says whether Vault has to be restarted to use them."""
@@ -853,6 +888,7 @@ def ensure_host_files(L: Layout, unit: Unit, data: str) -> None:
             set_rights(fd, 0o700, unit.account.pw_gid, unit.account.pw_uid)
         finally:
             os.close(fd)
+    require_own_data(unit, data)  # nobody else can put something there any more
     for folder in (L.server_dir, L.services_dir, os.path.dirname(L.dropin)):
         make_folder(L, folder)
     if ensure_certificate(L, server_files(L), "vault", "serverAuth", f"IP:{SERVER_NAME}", unit.account.pw_gid):
@@ -872,19 +908,26 @@ def says_only_the_account(path: str) -> bool:
     return data is not None and all(ACCOUNT_LINE.fullmatch(line) for line in data.splitlines())
 
 
-def unit_folders(L: Layout, unit: Unit) -> list[str]:
-    """Every folder from which systemd takes the unit, its drop-ins, and what
-    it starts together with the unit, as systemd.unit(5) says. Most of them are
-    not there. Whoever can make a file in one decides what runs at the next start."""
-    searched = run([L.systemctl, "show", "--no-pager", "--property=UnitPath", "--value"]).stdout.decode("utf-8", "replace").split()
-    if not searched or not unit.names:
-        raise Failure(f"systemd does not say where it looks for {L.unit}")
+def entries(folder: str) -> list[str]:
+    """The names in a folder, which can be missing."""
+    try:
+        return sorted(os.listdir(folder))
+    except FileNotFoundError:
+        return []
+
+
+def unit_folders(L: Layout, unit: Unit, what: str) -> list[str]:
+    """The folders from which systemd takes what belongs to the unit, as
+    systemd.unit(5) says: drop-ins when what is "d", else links to what it
+    starts together with the unit. Most of them are not there. Of two files
+    with one name, that in the earlier folder counts."""
     kind = L.unit.rpartition(".")[2]
-    names = {kind, *unit.names}
-    for name in unit.names:  # a drop-in for a-.service is one for a-b.service too
-        names |= {f"{name[:at + 1]}.{kind}" for at, sign in enumerate(name) if sign == "-"}
-    inside = [f"/{name}.{what}" for name in sorted(names) for what in ("d", "wants", "requires", "upholds")]
-    return [folder + rest for folder in searched for rest in ("", *inside)]
+    found = []
+    for name in unit.names:
+        # A drop-in for a-.service is one for a-b.service too.
+        alike = [f"{name[:at + 1]}.{kind}" for at, sign in enumerate(name) if sign == "-"]
+        found += [f"{folder}/{each}.{what}" for folder in unit.searched for each in (name, *reversed(alike))]
+    return found + [f"{folder}/{kind}.{what}" for folder in unit.searched]
 
 
 def foreign_problem(L: Layout, unit: Unit) -> str:
@@ -901,12 +944,54 @@ def foreign_problem(L: Layout, unit: Unit) -> str:
             require_trusted_file(L, path)
         except Failure as exc:
             return f"{L.unit} {how} {path}, which others can change: {exc}"
-    for path in unit_folders(L, unit):
+    # Whoever can make a file in one of these decides what runs at the next start.
+    if not (unit.searched and unit.names and unit.read):
+        raise Failure(f"systemd does not say which files it has read for {L.unit}")
+    started_too = [path for what in ("wants", "requires", "upholds") for path in unit_folders(L, unit, what)]
+    for path in (*unit.searched, *unit_folders(L, unit, "d"), *started_too):
         try:
             require_trusted_place(L, path)
         except Failure as exc:
             return f"{L.unit} can get settings from {path}, which others can change: {exc}"
+    for path in (f"{folder}/{name}" for folder in started_too for name in entries(folder)):
+        if os.lstat(path).st_uid not in (0, L.uid):
+            return f"{path} starts something together with {L.unit}, and does not belong to root. Look what it is for, and remove it"
     return ""
+
+
+def last_change(path: str) -> float:
+    """When path or the file it links to was changed last. No copy and no
+    touch can set this time."""
+    return max(os.lstat(path).st_ctime, os.stat(path).st_ctime)
+
+
+def unread_problem(L: Layout, unit: Unit) -> str:
+    """Which file the next start takes though systemd has not read it, or ''.
+    NeedDaemonReload does not tell of a new folder, unit file or name. The
+    times of the folders do not help: systemd itself puts files there."""
+    first = {}
+    for folder in unit.searched:
+        for name in entries(folder):
+            first.setdefault(name, f"{folder}/{name}")
+    dropins = {}
+    for folder in unit_folders(L, unit, "d"):
+        for name in entries(folder):
+            if name.endswith(".conf"):
+                dropins.setdefault(name, f"{os.path.realpath(folder)}/{name}")
+    new = [path for path in dropins.values() if path not in unit.dropins]
+    for name, path in first.items():
+        if name in unit.names:
+            if os.path.realpath(path) != os.path.realpath(unit.file):
+                new.append(path)
+        elif name.endswith("." + L.unit.rpartition(".")[2]) and os.path.islink(path) and os.path.basename(os.readlink(path)) in unit.names:
+            new.append(path)
+    for path in (unit.file, *unit.dropins):
+        with contextlib.suppress(FileNotFoundError):  # NeedDaemonReload tells of this
+            if last_change(path) >= unit.read:
+                new.append(path)
+    # start_problem looks at the script's own drop-in.
+    return next((f"{path} is new or was changed since systemd read its files, and the next start takes it. Look what it is for. "
+                 "Remove it if it does not belong there, and run systemctl daemon-reload" for path in new if path != L.dropin), "")
 
 
 def require_nothing_foreign(L: Layout, unit: Unit) -> None:
@@ -933,7 +1018,7 @@ def started_as_now(L: Layout, unit: Unit) -> bool:
 
 def start_problem(L: Layout, unit: Unit) -> str:
     """Why Vault does not run with the files as they are now, or ''."""
-    problem = foreign_problem(L, unit)
+    problem = foreign_problem(L, unit) or unread_problem(L, unit)
     if problem:
         return problem
     if other_settings(L, unit) or unit.reload_due or not unit.enabled or read_file(L.dropin) != dropin_text(L, unit):
@@ -942,10 +1027,9 @@ def start_problem(L: Layout, unit: Unit) -> str:
         return f"{L.unit} does not run: run unseal"
     # The folder changes when a file comes into it or goes, such as a drop-in
     # that Vault was started with.
-    for path in (L.dropin, L.config, *server_files(L)[1:], os.path.realpath(unit.binary), os.path.dirname(L.dropin)):
+    for path in (unit.file, *unit.dropins, L.config, *server_files(L)[1:], os.path.realpath(unit.binary), os.path.dirname(L.dropin)):
         with contextlib.suppress(FileNotFoundError):
-            # The time of the last change, which a copy or touch cannot set.
-            if os.lstat(path).st_ctime >= unit.started:
+            if last_change(path) >= unit.started:
                 return f"it was started before {path} was changed: run configure"
     if not started_as_now(L, unit):
         return "it was started with another command: run configure"
@@ -1004,10 +1088,15 @@ def require_readable(paths: list[str]) -> None:
             raise Failure(f"the user {pwd.getpwuid(os.geteuid()).pw_name} cannot read {path} ({exc.strerror}): look at the folders above it") from None
 
 
-def require_startable(L: Layout) -> None:
-    """Have systemd read the unit again, and see that Vault can start as it should."""
+def read_unit_anew(L: Layout) -> Unit:
+    """The unit as the next start takes it: systemd reads all its files first."""
     run([L.systemctl, "daemon-reload"])
-    unit = read_unit(L)
+    return read_unit(L)
+
+
+def require_startable(L: Layout) -> None:
+    """See that Vault can start as it should."""
+    unit = read_unit_anew(L)
     require_nothing_foreign(L, unit)
     other = other_settings(L, unit)
     if other:
@@ -1054,6 +1143,24 @@ def signing_keys(service: Service, names: list[str]) -> list[str]:
     numbered = [(int(name.rsplit("-", 1)[1]), name) for name in names
                 if re.fullmatch(rf"{service.name}-signing-[1-9][0-9]{{0,5}}", name, re.ASCII)]
     return [name for _, name in sorted(numbered)] if service.signs else []
+
+
+def ensure_policy(vault: Vault, name: str, text: str) -> None:
+    path = f"sys/policies/acl/{name}"
+    if vault.call("GET", path, missing_ok=True).get("data", {}).get("policy") != text:
+        vault.call("PUT", path, {"policy": text})
+        say(f"policy {name} written")
+
+
+VAULTS_POLICIES = ("default", "default-ceiling")
+NO_RIGHTS = "# No service has this policy, and it gives no rights.\n"
+
+
+def empty_vaults_policies(vault: Vault) -> None:
+    """Take all rights from the policies that Vault makes itself. A token that
+    somebody left behind can have one, and Vault does not list every token."""
+    for name in VAULTS_POLICIES:
+        ensure_policy(vault, name, NO_RIGHTS)
 
 
 def ensure_engines(vault: Vault) -> None:
@@ -1142,7 +1249,7 @@ def add_signing_key(L: Layout, vault: Vault, service: Service) -> list[str]:
     write_file(L, settings_file(L, service), settings_text(L, service, keys, unfinished=name), 0o644)
     make_signing_key(vault, name)
     names = [key["name"] for key in keys] + [name]
-    ensure_policy(vault, service, names)
+    ensure_policy(vault, service.name, policy_text(service, names))
     write_file(L, settings_file(L, service), settings_text(L, service, look_at_signing_keys(L, vault, service, names)), 0o644)
     say(f"{service.name} still signs with the key that its configuration names")
     return names
@@ -1187,14 +1294,6 @@ PUBLIC_KEY = re.compile(r"[0-9a-f]{64}", re.ASCII)
 ANOTHER_KEY = "Somebody changed one of them: see the runbook before you go on"
 
 
-def ensure_policy(vault: Vault, service: Service, names: list[str]) -> None:
-    policy = policy_text(service, names)
-    path = f"sys/policies/acl/{service.name}"
-    if vault.call("GET", path, missing_ok=True).get("data", {}).get("policy") != policy:
-        vault.call("PUT", path, {"policy": policy})
-        say(f"policy {service.name} written")
-
-
 def ensure_role(vault: Vault, service: Service, wanted: dict) -> None:
     path = f"auth/cert/certs/{service.name}"
     found = vault.call("GET", path, missing_ok=True).get("data", {})
@@ -1216,7 +1315,7 @@ def ensure_login(L: Layout, vault: Vault, service: Service, account: pwd.struct_
     if ensure_certificate(L, files, f"secret store login {service.name}", "clientAuth", login_san(service), account.pw_gid):
         advise_restart(service.name)
     names = choose_signing_keys(L, vault, service)
-    ensure_policy(vault, service, names)
+    ensure_policy(vault, service.name, policy_text(service, names))
     ensure_role(vault, service, role_document(service, (read_file(files[0]) or b"").decode("ascii")))
     return names
 
@@ -1265,7 +1364,7 @@ def strangers(vault: Vault, keys: set[str]) -> list[str]:
         ("login method", vault.call("GET", "sys/auth")["data"], {"token/", "cert/"}),
         ("secrets engine", vault.call("GET", "sys/mounts")["data"], {"cubbyhole/", "identity/", "sys/", "agent-registry/", "transit/", "secrets/"}),
         ("role", vault.names("auth/cert/certs"), roles),
-        ("policy", vault.names("sys/policies/acl"), {"default", "default-ceiling", "root"} | roles),
+        ("policy", vault.names("sys/policies/acl"), {*VAULTS_POLICIES, "root"} | roles),
         ("signing key", vault.names("transit/keys"), keys),
     ]
     return [f"{kind} {name.rstrip('/')}" for kind, names, known in found for name in sorted(names) if name not in known]
@@ -1369,7 +1468,7 @@ def check(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
     report("Vault's configuration is as this script writes it", for_configure(
         "it was changed" if read_file(L.config) != config_text(L, data)
         else rights_problem(L, L.config, 0o640, unit.account.pw_gid) or public_files_problem(L, L.dropin)))
-    report("Vault's data is for its user only", for_configure(data_problem(L, unit, data)))
+    report("Vault's data is for its user only", foreign_data_problem(unit, data) or for_configure(data_problem(L, unit, data)))
     report("Vault's certificate", for_configure(
         certificate_problem(L, server_files(L), f"IP:{SERVER_NAME}")
         or rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid)
@@ -1439,9 +1538,10 @@ def open_with_key(vault: Vault, terminal: Terminal) -> tuple[str, str]:
 def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Terminal, key: str = "", new_keys: tuple[str, ...] = ()) -> bool:
     """key is given when init has just made this Vault and opened it. new_keys
     names the services that get another signing key."""
-    unit, vault = read_unit(L), Vault(L)
+    unit, vault = read_unit_anew(L), Vault(L)
     data = current_data_folder(L)
     require_nothing_foreign(L, unit)
+    require_own_data(unit, data)
     require_separate_accounts(L, unit, accounts)
     # Whoever can read Vault's private key can take its place and be given the
     # unseal key, so such a key is replaced before the question.
@@ -1460,6 +1560,7 @@ def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Termi
             restart_vault(L, vault)
             vault.unseal(key)
         revoke_other_tokens(vault)
+        empty_vaults_policies(vault)
         ensure_engines(vault)
         # First the rights of all services, so that a wrong key, which ends the
         # run, does not leave one of them with more than it should have.
@@ -1482,7 +1583,7 @@ def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Termi
 
 
 def init(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Terminal) -> bool:
-    unit, vault = read_unit(L), Vault(L)
+    unit, vault = read_unit_anew(L), Vault(L)
     require_nothing_foreign(L, unit)
     require_separate_accounts(L, unit, accounts)
     terminal.write("This makes a new, empty Vault for AGS, EGS and ES on this host.\n\n"
@@ -1560,10 +1661,11 @@ def go_back(L: Layout, unit: Unit, before: dict[str, bytes | None], data: str, s
 
 def unseal(L: Layout, terminal: Terminal) -> None:
     data = current_data_folder(L)
-    unit, vault = read_unit(L), Vault(L)
+    unit, vault = read_unit_anew(L), Vault(L)
     # Whoever can read Vault's private key can take its place and be given the
     # unseal key.
     require_nothing_foreign(L, unit)
+    require_own_data(unit, data)
     require_separate_accounts(L, unit, {})
     problem = rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid) or data_problem(L, unit, data)
     if problem:

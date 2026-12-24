@@ -1,15 +1,17 @@
 #!/usr/bin/python3 -I
-# Stands in for systemctl. It knows one unit, reads the files in the unit's
-# drop-in folder only at daemon-reload, as systemd does, and starts and stops
-# the real Vault. Its state is unit.json beside it.
+# Stands in for systemctl. It knows vault.service, reads the unit's files, names
+# and drop-ins only at daemon-reload, as systemd does, and starts and stops the
+# real Vault. Its state is unit.json beside it.
 #
 # Files beside it: while one named broken is there, it fails, and while one
 # named nostart is there, a start does. While one named hold is there, it makes
-# one named held, and waits.
+# one named held, and waits. To one named waiting it adds a line with the
+# signals that waited when it was started.
 #
 # In unit.json, unknown_settings are names in a drop-in that this systemd does
-# not know. With notify, a start waits until the program says that it is ready,
-# and fails when it ends before, as systemd does with Type=notify.
+# not know, and silent are names that it shows without a value. With notify, a
+# start waits until the program says that it is ready, and fails when it ends
+# before, as systemd does with Type=notify.
 import datetime
 import json
 import os
@@ -32,11 +34,46 @@ def running(pid):
         return False
 
 
-def dropins_now(folder):
-    """The unit's drop-ins in the order in which systemd reads them, and when
-    the last of them was written."""
-    paths = sorted(entry.path for entry in os.scandir(folder) if entry.name.endswith(".conf")) if os.path.isdir(folder) else []
-    return paths, str(max((os.stat(path).st_mtime_ns for path in paths), default=0))  # Go would round a number
+def now():
+    return f"{datetime.datetime.now(datetime.timezone.utc):%a %Y-%m-%d %H:%M:%S.%f} UTC"
+
+
+def names_now(unit):
+    """The unit's name, and those of links to it in the folders in which
+    systemd looks. The first file with a name counts."""
+    first = {}
+    for folder in unit["searched"]:
+        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+            first.setdefault(name, os.path.join(folder, name))
+    names = ["vault.service"]
+    for name in names:  # which grows
+        names += [other for other, path in first.items() if other.endswith(".service") and other not in names
+                  and os.path.islink(path) and os.path.basename(os.readlink(path)) == name]
+    return names, first.get("vault.service", "")
+
+
+def dropin_folders(unit):
+    """Where the unit's drop-ins can be, the ones that count first."""
+    found = []
+    for name in unit["names"]:
+        alike = [name[:end.end()] + ".service" for end in re.finditer("-", name)]
+        found += [f"{folder}/{each}.d" for folder in unit["searched"] for each in (name, *reversed(alike))]
+    found += [f"{folder}/service.d" for folder in unit["searched"]]
+    return [folder for folder in found if os.path.isdir(folder)]
+
+
+def dropins_now(folders):
+    first = {}
+    for folder in folders:
+        for name in os.listdir(folder) if os.path.isdir(folder) else []:
+            if name.endswith(".conf"):
+                first.setdefault(name, os.path.join(os.path.realpath(folder), name))
+    return [first[name] for name in sorted(first)]
+
+
+def written(paths):
+    """When each of the files was written. Go would round the numbers."""
+    return [str(os.stat(path).st_mtime_ns) if os.path.exists(path) else "" for path in paths]
 
 
 def main(action, unit):
@@ -47,7 +84,11 @@ def main(action, unit):
         time.sleep(0.05)
     active = running(unit["pid"])
     if action == "daemon-reload":
-        unit["dropins"], unit["dropins_written"] = dropins_now(unit["folder"])
+        unit["loaded"] = now()
+        unit["names"], unit["file"] = names_now(unit)
+        unit["folders"] = dropin_folders(unit)
+        unit["dropins"] = dropins_now(unit["folders"])
+        unit["written"] = written([unit["file"], *unit["dropins"]])
         text = ""
         for path in unit["dropins"]:
             with open(path, encoding="ascii") as handle:
@@ -55,10 +96,14 @@ def main(action, unit):
         unit["exec"] = (re.findall(r"^ExecStart=(.+)$", text, re.MULTILINE) or [unit["package_exec"]])[-1]
         unit["settings"] = {name.replace("Sec", "USec"): value for name, value in re.findall(r"^(\w+)=(\w+)$", text, re.MULTILINE)
                             if name not in unit["unknown_settings"]}
-    elif action == "show" and "--property=UnitPath" in sys.argv:  # a setting of systemd, not of a unit
-        print(" ".join(unit["searched"]))
     elif action == "show":
+        # systemd looks again for drop-ins only in the folders that it knows.
+        read = [unit["dropins"], unit["written"]] == [dropins_now(unit["folders"]), written([unit["file"], *unit["dropins"]])]
         shown = {
+            "UnitPath": " ".join(unit["searched"]),
+            "UnitsLoadTimestamp": unit["loaded"],
+            "UnitsLoadStartTimestamp": unit["booted"],
+        } if "vault.service" not in sys.argv else {
             "LoadState": "loaded" if unit["installed"] else "not-found",
             "ActiveState": "active" if active else "inactive",
             "UnitFileState": "enabled" if unit["enabled"] else "disabled",
@@ -67,7 +112,7 @@ def main(action, unit):
             "Names": " ".join(unit["names"]),
             "FragmentPath": unit["file"],
             "DropInPaths": " ".join(unit["dropins"]),
-            "NeedDaemonReload": "no" if list(dropins_now(unit["folder"])) == [unit["dropins"], unit["dropins_written"]] else "yes",
+            "NeedDaemonReload": "no" if read else "yes",
             "ExecMainStartTimestamp": unit["started"],
             # Without the drop-in, these are systemd's own values.
             "LimitCORE": "infinity", "MemorySwapMax": "infinity", "LogRateLimitIntervalUSec": "0", "LogRateLimitBurst": "0",
@@ -75,7 +120,7 @@ def main(action, unit):
             "ExecStart": f"{{ path={unit['exec'].split()[0]} ; argv[]={unit['exec']} ; ignore_errors=no ; pid=0 }}",
         }
         for name in sys.argv[-1].removeprefix("--property=").split(","):
-            print(f"{name}={shown[name]}")
+            print(f"{name}={'' if name in unit['silent'] else shown[name]}")
     elif action in ("enable", "disable"):
         unit["enabled"] = action == "enable"
     elif action == "stop":
@@ -92,8 +137,7 @@ def main(action, unit):
             ready = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             ready.bind("")  # the kernel gives it a name
             ready.settimeout(0.1)
-            now = datetime.datetime.now(datetime.timezone.utc)
-            unit["started"] = f"{now:%a %Y-%m-%d %H:%M:%S.%f} UTC"
+            unit["started"] = now()
             with open(os.path.join(FOLDER, "journal"), "ab") as journal:
                 # At its end Vault writes a list of its threads to TMPDIR. The
                 # package's unit gives it a /tmp of its own.
@@ -113,9 +157,17 @@ def main(action, unit):
         sys.exit(f"the stand-in for systemctl does not know {action}")
 
 
-# A test in the background can have SIGINT ignored, and so would what it starts.
-# systemd starts every program with the signals as usual.
-signal.signal(signal.SIGINT, signal.SIG_DFL)
+if os.path.exists(os.path.join(FOLDER, "waiting")):
+    with open(os.path.join(FOLDER, "waiting"), "a", encoding="ascii") as waiting:
+        print(*sorted(each.name for each in signal.pthread_sigmask(signal.SIG_BLOCK, [])), file=waiting)
+# A test in the background can have SIGINT ignored, and what the script starts
+# has signals that wait. Vault would inherit both. systemd starts every program
+# with the signals as usual.
+for each in signal.pthread_sigmask(signal.SIG_BLOCK, []):
+    signal.signal(each, signal.SIG_IGN)  # forgets one that has come
+signal.pthread_sigmask(signal.SIG_SETMASK, [])
+for each in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(each, signal.SIG_DFL)
 with open(os.path.join(FOLDER, "unit.json"), encoding="ascii") as state:
     known = json.load(state)
 main(sys.argv[1], known)
