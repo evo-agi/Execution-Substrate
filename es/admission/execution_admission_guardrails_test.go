@@ -170,8 +170,8 @@ func TestResolvedExecutionPlanPostFreezeConsumerGuardrails(t *testing.T) {
 	}
 	mountSource := mustReadAdmissionSource(t, "mounts.go")
 	mountParserSource := admissionSourceSection(t, mountSource, "func validateRuntimeMountArchive", "func materializeValidatedMountEntries")
-	assertAdmissionFoundationOmitsAll(t, "governed mount parser candidate-only limits", mountParserSource,
-		"maxRuntimeMountEntries", "maxRuntimeMountEntryName", "make([]byte, int(header.Size))",
+	assertAdmissionFoundationOmitsAll(t, "governed mount parser body allocation", mountParserSource,
+		"make([]byte, int(header.Size))",
 	)
 
 	mountFile := mustParseAdmissionSource(t, "mounts.go")
@@ -627,12 +627,12 @@ func hidden() { newResolvedRuntimeCommand() }
 	const hookBaseline = `package admission
 type stagingCustody struct{}
 var beforeStagingChildRegistrationStatForTest func(relativePath string, fd int, directory bool)
-func (custody *stagingCustody) ensureDirectory() {
+func (custody *stagingCustody) ensureChildDirectory() {
 	if beforeStagingChildRegistrationStatForTest != nil {
 		beforeStagingChildRegistrationStatForTest("child", 1, true)
 	}
 }
-func (custody *stagingCustody) writeFileWithHookAndParentMode() {
+func (custody *stagingCustody) createFile() {
 	if beforeStagingChildRegistrationStatForTest != nil {
 		beforeStagingChildRegistrationStatForTest("child", 1, false)
 	}
@@ -648,8 +648,8 @@ func (custody *stagingCustody) writeFileWithHookAndParentMode() {
 		to   string
 	}{
 		{"nonnil production hook initializer", "var beforeStagingChildRegistrationStatForTest func(relativePath string, fd int, directory bool)", "var beforeStagingChildRegistrationStatForTest func(relativePath string, fd int, directory bool) = func(string, int, bool) {}"},
-		{"production hook assignment", "func (custody *stagingCustody) ensureDirectory() {", "func assignHook() { beforeStagingChildRegistrationStatForTest = func(string, int, bool) {} }\nfunc (custody *stagingCustody) ensureDirectory() {"},
-		{"unreviewed hook use", "func (custody *stagingCustody) ensureDirectory() {", "func unreviewedHookUse() { _ = beforeStagingChildRegistrationStatForTest }\nfunc (custody *stagingCustody) ensureDirectory() {"},
+		{"production hook assignment", "func (custody *stagingCustody) ensureChildDirectory() {", "func assignHook() { beforeStagingChildRegistrationStatForTest = func(string, int, bool) {} }\nfunc (custody *stagingCustody) ensureChildDirectory() {"},
+		{"unreviewed hook use", "func (custody *stagingCustody) ensureChildDirectory() {", "func unreviewedHookUse() { _ = beforeStagingChildRegistrationStatForTest }\nfunc (custody *stagingCustody) ensureChildDirectory() {"},
 	} {
 		t.Run(mutation.name, func(t *testing.T) {
 			mutant := strings.Replace(hookBaseline, mutation.from, mutation.to, 1)
@@ -1829,10 +1829,17 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			label:        "descriptor-taking run-root claim",
 			functionName: "claimStagingCustodyFromQualifiedRoot",
 			want: map[string]int{
-				"es/admission/reliable_submit_operational_handoff.go:operationalDomain.createOperationalStage": 1,
-				"es/admission/staging_custody.go:claimStagingCustody":                                          1,
-				"es/admission/staging_custody.go:probeStagingCustodyCapabilities":                              1,
-				"es/admission/submit.go:Service.Submit":                                                        1,
+				"es/admission/staging_custody.go:claimStagingCustody":             1,
+				"es/admission/staging_custody.go:probeStagingCustodyCapabilities": 1,
+				"es/admission/submit.go:Service.Submit":                           1,
+			},
+		},
+		{
+			label:        "run-root constructor",
+			functionName: "claimRunRoot",
+			want: map[string]int{
+				"es/admission/reliable_submit_operational_handoff.go:operationalDomain.claimOperationalStage": 1,
+				"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot":                        1,
 			},
 		},
 		{
@@ -1937,16 +1944,17 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			functionName: "requireOpenedDirectoryOwnedByRootsUser",
 			want: map[string]int{
 				"es/admission/execution_roots.go:qualifiedExecutionRoots.probeStagedDirectory": 1,
-				"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot":         1,
-				"es/admission/staging_custody.go:stagingCustody.ensureDirectory":               1,
+				"es/admission/staging_custody.go:claimRunRoot":                                 1,
+				"es/admission/staging_custody.go:stagingCustody.ensureChildDirectory":          1,
 			},
 		},
 		{
 			label:        "staged file modes the startup probe proves",
 			functionName: "stagedFileModes",
 			want: map[string]int{
-				"es/admission/execution_roots.go:qualifiedExecutionRoots.probeStagedEntries":    1,
-				"es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode": 1,
+				"es/admission/execution_roots.go:qualifiedExecutionRoots.probeStagedEntries": 1,
+				"es/admission/staging_custody.go:stagingCustody.writeFileWithHook":           1,
+				"es/admission/staging_custody.go:custodyTreeWriter.writeFile":                1,
 			},
 		},
 		{
@@ -1955,6 +1963,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			want: map[string]int{
 				"es/admission/execution_roots.go:qualifiedExecutionRoots.probeStagedEntries": 1,
 				"es/admission/staging_custody.go:stagingCustody.ensureDirectory":             1,
+				"es/admission/staging_custody.go:stagingCustody.newTreeWriter":               1,
 			},
 		},
 		{
@@ -2020,8 +2029,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 				"es/admission/executionpackage.go:executionPackageLayout.stagePayload":                    1,
 				"es/admission/executionpackage.go:executionPackageLayout.stageWorkloadVaultTrustMaterial": 1,
 				"es/admission/mounts.go:materializeValidatedRuntimeMounts":                                2,
-				"es/admission/mounts.go:materializeValidatedMountEntries":                                 2,
-				"es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode":           1,
+				"es/admission/staging_custody.go:stagingCustody.writeFileWithHook":                        1,
 			},
 		},
 		{
@@ -2035,10 +2043,43 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			},
 		},
 		{
-			label:        "governed mount file mutation uses explicit workload-readable parent mode",
+			label:        "governed mount tree writer",
 			receiverName: "stagingCustody",
-			functionName: "writeFileWithParentMode",
+			functionName: "newTreeWriter",
 			want:         map[string]int{"es/admission/mounts.go:materializeValidatedMountEntries": 1},
+		},
+		{
+			label:        "governed mount directory mutation",
+			receiverName: "custodyTreeWriter",
+			functionName: "enterDirectory",
+			want: map[string]int{
+				"es/admission/mounts.go:materializeValidatedMountEntries":     1,
+				"es/admission/staging_custody.go:custodyTreeWriter.writeFile": 1,
+			},
+		},
+		{
+			label:        "governed mount file mutation",
+			receiverName: "custodyTreeWriter",
+			functionName: "writeFile",
+			want:         map[string]int{"es/admission/mounts.go:materializeValidatedMountEntries": 1},
+		},
+		{
+			label:        "custody child directory creation",
+			receiverName: "stagingCustody",
+			functionName: "ensureChildDirectory",
+			want: map[string]int{
+				"es/admission/staging_custody.go:stagingCustody.ensureDirectory":   1,
+				"es/admission/staging_custody.go:custodyTreeWriter.enterDirectory": 1,
+			},
+		},
+		{
+			label:        "custody file creation",
+			receiverName: "stagingCustody",
+			functionName: "createFile",
+			want: map[string]int{
+				"es/admission/staging_custody.go:stagingCustody.writeFileWithHook": 1,
+				"es/admission/staging_custody.go:custodyTreeWriter.writeFile":      1,
+			},
 		},
 	}
 	for _, inventory := range inventories {
@@ -2088,10 +2129,10 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			"es/admission/execution_roots.go:qualifiedExecutionRoots.probeNaturalResultDirectory":       1,
 			"es/admission/execution_roots.go:qualifiedExecutionRoots.probeStagedDirectory":              1,
 			"es/admission/results.go:openRetainedResultDirectoryFromQualifiedRoot":                      1,
-			"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot":                      1,
+			"es/admission/staging_custody.go:claimRunRoot":                                              1,
 			"es/admission/staging_custody.go:openQualifiedDirectoryClean":                               1,
 			"es/admission/staging_custody.go:probeStagingCustodyCapabilities":                           1,
-			"es/admission/staging_custody.go:stagingCustody.ensureDirectory":                            1,
+			"es/admission/staging_custody.go:stagingCustody.ensureChildDirectory":                       1,
 		},
 		"golang.org/x/sys/unix.Openat": {
 			"es/admission/staging_custody_darwin.go:platformOpenAtNoFollow": 1,
@@ -2106,9 +2147,9 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			"es/admission/result_auth.go:retainedResultDirectory.publishRetainedResultRecord":     1,
 			"es/admission/results.go:retainedResultDirectory.createTempFile":                      1,
 			"es/admission/results.go:retainedResultDirectory.ensureNormalizationEvidenceWithHook": 1,
-			"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot":                1,
-			"es/admission/staging_custody.go:stagingCustody.ensureDirectory":                      1,
-			"es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode":       1,
+			"es/admission/staging_custody.go:claimRunRoot":                                        1,
+			"es/admission/staging_custody.go:stagingCustody.ensureChildDirectory":                 1,
+			"es/admission/staging_custody.go:stagingCustody.createFile":                           1,
 		},
 		"golang.org/x/sys/unix.Fchmod": {
 			"es/admission/execution_roots.go:probeRetainedResultFile":                             1,
@@ -2117,13 +2158,16 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			"es/admission/result_auth.go:retainedResultDirectory.publishRetainedResultRecord":     1,
 			"es/admission/results.go:retainedResultDirectory.createTempFile":                      1,
 			"es/admission/results.go:retainedResultDirectory.ensureNormalizationEvidenceWithHook": 1,
-			"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot":                1,
-			"es/admission/staging_custody.go:stagingCustody.ensureDirectory":                      1,
-			"es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode":       1,
+			"es/admission/staging_custody.go:claimRunRoot":                                        1,
+			"es/admission/staging_custody.go:stagingCustody.ensureChildDirectory":                 1,
+			"es/admission/staging_custody.go:stagingCustody.createFile":                           1,
 		},
 		"golang.org/x/sys/unix.Symlinkat": {
 			"es/admission/execution_roots.go:qualifiedExecutionRoots.probeCapabilities": 1,
 			"es/admission/staging_custody.go:probeStagingCustodyCapabilities":           1,
+		},
+		"golang.org/x/sys/unix.Ftruncate": {
+			"es/admission/staging_custody.go:stagingCustody.reopenStagedFile": 1,
 		},
 		"golang.org/x/sys/unix.Write": {
 			"es/admission/staging_custody.go:writeAllDescriptor": 1,
@@ -2140,11 +2184,13 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 	}
 
 	wantCustodyReturns := []string{
-		"es/admission/reliable_submit_operational_handoff.go:operationalDomain.createOperationalStage",
+		"es/admission/reliable_submit_operational_handoff.go:operationalDomain.claimOperationalStage",
+		"es/admission/reliable_submit_operational_handoff.go:operationalDomain.takeOverOperationalStage",
+		"es/admission/staging_custody.go:claimRunRoot",
 		"es/admission/staging_custody.go:claimStagingCustody",
 		"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot",
 	}
-	wantCustodyConstructors := []string{"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot"}
+	wantCustodyConstructors := []string{"es/admission/staging_custody.go:claimRunRoot"}
 	wantStagedProducers := []string{"es/admission/executionpackage.go:materializeExecutionInputs"}
 	wantStagedConstructors := []string{"es/admission/executionpackage.go:materializeExecutionInputs"}
 	wantCustodyAcceptors := []string{
@@ -2502,8 +2548,14 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 			mapBesideSynchronizationSet[item] = true
 		}
 		for _, pkg := range scoped {
-			if refs := pkg.referencesToPackageFunction("golang.org/x/sys/unix", "Flock"); len(refs) != 0 {
-				t.Fatalf("unix.Flock entered production namespace authority in %s: %v", view.target, refs)
+			// The one reviewed file lock is the lock of a keyed run's own
+			// staging root. It covers one run, not a root or a pair of roots.
+			wantFlock := map[string]int{}
+			if pkg.importPath == "execution-substrate/es/admission" {
+				wantFlock["es/admission/staging_custody.go:claimRunRoot"] = 1
+			}
+			if err := validateTypedReferenceInventory("unix.Flock", pkg.referencesToPackageFunction("golang.org/x/sys/unix", "Flock"), wantFlock, true); err != nil {
+				t.Fatalf("a file lock entered production namespace authority in %s: %v", view.target, err)
 			}
 			for fileName, source := range pkg.sources {
 				sourceKey := pkg.importPath + ":" + fileName
@@ -3003,10 +3055,20 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 	storeAccessInventories := []accessInventory{
 		// The seam that replaces the COMMIT of an admission write in the store's
 		// own tests. No production code sets it: the one place that makes a
-		// custody leaves it nil, and the admission write reads it twice.
+		// custody leaves it nil, and the admission write reads it once.
 		{"OperationalCustody", "admissionCommit", map[string]int{
 			storeHandoff + "OpenProvisionedOperationalCustody|zero-initializer":  1,
-			storeAdmission + "OperationalCustody.operationalAdmissionWrite|read": 2,
+			storeAdmission + "OperationalCustody.operationalAdmissionWrite|read": 1,
+		}},
+		// The admission write carries the commit seam in its turn value. It is
+		// set once by the admission write and read only by the store's write;
+		// the wrapper value's other occurrences are whole-value declarations.
+		{"operationalAdmissionTurn", "commitAttempt", map[string]int{
+			"es/admission/internal/reliablesubmit/sqlite_operational_admission.go:sqliteClaimStore.writeOperationalAdmission|read":          1,
+			"es/admission/internal/reliablesubmit/sqlite_operational_admission.go:sqliteClaimStore.writeOperationalAdmission|read+closure":  1,
+			"es/admission/internal/reliablesubmit/sqlite_operational_admission.go:sqliteClaimStore.writeOperationalAdmission|whole-declare": 1,
+			"es/admission/internal/reliablesubmit/store.go:<package>|whole-declare":                                                         1,
+			storeAdmission + "OperationalCustody.operationalAdmissionWrite|initializer":                                                     1,
 		}},
 	}
 	validateObject := func(views []typedProductionView, inventory fieldInventory) error {
@@ -8891,12 +8953,18 @@ es/admission/runtimeidentity.go:runtimeIdentityHandoff.workspaceDir
 es/admission/runtimeidentity.go:runtimeIdentityHandoffForRun
 es/admission/service.go:decodeBoundedCompatibleJSONDocumentResponse
 es/admission/service.go:decodeCompatibleJSONDocument
+es/admission/staging_custody.go:claimRunRoot
 es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot
 es/admission/staging_custody.go:cleanCustodyRelative
+es/admission/staging_custody.go:compareTreePaths
 es/admission/staging_custody.go:custodyExpectedNode.isDirectory
 es/admission/staging_custody.go:custodyIdentityFromStat
 es/admission/staging_custody.go:custodyIdentityIsDirectory
 es/admission/staging_custody.go:custodyIdentityIsRegular
+es/admission/staging_custody.go:custodyTreeWriter.close
+es/admission/staging_custody.go:custodyTreeWriter.closeBelow
+es/admission/staging_custody.go:custodyTreeWriter.enterDirectory
+es/admission/staging_custody.go:custodyTreeWriter.writeFile
 es/admission/staging_custody.go:newCustodyExpectedDirectory
 es/admission/staging_custody.go:newCustodyExpectedFile
 es/admission/staging_custody.go:openAbsoluteDirectoryNoFollow
@@ -8913,18 +8981,21 @@ es/admission/staging_custody.go:stagedDirectoryModes
 es/admission/staging_custody.go:stagedFileModes
 es/admission/staging_custody.go:stagedModeProbedAtStartup
 es/admission/staging_custody.go:stagingCustody.close
+es/admission/staging_custody.go:stagingCustody.createFile
+es/admission/staging_custody.go:stagingCustody.ensureChildDirectory
 es/admission/staging_custody.go:stagingCustody.ensureDirectory
+es/admission/staging_custody.go:stagingCustody.newTreeWriter
 es/admission/staging_custody.go:stagingCustody.openRegisteredDirectoryNode
+es/admission/staging_custody.go:stagingCustody.reopenStagedFile
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff
 es/admission/staging_custody.go:stagingCustody.revalidateDirectoryChildren
 es/admission/staging_custody.go:stagingCustody.revalidateExpectedChildAt
+es/admission/staging_custody.go:stagingCustody.revalidateFinishedDirectory
 es/admission/staging_custody.go:stagingCustody.validExpectedIdentity
 es/admission/staging_custody.go:stagingCustody.verifyRootIdentity
 es/admission/staging_custody.go:stagingCustody.verifyVisibleRootIdentity
 es/admission/staging_custody.go:stagingCustody.writeFile
 es/admission/staging_custody.go:stagingCustody.writeFileWithHook
-es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode
-es/admission/staging_custody.go:stagingCustody.writeFileWithParentMode
 es/admission/staging_custody.go:validCustodyComponent
 es/admission/staging_custody.go:validateExpectedDirectoryEntries
 es/admission/staging_custody.go:writeAllDescriptor
@@ -8934,33 +9005,37 @@ es/admission/submit.go:Service.Submit#post-freeze
 es/admission/submit.go:buildNomadJobSpec
 es/admission/submit.go:nomadClient.submitJob
 es/admission/submit.go:nomadTaskMeta
+es/admission/submit.go:requestEndedSubmissionError
 es/admission/submit.go:stagingClaimSubmissionError
 `),
 		external: planInventoryOccurrences(`
-builtin.append 17
+builtin.append 19
 builtin.copy 3
 builtin.delete 1
-builtin.len 34
-builtin.make 12
+builtin.len 42
+builtin.make 11
 bytes:bytes.NewReader 1
+context:context.Cause 1
 crypto/rand:crypto/rand.Read 1
 crypto/subtle:crypto/subtle.ConstantTimeCompare 1
 encoding/hex:encoding/hex.EncodeToString 1
 encoding/json:(*encoding/json.Decoder).Decode 2
 encoding/json:encoding/json.Marshal 1
 encoding/json:encoding/json.NewDecoder 1
-errors:errors.Is 8
-errors:errors.Join 4
+errors:errors.Is 13
+errors:errors.Join 5
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
-fmt:fmt.Errorf 115
+fmt:fmt.Errorf 122
 fmt:fmt.Sprintf 3
-golang.org/x/sys/unix:golang.org/x/sys/unix.Close 57
+golang.org/x/sys/unix:golang.org/x/sys/unix.Close 38
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchown 3
-golang.org/x/sys/unix:golang.org/x/sys/unix.Fstat 25
-golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 8
+golang.org/x/sys/unix:golang.org/x/sys/unix.Flock 1
+golang.org/x/sys/unix:golang.org/x/sys/unix.Fstat 26
+golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 9
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatfs 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fsync 1
+golang.org/x/sys/unix:golang.org/x/sys/unix.Ftruncate 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Getfsstat 2
 golang.org/x/sys/unix:golang.org/x/sys/unix.Mkdirat 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Open 3
@@ -8987,40 +9062,54 @@ path/filepath:path/filepath.ToSlash 1
 path:path.Clean 1
 path:path.Dir 1
 path:path.Join 3
+slices:slices.Clone 1
 slices:slices.Compact 1
 slices:slices.Sort 1
+slices:slices.SortFunc 1
 strconv:strconv.Itoa 2
 strings:strings.Clone 2
+strings:strings.Compare 1
 strings:strings.ContainsRune 1
+strings:strings.Cut 2
 strings:strings.HasPrefix 4
 strings:strings.IndexByte 1
-strings:strings.Join 1
+strings:strings.Join 2
 strings:strings.LastIndexByte 2
 strings:strings.NewReader 1
-strings:strings.Split 5
+strings:strings.Split 6
 strings:strings.TrimPrefix 3
 strings:strings.TrimSpace 8
 `),
 		dynamic: planInventoryOccurrences(`
+es/admission/mounts.go:materializeValidatedMountEntries->context:(context.Context).Err 1
 es/admission/mounts.go:materializeValidatedRuntimeMounts-><builtin>:(error).Error 1
+es/admission/mounts.go:materializeValidatedRuntimeMounts->context:(context.Context).Err 1
 es/admission/nomad_access.go:nomadClient.verifyAccessControl->io:(io.Closer).Close 2
-es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot->call-through-failAfterCreation 10
-es/admission/staging_custody.go:stagingCustody.ensureDirectory->call-through-beforeStagingChildRegistrationStatForTest 1
-es/admission/staging_custody.go:stagingCustody.ensureDirectory->reviewed-package-global.beforeStagingChildRegistrationStatForTest 2
+es/admission/staging_custody.go:claimRunRoot->call-through-failAfterCreation 11
+es/admission/staging_custody.go:stagingCustody.ensureChildDirectory->call-through-beforeStagingChildRegistrationStatForTest 1
+es/admission/staging_custody.go:stagingCustody.ensureChildDirectory->reviewed-package-global.beforeStagingChildRegistrationStatForTest 2
+es/admission/staging_custody.go:stagingCustody.reopenStagedFile->call-through-fail 3
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->call-through-beforeStagingHandoffValidationForTest 1
+es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->context:(context.Context).Err 1
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->reviewed-package-global.beforeStagingHandoffValidationForTest 2
-es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode->call-through-afterCreate 1
-es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode->call-through-beforeStagingChildRegistrationStatForTest 1
-es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode->reviewed-package-global.beforeStagingChildRegistrationStatForTest 2
+es/admission/staging_custody.go:stagingCustody.createFile->call-through-afterCreate 1
+es/admission/staging_custody.go:stagingCustody.createFile->call-through-beforeStagingChildRegistrationStatForTest 1
+es/admission/staging_custody.go:stagingCustody.createFile->reviewed-package-global.beforeStagingChildRegistrationStatForTest 2
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->call-through-validateExpected 1
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->execution-substrate/es/admission:(execution-substrate/es/admission.directoryEntryReader).ReadDir 1
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->io/fs:(io/fs.DirEntry).Name 1
+es/admission/submit.go:Service.Submit#post-freeze->context:(context.Context).Err 1
 es/admission/submit.go:Service.Submit#post-freeze->reviewed-trust-recheck.recheckTrustBeforeRegister 1
 es/admission/submit.go:nomadClient.submitJob->io:(io.Closer).Close 1
 `),
 		closures: planInventoryWords(`
-es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot:func-literal
+es/admission/mounts.go:materializeValidatedMountEntries:func-literal
+es/admission/mounts.go:materializeValidatedMountEntries:func-literal
+es/admission/staging_custody.go:claimRunRoot:func-literal
 es/admission/staging_custody.go:openQualifiedDirectoryClean:func-literal
+es/admission/staging_custody.go:stagingCustody.ensureChildDirectory:func-literal
+es/admission/staging_custody.go:stagingCustody.reopenStagedFile:func-literal
+es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff:func-literal
 es/admission/staging_custody.go:stagingCustody.revalidateDirectoryChildren:func-literal
 es/admission/staging_custody.go:stagingCustody.revalidateExpectedChildAt:func-literal
 es/admission/submit.go:Service.Submit#post-freeze:func-literal
@@ -9046,15 +9135,12 @@ es/admission/submit.go:nomadClient.submitJob->execution-substrate/es/admission.d
 			linuxReachable = append(linuxReachable, strings.Replace(value, "staging_custody_darwin.go", "staging_custody_linux.go", 1))
 		}
 		linuxReachable = append(linuxReachable, planInventoryWords(`
-es/admission/execution_roots_linux.go:decodeLinuxMountInfoPath
 es/admission/execution_roots_linux.go:linuxHasDescendantMount
 es/admission/execution_roots_linux.go:observeLinuxExecutionRoot
 es/admission/execution_roots_linux.go:parseLinuxMountInfo
-es/admission/execution_roots_linux.go:parseLinuxMountInfoDevice
 es/admission/execution_roots_linux.go:platformObserveExecutionRoots
 es/admission/execution_roots_linux.go:readBoundedLinuxMountInfo
 es/admission/execution_roots_linux.go:readStableLinuxMountInfo
-es/admission/execution_roots_linux.go:validLinuxMountInfoToken
 es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 `)...)
 		inventory.reachable = linuxReachable
@@ -9062,28 +9148,33 @@ es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 builtin.append 20
 builtin.copy 3
 builtin.delete 1
-builtin.len 57
-builtin.make 14
+builtin.len 51
+builtin.make 13
 bytes:bytes.Equal 1
 bytes:bytes.NewReader 1
 bytes:bytes.Split 1
+context:context.Cause 1
 crypto/rand:crypto/rand.Read 1
 crypto/subtle:crypto/subtle.ConstantTimeCompare 1
 encoding/hex:encoding/hex.EncodeToString 1
 encoding/json:(*encoding/json.Decoder).Decode 2
 encoding/json:encoding/json.Marshal 1
 encoding/json:encoding/json.NewDecoder 1
-errors:errors.Is 8
-errors:errors.Join 4
+errors:errors.Is 13
+errors:errors.Join 5
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
-fmt:fmt.Errorf 139
+execution-substrate/internal/mountinfo:(execution-substrate/internal/mountinfo.Record).IsNamespace 1
+execution-substrate/internal/mountinfo:execution-substrate/internal/mountinfo.ParseRecord 1
+fmt:fmt.Errorf 132
 fmt:fmt.Sprintf 4
-golang.org/x/sys/unix:golang.org/x/sys/unix.Close 57
+golang.org/x/sys/unix:golang.org/x/sys/unix.Close 38
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchown 3
-golang.org/x/sys/unix:golang.org/x/sys/unix.Fstat 25
-golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 8
+golang.org/x/sys/unix:golang.org/x/sys/unix.Flock 1
+golang.org/x/sys/unix:golang.org/x/sys/unix.Fstat 26
+golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 9
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fsync 1
+golang.org/x/sys/unix:golang.org/x/sys/unix.Ftruncate 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Major 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Minor 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Mkdirat 3
@@ -9111,23 +9202,21 @@ path/filepath:path/filepath.Dir 1
 path/filepath:path/filepath.IsAbs 2
 path/filepath:path/filepath.Join 11
 path/filepath:path/filepath.ToSlash 1
-path:path.Clean 4
+path:path.Clean 3
 path:path.Dir 1
 path:path.IsAbs 2
 path:path.Join 4
+slices:slices.Clone 1
 slices:slices.Compact 1
 slices:slices.Sort 1
+slices:slices.SortFunc 1
 strconv:strconv.Itoa 2
-strconv:strconv.ParseUint 4
-strings:(*strings.Builder).Grow 1
-strings:(*strings.Builder).String 1
-strings:(*strings.Builder).WriteByte 5
 strings:strings.Clone 2
+strings:strings.Compare 1
 strings:strings.ContainsRune 1
-strings:strings.Fields 1
-strings:strings.HasPrefix 6
-strings:strings.IndexByte 1
-strings:strings.Join 1
+strings:strings.Cut 2
+strings:strings.HasPrefix 4
+strings:strings.Join 2
 strings:strings.LastIndexByte 2
 strings:strings.NewReader 1
 strings:strings.Split 6
@@ -9709,10 +9798,10 @@ func validatePlanReviewedChildRegistrationHook(pkg *typedProductionPackage) (*ty
 		return nil, fmt.Errorf("reviewed child registration hook declaration moved or multiplied: %d", declarations)
 	}
 	want := map[string]int{
-		fileName + ":stagingCustody.ensureDirectory|reference":                  1,
-		fileName + ":stagingCustody.ensureDirectory|direct-call":                1,
-		fileName + ":stagingCustody.writeFileWithHookAndParentMode|reference":   1,
-		fileName + ":stagingCustody.writeFileWithHookAndParentMode|direct-call": 1,
+		fileName + ":stagingCustody.ensureChildDirectory|reference":   1,
+		fileName + ":stagingCustody.ensureChildDirectory|direct-call": 1,
+		fileName + ":stagingCustody.createFile|reference":             1,
+		fileName + ":stagingCustody.createFile|direct-call":           1,
 	}
 	got := make(map[string]int)
 	for _, reference := range pkg.referencesTo(hook) {
@@ -10673,11 +10762,12 @@ func validateStaticArchiveCompletionBody(pkg *typedProductionPackage) error {
 }
 
 func validateSemanticCallFlow(pkg *typedProductionPackage) error {
-	if err := validateSemanticCallSequence(pkg, "", "claimStagingCustodyFromQualifiedRoot", []semanticCallDefinition{
+	if err := validateSemanticCallSequence(pkg, "", "claimRunRoot", []semanticCallDefinition{
 		{label: "revalidate configured root", receiver: "qualifiedDirectory", name: "verifyVisible"},
 		{label: "exclusively create run root", importPath: "golang.org/x/sys/unix", name: "Mkdirat"},
 		{label: "capture claimed identity", importPath: "golang.org/x/sys/unix", name: "Fstatat"},
 		{label: "open claimed root without following", name: "platformOpenAtNoFollow"},
+		{label: "lock a keyed root before changing it", importPath: "golang.org/x/sys/unix", name: "Flock"},
 		{label: "set claimed owner", importPath: "golang.org/x/sys/unix", name: "Fchown"},
 		{label: "set claimed mode", importPath: "golang.org/x/sys/unix", name: "Fchmod"},
 		{label: "initialize expected tree", name: "newCustodyExpectedDirectory"},
@@ -10698,10 +10788,17 @@ func validateSemanticCallFlow(pkg *typedProductionPackage) error {
 			label:      "descriptor-taking run-root claim",
 			definition: semanticCallDefinition{name: "claimStagingCustodyFromQualifiedRoot"},
 			want: map[string]int{
-				"es/admission/reliable_submit_operational_handoff.go:operationalDomain.createOperationalStage": 1,
-				"es/admission/staging_custody.go:claimStagingCustody":                                          1,
-				"es/admission/staging_custody.go:probeStagingCustodyCapabilities":                              1,
-				"es/admission/submit.go:Service.Submit":                                                        1,
+				"es/admission/staging_custody.go:claimStagingCustody":             1,
+				"es/admission/staging_custody.go:probeStagingCustodyCapabilities": 1,
+				"es/admission/submit.go:Service.Submit":                           1,
+			},
+		},
+		{
+			label:      "run-root constructor",
+			definition: semanticCallDefinition{name: "claimRunRoot"},
+			want: map[string]int{
+				"es/admission/reliable_submit_operational_handoff.go:operationalDomain.claimOperationalStage": 1,
+				"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot":                        1,
 			},
 		},
 		{label: "materialization entry point", definition: semanticCallDefinition{name: "materializeExecutionInputs"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_handoff.go:Service.advanceOperational": 1}},
@@ -10958,8 +11055,8 @@ func TestResourceAndFilesystemCustodySourceGuardrails(t *testing.T) {
 
 	custodySource := mustReadAdmissionSource(t, "staging_custody.go")
 	assertAdmissionFoundationContainsAll(t, "retained custody and no pathname cleanup", custodySource,
-		"type custodyExpectedNode struct", "children map[string]*custodyExpectedNode", "expectedRoot", "*custodyExpectedNode", "strings.Clone(component)", "strings.Clone(name)",
-		"func (custody *stagingCustody) revalidateBeforeHandoff", "stack := []custodyDirectoryValidation", "func validateExpectedDirectoryEntries", "reader.ReadDir(1)", "maximumObserved := len(expectedChildren) + 1",
+		"type custodyExpectedNode struct", "children map[string]*custodyExpectedNode", "expectedRoot", "*custodyExpectedNode", "parent.children[strings.Clone(name)] = expected", "parent.children[strings.Clone(name)] = newCustodyExpectedFile(identity)",
+		"func (custody *stagingCustody) revalidateBeforeHandoff", "path := []custodyHeldDirectory", "func validateExpectedDirectoryEntries", "reader.ReadDir(1)", "maximumObserved := len(expectedChildren) + 1",
 	)
 	assertAdmissionFoundationOmitsAll(t, "hierarchical expected tree has no cumulative-path index", custodySource,
 		"nodes map[string]custodyIdentity", "map[string]custodyIdentity", "custody.nodes", "expectedPaths", "expectedByPath",
@@ -10977,18 +11074,22 @@ func TestResourceAndFilesystemCustodySourceGuardrails(t *testing.T) {
 	)
 	directoryValidationSource := admissionSourceSection(t, custodySource, "func (custody *stagingCustody) revalidateDirectoryChildren", "type directoryEntryReader interface")
 	assertAdmissionFoundationContainsAll(t, "fresh independent directory enumeration", directoryValidationSource,
-		"unix.Fstat(directoryFD, &directoryBefore)",
-		"enumerationFD, err := platformOpenAtNoFollow(directoryFD, \".\", unix.O_RDONLY|unix.O_DIRECTORY, 0, true)",
+		"unix.Fstat(directory.fd, &directory.entered)",
+		"enumerationFD, err := platformOpenAtNoFollow(directory.fd, \".\", unix.O_RDONLY|unix.O_DIRECTORY, 0, true)",
 		"stream := os.NewFile(uintptr(enumerationFD), \"custody-directory\")",
-		"unix.Fstat(directoryFD, &directoryAfter)",
+		"unix.Fstat(directory.fd, &finished)",
 	)
 	assertAdmissionFoundationOmitsAll(t, "enumeration cannot share the identity descriptor cursor", directoryValidationSource,
-		"unix.Dup(directoryFD)", "unix.Dup(enumerationFD)", "ReadDir(-1)",
+		"unix.Dup(", "ReadDir(-1)",
 	)
 	revalidationSource := admissionSourceSection(t, custodySource, "func (custody *stagingCustody) revalidateBeforeHandoff", "func (custody *stagingCustody) revalidateDirectoryChildren")
 	assertAdmissionFoundationContainsAll(t, "iterative expected-tree validation", revalidationSource,
-		"stack := []custodyDirectoryValidation", "for len(stack) != 0", "stack = append(stack, children...)",
+		"path := []custodyHeldDirectory", "for len(path) != 0", "path = append(path, custodyHeldDirectory{",
+		"custody.revalidateExpectedChildAt(current.fd, child.name, child.node)",
 	)
+	if opened := strings.Count(revalidationSource, "openRegisteredDirectoryNode("); opened != 1 {
+		t.Fatalf("handoff validation resolves %d paths from the run root, want only the run root itself: a path resolved again for each directory costs the square of the depth", opened)
+	}
 	resultsSource := mustReadAdmissionSource(t, "results.go")
 	assertAdmissionFoundationOmitsAll(t, "retained result path fallbacks", resultsSource,
 		"filepath.Walk", "filepath.WalkDir", "os.Lstat", "os.Rename(", "os.CreateTemp", "unix.Linkat",
@@ -11044,7 +11145,7 @@ func TestResourceAndFilesystemCustodySourceGuardrails(t *testing.T) {
 		"maybeCleanupSuccessfulStageRoot", "representsUnambiguousSuccessfulCompletion", "openClaimedStagingCustody", "custody.cleanup()", "StagingRootDir",
 	)
 	submitSource := mustReadAdmissionSource(t, "submit.go")
-	assertAdmissionFoundationContainsAll(t, "submit closes and retains custody", submitSource, "_ = custody.close()", "custody.revalidateBeforeHandoff()")
+	assertAdmissionFoundationContainsAll(t, "submit closes and retains custody", submitSource, "_ = custody.close()", "custody.revalidateBeforeHandoff(ctx)")
 	assertAdmissionFoundationOmitsAll(t, "submit has no whole-root cleanup", submitSource, "custody.cleanup()", "custody.retain()", "submission failed and staged execution cleanup failed")
 
 	darwinSource := mustReadAdmissionSource(t, "staging_custody_darwin.go")

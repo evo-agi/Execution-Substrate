@@ -17,7 +17,10 @@ the current producer declaration has no reliable-submit producer sub-contract.
 Current source now includes the first pure, admission-local internal model plus
 the private durable-record codec, backend-neutral claim-store port, durable
 semantic service, shared conformance tests, and modernc SQLite store source for
-that target under `es/admission/internal/reliablesubmit`. Current source also
+that target under `es/admission/internal/reliablesubmit`. The claim-store port
+covers claim establish/load/CAS, fresh load, progress writes, replay-key use,
+operational admission, operational writer turns, operational expiry and
+replay-object allocation; SQLite remains its only implementation. Current source also
 includes private admission-local contract-adapter foundation helpers for the
 reliable request-family vocabulary, submit-key validation, caller/key
 safe-reference derivation, composite `ClaimID` construction through the
@@ -440,8 +443,8 @@ Where ES stops and Nomad takes over:
   visible root and close descriptors best-effort. This includes partial
   materialization, ordinary failure, ambiguous Nomad registration, and accepted
   registration. Close failures never replace the primary error or accepted
-  receipt. No marker, reopening, adoption, quarantine, scan, or recursive
-  whole-root deletion exists.
+  receipt. An ordinary Submit has no marker, reopening, adoption, quarantine,
+  scan, or recursive whole-root deletion.
 - Payload staging, runtime mount staging, and base runtime mounts share one
   explicit internal execution-package layout. The complete runtime executable
   and supervisor argument grammar instead live in one private
@@ -479,7 +482,10 @@ Where ES stops and Nomad takes over:
   local phase, opaque `RunRef`, disclosure, progression, replay, conflict,
   privacy, and effective-plan completeness invariants. The same package now
   contains private durable-record, backend-neutral port, durable-service, shared
-  conformance-test, and SQLite-store source.
+  conformance-test, and SQLite-store source. The port covers claim
+  establish/load/CAS, fresh load, progress writes, replay-key use, operational
+  admission, operational writer turns, operational expiry and replay-object
+  allocation; SQLite remains its only implementation.
 - That package is not wired to current `Submit` and is not lifecycle truth.
   It does not implement the producer sub-contract, reliable request DTO,
   staging, Nomad reconciliation, recovery lookup, public error vocabulary,
@@ -688,6 +694,7 @@ Cancel path:
   - read-only mounts only
   - absolute cleaned target paths
   - target paths under `/execution/mounts`
+  - target paths of at most 1,024 bytes, in names of at most 255 bytes
   - no overlapping mount targets
 - Submit resolution validates mount archives before freeze. For each mount
   artifact it:
@@ -704,7 +711,11 @@ Cancel path:
   - validates regular-body declared size against the 8 MiB per-mount and
     32 MiB aggregate body budgets before creating a checked allocation size
   - preserves PAX local-header and GNU long-name support under the stream
-    budget, without a separate 4096-entry or 4096-byte-name rule
+    budget
+  - refuses a path of more than 64 names or a name of more than 255 bytes
+    before the namespace ledger sees it, and stops at the entry that brings
+    all mounts of the request above 4,096 files and folders; the ledger's
+    probe says how many of them each entry creates
   - validates entry types and archive-relative paths before transferring file
     contents into private material
 - Post-freeze mount materialization does not parse gzip or tar. It:
@@ -771,7 +782,8 @@ Submission has visible local side effects under the configured staging root.
   `resolveExecutionForSubmit`; after that resolver freezes the typed plan,
   Submit qualifies a fresh root pair, compares the held owner with the frozen
   owner, reobserves immediately before claim, and transfers the qualified
-  staging descriptor to `claimStagingCustodyFromQualifiedRoot`.
+  staging descriptor to `claimStagingCustodyFromQualifiedRoot`, which makes a
+  new run root through the one constructor `claimRunRoot`.
   `materializeExecutionInputs` then consumes only the resolved run, host, and
   material projections plus that claimed custody to create the current
   run-scoped execution-package layout:
@@ -798,7 +810,9 @@ Staging custody and retention visible in code:
 - No run-scoped filesystem side effect starts before resolved-plan freeze.
 - Exclusive `mkdirat` of `<staging_root>/<run_id>` is the first filesystem
   mutation. A pre-existing object of any type refuses the claim and is never
-  adopted or reopened.
+  adopted or reopened. Only the private keyed handoff completes the root that a
+  stopped attempt at the same run left
+  ([Operational Handoff](reliable_submit_operational_handoff.md) section 5).
 - The claimed directory is opened no-follow, verified by device/inode identity,
   normalized through descriptor-based owner/mode operations, and held with its
   parent descriptor until the complete expected tree is revalidated immediately
@@ -809,7 +823,13 @@ Staging custody and retention visible in code:
   identity descriptor separate, opens a fresh independent no-follow open-file
   description at `"."`, proves the fresh description identifies the expected
   directory, and uses that fresh description directly as the enumeration
-  stream. It rejects missing, duplicate, malformed, or unexpected names and
+  stream. `revalidateBeforeHandoff` walks down the tree with a stack of held
+  directories, one for each level of its current path, and opens each child
+  directory by name from its held parent. It never resolves a path from the
+  root again, so the walk is linear in the staged objects. On the way back it
+  compares each directory with the state recorded on entry and with its name
+  in the parent (`revalidateFinishedDirectory`). It rejects missing,
+  duplicate, malformed, or unexpected names and
   rechecks every expected child's no-follow type, device, retained identity,
   owner/group, mode, and link-count policy. Construction is linear in traversed
   path-segment occurrences; retained variable data is linear in unique
@@ -824,6 +844,23 @@ Staging custody and retention visible in code:
 - Payload, runtime-support, trust, and mount descendants are created through
   the held descriptor. Direct staging `MkdirAll`, `WriteFile`, path-separated
   `Lstat`/`Lchown`/`Chmod`, and post-hoc `EvalSymlinks` containment are not used.
+- `custodyTreeWriter` stages a mount's entries in tree order
+  (`compareTreePaths`), with everything below a folder together. It keeps the
+  folders on the way to the current entry open, one descriptor for each level,
+  and creates each entry from its open parent, so staging opens each folder
+  once, whatever the order in the archive.
+- `submitContext` ends a Submit's context when the caller leaves, at four
+  fifths of the server's write timeout, and, through
+  `callerauth.UntilMoreData`, when the caller sends more on the connection. Go's
+  HTTP server ends the context for the first only, and no longer once a byte
+  has arrived after the request.
+- Mount staging asks the request context before each entry, and the handoff
+  revalidation before each step into or out of a directory. Once the context
+  has ended, Submit returns `requestEndedSubmissionError` without a further
+  file, trust read or Nomad request. The keyed path's stage measurement runs
+  the revalidation to its end instead: a keyed stage has no mounts, so it is
+  small, and the keyed handoff decides itself what an ended request means for
+  its claim.
 - Every post-claim return retains the visible run root. Failed or partial
   materialization, ambiguous or successful registration, all lifecycle states,
   and all retained-result outcomes have the same retention consequence.
@@ -1048,8 +1085,9 @@ How Docker appears in the implementation:
   Inside it, startup stages one directory for each mode in
   `stagedDirectoryModes` beyond `0750` and one regular file for each mode in
   `stagedFileModes` (`probeStagedEntries`), with the checks
-  `stagingCustody.writeFileWithHookAndParentMode` and `ensureDirectory` apply,
-  and those two refuse any mode outside the lists. The lists include the
+  `stagingCustody.createFile` and `ensureChildDirectory` apply,
+  and staging refuses any mode outside the lists before it creates anything
+  (`ensureDirectory`, `writeFile`, `newTreeWriter`). The lists include the
   governed-mount modes (`0755` directories, `0644` and `0755` files), so
   startup refuses a staging file system that cannot keep them even when no
   submission would use governed mounts. Inside the natural result
@@ -1143,6 +1181,7 @@ Operator helper ownership in the current slice:
 - When it has ES's configuration (`ES_CONFIG`), the same readiness verifier prints, in its "workload grants" section, `workload_egress_unrestricted=true` with the number of workload grant rules that give the egress lane `unrestricted`, or `workload_egress_unrestricted=false`. This reports the temporary compatibility edge of contracts section 5B; it does not change `submit-ready`.
 - `scripts/20_publish.sh`, `scripts/30_prepare.sh`, `scripts/40_submit.sh`, `scripts/50_lifecycle.sh`, and `scripts/60_execute_loop.sh` are operator-facing workflow helpers over the current public AGS and ES APIs; they classify failures into bounded operator categories instead of changing those APIs.
 - `scripts/70_diagnostics.sh` is the bounded diagnostics collector for that same operator slice; category bundles gather only the logs/checks already named by the troubleshooting matrix, and `run_id` bundles use the public ES lifecycle endpoints plus local staging inspection when relevant.
+- two of these helpers keep their output in a folder that each run makes new, with mode `0700`: `scripts/60_execute_loop.sh` makes `execution-loop-*` in `$TMPDIR` (or `/tmp`), and `scripts/70_diagnostics.sh` makes `client-diagnostics-*` in `$TMPDIR` (or `/tmp`). With `WORKDIR_BASE`, and with `--output-dir` or `DIAGNOSTICS_OUTPUT_DIR`, they make it in the folder named there, which they make with mode `0700` when it is missing. They refuse that folder, or `$TMPDIR`, before their first request when it or a folder above it belongs to an account other than the caller, root or the user who ran sudo, or can be written by its group or by others and is not sticky. With umask `002`, as on Ubuntu, a folder that the caller made is writable by its group: `chmod go-w` on it is enough. `scripts/72_supported_local_setup.sh` makes its proof folder, and in it the `WORKDIR_BASE` that its `env.sh` names, so that only their owner can write them; a folder above the proof folder keeps its mode. They print the new folder's real path as `workdir=` and `bundle_dir=`.
 - `scripts/71_diagnostics_summary.sh` is the tiny bundle consumer for that same slice; it reads `bundle.json` from `scripts/70_diagnostics.sh` and prints a compact summary of the collected signals.
 - `scripts/internal/*.sh` are sourced-only implementation helpers for those top-level commands; they are not separate operator-facing entrypoints in the current slice.
 - those later helpers treat `scripts/01_bringup.sh check` and `scripts/10_health_check.sh` as the readiness source of truth for service health, prepare-ready, and submit-ready.
@@ -1254,10 +1293,10 @@ error order is unchanged.
 ownership, missing-suffix intent, revalidation schedule, and idempotent close.
 `execution_roots_linux.go` binds `fstat` to complete `statx` identity,
 canonical `/proc/self/fd` presentation, strict no-follow rewalk, and a stable
-bounded mount-ID-selected mountinfo snapshot. The parser accepts unknown
-bounded optional fields, parents outside the visible root, and one unique `/`
-top self-parent. Its tagged root representation distinguishes canonical
-pathname roots from opaque `nsfs` namespace-object roots. The latter accept
+bounded mount-ID-selected mountinfo snapshot. The parser of one record,
+`internal/mountinfo`, accepts unknown bounded optional fields, parents outside
+the visible root, and one unique `/` top self-parent. Its tagged root
+representation distinguishes canonical pathname roots from opaque `nsfs` namespace-object roots. The latter accept
 only the upstream operation names `mnt`, `net`, `uts`, `ipc`, `pid`, `user`,
 `cgroup`, and `time` with a canonical decimal inode envelope; the digits are
 not parsed and receive no limit beyond the existing bounded record. All such

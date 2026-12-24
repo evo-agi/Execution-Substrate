@@ -117,8 +117,6 @@ func TestRetainedResultAuthConfigRequiresCanonicalExplicitInputs(t *testing.T) {
 		{"missing key path", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "" }},
 		{"relative key path", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "key" }},
 		{"unclean key path", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "/tmp/es-auth/../key" }},
-		{"key in results", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "/tmp/es-results/key" }},
-		{"key in staging", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "/tmp/es-stage/key" }},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -174,12 +172,12 @@ func TestRetainedResultSubmitExamplesPassFullConfigValidation(t *testing.T) {
 
 func TestRetainedResultRootParentIsOutsideSupportedPlacement(t *testing.T) {
 	cfg := RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/tmp/external-auth/key"}
-	if err := cfg.Validate("execution.retained_result_auth", "/tmp/stage", "/tmp/results"); err != nil {
+	if err := cfg.Validate("execution.retained_result_auth"); err != nil {
 		t.Fatalf("nested external key rejected: %v", err)
 	}
 	for _, path := range []string{"/key", "/"} {
 		cfg.KeyFile = path
-		err := cfg.Validate("execution.retained_result_auth", "/tmp/stage", "/tmp/results")
+		err := cfg.Validate("execution.retained_result_auth")
 		if err == nil || !strings.Contains(err.Error(), "execution.retained_result_auth.key_file") ||
 			!strings.Contains(err.Error(), "non-root parent") || strings.Contains(err.Error(), path) {
 			t.Fatalf("root-parent key did not fail with bounded field reason: %v", err)
@@ -187,22 +185,20 @@ func TestRetainedResultRootParentIsOutsideSupportedPlacement(t *testing.T) {
 	}
 }
 
-func TestRetainedResultReviewKeyExclusionUsesEffectivePaddedRoots(t *testing.T) {
-	valid := ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage ",
-		ResultsRootDir:             " /tmp/es-results ",
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
-		RetainedResultAuth:         RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/tmp/es-auth /key"},
-	}
-	if err := valid.Validate("execution"); err != nil {
+// The placement check compares paths with the execution roots as ES opens
+// them: without white space around them.
+func TestPlacementUsesExecutionRootsWithoutPadding(t *testing.T) {
+	valid := validSubmitTestConfig()
+	valid.Execution.StagingRootDir = "/tmp/es-stage "
+	valid.Execution.ResultsRootDir = " /tmp/es-results "
+	valid.Execution.RetainedResultAuth.KeyFile = "/tmp/es-auth /key"
+	if err := valid.Validate(); err != nil {
 		t.Fatalf("distinct canonical key parent was rejected: %v", err)
 	}
 	for _, keyPath := range []string{"/tmp/es-stage/auth/key", "/tmp/es-results/auth/key"} {
 		cfg := valid
-		cfg.RetainedResultAuth.KeyFile = keyPath
-		if err := cfg.Validate("execution"); err == nil || !strings.Contains(err.Error(), "retained_result_auth.key_file") {
+		cfg.Execution.RetainedResultAuth.KeyFile = keyPath
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "retained_result_auth.key_file") {
 			t.Fatalf("key inside normalized execution root was accepted: %v", err)
 		}
 	}
@@ -518,7 +514,7 @@ func TestAdmissionPolicyConfigValidateRejectsDuplicateEntryIDs(t *testing.T) {
 
 func TestAdmissionPolicyConfigValidateRejectsOversizedLiteralWithoutEchoingValue(t *testing.T) {
 	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	unsafeLiteral := "ES_PRIVATE_MARKER_" + strings.Repeat("X", MaxConfiguredStaticScriptLiteralDenyLiteralBytes+1)
+	unsafeLiteral := "ES_PRIVATE_MARKER_" + strings.Repeat("X", maxConfiguredStaticScriptLiteralDenyLiteralBytes+1)
 	cfg.Entries[0].Literal = unsafeLiteral
 
 	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
@@ -563,7 +559,7 @@ func TestAdmissionPolicyConfigValidateRejectsWhitespaceOnlyLiteral(t *testing.T)
 
 func TestAdmissionPolicyConfigValidateRejectsTooManyEntries(t *testing.T) {
 	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	for len(cfg.Entries) <= MaxConfiguredStaticScriptLiteralDenyEntries {
+	for len(cfg.Entries) <= maxConfiguredStaticScriptLiteralDenyEntries {
 		cfg.Entries = append(cfg.Entries, ConfiguredStaticScriptLiteralDenyEntryConfig{
 			ID:         "marker-extra",
 			InputClass: ConfiguredStaticScriptLiteralDenyInputClassStaticScriptPayloadText,
@@ -879,6 +875,121 @@ func TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows(t *testing.
 	if err := prepareOnly.Validate(); err != nil {
 		t.Fatalf("a prepare-only ES with a 120 s EGS timeout refused: %v", err)
 	}
+}
+
+func TestConfigValidateRefusesTimeoutsAboveOneHour(t *testing.T) {
+	const oneHour = 3600
+	fields := []struct {
+		name string
+		set  func(*Config, int)
+	}{
+		{"http.read_timeout_seconds", func(c *Config, seconds int) { c.HTTP.ReadTimeoutSeconds = seconds }},
+		{"http.write_timeout_seconds", func(c *Config, seconds int) { c.HTTP.WriteTimeoutSeconds = seconds }},
+		{"http.shutdown_timeout_seconds", func(c *Config, seconds int) { c.HTTP.ShutdownTimeoutSeconds = seconds }},
+		{"dependencies.artifact_registry.timeout_seconds", func(c *Config, seconds int) { c.Dependencies.ArtifactRegistry.TimeoutSeconds = seconds }},
+		{"dependencies.execution_governance.timeout_seconds", func(c *Config, seconds int) { c.Dependencies.ExecutionGovernance.TimeoutSeconds = seconds }},
+	}
+	for _, field := range fields {
+		t.Run(field.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			if cfg.SubmitConfigured() {
+				t.Fatal("control: the base configuration must not submit")
+			}
+			field.set(&cfg, oneHour)
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("%s = %d refused: %v", field.name, oneHour, err)
+			}
+			raw, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(writeTempConfig(t, string(raw))); err != nil {
+				t.Fatalf("Load with %s = %d refused: %v", field.name, oneHour, err)
+			}
+			for _, seconds := range []int{oneHour + 1, 9300000000} {
+				cfg := validTestConfig()
+				field.set(&cfg, seconds)
+				want := fmt.Sprintf("%s is %d, above the limit of %d: lower it", field.name, seconds, oneHour)
+				if err := cfg.Validate(); err == nil || err.Error() != want {
+					t.Fatalf("%s = %d: got %v, want %q", field.name, seconds, err, want)
+				}
+				raw, err := json.Marshal(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := Load(writeTempConfig(t, string(raw))); err == nil || err.Error() != want {
+					t.Fatalf("Load with %s = %d: got %v, want %q", field.name, seconds, err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadRefusesEmptyMalformedAndWrongTypeTimeoutFields(t *testing.T) {
+	timeoutPaths := []struct {
+		name string
+		path []string
+	}{
+		{"http.read_timeout_seconds", []string{"http", "read_timeout_seconds"}},
+		{"http.write_timeout_seconds", []string{"http", "write_timeout_seconds"}},
+		{"http.shutdown_timeout_seconds", []string{"http", "shutdown_timeout_seconds"}},
+		{"dependencies.artifact_registry.timeout_seconds", []string{"dependencies", "artifact_registry", "timeout_seconds"}},
+		{"dependencies.execution_governance.timeout_seconds", []string{"dependencies", "execution_governance", "timeout_seconds"}},
+	}
+	parentAt := func(doc map[string]any, path []string) map[string]any {
+		for _, key := range path[:len(path)-1] {
+			doc = doc[key].(map[string]any)
+		}
+		return doc
+	}
+	for _, field := range timeoutPaths {
+		t.Run(field.name, func(t *testing.T) {
+			lastKey := field.path[len(field.path)-1]
+			for _, tc := range []struct {
+				name    string
+				change  func(map[string]any)
+				want    string
+				exactly bool
+			}{
+				{"missing", func(doc map[string]any) { delete(parentAt(doc, field.path), lastKey) }, field.name + " must be greater than 0", true},
+				{"null", func(doc map[string]any) { parentAt(doc, field.path)[lastKey] = nil }, field.name + " must be greater than 0", true},
+				{"string", func(doc map[string]any) { parentAt(doc, field.path)[lastKey] = "3600" }, "decode config: json: cannot unmarshal string", false},
+				{"fractional number", func(doc map[string]any) { parentAt(doc, field.path)[lastKey] = 3600.5 }, "decode config: json: cannot unmarshal number 3600.5", false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var doc map[string]any
+					if err := json.Unmarshal([]byte(validTestConfigJSON()), &doc); err != nil {
+						t.Fatal(err)
+					}
+					tc.change(doc)
+					raw, err := json.Marshal(doc)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = Load(writeTempConfig(t, string(raw)))
+					if err == nil {
+						t.Fatalf("Load accepted %s %s", field.name, tc.name)
+					}
+					if tc.exactly && err.Error() != tc.want || !tc.exactly && !strings.HasPrefix(err.Error(), tc.want) {
+						t.Fatalf("Load with %s %s: got %v, want %q", field.name, tc.name, err, tc.want)
+					}
+				})
+			}
+		})
+	}
+	t.Run("config document", func(t *testing.T) {
+		for _, tc := range []struct{ name, raw string }{
+			{"empty", ""},
+			{"malformed", validTestConfigJSON()[:len(validTestConfigJSON())-1]},
+			{"array", "[]"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := Load(writeTempConfig(t, tc.raw)); err == nil || !strings.HasPrefix(err.Error(), "decode config: ") {
+					t.Fatalf("Load of %s config: got %v, want a decode config refusal", tc.name, err)
+				}
+			})
+		}
+	})
 }
 
 func TestLoadRejectsTrailingDataAfterFirstDocument(t *testing.T) {
@@ -1359,6 +1470,88 @@ func TestNomadTokenFileAloneMakesSubmitConfigured(t *testing.T) {
 	}
 }
 
+// These fields are for submit only. ES refuses to start when submit is not
+// configured and one of them is set, rather than starting with submit off and
+// saying nothing. None of them makes submit configured by itself.
+func TestConfigValidateRefusesSubmitOnlyFieldsWhenSubmitIsNotConfigured(t *testing.T) {
+	const refusalSuffix = " is set, but submit is not configured: configure submit, or remove the field"
+	for _, tc := range []struct {
+		name string
+		edit func(*Config)
+		want bool
+	}{
+		{"execution.retained_result_auth.store_id", func(c *Config) { c.Execution.RetainedResultAuth.StoreID = "test_store" }, true},
+		{"execution.retained_result_auth.key_id", func(c *Config) { c.Execution.RetainedResultAuth.KeyID = "test_key" }, true},
+		{"execution.retained_result_auth.key_file", func(c *Config) { c.Execution.RetainedResultAuth.KeyFile = "/external/private/retained-result-auth/key" }, true},
+		{"execution.runtime_identity_tmpfs_size", func(c *Config) { c.Execution.RuntimeIdentityTmpfsSize = 2 << 20 }, true},
+		{"prepare-only without them", func(c *Config) {}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			if cfg.SubmitConfigured() {
+				t.Fatal("control: the base test configuration must not submit")
+			}
+			tc.edit(&cfg)
+			if cfg.SubmitConfigured() {
+				t.Fatalf("setting %s made the configuration submit-configured", tc.name)
+			}
+			err := cfg.Validate()
+			if !tc.want {
+				if err != nil {
+					t.Fatalf("prepare-only configuration without submit-only fields refused: %v", err)
+				}
+				return
+			}
+			want := tc.name + refusalSuffix
+			if err == nil || err.Error() != want {
+				t.Fatalf("Validate = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+func TestConfigLoadHandlesEmptyMalformedAndWrongTypeSubmitOnlyFields(t *testing.T) {
+	loadWithExecution := func(t *testing.T, execution string) (Config, error) {
+		t.Helper()
+		document := strings.Replace(validTestConfigJSON(), `"workload_vault_auth": {`, `"execution": `+execution+`, "workload_vault_auth": {`, 1)
+		if document == validTestConfigJSON() {
+			t.Fatal("control: could not add execution to the test config")
+		}
+		path := filepath.Join(t.TempDir(), "es.json")
+		if err := os.WriteFile(path, []byte(document), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+
+	cfg, err := loadWithExecution(t, `{"retained_result_auth":{"store_id":"","key_id":"","key_file":""},"runtime_identity_tmpfs_size":0}`)
+	if err != nil {
+		t.Fatalf("empty submit-only fields refused: %v", err)
+	}
+	if cfg.SubmitConfigured() {
+		t.Fatal("empty submit-only fields made the configuration submit-configured")
+	}
+
+	if _, err := loadWithExecution(t, `{"retained_result_auth":`); err == nil || !strings.HasPrefix(err.Error(), "decode config: ") {
+		t.Fatalf("malformed execution config: got %v, want a decode error", err)
+	}
+	for _, tc := range []struct {
+		name      string
+		execution string
+	}{
+		{"store_id as number", `{"retained_result_auth":{"store_id":7}}`},
+		{"key_id as list", `{"retained_result_auth":{"key_id":["test_key"]}}`},
+		{"key_file as object", `{"retained_result_auth":{"key_file":{"path":"/external/private/key"}}}`},
+		{"runtime_identity_tmpfs_size as string", `{"runtime_identity_tmpfs_size":"1024"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := loadWithExecution(t, tc.execution); err == nil || !strings.HasPrefix(err.Error(), "decode config: ") {
+				t.Fatalf("Load = %v, want a decode error", err)
+			}
+		})
+	}
+}
+
 func TestNomadTokenFileMustBeACleanAbsolutePathWithANonRootParent(t *testing.T) {
 	for _, path := range []string{
 		"relative/token",
@@ -1382,23 +1575,84 @@ func TestNomadTokenFileMustBeACleanAbsolutePathWithANonRootParent(t *testing.T) 
 	}
 }
 
-func TestNomadTokenFileMustStayOutsideExecutionStorageAndDifferFromTheResultKey(t *testing.T) {
-	for _, path := range []string{
-		"/tmp/es-stage/nomad-token",
-		"/tmp/es-stage",
-		"/tmp/es-results/nomad/token",
-		"/external/private/retained-result-auth/key",
-		"/run/spire/sockets/es-token",
-		"/run/spire/sockets/nomad/es-token",
-	} {
-		t.Run(path, func(t *testing.T) {
-			cfg := validSubmitTestConfig()
-			cfg.Nomad.TokenFile = path
-			err := cfg.Validate()
-			if err == nil || !strings.Contains(err.Error(), "nomad.token_file") {
-				t.Fatalf("misplaced nomad.token_file %q accepted or misreported: %v", path, err)
+func TestNomadTokenFileMustDifferFromTheResultKey(t *testing.T) {
+	cfg := validSubmitTestConfig()
+	cfg.Nomad.TokenFile = cfg.Execution.RetainedResultAuth.KeyFile
+	if err := cfg.Validate(); err == nil || err.Error() != "nomad.token_file must differ from execution.retained_result_auth.key_file" {
+		t.Fatalf("one file for the token and the key: %v", err)
+	}
+}
+
+// SPIRE-DIR-PLACEMENT: one check keeps every path ES trusts out of the
+// folders that runs can reach, and those folders out of it.
+func TestTrustedPathsMustStayOutsideTheFoldersRunsReach(t *testing.T) {
+	set := map[string]func(*Config, string){
+		"tls.cert_file":      func(c *Config, v string) { c.TLS.CertFile = v },
+		"tls.key_file":       func(c *Config, v string) { c.TLS.KeyFile = v },
+		"tls.client_ca_file": func(c *Config, v string) { c.TLS.ClientCAFile = v },
+		"dependencies.artifact_registry.client_cert_file":    func(c *Config, v string) { c.Dependencies.ArtifactRegistry.ClientCertFile = v },
+		"dependencies.artifact_registry.client_key_file":     func(c *Config, v string) { c.Dependencies.ArtifactRegistry.ClientKeyFile = v },
+		"dependencies.artifact_registry.root_ca_file":        func(c *Config, v string) { c.Dependencies.ArtifactRegistry.RootCAFile = v },
+		"dependencies.execution_governance.client_cert_file": func(c *Config, v string) { c.Dependencies.ExecutionGovernance.ClientCertFile = v },
+		"dependencies.execution_governance.client_key_file":  func(c *Config, v string) { c.Dependencies.ExecutionGovernance.ClientKeyFile = v },
+		"dependencies.execution_governance.root_ca_file":     func(c *Config, v string) { c.Dependencies.ExecutionGovernance.RootCAFile = v },
+		"nomad.root_ca_file":                                 func(c *Config, v string) { c.Nomad.RootCAFile = v },
+		"nomad.token_file":                                   func(c *Config, v string) { c.Nomad.TokenFile = v },
+		"execution.retained_result_auth.key_file":            func(c *Config, v string) { c.Execution.RetainedResultAuth.KeyFile = v },
+		"execution.runtime_support_binary":                   func(c *Config, v string) { c.Execution.RuntimeSupportBinary = v },
+		"state.dir":                                          func(c *Config, v string) { c.State.Dir = v },
+		"environment variable SSL_CERT_FILE":                 func(c *Config, v string) { c.SystemCABundleFile = v },
+	}
+	base := validSubmitTestConfig()
+	base.SystemCABundleFile = "/srv/es-own/ca.pem"
+	names := map[string]bool{"state.dir": true}
+	for _, path := range base.TrustedPaths() {
+		if !path.MadeAtStart {
+			names[path.Name] = true
+		}
+	}
+	for name := range names {
+		if set[name] == nil {
+			t.Errorf("no case for %s", name)
+		}
+	}
+	for name, setPath := range set {
+		if !names[name] {
+			t.Errorf("%s is not a trusted path", name)
+		}
+		control := validSubmitTestConfig()
+		setPath(&control, "/srv/es-own/path")
+		if err := control.Validate(); err != nil {
+			t.Errorf("control: %s outside every folder runs reach: %v", name, err)
+		}
+		for _, folder := range []struct{ name, path string }{
+			{"execution.staging_root_dir", "/srv/reached/es-stage"},
+			{"execution.results_root_dir", "/srv/reached/es-results"},
+			{"the folder of execution.spire_workload_api_socket_path", "/srv/reached/sockets"},
+		} {
+			want := name + " must be outside " + folder.name + ", and " + folder.name + " outside it: runs can reach that folder"
+			for _, path := range []string{folder.path + "/own/path", folder.path, "/srv/reached"} {
+				cfg := validSubmitTestConfig()
+				switch folder.name {
+				case "execution.staging_root_dir":
+					cfg.Execution.StagingRootDir = folder.path
+				case "execution.results_root_dir":
+					cfg.Execution.ResultsRootDir = folder.path
+				default:
+					cfg.Execution.SPIREWorkloadAPISocketPath = folder.path + "/agent.sock"
+				}
+				setPath(&cfg, path)
+				if err := cfg.Validate(); err == nil || err.Error() != want {
+					t.Errorf("%s at %s, %s at %s: %v, want %q", name, path, folder.name, folder.path, err, want)
+				}
 			}
-		})
+		}
+	}
+	// Without Submit no run reaches anything.
+	prepareOnly := validTestConfig()
+	prepareOnly.State.Dir = "/srv/reached"
+	if err := prepareOnly.Validate(); err != nil {
+		t.Errorf("control: a config without Submit: %v", err)
 	}
 }
 

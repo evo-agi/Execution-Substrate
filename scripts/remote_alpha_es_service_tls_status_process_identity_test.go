@@ -100,7 +100,7 @@ if reason is not None:
     print(json.dumps({"capability":False,"reason":reason}));sys.exit(0)
 # The grace bound of the cleanup owner is not under test here: a loaded test
 # host must not turn one late scheduling of a fixture child into a failure.
-module.CHILD_GRACE=30.0
+module.CHILD_GRACE=60.0
 # The PID namespace of a fixed command needs root and has its own tests.
 ` + remoteAlphaESStatusLocalChildNamespace + `held=[]
 def start(name,stay=True):
@@ -144,6 +144,8 @@ def start_time_of(pid):
 // when the injected pidfd_open answers that no process has the ID. While a
 // process has it, the reader reads again and ends unproved, never absent.
 func TestRemoteAlphaESServiceTLSStatusProcessIdentityOpaqueNameBytes(t *testing.T) {
+	t.Parallel()
+
 	const probe = remoteAlphaESProcessIdentityLoader + `
 PID=4242;PGID=777;START=123456789
 FIELDS=[b"S",b"1",b"777",b"778",b"0",b"-1",b"4194560",b"10",b"0",b"0",b"0",b"1",b"2",
@@ -431,6 +433,8 @@ print(json.dumps({"cases":cases,"detail":detail},sort_keys=True))
 // group leader whose group still has a member is absent itself, while the
 // scan of its group still finds the member.
 func TestRemoteAlphaESServiceTLSStatusProcessIdentityLiveProcesses(t *testing.T) {
+	t.Parallel()
+
 	const probe = remoteAlphaESProcessIdentityLivePrelude + `
 NAMES={
     "utf8":b"sl\xc3\xa9\xc3\xa9p",
@@ -624,6 +628,8 @@ print(json.dumps({"capability":True,"cases":cases,"detail":detail},sort_keys=Tru
 // The exec loop is real; whether the kernel shows a wrong answer in a given
 // run is up to the kernel, and the injected cases above cover each answer.
 func TestRemoteAlphaESServiceTLSStatusProcessIdentityThreadExecStaysPresent(t *testing.T) {
+	t.Parallel()
+
 	const probe = remoteAlphaESProcessIdentityLivePrelude + `
 BOUND=60.0;GENERATIONS=30;READS_WANTED=2000
 script=pathlib.Path(sys.argv[2])/"thread_exec.py"
@@ -682,7 +688,7 @@ try:
     alive=os.waitpid(storm,os.WNOHANG)==(0,0)
     if alive:stop(storm)
     reaped=True
-    thread.join(30)
+    thread.join(60)
     seen={"before":before,"want":want,"execs":execs,"counts":counts,"held":held,
           "alive":alive,"finished":not thread.is_alive(),"state":state}
     record("thread_exec_loop_ran",before==want and alive and execs>=GENERATIONS+10
@@ -716,8 +722,10 @@ print(json.dumps({"capability":True,"cases":cases,"detail":detail},sort_keys=Tru
 // uncertainty. The unrelated process is ended only after the bound, so a
 // collector that holds its cleanup on it fails here without hanging the test.
 func TestRemoteAlphaESServiceTLSStatusUnrelatedProcessNameDoesNotHoldCleanup(t *testing.T) {
+	t.Parallel()
+
 	const probe = remoteAlphaESProcessIdentityLivePrelude + `
-BOUND=20.0
+BOUND=60.0
 child=pathlib.Path(sys.argv[2])/"fixed_child"
 child.write_text("#!/usr/bin/python3\nimport sys\nsys.stdout.write('fixed')\n")
 child.chmod(0o700)
@@ -755,6 +763,8 @@ print(json.dumps({"capability":True,"cases":cases,"detail":detail},sort_keys=Tru
 }
 
 func TestRemoteAlphaESServiceTLSStatusProcessIdentityDocumentsContract(t *testing.T) {
+	t.Parallel()
+
 	routeRules := compactDocSection(t, mustRead(t, standingRouteRulesPath),
 		"`Reopened redesign seam`: the P0s/P0t shared status-and-renewal helper",
 		"The P0u implementation/self-audit/merge-readiness slice")

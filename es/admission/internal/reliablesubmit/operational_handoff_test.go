@@ -128,7 +128,7 @@ func newUncommissionedOperationalStoreFixture(t *testing.T, root string) *operat
 	}{
 		{keys.bindingID, 1, keys.bindingFP}, {keys.envelopeID, 2, keys.envelopeFP},
 	} {
-		if _, err := synthetic.store.db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", k.id, k.p, k.fp[:]); err != nil {
+		if _, err := synthetic.sqliteStore().db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", k.id, k.p, k.fp[:]); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -276,23 +276,19 @@ func testOperationalQualificationWith(a *OperationalAccess, held OperationalAdmi
 func testOperationalStagePreimage(p OperationalProjection) []byte {
 	// These descriptors are synthetic storage operands. The admission tests
 	// prove real held descriptors before issuing any sender.
-	buf := append([]byte("ESOHSTG1"), p.original[:]...)
+	buf := append([]byte("ESOHSTG2"), p.original[:]...)
 	frame := func(data []byte) { buf = append(binary.BigEndian.AppendUint32(buf, uint32(len(data))), data...) }
 	frame([]byte(p.run))
 	buf = append(buf, p.intent[:]...)
 	project := [32]byte{32}
 	buf = append(buf, project[:]...)
-	identity := func(tag byte, ino uint64, mode uint32) {
+	metadata := func(tag byte, mode uint32) {
 		buf = append(buf, tag)
-		buf = binary.BigEndian.AppendUint64(buf, 17)
-		buf = binary.BigEndian.AppendUint64(buf, ino)
 		buf = binary.BigEndian.AppendUint32(buf, 501)
 		buf = binary.BigEndian.AppendUint32(buf, 20)
 		buf = binary.BigEndian.AppendUint32(buf, mode)
-		buf = binary.BigEndian.AppendUint64(buf, 1)
 	}
-	identity(1, 22, 0o750)
-	identity(1, 23, 0o750)
+	metadata(1, 0o750)
 	buf = binary.BigEndian.AppendUint16(buf, 6)
 	for i, entry := range []struct {
 		name string
@@ -303,7 +299,7 @@ func testOperationalStagePreimage(p OperationalProjection) []byte {
 		{"run", 1, 0o750}, {"run/platform", 1, 0o750}, {"run/platform/es-runtime-support", 2, 0o750}, {"run/result", 1, 0o750},
 	} {
 		frame([]byte(entry.name))
-		identity(entry.tag, uint64(24+i), entry.mode)
+		metadata(entry.tag, entry.mode)
 		var digest [32]byte
 		var length uint64
 		if entry.tag == 2 {
@@ -313,6 +309,116 @@ func testOperationalStagePreimage(p OperationalProjection) []byte {
 		buf = append(binary.BigEndian.AppendUint64(buf, length), digest[:]...)
 	}
 	return buf
+}
+
+// A row at revision 3 has no stamp and takes any well-formed stage. A row at
+// revision 4 has the stamp of a stopped attempt, and only a stage that
+// measures the same ref goes on to the marker. No other revision binds one.
+func TestOperationalStageBindsToTheRetainedStamp(t *testing.T) {
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	bind := func(a *OperationalAccess, p OperationalProjection, project, locator [32]byte, raw []byte) (*OperationalStageProof, error) {
+		return a.BindOperationalStage(p, project, locator, raw, func() ([]byte, error) { return bytes.Clone(raw), nil })
+	}
+	project, locator := [32]byte{32}, [32]byte{31}
+	if f.borrow(f.c, f.base, func(a *OperationalAccess, p OperationalProjection) {
+		held := OperationalAdmissionToken{installation: operationalStoreFixtureInstallation, epoch: operationalStoreFixtureEpoch,
+			generation: 1, digest: operationalStoreFixtureDigest}
+		for revision := int64(1); revision <= 5; revision++ {
+			p = operationalDriveTo(t, a, p, revision, held)
+			// The cut before the stage takes the same two revisions: no row
+			// without its intent, and none that has the marker.
+			cut := a.Prestage(context.Background(), p, testOperationalQualificationWith(a, held)).Disposition()
+			if want := revision == 3 || revision == 4; (cut == OperationalNoChange) != want {
+				t.Fatalf("revision %d: the cut before the stage: %d", revision, cut)
+			}
+			same := testOperationalStagePreimage(p)
+			// The same layout with other contents: the last file's digest differs.
+			other := bytes.Clone(same)
+			other[len(other)-93] ^= 1
+			if !validOperationalStagePreimage(p, project, other) && revision >= 3 {
+				t.Fatal("the other stage is not well formed")
+			}
+			stage, err := bind(a, p, project, locator, same)
+			if want := revision == 3 || revision == 4; (err == nil) != want || (stage != nil) != want {
+				t.Fatalf("revision %d: the measured stage: %v", revision, err)
+			}
+			stage, err = bind(a, p, project, locator, other)
+			if want := revision == 3; (err == nil) != want || (stage != nil) != want {
+				t.Fatalf("revision %d: another stage: %v", revision, err)
+			}
+			for name, refused := range map[string]func() (*OperationalStageProof, error){
+				"another project":   func() (*OperationalStageProof, error) { return bind(a, p, [32]byte{33}, locator, same) },
+				"no project":        func() (*OperationalStageProof, error) { return bind(a, p, [32]byte{}, locator, same) },
+				"another locator":   func() (*OperationalStageProof, error) { return bind(a, p, project, [32]byte{33}, same) },
+				"no locator":        func() (*OperationalStageProof, error) { return bind(a, p, project, [32]byte{}, same) },
+				"no second measure": func() (*OperationalStageProof, error) { return a.BindOperationalStage(p, project, locator, same, nil) },
+			} {
+				if stage, err := refused(); err == nil || stage != nil {
+					t.Fatalf("revision %d: a stage with %s was bound", revision, name)
+				}
+			}
+		}
+	}) != OperationalCurrent {
+		t.Fatal("borrow")
+	}
+}
+
+// The preimage of a stage ref is exactly the layout the handoff document
+// names. Every byte of it but a file's length and digest is fixed by the row
+// and the layout, so any other value is refused.
+func TestOperationalStagePreimageIsTheOneLayout(t *testing.T) {
+	p := OperationalProjection{original: [32]byte{1}, run: "esoh-run", intent: [32]byte{2}}
+	project := [32]byte{32}
+	raw := testOperationalStagePreimage(p)
+	if !validOperationalStagePreimage(p, project, raw) {
+		t.Fatal("the real layout is refused")
+	}
+	for name, changed := range map[string][]byte{
+		"nothing": nil, "a byte less": raw[:len(raw)-1], "a byte more": append(bytes.Clone(raw), 0),
+		"the earlier label": bytes.Replace(raw, []byte("ESOHSTG2"), []byte("ESOHSTG1"), 1),
+		"only the prefix":   raw[:8+32+4+len(p.run)+64],
+	} {
+		if validOperationalStagePreimage(p, project, changed) {
+			t.Fatalf("%s is accepted", name)
+		}
+	}
+	// Where the lengths, digests, owners and groups are. The root's owner and
+	// group are free, and every entry repeats them.
+	prefix := 8 + 32 + 4 + len(p.run) + 64
+	owners := map[int]bool{}
+	for i := 1; i < 9; i++ {
+		owners[prefix+i] = true
+	}
+	free := map[int]bool{}
+	at := prefix + 13 + 2
+	for _, entry := range []struct {
+		name string
+		file bool
+	}{{"payload", false}, {"payload/artifact.tar.gz", true}, {"run", false}, {"run/platform", false}, {"run/platform/es-runtime-support", true}, {"run/result", false}} {
+		at += 4 + len(entry.name) + 13
+		for i := 0; i < 40; i++ {
+			free[at+i] = entry.file
+		}
+		at += 40
+	}
+	if at != len(raw) {
+		t.Fatalf("layout ends at %d of %d bytes", at, len(raw))
+	}
+	for i := range raw {
+		changed := bytes.Clone(raw)
+		changed[i] ^= 0x80
+		if got := validOperationalStagePreimage(p, project, changed); got && !free[i] {
+			t.Fatalf("another value at byte %d (owner %t) is accepted", i, owners[i])
+		}
+	}
+	// The same owner and group everywhere is another commissioned owner.
+	owned := bytes.ReplaceAll(raw, []byte{0, 0, 1, 245, 0, 0, 0, 20}, []byte{0, 0, 1, 246, 0, 0, 0, 21})
+	if !validOperationalStagePreimage(p, project, owned) {
+		t.Fatal("another owner of the whole stage is refused")
+	}
 }
 
 func testOperationalMarker(t *testing.T, a *OperationalAccess, p OperationalProjection, m OperationalMutation) *OperationalMarkerCandidate {
@@ -596,6 +702,19 @@ func TestOperationalHandoffSchema4BinaryRefusesSchema5(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// This opener turns the write-ahead log on before it reads the
+			// schema version. That changes these fields of the header: the
+			// write and read version, the change counter and its copy. It
+			// also deletes the empty journal.
+			if suffix == "-journal" && len(payload) == 0 {
+				out[suffix] = "absent"
+				continue
+			}
+			if suffix == "" && len(payload) >= 100 {
+				for _, field := range [][]byte{payload[18:20], payload[24:28], payload[92:96]} {
+					clear(field)
+				}
+			}
 			sys, ok := info.Sys().(*syscall.Stat_t)
 			if !ok || sys.Nlink != 1 || sys.Uid != uint32(os.Getuid()) || sys.Gid != uint32(os.Getgid()) {
 				t.Fatalf("unqualified owner or identity for %q", suffix)
@@ -654,7 +773,7 @@ func TestOperationalHandoffHeldWriterExcludesPrestage(t *testing.T) {
 		if k != OperationalApplied {
 			t.Fatal("intent")
 		}
-		writer, err := other.base.store.checkedConn(ctx)
+		writer, err := other.base.sqliteStore().checkedConn(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -699,7 +818,7 @@ func testOperationalReservationAndObjectBudget(t *testing.T) {
 			t.Fatal("operational reservation crossed the aggregate limit")
 		}
 		var count int
-		if err := f.c.base.store.db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&count); err != nil || count != 32 {
+		if err := f.c.base.sqliteStore().db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&count); err != nil || count != 32 {
 			t.Fatalf("ledger count=%d error=%v", count, err)
 		}
 		entries, err := os.ReadDir(filepath.Join(f.root, "objects", "v1"))
@@ -732,7 +851,7 @@ func testOperationalReservationAndObjectBudget(t *testing.T) {
 					t.Fatalf("changed retained names count=%d error=%v", len(entries), err)
 				}
 				var charged int
-				if err := f.c.base.store.db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&charged); err != nil || charged != 1 {
+				if err := f.c.base.sqliteStore().db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&charged); err != nil || charged != 1 {
 					t.Fatalf("reservation was lost or refunded: %d, %v", charged, err)
 				}
 			})
@@ -760,7 +879,7 @@ func testOperationalReservationAndObjectBudget(t *testing.T) {
 					t.Fatal("unqualified original key pair admitted new work")
 				}
 				var grants int
-				if err := f.c.base.store.db.QueryRow("SELECT count(*) FROM reliable_submit_seal_use").Scan(&grants); err != nil || grants != 0 {
+				if err := f.c.base.sqliteStore().db.QueryRow("SELECT count(*) FROM reliable_submit_seal_use").Scan(&grants); err != nil || grants != 0 {
 					t.Fatalf("unqualified pair changed the ledger: %d, %v", grants, err)
 				}
 			})
@@ -916,7 +1035,7 @@ func TestOperationalHandoffOpeningCapacity(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := f.c.base.store.db.Exec(sqliteInsertReplayClaimSQL, args...); err != nil {
+				if _, err := f.c.base.sqliteStore().db.Exec(sqliteInsertReplayClaimSQL, args...); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -965,7 +1084,7 @@ func TestOperationalHandoffSchema5MalformedRefusal(t *testing.T) {
 	if f.establish(f.base) != OperationalApplied {
 		t.Fatal("fixture establishment")
 	}
-	db := f.c.base.store.db
+	db := f.c.base.sqliteStore().db
 	snapshot := func() map[string][32]byte {
 		t.Helper()
 		original := filepath.Join(f.root, "objects", "v1")
@@ -1283,7 +1402,7 @@ func testOperationalPrestageCleanupResults(t *testing.T) {
 				t.Fatalf("reason=%v want=%v", check.Reason(), want)
 			}
 			var revision, stamp, marker, receipt int
-			if err := f.c.base.store.db.QueryRow("SELECT revision, staging_ref IS NOT NULL, dispatch_ref IS NOT NULL, receipt_ref IS NOT NULL FROM reliable_submit_claims WHERE codec_version=5").Scan(&revision, &stamp, &marker, &receipt); err != nil {
+			if err := f.c.base.sqliteStore().db.QueryRow("SELECT revision, staging_ref IS NOT NULL, dispatch_ref IS NOT NULL, receipt_ref IS NOT NULL FROM reliable_submit_claims WHERE codec_version=5").Scan(&revision, &stamp, &marker, &receipt); err != nil {
 				t.Fatal(err)
 			}
 			if revision != 3 || stamp != 0 || marker != 0 || receipt != 0 {
@@ -1327,7 +1446,7 @@ func testOperationalPrestageCleanupResults(t *testing.T) {
 				}
 				p = next
 				if variant == "KeyDenied" {
-					if _, err := f.c.base.store.db.Exec("UPDATE reliable_submit_key_registry SET state=3 WHERE purpose=1"); err != nil {
+					if _, err := f.c.base.sqliteStore().db.Exec("UPDATE reliable_submit_key_registry SET state=3 WHERE purpose=1"); err != nil {
 						t.Fatal(err)
 					}
 				} else {
@@ -1365,7 +1484,7 @@ func testOperationalPrestageCleanupResults(t *testing.T) {
 				t.Fatalf("variant=%s check=%+v events=%v", variant, check, events)
 			}
 			var revision int
-			if err := f.c.base.store.db.QueryRow("SELECT revision FROM reliable_submit_claims WHERE codec_version=5").Scan(&revision); err != nil {
+			if err := f.c.base.sqliteStore().db.QueryRow("SELECT revision FROM reliable_submit_claims WHERE codec_version=5").Scan(&revision); err != nil {
 				t.Fatal(err)
 			}
 			wantRevision := 3
@@ -1405,5 +1524,107 @@ func TestOperationalLocatorShapeHasTheLengthsOfEveryAssignedRun(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+type portIssuerTestStore struct {
+	claimStore
+}
+
+func (s *portIssuerTestStore) reserveReplaySealUseWithScope(ctx context.Context, keys PrivateReplayKeys,
+	frozenDigest [32]byte, isolatedLifetimeProfile bool, operational *PrivateReplayFrozen) (*privateSealPermit, error) {
+	permit, err := s.claimStore.reserveReplaySealUseWithScope(ctx, keys, frozenDigest, isolatedLifetimeProfile, operational)
+	if permit != nil {
+		permit.issuer = s
+	}
+	return permit, err
+}
+
+func (s *portIssuerTestStore) consumeReplaySealPermit(ctx context.Context, keys PrivateReplayKeys,
+	frozenDigest [32]byte, permit *privateSealPermit) error {
+	accepted := permit.consume(s, keys.envelopeID, keys.envelopeFP, frozenDigest)
+	if !keys.valid || !accepted {
+		return errClaimStoreUnavailable
+	}
+	if err := s.claimStore.checkOriginalReplayKeys(ctx, keys, true); err != nil {
+		return errClaimStoreUnavailable
+	}
+	return nil
+}
+
+func TestOperationalCustodyPermitBindsToIssuingStoreValue(t *testing.T) {
+	ctx := context.Background()
+	t.Run("WrappingStoreEstablishes", func(t *testing.T) {
+		f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+		issuer := &portIssuerTestStore{claimStore: f.c.base.store}
+		f.c.base.store = issuer
+		raw := operationalFixturePayload(t, f.base, f.keys, f.root)
+		check := f.c.EstablishOperational(ctx, f.base.claim, f.base.plan, f.keys, raw, f.token)
+		if check.Disposition() != OperationalApplied {
+			t.Fatalf("wrapping store establish disposition=%d reason=%d", check.Disposition(), check.Reason())
+		}
+		record, err := issuer.claimStore.loadClaim(ctx, loadClaimQuery{claim: f.base.claim})
+		if err != nil || record.codecVersion != durableClaimCodecVersionOperational {
+			t.Fatalf("established claim: codec=%d err=%v", record.codecVersion, err)
+		}
+	})
+
+	t.Run("ForeignStorePermitRefusedAndBurned", func(t *testing.T) {
+		root := fixtureReplayRoot(t)
+		custody, err := OpenPrivateReplayCustody(ctx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer custody.Close()
+		frozen := allocatorFrozenFixture(t, 1)
+		grant, err := custody.sqliteStore().reserveReplaySealUse(ctx, frozen.keys, frozen.digest, false)
+		if err != nil || grant == nil {
+			t.Fatalf("reserve grant: %v", err)
+		}
+		custody.store = &portIssuerTestStore{claimStore: custody.store}
+		publication, err := custody.PublishSealedSynthetic(ctx, frozen, PrivateReplaySealPermit{permit: grant})
+		if !errors.Is(err, errClaimStoreUnavailable) || publication.descriptor.valid() || !grant.used {
+			t.Fatalf("foreign permit publication err=%v valid=%t burned=%t", err, publication.descriptor.valid(), grant.used)
+		}
+	})
+}
+
+func TestOperationalTurnAfterCloseRefuses(t *testing.T) {
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	other := f.second()
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ran := false
+	result := other.operationalTurn(context.Background(), OperationalEstablish, func(claimWriter) operationalTurnResult {
+		ran = true
+		return operationalTurnResult{kind: OperationalNoChange}
+	})
+	if result.kind != OperationalRefused || ran {
+		t.Fatalf("closed custody turn kind=%d stepRan=%t", result.kind, ran)
+	}
+}
+
+func TestOperationalEstablishRefusesUnregisteredKeys(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	keys := fixtureReplayKeys(t, 99)
+	registryRows := func() int {
+		t.Helper()
+		var count int
+		if err := f.c.base.sqliteStore().db.QueryRow("SELECT count(*) FROM reliable_submit_key_registry").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	before := registryRows()
+	raw := operationalFixturePayload(t, f.base, keys, f.root)
+	check := f.c.EstablishOperational(ctx, f.base.claim, f.base.plan, keys, raw, f.token)
+	if check.Disposition() != OperationalRefused || registryRows() != before {
+		t.Fatalf("unregistered key establish disposition=%d reason=%d rows=%d want=%d",
+			check.Disposition(), check.Reason(), registryRows(), before)
+	}
+	if claims := f.count("SELECT count(*) FROM reliable_submit_claims WHERE codec_version=5"); claims != 0 {
+		t.Fatalf("unregistered key establish stored %d claims", claims)
 	}
 }

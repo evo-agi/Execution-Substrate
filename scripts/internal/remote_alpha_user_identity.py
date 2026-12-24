@@ -1940,18 +1940,22 @@ def take_lock(L: Layout):
         # takes it out.
         os.close(fd)
         raise Refusal(f"lock file {L.lock_path} can be opened by other accounts (mode {stat.S_IMODE(st.st_mode):04o}), "
-                      "and any of them could hold it and keep this helper, the ES upgrade, the AGS upgrade, the signing "
-                      f"key rotation and the recovery reissue out. Once none of them runs (fuser -v {L.lock_path} "
-                      "lists each process that has it open), remove it and run this again: the next run makes it 0600")
+                      "and any of them could hold it and keep this helper, the ES upgrade, the service upgrade, the signing "
+                      "key rotation, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue "
+                      f"out. Once none of them runs (fuser -v {L.lock_path} lists each process that has it open), remove "
+                      "it and run this again: the next run makes it 0600")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
-        raise Refusal("another run of this helper, the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the AGS upgrade "
-                      "(scripts/remote_alpha_upgrade_ags.sh), the signing key rotation "
-                      "(scripts/remote_alpha_rotate_signing_keys.sh) or the recovery reissue, or a shell opened "
-                      "at step 6 of the user identity runbook (Network access), holds the lock; run this again once it "
-                      f"has finished (fuser -v {L.lock_path} lists each process that has it open)") from None
+        raise Refusal("another run of this helper, the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the service upgrade "
+                      "(scripts/remote_alpha_upgrade_service.sh), the signing key rotation "
+                      "(scripts/remote_alpha_rotate_signing_keys.sh), the ES config/TLS preparation "
+                      "(scripts/remote_alpha_prepare_es_config_tls.sh), the ARS or EGS hardening "
+                      "(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or the "
+                      "recovery reissue, or a shell opened at step 6 of the user identity runbook (Network access), "
+                      f"holds the lock; run this again once it has finished (fuser -v {L.lock_path} lists each process "
+                      "that has it open)") from None
     return fd
 
 

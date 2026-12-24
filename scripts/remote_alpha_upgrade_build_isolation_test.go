@@ -15,7 +15,7 @@ import (
 	"testing"
 )
 
-// The builds of the AGS upgrade and the ES upgrade run go with GOWORK=off
+// The builds of the service upgrade and the ES upgrade run go with GOWORK=off
 // and GOENV=off. Without GOWORK=off, go also uses a go.work file in any
 // folder above the clone, which another account can write in /tmp, and the
 // godebug and replace lines there change the binaries while their build info
@@ -101,7 +101,7 @@ func newIsolationClone(t *testing.T, script string, packages []string) *isolatio
 			t.Fatal(err)
 		}
 	}
-	// The test process's umask must not decide a mode: the AGS upgrade
+	// The test process's umask must not decide a mode: the service upgrade
 	// refuses a clone others can change.
 	if err := filepath.WalkDir(c.repo, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -298,7 +298,8 @@ func buildSetting(t *testing.T, path, key string) string {
 func (c *isolationClone) build(t *testing.T) string {
 	t.Helper()
 	out := filepath.Join(t.TempDir(), "payload")
-	cmd := exec.Command("python3", "-I", "-B", c.script, "build", "--out", out, "--commit", c.commit, "--go", c.goBin)
+	args := append([]string{"-I", "-B", c.script}, upgradeBuildCommand(c.script)...)
+	cmd := exec.Command("python3", append(args, "--out", out, "--commit", c.commit, "--go", c.goBin)...)
 	cmd.Dir = t.TempDir()
 	cmd.Env = append(append(os.Environ(), c.goFolders...), "GOWORK=", "GOENV=", "GOAMD64=", "HOME="+c.home, "XDG_CONFIG_HOME=", "TMPDIR="+c.tmp)
 	if output, err := cmd.CombinedOutput(); err != nil {
@@ -344,22 +345,28 @@ func (c *isolationClone) requireUntouched(t *testing.T, out string, names []stri
 }
 
 func TestAGSUpgradeBuildIgnoresAGoWorkAndAGoEnvFile(t *testing.T) {
-	c := newIsolationClone(t, upgradeAGSPython, []string{"cmd/ags", "scripts/internal/agsconfigcheck"})
+	t.Parallel()
+
+	c := newIsolationClone(t, upgradeServicePython, []string{"cmd/ags", "scripts/internal/agsconfigcheck"})
 	c.requireUntouched(t, c.build(t), []string{"ags", "agsconfigcheck"})
 }
 
 func TestRemoteAlphaUpgradeESBuildIgnoresAGoWorkAndAGoEnvFile(t *testing.T) {
+	t.Parallel()
+
 	c := newIsolationClone(t, upgradeESPython, []string{"cmd/es", "cmd/es-runtime-support", "scripts/internal/esconfigcheck"})
 	c.requireUntouched(t, c.build(t), []string{"es", "es-runtime-support", "esconfigcheck"})
 }
 
 func TestRemoteAlphaDeployESBinariesBuildIgnoresAGoWorkAndAGoEnvFile(t *testing.T) {
+	t.Parallel()
+
 	c := newIsolationClone(t, deployBuildPython, []string{"cmd/es", "cmd/es-runtime-support", "scripts/internal/esconfigcheck",
 		"scripts/internal/agsconfigcheck", "scripts/internal/egsconfigcheck"})
 	c.requireUntouched(t, c.build(t), []string{"es", "es-runtime-support", "esconfigcheck", "agsconfigcheck", "egsconfigcheck"})
 }
 
-// The AGS upgrade, the ES upgrade and the ES binary deployment's build check
+// The service upgrade, the ES upgrade and the ES binary deployment's build check
 // what go builds from, run go build and read the Go build info of what it
 // built with the same code: each carries the two blocks between these lines
 // word for word.
@@ -369,9 +376,11 @@ var sharedBuildBlocks = [][2]string{
 }
 
 // sharedBuildBlockCarriers are the files that carry the shared build blocks.
-var sharedBuildBlockCarriers = []string{upgradeAGSPython, upgradeESPython, deployBuildPython}
+var sharedBuildBlockCarriers = []string{upgradeServicePython, upgradeESPython, deployBuildPython}
 
 func TestAGSAndESUpgradesCheckTheBuildInputsAlike(t *testing.T) {
+	t.Parallel()
+
 	for _, markers := range sharedBuildBlocks {
 		start, end := markers[0], markers[1]
 		var blocks []string
@@ -418,8 +427,12 @@ print(json.dumps(m.build_input_problems(os.geteuid(), a["goroot"], a["tmpdir"], 
 // or git writable would change the host, so this test points the block's
 // BUILD_PATH at folders of its own (check 3 of the AGS upgrade, S93D-2).
 func TestAGSAndESUpgradesCheckThePathFoldersAndGit(t *testing.T) {
-	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+	t.Parallel()
+
+	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
+			t.Parallel()
+
 			base := t.TempDir()
 			folder := func(name string) string {
 				path := filepath.Join(base, name)

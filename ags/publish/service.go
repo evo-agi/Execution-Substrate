@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -128,7 +129,7 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 	identity, err := evidence.NewArtifactIdentity(
 		payloadDigest,
 		strings.TrimSpace(req.Artifact.ArtifactType),
-		strings.TrimSpace(req.Artifact.IntentDigest),
+		req.Artifact.IntentDigest,
 		validation.invoker.Principal,
 	)
 	if err != nil {
@@ -139,12 +140,12 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 	manifest := Manifest{
 		ArtifactDigest:   artifactDigest,
 		ArtifactType:     strings.TrimSpace(req.Artifact.ArtifactType),
-		IntentDigest:     strings.TrimSpace(req.Artifact.IntentDigest),
+		IntentDigest:     req.Artifact.IntentDigest,
 		RuntimeInterface: req.Admission.Runtime,
 	}
 
 	metadata := DerivationMetadata{
-		DerivationSpecDigest: strings.TrimSpace(req.Admission.Derivation.DerivationSpecDigest),
+		DerivationSpecDigest: req.Admission.Derivation.DerivationSpecDigest,
 		OutputID:             strings.TrimSpace(req.Admission.Derivation.OutputID),
 	}
 
@@ -415,7 +416,7 @@ func (s *Service) buildArtifactEvidence(
 						Principal: invoker.Principal,
 					},
 					PolicyDecisions: toEvidencePolicyDecisions(normalizePolicyDecisions(req.Publication.PolicyDecisions)),
-					BuildLogDigest:  strings.TrimSpace(req.Publication.BuildLogDigest),
+					BuildLogDigest:  req.Publication.BuildLogDigest,
 				},
 			},
 			Admission: evidence.AdmissionClaims{
@@ -510,6 +511,10 @@ func expectedInvokerForCaller(caller CallerIdentity) (InvokerInfo, *Error) {
 	}, nil
 }
 
+// idleConnectionTimeout is how long AGS keeps a connection that no request
+// uses, the same time as Go's default transport.
+const idleConnectionTimeout = 90 * time.Second
+
 func newDependencyClient(cfg config.DependencyConfig) (*dependencyClient, error) {
 	certificate, err := tls.LoadX509KeyPair(cfg.ClientCertFile, cfg.ClientKeyFile)
 	if err != nil {
@@ -530,9 +535,16 @@ func newDependencyClient(cfg config.DependencyConfig) (*dependencyClient, error)
 		return nil, fmt.Errorf("parse dependency url: %w", err)
 	}
 
+	// The client's Timeout does not end a connection that is being made:
+	// net/http goes on with it for a later request. The transport's two
+	// limits do.
+	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
 	client := &http.Client{
-		Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second,
+		Timeout: timeout,
 		Transport: observability.WrapRoundTripper(builderServiceName, "artifact-registry", true, &http.Transport{
+			DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
+			TLSHandshakeTimeout: timeout,
+			IdleConnTimeout:     idleConnectionTimeout,
 			TLSClientConfig: &tls.Config{
 				MinVersion:   tls.VersionTLS12,
 				Certificates: []tls.Certificate{certificate},
@@ -540,6 +552,11 @@ func newDependencyClient(cfg config.DependencyConfig) (*dependencyClient, error)
 				ServerName:   cfg.ServerName,
 			},
 		}),
+		// A redirect is the registry's answer, never an instruction: AGS
+		// sends requests to the configured address only.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	return &dependencyClient{
@@ -745,5 +762,5 @@ func digestBytes(data []byte) string {
 }
 
 func isLabeledSHA256Digest(value string) bool {
-	return labeledSHA256DigestPattern.MatchString(strings.TrimSpace(value))
+	return labeledSHA256DigestPattern.MatchString(value)
 }

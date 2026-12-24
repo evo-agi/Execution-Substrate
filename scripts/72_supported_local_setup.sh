@@ -440,6 +440,16 @@ print(secrets.token_hex(16))
 PY
 }
 
+# create_private_file PATH makes PATH new and empty with mode 0600, whatever
+# the caller's umask. Every file here that gets a token or another secret is
+# made this way before the first byte, so its mode never has to be narrowed
+# afterwards. A file that exists already is refused, and so is a link to a file
+# or to nothing. A pipe or a device is not: the folder has to be the setup's own.
+create_private_file() {
+  (umask 077 && set -C && : >"$1")
+}
+
+# openssl creates the file of -keyout with mode 0600 itself.
 make_leaf_certificate() {
   local tls_dir=$1
   local ca_cert=$2
@@ -786,8 +796,7 @@ start_spire_server() {
   local server_config="${proof_dir}/spire/server/server.conf"
   local server_socket="${proof_dir}/spire-server/private/api.sock"
 
-  : > "${log_path}"
-  chmod 600 "${log_path}"
+  create_private_file "${log_path}"
 
   echo "==> starting proof-scoped SPIRE server"
   nohup "${proof_dir}/bin/spire-server" run -config "${server_config}" >"${log_path}" 2>&1 &
@@ -804,6 +813,7 @@ generate_spire_join_token() {
   local server_socket="${proof_dir}/spire-server/private/api.sock"
 
   token_output="$("${proof_dir}/bin/spire-server" token generate -socketPath "${server_socket}" -spiffeID "${SPIRE_AGENT_SPIFFE_ID}")"
+  create_private_file "${proof_dir}/spire-join-token.txt" || return 1
   printf '%s\n' "${token_output}" > "${proof_dir}/spire-join-token.txt"
   join_token="$(printf '%s\n' "${token_output}" | awk '/^Token:/ {print $2; exit}')"
   if [[ -z "${join_token}" ]]; then
@@ -821,8 +831,7 @@ start_spire_agent() {
   local agent_config="${proof_dir}/spire/agent/agent.conf"
   local agent_socket="${proof_dir}/spire-agent/public/api.sock"
 
-  : > "${log_path}"
-  chmod 600 "${log_path}"
+  create_private_file "${log_path}"
 
   echo "==> starting proof-scoped SPIRE agent"
   nohup "${proof_dir}/bin/spire-agent" run -config "${agent_config}" -joinToken "${join_token}" >"${log_path}" 2>&1 &
@@ -1007,6 +1016,7 @@ write_managed_secrets_file() {
   local codex_credential_secret_field=${14}
   local codex_credential_value=${15}
 
+  create_private_file "${path}"
   cat > "${path}" <<EOF
 SUPPORTED_LOCAL_PROOF_ID="${PROOF_ID}"
 PROOF_RUNTIME_SUPPORT_BINARY="${RUNTIME_SUPPORT_INSTALL_PATH}"
@@ -1043,7 +1053,6 @@ PROOF_SPIRE_AGENT_SOCKET_PATH="${PROOF_DIR}/spire-agent/public/api.sock"
 PROOF_SPIRE_BUNDLE_FILE="${PROOF_DIR}/spire-bundle.spiffe.json"
 PROOF_SPIRE_JWT_VALIDATION_PUB_FILE="${PROOF_DIR}/tls/spire-jwt-validation-pub.pem"
 EOF
-  chmod 600 "${path}"
 }
 
 vault_with_proof_env() {
@@ -1181,8 +1190,8 @@ start_vault_dev_server() {
   local cert_dir="${PROOF_DIR}/tls/vault-dev"
 
   mkdir -p "${cert_dir}"
-  : > "${log_path}"
-  chmod 600 "${log_path}"
+  # Vault prints the root token into this log.
+  create_private_file "${log_path}"
 
   echo "==> starting proof-scoped Vault dev/test target"
   nohup vault server \
@@ -1696,6 +1705,11 @@ EOF
 }
 
 setup() {
+  # The services refuse a path whose folders their group or others can write
+  # (.docs/system_overview/configuration.md, "Paths a service trusts"), so
+  # nothing made here is, whatever the caller's umask.
+  umask g-w,o-w
+
   require_command openssl
   require_command python3
   require_command curl
@@ -1712,6 +1726,10 @@ setup() {
     echo "SUPPORTED_LOCAL_PROOF_DIR is unsafe" >&2
     exit 1
   fi
+  # WORKDIR_BASE is below the proof folder, and scripts/60_execute_loop.sh makes
+  # no workdir below a folder that its group can write. So the group can write
+  # nothing that is made from here on, whatever the caller's umask.
+  umask g-w,o-w
 
   # Exact Go preflight for local-Go-required setup paths must precede proof/process/workspace mutation.
   preflight_supported_local_setup_go_if_required
@@ -1725,6 +1743,7 @@ setup() {
   local vault_address
   local vault_local_address
   local vault_root_token
+  local spire_join_token
   local vault_secret_value
   local vault_secret_mount
   local vault_secret_logical_path
@@ -1795,7 +1814,8 @@ setup() {
 
   write_spire_configs "${PROOF_DIR}"
   start_spire_server "${PROOF_DIR}" "${PROOF_DIR}/logs/spire-server.log" "${PROOF_DIR}/spire-server.pid"
-  start_spire_agent "${PROOF_DIR}" "$(generate_spire_join_token "${PROOF_DIR}")" "${PROOF_DIR}/logs/spire-agent.log" "${PROOF_DIR}/spire-agent.pid"
+  spire_join_token="$(generate_spire_join_token "${PROOF_DIR}")"
+  start_spire_agent "${PROOF_DIR}" "${spire_join_token}" "${PROOF_DIR}/logs/spire-agent.log" "${PROOF_DIR}/spire-agent.pid"
   wait_for_attested_spire_agent "${PROOF_DIR}"
   register_spire_workload_entry "${PROOF_DIR}"
   write_spire_bundle_artifacts "${PROOF_DIR}"

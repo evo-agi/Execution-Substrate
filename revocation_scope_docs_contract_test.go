@@ -61,6 +61,7 @@ var revocationScopeSentences = []string{
 	"Putting back any older `ags.json` by hand, such as one from a backup, lets the caller publish again.",
 	"Then revoke with step 2 each copy the caller published whose artifact digest you know (\"What is it?\" says where to find them).",
 	"This runbook gives no command to let the caller publish again.",
+	"A revocation does not stop runs that ES already admitted. Step 5 cancels those. A revocation does not hide what such a run left either: ES still answers its status, logs and retained result to the caller that submitted it, as the record of what ran.",
 }
 
 // revocationStep8Lines are the shell lines of step 8, as the runbook gives
@@ -182,6 +183,12 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 		t.Errorf("step 8 lost its warning about ags.json")
 	}
 
+	// A revocation leaves the lifecycle routes alone: ES reads its trust
+	// only to prepare and submit.
+	for _, path := range []string{"es/admission/lifecycle.go", "es/admission/results.go"} {
+		assertContainsNone(t, path+" reads trust", mustRead(t, path), "rustModel", "recheckTrust")
+	}
+
 	contracts := compactText(mustRead(t, ".docs/system_overview/contracts.md"))
 	assertContainsAll(t, "artifact digest inputs", contracts,
 		"AGS derives `artifact_digest` separately from deterministic package identity inputs: `payload_digest`, `artifact_type`, `intent_digest`, and the publisher, which AGS takes from the verified caller identity of the publish request and never from the request body (claims schema `v2`, section 3).",
@@ -207,8 +214,11 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 	// is the file the rotation replaced (read_backup checks its SHA-256).
 	assertContainsAll(t, "ES dependencies", compactText(mustRead(t, "es/config/config.go")),
 		"type DependenciesConfig struct { ArtifactRegistry DependencyConfig `json:\"artifact_registry\"` ExecutionGovernance DependencyConfig `json:\"execution_governance\"` }")
-	assertContainsAll(t, "AGS upgrade rollback", mustRead(t, "scripts/internal/remote_alpha_upgrade_ags.py"),
-		`if sha256_hex(now) not in (entry["sha256"], entry["new_sha256"]):`)
+	assertContainsAll(t, "AGS upgrade rollback", mustRead(t, "scripts/internal/remote_alpha_upgrade_service.py"),
+		// Also when that apply left ags.json alone.
+		`        judged = [entry for entry, _ in entries if entry in judged or entry["path"] == SERVICE.config]`,
+		`now = digest_of(host_bytes(entry["path"]))`,
+		`if now not in (entry["sha256"], entry["new_sha256"]):`)
 	assertContainsAll(t, "signing key rotation rollback", mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py"),
 		`if sha256_hex(now) not in (entry["sha256"], entry["rotated_sha256"], sha256_hex(copy)):`,
 		`if sha256_hex(copy) != entry["sha256"] or len(copy) != entry["size"]:`,
@@ -218,8 +228,9 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 	// upgrade refuse to check or apply, the ES upgrade's rollback starts only
 	// Nomad and ES and then refuses because AGS does not answer, and the User
 	// Identity helper restarts AGS when it changes AGS's files.
-	assertContainsAll(t, "AGS upgrade needs AGS", mustRead(t, "scripts/internal/remote_alpha_upgrade_ags.py"),
-		`problems.append("AGS must run and answer /health as ready before the upgrade")`)
+	assertContainsAll(t, "AGS upgrade needs AGS", mustRead(t, "scripts/internal/remote_alpha_upgrade_service.py"),
+		`problems.append(f"{SERVICE.label} must run and answer /health as ready before the upgrade")`,
+		`    Service("ags", older_can_refuse_config=True),`)
 	assertContainsAll(t, "key rotation needs AGS", mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py"),
 		`problems.append("ARS, EGS, AGS and ES must all run,`)
 	assertContainsAll(t, "ES upgrade needs AGS", mustRead(t, "scripts/internal/remote_alpha_upgrade_es.py"),

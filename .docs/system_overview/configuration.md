@@ -21,6 +21,12 @@ All current services require:
 - `tls.key_file`
 - `tls.client_ca_file`
 
+A service that asks another service has a group for it under `dependencies`. Its `timeout_seconds` limits each request, and each connection that is being made: once for the connection and once for its TLS handshake. A connection needs limits of its own, because it can go on after the request that wanted it has ended. ES's `nomad.timeout_seconds` limits the request only; a connection to Nomad has fixed limits.
+
+ES and AGS do not follow a redirect from a service they ask. It counts as an answer with an unexpected status, and nothing is sent to the address it names.
+
+In ARS, EGS, AGS and ES, `http.read_timeout_seconds`, `http.write_timeout_seconds` and `http.shutdown_timeout_seconds` must be at most 3600 (one hour); the service refuses a larger value at startup.
+
 All path values are expected to be explicit local filesystem paths.
 
 For the current slice-0 operator path, ARS, EGS, AGS, and ES run as containers. Their config files, referenced TLS files, and any writable host state are mounted into those containers at the same absolute paths named in config. Relative paths are therefore not valid for the primary bring-up path.
@@ -28,6 +34,139 @@ For the current slice-0 operator path, ARS, EGS, AGS, and ES run as containers. 
 All hot-path control-plane listeners now require a verified client certificate at the TLS boundary, including `/health`. Bring-up and readiness checks must present a runtime-issued client certificate rather than relying on handler-only rejection.
 
 This repository does not ship ready-to-run service config examples. Operators must provide explicit JSON config files that satisfy the current validators. The signer and verification keys of the templates under `.examples/config` are keys AGS, EGS and ES refuse; each host generates its own (see "Signing keys").
+
+### Paths a service trusts
+
+ARS, EGS, AGS and ES each refuse to start when someone other than root and
+the service's own user could replace a file or folder that the service
+trusts. Whoever can write a folder can put something else in the place of
+whatever lies below it, whatever the mode of the file itself: another key,
+another CA, an older index. So the rule looks at every folder above each path
+(`internal/pathtrust`).
+
+The parent-folder rule: every folder above the path, up to `/`,
+
+- is a folder, not a symbolic link;
+- belongs to root or to the user the service runs as;
+- cannot be written by its group or by others, unless it has the sticky bit,
+  as `/tmp` has.
+
+The path itself is absolute, without a trailing or doubled slash, `.` or
+`..`, and no symbolic link; it belongs to root or to the service's user, and
+its group and others cannot write it. A file is a regular file. The sticky
+bit does not excuse a folder that holds state and that its group or others
+can write.
+
+| Service | Files | Folders that hold state |
+| --- | --- | --- |
+| all four | the config file, `tls.cert_file`, `tls.key_file`, `tls.client_ca_file` | |
+| ARS | `storage.index_file` | `storage.root_dir`, `storage.runtime_dir`, the folder of `storage.index_file` |
+| AGS | `dependencies.artifact_registry.client_cert_file`, `client_key_file` and `root_ca_file` | |
+| ES | the same three, and the same three of `dependencies.execution_governance` | `state.dir`, which has stricter rules of its own (ES, "state") |
+| ES with submit configured | `nomad.root_ca_file`, `nomad.token_file`, `execution.retained_result_auth.key_file`, `execution.runtime_support_binary`, the file that `SSL_CERT_FILE` names | `execution.staging_root_dir`, `execution.results_root_dir` |
+
+- Certificates and CAs are not secret, but who replaces a CA decides whom the
+  service believes. `execution.runtime_support_binary` is a program that ES
+  copies into every run.
+- `SSL_CERT_FILE` is the one path from its environment that a service trusts.
+  When the workload-zone Vault config carries a CA, ES gives each run a TLS
+  bundle of that CA and the system's CAs. It reads the system's CAs from the
+  file that `SSL_CERT_FILE` names when ES starts, and without that variable
+  from the first of the usual files below `/etc`, which belong to the host.
+  ES checks the named file at every start, also when that config carries no
+  CA. The launchers do not pass the variable to ES.
+- ES reads two of these files again for every run: the one that `SSL_CERT_FILE`
+  names and `execution.runtime_support_binary`. It holds each to the rule again
+  each time, and answers the submit with `500` when the rule refuses it. Its
+  log then names the setting (`es submit refused: <setting> no longer passes
+  ES's check of the paths it trusts; restart ES to see what is wrong`), and the
+  refusal at the next start names the folder.
+- ARS writes its index anew beside the old one, and keeps its record of a
+  failed sync there, so the folder of `storage.index_file` holds state.
+- Below `storage.root_dir`, ARS holds what an earlier owner of that folder
+  could have left to the rule for a path itself: the folders of its blobs when
+  it starts, and each blob when a request asks for it, which is answered `500`
+  when the rule refuses the blob. It believes a record of a failed sync only
+  when the record passes the same rule (`contracts.md` section 6).
+- An execution root that is missing is accepted when ES makes it at its start,
+  in a folder that only root and ES's user can write: in one with the sticky
+  bit someone else could make it first.
+- A refusal is one line at startup that names the path, the folder, what is
+  wrong with it and what to do. Take the write permission away
+  (`chmod go-w <folder>`), give the file or folder to root or to the
+  service's user, or name the path without a link in it. Where another user
+  could write a file, put a fresh copy in its place instead of changing its
+  owner or mode. Where another user could write a folder that holds state,
+  also look in it for files that are not yours.
+- ARS's runtime record `ars-sync-state` is an exception: never remove or
+  replace it, because it may hold a failed or interrupted sync, and which
+  registration that was (`contracts.md` section 6). Give it to ARS's user with `chown`. When an
+  ARS ran since the host started, reboot the host before ARS starts with a new
+  or another `storage.runtime_dir`, and also when another user could write
+  that folder or one above it, because the record may be gone. The refusal of
+  `storage.runtime_dir` says so too, for a new or another folder.
+- On Ubuntu a user's umask is `002`, so a file or folder that a user makes, a
+  clone of this repository among them, can be written by that user's group.
+  The scripts of this repository make no folder for a service that way; check
+  the files and folders you make yourself.
+- The mode's group bits show the mask of a POSIX ACL, so a folder that an ACL
+  lets someone else write is refused too. ACLs of other systems, such as
+  macOS, are not looked at.
+- On Linux the rule also follows the mounts on the way to a path, by the table
+  that the kernel shows the service (`/proc/self/mountinfo`; the check needs
+  Linux 5.8 or later). A bind mount shows a file or folder under a second name,
+  so the folders above its source are held to the rule too. A FUSE file system
+  shows the owners and modes that the user who runs it chooses, so that user
+  must be root or the service's user, also when the FUSE file system lies over
+  the source of a bind mount and hides it.
+- In a container a service sees only what is bound into it, below folders that
+  Docker makes, and neither the host's mounts nor a link in the host's path,
+  which Docker follows before the service starts. So `scripts/02_start_ars.sh`
+  to `scripts/05_start_es.sh` hold the same paths to the same rule on the host
+  before every start (`scripts/internal/service_paths_host_check.py`), with the
+  user the service will run as. They differ in three things. A file or folder
+  may also belong to the user who starts the launcher, except for `state.dir`:
+  that user controls the container anyway, and in supported-local ES runs as
+  root and reads that user's files. `execution.runtime_support_binary` is not
+  looked at, because ES then uses the copy in its image. And a path must also
+  hold no control character, no colon and no U+FFFD, which `docker run -v` and
+  the service could read as different paths.
+- Where a service runs as root, as ES does in supported-local, and the
+  launcher does not, the launcher runs that check as root through `sudo -n`
+  when sudo asks for no password, because the retained-result key may lie in
+  a folder that only root can enter. Without that, the launcher refuses a path
+  it cannot see.
+
+What the rule does not cover:
+
+- ES that runs as root does not judge who owns a file, unless the file lies
+  directly in a folder with the sticky bit that others can write: in
+  supported-local it reads the files of the operator, whom it does not know,
+  and the launcher judges them. Whoever owns a file can change it, so where ES
+  runs as root without a launcher, give each file to root.
+- Some files have stricter rules of their own: the retained-result key and
+  the Nomad token must belong to ES's user, and AGS and EGS refuse a config
+  that other users can read (see "Signing keys").
+- The rule believes the owner and the mode that the file system reports. On
+  macOS it looks at no mounts, and a volume that ignores ownership shows every
+  user its files as their own: keep no path of a service on one.
+- The rule follows a bind mount only to a source that the table of mounts
+  shows. Where only a part of a file system is mounted, nothing shows the
+  folders above that part: let only root and the service's user write them.
+- `execution.spire_workload_api_socket_path` is not on the list: ES does not
+  open the socket, and the SPIRE agent may run as another user. Let only root
+  and the agent's user write the folders above it.
+- `es state init` and `es state restore` hold `state.dir` to the rule, and not
+  the config file they read, because an operator may run them as root over a
+  config of their own.
+- The check is made when the service starts, and later only for the two files
+  that ES reads again and for ARS's blobs. On a path it accepted, only root and
+  the service's user can put something else there later, as long as what is
+  there stays. The sticky bit protects only what exists: once root or the
+  service's user removes a file or folder below `/tmp`, as a cleaner of old
+  files does, anyone can make it again. So keep no path of a service below
+  `/tmp`.
+- CGS does not hold its paths to the rule. It is retired and will be removed.
 
 ## Workload-Zone Vault Runtime Config
 
@@ -138,8 +277,10 @@ until then this section describes current behavior.
 
 - `storage.root_dir` must point to a writable directory
 - `storage.index_file` must point to a writable file path
-- `storage.runtime_dir` must point to an existing directory in which ARS's identity can create, read and write its runtime record `ars-sync-state`; ARS does not start otherwise. The record must be a regular file, not a symbolic link, and group and others must not be able to write the directory or the record (`contracts.md` section 6). ARS records a failed sync there first, so that a restart before the host reboots keeps its writes stopped (`contracts.md` section 6). It belongs to one ARS, and is meant to be on a file system that only a reboot clears, apart from the storage: on Linux a directory under `/run`. Under systemd, give it with `RuntimeDirectory=` and `RuntimeDirectoryPreserve=yes`, or with a `tmpfiles.d` rule, because a runtime directory removed when ARS stops loses the record. The record carries the host's boot ID, so a directory that survives a reboot also works, as in a supported-local proof root, which keeps it at `<proof root>/ars-runtime`
-- in bring-up, ARS runs as the operator's UID and primary GID; before starting ARS, `scripts/02_start_ars.sh` (and `scripts/01_bringup.sh up`, before any service) refuses unless `storage.root_dir` and `storage.index_file` are absolute and in normal form (ARS opens them exactly as written, while its mounts use the normal form), creates a missing storage root as the operator, refuses unless the index file exists as a regular file, not a symbolic link, refuses unless `storage.runtime_dir` is absolute and in normal form and creates it as the operator with mode `0700` when it is missing, refuses a runtime directory, or a runtime record in it, that group or others can write, as ARS does, or that an account other than ARS's identity owns (root may own the directory), refuses a runtime directory that is a symbolic link (whoever owns the link could point it elsewhere before ARS starts), and then does what ARS does with its storage in a short-lived container that runs exactly as ARS will: the same image, the same UID:GID with no supplementary groups, the same mounts, and ARS's container name, so Docker refuses the check while an ARS container still exists. In it, the check searches every directory on the way to the storage root and the index directory, creates and removes a file in the index directory and in every storage directory, finds its file again by listing each storage directory and the index directory (ARS opens each of them for reading to sync it after a write), reads the index and every stored file, refuses any symbolic link or special file below the storage root (ARS never creates one), refuses a runtime record that is a symbolic link or not a regular file, opens ARS's runtime record in the runtime directory for reading and writing, creating it empty with mode `0600` when it is missing, as ARS does at startup, and last rewrites the index the way ARS does (a new `0600` file with the same content, renamed over it), so the kernel decides each step for that identity. The check starts no process per directory and takes seconds even at ARS's full `sha256/xx/yy` fan-out of 65,794 directories, and `scripts/01_bringup.sh up` starts ARS's readiness wait only once ARS's launcher has passed its own run of the check
+- `storage.runtime_dir` must point to an existing directory in which ARS's identity can create, read and write its runtime record `ars-sync-state`; ARS does not start otherwise. The record must be a regular file, not a symbolic link, and group and others must not be able to write the directory or the record (`contracts.md` section 6). ARS records a failed sync there first, and marks each sync there while it runs, so that a restart before the host reboots keeps its writes stopped (`contracts.md` section 6). It belongs to one ARS, which locks the record while it runs, so that a second ARS with the same directory does not start, and is meant to be on a file system that only a reboot clears, apart from the storage: on Linux a directory under `/run`. Under systemd, give it with `RuntimeDirectory=` and `RuntimeDirectoryPreserve=yes`, or with a `tmpfiles.d` rule, because otherwise systemd removes the directory when ARS stops, and an ARS started after a kill finds the run mark of the killed one without its runtime record and keeps its writes stopped until the host reboots, also when no sync was under way. The record carries the host's boot ID, so a directory that survives a reboot also works, as in a supported-local proof root, which keeps it at `<proof root>/ars-runtime`
+- `http.shutdown_timeout_seconds` must stay well below the time that whatever stops ARS waits before it kills it: when ARS is stopped, it lets its requests go on for that long and then still waits for the sync under way, and an ARS killed in a sync leaves the next one with its writes stopped until the host reboots (`contracts.md` section 6). `docker stop`, which the bring-up scripts use, waits 10 s; the example config sets 5
+- in bring-up, ARS runs as the operator's UID and primary GID; before starting ARS, `scripts/02_start_ars.sh` (and `scripts/01_bringup.sh up`, before any service) refuses unless `storage.root_dir` and `storage.index_file` are absolute and in normal form (ARS opens them exactly as written, while its mounts use the normal form), creates a missing storage root as the operator, refuses unless the index file exists as a regular file, not a symbolic link, refuses unless `storage.runtime_dir` is absolute and in normal form and creates it as the operator with mode `0700` when it is missing, refuses a runtime directory, or a runtime record in it, that group or others can write, as ARS does, or that an account other than ARS's identity owns (root may own the directory), refuses a runtime directory that is a symbolic link (whoever owns the link could point it elsewhere before ARS starts), then, before anything is written into them, holds ARS's paths to the rule in "Paths a service trusts" on the host, and last does what ARS does with its storage in a short-lived container that runs exactly as ARS will: the same image, the same UID:GID with no supplementary groups, the same mounts, and ARS's container name, so Docker refuses the check while an ARS container still exists. In it, the check first opens ARS's runtime record in the runtime directory for reading and writing, creating it empty with mode `0600` when it is missing, as ARS does at startup, refuses one that is a symbolic link or not a regular file, and takes the lock that ARS holds on it while it runs, so that it refuses beside a running ARS, whatever that ARS's container is called, before it touches the storage. It then searches every directory on the way to the storage root and the index directory, creates and removes a file in the index directory and in every storage directory, finds its file again by listing each storage directory and the index directory (ARS opens each of them for reading to sync it after a write), reads the index and every stored file, refuses any symbolic link or special file below the storage root (ARS never creates one), and last rewrites the index the way ARS does (a new `0600` file with the same content, renamed over it), unless the runtime record or a marker holds a failed or interrupted sync or the run mark of an ARS that did not end in order is there, because an ARS whose writes are stopped never writes the index again and so never syncs that copy. The kernel decides each step for that identity. The check starts no process per directory and takes seconds even at ARS's full `sha256/xx/yy` fan-out of 65,794 directories, and `scripts/01_bringup.sh up` starts ARS's readiness wait only once ARS's launcher has passed its own run of the check
+- `storage.root_dir`, `storage.index_file` and `storage.runtime_dir` are also held to the rule in "Paths a service trusts". So `storage.root_dir`, and the folder that holds `storage.index_file`, cannot be shared with a group or through an ACL, and neither can be a folder like `/tmp`, although ARS could use them: whoever can write there can change the index, remove blobs or put ARS's record of a failed sync there. Give them to the user ARS runs as, or to root, and take the group's write permission away (`chmod go-w`). `storage.root_dir` cannot be a symbolic link either
 - `security.bootstrap_issuer_common_name` must name the legacy/bootstrap issuer that ARS rejects on both read and write paths
 - `authorization.allowed_spiffe_path_prefixes` must allow ES and other intended readers
 - ARS validates each allowed SPIFFE path prefix at startup with the same rule as AGS and ES (see the ES section below and `contracts.md` section 3A)
@@ -170,6 +311,8 @@ until then this section describes current behavior.
 - `signer.key_id`
 - `signer.private_key_hex`
 - `signer.public_key_hex`
+
+`dependencies.artifact_registry.timeout_seconds` must be at most 3600 (one hour), the same limit as the `http.*_timeout_seconds` fields (see "Shared Conventions"); AGS refuses a larger value at startup.
 
 ### Required external dependencies
 
@@ -293,8 +436,9 @@ only while those keys are secret to the host.
 - The config file that holds a private key is readable only by the account
   that runs the service and by root: mode 0600 for supported-local, and
   `root:<service group>` mode 0640 for the Remote Alpha services. AGS and EGS
-  refuse at startup a config that other users can read or write, or that is
-  not a regular file.
+  refuse at startup a config that other users can read or write, that its
+  group can write, or that is not a regular file. Whoever writes the config
+  chooses the key.
 - AGS and EGS refuse at startup a signer key, and ES refuses at startup any
   `verification` key, whose private seed is one byte repeated
   (`.docs/system_overview/contracts.md`, section 3B). That family holds the
@@ -393,9 +537,9 @@ example configs and to the scripts' defaults.
   bare `user` prefix.
 
 No other repo-owned script or runbook adds a caller to either allowlist. The
-Remote Alpha ES upgrade does not write the allowlist, and the AGS upgrade
-changes only a single-segment `operator` entry, which it turns into
-`operator/local`.
+Remote Alpha ES upgrade does not write the allowlist, and the service upgrade
+changes only a single-segment `operator` entry of AGS's or ARS's, which it
+turns into `operator/local`.
 
 ## ES
 
@@ -446,12 +590,17 @@ changes only a single-segment `operator` entry, which it turns into
 - verifier key IDs and public keys must match the active EGS and AGS signers
 - ES refuses at startup a verifier public key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" above)
 - all dependency base URLs must be absolute `https://` URLs
+- `dependencies.artifact_registry.timeout_seconds` and `dependencies.execution_governance.timeout_seconds` must be at most 3600 (one hour), the same limit as the `http.*_timeout_seconds` fields (see "Shared Conventions"); ES refuses a larger value at startup
 - the trust read of each Prepare, each Submit and each `GET /health` waits
   for EGS at most `dependencies.execution_governance.timeout_seconds` or
   four fifths of `http.write_timeout_seconds`, whichever is shorter, so a
   caller that sends its whole request at once gets ES's answer before the
   write timeout closes the connection (`.docs/system_overview/contracts.md`,
   section 8)
+- a Submit as a whole also ends at four fifths of `http.write_timeout_seconds`
+  after its headers, its wait for Nomad included
+  (`.docs/execution_lifecycle/contracts.md`, section 6), so a disk or a Nomad
+  that needs longer needs a longer write timeout
 - when submit is configured, `dependencies.execution_governance.timeout_seconds`
   plus `nomad.timeout_seconds` must be at most 60: a Submit judges its
   artifacts under a second trust read immediately before it sends the job to
@@ -557,6 +706,7 @@ changes only a single-segment `operator` entry, which it turns into
 - those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning, not CGS policy truth, and not a settlement of Workstream E runtime-config ownership or Workstream F runtime-identity handoff
 - `runtime_config.workload_zone_vault_config_ref.digest` must point at the current workload-zone Vault config blob in ARS
 - if `nomad` and `execution` are omitted, ES can still support `:prepare` but not `:submit`
+- `execution.retained_result_auth.store_id`, `execution.retained_result_auth.key_id`, `execution.retained_result_auth.key_file` and `execution.runtime_identity_tmpfs_size` are submit-only: setting them alone does not configure submit, and ES refuses to start when submit is not configured and any of them is set, naming that field and saying to configure submit or remove it
 - the caller allowlist is deployment-configured rather than hard-coded in ES; section "Callers the repository's configs allow" above lists the callers each repo-owned config, script and runbook puts in it
 - the first repo-owned non-operator caller activation path uses `service/control-plane`; prefer a narrow allowlist such as `["operator/local", "service/control-plane"]` over a broad `service/` prefix
 - a named person or agent gets an exact `user/<name>` entry, never a bare `user` prefix; on the Remote Alpha box only `scripts/remote_alpha_user_identity.sh` adds and removes these entries (`.docs/system_overview/remote_supported_host_alpha.md`, section "Remote Alpha User Caller Identities")
@@ -576,11 +726,11 @@ changes only a single-segment `operator` entry, which it turns into
   - `nomad.token_file`
   - `execution.staging_root_dir`
   - `execution.results_root_dir`
-  - `execution.retained_result_auth.store_id`, `key_id`, and `key_file`
+  - `execution.retained_result_auth.store_id`, `key_id`, and `key_file` (submit-only)
   - `execution.base_image`
   - `execution.runtime_support_binary`
   - `execution.spire_workload_api_socket_path`
-  - optionally `execution.runtime_identity_tmpfs_size`
+  - optionally `execution.runtime_identity_tmpfs_size` (submit-only)
 - to enable the bounded Control Plane normal-shell runtime profile, include:
   - `execution.runtime_profiles.control_plane_normal_shell.enabled=true`
   - `execution.runtime_profiles.control_plane_normal_shell.image`
@@ -596,7 +746,11 @@ changes only a single-segment `operator` entry, which it turns into
     and separately probes results for exclusive temporary creation and
     no-replace publication; failure is a startup error with no fallback
   - each new run root is created exclusively, held by parent/root descriptors,
-    and never adopted or reopened from a pre-existing path
+    and never adopted or reopened from a pre-existing path; only the private
+    keyed handoff, which has no production caller, completes the root that a
+    stopped attempt at the same run left
+    (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`,
+    section 5)
   - it backs run-scoped payload, run, and mount staging, and the same visible
     root remains retained on every post-claim return
   - failed, partial, ambiguous, accepted, terminal, canceled, lost, unknown,
@@ -660,15 +814,16 @@ fixtures, native linux/amd64 and linux/arm64 validation, and fresh independent
 audit complete. Those gates were deferred until after local implementation;
 they were not passed or waived.
 - `execution.retained_result_auth` is a configured-Submit prerequisite for the isolated R1 candidate
+  - ES refuses to start when submit is not configured and any of `store_id`, `key_id` or `key_file` is set; these fields do not make submit configured themselves, so configure submit or remove the field
   - `store_id` and `key_id` are stable non-secret 1–32 byte ASCII identifiers matching `[a-z][a-z0-9_-]{0,31}`
-  - `key_file` is a clean absolute path with a non-root parent directory, outside the staging/results roots, to an externally provisioned regular file containing exactly 32 raw HMAC-SHA-256 key bytes; `/key` and `/` are outside the supported placement contract; ES itself has no default, generator, fallback, reuse of an existing service key, or automatic rotation for it. On the Remote Alpha box, the `provision-key` command of the ES upgrade script (`scripts/internal/remote_alpha_upgrade_es.py`) writes such a file from 32 random bytes, or accepts an existing one when it is a regular file with one link, owned by ES's user, with mode `0400` or `0600` and exactly 32 bytes, in a parent directory that is no symbolic link, is owned by ES's user or root and is not writable by group or others; it does not check that the file is outside the staging and results roots, which ES checks when it starts. The box's first ES upgrade made its key that way, and each later upgrade only checks that the key is still there. Elsewhere the operator provisions it
-  - exclusion compares the key path with the effective `Clean(TrimSpace(root))` staging/results roots; no-follow key lookup preserves every component of the canonical configured key path, including a space in a parent component
+  - `key_file` is a clean absolute path with a non-root parent directory, outside the folders that runs reach ("Folders that runs reach"), to an externally provisioned regular file containing exactly 32 raw HMAC-SHA-256 key bytes; `/key` and `/` are outside the supported placement contract; ES itself has no default, generator, fallback, reuse of an existing service key, or automatic rotation for it. On the Remote Alpha box, the `provision-key` command of the ES upgrade script (`scripts/internal/remote_alpha_upgrade_es.py`) writes such a file from 32 random bytes, or accepts an existing one when it is a regular file with one link, owned by ES's user, with mode `0400` or `0600` and exactly 32 bytes, in a parent directory that is no symbolic link, is owned by ES's user or root and is not writable by group or others; it does not check that the file is outside the staging and results roots, which ES checks when it starts. The box's first ES upgrade made its key that way, and each later upgrade only checks that the key is still there. Elsewhere the operator provisions it
+  - exclusion compares the key path with the effective `Clean(TrimSpace(root))` staging/results roots and with the folder of the SPIRE socket's path, trimmed and cleaned in the same way; no-follow key lookup preserves every component of the canonical configured key path, including a space in a parent component
   - supported-local setup requires the two stable non-secret identifiers and the key-file reference through trusted operator inputs `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID`, `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID`, and `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE`; the proof wrapper forwards these as guest-local metadata and never transfers a Mac key file
   - the key reference must be lexically outside the setup proof workspace and, through the wrapper, outside guest proof/bootstrap/repository and `/tmp/es-proof-*` cleanup scopes; this lexical check does not prove physical alias isolation or safety against a same-UID process
   - supported-local owned proof, bootstrap, repository, host collection and cleanup path scopes must be clean, single-leading-slash absolute non-root spellings; root, equality, and either ancestor/descendant overlap with the key reference fail closed before wrapper mutation or finalizer registration, while distinct sibling components remain distinct
   - the setup script dispatches a requested action once when run as a file or through the wrapper's `bash -s -- setup` stdin transport with explicit `EXECUTION_SUBSTRATE_REPO_ROOT`; sourcing it exposes production functions without dispatching setup
   - ES loads and privately owns the key once at configured-Submit service initialization. `BRINGUP_PROFILE=prepare-only` changes bring-up/readiness sequencing, not `Config.SubmitConfigured()`; this canonical setup retains Submit configuration, so key loading and execution-root capability qualification still run before ES listens. Only genuinely Submit-disabled service configuration avoids those startup prerequisites
-  - the file and its parent are opened without symlink traversal and checked for owner/access/identity and stable 32-byte content; failure stops configured Submit without repair or key-path/value diagnostics
+  - the file and its parent are opened without symlink traversal and checked for owner/access/identity and stable 32-byte content; failure stops configured Submit without repair or key-path/value diagnostics. The check of the folders above it comes first and names the folder to repair ("Paths a service trusts")
   - trusted operator inputs and generated ES configuration may carry only the identifiers and key-file reference; raw key bytes are forbidden from environment variables, argv, logs, generated proof assets, manifests and archives. Neither key bytes nor the key path enters workload environment, execution plan, captured material, Nomad, runtime mount, authority handoff or public diagnostic
   - static key-file checks and separate storage do not prove isolation from an arbitrary same-UID process or physical alias; actual deployment isolation/exposure, key loss and rotation remain environment-bound operational/rollout acceptance gates, not facts established or requirements removed by development-source acceptance; no recovery or rotation behavior is selected here
   - authenticated `result.commit.v2` is private result-byte eligibility evidence plus the binding of the result to its run submitter, which `result` checks against the caller; it is not execution success, lifecycle truth or reliable-submit state; legacy unmarked finals, and finals with only a `result.commit.v1` record, stay unavailable
@@ -688,7 +843,7 @@ they were not passed or waived.
 - the runtime identity contract no longer requires ES-local identity plumbing configuration
 - ES currently backs the injected runtime identity endpoint with a memory-backed tmpfs workspace under a run-scoped subtree rooted at `/run/es-runtime-identity/`
   - this backing workspace is not persisted to host staging
-  - `execution.runtime_identity_tmpfs_size` controls that ES-owned backing workspace and defaults to `1048576` bytes (`1 MiB`); it must not exceed `8388608` bytes (`8 MiB`)
+  - `execution.runtime_identity_tmpfs_size` controls that ES-owned backing workspace and defaults to `1048576` bytes (`1 MiB`); it must not exceed `8388608` bytes (`8 MiB`). It is submit-only: ES refuses to start when submit is not configured and it is set, and it does not make submit configured itself, so configure submit or remove the field
 - slice `1A` and `1B` additionally require:
   - `execution.runtime_support_binary`: absolute path to the platform-owned runtime supervisor/helper binary staged into the workload task
   - `execution.spire_workload_api_socket_path`: absolute path to the local SPIRE Workload API Unix socket source that ES records and later bind-mounts into the helper-private runtime path
@@ -737,7 +892,7 @@ they were not passed or waived.
 - The primary bring-up/check path distinguishes:
   - service health: ARS, EGS, AGS, and ES public health surfaces
   - prepare-ready: service health plus successful workload-zone Vault runtime-config blob verification through ARS, including structural validation of any supplied Vault CA bundle
-  - submit-ready: prepare-ready plus ES submit config present (including a `nomad.token_file` that is a regular 0400/0600 file), Nomad presenting the pinned certificate over TLS 1.3 with at least 14 days of validity left, Docker available, required enabled runtime-profile images present, Nomad leader present, Nomad enforcing ACLs with no anonymous policy (read with the observer token named by `NOMAD_TOKEN_FILE`), and at least one ready Nomad client node that exposes positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
+  - submit-ready: prepare-ready plus ES submit config present (including a `nomad.token_file` that is a regular 0400/0600 file), Nomad presenting the pinned certificate over TLS 1.3 with at least 14 days of validity left, Docker available, required enabled runtime-profile images present, Nomad leader present, Nomad enforcing ACLs with no anonymous policy (read with the observer token named by `NOMAD_TOKEN_FILE`), and exactly one ready Nomad client node that exposes positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
 
 Minimal vault-auth example:
 
@@ -759,8 +914,8 @@ database rather than a second store.
 
 - `state.dir` must be an absolute path without a trailing slash, `.` or `..`,
   in valid UTF-8, with no control character such as a line break or a tab and
-  no U+FFFD, and, when submit is configured, neither inside nor around
-  `execution.staging_root_dir` or `execution.results_root_dir`. ES loads a
+  no U+FFFD, and, when submit is configured, neither inside nor around a
+  folder that runs reach ("Folders that runs reach"). ES loads a
   config without it and refuses to start without it. `scripts/05_start_es.sh`
   mounts it into ES's container exactly as written, and refuses a colon in it,
   which `docker run -v` reads as a separator.
@@ -851,6 +1006,18 @@ database rather than a second store.
   stopped part-way can leave a file that ES and `es state init` both
   refuse; remove the files in `state.dir` and run `es state init` again.
 
+### Folders that runs reach
+
+With submit configured, three folders of the host are open to runs:
+`execution.staging_root_dir` and `execution.results_root_dir`, which hold what
+runs read and write, and the folder of
+`execution.spire_workload_api_socket_path`, which ES binds into every run. ES
+refuses a config in which `state.dir` or any file of "Paths a service trusts"
+lies inside one of the three, or one of the three inside it: a run could read
+a key there, or replace it. The refusal names the field and the folder's
+field. ES compares the names of the paths, so name the socket by a path with no
+link in it.
+
 ### Retired Remote Alpha existing-host ES helpers
 
 The Remote Alpha ES writable-state readiness, readiness staging, ES service-user
@@ -934,6 +1101,7 @@ The current host-qualification boundary for the supported Linux environment is d
 
 - reachable over HTTPS (TLS 1.3 only) at `es.nomad.base_url`, presenting the certificate ES pins; see [Nomad HTTPS](#nomad-https) below
 - configured for the target datacenter in `es.nomad.datacenter`
+- exactly one ready client node: ES supports one Nomad client node, because its jobs mount folders of the host that ES prepared and name no node, so a second ready node could receive a run on a machine where those folders do not exist and the run would fail for a reason that is hard to see. Bring-up and supported-local readiness (`scripts/10_health_check.sh`) and `scripts/70_linux_setup.sh` qualification refuse more than one node with status `ready` before they inspect node details (`nomad: N ready client nodes (<names>); ES supports exactly one: stop the others`), and nodes that are not `ready` do not count
 - Docker driver available, and the only driver the client enables: `client.options["driver.allowlist"] = "docker"` (every ES task runs through its runtime helper on the Docker driver)
 - an explicit `plugin "docker"` block that refuses privileged containers (`allow_privileged = false`) and allows only the capabilities ES's runtime helper uses to prepare a run and drop to the workload user: `allow_caps = ["chown", "dac_override", "fowner", "kill", "setgid", "setuid", "setpcap"]` (each one is needed: removing any one fails the real Nomad and Docker submit tests)
 - bind mounts enabled in that block through `volumes { enabled = true }`
@@ -1049,14 +1217,14 @@ bypass ES admission. ES therefore submits only to a Nomad that enforces them.
   a regular file (not a symbolic link, one hard link) owned by ES's user,
   mode 0400 or 0600, in a directory owned by ES's user or root that is not
   group- or world-writable, holding one canonical lower-case Nomad token with
-  an optional trailing newline. The file must lie outside ES's staging and
-  results roots and outside the directory of
-  `execution.spire_workload_api_socket_path` (workloads mount those), and must
-  differ from the retained-result key file. No error names the path or the
-  token. ES sends the token only in the `X-Nomad-Token` header, uses no proxy
-  for Nomad and follows no redirect from it. A test fails the build if any
-  Go code names a Nomad API path outside the request builder that sets the
-  token.
+  an optional trailing newline. The file must lie outside the folders that
+  runs reach (ES, "Folders that runs reach"), and must differ from the
+  retained-result key file. No error names the token, and only the check of
+  the folders above the file, which names the folder to repair, names the path
+  ("Paths a service trusts"). ES sends the token only in the
+  `X-Nomad-Token` header, uses no proxy for Nomad and follows no redirect
+  from it. A test fails the build if any Go code names a Nomad API path
+  outside the request builder that sets the token.
 - **Per-submit check**: before every submit ES confirms that its token is a
   client token, that ACLs are enabled and that no anonymous policy exists;
   otherwise it refuses with `503 execution_runtime_unavailable` ("execution
@@ -1197,6 +1365,7 @@ For local operator bring-up against this practical minimum:
 
 - the supported-local setup and proof scripts below ran on the Mac VM, which is no longer an ES host, and no host is qualified to run them now ([host qualification](supported_linux_host_qualification.md) section 5)
 - `scripts/72_supported_local_setup.sh setup` is the guest-side repo-owned proof-environment helper; it writes the current Dockerfile/TLS/config/blob assets, installs the `es-runtime-support` binary path used by ES submit config, builds the repo-owned Control Plane normal-shell runtime-profile image, boots a proof-scoped real SPIRE server/agent path and real Workload API socket, derives proof-only Vault JWT validation material from the SPIRE bundle, starts and configures the proof-scoped real Vault dev/test target, explicitly ensures the proof JWT auth mount plus the proof-owned KV v2 secret mount needed by the bounded credential-flow and Codex credential-material proofs, writes `managed-secrets.conf`, writes `env.sh`, and replaces the earlier out-of-repo `/tmp` harnesses
+- that setup makes the SPIRE server and agent logs, the Vault dev log, `spire-join-token.txt` and `managed-secrets.conf` of the proof root as new files with mode `0600`, whatever the caller's umask, before their first byte, because each can hold a token or another secret; it stops when the name exists already
 - `scripts/73_supported_local_proof.sh run` is the host-side supported-local proof wrapper for the Mac VM; it records proof workspaces under `.out/es-proof-<id>/`, packages the bounded runtime-identity Vault-login workload and the Control Plane normal-shell runtime-contract workload, stages a fresh snapshot of the current host worktree into guest bootstrap scratch, cleans stale proof-owned guest `/tmp/es-proof-*` scratch from earlier wrapper runs, runs the supported-host qualification path, runs the higher-value useful credential-flow proof, runs the bounded Control Plane normal-shell runtime-profile proof, fetches and validates the retained result bundle, and copies the resulting guest evidence back into that canonical workspace
 - the wrapper uses guest `/tmp/es-proof-<id>` plus `/tmp/es-proof-<id>.bootstrap` internally because the Lima-mounted repo tree is read-only inside the `qemu` guest; those guest paths are proof-owned transient implementation detail, not the canonical proof workspace, and successful current-run guest scratch is removed after host evidence has been preserved
 - use `BRINGUP_PROFILE=prepare-only scripts/01_bringup.sh up`, then `BRINGUP_PROFILE=full scripts/01_bringup.sh check`, as the clean supported-host proof path when Nomad is already running as a pre-managed non-dev service at `NOMAD_ADDR`
@@ -1221,7 +1390,7 @@ The current unified health check verifies:
 
 - ARS, EGS, AGS, and ES all report `ready=true`
 - those health checks succeeded with a real client certificate at the TLS boundary
-- Nomad has a leader and at least one ready node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network when `BRINGUP_PROFILE=full`
+- Nomad has a leader and exactly one ready node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network when `BRINGUP_PROFILE=full`
 - `docker info` succeeds when `BRINGUP_PROFILE=full`
 - any enabled `control-plane-normal-shell/v1` runtime-profile image is present according to `docker image inspect` in the Docker daemon used by Nomad when `BRINGUP_PROFILE=full`
 - when an enabled runtime-profile image is present, the Nomad Docker plugin reports `gc.image = false`, so Nomad will not remove that local image after stopped tasks as part of the supported-local runtime surface
@@ -1297,8 +1466,7 @@ must not change ES public contracts, must not change the SPIRE selector model,
 and on any current rerun must preserve the current ARS `ars:ars`, EGS
 `egs:egs`, and ES `User=es`, `Group=es`, `UMask=0027` service postures.
 
-For this sealed AGS step within the current hardening tranche, the host-local
-hardening helper must not accept `REMOTE_ALPHA_SERVICE_NAME`,
+The AGS hardening script must not accept `REMOTE_ALPHA_SERVICE_NAME`,
 `REMOTE_ALPHA_SERVICE_USER`, `REMOTE_ALPHA_SERVICE_GROUP`,
 `REMOTE_ALPHA_BINARY_PATH`, `REMOTE_ALPHA_CONFIG_PATH`,
 `REMOTE_ALPHA_HEALTHCHECK_ENV_PATH`, `REMOTE_ALPHA_SERVICE_UNIT_PATH`,
@@ -1375,13 +1543,19 @@ drop-in of their own, such as
 `/etc/systemd/system/ars.service.d/20-runtime-directory.conf`, not in
 `10-account.conf`, because a later run of this step writes `10-account.conf`
 again with only `User`, `Group` and `UMask`. One upgrade step changes the
-binary, the `ars.json` field and that drop-in together.
+binary, the `ars.json` field and that drop-in together:
+`scripts/remote_alpha_upgrade_service.sh` with `--service ars`
+(`.docs/system_overview/remote_supported_host_alpha.md`, section "Remote
+Service Upgrade").
 
 The repo-owned host-local hardening command for that landed ARS de-root step is
 `scripts/remote_alpha_harden_ars_service.sh`. It must be run as root,
 typically through `sudo`, because the live Alpha posture keeps ARS config, the
 current source TLS material, and ARS writable state root-owned before the slice
-is applied and `ds` must still not rely on passwordless sudo for this path.
+is applied and `ds` must still not rely on passwordless sudo for this path. It
+rewrites `ars.json` under the user identity helper's lock
+(`.docs/system_overview/remote_supported_host_alpha.md`, "Applying, rollback
+and evidence").
 
 That hardening command must reconfigure only `ars.service` to run as dedicated
 `ars:ars`, must preserve the current ARS loopback-only listener posture, must
@@ -1392,8 +1566,7 @@ not change the SPIRE selector model, and on any current rerun must preserve
 the current EGS `egs:egs` and ES `User=es`, `Group=es`, `UMask=0027`
 service postures.
 
-For this sealed ARS de-root step within the current hardening tranche, the
-host-local hardening helper must not accept `REMOTE_ALPHA_SERVICE_NAME`,
+The ARS hardening script must not accept `REMOTE_ALPHA_SERVICE_NAME`,
 `REMOTE_ALPHA_SERVICE_USER`, `REMOTE_ALPHA_SERVICE_GROUP`,
 `REMOTE_ALPHA_BINARY_PATH`, `REMOTE_ALPHA_CONFIG_PATH`,
 `REMOTE_ALPHA_HEALTHCHECK_ENV_PATH`, `REMOTE_ALPHA_SERVICE_UNIT_PATH`,
@@ -1426,6 +1599,10 @@ ownership model for this step is:
   `ars:ars` mode `0600`
 - a systemd drop-in or equivalent unit configuration setting `User=ars`,
   `Group=ars`, and `UMask=0027`
+
+The helper writes the config and the three TLS files as
+[root writes every service's files](remote_supported_host_alpha.md#how-root-writes-a-services-config-and-tls-files):
+each has its owner, group and mode before its first byte.
 
 The host-local summary for that slice is
 `execution-substrate.remote-alpha.ars-service-hardening-summary.v1` at
@@ -1475,7 +1652,10 @@ The repo-owned host-local hardening command for that EGS de-root step is
 typically through `sudo`, because the live Alpha posture keeps EGS config, the
 current source TLS material, and the inline signer material in that config
 root-owned before the slice is applied and `ds` must still not rely on
-passwordless sudo for this path.
+passwordless sudo for this path. It rewrites `egs.json` under the user
+identity helper's lock
+(`.docs/system_overview/remote_supported_host_alpha.md`, "Applying, rollback
+and evidence").
 
 Because the current shared `/etc/execution-substrate/tls` directory remains
 narrowed for the landed AGS seal at `root:ags`, this EGS de-root step must not
@@ -1500,8 +1680,7 @@ supplementary groups, and no unexpected extra members in the `egs` group
 itself; otherwise the helper must fail instead of silently claiming a
 dedicated narrow account/group.
 
-For this sealed EGS de-root step within the current hardening tranche, the
-host-local hardening helper must not accept `REMOTE_ALPHA_SERVICE_NAME`,
+The EGS hardening script must not accept `REMOTE_ALPHA_SERVICE_NAME`,
 `REMOTE_ALPHA_SERVICE_USER`, `REMOTE_ALPHA_SERVICE_GROUP`,
 `REMOTE_ALPHA_BINARY_PATH`, `REMOTE_ALPHA_CONFIG_PATH`,
 `REMOTE_ALPHA_HEALTHCHECK_ENV_PATH`, `REMOTE_ALPHA_SERVICE_UNIT_PATH`,
@@ -1526,6 +1705,11 @@ The EGS-readable ownership model for this step is:
 - no EGS-local writable state paths
 - a systemd drop-in or equivalent unit configuration setting `User=egs`,
   `Group=egs`, and `UMask=0027`
+
+The helper writes the config, which holds EGS's signer, and the three TLS
+files as
+[root writes every service's files](remote_supported_host_alpha.md#how-root-writes-a-services-config-and-tls-files):
+each has its owner, group and mode before its first byte.
 
 The host-local summary for that slice is
 `execution-substrate.remote-alpha.egs-service-hardening-summary.v2` at
@@ -1591,10 +1775,11 @@ Archived v1 evidence recorded the following earlier host state:
 - old root-era staging/results roots remain preserved as rollback/debug/evidence
   state in that historical record.
 
-Those facts are not current host truth or authority. The v1 readiness,
-service-user, ownership, rollback, staging, and cleanup-planning producers are
-retired and cannot refresh them. An old or nonempty host remains blocked without
-a separately governed migration contract.
+Those archived records are no proof that a given host is ready and give no
+permission to change a host. The v1 readiness, service-user, ownership,
+rollback, staging, and cleanup-planning producers are retired and cannot
+refresh them. An old or nonempty host remains blocked without a separately
+governed migration contract.
 
 The config/TLS, binary-deployment, and writable-state subsections below still
 describe earlier bounded slices whose own apply summaries intentionally record
@@ -1713,6 +1898,9 @@ The required operator-staged flow for this slice is:
    `/etc/execution-substrate/es-tls`, the files beneath that dedicated TLS
    directory, and the configured summary path.
 5. Run the staged wrapper without `--check-only` only after those gates pass.
+   That run rewrites `es.json` under the user identity helper's lock
+   (`.docs/system_overview/remote_supported_host_alpha.md`, "Applying,
+   rollback and evidence").
 6. Preserve the apply summary, backup path, rollback notes, live
    `es.service` identity, and post-apply `/health` plus
    `GET /v1/executions:contract` status as the bounded post-apply evidence
@@ -1748,6 +1936,9 @@ Those local artifacts are hardening evidence/provenance only. They are not a
 new governed proof, they do not authorize a wider ES prep slice, and they do
 not change the host-local apply summary contract under
 `/var/tmp/execution-substrate-remote-alpha/es-config-tls-prep-summary.json`.
+The wrapper saves `es-config-tls-apply-summary.json` only when this run's apply
+wrote it, and with `--apply` first removes an earlier run's from the output
+folder.
 
 The required first step before any live apply is:
 
@@ -1774,7 +1965,8 @@ covering the pre-apply source TLS path, size, owner, group, mode, and sha256
 for each current ES TLS/dependency input path, whether the `es` prep user and
 group existed before apply, the current `es.service` `User`, `Group`,
 `ActiveState`, and `SubState`, and rollback notes for restoring the pre-apply
-ES config/TLS posture.
+ES config/TLS posture. The helper syncs that directory to disk before it goes
+on, and stops when it cannot.
 
 If the target host already has an `es` user/group, the helper must prove that
 the pre-existing prep account is still acceptably narrow for this slice before
@@ -1792,6 +1984,8 @@ accept `REMOTE_ALPHA_SERVICE_NAME`, `REMOTE_ALPHA_PREP_USER`,
 helper must fail fast instead of silently retargeting the slice away from the
 repo-owned ES posture. Only `--summary-path` and `REMOTE_ALPHA_SUMMARY_PATH`
 may vary for output placement.
+The repo-side staging wrapper must refuse the same seven `REMOTE_ALPHA_*`
+variables before it stages anything, with the same message and exit status.
 
 The ES-readable ownership model for this prep slice is:
 
@@ -1814,6 +2008,12 @@ The ES-readable ownership model for this prep slice is:
   in this slice
 - current staging and retained-results ownership remain unchanged in this
   slice
+
+The helper writes the config and the nine TLS files as
+[root writes every service's files](remote_supported_host_alpha.md#how-root-writes-a-services-config-and-tls-files):
+each has its owner, group and mode before its first byte. Its copies of
+`es.json`, the one in the backup directory included, are `root:root` mode
+`0600` from the start.
 
 The host-local apply summary for that prep slice is
 `execution-substrate.remote-alpha.es-config-tls-prep-summary.v1` at
@@ -2027,7 +2227,9 @@ stages through `--ssh-target`, root writes the summary instead to
 `--remote-summary-path` names another file. The SSH user makes that folder
 `0700`, and root writes the summary as mode `0644` whatever its umask, so
 the SSH user can fetch it (section "Remote ES Binary Deployment Surface" of
-`.docs/system_overview/remote_supported_host_alpha.md`).
+`.docs/system_overview/remote_supported_host_alpha.md`). The wrapper saves
+`es-binary-deployment-apply-summary.json` only when this run's apply wrote
+it, and with `--apply` first removes an earlier run's from the output folder.
 
 Check-only must not create that file; instead it must emit stdout JSON in the
 same schema family with `mode.name=check_only`, `mode.non_mutating=true`,
@@ -2044,8 +2246,11 @@ accepted live `es.service` identity for the current host slice, and validate
 probes `/health` until ES answers it as ready (HTTP 200 with
 `"status": "healthy"` and `"ready": true`), with no try starting more than
 60 seconds after the first, before it probes the contract; an ES not ready
-in time, or one it can no longer probe, is a blocker. Historical earlier
-apply evidence may still show `root(default)` because that slice ran before
+in time, or one it can no longer probe, is a blocker. So is an `es.service`
+whose main process does not run the payload's `es`. When both binaries are
+already the payload's, apply installs nothing, makes no backup and restarts
+nothing, but makes the same checks. Historical earlier apply evidence may
+still show `root(default)` because that slice ran before
 service-user migration; current post-migration apply evidence must preserve
 `User=es`, `Group=es`, `UMask=0027` instead of treating it as drift. This is
 a bounded binary deployment record only; it is not governed proof, not
@@ -2138,7 +2343,10 @@ by default, creates backup plus rollback evidence before any mutation, applies
 only the minimum Vault service-account or drop-in or path-owner changes needed
 for Vault, and then runs honest post-apply Vault `/v1/sys/health` or
 equivalent local health, ES `/health`, and ES `GET /v1/executions:contract`
-checks. Lowest-cost governed execution smoke must run only when the operator
+checks. The URL of that Vault check, from `--vault-health-url` or from the
+Vault config, must be a plain `http` or `https` URL with no user name; any
+other is the blocker `vault_health_url`, before anything changes. Lowest-cost
+governed execution smoke must run only when the operator
 supplies the documented smoke profile plus command; otherwise the apply summary
 must record that smoke as `skipped`, not passed. This helper must preserve
 workload-side Vault JWT login through `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, must
