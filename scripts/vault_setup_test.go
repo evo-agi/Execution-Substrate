@@ -1766,6 +1766,30 @@ func TestVaultSetupGivesTheKeyToNoOtherProgram(t *testing.T) {
 	}
 }
 
+// A Vault that ends closes its address first, and still has the connections it
+// took there. Another program can already listen at the address then.
+func TestVaultSetupKnowsAVaultThatNoLongerListens(t *testing.T) {
+	t.Parallel()
+	needsLinuxHost(t)
+	command := exec.Command("/usr/bin/python3", "-I", "-c", `
+import importlib.util, os, socket, sys
+spec = importlib.util.spec_from_file_location("vault_setup", sys.argv[1])
+sys.modules["vault_setup"] = tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+with socket.create_server(("127.0.0.1", 0)) as listener:
+    place = tool.Layout(port=listener.getsockname()[1])
+    client = socket.create_connection(listener.getsockname())
+    taken = listener.accept()[0]
+    print(tool.listens(place, os.getpid()), tool.listens(place, os.getppid()))
+print(tool.listens(place, os.getpid()))
+`, filepath.Join(executionSubstrateRepoRoot, "scripts/internal/vault_setup.py"))
+	command.Dir = t.TempDir()
+	output, err := command.CombinedOutput()
+	if err != nil || string(output) != "True False\nFalse\n" {
+		t.Errorf("%v: %s", err, output)
+	}
+}
+
 // Only this tool's drop-in may change what the unit starts, and Vault must have
 // been started that way.
 func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
