@@ -110,18 +110,28 @@ func operationalRulesMust(t *testing.T, err error) {
 	}
 }
 
-func operationalRulesCheck(t *testing.T, ok bool, format string, args ...any) {
+func operationalRulesCheck(t *testing.T, ok bool, message string, args ...any) {
 	t.Helper()
-	if !ok {
-		t.Fatalf("%s", fmt.Sprintf(format, args...))
+	if ok {
+		return
 	}
+	if len(args) == 0 {
+		t.Fatal(message)
+	}
+	t.Fatalf(message, args...)
 }
 
-func operationalRulesReject(t *testing.T, call func() error, target error, format string, args ...any) {
+func operationalRulesReject(t *testing.T, call func() error, target error, message string, args ...any) {
 	t.Helper()
-	if err := call(); !errors.Is(err, target) {
-		t.Fatalf("%s", fmt.Sprintf(format, args...))
+	err := call()
+	if errors.Is(err, target) {
+		return
 	}
+	text := message
+	if len(args) > 0 {
+		text = fmt.Sprintf(message, args...)
+	}
+	t.Fatalf("%s: got error %v, want %v", text, err, target)
 }
 
 func operationalRulesGoJSON(t *testing.T, value any) []byte {
@@ -172,7 +182,10 @@ func TestReliableSubmitOutcomeRulesHoldForEveryKind(t *testing.T) {
 		{reliableSubmitOutcomeCorruptUnsupportedStore, run, reliablesubmit.ReceiptRef{}},
 		{reliableSubmitOutcomeUnauthorized, run, reliablesubmit.ReceiptRef{}},
 	} {
-		operationalRulesReject(t, func() error { _, err := newReliableSubmitOutcome(tc.kind, tc.run, tc.receipt); return err }, errReliableSubmitInvalidOutcome, "expected invalid outcome for %s", tc.kind)
+		operationalRulesReject(t, func() error {
+			_, err := newReliableSubmitOutcome(tc.kind, tc.run, tc.receipt)
+			return err
+		}, errReliableSubmitInvalidOutcome, "expected invalid outcome for %s", tc.kind)
 	}
 }
 
@@ -182,27 +195,34 @@ func TestReliableSubmitExactReplayOutcomeRules(t *testing.T) {
 	accepted, err := newReliableSubmitOutcome(reliableSubmitOutcomeAccepted, run, receipt)
 	operationalRulesMust(t, err)
 	replay, err := newReliableSubmitExactReplayOutcome(accepted)
-	operationalRulesCheck(t, !(err != nil), "accepted outcome exact replay: %v", err)
-	operationalRulesCheck(t, !(replay.kindValue() != reliableSubmitOutcomeAcceptedExactReplay), "exact replay kind = %q, want %q", replay.kindValue(), reliableSubmitOutcomeAcceptedExactReplay)
-	if got, ok := replay.runRefValue(); !ok || !got.Equal(run) {
-		t.Fatalf("%s", "exact replay did not retain the accepted run ref")
-	}
-	if got, ok := replay.receiptRefValue(); !ok || !got.Equal(receipt) {
-		t.Fatalf("%s", "exact replay did not retain the accepted receipt ref")
-	}
-	operationalRulesCheck(t, !(!replay.acceptedSubmissionReferenceAvailableValue()), "%s", "accepted exact replay must expose accepted reference availability")
+	operationalRulesCheck(t, err == nil, "accepted outcome exact replay: %v", err)
+	operationalRulesCheck(t,
+		replay.kindValue() == reliableSubmitOutcomeAcceptedExactReplay,
+		"exact replay kind = %q, want %q",
+		replay.kindValue(), reliableSubmitOutcomeAcceptedExactReplay)
+	gotRun, runOK := replay.runRefValue()
+	operationalRulesCheck(t, runOK && gotRun.Equal(run), "exact replay did not retain the accepted run ref")
+	gotReceipt, receiptOK := replay.receiptRefValue()
+	operationalRulesCheck(t, receiptOK && gotReceipt.Equal(receipt), "exact replay did not retain the accepted receipt ref")
+	operationalRulesCheck(t, replay.acceptedSubmissionReferenceAvailableValue(), "accepted exact replay must expose accepted reference availability")
 
 	unsafe, err := newReliableSubmitOutcome(reliableSubmitOutcomeConflictingReuse, reliablesubmit.RunRef{}, reliablesubmit.ReceiptRef{})
 	operationalRulesMust(t, err)
 	untyped := reliableSubmitOutcome{exactRetryOfSameRequestSafe: true}
 	for _, invalid := range []reliableSubmitOutcome{unsafe, untyped} {
-		operationalRulesReject(t, func() error { _, err := newReliableSubmitExactReplayOutcome(invalid); return err }, errReliableSubmitInvalidOutcome, "invalid exact replay outcome error = %v, want invalid outcome", err)
+		operationalRulesReject(t, func() error {
+			_, err := newReliableSubmitExactReplayOutcome(invalid)
+			return err
+		}, errReliableSubmitInvalidOutcome, "invalid exact replay outcome")
 	}
 }
 
 func TestReliableSubmitDisclosurePolicyRejectsUnknown(t *testing.T) {
 	got, err := reliableSubmitDisclosureFromPureModelPolicy(reliablesubmit.RunRefDisclosurePolicy(255))
-	operationalRulesCheck(t, !(!errors.Is(err, errReliableSubmitInvalidOutcome) || got != ""), "unknown disclosure policy = %q, %v; want empty and invalid outcome", got, err)
+	operationalRulesCheck(t,
+		errors.Is(err, errReliableSubmitInvalidOutcome) && got == "",
+		"unknown disclosure policy = %q, %v; want empty and invalid outcome",
+		got, err)
 }
 
 func TestReliableSubmitClaimRefsUseFixedDomainSeparation(t *testing.T) {
@@ -223,7 +243,9 @@ func TestReliableSubmitClaimRefsUseFixedDomainSeparation(t *testing.T) {
 	operationalRulesMust(t, err)
 	wantClaim, err := reliablesubmit.NewClaimID(wantCaller, wantKey)
 	operationalRulesMust(t, err)
-	operationalRulesCheck(t, !(!refs.callerRef.Equal(wantCaller) || !refs.submitKeyRef.Equal(wantKey) || !refs.claimID.Equal(wantClaim)), "%s", "claim refs differ from the fixed caller and submit-key domain derivations")
+	operationalRulesCheck(t,
+		refs.callerRef.Equal(wantCaller) && refs.submitKeyRef.Equal(wantKey) && refs.claimID.Equal(wantClaim),
+		"claim refs differ from the fixed caller and submit-key domain derivations")
 }
 
 func TestReliableSubmitCallerURIRules(t *testing.T) {
@@ -236,7 +258,10 @@ func TestReliableSubmitCallerURIRules(t *testing.T) {
 		"spiffe://",
 	} {
 		t.Run(uri, func(t *testing.T) {
-			operationalRulesReject(t, func() error { _, err := deriveReliableSubmitClaimRefs(uri, key); return err }, errReliableSubmitInvalidCaller, "caller URI %q accepted: %v", uri, err)
+			operationalRulesReject(t, func() error {
+				_, err := deriveReliableSubmitClaimRefs(uri, key)
+				return err
+			}, errReliableSubmitInvalidCaller, "caller URI %q accepted by parser", uri)
 		})
 	}
 }
@@ -255,28 +280,29 @@ func TestReliableSubmitRequestRetainsItsInvocationAndResources(t *testing.T) {
 	body := reliableSubmitMarshalPayload(t, payload)
 	validated, err := parseValidatedReliableSubmitRequest(body, reliableSubmitTestCallerURI)
 	operationalRulesMust(t, err)
-	operationalRulesCheck(t, !(!validated.resourcesGiven || validated.resources != (ExecutionResources{CPU: 5, MemoryMB: 64})), "resources = %+v (given %t), want cpu 5 memory 64 given", validated.resources, validated.resourcesGiven)
+	operationalRulesCheck(t,
+		validated.resourcesGiven && validated.resources == (ExecutionResources{CPU: 5, MemoryMB: 64}),
+		"resources = %+v (given %t), want cpu 5 memory 64 given",
+		validated.resources, validated.resourcesGiven)
 	wantInvocation := ArtifactInvocation{
 		Argv: []string{"run", "arg"}, Env: map[string]string{"SAFE_KEY": "safe"},
 		Annotations: map[string]string{"note": "kept"},
 		Mounts:      []RuntimeMount{{Source: MountSource{ArtifactDigest: "sha256:mount"}, TargetPath: "/data", ReadOnly: true}},
 	}
-	if !reflect.DeepEqual(validated.invocation.Argv, wantInvocation.Argv) ||
-		!reflect.DeepEqual(validated.invocation.Env, wantInvocation.Env) ||
-		!reflect.DeepEqual(validated.invocation.Annotations, wantInvocation.Annotations) ||
-		!reflect.DeepEqual(validated.invocation.Mounts, wantInvocation.Mounts) {
-		t.Fatalf("validated invocation lost fields: %+v", validated.invocation)
-	}
+	operationalRulesCheck(t, reflect.DeepEqual(validated.invocation.Argv, wantInvocation.Argv) &&
+		reflect.DeepEqual(validated.invocation.Env, wantInvocation.Env) &&
+		reflect.DeepEqual(validated.invocation.Annotations, wantInvocation.Annotations) &&
+		reflect.DeepEqual(validated.invocation.Mounts, wantInvocation.Mounts), "validated invocation lost fields: %+v", validated.invocation)
 	zeroCPU := reliableSubmitTestPayload(key)
 	zeroCPU["resources"] = map[string]any{"cpu": 0, "memory_mb": 64}
 	operationalRulesReject(t, func() error {
 		_, err := parseValidatedReliableSubmitRequest(reliableSubmitMarshalPayload(t, zeroCPU), reliableSubmitTestCallerURI)
 		return err
-	}, errReliableSubmitInvalidRequest, "zero cpu accepted: %v", err)
+	}, errReliableSubmitInvalidRequest, "zero cpu accepted by parser")
 	operationalRulesReject(t, func() error {
 		_, err := parseValidatedReliableSubmitRequest(reliableSubmitMarshalPayload(t, reliableSubmitTestPayload(key)), "not-a-spiffe-uri")
 		return err
-	}, errReliableSubmitInvalidCaller, "invalid caller URI accepted by parser: %v", err)
+	}, errReliableSubmitInvalidCaller, "invalid caller URI accepted by parser")
 	for _, suffix := range []string{" ", "\n", "\r", "\t"} {
 		if _, err := parseValidatedReliableSubmitRequest(append(append([]byte(nil), body...), suffix...), reliableSubmitTestCallerURI); err != nil {
 			t.Fatalf("trailing JSON whitespace %q rejected: %v", suffix, err)
@@ -290,8 +316,8 @@ func TestReliableSubmitKeyAcceptsEveryBase64URLAlphabetCharacter(t *testing.T) {
 		raw[0] = byte(index << 2)
 		encoded := base64.RawURLEncoding.EncodeToString(raw)
 		key, err := decodeCanonicalReliableSubmitKey(encoded)
-		operationalRulesCheck(t, !(err != nil), "alphabet index %d (%c) rejected: %v", index, encoded[0], err)
-		operationalRulesCheck(t, !(!bytes.Equal(key[:], raw)), "alphabet index %d decoded %x, want %x", index, key[:], raw)
+		operationalRulesCheck(t, err == nil, "alphabet index %d (%c) rejected: %v", index, encoded[0], err)
+		operationalRulesCheck(t, bytes.Equal(key[:], raw), "alphabet index %d decoded %x, want %x", index, key[:], raw)
 	}
 }
 
@@ -306,7 +332,7 @@ func TestOperationalJSONReaderBoundsAndSyntax(t *testing.T) {
 		t.Fatalf("input at the byte limit refused: %v", err)
 	}
 	if _, err := parseOperationalJSON(append(append([]byte(nil), exact...), ' '), len(exact)); err == nil {
-		t.Fatalf("%s", "input one byte over the limit accepted")
+		t.Fatal("input one byte over the limit accepted")
 	}
 	nested := func(depth int) []byte { return []byte(strings.Repeat("[", depth) + strings.Repeat("]", depth)) }
 	array := func(elements int) []byte { return []byte("[" + strings.Repeat("0,", elements-1) + "0]") }
@@ -324,7 +350,7 @@ func TestOperationalJSONReaderBoundsAndSyntax(t *testing.T) {
 		{"65536-byte string", longString(65536), 200000, true}, {"65537-byte string", longString(65537), 200000, false},
 	} {
 		_, err := parseOperationalJSON(tc.raw, tc.limit)
-		operationalRulesCheck(t, !((err == nil) != tc.ok), "%s error = %v, want accepted %t", tc.name, err, tc.ok)
+		operationalRulesCheck(t, (err == nil) == tc.ok, "%s error = %v, want accepted %t", tc.name, err, tc.ok)
 	}
 }
 
@@ -335,6 +361,17 @@ func TestOperationalJSONCanonicalEscapes(t *testing.T) {
 	if got := string(appendOperationalJSON(nil, value)); got != string(raw) {
 		t.Fatalf("canonical JSON = %q, want %q", got, raw)
 	}
+}
+
+func TestOperationalJSONRejectsUnrenderableValues(t *testing.T) {
+	func() {
+		defer func() {
+			if recovered := recover(); recovered == nil {
+				t.Fatal("unsupported JSON value rendered without panic")
+			}
+		}()
+		_ = appendOperationalJSON(nil, int(1))
+	}()
 }
 
 func TestOperationalTemplateRefusesUncommissionedShapes(t *testing.T) {
@@ -355,14 +392,14 @@ func TestOperationalTemplateRefusesUncommissionedShapes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			template, err := parseOperationalJSON([]byte(tc.template), 65536)
 			if err != nil {
-				t.Fatalf("%s", err)
+				t.Fatal(err)
 			}
 			job, err := parseOperationalJSON([]byte(tc.job), 65536)
 			if err != nil {
-				t.Fatalf("%s", err)
+				t.Fatal(err)
 			}
 			_, err = renderOperationalTemplate(template, job, "")
-			operationalRulesCheck(t, !((err == nil) != tc.valid), "render error = %v, want valid %t", err, tc.valid)
+			operationalRulesCheck(t, (err == nil) == tc.valid, "render error = %v, want valid %t", err, tc.valid)
 		})
 	}
 }
@@ -374,9 +411,13 @@ func TestOperationalProviderConstructorRules(t *testing.T) {
 	base := operationalRealm{spki: pin, host: "127.0.0.1", port: target.Port(), region: "global", template: digest}
 	roots := x509.NewCertPool()
 	roots.AddCert(server.Certificate())
-	if provider, err := newOperationalLoopbackProvider(base, target, roots, template, testNomadToken); err != nil || provider == nil {
-		t.Fatalf("control provider refused: %v", err)
+	realmWith := func(change func(*operationalRealm)) operationalRealm {
+		realm := base
+		change(&realm)
+		return realm
 	}
+	provider, err := newOperationalLoopbackProvider(base, target, roots, template, testNomadToken)
+	operationalRulesCheck(t, err == nil && provider != nil, "control provider refused: %v", err)
 	for _, tc := range []struct {
 		name     string
 		target   netip.AddrPort
@@ -384,51 +425,108 @@ func TestOperationalProviderConstructorRules(t *testing.T) {
 		realm    operationalRealm
 		template []byte
 	}{
-		{"non-loopback target", netip.AddrPortFrom(netip.MustParseAddr("192.0.2.10"), target.Port()), roots, base, template},
-		{"target port mismatch", netip.AddrPortFrom(target.Addr(), target.Port()+1), roots, base, template},
+		{
+			"non-loopback target",
+			netip.AddrPortFrom(netip.MustParseAddr("192.0.2.10"), target.Port()),
+			roots,
+			base,
+			template,
+		},
+		{
+			"target port mismatch",
+			netip.AddrPortFrom(target.Addr(), target.Port()+1),
+			roots,
+			base,
+			template,
+		},
 		{"nil root pool", target, nil, base, template},
-		{"empty realm host", target, roots, func() operationalRealm { r := base; r.host = ""; return r }(), template},
-		{"zero SPKI pin", target, roots, func() operationalRealm { r := base; r.spki = [32]byte{}; return r }(), template},
-		{"template digest mismatch", target, roots, func() operationalRealm { r := base; r.template = sha256.Sum256([]byte("other")); return r }(), template},
+		{
+			"empty realm host",
+			target,
+			roots,
+			realmWith(func(r *operationalRealm) { r.host = "" }),
+			template,
+		},
+		{
+			"zero SPKI pin",
+			target,
+			roots,
+			realmWith(func(r *operationalRealm) { r.spki = [32]byte{} }),
+			template,
+		},
+		{
+			"template digest mismatch",
+			target,
+			roots,
+			realmWith(func(r *operationalRealm) { r.template = sha256.Sum256([]byte("other")) }),
+			template,
+		},
 		{"malformed template", target, roots, base, []byte("{")},
-		{"non-object template", target, roots, func() operationalRealm {
-			r := base
-			r.template = operationalDigest("ESOHJTPL1", []byte("[]"))
-			return r
-		}(), []byte("[]")},
-		{"padded template over limit", target, roots, base, append(append([]byte(nil), template...), bytes.Repeat([]byte{' '}, 65537-len(template))...)},
+		{
+			"non-object template",
+			target,
+			roots,
+			realmWith(func(r *operationalRealm) { r.template = operationalDigest("ESOHJTPL1", []byte("[]")) }),
+			[]byte("[]"),
+		},
+		{
+			"padded template over limit",
+			target,
+			roots,
+			base,
+			append(append([]byte(nil), template...), bytes.Repeat([]byte{' '}, 65537-len(template))...),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			provider, err := newOperationalLoopbackProvider(tc.realm, tc.target, tc.roots, tc.template, testNomadToken)
-			operationalRulesCheck(t, !(err == nil || provider != nil), "provider accepted: %v", err)
+			operationalRulesCheck(t, err != nil && provider == nil, "provider accepted: %v", err)
 		})
 	}
 }
 
 func TestOperationalProviderPreparedExchangeRules(t *testing.T) {
 	endpoint := newOperationalRulesEndpoint(t, operationalRulesHandler(200, operationalRulesJSONHeaders(), "null"))
-	start := time.Now()
+	before := time.Now()
 	post, err := endpoint.provider.prepareExchange(context.Background(), http.MethodPost, "/v1/jobs", []byte("{}"))
+	after := time.Now()
 	operationalRulesMust(t, err)
 	defer post.cancel()
 	deadline, hasDeadline := post.request.Context().Deadline()
-	operationalRulesCheck(t, !(!hasDeadline || deadline.Sub(start) > 5*time.Second+500*time.Millisecond || deadline.Sub(start) < 4*time.Second), "exchange timeout = %v, want about 5s", deadline.Sub(start))
-	operationalRulesCheck(t, !(post.request.Header.Get("Accept-Encoding") != "identity"), "Accept-Encoding = %q, want identity", post.request.Header.Get("Accept-Encoding"))
-	operationalRulesCheck(t, !(post.request.ContentLength != 2 || post.request.Header.Get("Content-Type") != "application/json" || post.request.Body == nil), "POST request content = length %d type %q body %t", post.request.ContentLength, post.request.Header.Get("Content-Type"), post.request.Body != nil)
-	operationalRulesCheck(t, !(post.transport.MaxResponseHeaderBytes != 16384 || post.transport.TLSHandshakeTimeout != 2*time.Second), "transport bounds = header %d handshake %s", post.transport.MaxResponseHeaderBytes, post.transport.TLSHandshakeTimeout)
+	operationalRulesCheck(t, hasDeadline, "prepared request has no deadline")
+	operationalRulesCheck(t, deadline.Compare(before.Add(5*time.Second)) >= 0 && deadline.Compare(after.Add(5*time.Second)) <= 0,
+		"exchange deadline = %v, want between %v and %v", deadline, before.Add(5*time.Second), after.Add(5*time.Second))
+	operationalRulesCheck(t,
+		post.request.Header.Get("Accept-Encoding") == "identity",
+		"Accept-Encoding = %q, want identity",
+		post.request.Header.Get("Accept-Encoding"))
+	operationalRulesCheck(t,
+		post.request.ContentLength == 2 && post.request.Header.Get("Content-Type") == "application/json" && post.request.Body != nil,
+		"POST request content = length %d type %q body %t",
+		post.request.ContentLength, post.request.Header.Get("Content-Type"), post.request.Body != nil)
+	operationalRulesCheck(t, post.transport.MaxResponseHeaderBytes == 16384 && post.transport.TLSHandshakeTimeout == 2*time.Second,
+		"transport bounds = header %d handshake %s", post.transport.MaxResponseHeaderBytes, post.transport.TLSHandshakeTimeout)
 	cert := endpoint.server.Certificate()
 	verify := post.transport.TLSClientConfig.VerifyConnection
 	state := tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}, PeerCertificates: []*x509.Certificate{cert}}
-	if err := verify(state); err != nil {
-		t.Fatalf("matching pin refused: %v", err)
-	}
+	err = verify(state)
+	operationalRulesCheck(t, err == nil, "matching pin refused: %v", err)
+	err = verify(tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}})
+	operationalRulesCheck(t, errors.Is(err, errOperationalEvidence), "missing verified chains error = %v, want operational evidence", err)
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				t.Fatalf("missing peer certificates panicked: %v", recovered)
+			}
+		}()
+		err := verify(tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}})
+		operationalRulesCheck(t, errors.Is(err, errOperationalEvidence), "missing peer certificates error = %v, want operational evidence", err)
+	}()
 	endpoint.provider.realm.spki = [32]byte{7}
 	pinned, err := endpoint.provider.prepareExchange(context.Background(), http.MethodPost, "/v1/jobs", []byte("{}"))
 	operationalRulesMust(t, err)
 	defer pinned.cancel()
-	if err := pinned.transport.TLSClientConfig.VerifyConnection(state); !errors.Is(err, errOperationalEvidence) {
-		t.Fatalf("mismatched SPKI pin error = %v, want operational evidence", err)
-	}
+	err = pinned.transport.TLSClientConfig.VerifyConnection(state)
+	operationalRulesCheck(t, errors.Is(err, errOperationalEvidence), "mismatched SPKI pin error = %v, want operational evidence", err)
 }
 
 func TestOperationalProviderHeaderRules(t *testing.T) {
@@ -446,9 +544,17 @@ func TestOperationalProviderHeaderRules(t *testing.T) {
 	}
 	h := make(http.Header)
 	h.Add("X-Test", "value")
-	operationalRulesCheck(t, !(!operationalSingleHeader(h, "X-Test", "value") || operationalSingleHeader(h, "X-Test", "other") || operationalSingleHeader(http.Header{}, "X-Test", "value")), "%s", "single header exact value rules failed")
+	operationalRulesCheck(t, operationalSingleHeader(h, "X-Test", "value"), "single header exact value rules failed")
+	if operationalSingleHeader(h, "X-Test", "other") {
+		t.Fatal("single header accepted a wrong value")
+	}
+	if operationalSingleHeader(http.Header{}, "X-Test", "value") {
+		t.Fatal("single header accepted a missing value")
+	}
 	h.Add("X-Test", "value")
-	operationalRulesCheck(t, !(operationalSingleHeader(h, "X-Test", "value")), "%s", "duplicate header accepted")
+	if operationalSingleHeader(h, "X-Test", "value") {
+		t.Fatal("duplicate header accepted")
+	}
 	for name, header := range map[string]http.Header{
 		"missing type":        {},
 		"duplicate type":      {"Content-Type": {"application/json", "application/json"}},
@@ -458,18 +564,18 @@ func TestOperationalProviderHeaderRules(t *testing.T) {
 		"extra media param":   {"Content-Type": {"application/json; charset=utf-8; extra=1"}},
 		"gzip encoding":       {"Content-Type": {"application/json"}, "Content-Encoding": {"gzip"}},
 	} {
-		operationalRulesCheck(t, !(operationalJSONHeaders(header)), "%s accepted: %v", name, header)
+		if operationalJSONHeaders(header) {
+			t.Fatalf("%s accepted: %v", name, header)
+		}
 	}
 }
 
 func TestOperationalProviderValueParsers(t *testing.T) {
-	if value, ok := operationalUint(privateJSONNumber("73")); !ok || value != 73 {
-		t.Fatalf("uint 73 = %d, %t", value, ok)
-	}
+	value, ok := operationalUint(privateJSONNumber("73"))
+	operationalRulesCheck(t, ok && value == 73, "uint 73 = %d, %t", value, ok)
 	for _, value := range []any{privateJSONNumber("-1"), "73", true, nil} {
-		if n, ok := operationalUint(value); ok || n != 0 {
-			t.Fatalf("operationalUint(%#v) = %d, %t; want refusal", value, n, ok)
-		}
+		n, ok := operationalUint(value)
+		operationalRulesCheck(t, ok == false && n == 0, "operationalUint(%#v) = %d, %t; want refusal", value, n, ok)
 	}
 
 	valid := operationalTestEvaluation
@@ -499,7 +605,11 @@ func TestOperationalProviderValueParsers(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			id, ok := operationalEvalID(tc.value)
-			operationalRulesCheck(t, !(ok != tc.ok || (ok && id == [16]byte{})), "operationalEvalID(%#v) = %x, %t; want ok=%t", tc.value, id, ok, tc.ok)
+			if tc.ok {
+				operationalRulesCheck(t, ok && id != [16]byte{}, "operationalEvalID(%#v) = %x, %t; want ok=true", tc.value, id, ok)
+				return
+			}
+			operationalRulesCheck(t, ok == false, "operationalEvalID(%#v) = %x, %t; want ok=false", tc.value, id, ok)
 		})
 	}
 }
@@ -510,6 +620,13 @@ func (e operationalRulesNetError) Error() string   { return "test net error" }
 func (e operationalRulesNetError) Timeout() bool   { return e.timeout }
 func (e operationalRulesNetError) Temporary() bool { return false }
 
+type operationalRulesDeadlineMatchError struct{}
+
+func (operationalRulesDeadlineMatchError) Error() string { return "test deadline match error" }
+func (operationalRulesDeadlineMatchError) Is(target error) bool {
+	return target == context.DeadlineExceeded
+}
+
 func TestOperationalExchangeFailureMapping(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -519,6 +636,7 @@ func TestOperationalExchangeFailureMapping(t *testing.T) {
 		{"canceled", context.Canceled, reliablesubmit.OperationalCanceled},
 		{"net timeout", operationalRulesNetError{true}, reliablesubmit.OperationalTimeout},
 		{"net non-timeout", operationalRulesNetError{false}, reliablesubmit.OperationalIO},
+		{"deadline match without net error", operationalRulesDeadlineMatchError{}, reliablesubmit.OperationalTimeout},
 		{"operational evidence", fmt.Errorf("wrapped: %w", errOperationalEvidence), reliablesubmit.OperationalContinuity},
 		{"other", errors.New("other"), reliablesubmit.OperationalIO},
 	} {
@@ -548,18 +666,108 @@ func TestOperationalProviderRegisterResponseRules(t *testing.T) {
 	}{
 		{"valid", "", 0, nil, nil, true, 0, false, 0},
 		{"extra field", "", 0, func(f map[string]any, _ http.Header) { f["Extra"] = 1 }, nil, false, reliablesubmit.OperationalMalformed, false, 0},
-		{"invalid EvalID", "", 0, func(f map[string]any, _ http.Header) { f["EvalID"] = "short" }, nil, false, reliablesubmit.OperationalContinuity, false, 0},
-		{"wrong-type LastContact", "", 0, func(f map[string]any, _ http.Header) { f["LastContact"] = "0" }, nil, false, reliablesubmit.OperationalContinuity, false, 0},
-		{"negative LastContact", "", 0, func(f map[string]any, _ http.Header) { f["LastContact"] = -1 }, nil, false, reliablesubmit.OperationalContinuity, false, 0},
-		{"nonzero LastContact", "", 0, func(f map[string]any, _ http.Header) { f["LastContact"] = 1 }, nil, false, reliablesubmit.OperationalContinuity, false, 0},
-		{"JobModifyIndex mismatch", "", 0, func(f map[string]any, _ http.Header) { f["JobModifyIndex"] = 72 }, nil, false, reliablesubmit.OperationalContinuity, false, 0},
-		{"EvalCreateIndex mismatch", "", 0, func(f map[string]any, _ http.Header) { f["EvalCreateIndex"] = 72 }, nil, false, reliablesubmit.OperationalContinuity, false, 0},
+		{
+			"invalid EvalID",
+			"",
+			0,
+			func(f map[string]any, _ http.Header) { f["EvalID"] = "short" },
+			nil,
+			false,
+			reliablesubmit.OperationalContinuity,
+			false,
+			0,
+		},
+		{
+			"wrong-type LastContact",
+			"",
+			0,
+			func(f map[string]any, _ http.Header) { f["LastContact"] = "0" },
+			nil,
+			false,
+			reliablesubmit.OperationalContinuity,
+			false,
+			0,
+		},
+		{
+			"negative LastContact",
+			"",
+			0,
+			func(f map[string]any, _ http.Header) { f["LastContact"] = -1 },
+			nil,
+			false,
+			reliablesubmit.OperationalContinuity,
+			false,
+			0,
+		},
+		{
+			"nonzero LastContact",
+			"",
+			0,
+			func(f map[string]any, _ http.Header) { f["LastContact"] = 1 },
+			nil,
+			false,
+			reliablesubmit.OperationalContinuity,
+			false,
+			0,
+		},
+		{
+			"JobModifyIndex mismatch",
+			"",
+			0,
+			func(f map[string]any, _ http.Header) { f["JobModifyIndex"] = 72 },
+			nil,
+			false,
+			reliablesubmit.OperationalContinuity,
+			false,
+			0,
+		},
+		{
+			"EvalCreateIndex mismatch",
+			"",
+			0,
+			func(f map[string]any, _ http.Header) { f["EvalCreateIndex"] = 72 },
+			nil,
+			false,
+			reliablesubmit.OperationalContinuity,
+			false,
+			0,
+		},
 		{"header index mismatch", "", 0, func(f map[string]any, _ http.Header) {
 			f["Index"], f["JobModifyIndex"], f["EvalCreateIndex"] = 74, 74, 74
 		}, nil, false, reliablesubmit.OperationalContinuity, false, 0},
-		{"nonempty Warnings", "", 0, func(f map[string]any, _ http.Header) { f["Warnings"] = "warn" }, nil, false, reliablesubmit.OperationalContinuity, false, 0},
-		{"nonempty NextToken", "", 0, func(f map[string]any, _ http.Header) { f["NextToken"] = "next" }, nil, false, reliablesubmit.OperationalContinuity, false, 0},
-		{"KnownLeader true", "", 0, func(f map[string]any, _ http.Header) { f["KnownLeader"] = true }, nil, false, reliablesubmit.OperationalContinuity, false, 0},
+		{
+			"nonempty Warnings",
+			"",
+			0,
+			func(f map[string]any, _ http.Header) { f["Warnings"] = "warn" },
+			nil,
+			false,
+			reliablesubmit.OperationalContinuity,
+			false,
+			0,
+		},
+		{
+			"nonempty NextToken",
+			"",
+			0,
+			func(f map[string]any, _ http.Header) { f["NextToken"] = "next" },
+			nil,
+			false,
+			reliablesubmit.OperationalContinuity,
+			false,
+			0,
+		},
+		{
+			"KnownLeader true",
+			"",
+			0,
+			func(f map[string]any, _ http.Header) { f["KnownLeader"] = true },
+			nil,
+			false,
+			reliablesubmit.OperationalContinuity,
+			false,
+			0,
+		},
 		{"server error", "", http.StatusInternalServerError, nil, nil, false, reliablesubmit.OperationalHTTPRefusal, false, 0},
 		{"conflict", "", http.StatusConflict, nil, nil, false, reliablesubmit.OperationalHTTPRefusal, true, 0},
 		{"unauthorized", "", http.StatusUnauthorized, nil, nil, false, reliablesubmit.OperationalHTTPRefusal, false, http.StatusUnauthorized},
@@ -589,7 +797,7 @@ func TestOperationalProviderRegisterResponseRules(t *testing.T) {
 			endpoint := newOperationalRulesEndpoint(t, handler)
 			prepared, err := endpoint.provider.prepareRegister(context.Background(), []byte("{}"))
 			if err != nil {
-				t.Fatalf("%s", err)
+				t.Fatal(err)
 			}
 			defer prepared.cancel()
 			ack := endpoint.provider.register(prepared)
@@ -617,7 +825,10 @@ func TestOperationalProviderExchangeRules(t *testing.T) {
 		return h
 	}
 	read := func(change func(http.Header)) http.Header {
-		h := header(func(h http.Header) { h.Set("X-Nomad-KnownLeader", "true"); h.Set("X-Nomad-LastContact", "0") })
+		h := header(func(h http.Header) {
+			h.Set("X-Nomad-KnownLeader", "true")
+			h.Set("X-Nomad-LastContact", "0")
+		})
 		if change != nil {
 			change(h)
 		}
@@ -629,10 +840,34 @@ func TestOperationalProviderExchangeRules(t *testing.T) {
 		handler      http.HandlerFunc
 		wantReason   reliablesubmit.OperationalReason
 	}{
-		{"bad response headers", http.MethodPost, 0, operationalRulesHandler(200, header(func(h http.Header) { h.Set("Content-Type", "text/plain") }), "null"), reliablesubmit.OperationalMalformed},
-		{"missing index header", http.MethodPost, 0, operationalRulesHandler(200, http.Header{"Content-Type": {"application/json"}}, "null"), reliablesubmit.OperationalContinuity},
-		{"GET nonzero LastContact", http.MethodGet, 0, operationalRulesHandler(200, read(func(h http.Header) { h.Set("X-Nomad-LastContact", "1") }), "{}"), reliablesubmit.OperationalContinuity},
-		{"GET NextToken header", http.MethodGet, 0, operationalRulesHandler(200, read(func(h http.Header) { h.Set("X-Nomad-NextToken", "next") }), "{}"), reliablesubmit.OperationalContinuity},
+		{
+			"bad response headers",
+			http.MethodPost,
+			0,
+			operationalRulesHandler(200, header(func(h http.Header) { h.Set("Content-Type", "text/plain") }), "null"),
+			reliablesubmit.OperationalMalformed,
+		},
+		{
+			"missing index header",
+			http.MethodPost,
+			0,
+			operationalRulesHandler(200, http.Header{"Content-Type": {"application/json"}}, "null"),
+			reliablesubmit.OperationalContinuity,
+		},
+		{
+			"GET nonzero LastContact",
+			http.MethodGet,
+			0,
+			operationalRulesHandler(200, read(func(h http.Header) { h.Set("X-Nomad-LastContact", "1") }), "{}"),
+			reliablesubmit.OperationalContinuity,
+		},
+		{
+			"GET NextToken header",
+			http.MethodGet,
+			0,
+			operationalRulesHandler(200, read(func(h http.Header) { h.Set("X-Nomad-NextToken", "next") }), "{}"),
+			reliablesubmit.OperationalContinuity,
+		},
 		{"valid GET", http.MethodGet, 0, operationalRulesHandler(200, read(nil), "{}"), reliablesubmit.OperationalReasonNone},
 		{"exact body limit", http.MethodPost, 8, operationalRulesHandler(200, header(nil), "null    "), reliablesubmit.OperationalReasonNone},
 		{"body past limit", http.MethodPost, 8, operationalRulesHandler(200, header(nil), "null    x"), reliablesubmit.OperationalMalformed},
@@ -647,7 +882,7 @@ func TestOperationalProviderExchangeRules(t *testing.T) {
 			}
 			prepared, err := endpoint.provider.prepareExchange(context.Background(), tc.method, "/v1/jobs", body)
 			if err != nil {
-				t.Fatalf("%s", err)
+				t.Fatal(err)
 			}
 			defer prepared.cancel()
 			limit := tc.limit
@@ -699,10 +934,14 @@ func newOperationalObservationHarness(t *testing.T) *operationalObservationHarne
 		t.Fatalf("fixture did not stop at a marker: %s", operationalResultText(out))
 	}
 	var projection reliablesubmit.OperationalProjection
-	check, err := fixture.borrowOperationalClaim(context.Background(), func(_ *reliablesubmit.OperationalAccess, p reliablesubmit.OperationalProjection, _ operationalJob) {
-		projection = p
-	})
-	operationalRulesCheck(t, !(err != nil || check.Disposition() != reliablesubmit.OperationalCurrent || projection.Revision() != 5), "marker projection unavailable: disposition=%d revision=%d err=%v", check.Disposition(), projection.Revision(), err)
+	check, err := fixture.borrowOperationalClaim(context.Background(),
+		func(_ *reliablesubmit.OperationalAccess, p reliablesubmit.OperationalProjection, _ operationalJob) {
+			projection = p
+		})
+	operationalRulesCheck(t,
+		err == nil && check.Disposition() == reliablesubmit.OperationalCurrent && projection.Revision() == 5,
+		"marker projection unavailable: disposition=%d revision=%d err=%v",
+		check.Disposition(), projection.Revision(), err)
 	caller, err := newSyntheticCallerFact(fixture.domain.caller.String())
 	operationalRulesMust(t, err)
 	delivery, err := parsePrivateReplayDelivery(fixture.raw, caller)
@@ -710,7 +949,7 @@ func newOperationalObservationHarness(t *testing.T) *operationalObservationHarne
 	original, err := fixture.service.composeOperationalOriginal(context.Background(), delivery, fixture.domain.keys, fixture.domain.realm)
 	operationalRulesMust(t, err)
 	runID, jobID, ok := projection.Locator()
-	operationalRulesCheck(t, !(!ok), "%s", "marker projection has no locator")
+	operationalRulesCheck(t, ok, "marker projection has no locator")
 	h := &operationalObservationHarness{
 		t: t, fixture: fixture, projection: projection, key: [32]byte{9},
 		run: newResolvedRunProjection(original.resolved.plan, original.resolved.host, caller.grant,
@@ -793,21 +1032,25 @@ func (h *operationalObservationHarness) observe(ack operationalAck) (*verifiedOp
 
 func TestOperationalProviderObserveAcceptsQualifiedAnswers(t *testing.T) {
 	h := newOperationalObservationHarness(t)
-	operationalRulesCheck(t, !(h.job.job["Region"] != h.endpoint.realm.region || h.job.job["Namespace"] != operationalNamespace || string(h.job.job["Priority"].(privateJSONNumber)) != "50"), "projected job fields = %#v", h.job.job)
+	operationalRulesCheck(t,
+		h.job.job["Region"] == h.endpoint.realm.region && h.job.job["Namespace"] == operationalNamespace && string(h.job.job["Priority"].(privateJSONNumber)) == "50",
+		"projected job fields = %#v", h.job.job)
 	result, reason := h.observe(operationalAck{})
-	operationalRulesCheck(t, !(reason != reliablesubmit.OperationalReasonNone || result == nil || result.self != result || result.index != operationalTestIndex || result.evaluation == [16]byte{}), "qualified observation = %+v, reason %v", result, reason)
+	qualified := reason == reliablesubmit.OperationalReasonNone && result != nil &&
+		result.self == result && result.index == operationalTestIndex && result.evaluation != [16]byte{}
+	operationalRulesCheck(t, qualified, "qualified observation = %+v, reason %v", result, reason)
 	for _, status := range []string{"pending", "running", "dead"} {
 		t.Run(status, func(t *testing.T) {
 			h.reset()
 			h.jobMutate = func(job map[string]any, _ http.Header) { job["Status"] = status }
 			result, reason := h.observe(operationalAck{})
-			operationalRulesCheck(t, !(reason != reliablesubmit.OperationalReasonNone || result == nil), "status %q refused: %v", status, reason)
+			operationalRulesCheck(t, reason == reliablesubmit.OperationalReasonNone && result != nil, "status %q refused: %v", status, reason)
 		})
 	}
 	template := h.provider.template
 	h.provider.template = map[string]any{"ID": map[string]any{"$job0": "/Missing"}}
 	_, err := h.provider.project(h.run, h.job.name)
-	operationalRulesCheck(t, err != nil, "%s", "projected a job through a template that does not match it")
+	operationalRulesCheck(t, err != nil, "projected a job through a template that does not match it")
 	h.provider.template = template
 	for _, tc := range []struct {
 		name string
@@ -854,6 +1097,12 @@ func TestOperationalProviderObserveRefusesUnqualifiedAnswers(t *testing.T) {
 		}
 	}
 	jobChange := func(change func(map[string]any, http.Header)) func(map[string]any, http.Header) { return change }
+	changeFirst := func(change func(map[string]any)) func([]any, http.Header) []any {
+		return func(list []any, _ http.Header) []any {
+			change(list[0].(map[string]any))
+			return list
+		}
+	}
 	for _, tc := range []struct {
 		name            string
 		job             func(map[string]any, http.Header)
@@ -863,27 +1112,111 @@ func TestOperationalProviderObserveRefusesUnqualifiedAnswers(t *testing.T) {
 		want            reliablesubmit.OperationalReason
 	}{
 		{"non-object job", nil, nil, "[]", "", nil, reliablesubmit.OperationalMalformed},
-		{"missing Version", jobChange(func(j map[string]any, _ http.Header) { delete(j, "Version") }), nil, "", "", nil, reliablesubmit.OperationalContinuity},
+		{
+			"missing Version",
+			jobChange(func(j map[string]any, _ http.Header) { delete(j, "Version") }),
+			nil,
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
 		{"nonzero Version", jobChange(func(j map[string]any, _ http.Header) { j["Version"] = 1 }), nil, "", "", nil, reliablesubmit.OperationalContinuity},
-		{"missing StatusDescription", jobChange(func(j map[string]any, _ http.Header) { delete(j, "StatusDescription") }), nil, "", "", nil, reliablesubmit.OperationalContinuity},
-		{"overlong StatusDescription", jobChange(func(j map[string]any, _ http.Header) { j["StatusDescription"] = strings.Repeat("d", 4097) }), nil, "", "", nil, reliablesubmit.OperationalContinuity},
-		{"missing Stable", jobChange(func(j map[string]any, _ http.Header) { delete(j, "Stable") }), nil, "", "", nil, reliablesubmit.OperationalContinuity},
-		{"zero SubmitTime", jobChange(func(j map[string]any, _ http.Header) { j["SubmitTime"] = 0 }), nil, "", "", nil, reliablesubmit.OperationalContinuity},
-		{"unsigned SubmitTime", jobChange(func(j map[string]any, _ http.Header) { j["SubmitTime"] = json.Number("9223372036854775808") }), nil, "", "", nil, reliablesubmit.OperationalContinuity},
+		{
+			"missing StatusDescription",
+			jobChange(func(j map[string]any, _ http.Header) { delete(j, "StatusDescription") }),
+			nil,
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
+		{
+			"overlong StatusDescription",
+			jobChange(func(j map[string]any, _ http.Header) { j["StatusDescription"] = strings.Repeat("d", 4097) }),
+			nil,
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
+		{
+			"missing Stable",
+			jobChange(func(j map[string]any, _ http.Header) { delete(j, "Stable") }),
+			nil,
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
+		{
+			"zero SubmitTime",
+			jobChange(func(j map[string]any, _ http.Header) { j["SubmitTime"] = 0 }),
+			nil,
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
+		{
+			"unsigned SubmitTime",
+			jobChange(func(j map[string]any, _ http.Header) { j["SubmitTime"] = json.Number("9223372036854775808") }),
+			nil,
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
 		{"ModifyIndex below JobModifyIndex", jobChange(func(j map[string]any, headers http.Header) {
 			j["ModifyIndex"] = 72
 			headers.Set("X-Nomad-Index", "72")
 		}), nil, "", "", nil, reliablesubmit.OperationalContinuity},
-		{"header differs from ModifyIndex", jobChange(func(_ map[string]any, headers http.Header) { headers.Set("X-Nomad-Index", "74") }), nil, "", "", nil, reliablesubmit.OperationalContinuity},
-		{"unknown status", jobChange(func(j map[string]any, _ http.Header) { j["Status"] = "queued" }), nil, "", "", nil, reliablesubmit.OperationalContinuity},
-		{"changed default field", jobChange(func(j map[string]any, _ http.Header) { j["Stop"] = true }), nil, "", "", nil, reliablesubmit.OperationalContinuity},
-		{"zero registration with empty evaluations", jobChange(func(j map[string]any, _ http.Header) { j["CreateIndex"], j["JobModifyIndex"] = 0, 0 }), func([]any, http.Header) []any { return []any{} }, "", "", nil, reliablesubmit.OperationalContinuity},
+		{
+			"header differs from ModifyIndex",
+			jobChange(func(_ map[string]any, headers http.Header) { headers.Set("X-Nomad-Index", "74") }),
+			nil,
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
+		{
+			"unknown status",
+			jobChange(func(j map[string]any, _ http.Header) { j["Status"] = "queued" }),
+			nil,
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
+		{
+			"changed default field",
+			jobChange(func(j map[string]any, _ http.Header) { j["Stop"] = true }),
+			nil,
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
+		{
+			"zero registration with empty evaluations",
+			jobChange(func(j map[string]any, _ http.Header) { j["CreateIndex"], j["JobModifyIndex"] = 0, 0 }),
+			func([]any, http.Header) []any { return []any{} },
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
 		{"stale evaluations", nil, func(list []any, headers http.Header) []any {
 			headers.Set("X-Nomad-Index", "72")
 			entry := list[0].(map[string]any)
 			entry["TriggeredBy"], entry["CreateIndex"], entry["ModifyIndex"], entry["JobModifyIndex"] = "unrelated", 72, 72, 72
 			return list
 		}, "", "", nil, reliablesubmit.OperationalContinuity},
+		{"empty evaluations below registration index", nil, func(_ []any, headers http.Header) []any {
+			headers.Set("X-Nomad-Index", "72")
+			return []any{}
+		}, "", "", nil, reliablesubmit.OperationalInconclusive},
 		{"non-array evaluations", nil, nil, "", "{}", nil, reliablesubmit.OperationalMalformed},
 		{"too many evaluations", nil, func(list []any, _ http.Header) []any {
 			for n := 1; n <= 64; n++ {
@@ -903,25 +1236,97 @@ func TestOperationalProviderObserveRefusesUnqualifiedAnswers(t *testing.T) {
 		{"second registration evaluation", nil, func(list []any, _ http.Header) []any {
 			return append(list, operationalRulesEval(h.job.name, "00000000-0000-4000-8000-000000000001", "job-register"))
 		}, "", "", nil, reliablesubmit.OperationalContinuity},
-		{"registration evaluation wrong priority", nil, func(list []any, _ http.Header) []any { list[0].(map[string]any)["Priority"] = 49; return list }, "", "", nil, reliablesubmit.OperationalContinuity},
-		{"registration evaluation wrong CreateIndex", nil, func(list []any, _ http.Header) []any { list[0].(map[string]any)["CreateIndex"] = 72; return list }, "", "", nil, reliablesubmit.OperationalContinuity},
+		{
+			"registration evaluation wrong priority",
+			nil,
+			changeFirst(func(e map[string]any) { e["Priority"] = 49 }),
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
+		{
+			"registration evaluation wrong CreateIndex",
+			nil,
+			changeFirst(func(e map[string]any) { e["CreateIndex"] = 72 }),
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
 		{"empty TriggeredBy", nil, extra(func(e map[string]any) { e["TriggeredBy"] = "" }), "", "", nil, reliablesubmit.OperationalContinuity},
-		{"long TriggeredBy", nil, extra(func(e map[string]any) { e["TriggeredBy"] = strings.Repeat("a", 65) }), "", "", nil, reliablesubmit.OperationalContinuity},
+		{
+			"long TriggeredBy",
+			nil,
+			extra(func(e map[string]any) { e["TriggeredBy"] = strings.Repeat("a", 65) }),
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
 		{"wrong-type Priority", nil, extra(func(e map[string]any) { e["Priority"] = "50" }), "", "", nil, reliablesubmit.OperationalContinuity},
 		{"Priority over limit", nil, extra(func(e map[string]any) { e["Priority"] = 101 }), "", "", nil, reliablesubmit.OperationalContinuity},
 		{"zero evaluation CreateIndex", nil, extra(func(e map[string]any) { e["CreateIndex"] = 0 }), "", "", nil, reliablesubmit.OperationalContinuity},
-		{"zero evaluation JobModifyIndex", nil, extra(func(e map[string]any) { e["JobModifyIndex"] = 0 }), "", "", nil, reliablesubmit.OperationalContinuity},
-		{"evaluation ModifyIndex before CreateIndex", nil, extra(func(e map[string]any) { e["ModifyIndex"] = 72 }), "", "", nil, reliablesubmit.OperationalContinuity},
-		{"evaluation ModifyIndex beyond response index", nil, extra(func(e map[string]any) { e["ModifyIndex"] = 74 }), "", "", nil, reliablesubmit.OperationalContinuity},
-		{"foreign evaluation namespace", nil, extra(func(e map[string]any) { e["Namespace"] = "other" }), "", "", nil, reliablesubmit.OperationalContinuity},
+		{
+			"zero evaluation JobModifyIndex",
+			nil,
+			extra(func(e map[string]any) { e["JobModifyIndex"] = 0 }),
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
+		{
+			"evaluation ModifyIndex before CreateIndex",
+			nil,
+			extra(func(e map[string]any) { e["ModifyIndex"] = 72 }),
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
+		{
+			"evaluation ModifyIndex beyond response index",
+			nil,
+			extra(func(e map[string]any) { e["ModifyIndex"] = 74 }),
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
+		{
+			"foreign evaluation namespace",
+			nil,
+			extra(func(e map[string]any) { e["Namespace"] = "other" }),
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalContinuity,
+		},
 		{"non-batch evaluation", nil, extra(func(e map[string]any) { e["Type"] = "service" }), "", "", nil, reliablesubmit.OperationalContinuity},
-		{"control character in trigger", nil, extra(func(e map[string]any) { e["TriggeredBy"] = "bad\x01" }), "", "", nil, reliablesubmit.OperationalMalformed},
+		{
+			"control character in trigger",
+			nil,
+			extra(func(e map[string]any) { e["TriggeredBy"] = "bad\x01" }),
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalMalformed,
+		},
 		{"ack evaluation mismatch", nil, nil, "", "", func() operationalAck {
 			changed := idBytes
 			changed[0] ^= 0xff
 			return operationalAck{index: operationalTestIndex, evaluation: changed}
 		}, reliablesubmit.OperationalContinuity},
-		{"ack index mismatch", nil, nil, "", "", func() operationalAck { return operationalAck{index: operationalTestIndex + 1, evaluation: idBytes} }, reliablesubmit.OperationalContinuity},
+		{
+			"ack index mismatch",
+			nil,
+			nil,
+			"",
+			"",
+			func() operationalAck { return operationalAck{index: operationalTestIndex + 1, evaluation: idBytes} },
+			reliablesubmit.OperationalContinuity,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h.reset()
@@ -940,52 +1345,65 @@ func TestOperationalProviderObserveRefusesUnqualifiedAnswers(t *testing.T) {
 func TestOperationalObservationBindingRefusesForgedContext(t *testing.T) {
 	h := newOperationalObservationHarness(t)
 	observed, reason := h.observe(operationalAck{})
-	operationalRulesCheck(t, !(reason != reliablesubmit.OperationalReasonNone || observed == nil), "control observation = %v, reason %v", observed, reason)
-	check, err := h.fixture.borrowOperationalClaim(context.Background(), func(access *reliablesubmit.OperationalAccess, projection reliablesubmit.OperationalProjection, _ operationalJob) {
-		other := &operationalProvider{}
-		changedJob := h.job
-		changedJob.name = "esoh-job-forged"
-		forgedBinding := *observed
-		forgedBinding.self = &forgedBinding
-		forgedBinding.binding.run = "other-run"
-		forgedIntent := *observed
-		forgedIntent.self = &forgedIntent
-		forgedIntent.intent = [32]byte{1}
-		forgedSelf := *observed
-		forgedSelf.self = nil
-		var missing *verifiedOperationalObservation
-		calls := map[string]func() (*reliablesubmit.OperationalPositiveProof, error){
-			"nil observation": func() (*reliablesubmit.OperationalPositiveProof, error) {
-				return missing.bindOperationalObservation(h.provider, access, projection, h.job, h.key)
-			},
-			"missing self": func() (*reliablesubmit.OperationalPositiveProof, error) {
-				return forgedSelf.bindOperationalObservation(h.provider, access, projection, h.job, h.key)
-			},
-			"wrong issuer": func() (*reliablesubmit.OperationalPositiveProof, error) {
-				return observed.bindOperationalObservation(other, access, projection, h.job, h.key)
-			},
-			"job name differs": func() (*reliablesubmit.OperationalPositiveProof, error) {
-				return observed.bindOperationalObservation(h.provider, access, projection, changedJob, h.key)
-			},
-			"binding differs": func() (*reliablesubmit.OperationalPositiveProof, error) {
-				return forgedBinding.bindOperationalObservation(h.provider, access, projection, h.job, h.key)
-			},
-			"intent differs": func() (*reliablesubmit.OperationalPositiveProof, error) {
-				return forgedIntent.bindOperationalObservation(h.provider, access, projection, h.job, h.key)
-			},
-		}
-		for name, call := range calls {
-			t.Run(name, func(t *testing.T) {
-				defer func() {
-					if recovered := recover(); recovered != nil {
-						t.Fatalf("forged context panicked: %v", recovered)
-					}
-				}()
-				operationalRulesReject(t, func() error { _, err := call(); return err }, errOperationalEvidence, "%s", "forged context error, want operational evidence")
-			})
-		}
-	})
-	operationalRulesCheck(t, !(err != nil || check.Disposition() != reliablesubmit.OperationalCurrent), "borrow marker claim: disposition=%d err=%v", check.Disposition(), err)
+	operationalRulesCheck(t, reason == reliablesubmit.OperationalReasonNone && observed != nil, "control observation = %v, reason %v", observed, reason)
+	check, err := h.fixture.borrowOperationalClaim(context.Background(),
+		func(access *reliablesubmit.OperationalAccess, projection reliablesubmit.OperationalProjection, _ operationalJob) {
+			other := &operationalProvider{}
+			changedJob := h.job
+			changedJob.name = "esoh-job-forged"
+			forgedBinding := *observed
+			forgedBinding.self = &forgedBinding
+			forgedBinding.binding.run = "other-run"
+			forgedIntent := *observed
+			forgedIntent.self = &forgedIntent
+			forgedIntent.intent = [32]byte{1}
+			forgedSelf := *observed
+			forgedSelf.self = nil
+			missingLocator := &verifiedOperationalObservation{issuer: h.provider}
+			missingLocator.self = missingLocator
+			var zeroJob operationalJob
+			var zeroProjection reliablesubmit.OperationalProjection
+			var missing *verifiedOperationalObservation
+			calls := map[string]func() (*reliablesubmit.OperationalPositiveProof, error){
+				"nil observation": func() (*reliablesubmit.OperationalPositiveProof, error) {
+					return missing.bindOperationalObservation(h.provider, access, projection, h.job, h.key)
+				},
+				"missing self": func() (*reliablesubmit.OperationalPositiveProof, error) {
+					return forgedSelf.bindOperationalObservation(h.provider, access, projection, h.job, h.key)
+				},
+				"wrong issuer": func() (*reliablesubmit.OperationalPositiveProof, error) {
+					return observed.bindOperationalObservation(other, access, projection, h.job, h.key)
+				},
+				"job name differs": func() (*reliablesubmit.OperationalPositiveProof, error) {
+					return observed.bindOperationalObservation(h.provider, access, projection, changedJob, h.key)
+				},
+				"binding differs": func() (*reliablesubmit.OperationalPositiveProof, error) {
+					return forgedBinding.bindOperationalObservation(h.provider, access, projection, h.job, h.key)
+				},
+				"intent differs": func() (*reliablesubmit.OperationalPositiveProof, error) {
+					return forgedIntent.bindOperationalObservation(h.provider, access, projection, h.job, h.key)
+				},
+				"missing locator": func() (*reliablesubmit.OperationalPositiveProof, error) {
+					return missingLocator.bindOperationalObservation(h.provider, access, zeroProjection, zeroJob, h.key)
+				},
+			}
+			for name, call := range calls {
+				t.Run(name, func(t *testing.T) {
+					defer func() {
+						if recovered := recover(); recovered != nil {
+							t.Fatalf("forged context panicked: %v", recovered)
+						}
+					}()
+					operationalRulesReject(t, func() error {
+						_, err := call()
+						return err
+					}, errOperationalEvidence, "forged context error, want operational evidence")
+				})
+			}
+		})
+	operationalRulesCheck(t,
+		err == nil && check.Disposition() == reliablesubmit.OperationalCurrent,
+		"borrow marker claim: disposition=%d err=%v", check.Disposition(), err)
 }
 
 func TestOperationalProviderSizeBounds(t *testing.T) {
@@ -1003,7 +1421,7 @@ func TestOperationalProviderSizeBounds(t *testing.T) {
 	job, err := f.domain.provider.project(run, name)
 	operationalRulesMust(t, err)
 	raw := operationalRulesGoJSON(t, job.job)
-	operationalRulesCheck(t, !(len(raw) != 65536), "largest fitting job is %d bytes, want 65536", len(raw))
+	operationalRulesCheck(t, len(raw) == 65536, "largest fitting job is %d bytes, want 65536", len(raw))
 
 	requestJob := operationalJob{job: map[string]any{"Meta": map[string]any{}, "Pad": ""}}
 	base, err := requestJob.request("c")
@@ -1011,10 +1429,10 @@ func TestOperationalProviderSizeBounds(t *testing.T) {
 	pad := 131072 - len(base)
 	requestJob.job["Pad"] = strings.Repeat("a", pad)
 	body, err := requestJob.request("c")
-	operationalRulesCheck(t, !(err != nil || len(body) != 131072), "POST body at limit = %d bytes, %v; want 131072", len(body), err)
+	operationalRulesCheck(t, err == nil && len(body) == 131072, "POST body at limit = %d bytes, %v; want 131072", len(body), err)
 	requestJob.job["Pad"] = strings.Repeat("a", pad+1)
 	if _, err := requestJob.request("c"); err == nil {
-		t.Fatalf("%s", "POST body one byte over the limit accepted")
+		t.Fatal("POST body one byte over the limit accepted")
 	}
 }
 
@@ -1023,12 +1441,71 @@ func TestOperationalProviderObservePreconditions(t *testing.T) {
 	job := h.job
 	job.name = "esoh-job-other"
 	job.locator = operationalLocator(h.endpoint.realm, job.name)
-	if result, reason := h.provider.observe(context.Background(), job, h.projection, h.key, operationalAck{}); result != nil || reason != reliablesubmit.OperationalIntegrity {
-		t.Fatalf("job name mismatch = result %v reason %v", result != nil, reason)
-	}
+	result, reason := h.provider.observe(context.Background(), job, h.projection, h.key, operationalAck{})
+	operationalRulesCheck(t, result == nil && reason == reliablesubmit.OperationalIntegrity,
+		"job name mismatch = result %v reason %v", result != nil, reason)
 	job = h.job
 	job.locator = operationalLocator(h.endpoint.realm, "esoh-job-other")
-	if result, reason := h.provider.observe(context.Background(), job, h.projection, h.key, operationalAck{}); result != nil || reason != reliablesubmit.OperationalIntegrity {
-		t.Fatalf("job locator mismatch = result %v reason %v", result != nil, reason)
+	result, reason = h.provider.observe(context.Background(), job, h.projection, h.key, operationalAck{})
+	operationalRulesCheck(t, result == nil && reason == reliablesubmit.OperationalIntegrity,
+		"job locator mismatch = result %v reason %v", result != nil, reason)
+}
+
+func TestOperationalProviderTransportDialRules(t *testing.T) {
+	endpoint := newOperationalRulesEndpoint(t, operationalRulesHandler(http.StatusOK, operationalRulesJSONHeaders(), "null"))
+	prepared, err := endpoint.provider.prepareExchange(context.Background(), http.MethodGet, "/v1/jobs", nil)
+	operationalRulesMust(t, err)
+	defer prepared.cancel()
+	for _, tc := range []struct {
+		name    string
+		network string
+		addr    string
+	}{
+		{"wrong network", "udp", prepared.request.URL.Host},
+		{"wrong address", "tcp", "127.0.0.1:1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			operationalRulesReject(t, func() error {
+				conn, err := prepared.transport.DialContext(context.Background(), tc.network, tc.addr)
+				if conn != nil {
+					_ = conn.Close()
+				}
+				return err
+			}, errOperationalEvidence, "transport dial accepts only tcp to the pinned host")
+		})
 	}
+}
+
+func TestOperationalProviderObserveRequiresMarkerRevision(t *testing.T) {
+	f := makeOperationalFixture(t, "")
+	f.submit()
+	var projection reliablesubmit.OperationalProjection
+	var job operationalJob
+	check, err := f.borrowOperationalClaim(context.Background(),
+		func(_ *reliablesubmit.OperationalAccess, p reliablesubmit.OperationalProjection, j operationalJob) {
+			projection, job = p, j
+		})
+	operationalRulesMust(t, err)
+	operationalRulesCheck(t, check.Disposition() == reliablesubmit.OperationalCurrent, "borrow accepted claim: disposition=%d", check.Disposition())
+	operationalRulesCheck(t, projection.Revision() == 6, "accepted projection revision = %d, want 6", projection.Revision())
+	requests := 0
+	f.domain.provider.exchangeEntry = func(string) { requests++ }
+	result, reason := f.domain.provider.observe(context.Background(), job, projection, [32]byte{9}, operationalAck{})
+	f.domain.provider.exchangeEntry = nil
+	operationalRulesCheck(t, result == nil && reason == reliablesubmit.OperationalIntegrity && requests == 0,
+		"observe on accepted revision = result %v reason %v requests %d, want nil Integrity 0", result != nil, reason, requests)
+}
+
+func TestOperationalProviderObserveMapsPrepareFailureToUnavailable(t *testing.T) {
+	h := newOperationalObservationHarness(t)
+	realm := h.endpoint.realm
+	realm.host = "bad host"
+	provider := *h.provider
+	provider.realm = realm
+	provider.exchangeEntry = nil
+	job := h.job
+	job.locator = operationalLocator(realm, job.name)
+	result, reason := provider.observe(context.Background(), job, h.projection, h.key, operationalAck{})
+	operationalRulesCheck(t, result == nil && reason == reliablesubmit.OperationalUnavailable,
+		"observe prepare failure = result %v reason %v, want nil Unavailable", result != nil, reason)
 }
