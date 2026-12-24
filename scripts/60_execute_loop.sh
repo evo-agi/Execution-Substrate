@@ -178,8 +178,17 @@ finalize() {
   if [[ "${OK}" != "true" && -z "${FAILED_PHASE}" && -n "${RUN_ID}" ]]; then
     FAILED_PHASE="execution"
     FAILURE_CATEGORY="$(client_category_execution)"
-    MESSAGE="the execution loop stopped before it saw how the run ended"
-    NEXT_STEP="ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=${RUN_ID} scripts/50_lifecycle.sh."
+    if [[ "${TERMINAL}" == "true" ]]; then
+      MESSAGE="the run has ended, but the execution loop stopped before it reported how"
+      NEXT_STEP="The run has ended. Do not submit it again. See how it ended with RUN_ID=${RUN_ID} scripts/50_lifecycle.sh."
+    else
+      MESSAGE="the execution loop stopped before it saw how the run ended"
+      NEXT_STEP="ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=${RUN_ID} scripts/50_lifecycle.sh."
+    fi
+    # After an unbound variable, bash 3.2 gives the EXIT trap the status 0.
+    if [[ "${exit_code}" == "0" ]]; then
+      exit_code=1
+    fi
   fi
 
   if [[ "${OK}" != "true" && -z "${FAILED_PHASE}" ]]; then
@@ -215,13 +224,14 @@ record_failure() {
   local failure_category=${5:-}
   local next_step=${6:-}
 
-  FAILED_PHASE="${phase}"
   MESSAGE="${message}"
   ERROR_CODE="${error_code}"
   HTTP_STATUS="${http_status}"
   FAILURE_CATEGORY="${failure_category}"
   NEXT_STEP="${next_step}"
   OK="false"
+  # After the other fields: finalize takes a failure with a phase as recorded.
+  FAILED_PHASE="${phase}"
   # Last, so that an end before this line still finds submit in flight.
   SUBMIT_IN_FLIGHT="false"
 }
