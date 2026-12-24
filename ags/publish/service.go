@@ -129,7 +129,7 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 	identity, err := evidence.NewArtifactIdentity(
 		payloadDigest,
 		strings.TrimSpace(req.Artifact.ArtifactType),
-		strings.TrimSpace(req.Artifact.IntentDigest),
+		req.Artifact.IntentDigest,
 		validation.invoker.Principal,
 	)
 	if err != nil {
@@ -140,12 +140,12 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 	manifest := Manifest{
 		ArtifactDigest:   artifactDigest,
 		ArtifactType:     strings.TrimSpace(req.Artifact.ArtifactType),
-		IntentDigest:     strings.TrimSpace(req.Artifact.IntentDigest),
+		IntentDigest:     req.Artifact.IntentDigest,
 		RuntimeInterface: req.Admission.Runtime,
 	}
 
 	metadata := DerivationMetadata{
-		DerivationSpecDigest: strings.TrimSpace(req.Admission.Derivation.DerivationSpecDigest),
+		DerivationSpecDigest: req.Admission.Derivation.DerivationSpecDigest,
 		OutputID:             strings.TrimSpace(req.Admission.Derivation.OutputID),
 	}
 
@@ -416,7 +416,7 @@ func (s *Service) buildArtifactEvidence(
 						Principal: invoker.Principal,
 					},
 					PolicyDecisions: toEvidencePolicyDecisions(normalizePolicyDecisions(req.Publication.PolicyDecisions)),
-					BuildLogDigest:  strings.TrimSpace(req.Publication.BuildLogDigest),
+					BuildLogDigest:  req.Publication.BuildLogDigest,
 				},
 			},
 			Admission: evidence.AdmissionClaims{
@@ -752,5 +752,5 @@ func digestBytes(data []byte) string {
 }
 
 func isLabeledSHA256Digest(value string) bool {
-	return labeledSHA256DigestPattern.MatchString(strings.TrimSpace(value))
+	return labeledSHA256DigestPattern.MatchString(value)
 }

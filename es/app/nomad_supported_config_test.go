@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -565,11 +566,10 @@ func TestRealNomadKeepsFinishedJobsForTheSupportedThreshold(t *testing.T) {
 	})
 }
 
-// The setup script's qualify step reads each ready node's detail with the
-// qualify token and, like bring-up readiness, refuses a node without a
-// host-mode network: a client pinned to a wired port whose cable is out has
-// only a bridge network, and Nomad cannot place any ES job there.
-func TestLinuxSetupQualifyRequiresAHostNetwork(t *testing.T) {
+// linuxSetupQualifyProgram returns the qualify step's Python program from
+// scripts/70_linux_setup.sh.
+func linuxSetupQualifyProgram(t *testing.T) string {
+	t.Helper()
 	body, err := os.ReadFile(filepath.Join(executionPlatformRepoRoot(t), "scripts", "70_linux_setup.sh"))
 	if err != nil {
 		t.Fatal(err)
@@ -584,9 +584,57 @@ func TestLinuxSetupQualifyRequiresAHostNetwork(t *testing.T) {
 	if end < 0 {
 		t.Fatal("the qualify program does not end")
 	}
-	program = program[:end+1]
+	return program[:end+1]
+}
 
+// runLinuxSetupQualifyProgram runs the setup script's qualify program
+// against a TLS Nomad stand-in. detailRequests counts the node detail
+// requests it receives.
+func runLinuxSetupQualifyProgram(t *testing.T, program string, agentText string, networks any, nodesText string, detailRequests *atomic.Int64) (string, error) {
+	t.Helper()
 	const qualifyToken = "9d934051-6f7e-4a81-b2c3-d4e5f6a7b8c9"
+	server, material := startNomadTLSStandIn(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/node/") && detailRequests != nil {
+			detailRequests.Add(1)
+		}
+		if r.URL.Path != "/v1/node/node-1" || r.Header.Get("X-Nomad-Token") != qualifyToken {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Attributes":    map[string]any{"cpu.totalcompute": "4000"},
+			"Drivers":       map[string]any{"docker": map[string]any{"Healthy": true}},
+			"NodeResources": map[string]any{"Networks": networks},
+		})
+	}))
+	dir := t.TempDir()
+	files := map[string]string{
+		"leader.json": `"127.0.0.1:4647"`,
+		"agent.json":  agentText,
+		"nodes.json":  nodesText,
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	command := exec.Command("python3", "-I", "-", server.URL,
+		filepath.Join(dir, "leader.json"), filepath.Join(dir, "agent.json"), filepath.Join(dir, "nodes.json"))
+	command.Dir = dir
+	command.Stdin = strings.NewReader(program)
+	command.Env = []string{"PATH=" + os.Getenv("PATH"), "NOMAD_TOKEN=" + qualifyToken, "NOMAD_CACERT=" + material.caFile}
+	output, err := command.CombinedOutput()
+	return string(output), err
+}
+
+// The setup script's qualify step reads each ready node's detail with the
+// qualify token and, like bring-up readiness, refuses a node without a
+// host-mode network: a client pinned to a wired port whose cable is out has
+// only a bridge network, and Nomad cannot place any ES job there.
+func TestLinuxSetupQualifyRequiresAHostNetwork(t *testing.T) {
+	program := linuxSetupQualifyProgram(t)
+
 	const encryptedAgent = `{"config":{"DevMode":false},"stats":{"serf":{"encrypted":"true"}}}`
 	for _, test := range []struct {
 		name     string
@@ -612,37 +660,66 @@ func TestLinuxSetupQualifyRequiresAHostNetwork(t *testing.T) {
 			"nomad: the agent does not encrypt its gossip", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			server, material := startNomadTLSStandIn(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/v1/node/node-1" || r.Header.Get("X-Nomad-Token") != qualifyToken {
-					w.WriteHeader(http.StatusForbidden)
-					return
-				}
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"Attributes":    map[string]any{"cpu.totalcompute": "4000"},
-					"Drivers":       map[string]any{"docker": map[string]any{"Healthy": true}},
-					"NodeResources": map[string]any{"Networks": test.networks},
-				})
-			}))
-			dir := t.TempDir()
-			files := map[string]string{
-				"leader.json": `"127.0.0.1:4647"`,
-				"agent.json":  test.agent,
-				"nodes.json":  `[{"ID":"node-1","Name":"fixture","Status":"ready"}]`,
-			}
-			for name, content := range files {
-				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			command := exec.Command("python3", "-I", "-", server.URL,
-				filepath.Join(dir, "leader.json"), filepath.Join(dir, "agent.json"), filepath.Join(dir, "nodes.json"))
-			command.Dir = dir
-			command.Stdin = strings.NewReader(program)
-			command.Env = []string{"PATH=" + os.Getenv("PATH"), "NOMAD_TOKEN=" + qualifyToken, "NOMAD_CACERT=" + material.caFile}
-			output, err := command.CombinedOutput()
-			if (err != nil) != test.refused || !strings.Contains(string(output), test.want) {
+			output, err := runLinuxSetupQualifyProgram(t, program, test.agent, test.networks,
+				`[{"ID":"node-1","Name":"fixture","Status":"ready"}]`, nil)
+			if (err != nil) != test.refused || !strings.Contains(output, test.want) {
 				t.Fatalf("qualify on a node with %s: %v output=%s", test.name, err, output)
+			}
+		})
+	}
+}
+
+// ES supports one Nomad client node: its jobs mount folders of the host ES
+// prepared and name no node, so a second ready node could receive a run where
+// those folders do not exist. Qualification refuses more than one ready node
+// before it inspects any node detail, and ignores nodes that are not ready.
+func TestLinuxSetupQualifyRefusesMoreThanOneReadyNode(t *testing.T) {
+	program := linuxSetupQualifyProgram(t)
+	const encryptedAgent = `{"config":{"DevMode":false},"stats":{"serf":{"encrypted":"true"}}}`
+	const oneReadySummary = "mode=non-dev gossip=encrypted ready_nodes=1 schedulable_nodes=1 fixture:cpu.totalcompute=4000"
+	for _, test := range []struct {
+		name           string
+		nodes          string
+		want           string
+		refused        bool
+		detailRequests int64
+	}{
+		{"two ready nodes",
+			`[{"ID":"node-1","Name":"fixture","Status":"ready"},{"ID":"node-2","Name":"second","Status":"ready"}]`,
+			"nomad: 2 ready client nodes (fixture, second); ES supports exactly one: stop the others", true, 0},
+		{"one ready node beside one down",
+			`[{"ID":"node-1","Name":"fixture","Status":"ready"},{"ID":"node-2","Name":"second","Status":"down"}]`,
+			oneReadySummary, false, 1},
+		{"one ready node beside one with another status",
+			`[{"ID":"node-1","Name":"fixture","Status":"ready"},{"ID":"node-2","Name":"second","Status":1}]`,
+			oneReadySummary, false, 1},
+		{"no ready nodes", `[]`, "nomad: no ready client nodes", true, 0},
+		{"empty node list answer", ``, "nomad: the node list could not be read", true, 0},
+		{"unparseable node list answer", `{not json`, "nomad: the node list could not be read", true, 0},
+		{"node list is not a JSON list", `{}`, "nomad: the node list is not a JSON list of objects", true, 0},
+		{"node list is null", `null`, "nomad: the node list is not a JSON list of objects", true, 0},
+		{"node entry is not an object", `["ready"]`, "nomad: the node list is not a JSON list of objects", true, 0},
+		{"ready node with an empty or missing name uses its ID",
+			`[{"ID":"node-1","Name":"","Status":"ready"},{"ID":"node-2","Status":"ready"}]`,
+			"nomad: 2 ready client nodes (node-1, node-2); ES supports exactly one: stop the others", true, 0},
+		{"ready node with a non-string name uses its ID",
+			`[{"ID":"node-1","Name":7,"Status":"ready"},{"ID":"node-2","Status":"ready"}]`,
+			"nomad: 2 ready client nodes (node-1, node-2); ES supports exactly one: stop the others", true, 0},
+		{"ready node with no usable name or ID is unknown",
+			`[{"Status":"ready"},{"ID":"node-2","Name":"second","Status":"ready"}]`,
+			"nomad: 2 ready client nodes (unknown, second); ES supports exactly one: stop the others", true, 0},
+		{"ready node with a non-string ID is refused as missing an ID",
+			`[{"ID":7,"Name":"fixture","Status":"ready"}]`,
+			"fixture=missing-id", true, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var detailRequests atomic.Int64
+			output, err := runLinuxSetupQualifyProgram(t, program, encryptedAgent, fakeNomadLoopbackHostNetworks, test.nodes, &detailRequests)
+			if (err != nil) != test.refused || !strings.Contains(output, test.want) {
+				t.Fatalf("qualify with %s: %v output=%s", test.name, err, output)
+			}
+			if got := detailRequests.Load(); got != test.detailRequests {
+				t.Fatalf("qualify with %s made %d node detail requests, want %d", test.name, got, test.detailRequests)
 			}
 		})
 	}

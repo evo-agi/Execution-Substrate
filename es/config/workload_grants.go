@@ -21,15 +21,15 @@ import (
 // network.
 
 const (
-	// MaxWorkloadGrantRules is the most grant rules a configuration may hold.
-	MaxWorkloadGrantRules = 32
-	// MaxWorkloadGrantRuleIDBytes is the longest rule ID.
-	MaxWorkloadGrantRuleIDBytes = 64
-	// MaxWorkloadGrantMatchValueBytes is the longest artifact type a rule
+	// maxWorkloadGrantRules is the most grant rules a configuration may hold.
+	maxWorkloadGrantRules = 32
+	// maxWorkloadGrantRuleIDBytes is the longest rule ID.
+	maxWorkloadGrantRuleIDBytes = 64
+	// maxWorkloadGrantMatchValueBytes is the longest artifact type a rule
 	// may match.
-	MaxWorkloadGrantMatchValueBytes = 256
-	// MaxWorkloadGrantNameBytes is the longest egress lane name.
-	MaxWorkloadGrantNameBytes = 63
+	maxWorkloadGrantMatchValueBytes = 256
+	// maxWorkloadGrantNameBytes is the longest egress lane name.
+	maxWorkloadGrantNameBytes = 63
 
 	// WorkloadEgressLaneUnrestricted is the only egress lane until egress
 	// lanes land: the run keeps today's network, with no egress filter of
@@ -105,8 +105,8 @@ func (c WorkloadGrantsConfig) Validate(field string) error {
 		lanes[lane.Name] = *lane.ReachesWorkloadVault
 	}
 
-	if len(c.Rules) > MaxWorkloadGrantRules {
-		return fmt.Errorf("%s.rules must not contain more than %d rules", field, MaxWorkloadGrantRules)
+	if len(c.Rules) > maxWorkloadGrantRules {
+		return fmt.Errorf("%s.rules must not contain more than %d rules", field, maxWorkloadGrantRules)
 	}
 	ids := map[string]struct{}{}
 	matches := map[[5]string]string{}
@@ -205,7 +205,7 @@ func validateWorkloadGrantPrincipal(field string, value string) error {
 
 // validateWorkloadGrantMatchValue requires a non-empty value without
 // surrounding white space, of printable UTF-8 text without control or
-// format characters, at most MaxWorkloadGrantMatchValueBytes long. Values
+// format characters, at most maxWorkloadGrantMatchValueBytes long. Values
 // are compared byte for byte, so a value that differs only in white space
 // or invisible characters would silently never match.
 func validateWorkloadGrantMatchValue(field string, value string) error {
@@ -215,8 +215,8 @@ func validateWorkloadGrantMatchValue(field string, value string) error {
 	if value != strings.TrimSpace(value) {
 		return fmt.Errorf("%s must not contain leading or trailing whitespace", field)
 	}
-	if len(value) > MaxWorkloadGrantMatchValueBytes {
-		return fmt.Errorf("%s must not exceed %d bytes", field, MaxWorkloadGrantMatchValueBytes)
+	if len(value) > maxWorkloadGrantMatchValueBytes {
+		return fmt.Errorf("%s must not exceed %d bytes", field, maxWorkloadGrantMatchValueBytes)
 	}
 	if !utf8.ValidString(value) {
 		return fmt.Errorf("%s must be valid UTF-8 text", field)
@@ -236,8 +236,8 @@ func validateWorkloadGrantName(field string, name string) error {
 	if name == "" {
 		return fmt.Errorf("%s is required", field)
 	}
-	if len(name) > MaxWorkloadGrantNameBytes {
-		return fmt.Errorf("%s must not exceed %d characters", field, MaxWorkloadGrantNameBytes)
+	if len(name) > maxWorkloadGrantNameBytes {
+		return fmt.Errorf("%s must not exceed %d characters", field, maxWorkloadGrantNameBytes)
 	}
 	for i := 0; i < len(name); i++ {
 		b := name[i]
@@ -245,7 +245,7 @@ func validateWorkloadGrantName(field string, name string) error {
 		case b >= 'a' && b <= 'z', b >= '0' && b <= '9':
 		case b == '-' && i > 0:
 		default:
-			return fmt.Errorf("%s must be 1 to %d characters from a-z, 0-9 and \"-\", starting with a letter or a digit", field, MaxWorkloadGrantNameBytes)
+			return fmt.Errorf("%s must be 1 to %d characters from a-z, 0-9 and \"-\", starting with a letter or a digit", field, maxWorkloadGrantNameBytes)
 		}
 	}
 	return nil
