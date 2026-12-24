@@ -17,7 +17,10 @@ the current producer declaration has no reliable-submit producer sub-contract.
 Current source now includes the first pure, admission-local internal model plus
 the private durable-record codec, backend-neutral claim-store port, durable
 semantic service, shared conformance tests, and modernc SQLite store source for
-that target under `es/admission/internal/reliablesubmit`. Current source also
+that target under `es/admission/internal/reliablesubmit`. The claim-store port
+covers claim establish/load/CAS, fresh load, progress writes, replay-key use,
+operational admission, operational writer turns, operational expiry and
+replay-object allocation; SQLite remains its only implementation. Current source also
 includes private admission-local contract-adapter foundation helpers for the
 reliable request-family vocabulary, submit-key validation, caller/key
 safe-reference derivation, composite `ClaimID` construction through the
@@ -495,7 +498,10 @@ Where ES stops and Nomad takes over:
   local phase, opaque `RunRef`, disclosure, progression, replay, conflict,
   privacy, and effective-plan completeness invariants. The same package now
   contains private durable-record, backend-neutral port, durable-service, shared
-  conformance-test, and SQLite-store source.
+  conformance-test, and SQLite-store source. The port covers claim
+  establish/load/CAS, fresh load, progress writes, replay-key use, operational
+  admission, operational writer turns, operational expiry and replay-object
+  allocation; SQLite remains its only implementation.
 - That package is not wired to current `Submit` and is not lifecycle truth.
   It does not implement the producer sub-contract, reliable request DTO,
   staging, Nomad reconciliation, recovery lookup, public error vocabulary,

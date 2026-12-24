@@ -124,7 +124,7 @@ func a1ReadCustodyFixture(t *testing.T) (*PrivateReplayCustody, durableClaimReco
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = custody.Close() })
-	t.Cleanup(func() { a1ReadClearHooks(custody.store) })
+	t.Cleanup(func() { a1ReadClearHooks(custody.sqliteStore()) })
 	frozen, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
 	if err != nil {
 		t.Fatal(err)
@@ -142,21 +142,21 @@ func TestReplayOriginalKeyReadCallerRefusal(t *testing.T) {
 		if err != nil || grant.permit == nil {
 			t.Fatalf("setup grant: %v", err)
 		}
-		before := a1ReadSnapshot(t, custody.store, keys)
+		before := a1ReadSnapshot(t, custody.sqliteStore(), keys)
 		requestCtx, stop := context.WithCancel(context.Background())
 		defer stop()
 		reached := false
-		custody.store.a1ReadAfterBegin = func(*sql.Conn) error {
+		custody.sqliteStore().a1ReadAfterBegin = func(*sql.Conn) error {
 			reached = true
 			stop()
 			return nil
 		}
 		publication, err := custody.PublishSealedSynthetic(requestCtx, frozen, grant)
-		a1ReadClearHooks(custody.store)
+		a1ReadClearHooks(custody.sqliteStore())
 		if !reached || !errors.Is(err, errClaimStoreUnavailable) || publication.descriptor.valid() {
 			t.Errorf("pre-Seal refusal: reached=%t valid=%t error=%v", reached, publication.descriptor.valid(), err)
 		}
-		if !grant.permit.used || grant.permit.consume(custody.store, keys.envelopeID, keys.envelopeFP, frozen.digest) {
+		if !grant.permit.used || grant.permit.consume(custody.sqliteStore(), keys.envelopeID, keys.envelopeFP, frozen.digest) {
 			t.Error("failed publication restored consumed permit")
 		}
 		path := filepath.Join(root, "objects", "v1", fmt.Sprintf("%x", frozen.objectID))
@@ -164,7 +164,7 @@ func TestReplayOriginalKeyReadCallerRefusal(t *testing.T) {
 		if err != nil || len(empty) != 0 {
 			t.Errorf("inert candidate file not retained empty: size=%d error=%v", len(empty), err)
 		}
-		if after := a1ReadSnapshot(t, custody.store, keys); after != before {
+		if after := a1ReadSnapshot(t, custody.sqliteStore(), keys); after != before {
 			t.Errorf("failed publication changed durable facts: before=%+v after=%+v", before, after)
 		}
 		fresh, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
@@ -201,21 +201,21 @@ func TestReplayOriginalKeyReadCallerRefusal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		before := a1ReadSnapshot(t, custody.store, keys)
+		before := a1ReadSnapshot(t, custody.sqliteStore(), keys)
 		requestCtx, stop := context.WithCancel(context.Background())
 		defer stop()
 		reached := false
-		custody.store.a1ReadAfterBegin = func(*sql.Conn) error {
+		custody.sqliteStore().a1ReadAfterBegin = func(*sql.Conn) error {
 			reached = true
 			stop()
 			return nil
 		}
 		_, created, err := custody.EstablishSyntheticClaim(requestCtx, frozen, publication)
-		a1ReadClearHooks(custody.store)
+		a1ReadClearHooks(custody.sqliteStore())
 		if !reached || created || !errors.Is(err, errClaimStoreUnavailable) {
 			t.Errorf("preclaim refusal: reached=%t created=%t error=%v", reached, created, err)
 		}
-		if after := a1ReadSnapshot(t, custody.store, keys); after != before {
+		if after := a1ReadSnapshot(t, custody.sqliteStore(), keys); after != before {
 			t.Errorf("failed preclaim changed durable facts: before=%+v after=%+v", before, after)
 		}
 		current, err := os.ReadFile(path)
@@ -251,11 +251,11 @@ func TestReplayOriginalKeyReadCallerRefusal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		before := a1ReadSnapshot(t, custody.store, keys)
+		before := a1ReadSnapshot(t, custody.sqliteStore(), keys)
 		requestCtx, stop := context.WithCancel(context.Background())
 		defer stop()
 		reached, callbacks := false, 0
-		custody.store.a1ReadAfterBegin = func(*sql.Conn) error {
+		custody.sqliteStore().a1ReadAfterBegin = func(*sql.Conn) error {
 			reached = true
 			stop()
 			return nil
@@ -264,11 +264,11 @@ func TestReplayOriginalKeyReadCallerRefusal(t *testing.T) {
 			callbacks++
 			return nil
 		})
-		a1ReadClearHooks(custody.store)
+		a1ReadClearHooks(custody.sqliteStore())
 		if !reached || !errors.Is(err, errClaimStoreUnavailable) || callbacks != 0 {
 			t.Errorf("authenticated read refusal: reached=%t callbacks=%d error=%v", reached, callbacks, err)
 		}
-		if after := a1ReadSnapshot(t, custody.store, keys); after != before {
+		if after := a1ReadSnapshot(t, custody.sqliteStore(), keys); after != before {
 			t.Errorf("failed authenticated read changed durable facts: before=%+v after=%+v", before, after)
 		}
 		current, err := os.ReadFile(path)
@@ -499,8 +499,8 @@ func TestReplayClaimC1UncertainConnectionQuarantine(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer custody.Close()
-	custody.store.db.SetMaxOpenConns(1)
-	custody.store.db.SetMaxIdleConns(1)
+	custody.sqliteStore().db.SetMaxOpenConns(1)
+	custody.sqliteStore().db.SetMaxIdleConns(1)
 	frozen, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
 	if err != nil {
 		t.Fatal(err)
@@ -525,7 +525,7 @@ func TestReplayClaimC1UncertainConnectionQuarantine(t *testing.T) {
 	if !errors.Is(err, errClaimStoreCommitUnknown) || created || attempt.expected.validate() != nil {
 		t.Fatalf("pre-COMMIT failure was reported as successful: created=%t error=%v", created, err)
 	}
-	independentDB, independentConn := c1IndependentSQLiteConn(t, custody.store.path)
+	independentDB, independentConn := c1IndependentSQLiteConn(t, custody.sqliteStore().path)
 	defer independentDB.Close()
 	defer independentConn.Close()
 	var committed int
@@ -539,10 +539,10 @@ func TestReplayClaimC1UncertainConnectionQuarantine(t *testing.T) {
 	if _, err := independentConn.ExecContext(ctx, "ROLLBACK"); err != nil {
 		t.Fatal(err)
 	}
-	if stats := custody.store.db.Stats(); stats.Idle != 0 || stats.OpenConnections != 0 {
+	if stats := custody.sqliteStore().db.Stats(); stats.Idle != 0 || stats.OpenConnections != 0 {
 		t.Fatalf("uncertain claim connection remained in the usable pool: idle=%d open=%d", stats.Idle, stats.OpenConnections)
 	}
-	held, err := custody.store.db.Conn(ctx)
+	held, err := custody.sqliteStore().db.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,7 +565,7 @@ func TestReplayClaimC1UncertainConnectionQuarantine(t *testing.T) {
 	if visible, err := os.ReadFile(unclaimedPath); err != nil || !bytes.Equal(visible, unclaimedBytes) {
 		t.Fatalf("unclaimed file was changed or removed: %v", err)
 	}
-	custody.store.claimCommit = nil
+	custody.sqliteStore().claimCommit = nil
 	later, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
 	if err != nil {
 		t.Fatal(err)
@@ -597,8 +597,8 @@ func TestReplayClaimC1CommittedResponseLossUsesFreshConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer custody.Close()
-	custody.store.db.SetMaxOpenConns(1)
-	custody.store.db.SetMaxIdleConns(1)
+	custody.sqliteStore().db.SetMaxOpenConns(1)
+	custody.sqliteStore().db.SetMaxIdleConns(1)
 	frozen, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
 	if err != nil {
 		t.Fatal(err)
@@ -618,10 +618,10 @@ func TestReplayClaimC1CommittedResponseLossUsesFreshConnection(t *testing.T) {
 	if !errors.Is(err, errClaimStoreCommitUnknown) || created {
 		t.Fatalf("lost COMMIT response reported known success: created=%t error=%v", created, err)
 	}
-	if stats := custody.store.db.Stats(); stats.Idle != 0 || stats.OpenConnections != 0 {
+	if stats := custody.sqliteStore().db.Stats(); stats.Idle != 0 || stats.OpenConnections != 0 {
 		t.Fatalf("completed uncertain connection remained pooled: idle=%d open=%d", stats.Idle, stats.OpenConnections)
 	}
-	independentDB, independentConn := c1IndependentSQLiteConn(t, custody.store.path)
+	independentDB, independentConn := c1IndependentSQLiteConn(t, custody.sqliteStore().path)
 	defer independentDB.Close()
 	defer independentConn.Close()
 	var committed int
@@ -629,7 +629,7 @@ func TestReplayClaimC1CommittedResponseLossUsesFreshConnection(t *testing.T) {
 		opaqueRefBytes(record.claim.caller.ref), opaqueRefBytes(record.claim.submitKey.ref)).Scan(&committed); err != nil || committed != 1 {
 		t.Fatalf("completed claim not durable: count=%d error=%v", committed, err)
 	}
-	held, err := custody.store.db.Conn(ctx)
+	held, err := custody.sqliteStore().db.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -664,8 +664,8 @@ func TestReplayClaimD1BeginResponseLossQuarantine(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer custody.Close()
-	custody.store.db.SetMaxOpenConns(1)
-	custody.store.db.SetMaxIdleConns(1)
+	custody.sqliteStore().db.SetMaxOpenConns(1)
+	custody.sqliteStore().db.SetMaxIdleConns(1)
 	frozen, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
 	if err != nil {
 		t.Fatal(err)
@@ -685,12 +685,12 @@ func TestReplayClaimD1BeginResponseLossQuarantine(t *testing.T) {
 	}
 	var executed bool
 	var original uintptr
-	custody.store.beginImmediateAttempt = d1LostBeginHook(t, &executed, &original)
+	custody.sqliteStore().beginImmediateAttempt = d1LostBeginHook(t, &executed, &original)
 	attempt, created, err := custody.EstablishSyntheticClaim(ctx, frozen, publication)
 	if !executed || original == 0 || err == nil || created || attempt.expected.validate() != nil {
 		t.Fatalf("BEGIN response loss was not exercised or authorized a claim: executed=%t created=%t error=%v", executed, created, err)
 	}
-	independentDB, independentConn := c1IndependentSQLiteConn(t, custody.store.path)
+	independentDB, independentConn := c1IndependentSQLiteConn(t, custody.sqliteStore().path)
 	defer independentDB.Close()
 	defer independentConn.Close()
 	var durable int
@@ -707,11 +707,11 @@ func TestReplayClaimD1BeginResponseLossQuarantine(t *testing.T) {
 	if !errors.Is(err, errClaimStoreUnavailable) {
 		t.Fatalf("BEGIN uncertainty did not fail unavailable: %v", err)
 	}
-	if stats := custody.store.db.Stats(); stats.Idle != 0 || stats.OpenConnections != 0 {
+	if stats := custody.sqliteStore().db.Stats(); stats.Idle != 0 || stats.OpenConnections != 0 {
 		t.Fatalf("D1 claim connection remained pooled: idle=%d open=%d", stats.Idle, stats.OpenConnections)
 	}
-	custody.store.beginImmediateAttempt = nil
-	conn, err := custody.store.checkedConn(ctx)
+	custody.sqliteStore().beginImmediateAttempt = nil
+	conn, err := custody.sqliteStore().checkedConn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -893,7 +893,7 @@ func TestReplayPublicationFaultAndIdentity(t *testing.T) {
 			t.Fatalf("same-store checked read called=%v error=%v", called, err)
 		}
 		var count int64
-		if err := custody.store.db.QueryRowContext(ctx, `SELECT granted_count FROM reliable_submit_seal_use WHERE envelope_key_id=?`, keys.envelopeID).Scan(&count); err != nil || count != 1 {
+		if err := custody.sqliteStore().db.QueryRowContext(ctx, `SELECT granted_count FROM reliable_submit_seal_use WHERE envelope_key_id=?`, keys.envelopeID).Scan(&count); err != nil || count != 1 {
 			t.Fatalf("same-store grant count=%d error=%v", count, err)
 		}
 	})
@@ -931,11 +931,11 @@ func TestReplayPublicationFaultAndIdentity(t *testing.T) {
 		assertCount := func(custody *PrivateReplayCustody, want int64) {
 			t.Helper()
 			var count int64
-			if err := custody.store.db.QueryRowContext(ctx, `SELECT granted_count FROM reliable_submit_seal_use WHERE envelope_key_id=?`, keys.envelopeID).Scan(&count); err != nil || count != want {
+			if err := custody.sqliteStore().db.QueryRowContext(ctx, `SELECT granted_count FROM reliable_submit_seal_use WHERE envelope_key_id=?`, keys.envelopeID).Scan(&count); err != nil || count != want {
 				t.Fatalf("grant count=%d want=%d error=%v", count, want, err)
 			}
 			var claims int
-			if err := custody.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&claims); err != nil || claims != 0 {
+			if err := custody.sqliteStore().db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&claims); err != nil || claims != 0 {
 				t.Fatalf("codec-3 claims=%d error=%v", claims, err)
 			}
 		}
@@ -1028,7 +1028,7 @@ func TestReplayPublicationFaultAndIdentity(t *testing.T) {
 				t.Fatalf("fault associated a claim: %v", err)
 			}
 			var claims int
-			if err := custody.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&claims); err != nil || claims != 0 {
+			if err := custody.sqliteStore().db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&claims); err != nil || claims != 0 {
 				t.Fatalf("fault claim count=%d error=%v", claims, err)
 			}
 			called := false
@@ -1336,7 +1336,7 @@ func runReplayObjectFIFOChild(t *testing.T, scenario string) {
 			t.Fatalf("FIFO preclaim created=%v error=%v", created, err)
 		}
 		var count int64
-		if err := custody.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&count); err != nil || count != 0 {
+		if err := custody.sqliteStore().db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&count); err != nil || count != 0 {
 			t.Fatalf("FIFO preclaim row count=%d error=%v", count, err)
 		}
 		called := false
@@ -1355,7 +1355,7 @@ func runReplayObjectFIFOChild(t *testing.T, scenario string) {
 			t.Fatalf("FIFO claimed callback=%v error=%v", called, err)
 		}
 		var count int64
-		if err := custody.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&count); err != nil || count != 1 {
+		if err := custody.sqliteStore().db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&count); err != nil || count != 1 {
 			t.Fatalf("FIFO claimed row count=%d error=%v", count, err)
 		}
 	}
@@ -1653,10 +1653,10 @@ func TestPrivateReplaySharedObjectAllocation(t *testing.T) {
 				t.Fatalf("shared bound won=%d refused=%d names=%d: %v", won, full, len(files), err)
 			}
 			var reserved, claims int
-			if err := a.store.db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&reserved); err != nil || reserved != 2 {
+			if err := a.sqliteStore().db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&reserved); err != nil || reserved != 2 {
 				t.Fatalf("durable reservations changed: %d, %v", reserved, err)
 			}
-			if err := a.store.db.QueryRow("SELECT count(*) FROM reliable_submit_claims").Scan(&claims); err != nil || claims != 0 {
+			if err := a.sqliteStore().db.QueryRow("SELECT count(*) FROM reliable_submit_claims").Scan(&claims); err != nil || claims != 0 {
 				t.Fatalf("publication made a claim: %d, %v", claims, err)
 			}
 		})
@@ -1681,7 +1681,7 @@ func TestPrivateReplaySharedObjectAllocation(t *testing.T) {
 			var original uintptr
 			var calls, rescue, release int
 			expired := false
-			c.allocatorTest = &replayAllocatorTestHooks{
+			c.sqliteStore().allocatorTest = &replayAllocatorTestHooks{
 				begin: func(ctx context.Context, conn *sql.Conn) error {
 					original = d1DriverConnIdentity(t, conn)
 					if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
@@ -1691,12 +1691,6 @@ func TestPrivateReplaySharedObjectAllocation(t *testing.T) {
 						return injected
 					}
 					return nil
-				},
-				afterCreate: func(fd int) {
-					createFD = fd
-					if fault == "CancelAfterExclusiveCreate" {
-						stop()
-					}
 				},
 				rollback: func(ctx context.Context, conn *sql.Conn) error {
 					if ctx.Err() != nil {
@@ -1735,8 +1729,15 @@ func TestPrivateReplaySharedObjectAllocation(t *testing.T) {
 				},
 				beforePoolReturn: func() { release++ },
 			}
+			c.allocatorAfterCreate = func(fd int) {
+				createFD = fd
+				if fault == "CancelAfterExclusiveCreate" {
+					stop()
+				}
+			}
 			p, err := c.PublishSealedSynthetic(ctx, frozen, grant)
-			c.allocatorTest = nil
+			c.sqliteStore().allocatorTest = nil
+			c.allocatorAfterCreate = nil
 			if !errors.Is(err, errClaimStoreUnavailable) || p.descriptor.ref != "" || !grant.permit.used {
 				t.Fatalf("failed allocation returned authority: %v", err)
 			}
@@ -1774,9 +1775,9 @@ func TestPrivateReplaySharedObjectAllocation(t *testing.T) {
 				t.Errorf("discard/rescue/release %d/%d/%d", calls, rescue, release)
 			}
 			if fault != "DoubleDiscardWithholds" {
-				assertLegacyCASIndependentWriter(t, c.store.path)
+				assertLegacyCASIndependentWriter(t, c.sqliteStore().path)
 				var reserved, claims int
-				err := c.store.db.QueryRow("SELECT sum(granted_count), (SELECT count(*) FROM reliable_submit_claims) FROM reliable_submit_seal_use").Scan(&reserved, &claims)
+				err := c.sqliteStore().db.QueryRow("SELECT sum(granted_count), (SELECT count(*) FROM reliable_submit_claims) FROM reliable_submit_seal_use").Scan(&reserved, &claims)
 				if err != nil || reserved != 1 || claims != 0 {
 					t.Fatalf("failed allocation durable state %d/%d: %v", reserved, claims, err)
 				}
@@ -1904,7 +1905,7 @@ func TestPrivateReplayScope1PublicationPreflight(t *testing.T) {
 				t.Fatal("a consumed permit published twice")
 			}
 			var reserved int
-			if err := issuer.store.db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&reserved); err != nil || reserved != 1 {
+			if err := issuer.sqliteStore().db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&reserved); err != nil || reserved != 1 {
 				t.Fatalf("permit trial altered durable reservations: %d %v", reserved, err)
 			}
 		})
@@ -1912,3 +1913,566 @@ func TestPrivateReplayScope1PublicationPreflight(t *testing.T) {
 }
 
 func probeMode[T ~uint16 | ~uint32](_ T, v uint32) T { return T(v) }
+
+func TestReplayCustodyOpenRootRules(t *testing.T) {
+	ctx := context.Background()
+	marker := "synthetic-replay-v1.marker"
+	for _, tc := range []struct {
+		name    string
+		mutate  func(t *testing.T, root string) string
+		wantErr error
+	}{
+		{"relative", func(t *testing.T, root string) string { return "synthetic" }, errClaimStoreUnsupported}, {"unclean", func(t *testing.T, root string) string { return root + "/." }, errClaimStoreUnsupported},
+		{"symlink", func(t *testing.T, root string) string {
+			link := filepath.Join(filepath.Dir(root), "link")
+			replayRequireOK(t, os.Symlink(root, link))
+			return link
+		}, errClaimStoreUnsupported}, {"missing", func(t *testing.T, root string) string { return root + "-missing" }, errClaimStoreUnavailable},
+		{"root_mode", func(t *testing.T, root string) string { replayRequireOK(t, os.Chmod(root, 0o755)); return root }, errClaimStoreUnsupported}, {"marker_missing", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.Remove(filepath.Join(root, marker)))
+			return root
+		}, errClaimStoreUnsupported},
+		{"marker_content", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.WriteFile(filepath.Join(root, marker), []byte("wrong\n"), 0o600))
+			return root
+		}, errClaimStoreUnsupported}, {"marker_mode", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.Chmod(filepath.Join(root, marker), 0o644))
+			return root
+		}, errClaimStoreUnsupported},
+		{"marker_hardlink", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.Link(filepath.Join(root, marker), filepath.Join(root, "link")))
+			return root
+		}, errClaimStoreUnsupported}, {"objects_mode", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.Chmod(filepath.Join(root, "objects"), 0o755))
+			return root
+		}, errClaimStoreUnsupported},
+		{"v1_mode", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.Chmod(filepath.Join(root, "objects", "v1"), 0o755))
+			return root
+		}, errClaimStoreUnsupported}, {"db_mode", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.WriteFile(filepath.Join(root, "reliable-submit.sqlite3"), []byte("x"), 0o640))
+			return root
+		}, errClaimStoreUnavailable},
+		{"db_hardlink", func(t *testing.T, root string) string {
+			db := filepath.Join(root, "reliable-submit.sqlite3")
+			replayRequireOK(t, os.WriteFile(db, []byte("x"), 0o600))
+			replayRequireOK(t, os.Link(db, filepath.Join(root, "db-link")))
+			return root
+		}, errClaimStoreUnavailable},
+		{"db_oversize", func(t *testing.T, root string) string {
+			db := filepath.Join(root, "reliable-submit.sqlite3")
+			replayRequireOK(t, os.WriteFile(db, nil, 0o600))
+			replayRequireOK(t, os.Truncate(db, 16<<20+1))
+			return root
+		}, errClaimStoreUnavailable},
+		{"db_journal", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.WriteFile(filepath.Join(root, "reliable-submit.sqlite3-journal"), []byte("x"), 0o640))
+			return root
+		}, errClaimStoreUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			custody, err := OpenPrivateReplayCustody(ctx, tc.mutate(t, fixtureReplayRoot(t)))
+			if custody != nil {
+				_ = custody.Close()
+			}
+			if custody != nil || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("open error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+func TestReplayCustodyHeaderFieldRefusals(t *testing.T) {
+	record, _ := syntheticReplayRecordFixture(t)
+	keys := fixtureReplayKeys(t, 22)
+	frozen, sealed, descriptor := unclaimedReplaySealedFixture(t, record, keys)
+	fields, header, err := parsePrivateReplayHeader(sealed)
+	replayRequireOK(t, err)
+	check := func(index int, value []byte) {
+		copied := append([]replayField(nil), fields...)
+		copied[index].value = value
+		body, err := encodeReplayObject(copied)
+		replayRequireOK(t, err)
+		newHeader := binary.BigEndian.AppendUint16([]byte("ESRSENV1"), 1)
+		newHeader = binary.BigEndian.AppendUint32(newHeader, uint32(14+len(body)))
+		changed := append(append(newHeader, body...), sealed[len(header):]...)
+		desc := descriptor
+		desc.size, desc.fileSHA = int64(len(changed)), sha256.Sum256(changed)
+		_, err = verifyReplayFileBytes(changed, record.claim, record.plan, keys, desc)
+		replayRequireErr(t, err, errReplayFormat)
+	}
+	check(0, []byte{0, 2})
+	check(1, []byte{0, 2})
+	check(2, []byte{2})
+	check(3, []byte{0, 2})
+	check(4, []byte("Other-Binding"))
+	check(5, []byte("Other-Envelope"))
+	check(6, bytes.Repeat([]byte{0x77}, 32))
+	check(7, bytes.Repeat([]byte{0x77}, 32))
+	check(8, bytes.Repeat([]byte{0x77}, 32))
+	check(9, []byte("other-binding"))
+	check(10, make([]byte, 32))
+	check(11, make([]byte, 32))
+	check(12, []byte{0, 0, 0, 0})
+	check(13, []byte{0, 0, 0, 1})
+	for _, tc := range []struct {
+		name     string
+		old, new []byte
+	}{
+		{"payload_intent", []byte("execution-substrate.reliable-submit-request/v1"), []byte("fxecution-substrate.reliable-submit-request/v1")}, {"payload_context", []byte("synthetic_signed_dependencies_v1"), []byte("synthetic_signed_dependencies_v2")},
+	} {
+		plain := append([]byte(nil), frozen.plaintext...)
+		at := bytes.Index(plain, tc.old)
+		if at < 0 || len(tc.old) != len(tc.new) {
+			t.Fatal("payload mutation fixture missing")
+		}
+		copy(plain[at:], tc.new)
+		block, err := aes.NewCipher(keys.envelope[:])
+		replayRequireOK(t, err)
+		gcm, err := cipher.NewGCMWithRandomNonce(block)
+		replayRequireOK(t, err)
+		changed := append(append([]byte(nil), frozen.header...), gcm.Seal(nil, nil, plain, frozen.aad)...)
+		desc := descriptor
+		desc.size, desc.fileSHA = int64(len(changed)), sha256.Sum256(changed)
+		_, err = verifyReplayFileBytes(changed, record.claim, record.plan, keys, desc)
+		replayRequireErr(t, err, errReplayFormat)
+	}
+	desc := descriptor
+	desc.size++
+	_, err = verifyReplayFileBytes(sealed, record.claim, record.plan, keys, desc)
+	replayRequireErr(t, err, errReplayFormat)
+}
+func TestReplayCustodyReplacedRootObjectChainRefused(t *testing.T) {
+	ctx := context.Background()
+	for _, target := range []string{"root", "objects"} {
+		t.Run(target, func(t *testing.T) {
+			root := fixtureReplayRoot(t)
+			custody, err := OpenPrivateReplayCustody(ctx, root)
+			replayRequireOK(t, err)
+			defer func() { _ = custody.Close() }()
+			record, _ := syntheticReplayRecordFixture(t)
+			keys := fixtureReplayKeys(t, 23)
+			frozen, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
+			replayRequireOK(t, err)
+			path := root
+			if target == "objects" {
+				path = filepath.Join(root, "objects")
+			}
+			replayRequireOK(t, os.Rename(path, path+"-detached"))
+			replayRequireOK(t, os.Mkdir(path, 0o700))
+			_, err = custody.ReserveSealUse(ctx, frozen)
+			replayRequireErr(t, err, errClaimStoreUnavailable)
+			_, err = custody.LoadSyntheticClaim(ctx, record.claim)
+			replayRequireErr(t, err, errClaimStoreUnavailable)
+		})
+	}
+}
+
+func TestReplayCustodyCheckPublishedRefRules(t *testing.T) {
+	setup := func(t *testing.T) (*PrivateReplayCustody, durableClaimRecord, PrivateReplayKeys, PrivateReplayFrozen, replayClaimDescriptor, string) {
+		custody, record, keys, frozen, root := a1ReadCustodyFixture(t)
+		ctx := context.Background()
+		grant, err := custody.ReserveSealUse(ctx, frozen)
+		replayRequireOK(t, err)
+		pub, err := custody.PublishSealedSynthetic(ctx, frozen, grant)
+		replayRequireOK(t, err)
+		return custody, record, keys, frozen, pub.descriptor, root
+	}
+	t.Run("missing_object", func(t *testing.T) {
+		custody, record, keys, _, d, root := setup(t)
+		replayRequireOK(t, os.Remove(filepath.Join(root, filepath.FromSlash(d.ref))))
+		_, err := custody.checkPublishedRef(context.Background(), record.claim, record.plan, keys, d)
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+	})
+	t.Run("loose_object_mode", func(t *testing.T) {
+		custody, record, keys, _, d, root := setup(t)
+		replayRequireOK(t, os.Chmod(filepath.Join(root, filepath.FromSlash(d.ref)), 0o644))
+		_, err := custody.checkPublishedRef(context.Background(), record.claim, record.plan, keys, d)
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+	})
+	t.Run("altered_bytes", func(t *testing.T) {
+		custody, record, keys, _, d, root := setup(t)
+		object := filepath.Join(root, filepath.FromSlash(d.ref))
+		file, err := os.OpenFile(object, os.O_RDWR, 0)
+		replayRequireOK(t, err)
+		_, err = file.WriteAt([]byte{'X'}, 0)
+		replayRequireOK(t, err)
+		replayRequireOK(t, file.Close())
+		_, err = custody.checkPublishedRef(context.Background(), record.claim, record.plan, keys, d)
+		replayRequireErr(t, err, errReplayFormat)
+	})
+}
+
+func TestReplayCustodyCheckParentsRules(t *testing.T) {
+	var nilCustody *PrivateReplayCustody
+	replayRequireErr(t, nilCustody.checkParents(), errClaimStoreUnavailable)
+	custody, _, _, _, _ := a1ReadCustodyFixture(t)
+	replayRequireOK(t, custody.checkParents())
+	other := t.TempDir()
+	otherFD, err := unix.Open(other, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	replayRequireOK(t, err)
+	defer unix.Close(otherFD)
+	for _, swap := range []struct {
+		name  string
+		field *int
+	}{
+		{"root", &custody.rootFD}, {"objects", &custody.objectsFD}, {"parent", &custody.parentFD},
+	} {
+		t.Run(swap.name, func(t *testing.T) {
+			saved := *swap.field
+			*swap.field = otherFD
+			err := custody.checkParents()
+			*swap.field = saved
+			replayRequireErr(t, err, errClaimStoreUnavailable)
+		})
+	}
+}
+func TestReplayCustodyQualificationAndDBRules(t *testing.T) {
+	dbCases := []struct {
+		name    string
+		prepare func(dir, path string)
+		wantErr error
+	}{
+		{"db_absent", func(string, string) {}, nil}, {"db_zero", func(_, p string) { replayRequireOK(t, os.WriteFile(p, nil, 0o600)) }, nil},
+		{"db_exact_cap", func(_, p string) {
+			replayRequireOK(t, os.WriteFile(p, nil, 0o600))
+			replayRequireOK(t, os.Truncate(p, 16<<20))
+		}, nil},
+		{"db_over_cap", func(_, p string) {
+			replayRequireOK(t, os.WriteFile(p, nil, 0o600))
+			replayRequireOK(t, os.Truncate(p, 16<<20+1))
+		}, errClaimStoreUnavailable},
+		{"db_total_over_cap", func(_, p string) {
+			replayRequireOK(t, os.WriteFile(p, nil, 0o600))
+			replayRequireOK(t, os.Truncate(p, 9<<20))
+			replayRequireOK(t, os.WriteFile(p+"-wal", nil, 0o600))
+			replayRequireOK(t, os.Truncate(p+"-wal", 8<<20))
+		}, errClaimStoreUnavailable},
+		{"db_mode", func(_, p string) {
+			replayRequireOK(t, os.WriteFile(p, nil, 0o600))
+			replayRequireOK(t, os.Chmod(p, 0o644))
+		}, errClaimStoreUnavailable},
+		{"db_hardlink", func(_, p string) {
+			replayRequireOK(t, os.WriteFile(p, nil, 0o600))
+			replayRequireOK(t, os.Link(p, p+"-link"))
+		}, errClaimStoreUnavailable},
+		{"db_directory", func(_, p string) { replayRequireOK(t, os.Mkdir(p, 0o700)) }, errClaimStoreUnavailable}, {"db_journal", func(_, p string) { replayRequireOK(t, os.WriteFile(p+"-journal", []byte("x"), 0o640)) }, errClaimStoreUnavailable},
+	}
+	for _, tc := range dbCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "reliable-submit.sqlite3")
+			tc.prepare(dir, path)
+			err := checkReplayDBFiles(path)
+			if tc.wantErr == nil {
+				replayRequireOK(t, err)
+			} else {
+				replayRequireErr(t, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestReplayCustodyReadFDRules(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "object")
+	replayRequireOK(t, os.WriteFile(path, []byte("abc"), 0o600))
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	replayRequireOK(t, err)
+	defer unix.Close(fd)
+	data, err := readReplayFD(fd, 3)
+	replayRequireOK(t, err)
+	if string(data) != "abc" {
+		t.Fatalf("data = %q", data)
+	}
+	_, err = readReplayFD(fd, 2)
+	replayRequireErr(t, err, errClaimStoreUnavailable)
+	_, err = unix.Seek(fd, 0, 0)
+	replayRequireOK(t, err)
+	_, err = readReplayFD(fd, 4)
+	replayRequireErr(t, err, errClaimStoreUnavailable)
+	_, err = readReplayFD(fd, -1)
+	replayRequireErr(t, err, errReplayFormat)
+	closedFD, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	replayRequireOK(t, err)
+	replayRequireOK(t, unix.Close(closedFD))
+	_, err = readReplayFD(closedFD, 0)
+	replayRequireErr(t, err, errClaimStoreUnavailable)
+
+}
+
+func TestReplayCustodyCheckObjectBudgetRules(t *testing.T) {
+	newCustody := func(t *testing.T) (*PrivateReplayCustody, string) {
+		t.Helper()
+		root := fixtureReplayRoot(t)
+		custody, err := OpenPrivateReplayCustody(context.Background(), root)
+		replayRequireOK(t, err)
+		t.Cleanup(func() { _ = custody.Close() })
+		return custody, filepath.Join(root, "objects", "v1")
+	}
+	validName := func(i int) string { return fmt.Sprintf("%064x", i+1) }
+	t.Run("name_count_bound", func(t *testing.T) {
+		custody, dir := newCustody(t)
+		for i := 0; i < 31; i++ {
+			replayRequireOK(t, os.WriteFile(filepath.Join(dir, validName(i)), nil, 0o600))
+		}
+		replayRequireOK(t, custody.checkObjectBudget(false))
+		replayRequireOK(t, custody.checkObjectBudget(true))
+		replayRequireOK(t, os.WriteFile(filepath.Join(dir, validName(31)), nil, 0o600))
+		replayRequireErr(t, custody.checkObjectBudget(false), errClaimStoreUnsupported)
+	})
+	t.Run("strict_names", func(t *testing.T) {
+		custody, dir := newCustody(t)
+		inert := filepath.Join(dir, "inert")
+		replayRequireOK(t, os.WriteFile(inert, nil, 0o600))
+		replayRequireOK(t, custody.checkObjectBudget(false))
+		replayRequireErr(t, custody.checkObjectBudget(true), errClaimStoreUnsupported)
+		replayRequireOK(t, os.Remove(inert))
+		large := filepath.Join(dir, validName(0))
+		replayRequireOK(t, os.WriteFile(large, nil, 0o600))
+		replayRequireOK(t, os.Truncate(large, 2<<20))
+		replayRequireOK(t, custody.checkObjectBudget(true))
+		replayRequireOK(t, os.Truncate(large, 2<<20+1))
+		replayRequireErr(t, custody.checkObjectBudget(true), errClaimStoreUnsupported)
+		replayRequireOK(t, os.Truncate(large, 0))
+		replayRequireOK(t, os.Chmod(large, 0o644))
+		replayRequireErr(t, custody.checkObjectBudget(true), errClaimStoreUnsupported)
+		replayRequireOK(t, os.Chmod(large, 0o600))
+		savedDev := custody.rootStat.Dev
+		custody.rootStat.Dev++
+		replayRequireErr(t, custody.checkObjectBudget(true), errClaimStoreUnsupported)
+		custody.rootStat.Dev = savedDev
+	})
+
+}
+
+func TestReplayCustodyAllocateObjectRules(t *testing.T) {
+	ctx := context.Background()
+	newCustody := func(t *testing.T) (*PrivateReplayCustody, string) {
+		t.Helper()
+		root := fixtureReplayRoot(t)
+		custody, err := OpenPrivateReplayCustody(ctx, root)
+		replayRequireOK(t, err)
+		t.Cleanup(func() { _ = custody.Close() })
+		return custody, root
+	}
+	name := strings.Repeat("a", 64)
+	t.Run("existing_empty_object", func(t *testing.T) {
+		custody, root := newCustody(t)
+		object := filepath.Join(root, "objects", "v1", name)
+		replayRequireOK(t, os.WriteFile(object, nil, 0o600))
+		_, _, err := custody.allocateReplayObject(ctx, name, false)
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		info, err := os.Stat(object)
+		if err != nil || info.Size() != 0 {
+			t.Fatalf("existing object changed: %v", err)
+		}
+	})
+	t.Run("post_create_cancel", func(t *testing.T) {
+		custody, root := newCustody(t)
+		requestCtx, cancel := context.WithCancel(ctx)
+		created := -1
+		custody.allocatorAfterCreate = func(fd int) { created = fd; cancel() }
+		_, _, err := custody.allocateReplayObject(requestCtx, name, false)
+		custody.allocatorAfterCreate = nil
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		if created >= 0 {
+			if err := unix.Fstat(created, new(unix.Stat_t)); !errors.Is(err, unix.EBADF) {
+				t.Fatalf("created descriptor not closed: %v", err)
+			}
+		}
+		info, err := os.Lstat(filepath.Join(root, "objects", "v1", name))
+		if err != nil || info.Size() != 0 {
+			t.Fatalf("canceled allocation object: %v", err)
+		}
+	})
+}
+
+func allocatorFixtureCustody(t *testing.T) (*PrivateReplayCustody, string) {
+	t.Helper()
+	root := fixtureReplayRoot(t)
+	custody, err := OpenPrivateReplayCustody(context.Background(), root)
+	replayRequireOK(t, err)
+	t.Cleanup(func() { _ = custody.Close() })
+	return custody, root
+}
+
+func TestReplayCustodyPublishRules(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	t.Run("failed_publish_not_accepted_after_restart", func(t *testing.T) {
+		for _, fault := range []replayPublicationFault{
+			replayPublicationWriteShortThenFail, replayPublicationWriteFail, replayPublicationReadbackMismatch,
+			replayPublicationReadbackFail, replayPublicationFileSyncFail, replayPublicationParentSyncFail,
+			replayPublicationFinalCloseFail, replayPublicationReopenFail,
+		} {
+			custody, record, keys, frozen, root := a1ReadCustodyFixture(t)
+			grant, err := custody.ReserveSealUse(ctx, frozen)
+			replayRequireOK(t, err)
+			custody.testPublicationFault = fault
+			pub, err := custody.PublishSealedSynthetic(ctx, frozen, grant)
+			if !errors.Is(err, errClaimStoreUnavailable) || pub.descriptor.valid() {
+				t.Fatalf("fault %d: publication=%t error=%v", fault, pub.descriptor.valid(), err)
+			}
+			fresh, err := OpenPrivateReplayCustody(ctx, root)
+			replayRequireOK(t, err)
+			lookup, err := fresh.LoadSyntheticClaim(ctx, record.claim)
+			replayRequireOK(t, err)
+			if lookup.Found() {
+				t.Fatal("faulted publication left an accepted claim")
+			}
+			called := false
+			err = fresh.WithAuthenticatedClaim(ctx, record.claim, keys, func(AuthenticatedClaimMeta, []byte) error { called = true; return nil })
+			replayRequireErr(t, err, errClaimStoreNotFound)
+			if called {
+				t.Fatal("fresh start accepted faulted object")
+			}
+			replayRequireOK(t, fresh.Close())
+		}
+	})
+}
+
+func TestReplayCustodyAuthenticatedClaimRules(t *testing.T) {
+	ctx := context.Background()
+	t.Run("guards_and_callback", func(t *testing.T) {
+		custody, record, keys, frozen, _ := a1ReadCustodyFixture(t)
+		grant, err := custody.ReserveSealUse(ctx, frozen)
+		replayRequireOK(t, err)
+		pub, err := custody.PublishSealedSynthetic(ctx, frozen, grant)
+		replayRequireOK(t, err)
+		_, created, err := custody.EstablishSyntheticClaim(ctx, frozen, pub)
+		if err != nil || !created {
+			t.Fatalf("establish: %t %v", created, err)
+		}
+		called := false
+		callback := func(AuthenticatedClaimMeta, []byte) error { called = true; return nil }
+		replayRequireErr(t, custody.WithAuthenticatedClaim(ctx, record.claim, keys, nil), errClaimStoreUnavailable)
+		replayRequireErr(t, custody.WithAuthenticatedClaim(ctx, ClaimID{}, keys, callback), errClaimStoreUnavailable)
+		replayRequireErr(t, custody.WithAuthenticatedClaim(ctx, record.claim, PrivateReplayKeys{}, callback), errClaimStoreUnavailable)
+		if called {
+			t.Fatal("invalid caller reached callback")
+		}
+		err = custody.WithAuthenticatedClaim(ctx, record.claim, keys, func(AuthenticatedClaimMeta, []byte) error { return errors.New("callback failure") })
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+	})
+	t.Run("progress_codec_refused_by_synthetic_reader", func(t *testing.T) {
+		f := progressFixture(t)
+		f.establish(FixturePendingBeforeAssignment)
+		legacy, err := OpenPrivateReplayCustody(ctx, f.root)
+		replayRequireOK(t, err)
+		defer legacy.Close()
+		called := false
+		err = legacy.WithAuthenticatedClaim(ctx, f.base.claim, f.keys, func(AuthenticatedClaimMeta, []byte) error { called = true; return nil })
+		replayRequireErr(t, err, errClaimStoreUnsupported)
+		if called {
+			t.Fatal("progress claim reached synthetic callback")
+		}
+	})
+}
+
+func TestReplayCustodyEstablishClaimAssociationRules(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		mutate func(d *replayClaimDescriptor)
+	}{
+		{"scope", func(d *replayClaimDescriptor) { d.scope = 2 }}, {"ref", func(d *replayClaimDescriptor) { d.ref = replayObjectRef([32]byte{9}) }}, {"binding_id", func(d *replayClaimDescriptor) { d.bindingKeyID = "Other-Binding" }},
+		{"envelope_id", func(d *replayClaimDescriptor) { d.envelopeKeyID = "Other-Envelope" }}, {"intent_mac", func(d *replayClaimDescriptor) { d.intentMAC[0] ^= 1 }}, {"context_mac", func(d *replayClaimDescriptor) { d.contextMAC[0] ^= 1 }},
+		{"binding_fp", func(d *replayClaimDescriptor) { d.bindingKeyFP[0] ^= 1 }}, {"envelope_fp", func(d *replayClaimDescriptor) { d.envelopeKeyFP[0] ^= 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			custody, record, keys, frozen, _ := a1ReadCustodyFixture(t)
+			grant, err := custody.ReserveSealUse(ctx, frozen)
+			replayRequireOK(t, err)
+			pub, err := custody.PublishSealedSynthetic(ctx, frozen, grant)
+			replayRequireOK(t, err)
+			bad := pub
+			if tc.name == "ref" {
+				other, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, frozen.plaintext)
+				replayRequireOK(t, err)
+				grant2, err := custody.ReserveSealUse(ctx, other)
+				replayRequireOK(t, err)
+				pub2, err := custody.PublishSealedSynthetic(ctx, other, grant2)
+				replayRequireOK(t, err)
+				bad = pub2
+			} else {
+				tc.mutate(&bad.descriptor)
+			}
+			_, created, err := custody.EstablishSyntheticClaim(ctx, frozen, bad)
+			replayRequireErr(t, err, errClaimStoreUnavailable)
+			if created {
+				t.Fatal("mismatched publication was stored")
+			}
+			lookup, err := custody.LoadSyntheticClaim(ctx, record.claim)
+			if err != nil || lookup.Found() {
+				t.Fatalf("mismatched publication stored claim: found=%t error=%v", lookup.Found(), err)
+			}
+		})
+	}
+}
+
+func TestReplayCustodyCloseRules(t *testing.T) {
+	var nilCustody *PrivateReplayCustody
+	replayRequireOK(t, nilCustody.Close())
+	root := fixtureReplayRoot(t)
+	custody, err := OpenPrivateReplayCustody(context.Background(), root)
+	replayRequireOK(t, err)
+	replayRequireOK(t, custody.Close())
+	replayRequireOK(t, custody.Close())
+	_, err = custody.LoadSyntheticClaim(context.Background(), ClaimID{})
+	replayRequireErr(t, err, errClaimStoreUnavailable)
+	for _, field := range []string{"parent", "objects", "root"} {
+		root := fixtureReplayRoot(t)
+		custody, err := OpenPrivateReplayCustody(context.Background(), root)
+		replayRequireOK(t, err)
+		switch field {
+		case "parent":
+			custody.parentFD = -1
+		case "objects":
+			custody.objectsFD = -1
+		case "root":
+			custody.rootFD = -1
+		}
+		replayRequireErr(t, custody.Close(), errClaimStoreUnavailable)
+	}
+}
+
+func TestReplayCustodyVerifyPayloadAndLengthRules(t *testing.T) {
+	record, _ := syntheticReplayRecordFixture(t)
+	keys := fixtureReplayKeys(t, 85)
+	frozen, sealed, descriptor := unclaimedReplaySealedFixture(t, record, keys)
+	plain := append([]byte(nil), frozen.plaintext...)
+	at := bytes.Index(plain, record.claim.caller.ref.value)
+	if at < 0 {
+		t.Fatal("caller bytes missing")
+	}
+	copy(plain[at:], bytes.Repeat([]byte{0x44}, 32))
+	block, err := aes.NewCipher(keys.envelope[:])
+	replayRequireOK(t, err)
+	gcm, err := cipher.NewGCMWithRandomNonce(block)
+	replayRequireOK(t, err)
+	changed := append(append([]byte(nil), frozen.header...), gcm.Seal(nil, nil, plain, frozen.aad)...)
+	desc := descriptor
+	desc.size, desc.fileSHA = int64(len(changed)), sha256.Sum256(changed)
+	_, err = verifyReplayFileBytes(changed, record.claim, record.plan, keys, desc)
+	replayRequireErr(t, err, errReplayFormat)
+	fields, _, err := parsePrivateReplayHeader(sealed)
+	replayRequireOK(t, err)
+	build := func(pl, cl uint32, pad int) []byte {
+		copied := append([]replayField(nil), fields...)
+		copied[12].value = replayU32(pl)
+		copied[13].value = replayU32(cl)
+		body, err := encodeReplayObject(copied)
+		replayRequireOK(t, err)
+		header := binary.BigEndian.AppendUint16([]byte("ESRSENV1"), 1)
+		header = binary.BigEndian.AppendUint32(header, uint32(14+len(body)))
+		file := append(append(header, body...), make([]byte, pad)...)
+		d := descriptor
+		d.size, d.fileSHA = int64(len(file)), sha256.Sum256(file)
+		_, err = verifyReplayFileBytes(file, record.claim, record.plan, keys, d)
+		replayRequireErr(t, err, errReplayFormat)
+		return file
+	}
+	pl := uint32(replayPayloadLimit + 1)
+	build(pl, pl+28, int(pl+28))
+	build(0, 28, 28)
+}

@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -155,6 +157,10 @@ func TestValidateRejectsMissingAuthorizationOutputID(t *testing.T) {
 	if err := record.Validate(); err == nil || !strings.Contains(err.Error(), "output_id") {
 		t.Fatalf("expected missing output_id error, got %v", err)
 	}
+	record.Claims.Admission.Authorization.Derivation.OutputID = "   "
+	if err := record.Validate(); err == nil || !strings.Contains(err.Error(), "output_id") {
+		t.Fatalf("expected whitespace-only output_id error, got %v", err)
+	}
 }
 
 func TestDeriveArtifactDigestUsesPackageIdentityOnly(t *testing.T) {
@@ -285,6 +291,18 @@ func TestValidateRefusesARetiredSchemaV1Record(t *testing.T) {
 			t.Fatalf("schema_version %q: expected the plain version refusal, got %v", other, err)
 		}
 	}
+	record.Claims.SchemaVersion = " v1 "
+	if err := record.Claims.Validate(); !errors.Is(err, ErrRetiredClaimsSchema) {
+		t.Fatalf("a padded schema v1 record must be refused as retired, got %v", err)
+	}
+	record.Claims.SchemaVersion = " v1 "
+	if _, err := record.Claims.CanonicalBytes(); !errors.Is(err, ErrRetiredClaimsSchema) {
+		t.Fatalf("CanonicalBytes must refuse a retired record, got %v", err)
+	}
+	record.Claims.SchemaVersion = " v2 "
+	if err := record.Claims.Validate(); err != nil {
+		t.Fatalf("a padded schema v2 version must validate: %v", err)
+	}
 }
 
 func TestValidateRequiresTheIdentityPublisherToBeTheInvoker(t *testing.T) {
@@ -349,5 +367,306 @@ func TestPackageIdentityKeepsPayloadAndArtifactDigestDistinct(t *testing.T) {
 	}
 	if identity.ArtifactDigest == identity.PayloadDigest {
 		t.Fatalf("artifact_digest and payload_digest must not collapse into %q", identity.ArtifactDigest)
+	}
+}
+
+func requireNoError(t *testing.T, err error, context string) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("%s: %v", context, err)
+	}
+}
+
+func requireError(t *testing.T, err error, want, context string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("%s: got %v, want error containing %q", context, err, want)
+	}
+}
+
+func signedMountTargetsTestRecord(t *testing.T) (ArtifactEvidence, ed25519.PublicKey) {
+	t.Helper()
+	publicKey, privateKey, err := ed25519.GenerateKey(nil)
+	requireNoError(t, err, "generate key")
+	record := mountTargetsTestRecord(t, nil)
+	canonical, err := record.CanonicalBytes()
+	requireNoError(t, err, "canonicalize record")
+	record.Seal = NewSeal(canonical, "ags-artifact-signer", "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(privateKey, canonical)))
+	return record, publicKey
+}
+
+func TestArtifactEvidenceValidateRequiresEverySealField(t *testing.T) {
+	record, _ := signedMountTargetsTestRecord(t)
+	requireNoError(t, record.Validate(), "fixture")
+	for _, field := range []struct {
+		name string
+		set  func(*Seal, string)
+	}{
+		{"algorithm", func(s *Seal, value string) { s.Algorithm = value }},
+		{"key_id", func(s *Seal, value string) { s.KeyID = value }},
+		{"content_digest", func(s *Seal, value string) { s.ContentDigest = value }},
+		{"signature", func(s *Seal, value string) { s.Signature = value }},
+	} {
+		for _, value := range []string{"", "   "} {
+			candidate := record
+			field.set(&candidate.Seal, value)
+			requireError(t, candidate.Validate(), "seal."+field.name+" is required", field.name+" "+strconv.Quote(value))
+		}
+	}
+	for _, digest := range []string{
+		strings.Repeat("a", 64),
+		"not-a-digest",
+		"sha256:" + strings.Repeat("a", 62),
+		"sha256:" + strings.Repeat("a", 66),
+		"sha256:" + strings.Repeat("g", 64),
+	} {
+		candidate := record
+		candidate.Seal.ContentDigest = digest
+		requireError(t, candidate.Validate(), "seal.content_digest", digest)
+	}
+}
+
+func TestNewSealAndVerifyNormalizeSurroundingSpace(t *testing.T) {
+	record, publicKey := signedMountTargetsTestRecord(t)
+	canonical, err := record.CanonicalBytes()
+	requireNoError(t, err, "canonicalize record")
+	if record.Seal.ContentDigest != ContentDigest(canonical) {
+		t.Fatalf("seal digest = %q, want %q", record.Seal.ContentDigest, ContentDigest(canonical))
+	}
+	seal := NewSeal(canonical, "  ags-artifact-signer\n", "\t ed25519 ", "  "+record.Seal.Signature+"  ")
+	if seal.KeyID != "ags-artifact-signer" || seal.Algorithm != "ed25519" || seal.Signature != record.Seal.Signature || seal.ContentDigest != record.Seal.ContentDigest {
+		t.Fatalf("NewSeal did not trim and digest its inputs: %+v", seal)
+	}
+	padded := record
+	padded.Seal = Seal{Algorithm: "  ed25519 ", KeyID: " ags-artifact-signer ", ContentDigest: " " + record.Seal.ContentDigest + "\n", Signature: "  " + record.Seal.Signature + " "}
+	requireNoError(t, padded.Validate(), "padded seal fields")
+	requireNoError(t, Verify(padded, "ags-artifact-signer\n", "ed25519 ", publicKey), "padded seal verify")
+}
+
+func TestVerifyRefusesMismatchedSealAndInvalidClaims(t *testing.T) {
+	record, publicKey := signedMountTargetsTestRecord(t)
+	requireNoError(t, Verify(record, "ags-artifact-signer", "ed25519", publicKey), "fixture")
+	for _, test := range []struct {
+		name, keyID, algorithm string
+		mutate                 func(*ArtifactEvidence)
+	}{
+		{"wrong key id", "other-signer", "ed25519", nil},
+		{"wrong algorithm", "ags-artifact-signer", "rsa", nil},
+		{"wrong content digest", "ags-artifact-signer", "ed25519", func(e *ArtifactEvidence) { e.Seal.ContentDigest = ContentDigest([]byte("other bytes")) }},
+		{"malformed signature", "ags-artifact-signer", "ed25519", func(e *ArtifactEvidence) { e.Seal.Signature = "not base64!" }},
+		{"wrong signature", "ags-artifact-signer", "ed25519", func(e *ArtifactEvidence) {
+			e.Seal.Signature = base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+		}},
+	} {
+		candidate := record
+		if test.mutate != nil {
+			test.mutate(&candidate)
+		}
+		if err := Verify(candidate, test.keyID, test.algorithm, publicKey); err == nil {
+			t.Fatalf("%s: Verify accepted the evidence", test.name)
+		}
+	}
+	invalidClaims := record
+	invalidClaims.Claims.SchemaVersion = "v1"
+	if err := Verify(invalidClaims, "ags-artifact-signer", "ed25519", publicKey); !errors.Is(err, ErrRetiredClaimsSchema) {
+		t.Fatalf("invalid claims: expected ErrRetiredClaimsSchema, got %v", err)
+	}
+}
+
+func TestValidateRejectsMalformedDigestsAndRequiredFields(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		set  func(*Claims)
+	}{
+		{"derivation_spec_digest", func(c *Claims) { c.Admission.Authorization.Derivation.DerivationSpecDigest = "sha256:short" }},
+		{"build_log_digest", func(c *Claims) { c.Package.Publication.BuildLogDigest = "not-a-digest" }},
+	} {
+		record := mountTargetsTestRecord(t, nil)
+		test.set(&record.Claims)
+		if err := record.Claims.Validate(); err == nil {
+			t.Fatalf("%s: malformed digest accepted", test.name)
+		}
+	}
+	for _, test := range []struct {
+		field, value string
+		set          func(*Claims, string)
+	}{
+		{"claims.package.publication.builder_service", "", func(c *Claims, v string) { c.Package.Publication.BuilderService = v }},
+		{"claims.package.publication.builder_service", "   ", func(c *Claims, v string) { c.Package.Publication.BuilderService = v }},
+		{"claims.package.publication.invoker.service", "", func(c *Claims, v string) { c.Package.Publication.Invoker.Service = v }},
+		{"claims.package.publication.invoker.service", "   ", func(c *Claims, v string) { c.Package.Publication.Invoker.Service = v }},
+	} {
+		record := mountTargetsTestRecord(t, nil)
+		test.set(&record.Claims, test.value)
+		requireError(t, record.Claims.Validate(), test.field, "missing "+test.field+" "+strconv.Quote(test.value))
+	}
+}
+
+func TestClaimsValidateAcceptsOnlyEmptyOrDockerTargetPlatform(t *testing.T) {
+	for _, test := range []struct {
+		value string
+		valid bool
+	}{
+		{"", true}, {"docker", true}, {" docker ", true},
+		{"kubernetes", false}, {"Docker", false}, {"docker2", false},
+	} {
+		record := mountTargetsTestRecord(t, nil)
+		record.Claims.Admission.Execution.Workload.TargetPlatform = test.value
+		err := record.Claims.Validate()
+		if test.valid && err != nil {
+			t.Fatalf("target_platform %q: expected valid, got %v", test.value, err)
+		}
+		if !test.valid {
+			requireError(t, err, "target_platform", "target_platform "+strconv.Quote(test.value))
+		}
+	}
+}
+
+func TestCanonicalBytesTrimsAndNormalizesPaddedClaims(t *testing.T) {
+	clean := mountTargetsTestRecord(t, []string{"/execution/mounts/a"})
+	want, err := clean.CanonicalBytes()
+	requireNoError(t, err, "canonicalize clean record")
+	padded := mountTargetsTestRecord(t, []string{" /execution/mounts/a "})
+	claims := &padded.Claims
+	claims.SchemaVersion = "  " + Version + "  "
+	claims.Package.Identity.ArtifactDigest = " " + claims.Package.Identity.ArtifactDigest + " "
+	claims.Package.Identity.PayloadDigest = " " + claims.Package.Identity.PayloadDigest + "\n"
+	claims.Package.Identity.ArtifactType = " " + claims.Package.Identity.ArtifactType + " "
+	claims.Package.Identity.IntentDigest = " " + claims.Package.Identity.IntentDigest + "\t"
+	claims.Package.Identity.PublisherPrincipal = " " + claims.Package.Identity.PublisherPrincipal + " "
+	claims.Package.Publication.BuilderService = " " + claims.Package.Publication.BuilderService + " "
+	claims.Package.Publication.Invoker.Service = "\t" + claims.Package.Publication.Invoker.Service + " "
+	claims.Package.Publication.Invoker.Principal = claims.Package.Publication.Invoker.Principal + "\n"
+	claims.Package.Publication.BuildLogDigest = " " + claims.Package.Publication.BuildLogDigest + " "
+	claims.Package.Publication.PolicyDecisions = []PolicyDecision{{Rule: " allow ", Result: " applied "}}
+	claims.Admission.Authorization.Derivation.DerivationSpecDigest = " " + claims.Admission.Authorization.Derivation.DerivationSpecDigest + " "
+	claims.Admission.Authorization.Derivation.OutputID = "  " + claims.Admission.Authorization.Derivation.OutputID + " "
+	claims.Admission.Execution.Workload.TargetPlatform = " " + claims.Admission.Execution.Workload.TargetPlatform + " "
+	got, err := padded.CanonicalBytes()
+	requireNoError(t, err, "padded record must validate")
+	if string(got) != string(want) {
+		t.Fatalf("padded record canonical bytes differ:\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestCanonicalBytesCarriesRuntimeFactsAndOmitsEmptyTargetPlatform(t *testing.T) {
+	record := mountTargetsTestRecord(t, nil)
+	record.Claims.Admission.Execution.Runtime.EnvironmentVariables = []string{" B ", "A"}
+	record.Claims.Admission.Execution.Workload.TargetPlatform = "docker"
+	record.Claims.Admission.Execution.Access.NetworkAccess = true
+	canonical, err := record.CanonicalBytes()
+	requireNoError(t, err, "canonicalize record")
+	for _, want := range []string{`"environment_variables":["A","B"]`, `"target_platform":"docker"`, `"network_access":true`} {
+		if !strings.Contains(string(canonical), want) {
+			t.Fatalf("canonical bytes lack %s: %s", want, canonical)
+		}
+	}
+
+	record = mountTargetsTestRecord(t, nil)
+	record.Claims.Admission.Execution.Workload.TargetPlatform = ""
+	record.Claims.Admission.Execution.Access.NetworkAccess = false
+	canonical, err = record.CanonicalBytes()
+	requireNoError(t, err, "canonicalize record without target platform")
+	if strings.Contains(string(canonical), `"target_platform"`) {
+		t.Fatalf("an empty target_platform must be omitted from canonical bytes: %s", canonical)
+	}
+	if !strings.Contains(string(canonical), `"network_access":false`) {
+		t.Fatalf("canonical bytes lack network_access false: %s", canonical)
+	}
+}
+
+func TestCanonicalBytesNormalizesPolicyDecisions(t *testing.T) {
+	empty := mountTargetsTestRecord(t, nil)
+	empty.Claims.Package.Publication.PolicyDecisions = nil
+	canonical, err := empty.CanonicalBytes()
+	requireNoError(t, err, "canonicalize record without policy decisions")
+	if !strings.Contains(string(canonical), `"policy_decisions":[]`) {
+		t.Fatalf("a record without policy decisions must encode an empty array: %s", canonical)
+	}
+	for _, test := range []struct {
+		name      string
+		decisions []PolicyDecision
+		order     []string
+	}{
+		{"rules by trimmed rule", []PolicyDecision{{Rule: "a", Result: "allow"}, {Rule: " z", Result: "allow"}}, []string{`"rule":"a"`, `"rule":"z"`}},
+		{"rules by trimmed rule reversed", []PolicyDecision{{Rule: " z", Result: "allow"}, {Rule: "a", Result: "allow"}}, []string{`"rule":"a"`, `"rule":"z"`}},
+		{"same rule by trimmed result", []PolicyDecision{{Rule: "r", Result: " z"}, {Rule: "r", Result: "a"}}, []string{`"result":"a"`, `"result":"z"`}},
+	} {
+		record := mountTargetsTestRecord(t, nil)
+		record.Claims.Package.Publication.PolicyDecisions = test.decisions
+		canonical, err := record.CanonicalBytes()
+		requireNoError(t, err, test.name)
+		text, last := string(canonical), -1
+		for _, want := range test.order {
+			at := strings.Index(text, want)
+			if at <= last {
+				t.Fatalf("%s: canonical bytes do not order policy decisions as %q: %s", test.name, test.order, text)
+			}
+			last = at
+		}
+	}
+}
+
+func TestCanonicalBytesDoesNotModifyInputSlices(t *testing.T) {
+	mounts := []string{"/mnt/b", "/mnt/a"}
+	decisions := []PolicyDecision{{Rule: "z", Result: "allow"}, {Rule: "a", Result: "deny"}}
+	env, capabilities := []string{"B", " A "}, []string{"b", "a"}
+	record := mountTargetsTestRecord(t, mounts)
+	record.Claims.Package.Publication.PolicyDecisions = decisions
+	record.Claims.Admission.Execution.Runtime.EnvironmentVariables = env
+	record.Claims.Admission.Execution.Runtime.RequiredCapabilities = capabilities
+	wantMounts := append([]string(nil), mounts...)
+	wantDecisions := append([]PolicyDecision(nil), decisions...)
+	wantEnv := append([]string(nil), env...)
+	wantCapabilities := append([]string(nil), capabilities...)
+	_, err := record.CanonicalBytes()
+	requireNoError(t, err, "canonicalize record")
+	if !slices.Equal(record.Claims.Admission.Execution.Runtime.MountTargets, wantMounts) ||
+		!slices.Equal(record.Claims.Package.Publication.PolicyDecisions, wantDecisions) ||
+		!slices.Equal(record.Claims.Admission.Execution.Runtime.EnvironmentVariables, wantEnv) ||
+		!slices.Equal(record.Claims.Admission.Execution.Runtime.RequiredCapabilities, wantCapabilities) {
+		t.Fatalf("CanonicalBytes modified its input slices")
+	}
+}
+
+func TestArtifactIdentityValidatesAndTrimsItsInputs(t *testing.T) {
+	payloadDigest := "sha256:" + strings.Repeat("a", 64)
+	intentDigest := "sha256:" + strings.Repeat("b", 64)
+	artifactType, publisher := "static-script", "spiffe://execution.internal/user/alice"
+	want, err := DeriveArtifactDigest(payloadDigest, artifactType, intentDigest, publisher)
+	requireNoError(t, err, "derive artifact digest")
+	for _, test := range []struct {
+		name, payload, artifactType, intent, publisher, wantErr string
+	}{
+		{"invalid payload digest", "not-a-digest", artifactType, intentDigest, publisher, "payload_digest"},
+		{"empty artifact type", payloadDigest, "", intentDigest, publisher, "artifact_type"},
+		{"whitespace artifact type", payloadDigest, "   ", intentDigest, publisher, "artifact_type"},
+		{"invalid intent digest", payloadDigest, artifactType, "not-a-digest", publisher, "intent_digest"},
+	} {
+		got, err := DeriveArtifactDigest(test.payload, test.artifactType, test.intent, test.publisher)
+		if err == nil || got != "" {
+			t.Fatalf("%s: got %q %v, want an error", test.name, got, err)
+		}
+		requireError(t, err, test.wantErr, test.name)
+	}
+	for _, test := range []struct {
+		name, payload, artifactType, intent, publisher string
+	}{
+		{"payload", " " + payloadDigest + " ", artifactType, intentDigest, publisher},
+		{"artifact type", payloadDigest, " " + artifactType + " ", intentDigest, publisher},
+		{"intent", payloadDigest, artifactType, " " + intentDigest + "\t", publisher},
+	} {
+		got, err := DeriveArtifactDigest(test.payload, test.artifactType, test.intent, test.publisher)
+		if err != nil || got != want {
+			t.Fatalf("padded %s: got %q %v, want %q", test.name, got, err, want)
+		}
+	}
+	if identity, err := NewArtifactIdentity("not-a-digest", artifactType, intentDigest, publisher); err == nil || identity != (ArtifactIdentity{}) {
+		t.Fatalf("invalid payload digest: got %+v %v, want zero identity and an error", identity, err)
+	}
+	identity, err := NewArtifactIdentity(" "+payloadDigest+" ", " "+artifactType+" ", " "+intentDigest+" ", "\t"+publisher+"\n")
+	requireNoError(t, err, "new artifact identity with padded inputs")
+	if identity.ArtifactDigest != want || identity.PayloadDigest != payloadDigest || identity.ArtifactType != artifactType || identity.IntentDigest != intentDigest || identity.PublisherPrincipal != publisher {
+		t.Fatalf("NewArtifactIdentity did not trim and derive its fields: %+v", identity)
 	}
 }
