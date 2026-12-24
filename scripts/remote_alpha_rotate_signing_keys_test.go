@@ -1955,8 +1955,18 @@ func TestSigningKeyRotationRefuses(t *testing.T) {
 		{"the store's file has no keys", func(t *testing.T, h *rotationHost) {
 			h.editStore("egs", func(d map[string]any) { d["signing_keys"] = []any{} })
 		}, "signing_keys is not a list of keys", false, false},
+		{"the group can write the store's file", func(t *testing.T, h *rotationHost) {
+			if err := os.Chmod(h.path(rotationStorePaths["ags"]), 0o664); err != nil {
+				t.Fatal(err)
+			}
+		}, "secret-store/ags.json is not a file root owns with one link that neither its group nor others can write", false, false},
 		{"others can write the store's file", func(t *testing.T, h *rotationHost) {
-			if err := os.Chmod(h.path(rotationStorePaths["ags"]), 0o666); err != nil {
+			if err := os.Chmod(h.path(rotationStorePaths["ags"]), 0o646); err != nil {
+				t.Fatal(err)
+			}
+		}, "secret-store/ags.json is not a file root owns with one link that neither its group nor others can write", false, false},
+		{"the store's file has a second name", func(t *testing.T, h *rotationHost) {
+			if err := os.Link(h.path(rotationStorePaths["ags"]), h.path("var/backups/ags.json")); err != nil {
 				t.Fatal(err)
 			}
 		}, "secret-store/ags.json is not a file root owns with one link that neither its group nor others can write", false, false},
@@ -2594,6 +2604,11 @@ func TestSigningKeyRotationKeepsOwnersAndGroupsAsRoot(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, "ags.json is not root:ags 0640"},
+		{"a store's file another uid owns", func(t *testing.T, h *rotationHost) {
+			if err := os.Chown(h.path(rotationStorePaths["ags"]), 1, 0); err != nil {
+				t.Fatal(err)
+			}
+		}, "secret-store/ags.json is not a file root owns with one link"},
 		{"an index another uid owns", func(t *testing.T, h *rotationHost) {
 			if err := os.Chown(h.path(rotationIndex), 1, gids["ars"]); err != nil {
 				t.Fatal(err)
