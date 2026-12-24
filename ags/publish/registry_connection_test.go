@@ -115,7 +115,8 @@ func newRegistryClient(t *testing.T, address string) *dependencyClient {
 }
 
 // fullListener returns the address of a socket that listens and whose queue is
-// full, so the system answers no further connection.
+// full, so the system answers no further connection. It skips the test on a
+// system whose queue does not fill up.
 func fullListener(t *testing.T) string {
 	t.Helper()
 	socket, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
@@ -142,6 +143,6 @@ func fullListener(t *testing.T) string {
 		}
 		t.Cleanup(func() { _ = connection.Close() })
 	}
-	t.Fatal("the queue of the socket does not fill up")
+	t.Skip("this system's queue for a listening socket does not fill up")
 	return ""
 }

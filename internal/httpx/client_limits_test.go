@@ -139,12 +139,12 @@ func clientLimitProblems(name, source string) (problems, made []string, err erro
 			}
 			for _, field := range clientLimits[literal] {
 				if !slices.Contains(set, field) {
-					problems = append(problems, fmt.Sprintf("%s:%d: this %s sets no %s, so nothing limits a connection that it makes", name, files.Position(node.Pos()).Line, literal, field))
+					problems = append(problems, fmt.Sprintf("%s:%d: this %s sets no %s, so nothing limits a connection that it makes", name, files.PositionFor(node.Pos(), false).Line, literal, field))
 				}
 			}
 		case *ast.SelectorExpr:
 			if named := typeName(node); named != "" && !good[node] {
-				problems = append(problems, fmt.Sprintf("%s:%d: make a %s as a literal that sets %s", name, files.Position(node.Pos()).Line, named, strings.Join(clientLimits[named], " and ")))
+				problems = append(problems, fmt.Sprintf("%s:%d: make a %s as a literal that sets %s", name, files.PositionFor(node.Pos(), false).Line, named, strings.Join(clientLimits[named], " and ")))
 			}
 		}
 		return true
