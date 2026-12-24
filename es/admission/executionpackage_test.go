@@ -2,6 +2,7 @@ package admission
 
 import (
 	"bytes"
+	"context"
 	"log"
 	"net/http"
 	"os"
@@ -32,6 +33,7 @@ func TestTrustMaterializationCauseUsesFixedPublicError(t *testing.T) {
 	})
 
 	_, publicErr := materializeExecutionInputs(
+		context.Background(),
 		custody,
 		resolvedRunProjection{layout: layout},
 		resolvedExecutionMaterial{
@@ -76,14 +78,14 @@ func (s *Service) stageExecutionInputs(locator executionLocator, payloadBytes []
 		return stagedExecutionInputs{}, err
 	}
 	defer func() { _ = custody.close() }()
-	stage, publicErr := materializeExecutionInputs(custody, run, resolvedExecutionMaterial{
+	stage, publicErr := materializeExecutionInputs(context.Background(), custody, run, resolvedExecutionMaterial{
 		payloadBytes:        append([]byte(nil), payloadBytes...),
 		runtimeSupportBytes: runtimeSupportBytes,
 	})
 	if publicErr != nil {
 		return stagedExecutionInputs{}, publicErr
 	}
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 		return stagedExecutionInputs{}, err
 	}
 	return stage, nil
@@ -364,16 +366,16 @@ func TestMaterializeExecutionInputsReportsFixedStageFailures(t *testing.T) {
 	if err := custody.close(); err != nil {
 		t.Fatal(err)
 	}
-	_, publicErr := materializeExecutionInputs(custody, resolvedRunProjection{layout: layout}, material)
+	_, publicErr := materializeExecutionInputs(t.Context(), custody, resolvedRunProjection{layout: layout}, material)
 	assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage artifact payload failed")
 	custody, layout = newCustody(t)
 	if err := custody.writeFile(executionRunStageDirName+"/platform/"+executionRuntimeSupportName, []byte("existing"), stableStageExecFileMode); err != nil {
 		t.Fatal(err)
 	}
-	_, publicErr = materializeExecutionInputs(custody, resolvedRunProjection{layout: layout}, material)
+	_, publicErr = materializeExecutionInputs(t.Context(), custody, resolvedRunProjection{layout: layout}, material)
 	assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage artifact payload failed")
 	custody, layout = newCustody(t)
 	run := resolvedRunProjection{layout: layout, mounts: []resolvedMountPlan{{targetPath: "/execution/mounts/config", readOnly: true}}}
-	_, publicErr = materializeExecutionInputs(custody, run, material)
+	_, publicErr = materializeExecutionInputs(t.Context(), custody, run, material)
 	assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "runtime mount material did not match the resolved plan")
 }

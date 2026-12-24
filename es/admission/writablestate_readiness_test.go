@@ -3,6 +3,7 @@ package admission
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -111,7 +112,7 @@ func TestRuntimeMountExtractionSucceedsWithOwnerOnlyMountStageRoot(t *testing.T)
 	if err := custody.ensureDirectory("contents", governedMountDirMode); err != nil {
 		t.Fatalf("create mount contents directory: %v", err)
 	}
-	if err := materializeValidatedMountEntries(custody, "contents", archive.entries); err != nil {
+	if err := materializeValidatedMountEntries(context.Background(), custody, "contents", archive.entries); err != nil {
 		t.Fatalf("materialize runtime mount archive: %v", err)
 	}
 	contentsDir := filepath.Join(layout.stageRootDir, "contents")
