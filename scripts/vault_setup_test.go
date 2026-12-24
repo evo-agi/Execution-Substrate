@@ -1791,6 +1791,9 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 				t.Fatalf("the run was not cut off there: %v", keys)
 			}
 			withNote = h.read(t, settingsFile)
+			if info, err := os.Stat(h.path(settingsFile)); err != nil || info.Mode().Perm() != 0o644 {
+				t.Errorf("the service cannot read its settings after that run: %v %v", info, err)
+			}
 			h.run(t, "check").requireFailure(t, "ags's settings: "+h.path(settingsFile)+" is missing or damaged: run configure")
 			requireAsBefore(t, made)
 		})
