@@ -2,7 +2,6 @@ package scripts_test
 
 import (
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -72,7 +71,7 @@ def state(name):
 def loaded(name):
     record = f"/fake/loaded/{name}"
     if not os.path.exists(root + record):
-        file = next((folder + name for folder in ("/etc/systemd/system/", "/usr/lib/systemd/system/") if os.path.exists(root + folder + name)), "")
+        file = "/etc/systemd/system/" + name if os.path.exists(root + "/etc/systemd/system/" + name) else ""
         program = re.search(r"^ExecStart=(\S+)", text(file), re.M) if file else None
         write(record, f"{file} {program.group(1) if program else ''}")
     return (text(record) + " ").split(" ")[:2]
@@ -106,10 +105,6 @@ def host_change(args):
                 os.makedirs(f"{root}/proc/{4242 + count}/fd")
                 for name, target in ("exe", program), ("fd/3", f"{data}/server/raft/raft.db"), ("fd/4", f"{data}/client/state.db"):
                     os.symlink(target, f"{root}/proc/{4242 + count}/{name}")
-    elif args[1:] == ("--purge", "nomad"):
-        for name in ("/fake/packages/nomad", "/usr/bin/nomad", "/usr/lib/systemd/system/nomad.service", "/etc/nomad.d/nomad.hcl", "/etc/nomad.d/nomad.env"):
-            if os.path.exists(root + name):
-                os.unlink(root + name)
     elif "nomad_release_fetch" in args[-1]:
         shutil.copy(root + "/fake/archive-nomad", args[-1].split("'")[-2] + "/nomad")
     elif args[0].endswith("unattended-upgrade"):
@@ -153,7 +148,7 @@ def host_run(*args, timeout=120, env=None, check=True):
         with silence():
             write(f"/fake/reset/{args[2]}.service", "")
         return subprocess.CompletedProcess(args, 0, "", "")
-    changes = args[0].endswith("systemctl") and args[1] != "show" or args[0].endswith("dpkg") or "nomad_release_fetch" in args[-1] \
+    changes = args[0].endswith("systemctl") and args[1] != "show" or "nomad_release_fetch" in args[-1] \
         or args[0].endswith("unattended-upgrade") and "--dry-run" not in args
     name = " ".join(args[:3])
     if changes:
@@ -209,8 +204,8 @@ def run(host_root, at, *args):
 def files(host_root):
     """The host's own files, and Nomad's folders: contents, modes and links."""
     found = {}
-    for top in ("/etc", "/usr/bin/nomad", "/usr/local", "/usr/lib", "/opt", "/var/lib/execution-substrate-update-window"):
-        for folder, folders, names in os.walk(host_root + top) if os.path.isdir(host_root + top) else [(host_root + os.path.dirname(top), [], [os.path.basename(top)])]:
+    for top in ("/etc", "/usr/local", "/opt", "/var/lib/execution-substrate-update-window"):
+        for folder, folders, names in os.walk(host_root + top):
             for name in names + folders:
                 full = os.path.join(folder, name)
                 if os.path.lexists(full) and (name in names or full.startswith((host_root + "/etc/nomad.d", host_root + "/opt"))):
@@ -242,17 +237,17 @@ before = [files(base)]
 args = [what.split(" ")[0]]
 if args == ["rollback-nomad"]:
     if what == "rollback-nomad after a kill":
-        # In the middle of the upgrade: the old program is gone, and systemd
-        # still has the old unit loaded.
+        # In the middle of the upgrade: the new program and unit are there, and
+        # systemd still has the old unit loaded.
         wanted, mode = mode, "killed"
         _, _, total = run(copy(work), 0, "upgrade-nomad")
         for number in range(1, total + 1):
             run(copy(work), number, "upgrade-nomad")
             with open(work + "/fake/stopped") as handle:
-                if handle.read() == "after /usr/bin/dpkg --purge nomad":
+                if handle.read() == "before /usr/bin/systemctl daemon-reload":
                     break
         else:
-            raise AssertionError("the upgrade never purged the package")
+            raise AssertionError("the upgrade never wrote the unit")
         mode = wanted
         shutil.rmtree(base)
         shutil.copytree(work, base, symlinks=True)
@@ -287,10 +282,8 @@ for number in range(1, total + 1):
     if checked not in (0, 1) or "host updates: " in report or "update window" not in report:
         problems.append("check does not get to its end: " + report)
     way = re.search(r"rollback-nomad (--backup-dir) (\S+)$", report, re.M)
-    if what == "take-back" and "run take-back" not in report and {name: data for name, data in files(work).items() if not name.endswith(tool.NEW)} != after:
-        problems.append("check does not say that others can still change something: " + report)
-    if way or "run-window finishes it" in report or what == "take-back":
-        advice = ["rollback-nomad", *way.groups()] if way else ["run-window"] if what != "take-back" else [what]
+    if way or "run-window finishes it" in report:
+        advice = ["rollback-nomad", *way.groups()] if way else ["run-window"]
         again, told, _ = run(work, 0, *advice)
         if again:
             problems.append(f"{advice[0]}, which check names, fails: {told}")
@@ -323,40 +316,17 @@ sys.exit(1 if wrong else 0)
 
 func TestHostUpdatesSurvivesAStopAtEveryStep(t *testing.T) {
 	t.Parallel()
-	for _, what := range []string{"upgrade-nomad", "upgrade-nomad in place", "rollback-nomad", "rollback-nomad after a kill", "run-window", "take-back"} {
+	for _, what := range []string{"upgrade-nomad", "rollback-nomad", "rollback-nomad after a kill", "run-window"} {
 		for _, mode := range []string{"killed", "failed"} {
 			t.Run(what+" "+mode, func(t *testing.T) {
 				t.Parallel()
 				h := newUpdatesHost(t)
-				if what == "upgrade-nomad in place" {
-					// The old release is where the pinned one goes, as at every later pin.
-					for _, name := range []string{"/fake/packages/nomad", "/usr/bin/nomad", "/usr/lib/systemd/system/nomad.service"} {
-						if err := os.Remove(h.path(name)); err != nil {
-							t.Fatal(err)
-						}
-					}
-					h.write("/usr/local/bin/nomad", updatesHostNomad("2.0.0"), 0o755)
-					h.write("/etc/systemd/system/nomad.service", strings.Replace(packagedNomadUnit, "/usr/bin/", "/usr/local/bin/", 1), 0o644)
-					h.nomadRuns("1235", "/usr/local/bin/nomad", "/opt/nomad/data")
-				}
-				if what == "take-back" {
-					for _, command := range []string{"upgrade-nomad", "install-window"} {
-						if output, code, _ := h.run(command); code != 0 {
-							t.Fatal(output)
-						}
-					}
-					for _, name := range []string{"/usr/local/bin", "/usr/local/bin/nomad", "/etc/nomad.d", "/etc/nomad.d/nomad.env", windowLibexec, windowLibexec + "/nomad_acl.py", "/opt/nomad"} {
-						if err := os.Chmod(h.path(name), 0o777); err != nil {
-							t.Fatal(err)
-						}
-					}
-				}
 				if what == "run-window" {
 					h.write("/fake/packages/docker.io", "29.1", 0o644)
 					h.write("/fake/apt-simulation", "Inst docker.io [29.1] (29.2 Ubuntu)\n", 0o644)
 					h.write("/fake/dry-run", "Packages that will be upgraded: docker.io\n", 0o644)
 					for i, name := range []string{"containerd", "docker", "nomad"} {
-						h.replaced(name, fmt.Sprint(10+i), replacedLibrary, "/usr/bin/"+name)
+						h.replaced(name, fmt.Sprint(10+i), replacedLibrary, map[bool]string{true: nomadProgram, false: "/usr/bin/" + name}[name == "nomad"])
 					}
 				}
 				cmd := exec.Command("python3", "-I", "-B", "-c", hostUpdatesStops, repoPath(hostUpdatesTool), h.root, what, mode)

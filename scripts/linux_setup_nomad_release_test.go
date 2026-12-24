@@ -213,7 +213,7 @@ func TestLinuxSetupInstallsNomadOnlyWhereThereIsNone(t *testing.T) {
 		{"the pinned Nomad", "2.1.1", "", nomadAMD64Digest, ""},
 		{"an older Nomad there", "2.0.0", "", nomadAMD64Digest, "Nomad v2.0.0 at ROOT/local/nomad"},
 		{"a version that only starts alike", "2.1.10", "", nomadAMD64Digest, "Nomad v2.1.10 at ROOT/local/nomad"},
-		{"the same version elsewhere", "", "2.1.1", nomadAMD64Digest, "Nomad v2.1.1 at ROOT/bin/nomad"},
+		{"the same version elsewhere", "", "2.1.1", nomadAMD64Digest, "elsewhere"},
 		{"an archive with another digest", "", "", nomadARM64Digest, "an archive"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -240,6 +240,8 @@ func TestLinuxSetupInstallsNomadOnlyWhereThereIsNone(t *testing.T) {
 			switch {
 			case test.found == "an archive":
 				want = "==> Installing Nomad 2.1.1\nnomad: the archive of Nomad 2.1.1 for amd64 does not have its pinned SHA-256 " + nomadAMD64Digest + "\n"
+			case test.found == "elsewhere":
+				want = "nomad: this host already has a Nomad at " + root + "/bin/nomad, and this script puts it at " + root + "/local/nomad only. Use a fresh host, or remove that Nomad with /etc/nomad.d and /opt/nomad, which ends every job it knows, and rerun this script.\n"
 			case test.found != "":
 				want = "nomad: this host already has " + strings.Replace(test.found, "ROOT", root, 1) + ". Move it to Nomad 2.1.1 with 'sudo scripts/remote_alpha_host_updates.sh upgrade-nomad', from a clone that root owns, and rerun this script.\n"
 			case test.installed == "":

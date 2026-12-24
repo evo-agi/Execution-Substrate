@@ -368,7 +368,8 @@ EOF
 # END nomad_release
 
 # Root runs the Nomad at NOMAD_BINARY, so only root may be able to change the
-# file, or a folder above it. upgrade-nomad has the same rule.
+# file, or a folder above it. remote_alpha_host_updates.sh refuses a host
+# where that is not so.
 nomad_binary_is_roots() {
   local path="${NOMAD_BINARY}"
   local type="f"
@@ -388,7 +389,8 @@ nomad_binary_is_roots() {
 
 # Install the pinned Nomad and its unit. A host that has another Nomad keeps
 # it and the setup stops: an upgrade needs a backup of Nomad's state, which
-# cannot go back to an older version.
+# cannot go back to an older version, and a Nomad at another place is one that
+# this script did not install.
 install_nomad_release() {
   local installed
   local work
@@ -403,7 +405,10 @@ install_nomad_release() {
     fi
     sudo install -o root -g root -m 0755 "${work}/nomad" "${NOMAD_BINARY}"
     rm -rf -- "${work}"
-  elif [[ "${installed}" != "${NOMAD_BINARY}" || "$(nomad version | head -n 1)" != "Nomad v${NOMAD_RELEASE}" ]]; then
+  elif [[ "${installed}" != "${NOMAD_BINARY}" ]]; then
+    echo "nomad: this host already has a Nomad at ${installed}, and this script puts it at ${NOMAD_BINARY} only. Use a fresh host, or remove that Nomad with /etc/nomad.d and /opt/nomad, which ends every job it knows, and rerun this script." >&2
+    return 1
+  elif [[ "$(nomad version | head -n 1)" != "Nomad v${NOMAD_RELEASE}" ]]; then
     echo "nomad: this host already has $(nomad version | head -n 1) at ${installed}. Move it to Nomad ${NOMAD_RELEASE} with 'sudo scripts/remote_alpha_host_updates.sh upgrade-nomad', from a clone that root owns, and rerun this script." >&2
     return 1
   fi

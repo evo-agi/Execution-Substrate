@@ -9387,24 +9387,22 @@ Operator interface, each `sudo scripts/remote_alpha_host_updates.sh <command>`
 from a clone that root owns:
 
 - `check` changes nothing. It prints lines that start `ok` or `attention`, and
-  exits 1 if any needs attention. It looks, in this order, at: an upgrade, a
-  rollback or a window that did not end, with the command that finishes it;
-  whether only root can change what root runs or reads here (below), and each
-  entry that is not a plain file or folder where one belongs; whether
-  containerd, Docker and Nomad run, and ES, AGS, ARS, EGS, Vault and SPIRE
-  where the host has them, whether ES is ready, and whether Nomad can place
-  ES's jobs now; whether the running Nomad keeps its state where a backup takes
-  it from, and Nomad's version, program and unit against the pinned release;
-  the window's files and timer against this version; when the daily updates and
-  the window last succeeded (3 and 8 days are too long ago), and whether apt's
-  daily updates are on; services that still run files an update replaced;
-  whether dpkg was cut off, and packages that no automatic update covers; and a
-  pending reboot. A part that it cannot look at is one more line that asks for
-  attention, and the other parts are reported all the same
+  exits 1 if any needs attention. It looks, in this order, at: each difference
+  between the host and the one layout that this tool works on (below); an
+  upgrade, a rollback or a window that did not end, with the command that
+  finishes it; whether containerd, Docker and Nomad run, and ES, AGS, ARS, EGS,
+  Vault and SPIRE where the host has them, whether ES is ready, and whether
+  Nomad can place ES's jobs now; on a host with that layout, whether the
+  running Nomad keeps its state where a backup takes it from, and Nomad's
+  version and unit against the pinned release; the window's files and timer
+  against this version; when the daily updates and the window last succeeded (3
+  and 8 days are too long ago), and whether apt's daily updates are on; services
+  that still run files an update replaced; whether dpkg was cut off, and
+  packages that no automatic update covers; and a pending reboot. A part that
+  it cannot look at is one more line that asks for attention, and the other
+  parts are reported all the same
 - `upgrade-nomad` moves Nomad to the pinned release
 - `rollback-nomad --backup-dir <dir>` puts the Nomad of one backup back
-- `take-back` makes root the only one who can change what root runs or reads
-  here, after `check` said that others can
 - `install-window` installs or refreshes the update window, and
   `remove-window` removes it
 - `run-window` is what the window runs; an operator may run it at any time
@@ -9438,33 +9436,52 @@ run left goes at the next write of that file, and a rollback clears those that
 an upgrade left. The next `upgrade-nomad` or `run-window` removes, and names,
 a backup that a killed upgrade had not finished.
 
-### Only root may change what root runs
+### The one layout
 
-Root runs Nomad and the window, so only root may be able to change
+Root runs Nomad and the window, and a rollback must be able to put back what an
+upgrade replaced. The tool gets both from one layout of the host, the one that
+`scripts/70_linux_setup.sh` makes, and handles no other:
 
-- Nomad's program and unit, those the host uses and those the pinned release
-  puts there, `/etc/nomad.d` and everything in it, Nomad's data folder with its
-  `server` and `client` state, and the folder of the backups;
-- the window's files in `/usr/local/libexec/execution-substrate`;
-- every folder and link that leads to one of them, from `/` on.
+- Nomad's program is `/usr/local/bin/nomad`. Its unit is
+  `/etc/systemd/system/nomad.service`, which starts with the setup's line
+  `# Managed by Execution Substrate scripts/70_linux_setup.sh.`, starts that
+  program, and has no drop-in and no mask. HashiCorp's apt package `nomad` is
+  not installed;
+- in `/etc/nomad.d`, `nomad.hcl` is the only entry whose name ends in `.hcl` or
+  `.json`. Other files, such as `nomad.env`, `tls/` and older copies of
+  `nomad.hcl`, may be there;
+- `/opt/nomad` holds `data` and `alloc_mounts`, and `/opt/nomad/data` only what
+  Nomad and the setup make there: `server`, `client`, `alloc`, `alloc_mounts`,
+  `checkpoint-signature` and `execution-substrate-restart-pending`. Either may
+  hold the `lost+found` of a disk;
+- `/var/backups/execution-substrate-nomad-upgrade` holds only backups of this
+  tool, named `<time>-<from>-to-<to>`;
+- all these files and folders, whatever is in `/etc/nomad.d`, in `server` and
+  `client`, in the backups and in `/opt/cni`, the files that `install-window`
+  writes, whatever else is in `/usr/local/libexec/execution-substrate`,
+  settings that an operator gave the window's units, and each folder that
+  leads to one of them, from `/` on, are real files and folders, not links or
+  special files. Each belongs to root, gives group and others no write, and
+  has no ACL. None is immutable, append-only or, for a folder, read-only, and
+  nothing is mounted on one, except on a folder that leads to them.
 
-Someone else can change one of these if it is not root's, if group or others
-may write to it, or if it has an ACL. `check` names each of them. `upgrade-nomad`
-and `run-window` refuse while that holds for Nomad's program or unit, or for
-what leads to these two, to `/etc/nomad.d`, to Nomad's data folder or to the
-backups; `install-window` for what leads to the window's folder; and the Linux
-setup for Nomad's program and what leads to it. The tool runs no Nomad that
-someone else can change, and `check` then says that its version is unknown.
+What a host lacks is no difference: Nomad may not be installed yet, and a
+rollback makes a file or a state folder that is gone.
 
-`take-back` makes each of them root's, with no write for anyone else and no
-ACL, and names each first, so that the operator can check what it holds. It
-writes a file in `/etc/nomad.d`, in Nomad's state and in the window's folder
-new, so that a handle someone opened before no longer reaches it, and leaves
-the other entries of a folder that only leads there, `/usr/local/bin` say, as
-they are. A program cannot be checked by reading it: the pinned release's comes
-from a fresh download again, and at another one `take-back` refuses, because it
-must come from where it was installed from. Nomad's state it takes back only
-while Nomad does not run.
+`upgrade-nomad`, `rollback-nomad`, `install-window` and `run-window` refuse a
+host that differs, before they stop or change anything, and the output says how.
+`check` names each difference. The upgrade looks once more when ES and Nomad are
+stopped, just before it copies. The tool changes no such host itself; what to do
+depends on the difference:
+
+- a link, a mount, an entry that does not belong there, a mask, a drop-in or an
+  attribute: undo it as the line says;
+- something that another account can change: look at what it holds, and make it
+  root's alone. That does not undo what the account did before. If you do not
+  trust every account that could change it, set the host up again;
+- HashiCorp's package, or a Nomad that someone installed by hand: set the host
+  up again. The setup, too, stops on a host with a Nomad elsewhere than at
+  `/usr/local/bin/nomad`.
 
 ### Nomad's release
 
@@ -9473,25 +9490,17 @@ version, the SHA-256 of HashiCorp's archive for amd64 and arm64, the program
 `/usr/local/bin/nomad` and the unit `/etc/systemd/system/nomad.service`. It is
 the release CI runs ES against, and a test holds it to `.github/workflows/go.yml`.
 The setup installs it on a host without Nomad, and stops on a host with
-another one. It does not install HashiCorp's apt package, because that package
-has no version in this repository, restarts Nomad whenever apt upgrades it, and
-gives `/etc/nomad.d` to another account each time
+another one: an older one at the same place must be moved by `upgrade-nomad`. It
+does not install HashiCorp's apt package, because that package has no version in
+this repository, restarts Nomad whenever apt upgrades it, and gives
+`/etc/nomad.d` to another account each time
 ([configuration.md](configuration.md#nomad-requirements)).
 
 `upgrade-nomad` refuses, before it changes anything, when
 
+- the host has another layout (the section above), or no Nomad;
 - Nomad or Docker is stopped, ES runs but is not ready, or a run is in progress;
 - Nomad is newer than the pinned release, or an earlier upgrade was cut off;
-- the host does not have the shape that a rollback puts back: `/etc/nomad.d` or
-  Nomad's `server` or `client` state holds something other than files and
-  folders, something else is where one of their folders belongs, or root cannot
-  replace one of them or Nomad's program or unit, because it is a mount point or
-  immutable;
-- someone other than root can change what leads to Nomad or its program (the
-  section above), or another program, which `nomad.service` does not start, is
-  at `/usr/local/bin/nomad`;
-- the host's Nomad is HashiCorp's package, and apt or dpkg is at work or was cut
-  off. The upgrade keeps those two out until it ends;
 - the Nomad that is there does not pass the proof of step 4, since a failure
   after the upgrade would then say nothing about the upgrade.
 
@@ -9500,23 +9509,13 @@ to. It then
 
 1. downloads the archive, checks it, and lets the new Nomad validate
    `/etc/nomad.d`;
-2. stops ES and Nomad and copies the program, the unit, `/etc/nomad.d` and
-   Nomad's `server` and `client` state to
+2. stops ES and Nomad and copies the program, the unit, `nomad.hcl` and Nomad's
+   `server` and `client` state to
    `/var/backups/execution-substrate-nomad-upgrade/<time>-<from>-to-<to>`,
-   which only root can open, because it holds Nomad's keys and tokens. A backup
-   holds files and folders only: where the host has a link for the program or
-   the unit, it holds the file the link leads to, and any other entry ends the
-   upgrade here, before it changes Nomad. Once the whole copy is on the disk,
-   the upgrade writes the manifest, which has the SHA-256 of each file and makes
-   the backup complete;
-3. installs the new program and unit, purges HashiCorp's package if Nomad came
-   from it, puts back the configuration files the purge takes, and makes
-   `/etc/nomad.d`, everything in it, Nomad's data folder and its state root's,
-   as the setup does for the first three
-   ([configuration.md](configuration.md#nomad-requirements)); the output names
-   each path that someone other than root could change, so that the operator can
-   check what it holds, and it removes, and names, a link or another special
-   entry that came to `/etc/nomad.d` since step 2;
+   which only root can open, because it holds Nomad's tokens. Once the whole
+   copy is on the disk, the upgrade writes the manifest, which has the SHA-256 of
+   each file and makes the backup complete;
+3. replaces the program and the unit, and no other file;
 4. starts Nomad, and requires that the program which then runs is the one just
    installed, with its version and with its state in Nomad's data folder, that
    ES's job shapes can be placed (`nomad_acl.py placement`), that access control
@@ -9526,41 +9525,28 @@ to. It then
 If a step fails before the backup is complete, or a signal ends the command
 before it stops ES, it removes the unfinished backup and starts what it
 stopped. If anything fails after step 2, it puts the old Nomad back from the
-backup and says so. If that fails too, the output names the `rollback-nomad` command that
-repeats it, and no later upgrade starts before it has succeeded. Once the old
-Nomad runs again, it is back: if ES's jobs still cannot be placed on it, ES is
-not ready, or Nomad ends while ES starts, ES is started all the same, the
-command fails and says what is wrong, and repeating the rollback would not
-help.
+backup and says so. If that fails too, the output names the `rollback-nomad`
+command that repeats it, and no later upgrade starts before it has succeeded.
+Once the old Nomad runs again, it is back: if ES's jobs still cannot be placed
+on it, ES is not ready, or Nomad ends while ES starts, ES is started all the
+same, the command fails and says what is wrong, and repeating the rollback would
+not help.
 
 A rollback first compares the backup with its manifest, and refuses a damaged
-one before it stops anything. It also refuses then when the host does not have
-the shape that the backup goes into: as the upgrade does, and when a folder is
-where the backup has a file, or the other way round. It can be repeated as often
-as needed, also after it was cut off. It puts the old program and unit at the
-paths where the host had them: a file is there afterwards, also where a link
-was, and what the link led to stays as it is. It is complete only when the
-Nomad that runs is the old program, with the old version and with its state in
-Nomad's data folder. It restores Nomad's state as it was, since an older Nomad
-cannot read the state of a newer one, and makes a data folder that is missing.
-So it forgets every job since the upgrade, and every token: after
-a rotation (`nomad_acl_setup.sh rotate`) since then, the rollback fails its
-proof, and the output names the command that makes new tokens. Nomad's TLS
-files stay as they are on the host, because ES is pinned to them; a rollback
-brings back only one that is missing. A file that was added to `/etc/nomad.d`
-since the backup stays too. The output names it before it starts the old Nomad,
-which may not understand it: if that Nomad does not start, correct or remove
-the file and repeat the rollback. A rollback cannot ask a Nomad that hangs
-whether a run is in progress, so it refuses; stop Nomad first (`sudo systemctl
-stop nomad`), and only Docker's containers count. A Docker that does not answer
-must be restarted first. A Nomad that came from HashiCorp's package runs after
-a rollback as it did before, but dpkg no longer lists it, the package's account
-`nomad`, which this setup does not use, is gone, and its configuration and data
-folder stay root's (a rollback takes back and names what is not, as the upgrade
-does). If the host lost power while dpkg removed that package, apt and the
-daily updates refuse to work until `sudo dpkg --configure -a` has finished it;
-the rollback and `check` say so. Backups are kept until the operator removes
-them.
+one, as it refuses another layout, before it stops anything. It can be repeated
+as often as needed, also after it was cut off. It puts back Nomad's state, the
+program, the unit and `nomad.hcl`, and is complete only when the Nomad that runs
+is that program, with the old version and with its state in Nomad's data folder.
+It restores the state as it was, since an older Nomad cannot read the state of a
+newer one, and makes a data folder that is missing. So it forgets every job
+since the upgrade, and every token: after a rotation (`nomad_acl_setup.sh
+rotate`) since then, the rollback fails its proof, and the output names the
+command that makes new tokens. The rest of `/etc/nomad.d` is in no backup and
+stays as it is on the host: `nomad.env`, and the TLS files, because ES is pinned
+to them. A rollback cannot ask a Nomad that hangs whether a run is in progress,
+so it refuses; stop Nomad first (`sudo systemctl stop nomad`), and only Docker's
+containers count. A Docker that does not answer must be restarted first. Backups
+are kept until the operator removes them.
 
 ### The update window
 
@@ -9618,11 +9604,13 @@ covers and `check` compares with their repository.
 Proof surface: `scripts/remote_alpha_host_updates_test.go` runs every command
 on a stand-in host, with each refusal, a failure after each step, the rollback
 and its repetition, signals, and every file of the window byte for byte;
-`scripts/remote_alpha_host_updates_shape_test.go` does so on hosts that were
-changed by hand: links, other places, missing folders, and what others can
-change; `scripts/remote_alpha_host_updates_stops_test.go` ends each command that
-stops ES, and `take-back`, at every one of its steps, once by a kill and once by
-an error, does what `check` then says, and wants the host whole;
+`scripts/remote_alpha_host_updates_layout_test.go` changes one thing after the
+other of the layout, wants each command that relies on it to refuse the host
+untouched and `check` to name the difference, and holds the tool's own names of
+the setup's places to the setup;
+`scripts/remote_alpha_host_updates_stops_test.go` ends each command that stops
+ES at every one of its steps, once by a kill and once by an error, does what
+`check` then says, and wants the host whole;
 `scripts/linux_setup_nomad_release_test.go` runs the setup's functions.
 
 Non-claims: not a high-availability upgrade (ES is down for the minute or so an

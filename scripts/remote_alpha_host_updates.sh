@@ -4,7 +4,6 @@
 #   sudo scripts/remote_alpha_host_updates.sh check
 #   sudo scripts/remote_alpha_host_updates.sh upgrade-nomad
 #   sudo scripts/remote_alpha_host_updates.sh rollback-nomad --backup-dir <dir>
-#   sudo scripts/remote_alpha_host_updates.sh take-back
 #   sudo scripts/remote_alpha_host_updates.sh install-window
 #   sudo scripts/remote_alpha_host_updates.sh remove-window
 #   sudo scripts/remote_alpha_host_updates.sh run-window

@@ -279,20 +279,15 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSl
 # the step "Test".
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
-# Scripts package: the Nomad upgrade and its rollback keep the owner of each
-# file they move (scripts/remote_alpha_host_updates_test.go). Giving files to
-# another account needs root, so the test skips itself in the step "Test".
-skips-itself execution-substrate/scripts TestHostUpdatesTakesNomadsFilesBackAsRoot
-
-# Scripts package: the Nomad upgrade refuses, and take-back repairs, a host
-# where a folder, link or file that leads to Nomad is not root's
-# (scripts/remote_alpha_host_updates_shape_test.go). Giving them to another
+# Scripts package: the host updates refuse a host where one of Nomad's or the
+# update window's files or folders is not root's alone
+# (scripts/remote_alpha_host_updates_layout_test.go). Giving them to another
 # account needs root, so the test skips itself in the step "Test".
-skips-itself execution-substrate/scripts TestHostUpdatesTakesTheWayToNomadBackAsRoot
+skips-itself execution-substrate/scripts TestHostUpdatesRefusesAnotherOwnerAsRoot
 
-# Scripts package: the Nomad upgrade and its rollback refuse, before they stop
-# anything, a file or folder that not even root can replace
-# (scripts/remote_alpha_host_updates_shape_test.go). Making one immutable
+# Scripts package: the host updates refuse, before they stop anything, a file
+# or folder that not even root can replace
+# (scripts/remote_alpha_host_updates_layout_test.go). Making one immutable
 # needs root, so the test skips itself in the step "Test".
 skips-itself execution-substrate/scripts TestHostUpdatesRefusesAnImmutableFileAsRoot
 

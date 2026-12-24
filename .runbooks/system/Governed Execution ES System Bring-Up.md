@@ -59,7 +59,7 @@ Before treating any Linux host or VM as the repo's clean `supported` environment
 
 That helper currently:
 
-- installs the base packages used by the operator path, and the pinned Nomad release from HashiCorp's archive; on a host that already has another Nomad it stops and names `sudo scripts/remote_alpha_host_updates.sh upgrade-nomad`
+- installs the base packages used by the operator path, and the pinned Nomad release from HashiCorp's archive; on a host that already has another Nomad it stops: an older one at `/usr/local/bin/nomad` is moved by `sudo scripts/remote_alpha_host_updates.sh upgrade-nomad`, and one at another place means a fresh host
 - installs the weekly update window, so that Ubuntu's daily security updates restart nothing ES needs outside it ([Host Updates](../../.docs/system_overview/remote_supported_host_alpha.md#host-updates))
 - writes the single-node `/etc/nomad.d/nomad.hcl` used for the one-host workload-zone baseline
 - disables Nomad Docker image cleanup in that config so locally built runtime-profile images survive completed allocations for repeated supported-local client runs
