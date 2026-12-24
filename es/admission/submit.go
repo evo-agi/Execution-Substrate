@@ -261,6 +261,10 @@ func applyAgentContainer(job map[string]any, group map[string]any, task map[stri
 	// Nomad kills the run at this age even when the supervisor does not.
 	group["MaxRunDuration"] = container.maxRunDuration
 	task["KillTimeout"] = container.killTimeout
+	// Without it Docker sends the signal that the image names. Programs ignore
+	// some of those unless they ask for them, so a stop that comes before the
+	// supervisor does would be lost.
+	task["KillSignal"] = "SIGTERM"
 	task["LogConfig"] = map[string]any{"MaxFiles": 10, "MaxFileSizeMB": 10}
 
 	// The supervisor takes the place of the image's entrypoint, and the

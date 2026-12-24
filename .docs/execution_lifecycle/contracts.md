@@ -1373,6 +1373,8 @@ Container. ES submits the run with:
 - a Nomad kill timeout of 30 seconds, so that a run that is told to stop has
   time to finish its result and the supervisor has time to hand it back
   (section 9);
+- `SIGTERM` as the signal with which Nomad stops the run, whatever signal the
+  image names (section 9);
 - a constraint to Nomad 2.1.1 or later. An older Nomad could ignore a field it
   does not know, such as that limit; under the constraint it never starts the
   run.
@@ -2320,10 +2322,12 @@ The marker says how the workload ended:
 - An image can name the signal that stops its containers. The supervisor takes
   `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, `SIGTERM`, `SIGWINCH` and
   `SIGRTMIN+3` as a stop, and the workload gets `SIGTERM` for each of them.
-  With any other signal a stopped run ends without a marker.
-- A stop that comes while the supervisor still prepares the run ends the run at
-  once, with exit code `143`. The workload then never starts, and there is no
-  marker and no result.
+  With any other signal a stopped run ends without a marker. On `agent/v1` that
+  concerns only a stop by Docker itself, because Nomad always sends `SIGTERM`
+  there.
+- A stop that reaches the supervisor while it still prepares the run ends the
+  run at once, with exit code `143`. The workload then never starts, and there
+  is no marker and no result.
 - When memory runs out, the kernel ends a process of the workload before the
   supervisor: the workload's `oom_score_adj` is 500. That holds for the memory
   of the host too, so a workload is among the first to go when that runs out.

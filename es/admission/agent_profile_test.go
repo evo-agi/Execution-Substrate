@@ -274,6 +274,7 @@ func (run *agentRun) agentJob(t *testing.T, runID string, limits agentRunLimits)
 				"User":   "0:0",
 				// The workload's 20 seconds and 10 for the supervisor.
 				"KillTimeout": int64(30_000_000_000),
+				"KillSignal":  "SIGTERM",
 				"LogConfig":   map[string]any{"MaxFiles": 10, "MaxFileSizeMB": 10},
 				"Resources":   map[string]any{"CPU": limits.cpu, "MemoryMB": limits.memoryMB},
 				"Env": map[string]any{
