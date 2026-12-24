@@ -381,6 +381,7 @@ remote_alpha_migrate_vault_service_user_main() {
     "${REMOTE_ALPHA_BACKUP_ROOT_DIR}" \
     "${REMOTE_ALPHA_GOVERNED_SMOKE_PROFILE}" \
     "${REMOTE_ALPHA_GOVERNED_SMOKE_COMMAND}" <<'PY'
+import contextlib
 import hashlib
 import json
 import os
@@ -746,13 +747,18 @@ def blocked_check_only_summary():
     }
 
 
+def process_account(pid):
+    proc = run_command(["stat", "-c", "%U:%G", f"/proc/{pid}"])
+    return proc.stdout.strip() if proc.returncode == 0 else "unknown"
+
+
 def service_show(service_name):
     proc = run_command(
         [
             "systemctl",
             "show",
             service_name,
-            "--property=User,Group,UMask,ExecStart,FragmentPath,ActiveState,SubState",
+            "--property=User,Group,UMask,ExecStart,FragmentPath,ActiveState,SubState,MainPID",
             "--no-pager",
         ]
     )
@@ -767,6 +773,7 @@ def service_show(service_name):
         "sub_state": "",
         "effective_user": "root(default)",
         "effective_group": "root(default)",
+        "process_account": "",
     }
     if proc.returncode != 0:
         return None, f"systemctl show {service_name} failed"
@@ -790,11 +797,18 @@ def service_show(service_name):
             values["active_state"] = value
         elif key == "SubState":
             values["sub_state"] = value
+        elif key == "MainPID" and value not in ("", "0"):
+            # The unit says only which account systemd would use.
+            values["process_account"] = process_account(value)
     if values["user"]:
         values["effective_user"] = values["user"]
     if values["group"]:
         values["effective_group"] = values["group"]
     return values, ""
+
+
+def uses_service_dropin(service_meta):
+    return (service_meta["user"], service_meta["group"], service_meta["umask"]) == (SERVICE_USER, SERVICE_GROUP, "0027")
 
 
 def systemctl_state(mode, service_name):
@@ -1573,7 +1587,11 @@ def plan_summary():
     if es_runtime is None:
         blockers.append({"name": "es_runtime", "summary": es_runtime_error})
 
-    change_required = service_meta["effective_user"] != SERVICE_USER or service_meta["effective_group"] != SERVICE_GROUP or service_meta.get("umask") != "0027"
+    change_required = (
+        not uses_service_dropin(service_meta)
+        # A Vault that was not restarted since keeps its old account.
+        or service_meta["process_account"] not in ("", f"{SERVICE_USER}:{SERVICE_GROUP}")
+    )
     if change_required:
         planned_changed_paths.append(service_dropin_path)
         mutation_scope.append("systemd_dropin")
@@ -1698,6 +1716,10 @@ def touch_backup_sentinel():
         pathlib.Path(sentinel).write_text("backup-created\n", encoding="utf-8")
 
 
+def command_problem(proc):
+    return proc.stderr.strip() or proc.stdout.strip() or f"exit status {proc.returncode}"
+
+
 def run_install_dropin(dropin_path):
     # systemd takes Vault's account from this file, so the file gets its name
     # only when it is whole and on disk, and a failure here comes before the
@@ -1705,7 +1727,7 @@ def run_install_dropin(dropin_path):
     folder, name = os.path.split(dropin_path)
     proc = run_command(["install", "-d", "-m", "0755", folder])
     if proc.returncode != 0:
-        raise RuntimeError(f"cannot make {folder}: {proc.stderr.strip()}; {SERVICE_NAME}.service was not restarted")
+        raise RuntimeError(f"cannot make {folder}: {command_problem(proc)}; {SERVICE_NAME}.service was not restarted")
     new_path = os.path.join(folder, f".{name}.{os.urandom(8).hex()}.tmp")
     try:
         with open(os.open(new_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as new_file:
@@ -1714,15 +1736,53 @@ def run_install_dropin(dropin_path):
             new_file.flush()
             os.fsync(new_file.fileno())
         os.replace(new_path, dropin_path)
+    except OSError as exc:
+        raise RuntimeError(f"cannot write {dropin_path}: {exc.strerror}; {SERVICE_NAME}.service was not restarted") from exc
+    finally:
+        # Gone after the rename. A disk that refuses the write can refuse this too.
+        with contextlib.suppress(OSError):
+            os.unlink(new_path)
+    try:
         folder_fd = os.open(folder, os.O_RDONLY)
         try:
             os.fsync(folder_fd)
         finally:
             os.close(folder_fd)
     except OSError as exc:
-        raise RuntimeError(f"cannot write {dropin_path}: {exc.strerror}; {SERVICE_NAME}.service was not restarted") from exc
-    finally:
-        pathlib.Path(new_path).unlink(missing_ok=True)
+        raise RuntimeError(
+            f"{dropin_path} is written, but its folder cannot be synced to disk: {exc.strerror}; {SERVICE_NAME}.service was not restarted"
+        ) from exc
+
+
+def load_dropin(dropin_path):
+    proc = run_command(["systemctl", "daemon-reload"])
+    if proc.returncode != 0:
+        raise RuntimeError(f"systemd cannot load {dropin_path}: {command_problem(proc)}; {SERVICE_NAME}.service was not restarted")
+    # systemd can take a setting from another file too.
+    service_meta, service_error = service_show(SERVICE_NAME)
+    if service_meta is None:
+        raise RuntimeError(f"{service_error}; {SERVICE_NAME}.service was not restarted")
+    if not uses_service_dropin(service_meta):
+        raise RuntimeError(
+            f"systemd does not use every setting in {dropin_path}, find the file that overrides it with: "
+            f"systemctl cat {SERVICE_NAME}.service; {SERVICE_NAME}.service was not restarted"
+        )
+
+
+def probe_process_account():
+    service_meta, service_error = service_show(SERVICE_NAME)
+    if service_meta is None:
+        return {"status": "fail", "account": "", "summary": service_error}
+    account = service_meta["process_account"]
+    planned = f"{SERVICE_USER}:{SERVICE_GROUP}"
+    if account == planned:
+        return {"status": "pass", "account": account, "summary": f"the main process of {SERVICE_NAME}.service runs as {planned}"}
+    return {
+        "status": "fail",
+        "account": account,
+        "summary": f"the main process of {SERVICE_NAME}.service runs as {account or 'no account'}, not as {planned}; "
+        f"read its unit with: systemctl cat {SERVICE_NAME}.service",
+    }
 
 
 def run_simple_command(args, error_summary):
@@ -2101,8 +2161,9 @@ try:
                 # Paths first: a refusal there leaves the unit as it was, and
                 # the new user takes effect only at the restart below.
                 apply_path_changes(preflight_summary)
-                run_install_dropin((preflight_summary.get("service") or {}).get("service_dropin_path"))
-                run_simple_command(["systemctl", "daemon-reload"], "failed to reload systemd")
+                dropin_path = (preflight_summary.get("service") or {}).get("service_dropin_path")
+                run_install_dropin(dropin_path)
+                load_dropin(dropin_path)
                 run_simple_command(["systemctl", "restart", f"{SERVICE_NAME}.service"], "failed to restart Vault service")
             except Exception as exc:  # noqa: BLE001
                 apply_error = str(exc)
@@ -2125,8 +2186,11 @@ try:
                 else {"status": "fail", "summary": health_env_error or es_runtime_error, "url": ""}
             )
             governed_smoke = run_governed_smoke()
+            # Last, because a Vault that answers has its final account.
+            vault_process = probe_process_account()
 
             post_apply_checks = {
+                "vault_process": vault_process,
                 "vault_health": vault_health,
                 "es_health": es_health,
                 "es_contract": es_contract,
@@ -2143,6 +2207,7 @@ try:
 
             ok = (
                 not apply_error
+                and vault_process["status"] == "pass"
                 and vault_health["status"] == "pass"
                 and es_health["status"] == "pass"
                 and es_contract["status"] == "pass"
@@ -2152,6 +2217,8 @@ try:
             result_summary = "Vault service-user apply completed with honest bounded post-apply checks"
             if apply_error:
                 result_summary = apply_error
+            elif vault_process["status"] != "pass":
+                result_summary = vault_process["summary"]
             summary = build_apply_summary(
                 result_status,
                 ok,

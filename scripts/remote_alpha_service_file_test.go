@@ -130,10 +130,12 @@ func TestRemoteAlphaServiceFileDocs(t *testing.T) {
 		"- after the rename the helper syncs the folder, so that a power cut cannot bring the old file back; when only that fails, the file has its new content already, and the helper says so and stops",
 		"The TLS folder has its group and mode `0710` before the first file goes into it, and a helper stops at the first file that it cannot write.",
 		"On a later run the source of each TLS file is the file itself, which is then written again with the same content.",
-		"The ARS, EGS and AGS hardening helpers write the service's systemd drop-in with the same function, for the group `root`, and then give it mode `0644`: it holds no secret.",
-		"So a helper restarts the service only when the complete drop-in is in place and on disk and systemd has loaded it. When one of these steps fails, the helper says that it did not restart the service, and stops.",
-		"The Vault service-user migration writes Vault's drop-in in the same way, as a new file with mode `0644` that it syncs and renames over the old one, and does not restart Vault when a step up to the reload fails.",
-		"The helpers do not set a umask of their own: the summary folder and the systemd drop-in folder that they create must stay readable for the accounts that read them.",
+		"The ARS, EGS and AGS hardening helpers write the service's systemd drop-in with the same function, for the group `root`, and then give it mode `0644`: it holds no secret. systemd takes the service's account from it.",
+		"So a helper restarts the service only when the complete drop-in is in place and on disk and systemd has loaded it: after the reload, `systemctl show` must give each of its settings for the service. Another drop-in can override one of them, and `systemctl cat <service>` shows which. When one of these steps fails, the helper says that it did not restart the service, and stops.",
+		"The Vault service-user migration writes Vault's drop-in in the same way, as a new file with mode `0644` that it syncs and renames over the old one, makes the same check, and does not restart Vault when a step up to it fails.",
+		"The unit says only which account systemd would use. So after the restart and the health checks, each of the four also reads the account of the service's main process, and fails when it is not the service's own.",
+		"`service.user` and `service.group` in the summaries of the three helpers are that process's account, and the apply summary of the Vault migration has it as `post_apply_checks.vault_process`.",
+		"All four give the systemd drop-in folder mode `0755`, whatever the caller's umask is. The helpers do not set a umask of their own: the summary folder that they create must stay readable for the accounts that read it.",
 	)
 
 	const link = "as [root writes every service's files](remote_supported_host_alpha.md#how-root-writes-a-services-config-and-tls-files): each has its owner, group and mode before its first byte."

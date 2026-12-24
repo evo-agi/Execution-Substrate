@@ -77,11 +77,16 @@ exit 2
     ;;
   show)
     service="$2"
+    if [ "$4" = MainPID ]; then
+      echo `+serviceDropinPID+`
+      exit 0
+    fi
     case "$service" in
       ars.service)
         cat <<'EOF'
 User=ars
 Group=ars
+UMask=0027
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=%s
 ActiveState=active
@@ -227,6 +232,13 @@ func TestRemoteAlphaARSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 // only that the tool ends and lets go of the lock.
 func runARSHardening(t *testing.T, silentURL string) {
 	t.Helper()
+	runARSHardeningWithProcess(t, silentURL, "ars:ars")
+}
+
+// runARSHardeningWithProcess gives the account of ARS's process after the
+// restart. With another account than ARS's, it checks only how the tool fails.
+func runARSHardeningWithProcess(t *testing.T, silentURL, account string) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -332,8 +344,9 @@ ExecStart=%s -config %s
 	summaryPath := filepath.Join(tmpDir, "ars-service-hardening-summary.json")
 
 	ownerships := map[string]string{
-		arsConfigPath:   fmt.Sprintf("root:ars 640 %s", arsConfigPath),
-		dedicatedTLSDir: fmt.Sprintf("root:ars 710 %s", dedicatedTLSDir),
+		"/proc/" + serviceDropinPID: account,
+		arsConfigPath:               fmt.Sprintf("root:ars 640 %s", arsConfigPath),
+		dedicatedTLSDir:             fmt.Sprintf("root:ars 710 %s", dedicatedTLSDir),
 		filepath.Join(dedicatedTLSDir, "ars-server-cert.pem"): fmt.Sprintf("root:ars 640 %s", filepath.Join(dedicatedTLSDir, "ars-server-cert.pem")),
 		filepath.Join(dedicatedTLSDir, "ars-server-key.pem"):  fmt.Sprintf("root:ars 640 %s", filepath.Join(dedicatedTLSDir, "ars-server-key.pem")),
 		filepath.Join(dedicatedTLSDir, "runtime-ca.pem"):      fmt.Sprintf("root:ars 640 %s", filepath.Join(dedicatedTLSDir, "runtime-ca.pem")),
@@ -350,6 +363,10 @@ ExecStart=%s -config %s
 	)...), arsHardeningExpectedSliceShell(arsBinaryPath, arsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, storageRootDir, indexFile)+"remote_alpha_ars_hardening_main")
 	if silentURL != "" {
 		requireServiceConfigToolEndedAfterASilentService(t, serviceConfigLockPath(arsConfigPath), summaryPath, output, err)
+		return
+	}
+	if account != "ars:ars" {
+		requireServiceProcessFailure(t, "ars", account, summaryPath, string(output), err)
 		return
 	}
 	if err != nil {

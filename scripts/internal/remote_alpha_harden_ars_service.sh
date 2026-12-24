@@ -962,9 +962,31 @@ User=${REMOTE_ALPHA_SERVICE_USER}
 Group=${REMOTE_ALPHA_SERVICE_GROUP}
 UMask=0027"
 
-  mkdir -p "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
+  install -d -m 0755 "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
   remote_alpha_write_service_file "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" "${dropin_group}" <<<"${dropin}" || return 1
   chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" || return 1
+}
+
+# systemd can take a setting from another file too, so this compares what it
+# would use for the service with each line of the drop-in.
+remote_alpha_ars_hardening_dropin_is_loaded() {
+  local shown="" setting=""
+
+  shown="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p User -p Group -p UMask)" || return 1
+  while IFS= read -r setting; do
+    if [[ "${setting}" != "[Service]" ]] && ! grep -Fqx -- "${setting}" <<<"${shown}"; then
+      return 1
+    fi
+  done <"${REMOTE_ALPHA_SERVICE_DROPIN_PATH}"
+}
+
+# The account of the service's main process, as user:group. The unit says only
+# which account systemd would use.
+remote_alpha_ars_hardening_process_account() {
+  local pid=""
+
+  pid="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p MainPID --value)" || return 1
+  stat -c '%U:%G' "/proc/${pid:-0}" 2>/dev/null
 }
 
 remote_alpha_ars_hardening_service_meta() {
@@ -1347,6 +1369,7 @@ remote_alpha_ars_hardening_write_summary() {
   local state_ownership_meta_path=${10}
   local ds_not_in_docker_group=${11}
   local passwordless_sudo_for_ds=${12}
+  local process_account=${13}
 
   python3 -I - "${summary_path}" \
     "${runtime_meta_path}" \
@@ -1363,7 +1386,8 @@ remote_alpha_ars_hardening_write_summary() {
     "${REMOTE_ALPHA_SERVICE_USER}" \
     "${REMOTE_ALPHA_SERVICE_GROUP}" \
     "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" \
-    "${remote_alpha_ars_hardening_summary_schema_version}" <<'PY'
+    "${remote_alpha_ars_hardening_summary_schema_version}" \
+    "${process_account}" <<'PY'
 import json
 import pathlib
 import sys
@@ -1385,6 +1409,7 @@ service_user = sys.argv[13]
 service_group = sys.argv[14]
 dropin_path = sys.argv[15]
 schema_version = sys.argv[16]
+process_user, _, process_group = sys.argv[17].partition(":")
 
 summary = {
     "schema_version": schema_version,
@@ -1396,8 +1421,8 @@ summary = {
     },
     "service": {
         "name": "ars",
-        "user": service_user,
-        "group": service_group,
+        "user": process_user,
+        "group": process_group,
         "binary_path": runtime["binary_path"],
         "config_path": runtime["config_path"],
         "health_url": runtime["health_url"],
@@ -1518,6 +1543,7 @@ remote_alpha_ars_hardening_main() {
   local tmpdir=""
   local ds_not_in_docker_group=""
   local passwordless_sudo_for_ds=""
+  local process_account=""
   local overall_ok=true
 
   remote_alpha_ars_hardening_require_pinned_slice_inputs || return 1
@@ -1542,6 +1568,7 @@ remote_alpha_ars_hardening_main() {
   remote_alpha_ars_hardening_require_command chown || return 1
   remote_alpha_ars_hardening_require_command chmod || return 1
   remote_alpha_ars_hardening_require_command mkdir || return 1
+  remote_alpha_ars_hardening_require_command install || return 1
   remote_alpha_ars_hardening_require_command stat || return 1
 
   tmpdir="$(mktemp -d)"
@@ -1619,6 +1646,10 @@ remote_alpha_ars_hardening_main() {
 
   if ! systemctl daemon-reload; then
     echo "systemd cannot load ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
+  if ! remote_alpha_ars_hardening_dropin_is_loaded; then
+    echo "systemd does not use every setting in ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}, find the file that overrides it with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
     return 1
   fi
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
@@ -1700,6 +1731,13 @@ remote_alpha_ars_hardening_main() {
     overall_ok=false
   fi
 
+  # After the probes, because a service that answers has its final account.
+  process_account="$(remote_alpha_ars_hardening_process_account)" || true
+  if [[ "${process_account}" != "${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}" ]]; then
+    echo "the main process of ${REMOTE_ALPHA_SERVICE_NAME}.service runs as ${process_account:-no account}, not as ${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}; read its unit with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service" >&2
+    overall_ok=false
+  fi
+
   ds_not_in_docker_group="$(remote_alpha_ars_hardening_ds_not_in_docker_group)"
   passwordless_sudo_for_ds="$(remote_alpha_ars_hardening_passwordless_sudo_for_ds)"
   if [[ "${ds_not_in_docker_group}" != "true" ]]; then
@@ -1722,7 +1760,8 @@ remote_alpha_ars_hardening_main() {
     "${tmpdir}/ags-publish-meta.json" \
     "${state_ownership_meta_path}" \
     "${ds_not_in_docker_group}" \
-    "${passwordless_sudo_for_ds}"
+    "${passwordless_sudo_for_ds}" \
+    "${process_account}"
 
   chmod 0644 "${REMOTE_ALPHA_SUMMARY_PATH}" 2>/dev/null || true
 

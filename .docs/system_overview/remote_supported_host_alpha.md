@@ -5679,15 +5679,24 @@ The ARS, EGS and AGS hardening helpers write the service's systemd drop-in
 with the same function, for the group `root`, and then give it mode `0644`: it
 holds no secret. systemd takes the service's account from it. So a helper
 restarts the service only when the complete drop-in is in place and on disk
-and systemd has loaded it. When one of these steps fails, the helper says that
-it did not restart the service, and stops. The Vault service-user migration
-writes Vault's drop-in in the same way, as a new file with mode `0644` that it
-syncs and renames over the old one, and does not restart Vault when a step up
-to the reload fails.
+and systemd has loaded it: after the reload, `systemctl show` must give each of
+its settings for the service. Another drop-in can override one of them, and
+`systemctl cat <service>` shows which. When one of these steps fails, the
+helper says that it did not restart the service, and stops. The Vault
+service-user migration writes Vault's drop-in in the same way, as a new file
+with mode `0644` that it syncs and renames over the old one, makes the same
+check, and does not restart Vault when a step up to it fails.
 
-The helpers do not set a umask of their own: the summary folder and the
-systemd drop-in folder that they create must stay readable for the accounts
-that read them.
+The unit says only which account systemd would use. So after the restart and
+the health checks, each of the four also reads the account of the service's
+main process, and fails when it is not the service's own. `service.user` and
+`service.group` in the summaries of the three helpers are that process's
+account, and the apply summary of the Vault migration has it as
+`post_apply_checks.vault_process`.
+
+All four give the systemd drop-in folder mode `0755`, whatever the caller's
+umask is. The helpers do not set a umask of their own: the summary folder that
+they create must stay readable for the accounts that read it.
 
 ### Landed ARS De-root Step
 
@@ -7482,7 +7491,9 @@ Default behavior must stay `check_only` and non-mutating. That preflight must:
 
 - validate the target dedicated Vault service account, typically `vault:vault`
   or a configured equivalent
-- inspect the current Vault service identity without mutating it
+- inspect the current Vault service identity without mutating it: the unit's
+  account and the account of the main process, which stays the old one until
+  Vault restarts
 - inspect the planned Vault systemd drop-in or equivalent unit changes
 - validate the Vault config read path, any local storage path, any log path,
   any audit-device path, and TLS read paths needed by Vault
@@ -7548,7 +7559,8 @@ apply hands them over.
 The apply summary must record changed paths, backups, rollback path,
 post-apply checks, skipped checks, redaction status, and explicit non-claims.
 Required post-apply checks are Vault `/v1/sys/health` or an equivalent local
-health check, ES `/health`, and ES `GET /v1/executions:contract`. Lowest-cost
+health check, ES `/health`, ES `GET /v1/executions:contract`, and that Vault's
+main process runs as the dedicated account. Lowest-cost
 governed execution smoke must run only when the operator supplies the
 documented smoke profile plus command; otherwise the summary must record that
 smoke as `skipped`, not passed.

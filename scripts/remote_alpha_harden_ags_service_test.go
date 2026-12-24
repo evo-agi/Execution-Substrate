@@ -68,6 +68,10 @@ case "$1" in
     ;;
   show)
     service="$2"
+    if [ "$4" = MainPID ]; then
+      echo `+serviceDropinPID+`
+      exit 0
+    fi
     case "$service" in
       ags.service)
         cat <<'EOF'
@@ -173,7 +177,14 @@ remote_alpha_ags_hardening_expected_service_dropin_path=%q
 
 func TestRemoteAlphaAGSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 	t.Parallel()
+	runAGSHardeningWithProcess(t, "", "ags:ags")
+}
 
+// runAGSHardeningWithProcess runs the whole tool and checks what it writes,
+// with the account of AGS's process after the restart. With another account
+// than AGS's, it checks only how the tool fails.
+func runAGSHardeningWithProcess(t *testing.T, _, account string) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -261,11 +272,16 @@ ExecStart=%s -config %s
 	summaryPath := filepath.Join(tmpDir, "ags-service-hardening-summary.json")
 
 	setupFakeAGSHardeningCommands(t, fakeBin, unitPath, configPath, binaryPath)
+	writeExecutable(t, fakeBin, "stat", fmt.Sprintf("#!/bin/sh\n[ \"$*\" = '-c %%U:%%G /proc/%s' ] && echo %s\n", serviceDropinPID, account))
 
 	output, err := runSourcedAGSHardeningHelper(t, envWithPath(fakeBin,
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
 	), agsHardeningExpectedSliceShell(binaryPath, configPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath)+"remote_alpha_ags_hardening_main")
+	if account != "ags:ags" {
+		requireServiceProcessFailure(t, "ags", account, summaryPath, string(output), err)
+		return
+	}
 	if err != nil {
 		t.Fatalf("AGS hardening helper failed: %v\n%s", err, output)
 	}

@@ -242,6 +242,12 @@ case "$1" in
     if [ -n "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH:-}" ]; then
       printf '%%s\n' "systemctl restart $2" >> "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH}"
     fi
+    # The process gets the unit's account, before it answers its first call.
+    account=root:root
+    if [ "$("$0" show "$2" | grep -Ec '^(User|Group)=vault$')" = 2 ]; then
+      account=vault:vault
+    fi
+    echo "$account" > "${0%%/*}/vault-process-starts"
     exit 0
     ;;
   is-active|is-enabled)
@@ -267,9 +273,10 @@ case "$1" in
       fi
     fi
     cat <<EOF
-User=${user}
-Group=${group}
-UMask=${umask}
+MainPID=${REMOTE_ALPHA_TEST_VAULT_MAIN_PID-%s}
+User=${REMOTE_ALPHA_TEST_SYSTEMD_USER-${user}}
+Group=${REMOTE_ALPHA_TEST_SYSTEMD_GROUP-${group}}
+UMask=${REMOTE_ALPHA_TEST_SYSTEMD_UMASK-${umask}}
 ExecStart={ path=/usr/bin/vault ; argv[]=/usr/bin/vault server -config=%s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=%s
 ActiveState=${REMOTE_ALPHA_TEST_VAULT_ACTIVE_STATE:-active}
@@ -279,11 +286,23 @@ EOF
     ;;
 esac
 exit 1
-`, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.VaultConfigPath, fixture.ServiceUnitPath))
+`, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, serviceDropinPID, fixture.VaultConfigPath, fixture.ServiceUnitPath))
+	writeExecutable(t, dir, "stat", fmt.Sprintf(`#!/bin/sh
+[ "$*" = '-c %%U:%%G /proc/%s' ] || exec /usr/bin/stat "$@"
+if [ -n "${REMOTE_ALPHA_TEST_VAULT_PROCESS_ACCOUNT+x}" ]; then
+  echo "${REMOTE_ALPHA_TEST_VAULT_PROCESS_ACCOUNT}"
+  [ -n "${REMOTE_ALPHA_TEST_VAULT_PROCESS_ACCOUNT}" ]
+  exit
+fi
+cat "${0%%/*}/vault-process-account" 2>/dev/null || echo root:root
+`, serviceDropinPID))
 
 	// The stand-in takes the URL only from --url and refuses any argument that
 	// is not a known option or its value.
 	writeExecutable(t, dir, "curl", `#!/bin/bash
+if [ -e "${0%/*}/vault-process-starts" ]; then
+  mv "${0%/*}/vault-process-starts" "${0%/*}/vault-process-account"
+fi
 if [ -n "${REMOTE_ALPHA_TEST_CURL_ARGS_LOG_PATH:-}" ]; then
   { printf '%s\n' "$@"; echo "end of call"; } >> "${REMOTE_ALPHA_TEST_CURL_ARGS_LOG_PATH}"
 fi
@@ -738,7 +757,7 @@ remote_alpha_migrate_vault_service_user_main --apply --summary-path %q --preflig
 		t.Fatalf("expected rollback notes, got %+v", backup)
 	}
 	postChecks := nestedMap(t, summary, "post_apply_checks")
-	for _, name := range []string{"vault_health", "es_health", "es_contract"} {
+	for _, name := range []string{"vault_process", "vault_health", "es_health", "es_contract"} {
 		check := jsonMap(t, postChecks[name])
 		if check["status"] != "pass" {
 			t.Fatalf("expected %s pass, got %+v", name, check)

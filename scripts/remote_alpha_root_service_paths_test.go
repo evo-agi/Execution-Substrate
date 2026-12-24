@@ -910,6 +910,10 @@ func byPathOwnershipChangeLines(source string) []string {
 //
 // client_failures.sh's line is the text of a refusal too: it tells the caller
 // to run chmod go-w on their own folder.
+//
+// The ARS, EGS and AGS hardening helpers each have one install -d, which gives
+// the service's systemd drop-in folder mode 0755. The folder's path is fixed,
+// and it is in /etc/systemd/system, which only root can change.
 var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/01_bringup.sh":                                           1,
 	"scripts/70_linux_setup.sh":                                       8,
@@ -920,9 +924,9 @@ var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/internal/nomad_acl.sh":                                   1,
 	"scripts/internal/remote_alpha_deploy_es_binaries.sh":             14,
 	"scripts/internal/remote_alpha_es_service_tls_renew.sh":           6,
-	"scripts/internal/remote_alpha_harden_ags_service.sh":             10,
-	"scripts/internal/remote_alpha_harden_ars_service.sh":             6,
-	"scripts/internal/remote_alpha_harden_egs_service.sh":             6,
+	"scripts/internal/remote_alpha_harden_ags_service.sh":             11,
+	"scripts/internal/remote_alpha_harden_ars_service.sh":             7,
+	"scripts/internal/remote_alpha_harden_egs_service.sh":             7,
 	"scripts/internal/remote_alpha_host_firewall.sh":                  7,
 	"scripts/internal/remote_alpha_migrate_vault_service_user.sh":     2,
 	"scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh": 1,

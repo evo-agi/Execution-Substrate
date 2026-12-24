@@ -78,11 +78,16 @@ exit 2
     ;;
   show)
     service="$2"
+    if [ "$4" = MainPID ]; then
+      echo `+serviceDropinPID+`
+      exit 0
+    fi
     case "$service" in
       egs.service)
         cat <<'EOF'
 User=egs
 Group=egs
+UMask=0027
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=%s
 ActiveState=active
@@ -229,6 +234,13 @@ func TestRemoteAlphaEGSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 // only that the tool ends and lets go of the lock.
 func runEGSHardening(t *testing.T, silentURL string) {
 	t.Helper()
+	runEGSHardeningWithProcess(t, silentURL, "egs:egs")
+}
+
+// runEGSHardeningWithProcess gives the account of EGS's process after the
+// restart. With another account than EGS's, it checks only how the tool fails.
+func runEGSHardeningWithProcess(t *testing.T, silentURL, account string) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -368,8 +380,9 @@ ExecStart=%s -config %s
 	summaryPath := filepath.Join(tmpDir, "egs-service-hardening-summary.json")
 
 	ownerships := map[string]string{
-		egsConfigPath:   fmt.Sprintf("root:egs 640 %s", egsConfigPath),
-		dedicatedTLSDir: fmt.Sprintf("root:egs 710 %s", dedicatedTLSDir),
+		"/proc/" + serviceDropinPID: account,
+		egsConfigPath:               fmt.Sprintf("root:egs 640 %s", egsConfigPath),
+		dedicatedTLSDir:             fmt.Sprintf("root:egs 710 %s", dedicatedTLSDir),
 		filepath.Join(dedicatedTLSDir, "egs-server-cert.pem"): fmt.Sprintf("root:egs 640 %s", filepath.Join(dedicatedTLSDir, "egs-server-cert.pem")),
 		filepath.Join(dedicatedTLSDir, "egs-server-key.pem"):  fmt.Sprintf("root:egs 640 %s", filepath.Join(dedicatedTLSDir, "egs-server-key.pem")),
 		filepath.Join(dedicatedTLSDir, "runtime-ca.pem"):      fmt.Sprintf("root:egs 640 %s", filepath.Join(dedicatedTLSDir, "runtime-ca.pem")),
@@ -400,6 +413,10 @@ ExecStart=%s -config %s
 	)...), egsHardeningExpectedSliceShell(egsBinaryPath, egsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, esConfigPath)+"remote_alpha_egs_hardening_main")
 	if silentURL != "" {
 		requireServiceConfigToolEndedAfterASilentService(t, serviceConfigLockPath(egsConfigPath), summaryPath, output, err)
+		return
+	}
+	if account != "egs:egs" {
+		requireServiceProcessFailure(t, "egs", account, summaryPath, string(output), err)
 		return
 	}
 	if err != nil {
