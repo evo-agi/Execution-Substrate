@@ -574,6 +574,7 @@ func TestSigningKeyRotationRunsOneAtATime(t *testing.T) {
 
 	h := newRotationHost(t)
 	earlier := h.apply()["backup_dir"].(string)
+	h.makeNextKeys()
 	stdout, stderr, code := h.runPausedAt("config-temp-written:egs", func() {
 		mid := h.snapshot()
 		calls := len(h.serviceCalls())

@@ -3,7 +3,8 @@ package app_test
 // The Remote Alpha signing key rotation
 // (scripts/internal/remote_alpha_rotate_signing_keys.py) end to end: the
 // real script rewrites config files that real ARS, EGS, AGS and ES then load
-// with their own config loaders. Only systemctl, curl and openssl are fakes.
+// with their own config loaders. Only systemctl, curl and the secret store
+// are fakes.
 // This is the regression test of finding RT76-1 of the red-team of pull
 // request #76: an artifact published before the rotation must publish again
 // after it, which works because the rotation retires ARS's index.
@@ -12,13 +13,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -39,60 +37,12 @@ import (
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/contracts/evidence/evidencetest"
 	"execution-substrate/internal/contracts/runtimeconfig"
+	"execution-substrate/internal/secretstore/secretstoretest"
 	"execution-substrate/internal/testports"
 	"execution-substrate/internal/testutil"
 )
 
 const rotationScript = "scripts/internal/remote_alpha_rotate_signing_keys.py"
-
-// The rotation's openssl is this test binary run again with this variable
-// set. It answers the two commands the rotation runs with a key from
-// crypto/rand, so the test runs the same on every system; the scripts
-// package runs the rotation with the machine's real /usr/bin/openssl.
-const rotationFakeOpenSSLEnv = "SIGNING_KEY_ROTATION_E2E_FAKE_OPENSSL"
-
-func init() {
-	if os.Getenv(rotationFakeOpenSSLEnv) == "1" {
-		os.Exit(rotationFakeOpenSSL(os.Args[1:]))
-	}
-}
-
-func rotationFakeOpenSSL(args []string) int {
-	switch strings.Join(args, " ") {
-	case "genpkey -algorithm ED25519 -outform DER":
-		_, private, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			return 1
-		}
-		der, err := x509.MarshalPKCS8PrivateKey(private)
-		if err != nil {
-			return 1
-		}
-		os.Stdout.Write(der)
-		return 0
-	case "pkey -inform DER -pubout -outform DER":
-		in, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			return 1
-		}
-		key, err := x509.ParsePKCS8PrivateKey(in)
-		if err != nil {
-			return 1
-		}
-		private, ok := key.(ed25519.PrivateKey)
-		if !ok {
-			return 1
-		}
-		der, err := x509.MarshalPKIXPublicKey(private.Public())
-		if err != nil {
-			return 1
-		}
-		os.Stdout.Write(der)
-		return 0
-	}
-	fmt.Fprintf(os.Stderr, "fake openssl: unexpected %v\n", args)
-	return 2
-}
 
 // The fake systemctl logs each call, says a unit is inactive between its
 // stop and its next start, and shows each unit starting its binary with
@@ -204,7 +154,7 @@ func newRotationE2EHost(t *testing.T) *rotationE2EHost {
 	h := &rotationE2EHost{t: t, root: filepath.Join(base, "root"), bin: filepath.Join(base, "bin"), state: filepath.Join(base, "state"),
 		ports: map[string]int{}}
 	// run holds the user identity helper's lock, which apply and rollback take.
-	for _, dir := range []string{h.path("etc/execution-substrate"), h.path("var/lib/ars"), h.path("var/backups"), h.path("run"), h.bin, h.state} {
+	for _, dir := range []string{h.path("etc/execution-substrate/secret-store"), h.path("var/lib/ars"), h.path("var/backups"), h.path("run"), h.bin, h.state} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -219,7 +169,7 @@ func newRotationE2EHost(t *testing.T) *rotationE2EHost {
 			break
 		}
 	}
-	for _, dir := range []string{h.path("etc/execution-substrate"), h.path("etc"), h.path("var/backups")} {
+	for _, dir := range []string{h.path("etc/execution-substrate/secret-store"), h.path("etc/execution-substrate"), h.path("etc"), h.path("var/backups")} {
 		if err := os.Chmod(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -312,14 +262,24 @@ func newRotationE2EHost(t *testing.T) *rotationE2EHost {
 		t.Fatal(err)
 	}
 
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
+	// What `vault_setup.sh configure --new-signing-key` leaves: another key of
+	// AGS and of EGS in the store, and its name and public half after the first.
+	for role, service := range map[string]struct {
+		store     *secretstoretest.Server
+		publicKey string
+	}{"ags": {fixture.agsStore, fixture.agsPublicKeyHex}, "egs": {fixture.egsStore, fixture.egsPublicKeyHex}} {
+		next := service.store.Memory.AddSigningKey(role + "-signing-2")
+		h.writeJSON(h.path("etc/execution-substrate/secret-store/"+role+".json"), map[string]any{
+			"secret_store": service.store.Config(),
+			"signing_keys": []map[string]string{
+				{"name": role + "-signing-1", "public_key_hex": service.publicKey},
+				{"name": role + "-signing-2", "public_key_hex": hex.EncodeToString(next)},
+			}}, 0o644)
 	}
+
 	for name, body := range map[string]string{
 		"systemctl": fmt.Sprintf(rotationE2ESystemctl, h.state),
 		"curl":      rotationE2ECurl,
-		"openssl":   fmt.Sprintf("#!/usr/bin/env bash\nexport %s=1\nexec %q \"$@\"\n", rotationFakeOpenSSLEnv, self),
 	} {
 		if err := os.WriteFile(filepath.Join(h.bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
@@ -347,7 +307,6 @@ func (h *rotationE2EHost) run(args ...string) (map[string]any, string, int) {
 	cmd.Env = append(os.Environ(),
 		"SIGNING_KEY_ROTATION_TEST_SYSTEMCTL="+filepath.Join(h.bin, "systemctl"),
 		"SIGNING_KEY_ROTATION_TEST_CURL="+filepath.Join(h.bin, "curl"),
-		"SIGNING_KEY_ROTATION_TEST_OPENSSL="+filepath.Join(h.bin, "openssl"),
 		"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=5",
 		"SIGNING_KEY_ROTATION_TEST_PROC="+filepath.Join(h.state, "proc"))
 	var stdout, stderr bytes.Buffer
@@ -540,22 +499,15 @@ func (h *rotationE2EHost) forge(payload string, keyID string, key ed25519.Privat
 	return identity.ArtifactDigest
 }
 
-func (h *rotationE2EHost) signer(name string) (string, ed25519.PrivateKey) {
+func (h *rotationE2EHost) signer(name string) (keyID, keyName string) {
 	h.t.Helper()
 	var doc struct {
-		Signer struct {
-			KeyID         string `json:"key_id"`
-			PrivateKeyHex string `json:"private_key_hex"`
-		} `json:"signer"`
+		Signer agsconfig.SignerConfig `json:"signer"`
 	}
 	if err := json.Unmarshal(h.read(h.config(name)), &doc); err != nil {
 		h.t.Fatal(err)
 	}
-	seed, err := hex.DecodeString(doc.Signer.PrivateKeyHex[:64])
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	return doc.Signer.KeyID, ed25519.NewKeyFromSeed(seed)
+	return doc.Signer.KeyID, doc.Signer.KeyName
 }
 
 // TestSigningKeyRotationEndToEnd publishes artifact X, rotates the keys,
@@ -567,7 +519,8 @@ func (h *rotationE2EHost) signer(name string) (string, ed25519.PrivateKey) {
 func TestSigningKeyRotationEndToEnd(t *testing.T) {
 	h := newRotationE2EHost(t)
 	indexBefore := h.read(h.path(rotationE2EIndex))
-	oldAGSKeyID, oldAGSKey := h.signer("ags")
+	oldAGSKeyID, _ := h.signer("ags")
+	oldAGSKey := h.stack.fixture.agsPrivateKey
 	oldEGS := h.read(h.config("egs"))
 
 	status, body, published := h.publish("artifact payload bytes")
@@ -595,9 +548,9 @@ func TestSigningKeyRotationEndToEnd(t *testing.T) {
 		t.Fatal("the backup's copy of ARS's index is not the index the rotation retired")
 	}
 	h.restartAll()
-	newAGSKeyID, newAGSKey := h.signer("ags")
-	if newAGSKeyID == oldAGSKeyID || newAGSKey.Equal(oldAGSKey) {
-		t.Fatal("the AGS key did not change")
+	newAGSKeyID, newAGSKeyName := h.signer("ags")
+	if newAGSKeyID == oldAGSKeyID || newAGSKeyName != "ags-signing-2" {
+		t.Fatalf("after the rotation AGS signs with %s as %s", newAGSKeyName, newAGSKeyID)
 	}
 
 	t.Run("X has no record until it is published again", func(t *testing.T) {
@@ -681,7 +634,7 @@ func TestSigningKeyRotationEndToEnd(t *testing.T) {
 			t.Fatalf("rollback put egs.json back under update_revision %d, want %d", got, want)
 		}
 		h.restartAll()
-		if id, key := h.signer("ags"); id != oldAGSKeyID || !key.Equal(oldAGSKey) {
+		if id, name := h.signer("ags"); id != oldAGSKeyID || name != "ags-signing-1" {
 			t.Fatal("rollback did not put back the old AGS key")
 		}
 		if code, name := h.prepare(x); code != http.StatusOK {

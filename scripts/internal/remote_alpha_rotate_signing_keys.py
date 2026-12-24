@@ -14,8 +14,8 @@ a key the rotation retires:
             each unit starts with its config, that ARS, EGS, AGS and ES run
             and answer, and that no earlier rotation was left half done; and
             print every change apply would make
-  apply     (root) check; make a new AGS key and a new EGS key on this host;
-            back the three configs up; write AGS's and EGS's new signers,
+  apply     (root) check; back the three configs up; write AGS's and EGS's
+            new signers, each the newest key the secret store has for it,
             EGS's allow list (the new AGS key ID instead of the old one, the
             old one revoked, the publication revision one higher), ES's four
             verification keys and every workload grant's signer key ID; stop
@@ -39,12 +39,26 @@ and write of it, and no rollback of theirs or of this run puts back a config
 the other wrote. While another run holds it, apply and rollback refuse and
 change nothing.
 
-The keys come from the host's own /usr/bin/openssl, so nothing built from a
-checkout runs as root to make them. Each is written as the signer object
-scripts/internal/signingkeygen writes, with the same key ID: the role, a
-hyphen, and the first 16 hex digits of the SHA-256 of the public key. A
-private key reaches openssl and this process only through pipes, and only
-the new configs and the root-only backup ever hold one; no output names one.
+This rotation makes no key and never sees a private one. The keys are made
+inside the secret store, by `scripts/vault_setup.sh configure
+--new-signing-key ags --new-signing-key egs`, which writes their names and
+public halves, the oldest first, into
+/etc/execution-substrate/secret-store/ags.json and egs.json. The rotation
+moves each service from the key its config names to the last one there, and
+refuses when that is the key in use. The key ID that ES and EGS know a key by
+is the role, a hyphen, and the first 16 hex digits of the SHA-256 of the
+public key. The old key stays in the store, so a rollback can sign with it.
+AGS and EGS listen only once the store has signed with the key their config
+names, so both answering after the restart shows that the new keys work.
+
+A host set up before the secret store has its keys in ags.json and egs.json
+themselves (signer.private_key_hex, and no secret_store). The rotation moves
+such a host to the store: it takes the newest key there and adds the way to
+the store. The binaries that read the new configs refuse the old ones and the
+other way around, so they have to be in place before apply, which restarts the
+services (.docs/system_overview/remote_supported_host_alpha.md, "Remote
+Signing Key Rotation"). The backup of that one rotation holds the old private
+keys.
 
 ES starts listening only after it has fetched EGS's trust policy and
 verified it with verification.trust_model (es/app/app.go, Start), so ES
@@ -105,6 +119,10 @@ CONFIGS = (
     ("ags", CONFIG_DIR + "/ags.json", "ags"),
     ("es", CONFIG_DIR + "/es.json", "es"),
 )
+# What scripts/vault_setup.sh wrote for each service that signs: the way to
+# the secret store and the service's signing keys, the newest last. Read,
+# never written.
+STORE_SETTINGS = (("ags", CONFIG_DIR + "/secret-store/ags.json"), ("egs", CONFIG_DIR + "/secret-store/egs.json"))
 # ARS's config, read for its index and its address, never written.
 ARS_CONFIG = CONFIG_DIR + "/ars.json"
 # The highest publication.update_revision EGS signs (2^53-1).
@@ -118,18 +136,12 @@ UNITS = ("ars", "egs", "ags", "es")
 BINARY_DIR = "/usr/local/lib/execution-substrate/bin"
 HEALTH_WAIT_SECONDS = 60
 LISTEN_WAIT_SECONDS = 60
-OPENSSL = "/usr/bin/openssl"
 SYSTEMCTL = "/usr/bin/systemctl"
 # Where the kernel shows each process's own root folder and mounts.
 PROC = "/proc"
 CURL = "/usr/bin/curl"
 CHILD_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 
-# The DER encodings openssl gives an Ed25519 key (RFC 8410): a PKCS #8
-# private key whose last 32 bytes are the seed, and a SubjectPublicKeyInfo
-# whose last 32 bytes are the public key.
-ED25519_PRIVATE_DER_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
-ED25519_PUBLIC_DER_PREFIX = bytes.fromhex("302a300506032b6570032100")
 HEX = set("0123456789abcdef")
 
 # The JSON field names of the objects the rotation reads and writes. A test
@@ -137,8 +149,14 @@ HEX = set("0123456789abcdef")
 # (agsconfig.SignerConfig, egsconfig.SignerConfig, esconfig.VerificationConfig,
 # esconfig.SignerVerifierConfig, egscontract.SignerPolicy), so a field added
 # there fails the test until the rotation knows it.
-SIGNER_FIELDS = ("algorithm", "key_id", "private_key_hex", "public_key_hex")
+SIGNER_FIELDS = ("algorithm", "key_id", "key_name", "public_key_hex")
+# The signer of a service whose key is still in its config.
+KEY_IN_CONFIG_FIELDS = ("algorithm", "key_id", "private_key_hex", "public_key_hex")
 VERIFIER_FIELDS = ("algorithm", "key_id", "public_key_hex")
+# The fields of a file in STORE_SETTINGS and of each key there. A test has the
+# rotation read what vault_setup.sh writes.
+STORE_SETTINGS_FIELDS = ("secret_store", "signing_keys")
+STORE_KEY_FIELDS = ("name", "public_key_hex")
 SIGNER_POLICY_FIELDS = ("allowed_signers", "revoked_signers")
 VERIFICATION_FROM = (
     ("trust_model", "egs"),
@@ -861,33 +879,45 @@ def wait_listening(name, docs):
 
 # Keys.
 
-def openssl_der(args, data=None):
-    proc = run([program("OPENSSL", OPENSSL), *args], data=data, timeout=30)
-    if proc.returncode != 0:
-        raise Refusal(f"openssl {args[0]} failed: {proc.stderr.decode(errors='replace').strip()[:200]}")
-    return proc.stdout
-
-
 def key_id(role, public):
     return f"{role}-{sha256_hex(public)[:16]}"
 
 
-def new_signer(role):
-    """A new Ed25519 key for role from the host's openssl, as the signer
-    object AGS and EGS take."""
-    private_der = openssl_der(["genpkey", "-algorithm", "ED25519", "-outform", "DER"])
-    if len(private_der) != 48 or not private_der.startswith(ED25519_PRIVATE_DER_PREFIX):
-        raise Refusal("openssl genpkey did not give an Ed25519 PKCS #8 private key")
-    public_der = openssl_der(["pkey", "-inform", "DER", "-pubout", "-outform", "DER"], private_der)
-    if len(public_der) != 44 or not public_der.startswith(ED25519_PUBLIC_DER_PREFIX):
-        raise Refusal("openssl pkey did not give an Ed25519 public key")
-    seed, public = private_der[16:], public_der[12:]
-    # A known key's seed is one byte repeated; AGS, EGS and ES refuse one
-    # (.docs/system_overview/contracts.md, section 3B).
-    if len(set(seed)) == 1:
-        raise Refusal("openssl gave a known key: its seed is one byte repeated")
-    return {"algorithm": "ed25519", "key_id": key_id(role, public), "private_key_hex": seed.hex(),
-            "public_key_hex": public.hex()}
+def new_signer(role, path, doc):
+    """The newest key that the secret store has for role, as the signer object
+    AGS and EGS take, and the way to the store. path is what vault_setup.sh
+    wrote about both, and doc is the service's config, whose key must be an
+    earlier one there or be in the config itself."""
+    problems = folder_chain_problems(os.path.dirname(path))
+    data, st = read_regular_file(host(path), shown=path)
+    if st.st_uid != root_uid() or stat.S_IMODE(st.st_mode) & 0o022 or st.st_nlink != 1:
+        problems.append(f"{path} is not a file root owns with one link that neither its group nor others can write")
+    if problems:
+        raise Refusal("; ".join(problems))
+    settings = parse_strict(data, path)
+    configure = "scripts/vault_setup.sh configure"
+    if "unfinished_signing_key" in settings:
+        raise Refusal(f"{path} names a signing key that is not finished: run `{configure}` once")
+    if sorted(settings) != sorted(STORE_SETTINGS_FIELDS):
+        raise Refusal(f"{path} has the fields {sorted(settings)}, not exactly {list(STORE_SETTINGS_FIELDS)}")
+    keys = settings["signing_keys"]
+    if not isinstance(keys, list) or not keys or not all(
+            isinstance(key, dict) and sorted(key) == sorted(STORE_KEY_FIELDS) and isinstance(key["name"], str)
+            and key["name"] and is_hex(key["public_key_hex"], 64) for key in keys):
+        raise Refusal(f"{path} signing_keys is not a list of keys, each with exactly {list(STORE_KEY_FIELDS)}")
+    if not key_in_config(doc):
+        if doc.get("secret_store") != settings["secret_store"]:
+            raise Refusal(f"{role}.json secret_store is not the one in {path}, so the keys there may be another store's")
+        signer = doc["signer"]
+        in_use = {"name": signer["key_name"], "public_key_hex": signer["public_key_hex"]}
+        if in_use not in keys:
+            raise Refusal(f"{role}.json signs with {signer['key_name']}, which is not among the keys in {path}")
+        if in_use == keys[-1]:
+            raise Refusal(f"{role}.json signs with {signer['key_name']}, the newest key in {path}: make the next one "
+                          f"with `{configure} --new-signing-key {role}`")
+    public = keys[-1]["public_key_hex"]
+    return {"algorithm": "ed25519", "key_id": key_id(role, bytes.fromhex(public)), "key_name": keys[-1]["name"],
+            "public_key_hex": public}, settings["secret_store"]
 
 
 def public_part(signer):
@@ -900,26 +930,36 @@ def is_hex(value, length):
     return isinstance(value, str) and len(value) == length and set(value) <= HEX
 
 
-def signer_problems(name, signer):
+def key_in_config(doc):
+    """Whether a service's private key is in its config."""
+    return "private_key_hex" in doc["signer"]
+
+
+def key_shown(signer):
+    """What a report may say of a signer: everything but a private key."""
+    return {field: signer[field] for field in SIGNER_FIELDS if field in signer}
+
+
+def signer_problems(name, doc):
+    signer = doc.get("signer")
     if not isinstance(signer, dict):
         return [f"{name}.json has no signer object"]
-    if sorted(signer) != sorted(SIGNER_FIELDS):
+    if key_in_config(doc):
+        if sorted(signer) != sorted(KEY_IN_CONFIG_FIELDS) or "secret_store" in doc:
+            return [f"{name}.json has its signing key in the file, and other fields than {list(KEY_IN_CONFIG_FIELDS)} "
+                    "in its signer or a secret_store beside it"]
+    elif sorted(signer) != sorted(SIGNER_FIELDS):
         return [f"{name}.json signer has the fields {sorted(signer)}, not exactly {list(SIGNER_FIELDS)}"]
     problems = []
     if signer["algorithm"] != "ed25519":
         problems.append(f"{name}.json signer.algorithm is not ed25519")
     if not isinstance(signer["key_id"], str) or not signer["key_id"]:
         problems.append(f"{name}.json has no signer.key_id")
-    if not (is_hex(signer["private_key_hex"], 64) or is_hex(signer["private_key_hex"], 128)):
-        problems.append(f"{name}.json signer.private_key_hex is not a 32- or 64-byte key in lower-case hex")
+    if not key_in_config(doc) and (not isinstance(signer["key_name"], str) or not signer["key_name"]):
+        problems.append(f"{name}.json has no signer.key_name")
     if not is_hex(signer["public_key_hex"], 64):
         problems.append(f"{name}.json signer.public_key_hex is not a 32-byte key in lower-case hex")
     return problems
-
-
-def seed_is_one_byte(signer):
-    seed = bytes.fromhex(signer["private_key_hex"][:64])
-    return len(set(seed)) == 1
 
 
 def grant_rules(es_doc):
@@ -942,7 +982,7 @@ def consistency_problems(docs):
     """Whether the three configs agree: ES trusts exactly the EGS key and
     the AGS key in exactly its four verification entries, EGS allows the AGS
     key, and every grant names it."""
-    problems = signer_problems("ags", docs["ags"].get("signer")) + signer_problems("egs", docs["egs"].get("signer"))
+    problems = signer_problems("ags", docs["ags"]) + signer_problems("egs", docs["egs"])
     if problems:
         return problems
     signers = {"ags": docs["ags"]["signer"], "egs": docs["egs"]["signer"]}
@@ -990,13 +1030,14 @@ def consistency_problems(docs):
     return problems
 
 
-def planned_changes(docs, index):
+def planned_changes(docs, index, new):
     """What apply changes on a host that inspect accepts."""
     old_ags_id = docs["ags"]["signer"]["key_id"]
     revision = docs["egs"]["publication"]["update_revision"]
     changes = [
-        "ags.json signer: a new AGS key",
-        "egs.json signer: a new EGS key",
+        *[f"{role}.json signer: the {role.upper()} key {new[role]['key_name']} instead of "
+          + ("the one in the file, and the secret_store that has it" if key_in_config(docs[role])
+             else docs[role]["signer"]["key_name"]) for role in ("ags", "egs")],
         f"egs.json runtime_trust.signer_policy.allowed_signers: the new AGS key ID instead of {old_ags_id}",
         f"egs.json runtime_trust.signer_policy.revoked_signers: add {old_ags_id}",
         f"egs.json publication.update_revision: {revision} to {revision + 1}",
@@ -1011,7 +1052,7 @@ def planned_changes(docs, index):
     return changes
 
 
-def rotate(docs, ags_new, egs_new):
+def rotate(docs, ags_new, egs_new, stores):
     """The three configs with the new keys, from configs that
     consistency_problems accepts."""
     old_ags_id = docs["ags"]["signer"]["key_id"]
@@ -1020,6 +1061,7 @@ def rotate(docs, ags_new, egs_new):
     es = json.loads(json.dumps(docs["es"]))
     ags["signer"] = dict(ags_new)
     egs["signer"] = dict(egs_new)
+    ags["secret_store"], egs["secret_store"] = stores["ags"], stores["egs"]
     policy = egs["runtime_trust"]["signer_policy"]
     policy["allowed_signers"] = [ags_new["key_id"] if s == old_ags_id else s for s in policy["allowed_signers"]]
     revoked = list(policy.get("revoked_signers", []))
@@ -1295,12 +1337,11 @@ def rollback_advice(path, shown, does, or_settle=False):
 
 def inspect(mode):
     """Read everything check and apply look at. Returns (report, state):
-    the report holds no private key; state holds the documents and bytes
-    apply works from."""
+    state holds the documents and bytes apply works from."""
     report = {"schema": SCHEMA, "host_root": HOST_ROOT, "mode": mode}
     test_point("inspect-reading")
     problems = folder_chain_problems(CONFIG_DIR)
-    docs, data, files = {}, {}, {}
+    docs, data, files, new, stores = {}, {}, {}, {}, {}
     for name, path, group in CONFIGS + (("ars", ARS_CONFIG, "ars"),):
         try:
             docs[name], data[name], files[name], more = read_config(name, path, group)
@@ -1346,11 +1387,16 @@ def inspect(mode):
         consistency = consistency_problems(docs)
         problems += consistency
         if not consistency:
-            report["current"] = {
-                role: dict(public_part(docs[role]["signer"]),
-                           private_seed_is_one_byte_repeated=seed_is_one_byte(docs[role]["signer"]))
-                for role in ("ags", "egs")
-            }
+            report["current"] = {role: key_shown(docs[role]["signer"]) for role in ("ags", "egs")}
+            for role, path in STORE_SETTINGS:
+                try:
+                    new[role], stores[role] = new_signer(role, path, docs[role])
+                except Refusal as exc:
+                    problems.append(str(exc))
+            report["new"] = new
+            if "ags" in new and new["ags"]["key_id"] in docs["egs"]["runtime_trust"]["signer_policy"].get("revoked_signers", []):
+                problems.append(f"egs.json revokes {new['ags']['key_id']}, the key that AGS would get: make another with "
+                                "`scripts/vault_setup.sh configure --new-signing-key ags`")
             report["workload_grant_rules"] = len(grant_rules(docs["es"]))
         try:
             ok, report["before"] = all_up(docs)
@@ -1364,8 +1410,8 @@ def inspect(mode):
             problems += services_view_problems(index.get("path"))
     report["problems"] = problems
     if not problems:
-        report["changes"] = planned_changes(docs, index)
-    return report, {"docs": docs, "data": data, "files": files, "index": index}
+        report["changes"] = planned_changes(docs, index, new)
+    return report, {"docs": docs, "data": data, "files": files, "index": index, "new": new, "stores": stores}
 
 
 # Backups.
@@ -1494,8 +1540,7 @@ def make_backup(state, rotated_data, ags_new):
     """Copy the three configs, as inspect read them, into a new 0700 folder
     with a manifest of their bytes, owners and modes and of the bytes apply
     will write. The folder gets its final name only once all of it is on
-    disk and every config still holds what inspect read. The copies hold
-    the old private keys, so they are 0600 and the folder is root's alone."""
+    disk and every config still holds what inspect read."""
     root = backup_root_ready()
     name = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + ags_new["key_id"]
     incomplete = os.path.join(root, INCOMPLETE_PREFIX + name)
@@ -2009,13 +2054,10 @@ def cmd_apply(_args):
     docs = state["docs"]
     try:
         check_stop()
-        ags_new, egs_new = new_signer("ags"), new_signer("egs")
-        if ags_new["public_key_hex"] == egs_new["public_key_hex"]:
-            raise Refusal("openssl gave AGS and EGS the same key")
-        rotated = rotate(docs, ags_new, egs_new)
+        ags_new = state["new"]["ags"]
+        rotated = rotate(docs, ags_new, state["new"]["egs"], state["stores"])
         rotated["ars"] = docs["ars"]
         data = {name: render_json(rotated[name]) for name, _, _ in CONFIGS}
-        report["new"] = {"ags": public_part(ags_new), "egs": public_part(egs_new)}
         check_stop()
         backup_dir = make_backup(state, data, ags_new)
     except Interrupted as exc:

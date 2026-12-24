@@ -6,17 +6,14 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,7 +25,6 @@ import (
 	egsconfig "execution-substrate/egs/config"
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
-	"execution-substrate/internal/knownkeys"
 	"execution-substrate/internal/testports"
 )
 
@@ -37,84 +33,7 @@ const (
 	rotateSigningKeysWrapper = "scripts/remote_alpha_rotate_signing_keys.sh"
 	rotationBackupRoot       = "var/backups/execution-substrate-signing-keys"
 	rotationIndex            = "var/lib/ars/index.json"
-	// The published example seeds, which the box runs on and no output may
-	// print.
-	agsExampleSeedHex = "1111111111111111111111111111111111111111111111111111111111111111"
-	egsExampleSeedHex = "3333333333333333333333333333333333333333333333333333333333333333"
 )
-
-// The rotation's fake openssl is this test binary run again: a bash script
-// at the path the rotation runs as openssl execs it with this variable set,
-// and init answers as openssl would for the two commands the rotation runs.
-const fakeOpenSSLEnv = "SIGNING_KEY_ROTATION_FAKE_OPENSSL"
-
-func init() {
-	if os.Getenv(fakeOpenSSLEnv) == "1" {
-		os.Exit(fakeOpenSSL(os.Args[1:]))
-	}
-}
-
-// fakeOpenSSL makes an Ed25519 key with crypto/rand, or from the seed in
-// FAKE_OPENSSL_SEED_HEX, and logs each call, without its key, to calls.log.
-// With openssl-bad-der in the state folder it answers genpkey with bytes
-// that are not an Ed25519 key, and with openssl-bad-pub-der it answers pkey
-// with bytes that are not an Ed25519 public key.
-func fakeOpenSSL(args []string) int {
-	state := os.Getenv("FAKE_STATE")
-	if log, err := os.OpenFile(filepath.Join(state, "calls.log"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil {
-		fmt.Fprintf(log, "openssl %s\n", strings.Join(args, " "))
-		log.Close()
-	}
-	switch strings.Join(args, " ") {
-	case "genpkey -algorithm ED25519 -outform DER":
-		if _, err := os.Stat(filepath.Join(state, "openssl-bad-der")); err == nil {
-			os.Stdout.Write(make([]byte, 48))
-			return 0
-		}
-		var private ed25519.PrivateKey
-		if seed := os.Getenv("FAKE_OPENSSL_SEED_HEX"); seed != "" {
-			b, err := hex.DecodeString(seed)
-			if err != nil {
-				return 1
-			}
-			private = ed25519.NewKeyFromSeed(b)
-		} else {
-			_, generated, err := ed25519.GenerateKey(rand.Reader)
-			if err != nil {
-				return 1
-			}
-			private = generated
-		}
-		der, err := x509.MarshalPKCS8PrivateKey(private)
-		if err != nil {
-			return 1
-		}
-		os.Stdout.Write(der)
-		return 0
-	case "pkey -inform DER -pubout -outform DER":
-		in, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			return 1
-		}
-		if _, err := os.Stat(filepath.Join(state, "openssl-bad-pub-der")); err == nil {
-			os.Stdout.Write(make([]byte, 44))
-			return 0
-		}
-		key, err := x509.ParsePKCS8PrivateKey(in)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "fake openssl: not a PKCS #8 key")
-			return 1
-		}
-		der, err := x509.MarshalPKIXPublicKey(key.(ed25519.PrivateKey).Public())
-		if err != nil {
-			return 1
-		}
-		os.Stdout.Write(der)
-		return 0
-	}
-	fmt.Fprintf(os.Stderr, "fake openssl: unexpected %v\n", args)
-	return 2
-}
 
 // The fake systemctl logs every call to calls.log and acts on marker files
 // in the state folder:
@@ -353,10 +272,17 @@ var rotationConfigPaths = map[string]string{
 	"es":  "etc/execution-substrate/es.json",
 }
 
+// rotationStorePaths is what vault_setup.sh writes for the services that sign.
+var rotationStorePaths = map[string]string{
+	"ags": "etc/execution-substrate/secret-store/ags.json",
+	"egs": "etc/execution-substrate/secret-store/egs.json",
+}
+
 // newRotationHost is the box as the read-only check of 2026-11-27 found it:
 // AGS, EGS and ES on the keys of the example configurations, each config
 // root:<service> 0640 (under the test, the test user and its group stand in
-// for root and every service account), ARS's index with a few records in a
+// for root and every service account), a next key for AGS and one for EGS in
+// what vault_setup.sh wrote, ARS's index with a few records in a
 // folder ARS's account owns, and ARS and EGS accepting connections through
 // stand-in listeners the fake systemctl runs.
 func newRotationHost(t *testing.T) *rotationHost {
@@ -364,8 +290,8 @@ func newRotationHost(t *testing.T) *rotationHost {
 	base := t.TempDir()
 	h := &rotationHost{t: t, root: filepath.Join(base, "root"), bin: filepath.Join(base, "bin"), state: filepath.Join(base, "state"),
 		helper: repoPath(rotateSigningKeysPython)}
-	for _, dir := range []string{h.bin, h.state, filepath.Join(h.root, "etc/execution-substrate"), filepath.Join(h.root, "var/backups"),
-		filepath.Join(h.root, "var/lib/ars"), filepath.Join(h.root, "usr/bin"), filepath.Join(h.root, "run")} {
+	for _, dir := range []string{h.bin, h.state, filepath.Join(h.root, "etc/execution-substrate/secret-store"), filepath.Join(h.root, "var/backups"),
+		filepath.Join(h.root, "var/lib/ars"), filepath.Join(h.root, "run")} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -397,7 +323,13 @@ func newRotationHost(t *testing.T) *rotationHost {
 			t.Fatal(err)
 		}
 	}
-	h.fakeOpenSSL("")
+	for role, rel := range rotationStorePaths {
+		doc := h.doc(role)
+		signer := doc["signer"].(map[string]any)
+		h.writeJSON(rel, map[string]any{"secret_store": doc["secret_store"],
+			"signing_keys": []any{map[string]any{"name": signer["key_name"], "public_key_hex": signer["public_key_hex"]}}}, 0o644)
+	}
+	h.makeNextKeys()
 	for _, pid := range []string{"4101", "4102", "4103", "4104"} {
 		if err := os.MkdirAll(filepath.Join(h.state, "proc", pid), 0o755); err != nil {
 			t.Fatal(err)
@@ -529,22 +461,6 @@ func TestSigningKeyRotationDelayedStandInBindsItsPortBeforeWaiting(t *testing.T)
 	h.waitAccepting("egs", true)
 }
 
-// fakeOpenSSL installs the fake openssl, making keys from seedHex when it
-// is not empty. It records the environment it was started with in
-// openssl-env.<pid>.
-func (h *rotationHost) fakeOpenSSL(seedHex string) {
-	h.t.Helper()
-	self, err := os.Executable()
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	script := fmt.Sprintf("#!/bin/bash\nenv > %q.$$\nexport %s=1 FAKE_STATE=%q FAKE_OPENSSL_SEED_HEX=%q\nexec %q \"$@\"\n",
-		filepath.Join(h.state, "openssl-env"), fakeOpenSSLEnv, h.state, seedHex, self)
-	if err := os.WriteFile(filepath.Join(h.root, "usr/bin/openssl"), []byte(script), 0o755); err != nil {
-		h.t.Fatal(err)
-	}
-}
-
 func (h *rotationHost) path(rel string) string { return filepath.Join(h.root, rel) }
 
 func (h *rotationHost) write(rel string, data []byte, mode os.FileMode) {
@@ -583,6 +499,45 @@ func (h *rotationHost) doc(name string) map[string]any {
 		h.t.Fatal(err)
 	}
 	return doc
+}
+
+// makeNextKeys gives each service that uses its newest key another one, as
+// `vault_setup.sh configure --new-signing-key` does.
+func (h *rotationHost) makeNextKeys() {
+	h.t.Helper()
+	for role := range rotationStorePaths {
+		h.editStore(role, func(d map[string]any) {
+			keys := d["signing_keys"].([]any)
+			if keys[len(keys)-1].(map[string]any)["name"] != h.doc(role)["signer"].(map[string]any)["key_name"] {
+				return
+			}
+			public, _, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			d["signing_keys"] = append(keys, map[string]any{"name": fmt.Sprintf("%s-signing-%d", role, len(keys)+1),
+				"public_key_hex": hex.EncodeToString(public)})
+		})
+	}
+}
+
+// storeDoc is what vault_setup.sh wrote for role.
+func (h *rotationHost) storeDoc(role string) map[string]any {
+	h.t.Helper()
+	var doc map[string]any
+	if err := json.Unmarshal(h.read(rotationStorePaths[role]), &doc); err != nil {
+		h.t.Fatal(err)
+	}
+	return doc
+}
+
+func (h *rotationHost) storeKeys(role string) []any { return h.storeDoc(role)["signing_keys"].([]any) }
+
+func (h *rotationHost) editStore(role string, change func(map[string]any)) {
+	h.t.Helper()
+	doc := h.storeDoc(role)
+	change(doc)
+	h.writeJSON(rotationStorePaths[role], doc, 0o644)
 }
 
 func (h *rotationHost) edit(name string, change func(map[string]any)) {
@@ -706,7 +661,6 @@ func (h *rotationHost) command(args ...string) *exec.Cmd {
 	cmd.Env = append(append(os.Environ(),
 		"SIGNING_KEY_ROTATION_TEST_SYSTEMCTL="+filepath.Join(h.bin, "systemctl"),
 		"SIGNING_KEY_ROTATION_TEST_CURL="+filepath.Join(h.bin, "curl"),
-		"SIGNING_KEY_ROTATION_TEST_OPENSSL="+h.path("usr/bin/openssl"),
 		"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=60",
 		"SIGNING_KEY_ROTATION_TEST_PROC="+filepath.Join(h.state, "proc"),
 	), h.env...)
@@ -739,9 +693,10 @@ func (h *rotationHost) report(stdout, stderr string, code int) map[string]any {
 	return report
 }
 
-// apply runs apply and requires it to rotate.
+// apply runs apply and requires it to rotate, once each service has a next key.
 func (h *rotationHost) apply() map[string]any {
 	h.t.Helper()
+	h.makeNextKeys()
 	stdout, stderr, code := h.run("apply")
 	report := h.report(stdout, stderr, code)
 	if code != 0 || report["result"] != "rotated" {
@@ -750,9 +705,11 @@ func (h *rotationHost) apply() map[string]any {
 	return report
 }
 
-// requireReady runs check and requires it to find nothing to refuse.
+// requireReady runs check and requires it to find nothing to refuse, once
+// each service has a next key.
 func (h *rotationHost) requireReady() {
 	h.t.Helper()
+	h.makeNextKeys()
 	stdout, stderr, code := h.run("check")
 	if report := h.report(stdout, stderr, code); code != 0 || report["result"] != "ready" {
 		h.t.Fatalf("check exit %d problems %v\nstderr %s", code, report["problems"], stderr)
@@ -803,33 +760,25 @@ func fileModeOf(t *testing.T, path string) os.FileMode {
 	return info.Mode()
 }
 
-// rotatedSigner checks a rotated signer object: an Ed25519 seed and its
-// public key, the key ID scripts/internal/signingkeygen gives it, and not a
-// known key. It returns the seed in hex.
-func rotatedSigner(t *testing.T, role string, signer map[string]any) (seedHex string, public string, keyID string) {
-	t.Helper()
-	seedHex, _ = signer["private_key_hex"].(string)
-	public, _ = signer["public_key_hex"].(string)
-	keyID, _ = signer["key_id"].(string)
-	seed, err := hex.DecodeString(seedHex)
-	if err != nil || len(seed) != ed25519.SeedSize {
-		t.Fatalf("%s signer.private_key_hex is not a 32-byte seed", role)
+// rotatedSigner checks a rotated signer object: the newest key that the
+// secret store has for role, under the key ID made from its public half.
+func (h *rotationHost) rotatedSigner(role string) (public string, keyID string) {
+	h.t.Helper()
+	signer := h.doc(role)["signer"].(map[string]any)
+	keys := h.storeKeys(role)
+	newest := keys[len(keys)-1].(map[string]any)
+	public = newest["public_key_hex"].(string)
+	raw, err := hex.DecodeString(public)
+	if err != nil {
+		h.t.Fatal(err)
 	}
-	derived := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
-	if hex.EncodeToString(derived) != public {
-		t.Fatalf("%s signer.public_key_hex is not the public key of its seed", role)
+	sum := sha256.Sum256(raw)
+	keyID = role + "-" + hex.EncodeToString(sum[:8])
+	want := map[string]any{"algorithm": "ed25519", "key_id": keyID, "key_name": newest["name"], "public_key_hex": public}
+	if !reflect.DeepEqual(signer, want) {
+		h.t.Fatalf("%s.json signer is %v, want %v", role, signer, want)
 	}
-	sum := sha256.Sum256(derived)
-	if want := role + "-" + hex.EncodeToString(sum[:8]); keyID != want {
-		t.Fatalf("%s signer.key_id = %q, want %q (the key ID signingkeygen gives)", role, keyID, want)
-	}
-	if signer["algorithm"] != "ed25519" || len(signer) != 4 {
-		t.Fatalf("%s signer is not exactly the four fields signingkeygen writes: %v", role, keysOf(signer))
-	}
-	if err := knownkeys.CheckPrivate(role+" signer", seed); err != nil {
-		t.Fatal(err)
-	}
-	return seedHex, public, keyID
+	return public, keyID
 }
 
 func keysOf(doc map[string]any) []string {
@@ -879,12 +828,13 @@ func TestSigningKeyRotationCheckChangesNothing(t *testing.T) {
 	current := report["current"].(map[string]any)
 	for role, keyID := range map[string]string{"ags": "ags-key-1", "egs": "egs-key-1"} {
 		entry := current[role].(map[string]any)
-		if entry["key_id"] != keyID || entry["private_seed_is_one_byte_repeated"] != true {
+		if !reflect.DeepEqual(entry, h.doc(role)["signer"]) || entry["key_id"] != keyID {
 			t.Fatalf("check reports %s as %v", role, entry)
 		}
 	}
 	changes := fmt.Sprint(report["changes"])
-	for _, want := range []string{"ags.json signer", "egs.json signer", "instead of ags-key-1", "revoked_signers: add ags-key-1",
+	for _, want := range []string{"ags.json signer: the AGS key ags-signing-2 instead of ags-signing-1",
+		"egs.json signer: the EGS key egs-signing-2 instead of egs-signing-1", "instead of ags-key-1", "revoked_signers: add ags-key-1",
 		"update_revision: 1 to 2", "verification.trust_model", "verification.provenance", "verification.derivation_attestation",
 		"verification.workload_identity_binding", "workload_grants: the new AGS key ID in 2 rule(s)",
 		"ARS index /var/lib/ars/index.json: its 3 record(s)", "empty index"} {
@@ -898,7 +848,7 @@ func TestSigningKeyRotationCheckChangesNothing(t *testing.T) {
 	if !reflect.DeepEqual(h.snapshot(), before) || h.backupDirs() != nil {
 		t.Fatal("check changed a config or the index, or wrote a backup")
 	}
-	if calls := append(h.serviceCalls(), h.calls("openssl")...); len(calls) != 0 {
+	if calls := h.serviceCalls(); len(calls) != 0 {
 		t.Fatalf("check ran %q", calls)
 	}
 	for _, unit := range []string{"ars", "egs", "ags", "es"} {
@@ -907,21 +857,14 @@ func TestSigningKeyRotationCheckChangesNothing(t *testing.T) {
 			t.Fatalf("check did not ask how %s starts", unit)
 		}
 	}
-	for _, secret := range []string{agsExampleSeedHex, egsExampleSeedHex, "private_key_hex"} {
-		if strings.Contains(stdout+stderr, secret) {
-			t.Fatalf("check printed private key material (%s…)", secret[:8])
-		}
-	}
 }
 
 // TestSigningKeyRotationApplyRotatesAllThreeConfigs runs apply on the box as
 // it is, under umask 000, and checks every config it writes, ARS's index,
-// the order of the restarts, the backup, and that no output and no child's
-// environment holds a private key.
+// the order of the restarts, and the backup.
 func TestSigningKeyRotationApplyRotatesAllThreeConfigs(t *testing.T) {
 	// Not parallel: it changes the process-wide umask while apply runs.
 	h := newRotationHost(t)
-	h.env = append(h.env, "SIGNING_KEY_ROTATION_MARKER=reaches-a-child")
 	before := h.snapshot()
 	beforeDocs := map[string]map[string]any{"ags": h.doc("ags"), "egs": h.doc("egs"), "es": h.doc("es")}
 	// A backup root another run left open to reading: apply makes it 0700.
@@ -940,11 +883,8 @@ func TestSigningKeyRotationApplyRotatesAllThreeConfigs(t *testing.T) {
 	}
 
 	ags, egs, es := h.doc("ags"), h.doc("egs"), h.doc("es")
-	agsSeed, agsPublic, agsID := rotatedSigner(t, "ags", ags["signer"].(map[string]any))
-	egsSeed, egsPublic, egsID := rotatedSigner(t, "egs", egs["signer"].(map[string]any))
-	if agsPublic == egsPublic {
-		t.Fatal("AGS and EGS got the same key")
-	}
+	agsPublic, agsID := h.rotatedSigner("ags")
+	egsPublic, egsID := h.rotatedSigner("egs")
 	policy := egs["runtime_trust"].(map[string]any)["signer_policy"].(map[string]any)
 	if !reflect.DeepEqual(policy["allowed_signers"], []any{agsID}) || !reflect.DeepEqual(policy["revoked_signers"], []any{"ags-key-1"}) {
 		t.Fatalf("EGS signer policy after the rotation: %v", policy)
@@ -1069,33 +1009,9 @@ func TestSigningKeyRotationApplyRotatesAllThreeConfigs(t *testing.T) {
 			t.Fatalf("manifest entry %v does not record the config before and after", entry)
 		}
 	}
-	summary, err := os.ReadFile(filepath.Join(dirs[0], "summary.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	outputs := stdout + stderr + string(summary) + string(data)
-	for _, secret := range []string{agsSeed, egsSeed, agsExampleSeedHex, egsExampleSeedHex, "private_key_hex"} {
-		if strings.Contains(outputs, secret) {
-			t.Fatalf("apply printed or summarised private key material (%s…)", secret[:8])
-		}
-	}
 	newKeys := report["new"].(map[string]any)
 	if newKeys["ags"].(map[string]any)["key_id"] != agsID || newKeys["egs"].(map[string]any)["key_id"] != egsID {
 		t.Fatalf("report names new keys %v", newKeys)
-	}
-	if got := len(h.calls("openssl genpkey")); got != 2 {
-		t.Fatalf("apply made %d keys, want 2", got)
-	}
-	// openssl gets only PATH and LC_ALL from the rotation.
-	envs, _ := filepath.Glob(filepath.Join(h.state, "openssl-env.*"))
-	if len(envs) != 4 {
-		t.Fatalf("openssl ran %d times, want 4", len(envs))
-	}
-	for _, path := range envs {
-		env, _ := os.ReadFile(path)
-		if strings.Contains(string(env), "SIGNING_KEY_ROTATION") || !strings.Contains(string(env), "LC_ALL=C") {
-			t.Fatalf("openssl's environment is not the rotation's own:\n%s", env)
-		}
 	}
 	h.requireReady()
 }
@@ -1318,50 +1234,148 @@ func TestSigningKeyRotationRollbackCommand(t *testing.T) {
 	}
 }
 
-// TestSigningKeyRotationBackupWithoutItsPrivateKeys: once the rotated host
-// has run its smoke test, the rotation section has the operator delete the
-// backup's copies of ags.json and egs.json, which hold the old private keys,
-// and keep its ars-index.json and es.json, which the Revoke runbook's step 7
-// reads to carry over the revocations of the records the rotation retired
-// (red-team D of PR #122). check then finds nothing to refuse, a second
-// rotation runs, and a rollback of that folder is refused with nothing
-// changed.
-func TestSigningKeyRotationBackupWithoutItsPrivateKeys(t *testing.T) {
+// keysInConfigs makes the host one that was set up before the secret store:
+// AGS and EGS have their private keys in their configs, and the store has the
+// first key of each, which neither uses. It returns the private keys in hex.
+func (h *rotationHost) keysInConfigs() []string {
+	h.t.Helper()
+	var private []string
+	es := h.doc("es")
+	verification := es["verification"].(map[string]any)
+	for role, entries := range map[string][]string{
+		"ags": {"provenance", "derivation_attestation", "workload_identity_binding"},
+		"egs": {"trust_model"},
+	} {
+		h.editStore(role, func(d map[string]any) {
+			first := d["signing_keys"].([]any)[1].(map[string]any)
+			first["name"] = role + "-signing-1"
+			d["signing_keys"] = []any{first}
+		})
+		public, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		seed := hex.EncodeToString(key.Seed())
+		private = append(private, seed)
+		h.edit(role, func(d map[string]any) {
+			signer := d["signer"].(map[string]any)
+			delete(signer, "key_name")
+			signer["private_key_hex"], signer["public_key_hex"] = seed, hex.EncodeToString(public)
+			delete(d, "secret_store")
+		})
+		for _, entry := range entries {
+			verification[entry].(map[string]any)["public_key_hex"] = hex.EncodeToString(public)
+		}
+	}
+	h.writeJSON(rotationConfigPaths["es"], es, 0o640)
+	return private
+}
+
+// TestSigningKeyRotationMovesAHostToTheSecretStore: a host that has its
+// signing keys in ags.json and egs.json gets the ones of the store and the way
+// there, no output names a private key, and a rollback puts the files back.
+func TestSigningKeyRotationMovesAHostToTheSecretStore(t *testing.T) {
 	t.Parallel()
 
 	h := newRotationHost(t)
-	backup := h.apply()["backup_dir"].(string)
-	for _, name := range []string{"ags.json", "egs.json"} {
-		data, err := os.ReadFile(filepath.Join(backup, name))
-		if err != nil || !strings.Contains(string(data), "private_key_hex") {
-			t.Fatalf("control: the backup's %s holds no private key: %v", name, err)
-		}
-		if err := os.Remove(filepath.Join(backup, name)); err != nil {
-			t.Fatal(err)
+	private := h.keysInConfigs()
+	before := h.snapshot()
+	checked, checkErr, code := h.run("check")
+	report := h.report(checked, checkErr, code)
+	if changes := fmt.Sprint(report["changes"]); code != 0 ||
+		!strings.Contains(changes, "ags.json signer: the AGS key ags-signing-1 instead of the one in the file, and the secret_store that has it") ||
+		!strings.Contains(changes, "egs.json signer: the EGS key egs-signing-1 instead of the one in the file, and the secret_store that has it") {
+		t.Fatalf("check exit %d changes %v problems %v\nstderr %s", code, report["changes"], report["problems"], checkErr)
+	}
+	stdout, stderr, code := h.run("apply")
+	report = h.report(stdout, stderr, code)
+	if code != 0 || report["result"] != "rotated" {
+		t.Fatalf("apply exit %d result %v failure %v problems %v\nstderr %s", code, report["result"], report["failure"], report["problems"], stderr)
+	}
+	for _, role := range []string{"ags", "egs"} {
+		h.rotatedSigner(role)
+		want := h.storeDoc(role)["secret_store"]
+		if got := h.doc(role)["secret_store"]; got == nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s.json secret_store is %v, want %v", role, got, want)
 		}
 	}
-	for _, name := range []string{"es.json", "ars-index.json"} {
-		data, err := os.ReadFile(filepath.Join(backup, name))
-		if err != nil || strings.Contains(string(data), "private_key_hex") {
-			t.Fatalf("the backup's %s, which step 7 reads: %v, or it holds a private key", name, err)
+	if _, err := agsconfig.Load(h.path(rotationConfigPaths["ags"])); err != nil {
+		t.Fatalf("AGS refuses ags.json: %v", err)
+	}
+	if _, err := egsconfig.Load(h.path(rotationConfigPaths["egs"])); err != nil {
+		t.Fatalf("EGS refuses egs.json: %v", err)
+	}
+	backup := report["backup_dir"].(string)
+	summary, err := os.ReadFile(filepath.Join(backup, "summary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rolledBack, rollbackErr, code := h.run("rollback", "--backup-dir", backup)
+	if code != 0 || !sameAfterRollback(t, h.snapshot(), before) {
+		t.Fatalf("rollback exit %d, or the files are not the ones before the rotation\n%s", code, rollbackErr)
+	}
+	outputs := checked + checkErr + stdout + stderr + string(summary) + rolledBack + rollbackErr
+	for _, secret := range append(private, "private_key_hex") {
+		if strings.Contains(outputs, secret) {
+			t.Fatalf("an output holds private key material (%s…)", secret[:8])
 		}
 	}
 	h.requireReady()
-	before := h.snapshot()
-	// The refusal is the rotation tool's own, naming a copy that is gone,
-	// not a crash that also exits 1 (check 01 of PR #150, N2).
-	_, stderr, code := h.runChangingNothing("rollback", "--backup-dir", backup)
-	refused := false
-	for _, name := range []string{"ags.json", "egs.json"} {
-		refused = refused || stderr == "remote alpha signing key rotation refused: cannot open "+filepath.Join(backup, name)+": No such file or directory\n"
+}
+
+// TestSigningKeyRotationTakesWhatVaultSetupWrites: the rotation reads the file
+// that vault_setup.sh writes for AGS after it has made the next key.
+func TestSigningKeyRotationTakesWhatVaultSetupWrites(t *testing.T) {
+	t.Parallel()
+
+	h := newVaultHost(t)
+	h.init(t)
+	h.run(t, "configure --new-signing-key ags", [2]string{"paste): ", h.key + "\n"}).requireGood(t)
+	var written struct {
+		SecretStore map[string]any `json:"secret_store"`
+		SigningKeys []struct {
+			Name         string `json:"name"`
+			PublicKeyHex string `json:"public_key_hex"`
+		} `json:"signing_keys"`
 	}
-	if code != 1 || !refused {
-		t.Fatalf("rollback of a backup without its private keys exited %d with stderr %q, want 1 and one refused line naming its missing ags.json or egs.json", code, stderr)
+	if err := json.Unmarshal(h.read(t, "etc/secret-store/ags.json"), &written); err != nil {
+		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(h.snapshot(), before) {
-		t.Fatal("a refused rollback changed a file")
+	if len(written.SigningKeys) != 2 {
+		t.Fatalf("vault_setup.sh wrote %d signing keys, not 2", len(written.SigningKeys))
 	}
-	h.apply()
+	inUse, next := written.SigningKeys[0], written.SigningKeys[1]
+	config, err := json.Marshal(map[string]any{"secret_store": written.SecretStore, "signer": map[string]any{
+		"algorithm": "ed25519", "key_id": "ags-key-1", "key_name": inUse.Name, "public_key_hex": inUse.PublicKeyHex}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := exec.Command("python3", "-I", "-B", "-c", `
+import json, runpy, sys
+m = runpy.run_path(sys.argv[1])
+m["set_host_root"](sys.argv[2])
+print(json.dumps(m["new_signer"]("ags", "/etc/secret-store/ags.json", json.loads(sys.argv[3]))))
+`, repoPath(rotateSigningKeysPython), h.folder, string(config))
+	read.Dir = t.TempDir()
+	var stderr bytes.Buffer
+	read.Stderr = &stderr
+	out, err := read.Output()
+	if err != nil {
+		t.Fatalf("the rotation refuses what vault_setup.sh wrote: %v\n%s", err, stderr.String())
+	}
+	var got []map[string]any
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	public, err := hex.DecodeString(next.PublicKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []map[string]any{{"algorithm": "ed25519", "key_id": "ags-" + sha256Hex(public)[:16], "key_name": next.Name,
+		"public_key_hex": next.PublicKeyHex}, written.SecretStore}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("the rotation takes %v, want %v", got, want)
+	}
 }
 
 // TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest: a rollback
@@ -1628,8 +1642,8 @@ func TestSigningKeyRotationUpdatesWorkloadGrants(t *testing.T) {
 func TestSigningKeyRotationRefuses(t *testing.T) {
 	t.Parallel()
 
-	signer := `{"algorithm": "ed25519", "key_id": "shadow-ags", "private_key_hex": "` + strings.Repeat("ab", 32) +
-		`", "public_key_hex": "` + strings.Repeat("cd", 32) + `"}`
+	signer := `{"algorithm": "ed25519", "key_id": "shadow-ags", "key_name": "ags-signing-2", "public_key_hex": "` +
+		strings.Repeat("cd", 32) + `"}`
 	for _, tc := range []struct {
 		name      string
 		setup     func(t *testing.T, h *rotationHost)
@@ -1710,8 +1724,7 @@ func TestSigningKeyRotationRefuses(t *testing.T) {
 		{"AGS and EGS share a key", func(t *testing.T, h *rotationHost) {
 			egs := h.doc("egs")["signer"].(map[string]any)
 			h.edit("ags", func(d map[string]any) {
-				signer := d["signer"].(map[string]any)
-				signer["private_key_hex"], signer["public_key_hex"] = egs["private_key_hex"], egs["public_key_hex"]
+				d["signer"].(map[string]any)["public_key_hex"] = egs["public_key_hex"]
 			})
 		}, "AGS and EGS sign with the same key", false, false},
 		{"es.json is world-readable", func(t *testing.T, h *rotationHost) {
@@ -1865,10 +1878,72 @@ func TestSigningKeyRotationRefuses(t *testing.T) {
 			h.waitAccepting("egs", false)
 		}, "must all run", false, false},
 		{"ES does not answer", func(t *testing.T, h *rotationHost) { h.mark("unhealthy") }, "must all run", false, false},
-		{"openssl gives a known key", func(t *testing.T, h *rotationHost) { h.fakeOpenSSL(strings.Repeat("11", 32)) }, "known key", true, true},
-		{"openssl gives AGS and EGS the same key", func(t *testing.T, h *rotationHost) {
-			h.fakeOpenSSL("8f1d2c3b4a596877e6d5c4b3a2918f7e6d5c4b3a29180716253443526170819a")
-		}, "openssl gave AGS and EGS the same key", true, true},
+		{"AGS uses the newest key", func(t *testing.T, h *rotationHost) {
+			h.editStore("ags", func(d map[string]any) { d["signing_keys"] = d["signing_keys"].([]any)[:1] })
+		}, "ags.json signs with ags-signing-1, the newest key in /etc/execution-substrate/secret-store/ags.json: make the next one with `scripts/vault_setup.sh configure --new-signing-key ags`", false, false},
+		{"EGS uses the newest key", func(t *testing.T, h *rotationHost) {
+			h.editStore("egs", func(d map[string]any) { d["signing_keys"] = d["signing_keys"].([]any)[:1] })
+		}, "make the next one with `scripts/vault_setup.sh configure --new-signing-key egs`", false, false},
+		{"AGS uses a key that vault_setup.sh did not make", func(t *testing.T, h *rotationHost) {
+			h.editStore("ags", func(d map[string]any) { d["signing_keys"] = d["signing_keys"].([]any)[1:] })
+		}, "ags.json signs with ags-signing-1, which is not among the keys in", false, false},
+		{"AGS's key has another public half in the store", func(t *testing.T, h *rotationHost) {
+			h.editStore("ags", func(d map[string]any) {
+				d["signing_keys"].([]any)[0].(map[string]any)["public_key_hex"] = strings.Repeat("ab", 32)
+			})
+		}, "ags.json signs with ags-signing-1, which is not among the keys in", false, false},
+		{"AGS has its key in the file and a way to the store", func(t *testing.T, h *rotationHost) {
+			h.keysInConfigs()
+			h.edit("ags", func(d map[string]any) { d["secret_store"] = h.storeDoc("ags")["secret_store"] })
+		}, "ags.json has its signing key in the file, and other fields than", false, false},
+		{"EGS has its key in the file and a key name", func(t *testing.T, h *rotationHost) {
+			h.keysInConfigs()
+			h.edit("egs", func(d map[string]any) { d["signer"].(map[string]any)["key_name"] = "egs-signing-1" })
+		}, "egs.json has its signing key in the file, and other fields than", false, false},
+		{"EGS signs through another store", func(t *testing.T, h *rotationHost) {
+			h.edit("egs", func(d map[string]any) {
+				d["secret_store"].(map[string]any)["base_url"] = "https://127.0.0.1:8201"
+			})
+		}, "egs.json secret_store is not the one in", false, false},
+		{"a run of vault_setup.sh was cut off", func(t *testing.T, h *rotationHost) {
+			h.editStore("ags", func(d map[string]any) { d["unfinished_signing_key"] = "ags-signing-3" })
+		}, "names a signing key that is not finished: run `scripts/vault_setup.sh configure` once", false, false},
+		{"the store's file has a field the rotation does not know", func(t *testing.T, h *rotationHost) {
+			h.editStore("ags", func(d map[string]any) { d["retired_keys"] = []any{} })
+		}, "not exactly ['secret_store', 'signing_keys']", false, false},
+		{"the store's file has a key with a field the rotation does not know", func(t *testing.T, h *rotationHost) {
+			h.editStore("egs", func(d map[string]any) { d["signing_keys"].([]any)[1].(map[string]any)["retired"] = true })
+		}, "signing_keys is not a list of keys, each with exactly ['name', 'public_key_hex']", false, false},
+		{"the store's file has a public key that is none", func(t *testing.T, h *rotationHost) {
+			h.editStore("egs", func(d map[string]any) { d["signing_keys"].([]any)[1].(map[string]any)["public_key_hex"] = "ab" })
+		}, "signing_keys is not a list of keys", false, false},
+		{"the store's file has no keys", func(t *testing.T, h *rotationHost) {
+			h.editStore("egs", func(d map[string]any) { d["signing_keys"] = []any{} })
+		}, "signing_keys is not a list of keys", false, false},
+		{"others can write the store's file", func(t *testing.T, h *rotationHost) {
+			if err := os.Chmod(h.path(rotationStorePaths["ags"]), 0o666); err != nil {
+				t.Fatal(err)
+			}
+		}, "secret-store/ags.json is not a file root owns with one link that neither its group nor others can write", false, false},
+		{"others can write the folder of the store's files", func(t *testing.T, h *rotationHost) {
+			if err := os.Chmod(h.path("etc/execution-substrate/secret-store"), 0o777); err != nil {
+				t.Fatal(err)
+			}
+		}, "the folder /etc/execution-substrate/secret-store is writable by its group or others", false, false},
+		{"the host has no secret store yet", func(t *testing.T, h *rotationHost) {
+			if err := os.Remove(h.path(rotationStorePaths["ags"])); err != nil {
+				t.Fatal(err)
+			}
+		}, "cannot open /etc/execution-substrate/secret-store/ags.json", false, false},
+		{"EGS revokes AGS's next key", func(t *testing.T, h *rotationHost) {
+			public, err := hex.DecodeString(h.storeKeys("ags")[1].(map[string]any)["public_key_hex"].(string))
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.edit("egs", func(d map[string]any) {
+				d["runtime_trust"].(map[string]any)["signer_policy"].(map[string]any)["revoked_signers"] = []any{"ags-" + sha256Hex(public)[:16]}
+			})
+		}, "the key that AGS would get: make another", false, false},
 		{"others can write the folder above the backup root", func(t *testing.T, h *rotationHost) {
 			if err := os.Chmod(h.path("var/backups"), 0o777); err != nil {
 				t.Fatal(err)
@@ -1878,10 +1953,6 @@ func TestSigningKeyRotationRefuses(t *testing.T) {
 		{"the disk fills while the backup is written", func(t *testing.T, h *rotationHost) {
 			h.env = append(h.env, "SIGNING_KEY_ROTATION_TEST_FAIL_AT=backup-written")
 		}, "No space left on device; nothing was changed", true, true},
-		{"openssl gives something other than an Ed25519 key", func(t *testing.T, h *rotationHost) { h.mark("openssl-bad-der") },
-			"did not give an Ed25519 PKCS #8 private key", true, true},
-		{"openssl gives something other than an Ed25519 public key", func(t *testing.T, h *rotationHost) { h.mark("openssl-bad-pub-der") },
-			"did not give an Ed25519 public key", true, true},
 	} {
 		for _, mode := range []string{"check", "apply"} {
 			if tc.applyOnly && mode == "check" {
@@ -2081,7 +2152,7 @@ func TestSigningKeyRotationReportsWhenItsSummaryCannotBeWritten(t *testing.T) {
 	if strings.Contains(stderr, "refused") || !strings.Contains(stderr, "the result is rotated, but") || !strings.Contains(stderr, "summary.json could not be written") {
 		t.Fatalf("apply's last line: %s", stderr)
 	}
-	rotatedSigner(t, "ags", h.doc("ags")["signer"].(map[string]any))
+	h.rotatedSigner("ags")
 }
 
 // TestSigningKeyRotationRollbackTriesEveryStep: EGS fails to restart every
@@ -2600,28 +2671,4 @@ print(json.dumps({
 			t.Fatalf("the rotation's %s fields %v are not %T's %v", tc.list, got, tc.value, want)
 		}
 	}
-}
-
-// TestSigningKeyRotationKeysFromOpenSSL runs apply with the openssl of the
-// machine running the test, as the box's /usr/bin/openssl runs it, and
-// checks the keys it gives with crypto/ed25519. The rotation runs only on
-// the Linux box, whose /usr/bin/openssl is OpenSSL. The /usr/bin/openssl of
-// macOS is LibreSSL, whose genpkey has no Ed25519, so the test skips itself
-// on any other system. On Linux a missing or unfit openssl fails it.
-func TestSigningKeyRotationKeysFromOpenSSL(t *testing.T) {
-	t.Parallel()
-
-	if runtime.GOOS != "linux" {
-		t.Skip("the rotation runs only on the Linux box, whose /usr/bin/openssl is OpenSSL")
-	}
-	h := newRotationHost(t)
-	if err := os.Remove(h.path("usr/bin/openssl")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("/usr/bin/openssl", h.path("usr/bin/openssl")); err != nil {
-		t.Fatal(err)
-	}
-	h.apply()
-	rotatedSigner(t, "ags", h.doc("ags")["signer"].(map[string]any))
-	rotatedSigner(t, "egs", h.doc("egs")["signer"].(map[string]any))
 }

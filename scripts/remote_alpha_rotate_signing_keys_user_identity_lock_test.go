@@ -170,6 +170,7 @@ func TestSigningKeyRotationHoldsTheUserIdentityLock(t *testing.T) {
 		h := newRotationHost(t)
 		for _, point := range []string{"user-identity-locked", "inspect-reading", "inspected", "backup-written", "config-temp-written:es",
 			"index-temp-written", "write-summary.json"} {
+			h.makeNextKeys()
 			stdout, stderr, code := h.runPausedAt(point, func() {
 				if !h.userIdentityLockHeld() {
 					t.Errorf("apply at %s: the user identity helper's lock is free", point)
