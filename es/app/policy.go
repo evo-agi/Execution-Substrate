@@ -167,16 +167,30 @@ func readOwnerKey(text string) (ownerpolicy.OwnerKey, error) {
 	if err != nil {
 		return ownerpolicy.OwnerKey{}, err
 	}
-	block, rest := pem.Decode(data)
-	if block == nil || block.Type != "PUBLIC KEY" || len(bytes.TrimSpace(rest)) != 0 {
-		return ownerpolicy.OwnerKey{}, errors.New("the file is not one PEM block PUBLIC KEY: give the public key alone")
+	encoded, err := onePublicKeyBlock(data)
+	if err != nil {
+		return ownerpolicy.OwnerKey{}, err
 	}
-	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+	parsed, err := x509.ParsePKIXPublicKey(encoded)
 	if err != nil {
 		return ownerpolicy.OwnerKey{}, fmt.Errorf("the file has no public key: %w", err)
 	}
 	public, _ := parsed.(*ecdsa.PublicKey)
 	return ownerpolicy.NewOwnerKey(fields[1], fields[0], public)
+}
+
+// onePublicKeyBlock gives the bytes of the one PEM block PUBLIC KEY that data
+// holds, and refuses anything else in it. pem.Decode passes over a block that it
+// cannot read and gives the next one, so a file with a damaged key and a good
+// one would name another key than the owner sees first.
+func onePublicKeyBlock(data []byte) ([]byte, error) {
+	data = bytes.TrimSpace(data)
+	block, rest := pem.Decode(data)
+	if block == nil || len(block.Headers) != 0 || len(rest) != 0 ||
+		!bytes.HasPrefix(data, []byte("-----BEGIN PUBLIC KEY-----")) || bytes.Count(data, []byte("-----BEGIN")) != 1 {
+		return nil, errors.New("the file is not one PEM block PUBLIC KEY: give the public key alone")
+	}
+	return block.Bytes, nil
 }
 
 // statementCommand writes the bytes that an owner key signs. It checks the

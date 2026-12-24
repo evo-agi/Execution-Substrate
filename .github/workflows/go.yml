@@ -199,7 +199,7 @@ jobs:
         run: |
           set -euo pipefail
           engine="$(go list -m -f '{{.Dir}}' github.com/cedar-policy/cedar-go)"
-          go -C "$engine" test . ./internal/... ./x/exp/schema/...
+          go -C "$engine" test ./...
 
       # The list of the tests that cannot pass, or that skip themselves, on
       # the macOS runner of go-macos.yml. The gate checks it there, before it

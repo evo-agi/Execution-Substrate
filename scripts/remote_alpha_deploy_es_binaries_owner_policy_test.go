@@ -1,0 +1,339 @@
+package scripts_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"execution-substrate/es/controlstate"
+	"execution-substrate/es/controlstate/controlstatetest"
+	"execution-substrate/es/ownerpolicy/ownerpolicytest"
+	"execution-substrate/internal/testutil"
+)
+
+// An ES without an owner policy does not start, and the deployment has no
+// automatic rollback. So it installs nothing on a host without one, and it can
+// finish the way out: the first policy is installed while es.service is stopped,
+// and the old ES does not start after that
+// (.docs/system_overview/remote_supported_host_alpha.md).
+
+// ownerPolicyHost is a deployment whose payload holds the ES of this tree, for
+// a host with an es.json that this ES takes.
+type ownerPolicyHost struct {
+	esBinary []byte
+	config   map[string]any
+}
+
+func newOwnerPolicyHost(t *testing.T) ownerPolicyHost {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "es")
+	build := exec.Command("go", "build", "-o", out, "execution-substrate/cmd/es")
+	build.Dir = executionSubstrateRepoRoot
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build es: %v\n%s", err, output)
+	}
+	esBinary, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var example map[string]any
+	if err := json.Unmarshal([]byte(testutil.Read(t, ".examples/config/es.json")), &example); err != nil {
+		t.Fatal(err)
+	}
+	return ownerPolicyHost{esBinary: esBinary, config: testutil.WithFreshSigningKeys(t, example)}
+}
+
+// prepare puts the payload's es and es.json in place. The fake setpriv keeps
+// its arguments in the file it returns, and runs the command as this user.
+func (h ownerPolicyHost) prepare(t *testing.T, f esBinaryDeploymentFixture) (setprivLog string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(f.PayloadDir, "es"), h.esBinary, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	config, err := jsonRoundTrip(h.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config["http"].(map[string]any)["bind_address"] = "127.0.0.1"
+	config["http"].(map[string]any)["port"] = 8445
+	config["state"] = map[string]any{"dir": f.StateDir}
+	h.write(t, f, config)
+	setprivLog = filepath.Join(filepath.Dir(f.StateDir), "setpriv.log")
+	writeExecutable(t, filepath.Join(filepath.Dir(f.StateDir), "bin"), "setpriv", fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+while [ "$1" != "--" ]; do shift; done
+shift
+exec "$@"
+`, setprivLog))
+	return setprivLog
+}
+
+func (h ownerPolicyHost) write(t *testing.T, f esBinaryDeploymentFixture, config map[string]any) {
+	t.Helper()
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.ConfigPath, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// replaceStateDatabase puts what write makes in the place of the installation
+// database.
+func replaceStateDatabase(t *testing.T, f esBinaryDeploymentFixture, write func(path string)) {
+	t.Helper()
+	path := filepath.Join(f.StateDir, controlstate.FileName)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	write(path)
+}
+
+// stateDatabaseSum names the bytes of the installation database, if it is a file.
+func stateDatabaseSum(t *testing.T, f esBinaryDeploymentFixture) string {
+	t.Helper()
+	path := filepath.Join(f.StateDir, controlstate.FileName)
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+		return "no file"
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(readIfExists(path))))
+}
+
+const firstOwnerPolicyAdvice = `install the first owner policy as .docs/system_overview/configuration.md says, ES, "The owner policy"`
+
+func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
+	t.Parallel()
+	host := newOwnerPolicyHost(t)
+	olderFormat := func(format int64) func(*testing.T, esBinaryDeploymentFixture) {
+		return func(t *testing.T, f esBinaryDeploymentFixture) {
+			replaceStateDatabase(t, f, func(path string) { controlstatetest.Write(t, path, format) })
+		}
+	}
+	content := func(data []byte) func(*testing.T, esBinaryDeploymentFixture) {
+		return func(t *testing.T, f esBinaryDeploymentFixture) {
+			replaceStateDatabase(t, f, func(path string) {
+				if err := os.WriteFile(path, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+	installed := func(t *testing.T, f esBinaryDeploymentFixture) {
+		ownerpolicytest.Install(t, f.StateDir, ownerpolicytest.PermitEverything)
+	}
+	configured := func(change func(map[string]any)) func(*testing.T, esBinaryDeploymentFixture) {
+		return func(t *testing.T, f esBinaryDeploymentFixture) {
+			installed(t, f)
+			var config map[string]any
+			if err := json.Unmarshal([]byte(readIfExists(f.ConfigPath)), &config); err != nil {
+				t.Fatal(err)
+			}
+			change(config)
+			host.write(t, f, config)
+		}
+	}
+	const noPolicy = "<database> has no owner policy, so the new ES would not start, and nothing is installed: " + firstOwnerPolicyAdvice
+	const notADatabase = "<database> is not an installation database, so the new ES would not start, and nothing is installed"
+	for name, tc := range map[string]struct {
+		host func(*testing.T, esBinaryDeploymentFixture)
+		// state is the unit's ActiveState and SubState; empty is active/running.
+		state string
+		env   []string
+		// classification and summary are of the check; summary starts with this
+		// text, or ends with what follows "...".
+		classification, summary string
+		// blockers are the scopes of all blockers.
+		blockers string
+		// asked says that the payload's es policy show ran.
+		asked bool
+	}{
+		"a running ES from before the record of decisions": {host: olderFormat(1), classification: "blocker", summary: noPolicy, blockers: "owner_policy"},
+		"a running ES from before the owner policy":        {host: olderFormat(2), classification: "blocker", summary: noPolicy, blockers: "owner_policy"},
+		"a stopped ES from before the owner policy": {host: olderFormat(2), state: "inactive/dead", classification: "blocker", summary: noPolicy,
+			blockers: "service_posture owner_policy"},
+		"no installation database": {host: func(t *testing.T, f esBinaryDeploymentFixture) { replaceStateDatabase(t, f, func(string) {}) },
+			classification: "blocker", summary: "<state.dir> has no installation database, so the new ES would not start, and nothing is installed: " +
+				"run es state init there, then " + firstOwnerPolicyAdvice, blockers: "owner_policy"},
+		"a file that is no database": {host: content(bytes.Repeat([]byte("not a database "), 100)), classification: "blocker", summary: notADatabase, blockers: "owner_policy"},
+		"an empty file":              {host: content(nil), classification: "blocker", summary: notADatabase, blockers: "owner_policy"},
+		"a database of another program": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			path := filepath.Join(f.StateDir, controlstate.FileName)
+			other := []byte(readIfExists(path))
+			other[71] ^= 1
+			if err := os.WriteFile(path, other, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, classification: "blocker", summary: notADatabase, blockers: "owner_policy"},
+		"a folder in its place": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			replaceStateDatabase(t, f, func(path string) {
+				if err := os.Mkdir(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}, classification: "blocker", summary: "could not read <database>, so nothing is installed: ", blockers: "owner_policy"},
+		"a pipe in its place": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			replaceStateDatabase(t, f, func(path string) {
+				if err := syscall.Mkfifo(path, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}, classification: "blocker", summary: notADatabase, blockers: "owner_policy"},
+		"a link in its place": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			path := filepath.Join(f.StateDir, controlstate.FileName)
+			if err := os.Rename(path, path+".moved"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(path+".moved", path); err != nil {
+				t.Fatal(err)
+			}
+		}, classification: "blocker", summary: "could not read <database>, so nothing is installed: ", blockers: "owner_policy"},
+		"no state.dir": {host: configured(func(config map[string]any) { delete(config, "state") }),
+			classification: "blocker", summary: "<es.json> names no state.dir, so the new ES would not start, and nothing is installed: set it", blockers: "owner_policy"},
+		"a state.dir that is no text": {host: configured(func(config map[string]any) { config["state"] = map[string]any{"dir": 1} }),
+			classification: "blocker", summary: "<es.json> names no state.dir, ", blockers: "owner_policy"},
+		"an es.json that cannot be read": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			if err := os.WriteFile(f.ConfigPath, []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, classification: "not_observed", summary: "<es.json> could not be read, so the owner policy was not looked for", blockers: "runtime_config"},
+		// A running ES holds its database, so nothing is asked.
+		"a running ES with a policy": {host: installed, classification: "pass", summary: "es.service runs under an owner policy"},
+		"a stopped ES with a policy": {host: installed, state: "inactive/dead", classification: "pass",
+			summary: "es policy show: revision 1 of the owner policy of installation ", asked: true},
+		"a failed ES with a policy": {host: installed, state: "failed/failed", classification: "pass",
+			summary: "es policy show: revision 1 of the owner policy of installation ", asked: true},
+		"a stopped ES that never had a policy": {state: "inactive/dead", classification: "blocker",
+			summary:  "the new ES would not start, so nothing is installed: es policy show: no owner policy is installed: make revision 1 with es policy draft -installation ",
+			blockers: "service_posture owner_policy", asked: true},
+		"a stopped ES that lacks a later revision": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			installed(t, f)
+			if _, _, _, err := controlstate.Restore(context.Background(), f.StateDir, 0, 2, [32]byte{1}); err != nil {
+				t.Fatal(err)
+			}
+		}, state: "inactive/dead", classification: "blocker", summary: "...the newest one installed; ES starts only under revision 2 or a later one: install the missing ones",
+			blockers: "service_posture owner_policy", asked: true},
+		"es policy show cannot run": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			installed(t, f)
+			writeExecutable(t, filepath.Join(filepath.Dir(f.StateDir), "bin"), "setpriv", "#!/bin/sh\necho \"setpriv: $2 refused\" >&2\nexit 127\n")
+		}, state: "inactive/dead", classification: "blocker", summary: "the new ES would not start, so nothing is installed: setpriv: --regid=es refused",
+			blockers: "service_posture owner_policy"},
+		"es policy show says nothing": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			installed(t, f)
+			writeExecutable(t, filepath.Join(filepath.Dir(f.StateDir), "bin"), "setpriv", "#!/bin/sh\nexit 0\n")
+		}, state: "inactive/dead", classification: "blocker", summary: "the new ES would not start, so nothing is installed: es policy show ended with 0",
+			blockers: "service_posture owner_policy"},
+		// systemd is about to start ES again, which would then hold its database.
+		"an ES between two starts": {host: installed, state: "activating/auto-restart", classification: "not_observed",
+			summary: "es.service neither runs nor is stopped, so the owner policy was not looked for", blockers: "service_posture"},
+		// The stopped unit is let through only when that is its one fault.
+		"a stopped ES of another user": {host: installed, state: "inactive/dead", env: []string{"REMOTE_ALPHA_TEST_SYSTEMCTL_USER=root"},
+			classification: "pass", summary: "es policy show: revision 1 ", blockers: "service_posture", asked: true},
+		// Apply starts nothing when it has nothing to install.
+		"a stopped ES that is the new one": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			installed(t, f)
+			for payload, live := range map[string]string{"es": f.LiveESBinaryPath, "es-runtime-support": f.LiveRuntimePath} {
+				if err := os.WriteFile(live, []byte(readIfExists(filepath.Join(f.PayloadDir, payload))), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}, state: "inactive/dead", classification: "pass", summary: "es policy show: revision 1 ", blockers: "service_posture", asked: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var fixture esBinaryDeploymentFixture
+			var before, setprivLog string
+			payload := runESBinaryDeploymentCheckOnlyWith(t, func(f esBinaryDeploymentFixture) []string {
+				fixture, setprivLog = f, host.prepare(t, f)
+				if tc.host != nil {
+					tc.host(t, f)
+				}
+				before = stateDatabaseSum(t, f)
+				env := tc.env
+				if active, sub, ok := strings.Cut(tc.state, "/"); ok {
+					env = append(env, "REMOTE_ALPHA_TEST_SYSTEMCTL_ACTIVE_STATE="+active, "REMOTE_ALPHA_TEST_SYSTEMCTL_SUB_STATE="+sub)
+				}
+				return env
+			})
+			if stateDatabaseSum(t, fixture) != before {
+				t.Fatal("the check changed the installation database")
+			}
+			database := filepath.Join(fixture.StateDir, controlstate.FileName)
+			status := nestedMap(t, nestedMap(t, payload, "validation"), "owner_policy")
+			summary := fmt.Sprint(status["summary"])
+			want := strings.NewReplacer("<database>", database, "<state.dir>", fixture.StateDir, "<es.json>", fixture.ConfigPath).Replace(tc.summary)
+			ending, isEnding := strings.CutPrefix(want, "...")
+			if status["classification"] != tc.classification || (isEnding && !strings.HasSuffix(summary, ending)) || (!isEnding && !strings.HasPrefix(summary, want)) {
+				t.Fatalf("the check says %v, want %s: %s", status, tc.classification, want)
+			}
+			var scopes []string
+			for _, blocker := range payload["blockers"].([]any) {
+				blocker := blocker.(map[string]any)
+				scopes = append(scopes, fmt.Sprint(blocker["scope"]))
+				switch blocker["scope"] {
+				case "owner_policy":
+					if blocker["summary"] != summary {
+						t.Fatalf("the blocker says %q, and the check %q", blocker["summary"], summary)
+					}
+				case "service_posture":
+					if says := fmt.Sprint(blocker["summary"]); says != "service is not active/running: "+tc.state && len(tc.env) == 0 {
+						t.Fatalf("the unit's blocker says %q", says)
+					}
+				}
+			}
+			if got := strings.Join(scopes, " "); got != tc.blockers || nestedMap(t, payload, "plan")["apply_ready"] != (tc.blockers == "") {
+				t.Fatalf("the blockers are %q, want %q\n%v", got, tc.blockers, payload["blockers"])
+			}
+			wantAsked := "<missing>"
+			if tc.asked {
+				wantAsked = "--reuid=es --regid=es --init-groups --no-new-privs -- " + filepath.Join(fixture.PayloadDir, "es") + " policy show -config " + fixture.ConfigPath + "\n"
+			}
+			if got := readIfExists(setprivLog); got != wantAsked {
+				t.Fatalf("setpriv ran as %q, want %q", got, wantAsked)
+			}
+			// A stopped unit that apply starts is a warning.
+			warned := strings.Contains(fmt.Sprint(payload["warnings"]), "es.service is stopped, and apply starts it with the new ES")
+			posture := nestedMap(t, nestedMap(t, payload, "validation"), "es_service_posture")
+			if lets := tc.state != "" && tc.blockers == ""; warned != lets || (lets && posture["classification"] != "warning") {
+				t.Fatalf("the unit is %v, the warnings are %v", posture, payload["warnings"])
+			}
+		})
+	}
+}
+
+// Apply on a host without a policy installs and restarts nothing, and after the
+// first policy it starts the stopped unit with the new ES.
+func TestRemoteAlphaESBinaryDeploymentAppliesOnceTheOwnerPolicyIsInstalled(t *testing.T) {
+	t.Parallel()
+	host := newOwnerPolicyHost(t)
+	apply := func(t *testing.T, state func(f esBinaryDeploymentFixture)) esBinaryDeploymentApplyRun {
+		return runESBinaryDeploymentApply(t, "", func(f esBinaryDeploymentFixture) []string {
+			host.prepare(t, f)
+			state(f)
+			return []string{"REMOTE_ALPHA_TEST_STOPPED_UNTIL=" + filepath.Join(filepath.Dir(f.StateDir), "restarted")}
+		})
+	}
+	without := apply(t, func(f esBinaryDeploymentFixture) {
+		replaceStateDatabase(t, f, func(path string) { controlstatetest.Write(t, path, 2) })
+	})
+	if without.err == nil || without.summary["overall_classification"] != "blocker" || !strings.Contains(fmt.Sprint(without.summary["blockers"]), firstOwnerPolicyAdvice) ||
+		readIfExists(without.fixture.MutationLogPath) != "<missing>" || readIfExists(without.fixture.LiveESBinaryPath) != "old es live binary\n" {
+		t.Fatalf("apply without an owner policy: %v\n%s", without.err, without.output)
+	}
+	with := apply(t, func(f esBinaryDeploymentFixture) {
+		ownerpolicytest.Install(t, f.StateDir, ownerpolicytest.PermitEverything)
+	})
+	if with.err != nil || with.summary["overall_classification"] != "pass" || strings.Join(with.calls, "\n") != strings.Join(esBinaryDeploymentApplyCalls(1), "\n") ||
+		readIfExists(with.fixture.LiveESBinaryPath) != string(host.esBinary) {
+		t.Fatalf("apply with an owner policy: %v, calls %q\n%s", with.err, with.calls, with.output)
+	}
+}

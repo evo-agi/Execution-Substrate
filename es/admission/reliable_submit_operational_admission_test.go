@@ -277,8 +277,10 @@ func TestOperationalRetainedAdmissionCuts(t *testing.T) {
 			}
 		})
 		before := operationalPrestageStateAt(t, f)
+		logs := captureLog(t)
 		out := service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
 		assertOperationalRefusal(t, f, before, out, reliablesubmit.OperationalDenied)
+		requireFailedRuleLines(t, logs.String(), 0)
 		if asked.Load() == 0 || evaluated.Load() == 0 {
 			t.Fatal("retained denial bypassed the owner policy")
 		}
@@ -291,8 +293,10 @@ func TestOperationalRetainedAdmissionCuts(t *testing.T) {
 			s.ownerPolicy = testOwnerPolicy(t, ownerpolicytest.PermitEverything+failingRule)
 		})
 		before := operationalPrestageStateAt(t, f)
+		logs := captureLog(t)
 		out := service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
 		assertOperationalRefusal(t, f, before, out, reliablesubmit.OperationalDenied)
+		requireFailedRuleLines(t, logs.String(), 1)
 	})
 	t.Run("another owner policy that permits exactly this run", func(t *testing.T) {
 		f := operationalSeedIntent(t)

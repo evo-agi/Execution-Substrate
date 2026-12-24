@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 
@@ -72,4 +73,24 @@ when {
 };
 `, testGrantCaller, identity.ArtifactDigest, identity.PublisherPrincipal, record.Seal.KeyID,
 		runtimeProfileDefaultStaticScript, plan.resources.cpu, plan.resources.memoryMB)
+}
+
+// requireFailedRuleLines requires that logs has count lines on a rule that
+// failed, and that each names failingRule and nothing of its text.
+func requireFailedRuleLines(t testing.TB, logs string, count int) {
+	t.Helper()
+	var lines []string
+	for line := range strings.Lines(logs) {
+		if strings.Contains(line, "es policy: ") {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != count {
+		t.Fatalf("the log has %d lines on the owner policy, want %d: %q", len(lines), count, lines)
+	}
+	for _, line := range lines {
+		if !strings.Contains(line, "es policy: refused a run: ") || !strings.Contains(line, "overflow") || strings.Contains(line, "context.cpu") {
+			t.Fatalf("the log says %q", line)
+		}
+	}
 }

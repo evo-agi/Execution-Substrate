@@ -115,9 +115,10 @@ tests of every package of the module. One more step runs
 only on macOS and runs no test. Another step fails when `gofmt -l .` names a
 file or exits with an error, so every Go file of the repository, whatever its
 build constraints, has to be as `gofmt` of that Go version writes it. One step
-runs the tests of the Cedar engine, `github.com/cedar-policy/cedar-go`, from the
-module cache, on the version that `go.mod` names. They hold the engine to the
-conformance corpus of the Cedar project.
+runs the tests of every package of the Cedar engine,
+`github.com/cedar-policy/cedar-go`, from the module cache, on the version that
+`go.mod` names. They hold the engine to the conformance corpus of the Cedar
+project.
 
 The runner builds, vets and tests with cgo on, and the CGO-free builds of
 section 4 have it off. Four more steps are for those builds. Two run

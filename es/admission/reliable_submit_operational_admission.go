@@ -472,6 +472,7 @@ func (s *Service) qualifyOperationalRetained(ctx context.Context, original verif
 		proof.asked(run)
 	}
 	_, refused := policy.Rules.PermitRun(run)
+	logFailedRule(refused)
 	permitted := refused == nil && (proof == nil || proof.stricter == nil || proof.stricter())
 	if proof != nil && proof.evaluated != nil {
 		proof.evaluated(permitted)

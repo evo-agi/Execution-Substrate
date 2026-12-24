@@ -368,6 +368,18 @@ CONFIG_CHECKS = (
     ("ags", "agsconfigcheck", os.path.join(os.path.dirname(CONFIG_PATH), "ags.json")),
     ("egs", "egsconfigcheck", os.path.join(os.path.dirname(CONFIG_PATH), "egs.json")),
 )
+# The installation database, which state.dir in es.json names: its file, the
+# application ID in its header, and the first format that holds the owner
+# policy (FileName, applicationID and ownerPolicyFormat in es/controlstate).
+STATE_DATABASE_NAME = "es-state.sqlite3"
+STATE_DATABASE_ID = b"ESST"
+OWNER_POLICY_FORMAT = 3
+# How the last line of the payload's es policy show ends when ES starts under
+# the policy it names (showPolicy in es/app/policy.go).
+OWNER_POLICY_IN_FORCE = "; the newest one installed, which ES decides by"
+# es policy show reads the whole record of admission decisions, which can take
+# about a minute.
+OWNER_POLICY_TIMEOUT_SECONDS = 180
 
 
 def utc_now():
@@ -788,12 +800,72 @@ def run_config_checks(payload):
     return results
 
 
+def state_database_format(path):
+    """The format of the installation database at path, from the header of the
+    file, or 0 when the file is no installation database. It takes no lock, so
+    it can run beside ES."""
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+        header = handle.read(100)
+    if len(header) < 100 or not header.startswith(b"SQLite format 3\0") or header[68:72] != STATE_DATABASE_ID:
+        return 0
+    return int.from_bytes(header[60:64], "big")
+
+
+def check_owner_policy(payload, service):
+    """Whether the new ES finds an owner policy, without which it does not
+    start. An ES that runs on a database of OWNER_POLICY_FORMAT has started
+    under one. While ES is stopped, the payload's es policy show says it, run
+    as ES's user, because root's own files are not in state.dir."""
+    fields = {"database": ""}
+    advice = 'install the first owner policy as .docs/system_overview/configuration.md says, ES, "The owner policy"'
+    if payload is None:
+        return make_status("not_observed", "no payload, so the owner policy was not looked for", **fields)
+    try:
+        config = json.loads(pathlib.Path(CONFIG_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return make_status("not_observed", f"{CONFIG_PATH} could not be read, so the owner policy was not looked for", **fields)
+    try:
+        state_dir = config["state"]["dir"]
+        database = fields["database"] = os.path.join(state_dir, STATE_DATABASE_NAME)
+    except (KeyError, TypeError):
+        return make_status("blocker", f"{CONFIG_PATH} names no state.dir, so the new ES would not start, and nothing is installed: set it", **fields)
+    try:
+        found = state_database_format(database)
+    except FileNotFoundError:
+        return make_status("blocker", f"{state_dir} has no installation database, so the new ES would not start, and nothing is installed: "
+                           f"run es state init there, then {advice}", **fields)
+    except OSError as exc:
+        return make_status("blocker", f"could not read {database}, so nothing is installed: {exc.strerror}", **fields)
+    fields["format"] = found
+    if found == 0:
+        return make_status("blocker", f"{database} is not an installation database, so the new ES would not start, and nothing is installed", **fields)
+    if found < OWNER_POLICY_FORMAT:
+        return make_status("blocker", f"{database} has no owner policy, so the new ES would not start, and nothing is installed: {advice}", **fields)
+    if service["active_state"] == "active":
+        return make_status("pass", "es.service runs under an owner policy", **fields)
+    if service["active_state"] not in ("inactive", "failed"):
+        return make_status("not_observed", "es.service neither runs nor is stopped, so the owner policy was not looked for", **fields)
+    user, group = CURRENT_SUPPORTED_SERVICE_IDENTITY
+    try:
+        proc = subprocess.run([shutil.which("setpriv") or "setpriv", f"--reuid={user}", f"--regid={group}", "--init-groups", "--no-new-privs",
+                               "--", os.fspath(payload["es_path"]), "policy", "show", "-config", CONFIG_PATH],
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL, start_new_session=True, cwd="/",
+                              env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, timeout=OWNER_POLICY_TIMEOUT_SECONDS, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return make_status("blocker", f"the new es policy show could not run, so nothing is installed: {exc}", **fields)
+    said = proc.stderr.strip()
+    if proc.returncode == 0 and said.endswith(OWNER_POLICY_IN_FORCE):
+        return make_status("pass", said, **fields)
+    return make_status("blocker", f"the new ES would not start, so nothing is installed: {said[-600:] or f'es policy show ended with {proc.returncode}'}", **fields)
+
+
 def compute_check_summary():
     payload, payload_status = discover_payload()
     config_check_status = run_config_checks(payload)
     service_status = parse_systemctl_show()
     runtime_config_status = load_runtime_config()
     health_env_status = load_healthcheck_env()
+    owner_policy_status = check_owner_policy(payload, service_status)
     binary_status = file_payload_status(BINARY_PATH, "0755")
     runtime_status = file_payload_status(RUNTIME_SUPPORT_PATH, "0755")
     local_binary_status = None
@@ -816,16 +888,6 @@ def compute_check_summary():
         if local_runtime_status["classification"] == "blocker":
             blockers.append({"scope": "local_runtime_support_payload", "summary": local_runtime_status["summary"]})
 
-    for scope, status in [
-        ("service_posture", service_status),
-        ("runtime_config", runtime_config_status),
-        ("healthcheck_env", health_env_status),
-        ("live_es_binary", binary_status),
-        ("live_runtime_support_binary", runtime_status),
-    ] + [(f"{service}_config_check", config_check_status[service]) for service, _checker, _config in CONFIG_CHECKS]:
-        if status["classification"] == "blocker":
-            blockers.append({"scope": scope, "summary": status["summary"]})
-
     if payload is not None and binary_status["classification"] != "blocker" and runtime_status["classification"] != "blocker":
         deployment_needed = (
             local_binary_status.get("sha256") != binary_status.get("sha256")
@@ -838,6 +900,25 @@ def compute_check_summary():
                     "summary": "live ES/runtime-helper hashes differ from the current repo-owned linux/amd64 payload and binary deployment is needed",
                 }
             )
+
+    # The first owner policy is installed while ES is stopped, and the old ES
+    # does not start after that. So a stopped es.service is no blocker when it is
+    # its one fault, the new ES finds its policy, and apply restarts the unit.
+    if (deployment_needed and owner_policy_status["classification"] == "pass"
+            and service_status["active_state"] in ("inactive", "failed") and len(service_status["blockers"]) == 1):
+        service_status.update(make_status("warning", "es.service is stopped, and apply starts it with the new ES", blockers=[]))
+        warnings.append({"scope": "service_posture", "summary": service_status["summary"]})
+
+    for scope, status in [
+        ("service_posture", service_status),
+        ("runtime_config", runtime_config_status),
+        ("healthcheck_env", health_env_status),
+        ("owner_policy", owner_policy_status),
+        ("live_es_binary", binary_status),
+        ("live_runtime_support_binary", runtime_status),
+    ] + [(f"{service}_config_check", config_check_status[service]) for service, _checker, _config in CONFIG_CHECKS]:
+        if status["classification"] == "blocker":
+            blockers.append({"scope": scope, "summary": status["summary"]})
 
     dirty_worktree = bool(build_provenance.get("dirty_worktree"))
     if dirty_worktree:
@@ -898,6 +979,7 @@ def compute_check_summary():
             "runtime_config": runtime_config_status,
             "healthcheck_env": health_env_status,
             "config_checks": config_check_status,
+            "owner_policy": owner_policy_status,
         },
         "plan": plan,
         "blockers": blockers,

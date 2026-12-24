@@ -672,7 +672,27 @@ func TestDraftRefusesWhatESWouldRefuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	safe, err := os.ReadFile(h.path("safe.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	h.write(t, "two.pem", string(desk)+string(desk))
+	// pem.Decode reads the key of the safe in each of these files but the last
+	// two, and says nothing of the rest.
+	const begin, end = "-----BEGIN PUBLIC KEY-----\n", "-----END PUBLIC KEY-----\n"
+	for name, content := range map[string]string{
+		"damaged body":      begin + "*" + strings.TrimPrefix(string(desk), begin) + string(safe),
+		"damaged begin":     string(desk[1:]) + string(safe),
+		"damaged end":       strings.TrimSuffix(string(desk), end) + "\n" + string(safe),
+		"another block":     begin + "*\n-----END PUBLIC KEY-----\n" + string(safe),
+		"text before":       "the key of the safe\n" + string(safe),
+		"a header":          begin + "Comment: the key of the desk\n\n" + strings.TrimPrefix(string(safe), begin),
+		"text after":        string(safe) + "the key of the safe\n",
+		"a damaged key":     begin + "*" + strings.TrimPrefix(string(safe), begin),
+		"a damaged key too": string(safe) + begin + "*" + strings.TrimPrefix(string(desk), begin),
+	} {
+		h.write(t, name+".pem", content)
+	}
 	_, ed25519 := exampleEd25519PublicKey(t)
 	h.write(t, "ed25519.pem", ed25519)
 	first := append([]string{"-installation", h.installation, "-rules", h.path("rules")}, h.ownerKeys("desk", "bag")...)
@@ -701,6 +721,15 @@ func TestDraftRefusesWhatESWouldRefuse(t *testing.T) {
 		{"a key in no role", withKey("owner:name:" + h.path("safe.pem")), 1, `owner key name has the role "owner"`},
 		{"a private key", withKey("spare:name:" + h.path("private.pem")), 1, "is not one PEM block PUBLIC KEY: give the public key alone"},
 		{"two keys in a file", withKey("spare:name:" + h.path("two.pem")), 1, "is not one PEM block PUBLIC KEY"},
+		{"a damaged key before another", withKey("spare:name:" + h.path("damaged body.pem")), 1, "is not one PEM block PUBLIC KEY"},
+		{"a key with a damaged first line before another", withKey("spare:name:" + h.path("damaged begin.pem")), 1, "is not one PEM block PUBLIC KEY"},
+		{"a key without its last line before another", withKey("spare:name:" + h.path("damaged end.pem")), 1, "is not one PEM block PUBLIC KEY"},
+		{"a block that is no key before a key", withKey("spare:name:" + h.path("another block.pem")), 1, "is not one PEM block PUBLIC KEY"},
+		{"text before a key", withKey("spare:name:" + h.path("text before.pem")), 1, "is not one PEM block PUBLIC KEY"},
+		{"text in a key", withKey("spare:name:" + h.path("a header.pem")), 1, "is not one PEM block PUBLIC KEY"},
+		{"text after a key", withKey("spare:name:" + h.path("text after.pem")), 1, "is not one PEM block PUBLIC KEY"},
+		{"a damaged key", withKey("spare:name:" + h.path("a damaged key.pem")), 1, "is not one PEM block PUBLIC KEY"},
+		{"a damaged key after another", withKey("spare:name:" + h.path("a damaged key too.pem")), 1, "is not one PEM block PUBLIC KEY"},
 		{"a file without PEM", withKey("spare:name:" + h.path("rules")), 1, "is not one PEM block PUBLIC KEY"},
 		{"a broken key", withKey("spare:name:" + h.path("broken.pem")), 1, "the file has no public key"},
 		{"a key of another kind", withKey("spare:name:" + h.path("ed25519.pem")), 1, "owner key name is not an ECDSA P-256 key"},

@@ -998,7 +998,8 @@ the database as it was, so until the install the older ES can start again:
 4. Stop ES, copy the folder that `state.dir` names, and install the policy with the
    new `es`, as in step 5 above. From then on the older ES does not start on this
    database.
-5. Replace the older `es` with the new one, and start it.
+5. Replace the older `es` with the new one, and start it. On a Remote Alpha host
+   `scripts/remote_alpha_deploy_es_binaries.sh` does both.
 
 Where the new ES is already in place and does not start, leave it stopped and go
 through the same steps, or put the older `es` back first.

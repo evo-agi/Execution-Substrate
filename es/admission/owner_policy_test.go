@@ -368,15 +368,7 @@ func TestARuleThatFailsIsNamedInTheLogOnly(t *testing.T) {
 	if err.Message != ownerPolicyRuleFailedMessage || strings.Contains(err.Message, "overflow") {
 		t.Fatalf("the caller is told %q", err.Message)
 	}
-	var lines []string
-	for line := range strings.Lines(logs.String()) {
-		if strings.Contains(line, "es policy: ") {
-			lines = append(lines, line)
-		}
-	}
-	if len(lines) != 1 || !strings.Contains(lines[0], "es policy: refused a run: ") || !strings.Contains(lines[0], "overflow") || strings.Contains(lines[0], "context.cpu") {
-		t.Fatalf("the log says %q", lines)
-	}
+	requireFailedRuleLines(t, logs.String(), 1)
 }
 
 // The contract prints each answer as the caller gets it, and the numbers in

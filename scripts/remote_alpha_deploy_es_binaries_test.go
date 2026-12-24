@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"execution-substrate/es/controlstate"
 )
 
 type esBinaryDeploymentFixture struct {
@@ -23,6 +26,9 @@ type esBinaryDeploymentFixture struct {
 	// ConfigCheckLog holds one line per run of a payload config check:
 	// its name and the config it judged.
 	ConfigCheckLog string
+	// StateDir holds the installation database of the new ES, which es.json
+	// names.
+	StateDir string
 }
 
 // esBinaryDeploymentConfigChecks are the payload's config checks and the
@@ -96,6 +102,7 @@ func setupESBinaryDeploymentFixture(t *testing.T, tmpDir string) esBinaryDeploym
 	healthEnvPath := filepath.Join(tmpDir, "config", "healthcheck.env")
 	serviceUnitPath := filepath.Join(tmpDir, "systemd", "es.service")
 	mutationLogPath := filepath.Join(tmpDir, "mutations.log")
+	stateDir := filepath.Join(tmpDir, "es-state")
 
 	for _, dir := range []string{
 		payloadDir,
@@ -158,6 +165,14 @@ echo "%s config accepted"
 			"bind_address": "127.0.0.1",
 			"port":         8445,
 		},
+		"state": map[string]any{"dir": stateDir},
+	}
+	// The new ES's own installation database: a running ES has an owner policy.
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := controlstate.Init(context.Background(), stateDir, 0); err != nil {
+		t.Fatal(err)
 	}
 	configBytes, err := json.MarshalIndent(configPayload, "", "  ")
 	if err != nil {
@@ -184,6 +199,7 @@ echo "%s config accepted"
 		ServiceUnitPath:  serviceUnitPath,
 		MutationLogPath:  mutationLogPath,
 		ConfigCheckLog:   configCheckLog,
+		StateDir:         stateDir,
 	}
 }
 
@@ -214,6 +230,8 @@ exec /usr/bin/id "$@"
 	// REMOTE_ALPHA_TEST_CALL_LOG, when set, gets one line per systemctl
 	// restart or show and per curl, in order; REMOTE_ALPHA_TEST_ON_RESTART
 	// is shell the restart runs, a change of the host as ES comes back.
+	// REMOTE_ALPHA_TEST_STOPPED_UNTIL names a file that a restart makes, and
+	// until then the unit is inactive.
 	writeExecutable(t, dir, "systemctl", fmt.Sprintf(`#!/bin/sh
 if [ -n "${REMOTE_ALPHA_TEST_CALL_LOG:-}" ]; then
   printf 'systemctl %%s\n' "$1" >> "${REMOTE_ALPHA_TEST_CALL_LOG}"
@@ -223,12 +241,19 @@ case "$1" in
     if [ -n "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH:-}" ]; then
       printf '%%s\n' "systemctl restart" >> "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH}"
     fi
+    if [ -n "${REMOTE_ALPHA_TEST_STOPPED_UNTIL:-}" ]; then
+      : > "${REMOTE_ALPHA_TEST_STOPPED_UNTIL}"
+    fi
     if [ -n "${REMOTE_ALPHA_TEST_ON_RESTART:-}" ]; then
       /bin/sh -c "${REMOTE_ALPHA_TEST_ON_RESTART}" || exit 1
     fi
     exit 0
     ;;
   show)
+    if [ -n "${REMOTE_ALPHA_TEST_STOPPED_UNTIL:-}" ] && [ ! -e "${REMOTE_ALPHA_TEST_STOPPED_UNTIL}" ]; then
+      REMOTE_ALPHA_TEST_SYSTEMCTL_ACTIVE_STATE=inactive
+      REMOTE_ALPHA_TEST_SYSTEMCTL_SUB_STATE=dead
+    fi
     user="${REMOTE_ALPHA_TEST_SYSTEMCTL_USER:-es}"
     group="${REMOTE_ALPHA_TEST_SYSTEMCTL_GROUP:-es}"
     if [ -n "${REMOTE_ALPHA_TEST_SYSTEMCTL_EXEC_START:-}" ]; then
