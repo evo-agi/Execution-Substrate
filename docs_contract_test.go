@@ -12667,14 +12667,15 @@ func TestRemoteSupportedHostAlphaHardeningHelpersStopAndReadBackIsDocumented(t *
 	remote := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
 	const heading = "### How The Hardening Helpers Stop And What They Record"
 	assertContainsAll(t, heading, compactDocSection(t, remote, heading, "### Landed ARS De-root Step"),
-		"the AGS, ARS and EGS hardening helpers and the [ES config/TLS preparation](#remote-es-configtls-ownership-prep-slice) stop at the first step that fails",
-		"exits with status 1, before it restarts the service and without writing a summary",
-		"An apply of the ES preparation also removes the summary of an earlier run when it starts",
-		"`ownership_model` holds what was read, never what the helper meant to set",
-		"has an empty owner and mode there",
+		"the AGS, ARS and EGS hardening helpers and the [ES config/TLS preparation](#remote-es-configtls-ownership-prep-slice) stop at the first step that fails, whether that step reads a setting, makes the ES preparation's backup, sets an owner or a mode, or writes a file or the systemd drop-in.",
+		"The helper then exits with status 1, before it restarts the service and without writing a summary. What the earlier steps changed stays changed.",
+		"An apply of the ES preparation also removes the summary of an earlier run when it starts, so that none is left behind when it stops early.",
+		"After the restart and the health checks, each helper reads the owner and mode of the service's config, TLS folder and TLS files, and of ARS's state, from the files themselves",
+		"`ownership_model` holds what was read, never what the helper meant to set. A file that could not be read, or that is not there yet when the ES preparation only checks, has an empty owner and mode there.",
+		"`ownership_model.systemd_dropin` holds the account, and for ARS and EGS the umask, that the drop-in file gives. The ES preparation writes no drop-in.",
 		"`validation.ownership` (ARS: `validation.state_ownership`) compares each file with the owner and mode that it must have.",
 		"`result.ok` is `true`, and `result.status` is not `fail`, only when every check passed, the restart of the service included. A helper whose `result.ok` is `false` exits with status 1. The ES preparation names each failed check in `plan.blockers`.",
-		"something else than the JSON object that the probe expects. That is a failed check like any other",
+		"A service can answer a probe with something else than the JSON object that the probe expects. That is a failed check like any other: the summary records it, and the run goes on to the remaining checks.",
 	)
 	const seal = "### Landed AGS Seal Step"
 	assertContainsAll(t, seal, compactDocSection(t, remote, seal, "### How Root Writes A Service's Config And TLS Files"), "`validation.ownership`")
@@ -12689,6 +12690,7 @@ func TestRemoteSupportedHostAlphaHardeningHelpersStopAndReadBackIsDocumented(t *
 	}
 	assertContainsAll(t, "configuration.md", compactText(configuration),
 		"After an apply, `plan.blockers` must name each check that failed, a failed restart of `es.service` included.",
+		"The owners and modes must be the ones "+link+".",
 		"`result.ok` must be `true` only when `plan.blockers` is empty, and the helper exits with status 1 when it is `false`.",
 	)
 }
