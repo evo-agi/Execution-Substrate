@@ -54,7 +54,7 @@ func (f *operationalStoreFixture) advance(c *OperationalCustody, digest [32]byte
 // "absent". An operation that claims to write nothing must leave it equal.
 func (f *operationalStoreFixture) admissionSnapshot() string {
 	f.t.Helper()
-	db := f.c.base.store.db
+	db := f.c.base.sqliteStore().db
 	var count int
 	if err := db.QueryRow("SELECT count(*) FROM reliable_submit_operational_admission").Scan(&count); err != nil || count > 1 {
 		f.t.Fatalf("admission rows=%d error=%v", count, err)
@@ -76,7 +76,7 @@ trust_sequence, trust_digest FROM reliable_submit_operational_admission`).Scan(&
 func (f *operationalStoreFixture) count(query string) int {
 	f.t.Helper()
 	var n sql.NullInt64
-	if err := f.c.base.store.db.QueryRow(query).Scan(&n); err != nil {
+	if err := f.c.base.sqliteStore().db.QueryRow(query).Scan(&n); err != nil {
 		f.t.Fatal(err)
 	}
 	return int(n.Int64)
@@ -275,7 +275,7 @@ func TestOperationalAdmissionLifecycle(t *testing.T) {
 
 	t.Run("Commission", func(t *testing.T) {
 		f := newUncommissionedOperationalStoreFixture(t, fixtureReplayRoot(t))
-		if hint, ok := f.c.base.store.pooledOperationalAdmission(ctx); !ok || hint.Valid() || f.admissionSnapshot() != "absent" {
+		if hint, ok := f.c.base.store.operationalAdmissionHint(ctx); !ok || hint.Valid() || f.admissionSnapshot() != "absent" {
 			t.Fatal("an uncommissioned domain presented a token")
 		}
 		if err := f.c.WithdrawOperationalAdmission(ctx, token(1, digestA)); !errors.Is(err, errOperationalAdmissionRefused) {
@@ -383,7 +383,7 @@ func TestOperationalAdmissionLifecycle(t *testing.T) {
 		if advanced == start {
 			t.Fatal("advance wrote nothing")
 		}
-		if hint, ok := other.base.store.pooledOperationalAdmission(ctx); !ok || hint != second {
+		if hint, ok := other.base.store.operationalAdmissionHint(ctx); !ok || hint != second {
 			t.Fatal("another process does not read the advanced token")
 		}
 		// The same call again is the retry after an unknown COMMIT outcome.
@@ -408,14 +408,14 @@ func TestOperationalAdmissionLifecycle(t *testing.T) {
 		if f.admissionSnapshot() != withdrawn {
 			t.Fatal("a refused advance changed a withdrawn row")
 		}
-		if hint, ok := other.base.store.pooledOperationalAdmission(ctx); !ok || hint.Valid() {
+		if hint, ok := other.base.store.operationalAdmissionHint(ctx); !ok || hint.Valid() {
 			t.Fatal("a withdrawn domain presented a token")
 		}
 		third, err := f.advance(other, digestC, 2)
 		if err != nil || third != token(3, digestC) {
 			t.Fatalf("advance after withdrawal: %v", err)
 		}
-		if hint, ok := f.c.base.store.pooledOperationalAdmission(ctx); !ok || hint != third {
+		if hint, ok := f.c.base.store.operationalAdmissionHint(ctx); !ok || hint != third {
 			t.Fatal("advance after withdrawal did not enable the next generation")
 		}
 	})
@@ -553,7 +553,7 @@ func TestOperationalAdmissionSerializedWriters(t *testing.T) {
 		if len(won) != 1 || tokens[won[0]].generation != 1 || tokens[won[0]].digest != digests[won[0]] {
 			t.Fatalf("different commissions: winners=%v", won)
 		}
-		if stored, ok := f.c.base.store.pooledOperationalAdmission(ctx); !ok || stored != tokens[won[0]] {
+		if stored, ok := f.c.base.store.operationalAdmissionHint(ctx); !ok || stored != tokens[won[0]] {
 			t.Fatal("the stored row is not the single winner's")
 		}
 	})
@@ -566,7 +566,7 @@ func TestOperationalAdmissionSerializedWriters(t *testing.T) {
 		if len(won) != 1 || tokens[won[0]].generation != 2 || tokens[won[0]].digest != digests[won[0]] {
 			t.Fatalf("racing advances: winners=%v", won)
 		}
-		if stored, ok := f.c.base.store.pooledOperationalAdmission(ctx); !ok || stored != tokens[won[0]] {
+		if stored, ok := f.c.base.store.operationalAdmissionHint(ctx); !ok || stored != tokens[won[0]] {
 			t.Fatal("the stored row is not the single winner's")
 		}
 	})
@@ -580,7 +580,7 @@ func TestOperationalAdmissionSerializedWriters(t *testing.T) {
 	// decision made outside the writer turn.
 	t.Run("NoWriteOutcomeWaitsForTheWriterTurn", func(t *testing.T) {
 		f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
-		writer, err := f.second().base.store.checkedConn(ctx)
+		writer, err := f.second().base.sqliteStore().checkedConn(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -692,7 +692,7 @@ VALUES (?,?,?,?,?,?,?,?,?)`
 		t.Helper()
 		before := f.admissionSnapshot()
 		for _, s := range statements {
-			_, err := f.c.base.store.db.Exec(s.sql, s.args...)
+			_, err := f.c.base.sqliteStore().db.Exec(s.sql, s.args...)
 			if err == nil || !strings.Contains(err.Error(), s.message) {
 				t.Errorf("%s: want %q, got %v", s.name, s.message, err)
 			}
@@ -725,7 +725,7 @@ VALUES (?,?,?,?,?,?,?,?,?)`
 			t.Fatalf("the stored range ends at %d, not at the trigger's 2^53-1", got)
 		}
 		// Control: the one valid first row is accepted by the same statement.
-		if _, err := f.c.base.store.db.Exec(insert, 1, inst, 1, 1, digestA, 1, 5); err != nil || f.admissionSnapshot() == "absent" {
+		if _, err := f.c.base.sqliteStore().db.Exec(insert, 1, inst, 1, 1, digestA, 1, 5); err != nil || f.admissionSnapshot() == "absent" {
 			t.Fatalf("the valid first row was refused: %v", err)
 		}
 	})
@@ -774,7 +774,7 @@ VALUES (?,?,?,?,?,?,?,?,?)`
 		// insert guard is the only rule between these statements and the row.
 		ctx := context.Background()
 		before := f.admissionSnapshot()
-		raw, err := f.c.base.store.db.Conn(ctx)
+		raw, err := f.c.base.sqliteStore().db.Conn(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -803,7 +803,7 @@ VALUES (?,?,?,?,?,?,?,?,?)`
 			t.Fatalf("REPLACE without recursive triggers changed the row: %s", after)
 		}
 		// Controls: the two selected transitions are accepted by raw SQL too.
-		db := f.c.base.store.db
+		db := f.c.base.sqliteStore().db
 		if _, err := db.Exec("UPDATE reliable_submit_operational_admission SET state=2" + where); err != nil {
 			t.Fatalf("withdraw transition refused: %v", err)
 		}
@@ -852,7 +852,7 @@ func operationalRawStep(t *testing.T, a *OperationalAccess, p OperationalProject
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := a.issuer.base.store.checkedConn(ctx)
+	conn, err := a.issuer.base.sqliteStore().checkedConn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -862,7 +862,8 @@ func operationalRawStep(t *testing.T, a *OperationalAccess, p OperationalProject
 	}
 	committed := false
 	defer rollbackIfOpen(ctx, conn, &committed)
-	r, k := a.currentForTurn(ctx, conn, p.revision, true)
+	writer := &sqliteClaimWriter{store: a.issuer.base.sqliteStore(), conn: conn}
+	r, k := a.currentForTurn(ctx, writer, p.revision, true)
 	if k != OperationalCurrent {
 		t.Fatalf("raw step predecessor: %d", k)
 	}
@@ -921,7 +922,7 @@ func TestOperationalAdmissionClaimGuardsByRawSQL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = f.c.base.store.db.Exec(sqliteInsertReplayClaimSQL, args...)
+		_, err = f.c.base.sqliteStore().db.Exec(sqliteInsertReplayClaimSQL, args...)
 		return err
 	}
 	for _, state := range []string{"Uncommissioned", "Withdrawn", "Enabled"} {
@@ -1220,7 +1221,7 @@ func TestOperationalAdmissionEstablishTurnIsTheAuthority(t *testing.T) {
 	// advance by another process commits right there, before the turn begins.
 	advances := 0
 	var advanceErr error
-	f.c.base.store.beginImmediateAttempt = func(ctx context.Context, conn *sql.Conn) error {
+	f.c.base.sqliteStore().beginImmediateAttempt = func(ctx context.Context, conn *sql.Conn) error {
 		if advances == 0 {
 			advances++
 			_, advanceErr = f.advance(other, operationalStoreFixtureDigestB, 1)
@@ -1229,7 +1230,7 @@ func TestOperationalAdmissionEstablishTurnIsTheAuthority(t *testing.T) {
 		return err
 	}
 	check := f.c.EstablishOperational(ctx, f.base.claim, f.base.plan, f.keys, raw, f.token)
-	f.c.base.store.beginImmediateAttempt = nil
+	f.c.base.sqliteStore().beginImmediateAttempt = nil
 	if advances != 1 || advanceErr != nil {
 		t.Fatalf("the advance did not run after the hint: runs=%d error=%v", advances, advanceErr)
 	}
@@ -1305,9 +1306,9 @@ func operationalAdmissionStatements(t *testing.T, sources map[string]string) []o
 // and no statement updates its singleton, installation or epoch".
 func operationalAdmissionWriterViolations(statements []operationalAdmissionStatement) []string {
 	want := map[string]string{
-		"CommissionOperationalAdmission": "INSERT INTO reliable_submit_operational_admission",
-		"AdvanceOperationalAdmission":    "UPDATE reliable_submit_operational_admission",
-		"WithdrawOperationalAdmission":   "UPDATE reliable_submit_operational_admission",
+		"insertOperationalAdmission":   "INSERT INTO reliable_submit_operational_admission",
+		"advanceOperationalAdmission":  "UPDATE reliable_submit_operational_admission",
+		"withdrawOperationalAdmission": "UPDATE reliable_submit_operational_admission",
 	}
 	seen := map[string]int{}
 	var violations []string
@@ -1381,6 +1382,79 @@ func operationalAdmissionWriterViolations(statements []operationalAdmissionState
 	return violations
 }
 
+// operationalAdmissionWriterCallViolations returns what breaks the rule
+// "exactly the three admission operations call operationalAdmissionWrite,
+// and exactly the three step functions call one admission writer method once
+// each".
+func operationalAdmissionWriterCallViolations(t *testing.T, sources map[string]string) []string {
+	t.Helper()
+	want := map[string]map[string]int{
+		"operationalAdmissionWrite": {
+			"CommissionOperationalAdmission": 1,
+			"AdvanceOperationalAdmission":    1,
+			"WithdrawOperationalAdmission":   1,
+		},
+		"insertOperationalAdmission": {
+			"operationalAdmissionCommissionStep": 1,
+		},
+		"advanceOperationalAdmission": {
+			"operationalAdmissionAdvanceStep": 1,
+		},
+		"withdrawOperationalAdmission": {
+			"operationalAdmissionWithdrawStep": 1,
+		},
+	}
+	got := map[string]map[string]int{}
+	names := make([]string, 0, len(sources))
+	for name := range sources {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		file, err := parser.ParseFile(token.NewFileSet(), name, sources[name], 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			owner := fn.Name.Name
+			ast.Inspect(fn.Body, func(node ast.Node) bool {
+				selector, ok := node.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				if _, tracked := want[selector.Sel.Name]; !tracked {
+					return true
+				}
+				if got[selector.Sel.Name] == nil {
+					got[selector.Sel.Name] = map[string]int{}
+				}
+				got[selector.Sel.Name][owner]++
+				return true
+			})
+		}
+	}
+	var violations []string
+	for method, callers := range want {
+		for owner, count := range callers {
+			if got[method][owner] != count {
+				violations = append(violations, fmt.Sprintf("%s is called %d times from %s, want %d", method, got[method][owner], owner, count))
+			}
+		}
+		for owner, count := range got[method] {
+			if _, allowed := callers[owner]; allowed {
+				continue
+			}
+			violations = append(violations, fmt.Sprintf("%s is called %d times from unlisted %s", method, count, owner))
+		}
+	}
+	sort.Strings(violations)
+	return violations
+}
+
 // operationalSQLWords splits statement text into upper-case identifier words.
 func operationalSQLWords(text string) []string {
 	return strings.FieldsFunc(strings.ToUpper(text), func(r rune) bool {
@@ -1408,14 +1482,17 @@ func TestOperationalAdmissionTableWriters(t *testing.T) {
 	if violations := operationalAdmissionWriterViolations(statements); len(violations) != 0 {
 		t.Fatalf("admission table writers:\n%s", strings.Join(violations, "\n"))
 	}
+	if violations := operationalAdmissionWriterCallViolations(t, sources); len(violations) != 0 {
+		t.Fatalf("admission writer callers:\n%s", strings.Join(violations, "\n"))
+	}
 	// Positive controls: each way of breaking the rule is reported.
 	for name, extra := range map[string]string{
 		"FourthWriter": "package reliablesubmit\nfunc reenable(db interface{ Exec(string) }) {\n\tdb.Exec(`UPDATE reliable_submit_operational_admission SET state=1`)\n}\n",
-		"IdentityUpdate": "package reliablesubmit\nfunc WithdrawOperationalAdmission(db interface{ Exec(string) }) {\n" +
+		"IdentityUpdate": "package reliablesubmit\nfunc withdrawOperationalAdmission(db interface{ Exec(string) }) {\n" +
 			"\tdb.Exec(`UPDATE reliable_submit_operational_admission SET epoch=epoch+1, state=2 WHERE singleton=1`)\n}\n",
 		"DeleteStatement":   "package reliablesubmit\nconst forget = `DELETE FROM reliable_submit_operational_admission`\n",
 		"ReadThatWrites":    "package reliablesubmit\nconst sqliteSelectOperationalAdmissionSQL = `SELECT 1; UPDATE reliable_submit_operational_admission SET state=1`\n",
-		"ReplacingInsert":   "package reliablesubmit\nfunc CommissionOperationalAdmission(db interface{ Exec(string) }) {\n\tdb.Exec(`INSERT OR REPLACE INTO reliable_submit_operational_admission VALUES (1)`)\n}\n",
+		"ReplacingInsert":   "package reliablesubmit\nfunc insertOperationalAdmission(db interface{ Exec(string) }) {\n\tdb.Exec(`INSERT OR REPLACE INTO reliable_submit_operational_admission VALUES (1)`)\n}\n",
 		"UppercaseMention":  "package reliablesubmit\nvar other = \"update RELIABLE_SUBMIT_OPERATIONAL_ADMISSION set state=1\"\n",
 		"Migration7Updates": "package reliablesubmit\nconst sqliteMigration7SQL = `SELECT 1 FROM reliable_submit_operational_admission; UPDATE reliable_submit_operational_admission SET state=1`\n",
 		"Migration7Deletes": "package reliablesubmit\nconst sqliteMigration7SQL = `SELECT 1 FROM reliable_submit_operational_admission; DELETE FROM reliable_submit_operational_admission`\n",
@@ -1431,10 +1508,35 @@ func TestOperationalAdmissionTableWriters(t *testing.T) {
 			}
 		})
 	}
+	t.Run("CallerControls", func(t *testing.T) {
+		extra := "package reliablesubmit\nfunc (c *OperationalCustody) reenableAdmission(ctx context.Context, token OperationalAdmissionToken) error {\n" +
+			"\t_, err := c.operationalAdmissionWrite(ctx, func(writer operationalAdmissionWriter, row operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {\n" +
+			"\t\treturn row, false, writer.advanceOperationalAdmission(ctx, 2, [32]byte{}, OperationalTrustFloor{}, now, 1)\n" +
+			"\t})\n\treturn err\n}\n"
+		mutated := map[string]string{"zz_control.go": extra}
+		for k, v := range sources {
+			mutated[k] = v
+		}
+		if len(operationalAdmissionWriterCallViolations(t, mutated)) == 0 {
+			t.Fatal("the call inventory accepted an extra admission operation")
+		}
+		missing := map[string]string{}
+		for k, v := range sources {
+			missing[k] = v
+		}
+		missing["operational_admission.go"] = strings.Replace(missing["operational_admission.go"],
+			"writer.insertOperationalAdmission(ctx, installation, epoch, digest, floor, now)", "error(nil)", 1)
+		if missing["operational_admission.go"] == sources["operational_admission.go"] {
+			t.Fatal("missing writer call anchor not found")
+		}
+		if len(operationalAdmissionWriterCallViolations(t, missing)) == 0 {
+			t.Fatal("the call inventory accepted a missing writer call")
+		}
+	})
 	t.Run("MissingWriter", func(t *testing.T) {
 		var without []operationalAdmissionStatement
 		for _, s := range statements {
-			if s.owner != "AdvanceOperationalAdmission" {
+			if s.owner != "advanceOperationalAdmission" {
 				without = append(without, s)
 			}
 		}
@@ -1673,10 +1775,10 @@ func TestOperationalAdmissionCommitAnswerLost(t *testing.T) {
 				f := test.fixture(t)
 				before := f.admissionSnapshot()
 				attempts := 0
-				f.c.admissionCommit = func(ctx context.Context, conn *sql.Conn) error {
+				f.c.admissionCommit = func(ctx context.Context, commit func() error) error {
 					attempts++
 					if written {
-						if err := commit(ctx, conn); err != nil {
+						if err := commit(); err != nil {
 							t.Errorf("the real COMMIT failed: %v", err)
 						}
 					}
@@ -1745,10 +1847,10 @@ func TestOperationalAdmissionWriteLooksAtTheContextBeforeCommit(t *testing.T) {
 			before := f.admissionSnapshot()
 			var attempts, looksAtCommit int64
 			var current *operationalEndingContext
-			f.c.admissionCommit = func(ctx context.Context, conn *sql.Conn) error {
+			f.c.admissionCommit = func(ctx context.Context, commit func() error) error {
 				attempts++
 				looksAtCommit = current.looks.Load()
-				return commit(ctx, conn)
+				return commit()
 			}
 			defer func() { f.c.admissionCommit = nil }()
 			// The context ends after the looks of the step: the write was made
@@ -1825,7 +1927,7 @@ func TestOperationalAdmissionStoredTimeAheadOfTheClock(t *testing.T) {
 	ctx := context.Background()
 	f := newUncommissionedOperationalStoreFixture(t, fixtureReplayRoot(t))
 	ahead := time.Now().Add(24 * time.Hour).UnixNano()
-	if _, err := f.c.base.store.db.Exec(`INSERT INTO reliable_submit_operational_admission
+	if _, err := f.c.base.sqliteStore().db.Exec(`INSERT INTO reliable_submit_operational_admission
 (singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns, trust_sequence, trust_digest)
 VALUES (1, ?, ?, 1, ?, 1, ?, ?, ?)`, operationalStoreFixtureInstallation[:], int64(operationalStoreFixtureEpoch), operationalStoreFixtureDigest[:], ahead,
 		operationalStoreFixtureFloor.Sequence, operationalStoreFixtureFloor.Digest[:]); err != nil {
@@ -1864,7 +1966,7 @@ func TestOperationalAdmissionWriteRequiresCurrentStore(t *testing.T) {
 			before := f.admissionSnapshot()
 			version := func(value int) {
 				t.Helper()
-				if _, err := f.c.base.store.db.Exec(fmt.Sprintf("PRAGMA user_version=%d", value)); err != nil {
+				if _, err := f.c.base.sqliteStore().db.Exec(fmt.Sprintf("PRAGMA user_version=%d", value)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1892,14 +1994,9 @@ func TestOperationalAdmissionWriteReadsBackBeforeCommit(t *testing.T) {
 	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
 	before := f.admissionSnapshot()
 	withdraw := func(honest bool) (operationalAdmissionRow, error) {
-		return f.c.operationalAdmissionWrite(ctx, func(conn *sql.Conn, row operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {
-			result, err := conn.ExecContext(ctx, `UPDATE reliable_submit_operational_admission
-SET state=2, updated_at_unix_ns=? WHERE singleton=1 AND state=1`, now)
-			if err != nil {
-				return operationalAdmissionRow{}, false, err
-			}
-			if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-				t.Errorf("the step's own write: affected=%d error=%v", affected, err)
+		return f.c.operationalAdmissionWrite(ctx, func(writer operationalAdmissionWriter, row operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {
+			if err := writer.withdrawOperationalAdmission(ctx, now); err != nil {
+				t.Errorf("the step's own write: %v", err)
 			}
 			row.updatedAt = now
 			if honest {
@@ -2071,7 +2168,7 @@ SET generation=2, admission_digest=?, updated_at_unix_ns=7 WHERE singleton=1`, o
 	if got := f.admissionSnapshot(); got != carried {
 		t.Fatalf("carried row\n got %s\nwant %s", got, carried)
 	}
-	if hint, ok := f.c.base.store.pooledOperationalAdmission(ctx); !ok || hint.Valid() {
+	if hint, ok := f.c.base.store.operationalAdmissionHint(ctx); !ok || hint.Valid() {
 		t.Fatalf("the carried row presented an enabled token: ok=%t valid=%t", ok, hint.Valid())
 	}
 	got, err := f.c.CommissionOperationalAdmission(ctx, inst, epoch, operationalStoreFixtureDigestB, operationalStoreFixtureFloor)
@@ -2159,5 +2256,40 @@ VALUES (1, ?, 1, 1, ?, ?, 5, ?, ?)`, inst, digestA, row.state, row.sequence, row
 				t.Fatalf("the reader refused a valid floor: %+v %v", got, err)
 			}
 		})
+	}
+}
+
+type qualifyFailingClaimStore struct {
+	claimStore
+	before func()
+}
+
+func (s *qualifyFailingClaimStore) writeOperationalAdmission(ctx context.Context, turn operationalAdmissionTurn) (operationalAdmissionRow, error) {
+	if s.before != nil {
+		s.before()
+		s.before = nil
+	}
+	return s.claimStore.writeOperationalAdmission(ctx, turn)
+}
+
+func TestOperationalAdmissionWriteQualificationUnderLock(t *testing.T) {
+	ctx := context.Background()
+	f := newUncommissionedOperationalStoreFixture(t, fixtureReplayRoot(t))
+	before := f.admissionSnapshot()
+	original := f.c.base.store
+	store := &qualifyFailingClaimStore{claimStore: original}
+	store.before = func() { f.c.self = nil }
+	f.c.base.store = store
+	defer func() {
+		f.c.self = f.c
+		f.c.base.store = original
+	}()
+	token, err := f.c.CommissionOperationalAdmission(ctx, operationalStoreFixtureInstallation,
+		operationalStoreFixtureEpoch, operationalStoreFixtureDigest, operationalStoreFixtureFloor)
+	f.c.self = f.c
+	f.c.base.store = original
+	if !errors.Is(err, errClaimStoreUnavailable) || token.Valid() || f.admissionSnapshot() != before {
+		t.Fatalf("under-lock qualification failure: tokenValid=%t err=%v row=%s want=%s",
+			token.Valid(), err, f.admissionSnapshot(), before)
 	}
 }

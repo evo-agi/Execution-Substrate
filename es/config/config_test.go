@@ -514,7 +514,7 @@ func TestAdmissionPolicyConfigValidateRejectsDuplicateEntryIDs(t *testing.T) {
 
 func TestAdmissionPolicyConfigValidateRejectsOversizedLiteralWithoutEchoingValue(t *testing.T) {
 	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	unsafeLiteral := "ES_PRIVATE_MARKER_" + strings.Repeat("X", MaxConfiguredStaticScriptLiteralDenyLiteralBytes+1)
+	unsafeLiteral := "ES_PRIVATE_MARKER_" + strings.Repeat("X", maxConfiguredStaticScriptLiteralDenyLiteralBytes+1)
 	cfg.Entries[0].Literal = unsafeLiteral
 
 	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
@@ -559,7 +559,7 @@ func TestAdmissionPolicyConfigValidateRejectsWhitespaceOnlyLiteral(t *testing.T)
 
 func TestAdmissionPolicyConfigValidateRejectsTooManyEntries(t *testing.T) {
 	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	for len(cfg.Entries) <= MaxConfiguredStaticScriptLiteralDenyEntries {
+	for len(cfg.Entries) <= maxConfiguredStaticScriptLiteralDenyEntries {
 		cfg.Entries = append(cfg.Entries, ConfiguredStaticScriptLiteralDenyEntryConfig{
 			ID:         "marker-extra",
 			InputClass: ConfiguredStaticScriptLiteralDenyInputClassStaticScriptPayloadText,
@@ -875,6 +875,123 @@ func TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows(t *testing.
 	if err := prepareOnly.Validate(); err != nil {
 		t.Fatalf("a prepare-only ES with a 120 s EGS timeout refused: %v", err)
 	}
+}
+
+func TestConfigValidateRefusesTimeoutsAboveMaxTimeoutSeconds(t *testing.T) {
+	if MaxTimeoutSeconds != 3600 {
+		t.Fatalf("MaxTimeoutSeconds = %d; one hour is 3600", MaxTimeoutSeconds)
+	}
+	fields := []struct {
+		name string
+		set  func(*Config, int)
+	}{
+		{"http.read_timeout_seconds", func(c *Config, seconds int) { c.HTTP.ReadTimeoutSeconds = seconds }},
+		{"http.write_timeout_seconds", func(c *Config, seconds int) { c.HTTP.WriteTimeoutSeconds = seconds }},
+		{"http.shutdown_timeout_seconds", func(c *Config, seconds int) { c.HTTP.ShutdownTimeoutSeconds = seconds }},
+		{"dependencies.artifact_registry.timeout_seconds", func(c *Config, seconds int) { c.Dependencies.ArtifactRegistry.TimeoutSeconds = seconds }},
+		{"dependencies.execution_governance.timeout_seconds", func(c *Config, seconds int) { c.Dependencies.ExecutionGovernance.TimeoutSeconds = seconds }},
+	}
+	for _, field := range fields {
+		t.Run(field.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			if cfg.SubmitConfigured() {
+				t.Fatal("control: the base configuration must not submit")
+			}
+			field.set(&cfg, MaxTimeoutSeconds)
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("%s = %d refused: %v", field.name, MaxTimeoutSeconds, err)
+			}
+			raw, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(writeTempConfig(t, string(raw))); err != nil {
+				t.Fatalf("Load with %s = %d refused: %v", field.name, MaxTimeoutSeconds, err)
+			}
+			for _, seconds := range []int{MaxTimeoutSeconds + 1, 9300000000} {
+				cfg := validTestConfig()
+				field.set(&cfg, seconds)
+				want := fmt.Sprintf("%s is %d, above the limit of %d: lower it", field.name, seconds, MaxTimeoutSeconds)
+				if err := cfg.Validate(); err == nil || err.Error() != want {
+					t.Fatalf("%s = %d: got %v, want %q", field.name, seconds, err, want)
+				}
+				raw, err := json.Marshal(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := Load(writeTempConfig(t, string(raw))); err == nil || err.Error() != want {
+					t.Fatalf("Load with %s = %d: got %v, want %q", field.name, seconds, err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadRefusesEmptyMalformedAndWrongTypeTimeoutFields(t *testing.T) {
+	timeoutPaths := []struct {
+		name string
+		path []string
+	}{
+		{"http.read_timeout_seconds", []string{"http", "read_timeout_seconds"}},
+		{"http.write_timeout_seconds", []string{"http", "write_timeout_seconds"}},
+		{"http.shutdown_timeout_seconds", []string{"http", "shutdown_timeout_seconds"}},
+		{"dependencies.artifact_registry.timeout_seconds", []string{"dependencies", "artifact_registry", "timeout_seconds"}},
+		{"dependencies.execution_governance.timeout_seconds", []string{"dependencies", "execution_governance", "timeout_seconds"}},
+	}
+	parentAt := func(doc map[string]any, path []string) map[string]any {
+		for _, key := range path[:len(path)-1] {
+			doc = doc[key].(map[string]any)
+		}
+		return doc
+	}
+	for _, field := range timeoutPaths {
+		t.Run(field.name, func(t *testing.T) {
+			lastKey := field.path[len(field.path)-1]
+			for _, tc := range []struct {
+				name    string
+				change  func(map[string]any)
+				want    string
+				exactly bool
+			}{
+				{"missing", func(doc map[string]any) { delete(parentAt(doc, field.path), lastKey) }, field.name + " must be greater than 0", true},
+				{"null", func(doc map[string]any) { parentAt(doc, field.path)[lastKey] = nil }, field.name + " must be greater than 0", true},
+				{"string", func(doc map[string]any) { parentAt(doc, field.path)[lastKey] = "3600" }, "decode config: json: cannot unmarshal string", false},
+				{"fractional number", func(doc map[string]any) { parentAt(doc, field.path)[lastKey] = 3600.5 }, "decode config: json: cannot unmarshal number 3600.5", false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var doc map[string]any
+					if err := json.Unmarshal([]byte(validTestConfigJSON()), &doc); err != nil {
+						t.Fatal(err)
+					}
+					tc.change(doc)
+					raw, err := json.Marshal(doc)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = Load(writeTempConfig(t, string(raw)))
+					if err == nil {
+						t.Fatalf("Load accepted %s %s", field.name, tc.name)
+					}
+					if tc.exactly && err.Error() != tc.want || !tc.exactly && !strings.HasPrefix(err.Error(), tc.want) {
+						t.Fatalf("Load with %s %s: got %v, want %q", field.name, tc.name, err, tc.want)
+					}
+				})
+			}
+		})
+	}
+	t.Run("config document", func(t *testing.T) {
+		for _, tc := range []struct{ name, raw string }{
+			{"empty", ""},
+			{"malformed", validTestConfigJSON()[:len(validTestConfigJSON())-1]},
+			{"array", "[]"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := Load(writeTempConfig(t, tc.raw)); err == nil || !strings.HasPrefix(err.Error(), "decode config: ") {
+					t.Fatalf("Load of %s config: got %v, want a decode config refusal", tc.name, err)
+				}
+			})
+		}
+	})
 }
 
 func TestLoadRejectsTrailingDataAfterFirstDocument(t *testing.T) {
@@ -1352,6 +1469,88 @@ func TestNomadTokenFileAloneMakesSubmitConfigured(t *testing.T) {
 	}
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("a lone nomad.token_file passed validation without the rest of the submit configuration")
+	}
+}
+
+// These fields are for submit only. ES refuses to start when submit is not
+// configured and one of them is set, rather than starting with submit off and
+// saying nothing. None of them makes submit configured by itself.
+func TestConfigValidateRefusesSubmitOnlyFieldsWhenSubmitIsNotConfigured(t *testing.T) {
+	const refusalSuffix = " is set, but submit is not configured: configure submit, or remove the field"
+	for _, tc := range []struct {
+		name string
+		edit func(*Config)
+		want bool
+	}{
+		{"execution.retained_result_auth.store_id", func(c *Config) { c.Execution.RetainedResultAuth.StoreID = "test_store" }, true},
+		{"execution.retained_result_auth.key_id", func(c *Config) { c.Execution.RetainedResultAuth.KeyID = "test_key" }, true},
+		{"execution.retained_result_auth.key_file", func(c *Config) { c.Execution.RetainedResultAuth.KeyFile = "/external/private/retained-result-auth/key" }, true},
+		{"execution.runtime_identity_tmpfs_size", func(c *Config) { c.Execution.RuntimeIdentityTmpfsSize = 2 << 20 }, true},
+		{"prepare-only without them", func(c *Config) {}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			if cfg.SubmitConfigured() {
+				t.Fatal("control: the base test configuration must not submit")
+			}
+			tc.edit(&cfg)
+			if cfg.SubmitConfigured() {
+				t.Fatalf("setting %s made the configuration submit-configured", tc.name)
+			}
+			err := cfg.Validate()
+			if !tc.want {
+				if err != nil {
+					t.Fatalf("prepare-only configuration without submit-only fields refused: %v", err)
+				}
+				return
+			}
+			want := tc.name + refusalSuffix
+			if err == nil || err.Error() != want {
+				t.Fatalf("Validate = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+func TestConfigLoadHandlesEmptyMalformedAndWrongTypeSubmitOnlyFields(t *testing.T) {
+	loadWithExecution := func(t *testing.T, execution string) (Config, error) {
+		t.Helper()
+		document := strings.Replace(validTestConfigJSON(), `"workload_vault_auth": {`, `"execution": `+execution+`, "workload_vault_auth": {`, 1)
+		if document == validTestConfigJSON() {
+			t.Fatal("control: could not add execution to the test config")
+		}
+		path := filepath.Join(t.TempDir(), "es.json")
+		if err := os.WriteFile(path, []byte(document), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+
+	cfg, err := loadWithExecution(t, `{"retained_result_auth":{"store_id":"","key_id":"","key_file":""},"runtime_identity_tmpfs_size":0}`)
+	if err != nil {
+		t.Fatalf("empty submit-only fields refused: %v", err)
+	}
+	if cfg.SubmitConfigured() {
+		t.Fatal("empty submit-only fields made the configuration submit-configured")
+	}
+
+	if _, err := loadWithExecution(t, `{"retained_result_auth":`); err == nil || !strings.HasPrefix(err.Error(), "decode config: ") {
+		t.Fatalf("malformed execution config: got %v, want a decode error", err)
+	}
+	for _, tc := range []struct {
+		name      string
+		execution string
+	}{
+		{"store_id as number", `{"retained_result_auth":{"store_id":7}}`},
+		{"key_id as list", `{"retained_result_auth":{"key_id":["test_key"]}}`},
+		{"key_file as object", `{"retained_result_auth":{"key_file":{"path":"/external/private/key"}}}`},
+		{"runtime_identity_tmpfs_size as string", `{"runtime_identity_tmpfs_size":"1024"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := loadWithExecution(t, tc.execution); err == nil || !strings.HasPrefix(err.Error(), "decode config: ") {
+				t.Fatalf("Load = %v, want a decode error", err)
+			}
+		})
 	}
 }
 

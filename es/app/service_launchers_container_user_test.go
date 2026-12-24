@@ -1893,9 +1893,25 @@ fi
 exec "$ROOT_REAL_PYTHON" "$@"
 `,
 		// ARS answers its health request once its container has started.
-		"curl": `#!/bin/sh
+		"curl": `#!/bin/bash
+wformat=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--write-out" ]; then
+    wformat="$arg"
+    prev=""
+    continue
+  fi
+  if [ "$arg" = "--write-out" ]; then
+    prev="--write-out"
+  fi
+done
 [ -e "$ROOT_ARS_STARTED" ] || exit 7
 printf '{"service":"artifact-registry","status":"ok","ready":true}\n'
+if [ -n "$wformat" ]; then
+  http_code='%{http_code}'
+  printf '%s' "${wformat//"$http_code"/200}"
+fi
 `,
 	})
 	// A report left behind by an earlier bring-up must not count.
