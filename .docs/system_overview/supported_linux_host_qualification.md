@@ -46,7 +46,7 @@ A host is `supported` only when the normal operator/readiness path can honestly 
 - Docker healthy
 - pre-managed Nomad service already running at `NOMAD_ADDR`, serving HTTPS over TLS 1.3 with the certificate ES pins
 - `GET /v1/agent/self` reports `config.DevMode=false`
-- at least one ready Nomad node with positive natural `cpu.totalcompute`
+- exactly one ready Nomad node with positive natural `cpu.totalcompute`
 - healthy Docker driver on that ready node
 - a host-mode network on that ready node, which the loopback pin `client { network_interface = "lo" }` gives on Wi-Fi and on a cable alike
 - operator/readiness labels:
@@ -93,7 +93,7 @@ The current supported Linux host profile requires all of the following.
 - `GET /v1/agent/self` reports `config.DevMode=false`
 - access control (ACLs) enforced: `acl { enabled = true }`, bootstrapped, and no anonymous policy; ES's least-privilege token and the read-only observer token provisioned by `sudo scripts/nomad_acl_setup.sh` (see [configuration.md](configuration.md#nomad-access-control))
 - HTTPS only: a `tls` block serving HTTP and RPC over TLS 1.3 with server names verified, using the certificate `scripts/70_linux_setup.sh` issues in `/etc/nomad.d/tls`, whose key ES pins (see [configuration.md](configuration.md#nomad-https))
-- at least one ready client node
+- exactly one ready client node
 - that ready node exposes positive natural `cpu.totalcompute`
 - that ready node reports Docker driver `Healthy`, and no other driver: the client enables only Docker (`client.options["driver.allowlist"] = "docker"`)
 - that ready node has a host-mode network: the client pins `network_interface = "lo"`, so the host qualifies on Wi-Fi or a cable and assumes neither, and `sudo scripts/nomad_acl_setup.sh placement` passes after every Nomad start (ES's job shapes plan with ES's token; see [configuration.md](configuration.md#nomad-requirements))
@@ -300,13 +300,14 @@ done
 rm -f -- "${nodes_file}" "${detail_file}"
 ```
 
-Pass only if at least one ready node reports:
+Pass only if there is exactly one ready node, and that node reports:
 
 - positive natural `cpu.totalcompute`
 - Docker driver `Healthy`
 
 Fail if:
 
+- more than one node is ready
 - all ready nodes report `cpu.totalcompute=0`
 - Docker driver is unhealthy
 

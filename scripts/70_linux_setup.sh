@@ -1276,16 +1276,37 @@ serf = stats.get("serf") if isinstance(stats.get("serf"), dict) else {}
 if serf.get("encrypted") != "true":
     raise SystemExit("nomad: the agent does not encrypt its gossip; it reads the keyring this script writes only when it starts, so restart nomad.service (sudo systemctl restart nomad) and rerun")
 
-nodes = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"))
+try:
+    nodes = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"))
+except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    raise SystemExit("nomad: the node list could not be read")
+if not isinstance(nodes, list) or not all(isinstance(node, dict) for node in nodes):
+    raise SystemExit("nomad: the node list is not a JSON list of objects")
+
+
+def node_display_name(node):
+    for key in ("Name", "ID"):
+        value = node.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return "unknown"
+
+
 ready = [node for node in nodes if node.get("Status") == "ready"]
 if not ready:
     raise SystemExit("nomad: no ready client nodes")
+if len(ready) > 1:
+    names = ", ".join(node_display_name(node) for node in ready)
+    raise SystemExit(
+        f"nomad: {len(ready)} ready client nodes ({names}); ES supports exactly one: stop the others"
+    )
 
 reasons = []
 schedulable = []
 for node in ready:
-    node_id = (node.get("ID") or "").strip()
-    node_name = (node.get("Name") or node_id or "unknown").strip()
+    raw_id = node.get("ID")
+    node_id = raw_id.strip() if isinstance(raw_id, str) else ""
+    node_name = node_display_name(node)
     if not node_id:
         reasons.append(f"{node_name}=missing-id")
         continue
