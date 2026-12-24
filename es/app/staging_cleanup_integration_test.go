@@ -14,7 +14,7 @@ import (
 )
 
 func TestExecutionStatusRetainsSuccessfulStageRootAndLogsStillWork(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	submitted := submitExecution(t, stack, 10, 128)
 	stageRoot := filepath.Join(stack.rootDir, "es-stage", submitted.RunID)
 
@@ -42,7 +42,7 @@ func TestExecutionStatusRetainsSuccessfulStageRootAndLogsStillWork(t *testing.T)
 }
 
 func TestExecutionStatusRetainsFailedStageRootForDebugging(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
 set -eu
 echo START-BANNER
@@ -73,7 +73,7 @@ exit 7
 }
 
 func TestExecutionCancelRetainsStageRootForDebugging(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
 set -eu
 echo START-BANNER
@@ -216,7 +216,7 @@ func TestFailedAndAmbiguousSubmitRetainCreatedStageRoot(t *testing.T) {
 }
 
 func TestExecutionLoopScriptSuccessRetainsDistinctStageRootsAcrossRepeatedRuns(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 
 	specPath := writeExecutionLoopSpec(
 		t,

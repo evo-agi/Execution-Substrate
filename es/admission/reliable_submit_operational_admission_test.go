@@ -171,7 +171,7 @@ func operationalUncommissionedService(t *testing.T, f *operationalFixture, confi
 			publicKey: bytes.Clone(old.publicKey)},
 		// The ordinary resolver's dependencies, so it can also take a fresh delivery.
 		arsClient: f.service.arsClient, nomadClient: f.service.nomadClient,
-		workloadZoneVaultConfigRef: f.service.workloadZoneVaultConfigRef, operationalRelease: f.service.operationalRelease}
+		operationalRelease: f.service.operationalRelease}
 	service.trustModelOwner = service
 	service.operational = admissionstate.New(service)
 	if configure != nil {
@@ -1470,10 +1470,8 @@ func TestOperationalAdmissionCaptureIsSameResolution(t *testing.T) {
 	client := f.service.arsClient.client
 	base := client.Transport
 	client.Transport = admissionCountTransport(func(r *http.Request) (*http.Response, error) {
-		if strings.Contains(r.URL.Path, ":json") && !strings.Contains(r.URL.Path, "vault") {
-			if strings.Contains(r.URL.Path, "/v1/blobs/") && !strings.Contains(r.URL.Path, testWorkloadZoneVaultConfigDigest) {
-				evidenceReads.Add(1)
-			}
+		if strings.Contains(r.URL.Path, "/v1/blobs/") && strings.Contains(r.URL.Path, ":json") {
+			evidenceReads.Add(1)
 		}
 		return base.RoundTrip(r)
 	})

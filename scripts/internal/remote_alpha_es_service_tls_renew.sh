@@ -181,7 +181,7 @@ remote_alpha_es_service_tls_renew_parse_args() {
         REMOTE_ALPHA_OPERATION_MODE="help"
         shift
         ;;
-      --apply|--dry-run|--interactive-sudo|--reset|--unseal-only|--post-unseal-check|--workload-auth-check|--runtime-identity-summary|--im-refresh|--support-bundle|--cp-proof)
+      --apply|--dry-run|--interactive-sudo|--reset|--unseal-only|--im-refresh|--support-bundle|--cp-proof)
         echo "remote alpha ES service TLS renewal forbids $1; this helper is bounded to ARS/AGS/ES internal TLS status or renewal only" >&2
         return 2
         ;;

@@ -133,7 +133,7 @@ remote_alpha_operator_healthcheck_tls_parse_args() {
         REMOTE_ALPHA_OPERATION_MODE="help"
         shift
         ;;
-      --apply|--dry-run|--interactive-sudo|--reset|--unseal-only|--post-unseal-check|--workload-auth-check|--workload-auth-bootstrap|--runtime-identity-summary|--im-refresh|--support-bundle|--cp-proof|--scope)
+      --apply|--dry-run|--interactive-sudo|--reset|--unseal-only|--im-refresh|--support-bundle|--cp-proof|--scope)
         echo "remote alpha operator healthcheck TLS renewal forbids $1; this helper is bounded to host-local operator healthcheck client TLS status or renewal only" >&2
         return 2
         ;;

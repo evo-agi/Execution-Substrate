@@ -39,7 +39,7 @@ import (
 const (
 	egsServerName      = "server.execution-governance.internal"
 	esCallerID         = "spiffe://execution.internal/service/execution"
-	otherCallerID      = "spiffe://execution.internal/service/control-plane"
+	otherCallerID      = "spiffe://execution.internal/service/release-bot"
 	bootstrapIssuerCN  = "carry-over test bootstrap CA"
 	runtimeCAName      = "carry-over test runtime CA"
 	egsSignerKeyID     = "egs-key"

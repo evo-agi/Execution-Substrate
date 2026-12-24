@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -61,6 +62,56 @@ func TestLifecycleHeadersExposeOutcomeEvidenceForLogsAndResult(t *testing.T) {
 	assertHeader(t, resultRecorder.Result(), headerOutcomeAccessClass, "opaque_result_bundle")
 	if resultRecorder.Body.String() != "bundle" {
 		t.Fatalf("expected result payload bytes unchanged, got %q", resultRecorder.Body.String())
+	}
+}
+
+// Only allow_incomplete=true asks for a log that may have parts missing. A
+// request that says it in any other way is refused, so nobody believes to have
+// asked for the one kind of log and gets the other. Every log says what it is.
+func TestLogsReadAllowIncompleteFromTheQuery(t *testing.T) {
+	for _, test := range []struct {
+		query   string
+		allowed bool
+		refused bool
+	}{
+		{query: ""},
+		{query: "?"},
+		{query: "?other=1"},
+		{query: "?allow_incomplete=true", allowed: true},
+		{query: "?other=1&allow_incomplete=true", allowed: true},
+		{query: "?allow_incomplete=%74rue", allowed: true},
+		{query: "?allow_incomplete", refused: true},
+		{query: "?allow_incomplete=", refused: true},
+		{query: "?allow_incomplete=false", refused: true},
+		{query: "?allow_incomplete=1", refused: true},
+		{query: "?allow_incomplete=TRUE", refused: true},
+		{query: "?allow_incomplete=true&allow_incomplete=true", refused: true},
+		{query: "?allow_incomplete=true&allow_incomplete=false", refused: true},
+	} {
+		for _, complete := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s complete=%t", test.query, complete), func(t *testing.T) {
+				calls, incompleteAllowed := 0, 0
+				server := NewServer(fakeLifecycleService{
+					logsResult:        admission.ExecutionLogsResult{Complete: complete, Payload: []byte("log")},
+					logsCalls:         &calls,
+					incompleteAllowed: &incompleteAllowed,
+				}, "bootstrap", []string{"operator/local"}, func() bool { return true })
+				recorder := httptest.NewRecorder()
+				server.Handler().ServeHTTP(recorder, authorizedLifecycleRequest(http.MethodGet, "/v1/executions/run-0123456789abcdef/logs"+test.query))
+				if test.refused {
+					if recorder.Code != http.StatusBadRequest || calls != 0 ||
+						!strings.Contains(recorder.Body.String(), `"code":"invalid_request"`) ||
+						!strings.Contains(recorder.Body.String(), "allow_incomplete must be given once, as allow_incomplete=true, or left out") {
+						t.Fatalf("HTTP %d after %d calls: %s", recorder.Code, calls, recorder.Body.String())
+					}
+					return
+				}
+				if recorder.Code != http.StatusOK || recorder.Body.String() != "log" || calls != 1 || (incompleteAllowed == 1) != test.allowed {
+					t.Fatalf("HTTP %d, %q, %d calls, %d of them allow an incomplete log", recorder.Code, recorder.Body.String(), calls, incompleteAllowed)
+				}
+				assertHeader(t, recorder.Result(), "Execution-Substrate-Logs-Complete", strconv.FormatBool(complete))
+			})
+		}
 	}
 }
 
@@ -327,47 +378,23 @@ func TestRetainedResultRouteRejectsPathLikeReferencesBeforeService(t *testing.T)
 	}
 }
 
-func TestPublicRuntimeIdentityVaultResponsesExcludeCredentialLeaseAndRawSPIREMaterial(t *testing.T) {
-	handoff := &admission.ExecutionAuthorityHandoff{
-		AuthorityPath: "workload_identity_endpoint/workload_vault",
-		RuntimeProfile: admission.ExecutionAuthorityRuntimeProfile{
-			Name: "control-plane-normal-shell/v1",
-		},
-		IdentityHandoff: admission.ExecutionAuthorityIdentityHandoff{
-			Mode:          "workload_identity_endpoint",
-			EndpointEnv:   "EXEC_WORKLOAD_IDENTITY_ENDPOINT",
-			EndpointURI:   "unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint",
-			JWTSVIDTarget: "workload_vault",
-		},
-		WorkloadVault: admission.ExecutionAuthorityWorkloadVault{
-			AuthMode:    "vault_identity_jwt",
-			Address:     "https://vault.internal:8200",
-			AuthMount:   "jwt",
-			AuthRole:    "service_execution",
-			JWTAudience: "vault",
-			CACertEnv:   "VAULT_CACERT",
-			CACertPath:  "/execution/run/platform/workload-vault-ca.pem",
-		},
-		RuntimeConfigRefs: admission.ExecutionAuthorityRuntimeConfigRefs{
-			WorkloadZoneVaultConfig: admission.ExecutionAuthorityRuntimeConfigRef{
-				Digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			},
-		},
-		CodexCredentialLocation: &admission.ExecutionAuthorityCodexCredential{
-			CLIPath:          "/usr/local/bin/codex",
-			CredentialSource: "workload_vault",
-			VaultSecretPath:  "proof-secrets/data/codex-runtime-profile",
-			VaultSecretField: "runtime_profile_key_label",
-		},
+// runWithoutIdentityHandoff is the authority handoff of every run: no run has a
+// workload identity.
+func runWithoutIdentityHandoff() *admission.ExecutionAuthorityHandoff {
+	return &admission.ExecutionAuthorityHandoff{
+		AuthorityPath:   "none",
+		RuntimeProfile:  admission.ExecutionAuthorityRuntimeProfile{Name: "static-script/default"},
+		IdentityHandoff: admission.ExecutionAuthorityIdentityHandoff{Mode: "none"},
 		Evidence: admission.ExecutionAuthorityEvidence{
-			Source:                  "submitted_runtime_spec",
-			RuntimeProfile:          "es_selected_runtime_profile",
-			IdentityHandoff:         "submitted_runtime_environment",
-			WorkloadVault:           "submitted_runtime_environment",
-			RuntimeConfigRefs:       "submitted_runtime_metadata",
-			CodexCredentialLocation: "submitted_runtime_environment",
+			Source:          "submitted_runtime_spec",
+			RuntimeProfile:  "es_selected_runtime_profile",
+			IdentityHandoff: "submitted_runtime_environment",
 		},
 	}
+}
+
+func TestSubmitAndStatusAnswersSayNoIdentityAndCarryNoCredentialLeaseOrRawSPIREMaterial(t *testing.T) {
+	handoff := runWithoutIdentityHandoff()
 	service := fakeLifecycleService{
 		submitResult: admission.SubmitResult{
 			Success:          true,
@@ -406,6 +433,7 @@ func TestPublicRuntimeIdentityVaultResponsesExcludeCredentialLeaseAndRawSPIREMat
 		t.Fatalf("expected submit 202, got %d body=%s", submitRecorder.Code, submitRecorder.Body.String())
 	}
 	assertPublicResponseOmitsCredentialLeaseAndRawSPIRE(t, submitRecorder.Body.String())
+	assertAnswerSaysTheRunHasNoIdentity(t, submitRecorder.Body.Bytes())
 
 	statusRecorder := httptest.NewRecorder()
 	server.Handler().ServeHTTP(statusRecorder, authorizedLifecycleRequest(http.MethodGet, "/v1/executions/run-0123456789abcdef/status"))
@@ -413,47 +441,28 @@ func TestPublicRuntimeIdentityVaultResponsesExcludeCredentialLeaseAndRawSPIREMat
 		t.Fatalf("expected status 200, got %d body=%s", statusRecorder.Code, statusRecorder.Body.String())
 	}
 	assertPublicResponseOmitsCredentialLeaseAndRawSPIRE(t, statusRecorder.Body.String())
+	assertAnswerSaysTheRunHasNoIdentity(t, statusRecorder.Body.Bytes())
+}
+
+// assertAnswerSaysTheRunHasNoIdentity pins authority_handoff on the wire, byte
+// for byte (contracts.md section 7).
+func assertAnswerSaysTheRunHasNoIdentity(t *testing.T, body []byte) {
+	t.Helper()
+	var answer struct {
+		AuthorityHandoff json.RawMessage `json:"authority_handoff"`
+	}
+	if err := json.Unmarshal(body, &answer); err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"authority_path":"none","runtime_profile":{"name":"static-script/default"},"identity_handoff":{"mode":"none"},` +
+		`"evidence":{"source":"submitted_runtime_spec","runtime_profile":"es_selected_runtime_profile","identity_handoff":"submitted_runtime_environment"}}`
+	if string(answer.AuthorityHandoff) != want {
+		t.Fatalf("authority_handoff = %s, want %s", answer.AuthorityHandoff, want)
+	}
 }
 
 func TestLifecycleEnvelopesAndHeadersExcludeRunControlAndCredentialFields(t *testing.T) {
-	handoff := &admission.ExecutionAuthorityHandoff{
-		AuthorityPath: "workload_identity_endpoint/workload_vault",
-		RuntimeProfile: admission.ExecutionAuthorityRuntimeProfile{
-			Name: "control-plane-normal-shell/v1",
-		},
-		IdentityHandoff: admission.ExecutionAuthorityIdentityHandoff{
-			Mode:          "workload_identity_endpoint",
-			EndpointEnv:   "EXEC_WORKLOAD_IDENTITY_ENDPOINT",
-			EndpointURI:   "unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint",
-			JWTSVIDTarget: "workload_vault",
-		},
-		WorkloadVault: admission.ExecutionAuthorityWorkloadVault{
-			AuthMode:    "vault_identity_jwt",
-			Address:     "https://vault.internal:8200",
-			AuthMount:   "jwt",
-			AuthRole:    "service_execution",
-			JWTAudience: "vault",
-		},
-		RuntimeConfigRefs: admission.ExecutionAuthorityRuntimeConfigRefs{
-			WorkloadZoneVaultConfig: admission.ExecutionAuthorityRuntimeConfigRef{
-				Digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			},
-		},
-		CodexCredentialLocation: &admission.ExecutionAuthorityCodexCredential{
-			CLIPath:          "/usr/local/bin/codex",
-			CredentialSource: "workload_vault",
-			VaultSecretPath:  "proof-secrets/data/codex-runtime-profile",
-			VaultSecretField: "runtime_profile_key_label",
-		},
-		Evidence: admission.ExecutionAuthorityEvidence{
-			Source:                  "submitted_runtime_spec",
-			RuntimeProfile:          "es_selected_runtime_profile",
-			IdentityHandoff:         "submitted_runtime_environment",
-			WorkloadVault:           "submitted_runtime_environment",
-			RuntimeConfigRefs:       "submitted_runtime_metadata",
-			CodexCredentialLocation: "submitted_runtime_environment",
-		},
-	}
+	handoff := runWithoutIdentityHandoff()
 	logPayload := "raw log payload keeps review/checkpoint/vault_token words as content only\n"
 	resultPayload := []byte("raw result bundle bytes keep finalization/private_key words as content only\n")
 	service := fakeLifecycleService{
@@ -778,7 +787,6 @@ func TestProducerContractEndpointStaysReadOnlyProducerDeclaration(t *testing.T) 
 				Enabled:  true,
 				RuntimeProfiles: []admission.ProducerRuntimeProfileDeclaration{
 					{Name: "static-script/default", Status: "enabled"},
-					{Name: "control-plane-normal-shell/v1", Status: "enabled"},
 				},
 				OutcomeEvidence: admission.ProducerOutcomeEvidenceDeclaration{
 					Required: true,
@@ -887,7 +895,7 @@ func TestProducerContractEndpointStaysReadOnlyProducerDeclaration(t *testing.T) 
 		"not_submit_readiness",
 		"not_run_existence_proof",
 		"not_scheduler_api",
-		"control-plane-normal-shell/v1",
+		"static-script/default",
 	} {
 		if !strings.Contains(body, required) {
 			t.Fatalf("expected contract declaration to include %q, got %s", required, body)
@@ -935,7 +943,7 @@ func TestContractPrepareAndSubmitRemainSeparatedAtAPIBoundary(t *testing.T) {
 		t.Fatalf("contract must not imply prepare or submit, got contract=%d prepare=%d submit=%d", contractCalls, prepareCalls, submitCalls)
 	}
 
-	body := `{"schema_version":"v1","invocation":{"schema_version":"v1","artifact_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","derivation_spec_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","output_id":"runtime","annotations":{"execution_substrate.runtime_profile":"control-plane-normal-shell/v1"}},"mode":"async"}`
+	body := `{"schema_version":"v1","invocation":{"schema_version":"v1","artifact_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","derivation_spec_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","output_id":"runtime","annotations":{"execution_substrate.runtime_profile":"requested-profile/v1"}},"mode":"async"}`
 	prepareRecorder := httptest.NewRecorder()
 	server.Handler().ServeHTTP(prepareRecorder, authorizedLifecycleRequestWithBody(http.MethodPost, "/v1/executions:prepare", body))
 	if prepareRecorder.Code != http.StatusOK {
@@ -944,7 +952,7 @@ func TestContractPrepareAndSubmitRemainSeparatedAtAPIBoundary(t *testing.T) {
 	if prepareCalls != 1 || submitCalls != 0 {
 		t.Fatalf("prepare must not submit, got prepare=%d submit=%d", prepareCalls, submitCalls)
 	}
-	if prepareRequest.Invocation.Annotations["execution_substrate.runtime_profile"] != "control-plane-normal-shell/v1" {
+	if prepareRequest.Invocation.Annotations["execution_substrate.runtime_profile"] != "requested-profile/v1" {
 		t.Fatalf("prepare must preserve runtime-profile annotation, got %+v", prepareRequest.Invocation.Annotations)
 	}
 	assertJSONFieldsExactForAPI(t, prepareRecorder.Body.Bytes(), "success")
@@ -1173,7 +1181,7 @@ func TestExecutionCompatibilityRoutesRemainAvailable(t *testing.T) {
 		t.Fatalf("expected contract compatibility route 200, got %d body=%s", contractRecorder.Code, contractRecorder.Body.String())
 	}
 
-	body := `{"schema_version":"v1","invocation":{"schema_version":"v1","artifact_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","derivation_spec_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","output_id":"runtime","annotations":{"execution_substrate.runtime_profile":"control-plane-normal-shell/v1"}},"mode":"async"}`
+	body := `{"schema_version":"v1","invocation":{"schema_version":"v1","artifact_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","derivation_spec_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","output_id":"runtime","annotations":{"execution_substrate.runtime_profile":"requested-profile/v1"}},"mode":"async"}`
 	prepareRecorder := httptest.NewRecorder()
 	server.Handler().ServeHTTP(prepareRecorder, authorizedLifecycleRequestWithBody(http.MethodPost, "/v1/executions:prepare", body))
 	if prepareRecorder.Code != http.StatusOK {
@@ -1186,7 +1194,7 @@ func TestExecutionCompatibilityRoutesRemainAvailable(t *testing.T) {
 	if !preparePayload.Success {
 		t.Fatalf("expected prepare success payload, got %+v", preparePayload)
 	}
-	if prepareRequest.Invocation.Annotations["execution_substrate.runtime_profile"] != "control-plane-normal-shell/v1" {
+	if prepareRequest.Invocation.Annotations["execution_substrate.runtime_profile"] != "requested-profile/v1" {
 		t.Fatalf("expected runtime profile annotation to remain accepted by decode boundary, got %+v", prepareRequest.Invocation.Annotations)
 	}
 
@@ -1202,7 +1210,7 @@ func TestExecutionCompatibilityRoutesRemainAvailable(t *testing.T) {
 	if !submitPayload.Success || !submitPayload.Submitted || submitPayload.Status != "submitted" {
 		t.Fatalf("expected bounded submit compatibility receipt, got %+v", submitPayload)
 	}
-	if submitRequest.Invocation.Annotations["execution_substrate.runtime_profile"] != "control-plane-normal-shell/v1" {
+	if submitRequest.Invocation.Annotations["execution_substrate.runtime_profile"] != "requested-profile/v1" {
 		t.Fatalf("expected runtime profile annotation to remain accepted by submit decode boundary, got %+v", submitRequest.Invocation.Annotations)
 	}
 }
@@ -1268,16 +1276,16 @@ func TestConfiguredAdmissionPolicyPrepareAndSubmitErrorsUseRedactedEnvelope(t *t
 }
 
 func TestExecutionCallerAuthorizationMatchesExactOrSubpathOnly(t *testing.T) {
-	server := NewServer(fakeLifecycleService{}, "bootstrap", []string{"service/control-plane"}, func() bool { return true })
+	server := NewServer(fakeLifecycleService{}, "bootstrap", []string{"service/release-bot"}, func() bool { return true })
 
 	tests := []struct {
 		name       string
 		callerPath string
 		wantStatus int
 	}{
-		{name: "exact match", callerPath: "service/control-plane", wantStatus: http.StatusOK},
-		{name: "subpath match", callerPath: "service/control-plane/provider", wantStatus: http.StatusOK},
-		{name: "same prefix text without path boundary", callerPath: "service/control-plane-evil", wantStatus: http.StatusForbidden},
+		{name: "exact match", callerPath: "service/release-bot", wantStatus: http.StatusOK},
+		{name: "subpath match", callerPath: "service/release-bot/provider", wantStatus: http.StatusOK},
+		{name: "same prefix text without path boundary", callerPath: "service/release-bot-evil", wantStatus: http.StatusForbidden},
 	}
 
 	for _, tt := range tests {
@@ -1297,7 +1305,7 @@ func TestExecutionCallerAuthorizationMatchesExactOrSubpathOnly(t *testing.T) {
 // admitted it, and never a caller named in the body, a header or the
 // request's TLS state.
 func TestPrepareAndSubmitHandAdmissionTheCallerOfTheConnection(t *testing.T) {
-	const otherCaller = "spiffe://execution.internal/service/control-plane"
+	const otherCaller = "spiffe://execution.internal/service/release-bot"
 	body := `{"schema_version":"v1","invocation":{"schema_version":"v1","artifact_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","derivation_spec_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","output_id":"runtime","annotations":{"caller":"` + otherCaller + `","caller_principal":"` + otherCaller + `","zz_caller":"` + otherCaller + `"}},"mode":"async"}`
 	for _, route := range []string{"prepare", "submit"} {
 		for _, callerPath := range []string{"operator/local", "operator/local/x", "operator/local/x/y"} {
@@ -1312,7 +1320,7 @@ func TestPrepareAndSubmitHandAdmissionTheCallerOfTheConnection(t *testing.T) {
 				} else {
 					service.submitContextSink = &captured
 				}
-				server := NewServer(service, "bootstrap", []string{"operator/local", "service/control-plane"}, func() bool { return true })
+				server := NewServer(service, "bootstrap", []string{"operator/local", "service/release-bot"}, func() bool { return true })
 				request := lifecycleRequestWithCallerAndBody(http.MethodPost, "/v1/executions:"+route, callerPath, body)
 				for _, header := range []string{"X-Caller", "X-Caller-Principal", "X-Forwarded-Client-Cert", "X-SPIFFE-ID"} {
 					request.Header.Set(header, otherCaller)
@@ -1345,7 +1353,7 @@ func TestPrepareAndSubmitHandAdmissionTheCallerOfTheConnection(t *testing.T) {
 // SPIFFE ID, never a caller named in a header or the request's TLS state.
 // A request the API refuses reaches no route.
 func TestLifecycleRoutesHandAdmissionTheCallerOfTheConnection(t *testing.T) {
-	const otherCaller = "spiffe://execution.internal/service/control-plane"
+	const otherCaller = "spiffe://execution.internal/service/release-bot"
 	routes := []struct{ name, method, target string }{
 		{"status", http.MethodGet, "/v1/executions/run-0123456789abcdef/status"},
 		{"logs", http.MethodGet, "/v1/executions/run-0123456789abcdef/logs"},
@@ -1362,7 +1370,7 @@ func TestLifecycleRoutesHandAdmissionTheCallerOfTheConnection(t *testing.T) {
 					cancelResult:         admission.ExecutionCancelResult{Success: true, RunID: "run-0123456789abcdef", Status: "cancel_requested"},
 					lifecycleContextSink: &captured,
 				}
-				server := NewServer(service, "bootstrap", []string{"operator/local", "service/control-plane"}, func() bool { return true })
+				server := NewServer(service, "bootstrap", []string{"operator/local", "service/release-bot"}, func() bool { return true })
 				request := lifecycleRequestWithCaller(route.method, route.target, callerPath)
 				for _, header := range []string{"X-Caller", "X-Caller-Principal", "X-Forwarded-Client-Cert", "X-SPIFFE-ID"} {
 					request.Header.Set(header, otherCaller)
@@ -1382,7 +1390,7 @@ func TestLifecycleRoutesHandAdmissionTheCallerOfTheConnection(t *testing.T) {
 			var captured context.Context
 			server := NewServer(fakeLifecycleService{lifecycleContextSink: &captured}, "bootstrap", []string{"operator/local"}, func() bool { return true })
 			recorder := httptest.NewRecorder()
-			server.Handler().ServeHTTP(recorder, lifecycleRequestWithCaller(route.method, route.target, "service/control-plane"))
+			server.Handler().ServeHTTP(recorder, lifecycleRequestWithCaller(route.method, route.target, "service/release-bot"))
 			if recorder.Code != http.StatusForbidden || captured != nil {
 				t.Fatalf("%s: a caller outside the allowlist got status %d and reached the service: %t", route.name, recorder.Code, captured != nil)
 			}
@@ -1412,6 +1420,7 @@ type fakeLifecycleService struct {
 	submitCalls           *int
 	statusCalls           *int
 	logsCalls             *int
+	incompleteAllowed     *int
 	resultCalls           *int
 	cancelCalls           *int
 }
@@ -1480,6 +1489,13 @@ func (f fakeLifecycleService) Logs(ctx context.Context, _ string) (admission.Exe
 		*f.logsCalls = *f.logsCalls + 1
 	}
 	return f.logsResult, nil
+}
+
+func (f fakeLifecycleService) LogsAllowingIncomplete(ctx context.Context, runID string) (admission.ExecutionLogsResult, *admission.Error) {
+	if f.incompleteAllowed != nil {
+		*f.incompleteAllowed = *f.incompleteAllowed + 1
+	}
+	return f.Logs(ctx, runID)
 }
 
 func (f fakeLifecycleService) Result(ctx context.Context, _ string) (admission.ExecutionResultBundle, *admission.Error) {

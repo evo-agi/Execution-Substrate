@@ -49,7 +49,7 @@ func assertConnectionRefused(t *testing.T, recorder *httptest.ResponseRecorder, 
 func TestAuthenticateConnectionReadsTheCallerOfTheConnection(t *testing.T) {
 	credential := callerauthtest.IssueCredential(t, callerauthtest.RuntimeIssuer, callerauthtest.LeafProfile{}, "spiffe://execution.internal/operator/local")
 	r := connectionRequest(t, credential)
-	r.TLS = goodStateFor(t, "spiffe://execution.internal/service/control-plane")
+	r.TLS = goodStateFor(t, "spiffe://execution.internal/service/release-bot")
 	recorder := httptest.NewRecorder()
 	caller, ok := callerauth.NewAuthenticator(bootstrapIssuer).AuthenticateConnection(recorder, r)
 	if !ok || caller.ID().String() != "spiffe://execution.internal/operator/local" {

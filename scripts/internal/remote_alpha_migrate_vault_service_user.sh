@@ -649,16 +649,6 @@ def write_json(path, payload):
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def base_workload_zone_semantics():
-    return {
-        "classification": "pass",
-        "summary": "workload-side Vault credential acquisition remains preserved",
-        "exec_workload_identity_endpoint_owned_by_es": True,
-        "workload_performs_vault_jwt_login": True,
-        "es_vault_token_brokerage": False,
-    }
-
-
 def base_redaction_flags():
     return {
         "vault_tokens_persisted": False,
@@ -703,7 +693,6 @@ def blocked_check_only_summary():
             "return_code": int(CHECK_ONLY_PREREQUISITE_RETURN_CODE) if CHECK_ONLY_PREREQUISITE_RETURN_CODE else None,
             "detail": prerequisite_detail,
         },
-        "workload_zone_semantics": base_workload_zone_semantics(),
         "plan": {
             "apply_ready": False,
             "mutation_scope": [],
@@ -1394,7 +1383,6 @@ def plan_summary():
             "warnings": [],
             "skipped_checks": [],
             "proof": {"check_only_is_not_proof": True, "host_mutation_performed": False, "governed_execution_smoke_run": False},
-            "workload_zone_semantics": base_workload_zone_semantics(),
             "plan": {
                 "apply_ready": False,
                 "mutation_scope": [],
@@ -1553,7 +1541,6 @@ def plan_summary():
             "tls_read_paths": tls_access,
         },
         "prerequisite_probe": {},
-        "workload_zone_semantics": base_workload_zone_semantics(),
         "plan": {
             "apply_ready": not blockers,
             "mutation_scope": mutation_scope,
@@ -1919,7 +1906,6 @@ def build_apply_summary(result_status, ok, preflight_summary, backup, changes, p
             "host_mutation_performed": True,
             "governed_execution_smoke_run": (post_apply_checks.get("governed_execution_smoke") or {}).get("status") != "skipped",
         },
-        "workload_zone_semantics": preflight_summary.get("workload_zone_semantics", {}),
         "apply_performed": True,
         "governed_smoke_performed": (post_apply_checks.get("governed_execution_smoke") or {}).get("status") != "skipped",
         "redaction": base_redaction_flags(),

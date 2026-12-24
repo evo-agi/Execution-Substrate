@@ -78,8 +78,8 @@ func TestLinuxSetupClonesThePublicRepositoryOverHTTPSAndHandsOverAKeyOnlyForSSH(
 		t.Error("the clone failure advice does not depend on the SSH answer")
 	}
 	// The runbook that sends the user to this helper says the same.
-	runbook := mustRead(t, repoPath(".runbooks/execution/Governed Execution ES Local Runtime Identity Validation.md"))
+	runbook := mustRead(t, repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md"))
 	if !strings.Contains(runbook, "clones the repository once (over HTTPS by default; it pauses for GitHub SSH-key setup only when `REPO_URL` is an SSH URL)") {
-		t.Error("the local runtime identity runbook does not say the helper clones over HTTPS and asks for a key only for an SSH URL")
+		t.Error("the bring-up runbook does not say the helper clones over HTTPS and asks for a key only for an SSH URL")
 	}
 }

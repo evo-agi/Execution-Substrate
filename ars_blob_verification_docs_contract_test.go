@@ -81,7 +81,6 @@ func TestARSBlobVerificationContractNamesEveryCoveredReadAndRule(t *testing.T) {
 		"ES still trusts ARS for one choice: which sealed evidence document applies to an artifact, through the discovery record (see \"Outside this contract\").",
 		"These are all of ES's reads of `GET /v1/blobs/{digest}`. There is no other:",
 		"| Aggregate artifact evidence | `:json` | evidence digest |",
-		"| Workload-zone Vault runtime config | `:json` | configured reference digest |",
 		"| Admission-policy payload input | `:bytes` | `payload_digest` |",
 		"| Primary payload | `:bytes` | `payload_digest` |",
 		"| Governed mount payload | `:bytes` | mount `payload_digest` |",
@@ -118,8 +117,8 @@ func TestARSBlobVerificationContractNamesEveryCoveredReadAndRule(t *testing.T) {
 	if strings.Contains(section, compactText("ES does not trust ARS for the integrity of the bytes it reads.")) {
 		t.Errorf("contracts.md section 5A claims ES verifies every ARS read, but the discovery record is not verified")
 	}
-	if rows := strings.Count(section, "| `:json` |") + strings.Count(section, "| `:bytes` |"); rows != 5 {
-		t.Errorf("contracts.md section 5A must list exactly five covered reads, found %d", rows)
+	if rows := strings.Count(section, "| `:json` |") + strings.Count(section, "| `:bytes` |"); rows != 4 {
+		t.Errorf("contracts.md section 5A must list exactly four covered reads, found %d", rows)
 	}
 }
 
@@ -127,9 +126,8 @@ func TestARSBlobVerificationContractMessagesMatchTheCode(t *testing.T) {
 	section := compactText(arsBlobVerificationContractSection(t))
 	messages := arsBlobMismatchMessages(t)
 	want := map[string]string{
-		"artifactEvidenceDigestMismatchMessage":      "| Aggregate artifact evidence | `503` | `artifact_evidence_unavailable` | `%s` |",
-		"workloadZoneVaultBlobDigestMismatchMessage": "| Workload-zone Vault runtime config | `503` | `workload_zone_vault_unavailable` | `%s` |",
-		"artifactPayloadDigestMismatchMessage":       "| Primary payload | `503` | `payload_unavailable` | `%s` |",
+		"artifactEvidenceDigestMismatchMessage": "| Aggregate artifact evidence | `503` | `artifact_evidence_unavailable` | `%s` |",
+		"artifactPayloadDigestMismatchMessage":  "| Primary payload | `503` | `payload_unavailable` | `%s` |",
 	}
 	if len(messages) != len(want) {
 		t.Fatalf("expected %d mismatch message constants in ES, found %v", len(want), messages)
@@ -161,7 +159,7 @@ func TestARSBlobVerificationIsStatedWhereDocsDescribeARSReads(t *testing.T) {
 		{
 			path: ".docs/execution_lifecycle/contracts.md",
 			required: []string{
-				"`:prepare` verifies every ARS blob it reads by digest, including the aggregate evidence, the workload-zone Vault config, and any policy payload input, against the requested digest before using it (section 5A). The discovery record is read by artifact digest and is not verified; section 5A states what binds it.",
+				"`:prepare` verifies every ARS blob it reads by digest, the aggregate evidence and any policy payload input, against the requested digest before using it (section 5A). The discovery record is read by artifact digest and is not verified; section 5A states what binds it.",
 				"Submit resolves payload bytes through the explicit payload digest carried in aggregate evidence, and uses only bytes that hash to that digest (section 5A).",
 			},
 		},
@@ -174,13 +172,6 @@ func TestARSBlobVerificationIsStatedWhereDocsDescribeARSReads(t *testing.T) {
 				"ES uses payload bytes only after it has itself verified that they hash to the signed `payload_digest`.",
 			},
 			absent: []string{"ES does not trust ARS for byte integrity."},
-		},
-		{
-			path: ".docs/system_overview/runtime_config_ownership.md",
-			required: []string{
-				"ES does not rely on ARS integrity for this blob: it decodes the workload-zone Vault runtime-config blob only after the received bytes hash to the configured reference digest",
-			},
-			absent: []string{"ES does not rely on ARS integrity for the bytes it reads"},
 		},
 		{
 			path: standingAdmissionRulesPath,
@@ -199,7 +190,6 @@ func TestARSBlobVerificationIsStatedWhereDocsDescribeARSReads(t *testing.T) {
 			path: ".docs/execution_lifecycle/implementation.md",
 			required: []string{
 				"whose bytes must hash to the discovery evidence digest before decoding (`fetchVerifiedARSBlob`, contracts section 5A).",
-				"decode it only after its bytes hash to the reference digest.",
 				"primary payload bytes (verified against the signed payload digest)",
 				"fetches payload bytes, which must hash to the mount's signed payload digest,",
 			},

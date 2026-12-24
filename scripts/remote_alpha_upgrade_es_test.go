@@ -3,6 +3,7 @@ package scripts_test
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,16 +42,14 @@ func runUpgradeESPython(t *testing.T, args ...string) (string, string, int) {
 }
 
 // preHTTPSExample is the submit example as the box's es.json has it before
-// this upgrade: Nomad at its plain-HTTP loopback address, and none of the
-// Nomad TLS keys or workload grants current ES requires.
+// this upgrade: Nomad at its plain-HTTP loopback address, the retired runtime
+// profile's config, the settings of the retired shared workload identity, and
+// none of the Nomad TLS keys or workload grants current ES requires.
 func preHTTPSExample(t *testing.T) map[string]any {
 	t.Helper()
-	return preHTTPSExampleOf(t, ".examples/config/es.json")
-}
-
-func preHTTPSExampleOf(t *testing.T, example string) map[string]any {
-	t.Helper()
-	doc := exampleESConfig(t, example)
+	doc := exampleESConfig(t)
+	addRetiredRuntimeProfile(doc)
+	addWorkloadIdentitySettings(doc)
 	delete(doc, "admission_policy")
 	nomad := doc["nomad"].(map[string]any)
 	if nomad["base_url"] != "https://127.0.0.1:4646" {
@@ -63,9 +62,38 @@ func preHTTPSExampleOf(t *testing.T, example string) map[string]any {
 	return doc
 }
 
-func exampleESConfig(t *testing.T, example string) map[string]any {
+// addRetiredRuntimeProfile gives an es.json the config of the runtime profile
+// control-plane-normal-shell/v1, as the box's has it. Current ES has no such
+// profile and refuses the file.
+func addRetiredRuntimeProfile(doc map[string]any) {
+	doc["execution"].(map[string]any)["runtime_profiles"] = map[string]any{"control_plane_normal_shell": map[string]any{
+		"enabled": true, "image": "execution-substrate/control-plane-normal-shell:supported-local",
+		"codex_cli_path": "/usr/local/bin/codex", "credential_vault_secret_path": "proof-secrets/data/codex-runtime-profile",
+		"credential_vault_secret_field": "codex_token",
+	}}
+}
+
+// addWorkloadIdentitySettings gives an es.json the settings of an ES that gave
+// every run one shared workload identity, as the box's has them. Current ES
+// gives no run an identity and refuses each of them.
+func addWorkloadIdentitySettings(doc map[string]any) {
+	doc["runtime_config"] = map[string]any{"workload_zone_vault_config_ref": map[string]any{"digest": "sha256:" + strings.Repeat("a", 64)}}
+	doc["workload_vault_auth"] = map[string]any{"default_mode": "vault_identity_jwt"}
+	doc["execution"].(map[string]any)["spire_workload_api_socket_path"] = "/run/spire/sockets/agent.sock"
+}
+
+// retiredProfileGrant is the workload grant earlier upgrades wrote beside
+// rule, for the same principals on the retired runtime profile.
+func retiredProfileGrant(rule map[string]any) map[string]any {
+	retired := maps.Clone(rule)
+	retired["id"] = strings.TrimSuffix(rule["id"].(string), "-default") + "-normal-shell"
+	retired["runtime_profile"] = "control-plane-normal-shell/v1"
+	return retired
+}
+
+func exampleESConfig(t *testing.T) map[string]any {
 	t.Helper()
-	data, err := os.ReadFile(repoPath(example))
+	data, err := os.ReadFile(repoPath(".examples/config/es.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +124,7 @@ func TestRemoteAlphaUpgradeESMigratedConfigIsAcceptedByES(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("migrate-config exited %d: %s", code, stderr)
 	}
-	if strings.TrimSpace(stdout) != `{"changes": ["nomad.base_url", "nomad.server_name", "nomad.root_ca_file", "nomad.server_spki_sha256", "admission_policy.workload_grants"]}` {
+	if strings.TrimSpace(stdout) != `{"changes": ["nomad.base_url", "nomad.server_name", "nomad.root_ca_file", "nomad.server_spki_sha256", "execution.runtime_profiles.control_plane_normal_shell (removed)", "runtime_config (removed)", "workload_vault_auth (removed)", "execution.spire_workload_api_socket_path (removed)", "admission_policy.workload_grants"]}` {
 		t.Fatalf("migrate-config reported %q", stdout)
 	}
 	accepts := exec.Command(helper, newPath)
@@ -125,9 +153,10 @@ func TestRemoteAlphaUpgradeESMigratedConfigIsAcceptedByES(t *testing.T) {
 	if err := json.Unmarshal(data, &migrated); err != nil {
 		t.Fatal(err)
 	}
-	// The workload grants follow workload_vault_auth, as in the examples.
-	if !bytes.Contains(data, []byte("\"workload_vault_auth\": {\n    \"default_mode\": \"vault_identity_jwt\"\n  },\n  \"admission_policy\": {")) {
-		t.Fatalf("migrated es.json does not carry admission_policy right after workload_vault_auth:\n%s", data)
+	// The workload grants follow verification, as in the examples.
+	_, afterVerification, _ := bytes.Cut(data, []byte("\n  \"verification\": {"))
+	if _, next, _ := bytes.Cut(afterVerification, []byte("\n  \"")); !bytes.HasPrefix(next, []byte("admission_policy\": {")) {
+		t.Fatalf("migrated es.json does not carry admission_policy right after verification:\n%s", data)
 	}
 	// Nothing else changed.
 	nomad := migrated["nomad"].(map[string]any)
@@ -136,10 +165,15 @@ func TestRemoteAlphaUpgradeESMigratedConfigIsAcceptedByES(t *testing.T) {
 		delete(nomad, key)
 	}
 	delete(migrated, "admission_policy")
+	if _, kept := migrated["execution"].(map[string]any)["runtime_profiles"]; kept {
+		t.Fatal("the migrated es.json still has execution.runtime_profiles")
+	}
+	addRetiredRuntimeProfile(migrated)
+	addWorkloadIdentitySettings(migrated)
 	want, _ := json.Marshal(preHTTPSExample(t))
 	got, _ := json.Marshal(migrated)
 	if !bytes.Equal(want, got) {
-		t.Fatalf("migrate-config changed more than Nomad's address and TLS keys and the workload grants:\nwant %s\ngot  %s", want, got)
+		t.Fatalf("migrate-config changed more than Nomad's address and TLS keys, the retired runtime profile, the workload identity settings and the workload grants:\nwant %s\ngot  %s", want, got)
 	}
 	if st, err := os.Stat(newPath); err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("migrated file mode: %v %v", st.Mode(), err)
@@ -158,16 +192,18 @@ func TestRemoteAlphaUpgradeESMigratedConfigIsAcceptedByES(t *testing.T) {
 
 // Current ES admits a run that requests the network only with a workload
 // grant, and no setting turns grants off, so migrate-config writes today's
-// grants: one exact grant per allowlist entry and runtime profile, sealed
-// with the provenance key. They are the grants each example carries for its
-// own allowlist, and the rules scripts/72_supported_local_setup.sh writes.
+// grants: one exact grant per allowlist entry, sealed with the provenance
+// key. They are the grants the example carries for its own allowlist, and the
+// rules scripts/72_supported_local_setup.sh writes.
 func TestRemoteAlphaUpgradeESWritesTodaysWorkloadGrants(t *testing.T) {
-	for _, example := range []string{".examples/config/es.json", ".examples/config/es.operator_and_control_plane.json"} {
+	for _, prefixes := range [][]any{{"operator/local"}, {"operator/local", "service/release-bot"}} {
 		dir := t.TempDir()
 		oldPath, newPath := filepath.Join(dir, "old.json"), filepath.Join(dir, "new.json")
-		writeJSONFile(t, oldPath, preHTTPSExampleOf(t, example))
+		old := preHTTPSExample(t)
+		old["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": prefixes}
+		writeJSONFile(t, oldPath, old)
 		if _, stderr, code := runUpgradeESPython(t, "migrate-config", "--input", oldPath, "--output", newPath, "--spki-sha256", upgradeTestPin); code != 0 {
-			t.Fatalf("%s: migrate-config exited %d: %s", example, code, stderr)
+			t.Fatalf("%v: migrate-config exited %d: %s", prefixes, code, stderr)
 		}
 		data, err := os.ReadFile(newPath)
 		if err != nil {
@@ -177,10 +213,10 @@ func TestRemoteAlphaUpgradeESWritesTodaysWorkloadGrants(t *testing.T) {
 		if err := json.Unmarshal(data, &migrated); err != nil {
 			t.Fatal(err)
 		}
-		want, _ := json.Marshal(exampleESConfig(t, example)["admission_policy"])
+		want, _ := json.Marshal(exampleWorkloadGrantsFor(t, prefixes...))
 		got, _ := json.Marshal(migrated["admission_policy"])
 		if !bytes.Equal(want, got) {
-			t.Errorf("%s: migrate-config wrote grants\n%s\nwant the example's\n%s", example, got, want)
+			t.Errorf("%v: migrate-config wrote grants\n%s\nwant the example's\n%s", prefixes, got, want)
 		}
 	}
 
@@ -194,12 +230,11 @@ func TestRemoteAlphaUpgradeESWritesTodaysWorkloadGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, shared := range []string{
-		`"id": f"{prefix.replace('/', '-')}-{profile_id}",`,
+		`"id": f"{prefix.replace('/', '-')}-default",`,
 		`"publisher_principal": f"spiffe://execution.internal/{prefix}",`,
 		`"caller_principal": f"spiffe://execution.internal/{prefix}",`,
 		`"artifact_type": "static-script",`,
-		`"runtime_profile": profile,`,
-		`(("default", "static-script/default"), ("normal-shell", "control-plane-normal-shell/v1"))`,
+		`"runtime_profile": "static-script/default",`,
 		`"egress_lanes": [{"name": `,
 		`"reaches_workload_vault": True}],`,
 	} {
@@ -208,15 +243,14 @@ func TestRemoteAlphaUpgradeESWritesTodaysWorkloadGrants(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"for prefix in operator_and_maybe_control_plane\n",
-		`"authorization": {"allowed_spiffe_path_prefixes": operator_and_maybe_control_plane},`,
+		"for prefix in allowed_callers\n",
 		`"admission_policy": {"workload_grants": workload_grants},`,
 	} {
 		if strings.Count(string(setup), want) < 1 {
 			t.Errorf("the setup lacks %q", want)
 		}
 	}
-	if strings.Count(string(setup), `"authorization": {"allowed_spiffe_path_prefixes": operator_and_maybe_control_plane},`) != 2 {
+	if strings.Count(string(setup), `"authorization": {"allowed_spiffe_path_prefixes": allowed_callers},`) != 2 {
 		t.Error("the setup's AGS and ES allowlists are no longer the list its grants are built from")
 	}
 
@@ -264,12 +298,60 @@ func TestRemoteAlphaUpgradeESWritesTodaysWorkloadGrants(t *testing.T) {
 	for _, rule := range migrated.AdmissionPolicy.WorkloadGrants.Rules {
 		principals = append(principals, rule.Publisher+" "+rule.Caller)
 	}
-	want := []string{
-		"spiffe://execution.internal/operator/local spiffe://execution.internal/operator/local",
-		"spiffe://execution.internal/operator/local spiffe://execution.internal/operator/local",
-	}
+	want := []string{"spiffe://execution.internal/operator/local spiffe://execution.internal/operator/local"}
 	if strings.Join(principals, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("grants for an allowlist with users:\n%s\nwant\n%s", strings.Join(principals, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// exampleWorkloadGrantsFor is the example es.json's admission_policy with its
+// one rule written for each of prefixes.
+func exampleWorkloadGrantsFor(t *testing.T, prefixes ...any) map[string]any {
+	t.Helper()
+	policy := exampleESConfig(t)["admission_policy"].(map[string]any)
+	grants := policy["workload_grants"].(map[string]any)
+	example := grants["rules"].([]any)
+	if len(example) != 1 {
+		t.Fatalf("the example es.json has %d workload grant rules, want the operator's one", len(example))
+	}
+	var rules []any
+	for _, prefix := range prefixes {
+		rule := maps.Clone(example[0].(map[string]any))
+		rule["id"] = strings.ReplaceAll(prefix.(string), "/", "-") + "-default"
+		rule["publisher_principal"] = "spiffe://execution.internal/" + prefix.(string)
+		rule["caller_principal"] = rule["publisher_principal"]
+		rules = append(rules, rule)
+	}
+	grants["rules"] = rules
+	return policy
+}
+
+// The migration takes out the retired profile's config and leaves the config
+// of any other profile as it is, for ES's own config check to judge.
+func TestRemoteAlphaUpgradeESMigrateConfigKeepsAnotherProfilesConfig(t *testing.T) {
+	old := preHTTPSExample(t)
+	profiles := old["execution"].(map[string]any)["runtime_profiles"].(map[string]any)
+	profiles["another"] = map[string]any{"enabled": true}
+	dir := t.TempDir()
+	oldPath, newPath := filepath.Join(dir, "old.json"), filepath.Join(dir, "new.json")
+	writeJSONFile(t, oldPath, old)
+	if _, stderr, code := runUpgradeESPython(t, "migrate-config", "--input", oldPath, "--output", newPath, "--spki-sha256", upgradeTestPin); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, stderr)
+	}
+	data, err := os.ReadFile(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var migrated struct {
+		Execution struct {
+			RuntimeProfiles json.RawMessage `json:"runtime_profiles"`
+		} `json:"execution"`
+	}
+	if err := json.Unmarshal(data, &migrated); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(bytes.Join(bytes.Fields(migrated.Execution.RuntimeProfiles), nil)); got != `{"another":{"enabled":true}}` {
+		t.Fatalf("runtime_profiles after the migration: %s", got)
 	}
 }
 
@@ -297,6 +379,7 @@ func TestRemoteAlphaUpgradeESMigrateConfigRefusesWhatItWasNotWrittenFor(t *testi
 			paths = append(paths, prefix)
 		}
 	}
+	deleteSettingsCurrentESRefuses(doc)
 	walk("", doc)
 	if err := os.WriteFile(expectedPaths, []byte(strings.Join(paths, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -316,6 +399,8 @@ func TestRemoteAlphaUpgradeESMigrateConfigRefusesWhatItWasNotWrittenFor(t *testi
 	}
 	nomad := func(d map[string]any) map[string]any { return d["nomad"].(map[string]any) }
 	run("expected shape", func(map[string]any) {}, upgradeTestPin, 0, "")
+	// The keys of the retired settings do not count: they are taken out anyway.
+	run("without the retired settings", deleteSettingsCurrentESRefuses, upgradeTestPin, 0, "")
 	run("unexpected key", func(d map[string]any) { d["http"].(map[string]any)["extra"] = 1 }, upgradeTestPin, 1, "unexpected ['http.extra']")
 	run("missing key", func(d map[string]any) { delete(nomad(d), "datacenter") }, upgradeTestPin, 1, "missing ['nomad.datacenter']")
 	run("no nomad", func(d map[string]any) { delete(d, "nomad") }, upgradeTestPin, 1, "no nomad.base_url")

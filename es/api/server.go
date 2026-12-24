@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -23,6 +24,7 @@ type preparationService interface {
 	Submit(ctx context.Context, req admission.PrepareRequest) (admission.SubmitResult, *admission.Error)
 	Status(ctx context.Context, runID string) (admission.ExecutionStatusResult, *admission.Error)
 	Logs(ctx context.Context, runID string) (admission.ExecutionLogsResult, *admission.Error)
+	LogsAllowingIncomplete(ctx context.Context, runID string) (admission.ExecutionLogsResult, *admission.Error)
 	Result(ctx context.Context, runID string) (admission.ExecutionResultBundle, *admission.Error)
 	Cancel(ctx context.Context, runID string) (admission.ExecutionCancelResult, *admission.Error)
 }
@@ -175,7 +177,20 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 		}
 		httpx.WriteJSON(w, http.StatusOK, result)
 	case "logs":
-		result, err := s.service.Logs(ctx, runID)
+		allowIncomplete, queryErr := allowIncompleteFromQuery(r.URL.Query())
+		if queryErr != nil {
+			httpx.WriteJSON(w, http.StatusBadRequest, admission.ErrorResponse{
+				Success: false,
+				Error:   queryErr.Error(),
+				Code:    "invalid_request",
+			})
+			return
+		}
+		fetchLogs := s.service.Logs
+		if allowIncomplete {
+			fetchLogs = s.service.LogsAllowingIncomplete
+		}
+		result, err := fetchLogs(ctx, runID)
 		if err != nil {
 			httpx.WriteJSON(w, err.Status, admission.ErrorResponse{
 				Success: false,
@@ -186,6 +201,7 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", admission.LogsMediaType)
 		writeOutcomeEvidenceHeaders(w.Header(), result.OutcomeEvidence)
+		w.Header().Set(admission.LogsHeaderComplete, strconv.FormatBool(result.Complete))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(result.Payload)
 	case "result":
@@ -203,6 +219,23 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(bundle.Payload)
 	}
+}
+
+// queryAllowIncomplete is the query parameter of a request that also takes a
+// log with parts missing.
+const queryAllowIncomplete = "allow_incomplete"
+
+// allowIncompleteFromQuery reads queryAllowIncomplete. "true" is its only
+// value: a misspelled one must not look like a request for a complete log.
+func allowIncompleteFromQuery(query url.Values) (bool, error) {
+	values, given := query[queryAllowIncomplete]
+	if !given {
+		return false, nil
+	}
+	if len(values) != 1 || values[0] != "true" {
+		return false, fmt.Errorf("%s must be given once, as %s=true, or left out", queryAllowIncomplete, queryAllowIncomplete)
+	}
+	return true, nil
 }
 
 func writeOutcomeEvidenceHeaders(header http.Header, evidence admission.ExecutionOutcomeEvidence) {

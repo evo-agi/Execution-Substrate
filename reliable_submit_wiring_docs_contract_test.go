@@ -84,7 +84,7 @@ var reliableSubmitWiringSelectionRequired = []string{
 	"ES refuses to cancel a keyed run whose receipt it cannot record",
 	"Once keyed submit is commissioned and proven on the native target, ES refuses a submit body without `reliable_submit` with HTTP 400 `submit_key_required` and `submission_outcome: rejected`.",
 	"Until that change, the current-behavior statements of section 13 hold.",
-	"With it, these stop being accepted until the keyed shape widens: the `control-plane-normal-shell/v1` profile, `sync` mode, caller mounts, workload network access under a grant, and images other than the installation's pinned image.",
+	"With it, these stop being accepted until the keyed shape widens: `sync` mode, caller mounts, workload network access under a grant, and images other than the installation's pinned image.",
 	"No caller outside this repository uses the submit route (checked 2026-12-10 against `governed-execution-bridge-core` and `governed-execution-coordinator` `trunk_dev`).",
 }
 
@@ -201,7 +201,7 @@ func reliableSubmitWiringHandoffRule(section string) bool {
 var reliableSubmitWiringStandingRequired = []string{
 	"**Reliable-submit wiring program (selected 2026-12-10):** the public keyed path, the names it settles (the rest of the 202 answer stays open there), retention and ES-side resolution are selected in `.docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md` section 18, and the commissioning answers in `.docs/execution_lifecycle/reliable_submit_operational_handoff.md` section 8.",
 	"The program lands as separate changes in this order: deterministic crash tests; this documentation; the signed trust sequence, the release and Nomad access answers, retention, and the run submitter; commissioning; the public wire; the reconciler; the proven-not-sent dispatch; the client and the native box run; and last the refusal of unkeyed submit.",
-	"That last change is the coordinated compatibility plan the current decision rules require before `control-plane-normal-shell/v1`, `sync` mode, caller mounts, granted workload network access and other images stop being accepted; they return only as the keyed shape widens.",
+	"That last change is the coordinated compatibility plan the current decision rules require before `sync` mode, caller mounts, granted workload network access and other images stop being accepted; they return only as the keyed shape widens.",
 	"Until each change lands, this section's statements about current behavior hold.",
 }
 
@@ -809,4 +809,23 @@ func TestReliableSubmitReleaseAnswerRejectsUnsafeMutants(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestReliableSubmitDocsListTheAuthorityFields pins the two format tables that
+// describe a claim's authority facts: the canonical-v1 binding message and the
+// frozen original. The formats have no public route yet, so no stored claim
+// tells a reader that a table is out of date.
+func TestReliableSubmitDocsListTheAuthorityFields(t *testing.T) {
+	recovery := mustRead(t, submitRecoveryDoc)
+	assertContainsAll(t, "canonical-v1 authority record", recovery,
+		"| `14` authority record | `1` applicability state (present for current Submit); `2` runtime profile name. |",
+	)
+	assertContainsAll(t, "frozen original", compactText(recovery),
+		"3 original effective plan (count-13); 4 captured material (count-3); 5 PB1 assessment (count-4); 6 image (count-5); 7 placement (count-5); 8 provenance (count-5);",
+		"ID11 authority count-1, the profile; ID12 support digest; ID13 job envelope count-17. Job leaves,",
+		"Captured material count-3 is exact payload bytes, support bytes and ordered mount archives.",
+		"material identity count-3 (primary, support, ordered mount identities).",
+		"Placement count-5 stores original staging/results/datacenter strings and UID/GID u32;",
+		"Provenance count-5 stores exact synthetic marker, primary artifact/payload/support digests and ordered count-3 mount-source identities",
+	)
 }

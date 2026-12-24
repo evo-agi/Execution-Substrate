@@ -2743,7 +2743,7 @@ func TestRemoteAlphaHostFirewallDocsContract(t *testing.T) {
 		"the bound CIDR limits by network, not by workload",
 		"one turns `br_netfilter` off in the lab and sends forged-source IPv4, raw IPv6, VLAN-tagged and ARP frames between two containers, which must not arrive",
 		"chain `host_to_vault_source` (nat, postrouting, priority `srcnat - 10`) applies an identity snat",
-		"Without the chain Vault sees the box as its LAN address, and the workload role's `token_bound_cidrs` (`172.17.0.0/16`, P0q-R1) refuses the box's own workload-auth check with a plain 403",
+		"Without the chain Vault sees the box as its LAN address, and a role whose `token_bound_cidrs` admits only the container bridge (`172.17.0.0/16`) refuses the box's own login with a plain 403",
 		"an `accept` would not do this. It is the only address rewrite in the ruleset",
 		"(`host_to_vault_source_kept`)",
 		"`SSH_SOURCES` and `SERVICE_CALLERS` have no default: every LAN has its own range, so the host's settings file names both, and with either unset `--plan` and `--apply` refuse before any change.",

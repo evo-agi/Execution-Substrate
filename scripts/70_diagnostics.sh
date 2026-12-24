@@ -25,7 +25,7 @@ BUNDLE_JSON_PATH=""
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/70_diagnostics.sh --category <auth|trust|runtime-config|readiness|substrate|execution|input|policy>
+  scripts/70_diagnostics.sh --category <auth|trust|readiness|substrate|execution|input|policy>
   scripts/70_diagnostics.sh --run-id <run_id>
   scripts/70_diagnostics.sh --category <...> --run-id <run_id>
 
@@ -110,29 +110,6 @@ capture_command() {
   return 0
 }
 
-capture_runtime_config_health_check() {
-  local output_path
-  local status=0
-
-  output_path="$(bundle_path "checks/runtime-config-health-check.txt")"
-  set +e
-  (
-    export BRINGUP_PROFILE=prepare-only
-    export VERIFY_RUNTIME_CONFIG=1
-    cd "${REPO_ROOT}"
-    "${SCRIPT_DIR}/10_health_check.sh"
-  ) >"${output_path}" 2>&1
-  status=$?
-  set -e
-
-  if (( status == 0 )); then
-    record_component "check:runtime-config-health" "collected" "critical" "${output_path}"
-  else
-    printf '\ncommand_exit=%d\n' "${status}" >>"${output_path}"
-    record_component "check:runtime-config-health" "failed" "critical" "${output_path}"
-  fi
-}
-
 capture_bringup_check() {
   local output_path
 
@@ -148,7 +125,6 @@ capture_full_health_check() {
   set +e
   (
     export BRINGUP_PROFILE=full
-    export VERIFY_RUNTIME_CONFIG=1
     cd "${REPO_ROOT}"
     "${SCRIPT_DIR}/10_health_check.sh"
   ) >"${output_path}" 2>&1
@@ -160,44 +136,6 @@ capture_full_health_check() {
   else
     printf '\ncommand_exit=%d\n' "${status}" >>"${output_path}"
     record_component "check:full-health" "failed" "critical" "${output_path}"
-  fi
-}
-
-capture_runtime_config_ref() {
-  local output_path
-  local status=0
-
-  output_path="$(bundle_path "checks/runtime-config-ref.txt")"
-  set +e
-  python3 -I - <<'PY' "${ES_CONFIG:-}" >"${output_path}" 2>&1
-import json
-import pathlib
-import sys
-
-config_path = sys.argv[1].strip()
-if not config_path:
-    raise SystemExit("ES_CONFIG is required to inspect the runtime-config reference")
-
-path = pathlib.Path(config_path)
-if not path.is_file():
-    raise SystemExit(f"ES_CONFIG is not readable: {config_path}")
-
-cfg = json.loads(path.read_text(encoding="utf-8"))
-runtime_cfg = cfg.get("runtime_config") or {}
-vault_ref = runtime_cfg.get("workload_zone_vault_config_ref") or {}
-digest = (vault_ref.get("digest") or "").strip()
-if not digest:
-    raise SystemExit("runtime_config.workload_zone_vault_config_ref.digest is missing")
-print(f"digest={digest}")
-PY
-  status=$?
-  set -e
-
-  if (( status == 0 )); then
-    record_component "check:runtime-config-ref" "collected" "critical" "${output_path}"
-  else
-    printf '\ncommand_exit=%d\n' "${status}" >>"${output_path}"
-    record_component "check:runtime-config-ref" "failed" "critical" "${output_path}"
   fi
 }
 
@@ -434,13 +372,6 @@ collect_category_bundle() {
       summary_line "category_bundle=trust"
       copy_bringup_log "ags"
       copy_bringup_log "egs"
-      copy_bringup_log "es"
-      ;;
-    "$(client_category_runtime_config)")
-      summary_line "category_bundle=runtime-config"
-      capture_runtime_config_health_check
-      capture_runtime_config_ref
-      copy_bringup_log "ars"
       copy_bringup_log "es"
       ;;
     "$(client_category_readiness)")

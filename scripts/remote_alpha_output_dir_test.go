@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,13 +39,8 @@ var remoteAlphaOutputDirCopies = []string{
 	"scripts/internal/remote_alpha_harden_ars_service.sh",
 	"scripts/internal/remote_alpha_harden_egs_service.sh",
 	"scripts/internal/remote_alpha_migrate_vault_service_user.sh",
-	"scripts/internal/remote_alpha_normal_shell_runtime_image_check.sh",
 	"scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh",
 	"scripts/internal/remote_alpha_prepare_es_config_tls.sh",
-	"scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh",
-	"scripts/internal/remote_alpha_vault_workload_auth_check.sh",
-	"scripts/remote_alpha_reset_disposable_vault.sh",
-	"scripts/remote_alpha_runtime_identity_helper_summary.sh",
 }
 
 // remoteAlphaOutputDirSenders are the Mac-side scripts that send the whole
@@ -54,8 +50,18 @@ var remoteAlphaOutputDirCopies = []string{
 var remoteAlphaOutputDirSenders = map[string]string{
 	"scripts/internal/remote_alpha_deploy_es_binaries.sh":       `cat -- "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR}/scripts/internal/remote_alpha_output_dir.sh"`,
 	"scripts/internal/remote_alpha_stage_es_config_tls_prep.sh": `cat -- "${REPO_ROOT}/scripts/internal/remote_alpha_output_dir.sh"`,
-	"scripts/remote_alpha_operator.sh":                          `REMOTE_ALPHA_OUTPUT_DIR_DEFINITION="${SCRIPT_DIR}/internal/remote_alpha_output_dir.sh"`,
 }
+
+// remoteAlphaOutputDirPrinters are the scripts that name the artifact folder
+// only in a constant and in the texts that they print. The helper that writes
+// there holds the check.
+var remoteAlphaOutputDirPrinters = map[string]string{
+	"scripts/remote_alpha_operator.sh": "REMOTE_ALPHA_OPERATOR_HEALTHCHECK_TLS_RENEW_REMOTE_SUMMARY",
+}
+
+// remoteAlphaOutputDirPrintedText matches one argument of a printf that spans
+// lines: a text alone on its line, with no command in it.
+var remoteAlphaOutputDirPrintedText = regexp.MustCompile("^ +\"[^\"`$]*([$][{][A-Z_]+[}][^\"`$]*)?\"( \\\\)?$")
 
 func remoteAlphaOutputDirFunction(t *testing.T, text, label string) string {
 	t.Helper()
@@ -73,8 +79,9 @@ func remoteAlphaOutputDirFunction(t *testing.T, text, label string) string {
 
 // TestRemoteAlphaOutputDirCopiesMatch keeps every copy of the check identical
 // to the definition, makes every copy-holding script call it, and makes every
-// script that names the artifact folder either hold a copy or send the
-// definition file, so a new writer cannot name the folder without the check.
+// script that names the artifact folder either hold a copy, send the
+// definition file or only print a path in it, so a new writer cannot name the
+// folder without the check.
 func TestRemoteAlphaOutputDirCopiesMatch(t *testing.T) {
 	definition := remoteAlphaOutputDirFunction(t, mustRead(t, remoteAlphaOutputDirDefinitionPath), remoteAlphaOutputDirDefinitionPath)
 	for _, required := range []string{"getattr(os, \"O_PATH\", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW", "dir_fd=fd", "SUDO_UID", "stat.S_ISVTX", "os.mkdir(parts[index], 0o755, dir_fd=fd)", "has a '..' component"} {
@@ -125,6 +132,17 @@ func TestRemoteAlphaOutputDirCopiesMatch(t *testing.T) {
 			t.Errorf("%s holds a copy of remote_alpha_prepare_output_dir that is not listed in remoteAlphaOutputDirCopies", rel)
 		}
 		if !strings.Contains(text, "/var/tmp/execution-substrate-remote-alpha") || rel == remoteAlphaOutputDirDefinitionPath {
+			return nil
+		}
+		if constant, prints := remoteAlphaOutputDirPrinters[rel]; prints {
+			for _, line := range strings.Split(text, "\n") {
+				if !strings.Contains(line, "/var/tmp/execution-substrate-remote-alpha") && !strings.Contains(line, constant) {
+					continue
+				}
+				if !strings.HasPrefix(line, constant+"=\"/var/tmp/execution-substrate-remote-alpha/") && !remoteAlphaOutputDirPrintedText.MatchString(line) {
+					t.Errorf("%s does more with a path in the artifact folder than print it: %s", rel, line)
+				}
+			}
 			return nil
 		}
 		if _, sends := remoteAlphaOutputDirSenders[rel]; !copies[rel] && !sends {
@@ -321,9 +339,9 @@ func TestRemoteAlphaOutputDirRefusesDotDotComponents(t *testing.T) {
 	output, err = runRemoteAlphaOutputDir(t, base+"/output/..")
 	requireRemoteAlphaOutputDirRefusal(t, output, err, "has a '..' component")
 
-	// The runtime identity summary, a root helper of the host, stops before it
+	// The Vault service-user migration, a root helper of the host, stops before it
 	// writes into the folder the link leads to.
-	output, err = runRemoteAlphaRuntimeIdentitySummary(t, base, dotted+"/runtime-identity-helper-summary.json")
+	output, err = runRemoteAlphaVaultServiceUserCheck(t, dotted+"/summary.json")
 	requireRemoteAlphaOutputDirRefusal(t, output, err, "has a '..' component")
 	for _, dir := range []string{filepath.Join(other, "output"), filepath.Join(base, "output")} {
 		if _, err := os.Lstat(dir); !os.IsNotExist(err) {
@@ -464,25 +482,23 @@ func TestRemoteAlphaOutputDirRefusesFolderOwnedByAnotherAccount(t *testing.T) {
 	requireEmptyDir(t, rootOpen)
 }
 
-// runRemoteAlphaRuntimeIdentitySummary runs the runtime identity summary, a
-// root helper of the host, with its output at outputPath and every other path
-// below base.
-func runRemoteAlphaRuntimeIdentitySummary(t *testing.T, base, outputPath string) (string, error) {
+// runRemoteAlphaVaultServiceUserCheck runs the check of the Vault service-user
+// migration, a root helper of the host, with its output at outputPath. The
+// check takes root through a sudo that asks for no password; the fake one has
+// none to give, so it runs as the test's own user.
+func runRemoteAlphaVaultServiceUserCheck(t *testing.T, outputPath string) (string, error) {
 	t.Helper()
-	cmd := exec.Command("/bin/bash", repoPath("scripts/remote_alpha_runtime_identity_helper_summary.sh"),
-		"--output", outputPath,
-		"--runtime-support-path", filepath.Join(base, "missing-runtime-support"),
-		"--spire-agent-socket-path", filepath.Join(base, "agent.sock"),
-		"--spire-server-socket-path", filepath.Join(base, "server.sock"),
-	)
+	fakeBin := t.TempDir()
+	writeExecutable(t, fakeBin, "sudo", "#!/bin/sh\nexit 1\n")
+	cmd := exec.Command("/bin/bash", repoPath("scripts/remote_alpha_migrate_vault_service_user.sh"), "--check-only", "--summary-path", outputPath)
 	cmd.Dir = executionSubstrateRepoRoot
-	cmd.Env = remoteAlphaOutputDirEnv()
+	cmd.Env = remoteAlphaOutputDirEnv("PATH=" + fakeBin + string(os.PathListSeparator) + os.Getenv("PATH"))
 	output, err := cmd.CombinedOutput()
 	return string(output), err
 }
 
 // TestRemoteAlphaRootHelperRefusesPlantedArtifactFolder runs a root helper of
-// the host, the runtime identity summary, with its output in an artifact
+// the host, the check of the Vault service-user migration, with its output in an artifact
 // folder that another account planted, and shows it stops before it writes.
 func TestRemoteAlphaRootHelperRefusesPlantedArtifactFolder(t *testing.T) {
 	base := remoteAlphaOutputDirTempDir(t)
@@ -496,10 +512,10 @@ func TestRemoteAlphaRootHelperRefusesPlantedArtifactFolder(t *testing.T) {
 	}
 
 	run := func(outputPath string) (string, error) {
-		return runRemoteAlphaRuntimeIdentitySummary(t, base, outputPath)
+		return runRemoteAlphaVaultServiceUserCheck(t, outputPath)
 	}
 
-	output, err := run(filepath.Join(planted, "runtime-identity-helper-summary.json"))
+	output, err := run(filepath.Join(planted, "summary.json"))
 	requireRemoteAlphaOutputDirRefusal(t, output, err, planted, "is not a directory or is a symbolic link")
 	requireEmptyDir(t, victim)
 
@@ -508,7 +524,7 @@ func TestRemoteAlphaRootHelperRefusesPlantedArtifactFolder(t *testing.T) {
 		t.Fatalf("mkdir: %v", err)
 	}
 	remoteAlphaOutputDirGive(t, foreign, remoteAlphaOutputDirOtherAccount, "0777")
-	output, err = run(filepath.Join(foreign, "runtime-identity-helper-summary.json"))
+	output, err = run(filepath.Join(foreign, "summary.json"))
 	requireRemoteAlphaOutputDirRefusal(t, output, err, foreign, "belongs to uid 65534")
 	requireEmptyDir(t, foreign)
 }
@@ -548,95 +564,4 @@ func TestRemoteAlphaStageESConfigTLSPrepRefusesPlantedArtifactFolder(t *testing.
 	}
 	assertContainsNone(t, "sudo log after refusal", readIfExists(h.sudoLogPath), "rm -rf", "install ")
 	requireEmptyDir(t, victim)
-}
-
-// TestRemoteAlphaOperatorPrepareSummaryPathRefusesPlantedArtifactFolder runs
-// the operator's summary-path preparation against a fake host whose artifact
-// folder is a planted link to a folder the helper user cannot write, the case
-// in which the route used to hand that folder to the helper user with sudo.
-func TestRemoteAlphaOperatorPrepareSummaryPathRefusesPlantedArtifactFolder(t *testing.T) {
-	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-
-	victim := filepath.Join(h.remoteRoot, "victim")
-	if err := os.MkdirAll(victim, 0o755); err != nil {
-		t.Fatalf("mkdir victim: %v", err)
-	}
-	if err := os.Chmod(victim, 0o555); err != nil {
-		t.Fatalf("chmod victim: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(victim, 0o755) })
-	if err := os.MkdirAll(filepath.Join(h.remoteRoot, "var", "tmp"), 0o755); err != nil {
-		t.Fatalf("mkdir var/tmp: %v", err)
-	}
-	if err := os.Symlink(victim, filepath.Join(h.remoteRoot, "var", "tmp", "execution-substrate-remote-alpha")); err != nil {
-		t.Fatalf("plant link: %v", err)
-	}
-
-	output, err := runRemoteAlphaOperatorWithPTY(t, h.env(),
-		"recovery-session", "vault-workload-auth-bootstrap",
-		"--ssh-target", "ds@m75q-test",
-		"--prepare-summary-path",
-		"--interactive-tty",
-	)
-	if err == nil {
-		t.Fatalf("summary-path preparation accepted a planted artifact folder:\n%s", output)
-	}
-	assertContainsAll(t, "summary-path preparation refusal", output,
-		"remote alpha output folder: ",
-		"is not a directory or is a symbolic link",
-		"summary_path_prepare_status=fail",
-		"error_classification=summary_parent_unsafe",
-	)
-	assertContainsNone(t, "summary-path preparation refusal", output, "summary_path_prepare_status=pass")
-	assertContainsNone(t, "sudo log after refusal", readIfExists(h.sudoLogPath), "chown", "chmod", "install")
-	info, err := os.Stat(victim)
-	if err != nil {
-		t.Fatalf("stat victim: %v", err)
-	}
-	if info.Mode().Perm() != 0o555 {
-		t.Fatalf("victim folder mode changed to %v", info.Mode().Perm())
-	}
-	requireEmptyDir(t, victim)
-}
-
-// TestRemoteAlphaOperatorPrepareSummaryPathHandsOverAnUnreadableFolder runs the
-// operator's summary-path preparation against a fake host whose artifact
-// folder the SSH user may not read, standing in for a root-owned 0700 folder
-// that a root helper created. The check must still pass so that sudo can hand
-// the folder to the helper user (Codex review of PR #50).
-func TestRemoteAlphaOperatorPrepareSummaryPathHandsOverAnUnreadableFolder(t *testing.T) {
-	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-
-	folder := filepath.Join(h.remoteRoot, "var", "tmp", "execution-substrate-remote-alpha")
-	if err := os.MkdirAll(folder, 0o755); err != nil {
-		t.Fatalf("mkdir artifact folder: %v", err)
-	}
-	if err := os.Chmod(folder, 0o000); err != nil {
-		t.Fatalf("chmod artifact folder: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(folder, 0o755) })
-
-	output, err := runRemoteAlphaOperatorWithPTY(t, h.env(),
-		"recovery-session", "vault-workload-auth-bootstrap",
-		"--ssh-target", "ds@m75q-test",
-		"--prepare-summary-path",
-		"--interactive-tty",
-	)
-	if err != nil {
-		t.Fatalf("summary-path preparation refused a folder it may not read: %v\n%s", err, output)
-	}
-	assertContainsAll(t, "summary-path preparation output", output, "summary_path_prepare_status=pass")
-	assertContainsNone(t, "summary-path preparation output", output, "summary_parent_unsafe")
-	if os.Geteuid() == 0 {
-		// Root may write any folder, so the route never needs the hand-over.
-		return
-	}
-	assertContainsAll(t, "sudo log", readIfExists(h.sudoLogPath), "-n chown -h", "execution-substrate-remote-alpha")
-	info, err := os.Stat(folder)
-	if err != nil {
-		t.Fatalf("stat artifact folder: %v", err)
-	}
-	if info.Mode().Perm() != 0o750 {
-		t.Fatalf("artifact folder mode is %v, want 0750 after the hand-over", info.Mode().Perm())
-	}
 }

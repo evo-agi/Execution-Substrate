@@ -248,23 +248,7 @@ func (e *privateReplayEncoder) plan(plan resolvedExecutionPlan) []byte {
 			e.field(4, e.string(mount.targetPath, 4096)), e.field(5, replayBool(mount.readOnly)),
 		))
 	}
-	a := plan.authority
-	authority := e.object(
-		e.field(1, e.string(a.runtimeProfileName, 4096)),
-		e.field(2, replayBool(a.codexCredential.applicable)),
-		e.field(3, e.string(a.codexCredential.cliPath, 4096)),
-		e.field(4, e.string(a.codexCredential.credentialSource, 4096)),
-		e.field(5, e.string(a.codexCredential.vaultSecretPath, 4096)),
-		e.field(6, e.string(a.codexCredential.vaultSecretField, 4096)),
-		e.field(7, e.string(a.workloadVault.mode, 4096)),
-		e.field(8, e.string(a.workloadVault.address, 4096)),
-		e.field(9, e.string(a.workloadVault.authMount, 4096)),
-		e.field(10, e.string(a.workloadVault.authRole, 4096)),
-		e.field(11, e.string(a.workloadVault.jwtAudience, 4096)),
-		e.field(12, e.string(a.workloadZoneVaultConfigDigest, 4096)),
-		e.field(13, replayBool(a.trustMaterial.vaultCACert)),
-		e.field(14, replayBool(a.trustMaterial.workloadTLSBundle)),
-	)
+	authority := e.object(e.field(1, e.string(plan.authority.runtimeProfileName, 4096)))
 	job := plan.jobEnvelope
 	options := make([][]byte, 0, len(job.securityOptions))
 	for _, option := range job.securityOptions {
@@ -292,12 +276,11 @@ func (e *privateReplayEncoder) plan(plan resolvedExecutionPlan) []byte {
 		e.field(4, e.object(e.field(1, e.string(plan.runtimeProfile.name, 1024)), e.field(2, e.string(plan.runtimeProfile.image, 1024)))),
 		e.field(5, e.object(e.field(1, e.string(plan.artifactDigest, 256)), e.field(2, e.string(plan.payloadDigest, 256)))),
 		e.field(6, e.object(e.field(1, e.string(plan.derivationSpecDigest, 256)), e.field(2, e.string(plan.outputID, 256)))),
-		e.field(7, e.object(e.field(1, e.string(plan.runtimeCommand.executable, 4096)), e.field(2, e.sequence(args, 112)))),
+		e.field(7, e.object(e.field(1, e.string(plan.runtimeCommand.executable, 4096)), e.field(2, e.sequence(args, boundCommandPrefixLength+100)))),
 		e.field(8, e.stringMap(plan.semanticEnvironment, 160)), e.field(9, e.sequence(mounts, 8)),
 		e.field(10, replayBool(plan.networkAccess)), e.field(11, authority),
 		e.field(12, e.string(plan.runtimeSupportDigest, 256)),
-		e.field(13, replayUint64(uint64(plan.runtimeIdentityTmpfsSize))),
-		e.field(14, jobObject),
+		e.field(13, jobObject),
 	)
 }
 
@@ -318,13 +301,11 @@ func (e *privateReplayEncoder) material(material resolvedExecutionMaterial) []by
 		e.field(1, e.bytes(material.payloadBytes, 262144)),
 		e.field(2, e.bytes(material.runtimeSupportBytes, 262144)),
 		e.field(3, e.sequence(mounts, 8)),
-		e.optional(4, len(material.trust.vaultCACertBytes) > 0, e.bytes(material.trust.vaultCACertBytes, 262144)),
-		e.optional(5, len(material.trust.workloadTLSBundleBytes) > 0, e.bytes(material.trust.workloadTLSBundleBytes, 262144)),
 	)
 }
 
 func (e *privateReplayEncoder) descriptor(d bindingMaterialDescriptor) []byte {
-	if d.state > 2 || d.length < 0 {
+	if d.state != bindingStatePresent && d.state != bindingStateInapplicable || d.length < 0 {
 		e.err = errPrivateReplayInvalidDelivery
 		return nil
 	}
@@ -352,7 +333,7 @@ func (e *privateReplayEncoder) materialIdentities(material bindingMaterialIdenti
 		))
 	}
 	return e.object(e.field(1, e.descriptor(material.primary)), e.field(2, e.descriptor(material.support)),
-		e.field(3, e.sequence(mounts, 8)), e.field(4, e.descriptor(material.vaultCA)), e.field(5, e.descriptor(material.tls)))
+		e.field(3, e.sequence(mounts, 8)))
 }
 
 type privateSyntheticImagePlacement struct {
@@ -385,8 +366,8 @@ func (e *privateReplayEncoder) placement(resolved resolvedExecution) []byte {
 	}
 	return e.object(e.field(1, e.string(resolved.custodyPlacement.stagingRootDir, 4096)),
 		e.field(2, e.string(resolved.custodyPlacement.resultsRootDir, 4096)),
-		e.field(3, e.string(host.spireSourceDir, 4096)), e.field(4, e.string(host.datacenter, 4096)),
-		e.field(5, replayUint32(uint32(host.owner.UID))), e.field(6, replayUint32(uint32(host.owner.GID))))
+		e.field(3, e.string(host.datacenter, 4096)),
+		e.field(4, replayUint32(uint32(host.owner.UID))), e.field(5, replayUint32(uint32(host.owner.GID))))
 }
 
 func (e *privateReplayEncoder) provenance(resolved resolvedExecution, scope byte) []byte {
@@ -397,15 +378,13 @@ func (e *privateReplayEncoder) provenance(resolved resolvedExecution, scope byte
 			e.field(1, e.string(mount.artifactDigest, 256)), e.field(2, e.string(mount.verifiedArtifactDigest, 256)),
 			e.field(3, e.string(mount.payloadDigest, 256))))
 	}
-	flags := e.object(e.field(1, replayBool(plan.authority.trustMaterial.vaultCACert)),
-		e.field(2, replayBool(plan.authority.trustMaterial.workloadTLSBundle)))
 	label := "synthetic_signed_dependencies_v1"
 	if scope == 2 {
 		label = "synthetic_progress_nonoperational_v1"
 	}
 	return e.object(e.field(1, []byte(label)),
 		e.field(2, e.string(plan.artifactDigest, 256)), e.field(3, e.string(plan.payloadDigest, 256)),
-		e.field(4, e.string(plan.runtimeSupportDigest, 256)), e.field(5, e.sequence(mounts, 8)), e.field(6, flags))
+		e.field(4, e.string(plan.runtimeSupportDigest, 256)), e.field(5, e.sequence(mounts, 8)))
 }
 
 func (e *privateReplayEncoder) keys(bindingID, envelopeID string, scope byte) []byte {

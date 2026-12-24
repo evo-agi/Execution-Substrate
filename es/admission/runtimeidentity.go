@@ -2,72 +2,25 @@ package admission
 
 import (
 	"fmt"
-	"path"
 	"strings"
 )
 
 const (
-	runtimeIdentityEndpointEnvKey   = "EXEC_WORKLOAD_IDENTITY_ENDPOINT"
-	runtimeIdentityWorkspaceRoot    = "/run/es-runtime-identity"
-	runtimeIdentityInternalDirName  = "internal"
-	runtimeIdentitySPIRESourceDir   = "source"
-	runtimeIdentityEndpointFilename = "endpoint"
-	runtimeIdentitySPIRESocketName  = "spire-agent.sock"
+	// The environment variable and the container folder the runtime identity
+	// helper (es/runtimehelper) uses. No run gets the helper, so no job has
+	// either. Both stay reserved: a caller can neither set the variable nor
+	// mount over the folder.
+	runtimeIdentityEndpointEnvKey = "EXEC_WORKLOAD_IDENTITY_ENDPOINT"
+	runtimeIdentityWorkspaceRoot  = "/run/es-runtime-identity"
 )
 
-type runtimeIdentityHandoff struct {
-	endpointEnvKey string
-	endpointURI    string
-}
-
-func runtimeIdentityHandoffForRun(runID string) runtimeIdentityHandoff {
-	normalizedRunID := strings.TrimSpace(runID)
-	if normalizedRunID == "" {
-		normalizedRunID = "current"
-	}
-	endpointPath := path.Join(runtimeIdentityWorkspaceRoot, normalizedRunID, runtimeIdentityEndpointFilename)
-	return runtimeIdentityHandoff{
-		endpointEnvKey: runtimeIdentityEndpointEnvKey,
-		endpointURI:    "unix://" + endpointPath,
-	}
-}
-
-func currentRuntimeIdentityHandoff() runtimeIdentityHandoff {
-	return runtimeIdentityHandoffForRun("current")
-}
-
-func (h runtimeIdentityHandoff) endpointPath() string {
-	return strings.TrimPrefix(strings.TrimSpace(h.endpointURI), "unix://")
-}
-
-func (h runtimeIdentityHandoff) workspaceDir() string {
-	return path.Dir(h.endpointPath())
-}
-
-func (h runtimeIdentityHandoff) internalDir() string {
-	return path.Join(h.workspaceDir(), runtimeIdentityInternalDirName)
-}
-
-func (h runtimeIdentityHandoff) spireSocketPath() string {
-	return path.Join(h.internalDir(), runtimeIdentitySPIRESocketName)
-}
-
-func (h runtimeIdentityHandoff) spireSourceDirPath() string {
-	return path.Join(h.internalDir(), runtimeIdentitySPIRESourceDir)
-}
-
-func (h runtimeIdentityHandoff) reservedRuntimePaths() []string {
-	return reservedExecutionRuntimePaths()
-}
-
 func ValidateReservedRuntimePaths(targetPaths []string) error {
-	handoff := currentRuntimeIdentityHandoff()
 	for _, targetPath := range targetPaths {
 		normalized := strings.TrimSpace(targetPath)
 		if normalized == "" {
 			continue
 		}
-		for _, reservedPath := range handoff.reservedRuntimePaths() {
+		for _, reservedPath := range reservedExecutionRuntimePaths() {
 			if runtimePathsOverlap(normalized, reservedPath) {
 				return fmt.Errorf("runtime mount target paths must not overlap reserved runtime paths")
 			}

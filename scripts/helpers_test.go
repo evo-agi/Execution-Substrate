@@ -1,8 +1,12 @@
 package scripts_test
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strings"
 	"testing"
 
 	"execution-substrate/internal/testutil"
@@ -79,4 +83,80 @@ func assertContainsAll(t *testing.T, label string, text string, required ...stri
 func assertContainsNone(t *testing.T, label string, text string, forbidden ...string) {
 	t.Helper()
 	testutil.ContainsNone(t, label, text, forbidden...)
+}
+
+func writeExecutable(t *testing.T, dir, name, content string) {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func readJSONFile(t *testing.T, path string) map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(data, &payload); err != nil {
+		t.Fatalf("unmarshal %s: %v", path, err)
+	}
+	return payload
+}
+
+func jsonMap(t *testing.T, value any) map[string]any {
+	t.Helper()
+	payload, ok := value.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map, got %T", value)
+	}
+	return payload
+}
+
+func jsonStringSlice(t *testing.T, value any) []string {
+	t.Helper()
+	values, ok := value.([]any)
+	if !ok {
+		t.Fatalf("expected []any, got %T", value)
+	}
+	result := make([]string, 0, len(values))
+	for _, item := range values {
+		text, ok := item.(string)
+		if !ok {
+			t.Fatalf("expected string slice entry, got %T", item)
+		}
+		result = append(result, text)
+	}
+	return result
+}
+
+func envWithPath(fakeBin string, extra ...string) []string {
+	values := map[string]string{}
+	for _, entry := range os.Environ() {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		values[key] = value
+	}
+	values["PATH"] = fakeBin + string(os.PathListSeparator) + values["PATH"]
+	for _, entry := range extra {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		values[key] = value
+	}
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	env := make([]string, 0, len(keys))
+	for _, key := range keys {
+		env = append(env, key+"="+values[key])
+	}
+	return env
 }

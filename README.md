@@ -22,8 +22,6 @@ flowchart LR
         ARS["ARS"]
         EGS["EGS"]
         Nomad["Nomad"]
-        SPIRE["SPIRE"]
-        Vault["Vault"]
         Task["Docker container<br/>(workload)"]
     end
 
@@ -34,8 +32,6 @@ flowchart LR
     ES -->|"read trust<br/>(each admission)"| EGS
     ES -->|"submit job"| Nomad
     Nomad -->|"schedule"| Task
-    Task --> |"read identity"| SPIRE
-    Task --> |"log in<br/>read secrets"| Vault
 ```
 
 ARS is the Artifact Registry Service, AGS the Artifact Governance Service, EGS
@@ -54,9 +50,10 @@ itself. [Components](#components) below says what each part does.
    corrupt evidence means the request is refused. `prepare` runs these checks without starting anything; `submit`
    runs them and then hands the run off.
 3. **Run.** ES submits a job to Nomad, which starts the workload in a Docker
-   container. A workload that needs secrets gets an identity from SPIRE and
-   logs in to Vault itself, so ES does not handle the workload's tokens or
-   secrets.
+   container. A run gets no identity and no secrets from ES. Identities for
+   runs that need a secret are
+   [designed](.docs/system_overview/named_workload_identities.md) and not built
+   yet.
 4. **Observe.** The caller reads status, logs and the retained result through
    ES, and can ask ES to cancel. Status is derived from what Nomad reports. A
    cancel is a request to stop, not proof that the workload has stopped.
@@ -75,11 +72,8 @@ ES is a working, bounded platform. It is not a finished product.
   builds, vets and tests the Go module on Linux on every pull request, and
   runs the tests of the operator scripts package on macOS as well.
 - **Not yet done:** no real AI coding agent has been run through ES end to
-  end. The agent path in this repository uses a deterministic, proof-only
-  stand-in for the Codex CLI (see the
-  [supported-local runbook](.docs/supported_local_cp_consumer_runbook.md)),
-  and live agent proof is an open gap (G-06 in the
-  [claim ledger](.docs/commercialization/claim-ledger.md)).
+  end. Live agent proof is an open gap (G-06 in the [claim
+  ledger](.docs/commercialization/claim-ledger.md)).
 - **Not claimed:** production readiness, high availability, multi-tenant use,
   a general remote deployment architecture, or a complete installer for a
   fresh host (see the [MVP claim](.docs/mvp.md)).
@@ -97,11 +91,9 @@ ES is a working, bounded platform. It is not a finished product.
 | ES (Execution Substrate) | Admission and execution. Checks a request, submits the run to Nomad, and reports status, logs, results and cancellation. |
 | Nomad | Schedules runs. Once a run is submitted, Nomad is the source of truth for its lifecycle. |
 | Docker | Runs the workload's container under Nomad. |
-| SPIRE | Issues workload identities (SPIFFE IDs). |
-| Vault | Holds secrets. A workload gets them by logging in with its own identity. |
 
-ARS, AGS, EGS, CGS and ES are the Go services in this repository. Nomad,
-Docker, SPIRE and Vault are third-party software that ES uses. In the terms of
+ARS, AGS, EGS, CGS and ES are the Go services in this repository. Nomad
+and Docker are third-party software that ES uses. In the terms of
 the design docs, this repository contains the current Go implementation of the
 platform's governed publication, storage, policy, admission, and bounded
 execution system.
@@ -136,7 +128,7 @@ For the current bounded execution slice, the preferred operator path is:
 
 ### Operator notes
 
-The lower-level readiness helper remains `scripts/10_health_check.sh`. In the current slice, ES `/health` proves only admission-oriented service health; the operator path now layers workload-zone Vault runtime-config validation plus Nomad/Docker checks on top before claiming submit readiness.
+The lower-level readiness helper remains `scripts/10_health_check.sh`. In the current slice, ES `/health` proves only admission-oriented service health; the operator path layers Nomad/Docker checks on top before claiming submit readiness.
 For those operator-facing helpers, the caller credentials are `CALLER_CERT` and `CALLER_KEY`, the certificate and key of the caller identity they call AGS and ES as; `service/deployment` is no longer a co-equal hot-path caller identity for AGS or ES in this bounded slice.
 The operator-facing publish / prepare / submit / lifecycle helpers now classify failures into bounded categories and point back to the compact troubleshooting matrix in [.runbooks/system/Governed Execution ES System Bring-Up.md](.runbooks/system/Governed%20Execution%20ES%20System%20Bring-Up.md). That matrix is the current operator reference for:
 
@@ -145,7 +137,7 @@ The operator-facing publish / prepare / submit / lifecycle helpers now classify 
 - when retained staging is useful
 - what next action to take
 
-The bounded diagnostics collector is `scripts/70_diagnostics.sh`. Use `--category auth|trust|runtime-config|readiness|substrate|execution|input|policy` or `--run-id run-...` to gather the exact logs/check outputs already named by that troubleshooting matrix. Then use `scripts/71_diagnostics_summary.sh <bundle_dir|bundle.json>` to print a compact summary of the collected bundle.
+The bounded diagnostics collector is `scripts/70_diagnostics.sh`. Use `--category auth|trust|readiness|substrate|execution|input|policy` or `--run-id run-...` to gather the exact logs/check outputs already named by that troubleshooting matrix. Then use `scripts/71_diagnostics_summary.sh <bundle_dir|bundle.json>` to print a compact summary of the collected bundle.
 
 When a later helper reports a readiness or substrate problem, re-run `scripts/01_bringup.sh check` first instead of inferring readiness from a single endpoint call, then use that troubleshooting matrix or `scripts/70_diagnostics.sh`.
 
@@ -168,10 +160,6 @@ selected fresh-host setup contract, but this
 repository does not currently provide a complete supported fresh-host ES
 provisioner; old or nonempty host reuse remains blocked without a separately
 governed migration contract.
-
-For the bounded supported-local Control Plane consumer path, including the `control-plane-normal-shell/v1` runtime profile, submit-ready meaning, workload-visible identity/Vault/trust-material handoff, retained-result behavior, and ownership boundaries, use the canonical ES-side runbook: [.docs/supported_local_cp_consumer_runbook.md](.docs/supported_local_cp_consumer_runbook.md).
-
-The Control Plane-owned long-running operator mode, releaseability, and scaling freeze lives in the adjacent Control Plane repo at `.docs/long-running-operator-mode-contract.md` (a separate repository, so it is not linked from here). ES must not widen this supported-local surface into CP orchestration, review, checkpoint, hold/resume/reject, or release authority without an explicit new contract.
 
 ## Repo Structure
 
@@ -216,12 +204,12 @@ Read these in order:
 7. [.docs/execution_lifecycle/design.md](.docs/execution_lifecycle/design.md) for lifecycle design
 8. [.docs/execution_lifecycle/contracts.md](.docs/execution_lifecycle/contracts.md) for lifecycle public contract
 9. [.docs/execution_lifecycle/implementation.md](.docs/execution_lifecycle/implementation.md) for lifecycle implementation paths
-10. [.docs/supported_local_cp_consumer_runbook.md](.docs/supported_local_cp_consumer_runbook.md) for the canonical ES-side supported-local Control Plane consumer runbook
 
 Supporting references:
 
 - `.docs/standing_rules/` for the standing rules that moved out of `PLANS.md`: [the Workstream C admission and custody rules](.docs/standing_rules/execution_admission_and_custody.md), [the Remote Alpha operator route rules P0i to P0v and access contract v1](.docs/standing_rules/remote_alpha_operator_routes.md), [the decision records of Workstreams A to F](.docs/standing_rules/workstream_decisions.md) and [the host and runtime boundary slice rules](.docs/standing_rules/host_and_runtime_boundary.md)
 - [.docs/history/plans-record.md](.docs/history/plans-record.md) for the closed dated record that moved out of `PLANS.md` on 2026-11-24 (status entries and selection history); it is historical evidence, so read it only when a change touches a surface it names
 - [.docs/system_overview/configuration.md](.docs/system_overview/configuration.md) for current config requirements
+- [.docs/system_overview/named_workload_identities.md](.docs/system_overview/named_workload_identities.md) for the planned build of named workload identities: the order of the work, SPIRE, Vault and what the owner has to do
 - [.docs/system_overview/observability.md](.docs/system_overview/observability.md) for observability rules
 - [.docs/system_overview/capability_probing.md](.docs/system_overview/capability_probing.md) for capability-sensitive validation rules

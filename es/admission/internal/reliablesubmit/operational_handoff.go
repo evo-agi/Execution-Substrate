@@ -63,14 +63,14 @@ func operationalDeploymentPath(raw []byte) bool {
 }
 
 func (v *replayStructure) operationalDeployment(fields []replayField) error {
-	return v.object(fields[10], 15, 2, false, func(d []replayField) error {
+	return v.object(fields[10], 14, 2, false, func(d []replayField) error {
 		for i, f := range d {
 			switch i + 1 {
 			case 1:
 				if v.scalar(f, '2', 2, false) != nil || binary.BigEndian.Uint16(f.value) != 1 {
 					return errReplayFormat
 				}
-			case 2, 4, 5, 14, 15:
+			case 2, 4, 5, 13, 14:
 				if v.scalar(f, 'x', 32, false) != nil || !operationalNonzeroRef(f.value) {
 					return errReplayFormat
 				}
@@ -90,7 +90,7 @@ func (v *replayStructure) operationalDeployment(fields []replayField) error {
 				if v.scalar(f, 's', 63, false) != nil || !operationalDNSLabel(f.value) {
 					return errReplayFormat
 				}
-			case 11, 12, 13:
+			case 11, 12:
 				if v.scalar(f, 's', 512, false) != nil || !operationalDeploymentPath(f.value) {
 					return errReplayFormat
 				}
@@ -101,11 +101,11 @@ func (v *replayStructure) operationalDeployment(fields []replayField) error {
 		}
 		// Looking up the already budgeted leaves here adds no retained data.
 		budget := replayDecodeBudget{}
-		placement, err := parseReplayObject(fields[6].value, 6, &budget, 2, 2)
-		if err != nil || !bytes.Equal(placement[3].value, d[8].value) {
+		placement, err := parseReplayObject(fields[6].value, 5, &budget, 2, 2)
+		if err != nil || !bytes.Equal(placement[2].value, d[8].value) {
 			return errReplayFormat
 		}
-		for i := 0; i < 3; i++ {
+		for i := 0; i < 2; i++ {
 			if !bytes.Equal(placement[i].value, d[10+i].value) {
 				return errReplayFormat
 			}
@@ -1385,15 +1385,11 @@ func validOperationalStagePreimage(p OperationalProjection, project [32]byte, ra
 	layout := []child{
 		{"payload", 1, 0o750}, {"payload/artifact.tar.gz", 2, 0o600},
 		{"run", 1, 0o750}, {"run/platform", 1, 0o750}, {"run/platform/es-runtime-support", 2, 0o750},
+		{"run/result", 1, 0o750},
 	}
-	switch count {
-	case 6:
-	case 8:
-		layout = append(layout, child{"run/platform/workload-ca-bundle.pem", 2, 0o640}, child{"run/platform/workload-vault-ca.pem", 2, 0o640})
-	default:
+	if int(count) != len(layout) {
 		return false
 	}
-	layout = append(layout, child{"run/result", 1, 0o750})
 	var total uint64
 	for _, entry := range layout {
 		name := operationalAppendFrame(nil, []byte(entry.name))

@@ -76,13 +76,11 @@ func TestRemoteAlphaOutputDirCallsCheckTheFoldersTheyWrite(t *testing.T) {
 			{`remote_alpha_prepare_output_dir "${remote_alpha_deploy_es_binaries_backup_root_dir}"`, 1},
 			{`remote_alpha_prepare_output_dir_as_root "\$(dirname "\${staging_root}")"`, 4},
 		},
-		"scripts/internal/remote_alpha_es_service_tls_renew.sh":             {{summary, 1}, {backup, 2}},
-		"scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh":   {{summary, 1}, {backup, 2}},
-		"scripts/internal/remote_alpha_harden_ags_service.sh":               {{summary, 2}},
-		"scripts/internal/remote_alpha_harden_ars_service.sh":               {{summary, 2}},
-		"scripts/internal/remote_alpha_harden_egs_service.sh":               {{summary, 2}},
-		"scripts/internal/remote_alpha_normal_shell_runtime_image_check.sh": {{summary, 2}},
-		"scripts/internal/remote_alpha_vault_workload_auth_check.sh":        {{summary, 2}},
+		"scripts/internal/remote_alpha_es_service_tls_renew.sh":           {{summary, 1}, {backup, 2}},
+		"scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh": {{summary, 1}, {backup, 2}},
+		"scripts/internal/remote_alpha_harden_ags_service.sh":             {{summary, 2}},
+		"scripts/internal/remote_alpha_harden_ars_service.sh":             {{summary, 2}},
+		"scripts/internal/remote_alpha_harden_egs_service.sh":             {{summary, 2}},
 		"scripts/internal/remote_alpha_migrate_vault_service_user.sh": {
 			{summary, 2},
 			{`remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_PRECHECK_PATH}")"`, 1},
@@ -92,20 +90,8 @@ func TestRemoteAlphaOutputDirCallsCheckTheFoldersTheyWrite(t *testing.T) {
 			{summary, 1},
 			{`remote_alpha_prepare_output_dir "${remote_alpha_es_config_tls_prep_backup_root_dir}"`, 1},
 		},
-		"scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh": {
-			{`remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_BOOTSTRAP_SUMMARY_PATH}")"`, 1},
-		},
-		"scripts/remote_alpha_reset_disposable_vault.sh": {
-			{`remote_alpha_prepare_output_dir "$(dirname "${VAULT_WORKLOAD_AUTH_SUMMARY_PATH}")"`, 1},
-		},
-		"scripts/remote_alpha_runtime_identity_helper_summary.sh": {
-			{`remote_alpha_prepare_output_dir "$(dirname "${output_path}")"`, 1},
-		},
 		"scripts/internal/remote_alpha_stage_es_config_tls_prep.sh": {
 			{`remote_alpha_prepare_output_dir_as_root "$(dirname "${staging_root}")"`, 2},
-		},
-		"scripts/remote_alpha_operator.sh": {
-			{`remote_alpha_prepare_output_dir "${summary_dir}"`, 1},
 		},
 	}
 	pinned := map[string]bool{}
@@ -196,47 +182,5 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id pl
 	entries, err := os.ReadDir(victim)
 	if err != nil || len(entries) != 1 || entries[0].Name() != "planted" {
 		t.Fatalf("the folder behind the planted link changed: %v %v", entries, err)
-	}
-}
-
-// TestRemoteAlphaOperatorPrepareSummaryPathRefusesASummaryLink runs the
-// operator's summary-path preparation against a fake host whose summary file
-// is a link to a file the helper user cannot write, and shows that sudo never
-// hands anything over (audit 10 of PR #50).
-func TestRemoteAlphaOperatorPrepareSummaryPathRefusesASummaryLink(t *testing.T) {
-	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-
-	folder := filepath.Join(h.remoteRoot, "var", "tmp", "execution-substrate-remote-alpha")
-	if err := os.MkdirAll(folder, 0o700); err != nil {
-		t.Fatalf("mkdir artifact folder: %v", err)
-	}
-	victim := filepath.Join(h.remoteRoot, "victim.json")
-	if err := os.WriteFile(victim, []byte("victim\n"), 0o444); err != nil {
-		t.Fatalf("write victim: %v", err)
-	}
-	if err := os.Symlink(victim, filepath.Join(folder, "vault-workload-auth-bootstrap-summary.json")); err != nil {
-		t.Fatalf("plant link: %v", err)
-	}
-
-	output, err := runRemoteAlphaOperatorWithPTY(t, h.env(),
-		"recovery-session", "vault-workload-auth-bootstrap",
-		"--ssh-target", "ds@m75q-test",
-		"--prepare-summary-path",
-		"--interactive-tty",
-	)
-	if err == nil {
-		t.Fatalf("summary-path preparation accepted a summary path that is a link:\n%s", output)
-	}
-	assertContainsAll(t, "summary-path preparation refusal", output,
-		"summary_path_prepare_status=fail",
-		"error_classification=summary_path_symlink",
-	)
-	assertContainsNone(t, "sudo log after refusal", readIfExists(h.sudoLogPath), "chown", "chmod")
-	info, err := os.Stat(victim)
-	if err != nil {
-		t.Fatalf("stat victim: %v", err)
-	}
-	if info.Mode().Perm() != 0o444 || readIfExists(victim) != "victim\n" {
-		t.Fatalf("the file behind the link changed: mode %v, bytes %q", info.Mode().Perm(), readIfExists(victim))
 	}
 }

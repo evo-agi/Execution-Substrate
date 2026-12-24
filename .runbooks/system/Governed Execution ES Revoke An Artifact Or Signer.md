@@ -26,7 +26,7 @@ Revoking a signer revokes every artifact that key signed. ES checks every eviden
 - SSH access to the box with `sudo` (the usual path from the Mac).
 - For an artifact: its artifact digest, as printed by the publish step (`artifact_digest` in the publish response; see step 3 of [.runbooks/execution/Governed Execution ES Submit Static Script Workload.md](../execution/Governed%20Execution%20ES%20Submit%20Static%20Script%20Workload.md)). The evidence digest and the payload digest are different values and do not work here.
 - For a signer: the key ID. For the key AGS signs with now, step 1 prints it.
-- To stop a publisher in step 8: its SPIFFE path, such as `service/control-plane`.
+- To stop a publisher in step 8: its SPIFFE path, such as `user/alice`.
 - To find and stop the runs in step 5: the `nomad` command on the box. Step 5 runs it as root, through `sudo`.
 - For step 7 only (for the move to claims schema v2, or a rollback from it): on the Mac, Go and a clean checkout of the Execution-Substrate commit with claims schema v2: for the move, the commit you will deploy; for a rollback, the commit ES runs before the rollback.
 - To confirm the refusal: the operator client certificate and the ES URL, exported as in steps 2 and 3 of [.runbooks/system/Governed Execution ES System Bring-Up.md](Governed%20Execution%20ES%20System%20Bring-Up.md), and a prepare request file for the revoked artifact (`PREPARE_JSON`, as in step 4 of the static-script runbook).
@@ -382,7 +382,7 @@ This is the command of step 6 of the User Identity runbook ("Network access"), w
 Set `CALLER` to the caller's SPIFFE path without `spiffe://execution.internal/`, then remove every entry that lets the caller publish:
 
 ```bash
-CALLER='<caller path, such as service/control-plane>'
+CALLER='<caller path, such as user/alice>'
 python3 -I - /etc/execution-substrate/ags.json "$CALLER" <<'PY'
 import json, os, re, sys, tempfile
 path, caller = sys.argv[1:3]
@@ -390,7 +390,7 @@ if os.path.islink(path):
     sys.exit(f"{path} is a symbolic link; run this command on the file it points to; nothing changed")
 segment = r"[A-Za-z0-9._-]+"
 if not re.fullmatch(f"{segment}(/{segment})*", caller) or any(part in (".", "..") for part in caller.split("/")):
-    sys.exit("CALLER must be the caller's SPIFFE path without spiffe://execution.internal/, such as service/control-plane; nothing changed")
+    sys.exit("CALLER must be the caller's SPIFFE path without spiffe://execution.internal/, such as user/alice; nothing changed")
 if caller.split("/")[0] == "user":
     sys.exit("revoke a user/<name> caller with step 9 of the User Identity runbook, which removes it from both allowlists; nothing changed")
 def one_spelling(pairs):

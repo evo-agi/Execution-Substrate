@@ -9,74 +9,13 @@ DEFAULT_SERVICE_NAME="vault"
 # reports whether it is there. This helper runs there over SSH as that
 # operator, so $HOME is that home.
 REMOTE_HEALTH_CHECK_PATH="${HOME:-}/es-service-bringup-check/10_health_check.sh"
-VAULT_WORKLOAD_AUTH_SUMMARY_PATH="/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-summary.json"
 
 MODE="dry-run"
-POST_UNSEAL_CHECK="false"
 SERVICE_NAME="${REMOTE_ALPHA_VAULT_SERVICE_NAME:-${DEFAULT_SERVICE_NAME}}"
 VAULT_CONFIG_PATH="${REMOTE_ALPHA_VAULT_CONFIG_PATH:-}"
 VAULT_RAFT_PATH="${VAULT_RAFT_PATH:-}"
 VAULT_ADDR_OVERRIDE="${VAULT_ADDR:-}"
 VAULT_CACERT_OVERRIDE="${VAULT_CACERT:-}"
-WORKLOAD_AUTH_CHECKER="${REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER:-}"
-# Set once per run by require_safe_workload_auth_checker, before anything changes.
-RESOLVED_WORKLOAD_AUTH_CHECKER=""
-
-# Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
-# which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.
-remote_alpha_prepare_output_dir() {
-  python3 -I - "$1" <<'REMOTE_ALPHA_OUTPUT_DIR_PY'
-import os
-import stat
-import sys
-
-if not sys.argv[1]:
-    sys.exit("remote alpha output folder: no folder given")
-if ".." in sys.argv[1].split("/"):
-    sys.exit(f"remote alpha output folder: {sys.argv[1]} has a '..' component; refusing to check a path that is not canonical")
-# The path is checked as given, never normalized: dropping "link/.." would
-# check another folder than the one a later write through the link reaches.
-parts = [part for part in os.path.join(os.getcwd(), sys.argv[1]).split("/") if part not in ("", ".")]
-trusted = {0, os.geteuid()}
-if os.environ.get("SUDO_UID", "").isdigit():
-    trusted.add(int(os.environ["SUDO_UID"]))
-# O_PATH reads a folder's owner and mode without read permission on it, so a
-# folder that root keeps private still passes and sudo can hand it over.
-flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-shown = "/"
-fd = os.open("/", flags)
-try:
-    for index in range(len(parts) + 1):
-        info = os.fstat(fd)
-        last = index == len(parts)
-        if info.st_uid not in trusted:
-            sys.exit(
-                f"remote alpha output folder: {shown} belongs to uid {info.st_uid}, not to root, "
-                "the user running this step or the user who ran sudo; refusing to write under it"
-            )
-        if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and (
-            last or info.st_uid != 0 or not info.st_mode & stat.S_ISVTX
-        ):
-            sys.exit(f"remote alpha output folder: {shown} can be written by its group or others; refusing to write under it")
-        if last:
-            break
-        shown = "/" + "/".join(parts[: index + 1])
-        try:
-            next_fd = os.open(parts[index], flags, dir_fd=fd)
-        except FileNotFoundError:
-            try:
-                os.mkdir(parts[index], 0o755, dir_fd=fd)
-            except FileExistsError:
-                pass
-            next_fd = os.open(parts[index], flags, dir_fd=fd)
-        os.close(fd)
-        fd = next_fd
-except OSError as exc:
-    sys.exit(f"remote alpha output folder: {shown} is not a directory or is a symbolic link ({exc.strerror})")
-finally:
-    os.close(fd)
-REMOTE_ALPHA_OUTPUT_DIR_PY
-}
 
 info() {
   printf '[INFO] %s\n' "$*"
@@ -95,8 +34,8 @@ usage() {
   cat <<'EOF'
 Usage:
   remote_alpha_reset_disposable_vault.sh [--dry-run]
-  remote_alpha_reset_disposable_vault.sh --unseal-only [--post-unseal-check]
-  remote_alpha_reset_disposable_vault.sh --execute-reset [--post-unseal-check]
+  remote_alpha_reset_disposable_vault.sh --unseal-only
+  remote_alpha_reset_disposable_vault.sh --execute-reset
 
 Options:
   --dry-run
@@ -107,9 +46,6 @@ Options:
   --unseal-only
       Start/reach the existing Vault service and run interactive unseal only.
       This mode does not move raft storage and does not run vault operator init.
-  --post-unseal-check
-      After unseal, run the repo-supported Vault workload-auth checker with
-      sudo in the operator's interactive terminal.
   --service-name <name>
       Vault systemd service name. Defaults to vault.
   --vault-config-path <path>
@@ -120,10 +56,6 @@ Options:
       Vault CLI address. Defaults to VAULT_ADDR, config api_addr, or listener.
   --vault-cacert <path>
       Vault CLI CA path. Defaults to VAULT_CACERT or config listener CA.
-  --workload-auth-checker <path>
-      Repo-supported workload-auth checker path for --post-unseal-check.
-      Defaults to the one in the checkout that holds this helper. Refused
-      unless only root and you can change its scripts folder.
   --help
 
 This helper is for disposable Remote Alpha infrastructure only. It does not run
@@ -335,7 +267,6 @@ detect_vault_addr() {
   local allow_interactive_sudo=$1
   local parsed=""
   local listener=""
-  local summary_addr=""
 
   if [[ -n "${VAULT_ADDR_OVERRIDE}" ]]; then
     printf '%s' "${VAULT_ADDR_OVERRIDE}"
@@ -354,12 +285,6 @@ detect_vault_addr() {
       printf '%s' "${listener}"
       return 0
     fi
-  fi
-
-  summary_addr="$(summary_field vault.address || true)"
-  if [[ -n "${summary_addr}" ]]; then
-    printf '%s' "${summary_addr}"
-    return 0
   fi
 
   printf '%s' "https://127.0.0.1:8200"
@@ -516,174 +441,6 @@ PY
   esac
 }
 
-# The workload-auth checker that --post-unseal-check runs with sudo: the one
-# named by --workload-auth-checker (or REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER),
-# else the one in the checkout that holds this helper. It is never looked for
-# anywhere else. A helper staged on its own, or read from standard input, has
-# no checkout and so no default. This prints the path resolved to an
-# absolute path with no "..", "." or symbolic link. A run calls it once,
-# through require_safe_workload_auth_checker before anything changes, and
-# sudo runs that resolved path, so no step of the name as given (a folder
-# another account owns, the working folder, a link) can change what sudo runs.
-detect_workload_auth_checker() {
-  local source="${BASH_SOURCE[0]:-}" candidate
-  if [[ -n "${WORKLOAD_AUTH_CHECKER}" ]]; then
-    candidate="${WORKLOAD_AUTH_CHECKER}"
-  else
-    [[ -f "${source}" ]] || return 0
-    candidate="$(dirname -- "${source}")/remote_alpha_vault_workload_auth_check.sh"
-  fi
-  python3 -I -c 'import os, sys; sys.stdout.write(os.path.realpath(sys.argv[1]))' "${candidate}"
-}
-
-# Print why someone other than root and this user could change the code sudo
-# would run for the checker, one reason per line, and exit 1; print nothing
-# and exit 0 when nobody else can. The checker sources files from the
-# scripts folder that holds it, so the whole folder counts, as in the root
-# helpers' checkout check (checkout_problems in
-# scripts/internal/remote_alpha_upgrade_ags.py): every folder from / down to
-# it belongs to root or this user and is writable by neither its group nor
-# others unless it has the sticky bit (as /tmp has); everything in it belongs
-# to root or this user, is a folder or a regular file, and is writable by
-# neither its group nor others. No symbolic link counts.
-workload_auth_checker_problems() {
-  python3 -I - "$1" <<'WORKLOAD_AUTH_CHECKER_PY'
-import os
-import stat
-import sys
-
-checker = os.path.abspath(sys.argv[1])
-trusted = (0, os.geteuid())
-problems = []
-scripts_dir = os.path.dirname(checker)
-real = os.path.realpath(checker)
-if real != checker:
-    problems.append(f"{checker} is reached through a symbolic link ({real})")
-elif os.path.basename(scripts_dir) != "scripts":
-    problems.append(f"{checker} is not in a checkout's scripts folder, whose files it sources")
-else:
-    path = scripts_dir
-    while True:
-        parent = os.path.dirname(path)
-        if parent == path:
-            break
-        path = parent
-        try:
-            st = os.lstat(path)
-        except OSError as exc:
-            problems.append(f"{path}: {exc.strerror}")
-            continue
-        mode = stat.S_IMODE(st.st_mode)
-        if not stat.S_ISDIR(st.st_mode):
-            problems.append(f"{path} is not a folder")
-            continue
-        if st.st_uid not in trusted:
-            problems.append(f"{path} belongs to uid {st.st_uid}")
-        if mode & 0o022 and not mode & stat.S_ISVTX:
-            problems.append(f"{path} is writable by its group or others ({mode:04o}) without the sticky bit")
-
-    def entry(path):
-        try:
-            st = os.lstat(path)
-        except OSError as exc:
-            problems.append(f"{path}: {exc.strerror}")
-            return
-        mode = stat.S_IMODE(st.st_mode)
-        if stat.S_ISLNK(st.st_mode):
-            problems.append(f"{path} is a symbolic link")
-            return
-        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
-            problems.append(f"{path} is neither a folder nor a regular file")
-            return
-        if st.st_uid not in trusted:
-            problems.append(f"{path} belongs to uid {st.st_uid}")
-        if mode & 0o022:
-            problems.append(f"{path} is writable by its group or others ({mode:04o})")
-
-    entry(scripts_dir)
-
-    def walk_error(exc):
-        problems.append(f"{exc.filename}: {exc.strerror}")
-
-    for top, dirs, files in os.walk(scripts_dir, onerror=walk_error):
-        dirs.sort()
-        for name in sorted(dirs) + sorted(files):
-            entry(os.path.join(top, name))
-    if not problems and not (os.path.isfile(checker) and os.access(checker, os.X_OK)):
-        problems.append(f"{checker} is not an executable file")
-for problem in problems:
-    print(problem)
-sys.exit(1 if problems else 0)
-WORKLOAD_AUTH_CHECKER_PY
-}
-
-# Dry-run: say which checker --post-unseal-check would run, and whether it
-# would be refused.
-report_workload_auth_checker() {
-  local checker problems
-  checker="$(detect_workload_auth_checker)"
-  if [[ -z "${checker}" ]]; then
-    warn "Workload-auth checker: none (this helper is not in an ES checkout and --workload-auth-checker was not given)"
-  elif [[ ! -e "${checker}" ]]; then
-    warn "Workload-auth checker not found at ${checker}"
-  elif problems="$(workload_auth_checker_problems "${checker}")"; then
-    info "Workload-auth checker: ${checker}"
-  else
-    warn "Workload-auth checker ${checker} would be refused: $(printf '%s' "${problems}" | head -n 5 | paste -sd ';' -)"
-  fi
-}
-
-# Stop unless the resolved checker exists and nobody but root and this user
-# can change it.
-require_workload_auth_checker_custody() {
-  local checker=$1 problems
-  [[ -e "${checker}" ]] || die "--post-unseal-check: no workload-auth checker at ${checker}; pass --workload-auth-checker <checkout>/scripts/remote_alpha_vault_workload_auth_check.sh"
-  if ! problems="$(workload_auth_checker_problems "${checker}")"; then
-    die "--post-unseal-check: refusing to run ${checker} with sudo, someone other than root and $(id -un) can change it ($(printf '%s' "${problems}" | head -n 5 | paste -sd ';' -)); take group and other write off every file and folder in the checkout, and keep it in folders only root and you can change"
-  fi
-}
-
-# Resolve the checker --post-unseal-check may run with sudo, check it, keep
-# the resolved path for this run in RESOLVED_WORKLOAD_AUTH_CHECKER and print
-# it; or stop. main calls this once, before anything changes.
-require_safe_workload_auth_checker() {
-  local checker
-  checker="$(detect_workload_auth_checker)"
-  [[ -n "${checker}" ]] || die "--post-unseal-check: this helper is not in an ES checkout; pass --workload-auth-checker <checkout>/scripts/remote_alpha_vault_workload_auth_check.sh"
-  require_workload_auth_checker_custody "${checker}"
-  RESOLVED_WORKLOAD_AUTH_CHECKER="${checker}"
-  printf '%s' "${checker}"
-}
-
-summary_field() {
-  local dotted_path=$1
-  [[ -r "${VAULT_WORKLOAD_AUTH_SUMMARY_PATH}" ]] || return 1
-  # The summary can name the Vault address, so it counts only when its folder
-  # passes the check its writers run, which keeps other accounts from planting it.
-  remote_alpha_prepare_output_dir "$(dirname "${VAULT_WORKLOAD_AUTH_SUMMARY_PATH}")" || return 1
-  python3 -I - "${VAULT_WORKLOAD_AUTH_SUMMARY_PATH}" "${dotted_path}" <<'PY'
-import json
-import sys
-
-path = sys.argv[1]
-dotted_path = sys.argv[2]
-with open(path, encoding="utf-8") as handle:
-    value = json.load(handle)
-for part in dotted_path.split("."):
-    if isinstance(value, dict):
-        value = value.get(part)
-    else:
-        value = None
-        break
-if value is None:
-    sys.exit(1)
-if isinstance(value, bool):
-    print("true" if value else "false")
-else:
-    print(value)
-PY
-}
-
 vault_env_prefix() {
   local addr=$1
   local cacert=$2
@@ -730,17 +487,10 @@ PY
 }
 
 print_vault_status() {
-  local status_json initialized sealed checked_at summary_initialized summary_sealed summary_status
+  local status_json initialized sealed
   status_json="$(vault_status_json || true)"
   if [[ -z "${status_json}" ]]; then
     warn "Vault status is unavailable from the CLI at ${VAULT_ADDR}"
-    checked_at="$(summary_field checked_at || true)"
-    summary_initialized="$(summary_field vault.initialized || true)"
-    summary_sealed="$(summary_field vault.sealed || true)"
-    summary_status="$(summary_field vault.health_http_status || true)"
-    if [[ -n "${checked_at}${summary_initialized}${summary_sealed}${summary_status}" ]]; then
-      warn "Latest workload-auth summary observed checked_at=${checked_at:-unknown} initialized=${summary_initialized:-unknown} sealed=${summary_sealed:-unknown} health_http_status=${summary_status:-unknown}; this is evidence only and may be stale"
-    fi
     return 1
   fi
   initialized="$(printf '%s' "${status_json}" | vault_status_field initialized || true)"
@@ -783,7 +533,6 @@ dry_run() {
   fi
   vault_env_prefix "${addr}" "${cacert}"
   print_vault_status || true
-  report_workload_auth_checker
   if [[ -e "${REMOTE_HEALTH_CHECK_PATH}" ]]; then
     info "Health-check path present: ${REMOTE_HEALTH_CHECK_PATH}"
   else
@@ -805,21 +554,6 @@ wait_for_vault_status() {
     sleep "${sleep_seconds}"
   done
   die "Vault CLI did not become reachable at ${VAULT_ADDR}"
-}
-
-run_post_unseal_check_if_requested() {
-  local checker
-  if [[ "${POST_UNSEAL_CHECK}" == "true" ]]; then
-    # The path main resolved and checked before anything changed, checked
-    # again but never resolved again: sudo runs the file that was validated.
-    checker="${RESOLVED_WORKLOAD_AUTH_CHECKER}"
-    [[ -n "${checker}" ]] || die "--post-unseal-check: the workload-auth checker was not checked before the reset; run the helper itself with --post-unseal-check"
-    require_workload_auth_checker_custody "${checker}"
-    info "Running repo-supported workload-auth checker with sudo: ${checker}"
-    sudo "${checker}"
-  else
-    info "Post-unseal workload-auth checker skipped; rerun with --post-unseal-check if desired."
-  fi
 }
 
 run_unseal_only() {
@@ -871,7 +605,6 @@ run_unseal_only() {
   [[ "${sealed}" == "false" ]] || die "Vault still reports sealed=${sealed:-unknown}"
   info "Vault sealed=false verified."
 
-  run_post_unseal_check_if_requested
   print_mac_refresh_command
 }
 
@@ -943,7 +676,6 @@ run_execute_reset() {
   info "Vault sealed=false verified."
   info "Old raft storage backup: ${backup_path}"
 
-  run_post_unseal_check_if_requested
 
   print_mac_refresh_command
 }
@@ -975,10 +707,6 @@ main() {
         MODE="unseal-only"
         shift
         ;;
-      --post-unseal-check)
-        POST_UNSEAL_CHECK="true"
-        shift
-        ;;
       --service-name)
         SERVICE_NAME="$2"
         shift 2
@@ -999,10 +727,6 @@ main() {
         VAULT_CACERT_OVERRIDE="$2"
         shift 2
         ;;
-      --workload-auth-checker)
-        WORKLOAD_AUTH_CHECKER="$2"
-        shift 2
-        ;;
       --help|-h)
         usage
         exit 0
@@ -1013,11 +737,6 @@ main() {
         ;;
     esac
   done
-
-  # Refuse an unsafe checker before anything changes, not after the unseal.
-  if [[ "${POST_UNSEAL_CHECK}" == "true" ]]; then
-    require_safe_workload_auth_checker >/dev/null
-  fi
 
   case "${MODE}" in
     dry-run)

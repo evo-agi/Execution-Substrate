@@ -17,9 +17,7 @@ import (
 )
 
 var intentionalGeneratedArtifacts = map[string]string{
-	".examples/control_plane_normal_shell_runtime/dist/control_plane_normal_shell_runtime.tar.gz": "non-authoritative fixture",
-	".examples/execution_loop/artifacts/static-script-success.tar.gz":                             "non-authoritative fixture",
-	".examples/runtime_identity_reference/dist/runtime_identity_reference.tar.gz":                 "non-authoritative fixture",
+	".examples/execution_loop/artifacts/static-script-success.tar.gz": "non-authoritative fixture",
 	".out/Dockerfile": "temporary compatibility edge; generated projection",
 }
 
@@ -132,8 +130,6 @@ func TestArtifactHygieneDocumentationClassifiesIntentionalFixtures(t *testing.T)
 		"Generated or proof artifacts are evidence/projection/diagnostics only.",
 		"not hidden runtime authority",
 		".examples/execution_loop/artifacts/static-script-success.tar.gz",
-		".examples/control_plane_normal_shell_runtime/dist/control_plane_normal_shell_runtime.tar.gz",
-		".examples/runtime_identity_reference/dist/runtime_identity_reference.tar.gz",
 		".out/Dockerfile",
 		"non-authoritative fixture",
 		"temporary compatibility edge; generated projection",
@@ -178,7 +174,7 @@ func isGeneratedArtifactByproduct(trackedPath string) bool {
 func TestRepositoryFilesUsesGitWhenTheRootHasGitMetadata(t *testing.T) {
 	names := []string{
 		".DS_Store",
-		".examples/runtime_identity_reference/dist/runtime_identity_reference.tar.gz",
+		".examples/execution_loop/artifacts/static-script-success.tar.gz",
 		".out/Dockerfile",
 		".out/build.log",
 		"README.md",
@@ -216,7 +212,7 @@ func TestRepositoryFilesUsesGitWhenTheRootHasGitMetadata(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := []string{
-			".examples/runtime_identity_reference/dist/runtime_identity_reference.tar.gz",
+			".examples/execution_loop/artifacts/static-script-success.tar.gz",
 			".out/Dockerfile",
 			"README.md",
 			"docs/a.md",

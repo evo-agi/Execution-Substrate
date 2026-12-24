@@ -1122,12 +1122,15 @@ func (custody *stagingCustody) close() error {
 // readDirectoryEntries retains the existing deterministic result-packaging
 // traversal. Expected-tree handoff validation does not call this helper; its
 // separate ledger-bounded stream above never materializes observed entries.
-func readDirectoryEntries(directoryFD int) ([]os.DirEntry, error) {
-	readFD, err := unix.Dup(directoryFD)
+// It stops reading a folder with more than limit entries and returns
+// errResultTooLarge. It opens the folder again rather than duplicating
+// directoryFD, because a duplicate shares the position in the folder: a second
+// reading would start at the end of the first and find nothing.
+func readDirectoryEntries(directoryFD int, limit int) ([]os.DirEntry, error) {
+	readFD, err := platformOpenAtNoFollow(directoryFD, ".", unix.O_RDONLY|unix.O_DIRECTORY, 0, true)
 	if err != nil {
 		return nil, err
 	}
-	unix.CloseOnExec(readFD)
 	file := os.NewFile(uintptr(readFD), "result-directory")
 	if file == nil {
 		_ = unix.Close(readFD)
@@ -1137,6 +1140,10 @@ func readDirectoryEntries(directoryFD int) ([]os.DirEntry, error) {
 	for {
 		batch, readErr := file.ReadDir(64)
 		entries = append(entries, batch...)
+		if len(entries) > limit {
+			_ = file.Close()
+			return nil, errResultTooLarge
+		}
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
@@ -1401,11 +1408,6 @@ func measureOperationalStage(c *stagingCustody, material resolvedExecutionMateri
 		{path: "run/platform", directory: true, mode: 0o750},
 		{path: "run/platform/es-runtime-support", mode: 0o750, bytes: material.runtimeSupportBytes},
 		{path: "run/result", directory: true, mode: 0o750},
-	}
-	if len(material.trust.vaultCACertBytes) > 0 && len(material.trust.workloadTLSBundleBytes) > 0 {
-		entries = append(entries,
-			operationalStageEntry{path: "run/platform/workload-vault-ca.pem", mode: 0o640, bytes: material.trust.vaultCACertBytes},
-			operationalStageEntry{path: "run/platform/workload-ca-bundle.pem", mode: 0o640, bytes: material.trust.workloadTLSBundleBytes})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].path < entries[j].path })
 	parent, err := qualifyOperationalStageParent(c.stagingRoot, c.parentIdentity, c.owner)

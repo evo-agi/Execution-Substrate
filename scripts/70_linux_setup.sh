@@ -780,7 +780,7 @@ client {
 # that driver is enabled and the Docker plugin is limited (audit INF-02): no
 # privileged containers, and only the capabilities the helper uses to prepare
 # a run and drop to the workload user. ES's bind mounts need volumes enabled.
-# Runtime profile images must survive image garbage collection.
+# ES's local base image must survive image garbage collection.
 plugin "docker" {
   config {
     allow_privileged = false
@@ -1254,8 +1254,8 @@ sudo apt-get install -y \
 
 install_go_toolchain
 
-# Add the official HashiCorp apt repository so vault and nomad come from a
-# predictable source on Ubuntu/Debian systems.
+# Add the official HashiCorp apt repository so nomad comes from a predictable
+# source on Ubuntu/Debian systems.
 echo "==> Configuring HashiCorp apt repository"
 curl -fsSL https://apt.releases.hashicorp.com/gpg | \
   sudo gpg --dearmor -o "$HASHICORP_KEYRING"
@@ -1263,9 +1263,9 @@ echo \
   "deb [signed-by=$HASHICORP_KEYRING] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | \
   sudo tee "$HASHICORP_LIST" >/dev/null
 
-echo "==> Installing Nomad and Vault"
+echo "==> Installing Nomad"
 sudo apt-get update
-sudo apt-get install -y nomad vault
+sudo apt-get install -y nomad
 
 echo "==> Enabling Docker"
 sudo systemctl enable --now docker
@@ -1346,7 +1346,6 @@ printf 'python3: '; python3 -I --version
 printf 'openssl: '; openssl version
 printf 'curl: '; curl --version | head -n 1
 printf 'go: '; env GOTOOLCHAIN=local go version
-printf 'vault: '; vault version | head -n 1
 printf 'nomad: '; nomad version | head -n 1
 printf 'docker: '; docker --version
 
@@ -1356,17 +1355,12 @@ echo
 echo "==> Next steps"
 echo "1. Review the governed submit bring-up runbook:"
 echo "   \"$CLONE_DIR/.runbooks/system/Governed Execution ES System Bring-Up.md\""
-echo "2. Review the bounded useful credential flow runbook:"
-echo "   \"$CLONE_DIR/.runbooks/execution/Governed Execution ES Submit Runtime Identity Vault Login Workload.md\""
-echo "3. Keep the legacy compatibility runbook only for older reference-bridge validation:"
-echo "   \"$CLONE_DIR/.runbooks/execution/Governed Execution ES Submit Runtime Identity Reference Workload.md\""
-echo "4. Lock Nomad so only ES can submit: run 'sudo \"$CLONE_DIR/scripts/nomad_acl_setup.sh\"' (ES_USER=<ES's user> if ES does not run as root), set nomad.token_file in ES's config to ${NOMAD_ACL_DIR}/es-token, and export NOMAD_TOKEN_FILE=${NOMAD_ACL_DIR}/observer-token for readiness checks."
+echo "2. Lock Nomad so only ES can submit: run 'sudo \"$CLONE_DIR/scripts/nomad_acl_setup.sh\"' (ES_USER=<ES's user> if ES does not run as root), set nomad.token_file in ES's config to ${NOMAD_ACL_DIR}/es-token, and export NOMAD_TOKEN_FILE=${NOMAD_ACL_DIR}/observer-token for readiness checks."
 echo "   In ES's config set nomad.base_url to ${NOMAD_HTTP_ADDR}, nomad.server_name to ${NOMAD_TLS_SERVER_NAME}, nomad.root_ca_file to ${NOMAD_CACERT} and nomad.server_spki_sha256 to ${NOMAD_SERVER_SPKI_SHA256}; export NOMAD_ADDR=${NOMAD_HTTP_ADDR} and NOMAD_CACERT=${NOMAD_CACERT} for the scripts and the nomad CLI."
 echo "   Start the Go platform with explicit configs and TLS material. After every Nomad start, run 'sudo \"$CLONE_DIR/scripts/nomad_acl_setup.sh\" placement' with the same ES_USER and OBSERVER_USER as above (and ES_CONFIG=<ES's config> if not /etc/execution-substrate/es.json): it checks that Nomad can place ES's jobs."
-echo "5. Verify the VM still reports nomad-startup-mode: pre-managed, submit-ready-mode: natural, and supported-environment: supported through scripts/01_bringup.sh check."
-echo "6. Treat script-managed local Nomad startup and any compute override as bounded fallback/troubleshooting, not the supported Linux environment story."
-echo "7. Use the repo-owned proof bootstrap to start the proof-scoped Vault dev/test target used by the runbook."
-echo "8. Run the publish -> submit -> log verification flow from the runbooks."
+echo "3. Verify the VM still reports nomad-startup-mode: pre-managed, submit-ready-mode: natural, and supported-environment: supported through scripts/01_bringup.sh check."
+echo "4. Treat script-managed local Nomad startup and any compute override as bounded fallback/troubleshooting, not the supported Linux environment story."
+echo "5. Run the publish -> submit -> log verification flow from the runbooks."
 echo
 echo "Environment notes:"
 echo "- This script assumes an apt-based Linux VM."
@@ -1374,7 +1368,7 @@ echo "- The supported Linux profile is Docker healthy plus a root-managed non-de
 echo "- Nomad takes the node's host network from loopback (network_interface = \"lo\"), so the setup works on Wi-Fi or a cable and assumes neither."
 echo "- This script writes /etc/nomad.d/nomad.hcl for the single-node loopback Nomad service used by the current one-host workload-zone profile."
 echo "- That Nomad config enables ACLs; the bootstrap management token is in ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} (root only). Keep it out of ES and operator scripts."
-echo "- That Nomad config disables Docker image cleanup so local runtime-profile images survive completed allocations for repeated supported-local client runs."
+echo "- That Nomad config disables Docker image cleanup so ES's local base image survives completed allocations for repeated supported-local client runs."
 echo "- That Nomad config enables only the Docker driver, refuses privileged containers and allows only the capabilities ES's runtime helper uses; it and Nomad's data directory are root-owned."
 echo "- That Nomad config serves its API and RPC over TLS 1.3 only, with a certificate this script issued in ${NOMAD_TLS_DIR} (key root-only; the CA's key was destroyed after signing). A rerun keeps it until fewer than ${NOMAD_TLS_RENEW_DAYS} days remain, then issues a new one: update nomad.server_spki_sha256 and restart ES after that."
 if [[ "${SUPPORTED_SUBSTRATE_READY}" == "1" ]]; then
@@ -1386,7 +1380,6 @@ echo "- If supported-substrate qualification failed above, do not treat this VM 
 echo "- If nomad.service could not start or remain healthy, fix that with root-managed host investigation instead of falling back to a user-started Nomad proof."
 echo "- Some proof VMs may still need manual root investigation or bounded fallback when Nomad fingerprinting leaves cpu.totalcompute at 0."
 echo "- A host that still reports cpu.totalcompute=0 under the root-managed non-dev service and exposes no usable CPU-frequency data via cpufreq sysfs, /proc/cpuinfo, or SMBIOS Current Speed is currently unsupported for the supported Linux profile."
-echo "- The workload-visible Vault address must be reachable from bridge-networked containers."
 if [[ "${NOMAD_TLS_ISSUED}" == "1" ]]; then
   echo "- This run issued a new Nomad certificate: its key pin is ${NOMAD_SERVER_SPKI_SHA256}. Put it in nomad.server_spki_sha256 and restart ES."
 fi

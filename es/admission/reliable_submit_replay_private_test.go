@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -186,6 +187,63 @@ func TestPrivateReplaySameDeliveryPB1Verification(t *testing.T) {
 	})
 	if err != nil || !called {
 		t.Fatalf("admission verified reload: %v called=%v", err, called)
+	}
+}
+
+func TestPrivateReplayKeepsTheMostArgumentsACallerMaySend(t *testing.T) {
+	service, raw, caller, keys, image := privateReplayServiceFixture(t)
+	var request map[string]any
+	if err := json.Unmarshal(raw, &request); err != nil {
+		t.Fatal(err)
+	}
+	request["invocation"].(map[string]any)["argv"] = slices.Repeat([]string{"a"}, 100)
+	raw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivery, err := parsePrivateReplayDelivery(raw, caller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.composePrivateSyntheticReplay(testCallerContext(), delivery, keys, image, 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPrivateReplayRefusesAStoredCommandThatIsNotTheCallersRequest: the
+// arguments of a stored run come after ES's own and must be the ones the
+// caller sent.
+func TestPrivateReplayRefusesAStoredCommandThatIsNotTheCallersRequest(t *testing.T) {
+	service, raw, caller, keys, image := privateReplayServiceFixture(t)
+	delivery, err := parsePrivateReplayDelivery(raw, caller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, resolveErr := service.resolveExecutionForSubmit(testCallerContext(), delivery.request)
+	if resolveErr != nil {
+		t.Fatal(resolveErr)
+	}
+	assessment, err := buildReliableSubmitAdmissionBinding(resolved, delivery.family, keys.binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode := func() error {
+		payload, err := encodePrivateReplayPayload(delivery, resolved, assessment, image, keys.bindingID, keys.envelopeID, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = decodePrivateReplayOriginal(payload, keys, 1)
+		return err
+	}
+	if err := decode(); err != nil {
+		t.Fatalf("the caller's own arguments: %v", err)
+	}
+	sent := delivery.originalIntent.argv
+	for _, other := range [][]string{append(slices.Clone(sent.value), "--more"), {"--other"}} {
+		delivery.originalIntent.argv = replayPresence[[]string]{true, other}
+		if err := decode(); err != errPrivateReplayUnavailable {
+			t.Errorf("a run of %q stored for a request of %q: %v", sent.value, other, err)
+		}
 	}
 }
 
@@ -402,8 +460,7 @@ func TestPrivateReplayConcurrentWinnerClassification(t *testing.T) {
 		// dependencies serve the same signed artifact, while defaults drift.
 		secondService := &Service{
 			cfg: firstService.cfg, resultAuth: firstService.resultAuth,
-			workloadZoneVaultConfigRef: firstService.workloadZoneVaultConfigRef,
-			arsClient:                  firstService.arsClient, egsClient: firstService.egsClient,
+			arsClient: firstService.arsClient, egsClient: firstService.egsClient,
 			trustModelVerifier:       firstService.trustModelVerifier,
 			provenanceVerifier:       firstService.provenanceVerifier,
 			nomadClient:              firstService.nomadClient,
@@ -411,7 +468,6 @@ func TestPrivateReplayConcurrentWinnerClassification(t *testing.T) {
 			trustModel:               firstService.trustModel,
 		}
 		secondService.cfg.Execution.BaseImage = "synthetic-drift-image-b"
-		secondService.cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.Image = "synthetic-drift-image-b"
 		secondService.cfg.Nomad.Datacenter = "synthetic-drift-dc-b"
 		secondKeys, err := newPrivateSyntheticKeyBundle("Binding-B", bytes.Repeat([]byte{0x43}, 32), "Envelope-B", bytes.Repeat([]byte{0x44}, 32))
 		if err != nil {
@@ -429,10 +485,7 @@ func TestPrivateReplayConcurrentWinnerClassification(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		firstImageRef := strings.TrimSpace(firstService.cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.Image)
-		if firstImageRef == "" {
-			firstImageRef = strings.TrimSpace(firstService.cfg.Execution.BaseImage)
-		}
+		firstImageRef := strings.TrimSpace(firstService.cfg.Execution.BaseImage)
 		if firstImageRef == "synthetic-drift-image-b" || strings.TrimSpace(firstService.cfg.Nomad.Datacenter) == "synthetic-drift-dc-b" || firstImage.contentDigest == secondImage.contentDigest {
 			t.Fatal("controlled first proposals did not have different facts")
 		}

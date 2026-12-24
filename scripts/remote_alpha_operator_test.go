@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -913,15 +912,6 @@ func TestRemoteAlphaOperatorBlockedSubcommandsRefuseWithoutRouting(t *testing.T)
 			assertContainsNone(t, "blocked subcommand non-echo", output, subcommand)
 		})
 	}
-
-	output := requireRemoteAlphaOperatorFailure(t, "vault-workload-auth-bootstrap")
-	assertContainsAll(t, "bootstrap refusal", output,
-		"vault-workload-auth-bootstrap",
-		"blocked/reopened",
-		"recovery-session vault-workload-auth-bootstrap --plan",
-		"explicit P0q recovery-session execution route",
-		"No helper execution routing occurred.",
-	)
 }
 
 func TestRemoteAlphaOperatorExistingHostESRoutesAreFixedEffectFreeTombstones(t *testing.T) {
@@ -1066,7 +1056,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingHelpDocumentsHostL
 		"P0j scope: explicit secret-sensitive non-destructive unseal-existing flow with host-local and Mac-side interactive TTY topologies",
 		"Host-local mode must be run on the Remote Alpha host where Vault is installed and reachable",
 		"Mac-side mode stages only scripts/remote_alpha_reset_disposable_vault.sh to the remote host and invokes only --unseal-only through ssh -tt",
-		"No transcript, log, .out, report, support bundle, operator summary, IM refresh, workload-auth check, reset, or CP proof is created or run",
+		"No transcript, log, .out, report, support bundle, operator summary, IM refresh, reset, or CP proof is created or run",
 		"Delegates only to: scripts/remote_alpha_reset_disposable_vault.sh --unseal-only",
 		"Human operator model",
 		"The human remains the operator",
@@ -1084,12 +1074,11 @@ func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingHelpDocumentsHostL
 		"the SSH target must be a single target, not an option or shell command",
 		"Forbidden in P0j",
 		"--execute-reset",
-		"--post-unseal-check",
 		"--keep-staging-on-failure",
 		"--interactive-sudo",
 		"secret-like flags",
 		"equals-form options",
-		"Non-claims: not reset, not workload-auth bootstrap or check, not IM refresh/support-bundle, not CP proof, not default noninteractive readiness validation",
+		"Non-claims: not reset, not IM refresh/support-bundle, not CP proof, not default noninteractive readiness validation",
 		"not ES Vault token brokerage",
 		"not Remote Alpha deployment/provisioning/reconciliation architecture",
 	)
@@ -1105,7 +1094,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableHelpDocumentsDryR
 		"Dry-run remains the prerequisite/planning route",
 		"Live execute-reset must be run only when the operator intentionally wants to reset disposable Remote Alpha Vault state",
 		"The helper supports --dry-run; the operator facade passes it explicitly",
-		"No transcript, tee/script capture, log, .out, report, support bundle, operator summary, IM refresh, workload-auth check, post-unseal check, runtime identity summary, or CP proof is created or run",
+		"No transcript, tee/script capture, log, .out, report, support bundle, operator summary, IM refresh, or CP proof is created or run",
 		"Delegates only to: scripts/remote_alpha_reset_disposable_vault.sh --dry-run or scripts/remote_alpha_reset_disposable_vault.sh --execute-reset",
 		"Non-destructive behavior",
 		"This is planning/inspection only",
@@ -1113,7 +1102,6 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableHelpDocumentsDryR
 		"It does not move raft storage",
 		"It does not run vault operator init",
 		"It does not unseal Vault",
-		"It does not run post-unseal checks",
 		"It does not run Infrastructure Manager",
 		"It does not collect support bundles",
 		"Execute-reset is a destructive explicit operator route and requires --interactive-tty",
@@ -1139,23 +1127,20 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableHelpDocumentsDryR
 		"--host-local is not accepted",
 		"Forbidden in P0m",
 		"--unseal-only",
-		"--post-unseal-check",
 		"--host-local",
 		"--keep-staging-on-failure",
-		"workload-auth flags",
 		"IM commands",
 		"support-bundle commands",
-		"runtime-identity flags",
 		"secret-like flags",
 		"equals-form options",
-		"Non-claims: not workload-auth bootstrap or check, not IM refresh/support-bundle, not CP proof",
+		"Non-claims: not IM refresh/support-bundle, not CP proof",
 		"not ES Vault token brokerage",
 		"not Remote Alpha deployment/provisioning/reconciliation architecture",
 	)
 }
 
 const remoteAlphaOperatorEvidenceRetirementStderr = "remote alpha operator evidence ingestion, staging, aggregation, and projection compatibility is retired; no artifact inspection, helper execution, staging, or evidence projection occurred\n" +
-	"use the owning producer directly only under its separately documented contract; this operator facade provides no compatibility adapter\n"
+	"the Vault service-user migration is the only producer left; use it directly under its separately documented contract; this operator facade provides no compatibility adapter\n"
 
 const remoteAlphaOperatorGenericRefusalStderr = "error: unknown operator subcommand\n" +
 	"No helper execution routing occurred.\n"
@@ -1417,11 +1402,6 @@ func TestRemoteAlphaOperatorRecoverySessionRejectsForbiddenFlagsAndUnsafeArgs(t 
 			required: []string{"recovery-session received an option reserved for an explicit submode", "No recovery-session live helper or IM execution occurred."},
 		},
 		{
-			name:     "post unseal check",
-			args:     []string{"--post-unseal-check"},
-			required: []string{"recovery-session received an option reserved for an explicit submode", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
 			name:     "governed smoke command",
 			args:     []string{"--governed-smoke-command", "echo hi"},
 			required: []string{"recovery-session received an option reserved for an explicit submode", "No recovery-session live helper or IM execution occurred."},
@@ -1494,11 +1474,6 @@ func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingRejectsUnsafeArgsB
 			name:     "execute reset",
 			args:     []string{"--execute-reset"},
 			required: []string{"recovery-session vault-unseal-existing forbids --execute-reset", "unseal-only, non-destructive, and does not combine checks", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "post unseal check",
-			args:     []string{"--post-unseal-check"},
-			required: []string{"recovery-session vault-unseal-existing forbids --post-unseal-check", "unseal-only, non-destructive, and does not combine checks", "No recovery-session live helper or IM execution occurred."},
 		},
 		{
 			name:     "unseal only direct flag",
@@ -1644,12 +1619,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableRejectsUnsafeArgs
 		{
 			name:     "unseal only",
 			args:     []string{"--unseal-only"},
-			required: []string{"recovery-session vault-reset-disposable forbids --unseal-only", "does not combine reset, unseal, post-unseal checks", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "post unseal check",
-			args:     []string{"--ssh-target", "host", "--execute-reset", "--post-unseal-check"},
-			required: []string{"recovery-session vault-reset-disposable forbids --post-unseal-check", "does not combine reset, unseal, post-unseal checks", "No recovery-session live helper or IM execution occurred."},
+			required: []string{"recovery-session vault-reset-disposable forbids --unseal-only", "does not combine reset, unseal", "No recovery-session live helper or IM execution occurred."},
 		},
 		{
 			name:     "host local",
@@ -1765,331 +1735,6 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableRejectsSecretLike
 				"Running Mac-side disposable Vault execute-reset",
 				"remote_alpha_reset_disposable_vault.sh --dry-run",
 				"remote_alpha_reset_disposable_vault.sh --execute-reset",
-			)
-		})
-	}
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrintsPlanInventoryAndHelp(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		args     []string
-		required []string
-	}{
-		{
-			name: "default plan",
-			args: []string{"recovery-session", "vault-workload-auth-bootstrap"},
-			required: []string{
-				"Remote Alpha Vault workload-auth bootstrap plan (P0q safe modes plus staged execution)",
-				"route mechanics partially passed",
-				"vault.initialized=true",
-				"vault.sealed=false",
-				"vault.auth_mount=jwt",
-				"vault.role=service_execution",
-				"vault.audience=vault",
-				"vault_workload_auth_smoke=fail",
-				"auth_smoke.vault_login=fail",
-				"Vault JWT login rejected or not configured",
-				"auth mount: jwt",
-				"JWT auth config: SPIRE JWT validation material selected for the workload trust domain and bound issuer",
-				"role: service_execution",
-				"role_type=jwt",
-				"user_claim=sub",
-				"bound_audiences=vault",
-				"bound_subject=spiffe://execution.internal/workload",
-				"policy such as runtime-identity-proof",
-				"proof-secrets/data/runtime-identity-vault-login",
-				"proof-secrets/data/codex-runtime-profile",
-				"api_key present and non-empty; value never printed",
-				"/etc/execution-substrate/vault/workload-zone-vault-config.json",
-				"Implemented execution contract",
-				"recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-summary-path --interactive-tty",
-				"runs only bounded remote filesystem preparation",
-				"may use visible OS sudo",
-				"recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-config-readability --interactive-tty",
-				"fixed-path user ACLs",
-				"config contents are never printed",
-				"recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-spire-bundle-read --interactive-tty",
-				"fixed SPIRE server bundle-read access",
-				"bundle output is discarded and never printed",
-				"optional combined form may add --prepare-summary-path, --prepare-config-readability, and --prepare-spire-bundle-read",
-				"recovery-session vault-workload-auth-bootstrap --ssh-target <target> --execute-bootstrap --interactive-tty",
-				"stages only scripts/remote_alpha_vault_workload_auth_bootstrap.sh and scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh",
-				"root token must never be accepted as a CLI arg, env var, file, .out, report, support bundle, retained bundle, or Codex output",
-				"explicit visible or silent operator prompt",
-				"no transcript capture, no tee, no script",
-				"proof secret values must never be printed, copied, summarized, or logged",
-				"must not claim workload-auth success",
-				"vault-workload-auth-bootstrap-summary.json",
-				"workload-auth check remains a separate command after bootstrap",
-				"not ES Vault token brokerage",
-				"not Remote Alpha deployment, provisioning, or reconciliation architecture",
-			},
-		},
-		{
-			name: "explicit plan",
-			args: []string{"recovery-session", "vault-workload-auth-bootstrap", "--plan"},
-			required: []string{
-				"Remote Alpha Vault workload-auth bootstrap plan (P0q safe modes plus staged execution)",
-				"conservative classification: Vault JWT login rejected or not configured",
-				"bootstrap configures expected Vault objects only and must not claim workload-auth success",
-			},
-		},
-		{
-			name: "help",
-			args: []string{"recovery-session", "vault-workload-auth-bootstrap", "--help"},
-			required: []string{
-				"Remote Alpha recovery-session mode: vault-workload-auth-bootstrap",
-				"P0q scope: safe local/print-only planning plus bounded summary-path, config-readability, and SPIRE bundle-read preparation and Mac-side staged bootstrap execution",
-				"Allowed flags:",
-				"--help",
-				"--plan",
-				"--inventory",
-				"--ssh-target <target>",
-				"--execute-bootstrap",
-				"--prepare-summary-path",
-				"--prepare-config-readability",
-				"--prepare-spire-bundle-read",
-				"--interactive-tty",
-				"Default behavior: print the bootstrap plan/help and exit zero.",
-				"Topology rules:",
-				"summary-path, config-readability, and SPIRE bundle-read preparation may prompt only for OS sudo",
-				"Secret posture:",
-				"not workload-auth success",
-				"not ES Vault token brokerage",
-			},
-		},
-		{
-			name: "inventory",
-			args: []string{"recovery-session", "vault-workload-auth-bootstrap", "--inventory"},
-			required: []string{
-				"Remote Alpha Vault workload-auth bootstrap inventory (P0q)",
-				"static local inventory only",
-				"recovery-session vault-workload-auth-bootstrap --help",
-				"recovery-session vault-workload-auth-bootstrap --plan",
-				"recovery-session vault-workload-auth-bootstrap --inventory",
-				"recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-summary-path --interactive-tty",
-				"run only the bounded remote filesystem preparation command",
-				"recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-config-readability --interactive-tty",
-				"fixed workload-zone config readability",
-				"recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-spire-bundle-read --interactive-tty",
-				"fixed SPIRE server bundle-read access",
-				"recovery-session vault-workload-auth-bootstrap --ssh-target <target> --execute-bootstrap --prepare-summary-path --prepare-config-readability --prepare-spire-bundle-read --interactive-tty",
-				"prepare the summary path, then config readability, then SPIRE bundle-read access before staging",
-				"recovery-session vault-workload-auth-bootstrap --ssh-target <target> --execute-bootstrap --interactive-tty",
-				"stage the dedicated bootstrap helper pair",
-				"live validation - not performed",
-				"workload-auth check execution, reset/unseal, IM, support bundle, CP proof, and runtime identity generation - not part of bootstrap",
-				"role service_execution with role_type=jwt",
-				"proof-secrets/data/runtime-identity-vault-login",
-				"proof-secrets/data/codex-runtime-profile",
-				"api_key field present and non-empty; proof secret value never printed",
-				"preparation creates no final bootstrap summary and no Mac artifact",
-				"execution writes only a remote non-secret summary; no Mac .out; no operator summary",
-				"Vault owns token, secret, and lease authority",
-				"SPIRE owns JWT-SVID issuance",
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			output := requireRemoteAlphaOperatorSuccess(t, tc.args...)
-			assertContainsAll(t, "vault-workload-auth-bootstrap output", output, tc.required...)
-			assertContainsNone(t, "vault-workload-auth-bootstrap output", output,
-				"Running Mac-side Vault workload-auth evidence check",
-				"wrote /var/tmp",
-				"not available in P0q",
-			)
-		})
-	}
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapRejectsUnsafeArgs(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		args     []string
-		required []string
-	}{
-		{
-			name:     "execute bootstrap",
-			args:     []string{"--execute-bootstrap"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap --execute-bootstrap requires --ssh-target <target>", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "ssh target",
-			args:     []string{"--ssh-target", "host"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap --ssh-target is valid only with --execute-bootstrap, --prepare-summary-path, --prepare-config-readability, or --prepare-spire-bundle-read", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "interactive tty",
-			args:     []string{"--interactive-tty"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap --interactive-tty is valid only with --execute-bootstrap, --prepare-summary-path, --prepare-config-readability, or --prepare-spire-bundle-read", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "prepare summary path missing ssh target and tty",
-			args:     []string{"--prepare-summary-path"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap --prepare-summary-path requires --ssh-target <target>", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "prepare summary path missing tty",
-			args:     []string{"--ssh-target", "host", "--prepare-summary-path"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap --prepare-summary-path requires --interactive-tty", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "prepare summary path missing ssh target",
-			args:     []string{"--interactive-tty", "--prepare-summary-path"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap --prepare-summary-path requires --ssh-target <target>", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "prepare config readability missing ssh target and tty",
-			args:     []string{"--prepare-config-readability"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap --prepare-config-readability requires --ssh-target <target>", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "prepare config readability missing tty",
-			args:     []string{"--ssh-target", "host", "--prepare-config-readability"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap --prepare-config-readability requires --interactive-tty", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "prepare config readability missing ssh target",
-			args:     []string{"--interactive-tty", "--prepare-config-readability"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap --prepare-config-readability requires --ssh-target <target>", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "prepare spire bundle read missing ssh target and tty",
-			args:     []string{"--prepare-spire-bundle-read"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap --prepare-spire-bundle-read requires --ssh-target <target>", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "prepare spire bundle read missing tty",
-			args:     []string{"--ssh-target", "host", "--prepare-spire-bundle-read"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap --prepare-spire-bundle-read requires --interactive-tty", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "prepare spire bundle read missing ssh target",
-			args:     []string{"--interactive-tty", "--prepare-spire-bundle-read"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap --prepare-spire-bundle-read requires --ssh-target <target>", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "host local",
-			args:     []string{"--host-local"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap forbids --host-local", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "execute reset",
-			args:     []string{"--execute-reset"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap forbids --execute-reset", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "dry run",
-			args:     []string{"--dry-run"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap forbids --dry-run", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "unseal only",
-			args:     []string{"--unseal-only"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap forbids --unseal-only", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "post unseal",
-			args:     []string{"--post-unseal-check"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap forbids --post-unseal-check", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "apply",
-			args:     []string{"--apply"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap forbids --apply", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "governed smoke",
-			args:     []string{"--governed-smoke-command", "echo hi"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap forbids --governed-smoke-command", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "helper override",
-			args:     []string{"--vault-role", "other"},
-			required: []string{"forbids helper override flag --vault-role", "fixed documented bootstrap values", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "proof value",
-			args:     []string{"--proof-secret-value", "dummy"},
-			required: []string{"forbids proof secret value flag --proof-secret-value", "proof secret values must never be passed", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "unknown flag",
-			args:     []string{"--unknown-flag"},
-			required: []string{"unknown option for recovery-session vault-workload-auth-bootstrap: --unknown-flag", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "equals form",
-			args:     []string{"--plan=true"},
-			required: []string{"recovery-session vault-workload-auth-bootstrap does not accept equals-form options: --plan=true", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "positional",
-			args:     []string{"unexpected"},
-			required: []string{"unexpected positional argument for recovery-session vault-workload-auth-bootstrap: unexpected", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "duplicate mode",
-			args:     []string{"--plan", "--inventory"},
-			required: []string{"duplicate option for recovery-session: --inventory", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "duplicate prepare summary path",
-			args:     []string{"--ssh-target", "host", "--prepare-summary-path", "--prepare-summary-path", "--interactive-tty"},
-			required: []string{"duplicate option for recovery-session: --prepare-summary-path", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "duplicate prepare config readability",
-			args:     []string{"--ssh-target", "host", "--prepare-config-readability", "--prepare-config-readability", "--interactive-tty"},
-			required: []string{"duplicate option for recovery-session: --prepare-config-readability", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "duplicate prepare spire bundle read",
-			args:     []string{"--ssh-target", "host", "--prepare-spire-bundle-read", "--prepare-spire-bundle-read", "--interactive-tty"},
-			required: []string{"duplicate option for recovery-session: --prepare-spire-bundle-read", "No recovery-session live helper or IM execution occurred."},
-		},
-		{
-			name:     "safe mode with prepare config readability",
-			args:     []string{"--plan", "--prepare-config-readability"},
-			required: []string{"safe modes are mutually exclusive with --execute-bootstrap, --prepare-summary-path, --prepare-config-readability, and --prepare-spire-bundle-read", "No recovery-session live helper or IM execution occurred."},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			output := requireRemoteAlphaOperatorFailure(t, append([]string{"recovery-session", "vault-workload-auth-bootstrap"}, tc.args...)...)
-			assertRemoteAlphaOperatorUnsafeRefusal(t, "vault-workload-auth-bootstrap refusal", output, tc.args, tc.required)
-			assertContainsNone(t, "vault-workload-auth-bootstrap refusal", output,
-				"Remote Alpha Vault workload-auth bootstrap plan (P0o print-only)",
-				"Remote Alpha Vault workload-auth bootstrap plan (P0q safe modes plus staged execution)",
-				"Running Mac-side Vault workload-auth evidence check",
-				"remote_alpha_vault_workload_auth_check.sh",
-			)
-		})
-	}
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapRejectsSecretLikeArgsBeforePlanning(t *testing.T) {
-	for _, args := range [][]string{
-		{"--root-token", "dummy"},
-		{"--unseal-key", "dummy"},
-		{"--client-token", "dummy"},
-		{"--vault-token", "dummy"},
-		{"--api-key", "dummy"},
-		{"--api-key=dummy"},
-		{"--jwt-svid", "dummy"},
-		{"--private-key", "dummy"},
-		{"--password", "dummy"},
-		{"--secret", "dummy"},
-	} {
-		t.Run(strings.Join(args, "_"), func(t *testing.T) {
-			output := requireRemoteAlphaOperatorFailure(t, append([]string{"recovery-session", "vault-workload-auth-bootstrap"}, args...)...)
-			assertContainsAll(t, "vault-workload-auth-bootstrap secret flag refusal", output,
-				"secret material must never be passed by CLI args/env/logs/reports/artifacts",
-			)
-			assertContainsNone(t, "vault-workload-auth-bootstrap secret flag refusal", output,
-				"Remote Alpha Vault workload-auth bootstrap plan (P0o print-only)",
-				"Remote Alpha Vault workload-auth bootstrap plan (P0q safe modes plus staged execution)",
-				"Remote Alpha Vault workload-auth bootstrap inventory",
 			)
 		})
 	}
@@ -2289,7 +1934,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingMacSideStagesSingl
 		"Staging only scripts/remote_alpha_reset_disposable_vault.sh and invoking only --unseal-only.",
 		"The operator enters any unseal key directly into the visible SSH/Vault/helper prompt.",
 		"staged helper cleanup was attempted",
-		"Post-unseal evidence checks, IM refresh, support-bundle collection, and workload-auth checks are separate follow-up actions and were not executed here.",
+		"IM refresh and support-bundle collection are separate follow-up actions and were not executed here.",
 	)
 
 	scpLog := strings.TrimSpace(mustRead(t, h.scpLogPath))
@@ -2325,8 +1970,6 @@ func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingMacSideStagesSingl
 	}
 	assertContainsNone(t, "fake helper log forbidden modes", helperLog,
 		"--execute-reset",
-		"--post-unseal-check",
-		"workload-auth",
 		"remote-alpha-live-refresh",
 		"remote-alpha-live-support-bundle",
 	)
@@ -2472,7 +2115,7 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableMacSideDryRunStag
 		"Running Mac-side disposable Vault reset dry-run planning route.",
 		"Staging only scripts/remote_alpha_reset_disposable_vault.sh and invoking only --dry-run.",
 		"This route is non-destructive",
-		"does not stop Vault, move raft storage, init or unseal Vault, run post-unseal checks, run workload-auth checks, run IM, or collect support bundles",
+		"does not stop Vault, move raft storage, init or unseal Vault, run IM, or collect support bundles",
 		"No transcript, tee/script capture, .out, report, support bundle, operator summary, or generated JSON is created.",
 		"staged helper cleanup was attempted",
 		"Execute-reset is a separate destructive exact-phrase route; IM refresh and support-bundle collection were not executed here.",
@@ -2513,8 +2156,6 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableMacSideDryRunStag
 	assertContainsNone(t, "fake reset dry-run helper log forbidden modes", helperLog,
 		"--execute-reset",
 		"--unseal-only",
-		"--post-unseal-check",
-		"workload-auth",
 		"remote-alpha-live-refresh",
 		"remote-alpha-live-support-bundle",
 	)
@@ -2572,9 +2213,9 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableExecuteResetStage
 		"destructive for disposable Remote Alpha Vault state",
 		"The operator handles confirmation, Vault init output, root token, unseal key, and Vault prompts only in the visible SSH/Vault/helper terminal.",
 		"The operator facade will not read, log, relay, persist, summarize, or capture the confirmation phrase or secret material.",
-		"No transcript, tee/script capture, .out, report, support bundle, operator summary, generated JSON, post-unseal check, workload-auth check, runtime identity summary, IM refresh, or CP proof is created or run.",
+		"No transcript, tee/script capture, .out, report, support bundle, operator summary, generated JSON, IM refresh, or CP proof is created or run.",
 		"staged helper cleanup was attempted",
-		"Post-reset evidence checks, post-unseal checks, workload-auth checks, runtime identity summaries, IM refresh, support-bundle collection, and CP proof were not executed here.",
+		"IM refresh, support-bundle collection, and CP proof were not executed here.",
 	)
 	assertContainsNone(t, "Mac-side fake reset execute output must not print phrase", output,
 		"RESET DISPOSABLE REMOTE ALPHA VAULT",
@@ -2615,8 +2256,6 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableExecuteResetStage
 	assertContainsNone(t, "fake reset execute helper log forbidden modes", helperLog,
 		"--dry-run",
 		"--unseal-only",
-		"--post-unseal-check",
-		"workload-auth",
 		"remote-alpha-live-refresh",
 		"remote-alpha-live-support-bundle",
 	)
@@ -3436,9 +3075,6 @@ func assertOperatorHealthcheckTLSFakeRoute(t *testing.T, h *fakeRemoteAlphaESSer
 	assertContainsNone(t, "fake operator healthcheck TLS scp log", scpLog,
 		"remote_alpha_operator.sh",
 		"remote_alpha_reset_disposable_vault.sh",
-		"remote_alpha_vault_workload_auth_check.sh",
-		"remote_alpha_vault_workload_auth_bootstrap.sh",
-		"remote_alpha_runtime_identity_helper_summary.sh",
 		"remote_alpha_es_service_tls_renew.sh",
 		"remote_alpha_migrate_vault_service_user.sh",
 		"remote_alpha_prepare_es_config_tls",
@@ -3477,7 +3113,6 @@ func assertOperatorHealthcheckTLSFakeRoute(t *testing.T, h *fakeRemoteAlphaESSer
 		"--check-only",
 		"--operator-cert-path",
 		"--es-config-path",
-		"remote_alpha_vault_workload_auth_check.sh",
 		"remote_alpha_reset_disposable_vault.sh",
 	)
 
@@ -3559,7 +3194,7 @@ func TestRemoteAlphaOperatorP0vHelpInventoryAndRecoveryTextExposeImplementedRout
 
 	inventory := requireRemoteAlphaOperatorSuccess(t, "inventory")
 	assertContainsAll(t, "P0v operator inventory", inventory,
-		"implemented through the retained P0q, P0s, P0t, P0u, and P0v surfaces",
+		"implemented through the retained P0s, P0t, P0u, and P0v surfaces",
 		"operator-healthcheck-tls-status-noninteractive --ssh-target <target> --format json",
 		"Bash performs contact-free preflight only",
 		"streams a fixed collector over SSH stdin",
@@ -3777,1187 +3412,6 @@ func TestRemoteAlphaOperatorP0vFacadeDoesNotRequireLocalTTY(t *testing.T) {
 	)
 }
 
-type fakeRemoteAlphaWorkloadAuthBootstrapHarness struct {
-	localBin    string
-	remoteBin   string
-	remoteRoot  string
-	sshLogPath  string
-	scpLogPath  string
-	rmLogPath   string
-	sudoLogPath string
-	spireLog    string
-	helperLog   string
-}
-
-func setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t *testing.T) *fakeRemoteAlphaWorkloadAuthBootstrapHarness {
-	t.Helper()
-
-	tmpDir := t.TempDir()
-	// A root under /tmp keeps the fake host's paths short. It is made under
-	// the real path of /tmp: on macOS /tmp is a symbolic link to
-	// /private/tmp, and the output folder check refuses a link on the way.
-	shortTmp, err := filepath.EvalSymlinks("/tmp")
-	if err != nil {
-		t.Fatalf("resolve /tmp: %v", err)
-	}
-	remoteRoot, err := os.MkdirTemp(shortTmp, "es-ra-bootstrap-")
-	if err != nil {
-		t.Fatalf("mkdir short fake remote root: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.RemoveAll(remoteRoot)
-	})
-	h := &fakeRemoteAlphaWorkloadAuthBootstrapHarness{
-		localBin:    filepath.Join(tmpDir, "local-bin"),
-		remoteBin:   filepath.Join(tmpDir, "remote-bin"),
-		remoteRoot:  remoteRoot,
-		sshLogPath:  filepath.Join(tmpDir, "ssh.log"),
-		scpLogPath:  filepath.Join(tmpDir, "scp.log"),
-		rmLogPath:   filepath.Join(tmpDir, "rm.log"),
-		sudoLogPath: filepath.Join(tmpDir, "sudo.log"),
-		spireLog:    filepath.Join(tmpDir, "spire.log"),
-		helperLog:   filepath.Join(tmpDir, "helper.log"),
-	}
-	for _, dir := range []string{h.localBin, h.remoteBin, h.remoteRoot} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatalf("mkdir %s: %v", dir, err)
-		}
-	}
-	mkdirFakeRemoteAlphaHostTmp(t, h.remoteRoot)
-
-	writeExecutable(t, h.localBin, "ssh", fmt.Sprintf(`#!/usr/bin/env bash
-set -euo pipefail
-tty=false
-while [[ "${1:-}" == "-tt" ]]; do
-  tty=true
-  shift
-done
-target="${1:-}"
-shift || true
-printf 'tty=%%s target=%%s args=%%s\n' "${tty}" "${target}" "$*" >> %q
-export PATH="${FAKE_REMOTE_BIN}:${PATH}"
-command_joined="$*"
-if [[ "${command_joined}" == *"summary_path_prepare_status=pass"* ]]; then
-  command_string="${command_joined}"
-  summary_prefix="/var/tmp/execution-substrate-remote-alpha"
-  mapped_command="${command_string//${summary_prefix}/${FAKE_REMOTE_ROOT}${summary_prefix}}"
-  exec /bin/bash -c "${mapped_command}"
-fi
-if [[ "${command_joined}" == *"config_readability_prepare_status=pass"* ]]; then
-  command_string="${command_joined}"
-  config_prefix="/etc/execution-substrate"
-  mapped_command="${command_string//${config_prefix}/${FAKE_REMOTE_ROOT}${config_prefix}}"
-  exec /bin/bash -c "${mapped_command}"
-fi
-if [[ "${command_joined}" == *"spire_bundle_read_prepare_status=pass"* ]]; then
-  command_string="${command_joined}"
-  spire_prefix="/run/spire"
-  mapped_command="${command_string//${spire_prefix}/${FAKE_REMOTE_ROOT}${spire_prefix}}"
-  exec /bin/bash -c "${mapped_command}"
-fi
-if [[ "${1:-}" == "/bin/bash" && "${2:-}" == "-s" ]]; then
-  shift 2
-  if [[ "${1:-}" == "--" ]]; then
-    shift
-  fi
-  mapped_args=()
-  for arg in "$@"; do
-    if [[ "${arg}" == /* ]]; then
-      mapped_args+=("${FAKE_REMOTE_ROOT}${arg}")
-    else
-      mapped_args+=("${arg}")
-    fi
-  done
-  payload="$(mktemp)"
-  cat >"${payload}"
-  set +e
-  /bin/bash "${payload}" "${mapped_args[@]}"
-  status=$?
-  set -e
-  rm -f -- "${payload}"
-  exit "${status}"
-fi
-if [[ "$#" -eq 1 && "${1:-}" == exec\ /bin/bash\ -c* ]]; then
-  command_string="${1}"
-  bootstrap_prefix="/tmp/execution-substrate-remote-alpha-vault-workload-auth-bootstrap"
-  mapped_command="${command_string//${bootstrap_prefix}/${FAKE_REMOTE_ROOT}${bootstrap_prefix}}"
-  exec /bin/bash -c "${mapped_command}"
-fi
-echo "unexpected fake ssh invocation: $*" >&2
-exit 64
-`, h.sshLogPath))
-
-	writeExecutable(t, h.localBin, "scp", fmt.Sprintf(`#!/usr/bin/env bash
-set -euo pipefail
-if [[ "$#" -ne 2 ]]; then
-  echo "unexpected fake scp args: $*" >&2
-  exit 64
-fi
-src=$1
-dest=$2
-printf '%%s\t%%s\n' "${src}" "${dest}" >> %q
-if [[ "${src}" == *:* || "${dest}" != *:* ]]; then
-  echo "fake scp supports one local-to-remote upload" >&2
-  exit 64
-fi
-remote_path="${dest#*:}"
-mapped_dest="${FAKE_REMOTE_ROOT}${remote_path}"
-mkdir -p -- "$(dirname "${mapped_dest}")"
-if [[ "${src}" == */scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh ]]; then
-  cat >"${mapped_dest}" <<'REMOTE_ALPHA_FAKE_BOOTSTRAP_INTERNAL'
-# fake internal bootstrap helper staged for layout verification
-REMOTE_ALPHA_FAKE_BOOTSTRAP_INTERNAL
-elif [[ "$(basename "${src}")" == "remote_alpha_vault_workload_auth_bootstrap.sh" ]]; then
-  cat >"${mapped_dest}" <<'REMOTE_ALPHA_FAKE_BOOTSTRAP_PUBLIC'
-#!/usr/bin/env bash
-set -euo pipefail
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-internal="${script_dir}/internal/remote_alpha_vault_workload_auth_bootstrap.sh"
-if [[ ! -f "${internal}" ]]; then
-  echo "missing internal helper: ${internal}" >&2
-  exit 65
-fi
-printf 'public_args=%%s\n' "$*" >> %q
-printf 'internal=%%s\n' "${internal}" >> %q
-printf 'Remote Alpha Vault workload-auth bootstrap helper finished.\n'
-printf 'Remote summary path: /var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json\n'
-printf 'Workload-auth check, reset/unseal, IM refresh, support-bundle collection, CP proof, and runtime identity generation were not run.\n'
-printf 'Non-claims: not workload-auth success, not ES Vault token brokerage.\n'
-REMOTE_ALPHA_FAKE_BOOTSTRAP_PUBLIC
-else
-  echo "unexpected fake scp source: ${src}" >&2
-  exit 64
-fi
-chmod 0700 "${mapped_dest}"
-`, h.scpLogPath, h.helperLog, h.helperLog))
-
-	writeExecutable(t, h.remoteBin, "rm", fmt.Sprintf(`#!/usr/bin/env bash
-set -euo pipefail
-printf '%%s\n' "$*" >> %q
-exec /bin/rm "$@"
-	`, h.rmLogPath))
-
-	writeExecutable(t, h.remoteBin, "setfacl", `#!/usr/bin/env bash
-set -euo pipefail
-exit 0
-`)
-
-	writeExecutable(t, h.remoteBin, "systemctl", `#!/usr/bin/env bash
-set -euo pipefail
-if [[ "$#" -eq 3 && "${1:-}" == "is-active" && "${2:-}" == "--quiet" && "${3:-}" == "spire-server" ]]; then
-  exit "${REMOTE_ALPHA_FAKE_SYSTEMCTL_SPIRE_ACTIVE_STATUS:-0}"
-fi
-echo "unexpected fake systemctl args: $*" >&2
-exit 64
-`)
-
-	writeExecutable(t, h.remoteBin, "spire-server", fmt.Sprintf(`#!/usr/bin/env bash
-set -euo pipefail
-printf 'args=%%s\n' "$*" >> %q
-if [[ "$#" -ne 6 || "${1:-}" != "bundle" || "${2:-}" != "show" || "${3:-}" != "-format" || "${4:-}" != "spiffe" || "${5:-}" != "-socketPath" ]]; then
-  echo "unexpected fake spire-server args: $*" >&2
-  exit 64
-fi
-socket_path="${6:-}"
-if [[ "${REMOTE_ALPHA_FAKE_SPIRE_SERVER_FORCE_FAIL:-false}" == "true" ]]; then
-  echo "raw fake SPIRE stderr must not print" >&2
-  exit 17
-fi
-if [[ ! -S "${socket_path}" || ! -r "${socket_path}" || ! -w "${socket_path}" ]]; then
-  exit 13
-fi
-cat <<'JSON'
-{"keys":[{"kty":"RSA","use":"jwt-svid","n":"FAKE-SPIRE-BUNDLE-MATERIAL-MUST-NOT-PRINT","e":"AQAB"}]}
-JSON
-`, h.spireLog))
-
-	writeExecutable(t, h.remoteBin, "sudo", fmt.Sprintf(`#!/usr/bin/env bash
-set -euo pipefail
-printf '%%s\n' "$*" >> %q
-cmd="${1:-}"
-shift || true
-if [[ "${cmd}" == "-n" ]]; then
-  cmd="${1:-}"
-  shift || true
-fi
-case "${cmd}" in
-  -v)
-    ;;
-  install)
-    mode=""
-    dir=""
-    while [[ "$#" -gt 0 ]]; do
-      case "$1" in
-        -d)
-          shift
-          ;;
-        -m)
-          mode="$2"
-          shift 2
-          ;;
-        -o|-g)
-          shift 2
-          ;;
-        --)
-          shift
-          dir="$1"
-          shift
-          ;;
-        -*)
-          echo "unexpected fake sudo install arg: $1" >&2
-          exit 64
-          ;;
-        *)
-          dir="$1"
-          shift
-          ;;
-      esac
-    done
-    if [[ -z "${dir}" ]]; then
-      echo "fake sudo install missing directory" >&2
-      exit 64
-    fi
-    mkdir -p -- "${dir}"
-    if [[ -n "${mode}" ]]; then
-      chmod "${mode}" "${dir}"
-    fi
-    ;;
-  chown)
-    while [[ "$#" -gt 0 && "${1:-}" != "--" ]]; do
-      shift
-    done
-    if [[ "${1:-}" == "--" ]]; then
-      shift
-    fi
-    ;;
-	  chmod)
-	    mode="${1:-}"
-	    shift || true
-	    if [[ "${1:-}" == "--" ]]; then
-	      shift
-	    fi
-	    exec /bin/chmod "${mode}" "$@"
-	    ;;
-	  test)
-	    predicate="${1:-}"
-	    path="${2:-}"
-	    restore_path=""
-	    restore_mode=""
-	    if [[ -n "${FAKE_REMOTE_ROOT:-}" && "${path}" == "${FAKE_REMOTE_ROOT}/run/spire/server/"* ]]; then
-	      server_dir="${FAKE_REMOTE_ROOT}/run/spire/server"
-	      if [[ -d "${server_dir}" && ! -x "${server_dir}" ]]; then
-	        restore_path="${server_dir}"
-	        restore_mode="$(stat -c '%%a' "${server_dir}" 2>/dev/null || stat -f '%%Lp' "${server_dir}")"
-	        /bin/chmod u+x "${server_dir}"
-	      fi
-	    fi
-	    set +e
-	    /bin/test "${predicate}" "${path}"
-	    status=$?
-	    set -e
-	    if [[ -n "${restore_path}" ]]; then
-	      /bin/chmod "${restore_mode}" "${restore_path}"
-	    fi
-	    exit "${status}"
-	    ;;
-	  setfacl)
-	    acl_spec=""
-	    path=""
-	    while [[ "$#" -gt 0 ]]; do
-	      case "$1" in
-	        -m)
-	          acl_spec="$2"
-	          shift 2
-	          ;;
-	        --)
-	          shift
-	          path="$1"
-	          shift
-	          ;;
-	        -*)
-	          echo "unexpected fake sudo setfacl arg: $1" >&2
-	          exit 64
-	          ;;
-	        *)
-	          path="$1"
-	          shift
-	          ;;
-	      esac
-	    done
-	    if [[ -z "${path}" ]]; then
-	      echo "fake sudo setfacl missing path" >&2
-	      exit 64
-	    fi
-	    case "${acl_spec}" in
-	      u:*:--x)
-	        /bin/chmod u+x "${path}"
-	        ;;
-	      u:*:r--)
-	        /bin/chmod u+r "${path}"
-	        ;;
-	      u:*:rw-)
-	        /bin/chmod u+rw "${path}"
-	        ;;
-	      *)
-	        echo "unexpected fake sudo setfacl acl: ${acl_spec}" >&2
-	        exit 64
-	        ;;
-	    esac
-	    ;;
-	  *)
-	    echo "unexpected fake sudo command: ${cmd}" >&2
-	    exit 64
-    ;;
-esac
-`, h.sudoLogPath))
-
-	return h
-}
-
-func (h *fakeRemoteAlphaWorkloadAuthBootstrapHarness) env() []string {
-	return envWithPath(h.localBin,
-		"FAKE_REMOTE_BIN="+h.remoteBin,
-		"FAKE_REMOTE_ROOT="+h.remoteRoot,
-	)
-}
-
-func createFakeBootstrapSpireSocket(t *testing.T, h *fakeRemoteAlphaWorkloadAuthBootstrapHarness, mode os.FileMode) string {
-	t.Helper()
-	socketPath := filepath.Join(h.remoteRoot, "run", "spire", "server", "private", "api.sock")
-	if err := os.MkdirAll(filepath.Dir(socketPath), 0o755); err != nil {
-		t.Fatalf("mkdir fake SPIRE socket parent: %v", err)
-	}
-	listener, err := net.Listen("unix", socketPath)
-	if err != nil {
-		t.Fatalf("listen on fake SPIRE socket: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = listener.Close()
-		_ = os.Remove(socketPath)
-	})
-	if err := os.Chmod(socketPath, mode); err != nil {
-		t.Fatalf("chmod fake SPIRE socket: %v", err)
-	}
-	return socketPath
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapNoTTYFailsBeforeStaging(t *testing.T) {
-	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-	output, err := runRemoteAlphaOperatorWithEnv(h.env(),
-		"recovery-session", "vault-workload-auth-bootstrap",
-		"--ssh-target", "ds@m75q-test",
-		"--execute-bootstrap",
-		"--interactive-tty",
-	)
-	if err == nil {
-		t.Fatalf("expected no-TTY failure before workload-auth bootstrap staging, got success:\n%s", output)
-	}
-	assertContainsAll(t, "vault-workload-auth-bootstrap no tty refusal", output,
-		"requires visible local terminal",
-		"no staging or SSH occurred",
-		"No recovery-session live helper or IM execution occurred.",
-	)
-	if _, err := os.Stat(h.sshLogPath); !os.IsNotExist(err) {
-		t.Fatalf("ssh should not run when workload-auth bootstrap local TTY guard fails: %v", err)
-	}
-	if _, err := os.Stat(h.scpLogPath); !os.IsNotExist(err) {
-		t.Fatalf("scp should not run when workload-auth bootstrap local TTY guard fails: %v", err)
-	}
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSummaryPathUsesBoundedRemoteCommand(t *testing.T) {
-	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-	before := snapshotPathExistence(t, remoteAlphaOperatorRouteArtifactPaths(filepath.Join(".out", "remote-alpha-m75q", "vault-workload-auth-bootstrap-summary.json"))...)
-
-	summaryParent := filepath.Join(h.remoteRoot, "var", "tmp", "execution-substrate-remote-alpha")
-	if err := os.MkdirAll(summaryParent, 0o755); err != nil {
-		t.Fatalf("mkdir summary parent: %v", err)
-	}
-	if err := os.Chmod(summaryParent, 0o555); err != nil {
-		t.Fatalf("chmod summary parent: %v", err)
-	}
-
-	output, err := runRemoteAlphaOperatorWithPTY(t, h.env(),
-		"recovery-session", "vault-workload-auth-bootstrap",
-		"--ssh-target", "ds@m75q-test",
-		"--prepare-summary-path",
-		"--interactive-tty",
-	)
-	if err != nil {
-		t.Fatalf("Mac-side fake workload-auth bootstrap prepare route failed: %v\noutput=%s\nssh=%s\nsudo=%s\nscp=%s\nhelper=%s\nrm=%s",
-			err, output, readIfExists(h.sshLogPath), readIfExists(h.sudoLogPath), readIfExists(h.scpLogPath), readIfExists(h.helperLog), readIfExists(h.rmLogPath))
-	}
-
-	assertContainsAll(t, "Mac-side fake workload-auth bootstrap prepare output", output,
-		"Preparing Remote Alpha Vault workload-auth bootstrap summary path through an explicit interactive SSH TTY.",
-		"OS/filesystem preparation only",
-		"may request only an OS sudo password",
-		"summary_path_prepare_status=pass",
-		"summary_parent_policy=owner_writable_0750_when_sudo_needed",
-		"summary_file_policy=existing_regular_file_owner_writable_0600_when_sudo_needed",
-		"final_summary_created=false",
-		"vault_run=false",
-		"workload_auth_check_run=false",
-		"reset_unseal_im_support_bundle_cp_runtime_identity_run=false",
-	)
-	assertContainsNone(t, "Mac-side fake workload-auth bootstrap prepare output forbidden surfaces", output,
-		"Running Mac-side Vault workload-auth bootstrap through an explicit interactive SSH TTY.",
-		"Remote Alpha Vault workload-auth bootstrap helper finished.",
-		"root-token-for-fake-bootstrap",
-		"proof-value-for-fake-bootstrap",
-		"remote-alpha-live-refresh",
-		"remote-alpha-live-support-bundle",
-		"cp-proof",
-		"runtime identity generation was run",
-	)
-
-	sshLog := mustRead(t, h.sshLogPath)
-	if got := strings.Count(sshLog, "tty=true"); got != 1 {
-		t.Fatalf("expected exactly one interactive ssh -tt invocation for prepare, got %d log=%q", got, sshLog)
-	}
-	assertContainsAll(t, "fake workload-auth bootstrap prepare ssh log", sshLog,
-		"tty=true target=ds@m75q-test",
-		"/bin/bash -c",
-		"vault-workload-auth-bootstrap-summary.json",
-	)
-	assertContainsNone(t, "fake workload-auth bootstrap prepare ssh log forbidden capture", sshLog,
-		"/bin/bash -s -- /var/tmp/execution-substrate-remote-alpha",
-		"exec /bin/bash -c",
-		"execution-substrate-remote-alpha-vault-workload-auth-bootstrap",
-		" tee ",
-		"script ",
-		"transcript",
-		"remote-alpha-live-refresh",
-		"remote-alpha-live-support-bundle",
-		"cp-proof",
-		".out",
-	)
-
-	sudoLog := mustRead(t, h.sudoLogPath)
-	assertContainsAll(t, "fake workload-auth bootstrap prepare sudo log", sudoLog,
-		"-v -p Remote Alpha OS sudo password for summary path preparation: ",
-		"-n chown -h",
-		"execution-substrate-remote-alpha",
-	)
-	assertContainsNone(t, "fake workload-auth bootstrap prepare sudo log forbidden surfaces", sudoLog,
-		"install -d",
-		"vault",
-		"remote_alpha_vault_workload_auth_bootstrap.sh",
-		"remote_alpha_vault_workload_auth_check.sh",
-		"remote_alpha_reset_disposable_vault.sh",
-		"tee ",
-		"script ",
-	)
-	if _, err := os.Stat(h.scpLogPath); !os.IsNotExist(err) {
-		t.Fatalf("scp should not run for prepare-summary-path-only route: %v log=%s", err, readIfExists(h.scpLogPath))
-	}
-	if _, err := os.Stat(h.helperLog); !os.IsNotExist(err) {
-		t.Fatalf("bootstrap helper should not run for prepare-summary-path-only route: %v log=%s", err, readIfExists(h.helperLog))
-	}
-	rmLog := readIfExists(h.rmLogPath)
-	assertContainsAll(t, "fake workload-auth bootstrap prepare rm log", rmLog,
-		".vault-workload-auth-bootstrap-summary.prepare.",
-	)
-	assertContainsNone(t, "fake workload-auth bootstrap prepare rm log forbidden staging cleanup", rmLog,
-		"execution-substrate-remote-alpha-vault-workload-auth-bootstrap",
-		"remote_alpha_vault_workload_auth_bootstrap.sh",
-	)
-	if _, err := os.Stat(filepath.Join(summaryParent, "vault-workload-auth-bootstrap-summary.json")); !os.IsNotExist(err) {
-		t.Fatalf("prepare-summary-path-only route should not create final summary: %v", err)
-	}
-	matches, err := filepath.Glob(filepath.Join(summaryParent, ".vault-workload-auth-bootstrap-summary.prepare.*"))
-	if err != nil {
-		t.Fatalf("glob prepare temp: %v", err)
-	}
-	if len(matches) != 0 {
-		t.Fatalf("prepare-summary-path-only route left temp summary probes: %v", matches)
-	}
-	assertNoNewPaths(t, "Mac-side fake workload-auth bootstrap prepare route", before)
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareConfigReadabilityUsesBoundedRemoteCommand(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("fake unreadable config preparation requires a non-root test process")
-	}
-
-	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-	before := snapshotPathExistence(t, remoteAlphaOperatorRouteArtifactPaths(filepath.Join(".out", "remote-alpha-m75q", "vault-workload-auth-bootstrap-summary.json"))...)
-
-	configPath := filepath.Join(h.remoteRoot, "etc", "execution-substrate", "vault", "workload-zone-vault-config.json")
-	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
-		t.Fatalf("mkdir config parent: %v", err)
-	}
-	const configContentSentinel = "config-content-sentinel"
-	if err := os.WriteFile(configPath, []byte(`{"vault_config":{"address":"https://example.invalid","note":"`+configContentSentinel+`"}}`), 0o600); err != nil {
-		t.Fatalf("write config fixture: %v", err)
-	}
-	if err := os.Chmod(configPath, 0o000); err != nil {
-		t.Fatalf("chmod unreadable config fixture: %v", err)
-	}
-	if err := os.Chmod(filepath.Dir(configPath), 0o600); err != nil {
-		t.Fatalf("chmod config parent fixture: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.Chmod(filepath.Dir(configPath), 0o700)
-		_ = os.Chmod(configPath, 0o600)
-	})
-
-	output, err := runRemoteAlphaOperatorWithPTY(t, h.env(),
-		"recovery-session", "vault-workload-auth-bootstrap",
-		"--ssh-target", "ds@m75q-test",
-		"--prepare-config-readability",
-		"--interactive-tty",
-	)
-	if err != nil {
-		t.Fatalf("Mac-side fake workload-auth bootstrap config prepare route failed: %v\noutput=%s\nssh=%s\nsudo=%s\nscp=%s\nhelper=%s\nrm=%s",
-			err, output, readIfExists(h.sshLogPath), readIfExists(h.sudoLogPath), readIfExists(h.scpLogPath), readIfExists(h.helperLog), readIfExists(h.rmLogPath))
-	}
-
-	assertContainsAll(t, "Mac-side fake workload-auth bootstrap config prepare output", output,
-		"Preparing Remote Alpha Vault workload-auth bootstrap config readability through an explicit interactive SSH TTY.",
-		"OS/filesystem preparation only",
-		"may request only an OS sudo password",
-		"fixed-path user ACLs",
-		"config_readability_prepare_status=pass",
-		"workload-zone-vault-config.json",
-		"config_readability_policy=fixed_path_user_acl_when_needed",
-		"config_acl_applied=true",
-		"config_contents_printed=false",
-		"vault_run=false",
-		"workload_auth_check_run=false",
-		"reset_unseal_im_support_bundle_cp_runtime_identity_run=false",
-	)
-	assertContainsNone(t, "Mac-side fake workload-auth bootstrap config prepare output forbidden surfaces", output,
-		configContentSentinel,
-		"Running Mac-side Vault workload-auth bootstrap through an explicit interactive SSH TTY.",
-		"Remote Alpha Vault workload-auth bootstrap helper finished.",
-		"root-token-for-fake-bootstrap",
-		"proof-value-for-fake-bootstrap",
-		"remote-alpha-live-refresh",
-		"remote-alpha-live-support-bundle",
-		"cp-proof",
-		"runtime identity generation was run",
-	)
-
-	sshLog := mustRead(t, h.sshLogPath)
-	if got := strings.Count(sshLog, "tty=true"); got != 1 {
-		t.Fatalf("expected exactly one interactive ssh -tt invocation for config prepare, got %d log=%q", got, sshLog)
-	}
-	assertContainsAll(t, "fake workload-auth bootstrap config prepare ssh log", sshLog,
-		"tty=true target=ds@m75q-test",
-		"/bin/bash -c",
-		"workload-zone-vault-config.json",
-	)
-	assertContainsNone(t, "fake workload-auth bootstrap config prepare ssh log forbidden capture", sshLog,
-		configContentSentinel,
-		"/bin/bash -s -- /var/tmp/execution-substrate-remote-alpha",
-		"exec /bin/bash -c",
-		"execution-substrate-remote-alpha-vault-workload-auth-bootstrap",
-		" tee ",
-		"script ",
-		"transcript",
-		".out",
-	)
-
-	sudoLog := mustRead(t, h.sudoLogPath)
-	assertContainsAll(t, "fake workload-auth bootstrap config prepare sudo log", sudoLog,
-		"-v -p Remote Alpha OS sudo password for config readability preparation: ",
-		"-n setfacl -m u:",
-		":--x --",
-		":r-- --",
-		"workload-zone-vault-config.json",
-	)
-	assertContainsNone(t, "fake workload-auth bootstrap config prepare sudo log forbidden surfaces", sudoLog,
-		configContentSentinel,
-		"remote_alpha_vault_workload_auth_bootstrap.sh",
-		"remote_alpha_vault_workload_auth_check.sh",
-		"remote_alpha_reset_disposable_vault.sh",
-		"chmod 777",
-		"chown",
-		"tee ",
-		"script ",
-	)
-	if _, err := os.Stat(h.scpLogPath); !os.IsNotExist(err) {
-		t.Fatalf("scp should not run for prepare-config-readability-only route: %v log=%s", err, readIfExists(h.scpLogPath))
-	}
-	if _, err := os.Stat(h.helperLog); !os.IsNotExist(err) {
-		t.Fatalf("bootstrap helper should not run for prepare-config-readability-only route: %v log=%s", err, readIfExists(h.helperLog))
-	}
-	if rmLog := readIfExists(h.rmLogPath); rmLog != "" && rmLog != "<missing>" {
-		t.Fatalf("prepare-config-readability-only route should not delete summaries or staging paths: %s", rmLog)
-	}
-	assertNoNewPaths(t, "Mac-side fake workload-auth bootstrap config prepare route", before)
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpireBundleReadUsesBoundedRemoteCommand(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("fake SPIRE socket ACL preparation requires a non-root test process")
-	}
-
-	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-	before := snapshotPathExistence(t, remoteAlphaOperatorRouteArtifactPaths(filepath.Join(".out", "remote-alpha-m75q", "vault-workload-auth-bootstrap-summary.json"))...)
-
-	socketPath := createFakeBootstrapSpireSocket(t, h, 0o000)
-	if err := os.Chmod(filepath.Dir(socketPath), 0o700); err != nil {
-		t.Fatalf("chmod fake SPIRE socket parent: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.Chmod(filepath.Dir(socketPath), 0o700)
-		_ = os.Chmod(socketPath, 0o600)
-	})
-
-	output, err := runRemoteAlphaOperatorWithPTY(t, h.env(),
-		"recovery-session", "vault-workload-auth-bootstrap",
-		"--ssh-target", "ds@m75q-test",
-		"--prepare-spire-bundle-read",
-		"--interactive-tty",
-	)
-	if err != nil {
-		t.Fatalf("Mac-side fake workload-auth bootstrap SPIRE prepare route failed: %v\noutput=%s\nssh=%s\nsudo=%s\nspire=%s\nscp=%s\nhelper=%s\nrm=%s",
-			err, output, readIfExists(h.sshLogPath), readIfExists(h.sudoLogPath), readIfExists(h.spireLog), readIfExists(h.scpLogPath), readIfExists(h.helperLog), readIfExists(h.rmLogPath))
-	}
-
-	assertContainsAll(t, "Mac-side fake workload-auth bootstrap SPIRE prepare output", output,
-		"Preparing Remote Alpha Vault workload-auth bootstrap SPIRE bundle-read access through an explicit interactive SSH TTY.",
-		"OS/filesystem/capability preparation only",
-		"may request only an OS sudo password",
-		"fixed-path user ACLs",
-		"spire_bundle_read_prepare_status=pass",
-		"api.sock",
-		"spire_bundle_read_policy=fixed_path_user_acl_when_needed",
-		"spire_socket_access_classification=spire_socket_present_needs_acl",
-		"spire_socket_acl_applied=true",
-		"bundle_output_discarded=true",
-		"bundle_contents_printed=false",
-		"vault_run=false",
-		"workload_auth_check_run=false",
-		"reset_unseal_im_support_bundle_cp_runtime_identity_run=false",
-	)
-	assertContainsNone(t, "Mac-side fake workload-auth bootstrap SPIRE prepare output forbidden surfaces", output,
-		"FAKE-SPIRE-BUNDLE-MATERIAL-MUST-NOT-PRINT",
-		"Running Mac-side Vault workload-auth bootstrap through an explicit interactive SSH TTY.",
-		"Remote Alpha Vault workload-auth bootstrap helper finished.",
-		"root-token-for-fake-bootstrap",
-		"proof-value-for-fake-bootstrap",
-		"remote-alpha-live-refresh",
-		"remote-alpha-live-support-bundle",
-		"cp-proof",
-		"runtime identity generation was run",
-	)
-
-	sshLog := mustRead(t, h.sshLogPath)
-	if got := strings.Count(sshLog, "tty=true"); got != 1 {
-		t.Fatalf("expected exactly one interactive ssh -tt invocation for SPIRE prepare, got %d log=%q", got, sshLog)
-	}
-	assertContainsAll(t, "fake workload-auth bootstrap SPIRE prepare ssh log", sshLog,
-		"tty=true target=ds@m75q-test",
-		"/bin/bash -c",
-		"/run/spire/server/private/api.sock",
-		"spire_bundle_read_prepare_status=pass",
-	)
-	assertContainsNone(t, "fake workload-auth bootstrap SPIRE prepare ssh log forbidden capture", sshLog,
-		"FAKE-SPIRE-BUNDLE-MATERIAL-MUST-NOT-PRINT",
-		"/bin/bash -s -- /var/tmp/execution-substrate-remote-alpha",
-		"exec /bin/bash -c",
-		"execution-substrate-remote-alpha-vault-workload-auth-bootstrap",
-		" tee ",
-		"script ",
-		"transcript",
-		".out",
-	)
-
-	sudoLog := mustRead(t, h.sudoLogPath)
-	assertContainsAll(t, "fake workload-auth bootstrap SPIRE prepare sudo log", sudoLog,
-		"-v -p Remote Alpha OS sudo password for SPIRE bundle-read preparation: ",
-		"-n setfacl -m u:",
-		":rw- --",
-		"api.sock",
-	)
-	assertContainsNone(t, "fake workload-auth bootstrap SPIRE prepare sudo log forbidden surfaces", sudoLog,
-		"FAKE-SPIRE-BUNDLE-MATERIAL-MUST-NOT-PRINT",
-		"remote_alpha_vault_workload_auth_bootstrap.sh",
-		"remote_alpha_vault_workload_auth_check.sh",
-		"remote_alpha_reset_disposable_vault.sh",
-		"chmod 777",
-		"chown",
-		"tee ",
-		"script ",
-	)
-	spireLog := mustRead(t, h.spireLog)
-	assertContainsAll(t, "fake workload-auth bootstrap SPIRE command log", spireLog,
-		"bundle show -format spiffe -socketPath",
-		"api.sock",
-	)
-	if _, err := os.Stat(h.scpLogPath); !os.IsNotExist(err) {
-		t.Fatalf("scp should not run for prepare-spire-bundle-read-only route: %v log=%s", err, readIfExists(h.scpLogPath))
-	}
-	if _, err := os.Stat(h.helperLog); !os.IsNotExist(err) {
-		t.Fatalf("bootstrap helper should not run for prepare-spire-bundle-read-only route: %v log=%s", err, readIfExists(h.helperLog))
-	}
-	if rmLog := readIfExists(h.rmLogPath); rmLog != "" && rmLog != "<missing>" {
-		t.Fatalf("prepare-spire-bundle-read-only route should not delete summaries or staging paths: %s", rmLog)
-	}
-	assertNoNewPaths(t, "Mac-side fake workload-auth bootstrap SPIRE prepare route", before)
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpireBundleReadClassifiesTraversalAmbiguityWithSudoVisibleInspection(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("fake no-sudo traversal ambiguity requires a non-root test process")
-	}
-
-	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-	socketPath := createFakeBootstrapSpireSocket(t, h, 0o600)
-	spireServerDir := filepath.Dir(filepath.Dir(socketPath))
-	if err := os.Chmod(spireServerDir, 0o000); err != nil {
-		t.Fatalf("chmod fake SPIRE server dir: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.Chmod(spireServerDir, 0o700)
-		_ = os.Chmod(socketPath, 0o600)
-	})
-
-	output, err := runRemoteAlphaOperatorWithPTY(t, h.env(),
-		"recovery-session", "vault-workload-auth-bootstrap",
-		"--ssh-target", "ds@m75q-test",
-		"--prepare-spire-bundle-read",
-		"--interactive-tty",
-	)
-	if err != nil {
-		t.Fatalf("expected sudo-visible SPIRE path inspection to disambiguate traversal denial: %v\noutput=%s\nsudo=%s\nspire=%s",
-			err, output, readIfExists(h.sudoLogPath), readIfExists(h.spireLog))
-	}
-
-	assertContainsAll(t, "SPIRE traversal ambiguity prepare output", output,
-		"spire_bundle_read_prepare_status=pass",
-		"spire_socket_access_classification=spire_socket_present_needs_acl",
-		"spire_socket_acl_applied=true",
-		"bundle_contents_printed=false",
-		"vault_run=false",
-		"workload_auth_check_run=false",
-		"reset_unseal_im_support_bundle_cp_runtime_identity_run=false",
-	)
-	assertContainsNone(t, "SPIRE traversal ambiguity output forbidden classifications", output,
-		"spire_socket_parent_missing",
-		"FAKE-SPIRE-BUNDLE-MATERIAL-MUST-NOT-PRINT",
-		"raw fake SPIRE stderr",
-	)
-
-	sudoLog := mustRead(t, h.sudoLogPath)
-	assertContainsAll(t, "SPIRE traversal ambiguity sudo log", sudoLog,
-		"-n test -d",
-		"-n test -S",
-		"-n setfacl -m u:",
-		":--x --",
-		"run/spire/server",
-	)
-	assertContainsNone(t, "SPIRE traversal ambiguity sudo log forbidden broad changes", sudoLog,
-		"chmod 777",
-		"chown",
-		" o:",
-		"g:",
-		"workload-zone-vault-config.json",
-		"remote_alpha_vault_workload_auth_bootstrap.sh",
-	)
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpireBundleReadFailsForTrueMissingParentUnderSudoVisibleInspection(t *testing.T) {
-	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-	spireServerDir := filepath.Join(h.remoteRoot, "run", "spire", "server")
-	if err := os.MkdirAll(spireServerDir, 0o755); err != nil {
-		t.Fatalf("mkdir fake SPIRE server dir: %v", err)
-	}
-
-	output, err := runRemoteAlphaOperatorWithPTY(t, h.env(),
-		"recovery-session", "vault-workload-auth-bootstrap",
-		"--ssh-target", "ds@m75q-test",
-		"--prepare-spire-bundle-read",
-		"--interactive-tty",
-	)
-	if err == nil {
-		t.Fatalf("expected missing SPIRE socket parent failure:\n%s", output)
-	}
-
-	assertContainsAll(t, "missing SPIRE parent prepare output", output,
-		"spire_bundle_read_prepare_status=fail",
-		"error_classification=spire_socket_parent_missing",
-		"spire_server_socket_path=",
-		"bundle_contents_printed=false",
-		"vault_run=false",
-		"workload_auth_check_run=false",
-		"reset_unseal_im_support_bundle_cp_runtime_identity_run=false",
-	)
-	assertContainsNone(t, "missing SPIRE parent output forbidden", output,
-		"FAKE-SPIRE-BUNDLE-MATERIAL-MUST-NOT-PRINT",
-		"Remote Alpha Vault workload-auth bootstrap helper finished.",
-	)
-	if _, statErr := os.Stat(filepath.Join(spireServerDir, "private")); !os.IsNotExist(statErr) {
-		t.Fatalf("SPIRE prep must not create missing parent, stat err=%v", statErr)
-	}
-	sudoLog := mustRead(t, h.sudoLogPath)
-	assertContainsNone(t, "missing SPIRE parent sudo log forbidden ACL", sudoLog,
-		"setfacl",
-		"chmod 777",
-		"chown",
-	)
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpireBundleReadFailsForTrueMissingSocketUnderSudoVisibleInspection(t *testing.T) {
-	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-	spireParent := filepath.Join(h.remoteRoot, "run", "spire", "server", "private")
-	if err := os.MkdirAll(spireParent, 0o755); err != nil {
-		t.Fatalf("mkdir fake SPIRE socket parent: %v", err)
-	}
-
-	output, err := runRemoteAlphaOperatorWithPTY(t, h.env(),
-		"recovery-session", "vault-workload-auth-bootstrap",
-		"--ssh-target", "ds@m75q-test",
-		"--prepare-spire-bundle-read",
-		"--interactive-tty",
-	)
-	if err == nil {
-		t.Fatalf("expected missing SPIRE socket failure:\n%s", output)
-	}
-
-	assertContainsAll(t, "missing SPIRE socket prepare output", output,
-		"spire_bundle_read_prepare_status=fail",
-		"error_classification=spire_socket_missing",
-		"bundle_contents_printed=false",
-		"vault_run=false",
-		"workload_auth_check_run=false",
-		"reset_unseal_im_support_bundle_cp_runtime_identity_run=false",
-	)
-	if _, statErr := os.Stat(filepath.Join(spireParent, "api.sock")); !os.IsNotExist(statErr) {
-		t.Fatalf("SPIRE prep must not create missing socket, stat err=%v", statErr)
-	}
-	sudoLog := mustRead(t, h.sudoLogPath)
-	assertContainsNone(t, "missing SPIRE socket sudo log forbidden ACL", sudoLog,
-		"setfacl",
-		"chmod 777",
-		"chown",
-	)
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpireBundleReadFailsForWrongSocketType(t *testing.T) {
-	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-	socketPath := filepath.Join(h.remoteRoot, "run", "spire", "server", "private", "api.sock")
-	if err := os.MkdirAll(filepath.Dir(socketPath), 0o755); err != nil {
-		t.Fatalf("mkdir fake SPIRE socket parent: %v", err)
-	}
-	if err := os.WriteFile(socketPath, []byte("not a socket"), 0o600); err != nil {
-		t.Fatalf("write wrong-type SPIRE path fixture: %v", err)
-	}
-
-	output, err := runRemoteAlphaOperatorWithPTY(t, h.env(),
-		"recovery-session", "vault-workload-auth-bootstrap",
-		"--ssh-target", "ds@m75q-test",
-		"--prepare-spire-bundle-read",
-		"--interactive-tty",
-	)
-	if err == nil {
-		t.Fatalf("expected wrong-type SPIRE socket failure:\n%s", output)
-	}
-
-	assertContainsAll(t, "wrong-type SPIRE socket prepare output", output,
-		"spire_bundle_read_prepare_status=fail",
-		"error_classification=spire_socket_not_socket",
-		"bundle_contents_printed=false",
-		"vault_run=false",
-		"workload_auth_check_run=false",
-		"reset_unseal_im_support_bundle_cp_runtime_identity_run=false",
-	)
-	sudoLog := mustRead(t, h.sudoLogPath)
-	assertContainsNone(t, "wrong-type SPIRE socket sudo log forbidden ACL", sudoLog,
-		"setfacl",
-		"chmod 777",
-		"chown",
-	)
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpireBundleReadClassifiesInactiveServerBeforeAcl(t *testing.T) {
-	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-
-	output, err := runRemoteAlphaOperatorWithPTY(t, append(h.env(), "REMOTE_ALPHA_FAKE_SYSTEMCTL_SPIRE_ACTIVE_STATUS=3"),
-		"recovery-session", "vault-workload-auth-bootstrap",
-		"--ssh-target", "ds@m75q-test",
-		"--prepare-spire-bundle-read",
-		"--interactive-tty",
-	)
-	if err == nil {
-		t.Fatalf("expected inactive SPIRE server failure:\n%s", output)
-	}
-
-	assertContainsAll(t, "inactive SPIRE server prepare output", output,
-		"spire_bundle_read_prepare_status=fail",
-		"error_classification=spire_server_inactive_or_unknown",
-		"bundle_contents_printed=false",
-		"vault_run=false",
-		"workload_auth_check_run=false",
-		"reset_unseal_im_support_bundle_cp_runtime_identity_run=false",
-	)
-	sudoLog := readIfExists(h.sudoLogPath)
-	assertContainsNone(t, "inactive SPIRE server must not apply ACL", sudoLog,
-		"setfacl",
-		"chmod 777",
-		"chown",
-	)
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareSpireBundleReadClassifiesAccessibleBundleShowFailure(t *testing.T) {
-	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-	createFakeBootstrapSpireSocket(t, h, 0o600)
-
-	output, err := runRemoteAlphaOperatorWithPTY(t, append(h.env(), "REMOTE_ALPHA_FAKE_SPIRE_SERVER_FORCE_FAIL=true"),
-		"recovery-session", "vault-workload-auth-bootstrap",
-		"--ssh-target", "ds@m75q-test",
-		"--prepare-spire-bundle-read",
-		"--interactive-tty",
-	)
-	if err == nil {
-		t.Fatalf("expected SPIRE bundle show failure:\n%s", output)
-	}
-
-	assertContainsAll(t, "accessible SPIRE bundle show failure output", output,
-		"spire_bundle_read_prepare_status=fail",
-		"error_classification=spire_bundle_show_failed",
-		"spire_socket_access_classification=spire_socket_present_accessible",
-		"bundle_contents_printed=false",
-		"vault_run=false",
-		"workload_auth_check_run=false",
-		"reset_unseal_im_support_bundle_cp_runtime_identity_run=false",
-	)
-	assertContainsNone(t, "accessible SPIRE bundle show failure output forbidden raw content", output,
-		"raw fake SPIRE stderr",
-		"FAKE-SPIRE-BUNDLE-MATERIAL-MUST-NOT-PRINT",
-	)
-	sudoLog := readIfExists(h.sudoLogPath)
-	assertContainsNone(t, "accessible SPIRE bundle show failure must not apply ACL", sudoLog,
-		"setfacl",
-		"chmod 777",
-		"chown",
-	)
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareRunsBeforeHelperExecution(t *testing.T) {
-	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-	before := snapshotPathExistence(t, remoteAlphaOperatorRouteArtifactPaths(filepath.Join(".out", "remote-alpha-m75q", "vault-workload-auth-bootstrap-summary.json"))...)
-
-	summaryParent := filepath.Join(h.remoteRoot, "var", "tmp", "execution-substrate-remote-alpha")
-	if err := os.MkdirAll(summaryParent, 0o755); err != nil {
-		t.Fatalf("mkdir summary parent: %v", err)
-	}
-	if err := os.Chmod(summaryParent, 0o555); err != nil {
-		t.Fatalf("chmod summary parent: %v", err)
-	}
-	configPath := filepath.Join(h.remoteRoot, "etc", "execution-substrate", "vault", "workload-zone-vault-config.json")
-	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
-		t.Fatalf("mkdir config parent: %v", err)
-	}
-	if err := os.WriteFile(configPath, []byte(`{"vault_config":{"address":"https://example.invalid"}}`), 0o644); err != nil {
-		t.Fatalf("write config fixture: %v", err)
-	}
-	createFakeBootstrapSpireSocket(t, h, 0o600)
-
-	output, err := runRemoteAlphaOperatorWithPTY(t, h.env(),
-		"recovery-session", "vault-workload-auth-bootstrap",
-		"--ssh-target", "ds@m75q-test",
-		"--execute-bootstrap",
-		"--prepare-summary-path",
-		"--prepare-config-readability",
-		"--prepare-spire-bundle-read",
-		"--interactive-tty",
-	)
-	if err != nil {
-		t.Fatalf("Mac-side fake workload-auth bootstrap combined prepare+execute route failed: %v\noutput=%s\nssh=%s\nscp=%s\nsudo=%s\nhelper=%s\nrm=%s",
-			err, output, readIfExists(h.sshLogPath), readIfExists(h.scpLogPath), readIfExists(h.sudoLogPath), readIfExists(h.helperLog), readIfExists(h.rmLogPath))
-	}
-
-	assertContainsAll(t, "Mac-side fake workload-auth bootstrap combined output", output,
-		"Preparing Remote Alpha Vault workload-auth bootstrap summary path through an explicit interactive SSH TTY.",
-		"summary_path_prepare_status=pass",
-		"Preparing Remote Alpha Vault workload-auth bootstrap config readability through an explicit interactive SSH TTY.",
-		"config_readability_prepare_status=pass",
-		"Preparing Remote Alpha Vault workload-auth bootstrap SPIRE bundle-read access through an explicit interactive SSH TTY.",
-		"spire_bundle_read_prepare_status=pass",
-		"Running Mac-side Vault workload-auth bootstrap through an explicit interactive SSH TTY.",
-		"Staging only scripts/remote_alpha_vault_workload_auth_bootstrap.sh and scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh.",
-		"Remote Alpha Vault workload-auth bootstrap helper finished.",
-		"Workload-auth check remains a separate post-bootstrap command and was not run here.",
-	)
-	prepareOutputIndex := strings.Index(output, "Preparing Remote Alpha Vault workload-auth bootstrap summary path")
-	configPrepareOutputIndex := strings.Index(output, "Preparing Remote Alpha Vault workload-auth bootstrap config readability")
-	spirePrepareOutputIndex := strings.Index(output, "Preparing Remote Alpha Vault workload-auth bootstrap SPIRE bundle-read access")
-	executeOutputIndex := strings.Index(output, "Running Mac-side Vault workload-auth bootstrap")
-	if prepareOutputIndex < 0 || configPrepareOutputIndex < 0 || spirePrepareOutputIndex < 0 || executeOutputIndex < 0 || !(prepareOutputIndex < configPrepareOutputIndex && configPrepareOutputIndex < spirePrepareOutputIndex && spirePrepareOutputIndex < executeOutputIndex) {
-		t.Fatalf("expected prepare output before execute output, got output=%s", output)
-	}
-
-	sshLog := mustRead(t, h.sshLogPath)
-	prepareIndex := strings.Index(sshLog, "vault-workload-auth-bootstrap-summary.json")
-	configPrepareIndex := strings.Index(sshLog, "workload-zone-vault-config.json")
-	spirePrepareIndex := strings.Index(sshLog, "/run/spire/server/private/api.sock")
-	stageIndex := strings.Index(sshLog, "execution-substrate-remote-alpha-vault-workload-auth-bootstrap")
-	helperIndex := strings.Index(sshLog, "exec /bin/bash -c")
-	if prepareIndex < 0 || configPrepareIndex < 0 || spirePrepareIndex < 0 || stageIndex < 0 || helperIndex < 0 {
-		t.Fatalf("expected summary prepare, config prepare, SPIRE prepare, stage, and helper ssh invocations in log=%q", sshLog)
-	}
-	if !(prepareIndex < configPrepareIndex && configPrepareIndex < spirePrepareIndex && spirePrepareIndex < stageIndex && stageIndex < helperIndex) {
-		t.Fatalf("expected summary prepare before config prepare before SPIRE prepare before stage before helper execution, log=%q", sshLog)
-	}
-	if got := strings.Count(sshLog, "tty=true"); got != 4 {
-		t.Fatalf("expected four interactive ssh -tt invocations for summary prepare, config prepare, SPIRE prepare, and helper, got %d log=%q", got, sshLog)
-	}
-	assertContainsNone(t, "fake workload-auth bootstrap combined ssh log forbidden capture", sshLog,
-		" tee ",
-		"script ",
-		"transcript",
-		"--execute-reset",
-		"--unseal-only",
-		"--post-unseal-check",
-		"remote-alpha-live-refresh",
-		"remote-alpha-live-support-bundle",
-		"cp-proof",
-		".out",
-	)
-
-	scpLog := strings.TrimSpace(mustRead(t, h.scpLogPath))
-	if scpLines := strings.Split(scpLog, "\n"); len(scpLines) != 2 {
-		t.Fatalf("expected exactly two staged file uploads after prepare, got %q", scpLog)
-	}
-	helperLog := mustRead(t, h.helperLog)
-	assertContainsAll(t, "fake workload-auth bootstrap combined helper log", helperLog,
-		"public_args=",
-		"/scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh",
-	)
-	assertContainsNone(t, "fake workload-auth bootstrap combined helper log forbidden args", helperLog,
-		"--prepare-summary-path",
-		"--vault-addr",
-		"--vault-role",
-		"--api-key",
-		"--prepare-spire-bundle-read",
-		"--proof-secret-value",
-		"--execute-reset",
-		"remote-alpha-live-refresh",
-		"remote-alpha-live-support-bundle",
-	)
-	sudoLog := mustRead(t, h.sudoLogPath)
-	assertContainsAll(t, "fake workload-auth bootstrap combined sudo log", sudoLog,
-		"-v -p Remote Alpha OS sudo password for summary path preparation: ",
-		"-n chown -h",
-	)
-	assertNoNewPaths(t, "Mac-side fake workload-auth bootstrap combined route", before)
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapStagesOnlyApprovedHelpersWithTTYAndCleanup(t *testing.T) {
-	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-	before := snapshotPathExistence(t, remoteAlphaOperatorRouteArtifactPaths(filepath.Join(".out", "remote-alpha-m75q", "vault-workload-auth-bootstrap-summary.json"))...)
-
-	output, err := runRemoteAlphaOperatorWithPTY(t, h.env(),
-		"recovery-session", "vault-workload-auth-bootstrap",
-		"--ssh-target", "ds@m75q-test",
-		"--execute-bootstrap",
-		"--interactive-tty",
-	)
-	if err != nil {
-		t.Fatalf("Mac-side fake workload-auth bootstrap route failed: %v\noutput=%s\nssh=%s\nscp=%s\nhelper=%s\nrm=%s",
-			err, output, readIfExists(h.sshLogPath), readIfExists(h.scpLogPath), readIfExists(h.helperLog), readIfExists(h.rmLogPath))
-	}
-
-	assertContainsAll(t, "Mac-side fake workload-auth bootstrap output", output,
-		"Running Mac-side Vault workload-auth bootstrap through an explicit interactive SSH TTY.",
-		"Staging only scripts/remote_alpha_vault_workload_auth_bootstrap.sh and scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh.",
-		"Invoking only the staged public bootstrap helper; no helper override flags are accepted or passed.",
-		"The operator enters Vault bootstrap authority and any proof secret value only into the visible remote helper prompt.",
-		"Canonical bootstrap summary stays remote at /var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json.",
-		"No transcript, tee/script capture, .out, report, support bundle, operator summary, generated Mac artifact, workload-auth check, reset/unseal, IM refresh, runtime identity generation, ES token brokerage, or CP proof is created or run.",
-		"staged helper cleanup was attempted",
-		"Canonical remote bootstrap summary path: /var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json",
-		"The summary remains on the remote host",
-		"did not copy it back to Mac .out",
-		"did not print full summary JSON",
-		"Workload-auth check remains a separate post-bootstrap command and was not run here.",
-	)
-	assertContainsNone(t, "Mac-side fake workload-auth bootstrap output forbidden capture", output,
-		"root-token-for-fake-bootstrap",
-		"proof-value-for-fake-bootstrap",
-		"remote-alpha-live-refresh",
-		"remote-alpha-live-support-bundle",
-		"cp-proof",
-		"runtime identity generation was run",
-	)
-
-	scpLog := strings.TrimSpace(mustRead(t, h.scpLogPath))
-	scpLines := strings.Split(scpLog, "\n")
-	if len(scpLines) != 2 {
-		t.Fatalf("expected exactly two staged file uploads, got %q", scpLog)
-	}
-	assertContainsAll(t, "fake workload-auth bootstrap scp log", scpLog,
-		filepath.Join(remoteAlphaOperatorRepoRoot(), "scripts", "remote_alpha_vault_workload_auth_bootstrap.sh"),
-		filepath.Join(remoteAlphaOperatorRepoRoot(), "scripts", "internal", "remote_alpha_vault_workload_auth_bootstrap.sh"),
-		"/scripts/remote_alpha_vault_workload_auth_bootstrap.sh",
-		"/scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh",
-	)
-	assertContainsNone(t, "fake workload-auth bootstrap scp log", scpLog,
-		"remote_alpha_operator.sh",
-		"remote_alpha_reset_disposable_vault.sh",
-		"remote_alpha_vault_workload_auth_check.sh",
-		"remote_alpha_runtime_identity_helper_summary.sh",
-		"remote_alpha_migrate_vault_service_user.sh",
-		"remote_alpha_prepare_es_config_tls",
-		"remote_alpha_deploy_es_binaries",
-		"bundle",
-	)
-
-	sshLog := mustRead(t, h.sshLogPath)
-	if got := strings.Count(sshLog, "tty=true"); got != 1 {
-		t.Fatalf("expected exactly one interactive ssh -tt invocation, got %d log=%q", got, sshLog)
-	}
-	assertContainsAll(t, "fake workload-auth bootstrap ssh log", sshLog,
-		"tty=true target=ds@m75q-test",
-	)
-	assertContainsNone(t, "fake workload-auth bootstrap ssh log forbidden capture", sshLog,
-		" tee ",
-		"script ",
-		"transcript",
-		"--execute-reset",
-		"--unseal-only",
-		"--post-unseal-check",
-		"remote-alpha-live-refresh",
-		"remote-alpha-live-support-bundle",
-		"cp-proof",
-		".out",
-	)
-
-	helperLog := mustRead(t, h.helperLog)
-	assertContainsAll(t, "fake workload-auth bootstrap helper log", helperLog,
-		"public_args=",
-		"/scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh",
-	)
-	assertContainsNone(t, "fake workload-auth bootstrap helper log forbidden args", helperLog,
-		"--vault-addr",
-		"--vault-role",
-		"--vault-audience",
-		"--spiffe-id",
-		"--summary-path",
-		"--config-path",
-		"--root-token",
-		"--vault-token",
-		"--api-key",
-		"--proof-secret-value",
-		"--execute-reset",
-		"--unseal-only",
-		"--post-unseal-check",
-		"remote-alpha-live-refresh",
-		"remote-alpha-live-support-bundle",
-	)
-
-	rmLog := mustRead(t, h.rmLogPath)
-	assertContainsAll(t, "fake workload-auth bootstrap remote cleanup log", rmLog,
-		"execution-substrate-remote-alpha-vault-workload-auth-bootstrap",
-	)
-	assertRemoteAlphaOperatorStageFoldersGone(t, h.remoteRoot, "execution-substrate-remote-alpha-vault-workload-auth-bootstrap")
-	assertNoNewPaths(t, "Mac-side fake workload-auth bootstrap route", before)
-}
-
 func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableSourceKeepsExecuteRouteNarrow(t *testing.T) {
 	source := mustRead(t, remoteAlphaOperatorScriptPath())
 	section := docSection(t, source, "recovery_session_vault_reset_disposable_require_command() {", "\nrecovery_session_es_service_tls_require_command() {")
@@ -4975,8 +3429,6 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableSourceKeepsExecut
 	assertContainsNone(t, "vault-reset-disposable source section", section,
 		"scripts/internal/",
 		`scp "${SCRIPT_DIR}/remote_alpha_operator.sh"`,
-		"remote_alpha_vault_workload_auth_check.sh",
-		"remote_alpha_runtime_identity_helper_summary.sh",
 		"remote_alpha_migrate_vault_service_user.sh",
 		"remote_alpha_prepare_es_config_tls.sh",
 		"remote_alpha_deploy_es_binaries.sh",
@@ -4985,262 +3437,11 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableSourceKeepsExecut
 		"remote-alpha-live-support-bundle",
 		"print_refresh_command",
 		"print_support_bundle_command",
-		"--workload-auth",
 		"--runtime-identity",
 		"operator_summary",
 		"summary_path",
 		"support_output_root",
 	)
-}
-
-func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapSourceKeepsRouteNarrow(t *testing.T) {
-	source := mustRead(t, remoteAlphaOperatorScriptPath())
-	section := docSection(t, source, "recovery_session_vault_workload_auth_bootstrap() {", "\nrecovery_session_vault_unseal_existing_require_command() {")
-
-	assertContainsAll(t, "vault-workload-auth-bootstrap source section", section,
-		"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_PUBLIC_HELPER",
-		"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_INTERNAL_HELPER",
-		"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_STAGE_ROOT",
-		"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_REMOTE_SUMMARY_DIR",
-		"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_REMOTE_SUMMARY",
-		"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_CONFIG",
-		"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_SPIRE_SERVER_SOCKET",
-		"recovery_session_vault_workload_auth_bootstrap_plan",
-		"recovery_session_vault_workload_auth_bootstrap_inventory",
-		"recovery_session_vault_workload_auth_bootstrap_require_local_tty",
-		"--execute-bootstrap",
-		"--prepare-summary-path",
-		"--prepare-config-readability",
-		"--prepare-spire-bundle-read",
-		"--ssh-target",
-		"--interactive-tty",
-		"--host-local",
-		"--execute-reset",
-		"--unseal-only",
-		"--post-unseal-check",
-		"--governed-smoke-command",
-		"--proof-secret-value",
-		"fixed documented bootstrap values",
-		"proof secret values must never be passed",
-		"recovery_session_vault_workload_auth_bootstrap_prepare_summary_path_remote",
-		"summary_path_prepare_status=pass",
-		`ssh -tt "${ssh_target}" "/bin/bash -c ${remote_prepare_command_quoted}"`,
-		`sudo -v -p "Remote Alpha OS sudo password for summary path preparation: "`,
-		`sudo -n "$@"`,
-		"REMOTE_ALPHA_OUTPUT_DIR_DEFINITION",
-		`remote_alpha_prepare_output_dir "${summary_dir}"`,
-		"summary_parent_unsafe",
-		`run_sudo chown -h "${helper_user}:${helper_group}" -- "${summary_dir}"`,
-		"summary_path_symlink",
-		`run_sudo chown -h "${helper_user}:${helper_group}" -- "${summary_path}"`,
-		"final_summary_created=false",
-		"recovery_session_vault_workload_auth_bootstrap_prepare_config_readability_remote",
-		"config_readability_prepare_status=pass",
-		`sudo -v -p "Remote Alpha OS sudo password for config readability preparation: "`,
-		`run_sudo setfacl -m "u:${helper_user}:--x"`,
-		`run_sudo setfacl -m "u:${helper_user}:r--"`,
-		"config_contents_printed=false",
-		"recovery_session_vault_workload_auth_bootstrap_prepare_spire_bundle_read_remote",
-		"spire_bundle_read_prepare_status=pass",
-		`sudo -v -p "Remote Alpha OS sudo password for SPIRE bundle-read preparation: "`,
-		"require_spire_server_active_when_systemd_visible",
-		"sudo_path_test",
-		"require_sudo_visible_spire_path_shape",
-		"helper_can_access_spire_socket",
-		"spire_socket_present_accessible",
-		"spire_socket_present_needs_acl",
-		"spire_socket_parent_missing",
-		"spire_socket_missing",
-		"spire_socket_not_socket",
-		"spire_server_inactive_or_unknown",
-		"spire_server_command_missing",
-		"spire_bundle_show_failed",
-		`run_sudo setfacl -m "u:${helper_user}:rw-"`,
-		"bundle_output_discarded=true",
-		"bundle_contents_printed=false",
-		`scp "${REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_PUBLIC_HELPER}" "${ssh_target}:${remote_public_helper_path}"`,
-		`scp "${REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_INTERNAL_HELPER}" "${ssh_target}:${remote_internal_helper_path}"`,
-		`ssh -tt "${ssh_target}"`,
-		`"${helper_path}"`,
-		"remote_alpha_vault_workload_auth_bootstrap.sh",
-		"scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh",
-		"staged helper cleanup was attempted",
-		"Canonical remote bootstrap summary path",
-	)
-	assertContainsNone(t, "vault-workload-auth-bootstrap source forbidden execution surfaces", section,
-		"recovery_session_vault_workload_auth_check_remote",
-		"recovery_session_vault_workload_auth_check_run_remote",
-		"recovery_session_vault_reset_disposable_remote",
-		"recovery_session_vault_unseal_existing_remote",
-		"recovery_session_vault_unseal_existing_run_remote",
-		"recovery_session_vault_reset_disposable_run_remote",
-		"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_PUBLIC_HELPER",
-		"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_INTERNAL_HELPER",
-		"REMOTE_ALPHA_VAULT_RESET_HELPER",
-		"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_STAGE_ROOT",
-		"REMOTE_ALPHA_VAULT_UNSEAL_STAGE_ROOT",
-		"REMOTE_ALPHA_VAULT_RESET_DRY_RUN_STAGE_ROOT",
-		"REMOTE_ALPHA_VAULT_RESET_EXECUTE_STAGE_ROOT",
-		`sudo "${helper_path}"`,
-		`exec "`,
-		"print_refresh_command",
-		"print_support_bundle_command",
-		"remote-alpha-live-refresh",
-		"remote-alpha-live-support-bundle",
-		"remote_alpha_reset_disposable_vault.sh",
-		"remote_alpha_vault_workload_auth_check.sh",
-		"remote_alpha_runtime_identity_helper_summary.sh",
-		"mktemp",
-		"operator-summary",
-		"recovery-session-summary",
-		"tee ",
-		"run_sudo install -d",
-		`run_sudo chown "`,
-	)
-}
-
-func TestRemoteAlphaOperatorP0qBootstrapExecutionContractIsImplementedNarrowly(t *testing.T) {
-	routeRules := compactText(mustRead(t, standingRouteRulesPath))
-	remoteRaw := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
-	remoteSection := compactDocSection(t, remoteRaw, "### P0q Vault Workload-Auth Bootstrap Execution Route", "### Historical P0d interactive validation evidence — superseded and non-authoritative")
-	source := mustRead(t, remoteAlphaOperatorScriptPath())
-	sourceSection := docSection(t, source, "recovery_session_vault_workload_auth_bootstrap() {", "\nrecovery_session_vault_unseal_existing_require_command() {")
-
-	assertContainsAll(t, "P0q bootstrap execution route rules", routeRules,
-		"The P0q implementation/self-audit/merge-readiness slice may implement exactly one dedicated secret-sensitive workload-auth bootstrap helper, exactly one Mac-side recovery-session execution route, one bounded preparation form for the bootstrap summary path, and one bounded preparation form for fixed workload-zone config readability, and one bounded preparation form for fixed SPIRE server bundle-read access",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --execute-bootstrap --interactive-tty`",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-summary-path --interactive-tty`",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-config-readability --interactive-tty`",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-spire-bundle-read --interactive-tty`",
-		"`scripts/remote_alpha_vault_workload_auth_bootstrap.sh`",
-		"`scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh`",
-		"`--ssh-target <target> --execute-bootstrap --prepare-summary-path --prepare-config-readability --prepare-spire-bundle-read --interactive-tty`",
-		"summary preparation runs first, config-readability preparation runs second, SPIRE bundle-read preparation runs third",
-		"`--prepare-summary-path` follow-up is OS/filesystem preparation only",
-		"`--prepare-config-readability` follow-up is OS/filesystem preparation only",
-		"`--prepare-spire-bundle-read` follow-up is OS/filesystem/capability preparation only",
-		"fixed-path user ACL",
-		"`spire_socket_present_accessible`",
-		"`spire_socket_present_needs_acl`",
-		"`spire_socket_parent_missing`",
-		"`spire_socket_missing`",
-		"`spire_socket_not_socket`",
-		"`spire_server_inactive_or_unknown`",
-		"`spire_server_command_missing`",
-		"`spire_bundle_show_failed`",
-		"sudo-visible inspection shows",
-		"do not create SPIRE parents or sockets",
-		"config readability preflight before prompts and Vault writes",
-		"SPIRE bundle-read preflight before prompts and Vault writes",
-		"public JWT validation material for the workload SPIFFE ID trust domain",
-		"safe source/shape labels, key counts, selected trust-domain labels, and a digest",
-		"visible/silent remote helper TTY prompt",
-		"in-process Vault API client",
-		"must not use `VAULT_TOKEN`",
-		"`vault login`",
-		"`/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json`",
-		"`execution-substrate.remote-alpha.vault-workload-auth-bootstrap-summary.v1`",
-		"P0q validation remains fake/static only",
-	)
-	assertContainsAll(t, "P0q bootstrap execution remote docs", remoteSection,
-		"`Bounded slice rule`: P0q implements the dedicated secret-sensitive workload-auth bootstrap execution route and bounded summary-path preparation route plus bounded config-readability and SPIRE bundle-read preparation routes",
-		"`scripts/remote_alpha_vault_workload_auth_bootstrap.sh`",
-		"`scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh`",
-		"Mac-side operator route:",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --execute-bootstrap --interactive-tty`",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-summary-path --interactive-tty`",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-config-readability --interactive-tty`",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-spire-bundle-read --interactive-tty`",
-		"Combined form:",
-		"Secret prompt model:",
-		"The human remains the operator.",
-		"ES remains a bounded Remote Alpha operator facade/workflow, not a Vault token broker.",
-		"The helper prompts for Vault bootstrap authority and proof secret values only on the visible/silent remote TTY",
-		"Summary-path preparation:",
-		"Preparation is OS/filesystem setup only",
-		"helper-user/group owned with mode `0750`",
-		"creates no final bootstrap summary in standalone mode",
-		"Config-readability preparation:",
-		"fixed-path user ACLs",
-		"does not print config contents",
-		"SPIRE bundle-read preparation:",
-		"fixed SPIRE server socket path",
-		"`spire_socket_present_accessible`",
-		"`spire_socket_present_needs_acl`",
-		"`spire_socket_parent_missing`",
-		"`spire_socket_missing`",
-		"`spire_socket_not_socket`",
-		"`spire_server_inactive_or_unknown`",
-		"`spire_bundle_show_failed`",
-		"sudo-visible inspection shows",
-		"do not create SPIRE parents or sockets",
-		"bundle output is discarded",
-		"summary-path preparation, then config-readability preparation, then SPIRE bundle-read preparation, then helper staging/execution",
-		"Vault API strategy:",
-		"in-process HTTPS client",
-		"must not use `VAULT_TOKEN`",
-		"`vault login`",
-		"Execution boundaries:",
-		"must not run a workload-auth check",
-		"must not run Infrastructure Manager refresh",
-		"must not collect support bundles",
-		"must not run CP proof",
-		"must not run runtime identity summary or runtime identity generation",
-		"must not claim workload-auth success",
-		"Summary/evidence behavior:",
-		"`/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json`",
-		"`execution-substrate.remote-alpha.vault-workload-auth-bootstrap-summary.v1`",
-		"source labels, shape labels, counts, digests",
-		"Allowed execution flags:",
-		"`--execute-bootstrap`",
-		"`--prepare-summary-path`",
-		"`--prepare-config-readability`",
-		"`--prepare-spire-bundle-read`",
-		"Standalone `--prepare-summary-path` runs only the fixed bounded remote preparation command",
-		"Standalone `--prepare-config-readability` runs only the fixed bounded remote preparation command",
-		"Standalone `--prepare-spire-bundle-read` runs only the fixed bounded remote preparation command",
-		"Forbidden execution flags and inputs include:",
-		"`--root-token`",
-		"`--vault-token`",
-		"proof secret value flags",
-		"P0q tests:",
-		"fake bootstrap writes the Vault JWT auth config with the expected validation material and bound issuer shape",
-		"fake workload-auth check JWT claims align with the bootstrap config labels",
-		"fake SSH/SCP",
-		"fake Vault API capture",
-	)
-	assertContainsAll(t, "P0q bootstrap execution operator source", sourceSection,
-		"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_PUBLIC_HELPER",
-		"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_INTERNAL_HELPER",
-		"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_STAGE_ROOT",
-		"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_REMOTE_SUMMARY_DIR",
-		"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_REMOTE_SUMMARY",
-		"--prepare-summary-path",
-		"--prepare-config-readability",
-		"--prepare-spire-bundle-read",
-		"recovery_session_vault_workload_auth_bootstrap_prepare_summary_path_remote",
-		"recovery_session_vault_workload_auth_bootstrap_prepare_config_readability_remote",
-		"recovery_session_vault_workload_auth_bootstrap_prepare_spire_bundle_read_remote",
-		`ssh -tt "${ssh_target}"`,
-		`"${helper_path}"`,
-	)
-	assertContainsNone(t, "P0q bootstrap execution operator source forbidden bundle", sourceSection,
-		"remote_alpha_vault_workload_auth_check.sh",
-		"remote_alpha_reset_disposable_vault.sh",
-		"remote_alpha_runtime_identity_helper_summary.sh",
-		"remote-alpha-live-refresh",
-		"remote-alpha-live-support-bundle",
-		`sudo "${helper_path}"`,
-	)
-
-	for _, path := range []string{
-		filepath.Join(remoteAlphaOperatorRepoRoot(), "scripts", "remote_alpha_vault_workload_auth_bootstrap.sh"),
-		filepath.Join(remoteAlphaOperatorRepoRoot(), "scripts", "internal", "remote_alpha_vault_workload_auth_bootstrap.sh"),
-	} {
-		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("stat %s: %v", path, err)
-		}
-	}
 }
 
 func TestRemoteAlphaOperatorRecoverySessionRejectsDuplicateAndMisplacedFlags(t *testing.T) {
@@ -5350,14 +3551,12 @@ func TestRemoteAlphaOperatorSourceCutsOffEvidenceCompatibilityAndPreservesUnrela
 		`SCRIPT_DIR=""`,
 		`initialize_operator_paths() {`,
 		`REMOTE_ALPHA_VAULT_RESET_HELPER="${SCRIPT_DIR}/remote_alpha_reset_disposable_vault.sh"`,
-		`REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_PUBLIC_HELPER="${SCRIPT_DIR}/remote_alpha_vault_workload_auth_bootstrap.sh"`,
 		`REMOTE_ALPHA_ES_SERVICE_TLS_RENEW_PUBLIC_HELPER="${SCRIPT_DIR}/remote_alpha_es_service_tls_renew.sh"`,
 		`REMOTE_ALPHA_OPERATOR_HEALTHCHECK_TLS_RENEW_PUBLIC_HELPER="${SCRIPT_DIR}/remote_alpha_operator_healthcheck_tls_renew.sh"`,
 		"retired_operator_evidence_compatibility() {",
 		"reject_retired_operator_evidence_args() {",
 		"recovery_session_vault_unseal_existing",
 		"recovery_session_vault_reset_disposable",
-		"recovery_session_vault_workload_auth_bootstrap",
 		"recovery_session_es_service_tls",
 		"recovery_session_es_governance_tls",
 		"recovery_session_operator_healthcheck_tls",
@@ -5387,8 +3586,6 @@ func TestRemoteAlphaOperatorSourceCutsOffEvidenceCompatibilityAndPreservesUnrela
 	)
 
 	for _, helper := range []string{
-		"remote_alpha_vault_workload_auth_check.sh",
-		"remote_alpha_runtime_identity_helper_summary.sh",
 		"remote_alpha_migrate_vault_service_user.sh",
 	} {
 		for lineNumber, line := range strings.Split(source, "\n") {

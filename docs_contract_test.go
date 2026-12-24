@@ -437,8 +437,6 @@ func TestSemanticOwnershipDocsContract(t *testing.T) {
 	assertContainsAll(t, "Tranche B1 semantic ownership", combined,
 		"one private Prepare-versus-Submit intent",
 		"distinct artifact/payload/derivation/output identities",
-		"runtime-identity tmpfs size",
-		"absolute SPIRE source",
 		"Nomad datacenter",
 		"one typed runtime command",
 		"Current authority handoff is unconditionally applicable",
@@ -525,9 +523,7 @@ func TestPrivacyIndependentAssuranceDocsContract(t *testing.T) {
 
 	combined := strings.Join(sections, " ")
 	assertContainsAll(t, "Tranche B2 bounded contract", combined,
-		"workload-zone vault configuration is invalid",
 		"derive execution host context failed",
-		"stage workload vault trust material failed",
 		"derive execution platform state owner failed",
 		"execution submission failed",
 		"routes, http statuses, codes, dto fields",
@@ -541,9 +537,8 @@ func TestPrivacyIndependentAssuranceDocsContract(t *testing.T) {
 		"fetchjob",
 		"caller-environment aggregates",
 		"successful authenticated public logs",
-		"unbounded opaque",
+		"opaque workload output of at most 64 mib",
 		"universal provider-response",
-		"workload-output limit",
 		"preparedadmission",
 		"ordinary formatting",
 		"ordinary json",
@@ -552,8 +547,6 @@ func TestPrivacyIndependentAssuranceDocsContract(t *testing.T) {
 		"same-package",
 		"secure-erasure",
 		"source-distinct",
-		"es profile-coverage evidence",
-		"not a snapshot",
 		"source-bounded",
 		"not a general analyzer",
 	)
@@ -596,7 +589,6 @@ func TestFilesystemAndResourceCustodyDocsContract(t *testing.T) {
 	design := compactText(mustRead(t, ".docs/execution_lifecycle/design.md"))
 	implementation := compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md"))
 	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
-	runtimeConfig := compactText(mustRead(t, ".docs/system_overview/runtime_config_ownership.md"))
 	publication := compactText(mustRead(t, ".docs/system_overview/artifact_publication_storage.md"))
 	capabilities := compactText(mustRead(t, ".docs/system_overview/capability_probing.md"))
 	writableState := compactText(mustRead(t, ".docs/system_overview/remote_alpha_beta_es_writable_state_ownership.md"))
@@ -631,8 +623,7 @@ func TestFilesystemAndResourceCustodyDocsContract(t *testing.T) {
 		"governed reclamation is an ES-owned `Reopened redesign seam`",
 	)
 	assertContainsAll(t, "Tranche A implementation accounting", implementation,
-		"portable retained variable byte-content ceiling is 168,558,593 bytes",
-		"168,820,737 bytes as the peak accounted content",
+		"portable retained variable byte-content ceiling is 167,772,160 bytes: the primary payload, runtime support, the 32 MiB of compressed mounts and the 64 MiB that their archives may hold unpacked",
 		"Exclusive `mkdirat` of `<staging_root>/<run_id>` is the first filesystem mutation",
 		"Every post-claim return retains the visible run root",
 		"Incomplete exclusive leaves, unpublished result or normalization temporaries, and startup capability-probe fixtures remain retained",
@@ -654,11 +645,6 @@ func TestFilesystemAndResourceCustodyDocsContract(t *testing.T) {
 		"failed, partial, ambiguous, accepted, terminal, canceled, lost, unknown, and result-publication outcomes all retain `<staging_root>/<run_id>`",
 		"ES does not quarantine, rename, scan, or recursively delete a run root",
 		"existing final bundle is never owner- or mode-reconciled in place",
-	)
-	assertContainsAll(t, "Tranche A runtime-config consumer bounds", runtimeConfig,
-		"enclosing workload-zone runtime-config JSON response to 256 KiB before strict decode",
-		"combined workload bundle to 524,289 bytes",
-		"168,820,737-byte peak ledger includes one temporary system-CA input and no redundant normalized copies",
 	)
 	assertContainsAll(t, "Tranche A artifact consumer bounds", publication,
 		"explicit compatibility/security bounds without changing ARS ownership",
@@ -940,10 +926,9 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"When ECR Public refuses a pull, the step asks `mirror.gcr.io/library`, Google's cache of Docker Hub images, for the same digest",
 		"When both refuse, it waits and tries again, five tries in all",
 		"Docker checks what it receives against the digest, so neither registry can serve other content",
-		"It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin file that `scripts/72_supported_local_setup.sh` and `scripts/73_supported_local_proof.sh` check SPIRE against, so CI and those scripts accept the same SPIRE file",
-		"The step reads that file as text and sources no script, because it also writes `GITHUB_PATH` and `GITHUB_ENV`: it runs nothing that the self-check does not hold",
-		"Like the scripts' reader, it refuses the file when any line is not a SHA-256, two spaces and a file name, and wants exactly one line for the SPIRE file; an `es/app` test runs the step's lines next to the scripts' reader on the same pin files and wants the same answer",
-		"So the `es/app` integration tests that start a Nomad agent with the Docker driver, and the supported-local setup test that runs Vault and SPIRE, run on that runner",
+		"It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin file that the test of the SPIRE agent script also checks its SPIRE against",
+		"The step reads that file as text and refuses it when any line is not a SHA-256, two spaces and a file name, or when not exactly one line is for the SPIRE file; an `es/app` test runs the step's lines on whole and on broken pin files",
+		"So the `es/app` integration tests that start a Nomad agent with the Docker driver, and the tests of the Remote Alpha scripts that run Vault and SPIRE, run on that runner",
 		"The job sets `AWS_EC2_METADATA_DISABLED=true`: the runner's EC2 metadata endpoint does not answer, and Nomad's AWS fingerprinter would otherwise fail the client of a test agent",
 		"The tests run in shards, so that the workflow takes about as long as its slowest shard and not as long as all of them together",
 		"`.github/ci/gate-shards.txt` gives each unit to one shard",
@@ -1039,10 +1024,9 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"ENVIRONMENT_ONLY_TESTS: .github/ci/environment-only-tests.txt",
 		"AWS_EC2_METADATA_DISABLED: \"true\"",
 		"fetch https://releases.hashicorp.com/nomad/2.1.1/nomad_2.1.1_linux_amd64.zip nomad.zip 073084f7690fdaea756ff1eff8b669b25c3a6c17778f19ae0c47606973ed3f39",
-		"fetch https://releases.hashicorp.com/vault/2.2.2/vault_2.2.2_linux_amd64.zip vault.zip 5700edf139113609962fe371af7d2a53de8ecb720d545dc39b43de204515d3c4",
 		"\n          if LC_ALL=C grep -E -v -x '[0-9a-f]{64}  [^[:space:]/]+' scripts/internal/spire_release.sha256 >/dev/null; then echo \"::error::scripts/internal/spire_release.sha256 has a line that is not a SHA-256, two spaces and a file name\" >&2; exit 1; fi\n          spire_pin=\"$(LC_ALL=C grep -E -x '[0-9a-f]{64}  spire-1\\.14\\.4-linux-amd64-musl\\.tar\\.gz' scripts/internal/spire_release.sha256)\" || { echo \"::error::scripts/internal/spire_release.sha256 has no line for spire-1.14.4-linux-amd64-musl.tar.gz\" >&2; exit 1; }\n          case \"$spire_pin\" in *$'\\n'*) echo \"::error::scripts/internal/spire_release.sha256 pins spire-1.14.4-linux-amd64-musl.tar.gz more than once\" >&2; exit 1 ;; esac\n          fetch https://github.com/spiffe/spire/releases/download/v1.14.4/spire-1.14.4-linux-amd64-musl.tar.gz spire.tar.gz \"${spire_pin%%  *}\"\n",
 		"echo \"$3  $tools/download/$2\" | sha256sum --check --strict",
-		"run: nomad version && vault version",
+		"run: nomad version",
 		// The whole function that pulls each test image: by its digest, from
 		// the two registries that the baseline doc names, in that order,
 		// tagged as the tests name it, with the five tries that the doc
@@ -1255,23 +1239,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"# Exact Go preflight for local-Go-required setup paths must precede proof/process/workspace mutation.",
 		"preflight_supported_local_setup_go_if_required",
 		"supported_local_setup_repair_test_sentinel",
-		"stop_background_process",
-	)
-
-	supportedProof := mustRead(t, "scripts/73_supported_local_proof.sh")
-	assertContainsAll(t, "supported-local proof Go policy", supportedProof,
-		"GO_REQUIRED_VERSION=\"go1.26.12\"",
-		"env GOTOOLCHAIN=local go version",
-		"supported_local_proof_requires_local_go()",
-		"prebuilt/no-local-Go: not applicable for this proof entry point.",
-		"preflight_supported_local_proof_go_if_required",
-		"env GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build",
-	)
-	assertContainsInOrder(t, "supported-local proof preflight before mutation", supportedProof,
-		"# Exact Go preflight for local-Go-required proof paths must precede proof/process/workspace mutation.",
-		"preflight_supported_local_proof_go_if_required",
-		"supported_local_proof_repair_test_sentinel",
-		"create_private_host_proof_dir",
+		`mkdir -- "${PROOF_DIR}"`,
 	)
 
 	operatorScriptTests := mustRead(t, "es/app/operator_scripts_integration_test.go")
@@ -1339,7 +1307,6 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"root-file-sentinel",
 		"leaf-directory-sentinel",
 		"TestSupportedLocalSetupExactGoPreflightBeforeMutation",
-		"TestSupportedLocalProofExactGoPreflightBeforeMutation",
 		"newLinuxSetupFakeHarness",
 		"newSupportedLocalFakeHarness",
 	)
@@ -2341,7 +2308,6 @@ func TestSubmitIdempotencyCorrelationAndRecoveryDocsContract(t *testing.T) {
 		"Current submit without the new key remains valid current behavior",
 		"Current no-key submit does not gain reliable replay or recovery claims",
 		"Reliable Coordinator-backed dispatch must use the future explicit opt-in",
-		"`control-plane-normal-shell/v1` remains unchanged",
 		"Current submit, status, logs, result, cancel, `authority_handoff`, and `outcome_evidence` compatibility remain unchanged",
 		"`schema_version = \"execution-substrate.producer-contract/v1\"`",
 		"`governed_execution.contract = \"governed-execution-producer/v1\"`",
@@ -2372,9 +2338,8 @@ func TestSubmitIdempotencyCorrelationAndRecoveryDocsContract(t *testing.T) {
 		"claim creation during prepare",
 		"`run_id` allocation during prepare",
 		"prepare-to-submit claim transfer",
-		"Current CP/demo and `control-plane-normal-shell/v1` compatibility remains unchanged",
-		"Current CP and IM consumers may ignore the additive reliable-submit sub-declaration",
-		"does not make CP or IM part of the target autonomous-development topology",
+		"Current consumers may ignore the additive reliable-submit sub-declaration",
+		"does not make IM part of the target autonomous-development topology",
 	)
 	assertContainsAll(t, "submit recovery safe projection", safeProjection,
 		"must not contain the raw submit idempotency key",
@@ -2505,7 +2470,6 @@ func TestSubmitIdempotencyCorrelationAndRecoveryDocsContract(t *testing.T) {
 		"ES-to-Nomad registration-response uncertainty",
 		"prevent duplicate semantic execution from transport redelivery",
 		"current no-key submit compatibility path",
-		"`control-plane-normal-shell/v1`",
 		"prohibition on a broad ES lifecycle store",
 	)
 	assertContainsAll(t, "admission standing rules submit recovery tranche", admissionRules,
@@ -2539,7 +2503,6 @@ func TestSubmitIdempotencyCorrelationAndRecoveryDocsContract(t *testing.T) {
 		"producer-declaration preflight plus in-band request discrimination",
 		"reject header-only opt-in",
 		"forbid silent downgrade",
-		"`control-plane-normal-shell/v1`",
 	)
 	providerEffectWarning := "Current non-confirmation returns the existing `submission_failed` behavior and retains the complete staging root; that is not a reliable proof that no provider effect was accepted"
 	assertContainsAll(t, "implementation keyed recovery absence", implementationAbsence,
@@ -3097,8 +3060,7 @@ func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 		"`run_id` allocation during prepare",
 		"persistence during prepare",
 		"prepare-to-submit claim transfer",
-		"Current CP/demo and `control-plane-normal-shell/v1` compatibility remains unchanged",
-		"Current CP and IM consumers may ignore the additive reliable-submit sub-declaration",
+		"Current consumers may ignore the additive reliable-submit sub-declaration",
 		"future reliable clients must require it explicitly",
 	)
 	assertContainsAll(t, "reliable submit submit-contract target section", submitTarget,
@@ -3156,9 +3118,9 @@ func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 		"in-band structural discriminator that current strict decoding rejects",
 		"Header-only opt-in is rejected",
 		"must not fall back to current unkeyed submit",
-		"Current CP/demo, IM, and `control-plane-normal-shell/v1` compatibility remain unchanged",
-		"CP and IM may ignore the future additive reliable-submit sub-declaration",
-		"does not make CP or IM part of the target autonomous-development topology",
+		"IM compatibility remains unchanged by the reliable-submit public opt-in/versioning docs tranche",
+		"IM may ignore the future additive reliable-submit sub-declaration",
+		"does not make IM part of the target autonomous-development topology",
 	)
 	assertContainsAll(t, "reliable submit admission standing rules tranche", admissionRules,
 		"public opt-in/versioning posture",
@@ -3361,7 +3323,7 @@ func TestReliableSubmitContractAdapterFoundationDocsAndSourceContract(t *testing
 		"implemented `resolved-execution-plan-extraction-foundation` derives one private semantic plan from actual current ES admission and runtime resolution",
 		"That plan is authoritative only for admitted semantics",
 		"the unwired private v1 `PlanBinding` producer consumes its actual frozen tuple rather than re-resolving the same categories",
-		"Separate owned material contains all primary payload, runtime-support, compressed/parsed mount, Vault CA, and combined trust-bundle bytes",
+		"Separate owned material contains all primary payload, runtime-support, and compressed/parsed mount bytes",
 		"The separate private v1 producer now selects only an unwired encoding, commitment and completeness assessment",
 		"does not synthesize `PrepareRequest` or `Manifest` proof from the plan, create a parallel admission engine, change environment or mount admission, or infer authority-handoff inapplicability contrary to current Submit",
 		"Environment and mount validation belong to the shared admission path, which the plan consumes and does not repeat",
@@ -3538,11 +3500,11 @@ func TestReliableSubmitBindingProducerDocsContract(t *testing.T) {
 		assertContainsAll(t, "private binding exact type tags", binding, tag)
 	}
 	table := docSection(t, recoveryRaw,
-		"The eighteen top-level fields and complete nested record field IDs are:",
+		"The sixteen top-level fields and complete nested record field IDs are:",
 		"All scalar integer conversions must fit signed 64-bit range.")
 	rows := strings.Split(table, "\n")
 	last := -1
-	for id := 1; id <= 18; id++ {
+	for id := 1; id <= 16; id++ {
 		marker := fmt.Sprintf("| `%d` ", id)
 		matches := 0
 		position := -1
@@ -4699,10 +4661,9 @@ func TestHybridIntegrationArchitectureADRDocsContract(t *testing.T) {
 		"Reopened redesign seam",
 		"ES Workstream A and Workstream B remain gates that keep ES input contracts honest",
 		"ES Workstream C admission/runtime boundaries remain the delivered ES milestone and a Current invariant",
-		"`control-plane-normal-shell/v1` remains a bounded compatibility edge",
 		"ES still owns no parallel scheduler or lifecycle store",
 		"admission/runtime authority; lifecycle projection; runtime identity handoff; retained opaque results",
-		"Current maintained MVP/demo workflow, progression, review, checkpoint, cancellation decision, intervention, and finalization authority",
+		"Retired. It held MVP/demo workflow, progression, review, checkpoint, cancellation decision, intervention, and finalization authority.",
 		"not target autonomous-development architecture owner",
 		"Bounded durable coding-work state; transition/global-stop apply; writer fencing; idempotency; CAS; event receipt; commit uncertainty; replay",
 		"Guarded adapters and evidence/projection only",
@@ -4740,7 +4701,7 @@ func TestHybridIntegrationArchitectureADRDocsContract(t *testing.T) {
 		"CP workflow",
 		"publication",
 		"general orchestration",
-		"CP-authoritative path is the current maintained MVP/demo compatibility path",
+		"The CP-authoritative path was the MVP/demo compatibility path and is retired: ES no longer has the runtime profile or the caller it used.",
 		"CP is absent from the target autonomous-development architecture",
 		"No connector -> Bridge -> Coordinator -> ES product route is implemented or established by this ADR",
 		"Future CP-less or Coordinator-centered routing remains a reopened target seam",
@@ -4791,7 +4752,7 @@ func TestHybridIntegrationArchitectureADRDocsContract(t *testing.T) {
 		"Do not claim that the specification is Linear-only or inherently impossible to adapt",
 		"Do not recommend installing, integrating, cloning, or running Symphony under this decision",
 		"Coordinator current status: `Governed Execution Coordinator/.docs/architecture.md`; `Governed Execution Coordinator/.docs/authority-boundaries.md`",
-		"Current CP MVP/demo workflow authority: `Control Plane/.docs/long-running-operator-mode-contract.md`",
+		"CP MVP/demo workflow, retired: `Control Plane/.docs/long-running-operator-mode-contract.md`",
 		"Bridge/Symphony detailed decision: `Governed Execution OpenAI Bridge/docs/symphony-placement.md`",
 		"ES admission/runtime: `Execution Substrate/PLANS.md`; `Execution Substrate/.docs/system_overview/boundaries.md`; `Execution Substrate/.docs/execution_lifecycle/contracts.md`",
 		"Downstream Migration Follow-Ups",
@@ -4873,7 +4834,7 @@ func TestHybridIntegrationArchitectureADRDocsContract(t *testing.T) {
 		"The connector -> Bridge -> Coordinator -> ES route without CP is not an established compatibility path, product workflow, or authorized integration implementation",
 		"not an established compatibility path, product workflow, or authorized integration implementation",
 		"does not freeze no-CP routing as proof-only target architecture",
-		"current maintained MVP/demo compatibility path only",
+		"The CP-authoritative path was the MVP/demo compatibility path and is retired",
 		"CP is absent from the target autonomous-development architecture",
 		"Strategic target direction is recorded here only as target direction",
 		"model reasoning may become the cognitive engineering lead",
@@ -4903,9 +4864,8 @@ func TestHybridIntegrationArchitectureADRDocsContract(t *testing.T) {
 		"They do not invoke Codex, run shell, mutate repositories, or alter ES admission, runtime, lifecycle, status, route, TLS, or noninteractive-route authority",
 		"does not change ES priorities or ES route eligibility",
 		"Contract design may proceed only within reopened seam boundaries above and must not authorize autonomous execution",
-		"Current invariant: ES remains admission/runtime authority; CP remains workflow, progression, review, checkpoint, cancellation decision, intervention, and finalization authority inside the current maintained MVP/demo compatibility path",
+		"Current invariant: ES remains admission/runtime authority; CP is retired and holds no authority",
 		"Bounded slice rule: Bridge and Maintenance Agent may record or consume non-authoritative proposals",
-		"Compatibility edge: `control-plane-normal-shell/v1` remains a bounded compatibility edge and is not changed by Coordinator integration planning",
 		"Temporary compatibility edge: Remote Alpha helper/status/renewal routes remain proof/support containment",
 		"Reopened redesign seam: operator-healthcheck TLS signer/custody remains blocked and source-insufficient",
 		"Reopened target seam: work-source shape, backlog model, authority issuance/delegation, Coordinator ingress, worker/runtime handoff, correlation/recovery, package boundaries, and current component survival are reopened",
@@ -5040,58 +5000,20 @@ func TestHybridIntegrationBridgeCodexRowPinsEvidenceBoundary(t *testing.T) {
 	)
 }
 
-func TestSupportedLocalCPConsumerRunbookPreservesControlPlaneBoundaries(t *testing.T) {
-	readme := compactText(mustRead(t, "README.md"))
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
-
-	for _, required := range []string{
-		"Control Plane long-running operator mode contract",
-		"ES provider run ids",
-		"not Control Plane orchestration truth",
-		"ES retained results remain opaque output material",
-		"semantic validation and any review, checkpoint, hold/resume/reject, or terminal run decision",
-		"GET /v1/executions:contract",
-		"governed-execution-producer/v1",
-		"POST /v1/executions:prepare",
-		"POST /v1/executions:submit",
-		"GET /v1/executions/{run_id}/status",
-		"GET /v1/executions/{run_id}/logs",
-		"GET /v1/executions/{run_id}/result",
-		"POST /v1/executions/{run_id}:cancel",
-		"submit-ready: true",
-		"not a registry guarantee",
-		"The selected profile changes the runtime image and injects non-secret runtime metadata. It does not add ES-owned CP lifecycle, review, checkpoint, or finalization semantics.",
-	} {
-		if !strings.Contains(runbook, required) {
-			t.Fatalf("supported-local CP consumer runbook missing %q", required)
-		}
-	}
-
-	for _, required := range []string{
-		"proves only admission-oriented service health",
-		"ES must not widen this supported-local surface into CP orchestration",
-	} {
-		if !strings.Contains(readme, required) {
-			t.Fatalf("README missing %q", required)
-		}
-	}
-}
-
 func TestPrimaryMilestoneRealignmentPreservesESOwnership(t *testing.T) {
 	plans := compactText(mustRead(t, "PLANS.md"))
 	architecture := compactText(mustRead(t, ".docs/system_overview/architecture.md"))
 	boundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
 	contracts := compactText(mustRead(t, ".docs/system_overview/contracts.md"))
 	lifecycle := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 
 	for _, required := range []string{
 		"Execution Substrate is the primary program in this repository.",
 		"ES Admission And Runtime Boundary Realignment",
-		"Control Plane is an important first non-operator consumer",
-		"Control Plane documents may describe how CP consumes accepted ES surfaces; they must not widen ES admission, lifecycle, runtime-profile, runtime-identity, result-retention, or readiness ownership.",
+		"Control Plane was the first non-operator consumer and is retired.",
+		"No consumer defines ES core contracts: its documents may describe how it consumes accepted ES surfaces; they must not widen ES admission, lifecycle, runtime-profile, runtime-identity, result-retention, or readiness ownership.",
 		"Workstream A and Workstream B are gates that keep ES input contracts honest; Workstream C is the delivered ES milestone.",
-		"keeping the current `execution_substrate.runtime_profile` annotation and `control-plane-normal-shell/v1` profile as accepted bounded compatibility",
+		"keeping the current `execution_substrate.runtime_profile` annotation as accepted bounded compatibility",
 		"ES may expose a bounded lifecycle projection revision on status responses as an opaque same-run read-coordination fact derived from Nomad observation.",
 	} {
 		if !strings.Contains(plans, required) {
@@ -5107,7 +5029,7 @@ func TestPrimaryMilestoneRealignmentPreservesESOwnership(t *testing.T) {
 
 	for _, required := range []string{
 		"Execution Substrate is the primary governed execution system in this repository.",
-		"Control Plane is a first non-operator consumer, not an owner of ES core contracts.",
+		"Control Plane was the first non-operator consumer and is retired.",
 	} {
 		if !strings.Contains(architecture, required) {
 			t.Fatalf("architecture doc missing %q", required)
@@ -5115,8 +5037,8 @@ func TestPrimaryMilestoneRealignmentPreservesESOwnership(t *testing.T) {
 	}
 
 	for _, required := range []string{
-		"Control Plane is a consumer of accepted AGS and ES surfaces, not an owner of ES core contracts.",
-		"Current CP compatibility for publish -> prepare -> submit -> status/logs/result/cancel is a retained consumer edge.",
+		"A consumer of accepted AGS and ES surfaces is not an owner of ES core contracts.",
+		"Current client compatibility for publish -> prepare -> submit -> status/logs/result/cancel is a retained consumer edge.",
 	} {
 		if !strings.Contains(boundaries, required) {
 			t.Fatalf("boundaries doc missing %q", required)
@@ -5135,7 +5057,7 @@ func TestPrimaryMilestoneRealignmentPreservesESOwnership(t *testing.T) {
 		}
 	}
 
-	if !strings.Contains(lifecycle, "CP documents, probes, examples, and proof harnesses do not define ES lifecycle contracts.") {
+	if !strings.Contains(lifecycle, "A consumer may use the accepted lifecycle surface, but its documents, probes, examples, and proof harnesses do not define ES lifecycle contracts.") {
 		t.Fatalf("lifecycle contracts doc missing ES ownership authority note")
 	}
 	lifecycleStatusSection := compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/contracts.md"), "## 7. Status contract", "### Authority handoff read surface")
@@ -5167,15 +5089,6 @@ func TestPrimaryMilestoneRealignmentPreservesESOwnership(t *testing.T) {
 		assertOmitsLifecycleProjectionSchedulerDerivation(t, doc.label, doc.text)
 	}
 
-	if !strings.Contains(runbook, "This runbook documents how CP consumes an accepted ES-owned surface; it is not the source of truth for ES core contracts.") {
-		t.Fatalf("CP consumer runbook missing ES ownership authority note")
-	}
-	if !strings.Contains(runbook, "Status responses include `lifecycle_projection.source` and") {
-		t.Fatalf("CP consumer runbook missing lifecycle projection consumption note")
-	}
-	if !strings.Contains(runbook, "`GET /v1/executions:contract` is the current producer-side compatibility") {
-		t.Fatalf("CP consumer runbook missing producer contract gate note")
-	}
 }
 
 func TestSharedKernelDecisionIsDocumented(t *testing.T) {
@@ -5201,14 +5114,12 @@ func TestSharedKernelDecisionIsDocumented(t *testing.T) {
 		"Do not absorb CP orchestration, review, checkpoint, finalization, task-attempt, proof-harness, or retained-result semantics into shared execution/runtime claims.",
 		"Payload identity and artifact identity remain separate.",
 		"`execution_substrate.runtime_profile`",
-		"`control-plane-normal-shell/v1`",
 		"Reason",
 		"Scope",
 		"Removal condition",
-		"AGS publication claims, ARS discoverability/index shapes, ES public execution/lifecycle grammar, and the long-term workload-zone Vault runtime-config owner remain service-owned or reopened elsewhere",
+		"AGS publication claims, ARS discoverability/index shapes, and ES public execution/lifecycle grammar remain service-owned or reopened elsewhere",
 		"generated evidence, support bundles, retained bundles, reports, traces, logs, summaries, proof artifacts",
-		"This A0 decision preserves the current `control-plane-normal-shell/v1` compatibility edge.",
-		"It does not change the runtime path, runtime-profile selection mechanism, or `static-script` overlay behavior.",
+		"This A0 decision does not change the runtime path or the runtime-profile selection mechanism.",
 	} {
 		if !strings.Contains(sharedKernel, required) {
 			t.Fatalf("shared-kernel decision doc missing %q", required)
@@ -5221,7 +5132,7 @@ func TestSharedKernelDecisionIsDocumented(t *testing.T) {
 		"Kernel-level shared meaning stays limited to package identity, narrow derivation request-binding authorization, narrow execution/runtime claims ES actually enforces, and evidence canonicalization plus `seal` verification.",
 		"`internal/contracts/evidence` is not a cross-service semantic dumping ground.",
 		"generated evidence, `.out` workspaces, support bundles, retained bundles, reports, traces, logs, summaries, and proof artifacts do not become shared-kernel authority",
-		"Workstream A0 preserves the current `execution_substrate.runtime_profile` annotation and bounded `control-plane-normal-shell/v1` compatibility edge.",
+		"Workstream A0 preserves the current `execution_substrate.runtime_profile` annotation.",
 	} {
 		if !strings.Contains(record, required) {
 			t.Fatalf("Workstream A record missing Workstream A shared-kernel decision phrase %q", required)
@@ -5327,7 +5238,7 @@ func TestArtifactPublicationStorageDecisionIsDocumented(t *testing.T) {
 	for _, required := range []string{
 		"Workstream B artifact publication/storage/discoverability decision",
 		"B1 is the focused code-facing guardrail slice over this decision.",
-		"It adds tests that keep AGS publication output signed and evidence-producing, ARS discovery records runtime-facing, descriptor/manifest/index/support tuples secondary, payload and artifact identity distinct, `claims.package.identity` the identity surface ES consumes, Control Plane proof/example artifacts outside core semantics, and `control-plane-normal-shell/v1` compatibility unchanged.",
+		"It adds tests that keep AGS publication output signed and evidence-producing, ARS discovery records runtime-facing, descriptor/manifest/index/support tuples secondary, payload and artifact identity distinct, `claims.package.identity` the identity surface ES consumes, and Control Plane proof/example artifacts outside core semantics.",
 		"It makes no runtime implementation changes.",
 		"AGS publish-time ownership",
 		"ARS post-publication ownership",
@@ -5439,7 +5350,6 @@ func TestArtifactBoundaryGuardrailPostureIsDocumented(t *testing.T) {
 		"ES admission hot-path consumption",
 		"payload/artifact/package identity separation",
 		"CP proof/example non-authority",
-		"`control-plane-normal-shell/v1` compatibility",
 		"It does not redesign AGS, ARS, or ES runtime behavior.",
 	)
 
@@ -5628,7 +5538,6 @@ func TestESExecutionAdmissionModelDecisionIsDocumented(t *testing.T) {
 	for _, required := range []string{
 		"Workstream C ES public admission/execution model decision",
 		"Workstream D policy/authorization redesign",
-		"Workstream E runtime-config ownership redesign",
 		"Workstream F runtime-identity redesign",
 		"ES owns admission composition, prepare-time preflight, submit-time execution handoff, Nomad-backed lifecycle projection, retained opaque result-bundle ownership, and runtime handoff boundary enforcement.",
 		"`internal/contracts/evidence`",
@@ -5690,8 +5599,8 @@ func TestESExecutionAdmissionModelDecisionIsDocumented(t *testing.T) {
 
 	for _, required := range []string{
 		"`.docs/execution_lifecycle/es_execution_admission_model.md`",
-		"Runtime identity endpoint handoff and ES-owned subtree protection for the backing workspace",
-		"Current CP compatibility for publish -> prepare -> submit -> status/logs/result/cancel is a retained consumer edge.",
+		"Runtime-identity handoff selection, environment injection, reserved path layout, mount assembly, and Nomad job construction. No run has an identity today, so ES hands over none; the path `/run/es-runtime-identity` stays reserved",
+		"Current client compatibility for publish -> prepare -> submit -> status/logs/result/cancel is a retained consumer edge.",
 	} {
 		if !strings.Contains(boundaries, required) {
 			t.Fatalf("system boundaries doc missing Workstream C phrase %q", required)
@@ -5724,11 +5633,11 @@ func TestESExecutionAdmissionModelDecisionIsDocumented(t *testing.T) {
 		"Affected contract or boundary",
 		"Visibility",
 		"Removal condition",
-		"Current CP governed execution consumer path",
+		"Current governed execution client path",
 		"`GET /v1/executions:contract` producer declaration",
 		"`POST /v1/executions:prepare` bounded preflight surface",
-		"`invocation.annotations[\"execution_substrate.runtime_profile\"]` plus `control-plane-normal-shell/v1` and the current `static-script` overlay",
-		"Current `/execution/staged`, `/execution/run`, `/execution/run/result`, and run-scoped runtime-identity path conventions",
+		"`invocation.annotations[\"execution_substrate.runtime_profile\"]`",
+		"Current `/execution/staged`, `/execution/run`, `/execution/run/result`, and reserved `/run/es-runtime-identity` path conventions",
 		"Current `authority_handoff` field names and evidence-source labels",
 		"Current `outcome_evidence` JSON field layout and successful logs/result evidence headers",
 		"Current `GET /v1/executions/{run_id}/result` route plus retained `application/gzip` bundles keyed by public `run_id`",
@@ -5749,7 +5658,6 @@ func TestConsolidationCheckpointDocsContract(t *testing.T) {
 	tlsDecision := compactText(mustRead(t, ".docs/remote_alpha_operator_healthcheck_tls_signing_custody_decision.md"))
 	tlsResolution := compactText(mustRead(t, ".docs/remote_alpha_operator_healthcheck_tls_signing_custody_resolution.md"))
 	remoteAlpha := compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"))
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 
 	assertContainsAll(t, "Workstream C7 checkpoint status", checkpoint,
 		"Workstream C7 consolidation checkpoint",
@@ -5776,7 +5684,6 @@ func TestConsolidationCheckpointDocsContract(t *testing.T) {
 		"C6: ES Admission Policy Layer v0 and its configurable-input follow-up.",
 	)
 	assertContainsAll(t, "Workstream C7 compatibility edges", checkpoint,
-		"`control-plane-normal-shell/v1`.",
 		"`execution_substrate.runtime_profile`.",
 		"`GET /v1/executions:contract` remains a narrow producer declaration, not health/readiness/run authority.",
 		"`POST /v1/executions:prepare` remains bounded preflight, not hidden orchestration.",
@@ -5854,11 +5761,6 @@ func TestConsolidationCheckpointDocsContract(t *testing.T) {
 		"It preserves `operator-healthcheck-tls-renew` as blocked with `unsupported_signing_topology`",
 		"`operator-healthcheck-tls-renew` | blocked/status-only",
 	)
-	assertContainsAll(t, "CP and IM non-authority labels remain preserved", runbook,
-		"Control Plane owns orchestration, Temporal workflow state, review, checkpoint, finalization, intervention, and operator-facing control semantics.",
-		"CP consumes accepted ES surfaces but does not define ES core contracts.",
-		"IM readiness/profile/support-bundle/provenance artifacts remain evidence/projection/diagnostics only",
-	)
 	assertContainsNone(t, "Workstream C7 no TLS or authority widening claim", checkpoint,
 		"operator-healthcheck TLS replacement is unblocked",
 		"operator-healthcheck-tls-renew is eligible",
@@ -5881,7 +5783,6 @@ func TestProducerContractPrepareBoundaryTestsAreDocumented(t *testing.T) {
 	producerSection := compactDocSection(t, lifecycleContractsRaw, "## 4A. Producer Contract Declaration", "## 5. Prepare contract")
 	prepareSection := compactDocSection(t, lifecycleContractsRaw, "## 5. Prepare contract", "## 6. Submit contract")
 	boundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 
 	assertContainsAll(t, "C7 next safe producer/prepare slice", checkpoint,
 		"Producer Contract / Prepare Boundary Tests",
@@ -5897,15 +5798,19 @@ func TestProducerContractPrepareBoundaryTestsAreDocumented(t *testing.T) {
 		"Consumers must still use `/health`, submit-readiness checks, and `:prepare` for service health, environment readiness, and artifact-specific admission proof.",
 	)
 
+	assertContainsAll(t, "README on what /health proves", compactText(mustRead(t, "README.md")),
+		"In the current slice, ES `/health` proves only admission-oriented service health; the operator path layers Nomad/Docker checks on top before claiming submit readiness.",
+	)
+
 	assertContainsAll(t, "prepare boundary contract", prepareSection,
 		"`POST /v1/executions:prepare` returns bounded preflight success for a requested artifact execution without creating execution state.",
-		"Unsupported or disabled profile selections fail during `:prepare` before any run ID exists.",
+		"Any other value, and `agent/v1` on any other host, fails during `:prepare` before any run ID exists.",
 		"Successful `:prepare` returns bounded preflight success only, not execution state.",
 		"No `run_id` is created.",
 		"No Nomad job or eval ID is returned.",
 		"No scheduler handoff occurs.",
 		"No proto-execution state or durable ES execution record is created.",
-		"No workload-vault plan, signer detail, or workload identity detail is returned.",
+		"No signer detail is returned.",
 	)
 
 	for _, doc := range []struct {
@@ -5915,13 +5820,12 @@ func TestProducerContractPrepareBoundaryTestsAreDocumented(t *testing.T) {
 		{label: "Workstream C decision producer/prepare separation", text: decision},
 		{label: "execution lifecycle contracts producer/prepare separation", text: lifecycleContract},
 		{label: "system boundaries producer/prepare separation", text: boundaries},
-		{label: "CP consumer runbook producer/prepare separation", text: runbook},
 	} {
 		assertContainsAll(t, doc.label, doc.text,
 			"`GET /v1/executions:contract` remains a narrow producer compatibility declaration, not health, submit readiness, run authority, or a general capability registry.",
 			"`POST /v1/executions:prepare` remains bounded preflight and creates no run object or scheduler handoff.",
 			"`POST /v1/executions:submit` remains the MVP execution handoff surface: async, bounded receipt, and Nomad submission through ES.",
-			"Control Plane owns orchestration, Temporal workflow state, review, checkpoint, finalization, intervention, and operator-facing control semantics.",
+			"Orchestration, workflow state, review, checkpoint, finalization, intervention, and operator-facing control semantics belong to a consumer, not to ES, and no consumer defines ES core contracts.",
 			"IM readiness/profile/support-bundle/provenance artifacts remain evidence/projection/diagnostics only; they do not become ES or CP authority.",
 			"Runtime identity and workload credential handoff remain non-secret and workload-side; ES must not become a Vault token broker or Codex credential broker.",
 		)
@@ -5936,7 +5840,6 @@ func TestExecutionOwnershipGateIsDocumented(t *testing.T) {
 	boundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
 	lifecycleContracts := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
 	lifecycleDesign := compactText(mustRead(t, ".docs/execution_lifecycle/design.md"))
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 	mvp := compactText(mustRead(t, ".docs/mvp.md"))
 
 	for _, doc := range []struct {
@@ -5948,7 +5851,6 @@ func TestExecutionOwnershipGateIsDocumented(t *testing.T) {
 		{label: "system contracts C0 gate", text: contracts},
 		{label: "lifecycle contracts C0 gate", text: lifecycleContracts},
 		{label: "lifecycle design C0 gate", text: lifecycleDesign},
-		{label: "CP consumer runbook C0 gate", text: runbook},
 		{label: "MVP C0 gate", text: mvp},
 	} {
 		assertContainsAll(t, doc.label, doc.text,
@@ -5965,7 +5867,6 @@ func TestExecutionOwnershipGateIsDocumented(t *testing.T) {
 		{label: "Workstream C decision C0 ownership", text: decision},
 		{label: "system contracts C0 ownership", text: contracts},
 		{label: "system boundaries C0 ownership", text: boundaries},
-		{label: "CP consumer runbook C0 ownership", text: runbook},
 		{label: "MVP C0 ownership", text: mvp},
 	} {
 		assertContainsAll(t, doc.label, doc.text,
@@ -5990,7 +5891,6 @@ func TestBoundarySurfaceAssertionsAreDocumented(t *testing.T) {
 	boundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
 	lifecycleContracts := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
 	lifecycleDesign := compactText(mustRead(t, ".docs/execution_lifecycle/design.md"))
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 	mvp := compactText(mustRead(t, ".docs/mvp.md"))
 
 	coreBoundaryPhrases := []string{
@@ -6000,8 +5900,8 @@ func TestBoundarySurfaceAssertionsAreDocumented(t *testing.T) {
 		"`lifecycle_projection` remains a Nomad-backed projection with `source=nomad` and an opaque read-coordination revision; it is not a Nomad scheduler id, ES lifecycle store, or write guard.",
 		"`outcome_evidence` remains bounded evidence/projection; current labels are compatibility surfaces, not final scheduler/result/log/cancel vocabulary.",
 		"`authority_handoff` remains bounded non-secret runtime handoff evidence; it never becomes a live credential, lease, approval, or scheduler truth.",
-		"ES-retained result bundles remain opaque output artifacts owned by ES; CP may materialize, review, and finalize their contents semantically, but CP does not own the retained bundle as run-control state.",
-		"`control-plane-normal-shell/v1` and `execution_substrate.runtime_profile` compatibility remain preserved unless an explicit migration/versioning plan exists.",
+		"ES-retained result bundles remain opaque output artifacts owned by ES; a client may materialize, review, and finalize their contents semantically, but does not own the retained bundle as run-control state.",
+		"The `execution_substrate.runtime_profile` annotation remains preserved unless an explicit migration/versioning plan exists.",
 	}
 
 	for _, doc := range []struct {
@@ -6011,7 +5911,6 @@ func TestBoundarySurfaceAssertionsAreDocumented(t *testing.T) {
 		{label: "Workstream C decision boundary assertions", text: decision},
 		{label: "execution lifecycle contracts boundary assertions", text: lifecycleContracts},
 		{label: "execution lifecycle design boundary assertions", text: lifecycleDesign},
-		{label: "CP consumer runbook boundary assertions", text: runbook},
 	} {
 		assertContainsAll(t, doc.label, doc.text, coreBoundaryPhrases...)
 	}
@@ -6026,7 +5925,7 @@ func TestBoundarySurfaceAssertionsAreDocumented(t *testing.T) {
 		"`outcome_evidence` on status or cancel JSON and successful logs or result responses | `compatibility edge` | Keep the current evidence carriers and labels for the MVP, but do not treat the present vocabulary as the final scheduler, result, log, or cancellation model.",
 		"`authority_handoff` on submit or status | `compatibility edge` | Keep this as bounded non-secret runtime handoff evidence only. It never becomes live credential, lease, approval, or scheduler truth.",
 		"ES-retained result bundles remain opaque output artifacts owned by ES; CP may materialize, review, and finalize their contents semantically, but CP does not own the retained bundle as run-control state.",
-		"`control-plane-normal-shell/v1` plus `execution_substrate.runtime_profile` compatibility | `compatibility edge` | Keep this as the accepted opt-in CP normal-shell runtime edge for the MVP. It is not a general package-kind redesign or a transfer of CP control semantics into ES.",
+		"`execution_substrate.runtime_profile` compatibility | `compatibility edge` | Keep the annotation as the way a request selects a runtime profile. It is not a general package-kind redesign.",
 	)
 
 	for _, doc := range []struct {
@@ -6038,7 +5937,6 @@ func TestBoundarySurfaceAssertionsAreDocumented(t *testing.T) {
 		{label: "execution lifecycle design runtime identity boundary", text: lifecycleDesign},
 		{label: "system contracts runtime identity boundary", text: contracts},
 		{label: "system boundaries runtime identity boundary", text: boundaries},
-		{label: "CP consumer runbook runtime identity boundary", text: runbook},
 	} {
 		assertContainsAll(t, doc.label, doc.text,
 			"Runtime identity and workload credential handoff remain non-secret and workload-side; ES must not become a Vault token broker or Codex credential broker.",
@@ -6134,7 +6032,6 @@ func TestSubmitLifecycleProjectionGuardrailPostureIsDocumented(t *testing.T) {
 			"source=nomad",
 			"opaque same-run read-coordination",
 			"status/logs/result/cancel",
-			"`control-plane-normal-shell/v1`",
 			"does not redesign runtime behavior",
 		)
 	}
@@ -6179,7 +6076,6 @@ func TestRetainedResultAuthorityHandoffGuardrailPostureIsDocumented(t *testing.T
 	lifecycleDesign := compactText(mustRead(t, ".docs/execution_lifecycle/design.md"))
 	systemContracts := compactText(mustRead(t, ".docs/system_overview/contracts.md"))
 	systemBoundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 	artifactHygiene := compactText(mustRead(t, ".docs/system_overview/artifact_hygiene.md"))
 	postureSection := compactDocSection(t, decisionRaw, "## 6. Code-facing guardrail posture", "")
 
@@ -6198,14 +6094,14 @@ func TestRetainedResultAuthorityHandoffGuardrailPostureIsDocumented(t *testing.T
 			"C3 is the focused tests/docs guardrail slice for retained-result and `authority_handoff` boundaries.",
 			"C3 is guardrail work, not runtime redesign.",
 			"retained result bundles remain ES-owned opaque output artifacts",
-			"CP may materialize, review, checkpoint, and finalize retained result contents semantically, but CP does not own the retained bundle as run-control state.",
+			"a client may materialize, review, checkpoint, and finalize retained result contents semantically, but does not own the retained bundle as run-control state.",
 			"Retained result references, paths, manifests, archives, `.out` copies, and materialized workspaces are evidence/projection or implementation detail, not orchestration authority.",
 			"`GET /v1/executions/{run_id}/result` compatibility shape remains unchanged unless an explicit migration/versioning plan exists.",
 			"`authority_handoff` remains bounded non-secret runtime handoff evidence only.",
 			"`authority_handoff` never carries or implies live credentials, Vault tokens, Codex credentials, leases, approvals, operator authorization, CP workflow state, scheduler truth, or retained-result authority.",
 			"Runtime identity/Vault handoff remains workload-side and non-secret; ES does not become a Vault token broker or Codex credential broker.",
 			"`outcome_evidence` remains bounded evidence/projection; current labels remain compatibility surfaces.",
-			"`control-plane-normal-shell/v1` and `execution_substrate.runtime_profile` compatibility remain preserved unless an explicit migration/versioning plan exists.",
+			"The `execution_substrate.runtime_profile` annotation remains preserved unless an explicit migration/versioning plan exists.",
 		)
 	}
 
@@ -6221,10 +6117,6 @@ func TestRetainedResultAuthorityHandoffGuardrailPostureIsDocumented(t *testing.T
 		"Nomad integration",
 		"Control Plane behavior",
 	)
-	assertContainsAll(t, "runbook C3 retained-result and authority posture", runbook,
-		"Retained results are opaque tar.gz output material, not CP workflow truth, checkpoint truth, finalization truth, review authority, scheduler truth, or operator authority.",
-		"`authority_handoff` never carries live credentials, Vault tokens, Codex credentials, leases, approvals, operator authorization, CP workflow state, scheduler truth, or retained-result authority.",
-	)
 	assertContainsAll(t, "artifact hygiene C3 generated evidence non-authority", artifactHygiene,
 		"Generated evidence, `.out`, reports, traces, logs, summaries, support bundles, retained bundles, proof artifacts, and maintenance summaries remain non-authoritative evidence/projection.",
 	)
@@ -6238,7 +6130,6 @@ func TestRuntimeIdentityVaultHandoffGuardrailPostureIsDocumented(t *testing.T) {
 	lifecycleDesign := compactText(mustRead(t, ".docs/execution_lifecycle/design.md"))
 	systemContracts := compactText(mustRead(t, ".docs/system_overview/contracts.md"))
 	systemBoundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 	remoteAlpha := compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"))
 	artifactHygiene := compactText(mustRead(t, ".docs/system_overview/artifact_hygiene.md"))
 	postureSection := compactDocSection(t, decisionRaw, "## 6. Code-facing guardrail posture", "")
@@ -6253,7 +6144,6 @@ func TestRuntimeIdentityVaultHandoffGuardrailPostureIsDocumented(t *testing.T) {
 		{label: "lifecycle design C4 posture", text: lifecycleDesign},
 		{label: "system contracts C4 posture", text: systemContracts},
 		{label: "system boundaries C4 posture", text: systemBoundaries},
-		{label: "CP consumer runbook C4 posture", text: runbook},
 	} {
 		assertContainsAll(t, doc.label, doc.text,
 			"C4 is the focused tests/docs guardrail slice for runtime identity and Vault handoff boundaries.",
@@ -6268,10 +6158,10 @@ func TestRuntimeIdentityVaultHandoffGuardrailPostureIsDocumented(t *testing.T) {
 			"ES must not expose raw SPIRE socket access to workloads as public ES grammar.",
 			"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` remains the workload-facing identity endpoint contract rather than raw SPIRE socket access.",
 			"Runtime identity and Vault handoff evidence remains non-authoritative and redacted.",
-			"CP may consume runtime identity/Vault handoff evidence, but CP does not own credential acquisition, Vault tokens, SPIRE identity issuance, or ES runtime handoff boundaries.",
+			"A client may consume runtime identity/Vault handoff evidence, but does not own credential acquisition, Vault tokens, SPIRE identity issuance, or ES runtime handoff boundaries.",
 			"IM and Maintenance Agent may report diagnostics/readiness/status, but do not own runtime identity or Vault authority.",
-			"`control-plane-normal-shell/v1` and `execution_substrate.runtime_profile` compatibility remain preserved unless an explicit migration/versioning plan exists.",
-			"Existing workload-auth Remote Alpha helpers remain bounded operator/support surfaces, not ES token brokerage or production Vault readiness.",
+			"The `execution_substrate.runtime_profile` annotation remains preserved unless an explicit migration/versioning plan exists.",
+			"Existing Remote Alpha helpers for SPIRE and Vault remain bounded operator/support surfaces, not ES token brokerage or production Vault readiness.",
 		)
 	}
 
@@ -6281,14 +6171,12 @@ func TestRuntimeIdentityVaultHandoffGuardrailPostureIsDocumented(t *testing.T) {
 		"non-secret `authority_handoff` credential-location/configuration metadata",
 		"workload-zone Vault config as non-secret metadata",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` as the workload-facing endpoint contract",
-		"Remote Alpha workload-auth evidence as evidence/projection only",
 		"must not redesign runtime identity",
-		"must not run live Vault, SPIRE, reset/unseal, workload-auth, renewal, CP proof, IM refresh, support-bundle, binary deployment, or remote mutation helpers",
+		"must not run live Vault, SPIRE, reset/unseal, renewal, CP proof, IM refresh, support-bundle, binary deployment, or remote mutation helpers",
 	)
-	assertContainsAll(t, "remote alpha C4 workload-auth evidence", remoteAlpha,
-		"Existing workload-auth Remote Alpha helpers remain bounded operator/support surfaces, not ES token brokerage or production Vault readiness.",
+	assertContainsAll(t, "remote alpha C4 posture", remoteAlpha,
+		"Existing Remote Alpha helpers for SPIRE and Vault remain bounded operator/support surfaces, not ES token brokerage or production Vault readiness.",
 		"Runtime identity and Vault handoff evidence remains non-authoritative and redacted.",
-		"`readiness_not_claimed.*`: literal `not_claimed`",
 	)
 	assertContainsAll(t, "artifact hygiene C4 generated evidence non-authority", artifactHygiene,
 		"Runtime identity and Vault handoff evidence in summaries, outcome evidence, retained result metadata, support bundles, logs, reports, `.out`, and proof artifacts remains non-authoritative and redacted.",
@@ -6304,7 +6192,6 @@ func TestStatusLogsResultCancelCompatibilityGuardrailPostureIsDocumented(t *test
 	lifecycleDesign := compactText(mustRead(t, ".docs/execution_lifecycle/design.md"))
 	systemContracts := compactText(mustRead(t, ".docs/system_overview/contracts.md"))
 	systemBoundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 	artifactHygiene := compactText(mustRead(t, ".docs/system_overview/artifact_hygiene.md"))
 	postureSection := compactDocSection(t, decisionRaw, "## 6. Code-facing guardrail posture", "")
 
@@ -6318,7 +6205,6 @@ func TestStatusLogsResultCancelCompatibilityGuardrailPostureIsDocumented(t *test
 		{label: "lifecycle design C5 posture", text: lifecycleDesign},
 		{label: "system contracts C5 posture", text: systemContracts},
 		{label: "system boundaries C5 posture", text: systemBoundaries},
-		{label: "CP consumer runbook C5 posture", text: runbook},
 	} {
 		assertContainsAll(t, doc.label, doc.text,
 			"C5 is the focused tests/docs guardrail slice for current status/logs/result/cancel compatibility and non-authority posture.",
@@ -6344,10 +6230,9 @@ func TestStatusLogsResultCancelCompatibilityGuardrailPostureIsDocumented(t *test
 		"non-secret `authority_handoff` posture",
 		"raw logs/result payload opacity",
 		"generated-artifact non-authority",
-		"unchanged `control-plane-normal-shell/v1` compatibility",
 		"must not redesign status, logs, result, cancel",
 		"must not require new sanitization or interpretation of raw logs/result payloads",
-		"must not run live proof, remote validation, Vault, SPIRE, reset/unseal, workload-auth, renewal, CP proof, IM refresh, support-bundle, binary deployment, or remote mutation helpers",
+		"must not run live proof, remote validation, Vault, SPIRE, reset/unseal, renewal, CP proof, IM refresh, support-bundle, binary deployment, or remote mutation helpers",
 	)
 
 	statusSection := compactDocSection(t, lifecycleContractsRaw, "## 7. Status contract", "### Authority handoff read surface")
@@ -6375,11 +6260,6 @@ func TestStatusLogsResultCancelCompatibilityGuardrailPostureIsDocumented(t *test
 		"Control Plane intervention, approval, hold/resume/reject, Temporal, workflow, review, checkpoint, finalization",
 		"operator-approval, scheduler authority, or live credential/security fields",
 	)
-	assertContainsAll(t, "C5 runbook consumption boundary", runbook,
-		"Status/cancel JSON envelopes and successful logs/result headers are the compatibility envelopes CP may consume.",
-		"Raw logs and result bundles remain payload/output content; CP owns any semantic interpretation above ES",
-		"ES does not sanitize or promote that content into run-control authority.",
-	)
 	assertContainsAll(t, "artifact hygiene C5 generated evidence non-authority", artifactHygiene,
 		"Status/logs/result/cancel evidence, generated `.out` files, reports, traces, raw logs, summaries, support bundles, retained bundles, proof artifacts, Remote Alpha summaries, and Maintenance Agent summaries remain non-authoritative evidence/projection.",
 		"must not become CP run-control truth, ES lifecycle-store truth, scheduler authority, operator approval authority, credential authority, or the final scheduler/result/log/cancel vocabulary",
@@ -6400,7 +6280,6 @@ func TestLifecycleProjectionAuthorityLabelsAreDocumented(t *testing.T) {
 	cancelSection := compactDocSection(t, lifecycleContractsRaw, "## 10. Cancel contract", "## 11. Run-ID and scheduler lookup contract")
 	systemContracts := compactText(mustRead(t, ".docs/system_overview/contracts.md"))
 	systemBoundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 
 	assertContainsAll(t, "C7 lifecycle projection authority label slice", checkpoint,
 		"Lifecycle Projection Authority Labels",
@@ -6413,7 +6292,7 @@ func TestLifecycleProjectionAuthorityLabelsAreDocumented(t *testing.T) {
 		"Callers may compare equality/change for the same run only.",
 		"not a Control Plane workflow version or revision",
 		"not proof of freshness outside the documented same-run status read model",
-		"Control Plane owns orchestration, Temporal workflow state, review, checkpoint, finalization, intervention, and operator-facing control semantics.",
+		"Orchestration, workflow state, review, checkpoint, finalization, intervention, and operator-facing control semantics belong to a consumer, not to ES, and no consumer defines ES core contracts.",
 		"IM readiness/profile/support-bundle/provenance artifacts remain evidence/projection/diagnostics only; they do not become ES or CP authority.",
 	)
 	assertContainsAll(t, "status lifecycle projection authority labels", statusSection,
@@ -6436,7 +6315,6 @@ func TestLifecycleProjectionAuthorityLabelsAreDocumented(t *testing.T) {
 		"execution locator/allocation projection",
 		"retained-result route evolution",
 		"runtime identity handoff ownership",
-		"workload-zone runtime-config ownership",
 		"ARS discovery/index long-term shape remain reopened seams",
 	)
 	assertContainsAll(t, "status result logs cancel relationship", lifecycleContracts,
@@ -6476,13 +6354,6 @@ func TestLifecycleProjectionAuthorityLabelsAreDocumented(t *testing.T) {
 		"CP workflow versions or revisions",
 		"freshness proof outside the documented same-run read model",
 	)
-	assertContainsAll(t, "CP consumer lifecycle authority labels", runbook,
-		"Status responses include `lifecycle_projection.source` and",
-		"must treat the revision as opaque.",
-		"not a CP workflow version or revision",
-		"not proof of global freshness outside the documented same-run ES status read model",
-		"CP may use these labels to tell whether ES served a Nomad-backed status projection, accepted Nomad stop request receipt, Nomad task stdout body, or opaque ES-retained result bundle.",
-	)
 
 	for _, doc := range []struct {
 		label string
@@ -6492,7 +6363,6 @@ func TestLifecycleProjectionAuthorityLabelsAreDocumented(t *testing.T) {
 		{label: "decision authority labels", text: decision},
 		{label: "system contract authority labels", text: systemContracts},
 		{label: "system boundary authority labels", text: systemBoundaries},
-		{label: "CP runbook authority labels", text: runbook},
 	} {
 		assertContainsNone(t, doc.label, doc.text,
 			"`lifecycle_projection.revision` is a scheduler id",
@@ -6520,7 +6390,7 @@ func TestAdmissionPolicyLayerV0ContractIsDocumented(t *testing.T) {
 		"small ES-owned, replaceable policy-evaluation seam in the shared `:prepare`/`:submit` admission path",
 		"one built-in selected-pattern static-script content policy to prove the seam",
 		"ES remains the final admission-policy gate for ES-bound executions.",
-		"Control Plane may later preflight or render ES policy decisions, but CP is not the final ES admission gate.",
+		"A client may preflight or render ES policy decisions, but no client is the final ES admission gate.",
 		"IM remains readiness, provenance, and diagnostics only.",
 		"only through the explicit ARS payload digest relationship already discovered and cross-checked by ES admission",
 		"the ES-owned Admission Policy Layer v0 seam",
@@ -6564,7 +6434,7 @@ func TestAdmissionPolicyLayerV0ContractIsDocumented(t *testing.T) {
 	)
 	assertContainsAll(t, "system boundary C6 final authority", systemBoundaries,
 		"ES Admission Policy Layer v0 is ES-owned final admission policy for ES-bound executions.",
-		"does not make CP the final ES gate",
+		"does not make a client the final ES gate",
 		"make IM policy/run/runtime authority",
 	)
 	assertContainsAll(t, "artifact storage C6 bounded payload relationship", artifactStorage,
@@ -6712,7 +6582,6 @@ func TestExternalAuthorityAndEvidenceNonOwnershipIsDocumented(t *testing.T) {
 	boundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
 	lifecycleContracts := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
 	lifecycleDesign := compactText(mustRead(t, ".docs/execution_lifecycle/design.md"))
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 	mvp := compactText(mustRead(t, ".docs/mvp.md"))
 	artifactHygiene := compactText(mustRead(t, ".docs/system_overview/artifact_hygiene.md"))
 
@@ -6726,12 +6595,10 @@ func TestExternalAuthorityAndEvidenceNonOwnershipIsDocumented(t *testing.T) {
 		{label: "system boundaries external authority", text: boundaries},
 		{label: "lifecycle contracts external authority", text: lifecycleContracts},
 		{label: "lifecycle design external authority", text: lifecycleDesign},
-		{label: "CP consumer runbook external authority", text: runbook},
 		{label: "MVP external authority", text: mvp},
 	} {
 		assertContainsAll(t, doc.label, doc.text,
-			"Control Plane owns orchestration, Temporal workflow state, review, checkpoint, finalization, intervention, and operator-facing control semantics.",
-			"CP consumes accepted ES surfaces but does not define ES core contracts.",
+			"Orchestration, workflow state, review, checkpoint, finalization, intervention, and operator-facing control semantics belong to a consumer, not to ES, and no consumer defines ES core contracts.",
 			"IM readiness/profile/support-bundle/provenance artifacts remain evidence/projection/diagnostics only; they do not become ES or CP authority.",
 			"Maintenance Agent summaries remain scheduler/notifier/local-evidence outputs only and do not define ES route semantics.",
 		)
@@ -6863,7 +6730,7 @@ func TestPolicyAuthorizationBoundaryClarificationIsDocumented(t *testing.T) {
 	)
 
 	assertContainsAll(t, "ES boundary section", esBoundarySection,
-		"Composition across startup-owned runtime-config references, ARS, and EGS during prepare and submit, with CGS explicitly outside the current hot path",
+		"Composition across ARS and EGS during prepare and submit, with CGS explicitly outside the current hot path",
 		"CGS authorize decisions, policy-approval state, or runtime auth-plan truth as ES hot-path admission inputs, `authority_handoff` facts, `outcome_evidence`, or producer-contract truth",
 		"`verification.derivation_attestation.*` and `verification.workload_identity_binding.*` config/startup verifier shapes are residue from earlier admission forms.",
 	)
@@ -6873,23 +6740,23 @@ func TestPolicyAuthorizationBoundaryClarificationIsDocumented(t *testing.T) {
 		"CGS provides a direct authorize-only surface backed by authenticated caller/workload identity matching and explicit `id.conf` subject records.",
 		"CGS responses remain bounded to decision and audit facts; they do not become runtime auth plans or ES runtime handoff facts.",
 		"CGS is active, but it is intentionally not part of the current ES hot path.",
-		"This current split clarifies today’s boundary only. It does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"This current split clarifies today’s boundary only. It does not settle Workstream F runtime-identity handoff ownership.",
 	)
 
 	assertContainsAll(t, "configuration residue note", configuration,
 		"`verification.derivation_attestation.*` and `verification.workload_identity_binding.*` remain required because the current ES startup path still constructs those verifier shapes",
-		"those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning, not CGS policy truth, and not a settlement of Workstream E runtime-config ownership or Workstream F runtime-identity handoff",
+		"those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning, not CGS policy truth, and not a settlement of Workstream F runtime-identity handoff",
 	)
 
 	assertContainsAll(t, "admission model policy split", admissionModel,
 		"ES admission composition remains CGS-independent in the current hot path.",
-		"This decision does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"This decision does not settle Workstream F runtime-identity handoff ownership.",
 		"CGS authorize remains outside the current hot path.",
 	)
 
 	assertContainsAll(t, "implementation residue and independence", implementation,
 		"The current `verification.derivation_attestation` and `verification.workload_identity_binding` config groups remain startup verifier residue from earlier admission shapes.",
-		"they do not add active shared-kernel authorization meaning, CGS policy meaning, Workstream E runtime-config ownership, or Workstream F runtime-identity ownership.",
+		"they do not add active shared-kernel authorization meaning, CGS policy meaning, or Workstream F runtime-identity ownership.",
 		"CGS is not a current read dependency of `Prepare` or `Submit`",
 		"`Prepare` does not call CGS or consume a CGS authorize response.",
 		"`Submit` does not call CGS, and `authority_handoff` remains assembled from ES-selected runtime facts rather than CGS authorize output or policy-approval state.",
@@ -6981,7 +6848,7 @@ func TestVersioningGuardrailBeforeSemanticExpansionIsDocumented(t *testing.T) {
 		"D1a preserves that ES consumes no CGS facts.",
 		"any later ES-consumed authorization fact must be separately versioned and bounded",
 		"current CGS v1 authorize shape, subject grammar, or audit fields.",
-		"This decision does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"This decision does not settle Workstream F runtime-identity handoff ownership.",
 	)
 }
 
@@ -7045,7 +6912,7 @@ func TestCGSV2AuthorizeContractDesignIsDocumented(t *testing.T) {
 		"Control Plane review/approval/checkpoint/finalization semantics",
 		"ES remains a non-consumer in D1b.",
 		"`id.conf` evaluation behavior",
-		"D1b does not expand EGS beyond signer/artifact runtime-trust publication and does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff.",
+		"D1b does not expand EGS beyond signer/artifact runtime-trust publication and does not settle Workstream F runtime-identity handoff.",
 	)
 
 	assertContainsAll(t, "CGS D1b boundary design", cgsBoundarySection,
@@ -7076,7 +6943,7 @@ func TestCGSV2AuthorizeContractDesignIsDocumented(t *testing.T) {
 		"workload-zone Vault ownership facts",
 		"Control Plane review/approval/checkpoint/finalization semantics",
 		"D1b does not expand EGS beyond signer/artifact runtime-trust publication.",
-		"This current split clarifies today’s boundary only. It does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"This current split clarifies today’s boundary only. It does not settle Workstream F runtime-identity handoff ownership.",
 	)
 
 	assertContainsAll(t, "configuration D1b id.conf residue note", configuration,
@@ -7109,7 +6976,7 @@ func TestCGSV2AuthorizeContractDesignIsDocumented(t *testing.T) {
 		"workload-zone Vault ownership facts",
 		"identity-handoff facts",
 		"Control Plane review/approval/checkpoint/finalization semantics",
-		"This decision does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"This decision does not settle Workstream F runtime-identity handoff ownership.",
 	)
 
 	assertContainsAll(t, "EGS D1b non-expansion contract", egsContractSection,
@@ -7210,7 +7077,7 @@ func TestEGSVersionedRuntimeTrustWrapperDesignIsDocumented(t *testing.T) {
 		"Any future EGS versioned trust wrapper must distinguish signed runtime-trust payload facts, unsigned publication/discovery metadata, compatibility routing or API version, and non-authoritative service metadata.",
 		"That hypothetical future wrapper must not carry CGS authorization decisions, Control Plane review/approval/checkpoint/finalization semantics, runtime auth plans, Vault token material, JWT-SVIDs, credential payloads, scheduler truth, ES lifecycle/admission truth, runtime-config refs, workload-zone Vault ownership facts, runtime identity handoff facts, or AGS/ARS artifact-publication authority.",
 		"D1c keeps ES consuming EGS only for signer/artifact runtime trust from the signed payload and keeps ES consuming no CGS facts.",
-		"D1c does not change the accepted Workstream B artifact publication/storage/discoverability semantics, does not change the accepted Workstream C ES admission/runtime public model, and does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"D1c does not change the accepted Workstream B artifact publication/storage/discoverability semantics, does not change the accepted Workstream C ES admission/runtime public model, and does not settle Workstream F runtime-identity handoff ownership.",
 	)
 
 	assertContainsAll(t, "configuration D1c metadata note", configuration,
@@ -7224,15 +7091,15 @@ func TestEGSVersionedRuntimeTrustWrapperDesignIsDocumented(t *testing.T) {
 		"D1c keeps ES consuming EGS only for signed signer/artifact runtime trust.",
 		"EGS publication metadata remains outside the signed payload and outside ES hot-path admission facts.",
 		"D1c keeps any future EGS versioned runtime-trust wrapper design-only and requires explicit wrapper/payload/versioning before implementation.",
-		"D1c does not change the Workstream B AGS/ARS artifact publication/storage/discoverability decision, does not change the Workstream C ES admission/runtime public model, does not reopen the accepted Workstream A/B/C decisions, and does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff.",
+		"D1c does not change the Workstream B AGS/ARS artifact publication/storage/discoverability decision, does not change the Workstream C ES admission/runtime public model, does not reopen the accepted Workstream A/B/C decisions, and does not settle Workstream F runtime-identity handoff.",
 	)
 
 	assertContainsAll(t, "admission model D1c guardrail", admissionModel,
 		"D1c keeps any future EGS versioned runtime-trust wrapper design-only.",
 		"ES continues to consume EGS only for signed signer/artifact runtime trust, and EGS publication metadata remains outside the signed payload and outside ES hot-path admission facts.",
-		"Any future EGS semantic expansion must use explicit wrapper/payload/versioning before implementation and must not import CGS decisions, runtime-config ownership, runtime identity handoff, AGS/ARS artifact-publication authority, or Control Plane orchestration semantics into the EGS trust surface.",
+		"Any future EGS semantic expansion must use explicit wrapper/payload/versioning before implementation and must not import CGS decisions, runtime identity handoff, AGS/ARS artifact-publication authority, or Control Plane orchestration semantics into the EGS trust surface.",
 		"D1c does not change the accepted Workstream B artifact publication/storage/discoverability semantics or the accepted Workstream C ES admission/runtime public model.",
-		"This decision still does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"This decision still does not settle Workstream F runtime-identity handoff ownership.",
 	)
 }
 
@@ -7281,7 +7148,7 @@ func TestIDConfCompatibilityDowngradeIsDocumented(t *testing.T) {
 		"`id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` remain local to current CGS v1 evaluation only.",
 		"They are not a shared policy language, not ES admission policy truth, not EGS trust truth, not Control Plane review/approval/checkpoint/finalization policy truth, and not Infrastructure Manager readiness/profile/support-bundle authority truth.",
 		"`policy.id_conf_path` remains a CGS-local configuration pointer for current v1 only. It is not a repo-wide policy registry.",
-		"`id.conf` must not move into runtime-config ownership before Workstream E and must not fold into runtime-identity handoff before Workstream F.",
+		"`id.conf` must not fold into runtime-identity handoff before Workstream F.",
 		"The checked-in `cgs/policy/id.conf` baseline is implementation/config residue, not future product policy architecture.",
 		"D1d is design-only and docs/tests-only.",
 		"It does not change current `POST /v1/credential/authorize` behavior, does not implement CGS v2, and does not change the current `id.conf` grammar, `policy.id_conf_path`, or checked-in `cgs/policy/id.conf` baseline.",
@@ -7291,15 +7158,15 @@ func TestIDConfCompatibilityDowngradeIsDocumented(t *testing.T) {
 	assertContainsAll(t, "CGS D1d boundary seam", cgsBoundarySection,
 		"D1d keeps `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` as CGS-local current-v1 compatibility/config residue rather than a shared policy language or repo-wide policy registry.",
 		"D1d keeps those surfaces out of ES admission policy truth, EGS trust truth, Control Plane review/approval/checkpoint/finalization policy truth, and Infrastructure Manager readiness/profile/support-bundle authority truth.",
-		"D1d keeps `id.conf` out of Workstream E runtime-config ownership and Workstream F runtime-identity handoff.",
+		"D1d keeps `id.conf` out of Workstream F runtime-identity handoff.",
 		"D1d is design-only and docs/tests-only.",
-		"It does not change current `POST /v1/credential/authorize` behavior, does not implement CGS v2, and does not change EGS trust semantics, ES admission behavior, Workstream E runtime-config ownership, or Workstream F runtime-identity handoff.",
+		"It does not change current `POST /v1/credential/authorize` behavior, does not implement CGS v2, and does not change EGS trust semantics, ES admission behavior, or Workstream F runtime-identity handoff.",
 	)
 
 	assertContainsAll(t, "architecture D1d seam", architecture,
 		"D1d keeps `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` as current-CGS-v1 compatibility/config residue local to CGS v1 evaluation only.",
 		"They are not a shared policy language, not ES admission policy input, not EGS trust input, not Control Plane review/approval/checkpoint/finalization policy input, and not Infrastructure Manager readiness/profile/support-bundle authority input.",
-		"D1d keeps `id.conf` out of Workstream E runtime-config ownership and Workstream F runtime-identity handoff.",
+		"D1d keeps `id.conf` out of Workstream F runtime-identity handoff.",
 		"Future policy-input redesign requires explicit Workstream D follow-up and a versioned CGS contract if CGS semantics change.",
 	)
 
@@ -7310,214 +7177,64 @@ func TestIDConfCompatibilityDowngradeIsDocumented(t *testing.T) {
 		"they are not EGS trust truth",
 		"they are not Control Plane review/approval/checkpoint/finalization policy truth",
 		"they are not Infrastructure Manager readiness/profile/support-bundle authority truth",
-		"D1d does not move `id.conf` into Workstream E runtime-config ownership or Workstream F runtime-identity handoff",
+		"D1d does not move `id.conf` into Workstream F runtime-identity handoff",
 	)
 
 	assertContainsAll(t, "ES boundary D1d non-consumer seam", esBoundarySection,
 		"D1 keeps ES consuming no CGS facts.",
 		"D1d keeps `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` outside the ES admission model.",
-		"They remain CGS-local current-v1 compatibility/config residue, not ES admission policy truth, runtime-config ownership input, or runtime-identity handoff input.",
+		"They remain CGS-local current-v1 compatibility/config residue, not ES admission policy truth or runtime-identity handoff input.",
 	)
 
 	assertContainsAll(t, "admission model D1d seam", admissionModel,
 		"D1d keeps `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` outside the ES admission model.",
-		"They remain CGS-local current-v1 compatibility/config residue, not ES admission policy truth, runtime-config ownership input, or runtime-identity handoff input.",
-		"D1d does not implement CGS v2, does not change EGS trust semantics, does not change ES admission behavior, and still does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"They remain CGS-local current-v1 compatibility/config residue, not ES admission policy truth or runtime-identity handoff input.",
+		"D1d does not implement CGS v2, does not change EGS trust semantics, does not change ES admission behavior, and still does not settle Workstream F runtime-identity handoff ownership.",
 	)
 }
 
-func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
-	plansRaw := mustRead(t, "PLANS.md")
-	decisionRaw := mustRead(t, ".docs/system_overview/runtime_config_ownership.md")
-	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
-	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
-	architectureRaw := mustRead(t, ".docs/system_overview/architecture.md")
-	configurationRaw := mustRead(t, ".docs/system_overview/configuration.md")
-	admissionModelRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
-	lifecycleContractsRaw := mustRead(t, ".docs/execution_lifecycle/contracts.md")
-	implementationRaw := mustRead(t, ".docs/execution_lifecycle/implementation.md")
-
-	decision := compactText(decisionRaw)
-	architecture := compactText(architectureRaw)
-	configuration := compactText(configurationRaw)
-	admissionModel := compactText(admissionModelRaw)
-
-	recordD := workstreamRecord(t, "D")
-	recordE := workstreamRecord(t, "E")
-	workstreamF := compactDocSection(t, plansRaw, "### Workstream F - Runtime Identity Handoff Reset", "## Host And Runtime Boundary Rules")
-	runtimeConfigContract := compactDocSection(t, contractsRaw, "## 4. Workload-Zone Vault Runtime-Config Contract", "## 5. AGS Publication Contract")
-	runtimeConfigBoundary := compactDocSection(t, boundariesRaw, "## 5. Workload-zone Vault runtime-config surface", "## 6. ARS boundary")
-	esBoundary := compactDocSection(t, boundariesRaw, "## 8. ES boundary", "## 9. EGS boundary")
-	prepareContract := compactDocSection(t, lifecycleContractsRaw, "## 5. Prepare contract", "## 6. Submit contract")
-	authorityHandoffContract := compactDocSection(t, lifecycleContractsRaw, "### Authority handoff read surface", "### Error contract")
-	implementationApp := compactDocSection(t, implementationRaw, "## 5. Application wiring", "## 6. Prepare path implementation")
-	implementationPrepare := compactDocSection(t, implementationRaw, "## 6. Prepare path implementation", "## 7. Submit path implementation")
-
-	assertContainsAll(t, "Workstream D record checkpoint remains open", recordD,
-		"D0-D1d completed the guardrail/design phase.",
-		"Workstream D remains open;",
-		"No D2 behavior-changing slice is required before Workstream E planning.",
-		"D1 does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff.",
+// TestNoWorkloadVaultConfigurationIsDocumented holds what the removal of the
+// workload-zone Vault configuration left behind: the rules of the Workstream E
+// record, which bind the configuration that WI-3e brings, and nothing that
+// sends a reader to the page or the package that went.
+func TestNoWorkloadVaultConfigurationIsDocumented(t *testing.T) {
+	assertContainsAll(t, "Workstream E record", workstreamRecord(t, "E"),
+		"Workstream E was about one configuration, that of the workload-zone Vault. It is gone: no run has a workload identity, so ES has no reason to read it. The reference in `es.json`, `workload_vault_auth`, `internal/contracts/runtimeconfig` and the page `runtime_config_ownership.md`, which recorded the E0 ownership decision, were removed with it.",
+		"WI-3e brings a configuration of that Vault back, together with named workload identities (`.docs/system_overview/named_workload_identities.md`, section 6). Its owner and its versions are decided there. These rules of E0 bind it:",
+		"- Its meaning is owned by the contract that defines its type, not by ARS blob mechanics, ES startup placement, CGS, EGS publication metadata, IM profiles, support bundles, or CP orchestration.",
+		"- ARS owns blob storage and read by digest only.",
+		"- It does not broker Vault tokens, JWT-SVIDs, secret payloads, leases, Codex credential material, or runtime identity handoff.",
+		"- A CA certificate for the workload-zone Vault in it is non-secret TLS/env-based trust configuration only.",
+		"- ES never serves a run that needs it before the reference to it is configured and validated.",
+		"- CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, ES retained bundles, ES `outcome_evidence`, ES `authority_handoff`, IM profiles, support bundles, logs, traces, reports, `.out` artifacts, and CP review/approval/checkpoint/finalization state are not authority for it.",
 	)
-	assertContainsAll(t, "Workstream E record E0 status", recordE,
-		"The Workstream E runtime-config ownership decision is recorded in `.docs/system_overview/runtime_config_ownership.md`.",
-		"E0 is docs/tests-only.",
-		"Runtime-config semantics are owned by the runtime-config contract surface.",
-		"The current typed shared schema for workload-zone Vault runtime config is `internal/contracts/runtimeconfig`.",
-		"ARS owns blob storage and read by digest only.",
-		"ES is the current runtime-config consumer and lookup orchestrator during `:prepare` and `:submit`.",
-		"ES startup config currently carries the required workload-zone Vault runtime-config reference. That placement is compatibility/config residue on a reopened ownership seam, not the declared final owner.",
-		"The startup guarantee remains: the required typed runtime-config reference must be configured and validated before ES serves governed execution traffic.",
-		"The digest-only ref shape is active as a temporary compatibility edge and bounded current surface",
-		"There is no ACS hop in the runtime-config path.",
-		"Runtime-config does not broker Vault tokens, JWT-SVIDs, secret payloads, leases, Codex credential material, or runtime identity handoff.",
-		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior, not a generalized runtime-auth-plan contract.",
-		"`authority_handoff.runtime_config_refs` is non-secret handoff evidence only, not runtime-config authority or live credential truth.",
-		"E0 preserves `GET /v1/executions:contract`, `POST /v1/executions:prepare`, `control-plane-normal-shell/v1`, CP compatibility, and M6 support-bundle inputs.",
-		"E0 does not settle Workstream F runtime-identity handoff, does not reopen Workstreams A/B/C, does not mark full Workstream D complete, and does not mark full Workstream E complete.",
-	)
-	assertContainsAll(t, "PLANS Workstream F dependency", workstreamF,
+	assertContainsAll(t, "PLANS Workstream F dependency", compactDocSection(t, mustRead(t, "PLANS.md"), "### Workstream F - Runtime Identity Handoff Reset", "## Host And Runtime Boundary Rules"),
 		"Dependencies: - Workstream C - Workstream D - Workstream E",
 	)
-
-	assertContainsAll(t, "runtime-config ownership decision summary", decision,
-		"E0 documents the current ownership model before any behavior-changing Workstream E implementation.",
-		"Runtime-config semantics are owned by the runtime-config contract surface, not by ARS blob mechanics, ES startup placement, CGS, EGS publication metadata, IM profiles, support bundles, or CP orchestration.",
-		"The current typed shared schema for workload-zone Vault runtime config is `internal/contracts/runtimeconfig`.",
-		"ARS owns blob storage and blob read by digest.",
-		"ES is the current runtime-config consumer and lookup orchestrator during `:prepare` and `:submit`.",
-		"That placement is compatibility/config residue on a reopened ownership seam, not the declared final owner.",
-		"This is a reference-availability guarantee, not a new E0 guarantee that the ARS blob has been fetched before startup completes.",
-		"The digest-only reference shape is active today as a temporary compatibility edge and bounded current surface.",
-		"There is no ACS hop in the runtime-config path.",
-		"Runtime-config does not broker Vault tokens, JWT-SVIDs, secret payloads, leases, Codex credential material, or runtime identity handoff.",
-		"Optional workload-zone Vault CA trust material remains standard non-secret TLS/env-based trust configuration only.",
-		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior.",
-		"`authority_handoff.runtime_config_refs` is non-secret handoff evidence only.",
-		"E0 preserves ES public execution DTOs, `GET /v1/executions:contract`, `POST /v1/executions:prepare`, and `control-plane-normal-shell/v1`.",
-		"E0 does not settle Workstream F runtime-identity handoff.",
-		"E0 does not reopen Workstream A, Workstream B, or Workstream C. It does not mark full Workstream D complete and does not mark full Workstream E complete.",
+	assertContainsAll(t, "system contracts workload-zone Vault configuration", compactDocSection(t, mustRead(t, ".docs/system_overview/contracts.md"), "## 4. Workload-Zone Vault Runtime-Config Contract", "## 5. AGS Publication Contract"),
+		"There is no such contract today. No run has a workload identity (section 10), so ES has no configuration of the workload-zone Vault: `es.json` has no reference to one, no shared type describes one, and ES reads none from ARS.",
+		"WI-3e brings such a configuration back together with named workload identities (`named_workload_identities.md`, section 6). The rules that then bind it are in the Workstream E record of `.docs/standing_rules/workstream_decisions.md`: its meaning is owned by the contract that defines its type, ARS only stores and returns its bytes by digest, and it carries no token, secret or lease.",
+	)
+	assertContainsAll(t, "system boundaries workload-zone Vault configuration", compactDocSection(t, mustRead(t, ".docs/system_overview/boundaries.md"), "## 5. Workload-zone Vault runtime-config surface", "## 6. ARS boundary"),
+		"There is no such surface today: no run has a workload identity, so ES has no configuration of the workload-zone Vault. WI-3e brings one back (`named_workload_identities.md`, section 6), under the rules of the Workstream E record in `.docs/standing_rules/workstream_decisions.md`.",
 	)
 
-	dExclusions := compactDocSection(t, decisionRaw, "## 6. Required D exclusions", "## 7. Workstream F stop lines")
-	assertContainsAll(t, "runtime-config ownership D exclusions", dExclusions,
-		"CGS authorize output",
-		"`id.conf`",
-		"`policy.id_conf_path`",
-		"`audit.policy_version`",
-		"EGS `publication.version`",
-		"EGS unsigned publication metadata",
-		"AGS `policy_decisions`",
-		"ES retained bundles",
-		"ES `outcome_evidence`",
-		"ES `authority_handoff`",
-		"IM profiles",
-		"support bundles",
-		"logs, traces, reports, and `.out` artifacts",
-		"CP review/approval/checkpoint/finalization state",
-		"These exclusions preserve the accepted D0-D1d guardrails.",
-	)
-
-	fStopLines := compactDocSection(t, decisionRaw, "## 7. Workstream F stop lines", "## 8. Remaining Workstream E seams")
-	assertContainsAll(t, "runtime-config ownership F stop lines", fStopLines,
-		"runtime identity handoff ownership",
-		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT`",
-		"SPIRE or Vault handoff implementation",
-		"reserved runtime paths",
-		"runtime helper behavior",
-		"workload UID/GID or task-user semantics",
-		"Vault JWT login protocol",
-		"token, lease, or credential lifecycle semantics",
-		"That remains Workstream F.",
-	)
-
-	assertContainsAll(t, "system contracts runtime-config E0 alignment", runtimeConfigContract,
-		"`runtime_config_ownership.md`",
-		"There is no ACS hop in the runtime-config path.",
-		"Runtime-config semantics are owned by the runtime-config contract surface",
-		"Runtime-config does not broker Vault tokens, JWT-SVIDs, secret payloads, leases, Codex credential material, or runtime identity handoff.",
-		"ES is the current runtime-config consumer and lookup orchestrator during `:prepare` and `:submit`.",
-		"ARS owns blob storage and retrieval by digest only. ARS does not own workload-zone Vault runtime-config semantics.",
-		"ES startup-config placement of `runtime_config.workload_zone_vault_config_ref` is compatibility/config residue on a reopened ownership seam",
-		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior, not a generalized runtime-auth-plan contract.",
-		"`authority_handoff.runtime_config_refs` is non-secret handoff evidence only, not runtime-config authority or live credential truth.",
-	)
-
-	assertContainsAll(t, "system boundaries runtime-config E0 alignment", runtimeConfigBoundary,
-		"Runtime-config semantics for the current workload-zone Vault reference/blob surface",
-		"ARS blob mechanics as semantic ownership of workload-zone Vault config",
-		"Runtime-config authority from CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, ES retained bundles, ES `outcome_evidence`, ES `authority_handoff`, IM profiles, support bundles, logs, traces, reports, `.out` artifacts, or CP review/approval/checkpoint/finalization state",
-		"Vault tokens, JWT-SVIDs, secret payloads, leases, Codex credential material, or runtime identity handoff",
-		"No ACS hop exists in the current runtime-config path",
-		"ES startup-config placement of `runtime_config.workload_zone_vault_config_ref` is compatibility/config residue on a reopened ownership seam.",
-		"The digest-only ref shape is an active temporary compatibility edge and bounded current surface.",
-		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior, not a generalized runtime-auth-plan contract.",
-		"`authority_handoff.runtime_config_refs` is non-secret handoff evidence only, not runtime-config authority or live credential truth.",
-	)
-
-	assertContainsAll(t, "ES boundary runtime-config E0 alignment", esBoundary,
-		"Current runtime-config consumer and lookup orchestration during prepare and submit",
-		"`internal/contracts/runtimeconfig`",
-		"Runtime-config semantic ownership beyond ES's current consumer/lookup role",
-		"`authority_handoff.runtime_config_refs` as runtime-config authority or live credential truth",
-	)
-
-	assertContainsAll(t, "architecture runtime-config E0 alignment", architecture,
-		"`.docs/system_overview/runtime_config_ownership.md`: runtime-config semantics live in the runtime-config contract surface, ARS owns blob storage/read by digest only, and ES is the current consumer and lookup orchestrator.",
-		"ES startup config currently carries the required workload-zone Vault runtime-config reference as compatibility/config residue on a reopened ownership seam",
-		"does that runtime-config lookup directly, with no ACS hop",
-		"`internal/contracts/runtimeconfig` owns the typed semantics, ARS owns blob storage/read by digest",
-		"ARS blob mechanics, ES startup placement, CGS, EGS publication metadata, IM profiles, support bundles, CP orchestration state, and evidence/report artifacts are not runtime-config authority.",
-		"ES startup-config placement of `runtime_config.workload_zone_vault_config_ref`, the digest-only ref shape, and `workload_vault_auth.default_mode` are compatibility/config residue or bounded current surfaces for Workstream E",
-	)
-
-	assertContainsAll(t, "configuration runtime-config E0 alignment", configuration,
-		"Runtime-config semantics live in the runtime-config contract surface; the current typed shared schema is `internal/contracts/runtimeconfig`.",
-		"ARS owns blob storage/read by digest only. ES is the current runtime-config consumer and lookup orchestrator during prepare and submit.",
-		"There is no ACS hop in the runtime-config path.",
-		"the required typed runtime-config reference must be configured and validated before ES serves governed execution traffic",
-		"not a startup blob-fetch guarantee",
-		"the digest-only ref shape is active as a temporary compatibility edge and bounded current surface",
-		"optional `ca_bundle_pem` remains non-secret TLS trust material",
-		"runtime-config does not broker Vault tokens, JWT-SVIDs, secret payloads, leases, Codex credential material, or runtime identity handoff",
-		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior, not a generalized runtime-auth-plan contract",
-	)
-
-	assertContainsAll(t, "admission model runtime-config E0 alignment", admissionModel,
-		"`.docs/system_overview/runtime_config_ownership.md`",
-		"`internal/contracts/runtimeconfig` owns the typed semantics, ARS owns blob storage/read by digest only, and ES is the current consumer and lookup orchestrator during `:prepare` and `:submit`. There is no ACS hop.",
-		"ES startup-config placement of the required runtime-config ref is compatibility/config residue on a reopened Workstream E ownership seam.",
-		"The startup guarantee is that the typed ref is configured and validated before ES serves governed execution traffic",
-		"`authority_handoff.runtime_config_refs` is non-secret handoff evidence only.",
-		"Workload-zone Vault runtime-config lookup | `bounded slice rule`",
-		"Current `authority_handoff.runtime_config_refs` digest evidence",
-		"Do not treat ARS blob mechanics, ES startup placement, CGS authorize output, EGS publication metadata, IM profiles, support bundles, logs, traces, reports, retained bundles, `.out` artifacts, CP review/approval/checkpoint/finalization state, `authority_handoff`, or `outcome_evidence` as runtime-config authority.",
-	)
-
-	assertContainsAll(t, "execution lifecycle prepare runtime-config E0 alignment", prepareContract,
-		"`.docs/system_overview/runtime_config_ownership.md`",
-		"runtime-config semantics live in `internal/contracts/runtimeconfig`, ARS owns blob storage/read by digest only, ES is the current consumer and lookup orchestrator, and no ACS hop exists.",
-		"ES startup-config placement of the required runtime-config reference is compatibility/config residue on a reopened ownership seam",
-		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior, not a generalized runtime-auth-plan contract.",
-	)
-	assertContainsAll(t, "execution lifecycle authority handoff runtime-config E0 alignment", authorityHandoffContract,
-		"`authority_handoff.runtime_config_refs` is non-secret handoff evidence only.",
-		"`runtime_config_refs` inside `authority_handoff` identifies the selected workload-zone Vault config digest as evidence only.",
-		"must not be used as runtime-config authority or live credential truth",
-	)
-
-	assertContainsAll(t, "execution implementation runtime-config E0 alignment", compactText(implementationApp+" "+implementationPrepare),
-		"`.docs/system_overview/runtime_config_ownership.md`",
-		"Runtime-config semantics live in `internal/contracts/runtimeconfig`; ARS owns blob storage/read by digest only; ES is the current consumer and lookup orchestrator.",
-		"That startup rule is a typed reference-availability guarantee, not a startup blob-fetch guarantee and not final runtime-config ownership by ES startup config.",
-		"There is no ACS hop in this runtime-config path.",
-		"CGS is not a current read dependency of `Prepare` or `Submit`",
-		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior, not a generalized runtime-auth-plan contract.",
-	)
-
-	assertContainsAll(t, "Workstream E record E0 global docs", recordE,
-		"E0 preserves `GET /v1/executions:contract`, `POST /v1/executions:prepare`, `control-plane-normal-shell/v1`, CP compatibility, and M6 support-bundle inputs.",
-	)
+	for _, gone := range []string{".docs/system_overview/runtime_config_ownership.md", "internal/contracts/runtimeconfig"} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("%s is back (%v): WI-3e decides where the workload-zone Vault configuration lives, and this test changes with it", gone, err)
+		}
+	}
+	files, _ := repositoryFiles(t)
+	for _, page := range files {
+		if !strings.HasSuffix(page, ".md") {
+			continue
+		}
+		text := mustRead(t, page)
+		if page == ".docs/standing_rules/workstream_decisions.md" {
+			text = strings.Replace(compactText(text), workstreamRecord(t, "E"), "", 1)
+		}
+		assertContainsNone(t, page, text, "runtime_config_ownership", "contracts/runtimeconfig")
+	}
 }
 
 func TestRuntimeConfigOwnershipKeepsESCGSOutOfESInternal(t *testing.T) {
@@ -7579,8 +7296,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"F0 - Runtime Identity Handoff Ownership Decision",
 		"F0 is docs/tests-only.",
 		"The F0 decision is recorded in `.docs/system_overview/runtime_identity_handoff.md`.",
-		"Runtime identity handoff is currently ES-selected and platform-delivered.",
-		"ES owns handoff selection, env injection, reserved path layout, mounts, and Nomad job construction for the current slice.",
+		"Runtime identity handoff is ES-selected and platform-delivered. For a run with an identity, ES owns handoff selection, env injection, reserved path layout, mounts, and Nomad job construction. No run has one today.",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract.",
 		"It is not raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
 		"The runtime supervisor/helper owns the in-task endpoint implementation, helper-private SPIRE traversal, readiness-before-workload, and root-to-workload privilege boundary",
@@ -7589,18 +7305,17 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases, Codex credential material, or credential payloads.",
 		"Current helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces are bounded or compatibility-heavy, not final generalized architecture.",
 		"Capability validation remains behavior-based and local to validation boundaries",
-		"F0 does not change runtime-config ownership from E0/E1",
-		"does not change CP compatibility or `control-plane-normal-shell/v1`",
-		"does not change M6 support-bundle inputs",
+		"F0 does not consume or promote D seams, and does not change M6 support-bundle inputs.",
 		"F0 does not reopen Workstreams A/B/C, does not mark full Workstream D complete, does not mark full Workstream E complete, and does not mark full Workstream F complete.",
 		"Full Workstream F remains open",
 		"F0 does not claim full ES/runtime de-root, rootless Nomad client, production readiness, production Vault readiness, or generalized remote deployment architecture.",
 	)
 
 	assertContainsAll(t, "runtime-identity ownership decision summary", decision,
+		"No run has a workload identity today: the one that all runs shared is gone (section 11.5). Sections 2 to 10 say who owns what in the handoff to a run that has one. The code they describe stays in `es/runtimehelper`, with its tests, and WI-3e puts it back to use for named identities (`.docs/system_overview/named_workload_identities.md`).",
 		"F0 documents the current ownership model before any behavior-changing Workstream F implementation.",
-		"Runtime identity handoff is currently ES-selected and platform-delivered.",
-		"ES owns handoff selection, environment injection, reserved path layout, mounts, and Nomad job construction for the current slice.",
+		"Runtime identity handoff is ES-selected and platform-delivered.",
+		"ES owns handoff selection, environment injection, reserved path layout, mounts, and Nomad job construction.",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract.",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is not raw SPIRE socket exposure, not Vault token brokerage, not runtime-config authority, and not a secret payload.",
 		"The runtime supervisor/helper owns the in-task endpoint implementation, helper-private SPIRE traversal, readiness-before-workload, and the root-to-workload privilege boundary",
@@ -7610,8 +7325,8 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"Current helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces are bounded or compatibility-heavy.",
 		"Capability validation remains behavior-based and local to validation boundaries",
 		"Workload-visible discovery is explicit while implementation remains platform-owned.",
-		"F0 does not change runtime-config ownership from E0/E1",
-		"F0 preserves ES public execution DTOs, `GET /v1/executions:contract`, `POST /v1/executions:prepare`, `control-plane-normal-shell/v1`, CP compatibility, and M6 support-bundle inputs.",
+		"F0 does not consume or promote D seams, or widen CP, IM, support-bundle, report, trace, retained-bundle, profile, log, or `.out` authority.",
+		"F0 preserves ES public execution DTOs, `GET /v1/executions:contract`, `POST /v1/executions:prepare`, and M6 support-bundle inputs.",
 		"F0 does not claim full ES/runtime de-root, rootless Nomad client, production readiness, production Vault readiness, or generalized remote deployment architecture.",
 		"F0 does not reopen Workstream A, Workstream B, or Workstream C. It does not mark full Workstream D complete, does not mark full Workstream E complete, and does not mark full Workstream F complete.",
 	)
@@ -7621,10 +7336,12 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"| `EXEC_WORKLOAD_IDENTITY_ENDPOINT` | `Current invariant`, `Bounded slice rule` |",
 		"| Raw SPIRE Workload API socket | `Security-sensitive secret-bearing surface`, `Temporary compatibility edge` |",
 		"| Runtime supervisor/helper endpoint implementation | `Bounded slice rule`, `Implementation detail`, `Workstream F stop line` |",
-		"| Helper start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, no supplemental groups | `Temporary compatibility edge`, `Bounded slice rule` |",
+		"| Helper and supervisor start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, no supplemental groups | `Temporary compatibility edge`, `Bounded slice rule` | These are current compatibility-heavy runtime boundaries needed by the landed slice. Every run has them, with or without an identity.",
+		"| `Temporary compatibility edge`, `Reopened redesign seam` | No run has these paths today. `/run/es-runtime-identity` stays reserved, so no caller mount overlaps it, but the path layout remains reopened. |",
+		"| A configuration of the workload-zone Vault and a reference to it | `Workstream F stop line` | None exists today. WI-3e brings one back under the rules of the Workstream E record. It is not runtime-identity or credential authority. |",
 		"| SPIRE JWT-SVID issuance | `Current invariant`, `Security-sensitive secret-bearing surface` |",
 		"| Vault token, secret, and lease issuance | `Current invariant`, `Security-sensitive secret-bearing surface` |",
-		"| `authority_handoff` and `authority_handoff.runtime_config_refs` | `Non-authority evidence/projection` |",
+		"| `authority_handoff` | `Non-authority evidence/projection` |",
 	)
 
 	dExclusions := compactDocSection(t, decisionRaw, "## 6. Required D exclusions", "## 7. Required E exclusions")
@@ -7642,14 +7359,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 
 	eExclusions := compactDocSection(t, decisionRaw, "## 7. Required E exclusions", "## 8. Required evidence exclusions")
 	assertContainsAll(t, "runtime-identity E exclusions", eExclusions,
-		"runtime-config refs",
-		"`authority_handoff.runtime_config_refs`",
-		"ARS blob storage/read mechanics",
-		"digest-only runtime-config refs",
-		"`workload_vault_auth.default_mode`",
-		"runtime-config ownership docs/tests",
-		"E0/E1 startup-guarantee tests",
-		"These exclusions preserve the accepted E0/E1 guardrails.",
+		"None of the following are runtime-identity or credential authority: - a configuration of the workload-zone Vault - a reference to that configuration, by digest or otherwise - ARS blob storage/read mechanics",
 	)
 
 	evidenceExclusions := compactDocSection(t, decisionRaw, "## 8. Required evidence exclusions", "## 9. Workstream F stop lines")
@@ -7672,7 +7382,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"public DTOs, route handlers, or wire shapes",
 		"`GET /v1/executions:contract`",
 		"`POST /v1/executions:prepare`",
-		"runtime-config schema/source files or ownership",
+		"the owner of a configuration of the workload-zone Vault",
 		"ES-to-CGS dependency",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` behavior",
 		"SPIRE/Vault handoff implementation",
@@ -7686,76 +7396,70 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 
 	assertContainsAll(t, "system contracts runtime-identity F0 alignment", runtimeIdentityContract,
 		"`runtime_identity_handoff.md`",
-		"`ES` selects the handoff and provisions the backing runtime-identity workspace, environment marker, reserved path layout, mounts, and Nomad job construction",
-		"The platform-owned runtime supervisor/helper implements the endpoint inside the task.",
+		"No run has a workload identity today.",
+		"`ES` tells the runtime supervisor that the run has no identity, with the argument `--no-identity`.",
+		"The platform-owned runtime supervisor starts the workload without the identity helper.",
+		"No service, run or helper calls SPIRE or the workload-zone Vault today.",
+		"No run gets the SPIRE agent's socket or the folder that holds it, whatever its runtime profile.",
+		"ES reserves `/run/es-runtime-identity`, the place of the endpoint of a run with an identity, and refuses a caller mount that overlaps it.",
+		"ES owns handoff selection, env injection, reserved path layout, mounts, and Nomad job construction.",
+		"For a run with an identity, F0 gives the platform-owned runtime helper these; its code stays in `es/runtimehelper` for WI-3e, and no run starts it today:",
 		"SPIRE owns JWT-SVID issuance.",
 		"Vault owns token, secret, and lease issuance after workload-side login.",
-		"F0 classifies `EXEC_WORKLOAD_IDENTITY_ENDPOINT` as the bounded workload-visible discovery contract only.",
-		"It is not raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
-		"Runtime identity handoff is currently ES-selected and platform-delivered.",
+		"F0 classifies `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, the variable that names the endpoint of a run with an identity, as the bounded workload-visible discovery contract only. It is not raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
+		"Runtime identity handoff is ES-selected and platform-delivered. A run gets one only through a workload grant that names an identity, and ES refuses a configuration with such a grant until WI-3e.",
 		"ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases, Codex credential material, or credential payloads.",
-		"Runtime-config refs, `authority_handoff.runtime_config_refs`, ARS blob storage/read mechanics, digest-only runtime-config refs, and `workload_vault_auth.default_mode` are not runtime-identity or credential authority.",
-		"CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, CGS v1/v2 design docs, EGS `publication.version`, EGS unsigned publication metadata, and AGS `policy_decisions` are not runtime-identity or credential authority.",
+		"CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, CGS v1/v2 design docs, EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, and ARS blob storage/read mechanics are not runtime-identity or credential authority.",
 		"Retained bundles, `outcome_evidence`, `authority_handoff`, IM profiles, support bundles, logs, traces, reports, `.out` artifacts, and CP review/approval/checkpoint/finalization state remain evidence/projection",
-		"Helper start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, helper-private SPIRE traversal, and current reserved runtime paths are bounded or compatibility-heavy first-slice surfaces.",
+		"Supervisor start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, and current reserved runtime paths are bounded or compatibility-heavy first-slice surfaces.",
 	)
 
 	assertContainsAll(t, "system boundaries runtime-identity F0 alignment", esBoundary,
-		"Current runtime-identity handoff selection, environment injection, reserved path layout, mount assembly, and Nomad job construction for the bounded slice",
-		"Runtime identity endpoint implementation inside the task; the current supervisor/helper owns endpoint serving, helper-private SPIRE traversal, readiness-before-workload, and root-to-workload privilege boundary",
+		"Runtime-identity handoff selection, environment injection, reserved path layout, mount assembly, and Nomad job construction. No run has an identity today, so ES hands over none; the path `/run/es-runtime-identity` stays reserved",
+		"Runtime identity endpoint implementation inside the task; the runtime supervisor/helper owns endpoint serving, helper-private SPIRE traversal, readiness-before-workload, and root-to-workload privilege boundary",
 		"Raw SPIRE socket exposure to workloads",
 		"JWT-SVID issuance or payload brokerage",
 		"Vault token, secret, or lease issuance after workload-side login",
 		"Runtime identity or credential authority from CGS authorize output",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract only.",
-		"Helper start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, helper-private SPIRE traversal, and current reserved runtime paths are bounded or compatibility-heavy first-slice surfaces.",
+		"Supervisor start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, and current reserved runtime paths are bounded or compatibility-heavy first-slice surfaces.",
 		"The long-term runtime-identity owner, helper/root/task-user model, SPIRE selector posture, Vault posture, and reserved-path architecture",
 	)
 
 	assertContainsAll(t, "architecture runtime-identity F0 alignment", architecture,
-		"`.docs/system_overview/runtime_identity_handoff.md`: runtime identity handoff is currently ES-selected and platform-delivered",
+		"`.docs/system_overview/runtime_identity_handoff.md`: runtime identity handoff is ES-selected and platform-delivered",
+		"No run has an identity today; WI-3e brings identities to ES by name (`.docs/system_overview/named_workload_identities.md`).",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract",
 		"the runtime supervisor/helper owns the in-task endpoint implementation and helper-private SPIRE traversal",
 		"SPIRE owns JWT-SVID issuance",
 		"Vault owns token/secret/lease issuance after workload-side login",
-		"F0 records this current ownership split without making helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces final generalized architecture.",
+		"F0 records this ownership split without making helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces final generalized architecture.",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is not raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
 		"ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases, Codex credential material, or credential payloads.",
 	)
 
 	assertContainsAll(t, "configuration runtime-identity F0 alignment", configuration,
-		"`.docs/system_overview/runtime_identity_handoff.md`",
-		"Runtime identity handoff is currently ES-selected and platform-delivered.",
-		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract; it is not raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
-		"The runtime supervisor/helper owns the in-task endpoint implementation, helper-private SPIRE traversal, readiness-before-workload, and the root-to-workload privilege boundary",
-		"SPIRE owns JWT-SVID issuance.",
-		"Vault owns token, secret, and lease issuance after workload-side login.",
-		"Current helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces are bounded or compatibility-heavy, not final generalized architecture.",
-		"F0 does not claim full ES/runtime de-root, rootless Nomad client, production readiness, production Vault readiness, or generalized remote deployment architecture.",
+		"The Workstream F F0 ownership decision is recorded in `.docs/system_overview/runtime_identity_handoff.md`.",
+		"No run has a workload identity, and no service has a setting for one. ES refuses an `es.json` that still has `runtime_config`, `workload_vault_auth`, `execution.spire_workload_api_socket_path` or `execution.runtime_identity_tmpfs_size`: the settings of the identity that all runs shared before. `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes them out of a Remote Alpha box's `es.json`. A host that runs ES needs no SPIRE.",
 	)
 
 	assertContainsAll(t, "admission model runtime-identity F0 alignment", admissionModel,
 		"`.docs/system_overview/runtime_identity_handoff.md`",
-		"F0 records that runtime identity handoff is currently ES-selected and platform-delivered.",
+		"No run has a workload identity today (`.docs/execution_lifecycle/contracts.md`, section 14). F0 records who owns what for a run that has one: runtime identity handoff is ES-selected and platform-delivered.",
 		"the runtime supervisor/helper owns in-task endpoint implementation, helper-private SPIRE traversal, readiness-before-workload, and root-to-workload privilege boundary",
 		"SPIRE owns JWT-SVID issuance; Vault owns token, secret, and lease issuance after workload-side login.",
 		"F0 classifies `EXEC_WORKLOAD_IDENTITY_ENDPOINT` as the bounded workload-visible discovery contract only.",
-		"F0 does not change runtime-config ownership from E0/E1",
-		"Runtime identity handoff ownership | `bounded slice rule`",
+		"Runtime identity handoff ownership | `bounded slice rule` | The handoff is ES-selected and platform-delivered, and no run has an identity today.",
 		"Do not reinterpret `EXEC_WORKLOAD_IDENTITY_ENDPOINT` as raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
 	)
 
 	assertContainsAll(t, "execution lifecycle runtime-identity F0 alignment", lifecycleRuntimeIdentity,
 		"`.docs/system_overview/runtime_identity_handoff.md`",
-		"Runtime identity handoff is currently ES-selected and platform-delivered.",
-		"ES owns handoff selection, env injection, reserved path layout, mounts, and Nomad job construction for the current slice.",
-		"The runtime supervisor/helper owns the in-task endpoint implementation, helper-private SPIRE traversal, readiness-before-workload, and root-to-workload privilege boundary",
-		"SPIRE owns JWT-SVID issuance.",
-		"Vault owns token, secret, and lease issuance after workload-side login.",
-		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract only.",
+		"SPIRE owns JWT-SVID issuance. Vault owns token, secret, and lease issuance after workload-side login.",
+		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract only. It is not raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
 		"ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases, Codex credential material, or credential payloads.",
+		"The public runtime identity endpoint must remain a bounded platform endpoint, not a raw SPIRE proxy.",
 		"Current helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces are bounded or compatibility-heavy, not final generalized architecture.",
-		"Runtime-config refs, `authority_handoff.runtime_config_refs`, ARS blob storage/read mechanics, digest-only runtime-config refs, and `workload_vault_auth.default_mode` are not runtime-identity or credential authority.",
 	)
 	assertContainsAll(t, "execution lifecycle authority handoff F0 alignment", authorityHandoffContract,
 		"F0 classifies `authority_handoff` as non-secret runtime-handoff evidence only.",
@@ -7763,11 +7467,11 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 	)
 
 	assertContainsAll(t, "execution implementation runtime-identity F0 alignment", implementationRuntimeIdentity,
-		"The current supervisor/helper implementation owns endpoint serving, helper-private SPIRE traversal, readiness-before-workload, helper death handling, and fixed root-to-workload privilege boundary enforcement.",
+		"The supervisor/helper implementation in `es/runtimehelper` owns endpoint serving, helper-private SPIRE traversal, readiness-before-workload, helper death handling, and fixed root-to-workload privilege boundary enforcement. ES starts every supervisor with `--no-identity`, so of these only the last is at work today.",
 		"SPIRE owns JWT-SVID issuance behind the helper. Vault owns token, secret, and lease issuance after workload-side login.",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is bounded workload-visible discovery only.",
 		"It is not raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
-		"Current helper start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, helper-private SPIRE traversal, and reserved-path surfaces are bounded or compatibility-heavy implementation surfaces",
+		"Supervisor start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, and reserved-path surfaces are bounded or compatibility-heavy implementation surfaces",
 		"`authority_handoff`, `outcome_evidence`, retained bundles, support bundles, logs, traces, reports, profiles, and `.out` artifacts remain non-authority evidence/projection",
 		"ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases, Codex credential material, or credential payloads.",
 	)
@@ -7858,7 +7562,7 @@ func TestResultSurfaceClassificationStaysConsistent(t *testing.T) {
 	)
 	assertContainsAll(t, "workstream C decision retained-result compatibility edge", decisionCompatibility,
 		"Current `GET /v1/executions/{run_id}/result` route plus retained `application/gzip` bundles keyed by public `run_id`",
-		"Public result-route path, `run_id`-keyed lookup, `application/gzip` media type, opaque tar.gz result-bundle behavior, and the current CP-consumed result retrieval path only.",
+		"Public result-route path, `run_id`-keyed lookup, `application/gzip` media type, opaque tar.gz result-bundle behavior, and the current result retrieval path only.",
 	)
 
 	assertContainsAll(t, "system contracts retained-result ownership section", esStableContracts,
@@ -7901,7 +7605,6 @@ func TestRetainedResultBundleClarificationIsDocumented(t *testing.T) {
 	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	lifecycleRaw := mustRead(t, ".docs/execution_lifecycle/contracts.md")
 	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 
 	decisionPublic := compactDocSection(t, decisionRaw, "### 4A. Public execution surfaces", "### 4B. Admission, handoff, and projection ownership surfaces")
 	decisionReopened := compactDocSection(t, decisionRaw, "### 4E. Reopened seams", "## 5. Guardrails for future edits")
@@ -7939,13 +7642,6 @@ func TestRetainedResultBundleClarificationIsDocumented(t *testing.T) {
 		"The current execution-package layout, retained-result behavior, result-reference vocabulary, and reserved path conventions",
 		"Retained-result route evolution, result payload identity versus artifact identity, CP materialization semantics, and artifact discovery/index long-term shape",
 	)
-	assertContainsAll(t, "CP consumer retained result contract clarification", runbook,
-		"The public result reference documented today is the `run_id` in `GET /v1/executions/{run_id}/result`.",
-		"CP must not derive or pass retention filesystem paths, host paths, scheduler IDs, Nomad allocation IDs, support bundle paths, proof paths, artifact-discovery/index internals, or guessed bundle names as result references.",
-		"Result availability is evidence/projection for ES-retained output.",
-		"A missing retained bundle is not, by itself, CP workflow failure, review failure, checkpoint failure, finalization failure, or Temporal run-control truth.",
-		"Retained-result route evolution, result-reference vocabulary, result payload identity versus artifact identity, CP materialization semantics, and artifact discovery/index long-term shape remain reopened seams",
-	)
 }
 
 func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
@@ -7958,7 +7654,7 @@ func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 
 	mvpExecutionSubstrate := compactDocSection(t, mvpRaw, "### Execution Substrate", "### Control Plane")
 	decisionRuntimeProfile := compactDocSection(t, decisionRaw, "| Runtime-profile selection |", "| `authority_handoff` read surface |")
-	decisionRuntimeProfileCompatibility := compactDocSection(t, decisionRaw, "| `invocation.annotations[\"execution_substrate.runtime_profile\"]` plus `control-plane-normal-shell/v1` and the current `static-script` overlay |", "| Current `/execution/staged`, `/execution/run`, `/execution/run/result`, and run-scoped runtime-identity path conventions |")
+	decisionRuntimeProfileCompatibility := compactDocSection(t, decisionRaw, "| `invocation.annotations[\"execution_substrate.runtime_profile\"]` |", "| Current `/execution/staged`, `/execution/run`, `/execution/run/result`, and reserved `/run/es-runtime-identity` path conventions |")
 	esContracts := compactDocSection(t, contractsRaw, "## 7. ES Admission And Execution Contract", "## 8. EGS Policy Contract")
 	esBoundary := compactDocSection(t, boundariesRaw, "## 8. ES boundary", "## 9. EGS boundary")
 	submitContract := compactDocSection(t, lifecycleContractsRaw, "## 6. Submit contract", "## 7. Status contract")
@@ -7968,45 +7664,35 @@ func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 	runtimeIdentityDesign := compactDocSection(t, lifecycleDesignRaw, "## 10. Runtime identity and lifecycle interaction", "## 11. Relationship to other docs")
 
 	assertContainsAll(t, "mvp runtime-profile compatibility row", mvpExecutionSubstrate,
-		"`control-plane-normal-shell/v1` plus `execution_substrate.runtime_profile` compatibility | `compatibility edge` | Keep this as the accepted opt-in CP normal-shell runtime edge for the MVP. It is not a general package-kind redesign or a transfer of CP control semantics into ES.",
+		"`execution_substrate.runtime_profile` compatibility | `compatibility edge` | Keep the annotation as the way a request selects a runtime profile. It is not a general package-kind redesign.",
 	)
 	assertContainsNone(t, "mvp runtime-profile compatibility row", mvpExecutionSubstrate,
-		"`control-plane-normal-shell/v1` plus `execution_substrate.runtime_profile` compatibility | `stable contract`",
+		"`execution_substrate.runtime_profile` compatibility | `stable contract`",
 	)
 	assertContainsAll(t, "workstream C decision runtime-profile row", decisionRuntimeProfile,
-		"| Runtime-profile selection | `temporary compatibility edge` | `invocation.annotations[\"execution_substrate.runtime_profile\"]` plus `control-plane-normal-shell/v1` remains the current opt-in `static-script` runtime overlay. Omitted or empty annotation resolves to the current default `static-script/default` runtime name; unsupported or disabled non-empty selection fails `:prepare`/`:submit`. |",
+		"| Runtime-profile selection | `temporary compatibility edge` | `invocation.annotations[\"execution_substrate.runtime_profile\"]` selects the runtime profile. An omitted or empty annotation means `static-script/default`, `agent/v1` opts in to the agent runtime profile, and any other value fails `:prepare`/`:submit`. |",
 	)
 	assertContainsNone(t, "workstream C decision runtime-profile row", decisionRuntimeProfile,
 		"| Runtime-profile selection | `stable contract` |",
 	)
 	assertContainsAll(t, "workstream C decision runtime-profile compatibility row", decisionRuntimeProfileCompatibility,
-		"Preserve the accepted CP normal-shell runtime selection path without widening it into a package-kind redesign or CP control-plane transfer.",
+		"Preserve runtime-profile selection by annotation without widening it into a package-kind redesign.",
 	)
 
 	assertContainsAll(t, "system contracts runtime-profile boundary", esContracts,
-		"The bounded `control-plane-normal-shell/v1` runtime profile is an explicit prepare/submit-time opt-in using `invocation.annotations[\"execution_substrate.runtime_profile\"]`.",
-		"keeps any profile-image tool contents, supported-local image checks, and proof-only shims outside the ES public execution contract; those remain current-slice runtime support and proof scaffolding only",
-		"`control-plane-normal-shell/v1` is a bounded compatibility-heavy runtime contract for one CP-owned normal-shell attempt path. It should not be generalized into an arbitrary image/toolchain marketplace or used to absorb CP orchestration semantics into ES.",
+		"ES has two runtime profiles, `static-script/default` and `agent/v1`. The bounded `control-plane-normal-shell/v1` profile is retired, and ES refuses a request that names it.",
 	)
 	assertContainsAll(t, "system boundaries runtime-profile boundary", esBoundary,
-		"`control-plane-normal-shell/v1` is a bounded `static-script` runtime-profile overlay for the CP normal-shell attempt slice. It is not a broad package-kind redesign, a general developer image contract, or a transfer of CP control semantics into ES.",
+		"Runtime-profile selection by `invocation.annotations[\"execution_substrate.runtime_profile\"]`, and the image each profile runs",
 	)
 	assertContainsAll(t, "execution lifecycle submit runtime-profile boundary", submitContract,
-		"`invocation.annotations[\"execution_substrate.runtime_profile\"]=\"control-plane-normal-shell/v1\"` selects the bounded Control Plane normal-shell runtime profile.",
-		"an absolute configured Codex CLI path metadata value",
+		"`invocation.annotations[\"execution_substrate.runtime_profile\"]` selects the runtime profile; section 4B lists what ES accepts.",
 	)
 	assertContainsAll(t, "execution lifecycle runtime-profile failure boundary", lifecycleContractsRaw,
-		"Unsupported or disabled profile selections fail during `:prepare` before any run ID exists.",
-		"`control-plane-normal-shell/v1` is a bounded runtime contract for the CP-owned normal-shell attempt path, not an ES-owned orchestration, review, checkpoint, or finalization contract.",
+		"Any other value, and `agent/v1` on any other host, fails during `:prepare` before any run ID exists.",
 	)
 	assertContainsAll(t, "execution lifecycle bounded-slice runtime-profile boundary", boundedSliceRules,
-		"`control-plane-normal-shell/v1` is a bounded runtime-profile slice rule layered on the current `static-script` package/runtime path.",
-	)
-	assertContainsAll(t, "execution lifecycle design runtime-profile boundary", designBoundedSliceRules,
-		"`control-plane-normal-shell/v1` is one explicit opt-in runtime-profile overlay on the current `static-script` package/runtime path. It exists to give the CP-owned remote normal-shell attempt path a governed ES-owned runtime-profile-selection and runtime-identity-delivery contract without moving CP orchestration or review semantics into ES.",
-	)
-	assertContainsAll(t, "execution lifecycle runtime-identity design boundary", runtimeIdentityDesign,
-		"For `control-plane-normal-shell/v1`, ES also injects non-secret Codex CLI location metadata, workload-vault credential-location metadata, and any configured workload-zone Vault CA trust material.",
+		"The `execution_substrate.runtime_profile` annotation remains preserved unless an explicit migration/versioning plan exists.",
 	)
 
 	for _, section := range []struct {
@@ -8056,44 +7742,30 @@ func TestRuntimeProfileCompatibilityMatrixIsDocumented(t *testing.T) {
 	lifecycleContracts := compactText(lifecycleContractsRaw)
 	matrix := compactDocSection(t, lifecycleContractsRaw, "## 4B. Runtime profile compatibility matrix", "## 5. Prepare contract")
 	decision := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
-	runbookRaw := mustRead(t, ".docs/supported_local_cp_consumer_runbook.md")
-	runbookRuntimeProfile := compactDocSection(t, runbookRaw, "## 6. Runtime profile selection", "## 7. Workload runtime contract")
 
 	assertContainsAll(t, "runtime profile compatibility matrix scope", matrix,
 		"This matrix records the current runtime-profile vocabulary and adjacent runtime-profile-looking values.",
 		"It is a compatibility cleanup, not a final runtime-selection design.",
 	)
 	assertContainsAll(t, "runtime profile compatibility matrix values", matrix,
-		"| `execution_substrate.runtime_profile` | `Temporary compatibility edge` | The only current request annotation key for opt-in runtime-profile selection. Omitted or empty keeps the default current `static-script` runtime behavior.",
-		"| omitted or empty `execution_substrate.runtime_profile` | `Bounded slice rule` | Accepted. Resolves to the current default runtime name `static-script/default`, uses `execution.base_image`, and injects no profile-specific Codex credential-location metadata.",
-		"| `static-script/default` | `Bounded slice rule` | The current default runtime name used in producer declarations, submit metadata, and `authority_handoff`. It is selected by omitting the annotation or leaving it empty; current source does not treat a non-empty annotation value of `static-script/default` as a separate opt-in selector.",
-		"| `control-plane-normal-shell/v1` | `Temporary compatibility edge` | Accepted only as an explicit opt-in annotation when submit is configured, `execution.runtime_profiles.control_plane_normal_shell.enabled=true`, the artifact is `static-script`, signed evidence has `network_access=true`, and a workload grant for the run names an egress lane (section 5B).",
-		"| `execution.runtime_profiles.control_plane_normal_shell.*` | `Bounded slice rule` | ES deployment/admin config for enabling and parameterizing the bounded Control Plane normal-shell profile image, Codex CLI path metadata, and workload-Vault credential-location metadata.",
-		"| `execution-substrate/control-plane-normal-shell:supported-local`, `execution-substrate/control-plane-normal-shell:local`, and the supported-local proof Codex shim | `Proof-only or bounded local proof` | Runtime support image/shim values that can realize the configured Control Plane normal-shell profile in local proof paths. They are not accepted runtime-profile annotation values.",
-		"| unsupported or unknown non-empty profile values | `Rejected/unsupported` | Rejected by `:prepare` and by the configured `:submit` path as `unsupported_runtime_profile` before run ID creation, staging, scheduler handoff, or CP run failure.",
-		"| long-term runtime-profile vocabulary, runtime identity handoff owner, and workload-zone runtime-config owner | `Reopened redesign seam` | Remain open beyond the bounded CP normal-shell compatibility edge and the current default runtime behavior.",
+		"| `execution_substrate.runtime_profile` | `Temporary compatibility edge` | The only current request annotation key for runtime-profile selection. Omitted or empty keeps the default current `static-script` runtime behavior.",
+		"| omitted or empty `execution_substrate.runtime_profile` | `Bounded slice rule` | Accepted. Resolves to the current default runtime name `static-script/default` and uses `execution.base_image`.",
+		"| `static-script/default` | `Bounded slice rule` | The default runtime name used in producer declarations, submit metadata, and `authority_handoff`. It is selected by omitting the annotation or leaving it empty; current source does not treat a non-empty annotation value of `static-script/default` as a separate opt-in selector.",
+		"| any other non-empty value, the retired `control-plane-normal-shell/v1` included | `Rejected/unsupported` | Rejected by `:prepare` and by the configured `:submit` path as `unsupported_runtime_profile` before run ID creation, staging, or scheduler handoff.",
+		"| long-term runtime-profile vocabulary and runtime identity handoff owner | `Reopened redesign seam` | Remain open beyond the current default runtime behavior.",
 	)
 	assertContainsAll(t, "runtime profile matrix non-claims", matrix,
-		"Not the default runtime model, not a package-kind redesign, not a general image/tool marketplace, and not a transfer of CP orchestration, review, checkpoint, or finalization semantics into ES.",
-		"Not a public runtime-profile name, not credential material, not credential brokerage, and not runtime identity ownership.",
-		"No fallback profile is selected and no CP review/checkpoint/finalization state is created.",
-		"This cleanup does not settle final package layout, DTOs, runtime identity, workload-zone config, credential acquisition, or final runtime vocabulary.",
+		"No fallback profile is selected.",
+		"This cleanup does not settle final package layout, DTOs, runtime identity, credential acquisition, or final runtime vocabulary.",
 	)
 	assertContainsAll(t, "runtime profile matrix redaction", matrix,
 		"Runtime-profile public surfaces remain non-secret.",
 		"Producer declarations expose only profile names, status, disabled reasons, and outcome-evidence declarations.",
-		"`authority_handoff` may expose only the documented non-secret runtime profile, workload identity endpoint, workload-Vault metadata, runtime-config digest, and Codex credential-location labels.",
+		"`authority_handoff` may expose only the documented non-secret runtime profile, and the absence of a workload identity (section 7).",
 		"Runtime-profile fields must not expose private keys, PEM bodies, raw cert bodies, env values, endpoint secrets, TLS/SPIFFE/Vault material beyond documented safe labels, raw logs, support/retained/proof payloads, unsafe paths, or CP workflow, review, checkpoint, and finalization fields.",
 	)
 	assertContainsAll(t, "runtime profile decision row names default and unsupported behavior", decision,
-		"Omitted or empty annotation resolves to the current default `static-script/default` runtime name; unsupported or disabled non-empty selection fails `:prepare`/`:submit`.",
-	)
-	assertContainsAll(t, "CP runbook runtime profile matrix reference", runbookRuntimeProfile,
-		"The authoritative current matrix is in `.docs/execution_lifecycle/contracts.md`.",
-		"the runtime-profile vocabulary remains a reopened seam beyond the bounded CP normal-shell compatibility edge.",
-		"Omitting `execution_substrate.runtime_profile` or setting it to an empty value keeps the current default `static-script/default` runtime behavior.",
-		"`static-script/default` may appear in producer declarations and `authority_handoff`, but current source does not treat a non-empty annotation value of `static-script/default` as a separate opt-in selector.",
-		"Supported-local image tags and proof shims are runtime support/proof assets, not additional runtime-profile annotation values.",
+		"An omitted or empty annotation means `static-script/default`, `agent/v1` opts in to the agent runtime profile, and any other value fails `:prepare`/`:submit`.",
 	)
 	assertContainsNone(t, "runtime profile matrix avoids finalized vocabulary", lifecycleContracts,
 		"runtime profile vocabulary is final",
@@ -8105,32 +7777,8 @@ func TestRuntimeProfileCompatibilityMatrixIsDocumented(t *testing.T) {
 }
 
 func TestGoldenProducerProofPathIsDocumented(t *testing.T) {
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 	lifecycleContracts := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
 	capabilityProbing := compactText(mustRead(t, ".docs/system_overview/capability_probing.md"))
-
-	for _, required := range []string{
-		"Golden producer proof path",
-		"`GET /v1/executions:contract`",
-		"`schema_version = \"execution-substrate.producer-contract/v1\"`",
-		"`service = \"execution\"`",
-		"`governed_execution.contract = \"governed-execution-producer/v1\"`",
-		"`governed_execution.enabled = true`",
-		"`control-plane-normal-shell/v1`",
-		"`invocation.annotations[\"execution_substrate.runtime_profile\"] = \"control-plane-normal-shell/v1\"`",
-		"`authority_handoff`",
-		"`status.lifecycle_projection.revision`",
-		"`outcome_evidence`",
-		"`Content-Type: text/plain; charset=utf-8`",
-		"`Content-Type: application/gzip`",
-		"`Execution-Substrate-Outcome-*` headers",
-		"A passing static contract check without supported-local readiness is not a live runtime proof.",
-		"A passing Docker/Nomad-backed proof without the producer declaration above is not current governed-execution producer compatibility.",
-	} {
-		if !strings.Contains(runbook, required) {
-			t.Fatalf("supported-local CP consumer runbook missing golden producer proof phrase %q", required)
-		}
-	}
 
 	for _, required := range []string{
 		"status JSON to include `outcome_evidence`",
@@ -8153,11 +7801,9 @@ func TestGoldenProducerProofPathIsDocumented(t *testing.T) {
 func TestProducerFailurePathDistinctionsAreDocumented(t *testing.T) {
 	contracts := compactText(mustRead(t, ".docs/system_overview/contracts.md"))
 	lifecycleContracts := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 
 	for _, required := range []string{
 		"`disabled_reason = \"submit_not_configured\"`",
-		"`disabled_reason = \"profile_not_enabled\"`",
 		"`not_run_existence_proof`",
 		"`execution_not_found` is a lifecycle observation absence",
 		"not a producer declaration incompatibility",
@@ -8170,7 +7816,6 @@ func TestProducerFailurePathDistinctionsAreDocumented(t *testing.T) {
 
 	for _, required := range []string{
 		"`submit_not_configured`",
-		"`profile_not_enabled`",
 		"`not_run_existence_proof`",
 		"static compatibility metadata for live lifecycle observation",
 	} {
@@ -8179,18 +7824,6 @@ func TestProducerFailurePathDistinctionsAreDocumented(t *testing.T) {
 		}
 	}
 
-	for _, required := range []string{
-		"producer declaration incompatibility",
-		"runtime/live substrate readiness failure",
-		"missing mandatory outcome-evidence support",
-		"required runtime profile is unavailable",
-		"run lifecycle observation absence",
-		"not producer declaration incompatibility or submit readiness",
-	} {
-		if !strings.Contains(runbook, required) {
-			t.Fatalf("CP consumer runbook missing producer failure-path distinction %q", required)
-		}
-	}
 }
 
 func TestMilestone1LeastPrivilegeBoundaryCloseoutIsDocumented(t *testing.T) {
@@ -8202,9 +7835,8 @@ func TestMilestone1LeastPrivilegeBoundaryCloseoutIsDocumented(t *testing.T) {
 		"Do not call this milestone `rootless everything` or full ES/runtime de-root.",
 		"Nomad remains lifecycle authority after ES submission.",
 		"ES remains a lifecycle projector, not a parallel scheduler.",
-		"The raw SPIRE Workload API socket remains helper-private.",
-		"Workloads see `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, not the raw SPIRE Workload API socket.",
-		"Workload-side Vault credential acquisition remains preserved.",
+		"No run gets the raw SPIRE Workload API socket or the folder that holds it.",
+		"A run with an identity, which WI-3e brings, sees `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, not the raw SPIRE Workload API socket, and logs in to Vault itself.",
 		"ES does not fetch, mint, broker, store, rotate, parse, or validate Vault tokens.",
 		"Infrastructure Manager support bundles and readiness/support artifacts remain evidence/projection/diagnostics only. They are not authority and are not governed execution proof by themselves.",
 	} {
@@ -8225,11 +7857,20 @@ func TestMilestone1BoundaryPostureMatrixIsDocumented(t *testing.T) {
 		"Milestone 1 does not claim a rootless Nomad client or full Nomad least-privilege closeout.",
 		"SPIRE raw-socket traversal and selector posture",
 		"`accepted MVP compatibility edge`",
+		"No run has a workload identity, so no run gets the SPIRE Workload API socket. The broad root selector scope matters only on a host that still has the SPIRE entry all runs shared.",
+		"`TestNoRunIsHandedAnIdentityOrAVault` in `es/admission` finds no mount from outside a run's own folder in any kind of run. Retired existing-host migration artifacts are historical evidence only and are not current boundary proof.",
+		"Such a host switches SPIRE off with `scripts/remote_alpha_identity_services.sh`. WI-3g sets SPIRE up from empty, without the shared entry. WI-3d registers one entry per name instead, for one container label, and keeps the raw SPIRE path private to the helper.",
 		"Workloads do not receive the raw SPIRE Workload API socket, and this milestone does not claim final SPIRE selector least privilege.",
 		"Vault workload-side auth / workload-zone handoff",
+		"No run logs in to Vault today. For a run with an identity, the least-privilege direction is workload-side credential acquisition without ES token brokerage.",
 		"the intended direction is a dedicated unprivileged Vault service account rather than root",
-		"ES runtime helper",
+		"`authority_handoff` reports that the run has no identity",
+		"ES runtime supervisor and helper",
+		"The supervisor isolates privileged runtime bootstrap from the long-lived ES service path, but it still starts from root and therefore remains a bounded compatibility edge rather than a full runtime de-root result. No run starts the identity helper today.",
+		"Revisit only if a later redesign re-proves equivalent workload launch, result-path guarantees and, once WI-3e brings it back, runtime identity delivery with a narrower startup privilege model.",
 		"Nomad task user",
+		"The supervisor still needs task-start `0:0` so it can prepare the run's folders and exec the workload as fixed non-root `10000:10000`.",
+		"Revisit only as part of a broader runtime-boundary redesign that re-derives supervisor launch, workload launch, and SPIRE/Vault handoff together.",
 		"Evidence/support artifacts",
 		"Support bundles, readiness reports, and apply summaries are not ES/CP/IM authority and are not governed execution proof by themselves.",
 	} {
@@ -8301,9 +7942,8 @@ func TestRemoteSupportedHostAlphaRuntimeSecurityBoundaryCheckerIsDocumented(t *t
 		"combined_nomad_systemd_unit",
 		"one combined service unit does not prove separate server/client posture",
 		"Nomad task `User: \"0:0\"` remains an accepted MVP compatibility edge",
-		"root-start ES runtime helper/supervisor remains an accepted MVP compatibility edge",
-		"the raw SPIRE Workload API socket remains helper-private",
-		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT`",
+		"root-start ES runtime supervisor remains an accepted MVP compatibility edge",
+		"no run has a workload identity, so no run gets the raw SPIRE Workload API socket, an identity endpoint or a Vault login",
 		"ES Vault token brokerage must remain false",
 		"support bundles and related evidence artifacts remain non-authoritative",
 		"JWT-SVID material",
@@ -8330,11 +7970,10 @@ func TestRemoteSupportedHostAlphaRuntimeSecurityBoundaryCheckerIsDocumented(t *t
 
 func TestRemoteSupportedHostAlphaDirectBoundaryIsDocumented(t *testing.T) {
 	remote := compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"))
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 
 	for _, required := range []string{
 		"Remote Supported-Host Alpha 0.3 is an intermediate alpha",
-		"Control Plane profile diagnostics and Infrastructure Manager remote-doctor output",
+		"a fixture-driven readiness report that combined Control Plane profile diagnostics, now retired with Control Plane, and Infrastructure Manager remote-doctor output",
 		"not the final commercial deployment target",
 		"Control Plane API, UI, worker, and Temporal remain on the Mac",
 		"ES, AGS, ARS, EGS, Docker, Nomad, SPIRE, Vault, and runtime support run on one remote Linux host.",
@@ -8342,8 +7981,8 @@ func TestRemoteSupportedHostAlphaDirectBoundaryIsDocumented(t *testing.T) {
 		"No shared filesystem is assumed between Mac and remote host.",
 		"Bridge or tunnel mode is a temporary compatibility edge",
 		"AGS and ES listeners can bind routable interfaces",
-		"server certificates include DNS or IP SANs matching the Control Plane profile endpoint hosts",
-		"mTLS accepts the Control Plane service identity",
+		"server certificates include DNS or IP SANs matching the hosts clients connect to",
+		"mTLS accepts the callers the configured allowlists name, such as `spiffe://execution.internal/operator/local`.",
 		"ES `/health`",
 		"ES `GET /v1/executions:contract`",
 		"AGS `POST /v1/artifacts:publish`",
@@ -8355,7 +7994,7 @@ func TestRemoteSupportedHostAlphaDirectBoundaryIsDocumented(t *testing.T) {
 		"ES `POST /v1/executions/{run_id}:cancel`",
 		"`execution-substrate.producer-contract/v1`",
 		"`governed-execution-producer/v1`",
-		"`control-plane-normal-shell/v1`",
+		"`static-script/default`",
 		"Nomad APIs",
 		"Vault APIs",
 		"SPIRE sockets",
@@ -8370,9 +8009,6 @@ func TestRemoteSupportedHostAlphaDirectBoundaryIsDocumented(t *testing.T) {
 		}
 	}
 
-	if !strings.Contains(runbook, "Remote Supported-Host Alpha 0.3") {
-		t.Fatalf("supported-local CP consumer runbook missing remote alpha link")
-	}
 }
 
 func TestDocsRemoteAlphaOperatorFacadeBoundaries(t *testing.T) {
@@ -8390,8 +8026,8 @@ func TestDocsRemoteAlphaOperatorFacadeBoundaries(t *testing.T) {
 		"ES product architecture leads",
 		"an implemented Remote Alpha operator compatibility surface is not thereby an ES product invariant",
 		"The former P0g evidence-ingestion surface and the P0n/P0r facade staging and aggregation routes are superseded compatibility history",
-		"optional owner-local proof emitters under their separately documented contracts",
-		"Their facade compatibility is not a Tranche B prerequisite",
+		"The producers of the runtime-identity and Vault workload-auth summaries are gone with the identity all runs shared. The Vault service-user migration remains an optional owner-local proof emitter under its separately documented contract for this tranche.",
+		"Its facade compatibility is not a Tranche B prerequisite",
 		"introduces no replacement schema, adapter, projection, registry, v2 protocol, or Infrastructure Manager reader",
 	)
 	assertExpectedTreeInventoryClause(t, planCutoffSection)
@@ -8399,18 +8035,15 @@ func TestDocsRemoteAlphaOperatorFacadeBoundaries(t *testing.T) {
 		"ES product architecture leads this boundary",
 		"Operator-facade compatibility is not a product invariant merely because it was implemented",
 		"compatibility for the retired runtime-identity, Vault workload-auth, and Vault service-user artifact families is not a Tranche B prerequisite",
-		"optional owner-local proof emitters for this tranche",
+		"The runtime-identity and Vault workload-auth producer scripts are gone with the identity all runs shared. The Vault service-user migration is an optional owner-local proof emitter for this tranche, not an operator contract or permanent architecture.",
 		"does not retire or change the underlying ES runtime-identity, SPIRE, admission-handoff, or workload-side Vault product boundaries",
 		"P0g's former local evidence-ingestion mode is retired",
 		"provides no generic evidence parser, schema interpretation, automatic discovery, aggregation, or projection adapter",
-		"P0n's former Mac-side workload-auth checker staging route is retired",
-		"P0r's former Mac-side runtime-identity summary staging route is retired",
 		"operator-compatibility surface has exactly four refusal classes",
 		"These classes do not promise identical stderr",
 		"global privacy prefilter",
 		"adds no replacement schema, parser, adapter, registry, v2 protocol, or Infrastructure Manager dependency",
 		"P0i adds exactly one secret-sensitive recovery-session route",
-		"P0q implements exactly that secret-sensitive workload-auth bootstrap helper",
 		"P0s/P0t retain only the bounded interactive `es-service-tls-status` and",
 		"Both renewal names refuse before host contact",
 		"P0u adds exactly one bounded Remote Alpha host-local operator healthcheck client TLS status/renew helper pair",
@@ -8428,23 +8061,17 @@ func TestDocsRemoteAlphaOperatorFacadeBoundaries(t *testing.T) {
 
 	for _, heading := range []string{
 		"### Historical P0g Evidence Ingestion — Superseded and Non-Authoritative",
-		"### Historical P0n Mac-Side Vault Workload-Auth Check — Superseded and Non-Authoritative",
-		"### Historical P0r Mac-Side Runtime Identity Summary — Superseded and Non-Authoritative",
 	} {
 		if !strings.Contains(remoteRaw, heading) {
 			t.Fatalf("Remote Alpha doc lacks explicit historical heading %q", heading)
 		}
 	}
-	assertContainsAll(t, "standalone producer contracts remain documented", remoteRaw+"\n"+configuration,
-		"## Runtime Identity Helper Proof Slice",
-		"scripts/remote_alpha_runtime_identity_helper_summary.sh",
-		"sudo scripts/remote_alpha_vault_workload_auth_check.sh",
-		"execution-substrate.remote-alpha.vault-workload-auth-summary.v1",
+	assertContainsAll(t, "the standalone producer contract remains documented", remoteRaw+"\n"+configuration,
 		"scripts/remote_alpha_migrate_vault_service_user.sh",
 		"execution-substrate.remote-alpha.vault-service-user-migration-summary.v1",
 	)
 	assertContainsAll(t, "operator compatibility is not a Tranche B gate", compactText(planCutoffSection)+"\n"+statusSection,
-		"Their facade compatibility is not a Tranche B prerequisite and must not block core ES work.",
+		"Its facade compatibility is not a Tranche B prerequisite and must not block core ES work.",
 		"compatibility for the retired runtime-identity, Vault workload-auth, and Vault service-user artifact families is not a Tranche B prerequisite.",
 	)
 	assertContainsNone(t, "operator compatibility is not a Tranche B gate", compactText(planCutoffSection)+"\n"+statusSection,
@@ -8465,7 +8092,7 @@ func TestRemoteAlphaOperatorRefusalTaxonomyDocsContract(t *testing.T) {
 		"These classes do not promise identical stderr",
 		"Canonically recognized retired routes, aliases, and evidence flags receive the exact two-line operator-compatibility retirement refusal",
 		"remote alpha operator evidence ingestion, staging, aggregation, and projection compatibility is retired; no artifact inspection, helper execution, staging, or evidence projection occurred",
-		"use the owning producer directly only under its separately documented contract; this operator facade provides no compatibility adapter",
+		"the Vault service-user migration is the only producer left; use it directly under its separately documented contract; this operator facade provides no compatibility adapter",
 		"The historical P0h options `--readiness-summary` and `--staging-record` receive the fixed one-line historical-option refusal",
 		"error: retired historical ES evidence options are unavailable",
 		"Prefixed, malformed, or otherwise unrecognized stale forms receive the fixed generic refusal",
@@ -8545,7 +8172,7 @@ func TestRemoteAlphaOperatorDocsInvolvementAndP0dEvidenceBoundaries(t *testing.T
 		"The human operator remains the authority for interactive prompts.",
 		"The script is a bounded operator facade/workflow, not the operator and not an authority source.",
 		"Interactive sudo is allowed only under the explicit `--interactive-sudo` route flag",
-		"Future Vault, reset, unseal, or workload-auth prompts may be allowed only in explicit secret-sensitive modes",
+		"Future Vault, reset, or unseal prompts may be allowed only in explicit secret-sensitive modes",
 		"silent where appropriate",
 		"never through CLI arguments, environment variables, environment files, local or remote files, logs, reports, `.out`, support bundles, retained bundles, CP artifacts, helper summaries, readiness outputs, printed commands, or Codex output.",
 		"The P0m execute-reset phrase `RESET DISPOSABLE REMOTE ALPHA VAULT` must be typed by the operator directly in the visible remote helper/Vault terminal",
@@ -8857,10 +8484,7 @@ func TestRemoteAlphaOperatorDocsRetireAllSelectedEvidenceCompatibility(t *testin
 		"stages exactly the public workload-auth helper and its internal implementation helper",
 	)
 	assertContainsAll(t, "Remote Alpha current operator model records the cutoff", operatorModel,
-		"The former P0n workload-auth evidence facade is retired",
-		"The former P0r runtime-identity summary facade is retired",
-		"The former P0n and P0r evidence compatibility routes are retired and are not Mac-side execution contexts",
-		"The operator facade provides no route or compatibility adapter for those three evidence families",
+		"the independent owner-local Vault service-user migration. The operator facade provides no route or compatibility adapter for it.",
 	)
 	assertContainsNone(t, "Remote Alpha current operator model has no live retired route", operatorModel,
 		"P0n adds the Mac-side",
@@ -8884,8 +8508,6 @@ func TestRemoteAlphaOperatorP0iDocsHostLocalUnsealBoundary(t *testing.T) {
 		"fixed path resolved from the operator script",
 		"must not use SSH, remote staging, host detection, helper path overrides, generic helper dispatch, `scripts/internal` paths",
 		"must not run or add destructive reset",
-		"post-unseal workload-auth checks",
-		"runtime identity generation",
 		"Vault service-user execution",
 		"Infrastructure Manager execution",
 		"support-bundle collection",
@@ -8923,13 +8545,11 @@ func TestRemoteAlphaOperatorP0iDocsHostLocalUnsealBoundary(t *testing.T) {
 		"The route must reject:",
 		"`--ssh-target`",
 		"`--execute-reset`",
-		"`--post-unseal-check`",
 		"`--interactive-sudo`",
 		"equals-form options",
 		"secret-like arguments",
 		"secret-sensitive but non-destructive",
 		"not destructive reset",
-		"not workload-auth bootstrap or check",
 		"not Infrastructure Manager refresh or support-bundle collection",
 		"not CP proof",
 		"not default noninteractive readiness validation",
@@ -8973,7 +8593,6 @@ func TestRemoteAlphaOperatorP0jDocsMacSideUnsealBoundary(t *testing.T) {
 		"write `.out`, logs, reports, summaries, support bundles, retained bundles, or generated JSON",
 		"must attempt remote staged-helper cleanup by default",
 		"must not run or add destructive reset",
-		"post-unseal workload-auth checks",
 		"Infrastructure Manager execution",
 		"support-bundle collection",
 		"CP proof",
@@ -9001,7 +8620,6 @@ func TestRemoteAlphaOperatorP0jDocsMacSideUnsealBoundary(t *testing.T) {
 		"`--interactive-tty`",
 		"The route must reject:",
 		"`--execute-reset`",
-		"`--post-unseal-check`",
 		"`--unseal-only`",
 		"`--keep-staging-on-failure`",
 		"secret-like arguments",
@@ -9015,7 +8633,7 @@ func TestRemoteAlphaOperatorP0jDocsMacSideUnsealBoundary(t *testing.T) {
 		"route-specific remote scratch path",
 		"allocate an interactive SSH TTY",
 		"`remote_alpha_reset_disposable_vault.sh --unseal-only`",
-		"never pass `--execute-reset`, `--post-unseal-check`, workload-auth flags",
+		"never pass `--execute-reset`, Infrastructure Manager commands",
 		"do not capture stdout or stderr to files",
 		"do not use `tee`",
 		"do not run `script`",
@@ -9026,7 +8644,7 @@ func TestRemoteAlphaOperatorP0jDocsMacSideUnsealBoundary(t *testing.T) {
 		"writes no report",
 		"writes no generated JSON",
 		"process exit plus operator-visible terminal output",
-		"post-unseal evidence checks, Infrastructure Manager refresh, support-bundle collection, and workload-auth checks remain separate follow-up actions and are not executed here",
+		"Infrastructure Manager refresh and support-bundle collection remain separate follow-up actions and are not executed here",
 		"the human remains the operator",
 		"visible SSH/helper/Vault CLI terminal prompt",
 		"must not receive, type, read, parse, log, relay, persist, summarize, or accept unseal keys",
@@ -9051,10 +8669,9 @@ func TestRemoteAlphaOperatorP0kDocsMacSideResetDryRunBoundary(t *testing.T) {
 		"must pass `--dry-run` explicitly",
 		"must require explicit `--ssh-target` plus `--dry-run`",
 		"must not require `--interactive-tty`",
-		"must reject `--host-local`, `--interactive-tty`, `--execute-reset`, `--unseal-only`, `--post-unseal-check`",
+		"must reject `--host-local`, `--interactive-tty`, `--execute-reset`, `--unseal-only`",
 		"`--keep-staging-on-failure`",
 		"helper path overrides",
-		"workload-auth flags",
 		"Infrastructure Manager commands",
 		"all secret-like arguments",
 		"must not stage `scripts/remote_alpha_operator.sh`",
@@ -9070,8 +8687,6 @@ func TestRemoteAlphaOperatorP0kDocsMacSideResetDryRunBoundary(t *testing.T) {
 		"must not offer `--keep-staging-on-failure`",
 		"planning/inspection only",
 		"must not stop Vault, move raft storage, run `vault operator init`, unseal Vault",
-		"run post-unseal checks",
-		"run workload-auth checks",
 		"refresh Infrastructure Manager evidence",
 		"collect support bundles",
 		"run CP proof",
@@ -9099,11 +8714,9 @@ func TestRemoteAlphaOperatorP0kDocsMacSideResetDryRunBoundary(t *testing.T) {
 		"The route must reject:",
 		"`--execute-reset`",
 		"`--unseal-only`",
-		"`--post-unseal-check`",
 		"`--host-local`",
 		"`--interactive-tty`",
 		"`--keep-staging-on-failure`",
-		"workload-auth flags",
 		"Infrastructure Manager commands",
 		"helper path overrides",
 		"secret-like arguments",
@@ -9117,7 +8730,7 @@ func TestRemoteAlphaOperatorP0kDocsMacSideResetDryRunBoundary(t *testing.T) {
 		"route-specific remote scratch path",
 		"`remote_alpha_reset_disposable_vault.sh --dry-run`",
 		"the helper supports `--dry-run`, so the operator facade passes it explicitly",
-		"never pass `--execute-reset`, `--unseal-only`, `--post-unseal-check`",
+		"never pass `--execute-reset`, `--unseal-only`",
 		"do not allocate an interactive SSH TTY for dry-run",
 		"do not capture stdout or stderr to files",
 		"do not use `tee`",
@@ -9133,8 +8746,6 @@ func TestRemoteAlphaOperatorP0kDocsMacSideResetDryRunBoundary(t *testing.T) {
 		"the route does not move raft storage",
 		"the route does not run `vault operator init`",
 		"the route does not unseal Vault",
-		"the route does not run post-unseal checks",
-		"the route does not run workload-auth checks",
 		"the route does not run Infrastructure Manager refresh",
 		"the route does not collect support bundles",
 		"Destructive `--execute-reset` remains a future explicit destructive mode",
@@ -9165,8 +8776,7 @@ func TestRemoteAlphaOperatorP0lDocsMacSideResetExecuteContractPrep(t *testing.T)
 		"must not add a host-local execute-reset path through the operator facade in this slice",
 		"stage only `scripts/remote_alpha_reset_disposable_vault.sh`",
 		"invoke only the staged helper with `--execute-reset`",
-		"must never include `--post-unseal-check` in the first destructive slice",
-		"must never combine reset with workload-auth checks, runtime identity summaries, Infrastructure Manager refresh, support-bundle collection, CP proof",
+		"must never combine reset with Infrastructure Manager refresh, support-bundle collection, CP proof",
 		"preinstalled remote bundles",
 		"generic helper dispatch",
 		"must attempt cleanup of the staged reset-capable helper by default",
@@ -9179,7 +8789,6 @@ func TestRemoteAlphaOperatorP0lDocsMacSideResetExecuteContractPrep(t *testing.T)
 		"process exit plus operator-visible helper output only",
 		"must not tee, run `script`, record, capture, parse, or summarize terminal transcripts",
 		"write no `.out` summary, operator summary file, support bundle, report, generated JSON, retained bundle, or CP artifact",
-		"Post-reset evidence checks are separate later steps",
 		"Stop conditions for the future route include no visible TTY, SSH host-auth prompts",
 		"reset-helper broad raft path guard failures",
 		"exact phrase mismatch",
@@ -9192,7 +8801,7 @@ func TestRemoteAlphaOperatorP0lDocsMacSideResetExecuteContractPrep(t *testing.T)
 		"`Bounded slice rule`: P0l was design/static-test prep only.",
 		"did not implement `--execute-reset`",
 		"did not add a behavior route",
-		"did not run live SSH, sudo, Vault, reset, unseal, Infrastructure Manager refresh, support-bundle collection, CP proof, workload-auth checks, or runtime identity generation",
+		"did not run live SSH, sudo, Vault, reset, unseal, Infrastructure Manager refresh, support-bundle collection, or CP proof",
 		"At P0l, execute-reset remained future until later separate implementation, audit, and live-validation slices.",
 		"The already validated P0k dry-run route was the prerequisite for this contract",
 		"`scripts/remote_alpha_operator.sh recovery-session vault-reset-disposable --ssh-target host_to_remote_linux_m75q --dry-run`",
@@ -9212,13 +8821,10 @@ func TestRemoteAlphaOperatorP0lDocsMacSideResetExecuteContractPrep(t *testing.T)
 		"`--interactive-tty`",
 		"The P0l contract route must reject:",
 		"`--dry-run`",
-		"`--post-unseal-check`",
 		"`--keep-staging-on-failure`",
-		"workload-auth flags",
 		"Infrastructure Manager commands",
 		"support-bundle commands",
 		"CP proof or governed-smoke commands",
-		"runtime identity summary flags",
 		"helper path overrides",
 		"preinstalled remote bundle assumptions",
 		"secret-like arguments",
@@ -9239,8 +8845,7 @@ func TestRemoteAlphaOperatorP0lDocsMacSideResetExecuteContractPrep(t *testing.T)
 		"do not introduce generic helper dispatch",
 		"do not require a preinstalled remote bundle",
 		"invoke the staged helper only as `remote_alpha_reset_disposable_vault.sh --execute-reset`",
-		"never include `--post-unseal-check` in the first destructive slice",
-		"never combine reset with workload-auth check, runtime identity summary, Infrastructure Manager refresh, support-bundle collection, CP proof",
+		"never combine reset with Infrastructure Manager refresh, support-bundle collection, CP proof",
 		"do not capture stdout or stderr to files",
 		"do not use `tee`",
 		"do not run `script`",
@@ -9251,7 +8856,6 @@ func TestRemoteAlphaOperatorP0lDocsMacSideResetExecuteContractPrep(t *testing.T)
 		"no support bundle",
 		"no Infrastructure Manager execution",
 		"process exit and operator-visible helper output are the only route result surfaces for this destructive route",
-		"post-reset evidence checks are separate later steps",
 		"evidence/projection output is non-authoritative",
 		"Stop conditions for the contract route:",
 		"SSH host-auth prompt or unknown-host authenticity prompt",
@@ -9276,10 +8880,8 @@ func TestRemoteAlphaOperatorP0lDocsMacSideResetExecuteContractPrep(t *testing.T)
 	)
 	assertContainsNone(t, "Remote Alpha operator P0l allowed flags", allowedFlags,
 		"`--dry-run`",
-		"`--post-unseal-check`",
 		"`--host-local`",
 		"`--keep-staging-on-failure`",
-		"workload-auth",
 		"support-bundle",
 	)
 }
@@ -9294,7 +8896,7 @@ func TestRemoteAlphaOperatorP0mDocsMacSideResetExecuteImplementationBoundary(t *
 		"The P0m implementation/self-audit slice may implement exactly the Mac-side destructive disposable Vault reset route defined by P0l",
 		"`scripts/remote_alpha_operator.sh recovery-session vault-reset-disposable --ssh-target <target> --execute-reset --interactive-tty`",
 		"P0m may validate only with static and fake SSH/SCP tests",
-		"must not run live SSH, sudo, Vault, reset, unseal, execute-reset, Infrastructure Manager refresh, support-bundle collection, CP proof, workload-auth live checks, runtime identity generation, or network-dependent integration tests",
+		"must not run live SSH, sudo, Vault, reset, unseal, execute-reset, Infrastructure Manager refresh, support-bundle collection, CP proof, or network-dependent integration tests",
 		"The P0k dry-run route remains the prerequisite/planning route",
 		"P0m must preserve the existing P0k dry-run, P0i/P0j unseal-existing, and recovery-session evidence/plan/inventory behavior.",
 		"The `readiness-session` and `es-writable-state-readiness-check` public names are preserved only as fixed effect-free compatibility tombstones",
@@ -9304,7 +8906,7 @@ func TestRemoteAlphaOperatorP0mDocsMacSideResetExecuteImplementationBoundary(t *
 		"There is no host-local execute-reset route through the operator facade in this slice",
 		"stage only `scripts/remote_alpha_reset_disposable_vault.sh`",
 		"invoke only `remote_alpha_reset_disposable_vault.sh --execute-reset` over an interactive SSH TTY",
-		"It must never pass `--dry-run`, `--unseal-only`, `--post-unseal-check`",
+		"It must never pass `--dry-run`, `--unseal-only`",
 		"must not offer `--keep-staging-on-failure`",
 		"cleanup of the staged reset-capable helper must be attempted by default",
 		"The exact confirmation phrase remains `RESET DISPOSABLE REMOTE ALPHA VAULT`",
@@ -9313,7 +8915,6 @@ func TestRemoteAlphaOperatorP0mDocsMacSideResetExecuteImplementationBoundary(t *
 		"The operator facade must not receive, parse, log, store, echo, summarize, persist, tee, run `script`, capture, or transcript terminal content",
 		"P0m writes no `.out` summary, operator summary, report, support bundle, generated JSON, retained bundle, or CP artifact",
 		"Process exit and operator-visible helper output are the only route result surfaces",
-		"Post-reset evidence checks remain separate later steps",
 		"must not make ES a Vault token broker, IM a reconciler, CP a recovery authority, or Remote Alpha production/deployment/reconciliation architecture",
 	)
 
@@ -9321,7 +8922,7 @@ func TestRemoteAlphaOperatorP0mDocsMacSideResetExecuteImplementationBoundary(t *
 		"`Bounded slice rule`: P0m implements exactly the P0l Mac-side destructive disposable Vault reset contract as an explicit operator route",
 		"`scripts/remote_alpha_operator.sh recovery-session vault-reset-disposable --ssh-target <target> --execute-reset --interactive-tty`",
 		"P0m is implementation/self-audit with static and fake SSH/SCP validation only.",
-		"It does not run live SSH, sudo, Vault, reset, unseal, execute-reset, Infrastructure Manager refresh, support-bundle collection, CP proof, workload-auth live checks, runtime identity generation, or network-dependent integration tests.",
+		"It does not run live SSH, sudo, Vault, reset, unseal, execute-reset, Infrastructure Manager refresh, support-bundle collection, CP proof, or network-dependent integration tests.",
 		"The already validated P0k dry-run route remains the prerequisite/planning route.",
 		"Live execute-reset must be run only when the human operator intentionally wants to reset disposable Remote Alpha Vault state.",
 		"Topology and mode rules:",
@@ -9339,7 +8940,6 @@ func TestRemoteAlphaOperatorP0mDocsMacSideResetExecuteImplementationBoundary(t *
 		"`--execute-reset` without `--ssh-target`",
 		"`--execute-reset` without `--interactive-tty`",
 		"`--execute-reset` combined with `--dry-run`",
-		"`--execute-reset` combined with `--post-unseal-check`",
 		"`--execute-reset` combined with `--unseal-only`",
 		"`--execute-reset` combined with `--host-local`",
 		"`--keep-staging-on-failure`",
@@ -9365,9 +8965,8 @@ func TestRemoteAlphaOperatorP0mDocsMacSideResetExecuteImplementationBoundary(t *
 		"use a fixed helper path resolved from `BASH_SOURCE[0]`",
 		"allocate an interactive SSH TTY with `ssh -tt`",
 		"invoke the staged helper only as `remote_alpha_reset_disposable_vault.sh --execute-reset`",
-		"never pass `--dry-run`, `--unseal-only`, `--post-unseal-check`",
-		"never include `--post-unseal-check` in this destructive slice",
-		"never combine reset with workload-auth check, runtime identity summary, Infrastructure Manager refresh, support-bundle collection, CP proof",
+		"never pass `--dry-run`, `--unseal-only`",
+		"never combine reset with Infrastructure Manager refresh, support-bundle collection, CP proof",
 		"do not capture stdout or stderr to files",
 		"do not use `tee`",
 		"do not run `script`",
@@ -9379,7 +8978,6 @@ func TestRemoteAlphaOperatorP0mDocsMacSideResetExecuteImplementationBoundary(t *
 		"no support bundle",
 		"no Infrastructure Manager execution",
 		"process exit and operator-visible helper output are the only route result surfaces",
-		"post-reset evidence checks are separate later steps",
 		"evidence/projection output is non-authoritative",
 		"Stop conditions for P0m:",
 		"no visible local TTY",
@@ -9406,536 +9004,11 @@ func TestRemoteAlphaOperatorP0mDocsMacSideResetExecuteImplementationBoundary(t *
 		"`--interactive-tty`",
 	)
 	assertContainsNone(t, "Remote Alpha operator P0m allowed flags", allowedFlags,
-		"`--post-unseal-check`",
 		"`--host-local`",
 		"`--keep-staging-on-failure`",
-		"workload-auth",
 		"support-bundle",
 		"root tokens",
 		"unseal keys",
-	)
-}
-
-func TestRemoteAlphaOperatorP0nDocsAreSupersededHistory(t *testing.T) {
-	plans := compactText(mustRead(t, plansRecordPath))
-	remoteRaw := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
-	history := compactDocSection(t, remoteRaw,
-		"### Historical P0n Mac-Side Vault Workload-Auth Check — Superseded and Non-Authoritative",
-		"### P0o Vault Workload-Auth Bootstrap Planning Surface",
-	)
-	status := compactDocSection(t, remoteRaw, "## Future ES-Owned Remote Alpha Operator Facade", "### Operator Involvement Model")
-
-	assertContainsAll(t, "P0n superseded plan history", plans,
-		"### Historical P0n workload-auth facade route — superseded and non-authoritative",
-		"grants no current operator route, staging authority, evidence compatibility, or Tranche B prerequisite",
-		"P0n formerly added one Mac-side post-reset evidence route",
-	)
-	assertContainsAll(t, "P0n superseded design history", history,
-		"This entire subsection records superseded compatibility design",
-		"grants no current operator route, alias, helper staging, artifact ingestion, discovery, aggregation, projection, or Tranche B prerequisite",
-		"direct producer contract described later remains independent of this history",
-		"Historical bounded-slice record: P0n implemented one Mac-side post-reset workload-auth evidence route",
-	)
-	assertContainsAll(t, "P0n direct producer remains documented", remoteRaw,
-		"`sudo scripts/remote_alpha_vault_workload_auth_check.sh`",
-		"`execution-substrate.remote-alpha.vault-workload-auth-summary.v1`",
-		"bounded host-local audit record, not an ES lifecycle or readiness surface",
-	)
-	assertContainsNone(t, "P0n route is absent from current status", status,
-		"P0n adds one separate Mac-side post-reset workload-auth evidence route",
-		"stages only `scripts/remote_alpha_vault_workload_auth_check.sh`",
-	)
-}
-
-func TestRemoteAlphaOperatorP0oDocsVaultWorkloadAuthBootstrapPlanningBoundary(t *testing.T) {
-	routeRules := compactText(mustRead(t, standingRouteRulesPath))
-	remoteRaw := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
-	operatorSection := compactDocSection(t, remoteRaw, "### P0o Vault Workload-Auth Bootstrap Planning Surface", "### Historical P0d interactive validation evidence — superseded and non-authoritative")
-	allowedFlags := compactDocSection(t, remoteRaw, "Allowed flags for `vault-workload-auth-bootstrap` in P0o are:", "With no mode")
-
-	assertContainsAll(t, "Remote Alpha operator P0o standing route rules boundary", routeRules,
-		"The P0o combined implementation/self-audit/merge-readiness slice may add exactly one safe local/print-only planning surface",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap [--help|--plan|--inventory]`",
-		"must not implement live bootstrap execution",
-		"`--execute-bootstrap`",
-		"`--ssh-target` execution",
-		"`--interactive-tty` execution",
-		"Vault writes",
-		"root-token prompts",
-		"proof secret creation",
-		"workload-auth check execution",
-		"Infrastructure Manager execution",
-		"support-bundle collection",
-		"CP proof",
-		"reset/unseal behavior",
-		"runtime identity generation",
-		"`.out` writes",
-		"JSON/report/summary creation",
-		"generic helper dispatch",
-		"Vault reported `initialized=true` and `sealed=false`",
-		"`auth_mount=jwt`",
-		"`role=service_execution`",
-		"`audience=vault`",
-		"`auth_smoke.vault_login=fail`",
-		"`Vault JWT login rejected or not configured`",
-		"must not claim that any individual Vault object is missing",
-		"auth mount `jwt`",
-		"JWT auth config with SPIRE JWT validation material selected for the workload trust domain and bound issuer",
-		"`bound_audiences=vault`",
-		"`bound_subject=spiffe://execution.internal/workload`",
-		"`runtime-identity-proof`",
-		"`proof-secrets/data/runtime-identity-vault-login`",
-		"`proof-secrets/data/codex-runtime-profile`",
-		"`api_key` present and non-empty",
-		"`/etc/execution-substrate/vault/workload-zone-vault-config.json`",
-		"Allowed P0o bootstrap flags are only `--help`, `--plan`, and `--inventory`",
-		"with no mode, the submode defaults to printing the plan/help and exiting zero.",
-		"must reject `--execute-bootstrap`, `--ssh-target`, `--interactive-tty`, `--host-local`",
-		"workload-auth helper override flags",
-		"proof secret value flags",
-		"Any future bootstrap execution must be a separate audited secret-sensitive route.",
-		"Root tokens must never be accepted as CLI arguments, environment variables, files, `.out`, reports, support bundles, retained bundles, or Codex output.",
-		"explicit visible or silent prompt",
-		"no transcript capture, no `tee`, and no `script`",
-		"Proof secret values must never be printed, copied, summarized, logged, or persisted by the operator facade.",
-		"Bootstrap must only configure expected Vault objects; it must not claim workload-auth success",
-		"Workload-auth check remains a separate post-bootstrap command.",
-	)
-	// This phrase stood in the superseded P0n route's record, which moved to
-	// PLANS.md's closed record on 2026-11-24.
-	assertContainsAll(t, "Remote Alpha operator P0o PLANS record boundary", compactText(mustRead(t, plansRecordPath)),
-		"not ES Vault token brokerage",
-	)
-
-	assertContainsAll(t, "Remote Alpha operator P0o docs boundary", operatorSection,
-		"`Bounded slice rule`: P0o implements exactly one safe local/print-only post-reset bootstrap planning surface",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap [--help|--plan|--inventory]`",
-		"proved route mechanics far enough to write the canonical summary",
-		"functional smoke failed at Vault JWT login",
-		"schema matched",
-		"summary was fresh",
-		"redaction scan passed",
-		"`vault.initialized=true`",
-		"`vault.sealed=false`",
-		"`vault.auth_mount=jwt`",
-		"`vault.role=service_execution`",
-		"`vault.audience=vault`",
-		"`vault_workload_auth_smoke=fail`",
-		"`auth_smoke.vault_login=fail`",
-		"`Vault JWT login rejected or not configured`",
-		"does not prove which Vault object is missing or mismatched",
-		"P0o is plan/inventory only.",
-		"It does not run live SSH, sudo, Vault, workload-auth checks, reset/unseal, Infrastructure Manager refresh, support-bundle collection, CP proof, runtime identity generation",
-		"It does not write `.out`, JSON, reports, support bundles, operator summaries, generated artifacts, retained bundles, or CP artifacts.",
-		"does not stage helpers and does not introduce generic helper dispatch",
-		"auth mount: `jwt`",
-		"JWT auth config with SPIRE JWT validation material selected for the workload trust domain and bound issuer",
-		"role: `service_execution`",
-		"`role_type=jwt`",
-		"`user_claim=sub`",
-		"`bound_audiences=vault`",
-		"`bound_subject=spiffe://execution.internal/workload`",
-		"policy such as `runtime-identity-proof`",
-		"`proof-secrets/data/runtime-identity-vault-login`",
-		"`proof-secrets/data/codex-runtime-profile`",
-		"field `api_key` present and non-empty",
-		"`/etc/execution-substrate/vault/workload-zone-vault-config.json`",
-		"P0o must reject:",
-		"`--execute-bootstrap`",
-		"`--ssh-target`",
-		"`--interactive-tty`",
-		"`--root-token`",
-		"`--vault-token`",
-		"`--api-key`",
-		"`--secret`",
-		"workload-auth helper override flags",
-		"proof secret value flags",
-		"Future bootstrap execution, if implemented, must be a separately audited secret-sensitive route.",
-		"Root tokens must never be accepted as CLI arguments, environment variables, files, `.out`, reports, support bundles, retained bundles, or Codex output.",
-		"explicit visible or silent operator prompt",
-		"no transcript capture, no `tee`, and no `script`",
-		"Proof secret values must never be printed, copied, summarized, or logged.",
-		"Bootstrap must not claim workload-auth success",
-		"The workload-auth check remains a separate command after bootstrap.",
-		"non-secret evidence/projection only",
-		"not become readiness authority",
-		"ES Vault token brokerage",
-		"Remote Alpha deployment/provisioning/reconciliation architecture",
-	)
-
-	assertContainsAll(t, "Remote Alpha operator P0o allowed flags", allowedFlags,
-		"`--help`",
-		"`--plan`",
-		"`--inventory`",
-	)
-	assertContainsNone(t, "Remote Alpha operator P0o allowed flags", allowedFlags,
-		"`--execute-bootstrap`",
-		"`--ssh-target`",
-		"`--interactive-tty`",
-		"`--root-token`",
-		"`--vault-token`",
-		"`--secret`",
-	)
-}
-
-func TestRemoteAlphaOperatorP0pDocsVaultWorkloadAuthBootstrapExecutionContractPrep(t *testing.T) {
-	routeRules := compactText(mustRead(t, standingRouteRulesPath))
-	remoteRaw := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
-	operatorSection := compactDocSection(t, remoteRaw, "### P0p Vault Workload-Auth Bootstrap Execution Contract Prep", "### Historical P0d interactive validation evidence — superseded and non-authoritative")
-
-	assertContainsAll(t, "Remote Alpha operator P0p standing route rules boundary", routeRules,
-		"The P0p design/static-test prep slice may define, but must not implement, the future secret-sensitive workload-auth bootstrap execution route",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --execute-bootstrap --interactive-tty`",
-		"P0p stays docs/static-test only.",
-		"must not add live bootstrap execution, Vault writes, helper files, helper staging, root-token prompts, proof-secret prompts, workload-auth checks, reset/unseal behavior, Infrastructure Manager execution, support-bundle collection, CP proof, runtime identity generation",
-		"P0p fixes the preferred helper strategy",
-		"`scripts/remote_alpha_vault_workload_auth_bootstrap.sh`",
-		"`scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh`",
-		"must not print ad hoc manual Vault write commands as the primary execution mechanism",
-		"`--ssh-target <target> --execute-bootstrap --interactive-tty`",
-		"`--execute-bootstrap` requires both",
-		"Duplicate route flags, equals-form options, unknown flags, extra positionals, and secret-like arguments must fail before staging or live action.",
-		"auth mount `jwt`",
-		"JWT auth config with SPIRE validation material selected for the workload trust domain and bound issuer",
-		"role `service_execution`",
-		"`role_type=jwt`",
-		"`user_claim=sub`",
-		"`bound_audiences=vault`",
-		"`bound_subject=spiffe://execution.internal/workload`",
-		"`runtime-identity-proof`",
-		"`proof-secrets/data/runtime-identity-vault-login`",
-		"`proof-secrets/data/codex-runtime-profile`",
-		"`api_key` present and non-empty with the value never printed",
-		"`/etc/execution-substrate/vault/workload-zone-vault-config.json`",
-		"prompt-only and operator-owned",
-		"Root tokens must never be accepted as CLI arguments, environment variables",
-		"If a proof secret value is required, it must use the same TTY-only prompt posture.",
-		"must not rely on token-bearing `VAULT_TOKEN` environment variables",
-		"token files such as `.vault-token`",
-		"configure only the intended Vault objects",
-		"must not run a workload-auth check, reset, unseal, Infrastructure Manager refresh, support-bundle collection, CP proof, runtime identity summary, runtime identity generation",
-		"must not claim workload-auth success",
-		"`/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json`",
-		"`execution-substrate.remote-alpha.vault-workload-auth-bootstrap-summary.v1`",
-		"evidence/projection only, never authority",
-		"must not be copied back to Mac `.out`",
-		"must not contain a root token, unseal key, client token, Vault token, JWT-SVID payload, API key value, private key, password, proof secret value, secret payload, raw Vault output, or terminal transcript",
-		"Future implementation tests for P0p's contract must remain fake/static",
-		"fake SSH/SCP",
-		"fake Vault/API command capture",
-		"assert only the dedicated bootstrap helper pair is staged",
-		"assert the route cannot bundle workload-auth checks, reset/unseal, IM, support bundles, CP proof, or runtime identity work",
-	)
-
-	assertContainsAll(t, "Remote Alpha operator P0p docs boundary", operatorSection,
-		"`Bounded slice rule`: P0p defines the future secret-sensitive workload-auth bootstrap execution route before implementation.",
-		"docs/static-test prep only",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --execute-bootstrap --interactive-tty`",
-		"Current safe modes remain:",
-		"`--execute-bootstrap`, `--ssh-target` execution, helper staging, root-token prompts, proof-secret prompts, Vault writes, remote summary creation, or live validation",
-		"Helper strategy:",
-		"`scripts/remote_alpha_vault_workload_auth_bootstrap.sh`",
-		"`scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh`",
-		"Ad hoc manual Vault write commands are not the preferred execution path",
-		"must not stage `scripts/remote_alpha_operator.sh`",
-		"Intended Vault objects/config:",
-		"auth mount `jwt`",
-		"JWT auth config with SPIRE validation material selected for the workload trust domain and bound issuer",
-		"role `service_execution`",
-		"`role_type=jwt`",
-		"`user_claim=sub`",
-		"`bound_audiences=vault`",
-		"`bound_subject=spiffe://execution.internal/workload`",
-		"policy `runtime-identity-proof`",
-		"`proof-secrets/data/runtime-identity-vault-login`",
-		"`proof-secrets/data/codex-runtime-profile`",
-		"proof runtime field `api_key` present and non-empty, with the value never printed",
-		"`/etc/execution-substrate/vault/workload-zone-vault-config.json`",
-		"The human remains the operator.",
-		"ES remains a bounded Remote Alpha operator facade/workflow, not a Vault token broker.",
-		"Vault owns token, secret, and lease authority.",
-		"SPIRE owns JWT-SVID issuance.",
-		"If the future route needs a Vault root token or equivalent bootstrap authority",
-		"reading from the interactive TTY only",
-		"If the future route needs a proof secret value",
-		"Root tokens, unseal keys, client tokens, Vault tokens, JWT-SVID payloads, API keys, private keys, passwords, proof secret values, and secret payloads must never enter CLI arguments, environment variables, environment files, local or remote files, shell history, logs, `.out`, reports, support bundles, retained bundles, CP artifacts, helper summaries, printed commands, terminal transcripts, or Codex output.",
-		"must not rely on token-bearing `VAULT_TOKEN` environment variables",
-		"token files such as `.vault-token`, `tee`, or `script`",
-		"may configure only the intended Vault objects/config",
-		"must not run a workload-auth check",
-		"must not run Infrastructure Manager refresh",
-		"must not collect support bundles",
-		"must not run CP proof",
-		"must not run runtime identity summary or runtime identity generation",
-		"must not claim workload-auth success",
-		"The workload-auth check remains a separate post-bootstrap command.",
-		"`/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json`",
-		"`execution-substrate.remote-alpha.vault-workload-auth-bootstrap-summary.v1`",
-		"must not copy that summary back to Mac `.out`",
-		"evidence/projection only, not authority and not an IM input",
-		"The summary must not contain a root token, unseal key, client token, Vault token, JWT-SVID payload, API key value, private key, password, proof secret value, secret payload, raw Vault output, or terminal transcript.",
-		"Allowed future execution flags:",
-		"`--ssh-target <target>`",
-		"`--execute-bootstrap`",
-		"`--interactive-tty`",
-		"Duplicate route flags, equals-form options, unknown flags, extra positionals, and secret-like arguments must fail before staging or live action.",
-		"Forbidden future execution flags and inputs include:",
-		"`--host-local`",
-		"`--interactive-sudo`",
-		"`--keep-staging-on-failure`",
-		"proof secret value flags",
-		"Future implementation tests:",
-		"fake/static before any live-validation slice",
-		"must not run live Vault, live SSH, sudo, workload-auth checks, reset/unseal",
-		"fake SSH/SCP",
-		"fake Vault/API command capture",
-		"should assert no secret is passed by argv, env, file, printed command, transcript, `.out`, report, support bundle, retained bundle, CP artifact, helper summary, or Codex-facing output",
-		"should assert only the dedicated public/internal bootstrap helper pair is staged",
-		"should assert the future route cannot bundle workload-auth checks, reset/unseal, IM refresh, support-bundle collection, CP proof, runtime identity summary, runtime identity generation",
-	)
-
-	assertContainsNone(t, "Remote Alpha operator P0p docs overclaims", operatorSection,
-		"workload-auth success is proved",
-		"ES brokers Vault tokens",
-	)
-}
-
-func TestRemoteAlphaOperatorP0qDocsVaultWorkloadAuthBootstrapExecutionRoute(t *testing.T) {
-	routeRules := compactText(mustRead(t, standingRouteRulesPath))
-	remoteRaw := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
-	operatorSection := compactDocSection(t, remoteRaw, "### P0q Vault Workload-Auth Bootstrap Execution Route", "### Historical P0r Mac-Side Runtime Identity Summary — Superseded and Non-Authoritative")
-
-	assertContainsAll(t, "Remote Alpha operator P0q standing route rules boundary", routeRules,
-		"The P0q implementation/self-audit/merge-readiness slice may implement exactly one dedicated secret-sensitive workload-auth bootstrap helper, exactly one Mac-side recovery-session execution route, one bounded preparation form for the bootstrap summary path, and one bounded preparation form for fixed workload-zone config readability, and one bounded preparation form for fixed SPIRE server bundle-read access",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --execute-bootstrap --interactive-tty`",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-summary-path --interactive-tty`",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-config-readability --interactive-tty`",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-spire-bundle-read --interactive-tty`",
-		"`scripts/remote_alpha_vault_workload_auth_bootstrap.sh`",
-		"`scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh`",
-		"must not run live bootstrap, live SSH, sudo, Vault, workload-auth checks, reset/unseal, Infrastructure Manager refresh, support-bundle collection, CP proof, runtime identity generation",
-		"`--ssh-target <target> --execute-bootstrap --prepare-summary-path --prepare-config-readability --prepare-spire-bundle-read --interactive-tty`",
-		"summary preparation runs first, config-readability preparation runs second, SPIRE bundle-read preparation runs third",
-		"visible/silent remote helper TTY prompt only",
-		"must not use `VAULT_TOKEN`",
-		"`vault login`",
-		"The first real bootstrap attempt failed after the Vault operation flow because `/var/tmp/execution-substrate-remote-alpha` existed as `root:root` mode `0755`",
-		"Commit `e4d7016` added the helper-side secret-free writability preflight before secrets",
-		"`--prepare-summary-path` follow-up is OS/filesystem preparation only",
-		"`--prepare-config-readability` follow-up is OS/filesystem preparation only",
-		"`--prepare-spire-bundle-read` follow-up is OS/filesystem/capability preparation only",
-		"fixed-path user ACL",
-		"`spire_socket_present_accessible`",
-		"`spire_socket_present_needs_acl`",
-		"`spire_socket_parent_missing`",
-		"`spire_socket_missing`",
-		"`spire_socket_not_socket`",
-		"`spire_server_inactive_or_unknown`",
-		"`spire_server_command_missing`",
-		"`spire_bundle_show_failed`",
-		"sudo-visible inspection shows",
-		"do not create SPIRE parents or sockets",
-		"helper user/group with mode `0750`",
-		"SSH stdin attached to that terminal rather than feeding the remote script over SSH stdin",
-		"helper-owned mode `0600`",
-		"create no final bootstrap summary in standalone preparation",
-		"secret-free writability preflight for the canonical remote bootstrap summary path before any Vault bootstrap authority prompt, proof secret prompt, config load, SPIRE/Vault operation, or Vault write",
-		"config readability preflight before prompts and Vault writes",
-		"If the parent exists but is not writable by the helper user, or the summary path cannot be written safely, the helper must fail before prompting",
-		"write through a temp file in the summary directory and atomically rename it only after redaction checks pass",
-		"summary writability preflight before prompts and Vault writes",
-		"config readability preflight before prompts and Vault writes",
-		"SPIRE bundle-read preflight before prompts and Vault writes",
-		"public JWT validation material for the workload SPIFFE ID trust domain",
-		"selects all active JWT-SVID RSA validation public keys for that trust domain",
-		"validation pubkey count, and a digest set or aggregate digest",
-		"redaction checks before final summary rename",
-		"fake summary-path preparation over only the bounded remote filesystem command",
-		"fake config-readability preparation over only the bounded fixed-path ACL command",
-		"fake SPIRE bundle-read preparation over only the bounded fixed-path ACL command",
-		"combined preparation ordering before helper staging/execution",
-		"in-process Vault API client",
-		"auth mount `jwt`",
-		"JWT auth config with SPIRE validation material selected for the workload trust domain and bound issuer",
-		"all active SPIRE JWT-SVID RSA validation public keys selected for the workload trust domain",
-		"role `service_execution`",
-		"`role_type=jwt`",
-		"`user_claim=sub`",
-		"`bound_audiences=vault`",
-		"`bound_subject=spiffe://execution.internal/workload`",
-		"`runtime-identity-proof`",
-		"`proof-secrets/data/runtime-identity-vault-login`",
-		"`proof-secrets/data/codex-runtime-profile`",
-		"field `api_key` present and non-empty with the value never printed",
-		"`/etc/execution-substrate/vault/workload-zone-vault-config.json`",
-		"`/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json`",
-		"`execution-substrate.remote-alpha.vault-workload-auth-bootstrap-summary.v1`",
-		"safe failure phase/class labels",
-		"source labels, shape labels, counts, digests",
-		"`failure_phase`",
-		"`failure_class`",
-		"`secret_prompts_started`",
-		"`vault_operations_started`",
-		"raw exception string",
-		"must not copy that summary back to Mac `.out`",
-		"must not claim workload-auth success",
-		"The workload-auth check remains a separate post-bootstrap command.",
-		"P0q validation remains fake/static only",
-		"exact Vault JWT auth config validation-key/issuer shape",
-		"workload-auth check JWT claim alignment with the bootstrap config labels",
-		"fake SSH/SCP staging of exactly the bootstrap public/internal helper pair",
-		"no transcript/`tee`/`script`",
-		"no copy-back to Mac `.out`",
-	)
-
-	assertContainsAll(t, "Remote Alpha operator P0q docs boundary", operatorSection,
-		"`Bounded slice rule`: P0q implements the dedicated secret-sensitive workload-auth bootstrap execution route and bounded summary-path preparation route plus bounded config-readability and SPIRE bundle-read preparation routes",
-		"fake/static validation only",
-		"Public helper:",
-		"`scripts/remote_alpha_vault_workload_auth_bootstrap.sh`",
-		"Internal helper:",
-		"`scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh`",
-		"Mac-side operator route:",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --execute-bootstrap --interactive-tty`",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-summary-path --interactive-tty`",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-config-readability --interactive-tty`",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --ssh-target <target> --prepare-spire-bundle-read --interactive-tty`",
-		"Combined form:",
-		"Safe modes remain:",
-		"`scripts/remote_alpha_operator.sh recovery-session vault-workload-auth-bootstrap --help`",
-		"Secret prompt model:",
-		"The human remains the operator.",
-		"ES remains a bounded Remote Alpha operator facade/workflow, not a Vault token broker.",
-		"Vault owns token, secret, and lease authority.",
-		"SPIRE owns JWT-SVID issuance.",
-		"The helper prompts for Vault bootstrap authority and proof secret values only on the visible/silent remote TTY",
-		"Summary-path preparation:",
-		"first real bootstrap attempt failed because the remote summary parent",
-		"Commit `e4d7016` added helper-side summary writability preflight before any Vault/root/proof prompt",
-		"Preparation is OS/filesystem setup only",
-		"helper-user/group owned with mode `0750`",
-		"SSH stdin attached to the visible terminal instead of feeding the remote script over SSH stdin",
-		"helper-owned with mode `0600`",
-		"creates no final bootstrap summary in standalone mode",
-		"In the combined form, preparation must complete before helper staging",
-		"Config-readability preparation:",
-		"fixed-path user ACLs",
-		"does not print config contents",
-		"SPIRE bundle-read preparation:",
-		"fixed SPIRE server socket path",
-		"`spire_socket_present_accessible`",
-		"`spire_socket_present_needs_acl`",
-		"`spire_socket_parent_missing`",
-		"`spire_socket_missing`",
-		"`spire_socket_not_socket`",
-		"`spire_server_inactive_or_unknown`",
-		"`spire_bundle_show_failed`",
-		"sudo-visible inspection shows",
-		"do not create SPIRE parents or sockets",
-		"bundle output is discarded",
-		"summary-path preparation, then config-readability preparation, then SPIRE bundle-read preparation, then helper staging/execution",
-		"Vault API strategy:",
-		"in-process HTTPS client",
-		"must not use `VAULT_TOKEN`",
-		"`vault login`",
-		"Before either prompt, and before any SPIRE/Vault operation or Vault write, the helper must run a secret-free writability preflight",
-		"`summary_preflight_failed`",
-		"Configured Vault objects/config:",
-		"auth mount `jwt`",
-		"JWT auth config with SPIRE validation material selected for the workload trust domain and bound issuer",
-		"all active JWT-SVID RSA validation public keys for the selected workload trust domain",
-		"role `service_execution`",
-		"policy `runtime-identity-proof`",
-		"`proof-secrets/data/runtime-identity-vault-login`",
-		"`proof-secrets/data/codex-runtime-profile`",
-		"proof runtime field `api_key` present and non-empty, with the value never printed",
-		"Execution boundaries:",
-		"must not run a workload-auth check",
-		"must not run Infrastructure Manager refresh",
-		"must not collect support bundles",
-		"must not run CP proof",
-		"must not run runtime identity summary or runtime identity generation",
-		"must not claim workload-auth success",
-		"The workload-auth check remains a separate post-bootstrap command.",
-		"Summary/evidence behavior:",
-		"`/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json`",
-		"`execution-substrate.remote-alpha.vault-workload-auth-bootstrap-summary.v1`",
-		"safe failure phase/class labels",
-		"source labels, shape labels, counts, digests",
-		"`failure_phase`",
-		"`failure_class`",
-		"`secret_prompts_started`",
-		"`vault_operations_started`",
-		"raw exception string",
-		"must not copy that summary back to Mac `.out`",
-		"must not create an operator summary",
-		"atomically rename it only after redaction checks pass",
-		"Allowed execution flags:",
-		"`--execute-bootstrap`",
-		"`--prepare-summary-path`",
-		"`--prepare-config-readability`",
-		"`--prepare-spire-bundle-read`",
-		"Standalone `--prepare-summary-path` runs only the fixed bounded remote preparation command",
-		"Standalone `--prepare-config-readability` runs only the fixed bounded remote preparation command",
-		"Standalone `--prepare-spire-bundle-read` runs only the fixed bounded remote preparation command",
-		"Combined `--execute-bootstrap --prepare-summary-path",
-		"Forbidden execution flags and inputs include:",
-		"`--root-token`",
-		"`--vault-token`",
-		"`--api-key`",
-		"proof secret value flags",
-		"P0q tests:",
-		"fake bootstrap writes the Vault JWT auth config with the expected validation material and bound issuer shape",
-		"fake bootstrap writes all selected workload-trust-domain JWT-SVID RSA validation public keys and ignores non-JWT-SVID RSA keys",
-		"fake workload-auth check JWT claims align with the bootstrap config labels",
-		"preflight failure before secret prompts proves no root-token prompt, no proof secret prompt, no fake Vault API call, and no summary or temp summary",
-		"config readability preflight failure before secret prompts proves no root-token prompt",
-		"SPIRE bundle-read preflight failure before secret prompts proves no root-token prompt",
-		"fake SSH tests prove `--prepare-summary-path` uses only the bounded remote preparation command",
-		"fake SSH tests prove `--prepare-config-readability` uses only the bounded fixed-path ACL preparation command",
-		"fake SSH tests prove `--prepare-spire-bundle-read` uses only the bounded fixed-path ACL preparation command",
-		"fake SSH tests prove combined `--execute-bootstrap --prepare-summary-path",
-		"static source tests prove redaction checks run before final summary rename",
-		"fake SSH/SCP tests prove exactly the two bootstrap helper files are staged",
-		"no transcript/`tee`/`script` is used",
-		"no Mac `.out` copy-back occurs",
-	)
-	assertContainsNone(t, "Remote Alpha operator P0q docs overclaims", operatorSection,
-		"workload-auth success is proved",
-		"ES brokers Vault tokens",
-		"production readiness is proved",
-	)
-}
-
-func TestRemoteAlphaOperatorP0rDocsAreSupersededHistory(t *testing.T) {
-	plans := compactText(mustRead(t, plansRecordPath))
-	remoteRaw := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
-	history := compactDocSection(t, remoteRaw,
-		"### Historical P0r Mac-Side Runtime Identity Summary — Superseded and Non-Authoritative",
-		"### P0s/P0t Dedicated ES TLS Status-Only Collector",
-	)
-	status := compactDocSection(t, remoteRaw, "## Future ES-Owned Remote Alpha Operator Facade", "### Operator Involvement Model")
-	directProducer := compactDocSection(t, remoteRaw, "## Runtime Identity Helper Proof Slice", "## Remote Normal-Shell Runtime Image Slice")
-
-	assertContainsAll(t, "P0r superseded plan history", plans,
-		"### Historical P0r runtime-identity facade route — superseded and non-authoritative",
-		"grants no current operator route, staging authority, evidence compatibility, or Tranche B prerequisite",
-		"P0r formerly added one Mac-side recovery-session runtime identity evidence route",
-	)
-	assertContainsAll(t, "P0r superseded design history", history,
-		"This entire subsection records superseded compatibility design",
-		"grants no current operator route, alias, helper staging, artifact ingestion, discovery, aggregation, projection, or Tranche B prerequisite",
-		"direct producer proof section remains independent of this history",
-		"Historical bounded-slice record: P0r implemented one Mac-side runtime identity evidence route",
-	)
-	assertContainsAll(t, "P0r direct producer remains documented", directProducer,
-		"scripts/remote_alpha_runtime_identity_helper_summary.sh",
-		"runtime identity helper proof slice",
-		"narrower than a live remote governed-execution proof",
-	)
-	assertContainsNone(t, "P0r route is absent from current status", status,
-		"P0r implements exactly one Mac-side runtime identity evidence route",
-		"stages only `scripts/remote_alpha_runtime_identity_helper_summary.sh`",
 	)
 }
 
@@ -10045,7 +9118,7 @@ func TestRemoteAlphaESServiceTLSStatusOnlyContract(t *testing.T) {
 			"execution-substrate.remote-alpha.es-governance-tls-status-summary.v1",
 			"finalized=true", "generation", "five minutes", "thirty seconds",
 			"os.replace", "os._exit(0)", "visible", "crash",
-			"P0q", "P0u", "P0v",
+			"P0u", "P0v",
 		)
 	}
 	assertContainsAll(t, "artifact custody", artifact,
@@ -10335,7 +9408,7 @@ func TestRemoteAlphaOperatorP0uDocsOperatorHealthcheckTLSRenewRoute(t *testing.T
 		"`scripts/remote_alpha_operator.sh recovery-session operator-healthcheck-tls-status --ssh-target <target> --interactive-tty`",
 		"`scripts/remote_alpha_operator.sh recovery-session operator-healthcheck-tls-renew --ssh-target <target> --interactive-tty --execute-renew`",
 		"static and fake SSH/SCP only",
-		"The route is separate from IM, CP, Vault, SPIRE, Nomad, workload-auth, reset, unseal, runtime identity, ES service TLS renewal, ES governance TLS renewal, and general deployment.",
+		"The route is separate from IM, CP, Vault, SPIRE, Nomad, reset, unseal, ES service TLS renewal, ES governance TLS renewal, and general deployment.",
 		"Covered topology and fixed paths:",
 		"`/etc/execution-substrate/tls/operator-client-cert.pem`",
 		"`/etc/execution-substrate/tls/operator-client-key.pem`",
@@ -10365,7 +9438,7 @@ func TestRemoteAlphaOperatorP0uDocsOperatorHealthcheckTLSRenewRoute(t *testing.T
 		"fake renew tests prove `unsupported_signing_topology` before backup, install, service restart, or post-renew probes",
 		"fake/static renew tests prove no retained remote CA private key is required",
 		"Stop conditions for P0u:",
-		"not generic TLS deployment, not Infrastructure Manager reconciliation, not Control Plane authority, not Vault/SPIRE/Nomad authority, not workload-auth or runtime identity authority, not production readiness",
+		"not generic TLS deployment, not Infrastructure Manager reconciliation, not Control Plane authority, not Vault/SPIRE/Nomad authority, not production readiness",
 	)
 	assertContainsNone(t, "Remote Alpha operator P0u docs overclaims", operatorSection,
 		"production readiness is proved",
@@ -10419,9 +9492,6 @@ func TestRemoteAlphaOperatorP0uDocsOperatorHealthcheckTLSRenewRoute(t *testing.T
 	)
 	assertContainsNone(t, "Remote Alpha operator P0u source forbidden helper bundle", sourceSection,
 		"remote_alpha_reset_disposable_vault.sh",
-		"remote_alpha_vault_workload_auth_check.sh",
-		"remote_alpha_vault_workload_auth_bootstrap.sh",
-		"remote_alpha_runtime_identity_helper_summary.sh",
 		"remote_alpha_es_service_tls_renew.sh",
 		"remote-alpha-live-refresh",
 		"remote-alpha-live-support-bundle",
@@ -12114,9 +11184,6 @@ func TestRemoteAlphaMaintenanceMonitorBoundaryAndRouteMatrix(t *testing.T) {
 		"`spiffe://execution.internal/operator/local`",
 		"binary deployment check | eligible",
 		"binary deployment apply | evidence may be summarized after an operator-run helper | not eligible through a monitor | not eligible",
-		"workload-auth check | eligible",
-		"workload-auth bootstrap | evidence may be summarized after an operator-run helper | not eligible through a monitor | not eligible",
-		"runtime identity summary | eligible",
 		"Automatic renewal eligibility requires all of the following before a route can be marked eligible: route-specific docs, route-specific tests, audit evidence, idempotence, backup-before-replace, post-renew verification, fail-closed topology and capability behavior, explicit no-secret monitor-controlled surfaces",
 	)
 
@@ -12198,95 +11265,6 @@ func TestRemoteSupportedHostAlphaSupportBundleSummarySectionsAreDocumented(t *te
 	}
 }
 
-func TestRemoteSupportedHostAlphaVaultWorkloadAuthSummarySchemaIsDocumented(t *testing.T) {
-	remote := compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"))
-	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
-
-	for _, required := range []string{
-		"`execution-substrate.remote-alpha.vault-workload-auth-summary.v1`",
-		"`sudo scripts/remote_alpha_vault_workload_auth_check.sh`",
-		"optional owner-local host check under its own contract",
-		"operator facade does not stage or invoke it and does not ingest, discover, aggregate, or project its summary",
-		"bounded host-local audit record",
-		"not an ES lifecycle or readiness surface",
-		"`vault_workload_auth_smoke`",
-		"`host_identity`",
-		"`vault.address`",
-		"`vault.auth_mount`",
-		"`vault.role`",
-		"`vault.audience`",
-		"`vault.policy_names`",
-		"`vault.initialized`",
-		"`vault.sealed`",
-		"`vault.storage`",
-		"`spire.trust_domain`",
-		"`spire.socket_path`",
-		"`workload.spiffe_id`",
-		"`workload.registration_selector_scope`",
-		"`workload.registration_alpha_only`",
-		"`auth_smoke.jwt_fetch`",
-		"`auth_smoke.jwt_issuer_verified`",
-		"`auth_smoke.jwt_issuer_expected_source`",
-		"`auth_smoke.jwt_issuer_expected_class`",
-		"`auth_smoke.jwt_issuer_actual_class`",
-		"`auth_smoke.vault_login_failure_alignment_hint`",
-		"`auth_smoke.vault_login`",
-		"`auth_smoke.vault_login_failure_phase`",
-		"`auth_smoke.vault_login_failure_class`",
-		"`auth_smoke.vault_login_http_status`",
-		"`auth_smoke.vault_login_error_count`",
-		"`auth_smoke.vault_login_error_class`",
-		"`auth_smoke.vault_login_raw_error_recorded`",
-		"`auth_smoke.token_lookup`",
-		"`auth_smoke.proof_read`",
-		"`auth_smoke.proof_runtime_secret`",
-		"`auth_smoke.token_revoked`",
-		"`auth_smoke_requirements.token_lookup_required`",
-		"`auth_smoke_requirements.proof_read_required`",
-		"`auth_smoke_requirements.proof_runtime_secret_required`",
-		"`auth_smoke_requirements.token_revoked_required`",
-		"`auth_smoke_requirements.proof_read_path`",
-		"`auth_smoke_requirements.proof_runtime_secret_path`",
-		"`auth_smoke_requirements.proof_runtime_secret_field`",
-		"`proof_runtime_secret.status`",
-		"`proof_runtime_secret.path`",
-		"`proof_runtime_secret.field`",
-		"`proof_runtime_secret.field_present`",
-		"`proof_runtime_secret.field_nonempty`",
-		"`proof_runtime_secret.field_shape`",
-		"`proof-secrets/data/runtime-identity-vault-login`",
-		"`proof-secrets/data/codex-runtime-profile`",
-		"`api_key`",
-		"`GET /auth/token/lookup-self`",
-		"`security.ds_not_in_docker_group`",
-		"`security.passwordless_sudo_for_ds`",
-		"`security.raw_spire_socket_access_ds`",
-		"`security.raw_spire_socket_access_uid_10000`",
-		"`redaction.jwt_persisted`",
-		"`redaction.vault_client_token_persisted`",
-		"`redaction.root_token_persisted`",
-		"`redaction.secret_payload_persisted`",
-		"`readiness_not_claimed.runtime_profile_ready`",
-		"`readiness_not_claimed.submit_ready`",
-		"`readiness_not_claimed.es_services_healthy`",
-		"`readiness_not_claimed.producer_contract_compatible`",
-		"`readiness_not_claimed.retained_result_fetch`",
-		"`https://172.17.0.1:8200/v1/sys/health`",
-		"`/etc/execution-substrate/vault/workload-zone-vault-config.json`",
-		"`invalid_issuer_or_validation_key`",
-		"`issuer_mismatch`",
-		"`validation_key_mismatch_or_rotation`",
-		"`trust_domains` maps keyed by bare trust-domain labels",
-		"`vault_login_raw_error_recorded=false`",
-		"do not persist raw Vault error strings, raw Vault response bodies, raw HTTP headers, Authorization headers, stack traces, JWT-SVIDs, Vault tokens, root tokens, unseal keys, proof secret values, API keys, or private keys",
-		"must not print or persist JWT-SVIDs, Vault client tokens, root tokens, unseal keys, private keys, or secret payloads",
-	} {
-		if !strings.Contains(remote, required) && !strings.Contains(configuration, required) {
-			t.Fatalf("remote Vault/workload-auth schema docs missing %q", required)
-		}
-	}
-}
-
 func TestRemoteSupportedHostAlphaVaultServiceUserMigrationSurfaceIsDocumented(t *testing.T) {
 	plans := compactText(mustRead(t, "PLANS.md"))
 	remote := compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"))
@@ -12314,8 +11292,6 @@ func TestRemoteSupportedHostAlphaVaultServiceUserMigrationSurfaceIsDocumented(t 
 		"ES `/health`",
 		"ES `GET /v1/executions:contract`",
 		"`skipped`, not passed",
-		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT`",
-		"`es_vault_token_brokerage=false`",
 		"`not_vault_production_ready`",
 		"`not_governed_execution_proof`",
 		"`not_full_es_runtime_deroot`",
@@ -12330,74 +11306,6 @@ func TestRemoteSupportedHostAlphaVaultServiceUserMigrationSurfaceIsDocumented(t 
 	} {
 		if !strings.Contains(plans, required) && !strings.Contains(remote, required) && !strings.Contains(configuration, required) {
 			t.Fatalf("remote Vault service-user migration docs missing %q", required)
-		}
-	}
-}
-
-func TestRemoteSupportedHostAlphaNormalShellRuntimeImageSummarySchemaIsDocumented(t *testing.T) {
-	remote := compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"))
-	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
-
-	for _, required := range []string{
-		"Remote Normal-Shell Runtime Image Slice",
-		"`execution-substrate.remote-alpha.normal-shell-runtime-image-summary.v1`",
-		"`sudo scripts/remote_alpha_normal_shell_runtime_image_check.sh`",
-		"`/var/tmp/execution-substrate-remote-alpha/normal-shell-runtime-image-summary.json`",
-		"`execution-substrate/control-plane-normal-shell:supported-local`",
-		"`sudo scripts/remote_alpha_build_normal_shell_runtime_image.sh`",
-		"`scripts/remote_alpha_build_normal_shell_runtime_image.sh`",
-		"`scripts/build_control_plane_normal_shell_image.sh`",
-		"`/usr/local/bin/codex`",
-		"`CONTROL_PLANE_NORMAL_SHELL_IMAGE=execution-substrate/control-plane-normal-shell:supported-local`",
-		"`es/runtimeprofiles/control_plane_normal_shell/Dockerfile`",
-		"`CONTROL_PLANE_NORMAL_SHELL_CODEX_CLI_PATH=/usr/local/bin/codex`",
-		"`CONTROL_PLANE_NORMAL_SHELL_CODEX_REALIZATION=proof`",
-		"`image.ref`",
-		"`image.present`",
-		"`image.image_id`",
-		"`build.expected_recipe_script`",
-		"`build.expected_recipe_script_present`",
-		"`build.expected_recipe_script_sha256`",
-		"`build.build_context_files`",
-		"`build.recipe_matches_slice`",
-		"`build.codex_realization`",
-		"`build.codex_credential_posture`",
-		"`build.real_codex_credentials_required_for_build`",
-		"`host.docker_service_active`",
-		"`host.nomad_ready`",
-		"`validation.image_present`",
-		"`validation.docker_info_ok`",
-		"`validation.minimal_container_run.status`",
-		"`validation.codex_realization_expected`",
-		"`security.ds_not_in_docker_group`",
-		"`security.passwordless_sudo_for_ds`",
-		"`security.no_real_codex_credentials_in_build_context`",
-		"`security.no_api_keys_or_tokens_printed`",
-		"`readiness_not_claimed.runtime_profile_ready`",
-		"`readiness_not_claimed.submit_ready`",
-		"`readiness_not_claimed.es_services_healthy`",
-		"`readiness_not_claimed.producer_contract_compatible`",
-		"`readiness_not_claimed.retained_result_fetch`",
-		"does not build or rebuild the image by default",
-		"does not install or start ES, AGS, ARS, or EGS",
-		"not an ES lifecycle or readiness surface",
-		"not yet: - an Infrastructure Manager doctor stage payload",
-		"fail fast instead of silently honoring a different image ref, Dockerfile, Codex CLI path, or Codex realization",
-		"must not accept `REMOTE_ALPHA_RUNTIME_IMAGE_REF`, `REMOTE_ALPHA_CODEX_CLI_PATH`, `REMOTE_ALPHA_BUILD_SCRIPT`, `--image-ref`, or `--codex-cli-path` as mutable inputs",
-		"not runtime-profile readiness",
-		"not submit readiness",
-		"not producer-contract compatibility",
-		"not retained-result proof",
-		"`build.recipe_matches_slice`: `true` only when the current repo snapshot still carries the expected repo-owned wrapper for this slice",
-		"`build.codex_realization`: literal `proof` for the current repo-owned slice",
-		"`placeholder` is not the current repo-owned slice posture",
-		"does not, by itself, prove that the current image was historically built through that wrapper",
-		"must not persist: - OpenAI or Codex credentials",
-		"raw build logs",
-		"raw retained-result bundles",
-	} {
-		if !strings.Contains(remote, required) && !strings.Contains(configuration, required) {
-			t.Fatalf("remote normal-shell runtime image schema docs missing %q", required)
 		}
 	}
 }
@@ -12978,6 +11886,9 @@ func TestRemoteSupportedHostAlphaESBinaryDeploymentOperatorFlowIsDocumented(t *t
 		"When ES is not ready in time, `health` is a blocker that gives ES's last answer, `contract` is a blocker that says the probe was skipped, and apply exits 1.",
 		"When `healthcheck.env` or the address in `es.json` no longer lets apply probe the restarted ES, both are blockers too, never a pass that was not observed.",
 		"Either way the installed binaries stay in place, and the summary holds the backup path and rollback notes.",
+		"When the deployment came right after `drop-retired-settings`, the way back starts with that command's `restore --backup-dir <dir>` (\"The retired settings\" below), because the ES before it does not start on the new `es.json`.",
+		"The rollback notes say so first, and for which case.",
+		"After any later deployment, leave that step out: the ES before it refuses the old file.",
 		"`scripts/remote_alpha_deploy_es_binaries_test.go` holds the wait, the tool's own 60-second limit, each kind of answer ES's rule refuses, the order of the calls, the blockers, and the refusal of a test's wait over 60 seconds before anything is installed.",
 		"Root writes the apply summary as mode `0644`, whatever its umask, to `es-binary-deployment-summary.json` in the run's artifact folder, `/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`, which the SSH user makes `0700`, so the SSH user can read it, unless `--remote-summary-path` names another file; the wrapper then fetches it to `es-binary-deployment-apply-summary.json`.",
 		"Root refuses to write the summary through a symbolic link, and then names the backup path in its error instead.",
@@ -13734,7 +12645,6 @@ func TestResolvedPlanCustodyCandidateDocumentation(t *testing.T) {
 	for _, required := range []string{
 		"32 MiB for primary Submit payload",
 		"64 MiB aggregate",
-		"524,289 bytes",
 		"one Nomad registration",
 		"no-replace publication",
 		"fstat/statx mount ID",
@@ -13860,18 +12770,12 @@ func TestFoundationAcceptanceBoundaryDocumentation(t *testing.T) {
 		"All-claimed-root retention is a temporary compatibility edge",
 		"Actual running-deployment topology, key exposure and capacity/residence enforcement remain environment-bound",
 		"no admission or Submit authority changes here")
-	configuration := section(".docs/system_overview/configuration.md", "- `execution.staging_root_dir`", "- the runtime identity contract no longer")
+	configuration := section(".docs/system_overview/configuration.md", "- `execution.staging_root_dir`", "- `execution.runtime_support_binary`: absolute path")
 	require("configuration operating scope", configuration,
 		"before environment-bound operational/rollout acceptance",
 		"capacity and residence bounds must be selected and enforced",
 		"actual deployment isolation/exposure, key loss and rotation remain environment-bound operational/rollout acceptance gates",
 		"no recovery or rotation behavior is selected here")
-	runbook := section(".docs/supported_local_cp_consumer_runbook.md", "The 2026-11-13 development-source evidence overlay", "## 3. Ownership boundaries")
-	require("historical supported-local proof", runbook,
-		"Review-17 23-phase canonical supported-local compatibility proof only for its original source and inputs",
-		"Review-16 bundle limit above remains its historical source-stage statement",
-		"not rewritten as a Review-22 canonical run",
-		"there is no automatic proof inheritance or default repeat")
 }
 
 func TestRetainedResultAuthProtocolDocsContract(t *testing.T) {
@@ -13944,7 +12848,6 @@ func TestRunSubmitterDocsContract(t *testing.T) {
 	for path, required := range map[string]string{
 		".docs/system_overview/contracts.md":                                   "ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it;",
 		".docs/system_overview/remote_supported_host_alpha.md":                 "A rollback, or any redeploy, to an ES build from before the run submitter rule (`.docs/execution_lifecycle/contracts.md` section 4, run submitter) undoes that rule until ES is upgraded again: the older ES answers every run to every allowed caller, and a result retained under `result.commit.v2` answers `result_unavailable` on it. After the upgrade, a run the older ES submitted answers `execution_not_found` to every caller, its submitter included, and a result the older ES retained is never served through ES (`result_unavailable` while Nomad holds a job that names the caller as its submitter, `execution_not_found` otherwise); the operator can still read both on the host.",
-		".docs/supported_local_cp_consumer_runbook.md":                         "| `status`, `logs`, `result`, or `cancel` returns `execution_not_found` for a syntactically valid `run_id` | ES has no lifecycle observation of that `run_id` for this caller: the caller is not the run's submitter, or the current Nomad-backed lookup finds no run. ES answers a run only to the caller identity that submitted it, and every other caller exactly as for a run that does not exist (`.docs/execution_lifecycle/contracts.md` section 4, run submitter). This is run lifecycle observation absence, not producer declaration incompatibility or submit readiness. | The client first: poll with the identity that submitted the run. Then ES/Nomad lifecycle observation; CP if the `run_id` was never submitted to this ES instance |",
 		".runbooks/system/Governed Execution ES Remote Alpha User Identity.md": "`revoke` does not stop runs the caller already submitted, and ES answers a run's lifecycle routes only to the caller that submitted it, so neither that caller nor the operator can cancel them through ES: stop any that must not finish on the box, as step 5 of [Governed Execution ES Revoke An Artifact Or Signer](Governed%20Execution%20ES%20Revoke%20An%20Artifact%20Or%20Signer.md#5-cancel-runs-that-must-not-finish) shows (its listing prints each run's submitter).",
 		"PLANS.md": "ES answers a run's status, logs, result and cancel only to the caller that submitted it, its run submitter,",
 		".docs/execution_lifecycle/implementation.md": "`runSubmitterError` (`es/admission/run_submitter.go`) compares the job's `execution_substrate.run_submitter` meta with the caller in the request context, byte for byte, right after `fetchJob`.",
@@ -14129,14 +13032,13 @@ func TestRetainedResultOperatorReferenceAndPlacementDocs(t *testing.T) {
 	admissionRules := compactText(mustRead(t, standingAdmissionRulesPath))
 	config := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
 	contract := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 	for _, phrase := range []string{"returned BLOCK", "configured-consumer compatibility", "key-placement validation", "requires new independent assessment"} {
 		if !strings.Contains(admissionRules, phrase) {
 			t.Fatalf("admission standing rules missing audit status %q", phrase)
 		}
 	}
-	for _, content := range []string{config, contract, runbook} {
-		for _, phrase := range []string{"non-root parent", "guest-local", "key-file reference"} {
+	for _, content := range []string{config, contract} {
+		for _, phrase := range []string{"non-root parent", "key file"} {
 			if !strings.Contains(content, phrase) {
 				t.Fatalf("operator/key contract missing %q", phrase)
 			}
@@ -14149,13 +13051,12 @@ func TestRetainedResultConsumerEntrypointAndOwnedScopeDocs(t *testing.T) {
 	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
 	contract := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
 	implementation := compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md"))
-	runbook := compactText(mustRead(t, ".docs/supported_local_cp_consumer_runbook.md"))
 	for _, phrase := range []string{"F1", "bash -s -- setup", "clean single-leading-slash", "F2 retention and F3 key-parent fixes remain in force", "independent assessment"} {
 		if !strings.Contains(admissionRules, phrase) {
 			t.Fatalf("Review-04 follow-up plan missing %q", phrase)
 		}
 	}
-	for _, document := range []string{configuration, contract, implementation, runbook} {
+	for _, document := range []string{configuration, contract, implementation} {
 		for _, phrase := range []string{"single-leading-slash", "non-root", "sourcing"} {
 			if !strings.Contains(strings.ToLower(document), phrase) {
 				t.Fatalf("supported-local boundary document missing %q", phrase)
@@ -14369,93 +13270,6 @@ func TestRegistrationModeDocsContract(t *testing.T) {
 	}
 }
 
-func TestProofArtifactBoundaryDocsContract(t *testing.T) {
-	checks := []struct {
-		path    string
-		phrases []string
-	}{
-		{standingAdmissionRulesPath, []string{"Review-10 PROOF-RAW-OBS-01", "host proof directory is evidence-only", "tracked `.out/Dockerfile`", "independent Review-10 audit"}},
-		{".docs/execution_lifecycle/contracts.md", []string{"host `.out` proof directory is evidence-only", "bootstrap/transport scratch is separate", "Raw", "opaque result bundles are not retained", "final host manifest is the root evidence record"}},
-		{".docs/supported_local_cp_consumer_runbook.md", []string{"Review-10 proof artifact boundary", "guest-evidence/", "tracked `.out/Dockerfile`", "Raw Nomad/Docker/systemd output", "normal-shell result is", "fresh independent Review-10 audit"}},
-		{"scripts/73_supported_local_proof.sh", []string{"create_private_host_proof_dir", "create_private_host_bootstrap_dir", "collect_guest_workspace()", "finalize_host_evidence_manifest", "cleanup_host_bootstrap_scratch"}},
-		{"scripts/internal/supported_local_proof_evidence.sh", []string{"supported-local-proof-safe-evidence-v1", "MAX_FILE_BYTES", "MAX_TOTAL_BYTES", "O_NOFOLLOW", "safe-evidence-manifest.json", "collect-safe", "receive-safe"}},
-		{"scripts/internal/supported_local_proof_source_snapshot.py", []string{"host-repo-snapshot.tar.gz", "source-manifest.json", "GIT_OPTIONAL_LOCKS", "Dockerfile"}},
-		{"scripts/internal/supported_local_proof_projection.py", []string{"nomad-agent-safe.json", "control-plane-normal-shell-result-evidence.json", "docker-info-safe.json"}},
-		{"scripts/internal/supported_local_proof_host_manifest.py", []string{"host-evidence-manifest.json", "guest-evidence", "classification"}},
-	}
-	for _, check := range checks {
-		content := compactText(mustRead(t, check.path))
-		for _, phrase := range check.phrases {
-			if !strings.Contains(content, phrase) {
-				t.Fatalf("%s missing proof evidence contract %q", check.path, phrase)
-			}
-		}
-	}
-}
-
-func TestProofCaptureAndManifestDocsContract(t *testing.T) {
-	checks := []struct {
-		path    string
-		phrases []string
-	}{
-		{standingAdmissionRulesPath, []string{"Review-11 PROOF-EXEC-STATUS-01", "A labeled capture writes only its", "self-exclusion field", "independent Review-11 audit"}},
-		{".docs/execution_lifecycle/contracts.md", []string{"A labeled capture writes only its own summary, status, and fixed", "Node-detail admission parses a loopback-only URL", "self_excluded", "every other retained"}},
-		{".docs/supported_local_cp_consumer_runbook.md", []string{"Review-11 capture lineage and root manifest", "A labeled execution capture writes only labeled summary, status, and fixed", "127.0.0.1", "self_excluded: true", "fresh independent Review-11 audit"}},
-		{"scripts/73_supported_local_proof.sh", []string{"capture_execution_evidence()", "validate_control_plane_normal_shell_result_bundle"}},
-		{"scripts/internal/supported_local_proof_projection.py", []string{"fetch_node_details", "execution-status"}},
-		{"scripts/internal/supported_local_proof_evidence.sh", []string{"supported-local-proof-summary-v1", "nomad-execution-safe.json"}},
-		{"scripts/internal/supported_local_proof_host_manifest.py", []string{"self_excluded", "host-evidence-manifest.json"}},
-	}
-	for _, check := range checks {
-		content := compactText(mustRead(t, check.path))
-		for _, phrase := range check.phrases {
-			if !strings.Contains(content, phrase) {
-				t.Fatalf("%s missing Review-11 proof contract %q", check.path, phrase)
-			}
-		}
-	}
-}
-
-func TestProofAllocationExactOneDocsContract(t *testing.T) {
-	checks := []struct {
-		path    string
-		phrases []string
-	}{
-		{standingAdmissionRulesPath, []string{"Review-12 PROOF-RUN-LINEAGE-01 exact-one allocation repair", "exactly one", "internal allocation-selection policy", "independent Review-12 audit"}},
-		{".docs/execution_lifecycle/contracts.md", []string{"exactly one", "Zero or multiple allocations", "latest-`ModifyIndex`", "explicit redesign"}},
-		{".docs/supported_local_cp_consumer_runbook.md", []string{"Review-12 exact-one proof allocation lineage", "Zero or multiple entries", "latest-`ModifyIndex`", "independent Review-12 audit"}},
-		{"scripts/73_supported_local_proof.sh", []string{"proof allocation count must be exactly one", "proof allocation entry invalid", "proof allocation id invalid"}},
-	}
-	for _, check := range checks {
-		content := compactText(mustRead(t, check.path))
-		for _, phrase := range check.phrases {
-			if !strings.Contains(content, phrase) {
-				t.Fatalf("%s missing Review-12 allocation contract %q", check.path, phrase)
-			}
-		}
-	}
-}
-
-func TestProofAllocationStrictJSONDocsContract(t *testing.T) {
-	checks := []struct {
-		path    string
-		phrases []string
-	}{
-		{standingAdmissionRulesPath, []string{"Review-13 PROOF-RUN-LINEAGE-01 strict-JSON allocation refinement", "complete allocation list", "fixed safe allocation-list error", "fresh independent Review-13 audit"}},
-		{".docs/execution_lifecycle/contracts.md", []string{"complete allocation-list response must be strict JSON", "inside unknown or nested fields", "before allocation selection or observation"}},
-		{".docs/supported_local_cp_consumer_runbook.md", []string{"Review-13 strict JSON allocation parsing", "including unknown and nested fields", "independent Review-13 audit"}},
-		{"scripts/73_supported_local_proof.sh", []string{"parse_constant=reject_nonstandard_constant", "proof allocation list invalid"}},
-	}
-	for _, check := range checks {
-		content := compactText(mustRead(t, check.path))
-		for _, phrase := range check.phrases {
-			if !strings.Contains(content, phrase) {
-				t.Fatalf("%s missing Review-13 strict JSON proof contract %q", check.path, phrase)
-			}
-		}
-	}
-}
-
 func TestSupportedLocalRootOwnerIntegrationDocsContract(t *testing.T) {
 	checks := []struct {
 		path    string
@@ -14466,11 +13280,8 @@ func TestSupportedLocalRootOwnerIntegrationDocsContract(t *testing.T) {
 		{".docs/system_overview/capability_probing.md", []string{"service-root-v1", "static preflight", "0:0", "0755", "behavioral capability", "before HTTP listening"}},
 		{".docs/execution_lifecycle/contracts.md", []string{"service-root-v1", "sole creator", "0:0", "0755", "ordinary operator's own write access", "Generic callers without that profile"}},
 		{".docs/execution_lifecycle/implementation.md", []string{"root-service profile", "two fresh configured roots", "0:0", "0755", "natural `0750`", "future container view"}},
-		{".docs/supported_local_cp_consumer_runbook.md", []string{"service-root-v1", "noninteractive privilege", "refuses an existing proof root", "0:0", "0755", "shared static preflight", "execution-roots-setup-safe.json", "external key", "bootstrap scratch"}},
 		{"scripts/72_supported_local_setup.sh", []string{"preflight_supported_local_setup_execution_roots", "provision_supported_local_execution_roots", "sudo -n python3", "SUPPORTED_LOCAL_ES_ROOTS_PROFILE", "write_supported_local_execution_root_evidence", "execution-roots-setup-safe.json", "supported-local execution roots invalid"}},
 		{"scripts/internal/control_plane.sh", []string{"service-root-v1", "supported_local_execution_roots.py", "configured_root_mode", "operator_write_access_required", "container_identity_or_behavioral_capability_proved"}},
-		{"scripts/internal/supported_local_proof_evidence.sh", []string{"execution-roots-setup-safe.json", "supported-local-execution-roots-setup-safe-v1", "container_identity_or_behavioral_capability_proved"}},
-		{"scripts/internal/supported_local_proof_host_manifest.py", []string{"execution-roots-setup-safe.json", "proof_assertions"}},
 	}
 	for _, check := range checks {
 		content := compactText(mustRead(t, check.path))
@@ -14492,36 +13303,12 @@ func TestSupportedLocalFullReadinessRootOwnerDocsContract(t *testing.T) {
 		{".docs/system_overview/configuration.md", []string{"full-profile submit-readiness share a read-only", "caller writability", "does not create missing roots"}},
 		{".docs/execution_lifecycle/contracts.md", []string{"one static, no-repair read-only validator", "direct health", "diagnostics consumer", "unknown profiles refuse", "Readiness does not create roots"}},
 		{".docs/execution_lifecycle/implementation.md", []string{"Full-profile submit-readiness and diagnostics consume the same read-only", "generic", "creates none"}},
-		{".docs/supported_local_cp_consumer_runbook.md", []string{"full-profile submit-readiness", "Direct `10_health_check.sh`", "diagnostics checker", "not write authority"}},
 	}
 	for _, check := range checks {
 		content := compactText(mustRead(t, check.path))
 		for _, phrase := range check.phrases {
 			if !strings.Contains(content, phrase) {
 				t.Fatalf("%s missing Review-16 full-readiness contract %q", check.path, phrase)
-			}
-		}
-	}
-}
-
-func TestProofResultHandoffDocsContract(t *testing.T) {
-	checks := []struct {
-		path    string
-		phrases []string
-	}{
-		{standingAdmissionRulesPath, []string{"Review-17 PROOF-RESULT-HANDOFF-01", "already captured normal-shell", "no legacy alias", "historical live bundle was not inspected"}},
-		{".docs/execution_lifecycle/contracts.md", []string{"selected private workdir", "Result-validation uses that captured summary", "rejecting duplicate object keys and nonstandard constants", "Held no-follow", "Raw bytes and workdir paths remain private"}},
-		{".docs/supported_local_cp_consumer_runbook.md", []string{"Review-17 normal-shell result handoff", "<selected-workdir>/result.tar.gz", "no duplicate object keys or nonstandard constants", "newer workdir", "exact proof result validator"}},
-		{"scripts/60_execute_loop.sh", []string{"RESULT_PATH=\"${WORKDIR}/result.tar.gz\"", "\"result_path\": sys.argv[21]", "\"result_available\": sys.argv[22]", "\"result_bytes\": int(sys.argv[23])"}},
-		{"scripts/73_supported_local_proof.sh", []string{"summary.get(\"workdir\")", "summary.get(\"result_path\")", "captured-result", "run_phase result-validation"}},
-		{"scripts/internal/supported_local_proof_projection.py", []string{"captured-result", "control-plane-normal-shell-summary.json", "control-plane-normal-shell-nomad-execution-safe.json", "result_projection"}},
-		{"es/app/supported_local_proof_evidence_test.go", []string{"proofExecutionLoopSummary", "TestSupportedLocalProofCapturedResultBinding", "TestSupportedLocalProofResultValidationFinalizerContinuation"}},
-	}
-	for _, check := range checks {
-		content := compactText(mustRead(t, check.path))
-		for _, phrase := range check.phrases {
-			if !strings.Contains(content, phrase) {
-				t.Fatalf("%s missing Review-17 result handoff contract %q", check.path, phrase)
 			}
 		}
 	}

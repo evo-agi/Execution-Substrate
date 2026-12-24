@@ -1,0 +1,609 @@
+package runtimehelper
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"execution-substrate/es/internal/runlog"
+)
+
+func tallyOf(output string) *runlog.Tally {
+	tally := runlog.NewTally()
+	_, _ = tally.Write([]byte(output))
+	return tally
+}
+
+func stdoutRecordOf(output []byte) runlog.Record {
+	return runlog.NewRecord("run-0123456789abcdef", "allocation-1", tallyOf(string(output)))
+}
+
+// relayTo starts a relay whose target is a pipe, and returns the pipe's other
+// end.
+func relayTo(t *testing.T) (*stdoutRelay, *os.File) {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay, err := startStdoutRelay(writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = reader.Close()
+		_ = relay.reader.Close()
+		<-relay.done
+		_ = relay.writer.Close()
+		_ = relay.target.Close()
+	})
+	return relay, reader
+}
+
+// startPrinter starts a shell that prints to the relay. What it leaves behind
+// ends with the test.
+func startPrinter(t *testing.T, relay *stdoutRelay, script string) *exec.Cmd {
+	t.Helper()
+	command := exec.Command("sh", "-c", script)
+	command.Stdout = relay.writer
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL) })
+	return command
+}
+
+func TestRelayPassesOnAndCountsWhatIsPrinted(t *testing.T) {
+	const size = 3_000_000
+	relay, reader := relayTo(t)
+	// The program prints far more than the pipes hold while nobody reads, so it
+	// has to wait. A stdout that returns an error instead would end it.
+	command := startPrinter(t, relay, fmt.Sprintf("head -c %d /dev/zero | tr '\\0' x || exit 9; printf end", size))
+	time.Sleep(200 * time.Millisecond)
+	copied := make(chan []byte)
+	go func() {
+		output, _ := io.ReadAll(reader)
+		copied <- output
+	}()
+	if err := command.Wait(); err != nil {
+		t.Fatalf("the program: %v", err)
+	}
+	tally, err := relay.finish(time.Now().Add(10 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = relay.target.Close()
+	want := append(bytes.Repeat([]byte("x"), size), "end"...)
+	if got := <-copied; !bytes.Equal(got, want) {
+		t.Fatalf("%d bytes came through, want %d", len(got), len(want))
+	}
+	if !stdoutRecordOf(want).Complete(tally) || tally.Bytes() != int64(len(want)) {
+		t.Fatalf("counted %d bytes, want %d", tally.Bytes(), len(want))
+	}
+}
+
+// What the workload printed last can still be in the pipe when it has ended.
+func TestRelayCountsWhatIsStillInThePipe(t *testing.T) {
+	output := []byte(strings.Repeat("0123456789abcde\n", 60_000/16))
+	for range 300 {
+		relay, reader := relayTo(t)
+		go func() { _, _ = io.Copy(io.Discard, reader) }()
+		if _, err := relay.writer.Write(output); err != nil {
+			t.Fatal(err)
+		}
+		tally, err := relay.finish(time.Now().Add(10 * time.Second))
+		if err != nil || tally.Bytes() != int64(len(output)) {
+			t.Fatalf("counted %+v (%v), want %d bytes", tally, err, len(output))
+		}
+	}
+}
+
+// A process that the workload leaves behind keeps the pipe open.
+func TestRelayDoesNotWaitForProcessesLeftBehind(t *testing.T) {
+	for _, test := range []struct{ name, script string }{
+		{"silent", "printf end; sleep 60 & exit 0"},
+		{"printing", "printf end; yes & exit 0"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			relay, reader := relayTo(t)
+			// Slow, so that the pipe is full again after each read.
+			go func() {
+				for buffer := make([]byte, 16<<10); ; time.Sleep(time.Millisecond) {
+					if _, err := reader.Read(buffer); err != nil {
+						return
+					}
+				}
+			}()
+			if err := startPrinter(t, relay, test.script).Wait(); err != nil {
+				t.Fatal(err)
+			}
+			// What is left behind has started by then.
+			time.Sleep(200 * time.Millisecond)
+			started := time.Now()
+			tally, err := relay.finish(started.Add(5 * time.Second))
+			if err != nil || tally.Bytes() < 3 {
+				t.Fatalf("counted %+v (%v)", tally, err)
+			}
+		})
+	}
+}
+
+// A relay that could not read everything does not know what the run printed.
+func TestRelaySaysWhenItsCountMayBeWrong(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	relay := &stdoutRelay{writer: writer, reader: reader, tally: runlog.NewTally(), err: syscall.EIO, done: make(chan struct{})}
+	close(relay.done)
+	if _, err := relay.finish(time.Now().Add(10 * time.Second)); err != syscall.EIO {
+		t.Fatalf("err = %v, want %v", err, syscall.EIO)
+	}
+}
+
+func TestRelayGivesUpWhenNobodyTakesTheOutput(t *testing.T) {
+	relay, _ := relayTo(t)
+	go func() { _, _ = relay.writer.Write(make([]byte, 200_000)) }()
+	time.Sleep(100 * time.Millisecond)
+	if tally, err := relay.finish(time.Now().Add(100 * time.Millisecond)); err == nil {
+		t.Fatalf("counted %d bytes that nobody took", tally.Bytes())
+	}
+}
+
+const relayToClosedStdoutEnvKey = "TEST_RELAY_TO_CLOSED_STDOUT"
+
+// The supervisor has to outlive its stdout: it still hands the run's files back.
+func TestRelayOutlivesItsStdout(t *testing.T) {
+	const output = "nobody reads this\n"
+	if os.Getenv(relayToClosedStdoutEnvKey) != "" {
+		relay, err := startStdoutRelay(os.Stdout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			if _, err := relay.writer.Write([]byte(output)); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		tally, err := relay.finish(time.Now().Add(10 * time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(os.Stderr, "counted %d\n", tally.Bytes())
+		os.Exit(0)
+	}
+
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	command := exec.Command(os.Args[0], "-test.run=^TestRelayOutlivesItsStdout$")
+	command.Env = append(os.Environ(), relayToClosedStdoutEnvKey+"=1")
+	command.Stdout = writer
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	if err := command.Run(); err != nil || !strings.Contains(stderr.String(), fmt.Sprintf("counted %d\n", 3*len(output))) {
+		t.Fatalf("the process without a stdout: %v, %q", err, stderr.String())
+	}
+}
+
+// nomadLogFolder is Nomad's folder for a run's logs, with the environment that
+// tells the supervisor of it.
+func nomadLogFolder(t *testing.T) string {
+	t.Helper()
+	folder := t.TempDir()
+	t.Setenv("EXEC_RUN_ID", "run-0123456789abcdef")
+	t.Setenv("NOMAD_ALLOC_ID", "allocation-1")
+	t.Setenv("NOMAD_ALLOC_DIR", folder)
+	t.Setenv("NOMAD_TASK_NAME", "task")
+	if err := os.Mkdir(filepath.Join(folder, "logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(folder, "logs")
+}
+
+func appendTo(t *testing.T, path string, content string) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// finishedRelay is a relay that has passed output on.
+func finishedRelay(t *testing.T, output string) *stdoutRelay {
+	t.Helper()
+	relay, reader := relayTo(t)
+	go func() { _, _ = io.Copy(io.Discard, reader) }()
+	if _, err := relay.writer.WriteString(output); err != nil {
+		t.Fatal(err)
+	}
+	return relay
+}
+
+func TestSupervisorLeavesTheRecordAndWaitsForNomadsCopy(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	_, platformDir := newPostWorkloadNormalizationFixture(t, "run-0123456789abcdef")
+	folder := nomadLogFolder(t)
+	const first, second, third = "one\n", "two\xff\n", "three\n"
+	relay := finishedRelay(t, first+second+third)
+
+	recordPath := filepath.Join(platformDir, "stdout-record.json")
+	go func() {
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			if _, err := os.Lstat(recordPath); err == nil {
+				break
+			}
+		}
+		// Nomad's copy comes in parts and in two files, and has U+FFFD in place
+		// of a byte that is not UTF-8.
+		time.Sleep(150 * time.Millisecond)
+		appendTo(t, filepath.Join(folder, "task.stdout.0"), first)
+		time.Sleep(150 * time.Millisecond)
+		appendTo(t, filepath.Join(folder, "task.stdout.0"), "two\ufffd\n")
+		appendTo(t, filepath.Join(folder, "task.stdout.1"), "thr")
+		time.Sleep(150 * time.Millisecond)
+		appendTo(t, filepath.Join(folder, "task.stdout.1"), "ee\n")
+	}()
+	if err := finishRunLog(relay, platformDir, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if last, err := os.ReadFile(filepath.Join(folder, "task.stdout.1")); err != nil || string(last) != third {
+		t.Fatalf("the supervisor did not wait for Nomad's copy: its second file holds %q (%v)", last, err)
+	}
+
+	content, err := os.ReadFile(recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := runlog.ParseRecord(content, "run-0123456789abcdef", "allocation-1")
+	if err != nil || record != stdoutRecordOf([]byte(first+second+third)) {
+		t.Fatalf("record %s (%v)", content, err)
+	}
+	info, err := os.Lstat(recordPath)
+	if err != nil || info.Mode() != 0o640 {
+		t.Fatalf("record mode %v (%v), want 0640", info.Mode(), err)
+	}
+	entries, err := filepath.Glob(filepath.Join(platformDir, "stdout-record*"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("the platform folder holds %q (%v)", entries, err)
+	}
+}
+
+// The record is always a file of its own, whatever has its name or the name it
+// has while it is being written. A supervisor that was killed can leave either.
+func TestRecordIsANewFile(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	other := strings.Repeat("another file, longer than a record\n", 100)
+	for _, name := range []string{"stdout-record.json", "stdout-record.json.tmp"} {
+		for kind, put := range otherFileKinds {
+			t.Run(kind+" at "+name, func(t *testing.T) {
+				_, platformDir := newPostWorkloadNormalizationFixture(t, "run-0123456789abcdef")
+				otherPath := filepath.Join(filepath.Dir(platformDir), "other")
+				if err := os.WriteFile(otherPath, []byte(other), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := put(otherPath, filepath.Join(platformDir, name)); err != nil {
+					t.Fatal(err)
+				}
+
+				want := stdoutRecordOf([]byte("one\n"))
+				if err := writeStdoutRecord(platformDir, want); err != nil {
+					t.Fatal(err)
+				}
+				requireFile(t, otherPath, other, 0o600)
+				recordPath := filepath.Join(platformDir, "stdout-record.json")
+				content, err := json.Marshal(want)
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireFile(t, recordPath, string(content)+"\n", 0o640)
+				if _, err := os.Lstat(recordPath + ".tmp"); !os.IsNotExist(err) {
+					t.Errorf("the temporary file is still there (%v)", err)
+				}
+			})
+		}
+	}
+}
+
+func TestNoRecordWhenItsTemporaryNameCannotBeFreed(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	_, platformDir := newPostWorkloadNormalizationFixture(t, "run-0123456789abcdef")
+	recordPath := filepath.Join(platformDir, "stdout-record.json")
+	if err := os.MkdirAll(filepath.Join(recordPath+".tmp", "folder"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStdoutRecord(platformDir, stdoutRecordOf([]byte("one\n"))); !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("err = %v, want %v", err, syscall.ENOTEMPTY)
+	}
+	if _, err := os.Lstat(recordPath); !os.IsNotExist(err) {
+		t.Fatalf("there is a record (%v)", err)
+	}
+}
+
+func TestWriteNewFileFailsWhenTheNameIsTaken(t *testing.T) {
+	for kind, put := range otherFileKinds {
+		t.Run(kind, func(t *testing.T) {
+			folder := t.TempDir()
+			otherPath, path := filepath.Join(folder, "other"), filepath.Join(folder, "new")
+			if err := os.WriteFile(otherPath, []byte("other"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := put(otherPath, path); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeNewFile(path, []byte("new"), 0o640, os.Getuid(), os.Getgid()); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("err = %v, want that the name is taken", err)
+			}
+			requireFile(t, otherPath, "other", 0o600)
+		})
+	}
+}
+
+func TestWriteNewFileGivesTheModeWhateverTheUmask(t *testing.T) {
+	defer syscall.Umask(syscall.Umask(0o077))
+	path := filepath.Join(t.TempDir(), "new")
+	if err := writeNewFile(path, []byte("new"), 0o640, os.Getuid(), os.Getgid()); err != nil {
+		t.Fatal(err)
+	}
+	requireFile(t, path, "new", 0o640)
+}
+
+func TestWriteNewFileFailsWhenItCannotFinishTheFile(t *testing.T) {
+	t.Run("no room", func(t *testing.T) {
+		signal.Ignore(syscall.SIGXFSZ)
+		defer signal.Reset(syscall.SIGXFSZ)
+		var limit syscall.Rlimit
+		if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 2, Max: limit.Max}); err != nil {
+			t.Fatal(err)
+		}
+		err := writeNewFile(filepath.Join(t.TempDir(), "new"), []byte("new"), 0o640, os.Getuid(), os.Getgid())
+		if restoreErr := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); restoreErr != nil {
+			t.Fatal(restoreErr)
+		}
+		if !errors.Is(err, syscall.EFBIG) {
+			t.Fatalf("err = %v, want %v", err, syscall.EFBIG)
+		}
+	})
+	t.Run("an owner it cannot give", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can give a file to anyone")
+		}
+		err := writeNewFile(filepath.Join(t.TempDir(), "new"), []byte("new"), 0o640, 0, 0)
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("err = %v, want %v", err, os.ErrPermission)
+		}
+	})
+}
+
+// otherFileKinds are the ways in which a name can be taken by the file other.
+var otherFileKinds = map[string]func(other string, path string) error{
+	"a symbolic link": os.Symlink,
+	"a hard link":     os.Link,
+	"a file": func(_ string, path string) error {
+		return os.WriteFile(path, []byte("half"), 0o600)
+	},
+}
+
+func requireFile(t *testing.T, path string, content string, mode os.FileMode) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode() != mode {
+		t.Errorf("%s has the mode %v, want %v", path, info.Mode(), mode)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != content {
+		t.Errorf("%s holds %q (%v), want %q", path, got, err, content)
+	}
+}
+
+func TestSupervisorSaysWhyARunsLogWillBeIncomplete(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	for _, test := range []struct {
+		name string
+		// change changes the run from a good one, given its platform folder.
+		change  func(t *testing.T, platformDir string)
+		error   string
+		records int
+	}{
+		{"complete", func(*testing.T, string) {}, "", 1},
+		{"no allocation", func(t *testing.T, _ string) { t.Setenv("NOMAD_ALLOC_ID", "") }, "NOMAD_ALLOC_ID", 0},
+		{"no run", func(t *testing.T, _ string) { t.Setenv("EXEC_RUN_ID", "") }, "EXEC_RUN_ID", 0},
+		{"no log folder", func(t *testing.T, _ string) { t.Setenv("NOMAD_ALLOC_DIR", "") }, "NOMAD_ALLOC_DIR", 1},
+		{"no task", func(t *testing.T, _ string) { t.Setenv("NOMAD_TASK_NAME", "") }, "NOMAD_TASK_NAME", 1},
+		{"a platform folder that others can write", func(t *testing.T, platformDir string) {
+			if err := os.Chmod(platformDir, 0o777); err != nil {
+				t.Fatal(err)
+			}
+		}, "write stdout record", 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, platformDir := newPostWorkloadNormalizationFixture(t, "run-0123456789abcdef")
+			appendTo(t, filepath.Join(nomadLogFolder(t), "task.stdout.0"), "one\n")
+			test.change(t, platformDir)
+			err := finishRunLog(finishedRelay(t, "one\n"), platformDir, true, nil)
+			if (err == nil) != (test.error == "") || err != nil && !strings.Contains(err.Error(), test.error) {
+				t.Fatalf("err = %v, want %q", err, test.error)
+			}
+			records, err := filepath.Glob(filepath.Join(platformDir, "stdout-record.json"))
+			if err != nil || len(records) != test.records {
+				t.Fatalf("%d records (%v), want %d", len(records), err, test.records)
+			}
+		})
+	}
+}
+
+func TestWaitForNomadsCopyIsAsLongAsTheContractSays(t *testing.T) {
+	if got := maximumLogCopyWait(false); got != 30*time.Second {
+		t.Errorf("a run that ends by itself: %s, want 30s", got)
+	}
+	if got := maximumLogCopyWait(true); got != 2*time.Second {
+		t.Errorf("a run that is stopped: %s, want 2s", got)
+	}
+}
+
+// Each wait ends by itself, whatever is in Nomad's folder.
+func TestWaitForNomadsCopyEnds(t *testing.T) {
+	const second = time.Second
+	path := func(folder string, index int) string {
+		return filepath.Join(folder, fmt.Sprintf("task.stdout.%d", index))
+	}
+	for _, test := range []struct {
+		name string
+		// printed is what the run printed: two lines, unless it is given.
+		printed string
+		prepare func(t *testing.T, folder string)
+		timeout time.Duration
+		signal  bool
+		error   string
+		// least and most are how long the wait takes.
+		least, most time.Duration
+	}{
+		{name: "the copy is there", timeout: 30 * second, most: second,
+			prepare: func(t *testing.T, folder string) { appendTo(t, path(folder, 0), "one\ntwo\n") }},
+		{name: "the copy is in many files", timeout: 30 * second, most: second,
+			prepare: func(t *testing.T, folder string) {
+				for index, part := range []string{"one\n", "", "t", "w", "o", "\n"} {
+					appendTo(t, path(folder, index), part)
+				}
+			}},
+		// Docker passes the end of these on only after the container's end.
+		{name: "a last line without a line break", printed: "one\ntwo", timeout: 30 * second, most: second,
+			prepare: func(t *testing.T, folder string) { appendTo(t, path(folder, 0), "one\n") }},
+		{name: "one line without a line break", printed: "one", timeout: 30 * second, most: second,
+			prepare: func(*testing.T, string) {}},
+		{name: "a part is missing before a last line without a line break", printed: "one\ntwo\nthree", timeout: 30 * second, least: 5 * second, most: 8 * second,
+			prepare: func(t *testing.T, folder string) { appendTo(t, path(folder, 0), "one\n") },
+			error:   "the run's log is incomplete: Nomad copied 4 bytes, and not all of the 13 bytes the run printed"},
+		{name: "the copy comes slowly", timeout: 30 * second, least: 6 * second, most: 12 * second,
+			prepare: func(t *testing.T, folder string) {
+				go func() {
+					for _, part := range strings.Split("one\ntwo\n", "") {
+						time.Sleep(900 * time.Millisecond)
+						appendTo(t, path(folder, 0), part)
+					}
+				}()
+			}},
+		{name: "no copy", timeout: 30 * second, least: 5 * second, most: 8 * second, prepare: func(*testing.T, string) {},
+			error: "the run's log is incomplete: Nomad copied 0 bytes, and not all of the 8 bytes the run printed"},
+		{name: "a part is missing", timeout: 30 * second, least: 5 * second, most: 8 * second,
+			prepare: func(t *testing.T, folder string) { appendTo(t, path(folder, 0), "one\n") }, error: "Nomad copied 4 bytes"},
+		{name: "a file is missing", timeout: 30 * second, least: 5 * second, most: 8 * second,
+			prepare: func(t *testing.T, folder string) {
+				appendTo(t, path(folder, 0), "one\n")
+				appendTo(t, path(folder, 2), "two\n")
+			}, error: "Nomad copied 4 bytes"},
+		{name: "the time is over", timeout: second, least: second, most: 3 * second, prepare: func(*testing.T, string) {},
+			error: "Nomad copied 0 bytes"},
+		{name: "Nomad stops the run during the wait", timeout: 30 * second, signal: true, least: 2 * second, most: 4 * second,
+			prepare: func(*testing.T, string) {}, error: "Nomad copied 0 bytes"},
+		{name: "a stop does not make the wait longer", timeout: second, signal: true, least: second, most: 1900 * time.Millisecond,
+			prepare: func(*testing.T, string) {}, error: "Nomad copied 0 bytes"},
+		// The workload can write to Nomad's folder on some profiles.
+		{name: "a named pipe", timeout: 30 * second, most: second,
+			prepare: func(t *testing.T, folder string) {
+				if err := syscall.Mkfifo(path(folder, 0), 0o666); err != nil {
+					t.Fatal(err)
+				}
+			}, error: "is not a regular file"},
+		{name: "a folder", timeout: 30 * second, most: second,
+			prepare: func(t *testing.T, folder string) {
+				if err := os.Mkdir(path(folder, 0), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}, error: "is not a regular file"},
+		{name: "a link", timeout: 30 * second, most: second,
+			prepare: func(t *testing.T, folder string) {
+				appendTo(t, filepath.Join(folder, "other"), "one\ntwo\n")
+				if err := os.Symlink("other", path(folder, 0)); err != nil {
+					t.Fatal(err)
+				}
+			}, error: "read Nomad's copy"},
+		{name: "a file without an end", timeout: 30 * second, most: 5 * second,
+			prepare: func(t *testing.T, folder string) {
+				appendTo(t, path(folder, 0), "")
+				if err := os.Truncate(path(folder, 0), 1<<40); err != nil {
+					t.Fatal(err)
+				}
+			}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			folder := t.TempDir()
+			test.prepare(t, folder)
+			signals := make(chan os.Signal, 1)
+			if test.signal {
+				signals <- syscall.SIGTERM
+			}
+			log := newNomadLog(filepath.Join(folder, "task.stdout."))
+			defer log.close()
+			printed := test.printed
+			if printed == "" {
+				printed = "one\ntwo\n"
+			}
+			started := time.Now()
+			err := waitForLogCopy(tallyOf(printed), log, started.Add(test.timeout), signals)
+			took := time.Since(started)
+			if (err == nil) != (test.error == "") || err != nil && !strings.Contains(err.Error(), test.error) {
+				t.Errorf("err = %v, want %q", err, test.error)
+			}
+			if took < test.least || took > test.most {
+				t.Errorf("the wait took %s, want %s to %s", took, test.least, test.most)
+			}
+		})
+	}
+}
+
+// ES returns no log over its limit, so the run does not wait for its copy.
+func TestSupervisorDoesNotWaitForALogOverTheLimit(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	_, platformDir := newPostWorkloadNormalizationFixture(t, "run-0123456789abcdef")
+	nomadLogFolder(t)
+	relay := finishedRelay(t, strings.Repeat("0123456789abcde\n", runlog.MaximumBytes/16)+"x")
+	started := time.Now()
+	if err := finishRunLog(relay, platformDir, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(started); took > 4*time.Second {
+		t.Fatalf("the wait took %s", took)
+	}
+	var record runlog.Record
+	content, err := os.ReadFile(filepath.Join(platformDir, "stdout-record.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(content, &record); err != nil || record.Bytes != runlog.MaximumBytes+1 {
+		t.Fatalf("record %s (%v)", content, err)
+	}
+}

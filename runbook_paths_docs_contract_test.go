@@ -15,9 +15,7 @@ import (
 // that may leave this repository. Each key is the target resolved against the
 // repository root; such targets are never checked on disk, because what sits
 // next to a checkout differs between machines.
-var externalMarkdownLinkTargets = map[string]string{
-	"../Control Plane/.docs/long-running-operator-mode-contract.md": "the retired Control Plane repository's contract, which Control Plane-era docs link to in a sibling checkout; that repository is not part of this one, and cleaning up Control Plane leftovers needs an explicit decision",
-}
+var externalMarkdownLinkTargets = map[string]string{}
 
 var (
 	markdownFence    = regexp.MustCompile("(?ms)^ {0,3}(```|~~~).*?^ {0,3}(```|~~~)[^\n]*$")
@@ -186,6 +184,48 @@ func TestRunbookPathMentionsExist(t *testing.T) {
 	}
 	if len(missing) > 0 {
 		t.Fatalf("runbook paths named in repository files that do not exist:\n%s", strings.Join(missing, "\n"))
+	}
+}
+
+// scriptPathMention matches a path of a file below scripts/, from the root of
+// the repository. A longer path that only ends in one, such as a path in
+// another repository, is not one.
+var scriptPathMention = regexp.MustCompile(`(?:^|[^\w/.-])(?:\./)?(scripts/[\w./-]+\.(?:sh|py|go))\b`)
+
+// removedScriptMentions are the places that name a removed script on purpose.
+var removedScriptMentions = map[string]string{
+	".runbooks/system/Governed Execution ES System Bring-Up.md: scripts/73_supported_local_proof.sh": "its history",
+}
+
+// TestPagesNameOnlyScriptsThatExist requires every script that a page names to
+// exist, so that a page cannot send a reader to a removed one. The pages in
+// .docs/history/ keep the names of their time.
+func TestPagesNameOnlyScriptsThatExist(t *testing.T) {
+	mentions := 0
+	removed := map[string]bool{}
+	for name, text := range repositoryTextFiles(t) {
+		if !strings.HasSuffix(name, ".md") || strings.HasPrefix(name, ".docs/history/") {
+			continue
+		}
+		for _, match := range scriptPathMention.FindAllStringSubmatch(string(text), -1) {
+			mentions++
+			if _, err := os.Stat(match[1]); err == nil {
+				continue
+			}
+			mention := name + ": " + match[1]
+			removed[mention] = true
+			if removedScriptMentions[mention] == "" {
+				t.Errorf("%s does not exist", mention)
+			}
+		}
+	}
+	if mentions < 100 {
+		t.Fatalf("found %d scripts named in pages; the path pattern no longer matches", mentions)
+	}
+	for mention := range removedScriptMentions {
+		if !removed[mention] {
+			t.Errorf("%s is allowed but no longer there; remove it from removedScriptMentions", mention)
+		}
 	}
 }
 

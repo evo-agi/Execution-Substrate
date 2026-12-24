@@ -368,7 +368,8 @@ func TestStandingRulesKeepPlansAuthority(t *testing.T) {
 		// trunk_dev commit 923e9c3; pointerNames is how the PLANS.md pointer
 		// section names it.
 		lastSection, pointerNames string
-		sections                  int
+		// sections is how many of the sections that moved are still there.
+		sections int
 	}{
 		{
 			standingAdmissionRulesPath, ".docs/execution_lifecycle/contracts.md", "### Workstream C admission and custody rules",
@@ -382,7 +383,7 @@ func TestStandingRulesKeepPlansAuthority(t *testing.T) {
 			"The standing route rules for P0i to P0v are in `" + standingRouteRulesPath + "`. The sections below hold the detailed route contracts.",
 			"The detailed route contracts are in `.docs/system_overview/remote_supported_host_alpha.md`.",
 			remoteAlphaAccessHeading, "in the section \"Remote Alpha access contract v1 — Tranche A\"",
-			4,
+			3,
 		},
 	} {
 		text := mustRead(t, rule.path)
@@ -420,7 +421,7 @@ func TestStandingRulesKeepPlansAuthority(t *testing.T) {
 			}
 		}
 		if sections != rule.sections {
-			t.Errorf("%s has %d sections, want the %d that moved", rule.path, sections, rule.sections)
+			t.Errorf("%s has %d sections, want the %d that moved and are still there", rule.path, sections, rule.sections)
 		}
 		if last != rule.lastSection {
 			t.Errorf("the last section of %s is %q, want %q, the section that moved last", rule.path, last, rule.lastSection)
@@ -549,21 +550,16 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"The strict legacy decoder rejects a structural `reliable_submit` body, even when a schema string alone is supplied.",
 			"mode defaults to async, timeout to zero, and omitted CPU/memory to 10/128.",
 		}},
-		{standingAdmissionRulesPath, "Review-09 proof-artifact collection", []string{
-			"The selected repair collects only explicitly classified top-level proof evidence, records a deterministic relative-path and SHA-256 manifest, uses a private `0700` host proof directory",
-			"The proof collector is evidence projection, not ES, Nomad, Vault, SPIRE, result-auth, or cleanup authority.",
+		{standingAdmissionRulesPath, "Supported-local proof wrapper, retired", []string{
+			"so it collects only named, classified evidence files and never the workspace.",
 		}},
 		{standingAdmissionRulesPath, "B2 provider response limits", []string{
 			"Submit registration, projected-allocation list, and allocation-detail JSON use the existing 256 KiB transport boundary and one compatible JSON document",
-			"B2 therefore selects neither a universal provider-response limit nor a public Logs byte/oversize policy.",
+			"Successful authenticated public Logs are opaque workload-output bytes of at most 64 MiB, the limit of `.docs/execution_lifecycle/contracts.md` section 8, and are not structured provider JSON. B2 selects no universal provider-response limit.",
 		}},
 		{standingAdmissionRulesPath, "B2 preparedAdmission redaction and assurance", []string{
 			"`preparedAdmission` carries the private formatter marker as its first anonymous field",
 			"non-purging cancellation is enforced by a private construction that has no purge option.",
-		}},
-		{standingRouteRulesPath, "P0q bootstrap effects", []string{
-			"P0q bootstrap configures expected Vault objects only.",
-			"It must not claim workload-auth success, runtime-profile readiness, submit readiness, Vault production readiness, governed execution proof, IM authority, CP recovery authority, ES Vault token brokerage, or Remote Alpha production/deployment/provisioning/reconciliation architecture. The workload-auth check remains a separate post-bootstrap command.",
 		}},
 		{standingRouteRulesPath, "P0s/P0t failure witness", []string{
 			"the fixed root bootstrap is the sole owner of an optional, at-most-one, source-bound P0s/P0t failure witness on its existing controlling terminal.",
@@ -621,8 +617,6 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"ES config/TLS prep is applied and productized for the live host.",
 			"Archived v1 files may record that an earlier host had prepared ES writable roots, ran `es.service` as `User=es`, `Group=es`, `UMask=0027`, and passed bounded checks.",
 			"This tranche does not claim full ES/runtime de-root.",
-			"The root-start runtime helper, Nomad task `User: \"0:0\"`, helper-private SPIRE traversal, broad root selector posture, and Vault/workload-zone handoff remain bounded compatibility edges.",
-			"The long-lived ES startup path keeps `execution.spire_workload_api_socket_path` as a config-shape and submit input only;",
 		}},
 		{standingHostRuntimePath, "Hardening tranche: retired planner and preserved boundaries", []string{
 			"The former old-root cleanup/archive planner is retired. Archived summaries cannot authorize archive, deletion, ownership change, drain, fence, or any other host mutation.",
@@ -642,8 +636,6 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 		}},
 		{standingHostRuntimePath, "Milestone 1 posture matrix", []string{
 			"| Surface | Posture | Rationale | Current evidence | Removal condition | Explicit non-claim | | --- | --- | --- | --- | --- | --- |",
-			"| Nomad task user | `accepted MVP compatibility edge` | The current runtime companion still needs task-start `0:0` so it can create the helper-private SPIRE boundary and exec the workload as fixed non-root `10000:10000`.",
-			"Revisit only as part of a broader runtime-boundary redesign that re-derives helper launch, workload launch, and SPIRE/Vault handoff together.",
 		}},
 		{standingHostRuntimePath, "Milestone 1 posture checker", []string{
 			"Milestone 1 now also carries one repo-owned Remote Alpha runtime/security boundary posture checker as a bounded host-local evidence surface:",
@@ -656,11 +648,6 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 		{standingHostRuntimePath, "Host firewall validation", []string{
 			"Validation: rendering against a golden ruleset, real-kernel tests in network namespaces, a real-sshd test of the drop-in, fakes for the apply/confirm/rollback order, and a container probe on the box.",
 		}},
-		{standingHostRuntimePath, "P0q-R1 role limits and proof value", []string{
-			"role `service_execution` gets `token_ttl` (default `15m`), `token_max_ttl` (default `30m`) and `token_bound_cidrs` (default `172.17.0.0/16`), validated before any prompt;",
-			"every earlier version and the metadata of both proof paths are deleted before the new value is written;",
-			"`REMOTE_ALPHA_BOOTSTRAP_PROOF_VALUE=generate` writes a random value nobody sees, which discards the Codex key.",
-		}},
 		{standingHostRuntimePath, "R14 fresh-child custody", []string{
 			"`R14-ROOT-CUSTODY-01` refines only that helper's fresh-child custody:",
 			"No protected creation namespace or proof-parent ownership change is selected here.",
@@ -672,7 +659,7 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 		}},
 		{standingWorkstreamsPath, "Workstream A decision status", []string{
 			"Current bounded decision status for Milestone 2A.1:",
-			"AGS publication claims, ARS discoverability/index shapes, ES public execution/lifecycle grammar, and the long-term workload-zone Vault runtime-config owner remain service-owned or reopened elsewhere;",
+			"AGS publication claims, ARS discoverability/index shapes, and ES public execution/lifecycle grammar remain service-owned or reopened elsewhere;",
 		}},
 		{standingWorkstreamsPath, "Workstream B ownership and identity", []string{
 			"Current bounded decision status for Milestone 2B.1:",
@@ -690,25 +677,15 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"## Workstream D decision record Current bounded planning direction:",
 			"Treat `id.conf` as current-CGS-v1 compatibility/config residue rather than as final repo-wide policy language.",
 		}},
-		{standingWorkstreamsPath, "Workstream E trust material, exclusions and guardrails", []string{
-			"Current docs/tests-only decision status for E0:",
-			"Optional workload-zone Vault CA trust material remains standard non-secret TLS/env-based trust configuration only.",
-			"E0 keeps CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, ES retained bundles,",
-			"and CP review/approval/checkpoint/finalization state outside runtime-config authority.",
-			"Workstream E guardrail status:",
-			"E0 and E1 are sufficient guardrails before Workstream F planning.",
-			"Full Workstream E remains open for long-term runtime-config owner, reference/versioning, and `workload_vault_auth.default_mode` follow-ups.",
-			"Later Workstream E work must not drift into runtime identity handoff, helper behavior, SPIRE/Vault handoff implementation, or Workstream F reserved-path decisions.",
-		}},
 		{standingWorkstreamsPath, "Workstream F planning direction", []string{
-			"## Workstream F decision record Current bounded planning direction:",
+			"## Workstream F decision record No run has a workload identity today: the one that all runs shared is gone (F1 below, WI-3b). The runtime helper, its endpoint and the decisions on them in this record are what WI-3e builds on.",
+			"Current bounded planning direction: - Preserve",
 			"Preserve `EXEC_WORKLOAD_IDENTITY_ENDPOINT` as the workload-visible discovery contract unless a later stop-condition justifies reopening it explicitly.",
 			"Prefer a platform-owned runtime identity companion/bridge injected with the workload allocation over direct workload access to SPIRE internals or ES-owned runtime token minting.",
-			"Treat the checked-in workload-authored runtime identity reference as example scaffolding only, not as an acceptable final ownership model.",
 			"Treat the current slice-0 Linux schedulability caveat as an environment qualification issue that should remain explicit, not as a blocker to planning Workstream F.",
 		}},
 		{standingWorkstreamsPath, "Workstream F slices 1A and 1B", []string{
-			"The bounded slice `1A` and slice `1B` implementation is now the same-container runtime helper launched by a platform-owned supervisor inside the workload task.",
+			"The bounded slice `1A` and slice `1B` implementation is the same-container runtime helper launched by a platform-owned supervisor inside the workload task. Its code and tests stay in `es/runtimehelper`; no run starts it today.",
 			"Slice `1A` landed the runtime boundary before useful credential flow:",
 			"helper readiness is required before workload start and helper death is task-fatal in the first slice",
 			"Slice `1B` keeps the public endpoint bounded:",
@@ -717,11 +694,12 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"no supplemental groups that collapse the helper/workload boundary",
 			"That runtime narrowing is part of the claim-preserving slice boundary, not an accidental compatibility gap.",
 		}},
-		{standingWorkstreamsPath, "Workstream F credential flow, normal-shell profile and supported host", []string{
-			"Useful credential flow is now proved on top of slice `1A` and slice `1B`:",
-			"the slice still avoids platform-owned Vault token brokerage",
-			"The bounded `control-plane-normal-shell/v1` runtime profile builds on that same identity boundary:",
-			"the proof intentionally does not prove real upstream Codex service behavior because this repo cannot own a non-sensitive production Codex credential or external Codex service availability",
+		{standingWorkstreamsPath, "Workstream F credential flow and supported host", []string{
+			"Useful credential flow was proved on top of slice `1A` and slice `1B`, through the real ES -> Nomad -> Docker path, before the shared identity went:",
+			"the helper endpoint remained bounded to the workload-vault target",
+			"the workload performed the bounded Vault login flow itself as a client against a proof-scoped real Vault dev/test target",
+			"ES handed over any workload-zone Vault CA trust material as workload-visible CA files and standard TLS environment, without disabling verification",
+			"the slice avoided platform-owned Vault token brokerage",
 			"The supported-host follow-through after that credential-flow proof is now landed in bounded form:",
 			"distinguish supported, bounded-fallback, and unsupported substrate states in operator output and runbooks",
 		}},

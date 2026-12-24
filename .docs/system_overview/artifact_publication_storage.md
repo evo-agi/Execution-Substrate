@@ -12,7 +12,6 @@ artifact path. It does not settle:
 
 - Workstream C ES public execution/admission redesign
 - Workstream D policy/authorization redesign
-- Workstream E runtime-config ownership redesign
 - Workstream F runtime-identity redesign
 - Control Plane orchestration, review, checkpoint, or finalization semantics
 
@@ -25,9 +24,8 @@ artifact path. It does not settle:
   tests that keep AGS publication output signed and evidence-producing, ARS
   discovery records runtime-facing, descriptor/manifest/index/support tuples
   secondary, payload and artifact identity distinct, `claims.package.identity`
-  the identity surface ES consumes, Control Plane proof/example artifacts
-  outside core semantics, and `control-plane-normal-shell/v1` compatibility
-  unchanged. It makes no runtime implementation changes.
+  the identity surface ES consumes, and Control Plane proof/example artifacts
+  outside core semantics. It makes no runtime implementation changes.
 - AGS owns publication semantics.
 - `AGS` owns publish-time fact assembly, caller-bound publication semantics,
   aggregate evidence assembly, signing, payload/support blob upload, and

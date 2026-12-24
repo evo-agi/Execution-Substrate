@@ -13,15 +13,15 @@ const supportedLocalHostDecisionRecord = ".docs/standing_rules/workstream_decisi
 // supportedLocalHostRetirement lists the sentences of section 5 of the host
 // qualification spec that record the owner's decision of 2026-12-18: the Mac
 // VM is no longer an ES host, and no host is qualified for the supported-local
-// scripts. Each must appear exactly once.
+// setup script. Each must appear exactly once.
 var supportedLocalHostRetirement = []string{
 	"## 5. The Former Local Reference Host On The Mac",
 	"The owner retired the Mac VM as an ES host on 2026-12-18.",
 	"The Mac VM is the Lima `qemu` Ubuntu 24.04 arm64 guest on the owner's Apple Silicon Mac; another VM on that Mac is not the Mac VM.",
 	"ES has no supported local host now.",
 	"Its one supported host is the Remote Alpha host (Ubuntu 24.04, linux/amd64), whose acceptance is in [Remote Supported-Host Alpha](remote_supported_host_alpha.md), not in this spec.",
-	"are still in the repository, and the proof script still drives that VM; no host is qualified to run them.",
-	"The procedure in sections 6 to 8 stays here while they are.",
+	"The supported-local setup script, `scripts/72_supported_local_setup.sh`, is still in the repository, and CI runs it; no host is qualified to run it.",
+	"The procedure in sections 6 to 8 stays here while the setup script is.",
 }
 
 // macHostRetirementNotes lists, per document, the sentences that tell a
@@ -37,15 +37,11 @@ var macHostRetirementNotes = []struct {
 	}},
 	{".runbooks/system/Governed Execution ES System Bring-Up.md", []string{
 		"The owner retired the Mac VM as an ES host on 2026-12-18, and no host is qualified for the supported-local path below now; its steps stay here while its scripts are in the repository ([host qualification](../../.docs/system_overview/supported_linux_host_qualification.md) section 5).",
-		"The Mac VM was the supported local reference host until the owner retired it as an ES host on 2026-12-18, and no host is qualified for this wrapper now ([host qualification](../../.docs/system_overview/supported_linux_host_qualification.md) section 5).",
-	}},
-	{".runbooks/execution/Governed Execution ES Submit Runtime Identity Vault Login Workload.md", []string{
-		"The Mac VM was the supported local reference host until the owner retired it as an ES host on 2026-12-18, and no host is qualified for this wrapper now ([host qualification](../../.docs/system_overview/supported_linux_host_qualification.md) section 5).",
+		"Lima `qemu` + Ubuntu 24.04 arm64 on an Apple Silicon Mac was the supported local reference profile for this path until 2026-12-18; no host is qualified for it now.",
 	}},
 	{".docs/system_overview/configuration.md", []string{
-		"- the supported-local setup and proof scripts below ran on the Mac VM, which is no longer an ES host, and no host is qualified to run them now ([host qualification](supported_linux_host_qualification.md) section 5)",
+		"- the supported-local setup script below ran on the Mac VM, which is no longer an ES host, and no host is qualified to run it now ([host qualification](supported_linux_host_qualification.md) section 5)",
 		"No host is qualified for that path now.",
-		"and the supported-local proof workspaces that `scripts/73_supported_local_proof.sh` writes live under `.out/es-proof-<id>/`;",
 	}},
 	{".docs/system_overview/capability_probing.md", []string{
 		"ES makes no operational supported-local linux/arm64 claim since the owner retired the Mac VM as an ES host on 2026-12-18. These tests are not an automatic local source-preservation or integration pre-commit gate.",
@@ -312,8 +308,6 @@ func TestDocsClaimNoSupportedLocalHost(t *testing.T) {
 		supportedLocalHostDecisionRecord,
 		".docs/system_overview/supported_linux_host_qualification.md",
 		".runbooks/system/Governed Execution ES System Bring-Up.md",
-		".runbooks/execution/Governed Execution ES Submit Runtime Identity Vault Login Workload.md",
-		".examples/control_plane_static_script/README.md",
 		".docs/execution_lifecycle/contracts.md",
 		".docs/execution_lifecycle/reliable_submit_operational_handoff.md",
 		".docs/standing_rules/execution_admission_and_custody.md",
