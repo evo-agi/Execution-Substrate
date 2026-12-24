@@ -3,7 +3,7 @@ package scripts_test
 // Tests for scripts/vault_setup.sh and scripts/internal/vault_setup.py.
 //
 // They run the tool against a real Vault, at a terminal of its own, with
-// stand-ins for systemctl and journalctl (scripts/testdata/vault_setup). So
+// stand-ins for systemctl and journalctl (testdata/vault_setup). So
 // they do not prove how systemd itself behaves. Run as root, they give Vault
 // and each service an account of its own, so that the rights on the files
 // count. Without root, as in CI, one account stands for all of them.
@@ -94,9 +94,9 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 	if os.Geteuid() == 0 {
 		h.accounts = map[string]string{"vault": "nobody", "ags": "daemon", "egs": "bin", "es": "sys"}
 		// The other accounts have to reach the folder.
-		for folder := h.folder; folder != filepath.Dir(os.TempDir()) && folder != "/"; folder = filepath.Dir(folder) {
-			if info, err := os.Stat(folder); err != nil || info.Mode().Perm()&0o011 != 0o011 {
-				if err := os.Chmod(folder, 0o755); err != nil {
+		for above := h.folder; above != filepath.Dir(os.TempDir()) && above != "/"; above = filepath.Dir(above) {
+			if info, err := os.Stat(above); err != nil || info.Mode().Perm()&0o011 != 0o011 {
+				if err := os.Chmod(above, 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -111,10 +111,10 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 		"systemd/systemctl.py":  "testdata/vault_setup/systemctl.py",
 		"systemd/journalctl.py": "testdata/vault_setup/journalctl.py",
 		// The tool runs only from a copy that no other account can change.
-		"tool/vault_setup.sh":          "vault_setup.sh",
-		"tool/internal/vault_setup.py": "internal/vault_setup.py",
+		"tool/vault_setup.sh":          "scripts/vault_setup.sh",
+		"tool/internal/vault_setup.py": "scripts/internal/vault_setup.py",
 	} {
-		data, err := os.ReadFile(filepath.Join(executionSubstrateRepoRoot, "scripts", from))
+		data, err := os.ReadFile(filepath.Join(executionSubstrateRepoRoot, from))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -170,7 +170,9 @@ func (h *vaultHost) writeUnit(t *testing.T, unit map[string]any) {
 
 func (h *vaultHost) systemctl(t *testing.T, action string) {
 	t.Helper()
-	if out, err := exec.Command(h.path("systemd/systemctl.py"), action, "vault.service").CombinedOutput(); err != nil {
+	command := exec.Command(h.path("systemd/systemctl.py"), action, "vault.service")
+	command.Dir = h.folder
+	if out, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("systemctl %s: %v\n%s", action, err, out)
 	}
 }
@@ -211,13 +213,17 @@ func (h *vaultHost) command(t *testing.T, layout map[string]any, answers any, ar
 	if err != nil {
 		t.Fatal(err)
 	}
-	line := append(slices.Clone(h.prefix), "/usr/bin/python3", "-I", filepath.Join(executionSubstrateRepoRoot, "scripts/testdata/vault_setup/terminal.py"),
+	line := append(slices.Clone(h.prefix), "/usr/bin/python3", "-I", filepath.Join(executionSubstrateRepoRoot, "testdata/vault_setup/terminal.py"),
 		h.path("tool/internal/vault_setup.py"), string(layoutJSON), string(answersJSON), h.path("run/output"))
 	line = append(line, arguments...)
 	command := exec.Command(line[0], line[1:]...)
 	command.Dir = h.folder
 	// A session of its own has no terminal.
 	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if os.Geteuid() == 0 {
+		// With sudo, root has its own group as an additional one too.
+		command.SysProcAttr.Credential = &syscall.Credential{Groups: []uint32{0}}
+	}
 	return command
 }
 
@@ -719,7 +725,11 @@ func TestVaultSetupFromEmpty(t *testing.T) {
 		h.run(t, "check").requireFailure(t, "Vault is open: Vault does not answer")
 		h.systemctl(t, "start")
 		waitForSealedVault(t, h)
-		h.run(t, "check").requireFailure(t, "Vault is open: it is sealed: run unseal")
+		sealed := h.run(t, "check")
+		sealed.requireFailure(t, "Vault is open: it is sealed: run unseal")
+		if strings.Contains(sealed.output, "ags") {
+			t.Errorf("check tried the services at a sealed Vault:\n%s", sealed.output)
+		}
 		if _, err := h.store(t, "ags").Sign(t.Context(), "ags-signing-1", []byte("{}")); !errors.Is(err, secretstore.ErrUnavailable) {
 			t.Errorf("sign while Vault is sealed: %v", err)
 		}
@@ -732,6 +742,9 @@ func TestVaultSetupFromEmpty(t *testing.T) {
 		h.run(t, "check").requireGood(t)
 		// Unsealed already: nothing is asked.
 		h.run(t, "unseal").requireOpen(t)
+		// Not running: unseal starts it.
+		h.systemctl(t, "stop")
+		h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
 	})
 
 	t.Run("three wrong keys end the run", func(t *testing.T) {
@@ -820,6 +833,9 @@ func TestVaultSetupInitGoesBack(t *testing.T) {
 	h.systemctl(t, "stop") // a second stop shows that nothing hangs
 
 	h.init(t)
+	const dropin = "etc/systemd/vault.service.d/50-execution-substrate.conf"
+	changed := append([]byte("# changed by hand\n"), h.read(t, dropin)...)
+	h.write(t, dropin, changed)
 	key, config, unit := h.key, h.read(t, "etc/vault/vault.hcl"), h.unit(t)["exec"]
 	before := slices.Collect(maps.Keys(filesBelow(t, h.path("etc"))))
 	run := h.run(t, "init", vaultInitAnswers[0], vaultInitAnswers[1], [2]string{"paste it here (not shown): ", "something else\n"},
@@ -835,15 +851,14 @@ func TestVaultSetupInitGoesBack(t *testing.T) {
 	after := slices.Collect(maps.Keys(filesBelow(t, h.path("etc"))))
 	slices.Sort(before)
 	slices.Sort(after)
-	if !bytes.Equal(config, h.read(t, "etc/vault/vault.hcl")) || h.unit(t)["exec"] != unit || !slices.Equal(before, after) {
+	if !bytes.Equal(config, h.read(t, "etc/vault/vault.hcl")) || !bytes.Equal(changed, h.read(t, dropin)) || h.unit(t)["exec"] != unit || !slices.Equal(before, after) {
 		t.Errorf("not everything is as it was: %v, %v", h.unit(t)["exec"], after)
 	}
 	if folders, err := os.ReadDir(h.path("var/vault")); err != nil || len(folders) != 1 {
 		t.Errorf("data folders: %v, %v", folders, err)
 	}
 	waitForSealedVault(t, h)
-	h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
-	h.run(t, "check").requireGood(t)
+	h.run(t, "configure", [2]string{"paste): ", h.key + "\n"}).requireGood(t)
 }
 
 // check says what is wrong, and configure puts it right.
@@ -978,6 +993,14 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 			if after := h.rights(t); after != before {
 				t.Errorf("the rights are\n%s\nand were\n%s", after, before)
 			}
+		})
+	}
+	if os.Geteuid() == 0 {
+		t.Run("a folder that only root can open", func(t *testing.T) {
+			if err := os.Chmod(h.path("etc"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			h.run(t, "check").requireFailure(t, "ags can use Vault, as the user "+h.accounts["ags"]+": ")
 		})
 	}
 }
@@ -1300,7 +1323,9 @@ func TestVaultSetupRefusals(t *testing.T) {
 	})
 
 	t.Run("help", func(t *testing.T) {
-		out, err := exec.Command("bash", filepath.Join(executionSubstrateRepoRoot, "scripts/vault_setup.sh"), "--help").CombinedOutput()
+		command := exec.Command("bash", filepath.Join(executionSubstrateRepoRoot, "scripts/vault_setup.sh"), "--help")
+		command.Dir = executionSubstrateRepoRoot
+		out, err := command.CombinedOutput()
 		if err != nil || !strings.HasPrefix(string(out), "usage: vault_setup.sh") {
 			t.Errorf("%v\n%s", err, out)
 		}

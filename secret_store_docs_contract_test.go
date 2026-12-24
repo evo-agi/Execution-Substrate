@@ -220,8 +220,11 @@ func TestSecretStoreDocsMatchTheCode(t *testing.T) {
 		"The secret store contract (section 3C) replaces that: the keys move into a store that signs. AGS and EGS do not use it yet.",
 	)
 	assertContainsAll(t, secretStoreDoc, text,
-		fmt.Sprintf("A secret is text of 1 byte to %d KiB. A message to sign is 1 byte to %d KiB.", secretstore.MaxSecretBytes>>10, secretstore.MaxMessageBytes>>10),
+		"A secret is text of 1 byte to 64 KiB. A message to sign is 1 byte to 4 KiB.",
 	)
+	if secretstore.MaxSecretBytes != 64<<10 || secretstore.MaxMessageBytes != 4<<10 {
+		t.Errorf("%s says that a secret is at most 64 KiB and a message 4 KiB; the code says %d and %d bytes", secretStoreDoc, secretstore.MaxSecretBytes, secretstore.MaxMessageBytes)
+	}
 
 	// The example is a configuration that the code takes, and the table
 	// before it names the keys that the code has, and no others.
@@ -330,7 +333,7 @@ func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
 		t.Errorf("certificates last %s days, not 10 years as the documents say", field("certificate_days"))
 	}
 	assertContainsAll(t, secretStoreDoc, compactText(section),
-		"- **Certificates last 10 years.** `check` fails when one has less than "+field("renew_days")+" days left, and `configure` then makes a new one.")
+		"- **Certificates last 10 years**, and the CA of each lasts a day longer, so the certificate is what ends first. `check` fails when one has less than "+field("renew_days")+" days left, and `configure` then makes a new one.")
 
 	runbook := mustRead(t, vaultSetupRunbook)
 	assertContainsAll(t, vaultSetupRunbook, runbook,

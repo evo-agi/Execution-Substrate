@@ -159,6 +159,7 @@ How the Vault client uses Vault, and so what the setup of Vault has to provide:
 | secrets engine `secrets/` | KV version 2. The secret `nomad-token` of the role `es` is at `es/nomad-token`, in the field `value` |
 | one policy for each role | `update` on `transit/sign/<key>` for each key the service signs with, and `read` on `secrets/data/<role>/*` if it reads secrets. Nothing else |
 | listener | TLS 1.3 |
+| in Vault's configuration file | `enable_unauthenticated_access = ["generate-root"]`. Without it Vault 2 makes no root token from the unseal key, and `configure` needs one |
 
 - **Login.** The client logs in with its certificate for every call and uses
   the token it gets for that one call. It keeps no token. So a login costs one
@@ -232,7 +233,8 @@ operator are in the runbook
   only from there.
 - **Every request is logged.** Vault writes its audit log to the journal of
   `vault.service`, with tokens, secrets and signatures as keyed hashes.
-- **Certificates last 10 years.** `check` fails when one has less than 90 days
+- **Certificates last 10 years**, and the CA of each lasts a day longer, so the
+  certificate is what ends first. `check` fails when one has less than 90 days
   left, and `configure` then makes a new one. The service has to be restarted
   after that, because it reads its certificate only when it starts.
 - **Signing keys are numbered**, `ags-signing-1` being the first of AGS. Vault
