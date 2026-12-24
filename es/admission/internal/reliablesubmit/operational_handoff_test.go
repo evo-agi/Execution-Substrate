@@ -1556,6 +1556,39 @@ func operationalTestPayloadWith(t *testing.T, raw []byte, change func(deployment
 	return append(header, body...)
 }
 
+func operationalTestFrame(buf, value []byte) []byte {
+	var length [4]byte
+	binary.BigEndian.PutUint32(length[:], uint32(len(value)))
+	return append(append(buf, length[:]...), value...)
+}
+
+func operationalTestFixed32(value byte) [32]byte {
+	var out [32]byte
+	for i := range out {
+		out[i] = value
+	}
+	return out
+}
+
+func operationalTestInputBinding(t *testing.T, fill byte) durableOperationInputBinding {
+	t.Helper()
+	binding, err := newDurableOperationInputBinding(bytes.Repeat([]byte{fill}, durableOperationInputBindingLength))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return binding
+}
+
+func operationalTestDescriptor(t *testing.T, mutation durableMutationRef, kind durableOperationKind,
+	binding durableOperationInputBinding) durableLatestOperationDescriptor {
+	t.Helper()
+	descriptor, err := newCompleteDurableLatestOperationDescriptor(mutation, kind, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return descriptor
+}
+
 func TestOperationalDeploymentGrammarAndOriginalValidation(t *testing.T) {
 	ctx := context.Background()
 	labels := []struct {
@@ -1613,22 +1646,47 @@ func TestOperationalDeploymentGrammarAndOriginalValidation(t *testing.T) {
 		name   string
 		change func(d, p, im [][]byte)
 	}{
-		{"schema version", func(d, _, _ [][]byte) { d[0] = []byte{0, 2} }},
-		{"zero installation", func(d, _, _ [][]byte) { d[1] = make([]byte, 32) }},
-		{"zero epoch", func(d, _, _ [][]byte) { d[2] = make([]byte, 8) }},
-		{"invalid DNS name", func(d, _, _ [][]byte) { d[5] = []byte("bad_name") }},
-		{"zero port", func(d, _, _ [][]byte) { d[6] = []byte{0, 0} }},
-		{"invalid label", func(d, _, _ [][]byte) { d[7] = []byte("Bad") }},
-		{"relative path", func(d, p, _ [][]byte) { d[10], p[0] = []byte("relative"), []byte("relative") }},
-		{"wrong namespace", func(d, _, _ [][]byte) { d[9] = []byte("es-operational-v2") }},
-		{"placement datacenter", func(_, p, _ [][]byte) { p[3] = []byte("dc2") }},
-		{"placement stage path", func(_, p, _ [][]byte) { p[0] = []byte("/other/stage") }},
+		{"schema version", func(d, _, _ [][]byte) {
+			d[0] = []byte{0, 2}
+		}},
+		{"zero installation", func(d, _, _ [][]byte) {
+			d[1] = make([]byte, 32)
+		}},
+		{"zero epoch", func(d, _, _ [][]byte) {
+			d[2] = make([]byte, 8)
+		}},
+		{"invalid DNS name", func(d, _, _ [][]byte) {
+			d[5] = []byte("bad_name")
+		}},
+		{"zero port", func(d, _, _ [][]byte) {
+			d[6] = []byte{0, 0}
+		}},
+		{"invalid label", func(d, _, _ [][]byte) {
+			d[7] = []byte("Bad")
+		}},
+		{"relative path", func(d, p, _ [][]byte) {
+			d[10] = []byte("relative")
+			p[0] = []byte("relative")
+		}},
+		{"wrong namespace", func(d, _, _ [][]byte) {
+			d[9] = []byte("es-operational-v2")
+		}},
+		{"placement datacenter", func(_, p, _ [][]byte) {
+			p[3] = []byte("dc2")
+		}},
+		{"placement stage path", func(_, p, _ [][]byte) {
+			p[0] = []byte("/other/stage")
+		}},
 		{"zero image digest", func(_, _, im [][]byte) {
 			im[1] = make([]byte, 32)
 			im[0] = []byte("fixture@sha256:" + fmtHex(make([]byte, 32)))
 		}},
-		{"empty image issuer", func(_, _, im [][]byte) { im[2] = []byte{} }},
-		{"image datacenter", func(_, _, im [][]byte) { im[4] = []byte("dc2") }},
+		{"empty image issuer", func(_, _, im [][]byte) {
+			im[2] = []byte{}
+		}},
+		{"image datacenter", func(_, _, im [][]byte) {
+			im[4] = []byte("dc2")
+		}},
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
@@ -1666,7 +1724,7 @@ func operationalStageTestIdentity(tag byte, device, inode uint64, uid, gid, mode
 
 func operationalStageTestRaw(p OperationalProjection, parent, root []byte, entries []operationalStageTestEntry) []byte {
 	buf := append([]byte("ESOHSTG1"), p.original[:]...)
-	buf = operationalAppendFrame(buf, []byte(p.run))
+	buf = operationalTestFrame(buf, []byte(p.run))
 	buf = append(buf, p.intent[:]...)
 	buf = append(buf, 32)
 	buf = append(buf, make([]byte, 31)...)
@@ -1674,7 +1732,7 @@ func operationalStageTestRaw(p OperationalProjection, parent, root []byte, entri
 	buf = append(buf, root...)
 	buf = binary.BigEndian.AppendUint16(buf, uint16(len(entries)))
 	for _, e := range entries {
-		buf = operationalAppendFrame(buf, []byte(e.name))
+		buf = operationalTestFrame(buf, []byte(e.name))
 		buf = append(buf, operationalStageTestIdentity(e.tag, e.device, e.inode, e.uid, e.gid, e.mode, e.links)...)
 		buf = binary.BigEndian.AppendUint64(buf, e.length)
 		buf = append(buf, e.digest[:]...)
@@ -1683,7 +1741,18 @@ func operationalStageTestRaw(p OperationalProjection, parent, root []byte, entri
 }
 
 func operationalStageTestEntryOf(name string, tag byte, inode, mode uint32, length uint64, digest [32]byte) operationalStageTestEntry {
-	return operationalStageTestEntry{name: name, tag: tag, device: 17, inode: uint64(inode), uid: 501, gid: 20, mode: mode, links: 1, length: length, digest: digest}
+	return operationalStageTestEntry{
+		name:   name,
+		tag:    tag,
+		device: 17,
+		inode:  uint64(inode),
+		uid:    501,
+		gid:    20,
+		mode:   mode,
+		links:  1,
+		length: length,
+		digest: digest,
+	}
 }
 
 func operationalStageTestEntries() []operationalStageTestEntry {
@@ -1710,7 +1779,9 @@ func TestOperationalStagePreimageRules(t *testing.T) {
 			return operationalStageTestRaw(p, parent, root, entries)
 		}
 		bind := func(raw []byte) (*OperationalStageProof, error) {
-			return a.BindOperationalStage(p, project, locator, raw, func() ([]byte, error) { return bytes.Clone(raw), nil })
+			return a.BindOperationalStage(p, project, locator, raw, func() ([]byte, error) {
+				return bytes.Clone(raw), nil
+			})
 		}
 		base := operationalStageTestEntries()
 		if _, err := bind(raw(base, parent, root)); err != nil {
@@ -1733,41 +1804,71 @@ func TestOperationalStagePreimageRules(t *testing.T) {
 			name string
 			raw  func() []byte
 		}{
-			{"short", func() []byte { return raw(base, parent, root)[:220] }},
-			{"tag", func() []byte { return raw(entries(func(e []operationalStageTestEntry) { e[0].tag = 2 }), parent, root) }},
+			{"short", func() []byte {
+				return raw(base, parent, root)[:220]
+			}},
+			{"tag", func() []byte {
+				return raw(entries(func(e []operationalStageTestEntry) {
+					e[0].tag = 2
+				}), parent, root)
+			}},
 			{"device", func() []byte {
-				return raw(entries(func(e []operationalStageTestEntry) { e[0].device = 18 }), parent, root)
+				return raw(entries(func(e []operationalStageTestEntry) {
+					e[0].device = 18
+				}), parent, root)
 			}},
 			{"uid", func() []byte {
-				return raw(entries(func(e []operationalStageTestEntry) { e[0].uid = 502 }), parent, root)
+				return raw(entries(func(e []operationalStageTestEntry) {
+					e[0].uid = 502
+				}), parent, root)
 			}},
 			{"zero inode", func() []byte {
-				return raw(entries(func(e []operationalStageTestEntry) { e[0].inode = 0 }), parent, root)
+				return raw(entries(func(e []operationalStageTestEntry) {
+					e[0].inode = 0
+				}), parent, root)
 			}},
 			{"duplicate inode", func() []byte {
 				return raw(operationalStageTestEntries(), parent, operationalStageTestIdentity(1, 17, 22, 501, 20, 0o750, 1))
 			}},
 			{"zero links", func() []byte {
-				return raw(entries(func(e []operationalStageTestEntry) { e[0].links = 0 }), parent, root)
+				return raw(entries(func(e []operationalStageTestEntry) {
+					e[0].links = 0
+				}), parent, root)
 			}},
 			{"hard link", func() []byte {
-				return raw(entries(func(e []operationalStageTestEntry) { e[1].links = 2 }), parent, root)
+				return raw(entries(func(e []operationalStageTestEntry) {
+					e[1].links = 2
+				}), parent, root)
 			}},
-			{"parent write", func() []byte { return raw(base, operationalStageTestIdentity(1, 17, 22, 501, 20, 0o770, 1), root) }},
-			{"parent high mode", func() []byte { return raw(base, operationalStageTestIdentity(1, 17, 22, 501, 20, 0o10000, 1), root) }},
+			{"parent write", func() []byte {
+				return raw(base, operationalStageTestIdentity(1, 17, 22, 501, 20, 0o770, 1), root)
+			}},
+			{"parent high mode", func() []byte {
+				return raw(base, operationalStageTestIdentity(1, 17, 22, 501, 20, 0o10000, 1), root)
+			}},
 			{"directory length", func() []byte {
-				return raw(entries(func(e []operationalStageTestEntry) { e[0].length = 1 }), parent, root)
+				return raw(entries(func(e []operationalStageTestEntry) {
+					e[0].length = 1
+				}), parent, root)
 			}},
 			{"directory digest", func() []byte {
-				return raw(entries(func(e []operationalStageTestEntry) { e[0].digest[0] = 1 }), parent, root)
+				return raw(entries(func(e []operationalStageTestEntry) {
+					e[0].digest[0] = 1
+				}), parent, root)
 			}},
 			{"file zero digest", func() []byte {
-				return raw(entries(func(e []operationalStageTestEntry) { e[1].digest = [32]byte{} }), parent, root)
+				return raw(entries(func(e []operationalStageTestEntry) {
+					e[1].digest = [32]byte{}
+				}), parent, root)
 			}},
 			{"file over", func() []byte {
-				return raw(entries(func(e []operationalStageTestEntry) { e[1].length = 262145 }), parent, root)
+				return raw(entries(func(e []operationalStageTestEntry) {
+					e[1].length = 262145
+				}), parent, root)
 			}},
-			{"trailing", func() []byte { return append(raw(base, parent, root), 0) }},
+			{"trailing", func() []byte {
+				return append(raw(base, parent, root), 0)
+			}},
 		}
 		for _, row := range rows {
 			t.Run(row.name, func(t *testing.T) {
@@ -1823,7 +1924,7 @@ func TestOperationalIdentityIntentAndRefusalPreimages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		frame := operationalAppendFrame
+		frame := operationalTestFrame
 		u16 := binary.BigEndian.AppendUint16
 		u64 := binary.BigEndian.AppendUint64
 		d := a.record.replay
@@ -1874,6 +1975,45 @@ func TestOperationalIdentityIntentAndRefusalPreimages(t *testing.T) {
 	})
 }
 
+func TestOperationalIdentityFixedPreimageVectors(t *testing.T) {
+	claim := mustPrivateClaimID(
+		t,
+		mustPrivateCallerRef(t, bytes.Repeat([]byte{0x11}, 32)),
+		mustPrivateSubmitKeyRef(t, bytes.Repeat([]byte{0x22}, 32)),
+	)
+	plan := mustPrivateBoundPlan(t, mustPrivatePlanBinding(t, []byte("fixed-binding")), mustPrivateCompleteWitness(t))
+	record := durableClaimRecord{
+		progressRowID: 7,
+		claim:         claim,
+		plan:          plan,
+		replay: replayClaimDescriptor{
+			ref:           "objects/v1/" + strings.Repeat("a", 64),
+			size:          29,
+			fileSHA:       operationalTestFixed32(0x33),
+			bindingKeyFP:  operationalTestFixed32(0x44),
+			envelopeKeyFP: operationalTestFixed32(0x55),
+		},
+		createdAt: time.Unix(1700000000, 123456789).UTC(),
+	}
+	identity, err := operationalIdentity(record, []byte("fixed-header"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantIdentity = "c09b52570ac9579606ef038175f30e4168b3f2b4a85c63815516299307f84800"
+	if got := fmt.Sprintf("%x", identity); got != wantIdentity {
+		t.Fatalf("fixed original identity = %s, want %s", got, wantIdentity)
+	}
+	projection := OperationalProjection{
+		original: operationalTestFixed32(1),
+		run:      "esoh-" + strings.Repeat("0", 63) + "1",
+	}
+	intent := operationalIntentRef(projection, operationalTestFixed32(0x31))
+	const wantIntent = "e09b4223feb1ef903ebdb6aaf3958c00d9e54dc1fa84dcdb38b021730518c707"
+	if got := fmt.Sprintf("%x", intent); got != wantIntent {
+		t.Fatalf("fixed intent reference = %s, want %s", got, wantIntent)
+	}
+}
+
 func TestOperationalOriginalMatchRefusals(t *testing.T) {
 	f := operationalTestEstablished(t)
 	raw := operationalFixturePayload(t, f.base, f.keys, f.root)
@@ -1898,7 +2038,9 @@ func TestOperationalBorrowRefusalsAndViewLifetime(t *testing.T) {
 	f := operationalTestEstablished(t)
 	raw := operationalFixturePayload(t, f.base, f.keys, f.root)
 	intent := progressVectorFields(t, raw[14:])[1]
-	use := func(*OperationalAccess, OperationalProjection) {}
+	use := func(*OperationalAccess, OperationalProjection) {
+	}
+	var check OperationalCheck
 	good := func(*OperationalOriginalView) (OperationalOriginalMatch, error) {
 		return MatchOperationalOriginal(f.base.claim, f.base.plan, raw)
 	}
@@ -1927,11 +2069,17 @@ func TestOperationalBorrowRefusalsAndViewLifetime(t *testing.T) {
 			v, u := row.verify, row.use
 			if v != nil {
 				inner := v
-				v = func(view *OperationalOriginalView) (OperationalOriginalMatch, error) { calls++; return inner(view) }
+				v = func(view *OperationalOriginalView) (OperationalOriginalMatch, error) {
+					calls++
+					return inner(view)
+				}
 			}
 			if u != nil {
 				inner := u
-				u = func(a *OperationalAccess, p OperationalProjection) { calls++; inner(a, p) }
+				u = func(a *OperationalAccess, p OperationalProjection) {
+					calls++
+					inner(a, p)
+				}
 			}
 			check := row.custody.WithOperationalOriginal(row.ctx, f.base.claim, f.keys, row.intent, row.read, v, u)
 			if check.Disposition() != OperationalRefused || check.Reason() != row.want || calls != 0 {
@@ -1947,7 +2095,8 @@ func TestOperationalBorrowRefusalsAndViewLifetime(t *testing.T) {
 	if err := closed.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if check := closed.WithOperationalOriginal(ctx, f.base.claim, f.keys, intent, OperationalRetainedRead, good, use); check.Disposition() != OperationalRefused || check.Reason() != OperationalClosed {
+	check = closed.WithOperationalOriginal(ctx, f.base.claim, f.keys, intent, OperationalRetainedRead, good, use)
+	if check.Disposition() != OperationalRefused || check.Reason() != OperationalClosed {
 		t.Fatalf("closed custody: %d %d", check.Disposition(), check.Reason())
 	}
 	f2 := operationalTestEstablished(t)
@@ -1962,11 +2111,15 @@ func TestOperationalBorrowRefusalsAndViewLifetime(t *testing.T) {
 		}
 	}
 	used := 0
-	use2 := func(*OperationalAccess, OperationalProjection) { used++ }
-	if check := f2.c.WithOperationalOriginal(ctx, f2.base.claim, f2.keys, intent2, OperationalRetainedRead, verify2, use2); check.Disposition() != OperationalCurrent || used != 1 {
+	use2 := func(*OperationalAccess, OperationalProjection) {
+		used++
+	}
+	check = f2.c.WithOperationalOriginal(ctx, f2.base.claim, f2.keys, intent2, OperationalRetainedRead, verify2, use2)
+	if check.Disposition() != OperationalCurrent || used != 1 {
 		t.Fatalf("retired retained read: %d used=%d", check.Disposition(), used)
 	}
-	if check := f2.c.WithOperationalOriginal(ctx, f2.base.claim, f2.keys, intent2, OperationalEstablishmentRead, verify2, use2); check.Disposition() != OperationalRefused || check.Reason() != OperationalIntegrity || used != 1 {
+	check = f2.c.WithOperationalOriginal(ctx, f2.base.claim, f2.keys, intent2, OperationalEstablishmentRead, verify2, use2)
+	if check.Disposition() != OperationalRefused || check.Reason() != OperationalIntegrity || used != 1 {
 		t.Fatalf("retired establishment read: %d reason=%d", check.Disposition(), check.Reason())
 	}
 	f3 := operationalTestEstablished(t)
@@ -1977,25 +2130,28 @@ func TestOperationalBorrowRefusalsAndViewLifetime(t *testing.T) {
 	}
 	otherIntent := bytes.Clone(intent3)
 	otherIntent[len(otherIntent)-1] ^= 1
-	if check := f3.c.WithOperationalOriginal(ctx, f3.base.claim, f3.keys, otherIntent, OperationalRetainedRead, good3, use); check.Disposition() != OperationalConflict || check.Reason() != OperationalIntentConflict {
+	check = f3.c.WithOperationalOriginal(ctx, f3.base.claim, f3.keys, otherIntent, OperationalRetainedRead, good3, use)
+	if check.Disposition() != OperationalConflict || check.Reason() != OperationalIntentConflict {
 		t.Fatalf("another intent: %d reason=%d", check.Disposition(), check.Reason())
 	}
 	failing := func(*OperationalOriginalView) (OperationalOriginalMatch, error) {
 		m, _ := good3(nil)
 		return m, errClaimStoreUnavailable
 	}
-	if check := f3.c.WithOperationalOriginal(ctx, f3.base.claim, f3.keys, intent3, OperationalRetainedRead, failing, use); check.Disposition() != OperationalRefused || check.Reason() != OperationalIntegrity {
+	check = f3.c.WithOperationalOriginal(ctx, f3.base.claim, f3.keys, intent3, OperationalRetainedRead, failing, use)
+	if check.Disposition() != OperationalRefused || check.Reason() != OperationalIntegrity {
 		t.Fatalf("failing verifier: %d reason=%d", check.Disposition(), check.Reason())
 	}
 	var view *OperationalOriginalView
-	if check := f3.c.WithOperationalOriginal(ctx, f3.base.claim, f3.keys, intent3, OperationalRetainedRead,
+	check = f3.c.WithOperationalOriginal(ctx, f3.base.claim, f3.keys, intent3, OperationalRetainedRead,
 		func(v *OperationalOriginalView) (OperationalOriginalMatch, error) {
 			view = v
 			if _, err := v.Fields(); err != nil {
 				return OperationalOriginalMatch{}, err
 			}
 			return good3(v)
-		}, use); check.Disposition() != OperationalCurrent || view == nil {
+		}, use)
+	if check.Disposition() != OperationalCurrent || view == nil {
 		t.Fatalf("valid borrow: %d", check.Disposition())
 	}
 	if _, err := view.Fields(); !errors.Is(err, errClaimStoreUnavailable) {
@@ -2081,7 +2237,9 @@ func TestOperationalPrestageAndApplyGuardRules(t *testing.T) {
 			t.Fatalf("intent: %d", status)
 		}
 		raw := testOperationalStagePreimage(p)
-		measure := func() ([]byte, error) { return bytes.Clone(raw), nil }
+		measure := func() ([]byte, error) {
+			return bytes.Clone(raw), nil
+		}
 		if _, err := a.BindOperationalStage(p, project, locator, append(bytes.Clone(raw), 0), measure); err == nil {
 			t.Fatal("stage with trailing bytes")
 		}
@@ -2092,6 +2250,9 @@ func TestOperationalPrestageAndApplyGuardRules(t *testing.T) {
 		status, p = a.Apply(ctx, p, operationalTestMutation(t), stage, testOperationalQualification(a))
 		if status != OperationalApplied {
 			t.Fatalf("stamp: %d", status)
+		}
+		if marker, err := a.BindOperationalMarker(p, OperationalMutation{}, stage); !errors.Is(err, errClaimStoreUnavailable) || marker != nil {
+			t.Fatalf("marker with zero mutation: marker=%v err=%v", marker, err)
 		}
 		pre := binary.BigEndian.AppendUint64(a.evidenceInput(p, project, locator), 74)
 		eval := [16]byte{75}
@@ -2116,7 +2277,9 @@ func TestOperationalPrestageAndApplyGuardRules(t *testing.T) {
 		p = operationalDriveTo(t, a, p, 3, f4.token)
 		raw := testOperationalStagePreimage(p)
 		current := bytes.Clone(raw)
-		stage, err := a.BindOperationalStage(p, [32]byte{32}, [32]byte{31}, raw, func() ([]byte, error) { return bytes.Clone(current), nil })
+		stage, err := a.BindOperationalStage(p, [32]byte{32}, [32]byte{31}, raw, func() ([]byte, error) {
+			return bytes.Clone(current), nil
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2134,7 +2297,10 @@ func TestOperationalPrestageAndApplyGuardRules(t *testing.T) {
 			t.Fatal("marker bound with stale stage")
 		}
 		senders := 0
-		status, out := a.ApplyFirstMarker(ctx, p, m, marker, testOperationalQualificationWith(a, f4.token), func(OperationalProjection) { senders++ })
+		status, out := a.ApplyFirstMarker(ctx, p, m, marker, testOperationalQualificationWith(a, f4.token),
+			func(OperationalProjection) {
+				senders++
+			})
 		row := f4.row(f4.base)
 		if status != OperationalRefused || out.Revision() != 0 || senders != 0 || row["revision"] != int64(4) || row["dispatch_ref"] != nil {
 			t.Fatalf("stale stage marker: %d %d senders=%d", status, out.Revision(), senders)
@@ -2170,7 +2336,10 @@ func TestOperationalLimitsCapacityAndReleaseFences(t *testing.T) {
 			p = operationalDriveTo(t, a, p, 4, f.token)
 			m := operationalTestMutation(t)
 			marker := testOperationalMarker(t, a, p, m)
-			status, out := a.ApplyFirstMarker(ctx, p, m, marker, testOperationalQualificationWith(a, f.token), func(OperationalProjection) { senders++ })
+			status, out := a.ApplyFirstMarker(ctx, p, m, marker, testOperationalQualificationWith(a, f.token),
+				func(OperationalProjection) {
+					senders++
+				})
 			if status != OperationalAppliedReleaseFailed || out.Revision() != 0 || senders != 0 {
 				t.Fatalf("marker retired keys: %d %d senders=%d", status, out.Revision(), senders)
 			}
@@ -2194,7 +2363,9 @@ func TestOperationalLimitsCapacityAndReleaseFences(t *testing.T) {
 			p = operationalDriveTo(t, a, p, 3, f.token)
 			raw := testOperationalStagePreimage(p)
 			current = bytes.Clone(raw)
-			stage, err := a.BindOperationalStage(p, [32]byte{32}, [32]byte{31}, raw, func() ([]byte, error) { return bytes.Clone(current), nil })
+			stage, err := a.BindOperationalStage(p, [32]byte{32}, [32]byte{31}, raw, func() ([]byte, error) {
+				return bytes.Clone(current), nil
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2207,7 +2378,10 @@ func TestOperationalLimitsCapacityAndReleaseFences(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			status, out := a.ApplyFirstMarker(ctx, p, m, marker, testOperationalQualificationWith(a, f.token), func(OperationalProjection) { senders++ })
+			status, out := a.ApplyFirstMarker(ctx, p, m, marker, testOperationalQualificationWith(a, f.token),
+				func(OperationalProjection) {
+					senders++
+				})
 			if status != OperationalAppliedReleaseFailed || out.Revision() != 0 || senders != 0 {
 				t.Fatalf("marker stale stage at release: %d %d senders=%d", status, out.Revision(), senders)
 			}
@@ -2236,7 +2410,10 @@ func TestOperationalLimitsCapacityAndReleaseFences(t *testing.T) {
 			p = operationalDriveTo(t, a, p, 4, f.token)
 			m := operationalTestMutation(t)
 			marker := testOperationalMarker(t, a, p, m)
-			status, out := a.ApplyFirstMarker(ctx, p, m, marker, testOperationalQualificationWith(a, f.token), func(OperationalProjection) { senders++ })
+			status, out := a.ApplyFirstMarker(ctx, p, m, marker, testOperationalQualificationWith(a, f.token),
+				func(OperationalProjection) {
+					senders++
+				})
 			if status != OperationalUnknown || out.Revision() != 0 || senders != 0 || releaseCalls != 0 {
 				t.Fatalf("own commit release: %d %d senders=%d release=%d", status, out.Revision(), senders, releaseCalls)
 			}
@@ -2300,7 +2477,8 @@ func TestOperationalAccessScopedCommandsAndLifetime(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if status, out := other.Apply(ctx, pOther, operationalTestMutation(t), intent, testOperationalQualification(other)); status != OperationalRefused || out.Revision() != 0 || f.revision() != 2 {
+				status, out := other.Apply(ctx, pOther, operationalTestMutation(t), intent, testOperationalQualification(other))
+				if status != OperationalRefused || out.Revision() != 0 || f.revision() != 2 {
 					t.Fatalf("foreign intent: %d %d revision=%d", status, out.Revision(), f.revision())
 				}
 			})
@@ -2313,12 +2491,15 @@ func TestOperationalAccessScopedCommandsAndLifetime(t *testing.T) {
 				t.Fatalf("intent: %d", status)
 			}
 			stageRaw := testOperationalStagePreimage(p)
-			stage, err := a.BindOperationalStage(p, project, locator, stageRaw, func() ([]byte, error) { return bytes.Clone(stageRaw), nil })
+			stage, err := a.BindOperationalStage(p, project, locator, stageRaw, func() ([]byte, error) {
+				return bytes.Clone(stageRaw), nil
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			f.borrow(f.c, f.base, func(other *OperationalAccess, pOther OperationalProjection) {
-				if status, out := other.Apply(ctx, pOther, operationalTestMutation(t), stage, testOperationalQualification(other)); status != OperationalRefused || out.Revision() != 0 || f.revision() != 3 {
+				status, out := other.Apply(ctx, pOther, operationalTestMutation(t), stage, testOperationalQualification(other))
+				if status != OperationalRefused || out.Revision() != 0 || f.revision() != 3 {
 					t.Fatalf("foreign stage: %d %d revision=%d", status, out.Revision(), f.revision())
 				}
 			})
@@ -2329,17 +2510,24 @@ func TestOperationalAccessScopedCommandsAndLifetime(t *testing.T) {
 			m := operationalTestMutation(t)
 			marker := testOperationalMarker(t, a, p, m)
 			senders := 0
-			status, out := a.ApplyFirstMarker(ctx, p, operationalTestMutation(t), marker, testOperationalQualification(a), func(OperationalProjection) { senders++ })
+			status, out := a.ApplyFirstMarker(ctx, p, operationalTestMutation(t), marker, testOperationalQualification(a),
+				func(OperationalProjection) {
+					senders++
+				})
 			if status != OperationalRefused || out.Revision() != 0 || senders != 0 || f.revision() != 4 {
 				t.Fatalf("marker mutation mismatch: %d %d senders=%d revision=%d", status, out.Revision(), senders, f.revision())
 			}
-			status, p = a.ApplyFirstMarker(ctx, p, m, marker, testOperationalQualification(a), func(OperationalProjection) { senders++ })
+			status, p = a.ApplyFirstMarker(ctx, p, m, marker, testOperationalQualification(a),
+				func(OperationalProjection) {
+					senders++
+				})
 			if status != OperationalMarkerDirect || senders != 1 {
 				t.Fatalf("marker: %d senders=%d", status, senders)
 			}
 			proof := operationalTestAcceptance(t, a, p)
 			f.borrow(f.c, f.base, func(other *OperationalAccess, pOther OperationalProjection) {
-				if status, out := other.Apply(ctx, pOther, operationalTestMutation(t), proof, nil); status != OperationalRefused || out.Revision() != 0 || f.revision() != 5 {
+				status, out := other.Apply(ctx, pOther, operationalTestMutation(t), proof, nil)
+				if status != OperationalRefused || out.Revision() != 0 || f.revision() != 5 {
 					t.Fatalf("foreign acceptance: %d %d revision=%d", status, out.Revision(), f.revision())
 				}
 			})
@@ -2408,8 +2596,22 @@ func TestOperationalCopiedCustodyRefusesOperations(t *testing.T) {
 	f := operationalTestEstablished(t)
 	copied := operationalTestCopiedCustody(f.c)
 	count, skips, check := copied.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck())
-	if count != 0 || skips.Total() != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalClosed || f.row(f.base)["retention_state"] != int64(1) {
+	if count != 0 || skips.Total() != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalClosed ||
+		f.row(f.base)["retention_state"] != int64(1) {
 		t.Fatalf("copied expiry: count=%d skips=%d disposition=%d reason=%d", count, skips.Total(), check.Disposition(), check.Reason())
+	}
+	if err := copied.ConfigureOperationalPrestageProofForProof(OperationalPrestageProofHooks{}); !errors.Is(err, errClaimStoreUnavailable) {
+		t.Fatalf("copied custody configured proof hooks: %v", err)
+	}
+}
+
+func TestOperationalCloseIsIdempotent(t *testing.T) {
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if err := f.c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
 	}
 }
 
@@ -2438,4 +2640,393 @@ func TestOperationalExpiryEmptyTurnAnswersNoChange(t *testing.T) {
 	if !rewrote || count != 0 || skips.Total() != 0 || check.Disposition() != OperationalNoChange {
 		t.Fatalf("empty expiry turn: rewrote=%t count=%d skips=%d disposition=%d", rewrote, count, skips.Total(), check.Disposition())
 	}
+}
+
+func TestOperationalClaimClockAndOptionalTimeRules(t *testing.T) {
+	t.Run("SystemClock", func(t *testing.T) {
+		got := (systemClaimClock{}).Now()
+		if got.Location() != time.UTC || got != got.Round(0) {
+			t.Fatalf("system clock = %v location=%v", got, got.Location())
+		}
+	})
+	t.Run("FixedClock", func(t *testing.T) {
+		zone := time.FixedZone("offset", 19800)
+		input := time.Date(2026, 2, 3, 4, 5, 6, 7, zone)
+		got := (fixedClaimClock{now: input}).Now()
+		if got.Location() != time.UTC || !got.Equal(input) || got != got.Round(0) {
+			t.Fatalf("fixed clock = %v location=%v", got, got.Location())
+		}
+	})
+	t.Run("SomeClaimTime", func(t *testing.T) {
+		zone := time.FixedZone("offset", 19800)
+		input := time.Date(2026, 2, 3, 4, 5, 6, 7, zone)
+		got := someClaimTime(input)
+		if got != someClaimTime(input.UTC()) {
+			t.Fatalf("someClaimTime = %v, want normalized", got)
+		}
+	})
+	t.Run("OptionalTimePresence", func(t *testing.T) {
+		present := someClaimTime(time.Unix(1700000000, 0))
+		absent := noClaimTime()
+		if present.equal(absent) || absent.equal(present) {
+			t.Fatal("optional time equality ignored presence")
+		}
+	})
+}
+
+func TestOperationalDurableDescriptorValidationRules(t *testing.T) {
+	mutation := mustPrivateMutationRef(t, bytes.Repeat([]byte{0x51}, 32))
+	binding := operationalTestInputBinding(t, 0x52)
+	complete := operationalTestDescriptor(t, mutation, durableOperationAssignRun, binding)
+	t.Run("BindingValidityEquality", func(t *testing.T) {
+		invalid := binding
+		invalid.valid = false
+		if binding.equal(invalid) || invalid.equal(binding) {
+			t.Fatal("binding equality ignored validity")
+		}
+	})
+	t.Run("BindingBytesAreACopy", func(t *testing.T) {
+		returned := binding.bytes()
+		if len(returned) != durableOperationInputBindingLength {
+			t.Fatalf("binding bytes length=%d", len(returned))
+		}
+		returned[0] ^= 0xff
+		if binding.bytes()[0] != 0x52 {
+			t.Fatal("binding bytes aliased the stored bytes")
+		}
+	})
+	t.Run("BindingFormat", func(t *testing.T) {
+		invalid := durableOperationInputBinding{}
+		if got := fmt.Sprintf("%#v", binding); got != "durableOperationInputBinding{opaque}" {
+			t.Fatalf("valid binding format = %q", got)
+		}
+		if got := fmt.Sprintf("%#v", invalid); got != "durableOperationInputBinding{invalid}" {
+			t.Fatalf("invalid binding format = %q", got)
+		}
+	})
+	t.Run("DescriptorFormat", func(t *testing.T) {
+		if got := fmt.Sprintf("%#v", complete); got != "durableLatestOperationDescriptor{opaque}" {
+			t.Fatalf("complete descriptor format = %q", got)
+		}
+		if got := fmt.Sprintf("%#v", durableLatestOperationDescriptor{}); got != "durableLatestOperationDescriptor{invalid}" {
+			t.Fatalf("invalid descriptor format = %q", got)
+		}
+	})
+	t.Run("CompleteConstructorChecksDescriptor", func(t *testing.T) {
+		_, err := newCompleteDurableLatestOperationDescriptor(mutation, durableOperationAssignRun, durableOperationInputBinding{})
+		if !errors.Is(err, errInvalidDurableLatestOperation) {
+			t.Fatalf("incomplete descriptor constructor error = %v", err)
+		}
+	})
+	t.Run("LegacyConstructorChecksDescriptor", func(t *testing.T) {
+		_, err := newLegacyDurableLatestOperationDescriptor(durableMutationRef{})
+		if !errors.Is(err, errInvalidDurableLatestOperation) {
+			t.Fatalf("invalid legacy descriptor constructor error = %v", err)
+		}
+	})
+	t.Run("CompleteChecksKind", func(t *testing.T) {
+		invalid := durableLatestOperationDescriptor{
+			mutation: mutation,
+			kind:     durableOperationInvalid,
+			binding:  binding,
+		}
+		if invalid.complete() {
+			t.Fatal("complete accepted an invalid kind")
+		}
+	})
+	t.Run("CompleteChecksMutation", func(t *testing.T) {
+		invalid := durableLatestOperationDescriptor{
+			mutation: durableMutationRef{},
+			kind:     durableOperationAssignRun,
+			binding:  binding,
+		}
+		if invalid.complete() {
+			t.Fatal("complete accepted an invalid mutation")
+		}
+	})
+	t.Run("LegacyChecksMutation", func(t *testing.T) {
+		invalid := durableLatestOperationDescriptor{mutation: durableMutationRef{}}
+		if invalid.legacyUnbound() {
+			t.Fatal("legacyUnbound accepted an invalid mutation")
+		}
+	})
+	t.Run("OperationalCodecRejectsCallObservation", func(t *testing.T) {
+		call := operationalTestDescriptor(t, mutation, durableOperationRecordProviderCallObservation, binding)
+		if call.validForCodec(durableClaimCodecVersionOperational, mutation) {
+			t.Fatal("operational codec accepted a call observation")
+		}
+	})
+	t.Run("UnknownCodecRejected", func(t *testing.T) {
+		if complete.validForCodec(0, mutation) || complete.validForCodec(999, mutation) {
+			t.Fatal("validForCodec accepted an unknown codec")
+		}
+	})
+}
+
+func TestOperationalDurableDescriptorEqualityRules(t *testing.T) {
+	mutation := mustPrivateMutationRef(t, bytes.Repeat([]byte{0x61}, 32))
+	otherMutation := mustPrivateMutationRef(t, bytes.Repeat([]byte{0x62}, 32))
+	binding := operationalTestInputBinding(t, 0x63)
+	otherBinding := operationalTestInputBinding(t, 0x64)
+	base := operationalTestDescriptor(t, mutation, durableOperationAssignRun, binding)
+	t.Run("ConstructorClonesMutation", func(t *testing.T) {
+		mutable := mustPrivateMutationRef(t, bytes.Repeat([]byte{0x65}, 32))
+		descriptor, err := newCompleteDurableLatestOperationDescriptor(mutable, durableOperationAssignRun, binding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mutable.ref.value[0] ^= 0xff
+		if !descriptor.mutation.equal(mustPrivateMutationRef(t, bytes.Repeat([]byte{0x65}, 32))) {
+			t.Fatal("descriptor mutation aliased its input bytes")
+		}
+	})
+	t.Run("KindMismatch", func(t *testing.T) {
+		other := operationalTestDescriptor(t, mutation, durableOperationRecordProviderEffectIntent, binding)
+		if base.equal(other) {
+			t.Fatal("descriptor equality ignored kind")
+		}
+	})
+	t.Run("BindingMismatch", func(t *testing.T) {
+		other := operationalTestDescriptor(t, mutation, durableOperationAssignRun, otherBinding)
+		if base.equal(other) {
+			t.Fatal("descriptor equality ignored binding")
+		}
+	})
+	t.Run("MutationMismatch", func(t *testing.T) {
+		other := operationalTestDescriptor(t, otherMutation, durableOperationAssignRun, binding)
+		if base.equal(other) {
+			t.Fatal("descriptor equality ignored mutation")
+		}
+	})
+	t.Run("PartialIncomingConflict", func(t *testing.T) {
+		partial := durableLatestOperationDescriptor{mutation: mutation, kind: durableOperationAssignRun}
+		if got := compareDurableLatestOperation(base, partial); got != durableOperationReplayConflict {
+			t.Fatalf("partial incoming replay = %d", got)
+		}
+	})
+	t.Run("EstablishPredecessor", func(t *testing.T) {
+		_, err := deriveDurableOperationDescriptor(mutation, durableOperationEstablishClaim, initialClaimRevision)
+		if !errors.Is(err, errInvalidDurableOperationInputBinding) {
+			t.Fatalf("establish predecessor error = %v", err)
+		}
+	})
+	t.Run("OperationPartTags", func(t *testing.T) {
+		run := mustPrivateRunRef(t, bytes.Repeat([]byte{0x66}, 32))
+		fact := mustPrivateFactRef(t, bytes.Repeat([]byte{0x67}, 32))
+		if got := operationPartRunRef(run).tag; got != durableOperationPartRunRef {
+			t.Fatalf("run ref part tag = %d", got)
+		}
+		if got := operationPartFactRef(fact).tag; got != durableOperationPartFactRef {
+			t.Fatalf("fact ref part tag = %d", got)
+		}
+	})
+}
+
+func TestOperationalActiveRecordValidationRules(t *testing.T) {
+	ctx := context.Background()
+	load := func(t *testing.T, f *operationalStoreFixture) durableClaimRecord {
+		t.Helper()
+		record, err := f.c.base.store.loadClaim(ctx, loadClaimQuery{claim: f.base.claim})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return record
+	}
+	invalid := func(t *testing.T, record durableClaimRecord) {
+		t.Helper()
+		if err := record.validate(); !errors.Is(err, errInvalidDurableRecord) {
+			t.Fatalf("validate = %v, want invalid record", err)
+		}
+	}
+	t.Run("ZeroLastMutation", func(t *testing.T) {
+		f := operationalTestEstablished(t)
+		record := load(t, f)
+		zero := durableMutationRef{ref: opaqueRef{value: make([]byte, 32)}}
+		record.lastMutation = zero
+		record.latestOperation.mutation = zero.clone()
+		invalid(t, record)
+	})
+	t.Run("RevisionOneOtherPhase", func(t *testing.T) {
+		f := operationalTestEstablished(t)
+		record := load(t, f)
+		record.phase.tag = durablePhaseAmbiguousBeforeAssignment
+		invalid(t, record)
+	})
+	t.Run("RevisionOneOtherOperation", func(t *testing.T) {
+		f := operationalTestEstablished(t)
+		record := load(t, f)
+		descriptor, err := deriveDurableOperationDescriptor(
+			record.lastMutation,
+			durableOperationAssignRun,
+			initialClaimRevision,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record.latestOperation = descriptor
+		invalid(t, record)
+	})
+	t.Run("ActiveRevisionSeven", func(t *testing.T) {
+		f := operationalTestEstablished(t)
+		f.driveOperational(f.base, 5, "accept")
+		record := load(t, f)
+		record.revision = 7
+		invalid(t, record)
+	})
+	t.Run("NonterminalOtherPhase", func(t *testing.T) {
+		f := operationalTestEstablished(t)
+		f.driveOperational(f.base, 2, "")
+		record := load(t, f)
+		record.phase.tag = durablePhasePendingAfterAssignment
+		invalid(t, record)
+	})
+	t.Run("ExpiredRecordInvalid", func(t *testing.T) {
+		f := operationalTestEstablished(t)
+		record := load(t, f)
+		record.createdAt = time.Time{}
+		_, err := expiredOperationalRecord(record, time.Unix(1700000000, 0).UTC(), f.keys)
+		if !errors.Is(err, errInvalidDurableRecord) {
+			t.Fatalf("expired record validation error = %v", err)
+		}
+	})
+}
+
+func TestOperationalStorageReasonMappings(t *testing.T) {
+	ctx := context.Background()
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	rows := []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want OperationalReason
+	}{
+		{"Canceled", canceled, errClaimStoreUnavailable, OperationalCanceled},
+		{"Capacity", ctx, errOperationalCapacity, OperationalCapacity},
+		{"Corrupt", ctx, errClaimStoreCorrupt, OperationalIntegrity},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			got := operationalStorageReason(row.ctx, row.err)
+			if got != row.want {
+				t.Fatalf("reason=%d want=%d err=%v", got, row.want, row.err)
+			}
+		})
+	}
+}
+
+func TestOperationalBorrowExpiredUnqualifiedCustody(t *testing.T) {
+	ctx := context.Background()
+	f := operationalTestEstablished(t)
+	count, _, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck())
+	if count != 1 || check.Disposition() != OperationalApplied {
+		t.Fatalf("expiry: count=%d disposition=%d", count, check.Disposition())
+	}
+	if err := os.Chmod(f.path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Chmod(f.path, 0o600); err != nil {
+			t.Errorf("restore database mode: %v", err)
+		}
+	}()
+	check = f.read(f.c, f.base, OperationalRetainedRead, false)
+	if check.Disposition() != OperationalRefused || check.Reason() != OperationalIntegrity {
+		t.Fatalf("unqualified borrow: disposition=%d reason=%d", check.Disposition(), check.Reason())
+	}
+}
+
+func TestOperationalBindVerifiedRejectsZeroRealm(t *testing.T) {
+	project := [32]byte{32}
+	f := operationalTestEstablished(t)
+	var target [32]byte
+	operationalTestBorrowed(t, f, func(a *OperationalAccess, p OperationalProjection) {
+		p = operationalDriveTo(t, a, p, 5, f.token)
+		target = operationalIntentRef(p, [32]byte{})
+	})
+	row := f.row(f.base)
+	forgeStoreClaimValues(t, f.c.base.sqliteStore().db, row["claim_rowid"].(int64),
+		[]string{"effect_intent_ref"}, []any{target[:]}, false)
+	operationalTestBorrowed(t, f, func(a *OperationalAccess, p OperationalProjection) {
+		if p.intent != target {
+			t.Fatal("forged intent did not project")
+		}
+		pre := binary.BigEndian.AppendUint64(a.evidenceInput(p, project, [32]byte{}), 74)
+		eval := [16]byte{75}
+		pre = append(pre, eval[:]...)
+		witness := replayHMAC(a.keys.binding, "ESOHEVD1", pre)
+		proof, err := a.BindVerifiedOperationalObservation(p, project, [32]byte{}, pre, witness)
+		if !errors.Is(err, errClaimStoreUnavailable) || proof != nil {
+			t.Fatalf("zero realm proof=%v err=%v", proof, err)
+		}
+	})
+}
+
+func TestOperationalNewRecordNormalizationAndWireDomain(t *testing.T) {
+	ctx := context.Background()
+	f := operationalTestEstablished(t)
+	record, err := f.c.base.store.loadClaim(ctx, loadClaimQuery{claim: f.base.claim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("NormalizedTime", func(t *testing.T) {
+		zone := time.FixedZone("offset", 19800)
+		now := time.Date(2026, 2, 3, 4, 5, 6, 7, zone)
+		got, err := newOperationalRecord(record.claim, record.plan, record.replay, now, record.lastMutation.clone())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.createdAt.Location() != time.UTC || got.updatedAt.Location() != time.UTC {
+			t.Fatalf("record times = %v, %v", got.createdAt, got.updatedAt)
+		}
+	})
+	t.Run("EstablishmentWireDomain", func(t *testing.T) {
+		mutation := mustPrivateMutationRef(t, bytes.Repeat([]byte{0x56}, 32))
+		now := time.Unix(1700000000, 123).UTC()
+		got, err := newOperationalRecord(record.claim, record.plan, record.replay, now, mutation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolved, inapplicable, err := sqliteWitnessMasks(record.plan.Witness())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire := []byte("ESRSEST2")
+		wire = append(wire, record.claim.caller.ref.value...)
+		wire = append(wire, record.claim.submitKey.ref.value...)
+		wire = binary.BigEndian.AppendUint32(wire, uint32(len(record.plan.binding.ref.value)))
+		wire = append(wire, record.plan.binding.ref.value...)
+		wire = binary.BigEndian.AppendUint16(wire, uint16(resolved))
+		wire = binary.BigEndian.AppendUint16(wire, uint16(inapplicable))
+		wire = append(wire, byte(durablePhasePendingBeforeAssignment))
+		wire = binary.BigEndian.AppendUint64(wire, uint64(now.UnixNano()))
+		wire = binary.BigEndian.AppendUint16(wire, durableClaimCodecVersionOperational)
+		d := record.replay
+		wire = append(wire, byte(d.scope))
+		wire = binary.BigEndian.AppendUint16(wire, uint16(d.intentFormat))
+		wire = append(wire, d.intentMAC[:]...)
+		wire = append(wire, d.contextMAC[:]...)
+		wire = binary.BigEndian.AppendUint16(wire, uint16(d.wrapperFormat))
+		wire = binary.BigEndian.AppendUint16(wire, uint16(d.payloadFormat))
+		wire = binary.BigEndian.AppendUint16(wire, uint16(d.algorithm))
+		wire = append(wire, d.ref...)
+		wire = binary.BigEndian.AppendUint32(wire, uint32(d.size))
+		wire = append(wire, d.fileSHA[:]...)
+		wire = binary.BigEndian.AppendUint16(wire, uint16(len(d.bindingKeyID)))
+		wire = append(wire, d.bindingKeyID...)
+		wire = append(wire, d.bindingKeyFP[:]...)
+		wire = binary.BigEndian.AppendUint16(wire, uint16(len(d.envelopeKeyID)))
+		wire = append(wire, d.envelopeKeyID...)
+		wire = append(wire, d.envelopeKeyFP[:]...)
+		preimage := append([]byte(durableOperationInputBindingDomain), 0)
+		preimage = binary.BigEndian.AppendUint16(preimage, uint16(durableOperationEstablishClaim))
+		preimage = binary.BigEndian.AppendUint64(preimage, 0)
+		preimage = binary.BigEndian.AppendUint16(preimage, durableOperationPartSyntheticDescriptor)
+		preimage = binary.BigEndian.AppendUint32(preimage, uint32(len(wire)))
+		preimage = append(preimage, wire...)
+		want := sha256.Sum256(preimage)
+		if !got.latestOperation.binding.valid || got.latestOperation.binding.value != want {
+			t.Fatalf("establishment binding = %x, want %x", got.latestOperation.binding.value, want)
+		}
+	})
 }
