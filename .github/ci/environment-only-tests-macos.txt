@@ -195,6 +195,20 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSl
 # it as root.
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
+# The test that the lock function refuses a lock file with a POSIX access
+# control list entry writes the entry as the Linux attribute
+# system.posix_acl_access, which macOS does not have. The other subtests run
+# here.
+skips-itself execution-substrate/scripts TestRemoteAlphaUserIdentityLockRefusals/access_control_list
+
+# The ES binary deployment's apply reads the program that a real process runs
+# from /proc, and the ES config/TLS preparation's wrapper reads the staged
+# files with "stat --printf" of GNU coreutils. macOS has neither. Both
+# happen only on the box; the tests beside these two use stand-ins and run
+# here.
+skips-itself execution-substrate/scripts TestRemoteAlphaESBinaryDeploymentApplyReadsTheRunningBinaryFromProc
+skips-itself execution-substrate/scripts TestRemoteAlphaStageESConfigTLSPrepReadsTheRealStat
+
 # The test that the AGS upgrade runs the payload's agsconfigcheck as AGS's
 # account with no other groups starts a program as another account, which
 # needs root. The macOS runner runs the tests without root, so it skips

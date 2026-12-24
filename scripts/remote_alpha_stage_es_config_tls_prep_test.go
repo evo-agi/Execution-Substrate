@@ -736,7 +736,7 @@ func TestRemoteAlphaStageESConfigTLSPrepSavesOnlyThisRunsApplySummary(t *testing
 		{name: "check-only finds a blocker", checkFails: true, want: "check-only result.ok must be true\n"},
 		{name: "staging fails", stops: true, env: []string{"FAKE_REMOTE_INSTALL_FAIL=true"}, want: "install: no space left on the device\n"},
 		{name: "scp is missing", stops: true, env: []string{"REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SCP_BIN=missing-scp"}, want: "missing-scp is required\n"},
-		{name: "the earlier summary cannot be removed", stops: true, folder: true, want: "Is a directory\n"},
+		{name: "the earlier summary cannot be removed", stops: true, folder: true, want: "s a directory\n"}, // rm says "Is" on Linux and "is" on macOS
 		{name: "check-only", checkOnly: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
