@@ -31,6 +31,132 @@ All hot-path control-plane listeners now require a verified client certificate a
 
 This repository does not ship ready-to-run service config examples. Operators must provide explicit JSON config files that satisfy the current validators. The signer and verification keys of the templates under `.examples/config` are keys AGS, EGS and ES refuse; each host generates its own (see "Signing keys").
 
+### Paths a service trusts
+
+ARS, EGS, AGS and ES each refuse to start when someone other than root and
+the service's own user could replace a file or folder that the service
+trusts. Whoever can write a folder can put something else in the place of
+whatever lies below it, whatever the mode of the file itself: another key,
+another CA, an older index. So the rule looks at every folder above each path
+(`internal/pathtrust`).
+
+The parent-folder rule: every folder above the path, up to `/`,
+
+- is a folder, not a symbolic link;
+- belongs to root or to the user the service runs as;
+- cannot be written by its group or by others, unless it has the sticky bit,
+  as `/tmp` has.
+
+The path itself is absolute, without a trailing or doubled slash, `.` or
+`..`, and no symbolic link; it belongs to root or to the service's user, and
+its group and others cannot write it. A file is a regular file. The sticky
+bit does not excuse a folder that holds state and that its group or others
+can write.
+
+| Service | Files | Folders that hold state |
+| --- | --- | --- |
+| all four | the config file, `tls.cert_file`, `tls.key_file`, `tls.client_ca_file` | |
+| ARS | `storage.index_file` | `storage.root_dir`, `storage.runtime_dir`, the folder of `storage.index_file` |
+| AGS | `dependencies.artifact_registry.client_cert_file`, `client_key_file` and `root_ca_file` | |
+| ES | the same three, and the same three of `dependencies.execution_governance` | `state.dir`, which has stricter rules of its own (ES, "state") |
+| ES with submit configured | `nomad.root_ca_file`, `nomad.token_file`, `execution.retained_result_auth.key_file`, `execution.runtime_support_binary`, the file that `SSL_CERT_FILE` names | `execution.staging_root_dir`, `execution.results_root_dir` |
+
+- Certificates and CAs are not secret, but who replaces a CA decides whom the
+  service believes. `execution.runtime_support_binary` is a program that ES
+  copies into every run.
+- `SSL_CERT_FILE` is the one path from its environment that a service trusts.
+  When the workload-zone Vault config carries a CA, ES gives each run a TLS
+  bundle of that CA and the system's CAs. It reads the system's CAs from the
+  file that `SSL_CERT_FILE` names when ES starts, and without that variable
+  from the first of the usual files below `/etc`, which belong to the host.
+  ES checks the named file at every start, also when that config carries no
+  CA. The launchers do not pass the variable to ES.
+- ES reads two of these files again for every run: the one that `SSL_CERT_FILE`
+  names and `execution.runtime_support_binary`. It holds each to the rule again
+  each time, and answers the submit with `500` when the rule refuses it. Its
+  log then names the setting (`es submit refused: <setting> no longer passes
+  ES's check of the paths it trusts; restart ES to see what is wrong`), and the
+  refusal at the next start names the folder.
+- ARS writes its index anew beside the old one, and keeps its record of a
+  failed sync there, so the folder of `storage.index_file` holds state.
+- Below `storage.root_dir`, ARS holds what an earlier owner of that folder
+  could have left to the rule for a path itself: the folders of its blobs when
+  it starts, and each blob when a request asks for it, which is answered `500`
+  when the rule refuses the blob. It believes a record of a failed sync only
+  when the record passes the same rule (`contracts.md` section 6).
+- An execution root that is missing is accepted when ES makes it at its start,
+  in a folder that only root and ES's user can write: in one with the sticky
+  bit someone else could make it first.
+- A refusal is one line at startup that names the path, the folder, what is
+  wrong with it and what to do. Take the write permission away
+  (`chmod go-w <folder>`), give the file or folder to root or to the
+  service's user, or name the path without a link in it. Where another user
+  could write a file, put a fresh copy in its place instead of changing its
+  owner or mode. Where another user could write a folder that holds state,
+  also look in it for files that are not yours.
+- On Ubuntu a user's umask is `002`, so a file or folder that a user makes, a
+  clone of this repository among them, can be written by that user's group.
+  The scripts of this repository make no folder for a service that way; check
+  the files and folders you make yourself.
+- The mode's group bits show the mask of a POSIX ACL, so a folder that an ACL
+  lets someone else write is refused too. ACLs of other systems, such as
+  macOS, are not looked at.
+- On Linux the rule also follows the mounts on the way to a path, by the table
+  that the kernel shows the service (`/proc/self/mountinfo`; the check needs
+  Linux 5.8 or later). A bind mount shows a file or folder under a second name,
+  so the folders above its source are held to the rule too. A FUSE file system
+  shows the owners and modes that the user who runs it chooses, so that user
+  must be root or the service's user, also when the FUSE file system lies over
+  the source of a bind mount and hides it.
+- In a container a service sees only what is bound into it, below folders that
+  Docker makes, and neither the host's mounts nor a link in the host's path,
+  which Docker follows before the service starts. So `scripts/02_start_ars.sh`
+  to `scripts/05_start_es.sh` hold the same paths to the same rule on the host
+  before every start (`scripts/internal/service_paths_host_check.py`), with the
+  user the service will run as. They differ in three things. A file or folder
+  may also belong to the user who starts the launcher, except for `state.dir`:
+  that user controls the container anyway, and in supported-local ES runs as
+  root and reads that user's files. `execution.runtime_support_binary` is not
+  looked at, because ES then uses the copy in its image. And a path must also
+  hold no control character, no colon and no U+FFFD, which `docker run -v` and
+  the service could read as different paths.
+- Where a service runs as root, as ES does in supported-local, and the
+  launcher does not, the launcher runs that check as root through `sudo -n`
+  when sudo asks for no password, because the retained-result key may lie in
+  a folder that only root can enter. Without that, the launcher refuses a path
+  it cannot see.
+
+What the rule does not cover:
+
+- ES that runs as root does not judge who owns a file, unless the file lies
+  directly in a folder with the sticky bit that others can write: in
+  supported-local it reads the files of the operator, whom it does not know,
+  and the launcher judges them. Whoever owns a file can change it, so where ES
+  runs as root without a launcher, give each file to root.
+- Some files have stricter rules of their own: the retained-result key and
+  the Nomad token must belong to ES's user, and AGS and EGS refuse a config
+  that other users can read (see "Signing keys").
+- The rule believes the owner and the mode that the file system reports. On
+  macOS it looks at no mounts, and a volume that ignores ownership shows every
+  user its files as their own: keep no path of a service on one.
+- The rule follows a bind mount only to a source that the table of mounts
+  shows. Where only a part of a file system is mounted, nothing shows the
+  folders above that part: let only root and the service's user write them.
+- `execution.spire_workload_api_socket_path` is not on the list: ES does not
+  open the socket, and the SPIRE agent may run as another user. Let only root
+  and the agent's user write the folders above it.
+- `es state init` and `es state restore` hold `state.dir` to the rule, and not
+  the config file they read, because an operator may run them as root over a
+  config of their own.
+- The check is made when the service starts, and later only for the two files
+  that ES reads again and for ARS's blobs. On a path it accepted, only root and
+  the service's user can put something else there later, as long as what is
+  there stays. The sticky bit protects only what exists: once root or the
+  service's user removes a file or folder below `/tmp`, as a cleaner of old
+  files does, anyone can make it again. So keep no path of a service below
+  `/tmp`.
+- CGS does not hold its paths to the rule. It is retired and will be removed.
+
 ## Workload-Zone Vault Runtime Config
 
 The Workstream E E0 ownership decision is recorded in
@@ -141,7 +267,8 @@ until then this section describes current behavior.
 - `storage.root_dir` must point to a writable directory
 - `storage.index_file` must point to a writable file path
 - `storage.runtime_dir` must point to an existing directory in which ARS's identity can create, read and write its runtime record `ars-sync-state`; ARS does not start otherwise. The record must be a regular file, not a symbolic link, and group and others must not be able to write the directory or the record (`contracts.md` section 6). ARS records a failed sync there first, so that a restart before the host reboots keeps its writes stopped (`contracts.md` section 6). It belongs to one ARS, and is meant to be on a file system that only a reboot clears, apart from the storage: on Linux a directory under `/run`. Under systemd, give it with `RuntimeDirectory=` and `RuntimeDirectoryPreserve=yes`, or with a `tmpfiles.d` rule, because a runtime directory removed when ARS stops loses the record. The record carries the host's boot ID, so a directory that survives a reboot also works, as in a supported-local proof root, which keeps it at `<proof root>/ars-runtime`
-- in bring-up, ARS runs as the operator's UID and primary GID; before starting ARS, `scripts/02_start_ars.sh` (and `scripts/01_bringup.sh up`, before any service) refuses unless `storage.root_dir` and `storage.index_file` are absolute and in normal form (ARS opens them exactly as written, while its mounts use the normal form), creates a missing storage root as the operator, refuses unless the index file exists as a regular file, not a symbolic link, refuses unless `storage.runtime_dir` is absolute and in normal form and creates it as the operator with mode `0700` when it is missing, refuses a runtime directory, or a runtime record in it, that group or others can write, as ARS does, or that an account other than ARS's identity owns (root may own the directory), refuses a runtime directory that is a symbolic link (whoever owns the link could point it elsewhere before ARS starts), and then does what ARS does with its storage in a short-lived container that runs exactly as ARS will: the same image, the same UID:GID with no supplementary groups, the same mounts, and ARS's container name, so Docker refuses the check while an ARS container still exists. In it, the check searches every directory on the way to the storage root and the index directory, creates and removes a file in the index directory and in every storage directory, finds its file again by listing each storage directory and the index directory (ARS opens each of them for reading to sync it after a write), reads the index and every stored file, refuses any symbolic link or special file below the storage root (ARS never creates one), refuses a runtime record that is a symbolic link or not a regular file, opens ARS's runtime record in the runtime directory for reading and writing, creating it empty with mode `0600` when it is missing, as ARS does at startup, and last rewrites the index the way ARS does (a new `0600` file with the same content, renamed over it), so the kernel decides each step for that identity. The check starts no process per directory and takes seconds even at ARS's full `sha256/xx/yy` fan-out of 65,794 directories, and `scripts/01_bringup.sh up` starts ARS's readiness wait only once ARS's launcher has passed its own run of the check
+- in bring-up, ARS runs as the operator's UID and primary GID; before starting ARS, `scripts/02_start_ars.sh` (and `scripts/01_bringup.sh up`, before any service) refuses unless `storage.root_dir` and `storage.index_file` are absolute and in normal form (ARS opens them exactly as written, while its mounts use the normal form), creates a missing storage root as the operator, refuses unless the index file exists as a regular file, not a symbolic link, refuses unless `storage.runtime_dir` is absolute and in normal form and creates it as the operator with mode `0700` when it is missing, refuses a runtime directory, or a runtime record in it, that group or others can write, as ARS does, or that an account other than ARS's identity owns (root may own the directory), refuses a runtime directory that is a symbolic link (whoever owns the link could point it elsewhere before ARS starts), then, before anything is written into them, holds ARS's paths to the rule in "Paths a service trusts" on the host, and last does what ARS does with its storage in a short-lived container that runs exactly as ARS will: the same image, the same UID:GID with no supplementary groups, the same mounts, and ARS's container name, so Docker refuses the check while an ARS container still exists. In it, the check searches every directory on the way to the storage root and the index directory, creates and removes a file in the index directory and in every storage directory, finds its file again by listing each storage directory and the index directory (ARS opens each of them for reading to sync it after a write), reads the index and every stored file, refuses any symbolic link or special file below the storage root (ARS never creates one), refuses a runtime record that is a symbolic link or not a regular file, opens ARS's runtime record in the runtime directory for reading and writing, creating it empty with mode `0600` when it is missing, as ARS does at startup, and last rewrites the index the way ARS does (a new `0600` file with the same content, renamed over it), so the kernel decides each step for that identity. The check starts no process per directory and takes seconds even at ARS's full `sha256/xx/yy` fan-out of 65,794 directories, and `scripts/01_bringup.sh up` starts ARS's readiness wait only once ARS's launcher has passed its own run of the check
+- `storage.root_dir`, `storage.index_file` and `storage.runtime_dir` are also held to the rule in "Paths a service trusts". So `storage.root_dir`, and the folder that holds `storage.index_file`, cannot be shared with a group or through an ACL, and neither can be a folder like `/tmp`, although ARS could use them: whoever can write there can change the index, remove blobs or put ARS's record of a failed sync there. Give them to the user ARS runs as, or to root, and take the group's write permission away (`chmod go-w`). `storage.root_dir` cannot be a symbolic link either
 - `security.bootstrap_issuer_common_name` must name the legacy/bootstrap issuer that ARS rejects on both read and write paths
 - `authorization.allowed_spiffe_path_prefixes` must allow ES and other intended readers
 - ARS validates each allowed SPIFFE path prefix at startup with the same rule as AGS and ES (see the ES section below and `contracts.md` section 3A)
@@ -295,8 +422,9 @@ only while those keys are secret to the host.
 - The config file that holds a private key is readable only by the account
   that runs the service and by root: mode 0600 for supported-local, and
   `root:<service group>` mode 0640 for the Remote Alpha services. AGS and EGS
-  refuse at startup a config that other users can read or write, or that is
-  not a regular file.
+  refuse at startup a config that other users can read or write, that its
+  group can write, or that is not a regular file. Whoever writes the config
+  chooses the key.
 - AGS and EGS refuse at startup a signer key, and ES refuses at startup any
   `verification` key, whose private seed is one byte repeated
   (`.docs/system_overview/contracts.md`, section 3B). That family holds the
@@ -670,14 +798,14 @@ they were not passed or waived.
 - `execution.retained_result_auth` is a configured-Submit prerequisite for the isolated R1 candidate
   - ES refuses to start when submit is not configured and any of `store_id`, `key_id` or `key_file` is set; these fields do not make submit configured themselves, so configure submit or remove the field
   - `store_id` and `key_id` are stable non-secret 1–32 byte ASCII identifiers matching `[a-z][a-z0-9_-]{0,31}`
-  - `key_file` is a clean absolute path with a non-root parent directory, outside the staging/results roots, to an externally provisioned regular file containing exactly 32 raw HMAC-SHA-256 key bytes; `/key` and `/` are outside the supported placement contract; ES itself has no default, generator, fallback, reuse of an existing service key, or automatic rotation for it. On the Remote Alpha box, the `provision-key` command of the ES upgrade script (`scripts/internal/remote_alpha_upgrade_es.py`) writes such a file from 32 random bytes, or accepts an existing one when it is a regular file with one link, owned by ES's user, with mode `0400` or `0600` and exactly 32 bytes, in a parent directory that is no symbolic link, is owned by ES's user or root and is not writable by group or others; it does not check that the file is outside the staging and results roots, which ES checks when it starts. The box's first ES upgrade made its key that way, and each later upgrade only checks that the key is still there. Elsewhere the operator provisions it
-  - exclusion compares the key path with the effective `Clean(TrimSpace(root))` staging/results roots; no-follow key lookup preserves every component of the canonical configured key path, including a space in a parent component
+  - `key_file` is a clean absolute path with a non-root parent directory, outside the folders that runs reach ("Folders that runs reach"), to an externally provisioned regular file containing exactly 32 raw HMAC-SHA-256 key bytes; `/key` and `/` are outside the supported placement contract; ES itself has no default, generator, fallback, reuse of an existing service key, or automatic rotation for it. On the Remote Alpha box, the `provision-key` command of the ES upgrade script (`scripts/internal/remote_alpha_upgrade_es.py`) writes such a file from 32 random bytes, or accepts an existing one when it is a regular file with one link, owned by ES's user, with mode `0400` or `0600` and exactly 32 bytes, in a parent directory that is no symbolic link, is owned by ES's user or root and is not writable by group or others; it does not check that the file is outside the staging and results roots, which ES checks when it starts. The box's first ES upgrade made its key that way, and each later upgrade only checks that the key is still there. Elsewhere the operator provisions it
+  - exclusion compares the key path with the effective `Clean(TrimSpace(root))` staging/results roots and with the folder of the SPIRE socket's path, trimmed and cleaned in the same way; no-follow key lookup preserves every component of the canonical configured key path, including a space in a parent component
   - supported-local setup requires the two stable non-secret identifiers and the key-file reference through trusted operator inputs `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID`, `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID`, and `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE`; the proof wrapper forwards these as guest-local metadata and never transfers a Mac key file
   - the key reference must be lexically outside the setup proof workspace and, through the wrapper, outside guest proof/bootstrap/repository and `/tmp/es-proof-*` cleanup scopes; this lexical check does not prove physical alias isolation or safety against a same-UID process
   - supported-local owned proof, bootstrap, repository, host collection and cleanup path scopes must be clean, single-leading-slash absolute non-root spellings; root, equality, and either ancestor/descendant overlap with the key reference fail closed before wrapper mutation or finalizer registration, while distinct sibling components remain distinct
   - the setup script dispatches a requested action once when run as a file or through the wrapper's `bash -s -- setup` stdin transport with explicit `EXECUTION_SUBSTRATE_REPO_ROOT`; sourcing it exposes production functions without dispatching setup
   - ES loads and privately owns the key once at configured-Submit service initialization. `BRINGUP_PROFILE=prepare-only` changes bring-up/readiness sequencing, not `Config.SubmitConfigured()`; this canonical setup retains Submit configuration, so key loading and execution-root capability qualification still run before ES listens. Only genuinely Submit-disabled service configuration avoids those startup prerequisites
-  - the file and its parent are opened without symlink traversal and checked for owner/access/identity and stable 32-byte content; failure stops configured Submit without repair or key-path/value diagnostics
+  - the file and its parent are opened without symlink traversal and checked for owner/access/identity and stable 32-byte content; failure stops configured Submit without repair or key-path/value diagnostics. The check of the folders above it comes first and names the folder to repair ("Paths a service trusts")
   - trusted operator inputs and generated ES configuration may carry only the identifiers and key-file reference; raw key bytes are forbidden from environment variables, argv, logs, generated proof assets, manifests and archives. Neither key bytes nor the key path enters workload environment, execution plan, captured material, Nomad, runtime mount, authority handoff or public diagnostic
   - static key-file checks and separate storage do not prove isolation from an arbitrary same-UID process or physical alias; actual deployment isolation/exposure, key loss and rotation remain environment-bound operational/rollout acceptance gates, not facts established or requirements removed by development-source acceptance; no recovery or rotation behavior is selected here
   - authenticated `result.commit.v2` is private result-byte eligibility evidence plus the binding of the result to its run submitter, which `result` checks against the caller; it is not execution success, lifecycle truth or reliable-submit state; legacy unmarked finals, and finals with only a `result.commit.v1` record, stay unavailable
@@ -768,8 +896,8 @@ database rather than a second store.
 
 - `state.dir` must be an absolute path without a trailing slash, `.` or `..`,
   in valid UTF-8, with no control character such as a line break or a tab and
-  no U+FFFD, and, when submit is configured, neither inside nor around
-  `execution.staging_root_dir` or `execution.results_root_dir`. ES loads a
+  no U+FFFD, and, when submit is configured, neither inside nor around a
+  folder that runs reach ("Folders that runs reach"). ES loads a
   config without it and refuses to start without it. `scripts/05_start_es.sh`
   mounts it into ES's container exactly as written, and refuses a colon in it,
   which `docker run -v` reads as a separator.
@@ -859,6 +987,18 @@ database rather than a second store.
   with the right value, which makes a new installation. An `es state init`
   stopped part-way can leave a file that ES and `es state init` both
   refuse; remove the files in `state.dir` and run `es state init` again.
+
+### Folders that runs reach
+
+With submit configured, three folders of the host are open to runs:
+`execution.staging_root_dir` and `execution.results_root_dir`, which hold what
+runs read and write, and the folder of
+`execution.spire_workload_api_socket_path`, which ES binds into every run. ES
+refuses a config in which `state.dir` or any file of "Paths a service trusts"
+lies inside one of the three, or one of the three inside it: a run could read
+a key there, or replace it. The refusal names the field and the folder's
+field. ES compares the names of the paths, so name the socket by a path with no
+link in it.
 
 ### Retired Remote Alpha existing-host ES helpers
 
@@ -1060,14 +1200,14 @@ bypass ES admission. ES therefore submits only to a Nomad that enforces them.
   a regular file (not a symbolic link, one hard link) owned by ES's user,
   mode 0400 or 0600, in a directory owned by ES's user or root that is not
   group- or world-writable, holding one canonical lower-case Nomad token with
-  an optional trailing newline. The file must lie outside ES's staging and
-  results roots and outside the directory of
-  `execution.spire_workload_api_socket_path` (workloads mount those), and must
-  differ from the retained-result key file. No error names the path or the
-  token. ES sends the token only in the `X-Nomad-Token` header, uses no proxy
-  for Nomad and follows no redirect from it. A test fails the build if any
-  Go code names a Nomad API path outside the request builder that sets the
-  token.
+  an optional trailing newline. The file must lie outside the folders that
+  runs reach (ES, "Folders that runs reach"), and must differ from the
+  retained-result key file. No error names the token, and only the check of
+  the folders above the file, which names the folder to repair, names the path
+  ("Paths a service trusts"). ES sends the token only in the
+  `X-Nomad-Token` header, uses no proxy for Nomad and follows no redirect
+  from it. A test fails the build if any Go code names a Nomad API path
+  outside the request builder that sets the token.
 - **Per-submit check**: before every submit ES confirms that its token is a
   client token, that ACLs are enabled and that no anonymous policy exists;
   otherwise it refuses with `503 execution_runtime_unavailable` ("execution

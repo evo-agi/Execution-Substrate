@@ -8,10 +8,11 @@ import (
 	"io"
 	"os"
 	"path"
-	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"execution-substrate/internal/mountinfo"
 )
 
 const (
@@ -104,99 +105,27 @@ func parseLinuxMountInfo(payload []byte) ([]linuxMountInfoRecord, error) {
 	records := make([]linuxMountInfoRecord, 0, len(lines))
 	byID := make(map[uint64]int, len(lines))
 	for _, rawLine := range lines {
-		if len(rawLine) == 0 {
-			return nil, fmt.Errorf("mountinfo contains an empty record")
+		parsed, err := mountinfo.ParseRecord(string(rawLine))
+		if err != nil {
+			return nil, err
 		}
-		for _, value := range rawLine {
-			if value < ' ' || value == 0x7f {
-				return nil, fmt.Errorf("mountinfo contains an invalid control byte")
-			}
-		}
-		fields := strings.Fields(string(rawLine))
-		separator := -1
-		for index, field := range fields {
-			if field == "-" {
-				if separator >= 0 {
-					return nil, fmt.Errorf("mountinfo record contains multiple separators")
-				}
-				separator = index
-			}
-		}
-		if separator < 6 || len(fields)-separator-1 != 3 {
-			return nil, fmt.Errorf("mountinfo record is missing mandatory fields")
-		}
-		mountID, err := strconv.ParseUint(fields[0], 10, 64)
-		if err != nil || mountID == 0 {
-			return nil, fmt.Errorf("mountinfo record has an invalid mount ID")
-		}
-		if _, duplicate := byID[mountID]; duplicate {
+		if _, duplicate := byID[parsed.ID]; duplicate {
 			return nil, fmt.Errorf("mountinfo contains a duplicate mount ID")
 		}
-		parentID, err := strconv.ParseUint(fields[1], 10, 64)
-		if err != nil || parentID == 0 {
-			return nil, fmt.Errorf("mountinfo record has an invalid parent ID")
-		}
-		major, minor, err := parseLinuxMountInfoDevice(fields[2])
-		if err != nil {
-			return nil, err
-		}
-		mountPoint, err := decodeLinuxMountInfoPath(fields[4])
-		if err != nil {
-			return nil, err
-		}
-		for _, token := range append(append([]string{fields[5]}, fields[6:separator]...), fields[separator+1:]...) {
-			if !validLinuxMountInfoToken(token) {
-				return nil, fmt.Errorf("mountinfo contains an invalid bounded token")
-			}
-		}
-		filesystemType := fields[separator+1]
-		var root linuxMountInfoRoot
-		if filesystemType == "nsfs" {
-			for _, namespaceKind := range [...]string{"mnt", "net", "uts", "ipc", "pid", "user", "cgroup", "time"} {
-				prefix := namespaceKind + ":["
-				if !strings.HasPrefix(fields[3], prefix) {
-					continue
-				}
-				label := fields[3][len(prefix):]
-				if len(label) < 2 || label[len(label)-1] != ']' {
-					break
-				}
-				digits := label[:len(label)-1]
-				if len(digits) > 1 && digits[0] == '0' {
-					break
-				}
-				validDigits := len(digits) != 0
-				for index := 0; index < len(digits); index++ {
-					if digits[index] < '0' || digits[index] > '9' {
-						validDigits = false
-						break
-					}
-				}
-				if validDigits {
-					root = linuxMountInfoRoot{kind: linuxMountInfoRootNamespaceObject, value: fields[3]}
-				}
-				break
-			}
-			if root.kind == 0 {
-				return nil, fmt.Errorf("mountinfo nsfs root is not a supported namespace-object label")
-			}
-		} else {
-			rootPath, err := decodeLinuxMountInfoPath(fields[3])
-			if err != nil {
-				return nil, err
-			}
-			root = linuxMountInfoRoot{kind: linuxMountInfoRootPathname, value: rootPath}
+		root := linuxMountInfoRoot{kind: linuxMountInfoRootPathname, value: parsed.Root}
+		if parsed.IsNamespace() {
+			root.kind = linuxMountInfoRootNamespaceObject
 		}
 		record := linuxMountInfoRecord{
-			mountID:        mountID,
-			parentID:       parentID,
-			major:          major,
-			minor:          minor,
+			mountID:        parsed.ID,
+			parentID:       parsed.ParentID,
+			major:          parsed.Major,
+			minor:          parsed.Minor,
 			root:           root,
-			mountPoint:     mountPoint,
-			filesystemType: filesystemType,
+			mountPoint:     parsed.MountPoint,
+			filesystemType: parsed.Type,
 		}
-		byID[mountID] = len(records)
+		byID[parsed.ID] = len(records)
 		records = append(records, record)
 	}
 
@@ -242,67 +171,6 @@ func parseLinuxMountInfo(payload []byte) ([]linuxMountInfoRecord, error) {
 		}
 	}
 	return records, nil
-}
-
-func validLinuxMountInfoToken(value string) bool {
-	if value == "" {
-		return false
-	}
-	for index := 0; index < len(value); index++ {
-		if value[index] <= ' ' || value[index] == 0x7f {
-			return false
-		}
-	}
-	return true
-}
-
-func parseLinuxMountInfoDevice(value string) (uint32, uint32, error) {
-	parts := strings.Split(value, ":")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return 0, 0, fmt.Errorf("mountinfo record has an invalid device")
-	}
-	major, err := strconv.ParseUint(parts[0], 10, 32)
-	if err != nil {
-		return 0, 0, fmt.Errorf("mountinfo record has an invalid device")
-	}
-	minor, err := strconv.ParseUint(parts[1], 10, 32)
-	if err != nil {
-		return 0, 0, fmt.Errorf("mountinfo record has an invalid device")
-	}
-	return uint32(major), uint32(minor), nil
-}
-
-func decodeLinuxMountInfoPath(value string) (string, error) {
-	var decoded strings.Builder
-	decoded.Grow(len(value))
-	for index := 0; index < len(value); index++ {
-		if value[index] != '\\' {
-			decoded.WriteByte(value[index])
-			continue
-		}
-		if index+3 >= len(value) {
-			return "", fmt.Errorf("mountinfo path contains a truncated escape")
-		}
-		escape := value[index : index+4]
-		switch escape {
-		case `\040`:
-			decoded.WriteByte(' ')
-		case `\011`:
-			decoded.WriteByte('\t')
-		case `\012`:
-			decoded.WriteByte('\n')
-		case `\134`:
-			decoded.WriteByte('\\')
-		default:
-			return "", fmt.Errorf("mountinfo path contains an unsupported escape")
-		}
-		index += 3
-	}
-	result := decoded.String()
-	if strings.IndexByte(result, 0) >= 0 || !strings.HasPrefix(result, "/") || path.Clean(result) != result {
-		return "", fmt.Errorf("mountinfo path is not absolute and component-clean")
-	}
-	return result, nil
 }
 
 func observeLinuxExecutionRoot(plan *executionRootPlan, records []linuxMountInfoRecord) error {
