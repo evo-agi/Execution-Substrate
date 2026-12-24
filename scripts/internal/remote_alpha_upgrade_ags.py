@@ -1630,28 +1630,30 @@ def restore(report, doc, entries, leftovers):
     if leftovers:
         restored_ok &= take_step(steps, "remove the temporary files a stopped upgrade left",
                                  lambda: remove_leftovers(report, leftovers), True)
+    restored_entries = []
     for entry, copy in entries:
-        restored_ok &= take_step(steps, f"restore {entry['path']}", lambda e=entry, c=copy: restore_file(e, c), True)
+        if take_step(steps, f"restore {entry['path']}", lambda e=entry, c=copy: restore_file(e, c), True):
+            restored_entries.append((entry, copy))
+        else:
+            restored_ok = False
     # A restart, never a start: start does nothing to a unit that something
     # else started, and such a process may have read the files before they
     # were put back.
     service_ok = take_step(steps, f"restart {UNIT}", lambda: systemctl("restart", UNIT), True)
-    if not restored_ok:
-        report["result"] = "rollback_failed"
-        return
     try:
         ok, report["after_rollback"] = wait_until_up(doc)
     except Exception as exc:  # noqa: BLE001 - recorded in the result
         ok = False
         report["after_rollback_error"] = str(exc)
     try:
-        problems = view_problems({entry["path"]: copy for entry, copy in entries}, "the rollback put back",
+        problems = view_problems({entry["path"]: copy for entry, copy in restored_entries}, "the rollback put back",
                                  running_only=True)
     except Exception as exc:  # noqa: BLE001 - recorded in the result
         problems = [f"cannot compare the files AGS sees after the restart: {exc}"]
     if problems:
-        report["result"] = "rollback_failed"
         report["rollback_failure"] = "; ".join(problems)
+    if not restored_ok or problems:
+        report["result"] = "rollback_failed"
         return
     report["result"] = "rolled_back" if ok and service_ok else "rolled_back_unhealthy"
 
@@ -1925,6 +1927,7 @@ def go_build_info(blob):
     if len(modinfo) >= 33 and modinfo[-17] == ord("\n"):
         modinfo = modinfo[16:-16]
     try:
+        version = version.decode("utf-8")
         lines = modinfo.decode("utf-8").splitlines()
         main = next((line.split("\t")[1] for line in lines if line.startswith("path\t")), None)
         pairs = [line[len("build\t"):].partition("=")[::2] for line in lines if line.startswith("build\t")]
@@ -1933,7 +1936,7 @@ def go_build_info(blob):
         raise Refusal("the Go build info is not readable") from None
     if len(settings) != len(pairs):
         raise Refusal("the Go build info repeats a build setting")
-    return version.decode("utf-8"), main, settings
+    return version, main, settings
 
 
 def build_stamp(blob, what):

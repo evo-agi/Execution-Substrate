@@ -2193,3 +2193,151 @@ func isELF(t *testing.T, path string) bool {
 	}
 	return bytes.HasPrefix(data, []byte("\x7fELF\x02\x01"))
 }
+
+func TestAGSUpgradeRollbackWaitsAndComparesAfterAFailedRestoreStep(t *testing.T) {
+	t.Parallel()
+
+	checker := buildConfigCheck(t, "agsconfigcheck")
+	for _, tc := range []struct {
+		name      string
+		unhealthy bool
+	}{
+		{"AGS answers", false},
+		{"AGS does not answer", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newAGSHost(t, checker)
+			oldConfig := h.read(agsUpgradeConfig)
+			h.upgrade()
+			dir := h.onlyBackup()
+			if tc.unhealthy {
+				h.mark("unhealthy", "")
+			}
+			restartsBefore, waitsBefore := len(h.serviceCalls()), len(h.calls("curl"))
+			h.env = append(h.env, "AGS_UPGRADE_TEST_FAIL_AT=restored-ags")
+			report, stderr, code := h.rollback(dir)
+			if code != 1 || report["result"] != "rollback_failed" {
+				t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
+			}
+			failed := false
+			for _, raw := range report["rollback_steps"].([]any) {
+				step := raw.(map[string]any)
+				if step["step"] == "restore /"+agsUpgradeBinary && step["result"] == "failed" {
+					failed = true
+				}
+			}
+			if !failed {
+				t.Fatalf("the restore step was not recorded as failed: %v", report["rollback_steps"])
+			}
+			if !bytes.Equal(h.read(agsUpgradeConfig), oldConfig) {
+				t.Fatalf("the file that could be put back is not back")
+			}
+			restarts := h.serviceCalls()[restartsBefore:]
+			if len(restarts) != 1 || restarts[0] != "systemctl restart ags" {
+				t.Fatalf("the rollback's systemctl calls %v, want one restart of ags", restarts)
+			}
+			if len(h.calls("curl")) <= waitsBefore {
+				t.Fatalf("the rollback did not wait for AGS: %v", h.calls("curl"))
+			}
+			after, ok := report["after_rollback"].(map[string]any)
+			if !ok || after["unit"] != "active" {
+				t.Fatalf("after_rollback %v", report["after_rollback"])
+			}
+			health, ok := after["health"].(map[string]any)
+			if !ok || len(health) != 1 {
+				t.Fatalf("after_rollback health %v", after["health"])
+			}
+			want := "ready"
+			if tc.unhealthy {
+				want = "503"
+			}
+			for _, answer := range health {
+				if answer != want {
+					t.Fatalf("after_rollback answer %v, want %s", answer, want)
+				}
+			}
+		})
+	}
+}
+
+func TestAGSUpgradeRefusesABuildInfoVersionThatIsNotUTF8(t *testing.T) {
+	t.Parallel()
+
+	h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
+	badVersion := string([]byte("go1.26.12\xff"))
+	modinfo := "path\texecution-substrate/cmd/ags\nmod\texecution-substrate\t(devel)\t\n" + agsPayloadSettings
+	h.payloadFile("ags", goBinaryWithBuildInfo(badVersion, modinfo))
+	before := h.tree()
+	for _, command := range []string{"check", "apply"} {
+		stdout, stderr, code := h.run(command, "--payload", h.payload, "--commit", agsUpgradeCommit)
+		report := h.report(stdout, stderr, code)
+		if code != 1 || strings.Contains(stdout+stderr, "Traceback") {
+			t.Fatalf("%s: exit %d, want a refusal without a traceback\nstdout %s\nstderr %s", command, code, stdout, stderr)
+		}
+		requireProblem(t, report, "the payload file ags: the Go build info is not readable")
+		requireSameTree(t, command+" with a build info version that is not UTF-8", before, h.tree())
+	}
+}
+
+func TestAGSUpgradeRollbackComparesOnlyTheFilesItPutBack(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "good"), []byte("old config"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bad"), []byte("new binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	driver := `import hashlib, importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+m.HOST_ROOT = sys.argv[2]
+m.systemctl = lambda *args: ""
+m.wait_until_up = lambda doc: (True, {"unit": "active", "health": {"url": "ready"}})
+seen = []
+def view_problems(written, writer, running_only=False):
+    seen.append(sorted(written))
+    return []
+m.view_problems = view_problems
+real = m.restore_file
+def restore_file(entry, copy):
+    if entry["path"] == "/bad":
+        raise OSError("disk full")
+    real(entry, copy)
+m.restore_file = restore_file
+entries = [
+    ({"path": "/bad", "uid": os.getuid(), "gid": os.getgid(), "mode": "0755"}, b"old binary"),
+    ({"path": "/good", "sha256": hashlib.sha256(b"old config").hexdigest(),
+      "uid": os.getuid(), "gid": os.getgid(), "mode": "0600"}, b"old config"),
+]
+report = {}
+m.restore(report, {"http": {"bind_address": "127.0.0.1", "port": 8444}}, entries, [])
+print(json.dumps({"report": report, "seen": seen}))
+`
+	cmd := exec.Command("python3", "-I", "-B", "-c", driver, repoPath(upgradeAGSPython), dir)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("restore: %v\n%s", err, out)
+	}
+	var got struct {
+		Report map[string]any `json:"report"`
+		Seen   [][]string     `json:"seen"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Report["result"] != "rollback_failed" {
+		t.Fatalf("result %v, want rollback_failed", got.Report["result"])
+	}
+	if len(got.Seen) != 1 || fmt.Sprint(got.Seen[0]) != "[/good]" {
+		t.Fatalf("compared files %v, want only [/good]", got.Seen)
+	}
+	if got.Report["after_rollback"] == nil {
+		t.Fatalf("after_rollback %v", got.Report["after_rollback"])
+	}
+}

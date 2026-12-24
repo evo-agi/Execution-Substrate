@@ -148,6 +148,7 @@ def go_build_info(blob):
     if len(modinfo) >= 33 and modinfo[-17] == ord("\n"):
         modinfo = modinfo[16:-16]
     try:
+        version = version.decode("utf-8")
         lines = modinfo.decode("utf-8").splitlines()
         main = next((line.split("\t")[1] for line in lines if line.startswith("path\t")), None)
         pairs = [line[len("build\t"):].partition("=")[::2] for line in lines if line.startswith("build\t")]
@@ -156,7 +157,7 @@ def go_build_info(blob):
         raise Refusal("the Go build info is not readable") from None
     if len(settings) != len(pairs):
         raise Refusal("the Go build info repeats a build setting")
-    return version.decode("utf-8"), main, settings
+    return version, main, settings
 
 
 def build_stamp(blob, what):
