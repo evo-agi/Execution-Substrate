@@ -273,6 +273,17 @@ def wrapped_run(cmd, *args, **kwargs):
 
 subprocess.run = wrapped_run
 
+if "replace_fail_target" in cfg:
+    orig_replace = os.replace
+    fail_target = cfg["replace_fail_target"]
+
+    def simulated_replace(src, dst):
+        if str(dst) == fail_target:
+            raise OSError(errno.EIO, "simulated replace failure")
+        return orig_replace(src, dst)
+
+    os.replace = simulated_replace
+
 if "euid" in cfg:
     sim_euid = int(cfg["euid"])
     os.geteuid = lambda: sim_euid
@@ -1212,69 +1223,35 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 		}
 	})
 
-	t.Run("FailedReplaceLeavesHiddenTemporarySummary", func(t *testing.T) {
+	t.Run("FailedReplaceReportsErrorAndKeepsOldSummary", func(t *testing.T) {
 		t.Parallel()
-		dir := t.TempDir()
-		outputDir := filepath.Join(dir, "summary-target")
-		if err := os.Mkdir(outputDir, 0o755); err != nil {
-			t.Fatalf("mkdir output directory: %v", err)
-		}
+		outputPath := filepath.Join(t.TempDir(), "runtime-identity-summary.json")
+		oldData := []byte("old summary bytes\n")
+		remoteAlphaIdentityHelperRulesWriteFile(t, outputPath, oldData, 0o600)
+		sim := remoteAlphaIdentityHelperRulesSimBase()
+		sim["replace_fail_target"] = outputPath
 		result := runRemoteAlphaIdentityHelperRules(t, fixture,
-			remoteAlphaIdentityHelperRulesArgs(fixture, outputDir),
-			map[string]string{}, remoteAlphaIdentityHelperRulesSimBase())
-		if result.exitCode != 1 || result.stdout != "" || !strings.Contains(result.stderr, "IsADirectoryError") {
+			remoteAlphaIdentityHelperRulesArgs(fixture, outputPath),
+			map[string]string{}, sim)
+		if result.exitCode != 1 || result.stdout != "" ||
+			!strings.Contains(result.stderr, "OSError") ||
+			!strings.Contains(result.stderr, "simulated replace failure") {
 			t.Fatalf("failed replace exit=%d stdout=%q stderr:\n%s", result.exitCode, result.stdout, result.stderr)
 		}
-		info, err := os.Lstat(outputDir)
+		data, err := os.ReadFile(outputPath)
 		if err != nil {
-			t.Fatalf("lstat output directory: %v", err)
+			t.Fatalf("read old summary: %v", err)
 		}
-		if !info.IsDir() {
-			t.Fatalf("output path is no longer a directory: %v", info.Mode())
+		if !bytes.Equal(data, oldData) {
+			t.Fatalf("old summary bytes changed: %q", data)
 		}
-		entries, err := os.ReadDir(dir)
+		info, err := os.Lstat(outputPath)
 		if err != nil {
-			t.Fatalf("read output parent: %v", err)
+			t.Fatalf("lstat old summary: %v", err)
 		}
-		var tempName string
-		for _, entry := range entries {
-			if entry.Name() == filepath.Base(outputDir) {
-				continue
-			}
-			if tempName != "" {
-				t.Fatalf("failed replace left more than one file: %v", entries)
-			}
-			tempName = entry.Name()
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("old summary mode = %o, want 600", info.Mode().Perm())
 		}
-		if tempName == "" {
-			t.Fatalf("failed replace did not leave the temporary summary file")
-		}
-		prefix := "." + filepath.Base(outputDir) + ".tmp."
-		if !strings.HasPrefix(tempName, prefix) {
-			t.Fatalf("temporary summary name = %q, want prefix %q", tempName, prefix)
-		}
-		suffix := strings.TrimPrefix(tempName, prefix)
-		if suffix == "" {
-			t.Fatalf("temporary summary name has no pid: %q", tempName)
-		}
-		for _, char := range suffix {
-			if char < '0' || char > '9' {
-				t.Fatalf("temporary summary name suffix is not a pid: %q", tempName)
-			}
-		}
-		tempPath := filepath.Join(dir, tempName)
-		tempInfo, err := os.Lstat(tempPath)
-		if err != nil {
-			t.Fatalf("lstat temporary summary: %v", err)
-		}
-		if tempInfo.Mode().Perm() != 0o644 {
-			t.Fatalf("temporary summary mode = %o, want 644", tempInfo.Mode().Perm())
-		}
-		data, err := os.ReadFile(tempPath)
-		if err != nil {
-			t.Fatalf("read temporary summary: %v", err)
-		}
-		remoteAlphaIdentityHelperRulesDecode(t, data)
 	})
 
 	t.Run("NonASCIIOutputIsWrittenAsUTF8", func(t *testing.T) {
