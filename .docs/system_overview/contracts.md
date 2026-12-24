@@ -1150,7 +1150,11 @@ Current successful response shapes:
   post-claim outcome retains that visible root: failed or partial Submit,
   ambiguous or accepted registration, terminal success or failure,
   cancellation, loss, unknown evidence, and every result-publication outcome.
-- ES does not adopt, reopen, quarantine, scan, or recursively delete a run
+- An ordinary Submit does not adopt or reopen a run root. Only the private
+  keyed handoff, which has no production caller, completes the root that a
+  stopped attempt at the same run left
+  ([Operational Handoff](../execution_lifecycle/reliable_submit_operational_handoff.md)
+  section 5). ES does not quarantine, scan, or recursively delete a run
   root. Automatic whole-root reclamation is not implemented; governed staging
   reclamation is an ES-owned reopened seam.
 - If Submit never successfully claims a run root, there is no claimed run tree
