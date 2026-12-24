@@ -143,6 +143,21 @@ func TestOperationalAdmissionRulesAdmissionHint(t *testing.T) {
 		if ok || hint.Valid() {
 			t.Fatalf("canceled context returned hint: ok=%t token=%+v", ok, hint)
 		}
+		store := f.c.base.sqliteStore()
+		storeCounting := &operationalEndingContext{Context: context.Background(), live: math.MaxInt64}
+		if storeHint, ok := store.operationalAdmissionHint(storeCounting); !ok || storeHint != f.token {
+			t.Fatalf("counted store hint: ok=%t token=%+v want=%+v", ok, storeHint, f.token)
+		}
+		accessCounting := &operationalEndingContext{Context: context.Background(), live: math.MaxInt64}
+		hint, ok = a.AdmissionHint(accessCounting)
+		if !ok || hint != f.token {
+			t.Fatalf("counted access hint: ok=%t token=%+v want=%+v", ok, hint, f.token)
+		}
+		storeLooks := storeCounting.looks.Load()
+		accessLooks := accessCounting.looks.Load()
+		if accessLooks != storeLooks+1 {
+			t.Fatalf("access hint context looks = %d, store hint = %d; want one guard look more", accessLooks, storeLooks)
+		}
 	})
 	if status != OperationalCurrent {
 		t.Fatalf("borrow: disposition %d", status)
@@ -158,6 +173,143 @@ func TestOperationalAdmissionRulesReleaseProofSelfCheck(t *testing.T) {
 	wrong := &OperationalCustody{self: f.c, base: f.c.base}
 	err := wrong.ConfigureOperationalReleaseProofForProof(func(OperationalOperation) {})
 	requireOperationalAdmissionRulesError(t, "unowned custody release proof", err, errClaimStoreUnavailable)
+}
+
+type testOperationalAdmissionRulesRecordingStore struct {
+	claimStore
+	writes int
+}
+
+func (s *testOperationalAdmissionRulesRecordingStore) writeOperationalAdmission(ctx context.Context,
+	turn operationalAdmissionTurn) (operationalAdmissionRow, error) {
+	s.writes++
+	return s.claimStore.writeOperationalAdmission(ctx, turn)
+}
+
+func TestOperationalAdmissionRulesWriteGuardsBeforeContextAndStore(t *testing.T) {
+	ctx := context.Background()
+	installation := operationalStoreFixtureInstallation
+	epoch := operationalStoreFixtureEpoch
+	digest := operationalStoreFixtureDigest
+	floor := operationalStoreFixtureFloor
+	t.Run("OperationalAdmissionRules/closed-custody-context", func(t *testing.T) {
+		f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+		if err := f.c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		counting := &operationalEndingContext{Context: context.Background(), live: math.MaxInt64}
+		token, err := f.c.CommissionOperationalAdmission(counting, installation, epoch, digest, floor)
+		requireOperationalAdmissionRulesError(t, "closed custody commission", err, errClaimStoreUnavailable)
+		if token.Valid() {
+			t.Fatalf("closed custody returned a token: %+v", token)
+		}
+		if looks := counting.looks.Load(); looks != 0 {
+			t.Fatalf("closed custody consulted the context %d times", looks)
+		}
+	})
+	t.Run("OperationalAdmissionRules/unqualified-custody-store", func(t *testing.T) {
+		f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+		original := f.c.base.store
+		recorder := &testOperationalAdmissionRulesRecordingStore{claimStore: original}
+		f.c.base.store = recorder
+		if err := os.Chmod(f.path, 0o640); err != nil {
+			f.c.base.store = original
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = os.Chmod(f.path, 0o600)
+			f.c.base.store = original
+		}()
+		token, err := f.c.CommissionOperationalAdmission(ctx, installation, epoch, digest, floor)
+		requireOperationalAdmissionRulesError(t, "unqualified custody commission", err, errClaimStoreUnavailable)
+		if token.Valid() {
+			t.Fatalf("unqualified custody returned a token: %+v", token)
+		}
+		if recorder.writes != 0 {
+			t.Fatalf("unqualified custody reached the store %d times", recorder.writes)
+		}
+	})
+}
+
+func TestOperationalAdmissionRulesUnownedCustodyRefusesWithoutLock(t *testing.T) {
+	ctx := context.Background()
+	f := newUncommissionedOperationalStoreFixture(t, fixtureReplayRoot(t))
+	wrong := &OperationalCustody{self: f.c, base: f.c.base}
+	wrong.mu.Lock()
+	entered := make(chan struct{})
+	done := make(chan struct {
+		token OperationalAdmissionToken
+		err   error
+	}, 1)
+	go func() {
+		close(entered)
+		token, err := wrong.CommissionOperationalAdmission(ctx, operationalStoreFixtureInstallation,
+			operationalStoreFixtureEpoch, operationalStoreFixtureDigest, operationalStoreFixtureFloor)
+		done <- struct {
+			token OperationalAdmissionToken
+			err   error
+		}{token, err}
+	}()
+	<-entered
+	select {
+	case got := <-done:
+		wrong.mu.Unlock()
+		requireOperationalAdmissionRulesError(t, "unowned custody commission", got.err, errClaimStoreUnavailable)
+		if got.token.Valid() {
+			t.Fatalf("unowned custody returned a token: %+v", got.token)
+		}
+	case <-time.After(5 * time.Second):
+		wrong.mu.Unlock()
+		<-done
+		t.Fatal("unowned custody waited for the custody lock before refusing")
+	}
+}
+
+func TestOperationalAdmissionRulesAdvanceZeroGenerationStoredDigest(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	before := f.admissionSnapshot()
+	token, err := f.c.AdvanceOperationalAdmission(ctx, operationalStoreFixtureInstallation,
+		operationalStoreFixtureEpoch, operationalStoreFixtureDigest, operationalStoreFixtureFloor, 0)
+	requireOperationalAdmissionRulesError(t, "advance with expected generation zero", err, errOperationalAdmissionRefused)
+	if token.Valid() {
+		t.Fatalf("advance with expected generation zero returned a token: %+v", token)
+	}
+	if after := f.admissionSnapshot(); after != before {
+		t.Fatalf("refused advance changed the row: before=%s after=%s", before, after)
+	}
+}
+
+func TestOperationalAdmissionRulesStepsRefuseAbsentRowWithMatchingToken(t *testing.T) {
+	ctx := context.Background()
+	installation := operationalStoreFixtureInstallation
+	epoch := operationalStoreFixtureEpoch
+	floor := operationalStoreFixtureFloor
+	next := OperationalAdmissionToken{
+		installation: installation, epoch: epoch, generation: 2, digest: operationalStoreFixtureDigestB,
+	}
+	advanceRow := operationalAdmissionRow{
+		present: false, token: next, floor: floor, state: operationalAdmissionEnabled, updatedAt: 5,
+	}
+	advance := operationalAdmissionAdvanceStep(ctx, installation, epoch,
+		operationalStoreFixtureDigestB, floor, 1, next)
+	row, wrote, err := advance(nil, advanceRow, 10)
+	requireOperationalAdmissionRulesError(t, "advance absent row", err, errOperationalAdmissionRefused)
+	if wrote || row.present {
+		t.Fatalf("advance absent row result: wrote=%t present=%t", wrote, row.present)
+	}
+	current := OperationalAdmissionToken{
+		installation: installation, epoch: epoch, generation: 1, digest: operationalStoreFixtureDigest,
+	}
+	withdrawRow := operationalAdmissionRow{
+		present: false, token: current, state: operationalAdmissionWithdrawn, updatedAt: 5,
+	}
+	withdraw := operationalAdmissionWithdrawStep(ctx, current)
+	row, wrote, err = withdraw(nil, withdrawRow, 10)
+	requireOperationalAdmissionRulesError(t, "withdraw absent row", err, errOperationalAdmissionRefused)
+	if wrote || row.present {
+		t.Fatalf("withdraw absent row result: wrote=%t present=%t", wrote, row.present)
+	}
 }
 
 func TestOperationalAdmissionRulesIdempotentWritesDoNotCommit(t *testing.T) {
@@ -382,6 +534,33 @@ func TestOperationalAdmissionRulesHintRefusesAndDiscardsFailures(t *testing.T) {
 	stats := corruptStore.db.Stats()
 	if stats.Idle != 0 || stats.OpenConnections != 0 {
 		t.Fatalf("uncertain hint connection remained pooled: idle=%d open=%d", stats.Idle, stats.OpenConnections)
+	}
+}
+
+func TestOperationalAdmissionRulesHintContextLookDifference(t *testing.T) {
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	store := f.c.base.sqliteStore()
+	directCtx := &operationalEndingContext{Context: context.Background(), live: math.MaxInt64}
+	conn, err := store.checkedConn(directCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := selectOperationalAdmission(directCtx, conn); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	directLooks := directCtx.looks.Load()
+	counting := &operationalEndingContext{Context: context.Background(), live: math.MaxInt64}
+	hint, ok := store.operationalAdmissionHint(counting)
+	if !ok || hint != f.token {
+		t.Fatalf("counted hint: ok=%t token=%+v want=%+v", ok, hint, f.token)
+	}
+	hintLooks := counting.looks.Load()
+	if hintLooks != directLooks+2 {
+		t.Fatalf("hint context looks = %d, direct read = %d; want two guard looks more", hintLooks, directLooks)
 	}
 }
 
@@ -870,6 +1049,17 @@ func TestOperationalAdmissionRulesAllocatorContextAndConnection(t *testing.T) {
 	if remaining <= time.Second || remaining > 6*time.Second {
 		t.Fatalf("rollback cleanup deadline was %v, want about five seconds", remaining)
 	}
+}
+
+func TestOperationalAdmissionRulesAllocatorCanceledDuringOpenFails(t *testing.T) {
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err := f.c.base.sqliteStore().runReplayObjectAllocation(ctx, func() error {
+		cancel()
+		return nil
+	})
+	requireOperationalAdmissionRulesError(t, "canceled allocation after open", err, errClaimStoreUnavailable)
 }
 
 func TestOperationalAdmissionRulesClockConversions(t *testing.T) {
