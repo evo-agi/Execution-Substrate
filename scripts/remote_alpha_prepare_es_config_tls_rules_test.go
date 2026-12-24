@@ -6351,7 +6351,13 @@ remote_alpha_write_service_file() {
 		if stdout != "" {
 			t.Fatalf("failed summary write printed %q, want no summary path", stdout)
 		}
-		if !strings.Contains(stderr, "Is a directory") {
+		found := false
+		for _, line := range strings.Split(stderr, "\n") {
+			if strings.Contains(line, fixture.SummaryPath) && strings.Contains(strings.ToLower(line), "is a directory") {
+				found = true
+			}
+		}
+		if !found {
 			t.Fatalf("summary write failure did not name the folder: %q", stderr)
 		}
 	})
