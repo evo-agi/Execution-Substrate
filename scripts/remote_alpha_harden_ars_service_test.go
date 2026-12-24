@@ -61,7 +61,7 @@ exit 2
 	writeExecutable(t, dir, "useradd", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "chown", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "systemctl", fmt.Sprintf(`#!/bin/sh
-case "$1" in
+`+serviceConfigLockHeldAtRestart(arsConfigPath)+`case "$1" in
   daemon-reload|restart|enable)
     exit 0
     ;;
@@ -124,7 +124,7 @@ esac
 exit 1
 `, arsBinaryPath, arsBinaryPath, arsConfigPath, arsUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath))
 	writeExecutable(t, dir, "curl", `#!/bin/bash
-url=""
+`+serviceConfigCurlTimeLimits+`url=""
 wformat=""
 prev=""
 for arg in "$@"; do
@@ -199,6 +199,7 @@ func arsHardeningExpectedSliceShell(binaryPath, configPath, healthcheckEnvPath, 
 remote_alpha_ars_hardening_expected_binary_path=%q
 remote_alpha_ars_hardening_expected_config_path=%q
 remote_alpha_ars_hardening_expected_healthcheck_env_path=%q
+remote_alpha_ars_hardening_expected_user_identity_lock_path=%q
 remote_alpha_ars_hardening_expected_service_unit_path=%q
 remote_alpha_ars_hardening_expected_service_dropin_dir=%q
 remote_alpha_ars_hardening_expected_service_dropin_path=%q
@@ -209,12 +210,19 @@ remote_alpha_ars_hardening_expected_bind_address=%q
 remote_alpha_ars_hardening_expected_port=%q
 remote_alpha_ars_hardening_expected_storage_root_dir=%q
 remote_alpha_ars_hardening_expected_storage_index_file=%q
-`, binaryPath, configPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sharedTLSDir, tlsDir, agsConfigPath, "127.0.0.1", "8442", storageRootDir, indexFile)
+`, binaryPath, configPath, healthcheckEnvPath, serviceConfigLockPath(configPath), unitPath, dropInDir, dropInPath, sharedTLSDir, tlsDir, agsConfigPath, "127.0.0.1", "8442", storageRootDir, indexFile)
 }
 
 func TestRemoteAlphaARSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 	t.Parallel()
+	runARSHardening(t, "")
+}
 
+// runARSHardening runs the whole tool and checks what it writes. With silentURL,
+// the service at that URL accepts the call and never answers: then it checks
+// only that the tool ends and lets go of the lock.
+func runARSHardening(t *testing.T, silentURL string) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -332,10 +340,14 @@ ExecStart=%s -config %s
 
 	setupFakeARSHardeningCommands(t, fakeBin, unitPath, arsConfigPath, arsBinaryPath, agsBinaryPath, agsConfigPath, ownerships)
 
-	output, err := runSourcedARSHardeningHelper(t, envWithPath(fakeBin,
+	output, err := runSourcedARSHardeningHelper(t, envWithPath(fakeBin, append(serviceConfigSilentService(t, silentURL),
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
-	), arsHardeningExpectedSliceShell(arsBinaryPath, arsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, storageRootDir, indexFile)+"remote_alpha_ars_hardening_main")
+	)...), arsHardeningExpectedSliceShell(arsBinaryPath, arsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, storageRootDir, indexFile)+"remote_alpha_ars_hardening_main")
+	if silentURL != "" {
+		requireServiceConfigToolEndedAfterASilentService(t, serviceConfigLockPath(arsConfigPath), summaryPath, output, err)
+		return
+	}
 	if err != nil {
 		t.Fatalf("ARS hardening helper failed: %v\n%s", err, output)
 	}
