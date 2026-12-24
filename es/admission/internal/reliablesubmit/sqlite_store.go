@@ -576,7 +576,7 @@ func (s *sqliteClaimStore) openGate(ctx context.Context, clock claimClock) error
 }
 
 func verifySQLiteOpening(ctx context.Context, conn *sql.Conn) (int, error) {
-	if err := sqliteQuickCheck(ctx, conn); err != nil {
+	if err := sqliteIntegrityCheck(ctx, conn); err != nil {
 		return 0, err
 	}
 	applicationID, err := pragmaInt(ctx, conn, "application_id")
@@ -610,7 +610,7 @@ func verifySQLiteOpening(ctx context.Context, conn *sql.Conn) (int, error) {
 }
 
 func verifySQLiteStoreCurrent(ctx context.Context, conn *sql.Conn) error {
-	if err := sqliteQuickCheck(ctx, conn); err != nil {
+	if err := sqliteIntegrityCheck(ctx, conn); err != nil {
 		return err
 	}
 	appID, err := pragmaInt(ctx, conn, "application_id")
@@ -639,7 +639,7 @@ func (s *sqliteClaimStore) verifyMigrationRecovery(ctx context.Context) error {
 		return errClaimStoreUnavailable
 	}
 	defer conn.Close()
-	if err := sqliteQuickCheck(ctx, conn); err != nil {
+	if err := sqliteIntegrityCheck(ctx, conn); err != nil {
 		return errClaimStoreUnavailable
 	}
 	appID, err := pragmaInt(ctx, conn, "application_id")
@@ -933,9 +933,9 @@ func applyAndVerifySQLiteConnectionPragmas(ctx context.Context, conn *sql.Conn) 
 	return nil
 }
 
-func sqliteQuickCheck(ctx context.Context, conn *sql.Conn) error {
+func sqliteIntegrityCheck(ctx context.Context, conn *sql.Conn) error {
 	var result string
-	if err := conn.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&result); err != nil {
+	if err := conn.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&result); err != nil {
 		return mapSQLiteError(err)
 	}
 	if result != "ok" {
