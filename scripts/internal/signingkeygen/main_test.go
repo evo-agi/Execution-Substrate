@@ -122,6 +122,17 @@ func TestGenerateRefusesAKnownKeyFromABrokenRandomSource(t *testing.T) {
 	}
 }
 
+func TestGenerateRefusesAFailedRandomSource(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ags.json")
+	_, err := generate("ags", path, bytes.NewReader([]byte{0x11}))
+	if err == nil {
+		t.Fatal("generate succeeded after its random source failed")
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("a key was written after the random source failed: %v", err)
+	}
+}
+
 // The command prints only the public part, and only after the file holds
 // the key; usage errors exit 2 and write nothing.
 func TestCommandPrintsOnlyThePublicPart(t *testing.T) {
@@ -135,6 +146,9 @@ func TestCommandPrintsOnlyThePublicPart(t *testing.T) {
 		t.Fatalf("run: %v\n%s", err, stderr.String())
 	}
 	full := readSigner(t, path)
+	if !strings.HasPrefix(full.KeyID, "egs-") {
+		t.Fatalf("key ID %q does not begin with the role %q", full.KeyID, "egs-")
+	}
 	var printed map[string]string
 	if err := json.Unmarshal(stdout.Bytes(), &printed); err != nil {
 		t.Fatalf("stdout is not one JSON object: %q", stdout.String())
@@ -154,14 +168,40 @@ func TestCommandPrintsOnlyThePublicPart(t *testing.T) {
 	for _, args := range [][]string{{}, {"ags"}, {"cgs", filepath.Join(dir, "x.json")}, {"ags", "relative.json"}, {"ags", filepath.Join(dir, "y.json"), "extra"}} {
 		cmd := exec.Command(bin, args...)
 		cmd.Dir = dir
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
 		err := cmd.Run()
 		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 2 {
 			t.Fatalf("args %q: %v, want exit status 2", args, err)
+		}
+		if stdout.Len() != 0 || !strings.Contains(stderr.String(), "usage:") {
+			t.Fatalf("args %q: stdout %q, stderr %q; want no stdout and a usage message on stderr", args, stdout.String(), stderr.String())
 		}
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("usage errors wrote files: %v %v", entries, err)
+	}
+
+	// A refused path exits 1, prints no public part and says why on stderr.
+	refusedDir := t.TempDir()
+	existing := filepath.Join(refusedDir, "existing.json")
+	if err := os.WriteFile(existing, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var refusedOut, refusedErr bytes.Buffer
+	refused := exec.Command(bin, "ags", existing)
+	refused.Stdout, refused.Stderr = &refusedOut, &refusedErr
+	err = refused.Run()
+	exit, ok := err.(*exec.ExitError)
+	if !ok || exit.ExitCode() != 1 {
+		t.Fatalf("refused path: %v, want exit status 1; stderr: %s", err, refusedErr.String())
+	}
+	if refusedOut.Len() != 0 || refusedErr.Len() == 0 {
+		t.Fatalf("refused path: stdout %q, stderr %q; want no stdout and the reason on stderr", refusedOut.String(), refusedErr.String())
+	}
+	if data, err := os.ReadFile(existing); err != nil || string(data) != "keep" {
+		t.Fatalf("refused path changed the existing file: %q %v", data, err)
 	}
 }
 
@@ -277,5 +317,19 @@ func TestCheckFolderRefusesAFolderAnotherUserOwns(t *testing.T) {
 	// A folder root owns and only root can write is a safe place for anyone.
 	if err := checkFolder("/", owner+1); err != nil {
 		t.Errorf("a folder root owns: %v", err)
+	}
+}
+
+func TestCheckFolderRefusesAPathThatIsNotAFolder(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "not-a-folder")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkFolder(file, os.Geteuid()); err == nil || !strings.Contains(err.Error(), "is not a folder") {
+		t.Errorf("a file as the folder: got %v, want the refusal that it is not a folder", err)
+	}
+	if err := checkFolder(filepath.Join(dir, "missing"), os.Geteuid()); err == nil || !strings.Contains(err.Error(), "inspect the folder") {
+		t.Errorf("a folder that does not exist: got %v, want the refusal to inspect it", err)
 	}
 }

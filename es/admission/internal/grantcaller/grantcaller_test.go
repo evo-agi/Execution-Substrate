@@ -57,9 +57,14 @@ func TestAContextCarriesTheLastCallerPutThere(t *testing.T) {
 	if got := From(context.Background()); got != (Caller{}) {
 		t.Errorf("a context without a caller gives %q", got.Principal())
 	}
-	first := With(context.Background(), FromConnection(connectionCaller(t, operator)))
+	type requestValue struct{}
+	parent := context.WithValue(context.Background(), requestValue{}, "kept")
+	first := With(parent, FromConnection(connectionCaller(t, operator)))
 	if got := From(first).Principal(); got != operator {
 		t.Errorf("caller %q, want %q", got, operator)
+	}
+	if got := first.Value(requestValue{}); got != "kept" {
+		t.Errorf("With dropped the value the parent context carried: %v", got)
 	}
 	second := With(first, FromDelivery("spiffe://execution.internal/service/control-plane"))
 	if got := From(second).Principal(); got != "spiffe://execution.internal/service/control-plane" {

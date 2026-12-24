@@ -430,8 +430,8 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusProbeRequiresStatus200(t *testin
 // and the operator healthcheck status require exactly 200, and their tests
 // above pin that, as the ES deploy tool's own tests do for it. The
 // hardening tools, the ES config TLS preparation, the Vault service-user
-// migration and bringup judge the status by curl's --fail-with-body, which
-// passes any status below 400 that comes with a ready body.
+// migration and bringup also require exactly 200, and the tests beside each
+// of those tools pin that.
 var healthProbeRule = map[string]struct {
 	references int
 	rule       []string
@@ -471,14 +471,14 @@ var healthProbeRule = map[string]struct {
 	"internal/remote_alpha_prepare_es_config_tls.sh": {2, []string{
 		`"status": "pass" if payload.get("ready") is True and payload.get("status") == "healthy" else "fail",`,
 	}},
-	"internal/remote_alpha_migrate_vault_service_user.sh": {3, []string{
+	"internal/remote_alpha_migrate_vault_service_user.sh": {4, []string{
 		`ok = payload.get("ready") is True and payload.get("status") == "healthy"`,
 	}},
 	// bringup judges by "ready" alone. ES, AGS, ARS and EGS answer
 	// "status": "healthy" exactly when "ready" is true (handleHealth), so
 	// that is the same judgment; the supported-local stand-ins in its tests
 	// answer "status": "ok".
-	"internal/bringup.sh": {2, []string{
+	"internal/bringup.sh": {5, []string{
 		`ready = payload.get("ready") is True` + "\n" + `print(f"{service}: status={status} ready={str(ready).lower()}")` + "\n" + `raise SystemExit(0 if ready else 1)`,
 	}},
 	// Held: its public wrapper exits 2 before any host contact
@@ -557,5 +557,128 @@ func TestEveryHealthProbeInScriptsAppliesTheReadyRule(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// writeHealthProbeCurlStandIn writes a curl stand-in for the health probes
+// that require HTTP 200. It answers with FAKE_CURL_HEALTH_BODY, when set, or
+// a ready answer, and with FAKE_CURL_HEALTH_STATUS, when set, or 200. It
+// prints what --write-out asks for with %{http_code} replaced, as curl does,
+// and fails a status of 400 or more as --fail-with-body does. With
+// FAKE_CURL_HEALTH_CUT_OFF=1 it writes the answer and status, then breaks off
+// with curl's exit 18 as a truncated transfer does.
+func writeHealthProbeCurlStandIn(t *testing.T, dir string) {
+	t.Helper()
+	writeExecutable(t, dir, "curl", `#!/bin/bash
+body='{"status":"healthy","ready":true}'
+if [ "${FAKE_CURL_HEALTH_BODY+x}" = "x" ]; then
+  body="${FAKE_CURL_HEALTH_BODY}"
+fi
+status="${FAKE_CURL_HEALTH_STATUS:-200}"
+wformat=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--write-out" ]; then
+    wformat="$arg"
+    prev=""
+    continue
+  fi
+  if [ "$arg" = "--write-out" ]; then
+    prev="--write-out"
+  fi
+done
+printf '%s' "$body"
+if [ -n "$wformat" ] && [ "${FAKE_CURL_HEALTH_OMIT_STATUS:-}" != "1" ]; then
+  http_code='%{http_code}'
+  printf '%s' "${wformat//"$http_code"/$status}"
+fi
+if [ "${FAKE_CURL_HEALTH_CUT_OFF:-}" = "1" ]; then
+  echo "curl: (18) transfer closed with 3 bytes remaining to read" >&2
+  exit 18
+fi
+case "$status" in
+  [0-9]*)
+    if [ "$status" -ge 400 ]; then
+      echo "curl: (22) The requested URL returned error: $status" >&2
+      exit 22
+    fi
+    ;;
+esac
+`)
+}
+
+func writeHealthEnvMeta(t *testing.T, path string, dir string) {
+	t.Helper()
+	writeJSONFile(t, path, map[string]any{
+		"ca_cert":       filepath.Join(dir, "ca.pem"),
+		"operator_cert": filepath.Join(dir, "operator.pem"),
+		"operator_key":  filepath.Join(dir, "operator.key"),
+	})
+}
+
+func healthProbeResult(t *testing.T, output []byte) map[string]any {
+	t.Helper()
+	var payload map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(output), &payload); err != nil {
+		t.Fatalf("health probe answer is not a JSON object: %v\n%s", err, output)
+	}
+	return payload
+}
+
+type healthProbeStatusCase struct {
+	name       string
+	status     string
+	setBody    bool
+	body       string
+	omitStatus bool
+	cutOff     bool
+	wantStatus string
+	wantError  string
+}
+
+var healthProbeStatusCases = []healthProbeStatusCase{
+	{name: "200 with a ready answer", status: "200", wantStatus: "pass"},
+	{name: "201 with a ready answer", status: "201", wantStatus: "fail", wantError: "HTTP 201"},
+	{name: "302 with a ready answer", status: "302", wantStatus: "fail", wantError: "HTTP 302"},
+	{name: "503 with a ready answer", status: "503", wantStatus: "fail", wantError: "HTTP 503"},
+	{name: "200 not ready", status: "200", setBody: true, body: `{"status":"unhealthy","ready":false}`, wantStatus: "fail"},
+	{name: "200 with an empty answer", status: "200", setBody: true, body: "", wantStatus: "fail"},
+	{name: "200 with an answer that is not JSON", status: "200", setBody: true, body: "ok", wantStatus: "fail"},
+	{name: "200 with a JSON list", status: "200", setBody: true, body: `[{"status":"healthy","ready":true}]`, wantStatus: "fail"},
+	{name: "200 with ready as a string", status: "200", setBody: true, body: `{"status":"healthy","ready":"true"}`, wantStatus: "fail"},
+	{name: "200 without a status", status: "200", omitStatus: true, wantStatus: "fail", wantError: "status missing"},
+	{name: "200 with a ready answer that is not valid UTF-8", status: "200", setBody: true, body: "{\"status\":\"healthy\",\"ready\":true,\"service\":\"exec" + string([]byte{0xff}) + "\"}", wantStatus: "fail", wantError: "not valid UTF-8"},
+	{name: "200 with a ready answer cut off by curl", status: "200", cutOff: true, wantStatus: "fail", wantError: "curl: (18)"},
+}
+
+func healthProbeCaseEnv(tc healthProbeStatusCase) []string {
+	env := []string{"FAKE_CURL_HEALTH_STATUS=" + tc.status}
+	if tc.setBody {
+		env = append(env, "FAKE_CURL_HEALTH_BODY="+tc.body)
+	}
+	if tc.omitStatus {
+		env = append(env, "FAKE_CURL_HEALTH_OMIT_STATUS=1")
+	}
+	if tc.cutOff {
+		env = append(env, "FAKE_CURL_HEALTH_CUT_OFF=1")
+	}
+	return env
+}
+
+func checkHealthProbeStatusCase(t *testing.T, tc healthProbeStatusCase, output []byte, err error) {
+	t.Helper()
+	payload := healthProbeResult(t, output)
+	if got := payload["status"]; got != tc.wantStatus {
+		t.Fatalf("probe status %v, want %q (err %v)\n%s", got, tc.wantStatus, err, output)
+	}
+	if tc.wantError != "" {
+		if err == nil {
+			t.Fatalf("status %s was accepted\n%s", tc.status, output)
+		}
+		if got := fmt.Sprint(payload["error"]); !strings.Contains(got, tc.wantError) {
+			t.Fatalf("probe error %q does not name %q\n%s", got, tc.wantError, output)
+		}
+	} else if tc.wantStatus == "pass" && err != nil {
+		t.Fatalf("ready answer was refused: %v\n%s", err, output)
 	}
 }

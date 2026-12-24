@@ -33,9 +33,10 @@ concurrency:
 
 jobs:
   # Checks that the commit under test is the pull request's own files on
-  # trunk_dev, builds and vets the module, proves that the test gate does
-  # what it says, and runs the tests that need root. The tests themselves run
-  # in the jobs of "shard", side by side with this one.
+  # trunk_dev, builds and vets the module, checks the list of go-macos.yml,
+  # proves that the test gate does what it says, and runs the tests that need
+  # root. The tests themselves run in the jobs of "shard", side by side with
+  # this one.
   check:
     name: build, vet and check the test gate
     runs-on: ubuntu-24.04
@@ -43,8 +44,10 @@ jobs:
     # 5.2, the tests as root 1.3 and the other steps 1.9 (run 48813257628, of
     # the 17 runs of this workflow of 2026-12-11 that ran in shards and
     # passed, 48689365268 to 48813257628), 12.6 on a runner 50 percent
-    # slower. The test binary of the tests as root has a time limit of 10
-    # minutes. 30 leaves room.
+    # slower. The builds without cgo, the check of what uses cgo and the
+    # check of the macOS list came later and add about a minute. The test
+    # binary of the tests as root has a time limit of 10 minutes. 30 leaves
+    # room.
     timeout-minutes: 30
     env:
       # Use exactly the toolchain installed from go.mod and the committed
@@ -105,6 +108,65 @@ jobs:
       - name: Build
         run: go build ./...
 
+      # The step above, the step "Vet" and the tests run with cgo on, the
+      # default where a C compiler is installed. Every release build has it
+      # off (CGO_ENABLED=0): the Remote Alpha builds for linux/amd64, and the
+      # generated Dockerfile for linux/amd64 or linux/arm64. These two steps
+      # build the module that way.
+      - name: Build for linux/amd64 without cgo
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
+
+      - name: Build for linux/arm64 without cgo
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...
+
+      # Those builds do not see every package that needs cgo. With cgo off,
+      # "./..." leaves out a package whose files all need it, and a package
+      # may come with a second set of files for that case that builds and
+      # then fails when it runs, as the SQLite driver mattn/go-sqlite3 and the
+      # standard library's own package plugin do. So this step fails when any
+      # package of the module, or any that one of them imports outside a test,
+      # has a file that uses cgo on linux/amd64 or linux/arm64 and is not one
+      # of three packages of the standard library: net and os/user have a
+      # second version that works without cgo, and a build without cgo does
+      # not need runtime/cgo. A file for builds without cgo may import what no
+      # other file does, so the step takes the packages of the build with cgo
+      # and then those of the build without it. Either way it asks which files
+      # a package has with cgo on, because with cgo off none counts as using
+      # it. "-e" is for a package that has no file at all with cgo on.
+      - name: Only net, os/user and runtime/cgo use cgo
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            for cgo in 1 0; do
+              packages="$(CGO_ENABLED="$cgo" GOOS=linux GOARCH="$arch" go list -deps ./...)"
+              found="$(CGO_ENABLED=1 GOOS=linux GOARCH="$arch" go list -e -f '{{if and .CgoFiles (not (eq .ImportPath "net" "os/user" "runtime/cgo"))}}{{.ImportPath}}{{end}}' $packages)"
+              if [ -n "$found" ]; then
+                printf '%s\n' "$found"
+                echo "::error::the packages above use cgo on linux/$arch and are not on the list of this step; every release build has cgo off"
+                exit 1
+              fi
+            done
+          done
+
+      # "./..." also leaves out, without a word, a package whose files all
+      # have a build constraint that the build does not meet, such as a
+      # command for amd64 alone. The builds without cgo then pass, and the
+      # release build of that command fails. So this step fails when either of
+      # them has other packages than the build with cgo on linux/amd64, which
+      # is the one that this workflow vets and tests.
+      - name: The builds without cgo have the packages that are tested
+        run: |
+          set -euo pipefail
+          tested="$(CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go list ./...)"
+          for arch in amd64 arm64; do
+            released="$(CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go list ./...)"
+            if [ "$released" != "$tested" ]; then
+              diff <(printf '%s\n' "$tested") <(printf '%s\n' "$released") || true
+              echo "::error::the build for linux/$arch without cgo does not have the packages of the build that is tested; above, < marks a package that only the tested build has and > one that only the build without cgo has"
+              exit 1
+            fi
+          done
+
       - name: Vet
         run: go vet ./...
 
@@ -127,6 +189,15 @@ jobs:
             echo "gofmt would change the files above; run gofmt -w on them."
             exit 1
           fi
+
+      # The list of the tests that cannot pass, or that skip themselves, on
+      # the macOS runner of go-macos.yml. The gate checks it there, before it
+      # runs a test, but macOS runners are few, and a draft pull request gets
+      # none. This step checks here that every line names a test of a package
+      # that go-macos.yml tests, as those packages build on macOS. It runs no
+      # test. go_test_gate.py describes the mode check-list.
+      - name: Check the list of the macOS test gate
+        run: GOOS=darwin GOARCH=arm64 python3 -I -B .github/ci/go_test_gate.py check-list .github/ci/environment-only-tests-macos.txt ./scripts/...
 
       # Proves on throwaway modules that the gate's shards, the check of
       # their records and the step below do what they say. It also holds this
@@ -290,20 +361,26 @@ jobs:
       # serves it.
       # ECR Public takes one pull a second from a client that has not signed
       # in, and refused the second pull of a shard with "toomanyrequests:
-      # Rate exceeded", so a pull that fails waits and tries again, five
-      # tries in all.
+      # Rate exceeded". Since at least 2026-12-18 (job 154807365951) it also
+      # refuses every pull on some runners with "toomanyrequests: Data limit
+      # exceeded". So each try asks mirror.gcr.io/library next, Google's cache
+      # of Docker Hub images, by the same digest. Google does not promise to
+      # keep an image there, so it comes second. When both fail, the pull
+      # waits and tries again, five tries in all.
       - name: Pull test images by digest
         run: |
           set -euo pipefail
           pull() {
-            local image="public.ecr.aws/docker/library/$1@$2" delay
+            local delay registry
             for delay in 3 6 12 24 0; do
-              if docker pull --quiet "$image"; then
-                docker tag "$image" "$1:$3"
-                return 0
-              fi
+              for registry in public.ecr.aws/docker/library mirror.gcr.io/library; do
+                if docker pull --quiet "$registry/$1@$2"; then
+                  docker tag "$registry/$1@$2" "$1:$3"
+                  return 0
+                fi
+              done
               if [ "$delay" -eq 0 ]; then
-                echo "::error::could not pull $image in five tries" >&2
+                echo "::error::could not pull $1@$2 from either registry in five tries" >&2
                 return 1
               fi
               sleep "$delay"
