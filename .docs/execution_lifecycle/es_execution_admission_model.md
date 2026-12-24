@@ -678,7 +678,9 @@ ES does not own:
 
 The run-root claim is host-local descriptor custody, not a new lifecycle
 object. It has no marker, reopening/adoption state, cleanup eligibility, or
-automatic whole-root reclamation. Every exclusively created root is retained,
+automatic whole-root reclamation. Only the private keyed handoff takes a root
+over: it completes the one that a stopped attempt at the same run left
+([Operational Handoff](reliable_submit_operational_handoff.md) section 5). Every exclusively created root is retained,
 including partial, failed, ambiguous, accepted, terminal, and result-publication
 outcomes. Dependency and material acquisition before freeze is explicitly bounded: 256 KiB dependency
 JSON, 32 MiB primary payload, 8/32 MiB compressed mounts, 16/64 MiB complete
@@ -969,11 +971,14 @@ method-value, and extra-callsite forms.
 
 ### 7.3 Exact custody claim and materialization inventories
 
-`es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot` is the
-sole constructor on a production path that returns `*stagingCustody`, and
+`es/admission/staging_custody.go:claimRunRoot` is the sole constructor of a
+`*stagingCustody`. `claimStagingCustodyFromQualifiedRoot` calls it for a new,
+unlocked run root and is the only entry of the ordinary path;
 `es/admission/submit.go:Service.Submit` is its sole production caller. Submit
 transfers the staging descriptor from the qualified execution-root pair into
-that constructor. The path-taking `claimStagingCustody` wrapper is test-only
+it. The other caller of the constructor is the private keyed handoff (section
+7.4), which locks the run root and may take over the one that a stopped
+attempt at the same run left. The path-taking `claimStagingCustody` wrapper is test-only
 and has no production caller. The retained
 `probeStagingCustodyCapabilities` helper is also unwired; startup instead calls
 `qualifiedExecutionRoots.probeCapabilities`, which probes the already
@@ -1143,7 +1148,8 @@ and typed provider boundary. `Service.composeOperationalOriginal` is one direct
 resolver caller. `verifyOperationalOriginal` directly reconstructs the plan,
 material and host context from the retained original. `Service.advanceOperational`
 directly projects the run and materializes its inputs on a held stage, and
-`operationalDomain.createOperationalStage` directly claims that stage.
+`operationalDomain.claimOperationalStage` directly claims that stage, new or
+left by a stopped attempt at the same run.
 Before the claim, `operationalProvider.fits` directly projects the run once
 more, with a stage, a job name and a correlation value of the lengths every
 run has, only to measure Job0 and the POST body; it sends nothing. The stage measurement
@@ -1161,7 +1167,9 @@ prove multi-process ownership, root-pair coupling would create hidden lifecycle
 authority, and poison/lease persistence conflicts with per-operation
 descriptor custody and the documented retention rule.
 
-Production source inventories therefore reject `unix.Flock`, any unreviewed
+Production source inventories therefore reject every `unix.Flock` but the one
+reviewed call in `claimRunRoot`, which locks a single keyed run root for one
+attempt and couples no roots, any unreviewed
 package-level mutable map or synchronization object, any map beside a
 synchronization field, and the exact normalized token set
 `.execution-substrate-namespace-lease-v1`, `namespacelease`,
