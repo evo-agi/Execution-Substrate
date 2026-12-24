@@ -913,11 +913,15 @@ func byPathOwnershipChangeLines(source string) []string {
 // mode itself. remote_alpha_upgrade_ags.sh and remote_alpha_host_updates.sh
 // carry the same check word for word, and their two lines are the same two
 // refusals.
+//
+// client_failures.sh's line is the text of a refusal too: it tells the caller
+// to run chmod go-w on their own folder.
 var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/01_bringup.sh":                                           1,
 	"scripts/70_linux_setup.sh":                                       11,
 	"scripts/72_supported_local_setup.sh":                             7,
 	"scripts/73_supported_local_proof.sh":                             1,
+	"scripts/internal/client_failures.sh":                             1,
 	"scripts/internal/control_plane.sh":                               4,
 	"scripts/internal/nomad_acl.sh":                                   1,
 	"scripts/internal/remote_alpha_deploy_es_binaries.sh":             14,
