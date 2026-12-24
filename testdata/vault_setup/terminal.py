@@ -70,14 +70,15 @@ def add_group_member(module):
 
 
 def cut_off(module):
-    """CUT_OFF_AFTER=FUNCTION kills the tool, as a loss of power does, when
-    this function of it has returned."""
-    name = os.environ.get("CUT_OFF_AFTER")
+    """CUT_OFF="before FUNCTION" or "after FUNCTION" kills the tool, as a loss
+    of power does, when this function of it is called or has returned."""
+    when, _, name = os.environ.get("CUT_OFF", "").partition(" ")
     if name:
         work = getattr(module, name)
 
         def last(*arguments):
-            work(*arguments)
+            if when == "after":
+                work(*arguments)
             os.kill(os.getpid(), signal.SIGKILL)
 
         setattr(module, name, last)
