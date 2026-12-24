@@ -1466,12 +1466,24 @@ statement is written for signing, when it is installed and when ES starts:
   and the decision record name rules by it.
 - Each rule names its actions, with `==` or a list. A rule for every action
   would also permit an effect that a later ES asks about.
-- Each rule fits the schema above under Cedar's strict validation, so a
-  misspelled fact is refused before anyone relies on it.
+- Each rule fits the schema above under Cedar's strict validation.
+- Each name in a rule is one that ES gives: each fact of `context` is one of an
+  action the rule names, each fact of a package is in the schema, each type is
+  that of what it is asked about, and each action is one the rule names. Cedar
+  alone answers a question about any other name with a no and says nothing. So
+  `unless { context has timeout && context.timeout > 3600 }` would permit a run of
+  any length, because the fact is `timeout_seconds`. ES refuses that rule.
+- A caller is compared only with callers, a package with packages, an action with
+  actions and a value with values. `context` is used one fact at a time. Tags,
+  record values and `isEmpty()` are refused: no fact here needs them.
 - The rules are plain ASCII text, so that what the owner reads is what Cedar
-  reads. A character outside it is written as a Cedar escape, such as `\u{e9}`.
+  reads. A character outside it is written as a Cedar escape, such as `\u{e9}`. A
+  comment starts with `//` on each of its lines. Cedar has no `/* */`.
 - There are at most 256 rules, and at most 128 KiB of text. A policy without a
   rule is valid and permits nothing.
+
+ES cannot see a mistake in a value, such as a misspelled publisher, nor that a
+condition says something else than the owner meant.
 
 ### How ES decides
 
@@ -1569,9 +1581,12 @@ A policy is one JSON document, with these fields in this order:
   verifies them all again from revision 1 and takes the newest.
 - The database also has a floor: the highest revision this installation has had,
   with its digest. ES does not start under an older one, so putting an old policy
-  back needs a new revision that the owner signs. After a restore of the
-  database, the owner's own record gives the floor (`es state restore
-  -policy-floor`).
+  back needs a new revision that the owner signs.
+- After a restore of the database, the owner's own record gives the floor: the
+  number and the digest of the newest revision (`es state restore -policy-floor
+  -policy-digest`). The number alone would not do. In an older copy, a key that a
+  later revision took out still counts, and could sign another revision with that
+  number. ES takes the revision at the floor only with the floor's digest.
 - A running ES keeps the revision it started with. A new one is in force from the
   next start.
 - ES writes the revision, its digest and the owner keys to its log when it
@@ -1602,9 +1617,9 @@ which rule failed. The rule that failed, and why, is in ES's log.
 
 - The signatures protect the rules from everyone who does not hold the owner's
   keys, except where ES itself is changed. The user ES runs as, and root, can
-  replace the ES program or the whole database with one of another owner. The
-  digest of the policy in ES's log and in the decision record, compared with the
-  owner's own record, shows that.
+  replace the ES program, or the whole database with one of another owner or with
+  an older copy of its own. The digest of the policy in ES's log and in the
+  decision record, compared with the owner's own record, shows that.
 - The rules are as good as the facts. `publisher` is what AGS signed about who
   published, and `signer_key_id` is AGS's key.
 - `cpu` is in MHz, as Nomad counts it.

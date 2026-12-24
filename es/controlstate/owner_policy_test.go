@@ -203,9 +203,9 @@ CREATE VIEW es_owner_policy AS SELECT revision, document, CASE revision WHEN 2 T
 	}
 }
 
-// Restore raises the policy floor to the value proven outside the restored
-// state. The revisions are then added again up to it, and the floor stands
-// still until they pass it.
+// Restore raises the policy floor to the revision proven outside the restored
+// state, with its digest. The revisions are then added again up to it, and the
+// floor stands still until they pass it.
 func TestRestoreSetsTheOwnerPolicyFloor(t *testing.T) {
 	ctx := context.Background()
 	dir := newFolder(t)
@@ -216,24 +216,50 @@ func TestRestoreSetsTheOwnerPolicyFloor(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := Restore(ctx, dir, 0, -1); err == nil {
-		t.Fatal("restore accepted a negative policy floor")
-	}
+	first, _ := policyRevision(1)
+	digestOfFirst := ownerpolicy.Digest(first.Document)
 	held := Floor{Value: 2, Digest: [32]byte{2}, DigestKnown: true, Revision: 3, Epoch: 1}
+	refusedRestore := func(floor int64, digest [32]byte, want string) {
+		t.Helper()
+		if _, _, _, err := Restore(ctx, dir, 9, floor, digest); err == nil || err.Error() != want {
+			t.Fatalf("restore to %d with the digest %x: %v, want %s", floor, digest, err, want)
+		}
+		store := openAt(t, dir)
+		defer store.Close()
+		if floor := policyFloorOf(t, store); floor != held {
+			t.Fatalf("a refused restore moved the policy floor from %+v to %+v", held, floor)
+		}
+		if floor := floorOf(t, store); floor.Value != 0 {
+			t.Fatalf("a refused restore moved the trust floor to %+v", floor)
+		}
+	}
+	const both = "the floor of the owner policy must be a revision with its digest, or neither"
+	refusedRestore(-1, [32]byte{1}, both)
+	refusedRestore(-1, [32]byte{}, both)
+	refusedRestore(0, [32]byte{1}, both)
+	refusedRestore(3, [32]byte{}, both)
+	other := [32]byte{9}
+	refusedRestore(1, other, "its revision 1 of the owner policy has the digest "+DigestText(digestOfFirst)+", not the given "+DigestText(other))
+	refusedRestore(2, other, "its revision 2 of the owner policy has the digest "+DigestText([32]byte{2})+", not the given "+DigestText(other))
 	for _, c := range []struct {
-		floor int64
-		want  Floor
+		floor  int64
+		digest [32]byte
+		want   Floor
 	}{
-		{1, Floor{Value: 2, Digest: [32]byte{2}, DigestKnown: true, Revision: 4, Epoch: 2}},
-		{2, Floor{Value: 2, Digest: [32]byte{2}, DigestKnown: true, Revision: 5, Epoch: 3}},
-		{4, Floor{Value: 4, Revision: 6, Epoch: 4}},
+		{0, [32]byte{}, Floor{Value: 2, Digest: [32]byte{2}, DigestKnown: true, Revision: 4, Epoch: 2}},
+		{1, digestOfFirst, Floor{Value: 2, Digest: [32]byte{2}, DigestKnown: true, Revision: 5, Epoch: 3}},
+		{2, [32]byte{2}, Floor{Value: 2, Digest: [32]byte{2}, DigestKnown: true, Revision: 6, Epoch: 4}},
+		{4, [32]byte{4}, Floor{Value: 4, Digest: [32]byte{4}, DigestKnown: true, Revision: 7, Epoch: 5}},
+		// The database does not have revision 3, so it cannot tell.
+		{3, other, Floor{Value: 4, Digest: [32]byte{4}, DigestKnown: true, Revision: 8, Epoch: 6}},
 	} {
-		before, after, _, err := Restore(ctx, dir, 0, c.floor)
+		before, after, _, err := Restore(ctx, dir, 0, c.floor, c.digest)
 		if err != nil || before.OwnerPolicy != held || after.OwnerPolicy != c.want {
 			t.Fatalf("restore to %d: before %+v, after %+v (%v), want %+v and %+v", c.floor, before.OwnerPolicy, after.OwnerPolicy, err, held, c.want)
 		}
 		held = c.want
 	}
+	refusedRestore(4, other, "its revision 4 of the owner policy has the digest "+DigestText([32]byte{4})+", not the given "+DigestText(other))
 	store = openAt(t, dir)
 	addPolicy(t, store, 3)
 	if floor := policyFloorOf(t, store); floor != held {
@@ -244,8 +270,24 @@ func TestRestoreSetsTheOwnerPolicyFloor(t *testing.T) {
 		t.Fatalf("the revision at the restored floor moved it to %+v", floor)
 	}
 	addPolicy(t, store, 5)
-	if floor := policyFloorOf(t, store); floor != (Floor{Value: 5, Digest: [32]byte{5}, DigestKnown: true, Revision: 7, Epoch: 4}) {
+	if floor := policyFloorOf(t, store); floor != (Floor{Value: 5, Digest: [32]byte{5}, DigestKnown: true, Revision: 9, Epoch: 6}) {
 		t.Fatalf("the revision above the restored floor left it at %+v", floor)
+	}
+}
+
+// A read of the stored revision that fails ends the restore. It never counts
+// as a revision that the database does not have.
+func TestRestoreFailsWhenAStoredRevisionCannotBeRead(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir).(*sqliteStore)
+	addPolicy(t, store, 1)
+	if _, err := store.conn.ExecContext(ctx, `ALTER TABLE es_owner_policy RENAME TO kept`); err != nil {
+		t.Fatal(err)
+	}
+	if known, _, err := store.ownerPolicyDigest(ctx, 1, Floor{Value: 2, DigestKnown: true}); known || err == nil {
+		t.Fatalf("a revision that cannot be read: known %t, %v", known, err)
 	}
 }
 

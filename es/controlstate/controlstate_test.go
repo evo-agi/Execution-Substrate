@@ -614,7 +614,7 @@ func TestOpenInitAndRestoreRefuseAFolderOrFileOfAnotherUser(t *testing.T) {
 		}
 		_, err := Open(ctx, dir)
 		refused(t, "open", err)
-		_, _, _, err = Restore(ctx, dir, 5, 0)
+		_, _, _, err = Restore(ctx, dir, 5, 0, [32]byte{})
 		refused(t, "restore", err)
 	})
 	t.Run("a file beside the database", func(t *testing.T) {
@@ -647,7 +647,7 @@ func TestOpenInitAndRestoreRefuseAFolderOrFileOfAnotherUser(t *testing.T) {
 		}
 		_, err = Open(ctx, held)
 		refused(t, "open", err)
-		_, _, _, err = Restore(ctx, held, 5, 0)
+		_, _, _, err = Restore(ctx, held, 5, 0, [32]byte{})
 		refused(t, "restore", err)
 	})
 }
@@ -711,7 +711,7 @@ func TestAReaderInAnotherProcessMakesOpenAndRestoreReportTheDatabaseHeld(t *test
 	before, _ := fileAlone(t, dir)
 	reader := startChild(t, "read", dir)
 	_, err := Open(ctx, dir)
-	_, _, _, restoreErr := Restore(ctx, dir, 9, 0)
+	_, _, _, restoreErr := Restore(ctx, dir, 9, 0, [32]byte{})
 	_, lines := reader.kill(t)
 	for name, err := range map[string]error{"open": err, "restore": restoreErr} {
 		if !errors.Is(err, ErrHeld) || errors.Is(err, ErrCommitUnknown) {
@@ -736,7 +736,7 @@ func TestASecondProcessCannotOpenAHeldDatabase(t *testing.T) {
 	if _, err := Open(ctx, dir); !errors.Is(err, ErrHeld) {
 		t.Fatalf("a second open while the first is open: %v", err)
 	}
-	if _, _, _, err := Restore(ctx, dir, 5, 0); !errors.Is(err, ErrHeld) {
+	if _, _, _, err := Restore(ctx, dir, 5, 0, [32]byte{}); !errors.Is(err, ErrHeld) {
 		t.Fatalf("a restore while ES has the database open: %v", err)
 	}
 	if err := first.Close(); err != nil {
@@ -770,7 +770,7 @@ func TestTheDatabaseRefusesWritesThatBreakItsRules(t *testing.T) {
 	}
 	// A restore moves the installation to epoch 2, so that a lower epoch is
 	// one the epoch's own CHECK allows.
-	if _, _, _, err := Restore(context.Background(), dir, 0, 0); err != nil {
+	if _, _, _, err := Restore(context.Background(), dir, 0, 0, [32]byte{}); err != nil {
 		t.Fatal(err)
 	}
 	for name, statement := range map[string]string{
@@ -912,7 +912,7 @@ func TestARestoreThatFailsIsNotReportedAsDone(t *testing.T) {
 	if err := rawExec(t, dir, `DROP TRIGGER es_installation_forward; UPDATE es_installation SET epoch = 9223372036854775807; `+forward); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := Restore(ctx, dir, 5, 5); err == nil {
+	if _, _, _, err := Restore(ctx, dir, 5, 5, [32]byte{5}); err == nil {
 		t.Fatal("a restore without a new epoch was reported as done")
 	}
 	store := openAt(t, dir)
@@ -935,7 +935,7 @@ func TestRestoreStartsANewEpochAndNeverLowersTheFloor(t *testing.T) {
 
 	// The off-host value is lower: the restored floor stays, without its
 	// digest.
-	before, after, restored, err := Restore(ctx, dir, 3, 0)
+	before, after, restored, err := Restore(ctx, dir, 3, 0, [32]byte{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -950,7 +950,7 @@ func TestRestoreStartsANewEpochAndNeverLowersTheFloor(t *testing.T) {
 	}
 
 	// The off-host value is higher: it becomes the floor.
-	_, after, restored, err = Restore(ctx, dir, 9, 0)
+	_, after, restored, err = Restore(ctx, dir, 9, 0, [32]byte{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -975,7 +975,7 @@ func TestRestoreStartsANewEpochAndNeverLowersTheFloor(t *testing.T) {
 	// The off-host value is higher than a floor that names lists: the
 	// floor takes the value and loses the lists, so the lists it named are
 	// not accepted under the new value either.
-	before, after, restored, err = Restore(ctx, dir, 20, 0)
+	before, after, restored, err = Restore(ctx, dir, 20, 0, [32]byte{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -993,10 +993,10 @@ func TestRestoreStartsANewEpochAndNeverLowersTheFloor(t *testing.T) {
 		t.Fatalf("a raise to the restored value with the old lists: %v", err)
 	}
 
-	if _, _, _, err := Restore(ctx, newFolder(t), 0, 0); !errors.Is(err, ErrNotFound) {
+	if _, _, _, err := Restore(ctx, newFolder(t), 0, 0, [32]byte{}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("a restore of a missing database: %v", err)
 	}
-	if _, _, _, err := Restore(ctx, dir, -1, 0); err == nil {
+	if _, _, _, err := Restore(ctx, dir, -1, 0, [32]byte{}); err == nil {
 		t.Fatal("a restore accepted a negative floor")
 	}
 }
@@ -1079,7 +1079,7 @@ func TestTheDatabaseFileAloneHoldsEveryStoredFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireAbsent(t, dir, "-wal", "-shm", "-journal")
-	_, after, restored, err := Restore(ctx, dir, 45, 0)
+	_, after, restored, err := Restore(ctx, dir, 45, 0, [32]byte{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1414,7 +1414,7 @@ func TestOpenOfAFileWithNoInstallationNamesTheNextAction(t *testing.T) {
 				}
 			}
 			_, openErr := Open(ctx, dir)
-			_, _, _, restoreErr := Restore(ctx, dir, 5, 0)
+			_, _, _, restoreErr := Restore(ctx, dir, 5, 0, [32]byte{})
 			for name, err := range map[string]error{"open": openErr, "restore": restoreErr} {
 				if !errors.Is(err, ErrUnsupported) || strings.Contains(err.Error(), interruptedInitAdvice) != test.advice {
 					t.Fatalf("%s: %v (advice wanted: %t)", name, err, test.advice)
@@ -1528,7 +1528,7 @@ func TestOpenInitAndRestoreRefuseAParentOthersCanWriteOrALink(t *testing.T) {
 				want := fmt.Sprintf("%s, above the state folder, has mode %04o", open, test.mode)
 				_, openErr := Open(ctx, dir)
 				_, _, initErr := Init(ctx, fresh, 0)
-				_, _, _, restoreErr := Restore(ctx, dir, 6, 0)
+				_, _, _, restoreErr := Restore(ctx, dir, 6, 0, [32]byte{})
 				for name, err := range map[string]error{"open": openErr, "init": initErr, "restore": restoreErr} {
 					if !errors.Is(err, ErrUnsafe) || !strings.Contains(err.Error(), want) {
 						t.Fatalf("%s: %v, want ErrUnsafe naming %q", name, err, want)
@@ -1557,7 +1557,7 @@ func TestOpenInitAndRestoreRefuseAParentOthersCanWriteOrALink(t *testing.T) {
 		}
 		want := link + ", above the state folder, is a link: name the state folder by a path with no link"
 		_, openErr := Open(ctx, filepath.Join(link, "state"))
-		_, _, _, restoreErr := Restore(ctx, filepath.Join(link, "state"), 6, 0)
+		_, _, _, restoreErr := Restore(ctx, filepath.Join(link, "state"), 6, 0, [32]byte{})
 		for name, err := range map[string]error{"open": openErr, "restore": restoreErr} {
 			if !errors.Is(err, ErrUnsafe) || !strings.Contains(err.Error(), want) {
 				t.Fatalf("%s: %v, want ErrUnsafe naming %q", name, err, want)
@@ -1620,7 +1620,7 @@ func TestOpenInitAndRestoreRefuseAParentOfAnotherUser(t *testing.T) {
 		want := fmt.Sprintf("%s, above the state folder, belongs to user %d: every folder above it must belong to root or to ES's user", owned, nobody)
 		_, openErr := Open(ctx, dir)
 		_, _, initErr := Init(ctx, fresh, 0)
-		_, _, _, restoreErr := Restore(ctx, dir, 0, 0)
+		_, _, _, restoreErr := Restore(ctx, dir, 0, 0, [32]byte{})
 		for name, err := range map[string]error{"open": openErr, "init": initErr, "restore": restoreErr} {
 			if !errors.Is(err, ErrUnsafe) || !strings.Contains(err.Error(), want) {
 				t.Fatalf("%s with %s given away: %v, want ErrUnsafe naming %q", name, owned, err, want)
@@ -1660,7 +1660,7 @@ func TestInitAndRestoreRefuseAFloorWithNoSequenceAboveIt(t *testing.T) {
 	}
 	_, floor := initAt(t, dir, 5)
 	for _, value := range []int64{-1, maxTrustFloor + 1} {
-		if _, _, _, err := Restore(ctx, dir, value, 0); !outOfRange(err) {
+		if _, _, _, err := Restore(ctx, dir, value, 0, [32]byte{}); !outOfRange(err) {
 			t.Fatalf("restore at %d: %v, want only %q", value, err, want)
 		}
 	}

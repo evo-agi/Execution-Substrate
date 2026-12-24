@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -82,12 +83,13 @@ func TestStateInitAndRestoreLines(t *testing.T) {
 	}
 	for _, step := range []struct {
 		given, policy int64
+		digest        [32]byte
 		want          string
 	}{
-		{3, 2, ", epoch 1 to 2, trust floor sequence 5 (restored 5, given 3), policy floor revision 2 (restored 0, given 2); ES accepts only EGS trust under a sequence above 5: "},
-		{9, 1, ", epoch 2 to 3, trust floor sequence 9 (restored 5, given 9), policy floor revision 2 (restored 2, given 1); ES accepts only EGS trust under a sequence above 9: "},
+		{3, 2, [32]byte{2}, ", epoch 1 to 2, trust floor sequence 5 (restored 5, given 3), policy floor revision 2 (restored 0, given 2); ES accepts only EGS trust under a sequence above 5: "},
+		{9, 1, [32]byte{1}, ", epoch 2 to 3, trust floor sequence 9 (restored 5, given 9), policy floor revision 2 (restored 2, given 1); ES accepts only EGS trust under a sequence above 9: "},
 	} {
-		line, err := esapp.RestoreState(ctx, cfg, step.given, step.policy)
+		line, err := esapp.RestoreState(ctx, cfg, step.given, step.policy, step.digest)
 		if err != nil || !regexp.MustCompile(`^es state restore: installation [0-9a-f]{16}, `).MatchString(line) || !strings.Contains(line, step.want) ||
 			!strings.HasSuffix(line, "set EGS's update_revision above it and restart EGS before you start ES; "+
 				"ES starts only under revision 2 of the owner policy or a later one: es policy show says which one is installed") {
@@ -95,8 +97,10 @@ func TestStateInitAndRestoreLines(t *testing.T) {
 		}
 	}
 	for name, run := range map[string]func() (string, error){
-		"init":    func() (string, error) { return esapp.InitState(ctx, esconfig.Config{AdmissionPolicy: nil}, 0) },
-		"restore": func() (string, error) { return esapp.RestoreState(ctx, esconfig.Config{AdmissionPolicy: nil}, 0, 0) },
+		"init": func() (string, error) { return esapp.InitState(ctx, esconfig.Config{AdmissionPolicy: nil}, 0) },
+		"restore": func() (string, error) {
+			return esapp.RestoreState(ctx, esconfig.Config{AdmissionPolicy: nil}, 0, 0, [32]byte{})
+		},
 	} {
 		if _, err := run(); err == nil || !strings.Contains(err.Error(), "state.dir is not set in the config") {
 			t.Fatalf("%s without state.dir: %v", name, err)
@@ -171,7 +175,7 @@ func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
 		return floor
 	}
 	usage := "usage: es state init -config <es.json> -trust-floor <n>\n" +
-		"       es state restore -config <es.json> -trust-floor <n> -policy-floor <n>\n" +
+		"       es state restore -config <es.json> -trust-floor <n> -policy-floor <n> [-policy-digest <sha256:...>]\n" +
 		"       es state decisions -config <es.json> [-after <n>]\n" +
 		"       es state trim-decisions -config <es.json> -through <n> -hash <sha256:...>\n"
 	for _, args := range [][]string{nil, {"start"}, {"init", "-config", configPath, "-trust-floor", "4", "extra"}} {
@@ -189,6 +193,16 @@ func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
 	} {
 		if code, _, stderr := run("restore", "-config", configPath, "-trust-floor", "4", "-policy-floor", text); code != 2 || stderr != "es state restore: "+want+"\n" {
 			t.Fatalf("restore with -policy-floor %q: exit %d, %q", text, code, stderr)
+		}
+	}
+	digest := "sha256:" + strings.Repeat("ab", 32)
+	for _, c := range []struct{ floor, digest, want string }{
+		{"3", "", "-policy-digest is required: give the digest of revision 3 of the owner policy, the SHA-256 of its policy file, from your record"},
+		{"3", digest[7:], fmt.Sprintf("-policy-digest: %q is not a digest written as sha256: and 64 lowercase hexadecimal digits", digest[7:])},
+		{"0", digest, "-policy-digest is the digest of a revision, and -policy-floor 0 says that there was none: leave it out, or give the number of that revision"},
+	} {
+		if code, _, stderr := run("restore", "-config", configPath, "-trust-floor", "4", "-policy-floor", c.floor, "-policy-digest", c.digest); code != 2 || stderr != "es state restore: "+c.want+"\n" {
+			t.Fatalf("restore with -policy-floor %s -policy-digest %q: exit %d, %q", c.floor, c.digest, code, stderr)
 		}
 	}
 	if code, _, stderr := run("init", "-config", filepath.Join(t.TempDir(), "missing.json"), "-trust-floor", "4"); code != 1 || !strings.Contains(stderr, "es state init: load config: ") {
@@ -234,7 +248,7 @@ func TestStateRestoreThatFailsNamesTheNextAction(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	_, err = esapp.RestoreState(ctx, esconfig.Config{State: esconfig.StateConfig{Dir: dir}, AdmissionPolicy: nil}, 5, 0)
+	_, err = esapp.RestoreState(ctx, esconfig.Config{State: esconfig.StateConfig{Dir: dir}, AdmissionPolicy: nil}, 5, 0, [32]byte{})
 	if !errors.Is(err, controlstate.ErrHeld) || !strings.HasPrefix(err.Error(), "restore the installation database in "+dir+": another process has the installation database open") ||
 		!strings.HasSuffix(err.Error(), "; fix this and run es state restore again before you start ES") {
 		t.Fatalf("es state restore while the database is held: %v", err)

@@ -388,21 +388,53 @@ func TestPolicyCommandsSayToStopES(t *testing.T) {
 	}
 }
 
+// digest is the digest of a policy file, as the owner's record holds it.
+func (h *policyHost) digest(t *testing.T, policy string) string {
+	t.Helper()
+	document, err := os.ReadFile(h.path(policy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return controlstate.DigestText(ownerpolicy.Digest(document))
+}
+
+// restore puts the installation database back as it was in copied, unless that
+// is nil, and runs es state restore with what the owner's record says.
+func (h *policyHost) restore(t *testing.T, copied []byte, revision, digest string) (code int, stdout, stderr string) {
+	t.Helper()
+	if copied != nil {
+		if err := os.WriteFile(filepath.Join(h.stateDir, controlstate.FileName), copied, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := []string{"restore", "-config", h.config, "-trust-floor", "0", "-policy-floor", revision}
+	if digest != "" {
+		args = append(args, "-policy-digest", digest)
+	}
+	var out, errOut bytes.Buffer
+	code = esapp.RunState(args, &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+func (h *policyHost) copyDatabase(t *testing.T) []byte {
+	t.Helper()
+	files, err := os.ReadDir(h.stateDir)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("state.dir holds %d files (%v), and the test copies one", len(files), err)
+	}
+	copied, err := os.ReadFile(filepath.Join(h.stateDir, controlstate.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return copied
+}
+
 // After a restore of an older copy, the owner installs the missing revisions
-// again, and the tool says when ES can start.
+// again, and the tool says when ES can start. Revisions 2 and 3 had rules that
+// this ES no longer takes. They are stored all the same, for revision 4.
 func TestARestoredHostGetsItsRevisionsBack(t *testing.T) {
 	h := newPolicyHost(t)
 	h.installFirst(t)
-	var stdout, stderr bytes.Buffer
-	if code := esapp.RunState([]string{"restore", "-config", h.config, "-trust-floor", "0", "-policy-floor", "3"}, &stdout, &stderr); code != 0 {
-		t.Fatal(stderr.String())
-	}
-	h.requireNewest(t, "policy-1", 1, 3)
-	if _, _, text := runPolicy("show", "-config", h.config); !strings.HasSuffix(text, "; the newest one installed; ES starts only under revision 3 or a later one: install the missing ones\n") {
-		t.Fatalf("es policy show: %q", text)
-	}
-	// Revision 2 had rules that this ES no longer takes. ES never decides by
-	// it, so it is stored for the revisions after it.
 	document, err := os.ReadFile(h.path("policy-1"))
 	if err != nil {
 		t.Fatal(err)
@@ -411,23 +443,83 @@ func TestARestoredHostGetsItsRevisionsBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old.Revision, old.Previous, old.Rules = 2, controlstate.DigestText(ownerpolicy.Digest(document)), "retired syntax"
+	old.Revision, old.Previous, old.Rules = 2, h.digest(t, "policy-1"), "retired syntax"
 	h.write(t, "policy-2", string(ownerpolicytest.Encode(t, old)))
+	old.Revision, old.Previous = 3, h.digest(t, "policy-2")
+	h.write(t, "policy-3", string(ownerpolicytest.Encode(t, old)))
+	if code, _, stderr := h.restore(t, nil, "3", h.digest(t, "policy-3")); code != 0 {
+		t.Fatal(stderr)
+	}
+	h.requireNewest(t, "policy-1", 1, 3)
+	if _, _, text := runPolicy("show", "-config", h.config); !strings.HasSuffix(text, "; the newest one installed; ES starts only under revision 3 or a later one: install the missing ones\n") {
+		t.Fatalf("es policy show: %q", text)
+	}
 	code, line, text := h.install("policy-2", h.sign(t, "policy-2", "desk:everyday")...)
 	if code != 0 || !strings.Contains(line, "; ES starts only under revision 3 or a later one: install revision 3 next; ") {
 		t.Fatalf("install revision 2: exit %d, %q %q", code, line, text)
 	}
-	// ES would start under revision 3, so it has to have rules that ES takes.
-	old.Revision, old.Previous = 3, controlstate.DigestText(ownerpolicy.Digest(ownerpolicytest.Encode(t, old)))
-	h.write(t, "unusable", string(ownerpolicytest.Encode(t, old)))
-	if code, _, text := h.install("unusable", h.sign(t, "unusable", "desk:everyday")...); code != 1 || !strings.Contains(text, "revision 3 of the owner policy: the rules are not Cedar") {
-		t.Fatalf("install rules for revision 3 that ES does not take: exit %d, %q", code, text)
-	}
-	h.draft(t, "policy-3", "-after", h.path("policy-2"), "-rules", h.path("narrow"))
-	if code, line, text := h.install("policy-3", h.sign(t, "policy-3", "desk:everyday")...); code != 0 || !strings.Contains(line, "; start ES to put it in force; ") {
+	code, line, text = h.install("policy-3", h.sign(t, "policy-3", "desk:everyday")...)
+	if code != 0 || !strings.Contains(line, "; this ES does not start under it (revision 3 of the owner policy: the rules are not Cedar: ") || !strings.Contains(line, "): install a revision 4 that it takes; ") {
 		t.Fatalf("install revision 3: exit %d, %q %q", code, line, text)
 	}
-	h.requireNewest(t, "policy-3", 3, 3)
+	// Revision 4 is new, so it has to have rules that ES takes.
+	old.Revision, old.Previous = 4, h.digest(t, "policy-3")
+	h.write(t, "unusable", string(ownerpolicytest.Encode(t, old)))
+	if code, _, text := h.install("unusable", h.sign(t, "unusable", "desk:everyday")...); code != 1 || !strings.Contains(text, "revision 4 of the owner policy: the rules are not Cedar") {
+		t.Fatalf("install rules for revision 4 that ES does not take: exit %d, %q", code, text)
+	}
+	h.draft(t, "policy-4", "-after", h.path("policy-3"), "-rules", h.path("narrow"))
+	if code, line, text := h.install("policy-4", h.sign(t, "policy-4", "desk:everyday")...); code != 0 || !strings.Contains(line, "; start ES to put it in force; ") {
+		t.Fatalf("install revision 4: exit %d, %q %q", code, line, text)
+	}
+	h.requireNewest(t, "policy-4", 4, 4)
+}
+
+// F2 of red-team 01 of ES #281. The key desk was stolen, and revision 2 took it
+// out. In a copy of the database from before that, desk still counts, so its
+// signature under another revision 2 is good. The digest from the owner's
+// record is what refuses that one.
+func TestAfterARestoreAKeyThatWasTakenOutBringsNothingIn(t *testing.T) {
+	h := newPolicyHost(t)
+	h.installFirst(t)
+	before := h.copyDatabase(t)
+	h.draft(t, "policy-2", append([]string{"-after", h.path("policy-1")}, h.ownerKeys("bag", "safe", "later")...)...)
+	signed := h.sign(t, "policy-2", "bag:everyday", "safe:spare", "later:new")
+	if code, _, stderr := h.install("policy-2", signed...); code != 0 {
+		t.Fatalf("install revision 2: %s", stderr)
+	}
+	h.draft(t, "stolen-3", "-after", h.path("policy-2"), "-rules", h.path("narrow"))
+	if code, _, stderr := h.install("stolen-3", h.sign(t, "stolen-3", "desk:everyday")...); code != 1 || !strings.Contains(stderr, "of none of the keys that may sign revision 3 in that role") {
+		t.Fatalf("a key that revision 2 took out: exit %d, %q", code, stderr)
+	}
+
+	// A copy that is not what the record says is not restored.
+	h.draft(t, "stolen-2", "-after", h.path("policy-1"), "-rules", h.path("narrow"))
+	for _, c := range []struct{ revision, digest, held string }{
+		{"2", h.digest(t, "stolen-2"), h.digest(t, "policy-2")},
+		{"1", h.digest(t, "stolen-2"), h.digest(t, "policy-1")},
+	} {
+		want := "es state restore: restore the installation database in " + h.stateDir + ": its revision " + c.revision + " of the owner policy has the digest " + c.held + ", not the given " + c.digest +
+			"; fix this and run es state restore again before you start ES\n"
+		if code, stdout, stderr := h.restore(t, nil, c.revision, c.digest); code != 1 || stdout != "" || stderr != want {
+			t.Fatalf("restore a database with another revision %s: exit %d, %q %q, want %q", c.revision, code, stdout, stderr, want)
+		}
+	}
+	h.requireNewest(t, "policy-2", 2, 2)
+
+	if code, _, stderr := h.restore(t, before, "2", h.digest(t, "policy-2")); code != 0 {
+		t.Fatal(stderr)
+	}
+	want := "es policy install: this revision 2 has the digest " + h.digest(t, "stolen-2") + ", and es state restore was given " + h.digest(t, "policy-2") +
+		" for it: install the file from your record that has that digest\n"
+	if code, stdout, stderr := h.install("stolen-2", h.sign(t, "stolen-2", "desk:everyday")...); code != 1 || stdout != "" || stderr != want {
+		t.Fatalf("another revision 2 after the restore: exit %d, %q %q, want %q", code, stdout, stderr, want)
+	}
+	h.requireNewest(t, "policy-1", 1, 2)
+	if code, line, stderr := h.install("policy-2", signed...); code != 0 || !strings.Contains(line, "; start ES to put it in force; ") {
+		t.Fatalf("the owner's revision 2 after the restore: exit %d, %q %q", code, line, stderr)
+	}
+	h.requireNewest(t, "policy-2", 2, 2)
 }
 
 // failingDatabase is an installation database whose disk fails.

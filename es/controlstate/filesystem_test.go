@@ -149,7 +149,7 @@ func TestTheInstallationDatabaseIsRefusedOffALocalFileSystem(t *testing.T) {
 			if store, err := Open(ctx, dir); store != nil || !errors.Is(err, ErrUnsafe) || err.Error() != want {
 				t.Fatalf("open: %v, want %q", err, want)
 			}
-			if _, _, _, err := Restore(ctx, dir, 9, 0); !errors.Is(err, ErrUnsafe) || err.Error() != want {
+			if _, _, _, err := Restore(ctx, dir, 9, 0, [32]byte{}); !errors.Is(err, ErrUnsafe) || err.Error() != want {
 				t.Fatalf("restore: %v, want %q", err, want)
 			}
 			statFileSystem = fileSystemOf

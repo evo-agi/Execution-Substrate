@@ -48,13 +48,13 @@ func InitState(ctx context.Context, cfg config.Config, trustFloor int64) (string
 }
 
 // RestoreState applies the restore rule to the installation database in
-// cfg's state.dir, with trustFloor and policyFloor as the values proven off
-// the host, and returns the line `es state restore` prints.
-func RestoreState(ctx context.Context, cfg config.Config, trustFloor, policyFloor int64) (string, error) {
+// cfg's state.dir, with trustFloor, policyFloor and policyDigest as the values
+// proven off the host, and returns the line `es state restore` prints.
+func RestoreState(ctx context.Context, cfg config.Config, trustFloor, policyFloor int64, policyDigest [32]byte) (string, error) {
 	if cfg.State.Dir == "" {
 		return "", errors.New("state.dir is not set in the config: set it to the folder of the restored installation database")
 	}
-	before, after, installation, err := controlstate.Restore(ctx, cfg.State.Dir, trustFloor, policyFloor)
+	before, after, installation, err := controlstate.Restore(ctx, cfg.State.Dir, trustFloor, policyFloor, policyDigest)
 	if err != nil {
 		return "", fmt.Errorf("restore the installation database in %s: %w; fix this and run es state restore again before you start ES", cfg.State.Dir, err)
 	}
@@ -72,6 +72,25 @@ func parsePolicyFloor(text string) (int64, error) {
 		return 0, errors.New("-policy-floor is required: give the highest revision of the owner policy ever installed for this installation, from your record kept off it, or 0 if there was none")
 	}
 	return parseNumber("-policy-floor", text, 0, "a revision")
+}
+
+// parsePolicyDigest reads the value of `es state restore`'s -policy-digest: the
+// digest of revision floor, and nothing when no policy was ever installed.
+func parsePolicyDigest(text string, floor int64) ([32]byte, error) {
+	if floor == 0 && text == "" {
+		return [32]byte{}, nil
+	}
+	if floor == 0 {
+		return [32]byte{}, errors.New("-policy-digest is the digest of a revision, and -policy-floor 0 says that there was none: leave it out, or give the number of that revision")
+	}
+	if text == "" {
+		return [32]byte{}, fmt.Errorf("-policy-digest is required: give the digest of revision %d of the owner policy, the SHA-256 of its policy file, from your record", floor)
+	}
+	digest, err := controlstate.ParseDigest(text)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("-policy-digest: %v", err)
+	}
+	return digest, nil
 }
 
 // PrintDecisions writes each entry of the record of admission decisions with
@@ -147,7 +166,7 @@ func TrimDecisions(ctx context.Context, cfg config.Config, through int64, hash [
 
 // stateUsage is how `es state` is called.
 const stateUsage = `usage: es state init -config <es.json> -trust-floor <n>
-       es state restore -config <es.json> -trust-floor <n> -policy-floor <n>
+       es state restore -config <es.json> -trust-floor <n> -policy-floor <n> [-policy-digest <sha256:...>]
        es state decisions -config <es.json> [-after <n>]
        es state trim-decisions -config <es.json> -through <n> -hash <sha256:...>`
 
@@ -171,6 +190,7 @@ func initCommand(flags *flag.FlagSet) func() (stateWork, error) {
 func restoreCommand(flags *flag.FlagSet) func() (stateWork, error) {
 	trustText := trustFloorFlag(flags)
 	policyText := flags.String("policy-floor", "", "the highest revision of the owner policy ever installed for this installation, from a record kept off it; 0 if there was none")
+	digestText := flags.String("policy-digest", "", "the digest of that revision, sha256: and 64 hexadecimal digits, from the same record; left out when there was none")
 	return func() (stateWork, error) {
 		trustFloor, err := ParseTrustFloor(*trustText)
 		if err != nil {
@@ -180,8 +200,12 @@ func restoreCommand(flags *flag.FlagSet) func() (stateWork, error) {
 		if err != nil {
 			return nil, err
 		}
+		policyDigest, err := parsePolicyDigest(*digestText, policyFloor)
+		if err != nil {
+			return nil, err
+		}
 		return printLine(func(ctx context.Context, cfg config.Config) (string, error) {
-			return RestoreState(ctx, cfg, trustFloor, policyFloor)
+			return RestoreState(ctx, cfg, trustFloor, policyFloor, policyDigest)
 		}), nil
 	}
 }

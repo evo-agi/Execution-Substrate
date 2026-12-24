@@ -3,6 +3,7 @@ package controlstate
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"execution-substrate/es/ownerpolicy"
@@ -65,6 +66,7 @@ const (
 	listOwnerPolicySQL  = `SELECT revision, document, signatures FROM es_owner_policy ORDER BY revision`
 	raiseOwnerPolicySQL = `UPDATE es_floor SET value = ?, digest = ?, revision = revision + 1,
     epoch = (SELECT epoch FROM es_installation) WHERE name = 'owner_policy_revision' AND value < ?`
+	ownerPolicyDocumentSQL = `SELECT document FROM es_owner_policy WHERE revision = ?`
 )
 
 func (s *sqliteStore) AddOwnerPolicy(ctx context.Context, next OwnerPolicyRevision, digest [32]byte) error {
@@ -110,4 +112,22 @@ func (s *sqliteStore) OwnerPolicyRevisions(ctx context.Context, visit func(Owner
 		}
 	}
 	return mapError(rows.Err())
+}
+
+// ownerPolicyDigest returns the digest by which the database knows a revision:
+// the one its floor names, or that of the stored document. known is false for
+// one it does not have.
+func (s *sqliteStore) ownerPolicyDigest(ctx context.Context, revision int64, floor Floor) (known bool, digest [32]byte, err error) {
+	if revision == floor.Value && floor.DigestKnown {
+		return true, floor.Digest, nil
+	}
+	var document []byte
+	err = s.conn.QueryRowContext(ctx, ownerPolicyDocumentSQL, revision).Scan(&document)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, digest, nil
+	}
+	if err != nil {
+		return false, digest, mapError(err)
+	}
+	return true, ownerpolicy.Digest(document), nil
 }

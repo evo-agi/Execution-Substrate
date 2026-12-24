@@ -185,7 +185,7 @@ const (
 	restoreEpochSQL = `UPDATE es_installation SET epoch = epoch + 1 WHERE singleton = 1`
 	restoreFloorSQL = `UPDATE es_floor SET value = max(value, ?), digest = NULL, revision = revision + 1,
     epoch = (SELECT epoch FROM es_installation) WHERE name = ?`
-	restoreOwnerPolicyFloorSQL = `UPDATE es_floor SET value = max(value, ?), digest = iif(? > value, NULL, digest),
+	restoreOwnerPolicyFloorSQL = `UPDATE es_floor SET value = max(value, ?), digest = iif(? > value, ?, digest),
     revision = revision + 1, epoch = (SELECT epoch FROM es_installation) WHERE name = 'owner_policy_revision'`
 )
 
@@ -378,15 +378,20 @@ type Floors struct {
 // and sets each floor to the higher of its stored value and the value proven
 // outside the restored state. The trust sequence floor then names no digest,
 // so that only a higher value is accepted afterwards. The floor of the owner's
-// policy keeps its digest unless it rises: the revisions above the newest one
-// stored are then missing, and ES does not start before each is added again.
-// It returns the installation, and the floors as stored before and after.
-func Restore(ctx context.Context, dir string, trustFloor, policyFloor int64) (before, after Floors, installation Installation, err error) {
+// policy names the digest of its revision, policyDigest when it rises: a
+// number alone does not name a revision, because a key that a missing revision
+// took out can still sign another one with that number. The revisions above
+// the newest one stored are then missing, and ES does not start before each is
+// added again. Restore changes nothing when the database knows revision
+// policyFloor by another digest. An installation that never had a policy has
+// the floor 0 and the zero digest. Restore returns the installation, and the
+// floors as stored before and after.
+func Restore(ctx context.Context, dir string, trustFloor, policyFloor int64, policyDigest [32]byte) (before, after Floors, installation Installation, err error) {
 	if err := checkTrustFloor(trustFloor); err != nil {
 		return Floors{}, Floors{}, Installation{}, err
 	}
-	if policyFloor < 0 {
-		return Floors{}, Floors{}, Installation{}, errors.New("the floor of the owner policy must be 0 or a revision")
+	if policyFloor < 0 || (policyFloor == 0) != (policyDigest == [32]byte{}) {
+		return Floors{}, Floors{}, Installation{}, errors.New("the floor of the owner policy must be a revision with its digest, or neither")
 	}
 	opened, err := Open(ctx, dir)
 	if err != nil {
@@ -397,6 +402,13 @@ func Restore(ctx context.Context, dir string, trustFloor, policyFloor int64) (be
 	if before, err = store.floors(ctx); err != nil {
 		return Floors{}, Floors{}, Installation{}, err
 	}
+	known, digest, err := store.ownerPolicyDigest(ctx, policyFloor, before.OwnerPolicy)
+	if err != nil {
+		return Floors{}, Floors{}, Installation{}, err
+	}
+	if known && digest != policyDigest {
+		return Floors{}, Floors{}, Installation{}, fmt.Errorf("its revision %d of the owner policy has the digest %s, not the given %s", policyFloor, DigestText(digest), DigestText(policyDigest))
+	}
 	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := execOne(ctx, tx, restoreEpochSQL); err != nil {
 			return err
@@ -404,7 +416,7 @@ func Restore(ctx context.Context, dir string, trustFloor, policyFloor int64) (be
 		if err := execOne(ctx, tx, restoreFloorSQL, trustFloor, string(FloorTrustSequence)); err != nil {
 			return err
 		}
-		return execOne(ctx, tx, restoreOwnerPolicyFloorSQL, policyFloor, policyFloor)
+		return execOne(ctx, tx, restoreOwnerPolicyFloorSQL, policyFloor, policyFloor, policyDigest[:])
 	})
 	if err != nil {
 		return Floors{}, Floors{}, Installation{}, err

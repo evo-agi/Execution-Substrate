@@ -812,16 +812,16 @@ of the installation is to join this database rather than a second store.
 - Restore rule: after the database is restored from a copy, or the host is
   rebuilt with one, or a snapshot of the host or of its VM is reverted, stop
   ES and run
-  `es state restore -config <es.json> -trust-floor <n> -policy-floor <p>`, where
-  `<n>` is the highest `publication.update_revision` from that record and `<p>`
-  the number of the newest revision of the owner policy there. It raises the
+  `es state restore -config <es.json> -trust-floor <n> -policy-floor <p>
+  -policy-digest <d>`. From that record, `<n>` is the highest
+  `publication.update_revision`, `<p>` the number of the newest revision of the
+  owner policy, and `<d>` its digest: `sha256:` and what
+  `sha256sum policy-<p>.json` prints. When there never was an owner policy, `<p>`
+  is 0 and `-policy-digest` is left out. It raises the
   installation's epoch by one and sets the trust floor to the higher of the
   restored floor and `<n>`, with no lists, so ES then accepts EGS trust only
   under a higher sequence: set `publication.update_revision` above the floor
-  that `es state restore` prints and restart EGS before you start ES. It sets the
-  owner policy's floor in the same way, and ES does not start under an older
-  revision: install the revisions that the copy does not have, from your record
-  and in order, with `es policy install`. When
+  that `es state restore` prints and restart EGS before you start ES. When
   `es state restore` fails, it names the cause on one line: fix it and run
   `es state restore` again before you start ES, which would otherwise run
   on the restored floor. The record of admission decisions goes on after the
@@ -830,6 +830,13 @@ of the installation is to join this database rather than a second store.
   with no copy, run `es state init` with `<n>` instead, and raise EGS the same
   way. That makes a new installation with a new ID, so it needs a new revision 1
   of the owner policy.
+- `es state restore` sets the owner policy's floor in the same way, with the
+  digest, and ES does not start under an older revision: install the revisions
+  that the copy does not have, in order, with `es policy install`. Take them only
+  from your record. The copy does not know which keys a later revision took out,
+  so it still accepts what a stolen one signs. ES refuses a revision `<p>` with
+  another digest than `<d>`. A wrong revision before it is only seen at the next
+  one, which then does not fit: put the same copy in place again and start over.
 - No tool lowers the floor. When `es state init` or `es state restore` was
   given too high a value, raise EGS's `publication.update_revision` above
   it, or stop ES, remove the files in `state.dir` and run `es state init`
@@ -837,9 +844,9 @@ of the installation is to join this database rather than a second store.
   stopped part-way can leave a file that ES and `es state init` both
   refuse; remove the files in `state.dir` and run `es state init` again.
   Removing them removes the owner policy and the record of admission decisions
-  too: print the record first, as below. When `-policy-floor` was too high, ES
-  does not start: put the same copy in place again and run `es state restore`
-  with the right number.
+  too: print the record first, as below. When `-policy-floor` was too high or
+  `-policy-digest` was wrong, ES does not start: put the same copy in place again
+  and run `es state restore` with the right ones.
 - Read the record of admission decisions with ES stopped, as the user ES runs
   as: `es state decisions -config <es.json> > <file>`. It writes the entries to
   standard output as they are stored, the oldest first, one JSON object on each
@@ -930,7 +937,11 @@ they also run on a machine without an ES, such as the one with the keys.
 1. On ES's host, make the installation database (`es state init`, above) and note
    the installation ID it prints. On a host that already has one,
    `es policy show -config <es.json>` prints the ID.
-2. Write the rules. `.examples/config/owner_policy.cedar` is a start.
+2. Write the rules. `.examples/config/owner_policy.cedar` is a start. ES refuses a
+   rule that names a fact it does not give, but it cannot see a wrong value, or a
+   condition that says something else than you mean. Try a rule with `unless` or
+   `!` on a run that it must refuse, with Cedar's own tools and the schema in
+   section 5D.
 3. Make revision 1 and read it, because that file is what you sign:
 
    ```bash

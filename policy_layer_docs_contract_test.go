@@ -101,10 +101,17 @@ var ownerPolicyContract = []string{
 	"- Each rule has its own `@id`, of at most 64 lowercase letters, digits, dots, dashes and underscores, starting with a letter or a digit. " +
 		"Refusals in ES's log and the decision record name rules by it.",
 	"- Each rule names its actions, with `==` or a list. A rule for every action would also permit an effect that a later ES asks about.",
-	"- Each rule fits the schema above under Cedar's strict validation, so a misspelled fact is refused before anyone relies on it.",
+	"- Each rule fits the schema above under Cedar's strict validation.",
+	"- Each name in a rule is one that ES gives: each fact of `context` is one of an action the rule names, each fact of a package is in the schema, each type is that of what it is asked about, and each action is one the rule names. " +
+		"Cedar alone answers a question about any other name with a no and says nothing. " +
+		"So `unless { context has timeout && context.timeout > 3600 }` would permit a run of any length, because the fact is `timeout_seconds`. " +
+		"ES refuses that rule.",
+	"- A caller is compared only with callers, a package with packages, an action with actions and a value with values. " +
+		"`context` is used one fact at a time. Tags, record values and `isEmpty()` are refused: no fact here needs them.",
 	"- The rules are plain ASCII text, so that what the owner reads is what Cedar reads. " +
-		"A character outside it is written as a Cedar escape, such as `\\u{e9}`.",
+		"A character outside it is written as a Cedar escape, such as `\\u{e9}`. A comment starts with `//` on each of its lines. Cedar has no `/* */`.",
 	"- There are at most 256 rules, and at most 128 KiB of text. A policy without a rule is valid and permits nothing.",
+	"ES cannot see a mistake in a value, such as a misspelled publisher, nor that a condition says something else than the owner meant.",
 	"### How ES decides",
 	"- ES evaluates the rules in its own process with the Go library `cedar-go`. It asks no other service and reads no file or clock for a decision.",
 	"- One rule that permits is enough for its question. More rules never take anything away.",
@@ -163,8 +170,10 @@ var ownerPolicyContract = []string{
 	"- ES keeps every revision with its signatures in its installation database (`.docs/system_overview/configuration.md`, ES, \"state\"). " +
 		"Each time ES starts it verifies them all again from revision 1 and takes the newest.",
 	"- The database also has a floor: the highest revision this installation has had, with its digest. " +
-		"ES does not start under an older one, so putting an old policy back needs a new revision that the owner signs. " +
-		"After a restore of the database, the owner's own record gives the floor (`es state restore -policy-floor`).",
+		"ES does not start under an older one, so putting an old policy back needs a new revision that the owner signs.",
+	"- After a restore of the database, the owner's own record gives the floor: the number and the digest of the newest revision (`es state restore -policy-floor -policy-digest`). " +
+		"The number alone would not do. In an older copy, a key that a later revision took out still counts, and could sign another revision with that number. " +
+		"ES takes the revision at the floor only with the floor's digest.",
 	"- A running ES keeps the revision it started with. A new one is in force from the next start.",
 	"- ES writes the revision, its digest and the owner keys to its log when it starts, and each decision records the revision it was made under (section 5C).",
 	"### Reliable submit",
@@ -183,7 +192,7 @@ var ownerPolicyContract = []string{
 	"The codes and messages are fixed. The caller never learns what the rules say or which rule failed. The rule that failed, and why, is in ES's log.",
 	"### Limits",
 	"- The signatures protect the rules from everyone who does not hold the owner's keys, except where ES itself is changed. " +
-		"The user ES runs as, and root, can replace the ES program or the whole database with one of another owner. " +
+		"The user ES runs as, and root, can replace the ES program, or the whole database with one of another owner or with an older copy of its own. " +
 		"The digest of the policy in ES's log and in the decision record, compared with the owner's own record, shows that.",
 	"- The rules are as good as the facts. `publisher` is what AGS signed about who published, and `signer_key_id` is AGS's key.",
 	"- `cpu` is in MHz, as Nomad counts it.",
@@ -214,7 +223,9 @@ var ownerPolicyProcedures = []string{
 	"**The first policy.** `draft` and `statement` read only the files they name, so they also run on a machine without an ES, such as the one with the keys.",
 	"1. On ES's host, make the installation database (`es state init`, above) and note the installation ID it prints. " +
 		"On a host that already has one, `es policy show -config <es.json>` prints the ID.",
-	"2. Write the rules. `.examples/config/owner_policy.cedar` is a start.",
+	"2. Write the rules. `.examples/config/owner_policy.cedar` is a start. " +
+		"ES refuses a rule that names a fact it does not give, but it cannot see a wrong value, or a condition that says something else than you mean. " +
+		"Try a rule with `unless` or `!` on a run that it must refuse, with Cedar's own tools and the schema in section 5D.",
 	"3. Make revision 1 and read it, because that file is what you sign:",
 	"```bash es policy draft -installation <id> -rules rules.cedar \\ -owner-key everyday:desk:desk.pub.pem \\ -owner-key everyday:laptop:laptop.pub.pem \\ -owner-key spare:safe:safe.pub.pem > policy-1.json ```",
 	"It prints the fingerprint of each key. Write them into your own record.",

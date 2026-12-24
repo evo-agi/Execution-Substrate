@@ -54,7 +54,7 @@ func openOwnerPolicy(ctx context.Context, database controlstate.Database, stateD
 	if err != nil {
 		return nil, fmt.Errorf("the owner policy in state.dir %s: %w: install a revision that this ES takes with es policy install", stateDir, err)
 	}
-	if newest.Revision > floor.Value || floor.DigestKnown && floor.Digest != policy.Digest {
+	if newest.Revision > floor.Value || floor.Digest != policy.Digest {
 		return nil, fmt.Errorf("%w: the owner policy in state.dir %s is revision %d with the digest %s, and its floor names revision %d with the digest %s",
 			controlstate.ErrCorrupt, stateDir, newest.Revision, controlstate.DigestText(policy.Digest), floor.Value, controlstate.DigestText(floor.Digest))
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/cedar-policy/cedar-go/types"
 	cedarast "github.com/cedar-policy/cedar-go/x/exp/ast"
 	"github.com/cedar-policy/cedar-go/x/exp/schema"
+	"github.com/cedar-policy/cedar-go/x/exp/schema/resolved"
 	"github.com/cedar-policy/cedar-go/x/exp/schema/validate"
 )
 
@@ -41,20 +42,25 @@ var (
 	ErrRuleFailed = errors.New("a rule of the owner policy failed")
 )
 
-// factsValidator checks a rule against FactsSchema with Cedar's strict rules.
-// cedar-go calls that package experimental. ES uses it to refuse a wrong rule
-// early and with a reason, and permits nothing on its word: a wrong rule that
-// it lets through fails when it is evaluated, and that refuses the run.
-var factsValidator = sync.OnceValue(func() *validate.Validator {
+// factsSchema is FactsSchema as Cedar reads it.
+var factsSchema = sync.OnceValue(func() *resolved.Schema {
 	var facts schema.Schema
 	if err := facts.UnmarshalCedar([]byte(FactsSchema)); err != nil {
 		panic(fmt.Sprintf("ownerpolicy: the schema of ES's facts: %v", err))
 	}
-	resolved, err := facts.Resolve()
+	read, err := facts.Resolve()
 	if err != nil {
 		panic(fmt.Sprintf("ownerpolicy: the schema of ES's facts: %v", err))
 	}
-	return validate.New(resolved)
+	return read
+})
+
+// factsValidator checks a rule against FactsSchema with Cedar's strict rules.
+// cedar-go calls that package experimental. ES uses it to refuse a wrong rule
+// early and with a reason, and takes no rule on its word alone: it accepts
+// names that ES never gives, which checkNames refuses.
+var factsValidator = sync.OnceValue(func() *validate.Validator {
+	return validate.New(factsSchema())
 })
 
 // Rules are the owner's Cedar rules, checked and ready to decide. They never
@@ -92,12 +98,21 @@ func LoadRules(text string) (*Rules, error) {
 		if policy.Effect() != cedar.Permit {
 			return nil, fmt.Errorf("rule %s is a forbid: ES takes only permit rules, so remove what permits it instead", id)
 		}
-		switch (*cedarast.Policy)(policy.AST()).Action.(type) {
-		case cedarast.ScopeTypeEq, cedarast.ScopeTypeInSet:
+		rule := (*cedarast.Policy)(policy.AST())
+		var actions []types.EntityUID
+		switch scope := rule.Action.(type) {
+		case cedarast.ScopeTypeEq:
+			actions = []types.EntityUID{scope.Entity}
+		case cedarast.ScopeTypeInSet:
+			actions = scope.Entities
 		default:
 			return nil, fmt.Errorf("rule %s does not name what it permits: write action == ES::Action::\"run\", or action in [...] with each action", id)
 		}
-		if err := factsValidator().Policy("", (*cedarast.Policy)(policy.AST())); err != nil {
+		err := factsValidator().Policy("", rule)
+		if err == nil {
+			err = checkNames(rule, actions)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("rule %s does not fit the facts ES gives: %s", id, strings.ReplaceAll(err.Error(), "\n", "; "))
 		}
 		if !set.Add(cedar.PolicyID(id), policy) {
@@ -110,21 +125,42 @@ func LoadRules(text string) (*Rules, error) {
 // checkRulesText takes only the characters a person sees as they are. In
 // other text, what the owner reads before signing can differ from what Cedar
 // parses: a letter that looks like another, or a mark that turns the order
-// of a line around.
+// of a line around. It also takes no comment between /* and */. cedar-go
+// skips one, and Cedar itself refuses it.
 func checkRulesText(text string) error {
 	if len(text) > MaxRulesBytes {
 		return fmt.Errorf("the rules are %d bytes long, and ES takes at most %d", len(text), MaxRulesBytes)
 	}
-	line := 1
-	for i := 0; i < len(text); i++ {
-		switch c := text[i]; {
-		case c == '\n':
-			line++
-		case c != '\t' && (c < ' ' || c > '~'):
-			return fmt.Errorf("line %d of the rules has a character that is not plain ASCII text: write it as a Cedar escape, such as \\u{e9}", line)
+	for i, line := range strings.Split(text, "\n") {
+		for _, c := range []byte(line) {
+			if c != '\t' && (c < ' ' || c > '~') {
+				return fmt.Errorf("line %d of the rules has a character that is not plain ASCII text: write it as a Cedar escape, such as \\u{e9}", i+1)
+			}
+		}
+		if opensBlockComment(line) {
+			return fmt.Errorf("line %d of the rules starts a comment with /*, which Cedar does not take: start each line of a comment with //", i+1)
 		}
 	}
 	return nil
+}
+
+// opensBlockComment says whether line has /* outside a string and outside a
+// comment. A string of Cedar ends on the line it starts on.
+func opensBlockComment(line string) bool {
+	quoted := false
+	for i := 0; i < len(line); i++ {
+		switch {
+		case quoted && line[i] == '\\':
+			i++
+		case line[i] == '"':
+			quoted = !quoted
+		case !quoted && strings.HasPrefix(line[i:], "//"):
+			return false
+		case !quoted && strings.HasPrefix(line[i:], "/*"):
+			return true
+		}
+	}
+	return false
 }
 
 // Count is how many rules there are.

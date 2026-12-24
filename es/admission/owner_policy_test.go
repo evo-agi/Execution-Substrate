@@ -518,6 +518,8 @@ func TestESStartsOnlyUnderTheNewestOwnerPolicy(t *testing.T) {
 			"the newest owner policy in state.dir " + dir + " is revision 1, and this installation has had revision 3: install the revisions after 1 again with es policy install", false},
 		"the floor names another policy": {policyDatabase{floor: func(f controlstate.Floor) controlstate.Floor { f.Digest[0] ^= 1; return f }},
 			"and its floor names revision 1 with the digest", true},
+		"the floor names no policy": {policyDatabase{floor: func(f controlstate.Floor) controlstate.Floor { f.DigestKnown, f.Digest = false, [32]byte{}; return f }},
+			"and its floor names revision 1 with the digest", true},
 		"the floor is behind": {policyDatabase{floor: func(f controlstate.Floor) controlstate.Floor { f.Value, f.DigestKnown = 0, false; return f }},
 			"and its floor names revision 0 with the digest", true},
 		"the disk does not take the floor": {policyDatabase{confirm: diskError},
@@ -528,14 +530,5 @@ func TestESStartsOnlyUnderTheNewestOwnerPolicy(t *testing.T) {
 		if err == nil || policy != nil || !strings.Contains(err.Error(), test.want) || errors.Is(err, controlstate.ErrCorrupt) != test.corrupt {
 			t.Errorf("%s: %v, want %q", name, err, test.want)
 		}
-	}
-	// A floor that names only the number, as after es state restore, is no
-	// other policy.
-	restored := policyDatabase{Database: database, floor: func(f controlstate.Floor) controlstate.Floor {
-		f.DigestKnown, f.Digest = false, [32]byte{}
-		return f
-	}}
-	if _, err := openOwnerPolicy(ctx, restored, dir); err != nil {
-		t.Errorf("a restored floor at the newest revision: %v", err)
 	}
 }

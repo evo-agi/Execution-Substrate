@@ -252,18 +252,26 @@ func installPolicy(ctx context.Context, database controlstate.Database, document
 	if err != nil {
 		return "", ownerpolicy.Document{}, err
 	}
-	// ES never decides by a revision below the floor, and an older ES may have
-	// taken rules that this one does not. A restore needs them all back.
-	if installed.Revision >= floor.Value {
-		if _, err := ownerpolicy.Load(document); err != nil {
-			return "", ownerpolicy.Document{}, err
-		}
+	digest := ownerpolicy.Digest(document)
+	// Only a restore leaves a floor above the newest revision. Until the
+	// revision that took a key out is back, that key can still sign another
+	// one with the same number. The digest from the owner's record tells them
+	// apart.
+	if installed.Revision == floor.Value && digest != floor.Digest {
+		return "", ownerpolicy.Document{}, fmt.Errorf("this revision %d has the digest %s, and es state restore was given %s for it: install the file from your record that has that digest", installed.Revision, controlstate.DigestText(digest), controlstate.DigestText(floor.Digest))
+	}
+	// An older ES may have taken rules that this one does not. A revision up to
+	// the floor is one this installation had, and a restore needs them all back
+	// before a new one can follow, so only a new one has to have rules that
+	// this ES takes.
+	_, untaken := ownerpolicy.Load(document)
+	if untaken != nil && installed.Revision > floor.Value {
+		return "", ownerpolicy.Document{}, untaken
 	}
 	stored, err := ownerpolicy.EncodeSignatures(identified)
 	if err != nil {
 		return "", ownerpolicy.Document{}, err
 	}
-	digest := ownerpolicy.Digest(document)
 	err = database.AddOwnerPolicy(ctx, controlstate.OwnerPolicyRevision{Revision: installed.Revision, Document: document, Signatures: stored}, digest)
 	if errors.Is(err, controlstate.ErrCommitUnknown) {
 		return "", ownerpolicy.Document{}, fmt.Errorf("store revision %d: %w: run es policy show to see which revision is installed", installed.Revision, err)
@@ -272,8 +280,11 @@ func installPolicy(ctx context.Context, database controlstate.Database, document
 		return "", ownerpolicy.Document{}, fmt.Errorf("store revision %d: %w; nothing was installed", installed.Revision, err)
 	}
 	next := "start ES to put it in force"
-	if installed.Revision < floor.Value {
+	switch {
+	case installed.Revision < floor.Value:
 		next = fmt.Sprintf("ES starts only under revision %d or a later one: install revision %d next", floor.Value, installed.Revision+1)
+	case untaken != nil:
+		next = fmt.Sprintf("this ES does not start under it (%v): install a revision %d that it takes", untaken, installed.Revision+1)
 	}
 	return fmt.Sprintf("es policy install: installed %s; %s; keep the policy file, its signatures and the number %d in your record off this host",
 		policySummary(document, installed), next, installed.Revision), installed, nil
