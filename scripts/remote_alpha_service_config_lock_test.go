@@ -65,12 +65,12 @@ fi
 // call without the tools' time limits fails, as they hold the lock meanwhile.
 // It also logs the arguments when REMOTE_ALPHA_TEST_CURL_ARGS_LOG_PATH is set.
 // For REMOTE_ALPHA_TEST_SILENT_URL the real curl then calls a server that
-// accepts and never answers, with a limit of 1 second in place of 30.
+// accepts and never answers, with a limit of 1 second in place of 20.
 const serviceConfigCurlTimeLimits = `if [ -n "${REMOTE_ALPHA_TEST_CURL_ARGS_LOG_PATH:-}" ]; then
   { printf '%s\n' "$@"; echo "end of call"; } >> "${REMOTE_ALPHA_TEST_CURL_ARGS_LOG_PATH}"
 fi
 case " $* " in
-  *" --connect-timeout 5 --max-time 30 "*) ;;
+  *" --connect-timeout 5 --max-time 20 "*) ;;
   *)
     echo "curl ran without its time limits: $*" >&2
     exit 96
@@ -85,12 +85,12 @@ done
 
 // serviceConfigCurlTimeoutText is curl's own text for an operation that ran
 // into its time limit.
-const serviceConfigCurlTimeoutText = "curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received"
+const serviceConfigCurlTimeoutText = "curl: (28) Operation timed out after 20001 milliseconds with 0 bytes received"
 
 // serviceConfigCurlTimeoutExit is shell for the end of a curl stand-in: for
 // REMOTE_ALPHA_TEST_CURL_TIMEOUT_URL it writes the timeout text and exits 28.
 const serviceConfigCurlTimeoutExit = `if [ -n "${REMOTE_ALPHA_TEST_CURL_TIMEOUT_URL:-}" ] && [ "$url" = "${REMOTE_ALPHA_TEST_CURL_TIMEOUT_URL}" ]; then
-  echo "curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received" >&2
+  echo "curl: (28) Operation timed out after 20001 milliseconds with 0 bytes received" >&2
   exit 28
 fi
 `
@@ -157,13 +157,15 @@ func TestRemoteAlphaServiceConfigToolsEndWhenAServiceNeverAnswers(t *testing.T) 
 }
 
 // TestEveryServiceConfigWriterLimitsItsCurlCalls: a script that takes the
-// lock gives each curl call a time limit, --max-time or -m.
+// lock gives each curl call a time limit, --max-time or -m; a shell variable
+// counts only when the same file sets it to a number.
 func TestEveryServiceConfigWriterLimitsItsCurlCalls(t *testing.T) {
 	calls := 0
 	for path := range serviceConfigLockTakers {
-		for _, call := range curlCalls(mustRead(t, path)) {
+		text := mustRead(t, path)
+		for _, call := range curlCalls(text) {
 			calls++
-			if !curlTimeLimit.MatchString(call) {
+			if !curlCallHasTimeLimit(text, call) {
 				t.Errorf("%s calls curl without --max-time while it holds the user identity lock:\n%s", path, call)
 			}
 		}
@@ -172,30 +174,60 @@ func TestEveryServiceConfigWriterLimitsItsCurlCalls(t *testing.T) {
 		t.Errorf("found %d curl calls in the scripts that take the lock, want 13: after adding or removing one, change the number here", calls)
 	}
 	for _, tc := range []struct {
+		name    string
 		text    string
 		calls   int
 		limited bool
 	}{
-		{"  if ! curl --silent --max-time 20 \\\n    \"${url}\"; then\n", 1, true},
-		{"  curl --silent \\\n    --max-time 20 \"${url}\"\n", 1, true},
-		{"  curl --silent \"${url}\"\n  other --max-time 20\n", 1, false},
-		{"  /usr/bin/curl --silent \"${url}\"\n", 1, false},
-		{"    proc = run([\"curl\", \"-sS\", url],\n        timeout=5)\n", 1, false},
-		{"    proc = run([program(\"CURL\", CURL), \"-sS\",\n                \"-m\", \"10\", url])\n", 1, true},
-		{"  # curl waits\n  tool_require_command curl || return 1\nCURL = \"/usr/bin/curl\"\n  curl_args=()\n", 0, false},
+		{"call without --max-time", "  curl --silent \"${url}\"\n", 1, false},
+		{"variable never set to a number", "  curl --silent --max-time \"${timeout_seconds}\" \"${url}\"\n", 1, false},
+		{"limit in the next statement", "  curl --silent \"${url}\"\n  other --max-time 20\n", 1, false},
+		{"literal limit", "  if ! curl --silent --max-time 20 \\\n    \"${url}\"; then\n", 1, true},
+		{"literal limit on continuation", "  curl --silent \\\n    --max-time 20 \"${url}\"\n", 1, true},
+		{"variable set to a number", "max_time_seconds=20\n  curl --silent --max-time \"${max_time_seconds}\" \"${url}\"\n", 1, true},
+		{"absolute curl path without limit", "  /usr/bin/curl --silent \"${url}\"\n", 1, false},
+		{"python timeout argument is not a limit", "    proc = run([\"curl\", \"-sS\", url],\n        timeout=5)\n", 1, false},
+		{"python -m literal", "    proc = run([program(\"CURL\", CURL), \"-sS\",\n                \"-m\", \"10\", url])\n", 1, true},
+		{
+			"comments and variable names are not calls",
+			"  # curl waits\n  tool_require_command curl || return 1\nCURL = \"/usr/bin/curl\"\n  curl_args=()\n",
+			0,
+			false,
+		},
 	} {
 		got := curlCalls(tc.text)
-		if len(got) != tc.calls || tc.calls == 1 && curlTimeLimit.MatchString(got[0]) != tc.limited {
-			t.Errorf("%q: found the calls %q, want %d, with a time limit %v", tc.text, got, tc.calls, tc.limited)
+		if len(got) != tc.calls {
+			t.Errorf("%s: found the calls %q, want %d", tc.name, got, tc.calls)
+			continue
+		}
+		for _, call := range got {
+			if gotLimit := curlCallHasTimeLimit(tc.text, call); gotLimit != tc.limited {
+				t.Errorf("%s: call %q has a time limit %v, want %v", tc.name, call, gotLimit, tc.limited)
+			}
 		}
 	}
 }
 
 var (
-	curlWord      = regexp.MustCompile(`\b(?:curl|CURL)\b`)
-	curlNoCall    = regexp.MustCompile(`^\s*#|_require_command curl\b|^CURL = |"""curl's options`)
-	curlTimeLimit = regexp.MustCompile(`--max-time (?:"\$\{[a-z_][a-z0-9_]*\}"|[0-9]+\b)|"-m", (?:"[0-9]+"|str\(timeout\))`)
+	curlWord              = regexp.MustCompile(`\b(?:curl|CURL)\b`)
+	curlNoCall            = regexp.MustCompile(`^\s*#|_require_command curl\b|^CURL = |"""curl's options`)
+	curlTimeLimit         = regexp.MustCompile(`--max-time (?:"[0-9]+"|[0-9]+\b)|"-m", (?:"[0-9]+"|str\(timeout\))`)
+	curlTimeLimitVariable = regexp.MustCompile(`--max-time\s+"?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"?`)
 )
+
+// curlCallHasTimeLimit reports whether call gives curl a time limit. A shell
+// variable in --max-time counts only when the same file sets it to a number.
+func curlCallHasTimeLimit(fileText, call string) bool {
+	if curlTimeLimit.MatchString(call) {
+		return true
+	}
+	match := curlTimeLimitVariable.FindStringSubmatch(call)
+	if match == nil {
+		return false
+	}
+	assignment := regexp.MustCompile(`(?m)^[ \t]*` + regexp.QuoteMeta(match[1]) + `=(?:[0-9]+|"[0-9]+"|'[0-9]+')[ \t]*(?:#.*)?$`)
+	return assignment.MatchString(fileText)
+}
 
 // curlCalls returns the statements of a shell or Python script that run curl:
 // the line that names it and those that continue it, after a backslash in
@@ -273,7 +305,7 @@ func requireCurlTimeLimits(t *testing.T, args []string) {
 		value string
 	}{
 		{"--connect-timeout", "5"},
-		{"--max-time", "30"},
+		{"--max-time", "20"},
 	} {
 		count := 0
 		for i, arg := range args {
@@ -388,7 +420,7 @@ func requireScriptCurlLimitConstants(t *testing.T, scriptPath, connectName, maxN
 		value string
 	}{
 		{connectName, "5"},
-		{maxName, "30"},
+		{maxName, "20"},
 	} {
 		assignment := want.name + "=" + want.value
 		if got := strings.Count(text, assignment); got != 1 {

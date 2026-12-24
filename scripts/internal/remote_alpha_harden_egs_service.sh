@@ -4,9 +4,9 @@ if [[ -z "${REPO_ROOT:-}" ]]; then
 fi
 
 remote_alpha_egs_hardening_summary_schema_version="execution-substrate.remote-alpha.egs-service-hardening-summary.v2"
-# Curl limits for the health, publish and contract checks, so a service that never answers fails its check.
+# Curl limits for the health, publish and contract checks: 5 seconds to connect and 20 seconds in total.
 remote_alpha_egs_hardening_curl_connect_timeout_seconds=5
-remote_alpha_egs_hardening_curl_max_time_seconds=30
+remote_alpha_egs_hardening_curl_max_time_seconds=20
 
 # Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
 # which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.

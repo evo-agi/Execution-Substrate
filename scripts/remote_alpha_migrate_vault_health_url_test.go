@@ -394,7 +394,7 @@ func TestRemoteAlphaVaultServiceUserMigrationGivesCurlOnlyNamedArguments(t *test
 	call := func(url string) []string {
 		return []string{
 			"--fail-with-body", "--silent", "--show-error", "--write-out", "", "%{http_code}",
-			"--proto", "=http,https", "--connect-timeout", "5", "--max-time", "30",
+			"--proto", "=http,https", "--connect-timeout", "5", "--max-time", "20",
 			"--cacert", filepath.Join(run.fixture.TLSDir, "vault-client-ca.pem"),
 			"--cert", filepath.Join(run.fixture.TLSDir, "vault-server-cert.pem"),
 			"--key", filepath.Join(run.fixture.TLSDir, "vault-server-key.pem"),

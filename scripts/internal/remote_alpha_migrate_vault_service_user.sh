@@ -3,9 +3,9 @@ set -euo pipefail
 
 remote_alpha_migrate_vault_service_user_summary_schema_version="execution-substrate.remote-alpha.vault-service-user-migration-summary.v1"
 remote_alpha_migrate_vault_service_user_default_artifact_root="/var/tmp/execution-substrate-remote-alpha"
-# Curl limits for the Vault and ES health and contract checks, so a service that never answers fails its check.
+# Curl limits for the Vault and ES health and contract checks: 5 seconds to connect and 20 seconds in total.
 remote_alpha_migrate_vault_service_user_curl_connect_timeout_seconds=5
-remote_alpha_migrate_vault_service_user_curl_max_time_seconds=30
+remote_alpha_migrate_vault_service_user_curl_max_time_seconds=20
 remote_alpha_migrate_vault_service_user_non_authority_labels=(
   "not_service_health"
   "not_submit_readiness"
