@@ -2,8 +2,12 @@ package scripts_test
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -11,7 +15,8 @@ import (
 // signal that has no trap, so there the client helpers set traps for INT, TERM
 // and HUP. In bash 5 such traps do more harm than good, so there they must stay
 // away. client_default_signals in scripts/internal/client_failures.sh says why.
-// The Linux runner checks bash 5 and the macOS runner checks 3.2.
+// The Linux runner checks bash 5 and the macOS runner checks 3.2, also if a
+// newer bash comes first on its PATH.
 //
 // While curl runs, TERM and HUP have no trap in either: bash would wait for
 // curl to end before it runs one.
@@ -38,7 +43,11 @@ state "after a failed curl"
 TMPDIR="${folder}/missing"
 request 2>/dev/null
 state "without a temporary folder"`
-	cmd := exec.Command("bash", "-c", script, "client-signal-traps-test", repoPath("scripts/internal/client_failures.sh"), t.TempDir())
+	bash := "bash"
+	if runtime.GOOS == "darwin" {
+		bash = "/bin/bash"
+	}
+	cmd := exec.Command(bash, "-c", script, "client-signal-traps-test", repoPath("scripts/internal/client_failures.sh"), t.TempDir())
 	cmd.Dir = executionSubstrateRepoRoot
 	output, err := cmd.Output()
 	if err != nil {
@@ -61,5 +70,75 @@ state "without a temporary folder"`
 		"exit 7\n[without a temporary folder]\n" + idle
 	if got != want {
 		t.Errorf("bash %s has these traps:\n%s\nwant:\n%s", version, got, want)
+	}
+}
+
+// Ctrl-C and a SIGTERM to the process group also end the command that reads a
+// value for the loop, so the value can be empty when the exit handler writes
+// summary.json. The summary must be there all the same, and must not claim
+// more than the loop had read.
+func TestExecuteLoopWritesItsSummaryWhenASignalToTheGroupCutsAValueShort(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// The command that reads the value, and its arguments.
+		command string
+		args    string
+		want    []string
+	}{
+		{"exit_code", "sed", "-n 3p", []string{`"exit_code": null,`, `"result_available": false,`, `"result_bytes": 0,`}},
+		{"result_size", "wc", "-c", []string{`"exit_code": 0,`, `"result_available": false,`, `"result_bytes": 0,`}},
+	} {
+		for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+			tc, sig := tc, sig
+			t.Run(fmt.Sprintf("%s_signal_%d", tc.name, sig), func(t *testing.T) {
+				t.Parallel()
+				ws := newClientStubWorkspace(t)
+				real, err := exec.LookPath(tc.command)
+				if err != nil {
+					t.Fatal(err)
+				}
+				standIn := fmt.Sprintf("#!/bin/sh\nif [ \"$*\" = %q ]; then kill -%d 0; fi\nexec %q \"$@\"\n", tc.args, int(sig), real)
+				if err := os.WriteFile(filepath.Join(ws.bin, tc.command), []byte(standIn), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				run := ws.runUntilSignaled(t, "scripts/60_execute_loop.sh",
+					[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
+					map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": "", "FETCH_RESULT": "1"}, sig)
+				if summary := readExecuteLoopSummary(t, run); summary.OK || summary.RunID != "run-0123456789abcdef" {
+					t.Errorf("summary %+v, want a failure with the run ID", summary)
+				}
+				body, err := os.ReadFile(filepath.Join(run.workdirs[0], "summary.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, line := range tc.want {
+					if !strings.Contains(string(body), line) {
+						t.Errorf("summary.json lacks %s:\n%s", line, body)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The values that the exit handler fills in are for a run that was cut short.
+// A successful run without a result size must not get one.
+func TestExecuteLoopDoesNotCallARunWithoutAResultSizeASuccess(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	if err := os.WriteFile(filepath.Join(ws.bin, "wc"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
+		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": "", "FETCH_RESULT": "1"})
+	if run.exitCode == 0 || !strings.Contains(run.output, "result: success bytes=\n") {
+		t.Fatalf("exit code %d, want a failure after an empty result size:\n%s", run.exitCode, run.output)
+	}
+	if len(run.workdirs) != 1 {
+		t.Fatalf("workdirs %v, want one", run.workdirs)
+	}
+	body, err := os.ReadFile(filepath.Join(run.workdirs[0], "summary.json"))
+	if err == nil && strings.Contains(string(body), `"ok": true`) {
+		t.Errorf("summary.json calls the run a success:\n%s", body)
 	}
 }
