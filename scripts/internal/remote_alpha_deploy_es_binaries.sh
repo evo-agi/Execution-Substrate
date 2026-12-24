@@ -2190,15 +2190,16 @@ remote_alpha_deploy_es_binaries_stage_main() {
   remote_alpha_deploy_es_binaries_stage_ensure_parent_dir "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH}"
   remote_alpha_deploy_es_binaries_stage_ensure_parent_dir "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_PROVENANCE_OUTPUT_PATH}"
 
-  local tmpdir local_upload_dir stage_stat_path
+  local tmpdir tmpdir_literal local_upload_dir stage_stat_path
   tmpdir="$(mktemp -d)"
+  printf -v tmpdir_literal '%q' "${tmpdir}"
   local_upload_dir="${tmpdir}/upload"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR="${local_upload_dir}"
   stage_stat_path="${tmpdir}/stage-stat.txt"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_FILE_META_PATH="${tmpdir}/local-files.json"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_STAGE_STAT_META_PATH="${tmpdir}/stage-stat.json"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_CHECK_VALIDATION_META_PATH="${tmpdir}/check-validation.json"
-  trap "remote_alpha_deploy_es_binaries_stage_finalize_on_exit; rm -rf -- '${tmpdir}'" EXIT
+  trap "remote_alpha_deploy_es_binaries_stage_finalize_on_exit; rm -rf -- ${tmpdir_literal}" EXIT
 
   if ! remote_alpha_deploy_es_binaries_stage_make_local_upload_tree "${local_upload_dir}"; then
     remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "could not assemble the local ES binary deployment upload tree"
