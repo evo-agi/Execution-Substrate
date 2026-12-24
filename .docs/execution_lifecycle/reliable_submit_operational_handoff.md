@@ -495,7 +495,7 @@ confirmation of that view's trust with EGS inside the deadline below.
   reads the release once, at start-up; tests supply a fixed one.
 - **Admission digest** is SHA-256 over the label `ESOHADM3` followed by
   length-framed fields: the sequenced trust bytes (the v2 trust model's
-  signed bytes without its nonce, `.docs/system_overview/contracts.md`
+  canonical bytes without its nonce, `.docs/system_overview/contracts.md`
   section 8), the verifier algorithm, key ID and public key, the number of
   built-in policies, for each policy its identifier and, for the configured
   literal-deny policy, every configured entry in order, and last the release.

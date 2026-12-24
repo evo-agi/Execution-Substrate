@@ -464,7 +464,7 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 			signed.Seal.Signature == "" || signed.Seal.ContentDigest == "" ||
 			!bytes.Equal(fullRecord, []byte(f.expectedEvidence)) || bytes.Equal(fullRecord, claimsOnly) ||
 			signed.Seal.ContentDigest != "sha256:"+hex.EncodeToString(claimsDigest[:]) ||
-			!ed25519.Verify(verifier.PublicKey, claimsOnly, signature) ||
+			!ed25519.Verify(verifier.PublicKey, statementAbout("artifact-evidence", claimsOnly), signature) ||
 			evidence.Verify(signed, verifier.KeyID, verifier.Algorithm, verifier.PublicKey) != nil {
 			t.Fatal("synthetic full Claims and Seal record is not validly signed")
 		}

@@ -762,13 +762,13 @@ func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (egscontrac
 	if payload.TrustModel.Nonce != nonce {
 		return egscontract.RuntimeTrustPolicy{}, 0, errors.New("trust model v2 answers another nonce")
 	}
-	// CanonicalBytes validates the format, the nonce's spelling, the
-	// sequence's range and the lists before it encodes them.
-	canonical, err := payload.TrustModel.CanonicalBytes()
+	// SignedBytes validates the format, the nonce's spelling, the sequence's
+	// range and the lists before it makes the statement about them.
+	signed, err := payload.TrustModel.SignedBytes()
 	if err != nil {
 		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("validate trust model v2: %w", err)
 	}
-	if err := s.trustModelVerifier.verifyDetached(canonical, payload.KeyID, payload.Algorithm, payload.Signature); err != nil {
+	if err := s.trustModelVerifier.verifyDetached(signed, payload.KeyID, payload.Algorithm, payload.Signature); err != nil {
 		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("verify trust model v2: %w", err)
 	}
 	return payload.TrustModel.RuntimeTrust.Normalized(), payload.TrustModel.Sequence, nil
@@ -1591,7 +1591,7 @@ func newEd25519Verifier(cfg esconfig.SignerVerifierConfig) (*ed25519Verifier, er
 	}, nil
 }
 
-func (v *ed25519Verifier) verifyDetached(canonical []byte, keyID string, algorithm string, signatureB64 string) error {
+func (v *ed25519Verifier) verifyDetached(message []byte, keyID string, algorithm string, signatureB64 string) error {
 	if strings.TrimSpace(keyID) != v.keyID {
 		return fmt.Errorf("unexpected signing key id")
 	}
@@ -1602,7 +1602,7 @@ func (v *ed25519Verifier) verifyDetached(canonical []byte, keyID string, algorit
 	if err != nil {
 		return fmt.Errorf("decode signature: %w", err)
 	}
-	if !ed25519.Verify(v.publicKey, canonical, signature) {
+	if !ed25519.Verify(v.publicKey, message, signature) {
 		return fmt.Errorf("signature verification failed")
 	}
 	return nil

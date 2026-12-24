@@ -446,7 +446,11 @@ func (s *Service) buildArtifactEvidence(
 	if err != nil {
 		return evidence.ArtifactEvidence{}, err
 	}
-	signature, err := s.signer.SignDetached(canonical)
+	signed, err := evidence.SignedBytes(canonical)
+	if err != nil {
+		return evidence.ArtifactEvidence{}, err
+	}
+	signature, err := s.signer.SignDetached(signed)
 	if err != nil {
 		return evidence.ArtifactEvidence{}, err
 	}
