@@ -173,7 +173,9 @@ sys.exit(mod.main(sys.argv[3:], mod.Layout(**overrides)))
 // <unit file>.d as DropInPaths, and NeedDaemonReload=yes while its file or
 // drop-ins differ from what was loaded last. A unit with "reads_requires"
 // follows the Requires= lines of what was loaded, and has the properties
-// "props_without_spire" once none of these lines names SPIRE. While
+// "props_without_spire" once none of these lines names SPIRE. A unit whose
+// loaded files bind it (BindsTo=) to a unit that does not run is stopped when
+// they are loaded; with "stops_slowly" the stop is a job that ends later. While
 // <unit>.failed exists, a unit that does not run is failed; reset-failed
 // removes it.
 const spireAgentHelperFakeSystemctl = `import json, os, signal, stat, subprocess, sys, time
@@ -201,13 +203,15 @@ def pid_of(u):
 
 def requires(u):
     # A unit with "reads_requires" takes them from its files as last loaded.
-    if not cfg[u].get("reads_requires"):
-        return cfg[u]["requires"]
+    return named(u, "Requires=") if cfg[u].get("reads_requires") else cfg[u]["requires"]
+
+def named(u, key):
     words = []
     for part in state_file(u, "loaded-definition").split("\n"):
-        text = bytes.fromhex(part.split("\0")[1]).decode() if "\0" in part else ""
+        text = part.partition("\0")[2]
+        text = "" if text == "absent" else bytes.fromhex(text).decode()
         for line in text.split("\n"):
-            if line.startswith("Requires="):
+            if line.startswith(key):
                 words += line.split("=", 1)[1].split()
     return [w for w in words if w in cfg]
 
@@ -262,6 +266,9 @@ def start(u):
 def stop(u):
     for d in dependents(u):
         stop(d)
+    job = os.path.join(STATE, u + ".job")
+    if os.path.exists(job):
+        time.sleep(0.5)
     pid = pid_of(u)
     if pid:
         os.kill(pid, signal.SIGTERM)
@@ -274,6 +281,8 @@ def stop(u):
         os.unlink(pidfile(u))
     except OSError:
         pass
+    if os.path.exists(job):
+        os.unlink(job)
     return 0
 
 def active_dependents(u):
@@ -308,6 +317,13 @@ def definition(u):
 def load():
     for u in cfg:
         open(os.path.join(STATE, u + ".loaded-definition"), "w").write(definition(u))
+    for u in cfg:
+        if pid_of(u) and [w for w in named(u, "BindsTo=") if not pid_of(w)]:
+            if cfg[u].get("stops_slowly"):
+                open(os.path.join(STATE, u + ".job"), "w").write("7")
+                subprocess.Popen([sys.executable, sys.argv[0], "stop", u], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            else:
+                stop(u)
 
 args = sys.argv[1:]
 if args == ["daemon-reload"]:
@@ -344,6 +360,11 @@ if len(args) == 3 and args[0] in ("enable", "disable") and args[1] == "--now":
     if cfg[unit].get("leaves"):
         # Something the unit started lives on: a folder that turns up in /proc.
         os.rename(*cfg[unit]["leaves"])
+    if cfg[unit].get("stops"):
+        stop(cfg[unit]["stops"])
+    if cfg[unit].get("restarts"):
+        stop(cfg[unit]["restarts"])
+        start(cfg[unit]["restarts"])
     sys.exit(rc)
 cmd, unit = args[0], args[1]
 if unit not in cfg:
@@ -362,7 +383,7 @@ if cmd == "show":
               "Result": state_file(unit, "result", "success"), "ExecMainStartTimestamp": state_file(unit, "started"),
               "ExecMainStatus": state_file(unit, "status", "0"),
               "FragmentPath": cfg[unit]["unit_file"] if cfg[unit].get("unit_file") and loaded(unit) else "",
-              "DropInPaths": " ".join(dropins(unit)),
+              "DropInPaths": " ".join(dropins(unit)), "Job": state_file(unit, "job"),
               "NeedDaemonReload": "yes" if cfg[unit].get("unit_file") and loaded(unit) and definition(unit) != state_file(unit, "loaded-definition", None) else "no"}
     values.update(cfg[unit].get("props", {}))
     if not [u for u in requires(unit) if u.startswith("spire-")]:
@@ -399,16 +420,16 @@ sys.exit(1)
 const spireAgentHelperFakeSetpriv = `import ctypes, json, os, sys
 LOG, USER, GROUP = %q, %q, %q
 args = sys.argv[1:]
-expected = ["--reuid=" + USER, "--regid=" + GROUP, "--init-groups", "--reset-env"] + ["--pdeathsig=TERM"] * ("-joinTokenFile" in args) + ["--"]
+expected = ["--reuid=" + USER, "--regid=" + GROUP, "--init-groups", "--reset-env"] + ["--pdeathsig=KILL"] * ("-joinTokenFile" in args) + ["--"]
 command = args[len(expected):]
 if args[:len(expected)] != expected or not command:
     sys.stderr.write("fake setpriv: unexpected arguments %%r\n" %% (args,))
     sys.exit(97)
 with open(LOG, "a") as fh:
     fh.write(json.dumps({"tool": "setpriv", "argv": args}) + "\n")
-if "--pdeathsig=TERM" in expected:
-    PR_SET_PDEATHSIG, SIGTERM = 1, 15
-    ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, SIGTERM)
+if "--pdeathsig=KILL" in expected:
+    PR_SET_PDEATHSIG, SIGKILL = 1, 9
+    ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, SIGKILL)
 os.execve(command[0], command, {"PATH": "/usr/local/bin:/bin:/usr/bin", "HOME": "/", "USER": USER, "LOGNAME": USER})
 `
 
@@ -2079,7 +2100,8 @@ func TestRemoteAlphaSPIREAgentRecoverLeavesNoAgentWhenKilled(t *testing.T) {
 	}
 	kill()
 
-	// An agent that already serves its socket takes the socket with it.
+	// An agent that already serves its socket ends too, also while another
+	// account holds a connection.
 	if err := os.Remove(b.holdAttest); err != nil {
 		t.Fatal(err)
 	}
@@ -2093,9 +2115,14 @@ func TestRemoteAlphaSPIREAgentRecoverLeavesNoAgentWhenKilled(t *testing.T) {
 	forget()
 	helper, _ = b.startHelper("recover", "--apply")
 	b.waitFor("the agent's new identity", 60*time.Second, attested)
+	held, err := net.Dial("unix", b.agentSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
 	kill()
-	if _, err := os.Lstat(b.agentSock); !os.IsNotExist(err) {
-		t.Errorf("the ended agent left its socket: %v", err)
+	if info, err := os.Lstat(b.agentSock); err != nil || info.Mode().Perm() == 0o600 {
+		t.Errorf("the ended agent's socket: %v, %v; want it left open, for the next recover to remove", info, err)
 	}
 
 	// The helper ends an agent that does not react to TERM with KILL. The

@@ -150,7 +150,12 @@ func newIdentityServicesBox(t *testing.T) *identityServicesBox {
 	if err != nil {
 		t.Skipf("needs sleep: %v", err)
 	}
-	b := &spireAgentHelperBox{t: t, root: t.TempDir(), python: python}
+	root, err := os.MkdirTemp("", "ids") // short, for the names of the sockets
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	b := &spireAgentHelperBox{t: t, root: root, python: python}
 	b.stateDir = filepath.Join(b.root, "state")
 	b.unitDir = filepath.Join(b.root, "etc/systemd/system")
 	b.systemctl = filepath.Join(b.root, "bin/systemctl")
@@ -601,7 +606,7 @@ func TestRemoteAlphaIdentityServicesOffFailures(t *testing.T) {
 				spireProcess(b.t, away, 4242, "/usr/local/bin/spire-server", "run")
 				spireProcess(b.t, b.proc, 1, "/sbin/init")
 				b.sleeping("spire-server.service", map[string]any{"leaves": []string{filepath.Join(away, "4242"), filepath.Join(b.proc, "4242")}})
-			}, "SPIRE is not off after these steps: process 4242 runs spire-server outside systemd's units; end it with sudo kill 4242",
+			}, "SPIRE is not off after these steps: process 4242 runs spire-server outside systemd's units; end it with sudo kill -9 4242",
 		},
 		"the timer is on again after the SPIRE server stopped": {
 			func(b *identityServicesBox) {
@@ -684,7 +689,7 @@ func TestRemoteAlphaIdentityServicesOffEditsDropIns(t *testing.T) {
 	if got := string(spireAgentHelperRead(t, dropIn)); got != "[Unit]\n[Service]\nUser=es\n" {
 		t.Errorf("the drop-in is now\n%s", got)
 	}
-	if run.check("es.service")["detail"] != "was not running before either" {
+	if run.check("es.service")["detail"] != "was not running before" {
 		t.Errorf("the report is wrong about ES: %s", run)
 	}
 }
@@ -735,13 +740,13 @@ func TestRemoteAlphaIdentityServicesOffRefusals(t *testing.T) {
 		"a SPIRE server runs that systemd does not know": {
 			func(b *identityServicesBox) {
 				spireProcess(b.t, b.proc, 4242, "/opt/spire-server", "run", "-config", "server.conf")
-			}, "process 4242 runs spire-server outside systemd's units; end it with sudo kill 4242, then run this again",
+			}, "process 4242 runs spire-server outside systemd's units; end it with sudo kill -9 4242, then run this again",
 		},
 		"two SPIRE programs run that systemd does not know": {
 			func(b *identityServicesBox) {
 				spireProcess(b.t, b.proc, 4242, "spire-server", "run")
 				spireProcess(b.t, b.proc, 977, "spire-agent", "run")
-			}, "process 977 runs spire-agent, process 4242 runs spire-server outside systemd's units; end them with sudo kill 977 4242, then run this again",
+			}, "process 977 runs spire-agent, process 4242 runs spire-server outside systemd's units; end them with sudo kill -9 977 4242, then run this again",
 		},
 		"the SPIRE agent runs without a unit file": {
 			func(b *identityServicesBox) {
@@ -854,17 +859,48 @@ func TestRemoteAlphaIdentityServicesOffRefusals(t *testing.T) {
 		"ES waits for the agent's socket": {
 			func(b *identityServicesBox) {
 				b.write(b.esUnit, identityServicesESUnitAfter+"[Service]\nExecStartPre=/usr/bin/test -S "+b.agentSock+"\n", 0o644)
-			}, "sockets in its ExecStartPre=, so its unit may not start again without SPIRE; take that out by hand",
+			}, "es.service names SPIRE in its ExecStartPre=, so its unit may not start again without SPIRE; take that out by hand",
 		},
 		"ES has a folder of SPIRE's": {
 			func(b *identityServicesBox) {
 				b.write(b.esUnit, identityServicesESUnitAfter+"[Service]\nBindReadOnlyPaths=\\\n /run/spire\n", 0o644)
-			}, "es.service names /run/spire in its BindReadOnlyPaths=",
+			}, "es.service names SPIRE in its BindReadOnlyPaths=",
 		},
 		"ES asks for the server before it starts": {
 			func(b *identityServicesBox) {
 				b.write(b.esUnit, identityServicesESUnitAfter+"[Service]\nExecStartPre=/usr/bin/systemctl is-active spire-server.service\n", 0o644)
-			}, "es.service names spire-server.service in its ExecStartPre=",
+			}, "es.service names SPIRE in its ExecStartPre=",
+		},
+		"ES asks for the agent by its short name": {
+			func(b *identityServicesBox) {
+				b.write(b.esUnit, identityServicesESUnitAfter+"[Service]\nExecStartPre=/usr/bin/systemctl is-active spire-agent\n", 0o644)
+			}, "es.service names SPIRE in its ExecStartPre=",
+		},
+		"ES waits for the socket with systemd's name for /run": {
+			func(b *identityServicesBox) {
+				b.write(b.esUnit, identityServicesESUnitAfter+"[Service]\nExecStartPre=/usr/bin/test -S %t/spire/sockets/agent.sock\n", 0o644)
+			}, "es.service names SPIRE in its ExecStartPre=",
+		},
+		"SPIRE in capital letters": {
+			func(b *identityServicesBox) {
+				b.write(b.esUnit, identityServicesESUnitAfter+"[Service]\nEnvironment=NEEDS=SPIRE\n", 0o644)
+			}, "es.service names SPIRE in its Environment=",
+		},
+		"another unit of SPIRE's beside the agent": {
+			func(b *identityServicesBox) {
+				b.write(b.esUnit, "[Unit]\nAfter=spire-agent.service execution-substrate-spire-bundle-refresh.service\n", 0o644)
+			}, "es.service names SPIRE in its After=",
+		},
+		"another spelling in a file with Windows line ends": {
+			func(b *identityServicesBox) {
+				b.write(b.esUnit, "[Service]\r\nEnvironment=NEEDS=SPIRE\r\n", 0o644)
+			}, "es.service has other line ends than newlines",
+		},
+		"systemd cannot load ES's unit": {
+			func(b *identityServicesBox) {
+				b.es(map[string]any{"props": map[string]string{"LoadState": "bad-setting"}})
+			},
+			"systemd says bad-setting for es.service, so ES cannot start again; repair its unit file first (systemctl status es.service)",
 		},
 		"systemd has not read that Vault needs the SPIRE agent": {
 			func(b *identityServicesBox) { b.newDropIn("vault.service", "Requires=spire-agent.service") },
@@ -934,6 +970,7 @@ func TestRemoteAlphaIdentityServicesOffPutsTheUnitFileBack(t *testing.T) {
 // read it: neither a second signal, nor a first one that comes while off puts
 // the file back for another reason.
 func TestRemoteAlphaIdentityServicesOffPutsTheUnitFileBackThroughASignal(t *testing.T) {
+	needsIdentityServicesHost(t)
 	for name, tc := range map[string]struct {
 		tied   bool // systemd still ties ES to SPIRE after the edit
 		signal bool // while systemd reads the edited file
@@ -1045,6 +1082,64 @@ func TestRemoteAlphaIdentityServicesOffFindsATieThatSystemdHasNotRead(t *testing
 	}
 }
 
+// While SPIRE is off, reading a changed unit file can stop ES or Vault by
+// itself. Neither off nor on may then say that all is well.
+func TestRemoteAlphaIdentityServicesSayWhenReadingStopsAUnit(t *testing.T) {
+	needsIdentityServicesHost(t)
+	for _, unit := range []string{"vault.service", "es.service"} {
+		for _, mode := range []string{"off", "on"} {
+			for _, slowly := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s %s, slowly %v", mode, unit, slowly), func(t *testing.T) {
+					b := newIdentityServicesBox(t)
+					b.services("off", "--apply").expect(t, 0, "off")
+					b.newDropIn(unit, "BindsTo=spire-agent.service")
+					b.sleeping(unit, map[string]any{"unit_file": filepath.Join(b.unitDir, unit), "reads_requires": true, "stops_slowly": slowly})
+					if b.pid(unit) == 0 {
+						t.Fatalf("%s does not run before %s", unit, mode)
+					}
+					run := b.services(mode, "--apply")
+					run.expect(t, 1, "failed")
+					if message := identityServicesMessage(run); message != unit+" stopped or restarted during these steps; look at it with systemctl status "+unit {
+						t.Errorf("%s says %q", mode, message)
+					}
+					b.expectStates("off")
+				})
+			}
+		}
+	}
+}
+
+// A stop that systemd has not carried out yet is no reason to report success.
+func TestRemoteAlphaIdentityServicesWaitForAJobOfVaultOrES(t *testing.T) {
+	b := newIdentityServicesBox(t)
+	for _, unit := range []string{"vault.service", "es.service"} {
+		job := filepath.Join(b.stateDir, unit+".job")
+		b.write(job, "7", 0o644)
+		run := b.services("off", "--apply")
+		run.expect(t, 1, "failed")
+		if message := identityServicesMessage(run); message != "systemd still has a job for "+unit+", which may stop it; look at it with systemctl list-jobs" {
+			t.Errorf("off says %q", message)
+		}
+		b.expectStates("on")
+		if err := os.Remove(job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.expectVaultUntouched()
+	// A unit that did not run has nothing to lose, and says nothing about the
+	// other one.
+	b.write(filepath.Join(b.stateDir, "vault.service.job"), "7", 0o644)
+	b.ctl("stop", "es.service")
+	b.services("off", "--apply").expect(t, 1, "failed")
+	b.ctl("stop", "vault.service")
+	b.write(filepath.Join(b.stateDir, "vault.service.job"), "7", 0o644)
+	off := b.services("off", "--apply")
+	off.expect(t, 0, "off")
+	if detail := off.check("vault.service")["detail"]; detail != "was not running before" {
+		t.Errorf("off says of a stopped Vault: %v", detail)
+	}
+}
+
 // Starting a unit stops every running unit that it conflicts with, whichever
 // of the two files says so.
 func TestRemoteAlphaIdentityServicesOnStopsNoOtherUnit(t *testing.T) {
@@ -1060,6 +1155,17 @@ func TestRemoteAlphaIdentityServicesOnStopsNoOtherUnit(t *testing.T) {
 			}
 		}
 	}
+	// Every service counts, and every unit it names: systemd adds
+	// shutdown.target to each.
+	b.unit("shutdown.target", map[string]any{"requires": []string{}})
+	b.sleeping("spire-server.service", nil)
+	b.sleeping("spire-agent.service", map[string]any{"props": map[string]string{"Conflicts": "shutdown.target vault.service"}})
+	run := b.services("on", "--apply")
+	run.expect(t, 1, "refused")
+	if message := identityServicesMessage(run); !strings.HasPrefix(message, "spire-agent.service and vault.service exclude each other") {
+		t.Errorf("with an agent that excludes Vault, on says %q", message)
+	}
+	b.sleeping("spire-agent.service", nil)
 	// A unit that does not run has nothing to lose.
 	for _, state := range []string{"inactive", "failed"} {
 		b.sleeping("backup.service", map[string]any{"props": map[string]string{"ActiveState": state}})
@@ -1071,6 +1177,45 @@ func TestRemoteAlphaIdentityServicesOnStopsNoOtherUnit(t *testing.T) {
 		}
 	}
 	b.expectVaultUntouched()
+}
+
+// A third unit can stop or restart Vault or ES when one of the services starts.
+func TestRemoteAlphaIdentityServicesOnSparesES(t *testing.T) {
+	needsIdentityServicesHost(t)
+	for name, does := range map[string][2]string{
+		"vault":         {"stops", "vault.service"},
+		"es":            {"stops", "es.service"},
+		"vault restart": {"restarts", "vault.service"},
+	} {
+		unit := does[1]
+		t.Run(name, func(t *testing.T) {
+			b := newIdentityServicesBox(t)
+			// Only the timer is off, so on needs no more of SPIRE than the
+			// server's socket.
+			b.ctl("disable", "--now", identityServicesTimer)
+			account, err := user.Current()
+			if err != nil {
+				t.Fatal(err)
+			}
+			group, err := user.LookupGroupId(account.Gid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.setLayout("spire_user", account.Username)
+			b.setLayout("spire_group", group.Name)
+			b.setLayout("runtime_dir_root", filepath.Join(b.root, "run"))
+			b.listen(b.serverSock)
+			if err := os.Chmod(b.serverSock, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			b.unit(identityServicesTimer, map[string]any{"timer": true, "requires": []string{}, does[0]: unit})
+			on := b.services("on", "--apply")
+			on.expect(t, 1, "failed")
+			if message := identityServicesMessage(on); message != unit+" stopped or restarted during these steps; look at it with systemctl status "+unit {
+				t.Errorf("on says %q", message)
+			}
+		})
+	}
 }
 
 // Every local account may use the agent's socket when its mode lets it.
@@ -1095,6 +1240,8 @@ func TestRemoteAlphaIdentityServicesStatusSeesAnOpenAgentSocket(t *testing.T) {
 }
 
 // Like off, on has systemd read every unit file before it looks at the units.
+// Only the main processes of ES and Vault come first, because reading a file
+// can stop them.
 func TestRemoteAlphaIdentityServicesOnReadsTheUnitFilesFirst(t *testing.T) {
 	b := newIdentityServicesBox(t)
 	log := filepath.Join(b.stateDir, "systemctl.log")
@@ -1102,8 +1249,14 @@ func TestRemoteAlphaIdentityServicesOnReadsTheUnitFilesFirst(t *testing.T) {
 		b.write(log, "", 0o644)
 		run := b.services(mode, "--apply")
 		run.expect(t, 0, mode)
-		if first, _, _ := strings.Cut(string(spireAgentHelperRead(t, log)), "\n"); first != `["daemon-reload"]` {
-			t.Errorf("%s first asks systemd for %s", mode, first)
+		before, _, read := strings.Cut(string(spireAgentHelperRead(t, log)), `["daemon-reload"]`)
+		var asked []string
+		for _, line := range strings.Split(strings.TrimSpace(before), "\n") {
+			call, _, _ := strings.Cut(line, `", "--property=ActiveState,SubState,MainPID,`)
+			asked = append(asked, call)
+		}
+		if want := []string{`["show", "es.service`, `["show", "vault.service`}; !read || !slices.Equal(asked, want) {
+			t.Errorf("%s asks systemd for %q before it has it read the unit files, want %q", mode, asked, want)
 		}
 		b.write(log, "", 0o644)
 		b.services(mode)
@@ -1175,7 +1328,7 @@ func TestRemoteAlphaIdentityServicesFindsSPIREProgramsOutsideTheUnits(t *testing
 	b.services("off").expect(t, 0, "planned")
 
 	stray := filepath.Join(b.proc, "4242")
-	const said = "process 4242 runs spire-agent outside systemd's units; end it with sudo kill 4242"
+	const said = "process 4242 runs spire-agent outside systemd's units; end it with sudo kill -9 4242"
 	found := func(what string) {
 		t.Helper()
 		status := b.services("status")
@@ -1644,7 +1797,7 @@ func TestRemoteAlphaIdentityServicesOffAndOnAgainstRealSPIRE(t *testing.T) {
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
 	}
-	stray := fmt.Sprintf("process %d runs spire-server outside systemd's units; end it with sudo kill %[1]d", server.Process.Pid)
+	stray := fmt.Sprintf("process %d runs spire-server outside systemd's units; end it with sudo kill -9 %[1]d", server.Process.Pid)
 	unknown := b.services("status")
 	unknown.expect(t, 1, "attention")
 	if check := unknown.check("SPIRE programs"); check["detail"] != stray {
@@ -1680,7 +1833,7 @@ func TestRemoteAlphaIdentityServicesOffAndOnAgainstRealSPIRE(t *testing.T) {
 	b.unit(identityServicesTimer, map[string]any{"timer": true, "requires": []string{}, "leaves": []string{away, there}})
 	beside := b.services("on", "--apply")
 	beside.expect(t, 1, "failed")
-	if message := identityServicesMessage(beside); message != "SPIRE is not on after these steps: process 4242 runs spire-agent outside systemd's units; end it with sudo kill 4242" {
+	if message := identityServicesMessage(beside); message != "SPIRE is not on after these steps: process 4242 runs spire-agent outside systemd's units; end it with sudo kill -9 4242" {
 		t.Errorf("with an agent that systemd does not know, on says %q", message)
 	}
 	if err := os.RemoveAll(there); err != nil {

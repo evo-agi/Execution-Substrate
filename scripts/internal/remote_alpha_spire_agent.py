@@ -1612,7 +1612,7 @@ def spire_state(show, units=SPIRE_UNITS, proc_dir="/proc", account=SPIRE_ACCOUNT
 def spire_stray_text(strays):
     """One line that names the programs and how to end them."""
     return (", ".join(f"process {pid} runs {program}" for pid, program in strays) + " outside systemd's units; end "
-            f"{'it' if len(strays) == 1 else 'them'} with sudo kill {' '.join(pid for pid, _ in strays)}")
+            f"{'it' if len(strays) == 1 else 'them'} with sudo kill -9 {' '.join(pid for pid, _ in strays)}")
 
 
 # --- end of SPIRE's state ---
@@ -2519,12 +2519,14 @@ def attest_once(r: Runner, rep: Report, old_id: str, alias: str, spire_uid: int,
                 # of agent.conf still has insecure_bootstrap ("only one of ...").
                 # --pdeathsig ends this agent with this process, also when a
                 # SIGKILL leaves no time to stop it: systemd does not know it.
-                # TERM lets it remove its socket. Only a SIGKILL in the few
-                # milliseconds before setpriv has asked for that leaves the
-                # agent running.
+                # KILL, because at a TERM the agent waits until nobody holds
+                # a connection to its socket, which every account may open
+                # now. The socket file that stays is removed before the unit
+                # starts. Only a SIGKILL in the few milliseconds before setpriv
+                # has asked for this leaves the agent running.
                 r.as_spire([L.spire_agent_bin, "run", "-config", L.agent_config,
                             "-trustBundle", L.bundle_path, "-trustBundleFormat", "pem",
-                            "-joinTokenFile", token_path], "--pdeathsig=TERM"),
+                            "-joinTokenFile", token_path], "--pdeathsig=KILL"),
                 stdin=subprocess.DEVNULL, stdout=log_fd, stderr=subprocess.STDOUT,
                 env=r.env(), cwd="/", start_new_session=True,
                 preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask),

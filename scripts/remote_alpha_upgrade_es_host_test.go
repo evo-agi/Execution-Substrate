@@ -1299,7 +1299,7 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		{"a SPIRE agent runs although SPIRE is switched off", func(h *upgradeHost) {
 			h.spireOff()
 			spireProcess(h.t, h.path("proc"), 4242, "/usr/local/bin/spire-agent", "run", "-config", "agent.conf")
-		}, "services", "SPIRE is neither on nor switched off: process 4242 runs spire-agent outside systemd's units; end it with sudo kill 4242"},
+		}, "services", "SPIRE is neither on nor switched off: process 4242 runs spire-agent outside systemd's units; end it with sudo kill -9 4242"},
 		{"systemd says nothing of SPIRE", func(h *upgradeHost) {
 			for _, service := range identityServicesUnits {
 				h.mark("unit-"+service, "")
