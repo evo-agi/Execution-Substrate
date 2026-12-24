@@ -14,10 +14,12 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -598,6 +600,44 @@ func TestStartRulesEGSShutdownDrainAndErrors(t *testing.T) {
 			t.Fatal("egs listener still accepts after Shutdown")
 		}
 	})
+}
+
+func StartRulesHealthHandlerAnswer(t *testing.T, service any, host string) string {
+	t.Helper()
+	field := reflect.ValueOf(service).Elem().FieldByName("httpServer")
+	if !field.IsValid() || field.IsNil() {
+		t.Fatalf("%T has no HTTP server for the health handler", service)
+	}
+	server := (*http.Server)(field.UnsafePointer())
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "http://"+host+"/health", nil)
+	server.Handler.ServeHTTP(recorder, request)
+	body := strings.TrimSpace(recorder.Body.String())
+	t.Logf("%s health answer while Started is false: %s", host, body)
+	return body
+}
+
+func TestStartRulesEGSHealthWhileNotStarted(t *testing.T) {
+	t.Parallel()
+	fixture := newTLSFixture(t)
+	service, err := egsapp.New(buildConfig(fixture))
+	if err != nil {
+		t.Fatalf("build egs app: %v", err)
+	}
+	if service.Started() {
+		t.Fatal("a new egs app reports Started before Start")
+	}
+	raw := StartRulesHealthHandlerAnswer(t, service, "egs")
+	for _, want := range []string{
+		`"status":"unhealthy"`,
+		`"ready":false`,
+		`"signer":"initialized"`,
+		`"trust_model":"loaded"`,
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("egs health answer while Started is false %q lacks %s", raw, want)
+		}
+	}
 }
 
 func StartRulesRepoRoot(t *testing.T) string {

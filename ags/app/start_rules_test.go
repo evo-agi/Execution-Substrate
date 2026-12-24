@@ -12,10 +12,12 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -659,6 +661,41 @@ func StartRulesWaitForStartedFalse(t *testing.T, service *agsapp.App) {
 			t.Fatal("Shutdown did not clear Started")
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+func StartRulesHealthHandlerAnswer(t *testing.T, service any, host string) string {
+	t.Helper()
+	field := reflect.ValueOf(service).Elem().FieldByName("httpServer")
+	if !field.IsValid() || field.IsNil() {
+		t.Fatalf("%T has no HTTP server for the health handler", service)
+	}
+	server := (*http.Server)(field.UnsafePointer())
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "http://"+host+"/health", nil)
+	server.Handler.ServeHTTP(recorder, request)
+	body := strings.TrimSpace(recorder.Body.String())
+	t.Logf("%s health answer while Started is false: %s", host, body)
+	return body
+}
+
+func TestStartRulesAGSHealthWhileNotStarted(t *testing.T) {
+	t.Parallel()
+	fixture := newTLSFixture(t)
+	service := StartRulesAGSConfigAndNew(t, StartRulesAGSConfig(fixture))
+	if service.Started() {
+		t.Fatal("a new ags app reports Started before Start")
+	}
+	raw := StartRulesHealthHandlerAnswer(t, service, "ags")
+	for _, want := range []string{
+		`"status":"unhealthy"`,
+		`"ready":false`,
+		`"server_started":"not_started"`,
+		`"signer":"initialized"`,
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("ags health answer while Started is false %q lacks %s", raw, want)
+		}
 	}
 }
 

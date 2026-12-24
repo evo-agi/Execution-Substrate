@@ -16,10 +16,12 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -823,6 +825,45 @@ func TestStartRulesESAppReadTimeout(t *testing.T) {
 		t.Fatal("partial request read a byte, want the connection closed by the read timeout")
 	} else if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 		t.Fatalf("partial request stayed open until the test deadline, want the one-second read timeout: %v", err)
+	}
+}
+
+func StartRulesHealthHandlerAnswer(t *testing.T, service any, host string) string {
+	t.Helper()
+	field := reflect.ValueOf(service).Elem().FieldByName("httpServer")
+	if !field.IsValid() || field.IsNil() {
+		t.Fatalf("%T has no HTTP server for the health handler", service)
+	}
+	server := (*http.Server)(field.UnsafePointer())
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "http://"+host+"/health", nil)
+	server.Handler.ServeHTTP(recorder, request)
+	body := strings.TrimSpace(recorder.Body.String())
+	t.Logf("%s health answer while Started is false: %s", host, body)
+	return body
+}
+
+func TestStartRulesESHealthWhileNotStarted(t *testing.T) {
+	t.Parallel()
+	stack := startDependencyStack(t, stackOptions{})
+	defer stack.shutdownAll(t)
+	cfg := buildESConfig(stack, func(cfg *esconfig.Config) {
+		cfg.State.Dir = newESStateFolder(t)
+	})
+	service := StartRulesNewES(t, cfg)
+	if service.Started() {
+		t.Fatal("a new es app reports Started before Start")
+	}
+	raw := StartRulesHealthHandlerAnswer(t, service, "es")
+	for _, want := range []string{
+		`"status":"unhealthy"`,
+		`"ready":false`,
+		`"server_started":"not_started"`,
+		`"trust_model":"loaded"`,
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("es health answer while Started is false %q lacks %s", raw, want)
+		}
 	}
 }
 
