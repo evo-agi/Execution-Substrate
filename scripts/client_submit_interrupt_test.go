@@ -175,6 +175,8 @@ type submitSignalCase struct {
 	want    submitReport
 	// The signal arrives while the script prints a report.
 	cutShort bool
+	// What the file at SUBMIT_RESPONSE must hold afterwards, when it is given.
+	saved string
 }
 
 func (tc submitSignalCase) run(t *testing.T, ws clientStubWorkspace, script string, args []string, extra map[string]string) clientScriptRun {
@@ -226,7 +228,7 @@ func TestExecuteLoopSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 		{name: "curl_ended_by_SIGINT_first", curl: curlEnds("130"), command: "python3", nth: 1, signal: syscall.SIGINT, want: noAnswerReport()},
 		{name: "unconfirmed_answer_code", curl: curlAnswers("503", unconfirmedSubmitBody), command: "python3", nth: 1, signal: syscall.SIGTERM, want: unhandledAnswerReport("503")},
 		{name: "unconfirmed_answer_body", curl: curlAnswers("503", unconfirmedSubmitBody), command: "python3", nth: 3, signal: syscall.SIGTERM, want: unhandledAnswerReport("503")},
-		{name: "unconfirmed_answer_half_recorded", curl: curlAnswers("503", unconfirmedSubmitBody), before: `MESSAGE="${message}"`, signal: syscall.SIGTERM, want: unhandledAnswerReport("503")},
+		{name: "unconfirmed_answer_half_recorded", curl: curlAnswers("503", unconfirmedSubmitBody), before: `NEXT_STEP="${next_step}"`, signal: syscall.SIGTERM, want: unhandledAnswerReport("503")},
 		{name: "unconfirmed_answer_recorded", curl: curlAnswers("503", unconfirmedSubmitBody), before: "client_print_failure_report ", signal: syscall.SIGTERM, want: unconfirmedSubmitReport()},
 		{name: "unconfirmed_answer_half_printed", curl: curlAnswers("503", unconfirmedSubmitBody), before: "printf 'next: ", signal: syscall.SIGTERM, want: unconfirmedSubmitReport(), cutShort: true},
 		{name: "unconfirmed_answer_reported", curl: curlAnswers("503", unconfirmedSubmitBody), command: "python3", nth: 4, signal: syscall.SIGTERM, want: unconfirmedSubmitReport()},
@@ -289,7 +291,14 @@ func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 		{name: "unconfirmed_answer_reported", curl: curlAnswers("503", unconfirmedSubmitBody), command: "python3", nth: 4, signal: syscall.SIGTERM, want: unconfirmedSubmitReport()},
 		{name: "refusal_reported", curl: curlAnswers("403", refusedSubmitBody), command: "python3", nth: 4, signal: syscall.SIGTERM, want: refusedSubmitReport()},
 		{name: "unconfirmed_answer_half_printed", curl: curlAnswers("503", unconfirmedSubmitBody), before: "printf 'next: ", signal: syscall.SIGTERM, want: unhandledAnswerReport("503"), cutShort: true},
-		{name: "accepted_not_saved_yet", curl: curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`), command: "cp", nth: 1, signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
+		{
+			name:   "accepted_not_saved_yet",
+			curl:   curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`),
+			before: `[[ -d "${SUBMIT_RESPONSE}" ]]`,
+			signal: syscall.SIGTERM,
+			want:   unhandledAnswerReport("202"),
+			saved:  `{"run_id":"run-0123456789abcdef"}`,
+		},
 		{name: "accepted_run_id_not_read", curl: curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`), command: "python3", nth: 1, signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
 		{name: "accepted_without_run_id", curl: curlAnswers("202", `{}`), before: "client_print_failure_report ", signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
 		{name: "accepted_without_run_id_reported", curl: curlAnswers("202", `{}`), command: "python3", nth: 2, signal: syscall.SIGTERM, want: missingRunIDReport()},
@@ -306,11 +315,18 @@ func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 			t.Parallel()
 			ws := newClientStubWorkspace(t)
 			isolateMktemp(t, ws)
+			responsePath := filepath.Join(ws.dir, "submit-response.json")
 			run := tc.run(t, ws, "scripts/40_submit.sh", nil, map[string]string{
 				"SUBMIT_JSON":     writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
-				"SUBMIT_RESPONSE": filepath.Join(ws.dir, "submit-response.json"),
+				"SUBMIT_RESPONSE": responsePath,
 			})
 			wantSubmitReport(t, run, tc.want, tc.cutShort)
+			if tc.saved != "" {
+				saved, err := os.ReadFile(responsePath)
+				if err != nil || strings.TrimSpace(string(saved)) != tc.saved {
+					t.Errorf("SUBMIT_RESPONSE holds %q (%v), want the answer %s", saved, err, tc.saved)
+				}
+			}
 			wantNoLeftoverTempFiles(t, ws.dir)
 		})
 	}
