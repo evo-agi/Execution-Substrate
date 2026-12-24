@@ -1142,9 +1142,11 @@ qualify_supported_substrate() {
 import json
 import os
 import pathlib
+import re
 import ssl
 import sys
 import urllib.request
+from decimal import Decimal
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -1168,7 +1170,10 @@ if not isinstance(leader, str) or not leader.strip():
     raise SystemExit("nomad: leader missing")
 
 agent = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
-config = agent.get("config") or {}
+if not isinstance(agent, dict):
+    raise SystemExit("nomad: the /v1/agent/self answer is not a JSON object")
+raw_config = agent.get("config")
+config = raw_config if isinstance(raw_config, dict) else {}
 if config.get("DevMode") is True:
     raise SystemExit("nomad: agent reports DevMode=true; this VM is not a supported profile")
 # Nomad reports "true" or "false", as a string.
@@ -1176,6 +1181,133 @@ stats = agent.get("stats") if isinstance(agent.get("stats"), dict) else {}
 serf = stats.get("serf") if isinstance(stats.get("serf"), dict) else {}
 if serf.get("encrypted") != "true":
     raise SystemExit("nomad: the agent does not encrypt its gossip; it reads the keyring this script writes only when it starts, so restart nomad.service (sudo systemctl restart nomad) and rerun")
+
+# Nomad reports the configured server GC thresholds in config.Server as Go
+# duration strings; an empty string means Nomad's default. The supported
+# setup keeps jobs for 24h and leaves evaluation collection at Nomad's
+# 1 hour default.
+JOB_RETENTION_NS = 24 * 3600 * 1_000_000_000
+EVAL_RETENTION_FLOOR_NS = 3600 * 1_000_000_000
+CONFIG_HINT = (
+    "check /etc/nomad.d (nomad.hcl and any later *.hcl or *.json file there, "
+    "or a later value in the same file) and restart nomad.service"
+)
+_DURATION_UNITS = {
+    "ns": 1,
+    "us": 1_000,
+    "µs": 1_000,
+    "μs": 1_000,
+    "ms": 1_000_000,
+    "s": 1_000_000_000,
+    "m": 60_000_000_000,
+    "h": 3_600_000_000_000,
+}
+
+
+def parse_duration_ns(text):
+    sign = 1
+    if text[0] in "+-":
+        if text[0] == "-":
+            sign = -1
+        text = text[1:]
+    if text == "":
+        return None
+    if text == "0":
+        return 0
+    total = 0
+    while text:
+        match = re.match(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", text)
+        if match is None:
+            return None
+        number = match.group(0)
+        text = text[match.end():]
+        unit_match = re.match(r"[^0-9.]+", text)
+        if unit_match is None:
+            return None
+        unit = unit_match.group(0)
+        if unit not in _DURATION_UNITS:
+            return None
+        text = text[unit_match.end():]
+        total += int(Decimal(number) * _DURATION_UNITS[unit])
+    return sign * total
+
+
+JSON_TYPE_NAMES = {
+    type(None): "null",
+    bool: "boolean",
+    int: "number",
+    float: "number",
+    str: "string",
+    list: "array",
+    dict: "object",
+}
+
+
+def json_type_name(value):
+    return JSON_TYPE_NAMES.get(type(value), "object")
+
+
+def server_config_value(agent, field):
+    config_value = agent.get("config")
+    if "config" not in agent:
+        raise SystemExit("nomad: the /v1/agent/self answer is missing config; " + CONFIG_HINT)
+    if not isinstance(config_value, dict):
+        raise SystemExit(
+            f"nomad: the /v1/agent/self answer reports config as {json_type_name(config_value)} "
+            f"{json.dumps(config_value)}, not an object; " + CONFIG_HINT
+        )
+    if "Server" not in config_value:
+        raise SystemExit("nomad: the /v1/agent/self answer is missing config.Server; " + CONFIG_HINT)
+    server = config_value.get("Server")
+    if not isinstance(server, dict):
+        raise SystemExit(
+            f"nomad: the /v1/agent/self answer reports config.Server as {json_type_name(server)} "
+            f"{json.dumps(server)}, not an object; " + CONFIG_HINT
+        )
+    if field not in server:
+        raise SystemExit(f"nomad: the /v1/agent/self answer is missing config.Server.{field}; " + CONFIG_HINT)
+    value = server[field]
+    if not isinstance(value, str):
+        raise SystemExit(
+            f"nomad: the /v1/agent/self answer reports config.Server.{field} as {json_type_name(value)} "
+            f"{json.dumps(value)}, not a string duration; " + CONFIG_HINT
+        )
+    return value
+
+
+job_raw = server_config_value(agent, "JobGCThreshold")
+if job_raw == "":
+    raise SystemExit(
+        "nomad: the running agent's job retention (config.Server.JobGCThreshold) is "
+        "\"\" (unset; Nomad's default is 4h), not the documented 24h (24 hours); " + CONFIG_HINT
+    )
+job_ns = parse_duration_ns(job_raw)
+if job_ns is None:
+    raise SystemExit(
+        f"nomad: the running agent reports config.Server.JobGCThreshold={json.dumps(job_raw)}, "
+        "which is not a duration; " + CONFIG_HINT
+    )
+if job_ns != JOB_RETENTION_NS:
+    raise SystemExit(
+        f"nomad: the running agent's job retention (config.Server.JobGCThreshold) is {json.dumps(job_raw)}, "
+        "not the documented 24h (24 hours); " + CONFIG_HINT
+    )
+
+eval_raw = server_config_value(agent, "EvalGCThreshold")
+if eval_raw == "":
+    eval_ns = EVAL_RETENTION_FLOOR_NS
+else:
+    eval_ns = parse_duration_ns(eval_raw)
+    if eval_ns is None:
+        raise SystemExit(
+            f"nomad: the running agent reports config.Server.EvalGCThreshold={json.dumps(eval_raw)}, "
+            "which is not a duration; " + CONFIG_HINT
+        )
+if eval_ns < EVAL_RETENTION_FLOOR_NS:
+    raise SystemExit(
+        f"nomad: the running agent's evaluation retention (config.Server.EvalGCThreshold) is {json.dumps(eval_raw)}, "
+        "below the documented floor of 1h (1 hour, Nomad's default when unset); " + CONFIG_HINT
+    )
 
 try:
     nodes = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"))
