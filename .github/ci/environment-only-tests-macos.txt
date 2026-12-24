@@ -330,6 +330,7 @@ skips-itself execution-substrate/scripts TestUserIdentityStopSignalsLeaveNoHalfC
 skips-itself execution-substrate/scripts TestVaultSetupChecksOwnersAsRoot
 skips-itself execution-substrate/scripts TestVaultSetupFindsAndRepairs
 skips-itself execution-substrate/scripts TestVaultSetupFromEmpty
+skips-itself execution-substrate/scripts TestVaultSetupGivesVaultItsDataFolderAsRoot
 skips-itself execution-substrate/scripts TestVaultSetupInitGoesBack
 skips-itself execution-substrate/scripts TestVaultSetupNamesWhatIsNotItsOwn
 skips-itself execution-substrate/scripts TestVaultSetupRefusals

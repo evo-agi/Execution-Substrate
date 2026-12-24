@@ -124,6 +124,22 @@ func TestVaultClientRefusesAWrongSetupOfARealVault(t *testing.T) {
 			t.Fatalf("Sign after the rotation = %x, %v; want a refusal", signature, err)
 		}
 	})
+	t.Run("a role with another kind of token", func(t *testing.T) {
+		for role, change := range map[string]map[string]any{
+			"stored":     {"token_type": "default"},
+			"long-lived": {"token_ttl": "61s"},
+		} {
+			f := v.fixture(t, role)
+			f.PutSecret(t, "token", "value")
+			if _, err := f.Store.Read(t.Context(), "token"); err != nil {
+				t.Fatalf("%s: before the change: %v", role, err)
+			}
+			v.call(t, http.MethodPost, "auth/cert/certs/"+role, change)
+			if _, err := f.Store.Read(t.Context(), "token"); err == nil || err.Error() != `Vault's role "`+role+`" does not give out batch tokens that live 1 to 60 seconds; run the Vault setup again` {
+				t.Errorf("%s: Read: %v", role, err)
+			}
+		}
+	})
 	t.Run("a secret without its value", func(t *testing.T) {
 		v.call(t, http.MethodPost, "secrets/data/ags/empty", map[string]any{"data": map[string]string{"other": "text"}})
 		if _, err := f.Store.Read(t.Context(), "empty"); err == nil || errors.Is(err, secretstore.ErrNotFound) || !strings.Contains(err.Error(), "is 0 bytes") {

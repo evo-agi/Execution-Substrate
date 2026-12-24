@@ -3,6 +3,9 @@ package vault_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -11,10 +14,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -118,7 +124,11 @@ func answer(w http.ResponseWriter, status int, body string) {
 }
 
 func loginAnswer(token string) string {
-	encoded, err := json.Marshal(map[string]any{"auth": map[string]string{"client_token": token}})
+	return loginAnswerOfKind(token, "batch", 60)
+}
+
+func loginAnswerOfKind(token, kind string, seconds int) string {
+	encoded, err := json.Marshal(map[string]any{"auth": map[string]any{"client_token": token, "token_type": kind, "lease_duration": seconds}})
 	if err != nil {
 		panic(err)
 	}
@@ -242,7 +252,7 @@ func TestFailuresSayWhatIsWrongAndRepeatNoAnswer(t *testing.T) {
 		want   string
 	}
 	loginTests := []test{
-		{"sealed", 503, sealed, secretstore.ErrUnavailable, "secret store unavailable: Vault is sealed; unseal it"},
+		{"sealed", 503, sealed, secretstore.ErrUnavailable, `secret store unavailable: Vault is sealed and cannot log in as role "ags"; unseal it`},
 		{"another 503", 503, words, secretstore.ErrUnavailable, `secret store unavailable: Vault failed to log in as role "ags" (HTTP 503); see Vault's log`},
 		{"a 503 with more words than sealed", 503, `{"errors":["Vault is sealed","` + leak + `"]}`, secretstore.ErrUnavailable, `secret store unavailable: Vault failed to log in as role "ags" (HTTP 503); see Vault's log`},
 		{"bad request", 400, words, secretstore.ErrRefused, `secret store refused: Vault does not accept the login certificate for role "ags" (HTTP 400); run the Vault setup again`},
@@ -257,8 +267,17 @@ func TestFailuresSayWhatIsWrongAndRepeatNoAnswer(t *testing.T) {
 		{"a token with a line end", 200, loginAnswer(leak + "\r\nX-Other: 1"), nil, `the answer to the request to log in as role "ags" is not one Vault gives; check that the secret store's address is Vault's`},
 		{"a token with a space", 200, loginAnswer(leak + " "), nil, `the answer to the request to log in as role "ags" is not one Vault gives; check that the secret store's address is Vault's`},
 	}
+	for name, body := range map[string]string{
+		"a token that Vault stores":       loginAnswerOfKind(leak, "service", 60),
+		"a token of a kind with a leak":   loginAnswerOfKind(leak, leak, 60),
+		"a token without a kind":          loginAnswerOfKind(leak, "", 60),
+		"a token that lives 61 seconds":   loginAnswerOfKind(leak, "batch", 61),
+		"a token that does not say until": loginAnswerOfKind(leak, "batch", 0),
+	} {
+		loginTests = append(loginTests, test{name, 200, body, nil, `Vault's role "ags" does not give out batch tokens that live 1 to 60 seconds; run the Vault setup again`})
+	}
 	readTests := []test{
-		{"sealed", 503, sealed, secretstore.ErrUnavailable, "secret store unavailable: Vault is sealed; unseal it"},
+		{"sealed", 503, sealed, secretstore.ErrUnavailable, `secret store unavailable: Vault is sealed and cannot read secret "token" of role "ags"; unseal it`},
 		{"forbidden", 403, words, secretstore.ErrRefused, `secret store refused: Vault does not allow the service to read secret "token" of role "ags"; run the Vault setup again`},
 		{"not found", 404, words, secretstore.ErrNotFound, `secret not found: Vault holds no secret "token" for role "ags"; store it with the Vault setup`},
 		{"bad request", 400, words, nil, `Vault gave an unexpected answer to the request to read secret "token" of role "ags" (HTTP 400); see Vault's log`},
@@ -271,7 +290,7 @@ func TestFailuresSayWhatIsWrongAndRepeatNoAnswer(t *testing.T) {
 		{"too long an answer", 200, inData(`"x"`) + strings.Repeat(" ", 1<<20), nil, `the answer to the request to read secret "token" of role "ags" is not one Vault gives; check that the secret store's address is Vault's`},
 	}
 	signTests := []test{
-		{"sealed", 503, sealed, secretstore.ErrUnavailable, "secret store unavailable: Vault is sealed; unseal it"},
+		{"sealed", 503, sealed, secretstore.ErrUnavailable, `secret store unavailable: Vault is sealed and cannot sign with key "signing-1" as role "ags"; unseal it`},
 		{"forbidden", 403, words, secretstore.ErrRefused, `secret store refused: Vault does not allow the service to sign with key "signing-1" as role "ags"; run the Vault setup again`},
 		{"bad request", 400, words, nil, `Vault has no ed25519 key "signing-1" to sign with; make it with the Vault setup`},
 		{"not found", 404, words, nil, `Vault gave an unexpected answer to the request to sign with key "signing-1" as role "ags" (HTTP 404); see Vault's log`},
@@ -402,43 +421,343 @@ func TestACallOnAConnectionThatVaultClosedIsSentAgain(t *testing.T) {
 	}
 }
 
+// The words for each problem are the client's own. Go checks the name of a
+// certificate before its CA, and its error repeats the names, so whoever
+// listens on the store's port could otherwise write into the service's log.
 func TestTheServerMustBeTheConfiguredStore(t *testing.T) {
 	t.Parallel()
 
-	answering := answers(http.StatusOK, signatureAnswer(goodSignature))
+	// stranger makes the server show a certificate of its own making, and the
+	// store trust the CA of it if trusted is set.
+	stranger := func(trusted bool, change func(*x509.Certificate)) func(*testing.T, *vault.Settings, *tls.Config) {
+		return func(t *testing.T, settings *vault.Settings, server *tls.Config) {
+			template := &x509.Certificate{
+				SerialNumber: big.NewInt(1),
+				NotBefore:    time.Now().Add(-time.Hour),
+				NotAfter:     time.Now().Add(time.Hour),
+				DNSNames:     []string{"vault.internal"},
+				ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			}
+			change(template)
+			certificate := selfSigned(t, template)
+			server.Certificates = []tls.Certificate{certificate}
+			settings.ServerName = "vault.internal"
+			if trusted {
+				settings.RootCAs = x509.NewCertPool()
+				settings.RootCAs.AddCert(certificate.Leaf)
+			}
+		}
+	}
+	const otherCA, otherName, ended = "its certificate is not from a configured CA", "its certificate is not for the configured server name", "its certificate has ended or is not valid yet"
 	for name, test := range map[string]struct {
-		change func(*testing.T, *vault.Settings)
-		option serverOption
+		change  func(*testing.T, *vault.Settings, *tls.Config)
+		problem string
 	}{
-		"a certificate from another CA": {change: func(t *testing.T, s *vault.Settings) {
+		"a certificate from another CA": {func(t *testing.T, s *vault.Settings, _ *tls.Config) {
 			s.RootCAs = pool(secretstoretest.NewServerCertificate(t).CA)
-		}},
-		"a certificate with another name": {change: func(_ *testing.T, s *vault.Settings) {
+		}, otherCA},
+		"a certificate with another name": {func(_ *testing.T, s *vault.Settings, _ *tls.Config) {
 			s.ServerName = "vault.internal"
-		}},
-		"TLS 1.2": {option: func(c *tls.Config) { c.MaxVersion = tls.VersionTLS12 }},
+		}, otherName},
+		"a stranger's certificate with line ends in its name": {stranger(false, func(c *x509.Certificate) {
+			c.DNSNames = []string{"x\n" + leak + "\x1b[2J"}
+		}), otherName},
+		"a stranger's certificate with the right name": {stranger(false, func(c *x509.Certificate) {
+			c.Subject.CommonName = leak + "\n"
+		}), otherCA},
+		"a certificate that has ended": {stranger(true, func(c *x509.Certificate) {
+			c.NotAfter = time.Now().Add(-time.Minute)
+		}), ended},
+		"a certificate that is not valid yet": {stranger(true, func(c *x509.Certificate) {
+			c.NotBefore = time.Now().Add(time.Minute)
+		}), ended},
+		"a certificate for clients": {stranger(true, func(c *x509.Certificate) {
+			c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+		}), "its certificate cannot be trusted"},
+		"TLS 1.2": {func(_ *testing.T, _ *vault.Settings, server *tls.Config) {
+			server.MaxVersion = tls.VersionTLS12
+		}, "remote error: tls: protocol version not supported"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			var options []serverOption
-			if test.option != nil {
-				options = append(options, test.option)
-			}
-			s := newServer(t, answering, options...)
-			if test.change != nil {
-				test.change(t, &s.settings)
-			}
+			var server *tls.Config
+			s := newServer(t, answers(http.StatusOK, signatureAnswer(goodSignature)), func(config *tls.Config) {
+				config.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) { return server, nil }
+			})
+			server = s.http.TLS.Clone()
+			server.GetConfigForClient = nil
+			test.change(t, &s.settings, server)
 			_, err := s.store(t).Sign(t.Context(), "signing-1", []byte("message"))
-			if !errors.Is(err, secretstore.ErrUnavailable) || !strings.HasPrefix(err.Error(), "secret store unavailable: cannot reach Vault at "+s.http.URL+` to log in as role "ags"; check the vault service: `) {
-				t.Errorf("Sign: %v", err)
-			}
-			if strings.Count(err.Error(), s.http.URL) != 1 {
-				t.Errorf("the error names the address more than once: %v", err)
+			want := "secret store unavailable: cannot reach Vault at " + s.http.URL + ` to log in as role "ags"; check the vault service: ` + test.problem
+			if !errors.Is(err, secretstore.ErrUnavailable) || err.Error() != want {
+				t.Errorf("Sign: %q\nwant  %q", err, want)
 			}
 			if len(s.seen()) != 0 {
 				t.Errorf("the server saw %d requests", len(s.seen()))
 			}
 		})
+	}
+}
+
+func selfSigned(t *testing.T, template *x509.Certificate) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
+}
+
+// The text of an error of net/http holds the part of an answer that it could
+// not read. After the login that can be anything, the token included.
+func TestAnErrorRepeatsNothingOfABrokenAnswer(t *testing.T) {
+	t.Parallel()
+
+	const noHTTPS, ended = "what answers there does not speak HTTPS as Vault does", "the connection ended before the whole answer was there"
+	for name, test := range map[string]struct{ text, problem string }{
+		"no HTTP":             {leak + "\r\n\r\n", noHTTPS},
+		"a status":            {"HTTP/1.1 " + leak + " OK\r\n\r\n", noHTTPS},
+		"a header":            {"HTTP/1.1 200 OK\r\n" + leak + "\r\n\r\n", noHTTPS},
+		"a place to go to":    {"HTTP/1.1 307 X\r\nContent-Length: 0\r\nLocation: https://%zz" + leak + "\r\n\r\n", noHTTPS},
+		"a length":            {"HTTP/1.1 200 OK\r\nContent-Length: " + leak + "\r\n\r\n", noHTTPS},
+		"an encoding":         {"HTTP/1.1 200 OK\r\nTransfer-Encoding: " + leak + "\r\n\r\n", noHTTPS},
+		"a part of a body":    {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + leak + "\r\n", noHTTPS},
+		"half a body":         {"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + leak, ended},
+		"a whole secret less": {"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + `{"data":{"data":{"value":"` + leak + `"}}}`, ended},
+		"nothing":             {"", ended},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/auth/cert/login" {
+					answer(w, http.StatusOK, loginAnswer(token))
+					return
+				}
+				connection, _, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = io.WriteString(connection, test.text)
+				_ = connection.Close()
+			})
+			secret, err := s.store(t).Read(t.Context(), "token")
+			want := "secret store unavailable: cannot reach Vault at " + s.http.URL + ` to read secret "token" of role "ags"; check the vault service: ` + test.problem
+			if secret != "" || !errors.Is(err, secretstore.ErrUnavailable) || err.Error() != want {
+				t.Errorf("Read = %q, %q\nwant  %q", secret, err, want)
+			}
+		})
+	}
+}
+
+func TestAnErrorKeepsWhatTheSystemSays(t *testing.T) {
+	t.Parallel()
+
+	s := newServer(t, answers(http.StatusOK, "{}"))
+	s.http.Close()
+	want := "secret store unavailable: cannot reach Vault at " + s.http.URL + ` to log in as role "ags"; check the vault service: dial tcp ` + strings.TrimPrefix(s.http.URL, "https://") + ": connect: connection refused"
+	if _, err := s.store(t).Read(t.Context(), "token"); !errors.Is(err, secretstore.ErrUnavailable) || err.Error() != want {
+		t.Errorf("Read: %v\nwant  %s", err, want)
+	}
+}
+
+// Vault answers such a certificate with 500, like a fault of its own, and a
+// caller that tries again until it works would never end.
+func TestALoginCertificateOutsideItsTimeIsRefused(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	for name, valid := range map[string][2]time.Time{
+		"ended":         {now.Add(-2 * time.Hour), now.Add(-time.Hour)},
+		"not valid yet": {now.Add(time.Hour), now.Add(2 * time.Hour)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newServer(t, answers(http.StatusOK, `{"data":{"data":{"value":"secret"}}}`))
+			s.settings.Certificate = selfSigned(t, &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: valid[0], NotAfter: valid[1]})
+			want := fmt.Sprintf(`secret store refused: the login certificate for role "ags" is valid from %s to %s, and this host's clock says `, valid[0].Format(time.RFC3339), valid[1].Format(time.RFC3339))
+			if _, err := s.store(t).Read(t.Context(), "token"); !errors.Is(err, secretstore.ErrRefused) || !strings.HasPrefix(err.Error(), want) || !strings.HasSuffix(err.Error(), "; set the clock right, or run the Vault setup again") {
+				t.Errorf("Read: %v\nwant  %s", err, want)
+			}
+			if len(s.seen()) != 0 {
+				t.Errorf("the store asked the server %d times", len(s.seen()))
+			}
+		})
+	}
+}
+
+// A connection that net/http is making goes on after the call that wanted it.
+// It must not stay for as long as the other side likes.
+func TestACallThatGaveUpLeavesNoConnection(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a server that accepts and says nothing", func(t *testing.T) {
+		t.Parallel()
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		s := newServer(t, answers(http.StatusOK, "{}"))
+		s.settings.BaseURL, s.settings.Timeout = "https://"+listener.Addr().String(), time.Second
+		if _, err := s.store(t).Read(t.Context(), "token"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Read: %v, want a timeout", err)
+		}
+		connection, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer connection.Close()
+		if err := connection.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, connection); err != nil {
+			t.Errorf("10 seconds after the call gave up its connection is still there: %v", err)
+		}
+	})
+	t.Run("a server that does not accept", func(t *testing.T) {
+		t.Parallel()
+		s := newServer(t, answers(http.StatusOK, "{}"))
+		s.settings.Timeout = time.Second
+		dial, address := s.store(t).Transport().DialContext, fullListener(t)
+		ended := make(chan error, 1)
+		go func() {
+			connection, err := dial(context.Background(), "tcp", address)
+			if err == nil {
+				_ = connection.Close()
+			}
+			ended <- err
+		}()
+		select {
+		case err := <-ended:
+			var limit net.Error
+			if !errors.As(err, &limit) || !limit.Timeout() {
+				t.Errorf("the connection ended with %v, want a timeout", err)
+			}
+		case <-time.After(20 * time.Second):
+			t.Error("after 20 seconds the store still tries to connect, with a timeout of 1")
+		}
+	})
+}
+
+// fullListener returns the address of a socket that listens and whose queue is
+// full, so the system answers no further connection.
+func fullListener(t *testing.T) string {
+	t.Helper()
+	socket, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Close(socket) })
+	if err := syscall.Bind(socket, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Listen(socket, 0); err != nil {
+		t.Fatal(err)
+	}
+	name, err := syscall.Getsockname(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := fmt.Sprintf("127.0.0.1:%d", name.(*syscall.SockaddrInet4).Port)
+	for range 100 {
+		connection, err := net.DialTimeout("tcp", address, 300*time.Millisecond)
+		if err != nil {
+			return address
+		}
+		t.Cleanup(func() { _ = connection.Close() })
+	}
+	t.Fatal("the queue of the socket does not fill up")
+	return ""
+}
+
+// A caller that gives up has learned nothing about the store.
+func TestACallerThatGivesUpGetsNoVerdictOnTheStore(t *testing.T) {
+	t.Parallel()
+
+	arrived, release := make(chan struct{}), make(chan struct{})
+	s := newServer(t, func(http.ResponseWriter, *http.Request) {
+		close(arrived)
+		<-release
+	})
+	defer close(release)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	go func() {
+		<-arrived
+		cancel(errors.New("terminated signal received"))
+	}()
+	_, err := s.store(t).Read(ctx, "token")
+	want := "the caller gave up while Vault at " + s.http.URL + ` was asked to log in as role "ags": context canceled`
+	if !errors.Is(err, context.Canceled) || errors.Is(err, secretstore.ErrUnavailable) || err.Error() != want {
+		t.Errorf("Read: %v\nwant  %s", err, want)
+	}
+}
+
+// The caller's own time limit is one like the store's, whatever reason the
+// caller gave for it.
+func TestTheCallersTimeLimitIsATimeLimit(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	s := newServer(t, func(http.ResponseWriter, *http.Request) { <-release })
+	defer close(release)
+	ctx, cancel := context.WithTimeoutCause(t.Context(), 500*time.Millisecond, errors.New("the caller's reason"))
+	defer cancel()
+	_, err := s.store(t).Read(ctx, "token")
+	want := "secret store unavailable: Vault at " + s.http.URL + ` did not answer in time to log in as role "ags"; check the vault service: context deadline exceeded`
+	if !errors.Is(err, secretstore.ErrUnavailable) || !errors.Is(err, context.DeadlineExceeded) || err.Error() != want {
+		t.Errorf("Read: %v\nwant  %s", err, want)
+	}
+}
+
+// The limits for a connection start a moment after the one for the whole call
+// and are as long, so either can be the first to run out. The error is the
+// same.
+func TestALimitForTheConnectionIsATimeLimit(t *testing.T) {
+	t.Parallel()
+
+	s := newServer(t, func(http.ResponseWriter, *http.Request) {})
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	s.settings.BaseURL = "https://" + silent.Addr().String()
+	s.settings.Timeout = 30 * time.Second
+	store := s.store(t)
+	store.Transport().TLSHandshakeTimeout = 100 * time.Millisecond
+
+	_, err = store.Read(t.Context(), "token")
+	want := "secret store unavailable: Vault at " + s.settings.BaseURL + ` did not answer in time to log in as role "ags"; check the vault service: context deadline exceeded`
+	if !errors.Is(err, secretstore.ErrUnavailable) || !errors.Is(err, context.DeadlineExceeded) || err.Error() != want {
+		t.Errorf("Read: %v\nwant  %s", err, want)
+	}
+}
+
+// A login for each call is cheap because the connection stays open.
+func TestCallsShareAConnection(t *testing.T) {
+	t.Parallel()
+
+	s := newServer(t, answers(http.StatusOK, signatureAnswer(goodSignature)))
+	store, connections := s.store(t), map[string]bool{}
+	for range 5 {
+		if _, err := store.Sign(t.Context(), "signing-1", []byte("message")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, r := range s.seen() {
+		connections[r.RemoteAddr] = true
+	}
+	if len(connections) != 1 {
+		t.Errorf("5 calls, one after the other, used %d connections, want 1", len(connections))
 	}
 }
 
@@ -564,6 +883,7 @@ func TestNewRefusesIncompleteSettings(t *testing.T) {
 		"the certificate for the login to the secret store is missing":                                            func(s *vault.Settings) { s.Certificate.PrivateKey = nil },
 		"the certificate for the login to the secret store is missing ":                                           func(s *vault.Settings) { s.Certificate.Certificate = nil },
 		`the secret store role "../es" is not 1 to 63 lower-case letters`:                                         func(s *vault.Settings) { s.Role = "../es" },
+		"the certificate for the login to the secret store cannot be read: ":                                      func(s *vault.Settings) { s.Certificate.Certificate = [][]byte{[]byte("none")} },
 		"the secret store's timeout must be greater than 0":                                                       func(s *vault.Settings) { s.Timeout = 0 },
 		"the secret store's timeout must be greater than 0 ":                                                      func(s *vault.Settings) { s.Timeout = -1 },
 	} {

@@ -1329,6 +1329,34 @@ func TestVaultSetupSeesThatVaultCannotReadItsFilesAsRoot(t *testing.T) {
 	}
 }
 
+// Vault runs as an account of its own and writes to its data folder.
+func TestVaultSetupGivesVaultItsDataFolderAsRoot(t *testing.T) {
+	t.Parallel()
+	needsLinuxHost(t)
+	if os.Geteuid() != 0 {
+		t.Skip("needs root, to give a folder to another account")
+	}
+	// This stand-in for Vault says whose the folder is, and ends.
+	binary := filepath.Join(t.TempDir(), "vault")
+	h := newHostWithoutVault(t, binary)
+	script := fmt.Sprintf("#!/bin/sh\nstat -c 'data folder: %%U %%G %%a' %s/data-*\n", h.path("var/vault"))
+	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.runWith(t, map[string]any{"wait_seconds": 5}, "init", vaultInitAnswers[0]).requireFailure(t, "Vault does not answer after 5 seconds")
+	account, err := user.Lookup("nobody")
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := user.LookupGroupId(account.Gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "data folder: nobody " + group.Name + " 700\n"; !strings.Contains(string(h.read(t, "systemd/journal")), want) {
+		t.Errorf("Vault did not say %q:\n%s", want, h.read(t, "systemd/journal"))
+	}
+}
+
 func TestVaultSetupChecksOwnersAsRoot(t *testing.T) {
 	t.Parallel()
 	needsLinuxHost(t)

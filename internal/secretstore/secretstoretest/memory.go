@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -109,7 +110,10 @@ func (m *Memory) Sign(ctx context.Context, key string, message []byte) ([]byte, 
 }
 
 func (m *Memory) ready(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
+	switch err := ctx.Err(); {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("the caller gave up: %w", err)
+	case err != nil:
 		return fmt.Errorf("%w: %w", secretstore.ErrUnavailable, err)
 	}
 	if !m.available() {

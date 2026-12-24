@@ -18,15 +18,16 @@ import (
 const (
 	// MaxSecretBytes is the longest secret a Store gives out.
 	MaxSecretBytes = 64 << 10
-	// MaxMessageBytes is the longest message a Store signs. The longest one
-	// a service signs is an artifact's evidence, at most 256 KiB
-	// (ars/contract.MaxJSONBlobBytes).
-	MaxMessageBytes = 512 << 10
+	// MaxMessageBytes is the longest message a Store signs. A service signs a
+	// short statement that holds the SHA-256 of a document, and not the
+	// document, so that a store whose keys sign only short messages will do.
+	MaxMessageBytes = 4 << 10
 )
 
 // A failed call of a Store matches at most one of these with errors.Is. A
 // failure that matches none is a mistake of the caller, such as a name the
-// rules refuse, or something in the store that a retry does not repair.
+// rules refuse, something in the store that a retry does not repair, or
+// context.Canceled for a caller that gave up.
 var (
 	// ErrUnavailable: the store cannot be reached, is sealed, did not answer
 	// in time or has a fault of its own. The same call can work later.
@@ -41,8 +42,8 @@ var (
 // Store is one service's access to the store that holds its secrets. Its
 // methods can be called from several goroutines at once.
 //
-// An error of a Store names the secret or key and what to do. It never holds
-// a secret, a token or text that the store answered.
+// An error of a Store names the secret, the key or the service's role, and what
+// to do. It never holds a secret, a token or text that the store sent.
 type Store interface {
 	// Read returns the secret called name in the service's own folder.
 	Read(ctx context.Context, name string) (string, error)
@@ -121,8 +122,9 @@ func (s *Signer) Sign(ctx context.Context, message []byte) ([]byte, error) {
 	return signature, nil
 }
 
-// signerCheckMessage is what Check signs. It is not JSON, and every document
-// a service signs is, so its signature cannot pass for one of theirs.
+// signerCheckMessage is what Check signs. It is neither a document of a
+// service, which all are JSON, nor a statement about one, so its signature
+// cannot pass for one of theirs.
 const signerCheckMessage = "execution-substrate: this signature only shows that the secret store signs with the configured key"
 
 // Check shows that the store lets this service sign with the key and that the

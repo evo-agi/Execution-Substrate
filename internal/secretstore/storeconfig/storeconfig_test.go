@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -210,6 +211,41 @@ func TestOpenRefusesFilesThatCannotServe(t *testing.T) {
 			// The second line of the PEM text is the first of the key.
 			if key := strings.Split(string(login.Key), "\n")[1]; strings.Contains(err.Error(), key) {
 				t.Errorf("the error repeats the private key: %v", err)
+			}
+		})
+	}
+}
+
+// Opening a named pipe waits until somebody writes into it. A start that hangs
+// says nothing about why.
+func TestOpenDoesNotWaitForANamedPipe(t *testing.T) {
+	t.Parallel()
+
+	for key, file := range map[string]func(*storeconfig.Config) *string{
+		"root_ca_file":     func(c *storeconfig.Config) *string { return &c.RootCAFile },
+		"client_cert_file": func(c *storeconfig.Config) *string { return &c.ClientCertFile },
+		"client_key_file":  func(c *storeconfig.Config) *string { return &c.ClientKeyFile },
+	} {
+		t.Run(key, func(t *testing.T) {
+			t.Parallel()
+			config := secretstoretest.WriteConfig(t, "https://127.0.0.1:8200", "ags", secretstoretest.NewServerCertificate(t), secretstoretest.NewLoginCertificate(t, "ags"))
+			pipe := filepath.Join(t.TempDir(), "pipe")
+			if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			*file(&config) = pipe
+			ended := make(chan error, 1)
+			go func() {
+				_, err := config.Open("ags")
+				ended <- err
+			}()
+			select {
+			case err := <-ended:
+				if want := "secret_store." + key + " " + pipe + " is not a regular file"; err == nil || err.Error() != want {
+					t.Errorf("Open: %v\nwant  %s", err, want)
+				}
+			case <-time.After(20 * time.Second):
+				t.Error("Open still waits after 20 seconds")
 			}
 		})
 	}
