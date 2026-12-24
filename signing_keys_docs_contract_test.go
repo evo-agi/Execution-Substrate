@@ -28,6 +28,7 @@ func TestSigningKeysInTheStoreAreDocumented(t *testing.T) {
 			"Whoever can sign with the AGS key can publish as any publisher, and whoever can sign with the EGS key can allow any signer, so ES's publisher checks, including workload grants that name the signer, hold only while nobody else can use those keys.",
 			"- Each host has its own AGS key and its own EGS key. They are made inside the host's secret store and do not leave it: AGS and EGS send what they sign to the store and get a signature back ([secret_store.md](secret_store.md)). No configuration file holds a private key.",
 			"A signature that does not verify under it is not used, so a wrong name or a wrong public key stops the service at its start.",
+			"- `scripts/vault_setup.sh` makes the keys and writes the name and the public half of each into `/etc/execution-substrate/secret-store/ags.json` and `egs.json`, beside the `secret_store` group that the service needs.",
 			"It is a name: ES verifies with the key itself.",
 			"make it from the role, `ags` or `egs`, a hyphen, and the first 16 hex digits of the SHA-256 of the public key, so a new key gets a new key ID.",
 			"Its `configure --new-signing-key` makes the next key of a service, which changes nothing until the service's configuration names it.",
@@ -40,6 +41,9 @@ func TestSigningKeysInTheStoreAreDocumented(t *testing.T) {
 			"or that is not a regular file, since whoever writes it chooses the key: the check is on the opened file.",
 			"- AGS and EGS check `signer.public_key_hex`, and use no signature that does not verify under it (`secret_store.md`, section 3), so neither can sign with a known key.",
 			"and there is no value for a private one (`private_key_hex`), so no configuration it ships or a script writes can give a real",
+		}},
+		{contracts, "- Signing-key rotation:", "", []string{
+			"AGS and EGS name one key of the secret store each in their configuration files, so moving to another key is a configuration change and a restart (section 3B).",
 		}},
 		{".docs/system_overview/remote_supported_host_alpha.md", "## Remote Signing Key Rotation", "After the rotation ES refuses evidence sealed with the old AGS key.", []string{
 			"The rotation changes only `ags.json`, `egs.json`, `es.json` and ARS's index file; it does not change a binary, a unit file, TLS material, `ars.json`, a key in the store, or a blob ARS stores.",
