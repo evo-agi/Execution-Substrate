@@ -7775,9 +7775,9 @@ runs still use SPIRE.
   is gone
 - a unit other than `es.service`, such as Vault's, needs or starts one of the
   services
-- `es.service` names one of them in a file outside `/etc/systemd/system`, or in
-  a setting that goes on over several lines or ends in a backslash, or needs one
-  although none of its files says so
+- `es.service` names one of them in a file outside `/etc/systemd/system` or with
+  Windows line ends, or in a setting that goes on over several lines or ends in
+  a backslash, or needs one although none of its files says so
 - `es.service` names one of them, or a SPIRE folder, in any other setting, such
   as a wait for the agent's socket: ES may not start again without SPIRE
 

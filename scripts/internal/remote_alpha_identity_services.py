@@ -286,6 +286,9 @@ def without_services(text: str, L: Layout, path: str) -> tuple[str, set]:
     other setting, such as a wait for the agent's socket: the unit may not start
     again without SPIRE."""
     services = L.units()
+    # systemd ends a line at each of these two as well.
+    if any(end in text for end in "\r\0") and any(service in text for service in services):
+        raise Refusal(f"{path} has other line ends than newlines, which this helper does not edit; take them out (cat -v {path} shows them)")
     kept, gone, section = [], set(), ""
     for lines, setting in settings(text):
         stripped = setting.strip()

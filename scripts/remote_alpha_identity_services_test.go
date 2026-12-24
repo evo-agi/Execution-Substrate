@@ -801,6 +801,16 @@ func TestRemoteAlphaIdentityServicesOffRefusals(t *testing.T) {
 				b.write(b.esUnit, "[Unit]\nRequires=ars.service \\\n spire-agent.service \\", 0o644)
 			}, "es.service breaks its Requires= over several lines",
 		},
+		"Windows line ends": {
+			func(b *identityServicesBox) {
+				b.write(b.esUnit, "[Unit]\r\nDescription=a \\\r\nRequires=spire-agent.service\r\nAfter=vault.service\r\n", 0o644)
+			}, "es.service has other line ends than newlines, which this helper does not edit; take them out (cat -v ",
+		},
+		"a zero byte": {
+			func(b *identityServicesBox) {
+				b.write(b.esUnit, "[Unit]\nDescription=a\x00Requires=spire-agent.service\n", 0o644)
+			}, "es.service has other line ends than newlines",
+		},
 		"a backslash and a space at the end of the line": {
 			func(b *identityServicesBox) {
 				b.write(b.esUnit, "[Unit]\nRequires=ars.service spire-agent.service \\ \n[Service]\nExecStart=/usr/local/bin/es\n", 0o644)

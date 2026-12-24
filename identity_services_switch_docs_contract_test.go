@@ -26,7 +26,7 @@ var identityServicesSection = []string{
 	"- a running container has a folder that lies in a SPIRE folder or holds one",
 	"- a SPIRE server or agent runs that systemd does not know, or whose unit file is gone",
 	"- a unit other than `es.service`, such as Vault's, needs or starts one of the services",
-	"- `es.service` names one of them in a file outside `/etc/systemd/system`, or in a setting that goes on over several lines or ends in a backslash, or needs one although none of its files says so",
+	"- `es.service` names one of them in a file outside `/etc/systemd/system` or with Windows line ends, or in a setting that goes on over several lines or ends in a backslash, or needs one although none of its files says so",
 	"- `es.service` names one of them, or a SPIRE folder, in any other setting, such as a wait for the agent's socket: ES may not start again without SPIRE",
 	"What needs or starts a service it learns from systemd. With `--apply`, `off` and `on` first have systemd read every unit file again, because the commands that stop and start the services do that too. A plan does not, so it can miss what a changed file says. systemd knows the units it has loaded. So `off` misses a stopped unit that nothing has loaded yet. It also takes a target that wants a service for the usual start at boot: a target whose own file says so starts SPIRE again at the next boot, and `status` then reports a fault.",
 	"`off --apply` then:",
