@@ -1431,7 +1431,11 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 	root, second = h.root(t), h.root(t)
 	root.call(t, http.MethodPost, "sys/quotas/rate-limit/slow", map[string]any{"path": "auth/token/revoke-self", "rate": 1, "interval": "1h"})
 	second.call(t, http.MethodPost, "auth/token/revoke-self", nil)
-	h.configure(t).requireFailure(t, "vault setup: the root token of this run could not be revoked: run this script's action configure")
+	run = h.configure(t)
+	run.requireFailure(t, "vault setup: the root token of this run could not be revoked: run this script's action configure")
+	if strings.Contains(run.output, "what ended the run") {
+		t.Errorf("nothing ended this run before its token was to be revoked:\n%s", run.output)
+	}
 	h.root(t).call(t, http.MethodDelete, "sys/quotas/rate-limit/slow", nil)
 	if run := h.configure(t); !strings.Contains(run.output, "old tokens revoked: 2\n") {
 		t.Errorf("the token of the run before and that of the test are not mentioned:\n%s", run.output)
@@ -1711,6 +1715,14 @@ func TestVaultSetupGivesTheKeyToNoOtherProgram(t *testing.T) {
 	h.run(t, "configure").requireFailure(t, noStart)
 	h.run(t, "check").requireFailure(t, "Vault runs as this script set it up: vault.service does not run: run unseal")
 
+	// It is there, and the unit's own Vault read another address from a file that
+	// is right again.
+	config := h.read(t, "etc/vault/vault.hcl")
+	h.replace(t, "etc/vault/vault.hcl", fmt.Sprintf("  address         = \"127.0.0.1:%d\"\n", h.layout["port"]), fmt.Sprintf("  address         = \"127.0.0.1:%d\"\n", testports.Reserve(t, testports.Scripts)))
+	h.systemctl(t, "start")
+	h.write(t, "etc/vault/vault.hcl", config)
+	h.run(t, "unseal").requireFailure(t, noStart)
+
 	// It is there, and the unit runs a Vault with another address, as after
 	// step 9 of the runbook.
 	h.write(t, "earlier.hcl", fmt.Appendf(nil, "disable_mlock = true\nstorage \"inmem\" {}\nlistener \"tcp\" {\n  address = \"127.0.0.1:%d\"\n  tls_disable = true\n}\n", testports.Reserve(t, testports.Scripts)))
@@ -1772,6 +1784,7 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 			h.systemctl(t, "daemon-reload")
 			everyAction(t, h.path(otherDropin)+" changes vault.service too, so Vault may do something else than this script set up. Look what it is for, remove it, and run systemctl daemon-reload")
 			h.remove(t, otherDropin)
+			h.run(t, "check").requireFailure(t, running+h.path(otherDropin)+" changes vault.service too") // systemd still goes by it
 			h.systemctl(t, "daemon-reload")
 		})
 	}
@@ -2036,6 +2049,7 @@ func TestVaultSetupRefusals(t *testing.T) {
 		{"Vault as nobody we know", setUnit("user", "no-such-user"), "init", nil, "the user no-such-user does not exist on this host"},
 		{"another file decides what starts", more("[Service]\nExecStart=\nExecStart=/bin/true server -config=/etc/other.hcl\n"), "init", nil, "/vault.service.d/90-more.conf changes vault.service too"},
 		{"another file gives Vault a variable", more("[Service]\nUser=nobody\nEnvironment=VAULT_LOG_LEVEL=trace\n"), "init", nil, "/vault.service.d/90-more.conf changes vault.service too"},
+		{"another file whose user goes on in the next line", more("[Service]\nUser=nobody\\\nGroup=nobody\n"), "init", nil, "/vault.service.d/90-more.conf changes vault.service too"},
 		{"a systemd that knows less", setUnit("unknown_settings", []string{"LimitCORE", "MemorySwapMax", "LogRateLimitIntervalSec", "LogRateLimitBurst"}), "init", yes,
 			"/50-execution-substrate.conf says: this systemd has other values for LimitCORE, MemorySwapMax, LogRateLimitIntervalUSec, LogRateLimitBurst"},
 		{"a program that is not there", setUnit("package_exec", "/no/such/vault server"), "init", nil, "vault setup: /no: No such file or directory"},
