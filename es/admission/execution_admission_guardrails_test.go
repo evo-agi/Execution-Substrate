@@ -6869,6 +6869,7 @@ type typedProductionMetadata struct {
 	target         productionBuildTarget
 	packages       map[string]goListProductionPackage
 	selected       []goListProductionPackage
+	guardTarget    *typedGuardTargetCache
 }
 
 type typedProductionPackage struct {
@@ -6879,6 +6880,7 @@ type typedProductionPackage struct {
 	sources    map[string]string
 	info       *types.Info
 	pkg        *types.Package
+	analysis   *typedPackageAnalysis
 }
 
 type typedReference struct {
@@ -6932,135 +6934,21 @@ func loadTypedProductionPackages(t *testing.T, patterns ...string) []typedProduc
 // guards read the repository; their self-tests read a small module on disk.
 func loadTypedProductionPackagesAt(t *testing.T, repositoryRoot string, patterns ...string) []typedProductionView {
 	t.Helper()
-	targets := []productionBuildTarget{
-		{goos: "darwin", goarch: "arm64"},
-		{goos: "linux", goarch: "amd64"},
-		{goos: "linux", goarch: "arm64"},
-	}
-	views := make([]typedProductionView, 0, len(targets))
-	for _, target := range targets {
-		metadata := loadTypedProductionMetadataAt(t, repositoryRoot, target, patterns...)
-		views = append(views, typedProductionView{
-			target:   target,
-			packages: metadata.typeCheckSelected(t),
-			metadata: metadata,
-		})
+	cacheable := filepath.Clean(repositoryRoot) == filepath.Clean(repositoryRootForAdmissionGuard(t))
+	views, err := loadTypedProductionViewsForRoot(repositoryRoot, patterns, cacheable)
+	if err != nil {
+		t.Fatalf("%s", err)
 	}
 	return views
 }
 
 func loadTypedAdmissionTestPackages(t *testing.T) []typedProductionView {
 	t.Helper()
-	targets := []productionBuildTarget{
-		{goos: "darwin", goarch: "arm64"},
-		{goos: "linux", goarch: "amd64"},
-		{goos: "linux", goarch: "arm64"},
-	}
-	views := make([]typedProductionView, 0, len(targets))
-	for _, target := range targets {
-		views = append(views, typedProductionView{
-			target:   target,
-			packages: []*typedProductionPackage{loadTypedAdmissionTestPackageView(t, target)},
-		})
+	views, err := loadTypedAdmissionTestPackageViews(repositoryRootForAdmissionGuard(t))
+	if err != nil {
+		t.Fatalf("%s", err)
 	}
 	return views
-}
-
-func loadTypedAdmissionTestPackageView(t *testing.T, target productionBuildTarget) *typedProductionPackage {
-	t.Helper()
-	const admissionImportPath = "execution-substrate/es/admission"
-	repositoryRoot := repositoryRootForAdmissionGuard(t)
-	goBinary := filepath.Join(runtime.GOROOT(), "bin", "go")
-	command := exec.Command(goBinary, "list", "-deps", "-test", "-export", "-json", "./es/admission")
-	command.Dir = repositoryRoot
-	command.Env = productionGoListEnvironment(target)
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	command.Stdout = &stdout
-	command.Stderr = &stderr
-	if err := command.Run(); err != nil {
-		t.Fatalf("load typed admission test metadata for %s: %v: %s", target, err, stderr.String())
-	}
-
-	metadata := make(map[string]goListProductionPackage)
-	var selected *goListProductionPackage
-	decoder := json.NewDecoder(bytes.NewReader(stdout.Bytes()))
-	for {
-		var item goListProductionPackage
-		err := decoder.Decode(&item)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			t.Fatalf("decode admission test go list metadata: %v", err)
-		}
-		if item.Error != nil {
-			t.Fatalf("go list package %s: %s", item.ImportPath, item.Error.Err)
-		}
-		metadata[item.ImportPath] = item
-		if item.ForTest == admissionImportPath && len(item.TestGoFiles) != 0 {
-			copy := item
-			selected = &copy
-		}
-	}
-	if selected == nil {
-		t.Fatalf("admission internal-test package was not selected for %s", target)
-	}
-
-	fset := token.NewFileSet()
-	parsed := make(map[string]*ast.File, len(selected.GoFiles))
-	sources := make(map[string]string, len(selected.GoFiles))
-	files := make([]*ast.File, 0, len(selected.GoFiles))
-	for _, fileName := range selected.GoFiles {
-		absolutePath := filepath.Join(selected.Dir, fileName)
-		repositoryRelativePath, err := filepath.Rel(repositoryRoot, absolutePath)
-		if err != nil || repositoryRelativePath == ".." || strings.HasPrefix(repositoryRelativePath, ".."+string(filepath.Separator)) {
-			t.Fatalf("normalize admission test source path %s: %v", absolutePath, err)
-		}
-		repositoryRelativePath = filepath.ToSlash(repositoryRelativePath)
-		raw, err := os.ReadFile(absolutePath)
-		if err != nil {
-			t.Fatalf("read admission test source %s: %v", absolutePath, err)
-		}
-		file, err := parser.ParseFile(fset, absolutePath, raw, parser.AllErrors)
-		if err != nil {
-			t.Fatalf("parse admission test source %s: %v", absolutePath, err)
-		}
-		parsed[repositoryRelativePath] = file
-		sources[repositoryRelativePath] = string(raw)
-		files = append(files, file)
-	}
-	info := &types.Info{
-		Defs:       make(map[*ast.Ident]types.Object),
-		Uses:       make(map[*ast.Ident]types.Object),
-		Types:      make(map[ast.Expr]types.TypeAndValue),
-		Selections: make(map[*ast.SelectorExpr]*types.Selection),
-		Instances:  make(map[*ast.Ident]types.Instance),
-	}
-	lookup := func(importPath string) (io.ReadCloser, error) {
-		dependency, ok := metadata[importPath]
-		if !ok || dependency.Export == "" {
-			return nil, fmt.Errorf("export data is unavailable for %s", importPath)
-		}
-		return os.Open(dependency.Export)
-	}
-	config := types.Config{
-		Importer: importer.ForCompiler(fset, "gc", lookup),
-		Sizes:    types.SizesFor("gc", target.goarch),
-	}
-	typedPackage, err := config.Check(admissionImportPath, fset, files, info)
-	if err != nil {
-		t.Fatalf("type-check admission test package for %s: %v", target, err)
-	}
-	return &typedProductionPackage{
-		dir:        selected.Dir,
-		importPath: admissionImportPath,
-		fset:       fset,
-		files:      parsed,
-		sources:    sources,
-		info:       info,
-		pkg:        typedPackage,
-	}
 }
 
 func loadTypedProductionPackageView(t *testing.T, target productionBuildTarget, patterns ...string) []*typedProductionPackage {
@@ -7256,57 +7144,46 @@ func validateGuardWorkspace(workspace string) error {
 
 func loadTypedProductionMetadataAt(t *testing.T, repositoryRoot string, target productionBuildTarget, patterns ...string) *typedProductionMetadata {
 	t.Helper()
-	moduleCache, err := guardModuleCache(repositoryRoot, target)
+	cacheable := filepath.Clean(repositoryRoot) == filepath.Clean(repositoryRootForAdmissionGuard(t))
+	var metadata *typedProductionMetadata
+	var err error
+	if cacheable {
+		metadata, err = loadTypedProductionMetadataCached(repositoryRoot, target, patterns)
+	} else {
+		guard := newTypedGuardTargetCache(repositoryRoot, target)
+		metadata, err = loadTypedProductionMetadataForTarget(repositoryRoot, target, patterns, guard)
+	}
 	if err != nil {
-		t.Fatalf("read the go environment for %s: %v", target, err)
+		t.Fatalf("%s", err)
 	}
-	args := append([]string{"list", "-deps", "-export", "-json"}, patterns...)
-	goBinary := filepath.Join(runtime.GOROOT(), "bin", "go")
-	command := exec.Command(goBinary, args...)
-	command.Dir = repositoryRoot
-	command.Env = productionGoListEnvironment(target)
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	command.Stdout = &stdout
-	command.Stderr = &stderr
-	if err := command.Run(); err != nil {
-		t.Fatalf("load typed production package metadata for %s: %v: %s", target, err, stderr.String())
-	}
-
-	metadata := make(map[string]goListProductionPackage)
-	decoder := json.NewDecoder(bytes.NewReader(stdout.Bytes()))
-	for {
-		var item goListProductionPackage
-		err := decoder.Decode(&item)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			t.Fatalf("decode go list metadata: %v", err)
-		}
-		if item.Error != nil {
-			t.Fatalf("go list package %s: %s", item.ImportPath, item.Error.Err)
-		}
-		metadata[item.ImportPath] = item
-	}
-
-	selected, err := selectCompiledRepositoryPackages(repositoryRoot, moduleCache, metadata)
-	if err != nil {
-		t.Fatalf("select production packages for %s: %v", target, err)
-	}
-	if len(selected) == 0 {
-		t.Fatalf("no production packages selected for %v", patterns)
-	}
-	return &typedProductionMetadata{repositoryRoot: repositoryRoot, target: target, packages: metadata, selected: selected}
+	return metadata
 }
 
 func (metadata *typedProductionMetadata) typeCheckSelected(t *testing.T) []*typedProductionPackage {
 	t.Helper()
-	packages := make([]*typedProductionPackage, 0, len(metadata.selected))
-	for _, item := range metadata.selected {
-		packages = append(packages, metadata.typeCheck(t, item, nil))
+	packages, err := metadata.typeCheckSelectedResult()
+	if err != nil {
+		t.Fatalf("%s", err)
 	}
 	return packages
+}
+
+func (metadata *typedProductionMetadata) typeCheckSelectedResult() ([]*typedProductionPackage, error) {
+	packages := make([]*typedProductionPackage, 0, len(metadata.selected))
+	for _, item := range metadata.selected {
+		var pkg *typedProductionPackage
+		var err error
+		if metadata.guardTarget != nil {
+			pkg, err = metadata.guardTarget.typeCheckPackage(item, nil, nil)
+		} else {
+			return nil, errors.New("typed production metadata has no guard target cache")
+		}
+		if err != nil {
+			return nil, err
+		}
+		packages = append(packages, pkg)
+	}
+	return packages, nil
 }
 
 // typeCheckWithOverlay type-checks one selected package with the content of
@@ -7351,85 +7228,14 @@ func (metadata *typedProductionMetadata) typeCheck(t *testing.T, item goListProd
 // for the errors, in which case it returns no package.
 func (metadata *typedProductionMetadata) typeCheckCollecting(t *testing.T, item goListProductionPackage, overlay map[string]string, typeErrors *[]string) *typedProductionPackage {
 	t.Helper()
-	fset := token.NewFileSet()
-	parsed := make(map[string]*ast.File, len(item.GoFiles))
-	sources := make(map[string]string, len(item.GoFiles))
-	files := make([]*ast.File, 0, len(item.GoFiles))
-	replaced := 0
-	for _, fileName := range item.GoFiles {
-		absolutePath := filepath.Join(item.Dir, fileName)
-		repositoryRelativePath, err := filepath.Rel(metadata.repositoryRoot, absolutePath)
-		if err != nil || repositoryRelativePath == ".." || strings.HasPrefix(repositoryRelativePath, ".."+string(filepath.Separator)) {
-			t.Fatalf("normalize production source path %s: %v", absolutePath, err)
-		}
-		repositoryRelativePath = filepath.ToSlash(repositoryRelativePath)
-		raw, err := os.ReadFile(absolutePath)
-		if err != nil {
-			t.Fatalf("read production source %s: %v", absolutePath, err)
-		}
-		if replacement, ok := overlay[repositoryRelativePath]; ok {
-			raw = []byte(replacement)
-			replaced++
-		}
-		file, err := parser.ParseFile(fset, absolutePath, raw, parser.AllErrors)
-		if err != nil {
-			t.Fatalf("parse production source %s: %v", absolutePath, err)
-		}
-		parsed[repositoryRelativePath] = file
-		sources[repositoryRelativePath] = string(raw)
-		files = append(files, file)
+	if metadata.guardTarget == nil {
+		t.Fatal("typed production metadata has no guard target cache")
 	}
-	if replaced != len(overlay) {
-		t.Fatalf("overlay for %s names %d files, %d of them belong to the package", item.ImportPath, len(overlay), replaced)
-	}
-	info := &types.Info{
-		Defs:       make(map[*ast.Ident]types.Object),
-		Uses:       make(map[*ast.Ident]types.Object),
-		Types:      make(map[ast.Expr]types.TypeAndValue),
-		Selections: make(map[*ast.SelectorExpr]*types.Selection),
-		Instances:  make(map[*ast.Ident]types.Instance),
-	}
-	lookup := func(importPath string) (io.ReadCloser, error) {
-		dependency, ok := metadata.packages[importPath]
-		if !ok || dependency.Export == "" {
-			return nil, fmt.Errorf("export data is unavailable for %s", importPath)
-		}
-		return os.Open(dependency.Export)
-	}
-	config := types.Config{
-		Importer: importer.ForCompiler(fset, "gc", lookup),
-		Sizes:    types.SizesFor("gc", metadata.target.goarch),
-	}
-	if typeErrors != nil {
-		config.Error = func(err error) {
-			var typeError types.Error
-			if !errors.As(err, &typeError) {
-				*typeErrors = append(*typeErrors, err.Error())
-				return
-			}
-			position := guardPosition(typeError.Fset, typeError.Pos)
-			name := position.Filename
-			if relative, relErr := filepath.Rel(metadata.repositoryRoot, name); relErr == nil {
-				name = filepath.ToSlash(relative)
-			}
-			*typeErrors = append(*typeErrors, fmt.Sprintf("%s:%d: %s", name, position.Line, typeError.Msg))
-		}
-		_, _ = config.Check(item.ImportPath, fset, files, info)
-		return nil
-	}
-	typedPackage, err := config.Check(item.ImportPath, fset, files, info)
+	pkg, err := metadata.guardTarget.typeCheckPackage(item, overlay, typeErrors)
 	if err != nil {
-		t.Fatalf("type-check production package %s: %v", item.ImportPath, err)
+		t.Fatalf("%s", err)
 	}
-	return &typedProductionPackage{
-		dir:        item.Dir,
-		importPath: item.ImportPath,
-		fset:       fset,
-		files:      parsed,
-		sources:    sources,
-		info:       info,
-		pkg:        typedPackage,
-	}
+	return pkg
 }
 
 func productionGoListEnvironment(target productionBuildTarget) []string {
@@ -7793,7 +7599,7 @@ func mergedForeignOwningStructReferences(t *testing.T, views []typedProductionVi
 func (pkg *typedProductionPackage) typeParameterDeclarations() []string {
 	var declarations []string
 	for fileName, file := range pkg.files {
-		parents := astParentMap(file)
+		parents := pkg.guardParents(fileName, file)
 		ast.Inspect(file, func(node ast.Node) bool {
 			identifier, ok := node.(*ast.Ident)
 			if !ok {
@@ -7841,6 +7647,9 @@ func mergedTypeParameterDeclarations(t *testing.T, views []typedProductionView, 
 // declares the field, because such an occurrence writes, creates or copies
 // the field without spelling it.
 func (pkg *typedProductionPackage) referencesTo(target types.Object) []typedReference {
+	if analysis := pkg.guardAnalysis(); analysis != nil {
+		return pkg.referencesToWithAnalysis(analysis, target)
+	}
 	references := pkg.referencesMatching(func(object types.Object) bool { return object == target })
 	if method, ok := target.(*types.Func); ok {
 		if dynamic := pkg.dynamicMethodReferences(method); len(dynamic) != 0 {
@@ -7866,6 +7675,9 @@ func (pkg *typedProductionPackage) referencesTo(target types.Object) []typedRefe
 // name on another concrete type is not such a place. An occurrence is never a
 // direct call of target, so an exact reference inventory refuses it.
 func (pkg *typedProductionPackage) dynamicMethodReferences(target *types.Func) []typedReference {
+	if analysis := pkg.guardAnalysis(); analysis != nil {
+		return analysis.dynamicReferences(target)
+	}
 	if signature, ok := target.Type().(*types.Signature); !ok || signature.Recv() == nil {
 		return nil
 	}
@@ -8192,7 +8004,7 @@ func (pkg *typedProductionPackage) wholeValueOccurrences(target owningStruct, fi
 	}
 	var references []typedReference
 	for fileName, file := range pkg.files {
-		parents := astParentMap(file)
+		parents := pkg.guardParents(fileName, file)
 		add := func(node ast.Node, accessKind string) {
 			references = append(references, typedReference{
 				packagePath:       pkg.importPath,
@@ -8420,6 +8232,9 @@ func (pkg *typedProductionPackage) referencesToPackageFunction(importPath string
 }
 
 func (pkg *typedProductionPackage) referencesMatching(matches func(types.Object) bool) []typedReference {
+	if analysis := pkg.guardAnalysis(); analysis != nil {
+		return analysis.referencesMatching(matches)
+	}
 	var references []typedReference
 	for fileName, file := range pkg.files {
 		parents := astParentMap(file)
