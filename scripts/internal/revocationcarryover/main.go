@@ -672,6 +672,8 @@ func provenanceKey(path string, data []byte) (key verifier, anyoneCanSign bool, 
 	if err != nil {
 		return verifier{}, false, fmt.Errorf("%s: %w", path, err)
 	}
+	// Before Validate, whose refusal of a known key ends this function: until
+	// Validate passes, this key only answers whether anyone can sign with it.
 	keyID, publicKey, keyErr := p.Ed25519Key()
 	anyoneCanSign = keyErr == nil && knownkeys.Check(strings.Join(provenancePart, "."), publicKey) != nil
 	if err := p.Validate(strings.Join(provenancePart, ".")); err != nil {
