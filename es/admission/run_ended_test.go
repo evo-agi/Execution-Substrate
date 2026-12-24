@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -530,38 +531,109 @@ func TestARunEndRecordThatIsNotTheSupervisorsIsNoEnd(t *testing.T) {
 	}
 }
 
-// Only root can give a file away, so the test asks for another owner instead.
-func TestARunEndRecordOfAnotherOwnerIsRefused(t *testing.T) {
-	const runID = "run-0123456789abcdef"
-	folder := t.TempDir()
-	if err := os.WriteFile(filepath.Join(folder, "run-ended.json"), []byte(runEndRecordForTest(runID, "first", "0")), 0o640); err != nil {
-		t.Fatal(err)
+// ES believes an exit code of 0 only from the record, so nobody but the owner of
+// its folders may be able to write one. Only root can give a file to another
+// user: without it, the test asks for another owner of the folder, and gives the
+// record to another group of its own user.
+func TestARunEndRecordThatOthersCouldWriteIsRefused(t *testing.T) {
+	const (
+		runID         = "run-0123456789abcdef"
+		foreignFolder = "run end authority directory has unexpected ownership"
+		openFolder    = "run end authority directory is not a private directory"
+		foreignRecord = "run end record has unexpected ownership"
+		openRecord    = "run end record is group- or world-writable"
+	)
+	type testCase struct {
+		name       string
+		folderMode os.FileMode
+		recordMode os.FileMode
+		// give changes the record's owner.
+		give func(t *testing.T, path string)
+		// ask changes the owner that ES expects.
+		ask  func(owner *custodyIdentity)
+		want string
 	}
-	if err := os.Chmod(folder, 0o750); err != nil {
-		t.Fatal(err)
+	cases := []testCase{
+		{name: "the owner's alone", folderMode: 0o750, recordMode: 0o640},
+		{name: "in another user's folder", folderMode: 0o750, recordMode: 0o640, ask: func(owner *custodyIdentity) { owner.UID++ }, want: foreignFolder},
+		{name: "in another group's folder", folderMode: 0o750, recordMode: 0o640, ask: func(owner *custodyIdentity) { owner.GID++ }, want: foreignFolder},
+		{name: "in a folder its group can write", folderMode: 0o770, recordMode: 0o640, want: openFolder},
+		{name: "in a folder others can write", folderMode: 0o752, recordMode: 0o640, want: openFolder},
+		{name: "its group can write", folderMode: 0o750, recordMode: 0o660, want: openRecord},
+		{name: "others can write", folderMode: 0o750, recordMode: 0o642, want: openRecord},
+		{name: "another group's", folderMode: 0o750, recordMode: 0o640, give: giveToAnotherGroup, want: foreignRecord},
 	}
-	opened, err := os.Open(folder)
+	if os.Geteuid() == 0 {
+		cases = append(cases, testCase{name: "another user's", folderMode: 0o750, recordMode: 0o640, give: func(t *testing.T, path string) {
+			if err := os.Chown(path, 54321, -1); err != nil {
+				t.Fatal(err)
+			}
+		}, want: foreignRecord})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			folder := t.TempDir()
+			path := filepath.Join(folder, "run-ended.json")
+			if err := os.WriteFile(path, []byte(runEndRecordForTest(runID, "first", "0")), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.give != nil {
+				tc.give(t, path)
+			}
+			if err := errors.Join(os.Chmod(path, tc.recordMode), os.Chmod(folder, tc.folderMode)); err != nil {
+				t.Fatal(err)
+			}
+			opened, err := os.Open(folder)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer opened.Close()
+			var stat unix.Stat_t
+			if err := unix.Fstat(int(opened.Fd()), &stat); err != nil {
+				t.Fatal(err)
+			}
+			owner := custodyIdentityFromStat(stat)
+			if tc.ask != nil {
+				tc.ask(&owner)
+			}
+			end, err := readRunEnd(int(opened.Fd()), owner, runID)
+			if tc.want == "" {
+				if err != nil || end != (runend.End{AllocationID: "first"}) {
+					t.Fatalf("%+v, %v; want the record", end, err)
+				}
+				return
+			}
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("%+v, %v; want %q", end, err, tc.want)
+			}
+		})
+	}
+}
+
+func giveToAnotherGroup(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer opened.Close()
-	var stat unix.Stat_t
-	if err := unix.Fstat(int(opened.Fd()), &stat); err != nil {
+	own := int(info.Sys().(*syscall.Stat_t).Gid)
+	groups, err := os.Getgroups()
+	if err != nil {
 		t.Fatal(err)
 	}
-	owner := custodyIdentityFromStat(stat)
-	otherUser, otherGroup := owner, owner
-	otherUser.UID++
-	otherGroup.GID++
-	for name, tc := range map[string]struct {
-		owner custodyIdentity
-		want  bool
-	}{"the owner": {owner, true}, "another user": {otherUser, false}, "another group": {otherGroup, false}} {
-		end, err := readRunEnd(int(opened.Fd()), tc.owner, runID)
-		if (err == nil) != tc.want || tc.want && end != (runend.End{AllocationID: "first"}) || !tc.want && !strings.Contains(err.Error(), "unexpected ownership") {
-			t.Errorf("%s: %+v, %v; want the record taken=%v", name, end, err, tc.want)
-		}
+	if os.Geteuid() == 0 {
+		groups = []int{own + 1}
 	}
+	for _, group := range groups {
+		if group == own {
+			continue
+		}
+		if err := os.Chown(path, -1, group); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	t.Skip("this user is in no second group")
 }
 
 // ES refuses its folders for a moment while the host's mounts change. It then

@@ -307,8 +307,9 @@ func TestARunWithAProcessKilledForMemoryHasTheExitCodeOfItsEnd(t *testing.T) {
 }
 
 // A stop can reach the supervisor at any moment, also after the workload ended
-// and before the end is recorded. Whatever the moment, the record must be there
-// once the container has ended, and say what the container says.
+// and before the end is recorded, and a run's time limit is a stop of its own.
+// Whatever the moment, the record must be there once the container has ended,
+// and say what the container says.
 func TestAStopNeverKeepsTheSupervisorFromRecordingTheEnd(t *testing.T) {
 	const files = 3000 // enough work after the workload's end to meet a signal
 	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{})
@@ -319,15 +320,18 @@ while test $i -lt `+strconv.Itoa(files)+`; do echo $i > /execution/run/result/$i
 while ! test -e /execution/run/result/end; do :; done
 `))
 	for _, test := range []struct {
-		name string
-		// signalAt says when the stop comes, from what the run's folder shows.
+		name    string
+		seconds int // the run's time limit, 0 for none
+		// signalAt says when the stop comes, from what the run's folder shows. Nil:
+		// only the time limit stops the workload.
 		signalAt func(runDir string) bool
 		wantExit int
 		// wantStderr is all that the supervisor says about it.
 		wantStderr string
 	}{
-		{"while the workload runs", func(string) bool { return true }, 143, "received terminated\n"},
-		{"after the workload ended", func(runDir string) bool {
+		{"at the run's time limit", 1, nil, 124, "workload timed out after 1 seconds\n"},
+		{"while the workload runs", 0, func(string) bool { return true }, 143, "received terminated\n"},
+		{"after the workload ended", 0, func(runDir string) bool {
 			info, err := os.Lstat(filepath.Join(runDir, "result"))
 			if err != nil {
 				return false
@@ -336,26 +340,28 @@ while ! test -e /execution/run/result/end; do :; done
 		}, 0, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			submitted := submitExecution(t, stack, 60, 128)
+			submitted := submitExecutionWithTimeLimit(t, stack, 60, 128, test.seconds)
 			jobID := stack.nomad.waitForExecutionJob(t, submitted.RunID)
 			t.Cleanup(func() { removeRunContainers(t, stack.nomad, jobID) })
 			first := stack.nomad.waitForLatestAllocation(t, jobID)
 			container := "task-" + first.ID
 			stack.nomad.waitForAllocationLogsContaining(t, first.ID, workloadStartedLine, 20*time.Second)
 			runDir := filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run")
-			waitForPath(t, filepath.Join(runDir, "result", strconv.Itoa(files-1)))
-			if test.wantExit == 0 {
-				if output, err := exec.Command("docker", "exec", container, "touch", "/execution/run/result/end").CombinedOutput(); err != nil {
-					t.Fatalf("tell the workload to end: %v output=%s", err, output)
+			if test.signalAt != nil {
+				waitForPath(t, filepath.Join(runDir, "result", strconv.Itoa(files-1)))
+				if test.wantExit == 0 {
+					if output, err := exec.Command("docker", "exec", container, "touch", "/execution/run/result/end").CombinedOutput(); err != nil {
+						t.Fatalf("tell the workload to end: %v output=%s", err, output)
+					}
 				}
-			}
-			for deadline := time.Now().Add(20 * time.Second); !test.signalAt(runDir); time.Sleep(time.Millisecond) {
-				if time.Now().After(deadline) {
-					t.Fatal("the moment for the stop never came")
+				for deadline := time.Now().Add(20 * time.Second); !test.signalAt(runDir); time.Sleep(time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatal("the moment for the stop never came")
+					}
 				}
-			}
-			if output, err := exec.Command("docker", "kill", "--signal", "TERM", container).CombinedOutput(); err != nil {
-				t.Fatalf("stop the container: %v output=%s", err, output)
+				if output, err := exec.Command("docker", "kill", "--signal", "TERM", container).CombinedOutput(); err != nil {
+					t.Fatalf("stop the container: %v output=%s", err, output)
+				}
 			}
 
 			task := waitUntilRunEnded(t, stack.nomad, jobID, 1)[0].TaskStates["task"]
