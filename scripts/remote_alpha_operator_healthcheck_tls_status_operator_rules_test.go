@@ -833,6 +833,7 @@ for key in ["ok"]:
         reject_remote(f"result.{key} {value!r}", lambda d, key=key, value=value: d["result"].__setitem__(key, value))
 for value in ["bogus", "", 1, True, [], {}]:
     reject_remote(f"result.failure_class {value!r}", lambda d, value=value: d["result"].__setitem__("failure_class", value))
+reject_remote("ok true with a known failure class", lambda d: d["result"].__setitem__("failure_class", "identity_mismatch"))
 
 for key in ["runs_as_root", "fixed_sudo_used", "noninteractive_auth_required", "direct_read_succeeded", "sudo_prompt_allowed"]:
     for value in [0, 1, "true", None, [], {}]:
