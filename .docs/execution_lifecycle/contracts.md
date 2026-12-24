@@ -2284,6 +2284,10 @@ The marker says how the workload ended:
 
 - The first cause counts. A run that is cancelled while it finishes after its
   time limit stays `timed_out`, and gets at most the time a cancel leaves it.
+- A stop counts before the workload's own end: a run that is told to stop at
+  the moment its workload ends, or within a quarter of a second after it, is
+  `stopped`. A host that shuts down tells every process to stop at once, and a
+  workload that ends because of that has not finished its work.
 - The exit code alone does not tell the end: a workload can itself exit with
   `124` or `143`.
 - A workload has ended by itself once its first process has. The supervisor
@@ -2302,6 +2306,16 @@ The marker says how the workload ended:
   that wait, so that the hand-back and then at most 2 seconds for the log fit
   into the rest. If the hand-back does not fit, or the host's Nomad caps the
   wait (`max_kill_timeout`), the run ends without a marker.
+- Docker waits only about 10 seconds when it is itself stopped in an orderly
+  way. A workload that then needs longer to finish is killed, and the run ends
+  without a marker.
+- An image can name the signal that stops its containers. The supervisor takes
+  `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, `SIGTERM`, `SIGWINCH` and
+  `SIGRTMIN+3` as a stop, and the workload gets `SIGTERM` for each of them.
+  With any other signal a stopped run ends without a marker.
+- When memory runs out, the kernel ends a process of the workload before the
+  supervisor: the workload's `oom_score_adj` is 500. That holds for the memory
+  of the host too, so a workload is among the first to go when that runs out.
 - Sockets and named pipes that a workload leaves in its working folder do not
   stop the hand-back. In `/execution/run/result` they do: a result holds only
   files and folders.
@@ -2351,17 +2365,24 @@ result with the end `not_recorded`.
   and names this run and the owner of ES's execution roots. That Nomad calls
   the job `dead` is not enough: after a cancel Nomad does so while the
   workload can still be writing.
+- ES looks for that same marker again after it has read the result. A run that
+  starts again takes its earlier marker away before it touches the result, so
+  what ES read while the marker stayed in place is whole. Otherwise ES keeps
+  nothing and answers `409 result_unavailable`.
 - Without a marker, `result` answers `409 result_unavailable` while one can
   still come. It answers `409 result_lost` only once Nomad shows that none
   can: the job is `dead`, the run's allocation is `complete` or `failed`, and
-  Nomad saw the run's container end or never started it. Asking again then
-  gives the same answer. The files stay in the run's staging tree.
+  Nomad saw the run's container end with an exit code other than 0. Asking
+  again then gives the same answer. The files stay in the run's staging tree.
 - In these cases Nomad does not show it, so the answer stays
   `409 result_unavailable`:
   - The allocation is `lost`. Its host can come back with the run still on it.
   - Nomad reports no end of the task after its last start, or one with exit
     code 0. The supervisor ends with 0 only once the marker is there, so a 0
     without a marker is not the run's own end, and its container can still run.
+  - Nomad reports that it could not start the task. Its container can run all
+    the same. A run that never started, for example because its image could not
+    be pulled, looks the same.
   - The job has no allocation. Nomad removes a lost allocation before its job.
     A run that was cancelled before it started looks the same.
 - A plain `GET /v1/executions/{run_id}/result` returns only the result of a
@@ -2373,8 +2394,9 @@ result with the end `not_recorded`.
   however the workload ended. An `allow_incomplete` with any other value, or
   given more than once, is `400 invalid_request`.
 - A run that left no file in `/execution/run/result` answers
-  `404 result_not_found`, however it ended. A `404` never says that the
-  workload finished; its exit code in status does not either.
+  `404 result_not_found`, however it ended. So does a run without a kept result
+  whose staging folder is gone. A `404` never says that the workload finished;
+  its exit code in status does not either.
 - The current route shape, public `run_id` lookup, `application/gzip` encoding, and successful outcome-evidence headers are the active bounded compatibility retrieval path for those ES-owned bundles.
 - Result retention is idempotent:
   - repeated terminal `status`, `logs`, and `result` calls are safe

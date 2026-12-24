@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -213,10 +214,16 @@ func TestResultIsNotLostWhenNomadDidNotSeeTheRunEnd(t *testing.T) {
 		"failed with 0, no message":     {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0}]}`, "result_unavailable"},
 		"started, no end reported":      {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Killing"}]}`, "result_unavailable"},
 		"no start, no end reported":     {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Killing"}]}`, "result_unavailable"},
-		"never started":                 {"failed", `{"State":"dead","Failed":true,"StartedAt":"0001-01-01T00:00:00Z","Events":[{"Type":"Driver Failure"}]}`, "result_lost"},
-		"never started, null time":      {"failed", `{"State":"dead","Failed":true,"StartedAt":null,"Events":[{"Type":"Driver Failure"}]}`, "result_lost"},
-		"started again, no end":         {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137},{"Type":"Started"},{"Type":"Killing"}]}`, "result_unavailable"},
-		"the last end counts":           {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Terminated","ExitCode":7},{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_message":"unexpected EOF"}}]}`, "result_unavailable"},
+		// An end that Nomad saw is not enough while the allocation is not over.
+		"a lost allocation":    {"lost", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137}]}`, "result_unavailable"},
+		"an unknown one":       {"unknown", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137}]}`, "result_unavailable"},
+		"one that still works": {"running", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137}]}`, "result_unavailable"},
+		// Docker can have started the container before Nomad reports this.
+		"could not be started":       {"failed", `{"State":"dead","Failed":true,"StartedAt":null,"Events":[{"Type":"Received"},{"Type":"Task Setup"},{"Type":"Driver Failure"},{"Type":"Not Restarting"}]}`, "result_unavailable"},
+		"could not be started again": {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137},{"Type":"Driver Failure"}]}`, "result_unavailable"},
+		"never reached Docker":       {"failed", `{"State":"dead","Failed":true,"StartedAt":null,"Events":[{"Type":"Received"},{"Type":"Setup Failure"}]}`, "result_unavailable"},
+		"started again, no end":      {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137},{"Type":"Started"},{"Type":"Killing"}]}`, "result_unavailable"},
+		"the last end counts":        {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Terminated","ExitCode":7},{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_message":"unexpected EOF"}}]}`, "result_unavailable"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			service, locator, layout := newResultTestService(t)
@@ -228,6 +235,76 @@ func TestResultIsNotLostWhenNomadDidNotSeeTheRunEnd(t *testing.T) {
 				}
 			}
 			assertDirectoryEmpty(t, service.cfg.Execution.ResultsRootDir)
+		})
+	}
+}
+
+// A run that starts again takes its marker away and then empties its result
+// folder. What ES read of the result meanwhile says nothing, neither a result
+// nor that there is none, nor that it is over a limit.
+func TestAResultThatWasReadWhileTheRunStartedAgainDoesNotCount(t *testing.T) {
+	remove := func(path string) error { return os.Remove(path) }
+	replace := func(path string) error {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(path+".tmp", data, 0o600); err != nil {
+			return err
+		}
+		return os.Rename(path+".tmp", path)
+	}
+	noFile := func(t *testing.T, resultDir string) {
+		if err := os.Remove(filepath.Join(resultDir, "summary.txt")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct {
+		name    string
+		prepare func(t *testing.T, resultDir string)
+		// reads is how often ES reads the result before the run starts again.
+		reads int
+		start func(markerPath string) error
+	}{
+		{"while it is measured", nil, 1, remove},
+		{"while it is copied", nil, 2, remove},
+		{"with a marker of its own", nil, 2, replace},
+		{"no file", noFile, 1, remove},
+		{"no folder", func(t *testing.T, resultDir string) {
+			noFile(t, resultDir)
+			if err := os.Remove(resultDir); err != nil {
+				t.Fatal(err)
+			}
+		}, 1, remove},
+		{"over a limit", func(t *testing.T, resultDir string) {
+			if err := os.MkdirAll(filepath.Join(resultDir, strings.Repeat("d/", maximumResultFolderLevels+1)), 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}, 1, remove},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service, locator := finishedRunWithEnd(t, ownershipnorm.WorkloadExited)
+			layout := newExecutionPackageLayout(service.cfg, locator)
+			if test.prepare != nil {
+				test.prepare(t, layout.resultStageDir)
+			}
+			reads := 0
+			retained, err := service.retainTerminalResultWithHooks(locator, testRunSubmitter, retainedResultInstallHooks{afterResultRead: func() {
+				if reads++; reads == test.reads {
+					if err := test.start(ownershipnorm.MarkerPath(layout.platformStageDir)); err != nil {
+						t.Error(err)
+					}
+				}
+			}})
+			// Not errResultNotHandedBack: with that ES can call the result lost.
+			if retained || err == nil || errors.Is(err, errResultNotHandedBack) || errors.Is(err, errResultTooLarge) || reads != test.reads {
+				t.Fatalf("kept %t, %v after %d reads, want an error of its own after %d", retained, err, reads, test.reads)
+			}
+			for _, name := range []string{"result.tar.gz", "result.commit.v3"} {
+				if _, err := os.Lstat(filepath.Join(service.retainedResultRunDir(locator), name)); !os.IsNotExist(err) {
+					t.Fatalf("ES kept %s: %v", name, err)
+				}
+			}
 		})
 	}
 }
@@ -298,15 +375,23 @@ func TestAMarkerThatIsNotInPlaceDoesNotCount(t *testing.T) {
 }
 
 // A run that handed back an empty result folder has no result, however it
-// ended: there is nothing to mark as incomplete.
-func TestResultOfARunThatWroteNothingIsNotFound(t *testing.T) {
-	for _, end := range []ownershipnorm.WorkloadEnd{"exited", "timed_out"} {
-		t.Run(string(end), func(t *testing.T) {
-			service, locator := finishedRunWithEnd(t, end)
-			if err := os.Remove(filepath.Join(service.cfg.Execution.StagingRootDir, locator.RunID, "run", "result", "summary.txt")); err != nil {
+// ended: there is nothing to mark as incomplete. When its staging folder is
+// gone ES cannot tell what the run wrote, and the answer does not claim it.
+func TestResultOfARunWithoutFilesIsNotFound(t *testing.T) {
+	for _, test := range []struct {
+		end  ownershipnorm.WorkloadEnd
+		gone string
+	}{
+		{"exited", "run/result/summary.txt"},
+		{"timed_out", "run/result/summary.txt"},
+		{"exited", ""},
+	} {
+		t.Run(string(test.end)+" "+test.gone, func(t *testing.T) {
+			service, locator := finishedRunWithEnd(t, test.end)
+			if err := os.RemoveAll(filepath.Join(service.cfg.Execution.StagingRootDir, locator.RunID, test.gone)); err != nil {
 				t.Fatal(err)
 			}
-			want := Error{Status: http.StatusNotFound, Code: "result_not_found", Message: "the run is over and left no result: it wrote no file to /execution/run/result"}
+			want := Error{Status: http.StatusNotFound, Code: "result_not_found", Message: "ES has no result of this run: it wrote no file to /execution/run/result, or its staging folder is gone"}
 			for _, read := range []resultRead{service.Result, service.ResultAllowingIncomplete} {
 				if _, err := read(testCallerContext(), locator.RunID); err == nil || *err != want {
 					t.Fatalf("got %+v, want %+v", err, want)
@@ -407,6 +492,14 @@ func TestResultKeptByAnOlderESHasNoRecordedEnd(t *testing.T) {
 	t.Run("both records", func(t *testing.T) {
 		service, locator, record, folder := setup(t)
 		write(t, service, folder, "result.commit.v2", retainedResultRecordWithoutEnd, record)
+		requireUnavailable(t, service, locator.RunID)
+	})
+	t.Run("both records, version 2 not readable", func(t *testing.T) {
+		service, locator, record, folder := setup(t)
+		write(t, service, folder, "result.commit.v2", retainedResultRecordWithoutEnd, record)
+		if err := os.Chmod(filepath.Join(folder, "result.commit.v2"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		requireUnavailable(t, service, locator.RunID)
 	})
 	t.Run("version 2 record under the name of version 3", func(t *testing.T) {

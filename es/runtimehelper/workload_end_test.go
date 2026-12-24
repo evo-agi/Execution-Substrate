@@ -2,9 +2,11 @@ package runtimehelper
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -30,37 +32,105 @@ func TestWorkloadEndedByItselfTellsAnExitFromASignal(t *testing.T) {
 	}
 }
 
-// The supervisor can learn at the same moment that the workload has ended and
-// that it has to stop it. The workload then ended by itself: its result is
-// complete.
-func TestAWorkloadThatHadEndedBeforeTheStopEndedByItself(t *testing.T) {
+// endOfAnEndedWorkload asks waitForWorkloadEnd often, because a select picks any
+// of several ready cases. The workload has ended with exit code 7, and before
+// adds what else the supervisor can learn at that moment.
+func endOfAnEndedWorkload(t *testing.T, before func(helper chan error, signal chan os.Signal, timeout chan time.Time), check func(end ownershipnorm.WorkloadEnd, stopped bool, outcome error) error) {
+	t.Helper()
 	ended := exec.Command("/bin/sh", "-c", "exit 7")
 	workloadErr := ended.Run()
-	for name, stop := range map[string]func(helper chan error, signal chan os.Signal, timeout chan time.Time){
+	failures := make(chan error, 100)
+	var asked sync.WaitGroup
+	for range cap(failures) {
+		asked.Add(1)
+		go func() {
+			defer asked.Done()
+			workload := make(chan error, 1)
+			helper, signal, timeout := make(chan error, 1), make(chan os.Signal, 1), make(chan time.Time, 1)
+			workload <- workloadErr
+			before(helper, signal, timeout)
+			if err := check(waitForWorkloadEnd(supervisorConfig{}, ended.Process, workload, helper, signal, timeout)); err != nil {
+				failures <- err
+			}
+		}()
+	}
+	asked.Wait()
+	close(failures)
+	for err := range failures {
+		t.Fatal(err)
+	}
+}
+
+// The supervisor can learn at the same moment that the workload has ended and
+// that it would have to stop it. The workload then ended by itself: its result
+// is complete.
+func TestAWorkloadThatHadEndedBeforeItsLimitEndedByItself(t *testing.T) {
+	for name, before := range map[string]func(helper chan error, signal chan os.Signal, timeout chan time.Time){
+		"nothing else":              func(chan error, chan os.Signal, chan time.Time) {},
 		"the identity helper ended": func(helper chan error, _ chan os.Signal, _ chan time.Time) { helper <- errors.New("helper") },
-		"told to stop":              func(_ chan error, signal chan os.Signal, _ chan time.Time) { signal <- syscall.SIGTERM },
 		"time limit":                func(_ chan error, _ chan os.Signal, timeout chan time.Time) { timeout <- time.Now() },
 	} {
 		t.Run(name, func(t *testing.T) {
-			// A select picks any of several ready cases, so ask often.
-			for range 100 {
-				workload := make(chan error, 1)
-				helper, signal, timeout := make(chan error, 1), make(chan os.Signal, 1), make(chan time.Time, 1)
-				workload <- workloadErr
-				stop(helper, signal, timeout)
-				end, stopped, outcome := waitForWorkloadEnd(supervisorConfig{}, ended.Process, workload, helper, signal, timeout)
+			endOfAnEndedWorkload(t, before, func(end ownershipnorm.WorkloadEnd, stopped bool, outcome error) error {
 				var exit *exitError
-				if end != ownershipnorm.WorkloadExited || !errors.As(outcome, &exit) || exit.code != 7 {
-					t.Fatalf("the workload's end is %q with outcome %v, want exited with its own exit code 7", end, outcome)
+				if end != ownershipnorm.WorkloadExited || stopped || !errors.As(outcome, &exit) || exit.code != 7 {
+					return fmt.Errorf("the workload's end is %q with outcome %v, stopped %t, want exited with its own exit code 7", end, outcome, stopped)
 				}
-				// Nomad kills the container soon after it told it to stop,
-				// however the workload ended. A signal that is still in the
-				// channel tells whoever waits next.
-				if told := len(signal) == 0 && name == "told to stop"; stopped != told {
-					t.Fatalf("stopped = %t, want %t", stopped, told)
-				}
-			}
+				return nil
+			})
 		})
+	}
+}
+
+// Whoever stops a whole host tells the workload and the supervisor at once.
+// The supervisor can then learn first that the workload has ended, but that
+// workload had not finished its work.
+func TestAWorkloadThatEndsWhenTheRunIsToldToStopIsStopped(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("as root this would signal every process of the workload user on this host")
+	}
+	later := func(send func()) { time.AfterFunc(stopNoticeTime/3, send) }
+	for name, before := range map[string]func(helper chan error, signal chan os.Signal, timeout chan time.Time){
+		"at the same moment": func(_ chan error, signal chan os.Signal, _ chan time.Time) { signal <- syscall.SIGTERM },
+		"a moment later": func(_ chan error, signal chan os.Signal, _ chan time.Time) {
+			later(func() { signal <- syscall.SIGTERM })
+		},
+		"a moment later, by the image's own signal": func(_ chan error, signal chan os.Signal, _ chan time.Time) {
+			later(func() { signal <- syscall.SIGQUIT })
+		},
+		"with the identity helper": func(helper chan error, signal chan os.Signal, _ chan time.Time) {
+			helper <- errors.New("helper")
+			later(func() { signal <- syscall.SIGTERM })
+		},
+		"at its time limit": func(_ chan error, signal chan os.Signal, timeout chan time.Time) {
+			timeout <- time.Now()
+			later(func() { signal <- syscall.SIGTERM })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			endOfAnEndedWorkload(t, before, func(end ownershipnorm.WorkloadEnd, stopped bool, outcome error) error {
+				var exit *exitError
+				if end != ownershipnorm.WorkloadStopped || !stopped || !errors.As(outcome, &exit) || exit.code != 143 {
+					return fmt.Errorf("the workload's end is %q with outcome %v, stopped %t, want stopped with exit code 143", end, outcome, stopped)
+				}
+				return nil
+			})
+		})
+	}
+}
+
+// A supervisor that got no CPU time for a while finds its wait over and the
+// signal there at once. The signal counts.
+func TestToldToStopWithinTakesASignalThatIsThereAtTheEndOfItsWait(t *testing.T) {
+	for range 100 {
+		signal := make(chan os.Signal, 1)
+		signal <- syscall.SIGTERM
+		if !toldToStopWithin(signal, 0) {
+			t.Fatal("the signal was there and did not count")
+		}
+	}
+	if toldToStopWithin(make(chan os.Signal), 0) {
+		t.Fatal("a stop without a signal")
 	}
 }
 

@@ -24,6 +24,9 @@ import (
 // signal would reach root's processes.
 const signalSenderUID = 65534
 
+// processFolder is where the kernel lists the processes.
+var processFolder = "/proc"
+
 // signalWorkloadProcesses sends sig to every process of the workload user, and
 // to no other. One thread takes the workload's effective user ID for a single
 // kill(-1), so the kernel picks the processes in one step and none can escape
@@ -61,7 +64,7 @@ func signalWorkloadProcesses(sig syscall.Signal) error {
 // that can still write. A process that has ended but was not reaped has closed
 // its files, so it does not count.
 func workloadProcessesLeft() (bool, error) {
-	entries, err := os.ReadDir("/proc")
+	entries, err := os.ReadDir(processFolder)
 	if err != nil {
 		return false, fmt.Errorf("list processes: %w", err)
 	}
@@ -93,7 +96,7 @@ type processStatus struct {
 }
 
 func readProcessStatus(pid int) (processStatus, error) {
-	path := filepath.Join("/proc", strconv.Itoa(pid), "status")
+	path := filepath.Join(processFolder, strconv.Itoa(pid), "status")
 	file, err := os.Open(path)
 	if err != nil {
 		return processStatus{}, err

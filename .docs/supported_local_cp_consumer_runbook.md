@@ -754,12 +754,15 @@ result reference.
 
 `result_not_found` means the execution is terminal but ES has no retained result bundle for that `run_id`. Common causes include:
 
-- the workload never started
 - the workload failed before writing result files
 - the workload wrote no result files
 - the workload wrote output somewhere other than `/execution/run/result`
 - the CP-owned runner did not produce the expected artifact set
+- an operator removed the run's staging folder before ES had kept a result
 
+`result_unavailable` means that ES has no result yet, or cannot tell whether one
+still comes. For a run that never started, that answer does not change: read the
+run's status before waiting longer.
 `result_incomplete` means that the run was stopped before it ended by itself, for
 example at its time limit or by a cancel, so its result may be incomplete. The
 message says how it ended, and
@@ -825,6 +828,6 @@ Route based on the first failed boundary. Do not over-classify a later symptom u
 5. For `control-plane-normal-shell/v1`, confirm the request sets `invocation.annotations["execution_substrate.runtime_profile"]="control-plane-normal-shell/v1"` and the published artifact has `network_access=true`. A `403 network_access_not_granted` means ES configuration has no workload grant for that publisher, ES caller, signer key, artifact type and profile (`.docs/execution_lifecycle/contracts.md`, section 5B).
 6. Confirm the configured profile image exists in the Docker daemon used by Nomad and Nomad's Docker plugin reports `gc.image = false`.
 7. If the workload starts, inspect logs for endpoint/Vault/trust-material failures before treating the issue as submit readiness.
-8. If retained result fetch fails, distinguish `result_unavailable` (not yet), `result_incomplete`, `result_lost` and `result_not_found`, then check whether the workload wrote result files under `/execution/run/result`.
+8. If retained result fetch fails, distinguish `result_unavailable` (not yet, or ES cannot tell), `result_incomplete`, `result_lost` and `result_not_found`, then check whether the workload wrote result files under `/execution/run/result`.
 
 Use `.runbooks/system/Governed Execution ES System Bring-Up.md` for the broader troubleshooting matrix and diagnostics collection. This runbook is the ES-side CP consumer overlay for that same accepted supported-local surface.

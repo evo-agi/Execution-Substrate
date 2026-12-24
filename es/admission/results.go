@@ -121,7 +121,7 @@ func (s *Service) result(ctx context.Context, runID string, allowIncomplete bool
 		return ExecutionResultBundle{}, &Error{
 			Status:  http.StatusNotFound,
 			Code:    codeResultNotFound,
-			Message: "the run is over and left no result: it wrote no file to /execution/run/result",
+			Message: "ES has no result of this run: it wrote no file to /execution/run/result, or its staging folder is gone",
 		}
 	}
 
@@ -216,7 +216,7 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 	}
 	defer stageTree.close()
 	// The marker is read before the result: the supervisor writes it last, so
-	// nothing of the run changes the result any more once it is there.
+	// this start of the run changes nothing of the result once it is there.
 	platformFD, err := stageTree.openDirectory(executionRunStageDirName + "/platform")
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -224,20 +224,44 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 		}
 		return false, err
 	}
+	defer unix.Close(platformFD)
+	// Without a marker this opens nothing, and a marker that comes right after
+	// it counts at the next request: whole below fails without the open file.
+	markerFD, err := unix.Openat(platformFD, ownershipNormalizationMarkerName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil && !errors.Is(err, unix.ENOENT) {
+		return false, err
+	}
+	defer unix.Close(markerFD)
 	expectations := ownershipExpectationsForRun(locator.RunID, targetOwner, false)
 	stageMarker, stageMarkerBytes, err := loadValidatedOwnershipNormalizationMarkerAt(platformFD, expectations)
-	_ = unix.Close(platformFD)
 	if err != nil {
 		return false, err
 	}
 	if stageMarker == nil {
 		return false, errResultNotHandedBack
 	}
+	// Another start of the run removes the marker before it touches the result.
+	// So what ES read of the result counts, also that there is none or that it
+	// is over a limit, only if that same marker is still in place afterwards.
+	// Its open file tells: no later marker can be taken for it.
+	whole := func(hasFiles bool, readErr error) (bool, error) {
+		if hooks.afterResultRead != nil {
+			hooks.afterResultRead()
+		}
+		var marker unix.Stat_t
+		if err := unix.Fstat(markerFD, &marker); err != nil {
+			return false, err
+		}
+		if marker.Nlink == 0 {
+			return false, errors.New("the run started again while its result was read")
+		}
+		return hasFiles, readErr
+	}
 
 	resultSourceFD, err := stageTree.openDirectory(executionRunStageDirName + "/" + executionResultStageDirName)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return false, nil
+			return whole(false, nil)
 		}
 		return false, err
 	}
@@ -256,7 +280,7 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 	// Measure the whole result before anything is created in the results
 	// root, so a result over a limit leaves nothing there. The bundle written
 	// below is held to the same limits.
-	hasFiles, err := writeResultArchive(io.Discard, resultSourceFD, stageTree.rootIdentity.Device, &targetOwner)
+	hasFiles, err := whole(writeResultArchive(io.Discard, resultSourceFD, stageTree.rootIdentity.Device, &targetOwner))
 	if err != nil {
 		return false, err
 	}
@@ -275,7 +299,7 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 	}
 	defer tempFile.Close()
 	emitted := newRetainedResultEmissionWriter(tempFile)
-	hasFiles, err = writeResultBundleFromDescriptor(emitted, resultSourceFD, stageTree.rootIdentity.Device, &targetOwner)
+	hasFiles, err = whole(writeResultBundleFromDescriptor(emitted, resultSourceFD, stageTree.rootIdentity.Device, &targetOwner))
 	if err != nil {
 		return false, err
 	}
@@ -729,6 +753,7 @@ type retainedResultFingerprint struct {
 }
 
 type retainedResultInstallHooks struct {
+	afterResultRead    func()
 	beforePublish      func() error
 	afterExistingOpen  func()
 	afterFinalInstall  func() error

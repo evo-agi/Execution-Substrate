@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"execution-substrate/es/internal/runlog"
 )
@@ -55,10 +54,9 @@ type nomadAllocationDetail struct {
 }
 
 type nomadTaskState struct {
-	State     string           `json:"State"`
-	Failed    bool             `json:"Failed"`
-	StartedAt time.Time        `json:"StartedAt"`
-	Events    []nomadTaskEvent `json:"Events"`
+	State  string           `json:"State"`
+	Failed bool             `json:"Failed"`
+	Events []nomadTaskEvent `json:"Events"`
 }
 
 type nomadTaskEvent struct {
@@ -76,20 +74,21 @@ func (s nomadTaskState) exitCode() (int, bool) {
 }
 
 // endSeen says, for a run that left no hand-back marker, that nothing of the
-// task runs any more: Nomad saw its container end, or never started it. The
-// supervisor ends with 0 only after it has written the marker, so an exit code 0
-// is not the run's own. Nomad reports one when it lost sight of the container,
-// which can still run, or no end at all after the task's last start.
+// task runs any more: Nomad saw its container end after the last start. An exit
+// code 0 is not the run's own, because the supervisor ends with 0 only after it
+// has written the marker. Nomad reports one when it lost sight of the container,
+// and a driver failure also after Docker has started the container. In both
+// cases it can still run.
 func (s nomadTaskState) endSeen() bool {
 	for i := len(s.Events) - 1; i >= 0; i-- {
 		switch event := s.Events[i]; event.Type {
-		case "Started":
+		case "Started", "Driver Failure":
 			return false
 		case "Terminated":
 			return event.ExitCode != 0
 		}
 	}
-	return s.StartedAt.IsZero()
+	return false
 }
 
 func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResult, *Error) {

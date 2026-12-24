@@ -24,6 +24,9 @@ mkfifo left-behind
 wait_forever() { while :; do sleep 0.1; done; }
 case "$MODE" in
 finish)
+  # When memory runs out, the kernel ends the process with the higher value.
+  cat /proc/self/oom_score_adj "/proc/$PPID/oom_score_adj" > "$result/oom-scores"
+  echo -1 2>/dev/null > /proc/self/oom_score_adj && echo lowered >> "$result/oom-scores"
   exit 3
   ;;
 polite)
@@ -155,7 +158,7 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 	}
 	stop := func(t *testing.T, container string) { docker(t, "kill", "--signal", "TERM", container) }
 
-	for _, test := range []struct {
+	type runEnd struct {
 		name     string
 		mode     string
 		identity bool
@@ -169,6 +172,8 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		// end is what the marker says, "" for no marker.
 		end   string
 		asked bool
+		// stopSignal is the stop signal that the image names.
+		stopSignal string
 		// noLogCopy gives the run Nomad's log folder, but no copy of its log
 		// ever comes there. The supervisor waits 2 seconds for one after it was
 		// told to stop, and 5 otherwise.
@@ -176,7 +181,8 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		// atLeast and atMost bound the time from the act, or from the start
 		// without one, to the end of the run.
 		atLeast, atMost time.Duration
-	}{
+	}
+	tests := []runEnd{
 		{name: "by itself", mode: "finish", exitCode: 3, end: "exited"},
 		{name: "by itself, with an identity", mode: "finish", identity: true, exitCode: 3, end: "exited"},
 		{name: "by itself, with processes left", mode: "leftover", exitCode: 0, end: "exited"},
@@ -241,7 +247,22 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 				docker(t, "exec", container, "sh", "-c", "while [ ! -e /execution/run/result/beyond-signals ]; do sleep 0.1; done")
 				stop(t, container)
 			}},
-	} {
+	}
+	// Nomad has Docker send the stop signal of the image.
+	for _, signal := range []string{"SIGHUP", "SIGINT", "SIGQUIT", "SIGUSR1", "SIGUSR2", "SIGTERM", "SIGWINCH", "SIGRTMIN+3"} {
+		tests = append(tests, runEnd{name: "told to stop by " + signal, mode: "polite", options: []string{"--time-to-finish-seconds", "20"}, stopSignal: signal,
+			act:      func(t *testing.T, container string) { docker(t, "stop", "--time", "20", container) },
+			exitCode: 143, end: "stopped", asked: true, atMost: 10 * time.Second})
+	}
+	// A host that shuts down tells every process to stop at once. The workload
+	// can then end before the supervisor sees its own signal, but not always,
+	// so this is done often.
+	for round := range 16 {
+		tests = append(tests, runEnd{name: "every process told to stop at once " + strconv.Itoa(round), mode: "polite", options: []string{"--time-to-finish-seconds", "20"},
+			act:      func(t *testing.T, container string) { docker(t, "exec", container, "sh", "-c", "kill -TERM -1") },
+			exitCode: 143, end: "stopped", asked: true, atMost: 10 * time.Second})
+	}
+	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			folder, err := os.MkdirTemp(rootDir, "run-")
@@ -287,6 +308,9 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 			}
 			for _, capability := range []string{"chown", "dac_override", "fowner", "kill", "setgid", "setpcap", "setuid"} {
 				arguments = append(arguments, "--cap-add", capability)
+			}
+			if test.stopSignal != "" {
+				arguments = append(arguments, "--stop-signal", test.stopSignal)
 			}
 			if test.noLogCopy {
 				allocation := filepath.Join(folder, "alloc")
@@ -367,6 +391,11 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(runDir, "result", "asked")); (err == nil) != test.asked {
 				t.Errorf("the workload was asked to finish: %v, want %t", err, test.asked)
+			}
+			if test.mode == "finish" {
+				if scores, err := os.ReadFile(filepath.Join(runDir, "result", "oom-scores")); err != nil || string(scores) != "500\n0\n" {
+					t.Errorf("oom_score_adj of the workload and the supervisor: %q (%v), want 500 and 0, and the workload cannot go below 0", scores, err)
+				}
 			}
 			if test.mode == "full" {
 				// It runs into the limit only now and then, so count.

@@ -203,6 +203,26 @@ func TestPostWorkloadNormalizationPhaseNamesTheMarkerLast(t *testing.T) {
 	}
 }
 
+// The supervisor ends with 0 only once the marker is in place, and ES relies on
+// that: a marker that did not get its name fails the hand-back.
+func TestPostWorkloadNormalizationPhaseFailsWhenTheMarkerDoesNotGetItsName(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	cfg, platformDir := newPostWorkloadNormalizationFixture(t, "run-deadbeefdeadbeef")
+
+	restore := writeMarkerFile
+	defer func() { writeMarkerFile = restore }()
+	writeMarkerFile = func(path string, data []byte, mode os.FileMode, uid int, gid int) error {
+		// No file can get the name of a folder.
+		if err := os.Mkdir(ownershipnorm.MarkerPath(platformDir), 0o700); err != nil {
+			return err
+		}
+		return restore(path, data, mode, uid, gid)
+	}
+	if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err == nil {
+		t.Fatal("a marker without its name was accepted")
+	}
+}
+
 // takenMarkerFixture is a finished run in whose platform folder put has taken
 // the name that path gives. unchanged checks the text of the file that a link
 // leads to; the hand-back gives the mode of its own files to a hard link too.

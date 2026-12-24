@@ -151,7 +151,9 @@ func TestPostWorkloadNormalizationTakesBackPrivateFoldersUnread(t *testing.T) {
 	}
 	cfg.privateDirs = []string{home}
 
-	if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err != nil {
+	// However the workload ended: the second call below is for one that ended
+	// by itself.
+	if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadTimedOut); err != nil {
 		t.Fatalf("normalize: %v", err)
 	}
 	if info, err := os.Lstat(home); err != nil || info.Mode() != os.ModeDir|0o700 {

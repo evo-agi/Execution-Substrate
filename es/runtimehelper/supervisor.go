@@ -42,6 +42,11 @@ const (
 	defaultTimeToFinish            = 5 * time.Second
 	defaultTimeToFinishWhenStopped = 2 * time.Second
 	maximumTimeToFinishSeconds     = 600
+	// stopNoticeTime is how long after the workload's own end a stop still
+	// counts as the cause of it.
+	stopNoticeTime = 250 * time.Millisecond
+	// workloadOOMScoreAdjustment is the oom_score_adj of the workload.
+	workloadOOMScoreAdjustment = "500"
 	// workloadGoneTimeout is how long the workload's processes may take to
 	// be gone once they are killed.
 	workloadGoneTimeout        = 5 * time.Second
@@ -64,6 +69,15 @@ const (
 var (
 	writeMarkerFile = writeNewFile
 	syncFile        = (*os.File).Sync
+
+	// stopSignals are the signals that tell the supervisor to stop the run.
+	// Docker sends the stop signal that the image names, SIGTERM if it names
+	// none, and the image is the owner's choice. The last one is SIGRTMIN+3,
+	// which images with systemd name.
+	stopSignals = []os.Signal{
+		syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2,
+		syscall.SIGTERM, syscall.SIGWINCH, syscall.Signal(37),
+	}
 )
 
 func runSupervisor(args []string) error {
@@ -148,7 +162,7 @@ func superviseRun(cfg supervisorConfig, paths runtimePaths, stdout *os.File, sig
 	workloadCmd.Env = os.Environ()
 	// From here on a signal must not end the supervisor before the workload
 	// is stopped and the run's files are handed back.
-	signal.Notify(signalCh, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(signalCh, stopSignals...)
 	if err := workloadCmd.Start(); err != nil {
 		stopHelper()
 		return false, fmt.Errorf("start workload process: %w", err)
@@ -169,6 +183,25 @@ func superviseRun(cfg supervisorConfig, paths runtimePaths, stdout *os.File, sig
 	return stopped, combineWorkloadAndNormalizationError(outcome, handBackErr)
 }
 
+// toldToStopWithin says whether a stop signal is there or comes within wait.
+// Whoever stops a whole host signals the supervisor and the workload at once,
+// and the supervisor can learn of the workload's end first. That workload has
+// not finished its work, so its end is not one by itself.
+func toldToStopWithin(signalCh <-chan os.Signal, wait time.Duration) bool {
+	select {
+	case <-signalCh:
+		return true
+	case <-time.After(wait):
+	}
+	// Both can be ready when the supervisor got no CPU time for a while.
+	select {
+	case <-signalCh:
+		return true
+	default:
+		return false
+	}
+}
+
 // waitForWorkloadEnd waits until the workload's first process has ended by
 // itself, or the run has to stop and the workload has had its time to finish.
 // It returns how the workload ended, whether Nomad has told the supervisor to
@@ -183,35 +216,45 @@ func waitForWorkloadEnd(
 	timeoutCh <-chan time.Time,
 ) (end ownershipnorm.WorkloadEnd, stopped bool, outcome error) {
 	timeToFinish := cfg.timeToFinish
+	var workloadErr error
+	firstProcessEnded := false
 	select {
-	case workloadErr := <-workloadErrCh:
-		return workloadEndedByItself(workloadErr), false, workloadExitError(workloadErr)
+	case workloadErr = <-workloadErrCh:
+		firstProcessEnded = true
 	case helperErr := <-helperErrCh:
 		end = ownershipnorm.WorkloadIdentityLost
 		outcome = fmt.Errorf("runtime identity helper exited unexpectedly")
 		if helperErr != nil {
 			outcome = fmt.Errorf("runtime identity helper exited: %w", helperErr)
 		}
-	case sig := <-signalCh:
-		end = ownershipnorm.WorkloadStopped
+	case <-signalCh:
 		stopped = true
-		outcome = newExitError(128+int(sig.(syscall.Signal)), fmt.Errorf("received %s", sig.String()))
-		timeToFinish = cfg.timeToFinishWhenStopped
 	case <-timeoutCh:
 		end = ownershipnorm.WorkloadTimedOut
 		outcome = newExitError(workloadTimeoutExit, fmt.Errorf("workload timed out after %d seconds", cfg.timeoutSeconds))
 	}
-	// A select with several ready cases picks any. A workload that had ended
-	// before it was told to stop ended by itself.
-	select {
-	case workloadErr := <-workloadErrCh:
-		return workloadEndedByItself(workloadErr), stopped, workloadExitError(workloadErr)
-	default:
+	if !firstProcessEnded && !stopped {
+		// A select with several ready cases picks any, and a workload that has
+		// ended already did so by itself.
+		select {
+		case workloadErr = <-workloadErrCh:
+			firstProcessEnded = true
+		default:
+		}
+	}
+	if firstProcessEnded {
+		if stopped = toldToStopWithin(signalCh, stopNoticeTime); !stopped {
+			return workloadEndedByItself(workloadErr), false, workloadExitError(workloadErr)
+		}
+	}
+	if stopped {
+		end = ownershipnorm.WorkloadStopped
+		outcome = newExitError(128+int(syscall.SIGTERM), errors.New("told to stop"))
+		timeToFinish = cfg.timeToFinishWhenStopped
 	}
 
 	askWorkloadToFinish(workload)
 	deadline := time.Now().Add(timeToFinish)
-	firstProcessEnded := false
 	poll := time.NewTicker(workloadFinishPollInterval)
 	defer poll.Stop()
 	for time.Now().Before(deadline) {
@@ -1225,6 +1268,14 @@ func runExecWorkload(args []string) error {
 		return fmt.Errorf("--work-dir is required")
 	}
 
+	// When memory runs out, the kernel ends the process with the most memory and
+	// adds half of the limit to the workload's processes for this value. Many
+	// small ones would otherwise leave the supervisor as the largest, and
+	// without it the run's files are never handed back. The workload can lower
+	// the value again, but not below the supervisor's.
+	if err := os.WriteFile("/proc/self/oom_score_adj", []byte(workloadOOMScoreAdjustment), 0); err != nil {
+		return fmt.Errorf("let the workload end before the supervisor when memory runs out: %w", err)
+	}
 	snapshot, err := prepareWorkloadBoundary(workloadUID, workloadGID)
 	if err != nil {
 		return err
