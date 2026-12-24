@@ -69,6 +69,7 @@ ARS_PORT=$((PORT_BASE + 2))
 EGS_PORT=$((PORT_BASE + 3))
 AGS_PORT=$((PORT_BASE + 4))
 ES_PORT=$((PORT_BASE + 5))
+SECRET_STORE_PORT=$((PORT_BASE + 6))
 SPIRE_SERVER_PORT="${SUPPORTED_LOCAL_SPIRE_SERVER_PORT:-$((PORT_BASE + 30))}"
 
 ARS_HOST="server.artifact-registry.internal"
@@ -90,8 +91,10 @@ What it writes under /tmp/execution-substrate-supported-local-proof by default:
   - runtime CA and leaf certs
   - proof-scoped real SPIRE server/agent binaries, config, data, and sockets
   - SPIRE bundle-derived JWT validation material for Vault dev/test
-  - ARS/EGS/AGS/ES JSON configs, mode 0600; ags.json and egs.json hold
-    this install's own freshly generated AGS and EGS signing keys
+  - ARS/EGS/AGS/ES JSON configs, mode 0600
+  - the secret store: a Vault on 127.0.0.1 (port base + 6) with this
+    install's own freshly made AGS and EGS signing keys. It keeps them in
+    memory only: once it has stopped, the proof needs a new setup
   - ARS storage root plus workload-zone Vault blob
   - managed-secrets.conf for generated proof bootstrap material
   - operator env.sh for scripts/01_bringup.sh and scripts/60_execute_loop.sh
@@ -1256,24 +1259,14 @@ EOF
 }
 
 # Each install signs with its own keys (.docs/system_overview/configuration.md,
-# "Signing keys"). This generates the AGS and EGS keys of this proof root with
-# scripts/internal/signingkeygen, into a folder only this user can open; the
-# config renderer below moves each key into its service's config, written
-# 0600, and removes the folder. AGS, EGS and ES refuse the keys of the
-# repository's example configurations (contracts.md, section 3B).
-generate_supported_local_signing_keys() {
+# "Signing keys"). AGS and EGS sign through the secret store, so this gives the
+# proof root a small Vault that keeps everything in memory, with a new key for
+# each of them. The config renderer below reads from secret-store/ how each
+# service reaches it and which key is its own.
+start_supported_local_secret_store() {
   local proof_dir=$1
-  local signing_dir="${proof_dir}/signing"
-  local role
 
-  require_supported_go_toolchain
-  (umask 077 && mkdir -- "${signing_dir}")
-  for role in ags egs; do
-    (
-      cd "${REPO_ROOT}"
-      env GOTOOLCHAIN=local go run ./scripts/internal/signingkeygen "${role}" "${signing_dir}/${role}-signer.json" >/dev/null
-    )
-  done
+  python3 -I "${SCRIPT_DIR}/internal/supported_local_secret_store.py" "${proof_dir}" "${SECRET_STORE_PORT}"
 }
 
 write_runtime_blob_and_configs() {
@@ -1335,8 +1328,6 @@ import hashlib
 import json
 import os
 import pathlib
-import re
-import stat
 import sys
 
 proof_dir = pathlib.Path(sys.argv[1])
@@ -1377,43 +1368,29 @@ es_state_dir = sys.argv[34]
 # in the preflight); es.json is never written without it.
 if len(nomad_server_spki_sha256) != 64 or any(c not in "0123456789abcdef" for c in nomad_server_spki_sha256):
     raise SystemExit("supported-local Nomad server key pin is missing; the preflight observes it from the running Nomad")
-# This install's own AGS and EGS signing keys, which
-# generate_supported_local_signing_keys made; configs are never written with
-# any other key.
-signing_dir = proof_dir / "signing"
 
 
-def read_signer(role):
-    path = signing_dir / f"{role}-signer.json"
+# This install's own AGS and EGS signing keys, which are in the secret store
+# that start_supported_local_secret_store started; configs never name any
+# other key.
+def read_store_settings(role):
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        raise SystemExit(f"supported-local {role} signing key is missing; generate_supported_local_signing_keys makes it")
-    except OSError as exc:
-        raise SystemExit(f"supported-local {role} signing key cannot be opened without following a link: {exc.strerror}")
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        os.close(fd)
-        raise SystemExit(f"supported-local {role} signing key must be a regular file that only this user can read")
-    with os.fdopen(fd, "rb") as handle:
-        try:
-            signer = json.loads(handle.read().decode("utf-8"))
-        except ValueError:
-            signer = None
-    if (
-        not isinstance(signer, dict)
-        or set(signer) != {"algorithm", "key_id", "private_key_hex", "public_key_hex"}
-        or signer["algorithm"] != "ed25519"
-        or not isinstance(signer["key_id"], str)
-        or not re.fullmatch(rf"{role}-[0-9a-f]{{16}}", signer["key_id"])
-        or not all(isinstance(signer[k], str) and re.fullmatch(r"[0-9a-f]{64}", signer[k]) for k in ("private_key_hex", "public_key_hex"))
-    ):
-        raise SystemExit(f"supported-local {role} signing key is not what scripts/internal/signingkeygen writes")
-    return signer
+        settings = json.loads((proof_dir / "secret-store" / f"{role}.json").read_text(encoding="utf-8"))
+        store, (key,) = settings["secret_store"], settings["signing_keys"]
+        public_key = bytes.fromhex(key["public_key_hex"])
+        signer = {
+            "algorithm": "ed25519",
+            "key_id": f"{role}-{hashlib.sha256(public_key).hexdigest()[:16]}",
+            "key_name": key["name"],
+            "public_key_hex": public_key.hex(),
+        }
+    except (OSError, ValueError, KeyError, TypeError):
+        raise SystemExit(f"supported-local {role} has no signing key in the secret store; start_supported_local_secret_store makes it") from None
+    return signer, store
 
 
-ags_signer = read_signer("ags")
-egs_signer = read_signer("egs")
+ags_signer, ags_store = read_store_settings("ags")
+egs_signer, egs_store = read_store_settings("egs")
 
 
 def verifier(signer):
@@ -1469,6 +1446,7 @@ egs_cfg = {
     },
     "security": {"bootstrap_issuer_common_name": "Bootstrap Root CA Example"},
     "signer": egs_signer,
+    "secret_store": egs_store,
     "runtime_trust": {
         "signer_policy": {"allowed_signers": [ags_signer["key_id"]], "revoked_signers": []},
         "artifact_policy": {"revoked_artifacts": []},
@@ -1495,6 +1473,7 @@ ags_cfg = {
         }
     },
     "signer": ags_signer,
+    "secret_store": ags_store,
 }
 # Today's workload grants (.docs/execution_lifecycle/contracts.md, section
 # 5B): for each <prefix> in ES's allowlist, the publisher
@@ -1591,9 +1570,8 @@ es_cfg = {
     },
 }
 
-# ags.json and egs.json hold this install's private signing keys, so every
-# config is created new, 0600, without following a link; only the user who
-# runs the services can read it.
+# Every config is created new, 0600, without following a link; only the user
+# who runs the services can read it.
 for name, payload in (
     ("ars.json", ars_cfg),
     ("egs.json", egs_cfg),
@@ -1605,10 +1583,6 @@ for name, payload in (
     with os.fdopen(fd, "wb") as handle:
         os.fchmod(handle.fileno(), 0o600)
         handle.write(data)
-# Each key now lives only in its service's config.
-for role in ("ags", "egs"):
-    (signing_dir / f"{role}-signer.json").unlink()
-signing_dir.rmdir()
 PY
 }
 
@@ -1776,6 +1750,7 @@ setup() {
   stop_background_process "${PROOF_DIR}/spire-agent.pid"
   stop_background_process "${PROOF_DIR}/spire-server.pid"
   stop_background_process "${PROOF_DIR}/vault-dev.pid"
+  stop_background_process "${PROOF_DIR}/secret-store.pid"
   stop_vault_dev_listener "${VAULT_PORT}"
   # This setup selects a fresh proof root; retained failed roots belong to the
   # wrapper's separately bounded cleanup, not an in-place owner migration.
@@ -1845,8 +1820,8 @@ setup() {
     "${CODEX_CREDENTIAL_SECRET_FIELD}" \
     "${codex_credential_value}"
 
-  echo "==> generating this install's own AGS and EGS signing keys"
-  generate_supported_local_signing_keys "${PROOF_DIR}"
+  echo "==> starting the secret store with this install's own AGS and EGS signing keys"
+  start_supported_local_secret_store "${PROOF_DIR}"
 
   echo "==> writing proof configs and workload-zone Vault blob"
   write_runtime_blob_and_configs \

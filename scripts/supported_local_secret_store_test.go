@@ -30,10 +30,15 @@ func startProofStore(t *testing.T, proof string, port int) (string, error) {
 	command.Dir = t.TempDir()
 	output, err := command.CombinedOutput()
 	if err == nil {
-		pid := proofStoreProcess(t, proof)
-		t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+		stopProofStoreAtTheEnd(t, proof)
 	}
 	return string(output), err
+}
+
+func stopProofStoreAtTheEnd(t *testing.T, proof string) {
+	t.Helper()
+	pid := proofStoreProcess(t, proof)
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 }
 
 func proofStoreProcess(t *testing.T, proof string) int {

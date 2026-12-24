@@ -223,7 +223,6 @@ skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallSSHDDropInWi
 # read_signer). Making such a file needs root, and the runner runs the tests
 # without root, so the test skips itself there. It makes the key files
 # itself, since the go command never runs as root in the step that runs it.
-skips-itself execution-substrate/scripts TestSupportedLocalRendererRefusesASigningKeyFileAnotherUserOwns
 
 # Scripts package: the SPIRE agent helper's pin must refuse a copy directory
 # for its refresh timer that another account owns, as root on the box

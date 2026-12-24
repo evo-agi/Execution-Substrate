@@ -226,13 +226,15 @@ skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAn
 # scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs it in
 # its Lima guest. Both tests skip themselves on any other system. go.yml runs
 # the first, and runs the second as root.
-skips-itself execution-substrate/scripts TestSupportedLocalRendererKeepsTheSigningKeysPrivate
-skips-itself execution-substrate/scripts TestSupportedLocalRendererRefusesASigningKeyFileAnotherUserOwns
 
 # The tests of the files that the supported-local setup writes secrets into
 # source the same script, for the same reason. go.yml runs all four.
 skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesAreMadePrivate
 skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesRefuseAnExistingName
+skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreKeepsNothingThatOpensIt
+skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreRefusals
+skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreSignsForItsServices
+skips-itself execution-substrate/scripts TestSupportedLocalSetupGivesAGSAndEGSTheirSecretStore
 skips-itself execution-substrate/scripts TestSupportedLocalSetupStopsWithoutAJoinToken
 skips-itself execution-substrate/scripts TestSupportedLocalLeafKeysAreMadePrivate
 

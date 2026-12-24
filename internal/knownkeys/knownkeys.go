@@ -94,23 +94,3 @@ func Check(field string, publicKey []byte) error {
 	}
 	return nil
 }
-
-// CheckPrivate is Check for a private key given as a 32-byte seed or a
-// 64-byte Ed25519 private key: it refuses one whose public key is known. It
-// returns nil for any other length, which the caller's own configuration
-// check refuses.
-func CheckPrivate(field string, privateKey []byte) error {
-	switch len(privateKey) {
-	case ed25519.SeedSize:
-		return Check(field, ed25519.NewKeyFromSeed(privateKey).Public().(ed25519.PublicKey))
-	case ed25519.PrivateKeySize:
-		// A 64-byte Ed25519 private key is the seed followed by the public
-		// key. Both halves are checked: Go signs with the seed, and an
-		// operator may have pasted a known seed beside another public key.
-		if err := Check(field, ed25519.NewKeyFromSeed(privateKey[:ed25519.SeedSize]).Public().(ed25519.PublicKey)); err != nil {
-			return err
-		}
-		return Check(field, privateKey[ed25519.SeedSize:])
-	}
-	return nil
-}

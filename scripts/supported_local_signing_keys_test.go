@@ -1,29 +1,29 @@
 package scripts_test
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
+
+	agsconfig "execution-substrate/ags/config"
+	egsconfig "execution-substrate/egs/config"
+	"execution-substrate/internal/secretstore"
+	"execution-substrate/internal/secretstore/storeconfig"
+	"execution-substrate/internal/testports"
 )
 
-// The supported-local renderer reads this install's AGS and EGS signing keys
-// from the files generate_supported_local_signing_keys writes, and writes
-// them into ags.json and egs.json. These tests hold its defenses around
-// those keys (audit F3 of ES PR #75): it reads only a regular key file that
-// only the setup user owns and can read, never through a link, in the format
-// scripts/internal/signingkeygen writes, and it creates every config new.
+// The supported-local setup gives a proof its own secret store, and its
+// renderer writes into ags.json and egs.json how each service reaches it and
+// which key is its own.
 
 // signingKeyRenderSetup is a proof root for the renderer with the inputs it
-// needs besides the signing keys. The retained-result key file is only
+// needs besides the secret store. The retained-result key file is only
 // named, never opened, so it does not exist.
 type signingKeyRenderSetup struct {
 	proof   string
@@ -48,12 +48,6 @@ func newSigningKeyRenderSetup(t *testing.T) *signingKeyRenderSetup {
 		t.Fatal(err)
 	}
 	return s
-}
-
-func (s *signingKeyRenderSetup) signingDir() string { return filepath.Join(s.proof, "signing") }
-
-func (s *signingKeyRenderSetup) keyFile(role string) string {
-	return filepath.Join(s.signingDir(), role+"-signer.json")
 }
 
 // bash runs script after sourcing the setup script, at the repository root.
@@ -93,33 +87,6 @@ func (s *signingKeyRenderSetup) refused(t *testing.T, want string) {
 	}
 }
 
-// writeSigner writes a key file as scripts/internal/signingkeygen does and
-// returns its seed.
-func writeSigner(t *testing.T, path, role string) string {
-	t.Helper()
-	public, private, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(public)
-	data, err := json.Marshal(map[string]string{
-		"algorithm":       "ed25519",
-		"key_id":          role + "-" + hex.EncodeToString(sum[:8]),
-		"private_key_hex": hex.EncodeToString(private.Seed()),
-		"public_key_hex":  hex.EncodeToString(public),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return hex.EncodeToString(private.Seed())
-}
-
 func skipUnlessSupportedLocalHost(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS != "linux" {
@@ -127,124 +94,45 @@ func skipUnlessSupportedLocalHost(t *testing.T) {
 	}
 }
 
-func TestSupportedLocalRendererKeepsTheSigningKeysPrivate(t *testing.T) {
-	skipUnlessSupportedLocalHost(t)
+var renderedConfigs = []string{"ars.json", "egs.json", "ags.json", "es.json"}
+
+func TestSupportedLocalSetupGivesAGSAndEGSTheirSecretStore(t *testing.T) {
+	needsVaultOnLinux(t)
 	s := newSigningKeyRenderSetup(t)
-	// Under a umask that takes nothing away, the folder and the files are
-	// private all the same.
-	if output, err := s.bash(`umask 000
-generate_supported_local_signing_keys "$SUPPORTED_LOCAL_PROOF_DIR"`); err != nil {
-		t.Fatalf("generate_supported_local_signing_keys: %v\n%s", err, output)
+	const missing = "supported-local egs has no signing key in the secret store; start_supported_local_secret_store makes it"
+	s.refused(t, strings.Replace(missing, "egs", "ags", 1))
+
+	port := testports.Reserve(t, testports.Scripts)
+	output, err := s.bash(`start_supported_local_secret_store "$SUPPORTED_LOCAL_PROOF_DIR"`, fmt.Sprintf("SUPPORTED_LOCAL_PORT_BASE=%d", port-6))
+	if err != nil {
+		t.Fatalf("start_supported_local_secret_store: %v\n%s", err, output)
 	}
-	// The keys are in a folder only the setup user can enter, each in a file
-	// only that user can read.
-	if info, err := os.Lstat(s.signingDir()); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
-		t.Fatalf("signing folder: %v %v, want a folder with mode 0700", info, err)
+	stopProofStoreAtTheEnd(t, s.proof)
+
+	settings := filepath.Join(s.proof, "secret-store", "egs.json")
+	good, err := os.ReadFile(settings)
+	if err != nil {
+		t.Fatal(err)
 	}
-	seeds := map[string]string{}
-	original := map[string][]byte{}
-	for _, role := range []string{"ags", "egs"} {
-		info, err := os.Lstat(s.keyFile(role))
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-			t.Fatalf("%s key file: %v %v, want a regular file with mode 0600", role, info, err)
+	for name, damaged := range map[string]string{
+		"not JSON":       "x",
+		"a list":         "[]",
+		"no key":         strings.Replace(string(good), `"signing_keys": [`, `"signing_keys": [], "other": [`, 1),
+		"no store":       strings.Replace(string(good), `"secret_store"`, `"other"`, 1),
+		"not hex digits": strings.Replace(string(good), `"public_key_hex": "`, `"public_key_hex": "x`, 1),
+	} {
+		if damaged == string(good) {
+			t.Fatalf("%s: nothing is damaged", name)
 		}
-		if st, ok := info.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Geteuid() {
-			t.Fatalf("%s key file is not owned by the setup user", role)
-		}
-		data, err := os.ReadFile(s.keyFile(role))
-		if err != nil {
+		if err := os.WriteFile(settings, []byte(damaged), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		var signer map[string]string
-		if err := json.Unmarshal(data, &signer); err != nil {
-			t.Fatal(err)
-		}
-		seeds[role], original[role] = signer["private_key_hex"], data
+		s.refused(t, missing)
 	}
-	restore := func(role string) {
-		t.Helper()
-		if err := os.RemoveAll(s.keyFile(role)); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(s.keyFile(role), original[role], 0o600); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.WriteFile(settings, good, 0o644); err != nil {
+		t.Fatal(err)
 	}
 
-	t.Run("a key file other users can reach", func(t *testing.T) {
-		for _, mode := range []os.FileMode{0o640, 0o604, 0o602, 0o660, 0o644} {
-			if err := os.Chmod(s.keyFile("ags"), mode); err != nil {
-				t.Fatal(err)
-			}
-			s.refused(t, "supported-local ags signing key must be a regular file that only this user can read")
-		}
-		restore("ags")
-	})
-	t.Run("a key file that is a link", func(t *testing.T) {
-		real := filepath.Join(s.signingDir(), "egs-real.json")
-		if err := os.Rename(s.keyFile("egs"), real); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(real, s.keyFile("egs")); err != nil {
-			t.Fatal(err)
-		}
-		s.refused(t, "supported-local egs signing key cannot be opened without following a link")
-		if err := os.Remove(real); err != nil {
-			t.Fatal(err)
-		}
-		restore("egs")
-	})
-	t.Run("a key path that is not a file", func(t *testing.T) {
-		if err := os.Remove(s.keyFile("ags")); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Mkdir(s.keyFile("ags"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		s.refused(t, "supported-local ags signing key must be a regular file that only this user can read")
-		restore("ags")
-	})
-	t.Run("a key file in another format", func(t *testing.T) {
-		var signer map[string]any
-		if err := json.Unmarshal(original["ags"], &signer); err != nil {
-			t.Fatal(err)
-		}
-		hexID := strings.TrimPrefix(signer["key_id"].(string), "ags-")
-		// hexID is random and may contain no a-f letter, which upper-casing
-		// leaves unchanged. Upper-case exactly one letter, replacing a digit
-		// when there is none, so the letter's case is its only fault.
-		upperID := "A" + hexID[1:]
-		if i := strings.IndexAny(hexID, "abcdef"); i >= 0 {
-			upperID = hexID[:i] + strings.ToUpper(hexID[i:i+1]) + hexID[i+1:]
-		}
-		for name, change := range map[string]func(map[string]any){
-			"the published key ID":    func(m map[string]any) { m["key_id"] = "ags-key-1" },
-			"an upper-case key ID":    func(m map[string]any) { m["key_id"] = "ags-" + upperID },
-			"the other role's key ID": func(m map[string]any) { m["key_id"] = "egs-" + hexID },
-			"a longer key ID":         func(m map[string]any) { m["key_id"] = "ags-" + hexID + "0" },
-			"a 64-byte private key": func(m map[string]any) {
-				m["private_key_hex"] = m["private_key_hex"].(string) + m["public_key_hex"].(string)
-			},
-			"another field":     func(m map[string]any) { m["comment"] = "x" },
-			"another algorithm": func(m map[string]any) { m["algorithm"] = "ED25519" },
-		} {
-			changed := map[string]any{}
-			for k, v := range signer {
-				changed[k] = v
-			}
-			change(changed)
-			data, err := json.Marshal(changed)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(s.keyFile("ags"), data, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			t.Log(name)
-			s.refused(t, "supported-local ags signing key is not what scripts/internal/signingkeygen writes")
-		}
-		restore("ags")
-	})
 	t.Run("a config that is already there", func(t *testing.T) {
 		target := filepath.Join(s.proof, "elsewhere.json")
 		for _, plant := range []func(string) error{
@@ -268,49 +156,56 @@ generate_supported_local_signing_keys "$SUPPORTED_LOCAL_PROOF_DIR"`); err != nil
 				t.Fatalf("the renderer wrote through a link: %v", err)
 			}
 			// The configs before es.json were written; clear them for the
-			// next render. The key files stay until every config is written.
-			for _, name := range []string{"ars.json", "egs.json", "ags.json", "es.json"} {
+			// next render.
+			for _, name := range renderedConfigs {
 				if err := os.Remove(filepath.Join(s.proof, name)); err != nil {
 					t.Fatal(err)
-				}
-			}
-			for _, role := range []string{"ags", "egs"} {
-				if data, err := os.ReadFile(s.keyFile(role)); err != nil || string(data) != string(original[role]) {
-					t.Fatalf("%s key file changed or is gone after a refused render: %v", role, err)
 				}
 			}
 		}
 	})
 
-	// With the files as generate_supported_local_signing_keys left them, the
-	// renderer writes every config 0600 with this run's keys and removes the
-	// key files.
 	if output, err := s.render(); err != nil {
 		t.Fatalf("render: %v\n%s", err, output)
 	}
-	for _, name := range []string{"ars.json", "egs.json", "ags.json", "es.json"} {
+	for _, name := range renderedConfigs {
 		info, err := os.Lstat(filepath.Join(s.proof, name))
 		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
 			t.Fatalf("%s: %v %v, want a regular file with mode 0600", name, info, err)
 		}
 	}
-	for _, role := range []string{"ags", "egs"} {
-		var config struct {
-			Signer map[string]string `json:"signer"`
-		}
-		data, err := os.ReadFile(filepath.Join(s.proof, role+".json"))
+	// Each service takes its config, and signs with its own key through the
+	// store that the config names.
+	ags, err := agsconfig.Load(filepath.Join(s.proof, "ags.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	egs, err := egsconfig.Load(filepath.Join(s.proof, "egs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for service, config := range map[string]struct {
+		store                 storeconfig.Config
+		keyName, publicKeyHex string
+	}{
+		"ags": {ags.SecretStore, ags.Signer.KeyName, ags.Signer.PublicKeyHex},
+		"egs": {egs.SecretStore, egs.Signer.KeyName, egs.Signer.PublicKeyHex},
+	} {
+		store, err := config.store.Open(service)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := json.Unmarshal(data, &config); err != nil {
+		public, err := hex.DecodeString(config.publicKeyHex)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if config.Signer["private_key_hex"] != seeds[role] {
-			t.Fatalf("%s.json does not sign with the key generate_supported_local_signing_keys made for this install", role)
+		signer, err := secretstore.NewSigner(store, config.keyName, public)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if _, err := os.Lstat(s.signingDir()); !os.IsNotExist(err) {
-		t.Fatalf("the signing folder is still there after the render: %v", err)
+		if err := signer.Check(t.Context()); err != nil || config.keyName != service+"-signing-1" {
+			t.Errorf("%s cannot sign with its key %s: %v", service, config.keyName, err)
+		}
 	}
 	// ARS records a failed sync in its runtime directory first and does not
 	// start without one (.docs/system_overview/contracts.md, section 6): the
@@ -331,34 +226,5 @@ generate_supported_local_signing_keys "$SUPPORTED_LOCAL_PROOF_DIR"`); err != nil
 	}
 	if info, err := os.Lstat(runtimeDir); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
 		t.Fatalf("ARS runtime directory = %v (err=%v), want a directory of mode 0700", info, err)
-	}
-}
-
-// TestSupportedLocalRendererRefusesASigningKeyFileAnotherUserOwns needs a
-// file owned by another account, so it runs as root: go.yml's step "Listed
-// tests pass as root" runs it, and it skips itself elsewhere. It makes the
-// key files itself, since the go command never runs as root there.
-func TestSupportedLocalRendererRefusesASigningKeyFileAnotherUserOwns(t *testing.T) {
-	skipUnlessSupportedLocalHost(t)
-	if os.Geteuid() != 0 {
-		t.Skip("needs root to make a key file another account owns")
-	}
-	s := newSigningKeyRenderSetup(t)
-	if err := os.Mkdir(s.signingDir(), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for _, role := range []string{"ags", "egs"} {
-		writeSigner(t, s.keyFile(role), role)
-	}
-	const nobody = 65534
-	if err := os.Chown(s.keyFile("egs"), nobody, nobody); err != nil {
-		t.Fatal(err)
-	}
-	s.refused(t, "supported-local egs signing key must be a regular file that only this user can read")
-	if err := os.Chown(s.keyFile("egs"), 0, 0); err != nil {
-		t.Fatal(err)
-	}
-	if output, err := s.render(); err != nil {
-		t.Fatalf("render with the key files owned by root: %v\n%s", err, output)
 	}
 }
