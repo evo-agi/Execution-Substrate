@@ -102,6 +102,8 @@ def stranger(module):
             return work(vault, *arguments)
 
         setattr(module, name, with_stranger)
+
+
 def vanishing(module):
     """VANISHING=FILE removes this file when the tool has its name from the
     folder and has not looked at it yet. Vault does that with files of its own."""
