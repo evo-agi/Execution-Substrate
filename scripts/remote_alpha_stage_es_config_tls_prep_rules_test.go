@@ -1,0 +1,1858 @@
+package scripts_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func runStageESTLSPrepRulesWrapperInDir(t *testing.T, dir string, env []string, args ...string) ([]byte, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	scriptPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_stage_es_config_tls_prep.sh")
+	cmd := exec.CommandContext(ctx, "/bin/bash", append([]string{scriptPath}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = env
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("wrapper did not finish within 60 seconds: %v\n%s", err, output)
+	}
+	return output, err
+}
+
+func runStageESTLSPrepRulesWrapper(t *testing.T, env []string, args ...string) ([]byte, error) {
+	t.Helper()
+	return runStageESTLSPrepRulesWrapperInDir(t, executionSubstrateRepoRoot, env, args...)
+}
+
+func runStageESTLSPrepRulesBash(t *testing.T, env []string, script string, args ...string) ([]byte, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	argv := append([]string{"-c", script, "_"}, args...)
+	cmd := exec.CommandContext(ctx, "/bin/bash", argv...)
+	cmd.Dir = executionSubstrateRepoRoot
+	if env == nil {
+		cmd.Env = os.Environ()
+	} else {
+		cmd.Env = env
+	}
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("bash did not finish within 60 seconds: %v\n%s", err, output)
+	}
+	return output, err
+}
+
+func quoteStageESTLSPrepRulesShell(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
+func requireStageESTLSPrepRulesSuccess(t *testing.T, output []byte, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("command failed: %v\n%s", err, output)
+	}
+}
+
+func requireStageESTLSPrepRulesFailure(t *testing.T, output []byte, err error, wantExit int, wantText string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("command succeeded, want exit %d and refusal %q\n%s", wantExit, wantText, output)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("command failed without exit status: %v\n%s", err, output)
+	}
+	gotExit := exitErr.ExitCode()
+	if gotExit != wantExit {
+		t.Fatalf("exit %d, want %d; output %q, want refusal %q", gotExit, wantExit, output, wantText)
+	}
+	if wantText != "" && !strings.Contains(string(output), wantText) {
+		t.Fatalf("output %q, want refusal %q", output, wantText)
+	}
+}
+
+func withStageESTLSPrepRulesEnv(env []string, key string, value string) []string {
+	out := make([]string, 0, len(env)+1)
+	prefix := key + "="
+	replaced := false
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			out = append(out, prefix+value)
+			replaced = true
+			continue
+		}
+		out = append(out, entry)
+	}
+	if !replaced {
+		out = append(out, prefix+value)
+	}
+	return out
+}
+
+func readStageESTLSPrepRulesLogLines(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		t.Fatalf("read %s: %v", path, err)
+	}
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" {
+		return nil
+	}
+	return strings.Split(trimmed, "\n")
+}
+
+func writeStageESTLSPrepRulesRaw(t *testing.T, path string, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func setupStageESTLSPrepRulesHarness(t *testing.T, report map[string]any) (*fakeRemoteStageHarness, string, string) {
+	t.Helper()
+	tmpDir := t.TempDir()
+	checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+	applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+	if report == nil {
+		report = goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath)
+	}
+	writeStageCheckOnlyReport(t, checkOnlyReportPath, report)
+	writeStageApplySummary(t, applySummaryPath)
+	h := setupFakeRemoteStageHarness(t, checkOnlyReportPath, applySummaryPath)
+	return h, checkOnlyReportPath, applySummaryPath
+}
+
+func warmStageESTLSPrepRulesHarness(t *testing.T, h *fakeRemoteStageHarness) {
+	t.Helper()
+	var scripts []string
+	for _, dir := range []string{h.localBin, h.remoteBin} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("read stand-in folder %s: %v", dir, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || entry.Name() == "mktemp" {
+				continue
+			}
+			scripts = append(scripts, filepath.Join(dir, entry.Name()))
+		}
+	}
+	var wait sync.WaitGroup
+	for _, path := range scripts {
+		path := path
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, path)
+			cmd.Dir = executionSubstrateRepoRoot
+			cmd.Env = append(os.Environ(), "PATH="+h.localBin+":"+h.remoteBin+":"+os.Getenv("PATH"))
+			cmd.Stdout = io.Discard
+			cmd.Stderr = io.Discard
+			if err := cmd.Run(); err != nil && ctx.Err() != nil {
+				t.Errorf("warm stand-in %s: %v", path, err)
+			}
+		}()
+	}
+	wait.Wait()
+	resetStageESTLSPrepRulesHarnessLogs(t, h)
+}
+
+func resetStageESTLSPrepRulesHarnessLogs(t *testing.T, h *fakeRemoteStageHarness) {
+	t.Helper()
+	for _, path := range []string{h.sshLogPath, h.scpLogPath, h.sudoLogPath, h.installLogPath, h.helperLogPath} {
+		removeStageESTLSPrepRulesFile(t, path)
+	}
+}
+
+func removeStageESTLSPrepRulesFile(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("remove %s: %v", path, err)
+	}
+}
+
+func wrapStageESTLSPrepRulesStandIn(t *testing.T, dir string, name string, wrapper string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	original := filepath.Join(dir, name+"-standin")
+	if err := os.Rename(path, original); err != nil {
+		t.Fatalf("rename stand-in %s: %v", path, err)
+	}
+	content := strings.ReplaceAll(wrapper, "@ORIGINAL@", quoteStageESTLSPrepRulesShell(original))
+	writeExecutable(t, dir, name, content)
+	return original
+}
+
+func installStageESTLSPrepRulesSudoHooks(t *testing.T, h *fakeRemoteStageHarness) {
+	t.Helper()
+	wrapStageESTLSPrepRulesStandIn(t, h.remoteBin, "sudo", `#!/usr/bin/env bash
+set -euo pipefail
+export STAGE_ESTLSPREP_RULES_SUDO=1
+exec @ORIGINAL@ "$@"
+`)
+	wrapStageESTLSPrepRulesStandIn(t, h.remoteBin, "install", `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${STAGE_ESTLSPREP_RULES_SUDO:-}" != "1" ]]
+then
+  echo "install must run through sudo: $*" >&2
+  exit 97
+fi
+exec @ORIGINAL@ "$@"
+`)
+	realRM, err := exec.LookPath("rm")
+	if err != nil {
+		t.Fatalf("find rm: %v", err)
+	}
+	rmScript := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${STAGE_ESTLSPREP_RULES_SUDO:-}" != "1" ]]
+then
+  for arg in "$@"
+  do
+    case "$arg" in
+      */helper-staging|*/helper-staging/*)
+        echo "staging removal must run through sudo: $*" >&2
+        exit 97
+        ;;
+    esac
+  done
+fi
+exec %s "$@"
+`, quoteStageESTLSPrepRulesShell(realRM))
+	writeExecutable(t, h.remoteBin, "rm", rmScript)
+}
+
+func wrapStageESTLSPrepRulesScpSnapshot(t *testing.T, h *fakeRemoteStageHarness) string {
+	t.Helper()
+	snapshotPath := filepath.Join(t.TempDir(), "upload-snapshot.json")
+	wrapStageESTLSPrepRulesStandIn(t, h.localBin, "scp", `#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${STAGE_ESTLSPREP_RULES_UPLOAD_SNAPSHOT:-}" ]]
+then
+  python3 - "$@" <<'PY'
+import hashlib
+import json
+import os
+import pathlib
+import stat
+import sys
+
+snapshot = pathlib.Path(os.environ["STAGE_ESTLSPREP_RULES_UPLOAD_SNAPSHOT"])
+fake_root = os.environ["FAKE_REMOTE_ROOT"]
+args = sys.argv[1:]
+if args and args[0] == "-r":
+    args = args[1:]
+if len(args) == 2:
+    src, dest = args
+    if ":" in dest and ":" not in src:
+        remote_path = dest.split(":", 1)[1]
+        upload_root = pathlib.Path(fake_root + remote_path.rstrip("/"))
+        info = upload_root.stat() if upload_root.exists() else None
+        files = {}
+        for path in sorted(pathlib.Path(src).rglob("*")):
+            if path.is_file():
+                rel = path.relative_to(src).as_posix()
+                files[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+        payload = {
+            "dest": dest,
+            "upload_root_exists": info is not None,
+            "upload_root_mode": format(stat.S_IMODE(info.st_mode), "04o") if info else "",
+            "upload_root_entries": sorted(p.name for p in upload_root.iterdir()) if info else [],
+            "source_files": files,
+        }
+        snapshot.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+PY
+fi
+exec @ORIGINAL@ "$@"
+`)
+	return snapshotPath
+}
+
+func wrapStageESTLSPrepRulesScpFailures(t *testing.T, h *fakeRemoteStageHarness) {
+	t.Helper()
+	wrapStageESTLSPrepRulesStandIn(t, h.localBin, "scp", `#!/usr/bin/env bash
+set -euo pipefail
+src="$1"
+dest="$2"
+if [[ "$1" == "-r" ]]
+then
+  src="$2"
+  dest="$3"
+fi
+if [[ "$src" == *:* && "$dest" != *:* && -n "${STAGE_ESTLSPREP_RULES_FETCH_PARENT_LOG:-}" ]]
+then
+  if [[ -d "$(dirname "$dest")" ]]
+  then
+    printf 'present\n' >> "${STAGE_ESTLSPREP_RULES_FETCH_PARENT_LOG}"
+  else
+    printf 'missing\n' >> "${STAGE_ESTLSPREP_RULES_FETCH_PARENT_LOG}"
+  fi
+fi
+if [[ "${STAGE_ESTLSPREP_RULES_SCP_FAIL_UPLOAD:-}" == "true" && "$src" != *:* && "$dest" == *:* ]]
+then
+  echo "scp: upload failed" >&2
+  exit 71
+fi
+if [[ "${STAGE_ESTLSPREP_RULES_SCP_FAIL_FETCH:-}" == "true" && "$src" == *:* && "$dest" != *:* ]]
+then
+  echo "scp: fetch failed" >&2
+  exit 71
+fi
+exec @ORIGINAL@ "$@"
+`)
+}
+
+func wrapStageESTLSPrepRulesSshFailure(t *testing.T, h *fakeRemoteStageHarness) {
+	t.Helper()
+	wrapStageESTLSPrepRulesStandIn(t, h.localBin, "ssh", `#!/usr/bin/env bash
+set -euo pipefail
+tmp="$(mktemp)"
+cat >"$tmp"
+status=0
+body="$(cat "$tmp")"
+if [[ -n "${STAGE_ESTLSPREP_RULES_SSH_FAIL_TEXT:-}" ]]
+then
+  if [[ "$body" == *"${STAGE_ESTLSPREP_RULES_SSH_FAIL_TEXT}"* ]]
+  then
+    echo "ssh: remote step failed" >&2
+    rm -f "$tmp"
+    exit 71
+  fi
+fi
+@ORIGINAL@ "$@" <"$tmp" || status=$?
+rm -f "$tmp"
+exit "$status"
+`)
+}
+
+func wrapStageESTLSPrepRulesSshBlocker(t *testing.T, h *fakeRemoteStageHarness) {
+	t.Helper()
+	wrapStageESTLSPrepRulesStandIn(t, h.localBin, "ssh", `#!/usr/bin/env bash
+set -euo pipefail
+tmp="$(mktemp)"
+cat >"$tmp"
+status=0
+body="$(cat "$tmp")"
+if [[ -n "${STAGE_ESTLSPREP_RULES_SSH_BLOCK_TEXT:-}" ]]
+then
+  if [[ "$body" == *"${STAGE_ESTLSPREP_RULES_SSH_BLOCK_TEXT}"* && ! -e "${STAGE_ESTLSPREP_RULES_SSH_BLOCK_FLAG:-}" ]]
+  then
+    : >"${STAGE_ESTLSPREP_RULES_SSH_BLOCK_FLAG}"
+    printf 'blocked\n' >"${STAGE_ESTLSPREP_RULES_SSH_READY_FIFO}"
+    read -r _ <"${STAGE_ESTLSPREP_RULES_SSH_HOLD_FIFO}"
+  fi
+fi
+@ORIGINAL@ "$@" <"$tmp" || status=$?
+rm -f "$tmp"
+exit "$status"
+`)
+}
+
+func wrapStageESTLSPrepRulesStatEditor(t *testing.T, h *fakeRemoteStageHarness) {
+	t.Helper()
+	wrapStageESTLSPrepRulesStandIn(t, h.remoteBin, "stat", `#!/usr/bin/env bash
+set -euo pipefail
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+@ORIGINAL@ "$@" >"$tmp"
+python3 - "$tmp" <<'PY'
+import os
+import pathlib
+import sys
+
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+suffix = os.environ.get("STAGE_ESTLSPREP_RULES_STAT_PATH_SUFFIX", "")
+field = os.environ.get("STAGE_ESTLSPREP_RULES_STAT_FIELD", "")
+value = os.environ.get("STAGE_ESTLSPREP_RULES_STAT_VALUE", "")
+strip_zero = os.environ.get("STAGE_ESTLSPREP_RULES_STAT_STRIP_ZERO", "") == "true"
+out = []
+for line in text.splitlines():
+    if not line:
+        continue
+    fields = line.split("\t")
+    if strip_zero and len(fields) >= 3 and fields[2].startswith("0"):
+        fields[2] = fields[2][1:]
+    if suffix and len(fields) >= 4 and fields[3].endswith(suffix):
+        if field == "drop":
+            continue
+        if field == "truncate":
+            out.append("\t".join(fields[:3]))
+            continue
+        if field == "owner":
+            fields[0] = value
+        elif field == "group":
+            fields[1] = value
+        elif field == "mode":
+            fields[2] = value
+        elif field == "path":
+            fields[3] = value
+    out.append("\t".join(fields))
+sys.stdout.write("\n".join(out) + ("\n" if out else ""))
+PY
+`)
+}
+
+func goodStageESTLSPrepRulesStat(stagingRoot string) string {
+	paths := []struct {
+		mode string
+		path string
+	}{
+		{"0755", stagingRoot},
+		{"0755", stagingRoot + "/scripts"},
+		{"0755", stagingRoot + "/scripts/internal"},
+		{"0755", stagingRoot + "/scripts/remote_alpha_prepare_es_config_tls.sh"},
+		{"0644", stagingRoot + "/scripts/internal/remote_alpha_prepare_es_config_tls.sh"},
+	}
+	var builder strings.Builder
+	for _, item := range paths {
+		builder.WriteString(fmt.Sprintf("root\troot\t%s\t%s\n", item.mode, item.path))
+	}
+	return builder.String()
+}
+
+func runStageESTLSPrepRulesStageStatValidator(t *testing.T, statText string, stagingRoot string) (map[string]any, []byte, error) {
+	t.Helper()
+	dir := t.TempDir()
+	statPath := filepath.Join(dir, "stat.txt")
+	outputPath := filepath.Join(dir, "remote-meta.json")
+	writeStageESTLSPrepRulesRaw(t, statPath, statText)
+	script := `set -euo pipefail
+REPO_ROOT="$1"
+source "$1/scripts/internal/remote_alpha_stage_es_config_tls_prep.sh"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_STAGING_ROOT="$4"
+remote_alpha_stage_es_config_tls_prep_validate_stage_stat "$2" "$3"`
+	output, err := runStageESTLSPrepRulesBash(t, nil, script,
+		executionSubstrateRepoRoot, statPath, outputPath, stagingRoot)
+	var meta map[string]any
+	if _, statErr := os.Stat(outputPath); statErr == nil {
+		meta = readJSONFile(t, outputPath)
+	}
+	return meta, output, err
+}
+
+func runStageESTLSPrepRulesCheckOnlyValidator(t *testing.T, reportText string) ([]byte, error) {
+	t.Helper()
+	dir := t.TempDir()
+	reportPath := filepath.Join(dir, "report.json")
+	writeStageESTLSPrepRulesRaw(t, reportPath, reportText)
+	script := `set -euo pipefail
+REPO_ROOT="$1"
+source "$1/scripts/internal/remote_alpha_stage_es_config_tls_prep.sh"
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH="$2"
+remote_alpha_stage_es_config_tls_prep_validate_check_only_report "$3"`
+	return runStageESTLSPrepRulesBash(t, nil, script,
+		executionSubstrateRepoRoot, remoteAlphaStageDefaultSummaryPath, reportPath)
+}
+
+func installStageESTLSPrepRulesMktempRecorder(t *testing.T, h *fakeRemoteStageHarness) (string, []string) {
+	t.Helper()
+	realMktemp, err := exec.LookPath("mktemp")
+	if err != nil {
+		t.Fatalf("find mktemp: %v", err)
+	}
+	logPath := filepath.Join(t.TempDir(), "mktemp.log")
+	createdDir := filepath.Join(t.TempDir(), "created")
+	if err := os.MkdirAll(createdDir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", createdDir, err)
+	}
+	quoted := quoteStageESTLSPrepRulesShell(realMktemp)
+	script := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+if [[ -z "${STAGE_ESTLSPREP_RULES_MKTEMP_LOG:-}" ]]
+then
+  exec %s "$@"
+fi
+if [[ "${1:-}" == "-d" ]]
+then
+  out="$(%s -d "${STAGE_ESTLSPREP_RULES_MKTEMP_DIR}/dir.XXXXXX")"
+else
+  out="$(%s "${STAGE_ESTLSPREP_RULES_MKTEMP_DIR}/file.XXXXXX")"
+fi
+printf '%%s\n' "$out" >> "${STAGE_ESTLSPREP_RULES_MKTEMP_LOG}"
+printf '%%s\n' "$out"
+`, quoted, quoted, quoted)
+	writeExecutable(t, h.localBin, "mktemp", script)
+	warmDir := filepath.Join(t.TempDir(), "warm")
+	if err := os.MkdirAll(warmDir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", warmDir, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	warmCmd := exec.CommandContext(ctx, filepath.Join(h.localBin, "mktemp"))
+	warmCmd.Dir = executionSubstrateRepoRoot
+	warmCmd.Env = append(os.Environ(),
+		"STAGE_ESTLSPREP_RULES_MKTEMP_LOG="+filepath.Join(t.TempDir(), "warm.log"),
+		"STAGE_ESTLSPREP_RULES_MKTEMP_DIR="+warmDir)
+	warmOutput, err := warmCmd.Output()
+	if err != nil {
+		t.Fatalf("warm mktemp stand-in: %v", err)
+	}
+	createdPath := strings.TrimSpace(string(warmOutput))
+	if err := os.Remove(createdPath); err != nil {
+		t.Fatalf("remove warmed mktemp path %s: %v", createdPath, err)
+	}
+	env := []string{
+		"STAGE_ESTLSPREP_RULES_MKTEMP_LOG=" + logPath,
+		"STAGE_ESTLSPREP_RULES_MKTEMP_DIR=" + createdDir,
+	}
+	return logPath, env
+}
+
+func requireStageESTLSPrepRulesAllGone(t *testing.T, paths []string) {
+	t.Helper()
+	for _, path := range paths {
+		if _, err := os.Lstat(path); err == nil {
+			t.Fatalf("leftover temporary path %s", path)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+	}
+}
+
+func copyStageESTLSPrepRulesRepoRoot(t *testing.T) string {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "repo-root")
+	files := []string{
+		"scripts/remote_alpha_prepare_es_config_tls.sh",
+		"scripts/internal/remote_alpha_prepare_es_config_tls.sh",
+		"scripts/internal/remote_alpha_output_dir.sh",
+	}
+	for _, rel := range files {
+		data, err := os.ReadFile(filepath.Join(executionSubstrateRepoRoot, rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		dest := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(dest), err)
+		}
+		if err := os.WriteFile(dest, data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", dest, err)
+		}
+	}
+	return root
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepStageESTLSPrepRulesDefaultRunIDAndPaths(t *testing.T) {
+	t.Parallel()
+	h, _, _ := setupStageESTLSPrepRulesHarness(t, nil)
+	warmStageESTLSPrepRulesHarness(t, h)
+	repoRoot := copyStageESTLSPrepRulesRepoRoot(t)
+	env := h.env("REPO_ROOT=" + repoRoot)
+	output, err := runStageESTLSPrepRulesWrapper(t, env, "--ssh-target", "ds@m75q-test")
+	requireStageESTLSPrepRulesSuccess(t, output, err)
+	prepRoot := filepath.Join(repoRoot, ".out", "remote-alpha-stage-es-config-tls-prep")
+	entries, err := os.ReadDir(prepRoot)
+	if err != nil {
+		t.Fatalf("read default output folder %s: %v\n%s", prepRoot, err, output)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("default output folder has %d entries, want 1: %v", len(entries), entries)
+	}
+	runID := entries[0].Name()
+	matched, err := regexp.MatchString(`^[0-9]{8}T[0-9]{6}Z-[0-9]+$`, runID)
+	if err != nil {
+		t.Fatalf("match run id pattern: %v", err)
+	}
+	if !matched {
+		t.Fatalf("default run id %q is not a timestamp with pid", runID)
+	}
+	outputDir := filepath.Join(prepRoot, runID)
+	checkOutputPath := filepath.Join(outputDir, remoteAlphaStageCheckOnlyArtifactName)
+	if _, err := os.Stat(checkOutputPath); err != nil {
+		t.Fatalf("missing default check output: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outputDir, remoteAlphaStageHelperStagingRecordName)); err != nil {
+		t.Fatalf("missing default staging record: %v", err)
+	}
+	if got := strings.TrimSpace(string(output)); got != checkOutputPath {
+		t.Fatalf("wrapper printed %q, want %q", got, checkOutputPath)
+	}
+	sshLines := readStageESTLSPrepRulesLogLines(t, h.sshLogPath)
+	if len(sshLines) == 0 {
+		t.Fatal("wrapper made no ssh call")
+	}
+	for _, line := range sshLines {
+		if !strings.HasPrefix(line, "target=ds@m75q-test args=") {
+			t.Fatalf("ssh line %q does not use the requested target", line)
+		}
+	}
+	scpLines := readStageESTLSPrepRulesLogLines(t, h.scpLogPath)
+	if len(scpLines) != 1 {
+		t.Fatalf("scp log has %d calls, want 1: %v", len(scpLines), scpLines)
+	}
+	parts := strings.Split(scpLines[0], "\t")
+	if len(parts) != 2 {
+		t.Fatalf("unexpected scp log line %q", scpLines[0])
+	}
+	wantUploadDest := "ds@m75q-test:/tmp/execution-substrate-remote-alpha-helper-upload-" + runID + "/"
+	if parts[1] != wantUploadDest {
+		t.Fatalf("scp upload destination %q, want %q", parts[1], wantUploadDest)
+	}
+	helperLines := readStageESTLSPrepRulesLogLines(t, h.helperLogPath)
+	if len(helperLines) != 1 || helperLines[0] != "check_only\t"+remoteAlphaStageDefaultSummaryPath {
+		t.Fatalf("helper calls = %v, want one check-only at the default summary path", helperLines)
+	}
+	uploadRoot := fakeRemotePath(h.remoteRoot, "/tmp/execution-substrate-remote-alpha-helper-upload-"+runID)
+	stagingRoot := fakeRemotePath(h.remoteRoot, remoteAlphaStageDefaultStagingRoot+"/"+runID)
+	requireStageESTLSPrepRulesAllGone(t, []string{uploadRoot, stagingRoot})
+}
+
+func runStageESTLSPrepRulesCustomOptions(t *testing.T, h *fakeRemoteStageHarness, checkReportPath string, applyTemplate string, baseEnv []string) {
+	fetchParentLog := filepath.Join(t.TempDir(), "fetch-parent.log")
+	t.Run("StageESTLSPrepRules check-only custom paths create no apply folders", func(t *testing.T) {
+		runID := "custom-check"
+		remoteSummary := "/var/tmp/execution-substrate-remote-alpha/custom-check-summary.json"
+		writeStageCheckOnlyReport(t, checkReportPath, goodStageCheckOnlyReport(remoteSummary))
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		base := t.TempDir()
+		checkOutput := filepath.Join(base, "check", "nested", "report.json")
+		provenanceOutput := filepath.Join(base, "record", "nested", "record.json")
+		applySummaryOutput := filepath.Join(base, "apply-summary", "nested", "summary.json")
+		applyStdoutOutput := filepath.Join(base, "apply-stdout", "nested", "stdout.txt")
+		args := []string{
+			"--ssh-target", "ops@example",
+			"--run-id", runID,
+			"--remote-summary-path", remoteSummary,
+			"--check-output", checkOutput,
+			"--helper-staging-record-output", provenanceOutput,
+			"--apply-summary-output", applySummaryOutput,
+			"--apply-stdout-output", applyStdoutOutput,
+		}
+		output, err := runStageESTLSPrepRulesWrapper(t, baseEnv, args...)
+		requireStageESTLSPrepRulesSuccess(t, output, err)
+		if got := strings.TrimSpace(string(output)); got != checkOutput {
+			t.Fatalf("wrapper printed %q, want %q", got, checkOutput)
+		}
+		if _, err := os.Stat(checkOutput); err != nil {
+			t.Fatalf("missing custom check output: %v", err)
+		}
+		record := readJSONFile(t, provenanceOutput)
+		if record["run_id"] != runID || record["command_mode"] != "check_only" {
+			t.Fatalf("record run_id=%v command_mode=%v, want %q and check_only", record["run_id"], record["command_mode"], runID)
+		}
+		stagingRoot := remoteAlphaStageDefaultStagingRoot + "/" + runID
+		remoteStaging := jsonMap(t, record["remote_staging"])
+		if remoteStaging["remote_summary_path"] != remoteSummary {
+			t.Fatalf("record remote_summary_path=%v, want %q", remoteStaging["remote_summary_path"], remoteSummary)
+		}
+		if remoteStaging["staged_wrapper_path"] != stagingRoot+"/scripts/remote_alpha_prepare_es_config_tls.sh" {
+			t.Fatalf("record staged_wrapper_path=%v", remoteStaging["staged_wrapper_path"])
+		}
+		if remoteStaging["staged_internal_path"] != stagingRoot+"/scripts/internal/remote_alpha_prepare_es_config_tls.sh" {
+			t.Fatalf("record staged_internal_path=%v", remoteStaging["staged_internal_path"])
+		}
+		recordedAt, ok := record["recorded_at"].(string)
+		if !ok || !strings.HasSuffix(recordedAt, "Z") {
+			t.Fatalf("recorded_at=%v, want UTC timestamp ending in Z", record["recorded_at"])
+		}
+		if _, err := time.Parse(time.RFC3339, recordedAt); err != nil {
+			t.Fatalf("recorded_at=%q is not RFC3339: %v", recordedAt, err)
+		}
+		for _, path := range []string{applySummaryOutput, applyStdoutOutput} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("check-only run created apply artifact %s: %v", path, err)
+			}
+		}
+		for _, dir := range []string{filepath.Dir(applySummaryOutput), filepath.Dir(applyStdoutOutput)} {
+			if _, err := os.Stat(dir); !os.IsNotExist(err) {
+				t.Fatalf("check-only run created apply folder %s: %v", dir, err)
+			}
+		}
+		for _, line := range readStageESTLSPrepRulesLogLines(t, h.sshLogPath) {
+			if !strings.HasPrefix(line, "target=ops@example args=") {
+				t.Fatalf("ssh line %q does not use the requested target", line)
+			}
+		}
+		scpLines := readStageESTLSPrepRulesLogLines(t, h.scpLogPath)
+		if len(scpLines) != 1 {
+			t.Fatalf("scp calls = %v, want one upload", scpLines)
+		}
+		if !strings.HasSuffix(scpLines[0], "\tops@example:/tmp/execution-substrate-remote-alpha-helper-upload-"+runID+"/") {
+			t.Fatalf("scp upload line %q does not use the requested target and run id", scpLines[0])
+		}
+		helperLines := readStageESTLSPrepRulesLogLines(t, h.helperLogPath)
+		if len(helperLines) != 1 || helperLines[0] != "check_only\t"+remoteSummary {
+			t.Fatalf("helper calls = %v, want one check-only at %s", helperLines, remoteSummary)
+		}
+	})
+	t.Run("StageESTLSPrepRules apply custom paths and provenance alias", func(t *testing.T) {
+		runID := "custom-apply"
+		remoteSummary := "/var/tmp/execution-substrate-remote-alpha/custom-apply-summary.json"
+		writeStageCheckOnlyReport(t, checkReportPath, goodStageCheckOnlyReport(remoteSummary))
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		removeStageESTLSPrepRulesFile(t, fakeRemotePath(h.remoteRoot, remoteSummary))
+		removeStageESTLSPrepRulesFile(t, fetchParentLog)
+		base := t.TempDir()
+		outputDir := filepath.Join(base, "out", "nested")
+		checkOutput := filepath.Join(outputDir, remoteAlphaStageCheckOnlyArtifactName)
+		provenanceOutput := filepath.Join(base, "record", "nested", "record.json")
+		applySummaryOutput := filepath.Join(base, "summary", "nested", "summary.json")
+		applyStdoutOutput := filepath.Join(base, "stdout", "nested", "stdout.txt")
+		args := []string{
+			"--ssh-target", "ops@example",
+			"--run-id", runID,
+			"--output-dir", outputDir,
+			"--remote-summary-path", remoteSummary,
+			"--provenance-output", provenanceOutput,
+			"--apply-summary-output", applySummaryOutput,
+			"--apply-stdout-output", applyStdoutOutput,
+			"--apply",
+		}
+		env := withStageESTLSPrepRulesEnv(baseEnv, "STAGE_ESTLSPREP_RULES_FETCH_PARENT_LOG", fetchParentLog)
+		output, err := runStageESTLSPrepRulesWrapper(t, env, args...)
+		requireStageESTLSPrepRulesSuccess(t, output, err)
+		if got := strings.TrimSpace(string(output)); got != applySummaryOutput {
+			t.Fatalf("wrapper printed %q, want %q", got, applySummaryOutput)
+		}
+		if _, err := os.Stat(checkOutput); err != nil {
+			t.Fatalf("missing check output: %v", err)
+		}
+		templateData, err := os.ReadFile(applyTemplate)
+		if err != nil {
+			t.Fatalf("read template: %v", err)
+		}
+		fetchedData, err := os.ReadFile(applySummaryOutput)
+		if err != nil {
+			t.Fatalf("read fetched apply summary: %v", err)
+		}
+		if string(fetchedData) != string(templateData) {
+			t.Fatalf("fetched apply summary %q differs from host template %q", fetchedData, templateData)
+		}
+		if _, err := os.Stat(applyStdoutOutput); err != nil {
+			t.Fatalf("missing apply stdout: %v", err)
+		}
+		record := readJSONFile(t, provenanceOutput)
+		if record["run_id"] != runID || record["command_mode"] != "apply" {
+			t.Fatalf("record run_id=%v command_mode=%v, want %q and apply", record["run_id"], record["command_mode"], runID)
+		}
+		stagingRoot := remoteAlphaStageDefaultStagingRoot + "/" + runID
+		remoteStaging := jsonMap(t, record["remote_staging"])
+		if remoteStaging["remote_summary_path"] != remoteSummary {
+			t.Fatalf("record remote_summary_path=%v, want %q", remoteStaging["remote_summary_path"], remoteSummary)
+		}
+		helperLines := readStageESTLSPrepRulesLogLines(t, h.helperLogPath)
+		if len(helperLines) != 2 {
+			t.Fatalf("helper calls = %v, want check-only then apply", helperLines)
+		}
+		if helperLines[0] != "check_only\t"+remoteSummary || helperLines[1] != "apply\t"+remoteSummary {
+			t.Fatalf("helper calls = %v, want check-only then apply at %s", helperLines, remoteSummary)
+		}
+		scpLines := readStageESTLSPrepRulesLogLines(t, h.scpLogPath)
+		if len(scpLines) != 2 {
+			t.Fatalf("scp calls = %v, want upload then fetch", scpLines)
+		}
+		wantFetch := "ops@example:" + remoteSummary + "\t" + applySummaryOutput
+		if scpLines[1] != wantFetch {
+			t.Fatalf("scp fetch line %q, want %q", scpLines[1], wantFetch)
+		}
+		probeData, err := os.ReadFile(fetchParentLog)
+		if err != nil {
+			t.Fatalf("read fetch parent probe: %v", err)
+		}
+		if string(probeData) != "present\n" {
+			t.Fatalf("apply summary parent folder before fetch = %q, want present", probeData)
+		}
+		uploadRoot := fakeRemotePath(h.remoteRoot, "/tmp/execution-substrate-remote-alpha-helper-upload-"+runID)
+		stagingRootMapped := fakeRemotePath(h.remoteRoot, stagingRoot)
+		requireStageESTLSPrepRulesAllGone(t, []string{uploadRoot, stagingRootMapped})
+	})
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepStageESTLSPrepRulesRefusesBadArguments(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantText string
+	}{
+		{"StageESTLSPrepRules unknown option", []string{"--no-such-option"}, "unknown argument: --no-such-option"},
+		{"StageESTLSPrepRules missing ssh target", []string{}, "--ssh-target is required"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h, _, _ := setupStageESTLSPrepRulesHarness(t, nil)
+			outputDir := filepath.Join(t.TempDir(), "output")
+			args := append([]string{}, tc.args...)
+			args = append(args, "--output-dir", outputDir)
+			if tc.name == "StageESTLSPrepRules missing ssh target" {
+				args = args[:len(args)-2]
+			}
+			output, err := runStageESTLSPrepRulesWrapper(t, h.env(), args...)
+			requireStageESTLSPrepRulesFailure(t, output, err, 2, tc.wantText)
+			if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+				t.Fatalf("bad arguments created output dir: %v", err)
+			}
+			for _, path := range []string{h.sshLogPath, h.scpLogPath, h.helperLogPath, h.installLogPath, h.sudoLogPath} {
+				if lines := readStageESTLSPrepRulesLogLines(t, path); len(lines) != 0 {
+					t.Fatalf("%s recorded calls for bad arguments: %v", filepath.Base(path), lines)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepStageESTLSPrepRulesMissingTools(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		tool     string
+		wantText string
+	}{
+		{"StageESTLSPrepRules missing ssh", "ssh", "missing-ssh-tool is required"},
+		{"StageESTLSPrepRules missing scp", "scp", "missing-scp-tool is required"},
+		{"StageESTLSPrepRules missing python3", "python3", "python3 is required"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h, _, _ := setupStageESTLSPrepRulesHarness(t, nil)
+			outputDir := filepath.Join(t.TempDir(), "output")
+			env := h.env()
+			switch tc.tool {
+			case "ssh":
+				env = withStageESTLSPrepRulesEnv(env, "REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SSH_BIN", "missing-ssh-tool")
+			case "scp":
+				env = withStageESTLSPrepRulesEnv(env, "REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SCP_BIN", "missing-scp-tool")
+			case "python3":
+				binDir := t.TempDir()
+				for _, name := range []string{"bash", "env", "date", "printenv", "dirname", "mkdir", "mktemp", "cp", "rm", "cat"} {
+					target, err := exec.LookPath(name)
+					if err != nil {
+						t.Fatalf("find %s: %v", name, err)
+					}
+					if err := os.Symlink(target, filepath.Join(binDir, name)); err != nil {
+						t.Fatalf("link %s: %v", name, err)
+					}
+				}
+				for _, name := range []string{"ssh", "scp"} {
+					if err := os.Symlink(filepath.Join(h.localBin, name), filepath.Join(binDir, name)); err != nil {
+						t.Fatalf("link fake %s: %v", name, err)
+					}
+				}
+				env = withStageESTLSPrepRulesEnv(env, "PATH", binDir)
+			}
+			output, err := runStageESTLSPrepRulesWrapper(t, env,
+				"--ssh-target", "ds@m75q-test", "--run-id", "missing-tool", "--output-dir", outputDir)
+			requireStageESTLSPrepRulesFailure(t, output, err, 1, tc.wantText)
+			if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+				t.Fatalf("missing %s created output dir: %v", tc.tool, err)
+			}
+			for _, path := range []string{h.sshLogPath, h.scpLogPath, h.helperLogPath, h.installLogPath, h.sudoLogPath} {
+				if lines := readStageESTLSPrepRulesLogLines(t, path); len(lines) != 0 {
+					t.Fatalf("%s recorded calls with %s missing: %v", filepath.Base(path), tc.tool, lines)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepStageESTLSPrepRulesHelpNeedsNoTools(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	outputDir := filepath.Join(tmpDir, "output")
+	env := append(os.Environ(), "REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SSH_BIN=missing-ssh-tool")
+	env = append(env, "REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SCP_BIN=missing-scp-tool")
+	for _, flag := range []string{"--help", "-h"} {
+		output, err := runStageESTLSPrepRulesWrapper(t, env,
+			flag, "--ssh-target", "ds@m75q-test", "--apply", "--output-dir", outputDir)
+		requireStageESTLSPrepRulesSuccess(t, output, err)
+		if !strings.HasPrefix(string(output), "Usage:") {
+			t.Fatalf("%s output %q does not start with Usage:", flag, output)
+		}
+		if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+			t.Fatalf("%s created output dir: %v", flag, err)
+		}
+	}
+}
+
+func runStageESTLSPrepRulesGitCommit(t *testing.T, h *fakeRemoteStageHarness, baseEnv []string) {
+	t.Run("StageESTLSPrepRules git commit comes from the repo root", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		headCmd := exec.CommandContext(ctx, "git", "-C", executionSubstrateRepoRoot, "rev-parse", "HEAD")
+		headCmd.Dir = executionSubstrateRepoRoot
+		headBytes, err := headCmd.Output()
+		if err != nil {
+			t.Fatalf("read repo HEAD: %v", err)
+		}
+		wantHead := strings.TrimSpace(string(headBytes))
+		if len(wantHead) != 40 {
+			t.Fatalf("repo HEAD %q is not a full commit hash", wantHead)
+		}
+		outputDir := filepath.Join(t.TempDir(), "output")
+		output, err := runStageESTLSPrepRulesWrapperInDir(t, t.TempDir(), baseEnv,
+			"--ssh-target", "ds@m75q-test", "--run-id", "git-cwd", "--output-dir", outputDir)
+		requireStageESTLSPrepRulesSuccess(t, output, err)
+		record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaStageHelperStagingRecordName))
+		if record["git_commit"] != wantHead || record["local_git_commit"] != wantHead {
+			t.Fatalf("record commits %v/%v, want %q", record["git_commit"], record["local_git_commit"], wantHead)
+		}
+	})
+	t.Run("StageESTLSPrepRules git failure records null commit", func(t *testing.T) {
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		falsePath, err := exec.LookPath("false")
+		if err != nil {
+			t.Fatalf("find false: %v", err)
+		}
+		gitPath := filepath.Join(h.localBin, "git")
+		if err := os.Symlink(falsePath, gitPath); err != nil {
+			t.Fatalf("link false as git: %v", err)
+		}
+		outputDir := filepath.Join(t.TempDir(), "output")
+		output, err := runStageESTLSPrepRulesWrapper(t, baseEnv,
+			"--ssh-target", "ds@m75q-test", "--run-id", "git-fail", "--output-dir", outputDir)
+		requireStageESTLSPrepRulesSuccess(t, output, err)
+		record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaStageHelperStagingRecordName))
+		for _, key := range []string{"git_commit", "local_git_commit"} {
+			value, ok := record[key]
+			if !ok || value != nil {
+				t.Fatalf("record %s=%v (present=%v), want null on git failure", key, value, ok)
+			}
+		}
+		removeStageESTLSPrepRulesFile(t, gitPath)
+	})
+	t.Run("StageESTLSPrepRules missing git reports no commit", func(t *testing.T) {
+		script := `set -euo pipefail
+REPO_ROOT="$1"
+source "$1/scripts/internal/remote_alpha_stage_es_config_tls_prep.sh"
+printf '[%s]' "$(remote_alpha_stage_es_config_tls_prep_git_commit)"`
+		env := []string{"PATH=/nonexistent", "REPO_ROOT=" + executionSubstrateRepoRoot}
+		output, err := runStageESTLSPrepRulesBash(t, env, script, executionSubstrateRepoRoot)
+		requireStageESTLSPrepRulesSuccess(t, output, err)
+		if string(output) != "[]" {
+			t.Fatalf("missing git produced %q, want []", output)
+		}
+	})
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepStageESTLSPrepRulesUploadAndStagingIntegrity(t *testing.T) {
+	t.Parallel()
+	runID := "integrity"
+	report := goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath)
+	jsonMap(t, report["result"])["ok"] = false
+	h, _, _ := setupStageESTLSPrepRulesHarness(t, report)
+	installStageESTLSPrepRulesSudoHooks(t, h)
+	snapshotPath := wrapStageESTLSPrepRulesScpSnapshot(t, h)
+	warmStageESTLSPrepRulesHarness(t, h)
+	uploadRoot := "/tmp/execution-substrate-remote-alpha-helper-upload-" + runID
+	stagingRoot := remoteAlphaStageDefaultStagingRoot + "/" + runID
+	uploadRootMapped := fakeRemotePath(h.remoteRoot, uploadRoot)
+	stagingRootMapped := fakeRemotePath(h.remoteRoot, stagingRoot)
+	if err := os.MkdirAll(uploadRootMapped, 0o777); err != nil {
+		t.Fatalf("mkdir planted upload root: %v", err)
+	}
+	if err := os.Chmod(uploadRootMapped, 0o777); err != nil {
+		t.Fatalf("chmod planted upload root: %v", err)
+	}
+	writeStageESTLSPrepRulesRaw(t, filepath.Join(uploadRootMapped, "stale"), "stale\n")
+	if err := os.MkdirAll(stagingRootMapped, 0o755); err != nil {
+		t.Fatalf("mkdir planted staging root: %v", err)
+	}
+	staleStaging := filepath.Join(stagingRootMapped, "stale")
+	writeStageESTLSPrepRulesRaw(t, staleStaging, "stale\n")
+	outputDir := filepath.Join(t.TempDir(), "output")
+	env := withStageESTLSPrepRulesEnv(h.env(), "STAGE_ESTLSPREP_RULES_UPLOAD_SNAPSHOT", snapshotPath)
+	output, err := runStageESTLSPrepRulesWrapper(t, env,
+		"--ssh-target", "ops@example",
+		"--run-id", runID,
+		"--output-dir", outputDir,
+		"--keep-staging-on-failure",
+		"--apply")
+	requireStageESTLSPrepRulesFailure(t, output, err, 1, "check-only result.ok must be true")
+	helperLines := readStageESTLSPrepRulesLogLines(t, h.helperLogPath)
+	if len(helperLines) != 1 || helperLines[0] != "check_only\t"+remoteAlphaStageDefaultSummaryPath {
+		t.Fatalf("helper calls = %v, want one check-only and no apply", helperLines)
+	}
+	if _, err := os.Stat(uploadRootMapped); !os.IsNotExist(err) {
+		t.Fatalf("upload root remains after install: %v", err)
+	}
+	if _, err := os.Stat(staleStaging); !os.IsNotExist(err) {
+		t.Fatalf("stale staging item remains after install: %v", err)
+	}
+	wrapperPath := filepath.Join(stagingRootMapped, "scripts", "remote_alpha_prepare_es_config_tls.sh")
+	internalPath := filepath.Join(stagingRootMapped, "scripts", "internal", "remote_alpha_prepare_es_config_tls.sh")
+	wantWrapper := sha256File(t, filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_prepare_es_config_tls.sh"))
+	wantInternal := sha256File(t, filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_prepare_es_config_tls.sh"))
+	if got := sha256File(t, wrapperPath); got != wantWrapper {
+		t.Fatalf("staged wrapper sha256 %s, want %s", got, wantWrapper)
+	}
+	if got := sha256File(t, internalPath); got != wantInternal {
+		t.Fatalf("staged internal sha256 %s, want %s", got, wantInternal)
+	}
+	for _, item := range []struct {
+		path string
+		mode os.FileMode
+	}{
+		{wrapperPath, 0o755},
+		{internalPath, 0o644},
+	} {
+		info, err := os.Stat(item.path)
+		if err != nil {
+			t.Fatalf("stat staged file %s: %v", item.path, err)
+		}
+		if info.Mode().Perm() != item.mode {
+			t.Fatalf("staged file %s mode %04o, want %04o", item.path, info.Mode().Perm(), item.mode)
+		}
+	}
+	provenance := readJSONFile(t, filepath.Join(outputDir, remoteAlphaStageHelperStagingRecordName))
+	if provenance["run_id"] != runID || provenance["command_mode"] != "apply" {
+		t.Fatalf("record run_id=%v command_mode=%v, want %q and apply", provenance["run_id"], provenance["command_mode"], runID)
+	}
+	recordedAt, ok := provenance["recorded_at"].(string)
+	if !ok || !strings.HasSuffix(recordedAt, "Z") {
+		t.Fatalf("recorded_at=%v, want UTC timestamp ending in Z", provenance["recorded_at"])
+	}
+	if _, err := time.Parse(time.RFC3339, recordedAt); err != nil {
+		t.Fatalf("recorded_at=%q is not RFC3339: %v", recordedAt, err)
+	}
+	remoteStaging := jsonMap(t, provenance["remote_staging"])
+	wantPaths := map[string]string{
+		stagingRoot:                       "0755",
+		stagingRoot + "/scripts":          "0755",
+		stagingRoot + "/scripts/internal": "0755",
+		stagingRoot + "/scripts/remote_alpha_prepare_es_config_tls.sh":          "0755",
+		stagingRoot + "/scripts/internal/remote_alpha_prepare_es_config_tls.sh": "0644",
+	}
+	if remoteStaging["staged_root"] != stagingRoot {
+		t.Fatalf("staged_root=%v, want %q", remoteStaging["staged_root"], stagingRoot)
+	}
+	if remoteStaging["staged_wrapper_path"] != stagingRoot+"/scripts/remote_alpha_prepare_es_config_tls.sh" {
+		t.Fatalf("staged_wrapper_path=%v", remoteStaging["staged_wrapper_path"])
+	}
+	if remoteStaging["staged_internal_path"] != stagingRoot+"/scripts/internal/remote_alpha_prepare_es_config_tls.sh" {
+		t.Fatalf("staged_internal_path=%v", remoteStaging["staged_internal_path"])
+	}
+	if remoteStaging["remote_summary_path"] != remoteAlphaStageDefaultSummaryPath {
+		t.Fatalf("remote_summary_path=%v, want default", remoteStaging["remote_summary_path"])
+	}
+	if remoteStaging["root_owned_before_execution"] != true {
+		t.Fatalf("root_owned_before_execution=%v, want true", remoteStaging["root_owned_before_execution"])
+	}
+	items, ok := remoteStaging["items"].([]any)
+	if !ok || len(items) != 5 {
+		t.Fatalf("remote staging items=%v, want five items", remoteStaging["items"])
+	}
+	seenPaths := map[string]bool{}
+	for _, raw := range items {
+		item := jsonMap(t, raw)
+		path, ok := item["path"].(string)
+		if !ok {
+			t.Fatalf("item path is not a string: %v", item)
+		}
+		seenPaths[path] = true
+		wantMode, known := wantPaths[path]
+		if !known {
+			t.Fatalf("unexpected staged item path %q", path)
+		}
+		if item["owner"] != "root" || item["group"] != "root" {
+			t.Fatalf("staged item %s owner/group=%v/%v, want root/root", path, item["owner"], item["group"])
+		}
+		if item["mode"] != wantMode {
+			t.Fatalf("staged item %s mode=%v, want %s", path, item["mode"], wantMode)
+		}
+		if item["root_owned"] != true || item["not_group_or_other_writable"] != true || item["inside_staging_root"] != true {
+			t.Fatalf("staged item %s flags are not all true: %v", path, item)
+		}
+	}
+	if len(seenPaths) != len(wantPaths) {
+		t.Fatalf("staged item paths %v, want %v", seenPaths, wantPaths)
+	}
+	snapshot := readJSONFile(t, snapshotPath)
+	if snapshot["dest"] != "ops@example:"+uploadRoot+"/" {
+		t.Fatalf("upload destination %v, want ops@example:%s/", snapshot["dest"], uploadRoot)
+	}
+	if snapshot["upload_root_exists"] != true || snapshot["upload_root_mode"] != "0700" {
+		t.Fatalf("upload root snapshot exists=%v mode=%v, want fresh mode 0700", snapshot["upload_root_exists"], snapshot["upload_root_mode"])
+	}
+	if entries, ok := snapshot["upload_root_entries"].([]any); !ok || len(entries) != 0 {
+		t.Fatalf("upload root entries=%v, want none", snapshot["upload_root_entries"])
+	}
+	files := jsonMap(t, snapshot["source_files"])
+	if len(files) != 2 {
+		t.Fatalf("uploaded files=%v, want only the two helpers", files)
+	}
+	if files["remote_alpha_prepare_es_config_tls.sh"] != wantWrapper {
+		t.Fatalf("uploaded wrapper digest=%v, want %s", files["remote_alpha_prepare_es_config_tls.sh"], wantWrapper)
+	}
+	if files["internal/remote_alpha_prepare_es_config_tls.sh"] != wantInternal {
+		t.Fatalf("uploaded internal digest=%v, want %s", files["internal/remote_alpha_prepare_es_config_tls.sh"], wantInternal)
+	}
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepStageESTLSPrepRulesUploadRootRaceRefused(t *testing.T) {
+	t.Parallel()
+	runID := "upload-race"
+	h, _, _ := setupStageESTLSPrepRulesHarness(t, nil)
+	realRM, err := exec.LookPath("rm")
+	if err != nil {
+		t.Fatalf("find rm: %v", err)
+	}
+	uploadRootMapped := fakeRemotePath(h.remoteRoot, "/tmp/execution-substrate-remote-alpha-helper-upload-"+runID)
+	flagPath := filepath.Join(t.TempDir(), "planted-flag")
+	script := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+target=""
+for arg in "$@"
+do
+  target="$arg"
+done
+if [[ "$target" == %s && ! -e %s ]]
+then
+  %s "$@"
+  mkdir -p "$target"
+  chmod 0777 "$target"
+  : >"$target/planted"
+  : >%s
+  exit 0
+fi
+exec %s "$@"
+`, quoteStageESTLSPrepRulesShell(uploadRootMapped),
+		quoteStageESTLSPrepRulesShell(flagPath),
+		quoteStageESTLSPrepRulesShell(realRM),
+		quoteStageESTLSPrepRulesShell(flagPath),
+		quoteStageESTLSPrepRulesShell(realRM))
+	writeExecutable(t, h.remoteBin, "rm", script)
+	warmStageESTLSPrepRulesHarness(t, h)
+	outputDir := filepath.Join(t.TempDir(), "output")
+	output, err := runStageESTLSPrepRulesWrapper(t, h.env(),
+		"--ssh-target", "ds@m75q-test", "--run-id", runID, "--output-dir", outputDir)
+	requireStageESTLSPrepRulesFailure(t, output, err, 1, "File exists")
+	for _, path := range []string{h.scpLogPath, h.installLogPath, h.helperLogPath} {
+		if lines := readStageESTLSPrepRulesLogLines(t, path); len(lines) != 0 {
+			t.Fatalf("%s ran after raced upload root: %v", filepath.Base(path), lines)
+		}
+	}
+	requireStageESTLSPrepRulesAllGone(t, []string{uploadRootMapped})
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepStageESTLSPrepRulesStagedStatValidation(t *testing.T) {
+	t.Parallel()
+	t.Run("StageESTLSPrepRules staged stat refusals", func(t *testing.T) {
+		t.Parallel()
+		stagingRoot := "/var/tmp/execution-substrate-remote-alpha/helper-staging/stat-rules"
+		wrapperSuffix := "/scripts/remote_alpha_prepare_es_config_tls.sh"
+		internalDirSuffix := "/scripts/internal"
+		for _, tc := range []struct {
+			name       string
+			mutate     func(string) string
+			wantError  bool
+			wantDetail string
+		}{
+			{
+				"StageESTLSPrepRules owner is not root",
+				func(text string) string {
+					return strings.Replace(text, "root\troot\t0755\t"+stagingRoot+wrapperSuffix,
+						"alice\troot\t0755\t"+stagingRoot+wrapperSuffix, 1)
+				},
+				false,
+				"owner should be refused",
+			},
+			{
+				"StageESTLSPrepRules group write bit refused",
+				func(text string) string {
+					return strings.Replace(text, "root\troot\t0755\t"+stagingRoot+internalDirSuffix,
+						"root\troot\t0775\t"+stagingRoot+internalDirSuffix, 1)
+				},
+				false,
+				"group write should be refused",
+			},
+			{
+				"StageESTLSPrepRules other write bit refused",
+				func(text string) string {
+					return strings.Replace(text, "root\troot\t0755\t"+stagingRoot+wrapperSuffix,
+						"root\troot\t0757\t"+stagingRoot+wrapperSuffix, 1)
+				},
+				false,
+				"other write should be refused",
+			},
+			{
+				"StageESTLSPrepRules path outside staging root refused",
+				func(text string) string {
+					return strings.Replace(text, stagingRoot+wrapperSuffix,
+						stagingRoot+"-evil"+wrapperSuffix, 1)
+				},
+				false,
+				"outside path should be refused",
+			},
+			{
+				"StageESTLSPrepRules four items refused",
+				func(text string) string {
+					line := "root\troot\t0755\t" + stagingRoot + "/scripts/internal\n"
+					return strings.Replace(text, line, "", 1)
+				},
+				false,
+				"four items should be refused",
+			},
+			{
+				"StageESTLSPrepRules truncated line refused",
+				func(text string) string {
+					return strings.Replace(text, "root\troot\t0755\t"+stagingRoot+wrapperSuffix,
+						"root\troot\t0755", 1)
+				},
+				true,
+				"truncated line should be refused",
+			},
+		} {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				statText := tc.mutate(goodStageESTLSPrepRulesStat(stagingRoot))
+				meta, output, err := runStageESTLSPrepRulesStageStatValidator(t, statText, stagingRoot)
+				if err == nil {
+					t.Fatalf("%s: validator accepted %q", tc.wantDetail, statText)
+				}
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+					t.Fatalf("%s: validator failed with %v, output %q", tc.wantDetail, err, output)
+				}
+				if tc.wantError {
+					if !strings.Contains(string(output), "not enough values to unpack") {
+						t.Fatalf("%s: output %q does not show the truncated-line parse refusal", tc.wantDetail, output)
+					}
+					if meta != nil {
+						t.Fatalf("%s: truncated input wrote metadata %v", tc.wantDetail, meta)
+					}
+					return
+				}
+				if strings.TrimSpace(string(output)) != "" {
+					t.Fatalf("%s: unexpected validator output %q", tc.wantDetail, output)
+				}
+				if meta == nil {
+					t.Fatalf("%s: refusal wrote no staging metadata", tc.wantDetail)
+				}
+				if meta["root_owned_before_execution"] != false {
+					t.Fatalf("%s: metadata claims root ownership: %v", tc.wantDetail, meta)
+				}
+			})
+		}
+	})
+	t.Run("StageESTLSPrepRules mode is normalized to four digits", func(t *testing.T) {
+		t.Parallel()
+		stagingRoot := "/var/tmp/execution-substrate-remote-alpha/helper-staging/stat-mode"
+		statText := goodStageESTLSPrepRulesStat(stagingRoot)
+		statText = strings.ReplaceAll(statText, "\t0755\t", "\t755\t")
+		statText = strings.ReplaceAll(statText, "\t0644\t", "\t644\t")
+		meta, output, err := runStageESTLSPrepRulesStageStatValidator(t, statText, stagingRoot)
+		requireStageESTLSPrepRulesSuccess(t, output, err)
+		if meta == nil || meta["root_owned_before_execution"] != true {
+			t.Fatalf("normalized metadata = %v", meta)
+		}
+		items, ok := meta["items"].([]any)
+		if !ok || len(items) != 5 {
+			t.Fatalf("normalized items = %v", meta["items"])
+		}
+		for _, raw := range items {
+			item := jsonMap(t, raw)
+			path, _ := item["path"].(string)
+			mode, _ := item["mode"].(string)
+			wantMode := "0755"
+			if strings.HasSuffix(path, "/scripts/internal/remote_alpha_prepare_es_config_tls.sh") {
+				wantMode = "0644"
+			}
+			if mode != wantMode {
+				t.Fatalf("item %s mode %q, want %q", path, mode, wantMode)
+			}
+		}
+	})
+	t.Run("StageESTLSPrepRules invalid owner stops before helper", func(t *testing.T) {
+		t.Parallel()
+		h, _, _ := setupStageESTLSPrepRulesHarness(t, nil)
+		wrapStageESTLSPrepRulesStatEditor(t, h)
+		warmStageESTLSPrepRulesHarness(t, h)
+		outputDir := filepath.Join(t.TempDir(), "output")
+		env := h.env(
+			"STAGE_ESTLSPREP_RULES_STAT_PATH_SUFFIX=/scripts/remote_alpha_prepare_es_config_tls.sh",
+			"STAGE_ESTLSPREP_RULES_STAT_FIELD=owner",
+			"STAGE_ESTLSPREP_RULES_STAT_VALUE=alice",
+		)
+		output, err := runStageESTLSPrepRulesWrapper(t, env,
+			"--ssh-target", "ds@m75q-test", "--run-id", "bad-owner", "--output-dir", outputDir, "--apply")
+		requireStageESTLSPrepRulesFailure(t, output, err, 1, "")
+		if strings.TrimSpace(string(output)) != "" {
+			t.Fatalf("unexpected output before helper refusal: %q", output)
+		}
+		if lines := readStageESTLSPrepRulesLogLines(t, h.helperLogPath); len(lines) != 0 {
+			t.Fatalf("helper ran on invalid staged ownership: %v", lines)
+		}
+		if _, err := os.Stat(filepath.Join(outputDir, remoteAlphaStageApplySummaryArtifactName)); !os.IsNotExist(err) {
+			t.Fatalf("apply summary exists on invalid staged ownership: %v", err)
+		}
+		stagingRootMapped := fakeRemotePath(h.remoteRoot, remoteAlphaStageDefaultStagingRoot+"/bad-owner")
+		requireStageESTLSPrepRulesAllGone(t, []string{stagingRootMapped})
+	})
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepStageESTLSPrepRulesCheckOnlyReportValidation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		build    func() string
+		wantText string
+	}{
+		{
+			"StageESTLSPrepRules result ok false",
+			func() string {
+				report := goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath)
+				jsonMap(t, report["result"])["ok"] = false
+				data, err := json.Marshal(report)
+				if err != nil {
+					return ""
+				}
+				return string(data)
+			},
+			"check-only result.ok must be true",
+		},
+		{
+			"StageESTLSPrepRules non mutating false",
+			func() string {
+				report := goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath)
+				jsonMap(t, report["result"])["non_mutating"] = false
+				data, err := json.Marshal(report)
+				if err != nil {
+					return ""
+				}
+				return string(data)
+			},
+			"check-only result.non_mutating must be true",
+		},
+		{
+			"StageESTLSPrepRules blockers present",
+			func() string {
+				report := goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath)
+				jsonMap(t, report["plan"])["blockers"] = []string{"host is not ready"}
+				data, err := json.Marshal(report)
+				if err != nil {
+					return ""
+				}
+				return string(data)
+			},
+			"check-only plan.blockers must be empty before apply",
+		},
+		{
+			"StageESTLSPrepRules service identity not root default",
+			func() string {
+				report := goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath)
+				jsonMap(t, report["plan"])["service_identity_would_remain_root_default"] = false
+				data, err := json.Marshal(report)
+				if err != nil {
+					return ""
+				}
+				return string(data)
+			},
+			"check-only must prove es.service remains root(default)",
+		},
+		{
+			"StageESTLSPrepRules rewrite scope not pass",
+			func() string {
+				report := goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath)
+				jsonMap(t, jsonMap(t, report["validation"])["config_rewrite_scope"])["status"] = "fail"
+				data, err := json.Marshal(report)
+				if err != nil {
+					return ""
+				}
+				return string(data)
+			},
+			"check-only validation.config_rewrite_scope.status must be pass",
+		},
+		{
+			"StageESTLSPrepRules tls sibling path refused",
+			func() string {
+				report := goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath)
+				plan := jsonMap(t, report["plan"])
+				paths, _ := plan["paths_written"].([]string)
+				plan["paths_written"] = append(paths, "/etc/execution-substrate/es-tls-evil/key.pem")
+				data, err := json.Marshal(report)
+				if err != nil {
+					return ""
+				}
+				return string(data)
+			},
+			"planned writes are broader than the allowed ES config/TLS prep paths",
+		},
+		{
+			"StageESTLSPrepRules config sibling path refused",
+			func() string {
+				report := goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath)
+				plan := jsonMap(t, report["plan"])
+				paths, _ := plan["paths_written"].([]string)
+				plan["paths_written"] = append(paths, "/etc/execution-substrate/es.json.bak")
+				data, err := json.Marshal(report)
+				if err != nil {
+					return ""
+				}
+				return string(data)
+			},
+			"planned writes are broader than the allowed ES config/TLS prep paths",
+		},
+		{
+			"StageESTLSPrepRules summary sibling path refused",
+			func() string {
+				report := goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath)
+				plan := jsonMap(t, report["plan"])
+				paths, _ := plan["paths_written"].([]string)
+				plan["paths_written"] = append(paths, remoteAlphaStageDefaultSummaryPath+"-old")
+				data, err := json.Marshal(report)
+				if err != nil {
+					return ""
+				}
+				return string(data)
+			},
+			"planned writes are broader than the allowed ES config/TLS prep paths",
+		},
+		{
+			"StageESTLSPrepRules truncated report refused",
+			func() string {
+				return `{"result": {"ok": true}`
+			},
+			"JSONDecodeError",
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			text := tc.build()
+			if text == "" {
+				t.Fatal("test fixture failed to marshal")
+			}
+			output, err := runStageESTLSPrepRulesCheckOnlyValidator(t, text)
+			requireStageESTLSPrepRulesFailure(t, output, err, 1, tc.wantText)
+		})
+	}
+	t.Run("StageESTLSPrepRules passing report accepted", func(t *testing.T) {
+		t.Parallel()
+		report := goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath)
+		data, err := json.Marshal(report)
+		if err != nil {
+			t.Fatalf("marshal report: %v", err)
+		}
+		output, err := runStageESTLSPrepRulesCheckOnlyValidator(t, string(data))
+		requireStageESTLSPrepRulesSuccess(t, output, err)
+		if strings.TrimSpace(string(output)) != "" {
+			t.Fatalf("accepted report produced output %q", output)
+		}
+	})
+}
+
+func runStageESTLSPrepRulesCheckOnlyExitStatus(t *testing.T, h *fakeRemoteStageHarness, checkReportPath string, baseEnv []string) {
+	t.Run("StageESTLSPrepRules check-only nonzero status preserved", func(t *testing.T) {
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		writeStageCheckOnlyReport(t, checkReportPath, goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath))
+		outputDir := filepath.Join(t.TempDir(), "output")
+		env := withStageESTLSPrepRulesEnv(baseEnv, "FAKE_REMOTE_CHECK_ONLY_EXIT", "7")
+		output, err := runStageESTLSPrepRulesWrapper(t, env,
+			"--ssh-target", "ds@m75q-test", "--run-id", "check-fail", "--output-dir", outputDir)
+		requireStageESTLSPrepRulesFailure(t, output, err, 1, "")
+		if strings.TrimSpace(string(output)) != "" {
+			t.Fatalf("failed check-only mode printed %q", output)
+		}
+		helperLines := readStageESTLSPrepRulesLogLines(t, h.helperLogPath)
+		if len(helperLines) != 1 || !strings.HasPrefix(helperLines[0], "check_only\t") {
+			t.Fatalf("helper calls = %v, want one check-only", helperLines)
+		}
+		if _, err := os.Stat(filepath.Join(outputDir, remoteAlphaStageCheckOnlyArtifactName)); err != nil {
+			t.Fatalf("missing saved check-only output: %v", err)
+		}
+	})
+	t.Run("StageESTLSPrepRules failed check-only blocks apply", func(t *testing.T) {
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		outputDir := filepath.Join(t.TempDir(), "output")
+		env := withStageESTLSPrepRulesEnv(baseEnv, "FAKE_REMOTE_CHECK_ONLY_EXIT", "7")
+		output, err := runStageESTLSPrepRulesWrapper(t, env,
+			"--ssh-target", "ds@m75q-test", "--run-id", "check-fail-apply", "--output-dir", outputDir, "--apply")
+		requireStageESTLSPrepRulesFailure(t, output, err, 1, "")
+		helperLines := readStageESTLSPrepRulesLogLines(t, h.helperLogPath)
+		if len(helperLines) != 1 || !strings.HasPrefix(helperLines[0], "check_only\t") {
+			t.Fatalf("helper calls = %v, want one check-only and no apply", helperLines)
+		}
+		if _, err := os.Stat(filepath.Join(outputDir, remoteAlphaStageApplySummaryArtifactName)); !os.IsNotExist(err) {
+			t.Fatalf("apply summary exists after failed check-only: %v", err)
+		}
+	})
+	t.Run("StageESTLSPrepRules missing check-only output refused", func(t *testing.T) {
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		writeStageESTLSPrepRulesRaw(t, checkReportPath, "")
+		outputDir := filepath.Join(t.TempDir(), "output")
+		output, err := runStageESTLSPrepRulesWrapper(t, baseEnv,
+			"--ssh-target", "ds@m75q-test", "--run-id", "empty-check", "--output-dir", outputDir, "--apply")
+		requireStageESTLSPrepRulesFailure(t, output, err, 1, "remote check-only did not produce JSON output")
+		helperLines := readStageESTLSPrepRulesLogLines(t, h.helperLogPath)
+		if len(helperLines) != 1 || !strings.HasPrefix(helperLines[0], "check_only\t") {
+			t.Fatalf("helper calls = %v, want one check-only and no apply", helperLines)
+		}
+		if _, err := os.Stat(filepath.Join(outputDir, remoteAlphaStageApplySummaryArtifactName)); !os.IsNotExist(err) {
+			t.Fatalf("apply summary exists after empty check-only output: %v", err)
+		}
+	})
+}
+
+func runStageESTLSPrepRulesApplyFailureHandling(t *testing.T, h *fakeRemoteStageHarness, checkReportPath string, applyTemplate string, baseEnv []string) {
+	remoteSummaryMapped := fakeRemotePath(h.remoteRoot, remoteAlphaStageDefaultSummaryPath)
+	t.Run("StageESTLSPrepRules failed apply salvages host summary", func(t *testing.T) {
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		writeStageCheckOnlyReport(t, checkReportPath, goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath))
+		removeStageESTLSPrepRulesFile(t, remoteSummaryMapped)
+		writeStageApplySummary(t, applyTemplate)
+		outputDir := filepath.Join(t.TempDir(), "output")
+		env := withStageESTLSPrepRulesEnv(baseEnv, "FAKE_REMOTE_APPLY_EXIT", "7")
+		output, err := runStageESTLSPrepRulesWrapper(t, env,
+			"--ssh-target", "ds@m75q-test", "--run-id", "apply-fail", "--output-dir", outputDir, "--apply")
+		requireStageESTLSPrepRulesFailure(t, output, err, 1, "")
+		if strings.Contains(string(output), filepath.Join(outputDir, remoteAlphaStageApplySummaryArtifactName)) {
+			t.Fatalf("failed apply printed a summary path: %q", output)
+		}
+		templateData, err := os.ReadFile(applyTemplate)
+		if err != nil {
+			t.Fatalf("read template: %v", err)
+		}
+		salvaged, err := os.ReadFile(filepath.Join(outputDir, remoteAlphaStageApplySummaryArtifactName))
+		if err != nil {
+			t.Fatalf("read salvaged summary: %v", err)
+		}
+		if string(salvaged) != string(templateData) {
+			t.Fatalf("salvaged summary %q differs from host template %q", salvaged, templateData)
+		}
+		helperLines := readStageESTLSPrepRulesLogLines(t, h.helperLogPath)
+		if len(helperLines) != 2 || !strings.HasPrefix(helperLines[0], "check_only\t") || !strings.HasPrefix(helperLines[1], "apply\t") {
+			t.Fatalf("helper calls = %v, want check-only then apply", helperLines)
+		}
+	})
+	t.Run("StageESTLSPrepRules failed apply without summary does not fetch", func(t *testing.T) {
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		writeStageCheckOnlyReport(t, checkReportPath, goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath))
+		removeStageESTLSPrepRulesFile(t, remoteSummaryMapped)
+		removeStageESTLSPrepRulesFile(t, applyTemplate)
+		outputDir := filepath.Join(t.TempDir(), "output")
+		env := withStageESTLSPrepRulesEnv(baseEnv, "FAKE_REMOTE_APPLY_EXIT", "7")
+		output, err := runStageESTLSPrepRulesWrapper(t, env,
+			"--ssh-target", "ds@m75q-test", "--run-id", "apply-fail-none", "--output-dir", outputDir, "--apply")
+		requireStageESTLSPrepRulesFailure(t, output, err, 1, "")
+		if _, err := os.Stat(filepath.Join(outputDir, remoteAlphaStageApplySummaryArtifactName)); !os.IsNotExist(err) {
+			t.Fatalf("salvaged summary exists although host left none: %v", err)
+		}
+		scpLines := readStageESTLSPrepRulesLogLines(t, h.scpLogPath)
+		if len(scpLines) != 1 {
+			t.Fatalf("scp calls = %v, want only the upload call", scpLines)
+		}
+	})
+	t.Run("StageESTLSPrepRules successful apply without summary fails", func(t *testing.T) {
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		writeStageCheckOnlyReport(t, checkReportPath, goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath))
+		removeStageESTLSPrepRulesFile(t, remoteSummaryMapped)
+		removeStageESTLSPrepRulesFile(t, applyTemplate)
+		outputDir := filepath.Join(t.TempDir(), "output")
+		output, err := runStageESTLSPrepRulesWrapper(t, baseEnv,
+			"--ssh-target", "ds@m75q-test", "--run-id", "apply-no-summary", "--output-dir", outputDir, "--apply")
+		requireStageESTLSPrepRulesFailure(t, output, err, 1, "remote apply did not leave the expected summary")
+		if _, err := os.Stat(filepath.Join(outputDir, remoteAlphaStageApplySummaryArtifactName)); !os.IsNotExist(err) {
+			t.Fatalf("apply summary exists although host left none: %v", err)
+		}
+		scpLines := readStageESTLSPrepRulesLogLines(t, h.scpLogPath)
+		if len(scpLines) != 1 {
+			t.Fatalf("scp calls = %v, want only the upload call", scpLines)
+		}
+	})
+	t.Run("StageESTLSPrepRules apply summary fetch failure fails", func(t *testing.T) {
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		writeStageCheckOnlyReport(t, checkReportPath, goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath))
+		removeStageESTLSPrepRulesFile(t, remoteSummaryMapped)
+		writeStageApplySummary(t, applyTemplate)
+		outputDir := filepath.Join(t.TempDir(), "output")
+		env := withStageESTLSPrepRulesEnv(baseEnv, "STAGE_ESTLSPREP_RULES_SCP_FAIL_FETCH", "true")
+		output, err := runStageESTLSPrepRulesWrapper(t, env,
+			"--ssh-target", "ds@m75q-test", "--run-id", "fetch-fail", "--output-dir", outputDir, "--apply")
+		requireStageESTLSPrepRulesFailure(t, output, err, 1, "scp: fetch failed")
+		if strings.Contains(string(output), filepath.Join(outputDir, remoteAlphaStageApplySummaryArtifactName)) {
+			t.Fatalf("failed fetch printed a summary path: %q", output)
+		}
+		if _, err := os.Stat(filepath.Join(outputDir, remoteAlphaStageApplySummaryArtifactName)); !os.IsNotExist(err) {
+			t.Fatalf("apply summary exists after fetch failure: %v", err)
+		}
+	})
+}
+
+func runStageESTLSPrepRulesCleanup(t *testing.T, h *fakeRemoteStageHarness, checkReportPath string, mktempLog string, baseEnv []string) {
+	goodReport := goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath)
+	badReport := goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath)
+	jsonMap(t, badReport["result"])["ok"] = false
+	t.Run("StageESTLSPrepRules success with keep flag still cleans up", func(t *testing.T) {
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		removeStageESTLSPrepRulesFile(t, mktempLog)
+		writeStageCheckOnlyReport(t, checkReportPath, goodReport)
+		runID := "success-keep"
+		outputDir := filepath.Join(t.TempDir(), "output")
+		output, err := runStageESTLSPrepRulesWrapper(t, baseEnv,
+			"--ssh-target", "ds@m75q-test", "--run-id", runID, "--output-dir", outputDir, "--keep-staging-on-failure")
+		requireStageESTLSPrepRulesSuccess(t, output, err)
+		uploadRoot := fakeRemotePath(h.remoteRoot, "/tmp/execution-substrate-remote-alpha-helper-upload-"+runID)
+		stagingRoot := fakeRemotePath(h.remoteRoot, remoteAlphaStageDefaultStagingRoot+"/"+runID)
+		requireStageESTLSPrepRulesAllGone(t, []string{uploadRoot, stagingRoot})
+		requireStageESTLSPrepRulesAllGone(t, readStageESTLSPrepRulesLogLines(t, mktempLog))
+	})
+	t.Run("StageESTLSPrepRules failure cleans up host and local temporaries", func(t *testing.T) {
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		removeStageESTLSPrepRulesFile(t, mktempLog)
+		writeStageCheckOnlyReport(t, checkReportPath, badReport)
+		runID := "fail-clean"
+		outputDir := filepath.Join(t.TempDir(), "output")
+		output, err := runStageESTLSPrepRulesWrapper(t, baseEnv,
+			"--ssh-target", "ds@m75q-test", "--run-id", runID, "--output-dir", outputDir)
+		requireStageESTLSPrepRulesFailure(t, output, err, 1, "check-only result.ok must be true")
+		uploadRoot := fakeRemotePath(h.remoteRoot, "/tmp/execution-substrate-remote-alpha-helper-upload-"+runID)
+		stagingRoot := fakeRemotePath(h.remoteRoot, remoteAlphaStageDefaultStagingRoot+"/"+runID)
+		requireStageESTLSPrepRulesAllGone(t, []string{uploadRoot, stagingRoot})
+		requireStageESTLSPrepRulesAllGone(t, readStageESTLSPrepRulesLogLines(t, mktempLog))
+	})
+	t.Run("StageESTLSPrepRules keep flag retains staging on failure", func(t *testing.T) {
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		removeStageESTLSPrepRulesFile(t, mktempLog)
+		writeStageCheckOnlyReport(t, checkReportPath, badReport)
+		runID := "fail-keep"
+		outputDir := filepath.Join(t.TempDir(), "output")
+		output, err := runStageESTLSPrepRulesWrapper(t, baseEnv,
+			"--ssh-target", "ds@m75q-test", "--run-id", runID, "--output-dir", outputDir, "--keep-staging-on-failure")
+		requireStageESTLSPrepRulesFailure(t, output, err, 1, "check-only result.ok must be true")
+		uploadRoot := fakeRemotePath(h.remoteRoot, "/tmp/execution-substrate-remote-alpha-helper-upload-"+runID)
+		stagingRoot := fakeRemotePath(h.remoteRoot, remoteAlphaStageDefaultStagingRoot+"/"+runID)
+		if _, err := os.Stat(stagingRoot); err != nil {
+			t.Fatalf("keep-staging-on-failure removed staging root: %v", err)
+		}
+		requireStageESTLSPrepRulesAllGone(t, []string{uploadRoot})
+	})
+	t.Run("StageESTLSPrepRules upload failure cleans upload root", func(t *testing.T) {
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		removeStageESTLSPrepRulesFile(t, mktempLog)
+		writeStageCheckOnlyReport(t, checkReportPath, goodReport)
+		runID := "scp-fail"
+		env := withStageESTLSPrepRulesEnv(baseEnv, "STAGE_ESTLSPREP_RULES_SCP_FAIL_UPLOAD", "true")
+		outputDir := filepath.Join(t.TempDir(), "output")
+		output, err := runStageESTLSPrepRulesWrapper(t, env,
+			"--ssh-target", "ds@m75q-test", "--run-id", runID, "--output-dir", outputDir)
+		requireStageESTLSPrepRulesFailure(t, output, err, 1, "scp: upload failed")
+		uploadRoot := fakeRemotePath(h.remoteRoot, "/tmp/execution-substrate-remote-alpha-helper-upload-"+runID)
+		requireStageESTLSPrepRulesAllGone(t, []string{uploadRoot})
+		for _, path := range []string{h.installLogPath, h.helperLogPath} {
+			if lines := readStageESTLSPrepRulesLogLines(t, path); len(lines) != 0 {
+				t.Fatalf("%s ran after upload scp failure: %v", filepath.Base(path), lines)
+			}
+		}
+		for _, line := range readStageESTLSPrepRulesLogLines(t, h.sudoLogPath) {
+			if strings.Contains(line, "install ") {
+				t.Fatalf("sudo log shows install after upload scp failure: %q", line)
+			}
+		}
+		requireStageESTLSPrepRulesAllGone(t, readStageESTLSPrepRulesLogLines(t, mktempLog))
+	})
+	t.Run("StageESTLSPrepRules upload root preparation failure stops", func(t *testing.T) {
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		removeStageESTLSPrepRulesFile(t, mktempLog)
+		writeStageCheckOnlyReport(t, checkReportPath, goodReport)
+		env := withStageESTLSPrepRulesEnv(baseEnv, "STAGE_ESTLSPREP_RULES_SSH_FAIL_TEXT", "mkdir -m 0700")
+		outputDir := filepath.Join(t.TempDir(), "output")
+		output, err := runStageESTLSPrepRulesWrapper(t, env,
+			"--ssh-target", "ds@m75q-test", "--run-id", "prepare-fail", "--output-dir", outputDir)
+		requireStageESTLSPrepRulesFailure(t, output, err, 1, "ssh: remote step failed")
+		for _, path := range []string{h.scpLogPath, h.installLogPath, h.helperLogPath} {
+			if lines := readStageESTLSPrepRulesLogLines(t, path); len(lines) != 0 {
+				t.Fatalf("%s ran after upload root preparation failed: %v", filepath.Base(path), lines)
+			}
+		}
+		uploadRoot := fakeRemotePath(h.remoteRoot, "/tmp/execution-substrate-remote-alpha-helper-upload-prepare-fail")
+		requireStageESTLSPrepRulesAllGone(t, []string{uploadRoot})
+		requireStageESTLSPrepRulesAllGone(t, readStageESTLSPrepRulesLogLines(t, mktempLog))
+	})
+	t.Run("StageESTLSPrepRules provenance write failure stops before helper", func(t *testing.T) {
+		resetStageESTLSPrepRulesHarnessLogs(t, h)
+		removeStageESTLSPrepRulesFile(t, mktempLog)
+		writeStageCheckOnlyReport(t, checkReportPath, goodReport)
+		runID := "record-fail"
+		provenanceDir := filepath.Join(t.TempDir(), "record-dir")
+		if err := os.MkdirAll(provenanceDir, 0o755); err != nil {
+			t.Fatalf("mkdir provenance dir: %v", err)
+		}
+		outputDir := filepath.Join(t.TempDir(), "output")
+		output, err := runStageESTLSPrepRulesWrapper(t, baseEnv,
+			"--ssh-target", "ds@m75q-test",
+			"--run-id", runID,
+			"--output-dir", outputDir,
+			"--provenance-output", provenanceDir)
+		requireStageESTLSPrepRulesFailure(t, output, err, 1, "IsADirectoryError")
+		if lines := readStageESTLSPrepRulesLogLines(t, h.helperLogPath); len(lines) != 0 {
+			t.Fatalf("helper ran after provenance write failure: %v", lines)
+		}
+		uploadRoot := fakeRemotePath(h.remoteRoot, "/tmp/execution-substrate-remote-alpha-helper-upload-"+runID)
+		stagingRoot := fakeRemotePath(h.remoteRoot, remoteAlphaStageDefaultStagingRoot+"/"+runID)
+		requireStageESTLSPrepRulesAllGone(t, []string{uploadRoot, stagingRoot})
+		requireStageESTLSPrepRulesAllGone(t, readStageESTLSPrepRulesLogLines(t, mktempLog))
+	})
+}
+
+type StageESTLSPrepRulesFIFOResult struct {
+	data []byte
+	file *os.File
+	err  error
+}
+
+func readStageESTLSPrepRulesFIFOSign(path string) StageESTLSPrepRulesFIFOResult {
+	file, err := os.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return StageESTLSPrepRulesFIFOResult{err: err}
+	}
+	data, err := io.ReadAll(file)
+	closeErr := file.Close()
+	if err == nil {
+		err = closeErr
+	}
+	return StageESTLSPrepRulesFIFOResult{data: data, err: err}
+}
+
+func openStageESTLSPrepRulesFIFOHold(path string) StageESTLSPrepRulesFIFOResult {
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	return StageESTLSPrepRulesFIFOResult{file: file, err: err}
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepStageESTLSPrepRulesWrapperHarnessRules(t *testing.T) {
+	t.Parallel()
+	h, checkReportPath, applyTemplate := setupStageESTLSPrepRulesHarness(t, nil)
+	installStageESTLSPrepRulesSudoHooks(t, h)
+	wrapStageESTLSPrepRulesScpFailures(t, h)
+	wrapStageESTLSPrepRulesSshFailure(t, h)
+	mktempLog, mktempEnv := installStageESTLSPrepRulesMktempRecorder(t, h)
+	warmStageESTLSPrepRulesHarness(t, h)
+	baseEnv := append(h.env(), mktempEnv...)
+	runStageESTLSPrepRulesCustomOptions(t, h, checkReportPath, applyTemplate, baseEnv)
+	runStageESTLSPrepRulesCheckOnlyExitStatus(t, h, checkReportPath, baseEnv)
+	runStageESTLSPrepRulesApplyFailureHandling(t, h, checkReportPath, applyTemplate, baseEnv)
+	runStageESTLSPrepRulesCleanup(t, h, checkReportPath, mktempLog, baseEnv)
+	runStageESTLSPrepRulesGitCommit(t, h, baseEnv)
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepStageESTLSPrepRulesCleanupOnInterrupt(t *testing.T) {
+	t.Parallel()
+	h, _, _ := setupStageESTLSPrepRulesHarness(t, nil)
+	wrapStageESTLSPrepRulesSshBlocker(t, h)
+	warmStageESTLSPrepRulesHarness(t, h)
+	runID := "interrupt"
+	readyFIFO := filepath.Join(t.TempDir(), "ready")
+	holdFIFO := filepath.Join(t.TempDir(), "hold")
+	flagPath := filepath.Join(t.TempDir(), "blocked")
+	for _, path := range []string{readyFIFO, holdFIFO} {
+		if err := syscall.Mkfifo(path, 0o600); err != nil {
+			t.Fatalf("mkfifo %s: %v", path, err)
+		}
+	}
+	env := h.env()
+	env = withStageESTLSPrepRulesEnv(env, "STAGE_ESTLSPREP_RULES_SSH_BLOCK_TEXT", "--summary-path")
+	env = withStageESTLSPrepRulesEnv(env, "STAGE_ESTLSPREP_RULES_SSH_BLOCK_FLAG", flagPath)
+	env = withStageESTLSPrepRulesEnv(env, "STAGE_ESTLSPREP_RULES_SSH_READY_FIFO", readyFIFO)
+	env = withStageESTLSPrepRulesEnv(env, "STAGE_ESTLSPREP_RULES_SSH_HOLD_FIFO", holdFIFO)
+	outputPath := filepath.Join(t.TempDir(), "wrapper-output.txt")
+	outputFile, err := os.Create(outputPath)
+	if err != nil {
+		t.Fatalf("create output file: %v", err)
+	}
+	defer outputFile.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	scriptPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_stage_es_config_tls_prep.sh")
+	args := []string{
+		scriptPath,
+		"--ssh-target", "ds@m75q-test",
+		"--run-id", runID,
+		"--output-dir", filepath.Join(t.TempDir(), "output"),
+	}
+	cmd := exec.CommandContext(ctx, "/bin/bash", args...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = outputFile
+	cmd.Stderr = outputFile
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start wrapper: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+	readyCh := make(chan StageESTLSPrepRulesFIFOResult, 1)
+	go func() {
+		readyCh <- readStageESTLSPrepRulesFIFOSign(readyFIFO)
+	}()
+	select {
+	case ready := <-readyCh:
+		if ready.err != nil {
+			t.Fatalf("read ready fifo: %v", ready.err)
+		}
+		if string(ready.data) != "blocked\n" {
+			t.Fatalf("blocker sign = %q, want blocked", ready.data)
+		}
+	case waitErr := <-done:
+		t.Fatalf("wrapper ended before blocker sign: %v", waitErr)
+	case <-ctx.Done():
+		t.Fatalf("wrapper did not reach blocker sign within 60 seconds")
+	}
+	holdCh := make(chan StageESTLSPrepRulesFIFOResult, 1)
+	go func() {
+		holdCh <- openStageESTLSPrepRulesFIFOHold(holdFIFO)
+	}()
+	var holdFile *os.File
+	select {
+	case hold := <-holdCh:
+		if hold.err != nil {
+			t.Fatalf("open hold fifo: %v", hold.err)
+		}
+		holdFile = hold.file
+	case waitErr := <-done:
+		t.Fatalf("wrapper ended before hold handshake: %v", waitErr)
+	case <-ctx.Done():
+		t.Fatalf("wrapper did not reach hold handshake within 60 seconds")
+	}
+	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGINT); err != nil {
+		t.Fatalf("send SIGINT: %v", err)
+	}
+	var waitErr error
+	select {
+	case waitErr = <-done:
+	case <-ctx.Done():
+		t.Fatalf("wrapper did not stop within 60 seconds after SIGINT")
+	}
+	if err := holdFile.Close(); err != nil {
+		t.Fatalf("close hold fifo: %v", err)
+	}
+	if waitErr == nil {
+		t.Fatalf("wrapper succeeded after SIGINT")
+	}
+	uploadRoot := fakeRemotePath(h.remoteRoot, "/tmp/execution-substrate-remote-alpha-helper-upload-"+runID)
+	stagingRoot := fakeRemotePath(h.remoteRoot, remoteAlphaStageDefaultStagingRoot+"/"+runID)
+	requireStageESTLSPrepRulesAllGone(t, []string{uploadRoot, stagingRoot})
+	if lines := readStageESTLSPrepRulesLogLines(t, h.helperLogPath); len(lines) != 0 {
+		t.Fatalf("helper ran after SIGINT before interruption: %v", lines)
+	}
+}
