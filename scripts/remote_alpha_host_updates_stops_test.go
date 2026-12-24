@@ -20,6 +20,7 @@ spec = importlib.util.spec_from_file_location("tool", path)
 tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 tool.WAIT_SECONDS = 0
+tool.HOST_ROOT = base  # for its bash: macOS has none in /usr/bin
 pin = tool.pinned_release()
 tool.pinned_release = lambda: pin
 root = base
