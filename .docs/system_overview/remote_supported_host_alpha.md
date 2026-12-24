@@ -5606,6 +5606,8 @@ Required summary fields for
 - `not_claimed.submit_runtime_profile_changes`
 - `not_claimed.spire_selector_model_changes`
 - `not_claimed.new_remote_happy_path_proof`
+- `result.status`
+- `result.ok`
 
 That summary must record only bounded safe evidence such as:
 
@@ -5685,24 +5687,35 @@ that read them.
 
 ### How The Hardening Helpers Stop And What They Record
 
-`Current invariant`: the AGS, ARS and EGS hardening helpers stop at the first
-step that fails, whether that step reads a setting, sets an owner or a mode, or
-writes a file or the systemd drop-in. The helper then exits with status 1,
-before it restarts the service and without writing a summary. What the earlier
-steps changed stays changed. Every step can be repeated, so remove the cause
-and run the helper again.
+`Current invariant`: the AGS, ARS and EGS hardening helpers and the
+[ES config/TLS preparation](#remote-es-configtls-ownership-prep-slice) stop at
+the first step that fails, whether that step reads a setting, makes the ES
+preparation's backup, sets an owner or a mode, or writes a file or the systemd
+drop-in. The helper then exits with status 1, before it restarts the service
+and without writing a summary. What the earlier steps changed stays changed.
+Every step can be repeated, so remove the cause and run the helper again. An
+apply of the ES preparation also removes the summary of an earlier run when it
+starts, so that none is left behind when it stops early.
 
 After the restart and the health checks, each helper reads the owner and mode
 of the service's config, TLS folder and TLS files, and of ARS's state, from
 the files themselves:
 
 - `ownership_model` holds what was read, never what the helper meant to set. A
-  file that could not be read has an empty owner and mode there.
+  file that could not be read, or that is not there yet when the ES preparation
+  only checks, has an empty owner and mode there.
 - `ownership_model.systemd_dropin` holds the account, and for ARS and EGS the
-  umask, that the drop-in file gives.
+  umask, that the drop-in file gives. The ES preparation writes no drop-in.
 - `validation.ownership` (ARS: `validation.state_ownership`) compares each file
-  with the owner and mode that it must have. When one differs, the helper
-  exits with status 1.
+  with the owner and mode that it must have.
+- `result.ok` is `true`, and `result.status` is not `fail`, only when every
+  check passed, the restart of the service included. A helper whose `result.ok`
+  is `false` exits with status 1. The ES preparation names each failed check in
+  `plan.blockers`.
+
+A service can answer a probe with something else than the JSON object that the
+probe expects. That is a failed check like any other: the summary records it,
+and the run goes on to the remaining checks.
 
 ### Landed ARS De-root Step
 
@@ -5812,6 +5825,8 @@ Required summary fields for
 - `not_claimed.es_public_contract_changes`
 - `not_claimed.spire_selector_model_changes`
 - `not_claimed.new_remote_happy_path_proof`
+- `result.status`
+- `result.ok`
 
 That summary must record only bounded safe evidence such as:
 
@@ -5994,6 +6009,8 @@ Required summary fields for
 - `not_claimed.es_public_contract_changes`
 - `not_claimed.spire_selector_model_changes`
 - `not_claimed.new_remote_happy_path_proof`
+- `result.status`
+- `result.ok`
 
 For this EGS host-local summary, the preserved-remote/security facts above are
 not all the same kind of evidence:

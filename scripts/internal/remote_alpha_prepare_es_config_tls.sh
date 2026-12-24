@@ -331,7 +331,7 @@ for part in sys.argv[2].split("."):
         value = None
         break
 if value is None:
-    sys.exit(1)
+    sys.exit(f"remote alpha ES config/TLS prep: {sys.argv[1]} has no {sys.argv[2]}")
 if isinstance(value, bool):
     print("true" if value else "false")
 elif isinstance(value, (dict, list)):
@@ -822,7 +822,7 @@ remote_alpha_es_config_tls_prep_ensure_user() {
     local account_status=""
     local account_error=""
 
-    account_meta_path="$(mktemp)"
+    account_meta_path="$(mktemp)" || return 1
     remote_alpha_es_config_tls_prep_service_account_meta >"${account_meta_path}"
     account_status="$(remote_alpha_es_config_tls_prep_json_field "${account_meta_path}" "status" 2>/dev/null || true)"
     if [[ "${account_status}" != "pass" ]]; then
@@ -893,7 +893,7 @@ remote_alpha_es_config_tls_prep_create_backup_snapshot() {
   local config_backup_path=""
   local snapshot_manifest_path=""
 
-  backup_timestamp="$(remote_alpha_es_config_tls_prep_backup_timestamp)"
+  backup_timestamp="$(remote_alpha_es_config_tls_prep_backup_timestamp)" || return 1
   backup_dir="$(python3 -I - "${remote_alpha_es_config_tls_prep_backup_root_dir}" "${backup_timestamp}" <<'PY'
 from pathlib import Path
 import sys
@@ -1061,15 +1061,15 @@ remote_alpha_es_config_tls_prep_prepare_tls_material() {
   local ars_client_cert_source ars_client_key_source ars_root_ca_source
   local egs_client_cert_source egs_client_key_source egs_root_ca_source
 
-  server_cert_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "tls.cert_file")"
-  server_key_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "tls.key_file")"
-  server_ca_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "tls.client_ca_file")"
-  ars_client_cert_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "artifact_registry.client_cert_file")"
-  ars_client_key_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "artifact_registry.client_key_file")"
-  ars_root_ca_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "artifact_registry.root_ca_file")"
-  egs_client_cert_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "execution_governance.client_cert_file")"
-  egs_client_key_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "execution_governance.client_key_file")"
-  egs_root_ca_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "execution_governance.root_ca_file")"
+  server_cert_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "tls.cert_file")" || return 1
+  server_key_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "tls.key_file")" || return 1
+  server_ca_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "tls.client_ca_file")" || return 1
+  ars_client_cert_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "artifact_registry.client_cert_file")" || return 1
+  ars_client_key_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "artifact_registry.client_key_file")" || return 1
+  ars_root_ca_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "artifact_registry.root_ca_file")" || return 1
+  egs_client_cert_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "execution_governance.client_cert_file")" || return 1
+  egs_client_key_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "execution_governance.client_key_file")" || return 1
+  egs_root_ca_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "execution_governance.root_ca_file")" || return 1
 
   # The folder gets its group and mode before any file goes into it.
   mkdir -p -- "${REMOTE_ALPHA_TLS_DIR}" || return 1
@@ -1434,7 +1434,10 @@ except ValueError:
     payload = None
 if not isinstance(payload, dict):
     payload = {}
-dependencies = ((payload.get("additional_properties") or {}).get("dependencies") or {})
+dependencies = payload.get("additional_properties")
+dependencies = dependencies.get("dependencies") if isinstance(dependencies, dict) else None
+if not isinstance(dependencies, dict):
+    dependencies = {}
 dependency_field = sys.argv[3].strip()
 result = {
     "status": "pass" if payload.get("ready") is True and payload.get("status") == "healthy" else "fail",
@@ -1485,9 +1488,20 @@ import json
 import pathlib
 import sys
 
-payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
-governed = payload.get("governed_execution") or {}
+# An answer of another form fails this check, and must not end the program: the
+# summary has to say what failed.
+try:
+    payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+except ValueError:
+    payload = None
 status = "pass"
+error = ""
+if not isinstance(payload, dict):
+    payload = {}
+    error = "the answer is not a JSON object"
+governed = payload.get("governed_execution")
+if not isinstance(governed, dict):
+    governed = {}
 if payload.get("schema_version") != "execution-substrate.producer-contract/v1":
     status = "fail"
 if payload.get("service") != "execution":
@@ -1503,6 +1517,7 @@ print(json.dumps({
     "service": payload.get("service", ""),
     "governed_execution_contract": governed.get("contract", ""),
     "governed_execution_enabled": governed.get("enabled"),
+    **({"error": error} if error else {}),
 }, sort_keys=True))
 PY
   return 0
@@ -1604,6 +1619,7 @@ remote_alpha_es_config_tls_prep_write_summary() {
   local pre_service_meta_path=${21}
   local backup_meta_path=${22}
   local backup_parent_dir=${23}
+  local restart_result=${24}
 
   python3 -I - "${summary_path}" \
     "${source_runtime_meta_path}" \
@@ -1630,7 +1646,8 @@ remote_alpha_es_config_tls_prep_write_summary() {
     "${backup_parent_dir}" \
     "${REMOTE_ALPHA_PREP_USER}" \
     "${REMOTE_ALPHA_PREP_GROUP}" \
-    "${remote_alpha_es_config_tls_prep_summary_schema_version}" <<'PY'
+    "${remote_alpha_es_config_tls_prep_summary_schema_version}" \
+    "${restart_result}" <<'PY'
 import ipaddress
 import json
 import pathlib
@@ -1664,6 +1681,7 @@ backup_parent_dir = sys.argv[23].strip()
 prep_user = sys.argv[24]
 prep_group = sys.argv[25]
 schema_version = sys.argv[26]
+restart_result = sys.argv[27]
 non_mutating = operation_mode == "check_only"
 
 
@@ -1729,52 +1747,11 @@ else:
         "supplementary_groups": service_account.get("supplementary_groups") or [],
     }
 
-tls_files = [
-    {
-        "path": runtime["tls"]["cert_file"],
-        "owner": f"root:{prep_group}",
-        "mode": "0640",
-    },
-    {
-        "path": runtime["tls"]["key_file"],
-        "owner": f"root:{prep_group}",
-        "mode": "0640",
-    },
-    {
-        "path": runtime["tls"]["client_ca_file"],
-        "owner": f"root:{prep_group}",
-        "mode": "0640",
-    },
-    {
-        "path": runtime["artifact_registry"]["client_cert_file"],
-        "owner": f"root:{prep_group}",
-        "mode": "0640",
-    },
-    {
-        "path": runtime["artifact_registry"]["client_key_file"],
-        "owner": f"root:{prep_group}",
-        "mode": "0640",
-    },
-    {
-        "path": runtime["artifact_registry"]["root_ca_file"],
-        "owner": f"root:{prep_group}",
-        "mode": "0640",
-    },
-    {
-        "path": runtime["execution_governance"]["client_cert_file"],
-        "owner": f"root:{prep_group}",
-        "mode": "0640",
-    },
-    {
-        "path": runtime["execution_governance"]["client_key_file"],
-        "owner": f"root:{prep_group}",
-        "mode": "0640",
-    },
-    {
-        "path": runtime["execution_governance"]["root_ca_file"],
-        "owner": f"root:{prep_group}",
-        "mode": "0640",
-    },
+# What the files have, and not what this helper set, in the order of the
+# ownership check.
+config_file, tls_directory, *tls_files = [
+    {"path": item["path"], "owner": item["actual_owner"], "mode": item["actual_mode"]}
+    for item in ownership["items"]
 ]
 
 ownership_changes = []
@@ -1865,6 +1842,12 @@ if not non_mutating and ownership.get("status") != "pass":
     blockers.append("applied ES config/TLS ownership does not match the required root:es ownership model")
 if not service_identity_root_default:
     blockers.append("es.service does not currently resolve to root(default), so this slice would not preserve the required live service posture")
+if restart_result == "failed":
+    blockers.append("es.service could not be restarted")
+if es_meta.get("active") is not True:
+    blockers.append("es.service is not active")
+if service_identity_root_default and not post_service_identity_root_default:
+    blockers.append("es.service does not resolve to root(default) after its restart")
 if es_health.get("status") != "pass":
     blockers.append("current ES /health probe did not pass")
 if es_contract.get("status") != "pass":
@@ -1941,16 +1924,8 @@ summary = {
             "supplementary_groups": service_account.get("supplementary_groups") or [],
             "narrow_dedicated_account": service_account.get("narrow_dedicated_account") is True,
         },
-        "config_file": {
-            "path": runtime["config_path"],
-            "owner": f"root:{prep_group}",
-            "mode": "0640",
-        },
-        "tls_directory": {
-            "path": str(pathlib.Path(runtime["tls"]["cert_file"]).parent),
-            "owner": f"root:{prep_group}",
-            "mode": "0710",
-        },
+        "config_file": config_file,
+        "tls_directory": tls_directory,
         "tls_files": tls_files,
         "live_service_posture": {
             "user": es_meta["effective_user"],
@@ -2038,7 +2013,7 @@ remote_alpha_es_config_tls_prep_main() {
   local passwordless_sudo_for_ds=""
   local service_account_status=""
   local check_only_ok=""
-  local overall_ok=true
+  local restart_result="not_run"
 
   remote_alpha_es_config_tls_prep_require_pinned_slice_inputs || return 1
   remote_alpha_es_config_tls_prep_defaults
@@ -2060,6 +2035,8 @@ remote_alpha_es_config_tls_prep_main() {
   # Only apply writes backups; check-only must leave the backup root alone.
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" != "check_only" ]]; then
     remote_alpha_prepare_output_dir "${remote_alpha_es_config_tls_prep_backup_root_dir}" || return 1
+    # A run that stops early leaves no summary of an earlier run behind.
+    rm -f -- "${REMOTE_ALPHA_SUMMARY_PATH}" || return 1
   fi
   remote_alpha_es_config_tls_prep_require_command curl || return 1
   remote_alpha_es_config_tls_prep_require_command systemctl || return 1
@@ -2179,7 +2156,8 @@ remote_alpha_es_config_tls_prep_main() {
       "${REMOTE_ALPHA_SERVICE_UNIT_PATH}" \
       "${pre_es_meta_path}" \
       "" \
-      "${remote_alpha_es_config_tls_prep_backup_root_dir}"
+      "${remote_alpha_es_config_tls_prep_backup_root_dir}" \
+      "${restart_result}"
 
     cat "${check_only_report_path}"
     check_only_ok="$(remote_alpha_es_config_tls_prep_json_field "${check_only_report_path}" "result.ok" 2>/dev/null || true)"
@@ -2215,51 +2193,29 @@ remote_alpha_es_config_tls_prep_main() {
   remote_alpha_es_config_tls_prep_assert_dedicated_runtime_paths "${runtime_meta_path}" || return 1
 
   remote_alpha_es_config_tls_prep_config_rewrite_scope_meta "${source_config_copy_path}" "${REMOTE_ALPHA_CONFIG_PATH}" >"${rewrite_scope_meta_path}"
-  if [[ "$(remote_alpha_es_config_tls_prep_json_field "${rewrite_scope_meta_path}" "status" 2>/dev/null || true)" != "pass" ]]; then
-    overall_ok=false
-  fi
 
-  systemctl restart "${REMOTE_ALPHA_SERVICE_NAME}.service" || overall_ok=false
+  restart_result="done"
+  systemctl restart "${REMOTE_ALPHA_SERVICE_NAME}.service" || restart_result="failed"
 
   remote_alpha_es_config_tls_prep_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" >"${es_meta_path}"
   remote_alpha_es_config_tls_prep_service_meta "ags" >"${ags_meta_path}"
   remote_alpha_es_config_tls_prep_service_meta "ars" >"${ars_meta_path}"
   remote_alpha_es_config_tls_prep_service_meta "egs" >"${egs_meta_path}"
 
-  if [[ "$(remote_alpha_es_config_tls_prep_json_field "${es_meta_path}" "effective_user" 2>/dev/null || true)" != "root(default)" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_es_config_tls_prep_json_field "${es_meta_path}" "effective_group" 2>/dev/null || true)" != "root(default)" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_es_config_tls_prep_json_field "${es_meta_path}" "active" 2>/dev/null || true)" != "true" ]]; then
-    overall_ok=false
-  fi
-
   remote_alpha_es_config_tls_prep_health_probe_meta \
     "$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "health_url" 2>/dev/null || true)" \
     "${health_env_meta_path}" \
     "${es_health_result_path}" \
     "${es_health_error_path}" \
-    "artifact_registry" >"${es_health_meta_path}" || overall_ok=false
+    "artifact_registry" >"${es_health_meta_path}" || true
 
   remote_alpha_es_config_tls_prep_contract_probe_meta \
     "${runtime_meta_path}" \
     "${health_env_meta_path}" \
     "${es_contract_result_path}" \
-    "${es_contract_error_path}" >"${es_contract_meta_path}" || overall_ok=false
-
-  if [[ "$(remote_alpha_es_config_tls_prep_json_field "${es_health_meta_path}" "status" 2>/dev/null || true)" != "pass" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_es_config_tls_prep_json_field "${es_contract_meta_path}" "status" 2>/dev/null || true)" != "pass" ]]; then
-    overall_ok=false
-  fi
+    "${es_contract_error_path}" >"${es_contract_meta_path}" || true
 
   remote_alpha_es_config_tls_prep_ownership_meta "${runtime_meta_path}" >"${ownership_meta_path}"
-  if [[ "$(remote_alpha_es_config_tls_prep_json_field "${ownership_meta_path}" "status" 2>/dev/null || true)" != "pass" ]]; then
-    overall_ok=false
-  fi
 
   ds_not_in_docker_group="$(remote_alpha_es_config_tls_prep_ds_not_in_docker_group)"
   passwordless_sudo_for_ds="$(remote_alpha_es_config_tls_prep_passwordless_sudo_for_ds)"
@@ -2289,14 +2245,16 @@ remote_alpha_es_config_tls_prep_main() {
     "${REMOTE_ALPHA_SERVICE_UNIT_PATH}" \
     "${pre_es_meta_path}" \
     "${backup_meta_path}" \
-    "${remote_alpha_es_config_tls_prep_backup_root_dir}" || return 1
+    "${remote_alpha_es_config_tls_prep_backup_root_dir}" \
+    "${restart_result}" || return 1
 
   chmod 0644 "${REMOTE_ALPHA_SUMMARY_PATH}" 2>/dev/null || true
 
   # On stdout after failed checks too: the wrapper that starts this over SSH
   # fetches the summary only when this run says that it wrote it.
   printf '%s\n' "${REMOTE_ALPHA_SUMMARY_PATH}"
-  if [[ "${overall_ok}" != "true" ]]; then
+  # The summary holds the one verdict on this run, so the exit status follows it.
+  if [[ "$(remote_alpha_es_config_tls_prep_json_field "${REMOTE_ALPHA_SUMMARY_PATH}" "result.ok" 2>/dev/null || true)" != "true" ]]; then
     echo "remote alpha ES config/TLS prep finished with validation failures; see ${REMOTE_ALPHA_SUMMARY_PATH}" >&2
     return 1
   fi

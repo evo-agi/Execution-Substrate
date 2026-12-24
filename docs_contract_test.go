@@ -12662,20 +12662,30 @@ func TestRemoteSupportedHostAlphaHardeningHelpersStopAndReadBackIsDocumented(t *
 	remote := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
 	const heading = "### How The Hardening Helpers Stop And What They Record"
 	assertContainsAll(t, heading, compactDocSection(t, remote, heading, "### Landed ARS De-root Step"),
-		"the AGS, ARS and EGS hardening helpers stop at the first step that fails",
+		"the AGS, ARS and EGS hardening helpers and the [ES config/TLS preparation](#remote-es-configtls-ownership-prep-slice) stop at the first step that fails",
 		"exits with status 1, before it restarts the service and without writing a summary",
+		"An apply of the ES preparation also removes the summary of an earlier run when it starts",
 		"`ownership_model` holds what was read, never what the helper meant to set",
-		"A file that could not be read has an empty owner and mode there",
-		"`validation.ownership` (ARS: `validation.state_ownership`) compares each file with the owner and mode that it must have. When one differs, the helper exits with status 1.",
+		"has an empty owner and mode there",
+		"`validation.ownership` (ARS: `validation.state_ownership`) compares each file with the owner and mode that it must have.",
+		"`result.ok` is `true`, and `result.status` is not `fail`, only when every check passed, the restart of the service included. A helper whose `result.ok` is `false` exits with status 1. The ES preparation names each failed check in `plan.blockers`.",
+		"something else than the JSON object that the probe expects. That is a failed check like any other",
 	)
 	const seal = "### Landed AGS Seal Step"
 	assertContainsAll(t, seal, compactDocSection(t, remote, seal, "### How Root Writes A Service's Config And TLS Files"), "`validation.ownership`")
+	if got := strings.Count(remote, "- `not_claimed.new_remote_happy_path_proof`\n- `result.status`\n- `result.ok`\n"); got != 3 {
+		t.Errorf("remote_supported_host_alpha.md lists the result of a hardening summary %d times, want once each for AGS, ARS and EGS", got)
+	}
 
 	configuration := mustRead(t, ".docs/system_overview/configuration.md")
-	const link = "ownership model as\n[read back from the files](remote_supported_host_alpha.md#how-the-hardening-helpers-stop-and-what-they-record)"
-	if got := strings.Count(configuration, link); got != 3 {
-		t.Errorf("configuration.md says %d times that a hardening summary holds what was read back, want once each for AGS, ARS and EGS", got)
+	const link = "[read back from the files](remote_supported_host_alpha.md#how-the-hardening-helpers-stop-and-what-they-record)"
+	if got := strings.Count(configuration, link); got != 4 {
+		t.Errorf("configuration.md says %d times that a summary holds what was read back, want once each for AGS, ARS, EGS and the ES preparation", got)
 	}
+	assertContainsAll(t, "configuration.md", compactText(configuration),
+		"After an apply, `plan.blockers` must name each check that failed, a failed restart of `es.service` included.",
+		"`result.ok` must be `true` only when `plan.blockers` is empty, and the helper exits with status 1 when it is `false`.",
+	)
 }
 
 func TestRemoteSupportedHostAlphaARSServiceHardeningSliceIsDocumented(t *testing.T) {

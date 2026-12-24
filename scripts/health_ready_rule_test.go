@@ -678,6 +678,8 @@ var healthProbeStatusCases = []healthProbeStatusCase{
 	{name: "200 with an answer that is not JSON", status: "200", setBody: true, body: "ok", wantStatus: "fail"},
 	{name: "200 with a JSON list", status: "200", setBody: true, body: `[{"status":"healthy","ready":true}]`, wantStatus: "fail"},
 	{name: "200 with ready as a string", status: "200", setBody: true, body: `{"status":"healthy","ready":"true"}`, wantStatus: "fail"},
+	{name: "200 with a ready answer whose dependencies are a list", status: "200", setBody: true, body: `{"status":"healthy","ready":true,"additional_properties":{"dependencies":["storage"]}}`, wantStatus: "pass"},
+	{name: "200 with a ready answer whose additional_properties are text", status: "200", setBody: true, body: `{"status":"healthy","ready":true,"additional_properties":"none"}`, wantStatus: "pass"},
 	{name: "200 without a status", status: "200", omitStatus: true, wantStatus: "fail", wantError: "status missing"},
 	{name: "200 with a ready answer that is not valid UTF-8", status: "200", setBody: true, body: "{\"status\":\"healthy\",\"ready\":true,\"service\":\"exec" + string([]byte{0xff}) + "\"}", wantStatus: "fail", wantError: "not valid UTF-8"},
 	{name: "200 with a ready answer cut off by curl", status: "200", cutOff: true, wantStatus: "fail", wantError: "curl: (18)"},

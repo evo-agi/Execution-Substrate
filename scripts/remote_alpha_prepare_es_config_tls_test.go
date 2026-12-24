@@ -544,7 +544,7 @@ remote_alpha_es_config_tls_prep_config_rewrite_scope_meta() {
 }
 `+call)
 	if summaryIsFolder {
-		if err == nil || !strings.Contains(string(output), "Is a directory") || strings.Contains(string(output), "stdout: "+summaryPath) {
+		if err == nil || !strings.Contains(strings.ToLower(string(output)), "is a directory") || strings.Contains(string(output), "stdout: "+summaryPath) {
 			t.Fatalf("the tool returned %v with a folder at its summary's path, want a failure that says so and names no summary:\n%s", err, output)
 		}
 		return

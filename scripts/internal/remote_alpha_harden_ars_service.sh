@@ -1137,7 +1137,10 @@ except ValueError:
     payload = None
 if not isinstance(payload, dict):
     payload = {}
-dependencies = ((payload.get("additional_properties") or {}).get("dependencies") or {})
+dependencies = payload.get("additional_properties")
+dependencies = dependencies.get("dependencies") if isinstance(dependencies, dict) else None
+if not isinstance(dependencies, dict):
+    dependencies = {}
 dependency_field = sys.argv[4].strip()
 result = {
     "status": "pass" if payload.get("ready") is True and payload.get("status") == "healthy" else "fail",
@@ -1243,7 +1246,16 @@ import json
 import pathlib
 import sys
 
-payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+# An answer of another form fails this check, and must not end the program: the
+# summary has to say what failed.
+try:
+    payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+except ValueError:
+    payload = None
+error = ""
+if not isinstance(payload, dict):
+    payload = {}
+    error = "the answer is not a JSON object"
 published = payload.get("published") is True
 status = "pass" if published else "fail"
 print(json.dumps({
@@ -1251,6 +1263,7 @@ print(json.dumps({
     "url": sys.argv[1],
     "published": published,
     "artifact_digest": payload.get("artifact_digest", ""),
+    **({"error": error} if error else {}),
 }, sort_keys=True))
 PY
     return 0
@@ -1344,6 +1357,7 @@ remote_alpha_ars_hardening_write_summary() {
   local state_ownership_meta_path=${10}
   local ds_not_in_docker_group=${11}
   local passwordless_sudo_for_ds=${12}
+  local overall_ok=${13}
 
   python3 -I - "${summary_path}" \
     "${runtime_meta_path}" \
@@ -1360,7 +1374,8 @@ remote_alpha_ars_hardening_write_summary() {
     "${REMOTE_ALPHA_SERVICE_USER}" \
     "${REMOTE_ALPHA_SERVICE_GROUP}" \
     "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" \
-    "${remote_alpha_ars_hardening_summary_schema_version}" <<'PY'
+    "${remote_alpha_ars_hardening_summary_schema_version}" \
+    "${overall_ok}" <<'PY'
 import json
 import pathlib
 import sys
@@ -1382,6 +1397,7 @@ service_user = sys.argv[13]
 service_group = sys.argv[14]
 dropin_path = sys.argv[15]
 schema_version = sys.argv[16]
+overall_ok = sys.argv[17] == "true"
 
 # What the files have, and not what this helper set, in the order of the
 # ownership check.
@@ -1474,6 +1490,10 @@ summary = {
         "es_public_contract_changes": "not_claimed",
         "spire_selector_model_changes": "not_claimed",
         "new_remote_happy_path_proof": "not_claimed",
+    },
+    "result": {
+        "status": "pass" if overall_ok else "fail",
+        "ok": overall_ok,
     },
 }
 
@@ -1689,7 +1709,8 @@ remote_alpha_ars_hardening_main() {
     "${tmpdir}/ags-publish-meta.json" \
     "${state_ownership_meta_path}" \
     "${ds_not_in_docker_group}" \
-    "${passwordless_sudo_for_ds}"
+    "${passwordless_sudo_for_ds}" \
+    "${overall_ok}"
 
   chmod 0644 "${REMOTE_ALPHA_SUMMARY_PATH}" 2>/dev/null || true
 

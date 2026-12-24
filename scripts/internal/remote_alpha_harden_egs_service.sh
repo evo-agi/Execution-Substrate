@@ -1203,7 +1203,10 @@ except ValueError:
     payload = None
 if not isinstance(payload, dict):
     payload = {}
-dependencies = ((payload.get("additional_properties") or {}).get("dependencies") or {})
+dependencies = payload.get("additional_properties")
+dependencies = dependencies.get("dependencies") if isinstance(dependencies, dict) else None
+if not isinstance(dependencies, dict):
+    dependencies = {}
 dependency_field = sys.argv[3].strip()
 result = {
     "status": "pass" if payload.get("ready") is True and payload.get("status") == "healthy" else "fail",
@@ -1309,7 +1312,16 @@ import json
 import pathlib
 import sys
 
-payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+# An answer of another form fails this check, and must not end the program: the
+# summary has to say what failed.
+try:
+    payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+except ValueError:
+    payload = None
+error = ""
+if not isinstance(payload, dict):
+    payload = {}
+    error = "the answer is not a JSON object"
 published = payload.get("published") is True
 status = "pass" if published else "fail"
 print(json.dumps({
@@ -1317,6 +1329,7 @@ print(json.dumps({
     "url": sys.argv[1],
     "published": published,
     "artifact_digest": payload.get("artifact_digest", ""),
+    **({"error": error} if error else {}),
 }, sort_keys=True))
 PY
     return 0
@@ -1372,9 +1385,20 @@ import json
 import pathlib
 import sys
 
-payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
-governed = payload.get("governed_execution") or {}
+# An answer of another form fails this check, and must not end the program: the
+# summary has to say what failed.
+try:
+    payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+except ValueError:
+    payload = None
 status = "pass"
+error = ""
+if not isinstance(payload, dict):
+    payload = {}
+    error = "the answer is not a JSON object"
+governed = payload.get("governed_execution")
+if not isinstance(governed, dict):
+    governed = {}
 if payload.get("schema_version") != "execution-substrate.producer-contract/v1":
     status = "fail"
 if payload.get("service") != "execution":
@@ -1390,6 +1414,7 @@ print(json.dumps({
     "service": payload.get("service", ""),
     "governed_execution_contract": governed.get("contract", ""),
     "governed_execution_enabled": governed.get("enabled"),
+    **({"error": error} if error else {}),
 }, sort_keys=True))
 PY
   return 0
@@ -1466,6 +1491,7 @@ remote_alpha_egs_hardening_write_summary() {
   local service_account_meta_path=${13}
   local ds_not_in_docker_group=${14}
   local passwordless_sudo_for_ds=${15}
+  local overall_ok=${16}
 
   python3 -I - "${summary_path}" \
     "${runtime_meta_path}" \
@@ -1485,7 +1511,8 @@ remote_alpha_egs_hardening_write_summary() {
     "${REMOTE_ALPHA_SERVICE_USER}" \
     "${REMOTE_ALPHA_SERVICE_GROUP}" \
     "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" \
-    "${remote_alpha_egs_hardening_summary_schema_version}" <<'PY'
+    "${remote_alpha_egs_hardening_summary_schema_version}" \
+    "${overall_ok}" <<'PY'
 import ipaddress
 import json
 import pathlib
@@ -1512,6 +1539,7 @@ service_user = sys.argv[16]
 service_group = sys.argv[17]
 dropin_path = sys.argv[18]
 schema_version = sys.argv[19]
+overall_ok = sys.argv[20] == "true"
 
 
 def url_host(url: str) -> str:
@@ -1693,6 +1721,10 @@ summary = {
         "es_public_contract_changes": "not_claimed",
         "spire_selector_model_changes": "not_claimed",
         "new_remote_happy_path_proof": "not_claimed",
+    },
+    "result": {
+        "status": "pass" if overall_ok else "fail",
+        "ok": overall_ok,
     },
 }
 
@@ -1949,7 +1981,8 @@ remote_alpha_egs_hardening_main() {
     "${ownership_meta_path}" \
     "${service_account_meta_path}" \
     "${ds_not_in_docker_group}" \
-    "${passwordless_sudo_for_ds}"
+    "${passwordless_sudo_for_ds}" \
+    "${overall_ok}"
 
   chmod 0644 "${REMOTE_ALPHA_SUMMARY_PATH}" 2>/dev/null || true
 

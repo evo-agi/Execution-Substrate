@@ -12,10 +12,11 @@ import (
 	"testing"
 )
 
-// The three service hardening tools call their steps as "step || return 1".
-// Bash then ignores a failing command inside the step, unless the command has
-// its own "|| return 1". These tests run each whole tool, let one command
-// after the other fail, and compare what the tool did with the list below.
+// The AGS, ARS and EGS hardening and the ES config/TLS preparation ("es"
+// below) call their steps as "step || return 1". Bash then ignores a failing
+// command inside the step, unless the command has its own "|| return 1". These
+// tests run each whole tool, let one command after the other fail, and compare
+// what the tool did with the list below.
 
 // hardeningToolSteps holds, in order, every command in the functions named in
 // hardeningToolFunctions, and what main then does with systemd. DIR is the
@@ -63,14 +64,14 @@ var hardeningToolSteps = map[string][]string{
 		"prepare_tls_material: write DIR/ars-tls/ars-server-cert.pem",
 		"prepare_tls_material: write DIR/ars-tls/ars-server-key.pem",
 		"prepare_tls_material: write DIR/ars-tls/runtime-ca.pem",
-		"rewrite_config: python3",
+		"rewrite_config: python3 ars.json",
 		"rewrite_config: write DIR/ars.json",
 		"apply_state_permissions: read storage.state_root_dir",
 		"apply_state_permissions: read storage.root_dir",
 		"apply_state_permissions: read storage.index_file",
 		"apply_state_permissions: id -u ars",
 		"apply_state_permissions: getent group ars",
-		"apply_state_permissions: python3",
+		"apply_state_permissions: python3 state",
 		"write_dropin: mkdir -p DIR/ars.service.d",
 		"write_dropin: cat",
 		"write_dropin: chmod 0644 DIR/ars.service.d/10-account.conf",
@@ -89,7 +90,7 @@ var hardeningToolSteps = map[string][]string{
 		"prepare_tls_material: write DIR/egs-tls/egs-server-cert.pem",
 		"prepare_tls_material: write DIR/egs-tls/egs-server-key.pem",
 		"prepare_tls_material: write DIR/egs-tls/runtime-ca.pem",
-		"rewrite_config: python3",
+		"rewrite_config: python3 egs.json",
 		"rewrite_config: write DIR/egs.json",
 		"write_dropin: mkdir -p DIR/egs.service.d",
 		"write_dropin: cat",
@@ -97,6 +98,38 @@ var hardeningToolSteps = map[string][]string{
 		"main: systemctl daemon-reload",
 		"main: systemctl enable egs.service",
 		"main: systemctl restart egs.service",
+	},
+	"es": {
+		"create_backup_snapshot: read the time",
+		"create_backup_snapshot: python3 backup-root",
+		"create_backup_snapshot: copy es.json",
+		"create_backup_snapshot: python3 backup.json",
+		"create_backup_snapshot: sync",
+		"ensure_user: mktemp",
+		"prepare_tls_material: read tls.cert_file",
+		"prepare_tls_material: read tls.key_file",
+		"prepare_tls_material: read tls.client_ca_file",
+		"prepare_tls_material: read artifact_registry.client_cert_file",
+		"prepare_tls_material: read artifact_registry.client_key_file",
+		"prepare_tls_material: read artifact_registry.root_ca_file",
+		"prepare_tls_material: read execution_governance.client_cert_file",
+		"prepare_tls_material: read execution_governance.client_key_file",
+		"prepare_tls_material: read execution_governance.root_ca_file",
+		"prepare_tls_material: mkdir -p -- DIR/es-tls",
+		"prepare_tls_material: chown root:es DIR/es-tls",
+		"prepare_tls_material: chmod 0710 DIR/es-tls",
+		"prepare_tls_material: write DIR/es-tls/es-server-cert.pem",
+		"prepare_tls_material: write DIR/es-tls/es-server-key.pem",
+		"prepare_tls_material: write DIR/es-tls/server-client-ca.pem",
+		"prepare_tls_material: write DIR/es-tls/artifact-registry-client-cert.pem",
+		"prepare_tls_material: write DIR/es-tls/artifact-registry-client-key.pem",
+		"prepare_tls_material: write DIR/es-tls/artifact-registry-root-ca.pem",
+		"prepare_tls_material: write DIR/es-tls/execution-governance-client-cert.pem",
+		"prepare_tls_material: write DIR/es-tls/execution-governance-client-key.pem",
+		"prepare_tls_material: write DIR/es-tls/execution-governance-root-ca.pem",
+		"rewrite_config: python3 es.json",
+		"rewrite_config: write DIR/es.json",
+		"main: systemctl restart es.service",
 	},
 }
 
@@ -106,6 +139,7 @@ var hardeningToolFunctions = map[string][]string{
 	"ags": {"apply_permissions", "write_dropin"},
 	"ars": {"prepare_tls_material", "rewrite_config", "apply_state_permissions", "write_dropin"},
 	"egs": {"ensure_user", "prepare_tls_material", "rewrite_config", "write_dropin"},
+	"es":  {"create_backup_snapshot", "ensure_user", "prepare_tls_material", "rewrite_config"},
 }
 
 // hardeningToolStandIns are shell functions, so that they see which function
@@ -115,6 +149,7 @@ var hardeningToolFunctions = map[string][]string{
 const hardeningToolStandIns = `
 hardening_test_step() {
   local caller="${1#remote_alpha_*_hardening_}"
+  caller="${caller#remote_alpha_es_config_tls_prep_}"
   shift
   case " ${HARDENING_TEST_FUNCTIONS} " in
     *" ${caller} "*) ;;
@@ -127,9 +162,12 @@ hardening_test_step() {
   fi
 }
 python3() {
-  local caller="${FUNCNAME[1]}" step="python3"
+  local caller="${FUNCNAME[1]}" step="python3 ${3:-}"
+  step="python3 ${step##*/}"
   case "${caller}" in
     *_json_field) caller="${FUNCNAME[2]}"; step="read $4" ;;
+    *_backup_timestamp) caller="${FUNCNAME[2]}"; step="read the time" ;;
+    *_render_rewritten_config) caller="${FUNCNAME[2]}" ;;
     remote_alpha_write_service_file) caller="${FUNCNAME[2]}"; step="write $3" ;;
   esac
   # ensure_user takes a failed read for an account that is not narrow enough.
@@ -181,6 +219,10 @@ getent() {
 stat() {
   command python3 -I "${HARDENING_TEST_OWNERS}.py" "${HARDENING_TEST_OWNERS}" stat "$@"
 }
+sync() {
+  hardening_test_step "${FUNCNAME[1]}" sync || return 1
+  command sync "$@"
+}
 systemctl() {
   case "$1" in
     daemon-reload|enable|restart)
@@ -190,7 +232,33 @@ systemctl() {
   if [[ "$1" == "restart" ]]; then
     eval "${HARDENING_TEST_AT_RESTART:-}"
   fi
+  if [[ "main: systemctl $*" == "${HARDENING_TEST_FAIL:-}" ]]; then
+    return 1
+  fi
+  # What the restart changes about the service, as a sed program.
+  if [[ "$1 ${2:-}" == "show ${REMOTE_ALPHA_SERVICE_NAME}.service" ]]; then
+    command systemctl "$@" | sed -e "${HARDENING_TEST_UNIT_CHANGE:-}"
+    return
+  fi
   command systemctl "$@"
+}
+curl() {
+  # The address comes last.
+  if [[ -n "${HARDENING_TEST_ANSWER_AT:-}" && "${!#}" == *"${HARDENING_TEST_ANSWER_AT}" ]]; then
+    printf '%b' "${HARDENING_TEST_ANSWER}"
+    return 0
+  fi
+  command curl "$@"
+}
+`
+
+// esPreparationCopyStandIn makes the copy of es.json a step: the function runs
+// python3 with exec, which passes over the stand-in above.
+const esPreparationCopyStandIn = `
+eval "original_$(declare -f remote_alpha_es_config_tls_prep_capture_config_copy)"
+remote_alpha_es_config_tls_prep_capture_config_copy() {
+  hardening_test_step "${FUNCNAME[1]}" copy "${1##*/}" || return 1
+  original_remote_alpha_es_config_tls_prep_capture_config_copy "$@"
 }
 `
 
@@ -238,11 +306,20 @@ type hardeningToolFile struct {
 }
 
 type hardeningToolHost struct {
-	service, dir, body     string
+	service, dir, body string
+	// prefix begins the name of each function of the tool.
+	prefix                 string
 	dropIn, summary, steps string
 	// files are the entries the ownership check covers, in its order.
 	files []hardeningToolFile
 	env   []string
+}
+
+func hardeningToolPrefix(service string) string {
+	if service == "es" {
+		return "remote_alpha_es_config_tls_prep_"
+	}
+	return "remote_alpha_" + service + "_hardening_"
 }
 
 func newHardeningToolHost(t *testing.T, service string) *hardeningToolHost {
@@ -284,6 +361,7 @@ func newHardeningToolHost(t *testing.T, service string) *hardeningToolHost {
 
 	host := &hardeningToolHost{
 		service: service,
+		prefix:  hardeningToolPrefix(service),
 		dir:     dir,
 		dropIn:  at(service+".service.d", "10-account.conf"),
 		summary: at("summary.json"),
@@ -349,11 +427,36 @@ func newHardeningToolHost(t *testing.T, service string) *hardeningToolHost {
 			"egs", fmt.Sprintf("egs:x:%d:", os.Getgid()),
 			[]string{fmt.Sprintf("egs:x:993:%d::/nonexistent:/usr/sbin/nologin", os.Getgid())}, nil)
 		slice = egsHardeningExpectedSliceShell(binary, config, healthcheck, unit, dropInDir, host.dropIn, at("tls"), tlsDir, agsConfig, esConfig)
+	case "es":
+		clientCert := write("client certificate\n", 0o600, "tls", "es-client-cert.pem")
+		clientKey := write("client key\n", 0o600, "tls", "es-client-key.pem")
+		dependency := func(url string) string {
+			return fmt.Sprintf(`{"base_url": %q, "client_cert_file": %q, "client_key_file": %q, "root_ca_file": %q}`, url, clientCert, clientKey, clientCA)
+		}
+		write(fmt.Sprintf(`{"http": {"bind_address": "10.0.0.10", "port": 8445}, %s, "dependencies": {"artifact_registry": %s, "execution_governance": %s},
+"execution": {"staging_root_dir": "/var/lib/execution-substrate/es-staging", "results_root_dir": "/var/lib/execution-substrate/es-results"}}`,
+			serverTLS, dependency("https://127.0.0.1:8442"), dependency("https://127.0.0.1:8443")), 0o600, "es.json")
+		host.files = host.files[:4]
+		for _, name := range []string{
+			"server-client-ca.pem",
+			"artifact-registry-client-cert.pem", "artifact-registry-client-key.pem", "artifact-registry-root-ca.pem",
+			"execution-governance-client-cert.pem", "execution-governance-client-key.pem", "execution-governance-root-ca.pem",
+		} {
+			host.files = append(host.files, hardeningToolFile{"tls_files", filepath.Join(tlsDir, name), group, "0640"})
+		}
+		// The summary of an earlier run.
+		write(`{"result": {"status": "pass", "ok": true}}`, 0o644, "summary.json")
+		setupFakeESConfigTLSPrepCommands(t, bin, unit, config, binary, agsBinary, agsConfig, at("fake-ars"), at("ars.json"), at("fake-egs"), at("egs.json"), "es", "ds adm", nil)
+		// This one only writes down that it was called.
+		if err := os.Remove(filepath.Join(bin, "chmod")); err != nil {
+			t.Fatal(err)
+		}
+		slice = esConfigTLSPrepExpectedSliceShell(binary, config, healthcheck, unit, tlsDir)
 	default:
 		t.Fatalf("no hardening tool for %q", service)
 	}
 
-	// ARS and EGS set these owners from Python, by number and through a
+	// ARS, EGS and ES set these owners from Python, by number and through a
 	// descriptor, so the list gets them here. All other owners come from the
 	// chown stand-in.
 	realDir, err := filepath.EvalSymlinks(dir)
@@ -371,13 +474,18 @@ func newHardeningToolHost(t *testing.T, service string) *hardeningToolHost {
 	owners := write(listed.String(), 0o600, "owners")
 	write(hardeningToolOwners, 0o600, "owners.py")
 
-	host.body = slice + hardeningToolStandIns + "remote_alpha_" + service + "_hardening_main\n"
+	host.body = slice + hardeningToolStandIns
+	if service == "es" {
+		host.body += esPreparationCopyStandIn
+	}
+	host.body += host.prefix + "main\n"
 	host.env = envWithPath(bin,
 		"REMOTE_ALPHA_SUMMARY_PATH="+host.summary,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
 		"HARDENING_TEST_FUNCTIONS="+strings.Join(hardeningToolFunctions[service], " "),
 		"HARDENING_TEST_STEPS="+host.steps,
 		"HARDENING_TEST_OWNERS="+owners,
+		"REMOTE_ALPHA_TEST_BACKUP_ROOT="+at("backup-root"),
 	)
 	return host
 }
@@ -388,6 +496,7 @@ func (host *hardeningToolHost) run(t *testing.T, extraEnv ...string) (string, er
 		"ags": runSourcedAGSHardeningHelper,
 		"ars": runSourcedARSHardeningHelper,
 		"egs": runSourcedEGSHardeningHelper,
+		"es":  runSourcedESConfigTLSPrepHelper,
 	}
 	output, err := runners[host.service](t, append(slices.Clone(host.env), extraEnv...), host.body)
 	return string(output), err
@@ -419,6 +528,40 @@ func (host *hardeningToolHost) requireStopped(t *testing.T, output string, err e
 	}
 }
 
+// requireFailedChecks checks that the tool did all its steps, failed, and says
+// so in its summary. The ES preparation also has to name each of the blockers.
+func (host *hardeningToolHost) requireFailedChecks(t *testing.T, output string, err error, blockers ...any) {
+	t.Helper()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Errorf("the tool ended with %v, want exit status 1; output:\n%s", err, output)
+	}
+	assertContainsAll(t, "output", output, " finished with validation failures; see "+host.summary)
+	if done := host.stepsDone(t); !slices.Equal(done, hardeningToolSteps[host.service]) {
+		t.Errorf("the tool did:\n%s\nwant all of its steps", strings.Join(done, "\n"))
+	}
+	host.requireResult(t, false, blockers...)
+}
+
+// requireResult checks the verdict in the summary.
+func (host *hardeningToolHost) requireResult(t *testing.T, ok bool, blockers ...any) {
+	t.Helper()
+	want := map[string]any{"status": "fail", "ok": ok}
+	if ok {
+		want["status"] = "pass"
+	}
+	summary := readJSONFile(t, host.summary)
+	if host.service == "es" {
+		want["non_mutating"] = false
+		if got := nestedMap(t, summary, "plan")["blockers"].([]any); !slices.Equal(got, blockers) {
+			t.Errorf("the summary names the blockers %q, want %q", got, blockers)
+		}
+	}
+	if got := nestedMap(t, summary, "result"); !maps.Equal(got, want) {
+		t.Errorf("the summary's result is %v, want %v", got, want)
+	}
+}
+
 // ownershipModel returns the files, folders and drop-in in the summary's
 // ownership_model, one line each.
 func (host *hardeningToolHost) ownershipModel(t *testing.T) []string {
@@ -439,6 +582,9 @@ func (host *hardeningToolHost) ownershipModel(t *testing.T) []string {
 			lines = append(lines, fmt.Sprintf("%s %v owner=%v mode=%v", entry, fields["path"], fields["owner"], fields["mode"]))
 		}
 	}
+	if host.service == "es" {
+		return lines
+	}
 	dropIn := nestedMap(t, model, "systemd_dropin")
 	return append(lines, fmt.Sprintf("systemd_dropin %v user=%v group=%v umask=%v", dropIn["path"], dropIn["user"], dropIn["group"], dropIn["umask"]))
 }
@@ -450,7 +596,10 @@ func (host *hardeningToolHost) wantOwnershipModel(files []hardeningToolFile) []s
 	for _, file := range files {
 		lines = append(lines, fmt.Sprintf("%s %v owner=%v mode=%v", file.entry, file.path, file.owner, file.mode))
 	}
-	if host.service == "ags" {
+	switch host.service {
+	case "es":
+		return lines
+	case "ags":
 		return append(lines, fmt.Sprintf("systemd_dropin %s user=ags group=ags umask=<nil>", host.dropIn))
 	}
 	return append(lines, fmt.Sprintf("systemd_dropin %s user=%s group=%s umask=0027", host.dropIn, host.service, host.service))
@@ -483,6 +632,9 @@ func (host *hardeningToolHost) requireOwnershipCheck(t *testing.T, files []harde
 		if has != should {
 			want["status"], status = "fail", "fail"
 		}
+		if host.service == "es" {
+			want["change_required"] = has != should
+		}
 		if !maps.Equal(item, want) {
 			t.Errorf("validation.%s item %d is %v, want %v", name, index, item, want)
 		}
@@ -492,10 +644,10 @@ func (host *hardeningToolHost) requireOwnershipCheck(t *testing.T, files []harde
 	}
 }
 
-// forEachHardeningTool runs a test once for each of the three tools.
+// forEachHardeningTool runs a test once for each of the four tools.
 func forEachHardeningTool(t *testing.T, test func(t *testing.T, service string)) {
 	t.Helper()
-	for _, service := range []string{"ags", "ars", "egs"} {
+	for _, service := range []string{"ags", "ars", "egs", "es"} {
 		t.Run(service, func(t *testing.T) {
 			t.Parallel()
 			test(t, service)
@@ -518,6 +670,7 @@ func TestRemoteAlphaHardeningToolStepsAndSummary(t *testing.T) {
 			t.Errorf("the summary says:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 		}
 		host.requireOwnershipCheck(t, host.files)
+		host.requireResult(t, true)
 	})
 }
 
@@ -526,7 +679,7 @@ func TestRemoteAlphaHardeningToolStopsAtAFailedStep(t *testing.T) {
 	forEachHardeningTool(t, func(t *testing.T, service string) {
 		for index, step := range hardeningToolSteps[service] {
 			function, command, _ := strings.Cut(step, ": ")
-			if function == "main" {
+			if function == "main" && command != "systemctl daemon-reload" {
 				continue
 			}
 			t.Run(step, func(t *testing.T) {
@@ -535,6 +688,9 @@ func TestRemoteAlphaHardeningToolStopsAtAFailedStep(t *testing.T) {
 				inHost := strings.NewReplacer("DIR", host.dir)
 				output, err := host.run(t, "HARDENING_TEST_FAIL="+inHost.Replace(step))
 				host.requireStopped(t, output, err, hardeningToolSteps[service][:index+1])
+				if function == "main" {
+					return
+				}
 				want := []string{"refused by the test: " + inHost.Replace(command)}
 				if function == "apply_permissions" {
 					want = append(want, "cannot set the owner and mode of every AGS config and TLS file; ags.service was not restarted")
@@ -543,6 +699,9 @@ func TestRemoteAlphaHardeningToolStopsAtAFailedStep(t *testing.T) {
 			})
 		}
 
+		if service == "es" {
+			return
+		}
 		t.Run("the drop-in cannot be opened", func(t *testing.T) {
 			t.Parallel()
 			host := newHardeningToolHost(t, service)
@@ -570,11 +729,7 @@ func TestRemoteAlphaHardeningSummaryShowsWhatTheFilesHave(t *testing.T) {
 				host := newHardeningToolHost(t, service)
 				files := slices.Clone(host.files)
 				output, err := host.run(t, "HARDENING_TEST_AT_RESTART="+change(files))
-				var exit *exec.ExitError
-				if !errors.As(err, &exit) || exit.ExitCode() != 1 {
-					t.Errorf("the tool ended with %v, want exit status 1; output:\n%s", err, output)
-				}
-				assertContainsAll(t, "output", output, "hardening finished with validation failures; see "+host.summary)
+				host.requireFailedChecks(t, output, err, "applied ES config/TLS ownership does not match the required root:es ownership model")
 				if got, want := host.ownershipModel(t), host.wantOwnershipModel(files); !slices.Equal(got, want) {
 					t.Errorf("the summary says:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 				}
@@ -593,7 +748,7 @@ func TestRemoteAlphaHardeningSummaryShowsWhatTheFilesHave(t *testing.T) {
 			var shell strings.Builder
 			for index := range files {
 				shell.WriteString(setOwner(&files[index], fmt.Sprintf("user%d:group%d", index, index)))
-				shell.WriteString(setMode(&files[index], fmt.Sprintf("071%d", index)))
+				shell.WriteString(setMode(&files[index], fmt.Sprintf("07%02o", 8+index)))
 			}
 			return shell.String()
 		})
@@ -609,6 +764,9 @@ func TestRemoteAlphaHardeningSummaryShowsWhatTheFilesHave(t *testing.T) {
 			return fmt.Sprintf("rm %q", last.path)
 		})
 
+		if service == "es" {
+			return
+		}
 		t.Run("the drop-in has other settings", func(t *testing.T) {
 			t.Parallel()
 			host := newHardeningToolHost(t, service)
@@ -660,31 +818,209 @@ func TestRemoteAlphaHardeningNamesAMissingSetting(t *testing.T) {
 		if err := os.WriteFile(settings, []byte(`{"tls": {}}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		host.body = fmt.Sprintf("remote_alpha_%s_hardening_json_field %q tls.key_file\n", service, settings)
+		host.body = fmt.Sprintf("%sjson_field %q tls.key_file\n", host.prefix, settings)
 		output, err := host.run(t)
-		want := fmt.Sprintf("remote alpha %s hardening: %s has no tls.key_file\n", strings.ToUpper(service), settings)
+		tool := strings.ToUpper(service) + " hardening"
+		if service == "es" {
+			tool = "ES config/TLS prep"
+		}
+		want := fmt.Sprintf("remote alpha %s: %s has no tls.key_file\n", tool, settings)
 		if err == nil || output != want {
 			t.Errorf("a missing setting ended with %v and printed %q, want a failure and %q", err, output, want)
 		}
 	})
 }
 
-// TestRemoteAlphaOwnershipProgramCopiesMatch keeps the program that compares
-// owners and modes identical in the three tools. Each tool is staged alone, so
-// each carries its own copy.
-func TestRemoteAlphaOwnershipProgramCopiesMatch(t *testing.T) {
+// A run whose checks failed must not leave a summary that reads as a pass:
+// other tools take the summary for the record of that run.
+func TestRemoteAlphaHardeningSummarySaysThatTheChecksFailed(t *testing.T) {
 	t.Parallel()
-	program := func(service, function string) string {
-		script := mustRead(t, filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_harden_"+service+"_service.sh"))
-		body := docSection(t, script, "\nremote_alpha_"+service+"_hardening_"+function+"() {\n", "\nPY\n}\n")
-		_, source, found := strings.Cut(body, " <<'PY'\n")
-		if !found || !strings.Contains(source, "actual_owner == expected_owner and actual_mode == expected_mode") {
-			t.Fatalf("%s has no ownership program in %s", service, function)
+	forEachHardeningTool(t, func(t *testing.T, service string) {
+		check := func(name, blocker string, env ...string) {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, service)
+				output, err := host.run(t, env...)
+				host.requireFailedChecks(t, output, err, blocker)
+			})
 		}
-		return source
+		check("the restart fails", "es.service could not be restarted", "HARDENING_TEST_FAIL=main: systemctl restart "+service+".service")
+		if service != "es" {
+			check("the service cannot be enabled", "", "HARDENING_TEST_FAIL=main: systemctl enable "+service+".service")
+		}
+		check("the service is not active", "es.service is not active",
+			"HARDENING_TEST_AT_RESTART=HARDENING_TEST_UNIT_CHANGE='s/^ActiveState=.*/ActiveState=failed/'")
+		for _, field := range []string{"User", "Group"} {
+			check("the service has another "+strings.ToLower(field), "es.service does not resolve to root(default) after its restart",
+				fmt.Sprintf("HARDENING_TEST_AT_RESTART=HARDENING_TEST_UNIT_CHANGE='s/^%[1]s=.*/%[1]s=other/'", field))
+		}
+		for _, probe := range hardeningToolProbes[service] {
+			t.Run("the answer is not JSON/"+probe.check, func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, service)
+				output, err := host.run(t, "HARDENING_TEST_ANSWER_AT="+probe.address, "HARDENING_TEST_ANSWER=ok")
+				host.requireFailedChecks(t, output, err, "current ES producer-contract probe did not pass")
+				got := nestedMap(t, nestedMap(t, readJSONFile(t, host.summary), "validation"), probe.check)
+				if got["status"] != "fail" || got["error"] != "the answer is not a JSON object" {
+					t.Errorf("validation.%s is %v, want a failure that says that the answer is not a JSON object", probe.check, got)
+				}
+			})
+		}
+
+		t.Run("the summary cannot be written", func(t *testing.T) {
+			t.Parallel()
+			host := newHardeningToolHost(t, service)
+			output, err := host.run(t, fmt.Sprintf("HARDENING_TEST_AT_RESTART=command mkdir %q", host.summary))
+			if err == nil || strings.Contains(output, "\n"+host.summary+"\n") {
+				t.Errorf("the tool ended with %v, want a failure that names no summary; output:\n%s", err, output)
+			}
+		})
+	})
+}
+
+// hardeningToolProbes are the probes whose answer has to be a JSON object, by
+// their name in the summary's validation. The health probes have
+// healthProbeStatusCases.
+var hardeningToolProbes = map[string][]struct{ function, check, address string }{
+	"ags": {{"publish_probe_meta", "local_publish_probe", ":8444/v1/artifacts:publish"}},
+	"ars": {{"publish_probe_meta", "local_ags_publish_probe", ":8444/v1/artifacts:publish"}},
+	"egs": {
+		{"publish_probe_meta", "local_ags_publish_probe", ":8444/v1/artifacts:publish"},
+		{"contract_probe_meta", "local_es_contract_probe", ":8445/v1/executions:contract"},
+	},
+	"es": {{"contract_probe_meta", "local_es_contract_probe", ":8445/v1/executions:contract"}},
+}
+
+// TestRemoteAlphaHardeningProbesRecordAnswersOfAnyForm calls the probes with
+// answers that no service of ours should give.
+func TestRemoteAlphaHardeningProbesRecordAnswersOfAnyForm(t *testing.T) {
+	t.Parallel()
+	const notAnObject = "the answer is not a JSON object"
+	for _, answer := range []struct{ name, body, error string }{
+		{"empty", "", notAnObject},
+		{"text", "ok", notAnObject},
+		{"cut off", `{"published": tr`, notAnObject},
+		{"not UTF-8", `{"service": "\0377"}`, notAnObject},
+		{"null", "null", notAnObject},
+		{"a list", `[{"published": true}]`, notAnObject},
+		{"an empty object", "{}", ""},
+		{"governed_execution is text", `{"schema_version": "execution-substrate.producer-contract/v1", "service": "execution", "governed_execution": "on"}`, ""},
+		{"governed_execution is a list", `{"schema_version": "execution-substrate.producer-contract/v1", "service": "execution", "governed_execution": ["on"]}`, ""},
+		{"published is text", `{"published": "true"}`, ""},
+	} {
+		t.Run(answer.name, func(t *testing.T) {
+			t.Parallel()
+			forEachHardeningTool(t, func(t *testing.T, service string) {
+				host := newHardeningToolHost(t, service)
+				settings := filepath.Join(host.dir, "settings.json")
+				writeJSONFile(t, settings, map[string]any{
+					"contract_url": "https://es/answer", "publish_url": "https://ags/answer",
+					"ca_cert": "ca", "operator_cert": "certificate", "operator_key": "key",
+				})
+				main := host.prefix + "main\n"
+				for _, probe := range hardeningToolProbes[service] {
+					call := fmt.Sprintf("%s%s %q %q %q %q %q\n", host.prefix, probe.function,
+						settings, settings, filepath.Join(host.dir, "answer"), filepath.Join(host.dir, "error"), filepath.Join(host.dir, "request"))
+					probed := *host
+					probed.body = strings.TrimSuffix(host.body, main) + call
+					output, err := probed.run(t, "HARDENING_TEST_ANSWER_AT=/answer", "HARDENING_TEST_ANSWER="+answer.body)
+					if err != nil {
+						t.Fatalf("%s ended with %v and printed:\n%s", probe.function, err, output)
+					}
+					result := healthProbeResult(t, []byte(output))
+					gotError, _ := result["error"].(string)
+					if result["status"] != "fail" || gotError != answer.error {
+						t.Errorf("%s records %v, want a failure with the error %q", probe.function, result, answer.error)
+					}
+				}
+			})
+		})
 	}
-	want := program("ags", "ownership_meta")
-	if program("ars", "state_ownership_meta") != want || program("egs", "ownership_meta") != want {
-		t.Fatal("the ownership programs of the AGS, ARS and EGS hardening tools differ; make the three the same")
+}
+
+// Check-only changes nothing, so it leaves the summary of an earlier run alone,
+// and its report shows the files as they are.
+func TestRemoteAlphaESConfigTLSPrepCheckOnlyShowsWhatTheFilesHave(t *testing.T) {
+	t.Parallel()
+	host := newHardeningToolHost(t, "es")
+	earlier := mustRead(t, host.summary)
+	host.body = strings.TrimSuffix(host.body, "\n") + " --check-only\n"
+	output, err := host.run(t)
+	if err != nil {
+		t.Fatalf("check-only ended with %v and printed:\n%s", err, output)
+	}
+	if now := mustRead(t, host.summary); now != earlier {
+		t.Errorf("check-only changed the summary of an earlier run to:\n%s", now)
+	}
+	report := filepath.Join(host.dir, "report.json")
+	if err := os.WriteFile(report, []byte(output), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	host.summary = report
+	files := slices.Clone(host.files)
+	files[0].mode = "0600"
+	for index := range files[1:] {
+		files[index+1].owner, files[index+1].mode = "", ""
+	}
+	if got, want := host.ownershipModel(t), host.wantOwnershipModel(files); !slices.Equal(got, want) {
+		t.Errorf("the report says:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// A new config that changes more than the TLS paths is a failure of its own.
+func TestRemoteAlphaESConfigTLSPrepReportsABroaderRewrite(t *testing.T) {
+	t.Parallel()
+	host := newHardeningToolHost(t, "es")
+	main := host.prefix + "main\n"
+	host.body = strings.TrimSuffix(host.body, main) + `
+eval "original_$(declare -f remote_alpha_es_config_tls_prep_config_rewrite_scope_meta)"
+remote_alpha_es_config_tls_prep_config_rewrite_scope_meta() {
+  original_remote_alpha_es_config_tls_prep_config_rewrite_scope_meta "$@" | sed 's/"status": "pass"/"status": "fail"/'
+}
+` + main
+	output, err := host.run(t)
+	host.requireFailedChecks(t, output, err, "planned ES config rewrite scope is broader than the allowed config/TLS path rewrite slice")
+}
+
+// TestRemoteAlphaHardeningProgramCopiesMatch keeps the programs that the tools
+// share identical. Each tool is staged alone, so each carries its own copy.
+func TestRemoteAlphaHardeningProgramCopiesMatch(t *testing.T) {
+	t.Parallel()
+	for _, program := range []struct {
+		// holds is text that tells the program from others in the function.
+		name, holds string
+		// functions has the function that holds the program, by tool.
+		functions map[string]string
+	}{
+		{"ownership", "actual_owner == expected_owner and actual_mode == expected_mode",
+			map[string]string{"ags": "ownership_meta", "ars": "state_ownership_meta", "egs": "ownership_meta"}},
+		{"publish probe", `payload.get("published") is True`,
+			map[string]string{"ags": "publish_probe_meta", "ars": "publish_probe_meta", "egs": "publish_probe_meta"}},
+		{"contract probe", `governed.get("enabled") is not True`,
+			map[string]string{"egs": "contract_probe_meta", "es": "contract_probe_meta"}},
+	} {
+		var want string
+		for _, service := range slices.Sorted(maps.Keys(program.functions)) {
+			tool := "harden_" + service + "_service"
+			if service == "es" {
+				tool = "prepare_es_config_tls"
+			}
+			script := mustRead(t, filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_"+tool+".sh"))
+			body := docSection(t, script, "\n"+hardeningToolPrefix(service)+program.functions[service]+"() {\n", "\n}\n")
+			var source string
+			for _, part := range strings.Split(body, "<<'PY'")[1:] {
+				if part, _, _ = strings.Cut(part, "\nPY\n"); strings.Contains(part, program.holds) {
+					source = part
+				}
+			}
+			switch {
+			case source == "":
+				t.Errorf("%s of %s has no %s program", program.functions[service], tool, program.name)
+			case want == "":
+				want = source
+			case source != want:
+				t.Errorf("the %s program of %s differs from the other tools'; make them the same", program.name, tool)
+			}
+		}
 	}
 }

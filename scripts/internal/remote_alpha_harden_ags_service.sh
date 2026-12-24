@@ -678,12 +678,16 @@ if not isinstance(payload, dict):
     payload = {}
 ready = payload.get("ready") is True
 status = "pass" if ready and payload.get("status") == "healthy" else "fail"
+dependencies = payload.get("additional_properties")
+dependencies = dependencies.get("dependencies") if isinstance(dependencies, dict) else None
+if not isinstance(dependencies, dict):
+    dependencies = {}
 print(json.dumps({
     "status": status,
     "url": url,
     "ready": ready,
     "service": payload.get("service", ""),
-    "dependency_artifact_registry": ((payload.get("additional_properties") or {}).get("dependencies") or {}).get("artifact_registry", ""),
+    "dependency_artifact_registry": dependencies.get("artifact_registry", ""),
 }, sort_keys=True))
 PY
     return 0
@@ -807,7 +811,16 @@ import json
 import pathlib
 import sys
 
-payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+# An answer of another form fails this check, and must not end the program: the
+# summary has to say what failed.
+try:
+    payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+except ValueError:
+    payload = None
+error = ""
+if not isinstance(payload, dict):
+    payload = {}
+    error = "the answer is not a JSON object"
 published = payload.get("published") is True
 status = "pass" if published else "fail"
 print(json.dumps({
@@ -815,6 +828,7 @@ print(json.dumps({
     "url": sys.argv[1],
     "published": published,
     "artifact_digest": payload.get("artifact_digest", ""),
+    **({"error": error} if error else {}),
 }, sort_keys=True))
 PY
     return 0
@@ -837,7 +851,7 @@ PY
 # The owner and mode that each file has now, next to what it should have. A
 # service reads the file that a link leads to, so stat follows links, as the
 # chown and chmod above do. ARS and EGS hardening carry the same program;
-# TestRemoteAlphaOwnershipProgramCopiesMatch keeps the three identical.
+# TestRemoteAlphaHardeningProgramCopiesMatch keeps the three identical.
 remote_alpha_ags_hardening_ownership_meta() {
   local runtime_meta_path=$1
   local tls_cert_path="" field="" path="" mode=""
@@ -919,6 +933,7 @@ remote_alpha_ags_hardening_write_summary() {
   local ds_not_in_docker_group=$9
   local passwordless_sudo_for_ds=${10}
   local ownership_meta_path=${11}
+  local overall_ok=${12}
 
   python3 -I - "${summary_path}" \
     "${runtime_meta_path}" \
@@ -934,7 +949,8 @@ remote_alpha_ags_hardening_write_summary() {
     "${REMOTE_ALPHA_SERVICE_GROUP}" \
     "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" \
     "${remote_alpha_ags_hardening_summary_schema_version}" \
-    "${ownership_meta_path}" <<'PY'
+    "${ownership_meta_path}" \
+    "${overall_ok}" <<'PY'
 import json
 import pathlib
 import sys
@@ -955,6 +971,7 @@ service_group = sys.argv[12]
 dropin_path = sys.argv[13]
 schema_version = sys.argv[14]
 ownership = json.loads(pathlib.Path(sys.argv[15]).read_text(encoding="utf-8"))
+overall_ok = sys.argv[16] == "true"
 
 # What the files have, and not what this helper set, in the order of the
 # ownership check.
@@ -1041,6 +1058,10 @@ summary = {
         "submit_runtime_profile_changes": "not_claimed",
         "spire_selector_model_changes": "not_claimed",
         "new_remote_happy_path_proof": "not_claimed",
+    },
+    "result": {
+        "status": "pass" if overall_ok else "fail",
+        "ok": overall_ok,
     },
 }
 
@@ -1193,7 +1214,8 @@ remote_alpha_ags_hardening_main() {
     "${tmpdir}/publish-meta.json" \
     "${ds_not_in_docker_group}" \
     "${passwordless_sudo_for_ds}" \
-    "${tmpdir}/ownership.json"
+    "${tmpdir}/ownership.json" \
+    "${overall_ok}"
 
   chmod 0644 "${REMOTE_ALPHA_SUMMARY_PATH}" 2>/dev/null || true
 
