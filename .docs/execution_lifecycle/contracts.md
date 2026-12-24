@@ -1285,11 +1285,12 @@ one record can then have entries of more than one.
   write of unknown outcome, when the record is full, and after an entry that ES
   could not store, until it has stored one again. When the disk had no room for
   that entry, ES is ready again as soon as there is room: to see that, each `GET
-  /health` until then writes a file of 64 KiB to `state.dir`, syncs it and removes
-  it. That file is not the database, so `GET /health` does not see a limit that
-  stops only the database from growing, such as a limit on the size of a file for
-  the ES process: ES is then ready while it refuses every request. ES notices a
-  disk without room at the first entry it cannot store, not before.
+  /health` until then writes 64 KiB to a file of its own in `state.dir`, at the
+  offset where the database ends, so that a limit on the size of a file counts
+  too, syncs it and removes it. It does not see what stops writes to the database
+  file alone, such as that file's immutable attribute: ES is then ready while it
+  refuses every request. ES notices a disk without room at the first entry it
+  cannot store, not before.
 - A caller that leaves before the answer does not keep its request out of the
   record.
 

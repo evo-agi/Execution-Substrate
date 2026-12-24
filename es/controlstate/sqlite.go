@@ -696,11 +696,12 @@ func writeRefused(err error) bool {
 	return errors.As(err, &failed) && (failed.Code() == sqliteFull || failed.Code() == sqliteWriteFailed)
 }
 
-// tryWrite says whether the disk that holds dir takes size bytes now: it
-// writes and syncs them to a file that has no name in dir any more, so that
-// nothing stays behind. The bytes are random because a file system that
-// compresses stores others in less room.
-func tryWrite(dir string, size int) error {
+// tryWrite says whether the disk that holds dir takes size bytes now, at from
+// in a file: it writes and syncs them to a file that has no name in dir any
+// more, so that nothing stays behind. What lies before from is a hole, which
+// takes no room on any file system that fileSystemOf allows. The bytes are
+// random because a file system that compresses stores others in less room.
+func tryWrite(dir string, from int64, size int) error {
 	file, err := os.CreateTemp(dir, FileName+"-room-*")
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)
@@ -709,7 +710,7 @@ func tryWrite(dir string, size int) error {
 	rand.Read(content) // never fails: Go ends the program instead
 	err = os.Remove(file.Name())
 	if err == nil {
-		_, err = file.Write(content)
+		_, err = file.WriteAt(content, from)
 	}
 	if err == nil {
 		err = file.Sync()
@@ -721,6 +722,15 @@ func tryWrite(dir string, size int) error {
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	return nil
+}
+
+// fileSize is the size in bytes of the file at path.
+func fileSize(path string) (int64, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	return info.Size(), nil
 }
 
 // uncancelable refuses a context that has already ended and returns one

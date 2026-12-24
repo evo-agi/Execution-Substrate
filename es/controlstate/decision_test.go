@@ -1088,25 +1088,33 @@ func TestAFailureAfterTheRoomCameBackIsItsOwn(t *testing.T) {
 	requireTakesEntries(t, store)
 }
 
-// Without a folder that takes a new file the try fails, and so does one with
-// less room than the longest entry and what goes with it need.
+// Without a folder that takes a new file the try fails, and so does one without
+// the database, or with less room past the end of the database than the longest
+// entry and what goes with it need.
 func TestTheTryNeedsAFileAndTheRoomOfAnEntry(t *testing.T) {
 	ctx := context.Background()
 	store, _ := failingStore(t)
+	size, err := fileSize(filepath.Join(store.dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
 	store.decisionFailure = errWriteRefused
-	lift := limitFileSize(t, 2*MaxDecisionBytes-1)
-	err := store.CheckDecisionRecord(ctx)
+	lift := limitFileSize(t, size+2*MaxDecisionBytes-1)
+	err = store.CheckDecisionRecord(ctx)
 	lift()
 	if !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("a check with one byte too little room: %v", err)
 	}
 	dir := store.dir
-	store.dir = filepath.Join(dir, "missing")
+	if err := tryWrite(filepath.Join(dir, "missing"), 0, 1); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a try without a folder: %v", err)
+	}
+	store.dir = t.TempDir()
 	if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("a check without a folder: %v", err)
+		t.Fatalf("a check in a folder without the database: %v", err)
 	}
 	store.dir = dir
-	limitFileSize(t, 2*MaxDecisionBytes)
+	limitFileSize(t, size+2*MaxDecisionBytes)
 	requireTakesEntries(t, store)
 }
 
@@ -1128,9 +1136,11 @@ func TestARefusedCommitOfARaiseIsOfUnknownOutcome(t *testing.T) {
 }
 
 // A real write that the operating system refuses at a commit, here for a limit
-// on the size of a file, which SQLite reports as it reports a used-up quota. While the limit holds, the record takes no entry and
-// CheckDecisionRecord says so. Once it is gone, both go on, on the open
-// database, and nothing of the try stays in the folder.
+// on the size of a file, which SQLite reports as it reports a used-up quota. The
+// limit stops only the database from growing: a small file stays far below it.
+// While it holds, the record takes no entry and CheckDecisionRecord says so.
+// Once it is gone, both go on, on the open database, and nothing of the try
+// stays in the folder.
 func TestTheRecordGoesOnOnceTheDiskTakesWritesAgain(t *testing.T) {
 	ctx := context.Background()
 	for _, first := range []string{"check", "append"} {
@@ -1138,18 +1148,18 @@ func TestTheRecordGoesOnOnceTheDiskTakesWritesAgain(t *testing.T) {
 			dir := newFolder(t)
 			initAt(t, dir, 0)
 			store := openAt(t, dir)
-			stored := appendTo(t, store, refused("before"))
-			info, err := os.Stat(filepath.Join(dir, FileName))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if info.Size() >= 2*MaxDecisionBytes {
-				t.Fatalf("the database has %d bytes: the limit would not stop the try", info.Size())
+			stored, size := StoredDecision{}, int64(0)
+			for size < 4*MaxDecisionBytes {
+				stored = appendTo(t, store, refused("before"))
+				var err error
+				if size, err = fileSize(filepath.Join(dir, FileName)); err != nil {
+					t.Fatal(err)
+				}
 			}
 
-			lift := limitFileSize(t, info.Size())
+			lift := limitFileSize(t, size)
 			var refusal error
-			for refusal == nil && stored.Sequence < 100 {
+			for last := stored.Sequence + 100; refusal == nil && stored.Sequence < last; {
 				var next StoredDecision
 				if next, _, refusal = store.AppendDecision(ctx, refused("fills_the_page")); refusal == nil {
 					stored = next
