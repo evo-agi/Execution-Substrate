@@ -2403,6 +2403,11 @@ func TestOperationalAdmissionFreshness(t *testing.T) {
 				return err
 			}
 			defer conn.Close()
+			// The question is whether the lock is held now, so do not wait.
+			if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout=0"); err != nil {
+				return err
+			}
+			defer conn.ExecContext(ctx, "PRAGMA busy_timeout=5000")
 			if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 				return err
 			}
@@ -2819,9 +2824,9 @@ func TestOperationalAdmissionResultReportsLastAttemptedWriter(t *testing.T) {
 }
 
 // AF-9 and RT-3. A refused first-effect cut returns a value-free result. An
-// entry that attempts no cut (recovery, a stamped retry) returns the stored
-// facts to the authenticated original caller under any authority, writes
-// nothing and asks EGS nothing. Withholding at a refused cut is a result-shape
+// entry that attempts no cut (recovery) returns the stored facts to the
+// authenticated original caller under any authority, writes nothing and asks
+// EGS nothing. Withholding at a refused cut is a result-shape
 // rule, not a confidentiality boundary.
 func TestOperationalAdmissionEntriesWithoutACutReturnStoredFacts(t *testing.T) {
 	ctx := context.Background()
@@ -2853,14 +2858,11 @@ func TestOperationalAdmissionEntriesWithoutACutReturnStoredFacts(t *testing.T) {
 		}},
 	}
 	for _, entry := range []struct {
-		name     string
-		fault    reliablesubmit.OperationalOperation
-		recovery bool
-		kind     operationalResultKind
+		name  string
+		fault reliablesubmit.OperationalOperation
 	}{
-		{"stamped retry", reliablesubmit.OperationalStamp, false, operationalPending},
-		{"recovery of a stamped claim", reliablesubmit.OperationalStamp, true, operationalPending},
-		{"recovery of a claim with a run and no stamp", reliablesubmit.OperationalIntent, true, operationalPending},
+		{"recovery of a stamped claim", reliablesubmit.OperationalStamp},
+		{"recovery of a claim with a run and no stamp", reliablesubmit.OperationalIntent},
 	} {
 		for _, a := range authorities {
 			t.Run(entry.name+"/"+a.name, func(t *testing.T) {
@@ -2871,8 +2873,8 @@ func TestOperationalAdmissionEntriesWithoutACutReturnStoredFacts(t *testing.T) {
 				service, count := a.arrange(t, f)
 				before := count()
 				f.evaluated.Store(0)
-				out := service.operatePrivateHandoff(ctx, f.reopen(), f.domain.caller, f.raw, entry.recovery)
-				if after := operationalPrestageStateAt(t, f); out.kind != entry.kind || out.run != first.run || out.receipt.Valid() ||
+				out := service.recoverOperational(ctx, f.reopen(), f.domain.caller, f.raw)
+				if after := operationalPrestageStateAt(t, f); out.kind != operationalPending || out.run != first.run || out.receipt.Valid() ||
 					out.operation != 0 || out.write != 0 || after != seeded || count() != before || f.evaluated.Load() != 0 {
 					t.Fatalf("entry without a cut: %s before=%+v after=%+v trust requests=%d evaluated=%d", operationalResultText(out), seeded, after,
 						count()-before, f.evaluated.Load())
@@ -2880,60 +2882,57 @@ func TestOperationalAdmissionEntriesWithoutACutReturnStoredFacts(t *testing.T) {
 			})
 		}
 	}
-	// The other half of the rule: with the same claim one step earlier, the
-	// handoff entry attempts a cut, and a refusal there is value-free.
-	t.Run("control: a refused cut withholds the same run", func(t *testing.T) {
-		f, first, seeded := operationalSeedAt(t, reliablesubmit.OperationalIntent)
-		out := (&Service{}).handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
-		if first.run == "" {
-			t.Fatal("seed assigned no run")
-		}
-		assertOperationalRefusal(t, f, seeded, out, reliablesubmit.OperationalUnavailable)
-	})
+	// The other half of the rule: with the same claims the handoff entry
+	// attempts a cut, and a refusal there is value-free.
+	for name, fault := range map[string]reliablesubmit.OperationalOperation{
+		"intent": reliablesubmit.OperationalIntent, "stamp": reliablesubmit.OperationalStamp} {
+		t.Run("control: a refused cut withholds the same run after its "+name, func(t *testing.T) {
+			f, first, seeded := operationalSeedAt(t, fault)
+			out := (&Service{}).handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
+			if first.run == "" {
+				t.Fatal("seed assigned no run")
+			}
+			assertOperationalRefusal(t, f, seeded, out, reliablesubmit.OperationalUnavailable)
+		})
+	}
 }
 
-// O-5 and RT-5. A denial before staging does not poison the claim: a later
-// allowing generation completes it (TestOperationalAdmissionGenerationsOnOneDomain).
-// After staging, the claim keeps its stage residue: no later retry sends it,
-// and the caller needs a new submit key.
-func TestOperationalAdmissionDenialAfterStagingKeepsResidue(t *testing.T) {
+// O-5 and RT-5. A denial does not poison the claim, before staging
+// (TestOperationalAdmissionGenerationsOnOneDomain) or after it: the same key
+// completes the same run under the same generation once it is confirmed again,
+// or under a later one that allows it.
+func TestOperationalAdmissionDenialAfterStagingLetsTheSameKeyComplete(t *testing.T) {
 	ctx := context.Background()
-	f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalIntent)
-	d := f.reopen()
-	late := f.lateClock()
-	d.proof = &operationalHandoffProofHooks{beforeStamp: func() { late.Store(true) }}
-	refused := f.service.handoffOperational(ctx, d, d.caller, f.raw)
-	staged := operationalPrestageStateAt(t, f)
-	if refused.kind != operationalUnavailable || refused.reason != reliablesubmit.OperationalUnavailable || staged.Revision != 3 ||
-		staged.StageEntries != 1 || staged.Stamp || staged.Posts != 0 {
-		t.Fatalf("denial at the stamp cut: %s state=%+v", operationalResultText(refused), staged)
-	}
-	late.Store(false)
-	// In this order: the later generation fences the fixture's own Service.
 	for _, name := range []string{"same generation", "later allowing generation"} {
-		service := f.service
-		if name == "later allowing generation" {
-			service = operationalProofService(t, f, operationalAllowingChange)
-		}
-		out := service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
-		if after := operationalPrestageStateAt(t, f); out.kind == operationalAccepted || out.receipt.Valid() ||
-			out.reason != reliablesubmit.OperationalOccupiedReason || after.Revision != 3 || after.StageEntries != 1 || after.Stamp ||
-			after.Marker || after.Posts != 0 {
-			t.Fatalf("%s retried a claim with stage residue: %s state=%+v", name, operationalResultText(out), after)
-		}
-	}
-	// A new submit key is a new claim and completes.
-	fresh := operationalRawWithKey(t, f, 0x33)
-	last := operationalProofService(t, f, func(s *Service) {
-		s.trustModel.ArtifactPolicy.RevokedArtifacts = append(s.trustModel.ArtifactPolicy.RevokedArtifacts, "sha256:"+strings.Repeat("b", 64))
-	})
-	out := last.handoffOperational(ctx, f.reopen(), f.domain.caller, fresh)
-	var claims, accepted int
-	if err := f.db.QueryRow("SELECT count(*), coalesce(sum(receipt_ref IS NOT NULL),0) FROM reliable_submit_claims").Scan(&claims, &accepted); err != nil {
-		t.Fatal(err)
-	}
-	if posts, _, _ := f.receiver.counts(); out.kind != operationalAccepted || claims != 2 || accepted != 1 || posts != 1 {
-		t.Fatalf("new submit key after residue: %s claims=%d accepted=%d posts=%d", operationalResultText(out), claims, accepted, posts)
+		t.Run(name, func(t *testing.T) {
+			f, first, _ := operationalSeedAt(t, reliablesubmit.OperationalIntent)
+			d := f.reopen()
+			late := f.lateClock()
+			d.proof = &operationalHandoffProofHooks{beforeStamp: func() { late.Store(true) }}
+			refused := f.service.handoffOperational(ctx, d, d.caller, f.raw)
+			staged := operationalPrestageStateAt(t, f)
+			if refused.kind != operationalUnavailable || refused.reason != reliablesubmit.OperationalUnavailable || staged.Revision != 3 ||
+				staged.StageEntries != 1 || staged.Stamp || staged.Posts != 0 {
+				t.Fatalf("denial at the stamp cut: %s state=%+v", operationalResultText(refused), staged)
+			}
+			// A second denial finds the stage of the first and leaves it as it is.
+			tree := operationalStageTree(t, f)
+			again := (&Service{}).handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
+			assertOperationalRefusal(t, f, staged, again, reliablesubmit.OperationalUnavailable)
+			if now := operationalStageTree(t, f); now != tree {
+				t.Fatalf("a denied submit changed the stage:\nbefore:\n%s\nnow:\n%s", tree, now)
+			}
+			late.Store(false)
+			service := f.service
+			if name == "later allowing generation" {
+				service = operationalProofService(t, f, operationalAllowingChange)
+			}
+			out := service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
+			assertOperationalCompleted(t, f, out, name)
+			if after := operationalPrestageStateAt(t, f); out.run != first.run || after.StageEntries != 1 || after.Claims != 1 || after.Grants != staged.Grants {
+				t.Fatalf("%s did not finish the same run: %s state=%+v", name, operationalResultText(out), after)
+			}
+		})
 	}
 }
 
@@ -3306,16 +3305,13 @@ func TestOperationalAdmissionCancelledCallAnswersCanceled(t *testing.T) {
 		c.d.proof.beforeStamp = c.end
 		out := c.run()
 		c.assertCanceled(t, out)
-		// The stage this call created stays as charged residue, whatever
-		// stopped the call: the claim cannot stage again.
+		// The stage this call created stays, whatever stopped the call. The
+		// next submit with the same key finishes it.
 		if !c.ended || c.at.Revision != 3 || c.at.StageEntries != 1 || c.at.Stamp || out.operation != 0 || out.write != 0 {
 			t.Fatalf("cancelled before the stamp: %s at=%+v", operationalResultText(out), c.at)
 		}
 		again := c.f.submit()
-		if after := operationalPrestageStateAt(t, c.f); again.reason != reliablesubmit.OperationalOccupiedReason ||
-			again.receipt.Valid() || after != c.at {
-			t.Fatalf("retry after a cancelled staging: %s before=%+v after=%+v", operationalResultText(again), c.at, after)
-		}
+		assertOperationalCompleted(t, c.f, again, "the retry after a cancelled staging")
 	})
 	t.Run("before the marker is bound", func(t *testing.T) {
 		c := operationalEndableCall(t, reliablesubmit.OperationalIntent)
@@ -3326,6 +3322,7 @@ func TestOperationalAdmissionCancelledCallAnswersCanceled(t *testing.T) {
 			out.operation != reliablesubmit.OperationalStamp || out.write != reliablesubmit.OperationalApplied {
 			t.Fatalf("cancelled before the marker: %s at=%+v", operationalResultText(out), c.at)
 		}
+		assertOperationalCompleted(t, c.f, c.f.submit(), "the retry after a cancelled marker")
 	})
 	t.Run("before an accepted receipt is verified", func(t *testing.T) {
 		c := operationalEndableCall(t, 0)
