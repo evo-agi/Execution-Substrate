@@ -1795,11 +1795,10 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			label:        "operation-local execution-root qualification",
 			functionName: "qualifyExecutionRoots",
 			want: map[string]int{
-				"es/admission/execution_roots.go:provisionExecutionRoots":          3,
-				"es/admission/results.go:Service.readRetainedResultPair":           1,
-				"es/admission/results.go:Service.reconcileRetainedResultArtifacts": 1,
-				"es/admission/results.go:Service.retainTerminalResultWithHooks":    1,
-				"es/admission/submit.go:Service.Submit":                            1,
+				"es/admission/execution_roots.go:provisionExecutionRoots":       3,
+				"es/admission/results.go:Service.readRetainedResultPair":        1,
+				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
+				"es/admission/submit.go:Service.Submit":                         1,
 			},
 		},
 		{
@@ -1808,16 +1807,10 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			want:         map[string]int{"es/admission/service.go:NewService": 1},
 		},
 		{
-			label:        "test-facing path-taking staging-tree opener",
-			functionName: "openStagingTree",
-			want:         map[string]int{},
-		},
-		{
 			label:        "descriptor-taking staging-tree opener",
 			functionName: "openStagingTreeFromQualifiedRoot",
 			want: map[string]int{
 				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
-				"es/admission/staging_custody.go:openStagingTree":               1,
 			},
 		},
 		{
@@ -1856,8 +1849,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			label:        "create-capable retained-result opener",
 			functionName: "openOrCreateRetainedResultDirectory",
 			want: map[string]int{
-				"es/admission/results.go:Service.reconcileRetainedResultArtifacts": 1,
-				"es/admission/results.go:Service.retainTerminalResultWithHooks":    1,
+				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
 			},
 		},
 		{
@@ -7115,16 +7107,6 @@ func loadTypedAdmissionTestPackageView(t *testing.T, target productionBuildTarge
 	}
 }
 
-func loadTypedProductionPackageView(t *testing.T, target productionBuildTarget, patterns ...string) []*typedProductionPackage {
-	t.Helper()
-	return loadTypedProductionMetadata(t, target, patterns...).typeCheckSelected(t)
-}
-
-func loadTypedProductionMetadata(t *testing.T, target productionBuildTarget, patterns ...string) *typedProductionMetadata {
-	t.Helper()
-	return loadTypedProductionMetadataAt(t, repositoryRootForAdmissionGuard(t), target, patterns...)
-}
-
 // pathIsWithin reports whether a path is the directory or lies below it.
 func pathIsWithin(directory string, path string) bool {
 	relative, err := filepath.Rel(directory, path)
@@ -9653,21 +9635,6 @@ func planRequireNamedType(pkg *typedProductionPackage, name string) *types.Named
 	}
 	named, _ := typeName.Type().(*types.Named)
 	return named
-}
-
-func planStructFieldSet(named *types.Named) map[*types.Var]bool {
-	result := make(map[*types.Var]bool)
-	if named == nil {
-		return result
-	}
-	structure, _ := named.Underlying().(*types.Struct)
-	if structure == nil {
-		return result
-	}
-	for index := 0; index < structure.NumFields(); index++ {
-		result[structure.Field(index)] = true
-	}
-	return result
 }
 
 func planStructFieldByName(named *types.Named, name string) *types.Var {

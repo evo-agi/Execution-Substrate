@@ -467,22 +467,6 @@ type nomadJobSummary struct {
 	Status string `json:"Status"`
 }
 
-func (n *nomadHarness) fetchJob(t *testing.T, jobID string) nomadJobSummary {
-	t.Helper()
-
-	response, err := n.httpClient(2 * time.Second).Get(n.addr + "/v1/job/" + jobID)
-	if err != nil {
-		t.Fatalf("fetch job %s: %v", jobID, err)
-	}
-	defer response.Body.Close()
-
-	var payload nomadJobSummary
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
-		t.Fatalf("decode job %s: %v", jobID, err)
-	}
-	return payload
-}
-
 func (n *nomadHarness) waitForJobTerminalStatus(t *testing.T, jobID string) nomadJobSummary {
 	t.Helper()
 

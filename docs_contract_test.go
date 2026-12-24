@@ -648,7 +648,7 @@ func TestFilesystemAndResourceCustodyDocsContract(t *testing.T) {
 		"reads at most effective-limit-plus-one",
 		"There is no claim marker, cleanup eligibility state, mutation/adoption reopening path",
 		"bounded pre-handoff enumeration above is operation-local completeness validation only",
-		"`openStagingTree` to reopen a retained root read-only",
+		"`openStagingTreeFromQualifiedRoot` to reopen a retained root read-only",
 		"Regular expected children require link count exactly one",
 		"Expected directories require a positive link count",
 		"A post-claim failure preserves its existing primary public error",
