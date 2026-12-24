@@ -1420,75 +1420,192 @@ func TestOperationalOriginalWireLengthBoundaries(t *testing.T) {
 }
 
 func TestOperationalCreateStageConcurrentClaimReturnsOccupied(t *testing.T) {
-	f := makeOperationalFixture(t, "")
-	deep := filepath.Join(t.TempDir(), "staging")
-	component := deep
-	for i := 0; i < 100; i++ {
-		component = filepath.Join(component, "d")
-	}
-	if err := os.MkdirAll(component, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	provider := *f.domain.provider
-	provider.realm.staging = component
-	domain, err := newOperationalDomain(f.domain.custody, &provider, f.domain.keys, f.domain.caller)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = domain.close() })
-	probeStart := time.Now()
-	probe, err := openQualifiedDirectoryExact(component)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = probe.close()
-	probeDuration := time.Since(probeStart)
-	if probeDuration <= 0 {
-		probeDuration = time.Microsecond
-	}
-	externalWon, occupied := 0, 0
-	for i := 0; i < 80; i++ {
-		run := fmt.Sprintf("race-%03d", i)
-		start := make(chan struct{})
-		results := make(chan error, 1)
-		go func() {
-			<-start
-			stage, err := domain.createOperationalStage(run)
-			if err == nil {
-				_ = stage.close()
-			}
-			results <- err
-		}()
-		close(start)
-		delay := time.Duration(i) * probeDuration / 40
-		deadline := time.Now().Add(delay)
-		for time.Now().Before(deadline) {
+	t.Run("foreign folder before a new keyed stage", func(t *testing.T) {
+		f := makeOperationalFixture(t, "")
+		staging := f.domain.realm.staging
+		run := "foreign-new-stage"
+		root := filepath.Join(staging, run)
+		if err := os.Mkdir(root, 0o750); err != nil {
+			t.Fatal(err)
 		}
-		mkdirErr := os.Mkdir(filepath.Join(component, run), 0o750)
-		err := <-results
-		entry := filepath.Join(component, run)
-		if mkdirErr == nil {
-			externalWon++
+		if err := os.WriteFile(filepath.Join(root, "marker"), []byte("foreign"), 0o600); err != nil {
+			t.Fatal(err)
 		}
-		if _, statErr := os.Stat(entry); statErr == nil {
-			if rmErr := os.Remove(entry); rmErr != nil {
-				t.Fatalf("attempt %d cleanup: %v", i, rmErr)
+		before := stagedContent(t, staging)
+		stage, err := f.domain.claimOperationalStage(run, newKeyedRunRoot)
+		if stage != nil {
+			if closeErr := stage.close(); closeErr != nil {
+				t.Error(closeErr)
 			}
 		}
-		switch {
-		case err == nil:
-		case errors.Is(err, errOperationalStageOccupied):
-			occupied++
-			if mkdirErr == nil {
-				// The external folder beat the claim after the look.
-			}
-		default:
-			t.Fatalf("attempt %d delay=%v mkdir=%v create=%v", i, delay, mkdirErr, err)
+		if err == nil {
+			t.Fatal("a new keyed stage adopted somebody else's folder")
 		}
-	}
-	if externalWon == 0 || occupied == 0 {
-		t.Fatalf("race not sampled: externalWon=%d occupied=%d probe=%v", externalWon, occupied, probeDuration)
-	}
+		t.Logf("refusal: %v", err)
+		if stage != nil || !errors.Is(err, errOperationalStageOccupied) {
+			t.Fatalf("foreign new stage: stage=%v err=%v", stage, err)
+		}
+		if after := stagedContent(t, staging); after != before {
+			t.Fatalf("a refused new keyed stage changed the folder:\nbefore:\n%s\nafter:\n%s", before, after)
+		}
+	})
+	t.Run("foreign folder before a stopped stage takeover", func(t *testing.T) {
+		f := makeOperationalFixture(t, "")
+		staging := f.domain.realm.staging
+		run := "held-stopped-stage"
+		held, err := f.domain.claimOperationalStage(run, newKeyedRunRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if held == nil {
+			t.Fatal("control: claim returned no stage")
+		}
+		before := stagedContent(t, staging)
+		stage, err := f.domain.takeOverOperationalStage(run)
+		if stage != nil {
+			if closeErr := stage.close(); closeErr != nil {
+				t.Error(closeErr)
+			}
+		}
+		if closeErr := held.close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if err == nil {
+			t.Fatal("a stopped stage takeover adopted a folder another live claim holds")
+		}
+		t.Logf("refusal: %v", err)
+		if stage != nil || !errors.Is(err, errOperationalStageOccupied) {
+			t.Fatalf("held stopped stage: stage=%v err=%v", stage, err)
+		}
+		if after := stagedContent(t, staging); after != before {
+			t.Fatalf("a refused takeover changed the folder:\nbefore:\n%s\nafter:\n%s", before, after)
+		}
+	})
+	t.Run("folder made after the look for a stopped stage", func(t *testing.T) {
+		f := makeOperationalFixture(t, "")
+		staging := f.domain.realm.staging
+		run := "made-after-look"
+		stage, err := f.domain.takeOverOperationalStage(run)
+		if stage != nil {
+			if closeErr := stage.close(); closeErr != nil {
+				t.Error(closeErr)
+			}
+		}
+		if err != nil || stage != nil {
+			t.Fatalf("no stage existed but takeover returned stage=%v err=%v", stage, err)
+		}
+		root := filepath.Join(staging, run)
+		if err := os.Mkdir(root, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		before := stagedContent(t, staging)
+		stage, err = f.domain.claimOperationalStage(run, newKeyedRunRoot)
+		if stage != nil {
+			if closeErr := stage.close(); closeErr != nil {
+				t.Error(closeErr)
+			}
+		}
+		if err == nil {
+			t.Fatal("a new keyed stage adopted a folder made after the stopped-stage look")
+		}
+		t.Logf("refusal: %v", err)
+		if stage != nil || !errors.Is(err, errOperationalStageOccupied) {
+			t.Fatalf("folder after the look: stage=%v err=%v", stage, err)
+		}
+		if after := stagedContent(t, staging); after != before {
+			t.Fatalf("the refused claim changed the folder:\nbefore:\n%s\nafter:\n%s", before, after)
+		}
+	})
+	t.Run("external mkdir races a new keyed stage", func(t *testing.T) {
+		f := makeOperationalFixture(t, "")
+		domain := keyedAdmissionRuleDeepStagingDomain(t, f, 100)
+		staging := domain.realm.staging
+		rounds := raceRounds(t, 8)
+		externalWon, claimWon, occupied := 0, 0, 0
+		var firstRefusal error
+		type raceResult struct {
+			stage *stagingCustody
+			err   error
+		}
+		for i := 0; i < rounds; i++ {
+			run := fmt.Sprintf("race-%03d", i)
+			start := make(chan struct{})
+			results := make(chan raceResult, 1)
+			go func() {
+				<-start
+				stage, err := domain.claimOperationalStage(run, newKeyedRunRoot)
+				results <- raceResult{stage: stage, err: err}
+			}()
+			close(start)
+			mkdirErr := os.Mkdir(filepath.Join(staging, run), 0o750)
+			got := <-results
+			if errors.Is(got.err, errOperationalStageOccupied) {
+				occupied++
+				if firstRefusal == nil {
+					firstRefusal = got.err
+				}
+			}
+			entry := filepath.Join(staging, run)
+			switch {
+			case mkdirErr == nil:
+				externalWon++
+				if got.stage != nil {
+					if closeErr := got.stage.close(); closeErr != nil {
+						t.Error(closeErr)
+					}
+					t.Fatalf("attempt %d returned a stage for somebody else's folder", i)
+				}
+				if !errors.Is(got.err, errOperationalStageOccupied) {
+					t.Fatalf("attempt %d external mkdir won but claim answered %v", i, got.err)
+				}
+			case os.IsExist(mkdirErr):
+				claimWon++
+				if got.stage == nil || got.err != nil {
+					t.Fatalf("attempt %d mkdir lost but claim returned stage=%v err=%v", i, got.stage, got.err)
+				}
+				var st unix.Stat_t
+				if err := unix.Lstat(entry, &st); err != nil {
+					t.Fatal(err)
+				}
+				identity := custodyIdentityFromStat(st)
+				if !sameCustodyObject(identity, got.stage.rootIdentity) || got.stage.runID != run {
+					t.Fatalf("attempt %d claim stage is not the folder: identity=%+v stage=%+v", i, identity, got.stage.rootIdentity)
+				}
+				second, secondErr := domain.claimOperationalStage(run, newKeyedRunRoot)
+				if second != nil {
+					if closeErr := second.close(); closeErr != nil {
+						t.Error(closeErr)
+					}
+				}
+				if second != nil || !errors.Is(secondErr, errOperationalStageOccupied) {
+					t.Fatalf("attempt %d second claim: stage=%v err=%v", i, second, secondErr)
+				}
+			default:
+				if got.stage != nil {
+					if closeErr := got.stage.close(); closeErr != nil {
+						t.Error(closeErr)
+					}
+				}
+				t.Fatalf("attempt %d external mkdir: %v", i, mkdirErr)
+			}
+			if got.stage != nil {
+				if closeErr := got.stage.close(); closeErr != nil {
+					t.Fatal(closeErr)
+				}
+			}
+			if err := os.RemoveAll(entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if firstRefusal != nil {
+			t.Logf("refusal: %v", firstRefusal)
+		}
+		if externalWon+claimWon != rounds {
+			t.Fatalf("race outcomes: externalWon=%d claimWon=%d rounds=%d", externalWon, claimWon, rounds)
+		}
+		t.Logf("race outcomes: external mkdir won %d, claim won %d, claim answered occupied %d, rounds %d",
+			externalWon, claimWon, occupied, rounds)
+	})
 }
 
 func TestOperationalQualificationRequiredHookCannotChangeDecision(t *testing.T) {
@@ -1975,35 +2092,143 @@ func TestOperationalQualificationMissingViewAgainstZeroStoredToken(t *testing.T)
 
 func TestOperationalCreateStageIneligibleDomainAndInvalidRunNames(t *testing.T) {
 	f := makeOperationalFixture(t, "")
+	staging := f.domain.realm.staging
 	invalid := *f.domain
 	invalid.provider = nil
 	invalid.self = &invalid
 	if invalid.eligible() {
 		t.Fatal("control: domain with nil provider is eligible")
 	}
-	entriesBefore := operationalPrestageStateAt(t, f).StageEntries
-	stage, err := invalid.createOperationalStage("ineligible-domain-run")
-	if stage != nil {
-		_ = stage.close()
-		_ = os.Remove(filepath.Join(f.domain.realm.staging, "ineligible-domain-run"))
-	}
-	if err != errPrivateReplayUnavailable {
-		t.Fatalf("ineligible domain create: stage=%v err=%v", stage, err)
-	}
-	if got := operationalPrestageStateAt(t, f).StageEntries; got != entriesBefore {
-		t.Fatalf("ineligible domain created a stage: entries %d -> %d", entriesBefore, got)
-	}
-	for _, run := range []string{"", ".", "..", "a/b", strings.Repeat("x", 256)} {
-		stage, err := f.domain.createOperationalStage(run)
-		if stage != nil {
-			_ = stage.close()
-		}
-		if err != errPrivateReplayUnavailable {
-			t.Fatalf("run name %q: stage=%v err=%v", run, stage, err)
-		}
-	}
-	if got := operationalPrestageStateAt(t, f).StageEntries; got != entriesBefore {
-		t.Fatalf("invalid run names created a stage: entries %d -> %d", entriesBefore, got)
+	t.Run("ineligible domain", func(t *testing.T) {
+		t.Run("new keyed stage", func(t *testing.T) {
+			before := stagedContent(t, staging)
+			stage, err := invalid.claimOperationalStage("ineligible-domain-run", newKeyedRunRoot)
+			if stage != nil {
+				if closeErr := stage.close(); closeErr != nil {
+					t.Error(closeErr)
+				}
+			}
+			if err == nil {
+				t.Fatal("ineligible domain returned no error")
+			}
+			t.Logf("refusal: %v", err)
+			if stage != nil || err != errPrivateReplayUnavailable {
+				t.Fatalf("ineligible domain new stage: stage=%v err=%v", stage, err)
+			}
+			if after := stagedContent(t, staging); after != before {
+				t.Fatalf("ineligible domain changed staging:\nbefore:\n%s\nafter:\n%s", before, after)
+			}
+		})
+		t.Run("stage of a stopped attempt", func(t *testing.T) {
+			run := "ineligible-domain-stopped"
+			root := filepath.Join(staging, run)
+			if err := os.Mkdir(root, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "left"), []byte("kept"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.RemoveAll(root); err != nil {
+					t.Errorf("remove stopped stage fixture: %v", err)
+				}
+			})
+			before := stagedContent(t, staging)
+			stage, err := invalid.takeOverOperationalStage(run)
+			if stage != nil {
+				if closeErr := stage.close(); closeErr != nil {
+					t.Error(closeErr)
+				}
+			}
+			if err == nil {
+				t.Fatal("ineligible domain completed a stopped stage takeover")
+			}
+			t.Logf("refusal: %v", err)
+			if stage != nil || err != errPrivateReplayUnavailable {
+				t.Fatalf("ineligible domain takeover: stage=%v err=%v", stage, err)
+			}
+			if after := stagedContent(t, staging); after != before {
+				t.Fatalf("ineligible domain changed a stopped stage:\nbefore:\n%s\nafter:\n%s", before, after)
+			}
+		})
+		t.Run("no stage to take over", func(t *testing.T) {
+			before := stagedContent(t, staging)
+			stage, err := invalid.takeOverOperationalStage("ineligible-domain-absent")
+			if stage != nil {
+				if closeErr := stage.close(); closeErr != nil {
+					t.Error(closeErr)
+				}
+			}
+			if err != nil || stage != nil {
+				t.Fatalf("no stage existed but takeover returned stage=%v err=%v", stage, err)
+			}
+			if after := stagedContent(t, staging); after != before {
+				t.Fatalf("ineligible domain changed staging:\nbefore:\n%s\nafter:\n%s", before, after)
+			}
+		})
+	})
+	for _, tc := range []struct {
+		name                string
+		run                 string
+		newUnavailable      bool
+		takeoverUnavailable bool
+	}{
+		{"empty", "", true, false},
+		{"dot", ".", true, true},
+		{"dot dot", "..", true, true},
+		{"slash", "a/b", true, false},
+		{"too long", strings.Repeat("x", 256), false, true},
+	} {
+		t.Run("invalid run name "+tc.name, func(t *testing.T) {
+			t.Run("new keyed stage", func(t *testing.T) {
+				before := stagedContent(t, staging)
+				stage, err := f.domain.claimOperationalStage(tc.run, newKeyedRunRoot)
+				if stage != nil {
+					if closeErr := stage.close(); closeErr != nil {
+						t.Error(closeErr)
+					}
+				}
+				if err == nil {
+					t.Fatalf("run name %q was accepted", tc.run)
+				}
+				t.Logf("refusal: %v", err)
+				if stage != nil {
+					t.Fatalf("run name %q returned a stage", tc.run)
+				}
+				if tc.newUnavailable && err != errPrivateReplayUnavailable {
+					t.Fatalf("run name %q: err=%v", tc.run, err)
+				}
+				if !tc.newUnavailable && !errors.Is(err, unix.ENAMETOOLONG) {
+					t.Fatalf("run name %q: err=%v, want file name too long", tc.run, err)
+				}
+				if after := stagedContent(t, staging); after != before {
+					t.Fatalf("run name %q changed staging:\nbefore:\n%s\nafter:\n%s", tc.run, before, after)
+				}
+			})
+			t.Run("stage of a stopped attempt", func(t *testing.T) {
+				before := stagedContent(t, staging)
+				stage, err := f.domain.takeOverOperationalStage(tc.run)
+				if stage != nil {
+					if closeErr := stage.close(); closeErr != nil {
+						t.Error(closeErr)
+					}
+				}
+				if tc.takeoverUnavailable {
+					if err == nil {
+						t.Fatalf("run name %q was accepted for takeover", tc.run)
+					}
+					t.Logf("refusal: %v", err)
+					if stage != nil || err != errPrivateReplayUnavailable {
+						t.Fatalf("run name %q takeover: stage=%v err=%v", tc.run, stage, err)
+					}
+				} else if err != nil || stage != nil {
+					t.Fatalf("run name %q absent takeover: stage=%v err=%v", tc.run, stage, err)
+				}
+				if after := stagedContent(t, staging); after != before {
+					t.Fatalf("run name %q changed staging:\nbefore:\n%s\nafter:\n%s", tc.run, before, after)
+				}
+			})
+		})
 	}
 }
 
@@ -2027,79 +2252,349 @@ func keyedAdmissionRuleDeepStagingDomain(t *testing.T, f *operationalFixture, de
 }
 
 func TestOperationalCreateStageExchangedStagingRootRefused(t *testing.T) {
-	f := makeOperationalFixture(t, "")
-	domain := keyedAdmissionRuleDeepStagingDomain(t, f, 250)
-	staging := domain.realm.staging
-	info, err := os.Stat(staging)
-	if err != nil {
-		t.Fatal(err)
-	}
-	probeStart := time.Now()
-	probe, err := openQualifiedDirectoryExact(staging)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = probe.close()
-	probeDuration := time.Since(probeStart)
-	if probeDuration <= 0 {
-		probeDuration = time.Microsecond
-	}
-	swapped := 0
-	for i := 0; i < 96; i++ {
-		run := fmt.Sprintf("swap-%03d", i)
+	exchangeStagingRoot := func(t *testing.T, domain *operationalDomain) string {
+		t.Helper()
+		staging := domain.realm.staging
+		info, err := os.Stat(staging)
+		if err != nil {
+			t.Fatal(err)
+		}
 		oldPath := staging + ".old"
-		start := make(chan struct{})
-		results := make(chan error, 1)
-		var entered atomic.Bool
-		go func() {
-			<-start
-			entered.Store(true)
-			stage, err := domain.createOperationalStage(run)
-			if err == nil {
-				_ = stage.close()
+		if err := os.Rename(staging, oldPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(staging, info.Mode().Perm()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.RemoveAll(staging); err != nil {
+				t.Errorf("remove exchanged staging root: %v", err)
 			}
-			results <- err
-		}()
-		close(start)
-		for !entered.Load() {
-		}
-		delay := time.Duration(i) * probeDuration * 3 / 2 / 96
-		deadline := time.Now().Add(delay)
-		for time.Now().Before(deadline) {
-		}
-		renameErr := os.Rename(staging, oldPath)
-		mkdirErr := os.Mkdir(staging, info.Mode().Perm())
-		if renameErr == nil && mkdirErr == nil {
-			swapped++
-		}
-		err := <-results
-		runInNew := false
-		if _, statErr := os.Stat(filepath.Join(staging, run)); statErr == nil {
-			runInNew = true
-			_ = os.Remove(filepath.Join(staging, run))
-		}
-		if _, statErr := os.Stat(filepath.Join(oldPath, run)); statErr == nil {
-			_ = os.Remove(filepath.Join(oldPath, run))
+			if err := os.Rename(oldPath, staging); err != nil {
+				t.Errorf("restore staging root: %v", err)
+			}
+		})
+		return oldPath
+	}
+	t.Run("new keyed stage after exchanged root", func(t *testing.T) {
+		f := makeOperationalFixture(t, "")
+		domain := keyedAdmissionRuleDeepStagingDomain(t, f, 4)
+		staging := domain.realm.staging
+		oldPath := exchangeStagingRoot(t, domain)
+		beforeNew := stagedContent(t, staging)
+		beforeOld := stagedContent(t, oldPath)
+		stage, err := domain.claimOperationalStage("after-exchange-new", newKeyedRunRoot)
+		if stage != nil {
+			if closeErr := stage.close(); closeErr != nil {
+				t.Error(closeErr)
+			}
 		}
 		if err == nil {
-			if runInNew {
-				t.Fatalf("attempt %d accepted a run stage inside the exchanged root", i)
+			t.Fatal("claim accepted the exchanged staging root")
+		}
+		t.Logf("refusal: %v", err)
+		if stage != nil || err != errPrivateReplayUnavailable {
+			t.Fatalf("new stage after exchange: stage=%v err=%v", stage, err)
+		}
+		if stagedContent(t, staging) != beforeNew || stagedContent(t, oldPath) != beforeOld {
+			t.Fatal("a refused new stage changed a staging root")
+		}
+	})
+	t.Run("stage of a stopped attempt after exchanged root", func(t *testing.T) {
+		f := makeOperationalFixture(t, "")
+		domain := keyedAdmissionRuleDeepStagingDomain(t, f, 4)
+		staging := domain.realm.staging
+		run := "stopped-before-exchange"
+		held, err := domain.claimOperationalStage(run, newKeyedRunRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if held == nil {
+			t.Fatal("control: claim returned no stage")
+		}
+		if closeErr := held.close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		oldPath := exchangeStagingRoot(t, domain)
+		beforeNew := stagedContent(t, staging)
+		beforeOld := stagedContent(t, oldPath)
+		stage, err := domain.takeOverOperationalStage(run)
+		if stage != nil {
+			if closeErr := stage.close(); closeErr != nil {
+				t.Error(closeErr)
 			}
-		} else if err != errPrivateReplayUnavailable {
-			t.Fatalf("attempt %d unexpected create error: %v", i, err)
 		}
-		if renameErr != nil || mkdirErr != nil {
-			continue
+		if err == nil {
+			t.Fatal("takeover accepted the exchanged staging root")
 		}
-		if err := os.Remove(staging); err != nil {
-			t.Fatalf("attempt %d remove exchanged root: %v", i, err)
+		t.Logf("refusal: %v", err)
+		if stage != nil || err != errPrivateReplayUnavailable {
+			t.Fatalf("stopped stage after exchange: stage=%v err=%v", stage, err)
 		}
-		if err := os.Rename(oldPath, staging); err != nil {
-			t.Fatalf("attempt %d restore root: %v", i, err)
+		if stagedContent(t, staging) != beforeNew || stagedContent(t, oldPath) != beforeOld {
+			t.Fatal("a refused takeover changed a staging root")
 		}
+		newRun := "only-in-new-root"
+		if err := os.Mkdir(filepath.Join(staging, newRun), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		beforeNew = stagedContent(t, staging)
+		stage, err = domain.takeOverOperationalStage(newRun)
+		if stage != nil {
+			if closeErr := stage.close(); closeErr != nil {
+				t.Error(closeErr)
+			}
+		}
+		if err != nil || stage != nil {
+			t.Fatalf("takeover accepted a stage from the exchanged root: stage=%v err=%v", stage, err)
+		}
+		if stagedContent(t, staging) != beforeNew || stagedContent(t, oldPath) != beforeOld {
+			t.Fatal("a refused takeover changed a staging root")
+		}
+		stage, err = domain.claimOperationalStage(newRun, newKeyedRunRoot)
+		if stage != nil {
+			if closeErr := stage.close(); closeErr != nil {
+				t.Error(closeErr)
+			}
+		}
+		if err == nil {
+			t.Fatal("new claim accepted a stage from the exchanged root")
+		}
+		t.Logf("refusal: %v", err)
+		if stage != nil || err != errPrivateReplayUnavailable {
+			t.Fatalf("new stage in exchanged root: stage=%v err=%v", stage, err)
+		}
+		if stagedContent(t, staging) != beforeNew || stagedContent(t, oldPath) != beforeOld {
+			t.Fatal("a refused new claim changed a staging root")
+		}
+	})
+	t.Run("opened parent is not the anchored root", func(t *testing.T) {
+		f := makeOperationalFixture(t, "")
+		domain := keyedAdmissionRuleDeepStagingDomain(t, f, 2)
+		staging := domain.realm.staging
+		info, err := os.Stat(staging)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other := staging + "-other"
+		if err := os.Mkdir(other, info.Mode().Perm()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.Remove(other); err != nil {
+				t.Errorf("remove other staging root: %v", err)
+			}
+		})
+		if !domain.eligible() {
+			t.Fatal("control: anchored staging root is not eligible")
+		}
+		domain.stage.path = other
+		beforeA := stagedContent(t, staging)
+		beforeB := stagedContent(t, other)
+		t.Logf("opened parent path: %s", other)
+		stage, err := domain.claimOperationalStage("other-root", newKeyedRunRoot)
+		if stage != nil {
+			if closeErr := stage.close(); closeErr != nil {
+				t.Error(closeErr)
+			}
+		}
+		if err == nil {
+			t.Fatal("claim accepted a parent that is not the anchored staging root")
+		}
+		t.Logf("refusal: %v", err)
+		if stage != nil || err != errPrivateReplayUnavailable {
+			t.Fatalf("other parent: stage=%v err=%v", stage, err)
+		}
+		if stagedContent(t, staging) != beforeA || stagedContent(t, other) != beforeB {
+			t.Fatal("a refused claim changed a staging root")
+		}
+	})
+	t.Run("missing staging path after eligibility", func(t *testing.T) {
+		f := makeOperationalFixture(t, "")
+		domain := keyedAdmissionRuleDeepStagingDomain(t, f, 2)
+		staging := domain.realm.staging
+		before := stagedContent(t, staging)
+		if !domain.eligible() {
+			t.Fatal("control: anchored staging root is not eligible")
+		}
+		domain.stage.path = staging + "-missing"
+		stage, err := domain.claimOperationalStage("missing-root", newKeyedRunRoot)
+		if stage != nil {
+			if closeErr := stage.close(); closeErr != nil {
+				t.Error(closeErr)
+			}
+		}
+		if err == nil {
+			t.Fatal("claim accepted a missing staging root")
+		}
+		t.Logf("refusal: %v", err)
+		if stage != nil || err != errPrivateReplayUnavailable {
+			t.Fatalf("missing staging path: stage=%v err=%v", stage, err)
+		}
+		if stagedContent(t, staging) != before {
+			t.Fatal("a refused claim changed the staging root")
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		kind   runRootClaim
+		folder bool
+	}{
+		{"new run root", newRunRoot, false},
+		{"new keyed run root", newKeyedRunRoot, false},
+		{"stopped keyed run root", stoppedKeyedRunRoot, true},
+	} {
+		t.Run("claimRunRoot with exchanged parent/"+tc.name, func(t *testing.T) {
+			base := physicalTestTempDir(t)
+			root := filepath.Join(base, "staging")
+			if err := os.Mkdir(root, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			owner := executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}
+			run := "run"
+			if tc.folder {
+				if err := os.Mkdir(filepath.Join(root, run), 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			parent, err := openQualifiedDirectoryExact(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			displaced := root + ".old"
+			if err := os.Rename(root, displaced); err != nil {
+				if closeErr := parent.close(); closeErr != nil {
+					t.Error(closeErr)
+				}
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(root, 0o750); err != nil {
+				if closeErr := parent.close(); closeErr != nil {
+					t.Error(closeErr)
+				}
+				t.Fatal(err)
+			}
+			beforeNew := stagedContent(t, root)
+			beforeOld := stagedContent(t, displaced)
+			custody, err := claimRunRoot(parent, run, owner, tc.kind)
+			if custody != nil {
+				if closeErr := custody.close(); closeErr != nil {
+					t.Error(closeErr)
+				}
+			}
+			if err == nil {
+				t.Fatal("claimRunRoot accepted an exchanged parent")
+			}
+			t.Logf("refusal: %v", err)
+			if !strings.Contains(err.Error(), "visible qualified directory") {
+				t.Fatalf("claimRunRoot refusal is not the exchanged-parent check: %v", err)
+			}
+			if stagedContent(t, root) != beforeNew || stagedContent(t, displaced) != beforeOld {
+				t.Fatal("a refused claimRunRoot changed a staging root")
+			}
+		})
 	}
-	if swapped == 0 {
-		t.Fatalf("staging root was never exchanged (probe=%v)", probeDuration)
+	for _, mode := range []struct {
+		name     string
+		takeOver bool
+	}{
+		{"new keyed stage", false},
+		{"stopped attempt stage", true},
+	} {
+		t.Run("exchange race/"+mode.name, func(t *testing.T) {
+			f := makeOperationalFixture(t, "")
+			domain := keyedAdmissionRuleDeepStagingDomain(t, f, 250)
+			staging := domain.realm.staging
+			info, err := os.Stat(staging)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rounds := raceRounds(t, 8)
+			swapped, refused, accepted := 0, 0, 0
+			var firstRefusal error
+			type exchangeResult struct {
+				stage *stagingCustody
+				err   error
+			}
+			for i := 0; i < rounds; i++ {
+				run := fmt.Sprintf("swap-%03d", i)
+				oldPath := staging + ".old"
+				if mode.takeOver {
+					if err := os.Mkdir(filepath.Join(staging, run), 0o750); err != nil {
+						t.Fatal(err)
+					}
+				}
+				start := make(chan struct{})
+				results := make(chan exchangeResult, 1)
+				var entered atomic.Bool
+				go func() {
+					<-start
+					entered.Store(true)
+					var stage *stagingCustody
+					var err error
+					if mode.takeOver {
+						stage, err = domain.takeOverOperationalStage(run)
+					} else {
+						stage, err = domain.claimOperationalStage(run, newKeyedRunRoot)
+					}
+					results <- exchangeResult{stage: stage, err: err}
+				}()
+				close(start)
+				for !entered.Load() {
+				}
+				if err := os.Rename(staging, oldPath); err != nil {
+					t.Fatalf("attempt %d rename: %v", i, err)
+				}
+				if err := os.Mkdir(staging, info.Mode().Perm()); err != nil {
+					t.Fatalf("attempt %d mkdir: %v", i, err)
+				}
+				swapped++
+				got := <-results
+				if got.stage != nil {
+					if closeErr := got.stage.close(); closeErr != nil {
+						t.Error(closeErr)
+					}
+				}
+				runInNew := false
+				if _, statErr := os.Stat(filepath.Join(staging, run)); statErr == nil {
+					runInNew = true
+					if err := os.Remove(filepath.Join(staging, run)); err != nil {
+						t.Fatalf("attempt %d cleanup new root: %v", i, err)
+					}
+				}
+				if _, statErr := os.Stat(filepath.Join(oldPath, run)); statErr == nil {
+					if err := os.Remove(filepath.Join(oldPath, run)); err != nil {
+						t.Fatalf("attempt %d cleanup old root: %v", i, err)
+					}
+				}
+				if runInNew {
+					t.Fatalf("attempt %d accepted a run stage inside the exchanged root", i)
+				}
+				if got.err == nil {
+					accepted++
+				} else {
+					refused++
+					if firstRefusal == nil {
+						firstRefusal = got.err
+					}
+					exchangeRefusal := got.err == errPrivateReplayUnavailable ||
+						strings.Contains(got.err.Error(), "visible qualified directory")
+					if !exchangeRefusal {
+						t.Fatalf("attempt %d unexpected create error: %v", i, got.err)
+					}
+				}
+				if err := os.Remove(staging); err != nil {
+					t.Fatalf("attempt %d remove exchanged root: %v", i, err)
+				}
+				if err := os.Rename(oldPath, staging); err != nil {
+					t.Fatalf("attempt %d restore root: %v", i, err)
+				}
+			}
+			if firstRefusal != nil {
+				t.Logf("refusal: %v", firstRefusal)
+			}
+			t.Logf("staging root exchange race: swapped=%d refused=%d accepted=%d rounds=%d", swapped, refused, accepted, rounds)
+		})
 	}
 }
 

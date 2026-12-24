@@ -85,6 +85,20 @@ func privateReplayRuleManyMap(prefix string, count int) map[string]any {
 	return result
 }
 
+func privateReplayRuleTargetPath(length int) string {
+	const prefix = "/execution/mounts"
+	result := prefix
+	for len(result) < length {
+		remaining := length - len(result)
+		if remaining == 1 {
+			result += "/"
+			break
+		}
+		result += "/" + strings.Repeat("t", min(255, remaining-1))
+	}
+	return result
+}
+
 func privateReplayRuleParse(t *testing.T, raw []byte) (privateReplayDelivery, error) {
 	t.Helper()
 	return parsePrivateReplayDelivery(raw, privateReplayCaller(t))
@@ -127,6 +141,8 @@ func TestPrivateReplayIntentRefusesInvalidGrammarAndFields(t *testing.T) {
 		"env key too long":                       privateReplayRuleInvField("env", map[string]any{strings.Repeat("k", 1025): "v"}),
 		"env value too long":                     privateReplayRuleInvField("env", map[string]any{"k": strings.Repeat("v", 65537)}),
 		"annotations too many entries":           privateReplayRuleInvField("annotations", privateReplayRuleManyMap("k", 129)),
+		"annotations key too long":               privateReplayRuleInvField("annotations", map[string]any{strings.Repeat("k", 1025): "v"}),
+		"annotations value too long":             privateReplayRuleInvField("annotations", map[string]any{"k": strings.Repeat("v", 65537)}),
 		"mounts not an array":                    privateReplayRuleInvField("mounts", 1),
 		"mounts too many": func(d map[string]any) {
 			mounts := make([]any, 9)
@@ -142,10 +158,9 @@ func TestPrivateReplayIntentRefusesInvalidGrammarAndFields(t *testing.T) {
 		"mount target missing":         privateReplayRuleSingleMount(map[string]any{"target_path": ""}),
 		"mount target relative":        privateReplayRuleSingleMount(map[string]any{"target_path": "relative/path"}),
 		"mount target outside root":    privateReplayRuleSingleMount(map[string]any{"target_path": "/etc/passwd"}),
-		"mount target too long": privateReplayRuleSingleMount(map[string]any{
-			"target_path": "/execution/mounts/" + strings.Repeat("a", 4097-len("/execution/mounts/")),
-		}),
-		"mount read_only not boolean": privateReplayRuleSingleMount(map[string]any{"read_only": "true"}),
+		"mount target too long":        privateReplayRuleSingleMount(map[string]any{"target_path": privateReplayRuleTargetPath(1025)}),
+		"mount target name too long":   privateReplayRuleSingleMount(map[string]any{"target_path": "/execution/mounts/" + strings.Repeat("n", 256)}),
+		"mount read_only not boolean":  privateReplayRuleSingleMount(map[string]any{"read_only": "true"}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := privateReplayRuleParse(t, privateReplayRuleDocument(t, mutate))
@@ -233,12 +248,15 @@ func TestPrivateReplayIntentAcceptsBoundaryValuesAndPreservesPresence(t *testing
 		longKey := strings.Repeat("k", 1024)
 		env := privateReplayRuleManyMap("e", 127)
 		env[longKey] = strings.Repeat("v", 65536)
+		longAnnotationKey := strings.Repeat("j", 1024)
+		annotations := privateReplayRuleManyMap("a", 127)
+		annotations[longAnnotationKey] = strings.Repeat("w", 65536)
 		argv := make([]string, 100)
 		argv[0] = strings.Repeat("a", 65536)
-		const targetPrefix = "/execution/mounts/"
+		target := privateReplayRuleTargetPath(1024)
 		mount := privateReplayRuleMount(map[string]any{
 			"source":      map[string]any{"artifact_digest": strings.Repeat("m", 256)},
-			"target_path": targetPrefix + strings.Repeat("t", 4096-len(targetPrefix)),
+			"target_path": target,
 		})
 		mounts := make([]any, 8)
 		for i := range mounts {
@@ -252,7 +270,7 @@ func TestPrivateReplayIntentAcceptsBoundaryValuesAndPreservesPresence(t *testing
 			invocation["schema_version"] = ""
 			invocation["argv"] = argv
 			invocation["env"] = env
-			invocation["annotations"] = privateReplayRuleManyMap("a", 128)
+			invocation["annotations"] = annotations
 			invocation["mounts"] = mounts
 			d["resources"] = map[string]any{"cpu": 2147483647, "memory_mb": 2147483647}
 			d["mode"] = "async"
@@ -268,9 +286,112 @@ func TestPrivateReplayIntentAcceptsBoundaryValuesAndPreservesPresence(t *testing
 		}
 		if len(request.Invocation.Argv) != 100 || len(request.Invocation.Argv[0]) != 65536 ||
 			len(request.Invocation.Env) != 128 || len(request.Invocation.Env[longKey]) != 65536 ||
-			len(request.Invocation.Annotations) != 128 || len(request.Invocation.Mounts) != 8 ||
-			len(request.Invocation.Mounts[0].Source.ArtifactDigest) != 256 || len(request.Invocation.Mounts[0].TargetPath) != 4096 {
+			len(request.Invocation.Annotations) != 128 || len(request.Invocation.Annotations[longAnnotationKey]) != 65536 ||
+			len(request.Invocation.Mounts) != 8 || len(target) != 1024 ||
+			len(request.Invocation.Mounts[0].Source.ArtifactDigest) != 256 ||
+			request.Invocation.Mounts[0].TargetPath != target {
 			t.Fatal("parsed count or byte boundaries were lost")
+		}
+	})
+	t.Run("largest value accepted and one more refused", func(t *testing.T) {
+		build := func(mutate func(map[string]any)) []byte {
+			return privateReplayRuleDocument(t, mutate)
+		}
+		base := build(nil)
+		mountList := func(count int) []any {
+			mounts := make([]any, count)
+			for i := range mounts {
+				mounts[i] = privateReplayRuleMount(nil)
+			}
+			return mounts
+		}
+		invocationField := func(key string, value any) []byte {
+			return build(privateReplayRuleInvField(key, value))
+		}
+		mountSource := func(length int) []byte {
+			return build(privateReplayRuleSingleMount(map[string]any{
+				"source": map[string]any{"artifact_digest": strings.Repeat("m", length)},
+			}))
+		}
+		mountTarget := func(target string) []byte {
+			return build(privateReplayRuleSingleMount(map[string]any{"target_path": target}))
+		}
+		for _, tc := range []struct {
+			name, limit string
+			accepted    []byte
+			refused     []byte
+		}{
+			{"raw JSON body 262144 bytes", "262144",
+				append(bytes.Clone(base), bytes.Repeat([]byte{' '}, 262144-len(base))...),
+				append(bytes.Clone(base), bytes.Repeat([]byte{' '}, 262145-len(base))...)},
+			{"artifact_digest 256 bytes", "256",
+				invocationField("artifact_digest", strings.Repeat("a", 256)),
+				invocationField("artifact_digest", strings.Repeat("a", 257))},
+			{"derivation_spec_digest 256 bytes", "256",
+				invocationField("derivation_spec_digest", strings.Repeat("b", 256)),
+				invocationField("derivation_spec_digest", strings.Repeat("b", 257))},
+			{"output_id 256 bytes", "256",
+				invocationField("output_id", strings.Repeat("c", 256)),
+				invocationField("output_id", strings.Repeat("c", 257))},
+			{"timeout_seconds 2147483647", "2147483647",
+				build(func(d map[string]any) { d["timeout_seconds"] = 2147483647 }),
+				build(func(d map[string]any) { d["timeout_seconds"] = 2147483648 })},
+			{"resources cpu 2147483647", "2147483647",
+				build(privateReplayRuleResources(map[string]any{"cpu": 2147483647, "memory_mb": 1})),
+				build(privateReplayRuleResources(map[string]any{"cpu": 2147483648, "memory_mb": 1}))},
+			{"resources memory_mb 2147483647", "2147483647",
+				build(privateReplayRuleResources(map[string]any{"cpu": 1, "memory_mb": 2147483647})),
+				build(privateReplayRuleResources(map[string]any{"cpu": 1, "memory_mb": 2147483648}))},
+			{"argv count 100", "100",
+				invocationField("argv", make([]string, 100)),
+				invocationField("argv", make([]string, 101))},
+			{"argv argument 65536 bytes", "65536",
+				invocationField("argv", []string{strings.Repeat("a", 65536)}),
+				invocationField("argv", []string{strings.Repeat("a", 65537)})},
+			{"env count 128", "128",
+				invocationField("env", privateReplayRuleManyMap("e", 128)),
+				invocationField("env", privateReplayRuleManyMap("e", 129))},
+			{"env key 1024 bytes", "1024",
+				invocationField("env", map[string]any{strings.Repeat("k", 1024): "v"}),
+				invocationField("env", map[string]any{strings.Repeat("k", 1025): "v"})},
+			{"env value 65536 bytes", "65536",
+				invocationField("env", map[string]any{"k": strings.Repeat("v", 65536)}),
+				invocationField("env", map[string]any{"k": strings.Repeat("v", 65537)})},
+			{"annotations count 128", "128",
+				invocationField("annotations", privateReplayRuleManyMap("a", 128)),
+				invocationField("annotations", privateReplayRuleManyMap("a", 129))},
+			{"annotations key 1024 bytes", "1024",
+				invocationField("annotations", map[string]any{strings.Repeat("k", 1024): "v"}),
+				invocationField("annotations", map[string]any{strings.Repeat("k", 1025): "v"})},
+			{"annotations value 65536 bytes", "65536",
+				invocationField("annotations", map[string]any{"k": strings.Repeat("v", 65536)}),
+				invocationField("annotations", map[string]any{"k": strings.Repeat("v", 65537)})},
+			{"mounts count 8", "8",
+				invocationField("mounts", mountList(8)),
+				invocationField("mounts", mountList(9))},
+			{"mount artifact_digest 256 bytes", "256",
+				mountSource(256),
+				mountSource(257)},
+			{"mount target_path length 1024 bytes", "1024",
+				mountTarget(privateReplayRuleTargetPath(1024)),
+				mountTarget(privateReplayRuleTargetPath(1025))},
+			{"mount target_path name 255 bytes", "255",
+				mountTarget("/execution/mounts/" + strings.Repeat("n", 255)),
+				mountTarget("/execution/mounts/" + strings.Repeat("n", 256))},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := parsePrivateReplayDelivery(tc.accepted, caller); err != nil {
+					t.Fatalf("the limit of %s bytes was refused: %v", tc.limit, err)
+				}
+				_, err := parsePrivateReplayDelivery(tc.refused, caller)
+				if err == nil {
+					t.Fatalf("one more than %s bytes was accepted", tc.limit)
+				}
+				t.Logf("refusal: %v", err)
+				if !errors.Is(err, errPrivateReplayInvalidDelivery) {
+					t.Fatalf("wrong refusal kind one more than %s bytes: %v", tc.limit, err)
+				}
+			})
 		}
 	})
 	t.Run("optional presence is not collapsed", func(t *testing.T) {
