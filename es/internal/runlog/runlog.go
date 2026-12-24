@@ -1,6 +1,6 @@
-// Package runlog tells whether a copy of what a run printed is complete
-// (contracts.md section 8). The supervisor counts the run's stdout and leaves a
-// record of it, and ES compares the log it gets from Nomad with that record.
+// Package runlog tells whether a run's log is complete (contracts.md section 8).
+// The supervisor sees all that the run prints and leaves a record of the log that
+// Docker makes of it, and ES compares the log it gets from Nomad with that record.
 package runlog
 
 import (
@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"unicode/utf8"
 )
 
 const (
@@ -28,64 +29,88 @@ const (
 	// MaximumRecordBytes is far more than a record takes.
 	MaximumRecordBytes = 4 << 10
 
-	// dockerPartBytes is how much of a line without a line break Docker passes
-	// on at once.
+	// dockerPartBytes is how much of a line Docker passes on at once. It passes
+	// on less only at a line break and when the container ends.
 	dockerPartBytes = 16 << 10
 )
 
-// Tally counts output as it is written to it. Docker writes a byte that is not
-// valid UTF-8 as the three bytes of U+FFFD, so the digest is over the ASCII
-// bytes alone, which every copy keeps as they are.
+// Sum is the length and the SHA-256 of a log, or of a part of one.
+type Sum struct {
+	Bytes  int64  `json:"bytes"`
+	SHA256 string `json:"sha256"`
+}
+
+// Tally sums up a log as it is written to it.
 type Tally struct {
-	bytes int64
-	ascii hash.Hash
-	// lines is the digest up to the last line break, and unfinished is how many
-	// bytes came after it.
-	lines      string
-	unfinished int64
+	bytes  int64
+	digest hash.Hash
 }
 
 func NewTally() *Tally {
-	return &Tally{ascii: sha256.New()}
+	return &Tally{digest: sha256.New()}
 }
 
 // Write never fails.
-func (tally *Tally) Write(output []byte) (int, error) {
-	end := bytes.LastIndexByte(output, '\n') + 1
-	if end > 0 {
-		tally.add(output[:end])
-		tally.lines, tally.unfinished = tally.asciiDigest(), 0
+func (tally *Tally) Write(log []byte) (int, error) {
+	tally.bytes += int64(len(log))
+	return tally.digest.Write(log)
+}
+
+// Sum is the sum of what was written so far.
+func (tally *Tally) Sum() Sum {
+	return Sum{Bytes: tally.bytes, SHA256: hex.EncodeToString(tally.digest.Sum(nil))}
+}
+
+// DockerLog sums up the log that Docker makes of the output written to it.
+type DockerLog struct {
+	passedOn *Tally
+	// kept is the start of a part that is not finished yet.
+	kept []byte
+}
+
+func NewDockerLog() *DockerLog {
+	return &DockerLog{passedOn: NewTally()}
+}
+
+// Write never fails.
+func (log *DockerLog) Write(output []byte) (int, error) {
+	for rest := output; len(rest) > 0; {
+		piece := rest[:min(len(rest), dockerPartBytes-len(log.kept))]
+		lineEnd := bytes.IndexByte(piece, '\n') + 1
+		if lineEnd > 0 {
+			piece = piece[:lineEnd]
+		}
+		log.kept = append(log.kept, piece...)
+		rest = rest[len(piece):]
+		if lineEnd > 0 || len(log.kept) == dockerPartBytes {
+			log.passOn()
+		}
 	}
-	tally.add(output[end:])
 	return len(output), nil
 }
 
-func (tally *Tally) add(output []byte) {
-	tally.bytes += int64(len(output))
-	tally.unfinished += int64(len(output))
-	for start := 0; start < len(output); {
-		end := start
-		for end < len(output) && output[end] < 0x80 {
-			end++
-		}
-		_, _ = tally.ascii.Write(output[start:end])
-		for end < len(output) && output[end] >= 0x80 {
-			end++
-		}
-		start = end
+// passOn passes the kept part on. Docker looks at each part by itself and writes
+// each byte in it that is not valid UTF-8 as U+FFFD, so it does that also to a
+// character that two parts share.
+func (log *DockerLog) passOn() {
+	part := log.kept
+	if !utf8.Valid(part) {
+		part = []byte(string(bytes.Runes(part)))
 	}
+	_, _ = log.passedOn.Write(part)
+	log.kept = log.kept[:0]
 }
 
-// Bytes is the length of the output so far.
-func (tally *Tally) Bytes() int64 {
-	return tally.bytes
+// Sum is the sum of what Docker has passed on so far.
+func (log *DockerLog) Sum() Sum {
+	return log.passedOn.Sum()
 }
 
-// CopiedBeforeTheEnd says that log is all that a copy can have before the
-// container ends, when the run printed what tally holds: Docker keeps a last
-// line without a line break until then, but for each full part of it.
-func (tally *Tally) CopiedBeforeTheEnd(log *Tally) bool {
-	return log.lines == tally.lines && log.bytes >= tally.bytes-tally.unfinished%dockerPartBytes
+// End ends the container: Docker then passes on what it still keeps of a last
+// line without a line break. It returns the sum of the whole log.
+func (log *DockerLog) End() Sum {
+	log.passOn()
+	return log.Sum()
 }
 
 // Schema names the format of a record.
@@ -94,25 +119,23 @@ type Schema struct {
 	Version string `json:"version"`
 }
 
-// Record says what a run printed to its stdout.
+// Record says what the log of a run is when nothing of it is missing.
 type Record struct {
 	Schema Schema `json:"schema"`
 	RunID  string `json:"run_id"`
 	// AllocationID is Nomad's name for the start of the run that the record is
 	// about. The log of another start is not what this one printed.
 	AllocationID string `json:"allocation_id"`
-	Bytes        int64  `json:"bytes"`
-	ASCIISHA256  string `json:"ascii_sha256"`
+	// Log is the sum of the whole log.
+	Log Sum `json:"log"`
 }
 
-// NewRecord is the record of a run that printed what tally holds.
-func NewRecord(runID string, allocationID string, tally *Tally) Record {
+func NewRecord(runID string, allocationID string, log Sum) Record {
 	return Record{
 		Schema:       Schema{Name: SchemaName, Version: SchemaVersion},
 		RunID:        runID,
 		AllocationID: allocationID,
-		Bytes:        tally.bytes,
-		ASCIISHA256:  tally.asciiDigest(),
+		Log:          log,
 	}
 }
 
@@ -135,19 +158,8 @@ func ParseRecord(content []byte, runID string, allocationID string) (Record, err
 		return Record{}, fmt.Errorf("stdout record is about the run %q, not %q", record.RunID, runID)
 	case allocationID == "" || record.AllocationID != allocationID:
 		return Record{}, fmt.Errorf("stdout record is about the allocation %q, not %q", record.AllocationID, allocationID)
-	case record.Bytes < 0:
+	case record.Log.Bytes < 0:
 		return Record{}, fmt.Errorf("stdout record has a negative length")
 	}
 	return record, nil
-}
-
-// Complete says that log is everything the run printed. A part that is missing
-// goes unnoticed only when it has no ASCII byte and Docker made the rest of the
-// log longer by at least as much.
-func (record Record) Complete(log *Tally) bool {
-	return log.bytes >= record.Bytes && log.asciiDigest() == record.ASCIISHA256
-}
-
-func (tally *Tally) asciiDigest() string {
-	return hex.EncodeToString(tally.ascii.Sum(nil))
 }

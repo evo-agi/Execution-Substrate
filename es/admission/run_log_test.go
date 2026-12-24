@@ -21,9 +21,9 @@ import (
 // printed.
 func leaveStdoutRecord(t *testing.T, stagingRoot string, runID string, allocationID string, printed string) {
 	t.Helper()
-	tally := runlog.NewTally()
-	_, _ = tally.Write([]byte(printed))
-	content, err := json.Marshal(runlog.NewRecord(runID, allocationID, tally))
+	log := runlog.NewDockerLog()
+	_, _ = log.Write([]byte(printed))
+	content, err := json.Marshal(runlog.NewRecord(runID, allocationID, log.End()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,6 +144,8 @@ func TestLogsAreCompleteOrSayThatTheyAreNot(t *testing.T) {
 		{name: "complete while Nomad still ends the run", log: printed, record: record, clientStatus: "running", complete: true},
 		{name: "complete with nothing printed", record: leave(testLogRunID, "alloc-1", ""), complete: true},
 		{name: "a byte that Docker replaced", log: "one\ntwo\ufffd\nthree\n", record: leave(testLogRunID, "alloc-1", "one\ntwo\xff\nthree\n"), complete: true},
+		{name: "characters are missing from a log that Docker made longer", log: "\ufffd\ufffd\n", record: leave(testLogRunID, "alloc-1", "\xff東\xff\n"), refusal: missing},
+		{name: "other characters", log: "東\n", record: leave(testLogRunID, "alloc-1", "京\n"), refusal: missing},
 		{name: "the end is missing", log: "one\ntwo\n", record: record, refusal: missing},
 		{name: "the middle is missing", log: "one\nthree\n", record: record, refusal: missing},
 		{name: "the start is missing", log: "two\nthree\n", record: record, refusal: missing},

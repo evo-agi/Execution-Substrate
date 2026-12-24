@@ -353,9 +353,9 @@ func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *
 		t.Fatalf("write synthetic staged result: %v", err)
 	}
 	// The run's supervisor leaves this record.
-	printed := runlog.NewTally()
-	_, _ = printed.Write([]byte(hermeticRunLog))
-	record := mustMarshalJSON(t, runlog.NewRecord(submitted.RunID, "alloc-success", printed))
+	log := runlog.NewDockerLog()
+	_, _ = log.Write([]byte(hermeticRunLog))
+	record := mustMarshalJSON(t, runlog.NewRecord(submitted.RunID, "alloc-success", log.End()))
 	if err := os.WriteFile(filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run", "platform", runlog.RecordFileName), record, 0o640); err != nil {
 		t.Fatalf("write synthetic record of the run's log: %v", err)
 	}

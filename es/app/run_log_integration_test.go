@@ -32,6 +32,18 @@ unfinished)
   print_lines 20000
   head -c 49153 /dev/zero | tr '\0' x
   ;;
+not-text)
+  print_lines 100
+  head -c 300000 /dev/zero | tr '\0' '\351'
+  # Each line after this one starts a new part of what Docker passes on.
+  printf '\n'
+  head -c 16383 /dev/zero | tr '\0' x
+  printf '\346\235\261\n'
+  head -c 16384 /dev/zero | tr '\0' x
+  printf '\n\346\235\261\n'
+  head -c 16382 /dev/zero | tr '\0' x
+  printf '\346\235\261\346\235\261'
+  ;;
 large)
   print_lines 1500000
   ;;
@@ -54,6 +66,14 @@ esac
 
 const runLogTestLine = "line 0000001 of what this run prints\n"
 
+func runLogTestLines(count int) string {
+	var lines strings.Builder
+	for n := 1; n <= count; n++ {
+		fmt.Fprintf(&lines, "line %07d of what this run prints\n", n)
+	}
+	return lines.String()
+}
+
 // TestRunLogIsCompleteOrRefusedOnRealNomadAndDocker reads the logs of runs whose
 // output went through a real Docker and a real Nomad.
 func TestRunLogIsCompleteOrRefusedOnRealNomadAndDocker(t *testing.T) {
@@ -68,23 +88,34 @@ func TestRunLogIsCompleteOrRefusedOnRealNomadAndDocker(t *testing.T) {
 	}})
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, runLogTestScript))
 
-	// Docker passes it on in parts of 16 KiB, and its last byte at the end.
-	unfinishedLine := strings.Repeat("x", 3<<14+1)
+	lines := runLogTestLines(20000)
+	x := func(count int) string { return strings.Repeat("x", count) }
+	// Docker passes a line on in parts of 16 KiB, and the end of a last line
+	// without a line break when the container ends.
+	unfinished := lines + x(3<<14+1)
+	// It replaces each byte that is not UTF-8, and so also the character 東 where
+	// a part ends in it.
+	const replaced = "\ufffd"
+	notText := runLogTestLines(100) + strings.Repeat(replaced, 300000) + "\n" +
+		x(1<<14-1) + strings.Repeat(replaced, 3) + "\n" +
+		x(1<<14) + "\n東\n" +
+		x(1<<14-2) + strings.Repeat(replaced, 3) + "東"
 
 	for _, test := range []struct {
 		name, profile, mode string
-		lines, repeat       int
-		// end is what comes after the last line break.
-		end string
+		repeat              int
+		log                 string
 	}{
 		// The end of such a log went missing in one run of ten.
-		{"burst, agent profile", "agent/v1", "burst", 20000, 5, ""},
-		{"burst, default profile", "", "burst", 20000, 5, ""},
-		{"no last line break, agent profile", "agent/v1", "unfinished", 20000, 5, unfinishedLine},
-		{"no last line break, default profile", "", "unfinished", 20000, 5, unfinishedLine},
-		{"a log just under the limit", "agent/v1", "large", 1500000, 1, ""},
-		{"no process left to start", "agent/v1", "processes", 20000, 1, ""},
-		{"a process that outlives the workload", "agent/v1", "left-behind", 20000, 1, ""},
+		{"burst, agent profile", "agent/v1", "burst", 5, lines},
+		{"burst, default profile", "", "burst", 5, lines},
+		{"no last line break, agent profile", "agent/v1", "unfinished", 5, unfinished},
+		{"no last line break, default profile", "", "unfinished", 5, unfinished},
+		{"not only text, agent profile", "agent/v1", "not-text", 5, notText},
+		{"not only text, default profile", "", "not-text", 5, notText},
+		{"a log just under the limit", "agent/v1", "large", 1, runLogTestLines(1500000)},
+		{"no process left to start", "agent/v1", "processes", 1, lines},
+		{"a process that outlives the workload", "agent/v1", "left-behind", 1, lines},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			for range test.repeat {
@@ -99,10 +130,8 @@ func TestRunLogIsCompleteOrRefusedOnRealNomadAndDocker(t *testing.T) {
 				if strings.Contains(messages, "the run's log is incomplete") {
 					t.Fatalf("the supervisor did not see the whole copy: %q", messages)
 				}
-				log := requireRunLog(t, stack, submitted.RunID, "", "true")
-				lines, whole := strings.CutSuffix(log, test.end)
-				if got := strings.Count(lines, "\n"); !whole || got != test.lines || len(lines) != test.lines*len(runLogTestLine) {
-					t.Fatalf("the log has %d lines and %d bytes, want %d lines of %d bytes and %d bytes more", got, len(log), test.lines, len(runLogTestLine), len(test.end))
+				if log := requireRunLog(t, stack, submitted.RunID, "", "true"); log != test.log {
+					t.Fatalf("the log has %d bytes and %d lines, and is not the expected one of %d and %d", len(log), strings.Count(log, "\n"), len(test.log), strings.Count(test.log, "\n"))
 				}
 			}
 		})
@@ -240,14 +269,14 @@ func TestSupervisorCountsTheOutputAndWaitsForItsCopy(t *testing.T) {
 			if stdout.String() != output {
 				t.Errorf("stdout = %q, want %q", stdout.String(), output)
 			}
-			if incomplete := strings.Contains(string(message), "the run's log is incomplete: Nomad copied 0 bytes, and not all of the "+strconv.Itoa(len(output))+" bytes the run printed\n"); incomplete != (test.copied == "") {
+			if incomplete := strings.Contains(string(message), "the run's log is incomplete: Nomad copied 0 of "+strconv.Itoa(len(output))+" bytes\n"); incomplete != (test.copied == "") {
 				t.Errorf("stderr = %q", message)
 			}
 			if took < test.least || took > test.most {
 				t.Errorf("the supervisor took %s, want %s to %s", took, test.least, test.most)
 			}
 			record, err := os.ReadFile(filepath.Join(container.rootDir, "run", "platform", "stdout-record.json"))
-			want := fmt.Sprintf(`{"schema":{"name":"execution-substrate.stdout-record","version":"v1"},"run_id":"run-0123456789abcdef","allocation_id":"allocation-1","bytes":%d,"ascii_sha256":"%x"}`+"\n", len(output), sha256.Sum256([]byte(output)))
+			want := fmt.Sprintf(`{"schema":{"name":"execution-substrate.stdout-record","version":"v1"},"run_id":"run-0123456789abcdef","allocation_id":"allocation-1","log":{"bytes":%d,"sha256":"%x"}}`+"\n", len(output), sha256.Sum256([]byte(output)))
 			if err != nil || string(record) != want {
 				t.Errorf("record = %q (%v), want %q", record, err, want)
 			}

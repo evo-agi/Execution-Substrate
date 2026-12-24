@@ -2128,8 +2128,8 @@ printed. These rules hold on every runtime profile:
 - While a run goes on, ES returns what there is of its log, with `false`, or
   refuses it with `409 logs_too_large` once it is over 64 MiB.
 - Of a run that has ended, ES returns a complete log with `true`, and refuses
-  any other: with `409 logs_too_large` when the run printed more than 64 MiB,
-  and with `409 logs_incomplete` when parts are missing or ES cannot tell. A
+  any other: with `409 logs_too_large` when the whole log is over 64 MiB, and
+  with `409 logs_incomplete` when parts are missing or ES cannot tell. A
   caller that knows nothing of incomplete logs therefore never takes one for a
   complete log.
 - With `allow_incomplete=true`, ES returns what there is instead of either
@@ -2138,33 +2138,35 @@ printed. These rules hold on every runtime profile:
 - ES asks Nomad once per request and does not repair a log. A part that is
   missing stays missing, so asking again changes neither refusal.
 
-How ES knows what a run printed:
+How ES knows what the log of a run has to be:
 
-- The supervisor passes the run's stdout on and counts it. When the workload
-  has ended, it writes the stdout record, `platform/stdout-record.json`, in the
-  run's staging folder. That folder and the file belong to the platform state
-  owner; the workload can write to neither.
+- The supervisor passes the run's stdout on and works out the log that Docker
+  makes of it. When the workload has ended, it writes the stdout record,
+  `platform/stdout-record.json`, in the run's staging folder. That folder and
+  the file belong to the platform state owner; the workload can write to
+  neither.
 - The record is one JSON object of at most 4 KiB with exactly these fields:
   `schema`, with `name` `execution-substrate.stdout-record` and `version`
   `v1`; `run_id`; `allocation_id`, Nomad's ID of the start the record is
-  about; `bytes`, how many bytes the run printed; and `ascii_sha256`, the
-  SHA-256 in lowercase hex of the ASCII ones among them (`0x00` to `0x7f`).
-- A log is complete when it has at least `bytes` bytes and its ASCII bytes
-  have that SHA-256. Docker writes each byte that is not valid UTF-8 as
-  U+FFFD, which takes three bytes, so a complete log can be longer than what
-  the run printed, and only its ASCII bytes are sure to be the same.
-- One loss therefore goes unnoticed: that of a part without any ASCII byte,
-  so also without a space or a line break, when Docker made the rest of the log
-  longer by at least as much.
+  about; and `log`, with `bytes`, the length of the whole log, and `sha256`,
+  its SHA-256 in lowercase hex.
+- A log is complete when it has that length and that SHA-256. Nothing can then
+  be missing from it, whatever the run printed.
+- The whole log is not always the same as what the run printed. Docker passes
+  output on in parts, which end at each line break and after each 16 KiB of a
+  line, and writes each byte that is not valid UTF-8 within its part as U+FFFD,
+  which takes three bytes. A character that two parts share is replaced too. If
+  a version of Docker does this in another way, ES refuses the log of such
+  output as incomplete although nothing is missing.
 - After it has written the record, the supervisor waits until Nomad has copied
   all that Docker passes on before the container ends: at most 30 seconds, at
   most 5 seconds in which the copy does not grow, and at most 2 seconds once
   Nomad has told it to stop. The run's status is `running` until then. It does
-  not wait for the copy of more than 64 MiB, and a copy that stays incomplete
+  not wait for the copy of a log over 64 MiB, and a copy that stays incomplete
   does not change the run's exit code.
-- Docker passes on a last line without a line break in parts of 16 KiB, and
-  what is left of it only when the container ends. The supervisor cannot wait
-  for that rest. A log in which Nomad has missed it is incomplete.
+- Of a last line without a line break, Docker passes on what is left after its
+  full parts only when the container ends. The supervisor cannot wait for that
+  rest. A log in which Nomad has missed it is incomplete.
 - What a process that outlives the workload prints after the workload's end can
   be left out. The record does not count it then.
 - A run has no record when its supervisor was killed before it could write one,

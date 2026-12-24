@@ -4,133 +4,98 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
 )
 
-func tallyOf(output string) *Tally {
-	tally := NewTally()
-	_, _ = tally.Write([]byte(output))
-	return tally
+func sumOf(log string) Sum {
+	return Sum{Bytes: int64(len(log)), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(log)))}
 }
 
-func TestCompleteTellsALossFromWhatDockerChanges(t *testing.T) {
-	for _, test := range []struct {
-		name     string
-		printed  string
-		log      string
-		complete bool
-	}{
-		{"nothing", "", "", true},
-		{"the same", "one\ntwo\n", "one\ntwo\n", true},
-		{"the same, in other languages", "größer\n東京\n", "größer\n東京\n", true},
-		{"a byte that is not UTF-8", "a\xffb\n", "a\ufffdb\n", true},
-		{"a character split in two", "ab€cd\n", "ab\ufffd\ufffd\ufffdcd\n", true},
-		{"bytes that end the output", "ab\xff\xfe", "ab\ufffd\ufffd", true},
-		{"the start is missing", "one\ntwo\n", "two\n", false},
-		{"the middle is missing", "one\ntwo\nthree\n", "one\nthree\n", false},
-		{"the end is missing", "one\ntwo\n", "one\n", false},
-		{"the last byte is missing", "one\n", "one", false},
-		{"everything is missing", "one\n", "", false},
-		{"two lines in the wrong order", "one\ntwo\n", "two\none\n", false},
-		{"another line of the same length", "one\ntwo\n", "one\nsix\n", false},
-		{"a line more", "one\n", "one\ntwo\n", false},
-		{"something, though nothing was printed", "", "one\n", false},
-		{"a character without an ASCII byte is missing", "one東two\n", "onetwo\n", false},
-		// The limit that contracts.md names: ES cannot see this loss.
-		{"such a character is missing, and Docker made up its length elsewhere", "one東\xff\xff\n", "one\ufffd\ufffd\n", true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			record := NewRecord("run-1", "allocation-1", tallyOf(test.printed))
-			if got := record.Complete(tallyOf(test.log)); got != test.complete {
-				t.Fatalf("complete = %t, want %t", got, test.complete)
-			}
-		})
-	}
-}
-
-// Docker keeps a last line without a line break until the container ends, and
-// passes on 16 KiB of it at a time.
-func TestCopiedBeforeTheEndLeavesOutWhatDockerKeeps(t *testing.T) {
+func TestDockerLogIsWhatDockerMakesOfTheOutput(t *testing.T) {
 	const part = 16 << 10
 	x := func(count int) string { return strings.Repeat("x", count) }
+	const replaced = "\ufffd"
 	for _, test := range []struct {
-		name    string
-		printed string
-		log     string
-		copied  bool
+		name   string
+		output string
+		// passedOn is what Docker passes on before the container ends, and rest
+		// what it passes on then.
+		passedOn, rest string
 	}{
-		{"nothing", "", "", true},
-		{"everything", "one\ntwo\n", "one\ntwo\n", true},
-		{"a byte that is not UTF-8", "a\xffb\ntwo", "a\ufffdb\n", true},
-		{"the last line is missing", "one\ntwo\n", "one\n", false},
-		{"the last line is there without its line break", "one\ntwo\n", "one\ntwo", false},
-		{"characters without an ASCII byte are missing", "one\n東京\n", "one\n\n", false},
-		{"the unfinished last line is missing", "one\ntwo", "one\n", true},
-		{"the unfinished last line is there", "one\ntwo", "one\ntwo", true},
-		{"the only line is unfinished and missing", "one", "", true},
-		{"a line is missing before the unfinished one", "one\ntwo\nthree", "one\n", false},
-		{"another line of the same length before the unfinished one", "one\ntwo", "six\n", false},
-		{"everything is missing, with an unfinished last line", "one\ntwo", "", false},
-		{"less than a part is missing", "one\n" + x(part-1), "one\n", true},
-		{"a full part is missing", "one\n" + x(part), "one\n", false},
-		{"a full part is there", "one\n" + x(part), "one\n" + x(part), true},
-		{"the last of three parts is missing", "one\n" + x(3*part+1), "one\n" + x(2*part), false},
-		{"the rest after three parts is missing", "one\n" + x(3*part+1), "one\n" + x(3*part), true},
-		{"a finished line of many parts misses its rest", x(3*part+1) + "\n", x(3 * part), false},
+		{"nothing", "", "", ""},
+		{"lines", "one\n\ntwo\n", "one\n\ntwo\n", ""},
+		{"an unfinished last line", "one\ntwo", "one\n", "two"},
+		{"one unfinished line", "one", "", "one"},
+		{"other languages", "größer\n東京", "größer\n", "東京"},
+		{"control characters", "\x00\r\x1b[0m\x7f\u2028\n", "\x00\r\x1b[0m\x7f\u2028\n", ""},
+		{"a byte that is not UTF-8", "a\xffb\n", "a" + replaced + "b\n", ""},
+		{"each such byte by itself", "\xff\xfe\n\x80\x80\x80", replaced + replaced + "\n", replaced + replaced + replaced},
+		{"the start of a character", "a\xe6\x9db\n\xe6\x9d", "a" + replaced + replaced + "b\n", replaced + replaced},
+		{"half of a UTF-16 pair", "\xed\xa0\x80\n", replaced + replaced + replaced + "\n", ""},
+		{"the character that Docker writes for such a byte", replaced + "\n", replaced + "\n", ""},
+		{"less than a part", "one\n" + x(part-1), "one\n", x(part - 1)},
+		{"a full part", "one\n" + x(part), "one\n" + x(part), ""},
+		{"three parts and a rest", x(3*part) + "y", x(3 * part), "y"},
+		{"a line break at the end of a part", x(part-1) + "\n" + x(part), x(part-1) + "\n" + x(part), ""},
+		{"a line break after a full part", x(part) + "\n" + x(part-1), x(part) + "\n", x(part - 1)},
+		{"a character that two parts share", x(part-1) + "東\n", x(part-1) + replaced + replaced + replaced + "\n", ""},
+		{"a character that a part and the rest share", x(part-2) + "東", x(part-2) + replaced + replaced, replaced},
+		{"a character at the end of a part", x(part-3) + "東東", x(part-3) + "東", "東"},
+		{"a line break moves the parts", "\n" + x(part-3) + "東東\n", "\n" + x(part-3) + "東東\n", ""},
+		{"longer bytes do not move the parts", "\xff" + x(part-4) + "東東\n", replaced + x(part-4) + "東東\n", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			for _, size := range []int{1, 7, part, len(test.printed) + 1} {
-				if got := tallyInPieces(t, test.printed, size).CopiedBeforeTheEnd(tallyOf(test.log)); got != test.copied {
-					t.Errorf("printed in pieces of %d: copied = %t, want %t", size, got, test.copied)
+			for _, size := range []int{1, 7, part - 1, part, part + 1, len(test.output) + 1} {
+				log := NewDockerLog()
+				writeInPieces(t, log, test.output, size)
+				if got, want := log.Sum(), sumOf(test.passedOn); got != want {
+					t.Errorf("printed in pieces of %d: %+v before the end, want %+v", size, got, want)
 				}
-				if got := tallyOf(test.printed).CopiedBeforeTheEnd(tallyInPieces(t, test.log, size)); got != test.copied {
-					t.Errorf("read in pieces of %d: copied = %t, want %t", size, got, test.copied)
+				if got, want := log.End(), sumOf(test.passedOn+test.rest); got != want {
+					t.Errorf("printed in pieces of %d: %+v at the end, want %+v", size, got, want)
 				}
 			}
 		})
 	}
 }
 
-func tallyInPieces(t *testing.T, output string, size int) *Tally {
-	t.Helper()
-	tally := NewTally()
-	for output != "" {
-		piece := output[:min(size, len(output))]
-		output = output[len(piece):]
-		if count, err := tally.Write([]byte(piece)); count != len(piece) || err != nil {
-			t.Fatalf("write: %d, %v", count, err)
+// ES and the supervisor read a log as it is, in pieces of any length.
+func TestTallyTakesALogAsItIs(t *testing.T) {
+	log := strings.Repeat("x", 16<<10-1) + "東\xff\ufffd\nend"
+	for _, size := range []int{1, 7, len(log)} {
+		tally := NewTally()
+		if got, want := tally.Sum(), sumOf(""); got != want {
+			t.Fatalf("at the start: %+v, want %+v", got, want)
 		}
-	}
-	return tally
-}
-
-// The supervisor and ES read the same output in other pieces.
-func TestTallyDoesNotDependOnThePieces(t *testing.T) {
-	const output = "one\n東京\xff two\x00\x7f\x80\nthree€"
-	want := NewRecord("run-1", "allocation-1", tallyOf(output))
-	if want.Bytes != int64(len(output)) || tallyOf(output).Bytes() != want.Bytes {
-		t.Fatalf("%d bytes, want %d", want.Bytes, len(output))
-	}
-	if ascii := fmt.Sprintf("%x", sha256.Sum256([]byte("one\n two\x00\x7f\nthree"))); want.ASCIISHA256 != ascii {
-		t.Fatalf("ASCII digest %s, want %s", want.ASCIISHA256, ascii)
-	}
-	for size := 1; size < len(output); size++ {
-		if got := NewRecord("run-1", "allocation-1", tallyInPieces(t, output, size)); got != want {
+		writeInPieces(t, tally, log, size)
+		if got, want := tally.Sum(), sumOf(log); got != want {
 			t.Fatalf("in pieces of %d: %+v, want %+v", size, got, want)
 		}
 	}
 }
 
+func writeInPieces(t *testing.T, to io.Writer, output string, size int) {
+	t.Helper()
+	for output != "" {
+		piece := output[:min(size, len(output))]
+		output = output[len(piece):]
+		if count, err := to.Write([]byte(piece)); count != len(piece) || err != nil {
+			t.Fatalf("write: %d, %v", count, err)
+		}
+	}
+}
+
 func TestRecordFormat(t *testing.T) {
-	record := NewRecord("run-1", "allocation-1", tallyOf("one\n東\n"))
+	record := NewRecord("run-1", "allocation-1", sumOf("one\n東\n"))
 	content, err := json.Marshal(record)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// printf 'one\n\n' | sha256sum
-	const want = `{"schema":{"name":"execution-substrate.stdout-record","version":"v1"},"run_id":"run-1","allocation_id":"allocation-1","bytes":8,"ascii_sha256":"e1fab8e3a85da76b442cce547fcdbc42f8f05f876486db2a0c48a3b2f20bf62d"}`
+	// printf 'one\n東\n' | sha256sum
+	const want = `{"schema":{"name":"execution-substrate.stdout-record","version":"v1"},"run_id":"run-1","allocation_id":"allocation-1","log":{"bytes":8,"sha256":"069fd50f7e0dc47c0e048dd446a2e1a2f61f710370fdd34a7543643e985bbd94"}}`
 	if got := string(content); got != want {
 		t.Fatalf("record %s, want %s", got, want)
 	}
@@ -153,8 +118,9 @@ func TestRecordFormat(t *testing.T) {
 		{name: "no start", old: `"allocation-1"`, new: `""`, start: "-", wantErrorText: "the allocation"},
 		{name: "negative length", old: `"bytes":8`, new: `"bytes":-8`, wantErrorText: "negative"},
 		{name: "a field too many", old: `"bytes":8`, new: `"bytes":8,"lines":2`, wantErrorText: "lines"},
-		{name: "cut short", old: `"}`, new: ``, wantErrorText: "not valid JSON"},
-		{name: "text after it", old: `"}`, new: `"}{}`, wantErrorText: "after its end"},
+		{name: "another field too many", old: `"log":`, new: `"lines":2,"log":`, wantErrorText: "lines"},
+		{name: "cut short", old: `}`, new: ``, wantErrorText: "not valid JSON"},
+		{name: "text after it", old: `}`, new: `}{}`, wantErrorText: "after its end"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			run, start := "run-1", "allocation-1"

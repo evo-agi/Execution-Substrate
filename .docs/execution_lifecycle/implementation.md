@@ -929,7 +929,7 @@ own job fields and environment entries. Successful authenticated public Logs
 are opaque workload-output bytes of at most 64 MiB: `fetchTaskLogs` reads one
 byte past that at most. For a run that has ended, `compareWithStdoutRecord`
 (`es/admission/run_log.go`) compares them with the record that the supervisor
-left of what the run printed (`es/runtimehelper/stdout_relay.go`,
+left of the run's whole log (`es/runtimehelper/stdout_relay.go`,
 `es/internal/runlog`), and refuses them unless they are complete or the caller
 allows an incomplete log (contracts.md section 8). There is no universal provider-response limit. `preparedAdmission`
 ordinary formatting is fixed-redacted and ordinary JSON remains `{}`; this is
