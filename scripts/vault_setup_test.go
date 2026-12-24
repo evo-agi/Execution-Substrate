@@ -1803,6 +1803,13 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 		plant(t)
 		requireAsBefore(t, true)
 	})
+	t.Run("a file that has only the note", func(t *testing.T) {
+		h.write(t, settingsFile, []byte(`{"unfinished_signing_key": "ags-signing-3"}`))
+		h.configure(t).requireGood(t)
+		if after := h.inside(t); after != before || !bytes.Equal(withoutNote, h.read(t, settingsFile)) {
+			t.Errorf("not everything is as it was before: Vault has\n%s\nand had\n%s", after, before)
+		}
+	})
 	t.Run("notes that no run has written", func(t *testing.T) {
 		for _, note := range []string{`null`, `5`, `[]`, `{}`, `""`, `"egs-signing-1"`, `"ags-signing-1"`, `"ags-signing-1/../egs-signing-1"`} {
 			h.write(t, settingsFile, bytes.Replace(withNote, []byte(`"ags-signing-3"`), []byte(note), 1))
@@ -1810,12 +1817,16 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 		}
 	})
 
-	t.Run("a policy that names other keys than those of ags, or none", func(t *testing.T) {
+	// signWith is a policy that lets a service sign with these keys.
+	signWith := func(names ...string) string {
 		var text strings.Builder
-		for _, name := range []string{"ags-signing-1", "ags-signing-2", "ags-signing-9", "egs-signing-1"} {
+		for _, name := range names {
 			fmt.Fprintf(&text, "path \"transit/sign/%s\" {\n  capabilities = [\"update\"]\n}\n", name)
 		}
-		setPolicy("ags", text.String())(t, h.root(t))
+		return text.String()
+	}
+	t.Run("a policy that names other keys than those of ags, or none", func(t *testing.T) {
+		setPolicy("ags", signWith("ags-signing-1", "ags-signing-2", "ags-signing-9", "egs-signing-1"))(t, h.root(t))
 		requireAsBefore(t, false)
 		h.root(t).call(t, http.MethodDelete, "sys/policies/acl/ags", nil)
 		requireAsBefore(t, false)
@@ -1876,9 +1887,11 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 		}
 		// Somebody has also changed what ags may do. Nothing shows that the key
 		// is in use, and nothing that it is not.
-		h.write(t, settingsFile, withNote)
-		setPolicy("ags", `path "transit/sign/*" { capabilities = ["update"] }`)(t, h.root(t))
-		h.configure(t).requireFailure(t, "[fail] Vault holds something that this script did not make: signing key ags-signing-3")
+		for _, maySignWith := range [][]string{{"*"}, {"ags-signing-1"}, {"ags-signing-1", "ags-signing-2", "ags-signing-9"}} {
+			h.write(t, settingsFile, withNote)
+			setPolicy("ags", signWith(maySignWith...))(t, h.root(t))
+			h.configure(t).requireFailure(t, "[fail] Vault holds something that this script did not make: signing key ags-signing-3")
+		}
 		// The way out, when nobody has the newest file.
 		h.remove(t, settingsFile)
 		run := h.configure(t)
