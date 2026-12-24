@@ -17,6 +17,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	egscontract "execution-substrate/egs/contract"
+	"execution-substrate/internal/pathtrust"
 )
 
 const (
@@ -691,38 +692,18 @@ func checkFolder(dir string) error {
 	return checkFileSystem(dir, "put state.dir on one of them")
 }
 
-// checkParents accepts the folders above dir, up to the root folder, when
-// each is a folder, not a link, that belongs to root or to this process's
-// effective user, and that its group and others cannot write unless the
-// sticky bit is set, as on /tmp, so that they cannot rename what they do not
-// own. Whoever could write one of them could put an older copy of the
-// installation database in dir's place.
+// checkParents holds the folders above dir to the parent-folder rule
+// (internal/pathtrust): whoever could write one of them could put an older
+// copy of the installation database in dir's place.
 func checkParents(dir string) error {
-	for parent := filepath.Dir(dir); ; parent = filepath.Dir(parent) {
-		info, err := os.Lstat(parent)
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrUnavailable, err)
-		}
-		switch {
-		case info.Mode()&fs.ModeSymlink != 0:
-			return fmt.Errorf("%w: %s, above the state folder, is a link: name the state folder by a path with no link", ErrUnsafe, parent)
-		case !info.IsDir():
-			return fmt.Errorf("%w: %s, above the state folder, is not a folder", ErrUnsafe, parent)
-		}
-		stat, ok := info.Sys().(*syscall.Stat_t)
-		if !ok {
-			return fmt.Errorf("%w: cannot read the owner of %s", ErrUnsafe, parent)
-		}
-		if stat.Uid != 0 && int(stat.Uid) != os.Geteuid() {
-			return fmt.Errorf("%w: %s, above the state folder, belongs to user %d: every folder above it must belong to root or to ES's user %d", ErrUnsafe, parent, stat.Uid, os.Geteuid())
-		}
-		if info.Mode().Perm()&0o022 != 0 && info.Mode()&fs.ModeSticky == 0 {
-			return fmt.Errorf("%w: %s, above the state folder, has mode %04o: its group and others must not write it", ErrUnsafe, parent, info.Mode().Perm())
-		}
-		if parent == filepath.Dir(parent) {
-			return nil
-		}
+	err := pathtrust.Service("ES").CheckAbove("the state folder", dir)
+	if err == nil {
+		return nil
 	}
+	if errors.As(err, new(pathtrust.Refusal)) {
+		return fmt.Errorf("%w: %v", ErrUnsafe, err)
+	}
+	return fmt.Errorf("%w: %v", ErrUnavailable, err)
 }
 
 // checkFile accepts a regular file with one link, owned by this process's

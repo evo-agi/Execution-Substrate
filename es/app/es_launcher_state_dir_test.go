@@ -229,7 +229,7 @@ func TestESLauncherRefusesAConfigThatIsNotUTF8(t *testing.T) {
 	if offset < 0 {
 		t.Fatalf("es.json holds no byte 0xff: %q", data)
 	}
-	check := exec.Command("python3", "-I", "-X", "utf8", filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "es_state_dir_host_check.py"), config, strconv.Itoa(os.Getuid()))
+	check := exec.Command("python3", "-I", "-X", "utf8", filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "service_paths_host_check.py"), "es", config, strconv.Itoa(os.Getuid()), strconv.Itoa(os.Getuid()))
 	out, err := check.CombinedOutput()
 	want := fmt.Sprintf("ES start refused: the ES config %s is not valid UTF-8 (byte %d: invalid start byte): write it in UTF-8 (.docs/system_overview/configuration.md, \"state\")\n", config, offset)
 	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || string(out) != want {
@@ -412,7 +412,10 @@ exit 97
 		}
 	}
 	events := filepath.Join(workspace, "events")
-	command := exec.Command("/bin/bash", filepath.Join(repo, "scripts", "05_start_es.sh"))
+	// The launcher makes the execution roots, which are missing here, and its
+	// host check then accepts them, although the caller's umask leaves what
+	// it makes writable by its group.
+	command := exec.Command("/bin/bash", "-c", `umask 002; exec /bin/bash "$1"`, "bash", filepath.Join(repo, "scripts", "05_start_es.sh"))
 	command.Env = auditControlledScriptEnv(t, append([]string{
 		"PATH=" + bin + string(os.PathListSeparator) + auditSafeScriptPath(t),
 		"LAUNCHER_EVENTS=" + events, "LAUNCHER_REAL_ID=" + realID, "LAUNCHER_FAKE_UID=" + fakeUID,

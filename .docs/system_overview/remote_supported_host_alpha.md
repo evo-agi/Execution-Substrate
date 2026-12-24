@@ -171,7 +171,11 @@ The sourced internal implementation is:
 
 This checker is evidence/projection only. Default behavior is `check_only`,
 non-mutating, and must not SSH by default, mutate services, change ownership,
-restart services, archive files, or delete anything.
+restart services, archive files, or delete anything. It makes its summary in a
+private temporary folder, which it removes when it ends, also when it fails or
+a signal such as Ctrl-C stops it, and prints or writes the summary only once it
+has passed the check for secrets. The folder of `--summary-path` must first pass
+`remote_alpha_prepare_output_dir`, and the path must not name a folder.
 
 The current schema name for that checker is:
 
@@ -3388,7 +3392,18 @@ copied to `.out`. Both `es-service-tls-renew` and
 `es-governance-tls-renew` refuse before stage, SSH, SCP, sudo, or contact.
 `--execute-renew` on status refuses before contact. The direct public renewal
 wrapper fails locally and does not source the old internal helper. The old
-internal helper remains committed, historical, and undispatched.
+internal helper remains committed, historical, and undispatched. It makes new
+keys only inside its private temporary folder, which it removes when it ends,
+also when it fails or a signal such as Ctrl-C stops it. It first copies every
+file that it replaces into a new backup folder and syncs that folder to disk.
+It makes no key and replaces no file when a copy or the backup's description
+cannot be written, or when the sync fails. A file that is not there needs no
+copy, and the renewal makes it; a file that it cannot look up, for example
+after a disk error, counts as one that it cannot copy. It stops at the first
+key, certificate or install that fails, before any service restart, and says
+whether a TLS file can have changed. When several runs in a row stop while
+they put new files in place, the backup folder of the first one holds the
+original files.
 The fixed remote wrapper is delivered as a bounded, single-quoted SSH remote
 command derived only from source-controlled bytes and validated stage
 directory, custody identity, scope, and digest operands; it is independent of
@@ -4381,6 +4396,8 @@ Renew behavior:
   custody/signing design.
 - It does not restart ES; client certificate renewal is recorded as not
   requiring service restart in this bounded route.
+- Status and renew remove the helper's private temporary folder when the
+  helper ends, also when it fails or a signal such as Ctrl-C stops it.
 
 Summary/evidence behavior:
 
@@ -4889,8 +4906,27 @@ it takes the lock, so a loose file another process holds is refused for its
 mode. Each tool that takes this lock makes a missing lock file `0600`. While
 another run holds the lock, the refusal of each tool names another run of
 that tool, every other tool that takes it and a locked shell from step 6 of
-the user identity runbook, and points to `fuser -v` to find the holder. `allow` and `revoke` copy the four files
-they may change into
+the user identity runbook, and points to `fuser -v` to find the holder.
+
+Every tool that rewrites a service config in `/etc/execution-substrate` holds
+this lock from its first read of a config to its last write of one, so none
+puts back what another changed in between: this helper, the ES and AGS
+upgrades, the signing key rotation, the recovery reissue, the ES config/TLS
+preparation, and the ARS and EGS hardening. The last three take it with
+`remote_alpha_take_user_identity_lock`, a function defined in
+`scripts/internal/remote_alpha_user_identity_lock.sh`; each carries a copy,
+because a helper staged to the host has only its own files there.
+`scripts/remote_alpha_service_config_lock_test.go` keeps the copies equal,
+and fails for a script in `scripts/` that names a service config, or the
+folder `/etc/execution-substrate`, until it lists the script as one that takes
+the lock or as one that needs none. It cannot see a script that gets the path
+from elsewhere, such as from an argument or from a systemd unit.
+Each request that such a tool makes with `curl` has a time limit, so a service
+that accepts a request and never answers fails its check, and the tool goes on
+to its end and lets go of the lock. The same test fails for a `curl` call
+without a limit.
+
+`allow` and `revoke` copy the four files they may change into
 `/etc/execution-substrate/user-ca/backups/<time>-<mode>-<name>/`, write each
 new file through a same-directory temporary file and a rename with the old
 owner, group and mode, and edit only the allowlist array, the namespace
@@ -5604,6 +5640,45 @@ The active repo-derived AGS service inputs for that landed step remain:
 - systemd drop-in dir `/etc/systemd/system/ags.service.d`
 - systemd drop-in path `/etc/systemd/system/ags.service.d/10-account.conf`
 
+### How Root Writes A Service's Config And TLS Files
+
+`Current invariant`: the ARS and EGS hardening helpers and the ES config/TLS
+preparation write a service's config and the files of its TLS folder only with
+`remote_alpha_write_service_file`
+(`scripts/internal/remote_alpha_service_file.sh`; each of the three carries an
+identical copy, because a helper is staged on its own, and a test keeps the
+copies identical). It writes a new file in the same folder, gives it the
+service's group and mode `0640` before the first byte, and renames it over the
+old one when it is complete and on disk. So:
+
+- no account but root and the service's group can open the new content at any
+  time
+- a reader sees the old file or the complete new one, and a descriptor opened
+  on the old file never shows the new content
+- a link at the file's name is replaced, not followed
+- a write that fails before the rename leaves the old file as it was and
+  removes the new one, and empty content and a group that does not exist are
+  refused; a helper that is killed in the middle of a write can leave the new
+  file behind, as `.<file name>.<random>.tmp` with the owner and mode it
+  already had
+- the function has the whole new content before it starts, from a file or from
+  a text that the helper holds, and never through a pipe from another process,
+  whose early end would look like the end of the content; for a long text, bash
+  uses a temporary file with mode `0600`, which it deletes before the function
+  starts, so that only a kill in between can leave it behind
+- after the rename the helper syncs the folder, so that a power cut cannot
+  bring the old file back; when only that fails, the file has its new content
+  already, and the helper says so and stops
+
+The TLS folder has its group and mode `0710` before the first file goes into
+it, and a helper stops at the first file that it cannot write. On a later run
+the source of each TLS file is the file itself, which is then written again
+with the same content.
+
+The helpers do not set a umask of their own: the summary folder and the
+systemd drop-in folder that they create must stay readable for the accounts
+that read them.
+
 ### Landed ARS De-root Step
 
 The ARS step in this tranche is already landed. It remains documented because
@@ -5633,7 +5708,9 @@ is:
 That command must be run as root because the current live Alpha posture keeps
 ARS config, the current source TLS material, and ARS writable state root-owned
 before the slice is applied, and `ds` must still not rely on passwordless sudo
-for this path.
+for this path. It rewrites `ars.json`, so it holds the user identity helper's
+lock for its whole run and refuses, changing nothing, while another tool holds
+it.
 
 Because the current shared `/etc/execution-substrate/tls` directory is already
 narrowed for the landed AGS seal at `root:ags`, this ARS de-root step must not
@@ -5799,7 +5876,9 @@ The repo-owned host-local hardening command for that EGS de-root step is:
 That command must be run as root because the current live Alpha posture keeps
 EGS config, the current source TLS material, and the inline signer material in
 that config root-owned before the slice is applied, and `ds` must still not
-rely on passwordless sudo for this path.
+rely on passwordless sudo for this path. It rewrites `egs.json`, so it holds
+the user identity helper's lock for its whole run and refuses, changing
+nothing, while another tool holds it.
 
 If the target host already has an `egs` user/group, the helper must prove that
 the pre-existing service account is still acceptably narrow for this slice
@@ -6080,6 +6159,9 @@ The required operator-staged flow for this slice is:
    `/etc/execution-substrate/es-tls`, the files beneath that dedicated TLS
    directory, and the configured summary path.
 5. Run the staged wrapper without `--check-only` only after those gates pass.
+   That run rewrites `es.json`, so it holds the user identity helper's lock
+   until it ends and refuses, changing nothing, while another tool holds it;
+   `--check-only` takes no lock.
 6. Preserve the apply summary, backup path, rollback notes, live
    `es.service` identity, and post-apply `/health` plus
    `GET /v1/executions:contract` status as the bounded post-apply evidence
@@ -6115,6 +6197,15 @@ Those local artifacts are hardening evidence/provenance only. They are not a
 new governed proof, they do not authorize a wider ES prep slice, and they do
 not change the host-local apply summary contract under
 `/var/tmp/execution-substrate-remote-alpha/es-config-tls-prep-summary.json`.
+
+The wrapper saves `es-config-tls-apply-summary.json` only when this run's apply
+wrote it, also after failed checks: apply names the summary on its stdout once
+it has written it. With `--apply` the wrapper first removes an earlier run's
+apply summary and stdout from the output folder. So after an apply that was
+refused, for example because another tool holds the lock, the folder holds no
+apply summary. When the connection breaks during apply, the wrapper cannot
+see whether apply still runs, and its message names the path to look at on
+the host. A file there can be an earlier run's.
 
 That machine-readable prep record must keep the live bridge explicit through
 `slice.classification`, `slice.not_a_new_happy_path_proof`, and
@@ -6585,9 +6676,9 @@ The required operator flow for this binary-deployment surface is:
    and systemd's `@` prefix running another program are each refused. A
    config check that a signal ends is a blocker that says so.
 4. Preserve the apply summary, backup path, rollback notes, exact changed
-   binary paths, preserved live `es.service` identity, and post-restart
-   `/health` plus `GET /v1/executions:contract` validation as the bounded
-   post-apply evidence set. The helper staging record must distinguish
+   binary paths, preserved live `es.service` identity, and the `/health`,
+   `GET /v1/executions:contract` and running-binary validation as the
+   bounded post-apply evidence set. The helper staging record must distinguish
    `sudo_unavailable` from `wrapper_tooling_error`, record whether staging
    occurred, whether the check-only helper ran, and whether transient staging
    was removed.
@@ -6604,10 +6695,25 @@ The required operator flow for this binary-deployment surface is:
    the limit. When ES is not ready in time, `health` is a blocker that gives
    ES's last answer, `contract` is a blocker that says the probe was
    skipped, and apply exits 1. When `healthcheck.env` or the address in
-   `es.json` no longer lets apply probe the restarted ES, both are blockers
-   too, never a pass that was not observed. Either way the installed
-   binaries stay in place, and the summary holds the backup path and
-   rollback notes. `scripts/remote_alpha_deploy_es_binaries_test.go` holds
+   `es.json` no longer lets apply probe ES, both are blockers too, never a
+   pass that was not observed. Either way the installed binaries stay in
+   place, and the summary of an apply that installed them holds the backup
+   path and rollback notes.
+   Apply also reads the program that the main process of `es.service` runs,
+   from `/proc/<MainPID>/exe`, since a file can change on disk while the old
+   program keeps running. When that program is not the payload's `es`, or
+   apply cannot read it, `running_es_binary` is a blocker that says what to
+   do next.
+   When both binaries are already the payload's, apply installs nothing,
+   makes no backup and restarts nothing, but makes the same checks, because
+   an earlier apply can have installed them and ended before ES ran them.
+   Its summary then has no `changed_paths` and `result.non_mutating=true`,
+   and it passes only for an ES that runs the payload's `es` and is ready.
+   With `--ssh-target --apply` the wrapper runs apply on the host in that
+   case too.
+   `scripts/remote_alpha_deploy_es_binaries_in_place_test.go` holds the
+   running-binary check and the apply with nothing to install.
+   `scripts/remote_alpha_deploy_es_binaries_test.go` holds
    the wait, the tool's own 60-second limit, each kind of answer ES's rule
    refuses, the order of the calls, the blockers, and the refusal of a
    test's wait over 60 seconds before anything is installed.
@@ -6616,7 +6722,14 @@ The required operator flow for this binary-deployment surface is:
    `/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`,
    which the SSH user makes `0700`, so the SSH user can read it, unless
    `--remote-summary-path` names another file; the wrapper then fetches it
-   to `es-binary-deployment-apply-summary.json`. Root refuses to write the
+   to `es-binary-deployment-apply-summary.json`. It does so only when apply
+   names the summary last on its stdout, which apply does once it has written
+   it: without that line, a file at the path is incomplete or an earlier
+   run's. With `--apply` the wrapper first removes an earlier run's file of
+   that name from the output folder, so a run that stops, at whatever step,
+   leaves none there.
+   `scripts/remote_alpha_stage_es_binaries_apply_summary_test.go` holds this.
+   Root refuses to write the
    summary through a symbolic link, and then names the backup path in its
    error instead. A hard link at that path is not refused: root writes the
    summary into the file it links to and makes that file mode `0644`. The
@@ -6637,12 +6750,15 @@ The required operator flow for this binary-deployment surface is:
    the artifact root, which may hold the summary's only copy, and the
    wrapper names the summary's path; if the host shows that apply wrote no
    summary, the wrapper says so and the cleanup removes the artifact root
-   as always. Either way the wrapper fails as `wrapper_tooling_error`, and
-   when it keeps the artifact root the staging record says transient
-   staging was not removed. A kept summary is in `/tmp`, so copy it before
-   the host restarts. `scripts/remote_alpha_stage_es_binaries_test.go`
-   holds the summary paths, the fetch, the host's three answers and the
-   kept artifact root, with and without `--interactive-sudo`.
+   as always. When the connection broke while apply ran, an absent summary
+   counts as an answer the host cannot give, because apply may still write
+   it. The same holds when apply's stdout cannot be fetched. Either way the
+   wrapper fails as `wrapper_tooling_error`, and when it keeps the artifact
+   root the staging record says transient staging was not removed.
+   A kept summary is in `/tmp`, so copy it before the host restarts.
+   `scripts/remote_alpha_stage_es_binaries_test.go` holds the summary paths,
+   the fetch, the host's three answers and the kept artifact root, with and
+   without `--interactive-sudo`.
 6. Do not widen this helper flow into service-user changes, config/TLS
    rewrites, staging/results ownership changes, Nomad task-user changes,
    helper or selector redesign, Vault handoff redesign, or governed proof.
@@ -7426,6 +7542,21 @@ health check, ES `/health`, and ES `GET /v1/executions:contract`. Lowest-cost
 governed execution smoke must run only when the operator supplies the
 documented smoke profile plus command; otherwise the summary must record that
 smoke as `skipped`, not passed.
+
+The Vault health check asks the URL given with `--vault-health-url`, or else
+`/v1/sys/health` at the Vault config's `api_addr`, or at its first listener's
+address when it has no `api_addr`. That URL must be a plain `http` or `https`
+URL: a host, an optional port and an optional path, with no user name.
+Check-only reports any other as the blocker `vault_health_url`, and apply
+refuses it before it makes a backup or changes anything, also when an earlier
+preflight passed. When the Vault config is HCL, `#`, `//` and `/* */` start a
+comment only outside a quoted string, so an address keeps its `//`.
+That check trusts the CA file given with `--vault-health-cacert-path`. Without
+one it trusts the first `tls_client_ca_file` of the Vault config's listeners,
+or, when no listener names one or `--vault-health-url` is given, the `CA_CERT`
+of `healthcheck.env`. Give the flag when another CA signed Vault's own
+certificate. Each of the post-apply requests has a time limit.
+`scripts/remote_alpha_migrate_vault_health_url_test.go` holds this.
 
 The explicit non-claims for that surface must stay label-based and include:
 
@@ -8625,9 +8756,8 @@ writing it. The lock ends with the process, also on a `SIGKILL`.
 `apply` and `rollback` also hold the user identity helper's lock
 (`/run/execution-substrate-remote-alpha-user-identity.lock`, section
 "Remote Alpha User Caller Identities") for their whole run, from before
-their first read of a config: that helper, the ES upgrade, the AGS upgrade
-and the recovery reissue write `ags.json` or `es.json` too and take the same
-lock. While
+their first read of a config: every other tool that rewrites a service config
+takes the same lock (that section, "Applying, rollback and evidence"). While
 another run holds it, `apply` and `rollback` refuse before they read a
 config or a backup, and change nothing; a second `apply` or `rollback` of
 this rotation is refused on this lock first. An `apply` that fails after it
