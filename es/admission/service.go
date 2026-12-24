@@ -1693,7 +1693,7 @@ func digestBytes(data []byte) string {
 }
 
 func isLabeledSHA256Digest(value string) bool {
-	return labeledSHA256DigestPattern.MatchString(strings.TrimSpace(value))
+	return labeledSHA256DigestPattern.MatchString(value)
 }
 
 func isReservedRuntimeEnvKey(key string) bool {

@@ -124,7 +124,7 @@ func a1ReadCustodyFixture(t *testing.T) (*PrivateReplayCustody, durableClaimReco
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = custody.Close() })
-	t.Cleanup(func() { a1ReadClearHooks(custody.store) })
+	t.Cleanup(func() { a1ReadClearHooks(custody.sqliteStore()) })
 	frozen, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
 	if err != nil {
 		t.Fatal(err)
@@ -142,21 +142,21 @@ func TestReplayOriginalKeyReadCallerRefusal(t *testing.T) {
 		if err != nil || grant.permit == nil {
 			t.Fatalf("setup grant: %v", err)
 		}
-		before := a1ReadSnapshot(t, custody.store, keys)
+		before := a1ReadSnapshot(t, custody.sqliteStore(), keys)
 		requestCtx, stop := context.WithCancel(context.Background())
 		defer stop()
 		reached := false
-		custody.store.a1ReadAfterBegin = func(*sql.Conn) error {
+		custody.sqliteStore().a1ReadAfterBegin = func(*sql.Conn) error {
 			reached = true
 			stop()
 			return nil
 		}
 		publication, err := custody.PublishSealedSynthetic(requestCtx, frozen, grant)
-		a1ReadClearHooks(custody.store)
+		a1ReadClearHooks(custody.sqliteStore())
 		if !reached || !errors.Is(err, errClaimStoreUnavailable) || publication.descriptor.valid() {
 			t.Errorf("pre-Seal refusal: reached=%t valid=%t error=%v", reached, publication.descriptor.valid(), err)
 		}
-		if !grant.permit.used || grant.permit.consume(custody.store, keys.envelopeID, keys.envelopeFP, frozen.digest) {
+		if !grant.permit.used || grant.permit.consume(custody.sqliteStore(), keys.envelopeID, keys.envelopeFP, frozen.digest) {
 			t.Error("failed publication restored consumed permit")
 		}
 		path := filepath.Join(root, "objects", "v1", fmt.Sprintf("%x", frozen.objectID))
@@ -164,7 +164,7 @@ func TestReplayOriginalKeyReadCallerRefusal(t *testing.T) {
 		if err != nil || len(empty) != 0 {
 			t.Errorf("inert candidate file not retained empty: size=%d error=%v", len(empty), err)
 		}
-		if after := a1ReadSnapshot(t, custody.store, keys); after != before {
+		if after := a1ReadSnapshot(t, custody.sqliteStore(), keys); after != before {
 			t.Errorf("failed publication changed durable facts: before=%+v after=%+v", before, after)
 		}
 		fresh, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
@@ -201,21 +201,21 @@ func TestReplayOriginalKeyReadCallerRefusal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		before := a1ReadSnapshot(t, custody.store, keys)
+		before := a1ReadSnapshot(t, custody.sqliteStore(), keys)
 		requestCtx, stop := context.WithCancel(context.Background())
 		defer stop()
 		reached := false
-		custody.store.a1ReadAfterBegin = func(*sql.Conn) error {
+		custody.sqliteStore().a1ReadAfterBegin = func(*sql.Conn) error {
 			reached = true
 			stop()
 			return nil
 		}
 		_, created, err := custody.EstablishSyntheticClaim(requestCtx, frozen, publication)
-		a1ReadClearHooks(custody.store)
+		a1ReadClearHooks(custody.sqliteStore())
 		if !reached || created || !errors.Is(err, errClaimStoreUnavailable) {
 			t.Errorf("preclaim refusal: reached=%t created=%t error=%v", reached, created, err)
 		}
-		if after := a1ReadSnapshot(t, custody.store, keys); after != before {
+		if after := a1ReadSnapshot(t, custody.sqliteStore(), keys); after != before {
 			t.Errorf("failed preclaim changed durable facts: before=%+v after=%+v", before, after)
 		}
 		current, err := os.ReadFile(path)
@@ -251,11 +251,11 @@ func TestReplayOriginalKeyReadCallerRefusal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		before := a1ReadSnapshot(t, custody.store, keys)
+		before := a1ReadSnapshot(t, custody.sqliteStore(), keys)
 		requestCtx, stop := context.WithCancel(context.Background())
 		defer stop()
 		reached, callbacks := false, 0
-		custody.store.a1ReadAfterBegin = func(*sql.Conn) error {
+		custody.sqliteStore().a1ReadAfterBegin = func(*sql.Conn) error {
 			reached = true
 			stop()
 			return nil
@@ -264,11 +264,11 @@ func TestReplayOriginalKeyReadCallerRefusal(t *testing.T) {
 			callbacks++
 			return nil
 		})
-		a1ReadClearHooks(custody.store)
+		a1ReadClearHooks(custody.sqliteStore())
 		if !reached || !errors.Is(err, errClaimStoreUnavailable) || callbacks != 0 {
 			t.Errorf("authenticated read refusal: reached=%t callbacks=%d error=%v", reached, callbacks, err)
 		}
-		if after := a1ReadSnapshot(t, custody.store, keys); after != before {
+		if after := a1ReadSnapshot(t, custody.sqliteStore(), keys); after != before {
 			t.Errorf("failed authenticated read changed durable facts: before=%+v after=%+v", before, after)
 		}
 		current, err := os.ReadFile(path)
@@ -499,8 +499,8 @@ func TestReplayClaimC1UncertainConnectionQuarantine(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer custody.Close()
-	custody.store.db.SetMaxOpenConns(1)
-	custody.store.db.SetMaxIdleConns(1)
+	custody.sqliteStore().db.SetMaxOpenConns(1)
+	custody.sqliteStore().db.SetMaxIdleConns(1)
 	frozen, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
 	if err != nil {
 		t.Fatal(err)
@@ -525,7 +525,7 @@ func TestReplayClaimC1UncertainConnectionQuarantine(t *testing.T) {
 	if !errors.Is(err, errClaimStoreCommitUnknown) || created || attempt.expected.validate() != nil {
 		t.Fatalf("pre-COMMIT failure was reported as successful: created=%t error=%v", created, err)
 	}
-	independentDB, independentConn := c1IndependentSQLiteConn(t, custody.store.path)
+	independentDB, independentConn := c1IndependentSQLiteConn(t, custody.sqliteStore().path)
 	defer independentDB.Close()
 	defer independentConn.Close()
 	var committed int
@@ -539,10 +539,10 @@ func TestReplayClaimC1UncertainConnectionQuarantine(t *testing.T) {
 	if _, err := independentConn.ExecContext(ctx, "ROLLBACK"); err != nil {
 		t.Fatal(err)
 	}
-	if stats := custody.store.db.Stats(); stats.Idle != 0 || stats.OpenConnections != 0 {
+	if stats := custody.sqliteStore().db.Stats(); stats.Idle != 0 || stats.OpenConnections != 0 {
 		t.Fatalf("uncertain claim connection remained in the usable pool: idle=%d open=%d", stats.Idle, stats.OpenConnections)
 	}
-	held, err := custody.store.db.Conn(ctx)
+	held, err := custody.sqliteStore().db.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,7 +565,7 @@ func TestReplayClaimC1UncertainConnectionQuarantine(t *testing.T) {
 	if visible, err := os.ReadFile(unclaimedPath); err != nil || !bytes.Equal(visible, unclaimedBytes) {
 		t.Fatalf("unclaimed file was changed or removed: %v", err)
 	}
-	custody.store.claimCommit = nil
+	custody.sqliteStore().claimCommit = nil
 	later, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
 	if err != nil {
 		t.Fatal(err)
@@ -597,8 +597,8 @@ func TestReplayClaimC1CommittedResponseLossUsesFreshConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer custody.Close()
-	custody.store.db.SetMaxOpenConns(1)
-	custody.store.db.SetMaxIdleConns(1)
+	custody.sqliteStore().db.SetMaxOpenConns(1)
+	custody.sqliteStore().db.SetMaxIdleConns(1)
 	frozen, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
 	if err != nil {
 		t.Fatal(err)
@@ -618,10 +618,10 @@ func TestReplayClaimC1CommittedResponseLossUsesFreshConnection(t *testing.T) {
 	if !errors.Is(err, errClaimStoreCommitUnknown) || created {
 		t.Fatalf("lost COMMIT response reported known success: created=%t error=%v", created, err)
 	}
-	if stats := custody.store.db.Stats(); stats.Idle != 0 || stats.OpenConnections != 0 {
+	if stats := custody.sqliteStore().db.Stats(); stats.Idle != 0 || stats.OpenConnections != 0 {
 		t.Fatalf("completed uncertain connection remained pooled: idle=%d open=%d", stats.Idle, stats.OpenConnections)
 	}
-	independentDB, independentConn := c1IndependentSQLiteConn(t, custody.store.path)
+	independentDB, independentConn := c1IndependentSQLiteConn(t, custody.sqliteStore().path)
 	defer independentDB.Close()
 	defer independentConn.Close()
 	var committed int
@@ -629,7 +629,7 @@ func TestReplayClaimC1CommittedResponseLossUsesFreshConnection(t *testing.T) {
 		opaqueRefBytes(record.claim.caller.ref), opaqueRefBytes(record.claim.submitKey.ref)).Scan(&committed); err != nil || committed != 1 {
 		t.Fatalf("completed claim not durable: count=%d error=%v", committed, err)
 	}
-	held, err := custody.store.db.Conn(ctx)
+	held, err := custody.sqliteStore().db.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -664,8 +664,8 @@ func TestReplayClaimD1BeginResponseLossQuarantine(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer custody.Close()
-	custody.store.db.SetMaxOpenConns(1)
-	custody.store.db.SetMaxIdleConns(1)
+	custody.sqliteStore().db.SetMaxOpenConns(1)
+	custody.sqliteStore().db.SetMaxIdleConns(1)
 	frozen, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
 	if err != nil {
 		t.Fatal(err)
@@ -685,12 +685,12 @@ func TestReplayClaimD1BeginResponseLossQuarantine(t *testing.T) {
 	}
 	var executed bool
 	var original uintptr
-	custody.store.beginImmediateAttempt = d1LostBeginHook(t, &executed, &original)
+	custody.sqliteStore().beginImmediateAttempt = d1LostBeginHook(t, &executed, &original)
 	attempt, created, err := custody.EstablishSyntheticClaim(ctx, frozen, publication)
 	if !executed || original == 0 || err == nil || created || attempt.expected.validate() != nil {
 		t.Fatalf("BEGIN response loss was not exercised or authorized a claim: executed=%t created=%t error=%v", executed, created, err)
 	}
-	independentDB, independentConn := c1IndependentSQLiteConn(t, custody.store.path)
+	independentDB, independentConn := c1IndependentSQLiteConn(t, custody.sqliteStore().path)
 	defer independentDB.Close()
 	defer independentConn.Close()
 	var durable int
@@ -707,11 +707,11 @@ func TestReplayClaimD1BeginResponseLossQuarantine(t *testing.T) {
 	if !errors.Is(err, errClaimStoreUnavailable) {
 		t.Fatalf("BEGIN uncertainty did not fail unavailable: %v", err)
 	}
-	if stats := custody.store.db.Stats(); stats.Idle != 0 || stats.OpenConnections != 0 {
+	if stats := custody.sqliteStore().db.Stats(); stats.Idle != 0 || stats.OpenConnections != 0 {
 		t.Fatalf("D1 claim connection remained pooled: idle=%d open=%d", stats.Idle, stats.OpenConnections)
 	}
-	custody.store.beginImmediateAttempt = nil
-	conn, err := custody.store.checkedConn(ctx)
+	custody.sqliteStore().beginImmediateAttempt = nil
+	conn, err := custody.sqliteStore().checkedConn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -893,7 +893,7 @@ func TestReplayPublicationFaultAndIdentity(t *testing.T) {
 			t.Fatalf("same-store checked read called=%v error=%v", called, err)
 		}
 		var count int64
-		if err := custody.store.db.QueryRowContext(ctx, `SELECT granted_count FROM reliable_submit_seal_use WHERE envelope_key_id=?`, keys.envelopeID).Scan(&count); err != nil || count != 1 {
+		if err := custody.sqliteStore().db.QueryRowContext(ctx, `SELECT granted_count FROM reliable_submit_seal_use WHERE envelope_key_id=?`, keys.envelopeID).Scan(&count); err != nil || count != 1 {
 			t.Fatalf("same-store grant count=%d error=%v", count, err)
 		}
 	})
@@ -931,11 +931,11 @@ func TestReplayPublicationFaultAndIdentity(t *testing.T) {
 		assertCount := func(custody *PrivateReplayCustody, want int64) {
 			t.Helper()
 			var count int64
-			if err := custody.store.db.QueryRowContext(ctx, `SELECT granted_count FROM reliable_submit_seal_use WHERE envelope_key_id=?`, keys.envelopeID).Scan(&count); err != nil || count != want {
+			if err := custody.sqliteStore().db.QueryRowContext(ctx, `SELECT granted_count FROM reliable_submit_seal_use WHERE envelope_key_id=?`, keys.envelopeID).Scan(&count); err != nil || count != want {
 				t.Fatalf("grant count=%d want=%d error=%v", count, want, err)
 			}
 			var claims int
-			if err := custody.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&claims); err != nil || claims != 0 {
+			if err := custody.sqliteStore().db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&claims); err != nil || claims != 0 {
 				t.Fatalf("codec-3 claims=%d error=%v", claims, err)
 			}
 		}
@@ -1028,7 +1028,7 @@ func TestReplayPublicationFaultAndIdentity(t *testing.T) {
 				t.Fatalf("fault associated a claim: %v", err)
 			}
 			var claims int
-			if err := custody.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&claims); err != nil || claims != 0 {
+			if err := custody.sqliteStore().db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&claims); err != nil || claims != 0 {
 				t.Fatalf("fault claim count=%d error=%v", claims, err)
 			}
 			called := false
@@ -1336,7 +1336,7 @@ func runReplayObjectFIFOChild(t *testing.T, scenario string) {
 			t.Fatalf("FIFO preclaim created=%v error=%v", created, err)
 		}
 		var count int64
-		if err := custody.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&count); err != nil || count != 0 {
+		if err := custody.sqliteStore().db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&count); err != nil || count != 0 {
 			t.Fatalf("FIFO preclaim row count=%d error=%v", count, err)
 		}
 		called := false
@@ -1355,7 +1355,7 @@ func runReplayObjectFIFOChild(t *testing.T, scenario string) {
 			t.Fatalf("FIFO claimed callback=%v error=%v", called, err)
 		}
 		var count int64
-		if err := custody.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&count); err != nil || count != 1 {
+		if err := custody.sqliteStore().db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reliable_submit_claims WHERE codec_version=3`).Scan(&count); err != nil || count != 1 {
 			t.Fatalf("FIFO claimed row count=%d error=%v", count, err)
 		}
 	}
@@ -1653,10 +1653,10 @@ func TestPrivateReplaySharedObjectAllocation(t *testing.T) {
 				t.Fatalf("shared bound won=%d refused=%d names=%d: %v", won, full, len(files), err)
 			}
 			var reserved, claims int
-			if err := a.store.db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&reserved); err != nil || reserved != 2 {
+			if err := a.sqliteStore().db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&reserved); err != nil || reserved != 2 {
 				t.Fatalf("durable reservations changed: %d, %v", reserved, err)
 			}
-			if err := a.store.db.QueryRow("SELECT count(*) FROM reliable_submit_claims").Scan(&claims); err != nil || claims != 0 {
+			if err := a.sqliteStore().db.QueryRow("SELECT count(*) FROM reliable_submit_claims").Scan(&claims); err != nil || claims != 0 {
 				t.Fatalf("publication made a claim: %d, %v", claims, err)
 			}
 		})
@@ -1681,7 +1681,7 @@ func TestPrivateReplaySharedObjectAllocation(t *testing.T) {
 			var original uintptr
 			var calls, rescue, release int
 			expired := false
-			c.allocatorTest = &replayAllocatorTestHooks{
+			c.sqliteStore().allocatorTest = &replayAllocatorTestHooks{
 				begin: func(ctx context.Context, conn *sql.Conn) error {
 					original = d1DriverConnIdentity(t, conn)
 					if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
@@ -1691,12 +1691,6 @@ func TestPrivateReplaySharedObjectAllocation(t *testing.T) {
 						return injected
 					}
 					return nil
-				},
-				afterCreate: func(fd int) {
-					createFD = fd
-					if fault == "CancelAfterExclusiveCreate" {
-						stop()
-					}
 				},
 				rollback: func(ctx context.Context, conn *sql.Conn) error {
 					if ctx.Err() != nil {
@@ -1735,8 +1729,15 @@ func TestPrivateReplaySharedObjectAllocation(t *testing.T) {
 				},
 				beforePoolReturn: func() { release++ },
 			}
+			c.allocatorAfterCreate = func(fd int) {
+				createFD = fd
+				if fault == "CancelAfterExclusiveCreate" {
+					stop()
+				}
+			}
 			p, err := c.PublishSealedSynthetic(ctx, frozen, grant)
-			c.allocatorTest = nil
+			c.sqliteStore().allocatorTest = nil
+			c.allocatorAfterCreate = nil
 			if !errors.Is(err, errClaimStoreUnavailable) || p.descriptor.ref != "" || !grant.permit.used {
 				t.Fatalf("failed allocation returned authority: %v", err)
 			}
@@ -1774,9 +1775,9 @@ func TestPrivateReplaySharedObjectAllocation(t *testing.T) {
 				t.Errorf("discard/rescue/release %d/%d/%d", calls, rescue, release)
 			}
 			if fault != "DoubleDiscardWithholds" {
-				assertLegacyCASIndependentWriter(t, c.store.path)
+				assertLegacyCASIndependentWriter(t, c.sqliteStore().path)
 				var reserved, claims int
-				err := c.store.db.QueryRow("SELECT sum(granted_count), (SELECT count(*) FROM reliable_submit_claims) FROM reliable_submit_seal_use").Scan(&reserved, &claims)
+				err := c.sqliteStore().db.QueryRow("SELECT sum(granted_count), (SELECT count(*) FROM reliable_submit_claims) FROM reliable_submit_seal_use").Scan(&reserved, &claims)
 				if err != nil || reserved != 1 || claims != 0 {
 					t.Fatalf("failed allocation durable state %d/%d: %v", reserved, claims, err)
 				}
@@ -1904,7 +1905,7 @@ func TestPrivateReplayScope1PublicationPreflight(t *testing.T) {
 				t.Fatal("a consumed permit published twice")
 			}
 			var reserved int
-			if err := issuer.store.db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&reserved); err != nil || reserved != 1 {
+			if err := issuer.sqliteStore().db.QueryRow("SELECT sum(granted_count) FROM reliable_submit_seal_use").Scan(&reserved); err != nil || reserved != 1 {
 				t.Fatalf("permit trial altered durable reservations: %d %v", reserved, err)
 			}
 		})

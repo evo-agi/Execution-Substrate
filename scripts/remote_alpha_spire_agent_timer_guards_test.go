@@ -655,8 +655,52 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 		a.units[spireAgentHelperRefreshUnit+".timer"]["NeedDaemonReload"] = "yes"
 		_, doc = a.run("inspect-seeded")
-		if doc["ok"] != true || len(doc["plan"].([]any)) != 1 || !strings.Contains(doc["plan"].([]any)[0].(string), "run systemctl daemon-reload") {
+		if doc["ok"] != true || len(doc["plan"].([]any)) != 1 || !strings.Contains(doc["plan"].([]any)[0].(string), "run systemctl daemon-reload") ||
+			!strings.HasSuffix(doc["plan"].([]any)[0].(string), "; on a failure run systemctl daemon-reload again") {
 			t.Fatalf("pin did not plan a daemon-reload for a unit systemd has not loaded: %v", doc)
+		}
+	})
+	// The plan line's ending says what a failed install puts back: the files
+	// this run writes, or the timer it enables when it writes none. The rest
+	// of the line stays the same in all three cases.
+	t.Run("plan_ending_matches_what_a_failed_install_puts_back", func(t *testing.T) {
+		for _, c := range []struct {
+			name, ending string
+			setup        func(t *testing.T, a *spireAgentGuardRoot)
+		}{
+			{"two_or_more_files", "; on a failure put these files back as they were", nil},
+			{"one_file", "; on a failure put this file back as it was", func(t *testing.T, a *spireAgentGuardRoot) {
+				if _, doc := a.run("inspect-seeded"); doc["ok"] != true {
+					t.Fatalf("seeding the timer files: %v", doc)
+				}
+				a.chmod(a.layout["installed_helper_path"].(string), 0o664)
+			}},
+			{"no_file", "; on a failure disable " + spireAgentHelperRefreshUnit + ".timer again", func(t *testing.T, a *spireAgentGuardRoot) {
+				if _, doc := a.run("inspect-seeded"); doc["ok"] != true {
+					t.Fatalf("seeding the timer files: %v", doc)
+				}
+			}},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				a := newSPIREAgentGuardRoot(t, python, openssl)
+				if c.setup != nil {
+					c.setup(t, a)
+				}
+				_, doc := a.run("inspect")
+				if doc["ok"] != true {
+					t.Fatalf("inspect: %v", doc)
+				}
+				plan, _ := doc["plan"].([]any)
+				if len(plan) != 1 {
+					t.Fatalf("inspect planned %v, want one line", plan)
+				}
+				line := plan[0].(string)
+				middle := "run systemctl daemon-reload and enable --now " + spireAgentHelperRefreshUnit + ".timer, so that systemd runs refresh --apply from " +
+					a.layout["installed_helper_path"].(string) + " at *-*-* 00/6:00:00"
+				if !strings.Contains(line, middle) || !strings.HasSuffix(line, c.ending) {
+					t.Fatalf("plan line %q does not keep %q and end with %q", line, middle, c.ending)
+				}
+			})
 		}
 	})
 	t.Run("install_whose_unit_gains_a_drop_in_is_rolled_back", func(t *testing.T) {
