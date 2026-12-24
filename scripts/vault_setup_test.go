@@ -1316,6 +1316,12 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 	t.Parallel()
 	h := newVaultHost(t)
 	h.init(t)
+	remove := func(name string) {
+		t.Helper()
+		if err := os.Remove(h.path(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	root := h.root(t)
 	root.call(t, http.MethodPost, "sys/auth/userpass", map[string]any{"type": "userpass"})
 	root.call(t, http.MethodPost, "sys/mounts/more", map[string]any{"type": "kv"})
@@ -1337,6 +1343,12 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 		if status, _ := client.request(t, http.MethodGet, "auth/token/lookup-self", nil); status != http.StatusForbidden {
 			t.Errorf("a root token from before still works: HTTP %d", status)
 		}
+	}
+	// es signs nothing, so it never gets a key, whatever the key's name is.
+	remove("etc/secret-store/es.json")
+	h.configure(t).requireFailure(t, "signing key es-signing-1")
+	if keys := h.settings(t, "es").SigningKeys; len(keys) != 0 {
+		t.Errorf("es has the signing keys %v", keys)
 	}
 	root = h.root(t)
 	for _, path := range []string{"sys/auth/userpass", "sys/mounts/more", "sys/audit/second", "sys/policies/acl/everyth%C3%AFng", "auth/cert/certs/somebody"} {
@@ -1372,12 +1384,6 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 	root.names(t, "transit/keys")
 	const agsSettings, egsSettings = "etc/secret-store/ags.json", "etc/secret-store/egs.json"
 	settings := h.read(t, agsSettings)
-	remove := func(name string) {
-		t.Helper()
-		if err := os.Remove(h.path(name)); err != nil {
-			t.Fatal(err)
-		}
-	}
 	remove(agsSettings)
 	h.configure(t).requireFailure(t, "vault setup: Vault refused GET transit/keys?list=true with HTTP 429: ")
 	h.root(t).call(t, http.MethodDelete, "sys/quotas/rate-limit/slow", nil)
