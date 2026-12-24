@@ -362,6 +362,7 @@ type executeLoopSummary struct {
 	FailureCategory      string `json:"failure_category"`
 	Message              string `json:"message"`
 	ErrorCode            string `json:"error_code"`
+	HTTPStatus           *int   `json:"http_status"`
 	NextStep             string `json:"next_step"`
 	ArtifactDigest       string `json:"artifact_digest"`
 	IntentDigest         string `json:"intent_digest"`

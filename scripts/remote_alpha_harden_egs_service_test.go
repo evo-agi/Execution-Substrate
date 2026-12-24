@@ -382,10 +382,10 @@ ExecStart=%s -config %s
 		arsBinaryPath,
 		arsConfigPath,
 		"egs",
-		"egs:x:993:",
+		fmt.Sprintf("egs:x:%d:", os.Getgid()),
 		[]string{
-			"egs:x:993:993::/nonexistent:/usr/sbin/nologin",
-			"alice:x:1000:1000::/home/alice:/bin/zsh",
+			fmt.Sprintf("egs:x:993:%d::/nonexistent:/usr/sbin/nologin", os.Getgid()),
+			fmt.Sprintf("alice:x:1000:%d::/home/alice:/bin/zsh", os.Getgid()+1),
 		},
 		ownerships,
 	)
