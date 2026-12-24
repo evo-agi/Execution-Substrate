@@ -232,6 +232,10 @@ func TestLoadRulesRefusesWhatESDoesNotTake(t *testing.T) {
 		{"a carriage return", "\r\n" + good, "line 1 of the rules has a character that is not plain ASCII"},
 		{"a NUL", good + "\x00", "is not plain ASCII"},
 		{"a DEL", good + "\x7f", "is not plain ASCII"},
+		{"a comment that Cedar does not have", "// why\n/* why */\n" + good, "line 2 of the rules starts a comment with /*, which Cedar does not take: start each line of a comment with //"},
+		{"such a comment in a rule", ownerpolicytest.Rule("in", `true /* && context.cpu < 5 */`, "run"), "of the rules starts a comment with /*"},
+		{"such a comment after a string with slashes", ownerpolicytest.Rule("in", `resource.publisher != "spiffe://a" /* or b */`, "run"), "of the rules starts a comment with /*"},
+		{"such a comment after a string with a quote", ownerpolicytest.Rule("in", `resource.publisher != "a\"" /* or b */`, "run"), "of the rules starts a comment with /*"},
 		{"text over the limit", strings.Repeat(" ", ownerpolicy.MaxRulesBytes+1), "and ES takes at most 131072"},
 	} {
 		if rules, err := ownerpolicy.LoadRules(c.rules); err == nil || rules != nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "\n") {
@@ -254,6 +258,8 @@ func TestLoadRulesRefusesWhatESDoesNotTake(t *testing.T) {
 		"a tab":            "\t" + good,
 		"a comment":        "// why\n" + good,
 		"a tilde":          "// ~\n" + good,
+		"a star after //":  "// /* why */\n" + good,
+		"a star in a text": ownerpolicytest.Rule("s", `resource.publisher != "/*" && resource.publisher != "\"/*"`, "run"),
 		"a Cedar escape":   ownerpolicytest.Rule("e", `resource.publisher == "caf\u{e9}"`, "run"),
 		"the longest text": good + strings.Repeat(" ", ownerpolicy.MaxRulesBytes-len(good)),
 	} {
