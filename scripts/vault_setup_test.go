@@ -1940,6 +1940,32 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 		h.write(t, settingsFile, newest)
 	})
 
+	t.Run("after the first key was taken away", func(t *testing.T) {
+		const egsFile = "etc/secret-store/egs.json"
+		var settings map[string]any
+		if err := json.Unmarshal(h.read(t, egsFile), &settings); err != nil {
+			t.Fatal(err)
+		}
+		settings["signing_keys"] = settings["signing_keys"].([]any)[1:]
+		text, err := json.Marshal(settings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.write(t, egsFile, text)
+		root := h.root(t)
+		root.call(t, http.MethodPost, "transit/keys/egs-signing-1/config", map[string]any{"deletion_allowed": true})
+		root.call(t, http.MethodDelete, "transit/keys/egs-signing-1", nil)
+		h.configure(t).requireGood(t)
+		next(t, "egs")
+		var names []string
+		for _, key := range h.settings(t, "egs").SigningKeys {
+			names = append(names, key.Name)
+		}
+		if !slices.Equal(names, []string{"egs-signing-2", "egs-signing-3"}) {
+			t.Errorf("egs has the keys %v", names)
+		}
+	})
+
 	t.Run("with somebody else in Vault while the key is made", func(t *testing.T) {
 		h.prefix = []string{"/usr/bin/env", "STRANGER=make_signing_key"}
 		run := withNewKey(t)
