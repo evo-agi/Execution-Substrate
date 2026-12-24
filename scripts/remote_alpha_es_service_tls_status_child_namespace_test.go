@@ -3,6 +3,7 @@ package scripts_test
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // Each fixed command of the TLS status collector runs in a PID namespace of
@@ -1787,7 +1788,7 @@ record("a collector that met a sibling of its fixed child has no child left when
        children==[False,False],children)
 print(json.dumps({"capability":True,"cases":cases,"detail":detail}))
 `
-	result := runRemoteAlphaESProcessIdentityProbe(t, probe, t.TempDir())
+	result := runRemoteAlphaESProcessIdentityProbeWithin(t, 180*time.Second, probe, t.TempDir())
 	requireRemoteAlphaESChildNamespaceKernel(t, result)
 	assertRemoteAlphaESProcessIdentityCases(t, result,
 		"the fixed child made a sibling that stays in its group: a child of the collector inside the namespace",

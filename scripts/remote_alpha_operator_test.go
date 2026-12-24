@@ -84,10 +84,21 @@ type remoteAlphaPrivacyRun struct {
 	stderr   string
 	err      error
 	timedOut bool
+	overCPU  bool
 	elapsed  time.Duration
+	cpuTime  time.Duration
 }
 
 func remoteAlphaPrivacyRunner(t *testing.T) func(*testing.T, string, time.Duration, ...string) remoteAlphaPrivacyRun {
+	t.Helper()
+	run := remoteAlphaPrivacyRunnerWithLimits(t)
+	return func(t *testing.T, locale string, wallLimit time.Duration, args ...string) remoteAlphaPrivacyRun {
+		t.Helper()
+		return run(t, locale, wallLimit, 0, args...)
+	}
+}
+
+func remoteAlphaPrivacyRunnerWithLimits(t *testing.T) func(*testing.T, string, time.Duration, time.Duration, ...string) remoteAlphaPrivacyRun {
 	t.Helper()
 	shimDir := filepath.Join(t.TempDir(), "effect-shims")
 	if err := os.Mkdir(shimDir, 0o700); err != nil {
@@ -96,11 +107,11 @@ func remoteAlphaPrivacyRunner(t *testing.T) func(*testing.T, string, time.Durati
 	for _, name := range []string{"ssh", "scp", "sudo", "mktemp", "python3", "dirname", "cp", "rm", "chmod", "install", "tee", "curl", "bash"} {
 		writeExecutable(t, shimDir, name, "#!/bin/sh\nprintf 'effect\\n' >> \"$ES_OPERATOR_EFFECT_SENTINEL\"\nexit 97\n")
 	}
-	return func(t *testing.T, locale string, limit time.Duration, args ...string) remoteAlphaPrivacyRun {
+	return func(t *testing.T, locale string, wallLimit, cpuLimit time.Duration, args ...string) remoteAlphaPrivacyRun {
 		t.Helper()
 		root := t.TempDir()
 		sentinel := filepath.Join(root, "effect-sentinel")
-		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		ctx, cancel := context.WithTimeout(context.Background(), wallLimit)
 		defer cancel()
 		scriptPath := remoteAlphaOperatorScriptPath()
 		if openingScript := os.Getenv("ES_REMOTE_ALPHA_PRIVACY_TEST_SCRIPT"); openingScript != "" {
@@ -120,10 +131,22 @@ func remoteAlphaPrivacyRunner(t *testing.T) func(*testing.T, string, time.Durati
 		start := time.Now()
 		err := cmd.Run()
 		elapsed := time.Since(start)
+		var cpuTime time.Duration
+		if cmd.ProcessState != nil {
+			cpuTime = cmd.ProcessState.UserTime() + cmd.ProcessState.SystemTime()
+		}
 		if _, statErr := os.Lstat(sentinel); !os.IsNotExist(statErr) {
 			t.Fatalf("privacy runner invoked an effectful helper: %v", statErr)
 		}
-		return remoteAlphaPrivacyRun{stdout.String(), stderr.String(), err, ctx.Err() == context.DeadlineExceeded, elapsed}
+		return remoteAlphaPrivacyRun{
+			stdout:   stdout.String(),
+			stderr:   stderr.String(),
+			err:      err,
+			timedOut: ctx.Err() == context.DeadlineExceeded,
+			overCPU:  cpuLimit > 0 && cpuTime > cpuLimit,
+			elapsed:  elapsed,
+			cpuTime:  cpuTime,
+		}
 	}
 }
 
@@ -141,7 +164,7 @@ func assertRemoteAlphaPrivacyRefusal(t *testing.T, result remoteAlphaPrivacyRun,
 	t.Helper()
 	const refusal = "error: secret material must never be passed by CLI args/env/logs/reports/artifacts\n"
 	exit, ok := result.err.(*exec.ExitError)
-	if result.timedOut || !ok || exit.ExitCode() != 2 || result.stdout != "" || result.stderr != refusal ||
+	if result.timedOut || result.overCPU || !ok || exit.ExitCode() != 2 || result.stdout != "" || result.stderr != refusal ||
 		strings.Contains(result.stdout, marker) || strings.Contains(result.stderr, marker) {
 		t.Fatal("secret-like token did not receive exact effect-free privacy refusal")
 	}
@@ -1008,16 +1031,17 @@ func TestRemoteAlphaOperatorByteStableUnicodeDelimiterMatrix(t *testing.T) {
 }
 
 func TestRemoteAlphaOperatorLinearCompleteTokenMatrix(t *testing.T) {
-	// Not parallel: each child is bounded at five seconds to catch superlinear scanning.
+	// Not parallel: each child is bounded at five seconds of processor time and sixty seconds of wall-clock time to catch superlinear scanning.
 	const marker = "CANARY_ONLY_NON_SECRET"
-	run := remoteAlphaPrivacyRunner(t)
+	run := remoteAlphaPrivacyRunnerWithLimits(t)
 	for _, fragments := range []int{1024, 2048, 4096} {
 		t.Run(fmt.Sprintf("benign_%d", fragments), func(t *testing.T) {
 			value := "ordinary" + strings.Repeat("--not-sensitive-option", fragments)
-			result := run(t, "C", 5*time.Second, remoteAlphaPrintValueArgs("print-refresh-command", value)...)
-			t.Logf("benign fragments=%d bytes=%d elapsed_ms=%d timeout=%t", fragments, len(value), result.elapsed.Milliseconds(), result.timedOut)
-			if result.timedOut || result.err != nil || result.stderr != "" || !strings.Contains(result.stdout, value) {
-				t.Fatal("long benign print value did not complete with ordinary print behavior before five seconds")
+			result := run(t, "C", 60*time.Second, 5*time.Second, remoteAlphaPrintValueArgs("print-refresh-command", value)...)
+			t.Logf("benign fragments=%d bytes=%d cpu_ms=%d elapsed_ms=%d cpu_exceeded=%t timeout=%t", fragments, len(value),
+				result.cpuTime.Milliseconds(), result.elapsed.Milliseconds(), result.overCPU, result.timedOut)
+			if result.timedOut || result.overCPU || result.err != nil || result.stderr != "" || !strings.Contains(result.stdout, value) {
+				t.Fatal("long benign print value did not complete with ordinary print behavior within the processor-time limit")
 			}
 		})
 	}
@@ -1027,8 +1051,9 @@ func TestRemoteAlphaOperatorLinearCompleteTokenMatrix(t *testing.T) {
 		{"end", strings.Repeat("--not-sensitive-option", 4096) + "--api-key=" + marker},
 	} {
 		t.Run("secret_"+placement.name, func(t *testing.T) {
-			result := run(t, "C", 5*time.Second, remoteAlphaPrintValueArgs("print-refresh-command", placement.value)...)
-			t.Logf("secret placement=%s bytes=%d elapsed_ms=%d timeout=%t", placement.name, len(placement.value), result.elapsed.Milliseconds(), result.timedOut)
+			result := run(t, "C", 60*time.Second, 5*time.Second, remoteAlphaPrintValueArgs("print-refresh-command", placement.value)...)
+			t.Logf("secret placement=%s bytes=%d cpu_ms=%d elapsed_ms=%d cpu_exceeded=%t timeout=%t", placement.name, len(placement.value),
+				result.cpuTime.Milliseconds(), result.elapsed.Milliseconds(), result.overCPU, result.timedOut)
 			assertRemoteAlphaPrivacyRefusal(t, result, marker)
 		})
 	}

@@ -34,7 +34,6 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -48,6 +47,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"execution-substrate/internal/testports"
 )
 
 const (
@@ -720,16 +721,6 @@ func spireAgentHelperExtract(t *testing.T, tarball, dest string) (server, agent 
 	return server, agent
 }
 
-func spireAgentHelperFreePort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port
-}
-
 func spireAgentHelperServerConf(dir, sock string, port int, svidTTL string) string {
 	return fmt.Sprintf(`server {
     bind_address = "127.0.0.1"
@@ -808,9 +799,11 @@ func newSPIREAgentHelperBox(t *testing.T, svidTTL string) *spireAgentHelperBox {
 		t.Fatalf("mkdir temp: %v", err)
 	}
 	b := &spireAgentHelperBox{t: t, root: root, python: python}
+	port := testports.Reserve(t, testports.Scripts)
 	t.Cleanup(func() {
 		b.stopAll()
 		_ = os.RemoveAll(root)
+		testports.Release(t, testports.Scripts, port)
 	})
 	cur, err := user.Current()
 	if err != nil {
@@ -845,7 +838,7 @@ func newSPIREAgentHelperBox(t *testing.T, svidTTL string) *spireAgentHelperBox {
 	b.holdValid = filepath.Join(root, "hold-validate")
 	b.linger = filepath.Join(root, "linger-attest")
 	b.lingering = filepath.Join(root, "lingering")
-	b.port = spireAgentHelperFreePort(t)
+	b.port = port
 	b.serverSock = filepath.Join(root, "run/spire/server/private/api.sock")
 	b.agentSock = filepath.Join(root, "run/spire/sockets/agent.sock")
 	b.serverConf = filepath.Join(root, "etc/spire/server/server.conf")

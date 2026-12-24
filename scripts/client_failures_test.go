@@ -1399,6 +1399,19 @@ func writePreTakenStatusFolderWrapper(t *testing.T, ws clientStubWorkspace) stri
 	return path
 }
 
+// writePreTakenStatusFileWrapper writes a sh wrapper that creates a regular
+// status file for its PID and then execs bash with the original arguments,
+// keeping the same PID.
+func writePreTakenStatusFileWrapper(t *testing.T, ws clientStubWorkspace) string {
+	t.Helper()
+	path := filepath.Join(ws.dir, "pre-taken-status-file.sh")
+	script := "#!/bin/sh\n: > \"${TMPDIR}/client-run-request-status.$$.leftover\"\nexec bash \"$@\"\n"
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func removeTakenStatusFolders(t *testing.T, ws clientStubWorkspace) {
 	t.Helper()
 	matches, err := filepath.Glob(filepath.Join(ws.dir, "client-run-request-status.*.taken"))
@@ -1603,6 +1616,125 @@ func TestSubmitRemovesStatusTempFileBeforeRequest(t *testing.T) {
 		t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit", got)
 	}
 	wantNoLeftoverTempFiles(t, ws.dir)
+}
+
+func TestClientHelpersRemoveOnlyOwnRequestStatusFiles(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		env      map[string]string
+		wantExit int
+	}{
+		{"successful request", map[string]string{}, 0},
+		{"failed request", map[string]string{"STUB_SUBMIT_CURL_EXIT": "28", "STUB_SUBMIT_STDERR": "curl: (28) Operation timed out\n"}, 28},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ws := newClientStubWorkspace(t)
+			isolateMktemp(t, ws)
+			wrapper := writePreTakenStatusFileWrapper(t, ws)
+			const foreignName = "client-run-request-status.999999.foreign"
+			foreignPath := filepath.Join(ws.dir, foreignName)
+			if err := os.WriteFile(foreignPath, []byte("another run\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			extra := map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)}
+			for name, value := range tc.env {
+				extra[name] = value
+			}
+			run := ws.run(t, wrapper, "scripts/40_submit.sh", nil, extra)
+			if run.exitCode != tc.wantExit {
+				t.Fatalf("exit code %d, want %d:\n%s", run.exitCode, tc.wantExit, run.output)
+			}
+			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
+				t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit", got)
+			}
+			entries, err := os.ReadDir(ws.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), "tmp.") {
+					t.Errorf("left temporary file %s", entry.Name())
+				}
+				if strings.HasPrefix(entry.Name(), "client-run-request-status.") && entry.Name() != foreignName {
+					t.Errorf("left the script's own status file %s", entry.Name())
+				}
+			}
+			content, err := os.ReadFile(foreignPath)
+			if err != nil {
+				t.Fatalf("another process's status file is gone: %v", err)
+			}
+			if string(content) != "another run\n" {
+				t.Fatalf("another process's status file holds %q, want %q", content, "another run\n")
+			}
+		})
+	}
+}
+
+func TestClientHelpersRemoveOwnTemporaryFilesWhenOutputReaderLeaves(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		script    string
+		args      func(*testing.T, clientStubWorkspace) []string
+		extra     func(*testing.T, clientStubWorkspace) map[string]string
+		wantCalls string
+	}{
+		{
+			name:   "20_publish",
+			script: "scripts/20_publish.sh",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"PUBLISH_JSON": writeClientRequest(t, ws, "publish.json", `{"artifact_type":"static-script"}`)}
+			},
+			wantCalls: "POST /v1/artifacts:publish",
+		},
+		{
+			name:   "30_prepare",
+			script: "scripts/30_prepare.sh",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"PREPARE_JSON": writeClientRequest(t, ws, "prepare.json", `{"invocation":{}}`)}
+			},
+			wantCalls: "POST /v1/executions:prepare",
+		},
+		{
+			name:   "50_lifecycle",
+			script: "scripts/50_lifecycle.sh",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"RUN_ID": "run-0123456789abcdef"}
+			},
+			wantCalls: "GET /v1/executions/run-0123456789abcdef/status",
+		},
+		{
+			name:   "70_diagnostics",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--run-id", "run-0123456789abcdef", "--output-dir", filepath.Join(ws.dir, "bundles")}
+			},
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{}
+			},
+			wantCalls: "GET /v1/executions/run-0123456789abcdef/status\nGET /v1/executions/run-0123456789abcdef/logs",
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ws := newClientStubWorkspace(t)
+			isolateMktemp(t, ws)
+			wrapper := writePreTakenStatusFileWrapper(t, ws)
+			var args []string
+			if tc.args != nil {
+				args = tc.args(t, ws)
+			}
+			run := ws.runAfterClosingOutputPipeAfterFirstLine(t, wrapper, tc.script, args, tc.extra(t, ws))
+			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != tc.wantCalls {
+				t.Fatalf("requests\n  %s\nwant\n  %s", got, tc.wantCalls)
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
 }
 
 func TestClientRunRequestEndsByHUPWhenStatusMktempSucceeds(t *testing.T) {

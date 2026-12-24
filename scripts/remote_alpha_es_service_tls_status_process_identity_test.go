@@ -15,7 +15,12 @@ import (
 // /proc, and write nothing outside t.TempDir().
 func runRemoteAlphaESProcessIdentityProbe(t *testing.T, probe string, args ...string) map[string]any {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	return runRemoteAlphaESProcessIdentityProbeWithin(t, 120*time.Second, probe, args...)
+}
+
+func runRemoteAlphaESProcessIdentityProbeWithin(t *testing.T, timeout time.Duration, probe string, args ...string) map[string]any {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	argv := append([]string{"-I", "-B", "-c", probe, remoteAlphaESServiceTLSStatusCollectorPath()}, args...)
 	cmd := exec.CommandContext(ctx, "/usr/bin/python3", argv...)

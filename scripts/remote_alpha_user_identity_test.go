@@ -426,10 +426,11 @@ func withFreshKeysInText(t *testing.T, text string) string {
 }
 
 type userIdentityRun struct {
-	code   int
-	stdout string
-	stderr string
-	doc    map[string]any
+	code     int
+	stdout   string
+	stderr   string
+	doc      map[string]any
+	timedOut bool
 }
 
 func (r userIdentityRun) result() string {
@@ -475,15 +476,27 @@ func (b *userIdentityBox) boxWithFault(fault string, args ...string) userIdentit
 
 func (b *userIdentityBox) runDriver(python string, lead []string, args ...string) userIdentityRun {
 	b.t.Helper()
+	return b.runDriverContext(context.Background(), python, lead, args...)
+}
+
+func (b *userIdentityBox) runDriverContext(ctx context.Context, python string, lead []string, args ...string) userIdentityRun {
+	b.t.Helper()
 	argv := append(append([]string{"-I", "-B", "-c", userIdentityDriver, userIdentityModule}, lead...), args...)
-	cmd := exec.Command(python, argv...)
+	cmd := exec.CommandContext(ctx, python, argv...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
 	cmd.Dir = b.root
+	if _, ok := ctx.Deadline(); ok {
+		cmd.WaitDelay = 10 * time.Second
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	run := userIdentityRun{stdout: stdout.String(), stderr: stderr.String()}
+	if ctx.Err() == context.DeadlineExceeded {
+		run.timedOut = true
+		return run
+	}
 	if err != nil {
 		exitErr, ok := err.(*exec.ExitError)
 		if !ok {
@@ -512,6 +525,17 @@ func (b *userIdentityBox) runDriver(python string, lead []string, args ...string
 func (b *userIdentityBox) box(args ...string) userIdentityRun {
 	b.t.Helper()
 	return b.runWith("/usr/bin/python3", append(args, "--json")...)
+}
+
+func (b *userIdentityBox) runWithin(timeout time.Duration, callerCmd bool, args ...string) userIdentityRun {
+	b.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	argv := append(append([]string{}, args...), "--json")
+	if callerCmd {
+		return b.runDriverContext(ctx, b.python, []string{b.layout}, argv...)
+	}
+	return b.runDriverContext(ctx, "/usr/bin/python3", []string{b.layout}, argv...)
 }
 
 // caller runs a caller mode with the caller interpreter.
