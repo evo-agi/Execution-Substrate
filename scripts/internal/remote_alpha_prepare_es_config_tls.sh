@@ -8,6 +8,9 @@ fi
 
 remote_alpha_es_config_tls_prep_summary_schema_version="execution-substrate.remote-alpha.es-config-tls-prep-summary.v1"
 remote_alpha_es_config_tls_prep_backup_root_dir_default="/var/tmp/execution-substrate-remote-alpha"
+# Curl limits for the health and contract checks, so a service that never answers fails its check.
+remote_alpha_es_config_tls_prep_curl_connect_timeout_seconds=5
+remote_alpha_es_config_tls_prep_curl_max_time_seconds=30
 
 # Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
 # which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.
@@ -1369,7 +1372,9 @@ remote_alpha_es_config_tls_prep_health_probe_meta() {
   operator_cert="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_cert")"
   operator_key="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_key")"
 
-  if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
+  if ! curl --fail-with-body --silent --show-error \
+    --connect-timeout "${remote_alpha_es_config_tls_prep_curl_connect_timeout_seconds}" \
+    --max-time "${remote_alpha_es_config_tls_prep_curl_max_time_seconds}" \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1461,7 +1466,9 @@ remote_alpha_es_config_tls_prep_contract_probe_meta() {
   operator_cert="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_cert")"
   operator_key="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_key")"
 
-  if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
+  if ! curl --fail-with-body --silent --show-error \
+    --connect-timeout "${remote_alpha_es_config_tls_prep_curl_connect_timeout_seconds}" \
+    --max-time "${remote_alpha_es_config_tls_prep_curl_max_time_seconds}" \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \

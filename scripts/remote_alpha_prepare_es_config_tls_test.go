@@ -235,7 +235,7 @@ if [ -n "$wformat" ]; then
   http_code='%{http_code}'
   printf '%s' "${wformat//"$http_code"/200}"
 fi
-`)
+`+serviceConfigCurlTimeoutExit)
 	writeExecutable(t, dir, "stat", fmt.Sprintf(`#!/bin/sh
 if [ "$1" != "-c" ]; then
   echo "unexpected stat args: $*" >&2
@@ -298,7 +298,12 @@ func runESConfigTLSPrep(t *testing.T, silentURL string) {
 // runESConfigTLSPrepWith is runESConfigTLSPrep, and with summaryIsFolder a
 // folder stands where the tool writes its summary: then it checks only that
 // the tool fails and names no summary.
-func runESConfigTLSPrepWith(t *testing.T, silentURL string, summaryIsFolder bool) {
+type esConfigTLSPrepRunOption struct {
+	extraEnv []string
+	check    func(t *testing.T, summaryPath string, output []byte, err error)
+}
+
+func runESConfigTLSPrepWith(t *testing.T, silentURL string, summaryIsFolder bool, options ...esConfigTLSPrepRunOption) {
 	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
@@ -524,7 +529,7 @@ ExecStart=%s -config %s
 	if silentURL != "" || summaryIsFolder {
 		call += " | sed 's/^/stdout: /'"
 	}
-	output, err := runSourcedESConfigTLSPrepHelper(t, envWithPath(fakeBin, append(serviceConfigSilentService(t, silentURL),
+	env := append(serviceConfigSilentService(t, silentURL),
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
 
@@ -536,7 +541,12 @@ ExecStart=%s -config %s
 		// The helper compares its copies of the config in its temporary
 		// folder; the wrapper below writes down their modes first.
 		"COMPARED_PATH="+comparedPath,
-	)...), esConfigTLSPrepExpectedSliceShell(esBinaryPath, esConfigPath, healthcheckEnvPath, unitPath, dedicatedTLSDir)+`
+	)
+	if len(options) > 0 {
+		env = append(env, options[0].extraEnv...)
+	}
+	sliceShell := esConfigTLSPrepExpectedSliceShell(esBinaryPath, esConfigPath, healthcheckEnvPath, unitPath, dedicatedTLSDir)
+	output, err := runSourcedESConfigTLSPrepHelper(t, envWithPath(fakeBin, env...), sliceShell+`
 eval "original_$(declare -f remote_alpha_es_config_tls_prep_config_rewrite_scope_meta)"
 remote_alpha_es_config_tls_prep_config_rewrite_scope_meta() {
   ls -ld -- "$1" "$2" >>"${COMPARED_PATH}"
@@ -556,6 +566,10 @@ remote_alpha_es_config_tls_prep_config_rewrite_scope_meta() {
 		if !strings.Contains(string(output), "stdout: "+summaryPath+"\n") {
 			t.Errorf("stdout does not name the summary that the tool wrote:\n%s", output)
 		}
+		return
+	}
+	if len(options) > 0 && options[0].check != nil {
+		options[0].check(t, summaryPath, output, err)
 		return
 	}
 	if err != nil {
@@ -2049,6 +2063,93 @@ func TestRemoteAlphaESConfigTLSPrepHealthProbeRequiresStatus200(t *testing.T) {
 				"artifact_registry",
 			))
 			checkHealthProbeStatusCase(t, tc, output, err)
+		})
+	}
+}
+
+func TestRemoteAlphaESConfigTLSPrepEveryCurlCallHasTheTimeLimits(t *testing.T) {
+	t.Parallel()
+
+	const script = "scripts/internal/remote_alpha_prepare_es_config_tls.sh"
+	const connectName = "remote_alpha_es_config_tls_prep_curl_connect_timeout_seconds"
+	const maxName = "remote_alpha_es_config_tls_prep_curl_max_time_seconds"
+	requireScriptCurlLimitConstants(t, script, connectName, maxName)
+	requireEveryCurlCallHasTheTimeLimits(t, script,
+		`--connect-timeout "${`+connectName+`}"`,
+		`--max-time "${`+maxName+`}"`)
+}
+
+func TestRemoteAlphaESConfigTLSPrepCurlCallsPassTheTimeLimits(t *testing.T) {
+	t.Parallel()
+
+	logPath := filepath.Join(t.TempDir(), "curl-args.log")
+	runESConfigTLSPrepWith(t, "", false, esConfigTLSPrepRunOption{
+		extraEnv: []string{"REMOTE_ALPHA_TEST_CURL_ARGS_LOG_PATH=" + logPath},
+		check: func(t *testing.T, _ string, output []byte, err error) {
+			calls := curlCallsFromLog(t, logPath)
+			for _, tc := range []struct {
+				name  string
+				match func([]string) bool
+			}{
+				{"health", func(args []string) bool { return strings.HasSuffix(curlCallURL(args), "/health") }},
+				{"contract", func(args []string) bool {
+					return strings.HasSuffix(curlCallURL(args), "/v1/executions:contract")
+				}},
+			} {
+				tc := tc
+				t.Run(tc.name, func(t *testing.T) {
+					matched := curlCallsMatching(calls, tc.match)
+					if len(matched) != 1 {
+						t.Fatalf("%s: found %d matching curl calls in %q", tc.name, len(matched), calls)
+					}
+					requireCurlTimeLimits(t, matched[0])
+				})
+			}
+			if err != nil && !t.Failed() {
+				t.Fatalf("ES config/TLS prep helper failed with its limits in place: %v\n%s", err, output)
+			}
+		},
+	})
+}
+
+func TestRemoteAlphaESConfigTLSPrepCurlTimeoutsFailTheCheck(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name          string
+		url           string
+		validationKey string
+	}{
+		{"health", "https://10.0.0.10:8445/health", "local_es_health"},
+		{"contract", "https://10.0.0.10:8445/v1/executions:contract", "local_es_contract_probe"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runESConfigTLSPrepWith(t, "", false, esConfigTLSPrepRunOption{
+				extraEnv: []string{"REMOTE_ALPHA_TEST_CURL_TIMEOUT_URL=" + tc.url},
+				check: func(t *testing.T, summaryPath string, output []byte, err error) {
+					if err == nil {
+						t.Fatalf("%s timed out but the check passed\n%s", tc.name, output)
+					}
+					exitErr, ok := err.(*exec.ExitError)
+					if !ok || exitErr.ExitCode() != 1 {
+						t.Fatalf("%s: exit error %v, want status 1\n%s", tc.name, err, output)
+					}
+					if !strings.Contains(string(output), "remote alpha ES config/TLS prep finished with validation failures; see "+summaryPath+"\n") {
+						t.Fatalf("%s: output does not name the failed summary %s:\n%s", tc.name, summaryPath, output)
+					}
+					summary := readJSONFile(t, summaryPath)
+					validation := jsonMap(t, summary["validation"])
+					check := jsonMap(t, validation[tc.validationKey])
+					if check["status"] != "fail" {
+						t.Fatalf("%s: summary status %v, want fail", tc.name, check["status"])
+					}
+					if got := fmt.Sprint(check["error"]); !strings.Contains(got, serviceConfigCurlTimeoutText) {
+						t.Fatalf("%s: summary error %q does not hold %q", tc.name, got, serviceConfigCurlTimeoutText)
+					}
+				},
+			})
 		})
 	}
 }
