@@ -1707,6 +1707,16 @@ func TestSigningKeyRotationRefuses(t *testing.T) {
 				v["a_fifth_entry"] = v["provenance"]
 			})
 		}, "not exactly", false, false},
+		{"AGS's signer names no key", func(t *testing.T, h *rotationHost) {
+			h.edit("ags", func(d map[string]any) {
+				d["signer"].(map[string]any)["key_name"] = ""
+			})
+		}, "ags.json has no signer.key_name", false, false},
+		{"EGS's signer has a number for its key", func(t *testing.T, h *rotationHost) {
+			h.edit("egs", func(d map[string]any) {
+				d["signer"].(map[string]any)["key_name"] = 1
+			})
+		}, "egs.json has no signer.key_name", false, false},
 		{"AGS's signer spelled twice in letter case", func(t *testing.T, h *rotationHost) {
 			h.appendMember(rotationConfigPaths["ags"], `"Signer": `+signer)
 		}, "differ only in letter case", false, false},

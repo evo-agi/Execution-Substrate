@@ -109,33 +109,33 @@ type agsHost struct {
 	state   string
 	payload string
 	checker string // the real agsconfigcheck, built for this machine
-	seedHex string // ags.json's private key, which no output may show
+	seedHex string // a private key in ags.json, which no output may show; none in most tests
 	env     []string
 }
 
 // agsBoxConfig is ags.json as stage 0 (box run 45) found it: the example
 // config's shape, the allowlist ["operator", "service/control-plane"], and
-// a signing key of its own (AGS refuses the example's).
-func agsBoxConfig(t *testing.T) ([]byte, string) {
+// a signing key of its own (AGS refuses the example's). The key is in the
+// secret store by now.
+func agsBoxConfig(t *testing.T) []byte {
 	t.Helper()
 	var doc map[string]any
 	if err := json.Unmarshal([]byte(mustRead(t, repoPath(".examples/config/ags.operator_and_control_plane.json"))), &doc); err != nil {
 		t.Fatal(err)
 	}
-	public, private, err := ed25519.GenerateKey(rand.Reader)
+	public, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(public)
-	seedHex := hex.EncodeToString(private.Seed())
 	doc["signer"] = map[string]any{"algorithm": "ed25519", "key_id": "ags-" + hex.EncodeToString(sum[:8]),
-		"private_key_hex": seedHex, "public_key_hex": hex.EncodeToString(public)}
+		"key_name": "ags-signing-1", "public_key_hex": hex.EncodeToString(public)}
 	doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator", "service/control-plane"}}
 	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return append(data, '\n'), seedHex
+	return append(data, '\n')
 }
 
 func newAGSHost(t *testing.T, checker string) *agsHost {
@@ -162,9 +162,7 @@ func newAGSHost(t *testing.T, checker string) *agsHost {
 	if err := os.Symlink("/", filepath.Join(h.state, "proc", "4103", "root")); err != nil {
 		t.Fatal(err)
 	}
-	var config []byte
-	config, h.seedHex = agsBoxConfig(t)
-	h.write(agsUpgradeConfig, config, 0o640)
+	h.write(agsUpgradeConfig, agsBoxConfig(t), 0o640)
 	h.write(agsUpgradeBinary, boxAGSBuild, 0o755)
 	h.write("etc/execution-substrate/healthcheck.env",
 		[]byte("CA_CERT=/etc/execution-substrate/tls/ca.pem\nOPERATOR_CERT=/etc/x/op.pem\nOPERATOR_KEY=/etc/x/op-key.pem\n"), 0o640)
@@ -349,10 +347,10 @@ func (h *agsHost) run(args ...string) (string, string, int) {
 	return stdout.String(), stderr.String(), code
 }
 
-// noKey fails the test when text shows ags.json's private key.
+// noKey fails the test when text shows a private key of ags.json.
 func (h *agsHost) noKey(what, text string) {
 	h.t.Helper()
-	if strings.Contains(text, h.seedHex) {
+	if h.seedHex != "" && strings.Contains(text, h.seedHex) {
 		h.t.Fatalf("the %s shows AGS's private key", what)
 	}
 }
@@ -1749,6 +1747,16 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 			h.write(agsUpgradeConfig, h.read(agsUpgradeConfig), 0o644)
 			return nil
 		}, "/etc/execution-substrate/ags.json is not a file root:ags 0640 with one link"},
+		{"ags.json holds the private key, as before AGS signed through the secret store", func(t *testing.T, h *agsHost) []string {
+			h.seedHex = strings.Repeat("5a", 32)
+			editConfig(t, h, func(doc map[string]any) {
+				delete(doc, "secret_store")
+				signer := doc["signer"].(map[string]any)
+				delete(signer, "key_name")
+				signer["private_key_hex"] = h.seedHex
+			})
+			return nil
+		}, "AGS at the payload's commit would refuse the ags.json apply would write: ags config refused: decode config: json: unknown field"},
 		{"ags.json is a symbolic link", func(t *testing.T, h *agsHost) []string {
 			moved := h.path("etc/execution-substrate/ags.real.json")
 			if err := os.Rename(h.path(agsUpgradeConfig), moved); err != nil {

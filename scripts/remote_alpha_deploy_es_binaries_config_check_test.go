@@ -2,6 +2,8 @@ package scripts_test
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -99,7 +101,11 @@ func TestAGSAndEGSConfigChecksAgreeWithConfigLoad(t *testing.T) {
 				{"unknown field", mutate(func(d map[string]any) { d["extra"] = true }), 0o600},
 				{"trailing data", append(append([]byte{}, example...), []byte("{}")...), 0o600},
 				{"a known signing key", mutate(func(d map[string]any) {
-					signer(d)["private_key_hex"] = strings.Repeat("07", 32)
+					known := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize))
+					signer(d)["public_key_hex"] = hex.EncodeToString(known.Public().(ed25519.PublicKey))
+				}), 0o600},
+				{"a private key", mutate(func(d map[string]any) {
+					signer(d)["private_key_hex"] = strings.Repeat("5a", 32)
 				}), 0o600},
 				{"readable by others", example, 0o644},
 				// A box still on the repository's published keys is refused

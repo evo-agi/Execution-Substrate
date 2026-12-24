@@ -265,6 +265,7 @@ var serviceConfigReaders = map[string]string{
 	"scripts/internal/remote_alpha_vault_workload_auth_check.sh":       "reads the folder's vault/workload-zone-vault-config.json",
 	"scripts/internal/supported_local_execution_roots.py":              "reads the supported-local proof's own es.json",
 	"scripts/internal/supported_local_proof_cleanup.sh":                "removes the supported-local proof's own configs",
+	"scripts/internal/supported_local_secret_store.py":                 "writes the store's settings of a supported-local proof into the proof's own folder",
 	"scripts/internal/test_supported_local_execution_roots.py":         "tests the supported-local roots",
 	"scripts/internal/vault_setup.py":                                  "writes only below the folder's vault-server/ and secret-store/",
 	"scripts/nomad_acl_setup.sh":                                       "reads es.json",

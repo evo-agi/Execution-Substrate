@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -92,9 +93,15 @@ func readProofStoreSettings(t *testing.T, proof, service string) proofStoreSetti
 // services' own client.
 func TestSupportedLocalSecretStoreSignsForItsServices(t *testing.T) {
 	needsVaultOnLinux(t)
-	proof := t.TempDir()
-	if output, err := startProofStore(t, proof, testports.Reserve(t, testports.Scripts)); err != nil {
+	proof, port := t.TempDir(), testports.Reserve(t, testports.Scripts)
+	if output, err := startProofStore(t, proof, port); err != nil {
 		t.Fatalf("%v\n%s", err, output)
+	}
+	// Vault listens at 127.0.0.1 alone, not at every address of the machine.
+	// On Linux all of 127.0.0.0/8 is the machine itself.
+	if conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.2:%d", port)); err == nil {
+		conn.Close()
+		t.Error("the proof's Vault listens at more than 127.0.0.1")
 	}
 	// Ctrl-C and a closed terminal reach the session of the shell that ran
 	// setup. The Vault has its own, so it goes on.
