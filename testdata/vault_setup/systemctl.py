@@ -36,7 +36,7 @@ def dropins_now(folder):
     """The unit's drop-ins in the order in which systemd reads them, and when
     the last of them was written."""
     paths = sorted(entry.path for entry in os.scandir(folder) if entry.name.endswith(".conf")) if os.path.isdir(folder) else []
-    return paths, max((os.stat(path).st_mtime_ns for path in paths), default=0)
+    return paths, str(max((os.stat(path).st_mtime_ns for path in paths), default=0))  # Go would round a number
 
 
 def main(action, unit):

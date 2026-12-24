@@ -154,7 +154,7 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 	h.writeUnit(t, map[string]any{
 		"installed": true, "enabled": false, "pid": 0, "user": h.accounts["vault"], "folder": h.path(dropinFolder),
 		"package_exec": command, "exec": command, "started": "", "settings": map[string]string{}, "unknown_settings": []string{},
-		"dropins": []string{}, "dropins_written": 0, "notify": false,
+		"dropins": []string{}, "dropins_written": "0", "notify": false,
 	})
 	return h
 }
@@ -1792,16 +1792,51 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 		h.configure(t).requireGood(t)
 	})
 
-	t.Run("a program that others can change", func(t *testing.T) {
-		h.write(t, "tool/vault", nil)
-		if err := os.Chmod(h.path("tool/vault"), 0o775); err != nil {
-			t.Fatal(err)
+	t.Run("a systemd that knows less since the start", func(t *testing.T) {
+		know := func(unknown ...string) {
+			unit := h.unit(t)
+			unit["unknown_settings"] = append([]string{}, unknown...)
+			h.writeUnit(t, unit)
+			h.systemctl(t, "daemon-reload")
 		}
+		know("LimitCORE")
+		h.run(t, "check").requireFailure(t, running+"vault.service has other settings: run configure")
+		process := h.unit(t)["pid"]
+		h.configure(t).requireFailure(t, "vault setup: vault.service does not start as "+h.path(dropin)+" says: this systemd has other values for LimitCORE")
+		if h.unit(t)["pid"] != process {
+			t.Error("configure stopped a Vault that it could not start as it should")
+		}
+		know()
+		h.run(t, "check").requireGood(t)
+	})
+
+	t.Run("a program that others can change", func(t *testing.T) {
 		own := h.read(t, dropin)
 		program, _, _ := strings.Cut(command, " ")
-		h.replace(t, dropin, "\nExecStart="+program+" ", "\nExecStart="+h.path("tool/vault")+" ")
+		link, target := h.path("tool/vault"), h.path("tool/vault-1")
+		mode := func(mode os.FileMode) {
+			t.Helper()
+			if err := os.Chmod(target, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.write(t, "tool/vault-1", []byte("#!/bin/bash\nexec "+program+" \"$@\"\n"))
+		mode(0o775)
+		if err := os.Symlink("vault-1", link); err != nil {
+			t.Fatal(err)
+		}
+		h.replace(t, dropin, "\nExecStart="+program+" ", "\nExecStart="+link+" ")
 		h.systemctl(t, "daemon-reload")
-		everyAction(t, "vault.service starts "+h.path("tool/vault")+", which others can change: "+h.path("tool/vault")+" must be a file that belongs to root and that only root can change")
+		everyAction(t, "vault.service starts "+link+", which others can change: "+target+" must be a file that belongs to root and that only root can change")
+
+		// As after an update of the program.
+		mode(0o755)
+		h.systemctl(t, "stop")
+		h.systemctl(t, "start")
+		h.run(t, "check").requireFailure(t, running+"it was started with another command: run configure")
+		mode(0o755)
+		h.run(t, "check").requireFailure(t, running+"it was started before "+target+" was changed: run configure")
+
 		h.write(t, dropin, own)
 		h.systemctl(t, "daemon-reload")
 		h.configure(t).requireGood(t)
