@@ -143,6 +143,17 @@ func TestCarriesBackArtifactTypesGoEscapes(t *testing.T) {
 	}
 }
 
+// TestDerivesTheV1DigestFromTrimmedInputs: the schema v1 identity rule trims
+// the payload digest, artifact type and intent digest, as evidence v1 did, so
+// white space around them gives the same digest.
+func TestDerivesTheV1DigestFromTrimmedInputs(t *testing.T) {
+	plain := deriveV1ArtifactDigest(rollbackPayloadDigest, "data&x", rollbackIntentDigest)
+	padded := deriveV1ArtifactDigest(" "+rollbackPayloadDigest+"\n", "\tdata&x ", rollbackIntentDigest+" ")
+	if padded != plain {
+		t.Fatalf("the v1 digest with white space is %s, without it %s", padded, plain)
+	}
+}
+
 // TestCarriesBackAMovedHost is a host after the move: the schema v1 records
 // in a key rotation's backup, the operator's artifact published again under
 // schema v2, and a control-plane artifact first published, and revoked,

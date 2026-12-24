@@ -180,6 +180,40 @@ resolve_value() {
   printf '%s\n' "${!name:-}"
 }
 
+curl_failure_names_http_status() {
+  local http_status="${1:-}"
+  case "${http_status}" in
+    [1-9][0-9][0-9])
+      [[ "${http_status}" != "200" ]]
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# The Python of curl_tls_get_to_file (see the note at the top of this file).
+curl_tls_get_to_file_status() {
+  python3 -I - <<'PY' "$@"
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+raw = path.read_bytes()
+body, separator, code_bytes = raw.rpartition(b"\n")
+code = ""
+if separator:
+    try:
+        candidate = code_bytes.strip().decode("ascii")
+    except UnicodeDecodeError:
+        candidate = ""
+    if len(candidate) == 3 and candidate.isdigit():
+        path.write_bytes(body)
+        code = candidate
+print(code)
+PY
+}
+
 curl_tls_get_to_file() {
   local output_path=$1
   local url=$2
@@ -191,6 +225,7 @@ curl_tls_get_to_file() {
     --fail-with-body
     --silent
     --show-error
+    --write-out $'\n%{http_code}'
     --cacert "${CA_CERT}"
   )
 
@@ -204,7 +239,18 @@ curl_tls_get_to_file() {
   done
 
   args+=("$url")
-  curl "${args[@]}" >"$output_path"
+  local curl_status=0
+  if curl "${args[@]}" >"$output_path"; then
+    curl_status=0
+  else
+    curl_status=$?
+  fi
+
+  local status
+  status="$(curl_tls_get_to_file_status "$output_path")" || status=""
+
+  CURL_TLS_GET_TO_FILE_STATUS="${status}"
+  return "${curl_status}"
 }
 
 resolve_health_check_credentials() {
@@ -229,12 +275,47 @@ import json
 import pathlib
 import sys
 
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+raw = pathlib.Path(sys.argv[1]).read_bytes()
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    print(f"{sys.argv[2]}: health answer is not valid UTF-8")
+    raise SystemExit(1)
+try:
+    payload = json.loads(text)
+except ValueError:
+    print(f"{sys.argv[2]}: health answer is not valid JSON")
+    raise SystemExit(1)
+if not isinstance(payload, dict):
+    print(f"{sys.argv[2]}: health answer is not a JSON object")
+    raise SystemExit(1)
 service = payload.get("service") or sys.argv[2]
 status = payload.get("status", "")
 ready = payload.get("ready") is True
 print(f"{service}: status={status} ready={str(ready).lower()}")
 raise SystemExit(0 if ready else 1)
+PY
+}
+
+# The Python of check_service_ready_once (see the note at the top of this
+# file).
+service_health_body_tail() {
+  python3 -I - <<'PY' "$@"
+import json
+import pathlib
+import sys
+
+raw = pathlib.Path(sys.argv[1]).read_bytes()
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    raise SystemExit(0)
+try:
+    payload = json.loads(text)
+except ValueError:
+    print(text, end="", file=sys.stderr)
+    raise SystemExit(0)
+print(json.dumps(payload, indent=2, sort_keys=True), file=sys.stderr)
 PY
 }
 
@@ -248,6 +329,7 @@ check_service_ready_once() {
   local response_path
   local summary
   local status=0
+  local http_status=""
 
   cert_key="$(resolve_health_check_credentials)" || return 1
   cert="$(printf '%s\n' "${cert_key}" | sed -n '1p')"
@@ -256,11 +338,30 @@ check_service_ready_once() {
   response_path="$(mktemp)"
 
   if ! curl_tls_get_to_file "${response_path}" "${url}/health" "${resolve}" --cert "${cert}" --key "${key}"; then
-    echo "${fallback_service}: health request failed for ${url}/health" >&2
+    http_status="${CURL_TLS_GET_TO_FILE_STATUS:-}"
+    case "${http_status}" in
+      [1-9][0-9][0-9])
+        if curl_failure_names_http_status "${http_status}"; then
+          echo "${fallback_service}: health request failed for ${url}/health: HTTP ${http_status}" >&2
+        else
+          echo "${fallback_service}: health request failed for ${url}/health" >&2
+        fi
+        ;;
+      *)
+        echo "${fallback_service}: health request failed for ${url}/health" >&2
+        ;;
+    esac
+    status=1
+  elif [[ "${CURL_TLS_GET_TO_FILE_STATUS:-}" != "200" ]]; then
+    http_status="${CURL_TLS_GET_TO_FILE_STATUS:-}"
+    if [[ -z "${http_status}" ]]; then
+      http_status="status missing"
+    fi
+    echo "${fallback_service}: health request failed for ${url}/health: HTTP ${http_status}" >&2
     status=1
   elif ! summary="$(service_health_summary "${response_path}" "${fallback_service}")"; then
     echo "${summary}" >&2
-    python3 -I -m json.tool "${response_path}" >&2 || cat "${response_path}" >&2
+    service_health_body_tail "${response_path}"
     status=1
   else
     echo "${summary}"
@@ -336,10 +437,34 @@ if config.get("DevMode") is True:
     )
     raise SystemExit(1)
 
-nodes = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+try:
+    nodes = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    print("nomad: the node list could not be read", file=sys.stderr)
+    raise SystemExit(1)
+if not isinstance(nodes, list) or not all(isinstance(node, dict) for node in nodes):
+    print("nomad: the node list is not a JSON list of objects", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def node_display_name(node):
+    for key in ("Name", "ID"):
+        value = node.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return "unknown"
+
+
 ready_nodes = [node for node in nodes if node.get("Status") == "ready"]
 if not ready_nodes:
     print("nomad: no ready client nodes", file=sys.stderr)
+    raise SystemExit(1)
+if len(ready_nodes) > 1:
+    names = ", ".join(node_display_name(node) for node in ready_nodes)
+    print(
+        f"nomad: {len(ready_nodes)} ready client nodes ({names}); ES supports exactly one: stop the others",
+        file=sys.stderr,
+    )
     raise SystemExit(1)
 
 def parse_int(value):
@@ -352,8 +477,9 @@ schedulable = []
 reasons = []
 
 for node in ready_nodes:
-    node_id = (node.get("ID") or "").strip()
-    node_name = (node.get("Name") or node_id or "unknown").strip()
+    raw_id = node.get("ID")
+    node_id = raw_id.strip() if isinstance(raw_id, str) else ""
+    node_name = node_display_name(node)
     if not node_id:
         reasons.append(f"{node_name}=missing-id")
         continue
@@ -921,7 +1047,20 @@ import ssl
 import sys
 from urllib.parse import urlparse
 
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+raw = pathlib.Path(sys.argv[1]).read_bytes()
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    print("workload-zone vault blob answer is not valid UTF-8", file=sys.stderr)
+    raise SystemExit(1)
+try:
+    payload = json.loads(text)
+except ValueError:
+    print("workload-zone vault blob answer is not valid JSON", file=sys.stderr)
+    raise SystemExit(1)
+if not isinstance(payload, dict):
+    print("workload-zone vault blob is missing vault_config", file=sys.stderr)
+    raise SystemExit(1)
 vault = payload.get("vault_config")
 if not isinstance(vault, dict):
     print("workload-zone vault blob is missing vault_config", file=sys.stderr)
@@ -966,6 +1105,7 @@ check_workload_zone_vault_blob() {
   local response_path
   local summary
   local status=0
+  local http_status=""
 
   cert_key="$(resolve_ars_read_credentials)" || return 1
   cert="$(printf '%s\n' "${cert_key}" | sed -n '1p')"
@@ -976,7 +1116,26 @@ check_workload_zone_vault_blob() {
   response_path="$(mktemp)"
 
   if ! curl_tls_get_to_file "${response_path}" "${ARS_URL}/v1/blobs/${digest}:json" "${resolve}" --cert "${cert}" --key "${key}"; then
-    echo "workload-zone vault blob read failed for digest ${digest}" >&2
+    http_status="${CURL_TLS_GET_TO_FILE_STATUS:-}"
+    case "${http_status}" in
+      [1-9][0-9][0-9])
+        if curl_failure_names_http_status "${http_status}"; then
+          echo "workload-zone vault blob read failed for digest ${digest}: HTTP ${http_status}" >&2
+        else
+          echo "workload-zone vault blob read failed for digest ${digest}" >&2
+        fi
+        ;;
+      *)
+        echo "workload-zone vault blob read failed for digest ${digest}" >&2
+        ;;
+    esac
+    status=1
+  elif [[ "${CURL_TLS_GET_TO_FILE_STATUS:-}" != "200" ]]; then
+    http_status="${CURL_TLS_GET_TO_FILE_STATUS:-}"
+    if [[ -z "${http_status}" ]]; then
+      http_status="status missing"
+    fi
+    echo "workload-zone vault blob read failed for digest ${digest}: HTTP ${http_status}" >&2
     status=1
   elif ! summary="$(workload_zone_vault_blob_summary "${response_path}" "${digest}")"; then
     status=1
