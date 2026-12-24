@@ -619,7 +619,6 @@ func TestFilesystemAndResourceCustodyDocsContract(t *testing.T) {
 	assertContainsAll(t, "Tranche A lifecycle contract", contracts,
 		"### Tranche A resource and filesystem custody contract",
 		"reads at most effective-limit-plus-one",
-		"no separate ES entry-count or resolved-name-length limit",
 		"There is no claim marker, cleanup eligibility state, mutation/adoption reopening path",
 		"bounded pre-handoff enumeration above is operation-local completeness validation only",
 		"`openStagingTree` to reopen a retained root read-only",
@@ -728,6 +727,130 @@ func TestFilesystemAndResourceCustodyDocsContract(t *testing.T) {
 	)
 }
 
+// TestMountAndRequestStringLimitsAreDocumented pins the limits on a request's
+// strings and mounts, how ES checks a staged tree, and what ES does once a
+// request has ended. The numbers are the ones es/admission enforces; its tests
+// spell them out too.
+func TestMountAndRequestStringLimitsAreDocumented(t *testing.T) {
+	for _, page := range []struct {
+		path      string
+		sentences []string
+	}{
+		{path: ".docs/execution_lifecycle/contracts.md", sentences: []string{
+			"Each `argv` element and each environment entry (the key, an equals sign and the value) is at most 131,071 bytes, the longest single argument or environment entry with which Linux starts a program (`MAX_ARG_STRLEN`, 32 pages of 4 KiB, less the closing NUL).",
+			"ES refuses a longer one with `400 invalid_request` before anything is staged or sent, because Nomad would take the run and it could never start.",
+			"Larger data goes in a mount.",
+			"each target path at most 1,024 bytes long, and each name in it at most 255 bytes, the longest name Linux creates.",
+			"The whole path is held far below the 4,095 bytes Linux takes, because Docker creates the target below the container's root folder on the host, whose own path counts too, and the workload opens files below the target.",
+			"Each expected child is then checked descriptor-relative and no-follow for type, device, retained identity, owner/group, mode, and link-count policy.",
+			"The revalidation walks down from the run root and opens each directory by its name in the parent it still holds, never again from the root, so its work is linear in the staged files and folders however deep they are.",
+			"It holds one descriptor for each directory on its current path and none for siblings.",
+			"When everything below a directory is checked, it checks the directory again: the directory's state is the one recorded on entry, and its name in the parent still leads to it.",
+			"The visible run root and staging root are checked before the walk and after it.",
+			"Missing, replaced, malformed, duplicate, unexpected, symlink, special-file, or cross-device state fails closed before Nomad without changing the entry.",
+			"| files and folders of all mounts | 4,096 aggregate | each archive entry, and each folder that only an entry's path names, as its header is read; an entry that names a folder again counts once more |",
+			"| one path in a mount archive | 64 names; 255 bytes per name | the entry's cleaned name, before anything is recorded for it |",
+			"PAX local headers and GNU long names remain supported under that stream budget.",
+			"ES stages every file and folder of a mount on its own, and syncs each file, so the bytes of an archive do not bound its work: headers compress to almost nothing.",
+			"The file-and-folder limit does.",
+			"All mounts of a request share it, and an archive mounted at two targets counts twice, because ES stages it twice.",
+			"ES stages all that lies below a folder together, so it opens each folder once, however deep it lies, and most of the time goes to creating and syncing the files.",
+			"4,096 comes from a measurement: ES staged the slowest trees within these limits in 1 to 2.5 seconds on a disk that creates and syncs an empty file in 0.2 milliseconds.",
+			"A slower disk takes longer, and when a Submit runs out of time there (\"Error contract\" below), ES refuses it and starts no run.",
+			"A larger tree is mounted as one archive file inside the mount, which the workload unpacks.",
+			"The 64-name limit bounds the folders that staging and the handoff revalidation hold open at once.",
+			"A name over 255 bytes cannot be created on Linux at all.",
+			"ES refuses an archive over one of these limits with `409 mount_artifact_invalid`, at the first entry that breaks it, before it claims a run root.",
+			"The message names the limit and what to change.",
+			"Zero remaining aggregate regular-body budget still permits directories and empty regular files when compressed and whole-stream budgets remain available; any positive regular-file body is rejected before allocation.",
+			"Limits are checked before unsafe allocation or accumulation.",
+			"All mounts of one submission together hold at most 4,096 files and folders, and a path in a mount archive at most 64 names of at most 255 bytes.",
+			"No global concurrency/capacity budget is selected.",
+			"Oversize material, unstable files, invalid roots, unavailable filesystem capabilities, malformed archives and unsafe links now reject.",
+			"- `invocation.output_id` is required and is at most 256 bytes. ES refuses a longer one with `400 invalid_request` before it reads the artifact. Nomad puts it, as job meta, in the environment of the run's processes, so with one longer than Linux takes there Nomad would take the run and it could never start.",
+			"| Nomad submission failed | `503` | `submission_failed` | | Request ended while ES staged or checked the run's files | `500` | `submission_failed` |",
+			"| The caller left while ES staged or checked the run's files | `500` | `submission_failed` | `the request ended before ES sent the run to Nomad, so no run was started: submit again` |",
+			"| The Submit ran out of time while ES staged or checked the run's files | `500` | `submission_failed` | `ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats` |",
+			"| The caller sent more while ES staged or checked the run's files | `500` | `submission_failed` | `more data arrived on the connection before ES answered, so no run was started: submit again, and send nothing more until the answer arrives` |",
+			"A Submit ends before ES has answered it in three cases: - Its caller closes the connection, for example at the caller's own time limit. - Four fifths of `http.write_timeout_seconds` have passed since ES read the request's headers: 4 seconds with the 5 of the generated configurations. After the whole write timeout ES's HTTP server closes the connection without an answer. - More data arrives on the connection after the request. From then on ES's HTTP server no longer notices that the caller leaves. Data that arrives together with the end of the request can go unnoticed. It then ends nothing, and ES's HTTP server still notices that the caller leaves.",
+			"Once it has ended, ES stages no further mount entry and checks no further directory, reads no further trust model and sends no job to Nomad.",
+			"The run root stays, like that of every other failed submission.",
+			"A Submit that ends while ES reads from ARS or EGS, or checks Nomad's access control, gets the refusal of that step, and no run was started.",
+			"One that ends while ES waits for Nomad's answer to the job gets `503` `execution submission failed`, like every submission Nomad did not confirm: the run may have started.",
+			"A Prepare ends only when its caller closes the connection.",
+			"| Submit ended while ES staged or checked the run's files | `:submit` | `500` | JSON | `submission_failed`; no run was started |",
+			"This structural repair preserves repeated directories, implicit-parent completion, normalized-alias behavior, duplicate/file-directory/ancestor refusals, entry order, and all existing compressed, body, aggregate, and complete decompressed-stream limits.",
+			"The ledger also says how many files and folders a name creates, which is what the file-and-folder limit in section 6 counts, so ES keeps no second index for it.",
+			"Reachable PAX/GNU deep/shared-prefix fixtures and the exact 32,768-header EOF boundary instrument real production probe, comparison, lookup, allocation, and commit sites.",
+			"The pinned Go `archive/tar` reader's 1-MiB hidden special-file processing limit is inherited dependency behavior.",
+			"ES's own limits on a path's names, a name's bytes and the files and folders of all mounts are separate and lower, and dependency refusal is not radix coverage.",
+		}},
+		{path: ".docs/execution_lifecycle/es_execution_admission_model.md", sentences: []string{
+			"The exact reachable suite covers namespace/error semantics, 32,768 EOF-terminated empty headers at the 16-MiB boundary with the 4,096 file-and-folder limit raised for the measurement, PAX/GNU names at the deepest path and longest names ES admits, their refusal above that, shared-prefix names, and separately labeled dependency refusals above the pinned reader's hidden special-file limit.",
+		}},
+		{path: ".docs/execution_lifecycle/implementation.md", sentences: []string{
+			"target paths of at most 1,024 bytes, in names of at most 255 bytes",
+			"preserves PAX local-header and GNU long-name support under the stream budget",
+			"refuses a path of more than 64 names or a name of more than 255 bytes before the namespace ledger sees it, and stops at the entry that brings all mounts of the request above 4,096 files and folders; the ledger's probe says how many of them each entry creates",
+			"Revalidation keeps a directory's identity descriptor separate, opens a fresh independent no-follow open-file description at `\".\"`, proves the fresh description identifies the expected directory, and uses that fresh description directly as the enumeration stream.",
+			"`revalidateBeforeHandoff` walks down the tree with a stack of held directories, one for each level of its current path, and opens each child directory by name from its held parent.",
+			"It never resolves a path from the root again, so the walk is linear in the staged objects.",
+			"On the way back it compares each directory with the state recorded on entry and with its name in the parent (`revalidateFinishedDirectory`).",
+			"It rejects missing, duplicate, malformed, or unexpected names and rechecks every expected child's no-follow type, device, retained identity, owner/group, mode, and link-count policy.",
+			"with the checks `stagingCustody.createFile` and `ensureChildDirectory` apply, and staging refuses any mode outside the lists before it creates anything (`ensureDirectory`, `writeFile`, `newTreeWriter`).",
+			"`custodyTreeWriter` stages a mount's entries in tree order (`compareTreePaths`), with everything below a folder together.",
+			"It keeps the folders on the way to the current entry open, one descriptor for each level, and creates each entry from its open parent, so staging opens each folder once, whatever the order in the archive.",
+			"`submitContext` ends a Submit's context when the caller leaves, at four fifths of the server's write timeout, and, through `callerauth.UntilMoreData`, when the caller sends more on the connection.",
+			"Go's HTTP server ends the context for the first only, and no longer once a byte has arrived after the request.",
+			"Mount staging asks the request context before each entry, and the handoff revalidation before each step into or out of a directory.",
+			"Once the context has ended, Submit returns `requestEndedSubmissionError` without a further file, trust read or Nomad request.",
+			"The keyed path's stage measurement runs the revalidation to its end instead: a keyed stage has no mounts, so it is small, and the keyed handoff decides itself what an ended request means for its claim.",
+		}},
+		{path: ".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md", sentences: []string{
+			"It revalidates each already captured compressed mount sequentially with the existing governed mount parser and the same per-mount and aggregate body/stream limits and shared file-and-folder limit, and compares ordered parsed names, kinds, full normalized modes, content lengths and bytes.",
+		}},
+		{path: ".docs/standing_rules/execution_admission_and_custody.md", sentences: []string{
+			"**Bounded material and custody rules:** `:prepare` and `:submit` request bodies, dependency JSON and admission-policy payloads are each limited to 256 KiB; primary Submit payload to 32 MiB, the most ARS stores as one blob; per-mount compressed transport and extracted regular-file bodies to 8 MiB, with 32 MiB aggregate limits for each; complete decompressed tar streams to 16 MiB per mount and 64 MiB aggregate, including headers and trailing bytes; all mounts together to 4,096 files and folders, and each path in a mount archive to 64 names of at most 255 bytes; runtime support to one stable no-follow regular file of at most 32 MiB; normalized Vault and selected system CA inputs to 256 KiB each, with a combined bundle limit of 524,289 bytes.",
+			"Each observation is processed immediately and validation stops after at most the expected-child count plus one observed entry, so it never materializes or sorts the complete untrusted directory inventory.",
+			"The validation opens each directory from its held parent, never again from the root, so its work is linear in the staged objects however deep they are, and it holds one descriptor for each level of its current path.",
+			"These are structural bounds, not exact Go heap, allocator, stack, descriptor, RSS, or secure-erasure claims.",
+			"Each expected object's no-follow identity and policy is revalidated, and each directory is checked once more after everything below it.",
+			"The complete decompressed tar stream is additionally bounded to 16 MiB per mount and 64 MiB aggregate before `archive/tar` parsing so headers, PAX/GNU extension records, names, padding, bodies, end records, and trailing decompressed bytes share one budget.",
+			"All mounts of a request together hold at most 4,096 files and folders, counting folders that only a path names, and an entry that names a folder again once more.",
+			"A path in a mount archive has at most 64 names of at most 255 bytes.",
+			"A change to this work keeps staging and handoff validation linear in the files and folders, and bounds any new cost that grows with depth.",
+			"A mount target is at most 1,024 bytes long, in names of at most 255 bytes.",
+			"One `argv` element, and one environment key with its equals sign and value, is at most 131,071 bytes, the most Linux starts a program with.",
+			"ES stops staging and checking once a Submit has ended, and then starts no run.",
+			"A Submit ends when its caller leaves or sends more on the connection, and at four fifths of `http.write_timeout_seconds`, so ES sends no run to Nomad once it can tell that the caller will not get the answer.",
+			"- `invocation.output_id` is at most 256 bytes long.",
+			"It retains existing namespace/error precedence and the 16/64-MiB complete decompressed- stream budgets, and counts the files and folders each name creates for the 4,096 limit above.",
+			"Reachable PAX/GNU and 32,768-header EOF cases exercise production probe/commit counters.",
+			"The pinned `archive/tar` implementation's 1-MiB hidden special-file processing ceiling is dependency behavior; ES's own limits on names and entries are lower.",
+		}},
+		{path: ".docs/system_overview/contracts.md", sentences: []string{
+			"Each `argv` element and each mount `target_path` must also be in Unicode Normalization Form C, hold only code points assigned in the Unicode version of ES's normalization tables and not begin with a byte order mark, because Nomad's client would pass it on in another form (`.docs/execution_lifecycle/contracts.md`).",
+			"Each `argv` element, and each `env` key with its equals sign and value, is at most 131,071 bytes, the most Linux starts a program with.",
+			"at a target path of at most 1,024 bytes, in names of at most 255 bytes",
+			"All mounts of a request together hold at most 4,096 files and folders, and a path in a mount archive has at most 64 names of at most 255 bytes (`.docs/execution_lifecycle/contracts.md`, \"Tranche A resource and filesystem custody contract\").",
+			"- `internal/callerauth` owns caller authentication only, including the namespace issuer rule, and, because it alone reads ES's accepted connections, tells ES when a caller sends more before its request is answered.",
+		}},
+		{path: ".docs/system_overview/boundaries.md", sentences: []string{
+			"It also tells ES when a caller sends more before its request is answered, because it alone reads the connections ES accepts.",
+		}},
+		{path: ".docs/system_overview/configuration.md", sentences: []string{
+			"- a Submit as a whole also ends at four fifths of `http.write_timeout_seconds` after its headers, its wait for Nomad included (`.docs/execution_lifecycle/contracts.md`, section 6), so a disk or a Nomad that needs longer needs a longer write timeout",
+		}},
+	} {
+		assertContainsAll(t, page.path, compactText(mustRead(t, page.path)), page.sentences...)
+	}
+	for _, page := range []string{".docs/execution_lifecycle/contracts.md", ".docs/execution_lifecycle/implementation.md", ".docs/standing_rules/execution_admission_and_custody.md"} {
+		assertContainsNone(t, page, compactText(mustRead(t, page)),
+			"no separate ES entry-count", "no separate ES 4096-entry", "without a separate 4096-entry", "no new ES mount entry", "without adding an ES name or entry cap",
+		)
+	}
+}
+
 func TestESExecutionAdmissionModelFinalAuditRepairContract(t *testing.T) {
 	custody := standingRuleSection(t, standingAdmissionRulesPath, pairedRootCustodyHeading)
 	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
@@ -758,7 +881,6 @@ func TestESExecutionAdmissionModelFinalAuditRepairContract(t *testing.T) {
 		"Two missing roots under the same deepest existing object",
 		"never turn a topology failure into Nomad fallback",
 		"one invocation-local iterative compressed byte-radix ledger",
-		"dependency behavior, not an ES resolved-name or entry-count policy",
 	)
 	assertContainsAll(t, "execution-root configuration contract and pending acceptance", configuration,
 		"lexical separation is only an early non-mutating configuration check, not physical proof",
@@ -16013,7 +16135,7 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"whose nonce is not the one it sent, whose sequence is out of range",
 		"Decoding is strict: an unknown field is refused.",
 		"- ES reads the trust model on the v2 route only, never on the v1 route. It asks when it starts, and does not start without a trust model it verifies. It asks again for each admission: each Prepare, each Submit and the resolution of each keyed handoff delivery decide under the answer to their own request, so a change of the lists reaches the next admission without an ES restart. Each Submit asks a second time after it has staged the run and immediately before it sends the job to Nomad, and judges the artifact and every mount again under that answer: a revocation that EGS serves while a Submit is under way refuses it with the code the first read would have given, and an answer ES refuses there refuses it with 503 `trust_model_unavailable`; either way ES registers no job with Nomad. `GET /health` asks the same way and reports the trust model loaded only when an admission would have accepted the answer. -",
-		"- Trust floor: ES keeps its trust floor in its installation database (`.docs/system_overview/configuration.md`, ES, \"state\"): the highest sequence it has seen, with the digest of the lists it saw under it. Every trust read of ES is judged against the floor: the read at startup, each Prepare, both reads of each Submit, each `GET /health`, and the keyed handoff's reads. An answer under a lower sequence is refused. An answer under the floor's sequence must carry the floor's lists, and a floor that names no lists, as `es state init` and `es state restore` leave it, accepts no answer under its own sequence. An answer under a higher sequence is stored as the new floor, with its lists, before anything uses it; when the write fails, or its outcome is unknown, the answer is refused and ES reads the stored floor again before it judges the next answer. After an unknown outcome the floor read again may not be on the disk, so until a higher sequence is stored ES accepts no answer under that floor's own sequence. The floor ES reads at startup is in the same state until ES has written it again: each start writes it again before it trusts it, and a start whose write fails accepts no answer under the floor's own sequence either. ES does not start under trust older than its floor, so neither a running nor a restarted ES goes back to older trust. Each admission decides under the lists of its own answer; startup and the keyed handoff's view keep the lists they accepted. When EGS does not answer, or its answer breaks a rule of this section, the admission is refused with 503 `trust_model_unavailable` and ES logs the reason on one line. ES has no fallback, neither the v1 route nor lists it accepted earlier. ES waits for the trust model of each Prepare, each Submit and each `GET /health` at most `dependencies.execution_governance.timeout_seconds` or four fifths of `http.write_timeout_seconds`, whichever is shorter, at each of a Submit's two reads. A hung EGS therefore holds each Prepare and Submit for that wait (4 s with 5 s for both) before it is refused, and a slow EGS adds its delay to each Prepare and twice to each Submit. The write timeout runs from the moment ES has read the request headers, so a caller that sends its whole request at once receives the 503 of a hung first read, or `GET /health` its answer, before the write timeout closes the connection. A caller whose request body arrives later than the write timeout minus that wait after its headers (1 s with 5 s for both), and within the read timeout, gets no answer while EGS hangs. A Submit's second read comes after its calls to ARS and Nomad and its staging, so when those and the wait together pass the write timeout, the caller gets no answer while EGS hangs; ES has then sent Nomad no job. The keyed handoff's own trust reads, the confirmation of a delivery and the read that creates its admission view, wait for the EGS timeout only; that path has no caller yet. -",
+		"- Trust floor: ES keeps its trust floor in its installation database (`.docs/system_overview/configuration.md`, ES, \"state\"): the highest sequence it has seen, with the digest of the lists it saw under it. Every trust read of ES is judged against the floor: the read at startup, each Prepare, both reads of each Submit, each `GET /health`, and the keyed handoff's reads. An answer under a lower sequence is refused. An answer under the floor's sequence must carry the floor's lists, and a floor that names no lists, as `es state init` and `es state restore` leave it, accepts no answer under its own sequence. An answer under a higher sequence is stored as the new floor, with its lists, before anything uses it; when the write fails, or its outcome is unknown, the answer is refused and ES reads the stored floor again before it judges the next answer. After an unknown outcome the floor read again may not be on the disk, so until a higher sequence is stored ES accepts no answer under that floor's own sequence. The floor ES reads at startup is in the same state until ES has written it again: each start writes it again before it trusts it, and a start whose write fails accepts no answer under the floor's own sequence either. ES does not start under trust older than its floor, so neither a running nor a restarted ES goes back to older trust. Each admission decides under the lists of its own answer; startup and the keyed handoff's view keep the lists they accepted. When EGS does not answer, or its answer breaks a rule of this section, the admission is refused with 503 `trust_model_unavailable` and ES logs the reason on one line. ES has no fallback, neither the v1 route nor lists it accepted earlier. ES waits for the trust model of each Prepare, each Submit and each `GET /health` at most `dependencies.execution_governance.timeout_seconds` or four fifths of `http.write_timeout_seconds`, whichever is shorter, at each of a Submit's two reads. A hung EGS therefore holds each Prepare and Submit for that wait (4 s with 5 s for both) before it is refused, and a slow EGS adds its delay to each Prepare and twice to each Submit. The write timeout runs from the moment ES has read the request headers, so a caller that sends its whole request at once receives the 503 of a hung first read, or `GET /health` its answer, before the write timeout closes the connection. A caller of Prepare whose request body arrives later than the write timeout minus that wait after its headers (1 s with 5 s for both), and within the read timeout, gets no answer while EGS hangs. A Submit as a whole ends at four fifths of the write timeout after its headers (`.docs/execution_lifecycle/contracts.md`, section 6), which ends either of its reads sooner, so its caller gets the 503 also after a late body and in a hung second read; ES has then sent Nomad no job. The keyed handoff's own trust reads, the confirmation of a delivery and the read that creates its admission view, wait for the EGS timeout only; that path has no caller yet. -",
 		"- Limits of this rule: the floor holds only while the installation database holds it. A database restored from a copy holds the floor of that copy, and a new one starts from the floor it is given, so after a loss or a restore the operator runs `es state restore` with the highest `publication.update_revision` from a record kept off the host (`.docs/system_overview/configuration.md`, ES, \"state\"). The database is the whole of `state.dir`: ES writes each floor into `es-state.sqlite3`, and syncs it (on macOS with `F_FULLFSYNC`), before it uses it, a crash can leave a write that only the `es-state.sqlite3-journal` beside it undoes, and ES refuses a folder that someone other than root or its own user could replace, through the folder or any folder above it; for ES in a container, `scripts/05_start_es.sh` checks the host's folders before every start. One ES at a time writes the database, under a lock that holds only among one kernel's processes, so `state.dir` must be on storage that only ES's host writes and that no sync tool copies. To tell local storage from shared storage, ES checks only the type of file system, of `state.dir` and of each database file, and accepts only ext4, xfs, btrfs and tmpfs, and APFS on macOS: that refuses the common shared file systems, but not a disk that two hosts mount at once or a folder that a sync tool copies between hosts, which the operator must not use. And a revocation stops no run that ES admitted before it. A Submit whose second read the old EGS answered before its restart can still send its job to Nomad until the EGS timeout plus `nomad.timeout_seconds` (together at most 60 s) after that restart, and Nomad can record the job after ES has stopped waiting, for as long as Nomad was slow or did not answer, with no limit of its own. So the revocation runbook waits two minutes after EGS's restart before it lists the runs to cancel, and lists them again after Nomad was slow, restarted or did not answer. ES's private reliable-submit path (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, \"Admission content, digest, token and view\" and \"Freshness\") also reads the v2 route, and keeps the sequence of the trust it admits under as a durable floor. -",
 		"The operator raises `publication.update_revision` by one with every change of `runtime_trust`",
 		"the v1 response keeps it unsigned.")

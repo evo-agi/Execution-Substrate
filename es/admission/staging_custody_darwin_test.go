@@ -3,6 +3,7 @@
 package admission
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -94,7 +95,7 @@ func TestDarwinStagingCustodyRevalidationRefusesRootReplacementAndRetainsIt(t *t
 	if err := os.WriteFile(filepath.Join(root, runID, "replacement"), []byte("retain"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := custody.revalidateBeforeHandoff(); err == nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err == nil {
 		t.Fatal("handoff revalidation accepted a replaced visible run root")
 	}
 	if content, err := os.ReadFile(filepath.Join(root, runID, "replacement")); err != nil || string(content) != "retain" {
