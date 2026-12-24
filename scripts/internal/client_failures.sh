@@ -6,6 +6,10 @@
 CLIENT_CONNECT_TIMEOUT_SECONDS=10
 CLIENT_MAX_TIME_SECONDS=300
 
+# "true" once client_print_failure_report has printed a whole report, so an EXIT
+# trap knows whether the caller still has to be told.
+CLIENT_FAILURE_REPORTED="false"
+
 CLIENT_FAILURES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLIENT_FAILURES_REPO_ROOT="$(cd "${CLIENT_FAILURES_DIR}/../.." && pwd)"
 CLIENT_TROUBLESHOOTING_RUNBOOK="${CLIENT_FAILURES_REPO_ROOT}/.runbooks/system/Governed Execution ES System Bring-Up.md"
@@ -216,6 +220,26 @@ client_next_step_for_submit_ambiguity() {
 
 client_next_step_for_missing_run_id() {
   client_submit_ambiguity_next_step "$1" "ES accepted the submit, but its answer names no run_id that can be read, so ES may have started this run."
+}
+
+# client_interrupted_submit_message STATUS and client_interrupted_submit_next_step
+# CATEGORY STATUS are for a script that ends after it sent submit and before it
+# has said what the outcome was. STATUS is the HTTP status of ES's answer, or
+# empty when none arrived.
+client_interrupted_submit_message() {
+  if [[ -n "$1" ]]; then
+    printf '%s\n' "interrupted before the answer to submit was handled"
+  else
+    printf '%s\n' "interrupted before an answer to submit arrived"
+  fi
+}
+
+client_interrupted_submit_next_step() {
+  if [[ -n "$2" ]]; then
+    client_submit_ambiguity_next_step "$1" "The answer to submit was not handled, so ES may have started this run."
+  else
+    client_submit_ambiguity_next_step "$1" "No answer to submit arrived, so ES may have started this run."
+  fi
 }
 
 client_trimmed_file() {
@@ -690,6 +714,7 @@ client_print_failure_report() {
   fi
   printf 'message: %s\n' "${message}" >&2
   printf 'next: %s\n' "${next_step}" >&2
+  CLIENT_FAILURE_REPORTED="true"
 }
 
 client_report_transport_failure() {
