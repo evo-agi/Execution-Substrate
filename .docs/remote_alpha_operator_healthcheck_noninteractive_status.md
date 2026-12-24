@@ -620,8 +620,19 @@ Mappings:
 - Remote interpreter or collector unavailable without valid internal protocol:
   `remote_status_unavailable`.
 - Oversized, truncated, malformed, mixed, unknown-field, duplicate-key, wrong
-  protocol, wrong collector hash, or exit-code-disagreement output:
-  `unexpected_output_shape`.
+  protocol, wrong collector hash, exit-code-disagreement, or inconsistent
+  result/status output: `unexpected_output_shape`. Inconsistent result/status
+  output includes a `result.ok=true` document whose four parts do not all
+  report `status=pass` with no `failure_class` and the expected passing
+  evidence values (certificate `expired=false` and `not_yet_valid=false`, key
+  pair `public_key_match=true`, identity `matches_expected=true`,
+  `legacy_operator_uri_present=false`, and
+  `classification=expected_operator_local_identity`, trust chain
+  `classification=trusted_by_fixed_ca`, and auth posture
+  `noninteractive_auth_required=false`), a `result.ok=false` document whose
+  four parts all report `status=pass` without
+  `noninteractive_auth_required=true`, and any part whose `status=pass` carries
+  a `failure_class` or whose other status has none.
 - Forbidden material detected in remote protocol or final JSON:
   `forbidden_output_material`.
 - Fixed no-prompt privilege refusal reported by a valid collector:
@@ -647,15 +658,23 @@ Exit `0`:
 - final bounded route JSON emitted;
 - valid internal protocol received;
 - `status_available=true`;
-- no status blocker;
-- `result.ok=true`.
+- `result.ok=true`;
+- no status blocker: each of the four parts (`certificate`, `key_pair`,
+  `identity`, `trust_chain`) reports `status=pass` with no `failure_class`;
+  `certificate.expired` and `certificate.not_yet_valid` are false;
+  `key_pair.public_key_match` is true; `identity.matches_expected` is true,
+  `identity.legacy_operator_uri_present` is false, and
+  `identity.classification` is `expected_operator_local_identity`;
+  `trust_chain.classification` is `trusted_by_fixed_ca`; and
+  `auth_posture.noninteractive_auth_required` is false.
 
 Exit `1`:
 
 - for recognized operational failures: local runtime and schema/redaction
   prerequisites passed, final bounded route JSON emitted, and a transport,
   remote-runtime, no-prompt privilege, status, identity, trust, key-pair,
-  malformed-output, oversized-output, forbidden-material,
+  status-inconsistent output, malformed-output, oversized-output,
+  forbidden-material,
   `local_runtime_failed`, or other fixed fail-closed condition occurred;
 - for final-emitter invariant failure: no route JSON is emitted, one fixed safe
   stderr diagnostic is emitted, and no exception, traceback, target, path,

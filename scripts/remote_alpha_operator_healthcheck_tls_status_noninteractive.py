@@ -771,9 +771,7 @@ def require_keys(label: str, value: dict[str, Any], allowed: set[str]) -> None:
 
 
 def require_status(value: Any) -> str:
-    if value not in STATUS_VALUES:
-        raise ProtocolError()
-    return str(value)
+    return require_enum(value, STATUS_VALUES)
 
 
 def require_enum(value: Any, allowed: set[str]) -> str:
@@ -950,10 +948,34 @@ def validate_remote_protocol(payload: dict[str, Any], collector_sha256: str) -> 
         if require_bool(value) is not False:
             raise ProtocolError()
 
+    for part in (cert, key_pair, identity, trust):
+        if part["status"] == "pass":
+            if part["failure_class"] is not None:
+                raise ProtocolError()
+        elif part["failure_class"] is None:
+            raise ProtocolError()
+
     if result["ok"]:
         if result["status"] != "pass" or result["failure_class"] is not None or payload["helper_exit_code"] != 0:
             raise ProtocolError()
         if payload["status_available"] is not True:
+            raise ProtocolError()
+        for part in (cert, key_pair, identity, trust):
+            if part["status"] != "pass":
+                raise ProtocolError()
+        if cert["expired"] is not False or cert["not_yet_valid"] is not False:
+            raise ProtocolError()
+        if key_pair["public_key_match"] is not True:
+            raise ProtocolError()
+        if (
+            identity["matches_expected"] is not True
+            or identity["legacy_operator_uri_present"] is not False
+            or identity["classification"] != "expected_operator_local_identity"
+        ):
+            raise ProtocolError()
+        if trust["classification"] != "trusted_by_fixed_ca":
+            raise ProtocolError()
+        if auth["noninteractive_auth_required"] is not False:
             raise ProtocolError()
     else:
         if result["failure_class"] is None or payload["helper_exit_code"] != 1:
@@ -962,6 +984,9 @@ def validate_remote_protocol(payload: dict[str, Any], collector_sha256: str) -> 
             raise ProtocolError()
         if payload["status_available"] and result["status"] == "not_available":
             raise ProtocolError()
+        if all(part["status"] == "pass" for part in (cert, key_pair, identity, trust)):
+            if auth["noninteractive_auth_required"] is not True:
+                raise ProtocolError()
 
 
 def default_status_objects() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
@@ -1270,6 +1295,8 @@ def validate_final_document(document: dict[str, Any]) -> bytes:
         if document["schema_version"] != FINAL_SCHEMA_VERSION:
             raise FinalSchemaError()
         route = document["route"]
+        for key in ("requires_interactive_tty", "supports_noninteractive", "scheduled_execution_allowed"):
+            final_protocol_error_to_schema_error(lambda key=key: require_bool(route[key]))
         if route != {
             "id": ROUTE_ID,
             "version": ROUTE_VERSION,
@@ -1362,6 +1389,26 @@ def validate_final_document(document: dict[str, Any]) -> bytes:
             if failure_class is not None or result_status != "pass" or not status_available:
                 raise FinalSchemaError()
             if exit_codes["helper_exit_code"] not in (0, None):
+                raise FinalSchemaError()
+            for part_key in ("certificate", "key_pair", "identity", "trust_chain"):
+                part = document[part_key]
+                if part["status"] != "pass" or part["failure_class"] is not None:
+                    raise FinalSchemaError()
+            certificate_part = document["certificate"]
+            if certificate_part["expired"] is not False or certificate_part["not_yet_valid"] is not False:
+                raise FinalSchemaError()
+            if document["key_pair"]["public_key_match"] is not True:
+                raise FinalSchemaError()
+            identity_part = document["identity"]
+            if (
+                identity_part["matches_expected"] is not True
+                or identity_part["legacy_operator_uri_present"] is not False
+                or identity_part["classification"] != "expected_operator_local_identity"
+            ):
+                raise FinalSchemaError()
+            if document["trust_chain"]["classification"] != "trusted_by_fixed_ca":
+                raise FinalSchemaError()
+            if auth["noninteractive_ready"] is not True:
                 raise FinalSchemaError()
         else:
             if failure_class is None or result_status not in {"fail", "not_available"}:

@@ -146,6 +146,11 @@ def runner(argv, stdin):
         data = protocol(collector_hash, ok=False, failure="identity_mismatch", helper_exit=1)
         data["identity"].update({"status": "fail", "matches_expected": True, "legacy_operator_uri_present": False, "classification": mode.split(":", 1)[1]})
         return m.ProcessResult("ok", 1, (json.dumps(data, separators=(",", ":")) + "\n").encode(), b"")
+    if mode.startswith("ok_with_failed_part:"):
+        part = mode.split(":", 1)[1]
+        data = protocol(collector_hash)
+        data[part].update({"status": "fail", "failure_class": "identity_mismatch"})
+        return m.ProcessResult("ok", 0, (json.dumps(data, separators=(",", ":")) + "\n").encode(), b"")
     return m.ProcessResult("ok", 0, (json.dumps(protocol(collector_hash), separators=(",", ":")) + "\n").encode(), b"")
 
 if mode == "final_schema_reject":
@@ -158,6 +163,8 @@ if mode == "final_redaction_reject":
     m.scan_forbidden_material = reject_redaction
 if mode == "final_size_reject":
     m.MAX_FINAL_JSON_BYTES = 1
+if mode.startswith("ok_with_failed_part:"):
+    m.SUPPORTED_SSH = sys.executable
 
 raise SystemExit(m.run_route(sys.argv[1:], runner=runner, now_func=lambda: "2026-07-27T00:00:00Z"))
 `, p0vLocalRuntimePath(), h.sshLog)
@@ -369,6 +376,24 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeFailureMapp
 			if got := strings.Count(strings.TrimSpace(readIfExists(h.sshLog)), "\n") + boolToCount(strings.TrimSpace(readIfExists(h.sshLog)) != ""); got != 1 {
 				t.Fatalf("expected no retry, fake ssh log count=%d log=%s", got, readIfExists(h.sshLog))
 			}
+		})
+	}
+}
+
+func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeRefusesOkWithFailedPart(t *testing.T) {
+	t.Parallel()
+	for _, part := range []string{"certificate", "key_pair", "identity", "trust_chain"} {
+		t.Run(part, func(t *testing.T) {
+			t.Parallel()
+			h := setupP0vRuntimeHarness(t, "ok_with_failed_part:"+part)
+			payload, output, err := runP0vRuntime(t, h, "--ssh-target", "ds@m75q-test", "--format", "json")
+			requireExitCode(t, err, 1, output)
+			assertJSONPathEquals(t, payload, "failure_class", "unexpected_output_shape")
+			assertJSONPathEquals(t, payload, "result.summary", "remote_protocol_shape_invalid")
+			assertJSONPathEquals(t, payload, "result.ok", false)
+			assertJSONPathEquals(t, payload, "result.status", "not_available")
+			assertJSONPathEquals(t, payload, "status_available", false)
+			assertContainsNone(t, "P0v ok with failed part output", output, `"ok":true`, `"ok": true`)
 		})
 	}
 }

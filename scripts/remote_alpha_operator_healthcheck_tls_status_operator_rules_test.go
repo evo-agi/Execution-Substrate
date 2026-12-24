@@ -663,7 +663,38 @@ def accept_remote(label, mutate):
     mutate(payload)
     m.validate_remote_protocol(payload, GOOD_HASH)
 
+def failed_remote(failure="identity_mismatch"):
+    payload = good_remote()
+    payload["helper_exit_code"] = 1
+    payload["status_available"] = True
+    payload["result"].update({
+        "status": "fail",
+        "ok": False,
+        "summary_label": "remote_status_blocked",
+        "failure_class": failure,
+    })
+    for part in ["certificate", "key_pair", "identity", "trust_chain"]:
+        payload[part].update({"status": "fail", "failure_class": failure})
+    return payload
+
+def accept_failed(label, mutate):
+    payload = failed_remote()
+    mutate(payload)
+    m.validate_remote_protocol(payload, GOOD_HASH)
+
+def reject_failed(label, mutate):
+    payload = failed_remote()
+    mutate(payload)
+    refuse(label, m.ProtocolError, lambda: m.validate_remote_protocol(payload, GOOD_HASH))
+
+def reject_remote_doc(label, payload, collector_hash=GOOD_HASH):
+    refuse(label, m.ProtocolError, lambda: m.validate_remote_protocol(payload, collector_hash))
+
+def set_part(part, **fields):
+    return lambda d: d[part].update(fields)
+
 m.validate_remote_protocol(good_remote(), GOOD_HASH)
+m.validate_remote_protocol(failed_remote(), GOOD_HASH)
 
 assert m.duplicate_rejecting_pairs([("a", 1), ("b", 2)]) == {"a": 1, "b": 2}
 refuse("duplicate top-level json key", m.ProtocolError, lambda: m.duplicate_rejecting_pairs([("a", 1), ("a", 2)]))
@@ -687,7 +718,7 @@ for value, allowed in [({"a": 1}, {"a", "b"}), ({"a": 1, "b": 2}, {"a"}), ({"a":
 
 for status in ["pass", "fail", "not_available"]:
     assert m.require_status(status) == status
-for status in ["", "PASS", "unknown", 0, 1, 1.5, True, False, None]:
+for status in ["", "PASS", "unknown", 0, 1, 1.5, True, False, None, [], {}]:
     refuse("require status " + repr(status), m.ProtocolError, lambda status=status: m.require_status(status))
 assert m.require_enum("a", {"a", "b"}) == "a"
 for value in ["c", "", 1, True, False, None, [], {}]:
@@ -795,7 +826,7 @@ for section, keys in sorted(m.REMOTE_NESTED_KEYS.items()):
         )
 
 for key in ["status", "summary_label"]:
-    for value in ["unknown", "", 1, 1.5, True, False, None]:
+    for value in ["unknown", "", 1, 1.5, True, False, None, [], {}]:
         reject_remote(f"result.{key} {value!r}", lambda d, key=key, value=value: d["result"].__setitem__(key, value))
 for key in ["ok"]:
     for value in [0, 1, "true", "false", None, [], {}]:
@@ -806,12 +837,15 @@ for value in ["bogus", "", 1, True, [], {}]:
 for key in ["runs_as_root", "fixed_sudo_used", "noninteractive_auth_required", "direct_read_succeeded", "sudo_prompt_allowed"]:
     for value in [0, 1, "true", None, [], {}]:
         reject_remote(f"auth_posture.{key} {value!r}", lambda d, key=key, value=value: d["auth_posture"].__setitem__(key, value))
-for key in ["runs_as_root", "fixed_sudo_used", "noninteractive_auth_required", "direct_read_succeeded"]:
+for key in ["runs_as_root", "fixed_sudo_used", "direct_read_succeeded"]:
     accept_remote(f"auth_posture.{key} true", lambda d, key=key: d["auth_posture"].__setitem__(key, True))
     accept_remote(f"auth_posture.{key} false", lambda d, key=key: d["auth_posture"].__setitem__(key, False))
+accept_remote("auth_posture.noninteractive_auth_required false", lambda d: d["auth_posture"].__setitem__("noninteractive_auth_required", False))
+reject_remote("ok true auth_posture.noninteractive_auth_required true", lambda d: d["auth_posture"].__setitem__("noninteractive_auth_required", True))
+accept_failed("auth_posture.noninteractive_auth_required true in failed doc", lambda d: d["auth_posture"].__setitem__("noninteractive_auth_required", True))
 reject_remote("auth_posture sudo_prompt_allowed true", lambda d: d["auth_posture"].__setitem__("sudo_prompt_allowed", True))
 
-for bad_status in ["unknown", "", 1, True, None]:
+for bad_status in ["unknown", "", 1, True, None, [], {}]:
     reject_remote(f"certificate.status {bad_status!r}", lambda d, v=bad_status: d["certificate"].__setitem__("status", v))
     reject_remote(f"key_pair.status {bad_status!r}", lambda d, v=bad_status: d["key_pair"].__setitem__("status", v))
     reject_remote(f"identity.status {bad_status!r}", lambda d, v=bad_status: d["identity"].__setitem__("status", v))
@@ -824,10 +858,15 @@ for key in ["not_before", "not_after"]:
         reject_remote(f"certificate.{key} {value!r}", lambda d, key=key, v=value: d["certificate"].__setitem__(key, v))
 
 for key in ["expired", "not_yet_valid"]:
-    for value in [None, True, False]:
-        accept_remote(f"certificate.{key} {value!r}", lambda d, key=key, v=value: d["certificate"].__setitem__(key, v))
     for value in [0, 1, "true", [], {}]:
         reject_remote(f"certificate.{key} {value!r}", lambda d, key=key, v=value: d["certificate"].__setitem__(key, v))
+    accept_remote(f"certificate.{key} false in ok doc", lambda d, key=key: d["certificate"].__setitem__(key, False))
+    for value in [None, True]:
+        accept_failed(
+            f"certificate.{key} {value!r} in failed doc",
+            lambda d, key=key, v=value: d["certificate"].__setitem__(key, v),
+        )
+        reject_remote(f"ok true certificate.{key} {value!r}", lambda d, key=key, v=value: d["certificate"].__setitem__(key, v))
 
 for field, allowed, required in [
     ("subject_label", m.SUBJECT_LABELS, False),
@@ -846,10 +885,15 @@ for key in ["public_fingerprint_sha256", "file_sha256", "public_key_sha256", "is
         reject_remote(f"certificate.{key} {value!r}", lambda d, key=key, v=value: d["certificate"].__setitem__(key, v))
 
 for key in ["public_key_match"]:
-    for value in [None, True, False]:
-        accept_remote(f"key_pair.{key} {value!r}", lambda d, key=key, v=value: d["key_pair"].__setitem__(key, v))
     for value in [0, 1, "true", [], {}]:
         reject_remote(f"key_pair.{key} {value!r}", lambda d, key=key, v=value: d["key_pair"].__setitem__(key, v))
+    accept_remote("key_pair.public_key_match true in ok doc", lambda d: d["key_pair"].__setitem__("public_key_match", True))
+    for value in [None, False]:
+        accept_failed(
+            f"key_pair.{key} {value!r} in failed doc",
+            lambda d, key=key, v=value: d["key_pair"].__setitem__(key, v),
+        )
+        reject_remote(f"ok true key_pair.{key} {value!r}", lambda d, key=key, v=value: d["key_pair"].__setitem__(key, v))
 for key in ["cert_public_key_sha256", "key_public_key_sha256"]:
     accept_remote(f"key_pair.{key} none", lambda d, key=key: d["key_pair"].__setitem__(key, None))
     for value in ["a" * 63, "A" * 64, "g" * 64, 1, True, [], {}]:
@@ -860,19 +904,50 @@ for value in sorted(m.EXPECTED_URI_LABELS):
 for value in ["operator/other", "", None, 1, True, [], {}]:
     reject_remote(f"identity expected uri {value!r}", lambda d, v=value: d["identity"].__setitem__("expected_uri_label", v))
 for key in ["matches_expected", "legacy_operator_uri_present"]:
-    for value in [None, True, False]:
-        accept_remote(f"identity.{key} {value!r}", lambda d, key=key, v=value: d["identity"].__setitem__(key, v))
     for value in [0, 1, "true", [], {}]:
         reject_remote(f"identity.{key} {value!r}", lambda d, key=key, v=value: d["identity"].__setitem__(key, v))
+accept_remote("identity.matches_expected true in ok doc", lambda d: d["identity"].__setitem__("matches_expected", True))
+for value in [None, False]:
+    accept_failed(
+        f"identity.matches_expected {value!r} in failed doc",
+        lambda d, v=value: d["identity"].__setitem__("matches_expected", v),
+    )
+    reject_remote(f"ok true identity.matches_expected {value!r}", lambda d, v=value: d["identity"].__setitem__("matches_expected", v))
+accept_remote("identity.legacy_operator_uri_present false in ok doc", lambda d: d["identity"].__setitem__("legacy_operator_uri_present", False))
+for value in [None, True]:
+    accept_failed(
+        f"identity.legacy_operator_uri_present {value!r} in failed doc",
+        lambda d, v=value: d["identity"].__setitem__("legacy_operator_uri_present", v),
+    )
+    reject_remote(
+        f"ok true identity.legacy_operator_uri_present {value!r}",
+        lambda d, v=value: d["identity"].__setitem__("legacy_operator_uri_present", v),
+    )
 for value in sorted(m.IDENTITY_CLASSIFICATIONS):
-    accept_remote(f"identity classification {value}", lambda d, v=value: d["identity"].__setitem__("classification", v))
-accept_remote("identity classification none", lambda d: d["identity"].__setitem__("classification", None))
+    if value == "expected_operator_local_identity":
+        accept_remote(f"identity classification {value} in ok doc", lambda d, v=value: d["identity"].__setitem__("classification", v))
+    else:
+        accept_failed(
+            f"identity classification {value} in failed doc",
+            lambda d, v=value: d["identity"].__setitem__("classification", v),
+        )
+        reject_remote(f"ok true identity classification {value}", lambda d, v=value: d["identity"].__setitem__("classification", v))
+accept_failed("identity classification none in failed doc", lambda d: d["identity"].__setitem__("classification", None))
+reject_remote("ok true identity classification None", lambda d: d["identity"].__setitem__("classification", None))
 for value in ["unknown", "", 1, True, [], {}]:
     reject_remote(f"identity classification {value!r}", lambda d, v=value: d["identity"].__setitem__("classification", v))
 
 for value in sorted(m.TRUST_CLASSIFICATIONS):
-    accept_remote(f"trust classification {value}", lambda d, v=value: d["trust_chain"].__setitem__("classification", v))
-accept_remote("trust classification none", lambda d: d["trust_chain"].__setitem__("classification", None))
+    if value == "trusted_by_fixed_ca":
+        accept_remote(f"trust classification {value} in ok doc", lambda d, v=value: d["trust_chain"].__setitem__("classification", v))
+    else:
+        accept_failed(
+            f"trust classification {value} in failed doc",
+            lambda d, v=value: d["trust_chain"].__setitem__("classification", v),
+        )
+        reject_remote(f"ok true trust classification {value}", lambda d, v=value: d["trust_chain"].__setitem__("classification", v))
+accept_failed("trust classification none in failed doc", lambda d: d["trust_chain"].__setitem__("classification", None))
+reject_remote("ok true trust classification None", lambda d: d["trust_chain"].__setitem__("classification", None))
 for value in ["unknown", "", 1, True, [], {}]:
     reject_remote(f"trust classification {value!r}", lambda d, v=value: d["trust_chain"].__setitem__("classification", v))
 accept_remote("trust digest none", lambda d: d["trust_chain"].__setitem__("issuer_digest_sha256", None))
@@ -908,24 +983,49 @@ for key in sorted(m.REMOTE_NESTED_KEYS["redaction"]):
 def pass_case(d):
     return None
 
+def set_parts_failed(d, failure="identity_mismatch"):
+    for part in ["certificate", "key_pair", "identity", "trust_chain"]:
+        d[part].update({"status": "fail", "failure_class": failure})
+
 def fail_available_case(d):
     d["helper_exit_code"] = 1
     d["result"].update({"status": "fail", "ok": False, "summary_label": "remote_status_blocked", "failure_class": "identity_mismatch"})
+    d["identity"].update({"status": "fail", "failure_class": "identity_mismatch"})
 
 def fail_unavailable_case(d):
     d["helper_exit_code"] = 1
     d["status_available"] = False
+    d["auth_posture"]["noninteractive_auth_required"] = True
+    d["result"].update({"status": "not_available", "ok": False, "summary_label": "remote_status_blocked", "failure_class": "noninteractive_auth_required"})
+    for part in ["certificate", "key_pair", "identity", "trust_chain"]:
+        d[part].update({"status": "not_available", "failure_class": "noninteractive_auth_required"})
+
+def fail_all_parts_pass_case(d):
+    d["helper_exit_code"] = 1
+    d["result"].update({"status": "fail", "ok": False, "summary_label": "remote_status_blocked", "failure_class": "identity_mismatch"})
+
+def fail_all_parts_pass_unavailable_case(d):
+    d["helper_exit_code"] = 1
+    d["status_available"] = False
+    d["result"].update({"status": "not_available", "ok": False, "summary_label": "remote_status_blocked", "failure_class": "identity_mismatch"})
+
+def fail_all_parts_pass_noninteractive_case(d):
+    d["helper_exit_code"] = 1
+    d["status_available"] = False
+    d["auth_posture"]["noninteractive_auth_required"] = True
     d["result"].update({"status": "not_available", "ok": False, "summary_label": "remote_status_blocked", "failure_class": "noninteractive_auth_required"})
 
 for label, mutate in [
     ("pass result", pass_case),
     ("fail available result", fail_available_case),
     ("fail unavailable result", fail_unavailable_case),
+    ("fail all parts pass noninteractive", fail_all_parts_pass_noninteractive_case),
 ]:
     accept_remote(label, mutate)
 
 def set_fail_case(d, helper, status, failure, summary):
     d["helper_exit_code"] = helper
+    set_parts_failed(d, failure or "identity_mismatch")
     d["result"].update({
         "ok": False,
         "status": status,
@@ -954,12 +1054,15 @@ for label, mutate in [
         set_fail_case(d, 1, "not_available", "identity_mismatch", "remote_status_blocked"),
         d.__setitem__("status_available", True),
     )),
+    ("ok false all parts pass", fail_all_parts_pass_case),
+    ("ok false all parts pass unavailable", fail_all_parts_pass_unavailable_case),
 ]:
     reject_remote(label, mutate)
 
 def set_fail_doc(d, status_available, helper_exit_code):
     d["status_available"] = status_available
     d["helper_exit_code"] = helper_exit_code
+    set_parts_failed(d)
     status = "fail" if status_available else "not_available"
     d["result"].update({
         "ok": False,
@@ -990,22 +1093,207 @@ for key in ["result", "certificate", "key_pair", "identity", "trust_chain"]:
     for value in sorted(m.FAILURE_CLASSES):
         def set_failure(d, section=key, value=value):
             if section == "result":
-                d["result"].update({"ok": False, "status": "fail", "failure_class": value, "summary_label": "remote_status_blocked"})
-                d["helper_exit_code"] = 1
+                d["result"]["failure_class"] = value
             else:
                 d[section]["failure_class"] = value
-        accept_remote(f"failure class {key} {value}", set_failure)
+        accept_failed(f"failure class {key} {value}", set_failure)
     for value in ["bogus", "", 1, True, [], {}]:
         def set_bad_failure(d, section=key, value=value):
             if section == "result":
-                d["result"].update({"ok": False, "status": "fail", "failure_class": value, "summary_label": "remote_status_blocked"})
-                d["helper_exit_code"] = 1
+                d["result"]["failure_class"] = value
             else:
                 d[section]["failure_class"] = value
-        reject_remote(f"bad failure class {key} {value!r}", set_bad_failure)
+        reject_failed(f"bad failure class {key} {value!r}", set_bad_failure)
+
+for part in ["certificate", "key_pair", "identity", "trust_chain"]:
+    reject_remote(
+        f"ok true {part} status fail",
+        set_part(part, status="fail", failure_class="identity_mismatch"),
+    )
+    reject_remote(
+        f"ok true {part} status not_available",
+        set_part(part, status="not_available", failure_class="identity_mismatch"),
+    )
+    reject_remote(
+        f"ok true {part} failure_class set",
+        set_part(part, failure_class="identity_mismatch"),
+    )
+    reject_failed(
+        f"part pass with failure_class {part}",
+        set_part(part, status="pass", failure_class="identity_mismatch"),
+    )
+    reject_failed(
+        f"part fail without failure_class {part}",
+        set_part(part, failure_class=None),
+    )
+    reject_failed(
+        f"part not_available without failure_class {part}",
+        set_part(part, status="not_available", failure_class=None),
+    )
 
 print("ok")
 `
+	runHealthcheckTLSOperatorRulesPython(t, code)
+}
+
+func TestRemoteAlphaOperatorHealthcheckTLSOperatorRulesRemoteCollectorDocumentsAreAccepted(t *testing.T) {
+	t.Parallel()
+	code := runHealthcheckTLSOperatorRulesModuleSetupCode() + fmt.Sprintf(`
+import datetime as dt
+import hashlib
+import importlib.util
+import json
+import pathlib
+import sys
+import tempfile
+
+spec = importlib.util.spec_from_file_location("operator_rules_remote", %q)
+remote = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = remote
+spec.loader.exec_module(remote)
+
+expected_uri = b"spiffe://execution.internal/operator/local"
+legacy_uri = b"spiffe://execution.internal/operator"
+
+def tlv(tag, content):
+    n = len(content)
+    if n < 0x80:
+        return bytes([tag, n]) + content
+    body = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(body)]) + body + content
+
+def cert_with_uri(uri):
+    oid = tlv(0x06, bytes.fromhex("551d11"))
+    ext = tlv(0x30, oid + tlv(0x04, tlv(0x30, tlv(0x86, uri))))
+    block = tlv(0xA3, tlv(0x30, ext))
+    alg = tlv(0x30, tlv(0x06, bytes.fromhex("2a864886f70d01010b")) + tlv(0x05, b""))
+    name = tlv(0x30, tlv(0x31, tlv(0x30, tlv(0x06, bytes.fromhex("550403")) + tlv(0x0C, b"client.operator"))))
+    validity = tlv(0x30, tlv(0x17, b"260101000000Z") + tlv(0x17, b"270101000000Z"))
+    spki = tlv(0x30, alg + tlv(0x03, b"\x00\x01"))
+    version = tlv(0xA0, tlv(0x02, b"\x02"))
+    tbs = tlv(0x30, version + tlv(0x02, b"\x01") + alg + name + validity + name + spki + block)
+    return tlv(0x30, tbs + alg + tlv(0x03, b"\x00sig"))
+
+expected_der = cert_with_uri(expected_uri)
+legacy_der = cert_with_uri(legacy_uri)
+collector_hash = "c" * 64
+
+with tempfile.TemporaryDirectory() as tmp_name:
+    tmp = pathlib.Path(tmp_name)
+    cert = tmp / "operator-client-cert.pem"
+    key = tmp / "operator-client-key.pem"
+    ca = tmp / "server-client-ca.pem"
+    cert.write_bytes(b"certificate-public-bytes")
+    key.write_bytes(b"key-private-bytes-not-emitted")
+    ca.write_bytes(b"ca-public-bytes")
+    paths = remote.Paths(str(cert), str(key), str(ca))
+
+    class Runner:
+        def __init__(self, mode):
+            self.mode = mode
+
+        def __call__(self, args, input_bytes=None):
+            args = tuple(args)
+            if args and args[0] == remote.SUDO:
+                return remote.CommandResult(1, b"", b"sudo password required")
+            if self.mode == "noninteractive_auth_required" and args in remote.sudo_allowlist(paths):
+                return remote.CommandResult(1, b"", b"permission denied")
+            if args == (remote.OPENSSL, "x509", "-in", str(cert), "-outform", "DER"):
+                if self.mode == "identity_mismatch":
+                    return remote.CommandResult(0, legacy_der)
+                if self.mode == "remote_status_unavailable":
+                    return remote.CommandResult(127, b"", b"missing")
+                return remote.CommandResult(0, expected_der)
+            if args == (remote.OPENSSL, "x509", "-in", str(cert), "-pubkey", "-noout"):
+                return remote.CommandResult(0, b"cert-pub-pem")
+            if args[:5] == (remote.OPENSSL, "x509", "-in", str(cert), "-noout"):
+                if args[-1] == "-dates":
+                    if self.mode == "remote_status_unavailable":
+                        return remote.CommandResult(125, b"", b"", False, True)
+                    if self.mode == "cert_metadata_expired":
+                        dates = b"notBefore=Jan  1 00:00:00 2025 GMT\nnotAfter=Jan  2 00:00:00 2025 GMT\n"
+                        return remote.CommandResult(0, dates)
+                    if self.mode == "cert_metadata_not_yet_valid":
+                        dates = b"notBefore=Jan  1 00:00:00 2030 GMT\nnotAfter=Jan  2 00:00:00 2030 GMT\n"
+                        return remote.CommandResult(0, dates)
+                    dates = b"notBefore=Jan  1 00:00:00 2026 GMT\nnotAfter=Jan  1 00:00:00 2027 GMT\n"
+                    return remote.CommandResult(0, dates)
+                if args[-1] == "-sha256":
+                    return remote.CommandResult(0, ("sha256 Fingerprint=" + "AA:" * 31 + "AA\n").encode())
+                if args[-2:] == ("-nameopt", "RFC2253"):
+                    return remote.CommandResult(0, b"subject=CN=client.operator\nissuer=CN=operator-ca\n")
+            if args[:3] == (remote.OPENSSL, "pkey", "-pubin"):
+                return remote.CommandResult(0, b"cert-public-key-der")
+            if args[:3] == (remote.OPENSSL, "pkey", "-in"):
+                if self.mode == "key_pair_mismatch":
+                    return remote.CommandResult(0, b"different-key-der")
+                return remote.CommandResult(0, b"cert-public-key-der")
+            if args[:2] == (remote.OPENSSL, "verify"):
+                if self.mode == "trust_chain_failed":
+                    return remote.CommandResult(2, b"", b"verify failed")
+                if self.mode == "trust_chain_unavailable":
+                    return remote.CommandResult(127, b"", b"missing")
+                return remote.CommandResult(0, b"ok\n")
+            if args and args[0] == remote.SHA256SUM:
+                digest = hashlib.sha256(cert.read_bytes()).hexdigest().encode() + b"  x\n"
+                return remote.CommandResult(0, digest)
+            if args and args[0] == remote.STAT:
+                return remote.CommandResult(0, b"600:0:0:regular file\n")
+            return remote.CommandResult(127, b"", b"missing")
+
+    def collect(mode):
+        payload = remote.collect_status(
+            paths=paths,
+            runner=Runner(mode),
+            now=lambda: dt.datetime(2026, 7, 27, tzinfo=dt.timezone.utc),
+        )
+        payload["collector_sha256"] = collector_hash
+        return payload
+
+    def final_document(payload, transport_exit_code):
+        return m.build_document(m.RouteOutcome(
+            generated_at="2026-07-27T00:00:00Z",
+            target_hash="a" * 64,
+            route_runtime_sha256="b" * 64,
+            collector_sha256=collector_hash,
+            source_rev=None,
+            live_contact_attempted=True,
+            failure_class=None,
+            transport_exit_code=transport_exit_code,
+            helper_exit_code=payload["helper_exit_code"],
+            remote=payload,
+        ))
+
+    expected_failures = {
+        "success": None,
+        "cert_metadata_expired": "cert_metadata_expired",
+        "cert_metadata_not_yet_valid": "cert_metadata_not_yet_valid",
+        "key_pair_mismatch": "key_pair_mismatch",
+        "identity_mismatch": "identity_mismatch",
+        "trust_chain_failed": "trust_chain_failed",
+        "trust_chain_unavailable": "trust_chain_unavailable",
+        "remote_status_unavailable": "remote_status_unavailable",
+        "noninteractive_auth_required": "noninteractive_auth_required",
+    }
+    for mode, want_failure in sorted(expected_failures.items()):
+        payload = collect(mode)
+        assert payload["result"]["failure_class"] == want_failure, (mode, payload)
+        m.validate_remote_protocol(payload, collector_hash)
+        document = final_document(payload, payload["helper_exit_code"])
+        m.validate_final_document(document)
+
+    for failure in sorted(m.FAILURE_CLASSES):
+        payload = remote.safe_failure_payload(collector_hash, failure)
+        assert payload["result"]["failure_class"] == failure, (failure, payload)
+        m.validate_remote_protocol(payload, collector_hash)
+
+    safe_failure = remote.safe_failure_payload(collector_hash, "remote_status_unavailable")
+    m.validate_final_document(final_document(safe_failure, safe_failure["helper_exit_code"]))
+    parse_failure = remote.safe_failure_payload("", "remote_status_unavailable")
+    m.validate_remote_protocol(parse_failure, "")
+
+print("ok")
+`, p0vRemoteCollectorPath())
 	runHealthcheckTLSOperatorRulesPython(t, code)
 }
 
@@ -1570,9 +1858,9 @@ for key, values in [
     ("id", ["other", "", None, 1, True]),
     ("version", ["v2", "", None, 1]),
     ("owner_repo", ["other", "", None, 1]),
-    ("requires_interactive_tty", [True, None, "false", []]),
-    ("supports_noninteractive", [False, None, "true", []]),
-    ("scheduled_execution_allowed", [True, None, "false", []]),
+    ("requires_interactive_tty", [0, 1, True, None, "false", []]),
+    ("supports_noninteractive", [0, 1, False, None, "true", []]),
+    ("scheduled_execution_allowed", [0, 1, True, None, "false", []]),
     ("current_status", ["other", "", None, 1]),
 ]:
     for value in values:
@@ -1627,9 +1915,12 @@ for key in [
         reject_doc(f"auth_posture.{key} {value!r}", lambda d, key=key, v=value: d["auth_posture"].__setitem__(key, v))
 for key in ["tty_required", "pseudo_tty_created", "sudo_prompt_allowed", "password_prompt_observed"]:
     reject_doc(f"auth_posture.{key} true", lambda d, key=key: d["auth_posture"].__setitem__(key, True))
-for key in ["noninteractive_ready", "fixed_sudo_used"]:
-    doc = copy.deepcopy(success_doc)
-    doc["auth_posture"][key] = not doc["auth_posture"][key]
+doc = copy.deepcopy(success_doc)
+doc["auth_posture"]["fixed_sudo_used"] = not doc["auth_posture"]["fixed_sudo_used"]
+assert m.validate_final_document(doc) == m.canonical_json_bytes(doc)
+for value in [False, True]:
+    doc = copy.deepcopy(failure_doc)
+    doc["auth_posture"]["noninteractive_ready"] = value
     assert m.validate_final_document(doc) == m.canonical_json_bytes(doc)
 
 for field, values in [
@@ -1725,6 +2016,52 @@ for key in ["profile_refresh_may_be_needed", "cp_diagnose_remote_profile_rerun_m
 reject_doc("lineage mutates profile", lambda d: d["profile_lineage_hints"].__setitem__("mutates_profile", True))
 for value in ["other", "", None, 1, True, [], {}]:
     reject_doc(f"lineage.lineage_authority {value!r}", lambda d, v=value: d["profile_lineage_hints"].__setitem__("lineage_authority", v))
+
+def final_part(part, **fields):
+    return lambda d: d[part].update(fields)
+
+ok_final_rejections = []
+for part in ["certificate", "key_pair", "identity", "trust_chain"]:
+    ok_final_rejections.extend([
+        (f"ok final {part} status fail", final_part(part, status="fail")),
+        (f"ok final {part} status not_available", final_part(part, status="not_available")),
+        (f"ok final {part} failure_class set", final_part(part, failure_class="identity_mismatch")),
+    ])
+ok_final_rejections.extend([
+    ("ok final certificate expired true", final_part("certificate", expired=True)),
+    ("ok final certificate expired null", final_part("certificate", expired=None)),
+    ("ok final certificate not_yet_valid true", final_part("certificate", not_yet_valid=True)),
+    ("ok final certificate not_yet_valid null", final_part("certificate", not_yet_valid=None)),
+    ("ok final key_pair match false", final_part("key_pair", public_key_match=False)),
+    ("ok final key_pair match null", final_part("key_pair", public_key_match=None)),
+    ("ok final identity matches false", final_part("identity", matches_expected=False)),
+    ("ok final identity matches null", final_part("identity", matches_expected=None)),
+    ("ok final identity legacy true", final_part("identity", legacy_operator_uri_present=True)),
+    ("ok final identity legacy null", final_part("identity", legacy_operator_uri_present=None)),
+    ("ok final auth noninteractive_ready false", final_part("auth_posture", noninteractive_ready=False)),
+])
+for classification in sorted(m.IDENTITY_CLASSIFICATIONS):
+    if classification != "expected_operator_local_identity":
+        ok_final_rejections.append((
+            f"ok final identity classification {classification}",
+            final_part("identity", classification=classification),
+        ))
+ok_final_rejections.append((
+    "ok final identity classification null",
+    final_part("identity", classification=None),
+))
+for classification in sorted(m.TRUST_CLASSIFICATIONS):
+    if classification != "trusted_by_fixed_ca":
+        ok_final_rejections.append((
+            f"ok final trust classification {classification}",
+            final_part("trust_chain", classification=classification),
+        ))
+ok_final_rejections.append((
+    "ok final trust classification null",
+    final_part("trust_chain", classification=None),
+))
+for label, mutate in ok_final_rejections:
+    reject_doc(label, mutate)
 
 doc = copy.deepcopy(success_doc)
 doc["failure_class"] = "identity_mismatch"
