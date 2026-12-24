@@ -138,34 +138,14 @@ var killPoints = map[string]killPoint{
 // The child process is a real one that kills itself with SIGKILL, so what
 // the parent finds is what the killed process had written, no more.
 func TestAKilledARSStopsTheNextOneOnlyWhenASyncMayHaveFailed(t *testing.T) {
-	const testName = "TestAKilledARSStopsTheNextOneOnlyWhenASyncMayHaveFailed"
 	if name := os.Getenv(interruptedSyncChild); name != "" {
 		runARSUntilKilled(t, os.Getenv(interruptedSyncLayout), killPoints[name])
 		return
 	}
 	for name, point := range killPoints {
 		t.Run(name, func(t *testing.T) {
-			layout := t.TempDir()
-			runtimeDir, storageRoot, indexDir := killedARSLayout(layout)
-			for _, dir := range []string{runtimeDir, storageRoot, indexDir} {
-				if err := os.Mkdir(dir, 0o700); err != nil {
-					t.Fatal(err)
-				}
-			}
+			runtimeDir, storageRoot, indexDir := killARS(t, name)
 			indexPath := filepath.Join(indexDir, "index.json")
-			if err := os.WriteFile(indexPath, []byte("{}\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			command := exec.Command(os.Args[0], "-test.run=^"+testName+"$", "-test.count=1", "-test.v")
-			command.Dir = layout
-			// The child cannot remove its temporary files, so they go with the
-			// layout.
-			command.Env = append(os.Environ(), interruptedSyncChild+"="+name, interruptedSyncLayout+"="+layout, "TMPDIR="+layout)
-			output, err := command.CombinedOutput()
-			var exit *exec.ExitError
-			if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
-				t.Fatalf("the child was not killed at its kill point: %v\n%s", err, output)
-			}
 			written := indexPath
 			if point.blob {
 				written = filepath.Join(storageRoot, "blob")
@@ -244,6 +224,33 @@ func TestAKilledARSStopsTheNextOneOnlyWhenASyncMayHaveFailed(t *testing.T) {
 	}
 }
 
+// killARS starts an ARS process in new directories, with an index, and has it
+// killed at the kill point called name.
+func killARS(t *testing.T, name string) (runtimeDir, storageRoot, indexDir string) {
+	t.Helper()
+	layout := t.TempDir()
+	runtimeDir, storageRoot, indexDir = killedARSLayout(layout)
+	for _, dir := range []string{runtimeDir, storageRoot, indexDir} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(indexDir, "index.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command(os.Args[0], "-test.run=^TestAKilledARSStopsTheNextOneOnlyWhenASyncMayHaveFailed$", "-test.count=1", "-test.v")
+	command.Dir = layout
+	// The child cannot remove its temporary files, so they go with the
+	// layout.
+	command.Env = append(os.Environ(), interruptedSyncChild+"="+name, interruptedSyncLayout+"="+layout, "TMPDIR="+layout)
+	output, err := command.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatalf("the child was not killed at its kill point: %v\n%s", err, output)
+	}
+	return runtimeDir, storageRoot, indexDir
+}
+
 // killedARSLayout is where the killed ARS and the next one keep their files.
 func killedARSLayout(dir string) (runtimeDir, storageRoot, indexDir string) {
 	return filepath.Join(dir, "runtime"), filepath.Join(dir, "storage"), filepath.Join(dir, "index")
@@ -315,7 +322,7 @@ func TestEverySyncIsMarkedWhileItRuns(t *testing.T) {
 		marks = append(marks, mark)
 		return recorded(f)
 	}
-	if err := OpenSyncFailureRecords(runtimeDir, storageRoot, indexDir); err != nil {
+	if err := startARS(runtimeDir, storageRoot, indexDir); err != nil {
 		t.Fatal(err)
 	}
 	useBootID(t, "")
@@ -382,7 +389,7 @@ func TestASyncWhoseMarkCannotBeWrittenOrClearedStopsWrites(t *testing.T) {
 			indexPath := filepath.Join(indexDir, "index.json")
 			syncs := recordSyncs(t, indexPath, nil)
 			logged := captureLog(t)
-			if err := OpenSyncFailureRecords(runtimeDir, storageRoot, indexDir); err != nil {
+			if err := startARS(runtimeDir, storageRoot, indexDir); err != nil {
 				t.Fatal(err)
 			}
 			overwrite := overwriteRuntimeRecord
@@ -605,7 +612,7 @@ func TestAWriteThatWaitedForAFailedSyncLeavesTheRecordAlone(t *testing.T) {
 	useBootID(t, bootA)
 	runtimeDir, storageRoot, indexDir := indexWriteLayout(t)
 	syncs := recordSyncs(t, filepath.Join(storageRoot, "blob"), func(string, bool) bool { return true })
-	if err := OpenSyncFailureRecords(runtimeDir, storageRoot, indexDir); err != nil {
+	if err := startARS(runtimeDir, storageRoot, indexDir); err != nil {
 		t.Fatal(err)
 	}
 	if err := WriteIndexAtomically(filepath.Join(indexDir, "index.json"), []byte("{}\n"), ".artifact-index-", indexDir, registrationA); err == nil {
@@ -647,7 +654,7 @@ func TestWithoutABootIDTheOperatorRemovesTheMark(t *testing.T) {
 		}
 		return recorded(f)
 	}
-	if err := OpenSyncFailureRecords(runtimeDir, storageRoot); err != nil {
+	if err := startARS(runtimeDir, storageRoot); err != nil {
 		t.Fatal(err)
 	}
 	if err := WriteFileAtomically(filepath.Join(storageRoot, "file"), []byte("content\n"), ".write-test-", storageRoot); err != nil {
@@ -659,7 +666,7 @@ func TestWithoutABootIDTheOperatorRemovesTheMark(t *testing.T) {
 		t.Fatalf("mark = %+v, %v, want one without a boot ID", marked, found)
 	}
 	captureLog(t)
-	want := "ARS stopped writing: an earlier ARS process ended while a sync of its storage was under way (" + marked.SyncUnderWay + "), so ARS cannot tell whether that sync failed; reboot the host, then remove " + path + " and restart ARS"
+	want := "ARS stopped writing: an earlier ARS process ended while a sync of its storage was under way (" + marked.SyncUnderWay + "), so ARS cannot tell whether that sync failed; reboot the host, then remove " + path + " and " + filepath.Join(storageRoot, runMarkName) + " and restart ARS"
 	for _, bootID := range []string{"", bootA} {
 		useBootID(t, bootID)
 		if err := restartARS(t, runtimeDir, storageRoot); err != nil {
@@ -669,8 +676,10 @@ func TestWithoutABootIDTheOperatorRemovesTheMark(t *testing.T) {
 			t.Fatalf("host boot ID %q: SyncFailure() = %v, want %q", bootID, err, want)
 		}
 	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
+	for _, record := range []string{path, filepath.Join(storageRoot, runMarkName)} {
+		if err := os.Remove(record); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := restartARS(t, runtimeDir, storageRoot); err != nil {
 		t.Fatal(err)
@@ -810,7 +819,7 @@ func TestFinishSyncsWaitsForTheSyncUnderWayAndLetsNoOtherStart(t *testing.T) {
 		unanswered <- struct{}{}
 		runtime.Goexit()
 	}
-	if err := OpenSyncFailureRecords(runtimeDir, storageRoot); err != nil {
+	if err := startARS(runtimeDir, storageRoot); err != nil {
 		t.Fatal(err)
 	}
 	var writes sync.WaitGroup

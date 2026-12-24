@@ -99,6 +99,17 @@ func writeMarkIn(t *testing.T, l syncMarkerLayout, bootID string) string {
 	return path
 }
 
+// writeRunMarkIn writes in dir, the storage root, the run mark of an ARS that
+// was killed and whose runtime directory is gone.
+func writeRunMarkIn(t *testing.T, dir, bootID string) string {
+	t.Helper()
+	path := filepath.Join(dir, ".ars-running")
+	if err := os.WriteFile(path, []byte(`{"boot_id":"`+bootID+`","runtime_record":"/run/gone/ars-sync-state"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 const earlierBootID = "00000000-0000-0000-0000-000000000000"
 
 var syncMarkerCases = map[string]syncMarkerCase{
@@ -167,6 +178,15 @@ var syncMarkerCases = map[string]syncMarkerCase{
 		writeMarkIn(t, l, earlierBootID)
 		return nil, nil
 	}},
+	// The earlier process was killed and its runtime record is gone, so
+	// nobody knows whether it was in a sync.
+	"lost-record": {needs: "boot ID", want: "stopped", interrupted: true, place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
+		return []string{writeRunMarkIn(t, l.seeded.RootDir, bootID)}, nil
+	}},
+	// The same before the reboot.
+	"lost-record-earlier-boot": {needs: "boot ID", want: "writes", place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
+		return []string{writeRunMarkIn(t, l.seeded.RootDir, earlierBootID)}, nil
+	}},
 	// An earlier boot's markers name it: after the reboot ARS writes again
 	// and serves what the disk holds.
 	"failed-registration-earlier-boot": {needs: "boot ID", want: "writes", place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
@@ -199,7 +219,8 @@ var syncMarkerCases = map[string]syncMarkerCase{
 // unhealthy, an upload answered 500, and the index not written again, while
 // it still serves reads, except a registration the records name as the one
 // the failed process was writing. The mark of a sync that an earlier process
-// never saw end does the same. An ARS started after a reboot (another
+// never saw end does the same, and so does the run mark of one whose runtime
+// record is gone. An ARS started after a reboot (another
 // boot ID in the markers) removes them, writes again and serves what the
 // disk holds. ARS does not start when it
 // cannot remove an earlier boot's marker or open its runtime record. Each

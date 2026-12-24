@@ -211,9 +211,10 @@ control_plane_operator_user() {
 #      refuses a runtime record there that is a symbolic link or not a
 #      regular file (ARS opens it without following a link and uses only a
 #      regular file), and opens the record for reading and writing, creating
-#      it empty with mode 0600 when it is missing, as ARS does at startup (an
-#      empty record holds no failed sync); a chmod of the record it created
-#      keeps that mode where a default ACL on the directory would widen it.
+#      it empty with mode 0600 when it is missing, as ARS does at startup (ARS
+#      does not take an empty record for one it filled); a chmod of the
+#      record it created keeps that mode where a default ACL on the directory
+#      would widen it.
 #      It then takes the lock (flock) that ARS holds on the record while it
 #      runs, and keeps it until it ends, so that it never touches the storage
 #      of a running ARS: Docker keeps the two apart only while they have the
@@ -237,7 +238,8 @@ control_plane_operator_user() {
 #      write. The copy is not synced, because ARS writes the index again and
 #      syncs it when it starts. An ARS whose writes are stopped does not, so
 #      the check leaves the index alone when the runtime record holds
-#      anything but spaces or a marker of a failed sync is there.
+#      anything but spaces, or when a marker of a failed sync or the run mark
+#      of an ARS that did not end in order is there.
 # Each step is one ARS takes, so a refusal names a step ARS would fail.
 # The walk starts no process per directory (the shell's own cd, redirections
 # and pattern matching do the work), because ARS's sha256/xx/yy layout grows to
@@ -573,14 +575,15 @@ rm -f -- "$list"
 list=
 # A runtime record that is neither empty nor the 4096 spaces ARS fills it with,
 # or a marker of a failed sync, starts ARS with its writes stopped, unless the
-# host rebooted since. Such an ARS never writes the index, so nothing would
-# sync a copy put in its place here. After a reboot, ARS writes it itself.
+# host rebooted since. So can the run mark of an ARS that did not end in order.
+# Such an ARS never writes the index, so nothing would sync a copy put in its
+# place here. Otherwise ARS writes it itself.
 record_size=$(wc -c < "$runtime/ars-sync-state") && record_text=$(tr -d ' ' < "$runtime/ars-sync-state" | wc -c) || exit 1
 case $record_size:$record_text in
   0:0 | 4096:0) ;;
   *) exit 0 ;;
 esac
-for e in "$root/.ars-sync-failed" "$dir/.ars-sync-failed"; do
+for e in "$root/.ars-sync-failed" "$dir/.ars-sync-failed" "$root/.ars-running"; do
   [ ! -e "$e" ] || exit 0
 done
 current_tmp=$(mktemp -p "$dir" .artifact-index-check.XXXXXX 2>/dev/null) || {

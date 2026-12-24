@@ -58,7 +58,7 @@ func TestAFailedIndexWriteRecordsTheRegistrationItWasWriting(t *testing.T) {
 			runtimeDir, storageRoot, indexDir := indexWriteLayout(t)
 			indexPath := filepath.Join(indexDir, "index.json")
 			recordSyncs(t, indexPath, func(name string, isDir bool) bool { return isDir == failsDir })
-			if err := OpenSyncFailureRecords(runtimeDir, storageRoot, indexDir); err != nil {
+			if err := startARS(runtimeDir, storageRoot, indexDir); err != nil {
 				t.Fatal(err)
 			}
 			err := WriteIndexAtomically(indexPath, []byte("{\"new\": true}\n"), ".artifact-index-", indexDir, registrationA)
@@ -503,7 +503,7 @@ func TestADirectoryARSCannotOpenAfterWritesStoppedRecordsNothing(t *testing.T) {
 	runtimeDir, storageRoot, indexDir := indexWriteLayout(t)
 	indexPath := filepath.Join(indexDir, "index.json")
 	recordSyncs(t, indexPath, func(_ string, isDir bool) bool { return isDir })
-	if err := OpenSyncFailureRecords(runtimeDir, storageRoot, indexDir); err != nil {
+	if err := startARS(runtimeDir, storageRoot, indexDir); err != nil {
 		t.Fatal(err)
 	}
 	if err := WriteIndexAtomically(indexPath, []byte("{\"new\": true}\n"), ".artifact-index-", indexDir, registrationA); err == nil {
@@ -549,7 +549,7 @@ func TestADirectoryARSCannotOpenWaitsForASyncUnderWay(t *testing.T) {
 		}
 		return true
 	})
-	if err := OpenSyncFailureRecords(runtimeDir, storageRoot, indexDir); err != nil {
+	if err := startARS(runtimeDir, storageRoot, indexDir); err != nil {
 		t.Fatal(err)
 	}
 	if err := WriteFileAtomically(filepath.Join(storageRoot, "blob"), []byte("blob\n"), ".ars-upload-", storageRoot); err == nil {

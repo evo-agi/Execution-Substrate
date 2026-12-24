@@ -120,9 +120,9 @@ func (b *syncedBuffer) String() string {
 
 // arsProcessLayout is one ARS's files, and the file that holds its syncs.
 type arsProcessLayout struct {
-	binary, configPath, recordPath, hold string
-	fixture                              tlsFixture
-	seeded                               seededStorage
+	binary, configPath, recordPath, runMarkPath, hold string
+	fixture                                           tlsFixture
+	seeded                                            seededStorage
 }
 
 func newARSProcessLayout(t *testing.T, binary string, shutdownTimeoutSeconds int) arsProcessLayout {
@@ -139,7 +139,8 @@ func newARSProcessLayout(t *testing.T, binary string, shutdownTimeoutSeconds int
 	}
 	return arsProcessLayout{
 		binary: binary, configPath: configPath, recordPath: filepath.Join(runtimeDir, "ars-sync-state"),
-		hold: filepath.Join(t.TempDir(), "hold"), fixture: fixture, seeded: seeded,
+		runMarkPath: filepath.Join(seeded.RootDir, ".ars-running"),
+		hold:        filepath.Join(t.TempDir(), "hold"), fixture: fixture, seeded: seeded,
 	}
 }
 
@@ -219,6 +220,28 @@ func (l arsProcessLayout) record(t *testing.T) string {
 		t.Fatalf("the runtime record holds %d bytes", len(data))
 	}
 	return strings.TrimRight(string(data), " ")
+}
+
+// requireOrderlyEnd checks that nothing is left of an ARS that ended in
+// order: neither a mark in its runtime record nor its run mark.
+func (l arsProcessLayout) requireOrderlyEnd(t *testing.T) {
+	t.Helper()
+	if record := l.record(t); record != "" {
+		t.Fatalf("runtime record after an orderly end = %q, want it empty", record)
+	}
+	if _, err := os.Lstat(l.runMarkPath); !os.IsNotExist(err) {
+		t.Fatalf("the run mark is still there after an orderly end (%v)", err)
+	}
+}
+
+// requireRunMark checks that the run mark of an ARS that runs, or that did
+// not end in order, names its boot and its runtime record.
+func (l arsProcessLayout) requireRunMark(t *testing.T) {
+	t.Helper()
+	want := `{"boot_id":"` + hostBootID() + `","runtime_record":"` + l.recordPath + `"}`
+	if data, err := os.ReadFile(l.runMarkPath); err != nil || string(data) != want {
+		t.Fatalf("run mark = %q, %v, want %q", data, err, want)
+	}
 }
 
 // address waits until the ARS listens and returns where.
@@ -308,11 +331,13 @@ func (l arsProcessLayout) startUpload(t *testing.T, address string, content stri
 // ends, also while it starts and also past its shutdown timeout, and a second
 // signal does not cut that short. An upload whose syncs end within that
 // timeout is still stored and answered. Past it ARS starts no other sync, also
-// none that already waited. An ARS started with SIGHUP ignored, as nohup does,
-// still ignores it. An ARS whose log goes to a pipe that nobody reads any more
-// goes on, also when it logs during a sync. SIGKILL does leave the mark, and
-// the next ARS in the same boot starts with its writes stopped and says that
-// the sync was interrupted. While one ARS runs, another does not start on its
+// none that already waited. A start that fails ends in order too. An ARS
+// started with SIGHUP ignored, as nohup does, still ignores it. An ARS whose
+// log goes to a pipe that nobody reads any more goes on, also when it logs
+// during a sync. SIGKILL does leave the mark, and the next ARS in the same boot
+// starts with its writes stopped and says that the sync was interrupted.
+// SIGKILL at another moment stops the next ARS only when the runtime record is
+// gone with the killed one. While one ARS runs, another does not start on its
 // runtime record.
 func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 	binary := buildARSWithHeldSyncs(t)
@@ -335,9 +360,7 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 			process.requireRunning(t, 300*time.Millisecond)
 			release()
 			process.requireExit(t, 0)
-			if record := l.record(t); record != "" {
-				t.Fatalf("runtime record after an orderly end = %q, want it empty", record)
-			}
+			l.requireOrderlyEnd(t)
 		})
 	}
 
@@ -348,6 +371,7 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 		release := l.holdSyncs(t)
 		upload := l.startUpload(t, address, "an upload that ends within the shutdown timeout")
 		l.waitForHeldSync(t, process)
+		l.requireRunMark(t)
 		process.signal(t, syscall.SIGTERM)
 		process.requireRunning(t, 300*time.Millisecond)
 		release()
@@ -355,9 +379,7 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 			t.Fatalf("the upload was answered %d, want 201:\n%s", status, process.log)
 		}
 		process.requireExit(t, 0)
-		if record := l.record(t); record != "" {
-			t.Fatalf("runtime record after an orderly end = %q, want it empty", record)
-		}
+		l.requireOrderlyEnd(t)
 	})
 
 	t.Run("SIGTERM during the sync of an upload", func(t *testing.T) {
@@ -377,9 +399,7 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 		if !strings.Contains(process.log.String(), "shutdown app: context deadline exceeded") {
 			t.Fatalf("log = %q, want the shutdown timeout reported", process.log)
 		}
-		if record := l.record(t); record != "" {
-			t.Fatalf("runtime record after an orderly end = %q, want it empty", record)
-		}
+		l.requireOrderlyEnd(t)
 	})
 
 	t.Run("SIGTERM while uploads wait for their sync", func(t *testing.T) {
@@ -412,9 +432,7 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 				t.Fatalf("an upload that ARS did not sync was answered %d", status)
 			}
 		}
-		if record := l.record(t); record != "" {
-			t.Fatalf("runtime record after an orderly end = %q, want it empty", record)
-		}
+		l.requireOrderlyEnd(t)
 	})
 
 	t.Run("SIGHUP to an ARS started with it ignored", func(t *testing.T) {
@@ -483,8 +501,64 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 		}
 		process.signal(t, syscall.SIGTERM)
 		process.requireExit(t, 0)
-		if record := l.record(t); record != "" {
-			t.Fatalf("runtime record after an orderly end = %q, want it empty", record)
+		l.requireOrderlyEnd(t)
+	})
+
+	t.Run("a start that fails once ARS has synced", func(t *testing.T) {
+		l := newARSProcessLayout(t, binary, 1)
+		if err := os.WriteFile(l.fixture.serverKeyPath, []byte("no key\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		process := l.start(t)
+		process.requireExit(t, 1)
+		if !strings.Contains(process.log.String(), "start app: ") || !strings.Contains(l.startedSyncs(t), "/.ars-running-") {
+			t.Fatalf("log = %q, syncs = %q, want a start that failed after ARS wrote its run mark", process.log, l.startedSyncs(t))
+		}
+		l.requireOrderlyEnd(t)
+	})
+
+	t.Run("SIGKILL while no sync is under way", func(t *testing.T) {
+		if hostBootID() == "" {
+			t.Skip("this host has no boot ID that ARS can read")
+		}
+		l := newARSProcessLayout(t, binary, 1)
+		process := l.start(t)
+		process.address(t)
+		process.signal(t, syscall.SIGKILL)
+		<-process.exited
+		l.requireRunMark(t)
+
+		// The runtime record is there and clean, so the next ARS writes.
+		next := l.start(t)
+		if status := <-l.startUpload(t, next.address(t), "an upload after a kill"); status != http.StatusCreated {
+			t.Fatalf("an upload after a kill while no sync was under way answered %d, want 201:\n%s", status, next.log)
+		}
+		next.signal(t, syscall.SIGKILL)
+		<-next.exited
+
+		// Without the record, ARS cannot know that no sync was under way.
+		if err := os.Remove(l.recordPath); err != nil {
+			t.Fatal(err)
+		}
+		want := "ARS stopped writing: an earlier ARS process in this boot did not end in order, and ARS does not have its runtime record " + l.recordPath + ", so ARS cannot tell whether a sync of its storage failed; reboot the host, then restart ARS\n"
+		for start := 1; start <= 2; start++ {
+			next = l.start(t)
+			address := next.address(t)
+			if got := next.log.String(); strings.Count(got, want) != 1 {
+				t.Fatalf("start %d: log = %q, want once %q", start, got, want)
+			}
+			response := doRequest(t, address, http.MethodGet, "/health", l.fixture.clientTLSConfig(t, "service/execution"))
+			health, err := io.ReadAll(response.Body)
+			response.Body.Close()
+			if err != nil || !bytes.Contains(health, []byte(`"storage":"interrupted"`)) || !bytes.Contains(health, []byte(`"index":"interrupted"`)) {
+				t.Fatalf("start %d: health = %s, %v, want storage and index interrupted", start, health, err)
+			}
+			if status := <-l.startUpload(t, address, "an upload without the record"); status != http.StatusInternalServerError {
+				t.Fatalf("start %d: an upload answered %d, want 500", start, status)
+			}
+			next.signal(t, syscall.SIGTERM)
+			next.requireExit(t, 0)
+			l.requireRunMark(t)
 		}
 	})
 
@@ -501,6 +575,7 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 		if want := "ARS cannot use its runtime record " + l.recordPath + " (another ARS process or a storage check holds it); stop that one, then start ARS\n"; !strings.HasSuffix(second.log.String(), want) {
 			t.Fatalf("a second ARS on the same runtime record logs %q, want %q", second.log, want)
 		}
+		l.requireRunMark(t)
 
 		release := l.holdSyncs(t)
 		upload := l.startUpload(t, address, "an upload cut short")

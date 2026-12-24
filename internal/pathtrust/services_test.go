@@ -295,8 +295,8 @@ var environmentReads = map[string]string{
 	`es/admission: http.DefaultTransport`:           "newNomadTransport gives its copy the CAs of the config, and no proxy",
 	`internal/observability: http.DefaultTransport`: "only for a caller that gives no transport, and each gives one",
 
-	`ars/store: os.CreateTemp(dir, tempPrefix + "*")`:                            "dir is the folder of the file to replace",
-	`ars/store: os.CreateTemp(filepath.Dir(path), syncFailureMarkerName + "-*")`: "path is a record in ARS's storage",
+	`ars/store: os.CreateTemp(dir, tempPrefix + "*")`:                          "dir is the folder of the file to replace",
+	`ars/store: os.CreateTemp(filepath.Dir(path), filepath.Base(path) + "-*")`: "path is a record in ARS's storage",
 }
 
 // environmentReaders are the functions and variables that read the

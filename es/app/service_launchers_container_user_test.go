@@ -1284,7 +1284,8 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 	// would sync a copy the check put in its place. The check passes, so that
 	// this ARS still serves reads, but leaves the index alone. It takes a
 	// record for one that stops ARS as ARS does (OpenSyncFailureRecords in
-	// ars/store/durable.go): anything but an empty one or 4096 spaces.
+	// ars/store/durable.go): anything but an empty one or 4096 spaces. The run
+	// mark of an ARS that did not end in order can stop ARS too.
 	for name, stop := range map[string]struct {
 		record string
 		marker func(storage, index string) string
@@ -1295,10 +1296,15 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		"a runtime record of fewer spaces than ARS writes": {record: strings.Repeat(" ", 4095)},
 		"a runtime record of more spaces than ARS writes":  {record: strings.Repeat(" ", 4097)},
 		"a marker in the storage root": {
-			record: testRuntimeRecordContent, marker: func(storage, index string) string { return storage },
+			record: testRuntimeRecordContent, marker: func(storage, index string) string { return filepath.Join(storage, ".ars-sync-failed") },
 		},
 		"a marker in the index directory": {
-			record: testRuntimeRecordContent, marker: func(storage, index string) string { return filepath.Dir(index) },
+			record: testRuntimeRecordContent, marker: func(storage, index string) string {
+				return filepath.Join(filepath.Dir(index), ".ars-sync-failed")
+			},
+		},
+		"a run mark": {
+			record: testRuntimeRecordContent, marker: func(storage, index string) string { return filepath.Join(storage, ".ars-running") },
 		},
 	} {
 		arsStorageCases = append(arsStorageCases, testCase{
@@ -1309,7 +1315,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 					t.Fatal(err)
 				}
 				if stop.marker != nil {
-					if err := os.WriteFile(filepath.Join(stop.marker(storage, index), ".ars-sync-failed"), []byte("{}\n"), 0o600); err != nil {
+					if err := os.WriteFile(stop.marker(storage, index), []byte("{}\n"), 0o600); err != nil {
 						t.Fatal(err)
 					}
 				}

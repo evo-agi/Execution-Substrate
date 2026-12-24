@@ -49,6 +49,11 @@ import (
 // that finds a mark of this boot knows that a sync may have failed unseen, and
 // refuses writes as after a failed one.
 //
+// The runtime record can be gone when the next process looks for it, for
+// example because systemd removed the runtime directory with the killed one.
+// The run mark in the storage root shows that: ARS puts it there before its
+// first sync and takes it away when it ends in order (runMark).
+//
 // WriteFileAtomically and the record code below are the only ARS code that
 // creates, writes or renames a file; durable_guard_test.go in this package
 // holds that rule.
@@ -70,7 +75,8 @@ var syncFile = (*os.File).Sync
 // runtime record, opened and locked at startup, and the storage directories
 // that get a marker file. recordBootID is the host's boot ID that both name,
 // read at startup: it cannot change while ARS runs, and reading it needs a
-// file descriptor, which ARS may be out of when a sync fails.
+// file descriptor, which ARS may be out of when a sync fails. runMarkPath is
+// the run mark that this process wrote, or "" when it wrote none.
 //
 // pendingRegistration, also under syncLock, is the artifact digest whose
 // registration an index write is putting on the disk (WriteIndexAtomically),
@@ -88,6 +94,7 @@ var (
 	runtimeRecordPath     string
 	recordBootID          string
 	markerDirs            []string
+	runMarkPath           string
 	pendingRegistration   string
 	withheldRegistrations []string
 )
@@ -122,25 +129,34 @@ func (e EarlierSyncFailedError) Unwrap() error {
 // EarlierSyncInterruptedError is the refusal of a write in an ARS process
 // that found an earlier one's mark of a sync under way: that process ended
 // before the sync did, or before it could record how the sync ended, so
-// whether the sync failed is unknown.
+// whether the sync failed is unknown. It is also the refusal of one that
+// found an earlier one's run mark but not the runtime record that the mark
+// names, so that whether a sync was under way is unknown too.
 type EarlierSyncInterruptedError struct {
 	// Path is the file or directory whose sync was under way, or "" when
-	// the mark was cut short.
+	// the mark was cut short or its record is lost.
 	Path string
-	// Remove names the file that only the operator can remove, on a host
+	// LostRecord is the runtime record that the run mark names, or "" when
+	// ARS has the record.
+	LostRecord string
+	// Remove names the files that only the operator can remove, on a host
 	// where ARS cannot read a boot ID.
 	Remove []string
 }
 
 func (e EarlierSyncInterruptedError) Error() string {
+	when, next := " in this boot", "restart ARS"
+	if len(e.Remove) > 0 {
+		when, next = "", "remove "+strings.Join(e.Remove, " and ")+" and restart ARS"
+	}
+	if e.LostRecord != "" {
+		return fmt.Sprintf("ARS stopped writing: an earlier ARS process%s did not end in order, and ARS does not have its runtime record %s, so ARS cannot tell whether a sync of its storage failed; reboot the host, then %s", when, e.LostRecord, next)
+	}
 	of := ""
 	if e.Path != "" {
 		of = " (" + e.Path + ")"
 	}
-	if len(e.Remove) > 0 {
-		return fmt.Sprintf("ARS stopped writing: an earlier ARS process ended while a sync of its storage was under way%s, so ARS cannot tell whether that sync failed; reboot the host, then remove %s and restart ARS", of, strings.Join(e.Remove, " and "))
-	}
-	return fmt.Sprintf("ARS stopped writing: an earlier ARS process in this boot ended while a sync of its storage was under way%s, so ARS cannot tell whether that sync failed; reboot the host, then restart ARS", of)
+	return fmt.Sprintf("ARS stopped writing: an earlier ARS process%s ended while a sync of its storage was under way%s, so ARS cannot tell whether that sync failed; reboot the host, then %s", when, of, next)
 }
 
 // SyncFailure returns the refusal that every write of this ARS process now
@@ -242,9 +258,20 @@ func clearSyncMark(path string) error {
 // starting, so that ARS ends after one sync, not after all that wait, before
 // whoever stops it kills it. While the disk hangs, so does FinishSyncs. The
 // process then ends only when it is killed, and the mark stays, as it should.
+//
+// Every sync this process started has then ended, so it takes away its run
+// mark, unless its writes are stopped: then the next process has to stop too,
+// also when the runtime record is lost. It leaves a run mark that it did not
+// write, such as that of another ARS process that runs.
 func FinishSyncs() {
 	finishingSyncs.Store(true)
 	syncLock.Lock()
+	if runMarkPath == "" || SyncFailure() != nil {
+		return
+	}
+	if err := os.Remove(runMarkPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("ARS could not remove its run mark (%v); an ARS that starts without this one's runtime record keeps its writes stopped until the host reboots", err)
+	}
 }
 
 // waitForExit never returns: the process is about to end. Tests replace it to
@@ -301,6 +328,44 @@ func RuntimeDirRefused(err error) error {
 // directory ARS syncs up to, the storage root and the index directory.
 const syncFailureMarkerName = ".ars-sync-failed"
 
+// runMarkName is the run mark in the storage root (runMark).
+const runMarkName = ".ars-running"
+
+// runMark says that an ARS process of the boot BootID keeps its marks in
+// RuntimeRecord. ARS writes it at startup, once its runtime record is filled,
+// and removes it when it ends in order (FinishSyncs), so it is there after a
+// kill. A later process that has the record it names learns all it needs from
+// the record. One that does not, because the record is missing, empty or
+// another one, cannot learn whether the killed process was in a sync, and
+// starts with its writes stopped unless the host rebooted since.
+type runMark struct {
+	BootID        string `json:"boot_id"`
+	RuntimeRecord string `json:"runtime_record"`
+}
+
+// content returns what the file of m holds.
+func (m runMark) content() []byte {
+	data, _ := json.Marshal(m)
+	return data
+}
+
+// readRunMark returns the run mark at path. The error is os.ErrNotExist when
+// there is none, and says what is wrong with one that ARS does not believe.
+func readRunMark(path string) (runMark, error) {
+	if err := pathtrust.Service("ARS").CheckItself(pathtrust.Path{Name: "the run mark", Value: path}); err != nil {
+		return runMark{}, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return runMark{}, err
+	}
+	var mark runMark
+	if err := json.Unmarshal(data, &mark); err != nil || mark.RuntimeRecord == "" {
+		return runMark{}, fmt.Errorf("%s is not a run mark ARS wrote", path)
+	}
+	return mark, nil
+}
+
 // bootIDPath holds an ID the Linux kernel draws anew at every boot. Tests
 // point it elsewhere.
 var bootIDPath = "/proc/sys/kernel/random/boot_id"
@@ -346,7 +411,7 @@ type syncFailureMarker struct {
 // the records only have to outlive this process, not a power loss, since a
 // reboot clears the refusal anyway. A place that cannot be written is logged
 // on a line of its own; the process keeps its writes stopped whatever was
-// recorded.
+// recorded, and leaves its run mark behind when it ends (FinishSyncs).
 func stopWrites(err error) {
 	marker := syncFailureMarker{BootID: recordBootID, Error: err.Error(), FailedRegistration: pendingRegistration}
 	refusal := EarlierSyncFailedError{Err: err}
@@ -370,6 +435,9 @@ func stopWrites(err error) {
 			writeErr = writeMarkerFile(path, payload)
 		}
 		recorded(path, writeErr)
+	}
+	if recordBootID == "" && runMarkPath != "" {
+		refusal.Remove = append(refusal.Remove, runMarkPath)
 	}
 	firstSyncFailure.Store(&stoppedWrites{refusal: refusal})
 	log.Print(refusal.Error())
@@ -474,7 +542,7 @@ var writeMarkerFile = writeMarker
 // writeMarker writes payload to path through a temporary file and a rename,
 // so that a reader sees a whole marker or none.
 func writeMarker(path string, payload []byte) error {
-	tempFile, err := os.CreateTemp(filepath.Dir(path), syncFailureMarkerName+"-*")
+	tempFile, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+"-*")
 	if err != nil {
 		return err
 	}
@@ -543,7 +611,30 @@ func decodeRuntimeRecord(path string, data []byte) syncFailureMarker {
 // error returns. The failed registrations that the stopping records name are
 // withheld from reads (WithheldRegistrations); after a reboot ARS serves what
 // the disk holds, since what a failed sync did not write is unknown.
+//
+// A run mark in the first of storageDirs, the storage root, that names this
+// boot and a runtime record which is not the one opened, or which was missing
+// or empty, stops writes too (runMark). Nothing is written then, so that each
+// later start in this boot finds the same. A process that may write leaves
+// its own run mark there. It does so twice: first without a sync, as a marker
+// is written, so that the mark is there before the first sync that a kill
+// could cut off, and then as WriteFileAtomically writes, because a file that
+// was never synced can be empty after a power loss, and ARS cannot date it.
 func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
+	if err := openSyncFailureRecords(runtimeDir, storageDirs); err != nil {
+		return err
+	}
+	if runMarkPath == "" {
+		return nil
+	}
+	mark := runMark{BootID: recordBootID, RuntimeRecord: runtimeRecordPath}
+	if err := WriteFileAtomically(runMarkPath, mark.content(), runMarkName+"-", filepath.Dir(runMarkPath)); err != nil {
+		return fmt.Errorf("ARS cannot write its run mark %s: %w", runMarkPath, err)
+	}
+	return nil
+}
+
+func openSyncFailureRecords(runtimeDir string, storageDirs []string) error {
 	syncLock.Lock()
 	defer syncLock.Unlock()
 
@@ -551,7 +642,7 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 		_ = runtimeRecord.Close()
 		runtimeRecord, runtimeRecordPath = nil, ""
 	}
-	markerDirs = nil
+	markerDirs, runMarkPath = nil, ""
 	withheldRegistrations = nil
 	recordBootID = currentBootID()
 	seen := map[string]bool{}
@@ -569,9 +660,12 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 	bootID := recordBootID
 	var failures, remove, stale []string
 	var interrupted *EarlierSyncInterruptedError
+	ofEarlierBoot := func(id string) bool {
+		return bootID != "" && bootIDPattern.MatchString(id) && id != bootID
+	}
 	consider := func(path string, marker syncFailureMarker) {
 		switch {
-		case bootID != "" && bootIDPattern.MatchString(marker.BootID) && marker.BootID != bootID:
+		case ofEarlierBoot(marker.BootID):
 			stale = append(stale, path)
 			return
 		case bootID == "" || marker.BootID != bootID:
@@ -658,6 +752,31 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 		}
 	}
 
+	runMarkAt := ""
+	if len(markerDirs) > 0 {
+		runMarkAt = filepath.Join(markerDirs[0], runMarkName)
+		mark, err := readRunMark(runMarkAt)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+		case err != nil:
+			consider(runMarkAt, syncFailureMarker{Error: err.Error()})
+		case ofEarlierBoot(mark.BootID):
+		default:
+			if mark.RuntimeRecord != recordPath || len(data) == 0 {
+				if interrupted == nil {
+					interrupted = &EarlierSyncInterruptedError{LostRecord: mark.RuntimeRecord}
+				}
+				// An empty record that ARS filled would pass for the lost one.
+				clearRecord = false
+			}
+			// A reboot does not outdate this mark, and can lose its record. So
+			// the operator removes it with whatever else stops writes.
+			if bootID == "" || mark.BootID != bootID {
+				remove = append(remove, runMarkAt)
+			}
+		}
+	}
+
 	// A failure says more than a mark beside it: the process that failed
 	// could then not overwrite its mark, but left its markers.
 	var refusal error
@@ -685,6 +804,13 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 		if err := writeRuntimeRecord(record, recordPath, blankRuntimeRecord()); err != nil {
 			return fmt.Errorf("ARS cannot write its runtime record %s (%v); %s", recordPath, err, newRuntimeDirAdvice)
 		}
+	}
+	if refusal == nil && runMarkAt != "" {
+		mark := runMark{BootID: bootID, RuntimeRecord: recordPath}
+		if err := writeMarker(runMarkAt, mark.content()); err != nil {
+			return fmt.Errorf("ARS cannot write its run mark %s: %w", runMarkAt, err)
+		}
+		runMarkPath = runMarkAt
 	}
 	runtimeRecord, runtimeRecordPath, keep = record, recordPath, true
 	return nil

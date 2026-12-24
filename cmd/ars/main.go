@@ -56,6 +56,11 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), endSignals...)
 	defer stop()
 
+	// However ARS ends from here on, it waits for the sync under way and takes
+	// away its run mark. A request that outlasts the shutdown timeout may
+	// still be syncing, and a start that fails has synced too.
+	defer store.FinishSyncs()
+
 	service, err := app.New(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "build app: %v\n", err)
@@ -75,11 +80,8 @@ func run() int {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout())
 	defer cancel()
 
-	shutdownErr := service.Shutdown(shutdownCtx)
-	// A request that outlasted the shutdown timeout may still be syncing.
-	store.FinishSyncs()
-	if shutdownErr != nil {
-		fmt.Fprintf(os.Stderr, "shutdown app: %v\n", shutdownErr)
+	if err := service.Shutdown(shutdownCtx); err != nil {
+		fmt.Fprintf(os.Stderr, "shutdown app: %v\n", err)
 		return 1
 	}
 
