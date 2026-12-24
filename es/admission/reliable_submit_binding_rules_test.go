@@ -49,6 +49,19 @@ func (writer *reliableBindingFailWriter) Write(content []byte) (int, error) {
 	}
 	return len(content), nil
 }
+
+type reliableBindingMutateWriter struct {
+	bytes.Buffer
+	mutate func()
+}
+
+func (writer *reliableBindingMutateWriter) Write(content []byte) (int, error) {
+	if writer.mutate != nil {
+		writer.mutate()
+		writer.mutate = nil
+	}
+	return writer.Buffer.Write(content)
+}
 func reliableBindingField(t *testing.T, content []byte, id uint16) []byte {
 	t.Helper()
 	for offset := 0; offset < len(content); {
@@ -69,6 +82,14 @@ func reliableBindingField(t *testing.T, content []byte, id uint16) []byte {
 	}
 	t.Fatalf("TLV field %d is missing", id)
 	return nil
+}
+func reliableBindingEmitRecordFields(t *testing.T, id uint16, kind bindingRecordKind, resolved resolvedExecution, family reliableBindingFamily) []byte {
+	t.Helper()
+	var buffer bytes.Buffer
+	if err := bindingEmitRecord(&bindingEncoder{writer: &buffer}, id, kind, resolved, family, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	return reliableBindingField(t, buffer.Bytes(), id)
 }
 func reliableBindingU64(value int64) []byte {
 	return binary.BigEndian.AppendUint64(nil, uint64(value))
@@ -221,6 +242,22 @@ func TestReliableSubmitBindingRulesWriterFailures(t *testing.T) {
 		encoder := bindingEncoder{writer: writer}
 		requireReliableBindingErrorKind(t, emit.call(&encoder), bindingInvalidFacts, emit.name+" write failure")
 	}
+}
+func TestReliableSubmitBindingRulesLengthChecksSeeWriterMutation(t *testing.T) {
+	sequence := []string{"a", "b"}
+	sequenceWriter := &reliableBindingMutateWriter{mutate: func() { sequence[1] = strings.Repeat("x", 64) }}
+	sequenceErr := bindingEmitStringSequence(&bindingEncoder{writer: sequenceWriter}, 2, sequence)
+	requireReliableBindingErrorKind(t, sequenceErr, bindingInvalidFacts, "sequence changed while writing")
+	values := map[string]string{"a": "b"}
+	mapWriter := &reliableBindingMutateWriter{mutate: func() { values["a"] = strings.Repeat("x", 64) }}
+	mapErr := bindingEmitMap(&bindingEncoder{writer: mapWriter}, 11, values)
+	requireReliableBindingErrorKind(t, mapErr, bindingInvalidFacts, "map changed while writing")
+	base, family, _, _, _ := reliableBindingResolvedFixture(t)
+	record := reliableBindingCloneResolved(base)
+	arguments := record.plan.runtimeCommand.arguments
+	recordWriter := &reliableBindingMutateWriter{mutate: func() { arguments[1] = strings.Repeat("x", 64) }}
+	recordErr := bindingEmitRecord(&bindingEncoder{writer: recordWriter}, 10, bindingCommandRecord, record, family, 0, 0)
+	requireReliableBindingErrorKind(t, recordErr, bindingInvalidFacts, "record changed while writing")
 }
 func TestReliableSubmitBindingRulesKeyGrammarAndConstructors(t *testing.T) {
 	secret := bytes.Repeat([]byte{0x2a}, 32)
@@ -415,18 +452,14 @@ func TestReliableSubmitBindingRulesEnvironmentCoherence(t *testing.T) {
 		"EXEC_WORKLOAD_VAULT_AUTH_ROLE", "EXEC_WORKLOAD_VAULT_JWT_AUDIENCE",
 	}
 	for _, name := range required {
-		t.Run("wrong "+name, func(t *testing.T) {
-			changed := reliableBindingCloneResolved(base)
-			changed.plan.semanticEnvironment[name] = "wrong-value"
-			requireReliableBindingRefusalKind(t, changed, family, key, bindingInvalidFacts, name)
-		})
+		changed := reliableBindingCloneResolved(base)
+		changed.plan.semanticEnvironment[name] = "wrong-value"
+		requireReliableBindingRefusalKind(t, changed, family, key, bindingInvalidFacts, "wrong "+name)
 	}
 	for _, name := range []string{"VAULT_CACERT", "SSL_CERT_FILE"} {
-		t.Run("unexpected "+name, func(t *testing.T) {
-			changed := reliableBindingCloneResolved(base)
-			changed.plan.semanticEnvironment[name] = "/unexpected"
-			requireReliableBindingRefusalKind(t, changed, family, key, bindingInvalidFacts, name)
-		})
+		changed := reliableBindingCloneResolved(base)
+		changed.plan.semanticEnvironment[name] = "/unexpected"
+		requireReliableBindingRefusalKind(t, changed, family, key, bindingInvalidFacts, "unexpected "+name)
 	}
 	withTrust := reliableBindingWithTrust(reliableBindingCloneResolved(base))
 	reliableBindingMustBuild(t, withTrust, family, key)
@@ -447,16 +480,12 @@ func TestReliableSubmitBindingRulesEnvironmentCoherence(t *testing.T) {
 	reliableBindingMustBuild(t, control, family, key)
 	codexKeys := []string{codexCLIPathEnvKey, codexCredentialSourceEnvKey, codexCredentialVaultSecretPathEnvKey, codexCredentialVaultSecretFieldEnvKey}
 	for _, name := range codexKeys {
-		t.Run("missing applicable codex env "+name, func(t *testing.T) {
-			changed := reliableBindingCloneResolved(control)
-			delete(changed.plan.semanticEnvironment, name)
-			requireReliableBindingRefusalKind(t, changed, family, key, bindingInvalidFacts, name)
-		})
-		t.Run("forbidden inapplicable codex env "+name, func(t *testing.T) {
-			changed := reliableBindingCloneResolved(base)
-			changed.plan.semanticEnvironment[name] = "forbidden"
-			requireReliableBindingRefusalKind(t, changed, family, key, bindingInvalidFacts, name)
-		})
+		changed := reliableBindingCloneResolved(control)
+		delete(changed.plan.semanticEnvironment, name)
+		requireReliableBindingRefusalKind(t, changed, family, key, bindingInvalidFacts, "missing "+name)
+		changed = reliableBindingCloneResolved(base)
+		changed.plan.semanticEnvironment[name] = "forbidden"
+		requireReliableBindingRefusalKind(t, changed, family, key, bindingInvalidFacts, "forbidden "+name)
 	}
 }
 func TestReliableSubmitBindingRulesAuthorityCoherence(t *testing.T) {
@@ -488,23 +517,17 @@ func TestReliableSubmitBindingRulesAuthorityCoherence(t *testing.T) {
 	requireReliableBindingRefusalKind(t, badZone, family, key, bindingInvalidFacts, "invalid zone vault digest")
 	for _, field := range []struct {
 		name string
+		env  string
 		set  func(*resolvedCodexCredentialLocation, string)
 	}{
-		{"CLI path", func(loc *resolvedCodexCredentialLocation, value string) { loc.cliPath = value }},
-		{"vault secret path", func(loc *resolvedCodexCredentialLocation, value string) { loc.vaultSecretPath = value }},
-		{"vault secret field", func(loc *resolvedCodexCredentialLocation, value string) { loc.vaultSecretField = value }},
+		{"CLI path", codexCLIPathEnvKey, func(loc *resolvedCodexCredentialLocation, value string) { loc.cliPath = value }},
+		{"vault secret path", codexCredentialVaultSecretPathEnvKey, func(loc *resolvedCodexCredentialLocation, value string) { loc.vaultSecretPath = value }},
+		{"vault secret field", codexCredentialVaultSecretFieldEnvKey, func(loc *resolvedCodexCredentialLocation, value string) { loc.vaultSecretField = value }},
 	} {
 		for _, value := range []string{"", " padded "} {
 			changed := reliableBindingControlPlane(reliableBindingCloneResolved(base))
 			field.set(&changed.plan.authority.codexCredential, value)
-			switch field.name {
-			case "CLI path":
-				changed.plan.semanticEnvironment[codexCLIPathEnvKey] = value
-			case "vault secret path":
-				changed.plan.semanticEnvironment[codexCredentialVaultSecretPathEnvKey] = value
-			case "vault secret field":
-				changed.plan.semanticEnvironment[codexCredentialVaultSecretFieldEnvKey] = value
-			}
+			changed.plan.semanticEnvironment[field.env] = value
 			requireReliableBindingRefusalKind(t, changed, family, key, bindingInvalidFacts, field.name)
 		}
 	}
@@ -522,11 +545,9 @@ func TestReliableSubmitBindingRulesAuthorityCoherence(t *testing.T) {
 		{"vault secret path", func(loc *resolvedCodexCredentialLocation) { loc.vaultSecretPath = "secret/data/x" }},
 		{"vault secret field", func(loc *resolvedCodexCredentialLocation) { loc.vaultSecretField = "x" }},
 	} {
-		t.Run("inapplicable codex "+field.name, func(t *testing.T) {
-			changed := reliableBindingCloneResolved(inapplicable)
-			field.set(&changed.plan.authority.codexCredential)
-			requireReliableBindingRefusalKind(t, changed, family, key, bindingInvalidFacts, field.name)
-		})
+		changed := reliableBindingCloneResolved(inapplicable)
+		field.set(&changed.plan.authority.codexCredential)
+		requireReliableBindingRefusalKind(t, changed, family, key, bindingInvalidFacts, field.name)
 	}
 	controlNoCodex := reliableBindingControlPlane(reliableBindingCloneResolved(base))
 	controlNoCodex.plan.authority.codexCredential = resolvedCodexCredentialLocation{}
@@ -728,28 +749,20 @@ func TestReliableSubmitBindingRulesMountBudgetSharing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse 8 MiB mount archive: %v", err)
 	}
+	newMount := func(payloadDigest string, target string) resolvedMountPlan {
+		return resolvedMountPlan{artifactDigest: base.plan.artifactDigest, verifiedArtifactDigest: base.plan.artifactDigest,
+			payloadDigest: payloadDigest, targetPath: target, readOnly: true}
+	}
 	shared := reliableBindingCloneResolved(base)
 	for index := range 4 {
-		shared.plan.mounts = append(shared.plan.mounts, resolvedMountPlan{
-			artifactDigest:         shared.plan.artifactDigest,
-			verifiedArtifactDigest: shared.plan.artifactDigest,
-			payloadDigest:          digestBytes(archive),
-			targetPath:             "/execution/mounts/budget-" + string(rune('a'+index)),
-			readOnly:               true,
-		})
+		shared.plan.mounts = append(shared.plan.mounts, newMount(digestBytes(archive), "/execution/mounts/budget-"+string(rune('a'+index))))
 		shared.material.mounts = append(shared.material.mounts, parsed)
 	}
 	if !bindingMountsValid(shared) {
 		t.Fatal("four 8 MiB mounts within the shared body budget were refused")
 	}
 	five := reliableBindingCloneResolved(shared)
-	five.plan.mounts = append(five.plan.mounts, resolvedMountPlan{
-		artifactDigest:         five.plan.artifactDigest,
-		verifiedArtifactDigest: five.plan.artifactDigest,
-		payloadDigest:          digestBytes(archive),
-		targetPath:             "/execution/mounts/budget-e",
-		readOnly:               true,
-	})
+	five.plan.mounts = append(five.plan.mounts, newMount(digestBytes(archive), "/execution/mounts/budget-e"))
 	five.material.mounts = append(five.material.mounts, parsed)
 	if bindingMountsValid(five) {
 		t.Fatal("five 8 MiB mounts over the shared body budget were accepted")
@@ -761,13 +774,7 @@ func TestReliableSubmitBindingRulesMountBudgetSharing(t *testing.T) {
 		t.Fatalf("parse over-limit mount archive fixture: %v", err)
 	}
 	over := reliableBindingCloneResolved(base)
-	over.plan.mounts = append(over.plan.mounts, resolvedMountPlan{
-		artifactDigest:         over.plan.artifactDigest,
-		verifiedArtifactDigest: over.plan.artifactDigest,
-		payloadDigest:          digestBytes(overArchive),
-		targetPath:             "/execution/mounts/over",
-		readOnly:               true,
-	})
+	over.plan.mounts = append(over.plan.mounts, newMount(digestBytes(overArchive), "/execution/mounts/over"))
 	over.material.mounts = append(over.material.mounts, overParsed)
 	if bindingMountsValid(over) {
 		t.Fatal("mount body one byte over the per-mount budget was accepted")
@@ -780,11 +787,7 @@ func TestReliableSubmitBindingRulesDistinctEncodingSlots(t *testing.T) {
 	mountResolved := reliableBindingCloneResolved(base)
 	reliableBindingAttachMount(t, &mountResolved, archive, "/execution/mounts/slot", mountResolved.plan.artifactDigest)
 	mountResolved.plan.mounts[0].verifiedArtifactDigest = labeledDigest("dd")
-	var mountBuffer bytes.Buffer
-	if err := bindingEmitRecord(&bindingEncoder{writer: &mountBuffer}, 12, bindingMountRecord, mountResolved, family, 0, 0); err != nil {
-		t.Fatal(err)
-	}
-	mountRecord := reliableBindingField(t, mountBuffer.Bytes(), 12)
+	mountRecord := reliableBindingEmitRecordFields(t, 12, bindingMountRecord, mountResolved, family)
 	requested := string(reliableBindingField(t, mountRecord, 1))
 	verified := string(reliableBindingField(t, mountRecord, 2))
 	if requested != mountResolved.plan.mounts[0].artifactDigest || verified != labeledDigest("dd") {
@@ -793,11 +796,7 @@ func TestReliableSubmitBindingRulesDistinctEncodingSlots(t *testing.T) {
 	trustResolved := reliableBindingCloneResolved(base)
 	trustResolved.plan.authority.trustMaterial.vaultCACert = true
 	trustResolved.plan.authority.trustMaterial.workloadTLSBundle = false
-	var trustBuffer bytes.Buffer
-	if err := bindingEmitRecord(&bindingEncoder{writer: &trustBuffer}, 18, bindingTrustFlagsRecord, trustResolved, family, 0, 0); err != nil {
-		t.Fatal(err)
-	}
-	trustRecord := reliableBindingField(t, trustBuffer.Bytes(), 18)
+	trustRecord := reliableBindingEmitRecordFields(t, 18, bindingTrustFlagsRecord, trustResolved, family)
 	vaultFlag := reliableBindingField(t, trustRecord, 1)
 	tlsFlag := reliableBindingField(t, trustRecord, 2)
 	if len(vaultFlag) != 1 || vaultFlag[0] != 1 || len(tlsFlag) != 1 || tlsFlag[0] != 0 {
@@ -808,22 +807,14 @@ func TestReliableSubmitBindingRulesDistinctEncodingSlots(t *testing.T) {
 	jobResolved.plan.jobEnvelope.reschedulePolicy = resolvedReschedulePolicy{
 		attempts: 44, unlimited: true, delay: 55, delayFunction: "reschedule-mode", maxDelay: 66,
 	}
-	var restartBuffer bytes.Buffer
-	if err := bindingEmitRecord(&bindingEncoder{writer: &restartBuffer}, 9, bindingRestartRecord, jobResolved, family, 0, 0); err != nil {
-		t.Fatal(err)
-	}
-	restartRecord := reliableBindingField(t, restartBuffer.Bytes(), 9)
+	restartRecord := reliableBindingEmitRecordFields(t, 9, bindingRestartRecord, jobResolved, family)
 	if !bytes.Equal(reliableBindingField(t, restartRecord, 1), reliableBindingU64(11)) ||
 		string(reliableBindingField(t, restartRecord, 2)) != "restart-mode" ||
 		!bytes.Equal(reliableBindingField(t, restartRecord, 3), reliableBindingU64(22)) ||
 		!bytes.Equal(reliableBindingField(t, restartRecord, 4), reliableBindingU64(33)) {
 		t.Fatal("restart policy slots do not match their fields")
 	}
-	var rescheduleBuffer bytes.Buffer
-	if err := bindingEmitRecord(&bindingEncoder{writer: &rescheduleBuffer}, 10, bindingRescheduleRecord, jobResolved, family, 0, 0); err != nil {
-		t.Fatal(err)
-	}
-	rescheduleRecord := reliableBindingField(t, rescheduleBuffer.Bytes(), 10)
+	rescheduleRecord := reliableBindingEmitRecordFields(t, 10, bindingRescheduleRecord, jobResolved, family)
 	if !bytes.Equal(reliableBindingField(t, rescheduleRecord, 1), reliableBindingU64(44)) ||
 		!bytes.Equal(reliableBindingField(t, rescheduleRecord, 2), []byte{1}) ||
 		!bytes.Equal(reliableBindingField(t, rescheduleRecord, 3), reliableBindingU64(55)) ||
