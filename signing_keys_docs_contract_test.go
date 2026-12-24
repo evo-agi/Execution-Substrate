@@ -54,7 +54,9 @@ func TestSigningKeysInTheStoreAreDocumented(t *testing.T) {
 			"where `configure` writes the way to the store and the service's signing keys, is not such a file of root's that nobody else can write, names a key that is not finished, or has another `secret_store` than the service's config;",
 			"- AGS or EGS signs with a key that is not in that file, or with the last one there: there is no newer key to move to, and `check` names the command that makes one.",
 			"- EGS revokes the key ID that AGS would get;",
-			"The key ID is the role, a hyphen, and the first 16 hex digits of the SHA-256 of the public key. The rotation never sees a private key;",
+			"1. takes, for AGS and for EGS, the last key of that file. The key ID is the role, a hyphen, and the first 16 hex digits of the SHA-256 of the public key. The rotation never sees a private key;",
+			"The folder is built under a `.incomplete-` name and gets its final name only once every copy is on disk and each config still holds what `check` read;",
+			"ES fetches EGS's trust policy and verifies it with `verification.trust_model` before it listens (`es/app/app.go`, `Start`), so ES answering shows that ES and the new EGS key agree.",
 			"AGS and EGS listen only once the store has signed with the key that their config names;",
 			"The old keys stay in the store, so a rollback can sign with them.",
 		}},
@@ -83,6 +85,7 @@ func TestSigningKeysInTheStoreAreDocumented(t *testing.T) {
 		{".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md", "Revoking a signer revokes every artifact", "", []string{
 			"None prints a Nomad token or the value of any other field of the config files. Do not change `egs.json` in an editor: whoever writes it chooses the lists and the key that EGS signs with, and the commands below change one entry and nothing else.",
 			"Do not change `ags.json` in an editor: whoever writes it chooses the key that AGS signs with, and the blocks below change the allowlist and nothing else. They print only the allowlist.",
+			"A change to step 8 is a change to code that decides which key AGS signs with and who may publish, and is reviewed as one;",
 		}},
 	} {
 		assertContainsAll(t, section.page+", "+section.from, compactDocSection(t, mustRead(t, section.page), section.from, section.to), section.sentences...)
