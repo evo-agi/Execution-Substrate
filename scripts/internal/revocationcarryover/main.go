@@ -611,7 +611,8 @@ func loadRevokedArtifacts(path string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read EGS config: %w", err)
 	}
-	// Only runtime_trust is decoded: egs.json also holds EGS's private key.
+	// Only runtime_trust is decoded: the egs.json of a host from before the
+	// secret store also holds EGS's private key.
 	var doc struct {
 		RuntimeTrust egscontract.RuntimeTrustPolicy `json:"runtime_trust"`
 	}

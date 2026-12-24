@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
-	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
@@ -124,32 +123,22 @@ func writePKI(t *testing.T, dir string) pki {
 	return p
 }
 
-// writeRevoked writes egs.json, as EGS reads it, with EGS's private key
-// marker and the given revoked artifact digests. EGS does not read it until
-// restartEGS.
+// writeRevoked writes egs.json, as EGS reads it, with the given revoked
+// artifact digests. EGS does not read it until restartEGS.
 func (f *fixture) writeRevoked(digests ...string) {
 	f.t.Helper()
 	writeJSON(f.t, f.egsPath, map[string]any{
-		"http":     map[string]any{"bind_address": "127.0.0.1", "port": 0, "read_timeout_seconds": 5, "write_timeout_seconds": 5, "shutdown_timeout_seconds": 5},
-		"tls":      map[string]any{"cert_file": f.pki.egsCertPath, "key_file": f.pki.egsKeyPath, "client_ca_file": f.pki.caPath},
-		"security": map[string]any{"bootstrap_issuer_common_name": bootstrapIssuerCN},
-		"signer":   map[string]any{"algorithm": "ed25519", "key_id": egsSignerKeyID, "private_key_hex": egsPrivateKeyMarker, "public_key_hex": egsPublicKeyHex(f.t)},
+		"http":         map[string]any{"bind_address": "127.0.0.1", "port": 0, "read_timeout_seconds": 5, "write_timeout_seconds": 5, "shutdown_timeout_seconds": 5},
+		"tls":          map[string]any{"cert_file": f.pki.egsCertPath, "key_file": f.pki.egsKeyPath, "client_ca_file": f.pki.caPath},
+		"security":     map[string]any{"bootstrap_issuer_common_name": bootstrapIssuerCN},
+		"signer":       map[string]any{"algorithm": "ed25519", "key_id": egsSignerKeyID, "key_name": "egs-signing-1", "public_key_hex": hex.EncodeToString(f.egsKey)},
+		"secret_store": f.egsStore.Config(),
 		"runtime_trust": map[string]any{
 			"signer_policy":   map[string]any{"allowed_signers": []string{f.keyID}, "revoked_signers": []string{}},
 			"artifact_policy": map[string]any{"revoked_artifacts": append([]string{}, digests...)},
 		},
 		"publication": map[string]any{"version": "1.0.0", "update_revision": egsPublicationRevs},
 	})
-}
-
-// egsPublicKeyHex is the public key of EGS's signing key in egs.json.
-func egsPublicKeyHex(t *testing.T) string {
-	t.Helper()
-	seed, err := hex.DecodeString(egsPrivateKeyMarker)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return hex.EncodeToString(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey))
 }
 
 // revoke is steps 2 and 3 of the Revoke runbook: it writes the revoked
