@@ -7,6 +7,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 source "${SCRIPT_DIR}/internal/bringup.sh"
 # shellcheck source=scripts/internal/client_failures.sh
 source "${SCRIPT_DIR}/internal/client_failures.sh"
+trap 'trap "" INT TERM HUP PIPE; client_cleanup_request_status_files' EXIT
 
 OUTPUT_DIR_BASE="${DIAGNOSTICS_OUTPUT_DIR:-}"
 BRINGUP_DIR="${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}"
