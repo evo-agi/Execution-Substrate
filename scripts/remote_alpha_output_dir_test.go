@@ -41,6 +41,7 @@ var remoteAlphaOutputDirCopies = []string{
 	"scripts/internal/remote_alpha_normal_shell_runtime_image_check.sh",
 	"scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh",
 	"scripts/internal/remote_alpha_prepare_es_config_tls.sh",
+	"scripts/internal/remote_alpha_runtime_security_boundary_check.sh",
 	"scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh",
 	"scripts/internal/remote_alpha_vault_workload_auth_check.sh",
 	"scripts/remote_alpha_reset_disposable_vault.sh",
@@ -76,6 +77,7 @@ func remoteAlphaOutputDirFunction(t *testing.T, text, label string) string {
 // script that names the artifact folder either hold a copy or send the
 // definition file, so a new writer cannot name the folder without the check.
 func TestRemoteAlphaOutputDirCopiesMatch(t *testing.T) {
+	t.Parallel()
 	definition := remoteAlphaOutputDirFunction(t, mustRead(t, remoteAlphaOutputDirDefinitionPath), remoteAlphaOutputDirDefinitionPath)
 	for _, required := range []string{"getattr(os, \"O_PATH\", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW", "dir_fd=fd", "SUDO_UID", "stat.S_ISVTX", "os.mkdir(parts[index], 0o755, dir_fd=fd)", "has a '..' component"} {
 		if !strings.Contains(definition, required) {
@@ -194,6 +196,7 @@ func requireEmptyDir(t *testing.T, dir string) {
 }
 
 func TestRemoteAlphaOutputDirCreatesMissingFolders(t *testing.T) {
+	t.Parallel()
 	base := remoteAlphaOutputDirTempDir(t)
 	target := filepath.Join(base, "var", "tmp", "execution-substrate-remote-alpha")
 
@@ -223,6 +226,7 @@ func TestRemoteAlphaOutputDirCreatesMissingFolders(t *testing.T) {
 }
 
 func TestRemoteAlphaOutputDirRefusesPlantedLinks(t *testing.T) {
+	t.Parallel()
 	base := remoteAlphaOutputDirTempDir(t)
 	victim := filepath.Join(base, "victim")
 	if err := os.Mkdir(victim, 0o755); err != nil {
@@ -264,6 +268,7 @@ func TestRemoteAlphaOutputDirRefusesPlantedLinks(t *testing.T) {
 }
 
 func TestRemoteAlphaOutputDirRefusesFoldersOthersCanWrite(t *testing.T) {
+	t.Parallel()
 	base := remoteAlphaOutputDirTempDir(t)
 
 	open := filepath.Join(base, "open")
@@ -303,6 +308,7 @@ func TestRemoteAlphaOutputDirRefusesFoldersOthersCanWrite(t *testing.T) {
 // instead would approve a folder the write never reaches (Codex review of
 // PR #50).
 func TestRemoteAlphaOutputDirRefusesDotDotComponents(t *testing.T) {
+	t.Parallel()
 	base := remoteAlphaOutputDirTempDir(t)
 	other := filepath.Join(base, "other")
 	if err := os.MkdirAll(filepath.Join(other, "nested"), 0o755); err != nil {
@@ -346,6 +352,7 @@ func TestRemoteAlphaOutputDirRefusesDotDotComponents(t *testing.T) {
 // hands it over (Codex review of PR #50). As root, permissions never block,
 // so only an unprivileged run tells the two apart.
 func TestRemoteAlphaOutputDirChecksFoldersItCannotRead(t *testing.T) {
+	t.Parallel()
 	base := remoteAlphaOutputDirTempDir(t)
 
 	private := filepath.Join(base, "private")
@@ -415,6 +422,7 @@ func remoteAlphaOutputDirGive(t *testing.T, dir string, uid int, mode string) {
 const remoteAlphaOutputDirOtherAccount = 65534
 
 func TestRemoteAlphaOutputDirRefusesFolderOwnedByAnotherAccount(t *testing.T) {
+	t.Parallel()
 	base := remoteAlphaOutputDirTempDir(t)
 
 	// Another account created the artifact folder first.
@@ -485,6 +493,7 @@ func runRemoteAlphaRuntimeIdentitySummary(t *testing.T, base, outputPath string)
 // the host, the runtime identity summary, with its output in an artifact
 // folder that another account planted, and shows it stops before it writes.
 func TestRemoteAlphaRootHelperRefusesPlantedArtifactFolder(t *testing.T) {
+	t.Parallel()
 	base := remoteAlphaOutputDirTempDir(t)
 	victim := filepath.Join(base, "victim")
 	if err := os.Mkdir(victim, 0o755); err != nil {
@@ -517,6 +526,7 @@ func TestRemoteAlphaRootHelperRefusesPlantedArtifactFolder(t *testing.T) {
 // Mac-side staging of the ES config/TLS helper against a fake host whose
 // artifact folder is a planted link, and shows that root installs nothing.
 func TestRemoteAlphaStageESConfigTLSPrepRefusesPlantedArtifactFolder(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
 	applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
@@ -555,6 +565,7 @@ func TestRemoteAlphaStageESConfigTLSPrepRefusesPlantedArtifactFolder(t *testing.
 // folder is a planted link to a folder the helper user cannot write, the case
 // in which the route used to hand that folder to the helper user with sudo.
 func TestRemoteAlphaOperatorPrepareSummaryPathRefusesPlantedArtifactFolder(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
 
 	victim := filepath.Join(h.remoteRoot, "victim")
@@ -605,6 +616,7 @@ func TestRemoteAlphaOperatorPrepareSummaryPathRefusesPlantedArtifactFolder(t *te
 // that a root helper created. The check must still pass so that sudo can hand
 // the folder to the helper user (Codex review of PR #50).
 func TestRemoteAlphaOperatorPrepareSummaryPathHandsOverAnUnreadableFolder(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
 
 	folder := filepath.Join(h.remoteRoot, "var", "tmp", "execution-substrate-remote-alpha")

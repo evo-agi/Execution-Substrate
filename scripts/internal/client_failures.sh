@@ -6,6 +6,10 @@
 CLIENT_CONNECT_TIMEOUT_SECONDS=10
 CLIENT_MAX_TIME_SECONDS=300
 
+# "true" once client_print_failure_report has printed a whole report, so an EXIT
+# trap knows whether the caller still has to be told.
+CLIENT_FAILURE_REPORTED="false"
+
 CLIENT_FAILURES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLIENT_FAILURES_REPO_ROOT="$(cd "${CLIENT_FAILURES_DIR}/../.." && pwd)"
 CLIENT_TROUBLESHOOTING_RUNBOOK="${CLIENT_FAILURES_REPO_ROOT}/.runbooks/system/Governed Execution ES System Bring-Up.md"
@@ -209,6 +213,26 @@ client_submit_ambiguity_next_step() {
 
 client_next_step_for_submit_ambiguity() {
   client_submit_ambiguity_next_step "$1" "ES may have started this run, because it could not confirm whether Nomad took the job."
+}
+
+# client_interrupted_submit_message STATUS and client_interrupted_submit_next_step
+# CATEGORY STATUS are for a script that ends after it sent submit and before it
+# has said what the outcome was. STATUS is the HTTP status of ES's answer, or
+# empty when none arrived.
+client_interrupted_submit_message() {
+  if [[ -n "$1" ]]; then
+    printf '%s\n' "interrupted before the answer to submit was handled"
+  else
+    printf '%s\n' "interrupted before an answer to submit arrived"
+  fi
+}
+
+client_interrupted_submit_next_step() {
+  if [[ -n "$2" ]]; then
+    client_submit_ambiguity_next_step "$1" "The answer to submit was not handled, so ES may have started this run."
+  else
+    client_submit_ambiguity_next_step "$1" "No answer to submit arrived, so ES may have started this run."
+  fi
 }
 
 client_trimmed_file() {
@@ -605,6 +629,7 @@ client_print_failure_report() {
   fi
   printf 'message: %s\n' "${message}" >&2
   printf 'next: %s\n' "${next_step}" >&2
+  CLIENT_FAILURE_REPORTED="true"
 }
 
 client_report_transport_failure() {
@@ -717,4 +742,60 @@ client_validate_run_id_or_die() {
     client_report_local_failure "${phase}" "$(client_category_input)" "RUN_ID must match run-<16 hex characters>: ${run_id}"
     exit 1
   fi
+}
+
+# client_make_output_folder_or_die PHASE BASE NAME prints the path of a new
+# folder in BASE: NAME and six random characters, mode 0700. It makes BASE when
+# it is missing, for the caller alone.
+#
+# The folder's own mode is not enough: whoever can change BASE, or a folder
+# above it, can put another folder in its place while the helper runs, and the
+# helper sends requests from it. So each of these folders must belong to the
+# caller, to root or to the user who ran sudo, and may be writable by its group
+# or by others only when it is sticky, as /tmp is.
+client_make_output_folder_or_die() {
+  local phase=$1
+  local base=$2
+  local name=$3
+  local checked
+
+  (umask 077 && mkdir -p -- "${base}") || exit 1
+  # The answer is BASE's real path with a slash at the end: a link on the way
+  # that somebody changes later leads nowhere else.
+  if ! checked="$(python3 -I - "${base}" <<'PY'
+import os
+import pathlib
+import stat
+import sys
+
+base = pathlib.Path(os.path.realpath(sys.argv[1]))
+trusted = {0, os.geteuid()}
+if os.environ.get("SUDO_UID", "").isdigit():
+    trusted.add(int(os.environ["SUDO_UID"]))
+# From / down: in a folder that passed, no other account can replace a folder
+# that passes next, so each one stays where it was looked at. The path has no
+# link in it, so a link here was put in since then and is refused.
+for path in [*reversed(base.parents), base]:
+    info = os.lstat(path)
+    problem = ""
+    if not stat.S_ISDIR(info.st_mode):
+        problem = "is not a folder"
+    elif info.st_uid not in trusted:
+        problem = f"belongs to another account (uid {info.st_uid})"
+    elif info.st_mode & stat.S_ISVTX:
+        continue
+    elif info.st_mode & stat.S_IWOTH:
+        problem = "can be changed by every account"
+    elif info.st_mode & stat.S_IWGRP:
+        problem = "can be changed by its group"
+    if problem:
+        print(f"the output folder {base} is refused: {path} {problem}")
+        sys.exit(1)
+print(os.path.join(base, ""))
+PY
+  )"; then
+    client_report_local_failure "${phase}" "$(client_category_input)" "${checked:-cannot check the output folder ${base}}" "Run chmod go-w on the folder named last if it is yours, or name another output folder, then retry."
+    exit 1
+  fi
+  mktemp -d "${checked}${name}-XXXXXX"
 }

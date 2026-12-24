@@ -2,6 +2,7 @@ package admission
 
 import (
 	"bytes"
+	"context"
 	"log"
 	"net/http"
 	"os"
@@ -32,6 +33,7 @@ func TestTrustMaterializationCauseUsesFixedPublicError(t *testing.T) {
 	})
 
 	_, publicErr := materializeExecutionInputs(
+		context.Background(),
 		custody,
 		resolvedRunProjection{layout: layout},
 		resolvedExecutionMaterial{
@@ -76,14 +78,14 @@ func (s *Service) stageExecutionInputs(locator executionLocator, payloadBytes []
 		return stagedExecutionInputs{}, err
 	}
 	defer func() { _ = custody.close() }()
-	stage, publicErr := materializeExecutionInputs(custody, run, resolvedExecutionMaterial{
+	stage, publicErr := materializeExecutionInputs(context.Background(), custody, run, resolvedExecutionMaterial{
 		payloadBytes:        append([]byte(nil), payloadBytes...),
 		runtimeSupportBytes: runtimeSupportBytes,
 	})
 	if publicErr != nil {
 		return stagedExecutionInputs{}, publicErr
 	}
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 		return stagedExecutionInputs{}, err
 	}
 	return stage, nil
@@ -226,10 +228,10 @@ func TestResolvedRuntimeCommandExactVectors(t *testing.T) {
 func TestWorkloadTrustMaterialCaptureWritesVaultAndCombinedBundles(t *testing.T) {
 	rootDir := physicalTestTempDir(t)
 	systemBundlePath := filepath.Join(rootDir, "system-ca.pem")
-	if err := os.WriteFile(systemBundlePath, []byte("-----BEGIN CERTIFICATE-----\nsystem\n-----END CERTIFICATE-----\n"), 0o600); err != nil {
+	systemBundle := []byte("-----BEGIN CERTIFICATE-----\nsystem\n-----END CERTIFICATE-----\n")
+	if err := os.WriteFile(systemBundlePath, systemBundle, 0o600); err != nil {
 		t.Fatal("write system bundle failed")
 	}
-	t.Setenv("SSL_CERT_FILE", systemBundlePath)
 
 	stagingRoot := filepath.Join(rootDir, "stage")
 	if err := os.Mkdir(stagingRoot, 0o700); err != nil {
@@ -238,16 +240,18 @@ func TestWorkloadTrustMaterialCaptureWritesVaultAndCombinedBundles(t *testing.T)
 	custody, layout := claimTestStagingCustody(t, stagingRoot, "run-0123456789abcdef")
 	captured, err := captureWorkloadTrustMaterial(esconfig.ResolvedWorkloadVaultAuthPlan{
 		CABundlePEM: "-----BEGIN CERTIFICATE-----\nvault\n-----END CERTIFICATE-----",
-	})
+	}, systemBundlePath)
 	if err != nil {
 		t.Fatal("capture workload vault trust material failed")
+	}
+	if !bytes.HasPrefix(captured.workloadTLSBundleBytes, systemBundle) {
+		t.Fatal("the combined bundle does not start with the CAs of the named system bundle")
 	}
 	expectedVaultDigest := digestBytes(captured.vaultCACertBytes)
 	expectedCombinedDigest := digestBytes(captured.workloadTLSBundleBytes)
 	if err := os.WriteFile(systemBundlePath, []byte("mutated-system-source"), 0o600); err != nil {
 		t.Fatal("mutate system bundle source failed")
 	}
-	t.Setenv("SSL_CERT_FILE", filepath.Join(rootDir, "removed-system-source.pem"))
 	if err := custody.ensureDirectory(executionRunStageDirName+"/platform", stableStageDirMode); err != nil {
 		t.Fatal("create platform directory failed")
 	}

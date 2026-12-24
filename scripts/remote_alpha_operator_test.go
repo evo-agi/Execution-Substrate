@@ -371,6 +371,47 @@ func assertNoNewPaths(t *testing.T, label string, before map[string]bool) {
 	}
 }
 
+func runRemoteAlphaOperatorScriptWithHostShims(t *testing.T, scriptPath string, args ...string) (string, string, error) {
+	t.Helper()
+	root := t.TempDir()
+	shimDir := filepath.Join(root, "bin")
+	if err := os.Mkdir(shimDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(root, "effect-sentinel")
+	for _, name := range []string{"ssh", "scp", "sudo", "python3", "curl", "vault", "nomad"} {
+		writeExecutable(t, shimDir, name, "#!/bin/sh\nprintf 'effect\\n' >> \"$ES_OPERATOR_EFFECT_SENTINEL\"\nexit 97\n")
+	}
+	cmd := exec.Command("/bin/bash", append([]string{scriptPath}, args...)...)
+	cmd.Dir = remoteAlphaOperatorRepoRoot()
+	cmd.Env = remoteAlphaOperatorTestEnv(
+		"PATH="+shimDir+":/usr/bin:/bin",
+		"HOME="+root,
+		"TMPDIR="+root,
+		"ES_OPERATOR_EFFECT_SENTINEL="+sentinel,
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if _, statErr := os.Lstat(sentinel); !os.IsNotExist(statErr) {
+		t.Fatalf("operator invoked a host command while refusing or verifying: %v", statErr)
+	}
+	return stdout.String(), stderr.String(), err
+}
+
+func copyRemoteAlphaOperatorForTest(t *testing.T) string {
+	t.Helper()
+	scriptsDir := filepath.Join(t.TempDir(), "scripts")
+	if err := os.MkdirAll(scriptsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	copyPath := filepath.Join(scriptsDir, "remote_alpha_operator.sh")
+	if err := os.WriteFile(copyPath, []byte(mustRead(t, remoteAlphaOperatorScriptPath())), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return copyPath
+}
+
 func TestRemoteAlphaOperatorHelpAndInventoryExposeRetirementAndPreserveUnrelatedRoutes(t *testing.T) {
 	t.Parallel()
 	info, err := os.Stat(remoteAlphaOperatorScriptPath())
@@ -615,6 +656,139 @@ func TestRemoteAlphaOperatorCustomPrintOptionsOnlyAffectPrintedText(t *testing.T
 		"custom bundles/alpha",
 		"custom_alias",
 	)
+
+	topLevel := requireRemoteAlphaOperatorSuccess(t,
+		"--profile-dir", "top profiles/alpha",
+		"--output-root", "top bundles/alpha",
+		"--ssh-alias", "top_alias",
+		"print-im-commands",
+	)
+	assertContainsAll(t, "top-level print options output", topLevel,
+		"--profile-dir \"top profiles/alpha\"",
+		"--output-root \"top bundles/alpha\"",
+		"--ssh-alias \"top_alias\"",
+	)
+	assertContainsNone(t, "top-level print options defaults", topLevel,
+		"--profile-dir \".out/remote-alpha-m75q\"",
+		"--output-root \".out/remote-alpha-m75q/support-bundles\"",
+		"--ssh-alias \"host_to_remote_linux_m75q\"",
+	)
+
+	for _, args := range [][]string{
+		{"--profile-dir=eq profile", "--output-root=eq bundles", "--ssh-alias=eq_alias", "print-im-commands"},
+		{"print-im-commands", "--profile-dir=eq profile", "--output-root=eq bundles", "--ssh-alias=eq_alias"},
+	} {
+		output := requireRemoteAlphaOperatorSuccess(t, args...)
+		assertContainsAll(t, "equals-form print options output", output,
+			"--profile-dir \"eq profile\"",
+			"--output-root \"eq bundles\"",
+			"--ssh-alias \"eq_alias\"",
+		)
+	}
+}
+
+func TestRemoteAlphaOperatorRecoverySessionNextStepsPrintsConfiguredCommands(t *testing.T) {
+	t.Parallel()
+	output := requireRemoteAlphaOperatorSuccess(t, "recovery-session", "--next-steps",
+		"--im-profile-dir", "custom profiles/alpha", "--support-output-root", "custom bundles/alpha", "--ssh-alias", "custom_alias")
+	assertContainsAll(t, "custom next-steps output", output,
+		"cd \"$HOME/Repositories/Infrastructure Manager\"",
+		"PYTHONPATH=src python3 -m infra_manager.cli remote-alpha-live-refresh \\",
+		"  --profile-dir \"custom profiles/alpha\" \\",
+		"  --ssh-alias \"custom_alias\"",
+		"PYTHONPATH=src python3 -m infra_manager.cli remote-alpha-live-support-bundle \\",
+		"  --output-root \"custom bundles/alpha\"")
+	assertContainsNone(t, "custom next-steps output defaults", output, ".out/remote-alpha-m75q", "host_to_remote_linux_m75q")
+	defaults := requireRemoteAlphaOperatorSuccess(t, "recovery-session", "--next-steps")
+	assertContainsAll(t, "default next-steps output", defaults,
+		"  --profile-dir \".out/remote-alpha-m75q\" \\",
+		"  --ssh-alias \"host_to_remote_linux_m75q\"",
+		"  --output-root \".out/remote-alpha-m75q/support-bundles\"")
+}
+
+func TestRemoteAlphaOperatorRejectsUnsafePrintedOptionValues(t *testing.T) {
+	t.Parallel()
+	const marker = "UNSAFE_PRINT_VALUE_CANARY"
+	destinations := []struct {
+		name   string
+		args   []string
+		option string
+	}{
+		{"refresh profile", []string{"print-refresh-command", "--profile-dir"}, "--profile-dir"},
+		{"refresh ssh alias", []string{"print-refresh-command", "--ssh-alias"}, "--ssh-alias"},
+		{"support output root", []string{"print-support-bundle-command", "--output-root"}, "--output-root"},
+		{"next steps profile", []string{"recovery-session", "--next-steps", "--im-profile-dir"}, "--im-profile-dir"},
+		{"next steps output", []string{"recovery-session", "--next-steps", "--support-output-root"}, "--support-output-root"},
+		{"next steps ssh alias", []string{"recovery-session", "--next-steps", "--ssh-alias"}, "--ssh-alias"},
+	}
+	unsafe := []struct {
+		name, value string
+	}{
+		{"newline", "ordinary\n" + marker},
+		{"carriage return", "ordinary\r" + marker},
+		{"double quote", "ordinary\"" + marker},
+		{"backtick", "ordinary`" + marker},
+		{"dollar", "ordinary$" + marker},
+		{"backslash", "ordinary\\" + marker},
+	}
+	for _, destination := range destinations {
+		for _, unsafeValue := range unsafe {
+			t.Run(destination.name+"/"+unsafeValue.name, func(t *testing.T) {
+				t.Parallel()
+				stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t,
+					remoteAlphaOperatorScriptPath(), append(append([]string{}, destination.args...), unsafeValue.value)...)
+				exit, ok := err.(*exec.ExitError)
+				if !ok || exit.ExitCode() != 2 || !strings.Contains(stderr, destination.option+" value contains") || strings.Contains(stdout+stderr, marker) || (destination.args[0] == "recovery-session" && stdout != "") {
+					t.Fatalf("unsafe value was not refused without echo: exit=%v stdout=%q stderr=%q", err, stdout, stderr)
+				}
+			})
+		}
+	}
+}
+
+func TestRemoteAlphaOperatorRefusalsUseFixedExitCodeAndNamedMessage(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		args       []string
+		wantStderr string
+		wantText   string
+	}{
+		{"facade unknown option", []string{"help", "--unknown"}, "error: unknown facade option\n", ""},
+		{"facade unexpected argument", []string{"help", "extra"}, "error: unexpected facade argument\n", ""},
+		{"top-level unknown option", []string{"--unknown"}, "error: unknown facade option\n", ""},
+		{"blocked subcommand", []string{"es-binaries-check"}, "", "this subcommand category is unavailable as a top-level operator route"},
+		{"top-level bootstrap", []string{"vault-workload-auth-bootstrap"}, "", "blocked/reopened"},
+		{"recovery-session unknown option", []string{"recovery-session", "--unknown-flag"}, "", "recovery-session received an unknown option"},
+		{"recovery-session reserved option", []string{"recovery-session", "--execute-renew"}, "", "recovery-session received an option reserved for an explicit submode"},
+		{"facade missing profile value", []string{"print-refresh-command", "--profile-dir"}, "", "--profile-dir requires a value"},
+		{"top-level missing profile value", []string{"--profile-dir"}, "", "--profile-dir requires a value"},
+		{"unseal missing ssh target value", []string{"recovery-session", "vault-unseal-existing", "--ssh-target"}, "", "--ssh-target requires a value"},
+		{"unseal empty ssh target value", []string{"recovery-session", "vault-unseal-existing", "--ssh-target", ""}, "", "--ssh-target requires a value"},
+		{"unseal option-like ssh target value", []string{"recovery-session", "vault-unseal-existing", "--ssh-target", "--interactive-tty"}, "", "--ssh-target requires a value"},
+		{"unseal newline ssh target value", []string{"recovery-session", "vault-unseal-existing", "--ssh-target", "host\nname"}, "", "--ssh-target value contains a newline"},
+		{"p0v missing ssh target value", []string{"recovery-session", "operator-healthcheck-tls-status-noninteractive", "--ssh-target"}, "", "--ssh-target requires a value"},
+		{"p0v empty ssh target value", []string{"recovery-session", "operator-healthcheck-tls-status-noninteractive", "--ssh-target", "", "--format", "json"}, "", "--ssh-target requires a value"},
+		{"p0v option-like ssh target value", []string{"recovery-session", "operator-healthcheck-tls-status-noninteractive", "--ssh-target", "--format", "json"}, "", "--ssh-target requires a value"},
+		{"p0v newline ssh target value", []string{"recovery-session", "operator-healthcheck-tls-status-noninteractive", "--ssh-target", "host\nname", "--format", "json"}, "", "--ssh-target value contains a newline"},
+		{"p0v missing format value", []string{"recovery-session", "operator-healthcheck-tls-status-noninteractive", "--ssh-target", "host", "--format"}, "", "--format requires a value"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, remoteAlphaOperatorScriptPath(), tc.args...)
+			exit, ok := err.(*exec.ExitError)
+			if !ok || exit.ExitCode() != 2 || stdout != "" {
+				t.Fatalf("refusal did not use fixed exit code 2 and empty stdout: exit=%v stdout=%q stderr=%q", err, stdout, stderr)
+			}
+			if tc.wantStderr != "" && stderr != tc.wantStderr {
+				t.Fatalf("stderr=%q, want %q", stderr, tc.wantStderr)
+			}
+			if tc.wantText != "" && !strings.Contains(stderr, tc.wantText) {
+				t.Fatalf("stderr=%q missing %q", stderr, tc.wantText)
+			}
+		})
+	}
 }
 
 func TestRemoteAlphaOperatorRejectsSecretBearingFlagsBeforeNormalOutput(t *testing.T) {
@@ -1091,6 +1265,22 @@ func TestRemoteAlphaOperatorRecoverySessionRetiresHistoricalDisplayAndPreservesC
 		"runtime-identity-summary",
 		"historical_evidence_only",
 	)
+
+	defaultOutput := requireRemoteAlphaOperatorSuccess(t, "recovery-session")
+	explicitPlan := requireRemoteAlphaOperatorSuccess(t, "recovery-session", "--plan")
+	if defaultOutput != explicitPlan {
+		t.Fatal("bare recovery-session did not print the default plan")
+	}
+	noArgs := requireRemoteAlphaOperatorSuccess(t)
+	topHelp := requireRemoteAlphaOperatorSuccess(t, "--help")
+	if noArgs != topHelp {
+		t.Fatal("bare operator invocation did not print help")
+	}
+	stdout, stderr, err := runRemoteAlphaOperatorWithEffectTrap(t, "--profile-dir", "ordinary", "recovery-session")
+	exit, ok := err.(*exec.ExitError)
+	if !ok || exit.ExitCode() != 2 || stdout != "" || !strings.Contains(stderr, "recovery-session does not accept top-level printed-command options before the subcommand") {
+		t.Fatalf("top-level printed option before recovery-session was not refused: exit=%v stdout=%q stderr=%q", err, stdout, stderr)
+	}
 }
 func TestRemoteAlphaOperatorRecoverySessionVaultUnsealExistingHelpDocumentsHostLocalSecretPosture(t *testing.T) {
 	t.Parallel()
@@ -1412,6 +1602,24 @@ func TestRemoteAlphaOperatorEvidenceRetirementKeepsPrivacyPrefilterFirst(t *test
 	}
 }
 
+func TestRemoteAlphaOperatorRetiredHistoricalEvidenceOptionsRefuseWithoutEffects(t *testing.T) {
+	t.Parallel()
+	const privateValue = "private-historical-value"
+	for _, args := range [][]string{
+		{"recovery-session", "--readiness-summary", privateValue}, {"recovery-session", "--readiness-summary=" + privateValue},
+		{"recovery-session", "--staging-record", privateValue}, {"recovery-session", "--staging-record=" + privateValue},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			t.Parallel()
+			stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, remoteAlphaOperatorScriptPath(), args...)
+			exit, ok := err.(*exec.ExitError)
+			if !ok || exit.ExitCode() != 2 || stdout != "" || stderr != "error: retired historical ES evidence options are unavailable\n" || strings.Contains(stderr, privateValue) {
+				t.Fatalf("historical option refusal differs: exit=%v stdout=%q stderr=%q", err, stdout, stderr)
+			}
+		})
+	}
+}
+
 func directoryEntryNames(entries []os.DirEntry) string {
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -1503,6 +1711,52 @@ func TestRemoteAlphaOperatorRecoverySessionRejectsForbiddenFlagsAndUnsafeArgs(t 
 				}
 			}
 		})
+	}
+}
+
+func TestRemoteAlphaOperatorSSHTargetValidationRejectsUnsafeShapesBeforeContact(t *testing.T) {
+	t.Parallel()
+	routes := []struct {
+		name string
+		args []string
+	}{
+		{"vault unseal", []string{"recovery-session", "vault-unseal-existing", "--ssh-target", "TARGET", "--interactive-tty"}},
+		{"vault reset", []string{"recovery-session", "vault-reset-disposable", "--ssh-target", "TARGET", "--dry-run"}},
+		{"workload bootstrap", []string{"recovery-session", "vault-workload-auth-bootstrap", "--ssh-target", "TARGET", "--execute-bootstrap", "--interactive-tty"}},
+		{"operator healthcheck", []string{"recovery-session", "operator-healthcheck-tls-status", "--ssh-target", "TARGET", "--interactive-tty"}},
+		{"noninteractive status", []string{"recovery-session", "operator-healthcheck-tls-status-noninteractive", "--ssh-target", "TARGET", "--format", "json"}},
+		{"es service status", []string{"recovery-session", "es-service-tls-status", "--ssh-target", "TARGET", "--interactive-tty"}},
+		{"es governance status", []string{"recovery-session", "es-governance-tls-status", "--ssh-target", "TARGET", "--interactive-tty"}},
+		{"grammar diagnostic", []string{"recovery-session", "es-governance-tls-grammar-diagnostic", "--ssh-target", "TARGET", "--interactive-tty"}},
+	}
+	routeErrors := map[string]string{
+		"vault unseal":          "vault-unseal-existing --ssh-target must be a single SSH target",
+		"vault reset":           "vault-reset-disposable --ssh-target must be a single SSH target",
+		"workload bootstrap":    "vault-workload-auth-bootstrap --ssh-target must be a single SSH target",
+		"operator healthcheck":  "es-service-tls --ssh-target must be a single SSH target",
+		"noninteractive status": "noninteractive --ssh-target must be a single SSH target",
+		"es service status":     "es-service-tls-status --ssh-target must be a single SSH target",
+		"es governance status":  "es-governance-tls-status --ssh-target must be a single SSH target",
+		"grammar diagnostic":    "es-governance-tls-grammar-diagnostic --ssh-target must be a single SSH target",
+	}
+	for _, route := range routes {
+		for _, target := range []string{"host extra", "host`id`", "host$(id)", "host;id", "host|id", "host&id", "host<id", "host>id", "-oProxyCommand=id"} {
+			t.Run(route.name+"/"+target, func(t *testing.T) {
+				t.Parallel()
+				args := append([]string{}, route.args...)
+				for index, arg := range args {
+					if arg == "TARGET" {
+						args[index] = target
+					}
+				}
+				stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, remoteAlphaOperatorScriptPath(), args...)
+				t.Logf("target refusal: %s", strings.TrimSpace(stderr))
+				exit, ok := err.(*exec.ExitError)
+				if !ok || exit.ExitCode() != 2 || stdout != "" || !strings.Contains(stderr, routeErrors[route.name]) {
+					t.Fatalf("unsafe target was accepted or misreported: exit=%v stdout=%q", err, stdout)
+				}
+			})
+		}
 	}
 }
 
@@ -2107,6 +2361,12 @@ func TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapRejectsUnsa
 			args:     []string{"--plan", "--prepare-config-readability"},
 			required: []string{"safe modes are mutually exclusive with --execute-bootstrap, --prepare-summary-path, --prepare-config-readability, and --prepare-spire-bundle-read", "No recovery-session live helper or IM execution occurred."},
 		},
+		{name: "whitespace ssh target", args: []string{"--ssh-target", "host name", "--execute-bootstrap", "--interactive-tty"}, required: []string{"--ssh-target must be a single SSH target, not an option or shell command", "No recovery-session live helper or IM execution occurred."}},
+		{name: "help with execute bootstrap", args: []string{"--help", "--execute-bootstrap"}, required: []string{"safe modes are mutually exclusive with --execute-bootstrap, --prepare-summary-path, --prepare-config-readability, and --prepare-spire-bundle-read", "No recovery-session live helper or IM execution occurred."}},
+		{name: "duplicate execute bootstrap", args: []string{"--ssh-target", "host", "--execute-bootstrap", "--execute-bootstrap", "--interactive-tty"}, required: []string{"duplicate option for recovery-session: --execute-bootstrap", "No recovery-session live helper or IM execution occurred."}},
+		{name: "duplicate ssh target", args: []string{"--ssh-target", "host", "--ssh-target", "other", "--execute-bootstrap", "--interactive-tty"}, required: []string{"duplicate option for recovery-session: --ssh-target", "No recovery-session live helper or IM execution occurred."}},
+		{name: "duplicate interactive tty", args: []string{"--ssh-target", "host", "--execute-bootstrap", "--interactive-tty", "--interactive-tty"}, required: []string{"duplicate option for recovery-session: --interactive-tty", "No recovery-session live helper or IM execution occurred."}},
+		{name: "duplicate help", args: []string{"--help", "--help"}, required: []string{"duplicate option for recovery-session: --help", "No recovery-session live helper or IM execution occurred."}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -2588,6 +2848,55 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableMacSideDryRunStag
 	assertNoNewPaths(t, "Mac-side fake reset dry-run route", before)
 }
 
+func TestRemoteAlphaOperatorVaultResetDryRunReportsFailureAndCleanupDisposition(t *testing.T) {
+	t.Parallel()
+	t.Run("cleanup failure warns and returns cleanup code", func(t *testing.T) {
+		t.Parallel()
+		h := setupFakeRemoteAlphaResetDryRunHarness(t)
+		seen := filepath.Join(t.TempDir(), "stage-attempt")
+		wrapFakeRemoteAlphaCommand(t, h.localBin, "ssh", fmt.Sprintf(`
+if [[ "${2:-}" == "/bin/bash" && "${3:-}" == "-s" ]]; then
+  if [[ -e %q ]]; then exit 7; fi
+  printf 'staging\n' > %q
+fi
+exec "${fake}" "$@"
+`, seen, seen))
+		output, err := runRemoteAlphaOperatorWithEnv(h.env(), "recovery-session", "vault-reset-disposable", "--ssh-target", "ds@m75q-test", "--dry-run")
+		exit, ok := err.(*exec.ExitError)
+		if !ok || exit.ExitCode() != 7 {
+			t.Fatalf("dry-run cleanup failure exit=%v, want 7; output=%s", err, output)
+		}
+		assertContainsAll(t, "dry-run cleanup failure warning", output, "warning: Mac-side vault-reset-disposable dry-run could not verify remote staged helper cleanup", "staged helper cleanup was attempted")
+	})
+
+	t.Run("staging failure attempts cleanup and fails", func(t *testing.T) {
+		t.Parallel()
+		h := setupFakeRemoteAlphaResetDryRunHarness(t)
+		attempts := filepath.Join(t.TempDir(), "attempts")
+		wrapFakeRemoteAlphaCommand(t, h.localBin, "ssh", fmt.Sprintf(`
+if [[ "${2:-}" == "/bin/bash" && "${3:-}" == "-s" ]]; then
+  if [[ -e %q ]]; then printf 'cleanup\n' >> %q; exit 0; fi
+  printf 'stage\n' > %q
+  exit 6
+fi
+exec "${fake}" "$@"
+`, attempts, attempts, attempts))
+		output, err := runRemoteAlphaOperatorWithEnv(h.env(), "recovery-session", "vault-reset-disposable", "--ssh-target", "ds@m75q-test", "--dry-run")
+		exit, ok := err.(*exec.ExitError)
+		if !ok || exit.ExitCode() != 1 {
+			t.Fatalf("dry-run staging failure exit=%v, want 1; output=%s", err, output)
+		}
+		if got := mustRead(t, attempts); got != "stage\ncleanup\n" {
+			t.Fatalf("staging failure attempts=%q, want stage then cleanup", got)
+		}
+		for _, path := range []string{h.scpLogPath, h.helperLog} {
+			if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+				t.Fatalf("staging failure touched %s: %v", path, statErr)
+			}
+		}
+	})
+}
+
 func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableExecuteResetNoTTYFailsBeforeStaging(t *testing.T) {
 	t.Parallel()
 	h := setupFakeRemoteAlphaResetDryRunHarness(t)
@@ -2690,6 +2999,38 @@ func TestRemoteAlphaOperatorRecoverySessionVaultResetDisposableExecuteResetStage
 	)
 	assertRemoteAlphaOperatorStageFoldersGone(t, h.remoteRoot, "execution-substrate-remote-alpha-vault-reset-disposable-execute")
 	assertNoNewPaths(t, "Mac-side fake reset execute route", before)
+}
+
+func TestRemoteAlphaOperatorVaultHelperUnavailabilityAndHostLocalDelegation(t *testing.T) {
+	t.Parallel()
+	t.Run("missing reset helper refuses unseal and reset before contact", func(t *testing.T) {
+		t.Parallel()
+		script := copyRemoteAlphaOperatorForTest(t)
+		for _, args := range [][]string{{"recovery-session", "vault-unseal-existing", "--host-local"}, {"recovery-session", "vault-reset-disposable", "--ssh-target", "host", "--dry-run"}} {
+			stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, script, args...)
+			exit, ok := err.(*exec.ExitError)
+			if !ok || exit.ExitCode() != 2 || stdout != "" || !strings.Contains(stderr, "Vault reset helper is unavailable") {
+				t.Fatalf("missing reset helper was not refused for %v: exit=%v stdout=%q stderr=%q", args, err, stdout, stderr)
+			}
+		}
+	})
+	t.Run("host local delegates only unseal-only", func(t *testing.T) {
+		t.Parallel()
+		script := copyRemoteAlphaOperatorForTest(t)
+		helperLog := filepath.Join(t.TempDir(), "helper.log")
+		writeExecutable(t, filepath.Dir(script), "remote_alpha_reset_disposable_vault.sh",
+			fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nprintf 'fake helper output\\n'\nexit 42\n", helperLog))
+		stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, script,
+			"recovery-session", "vault-unseal-existing", "--host-local")
+		exit, ok := err.(*exec.ExitError)
+		wantOutput := "Running host-local Vault unseal-only helper in the visible terminal.\nThe operator enters any unseal key directly into the delegated Vault/helper prompt.\nThe operator facade will not read, log, relay, persist, summarize, or capture secret material.\nfake helper output\n"
+		if !ok || exit.ExitCode() != 42 || stdout != wantOutput || stderr != "" {
+			t.Fatalf("host-local delegation differs: exit=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+		if got := mustRead(t, helperLog); got != "--unseal-only\n" {
+			t.Fatalf("host-local helper args=%q, want --unseal-only", got)
+		}
+	})
 }
 
 type fakeRemoteAlphaESServiceTLSHarness struct {
@@ -3154,6 +3495,53 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusRejectsHostileTransportInp
 	}
 }
 
+func TestRemoteAlphaOperatorGrammarDiagnosticVerifyOnlyAndParserRules(t *testing.T) {
+	t.Parallel()
+	const route = "es-governance-tls-grammar-diagnostic"
+	t.Run("verify only verifies local source without contact", func(t *testing.T) {
+		t.Parallel()
+		stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, remoteAlphaOperatorScriptPath(),
+			"recovery-session", route, "--verify-only")
+		if err != nil || stderr != "" || !strings.Contains(stdout, route+": local source and command construction verified; no host contact or P0t status observation occurred.") {
+			t.Fatalf("verify-only failed: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+	})
+	t.Run("verify only refuses unreadable local collector source", func(t *testing.T) {
+		t.Parallel()
+		stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, copyRemoteAlphaOperatorForTest(t),
+			"recovery-session", route, "--verify-only")
+		exit, ok := err.(*exec.ExitError)
+		if !ok || exit.ExitCode() != 2 || stdout != "" || !strings.Contains(stderr, "diagnostic collector source is not a regular readable file") {
+			t.Fatalf("missing collector source was not refused: exit=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"status route refuses verify only", []string{"recovery-session", "es-service-tls-status", "--verify-only"}, "es-service-tls-status refuses --verify-only"},
+		{"verify only with target", []string{"recovery-session", route, "--verify-only", "--ssh-target", "host"}, "--verify-only must stand alone"},
+		{"verify only duplicate", []string{"recovery-session", route, "--verify-only", "--verify-only"}, "duplicate option for recovery-session: --verify-only"},
+		{"help with verify only", []string{"recovery-session", route, "--help", "--verify-only"}, "--help must stand alone"},
+		{"duplicate help", []string{"recovery-session", route, "--help", "--help"}, "duplicate help flag"},
+		{"help with execute renew", []string{"recovery-session", "es-service-tls-status", "--help", "--execute-renew"}, "refuses --execute-renew; P0s/P0t renewal is held before host contact"},
+		{"status route missing target", []string{"recovery-session", "es-service-tls-status", "--interactive-tty"}, "es-service-tls-status requires --ssh-target <target>"},
+		{"diagnostic invalid target", []string{"recovery-session", route, "--ssh-target", "host extra", "--interactive-tty"}, "must be a single SSH target"},
+		{"status duplicate target", []string{"recovery-session", "es-service-tls-status", "--ssh-target", "a", "--ssh-target", "b", "--interactive-tty"}, "duplicate option for recovery-session: --ssh-target"},
+		{"status duplicate interactive tty", []string{"recovery-session", "es-service-tls-status", "--ssh-target", "host", "--interactive-tty", "--interactive-tty"}, "duplicate option for recovery-session: --interactive-tty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, remoteAlphaOperatorScriptPath(), tc.args...)
+			exit, ok := err.(*exec.ExitError)
+			if !ok || exit.ExitCode() != 2 || stdout != "" || !strings.Contains(stderr, tc.want) {
+				t.Fatalf("diagnostic refusal differs: exit=%v stdout=%q stderr=%q", err, stdout, stderr)
+			}
+		})
+	}
+}
+
 // The SSH target is at most 255 characters, counted over the whole target
 // (user, @ and host): a longer one is refused as not a single SSH target
 // before any transport, and one of exactly 255 passes that check and stops at
@@ -3357,6 +3745,9 @@ func TestRemoteAlphaOperatorRecoverySessionOperatorHealthcheckTLSRejectsUnsafeAr
 			args:     []string{"operator-healthcheck-tls-status", "--ssh-target", "-oProxyCommand=sh", "--interactive-tty"},
 			required: []string{"--ssh-target must be a single SSH target, not an option or shell command", "No recovery-session live helper or IM execution occurred."},
 		},
+		{name: "duplicate ssh target", args: []string{"operator-healthcheck-tls-status", "--ssh-target", "a", "--ssh-target", "b", "--interactive-tty"}, required: []string{"duplicate option for recovery-session: --ssh-target", "No recovery-session live helper or IM execution occurred."}},
+		{name: "duplicate interactive tty", args: []string{"operator-healthcheck-tls-status", "--ssh-target", "host", "--interactive-tty", "--interactive-tty"}, required: []string{"duplicate option for recovery-session: --interactive-tty", "No recovery-session live helper or IM execution occurred."}},
+		{name: "duplicate execute renew", args: []string{"operator-healthcheck-tls-renew", "--ssh-target", "host", "--interactive-tty", "--execute-renew", "--execute-renew"}, required: []string{"duplicate option for recovery-session: --execute-renew", "No recovery-session live helper or IM execution occurred."}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -3425,6 +3816,32 @@ func TestRemoteAlphaOperatorRecoverySessionOperatorHealthcheckTLSNoTTYFailsBefor
 	if _, err := os.Stat(h.scpLogPath); !os.IsNotExist(err) {
 		t.Fatalf("scp should not run when operator healthcheck TLS local TTY guard fails: %v", err)
 	}
+}
+
+func TestRemoteAlphaOperatorOperatorHealthcheckTLSHelperUnavailabilityRefusesBeforeContact(t *testing.T) {
+	t.Parallel()
+	t.Run("missing public helper", func(t *testing.T) {
+		t.Parallel()
+		stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, copyRemoteAlphaOperatorForTest(t),
+			"recovery-session", "operator-healthcheck-tls-status",
+			"--ssh-target", "host", "--interactive-tty")
+		exit, ok := err.(*exec.ExitError)
+		if !ok || exit.ExitCode() != 2 || stdout != "" || !strings.Contains(stderr, "operator healthcheck TLS public helper is unavailable") {
+			t.Fatalf("public helper absence was not refused: exit=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+	})
+	t.Run("missing internal helper", func(t *testing.T) {
+		t.Parallel()
+		script := copyRemoteAlphaOperatorForTest(t)
+		writeExecutable(t, filepath.Dir(script), "remote_alpha_operator_healthcheck_tls_renew.sh", "#!/bin/sh\nexit 0\n")
+		stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, script,
+			"recovery-session", "operator-healthcheck-tls-status",
+			"--ssh-target", "host", "--interactive-tty")
+		exit, ok := err.(*exec.ExitError)
+		if !ok || exit.ExitCode() != 2 || stdout != "" || !strings.Contains(stderr, "operator healthcheck TLS internal helper is unavailable") {
+			t.Fatalf("internal helper absence was not refused: exit=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+	})
 }
 
 func TestRemoteAlphaOperatorRecoverySessionOperatorHealthcheckTLSStatusStagesOnlyFixedHelperPair(t *testing.T) {
@@ -5363,6 +5780,9 @@ func TestRemoteAlphaOperatorRecoverySessionRejectsDuplicateAndMisplacedFlags(t *
 			args:      []string{"--plan", "--inventory"},
 			duplicate: "--inventory",
 		},
+		{name: "duplicate plan", args: []string{"--plan", "--plan"}, duplicate: "--plan"},
+		{name: "duplicate help", args: []string{"--help", "--help"}, duplicate: "--help"},
+		{name: "duplicate next steps", args: []string{"--next-steps", "--next-steps"}, duplicate: "--next-steps"},
 		{
 			name:      "duplicate ssh alias",
 			args:      []string{"--next-steps", "--ssh-alias", "a", "--ssh-alias", "b"},

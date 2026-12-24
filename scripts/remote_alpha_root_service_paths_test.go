@@ -907,22 +907,26 @@ func byPathOwnershipChangeLines(source string) []string {
 // to make it writable by no one else); the wrapper changes no owner or
 // mode itself. remote_alpha_upgrade_ags.sh carries the same check word for
 // word, and its two lines are the same two refusals.
+//
+// client_failures.sh's line is the text of a refusal too: it tells the caller
+// to run chmod go-w on their own folder.
 var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/01_bringup.sh":                                           1,
 	"scripts/70_linux_setup.sh":                                       8,
-	"scripts/72_supported_local_setup.sh":                             7,
+	"scripts/72_supported_local_setup.sh":                             3,
 	"scripts/73_supported_local_proof.sh":                             1,
+	"scripts/internal/client_failures.sh":                             1,
 	"scripts/internal/control_plane.sh":                               4,
 	"scripts/internal/nomad_acl.sh":                                   1,
 	"scripts/internal/remote_alpha_deploy_es_binaries.sh":             14,
-	"scripts/internal/remote_alpha_es_service_tls_renew.sh":           7,
+	"scripts/internal/remote_alpha_es_service_tls_renew.sh":           6,
 	"scripts/internal/remote_alpha_harden_ags_service.sh":             10,
-	"scripts/internal/remote_alpha_harden_ars_service.sh":             10,
-	"scripts/internal/remote_alpha_harden_egs_service.sh":             10,
+	"scripts/internal/remote_alpha_harden_ars_service.sh":             6,
+	"scripts/internal/remote_alpha_harden_egs_service.sh":             6,
 	"scripts/internal/remote_alpha_host_firewall.sh":                  7,
 	"scripts/internal/remote_alpha_migrate_vault_service_user.sh":     2,
 	"scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh": 1,
-	"scripts/internal/remote_alpha_prepare_es_config_tls.sh":          9,
+	"scripts/internal/remote_alpha_prepare_es_config_tls.sh":          5,
 	"scripts/internal/remote_alpha_stage_es_config_tls_prep.sh":       3,
 	"scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh":  1,
 	"scripts/internal/remote_alpha_vault_workload_auth_check.sh":      2,

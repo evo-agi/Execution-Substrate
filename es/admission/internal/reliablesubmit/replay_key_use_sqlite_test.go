@@ -1009,3 +1009,109 @@ func TestReplayKeyStateD1BeginResponseLossQuarantine(t *testing.T) {
 		})
 	}
 }
+
+func TestReplayKeyConstructorRejectsInvalidPairs(t *testing.T) {
+	binding := bytes.Repeat([]byte{1}, 32)
+	envelope := bytes.Repeat([]byte{2}, 32)
+	long := append(append([]byte(nil), binding...), 0)
+	for _, tc := range []struct {
+		name, bindingID, envelopeID string
+		bindingBytes, envBytes      []byte
+	}{
+		{"invalid binding ID", ".bad", "Envelope", binding, envelope},
+		{"invalid envelope ID", "Binding", ".bad", binding, envelope},
+		{"same key IDs", "Same", "Same", binding, envelope},
+		{"short binding material", "Binding", "Envelope", binding[:31], envelope},
+		{"long binding material", "Binding", "Envelope", long, envelope},
+		{"short envelope material", "Binding", "Envelope", binding, envelope[:31]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keys, err := NewPrivateReplayKeys(tc.bindingID, tc.bindingBytes, tc.envelopeID, tc.envBytes)
+			if !errors.Is(err, errClaimStoreUnsupported) || keys.valid {
+				t.Fatalf("invalid key pair: valid=%t error=%v", keys.valid, err)
+			}
+		})
+	}
+}
+
+func TestReplayKeyFingerprintUsesItsOwnDomain(t *testing.T) {
+	var key [32]byte
+	for i := range key {
+		key[i] = 0x5a
+	}
+	want := sha256.Sum256(append([]byte("ESRSKEY1"), key[:]...))
+	if got := replayKeyFingerprint(key); got != want {
+		t.Fatalf("key fingerprint = %x, want domain-separated %x", got, want)
+	}
+}
+
+func TestReplaySealPermitBindsIssuerKeyFingerprintAndDigest(t *testing.T) {
+	ctx := context.Background()
+	store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "permit.sqlite3"))
+	defer store.close()
+	other := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "permit-other.sqlite3"))
+	defer other.close()
+	keys := fixtureReplayKeys(t, 81)
+	digest := sha256.Sum256([]byte("permit binding"))
+	for _, tc := range []struct {
+		name       string
+		issuer     *sqliteClaimStore
+		keyID      string
+		fp, digest [32]byte
+	}{
+		{"another store", other, keys.envelopeID, keys.envelopeFP, digest},
+		{"another key ID", store, "Envelope-other", keys.envelopeFP, digest},
+		{"another fingerprint", store, keys.envelopeID, [32]byte{1}, digest},
+		{"another digest", store, keys.envelopeID, keys.envelopeFP, sha256.Sum256([]byte("another"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			permit, err := store.reserveReplaySealUse(ctx, keys, digest, false)
+			if err != nil || permit == nil {
+				t.Fatalf("reserve control: permit=%t error=%v", permit != nil, err)
+			}
+			if permit.consume(tc.issuer, tc.keyID, tc.fp, tc.digest) ||
+				permit.consume(store, keys.envelopeID, keys.envelopeFP, digest) {
+				t.Fatal("permit accepted a mismatched or burned binding")
+			}
+		})
+	}
+}
+
+func TestReplayKeyRegistryChecksPurposeFingerprintAndTransition(t *testing.T) {
+	ctx := context.Background()
+	store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "key-mismatch.sqlite3"))
+	defer store.close()
+	keys := fixtureReplayKeys(t, 82)
+	digest := sha256.Sum256([]byte("key registry checks"))
+	if permit, err := store.reserveReplaySealUse(ctx, keys, digest, false); err != nil || permit == nil {
+		t.Fatalf("register active pair: permit=%t error=%v", permit != nil, err)
+	}
+	conn, err := store.checkedConn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, tc := range []struct {
+		name, id string
+		purpose  int
+		fp       [32]byte
+	}{
+		{"binding ID as envelope", keys.bindingID, 2, keys.bindingFP},
+		{"envelope ID as binding", keys.envelopeID, 1, keys.envelopeFP},
+	} {
+		if err := store.registerOrCompareReplayKey(ctx, conn, tc.id, tc.purpose, tc.fp, true); !errors.Is(err, errClaimStoreUnavailable) {
+			t.Errorf("%s accepted: %v", tc.name, err)
+		}
+	}
+	for _, tc := range []struct {
+		name, id string
+		target   int
+	}{
+		{"active target", keys.envelopeID, replayKeyStateActive},
+		{"invalid key ID", ".bad", replayKeyStateRetired},
+	} {
+		if err := store.transitionReplayKeyState(ctx, tc.id, tc.target); !errors.Is(err, errClaimStoreUnsupported) {
+			t.Errorf("%s transition error = %v", tc.name, err)
+		}
+	}
+}

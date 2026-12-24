@@ -11,6 +11,7 @@ import (
 
 	"execution-substrate/egs/app"
 	"execution-substrate/egs/config"
+	"execution-substrate/internal/pathtrust"
 )
 
 func main() {
@@ -26,6 +27,12 @@ func run() int {
 		return 2
 	}
 
+	// The config names every other path the service trusts, so it is held to
+	// the parent-folder rule before it is read.
+	if err := pathtrust.Service("EGS").Check(pathtrust.Path{Name: "the config file", Value: *configPath}); err != nil {
+		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
+		return 1
+	}
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)

@@ -591,7 +591,7 @@ func (s *Service) advanceOperational(ctx context.Context, d *operationalDomain, 
 	if d.proof != nil && d.proof.beforeMaterialize != nil {
 		d.proof.beforeMaterialize()
 	}
-	if _, failure := materializeExecutionInputs(held, run, original.resolved.material); failure != nil {
+	if _, failure := materializeExecutionInputs(ctx, held, run, original.resolved.material); failure != nil {
 		return out.withhold(reliablesubmit.OperationalIntegrity)
 	}
 	if d.proof != nil && d.proof.beforeStamp != nil {

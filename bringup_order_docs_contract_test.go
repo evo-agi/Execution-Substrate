@@ -60,6 +60,7 @@ var bringUpFullProfileSteps = []bringUpFullProfileStep{
 // bringUpFullProfileNotes are the list's bullets that describe no step.
 var bringUpFullProfileNotes = []string{
 	"- ARS, EGS and AGS read their config file",
+	"- before each start of ARS, EGS, AGS and ES, the launcher checks",
 }
 
 // The other lines cmd_up may hold, each in exactly one shape. Anything else
