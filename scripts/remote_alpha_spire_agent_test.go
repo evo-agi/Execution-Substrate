@@ -41,6 +41,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -100,6 +101,17 @@ if sys.argv[2] == "--take-new-dir":
         print(json.dumps({"ok": True}))
     except (mod.Failure, OSError) as exc:
         print(json.dumps({"ok": False, "reason": str(exc)}))
+    sys.exit(0)
+if sys.argv[2] == "--remove-left-socket":
+    class Unit:
+        def unit(self, name):
+            return {"ActiveState": sys.argv[4]}
+    report = mod.Report("recover", True)
+    try:
+        mod.remove_left_socket(Unit(), report, "spire-agent.service", sys.argv[3])
+        print(json.dumps({"ok": True, "actions": report.actions}))
+    except OSError as exc:
+        print(json.dumps({"ok": False, "actions": report.actions}))
     sys.exit(0)
 if sys.argv[2] == "--unit-texts":
     print(json.dumps({k: v.decode("ascii") for k, v in mod.refresh_unit_texts(mod.Layout()).items()}, sort_keys=True))
@@ -2104,6 +2116,90 @@ func TestRemoteAlphaSPIREAgentRecoverLeavesNoAgentWhenKilled(t *testing.T) {
 	info, err := os.Lstat(b.agentSock)
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Errorf("the agent's socket after recover: %v, %v; want mode 0600", info, err)
+	}
+}
+
+// Only the socket file of a unit that does not run goes. The folder belongs to
+// SPIRE's account, so a link in it, or in its place, must lead nowhere.
+func TestRemoteAlphaSPIREAgentRemovesOnlyALeftSocket(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		state, kind string
+		ok, removed bool
+	}{
+		"stopped unit":          {"inactive", "socket", true, true},
+		"failed unit":           {"failed", "socket", true, true},
+		"running unit":          {"active", "socket", true, false},
+		"unit that starts":      {"activating", "socket", true, false},
+		"unit that stops":       {"deactivating", "socket", true, false},
+		"file":                  {"inactive", "file", true, false},
+		"link to a socket":      {"inactive", "link", true, false},
+		"nothing there":         {"inactive", "nothing", true, false},
+		"no folder":             {"inactive", "no folder", true, false},
+		"folder that is a link": {"inactive", "folder link", false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, err := os.MkdirTemp("", "left") // short, for the socket's name
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(root) })
+			folder := filepath.Join(root, "sockets")
+			path, real := filepath.Join(folder, "agent.sock"), filepath.Join(root, "real.sock")
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			listen := func(path string) {
+				t.Helper()
+				listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+				must(err)
+				listener.SetUnlinkOnClose(false)
+				must(listener.Close())
+			}
+			if tc.kind != "no folder" {
+				must(os.Mkdir(folder, 0o755))
+			}
+			switch tc.kind {
+			case "socket":
+				listen(path)
+			case "file":
+				must(os.WriteFile(path, nil, 0o600))
+			case "link":
+				listen(real)
+				must(os.Symlink(real, path))
+			case "folder link":
+				real = path
+				listen(path)
+				must(os.Symlink(folder, filepath.Join(root, "link")))
+				path = filepath.Join(root, "link", "agent.sock")
+			}
+			code, out, stderr := spireAgentHelperDriverRun(t, "--remove-left-socket", path, tc.state)
+			var res struct {
+				OK      bool
+				Actions []string
+			}
+			if code != 0 || json.Unmarshal([]byte(out), &res) != nil {
+				t.Fatalf("exit %d: %s %s", code, out, stderr)
+			}
+			want := []string{}
+			if tc.removed {
+				want = []string{"removed " + path + ", left by a program that was killed"}
+			}
+			if res.OK != tc.ok || !slices.Equal(res.Actions, want) {
+				t.Errorf("got %+v, want ok %v and %q", res, tc.ok, want)
+			}
+			there := tc.kind != "nothing" && tc.kind != "no folder" && !tc.removed
+			if _, err := os.Lstat(path); (err == nil) != there {
+				t.Errorf("%s: %v, want it there: %v", path, err, there)
+			}
+			if _, err := os.Lstat(real); strings.Contains(tc.kind, "link") && err != nil {
+				t.Errorf("the socket behind the link: %v", err)
+			}
+		})
 	}
 }
 

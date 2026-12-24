@@ -1663,6 +1663,9 @@ func TestRemoteAlphaIdentityServicesOffAndOnAgainstRealSPIRE(t *testing.T) {
 		if message := identityServicesMessage(open); !strings.HasPrefix(message, "other accounts can open "+b.agentSock+" (mode 0660); run sudo systemctl restart spire-agent.service, which makes a new one") {
 			t.Errorf("with an open socket, on says %q", message)
 		}
+		if removed := strings.Contains(fmt.Sprint(open.report["actions"]), "removed "+b.serverSock+", left by a program that was killed"); removed != (result == "failed") {
+			t.Errorf("whether the first on removed the killed server's socket, and only that one: %v in %s", removed, open)
+		}
 	}
 	b.services("off", "--apply").expect(t, 0, "off")
 	b.unit("spire-agent.service", map[string]any{"argv": []string{b.realAgent, "run", "-config", b.agentConf}, "requires": []string{"spire-server.service"}, "socket": b.agentSock})
