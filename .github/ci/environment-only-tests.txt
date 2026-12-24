@@ -283,6 +283,18 @@ skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerI
 # another account needs root, so the test skips itself in the step "Test".
 skips-itself execution-substrate/scripts TestHostUpdatesTakesNomadsFilesBackAsRoot
 
+# Scripts package: the Nomad upgrade refuses, and take-back repairs, a host
+# where a folder, link or file that leads to Nomad is not root's
+# (scripts/remote_alpha_host_updates_shape_test.go). Giving them to another
+# account needs root, so the test skips itself in the step "Test".
+skips-itself execution-substrate/scripts TestHostUpdatesTakesTheWayToNomadBackAsRoot
+
+# Scripts package: the Nomad upgrade and its rollback refuse, before they stop
+# anything, a file or folder that not even root can replace
+# (scripts/remote_alpha_host_updates_shape_test.go). Making one immutable
+# needs root, so the test skips itself in the step "Test".
+skips-itself execution-substrate/scripts TestHostUpdatesRefusesAnImmutableFileAsRoot
+
 # Scripts package: the AGS upgrade runs the payload's agsconfigcheck as AGS's
 # account with no other groups, never as root
 # (scripts/remote_alpha_upgrade_ags_test.go). Starting a program as another

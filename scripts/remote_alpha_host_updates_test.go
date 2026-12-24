@@ -1861,7 +1861,7 @@ func TestHostUpdatesTakesTheRemoteAlphaLock(t *testing.T) {
 		if err := syscall.Flock(int(held.Fd()), how); err != nil {
 			t.Fatal(err)
 		}
-		for _, args := range [][]string{{"upgrade-nomad"}, {"rollback-nomad", "--backup-dir", nomadBackups + "/x"}, {"run-window"}, {"install-window"}, {"remove-window"}} {
+		for _, args := range [][]string{{"upgrade-nomad"}, {"rollback-nomad", "--backup-dir", nomadBackups + "/x"}, {"run-window"}, {"install-window"}, {"remove-window"}, {"take-back"}} {
 			output, code, log := h.run(args...)
 			wantHostUpdates(t, output, code, 1, "refused, nothing was changed: another run of this tool, of the user identity helper (", "holds "+lock+". Run this again once it has finished (fuser -v "+lock)
 			h.wantLog(log)
