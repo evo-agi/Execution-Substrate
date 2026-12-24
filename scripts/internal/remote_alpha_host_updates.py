@@ -511,9 +511,16 @@ def running_allocations():
     its token has none, and a Nomad that is down is not asked."""
     if not has_tokens() or not active("nomad"):
         return []
-    output = run(nomad_program(), "operator", "api", "-X", "GET", f"/v1/allocations?namespace={NOMAD_NAMESPACE}",
-                 env={"NOMAD_ADDR": NOMAD_ADDR, "NOMAD_CACERT": NOMAD_CACERT,
-                      "NOMAD_TOKEN": read(TOKENS + "/observer-token").strip()}).stdout
+    # Just after its start Nomad denies everything for a moment, and a window
+    # that has started it asks at once.
+    deadline = time.monotonic() + min(WAIT_SECONDS, 10)
+    while True:
+        output = run(nomad_program(), "operator", "api", "-X", "GET", f"/v1/allocations?namespace={NOMAD_NAMESPACE}",
+                     env={"NOMAD_ADDR": NOMAD_ADDR, "NOMAD_CACERT": NOMAD_CACERT,
+                          "NOMAD_TOKEN": read(TOKENS + "/observer-token").strip()}).stdout
+        if output.strip() != "Permission denied" or time.monotonic() >= deadline:
+            break
+        time.sleep(1)
     try:
         return [f"{allocation['ID'][:8]} ({allocation['ClientStatus']})" for allocation in json.loads(output)
                 if allocation["ClientStatus"] not in ("complete", "failed", "lost")]

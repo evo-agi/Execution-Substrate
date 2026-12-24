@@ -178,6 +178,7 @@ case "$*" in
     [[ "$NOMAD_ADDR $NOMAD_CACERT $NOMAD_TOKEN" == "https://127.0.0.1:4646 /etc/nomad.d/tls/ca.pem observer-secret" ]] || { echo "wrong settings"; exit 1; }
     [[ -z "$(cat)" ]] || { echo "nomad was given input"; exit 1; }
     [[ $(cat "$root/fake/units/nomad.service/ActiveState") == active ]] || { echo "connection refused"; exit 1; }
+    [[ ! -e "$root/fake/allocations-first" ]] || { cat "$root/fake/allocations-first"; rm "$root/fake/allocations-first"; exit; }
     cat "$root/fake/allocations" ;;
   *) echo "unexpected nomad $*"; exit 1 ;;
 esac
@@ -2363,6 +2364,30 @@ func TestHostUpdatesUpgradeKnowsHowESRan(t *testing.T) {
 	output, code, _ := h.runBriefly("upgrade-nomad")
 	wantHostUpdates(t, output, code, 1, `the upgrade failed: ES is not ready: {"status": "healthy", "ready": false} 200 (after 1 s)`,
 		"failed: Nomad 2.1.1 did not pass, and Nomad 2.0.0 is back; ES is not ready: ")
+}
+
+// Nomad denies everything just after its start. A window that has started it
+// asks again, but a token that Nomad does not know stays a reason to refuse.
+func TestHostUpdatesWindowAsksAStartingNomadAgain(t *testing.T) {
+	t.Parallel()
+	for answer, want := range map[string]string{"[]": "restarted docker, restarted es\n",
+		"Permission denied": "it is unknown whether a run is finished, because Nomad did not say: its list of ES's allocations is 'Permission denied'\n"} {
+		h := newUpdatesHost(t)
+		h.write(unfinishedNote, `{"command": "run-window", "since": "2026-12-27T04:00:00-05:00", "es": "ready", "running": ["nomad"]}`, 0o600)
+		h.write("/fake/units/nomad.service/ActiveState", "inactive\n", 0o644)
+		h.replaced("docker", "10", replacedLibrary, "/usr/bin/dockerd")
+		h.write("/fake/allocations-first", "Permission denied\n", 0o644)
+		h.write("/fake/allocations", answer, 0o644)
+		code := 0
+		if answer != "[]" {
+			code = 1
+		}
+		output, got, _ := h.runBriefly("run-window")
+		wantHostUpdates(t, output, got, code, want)
+		if h.exists("/fake/allocations-first") || h.exists(unfinishedNote) != (code != 0) {
+			t.Fatalf("Nomad was not asked, or the note is wrong: %s", output)
+		}
+	}
 }
 
 // Stopping ES undoes itself when a run began in the meantime. The window does
