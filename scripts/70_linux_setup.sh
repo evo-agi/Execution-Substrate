@@ -832,9 +832,11 @@ EOF
 
 # BEGIN nomad_acl_bootstrap (the tests run these functions on their own)
 # nomad_curl <curl args...>: HTTPS to Nomad only, TLS 1.3, trusting only
-# Nomad's CA, with no proxy.
+# Nomad's CA, with no proxy; waits at most 5 seconds to connect and 10
+# seconds for the whole request.
 nomad_curl() {
-  curl --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null "$@"
+  curl --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null \
+    --connect-timeout 5 --max-time 10 "$@"
 }
 
 # require_nomad_listener: every socket listening where NOMAD_HTTP_ADDR points
@@ -895,17 +897,21 @@ bootstrap_nomad_acl() {
   local status
   local response_path
   local leader=""
-  local waited=0
+  local deadline=$((SECONDS + NOMAD_LEADER_WAIT_SECONDS))
 
   # Nomad answers "" while it elects a leader; only a named leader counts.
-  while ! { leader="$(nomad_curl --fail --silent "${NOMAD_HTTP_ADDR}/v1/status/leader" 2>/dev/null)" && (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); }; do
-    if (( waited >= NOMAD_LEADER_WAIT_SECONDS )); then
-      echo "nomad: no leader within ${NOMAD_LEADER_WAIT_SECONDS}s, so ACLs cannot be bootstrapped" >&2
-      return 1
+  while ((SECONDS < deadline)); do
+    leader=""
+    if leader="$(nomad_curl --fail --silent "${NOMAD_HTTP_ADDR}/v1/status/leader" 2>/dev/null)" &&
+      (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); then
+      break
     fi
     sleep 1
-    waited=$((waited + 1))
   done
+  if (LC_ALL=C; [[ ! "${leader}" =~ ^\"[^\"]+\"$ ]]); then
+    echo "nomad: no leader within ${NOMAD_LEADER_WAIT_SECONDS}s, so ACLs cannot be bootstrapped" >&2
+    return 1
+  fi
   require_nomad_listener || return 1
 
   if ! sudo test -d "${NOMAD_ACL_DIR}"; then
@@ -1220,7 +1226,17 @@ def detail_unavailable_reason(error):
         return f"HTTP {error.code}"
     reason = getattr(error, "reason", error)
     text = " ".join(str(reason).split())
-    return text or type(error).__name__
+    shown = []
+    length = 0
+    for character in text:
+        piece = character if character.isprintable() else ascii(character)[1:-1]
+        if length + len(piece) > 200:
+            break
+        shown.append(piece)
+        length += len(piece)
+    if shown:
+        return "".join(shown)
+    return type(error).__name__
 
 
 ready = [node for node in nodes if node.get("Status") == "ready"]
@@ -1254,9 +1270,28 @@ for node in ready:
     if not isinstance(detail, dict):
         reasons.append(f"{node_name}=detail-unavailable:not a JSON object")
         continue
-    attrs = detail.get("Attributes") or {}
-    drivers = detail.get("Drivers") or {}
-    docker = drivers.get("docker") or {}
+    attrs = detail.get("Attributes")
+    drivers = detail.get("Drivers")
+    docker = None
+    node_resources = detail.get("NodeResources")
+    networks = None
+    if isinstance(drivers, dict):
+        docker = drivers.get("docker")
+    if isinstance(node_resources, dict):
+        networks = node_resources.get("Networks")
+    if (
+        (attrs is not None and not isinstance(attrs, dict))
+        or (drivers is not None and not isinstance(drivers, dict))
+        or (docker is not None and not isinstance(docker, dict))
+        or (node_resources is not None and not isinstance(node_resources, dict))
+        or (networks is not None and not isinstance(networks, list))
+        or any(not isinstance(network, dict) for network in (networks or []))
+    ):
+        reasons.append(f"{node_name}=detail-unavailable:not a JSON object")
+        continue
+    attrs = attrs or {}
+    docker = docker or {}
+    networks = networks or []
     try:
         cpu_total_compute = int(str(attrs.get("cpu.totalcompute", "0")).strip() or "0")
     except Exception:
@@ -1268,7 +1303,6 @@ for node in ready:
         reasons.append(f"{node_name}=docker:{docker.get('HealthDescription') or 'unhealthy'}")
         continue
     # ES's jobs need a host-mode network on the node (network_interface above).
-    networks = (detail.get("NodeResources") or {}).get("Networks") or []
     if not any(isinstance(network, dict) and network.get("Mode") == "host" for network in networks):
         reasons.append(f"{node_name}=no-host-network")
         continue
