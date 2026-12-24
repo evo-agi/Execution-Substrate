@@ -82,7 +82,7 @@ The current bounded system still assumes:
 
 - ES startup config includes `runtime_config.workload_zone_vault_config_ref.digest`
 - ARS already contains the workload-zone Vault JSON blob referenced by that digest
-- AGS and EGS sign with this host's own keys, generated on it with `scripts/internal/signingkeygen`; AGS, EGS and ES refuse the keys of the example templates
+- AGS and EGS sign with this host's own keys, which are in its Vault and made there by `scripts/vault_setup.sh`; both refuse to start while Vault is sealed or cannot be reached. AGS, EGS and ES refuse the keys of the example templates
 - EGS TrustModel `allowed_signers` includes the AGS signer key ID
 - ES verification keys match EGS and AGS signing keys
 - ES `workload_vault_auth.default_mode` is `vault_identity_jwt`
@@ -110,14 +110,27 @@ export ES_CONFIG="/abs/path/es.json"
 export NOMAD_CONFIG="/abs/path/nomad.hcl"
 ```
 
-Build these from the current validators and the configuration matrix in [configuration.md](../../.docs/system_overview/configuration.md). Example templates live under [.examples/config](../../.examples/config), but they are templates only: their signing keys are keys the services refuse. Generate this host's AGS and EGS keys, each into a new file only you can read, and copy each file's content into the `signer` object of `ags.json` and `egs.json`:
+Build these from the current validators and the configuration matrix in [configuration.md](../../.docs/system_overview/configuration.md). Example templates live under [.examples/config](../../.examples/config), but they are templates only: their signing keys are keys the services refuse. Give this host its own AGS and EGS keys: set up its secret store as [Governed Execution ES Secret Store Setup](<Governed Execution ES Secret Store Setup.md>) says, with the users that will run AGS and EGS in its step 3. The launchers of step 4 run both as you. That makes the keys inside Vault, where they stay. Then print the `signer` and `secret_store` objects of `ags.json` and `egs.json`, and put them there:
 
 ```bash
-go run ./scripts/internal/signingkeygen ags /abs/path/private/ags-signer.json
-go run ./scripts/internal/signingkeygen egs /abs/path/private/egs-signer.json
+for service in ags egs; do
+  python3 -I - "$service" "/etc/execution-substrate/secret-store/$service.json" <<'PY'
+import hashlib, json, sys
+
+service, path = sys.argv[1:]
+with open(path, encoding="utf-8") as file:
+    settings = json.load(file)
+key = settings["signing_keys"][-1]
+digest = hashlib.sha256(bytes.fromhex(key["public_key_hex"])).hexdigest()
+signer = {"algorithm": "ed25519", "key_id": f"{service}-{digest[:16]}", "key_name": key["name"], "public_key_hex": key["public_key_hex"]}
+print(f"{service}.json:", json.dumps({"signer": signer, "secret_store": settings["secret_store"]}, indent=2))
+PY
+done
 ```
 
-Each command prints the key's public part. Put the AGS one into the ES `verification` entries `provenance`, `derivation_attestation` and `workload_identity_binding`, the EGS one into `verification.trust_model`, the AGS `key_id` into the EGS `runtime_trust.signer_policy.allowed_signers`, and the same AGS `key_id` into the `signer_key_id` of every rule in the ES `admission_policy.workload_grants.rules`: ES refuses at startup a rule whose `signer_key_id` is not `verification.provenance.key_id`, and the template's rules name the template key `ags-key-1`. `ags.json` and `egs.json` now hold private keys: make each readable only by the account that runs its service (for example `chmod 0600`), since AGS and EGS refuse to start on a config that other users can read or that its group can write. Remove the two key files once the configs hold the keys. `scripts/72_supported_local_setup.sh` does all of this itself.
+Expect one JSON object for each service, with the keys `signer` and `secret_store`. Nothing in it is secret.
+
+Put `algorithm`, `key_id` and `public_key_hex` of AGS into the ES `verification` entries `provenance`, `derivation_attestation` and `workload_identity_binding`, and those of EGS into `verification.trust_model`. Put the AGS `key_id` into the EGS `runtime_trust.signer_policy.allowed_signers`, and the same AGS `key_id` into the `signer_key_id` of every rule in the ES `admission_policy.workload_grants.rules`: ES refuses at startup a rule whose `signer_key_id` is not `verification.provenance.key_id`, and the template's rules name the template key `ags-key-1`. Whoever writes `ags.json` or `egs.json` chooses the key, so make each readable only by the account that runs its service (for example `chmod 0600`): AGS and EGS refuse to start on a config that other users can read or that its group can write. `scripts/72_supported_local_setup.sh` does all of this itself.
 
 ES keeps its trust floor, the highest EGS `publication.update_revision` it has seen, in an installation database in the folder that `state.dir` in `es.json` names, and does not start without it. Make that folder once, outside the staging and results roots, owned by you with mode `0700`, in a folder that every account other than root and you cannot write: ES, and `scripts/05_start_es.sh` on the host before each start of ES's container, refuse a `state.dir` that is a symbolic link or has a folder above it that belongs to another account, that group or others can write without the sticky bit, or that is a symbolic link. Set `state.dir` to it, and make the database there before ES first starts:
 
@@ -593,3 +606,4 @@ failed executions retain staging.
 - **2026-12-22:** "What do the failures mean?" says what to do when submit may have started the run although no `run_id` came back: not to submit again before looking in Nomad, how to know the run there, and when a missing job counts. `scripts/40_submit.sh` and `scripts/60_execute_loop.sh` now say so in their `next:` line, where they used to advise a retry, and the substrate row points at it. No step's commands changed (PR #176).
 - **2026-12-23:** "What do the failures mean?" files a service certificate curl cannot verify under invalid input; an unreadable artifact payload or evidence (`503 artifact_evidence_unavailable`, `503 payload_unavailable`) or trust model (`503 trust_model_unavailable`) under readiness; and says for `409 logs_unavailable` that the run has not started yet or its logs are gone. The helpers' categories and next steps match, and an unconfirmed submit still says what to do before retrying. No step's commands changed (PR #178).
 - **2026-12-23:** the notes say what the launchers refuse before each start: a config file, or a file or folder it names, that someone other than you and root could change or replace, for example because it belongs to another account or lies below a folder that your group can write, and that `chmod go-w` repairs a file or folder of yours. Bring-up checks this for ARS before its storage check writes anything. Step 1 says that AGS and EGS also refuse a config their group can write. The launchers' check is tested against the services' own (`TestHostCheckJudgesLikeTheServices`, `TestLaunchersCheckServicePathsOnTheHost`, `TestBringupChecksARSPathsBeforeItStartsAService`). Not run end to end (PR #221).
+- **2026-12-24:** step 1 has AGS and EGS sign with keys in the host's Vault: the Secret Store Setup runbook makes them, and a new block prints what goes into `ags.json` and `egs.json`. The block is tested (`TestBringUpRunbookPrintsWhatAGSAndEGSNeed`); the step has not run end to end.

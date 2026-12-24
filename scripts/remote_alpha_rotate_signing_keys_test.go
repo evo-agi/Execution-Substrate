@@ -1378,6 +1378,41 @@ print(json.dumps(m["new_signer"]("ags", "/etc/secret-store/ags.json", json.loads
 	}
 }
 
+// TestBringUpRunbookPrintsWhatAGSAndEGSNeed: the block in step 1 of the
+// bring-up runbook prints the signer and secret_store that the rotation gives
+// a service for the same key.
+func TestBringUpRunbookPrintsWhatAGSAndEGSNeed(t *testing.T) {
+	t.Parallel()
+
+	runbook, err := os.ReadFile(repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const command = "for service in ags egs; do\n  python3 -I - \"$service\" \"/etc/execution-substrate/secret-store/$service.json\" <<'PY'\n"
+	_, program, ok := strings.Cut(string(runbook), command)
+	program, _, end := strings.Cut(program, "\nPY\ndone\n")
+	if !ok || !end {
+		t.Fatal("the runbook has no such block")
+	}
+	h := newRotationHost(t)
+	h.apply()
+	for role, rel := range rotationStorePaths {
+		run := exec.Command("python3", "-I", "-", role, h.path(rel))
+		run.Dir, run.Stdin = t.TempDir(), strings.NewReader(program)
+		out, err := run.CombinedOutput()
+		if err != nil {
+			t.Fatalf("the block for %s: %v\n%s", role, err, out)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(bytes.TrimPrefix(out, []byte(role+".json: ")), &got); err != nil {
+			t.Fatalf("the block prints for %s: %v\n%s", role, err, out)
+		}
+		if config := h.doc(role); !reflect.DeepEqual(got, map[string]any{"signer": config["signer"], "secret_store": config["secret_store"]}) {
+			t.Errorf("the block prints for %s\n%s\nand the rotation wrote signer %v and secret_store %v", role, out, config["signer"], config["secret_store"])
+		}
+	}
+}
+
 // TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest: a rollback
 // puts a backup back only over the configs its own rotation wrote (or over
 // its own copies), so a backup from two rotations ago, or one older than a
