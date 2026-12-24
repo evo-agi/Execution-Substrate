@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io/fs"
 	"math/big"
 	"net/url"
@@ -366,6 +367,21 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 			handEditUserIdentityConfig(t, b.agsConfig, func(doc map[string]any) { doc["security"].(map[string]any)["bootstrap_issuer_common_name"] = "   " })
 			return []string{"allow", "--name", "claude", "--apply"}
 		}, 1, "AGS security.bootstrap_issuer_common_name is empty", false},
+		{"empty bootstrap_issuer_common_name at ES is refused by allow", func(t *testing.T, b *userIdentityBox) []string {
+			handEditUserIdentityConfig(t, b.esConfig, func(doc map[string]any) { doc["security"].(map[string]any)["bootstrap_issuer_common_name"] = "" })
+			return []string{"allow", "--name", "claude", "--apply"}
+		}, 1, "ES security.bootstrap_issuer_common_name is empty", false},
+		{"allow while another run holds a shared lock", func(t *testing.T, b *userIdentityBox) []string {
+			fd, err := syscall.Open(b.lock, syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC, 0o600)
+			mustRuleOK(t, err)
+			t.Cleanup(func() { _ = syscall.Close(fd) })
+			mustRuleOK(t, syscall.Flock(fd, syscall.LOCK_SH|syscall.LOCK_NB))
+			return []string{"allow", "--name", "claude", "--apply"}
+		}, 1, "another run of this helper", false},
+		{"user-ca/backups open to others is refused", func(t *testing.T, b *userIdentityBox) []string {
+			mustRuleOK(t, os.Chmod(filepath.Join(b.userCADir, "backups"), 0o755))
+			return []string{"allow", "--name", "claude", "--apply"}
+		}, 1, "with mode 0700", false},
 		{"init-ca --replace before init-ca refuses", func(t *testing.T, b *userIdentityBox) []string {
 			mustRuleOK(t, os.RemoveAll(b.userCADir))
 			return []string{"init-ca", "--replace", "--apply"}
@@ -440,7 +456,7 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 
 	for _, address := range []string{
 		"https://127.0.0.1", "https://caller@127.0.0.1:8443", "https://:secret@127.0.0.1:8443",
-		"https://127.0.0.1:8443?a=b", "https://127.0.0.1:8443#a",
+		"https://127.0.0.1:8443?a=b", "https://127.0.0.1:8443#a", "https://:8443",
 	} {
 		cases = append(cases, ruleRefusal{"check --url refuses " + address, func(*testing.T, *userIdentityBox) []string {
 			return []string{"check", "--name", "claude", "--url", address}
@@ -454,6 +470,10 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 		{"of another trust domain", "does not match this helper's schema", func(r object) { r["trust_domain"] = "other.internal" }},
 		{"of another path namespace", "does not match this helper's schema", func(r object) { r["path_namespace"] = "people" }},
 		{"for another CA key", "does not match this helper's schema", func(r object) { r["ca"].(object)["public_key_sha256"] = strings.Repeat("0", 64) }},
+		{"whose retired CAs are not a list", "does not match this helper's schema", func(r object) { r["retired_cas"] = object{} }},
+		{"with a retired CA without its key digest", "does not match this helper's schema", func(r object) { r["retired_cas"] = []any{object{"sha256": strings.Repeat("1", 64)}} }},
+		{"whose events are not a list", "does not match this helper's schema", func(r object) { r["events"] = object{} }},
+		{"with a name of another form", "has a malformed entry for 'Claude/x'", func(r object) { r["names"].(object)["Claude/x"] = r["names"].(object)["claude"] }},
 		{"with a name whose certificates are not a list", "has a malformed entry for 'claude'", func(r object) { r["names"].(object)["claude"].(object)["certificates"] = object{} }},
 		{"with a pending restart of another unit", "has a malformed entry for 'claude'", func(r object) { r["names"].(object)["claude"].(object)["pending_restarts"] = []any{"nomad.service"} }},
 	} {
@@ -571,6 +591,11 @@ func TestUserIdentityRuleCSRAndCertificateProfiles(t *testing.T) {
 			tmpl.Subject = pkix.Name{Organization: []string{"Execution Substrate"}, CommonName: "Wrong User CA"}
 			return mustRuleCert(t, tmpl, tmpl, &caKey.PublicKey, caKey), nil
 		}, "subject is"},
+		{"CA wrong organization", func(t *testing.T, _ *userIdentityBox, old *x509.Certificate, caKey *rsa.PrivateKey) ([]byte, []byte) {
+			tmpl := validCATemplate(old)
+			tmpl.Subject = pkix.Name{Organization: []string{"Other"}, CommonName: old.Subject.CommonName}
+			return mustRuleCert(t, tmpl, tmpl, &caKey.PublicKey, caKey), nil
+		}, "subject is"},
 		{"CA not self-issued", func(t *testing.T, b *userIdentityBox, old *x509.Certificate, caKey *rsa.PrivateKey) ([]byte, []byte) {
 			return mustRuleCert(t, validCATemplate(old), b.extCA, &caKey.PublicKey, b.extCAKey), nil
 		}, "not self-issued"},
@@ -598,6 +623,27 @@ func TestUserIdentityRuleCSRAndCertificateProfiles(t *testing.T) {
 			tmpl.KeyUsage = x509.KeyUsageCertSign
 			return mustRuleCert(t, tmpl, tmpl, &caKey.PublicKey, caKey), nil
 		}, "key usage is not exactly keyCertSign, cRLSign"},
+		{"CA keyUsage missing keyCertSign", func(t *testing.T, _ *userIdentityBox, old *x509.Certificate, caKey *rsa.PrivateKey) ([]byte, []byte) {
+			tmpl := validCATemplate(old)
+			tmpl.KeyUsage = x509.KeyUsageCRLSign
+			return mustRuleCert(t, tmpl, tmpl, &caKey.PublicKey, caKey), nil
+		}, "key usage is not exactly keyCertSign, cRLSign"},
+		{"CA keyUsage with digitalSignature too", func(t *testing.T, _ *userIdentityBox, old *x509.Certificate, caKey *rsa.PrivateKey) ([]byte, []byte) {
+			tmpl := validCATemplate(old)
+			tmpl.KeyUsage |= x509.KeyUsageDigitalSignature
+			return mustRuleCert(t, tmpl, tmpl, &caKey.PublicKey, caKey), nil
+		}, "key usage is not exactly keyCertSign, cRLSign"},
+		{"CA non-critical basicConstraints", func(t *testing.T, _ *userIdentityBox, old *x509.Certificate, caKey *rsa.PrivateKey) ([]byte, []byte) {
+			tmpl := validCATemplate(old)
+			tmpl.IsCA, tmpl.BasicConstraintsValid, tmpl.MaxPathLenZero = false, false, false
+			tmpl.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 19}, Value: []byte{0x30, 0x06, 0x01, 0x01, 0xff, 0x02, 0x01, 0x00}}}
+			return mustRuleCert(t, tmpl, tmpl, &caKey.PublicKey, caKey), nil
+		}, "basic constraints missing or not critical"},
+		{"CA nameConstraints with an excluded part too", func(t *testing.T, _ *userIdentityBox, old *x509.Certificate, caKey *rsa.PrivateKey) ([]byte, []byte) {
+			tmpl := validCATemplate(old)
+			tmpl.ExcludedURIDomains = []string{"other.internal"}
+			return mustRuleCert(t, tmpl, tmpl, &caKey.PublicKey, caKey), nil
+		}, "name constraints do not permit exactly"},
 		{"CA non-critical nameConstraints", func(t *testing.T, _ *userIdentityBox, old *x509.Certificate, caKey *rsa.PrivateKey) ([]byte, []byte) {
 			tmpl := validCATemplate(old)
 			tmpl.PermittedDNSDomainsCritical = false
@@ -726,7 +772,36 @@ func TestUserIdentityRulePermissionsCleanupAndRedaction(t *testing.T) {
 		requireSameUserIdentitySnapshot(t, before, b.snapshot(), "init-ca without --apply")
 
 		b2 := cloneUserIdentityBox(t, template)
-		allowRun := b2.mustOK(b2.box("allow", "--name", "claude", "--apply"), "allow")
+		// ags.json holds the AGS signer key: a report names the configs it
+		// wrote, and holds no digest of their old or new bytes, in any words.
+		requireNoConfigDigest := func(mode string) {
+			t.Helper()
+			var digests []string
+			addDigests := func() {
+				for _, path := range []string{b2.agsConfig, b2.esConfig} {
+					sum := sha256.Sum256(mustReadUserIdentityFile(t, path))
+					digests = append(digests, hex.EncodeToString(sum[:4]))
+				}
+			}
+			addDigests()
+			run := b2.mustOK(b2.box(mode, "--name", "claude", "--apply"), mode)
+			addDigests()
+			if digests[0] == digests[2] || digests[1] == digests[3] {
+				t.Fatalf("%s did not change both configs, so its report proves nothing", mode)
+			}
+			actions := fmt.Sprint(run.doc["actions"])
+			for _, path := range []string{b2.agsConfig, b2.esConfig} {
+				if !strings.Contains(actions, path) {
+					t.Fatalf("%s did not report that it wrote %s\n%s", mode, path, run)
+				}
+			}
+			for _, digest := range digests {
+				if strings.Contains(strings.ToLower(run.stdout+run.stderr), digest) {
+					t.Fatalf("%s report holds the config digest %s...\n%s", mode, digest, run)
+				}
+			}
+		}
+		requireNoConfigDigest("allow")
 		backups, err := os.ReadDir(filepath.Join(b2.userCADir, "backups"))
 		if err != nil || len(backups) == 0 {
 			t.Fatalf("no backup created by allow: %v", err)
@@ -736,15 +811,6 @@ func TestUserIdentityRulePermissionsCleanupAndRedaction(t *testing.T) {
 		for _, name := range []string{"ags_config", "es_config", "ags_ca", "es_ca", "manifest.json"} {
 			requireRuleMode(t, filepath.Join(backupDir, name), 0o600)
 		}
-		checkNoConfigDigest := func(run userIdentityRun, mode string) {
-			for _, raw := range run.doc["actions"].([]any) {
-				line := raw.(string)
-				if (strings.Contains(line, b2.agsConfig) || strings.Contains(line, b2.esConfig)) && strings.Contains(line, "sha256") {
-					t.Fatalf("%s action leaked a config digest: %q", mode, line)
-				}
-			}
-		}
-		checkNoConfigDigest(allowRun, "allow")
 
 		beforeRevoke := b2.snapshot()
 		b2.clearSystemctlLog()
@@ -755,7 +821,7 @@ func TestUserIdentityRulePermissionsCleanupAndRedaction(t *testing.T) {
 		if len(b2.restarts()) != 0 {
 			t.Fatalf("revoke without --apply restarted %v", b2.restarts())
 		}
-		checkNoConfigDigest(b2.mustOK(b2.box("revoke", "--name", "claude", "--apply"), "revoke"), "revoke")
+		requireNoConfigDigest("revoke")
 	})
 
 	t.Run("renewal pending/ and previous/ directories are 0700", func(t *testing.T) {
@@ -864,6 +930,11 @@ func TestUserIdentityRuleStatusCheckAndLimits(t *testing.T) {
 				authz["allowed_spiffe_path_prefixes"] = append(authz["allowed_spiffe_path_prefixes"].([]any), "user/claude")
 			})
 		}
+		esOnly := cloneUserIdentityBox(t, template)
+		addClaude(esOnly.esConfig)
+		if st := esOnly.box("status"); st.code != 1 || st.result() != "attention" || !strings.Contains(st.stdout, "only in ES") {
+			t.Fatalf("status with user/claude in ES only:\n%s", st)
+		}
 		addClaude(b.agsConfig)
 		if st := b.box("status"); st.code != 1 || st.result() != "attention" || !strings.Contains(st.stdout, "only in AGS") {
 			t.Fatalf("status with user/claude in AGS only:\n%s", st)
@@ -872,10 +943,18 @@ func TestUserIdentityRuleStatusCheckAndLimits(t *testing.T) {
 		if st := b.box("status"); st.code != 1 || st.result() != "attention" || !strings.Contains(st.stdout, "user CA is not installed in both client CA files") {
 			t.Fatalf("status with allowed user and absent CA:\n%s", st)
 		}
+		userCA := mustReadUserIdentityFile(t, filepath.Join(b.userCADir, "ca-cert.pem"))
+		writeUserIdentityFile(t, b.esCA, append(append([]byte(nil), b.extCAPEM...), userCA...), 0o640)
+		if st := b.box("status"); st.code != 1 || !strings.Contains(st.stdout, "user CA is not installed in both client CA files") {
+			t.Fatalf("status with allowed user and the CA at ES only:\n%s", st)
+		}
 		_, _, extraCA := userIdentityTestCA(t, "Extra Anchor")
 		writeUserIdentityFile(t, b.esCA, append(append([]byte(nil), b.extCAPEM...), extraCA...), 0o640)
 		editUserIdentityFile(t, b.arsConfig, func(s string) string { return mustReplaceOnce(t, s, "/abs/path/tls/runtime-ca.pem", b.agsCA) })
-		writeUserIdentityFile(t, filepath.Join(b.units, "es.service.pid"), []byte("0"), 0o644)
+		editUserIdentityFile(t, b.agsConfig, func(s string) string { return mustReplaceOnce(t, s, b.agsCA, b.agsCA+".other") })
+		for _, unit := range []string{"ags.service", "es.service"} {
+			writeUserIdentityFile(t, filepath.Join(b.units, unit+".pid"), []byte("0"), 0o644)
+		}
 		st := b.box("status")
 		if st.code != 1 || st.result() != "attention" {
 			t.Fatalf("status with drifted files and stopped unit:\n%s", st)
@@ -885,7 +964,7 @@ func TestUserIdentityRuleStatusCheckAndLimits(t *testing.T) {
 			c := raw.(map[string]any)
 			checkState[c["name"].(string)] = c["state"].(string)
 		}
-		for _, name := range []string{"client CA files identical", "client CA files read elsewhere", "es.service"} {
+		for _, name := range []string{"client CA files identical", "client CA files read elsewhere", "AGS client CA path", "ags.service", "es.service"} {
 			if checkState[name] != "attention" {
 				t.Fatalf("status check %q state = %q, want attention\n%s", name, checkState[name], st)
 			}
@@ -912,6 +991,10 @@ func TestUserIdentityRuleStatusCheckAndLimits(t *testing.T) {
 		setLeafDays(13.5)
 		if st := b.box("status"); st.code != 1 || st.result() != "attention" {
 			t.Fatalf("status with 13 full days left on leaf: want attention\n%s", st)
+		}
+		setLeafDays(-1)
+		if st := b.box("status"); st.code != 1 || !strings.Contains(st.stdout, "every certificate has expired") {
+			t.Fatalf("status with an expired leaf of an active name: want attention\n%s", st)
 		}
 		setLeafDays(60)
 		certPath := filepath.Join(b.userCADir, "ca-cert.pem")
