@@ -1651,6 +1651,12 @@ func TestHostUpdatesTakesTheRemoteAlphaLock(t *testing.T) {
 	defer held.Close()
 	// While an upgrade runs, its backup looks like that of one that was cut off.
 	h.write(nomadBackups+"/x/manifest.json", "{}", 0o600)
+	busy := []string{"refused, nothing was changed: another run of this tool, of the user identity helper (", "holds " + lock + ". Run this again once it has finished (fuser -v " + lock}
+	for _, script := range serviceConfigLockTakers {
+		if script != "scripts/remote_alpha_host_updates.sh" {
+			busy = append(busy, script) // each other tool that takes the lock, by the name it has now
+		}
+	}
 	// Shared with another holder it would keep nobody out.
 	for _, how := range []int{syscall.LOCK_EX, syscall.LOCK_SH} {
 		if err := syscall.Flock(int(held.Fd()), how); err != nil {
@@ -1658,7 +1664,7 @@ func TestHostUpdatesTakesTheRemoteAlphaLock(t *testing.T) {
 		}
 		for _, args := range [][]string{{"upgrade-nomad"}, {"rollback-nomad", "--backup-dir", nomadBackups + "/x"}, {"run-window"}, {"install-window"}, {"remove-window"}} {
 			output, code, log := h.run(args...)
-			wantHostUpdates(t, output, code, 1, "refused, nothing was changed: another run of this tool, of the user identity helper (", "holds "+lock+". Run this again once it has finished (fuser -v "+lock)
+			wantHostUpdates(t, output, code, 1, busy...)
 			h.wantLog(log)
 		}
 	}

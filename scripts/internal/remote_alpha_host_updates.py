@@ -557,7 +557,7 @@ def take_user_identity_lock():
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise Refusal("another run of this tool, of the user identity helper (scripts/remote_alpha_user_identity.sh), of the "
-                      "ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh), "
+                      "ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the service upgrade (scripts/remote_alpha_upgrade_service.sh), "
                       "of the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh), of the ES config/TLS preparation "
                       "(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
                       "(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or of the recovery reissue, or a "
