@@ -1,15 +1,29 @@
 package scripts_test
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
+	"math/big"
 	"net"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // clientDiagnosticsRulesExpectedComponent is one component row of bundle.json that a test expects.
@@ -59,12 +73,23 @@ func newDiagnosticsRulesStub(t *testing.T) clientDiagnosticsRulesStub {
 		t.Fatal(err)
 	}
 	stubCurl := clientDiagnosticsRulesShellQuote(filepath.Join(ws.bin, "curl"))
+	agentSelfJSON := `{"config":{"DevMode":false,` +
+		`"Client":{"Options":{"driver.allowlist":"docker"}},` +
+		`"Plugins":[{"Name":"docker","Config":{"allow_privileged":false,` +
+		`"allow_caps":["chown","dac_override","fowner","kill","setgid","setuid","setpcap"],` +
+		`"gc":{"image":false}}}],"TLSConfig":{"EnableHTTP":true,"EnableRPC":true,` +
+		`"TLSMinVersion":"tls13","VerifyServerHostname":true,"RPCUpgradeMode":false}},` +
+		`"stats":{"serf":{"encrypted":"true"}}}` + "\n"
+	agentSelfPath := clientDiagnosticsRulesWriteFile(t, filepath.Join(bin, "nomad-agent-self.json"), agentSelfJSON, 0o600)
+	nodesPath := clientDiagnosticsRulesWriteFile(t, filepath.Join(bin, "nomad-nodes.json"), `[{"ID":"node-1","Name":"node-1","Status":"ready"}]`+"\n", 0o600)
+	quotedAgentSelf := clientDiagnosticsRulesShellQuote(agentSelfPath)
+	quotedNodes := clientDiagnosticsRulesShellQuote(nodesPath)
 	curlScript := fmt.Sprintf(`#!/bin/sh
 url=""
 for arg in "$@"
 do
   case "${arg}" in
-    https://*/v1/blobs/*)
+    https://*)
       url="${arg}"
       ;;
   esac
@@ -81,8 +106,37 @@ then
 fi
 if [ -n "${url}" ] && [ -n "${STUB_DIAGNOSTICS_BLOB_READY:-}" ]
 then
-  printf '{"vault_config":{"address":"https://vault.example:8200","auth_mount":"jwt","auth_role":"role","jwt_audience":"audience"}}\n200'
-  exit 0
+  case "${url}" in
+    https://*/v1/blobs/*)
+      printf '{"vault_config":{"address":"https://vault.example:8200","auth_mount":"jwt","auth_role":"role","jwt_audience":"audience"}}\n200'
+      exit 0
+      ;;
+  esac
+fi
+if [ -n "${url}" ] && [ -n "${STUB_DIAGNOSTICS_NOMAD_READY:-}" ]
+then
+  case "${url}" in
+    */v1/status/leader)
+      printf '"127.0.0.1:4647"'
+      exit 0
+      ;;
+    */v1/acl/token/self)
+      printf '{"AccessorID":"anonymous"}'
+      exit 0
+      ;;
+    */v1/acl/policy/anonymous)
+      printf '404'
+      exit 0
+      ;;
+    */v1/agent/self)
+      cat %s
+      exit 0
+      ;;
+    */v1/nodes)
+      cat %s
+      exit 0
+      ;;
+  esac
 fi
 %s "$@"
 stub_status=$?
@@ -106,7 +160,7 @@ do
   esac
 done
 exit "${stub_status}"
-`, stubCurl)
+`, quotedAgentSelf, quotedNodes, stubCurl)
 	if err := os.WriteFile(filepath.Join(bin, "curl"), []byte(curlScript), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -697,9 +751,11 @@ func TestDiagnosticsRulesRunBundleCollectsSignalsAndStaging(t *testing.T) {
 	if got := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "run/logs.txt")); got != "STUB-WORKLOAD-LOG\n" {
 		t.Errorf("run/logs.txt raw body %q", got)
 	}
+	httpStatusPattern := regexp.MustCompile(`^[0-9]{3}$`)
 	for _, rel := range []string{"run/status.http", "run/logs.http"} {
-		if _, err := os.Stat(filepath.Join(bundleDir, rel)); err != nil {
-			t.Errorf("%s was not written: %v", rel, err)
+		body := strings.TrimSpace(clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, rel)))
+		if body != "" && !httpStatusPattern.MatchString(body) {
+			t.Errorf("%s holds %q, want a three-digit HTTP status", rel, body)
 		}
 	}
 	stagingSummary := strings.Join([]string{
@@ -1597,4 +1653,311 @@ func TestDiagnosticsRulesFullHealthCheckUsesFullProfile(t *testing.T) {
 			t.Errorf("full health check skipped runtime-config verification:\n%s", body)
 		}
 	})
+}
+
+func (s clientDiagnosticsRulesStub) clientDiagnosticsRulesRunScriptPath(
+	t *testing.T,
+	scriptPath string,
+	args []string,
+	extra map[string]string,
+) clientScriptRun {
+	t.Helper()
+	if err := os.WriteFile(s.ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", append([]string{scriptPath}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = s.ws.env(s.clientDiagnosticsRulesEnv(extra))
+	output, err := cmd.CombinedOutput()
+	run := clientScriptRun{output: string(output)}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("run %s: %v", scriptPath, err)
+		}
+		run.exitCode = exitErr.ExitCode()
+	}
+	run.calls = readStubCurlCalls(t, s.ws.log)
+	return run
+}
+
+type clientDiagnosticsRulesTLSFixture struct {
+	url    string
+	caPath string
+	pin    string
+}
+
+func clientDiagnosticsRulesWritePEM(t *testing.T, path string, blockType string, der []byte, mode os.FileMode) {
+	t.Helper()
+	body := pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der})
+	if err := os.WriteFile(path, body, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newClientDiagnosticsRulesTLSFixture(t *testing.T) clientDiagnosticsRulesTLSFixture {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Diagnostics Rules CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	clientDiagnosticsRulesWritePEM(t, caPath, "CERTIFICATE", caDER, 0o600)
+	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "nomad.test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"nomad.test"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	serverDER, err := x509.CreateCertificate(rand.Reader, serverTemplate, caCert, &serverKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCert, err := x509.ParseCertificate(serverDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverKeyDER, err := x509.MarshalECPrivateKey(serverKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spki, err := x509.MarshalPKIXPublicKey(serverCert.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(spki)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: serverKeyDER})
+	tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsListener := tls.NewListener(listener, &tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		MinVersion:   tls.VersionTLS13,
+	})
+	nodeDetail := `{"Attributes":{"cpu.totalcompute":"4000"},` +
+		`"Drivers":{"docker":{"Healthy":true}},` +
+		`"NodeResources":{"Networks":[{"Mode":"host"}]}}`
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/node/node-1" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(nodeDetail))
+	})}
+	go func() {
+		_ = server.Serve(tlsListener)
+	}()
+	t.Cleanup(func() {
+		_ = server.Close()
+	})
+	addr := listener.Addr().(*net.TCPAddr)
+	return clientDiagnosticsRulesTLSFixture{
+		url:    fmt.Sprintf("https://127.0.0.1:%d", addr.Port),
+		caPath: caPath,
+		pin:    hex.EncodeToString(sum[:]),
+	}
+}
+
+func TestDiagnosticsRulesDefaultBringupDirIsRead(t *testing.T) {
+	t.Parallel()
+	stub := newDiagnosticsRulesStub(t)
+	root := t.TempDir()
+	scriptsLink := filepath.Join(root, "scripts")
+	if err := os.Symlink(repoPath("scripts"), scriptsLink); err != nil {
+		t.Fatal(err)
+	}
+	logsDir := filepath.Join(root, ".tmp", "bringup", "logs")
+	if err := os.MkdirAll(logsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	clientDiagnosticsRulesWriteFile(t, filepath.Join(logsDir, "es.log"), "DEFAULT-BRINGUP-LOG\n", 0o600)
+	args := []string{"--category", "policy", "--output-dir", filepath.Join(stub.ws.dir, "bundles")}
+	scriptPath := filepath.Join(scriptsLink, "70_diagnostics.sh")
+	run := stub.clientDiagnosticsRulesRunScriptPath(t, scriptPath, args, nil)
+	if run.exitCode != 0 {
+		t.Fatalf("70_diagnostics exit %d, want 0:\n%s", run.exitCode, run.output)
+	}
+	bundleDir := clientDiagnosticsRulesOutputValue(t, run.output, "bundle_dir")
+	bundle := clientDiagnosticsRulesReadBundle(t, bundleDir)
+	want := []clientDiagnosticsRulesExpectedComponent{
+		{"log:es", "collected", "optional", "logs/es.log"},
+	}
+	clientDiagnosticsRulesWantComponents(t, bundleDir, bundle, want)
+	body := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "logs/es.log"))
+	if body != "DEFAULT-BRINGUP-LOG\n" {
+		t.Errorf("copied default bring-up log %q", body)
+	}
+}
+
+func TestDiagnosticsRulesSubstrateBundleCanBeComplete(t *testing.T) {
+	t.Parallel()
+	fixture := newClientDiagnosticsRulesTLSFixture(t)
+	stub := newDiagnosticsRulesStub(t)
+	bringupDir := clientDiagnosticsRulesCopyLogs(t, stub.ws)
+	stagingRoot := filepath.Join(stub.ws.dir, "stage")
+	resultsRoot := filepath.Join(stub.ws.dir, "results")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(resultsRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := clientDiagnosticsRulesWriteFile(t, filepath.Join(stub.ws.dir, "nomad-token"), "11111111-1111-1111-1111-111111111111\n", 0o600)
+	socketDir, err := os.MkdirTemp("", "esdiag-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(socketDir)
+	})
+	socketPath := filepath.Join(socketDir, "agent.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = listener.Close()
+	})
+	configPath := clientDiagnosticsRulesWriteJSON(t, filepath.Join(stub.ws.dir, "es-substrate.json"), map[string]any{
+		"nomad": map[string]any{
+			"base_url":           fixture.url,
+			"server_name":        "nomad.test",
+			"root_ca_file":       fixture.caPath,
+			"server_spki_sha256": fixture.pin,
+			"datacenter":         "dc1",
+			"token_file":         tokenFile,
+		},
+		"execution": map[string]any{
+			"staging_root_dir":               stagingRoot,
+			"results_root_dir":               resultsRoot,
+			"base_image":                     "example.invalid/es:test",
+			"runtime_support_binary":         "/bin/true",
+			"spire_workload_api_socket_path": socketPath,
+		},
+		"runtime_config": map[string]any{
+			"workload_zone_vault_config_ref": map[string]any{
+				"digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			},
+		},
+	})
+	extra := map[string]string{
+		"BRINGUP_DIR":                  bringupDir,
+		"ARS_URL":                      fixture.url,
+		"EGS_URL":                      fixture.url,
+		"AGS_URL":                      fixture.url,
+		"ES_URL":                       fixture.url,
+		"ES_CONFIG":                    configPath,
+		"NOMAD_ADDR":                   fixture.url,
+		"NOMAD_CACERT":                 fixture.caPath,
+		"NOMAD_TOKEN_FILE":             tokenFile,
+		"STUB_DIAGNOSTICS_BLOB_READY":  "1",
+		"STUB_DIAGNOSTICS_NOMAD_READY": "1",
+	}
+	args := []string{"--category", "substrate", "--output-dir", filepath.Join(stub.ws.dir, "bundles")}
+	_, bundleDir, bundle := stub.clientDiagnosticsRulesCollect(t, args, extra)
+	want := []clientDiagnosticsRulesExpectedComponent{
+		{"check:full-health", "collected", "critical", "checks/full-health-check.txt"},
+		{"check:es-submit-config", "collected", "critical", "checks/es-submit-config.txt"},
+		{"check:nomad-readiness", "collected", "critical", "checks/nomad-readiness.txt"},
+		{"check:docker-info", "collected", "critical", "checks/docker-info.txt"},
+		{"log:nomad", "collected", "optional", "logs/nomad.log"},
+		{"log:es", "collected", "optional", "logs/es.log"},
+	}
+	clientDiagnosticsRulesWantComponents(t, bundleDir, bundle, want)
+	if bundle.BundleStatus != "complete" {
+		t.Errorf("bundle status %q, want complete", bundle.BundleStatus)
+	}
+	fullHealth := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "checks/full-health-check.txt"))
+	for _, text := range []string{"workload-zone vault blob:", "submit-ready: true"} {
+		if !strings.Contains(fullHealth, text) {
+			t.Errorf("full health output lacks %q:\n%s", text, fullHealth)
+		}
+	}
+	nomadReadiness := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "checks/nomad-readiness.txt"))
+	for _, text := range []string{"mode=non-dev", "schedulable_nodes=1"} {
+		if !strings.Contains(nomadReadiness, text) {
+			t.Errorf("nomad readiness output lacks %q:\n%s", text, nomadReadiness)
+		}
+	}
+	submitConfig := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "checks/es-submit-config.txt"))
+	if !strings.Contains(submitConfig, "ready=true") {
+		t.Errorf("submit config output lacks ready=true:\n%s", submitConfig)
+	}
+}
+
+func TestDiagnosticsRulesRunBundleReportsTemporaryFileFailure(t *testing.T) {
+	t.Parallel()
+	stub := newDiagnosticsRulesStub(t)
+	runID := "run-0123456789abcdef"
+	missingTMP := filepath.Join(stub.ws.dir, "missing-tmp")
+	extra := map[string]string{
+		"TMPDIR":      missingTMP,
+		"BRINGUP_DIR": filepath.Join(stub.ws.dir, "bringup"),
+	}
+	args := []string{"--run-id", runID, "--output-dir", filepath.Join(stub.ws.dir, "bundles")}
+	run, bundleDir, bundle := stub.clientDiagnosticsRulesCollect(t, args, extra)
+	if len(run.calls) != 0 {
+		t.Errorf("made requests %v before the status mktemp failure", stubCallPaths(run.calls))
+	}
+	message := "client_run_request: cannot create a temporary file in " + missingTMP
+	if strings.Count(run.output, message) != 2 {
+		t.Errorf("output lacks two mktemp refusals %q:\n%s", message, run.output)
+	}
+	want := []clientDiagnosticsRulesExpectedComponent{
+		{"run:status", "failed", "critical", "run/status.stderr"},
+		{"run:logs", "failed", "critical", "run/logs.stderr"},
+		{"run:staging", "skipped", "optional", "run/staging-summary.txt"},
+		{"log:es", "skipped", "optional", "logs/es.log.missing"},
+		{"log:nomad", "skipped", "optional", "logs/nomad.log.missing"},
+	}
+	clientDiagnosticsRulesWantComponents(t, bundleDir, bundle, want)
+	if bundle.BundleStatus != "partial" {
+		t.Errorf("bundle status %q, want partial", bundle.BundleStatus)
+	}
+	for _, rel := range []string{"run/status.stderr", "run/logs.stderr"} {
+		body := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, rel))
+		if !strings.Contains(body, "curl_exit=7") {
+			t.Errorf("%s lacks curl_exit=7:\n%s", rel, body)
+		}
+	}
+	for _, rel := range []string{"run/status.http", "run/logs.http"} {
+		if _, err := os.Stat(filepath.Join(bundleDir, rel)); !os.IsNotExist(err) {
+			t.Errorf("%s exists after mktemp failure, err %v", rel, err)
+		}
+	}
+	if _, err := os.Stat(missingTMP); !os.IsNotExist(err) {
+		t.Errorf("missing TMPDIR %s was created, err %v", missingTMP, err)
+	}
 }
