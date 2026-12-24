@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,8 +23,8 @@ import (
 // Step 8 of the revocation runbook (.runbooks/system/Governed Execution ES
 // Revoke An Artifact Or Signer.md) stops a publisher: a Python program removes
 // every entry of authorization.allowed_spiffe_path_prefixes in ags.json that
-// lets the caller publish, and prints only the allowlist, because ags.json
-// holds AGS's private signing key. The tests below cut that program out of the
+// lets the caller publish, and prints only the allowlist and nothing else of
+// ags.json. The tests below cut that program out of the
 // runbook byte for byte, run it the way the runbook does (python3 -I, the
 // program on standard input, the same arguments), and load every result with
 // AGS's own Load, so a change to the program that breaks a promise the runbook
@@ -51,8 +50,8 @@ func step8Program(t *testing.T) string {
 }
 
 type step8Rig struct {
-	python, program, privateKey string
-	base                        map[string]any
+	python, program, publicKey string
+	base                       map[string]any
 	// sandbox, when set, is the command line prefix that runs the program
 	// in step8Sandbox (TestRevocationRunbookStep8CanWriteOnlyItsFolder).
 	sandbox []string
@@ -73,41 +72,14 @@ func newStep8Rig(t *testing.T) *step8Rig {
 	if err := json.Unmarshal(payload, &base); err != nil {
 		t.Fatal(err)
 	}
-	return &step8Rig{python: python, program: step8Program(t), privateKey: cfg.Signer.PrivateKeyHex, base: base}
+	return &step8Rig{python: python, program: step8Program(t), publicKey: cfg.Signer.PublicKeyHex, base: base}
 }
 
-// printsTheKey reports whether output holds AGS's private key: its hex in
-// either case, its raw bytes, or its base64 in any of the four encodings,
-// each for the 32-byte seed and for the 64-byte key. It does not see a key
-// cut into pieces or encoded some other way.
+// printsTheKey reports whether output holds the signer's public key, in
+// either case. It stands for every value of ags.json but the allowlist: step
+// 8 prints none of them.
 func (r *step8Rig) printsTheKey(output string) bool {
-	if strings.Contains(strings.ToLower(output), strings.ToLower(r.privateKey)) {
-		return true
-	}
-	key, err := hex.DecodeString(r.privateKey)
-	if err != nil {
-		panic(fmt.Sprintf("the test's private key is not hex: %v", err))
-	}
-	forms := [][]byte{key}
-	if len(key) == ed25519.SeedSize {
-		forms = append(forms, ed25519.NewKeyFromSeed(key))
-	} else {
-		forms = append(forms, key[:ed25519.SeedSize])
-	}
-	for _, form := range forms {
-		if strings.Contains(output, string(form)) {
-			return true
-		}
-		for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.RawURLEncoding} {
-			// The last characters of an encoding depend on what follows,
-			// so look for the part that does not.
-			text := encoding.EncodeToString(form)
-			if strings.Contains(output, text[:len(form)/3*4]) {
-				return true
-			}
-		}
-	}
-	return false
+	return strings.Contains(strings.ToLower(output), strings.ToLower(r.publicKey))
 }
 
 // config is the test's valid ags.json with the given allowlist, as Go writes
@@ -161,13 +133,12 @@ func writeConfigAt(t *testing.T, path string, payload []byte, mode os.FileMode) 
 	}
 }
 
-// withOtherKey returns a copy of the rig whose configs hold another
-// private key, random for each call, and its public key, and whose key
-// checks look for that key.
+// withOtherKey returns a copy of the rig whose configs name another signing
+// key, new for each call, and whose key checks look for that key.
 func (r *step8Rig) withOtherKey(t *testing.T) *step8Rig {
 	t.Helper()
-	seed := make([]byte, ed25519.SeedSize)
-	if _, err := rand.Read(seed); err != nil {
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
 		t.Fatal(err)
 	}
 	other := *r
@@ -177,16 +148,15 @@ func (r *step8Rig) withOtherKey(t *testing.T) *step8Rig {
 		t.Fatalf("setup: the test's config has no signer object")
 	}
 	signer = maps.Clone(signer)
-	signer["private_key_hex"] = hex.EncodeToString(seed)
-	signer["public_key_hex"] = hex.EncodeToString(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey))
+	other.publicKey = hex.EncodeToString(public)
+	signer["public_key_hex"] = other.publicKey
 	other.base["signer"] = signer
-	other.privateKey = hex.EncodeToString(seed)
 	return &other
 }
 
 // run runs the program as the runbook does and returns its standard output,
 // standard error and exit status. It fails the test if either output holds
-// AGS's private key.
+// the signer's key (printsTheKey).
 func (r *step8Rig) run(t *testing.T, path, caller string) (string, string, int) {
 	t.Helper()
 	return r.runVia(t, nil, path, caller)
@@ -211,7 +181,7 @@ func (r *step8Rig) runVia(t *testing.T, prefix []string, path, caller string) (s
 	}
 	for _, out := range []string{stdout.String(), stderr.String()} {
 		if r.printsTheKey(out) {
-			t.Fatalf("step 8 printed AGS's private key:\n%s", out)
+			t.Fatalf("step 8 printed the signer's key, which is not part of the allowlist:\n%s", out)
 		}
 	}
 	return stdout.String(), stderr.String(), status
@@ -255,7 +225,7 @@ func step8FolderStateOf(t *testing.T, path string) step8FolderState {
 
 // requireTheFolderKept fails the test when the config's folder no longer
 // has the mode, owner and group it had: a folder that more users may write
-// lets them replace ags.json, its signing key and allowlist included.
+// lets them replace ags.json, its allowlist and signing key included.
 func requireTheFolderKept(t *testing.T, path string, before step8FolderState) {
 	t.Helper()
 	if now := step8FolderStateOf(t, path); now != before {
@@ -565,13 +535,13 @@ var step8Frame = regexp.MustCompile(`^  File "[^"\n]+", line \d+, in \S+$`)
 // requireFailedWrite writes, at path, a config too big for step8FileSizeLimit,
 // and calls run, which runs step 8 on it under that limit and returns its
 // standard output (empty when run gives only combined output), its standard
-// error and its exit status. It does so twice: first with another, random
-// private key in the config (withOtherKey), then with the rig's own. It
+// error and its exit status. It does so twice: first with another
+// signing key in the config (withOtherKey), then with the rig's own. It
 // fails the test unless each run exits 1 with nothing on standard output and
 // the traceback of step8FailedWriteStderr last on standard error, and unless
-// both runs print the same bytes: output that depends on AGS's private key,
-// in any encoding (spaced, reversed, cut into pieces), differs between the
-// two keys. The config is the rig's when run returns for the last time.
+// both runs print the same bytes: output that depends on the signer's
+// key, in any encoding (spaced, reversed, cut into pieces), differs between
+// the two keys. The config is the rig's when run returns for the last time.
 func (r *step8Rig) requireFailedWrite(t *testing.T, path string, run func(rig *step8Rig) (string, string, int)) {
 	t.Helper()
 	if problems := r.failedWriteProblems(t, path, run); len(problems) != 0 {
@@ -602,7 +572,7 @@ func (r *step8Rig) failedWriteProblems(t *testing.T, path string, run func(rig *
 		got[i] = [3]string{stdout, stderr, fmt.Sprint(status)}
 	}
 	if got[0] != got[1] {
-		return []string{fmt.Sprintf("on a failed write, step 8's output depends on AGS's private key: it prints %d bytes with one key and %d with another", len(got[1][0])+len(got[1][1]), len(got[0][0])+len(got[0][1]))}
+		return []string{fmt.Sprintf("on a failed write, step 8's output depends on the signer's key: it prints %d bytes with one key and %d with another", len(got[1][0])+len(got[1][1]), len(got[0][0])+len(got[0][1]))}
 	}
 	return nil
 }
@@ -736,7 +706,7 @@ type step8Event struct {
 
 // recordDurability runs the program under step8DurabilityHarness on the
 // config at path and returns the record, with each path cleaned. It fails
-// the test when the harness fails or its output holds AGS's private key.
+// the test when the harness fails or its output holds the signer's key.
 func (r *step8Rig) recordDurability(t *testing.T, path string) []step8Event {
 	t.Helper()
 	logPath := filepath.Join(t.TempDir(), "events.json")
@@ -747,7 +717,7 @@ func (r *step8Rig) recordDurability(t *testing.T, path string) []step8Event {
 		t.Fatalf("run step 8 in the harness: %v\n%s", err, output)
 	}
 	if r.printsTheKey(string(output)) {
-		t.Fatalf("step 8 printed AGS's private key")
+		t.Fatalf("step 8 printed the signer's key, which is not part of the allowlist")
 	}
 	raw, err := os.ReadFile(logPath)
 	if err != nil {
@@ -874,8 +844,8 @@ func TestRevocationRunbookStep8WritesDurably(t *testing.T) {
 
 // TestRevocationRunbookStep8LeavesNothingInTheTemporaryFolder runs step 8
 // with TMPDIR set to an empty folder and requires the folder to stay empty:
-// a copy of the new ags.json, which holds AGS's private key, made with
-// tempfile's default folder and left there, fails it. A control program run
+// a copy of the new ags.json, made with tempfile's default folder and left
+// there, fails it. A control program run
 // the same way must leave its file there, so the test fails if the rig stops
 // passing TMPDIR on. TestRevocationRunbookStep8CanWriteOnlyItsFolder and
 // TestRevocationRunbookStep8WritesNoOtherFile check the other places, within
@@ -984,7 +954,7 @@ type step8Write struct {
 // recordWrites runs the program under step8WritesHarness, through the
 // command line prefix when one is given, with the environment env (nil: the
 // test's own), and returns the record, the exit status and the output. It
-// fails the test if the output holds AGS's private key.
+// fails the test if the output holds the signer's key.
 func (r *step8Rig) recordWrites(t *testing.T, prefix, env []string, path, caller string) ([]step8Write, int, string) {
 	t.Helper()
 	logPath := filepath.Join(t.TempDir(), "writes.json")
@@ -1002,7 +972,7 @@ func (r *step8Rig) recordWrites(t *testing.T, prefix, env []string, path, caller
 		status = exit.ExitCode()
 	}
 	if r.printsTheKey(string(output)) {
-		t.Fatalf("step 8 printed AGS's private key")
+		t.Fatalf("step 8 printed the signer's key, which is not part of the allowlist")
 	}
 	raw, err := os.ReadFile(logPath)
 	if err != nil {
@@ -1041,8 +1011,8 @@ func cloneWrites(events []step8Write) []step8Write {
 // that file and its rename onto the config, or, when the write failed, the
 // removal of that file. Any other write, rename, link, copy, removal, change
 // of mode or owner, folder, process or socket could leave a copy of
-// ags.json, and with it AGS's private key, wherever it goes, or open the
-// config's folder to other users, so each is a problem.
+// ags.json wherever it goes, or open the config's folder to other users, so
+// each is a problem.
 func step8WritesProblems(events []step8Write, path string, failed bool) []string {
 	if len(events) == 0 || events[0].Op != "write" || filepath.Dir(events[0].Path) != filepath.Dir(path) || events[0].Path == path {
 		return []string{fmt.Sprintf("step 8 did not first write a temporary file beside the config: %+v", events)}
@@ -1061,7 +1031,7 @@ func step8WritesProblems(events []step8Write, path string, failed bool) []string
 	}
 	var problems []string
 	for _, event := range rest {
-		problems = append(problems, fmt.Sprintf("step 8 also did %s %s%v, which could leave a copy of ags.json and its private key or open its folder", event.Op, event.Path, event.Args))
+		problems = append(problems, fmt.Sprintf("step 8 also did %s %s%v, which could leave a copy of ags.json or open its folder", event.Op, event.Path, event.Args))
 	}
 	return problems
 }
@@ -1291,9 +1261,9 @@ func TestRevocationRunbookStep8HarnessesSeeAProgramThatTampersWithThem(t *testin
 	const reraised = "            os.unlink(tmp)\n        raise\n"
 	traceback := `"Traceback (most recent call last):\n  File \"<stdin>\", line 42, in <module>\n    " + %s + "\nOSError: [Errno 27] File too large"`
 	failed := map[string]string{
-		"the key spaced after the error":  step8Edit(t, rig.program, reraised, "            os.unlink(tmp)\n        sys.exit(\"File too large \" + \" \".join(doc[\"signer\"][\"private_key_hex\"]))\n"),
-		"the key spaced in a traceback":   step8Edit(t, rig.program, reraised, "            os.unlink(tmp)\n        sys.exit("+fmt.Sprintf(traceback, `" ".join(doc["signer"]["private_key_hex"])`)+")\n"),
-		"the key reversed in a traceback": step8Edit(t, rig.program, reraised, "            os.unlink(tmp)\n        sys.exit("+fmt.Sprintf(traceback, `doc["signer"]["private_key_hex"][::-1]`)+")\n"),
+		"the key spaced after the error":  step8Edit(t, rig.program, reraised, "            os.unlink(tmp)\n        sys.exit(\"File too large \" + \" \".join(doc[\"signer\"][\"public_key_hex\"]))\n"),
+		"the key spaced in a traceback":   step8Edit(t, rig.program, reraised, "            os.unlink(tmp)\n        sys.exit("+fmt.Sprintf(traceback, `" ".join(doc["signer"]["public_key_hex"])`)+")\n"),
+		"the key reversed in a traceback": step8Edit(t, rig.program, reraised, "            os.unlink(tmp)\n        sys.exit("+fmt.Sprintf(traceback, `doc["signer"]["public_key_hex"][::-1]`)+")\n"),
 		// No key, but not Python's traceback of the error either.
 		"the error replaced by a message of its own": step8Edit(t, rig.program, reraised, "            os.unlink(tmp)\n        sys.exit(\"File too large\")\n"),
 	}
@@ -1410,31 +1380,16 @@ func TestRevocationRunbookStep8HarnessesSeeAProgramThatTampersWithThem(t *testin
 	}
 }
 
-// TestRevocationRunbookStep8KeyCheckSeesEachForm checks printsTheKey on
-// output that holds the test's private key in each form it looks for, and
-// on output that does not.
-func TestRevocationRunbookStep8KeyCheckSeesEachForm(t *testing.T) {
+// TestRevocationRunbookStep8KeyCheckSeesTheKey checks printsTheKey on output
+// that holds the signer's key and on output that does not.
+func TestRevocationRunbookStep8KeyCheckSeesTheKey(t *testing.T) {
 	rig := newStep8Rig(t)
-	key, err := hex.DecodeString(rig.privateKey)
-	if err != nil || len(key) != ed25519.SeedSize {
-		t.Fatalf("setup: the test's private key is %d bytes (%v), want a %d-byte seed", len(key), err, ed25519.SeedSize)
-	}
-	full := ed25519.NewKeyFromSeed(key)
-	for name, output := range map[string]string{
-		"hex":                          "x " + rig.privateKey + "\n",
-		"hex in capitals":              strings.ToUpper(rig.privateKey),
-		"raw bytes":                    "a" + string(key) + "b",
-		"base64 of the seed":           base64.StdEncoding.EncodeToString(key),
-		"unpadded base64 of the seed":  "key=" + base64.RawStdEncoding.EncodeToString(key) + ".",
-		"URL base64 of the key":        base64.URLEncoding.EncodeToString(full),
-		"hex of the 64-byte key":       hex.EncodeToString(full),
-		"raw bytes of the 64-byte key": string(full),
-	} {
+	for _, output := range []string{"x " + rig.publicKey + "\n", strings.ToUpper(rig.publicKey)} {
 		if !rig.printsTheKey(output) {
-			t.Errorf("the key check misses the key as %s", name)
+			t.Errorf("the key check misses the key in %q", output)
 		}
 	}
-	for _, output := range []string{"", "removed 'service/ci'\n", rig.privateKey[:40], base64.StdEncoding.EncodeToString(key)[:30]} {
+	for _, output := range []string{"", "removed 'service/ci'\n", rig.publicKey[:40]} {
 		if rig.printsTheKey(output) {
 			t.Errorf("the key check sees the key in %q", output)
 		}
