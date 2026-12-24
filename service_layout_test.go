@@ -518,14 +518,14 @@ func TestServiceLayoutRefusals(t *testing.T) {
 
 func TestLayoutGoFileVisible(t *testing.T) {
 	for file, want := range map[string]bool{
-		"es/admission/service.go":                   true,
-		"es/admission/service_test.go":              true,
-		"es/admission/testdata/fixture.go":          false,
-		"es/_x/a.go":                                false,
-		"es/.x/a.go":                                false,
-		"es/admission/_scratch.go":                  false,
-		"es/admission/README.md":                    false,
-		".examples/runtime_identity_reference/a.go": false,
+		"es/admission/service.go":          true,
+		"es/admission/service_test.go":     true,
+		"es/admission/testdata/fixture.go": false,
+		"es/_x/a.go":                       false,
+		"es/.x/a.go":                       false,
+		"es/admission/_scratch.go":         false,
+		"es/admission/README.md":           false,
+		".examples/execution_loop/a.go":    false,
 	} {
 		if got := layoutGoFileVisible(file); got != want {
 			t.Errorf("layoutGoFileVisible(%q) = %v, want %v", file, got, want)

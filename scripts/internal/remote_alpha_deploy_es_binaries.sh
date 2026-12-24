@@ -969,6 +969,7 @@ def create_backup(summary):
         "pre_apply_es_binary_copy": os.fspath(backup_dir / "es.pre-apply"),
         "pre_apply_runtime_support_copy": os.fspath(backup_dir / "es-runtime-support.pre-apply"),
         "rollback_notes": [
+            "If drop-retired-settings ran before this deployment, first put its es.json back: sudo scripts/remote_alpha_upgrade_es.sh restore --backup-dir <the folder it printed>. The old ES does not start without those settings.",
             f"Install {backup_dir / 'es.pre-apply'} back to {BINARY_PATH} as root:root mode 0755.",
             f"Install {backup_dir / 'es-runtime-support.pre-apply'} back to {RUNTIME_SUPPORT_PATH} as root:root mode 0755.",
             f"Restart {SERVICE_NAME if SERVICE_NAME.endswith('.service') else SERVICE_NAME + '.service'} once after restoring the old binaries.",

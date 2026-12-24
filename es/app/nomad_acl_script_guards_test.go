@@ -270,10 +270,10 @@ func TestNomadShellHelpersTrustOnlyNomadsCA(t *testing.T) {
 // any one of the scopes it is given, each on its own.
 func TestNomadACLDirPlacementRefusesEveryScope(t *testing.T) {
 	repo := executionPlatformRepoRoot(t)
-	scopes := []string{"/srv/proof", "/srv/staging", "/srv/results", "/run/spire/sockets"}
+	scopes := []string{"/srv/proof", "/srv/staging", "/srv/results"}
 	check := func(aclDir string) (string, error) {
 		command := exec.Command("bash", "-c", `source "$1"; shift; nomad_acl_validate_dir_placement "$@"`, "bash",
-			filepath.Join(repo, "scripts", "internal", "nomad_acl.sh"), aclDir, scopes[0], scopes[1], scopes[2], scopes[3])
+			filepath.Join(repo, "scripts", "internal", "nomad_acl.sh"), aclDir, scopes[0], scopes[1], scopes[2])
 		command.Env = []string{"PATH=" + os.Getenv("PATH")}
 		output, err := command.CombinedOutput()
 		return string(output), err
@@ -283,7 +283,7 @@ func TestNomadACLDirPlacementRefusesEveryScope(t *testing.T) {
 	}
 	for _, scope := range scopes {
 		for _, aclDir := range []string{scope, scope + "/nomad-acl", filepath.Dir(scope)} {
-			if output, err := check(aclDir); err == nil || !strings.Contains(output, "outside the proof, staging, results and SPIRE socket directories") {
+			if output, err := check(aclDir); err == nil || !strings.Contains(output, "outside the proof, staging and results directories") {
 				t.Fatalf("token directory %s overlapping scope %s accepted: %v output=%s", aclDir, scope, err, output)
 			}
 		}

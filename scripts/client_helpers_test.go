@@ -143,10 +143,9 @@ func wantOutput(t *testing.T, run clientScriptRun, want ...string) {
 // stand-in curl and checks what it asked and said.
 func runClientHelpers(t *testing.T, bash string) {
 	healthEnv := map[string]string{
-		"BRINGUP_PROFILE":       "prepare-only",
-		"VERIFY_RUNTIME_CONFIG": "0",
-		"ARS_URL":               "https://ars.stub.test:8443",
-		"EGS_URL":               "https://egs.stub.test:8446",
+		"BRINGUP_PROFILE": "prepare-only",
+		"ARS_URL":         "https://ars.stub.test:8443",
+		"EGS_URL":         "https://egs.stub.test:8446",
 	}
 	t.Run("10_health_check", func(t *testing.T) {
 		ws := newClientStubWorkspace(t)
@@ -169,7 +168,7 @@ func runClientHelpers(t *testing.T, bash string) {
 		if run.exitCode == 0 || len(run.calls) != 0 {
 			t.Fatalf("exit code %d after requests %v, want a refusal before any request:\n%s", run.exitCode, stubCallPaths(run.calls), run.output)
 		}
-		wantOutput(t, run, "service health verification requires CALLER_CERT/CALLER_KEY or ARS_READ_CERT/ARS_READ_KEY")
+		wantOutput(t, run, "service health verification requires CALLER_CERT and CALLER_KEY")
 	})
 	t.Run("20_publish", func(t *testing.T) {
 		ws := newClientStubWorkspace(t)
@@ -232,53 +231,32 @@ func runClientHelpers(t *testing.T, bash string) {
 			t.Errorf("printed %d request lines, want 3:\n%s", got, run.output)
 		}
 	})
-	t.Run("bringup_credential_fallbacks", func(t *testing.T) {
+	t.Run("bringup_health_check_credentials", func(t *testing.T) {
 		ws := newClientStubWorkspace(t)
-		caller := filepath.Join(ws.dir, "caller-cert.pem") + "\n" + filepath.Join(ws.dir, "caller-key.pem")
-		ars := filepath.Join(ws.dir, "ars-cert.pem") + "\n" + filepath.Join(ws.dir, "ars-key.pem")
-		for _, name := range []string{"ars-cert.pem", "ars-key.pem"} {
-			if err := os.WriteFile(filepath.Join(ws.dir, name), []byte("stand-in\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		arsEnv := map[string]string{"ARS_READ_CERT": filepath.Join(ws.dir, "ars-cert.pem"), "ARS_READ_KEY": filepath.Join(ws.dir, "ars-key.pem")}
-		noCaller := map[string]string{"CALLER_CERT": "", "CALLER_KEY": ""}
-		retiredOnly := map[string]string{"CALLER_CERT": "", "CALLER_KEY": "", "OPERATOR_CERT": filepath.Join(ws.dir, "caller-cert.pem"), "OPERATOR_KEY": filepath.Join(ws.dir, "caller-key.pem")}
-		both := map[string]string{}
-		for name, value := range arsEnv {
-			both[name] = value
-		}
-		arsOnly := map[string]string{"CALLER_CERT": "", "CALLER_KEY": ""}
-		for name, value := range arsEnv {
-			arsOnly[name] = value
-		}
+		cert, key := filepath.Join(ws.dir, "caller-cert.pem"), filepath.Join(ws.dir, "caller-key.pem")
+		const refusal = "service health verification requires CALLER_CERT and CALLER_KEY"
 		for _, tc := range []struct {
-			function string
-			env      map[string]string
-			want     string
-			refusal  string
+			name    string
+			env     map[string]string
+			want    string
+			refusal string
 		}{
-			// Health checks prefer the caller's pair; ARS blob reads prefer the ARS read pair.
-			{"resolve_health_check_credentials", nil, caller, ""},
-			{"resolve_health_check_credentials", both, caller, ""},
-			{"resolve_health_check_credentials", arsOnly, ars, ""},
-			{"resolve_health_check_credentials", noCaller, "", "service health verification requires CALLER_CERT/CALLER_KEY or ARS_READ_CERT/ARS_READ_KEY"},
-			{"resolve_health_check_credentials", retiredOnly, "", "service health verification requires CALLER_CERT/CALLER_KEY or ARS_READ_CERT/ARS_READ_KEY"},
-			{"resolve_ars_read_credentials", nil, caller, ""},
-			{"resolve_ars_read_credentials", both, ars, ""},
-			{"resolve_ars_read_credentials", noCaller, "", "ARS blob readiness verification requires ARS_READ_CERT/ARS_READ_KEY or CALLER_CERT/CALLER_KEY"},
-			{"resolve_ars_read_credentials", retiredOnly, "", "ARS blob readiness verification requires ARS_READ_CERT/ARS_READ_KEY or CALLER_CERT/CALLER_KEY"},
+			{"the caller's pair", nil, cert + "\n" + key, ""},
+			{"no certificate", map[string]string{"CALLER_CERT": ""}, "", refusal},
+			{"no key", map[string]string{"CALLER_KEY": ""}, "", refusal},
+			{"only the retired names", map[string]string{"CALLER_CERT": "", "CALLER_KEY": "", "OPERATOR_CERT": cert, "OPERATOR_KEY": key}, "", refusal},
+			{"only another pair", map[string]string{"CALLER_CERT": "", "CALLER_KEY": "", "ARS_READ_CERT": cert, "ARS_READ_KEY": key}, "", refusal},
 		} {
-			cmd := exec.Command(bash, "-c", `source scripts/internal/bringup.sh && "$1"`, "bringup-test", tc.function)
+			cmd := exec.Command(bash, "-c", "source scripts/internal/bringup.sh && resolve_health_check_credentials")
 			cmd.Dir = executionSubstrateRepoRoot
 			cmd.Env = ws.env(tc.env)
 			output, err := cmd.CombinedOutput()
 			got := strings.TrimSpace(string(output))
 			if tc.refusal == "" && (err != nil || got != tc.want) {
-				t.Errorf("%s with %v: %q (err %v), want %q", tc.function, tc.env, got, err, tc.want)
+				t.Errorf("%s: %q (err %v), want %q", tc.name, got, err, tc.want)
 			}
 			if tc.refusal != "" && (err == nil || !strings.Contains(got, tc.refusal)) {
-				t.Errorf("%s with %v: %q (err %v), want the refusal %q", tc.function, tc.env, got, err, tc.refusal)
+				t.Errorf("%s: %q (err %v), want the refusal %q", tc.name, got, err, tc.refusal)
 			}
 		}
 	})

@@ -74,8 +74,6 @@ func TestPrepareAndSubmitRejectAmbiguousEntrypoint(t *testing.T) {
 						writeJSONResponse(t, w, http.StatusOK, artifact.discovery)
 					case "/v1/blobs/" + artifact.discovery.Evidence.Digest + ":json":
 						writeJSONResponse(t, w, http.StatusOK, artifact.evidence)
-					case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-						_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
 					case "/v1/blobs/" + artifact.discovery.Payload.Digest + ":bytes":
 						_, _ = w.Write(payload)
 					default:
@@ -106,9 +104,8 @@ func TestPrepareAndSubmitRejectAmbiguousEntrypoint(t *testing.T) {
 				assertDirectoryEmpty(t, resultsRoot)
 				assertExactCallCount(t, arsCalls, "/v1/artifacts/"+artifact.discovery.Artifact.ArtifactDigest+"/discovery", 1)
 				assertExactCallCount(t, arsCalls, "/v1/blobs/"+artifact.discovery.Evidence.Digest+":json", 1)
-				assertExactCallCount(t, arsCalls, "/v1/blobs/"+testWorkloadZoneVaultConfigDigest+":json", 1)
 				assertExactCallCount(t, arsCalls, "/v1/blobs/"+artifact.discovery.Payload.Digest+":bytes", 1)
-				if len(arsCalls) != 4 {
+				if len(arsCalls) != 3 {
 					t.Fatalf("unexpected admission reads: %v", arsCalls)
 				}
 			})

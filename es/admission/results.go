@@ -23,7 +23,16 @@ import (
 const (
 	resultBundleMediaType = "application/gzip"
 	resultBundleFileName  = "result.tar.gz"
+
+	// The most a run's result may hold for ES to retain it (contracts.md
+	// section 9): bytes of the tar archive before compression, files and
+	// folders together, and folder levels below the result folder.
+	maximumResultArchiveBytes = 64 << 20
+	maximumResultEntries      = 10_000
+	maximumResultFolderLevels = 128
 )
+
+var errResultTooLarge = errors.New("execution result is over a result limit")
 
 func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBundle, *Error) {
 	locator, err := resolveExecutionLocator(runID)
@@ -81,6 +90,9 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 
 	if retained, retainErr := s.retainTerminalResult(locator, submitter); retainErr != nil {
 		log.Printf("es result retention failed run_id=%s", locator.RunID)
+		if errors.Is(retainErr, errResultTooLarge) {
+			return ExecutionResultBundle{}, resultTooLargeError()
+		}
 		return ExecutionResultBundle{}, resultUnavailableError("execution result bundle is not available")
 	} else if !retained {
 		return ExecutionResultBundle{}, &Error{
@@ -189,6 +201,16 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 		resultSourceIdentity.GID != targetOwner.GID {
 		return false, fmt.Errorf("retained result source directory has an invalid identity")
 	}
+	// Measure the whole result before anything is created in the results
+	// root, so a result over a limit leaves nothing there. The bundle written
+	// below is held to the same limits.
+	hasFiles, err := writeResultArchive(io.Discard, resultSourceFD, stageTree.rootIdentity.Device, &targetOwner)
+	if err != nil {
+		return false, err
+	}
+	if !hasFiles {
+		return false, nil
+	}
 	resultDirectory, _, err := openOrCreateRetainedResultDirectory(roots, locator.RunID, targetOwner)
 	if err != nil {
 		return false, err
@@ -201,7 +223,7 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 	}
 	defer tempFile.Close()
 	emitted := newRetainedResultEmissionWriter(tempFile)
-	hasFiles, err := writeResultBundleFromDescriptor(emitted, resultSourceFD, stageTree.rootIdentity.Device, &targetOwner)
+	hasFiles, err = writeResultBundleFromDescriptor(emitted, resultSourceFD, stageTree.rootIdentity.Device, &targetOwner)
 	if err != nil {
 		return false, err
 	}
@@ -1026,14 +1048,8 @@ func writeResultBundle(writer io.Writer, root string) error {
 func writeResultBundleFromDescriptor(writer io.Writer, rootFD int, rootDevice uint64, expectedOwner *executionPlatformStateOwner) (bool, error) {
 	gzipWriter := gzip.NewWriter(writer)
 	gzipWriter.Header.ModTime = time.Unix(0, 0)
-	tarWriter := tar.NewWriter(gzipWriter)
-	hasFiles, walkErr := writeResultDirectoryEntries(tarWriter, rootFD, "", rootDevice, expectedOwner)
-	if walkErr != nil {
-		_ = tarWriter.Close()
-		_ = gzipWriter.Close()
-		return false, walkErr
-	}
-	if err := tarWriter.Close(); err != nil {
+	hasFiles, err := writeResultArchive(gzipWriter, rootFD, rootDevice, expectedOwner)
+	if err != nil {
 		_ = gzipWriter.Close()
 		return false, err
 	}
@@ -1043,11 +1059,50 @@ func writeResultBundleFromDescriptor(writer io.Writer, rootFD int, rootDevice ui
 	return hasFiles, nil
 }
 
-func writeResultDirectoryEntries(tarWriter *tar.Writer, directoryFD int, prefix string, rootDevice uint64, expectedOwner *executionPlatformStateOwner) (bool, error) {
-	entries, err := readDirectoryEntries(directoryFD)
+// resultArchiveLimiter passes a result's tar archive on to writer until one
+// of the result limits is reached. Every byte of the archive goes through
+// it, so names, headers and padding count like file contents.
+type resultArchiveLimiter struct {
+	writer      io.Writer
+	bytesLeft   int64
+	entriesLeft int
+}
+
+func (limiter *resultArchiveLimiter) Write(payload []byte) (int, error) {
+	if int64(len(payload)) > limiter.bytesLeft {
+		return 0, errResultTooLarge
+	}
+	n, err := limiter.writer.Write(payload)
+	limiter.bytesLeft -= int64(n)
+	return n, err
+}
+
+// writeResultArchive writes the tar archive of the result folder rootFD, and
+// reports whether it holds a file. It ends with errResultTooLarge when the
+// result is over a limit.
+func writeResultArchive(writer io.Writer, rootFD int, rootDevice uint64, expectedOwner *executionPlatformStateOwner) (bool, error) {
+	limiter := &resultArchiveLimiter{writer: writer, bytesLeft: maximumResultArchiveBytes, entriesLeft: maximumResultEntries}
+	tarWriter := tar.NewWriter(limiter)
+	hasFiles, err := writeResultDirectoryEntries(tarWriter, limiter, rootFD, "", 0, rootDevice, expectedOwner)
+	if err != nil {
+		_ = tarWriter.Close()
+		return false, err
+	}
+	if err := tarWriter.Close(); err != nil {
+		return false, err
+	}
+	return hasFiles, nil
+}
+
+func writeResultDirectoryEntries(tarWriter *tar.Writer, limiter *resultArchiveLimiter, directoryFD int, prefix string, level int, rootDevice uint64, expectedOwner *executionPlatformStateOwner) (bool, error) {
+	if level > maximumResultFolderLevels {
+		return false, errResultTooLarge
+	}
+	entries, err := readDirectoryEntries(directoryFD, limiter.entriesLeft)
 	if err != nil {
 		return false, err
 	}
+	limiter.entriesLeft -= len(entries)
 	hasFiles := false
 	for _, entry := range entries {
 		name := entry.Name()
@@ -1086,14 +1141,15 @@ func writeResultDirectoryEntries(tarWriter *tar.Writer, directoryFD int, prefix 
 				return false, fmt.Errorf("result directory %s identity changed", relativePath)
 			}
 			header, err := stableResultTarHeader(info, relativePath+"/")
-			if err != nil || tarWriter.WriteHeader(header) != nil {
+			if err != nil {
 				_ = file.Close()
-				if err != nil {
-					return false, err
-				}
-				return false, fmt.Errorf("write result directory header %s", relativePath)
+				return false, err
 			}
-			childHasFiles, err := writeResultDirectoryEntries(tarWriter, fd, relativePath, rootDevice, expectedOwner)
+			if err := tarWriter.WriteHeader(header); err != nil {
+				_ = file.Close()
+				return false, fmt.Errorf("write result directory header %s: %w", relativePath, err)
+			}
+			childHasFiles, err := writeResultDirectoryEntries(tarWriter, limiter, fd, relativePath, level+1, rootDevice, expectedOwner)
 			if closeErr := file.Close(); err == nil {
 				err = closeErr
 			}
@@ -1135,12 +1191,13 @@ func writeResultDirectoryEntries(tarWriter *tar.Writer, directoryFD int, prefix 
 				return false, err
 			}
 			header, err := stableResultTarHeader(info, relativePath)
-			if err != nil || tarWriter.WriteHeader(header) != nil {
+			if err != nil {
 				_ = file.Close()
-				if err != nil {
-					return false, err
-				}
-				return false, fmt.Errorf("write result file header %s", relativePath)
+				return false, err
+			}
+			if err := tarWriter.WriteHeader(header); err != nil {
+				_ = file.Close()
+				return false, fmt.Errorf("write result file header %s: %w", relativePath, err)
 			}
 			if _, err := io.CopyN(tarWriter, file, before.Size); err != nil {
 				_ = file.Close()
@@ -1229,6 +1286,14 @@ func allocationTerminal(allocation *nomadAllocationDetail) bool {
 	}
 	taskState, ok := allocation.TaskStates[nomadTaskName]
 	return ok && strings.TrimSpace(taskState.State) == "dead"
+}
+
+func resultTooLargeError() *Error {
+	return &Error{
+		Status:  http.StatusConflict,
+		Code:    codeResultTooLarge,
+		Message: "the run's result is over a result limit: write at most 64 MiB, 10,000 files and folders and 128 folder levels to /execution/run/result",
+	}
 }
 
 func resultUnavailableError(message string) *Error {

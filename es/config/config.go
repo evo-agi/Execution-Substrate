@@ -12,30 +12,29 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"execution-substrate/es/internal/runlimit"
 	"execution-substrate/internal/callerallowlist"
 	"execution-substrate/internal/callerauth"
-	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/knownkeys"
 )
 
 type Config struct {
-	HTTP              HTTPConfig              `json:"http"`
-	TLS               TLSConfig               `json:"tls"`
-	Security          SecurityConfig          `json:"security"`
-	Authorization     AuthorizationConfig     `json:"authorization"`
-	Dependencies      DependenciesConfig      `json:"dependencies"`
-	AdmissionPolicy   *AdmissionPolicyConfig  `json:"admission_policy,omitempty"`
-	RuntimeConfig     RuntimeConfigConfig     `json:"runtime_config"`
-	Verification      VerificationConfig      `json:"verification"`
-	WorkloadVaultAuth WorkloadVaultAuthConfig `json:"workload_vault_auth"`
-	Nomad             NomadConfig             `json:"nomad,omitempty"`
-	Execution         ExecutionConfig         `json:"execution,omitempty"`
+	HTTP            HTTPConfig             `json:"http"`
+	TLS             TLSConfig              `json:"tls"`
+	Security        SecurityConfig         `json:"security"`
+	Authorization   AuthorizationConfig    `json:"authorization"`
+	Dependencies    DependenciesConfig     `json:"dependencies"`
+	AdmissionPolicy *AdmissionPolicyConfig `json:"admission_policy,omitempty"`
+	Verification    VerificationConfig     `json:"verification"`
+	Nomad           NomadConfig            `json:"nomad,omitempty"`
+	Execution       ExecutionConfig        `json:"execution,omitempty"`
 	// State names the folder of ES's installation database, which holds the
 	// trust floor (.docs/system_overview/configuration.md, "state"). The
 	// loader accepts a config without it; ES does not start without it.
@@ -84,10 +83,6 @@ type AuthorizationConfig struct {
 type DependenciesConfig struct {
 	ArtifactRegistry    DependencyConfig `json:"artifact_registry"`
 	ExecutionGovernance DependencyConfig `json:"execution_governance"`
-}
-
-type RuntimeConfigConfig struct {
-	WorkloadZoneVaultConfigRef runtimeconfig.WorkloadZoneVaultConfigRef `json:"workload_zone_vault_config_ref"`
 }
 
 type DependencyConfig struct {
@@ -171,14 +166,12 @@ type NomadConfig struct {
 }
 
 type ExecutionConfig struct {
-	StagingRootDir             string                   `json:"staging_root_dir"`
-	ResultsRootDir             string                   `json:"results_root_dir"`
-	RetainedResultAuth         RetainedResultAuthConfig `json:"retained_result_auth"`
-	BaseImage                  string                   `json:"base_image"`
-	RuntimeIdentityTmpfsSize   int64                    `json:"runtime_identity_tmpfs_size,omitempty"`
-	RuntimeSupportBinary       string                   `json:"runtime_support_binary,omitempty"`
-	SPIREWorkloadAPISocketPath string                   `json:"spire_workload_api_socket_path,omitempty"`
-	RuntimeProfiles            RuntimeProfilesConfig    `json:"runtime_profiles,omitempty"`
+	StagingRootDir       string                   `json:"staging_root_dir"`
+	ResultsRootDir       string                   `json:"results_root_dir"`
+	RetainedResultAuth   RetainedResultAuthConfig `json:"retained_result_auth"`
+	BaseImage            string                   `json:"base_image"`
+	RuntimeSupportBinary string                   `json:"runtime_support_binary,omitempty"`
+	RuntimeProfiles      RuntimeProfilesConfig    `json:"runtime_profiles,omitempty"`
 }
 
 type RetainedResultAuthConfig struct {
@@ -188,20 +181,46 @@ type RetainedResultAuthConfig struct {
 }
 
 type RuntimeProfilesConfig struct {
-	ControlPlaneNormalShell ControlPlaneNormalShellProfileConfig `json:"control_plane_normal_shell,omitempty"`
+	Agent AgentRuntimeProfileConfig `json:"agent,omitempty"`
 }
 
-type ControlPlaneNormalShellProfileConfig struct {
-	Enabled                    bool   `json:"enabled"`
-	Image                      string `json:"image,omitempty"`
-	CodexCLIPath               string `json:"codex_cli_path,omitempty"`
-	CredentialVaultSecretPath  string `json:"credential_vault_secret_path,omitempty"`
-	CredentialVaultSecretField string `json:"credential_vault_secret_field,omitempty"`
+// AgentRuntimeProfileConfig is execution.runtime_profiles.agent: the image
+// and the owner's limits of the agent runtime profile
+// (.docs/execution_lifecycle/contracts.md, section 6, agent runtime
+// profile). A run that asks for no time, CPU or memory gets the maximum, and
+// ES refuses a run that asks for more. Every run gets MaxProcesses.
+type AgentRuntimeProfileConfig struct {
+	Enabled bool `json:"enabled"`
+	// Image names the image by its content: <name>@sha256:<64 lowercase hex
+	// digits>, without a tag.
+	Image string `json:"image,omitempty"`
+	// MaxTimeoutSeconds is the longest time a run may take.
+	MaxTimeoutSeconds int `json:"max_timeout_seconds,omitempty"`
+	// MaxCPU is the most CPU a run may have, in Nomad's MHz.
+	MaxCPU int `json:"max_cpu,omitempty"`
+	// MaxMemoryMB is the most memory a run may have, in MiB.
+	MaxMemoryMB int `json:"max_memory_mb,omitempty"`
+	// MaxProcesses is the most processes and threads a run may have at a
+	// time.
+	MaxProcesses int `json:"max_processes,omitempty"`
 }
 
 const (
-	defaultRuntimeIdentityTmpfsSizeBytes int64 = 1 << 20
-	maxRuntimeIdentityTmpfsSizeBytes     int64 = 8 << 20
+	// MaximumRunLimit is the largest number ES takes for a run's time in
+	// seconds, its CPU in MHz or its memory in MiB, in a request on any
+	// runtime profile and as an owner's maximum. The private keyed submit
+	// path holds its requests to the same number.
+	MaximumRunLimit = runlimit.Maximum
+
+	// MinimumAgentCPU is the least CPU an agent run may have, in Nomad's
+	// MHz. Docker refuses a container whose hard CPU limit is less than 1
+	// percent of one CPU, which 100 MHz is above on every CPU up to 10 GHz.
+	MinimumAgentCPU = 100
+
+	minimumAgentMaxMemoryMB       = 64
+	minimumAgentMaxProcesses      = 32
+	maximumAgentMaxProcesses      = 32768
+	maximumAgentMaxTimeoutSeconds = 24 * 60 * 60
 )
 
 type VerificationConfig struct {
@@ -215,25 +234,6 @@ type SignerVerifierConfig struct {
 	Algorithm    string `json:"algorithm"`
 	KeyID        string `json:"key_id"`
 	PublicKeyHex string `json:"public_key_hex"`
-}
-
-type WorkloadVaultAuthMode string
-
-const (
-	WorkloadVaultAuthModeVaultIdentityJWT WorkloadVaultAuthMode = "vault_identity_jwt"
-)
-
-type WorkloadVaultAuthConfig struct {
-	DefaultMode WorkloadVaultAuthMode `json:"default_mode"`
-}
-
-type ResolvedWorkloadVaultAuthPlan struct {
-	Mode        WorkloadVaultAuthMode
-	Address     string
-	AuthMount   string
-	AuthRole    string
-	JWTAudience string
-	CABundlePEM string
 }
 
 func Load(path string) (Config, error) {
@@ -315,9 +315,6 @@ func (c Config) Validate() error {
 			return err
 		}
 	}
-	if err := c.RuntimeConfig.Validate(); err != nil {
-		return err
-	}
 
 	if err := c.Verification.TrustModel.Validate("verification.trust_model"); err != nil {
 		return err
@@ -337,9 +334,6 @@ func (c Config) Validate() error {
 		}
 	}
 
-	if err := c.WorkloadVaultAuth.Validate(); err != nil {
-		return err
-	}
 	if c.SubmitConfigured() {
 		if err := c.Nomad.Validate("nomad"); err != nil {
 			return err
@@ -415,13 +409,6 @@ func pathWithin(path, base string) bool {
 
 func (c AuthorizationConfig) Validate(field string) error {
 	return callerallowlist.ValidatePrefixes(field+".allowed_spiffe_path_prefixes", c.AllowedSPIFFEPathPrefixes)
-}
-
-func (c RuntimeConfigConfig) Validate() error {
-	if err := c.WorkloadZoneVaultConfigRef.Validate(); err != nil {
-		return fmt.Errorf("runtime_config.workload_zone_vault_config_ref: %w", err)
-	}
-	return nil
 }
 
 func (c DependencyConfig) Validate(field string) error {
@@ -650,16 +637,11 @@ func isLowerHexSHA256(value string) bool {
 
 // validateNomadTokenFilePlacement keeps the Nomad token file outside ES's
 // staging and results storage, where workload-visible or retained material
-// lives, and outside the SPIRE Workload API socket's directory, which every
-// workload gets as a bind mount.
+// lives.
 func validateNomadTokenFilePlacement(tokenFile string, execution ExecutionConfig) error {
 	if pathsOverlap(tokenFile, filepath.Clean(strings.TrimSpace(execution.StagingRootDir))) ||
 		pathsOverlap(tokenFile, filepath.Clean(strings.TrimSpace(execution.ResultsRootDir))) {
 		return fmt.Errorf("nomad.token_file must be outside staging and results storage")
-	}
-	if socketPath := strings.TrimSpace(execution.SPIREWorkloadAPISocketPath); socketPath != "" &&
-		pathsOverlap(tokenFile, filepath.Dir(filepath.Clean(socketPath))) {
-		return fmt.Errorf("nomad.token_file must be outside the directory of execution.spire_workload_api_socket_path, which workloads mount")
 	}
 	if tokenFile == execution.RetainedResultAuth.KeyFile {
 		return fmt.Errorf("nomad.token_file must differ from execution.retained_result_auth.key_file")
@@ -692,17 +674,8 @@ func (c ExecutionConfig) Validate(field string) error {
 	if !filepath.IsAbs(strings.TrimSpace(c.RuntimeSupportBinary)) {
 		return fmt.Errorf("%s.runtime_support_binary must be an absolute path", field)
 	}
-	if strings.TrimSpace(c.SPIREWorkloadAPISocketPath) == "" {
-		return fmt.Errorf("%s.spire_workload_api_socket_path is required", field)
-	}
-	if !filepath.IsAbs(strings.TrimSpace(c.SPIREWorkloadAPISocketPath)) {
-		return fmt.Errorf("%s.spire_workload_api_socket_path must be an absolute path", field)
-	}
-	if c.RuntimeIdentityTmpfsSize < 0 {
-		return fmt.Errorf("%s.runtime_identity_tmpfs_size must be greater than or equal to 0", field)
-	}
-	if c.RuntimeIdentityTmpfsSize > maxRuntimeIdentityTmpfsSizeBytes {
-		return fmt.Errorf("%s.runtime_identity_tmpfs_size must not exceed %d bytes", field, maxRuntimeIdentityTmpfsSizeBytes)
+	if err := c.RuntimeProfiles.Validate(field + ".runtime_profiles"); err != nil {
+		return err
 	}
 	if err := c.RuntimeProfiles.Validate(field + ".runtime_profiles"); err != nil {
 		return err
@@ -748,39 +721,65 @@ func validRetainedResultAuthIdentifier(value string) bool {
 }
 
 func (c RuntimeProfilesConfig) Validate(field string) error {
-	if err := c.ControlPlaneNormalShell.Validate(field + ".control_plane_normal_shell"); err != nil {
-		return err
+	return c.Agent.Validate(field + ".agent")
+}
+
+// Validate checks the agent runtime profile when it is enabled.
+func (c AgentRuntimeProfileConfig) Validate(field string) error {
+	if !c.Enabled {
+		return nil
+	}
+	if !isDigestPinnedImage(c.Image) {
+		return fmt.Errorf("%s.image must be an image pinned by digest, written <name>@sha256:<64 lowercase hex digits> without a tag", field)
+	}
+	if c.MaxTimeoutSeconds < 1 || c.MaxTimeoutSeconds > maximumAgentMaxTimeoutSeconds {
+		return fmt.Errorf("%s.max_timeout_seconds must be from 1 to %d", field, maximumAgentMaxTimeoutSeconds)
+	}
+	if c.MaxCPU < MinimumAgentCPU || c.MaxCPU > MaximumRunLimit {
+		return fmt.Errorf("%s.max_cpu must be from %d to %d", field, MinimumAgentCPU, MaximumRunLimit)
+	}
+	if c.MaxMemoryMB < minimumAgentMaxMemoryMB || c.MaxMemoryMB > MaximumRunLimit {
+		return fmt.Errorf("%s.max_memory_mb must be from %d to %d", field, minimumAgentMaxMemoryMB, MaximumRunLimit)
+	}
+	if c.MaxProcesses < minimumAgentMaxProcesses || c.MaxProcesses > maximumAgentMaxProcesses {
+		return fmt.Errorf("%s.max_processes must be from %d to %d", field, minimumAgentMaxProcesses, maximumAgentMaxProcesses)
 	}
 	return nil
 }
 
-func (c ControlPlaneNormalShellProfileConfig) Validate(field string) error {
-	if !c.Enabled {
-		return nil
+// isDigestPinnedImage reports whether image is <name>@sha256:<64 lowercase
+// hex digits> with a name that carries no tag. The name is an optional
+// registry host, with an optional port, and path components, each of the
+// characters Docker allows there. A colon anywhere but before the host's port
+// would start a tag, which names whatever was last pushed under it, and
+// which Nomad drops when a digest follows, so an image with both would not
+// run what its text says.
+func isDigestPinnedImage(image string) bool {
+	name, digest, found := strings.Cut(image, "@sha256:")
+	if !found || !isLowerHexSHA256(digest) || len(name) > maximumImageNameBytes {
+		return false
 	}
-	if strings.TrimSpace(c.Image) == "" {
-		return fmt.Errorf("%s.image is required when enabled", field)
+	components := strings.Split(name, "/")
+	if len(components) > 1 && imageRegistryHost.MatchString(components[0]) {
+		components = components[1:]
 	}
-	if strings.TrimSpace(c.CodexCLIPath) == "" {
-		return fmt.Errorf("%s.codex_cli_path is required when enabled", field)
+	for _, component := range components {
+		if !imagePathComponent.MatchString(component) {
+			return false
+		}
 	}
-	if !filepath.IsAbs(strings.TrimSpace(c.CodexCLIPath)) {
-		return fmt.Errorf("%s.codex_cli_path must be an absolute container path", field)
-	}
-	if strings.TrimSpace(c.CredentialVaultSecretPath) == "" {
-		return fmt.Errorf("%s.credential_vault_secret_path is required when enabled", field)
-	}
-	if strings.HasPrefix(strings.TrimSpace(c.CredentialVaultSecretPath), "/") {
-		return fmt.Errorf("%s.credential_vault_secret_path must be a Vault API path without a leading slash", field)
-	}
-	if strings.Contains(strings.TrimSpace(c.CredentialVaultSecretPath), "..") {
-		return fmt.Errorf("%s.credential_vault_secret_path must not contain path traversal segments", field)
-	}
-	if strings.TrimSpace(c.CredentialVaultSecretField) == "" {
-		return fmt.Errorf("%s.credential_vault_secret_field is required when enabled", field)
-	}
-	return nil
+	return true
 }
+
+// maximumImageNameBytes is Docker's limit for an image name.
+const maximumImageNameBytes = 255
+
+// The parts of Docker's image reference grammar: a registry host with an
+// optional port, and one path component.
+var (
+	imageRegistryHost  = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::[0-9]{1,5})?$`)
+	imagePathComponent = regexp.MustCompile(`^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*$`)
+)
 
 func pathsOverlap(left string, right string) bool {
 	if left == right {
@@ -795,13 +794,6 @@ func pathsOverlap(left string, right string) bool {
 		return true
 	}
 	return false
-}
-
-func (c ExecutionConfig) EffectiveRuntimeIdentityTmpfsSize() int64 {
-	if c.RuntimeIdentityTmpfsSize <= 0 {
-		return defaultRuntimeIdentityTmpfsSizeBytes
-	}
-	return c.RuntimeIdentityTmpfsSize
 }
 
 func (s SignerVerifierConfig) Validate(field string) error {
@@ -840,38 +832,6 @@ func (s SignerVerifierConfig) Ed25519Key() (string, ed25519.PublicKey, error) {
 	return strings.TrimSpace(s.KeyID), ed25519.PublicKey(publicKey), nil
 }
 
-func (c WorkloadVaultAuthConfig) Validate() error {
-	if !isValidAuthMode(c.DefaultMode) {
-		return fmt.Errorf("workload_vault_auth.default_mode must be vault_identity_jwt")
-	}
-	return nil
-}
-
-func isValidAuthMode(value WorkloadVaultAuthMode) bool {
-	switch value {
-	case WorkloadVaultAuthModeVaultIdentityJWT:
-		return true
-	default:
-		return false
-	}
-}
-
-func (c WorkloadVaultAuthConfig) Resolve(vault runtimeconfig.WorkloadZoneVaultConfig) (ResolvedWorkloadVaultAuthPlan, error) {
-	normalized := vault.Normalized()
-	if err := normalized.Validate(); err != nil {
-		return ResolvedWorkloadVaultAuthPlan{}, err
-	}
-
-	return ResolvedWorkloadVaultAuthPlan{
-		Mode:        c.DefaultMode,
-		Address:     normalized.Address,
-		AuthMount:   normalized.AuthMount,
-		AuthRole:    normalized.AuthRole,
-		JWTAudience: normalized.JWTAudience,
-		CABundlePEM: normalized.CABundlePEM,
-	}, nil
-}
-
 func (c Config) ReadTimeout() time.Duration {
 	return time.Duration(c.HTTP.ReadTimeoutSeconds) * time.Second
 }
@@ -896,6 +856,5 @@ func (c Config) SubmitConfigured() bool {
 		strings.TrimSpace(c.Execution.ResultsRootDir) != "" ||
 		strings.TrimSpace(c.Execution.BaseImage) != "" ||
 		strings.TrimSpace(c.Execution.RuntimeSupportBinary) != "" ||
-		strings.TrimSpace(c.Execution.SPIREWorkloadAPISocketPath) != "" ||
-		c.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled
+		c.Execution.RuntimeProfiles.Agent.Enabled
 }

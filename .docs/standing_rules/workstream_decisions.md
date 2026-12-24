@@ -20,9 +20,9 @@ Current bounded decision status for Milestone 2A.1:
 - The Workstream A shared-kernel decision is recorded in `.docs/system_overview/shared_kernel.md`.
 - `internal/contracts/evidence` remains the only active shared artifact evidence kernel for the current `AGS -> ARS -> ES` path, but it is not a standalone service boundary.
 - Kernel-level shared meaning stays limited to package identity, narrow derivation request-binding authorization, narrow execution/runtime claims ES actually enforces, and evidence canonicalization plus `seal` verification.
-- AGS publication claims, ARS discoverability/index shapes, ES public execution/lifecycle grammar, and the long-term workload-zone Vault runtime-config owner remain service-owned or reopened elsewhere; Workstream A does not widen them into the kernel.
+- AGS publication claims, ARS discoverability/index shapes, and ES public execution/lifecycle grammar remain service-owned or reopened elsewhere; Workstream A does not widen them into the kernel.
 - `internal/contracts/evidence` is not a cross-service semantic dumping ground. Fields, helper DTOs, proof outputs, generated evidence, `.out` workspaces, support bundles, retained bundles, reports, traces, logs, summaries, and proof artifacts do not become shared-kernel authority by proximity to the shared evidence package.
-- Workstream A0 preserves the current `execution_substrate.runtime_profile` annotation and bounded `control-plane-normal-shell/v1` compatibility edge. It does not change the runtime path, runtime-profile selection mechanism, or `static-script` overlay behavior.
+- Workstream A0 preserves the current `execution_substrate.runtime_profile` annotation. It does not change the runtime path, runtime-profile selection mechanism, or `static-script` overlay behavior.
 
 ## Workstream B decision record
 
@@ -36,8 +36,8 @@ Current bounded decision status for Milestone 2B.1:
 - B1 is the focused code-facing guardrail slice over the same B0 boundary. It
   adds tests for AGS publication output, ARS runtime-facing discovery, ES
   admission hot-path consumption, payload/artifact/package identity separation,
-  CP proof/example non-authority, and `control-plane-normal-shell/v1`
-  compatibility. It does not redesign AGS, ARS, or ES runtime behavior.
+  and CP proof/example non-authority. It does not redesign AGS, ARS, or ES
+  runtime behavior.
 - AGS owns publish-time fact assembly, caller-bound publication semantics,
   aggregate evidence assembly, signing, payload/support upload, and
   registration into ARS.
@@ -97,17 +97,18 @@ Current bounded decision status for Milestone 2C.1:
   intervention, approval, hold/resume/reject, Temporal, or workflow grammar,
   preserves `authority_handoff` as non-secret handoff evidence only, keeps
   `lifecycle_projection.source=nomad` with an opaque same-run
-  read-coordination `revision`, preserves status/logs/result/cancel and
-  `control-plane-normal-shell/v1` compatibility, and prevents generated
-  evidence, reports, logs, support bundles, retained bundles, proof artifacts,
-  and maintenance summaries from becoming authority. It does not redesign
-  runtime behavior, retained results, runtime identity, Vault handoff, Nomad
-  integration, or Control Plane behavior.
+  read-coordination `revision`, preserves status/logs/result/cancel
+  compatibility, and prevents generated evidence, reports, logs, support
+  bundles, retained bundles, proof artifacts, and maintenance summaries from
+  becoming authority. It does not redesign runtime behavior, retained results,
+  runtime identity, Vault handoff, Nomad integration, or Control Plane
+  behavior.
 - C3 is the focused tests/docs guardrail slice for retained-result and
   `authority_handoff` boundaries. C3 is guardrail work, not runtime redesign.
   C3 pins that retained result bundles remain ES-owned opaque output artifacts
-  and that CP may materialize, review, checkpoint, and finalize retained result
-  contents semantically, but CP does not own the retained bundle as run-control
+  and that a client may materialize, review, checkpoint, and finalize retained
+  result contents semantically, but does not own the retained bundle as
+  run-control
   state. Retained result references, paths, manifests, archives, `.out`
   copies, and materialized workspaces are evidence/projection or
   implementation detail, not orchestration authority.
@@ -120,9 +121,8 @@ Current bounded decision status for Milestone 2C.1:
   handoff remains workload-side and non-secret; ES does not become a Vault
   token broker or Codex credential broker. `outcome_evidence` remains bounded
   evidence/projection; current labels remain compatibility surfaces.
-  `control-plane-normal-shell/v1` and `execution_substrate.runtime_profile`
-  compatibility remain preserved unless an explicit migration/versioning plan
-  exists.
+  The `execution_substrate.runtime_profile` annotation remains preserved unless
+  an explicit migration/versioning plan exists.
 - C4 is the focused tests/docs guardrail slice for runtime identity and Vault
   handoff boundaries. C4 is guardrail work, not runtime redesign and not live
   helper execution. Runtime identity acquisition is workload-side or
@@ -142,16 +142,15 @@ Current bounded decision status for Milestone 2C.1:
   socket access to workloads as public ES grammar.
   `EXEC_WORKLOAD_IDENTITY_ENDPOINT` remains the workload-facing identity
   endpoint contract rather than raw SPIRE socket access. Runtime identity and
-  Vault handoff evidence remains non-authoritative and redacted. CP may
-  consume runtime identity/Vault handoff evidence, but CP does not own
+  Vault handoff evidence remains non-authoritative and redacted. A client may
+  consume runtime identity/Vault handoff evidence, but does not own
   credential acquisition, Vault tokens, SPIRE identity issuance, or ES runtime
   handoff boundaries. IM and Maintenance Agent may report
   diagnostics/readiness/status, but do not own runtime identity or Vault
-  authority. `control-plane-normal-shell/v1` and
-  `execution_substrate.runtime_profile` compatibility remain preserved unless
-  an explicit migration/versioning plan exists. Existing workload-auth Remote
-  Alpha helpers remain bounded operator/support surfaces, not ES token
-  brokerage or production Vault readiness.
+  authority. The `execution_substrate.runtime_profile` annotation remains
+  preserved unless an explicit migration/versioning plan exists. Existing
+  workload-auth Remote Alpha helpers remain bounded operator/support surfaces,
+  not ES token brokerage or production Vault readiness.
 - C5 is the focused tests/docs guardrail slice for current
   status/logs/result/cancel compatibility and non-authority posture. C5 is
   guardrail work, not runtime redesign, live proof, or remote validation.
@@ -172,8 +171,8 @@ Current bounded decision status for Milestone 2C.1:
   `:prepare`/`:submit` admission path and one built-in selected-pattern
   static-script content policy to prove the seam. That content policy is not
   protection: it knows two spellings of one command in one file. ES remains
-  the final admission-policy gate for ES-bound executions. Control Plane may
-  later preflight or render ES policy decisions, but CP is not the final ES
+  the final admission-policy gate for ES-bound executions. A client may preflight
+  or render ES policy decisions, but no client is the final ES
   admission gate. IM remains readiness, provenance, and diagnostics only. C6
   may read bounded payload bytes during `:prepare` only when an enabled ES
   admission policy requires the ES-visible static-script text input class, and
@@ -222,21 +221,20 @@ Current bounded decision status for Milestone 2C.1:
 - The Workstream C ES public admission/execution model decision is recorded in
   `.docs/execution_lifecycle/es_execution_admission_model.md`.
 - `GET /v1/executions:contract` and `POST /v1/executions:prepare` remain
-  temporary compatibility edges for the current CP/IM consumer path, while
+  temporary compatibility edges for current clients, while
   `POST /v1/executions:submit` remains the real ES execution handoff surface.
 - Nomad remains authoritative for submitted execution lifecycle. ES status,
   logs, and cancel remain bounded read-through projections, and result
   retrieval remains ES-owned opaque bundle access.
 - ES admission composition remains limited to caller auth/allowlist plus ARS
   discovery/evidence/payload refs, narrow `internal/contracts/evidence`
-  execution claims, EGS runtime-trust output, the configured workload-zone
-  Vault runtime-config reference/blob, and the ES-owned Admission Policy Layer
-  v0 seam.
-- `invocation.annotations["execution_substrate.runtime_profile"]`,
-  `control-plane-normal-shell/v1`, the current `/execution/...` conventions,
-  the current `authority_handoff` vocabulary, the current `outcome_evidence`
-  vocabulary, and retained `application/gzip` result bundles keyed by `run_id`
-  remain explicit compatibility edges rather than settled architecture.
+  execution claims, EGS runtime-trust output, and the ES-owned Admission
+  Policy Layer v0 seam.
+- `invocation.annotations["execution_substrate.runtime_profile"]`, the current
+  `/execution/...` conventions, the current `authority_handoff` vocabulary,
+  the current `outcome_evidence` vocabulary, and retained `application/gzip`
+  result bundles keyed by `run_id` remain explicit compatibility edges rather
+  than settled architecture.
 
 ## Workstream D decision record
 
@@ -277,71 +275,45 @@ Current bounded planning direction:
 
 ## Workstream E decision record
 
-Current docs/tests-only decision status for E0:
+Workstream E was about one configuration, that of the workload-zone Vault. It
+is gone: no run has a workload identity, so ES has no reason to read it. The
+reference in `es.json`, `workload_vault_auth`,
+`internal/contracts/runtimeconfig` and the page `runtime_config_ownership.md`,
+which recorded the E0 ownership decision, were removed with it.
 
-- The Workstream E runtime-config ownership decision is recorded in
-  `.docs/system_overview/runtime_config_ownership.md`.
-- E0 is docs/tests-only. It does not change runtime behavior, public DTOs,
-  route handlers, wire shapes, ES admission behavior, runtime identity handoff,
-  Control Plane compatibility, Infrastructure Manager inputs, or M6
-  support-bundle input shapes.
-- Runtime-config semantics are owned by the runtime-config contract surface.
-  The current typed shared schema for workload-zone Vault runtime config is
-  `internal/contracts/runtimeconfig`.
-- ARS owns blob storage and read by digest only. ARS does not own
-  workload-zone Vault runtime-config semantics.
-- ES is the current runtime-config consumer and lookup orchestrator during
-  `:prepare` and `:submit`.
-- ES startup config currently carries the required workload-zone Vault
-  runtime-config reference. That placement is compatibility/config residue on
-  a reopened ownership seam, not the declared final owner.
-- The startup guarantee remains: the required typed runtime-config reference
-  must be configured and validated before ES serves governed execution traffic.
-  This is a reference-availability guarantee, not a new E0 guarantee that the
-  ARS blob has been fetched before startup completes.
-- The digest-only ref shape is active as a temporary compatibility edge and
-  bounded current surface, not final runtime-config architecture.
-- There is no ACS hop in the runtime-config path.
-- Runtime-config does not broker Vault tokens, JWT-SVIDs, secret payloads,
-  leases, Codex credential material, or runtime identity handoff.
-- Optional workload-zone Vault CA trust material remains standard non-secret
+WI-3e brings a configuration of that Vault back, together with named workload
+identities (`.docs/system_overview/named_workload_identities.md`, section 6).
+Its owner and its versions are decided there. These rules of E0 bind it:
+
+- Its meaning is owned by the contract that defines its type, not by ARS blob
+  mechanics, ES startup placement, CGS, EGS publication metadata, IM profiles,
+  support bundles, or CP orchestration.
+- ARS owns blob storage and read by digest only.
+- It does not broker Vault tokens, JWT-SVIDs, secret payloads, leases, Codex
+  credential material, or runtime identity handoff.
+- A CA certificate for the workload-zone Vault in it is non-secret
   TLS/env-based trust configuration only.
-- `workload_vault_auth.default_mode` is current ES config residue and bounded
-  current behavior, not a generalized runtime-auth-plan contract.
-- `authority_handoff.runtime_config_refs` is non-secret handoff evidence only,
-  not runtime-config authority or live credential truth.
-- E0 preserves `GET /v1/executions:contract`,
-  `POST /v1/executions:prepare`, `control-plane-normal-shell/v1`, CP
-  compatibility, and M6 support-bundle inputs.
-- E0 keeps CGS authorize output, `id.conf`, `policy.id_conf_path`,
+- ES never serves a run that needs it before the reference to it is configured
+  and validated.
+- CGS authorize output, `id.conf`, `policy.id_conf_path`,
   `audit.policy_version`, EGS `publication.version`, EGS unsigned publication
   metadata, AGS `policy_decisions`, ES retained bundles, ES
   `outcome_evidence`, ES `authority_handoff`, IM profiles, support bundles,
   logs, traces, reports, `.out` artifacts, and CP
-  review/approval/checkpoint/finalization state outside runtime-config
-  authority.
-- E0 does not settle Workstream F runtime-identity handoff, does not reopen
-  Workstreams A/B/C, does not mark full Workstream D complete, and does not
-  mark full Workstream E complete.
-
-Workstream E guardrail status:
-
-- E0 and E1 are sufficient guardrails before Workstream F planning.
-- Full Workstream E remains open for long-term runtime-config owner,
-  reference/versioning, and `workload_vault_auth.default_mode` follow-ups.
-- Later Workstream E work must not drift into runtime identity handoff,
-  helper behavior, SPIRE/Vault handoff implementation, or Workstream F
-  reserved-path decisions.
+  review/approval/checkpoint/finalization state are not authority for it.
 
 ## Workstream F decision record
+
+No run has a workload identity today: the one that all runs shared is gone
+(F1 below, WI-3b). The runtime helper, its endpoint and the decisions on them
+in this record are what WI-3e builds on.
 
 Current bounded planning direction:
 
 - Preserve `EXEC_WORKLOAD_IDENTITY_ENDPOINT` as the workload-visible discovery contract unless a later stop-condition justifies reopening it explicitly.
 - Prefer a platform-owned runtime identity companion/bridge injected with the workload allocation over direct workload access to SPIRE internals or ES-owned runtime token minting.
-- Treat the checked-in workload-authored runtime identity reference as example scaffolding only, not as an acceptable final ownership model.
 - Treat the current slice-0 Linux schedulability caveat as an environment qualification issue that should remain explicit, not as a blocker to planning Workstream F.
-- The bounded slice `1A` and slice `1B` implementation is now the same-container runtime helper launched by a platform-owned supervisor inside the workload task.
+- The bounded slice `1A` and slice `1B` implementation is the same-container runtime helper launched by a platform-owned supervisor inside the workload task. Its code and tests stay in `es/runtimehelper`; no run starts it today.
 - Slice `1A` landed the runtime boundary before useful credential flow:
   - helper runs as `0:0`
   - workload runs as fixed `10000:10000`
@@ -357,26 +329,17 @@ Current bounded planning direction:
   - no arbitrary image-user execution
   - no shared helper/workload UID
   - no supplemental groups that collapse the helper/workload boundary
-- Useful credential flow is now proved on top of slice `1A` and slice `1B`:
-  - the helper endpoint remains bounded to the workload-vault target
-  - the workload performs the bounded Vault login flow itself as a client against a proof-scoped real Vault dev/test target
-  - ES provides any workload-zone Vault CA trust material from the resolved runtime config as workload-visible CA files and standard TLS environment, without disabling verification
-  - one secret read is proved through the real ES -> Nomad -> Docker path
-  - the slice still avoids platform-owned Vault token brokerage
-- The bounded `control-plane-normal-shell/v1` runtime profile builds on that same identity boundary:
-  - ES selects the configured profile image for opt-in requests
-  - the repo-owned reference image recipe provides Python, git, narrow shell utilities, and a configured Codex CLI realization at the configured path
-  - the supported-local Nomad baseline disables Nomad Docker image cleanup for enabled local runtime-profile images so a local proof image is not removed merely because a prior successful allocation terminated
-  - the supported-local proof realization uses the proof-only Codex shim at that path, seeds proof-scoped Codex credential material in Vault, proves workload-side credential acquisition through the existing identity endpoint, invokes the shim with stdin prompt input, creates a deterministic workspace mutation, renders a result diff that includes tracked changes and proof-created untracked files, and writes runner-style final-message, diff, stdout/stderr, and workspace-archive artifacts under `/execution/run/result`
-  - the proof fetches and validates the retained ES result bundle for those artifacts
-  - the proof intentionally does not prove real upstream Codex service behavior because this repo cannot own a non-sensitive production Codex credential or external Codex service availability
+- Useful credential flow was proved on top of slice `1A` and slice `1B`, through the real ES -> Nomad -> Docker path, before the shared identity went:
+  - the helper endpoint remained bounded to the workload-vault target
+  - the workload performed the bounded Vault login flow itself as a client against a proof-scoped real Vault dev/test target
+  - ES handed over any workload-zone Vault CA trust material as workload-visible CA files and standard TLS environment, without disabling verification
+  - the slice avoided platform-owned Vault token brokerage
 - The supported-host follow-through after that credential-flow proof is now landed in bounded form:
   - keep the current script-managed local Nomad path explicit as bounded fallback/troubleshooting
   - distinguish supported, bounded-fallback, and unsupported substrate states in operator output and runbooks
   - use Lima `qemu` + Ubuntu 24.04 arm64 as the current supported local reference host on this Mac (superseded on 2026-12-18, when the owner retired the Mac VM as an ES host; [host qualification](../system_overview/supported_linux_host_qualification.md) section 5)
   - keep the previously investigated VMware/aarch64 and Lima `vz` local profiles explicit as unsupported on this Mac because natural `cpu.totalcompute` stays `0`
-  - use the repo-owned `scripts/72_supported_local_setup.sh` helper plus `scripts/73_supported_local_proof.sh run` for the current supported local proof path instead of the earlier out-of-repo `/tmp` harnesses
-  - keep canonical supported-local host evidence under `.out/es-proof-<id>/`, private host bootstrap scratch outside the repository and evidence directory, and guest `/tmp` as internal Lima scratch when the repo mount is read-only
+  - use the repo-owned `scripts/72_supported_local_setup.sh` helper for the current supported local proof path instead of the earlier out-of-repo `/tmp` harnesses
 - That runtime narrowing is part of the claim-preserving slice boundary, not an accidental compatibility gap. If bounded implementation cannot preserve the helper-only SPIRE channel or the no-privilege-escalation workload launch model, stop and reopen only the runtime shape needed to keep ownership honest.
 
 F0 - Runtime Identity Handoff Ownership Decision:
@@ -385,15 +348,15 @@ F0 - Runtime Identity Handoff Ownership Decision:
   ownership model before any behavior-changing Workstream F implementation.
 - The F0 decision is recorded in
   `.docs/system_overview/runtime_identity_handoff.md`.
-- Runtime identity handoff is currently ES-selected and platform-delivered.
-  ES owns handoff selection, env injection, reserved path layout, mounts, and
-  Nomad job construction for the current slice.
+- Runtime identity handoff is ES-selected and platform-delivered. For a run
+  with an identity, ES owns handoff selection, env injection, reserved path
+  layout, mounts, and Nomad job construction. No run has one today.
 - `EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery
   contract. It is not raw SPIRE socket exposure, Vault token brokerage,
   runtime-config authority, or a secret payload.
 - The runtime supervisor/helper owns the in-task endpoint implementation,
   helper-private SPIRE traversal, readiness-before-workload, and
-  root-to-workload privilege boundary for the current implementation.
+  root-to-workload privilege boundary.
 - SPIRE owns JWT-SVID issuance. Vault owns token, secret, and lease issuance
   after workload-side login.
 - ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases,
@@ -402,16 +365,12 @@ F0 - Runtime Identity Handoff Ownership Decision:
   are bounded or compatibility-heavy, not final generalized architecture.
 - Capability validation remains behavior-based and local to validation
   boundaries, not based on accidental DTO/path coupling.
-- F0 does not change runtime-config ownership from E0/E1, does not consume or
-  promote D seams, does not change CP compatibility or
-  `control-plane-normal-shell/v1`, and does not change M6 support-bundle
-  inputs.
+- F0 does not consume or promote D seams, and does not change M6
+  support-bundle inputs.
 - F0 keeps CGS authorize output, `id.conf`, `policy.id_conf_path`,
   `audit.policy_version`, CGS v1/v2 design docs, EGS
   `publication.version`, EGS unsigned publication metadata, AGS
-  `policy_decisions`, runtime-config refs, `authority_handoff.runtime_config_refs`,
-  ARS blob mechanics, digest-only runtime-config refs,
-  `workload_vault_auth.default_mode`, ES retained bundles,
+  `policy_decisions`, ARS blob mechanics, ES retained bundles,
   `outcome_evidence`, `authority_handoff`, IM profiles, support bundles,
   logs, traces, reports, `.out` artifacts, and CP
   review/approval/checkpoint/finalization state outside runtime-identity and
@@ -429,8 +388,9 @@ F0 - Runtime Identity Handoff Ownership Decision:
 F1 - Named Workload Identities And Workload Grants:
 
 - F1 is the next behavior-changing Workstream F slice, approved by the project
-  owner. Its caller refusal (WI-3a) and network grants (WI-2) are
-  implemented; the rest is not yet implemented. The decision is section 11 of
+  owner. Its caller refusal (WI-3a), its network grants (WI-2)
+  and the end of the identity all runs shared (WI-3b) are implemented; the
+  rest is not yet implemented. The decision is section 11 of
   `.docs/system_overview/runtime_identity_handoff.md`; the workload grants it
   adds to C6 are section 5B of `.docs/execution_lifecycle/contracts.md`.
 - It closes two gaps that existed before F1: every workload run shared one
@@ -460,6 +420,18 @@ F1 - Named Workload Identities And Workload Grants:
   its box run. No named identity goes live on any host, the Remote Alpha box
   or a supported-local host, before those tests pass
   (`.docs/system_overview/runtime_identity_handoff.md`, section 11.7).
+- WI-3 lands in steps, WI-3b to WI-3g
+  (`.docs/system_overview/named_workload_identities.md`). The first
+  has landed in ES and its setup scripts: no run has an identity. What is left
+  of it is on a host that still has the shared SPIRE entry (section 3 of that
+  page). Until the others land, ES refuses a configuration that names an
+  identity. The first step alone does not open a lane that reaches Vault to
+  code the owner does not trust. Vault stays: the owner has decided that the
+  secrets of ES's services move from files into it, behind one interface. That
+  work sets Vault up from empty and comes before the other steps. The page
+  makes two recommendations that the owner has not decided: the other steps
+  wait until a run needs a secret inside the run, and the runs with an identity
+  then get a Vault of their own.
 - F1 keeps `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, the root-start helper, the Nomad
   task user `0:0`, the fixed `10000:10000` workload user, helper-private SPIRE
   traversal and ES's no-brokering rule. It does not mark full Workstream F

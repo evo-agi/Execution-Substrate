@@ -350,7 +350,7 @@ func (r *privateReplayReader) scopedPayload(raw []byte, scope byte) ([]privateRe
 }
 
 func (r *privateReplayReader) plan(raw []byte) (resolvedPlanFacts, error) {
-	f, err := r.object(raw, 14, 2, 2)
+	f, err := r.object(raw, 13, 2, 2)
 	if err != nil {
 		return resolvedPlanFacts{}, err
 	}
@@ -448,7 +448,7 @@ func (r *privateReplayReader) plan(raw []byte) (resolvedPlanFacts, error) {
 	if err != nil {
 		return p, err
 	}
-	p.runtimeCommand.arguments, err = r.strings(argsRaw, 112, 65536, 4)
+	p.runtimeCommand.arguments, err = r.strings(argsRaw, boundCommandPrefixLength+100, 65536, 4)
 	if err != nil {
 		return p, err
 	}
@@ -493,7 +493,7 @@ func (r *privateReplayReader) plan(raw []byte) (resolvedPlanFacts, error) {
 	if err != nil {
 		return p, err
 	}
-	a, err := r.object(f[10].value, 14, 3, 3)
+	a, err := r.object(f[10].value, 1, 3, 3)
 	if err != nil {
 		return p, err
 	}
@@ -506,67 +506,11 @@ func (r *privateReplayReader) plan(raw []byte) (resolvedPlanFacts, error) {
 	if err != nil {
 		return p, err
 	}
-	p.authority.codexCredential.applicable, err = r.bool(a, 2)
-	if err != nil {
-		return p, err
-	}
-	p.authority.codexCredential.cliPath, err = r.string(a, 3, 4096)
-	if err != nil {
-		return p, err
-	}
-	p.authority.codexCredential.credentialSource, err = r.string(a, 4, 4096)
-	if err != nil {
-		return p, err
-	}
-	p.authority.codexCredential.vaultSecretPath, err = r.string(a, 5, 4096)
-	if err != nil {
-		return p, err
-	}
-	p.authority.codexCredential.vaultSecretField, err = r.string(a, 6, 4096)
-	if err != nil {
-		return p, err
-	}
-	p.authority.workloadVault.mode, err = r.string(a, 7, 4096)
-	if err != nil {
-		return p, err
-	}
-	p.authority.workloadVault.address, err = r.string(a, 8, 4096)
-	if err != nil {
-		return p, err
-	}
-	p.authority.workloadVault.authMount, err = r.string(a, 9, 4096)
-	if err != nil {
-		return p, err
-	}
-	p.authority.workloadVault.authRole, err = r.string(a, 10, 4096)
-	if err != nil {
-		return p, err
-	}
-	p.authority.workloadVault.jwtAudience, err = r.string(a, 11, 4096)
-	if err != nil {
-		return p, err
-	}
-	p.authority.workloadZoneVaultConfigDigest, err = r.string(a, 12, 4096)
-	if err != nil {
-		return p, err
-	}
-	p.authority.trustMaterial.vaultCACert, err = r.bool(a, 13)
-	if err != nil {
-		return p, err
-	}
-	p.authority.trustMaterial.workloadTLSBundle, err = r.bool(a, 14)
-	if err != nil {
-		return p, err
-	}
 	p.runtimeSupportDigest, err = r.string(f, 12, 256)
 	if err != nil {
 		return p, err
 	}
-	p.runtimeIdentityTmpfsSize, err = func() (int64, error) { v, e := r.uint(f, 13, 8, 4294967295); return int64(v), e }()
-	if err != nil {
-		return p, err
-	}
-	j, err := r.object(f[13].value, 17, 3, 3)
+	j, err := r.object(f[12].value, 17, 3, 3)
 	if err != nil {
 		return p, err
 	}
@@ -653,7 +597,7 @@ func (r *privateReplayReader) plan(raw []byte) (resolvedPlanFacts, error) {
 }
 
 func (r *privateReplayReader) material(raw []byte) (resolvedMaterialFacts, error) {
-	f, err := r.object(raw, 5, 2, 2)
+	f, err := r.object(raw, 3, 2, 2)
 	if err != nil {
 		return resolvedMaterialFacts{}, err
 	}
@@ -719,23 +663,11 @@ func (r *privateReplayReader) material(raw []byte) (resolvedMaterialFacts, error
 		}
 		m.mounts = append(m.mounts, resolvedArchive)
 	}
-	if f[3].present {
-		if len(f[3].value) > 262144 {
-			return m, errPrivateReplayUnavailable
-		}
-		m.trust.vaultCACertBytes = bytes.Clone(f[3].value)
-	}
-	if f[4].present {
-		if len(f[4].value) > 262144 {
-			return m, errPrivateReplayUnavailable
-		}
-		m.trust.workloadTLSBundleBytes = bytes.Clone(f[4].value)
-	}
 	return m, nil
 }
 
 func (r *privateReplayReader) placement(raw []byte) (hostMaterializationContext, resolvedCustodyPlacement, error) {
-	f, err := r.object(raw, 6, 2, 2)
+	f, err := r.object(raw, 5, 2, 2)
 	if err != nil {
 		return hostMaterializationContext{}, resolvedCustodyPlacement{}, err
 	}
@@ -752,24 +684,20 @@ func (r *privateReplayReader) placement(raw []byte) (hostMaterializationContext,
 	if err != nil {
 		return hostMaterializationContext{}, resolvedCustodyPlacement{}, err
 	}
-	spire, err := r.string(f, 3, 4096)
+	datacenter, err := r.string(f, 3, 4096)
 	if err != nil {
 		return hostMaterializationContext{}, resolvedCustodyPlacement{}, err
 	}
-	datacenter, err := r.string(f, 4, 4096)
+	uid, err := r.uint(f, 4, 4, 4294967295)
 	if err != nil {
 		return hostMaterializationContext{}, resolvedCustodyPlacement{}, err
 	}
-	uid, err := r.uint(f, 5, 4, 4294967295)
-	if err != nil {
-		return hostMaterializationContext{}, resolvedCustodyPlacement{}, err
-	}
-	gid, err := r.uint(f, 6, 4, 4294967295)
+	gid, err := r.uint(f, 5, 4, 4294967295)
 	if err != nil {
 		return hostMaterializationContext{}, resolvedCustodyPlacement{}, err
 	}
 	owner := executionPlatformStateOwner{UID: int(uid), GID: int(gid)}
-	host := newHostMaterializationContext(staging, results, owner, spire, datacenter)
+	host := newHostMaterializationContext(staging, results, owner, datacenter)
 	return host, resolvedCustodyPlacement{stagingRootDir: staging, resultsRootDir: results}, nil
 }
 
@@ -888,7 +816,7 @@ func decodePrivateReplayOriginal(plaintext []byte, keys privateSyntheticKeyBundl
 	if intent.profile.present && intent.profile.value != "" && plan.runtimeProfile.name != intent.profile.value {
 		return privateVerifiedOriginal{}, errPrivateReplayUnavailable
 	}
-	if len(plan.runtimeCommand.arguments) < 12 || !slices.Equal(plan.runtimeCommand.arguments[12:], intent.argv.value) {
+	if len(plan.runtimeCommand.arguments) < boundCommandPrefixLength || !slices.Equal(plan.runtimeCommand.arguments[boundCommandPrefixLength:], intent.argv.value) {
 		return privateVerifiedOriginal{}, errPrivateReplayUnavailable
 	}
 	if len(intent.mounts.value) != len(plan.mounts) {

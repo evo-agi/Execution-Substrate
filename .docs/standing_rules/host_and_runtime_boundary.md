@@ -50,16 +50,14 @@ unrelated current EGS hardening v2 schema remains current.
   bounded checks. Those records do not establish current state, readiness, or
   apply authority and cannot be refreshed by the retired routes.
 - This tranche does not claim full ES/runtime de-root.
-- The root-start runtime helper, Nomad task `User: "0:0"`, helper-private
-  SPIRE traversal, broad root selector posture, and Vault/workload-zone
-  handoff remain bounded compatibility edges. Workstream F slice F1 removes
-  the broad root selector posture and the one shared Vault role with WI-3; it
-  keeps the other three.
-- The long-lived ES startup path keeps
-  `execution.spire_workload_api_socket_path` as a config-shape and submit
-  input only; runtime-helper failure to use that helper-private raw SPIRE path
-  remains explicit and fail closed. The retired helpers no longer prove that
-  host dependency.
+- The root-start runtime supervisor and Nomad task `User: "0:0"` remain bounded
+  compatibility edges. No run has a workload identity, so no run uses the SPIRE
+  Workload API socket or the workload-zone Vault. On a host that still has the
+  SPIRE entry all runs shared, the broad root selector posture remains until
+  the last step of WI-3b deletes the entry
+  (`.docs/system_overview/named_workload_identities.md`, section 3).
+- ES has no setting for the SPIRE Workload API socket and mounts neither the
+  socket nor its folder into a run.
 - Old root-era staging/results roots remain preserved as rollback/debug/evidence
   state until a later explicit cleanup/archive action after the rollback window
   expires; they must not be recursively re-owned or deleted by inertia.
@@ -108,10 +106,10 @@ Milestone 1 preserves these current boundaries:
 
 - Nomad remains lifecycle authority after ES submission.
 - ES remains a lifecycle projector, not a parallel scheduler.
-- The raw SPIRE Workload API socket remains helper-private.
-- Workloads see `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, not the raw SPIRE Workload
-  API socket.
-- Workload-side Vault credential acquisition remains preserved.
+- No run gets the raw SPIRE Workload API socket or the folder that holds it.
+- A run with an identity, which WI-3e brings, sees
+  `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, not the raw SPIRE Workload API socket, and
+  logs in to Vault itself.
 - ES does not fetch, mint, broker, store, rotate, parse, or validate Vault
   tokens.
 - Infrastructure Manager support bundles and readiness/support artifacts remain
@@ -123,10 +121,10 @@ Milestone 1 boundary posture matrix:
 | Surface | Posture | Rationale | Current evidence | Removal condition | Explicit non-claim |
 | --- | --- | --- | --- | --- | --- |
 | Nomad host client/server substrate | `blocker` | The current supported substrate still depends on a pre-managed non-dev Linux Nomad client/server. Upstream least-privilege guidance is to keep Nomad servers as narrow as feasible, but the Linux Nomad client remains a root-managed isolation boundary today and a rootless client is not the current supported/well-tested repo posture. | Supported-host qualification still requires a pre-managed non-dev Nomad baseline, `scripts/01_bringup.sh check` still treats Nomad readiness as an environment gate, and the landed ES happy paths still hand lifecycle authority to Nomad rather than replacing it. | Revisit only if a later separately documented substrate decision proves a supported client posture that does not depend on an unsupported rootless-client assumption while preserving Nomad as lifecycle authority. | Milestone 1 does not claim a rootless Nomad client or full Nomad least-privilege closeout. |
-| SPIRE raw-socket traversal and selector posture | `accepted MVP compatibility edge` | The workload-visible contract is already narrowed to `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, but the helper-private raw SPIRE path and the broad root selector scope remain explicit compatibility edges rather than a finished least-privilege identity model. | Slice `1A`/`1B` proof, runtime-helper source and tests that keep the raw SPIRE path out of workload env, and the remote runtime-identity helper summary preserve the helper-private boundary. Retired existing-host migration artifacts are historical evidence only and are not current boundary proof. | Revisit only through the later runtime-boundary redesign seam after a narrower helper principal or equivalent traversal model is documented and re-proved. Workstream F slice F1 removes the broad root selector scope with WI-3 and keeps the helper-private raw SPIRE path. | Workloads do not receive the raw SPIRE Workload API socket, and this milestone does not claim final SPIRE selector least privilege. |
-| Vault workload-side auth / workload-zone handoff | `accepted MVP compatibility edge` | The least-privilege direction is workload-side credential acquisition without ES token brokerage. The repo preserves that handoff boundary; where Vault host posture is operator-owned, the intended direction is a dedicated unprivileged Vault service account rather than root, but Milestone 1 does not widen ES contracts into full remote Vault lifecycle authority. | Useful credential flow completion is already landed, `scripts/remote_alpha_vault_workload_auth_check.sh` records bounded host-local evidence, and the current `authority_handoff` plus `readiness_not_claimed.*` vocabulary already preserve non-brokering, workload-side auth. | Revisit only if a later documented boundary change keeps workload-side auth intact and preserves the no-token-brokerage rule. | ES does not broker Vault tokens, and Vault/readiness summaries do not by themselves prove runtime-profile readiness or governed execution proof. |
-| ES runtime helper | `accepted MVP compatibility edge` | The current helper isolates privileged runtime bootstrap from the long-lived ES service path, but it still starts from root and therefore remains a bounded compatibility edge rather than a full runtime de-root result. | Runtime-helper tests, supported-local proof, helper-death/task-fatal behavior, and the remote runtime-identity helper summary all prove the current fail-closed helper boundary. | Revisit only if a later redesign re-proves equivalent runtime identity delivery, workload launch, and result-path guarantees with a narrower startup privilege model. | Milestone 1 does not claim rootless helper startup or full ES/runtime de-root. |
-| Nomad task user | `accepted MVP compatibility edge` | The current runtime companion still needs task-start `0:0` so it can create the helper-private SPIRE boundary and exec the workload as fixed non-root `10000:10000`. | The landed happy path still uses the current job-spec model, job-spec tests preserve `User: "0:0"`, and the runtime-helper/workload-boundary tests still depend on that task-start contract. | Revisit only as part of a broader runtime-boundary redesign that re-derives helper launch, workload launch, and SPIRE/Vault handoff together. | The current posture is not non-root task launch and not rootless workload orchestration. |
+| SPIRE raw-socket traversal and selector posture | `accepted MVP compatibility edge` | No run has a workload identity, so no run gets the SPIRE Workload API socket. The broad root selector scope matters only on a host that still has the SPIRE entry all runs shared. | `TestNoRunIsHandedAnIdentityOrAVault` in `es/admission` finds no mount from outside a run's own folder in any kind of run. Retired existing-host migration artifacts are historical evidence only and are not current boundary proof. | The last step of WI-3b deletes the shared entry on such a host. WI-3d registers one entry per name instead, for one container label, and keeps the raw SPIRE path private to the helper. | Workloads do not receive the raw SPIRE Workload API socket, and this milestone does not claim final SPIRE selector least privilege. |
+| Vault workload-side auth / workload-zone handoff | `accepted MVP compatibility edge` | No run logs in to Vault today. For a run with an identity, the least-privilege direction is workload-side credential acquisition without ES token brokerage. Where Vault host posture is operator-owned, the intended direction is a dedicated unprivileged Vault service account rather than root, but Milestone 1 does not widen ES contracts into full remote Vault lifecycle authority. | `authority_handoff` reports that the run has no identity, and `scripts/remote_alpha_vault_workload_auth_check.sh` still records bounded host-local evidence about the role all runs shared, with the `readiness_not_claimed.*` vocabulary. | Revisit only if a later documented boundary change keeps workload-side auth intact and preserves the no-token-brokerage rule. | ES does not broker Vault tokens, and Vault/readiness summaries do not by themselves prove runtime-profile readiness or governed execution proof. |
+| ES runtime supervisor and helper | `accepted MVP compatibility edge` | The supervisor isolates privileged runtime bootstrap from the long-lived ES service path, but it still starts from root and therefore remains a bounded compatibility edge rather than a full runtime de-root result. No run starts the identity helper today. | Tests of `es/runtimehelper` and of the default profile in `es/app` prove the current fail-closed boundary. | Revisit only if a later redesign re-proves equivalent workload launch, result-path guarantees and, once WI-3e brings it back, runtime identity delivery with a narrower startup privilege model. | Milestone 1 does not claim rootless supervisor startup or full ES/runtime de-root. |
+| Nomad task user | `accepted MVP compatibility edge` | The supervisor still needs task-start `0:0` so it can prepare the run's folders and exec the workload as fixed non-root `10000:10000`. | The landed happy path still uses the current job-spec model, job-spec tests preserve `User: "0:0"`, and the supervisor/workload-boundary tests still depend on that task-start contract. | Revisit only as part of a broader runtime-boundary redesign that re-derives supervisor launch, workload launch, and SPIRE/Vault handoff together. | The current posture is not non-root task launch and not rootless workload orchestration. |
 | Evidence/support artifacts | `accepted MVP compatibility edge` | Privilege-sensitive host evidence collection may still be necessary, but it must stay outside ES/CP authority boundaries and must not backdoor a broader runtime claim. | Remote doctor output, support-bundle summaries, staged-helper records, and apply summaries are all already documented as evidence/projection/provenance only. | Revisit only if later operator tooling reduces privileged collection without weakening the non-authority and non-proof boundary. | Support bundles, readiness reports, and apply summaries are not ES/CP/IM authority and are not governed execution proof by themselves. |
 
 Milestone 1 now also carries one repo-owned Remote Alpha runtime/security

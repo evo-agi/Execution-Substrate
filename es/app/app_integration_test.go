@@ -40,7 +40,6 @@ import (
 	"execution-substrate/es/controlstate"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/contracts/evidence"
-	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 func TestPrepareFlowReturnsBoundedPreflightSuccess(t *testing.T) {
@@ -111,26 +110,6 @@ func TestPrepareReturns403WhenArtifactIsRevoked(t *testing.T) {
 	assertPrepareError(t, stack, http.StatusForbidden, codeArtifactRevoked)
 }
 
-func TestStartupGuaranteeDoesNotFetchWorkloadZoneVaultBlobBeforeServing(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		opts stackOptions
-	}{
-		{name: "missing_blob", opts: stackOptions{MissingVaultBlob: true}},
-		{name: "corrupt_blob", opts: stackOptions{CorruptVaultBlob: true}},
-		{name: "invalid_blob_shape", opts: stackOptions{InvalidVaultBlobShape: true}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			stack := startStack(t, tc.opts)
-			if !stack.es.Started() {
-				t.Fatalf("expected ES to be started before runtime-config blob is fetched during prepare")
-			}
-
-			assertPrepareError(t, stack, http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable)
-		})
-	}
-}
-
 func TestPrepareIgnoresCorruptManifestWhenEvidenceIsPresent(t *testing.T) {
 	stack := startStack(t, stackOptions{CorruptManifest: true})
 	assertPrepareSuccess(t, stack)
@@ -181,34 +160,6 @@ func TestStartFailsWhenTrustModelVerificationIsInvalid(t *testing.T) {
 	}
 }
 
-func TestStartupGuaranteeRejectsMissingWorkloadZoneVaultConfigRefBeforeServing(t *testing.T) {
-	stack := startDependencyStack(t, stackOptions{})
-	defer stack.shutdownAll(t)
-
-	cfg := buildESConfig(stack, func(cfg *esconfig.Config) {
-		cfg.RuntimeConfig.WorkloadZoneVaultConfigRef = runtimeconfig.WorkloadZoneVaultConfigRef{}
-	})
-
-	if _, err := esapp.New(cfg); err == nil || !strings.Contains(err.Error(), "runtime_config.workload_zone_vault_config_ref") {
-		t.Fatalf("expected missing workload-zone vault config ref startup failure, got %v", err)
-	}
-}
-
-func TestStartupGuaranteeRejectsInvalidWorkloadZoneVaultConfigRefBeforeServing(t *testing.T) {
-	stack := startDependencyStack(t, stackOptions{})
-	defer stack.shutdownAll(t)
-
-	cfg := buildESConfig(stack, func(cfg *esconfig.Config) {
-		cfg.RuntimeConfig.WorkloadZoneVaultConfigRef = runtimeconfig.WorkloadZoneVaultConfigRef{
-			Digest: "sha256:not-a-real-digest",
-		}
-	})
-
-	if _, err := esapp.New(cfg); err == nil || !strings.Contains(err.Error(), "runtime_config.workload_zone_vault_config_ref") {
-		t.Fatalf("expected invalid workload-zone vault config ref startup failure, got %v", err)
-	}
-}
-
 func TestPrepareWithoutClientCertFailsTLSHandshake(t *testing.T) {
 	stack := startStack(t, stackOptions{})
 
@@ -232,12 +183,12 @@ func TestPrepareReturns403WhenCallerIsDisallowed(t *testing.T) {
 	}
 }
 
-func TestPrepareAllowsConfiguredControlPlaneCaller(t *testing.T) {
+func TestPrepareAllowsConfiguredServiceCaller(t *testing.T) {
 	stack := startStack(t, stackOptions{
-		AllowedExecutionCallerPrefixes: []string{"service/control-plane"},
+		AllowedExecutionCallerPrefixes: []string{"service/release-bot"},
 	})
 
-	response := doJSONRequest(t, stack.es.Addr(), http.MethodPost, "/v1/executions:prepare", stack.fixture.clientTLSConfig(t, "service/control-plane", false), buildPrepareRequestBody(t, stack))
+	response := doJSONRequest(t, stack.es.Addr(), http.MethodPost, "/v1/executions:prepare", stack.fixture.clientTLSConfig(t, "service/release-bot", false), buildPrepareRequestBody(t, stack))
 	defer response.Body.Close()
 
 	if response.StatusCode != http.StatusOK {
@@ -294,7 +245,7 @@ func TestPrepareAppliesConfiguredNamespaceIssuers(t *testing.T) {
 // for the same artifact that requests the network, get different answers
 // when the one grant names only one of them.
 func TestPrepareGivesTheNetworkOnlyToTheCallerItsGrantNames(t *testing.T) {
-	const operator, controlPlane = "operator/local", "service/control-plane"
+	const operator, other = "operator/local", "user/alice"
 	grantTo := func(caller string) func(string) *esconfig.AdmissionPolicyConfig {
 		return func(keyID string) *esconfig.AdmissionPolicyConfig {
 			reaches := true
@@ -312,14 +263,14 @@ func TestPrepareGivesTheNetworkOnlyToTheCallerItsGrantNames(t *testing.T) {
 			}}
 		}
 	}
-	for _, granted := range []string{operator, controlPlane} {
+	for _, granted := range []string{operator, other} {
 		t.Run("grant names "+granted, func(t *testing.T) {
 			stack := startStack(t, stackOptions{
-				AllowedExecutionCallerPrefixes: []string{operator, controlPlane},
+				AllowedExecutionCallerPrefixes: []string{operator, other},
 				NetworkAccess:                  true,
 				AdmissionPolicy:                grantTo(granted),
 			})
-			for _, caller := range []string{operator, controlPlane} {
+			for _, caller := range []string{operator, other} {
 				response := doJSONRequest(t, stack.es.Addr(), http.MethodPost, "/v1/executions:prepare", stack.fixture.clientTLSConfig(t, caller, false), buildPrepareRequestBody(t, stack))
 				body := mustReadBody(t, response.Body)
 				response.Body.Close()
@@ -462,32 +413,27 @@ func TestPrepareReturns400WhenJSONIsMalformed(t *testing.T) {
 }
 
 const (
-	codeInvalidRequest               = "invalid_request"
-	codeArtifactEvidenceNotFound     = "artifact_evidence_not_found"
-	codeArtifactEvidenceUnavailable  = "artifact_evidence_unavailable"
-	codeManifestNotFound             = "manifest_not_found"
-	codeProvenanceNotFound           = "provenance_not_found"
-	codeDerivationMetadataNotFound   = "derivation_metadata_not_found"
-	codeBindingNotFound              = "workload_identity_binding_not_found"
-	codeAttestationNotFound          = "derivation_attestation_not_found"
-	codeSignerNotAllowed             = "signer_not_allowed"
-	codeSignerRevoked                = "signer_revoked"
-	codeArtifactRevoked              = "artifact_revoked"
-	codeWorkloadZoneVaultUnavailable = "workload_zone_vault_unavailable"
+	codeInvalidRequest              = "invalid_request"
+	codeArtifactEvidenceNotFound    = "artifact_evidence_not_found"
+	codeArtifactEvidenceUnavailable = "artifact_evidence_unavailable"
+	codeManifestNotFound            = "manifest_not_found"
+	codeProvenanceNotFound          = "provenance_not_found"
+	codeDerivationMetadataNotFound  = "derivation_metadata_not_found"
+	codeBindingNotFound             = "workload_identity_binding_not_found"
+	codeAttestationNotFound         = "derivation_attestation_not_found"
+	codeSignerNotAllowed            = "signer_not_allowed"
+	codeSignerRevoked               = "signer_revoked"
+	codeArtifactRevoked             = "artifact_revoked"
 )
 
 type stackOptions struct {
 	MissingManifest                bool
 	MissingEvidence                bool
-	MissingVaultBlob               bool
-	CorruptVaultBlob               bool
-	InvalidVaultBlobShape          bool
 	CorruptManifest                bool
 	CorruptEvidence                bool
 	DisallowedSigner               bool
 	RevokedSigner                  bool
 	RevokedArtifact                bool
-	DefaultAuthMode                esconfig.WorkloadVaultAuthMode
 	AllowedExecutionCallerPrefixes []string
 	// NamespaceIssuers, when set, returns security.namespace_issuers for
 	// the stack's TLS fixture.
@@ -528,9 +474,8 @@ type testStack struct {
 	// the stack opens in turn.
 	stateDir string
 
-	artifactDigest          string
-	intentDigest            string
-	workloadZoneVaultDigest string
+	artifactDigest string
+	intentDigest   string
 }
 
 func startStack(t *testing.T, opts stackOptions) *testStack {
@@ -538,9 +483,6 @@ func startStack(t *testing.T, opts stackOptions) *testStack {
 
 	stack := startDependencyStack(t, opts)
 	cfg := buildESConfig(stack, func(cfg *esconfig.Config) {
-		if opts.DefaultAuthMode != "" {
-			cfg.WorkloadVaultAuth.DefaultMode = opts.DefaultAuthMode
-		}
 		if len(opts.AllowedExecutionCallerPrefixes) > 0 {
 			cfg.Authorization.AllowedSPIFFEPathPrefixes = append([]string(nil), opts.AllowedExecutionCallerPrefixes...)
 			cfg.AdmissionPolicy = todaysWorkloadGrants(cfg.Authorization.AllowedSPIFFEPathPrefixes, stack.fixture.agsKeyID)
@@ -623,36 +565,11 @@ func startDependencyStack(t *testing.T, opts stackOptions) *testStack {
 	descriptorBytes := artifactDescriptorJSON(t, artifactDigest, "static-service", intentDigest, evidenceDigest, payloadDigest, manifestDigest)
 	descriptorDigest := writeBlobBytes(t, rootDir, descriptorBytes)
 
-	workloadZoneVaultBytes := mustMarshalJSON(t, map[string]any{
-		"vault_config": map[string]any{
-			"address":      "https://vault.internal:8200",
-			"auth_mount":   "jwt",
-			"auth_role":    "service_execution",
-			"jwt_audience": "vault",
-		},
-	})
-	if opts.InvalidVaultBlobShape {
-		workloadZoneVaultBytes = mustMarshalJSON(t, map[string]any{
-			"vault_config": map[string]any{
-				"address":      "https://vault.internal:8200",
-				"auth_mount":   "jwt",
-				"jwt_audience": "vault",
-			},
-		})
-	}
-	workloadZoneVaultDigest := writeBlobBytes(t, rootDir, workloadZoneVaultBytes)
-
 	if opts.MissingManifest {
 		removeBlob(t, rootDir, manifestDigest)
 	}
 	if opts.MissingEvidence {
 		removeBlob(t, rootDir, evidenceDigest)
-	}
-	if opts.MissingVaultBlob {
-		removeBlob(t, rootDir, workloadZoneVaultDigest)
-	}
-	if opts.CorruptVaultBlob {
-		corruptBlob(t, rootDir, workloadZoneVaultDigest)
 	}
 	if opts.CorruptManifest {
 		corruptBlob(t, rootDir, manifestDigest)
@@ -770,17 +687,11 @@ func startDependencyStack(t *testing.T, opts stackOptions) *testStack {
 
 	stack.artifactDigest = artifactDigest
 	stack.intentDigest = intentDigest
-	stack.workloadZoneVaultDigest = workloadZoneVaultDigest
 
 	return stack
 }
 
 func buildESConfig(stack *testStack, mutate func(*esconfig.Config)) esconfig.Config {
-	defaultMode := esconfig.WorkloadVaultAuthModeVaultIdentityJWT
-	if mutate == nil {
-		// no-op
-	}
-
 	cfg := esconfig.Config{
 		State: esconfig.StateConfig{Dir: stack.stateDir},
 		HTTP: esconfig.HTTPConfig{
@@ -820,11 +731,6 @@ func buildESConfig(stack *testStack, mutate func(*esconfig.Config)) esconfig.Con
 				TimeoutSeconds: 5,
 			},
 		},
-		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
-				Digest: stack.workloadZoneVaultDigest,
-			},
-		},
 		Verification: esconfig.VerificationConfig{
 			TrustModel: esconfig.SignerVerifierConfig{
 				Algorithm:    "ed25519",
@@ -846,9 +752,6 @@ func buildESConfig(stack *testStack, mutate func(*esconfig.Config)) esconfig.Con
 				KeyID:        stack.fixture.agsKeyID,
 				PublicKeyHex: stack.fixture.agsPublicKeyHex,
 			},
-		},
-		WorkloadVaultAuth: esconfig.WorkloadVaultAuthConfig{
-			DefaultMode: defaultMode,
 		},
 	}
 

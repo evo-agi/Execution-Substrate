@@ -370,8 +370,8 @@ func (r *step8Rig) requireUnchanged(t *testing.T, path, caller string, wantStatu
 func TestRevocationRunbookStep8RemovesEveryEntryThatLetsTheCallerPublish(t *testing.T) {
 	rig := newStep8Rig(t)
 	t.Run("own entry", func(t *testing.T) {
-		path := rig.write(t, rig.config(t, "operator/local", "service/control-plane", "user/alice"))
-		rig.requireRemoved(t, path, "service/control-plane", []string{"removed 'service/control-plane'"}, []string{"operator/local", "user/alice"})
+		path := rig.write(t, rig.config(t, "operator/local", "service/release-bot", "user/alice"))
+		rig.requireRemoved(t, path, "service/release-bot", []string{"removed 'service/release-bot'"}, []string{"operator/local", "user/alice"})
 	})
 	t.Run("every copy", func(t *testing.T) {
 		path := rig.write(t, rig.config(t, "service/ci", "operator/local", "service/ci"))
@@ -409,15 +409,15 @@ func TestRevocationRunbookStep8RemovesEveryEntryThatLetsTheCallerPublish(t *test
 		rig.requireRemoved(t, path, "User/alice", []string{"removed 'User/alice'"}, []string{"operator/local"})
 	})
 	t.Run("an entry in another case is another caller", func(t *testing.T) {
-		path := rig.write(t, rig.config(t, "operator/local", "Service/control-plane", "service/control-plane"))
-		rig.requireRemoved(t, path, "service/control-plane", []string{"removed 'service/control-plane'"}, []string{"operator/local", "Service/control-plane"})
+		path := rig.write(t, rig.config(t, "operator/local", "Service/control-plane", "service/release-bot"))
+		rig.requireRemoved(t, path, "service/release-bot", []string{"removed 'service/release-bot'"}, []string{"operator/local", "Service/control-plane"})
 	})
 	t.Run("no entry", func(t *testing.T) {
 		// An entry that only begins like the caller's path, and one below
 		// it, do not let it publish (internal/callerallowlist.Matches).
-		path := rig.write(t, rig.config(t, "operator/local", "service/control", "service/control-plane/worker"))
-		rig.requireUnchanged(t, path, "service/control-plane", 0,
-			"no entry lets service/control-plane publish; the file is unchanged\nallowed_spiffe_path_prefixes: ['operator/local', 'service/control', 'service/control-plane/worker']\n", "")
+		path := rig.write(t, rig.config(t, "operator/local", "service/control", "service/release-bot/worker"))
+		rig.requireUnchanged(t, path, "service/release-bot", 0,
+			"no entry lets service/release-bot publish; the file is unchanged\nallowed_spiffe_path_prefixes: ['operator/local', 'service/control', 'service/release-bot/worker']\n", "")
 	})
 }
 
@@ -440,7 +440,7 @@ func TestRevocationRunbookStep8RefusesAndChangesNothing(t *testing.T) {
 		t.Run("caller "+caller, func(t *testing.T) {
 			path := rig.write(t, rig.config(t, "operator/local", "service/ci"))
 			rig.requireUnchanged(t, path, caller, 1, "",
-				"CALLER must be the caller's SPIFFE path without spiffe://execution.internal/, such as service/control-plane; nothing changed\n")
+				"CALLER must be the caller's SPIFFE path without spiffe://execution.internal/, such as user/alice; nothing changed\n")
 		})
 	}
 	t.Run("symbolic link", func(t *testing.T) {

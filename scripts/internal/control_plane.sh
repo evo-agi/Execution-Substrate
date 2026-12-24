@@ -724,7 +724,6 @@ if service == "ars":
 elif service == "es":
     staging_root = get_path("execution", "staging_root_dir")
     results_root = get_path("execution", "results_root_dir")
-    spire_socket = get_path("execution", "spire_workload_api_socket_path")
     state_dir = get_exact_path("state", "dir")
     # A lone surrogate or U+FFFD in state.dir is es_state_dir_host_check.py's
     # to refuse, in one line, before any container starts; printed here, a
@@ -737,8 +736,6 @@ elif service == "es":
         rw_dirs.add(os.path.normpath(staging_root))
     if results_root and os.path.isabs(results_root):
         rw_dirs.add(os.path.normpath(results_root))
-    if spire_socket and os.path.isabs(spire_socket):
-        ro_files.add(os.path.normpath(spire_socket))
 
 def is_ancestor(parent, child):
     if parent == child:

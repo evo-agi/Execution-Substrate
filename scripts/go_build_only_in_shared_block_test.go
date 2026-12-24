@@ -38,8 +38,6 @@ import (
 var goBuildExceptions = map[string]string{
 	"scripts/72_supported_local_setup.sh": "supported-local setup: builds es-runtime-support and runs repository helpers " +
 		"for the developer's own local Docker setup; root on the box installs nothing it builds",
-	"scripts/73_supported_local_proof.sh": "supported-local proof: builds a test binary for the developer's own local " +
-		"Docker setup; root on the box installs nothing it builds",
 	"scripts/generate_control_plane_dockerfile.sh": "prints the go build lines of a Dockerfile, which run inside the image " +
 		"build, not on a host",
 }

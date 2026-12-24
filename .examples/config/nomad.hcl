@@ -43,7 +43,7 @@ client {
 # that driver is enabled and the Docker plugin is limited (audit INF-02): no
 # privileged containers, and only the capabilities the helper uses to prepare
 # a run and drop to the workload user. ES's bind mounts need volumes enabled.
-# Runtime profile images must survive image garbage collection.
+# ES's local base image must survive image garbage collection.
 plugin "docker" {
   config {
     allow_privileged = false

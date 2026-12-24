@@ -76,7 +76,7 @@ func (s *signingKeyRenderSetup) bash(script string, extraEnv ...string) (string,
 // render runs setup's renderer.
 func (s *signingKeyRenderSetup) render() (string, error) {
 	return s.bash(`SUPPORTED_LOCAL_NOMAD_SERVER_SPKI_SHA256="` + strings.Repeat("ab", 32) + `"
-write_runtime_blob_and_configs "$SUPPORTED_LOCAL_PROOF_DIR" "https://127.0.0.1:18460" "jwt" "service_execution" "vault" "execution-substrate/control-plane-normal-shell:supported-local" "/usr/local/bin/codex" "proof-secrets/data/codex-runtime-profile" "api_key"`)
+write_runtime_configs "$SUPPORTED_LOCAL_PROOF_DIR"`)
 }
 
 // refused renders and requires a refusal that says want and leaves no config.
@@ -331,6 +331,90 @@ generate_supported_local_signing_keys "$SUPPORTED_LOCAL_PROOF_DIR"`); err != nil
 	}
 	if info, err := os.Lstat(runtimeDir); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
 		t.Fatalf("ARS runtime directory = %v (err=%v), want a directory of mode 0700", info, err)
+	}
+}
+
+// TestSupportedLocalRendererWritesEachValueWhereItBelongs renders the
+// configs with a value of its own in each setting. The renderer takes its 24
+// values by position, so one that moved lands in another field. It also holds
+// the callers setup allows: AGS and ES admit the operator and nobody else,
+// and only the operator's own runs get a grant.
+func TestSupportedLocalRendererWritesEachValueWhereItBelongs(t *testing.T) {
+	skipUnlessSupportedLocalHost(t)
+	s := newSigningKeyRenderSetup(t)
+	if output, err := s.bash(`generate_supported_local_signing_keys "$SUPPORTED_LOCAL_PROOF_DIR"`); err != nil {
+		t.Fatalf("generate_supported_local_signing_keys: %v\n%s", err, output)
+	}
+	pin := strings.Repeat("cd", 32)
+	if output, err := s.bash(`SUPPORTED_LOCAL_NOMAD_SERVER_SPKI_SHA256="`+pin+`"
+write_runtime_configs "$SUPPORTED_LOCAL_PROOF_DIR"`,
+		"SUPPORTED_LOCAL_PORT_BASE=21000", "SUPPORTED_LOCAL_PROOF_ID=test-proof", "SUPPORTED_LOCAL_ES_STATE_PARENT=/test-state",
+		"SUPPORTED_LOCAL_RUNTIME_SUPPORT_BINARY=/test-support", "SUPPORTED_LOCAL_NOMAD_PORT=21099", "SUPPORTED_LOCAL_NOMAD_CACERT=/test-nomad-ca.pem",
+	); err != nil {
+		t.Fatalf("render: %v\n%s", err, output)
+	}
+	values := map[string]any{}
+	var walk func(path string, value any)
+	walk = func(path string, value any) {
+		if object, ok := value.(map[string]any); ok {
+			for key, child := range object {
+				walk(path+"."+key, child)
+			}
+			return
+		}
+		values[path] = value
+	}
+	for _, name := range []string{"ars", "egs", "ags", "es"} {
+		data, err := os.ReadFile(filepath.Join(s.proof, name+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var config map[string]any
+		if err := json.Unmarshal(data, &config); err != nil {
+			t.Fatal(err)
+		}
+		walk(name, config)
+	}
+	const ars, egs = "https://127.0.0.1:21002", "https://127.0.0.1:21003"
+	const arsHost, egsHost = "server.artifact-registry.internal", "server.execution-governance.internal"
+	for path, want := range map[string]any{
+		"ars.http.port": 21002.0, "egs.http.port": 21003.0, "ags.http.port": 21004.0, "es.http.port": 21005.0,
+		"ars.storage.root_dir":                             filepath.Join(s.proof, "ars-storage"),
+		"ars.storage.index_file":                           filepath.Join(s.proof, "artifact-index.json"),
+		"ags.dependencies.artifact_registry.base_url":      ars,
+		"ags.dependencies.artifact_registry.server_name":   arsHost,
+		"es.dependencies.artifact_registry.base_url":       ars,
+		"es.dependencies.artifact_registry.server_name":    arsHost,
+		"es.dependencies.execution_governance.base_url":    egs,
+		"es.dependencies.execution_governance.server_name": egsHost,
+		"es.execution.staging_root_dir":                    filepath.Join(s.proof, "es-staging"),
+		"es.execution.results_root_dir":                    filepath.Join(s.proof, "es-results"),
+		"es.execution.runtime_support_binary":              "/test-support",
+		"es.execution.retained_result_auth.store_id":       "stable_store",
+		"es.execution.retained_result_auth.key_id":         "stable_key",
+		"es.execution.retained_result_auth.key_file":       s.authKey,
+		"es.nomad.base_url":                                "https://127.0.0.1:21099",
+		"es.nomad.server_name":                             "server.global.nomad",
+		"es.nomad.root_ca_file":                            "/test-nomad-ca.pem",
+		"es.nomad.server_spki_sha256":                      pin,
+		"es.nomad.token_file":                              filepath.Join(s.aclDir, "es-token"),
+		"es.state.dir":                                     "/test-state/test-proof/es-state",
+	} {
+		if values[path] != want {
+			t.Errorf("%s = %v, want %v", path, values[path], want)
+		}
+	}
+	for _, path := range []string{"ags.authorization.allowed_spiffe_path_prefixes", "es.authorization.allowed_spiffe_path_prefixes"} {
+		if got, err := json.Marshal(values[path]); err != nil || string(got) != `["operator/local"]` {
+			t.Errorf("%s = %s (%v), want the operator alone", path, got, err)
+		}
+	}
+	grants, err := json.Marshal(values["es.admission_policy.workload_grants.rules"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `[{"artifact_type":"static-script","caller_principal":"spiffe://execution.internal/operator/local","egress_lane":"unrestricted","id":"operator-local-default","publisher_principal":"spiffe://execution.internal/operator/local","runtime_profile":"static-script/default","signer_key_id":"` + values["ags.signer.key_id"].(string) + `"}]`; string(grants) != want {
+		t.Errorf("workload grants = %s, want %s", grants, want)
 	}
 }
 

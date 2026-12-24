@@ -33,7 +33,7 @@ Required for up:
   ARS_CONFIG EGS_CONFIG AGS_CONFIG ES_CONFIG
   ARS_URL EGS_URL AGS_URL ES_URL
   CA_CERT
-  CALLER_CERT and CALLER_KEY, or ARS_READ_CERT and ARS_READ_KEY
+  CALLER_CERT and CALLER_KEY
 
 Required additionally for full profile:
   NOMAD_CONFIG
@@ -108,7 +108,6 @@ require_bringup_common_env() {
     require_env "${name}"
   done
   require_readable_env CA_CERT
-  resolve_ars_read_credentials >/dev/null
   resolve_health_check_credentials >/dev/null
 
   if [[ "${profile}" == "full" ]]; then
@@ -134,7 +133,6 @@ require_bringup_check_env() {
   require_env ES_URL
   require_readable_env CA_CERT
   require_readable_env ES_CONFIG
-  resolve_ars_read_credentials >/dev/null
   resolve_health_check_credentials >/dev/null
 
   if [[ "${profile}" == "full" ]]; then
@@ -322,7 +320,6 @@ cmd_up() {
   ARS_STORAGE_CHECK_PASSED_FILE="${ars_check_passed}" start_managed_service "ars" "${SCRIPT_DIR}/02_start_ars.sh"
   wait_for_ars_storage_check "${ars_check_passed}"
   wait_for_service_ready "artifact-registry" "${ARS_URL}" "$(resolve_value ARS_RESOLVE)" "${READY_TIMEOUT_SECONDS}"
-  check_workload_zone_vault_blob "${ES_CONFIG}" "$(resolve_value ARS_RESOLVE)"
 
   start_managed_service "egs" "${SCRIPT_DIR}/03_start_egs.sh"
   wait_for_service_ready "execution-governance" "${EGS_URL}" "$(resolve_value EGS_RESOLVE)" "${READY_TIMEOUT_SECONDS}"
@@ -341,12 +338,12 @@ cmd_up() {
   start_managed_service "es" "${SCRIPT_DIR}/05_start_es.sh"
   wait_for_service_ready "execution" "${ES_URL}" "$(resolve_value ES_RESOLVE)" "${READY_TIMEOUT_SECONDS}"
   if [[ "${PROFILE}" == "full" ]]; then
-    echo "prepare-ready: true (service health is up and the workload-zone Vault runtime-config blob has already been verified; submit readiness still depends on Docker and Nomad)"
+    echo "prepare-ready: true (service health is up; submit readiness still depends on Docker and Nomad)"
   else
     echo "prepare-ready: true (prepare-only profile; submit readiness is intentionally skipped)"
   fi
 
-  VERIFY_RUNTIME_CONFIG=1 "${SCRIPT_DIR}/10_health_check.sh"
+  "${SCRIPT_DIR}/10_health_check.sh"
 
   trap - EXIT
   echo
@@ -371,7 +368,7 @@ cmd_up() {
 cmd_check() {
   require_bringup_check_env "${PROFILE}"
   default_bringup_nomad_token_file
-  VERIFY_RUNTIME_CONFIG=1 "${SCRIPT_DIR}/10_health_check.sh"
+  "${SCRIPT_DIR}/10_health_check.sh"
 }
 
 cmd_down() {

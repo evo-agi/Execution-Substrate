@@ -240,8 +240,8 @@ func TestClaimLedgerCitesThisRepositoryBySection(t *testing.T) {
 		"The Infrastructure Manager ranges match its commit `3c9d21b03fa5756ca853ecaaf7b0314ade647fea`",
 		"No Control Plane commit was recorded",
 	)
-	if links := strings.Count(ledger, "ES [`"); links < 50 {
-		t.Errorf("%s has %d section links into this repository, want the 50 or more it cites", claimLedgerPath, links)
+	if links := strings.Count(ledger, "ES [`"); links < 48 {
+		t.Errorf("%s has %d section links into this repository, want the 48 or more it cites", claimLedgerPath, links)
 	}
 }
 

@@ -313,17 +313,17 @@ these replacements: TLV 6 leaf 2 is the 32-byte qualified OCI content digest
 and leaf 4 is proof kind u8=2 (installed qualification for native, explicit
 fixture authority for proof), leaf 1 equals the digest-pinned resolved image,
 and issuer and topology equal qualified frozen facts. TLV 7 has exact qualified
-staging/results/SPIRE/datacenter strings and UID/GID. TLV 8 leaf 1 is the
+staging/results/datacenter strings and UID/GID. TLV 8 leaf 1 is the
 ASCII literal `operational_local_v2`. TLV 9 wrapper and payload leaves are
 u16=3. TLV 10 is u8=3. Each original and resolved plan contains zero additional
 mount items, network false and the exact selected mode/profile/job shape.
 
-TLV 11 uses a count of 15 followed by present ordered TLVs: (1) deployment
+TLV 11 uses a count of 14 followed by present ordered TLVs: (1) deployment
 format u16=1, (2) installation B32, (3) epoch u64, (4) provider installation
 B32, (5) endpoint TLS leaf SPKI SHA-256 B32, (6) endpoint HTTPS DNS name,
 (7) port u16 1..65535, (8) region, (9) datacenter, (10) namespace,
-(11) staging parent, (12) results root, (13) SPIRE socket path,
-(14) provider build B32, (15) expanded Job template digest B32. B32 means
+(11) staging parent, (12) results root,
+(13) provider build B32, (14) expanded Job template digest B32. B32 means
 32 raw bytes, zero refused for identity/key/proof fields. Provider installation
 is a separately provisioned nonzero random identity for one qualified Raft
 domain. Build is SHA-256 of the commissioned installed executable. The
@@ -1443,13 +1443,9 @@ close and withhold.
 
 The allowed tree has root and exact entries `payload`,
 `payload/artifact.tar.gz`, `run`, `run/platform`,
-`run/platform/es-runtime-support`, and `run/result`. When original CA/TLS
-applicability is true include both `run/platform/workload-vault-ca.pem` and
-`run/platform/workload-ca-bundle.pem`, otherwise neither. Directories and
-support executable mode 0750, payload archive 0600, trust files 0640, exact
-commissioned uid/gid.
-Result directory is empty before dispatch. Artifact, support and optional
-trust file bytes are the corresponding exact retained leaves. Each file at
+`run/platform/es-runtime-support`, and `run/result`. Directories and
+support executable mode 0750, payload archive 0600, exact commissioned uid/gid.
+Result directory is empty before dispatch. Artifact and support bytes are the corresponding exact retained leaves. Each file at
 most 262144 bytes, aggregate at most 1048576, at most eight child entries,
 and no extra names. Relative path ≤128 ASCII bytes, depth ≤3, exact list
 only. Refuse symlinks, file links other than nlink=1, cross-device paths,
@@ -1531,19 +1527,15 @@ additional submitted keys:
 | Location | Fields and selected values |
 | --- | --- |
 | Job | ID and Name both target job ID, Region and Namespace from L, Type batch, Datacenters singleton frozen DC, Priority 50, Meta, TaskGroups singleton |
-| Job.Meta | run_id is exact RunRef, execution_substrate.authority_handoff.schema is the literal v1, execution_substrate.authority_handoff.runtime_profile is frozen selected profile, execution_substrate.authority_handoff.workload_zone_vault_config_digest is exact captured zone digest. Only final wire adds es_operational_correlation_v1. |
+| Job.Meta | run_id is exact RunRef, execution_substrate.authority_handoff.schema is the literal v1, execution_substrate.authority_handoff.runtime_profile is frozen selected profile. Only final wire adds es_operational_correlation_v1. |
 | TaskGroups[0] | Name and Count from PB1-frozen job envelope (count 1), RestartPolicy Attempts/Mode/Interval/Delay and ReschedulePolicy Attempts/Unlimited/Delay/DelayFunction/MaxDelay from that envelope, Tasks singleton |
 | Tasks[0] | Name/Driver/User from envelope, driver docker, Env exact existing rendered runtime map including frozen authority handoff, Resources CPU/MemoryMB from retained plan, Meta exactly run_id/artifact_digest/derivation_spec_digest/output_id from run and retained plan, Config |
-| Config | image is qualified digest-pinned runtime image, command/args exact resolved supervisor command, privileged/security_opt exact qualified envelope, mounts exact built-in layout mapping for payload/run/SPIRE, network_mode is none. No added workload mount, alternate credential/image or network mode. |
+| Config | image is qualified digest-pinned runtime image, command/args exact resolved supervisor command, privileged/security_opt exact qualified envelope, mounts exact built-in layout mapping for payload/run, network_mode is none. No added workload mount, alternate credential/image or network mode. |
 
-The four Config.mounts entries, in order, are dictionaries with exactly
+The two Config.mounts entries, in order, are dictionaries with exactly
 these fields. First, type=bind, source=<staging parent>/<RunRef>/payload,
 target=/execution/staged, readonly=true. Second, type=bind,
 source=<staging parent>/<RunRef>/run, target=/execution/run, readonly=false.
-Third, type=tmpfs, target=/run/es-runtime-identity/<RunRef>, readonly=false,
-and tmpfs_options with sole size key equal to retained identity tmpfs uint64.
-Fourth, type=bind, source=directory of the frozen SPIRE socket, target=
-/run/es-runtime-identity/<RunRef>/internal/source, readonly=true.
 Check the existing qualified ownership contract for these layers. Require
 native qualification to prove mutable writes isolated from retained inputs.
 No runtime script, alternate Job builder or native adapter is created in

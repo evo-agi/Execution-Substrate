@@ -193,9 +193,8 @@ func AuthenticatedCallerPrincipal(ctx context.Context) string {
 }
 
 // decideWorkloadGrants runs in the shared :prepare and :submit admission
-// path, after evidence verification and the workload-zone Vault config read,
-// and before the content policies, so a refused run fetches no payload for
-// policy inspection.
+// path, after evidence verification and before the content policies, so a
+// refused run fetches no payload for policy inspection.
 //
 // The effective runtime profile comes from the runtime-profile gate itself,
 // resolveExecutionRuntimeProfile, so the grant code keeps no list of profile

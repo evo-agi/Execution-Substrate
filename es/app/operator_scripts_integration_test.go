@@ -25,30 +25,16 @@ import (
 	egsconfig "execution-substrate/egs/config"
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
-	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 	requireBringupCapabilities(t)
-	requireRuntimeIdentityCapabilities(t)
+	requireHealthyDockerBackedNomadClient(t)
 	keepWorkspace := os.Getenv("EXECUTION_PLATFORM_KEEP_TEST_WORKSPACE") == "1"
 
 	repoRoot := executionPlatformRepoRoot(t)
 	rootDir := newExecutionWorkspaceTempDir(t, "bringup-script-")
 	fixture := newTLSFixture(t)
-	dockerGateway := dockerBridgeGateway(t)
-	mockSPIRE := startMockWorkloadAPIServer(t, rootDir, mockWorkloadAPIServerOptions{})
-	t.Cleanup(func() { mockSPIRE.stop() })
-	mockVault := startMockVaultCompatServer(t, rootDir, mockVaultCompatServerOptions{
-		bindAddress: "0.0.0.0",
-		publicHost:  dockerGateway,
-		authMount:   "jwt",
-		role:        "service_execution",
-		audience:    "vault",
-		subject:     "spiffe://execution.internal/workload",
-		secretPath:  "proof-secrets/data/runtime-identity-vault-login",
-		secretValue: "runtime-identity-ok",
-	})
 	operatorCertPath, operatorKeyPath := writeLeafCertificateFiles(
 		t,
 		rootDir,
@@ -75,17 +61,6 @@ func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 	if err := os.WriteFile(indexPath, []byte("{}\n"), 0o600); err != nil {
 		t.Fatalf("write artifact index: %v", err)
 	}
-
-	workloadZoneVaultBytes := mustMarshalJSON(t, runtimeconfig.WorkloadZoneVaultConfigBlob{
-		VaultConfig: runtimeconfig.WorkloadZoneVaultConfig{
-			Address:     "https://" + net.JoinHostPort(dockerGateway, strconv.Itoa(mockVault.port(t))),
-			AuthMount:   "jwt",
-			AuthRole:    "service_execution",
-			JWTAudience: "vault",
-			CABundlePEM: mockVault.caBundle(t),
-		},
-	})
-	workloadZoneVaultDigest := writeBlobBytes(t, arsRootDir, workloadZoneVaultBytes)
 
 	arsCfg := arsconfig.Config{
 		HTTP: arsconfig.HTTPConfig{
@@ -234,11 +209,6 @@ func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 				TimeoutSeconds: 5,
 			},
 		},
-		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
-				Digest: workloadZoneVaultDigest,
-			},
-		},
 		Verification: esconfig.VerificationConfig{
 			TrustModel: esconfig.SignerVerifierConfig{
 				Algorithm:    "ed25519",
@@ -261,18 +231,14 @@ func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 				PublicKeyHex: fixture.agsPublicKeyHex,
 			},
 		},
-		WorkloadVaultAuth: esconfig.WorkloadVaultAuthConfig{
-			DefaultMode: esconfig.WorkloadVaultAuthModeVaultIdentityJWT,
-		},
 		// Bring-up writes the token after it starts Nomad and before ES.
 		Nomad: nomadTLS.esNomadConfig(nomadAddr, filepath.Join(rootDir, "nomad-es-token", "es-token")),
 		Execution: esconfig.ExecutionConfig{
-			StagingRootDir:             filepath.Join(rootDir, "es-stage"),
-			ResultsRootDir:             filepath.Join(rootDir, "es-results"),
-			BaseImage:                  "python:3.13-alpine",
-			RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-			SPIREWorkloadAPISocketPath: mockSPIRE.socketPath,
-			RetainedResultAuth:         newSubmitStackSyntheticRetainedResultAuth(t, rootDir),
+			StagingRootDir:       filepath.Join(rootDir, "es-stage"),
+			ResultsRootDir:       filepath.Join(rootDir, "es-results"),
+			BaseImage:            "python:3.13-alpine",
+			RuntimeSupportBinary: "/usr/local/bin/es-runtime-support",
+			RetainedResultAuth:   newSubmitStackSyntheticRetainedResultAuth(t, rootDir),
 		},
 	}
 
@@ -352,8 +318,6 @@ advertise {
 		"CA_CERT="+fixture.runtimeCAPath,
 		"CALLER_CERT="+operatorCertPath,
 		"CALLER_KEY="+operatorKeyPath,
-		"ARS_READ_CERT="+fixture.executionClientCertPath,
-		"ARS_READ_KEY="+fixture.executionClientKeyPath,
 	)
 
 	bringupScript := filepath.Join(repoRoot, "scripts", "01_bringup.sh")
@@ -416,9 +380,6 @@ advertise {
 	if !strings.Contains(string(checkOutput), "prepare-ready: true") || !strings.Contains(string(checkOutput), "submit-ready: true") {
 		t.Fatalf("expected explicit prepare-ready and submit-ready output, got %s", string(checkOutput))
 	}
-	if !strings.Contains(string(checkOutput), "vault_ca_bundle=present") {
-		t.Fatalf("expected workload-zone Vault CA bundle readiness in bringup check output, got %s", string(checkOutput))
-	}
 	if !strings.Contains(string(checkOutput), "nomad-startup-mode: managed-local") {
 		t.Fatalf("expected managed-local nomad startup mode in bringup check output, got %s", string(checkOutput))
 	}
@@ -429,37 +390,22 @@ advertise {
 		t.Fatalf("expected submit-ready mode output in bringup check output, got %s", string(checkOutput))
 	}
 
-	packageCmd := exec.CommandContext(
-		ctx,
-		filepath.Join(repoRoot, ".examples", "runtime_identity_vault_login", "package.sh"),
-	)
-	packageCmd.Dir = repoRoot
-	packageOutput, err := packageCmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("package runtime identity vault example failed: %v output=%s", err, string(packageOutput))
-	}
-
-	runtimeIdentityWorkdirBase := filepath.Join(rootDir, "execute-loop-runtime-identity")
-	runtimeIdentityCmd := exec.CommandContext(
+	workdirBase := filepath.Join(rootDir, "execute-loop")
+	loopCmd := exec.CommandContext(
 		ctx,
 		filepath.Join(repoRoot, "scripts", "60_execute_loop.sh"),
-		filepath.Join(repoRoot, ".examples", "execution_loop", "runtime_identity_vault_success.input.json"),
+		filepath.Join(repoRoot, ".examples", "execution_loop", "static_script_success.input.json"),
 	)
-	runtimeIdentityCmd.Dir = repoRoot
-	runtimeIdentityCmd.Env = append(baseEnv,
-		"WORKDIR_BASE="+runtimeIdentityWorkdirBase,
-	)
-	runtimeIdentityOutput, err := runtimeIdentityCmd.CombinedOutput()
+	loopCmd.Dir = repoRoot
+	loopCmd.Env = append(baseEnv, "WORKDIR_BASE="+workdirBase)
+	loopOutput, err := loopCmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("runtime identity execute loop failed: %v output=%s", err, string(runtimeIdentityOutput))
+		t.Fatalf("execute loop failed: %v output=%s", err, string(loopOutput))
 	}
 
-	runtimeIdentityResult := readExecutionLoopResultFromWorkdirBase(t, runtimeIdentityWorkdirBase)
-	if !runtimeIdentityResult.Summary.OK {
-		t.Fatalf("expected runtime identity execution loop success, got %+v output=%s", runtimeIdentityResult.Summary, string(runtimeIdentityOutput))
-	}
-	if strings.TrimSpace(runtimeIdentityResult.Summary.RunID) == "" {
-		t.Fatalf("expected runtime identity execution loop run_id, got %+v output=%s", runtimeIdentityResult.Summary, string(runtimeIdentityOutput))
+	result := readExecutionLoopResultFromWorkdirBase(t, workdirBase)
+	if !result.Summary.OK || strings.TrimSpace(result.Summary.RunID) == "" {
+		t.Fatalf("expected execution loop success with a run_id, got %+v output=%s", result.Summary, string(loopOutput))
 	}
 	assertBringupNomadACLMaterial(t, bringupDir, esCfg.Nomad.TokenFile)
 	assertNomadBindSourcesUnderStagingRoot(
@@ -467,29 +413,11 @@ advertise {
 		nomadAddr,
 		nomadTLS.caFile,
 		filepath.Join(bringupDir, "nomad-acl", "observer-token"),
-		runtimeIdentityResult.Summary.RunID,
+		result.Summary.RunID,
 		esCfg.Execution.StagingRootDir,
-		filepath.Dir(esCfg.Execution.SPIREWorkloadAPISocketPath),
 	)
 	assertStagingInvariantProof(t, filepath.Join(bringupDir, "staging-invariant.json"), esCfg.Execution.StagingRootDir)
 	assertBringupServicesRunAsOperator(t, bringupDir, arsRootDir, indexPath)
-	for _, marker := range []string{
-		"PLATFORM-ENDPOINT-USED",
-		"RAW-SPIRE-DENIED",
-		"IDENTITY-JWT-RECEIVED",
-		"VAULT-LOGIN-SUCCESS",
-		"SECRET-READ-SUCCESS:runtime-identity-ok",
-	} {
-		if !strings.Contains(runtimeIdentityResult.Logs, marker) {
-			t.Fatalf("expected %q in runtime identity logs, got %q", marker, runtimeIdentityResult.Logs)
-		}
-	}
-	if attempts := mockVault.loginAttempts(); attempts != 1 {
-		t.Fatalf("expected exactly one mock vault login during operator-path proof, got %d", attempts)
-	}
-	if reads := mockVault.secretReads(); reads != 1 {
-		t.Fatalf("expected exactly one mock vault secret read during operator-path proof, got %d", reads)
-	}
 
 	stopManagedBringupService(t, bringupDir, "nomad")
 
@@ -589,20 +517,10 @@ func TestHealthCheckScriptPrepareOnlyReportsSubmitSkipped(t *testing.T) {
 		t.Fatalf("split es addr: %v", err)
 	}
 
-	esConfigPath := writeJSONConfigFile(t, t.TempDir(), "es-prepare-only-health.json", map[string]any{
-		"runtime_config": map[string]any{
-			"workload_zone_vault_config_ref": map[string]any{
-				"digest": stack.workloadZoneVaultDigest,
-			},
-		},
-	})
-
 	cmd := exec.Command(scriptPath)
 	cmd.Dir = repoRoot
 	cmd.Env = append(os.Environ(),
 		"BRINGUP_PROFILE=prepare-only",
-		"VERIFY_RUNTIME_CONFIG=1",
-		"ES_CONFIG="+esConfigPath,
 		"ARS_URL=https://"+stack.fixture.arsServerName+":"+arsPort,
 		"EGS_URL=https://"+stack.fixture.egsServerName+":"+egsPort,
 		"AGS_URL=https://"+stack.fixture.agsServerName+":"+agsPort,
@@ -614,8 +532,6 @@ func TestHealthCheckScriptPrepareOnlyReportsSubmitSkipped(t *testing.T) {
 		"CA_CERT="+stack.fixture.runtimeCAPath,
 		"CALLER_CERT="+operatorCertPath,
 		"CALLER_KEY="+operatorKeyPath,
-		"ARS_READ_CERT="+stack.fixture.executionClientCertPath,
-		"ARS_READ_KEY="+stack.fixture.executionClientKeyPath,
 	)
 
 	output, err := cmd.CombinedOutput()
@@ -625,272 +541,88 @@ func TestHealthCheckScriptPrepareOnlyReportsSubmitSkipped(t *testing.T) {
 	if !strings.Contains(string(output), "prepare-ready: true") {
 		t.Fatalf("expected prepare-ready output, got %s", string(output))
 	}
-	if !strings.Contains(string(output), "vault_ca_bundle=absent") {
-		t.Fatalf("expected absent Vault CA bundle state, got %s", string(output))
-	}
 	if !strings.Contains(string(output), "submit-ready: skipped (BRINGUP_PROFILE=prepare-only)") {
 		t.Fatalf("expected submit-ready skip output, got %s", string(output))
 	}
 }
 
-func TestRuntimeProfileImageReadinessRejectsMissingEnabledProfileImage(t *testing.T) {
+// The image of an enabled agent profile must be in Docker, and Nomad must not
+// delete it once no run uses it.
+func TestRuntimeProfileImageReadinessCoversTheAgentProfile(t *testing.T) {
 	repoRoot := executionPlatformRepoRoot(t)
-	rootDir := t.TempDir()
+	const agentImage = "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const deletesImages = `{"config":{"Plugins":[{"Name":"docker","Config":{"gc":{"image":true}}}]}}`
 
-	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
-		"execution": map[string]any{
-			"runtime_profiles": map[string]any{
-				"control_plane_normal_shell": map[string]any{
-					"enabled": true,
-					"image":   "execution-substrate/control-plane-normal-shell:supported-local",
-				},
-			},
-		},
-	})
-
-	fakeBinDir := filepath.Join(rootDir, "bin")
-	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
-		t.Fatalf("mkdir fake bin dir: %v", err)
-	}
-	fakeDockerPath := writeBytesFile(t, fakeBinDir, "docker", []byte("#!/bin/sh\nif [ \"$1\" = image ] && [ \"$2\" = inspect ]; then\n  printf 'missing image: %s\\n' \"$3\" >&2\n  exit 1\nfi\nprintf 'unexpected docker invocation: %s\\n' \"$*\" >&2\nexit 64\n"))
-	if err := os.Chmod(fakeDockerPath, 0o755); err != nil {
-		t.Fatalf("chmod fake docker: %v", err)
-	}
-
-	cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; check_runtime_profile_images_once "$ES_CONFIG"`)
-	cmd.Dir = repoRoot
-	cmd.Env = append(os.Environ(),
-		"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"ES_CONFIG="+esConfigPath,
-	)
-
-	output, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("expected missing runtime profile image to fail, got output=%s", string(output))
-	}
-	text := string(output)
-	if !strings.Contains(text, "runtime profile image: missing execution-substrate/control-plane-normal-shell:supported-local") {
-		t.Fatalf("expected missing runtime profile image output, got %s", text)
-	}
-	if !strings.Contains(text, "execution.runtime_profiles.control_plane_normal_shell.image") {
-		t.Fatalf("expected config field in missing runtime profile image output, got %s", text)
-	}
-}
-
-func TestRuntimeProfileImageReadinessAcceptsPresentEnabledProfileImage(t *testing.T) {
-	repoRoot := executionPlatformRepoRoot(t)
-	rootDir := t.TempDir()
-
-	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
-		"execution": map[string]any{
-			"runtime_profiles": map[string]any{
-				"control_plane_normal_shell": map[string]any{
-					"enabled": true,
-					"image":   "execution-substrate/control-plane-normal-shell:supported-local",
-				},
-			},
-		},
-	})
-
-	fakeBinDir := filepath.Join(rootDir, "bin")
-	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
-		t.Fatalf("mkdir fake bin dir: %v", err)
-	}
-	fakeDockerPath := writeBytesFile(t, fakeBinDir, "docker", []byte("#!/bin/sh\nif [ \"$1\" = image ] && [ \"$2\" = inspect ] && [ \"$3\" = execution-substrate/control-plane-normal-shell:supported-local ]; then\n  exit 0\nfi\nprintf 'unexpected docker invocation: %s\\n' \"$*\" >&2\nexit 64\n"))
-	if err := os.Chmod(fakeDockerPath, 0o755); err != nil {
-		t.Fatalf("chmod fake docker: %v", err)
+	check := func(t *testing.T, function string, agent map[string]any, presentImage, agentSelf string) (string, error) {
+		t.Helper()
+		rootDir := t.TempDir()
+		esConfigPath := writeJSONConfigFile(t, rootDir, "es.json", map[string]any{
+			"execution": map[string]any{"runtime_profiles": map[string]any{"agent": agent}},
+		})
+		fakeBinDir := filepath.Join(rootDir, "bin")
+		if err := os.Mkdir(fakeBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range map[string]string{
+			"docker": "#!/bin/sh\n[ \"$1 $2 $3\" = \"image inspect " + presentImage + "\" ]\n",
+			"curl":   "#!/bin/sh\nprintf '%s\\n' '" + agentSelf + "'\n",
+		} {
+			if err := os.Chmod(writeBytesFile(t, fakeBinDir, name, []byte(body)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; "$CHECK" "$ES_CONFIG"`)
+		cmd.Dir = repoRoot
+		cmd.Env = append(os.Environ(),
+			"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"CHECK="+function,
+			"ES_CONFIG="+esConfigPath,
+			"NOMAD_ADDR=https://127.0.0.1:4646",
+			"NOMAD_CACERT="+writeUnusedNomadCACertFile(rootDir),
+			"NOMAD_TOKEN_FILE="+writeFakeNomadObserverTokenFile(t, rootDir),
+		)
+		output, err := cmd.CombinedOutput()
+		return string(output), err
 	}
 
-	cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; check_runtime_profile_images_once "$ES_CONFIG"`)
-	cmd.Dir = repoRoot
-	cmd.Env = append(os.Environ(),
-		"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"ES_CONFIG="+esConfigPath,
-	)
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("expected present runtime profile image to pass: %v output=%s", err, string(output))
-	}
-	if !strings.Contains(string(output), "runtime profile image: execution-substrate/control-plane-normal-shell:supported-local present") {
-		t.Fatalf("expected present runtime profile image output, got %s", string(output))
-	}
-}
-
-func TestRuntimeProfileImageReadinessRequiresNomadDockerImageCleanupDisabled(t *testing.T) {
-	repoRoot := executionPlatformRepoRoot(t)
-	rootDir := t.TempDir()
-
-	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
-		"execution": map[string]any{
-			"runtime_profiles": map[string]any{
-				"control_plane_normal_shell": map[string]any{
-					"enabled": true,
-					"image":   "execution-substrate/control-plane-normal-shell:supported-local",
-				},
-			},
-		},
-	})
-
-	fakeBinDir := filepath.Join(rootDir, "bin")
-	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
-		t.Fatalf("mkdir fake bin dir: %v", err)
-	}
-	fakeCurlPath := writeBytesFile(t, fakeBinDir, "curl", []byte(`#!/bin/sh
-printf '%s\n' '{"config":{"Client":{"Options":{"docker.cleanup.image":"false"}},"Plugins":[{"Name":"docker","Config":{"volumes":{"enabled":true},"gc":{"image":true}}}]}}'
-`))
-	if err := os.Chmod(fakeCurlPath, 0o755); err != nil {
-		t.Fatalf("chmod fake curl: %v", err)
+	enabled := map[string]any{"enabled": true, "image": agentImage}
+	output, err := check(t, "check_runtime_profile_images_once", enabled, agentImage, deletesImages)
+	if err != nil || !strings.Contains(output, "runtime profile image: "+agentImage+" present") {
+		t.Fatalf("image present: %v %s", err, output)
 	}
 
-	cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; check_runtime_profile_image_gc_policy_once "$ES_CONFIG"`)
-	cmd.Dir = repoRoot
-	cmd.Env = append(os.Environ(),
-		"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"ES_CONFIG="+esConfigPath,
-		"NOMAD_ADDR=https://127.0.0.1:4646",
-		"NOMAD_CACERT="+writeUnusedNomadCACertFile(rootDir),
-		"NOMAD_TOKEN_FILE="+writeFakeNomadObserverTokenFile(t, rootDir),
-	)
-
-	output, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("expected missing nomad docker image cleanup guardrail to fail, got output=%s", string(output))
+	output, err = check(t, "check_runtime_profile_images_once", enabled, "none", deletesImages)
+	if err == nil || !strings.Contains(output, "runtime profile image: missing "+agentImage+" (execution.runtime_profiles.agent.image)") {
+		t.Fatalf("image missing: %v %s", err, output)
 	}
-	text := string(output)
-	if !strings.Contains(text, "runtime profile image durability: missing nomad docker plugin setting gc.image = false") {
-		t.Fatalf("expected missing docker cleanup guardrail output, got %s", text)
-	}
-	if !strings.Contains(text, "execution-substrate/control-plane-normal-shell:supported-local") {
-		t.Fatalf("expected enabled runtime profile image in output, got %s", text)
-	}
-}
 
-func TestRuntimeProfileImageReadinessAcceptsNomadDockerImageCleanupDisabled(t *testing.T) {
-	repoRoot := executionPlatformRepoRoot(t)
-	rootDir := t.TempDir()
-
-	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
-		"execution": map[string]any{
-			"runtime_profiles": map[string]any{
-				"control_plane_normal_shell": map[string]any{
-					"enabled": true,
-					"image":   "execution-substrate/control-plane-normal-shell:supported-local",
-				},
-			},
-		},
-	})
-
-	fakeBinDir := filepath.Join(rootDir, "bin")
-	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
-		t.Fatalf("mkdir fake bin dir: %v", err)
+	output, err = check(t, "check_runtime_profile_images_once", map[string]any{"enabled": true}, agentImage, deletesImages)
+	if err == nil || !strings.Contains(output, "missing execution.runtime_profiles.agent.image") {
+		t.Fatalf("agent profile without an image: %v %s", err, output)
 	}
-	tokenFile := writeFakeNomadObserverTokenFile(t, rootDir)
+
+	for _, function := range []string{"check_runtime_profile_images_once", "check_runtime_profile_image_gc_policy_once"} {
+		output, err = check(t, function, map[string]any{"enabled": false, "image": agentImage}, "none", deletesImages)
+		if err != nil || strings.Contains(output, agentImage) {
+			t.Fatalf("%s with the agent profile switched off: %v %s", function, err, output)
+		}
+	}
+
+	output, err = check(t, "check_runtime_profile_image_gc_policy_once", enabled, agentImage, deletesImages)
+	if err == nil || !strings.Contains(output, "runtime profile image durability: missing nomad docker plugin setting gc.image = false for enabled runtime profile image(s): "+agentImage+"\n") {
+		t.Fatalf("Nomad deletes unused images: %v %s", err, output)
+	}
 	// Nomad 2.1 reports the plugin's gc block as an object, Nomad 2.0 as a
 	// list holding one object; both shapes pass.
 	for name, agentSelf := range map[string]string{
 		"object (Nomad 2.1)":           `{"config":{"Plugins":[{"Name":"docker","Config":{"volumes":{"enabled":true},"gc":{"image":false}}}]}}`,
 		"one-element list (Nomad 2.0)": `{"config":{"Plugins":[{"Name":"docker","Config":{"volumes":[{"enabled":true}],"gc":[{"image":false}]}}]}}`,
 	} {
-		t.Run(name, func(t *testing.T) {
-			fakeCurlPath := writeBytesFile(t, fakeBinDir, "curl", []byte("#!/bin/sh\nprintf '%s\\n' '"+agentSelf+"'\n"))
-			if err := os.Chmod(fakeCurlPath, 0o755); err != nil {
-				t.Fatalf("chmod fake curl: %v", err)
-			}
-
-			cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; check_runtime_profile_image_gc_policy_once "$ES_CONFIG"`)
-			cmd.Dir = repoRoot
-			cmd.Env = append(os.Environ(),
-				"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
-				"ES_CONFIG="+esConfigPath,
-				"NOMAD_ADDR=https://127.0.0.1:4646",
-				"NOMAD_CACERT="+writeUnusedNomadCACertFile(rootDir),
-				"NOMAD_TOKEN_FILE="+tokenFile,
-			)
-
-			output, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("expected disabled nomad docker image cleanup guardrail to pass: %v output=%s", err, string(output))
-			}
-			if !strings.Contains(string(output), "runtime profile image durability: nomad docker plugin gc.image=false") {
-				t.Fatalf("expected docker cleanup guardrail output, got %s", string(output))
-			}
-		})
-	}
-}
-
-func TestWorkloadZoneVaultBlobReadinessReportsCABundleState(t *testing.T) {
-	repoRoot := executionPlatformRepoRoot(t)
-	rootDir := t.TempDir()
-	_, _, caPEM := createCertificateAuthority(t, "workload-zone-vault-ca")
-
-	output, err := runWorkloadZoneVaultBlobReadinessWithFakeCurl(t, repoRoot, rootDir, string(mustMarshalJSON(t, map[string]any{
-		"vault_config": map[string]any{
-			"address":       "https://vault.internal:8200",
-			"auth_mount":    "jwt",
-			"auth_role":     "service_execution",
-			"jwt_audience":  "vault",
-			"ca_bundle_pem": string(caPEM),
-		},
-	})))
-	if err != nil {
-		t.Fatalf("expected workload-zone Vault blob readiness to pass: %v output=%s", err, output)
-	}
-	if !strings.Contains(output, "vault_ca_bundle=present") {
-		t.Fatalf("expected CA bundle present state, got %s", output)
-	}
-}
-
-func TestWorkloadZoneVaultBlobReadinessRejectsInvalidCABundle(t *testing.T) {
-	repoRoot := executionPlatformRepoRoot(t)
-	rootDir := t.TempDir()
-
-	output, err := runWorkloadZoneVaultBlobReadinessWithFakeCurl(t, repoRoot, rootDir, `{"vault_config":{"address":"https://vault.internal:8200","auth_mount":"jwt","auth_role":"service_execution","jwt_audience":"vault","ca_bundle_pem":"not pem"}}`)
-	if err == nil {
-		t.Fatalf("expected invalid workload-zone Vault CA bundle to fail, got output=%s", output)
-	}
-	if !strings.Contains(output, "invalid vault_config.ca_bundle_pem") {
-		t.Fatalf("expected invalid CA bundle output, got %s", output)
-	}
-}
-
-func runWorkloadZoneVaultBlobReadinessWithFakeCurl(t *testing.T, repoRoot string, rootDir string, blob string) (string, error) {
-	t.Helper()
-
-	esConfigPath := writeJSONConfigFile(t, rootDir, "es-runtime-config.json", map[string]any{
-		"runtime_config": map[string]any{
-			"workload_zone_vault_config_ref": map[string]any{
-				"digest": labeledDigest("42"),
-			},
-		},
-	})
-	fakeBinDir := filepath.Join(rootDir, "bin")
-	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
-		t.Fatalf("mkdir fake bin dir: %v", err)
-	}
-	fakeCurlPath := writeBytesFile(t, fakeBinDir, "curl", []byte("#!/bin/sh\nprintf '%s' \"$FAKE_ARS_BLOB\"\n"))
-	if err := os.Chmod(fakeCurlPath, 0o755); err != nil {
-		t.Fatalf("chmod fake curl: %v", err)
-	}
-	for _, name := range []string{"ca.pem", "client.pem", "client.key"} {
-		if err := os.WriteFile(filepath.Join(rootDir, name), []byte("placeholder\n"), 0o600); err != nil {
-			t.Fatalf("write %s: %v", name, err)
+		output, err = check(t, "check_runtime_profile_image_gc_policy_once", enabled, agentImage, agentSelf)
+		if err != nil || !strings.Contains(output, "runtime profile image durability: nomad docker plugin gc.image=false") {
+			t.Fatalf("%s: Nomad keeps unused images: %v %s", name, err, output)
 		}
 	}
-
-	cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; check_workload_zone_vault_blob "$ES_CONFIG"`)
-	cmd.Dir = repoRoot
-	cmd.Env = append(os.Environ(),
-		"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"ES_CONFIG="+esConfigPath,
-		"ARS_URL=https://ars.internal:8443",
-		"CA_CERT="+filepath.Join(rootDir, "ca.pem"),
-		"ARS_READ_CERT="+filepath.Join(rootDir, "client.pem"),
-		"ARS_READ_KEY="+filepath.Join(rootDir, "client.key"),
-		"FAKE_ARS_BLOB="+blob,
-	)
-	output, err := cmd.CombinedOutput()
-	return string(output), err
 }
 
 // runFullHealthCheckAgainstFakeNomad runs scripts/10_health_check.sh in the
@@ -987,30 +719,13 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 	if err := os.Chmod(runtimeSupportPath, 0o755); err != nil {
 		t.Fatalf("chmod runtime support stub: %v", err)
 	}
-	socketRoot, err := os.MkdirTemp(socketTestRootDir(t), "dev-nomad-")
-	if err != nil {
-		t.Fatalf("mkdir socket root: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.RemoveAll(socketRoot)
-	})
-	spireSocketPath := filepath.Join(socketRoot, "spire.sock")
-	spireListener, err := net.Listen("unix", spireSocketPath)
-	if err != nil {
-		t.Fatalf("listen unix socket: %v", err)
-	}
-	defer func() {
-		_ = spireListener.Close()
-	}()
-
 	esConfigPath := writeJSONConfigFile(t, rootDir, "es-full-health.json", map[string]any{
 		"nomad": nomadTLS.esNomadConfigJSON(nomadServer.URL, writeFakeNomadTokenFile(t, rootDir)),
 		"execution": map[string]any{
-			"staging_root_dir":               stagingRootDir,
-			"results_root_dir":               resultsRootDir,
-			"base_image":                     "python:3.13-alpine",
-			"runtime_support_binary":         runtimeSupportPath,
-			"spire_workload_api_socket_path": spireSocketPath,
+			"staging_root_dir":       stagingRootDir,
+			"results_root_dir":       resultsRootDir,
+			"base_image":             "python:3.13-alpine",
+			"runtime_support_binary": runtimeSupportPath,
 		},
 	})
 
@@ -1029,7 +744,6 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 		"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"BRINGUP_PROFILE=full",
 		"BRINGUP_DIR="+filepath.Join(rootDir, "bringup"),
-		"VERIFY_RUNTIME_CONFIG=0",
 		"ES_CONFIG="+esConfigPath,
 		"ARS_URL=https://"+stack.fixture.arsServerName+":"+arsPort,
 		"EGS_URL=https://"+stack.fixture.egsServerName+":"+egsPort,
@@ -1101,7 +815,6 @@ func TestHealthCheckScriptRejectsNomadNodeWithoutHostNetwork(t *testing.T) {
 var bringupMatrixCategories = []string{
 	"caller authorization / credential failure",
 	"trust / evidence / admission failure",
-	"runtime-config reference or blob failure",
 	"service health / readiness failure",
 	"substrate failure (Docker / Nomad / runtime availability)",
 	"execution outcome after successful submit",
@@ -1135,7 +848,7 @@ func TestBringupRunbookTroubleshootingMatrixListsCurrentFailureCategories(t *tes
 		"Docker daemon logs are outside this repo",
 		"execution.staging_root_dir/<run_id>",
 		"if publish, prepare, or submit failed before a `run_id` existed, staging is the wrong next step",
-		"scripts/70_diagnostics.sh --category auth|trust|runtime-config|readiness|substrate|execution|input|policy",
+		"scripts/70_diagnostics.sh --category auth|trust|readiness|substrate|execution|input|policy",
 		"scripts/70_diagnostics.sh --run-id run-0123456789abcdef",
 		"scripts/71_diagnostics_summary.sh <bundle_dir|bundle.json>",
 		"bundle_json=",
@@ -1219,7 +932,6 @@ func clientCategoryLabels(t *testing.T, repoRoot string) map[string]string {
 	want := []string{
 		"client_category_auth",
 		"client_category_trust",
-		"client_category_runtime_config",
 		"client_category_readiness",
 		"client_category_substrate",
 		"client_category_execution",
@@ -1941,98 +1653,23 @@ func TestSupportedLocalSetupExactGoPreflightBeforeMutation(t *testing.T) {
 		assertNoEventContains(t, events, "docker ", "go build")
 	})
 
-	t.Run("prebuilt inputs do not create a false no local Go bypass", func(t *testing.T) {
+	t.Run("a prebuilt runtime helper does not create a false no local Go bypass", func(t *testing.T) {
 		harness := newSupportedLocalFakeHarness(t, repoRoot, true, "go1.26.4")
 		rootDir := t.TempDir()
 		proofDir := filepath.Join(rootDir, "proof")
 		prebuiltRuntime := filepath.Join(rootDir, "es-runtime-support")
-		prebuiltSpire := filepath.Join(rootDir, "spire.tar.gz")
 		if err := os.WriteFile(prebuiltRuntime, []byte("runtime"), 0o700); err != nil {
 			t.Fatalf("write prebuilt runtime: %v", err)
-		}
-		if err := os.WriteFile(prebuiltSpire, []byte("spire"), 0o600); err != nil {
-			t.Fatalf("write prebuilt spire: %v", err)
 		}
 		output, err := harness.run(
 			t,
 			scriptPath,
 			"SUPPORTED_LOCAL_PROOF_DIR="+proofDir,
 			"SUPPORTED_LOCAL_RUNTIME_SUPPORT_BINARY="+prebuiltRuntime,
-			"SUPPORTED_LOCAL_PREBUILT_SPIRE_TARBALL="+prebuiltSpire,
 			"SUPPORTED_LOCAL_REPAIR_TEST_SENTINEL=after-go-preflight",
 		)
 		if err == nil {
-			t.Fatalf("expected setup to remain local-Go-required with prebuilt inputs, output=%s", output)
-		}
-		assertPathAbsent(t, proofDir)
-		assertEventContains(t, harness.events(t), "go version")
-	})
-}
-
-func TestSupportedLocalProofExactGoPreflightBeforeMutation(t *testing.T) {
-	repoRoot := executionPlatformRepoRoot(t)
-	scriptPath := filepath.Join(repoRoot, "scripts", "73_supported_local_proof.sh")
-
-	t.Run("local build path rejects wrong Go before mutation", func(t *testing.T) {
-		harness := newSupportedLocalFakeHarness(t, repoRoot, true, "go1.26.4")
-		proofDir := filepath.Join(t.TempDir(), "proof")
-		output, err := harness.run(t, scriptPath, "SUPPORTED_LOCAL_HOST_PROOF_DIR="+proofDir, "SUPPORTED_LOCAL_REPAIR_TEST_SENTINEL=after-go-preflight")
-		if err == nil {
-			t.Fatalf("expected wrong Go version to fail, output=%s", output)
-		}
-		assertPathAbsent(t, proofDir)
-		events := harness.events(t)
-		assertEventContains(t, events, "go version")
-		assertNoEventContains(t, events, "limactl ", "go build")
-	})
-
-	t.Run("local build path rejects missing Go before mutation", func(t *testing.T) {
-		harness := newSupportedLocalFakeHarness(t, repoRoot, false, "")
-		proofDir := filepath.Join(t.TempDir(), "proof")
-		output, err := harness.run(t, scriptPath, "SUPPORTED_LOCAL_HOST_PROOF_DIR="+proofDir, "SUPPORTED_LOCAL_REPAIR_TEST_SENTINEL=after-go-preflight")
-		if err == nil {
-			t.Fatalf("expected missing Go to fail, output=%s", output)
-		}
-		if !strings.Contains(output, "go is required") {
-			t.Fatalf("expected missing Go diagnostic, got %s", output)
-		}
-		assertPathAbsent(t, proofDir)
-		assertNoEventContains(t, harness.events(t), "go version", "limactl ", "go build")
-	})
-
-	t.Run("local build path accepts exact Go at bounded sentinel", func(t *testing.T) {
-		harness := newSupportedLocalFakeHarness(t, repoRoot, true, "go1.26.12")
-		proofDir := filepath.Join(t.TempDir(), "proof")
-		output, err := harness.run(t, scriptPath, "SUPPORTED_LOCAL_HOST_PROOF_DIR="+proofDir, "SUPPORTED_LOCAL_REPAIR_TEST_SENTINEL=after-go-preflight")
-		if err != nil {
-			t.Fatalf("expected exact Go preflight sentinel to pass: %v output=%s", err, output)
-		}
-		if !strings.Contains(output, "supported-local proof exact Go preflight complete") {
-			t.Fatalf("expected proof sentinel output, got %s", output)
-		}
-		assertPathAbsent(t, proofDir)
-		events := harness.events(t)
-		assertEventContains(t, events, "go version")
-		assertNoEventContains(t, events, "limactl ", "go build")
-	})
-
-	t.Run("prebuilt spire does not create a false no local Go bypass", func(t *testing.T) {
-		harness := newSupportedLocalFakeHarness(t, repoRoot, true, "go1.26.4")
-		rootDir := t.TempDir()
-		proofDir := filepath.Join(rootDir, "proof")
-		prebuiltSpire := filepath.Join(rootDir, "spire.tar.gz")
-		if err := os.WriteFile(prebuiltSpire, []byte("spire"), 0o600); err != nil {
-			t.Fatalf("write prebuilt spire: %v", err)
-		}
-		output, err := harness.run(
-			t,
-			scriptPath,
-			"SUPPORTED_LOCAL_HOST_PROOF_DIR="+proofDir,
-			"SUPPORTED_LOCAL_PREBUILT_SPIRE_TARBALL="+prebuiltSpire,
-			"SUPPORTED_LOCAL_REPAIR_TEST_SENTINEL=after-go-preflight",
-		)
-		if err == nil {
-			t.Fatalf("expected proof wrapper to remain local-Go-required with prebuilt SPIRE input, output=%s", output)
+			t.Fatalf("expected setup to remain local-Go-required with a prebuilt runtime helper, output=%s", output)
 		}
 		assertPathAbsent(t, proofDir)
 		assertEventContains(t, harness.events(t), "go version")
@@ -2061,7 +1698,7 @@ func TestExampleNomadConfigDisablesDockerImageCleanup(t *testing.T) {
 }
 
 func TestLifecycleScriptObservesExecutionViaPublicRunID(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	submitted := submitExecution(t, stack, 10, 128)
 
 	repoRoot := executionPlatformRepoRoot(t)
@@ -2109,7 +1746,7 @@ func TestLifecycleScriptObservesExecutionViaPublicRunID(t *testing.T) {
 	}
 }
 
-func TestDiagnosticsScriptRuntimeConfigCategoryBundleAcceptsSurfacedFailureLabel(t *testing.T) {
+func TestDiagnosticsScriptCategoryBundleAcceptsSurfacedFailureLabel(t *testing.T) {
 	stack := startSubmitStackWithoutNomad(t)
 
 	repoRoot := executionPlatformRepoRoot(t)
@@ -2117,7 +1754,7 @@ func TestDiagnosticsScriptRuntimeConfigCategoryBundleAcceptsSurfacedFailureLabel
 	operatorCertPath, operatorKeyPath := writeLeafCertificateFiles(
 		t,
 		t.TempDir(),
-		"diagnostics-runtime-config-operator",
+		"diagnostics-readiness-operator",
 		stack.fixture.runtimeCA,
 		stack.fixture.runtimeCAKey,
 		"client.operator",
@@ -2128,10 +1765,6 @@ func TestDiagnosticsScriptRuntimeConfigCategoryBundleAcceptsSurfacedFailureLabel
 	if err != nil {
 		t.Fatalf("split ars addr: %v", err)
 	}
-	egsHost, egsPort, err := splitHostPort(t, stack.egs.Addr())
-	if err != nil {
-		t.Fatalf("split egs addr: %v", err)
-	}
 	agsHost, agsPort, err := splitHostPort(t, stack.ags.Addr())
 	if err != nil {
 		t.Fatalf("split ags addr: %v", err)
@@ -2141,45 +1774,39 @@ func TestDiagnosticsScriptRuntimeConfigCategoryBundleAcceptsSurfacedFailureLabel
 		t.Fatalf("split es addr: %v", err)
 	}
 
-	esConfigPath := writeJSONConfigFile(t, t.TempDir(), "es-runtime-config-diagnostics.json", map[string]any{
-		"runtime_config": map[string]any{
-			"workload_zone_vault_config_ref": map[string]any{
-				"digest": labeledDigest("99"),
-			},
-		},
-	})
+	// Nothing listens where the operator expects EGS.
+	closedPort := itoa(t, reserveTCPPort(t))
 
 	bringupDir := t.TempDir()
 	logsDir := filepath.Join(bringupDir, "logs")
 	if err := os.MkdirAll(logsDir, 0o755); err != nil {
 		t.Fatalf("mkdir logs dir: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(logsDir, "ars.log"), []byte("ARS-RUNTIME-CONFIG-LOG\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(logsDir, "ars.log"), []byte("ARS-READINESS-LOG\n"), 0o600); err != nil {
 		t.Fatalf("write ars log: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(logsDir, "es.log"), []byte("ES-RUNTIME-CONFIG-LOG\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(logsDir, "es.log"), []byte("ES-READINESS-LOG\n"), 0o600); err != nil {
 		t.Fatalf("write es log: %v", err)
 	}
 
 	bundleBase := t.TempDir()
-	cmd := exec.Command(scriptPath, "--category", "runtime-config reference or blob failure", "--output-dir", bundleBase)
+	cmd := exec.Command(scriptPath, "--category", "service health / readiness failure", "--output-dir", bundleBase)
 	cmd.Dir = repoRoot
 	cmd.Env = append(os.Environ(),
+		"BRINGUP_PROFILE=prepare-only",
 		"BRINGUP_DIR="+bringupDir,
+		"ES_CONFIG="+writeJSONConfigFile(t, t.TempDir(), "es.json", map[string]any{}),
 		"ARS_URL=https://"+stack.fixture.arsServerName+":"+arsPort,
-		"EGS_URL=https://"+stack.fixture.egsServerName+":"+egsPort,
+		"EGS_URL=https://"+stack.fixture.egsServerName+":"+closedPort,
 		"AGS_URL=https://"+stack.fixture.agsServerName+":"+agsPort,
 		"ES_URL=https://"+stack.fixture.esServerName+":"+esPort,
 		"ARS_RESOLVE="+stack.fixture.arsServerName+":"+arsPort+":"+arsHost,
-		"EGS_RESOLVE="+stack.fixture.egsServerName+":"+egsPort+":"+egsHost,
+		"EGS_RESOLVE="+stack.fixture.egsServerName+":"+closedPort+":127.0.0.1",
 		"AGS_RESOLVE="+stack.fixture.agsServerName+":"+agsPort+":"+agsHost,
 		"ES_RESOLVE="+stack.fixture.esServerName+":"+esPort+":"+esHost,
 		"CA_CERT="+stack.fixture.runtimeCAPath,
 		"CALLER_CERT="+operatorCertPath,
 		"CALLER_KEY="+operatorKeyPath,
-		"ARS_READ_CERT="+stack.fixture.executionClientCertPath,
-		"ARS_READ_KEY="+stack.fixture.executionClientKeyPath,
-		"ES_CONFIG="+esConfigPath,
 	)
 
 	output, err := cmd.CombinedOutput()
@@ -2190,37 +1817,32 @@ func TestDiagnosticsScriptRuntimeConfigCategoryBundleAcceptsSurfacedFailureLabel
 	bundleDir := diagnosticsBundleDirFromOutput(t, string(output))
 	bundleJSONPath := diagnosticsBundleJSONPathFromOutput(t, string(output))
 	bundle := readDiagnosticsBundleJSON(t, bundleDir)
-	if bundle.CategoryKey != "runtime-config" || bundle.BundleStatus != "partial" {
-		t.Fatalf("expected runtime-config partial bundle, got %+v", bundle)
+	if bundle.CategoryKey != "readiness" || bundle.BundleStatus != "partial" {
+		t.Fatalf("expected readiness partial bundle, got %+v", bundle)
 	}
-	assertDiagnosticsBundleComponent(t, bundle, "check:runtime-config-health", "failed", "critical")
-	assertDiagnosticsBundleComponent(t, bundle, "check:runtime-config-ref", "collected", "critical")
+	assertDiagnosticsBundleComponent(t, bundle, "check:bringup", "failed", "critical")
 	assertDiagnosticsBundleComponent(t, bundle, "log:ars", "collected", "optional")
 	assertDiagnosticsBundleComponent(t, bundle, "log:es", "collected", "optional")
 	if got := filepath.Join(bundleDir, "bundle.json"); bundleJSONPath != got {
 		t.Fatalf("expected bundle_json path %s, got %s", got, bundleJSONPath)
 	}
-	runtimeCheck := readDiagnosticsBundleFile(t, bundleDir, "checks/runtime-config-health-check.txt")
-	if !strings.Contains(runtimeCheck, "workload-zone vault blob read failed") {
-		t.Fatalf("expected runtime-config failure in diagnostics bundle, got %s", runtimeCheck)
+	check := readDiagnosticsBundleFile(t, bundleDir, "checks/bringup-check.txt")
+	if !strings.Contains(check, "execution-governance") || !strings.Contains(check, "command_exit=") {
+		t.Fatalf("expected the failed EGS check in diagnostics bundle, got %s", check)
 	}
-	runtimeRef := readDiagnosticsBundleFile(t, bundleDir, "checks/runtime-config-ref.txt")
-	if !strings.Contains(runtimeRef, labeledDigest("99")) {
-		t.Fatalf("expected runtime-config digest in diagnostics bundle, got %s", runtimeRef)
-	}
-	if !strings.Contains(readDiagnosticsBundleFile(t, bundleDir, "logs/ars.log"), "ARS-RUNTIME-CONFIG-LOG") {
+	if !strings.Contains(readDiagnosticsBundleFile(t, bundleDir, "logs/ars.log"), "ARS-READINESS-LOG") {
 		t.Fatalf("expected copied ars log in diagnostics bundle")
 	}
-	if !strings.Contains(readDiagnosticsBundleFile(t, bundleDir, "logs/es.log"), "ES-RUNTIME-CONFIG-LOG") {
+	if !strings.Contains(readDiagnosticsBundleFile(t, bundleDir, "logs/es.log"), "ES-READINESS-LOG") {
 		t.Fatalf("expected copied es log in diagnostics bundle")
 	}
 	if _, err := os.Stat(filepath.Join(bundleDir, "run", "staging-summary.txt")); !os.IsNotExist(err) {
-		t.Fatalf("did not expect staging diagnostics for runtime-config bundle, err=%v", err)
+		t.Fatalf("did not expect staging diagnostics for readiness bundle, err=%v", err)
 	}
 }
 
 func TestDiagnosticsScriptRunIDBundleCollectsLifecycleSignalsAndStaging(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
 set -eu
 echo FAIL-BANNER
@@ -2325,10 +1947,6 @@ func TestDiagnosticsSummaryScriptPrintsCompactBundleSummary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("split ars addr: %v", err)
 	}
-	egsHost, egsPort, err := splitHostPort(t, stack.egs.Addr())
-	if err != nil {
-		t.Fatalf("split egs addr: %v", err)
-	}
 	agsHost, agsPort, err := splitHostPort(t, stack.ags.Addr())
 	if err != nil {
 		t.Fatalf("split ags addr: %v", err)
@@ -2338,13 +1956,8 @@ func TestDiagnosticsSummaryScriptPrintsCompactBundleSummary(t *testing.T) {
 		t.Fatalf("split es addr: %v", err)
 	}
 
-	esConfigPath := writeJSONConfigFile(t, t.TempDir(), "es-summary-runtime-config.json", map[string]any{
-		"runtime_config": map[string]any{
-			"workload_zone_vault_config_ref": map[string]any{
-				"digest": labeledDigest("77"),
-			},
-		},
-	})
+	// Nothing listens where the operator expects EGS.
+	closedPort := itoa(t, reserveTCPPort(t))
 
 	bringupDir := t.TempDir()
 	logsDir := filepath.Join(bringupDir, "logs")
@@ -2359,24 +1972,22 @@ func TestDiagnosticsSummaryScriptPrintsCompactBundleSummary(t *testing.T) {
 	}
 
 	bundleBase := t.TempDir()
-	collectCmd := exec.Command(collectorPath, "--category", "runtime-config", "--output-dir", bundleBase)
+	collectCmd := exec.Command(collectorPath, "--category", "readiness", "--output-dir", bundleBase)
 	collectCmd.Dir = repoRoot
 	collectCmd.Env = append(os.Environ(),
+		"BRINGUP_PROFILE=prepare-only",
 		"BRINGUP_DIR="+bringupDir,
 		"ARS_URL=https://"+stack.fixture.arsServerName+":"+arsPort,
-		"EGS_URL=https://"+stack.fixture.egsServerName+":"+egsPort,
+		"EGS_URL=https://"+stack.fixture.egsServerName+":"+closedPort,
 		"AGS_URL=https://"+stack.fixture.agsServerName+":"+agsPort,
 		"ES_URL=https://"+stack.fixture.esServerName+":"+esPort,
 		"ARS_RESOLVE="+stack.fixture.arsServerName+":"+arsPort+":"+arsHost,
-		"EGS_RESOLVE="+stack.fixture.egsServerName+":"+egsPort+":"+egsHost,
+		"EGS_RESOLVE="+stack.fixture.egsServerName+":"+closedPort+":127.0.0.1",
 		"AGS_RESOLVE="+stack.fixture.agsServerName+":"+agsPort+":"+agsHost,
 		"ES_RESOLVE="+stack.fixture.esServerName+":"+esPort+":"+esHost,
 		"CA_CERT="+stack.fixture.runtimeCAPath,
 		"CALLER_CERT="+operatorCertPath,
 		"CALLER_KEY="+operatorKeyPath,
-		"ARS_READ_CERT="+stack.fixture.executionClientCertPath,
-		"ARS_READ_KEY="+stack.fixture.executionClientKeyPath,
-		"ES_CONFIG="+esConfigPath,
 	)
 
 	collectOutput, err := collectCmd.CombinedOutput()
@@ -2400,14 +2011,14 @@ func TestDiagnosticsSummaryScriptPrintsCompactBundleSummary(t *testing.T) {
 	if !strings.Contains(text, "bundle_status=partial") {
 		t.Fatalf("expected partial bundle status, got %s", text)
 	}
-	if !strings.Contains(text, "category=runtime-config reference or blob failure") {
-		t.Fatalf("expected runtime-config category, got %s", text)
+	if !strings.Contains(text, "category=service health / readiness failure") {
+		t.Fatalf("expected readiness category, got %s", text)
 	}
 	if !strings.Contains(text, "Critical items needing attention:") {
 		t.Fatalf("expected critical items section, got %s", text)
 	}
-	if !strings.Contains(text, "check:runtime-config-health [failed]") {
-		t.Fatalf("expected failed runtime-config health check, got %s", text)
+	if !strings.Contains(text, "check:bringup [failed]") {
+		t.Fatalf("expected the failed bring-up check, got %s", text)
 	}
 	if !strings.Contains(text, "Collected signals:") {
 		t.Fatalf("expected collected signals section, got %s", text)
@@ -2484,58 +2095,6 @@ func TestPublishScriptCategorizesAuthorizationFailure(t *testing.T) {
 	}
 }
 
-func TestPrepareScriptCategorizesRuntimeConfigFailure(t *testing.T) {
-	stack := startStack(t, stackOptions{MissingVaultBlob: true})
-
-	repoRoot := executionPlatformRepoRoot(t)
-	scriptPath := filepath.Join(repoRoot, "scripts", "30_prepare.sh")
-	operatorCertPath, operatorKeyPath := writeLeafCertificateFiles(
-		t,
-		t.TempDir(),
-		"prepare-runtime-config-operator",
-		stack.fixture.runtimeCA,
-		stack.fixture.runtimeCAKey,
-		"client.operator",
-		[]*url.URL{mustSPIFFEURL(t, "spiffe://execution.internal/operator/local")},
-	)
-
-	esHost, esPort, err := splitHostPort(t, stack.es.Addr())
-	if err != nil {
-		t.Fatalf("split es addr: %v", err)
-	}
-
-	prepareJSONPath := writeBytesFile(t, t.TempDir(), "prepare.json", buildPrepareRequestBody(t, stack))
-
-	cmd := exec.Command(scriptPath)
-	cmd.Dir = repoRoot
-	cmd.Env = append(os.Environ(),
-		"ES_URL=https://"+stack.fixture.esServerName+":"+esPort,
-		"ES_RESOLVE="+stack.fixture.esServerName+":"+esPort+":"+esHost,
-		"CA_CERT="+stack.fixture.runtimeCAPath,
-		"CALLER_CERT="+operatorCertPath,
-		"CALLER_KEY="+operatorKeyPath,
-		"PREPARE_JSON="+prepareJSONPath,
-	)
-
-	output, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("expected prepare script to fail, output=%s", string(output))
-	}
-	text := string(output)
-	if !strings.Contains(text, "failure category: runtime-config reference or blob failure") {
-		t.Fatalf("expected runtime-config failure category, got %s", text)
-	}
-	if !strings.Contains(text, "service code: workload_zone_vault_unavailable") {
-		t.Fatalf("expected workload-zone vault error code, got %s", text)
-	}
-	if !strings.Contains(text, ".runbooks/system/Governed Execution ES System Bring-Up.md") {
-		t.Fatalf("expected troubleshooting matrix reference, got %s", text)
-	}
-	if !strings.Contains(text, "scripts/70_diagnostics.sh --category runtime-config") {
-		t.Fatalf("expected diagnostics helper reference, got %s", text)
-	}
-}
-
 func TestSubmitScriptCategorizesSubstrateFailure(t *testing.T) {
 	stack := startSubmitStackWithoutNomad(t)
 
@@ -2589,7 +2148,7 @@ func TestSubmitScriptCategorizesSubstrateFailure(t *testing.T) {
 }
 
 func TestLifecycleScriptCategorizesExecutionFailure(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
 set -eu
 echo FAIL-BANNER
@@ -2756,7 +2315,7 @@ func linuxSetupFakeSudo(args []string, stdin io.Reader, stdout io.Writer, stderr
 	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "ca-certificates", "curl", "git", "gnupg", "jq", "lsb-release", "openssh-client", "openssl", "python3", "software-properties-common", "unzip", "docker.io"}) {
 		return linuxSetupFakeRecord("sudo "+strings.Join(args, " "), stderr)
 	}
-	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "nomad", "vault"}) {
+	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "nomad"}) {
 		return linuxSetupFakeRecord("sudo "+strings.Join(args, " "), stderr)
 	}
 	if linuxSetupFakeArgsEqual(args, []string{"rm", "-rf", "/usr/local/go"}) {
@@ -3698,7 +3257,7 @@ printf 'unexpected go invocation: %s\n' "$*" >&2
 exit 64
 `)
 	}
-	for _, name := range []string{"openssl", "python3", "curl", "tar", "vault", "docker", "nomad", "limactl"} {
+	for _, name := range []string{"openssl", "python3", "curl", "docker", "nomad"} {
 		writeOperatorTestExecutable(t, fakeBinDir, name, "#!/usr/bin/env bash\nprintf '"+name+" %s\\n' \"$*\" >> \"${SUPPORTED_LOCAL_FAKE_LEDGER:?}\"\nprintf 'unexpected "+name+" invocation: %s\\n' \"$*\" >&2\nexit 64\n")
 	}
 	if goVersion == "" {
@@ -4111,7 +3670,7 @@ func assertBringupServicesRunAsOperator(t *testing.T, bringupDir, arsRootDir, in
 	}
 }
 
-func assertNomadBindSourcesUnderStagingRoot(t *testing.T, nomadAddr string, nomadCACert string, nomadTokenFile string, runID string, stagingRoot string, allowedExternalSources ...string) {
+func assertNomadBindSourcesUnderStagingRoot(t *testing.T, nomadAddr string, nomadCACert string, nomadTokenFile string, runID string, stagingRoot string) {
 	t.Helper()
 
 	cmd := exec.Command("nomad", "job", "inspect", "-json", "exec-"+runID)
@@ -4142,15 +3701,6 @@ func assertNomadBindSourcesUnderStagingRoot(t *testing.T, nomadAddr string, noma
 
 	expectedPrefix := filepath.Join(stagingRoot, runID)
 	bindCount := 0
-	allowedExternal := make(map[string]struct{}, len(allowedExternalSources))
-	for _, source := range allowedExternalSources {
-		trimmed := strings.TrimSpace(source)
-		if trimmed == "" {
-			continue
-		}
-		allowedExternal[filepath.Clean(trimmed)] = struct{}{}
-	}
-	seenExternal := make(map[string]struct{}, len(allowedExternal))
 	for _, raw := range mounts {
 		mount, ok := raw.(map[string]any)
 		if !ok {
@@ -4165,26 +3715,12 @@ func assertNomadBindSourcesUnderStagingRoot(t *testing.T, nomadAddr string, noma
 		}
 		cleanSource := filepath.Clean(source)
 		if !strings.HasPrefix(cleanSource, expectedPrefix) {
-			if _, ok := allowedExternal[cleanSource]; ok {
-				seenExternal[cleanSource] = struct{}{}
-				continue
-			}
 			t.Fatalf("expected bind mount source under %s, got %s", expectedPrefix, source)
 		}
 		bindCount++
 	}
 	if bindCount < 2 {
 		t.Fatalf("expected staged payload/run bind mounts under %s, got %d", expectedPrefix, bindCount)
-	}
-	for _, source := range allowedExternalSources {
-		trimmed := strings.TrimSpace(source)
-		if trimmed == "" {
-			continue
-		}
-		cleanSource := filepath.Clean(trimmed)
-		if _, ok := seenExternal[cleanSource]; !ok {
-			t.Fatalf("expected allowed external bind mount source %s in nomad job", cleanSource)
-		}
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -772,7 +773,7 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckSchemaAndClassificationsAreStabl
 	}
 
 	labels := jsonStringSlice(t, payload["non_authority_labels"])
-	if !containsString(labels, "not_support_bundle_authority") {
+	if !slices.Contains(labels, "not_support_bundle_authority") {
 		t.Fatalf("expected non_authority_labels to contain not_support_bundle_authority, got %v", labels)
 	}
 	nonClaims := jsonStringSlice(t, payload["explicit_non_claims"])
@@ -790,7 +791,7 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckSchemaAndClassificationsAreStabl
 		"not_kernel_patch",
 		"not_production_safety_proof",
 	} {
-		if !containsString(nonClaims, required) {
+		if !slices.Contains(nonClaims, required) {
 			t.Fatalf("expected explicit_non_claims to contain %q, got %v", required, nonClaims)
 		}
 	}

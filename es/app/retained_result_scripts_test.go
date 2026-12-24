@@ -53,11 +53,10 @@ func auditScriptSource(t *testing.T, scriptPath, body string, overrides ...strin
 	return command.CombinedOutput()
 }
 
-func TestRetainedResultSetupAndWrapperRefuseUnsafeMetadataBeforeEffects(t *testing.T) {
+func TestRetainedResultSetupRefusesUnsafeMetadataBeforeEffects(t *testing.T) {
 	repoRoot := executionPlatformRepoRoot(t)
 	workspace := t.TempDir()
 	proofDir := filepath.Join(workspace, "proof")
-	hostProofDir := filepath.Join(workspace, "host-proof")
 	goodPath := filepath.Join(workspace, "external auth ", "keys", "key")
 	setupScript := filepath.Join(repoRoot, "scripts", "72_supported_local_setup.sh")
 	base := []string{
@@ -114,85 +113,12 @@ setup`
 	if _, err := os.Lstat(proofDir); !os.IsNotExist(err) {
 		t.Fatalf("setup entry preflight changed proof workspace: %v", err)
 	}
-
-	proofScript := filepath.Join(repoRoot, "scripts", "73_supported_local_proof.sh")
-	guestProof := "/tmp/es-proof-audit"
-	guestBootstrap := guestProof + ".bootstrap"
-	guestRepo := guestBootstrap + "/repo"
-	wrapperBase := []string{
-		"SUPPORTED_LOCAL_HOST_PROOF_DIR=" + hostProofDir,
-		"SUPPORTED_LOCAL_GUEST_PROOF_DIR=" + guestProof,
-		"SUPPORTED_LOCAL_GUEST_BOOTSTRAP_DIR=" + guestBootstrap,
-		"SUPPORTED_LOCAL_GUEST_REPO_ROOT=" + guestRepo,
-		"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID=test_store",
-		"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID=test_key",
-		"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE=/opt/external auth /keys/key",
-	}
-	if output, err := auditScriptSource(t, proofScript, "preflight_supported_local_proof_retained_result_auth", wrapperBase...); err != nil {
-		t.Fatalf("valid guest reference refused: %v output=%s", err, output)
-	}
-	for _, guestPath := range []string{guestProof + "/key", guestBootstrap + "/key", guestRepo + "/key", "/tmp/es-proof-stale/keys/key"} {
-		env := append(append([]string{}, wrapperBase...), "SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE="+guestPath)
-		output, err := auditScriptSource(t, proofScript, "preflight_supported_local_proof_retained_result_auth", env...)
-		if err == nil || strings.Contains(string(output), guestPath) {
-			t.Fatalf("guest cleanup-scope key accepted or disclosed: err=%v output=%s", err, output)
-		}
-	}
-	unsafeWrapper := append(append([]string{}, wrapperBase...),
-		"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE="+guestBootstrap+"/keys/key",
-		"PATH="+fakeBin+string(os.PathListSeparator)+auditSafeScriptPath(t))
-	wrapperBody := `require_command() { :; }
-mkdir() { printf 'POST_AUTH_TRIPWIRE\n' >&2; return 97; }
-run`
-	if output, err := auditScriptSource(t, proofScript, wrapperBody, unsafeWrapper...); err == nil ||
-		strings.Contains(string(output), "POST_AUTH_TRIPWIRE") {
-		t.Fatalf("unsafe metadata passed real proof entry preflight: err=%v output=%s", err, output)
-	}
-	if _, err := os.Lstat(hostProofDir); !os.IsNotExist(err) {
-		t.Fatalf("wrapper preflight changed host proof workspace: %v", err)
-	}
-}
-
-func TestRetainedResultWrapperBuildsExactGuestMetadataArguments(t *testing.T) {
-	repoRoot := executionPlatformRepoRoot(t)
-	proofScript := filepath.Join(repoRoot, "scripts", "73_supported_local_proof.sh")
-	guestPath := "/opt/external auth /keys/key"
-	env := []string{
-		"SUPPORTED_LOCAL_GUEST_PROOF_DIR=/tmp/es-proof-audit",
-		"SUPPORTED_LOCAL_GUEST_BOOTSTRAP_DIR=/tmp/es-proof-audit.bootstrap",
-		"SUPPORTED_LOCAL_GUEST_REPO_ROOT=/tmp/es-proof-audit.bootstrap/repo",
-		"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID=stable_store",
-		"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID=stable_key",
-		"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE=" + guestPath,
-	}
-	output, err := auditScriptSource(t, proofScript,
-		"preflight_supported_local_proof_retained_result_auth; build_supported_local_guest_setup_command; printf '%s\\0' \"${SUPPORTED_LOCAL_GUEST_SETUP_CMD[@]}\"", env...)
-	if err != nil {
-		t.Fatalf("guest argument builder failed: %v output=%s", err, output)
-	}
-	arguments := strings.Split(strings.TrimSuffix(string(output), "\x00"), "\x00")
-	for _, expected := range []string{
-		"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID=stable_store",
-		"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID=stable_key",
-		"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE=" + guestPath,
-	} {
-		found := false
-		for _, argument := range arguments {
-			if argument == expected {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatalf("exact guest metadata argument missing: %s", expected)
-		}
-	}
 }
 
 type review04ScriptFixture struct {
 	repo        string
 	bin         string
 	proof       string
-	hostProof   string
 	precheckLog string
 	effectLog   string
 	env         map[string]string
@@ -246,7 +172,7 @@ printf 'operational:%s\n' "${0##*/}" >> "$REVIEW04_EFFECT_LOG"
 exit 97
 `)
 	for _, name := range []string{
-		"openssl", "curl", "tar", "vault", "docker", "nomad", "limactl",
+		"openssl", "curl", "docker", "nomad",
 		"mkdir", "tee", "rm", "sudo", "cp", "chmod", "chown", "kill", "systemctl",
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), tripwire, 0o700); err != nil {
@@ -255,27 +181,20 @@ exit 97
 	}
 	repo := executionPlatformRepoRoot(t)
 	proof := filepath.Join(root, "proof")
-	hostProof := filepath.Join(root, "host-proof")
 	precheckLog := filepath.Join(root, "precheck.log")
 	effectLog := filepath.Join(root, "operational.log")
-	guestProof := "/tmp/es-proof-review04"
 	return review04ScriptFixture{
-		repo: repo, bin: bin, proof: proof, hostProof: hostProof,
+		repo: repo, bin: bin, proof: proof,
 		precheckLog: precheckLog, effectLog: effectLog,
 		env: map[string]string{
-			"PATH":                                          bin,
-			"HOME":                                          root,
-			"TMPDIR":                                        filepath.Join(root, "tmp"),
-			"LC_ALL":                                        "C",
-			"PYTHONDONTWRITEBYTECODE":                       "1",
-			"EXECUTION_SUBSTRATE_REPO_ROOT":                 repo,
-			"SUPPORTED_LOCAL_PROOF_ID":                      "review04-fixture",
-			"SUPPORTED_LOCAL_PROOF_DIR":                     proof,
-			"SUPPORTED_LOCAL_HOST_PROOF_DIR":                hostProof,
-			"SUPPORTED_LOCAL_GUEST_PROOF_DIR":               guestProof,
-			"SUPPORTED_LOCAL_GUEST_BOOTSTRAP_DIR":           guestProof + ".bootstrap",
-			"SUPPORTED_LOCAL_GUEST_REPO_ROOT":               guestProof + ".bootstrap/repo",
-			"SUPPORTED_LOCAL_REPO_ROOT_IN_GUEST":            "/opt/guest/repository",
+			"PATH":                          bin,
+			"HOME":                          root,
+			"TMPDIR":                        filepath.Join(root, "tmp"),
+			"LC_ALL":                        "C",
+			"PYTHONDONTWRITEBYTECODE":       "1",
+			"EXECUTION_SUBSTRATE_REPO_ROOT": repo,
+			"SUPPORTED_LOCAL_PROOF_ID":      "review04-fixture",
+			"SUPPORTED_LOCAL_PROOF_DIR":     proof,
 			"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID": "test_store",
 			"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID":   "test_key",
 			"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE": "/opt/external auth /keys/key",
@@ -314,13 +233,9 @@ func (fixture review04ScriptFixture) invoke(t *testing.T, script, mode, action s
 		defer input.Close()
 		command.Stdin = input
 	case "source":
-		function := "setup"
-		if script == "73_supported_local_proof.sh" {
-			function = "run"
-		}
 		command = exec.Command("/bin/bash", "-c",
-			`source "$1"; declare -F "$2" >/dev/null; printf 'SOURCE_OK\n'`,
-			"bash", path, function)
+			`source "$1"; declare -F setup >/dev/null; printf 'SOURCE_OK\n'`,
+			"bash", path)
 	default:
 		t.Fatalf("unknown test invocation mode")
 	}
@@ -342,7 +257,7 @@ func (fixture review04ScriptFixture) invoke(t *testing.T, script, mode, action s
 
 func (fixture review04ScriptFixture) assertNoOperationalEffects(t *testing.T) {
 	t.Helper()
-	for _, path := range []string{fixture.effectLog, fixture.proof, fixture.hostProof} {
+	for _, path := range []string{fixture.effectLog, fixture.proof} {
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			t.Fatalf("entrypoint reached operational effect or proof path: %v", err)
 		}
@@ -350,44 +265,33 @@ func (fixture review04ScriptFixture) assertNoOperationalEffects(t *testing.T) {
 }
 
 func TestRetainedResultSetupInvocationModes(t *testing.T) {
-	for _, test := range []struct{ script, mode string }{
-		{"72_supported_local_setup.sh", "file"},
-		{"72_supported_local_setup.sh", "stdin"},
-		{"73_supported_local_proof.sh", "file"},
-	} {
-		t.Run(test.script+" "+test.mode+" help", func(t *testing.T) {
+	const script = "72_supported_local_setup.sh"
+	for _, mode := range []string{"file", "stdin"} {
+		t.Run(mode+" help", func(t *testing.T) {
 			fixture := newRetainedResultSetupFixture(t)
-			output, err := fixture.invoke(t, test.script, test.mode, "--help")
+			output, err := fixture.invoke(t, script, mode, "--help")
 			if err != nil || strings.Count(output, "Usage:") != 1 {
 				t.Fatalf("real help dispatcher failed: err=%v output=%q", err, output)
 			}
 			fixture.assertNoOperationalEffects(t)
 		})
-	}
-	for _, script := range []string{"72_supported_local_setup.sh", "73_supported_local_proof.sh"} {
-		t.Run(script+" sourced", func(t *testing.T) {
+		t.Run(mode+" unknown", func(t *testing.T) {
 			fixture := newRetainedResultSetupFixture(t)
-			output, err := fixture.invoke(t, script, "source", "")
-			if err != nil || output != "SOURCE_OK\n" {
-				t.Fatalf("sourcing dispatched or hid production function: err=%v output=%q", err, output)
-			}
-			fixture.assertNoOperationalEffects(t)
-		})
-	}
-	for _, test := range []struct{ script, mode string }{
-		{"72_supported_local_setup.sh", "file"},
-		{"72_supported_local_setup.sh", "stdin"},
-		{"73_supported_local_proof.sh", "file"},
-	} {
-		t.Run(test.script+" "+test.mode+" unknown", func(t *testing.T) {
-			fixture := newRetainedResultSetupFixture(t)
-			output, err := fixture.invoke(t, test.script, test.mode, "unknown-action")
+			output, err := fixture.invoke(t, script, mode, "unknown-action")
 			if err == nil || strings.Count(output, "Usage:") != 1 {
 				t.Fatalf("unknown action silently succeeded or missed dispatcher: err=%v output=%q", err, output)
 			}
 			fixture.assertNoOperationalEffects(t)
 		})
 	}
+	t.Run("sourced", func(t *testing.T) {
+		fixture := newRetainedResultSetupFixture(t)
+		output, err := fixture.invoke(t, script, "source", "")
+		if err != nil || output != "SOURCE_OK\n" {
+			t.Fatalf("sourcing dispatched or hid production function: err=%v output=%q", err, output)
+		}
+		fixture.assertNoOperationalEffects(t)
+	})
 }
 
 func TestRetainedResultStdinSetupRejectsBeforeEffects(t *testing.T) {
@@ -415,41 +319,17 @@ func TestRetainedResultStdinSetupRejectsBeforeEffects(t *testing.T) {
 }
 
 func TestRetainedResultRootScopeRejectedBeforeEffects(t *testing.T) {
-	const refusal = "supported-local retained-result auth metadata or key placement is invalid\n"
-	t.Run("setup proof", func(t *testing.T) {
-		fixture := newRetainedResultSetupFixture(t)
-		fixture.env["SUPPORTED_LOCAL_PROOF_DIR"] = "/"
-		output, err := fixture.invoke(t, "72_supported_local_setup.sh", "file", "setup")
-		if err == nil || output != "SUPPORTED_LOCAL_PROOF_DIR is unsafe\n" {
-			t.Fatalf("setup root proof scope was not refused: err=%v output=%q", err, output)
-		}
-		precheck, err := os.ReadFile(fixture.precheckLog)
-		if err != nil || string(precheck) != "uname\n" {
-			t.Fatalf("setup root proof scope passed its early boundary: err=%v precheck=%q", err, precheck)
-		}
-		fixture.assertNoOperationalEffects(t)
-	})
-	for _, variable := range []string{
-		"SUPPORTED_LOCAL_GUEST_PROOF_DIR",
-		"SUPPORTED_LOCAL_GUEST_BOOTSTRAP_DIR",
-		"SUPPORTED_LOCAL_GUEST_REPO_ROOT",
-		"SUPPORTED_LOCAL_REPO_ROOT_IN_GUEST",
-		"SUPPORTED_LOCAL_HOST_PROOF_DIR",
-	} {
-		t.Run(variable, func(t *testing.T) {
-			fixture := newRetainedResultSetupFixture(t)
-			fixture.env[variable] = "/"
-			output, err := fixture.invoke(t, "73_supported_local_proof.sh", "file", "run")
-			if err == nil || output != refusal {
-				t.Fatalf("actual wrapper entrypoint missed root-scope refusal: err=%v output=%q", err, output)
-			}
-			precheck, err := os.ReadFile(fixture.precheckLog)
-			if err != nil || string(precheck) != "go\n" {
-				t.Fatalf("actual wrapper preflight order changed: err=%v precheck=%q", err, precheck)
-			}
-			fixture.assertNoOperationalEffects(t)
-		})
+	fixture := newRetainedResultSetupFixture(t)
+	fixture.env["SUPPORTED_LOCAL_PROOF_DIR"] = "/"
+	output, err := fixture.invoke(t, "72_supported_local_setup.sh", "file", "setup")
+	if err == nil || output != "SUPPORTED_LOCAL_PROOF_DIR is unsafe\n" {
+		t.Fatalf("setup root proof scope was not refused: err=%v output=%q", err, output)
 	}
+	precheck, err := os.ReadFile(fixture.precheckLog)
+	if err != nil || string(precheck) != "uname\n" {
+		t.Fatalf("setup root proof scope passed its early boundary: err=%v precheck=%q", err, precheck)
+	}
+	fixture.assertNoOperationalEffects(t)
 }
 
 func TestRetainedResultScopeContainment(t *testing.T) {
@@ -469,7 +349,6 @@ func TestRetainedResultScopeContainment(t *testing.T) {
 		{"leading double slash", key, "//opt/proof", false},
 		{"dot component", key, "/opt/./proof", false},
 		{"parent component", key, "/opt/other/../proof", false},
-		{"stale cleanup", "/tmp/es-proof-old/keys/key", "/opt/proof", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newRetainedResultSetupFixture(t)

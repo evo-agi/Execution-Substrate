@@ -1,143 +1,95 @@
 package admission
 
 import (
+	"encoding/json"
 	"testing"
-
-	esconfig "execution-substrate/es/config"
 )
 
-// testWorkloadZoneVaultConfigDigest names the shared test Vault config blob by
-// the digest of its exact bytes, because ES uses a blob only when its bytes
-// hash to the requested digest.
-var testWorkloadZoneVaultConfigDigest = digestBytes([]byte(validWorkloadZoneVaultConfigBlob))
+// Submit and status report the same handoff: the run has a runtime profile
+// and no identity. Status recovers it from the job Nomad holds.
+func TestRunReportsThatItHasNoIdentity(t *testing.T) {
+	for _, profile := range []string{runtimeProfileDefaultStaticScript, runtimeProfileAgent} {
+		t.Run(profile, func(t *testing.T) {
+			want := `{"authority_path":"none","runtime_profile":{"name":"` + profile + `"},"identity_handoff":{"mode":"none"},` +
+				`"evidence":{"source":"submitted_runtime_spec","runtime_profile":"es_selected_runtime_profile","identity_handoff":"submitted_runtime_environment"}}`
+			run := newAgentRun(t, false)
+			if profile != runtimeProfileAgent {
+				run.request.Invocation.Annotations = nil
+			}
+			result, _ := run.submit(t)
+			encoded, err := json.Marshal(result.AuthorityHandoff)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(encoded) != want {
+				t.Fatalf("submit reports %s, want %s", encoded, want)
+			}
 
-func TestBuildExecutionAuthorityHandoffReportsSelectedNonSecretFacts(t *testing.T) {
-	handoff := buildResolvedExecutionAuthorityHandoff(newExecutionAuthorityHandoffProjection(
-		executionRuntimeProfile{
-			name: runtimeProfileControlPlaneNormalShell,
-			env: map[string]string{
-				codexCLIPathEnvKey:                    "/usr/local/bin/codex",
-				codexCredentialSourceEnvKey:           codexCredentialSourceWorkloadVault,
-				codexCredentialVaultSecretPathEnvKey:  "proof-secrets/data/codex-runtime-profile",
-				codexCredentialVaultSecretFieldEnvKey: "api_key",
-			},
-		},
-		runtimeIdentityHandoff{
-			endpointEnvKey: runtimeIdentityEndpointEnvKey,
-			endpointURI:    "unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint",
-		},
-		esconfig.ResolvedWorkloadVaultAuthPlan{
-			Mode:        esconfig.WorkloadVaultAuthModeVaultIdentityJWT,
-			Address:     "https://vault.internal:8200",
-			AuthMount:   "jwt",
-			AuthRole:    "execution",
-			JWTAudience: "vault",
-		},
-		testWorkloadZoneVaultConfigDigest,
-		stagedWorkloadTrustMaterial{
-			vaultCACert:       true,
-			workloadTLSBundle: true,
-		},
-	))
+			var submitted struct{ Job nomadJobSummary }
+			if err := json.Unmarshal(run.submitted[0], &submitted); err != nil {
+				t.Fatal(err)
+			}
+			recovered, ok := authorityHandoffFromNomadJob(submitted.Job)
+			if !ok {
+				t.Fatal("status recovers no handoff from the submitted job")
+			}
+			encoded, err = json.Marshal(recovered)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(encoded) != want {
+				t.Fatalf("status reports %s, want %s", encoded, want)
+			}
 
-	if handoff.AuthorityPath != executionAuthorityPathWorkloadVault {
-		t.Fatalf("unexpected authority path %q", handoff.AuthorityPath)
-	}
-	if handoff.RuntimeProfile.Name != runtimeProfileControlPlaneNormalShell {
-		t.Fatal("unexpected runtime profile")
-	}
-	if handoff.IdentityHandoff.EndpointEnv != runtimeIdentityEndpointEnvKey {
-		t.Fatal("unexpected identity handoff endpoint environment")
-	}
-	if handoff.IdentityHandoff.JWTSVIDTarget != "workload_vault" {
-		t.Fatal("unexpected JWT target")
-	}
-	if handoff.WorkloadVault.AuthMode != string(esconfig.WorkloadVaultAuthModeVaultIdentityJWT) ||
-		handoff.WorkloadVault.Address != "https://vault.internal:8200" ||
-		handoff.WorkloadVault.CACertPath != "/execution/run/platform/workload-vault-ca.pem" ||
-		handoff.WorkloadVault.TLSBundlePath != "/execution/run/platform/workload-ca-bundle.pem" {
-		t.Fatal("unexpected workload Vault handoff")
-	}
-	if handoff.RuntimeConfigRefs.WorkloadZoneVaultConfig.Digest != testWorkloadZoneVaultConfigDigest {
-		t.Fatal("unexpected workload-zone Vault config reference")
-	}
-	if handoff.CodexCredentialLocation == nil ||
-		handoff.CodexCredentialLocation.CredentialSource != codexCredentialSourceWorkloadVault ||
-		handoff.CodexCredentialLocation.VaultSecretPath != "proof-secrets/data/codex-runtime-profile" {
-		t.Fatal("unexpected Codex credential location")
-	}
-	if handoff.Evidence.Source != executionAuthorityEvidenceSourceSubmittedRuntimeSpec ||
-		handoff.Evidence.WorkloadVault != executionAuthorityEvidenceWorkloadVault ||
-		handoff.Evidence.CodexCredentialLocation == "" {
-		t.Fatal("unexpected authority handoff evidence")
+			submitted.Job.Meta[executionAuthorityMetadataSchemaKey] = ""
+			if handoff, ok := authorityHandoffFromNomadJob(submitted.Job); ok {
+				t.Fatalf("a job without the ES metadata marker reports %+v", handoff)
+			}
+		})
 	}
 }
 
-func TestExecutionAuthorityHandoffFromSubmittedRuntimeSpecRequiresSubmittedFacts(t *testing.T) {
-	env := map[string]string{
-		runtimeIdentityEndpointEnvKey:      "unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint",
-		"VAULT_ADDR":                       "https://vault.internal:8200",
-		"EXEC_WORKLOAD_VAULT_AUTH_MODE":    string(esconfig.WorkloadVaultAuthModeVaultIdentityJWT),
-		"EXEC_WORKLOAD_VAULT_AUTH_MOUNT":   "jwt",
-		"EXEC_WORKLOAD_VAULT_AUTH_ROLE":    "execution",
-		"EXEC_WORKLOAD_VAULT_JWT_AUDIENCE": "vault",
-		"VAULT_CACERT":                     "/execution/run/platform/workload-vault-ca.pem",
-		"SSL_CERT_FILE":                    "/execution/run/platform/workload-ca-bundle.pem",
+// The job of a run that an ES from before runs lost their shared identity
+// submitted has that identity. "None" would be false for it, so status
+// reports no handoff. Each part of the identity decides that on its own.
+func TestJobWithAnyPartOfAnIdentityReportsNoHandoff(t *testing.T) {
+	meta := func() map[string]string {
+		return map[string]string{executionAuthorityMetadataRuntimeProfileKey: runtimeProfileDefaultStaticScript}
 	}
-
-	handoff, ok := executionAuthorityHandoffFromSubmittedRuntimeSpec(
-		runtimeProfileDefaultStaticScript,
-		testWorkloadZoneVaultConfigDigest,
-		env,
-	)
-	if !ok {
-		t.Fatalf("expected submitted runtime spec to recover authority handoff")
+	if _, ok := executionAuthorityHandoffFromSubmittedRuntimeSpec(meta(), map[string]string{"HOME": "/execution/run/home"}); !ok {
+		t.Fatal("no handoff for a job without an identity")
 	}
-	if handoff.RuntimeProfile.Name != runtimeProfileDefaultStaticScript {
-		t.Fatal("unexpected recovered authority handoff runtime profile")
+	for _, profile := range []string{"", " "} {
+		named := map[string]string{executionAuthorityMetadataRuntimeProfileKey: profile}
+		if handoff, ok := executionAuthorityHandoffFromSubmittedRuntimeSpec(named, nil); ok {
+			t.Fatalf("a job with the runtime profile %q reports %+v", profile, handoff)
+		}
 	}
-	if handoff.WorkloadVault.CACertEnv != "VAULT_CACERT" || handoff.WorkloadVault.TLSBundleEnv != "SSL_CERT_FILE" {
-		t.Fatal("expected trust-material labels in recovered handoff")
-	}
-
-	delete(env, runtimeIdentityEndpointEnvKey)
-	if _, ok := executionAuthorityHandoffFromSubmittedRuntimeSpec(runtimeProfileDefaultStaticScript, testWorkloadZoneVaultConfigDigest, env); ok {
-		t.Fatalf("did not expect recovery without submitted identity endpoint")
+	// An empty value is still a part the job has.
+	for _, value := range []string{"x", ""} {
+		withDigest := meta()
+		withDigest["execution_substrate.authority_handoff.workload_zone_vault_config_digest"] = value
+		if handoff, ok := executionAuthorityHandoffFromSubmittedRuntimeSpec(withDigest, nil); ok {
+			t.Errorf("a job with the workload-zone Vault config digest %q reports %+v", value, handoff)
+		}
+		for _, key := range []string{
+			"EXEC_WORKLOAD_IDENTITY_ENDPOINT",
+			"VAULT_ADDR", "VAULT_CACERT", "SSL_CERT_FILE",
+			"EXEC_WORKLOAD_VAULT_AUTH_MODE", "EXEC_WORKLOAD_VAULT_AUTH_MOUNT", "EXEC_WORKLOAD_VAULT_AUTH_ROLE", "EXEC_WORKLOAD_VAULT_JWT_AUDIENCE",
+		} {
+			if handoff, ok := executionAuthorityHandoffFromSubmittedRuntimeSpec(meta(), map[string]string{key: value}); ok {
+				t.Errorf("a job with %s=%q reports %+v", key, value, handoff)
+			}
+		}
 	}
 }
 
-func TestAuthorityHandoffFromNomadJobRequiresESMetadata(t *testing.T) {
-	job := nomadJobSummary{
-		Meta: map[string]string{
-			executionAuthorityMetadataSchemaKey:                  executionAuthorityMetadataSchemaVersion,
-			executionAuthorityMetadataRuntimeProfileKey:          runtimeProfileDefaultStaticScript,
-			executionAuthorityMetadataWorkloadZoneVaultConfigKey: testWorkloadZoneVaultConfigDigest,
-		},
-		TaskGroups: []nomadJobTaskGroup{
-			{
-				Tasks: []nomadJobTask{
-					{
-						Name: nomadTaskName,
-						Env: map[string]string{
-							runtimeIdentityEndpointEnvKey:      "unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint",
-							"VAULT_ADDR":                       "https://vault.internal:8200",
-							"EXEC_WORKLOAD_VAULT_AUTH_MODE":    string(esconfig.WorkloadVaultAuthModeVaultIdentityJWT),
-							"EXEC_WORKLOAD_VAULT_AUTH_MOUNT":   "jwt",
-							"EXEC_WORKLOAD_VAULT_AUTH_ROLE":    "execution",
-							"EXEC_WORKLOAD_VAULT_JWT_AUDIENCE": "vault",
-						},
-					},
-				},
-			},
-		},
-	}
-
-	if handoff, ok := authorityHandoffFromNomadJob(job); !ok || handoff.IdentityHandoff.EndpointURI == "" {
-		t.Fatal("expected authority handoff from submitted job")
-	}
-
-	job.Meta[executionAuthorityMetadataSchemaKey] = ""
-	if _, ok := authorityHandoffFromNomadJob(job); ok {
-		t.Fatalf("did not expect authority handoff without ES metadata schema marker")
+// A caller that could set one of these would decide what status says about
+// the run's identity.
+func TestCallerCannotSetTheVariablesOfAnIdentity(t *testing.T) {
+	for _, key := range submittedIdentityEnvKeys {
+		if !isReservedRuntimeEnvKey(key) {
+			t.Errorf("a caller can set %s", key)
+		}
 	}
 }
