@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"io/fs"
 	"math/big"
@@ -42,6 +43,7 @@ import (
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/contracts/runtimeconfig"
+	"execution-substrate/internal/secretstore"
 	"execution-substrate/internal/secretstore/secretstoretest"
 )
 
@@ -49,6 +51,47 @@ const (
 	operatorCallerPath = "operator/local"
 	operatorSPIFFEID   = "spiffe://execution.internal/" + operatorCallerPath
 )
+
+// AGS listens only once the secret store has signed with the configured key.
+func TestStartNeedsAStoreThatSignsWithTheKey(t *testing.T) {
+	t.Parallel()
+
+	fixture := newTLSFixture(t)
+	valid := func() agsconfig.Config {
+		return buildAGSConfig(fixture, "https://127.0.0.1:1", []string{operatorCallerPath})
+	}
+	start := func(cfg agsconfig.Config) error {
+		service, err := agsapp.New(cfg)
+		if err != nil {
+			t.Fatalf("build the app: %v", err)
+		}
+		defer service.Shutdown(context.Background())
+		address, err := service.Start(t.Context())
+		if err != nil && (address != "" || service.Addr() != "" || service.Started()) {
+			t.Errorf("AGS listens at %q%q (started: %t) after %v", address, service.Addr(), service.Started(), err)
+		}
+		return err
+	}
+
+	wrongKey := valid()
+	wrongKey.Signer.PublicKeyHex = hex.EncodeToString(fixture.agsStore.Memory.AddSigningKey("ags-signing-2"))
+	if err := start(wrongKey); err == nil || !strings.Contains(err.Error(), `check the signing key: the secret store's signature with key "ags-signing-1" does not verify under the configured public key`) {
+		t.Errorf("Start with the public key of another key: %v", err)
+	}
+	unknownKey := valid()
+	unknownKey.Signer.KeyName = "egs-signing-1"
+	if err := start(unknownKey); !errors.Is(err, secretstore.ErrRefused) {
+		t.Errorf("Start with a key that AGS may not use: %v", err)
+	}
+	fixture.agsStore.Memory.SetAvailable(false)
+	if err := start(valid()); !errors.Is(err, secretstore.ErrUnavailable) {
+		t.Errorf("Start without the store: %v", err)
+	}
+	fixture.agsStore.Memory.SetAvailable(true)
+	if err := start(valid()); err != nil {
+		t.Errorf("Start once the store is back: %v", err)
+	}
+}
 
 func TestPublishFlowProducesArtifactESAccepts(t *testing.T) {
 	stack := startPublishedStack(t)
@@ -668,43 +711,7 @@ func startDependencyStackWithTrust(t *testing.T, allowedPrefixes []string, names
 	startService(t, egsService.Start, egsService.Addr, fixture.clientTLSConfigForServer(t, fixture.egsServerName, "service/execution", false))
 	stack.egsRunning = true
 
-	agsCfg := agsconfig.Config{
-		HTTP: agsconfig.HTTPConfig{
-			BindAddress:            "127.0.0.1",
-			Port:                   0,
-			ReadTimeoutSeconds:     5,
-			WriteTimeoutSeconds:    5,
-			ShutdownTimeoutSeconds: 5,
-		},
-		TLS: agsconfig.TLSConfig{
-			CertFile:     fixture.agsServerCertPath,
-			KeyFile:      fixture.agsServerKeyPath,
-			ClientCAFile: fixture.clientCAPath,
-		},
-		Security: agsconfig.SecurityConfig{
-			BootstrapIssuerCommonName: fixture.bootstrapCACN,
-		},
-		Authorization: agsconfig.AuthorizationConfig{
-			AllowedSPIFFEPathPrefixes: append([]string(nil), allowedPrefixes...),
-		},
-		Dependencies: agsconfig.DependenciesConfig{
-			ArtifactRegistry: agsconfig.DependencyConfig{
-				BaseURL:        "https://" + stack.ars.Addr(),
-				ServerName:     fixture.arsServerName,
-				ClientCertFile: fixture.agsClientCertPath,
-				ClientKeyFile:  fixture.agsClientKeyPath,
-				RootCAFile:     fixture.runtimeCAPath,
-				TimeoutSeconds: 5,
-			},
-		},
-		Signer: agsconfig.SignerConfig{
-			Algorithm:    "ed25519",
-			KeyID:        fixture.agsKeyID,
-			KeyName:      "ags-signing-1",
-			PublicKeyHex: fixture.agsPublicKeyHex,
-		},
-		SecretStore: fixture.agsStore.Config(),
-	}
+	agsCfg := buildAGSConfig(fixture, "https://"+stack.ars.Addr(), allowedPrefixes)
 	if namespaceIssuers != nil {
 		agsCfg.Security.NamespaceIssuers = namespaceIssuers(fixture)
 	}
@@ -890,6 +897,46 @@ func assertPublishError(t *testing.T, response *http.Response, expectedStatus in
 		if expectedCode != "" && payload["code"] != expectedCode {
 			t.Fatalf("expected code %q, got %v", expectedCode, payload["code"])
 		}
+	}
+}
+
+func buildAGSConfig(fixture *tlsFixture, registryURL string, allowedPrefixes []string) agsconfig.Config {
+	return agsconfig.Config{
+		HTTP: agsconfig.HTTPConfig{
+			BindAddress:            "127.0.0.1",
+			Port:                   0,
+			ReadTimeoutSeconds:     5,
+			WriteTimeoutSeconds:    5,
+			ShutdownTimeoutSeconds: 5,
+		},
+		TLS: agsconfig.TLSConfig{
+			CertFile:     fixture.agsServerCertPath,
+			KeyFile:      fixture.agsServerKeyPath,
+			ClientCAFile: fixture.clientCAPath,
+		},
+		Security: agsconfig.SecurityConfig{
+			BootstrapIssuerCommonName: fixture.bootstrapCACN,
+		},
+		Authorization: agsconfig.AuthorizationConfig{
+			AllowedSPIFFEPathPrefixes: append([]string(nil), allowedPrefixes...),
+		},
+		Dependencies: agsconfig.DependenciesConfig{
+			ArtifactRegistry: agsconfig.DependencyConfig{
+				BaseURL:        registryURL,
+				ServerName:     fixture.arsServerName,
+				ClientCertFile: fixture.agsClientCertPath,
+				ClientKeyFile:  fixture.agsClientKeyPath,
+				RootCAFile:     fixture.runtimeCAPath,
+				TimeoutSeconds: 5,
+			},
+		},
+		Signer: agsconfig.SignerConfig{
+			Algorithm:    "ed25519",
+			KeyID:        fixture.agsKeyID,
+			KeyName:      "ags-signing-1",
+			PublicKeyHex: fixture.agsPublicKeyHex,
+		},
+		SecretStore: fixture.agsStore.Config(),
 	}
 }
 
