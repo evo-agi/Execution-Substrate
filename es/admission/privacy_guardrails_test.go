@@ -190,7 +190,6 @@ var providerJSONFieldRecords = []jsonFieldRecord{
 	{"nomadTaskState", "Events", "[]admission.nomadTaskEvent", "Events", "Events", false, "nomadTaskEvent"},
 	{"nomadTaskEvent", "Type", "string", "Type", "Type", false, ""},
 	{"nomadTaskEvent", "ExitCode", "int", "ExitCode", "ExitCode", false, ""},
-	{"nomadTaskEvent", "Details", "map[string]string", "Details", "Details", false, ""},
 }
 
 var providerJSONOwners = map[string]reflect.Type{
@@ -212,11 +211,11 @@ func TestCompactPublicJSONFieldInventory(t *testing.T) {
 }
 
 func TestCompactProviderJSONFieldInventory(t *testing.T) {
-	if len(providerJSONFieldRecords) != 22 {
-		t.Fatalf("Nomad provider field record count = %d, want 22", len(providerJSONFieldRecords))
+	if len(providerJSONFieldRecords) != 21 {
+		t.Fatalf("Nomad provider field record count = %d, want 21", len(providerJSONFieldRecords))
 	}
-	if got := len(publicJSONFieldRecords) + len(providerJSONFieldRecords); got != 101 {
-		t.Fatalf("direct semantic field record count = %d, want 101", got)
+	if got := len(publicJSONFieldRecords) + len(providerJSONFieldRecords); got != 100 {
+		t.Fatalf("direct semantic field record count = %d, want 100", got)
 	}
 	assertJSONFieldInventory(t, providerJSONFieldRecords, providerJSONOwners)
 }

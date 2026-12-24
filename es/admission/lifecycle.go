@@ -62,9 +62,8 @@ type nomadTaskState struct {
 }
 
 type nomadTaskEvent struct {
-	Type     string            `json:"Type"`
-	ExitCode int               `json:"ExitCode"`
-	Details  map[string]string `json:"Details"`
+	Type     string `json:"Type"`
+	ExitCode int    `json:"ExitCode"`
 }
 
 func (s nomadTaskState) exitCode() (int, bool) {
@@ -76,20 +75,18 @@ func (s nomadTaskState) exitCode() (int, bool) {
 	return 0, false
 }
 
-// endSeen says that nothing of the task runs any more: Nomad saw its container
-// end, or never started it. When Nomad loses its connection to Docker, it
-// reports exit code 0 with an error as the exit message, although the container
-// can still run. After a cancel it does not even call such a task failed. It
-// can also report no end after the task's last start. The error can be the one
-// for memory, when a process of the task was killed for it earlier, so a task
-// that then did end with 0 counts as not seen either.
+// endSeen says, for a run that left no hand-back marker, that nothing of the
+// task runs any more: Nomad saw its container end, or never started it. The
+// supervisor ends with 0 only after it has written the marker, so an exit code 0
+// is not the run's own. Nomad reports one when it lost sight of the container,
+// which can still run, or no end at all after the task's last start.
 func (s nomadTaskState) endSeen() bool {
 	for i := len(s.Events) - 1; i >= 0; i-- {
 		switch event := s.Events[i]; event.Type {
 		case "Started":
 			return false
 		case "Terminated":
-			return event.ExitCode != 0 || !s.Failed && event.Details["exit_message"] == ""
+			return event.ExitCode != 0
 		}
 	}
 	return s.StartedAt.IsZero()

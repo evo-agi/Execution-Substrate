@@ -2359,10 +2359,9 @@ result with the end `not_recorded`.
 - In these cases Nomad does not show it, so the answer stays
   `409 result_unavailable`:
   - The allocation is `lost`. Its host can come back with the run still on it.
-  - Nomad reports no end of the task after its last start, or an end with exit
-    code 0 and an error. That is what it reports when it loses its connection to
-    Docker, and the run's container can still run. A run that ended with 0 after
-    one of its processes was killed for memory looks the same.
+  - Nomad reports no end of the task after its last start, or one with exit
+    code 0. The supervisor ends with 0 only once the marker is there, so a 0
+    without a marker is not the run's own end, and its container can still run.
   - The job has no allocation. Nomad removes a lost allocation before its job.
     A run that was cancelled before it started looks the same.
 - A plain `GET /v1/executions/{run_id}/result` returns only the result of a

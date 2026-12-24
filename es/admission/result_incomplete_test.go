@@ -201,15 +201,15 @@ func TestResultIsNotLostWhenNomadDidNotSeeTheRunEnd(t *testing.T) {
 	}{
 		// The first four are Nomad's own answers: its Docker daemon was
 		// killed, the same right after a cancel, a process of a run that
-		// then ended with 0 was killed for memory, and a cancel. The third is
-		// also the answer when that run goes on and Docker is restarted.
+		// then ended with 0 was killed for memory, and a cancel. The run's own
+		// exit code 0 always comes with a marker, and this run has none.
 		"Docker is gone":                {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"unexpected EOF","oom_killed":"false","signal":"0"}},{"Type":"Not Restarting","Details":{"fails_task":"true"}}]}`, "result_unavailable"},
 		"Docker is gone after a cancel": {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Killing"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"unexpected EOF","oom_killed":"false","signal":"0"}},{"Type":"Killed","Details":{}}]}`, "result_unavailable"},
 		"memory ran out, exit code 0":   {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"OOM Killed","oom_killed":"true","signal":"0"}},{"Type":"Not Restarting","Details":{"fails_task":"true"}}]}`, "result_unavailable"},
 		"cancelled":                     {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Killing"},{"Type":"Terminated","ExitCode":143,"Details":{"exit_code":"143","exit_message":"Docker container exited with non-zero exit code: 143","oom_killed":"false","signal":"0"}},{"Type":"Killed","Details":{}}]}`, "result_lost"},
 
 		"memory ran out, exit code 137": {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137,"Details":{"exit_code":"137","exit_message":"OOM Killed","oom_killed":"true","signal":"0"}},{"Type":"Not Restarting","Details":{"fails_task":"true"}}]}`, "result_lost"},
-		"ended with 0":                  {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","oom_killed":"false","signal":"0"}}]}`, "result_lost"},
+		"ended with 0":                  {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","oom_killed":"false","signal":"0"}}]}`, "result_unavailable"},
 		"failed with 0, no message":     {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0}]}`, "result_unavailable"},
 		"started, no end reported":      {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Killing"}]}`, "result_unavailable"},
 		"no start, no end reported":     {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Killing"}]}`, "result_unavailable"},

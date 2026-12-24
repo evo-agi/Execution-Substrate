@@ -282,17 +282,23 @@ func TestStatusTerminalSuccessWithValidNormalizationMarkerRetainsResultAndStage(
 	}
 }
 
-// A run that is over without a marker never handed its files back. What lies
-// in its result folder can be half written, so ES keeps none of it, and the
-// answer is final.
-func TestResultOfAFinishedRunWithoutAMarkerIsLost(t *testing.T) {
-	for name, client := range map[string]func(*testing.T, string) *nomadClient{
-		"complete": terminalSuccessNomadClient,
-		"failed":   func(t *testing.T, jobID string) *nomadClient { return terminalFailedNomadClient(t, jobID, 137) },
+// A finished run without a marker has not handed its files back. What lies in
+// its result folder can be half written, so ES keeps none of it. The answer is
+// final only with an exit code other than 0: a supervisor that ended with 0 has
+// written the marker.
+func TestResultOfAFinishedRunWithoutAMarkerIsNotKept(t *testing.T) {
+	for name, test := range map[string]struct {
+		client func(*testing.T, string) *nomadClient
+		want   string
+	}{
+		"exit code 0": {terminalSuccessNomadClient, codeResultUnavailable},
+		"exit code 137": {func(t *testing.T, jobID string) *nomadClient {
+			return terminalFailedNomadClient(t, jobID, 137)
+		}, codeResultLost},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fixture := newSyntheticNormalizedRunFixture(t, "run-2222222222222222")
-			fixture.service.nomadClient = client(t, fixture.locator.JobID())
+			fixture.service.nomadClient = test.client(t, fixture.locator.JobID())
 			fixture.writeNormalizedRunState(t, nil)
 
 			status, err := fixture.service.Status(testCallerContext(), fixture.locator.RunID)
@@ -305,12 +311,12 @@ func TestResultOfAFinishedRunWithoutAMarkerIsLost(t *testing.T) {
 			requirePathExists(t, fixture.layout.stageRootDir)
 			for _, read := range []func(context.Context, string) (ExecutionResultBundle, *Error){fixture.service.Result, fixture.service.ResultAllowingIncomplete} {
 				bundle, resultErr := read(testCallerContext(), fixture.locator.RunID)
-				if resultErr == nil || resultErr.Status != http.StatusConflict || resultErr.Code != codeResultLost || bundle.Payload != nil {
-					t.Fatalf("a result nobody handed back: bundle of %d bytes, %+v", len(bundle.Payload), resultErr)
+				if resultErr == nil || resultErr.Status != http.StatusConflict || resultErr.Code != test.want || bundle.Payload != nil {
+					t.Fatalf("a result nobody handed back: bundle of %d bytes, %+v, want %s", len(bundle.Payload), resultErr, test.want)
 				}
 			}
 			if _, err := os.Lstat(fixture.service.retainedResultRunDir(fixture.locator)); !os.IsNotExist(err) {
-				t.Fatalf("ES kept something of a lost result: %v", err)
+				t.Fatalf("ES kept something of a result nobody handed back: %v", err)
 			}
 			requirePathExists(t, filepath.Join(fixture.layout.resultStageDir, "summary.txt"))
 		})
