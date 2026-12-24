@@ -937,19 +937,25 @@ remote_alpha_es_service_tls_renew_create_backup() {
   shift
   timestamp="$(remote_alpha_es_service_tls_renew_timestamp)"
   remote_alpha_prepare_output_dir "${REMOTE_ALPHA_BACKUP_ROOT}" || return 1
-  backup_dir="$(mktemp -d "${REMOTE_ALPHA_BACKUP_ROOT}/es-service-tls-renew-${timestamp}-XXXXXX")"
+  backup_dir="$(mktemp -d "${REMOTE_ALPHA_BACKUP_ROOT}/es-service-tls-renew-${timestamp}-XXXXXX")" || return 1
   material_dir="${backup_dir}/material"
-  mkdir -p -- "${material_dir}"
+  mkdir -p -- "${material_dir}" || return 1
   chmod 0700 "${backup_dir}" "${material_dir}" 2>/dev/null || true
 
   for path in "$@"; do
     rel="${path#/}"
     target="${material_dir}/${rel}"
-    mkdir -p -- "$(dirname "${target}")"
-    cp -p -- "${path}" "${target}"
+    # A file that is not there needs no copy: the renewal makes it.
+    if [[ ! -e "${path}" && ! -L "${path}" ]]; then
+      continue
+    fi
+    if ! mkdir -p -- "$(dirname "${target}")" || ! cp -p -- "${path}" "${target}"; then
+      echo "cannot back up ${path}; no TLS file was changed" >&2
+      return 1
+    fi
   done
 
-  python3 -I - "${backup_meta_path}" "${backup_dir}" "${material_dir}" "$@" <<'PY'
+  python3 -I - "${backup_meta_path}" "${backup_dir}" "${material_dir}" "$@" <<'PY' || return 1
 import hashlib
 import json
 import pathlib
@@ -1357,7 +1363,7 @@ remote_alpha_es_service_tls_renew_main() {
   tmpdir="$(mktemp -d)" || return 1
   # The trap runs after this function has returned and its locals are gone,
   # so its text holds the folder's name.
-  trap "rm -rf -- '${tmpdir}'" EXIT
+  trap "rm -rf -- $(printf '%q' "${tmpdir}")" EXIT
   topology_path="${tmpdir}/topology.json"
   backup_meta_path="${tmpdir}/backup.json"
   restart_meta_path="${tmpdir}/restarts.json"

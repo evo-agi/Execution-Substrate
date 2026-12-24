@@ -70,6 +70,7 @@ remote_alpha_write_service_file() {
   # The program below takes standard input, so the content moves to
   # descriptor 3 first.
   python3 -I - "$1" "${group_id}" 3<&0 <<'REMOTE_ALPHA_SERVICE_FILE_PY'
+import contextlib
 import os
 import sys
 
@@ -94,11 +95,16 @@ try:
             os.fsync(new_fd)
         os.replace(new_name, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
     except BaseException:
-        os.unlink(new_name, dir_fd=folder_fd)
+        # A signal can arrive just after the new file took FILE's name.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(new_name, dir_fd=folder_fd)
         raise
+except OSError as exc:
+    sys.exit(f"remote alpha service file: cannot write {path}: {exc.strerror}; the file was not changed")
+try:
     os.fsync(folder_fd)
 except OSError as exc:
-    sys.exit(f"remote alpha service file: cannot write {path}: {exc.strerror}")
+    sys.exit(f"remote alpha service file: {path} was replaced, but its folder cannot be synced to disk: {exc.strerror}; a power cut may bring the old file back, so check the disk and run this again")
 REMOTE_ALPHA_SERVICE_FILE_PY
 }
 

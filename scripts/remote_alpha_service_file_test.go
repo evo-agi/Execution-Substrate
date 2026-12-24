@@ -98,7 +98,8 @@ func TestRemoteAlphaServiceFileDocs(t *testing.T) {
 		"- no account but root and the service's group can open the new content at any time",
 		"- a reader sees the old file or the complete new one, and a descriptor opened on the old file never shows the new content",
 		"- a link at the file's name is replaced, not followed",
-		"- a write that fails leaves the old file as it was and removes the new one, and empty content and a group that does not exist are refused; a helper that is killed in the middle of a write can leave the new file behind, as `.<file name>.<random>.tmp` with the owner and mode it already had",
+		"- a write that fails before the rename leaves the old file as it was and removes the new one, and empty content and a group that does not exist are refused; a helper that is killed in the middle of a write can leave the new file behind, as `.<file name>.<random>.tmp` with the owner and mode it already had",
+		"- after the rename the helper syncs the folder, so that a power cut cannot bring the old file back; when only that fails, the file has its new content already, and the helper says so and stops",
 		"The TLS folder has its group and mode `0710` before the first file goes into it, and a helper stops at the first file that it cannot write.",
 		"On a later run the source of each TLS file is the file itself, which is then written again with the same content.",
 		"The helpers do not set a umask of their own: the summary folder and the systemd drop-in folder that they create must stay readable for the accounts that read them.",
@@ -296,6 +297,9 @@ func TestRemoteAlphaServiceFileKeepsTheOldFileWhenItCannotWrite(t *testing.T) {
 			if status != 7 || !strings.Contains(output, tc.want) {
 				t.Errorf("status %d, output %q; want a failure that says %q", status, output, tc.want)
 			}
+			if !strings.Contains(output, "; the file was not changed") {
+				t.Errorf("the failure does not say that the file was not changed: %q", output)
+			}
 			if strings.Contains(output, "secret-") || strings.Contains(output, "Traceback") {
 				t.Errorf("the failure prints content or a traceback: %q", output)
 			}
@@ -331,6 +335,59 @@ func serviceFilePython(t *testing.T, dir, source string) {
 		t.Fatal(err)
 	}
 	writeExecutable(t, dir, "python3", fmt.Sprintf("#!/bin/sh\n[ \"$1\" = -I ] || exit 9\nshift\nexec %q -I %q \"$@\"\n", python, script))
+}
+
+// Two things can stop the function after the new file took its name: the
+// folder cannot be synced to disk, or a signal arrives. It fails then, too, and
+// never says that the file was not changed.
+func TestRemoteAlphaServiceFileDoesNotDenyAReplacedFile(t *testing.T) {
+	for _, tc := range []struct{ name, program, want string }{
+		{"the folder cannot be synced", `import errno, stat
+
+fsync = os.fsync
+
+
+def fsync_files_only(fd):
+    if stat.S_ISDIR(os.fstat(fd).st_mode):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+    fsync(fd)
+
+
+os.fsync = fsync_files_only
+`, "svc.json was replaced, but its folder cannot be synced to disk: "},
+		{"a signal", `replace = os.replace
+
+
+def replace_and_interrupt(*names, **folders):
+    replace(*names, **folders)
+    raise KeyboardInterrupt
+
+
+os.replace = replace_and_interrupt
+`, "KeyboardInterrupt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gid := serviceFileGroup(t)
+			bin, folder := t.TempDir(), t.TempDir()
+			serviceFileGetent(t, bin, "svc", gid)
+			serviceFilePython(t, bin, "import os, sys\n"+tc.program+`
+sys.argv = sys.argv[1:]
+exec(compile(sys.stdin.read(), "<program>", "exec"), {"__name__": "__main__"})
+`)
+			file := filepath.Join(folder, "svc.json")
+			if err := os.WriteFile(file, []byte("old\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			output, status := runServiceFileWriter(t, envWithPath(bin), []byte("new\n"), `remote_alpha_write_service_file "$1" svc || exit 7`, file)
+			if status != 7 || !strings.Contains(output, tc.want) || strings.Contains(output, "cannot write") || strings.Contains(output, "not changed") {
+				t.Errorf("status %d, output %q; want a failure that says %q and not that the file is the old one", status, output, tc.want)
+			}
+			if got := rootPathStat(t, file); got.bytes != "new\n" || got.mode != 0o640 || got.gid != gid {
+				t.Errorf("the file is %+v, want the new content with mode 0640 and gid %d", got, gid)
+			}
+			requireFolderHolds(t, folder, "svc.json")
+		})
+	}
 }
 
 // The new file's name cannot be guessed. A file or link at that name is still

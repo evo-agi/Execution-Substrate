@@ -173,7 +173,8 @@ non-mutating, and must not SSH by default, mutate services, change ownership,
 restart services, archive files, or delete anything. It makes its summary in a
 private temporary folder, which it removes when it ends, also when it fails or
 a signal such as Ctrl-C stops it, and prints or writes the summary only once it
-has passed the check for secrets.
+has passed the check for secrets. The folder of `--summary-path` must first pass
+`remote_alpha_prepare_output_dir`, and the path must not name a folder.
 
 The current schema name for that checker is:
 
@@ -3392,7 +3393,10 @@ copied to `.out`. Both `es-service-tls-renew` and
 wrapper fails locally and does not source the old internal helper. The old
 internal helper remains committed, historical, and undispatched. It makes new
 keys only inside its private temporary folder, which it removes when it ends,
-also when it fails or a signal such as Ctrl-C stops it. It stops at the first
+also when it fails or a signal such as Ctrl-C stops it. It first copies every
+file that it replaces into a new backup folder, and makes no key and replaces
+no file when a copy or the backup's description cannot be written. A file that
+is not there needs no copy, and the renewal makes it. It stops at the first
 key, certificate or install that fails, before any service restart.
 The fixed remote wrapper is delivered as a bounded, single-quoted SSH remote
 command derived only from source-controlled bytes and validated stage
@@ -5628,10 +5632,14 @@ old one when it is complete and on disk. So:
 - a reader sees the old file or the complete new one, and a descriptor opened
   on the old file never shows the new content
 - a link at the file's name is replaced, not followed
-- a write that fails leaves the old file as it was and removes the new one,
-  and empty content and a group that does not exist are refused; a helper that
-  is killed in the middle of a write can leave the new file behind, as
-  `.<file name>.<random>.tmp` with the owner and mode it already had
+- a write that fails before the rename leaves the old file as it was and
+  removes the new one, and empty content and a group that does not exist are
+  refused; a helper that is killed in the middle of a write can leave the new
+  file behind, as `.<file name>.<random>.tmp` with the owner and mode it
+  already had
+- after the rename the helper syncs the folder, so that a power cut cannot
+  bring the old file back; when only that fails, the file has its new content
+  already, and the helper says so and stops
 
 The TLS folder has its group and mode `0710` before the first file goes into
 it, and a helper stops at the first file that it cannot write. On a later run

@@ -443,7 +443,8 @@ PY
 # create_private_file PATH makes PATH new and empty with mode 0600, whatever
 # the caller's umask. Every file here that gets a token or another secret is
 # made this way before the first byte, so its mode never has to be narrowed
-# afterwards. A name that exists already is refused, a link included.
+# afterwards. A file that exists already is refused, and so is a link to a file
+# or to nothing. A pipe or a device is not: the folder has to be the setup's own.
 create_private_file() {
   (umask 077 && set -C && : >"$1")
 }
@@ -1733,6 +1734,7 @@ setup() {
   local vault_address
   local vault_local_address
   local vault_root_token
+  local spire_join_token
   local vault_secret_value
   local vault_secret_mount
   local vault_secret_logical_path
@@ -1803,7 +1805,8 @@ setup() {
 
   write_spire_configs "${PROOF_DIR}"
   start_spire_server "${PROOF_DIR}" "${PROOF_DIR}/logs/spire-server.log" "${PROOF_DIR}/spire-server.pid"
-  start_spire_agent "${PROOF_DIR}" "$(generate_spire_join_token "${PROOF_DIR}")" "${PROOF_DIR}/logs/spire-agent.log" "${PROOF_DIR}/spire-agent.pid"
+  spire_join_token="$(generate_spire_join_token "${PROOF_DIR}")"
+  start_spire_agent "${PROOF_DIR}" "${spire_join_token}" "${PROOF_DIR}/logs/spire-agent.log" "${PROOF_DIR}/spire-agent.pid"
   wait_for_attested_spire_agent "${PROOF_DIR}"
   register_spire_workload_entry "${PROOF_DIR}"
   write_spire_bundle_artifacts "${PROOF_DIR}"

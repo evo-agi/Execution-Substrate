@@ -19,15 +19,18 @@
 # older FILE never shows the new content. A link at FILE is replaced, not
 # followed.
 #
-# When any of this fails, the function returns non-zero, removes the new file
-# and leaves FILE as it was. It refuses empty input, which is what a reader
-# that failed leaves behind.
+# When a step before the rename fails, the function returns non-zero, removes
+# the new file and leaves FILE as it was. The last step syncs the folder, so
+# that a power cut cannot bring the old file back. When only that step fails,
+# FILE has its new content already: the function returns non-zero and says so.
+# It refuses empty input, which is what a reader that failed leaves behind.
 remote_alpha_write_service_file() {
   local group_id
   group_id="$(getent group "$2" | cut -d: -f3)" || group_id=""
   # The program below takes standard input, so the content moves to
   # descriptor 3 first.
   python3 -I - "$1" "${group_id}" 3<&0 <<'REMOTE_ALPHA_SERVICE_FILE_PY'
+import contextlib
 import os
 import sys
 
@@ -52,10 +55,15 @@ try:
             os.fsync(new_fd)
         os.replace(new_name, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
     except BaseException:
-        os.unlink(new_name, dir_fd=folder_fd)
+        # A signal can arrive just after the new file took FILE's name.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(new_name, dir_fd=folder_fd)
         raise
+except OSError as exc:
+    sys.exit(f"remote alpha service file: cannot write {path}: {exc.strerror}; the file was not changed")
+try:
     os.fsync(folder_fd)
 except OSError as exc:
-    sys.exit(f"remote alpha service file: cannot write {path}: {exc.strerror}")
+    sys.exit(f"remote alpha service file: {path} was replaced, but its folder cannot be synced to disk: {exc.strerror}; a power cut may bring the old file back, so check the disk and run this again")
 REMOTE_ALPHA_SERVICE_FILE_PY
 }

@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -104,6 +105,35 @@ func TestSupportedLocalSecretFilesRefuseAnExistingName(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The setup starts the SPIRE agent only with the token that it just wrote.
+func TestSupportedLocalSetupStopsWithoutAJoinToken(t *testing.T) {
+	skipUnlessSupportedLocalHost(t)
+	setup := mustRead(t, "scripts/72_supported_local_setup.sh")
+	start := strings.Index(setup, "\n  spire_join_token=")
+	end := strings.Index(setup, "\n  wait_for_attested_spire_agent \"${PROOF_DIR}\"")
+	if start < 0 || end < start {
+		t.Fatal("the setup's steps from the join token to the agent's start are not where this test looks")
+	}
+	for _, taken := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the token's name is taken: %v", taken), func(t *testing.T) {
+			s, run := supportedLocalSecretHost(t)
+			if taken {
+				if err := os.WriteFile(filepath.Join(s.proof, "spire-join-token.txt"), []byte("before\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			output, err := run(setup[start:end])
+			log, logErr := os.ReadFile(filepath.Join(s.proof, "logs", "spire-agent.log"))
+			if taken && (err == nil || !os.IsNotExist(logErr)) {
+				t.Errorf("%v, the agent's log %q (%v); want a stop before the agent starts\n%s", err, log, logErr, output)
+			}
+			if !taken && (err != nil || !strings.Contains(string(log), "-joinToken secret-join-token")) {
+				t.Errorf("%v, the agent's log %q (%v); want an agent with the token\n%s", err, log, logErr, output)
+			}
+		})
 	}
 }
 
