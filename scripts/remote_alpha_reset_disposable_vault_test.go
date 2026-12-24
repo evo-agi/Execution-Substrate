@@ -9,6 +9,8 @@ import (
 )
 
 func TestRemoteAlphaResetDisposableVaultStaticSafety(t *testing.T) {
+	t.Parallel()
+
 	scriptPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh")
 	if _, err := os.Stat(scriptPath); err != nil {
 		t.Fatalf("reset helper missing: %v", err)
@@ -99,6 +101,8 @@ func TestRemoteAlphaResetDisposableVaultStaticSafety(t *testing.T) {
 }
 
 func TestRemoteAlphaResetDisposableVaultHelpDocumentsSafeModes(t *testing.T) {
+	t.Parallel()
+
 	scriptPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh")
 	cmd := exec.Command("/bin/bash", scriptPath, "--help")
 	cmd.Dir = executionSubstrateRepoRoot
@@ -127,6 +131,8 @@ func TestRemoteAlphaResetDisposableVaultHelpDocumentsSafeModes(t *testing.T) {
 }
 
 func TestRemoteAlphaResetDisposableVaultPrintsMacRefreshCommandOnly(t *testing.T) {
+	t.Parallel()
+
 	scriptPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh")
 	source := mustRead(t, scriptPath)
 	section := docSection(t, source, "print_mac_refresh_command() {", "\n}\n\nmain() {")
@@ -202,6 +208,8 @@ func runResetHelperFunctions(t *testing.T, helper, program string, env ...string
 // for in $HOME or anywhere else, whatever $HOME is (audit 02 of PR #121,
 // F-1: "/." searched the whole disk and "/tmp" found a planted file).
 func TestRemoteAlphaResetDisposableVaultTakesTheCheckerFromItsCheckout(t *testing.T) {
+	t.Parallel()
+
 	scripts := resetHelperCheckout(t)
 	helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
 	ownChecker := filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh")
@@ -271,7 +279,9 @@ func TestRemoteAlphaResetDisposableVaultTakesTheCheckerFromItsCheckout(t *testin
 		{name: "staged alone, home is /.", helper: staged, env: []string{"HOME=/."}, wantRefusal: "--post-unseal-check: no workload-auth checker at "},
 	}
 	for _, tc := range cases {
+		tc := tc
 		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
+			t.Parallel()
 			output, ok, finds := runResetHelperFunctions(t, tc.helper, both, tc.env...)
 			if finds != "" {
 				t.Fatalf("the helper searched for the checker: %q", finds)
@@ -309,6 +319,8 @@ func TestRemoteAlphaResetDisposableVaultTakesTheCheckerFromItsCheckout(t *testin
 // operator can change the scripts folder that holds it, which the checker
 // sources from: the root helpers' checkout check.
 func TestRemoteAlphaResetDisposableVaultRefusesACheckerOthersCanChange(t *testing.T) {
+	t.Parallel()
+
 	type change func(t *testing.T, scripts string) (checker string)
 	chmod := func(rel string, mode os.FileMode) change {
 		return func(t *testing.T, scripts string) string {
@@ -402,7 +414,9 @@ func TestRemoteAlphaResetDisposableVaultRefusesACheckerOthersCanChange(t *testin
 		)
 	}
 	for _, tc := range cases {
+		tc := tc
 		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
+			t.Parallel()
 			scripts := resetHelperCheckout(t)
 			checker := tc.change(t, scripts)
 			want := strings.ReplaceAll(tc.want, "{root}", filepath.Dir(filepath.Dir(scripts)))
@@ -437,6 +451,8 @@ func TestRemoteAlphaResetDisposableVaultRefusesACheckerOthersCanChange(t *testin
 // Vault or systemd, and the post-unseal step runs only a checker that passed,
 // through sudo.
 func TestRemoteAlphaResetDisposableVaultChecksTheCheckerBeforeAnything(t *testing.T) {
+	t.Parallel()
+
 	scripts := resetHelperCheckout(t)
 	helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
 	checker := filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh")
@@ -565,6 +581,8 @@ main --unseal-only --post-unseal-check`, linked...)
 // passed 7 times in 900 such races). A python3 in front of the real one makes
 // lstat fail for one folder above, as that race does.
 func TestRemoteAlphaResetDisposableVaultRefusesAFolderAboveItCannotSee(t *testing.T) {
+	t.Parallel()
+
 	scripts := resetHelperCheckout(t)
 	helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
 	checker := filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh")
@@ -609,6 +627,8 @@ exec "$REAL_PYTHON3" "$@"
 // The contract states where the checker comes from and when the helper
 // refuses it, and keeps the Mac-side refresh command free of a named home.
 func TestRemoteAlphaResetDisposableVaultDocsNameTheCheckerRule(t *testing.T) {
+	t.Parallel()
+
 	section := compactDocSection(t, mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"), "### Disposable Vault reset/rebootstrap helper", "### Remote Vault evidence")
 	assertContainsAll(t, "reset helper docs section", section,
 		"The checker is the one named by `--workload-auth-checker`, else `scripts/remote_alpha_vault_workload_auth_check.sh` in the checkout that holds the helper; it is never searched for.",
@@ -621,6 +641,8 @@ func TestRemoteAlphaResetDisposableVaultDocsNameTheCheckerRule(t *testing.T) {
 // Dry-run names the checker --post-unseal-check would run, or says why
 // there is none or why it would be refused.
 func TestRemoteAlphaResetDisposableVaultDryRunReportsTheChecker(t *testing.T) {
+	t.Parallel()
+
 	scripts := resetHelperCheckout(t)
 	helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
 	checker := filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh")
@@ -636,6 +658,7 @@ func TestRemoteAlphaResetDisposableVaultDryRunReportsTheChecker(t *testing.T) {
 		{name: "refused", helper: helper, mode: 0o775, want: "[WARN] Workload-auth checker " + checker + " would be refused: " + checker + " is writable by its group or others (0775)\n"},
 		{name: "missing", helper: filepath.Join(stage, "remote_alpha_reset_disposable_vault.sh"), mode: 0o755, want: "[WARN] Workload-auth checker not found at " + filepath.Join(stage, "remote_alpha_vault_workload_auth_check.sh") + "\n"},
 	}
+	// The cases share the checkout's checker, which each one chmods, so they stay sequential.
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := os.Chmod(checker, tc.mode); err != nil {

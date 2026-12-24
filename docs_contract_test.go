@@ -16078,9 +16078,10 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		"- **2026-12-17:** each submit asks EGS for the list once more right before it hands its run to Nomad, so a revocation served while a submit is under way stops that submit; a submit that the old EGS answered can still reach Nomad for up to two minutes, so step 5 starts two minutes after step 3 (Duet's wave-4 report on revocations in flight, backlog SEC1-i). Step 5 also lists the artifact digests of a run's mounts, which ES now records in the task meta, because it could not find a run that mounts a revoked artifact (SEC1-l).",
 		// Step 7's command reads the v2 route, as ES does since SEC-1.
 		"Step 7's command asks EGS for the list on the v2 trust route, with a fresh nonce, as ES has done since SEC-1, which removed ES's reader of the v1 route; an EGS without that route answers 404, and the command says to upgrade EGS.",
-		"for each of 26 inputs it cannot read: missing or wrong EGS client settings in `es.json`, ES's missing client key, a root CA file without a certificate, a caller EGS refuses (403), a server name EGS's certificate does not hold, an EGS that does not listen, an EGS without the v2 trust route (404), an answer with a field ES does not read, trailing data, more than 256 KiB, a list EGS would refuse, an answer to another nonce, in another format or under sequence 0, a v1 answer, a redirect,")
+		"for each of 28 inputs it cannot read: missing or wrong EGS client settings in `es.json`, ES's missing client key, a root CA file that cannot be read, a root CA file without a certificate, a caller EGS refuses (403), a server name EGS's certificate does not hold, an EGS that does not listen, an EGS without the v2 trust route (404), an answer with a field ES does not read, trailing data, an answer that ends before its `Content-Length`, more than 256 KiB, a list EGS would refuse, an answer to another nonce, in another format or under sequence 0, a v1 answer, a redirect,")
 	assertContainsNone(t, "revocation runbook live trust steps", runbook,
 		"for each of 21 inputs it cannot read",
+		"for each of 26 inputs it cannot read",
 		// Check 02 of PR #150: the exception that read a backup trusting a
 		// known key is gone.
 		"publisher not authenticated",
