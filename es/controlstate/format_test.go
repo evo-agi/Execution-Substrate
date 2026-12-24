@@ -3,6 +3,7 @@ package controlstate
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -198,29 +199,38 @@ func TestARestoreChangesAnOlderFormatOnlyForAPolicy(t *testing.T) {
 	}
 }
 
-// A first policy that the disk has no room for leaves the older format.
-func TestAFirstPolicyWithNoRoomLeavesTheOlderFormat(t *testing.T) {
+// A first policy that the disk has no room for leaves the older format, and so
+// does a restore that names one. Neither says that it is done: ES would then
+// not know which revision the owner has reached.
+func TestAPolicyWithNoRoomLeavesTheOlderFormat(t *testing.T) {
 	ctx := context.Background()
-	for _, older := range olderFormats {
-		t.Run(fmt.Sprint("format ", older.format), func(t *testing.T) {
-			dir := older.make(t)
-			before := databaseBytes(t, dir)
-			store := openAt(t, dir).(*sqliteStore)
-			// SQLite answers "database or disk is full" at the size the file has.
-			if _, err := store.conn.ExecContext(ctx, "PRAGMA max_page_count = 1"); err != nil {
-				t.Fatal(err)
-			}
-			first, digest := policyRevision(1)
-			if err := store.AddOwnerPolicy(ctx, first, digest); err == nil || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrCommitUnknown) {
-				t.Fatalf("a first policy with no room: %v", err)
-			}
-			if err := store.Close(); err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(databaseBytes(t, dir), before) {
-				t.Fatal("a first policy with no room changed the database")
-			}
-		})
+	first, digest := policyRevision(1)
+	for name, change := range map[string]func(store *sqliteStore) error{
+		"first policy": func(store *sqliteStore) error { return store.AddOwnerPolicy(ctx, first, digest) },
+		"restore": func(store *sqliteStore) error {
+			return store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error { return restoreIn(ctx, tx, 50, 1, digest) })
+		},
+	} {
+		for _, older := range olderFormats {
+			t.Run(fmt.Sprint(name, ", format ", older.format), func(t *testing.T) {
+				dir := older.make(t)
+				before := databaseBytes(t, dir)
+				store := openAt(t, dir).(*sqliteStore)
+				// SQLite answers "database or disk is full" at the size the file has.
+				if _, err := store.conn.ExecContext(ctx, "PRAGMA max_page_count = 1"); err != nil {
+					t.Fatal(err)
+				}
+				if err := change(store); err == nil || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrCommitUnknown) {
+					t.Fatalf("with no room: %v", err)
+				}
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(databaseBytes(t, dir), before) {
+					t.Fatal("the database changed")
+				}
+			})
+		}
 	}
 }
 

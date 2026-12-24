@@ -401,20 +401,7 @@ func Restore(ctx context.Context, dir string, trustFloor, policyFloor int64, pol
 		return Floors{}, Floors{}, Installation{}, err
 	}
 	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		if err := execOne(ctx, tx, restoreEpochSQL); err != nil {
-			return err
-		}
-		if err := execOne(ctx, tx, restoreFloorSQL, trustFloor, string(FloorTrustSequence)); err != nil {
-			return err
-		}
-		format, err := loadFormat(ctx, tx)
-		if err != nil || (policyFloor == 0 && format < ownerPolicyFormat) {
-			return err
-		}
-		if err := raiseFormat(ctx, tx); err != nil {
-			return err
-		}
-		return execOne(ctx, tx, restoreOwnerPolicyFloorSQL, policyFloor, policyFloor, policyDigest[:])
+		return restoreIn(ctx, tx, trustFloor, policyFloor, policyDigest)
 	})
 	if err != nil {
 		return Floors{}, Floors{}, Installation{}, err
@@ -429,6 +416,25 @@ func Restore(ctx context.Context, dir string, trustFloor, policyFloor int64, pol
 		return Floors{}, Floors{}, Installation{}, err
 	}
 	return before, after, installation, nil
+}
+
+// restoreIn is what Restore changes, in one transaction.
+func restoreIn(ctx context.Context, tx *sql.Tx, trustFloor, policyFloor int64, policyDigest [32]byte) error {
+	if err := execOne(ctx, tx, restoreEpochSQL); err != nil {
+		return err
+	}
+	if err := execOne(ctx, tx, restoreFloorSQL, trustFloor, string(FloorTrustSequence)); err != nil {
+		return err
+	}
+	if policyFloor == 0 {
+		if format, err := loadFormat(ctx, tx); err != nil || format < ownerPolicyFormat {
+			return err
+		}
+	}
+	if err := raiseFormat(ctx, tx); err != nil {
+		return err
+	}
+	return execOne(ctx, tx, restoreOwnerPolicyFloorSQL, policyFloor, policyFloor, policyDigest[:])
 }
 
 func (s *sqliteStore) floors(ctx context.Context) (floors Floors, err error) {
