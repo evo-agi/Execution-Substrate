@@ -1852,6 +1852,15 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 		h.systemctl(t, "start")
 		h.systemctl(t, "daemon-reload")
 	}
+	t.Run("one more argument that no file says any more", func(t *testing.T) {
+		unit := h.unit(t)
+		unit["exec"] = command + " -log-level=trace"
+		h.writeUnit(t, unit)
+		h.run(t, "check").requireFailure(t, running+"vault.service has other settings: run configure")
+		h.run(t, "unseal").requireFailure(t, "vault setup: vault.service starts a Vault with another configuration: run this script's action configure")
+		h.systemctl(t, "daemon-reload")
+		h.run(t, "check").requireGood(t)
+	})
 	t.Run("a Vault that was started with another command", func(t *testing.T) {
 		startAs(t, command+" -log-level=trace")
 		h.run(t, "check").requireFailure(t, running+"it was started with another command: run configure")
