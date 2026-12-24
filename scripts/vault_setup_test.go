@@ -1922,6 +1922,8 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 		next(t, "egs", "ags")
 		requireKeys(t, "ags", 4)
 		requireKeys(t, "egs", 2)
+		h.write(t, settingsFile, withoutNote)
+		h.configure(t).requireFailure(t, "vault setup: "+h.path(settingsFile)+" does not name ags-signing-3, ags-signing-4, with which ags may sign in Vault")
 	})
 }
 
