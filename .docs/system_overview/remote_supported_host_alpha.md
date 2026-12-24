@@ -6649,14 +6649,25 @@ The required operator flow for this binary-deployment surface is:
    `transient_staging_removed` follows the same truth, with an artifact
    root kept on purpose for an unfetched summary not counted as a failed
    cleanup. The batch on the host tries every folder even when one removal
-   fails, and fails at the end if a folder is still there. When a folder is
-   left, the wrapper says on stderr which folder is left on which host, in
-   one line, and the record says `false`, while the exit status stays the
-   one the deployment or the failed step gave. When nothing had been copied
-   yet, the fields keep their earlier values. In `--interactive-sudo` mode
-   the interactive batch removes the root-owned staging folder itself, and
-   the cleanup checks that folder too so the record says whether it is
-   gone. `--keep-staging-on-failure` leaves all of this unchanged.
+   fails, and fails at the end if a folder is still there. The two
+   user-owned folders under `/tmp` are checked as the SSH user. Without a
+   password the root-owned staging folder is checked with `sudo -n`, as it
+   is removed; with `--interactive-sudo` the cleanup batch has no sudo and
+   walks from `/` to the staging folder's parent: an existing parent the
+   user cannot search means the check cannot tell, which counts as not
+   removed and is named on stderr with its path and the host, while a
+   missing parent means the folder is gone. When a folder is left, the
+   wrapper says on stderr which folder is left on which host, in one line,
+   and the record says `false`, while the exit status stays the one the
+   deployment or the failed step gave. When the cleanup batch cannot run,
+   with any exit status other than 0 and 3, one more stderr line in both
+   sudo modes, on the way out and in the visible interactive cleanup, names
+   the host and the folders that may be left, and the record stays `false`.
+   When nothing had been copied yet, the fields keep their earlier values.
+   In `--interactive-sudo` mode the interactive batch removes the
+   root-owned staging folder itself, and the cleanup checks that folder
+   too so the record says whether it is gone.
+   `--keep-staging-on-failure` leaves all of this unchanged.
 6. Do not widen this helper flow into service-user changes, config/TLS
    rewrites, staging/results ownership changes, Nomad task-user changes,
    helper or selector redesign, Vault handoff redesign, or governed proof.

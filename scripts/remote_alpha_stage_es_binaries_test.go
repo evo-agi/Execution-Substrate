@@ -337,6 +337,23 @@ unmap_path() {
   printf '%%s' "${path#"${FAKE_REMOTE_ROOT}"}"
 }
 
+open_dir="${FAKE_REMOTE_SUDO_OPEN_DIR:-}"
+open_path=""
+open_active="false"
+if [[ -n "${open_dir}" ]]; then
+  open_path="${FAKE_REMOTE_ROOT}${open_dir}"
+  if [[ -e "${open_path}" && -d "${open_path}" ]]; then
+    chmod 0700 "${open_path}"
+    open_active="true"
+  fi
+fi
+restore_open_dir() {
+  if [[ "${open_active}" == "true" ]]; then
+    chmod 0000 "${open_path}"
+  fi
+}
+trap restore_open_dir EXIT
+
 if [[ "${1:-}" == "-n" ]]; then
   shift
 fi
@@ -380,6 +397,11 @@ if [[ "${1:-}" == */scripts/remote_alpha_deploy_es_binaries.sh ]]; then
   exit "${FAKE_REMOTE_APPLY_EXIT:-0}"
 fi
 
+if [[ "${open_active}" == "true" ]]; then
+  status=0
+  "$@" || status=$?
+  exit "${status}"
+fi
 exec "$@"
 `, h.sudoLogPath, h.helperLogPath, checkOnlyReportPath, h.helperLogPath, applySummaryPath, applySummaryPath))
 
