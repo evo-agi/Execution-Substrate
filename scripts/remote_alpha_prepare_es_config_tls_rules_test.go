@@ -341,6 +341,23 @@ remote_alpha_es_config_tls_prep_parse_args --no-such-option`)
 			t.Fatalf("unknown argument refusal did not name the argument and usage: %q", stderr)
 		}
 	})
+
+	t.Run("main help exits before host checks", func(t *testing.T) {
+		t.Parallel()
+		fakeBin := t.TempDir()
+		writeExecutable(t, fakeBin, "id", `#!/bin/sh
+if [ "$1" = "-u" ] && [ $# -eq 1 ]; then
+  echo 1000
+  exit 0
+fi
+exec /usr/bin/id "$@"
+`)
+		env := ESConfigTLSPrepRulesEnv(t, fakeBin, "REMOTE_ALPHA_TEST_BACKUP_ROOT=")
+		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, "remote_alpha_es_config_tls_prep_main --help")
+		if code != 0 || !strings.HasPrefix(stdout, "Usage:") || stderr != "" {
+			t.Fatalf("main --help exited %d, stdout %q, stderr %q", code, stdout, stderr)
+		}
+	})
 }
 
 type ESConfigTLSPrepRulesRefusalRow struct {
@@ -393,9 +410,16 @@ exec /usr/bin/id "$@"
 			if row.env != "" {
 				env = append(env, row.env)
 			}
-			body := "remote_alpha_es_config_tls_prep_main " + row.mainArgs
+			slice := esConfigTLSPrepExpectedSliceShell(
+				filepath.Join(tmpDir, "es"),
+				filepath.Join(tmpDir, "es.json"),
+				filepath.Join(tmpDir, "healthcheck.env"),
+				filepath.Join(tmpDir, "es.service"),
+				filepath.Join(tmpDir, "es-tls"),
+			)
+			body := slice + "\nremote_alpha_es_config_tls_prep_main " + row.mainArgs
 			if row.mainArgs == "" {
-				body = "remote_alpha_es_config_tls_prep_main"
+				body = slice + "\nremote_alpha_es_config_tls_prep_main"
 			}
 			stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, body)
 			combined := stdout + stderr
@@ -407,6 +431,11 @@ exec /usr/bin/id "$@"
 			}
 			if !strings.Contains(combined, row.wantOutput) {
 				t.Fatalf("%s refusal %q does not name %q", row.name, combined, row.wantOutput)
+			}
+			if row.mainArgs != "--service other" {
+				if stdout != "" || strings.Count(stderr, "\n") != 1 {
+					t.Fatalf("%s was not refused by its own check: stdout %q stderr %q", row.name, stdout, stderr)
+				}
 			}
 			if _, err := os.Stat(proceededDir); !os.IsNotExist(err) {
 				t.Fatalf("%s was refused only after the summary output folder was prepared: %v", row.name, err)
@@ -433,12 +462,20 @@ exec /usr/bin/id "$@"
 	proceededDir := filepath.Join(tmpDir, "proceeded")
 	summaryPath := filepath.Join(proceededDir, "summary.json")
 	env := ESConfigTLSPrepRulesEnv(t, fakeBin, "REMOTE_ALPHA_SUMMARY_PATH="+summaryPath)
-	stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, "remote_alpha_es_config_tls_prep_main")
+	body := esConfigTLSPrepExpectedSliceShell(
+		filepath.Join(tmpDir, "es"),
+		filepath.Join(tmpDir, "es.json"),
+		filepath.Join(tmpDir, "healthcheck.env"),
+		filepath.Join(tmpDir, "es.service"),
+		filepath.Join(tmpDir, "es-tls"),
+	) + "\nremote_alpha_es_config_tls_prep_main"
+	stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, body)
 	if code == 0 {
 		t.Fatalf("non-root run succeeded:\n%s%s", stdout, stderr)
 	}
-	if !strings.Contains(stderr, "must run as root") {
-		t.Fatalf("non-root refusal did not name root requirement: %q", stderr)
+	want := "remote alpha ES config/TLS prep must run as root; use sudo scripts/remote_alpha_prepare_es_config_tls.sh\n"
+	if stdout != "" || stderr != want {
+		t.Fatalf("non-root refusal stdout %q stderr %q, want %q", stdout, stderr, want)
 	}
 	if _, err := os.Stat(proceededDir); !os.IsNotExist(err) {
 		t.Fatalf("non-root run prepared the summary output folder: %v", err)
@@ -525,8 +562,9 @@ exit 1
 			if code == 0 {
 				t.Fatalf("missing %s accepted:\n%s", item, combined)
 			}
-			if !strings.Contains(combined, item+" is required") {
-				t.Fatalf("missing %s refusal did not name %s: %q", item, item, combined)
+			want := item + " is required\n"
+			if stdout != "" || stderr != want {
+				t.Fatalf("missing %s refusal stdout %q stderr %q, want %q", item, stdout, stderr, want)
 			}
 		})
 	}
@@ -849,6 +887,10 @@ func TestRemoteAlphaESConfigTLSPrepRulesServiceAccountNarrowness(t *testing.T) {
 		if got := payload["blocker"]; got != true {
 			t.Fatalf("malformed group entry blocker = %v, want true", got)
 		}
+		errorText, _ := payload["error"].(string)
+		if !strings.Contains(errorText, "failed to parse ES prep group entry") {
+			t.Fatalf("malformed group entry error %q does not name the parse failure", errorText)
+		}
 	})
 
 	t.Run("passwd enumeration failure fails closed", func(t *testing.T) {
@@ -913,6 +955,20 @@ func TestRemoteAlphaESConfigTLSPrepRulesServiceAccountNarrowness(t *testing.T) {
 		}
 		if got := jsonStringSlice(t, payload["primary_group_users"]); len(got) != 0 {
 			t.Fatalf("primary_group_users = %v, want none", got)
+		}
+	})
+
+	t.Run("group entry members are trimmed", func(t *testing.T) {
+		t.Parallel()
+		payload, combined, _ := ESConfigTLSPrepRulesServiceAccountMeta(t, map[string]string{
+			"FAKE_GETENT_GROUP_OUT":  "es:x:994: es , es \n",
+			"FAKE_GETENT_PASSWD_OUT": "root:x:0:0:root:/root:/bin/bash\n",
+		})
+		if got := payload["status"]; got != "pass" {
+			t.Fatalf("status %v, want pass: %v\n%s", got, payload, combined)
+		}
+		if got := jsonStringSlice(t, payload["group_entry_members"]); !slices.Equal(got, []string{"es"}) {
+			t.Fatalf("group_entry_members = %v, want [es]", got)
 		}
 	})
 
@@ -1293,7 +1349,10 @@ func TestRemoteAlphaESConfigTLSPrepRulesRuntimeMetadata(t *testing.T) {
 			t.Parallel()
 			cfg := ESConfigTLSPrepRulesCloneMap(t, ESConfigTLSPrepRulesRuntimeConfig())
 			item.mutate(cfg)
-			payload, combined, _ := ESConfigTLSPrepRulesRunRuntimeMeta(t, cfg)
+			payload, combined, code := ESConfigTLSPrepRulesRunRuntimeMeta(t, cfg)
+			if code != 0 {
+				t.Fatalf("config without %s runtime_meta exited %d:\n%s", item.name, code, combined)
+			}
 			if got := payload["status"]; got != "fail" {
 				t.Fatalf("config without %s status = %v, want fail: %v\n%s", item.name, got, payload, combined)
 			}
@@ -2289,6 +2348,15 @@ func TestRemoteAlphaESConfigTLSPrepRulesPrepareTLSMaterial(t *testing.T) {
 	}
 	logPath := filepath.Join(tmpDir, "ownership.log")
 	ESConfigTLSPrepRulesWriteLoggingOwnershipCommands(t, fakeBin, logPath)
+	expectedGID := os.Getgid()
+	getentScript := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "group" ] && [ "$2" = "es" ]; then
+  echo 'es:x:%d:'
+  exit 0
+fi
+exit 2
+`, expectedGID)
+	writeExecutable(t, fakeBin, "getent", getentScript)
 	env := ESConfigTLSPrepRulesEnv(t, fakeBin, "REMOTE_ALPHA_TEST_BACKUP_ROOT=")
 	body := ESConfigTLSPrepRulesPathAssignments(tlsDir, configPath, "es", "es") +
 		fmt.Sprintf("\nremote_alpha_es_config_tls_prep_prepare_tls_material %q", runtimeMetaPath)
@@ -2315,13 +2383,14 @@ func TestRemoteAlphaESConfigTLSPrepRulesPrepareTLSMaterial(t *testing.T) {
 		if string(got) != string(want) {
 			t.Fatalf("dest %s content = %q, want source %s content %q", dest, got, pair.field, want)
 		}
+		state := rootPathStat(t, dest)
+		if state.mode != 0o640 || state.gid != expectedGID {
+			t.Fatalf("dest %s mode %04o gid %d, want 0640 and gid %d", dest, state.mode, state.gid, expectedGID)
+		}
 	}
 	expectedCalls := []string{
 		"chown root:es " + tlsDir,
 		"chmod 0710 " + tlsDir,
-	}
-	for _, dest := range destPaths {
-		expectedCalls = append(expectedCalls, "chown root:es "+dest, "chmod 0640 "+dest)
 	}
 	if got := strings.Split(strings.TrimSpace(mustRead(t, logPath)), "\n"); !slices.Equal(got, expectedCalls) {
 		t.Fatalf("TLS material ownership calls:\n got %q\nwant %q", got, expectedCalls)
@@ -2348,6 +2417,10 @@ func TestRemoteAlphaESConfigTLSPrepRulesPrepareTLSMaterial(t *testing.T) {
 		}
 		if string(got) != "updated:"+pair.field+"\n" {
 			t.Fatalf("reused dest %s content = %q, want updated source", dest, got)
+		}
+		state := rootPathStat(t, dest)
+		if state.mode != 0o640 || state.gid != expectedGID {
+			t.Fatalf("reused dest %s mode %04o gid %d, want 0640 and gid %d", dest, state.mode, state.gid, expectedGID)
 		}
 	}
 	if got := strings.Split(strings.TrimSpace(mustRead(t, logPath)), "\n"); !slices.Equal(got, expectedCalls) {
@@ -2412,20 +2485,29 @@ func TestRemoteAlphaESConfigTLSPrepRulesRenderAndRewriteConfig(t *testing.T) {
 	}
 	logPath := filepath.Join(tmpDir, "ownership.log")
 	ESConfigTLSPrepRulesWriteLoggingOwnershipCommands(t, fakeBin, logPath)
+	expectedGID := os.Getgid()
+	writeExecutable(t, fakeBin, "getent", fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "group" ] && [ "$2" = "es" ]; then
+  echo 'es:x:%d:'
+  exit 0
+fi
+exit 2
+`, expectedGID))
 	env := ESConfigTLSPrepRulesEnv(t, fakeBin, "REMOTE_ALPHA_TEST_BACKUP_ROOT=")
 	destPaths := ESConfigTLSPrepRulesTLSFiles(tlsDir)
+	sourceConfig := mustRead(t, configPath)
 
-	renderDest := filepath.Join(tmpDir, "rendered.json")
-	if err := os.WriteFile(renderDest, []byte("old trailing bytes\n"), 0o600); err != nil {
-		t.Fatalf("write old rendered dest: %v", err)
-	}
 	body := ESConfigTLSPrepRulesPathAssignments(tlsDir, configPath, "es", "es") +
-		fmt.Sprintf("\nremote_alpha_es_config_tls_prep_render_rewritten_config %q %q", configPath, renderDest)
+		fmt.Sprintf("\nremote_alpha_es_config_tls_prep_render_rewritten_config %q", configPath)
 	stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, body)
 	if code != 0 {
 		t.Fatalf("render_rewritten_config exited %d: %s%s", code, stdout, stderr)
 	}
-	rendered := readJSONFile(t, renderDest)
+	if got := mustRead(t, configPath); got != sourceConfig {
+		t.Fatalf("render_rewritten_config changed its source config:\n got %q\nwant %q", got, sourceConfig)
+	}
+	renderedText := strings.TrimSpace(stdout) + "\n"
+	rendered := ESConfigTLSPrepRulesJSON(t, stdout)
 	tls := jsonMap(t, rendered["tls"])
 	if got := tls["cert_file"]; got != destPaths[0] {
 		t.Fatalf("rendered tls.cert_file = %v, want %s", got, destPaths[0])
@@ -2480,14 +2562,21 @@ func TestRemoteAlphaESConfigTLSPrepRulesRenderAndRewriteConfig(t *testing.T) {
 		t.Fatalf("rendered authorization list = %v", got)
 	}
 
-	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
-		t.Fatalf("clear log: %v", err)
+	if err := os.Remove(logPath); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("remove ownership log: %v", err)
 	}
 	body = ESConfigTLSPrepRulesPathAssignments(tlsDir, configPath, "es", "es") +
 		"\nremote_alpha_es_config_tls_prep_rewrite_config"
 	stdout, stderr, code = ESConfigTLSPrepRulesRun(t, env, body)
 	if code != 0 {
 		t.Fatalf("rewrite_config exited %d: %s%s", code, stdout, stderr)
+	}
+	if got := mustRead(t, configPath); got != renderedText {
+		t.Fatalf("rewritten config = %q, want whole rendered config %q", got, renderedText)
+	}
+	configState := rootPathStat(t, configPath)
+	if configState.mode != 0o640 || configState.gid != expectedGID {
+		t.Fatalf("rewritten config mode %04o gid %d, want 0640 and gid %d", configState.mode, configState.gid, expectedGID)
 	}
 	rewritten := readJSONFile(t, configPath)
 	rewrittenTLS := jsonMap(t, rewritten["tls"])
@@ -2500,15 +2589,32 @@ func TestRemoteAlphaESConfigTLSPrepRulesRenderAndRewriteConfig(t *testing.T) {
 	if got := rewritten["other"]; got != "keep-me" {
 		t.Fatalf("rewritten other = %v, want keep-me", got)
 	}
-	expectedCalls := []string{
-		"chown root:es " + configPath,
-		"chmod 0640 " + configPath,
-	}
-	if got := strings.Split(strings.TrimSpace(mustRead(t, logPath)), "\n"); !slices.Equal(got, expectedCalls) {
-		t.Fatalf("config rewrite ownership calls:\n got %q\nwant %q", got, expectedCalls)
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Fatalf("config rewrite ran chown or chmod: %v", err)
 	}
 	if _, err := os.Stat(configPath + ".tmp"); !os.IsNotExist(err) {
 		t.Fatalf("config rewrite left temp file %s behind: %v", configPath+".tmp", err)
+	}
+
+	invalidConfig := "{"
+	if err := os.WriteFile(configPath, []byte(invalidConfig), 0o600); err != nil {
+		t.Fatalf("write invalid config: %v", err)
+	}
+	renderBody := ESConfigTLSPrepRulesPathAssignments(tlsDir, configPath, "es", "es") +
+		fmt.Sprintf("\nremote_alpha_es_config_tls_prep_render_rewritten_config %q", configPath)
+	stdout, stderr, code = ESConfigTLSPrepRulesRun(t, env, renderBody)
+	if code == 0 || stdout != "" {
+		t.Fatalf("render of invalid config exited %d with stdout %q, want refusal and no output: %s", code, stdout, stderr)
+	}
+	if got := mustRead(t, configPath); got != invalidConfig {
+		t.Fatalf("failed render changed its source config to %q", got)
+	}
+	stdout, stderr, code = ESConfigTLSPrepRulesRun(t, env, body)
+	if code == 0 {
+		t.Fatalf("rewrite of invalid config succeeded:\n%s%s", stdout, stderr)
+	}
+	if got := mustRead(t, configPath); got != invalidConfig {
+		t.Fatalf("failed rewrite changed config to %q", got)
 	}
 }
 
@@ -3386,6 +3492,7 @@ func TestRemoteAlphaESConfigTLSPrepRulesHealthProbe(t *testing.T) {
 		_ = dir
 		for _, want := range []string{
 			"--cacert", "--cert", "--key",
+			"--connect-timeout 5", "--max-time 20",
 			"https://10.0.0.10:8445/health",
 			"ca.pem", "operator.pem", "operator.key",
 		} {
@@ -3594,6 +3701,7 @@ func TestRemoteAlphaESConfigTLSPrepRulesContractProbe(t *testing.T) {
 		}
 		for _, want := range []string{
 			"--cacert", "--cert", "--key",
+			"--connect-timeout 5", "--max-time 20",
 			"https://10.0.0.10:8445/v1/executions:contract",
 			"ca.pem", "operator.pem", "operator.key",
 		} {
@@ -5467,6 +5575,10 @@ func TestRemoteAlphaESConfigTLSPrepRulesApplySuccessSummaryAndRestart(t *testing
 			t.Fatalf("backup.pre_apply_prep_account.%s = %v, want %v", key, got, want)
 		}
 	}
+	preService := jsonMap(t, backup["pre_apply_service"])
+	if got := preService["name"]; got != "es" {
+		t.Fatalf("backup.pre_apply_service.name = %v, want es", got)
+	}
 	healthRecord := jsonMap(t, validation["local_es_health"])
 	if got := healthRecord["status"]; got != "pass" {
 		t.Fatalf("validation.local_es_health.status = %v", got)
@@ -5797,6 +5909,10 @@ done
 			if code == 0 {
 				t.Fatalf("%s apply exited 0:\n%s", item.name, combined)
 			}
+			lines := strings.Split(strings.TrimSuffix(stdout, "\n"), "\n")
+			if got := lines[len(lines)-1]; got != fixture.SummaryPath {
+				t.Fatalf("%s stdout last line = %q, want summary path %q\nstdout=%q", item.name, got, fixture.SummaryPath, stdout)
+			}
 			summary := readJSONFile(t, fixture.SummaryPath)
 			item.check(t, summary, combined)
 			result := jsonMap(t, summary["result"])
@@ -5828,6 +5944,12 @@ func TestRemoteAlphaESConfigTLSPrepRulesApplyEarlyRefusalsAndFailureStops(t *tes
 		if code == 0 {
 			t.Fatalf("missing source TLS cert applied:\n%s%s", stdout, stderr)
 		}
+		if !strings.Contains(stderr, "ES runtime metadata is missing required health, contract, TLS, or dependency inputs") {
+			t.Fatalf("missing source config field refusal %q does not name the missing runtime input", stderr)
+		}
+		if strings.Contains(stderr, "Traceback") {
+			t.Fatalf("missing source config field failure went past its refusal:\n%s", stderr)
+		}
 		if _, err := os.Stat(fixture.BackupSentinelPath); !os.IsNotExist(err) {
 			t.Fatalf("backup was created for invalid source config: %v", err)
 		}
@@ -5853,6 +5975,9 @@ func TestRemoteAlphaESConfigTLSPrepRulesApplyEarlyRefusalsAndFailureStops(t *tes
 		if code == 0 {
 			t.Fatalf("missing healthcheck key applied:\n%s%s", stdout, stderr)
 		}
+		if !strings.Contains(stderr, "healthcheck env is missing CA_CERT, OPERATOR_CERT, or OPERATOR_KEY") {
+			t.Fatalf("missing healthcheck key refusal %q does not name the missing key", stderr)
+		}
 		if _, err := os.Stat(fixture.BackupSentinelPath); !os.IsNotExist(err) {
 			t.Fatalf("backup was created for invalid healthcheck env: %v", err)
 		}
@@ -5871,10 +5996,85 @@ func TestRemoteAlphaESConfigTLSPrepRulesApplyEarlyRefusalsAndFailureStops(t *tes
 		if code == 0 {
 			t.Fatalf("missing source TLS file applied:\n%s%s", stdout, stderr)
 		}
+		missingKey := filepath.Join(fixture.SourceTLSDir, "es-server-key.pem")
+		if !strings.Contains(stderr, "tls.key_file does not exist: "+missingKey+"\n") {
+			t.Fatalf("missing source TLS refusal %q does not name %s", stderr, missingKey)
+		}
+		if strings.Contains(stderr, "Traceback") {
+			t.Fatalf("missing source TLS failure went past its refusal:\n%s", stderr)
+		}
 		if _, err := os.Stat(fixture.BackupSentinelPath); !os.IsNotExist(err) {
 			t.Fatalf("backup was created with missing source TLS file: %v", err)
 		}
 		ESConfigTLSPrepRulesAssertConfigUnchanged(t, fixture)
+		ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
+	})
+
+	t.Run("source config copy failure stops before backup", func(t *testing.T) {
+		t.Parallel()
+		fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+		realPython, err := exec.LookPath("python3")
+		if err != nil {
+			t.Fatalf("find python3: %v", err)
+		}
+		script := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+if [ "$#" -eq 4 ] && [ "$3" = %q ]; then
+  case "${4:-}" in
+    */source-es-config.json)
+      echo "source config copy failure injected" >&2
+      exit 1
+      ;;
+  esac
+fi
+exec %q "$@"
+`, fixture.ESConfigPath, realPython)
+		writeExecutable(t, fixture.FakeBin, "python3", script)
+		env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", ""))
+		if code == 0 {
+			t.Fatalf("apply with failing source config copy succeeded:\n%s%s", stdout, stderr)
+		}
+		if stdout != "" || stderr != "source config copy failure injected\n" {
+			t.Fatalf("source config copy failure stdout %q stderr %q, want only the injected refusal", stdout, stderr)
+		}
+		ESConfigTLSPrepRulesAssertConfigUnchanged(t, fixture)
+		if _, err := os.Stat(fixture.BackupSentinelPath); !os.IsNotExist(err) {
+			t.Fatalf("apply backed up despite failed source config copy: %v", err)
+		}
+		if _, err := os.Stat(fixture.DedicatedTLSDir); !os.IsNotExist(err) {
+			t.Fatalf("apply made the TLS folder despite failed source config copy: %v", err)
+		}
+		ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
+	})
+
+	t.Run("planned config missing runtime input stops before backup", func(t *testing.T) {
+		t.Parallel()
+		fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+		prefix := `eval "$(declare -f remote_alpha_es_config_tls_prep_render_rewritten_config | ` +
+			`sed '1s/remote_alpha_es_config_tls_prep_render_rewritten_config/real_render_rewritten_config/')"
+remote_alpha_es_config_tls_prep_render_rewritten_config() {
+  real_render_rewritten_config "$@" | sed 's/"bind_address": "10.0.0.10"/"bind_address": ""/'
+}
+`
+		env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", prefix))
+		if code == 0 {
+			t.Fatalf("apply with an incomplete planned config succeeded:\n%s%s", stdout, stderr)
+		}
+		if !strings.Contains(stderr, "ES runtime metadata is missing required health, contract, TLS, or dependency inputs") {
+			t.Fatalf("planned config refusal %q does not name the missing runtime input", stderr)
+		}
+		if strings.Contains(stderr, "Traceback") {
+			t.Fatalf("planned config failure went past its refusal:\n%s", stderr)
+		}
+		ESConfigTLSPrepRulesAssertConfigUnchanged(t, fixture)
+		if _, err := os.Stat(fixture.BackupSentinelPath); !os.IsNotExist(err) {
+			t.Fatalf("apply backed up despite incomplete planned config: %v", err)
+		}
+		if _, err := os.Stat(fixture.DedicatedTLSDir); !os.IsNotExist(err) {
+			t.Fatalf("apply made the TLS folder despite incomplete planned config: %v", err)
+		}
 		ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
 	})
 
@@ -5921,55 +6121,96 @@ func TestRemoteAlphaESConfigTLSPrepRulesApplyEarlyRefusalsAndFailureStops(t *tes
 	t.Run("backup creation failure stops before changes", func(t *testing.T) {
 		t.Parallel()
 		fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
-		if err := os.Mkdir(fixture.BackupRoot, 0o555); err != nil {
-			t.Fatalf("mkdir read-only backup root: %v", err)
+		if err := os.WriteFile(fixture.BackupRoot, []byte("not a folder\n"), 0o600); err != nil {
+			t.Fatalf("write file at backup root: %v", err)
 		}
-		if err := os.Chmod(fixture.BackupRoot, 0o555); err != nil {
-			t.Fatalf("chmod read-only backup root: %v", err)
-		}
-		writeExecutable(t, fixture.FakeBin, "chown", "#!/bin/sh\nexit 0\n")
-		writeExecutable(t, fixture.FakeBin, "chmod", "#!/bin/sh\nexit 0\n")
 		env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
 		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", ""))
 		if code == 0 {
-			t.Fatalf("apply with unwritable backup root succeeded:\n%s%s", stdout, stderr)
+			t.Fatalf("apply with a file at its backup root succeeded:\n%s%s", stdout, stderr)
+		}
+		if !strings.Contains(stderr, "is not a directory or is a symbolic link") {
+			t.Fatalf("apply failure did not name the backup root refusal: %q", stderr)
+		}
+		if strings.Contains(stderr, "Traceback") {
+			t.Fatalf("apply failure went past the backup root refusal:\n%s", stderr)
 		}
 		ESConfigTLSPrepRulesAssertConfigUnchanged(t, fixture)
 		ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
+		if _, err := os.Stat(fixture.DedicatedTLSDir); !os.IsNotExist(err) {
+			t.Fatalf("apply created the dedicated TLS folder despite failed backup: %v", err)
+		}
 	})
 
-	t.Run("TLS material chmod failure stops before rewrite", func(t *testing.T) {
+	t.Run("group-writable summary folder refuses before changes", func(t *testing.T) {
 		t.Parallel()
 		fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
-		writeExecutable(t, fixture.FakeBin, "chmod", "#!/bin/sh\nexit 1\n")
+		shared := filepath.Join(fixture.TmpDir, "shared-summary")
+		if err := os.Mkdir(shared, 0o700); err != nil {
+			t.Fatalf("mkdir shared summary folder: %v", err)
+		}
+		if err := os.Chmod(shared, 0o770); err != nil {
+			t.Fatalf("chmod shared summary folder: %v", err)
+		}
+		fixture.SummaryPath = filepath.Join(shared, "summary.json")
+		env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", ""))
+		if code == 0 {
+			t.Fatalf("apply wrote its summary inside a group-writable folder:\n%s%s", stdout, stderr)
+		}
+		if !strings.Contains(stderr, "can be written by its group or others") {
+			t.Fatalf("apply failure %q does not name the group-writable folder", stderr)
+		}
+		ESConfigTLSPrepRulesAssertConfigUnchanged(t, fixture)
+		ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
+		if _, err := os.Stat(fixture.SummaryPath); !os.IsNotExist(err) {
+			t.Fatalf("refused apply wrote its summary: %v", err)
+		}
+		if _, err := os.Stat(fixture.BackupSentinelPath); !os.IsNotExist(err) {
+			t.Fatalf("refused apply backed up: %v", err)
+		}
+		if _, err := os.Stat(fixture.DedicatedTLSDir); !os.IsNotExist(err) {
+			t.Fatalf("refused apply created the TLS folder: %v", err)
+		}
+	})
+
+	t.Run("TLS folder chmod failure stops before rewrite", func(t *testing.T) {
+		t.Parallel()
+		fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+		writeExecutable(t, fixture.FakeBin, "chmod", "#!/bin/sh\necho 'chmod failure injected' >&2\nexit 1\n")
 		env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
 		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", ""))
 		if code == 0 {
 			t.Fatalf("apply with failing chmod succeeded:\n%s%s", stdout, stderr)
 		}
+		if !strings.Contains(stderr, "chmod failure injected\n") {
+			t.Fatalf("apply failure did not name the injected chmod failure: %q", stderr)
+		}
 		ESConfigTLSPrepRulesAssertConfigUnchanged(t, fixture)
 		ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
 	})
 
-	t.Run("config chmod failure stops before restart", func(t *testing.T) {
+	t.Run("config write failure stops before restart", func(t *testing.T) {
 		t.Parallel()
 		fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
-		script := fmt.Sprintf(`#!/bin/sh
-last=""
-for arg in "$@"; do
-  last="$arg"
-done
-if [ "$last" = %q ]; then
-  exit 1
-fi
-exit 0
+		prefix := fmt.Sprintf(`eval "$(declare -f remote_alpha_write_service_file | sed '1s/remote_alpha_write_service_file/real_remote_alpha_write_service_file/')"
+remote_alpha_write_service_file() {
+  if [ "$1" = %q ]; then
+    echo "config write failure injected" >&2
+    return 1
+  fi
+  real_remote_alpha_write_service_file "$@"
+}
 `, fixture.ESConfigPath)
-		writeExecutable(t, fixture.FakeBin, "chmod", script)
 		env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
-		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", ""))
+		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", prefix))
 		if code == 0 {
-			t.Fatalf("apply with failing config chmod succeeded:\n%s%s", stdout, stderr)
+			t.Fatalf("apply with failing config write succeeded:\n%s%s", stdout, stderr)
 		}
+		if stdout != "" || stderr != "config write failure injected\n" {
+			t.Fatalf("config write failure stdout %q stderr %q, want only the injected refusal", stdout, stderr)
+		}
+		ESConfigTLSPrepRulesAssertConfigUnchanged(t, fixture)
 		ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
 	})
 
@@ -5987,6 +6228,9 @@ exit 0
 		}
 		if !strings.Contains(stdout+stderr, "docker") {
 			t.Fatalf("post-account refusal did not name docker: %q", stdout+stderr)
+		}
+		if !strings.Contains(stdout+stderr, "supplementary groups present: docker") {
+			t.Fatalf("post-account refusal was not the narrowness refusal: %q", stdout+stderr)
 		}
 		ESConfigTLSPrepRulesAssertConfigUnchanged(t, fixture)
 		ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
@@ -6009,6 +6253,605 @@ exit 0
 			t.Fatalf("apply ran useradd after groupadd failed:\n%s", logText)
 		}
 		ESConfigTLSPrepRulesAssertConfigUnchanged(t, fixture)
+		ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
+	})
+
+	t.Run("useradd failure stops before rewrite", func(t *testing.T) {
+		t.Parallel()
+		fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+		writeExecutable(t, fixture.FakeBin, "useradd", "#!/bin/sh\necho 'useradd failure injected' >&2\nexit 1\n")
+		stateFile := filepath.Join(fixture.TmpDir, "prep-state.txt")
+		if err := os.WriteFile(stateFile, []byte("missing"), 0o600); err != nil {
+			t.Fatalf("write prep state: %v", err)
+		}
+		env := ESConfigTLSPrepRulesApplyEnv(t, fixture, "REMOTE_ALPHA_TEST_PREP_ACCOUNT_STATE_FILE="+stateFile)
+		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", ""))
+		if code == 0 {
+			t.Fatalf("apply with failing useradd succeeded:\n%s%s", stdout, stderr)
+		}
+		if stdout != "" || stderr != "useradd failure injected\n" {
+			t.Fatalf("useradd failure stdout %q stderr %q, want only the injected refusal", stdout, stderr)
+		}
+		ESConfigTLSPrepRulesAssertConfigUnchanged(t, fixture)
+		ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
+	})
+
+	t.Run("summary write failure prints no summary path", func(t *testing.T) {
+		t.Parallel()
+		fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+		if err := os.Mkdir(fixture.SummaryPath, 0o755); err != nil {
+			t.Fatalf("mkdir summary path: %v", err)
+		}
+		env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", ""))
+		if code == 0 {
+			t.Fatalf("apply wrote its summary to a folder:\n%s%s", stdout, stderr)
+		}
+		if stdout != "" {
+			t.Fatalf("failed summary write printed %q, want no summary path", stdout)
+		}
+		if !strings.Contains(stderr, "Is a directory") {
+			t.Fatalf("summary write failure did not name the folder: %q", stderr)
+		}
+	})
+}
+
+func ESConfigTLSPrepRulesWriteOldTLSState(t *testing.T, fixture *ESConfigTLSPrepRulesApplyFixture) map[string]rootPathState {
+	t.Helper()
+	if err := os.MkdirAll(fixture.DedicatedTLSDir, 0o755); err != nil {
+		t.Fatalf("mkdir dedicated TLS folder: %v", err)
+	}
+	states := map[string]rootPathState{}
+	for index, path := range ESConfigTLSPrepRulesTLSFiles(fixture.DedicatedTLSDir) {
+		content := fmt.Sprintf("old-tls-%d-%s\n", index, filepath.Base(path))
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write old TLS file %s: %v", path, err)
+		}
+		if err := os.Chmod(path, 0o600); err != nil {
+			t.Fatalf("chmod old TLS file %s: %v", path, err)
+		}
+		states[path] = rootPathStat(t, path)
+	}
+	return states
+}
+
+func ESConfigTLSPrepRulesAssertStateUnchanged(t *testing.T, states map[string]rootPathState) {
+	t.Helper()
+	for path, want := range states {
+		if got := rootPathStat(t, path); got != want {
+			t.Fatalf("%s changed: got %+v, want %+v", path, got, want)
+		}
+	}
+}
+
+func TestRemoteAlphaESConfigTLSPrepRulesTLSFileWriteFailuresStopBeforeConfig(t *testing.T) {
+	t.Parallel()
+
+	targets := ESConfigTLSPrepRulesTLSFiles(filepath.Join("tls-dir"))
+	for _, targetName := range targets {
+		targetName := targetName
+		t.Run("cannot write "+filepath.Base(targetName), func(t *testing.T) {
+			t.Parallel()
+			fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+			target := filepath.Join(fixture.DedicatedTLSDir, filepath.Base(targetName))
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				t.Fatalf("mkdir folder at TLS target %s: %v", target, err)
+			}
+			env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+			stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", ""))
+			if code == 0 {
+				t.Fatalf("apply wrote a TLS file over a folder:\n%s%s", stdout, stderr)
+			}
+			wantRefusal := "remote alpha service file: cannot write " + target
+			if !strings.Contains(stderr, wantRefusal) {
+				t.Fatalf("TLS write refusal %q does not name %q", stderr, wantRefusal)
+			}
+			if !strings.Contains(stderr, "; the file was not changed\n") {
+				t.Fatalf("TLS write refusal does not say the file was not changed: %q", stderr)
+			}
+			ESConfigTLSPrepRulesAssertConfigUnchanged(t, fixture)
+			ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
+		})
+	}
+}
+
+func TestRemoteAlphaESConfigTLSPrepRulesRenderFailureChangesNothing(t *testing.T) {
+	t.Parallel()
+
+	fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+	oldTLS := ESConfigTLSPrepRulesWriteOldTLSState(t, fixture)
+	configBefore := rootPathStat(t, fixture.ESConfigPath)
+	realPython, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("find python3: %v", err)
+	}
+	script := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "-I" ] && [ "${2:-}" = "-" ] && [ "${3:-}" = %q ] && [ "$#" -eq 12 ]; then
+  echo "render failure injected" >&2
+  exit 1
+fi
+exec %q "$@"
+`, fixture.ESConfigPath, realPython)
+	writeExecutable(t, fixture.FakeBin, "python3", script)
+	env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+	stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", "umask 022"))
+	if code == 0 {
+		t.Fatalf("apply with failing render succeeded:\n%s%s", stdout, stderr)
+	}
+	if stdout != "" || stderr != "render failure injected\n" {
+		t.Fatalf("render failure stdout %q stderr %q, want only the injected refusal", stdout, stderr)
+	}
+	if got := rootPathStat(t, fixture.ESConfigPath); got != configBefore {
+		t.Fatalf("failed render changed es.json: got %+v, want %+v", got, configBefore)
+	}
+	ESConfigTLSPrepRulesAssertStateUnchanged(t, oldTLS)
+	if _, err := os.Stat(fixture.BackupSentinelPath); !os.IsNotExist(err) {
+		t.Fatalf("failed render created a backup: %v", err)
+	}
+	ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
+}
+
+func TestRemoteAlphaESConfigTLSPrepRulesTemporaryConfigCopiesArePrivateFromCreation(t *testing.T) {
+	t.Parallel()
+
+	fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+	realPython, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("find python3: %v", err)
+	}
+	probeDir := filepath.Join(fixture.TmpDir, "probe")
+	if err := os.Mkdir(probeDir, 0o755); err != nil {
+		t.Fatalf("mkdir probe folder: %v", err)
+	}
+	logPath := filepath.Join(probeDir, "modes.log")
+	copyProbe := filepath.Join(probeDir, "copy_probe.py")
+	copySource := `import os
+import pathlib
+import stat
+import sys
+
+log = os.environ["ES_CONFIG_TLS_PREP_RULES_PROBE_LOG"]
+real_open = pathlib.Path.open
+
+
+def traced_open(self, *args, **kwargs):
+    opened = real_open(self, *args, **kwargs)
+    if self.name == "source-es-config.json":
+        mode = stat.S_IMODE(os.fstat(opened.fileno()).st_mode)
+        with open(log, "a", encoding="utf-8") as out:
+            out.write(f"copy {self.name} {mode:04o}\n")
+    return opened
+
+
+pathlib.Path.open = traced_open
+sys.argv = ["-"] + sys.argv[1:]
+exec(compile(sys.stdin.read(), "<program>", "exec"), {"__name__": "__main__"})
+`
+	if err := os.WriteFile(copyProbe, []byte(copySource), 0o600); err != nil {
+		t.Fatalf("write copy probe: %v", err)
+	}
+	renderProbe := filepath.Join(probeDir, "render_probe.py")
+	renderSource := `import os
+import stat
+import sys
+
+log = os.environ["ES_CONFIG_TLS_PREP_RULES_PROBE_LOG"]
+mode = stat.S_IMODE(os.fstat(1).st_mode)
+with open(log, "a", encoding="utf-8") as out:
+    out.write(f"render {mode:04o}\n")
+sys.argv = ["-"] + sys.argv[1:]
+exec(compile(sys.stdin.read(), "<program>", "exec"), {"__name__": "__main__"})
+`
+	if err := os.WriteFile(renderProbe, []byte(renderSource), 0o600); err != nil {
+		t.Fatalf("write render probe: %v", err)
+	}
+	script := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+real=%q
+config=%q
+if [ "${1:-}" = "-I" ] && [ "${2:-}" = "-" ]; then
+  if [ "${3:-}" = "$config" ] && [ "$#" -eq 4 ]; then
+    case "${4:-}" in
+      */source-es-config.json)
+        shift 2
+        exec "$real" -I %q "$@"
+        ;;
+    esac
+  fi
+  if [ "${3:-}" = "$config" ] && [ "$#" -eq 12 ]; then
+    shift 2
+    exec "$real" -I %q "$@"
+  fi
+fi
+exec "$real" "$@"
+`, realPython, fixture.ESConfigPath, copyProbe, renderProbe)
+	writeExecutable(t, fixture.FakeBin, "python3", script)
+	env := ESConfigTLSPrepRulesApplyEnv(t, fixture, "ES_CONFIG_TLS_PREP_RULES_PROBE_LOG="+logPath)
+	stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", "umask 022"))
+	if code != 0 {
+		t.Fatalf("apply with creation probes exited %d:\n%s%s", code, stdout, stderr)
+	}
+	logText := mustRead(t, logPath)
+	copyLine := "copy source-es-config.json 0600\n"
+	renderLine := "render 0600\n"
+	if got := strings.Count(logText, copyLine); got != 1 {
+		t.Fatalf("source config copy creation modes logged %d times, want once:\n%s", got, logText)
+	}
+	if got := strings.Count(logText, renderLine); got != 1 {
+		t.Fatalf("planned config creation mode logged %d times, want once:\n%s", got, logText)
+	}
+	if strings.Index(logText, copyLine) > strings.Index(logText, renderLine) {
+		t.Fatalf("planned config was made before the source config copy:\n%s", logText)
+	}
+}
+
+func TestRemoteAlphaESConfigTLSPrepRulesLockRefusalAndCheckOnly(t *testing.T) {
+	t.Parallel()
+
+	t.Run("apply refuses a held lock and changes nothing", func(t *testing.T) {
+		t.Parallel()
+		fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+		oldTLS := ESConfigTLSPrepRulesWriteOldTLSState(t, fixture)
+		configBefore := rootPathStat(t, fixture.ESConfigPath)
+		lock := serviceConfigLockPath(fixture.ESConfigPath)
+		release := holdServiceConfigLock(t, lock, syscall.LOCK_EX)
+		defer release()
+		env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", ""))
+		if code == 0 {
+			t.Fatalf("apply with held lock succeeded:\n%s%s", stdout, stderr)
+		}
+		if stdout != "" || stderr != serviceConfigLockBusy(lock) {
+			t.Fatalf("apply with held lock printed stdout %q stderr %q, want %q", stdout, stderr, serviceConfigLockBusy(lock))
+		}
+		if got := rootPathStat(t, fixture.ESConfigPath); got != configBefore {
+			t.Fatalf("apply with held lock changed es.json: got %+v, want %+v", got, configBefore)
+		}
+		ESConfigTLSPrepRulesAssertStateUnchanged(t, oldTLS)
+		for _, path := range []string{fixture.SummaryPath, fixture.BackupRoot, fixture.MutationLogPath} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("apply with held lock created %s: %v", path, err)
+			}
+		}
+		ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
+	})
+
+	t.Run("check-only succeeds while the lock is held and takes no lock", func(t *testing.T) {
+		t.Parallel()
+		fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+		lock := serviceConfigLockPath(fixture.ESConfigPath)
+		release := holdServiceConfigLock(t, lock, syscall.LOCK_EX)
+		defer release()
+		before := rootPathStat(t, fixture.ESConfigPath)
+		env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "--check-only", ""))
+		if code != 0 {
+			t.Fatalf("check-only with held lock exited %d:\n%s%s", code, stdout, stderr)
+		}
+		report := ESConfigTLSPrepRulesJSON(t, stdout)
+		if got := jsonMap(t, report["result"])["ok"]; got != true {
+			t.Fatalf("check-only result.ok = %v, want true", got)
+		}
+		if got := jsonMap(t, report["mode"])["non_mutating"]; got != true {
+			t.Fatalf("check-only mode.non_mutating = %v, want true", got)
+		}
+		if got := rootPathStat(t, fixture.ESConfigPath); got != before {
+			t.Fatalf("check-only changed es.json: got %+v, want %+v", got, before)
+		}
+		for _, path := range []string{fixture.SummaryPath, fixture.DedicatedTLSDir, fixture.BackupRoot, fixture.MutationLogPath} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("check-only created %s: %v", path, err)
+			}
+		}
+		if !serviceConfigLockIsHeld(t, lock) {
+			t.Fatal("check-only released the lock held by another program")
+		}
+	})
+
+	t.Run("check-only does not make a lock file", func(t *testing.T) {
+		t.Parallel()
+		fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+		lock := serviceConfigLockPath(fixture.ESConfigPath)
+		env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "--check-only", ""))
+		if code != 0 {
+			t.Fatalf("check-only exited %d:\n%s%s", code, stdout, stderr)
+		}
+		if _, err := os.Stat(lock); !os.IsNotExist(err) {
+			t.Fatalf("check-only made lock file %s: %v", lock, err)
+		}
+	})
+}
+
+func TestRemoteAlphaESConfigTLSPrepRulesBackupOnDiskBeforeFirstChange(t *testing.T) {
+	t.Parallel()
+
+	fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+	realPython, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("find python3: %v", err)
+	}
+	orderLog := filepath.Join(fixture.TmpDir, "order.log")
+	syncScript := fmt.Sprintf(`#!/bin/sh
+if [ -n "${REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH:-}" ] && [ -e "${REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH}" ]; then
+  echo 'backup marked ready before sync' >&2
+  exit 97
+fi
+printf 'sync\n' >> %q
+exit 0
+`, orderLog)
+	writeExecutable(t, fixture.FakeBin, "sync", syncScript)
+	pythonScript := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "-I" ] && [ "$2" = "-" ] && [ "$#" -eq 4 ]; then
+  case "${4:-}" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ ! -f "${REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH:-}" ]; then
+        echo 'service file written before backup on disk' >&2
+        exit 97
+      fi
+      printf 'write %%s\n' "$3" >> %q
+      ;;
+  esac
+fi
+exec %q "$@"
+`, orderLog, realPython)
+	writeExecutable(t, fixture.FakeBin, "python3", pythonScript)
+	env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+	stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", ""))
+	if code != 0 {
+		t.Fatalf("apply with backup ordering probes exited %d:\n%s%s", code, stdout, stderr)
+	}
+	order := mustRead(t, orderLog)
+	if !strings.HasPrefix(order, "sync\n") {
+		t.Fatalf("first change came before the backup sync:\n%s", order)
+	}
+	if !strings.Contains(order, "write "+fixture.ESConfigPath+"\n") {
+		t.Fatalf("config write is missing from the change order:\n%s", order)
+	}
+	for _, path := range ESConfigTLSPrepRulesTLSFiles(fixture.DedicatedTLSDir) {
+		if !strings.Contains(order, "write "+path+"\n") {
+			t.Fatalf("TLS write %s is missing from the change order:\n%s", path, order)
+		}
+	}
+	if _, err := os.Stat(fixture.BackupSentinelPath); err != nil {
+		t.Fatalf("backup sentinel missing: %v", err)
+	}
+}
+
+func TestRemoteAlphaESConfigTLSPrepRulesBackupStepFailuresLeaveHostAsBefore(t *testing.T) {
+	t.Parallel()
+
+	for _, step := range []struct {
+		name   string
+		kind   string
+		refuse string
+		also   string
+	}{
+		{"backup folder cannot be made", "folder", "backup folder failure injected", "failed to create ES config/TLS prep backup directory\n"},
+		{"config copy fails", "copy", "backup copy failure injected", ""},
+		{"snapshot manifest fails", "manifest", "backup manifest failure injected", ""},
+		{"sync fails", "sync", "backup sync failure injected", "cannot be synced to disk; es.json and the TLS files were not changed\n"},
+	} {
+		step := step
+		t.Run(step.name, func(t *testing.T) {
+			t.Parallel()
+			fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+			oldTLS := ESConfigTLSPrepRulesWriteOldTLSState(t, fixture)
+			configBefore := rootPathStat(t, fixture.ESConfigPath)
+			realPython, err := exec.LookPath("python3")
+			if err != nil {
+				t.Fatalf("find python3: %v", err)
+			}
+			if step.kind == "sync" {
+				writeExecutable(t, fixture.FakeBin, "sync", fmt.Sprintf("#!/bin/sh\necho %q >&2\nexit 1\n", step.refuse))
+			} else {
+				script := ""
+				switch step.kind {
+				case "folder":
+					script = fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+if [ "$#" -eq 4 ] && [ "$3" = %q ]; then
+  echo %q >&2
+  exit 1
+fi
+exec %q "$@"
+`, fixture.BackupRoot, step.refuse, realPython)
+				case "copy":
+					script = fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+if [ "$#" -eq 4 ] && [ "$3" = %q ]; then
+  case "${4:-}" in
+    */es.json)
+      if [ "${4:-}" != "$3" ]; then
+        echo %q >&2
+        exit 1
+      fi
+      ;;
+  esac
+fi
+exec %q "$@"
+`, fixture.ESConfigPath, step.refuse, realPython)
+				case "manifest":
+					script = fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+case "${4:-}" in
+  */pre-apply-snapshot.json)
+    echo %q >&2
+    exit 1
+    ;;
+esac
+exec %q "$@"
+`, step.refuse, realPython)
+				}
+				writeExecutable(t, fixture.FakeBin, "python3", script)
+			}
+			env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+			stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", ""))
+			if code == 0 {
+				t.Fatalf("apply with failing backup step succeeded:\n%s%s", stdout, stderr)
+			}
+			if !strings.Contains(stderr, step.refuse+"\n") {
+				t.Fatalf("apply failure did not name %q: %q", step.refuse, stderr)
+			}
+			if step.also != "" && !strings.Contains(stderr, step.also) {
+				t.Fatalf("apply failure %q does not also say %q", stderr, step.also)
+			}
+			if strings.Contains(stderr, "Traceback") {
+				t.Fatalf("apply failure went past the injected backup step:\n%s", stderr)
+			}
+			if strings.Contains(stderr, "ran before backup snapshot marker") {
+				t.Fatalf("apply failure went past the injected backup step:\n%s", stderr)
+			}
+			if got := rootPathStat(t, fixture.ESConfigPath); got != configBefore {
+				t.Fatalf("failed backup step changed es.json: got %+v, want %+v", got, configBefore)
+			}
+			ESConfigTLSPrepRulesAssertStateUnchanged(t, oldTLS)
+			if _, err := os.Stat(fixture.BackupSentinelPath); !os.IsNotExist(err) {
+				t.Fatalf("failed backup step wrote its sentinel: %v", err)
+			}
+			if got := readIfExists(fixture.MutationLogPath); got != "<missing>" {
+				t.Fatalf("failed backup step ran a mutation: %q", got)
+			}
+			ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
+		})
+	}
+}
+
+func TestRemoteAlphaESConfigTLSPrepRulesApplyCheckStops(t *testing.T) {
+	t.Parallel()
+
+	t.Run("planned config with another TLS path stops before backup", func(t *testing.T) {
+		t.Parallel()
+		fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+		expectedCert := filepath.Join(fixture.DedicatedTLSDir, "es-server-cert.pem")
+		prefix := fmt.Sprintf(`eval "$(declare -f remote_alpha_es_config_tls_prep_render_rewritten_config | `+
+			`sed '1s/remote_alpha_es_config_tls_prep_render_rewritten_config/real_render_rewritten_config/')"
+remote_alpha_es_config_tls_prep_render_rewritten_config() {
+  real_render_rewritten_config "$@" | sed 's|%s|/wrong/es-server-cert.pem|g'
+}
+`, expectedCert)
+		env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", prefix))
+		if code == 0 {
+			t.Fatalf("apply with another planned TLS path succeeded:\n%s%s", stdout, stderr)
+		}
+		wantRefusal := "ES config did not switch to dedicated server cert path " + expectedCert
+		if !strings.Contains(stderr, wantRefusal) {
+			t.Fatalf("apply failure %q does not name %q", stderr, wantRefusal)
+		}
+		ESConfigTLSPrepRulesAssertConfigUnchanged(t, fixture)
+		if _, err := os.Stat(fixture.BackupSentinelPath); !os.IsNotExist(err) {
+			t.Fatalf("apply backed up before refusing the planned TLS path: %v", err)
+		}
+		if _, err := os.Stat(fixture.DedicatedTLSDir); !os.IsNotExist(err) {
+			t.Fatalf("apply wrote TLS files before refusing the planned TLS path: %v", err)
+		}
+		ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
+	})
+
+	t.Run("rewritten config with another TLS path stops before restart", func(t *testing.T) {
+		t.Parallel()
+		fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+		expectedCert := filepath.Join(fixture.DedicatedTLSDir, "es-server-cert.pem")
+		prefix := fmt.Sprintf(`eval "$(declare -f remote_alpha_es_config_tls_prep_rewrite_config | `+
+			`sed '1s/remote_alpha_es_config_tls_prep_rewrite_config/real_rewrite_config/')"
+remote_alpha_es_config_tls_prep_rewrite_config() {
+  real_rewrite_config "$@" || return 1
+  python3 -I - "${REMOTE_ALPHA_CONFIG_PATH}" %q <<'PY'
+import pathlib
+import sys
+
+config = pathlib.Path(sys.argv[1])
+config.write_text(config.read_text(encoding="utf-8").replace(sys.argv[2], "/wrong/es-server-cert.pem"), encoding="utf-8")
+PY
+}
+`, expectedCert)
+		env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", prefix))
+		if code == 0 {
+			t.Fatalf("apply with another rewritten TLS path succeeded:\n%s%s", stdout, stderr)
+		}
+		wantRefusal := "ES config did not switch to dedicated server cert path " + expectedCert
+		if !strings.Contains(stderr, wantRefusal) {
+			t.Fatalf("apply failure %q does not name %q", stderr, wantRefusal)
+		}
+		if _, err := os.Stat(fixture.SummaryPath); !os.IsNotExist(err) {
+			t.Fatalf("apply wrote a summary after refusing the rewritten TLS path: %v", err)
+		}
+		ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
+	})
+
+	t.Run("rewritten config outside rewrite scope fails the run", func(t *testing.T) {
+		t.Parallel()
+		fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+		prefix := fmt.Sprintf(`eval "$(declare -f remote_alpha_es_config_tls_prep_rewrite_config | ` +
+			`sed '1s/remote_alpha_es_config_tls_prep_rewrite_config/real_rewrite_config/')"
+remote_alpha_es_config_tls_prep_rewrite_config() {
+  real_rewrite_config "$@" || return 1
+  python3 -I - "${REMOTE_ALPHA_CONFIG_PATH}" <<'PY'
+import json
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+payload = json.loads(path.read_text(encoding="utf-8"))
+payload["unexpected"] = True
+path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+PY
+}
+`)
+		env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", prefix))
+		if code == 0 {
+			t.Fatalf("apply with an out-of-scope rewrite succeeded:\n%s%s", stdout, stderr)
+		}
+		if !strings.Contains(stderr, "finished with validation failures; see "+fixture.SummaryPath+"\n") {
+			t.Fatalf("apply failure did not name the validation failure: %q", stderr)
+		}
+		lines := strings.Split(strings.TrimSuffix(stdout, "\n"), "\n")
+		if got := lines[len(lines)-1]; got != fixture.SummaryPath {
+			t.Fatalf("apply stdout last line = %q, want summary path %q", got, fixture.SummaryPath)
+		}
+		summary := readJSONFile(t, fixture.SummaryPath)
+		validation := jsonMap(t, summary["validation"])
+		scope := jsonMap(t, validation["config_rewrite_scope"])
+		if got := scope["status"]; got != "fail" {
+			t.Fatalf("validation.config_rewrite_scope.status = %v, want fail", got)
+		}
+		if got := jsonStringSlice(t, scope["unexpected_paths"]); !slices.Equal(got, []string{"unexpected"}) {
+			t.Fatalf("validation.config_rewrite_scope.unexpected_paths = %v, want [unexpected]", got)
+		}
+		if got := jsonMap(t, summary["result"])["ok"]; got != false {
+			t.Fatalf("summary result.ok = %v, want false", got)
+		}
+		if logText := readIfExists(fixture.MutationLogPath); !strings.Contains(logText, "systemctl restart") {
+			t.Fatalf("out-of-scope rewrite did not reach the restart: %q", logText)
+		}
+	})
+
+	t.Run("rewritten config that is not JSON stops before restart", func(t *testing.T) {
+		t.Parallel()
+		fixture := ESConfigTLSPrepRulesNewApplyFixture(t, nil)
+		prefix := `eval "$(declare -f remote_alpha_es_config_tls_prep_rewrite_config | ` +
+			`sed '1s/remote_alpha_es_config_tls_prep_rewrite_config/real_rewrite_config/')"
+remote_alpha_es_config_tls_prep_rewrite_config() {
+  real_rewrite_config "$@" || return 1
+  printf '{' > "${REMOTE_ALPHA_CONFIG_PATH}"
+}
+`
+		env := ESConfigTLSPrepRulesApplyEnv(t, fixture)
+		stdout, stderr, code := ESConfigTLSPrepRulesRun(t, env, ESConfigTLSPrepRulesApplyShell(fixture, "", prefix))
+		if code == 0 {
+			t.Fatalf("apply with a non-JSON rewritten config succeeded:\n%s%s", stdout, stderr)
+		}
+		if !strings.Contains(stderr, "read or decode ES config") {
+			t.Fatalf("non-JSON rewritten config refusal %q does not name the config read failure", stderr)
+		}
+		if _, err := os.Stat(fixture.SummaryPath); !os.IsNotExist(err) {
+			t.Fatalf("apply wrote a summary after refusing the rewritten config: %v", err)
+		}
 		ESConfigTLSPrepRulesAssertNoRestart(t, fixture)
 	})
 }
@@ -6162,6 +7005,7 @@ func TestRemoteAlphaESConfigTLSPrepRulesJSONField(t *testing.T) {
 		{"false prints false", "false", "false", false},
 		{"true prints true", "true", "true", false},
 		{"text prints text", "text", "hello", false},
+		{"path through a scalar fails", "text.x", "", true},
 		{"nested dotted path", "dict.a", "2", false},
 		{"dict prints sorted JSON", "dict", `{"a": 2, "z": 1}`, false},
 		{"list prints JSON", "list", `["b", "a"]`, false},
