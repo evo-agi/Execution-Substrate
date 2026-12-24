@@ -7050,7 +7050,8 @@ func loadTypedAdmissionTestPackageView(t *testing.T, target productionBuildTarge
 			t.Fatalf("go list package %s: %s", item.ImportPath, item.Error.Err)
 		}
 		metadata[item.ImportPath] = item
-		if item.ForTest == admissionImportPath && len(item.TestGoFiles) != 0 {
+		if item.ForTest == admissionImportPath && strings.HasPrefix(item.ImportPath, admissionImportPath+" [") &&
+			len(item.TestGoFiles) != 0 {
 			copy := item
 			selected = &copy
 		}

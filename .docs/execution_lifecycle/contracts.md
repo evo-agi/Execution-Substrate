@@ -1816,8 +1816,9 @@ Successful response is `200` JSON with these current fields:
   Vault tokens, client/root tokens, unseal keys, JWT-SVIDs, X.509 SVIDs,
   private keys, API keys, proof secrets, secret payloads, lease IDs, or lease
   durations.
-- If the job exists but no allocation is yet selected, status still succeeds with `status = "submitted"`.
-- Once an allocation is selected and not terminal, status returns `status = "running"`.
+- If the job exists but no allocation is selected, status answers from the job alone: `status = "submitted"`, or `status = "terminal"` when Nomad calls the job dead.
+- If Nomad lists an allocation but answers `404` when ES reads it, ES treats it as no allocation and answers from the job alone the same way, without asking Nomad again.
+- Once a selected allocation is present and not terminal, status returns `status = "running"`.
 - Once the selected job/allocation path reaches a terminal state, status returns `status = "terminal"`.
 - Failed workloads still return `200`; failure is expressed through terminal state plus `exit_code` when available.
 - ES must not synthesize richer lifecycle phases than the current Nomad-backed projection exposes.

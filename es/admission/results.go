@@ -65,9 +65,6 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 
 	allocation, err := s.nomadClient.fetchProjectedAllocation(ctx, locator.JobID())
 	if err != nil {
-		if err.Status == http.StatusConflict {
-			return ExecutionResultBundle{}, resultUnavailableError("execution result is not available yet")
-		}
 		return ExecutionResultBundle{}, err
 	}
 

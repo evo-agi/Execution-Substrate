@@ -544,7 +544,7 @@ func TestLifecycleStructuredNomadReadersEnforceBoundedOneDocument(t *testing.T) 
 			return exactResponse
 		})
 		allocation, publicErr := client.fetchAllocation(context.Background(), "alloc-1")
-		if publicErr != nil || allocation.ID != "alloc-1" || allocation.ModifyIndex != 9 {
+		if publicErr != nil || allocation == nil || allocation.ID != "alloc-1" || allocation.ModifyIndex != 9 {
 			t.Fatalf("exact-limit compatible allocation detail failed: allocation=%+v err=%+v", allocation, publicErr)
 		}
 		if !exactProbe.closed {
