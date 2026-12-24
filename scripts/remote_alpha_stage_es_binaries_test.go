@@ -3,6 +3,7 @@ package scripts_test
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ const remoteAlphaESBinaryDeploymentStageHelperStagingRecordName = "es-binary-dep
 type fakeRemoteESBinaryDeploymentStageHarness struct {
 	*fakeRemoteStageHarness
 	uploadLogPath string
+	goLogPath     string
 }
 
 func goodESBinaryDeploymentStageCheckOnlyReport() map[string]any {
@@ -92,15 +94,17 @@ func setupFakeRemoteESBinaryDeploymentStageHarness(t *testing.T, checkOnlyReport
 			metadataPath:   filepath.Join(tmpDir, "remote-metadata.json"),
 		},
 		uploadLogPath: filepath.Join(tmpDir, "uploaded-paths.log"),
+		goLogPath:     filepath.Join(tmpDir, "go.log"),
 	}
 
-	writeExecutable(t, localBin, "go", `#!/bin/sh
+	writeExecutable(t, localBin, "go", fmt.Sprintf(`#!/bin/sh
+printf 'go %%s\n' "$*" >> %q
 if [ "$1" = "version" ]; then
   echo "go version go1.26.12 linux/amd64"
   exit 0
 fi
 exit 0
-`)
+`, h.goLogPath))
 	writeExecutable(t, localBin, "ssh", fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 target="$1"
@@ -996,4 +1000,55 @@ remote_alpha_deploy_es_binaries_stage_remote_summary_state
 			t.Fatalf("the answer of a host that does not answer is %q (%v), want unknown", output, err)
 		}
 	})
+}
+
+func TestRemoteAlphaESBinaryDeploymentStageRejectsPinnedOverrideEnv(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, env, wantLine string
+	}{
+		{"service name", "REMOTE_ALPHA_SERVICE_NAME=other", "remote alpha ES binary deployment does not accept REMOTE_ALPHA_SERVICE_NAME: it always uses es (got other)"},
+		{"binary path", "REMOTE_ALPHA_BINARY_PATH=/tmp/not-es", "remote alpha ES binary deployment does not accept REMOTE_ALPHA_BINARY_PATH: it always uses /usr/local/lib/execution-substrate/bin/es (got /tmp/not-es)"},
+		{"runtime support path", "REMOTE_ALPHA_RUNTIME_SUPPORT_PATH=/tmp/not-es-runtime-support", "remote alpha ES binary deployment does not accept REMOTE_ALPHA_RUNTIME_SUPPORT_PATH: it always uses /usr/local/bin/es-runtime-support (got /tmp/not-es-runtime-support)"},
+		{"config path", "REMOTE_ALPHA_CONFIG_PATH=/tmp/not-es.json", "remote alpha ES binary deployment does not accept REMOTE_ALPHA_CONFIG_PATH: it always uses /etc/execution-substrate/es.json (got /tmp/not-es.json)"},
+		{"healthcheck env path", "REMOTE_ALPHA_HEALTHCHECK_ENV_PATH=/tmp/not-healthcheck.env", "remote alpha ES binary deployment does not accept REMOTE_ALPHA_HEALTHCHECK_ENV_PATH: it always uses /etc/execution-substrate/healthcheck.env (got /tmp/not-healthcheck.env)"},
+		{"service unit path", "REMOTE_ALPHA_SERVICE_UNIT_PATH=/tmp/not-es.service", "remote alpha ES binary deployment does not accept REMOTE_ALPHA_SERVICE_UNIT_PATH: it always uses /etc/systemd/system/es.service (got /tmp/not-es.service)"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, filepath.Join(tmpDir, "unused-check.json"), filepath.Join(tmpDir, "unused-summary.json"))
+			outputDir := filepath.Join(tmpDir, "output")
+			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(tc.env), fmt.Sprintf(`
+remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
+  local payload_dir=$1
+`+esBinaryStageFakeScripts+`  mkdir -p "$payload_dir"
+  for name in es es-runtime-support esconfigcheck agsconfigcheck egsconfigcheck; do
+    printf x > "$payload_dir/$name"
+  done
+  printf '{}\n' > "$payload_dir/build-provenance.json"
+}
+remote_alpha_deploy_es_binaries_main --ssh-target ds@m75q-test --apply --output-dir %q
+`, outputDir))
+			if err == nil {
+				t.Fatalf("expected slice override rejection for %s, got success\n%s", tc.name, output)
+			}
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit status 1 for %s, got %v\n%s", tc.name, err, output)
+			}
+			if got := string(output); got != tc.wantLine+"\n" {
+				t.Fatalf("expected refusal %q for %s, got %q", tc.wantLine+"\n", tc.name, got)
+			}
+			for _, path := range []string{h.sshLogPath, h.scpLogPath, h.goLogPath} {
+				if got := readIfExists(path); got != "<missing>" {
+					t.Fatalf("%s ran for %s: %q", filepath.Base(path), tc.name, got)
+				}
+			}
+			if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+				t.Fatalf("the output folder was made for %s: %v", tc.name, err)
+			}
+		})
+	}
 }

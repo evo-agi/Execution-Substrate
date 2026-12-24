@@ -89,14 +89,16 @@ func (h *rotationHost) seenAs(pid, root string) {
 // check and apply compare each config (and ARS's index) with the file the
 // unit's main process sees there, and refuse before anything changes.
 func TestSigningKeyRotationRefusesAServiceThatSeesOtherFiles(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name  string
-		setup func(h *rotationHost)
+		setup func(t *testing.T, h *rotationHost)
 		want  string
 	}{
-		{"AGS has a root folder of its own", func(h *rotationHost) { h.showRoot("ags", h.otherRoot()) },
+		{"AGS has a root folder of its own", func(t *testing.T, h *rotationHost) { h.showRoot("ags", h.otherRoot()) },
 			"ags sees another file at /etc/execution-substrate/ags.json than the host has there"},
-		{"ES sees a symbolic link where its config is", func(h *rotationHost) {
+		{"ES sees a symbolic link where its config is", func(t *testing.T, h *rotationHost) {
 			other := h.otherRoot()
 			real, err := filepath.EvalSymlinks(h.root)
 			if err != nil {
@@ -111,14 +113,16 @@ func TestSigningKeyRotationRefusesAServiceThatSeesOtherFiles(t *testing.T) {
 			}
 			h.showRoot("es", other)
 		}, "/etc/execution-substrate/es.json is a symbolic link there"},
-		{"AGS has no main process", func(h *rotationHost) { h.markWith("mainpid-ags", "0") },
+		{"AGS has no main process", func(t *testing.T, h *rotationHost) { h.markWith("mainpid-ags", "0") },
 			"ags.service has no main process, so the files it reads cannot be compared"},
-		{"ARS's main process is gone", func(h *rotationHost) { h.markWith("mainpid-ars", "4999") },
+		{"ARS's main process is gone", func(t *testing.T, h *rotationHost) { h.markWith("mainpid-ars", "4999") },
 			"cannot see /etc/execution-substrate/ars.json as ars sees it"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			h := newRotationHost(t)
-			tc.setup(h)
+			tc.setup(t, h)
 			before := h.snapshot()
 			stdout, stderr, code := h.run("check")
 			if r := h.report(stdout, stderr, code); code != 1 || !strings.Contains(rotationProblems(r), tc.want) {
@@ -142,6 +146,8 @@ func TestSigningKeyRotationRefusesAServiceThatSeesOtherFiles(t *testing.T) {
 // still sees other files, so the rollback ends rollback_failed, and a
 // second one settles it once the unit sees the host's files.
 func TestSigningKeyRotationRollsBackWhenARestartedServiceSeesOtherFiles(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name  string
 		setup func(h *rotationHost)
@@ -169,6 +175,8 @@ func TestSigningKeyRotationRollsBackWhenARestartedServiceSeesOtherFiles(t *testi
 		}, "ags.service has no main process, so the files it reads cannot be compared", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			h := newRotationHost(t)
 			before := h.snapshot()
 			tc.setup(h)
@@ -215,6 +223,31 @@ func TestSigningKeyRotationRollsBackWhenARestartedServiceSeesOtherFiles(t *testi
 // Its config's bytes are still compared, and a comparison problem fails
 // the rollback whether or not the services answer.
 func TestSigningKeyRotationRollbackComparesWhatItPutBackAfterTheRestarts(t *testing.T) {
+	// Not parallel: two cases give the services 1 second so the wait that must give up ends.
+	runCase := func(t *testing.T, setup, fix func(h *rotationHost), want string) {
+		h := newRotationHost(t)
+		before := h.snapshot()
+		backup := h.apply()["backup_dir"].(string)
+		setup(h)
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backup)
+		report := h.report(stdout, stderr, code)
+		if failure := fmt.Sprint(report["rollback_failure"]); code != 1 || report["result"] != "rollback_failed" || !strings.Contains(failure, want) {
+			t.Fatalf("rollback: exit %d result %v failure %s, want %q\n%s", code, report["result"], failure, want, stderr)
+		}
+		stdout, stderr, code = h.run("check")
+		if r := h.report(stdout, stderr, code); code != 1 || !strings.Contains(rotationProblems(r), "could not put everything back (rollback_failed)") {
+			t.Fatalf("check after the failed rollback: exit %d problems %v", code, r["problems"])
+		}
+		fix(h)
+		stdout, stderr, code = h.run("rollback", "--backup-dir", backup)
+		if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" {
+			t.Fatalf("the second rollback: exit %d result %v failure %v\n%s", code, r["result"], r["rollback_failure"], stderr)
+		}
+		if !sameAfterRollback(t, h.snapshot(), before) {
+			t.Fatal("the second rollback did not put the configs and the index back")
+		}
+		h.requireReady()
+	}
 	for _, tc := range []struct {
 		name  string
 		setup func(h *rotationHost)
@@ -269,41 +302,29 @@ func TestSigningKeyRotationRollbackComparesWhatItPutBackAfterTheRestarts(t *test
 			h.markWith("mainpid-egs", "0")
 		}, func(h *rotationHost) { h.unmark("mainpid-egs") },
 			"/etc/execution-substrate/egs.json no longer holds what the rollback put back after egs restarted"},
-		// A comparison problem fails the rollback also when a service does
-		// not answer afterwards: the result says the files are not all back
-		// (rollback_failed, which check names and a second rollback may
-		// settle), not rolled_back_unhealthy (re-check 23, R05).
-		{"a config written again while another service does not answer", func(h *rotationHost) {
-			h.markWith("write-config-once-at-restart-ags", string(h.read(rotationConfigPaths["ags"])))
-			h.mark("fail-restart-egs-always")
-		}, func(h *rotationHost) { h.unmark("fail-restart-egs-always") },
-			"/etc/execution-substrate/ags.json no longer holds what the rollback put back after ags restarted"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newRotationHost(t)
-			before := h.snapshot()
-			backup := h.apply()["backup_dir"].(string)
-			tc.setup(h)
-			stdout, stderr, code := h.run("rollback", "--backup-dir", backup)
-			report := h.report(stdout, stderr, code)
-			if failure := fmt.Sprint(report["rollback_failure"]); code != 1 || report["result"] != "rollback_failed" || !strings.Contains(failure, tc.want) {
-				t.Fatalf("rollback: exit %d result %v failure %s, want %q\n%s", code, report["result"], failure, tc.want, stderr)
-			}
-			stdout, stderr, code = h.run("check")
-			if r := h.report(stdout, stderr, code); code != 1 || !strings.Contains(rotationProblems(r), "could not put everything back (rollback_failed)") {
-				t.Fatalf("check after the failed rollback: exit %d problems %v", code, r["problems"])
-			}
-			tc.fix(h)
-			stdout, stderr, code = h.run("rollback", "--backup-dir", backup)
-			if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" {
-				t.Fatalf("the second rollback: exit %d result %v failure %v\n%s", code, r["result"], r["rollback_failure"], stderr)
-			}
-			if !sameAfterRollback(t, h.snapshot(), before) {
-				t.Fatal("the second rollback did not put the configs and the index back")
-			}
-			h.requireReady()
+			t.Parallel()
+
+			runCase(t, tc.setup, tc.fix, tc.want)
 		})
 	}
+
+	// A comparison problem fails the rollback also when a service does not
+	// answer afterwards: the result says the files are not all back
+	// (rollback_failed, which check names and a second rollback may
+	// settle), not rolled_back_unhealthy (re-check 23, R05).
+	t.Run("a config written again while another service does not answer", func(t *testing.T) {
+		// Not parallel: this case gives the services 1 second so the wait that must give up ends.
+		runCase(t, func(h *rotationHost) {
+			h.markWith("write-config-once-at-restart-ags", string(h.read(rotationConfigPaths["ags"])))
+			h.mark("fail-restart-egs-always")
+			h.env = []string{"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=1"}
+		}, func(h *rotationHost) {
+			h.unmark("fail-restart-egs-always")
+			h.env = nil
+		}, "/etc/execution-substrate/ags.json no longer holds what the rollback put back after ags restarted")
+	})
 
 	// apply's own rollback: ES does not answer after the restarts, and AGS
 	// writes the rotated config again when the rollback restarts it (the
@@ -313,6 +334,7 @@ func TestSigningKeyRotationRollbackComparesWhatItPutBackAfterTheRestarts(t *test
 		h := newRotationHost(t)
 		before := h.snapshot()
 		h.mark("unhealthy-after-es-start-1")
+		h.env = []string{"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=1"}
 		stdout, stderr, code := h.runPausedAt("restored-egs.json", func() {
 			h.markWith("write-config-once-at-restart-ags", string(h.read(rotationConfigPaths["ags"])))
 		}, "apply")
@@ -322,6 +344,7 @@ func TestSigningKeyRotationRollbackComparesWhatItPutBackAfterTheRestarts(t *test
 			t.Fatalf("apply: exit %d result %v failure %s, want %q\n%s", code, report["result"], failure, want, stderr)
 		}
 		backup := report["backup_dir"].(string)
+		h.env = nil
 		if summary, err := os.ReadFile(filepath.Join(backup, "summary.json")); err != nil || !strings.Contains(string(summary), `"result": "rollback_failed"`) {
 			t.Fatalf("summary.json does not record rollback_failed: %v\n%s", err, summary)
 		}
@@ -338,6 +361,8 @@ func TestSigningKeyRotationRollbackComparesWhatItPutBackAfterTheRestarts(t *test
 	// rollback ends rolled_back (Sonnet re-check 23, mutant S10: one read
 	// ends rollback_failed).
 	t.Run("a unit that sees the host's files on a later read", func(t *testing.T) {
+		t.Parallel()
+
 		h := newRotationHost(t)
 		before := h.snapshot()
 		backup := h.apply()["backup_dir"].(string)
@@ -360,7 +385,11 @@ func TestSigningKeyRotationRollbackComparesWhatItPutBackAfterTheRestarts(t *test
 // refuses, and the refusal names the failed rollback, not an older backup.
 // A backup a rollback cannot read is named as such.
 func TestSigningKeyRotationAdviceAfterAFailedRollbackIsWhatARollbackDoes(t *testing.T) {
+	t.Parallel()
+
 	t.Run("a unit writes a third content into its config", func(t *testing.T) {
+		t.Parallel()
+
 		h := newRotationHost(t)
 		before := h.snapshot()
 		backup := h.apply()["backup_dir"].(string)
@@ -424,6 +453,8 @@ func TestSigningKeyRotationAdviceAfterAFailedRollbackIsWhatARollbackDoes(t *test
 		{"EGS's and ES's configs changed by hand after the failed rollback", []string{"egs", "es"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			h := newRotationHost(t)
 			backup := h.apply()["backup_dir"].(string)
 			h.markWith("write-config-once-at-restart-ags", string(h.read(rotationConfigPaths["ags"])))
@@ -454,6 +485,8 @@ func TestSigningKeyRotationAdviceAfterAFailedRollbackIsWhatARollbackDoes(t *test
 	}
 
 	t.Run("a backup a rollback cannot read", func(t *testing.T) {
+		t.Parallel()
+
 		h := newRotationHost(t)
 		before := h.snapshot()
 		backup := h.apply()["backup_dir"].(string)
@@ -663,12 +696,16 @@ var rotationRunsThatDidNotFinish = []struct {
 // with no rollback offered, after each of them (Sonnet re-check 27,
 // O27b-1). check changes nothing under the host root in any of these states.
 func TestSigningKeyRotationAdviceAfterARunThatDidNotFinishIsWhatARollbackDoes(t *testing.T) {
+	t.Parallel()
+
 	neither := func(config string) string {
 		return "/etc/execution-substrate/" + config + ".json is neither the config this backup's rotation wrote nor the one it replaced"
 	}
 	for _, run := range rotationRunsThatDidNotFinish {
 		for _, configs := range [][]string{{"ags"}, {"egs", "es"}} {
 			t.Run(run.name+", "+strings.Join(configs, " and ")+" changed since", func(t *testing.T) {
+				t.Parallel()
+
 				h := newRotationHost(t)
 				before := h.snapshot()
 				backup := run.stop(h)
@@ -726,6 +763,8 @@ func TestSigningKeyRotationAdviceAfterARunThatDidNotFinishIsWhatARollbackDoes(t 
 		}
 
 		t.Run(run.name+", with a backup a rollback cannot read", func(t *testing.T) {
+			t.Parallel()
+
 			h := newRotationHost(t)
 			backup := run.stop(h)
 			shown := rotationShownBackup(backup)
@@ -778,7 +817,7 @@ func (h *rotationHost) startSeenBy(unit string, mounts [][2]string) {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
 	})
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for {
 		comm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", cmd.Process.Pid))
 		if strings.TrimSpace(string(comm)) == "sleep" {
@@ -804,6 +843,8 @@ func rotationMountNamespaceProbe(t *testing.T) error {
 // as systemd makes one for a unit with BindPaths= or RootDirectory=. Needs
 // root to make the mounts; the CI job runs it as root.
 func TestSigningKeyRotationSeesTheFilesEachServiceSeesAsRoot(t *testing.T) {
+	t.Parallel()
+
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to make mount namespaces and mounts")
 	}
@@ -820,6 +861,8 @@ func TestSigningKeyRotationSeesTheFilesEachServiceSeesAsRoot(t *testing.T) {
 			"ars sees another file at /var/lib/ars/index.json than the host has there"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			h := newRotationHost(t)
 			h.env = []string{"SIGNING_KEY_ROTATION_TEST_PROC=/proc"}
 			for _, unit := range []string{"ars", "egs", "ags", "es"} {
@@ -856,6 +899,8 @@ func TestSigningKeyRotationSeesTheFilesEachServiceSeesAsRoot(t *testing.T) {
 // the other namespaces, so the rollback would put its copy back past it.
 // Needs root to make the mount; the CI job runs it as root.
 func TestSigningKeyRotationRollbackSeesARealMountNamespaceAsRoot(t *testing.T) {
+	t.Parallel()
+
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to make mount namespaces and mounts")
 	}
@@ -907,6 +952,8 @@ func TestSigningKeyRotationRollbackSeesARealMountNamespaceAsRoot(t *testing.T) {
 // 19 found that no test pinned it (mutant M25). Needs root to make the
 // mount; the CI job runs it as root.
 func TestSigningKeyRotationHostRootBoundToSlashIsTheHostAsRoot(t *testing.T) {
+	t.Parallel()
+
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to make a mount namespace and a bind mount")
 	}
@@ -940,6 +987,8 @@ func TestSigningKeyRotationHostRootBoundToSlashIsTheHostAsRoot(t *testing.T) {
 // stopped it (something else is starting it) is not stopped: apply must
 // not replace the index under it (red-team re-check 19, mutant M34).
 func TestSigningKeyRotationRefusesAnARSThatIsStartingAfterTheStop(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	before := h.snapshot()
 	h.markWith("stopped-state-ars", "activating")
@@ -971,6 +1020,8 @@ runpy.run_path(helper, run_name="__main__")
 // leaves the index in place, ends rollback_failed and is named by check
 // until a rollback settles it (red-team re-check 19, mutant M06).
 func TestSigningKeyRotationRollbackThatCannotKeepTheIndexLeavesItInPlace(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	before := h.snapshot()
 	backup := h.apply()["backup_dir"].(string)
