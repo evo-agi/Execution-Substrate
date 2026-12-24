@@ -2471,7 +2471,7 @@ print(json.dumps({"error": error, "lock": m.USER_IDENTITY_LOCK}))
 				want := fmt.Sprintf(
 					"the lock file %[1]s can be opened by other accounts (mode %[2]s), and any of them "+
 						"could hold it and keep the ES upgrade, the user identity helper, the signing key rotation, "+
-						"the AGS upgrade, the ES config/TLS preparation, the ARS and EGS hardening and the recovery "+
+						"the service upgrade, the ES config/TLS preparation, the ARS and EGS hardening and the recovery "+
 						"reissue out; nothing was changed. Once none of them runs "+
 						"(fuser -v %[1]s lists each process that has it open), remove it and run this again: "+
 						"the next run makes it 0600",

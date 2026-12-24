@@ -910,7 +910,7 @@ func byPathOwnershipChangeLines(source string) []string {
 // remote_alpha_rotate_signing_keys.sh's two lines came with ES PR #76 and
 // are the text of its refusals (the advice to hand the clone to root, and
 // to make it writable by no one else); the wrapper changes no owner or
-// mode itself. remote_alpha_upgrade_ags.sh carries the same check word for
+// mode itself. remote_alpha_upgrade_service.sh carries the same check word for
 // word, and its two lines are the same two refusals.
 //
 // client_failures.sh's line is the text of a refusal too: it tells the caller
@@ -945,7 +945,7 @@ var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/nomad_acl_setup.sh":                                      1,
 	"scripts/remote_alpha_operator.sh":                                10,
 	"scripts/remote_alpha_rotate_signing_keys.sh":                     2,
-	"scripts/remote_alpha_upgrade_ags.sh":                             2,
+	"scripts/remote_alpha_upgrade_service.sh":                         2,
 	"scripts/remote_alpha_runtime_identity_helper_summary.sh":         2,
 
 	"scripts/internal/remote_alpha_runtime_security_boundary_check.sh": 1,

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -41,7 +42,7 @@ func withAGSConfig(t *testing.T, h *agsHost, change func(doc map[string]any)) {
 }
 
 func setAGSUpgradeRuleEnv(h *agsHost, name, value string) {
-	key := "AGS_UPGRADE_TEST_" + name
+	key := "SERVICE_UPGRADE_TEST_" + name
 	entry := key + "=" + value
 	for i, item := range h.env {
 		if strings.HasPrefix(item, key+"=") {
@@ -54,7 +55,7 @@ func setAGSUpgradeRuleEnv(h *agsHost, name, value string) {
 
 func agsRuleEnvValue(t *testing.T, h *agsHost, name string) string {
 	t.Helper()
-	key := "AGS_UPGRADE_TEST_" + name + "="
+	key := "SERVICE_UPGRADE_TEST_" + name + "="
 	for _, item := range h.env {
 		if strings.HasPrefix(item, key) {
 			return strings.TrimPrefix(item, key)
@@ -66,7 +67,7 @@ func agsRuleEnvValue(t *testing.T, h *agsHost, name string) string {
 
 func runAGSRuleDriver(t *testing.T, driver string, args ...string) (string, string, int) {
 	t.Helper()
-	cmdArgs := append([]string{"-I", "-B", "-c", driver, repoPath(upgradeAGSPython)}, args...)
+	cmdArgs := append([]string{"-I", "-B", "-c", driver, repoPath(upgradeServicePython)}, args...)
 	cmd := exec.Command("python3", cmdArgs...)
 	cmd.Dir = t.TempDir()
 	var stdout, stderr bytes.Buffer
@@ -86,7 +87,7 @@ func runAGSRulePaused(t *testing.T, h *agsHost, point string, between func() err
 	t.Helper()
 	marker := filepath.Join(t.TempDir(), "paused")
 	cmd := h.command(args...)
-	cmd.Env = append(cmd.Env, "AGS_UPGRADE_TEST_PAUSE_AT="+point, "AGS_UPGRADE_TEST_PAUSE_MARKER="+marker)
+	cmd.Env = append(cmd.Env, "SERVICE_UPGRADE_TEST_PAUSE_AT="+point, "SERVICE_UPGRADE_TEST_PAUSE_MARKER="+marker)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Start(); err != nil {
@@ -142,7 +143,7 @@ func runAGSRulePaused(t *testing.T, h *agsHost, point string, between func() err
 func buildWithOpenUmask(t *testing.T, r *agsBuildRepo, goBin, out string) (string, string, int) {
 	t.Helper()
 	cmd := exec.Command("/bin/sh", "-c", "umask 000\nexec \"$@\"", "sh",
-		"python3", "-I", "-B", r.script, "build", "--out", out, "--commit", r.commit, "--go", goBin)
+		"python3", "-I", "-B", r.script, "build", "--service", "ags", "--out", out, "--commit", r.commit, "--go", goBin)
 	cmd.Dir = r.state
 	cmd.Env = append(os.Environ(),
 		"GOCACHE="+filepath.Join(r.state, "gocache"),
@@ -206,10 +207,34 @@ func TestAGSUpgradeRefusesStrictJSONOddities(t *testing.T) {
 
 	t.Run("nested too deeply", func(t *testing.T) {
 		h := newAGSRuleHost(t)
-		deep := strings.Repeat("[", 10000) + strings.Repeat("]", 10000)
-		h.write(agsUpgradeConfig, withMember(t, h.read(agsUpgradeConfig), `"note": `+deep), 0o640)
+		h.write(agsUpgradeConfig, withMember(t, h.read(agsUpgradeConfig), `"note": [[]]`), 0o640)
 		before := h.tree()
-		report, _, code := h.check()
+		// How deep Python's parser goes differs from one Python to the next, and
+		// some read 100,000 lists. So the parser's refusal is a stand-in here.
+		driver := upgradeProbePrelude + `
+real_loads = m.json.loads
+
+def loads(text, **options):
+    if isinstance(text, str) and '"note": [[]]' in text:
+        raise RecursionError("maximum recursion depth exceeded")
+    return real_loads(text, **options)
+
+m.json.loads = loads
+sys.exit(m.main(sys.argv[2:]))
+`
+		cmd := h.command("check", "--payload", h.payload, "--commit", agsUpgradeCommit)
+		script := slices.Index(cmd.Args, repoPath(upgradeServicePython))
+		if script < 0 {
+			t.Fatalf("no script in %q", cmd.Args)
+		}
+		cmd.Args = slices.Insert(cmd.Args, script, "-c", driver)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
+			t.Fatal(err)
+		}
+		code := cmd.ProcessState.ExitCode()
+		report := h.report(stdout.String(), stderr.String(), code)
 		if code != 1 {
 			t.Fatalf("check exit %d problems %v", code, problemsOf(report))
 		}
@@ -719,8 +744,8 @@ func TestAGSUpgradeLocksAndRefusalBeforeInspection(t *testing.T) {
 		h := newAGSRuleHost(t)
 		cmd := h.command(applyArgs(h)...)
 		for i, entry := range cmd.Env {
-			if strings.HasPrefix(entry, "AGS_UPGRADE_TEST_WAIT_SECONDS=") {
-				cmd.Env[i] = "AGS_UPGRADE_TEST_WAIT_SECONDS=600"
+			if strings.HasPrefix(entry, "SERVICE_UPGRADE_TEST_WAIT_SECONDS=") {
+				cmd.Env[i] = "SERVICE_UPGRADE_TEST_WAIT_SECONDS=600"
 			}
 		}
 		var stdout, stderr bytes.Buffer
@@ -770,7 +795,7 @@ func TestAGSUpgradeRollbackUnhealthyResultAndSecondRollback(t *testing.T) {
 		t.Fatalf("a second rollback: exit %d\n%s", code, stderr)
 	}
 	requireSameTree(t, "a second rollback", before, h.tree())
-	if got := strings.Join(h.serviceCalls(), " | "); got != "systemctl restart ags | systemctl restart ags" {
+	if got := strings.Join(h.serviceCalls(), " | "); got != agsRestarts {
 		t.Fatalf("unit calls %q", got)
 	}
 }
@@ -779,7 +804,7 @@ func TestAGSUpgradeRollbackUnhealthyResultAndSecondRollback(t *testing.T) {
 // apply; the backup is then named as an upgrade that did not finish.
 func TestAGSUpgradeSummaryWriteFailureFailsApply(t *testing.T) {
 	h := newAGSRuleHost(t)
-	h.env = append(h.env, "AGS_UPGRADE_TEST_FAIL_AT=write-summary.json")
+	h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=write-summary.json")
 	report, stderr, code := h.apply()
 	if code != 1 || report["result"] != "upgraded" {
 		t.Fatalf("apply exit %d result %v\n%s", code, report["result"], stderr)
@@ -912,7 +937,7 @@ func TestAGSUpgradeBuildGuardRefusesSymlinkedCloneAndOddEntries(t *testing.T) {
 	runHelper := func(t *testing.T, helper string) (string, int) {
 		t.Helper()
 		out := filepath.Join(t.TempDir(), "payload")
-		cmd := exec.Command("python3", "-I", "-B", helper, "build", "--out", out, "--commit", agsUpgradeCommit, "--go", "/nonexistent/go")
+		cmd := exec.Command("python3", "-I", "-B", helper, "build", "--service", "ags", "--out", out, "--commit", agsUpgradeCommit, "--go", "/nonexistent/go")
 		cmd.Dir = t.TempDir()
 		combined, err := cmd.CombinedOutput()
 		code := 0
@@ -935,7 +960,7 @@ func TestAGSUpgradeBuildGuardRefusesSymlinkedCloneAndOddEntries(t *testing.T) {
 		if err := os.Symlink(filepath.Dir(c.scripts), link); err != nil {
 			t.Fatal(err)
 		}
-		output, code := runHelper(t, filepath.Join(link, "scripts", "internal", "remote_alpha_upgrade_ags.py"))
+		output, code := runHelper(t, filepath.Join(link, "scripts", "internal", "remote_alpha_upgrade_service.py"))
 		if code != 1 || !strings.Contains(output, "is reached through a symbolic link") {
 			t.Fatalf("build exit %d\n%s", code, output)
 		}
@@ -978,6 +1003,7 @@ func TestAGSUpgradeRemoveTempFilesKeepsAFolder(t *testing.T) {
 spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
+m.choose_service("ags")
 fd = os.open(sys.argv[2], os.O_RDONLY | os.O_DIRECTORY)
 try:
     removed, kept = m.remove_temp_files(fd, [sys.argv[3]])
@@ -1011,6 +1037,7 @@ func TestAGSUpgradeLockProblemsKnowsThisRunHoldsTheLock(t *testing.T) {
 spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
+m.choose_service("ags")
 m.BACKUP_ROOT = sys.argv[2]
 m.take_lock(m.host(m.BACKUP_ROOT))
 print(json.dumps(m.lock_problems()))`
@@ -1034,6 +1061,7 @@ func TestAGSUpgradeTakeStepStopsOnRecordedSignal(t *testing.T) {
 spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
+m.choose_service("ags")
 m.SIGNALS["armed"] = True
 m.SIGNALS["received"] = ["SIGTERM"]
 steps = []
@@ -1100,7 +1128,7 @@ func TestAGSUpgradeApplyChecksTheFileItWrote(t *testing.T) {
 	if !strings.Contains(failure, "does not hold what apply wrote after the write") {
 		t.Fatalf("apply failure %q does not name the check after the write", failure)
 	}
-	if got := strings.Join(h.serviceCalls(), " | "); got != "systemctl restart ags" {
+	if got := strings.Join(h.serviceCalls(), " | "); got != agsRestart {
 		t.Fatalf("unit calls %q, want one restart", got)
 	}
 	if !bytes.Equal(h.read(agsUpgradeConfig), oldConfig) || !bytes.Equal(h.read(agsUpgradeBinary), boxAGSBuild) {
@@ -1116,7 +1144,7 @@ func TestAGSUpgradeRollbackFailsWhenARestoreStepFails(t *testing.T) {
 		oldConfig := h.read(agsUpgradeConfig)
 		h.upgrade()
 		dir := h.onlyBackup()
-		h.env = append(h.env, "AGS_UPGRADE_TEST_FAIL_AT=restored-ags.json")
+		h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=restored-ags.json")
 		report, stderr, code := h.rollback(dir)
 		if code != 1 || report["result"] != "rollback_failed" {
 			t.Fatalf("rollback exit %d result %v rollback_failure %v\n%s",
@@ -1187,7 +1215,7 @@ func TestAGSUpgradeRollbackNamesStoppedAndFailedStaleBackups(t *testing.T) {
 		h := newAGSRuleHost(t)
 		h.upgrade()
 		dir := h.onlyBackup()
-		h.env = append(h.env, "AGS_UPGRADE_TEST_KILL_AT=restored-ags")
+		h.env = append(h.env, "SERVICE_UPGRADE_TEST_KILL_AT=restored-ags")
 		_, _, code := h.run("rollback", "--backup-dir", dir)
 		if code != -1 && code != 137 {
 			t.Fatalf("rollback was not killed: exit %d", code)
@@ -1228,7 +1256,7 @@ func TestAGSUpgradeRollbackRecordWriteFailureFailsRollback(t *testing.T) {
 	oldConfig := h.read(agsUpgradeConfig)
 	h.upgrade()
 	dir := h.onlyBackup()
-	h.env = append(h.env, "AGS_UPGRADE_TEST_FAIL_AT=write-rollback.json")
+	h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=write-rollback.json")
 	report, stderr, code := h.rollback(dir)
 	if code != 1 || report["result"] != "rolled_back" {
 		t.Fatalf("rollback exit %d result %v\n%s", code, report["result"], stderr)
