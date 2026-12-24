@@ -528,6 +528,7 @@ Current response shape:
   - `spiffe://execution.internal/service/control-plane`
 - AGS computes `payload_digest` from payload bytes.
 - AGS derives `artifact_digest` separately from deterministic package identity inputs: `payload_digest`, `artifact_type`, `intent_digest`, and the publisher, which AGS takes from the verified caller identity of the publish request and never from the request body (claims schema `v2`, section 3). Artifact identity is no longer equal to payload identity by shortcut, and it is no longer derived from admission/runtime claim material.
+- AGS refuses a publish request whose `artifact.intent_digest`, `publication.build_log_digest` or `admission.derivation.derivation_spec_digest` is not a labeled SHA-256 digest (`sha256:` and 64 lower-case hex digits, with no white space before or after), with `400 invalid_request` and a message naming the field, before it uploads any blob or contacts ARS.
 - AGS now also assembles and signs one aggregate `internal/contracts/evidence` record whose `claims` section is deliberately split between:
   - `claims.package` for publication/discoverability-facing meaning
   - `claims.admission.authorization` for derivation request-binding meaning only
