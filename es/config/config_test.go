@@ -9,100 +9,20 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
-	"unicode"
 
 	"execution-substrate/internal/callerauth"
-	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/testutil"
 )
 
-func TestExecutionConfigValidateAllowsDefaultRuntimeIdentityTmpfsSize(t *testing.T) {
-	cfg := ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage",
-		ResultsRootDir:             "/tmp/es-results",
-		RetainedResultAuth:         RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/tmp/es-auth/key"},
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
-	}
-
-	if err := cfg.Validate("execution"); err != nil {
-		t.Fatalf("expected config to validate with default tmpfs size, got %v", err)
-	}
-	if got := cfg.EffectiveRuntimeIdentityTmpfsSize(); got != defaultRuntimeIdentityTmpfsSizeBytes {
-		t.Fatalf("expected default tmpfs size %d, got %d", defaultRuntimeIdentityTmpfsSizeBytes, got)
-	}
-}
-
-func TestExecutionConfigValidateRejectsTmpfsSizeAboveMax(t *testing.T) {
-	cfg := ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage",
-		ResultsRootDir:             "/tmp/es-results",
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
-		RuntimeIdentityTmpfsSize:   maxRuntimeIdentityTmpfsSizeBytes + 1,
-	}
-
-	err := cfg.Validate("execution")
-	if err == nil {
-		t.Fatalf("expected validation error for tmpfs size above max")
-	}
-	if !strings.Contains(err.Error(), "runtime_identity_tmpfs_size") {
-		t.Fatalf("expected runtime_identity_tmpfs_size validation error, got %v", err)
-	}
-}
-
-func TestExecutionConfigEffectiveRuntimeIdentityTmpfsSizeUsesExplicitValue(t *testing.T) {
-	cfg := ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage",
-		ResultsRootDir:             "/tmp/es-results",
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
-		RuntimeIdentityTmpfsSize:   2 << 20,
-	}
-
-	if got := cfg.EffectiveRuntimeIdentityTmpfsSize(); got != 2<<20 {
-		t.Fatalf("expected explicit tmpfs size to be preserved, got %d", got)
-	}
-}
-
-func TestExecutionConfigValidateAllowsEnabledControlPlaneNormalShellProfile(t *testing.T) {
-	cfg := ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage",
-		ResultsRootDir:             "/tmp/es-results",
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
-		RuntimeProfiles: RuntimeProfilesConfig{
-			ControlPlaneNormalShell: ControlPlaneNormalShellProfileConfig{
-				Enabled:                    true,
-				Image:                      "execution-substrate/control-plane-normal-shell:supported-local",
-				CodexCLIPath:               "/usr/local/bin/codex",
-				CredentialVaultSecretPath:  "proof-secrets/data/codex-runtime-profile",
-				CredentialVaultSecretField: "api_key",
-			},
-		},
-		RetainedResultAuth: RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/tmp/es-auth/key"},
-	}
-
-	if err := cfg.Validate("execution"); err != nil {
-		t.Fatalf("expected enabled control-plane normal-shell profile to validate, got %v", err)
-	}
-}
-
 func TestRetainedResultAuthConfigRequiresCanonicalExplicitInputs(t *testing.T) {
 	valid := ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage",
-		ResultsRootDir:             "/tmp/es-results",
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
-		RetainedResultAuth:         RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/tmp/es-auth/key"},
+		StagingRootDir:       "/tmp/es-stage",
+		ResultsRootDir:       "/tmp/es-results",
+		BaseImage:            "alpine:3.20",
+		RuntimeSupportBinary: "/usr/local/bin/es-runtime-support",
+		RetainedResultAuth:   RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/tmp/es-auth/key"},
 	}
 	if err := valid.Validate("execution"); err != nil {
 		t.Fatalf("valid explicit result auth config: %v", err)
@@ -135,7 +55,6 @@ func TestRetainedResultSubmitExamplesPassFullConfigValidation(t *testing.T) {
 	for _, name := range []string{
 		"es.json",
 		"es.configured_literal_policy_demo.json",
-		"es.operator_and_control_plane.json",
 	} {
 		t.Run(name, func(t *testing.T) {
 			data, err := os.ReadFile(testutil.Path(filepath.Join(".examples", "config", name)))
@@ -189,12 +108,11 @@ func TestRetainedResultRootParentIsOutsideSupportedPlacement(t *testing.T) {
 
 func TestRetainedResultReviewKeyExclusionUsesEffectivePaddedRoots(t *testing.T) {
 	valid := ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage ",
-		ResultsRootDir:             " /tmp/es-results ",
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
-		RetainedResultAuth:         RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/tmp/es-auth /key"},
+		StagingRootDir:       "/tmp/es-stage ",
+		ResultsRootDir:       " /tmp/es-results ",
+		BaseImage:            "alpine:3.20",
+		RuntimeSupportBinary: "/usr/local/bin/es-runtime-support",
+		RetainedResultAuth:   RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/tmp/es-auth /key"},
 	}
 	if err := valid.Validate("execution"); err != nil {
 		t.Fatalf("distinct canonical key parent was rejected: %v", err)
@@ -208,42 +126,11 @@ func TestRetainedResultReviewKeyExclusionUsesEffectivePaddedRoots(t *testing.T) 
 	}
 }
 
-func TestExecutionConfigValidateRejectsIncompleteControlPlaneNormalShellProfile(t *testing.T) {
-	cfg := ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage",
-		ResultsRootDir:             "/tmp/es-results",
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
-		RuntimeProfiles: RuntimeProfilesConfig{
-			ControlPlaneNormalShell: ControlPlaneNormalShellProfileConfig{
-				Enabled: true,
-			},
-		},
-	}
-
-	err := cfg.Validate("execution")
-	if err == nil {
-		t.Fatalf("expected validation error for incomplete control-plane normal-shell profile")
-	}
-	if !strings.Contains(err.Error(), "control_plane_normal_shell.image") {
-		t.Fatalf("expected profile image validation error, got %v", err)
-	}
-
-	cfg.RuntimeProfiles.ControlPlaneNormalShell.Image = "execution-substrate/control-plane-normal-shell:supported-local"
-	cfg.RuntimeProfiles.ControlPlaneNormalShell.CodexCLIPath = "codex"
-	err = cfg.Validate("execution")
-	if err == nil || !strings.Contains(err.Error(), "codex_cli_path") {
-		t.Fatalf("expected codex_cli_path validation error, got %v", err)
-	}
-}
-
 func TestExecutionConfigValidateRejectsMissingRuntimeSupportBinary(t *testing.T) {
 	cfg := ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage",
-		ResultsRootDir:             "/tmp/es-results",
-		BaseImage:                  "alpine:3.20",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
+		StagingRootDir: "/tmp/es-stage",
+		ResultsRootDir: "/tmp/es-results",
+		BaseImage:      "alpine:3.20",
 	}
 
 	err := cfg.Validate("execution")
@@ -255,29 +142,11 @@ func TestExecutionConfigValidateRejectsMissingRuntimeSupportBinary(t *testing.T)
 	}
 }
 
-func TestExecutionConfigValidateRejectsMissingSPIRESocketPath(t *testing.T) {
-	cfg := ExecutionConfig{
-		StagingRootDir:       "/tmp/es-stage",
-		ResultsRootDir:       "/tmp/es-results",
-		BaseImage:            "alpine:3.20",
-		RuntimeSupportBinary: "/usr/local/bin/es-runtime-support",
-	}
-
-	err := cfg.Validate("execution")
-	if err == nil {
-		t.Fatalf("expected validation error for missing spire workload api socket path")
-	}
-	if !strings.Contains(err.Error(), "spire_workload_api_socket_path") {
-		t.Fatalf("expected spire_workload_api_socket_path validation error, got %v", err)
-	}
-}
-
 func TestExecutionConfigValidateRejectsMissingResultsRootDir(t *testing.T) {
 	cfg := ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage",
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
+		StagingRootDir:       "/tmp/es-stage",
+		BaseImage:            "alpine:3.20",
+		RuntimeSupportBinary: "/usr/local/bin/es-runtime-support",
 	}
 
 	err := cfg.Validate("execution")
@@ -291,11 +160,10 @@ func TestExecutionConfigValidateRejectsMissingResultsRootDir(t *testing.T) {
 
 func TestExecutionConfigValidateRejectsResultsRootDirEqualToStagingRootDir(t *testing.T) {
 	cfg := ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage",
-		ResultsRootDir:             "/tmp/es-stage",
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
+		StagingRootDir:       "/tmp/es-stage",
+		ResultsRootDir:       "/tmp/es-stage",
+		BaseImage:            "alpine:3.20",
+		RuntimeSupportBinary: "/usr/local/bin/es-runtime-support",
 	}
 
 	err := cfg.Validate("execution")
@@ -309,11 +177,10 @@ func TestExecutionConfigValidateRejectsResultsRootDirEqualToStagingRootDir(t *te
 
 func TestExecutionConfigValidateRejectsResultsRootDirUnderStagingRootDir(t *testing.T) {
 	cfg := ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage",
-		ResultsRootDir:             "/tmp/es-stage/results",
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
+		StagingRootDir:       "/tmp/es-stage",
+		ResultsRootDir:       "/tmp/es-stage/results",
+		BaseImage:            "alpine:3.20",
+		RuntimeSupportBinary: "/usr/local/bin/es-runtime-support",
 	}
 
 	err := cfg.Validate("execution")
@@ -322,117 +189,6 @@ func TestExecutionConfigValidateRejectsResultsRootDirUnderStagingRootDir(t *test
 	}
 	if !strings.Contains(err.Error(), "results_root_dir") {
 		t.Fatalf("expected results_root_dir validation error, got %v", err)
-	}
-}
-
-func TestRuntimeConfigValidateRejectsMissingWorkloadZoneVaultConfigRef(t *testing.T) {
-	cfg := RuntimeConfigConfig{}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Fatalf("expected missing workload-zone vault config ref to fail validation")
-	}
-	if !strings.Contains(err.Error(), "runtime_config.workload_zone_vault_config_ref") {
-		t.Fatalf("expected runtime_config.workload_zone_vault_config_ref validation error, got %v", err)
-	}
-}
-
-func TestRuntimeConfigValidateAcceptsValidWorkloadZoneVaultConfigRef(t *testing.T) {
-	cfg := RuntimeConfigConfig{
-		WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
-			Digest: " sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ",
-		},
-	}
-
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("expected workload-zone vault config ref to validate, got %v", err)
-	}
-}
-
-func TestWorkloadVaultAuthResolveUsesVaultRuntimeFields(t *testing.T) {
-	cfg := WorkloadVaultAuthConfig{
-		DefaultMode: WorkloadVaultAuthModeVaultIdentityJWT,
-	}
-
-	plan, err := cfg.Resolve(runtimeconfig.WorkloadZoneVaultConfig{
-		Address:     "https://vault.internal:8200",
-		AuthMount:   "jwt",
-		AuthRole:    "service_execution",
-		JWTAudience: "vault",
-	})
-	if err != nil {
-		t.Fatalf("expected workload vault auth plan to resolve, got %v", err)
-	}
-
-	if plan.Mode != WorkloadVaultAuthModeVaultIdentityJWT {
-		t.Fatalf("expected default auth mode to be preserved, got %q", plan.Mode)
-	}
-	if plan.Address != "https://vault.internal:8200" || plan.AuthMount != "jwt" || plan.AuthRole != "service_execution" || plan.JWTAudience != "vault" {
-		t.Fatalf("unexpected resolved plan: %+v", plan)
-	}
-}
-
-func TestWorkloadVaultAuthPlanCarriesOnlyNonSecretVaultMetadata(t *testing.T) {
-	checkWorkloadVaultAuthPlanFields(t, ResolvedWorkloadVaultAuthPlan{})
-}
-
-// checkWorkloadVaultAuthPlanFields fails t when a value of plan's type can carry
-// a token, secret, lease or raw SPIRE field anywhere in it, or when plan's own
-// type declares anything but exactly the non-secret Vault metadata fields, each
-// holding a string.
-func checkWorkloadVaultAuthPlanFields(t testing.TB, plan any) {
-	t.Helper()
-	metadata := []string{
-		"Mode",
-		"Address",
-		"AuthMount",
-		"AuthRole",
-		"JWTAudience",
-		"CABundlePEM",
-	}
-	for _, carried := range configFieldsCarried(t, plan,
-		"VaultToken",
-		"ClientToken",
-		"RootToken",
-		"UnsealKey",
-		"JWTSVID",
-		"X509SVID",
-		"PrivateKey",
-		"APIKey",
-		"ProofSecret",
-		"SecretPayload",
-		"LeaseID",
-		"LeaseDuration",
-		"RawSPIRESocket",
-	) {
-		t.Errorf("resolved workload Vault auth plan must not carry token, secret, lease, or raw SPIRE field %q (carried as %s)", carried.name, carried.where)
-	}
-	for _, beyond := range configOwnFieldsBeyond(t, plan, metadata...) {
-		t.Errorf("resolved workload Vault auth plan must declare only its non-secret Vault metadata fields, not field %q", beyond)
-	}
-	for _, missing := range configOwnFieldsMissing(t, plan, metadata...) {
-		t.Errorf("expected non-secret workload Vault metadata field %q", missing)
-	}
-	for _, field := range configOwnFieldsNotStrings(t, plan, metadata...) {
-		t.Errorf("resolved workload Vault auth plan field %q must hold a string, not %s", field.name, field.typ)
-	}
-}
-
-func TestWorkloadVaultAuthResolveRejectsMissingVaultRole(t *testing.T) {
-	cfg := WorkloadVaultAuthConfig{
-		DefaultMode: WorkloadVaultAuthModeVaultIdentityJWT,
-	}
-
-	_, err := cfg.Resolve(runtimeconfig.WorkloadZoneVaultConfig{
-		Address:     "https://vault.internal:8200",
-		AuthMount:   "jwt",
-		JWTAudience: "vault",
-	})
-	if err == nil {
-		t.Fatalf("expected workload vault auth plan resolution to fail without auth role")
-	}
-	if !strings.Contains(err.Error(), "auth role") {
-		t.Fatalf("expected missing auth role error, got %v", err)
 	}
 }
 
@@ -729,8 +485,8 @@ func assertConfigValidationErrorOmitsLiteral(t *testing.T, err error, unsafeLite
 func TestConfigValidateAllowsNarrowSPIFFEPathPrefixes(t *testing.T) {
 	cfg := validTestConfig()
 	cfg.Authorization.AllowedSPIFFEPathPrefixes = []string{
-		"service/control-plane",
-		"service/control-plane/provider",
+		"service/release-bot",
+		"service/release-bot/provider",
 		"operator/local",
 	}
 
@@ -751,17 +507,17 @@ func TestConfigValidateRejectsBroadOrMalformedSPIFFEPathPrefixes(t *testing.T) {
 		{name: "dotdot", prefix: ".."},
 		{name: "single segment service", prefix: "service"},
 		{name: "single segment operator", prefix: "operator"},
-		{name: "leading slash", prefix: "/service/control-plane"},
-		{name: "trailing slash", prefix: "service/control-plane/"},
-		{name: "empty middle segment", prefix: "service//control-plane"},
-		{name: "dot segment", prefix: "service/./control-plane"},
-		{name: "dotdot segment", prefix: "service/../control-plane"},
-		{name: "full spiffe uri", prefix: "spiffe://execution.internal/service/control-plane"},
+		{name: "leading slash", prefix: "/service/release-bot"},
+		{name: "trailing slash", prefix: "service/release-bot/"},
+		{name: "empty middle segment", prefix: "service//release-bot"},
+		{name: "dot segment", prefix: "service/./release-bot"},
+		{name: "dotdot segment", prefix: "service/../release-bot"},
+		{name: "full spiffe uri", prefix: "spiffe://execution.internal/service/release-bot"},
 		// Since the shared rule in internal/callerallowlist (PR 27 red-team R6):
 		// prefixes no canonical caller path can match.
-		{name: "leading whitespace", prefix: " service/control-plane"},
-		{name: "space inside a segment", prefix: "service/control plane"},
-		{name: "query", prefix: "service/control-plane?x"},
+		{name: "leading whitespace", prefix: " service/release-bot"},
+		{name: "space inside a segment", prefix: "service/release bot"},
+		{name: "query", prefix: "service/release-bot?x"},
 		{name: "percent encoding", prefix: "service/control%2Dplane"},
 		{name: "non-ASCII letter", prefix: "service/contröl-plane"},
 	}
@@ -896,193 +652,6 @@ func TestLoadRejectsTrailingDataAfterFirstDocument(t *testing.T) {
 	}
 }
 
-func TestWorkloadVaultAuthValidateRejectsUnsupportedMode(t *testing.T) {
-	err := WorkloadVaultAuthConfig{DefaultMode: WorkloadVaultAuthMode("other")}.Validate()
-	if err == nil {
-		t.Fatalf("expected unsupported workload vault auth mode to fail validation")
-	}
-	if !strings.Contains(err.Error(), "workload_vault_auth.default_mode") {
-		t.Fatalf("expected workload vault auth mode validation error, got %v", err)
-	}
-}
-
-// configCarriedField is a forbidden name that a value of a type may carry, and
-// the first place where configFieldsCarried found it.
-type configCarriedField struct {
-	name  string
-	where string
-}
-
-// configFieldsCarried answers one question: may a value of value's type carry
-// one of names anywhere in it? It returns each such name with the first place
-// it is carried, in the order of names.
-//
-// It reads the whole type, and records too much on purpose:
-//   - every field at any depth, exported or not, embedded or not, so a field
-//     promoted from an embedded struct counts under its own name;
-//   - through pointers, slices, arrays, maps (key and value) and channels;
-//   - the name of each named type on the way, so a field of a type named
-//     PrivateKey counts, and so does an embedded field;
-//   - names compared with case folded and underscores dropped, so
-//     vault_token and VAULTTOKEN count as VaultToken.
-//
-// It cannot see inside an interface or a function. Use configOwnFieldsMissing,
-// never this, to ask whether a field is there.
-func configFieldsCarried(t testing.TB, value any, names ...string) []configCarriedField {
-	t.Helper()
-	root := configStructType(t, value)
-	where := map[string]string{}
-	record := func(name, place string) {
-		key := foldConfigFieldName(name)
-		if _, ok := where[key]; !ok {
-			where[key] = place
-		}
-	}
-	seen := map[reflect.Type]bool{}
-	var walk func(typ reflect.Type, place string)
-	walk = func(typ reflect.Type, place string) {
-		if typ.Name() != "" {
-			record(typ.Name(), place+" of type "+typ.String())
-		}
-		if seen[typ] {
-			return
-		}
-		seen[typ] = true
-		switch typ.Kind() {
-		case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Chan:
-			walk(typ.Elem(), place+"[elem]")
-		case reflect.Map:
-			walk(typ.Key(), place+"[key]")
-			walk(typ.Elem(), place+"[value]")
-		case reflect.Struct:
-			for i := 0; i < typ.NumField(); i++ {
-				field := typ.Field(i)
-				fieldPlace := place + "." + field.Name
-				record(field.Name, fieldPlace)
-				walk(field.Type, fieldPlace)
-			}
-		}
-	}
-	walk(root, root.String())
-
-	var carried []configCarriedField
-	for _, name := range names {
-		if place, ok := where[foldConfigFieldName(name)]; ok {
-			carried = append(carried, configCarriedField{name: name, where: place})
-		}
-	}
-	return carried
-}
-
-// configOwnFieldsMissing answers one question: which of names is not a field
-// of value's own struct type? A field counts only when the type itself
-// declares it, not embedded, under exactly that name. A field promoted from an
-// embedded struct, one at depth, one in another case, or an embedded field of
-// a type with that name does not count.
-func configOwnFieldsMissing(t testing.TB, value any, names ...string) []string {
-	t.Helper()
-	root := configStructType(t, value)
-	own := map[string]bool{}
-	for i := 0; i < root.NumField(); i++ {
-		field := root.Field(i)
-		if !field.Anonymous {
-			own[field.Name] = true
-		}
-	}
-	var missing []string
-	for _, name := range names {
-		if !own[name] {
-			missing = append(missing, name)
-		}
-	}
-	return missing
-}
-
-// configOwnFieldsBeyond answers one question: which fields does value's own
-// struct type declare beyond names? Every field the type declares counts,
-// exported or not, blank or not, of any type, in the order declared. An
-// embedded field is always beyond names, even when its type has one of those
-// names, because configOwnFieldsMissing does not count it as that field. A
-// field at depth is not the type's own; configFieldsCarried reads those.
-func configOwnFieldsBeyond(t testing.TB, value any, names ...string) []string {
-	t.Helper()
-	root := configStructType(t, value)
-	allowed := map[string]bool{}
-	for _, name := range names {
-		allowed[name] = true
-	}
-	var beyond []string
-	for i := range root.NumField() {
-		field := root.Field(i)
-		if field.Anonymous || !allowed[field.Name] {
-			beyond = append(beyond, field.Name)
-		}
-	}
-	return beyond
-}
-
-// configOwnFieldType is a field of a struct type's own and the type it holds.
-type configOwnFieldType struct {
-	name string
-	typ  string
-}
-
-// configOwnFieldsNotStrings answers one question: which of names is a field of
-// value's own struct type that does not hold a string? A field counts as in
-// configOwnFieldsMissing: the type itself declares it, not embedded, under
-// exactly that name. A name the type lacks is not reported here, because
-// configOwnFieldsMissing reports it. A field holds a string when its type is
-// of kind string, so a named string type such as WorkloadVaultAuthMode does,
-// and a pointer, slice, interface, function or struct does not. It returns
-// each such field with its type, in the order of names.
-func configOwnFieldsNotStrings(t testing.TB, value any, names ...string) []configOwnFieldType {
-	t.Helper()
-	root := configStructType(t, value)
-	own := map[string]reflect.Type{}
-	for i := range root.NumField() {
-		if field := root.Field(i); !field.Anonymous {
-			own[field.Name] = field.Type
-		}
-	}
-	var notStrings []configOwnFieldType
-	for _, name := range names {
-		if typ, ok := own[name]; ok && typ.Kind() != reflect.String {
-			notStrings = append(notStrings, configOwnFieldType{name: name, typ: typ.String()})
-		}
-	}
-	return notStrings
-}
-
-func configStructType(t testing.TB, value any) reflect.Type {
-	t.Helper()
-	typ := reflect.TypeOf(value)
-	for typ != nil && typ.Kind() == reflect.Pointer {
-		typ = typ.Elem()
-	}
-	if typ == nil || typ.Kind() != reflect.Struct {
-		t.Fatalf("expected a struct, got %v", typ)
-	}
-	return typ
-}
-
-// foldConfigFieldName drops underscores and maps each letter to the smallest
-// letter of its case-folding orbit, so two names fold alike exactly when
-// strings.EqualFold holds for them without their underscores.
-func foldConfigFieldName(name string) string {
-	var folded strings.Builder
-	for _, r := range name {
-		if r == '_' {
-			continue
-		}
-		smallest := r
-		for other := unicode.SimpleFold(r); other != r; other = unicode.SimpleFold(other) {
-			smallest = min(smallest, other)
-		}
-		folded.WriteRune(smallest)
-	}
-	return folded.String()
-}
-
 func validTestConfig() Config {
 	return Config{
 		HTTP: HTTPConfig{
@@ -1114,20 +683,79 @@ func validTestConfig() Config {
 				TimeoutSeconds: 5,
 			},
 		},
-		RuntimeConfig: RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
-				Digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			},
-		},
 		Verification: VerificationConfig{
 			TrustModel:              validTestSignerVerifierConfig(),
 			Provenance:              validTestSignerVerifierConfig(),
 			DerivationAttestation:   validTestSignerVerifierConfig(),
 			WorkloadIdentityBinding: validTestSignerVerifierConfig(),
 		},
-		WorkloadVaultAuth: WorkloadVaultAuthConfig{
-			DefaultMode: WorkloadVaultAuthModeVaultIdentityJWT,
+	}
+}
+
+// loadChangedExampleConfig loads .examples/config/es.json after change.
+func loadChangedExampleConfig(t *testing.T, change func(doc map[string]any)) error {
+	t.Helper()
+	data, err := os.ReadFile(testutil.Path(filepath.Join(".examples", "config", "es.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc = testutil.WithFreshSigningKeys(t, doc)
+	change(doc)
+	if data, err = json.Marshal(doc); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Load(writeTempConfig(t, string(data)))
+	return err
+}
+
+// A config written for the retired control-plane-normal-shell/v1 profile is
+// refused at startup, enabled or not, so an operator removes the block instead
+// of believing it still has an effect.
+func TestLoadRefusesTheRetiredRuntimeProfileBlock(t *testing.T) {
+	if err := loadChangedExampleConfig(t, func(map[string]any) {}); err != nil {
+		t.Fatalf("control: the example without the block must load: %v", err)
+	}
+	for _, enabled := range []bool{true, false} {
+		err := loadChangedExampleConfig(t, func(doc map[string]any) {
+			doc["execution"].(map[string]any)["runtime_profiles"] = map[string]any{"control_plane_normal_shell": map[string]any{
+				"enabled":                       enabled,
+				"image":                         "execution-substrate/control-plane-normal-shell:supported-local",
+				"codex_cli_path":                "/usr/local/bin/codex",
+				"credential_vault_secret_path":  "proof-secrets/data/codex-runtime-profile",
+				"credential_vault_secret_field": "api_key",
+			}}
+		})
+		if err == nil || !strings.Contains(err.Error(), "unknown field") {
+			t.Errorf("enabled=%t: Load error = %v, want an unknown field refusal", enabled, err)
+		}
+	}
+}
+
+// No run has a workload identity, so ES refuses the settings that only an
+// identity needs, and an owner removes them instead of believing that runs
+// still get one.
+func TestLoadRefusesTheSettingsOnlyAWorkloadIdentityNeeds(t *testing.T) {
+	inExecution := func(key string, value any) func(map[string]any) {
+		return func(doc map[string]any) { doc["execution"].(map[string]any)[key] = value }
+	}
+	for field, change := range map[string]func(map[string]any){
+		"runtime_config": func(doc map[string]any) {
+			doc["runtime_config"] = map[string]any{"workload_zone_vault_config_ref": map[string]any{"digest": "sha256:" + strings.Repeat("0a", 32)}}
 		},
+		"workload_vault_auth": func(doc map[string]any) {
+			doc["workload_vault_auth"] = map[string]any{"default_mode": "vault_identity_jwt"}
+		},
+		"spire_workload_api_socket_path": inExecution("spire_workload_api_socket_path", "/run/spire/sockets/agent.sock"),
+		"runtime_identity_tmpfs_size":    inExecution("runtime_identity_tmpfs_size", 1048576),
+	} {
+		err := loadChangedExampleConfig(t, change)
+		if want := "unknown field \"" + field + "\""; err == nil || !strings.HasSuffix(err.Error(), want) {
+			t.Errorf("%s: Load error = %v, want one that ends in %s", field, err, want)
+		}
 	}
 }
 
@@ -1169,11 +797,6 @@ func validTestConfigJSON() string {
       "timeout_seconds": 5
     }
   },
-  "runtime_config": {
-    "workload_zone_vault_config_ref": {
-      "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    }
-  },
   "verification": {
     "trust_model": {
       "algorithm": "ed25519",
@@ -1195,9 +818,6 @@ func validTestConfigJSON() string {
       "key_id": "test-key",
       "public_key_hex": "` + testVerificationPublicKeyHex + `"
     }
-  },
-  "workload_vault_auth": {
-    "default_mode": "vault_identity_jwt"
   }
 }`
 }
@@ -1246,12 +866,11 @@ func validSubmitTestConfig() Config {
 		TokenFile:        "/external/private/nomad-acl/es-token",
 	}
 	cfg.Execution = ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage",
-		ResultsRootDir:             "/tmp/es-results",
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
-		RetainedResultAuth:         RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/external/private/retained-result-auth/key"},
+		StagingRootDir:       "/tmp/es-stage",
+		ResultsRootDir:       "/tmp/es-results",
+		BaseImage:            "alpine:3.20",
+		RuntimeSupportBinary: "/usr/local/bin/es-runtime-support",
+		RetainedResultAuth:   RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/external/private/retained-result-auth/key"},
 	}
 	return cfg
 }
@@ -1388,8 +1007,6 @@ func TestNomadTokenFileMustStayOutsideExecutionStorageAndDifferFromTheResultKey(
 		"/tmp/es-stage",
 		"/tmp/es-results/nomad/token",
 		"/external/private/retained-result-auth/key",
-		"/run/spire/sockets/es-token",
-		"/run/spire/sockets/nomad/es-token",
 	} {
 		t.Run(path, func(t *testing.T) {
 			cfg := validSubmitTestConfig()

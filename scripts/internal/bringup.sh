@@ -208,11 +208,11 @@ curl_tls_get_to_file() {
 }
 
 resolve_health_check_credentials() {
-  local cert="${CALLER_CERT:-${ARS_READ_CERT:-}}"
-  local key="${CALLER_KEY:-${ARS_READ_KEY:-}}"
+  local cert="${CALLER_CERT:-}"
+  local key="${CALLER_KEY:-}"
 
   if [[ -z "${cert}" || -z "${key}" ]]; then
-    echo "service health verification requires CALLER_CERT/CALLER_KEY or ARS_READ_CERT/ARS_READ_KEY" >&2
+    echo "service health verification requires CALLER_CERT and CALLER_KEY" >&2
     return 1
   fi
   require_readable_path "health-check client cert" "${cert}" || return 1
@@ -544,6 +544,8 @@ check_docker_ready() {
   echo "docker: ready (docker info succeeded)"
 }
 
+# runtime_profile_images_from_es_config prints one line for each enabled
+# runtime profile that names an image: its configuration key and the image.
 runtime_profile_images_from_es_config() {
   local config_path=$1
   python3 -I - <<'PY' "$config_path"
@@ -554,13 +556,14 @@ import sys
 cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 execution = cfg.get("execution") or {}
 runtime_profiles = execution.get("runtime_profiles") or {}
-normal_shell = runtime_profiles.get("control_plane_normal_shell") or {}
 
-if normal_shell.get("enabled") is True:
-    image = normal_shell.get("image")
-    if not isinstance(image, str) or not image.strip():
-        raise SystemExit("runtime profile image: missing execution.runtime_profiles.control_plane_normal_shell.image")
-    print(image.strip())
+for key in ("agent",):
+    profile = runtime_profiles.get(key) or {}
+    if profile.get("enabled") is True:
+        image = profile.get("image")
+        if not isinstance(image, str) or not image.strip():
+            raise SystemExit(f"runtime profile image: missing execution.runtime_profiles.{key}.image")
+        print(f"{key} {image.strip()}")
 PY
 }
 
@@ -629,6 +632,7 @@ PY
 check_runtime_profile_images_once() {
   local config_path=$1
   local images
+  local key
   local image
   local status=0
 
@@ -638,12 +642,12 @@ check_runtime_profile_images_once() {
     return 0
   fi
 
-  while IFS= read -r image; do
+  while read -r key image; do
     if [[ -z "${image}" ]]; then
       continue
     fi
     if ! docker image inspect "${image}" >/dev/null 2>&1; then
-      echo "runtime profile image: missing ${image} (execution.runtime_profiles.control_plane_normal_shell.image); build or pull it in the Docker daemon used by Nomad before submit" >&2
+      echo "runtime profile image: missing ${image} (execution.runtime_profiles.${key}.image); build or pull it in the Docker daemon used by Nomad before submit" >&2
       status=1
       continue
     fi
@@ -662,7 +666,7 @@ import pathlib
 import sys
 
 payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-images = [line.strip() for line in sys.argv[2].splitlines() if line.strip()]
+images = [line.split(None, 1)[1].strip() for line in sys.argv[2].splitlines() if line.strip()]
 config = payload.get("config") or {}
 # The supported Nomad sets image garbage collection in its explicit Docker
 # plugin block, so readiness reads it there (the older client option
@@ -745,7 +749,6 @@ for path in (
     ("execution", "results_root_dir"),
     ("execution", "base_image"),
     ("execution", "runtime_support_binary"),
-    ("execution", "spire_workload_api_socket_path"),
 ):
     require_non_empty(path)
 PY
@@ -781,7 +784,6 @@ staging_root_dir = require_non_empty(("execution", "staging_root_dir"))
 results_root_dir = require_non_empty(("execution", "results_root_dir"))
 base_image = require_non_empty(("execution", "base_image"))
 runtime_support_binary = require_non_empty(("execution", "runtime_support_binary"))
-spire_socket_path = require_non_empty(("execution", "spire_workload_api_socket_path"))
 
 parsed = urlparse(base_url)
 if parsed.scheme != "https" or not parsed.netloc:
@@ -821,14 +823,6 @@ if not stat.S_ISREG(token_mode):
     raise SystemExit(f"es submit config: nomad.token_file is not a regular file: {token_file}")
 if stat.S_IMODE(token_mode) not in (0o400, 0o600):
     raise SystemExit(f"es submit config: nomad.token_file must have mode 0400 or 0600: {token_file}")
-spire_socket = pathlib.Path(spire_socket_path)
-if not spire_socket.is_absolute():
-    raise SystemExit("es submit config: execution.spire_workload_api_socket_path must be an absolute path")
-if not spire_socket.exists():
-    raise SystemExit(f"es submit config: execution.spire_workload_api_socket_path does not exist: {spire_socket_path}")
-mode = spire_socket.stat().st_mode
-if not stat.S_ISSOCK(mode):
-    raise SystemExit(f"es submit config: execution.spire_workload_api_socket_path is not a Unix socket: {spire_socket_path}")
 
 print(
     "es submit config: "
@@ -839,7 +833,6 @@ print(
     f"results_root_dir={results_root_dir} "
     f"base_image={base_image} "
     f"runtime_support_binary={runtime_support_binary} "
-    f"spire_workload_api_socket_path={spire_socket_path} "
     "ready=true"
 )
 PY
@@ -877,113 +870,4 @@ check_es_nomad_identity_once() {
   local config_path=$1
 
   python3 -I "$(dirname "${BASH_SOURCE[0]}")/nomad_tls_identity.py" check "${config_path}" "${NOMAD_ADDR:-}"
-}
-
-resolve_ars_read_credentials() {
-  local cert="${ARS_READ_CERT:-${CALLER_CERT:-}}"
-  local key="${ARS_READ_KEY:-${CALLER_KEY:-}}"
-
-  if [[ -z "${cert}" || -z "${key}" ]]; then
-    echo "ARS blob readiness verification requires ARS_READ_CERT/ARS_READ_KEY or CALLER_CERT/CALLER_KEY" >&2
-    return 1
-  fi
-  require_readable_path "ARS read client cert" "${cert}" || return 1
-  require_readable_path "ARS read client key" "${key}" || return 1
-
-  printf '%s\n%s\n' "${cert}" "${key}"
-}
-
-# The Python of check_workload_zone_vault_blob (see the note at the top of
-# this file).
-workload_zone_vault_blob_digest() {
-  python3 -I - <<'PY' "$@"
-import json
-import pathlib
-import sys
-
-cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-runtime_cfg = cfg.get("runtime_config") or {}
-vault_ref = runtime_cfg.get("workload_zone_vault_config_ref") or {}
-digest = (vault_ref.get("digest") or "").strip()
-if not digest:
-    raise SystemExit("runtime_config.workload_zone_vault_config_ref.digest is required for workload-zone Vault blob verification")
-print(digest)
-PY
-}
-
-# The Python of check_workload_zone_vault_blob (see the note at the top of
-# this file).
-workload_zone_vault_blob_summary() {
-  python3 -I - <<'PY' "$@"
-import json
-import pathlib
-import ssl
-import sys
-from urllib.parse import urlparse
-
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-vault = payload.get("vault_config")
-if not isinstance(vault, dict):
-    print("workload-zone vault blob is missing vault_config", file=sys.stderr)
-    raise SystemExit(1)
-
-address = (vault.get("address") or "").strip()
-parsed = urlparse(address)
-if not address or parsed.scheme != "https" or not parsed.netloc:
-    print("workload-zone vault blob has invalid vault_config.address", file=sys.stderr)
-    raise SystemExit(1)
-
-for field in ("auth_mount", "auth_role", "jwt_audience"):
-    value = (vault.get(field) or "").strip()
-    if not value:
-        print(f"workload-zone vault blob is missing vault_config.{field}", file=sys.stderr)
-        raise SystemExit(1)
-
-ca_bundle = vault.get("ca_bundle_pem")
-ca_state = "absent"
-if ca_bundle is not None:
-    if not isinstance(ca_bundle, str) or not ca_bundle.strip():
-        print("workload-zone vault blob has invalid vault_config.ca_bundle_pem", file=sys.stderr)
-        raise SystemExit(1)
-    try:
-        ssl.create_default_context(cadata=ca_bundle)
-    except Exception as exc:
-        print(f"workload-zone vault blob has invalid vault_config.ca_bundle_pem: {exc}", file=sys.stderr)
-        raise SystemExit(1)
-    ca_state = "present"
-
-print(f"workload-zone vault blob: digest={sys.argv[2]} vault_ca_bundle={ca_state} ready=true")
-PY
-}
-
-check_workload_zone_vault_blob() {
-  local config_path=$1
-  local resolve="${2:-}"
-  local cert_key
-  local cert
-  local key
-  local digest
-  local response_path
-  local summary
-  local status=0
-
-  cert_key="$(resolve_ars_read_credentials)" || return 1
-  cert="$(printf '%s\n' "${cert_key}" | sed -n '1p')"
-  key="$(printf '%s\n' "${cert_key}" | sed -n '2p')"
-
-  digest="$(workload_zone_vault_blob_digest "$config_path")" || return 1
-
-  response_path="$(mktemp)"
-
-  if ! curl_tls_get_to_file "${response_path}" "${ARS_URL}/v1/blobs/${digest}:json" "${resolve}" --cert "${cert}" --key "${key}"; then
-    echo "workload-zone vault blob read failed for digest ${digest}" >&2
-    status=1
-  elif ! summary="$(workload_zone_vault_blob_summary "${response_path}" "${digest}")"; then
-    status=1
-  else
-    echo "${summary}"
-  fi
-
-  rm -f "${response_path}"
-  return "${status}"
 }

@@ -33,12 +33,12 @@ func validWorkloadGrantsConfig() *WorkloadGrantsConfig {
 				EgressLane:         WorkloadEgressLaneUnrestricted,
 			},
 			{
-				ID:                 "cp-codex",
-				PublisherPrincipal: "spiffe://execution.internal/service/control-plane",
-				CallerPrincipal:    "spiffe://execution.internal/service/control-plane",
+				ID:                 "alice-default",
+				PublisherPrincipal: "spiffe://execution.internal/user/alice",
+				CallerPrincipal:    "spiffe://execution.internal/user/alice",
 				SignerKeyID:        "test-key",
 				ArtifactType:       "static-script",
-				RuntimeProfile:     WorkloadGrantRuntimeProfileControlPlaneNormalShell,
+				RuntimeProfile:     WorkloadGrantRuntimeProfileDefault,
 				EgressLane:         WorkloadEgressLaneUnrestricted,
 			},
 		},
@@ -47,7 +47,7 @@ func validWorkloadGrantsConfig() *WorkloadGrantsConfig {
 
 func configWithWorkloadGrants(grants *WorkloadGrantsConfig) Config {
 	cfg := validTestConfig()
-	cfg.Authorization.AllowedSPIFFEPathPrefixes = []string{"operator/local", "service/control-plane"}
+	cfg.Authorization.AllowedSPIFFEPathPrefixes = []string{"operator/local", "user/alice"}
 	cfg.AdmissionPolicy = &AdmissionPolicyConfig{WorkloadGrants: grants}
 	return cfg
 }
@@ -74,8 +74,8 @@ func TestWorkloadGrantsLoadFromJSONAndRefuseIdentityFieldsUntilIdentitiesLand(t 
     "rules": [{"id": "operator-default", "publisher_principal": "spiffe://execution.internal/operator/local",
       "caller_principal": "spiffe://execution.internal/operator/local", "signer_key_id": "test-key", "artifact_type": "static-script", "runtime_profile": "static-script/default",
       "egress_lane": "unrestricted"}]}},
-  "workload_vault_auth"`
-	raw := strings.Replace(validTestConfigJSON(), `"workload_vault_auth"`, grants, 1)
+  "verification"`
+	raw := strings.Replace(validTestConfigJSON(), `"verification"`, grants, 1)
 	cfg, err := Load(writeTempConfig(t, raw))
 	if err != nil {
 		t.Fatalf("load config with workload grants: %v", err)
@@ -84,7 +84,7 @@ func TestWorkloadGrantsLoadFromJSONAndRefuseIdentityFieldsUntilIdentitiesLand(t 
 		t.Fatalf("workload grants not loaded: %#v", cfg.AdmissionPolicy)
 	}
 
-	// Named workload identities land with WI-3. Until then the identity
+	// Named workload identities land with WI-3e. Until then the identity
 	// fields are unknown keys, which ES config refuses.
 	for name, replace := range map[string][2]string{
 		"workload_identities": {`"egress_lanes"`, `"workload_identities": ["codex-agent"], "egress_lanes"`},
@@ -168,7 +168,7 @@ func TestWorkloadGrantsRefuseInvalidConfiguration(t *testing.T) {
 			g.Rules[0].CallerPrincipal = "spiffe://execution.internal/user/claude"
 		}, "rules[0].caller_principal must be a caller authorization.allowed_spiffe_path_prefixes admits"},
 		"caller above an allowed prefix": {func(g *WorkloadGrantsConfig) {
-			g.Rules[0].CallerPrincipal = "spiffe://execution.internal/service/control"
+			g.Rules[0].CallerPrincipal = "spiffe://execution.internal/user/al"
 		}, "rules[0].caller_principal must be a caller authorization.allowed_spiffe_path_prefixes admits"},
 		"missing signer":    {func(g *WorkloadGrantsConfig) { g.Rules[0].SignerKeyID = "" }, "signer_key_id is required"},
 		"padded signer":     {func(g *WorkloadGrantsConfig) { g.Rules[0].SignerKeyID = "test-key " }, "signer_key_id must not contain leading or trailing whitespace"},
@@ -180,6 +180,7 @@ func TestWorkloadGrantsRefuseInvalidConfiguration(t *testing.T) {
 			g.Rules[0].ArtifactType = strings.Repeat("a", MaxWorkloadGrantMatchValueBytes+1)
 		}, "artifact_type must not exceed"},
 		"unknown profile":     {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "static-script/other" }, "runtime_profile must be"},
+		"retired profile":     {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "control-plane-normal-shell/v1" }, "runtime_profile must be"},
 		"profile case":        {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "Static-Script/Default" }, "runtime_profile must be"},
 		"empty profile":       {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "" }, "runtime_profile must be"},
 		"invalid rule lane":   {func(g *WorkloadGrantsConfig) { g.Rules[0].EgressLane = "Unrestricted" }, "rules[0].egress_lane must be 1 to 63 characters"},
@@ -284,9 +285,9 @@ func TestUnrestrictedLaneIsRefusedOnceAnotherLaneIsAccepted(t *testing.T) {
 			}
 			for _, extra := range []string{"", `, "allowed_hosts": ["api.openai.com"]`, `, "allowed_destinations": ["10.0.0.1/32"]`,
 				`, "proxy": "http://127.0.0.1:3128"`, `, "network": "codex"`} {
-				raw := strings.Replace(validTestConfigJSON(), `"workload_vault_auth"`, fmt.Sprintf(`"admission_policy": {"workload_grants": {
+				raw := strings.Replace(validTestConfigJSON(), `"verification"`, fmt.Sprintf(`"admission_policy": {"workload_grants": {
     "egress_lanes": [{"name": %q, "reaches_workload_vault": %t%s}], "rules": []}},
-  "workload_vault_auth"`, name, reaches, extra), 1)
+  "verification"`, name, reaches, extra), 1)
 				if _, err := Load(writeTempConfig(t, raw)); err == nil {
 					t.Errorf("ES loads the lane %q (reaches_workload_vault=%t%s) and still accepts %q: "+remove, name, reaches, extra, WorkloadEgressLaneUnrestricted, WorkloadEgressLaneUnrestricted)
 				}
@@ -584,7 +585,7 @@ func setStringFields(value reflect.Value, name string) {
 //   - the grant types gain a field, or decide or decideWorkloadGrants return
 //     something else.
 //
-// Identity grants (WI-3) will keep the decision too. Then this test fails
+// Identity grants (WI-3e) will keep the decision too. Then this test fails
 // early, and that change narrows it to lane reads. (Re-audit 18 of ES PR #73,
 // L-1.)
 func TestNoCodeUsesAnEgressLaneWhileUnrestrictedStillIs(t *testing.T) {

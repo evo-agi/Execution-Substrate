@@ -17,7 +17,7 @@ func TestLoadRefusesRepeatedKeysAndKeysNotSpelledExactly(t *testing.T) {
 	granting := rule + `, "egress_lane": "unrestricted"}`
 	longS, kelvin := string(rune(0x17f)), string(rune(0x212a))
 	withPolicy := func(policy string) string {
-		return strings.Replace(validTestConfigJSON(), `"workload_vault_auth"`, policy+"\n  \"workload_vault_auth\"", 1)
+		return strings.Replace(validTestConfigJSON(), `"verification"`, policy+"\n  \"verification\"", 1)
 	}
 
 	raw := withPolicy(`"admission_policy": {"workload_grants": {` + lanes + `, "rules": [` + granting + `]}},`)
@@ -60,7 +60,7 @@ func TestLoadRefusesRepeatedKeysAndKeysNotSpelledExactly(t *testing.T) {
 			`the key "Egress_lane" must be spelled exactly "egress_lane"`},
 		"top-level key in capitals": {strings.Replace(validTestConfigJSON(), `"http"`, `"HTTP"`, 1),
 			`the key "HTTP" must be spelled exactly "http"`},
-		"repeated key outside the admission policy": {strings.Replace(validTestConfigJSON(), `"workload_vault_auth"`, `"authorization": {"allowed_spiffe_path_prefixes": ["user/x"]}, "workload_vault_auth"`, 1),
+		"repeated key outside the admission policy": {strings.Replace(validTestConfigJSON(), `"verification"`, `"authorization": {"allowed_spiffe_path_prefixes": ["user/x"]}, "verification"`, 1),
 			`the top level: the key "authorization" appears more than once`},
 		"repeated key in a lane": {withPolicy(`"admission_policy": {"workload_grants": {"egress_lanes": [{"name": "unrestricted", "reaches_workload_vault": true, "name": "unrestricted"}], "rules": []}},`),
 			`admission_policy.workload_grants.egress_lanes[0]: the key "name" appears more than once`},

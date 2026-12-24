@@ -12,7 +12,7 @@ import (
 )
 
 func TestProducerContractDeclarationRequiresGovernedOutcomeEvidence(t *testing.T) {
-	service := Service{cfg: producerContractSubmitConfig(true)}
+	service := Service{cfg: producerContractSubmitConfig()}
 
 	declaration := service.ProducerContract(context.Background())
 
@@ -30,7 +30,6 @@ func TestProducerContractDeclarationRequiresGovernedOutcomeEvidence(t *testing.T
 	}
 
 	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileDefaultStaticScript, "enabled")
-	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileControlPlaneNormalShell, "enabled")
 
 	evidence := declaration.GovernedExecution.OutcomeEvidence
 	if !evidence.Required {
@@ -125,7 +124,7 @@ func TestProducerContractOutcomeEvidenceMatchesCurrentResponseEvidence(t *testin
 }
 
 func TestProducerContractDeclarationDoesNotExposeAuthorityOrSchedulerClaims(t *testing.T) {
-	declaration := producerContractDeclaration(producerContractSubmitConfig(true))
+	declaration := producerContractDeclaration(producerContractSubmitConfig())
 	payload, err := json.Marshal(declaration)
 	if err != nil {
 		t.Fatalf("marshal producer declaration: %v", err)
@@ -157,7 +156,7 @@ func TestProducerContractDeclarationDoesNotExposeAuthorityOrSchedulerClaims(t *t
 }
 
 func TestProducerContractDeclarationIsReadOnlyAndDoesNotCreateRunState(t *testing.T) {
-	cfg := producerContractSubmitConfig(true)
+	cfg := producerContractSubmitConfig()
 	root := t.TempDir()
 	stagingRoot := root + "/staging"
 	resultsRoot := root + "/results"
@@ -187,7 +186,7 @@ func TestProducerContractDeclarationIsReadOnlyAndDoesNotCreateRunState(t *testin
 
 func TestProducerContractSuccessDoesNotImplyPrepareSuccessOrSubmitReadiness(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service := Service{cfg: producerContractSubmitConfig(true)}
+	service := Service{cfg: producerContractSubmitConfig()}
 
 	declaration := service.ProducerContract(context.Background())
 	if !declaration.GovernedExecution.Enabled ||
@@ -285,11 +284,12 @@ func TestProducerContractPublicDTOStaysNarrowProducerDeclarationOnly(t *testing.
 }
 
 func TestProducerContractRuntimeProfileMatrixStaysBoundedAndNonSecret(t *testing.T) {
-	cfg := producerContractSubmitConfig(true)
-	cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.Image = "execution-substrate/control-plane-normal-shell:supported-local"
-	cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.CodexCLIPath = "/usr/local/bin/codex"
-	cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.CredentialVaultSecretPath = "proof-secrets/data/codex-runtime-profile"
-	cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.CredentialVaultSecretField = "api_key"
+	cfg := producerContractSubmitConfig()
+
+	agentImage := "registry.example/agent@sha256:" + strings.Repeat("a", 64)
+	cfg.Execution.RuntimeProfiles.Agent = esconfig.AgentRuntimeProfileConfig{
+		Enabled: true, Image: agentImage, MaxTimeoutSeconds: 86399, MaxCPU: 7919, MaxMemoryMB: 7907, MaxProcesses: 7901,
+	}
 
 	declaration := producerContractDeclaration(cfg)
 	profiles := declaration.GovernedExecution.RuntimeProfiles
@@ -297,18 +297,14 @@ func TestProducerContractRuntimeProfileMatrixStaysBoundedAndNonSecret(t *testing
 		t.Fatalf("producer contract must declare only the bounded current runtime profiles, got %+v", profiles)
 	}
 	assertRuntimeProfileStatus(t, profiles, runtimeProfileDefaultStaticScript, "enabled")
-	assertRuntimeProfileStatus(t, profiles, runtimeProfileControlPlaneNormalShell, "enabled")
+	assertRuntimeProfileStatus(t, profiles, runtimeProfileAgent, "enabled")
 
 	payload := mustMarshalAdmissionTestJSON(t, declaration)
 	assertTextOmitsAll(t, payload,
-		"execution-substrate/control-plane-normal-shell:supported-local",
-		"/usr/local/bin/codex",
-		"proof-secrets/data/codex-runtime-profile",
-		"api_key",
+		retiredControlPlaneNormalShellProfile,
+		cfg.Execution.BaseImage,
+		agentImage, "86399", "7919", "7907", "7901",
 		`"image":`,
-		`"codex_cli_path":`,
-		`"credential_vault_secret_path":`,
-		`"credential_vault_secret_field":`,
 		`"package_kind":`,
 		`"runtime_auth_plan":`,
 		`"credential_material":`,
@@ -321,16 +317,10 @@ func TestProducerContractRuntimeProfileMatrixStaysBoundedAndNonSecret(t *testing
 }
 
 func TestProducerContractDeclarationDoesNotExposeSecretPayloadOrPathMaterial(t *testing.T) {
-	cfg := producerContractSubmitConfig(true)
-	cfg.Execution.SPIREWorkloadAPISocketPath = "/run/spire/sockets/agent.sock"
-	cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.CredentialVaultSecretPath = "proof-secrets/data/codex-runtime-profile"
-	cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.CredentialVaultSecretField = "api_key"
-
+	cfg := producerContractSubmitConfig()
 	payload := mustMarshalAdmissionTestJSON(t, producerContractDeclaration(cfg))
 	assertTextOmitsAll(t, payload,
-		"proof-secrets/data/codex-runtime-profile",
 		"api_key",
-		"/run/spire/sockets/agent.sock",
 		"-----BEGIN",
 		"BEGIN CERTIFICATE",
 		"BEGIN PRIVATE KEY",
@@ -358,7 +348,7 @@ func TestProducerContractDeclarationDoesNotExposeSecretPayloadOrPathMaterial(t *
 }
 
 func TestProducerContractDeclarationDoesNotExposeConfiguredAdmissionPolicyLiteral(t *testing.T) {
-	cfg := producerContractSubmitConfig(true)
+	cfg := producerContractSubmitConfig()
 	cfg.AdmissionPolicy = &esconfig.AdmissionPolicyConfig{
 		ConfiguredStaticScriptLiteralDeny: &esconfig.ConfiguredStaticScriptLiteralDenyPolicyConfig{
 			Mode: esconfig.ConfiguredStaticScriptLiteralDenyModeEnforce,
@@ -393,47 +383,36 @@ func TestProducerContractDeclarationMarksSubmitlessServiceDisabled(t *testing.T)
 		t.Fatalf("unexpected disabled reason %q", declaration.GovernedExecution.DisabledReason)
 	}
 	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileDefaultStaticScript, "disabled")
-	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileControlPlaneNormalShell, "disabled")
+	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "disabled")
 	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileDefaultStaticScript, "submit_not_configured")
-	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileControlPlaneNormalShell, "submit_not_configured")
+	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "submit_not_configured")
 }
 
 func TestProducerContractDeclarationMarksDisabledRuntimeProfileReason(t *testing.T) {
-	declaration := producerContractDeclaration(producerContractSubmitConfig(false))
+	declaration := producerContractDeclaration(producerContractSubmitConfig())
 
 	if !declaration.GovernedExecution.Enabled {
 		t.Fatalf("expected governed execution enabled when submit is configured, got %+v", declaration.GovernedExecution)
 	}
 	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileDefaultStaticScript, "enabled")
-	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileControlPlaneNormalShell, "disabled")
-	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileControlPlaneNormalShell, "profile_not_enabled")
+	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "disabled")
+	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "profile_not_enabled")
 }
 
-func producerContractSubmitConfig(enableControlPlaneProfile bool) esconfig.Config {
-	cfg := esconfig.Config{
+func producerContractSubmitConfig() esconfig.Config {
+	return esconfig.Config{
 		Nomad: esconfig.NomadConfig{
 			BaseURL:        "https://127.0.0.1:4646",
 			Datacenter:     "dc1",
 			TimeoutSeconds: 1,
 		},
 		Execution: esconfig.ExecutionConfig{
-			StagingRootDir:             "/tmp/es-staging",
-			ResultsRootDir:             "/tmp/es-results",
-			BaseImage:                  "alpine:3.20",
-			RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-			SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
+			StagingRootDir:       "/tmp/es-staging",
+			ResultsRootDir:       "/tmp/es-results",
+			BaseImage:            "alpine:3.20",
+			RuntimeSupportBinary: "/usr/local/bin/es-runtime-support",
 		},
 	}
-	if enableControlPlaneProfile {
-		cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell = esconfig.ControlPlaneNormalShellProfileConfig{
-			Enabled:                    true,
-			Image:                      "execution-substrate/control-plane-normal-shell:test",
-			CodexCLIPath:               "/usr/local/bin/codex",
-			CredentialVaultSecretPath:  "secret/data/codex",
-			CredentialVaultSecretField: "api_key",
-		}
-	}
-	return cfg
 }
 
 func assertRuntimeProfileStatus(t *testing.T, profiles []ProducerRuntimeProfileDeclaration, name string, status string) {

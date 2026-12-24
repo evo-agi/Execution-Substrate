@@ -309,9 +309,6 @@ func stageTestRunLikeSubmit(staging string, results string, owner executionPlatf
 	if err := layout.stageCapturedRuntimeSupportBinary(custody, []byte("#!/bin/sh\n")); err != nil {
 		return fmt.Errorf("stage runtime-support binary: %w", err)
 	}
-	if _, err := layout.stageWorkloadVaultTrustMaterial(custody, resolvedTrustMaterial{vaultCACertBytes: []byte("ca\n"), workloadTLSBundleBytes: []byte("bundle\n")}); err != nil {
-		return fmt.Errorf("stage workload trust material: %w", err)
-	}
 	mountDir := executionMountsStageDirName + "/00/contents/sub"
 	if err := custody.ensureDirectory(mountDir, governedMountDirMode); err != nil {
 		return fmt.Errorf("stage mount directory: %w", err)

@@ -156,7 +156,7 @@ func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operatio
 		template: sha256.Sum256(operationalFrame([]byte("ESOHJTPL1"), template)),
 		epoch:    1, host: "127.0.0.1", port: target.Port(), region: "global", datacenter: service.cfg.Nomad.Datacenter,
 		staging: service.cfg.Execution.StagingRootDir, results: service.cfg.Execution.ResultsRootDir,
-		spireSocket: service.cfg.Execution.SPIREWorkloadAPISocketPath, imageIssuer: "proof-image-issuer", image: image,
+		imageIssuer: "proof-image-issuer", image: image,
 		owner: executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()},
 	}
 	// Proof setup: the synthetic fixture supplied and verified this trust model,
@@ -1030,15 +1030,15 @@ func TestOperationalHandoffReceiptRecovery(t *testing.T) {
 }
 
 type operationalChildFixture struct {
-	Root, Caller, Target, Host, Region, Datacenter, Stage, Results, Socket, ImageIssuer string
-	Installation, Provider, SPKI, Build, TemplateDigest, Image                          [32]byte
-	Epoch                                                                               uint64
-	Port                                                                                uint16
-	UID, GID                                                                            int
-	Certificate, Template, Request                                                      []byte
-	Trust                                                                               egscontract.RuntimeTrustPolicy
-	VerifierKeyID, VerifierAlgorithm                                                    string
-	VerifierKey                                                                         []byte
+	Root, Caller, Target, Host, Region, Datacenter, Stage, Results, ImageIssuer string
+	Installation, Provider, SPKI, Build, TemplateDigest, Image                  [32]byte
+	Epoch                                                                       uint64
+	Port                                                                        uint16
+	UID, GID                                                                    int
+	Certificate, Template, Request                                              []byte
+	Trust                                                                       egscontract.RuntimeTrustPolicy
+	VerifierKeyID, VerifierAlgorithm                                            string
+	VerifierKey                                                                 []byte
 	// HoldBeforePrestage makes the child report that it is held between two
 	// writer turns and wait for a second "go"; it then reports its result
 	// without asserting one.
@@ -1058,7 +1058,7 @@ func (f *operationalFixture) childFixture() operationalChildFixture {
 	realm := f.domain.realm
 	return operationalChildFixture{
 		Root: f.root, Caller: f.domain.caller.String(), Target: f.domain.provider.target.String(), Host: realm.host,
-		Region: realm.region, Datacenter: realm.datacenter, Stage: realm.staging, Results: realm.results, Socket: realm.spireSocket, ImageIssuer: realm.imageIssuer,
+		Region: realm.region, Datacenter: realm.datacenter, Stage: realm.staging, Results: realm.results, ImageIssuer: realm.imageIssuer,
 		Installation: realm.installation, Provider: realm.provider, SPKI: realm.spki, Build: realm.build, TemplateDigest: realm.template, Image: realm.image,
 		Epoch: realm.epoch, Port: realm.port, UID: realm.owner.UID, GID: realm.owner.GID, Certificate: f.certificate, Template: f.template, Request: f.raw,
 		Trust: *f.service.trustModel, VerifierKeyID: f.service.provenanceVerifier.keyID,
@@ -1087,7 +1087,7 @@ func TestOperationalHandoffChildProcess(t *testing.T) {
 	realm := operationalRealm{
 		installation: f.Installation, provider: f.Provider, spki: f.SPKI, build: f.Build, template: f.TemplateDigest, epoch: f.Epoch,
 		host: f.Host, region: f.Region, datacenter: f.Datacenter, port: f.Port,
-		staging: f.Stage, results: f.Results, spireSocket: f.Socket, imageIssuer: f.ImageIssuer, image: f.Image,
+		staging: f.Stage, results: f.Results, imageIssuer: f.ImageIssuer, image: f.Image,
 		owner: executionPlatformStateOwner{UID: f.UID, GID: f.GID},
 	}
 	cert, err := x509.ParseCertificate(f.Certificate)

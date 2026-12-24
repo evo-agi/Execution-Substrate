@@ -23,8 +23,6 @@ func TestAdmissionHotPathUsesDiscoveryAndEvidenceNotSupportTupleGrammar(t *testi
 			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
 		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
 			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-			_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
 		case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
 			_, _ = w.Write(payload)
 		default:
@@ -46,7 +44,6 @@ func TestAdmissionHotPathUsesDiscoveryAndEvidenceNotSupportTupleGrammar(t *testi
 	assertDirectoryEmpty(t, resultsRoot)
 	assertExactCallCount(t, arsCalls, "/v1/artifacts/"+fixture.discovery.Artifact.ArtifactDigest+"/discovery", 1)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Evidence.Digest+":json", 1)
-	assertExactCallCount(t, arsCalls, "/v1/blobs/"+testWorkloadZoneVaultConfigDigest+":json", 1)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Payload.Digest+":bytes", 1)
 	for path := range arsCalls {
 		for _, forbidden := range []string{"/descriptor", "/manifest", "/index", "/support"} {
@@ -125,11 +122,11 @@ func TestAdmissionPublicGrammarExcludesARSSupportTuplesAndCPProofFields(t *testi
 	}
 }
 
-func TestControlPlaneNormalShellProfileConstantsUnchanged(t *testing.T) {
+func TestRuntimeProfileCompatibilityNamesUnchanged(t *testing.T) {
 	if runtimeProfileAnnotationKey != "execution_substrate.runtime_profile" {
 		t.Fatalf("runtime profile annotation compatibility key changed to %q", runtimeProfileAnnotationKey)
 	}
-	if runtimeProfileControlPlaneNormalShell != "control-plane-normal-shell/v1" {
-		t.Fatalf("control-plane normal-shell profile compatibility name changed to %q", runtimeProfileControlPlaneNormalShell)
+	if runtimeProfileDefaultStaticScript != "static-script/default" {
+		t.Fatalf("default runtime profile compatibility name changed to %q", runtimeProfileDefaultStaticScript)
 	}
 }

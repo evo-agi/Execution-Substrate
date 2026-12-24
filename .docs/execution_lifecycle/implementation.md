@@ -85,8 +85,8 @@ public reliable-submit availability.
 ## Isolated candidate implementation path
 
 `prepareAdmission` deep-copies the caller request into one owned working value,
-performs its established artifact, trust, Vault/auth and policy reads and gates,
-and retains the successful Vault config reference. After admission succeeds,
+and performs its established artifact, trust and policy reads and gates. After
+admission succeeds,
 `resolveExecutionForSubmit` takes one owned execution/placement configuration
 snapshot for subsequent profile, placement and materialization facts, including
 both roots. It does not atomically capture earlier admission or all service
@@ -127,13 +127,13 @@ These labels matter because implementation shape and public contract are related
 | `es/admission/service.go` | Core service construction, dependency clients, verifier setup, runtime-trust initialization, health snapshot, `Prepare` path, shared fetch/verify helpers | Nomad job construction, logs/cancel projection, runtime token ownership | This is the main admission implementation hub |
 | `es/admission/policy.go` and `es/admission/policy_payload.go` | ES-local admission policy seam, typed policy context/decision structures, built-in selected static-script content policy, and bounded static-script payload text extraction | CGS/EGS policy-language redesign, OPA/Rego, customer policy config, external policy services, durable policy-decision storage, CP prompt/workspace parsing | This keeps ES final admission policy local and replaceable without turning policy into a broad language or cross-service authority surface |
 | `es/admission/executionpackage.go` | Run-scoped staging layout, container-visible runtime layout, payload staging, reserved result-path staging, and shared mount-spec/wrapper assembly inputs | Artifact verification, lifecycle projection, public DTOs | This localizes the current submit-side package-resolution and staging conventions |
-| `es/admission/runtimeprofile.go` | Bounded runtime-profile selection, validation, image selection, and non-secret profile environment metadata | Package-kind redesign, lifecycle semantics, secret brokerage | This keeps the Control Plane normal-shell runtime contract explicit without moving CP control behavior into ES |
+| `es/admission/runtimeprofile.go` | Runtime-profile selection, the profile's image and artifact type, and the owner's limits of `agent/v1` | Package-kind redesign, lifecycle semantics, secret brokerage | This keeps the one place that names ES's runtime profiles small |
 | `es/admission/authorityhandoff.go` | Bounded non-secret authority handoff DTO assembly and recovery from submitted runtime specs | Live credential state, policy approval state, scheduler identity, lifecycle storage | This keeps the CP-consumable handoff read surface grounded in facts ES selected and injected |
 | `es/admission/resolved_execution_plan.go` | Private admitted-request ownership, one pre-side-effect resolved-plan freeze, captured submit material, and narrow typed post-freeze projections | Public DTOs, reliable-submit binding/witness/custody, lifecycle truth, scheduler reconciliation | This prevents submit decisions and material from being re-derived or re-read after side effects begin |
 | `es/admission/submit.go` | Post-freeze `Submit` orchestration, execution-locator creation, run projection, retained staging custody, typed Nomad job assembly (including the run submitter's job meta), one Nomad submission, and unchanged receipt construction | Pre-freeze source resolution, lifecycle projection after submission, an ES run store | This is where ES crosses from the frozen private plan into the current real execution handoff |
 | `es/admission/lifecycle.go` | `Status`, `Logs`, `Cancel`, internal execution-locator resolution, Nomad lookup helpers, the run submitter check, projected-allocation policy use, and terminal-result retention triggers | Any ES-owned lifecycle store, retry orchestration, allocation aggregation | This is the post-submit lifecycle projection path |
 | `es/admission/results.go` | Retained result bundle lookup, idempotent tar.gz packaging of `/execution/run/result`, and result endpoint service behavior | Output semantics, Control Plane checkpoint meaning, lifecycle ownership | This keeps the retained-result slice narrow and ES-owned without turning it into orchestration state |
-| `es/admission/runtimeidentity.go` | Reserved runtime path definitions, endpoint env conventions, run-scoped endpoint derivation, overlap validation | Endpoint implementation, token minting, token population | This is the boundary guardrail for runtime-identity handoff |
+| `es/admission/runtimeidentity.go` | The reserved endpoint variable and folder of the runtime identity helper, and overlap validation of caller mounts with the reserved runtime paths | Endpoint implementation, token minting, token population | No run gets the helper, and both names stay reserved |
 | `es/admission/mounts.go` | Runtime mount request validation, mount artifact revalidation, mount staging and archive extraction inside the run-scoped execution-package layout | General artifact publication, lifecycle state | This is where mount side effects and mount-specific trust checks live |
 
 Related support files:
@@ -190,13 +190,7 @@ Observability placement:
 
 Dependency wiring:
 
-- `admission.NewService` builds dependency clients for ARS and EGS and captures the validated workload-zone Vault config reference from ES startup config.
-- The Workstream E E0 decision in
-  `.docs/system_overview/runtime_config_ownership.md` classifies that startup
-  placement as compatibility/config residue on a reopened ownership seam.
-  Runtime-config semantics live in `internal/contracts/runtimeconfig`; ARS
-  owns blob storage/read by digest only; ES is the current consumer and lookup
-  orchestrator.
+- `admission.NewService` builds dependency clients for ARS and EGS.
 - It also builds verifier instances for:
   - TrustModel
   - provenance
@@ -206,18 +200,16 @@ Dependency wiring:
   `verification.workload_identity_binding` config groups remain startup
   verifier residue from earlier admission shapes. In the current hot path they
   do not add active shared-kernel authorization meaning, CGS policy meaning,
-  Workstream E runtime-config ownership, or Workstream F runtime-identity
-  ownership.
+  or Workstream F runtime-identity ownership.
 - It creates the Nomad client only when submit is configured.
 - If submit is configured, it creates the local staging root and retained-results root on startup.
-- The long-lived ES startup path validates the staged runtime-support binary as a service-owned execution input and may validate only the syntax/config shape of `execution.spire_workload_api_socket_path`, but it does not `stat(2)` or traverse the raw host SPIRE Workload API socket directly.
-- The configured `execution.spire_workload_api_socket_path` remains a submit/runtime input used to build the helper-private mount model, and operator/readiness tooling remains responsible for proving that host path is a real Unix socket before submit-ready or service-user apply is claimed.
-- The runtime helper remains the only current component that consumes the helper-private raw SPIRE path at runtime, and failure to reach or validate that socket stays explicit and fail closed rather than degrading to workload-visible raw SPIRE access.
+- The long-lived ES startup path validates the staged runtime-support binary as a service-owned execution input. ES has no setting for the SPIRE Workload API socket and never opens it.
 - The Workstream F F0 decision in
-  `.docs/system_overview/runtime_identity_handoff.md` classifies the current
-  runtime identity handoff as ES-selected and platform-delivered. ES owns
+  `.docs/system_overview/runtime_identity_handoff.md` classifies the
+  runtime identity handoff as ES-selected and platform-delivered. No run has
+  an identity today. For one that has, ES owns
   handoff selection, env injection, reserved path layout, mounts, and Nomad
-  job construction for the current slice. The runtime supervisor/helper owns
+  job construction. The runtime supervisor/helper owns
   the in-task endpoint implementation, helper-private SPIRE traversal,
   readiness-before-workload, and root-to-workload privilege boundary. SPIRE
   owns JWT-SVID issuance, and Vault owns token, secret, and lease issuance
@@ -226,16 +218,12 @@ Dependency wiring:
 **Implementation invariants**
 
 - ES does not start serving until runtime-trust initialization succeeds.
-- ES does not start serving unless `runtime_config.workload_zone_vault_config_ref` validates at startup.
-- That startup rule is a typed reference-availability guarantee, not a startup
-  blob-fetch guarantee and not final runtime-config ownership by ES startup
-  config.
 - Readiness after startup depends on:
   - app `started`
   - trust model loaded
   - ARS ready
 - Live EGS reachability is not treated as a post-start runtime readiness dependency in the current implementation.
-- ES `/health` remains admission-oriented only; the operator bring-up/check path now layers workload-zone Vault runtime-config verification and, for the full profile, ES submit-config, Docker, required runtime-profile image availability, and Nomad checks on top before declaring submit readiness.
+- ES `/health` remains admission-oriented only; the operator bring-up/check path layers, for the full profile, ES submit-config, Docker, and Nomad checks on top before declaring submit readiness.
 - `GET /v1/executions:contract` is static compatibility metadata assembled from the ES service configuration and the current code-owned outcome-evidence vocabulary. It does not call Nomad, ARS, EGS, Docker, Vault, SPIRE, or any run-specific store.
 
 What the app layer delegates:
@@ -253,10 +241,7 @@ What the app layer delegates:
 2. Read the currently loaded runtime-trust policy from memory.
 3. Read the artifact discovery record from ARS and follow it to the aggregate artifact-evidence blob, whose bytes must hash to the discovery evidence digest before decoding (`fetchVerifiedARSBlob`, contracts section 5A).
 4. Validate the discovery/evidence relationship, verify the evidence seal over the nested evidence claims, enforce EGS runtime-trust signer and artifact policy, cross-check package identity from `claims.package`, cross-check request derivation inputs from the narrow shared `claims.admission.authorization.derivation` surface, and derive only the remaining shared runtime inputs from `claims.admission.execution`: env allowlist, declared mount targets, required capabilities, `target_platform`, and `network_access`. `validateInvocationAgainstManifest` (`es/admission/service.go`) then admits a caller environment key only if it is a portable name, is not reserved and is in the env allowlist, and a caller mount only at a declared target; an empty list admits nothing.
-5. Read the workload-zone Vault config reference captured from validated ES startup config.
-6. Fetch the workload-zone Vault config blob from ARS using that reference, and decode it only after its bytes hash to the reference digest.
-7. Decode and validate the workload-zone Vault blob through `internal/contracts/runtimeconfig`, then resolve the workload-vault auth plan from that typed config plus ES `workload_vault_auth.default_mode`, including optional non-secret Vault CA trust material.
-8. Evaluate the network grant policy of contracts section 5B
+5. Evaluate the network grant policy of contracts section 5B
    (`decideWorkloadGrants`): signed `network_access=true` needs a workload
    grant that names the run's publisher and its authenticated ES caller and
    grants an egress lane, else `403 network_access_not_granted`. ES's
@@ -278,19 +263,16 @@ What the app layer delegates:
    this step, and a request it refuses gets its
    `400 unsupported_runtime_profile` here. It reads ES configuration only,
    so a refused run fetches no payload.
-9. Evaluate ES Admission Policy Layer v0 in the same shared admission helper
+6. Evaluate ES Admission Policy Layer v0 in the same shared admission helper
    used by `Prepare` and `Submit`. If an enabled policy requires payload
    inspection, read only bounded static-script payload text through the
    explicit payload digest already discovered through ARS and cross-checked
    against aggregate evidence, from payload bytes that hash to that digest.
-10. Assemble and return `PrepareResult`.
-
-There is no ACS hop in this runtime-config path.
+7. Assemble and return `PrepareResult`.
 
 What `Prepare` reads:
 
 - ARS runtime-facing discovery plus aggregate artifact evidence from ARS
-- the validated workload-zone Vault config reference from ES startup config
 - the v2 trust model from EGS, asked for by this admission
 - bounded static-script payload text from ARS only when an enabled ES
   admission policy requires that input class
@@ -312,9 +294,7 @@ What `Prepare` reads:
   bundles, credentials, environment values, DB contents, process records, or
   cert/key/TLS/SPIFFE/Vault/WebAuthn/passkey/API-key material.
 - `Prepare` returns a bounded result assembled in memory after verification and resolution steps complete.
-- The richer signer/workload/workload-vault composition data stays internal to the shared admission helper instead of leaking through the public `PrepareResult`.
-- `workload_vault_auth.default_mode` is current ES config residue and bounded
-  current behavior, not a generalized runtime-auth-plan contract.
+- The richer signer/workload composition data stays internal to the shared admission helper instead of leaking through the public `PrepareResult`.
 
 ## 7. Submit path implementation
 
@@ -338,25 +318,21 @@ What `Prepare` reads:
    an ES synchronization guarantee. After the owned copy completes, later
    caller mutation cannot change admitted or submitted state, and downstream
    defensive copies do not create a second mutable authority.
-4. Continue the shared path, including ES
-   Admission Policy Layer v0, and retain the exact workload-zone Vault config
-   reference that selected the successfully fetched config and auth plan.
+4. Continue the shared path, including ES Admission Policy Layer v0.
 5. Capture one private immutable submit/config snapshot immediately after
    admission.
 6. Resolve all remaining source-grounded facts before side effects, in this
    order: submit gates; resources; primary payload bytes (verified against the
    signed payload digest); runtime-support bytes
    and content identity; governed mount discovery/evidence/payload plus one
-   bounded gzip/tar traversal; normalized Vault and combined trust bytes;
-   platform-state owner; and the complete plan, material, and host context.
+   bounded gzip/tar traversal; platform-state owner; and the complete plan, material, and host context.
 7. Build one typed runtime command and the private semantic plan. The plan owns
    schemas/mode/timeout/resources, profile/image and semantic environment
    inputs, the command, distinct artifact/payload/derivation/output identities,
    mounts, network permission, unconditional authority inputs,
-   runtime-support digest, runtime-identity tmpfs size, and the fixed semantic
-   envelope. Material owns captured bytes. Host context contains only the
-   cleaned absolute staging root, qualified owner, cleaned absolute SPIRE
-   source, and trimmed non-empty datacenter. The results root is normalized for
+   runtime-support digest, and the fixed semantic envelope. Material owns
+   captured bytes. Host context contains only the cleaned absolute staging
+   root, qualified owner, and trimmed non-empty datacenter. The results root is normalized for
    current ES service/custody qualification but remains outside the semantic
    plan, host context, provider-job projection, and B1 binding.
 8. Return the private resolved execution. This successful return is the
@@ -368,17 +344,16 @@ What `Prepare` reads:
   - internal `nomad_job_id = exec-<run_id>`
 10. Derive the run projection from only the plan, captured host context, and
     locator. The semantic plan is admitted semantic truth only; this host/run
-    projection adds additional execution-shaping facts: owner/run/endpoint
-    environment, host/staged paths, datacenter, endpoint, and other derived run
-    facts. Create its staging root exclusively as the first filesystem mutation. Refuse every pre-existing object type, open the
+    projection adds additional execution-shaping facts: owner/run
+    environment, host/staged paths, datacenter, and other derived run facts. Create its staging root exclusively as the first filesystem mutation. Refuse every pre-existing object type, open the
     new root no-follow, and hold its parent/root identities.
-11. Materialize only captured payload, runtime-support, mount, and trust bytes
+11. Materialize only captured payload, runtime-support, and mount bytes
     through descriptor-relative custody operations. Revalidate the complete
     expected tree immediately before handoff.
 12. Assemble the bounded non-secret `authority_handoff` and one Nomad job spec
     from narrow typed plan/host/run projections. Do not reread request,
     prepared admission, live config/service fields, profile maps, dependency
-    sources, owner state, SPIRE source, or datacenter after freeze; step 13's
+    sources, owner state, or datacenter after freeze; step 13's
     trust read is the one exception.
 13. Read the trust model again through `currentTrustModel`
     (`Service.recheckTrustBeforeRegister`), after the tree's revalidation and
@@ -396,9 +371,7 @@ What `Prepare` reads:
 The semantic plan is admitted semantic truth only, while host/run projection
 adds additional execution-shaping facts. Tranche B2 now completes its bounded
 privacy and independent-assurance refinement. The selected operational-cause
-families expose only `workload-zone vault configuration is invalid`,
-`derive execution host context failed`,
-`stage workload vault trust material failed`,
+families expose only `derive execution host context failed`,
 `derive execution platform state owner failed`, or
 `execution submission failed`, while preserving their routes, HTTP statuses,
 codes, DTO fields, precedence, and successful behavior. The three governed
@@ -416,8 +389,6 @@ Where IDs are created:
 - The submitted Nomad job also carries `run_id` metadata so internal tooling and tests can resolve the current slice without treating the naming rule as public contract.
 - Its task meta records `run_id`, `artifact_digest`, `derivation_spec_digest` and `output_id`, and, for a run with mounts, `mount_artifact_digests`: the mounts' artifact digests, sorted, each once, separated by commas. The revocation runbook's step 5 lists runs by these digests.
 - The submitted Nomad job carries narrow ES handoff metadata for `authority_handoff` status recovery. That metadata is an internal evidence carrier for non-secret runtime handoff facts, not a public scheduler identifier surface.
-- `authority_handoff.runtime_config_refs` is non-secret handoff evidence only,
-  not runtime-config authority, live credential truth, or token/lease truth.
 
 Where ES stops and Nomad takes over:
 
@@ -448,8 +419,7 @@ Where ES stops and Nomad takes over:
   `resolvedRuntimeCommand` constructed before freeze and copied through typed
   projections; the layout and tests do not rebuild that grammar.
 - Current authority handoff is unconditionally applicable for successful
-  Submit. Structural presence of the authority plan represents applicability;
-  only Codex credential-location metadata remains an optional subcomponent.
+  Submit. Structural presence of the authority plan represents applicability.
 - The source-grounded payload digest retained by the plan comes only from the
   discovery/evidence relationship already cross-checked by admission. Raw
   payload bytes remain material and the digest is not added to public or Nomad
@@ -459,11 +429,8 @@ Where ES stops and Nomad takes over:
   run/provider projection remain additional execution-shaping facts whose
   treatment in the later private v1 binding is separate captured placement,
   not semantic PlanBinding input or retained topology proof.
-- Submit-time staging, mount staging, trust-material staging, retained-result expectations, and internal `EXEC_PLATFORM_STATE_OWNER_*` injection now require `execution.staging_root_dir` and `execution.results_root_dir` to resolve to the same target owner UID:GID before ES will submit the run.
-- Submit-time runtime mount assembly uses the configured SPIRE socket source directory as a string input to the helper-private mount model; it does not require the long-lived ES process itself to open the raw host SPIRE socket.
-- If the resolved workload-zone Vault config carries CA trust material, submit staging writes `/execution/run/platform/workload-vault-ca.pem`, writes a combined runtime TLS bundle at `/execution/run/platform/workload-ca-bundle.pem`, and injects `VAULT_CACERT` plus `SSL_CERT_FILE` for workload-side Vault TLS verification.
-- `control-plane-normal-shell/v1` uses the same execution-package layout, runtime helper, runtime identity endpoint, and retained-result path as the current `static-script` slice. The selected profile changes the runtime image and adds non-secret runtime metadata; it does not add ES-owned CP lifecycle or result semantics.
-- The `authority_handoff` returned by submit is assembled from submit-time facts only. It does not observe whether the workload later uses the endpoint, receives a JWT-SVID, logs in to Vault, reads Codex credential material, or holds a live lease.
+- Submit-time staging, mount staging, retained-result expectations, and internal `EXEC_PLATFORM_STATE_OWNER_*` injection now require `execution.staging_root_dir` and `execution.results_root_dir` to resolve to the same target owner UID:GID before ES will submit the run.
+- The `authority_handoff` returned by submit is assembled from submit-time facts only: the runtime profile, and that the run has no identity.
 - `Submit` does not call CGS, and `authority_handoff` remains assembled from
   ES-selected runtime facts rather than CGS authorize output or policy-approval
   state.
@@ -593,7 +560,7 @@ Status path:
 - Fetch job summary and check the run submitter.
 - Build a minimal `ExecutionStatusResult` with `lifecycle_projection.source = "nomad"` and an opaque same-run read-coordination `lifecycle_projection.revision`.
 - Add `outcome_evidence` with `source = "nomad"`, the current observation label (`nomad_job_projection`, `nomad_projected_allocation`, or `nomad_task_state_projection`), the same lifecycle projection token, and whether provider terminal state was observed.
-- Recover `authority_handoff` from the submitted runtime spec when the internal ES handoff metadata and submitted environment are present.
+- Recover `authority_handoff` from the submitted runtime spec when it shows the internal ES handoff metadata and holds nothing of the identity that runs of an older ES had (contracts section 7).
 - Resolve the currently projected allocation if present.
 - Map the current Nomad-backed path into public `status` values:
   - `submitted`
@@ -637,34 +604,26 @@ Cancel path:
 
 **Observed current implementation path**
 
-- Defines reserved runtime paths:
-  - `/execution/staged`
-  - `/execution/run`
-  - the current ES-owned runtime-identity workspace root
-- Defines the current workload-visible endpoint environment conventions:
-  - `EXEC_WORKLOAD_IDENTITY_ENDPOINT`
-- Derives a run-scoped Unix endpoint URI and backing workspace path under the ES-owned runtime-identity root instead of treating a fixed endpoint path as workload contract.
-- Enforces overlap checks with `ValidateReservedRuntimePaths`.
-- The current slice-1 implementation target extends this boundary by reserving:
-  - helper-private SPIRE path under `/run/es-runtime-identity/<run_id>/internal/`
-  - platform-owned runtime assets under `/execution/run/platform/`
-  - workload-owned content under `/execution/run/work`
-- The current supervisor/helper implementation owns endpoint serving,
+- Defines two names of the runtime identity helper that stay reserved, although
+  no run gets the helper: the variable `EXEC_WORKLOAD_IDENTITY_ENDPOINT` and
+  the folder `/run/es-runtime-identity`.
+- Enforces overlap checks with `ValidateReservedRuntimePaths`: a caller mount
+  may overlap neither that folder nor `/execution/staged` or `/execution/run`.
+- The supervisor/helper implementation in `es/runtimehelper` owns endpoint serving,
   helper-private SPIRE traversal, readiness-before-workload, helper death
-  handling, and fixed root-to-workload privilege boundary enforcement.
+  handling, and fixed root-to-workload privilege boundary enforcement. ES
+  starts every supervisor with `--no-identity`, so of these only the last is
+  at work today.
 - SPIRE owns JWT-SVID issuance behind the helper. Vault owns token, secret,
   and lease issuance after workload-side login.
 
 **Implementation invariant**
 
-- ES currently protects the reserved runtime paths backing the discovered endpoint from caller mount overlap.
-- The first platform-owned runtime-identity slice must preserve a helper-private raw SPIRE channel and fixed non-root workload launch semantics before any JWT retrieval is considered complete.
-- The runtime helper now retries its first bounded JWT-SVID fetch within the existing readiness timeout so transient helper-private SPIRE socket startup races fail less often without widening the workload-visible contract or bypassing helper readiness.
 - `EXEC_WORKLOAD_IDENTITY_ENDPOINT` is bounded workload-visible discovery
   only. It is not raw SPIRE socket exposure, Vault token brokerage,
   runtime-config authority, or a secret payload.
-- Current helper start as `0:0`, Nomad task `User: "0:0"`, fixed workload
-  `10000:10000`, helper-private SPIRE traversal, and reserved-path surfaces
+- Supervisor start as `0:0`, Nomad task `User: "0:0"`, fixed workload
+  `10000:10000`, and reserved-path surfaces
   are bounded or compatibility-heavy implementation surfaces, not final
   generalized architecture.
 - `authority_handoff`, `outcome_evidence`, retained bundles, support bundles,
@@ -674,7 +633,7 @@ Cancel path:
 
 **Deliberate absence**
 
-- ES does not become the long-lived runtime credential owner behind the reserved path; runtime-side delivery remains owned by the platform helper launched with the workload.
+- ES does not become the long-lived runtime credential owner behind the reserved path.
 - ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases,
   Codex credential material, or credential payloads.
 
@@ -790,8 +749,6 @@ Runtime-path effects in the Nomad job spec are now assembled from that same inte
 - Host `payloadDir` is bind-mounted to `/execution/staged`
 - Host `runDir` is bind-mounted to `/execution/run`
 - The reserved workload result directory is visible as `/execution/run/result`
-- The directory containing the configured SPIRE Workload API socket is bind-mounted under the helper-private runtime-identity internal subtree, and the runtime supervisor materializes the fixed helper-private socket alias from that mounted source directory
-- Runtime identity workspace is mounted as tmpfs at the run-scoped workspace derived from the discovered endpoint
 
 Staging custody and retention visible in code:
 
@@ -837,7 +794,6 @@ Staging custody and retention visible in code:
   opening, and close operations only; it has no mutation, deletion, adoption,
   cleanup, quarantine, or reclamation method. Result capture never reopens a
   staging root for deletion and never authorizes staging mutation.
-- The runtime-identity workspace is not host-backed by the submit path.
 - Retained result bundles are stored independently under `execution.results_root_dir`.
 
 **Current simplification**
@@ -870,20 +826,14 @@ and Linux cross-compilation are not substitutes.
 Dependency JSON bodies are limited to 256 KiB before strict decoding. The
 Admission Policy Layer payload remains 256 KiB, the primary Submit payload is
 32 MiB, and mount transport is 8 MiB per mount/32 MiB aggregate. Runtime
-support is a stable no-follow regular file limited to 32 MiB. Normalized Vault
-CA and system CA sources are each 256 KiB; the combined bundle is at most
-524,289 bytes.
+support is a stable no-follow regular file limited to 32 MiB.
 
 Accepted bulk buffers transfer into `resolvedExecutionMaterial`; material
 construction does not recopy primary payload, runtime support, compressed mount
-buffers, parsed entry bodies, or trust bundles. Vault and selected system CA
-inputs are normalized once, and combined-bundle assembly consumes those
-normalized inputs directly rather than normalizing or copying either input
-again. The portable retained variable byte-content ceiling is 168,558,593
-bytes, with 168,820,737 bytes as the peak accounted content during trust
-assembly: retained material plus the one temporary normalized system-CA input.
-These are explicit byte-accounting contracts, not exact Go heap/RSS
-guarantees.
+buffers, or parsed entry bodies. The portable retained variable byte-content
+ceiling is 167,772,160 bytes: the primary payload, runtime support, the 32 MiB
+of compressed mounts and the 64 MiB that their archives may hold unpacked. This
+is an explicit byte-accounting contract, not an exact Go heap/RSS guarantee.
 
 ## 11. Nomad and Docker interaction
 
@@ -909,13 +859,9 @@ guarantees.
   literal public authority-handoff expected object through real
   `Service.Submit`. A finite package-local direct-call closure plus exact
   producer, freeze, validation, payload-projection, and metadata inventories
-  and bounded mutants make no whole-program proof claim. Tranche B2 now
-  completes a separate source-distinct direct literal job and authority-handoff
-  golden for `control-plane-normal-shell/v1`; it is ES profile-coverage
-  evidence, not a snapshot of the current Control Plane request or a transfer
-  of CP authority. The dedicated B2 assurance remains finite, explicit,
-  source-bounded, and reviewable rather than a general source, logging, alias,
-  taint, SSA, or whole-program analyzer.
+  and bounded mutants make no whole-program proof claim. The dedicated B2
+  assurance remains finite, explicit, source-bounded, and reviewable rather
+  than a general source, logging, alias, taint, SSA, or whole-program analyzer.
 
 Structured Nomad registration, projected-allocation-list, and
 allocation-detail responses use the existing 256 KiB control-JSON boundary
@@ -926,8 +872,12 @@ one-document because Nomad echoes `Task.Env` and the rest of the job, and no
 rule bounds that echo: caller-environment aggregates are bounded by the
 256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's
 own job fields and environment entries. Successful authenticated public Logs
-remain unbounded opaque workload-output bytes. B2 selects neither a universal
-provider-response limit nor a workload-output limit. `preparedAdmission`
+are opaque workload-output bytes of at most 64 MiB: `fetchTaskLogs` reads one
+byte past that at most. For a run that has ended, `compareWithStdoutRecord`
+(`es/admission/run_log.go`) compares them with the record that the supervisor
+left of what the run printed (`es/runtimehelper/stdout_relay.go`,
+`es/internal/runlog`), and refuses them unless they are complete or the caller
+allows an incomplete log (contracts.md section 8). There is no universal provider-response limit. `preparedAdmission`
 ordinary formatting is fixed-redacted and ordinary JSON remains `{}`; this is
 bounded defense in depth, not reflection, `unsafe`, malicious same-package,
 arbitrary-serializer, or secure-erasure protection. Reliable keyed-submit
@@ -962,12 +912,13 @@ Current job-spec assumptions:
     `network_access=false`
   - `bridge` when signed aggregate evidence execution claims carry
     `network_access=true`; admission admits such a run only with a workload
-    grant whose egress lane is `unrestricted`, the only lane until WI-4
+    grant whose egress lane is `unrestricted`, the only lane until WI-4, and
+    never on `agent/v1`
 - image:
   - default executions use `execution.base_image`
-  - `control-plane-normal-shell/v1` executions use `execution.runtime_profiles.control_plane_normal_shell.image`
-- For repo-owned readiness checks, an enabled `control-plane-normal-shell/v1` profile also requires the configured image to be present in the Docker daemon used by Nomad before `submit-ready` is claimed. This is a substrate/tooling readiness check; it does not change ES result-retention semantics.
-- For that supported-local runtime-profile surface, readiness also requires Nomad's Docker plugin to report `gc.image = false`. The configured profile image is local proof/runtime material, so ES-supported readiness must not claim repeated-run durability while Nomad can remove that image after stopped allocations.
+  - `agent/v1` executions use `execution.runtime_profiles.agent.image`, which is pinned by digest
+- container restrictions, for `agent/v1` executions only (`resolvedAgentContainer` in `es/admission/resolved_execution_plan.go`, written into the job by `applyAgentContainer` in `es/admission/submit.go`): the settings, limits and Nomad version constraint of contracts.md section 6, agent runtime profile. The job of every other execution holds none of these fields
+- For repo-owned readiness checks, an enabled `agent/v1` profile also requires its image in the Docker daemon Nomad uses, and Nomad's Docker plugin to report `gc.image = false`, before `submit-ready` is claimed: Nomad could otherwise remove the image after a stopped allocation.
 
 After submission, ES asks Nomad for:
 
@@ -1017,19 +968,16 @@ How Docker appears in the implementation:
   qualified parent, and descriptor-presentation rewalk, use the same exact
   component spelling without a second outer-whitespace trim. The held result descriptor is checked
   against the full metadata policy before response buffering.
-- The configured key path must have a non-root parent directory. The loader
-  uses that parent as a qualified no-follow directory and refuses `/key` before
-  any credential read or execution-root provisioning. Supported-local setup
-  renders stable non-secret store/key IDs and an external key-file reference
-  into ES configuration only after a lexical preflight; the wrapper forwards
-  the reference to the guest without reading or transferring key bytes.
-  The wrapper's `bash -s -- setup` transport must dispatch the unmodified
-  setup file once with explicit repository-root input. File invocation also
-  dispatches; sourcing exposes functions without setup effects. Wrapper
-  preflight requires a clean single-leading-slash non-root spelling for owned
-  proof, bootstrap, repository and host collection scopes. It rejects
-  key/scope overlap before the host proof existence check, any workspace write,
-  guest contact, or EXIT finalizer.
+- The configured key path must have a non-root parent directory. The loader uses
+  that parent as a qualified no-follow directory and refuses `/key` before any
+  credential read or execution-root provisioning. Supported-local setup renders
+  stable non-secret store/key IDs and an external key-file reference into ES
+  configuration only after a lexical preflight; it reads no key bytes. A `bash
+  -s -- setup` stdin transport must dispatch the unmodified setup file once with
+  explicit repository-root input. File invocation also dispatches; sourcing
+  exposes functions without setup effects. Its preflight requires a clean
+  single-leading-slash non-root spelling for the proof workspace, and rejects
+  key/scope overlap before any workspace write.
 - A newly created result run directory is used only if its natural owner and mode already match the required values; a restrictive umask or unexpected owner fails closed without chown/chmod repair. Failed result temporaries remain under that directory when pathname ownership cannot be proven for deletion.
 - Configured Submit startup probes that natural `0750` result run-directory
   behavior under the active process mask using an exclusive synthetic child
@@ -1116,30 +1064,28 @@ How Docker appears in the implementation:
 The most important implementation facts are backed by integration tests:
 
 - `es/app/app_integration_test.go` exercises the live `:prepare` path and confirms that ES now returns bounded preflight success without leaking the richer composition data it still assembles internally.
-- `es/app/submit_integration_test.go` confirms the live `:submit` wiring into Nomad and Docker, including network-mode selection, runtime-identity tmpfs mounting, environment injection, governed artifact mounts, and lifecycle still working after submission. Its failed-allocation assertion includes bounded test-owned stdout and stderr when available, without treating logs as success authority.
+- `es/app/submit_integration_test.go` confirms the live `:submit` wiring into Nomad and Docker, including network-mode selection, a workload that is confined and has no identity, environment injection, governed artifact mounts, and lifecycle still working after submission. Its failed-allocation assertion includes bounded test-owned stdout and stderr when available, without treating logs as success authority.
 - `es/admission/writablestate_readiness_test.go` covers repo-local non-root writable-state readiness using owner-only temp-dir permissions as the future `es:es` stand-in, including submit-side staging, retained-result fail-closed behavior, successful, failed, lost, and canceled terminal-state staging semantics, repeat retained-result reads without staging mutation, preserved independent normalization evidence, pre-dispatch custody refusal without partial deletion, current Alpha-compatible ownership-normalization marker validation, and future non-root-required marker plus expected-owner enforcement.
 - The submit-side staging implementation now reconciles the run-scoped stage root itself to the owner model derived from `execution.staging_root_dir`; future writable-state readiness depends on `<staging_root>/<run_id>` being ES-traversable and ES-deletable, not only on the child `run/platform`, `run/work`, and `run/result` directories.
 - The existing-host writable-state ownership-preparation route at `scripts/internal/remote_alpha_prepare_es_writable_state_ownership.sh` is a fixed, effect-free exit-2 tombstone. It performs no current host or artifact inspection, mutation, repair, quarantine, or evidence production. The six retired internal routes and their unchanged public-wrapper delegators are bounded by `.docs/system_overview/remote_alpha_beta_es_writable_state_ownership.md`; no v2 replacement or current existing-host migration authority exists for this family. Historical ownership-normalization artifacts and old helper tests grant no current operational permission.
 - ES still validates existing result objects and normalization evidence without in-place metadata repair, and it may initialize owner and mode on newly created unpublished result temporaries, records, and normalization evidence. Existing-object repair and deletion based on an uncertain pathname are unsupported; retained staging and result-side proof do not grant a later cleanup or quarantine authority.
 - `es/app/operator_scripts_integration_test.go` confirms the primary operator bring-up path can start ARS -> EGS -> AGS -> ES -> Nomad in the current full profile, re-run the unified readiness check, and drive the lifecycle helper through public `run_id` only.
-- The same operator-script coverage now also confirms that the readiness helper distinguishes service health, prepare-ready state, full submit-ready state, and missing configured runtime-profile images instead of treating ES `/health` as sufficient on its own.
+- The same operator-script coverage now also confirms that the readiness helper distinguishes service health, prepare-ready state, and full submit-ready state instead of treating ES `/health` as sufficient on its own.
 - Repo-local integration harness workspaces created by `newExecutionWorkspaceTempDir` now live under `.out/<prefix>*` rather than at the repository root; this is a local generated-artifact convention for test and operator inspection, not a public execution contract.
 - `es/admission/executionpackage_test.go` confirms the run-scoped execution-package layout localizes host staging, runtime paths, wrapper assembly, and base runtime mounts.
-- Runtime-profile unit coverage confirms `control-plane-normal-shell/v1` is rejected when unknown/disabled or when network access is absent, and confirms the selected profile injects only non-secret Codex metadata while selecting the configured profile image.
 - `es/app/lifecycle_integration_test.go` confirms status/logs/cancel are projected from Nomad through the narrowed public DTOs, that failed workloads still surface through `200` status responses, that logs return `409` before readiness, and that Nomad unavailability surfaces as `503`.
-- Result integration coverage confirms the Control Plane caller can submit a current-slice static-script workload, wait for terminal status, fetch the retained result bundle while the same staging root remains, receive `404 result_not_found` for terminal runs with no result files, receive `403` as a disallowed caller, and repeat result fetches idempotently.
-- `es/admission/runtimeidentity_test.go` confirms reserved runtime path overlap is rejected while `/execution/mounts/...` remains allowed.
+- Runtime-profile unit coverage confirms that an omitted or empty annotation selects `static-script/default`, and that `:prepare` and `:submit` refuse every other value, the retired `control-plane-normal-shell/v1` included.
+- Result integration coverage confirms an allowed caller can submit a current-slice static-script workload, wait for terminal status, fetch the retained result bundle while the same staging root remains, receive `404 result_not_found` for terminal runs with no result files, receive `403` as a disallowed caller, and repeat result fetches idempotently.
+- `es/admission/runtimeidentity_test.go` confirms that no run is handed an identity, a SPIRE socket or a Vault setting, and that reserved runtime path overlap is rejected while `/execution/mounts/...` remains allowed.
 - `es/app/observability_integration_test.go` confirms inbound request wrapping and outbound dependency-edge logging, including trace propagation across ES -> ARS health checks.
 - `es/app/execution_loop_integration_test.go` confirms the end-to-end implementation path can drive publish -> prepare -> submit -> status/logs summaries without an ES-owned run store.
-- The supported-local proof scripts now build and configure the repo-owned Control Plane normal-shell runtime-profile image with the proof-only Codex shim realization, include the proof Vault CA bundle in the workload-zone Vault runtime-config blob, seed proof-scoped Codex credential material in Vault, run a profile-selected CP-shaped runtime-contract workload, fetch the retained result bundle, and validate the expected proof artifacts. That proof validates the profile image/tooling guarantee, workload-side credential acquisition over verified Vault TLS, proof Codex invocation through `EXEC_CODEX_CLI_PATH`, deterministic workspace mutation, a retained workspace diff that includes tracked changes and proof-created untracked files, and retained-result delivery, but it intentionally does not prove real upstream Codex service behavior.
 
 Operator helper ownership in the current slice:
 
 - `scripts/01_bringup.sh` is the primary stack bring-up and shutdown entrypoint.
 - `scripts/generate_control_plane_dockerfile.sh` is the source-of-truth generator for the default shared service-image Dockerfile projection at `.out/Dockerfile`; bring-up regenerates that file before building, and the generator integration test fails if the tracked projection drifts from fresh output.
 - `.out/` is the repo-local generated-artifact sink in the current slice; `.out/Dockerfile` is the only tracked generated projection there and must not be treated as independent runtime authority, while kept integration harness workspaces (for example `es-submit-*`) are created beneath `.out/`.
-- `scripts/10_health_check.sh` is the unified readiness verifier for service health, runtime-config blob availability including any supplied Vault CA bundle shape, Nomad, Docker, and required enabled runtime-profile images.
-- For enabled runtime-profile images, the same readiness verifier also checks the supported-local Nomad Docker image-cleanup guardrail before claiming submit-ready.
+- `scripts/10_health_check.sh` is the unified readiness verifier for service health, Nomad, and Docker.
 - When it has ES's configuration (`ES_CONFIG`), the same readiness verifier prints, in its "workload grants" section, `workload_egress_unrestricted=true` with the number of workload grant rules that give the egress lane `unrestricted`, or `workload_egress_unrestricted=false`. This reports the temporary compatibility edge of contracts section 5B; it does not change `submit-ready`.
 - `scripts/20_publish.sh`, `scripts/30_prepare.sh`, `scripts/40_submit.sh`, `scripts/50_lifecycle.sh`, and `scripts/60_execute_loop.sh` are operator-facing workflow helpers over the current public AGS and ES APIs; they classify failures into bounded operator categories instead of changing those APIs.
 - `scripts/70_diagnostics.sh` is the bounded diagnostics collector for that same operator slice; category bundles gather only the logs/checks already named by the troubleshooting matrix, and `run_id` bundles use the public ES lifecycle endpoints plus local staging inspection when relevant.
@@ -1149,7 +1095,6 @@ Operator helper ownership in the current slice:
 - the bounded operator failure categories are:
   - caller authorization / credential failure
   - trust / evidence / admission failure
-  - runtime-config reference or blob failure
   - service health / readiness failure
   - substrate failure (Docker / Nomad / runtime availability)
   - execution failure after successful submit
@@ -1170,7 +1115,7 @@ Operator helper ownership in the current slice:
 - Result retrieval is a retained tar.gz bundle path for `/execution/run/result`, not a broad output platform.
 - Outcome-evidence descriptors are additive labels for current response sources, not a broad evidence store or revision model.
 - There is no retry or reschedule machinery in ES.
-- Runtime identity handling is reservation and path protection, not token ownership or endpoint implementation.
+- Runtime identity handling is the reservation of two names and path protection; no run has an identity.
 - Authority handoff reporting is non-secret submit/status read evidence, not a live credential observer.
 - Runtime trust is read from EGS at startup and for each admission, with no cache and no timer. Every read is judged against ES's trust floor, the highest sequence it has seen, which the installation database in `state.dir` keeps across restarts, so neither a running nor a restarted ES accepts older trust (`.docs/system_overview/contracts.md`, section 8, "Trust floor").
 - The private operational handoff path, which has no production caller, confirms its commissioned trust with EGS before a retained first effect and refuses unless the last confirmation is less than 30 seconds old. It does not adopt new trust while running, and ordinary Submit does not confirm.
@@ -1190,7 +1135,7 @@ These are active implementation choices, not automatically permanent design comm
 - No streaming result implementation
 - No result-content interpretation by ES
 - No ES-owned checkpoint or terminal decision persistence
-- No token minting or token population in the ES runtime-identity workspace
+- No token minting or token population by ES
 - No scheduler abstraction above Nomad in the current slice
 
 ## 16. Current implementation pressure points
@@ -1201,7 +1146,7 @@ These are active implementation choices, not automatically permanent design comm
 - Admission logic now treats aggregate evidence as canonical with no remaining legacy fact fallback or side path.
 - The current execution-locator policy still resolves `run_id -> exec-<run_id>`.
 - Latest-allocation selection is simple and coherent only because the slice avoids retries and reschedule.
-- Runtime identity handling and retained-result materialization both depend on reserved `/execution/...` path conventions.
+- Retained-result materialization depends on reserved `/execution/...` path conventions.
 - Submit currently depends on runtime-facing payload discoverability plus evidence-claim cross-checks between artifact identity and payload identity.
 - The implementation is coherent today as a thin composition and handoff layer, but several of its shortcuts are still under redesign pressure rather than being settled structure.
 

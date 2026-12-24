@@ -41,11 +41,6 @@ var pythonMentionsThatRunNothing = map[string][]string{
 	"scripts/72_supported_local_setup.sh": {
 		`"base_image": "python:3.13-alpine",`,
 	},
-	// A field name of the runtime image summary.
-	"scripts/internal/supported_local_proof_projection.py": {
-		`require(set(summary) == {"status", "profile", "python", "git", "shell", "codex_cli",`,
-		`require(isinstance(summary["python"], str) and re.fullmatch(r"Python [0-9.]{3,32}", summary["python"]))`,
-	},
 	// Commands printed for the operator to run on the Mac, in the
 	// Infrastructure Manager checkout. They need PYTHONPATH=src, which -I
 	// would ignore, and run that repository's own code, not these scripts.

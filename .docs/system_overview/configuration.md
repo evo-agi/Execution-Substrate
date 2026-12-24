@@ -29,86 +29,24 @@ All hot-path control-plane listeners now require a verified client certificate a
 
 This repository does not ship ready-to-run service config examples. Operators must provide explicit JSON config files that satisfy the current validators. The signer and verification keys of the templates under `.examples/config` are keys AGS, EGS and ES refuse; each host generates its own (see "Signing keys").
 
-## Workload-Zone Vault Runtime Config
-
-The Workstream E E0 ownership decision is recorded in
-`.docs/system_overview/runtime_config_ownership.md`. Runtime-config semantics
-live in the runtime-config contract surface; the current typed shared schema is
-`internal/contracts/runtimeconfig`.
-
-ARS owns blob storage/read by digest only. ES is the current runtime-config
-consumer and lookup orchestrator during prepare and submit. ES startup config
-currently carries the required reference as compatibility/config residue on a
-reopened ownership seam.
-
-There is no ACS hop in the runtime-config path.
-
-### Required config groups
-
-- none as a standalone service
-- the current required installation point is `ES.runtime_config`
-
-### Required fields
-
-- `runtime_config.workload_zone_vault_config_ref.digest`
-
-### Required external dependencies
-
-- the workload-zone Vault config blob must be stored in ARS under the referenced digest
-
-### Minimal valid configuration
-
-- `runtime_config.workload_zone_vault_config_ref.digest` must contain the digest of the named workload-zone Vault config blob
-- the current workload-zone Vault blob must satisfy `internal/contracts/runtimeconfig.WorkloadZoneVaultConfigBlob`
-- the required typed runtime-config reference must be configured and validated
-  before ES serves governed execution traffic; this is a reference-availability
-  startup guarantee, not a startup blob-fetch guarantee
-- the digest-only ref shape is active as a temporary compatibility edge and
-  bounded current surface, not final runtime-config architecture
-- optional `ca_bundle_pem` remains non-secret TLS trust material for standard
-  TLS/env-based verification, not runtime-config authority or token truth
-- runtime-config does not broker Vault tokens, JWT-SVIDs, secret payloads,
-  leases, Codex credential material, or runtime identity handoff
-
-Minimal reference example:
-
-```json
-{
-  "runtime_config": {
-    "workload_zone_vault_config_ref": {
-      "digest": "sha256:<workload-zone-vault-digest>"
-    }
-  }
-}
-```
-
 ## Runtime Identity Handoff
 
 The Workstream F F0 ownership decision is recorded in
 `.docs/system_overview/runtime_identity_handoff.md`.
 
-Runtime identity handoff is currently ES-selected and platform-delivered. ES
-owns handoff selection, env injection, reserved path layout, mounts, and Nomad
-job construction for the current slice. `EXEC_WORKLOAD_IDENTITY_ENDPOINT` is
-the bounded workload-visible discovery contract; it is not raw SPIRE socket
-exposure, Vault token brokerage, runtime-config authority, or a secret payload.
+No run has a workload identity, and no service has a setting for one. ES
+refuses an `es.json` that still has `runtime_config`, `workload_vault_auth`,
+`execution.spire_workload_api_socket_path` or
+`execution.runtime_identity_tmpfs_size`: the settings of the identity that all
+runs shared before. `sudo scripts/remote_alpha_upgrade_es.sh
+drop-retired-settings` takes them out of a Remote Alpha box's `es.json`. A
+host that runs ES needs no SPIRE.
 
-The runtime supervisor/helper owns the in-task endpoint implementation,
-helper-private SPIRE traversal, readiness-before-workload, and the
-root-to-workload privilege boundary for the current implementation. SPIRE owns
-JWT-SVID issuance. Vault owns token, secret, and lease issuance after
-workload-side login.
-
-Current helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces are
-bounded or compatibility-heavy, not final generalized architecture. F0 does
-not claim full ES/runtime de-root, rootless Nomad client, production
-readiness, production Vault readiness, or generalized remote deployment
-architecture.
-
-Workstream F slice F1, recorded in section 11 of the same document, replaces
-the one shared workload identity with one identity per named workload, picked
-by owner grants in `admission_policy.workload_grants`. It lands with WI-3;
-until then this section describes current behavior.
+Workstream F slice F1, recorded in section 11 of the same document, gives each
+named workload an identity of its own, picked by owner grants in
+`admission_policy.workload_grants`. It lands with WI-3e
+(`.docs/system_overview/named_workload_identities.md`), which brings its
+settings.
 
 ## ARS
 
@@ -185,12 +123,10 @@ until then this section describes current behavior.
 - signer key material must match the public key ES verifies and the signer key ID EGS allows
 - the signer key must be this host's own: AGS refuses at startup a key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" below)
 - the caller allowlist is deployment-configured rather than hard-coded in AGS; section "Callers the repository's configs allow" below lists the callers each repo-owned config, script and runbook puts in it
-- the first repo-owned non-operator caller activation path uses `service/control-plane`; prefer a narrow allowlist such as `["operator/local", "service/control-plane"]` over a broad `service/` prefix
+- no repo-owned config adds a caller other than the operator; prefer a narrow allowlist such as `["operator/local", "service/release-bot"]` over a broad `service/` prefix
 - a named person or agent gets an exact `user/<name>` entry, never a bare `user` prefix; on the Remote Alpha box only `scripts/remote_alpha_user_identity.sh` adds and removes these entries (`.docs/system_overview/remote_supported_host_alpha.md`, section "Remote Alpha User Caller Identities")
 - optional `security.namespace_issuers`: a list of `{"path_prefix": "<namespace>", "issuer_certificate_sha256": "<64 lower-case hex>"}` bindings that tie a caller namespace and one client CA to each other, so that CA vouches for no path outside the namespace and no other CA vouches for a path in it (`contracts.md` section 3A); startup refuses a malformed entry, a `workload` namespace, one CA bound twice, and equal or nested namespaces; on the Remote Alpha box the user identity helper writes `user` bound to the user CA with every `allow` and removes it with `revoke --remove-ca`
-- the current repo-owned activation path for that caller is the direct API example at `.examples/control_plane_static_script/run.sh`
-- the companion example templates for that path are `.examples/config/ags.operator_and_control_plane.json` and `.examples/config/es.operator_and_control_plane.json`
-- the three Submit-enabled `.examples/config/es*.json` templates use a syntactically valid all-zero runtime-config digest only as an inert placeholder; replace it with the actual ARS blob digest, along with the retained-result auth placeholders, before real startup
+- the two Submit-enabled `.examples/config/es*.json` templates carry placeholders for the retained-result auth values; replace them before real startup
 
 AGS no longer exposes a legacy-signing compatibility control. The current publish path is evidence-native only.
 
@@ -368,24 +304,7 @@ example configs and to the scripts' defaults.
     `.examples/config/es.configured_literal_policy_demo.json`, and the
     bring-up configs an operator copies from them;
   - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`
-    writes when `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE` is unset or `0`.
-- `["operator/local", "service/control-plane"]`, the operator and the Control
-  Plane caller:
-  - the Control Plane example configs
-    `.examples/config/ags.operator_and_control_plane.json` and
-    `.examples/config/es.operator_and_control_plane.json`, which
-    `.examples/control_plane_static_script/run.sh` is paired with;
-  - the AGS and ES configs of each supported-local proof that
-    `scripts/73_supported_local_proof.sh` runs: it hands the setup
-    `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1` when that variable is unset or
-    empty, and passes your value on otherwise, so `0` keeps a proof to the
-    operator alone;
-  - the configs that `scripts/72_supported_local_setup.sh setup` writes with
-    `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1`. With `1` the setup also writes
-    the ES workload grants for `service/control-plane`
-    (`.docs/execution_lifecycle/contracts.md` section 5B) and makes that
-    caller's client certificate (Submit Static Script Workload runbook,
-    "Notes").
+    writes.
 - `user/<name>`, one entry more on the Remote Alpha box: step 6 of the Remote
   Alpha User Identity runbook (`scripts/remote_alpha_user_identity.sh allow`)
   adds it to the box's AGS and ES allowlists, and its step 9
@@ -408,7 +327,6 @@ changes only a single-segment `operator` entry, which it turns into
 - `dependencies`
 - optional `admission_policy`
 - `verification`
-- `workload_vault_auth`
 - `state`
 - `nomad` for `:submit`
 - `execution` for `:submit`
@@ -419,16 +337,14 @@ changes only a single-segment `operator` entry, which it turns into
 - `authorization.allowed_spiffe_path_prefixes`
 - `dependencies.artifact_registry.*`
 - `dependencies.execution_governance.*`
-- `runtime_config.workload_zone_vault_config_ref.digest`
 - `verification.trust_model.*`
 - `verification.provenance.*`
 - `verification.derivation_attestation.*`
 - `verification.workload_identity_binding.*`
-- `workload_vault_auth.default_mode`
 - `state.dir`: ES loads a config without it, and does not start without it (see "state" below)
 - `nomad.base_url`, `nomad.server_name`, `nomad.root_ca_file`, `nomad.server_spki_sha256`, `nomad.datacenter`, `nomad.timeout_seconds`, `nomad.token_file` when submit is enabled (see [Nomad HTTPS](#nomad-https))
-- `execution.staging_root_dir`, `execution.results_root_dir`, `execution.base_image`, `execution.runtime_support_binary`, `execution.spire_workload_api_socket_path` and `execution.retained_result_auth.*` when submit is enabled (each is listed for full execution under this section's Minimal valid configuration below); ES refuses to start if any of them is missing
-- `execution.runtime_profiles.control_plane_normal_shell.*` only when the bounded Control Plane normal-shell runtime profile is enabled
+- `execution.staging_root_dir`, `execution.results_root_dir`, `execution.base_image`, `execution.runtime_support_binary` and `execution.retained_result_auth.*` when submit is enabled (each is listed for full execution under this section's Minimal valid configuration below); ES refuses to start if any of them is missing
+- `execution.runtime_profiles.agent.*` only when the agent runtime profile is enabled
 
 ### Required external dependencies
 
@@ -437,8 +353,6 @@ changes only a single-segment `operator` entry, which it turns into
 - Nomad for real execution submit
 - Docker under Nomad for container runtime
 - local filesystem storage for retained result bundles outside the staging root
-- workload-zone Vault config reference installed in ES startup config, with the blob available through ARS
-- the current workload-zone Vault blob must satisfy the `internal/contracts/runtimeconfig.WorkloadZoneVaultConfigBlob` schema
 
 ### Minimal valid configuration
 
@@ -463,10 +377,10 @@ changes only a single-segment `operator` entry, which it turns into
 - `authorization.allowed_spiffe_path_prefixes` must contain the SPIFFE path prefixes allowed to call the ES execution and lifecycle APIs
 - ES validates each allowed SPIFFE path prefix as a relative path prefix with
   at least two non-empty segments, no leading or trailing slash, and no `.`,
-  `..`, or empty segment. Prefixes such as `service/control-plane` and
+  `..`, or empty segment. Prefixes such as `service/release-bot` and
   `operator/local` are accepted; `service`, `operator`, `/`, `.`, `..`,
-  `service//control-plane`, `service/./control-plane`, and
-  `service/../control-plane` are rejected.
+  `service//release-bot`, `service/./release-bot`, and
+  `service/../release-bot` are rejected.
 - Every segment must use only `A-Z`, `a-z`, `0-9`, `.`, `-`, and `_`, the
   SPIFFE ID path characters, so white space, a full
   `spiffe://execution.internal/...` ID, a query, or percent encoding is also
@@ -476,12 +390,8 @@ changes only a single-segment `operator` entry, which it turns into
   `workload/codex-agent`, is rejected: workload identities are never callers
   (`contracts.md` section 3A).
 - ES authorization keeps exact-or-subpath matching after config validation:
-  `service/control-plane` authorizes `service/control-plane` and
-  `service/control-plane/provider`, but not `service/control-plane-evil`.
-- `workload_vault_auth.default_mode` must be `vault_identity_jwt`
-- `workload_vault_auth` no longer carries per-workload selectors in the current slice; ES consumes workload-zone vault runtime fields directly and applies only the configured default auth mode
-- `workload_vault_auth.default_mode` is current ES config residue and bounded
-  current behavior, not a generalized runtime-auth-plan contract
+  `service/release-bot` authorizes `service/release-bot` and
+  `service/release-bot/provider`, but not `service/release-bot-evil`.
 - optional `admission_policy.configured_static_script_literal_deny` is ES
   deployment/admin configuration for one built-in ES admission policy only
   - supported `mode` values are `disabled` and `enforce`
@@ -523,18 +433,22 @@ changes only a single-segment `operator` entry, which it turns into
   no network.
   - A rule's `signer_key_id` must be `verification.provenance.key_id`, the
     only key ES admits artifact evidence from, and its `runtime_profile`
-    must be `static-script/default` or `control-plane-normal-shell/v1`.
+    must be `static-script/default` or `agent/v1`.
+  - Until WI-3f, ES refuses to start when a rule for `agent/v1` grants an
+    egress lane with `reaches_workload_vault=true`. Before WI-4 that is the
+    only kind of lane, so a rule for `agent/v1` grants none.
   - A rule's `caller_principal` must be a caller that
     `authorization.allowed_spiffe_path_prefixes` admits, and both principals
     need at least two path segments. Neither may be a workload identity:
     workload identities are never callers (`contracts.md` section 3A).
   - The registered workload identity names (`workload_identities`) and a
-    rule's `workload_identity` land with WI-3; until then ES refuses both as
+    rule's `workload_identity` land with WI-3e; until then ES refuses both as
     unknown keys.
   - Today's grants, written by the example configurations,
     `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade
     (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the
-    lane `unrestricted` to `static-script` runs on both runtime profiles,
+    lane `unrestricted` to `static-script` runs on `static-script/default`,
+    and none to runs on `agent/v1`,
     for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`,
     where `spiffe://execution.internal/<prefix>` is both the publisher and
     the caller, signed with the provenance key. A prefix whose first segment
@@ -554,15 +468,12 @@ changes only a single-segment `operator` entry, which it turns into
     prints that line in its "workload grants" section. It is a `Temporary
     compatibility edge` that WI-4 removes.
 - `verification.derivation_attestation.*` and `verification.workload_identity_binding.*` remain required because the current ES startup path still constructs those verifier shapes
-- those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning, not CGS policy truth, and not a settlement of Workstream E runtime-config ownership or Workstream F runtime-identity handoff
-- `runtime_config.workload_zone_vault_config_ref.digest` must point at the current workload-zone Vault config blob in ARS
+- those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning, not CGS policy truth, and not a settlement of Workstream F runtime-identity handoff
 - if `nomad` and `execution` are omitted, ES can still support `:prepare` but not `:submit`
 - the caller allowlist is deployment-configured rather than hard-coded in ES; section "Callers the repository's configs allow" above lists the callers each repo-owned config, script and runbook puts in it
-- the first repo-owned non-operator caller activation path uses `service/control-plane`; prefer a narrow allowlist such as `["operator/local", "service/control-plane"]` over a broad `service/` prefix
+- no repo-owned config adds a caller other than the operator; prefer a narrow allowlist such as `["operator/local", "service/release-bot"]` over a broad `service/` prefix
 - a named person or agent gets an exact `user/<name>` entry, never a bare `user` prefix; on the Remote Alpha box only `scripts/remote_alpha_user_identity.sh` adds and removes these entries (`.docs/system_overview/remote_supported_host_alpha.md`, section "Remote Alpha User Caller Identities")
 - optional `security.namespace_issuers`: a list of `{"path_prefix": "<namespace>", "issuer_certificate_sha256": "<64 lower-case hex>"}` bindings that tie a caller namespace and one client CA to each other, so that CA vouches for no path outside the namespace and no other CA vouches for a path in it (`contracts.md` section 3A); startup refuses a malformed entry, a `workload` namespace, one CA bound twice, and equal or nested namespaces; on the Remote Alpha box the user identity helper writes `user` bound to the user CA with every `allow` and removes it with `revoke --remove-ca`
-- the current repo-owned activation path for that caller is the direct API example at `.examples/control_plane_static_script/run.sh`
-- the companion example templates for that path are `.examples/config/ags.operator_and_control_plane.json` and `.examples/config/es.operator_and_control_plane.json`
 - `.examples/config/es.configured_literal_policy_demo.json` is a separate
   non-default full ES config template for the harmless configured-literal
   prepare-denial demo. Its configured literal is a public inert replace-me
@@ -579,14 +490,13 @@ changes only a single-segment `operator` entry, which it turns into
   - `execution.retained_result_auth.store_id`, `key_id`, and `key_file`
   - `execution.base_image`
   - `execution.runtime_support_binary`
-  - `execution.spire_workload_api_socket_path`
-  - optionally `execution.runtime_identity_tmpfs_size`
-- to enable the bounded Control Plane normal-shell runtime profile, include:
-  - `execution.runtime_profiles.control_plane_normal_shell.enabled=true`
-  - `execution.runtime_profiles.control_plane_normal_shell.image`
-  - `execution.runtime_profiles.control_plane_normal_shell.codex_cli_path`
-  - `execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_path`
-  - `execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_field`
+- to enable the agent runtime profile, include:
+  - `execution.runtime_profiles.agent.enabled=true`
+  - `execution.runtime_profiles.agent.image`
+  - `execution.runtime_profiles.agent.max_timeout_seconds`
+  - `execution.runtime_profiles.agent.max_cpu`
+  - `execution.runtime_profiles.agent.max_memory_mb`
+  - `execution.runtime_profiles.agent.max_processes`
 - `execution.staging_root_dir` is a writable host-local staging root
   - the current slice-0 operator path requires that host path to be mounted into the ES container at the exact same absolute path with no translation
   - that same-path requirement is a current deployment constraint of the bounded Nomad/Docker slice, not a client-facing governed-execution contract
@@ -663,10 +573,10 @@ they were not passed or waived.
   - `store_id` and `key_id` are stable non-secret 1–32 byte ASCII identifiers matching `[a-z][a-z0-9_-]{0,31}`
   - `key_file` is a clean absolute path with a non-root parent directory, outside the staging/results roots, to an externally provisioned regular file containing exactly 32 raw HMAC-SHA-256 key bytes; `/key` and `/` are outside the supported placement contract; ES itself has no default, generator, fallback, reuse of an existing service key, or automatic rotation for it. On the Remote Alpha box, the `provision-key` command of the ES upgrade script (`scripts/internal/remote_alpha_upgrade_es.py`) writes such a file from 32 random bytes, or accepts an existing one when it is a regular file with one link, owned by ES's user, with mode `0400` or `0600` and exactly 32 bytes, in a parent directory that is no symbolic link, is owned by ES's user or root and is not writable by group or others; it does not check that the file is outside the staging and results roots, which ES checks when it starts. The box's first ES upgrade made its key that way, and each later upgrade only checks that the key is still there. Elsewhere the operator provisions it
   - exclusion compares the key path with the effective `Clean(TrimSpace(root))` staging/results roots; no-follow key lookup preserves every component of the canonical configured key path, including a space in a parent component
-  - supported-local setup requires the two stable non-secret identifiers and the key-file reference through trusted operator inputs `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID`, `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID`, and `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE`; the proof wrapper forwards these as guest-local metadata and never transfers a Mac key file
-  - the key reference must be lexically outside the setup proof workspace and, through the wrapper, outside guest proof/bootstrap/repository and `/tmp/es-proof-*` cleanup scopes; this lexical check does not prove physical alias isolation or safety against a same-UID process
-  - supported-local owned proof, bootstrap, repository, host collection and cleanup path scopes must be clean, single-leading-slash absolute non-root spellings; root, equality, and either ancestor/descendant overlap with the key reference fail closed before wrapper mutation or finalizer registration, while distinct sibling components remain distinct
-  - the setup script dispatches a requested action once when run as a file or through the wrapper's `bash -s -- setup` stdin transport with explicit `EXECUTION_SUBSTRATE_REPO_ROOT`; sourcing it exposes production functions without dispatching setup
+  - supported-local setup requires the two stable non-secret identifiers and the key-file reference through trusted operator inputs `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID`, `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID`, and `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE`, which name a key on the host that runs ES
+  - the key reference must be lexically outside the setup proof workspace; this lexical check does not prove physical alias isolation or safety against a same-UID process
+  - the supported-local proof workspace path must be a clean, single-leading-slash absolute non-root spelling; root, equality, and either ancestor/descendant overlap with the key reference fail closed before setup writes anything, while distinct sibling components remain distinct
+  - the setup script dispatches a requested action once when run as a file or through a `bash -s -- setup` stdin transport with explicit `EXECUTION_SUBSTRATE_REPO_ROOT`; sourcing it exposes production functions without dispatching setup
   - ES loads and privately owns the key once at configured-Submit service initialization. `BRINGUP_PROFILE=prepare-only` changes bring-up/readiness sequencing, not `Config.SubmitConfigured()`; this canonical setup retains Submit configuration, so key loading and execution-root capability qualification still run before ES listens. Only genuinely Submit-disabled service configuration avoids those startup prerequisites
   - the file and its parent are opened without symlink traversal and checked for owner/access/identity and stable 32-byte content; failure stops configured Submit without repair or key-path/value diagnostics
   - trusted operator inputs and generated ES configuration may carry only the identifiers and key-file reference; raw key bytes are forbidden from environment variables, argv, logs, generated proof assets, manifests and archives. Neither key bytes nor the key path enters workload environment, execution plan, captured material, Nomad, runtime mount, authority handoff or public diagnostic
@@ -685,69 +595,40 @@ they were not passed or waived.
   by behavior; failure stops startup without fallback
 - a Submit-disabled service does not create run staging; a prepare-only bring-up profile does not itself disable Submit in the generated ES configuration
 
-- the runtime identity contract no longer requires ES-local identity plumbing configuration
-- ES currently backs the injected runtime identity endpoint with a memory-backed tmpfs workspace under a run-scoped subtree rooted at `/run/es-runtime-identity/`
-  - this backing workspace is not persisted to host staging
-  - `execution.runtime_identity_tmpfs_size` controls that ES-owned backing workspace and defaults to `1048576` bytes (`1 MiB`); it must not exceed `8388608` bytes (`8 MiB`)
-- slice `1A` and `1B` additionally require:
-  - `execution.runtime_support_binary`: absolute path to the platform-owned runtime supervisor/helper binary staged into the workload task
-  - `execution.spire_workload_api_socket_path`: absolute path to the local SPIRE Workload API Unix socket source that ES records and later bind-mounts into the helper-private runtime path
-  - the runtime-support source must be a stable, no-follow, single-link regular
-    file of at most 32 MiB at startup validation and submit capture
-  - normalized workload-zone Vault CA and selected system CA inputs are each
-    limited to 256 KiB; the combined workload TLS bundle is limited to 524,289
-    bytes. These are explicit compatibility/security bounds and add no config
-    fields.
-- the bounded `control-plane-normal-shell/v1` profile additionally requires:
-  - `execution.runtime_profiles.control_plane_normal_shell.image`: the Docker image ES selects for opt-in requests instead of `execution.base_image`
-  - `execution.runtime_profiles.control_plane_normal_shell.codex_cli_path`: an absolute container path where the profile image provides Codex CLI
-  - `execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_path`: the workload-zone Vault API path containing Codex credential material
-  - `execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_field`: the field inside that Vault response data object the workload should read
-  - `network_access=true` on the published workload, because Codex and workload-side Vault login need network reachability in this profile
-  - the configured profile image must be present in the Docker daemon used by Nomad before the repo-owned full-profile readiness helper claims `submit-ready`; the supported-local setup helper builds this repo-owned image before proof execution
-  - ES injects only non-secret metadata for the secret path/field and does not read or broker the credential
+- `execution.runtime_support_binary`: absolute path to the platform-owned
+  runtime supervisor/helper binary staged into the workload task. It must be a
+  stable, no-follow, single-link regular file of at most 32 MiB at startup
+  validation and submit capture. ES starts it as the supervisor of every run;
+  no run starts its helper.
+- the agent runtime profile `agent/v1` runs, until WI-4, without a network; `.docs/execution_lifecycle/contracts.md`, section 6 (agent runtime profile), is its contract. When `execution.runtime_profiles.agent.enabled` is true, ES startup requires:
+  - `execution.runtime_profiles.agent.image`: the image, written `<name>@sha256:<64 lowercase hex digits>` without a tag; `docker image inspect --format '{{index .RepoDigests 0}}' <image>` prints this form for an image that was pulled from a registry
+  - `execution.runtime_profiles.agent.max_timeout_seconds`: the longest time a run may ask for and the time a run gets that asks for none, 1 to 86,400 seconds
+  - `execution.runtime_profiles.agent.max_cpu`: the most CPU a run may ask for, in Nomad's MHz, and what a run gets that asks for none; 100 to 2,147,483,647
+  - `execution.runtime_profiles.agent.max_memory_mb`: the same for memory, in MiB; 64 to 2,147,483,647
+  - `execution.runtime_profiles.agent.max_processes`: the most processes and threads one run may have at a time, 32 to 32,768; every run gets this limit
+  - the image must be present in the Docker daemon used by Nomad before `scripts/10_health_check.sh` reports `submit-ready`, and Nomad must keep it (`gc { image = false }`)
+  - Nomad must be 2.1.1 or later: Nomad never starts an agent run on an older client, so the run stays `submitted`
+- `execution.runtime_profiles.control_plane_normal_shell`, which configured the retired `control-plane-normal-shell/v1` profile, is no longer a key ES knows: ES refuses to start with an `es.json` that still has it. `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes it out of a Remote Alpha box's `es.json`, with the workload grants for that profile, and adds nothing.
 - for the containerized operator bring-up path:
   - the default generated control-plane image now bundles `/usr/local/bin/es-runtime-support`
-  - the long-lived ES process keeps `execution.spire_workload_api_socket_path` as a submit/runtime input, may validate only its config shape at startup, and does not need direct raw-socket traversal or `stat(2)` authority there
-  - operator bring-up and submit-readiness must still validate that the configured host SPIRE socket path exists as a local Unix socket before claiming submit-ready; the retired Remote Alpha service-user route makes no apply-ready claim
-  - runtime-helper failure to validate or reach that helper-private raw SPIRE path remains explicit and fail closed; the workload must not receive raw SPIRE socket access
-  - that host socket path is current ES deployment input, not workload-visible contract; future infra-managed attachment can replace the bind form if it preserves the helper-private raw SPIRE boundary
-- for fresh Linux workload-zone VMs, `scripts/70_linux_setup.sh` now installs Docker, Nomad, Vault, and Go, writes the current single-node `/etc/nomad.d/nomad.hcl` with bind mounts enabled and Nomad Docker image cleanup disabled for local runtime-profile durability, and then tries to qualify the root-managed `nomad.service` baseline
+- for fresh Linux workload-zone VMs, `scripts/70_linux_setup.sh` now installs Docker, Nomad, and Go, writes the current single-node `/etc/nomad.d/nomad.hcl` with bind mounts enabled and Nomad Docker image cleanup disabled, and then tries to qualify the root-managed `nomad.service` baseline
   - that helper does not silently claim success if the host still needs manual root investigation, cannot start `nomad.service`, reports `DevMode=true`, or still leaves `cpu.totalcompute=0`
   - if the helper had to add the current operator user to the `docker` group, the user must log out and back in before treating the VM as qualified for repo scripts
   - a nonzero exit from that helper means the VM is not yet a supported substrate baseline for this slice
   - if that helper reaches a root-managed non-`-dev` Nomad service but the ready node still reports `cpu.totalcompute=0`, qualify the host by behavior rather than by platform label: inspect whether the guest actually exposes CPU-frequency data through `cpufreq` sysfs, `/proc/cpuinfo` `cpu MHz`, or SMBIOS processor `Current Speed`
   - on the Apple Silicon Mac that was the supported local reference host until 2026-12-18 ([host qualification](supported_linux_host_qualification.md) section 5), Lima `qemu` + Ubuntu 24.04 arm64 qualified under the real `nomad.service` path without override, while the investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles exposed no usable natural-compute inputs there; `dmidecode` and `cpufrequtils` only confirmed that gap and did not make those profiles supported
-- slice `1A` and `1B` intentionally narrow workload compatibility:
-  - the helper runs as `0:0`
+- ES intentionally narrows workload compatibility:
+  - the supervisor runs as `0:0`
   - the workload runs as fixed UID:GID `10000:10000`
   - the workload gets no supplemental groups and no privilege-escalation path
   - root workloads and arbitrary image-user execution are out of scope for this slice
-- workloads should rely on `EXEC_WORKLOAD_IDENTITY_ENDPOINT` for endpoint discovery rather than on any fixed socket path
-- `EXEC_WORKLOAD_IDENTITY_ENDPOINT` remains bounded workload-visible
-  discovery only. It is not raw SPIRE socket exposure, Vault token brokerage,
-  runtime-config authority, or a secret payload.
 - ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases,
   Codex credential material, or credential payloads.
-- runtime-config refs, `authority_handoff.runtime_config_refs`, ARS blob
-  storage/read mechanics, digest-only runtime-config refs, and
-  `workload_vault_auth.default_mode` remain Workstream E surfaces or config
-  residue; they are not runtime-identity or credential authority.
 - ES `/health` does not include Nomad readiness in the current slice; Nomad availability is verified separately during bring-up and submit/lifecycle checks
 - The primary bring-up/check path distinguishes:
   - service health: ARS, EGS, AGS, and ES public health surfaces
-  - prepare-ready: service health plus successful workload-zone Vault runtime-config blob verification through ARS, including structural validation of any supplied Vault CA bundle
-  - submit-ready: prepare-ready plus ES submit config present (including a `nomad.token_file` that is a regular 0400/0600 file), Nomad presenting the pinned certificate over TLS 1.3 with at least 14 days of validity left, Docker available, required enabled runtime-profile images present, Nomad leader present, Nomad enforcing ACLs with no anonymous policy (read with the observer token named by `NOMAD_TOKEN_FILE`), and at least one ready Nomad client node that exposes positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
-
-Minimal vault-auth example:
-
-```json
-{
-  "workload_vault_auth": {
-    "default_mode": "vault_identity_jwt"
-  }
-}
-```
+  - prepare-ready: service health, since `:prepare` needs nothing that service health does not cover
+  - submit-ready: prepare-ready plus ES submit config present (including a `nomad.token_file` that is a regular 0400/0600 file), Nomad presenting the pinned certificate over TLS 1.3 with at least 14 days of validity left, Docker available, Nomad leader present, Nomad enforcing ACLs with no anonymous policy (read with the observer token named by `NOMAD_TOKEN_FILE`), and at least one ready Nomad client node that exposes positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
 
 ### state
 
@@ -916,7 +797,7 @@ section "Remote ES Upgrade And Nomad HTTPS".
   - they are not EGS trust truth
   - they are not Control Plane review/approval/checkpoint/finalization policy truth
   - they are not Infrastructure Manager readiness/profile/support-bundle authority truth
-  - D1d does not move `id.conf` into Workstream E runtime-config ownership or Workstream F runtime-identity handoff
+  - D1d does not move `id.conf` into Workstream F runtime-identity handoff
 - the current `id.conf` grammar uses explicit `subject` records with:
   - `type`
   - `principal`
@@ -937,7 +818,7 @@ The current host-qualification boundary for the supported Linux environment is d
 - Docker driver available, and the only driver the client enables: `client.options["driver.allowlist"] = "docker"` (every ES task runs through its runtime helper on the Docker driver)
 - an explicit `plugin "docker"` block that refuses privileged containers (`allow_privileged = false`) and allows only the capabilities ES's runtime helper uses to prepare a run and drop to the workload user: `allow_caps = ["chown", "dac_override", "fowner", "kill", "setgid", "setuid", "setpcap"]` (each one is needed: removing any one fails the real Nomad and Docker submit tests)
 - bind mounts enabled in that block through `volumes { enabled = true }`
-- when enabled local runtime-profile images are part of the supported-local proof/runtime surface, Nomad Docker image garbage collection disabled in that block through `gc { image = false }` so Nomad does not remove the configured local profile image after a stopped allocation (the supported config no longer writes the older `client.options` keys `docker.cleanup.image` and `docker.volumes.enabled`, and readiness reads the plugin block instead, which Nomad 2.1 reports as an object and Nomad 2.0 as a list holding one object; both are accepted)
+- Nomad Docker image garbage collection disabled in that block through `gc { image = false }`, so Nomad does not remove a local image after a stopped allocation (the supported config no longer writes the older `client.options` keys `docker.cleanup.image` and `docker.volumes.enabled`; readiness does not check this setting)
 - Nomad's configuration directory and its data directory (Raft state and keyring) owned by root (`/etc/nomad.d` 0755 with `nomad.hcl` root:root 0640, data directory 0700), because Nomad runs as root. HashiCorp's package gives `/etc/nomad.d` and everything in it to the `nomad` account, and the data directory (not what is in it) as well, on every install or upgrade, so the setup takes the folders back first (owner, mode, and no ACL: an account that owns a folder may set one, and a default ACL there would decide the mode of each file root then creates in it, whatever the umask). It then takes back each other file Nomad's unit reads as root, `nomad.env` (its `EnvironmentFile`) and every other `*.hcl` and `*.json` Nomad loads from the folder: each is copied, contents kept, into a new root-owned file with no write for group or others and no ACL, renamed over the old one, and reported, so that the operator can check what it sets (a name that is not plain printable ASCII is shown quoted and escaped, so that it cannot forge a line of the report); a link or other entry there that is not a regular file or a folder stops the setup. And it follows no link it finds at a name it writes there: it writes `nomad.hcl` as a new file (root:root 0640) and renames it into place, so a link at `nomad.hcl` is replaced and a handle kept open on the old file no longer reaches the config; it reads and backs up the old `nomad.hcl` only when it is a regular file, and copies the backup onto its own name, replacing a link there (a folder there stops the setup before it records a restart or writes `nomad.hcl`, and says to remove it and rerun); it replaces a link at the `tls` folder with a folder, and the certificate files replace links at their names. A later install or upgrade of the package gives the folders and files to the `nomad` account again, until the setup runs again
 - readiness (`scripts/10_health_check.sh`, bring-up and supported-local setup) refuses a Nomad whose agent does not report the Docker-only allowlist, `allow_privileged = false` and capabilities within the list above (`nomad: drivers=docker docker_privileged=refused docker_caps=...`)
 - explicit local data directory for repeatable manual bring-up
@@ -1050,9 +931,7 @@ bypass ES admission. ES therefore submits only to a Nomad that enforces them.
   mode 0400 or 0600, in a directory owned by ES's user or root that is not
   group- or world-writable, holding one canonical lower-case Nomad token with
   an optional trailing newline. The file must lie outside ES's staging and
-  results roots and outside the directory of
-  `execution.spire_workload_api_socket_path` (workloads mount those), and must
-  differ from the retained-result key file. No error names the path or the
+  results roots and must differ from the retained-result key file. No error names the path or the
   token. ES sends the token only in the `X-Nomad-Token` header, uses no proxy
   for Nomad and follows no redirect from it. A test fails the build if any
   Go code names a Nomad API path outside the request builder that sets the
@@ -1144,8 +1023,8 @@ bypass ES admission. ES therefore submits only to a Nomad that enforces them.
   `nomad.token_file` and Nomad's HTTPS identity (server name, CA file and the
   observed pin) into `es.json`, and exports `NOMAD_TOKEN_FILE` and
   `NOMAD_CACERT` in `env.sh`. The directory is
-  `SUPPORTED_LOCAL_NOMAD_ACL_DIR`, which must lie outside the proof, staging,
-  results and SPIRE socket directories. `SUPPORTED_LOCAL_NOMAD_PORT` (default
+  `SUPPORTED_LOCAL_NOMAD_ACL_DIR`, which must lie outside the proof, staging
+  and results directories. `SUPPORTED_LOCAL_NOMAD_PORT` (default
   4646) names the loopback port of the host's Nomad.
 
 Known limits of this lock:
@@ -1177,8 +1056,6 @@ Known limits of this lock:
 - daemon running
 - bind mounts enabled for Nomad Docker tasks
 - ES execution base image available or pullable
-- when `control-plane-normal-shell/v1` is enabled, the configured profile image must already be present in the Docker daemon used by Nomad before repo-owned readiness claims submit readiness
-- when that configured profile image is local-only, repo-owned submit-readiness also requires the supported-local Nomad Docker image-cleanup guardrail above; otherwise a green image-present check can drift after Nomad observes terminal allocations
 
 ## Practical Minimal Stack
 
@@ -1195,20 +1072,18 @@ CGS remains implemented but is not required for the current ES admission or exec
 
 For local operator bring-up against this practical minimum:
 
-- the supported-local setup and proof scripts below ran on the Mac VM, which is no longer an ES host, and no host is qualified to run them now ([host qualification](supported_linux_host_qualification.md) section 5)
-- `scripts/72_supported_local_setup.sh setup` is the guest-side repo-owned proof-environment helper; it writes the current Dockerfile/TLS/config/blob assets, installs the `es-runtime-support` binary path used by ES submit config, builds the repo-owned Control Plane normal-shell runtime-profile image, boots a proof-scoped real SPIRE server/agent path and real Workload API socket, derives proof-only Vault JWT validation material from the SPIRE bundle, starts and configures the proof-scoped real Vault dev/test target, explicitly ensures the proof JWT auth mount plus the proof-owned KV v2 secret mount needed by the bounded credential-flow and Codex credential-material proofs, writes `managed-secrets.conf`, writes `env.sh`, and replaces the earlier out-of-repo `/tmp` harnesses
-- `scripts/73_supported_local_proof.sh run` is the host-side supported-local proof wrapper for the Mac VM; it records proof workspaces under `.out/es-proof-<id>/`, packages the bounded runtime-identity Vault-login workload and the Control Plane normal-shell runtime-contract workload, stages a fresh snapshot of the current host worktree into guest bootstrap scratch, cleans stale proof-owned guest `/tmp/es-proof-*` scratch from earlier wrapper runs, runs the supported-host qualification path, runs the higher-value useful credential-flow proof, runs the bounded Control Plane normal-shell runtime-profile proof, fetches and validates the retained result bundle, and copies the resulting guest evidence back into that canonical workspace
-- the wrapper uses guest `/tmp/es-proof-<id>` plus `/tmp/es-proof-<id>.bootstrap` internally because the Lima-mounted repo tree is read-only inside the `qemu` guest; those guest paths are proof-owned transient implementation detail, not the canonical proof workspace, and successful current-run guest scratch is removed after host evidence has been preserved
+- the supported-local setup script below ran on the Mac VM, which is no longer an ES host, and no host is qualified to run it now ([host qualification](supported_linux_host_qualification.md) section 5)
+- `scripts/72_supported_local_setup.sh setup` is the guest-side repo-owned proof-environment helper; it writes the current Dockerfile/TLS/config assets, installs the `es-runtime-support` binary path used by ES submit config, writes `env.sh`, and replaces the earlier out-of-repo `/tmp` harnesses
 - use `BRINGUP_PROFILE=prepare-only scripts/01_bringup.sh up`, then `BRINGUP_PROFILE=full scripts/01_bringup.sh check`, as the clean supported-host proof path when Nomad is already running as a pre-managed non-dev service at `NOMAD_ADDR`
 - use `BRINGUP_PROFILE=full scripts/01_bringup.sh up` when you intentionally want the repo to manage a local Nomad process as bounded bootstrap/troubleshooting scaffolding
 - for `BRINGUP_PROFILE=full`, the current script-managed Nomad startup path remains bounded fallback/troubleshooting even when submit-ready passes; the supported-environment path for this slice is a pre-managed non-dev Nomad client/server already running at `NOMAD_ADDR`
-- use `scripts/01_bringup.sh check` or `VERIFY_RUNTIME_CONFIG=1 scripts/10_health_check.sh` to re-run readiness checks
+- use `scripts/01_bringup.sh check` or `scripts/10_health_check.sh` to re-run readiness checks
 - use `BRINGUP_PROFILE=prepare-only` only when you intentionally want ARS + EGS + AGS + ES preflight without Nomad submit
 - the current slice-0 bootstrap path targets one Linux host/VM and fails fast unless Docker host networking can actually reach host loopback from a container
 - that bounded path has now been functionally proved on Linux through the real ES -> Nomad -> Docker flow, also on the Mac VM (Lima `qemu` + Ubuntu 24.04 arm64 with pre-managed non-dev Nomad and positive natural `cpu.totalcompute`), the supported local reference host until 2026-12-18
 - `scripts/01_bringup.sh up` regenerates `.out/Dockerfile` through `scripts/generate_control_plane_dockerfile.sh`, then rebuilds the shared service image used by the current bring-up path (currently bundling `ars`, `ags`, `egs`, `es`, `es-runtime-support`, and `cgs`) and records the ES same-path staging proof at `${BRINGUP_DIR}/staging-invariant.json`
 - `CONTROL_PLANE_DOCKERFILE` remains an explicit operator override, but the default bring-up Dockerfile authority is `scripts/generate_control_plane_dockerfile.sh`; `.out/Dockerfile` is its checked-in generated projection and build input
-- `.out/` is the current repo-local generated-artifact area: `.out/Dockerfile` remains the tracked control-plane image projection, kept integration harness workspaces such as `es-submit-*` are created under `.out/`, and the supported-local proof workspaces that `scripts/73_supported_local_proof.sh` writes live under `.out/es-proof-<id>/`; those host proof workspaces are preserved evidence, not transient scratch
+- `.out/` is the current repo-local generated-artifact area: `.out/Dockerfile` remains the tracked control-plane image projection, and kept integration harness workspaces such as `es-submit-*` are created under `.out/`
 - top-level `scripts/*.sh` remain the operator-facing entrypoints and manual fallback commands; `scripts/internal/*.sh` is the sourced-only helper layer behind those entrypoints
 - Docker host networking in that path is temporary slice-0 compatibility scaffolding, not the final control-plane network model
 - the AGS and ES operator-facing helpers call as the caller identity whose SPIFFE client cert/key `CALLER_CERT` and `CALLER_KEY` name (the operator identity on the repo-owned path, or a user caller's own):
@@ -1223,32 +1098,25 @@ The current unified health check verifies:
 - those health checks succeeded with a real client certificate at the TLS boundary
 - Nomad has a leader and at least one ready node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network when `BRINGUP_PROFILE=full`
 - `docker info` succeeds when `BRINGUP_PROFILE=full`
-- any enabled `control-plane-normal-shell/v1` runtime-profile image is present according to `docker image inspect` in the Docker daemon used by Nomad when `BRINGUP_PROFILE=full`
-- when an enabled runtime-profile image is present, the Nomad Docker plugin reports `gc.image = false`, so Nomad will not remove that local image after stopped tasks as part of the supported-local runtime surface
-- Nomad enables only the Docker driver and its Docker plugin refuses privileged containers and allows only ES's runtime-helper capabilities
-- ES submit config still includes `execution.runtime_support_binary` and `execution.spire_workload_api_socket_path`, and the configured SPIRE socket path is present as a local Unix socket, when `BRINGUP_PROFILE=full`
-- the workload-zone Vault blob referenced by `ES.runtime_config.workload_zone_vault_config_ref.digest` is readable through ARS and structurally valid before first execution
-- if that blob supplies `vault_config.ca_bundle_pem`, the readiness check validates that it contains PEM certificate material; submit then stages it for workloads as `VAULT_CACERT` and as part of the runtime `SSL_CERT_FILE` bundle
+- Nomad enables only the Docker driver and its Docker plugin refuses privileged containers and allows only the capabilities ES's runtime supervisor needs
+- ES submit config includes `execution.runtime_support_binary` when `BRINGUP_PROFILE=full`
 - the operator path now also surfaces Nomad bring-up mode and the current environment-support classification so a green submit-ready result cannot be misread as the same support claim in pre-managed-supported and managed-local/override fallback modes
 - the operator path also rejects Nomad `-dev` mode as unsupported rather than letting it appear as a supported pre-managed environment
 
 Current limitation:
 
 - `submit-ready` is now honest about zero-compute or Docker-unhealthy Nomad nodes, but it still does not prove every workload/resource shape can place successfully; later memory, device, or placement-constraint failures remain possible
-- the local runtime-profile image durability guardrail only prevents Nomad's Docker driver from removing images after stopped tasks; manual Docker pruning, daemon reset, or an operator-deleted image still invalidates submit-readiness and must be refreshed before the next run
 - a host that needs `NOMAD_CLIENT_CPU_TOTAL_COMPUTE` remains only a bounded fallback environment for slice-0 proof, not evidence that the substrate is naturally self-honest there
 - the script-managed local Nomad path also remains bounded fallback even when it is schedulable; the supported-environment story for this slice is a pre-managed non-dev Nomad service with natural schedulability
 - a pre-managed Nomad `-dev` agent is unsupported even if it reports positive `cpu.totalcompute`
 - a host profile that still reports `cpu.totalcompute=0` under the root-managed non-`-dev` service and also exposes no usable CPU-frequency data through `cpufreq` sysfs, `/proc/cpuinfo`, or SMBIOS `Current Speed` should currently be treated as unsupported for the slice-0 supported-environment claim rather than as a script/service-mode mistake
 - on the Apple Silicon Mac, the investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles were in that unsupported bucket because natural `cpu.totalcompute` stayed `0`
 
-Readiness still does **not** prove useful downstream credential use by itself. The workload-identity boundary now exists, and the bounded workload-vault login plus secret-read proof sits directly on top of the supported-local qualification path as its higher-value proof; that path ran on the Mac VM, which is no longer an ES host.
+Readiness does **not** prove that a workload can use a credential: no run has a workload identity, and ES hands it none.
 
-Slice `1A` and `1B` now prove platform-owned runtime identity delivery for platform-controlled non-root workloads. In this first workload-identity slice, the platform launches the runtime identity helper as `0:0` and launches the workload as fixed UID:GID `10000:10000` with no supplemental groups and no privilege-escalation path. Root workloads, arbitrary image-user execution, and any mode that gives the workload direct access to raw SPIRE channels are out of scope for this slice. This is a bounded runtime compatibility constraint required to preserve platform-owned identity delivery; it is not a reduction of the workload-identity claim.
+The runtime supervisor starts as `0:0` and launches the workload as fixed UID:GID `10000:10000` with no supplemental groups and no privilege-escalation path. Root workloads and arbitrary image-user execution are out of scope for this slice.
 
-On the current Remote Supported-Host Alpha helper proof slice, that `0:0` helper start identity also explains the current persistent SPIRE workload registration shape: the helper proof uses `unix:uid:0` plus `unix:gid:0` for `spiffe://execution.internal/workload` so the installed helper can fetch locally through `/run/spire/sockets/agent.sock` without widening the workload-facing contract. That selector set is broad across root-owned processes and must be treated as Alpha-only proof scope, not product posture. Product hardening must narrow or replace that registration before a broader remote runtime identity claim is accepted, while preserving the current helper-private raw SPIRE boundary and the fixed workload UID:GID `10000:10000` non-exposure rule. Workstream F slice F1 is that replacement (`.docs/system_overview/runtime_identity_handoff.md`, section 11): one entry per named workload with the selectors `docker:label:execution-substrate.workload-identity:<name>` and `unix:uid:0`, and no entry that matches every root process. It lands with WI-3.
-
-Useful credential flow is now also proved on top of that slice: one workload uses `EXEC_WORKLOAD_IDENTITY_ENDPOINT` to fetch a bounded real SPIRE-backed JWT-SVID for `workload_vault`, performs `auth/jwt/login` itself against a proof-scoped real Vault dev/test target using the proof Vault CA bundle carried through the workload-zone runtime config, and reads one secret without reintroducing workload-authored identity bridging or platform-owned Vault token brokerage.
+A Remote Supported-Host Alpha box still has the SPIRE entry of the identity all runs shared, `spiffe://execution.internal/workload` with the selectors `unix:uid:0` plus `unix:gid:0`, and scripts for that box still check it. That selector set is broad across root-owned processes. No run uses the entry anymore, and it must be deleted before a run gets an identity again. Workstream F slice F1 replaces it (`.docs/system_overview/runtime_identity_handoff.md`, section 11): one entry per named workload with the selectors `docker:label:execution-substrate.workload-identity:<name>` and `unix:uid:0`, and no entry that matches every root process.
 
 For the current Remote Supported-Host Alpha service hardening tranche, scoped
 honestly as `AGS sealed + ARS de-root + EGS de-root`:
@@ -2161,12 +2029,11 @@ or to a caller-selected artifact path such as
 mutate services, change ownership, restart services, archive files, or delete
 anything. It must classify the current Nomad server/client posture, the
 accepted MVP Nomad-client root dependency, the current Nomad task
-`User: "0:0"` edge, the root-start runtime helper/supervisor posture, the
-helper-private raw SPIRE traversal boundary, the broad root selector posture,
-the workload-visible `EXEC_WORKLOAD_IDENTITY_ENDPOINT` contract, Vault service
-account posture, Vault root/unseal/client-token leakage checks, the
-workload-zone handoff posture, the no-ES-Vault-token-brokerage rule, and the
-non-authority status of support/evidence artifacts. It may also emit
+`User: "0:0"` edge, the root-start runtime supervisor posture, whether runs
+have a workload identity (none has), the broad root selector posture, whether
+SPIRE is switched off, Vault service account posture, Vault
+root/unseal/client-token leakage checks, the no-ES-Vault-token-brokerage rule,
+and the non-authority status of support/evidence artifacts. It may also emit
 non-secret host/runtime/CVE inventory evidence, including kernel, OS release,
 package versions, service users, Docker/Nomad runtime chain observations,
 Docker storage-driver observation status, FUSE/fuse-overlayfs/rootless
@@ -2203,65 +2070,7 @@ they are not service health, submit readiness, runtime-profile readiness,
 governed execution proof, full ES/runtime de-root, rootless Nomad client proof,
 support-bundle authority, or CVE patch authority.
 
-For the separate Remote Supported-Host Alpha host-local normal-shell runtime
-image slice, the active repo-derived values remain:
-
-- image ref `execution-substrate/control-plane-normal-shell:supported-local`
-- repo-owned build recipe `scripts/remote_alpha_build_normal_shell_runtime_image.sh`
-- configured Codex CLI path `/usr/local/bin/codex`
-- no-real-credential realization `proof`
-
-The exact repo-owned build recipe for that slice is
-`sudo scripts/remote_alpha_build_normal_shell_runtime_image.sh`. It pins the
-current repo-owned recipe and invokes
-`scripts/build_control_plane_normal_shell_image.sh` with:
-
-- `CONTROL_PLANE_NORMAL_SHELL_IMAGE=execution-substrate/control-plane-normal-shell:supported-local`
-- repo-owned Dockerfile `es/runtimeprofiles/control_plane_normal_shell/Dockerfile`
-  resolved under the current repo root
-- `CONTROL_PLANE_NORMAL_SHELL_CODEX_CLI_PATH=/usr/local/bin/codex`
-- `CONTROL_PLANE_NORMAL_SHELL_CODEX_REALIZATION=proof`
-
-Conflicting caller overrides for those recipe-defining variables are outside
-this slice. The wrapper must fail fast instead of silently honoring a different
-image ref, Dockerfile, Codex CLI path, or Codex realization.
-
-The repo-owned host-local check path for that slice is
-`scripts/remote_alpha_normal_shell_runtime_image_check.sh`. It must be run as
-root, typically through `sudo`, because the current M75q posture intentionally
-keeps `ds` out of the Docker group while the check still needs Docker image and
-bounded container-smoke access. It writes the bounded host-local summary
-`execution-substrate.remote-alpha.normal-shell-runtime-image-summary.v1` to
-`/var/tmp/execution-substrate-remote-alpha/normal-shell-runtime-image-summary.json`.
-That check records only bounded non-secret recipe, image, service, and bounded
-container-smoke metadata; it does not build or rebuild the image by default,
-does not install or start ES, AGS, ARS, or EGS, and does not change ES public
-contracts. Its output is not ES `/health`, not runtime-profile readiness, not
-submit readiness, not producer-contract compatibility, and not retained-result
-proof. The required non-claim vocabulary for that summary is
-`readiness_not_claimed.runtime_profile_ready`,
-`readiness_not_claimed.submit_ready`,
-`readiness_not_claimed.es_services_healthy`,
-`readiness_not_claimed.producer_contract_compatible`, and
-`readiness_not_claimed.retained_result_fetch`. The bounded minimal container
-smoke must prove `build.codex_realization = proof`; `placeholder` is not the
-current repo-owned slice posture.
-
-For this sealed Remote Alpha slice, the host-local checker must not accept
-slice-defining overrides through `REMOTE_ALPHA_RUNTIME_IMAGE_REF`,
-`REMOTE_ALPHA_CODEX_CLI_PATH`, `REMOTE_ALPHA_BUILD_SCRIPT`, `--image-ref`, or
-`--codex-cli-path`. Those values are fixed to the repo-owned image ref, Codex
-CLI path, and recipe wrapper above; the checker must fail fast instead of
-silently honoring a non-slice posture.
-
-The summary's build-recipe evidence is current repo-snapshot evidence only. It
-must verify the expected repo-owned wrapper for this slice and record that
-evidence honestly; it must not claim to prove historical build invocation
-unless separate build-time evidence exists.
-
-The bounded Control Plane normal-shell runtime profile is proved as an end-to-end supported-local runtime-contract proof on top of the same path: the profile image is built from the repo-owned reference recipe with a proof-only Codex shim at the configured `EXEC_CODEX_CLI_PATH`, ES selects it only for `invocation.annotations["execution_substrate.runtime_profile"]="control-plane-normal-shell/v1"`, the workload verifies Python, git, narrow shell tooling, obtains proof-scoped Codex credential material through workload-side Vault login using staged CA trust material, invokes the proof Codex shim with stdin prompt input, creates a deterministic workspace mutation, writes runner-style final-message, diff, stdout/stderr, and workspace-archive artifacts, and fetches plus validates the retained ES result bundle. The proof does not prove real upstream Codex service behavior because this repo cannot own a non-sensitive production Codex credential or external Codex service availability.
-
-Supported-host qualification was achieved on the Mac VM, the local reference host until 2026-12-18 ([host qualification](supported_linux_host_qualification.md) section 5), through the repo-owned supported-local proof path: `scripts/72_supported_local_setup.sh`, `scripts/73_supported_local_proof.sh run`, and the existing bring-up and execute-loop helpers. No host is qualified for that path now. Supported vs bounded-fallback vs unsupported states must remain explicit in bring-up/readiness output.
+Supported-host qualification was achieved on the Mac VM, the local reference host until 2026-12-18 ([host qualification](supported_linux_host_qualification.md) section 5), through the repo-owned supported-local proof path: `scripts/72_supported_local_setup.sh`, the proof wrapper that has since been removed, and the existing bring-up and execute-loop helpers. No host is qualified for that path now. Supported vs bounded-fallback vs unsupported states must remain explicit in bring-up/readiness output.
 
 For operator diagnostics in the current bounded slice:
 
@@ -2272,7 +2081,6 @@ For operator diagnostics in the current bounded slice:
 - the bounded operator failure classes are:
   - caller authorization / credential failure
   - trust / evidence / admission failure
-  - runtime-config reference or blob failure
   - service health / readiness failure
   - substrate failure (Docker / Nomad / runtime availability)
   - execution failure after successful submit

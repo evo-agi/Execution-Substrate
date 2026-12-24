@@ -152,12 +152,16 @@ sys.exit(mod.main(sys.argv[3:], mod.Layout(**overrides)))
 // the unit again, so a test can signal the helper inside a restart.
 // The bundle refresh units are plain records: a unit with "unit_file" is
 // loaded only while that file exists; "enable --now" and "disable --now"
-// mark a timer enabled and active (<unit>.fail-next-enable makes the next
-// enable fail once); a "oneshot" unit's start runs its argv to the end and
+// mark a unit enabled or not and start or stop it, where a timer is active
+// while it is enabled (<unit>.fail-next-enable makes the next enable fail
+// once); a "oneshot" unit's start runs its argv to the end and
 // records its result and start time; "daemon-reload" is logged and records
 // what it loaded. Such a unit reports its file as FragmentPath, the .conf
 // files in <unit file>.d as DropInPaths, and NeedDaemonReload=yes while its
-// file or drop-ins differ from what the last daemon-reload loaded.
+// file or drop-ins differ from what the last daemon-reload loaded. A unit
+// with "reads_requires" follows the Requires= lines of what was loaded. While
+// <unit>.failed exists, a unit that does not run is failed; reset-failed
+// removes it.
 const spireAgentHelperFakeSystemctl = `import json, os, signal, stat, subprocess, sys, time
 STATE = %q
 cfg = json.load(open(os.path.join(STATE, "units.json")))
@@ -181,8 +185,20 @@ def pid_of(u):
         return 0
     return pid if alive(pid) else 0
 
+def requires(u):
+    # A unit with "reads_requires" takes them from its files as last loaded.
+    if not cfg[u].get("reads_requires"):
+        return cfg[u]["requires"]
+    words = []
+    for part in state_file(u, "loaded-definition").split("\n"):
+        text = bytes.fromhex(part.split("\0")[1]).decode() if "\0" in part else ""
+        for line in text.split("\n"):
+            if line.startswith("Requires="):
+                words += line.split("=", 1)[1].split()
+    return [w for w in words if w in cfg]
+
 def dependents(u):
-    return [x for x in cfg if u in cfg[x]["requires"]]
+    return [x for x in cfg if u in requires(x)]
 
 def loaded(u):
     f = cfg[u].get("unit_file")
@@ -207,7 +223,7 @@ def start(u):
     if os.path.exists(marker):
         os.unlink(marker)
         return 1
-    for dep in cfg[u]["requires"]:
+    for dep in requires(u):
         if start(dep) != 0:
             return 1
     sock = cfg[u].get("socket")
@@ -296,7 +312,9 @@ if len(args) == 3 and args[0] in ("enable", "disable") and args[1] == "--now":
         open(marker, "w").close()
     elif os.path.exists(marker):
         os.unlink(marker)
-    sys.exit(0)
+    if cfg[unit].get("timer"):
+        sys.exit(0)
+    sys.exit(start(unit) if args[0] == "enable" else stop(unit))
 cmd, unit = args[0], args[1]
 if unit not in cfg:
     sys.exit(5)
@@ -305,7 +323,9 @@ if cmd == "show":
     pid = pid_of(unit)
     enabled = os.path.exists(os.path.join(STATE, unit + ".enabled"))
     active = enabled if cfg[unit].get("timer") else bool(pid)
-    values = {"ActiveState": "active" if active else "inactive", "SubState": "running" if pid else "dead",
+    failed = os.path.exists(os.path.join(STATE, unit + ".failed"))
+    values = {"RequiredBy": " ".join(dependents(unit)), "WantedBy": "multi-user.target" if enabled else "",
+              "ActiveState": "active" if active else "failed" if failed else "inactive", "SubState": "running" if pid else "dead",
               "MainPID": str(pid), "NRestarts": "0", "RuntimeDirectory": cfg[unit].get("runtime_directory", ""),
               "LoadState": "loaded" if loaded(unit) else "not-found",
               "UnitFileState": "enabled" if enabled else ("disabled" if loaded(unit) else ""),
@@ -314,8 +334,12 @@ if cmd == "show":
               "FragmentPath": cfg[unit]["unit_file"] if cfg[unit].get("unit_file") and loaded(unit) else "",
               "DropInPaths": " ".join(dropins(unit)),
               "NeedDaemonReload": "yes" if cfg[unit].get("unit_file") and loaded(unit) and definition(unit) != state_file(unit, "loaded-definition", None) else "no"}
+    values.update(cfg[unit].get("props", {}))
     for p in props:
         print(p + "=" + values.get(p, ""))
+    sys.exit(0)
+if cmd == "reset-failed":
+    os.unlink(os.path.join(STATE, unit + ".failed"))
     sys.exit(0)
 if cmd == "start":
     sys.exit(start(unit))

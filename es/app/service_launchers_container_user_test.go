@@ -1807,8 +1807,8 @@ exec "$ROOT_REAL_PYTHON" "$@"
 // up starts that wait only when the launcher reports that its check passed.
 // Here the launcher's check, which runs in real Docker, is held for 6 s while
 // READY_TIMEOUT_SECONDS is 3, and ARS reports ready as soon as its container
-// starts; a report that an earlier bring-up left behind must not count. up must get past ARS's readiness and stop at the next step, the
-// workload-zone Vault blob, which this fixture does not configure.
+// starts; a report that an earlier bring-up left behind must not count. up must
+// get past ARS's readiness; its later waits read the same answer, so it ends well.
 func TestBringupUpStartsARSReadinessWaitWhenItsLauncherCheckedStorage(t *testing.T) {
 	docker := requireTestStorageCheckDocker(t)
 	up := newTestBringupUp(t, true, docker)
@@ -1865,13 +1865,13 @@ printf '{"service":"artifact-registry","status":"ok","ready":true}\n'
 	begin := time.Now()
 	output, err := up.run(t, "READY_TIMEOUT_SECONDS=3", "ROOT_ARS_STARTED="+started)
 	elapsed := time.Since(begin)
-	if err == nil {
-		t.Fatalf("bring-up up succeeded without a workload-zone Vault blob: output=%q", output)
+	if err != nil {
+		t.Fatalf("bring-up up stopped: %v output=%q", err, output)
 	}
 	for _, want := range []string{
 		"ARS launcher storage check passed\n",
 		"artifact-registry: status=ok ready=true\n",
-		"runtime_config.workload_zone_vault_config_ref.digest is required",
+		"bring-up complete\n",
 	} {
 		if !strings.Contains(string(output), want) {
 			t.Fatalf("bring-up up output = %q, want %q: ARS's readiness wait must start after its launcher's storage check", output, want)

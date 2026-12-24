@@ -152,10 +152,29 @@ skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallProbeAimsAtT
 # Tests against a real SPIRE and a real Vault. go.yml installs the pinned
 # Linux releases on its runner; this workflow does not, and the SPIRE
 # release is a Linux build.
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffAndOnAgainstRealSPIRE
 skips-itself execution-substrate/scripts TestRemoteAlphaSPIREAgentPinAgainstRealSPIRE
 skips-itself execution-substrate/scripts TestRemoteAlphaSPIREAgentRecoverAgainstRealSPIRE
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSignalsWithRealVault
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapUnsealKeyWithRealVault
+
+# The switch for SPIRE, which runs only on the box. The fake systemd
+# of these tests finds out in /proc which services run, and macOS has none.
+# go.yml runs them.
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOff
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffFinishesWhatIsLeft
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffRemovesEveryKindOfDependency
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffFindsEveryKindOfUser
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffFailures
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesMissingCommands
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffEditsDropIns
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffRefusals
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffPutsTheUnitFileBack
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesStatus
+skips-itself execution-substrate/scripts TestRemoteAlphaSPIREAgentHelperWithSPIRESwitchedOff
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesAbsentUnits
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesUsage
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesTakesTheSPIREAgentHelpersLock
 
 # The ES upgrade against a real Nomad, which the test starts on the box's own
 # nomad.hcl. That config's client settings are Linux's, so the test skips
@@ -196,6 +215,12 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSl
 # it as root.
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
+# The test that the ES upgrade's drop-retired-settings keeps es.json's owner
+# and group gives the file to another account, which needs root. The macOS
+# runner runs the tests without root, so it skips itself. go.yml runs it as
+# root.
+skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESDropRetiredSettingsKeepsTheOwnerAsRoot
+
 # The test that the AGS upgrade runs the payload's agsconfigcheck as AGS's
 # account with no other groups starts a program as another account, which
 # needs root. The macOS runner runs the tests without root, so it skips
@@ -208,12 +233,13 @@ skips-itself execution-substrate/scripts TestAGSUpgradeRunsTheCheckerAsAGSWithNo
 # it as root.
 skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot
 
-# The supported-local renderer's signing key tests source
-# scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs it in
-# its Lima guest. Both tests skip themselves on any other system. go.yml runs
-# the first, and runs the second as root.
+# The supported-local renderer's tests source
+# scripts/72_supported_local_setup.sh, which runs on Linux. All three skip
+# themselves on any other system. go.yml runs the first and the third, and
+# runs the second as root.
 skips-itself execution-substrate/scripts TestSupportedLocalRendererKeepsTheSigningKeysPrivate
 skips-itself execution-substrate/scripts TestSupportedLocalRendererRefusesASigningKeyFileAnotherUserOwns
+skips-itself execution-substrate/scripts TestSupportedLocalRendererWritesEachValueWhereItBelongs
 
 # The SPIRE agent helper's pin refusing a copy directory that another account
 # owns, for the reason that environment-only-tests.txt gives: giving a

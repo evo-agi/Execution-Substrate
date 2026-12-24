@@ -41,7 +41,6 @@ import (
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/contracts/evidence"
-	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 const (
@@ -131,11 +130,11 @@ func TestPublishValidOperatorCallerSucceeds(t *testing.T) {
 	}
 }
 
-func TestPublishAllowsConfiguredControlPlaneCaller(t *testing.T) {
-	stack := startDependencyStackWithAGSAllowedCallers(t, []string{"service/control-plane"})
+func TestPublishAllowsConfiguredServiceCaller(t *testing.T) {
+	stack := startDependencyStackWithAGSAllowedCallers(t, []string{"service/release-bot"})
 	defer stack.shutdownAll(t)
 
-	response := publishArtifactRequest(t, stack, "service/control-plane", false, nil)
+	response := publishArtifactRequest(t, stack, "service/release-bot", false, nil)
 	defer response.Body.Close()
 
 	if response.StatusCode != http.StatusOK {
@@ -151,10 +150,10 @@ func TestPublishAllowsConfiguredControlPlaneCaller(t *testing.T) {
 	readJSONBlob(t, stack.rootDir, discovery.Evidence.Digest, &artifactEvidence)
 	publication := artifactEvidence["claims"].(map[string]any)["package"].(map[string]any)["publication"].(map[string]any)
 	invoker := publication["invoker"].(map[string]any)
-	if got := invoker["service"]; got != "service/control-plane" {
+	if got := invoker["service"]; got != "service/release-bot" {
 		t.Fatalf("expected invoker service derived from configured caller path, got %v", got)
 	}
-	if got := invoker["principal"]; got != "spiffe://execution.internal/service/control-plane" {
+	if got := invoker["principal"]; got != "spiffe://execution.internal/service/release-bot" {
 		t.Fatalf("expected invoker principal derived from configured caller identity, got %v", got)
 	}
 }
@@ -528,10 +527,9 @@ type publishedStack struct {
 	publishResponse     publishResponse
 	publishResponseBody []byte
 
-	intentDigest            string
-	derivationSpecDigest    string
-	outputID                string
-	workloadZoneVaultDigest string
+	intentDigest         string
+	derivationSpecDigest string
+	outputID             string
 }
 
 type publishResponse struct {
@@ -593,25 +591,14 @@ func startDependencyStackWithTrust(t *testing.T, allowedPrefixes []string, names
 		t.Fatalf("write empty artifact index: %v", err)
 	}
 
-	workloadZoneVaultBytes := mustMarshalJSON(t, map[string]any{
-		"vault_config": map[string]any{
-			"address":      "https://vault.internal:8200",
-			"auth_mount":   "jwt",
-			"auth_role":    "service_execution",
-			"jwt_audience": "vault",
-		},
-	})
-	workloadZoneVaultDigest := writeBlobBytes(t, rootDir, workloadZoneVaultBytes)
-
 	stack := &publishedStack{
-		fixture:                 fixture,
-		rootDir:                 rootDir,
-		indexPath:               indexPath,
-		runtimeDir:              t.TempDir(),
-		intentDigest:            labeledDigest("aa"),
-		derivationSpecDigest:    labeledDigest("bb"),
-		outputID:                "runtime",
-		workloadZoneVaultDigest: workloadZoneVaultDigest,
+		fixture:              fixture,
+		rootDir:              rootDir,
+		indexPath:            indexPath,
+		runtimeDir:           t.TempDir(),
+		intentDigest:         labeledDigest("aa"),
+		derivationSpecDigest: labeledDigest("bb"),
+		outputID:             "runtime",
 	}
 
 	arsService, err := arsapp.New(buildARSConfig(stack))
@@ -757,11 +744,6 @@ func startES(t *testing.T, stack *publishedStack) {
 				TimeoutSeconds: 5,
 			},
 		},
-		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
-				Digest: stack.workloadZoneVaultDigest,
-			},
-		},
 		Verification: esconfig.VerificationConfig{
 			TrustModel: esconfig.SignerVerifierConfig{
 				Algorithm:    "ed25519",
@@ -783,9 +765,6 @@ func startES(t *testing.T, stack *publishedStack) {
 				KeyID:        stack.fixture.agsKeyID,
 				PublicKeyHex: stack.fixture.agsPublicKeyHex,
 			},
-		},
-		WorkloadVaultAuth: esconfig.WorkloadVaultAuthConfig{
-			DefaultMode: esconfig.WorkloadVaultAuthModeVaultIdentityJWT,
 		},
 	}
 

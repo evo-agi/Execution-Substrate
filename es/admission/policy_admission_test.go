@@ -26,8 +26,6 @@ func TestAdmissionPolicyPrepareRejectsSelectedStaticScriptPayloadSafely(t *testi
 			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
 		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
 			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-			_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
 		case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
 			_, _ = w.Write(payload)
 		default:
@@ -58,10 +56,9 @@ func TestAdmissionPolicyPrepareRejectsSelectedStaticScriptPayloadSafely(t *testi
 	assertDirectoryEmpty(t, resultsRoot)
 	assertExactCallCount(t, arsCalls, "/v1/artifacts/"+fixture.discovery.Artifact.ArtifactDigest+"/discovery", 1)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Evidence.Digest+":json", 1)
-	assertExactCallCount(t, arsCalls, "/v1/blobs/"+testWorkloadZoneVaultConfigDigest+":json", 1)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Payload.Digest+":bytes", 1)
-	if len(arsCalls) != 4 {
-		t.Fatalf("expected prepare policy denial to use discovery, evidence, runtime-config, and explicit payload reads only, got %d calls", len(arsCalls))
+	if len(arsCalls) != 3 {
+		t.Fatalf("expected prepare policy denial to use discovery, evidence, and explicit payload reads only, got %d calls", len(arsCalls))
 	}
 }
 
@@ -84,8 +81,6 @@ func TestAdmissionPolicySubmitBackstopRejectsBeforeStagingAndNomad(t *testing.T)
 			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
 		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
 			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-			_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
 		case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
 			_, _ = w.Write(payload)
 		default:
@@ -109,9 +104,8 @@ func TestAdmissionPolicySubmitBackstopRejectsBeforeStagingAndNomad(t *testing.T)
 	assertDirectoryEmpty(t, resultsRoot)
 	assertExactCallCount(t, arsCalls, "/v1/artifacts/"+fixture.discovery.Artifact.ArtifactDigest+"/discovery", 1)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Evidence.Digest+":json", 1)
-	assertExactCallCount(t, arsCalls, "/v1/blobs/"+testWorkloadZoneVaultConfigDigest+":json", 1)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Payload.Digest+":bytes", 1)
-	if len(arsCalls) != 4 {
+	if len(arsCalls) != 3 {
 		t.Fatalf("expected submit policy denial to stop before staging and submit payload reread, got %d ARS calls", len(arsCalls))
 	}
 }
@@ -135,8 +129,6 @@ func TestConfiguredStaticScriptLiteralDenyPrepareRejectsConfiguredMarkerSafely(t
 			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
 		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
 			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-			_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
 		case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
 			_, _ = w.Write(payload)
 		default:
@@ -164,9 +156,8 @@ func TestConfiguredStaticScriptLiteralDenyPrepareRejectsConfiguredMarkerSafely(t
 	assertDirectoryEmpty(t, resultsRoot)
 	assertExactCallCount(t, arsCalls, "/v1/artifacts/"+fixture.discovery.Artifact.ArtifactDigest+"/discovery", 1)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Evidence.Digest+":json", 1)
-	assertExactCallCount(t, arsCalls, "/v1/blobs/"+testWorkloadZoneVaultConfigDigest+":json", 1)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Payload.Digest+":bytes", 1)
-	if len(arsCalls) != 4 {
+	if len(arsCalls) != 3 {
 		t.Fatalf("expected configured literal prepare denial to stop before staging, got %d ARS calls", len(arsCalls))
 	}
 }
@@ -191,8 +182,6 @@ func TestConfiguredStaticScriptLiteralDenySubmitBackstopRejectsBeforeStagingAndN
 			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
 		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
 			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-			_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
 		case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
 			_, _ = w.Write(payload)
 		default:
@@ -216,9 +205,8 @@ func TestConfiguredStaticScriptLiteralDenySubmitBackstopRejectsBeforeStagingAndN
 	assertDirectoryEmpty(t, resultsRoot)
 	assertExactCallCount(t, arsCalls, "/v1/artifacts/"+fixture.discovery.Artifact.ArtifactDigest+"/discovery", 1)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Evidence.Digest+":json", 1)
-	assertExactCallCount(t, arsCalls, "/v1/blobs/"+testWorkloadZoneVaultConfigDigest+":json", 1)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Payload.Digest+":bytes", 1)
-	if len(arsCalls) != 4 {
+	if len(arsCalls) != 3 {
 		t.Fatalf("expected configured literal submit denial to stop before staging and nomad, got %d ARS calls", len(arsCalls))
 	}
 }
@@ -242,8 +230,6 @@ func TestConfiguredStaticScriptLiteralDenyDisabledModeAllowsMatchingPayload(t *t
 			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
 		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
 			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-			_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
 		case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
 			_, _ = w.Write(payload)
 		default:
@@ -265,57 +251,9 @@ func TestConfiguredStaticScriptLiteralDenyDisabledModeAllowsMatchingPayload(t *t
 	assertDirectoryEmpty(t, resultsRoot)
 	assertExactCallCount(t, arsCalls, "/v1/artifacts/"+fixture.discovery.Artifact.ArtifactDigest+"/discovery", 1)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Evidence.Digest+":json", 1)
-	assertExactCallCount(t, arsCalls, "/v1/blobs/"+testWorkloadZoneVaultConfigDigest+":json", 1)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Payload.Digest+":bytes", 1)
-	if len(arsCalls) != 4 {
+	if len(arsCalls) != 3 {
 		t.Fatalf("expected disabled configured literal prepare to use only bounded admission reads, got %d ARS calls", len(arsCalls))
-	}
-}
-
-func TestAdmissionPolicyAllowsBenignControlPlaneNormalShellCompatibilityPath(t *testing.T) {
-	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
-	service.cfg.Execution = controlPlaneNormalShellProfileExecutionConfig()
-	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
-	})
-	fixture = fixture.withPayload(t, payload)
-	request := fixture.prepareRequest()
-	request.Invocation.Annotations = map[string]string{
-		runtimeProfileAnnotationKey: runtimeProfileControlPlaneNormalShell,
-	}
-
-	arsCalls := map[string]int{}
-	service.arsClient = newArtifactRegistryTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		arsCalls[r.URL.Path]++
-		switch r.URL.Path {
-		case "/v1/artifacts/" + fixture.discovery.Artifact.ArtifactDigest + "/discovery":
-			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
-		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
-			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-			_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
-		case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
-			_, _ = w.Write(payload)
-		default:
-			t.Fatalf("prepare reached unexpected ARS path %q", r.URL.Path)
-		}
-	}))
-	service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Fatalf("prepare must not call nomad, got %s %q", r.Method, r.URL.Path)
-	}))
-
-	result, err := service.Prepare(testCallerContext(), request)
-	if err != nil {
-		t.Fatalf("expected benign control-plane normal-shell compatibility prepare to succeed, got %+v", err)
-	}
-	if !result.Success {
-		t.Fatalf("expected successful prepare result")
-	}
-	assertDirectoryEmpty(t, stagingRoot)
-	assertDirectoryEmpty(t, resultsRoot)
-	if len(arsCalls) != 4 {
-		t.Fatalf("expected benign prepare to include bounded policy payload read, got %d ARS calls", len(arsCalls))
 	}
 }
 
@@ -328,7 +266,7 @@ func TestAdmissionPolicyPreservesUnsupportedRuntimeProfileResult(t *testing.T) {
 	fixture = fixture.withPayload(t, payload)
 	request := fixture.prepareRequest()
 	request.Invocation.Annotations = map[string]string{
-		runtimeProfileAnnotationKey: runtimeProfileControlPlaneNormalShell,
+		runtimeProfileAnnotationKey: retiredControlPlaneNormalShellProfile,
 	}
 
 	service.arsClient = newArtifactRegistryTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -337,8 +275,6 @@ func TestAdmissionPolicyPreservesUnsupportedRuntimeProfileResult(t *testing.T) {
 			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
 		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
 			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-			_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
 		case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
 			_, _ = w.Write(payload)
 		default:

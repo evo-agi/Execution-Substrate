@@ -797,8 +797,8 @@ func TestCallerIdentityTypedGuardCoversTheScriptsBuildTargets(t *testing.T) {
 	}
 	// Each scan must find what the scripts build today, so that neither
 	// passes by finding nothing.
-	if foundOS["linux"] == "" || foundArch["amd64"] == "" || foundArch["arm64"] == "" {
-		t.Fatalf("the scan found GOOS %v and GOARCH %v in scripts, want at least linux, amd64 and arm64; the scan is broken", foundOS, foundArch)
+	if foundOS["linux"] == "" || foundArch["amd64"] == "" {
+		t.Fatalf("the scan found GOOS %v and GOARCH %v in scripts, want at least linux and amd64; the scan is broken", foundOS, foundArch)
 	}
 	controlPlaneArch := map[string]bool{}
 	for _, match := range regexp.MustCompile(`printf '([a-z0-9]+)\\n'`).FindAllStringSubmatch(body, -1) {

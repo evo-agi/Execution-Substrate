@@ -98,6 +98,46 @@ func TestReplayCustodyNestedFormatLiteralGolden(t *testing.T) {
 	}
 }
 
+// Every material a stored original describes is present (1) or, for a folder's
+// content, inapplicable (2). No material is optional, so 0, once "absent", is
+// refused like any other value.
+func TestReplayMaterialDescriptorStates(t *testing.T) {
+	for state := range 256 {
+		descriptor := make([]byte, 41)
+		descriptor[0] = byte(state)
+		err := (&replayStructure{}).scalar(replayField{id: 1, state: 1, value: descriptor}, 'd', 41, false)
+		if accepted := state == 1 || state == 2; (err == nil) != accepted {
+			t.Errorf("descriptor state %d: error %v", state, err)
+		}
+	}
+	for _, at := range []int{1, 8, 9, 40} {
+		descriptor := make([]byte, 41)
+		descriptor[0], descriptor[at] = 2, 1
+		if err := (&replayStructure{}).scalar(replayField{id: 1, state: 1, value: descriptor}, 'd', 41, false); err == nil {
+			t.Errorf("an inapplicable descriptor with a length or digest (byte %d) is accepted", at)
+		}
+	}
+}
+
+// The command of a run is 13 arguments of ES's own and at most 100 of the
+// caller's.
+func TestReplayPlanLimitsTheCommandsArguments(t *testing.T) {
+	_, record, keys, _, _ := a1ReadCustodyFixture(t)
+	fields := progressVectorFields(t, fixtureReplayPayload(t, record, keys)[14:])
+	for count, accepted := range map[int]bool{0: true, 113: true, 114: false} {
+		plan := progressVectorFields(t, fields[2])
+		arguments := binary.BigEndian.AppendUint16(nil, uint16(count))
+		for range count {
+			arguments = append(arguments, 0, 0, 0, 1, 'a')
+		}
+		plan[6] = progressVectorObject([]byte("/bin/true"), arguments)
+		err := (&replayStructure{}).plan(replayField{id: 3, state: 1, value: progressVectorObject(plan...)})
+		if (err == nil) != accepted {
+			t.Errorf("%d arguments: error %v", count, err)
+		}
+	}
+}
+
 func TestReplayCustodyMountAuthorityFraming(t *testing.T) {
 	mount, err := encodeReplayObject([]replayField{
 		{id: 1, state: 1, value: []byte("a")},
@@ -124,20 +164,11 @@ func TestReplayCustodyMountAuthorityFraming(t *testing.T) {
 		!bytes.Equal(outer[:7], []byte{0, 9, 1, 0, 0, 0, 49}) {
 		t.Fatalf("mount framing len=%d field=%x", len(outer), outer[:7])
 	}
-	authorityLeaves := [][]byte{
-		[]byte("p"), {1}, []byte("/c"), []byte("v"), []byte("/s"),
-		[]byte("f"), []byte("m"), []byte("u"), []byte("a"),
-		[]byte("r"), []byte("j"), []byte("z"), {1}, {0},
-	}
-	fields := make([]replayField, len(authorityLeaves))
-	for i, value := range authorityLeaves {
-		fields[i] = replayField{id: uint16(i + 1), state: 1, value: value}
-	}
-	authority, err := encodeReplayObject(fields)
+	authority, err := encodeReplayObject([]replayField{{id: 1, state: 1, value: []byte("p")}})
 	if err != nil {
 		t.Fatalf("authority: %v", err)
 	}
-	if len(authority) != 116 || !bytes.Equal(authority[:2], []byte{0, 14}) {
-		t.Fatalf("authority framing len=%d", len(authority))
+	if !bytes.Equal(authority, []byte{0, 1, 0, 1, 1, 0, 0, 0, 1, 'p'}) {
+		t.Fatalf("authority framing %x", authority)
 	}
 }

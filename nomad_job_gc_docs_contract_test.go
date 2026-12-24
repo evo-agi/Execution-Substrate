@@ -273,7 +273,7 @@ func nomadJobGCProblems(in nomadJobGCInputs) []string {
 			"- Every `invocation.env` key and value and every `invocation.argv` element goes into the job that `:submit` registers with Nomad. " +
 				"Nomad keeps that job, and shows it to every Nomad token that may read ES's jobs, until it collects the job: in the supported Nomad configuration, at least " + hours + " hours after the job ends (`job_gc_threshold`, [configuration](../system_overview/configuration.md#nomad-requirements)). " +
 				"Nomad's data directory on the host can keep them longer, in its Raft log and snapshots, which Nomad trims by count, not by age. " +
-				"So a secret never goes in `env` or `argv`: the workload reads it from Vault with its own identity (section 14). - ",
+				"So a secret never goes in `env` or `argv`. ES has no way to hand a run one today, because no run has a workload identity (section 14). - ",
 		}},
 		{submitRecoveryDoc, "## 17. Open Seams", "## 18. Selected Public Wiring", []string{
 			"- how the claim and tombstone caps are set, and the default retention window, whose floor is not open: the window must be longer than " + hours + " hours, the `job_gc_threshold` of the supported Nomad configuration (section 18, Retention);",
@@ -495,8 +495,8 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 		{name: "example comment alone", edits: []edit{{nomadJobGCExamplePath, "finished job for 24 hours", "finished job for 48 hours"}}},
 		{name: "contracts hours alone", edits: []edit{{nomadJobGCContractsPath, "at least 24 hours after the job ends", "at least 48 hours after the job ends"}}},
 		{name: "contracts rule without argv", edits: []edit{{nomadJobGCContractsPath, " and every `invocation.argv` element goes into", " goes into"}}},
-		{name: "contracts secret rule dropped", edits: []edit{{nomadJobGCContractsPath, "So a secret never goes in `env` or `argv`: the workload reads it from Vault with its own identity (section 14).", ""}}},
-		{name: "contracts secret rule twice", edits: []edit{{nomadJobGCContractsPath, "(section 14).\n", "(section 14). So a secret never goes in `env` or `argv`: the workload reads it from Vault with its own identity (section 14).\n"}}},
+		{name: "contracts secret rule dropped", edits: []edit{{nomadJobGCContractsPath, "So a secret never goes in `env` or `argv`. ES has no way to hand a run one today, because no run has a workload identity (section 14).", ""}}},
+		{name: "contracts secret rule twice", edits: []edit{{nomadJobGCContractsPath, "no run has a workload identity (section 14).\n", "no run has a workload identity (section 14). So a secret never goes in `env` or `argv`. ES has no way to hand a run one today, because no run has a workload identity (section 14).\n"}}},
 		{name: "contracts disk caveat dropped", edits: []edit{{nomadJobGCContractsPath, "Nomad's data directory on the host can keep them longer, in its Raft log and snapshots, which Nomad trims by count, not by age. ", ""}}},
 		{name: "contracts rule moved out of section 5", edits: []edit{
 			{nomadJobGCContractsPath, rule, "- Every caller value goes into the job."},
@@ -531,7 +531,7 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 		{name: "configuration floor link to section 18", edits: []edit{{nomadJobGCConfigDoc, "submit_idempotency_correlation_and_recovery.md) section 17), and because", "submit_idempotency_correlation_and_recovery.md) section 18), and because"}}},
 		{name: "configuration says the example writes it", edits: []edit{{nomadJobGCConfigDoc, "`.examples/config/nomad.hcl` set it; Nomad's default is 4 hours", "`.examples/config/nomad.hcl` write it; Nomad's default is 4 hours"}}},
 		{name: "configuration bullet gains a clause", edits: []edit{{nomadJobGCConfigDoc, "until its upgrade adds the line\n", "until its upgrade adds the line, or never\n"}}},
-		{name: "contracts bullet gains a clause", edits: []edit{{nomadJobGCContractsPath, "with its own identity (section 14).\n", "with its own identity (section 14), or from env.\n"}}},
+		{name: "contracts bullet gains a clause", edits: []edit{{nomadJobGCContractsPath, "no run has a workload identity (section 14).\n", "no run has a workload identity (section 14), or it goes in env.\n"}}},
 		{name: "setup config no longer one heredoc", edits: []edit{{nomadJobGCSetupPath, "config=\"$(cat <<EOF\n", "config=\"$(cat <<'EOF'\n"}}, want: nomadJobGCSetupPath + ": want one Nomad configuration"},
 		{name: "setup config twice", edits: []edit{{nomadJobGCSetupPath, "config=\"$(cat <<EOF\n", "config=\"$(cat <<EOF\nEOF\n)\"\n  config=\"$(cat <<EOF\n"}}, want: nomadJobGCSetupPath + ": want one Nomad configuration"},
 		{name: "setup comment kept only outside its configuration", edits: []edit{

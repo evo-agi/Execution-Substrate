@@ -9,20 +9,29 @@ import (
 )
 
 const (
-	runtimeProfileAnnotationKey           = "execution_substrate.runtime_profile"
-	runtimeProfileDefaultStaticScript     = "static-script/default"
-	runtimeProfileControlPlaneNormalShell = "control-plane-normal-shell/v1"
-	codexCredentialSourceWorkloadVault    = "workload_vault"
-	codexCLIPathEnvKey                    = "EXEC_CODEX_CLI_PATH"
-	codexCredentialSourceEnvKey           = "EXEC_CODEX_CREDENTIAL_SOURCE"
-	codexCredentialVaultSecretPathEnvKey  = "EXEC_CODEX_CREDENTIAL_VAULT_SECRET_PATH"
-	codexCredentialVaultSecretFieldEnvKey = "EXEC_CODEX_CREDENTIAL_VAULT_SECRET_FIELD"
+	runtimeProfileAnnotationKey       = "execution_substrate.runtime_profile"
+	runtimeProfileDefaultStaticScript = "static-script/default"
+	runtimeProfileAgent               = "agent/v1"
 )
 
 type executionRuntimeProfile struct {
 	name  string
 	image string
-	env   map[string]string
+	// agent holds the run's limits when the profile is the agent profile, and
+	// is nil for every other profile. A run whose profile has it gets the
+	// agent container and no workload identity (contracts.md section 6, agent
+	// runtime profile).
+	agent *agentRunLimits
+}
+
+// agentRunLimits are the limits of one run on the agent profile: what the
+// request asks for, held to the owner's maxima, or the maxima themselves
+// where it asks for nothing.
+type agentRunLimits struct {
+	timeoutSeconds int
+	cpu            int
+	memoryMB       int
+	maxProcesses   int
 }
 
 func (s *Service) validateRuntimeProfileForPrepare(req PrepareRequest, prepared preparedAdmission) *Error {
@@ -40,35 +49,84 @@ func resolveExecutionRuntimeProfile(cfg esconfig.ExecutionConfig, req PrepareReq
 	}
 
 	switch requested {
-	case runtimeProfileControlPlaneNormalShell:
-		return resolveControlPlaneNormalShellRuntimeProfile(cfg, artifact)
+	case runtimeProfileAgent:
+		return resolveAgentRuntimeProfile(cfg, req, artifact)
 	default:
 		return executionRuntimeProfile{}, unsupportedRuntimeProfileError(fmt.Sprintf("unsupported runtime profile %q", requested))
 	}
 }
 
-func resolveControlPlaneNormalShellRuntimeProfile(cfg esconfig.ExecutionConfig, artifact preparedArtifact) (executionRuntimeProfile, *Error) {
-	profileCfg := cfg.RuntimeProfiles.ControlPlaneNormalShell
+func resolveAgentRuntimeProfile(cfg esconfig.ExecutionConfig, req PrepareRequest, artifact preparedArtifact) (executionRuntimeProfile, *Error) {
+	profileCfg := cfg.RuntimeProfiles.Agent
 	if !profileCfg.Enabled {
-		return executionRuntimeProfile{}, unsupportedRuntimeProfileError("runtime profile control-plane-normal-shell/v1 is not enabled")
+		return executionRuntimeProfile{}, unsupportedRuntimeProfileError("runtime profile agent/v1 is not enabled")
 	}
 	if artifact.manifest.ArtifactType != "static-script" {
-		return executionRuntimeProfile{}, unsupportedRuntimeProfileError("runtime profile control-plane-normal-shell/v1 requires static-script artifacts")
+		return executionRuntimeProfile{}, unsupportedRuntimeProfileError("runtime profile agent/v1 requires static-script artifacts")
 	}
-	if !artifact.networkAccess {
-		return executionRuntimeProfile{}, unsupportedRuntimeProfileError("runtime profile control-plane-normal-shell/v1 requires network_access=true")
+	// Until WI-4 there is no network an agent run may have: every lane is
+	// realized as the bridge network, which reaches every address the host
+	// reaches.
+	// ES startup refuses a grant of one (es/config,
+	// validateRuntimeProfileMayUseLane). This check does not rely on it: it
+	// refuses the run whatever the grants say.
+	if artifact.networkAccess {
+		return executionRuntimeProfile{}, networkAccessNotGrantedError()
 	}
-
+	limits, limitErr := resolveAgentRunLimits(profileCfg, req)
+	if limitErr != nil {
+		return executionRuntimeProfile{}, limitErr
+	}
 	return executionRuntimeProfile{
-		name:  runtimeProfileControlPlaneNormalShell,
-		image: strings.TrimSpace(profileCfg.Image),
-		env: map[string]string{
-			codexCLIPathEnvKey:                    strings.TrimSpace(profileCfg.CodexCLIPath),
-			codexCredentialSourceEnvKey:           codexCredentialSourceWorkloadVault,
-			codexCredentialVaultSecretPathEnvKey:  strings.TrimSpace(profileCfg.CredentialVaultSecretPath),
-			codexCredentialVaultSecretFieldEnvKey: strings.TrimSpace(profileCfg.CredentialVaultSecretField),
-		},
+		name:  runtimeProfileAgent,
+		image: profileCfg.Image,
+		agent: &limits,
 	}, nil
+}
+
+// resolveAgentRunLimits holds a request to the owner's maxima. It refuses a
+// value above one and never lowers it: a run under other limits than its
+// caller asked for could look like a result it is not.
+func resolveAgentRunLimits(profileCfg esconfig.AgentRuntimeProfileConfig, req PrepareRequest) (agentRunLimits, *Error) {
+	limits := agentRunLimits{
+		timeoutSeconds: profileCfg.MaxTimeoutSeconds,
+		cpu:            profileCfg.MaxCPU,
+		memoryMB:       profileCfg.MaxMemoryMB,
+		maxProcesses:   profileCfg.MaxProcesses,
+	}
+	if req.TimeoutSeconds > limits.timeoutSeconds {
+		return agentRunLimits{}, resourceLimitExceededError("timeout_seconds", limits.timeoutSeconds)
+	}
+	if req.TimeoutSeconds > 0 {
+		limits.timeoutSeconds = req.TimeoutSeconds
+	}
+	if req.Resources == nil {
+		return limits, nil
+	}
+	if req.Resources.CPU > limits.cpu {
+		return agentRunLimits{}, resourceLimitExceededError("resources.cpu", limits.cpu)
+	}
+	if req.Resources.CPU < esconfig.MinimumAgentCPU {
+		return agentRunLimits{}, &Error{
+			Status:  http.StatusBadRequest,
+			Code:    codeInvalidRequest,
+			Message: fmt.Sprintf("resources.cpu must be at least %d for runtime profile agent/v1", esconfig.MinimumAgentCPU),
+		}
+	}
+	if req.Resources.MemoryMB > limits.memoryMB {
+		return agentRunLimits{}, resourceLimitExceededError("resources.memory_mb", limits.memoryMB)
+	}
+	limits.cpu = req.Resources.CPU
+	limits.memoryMB = req.Resources.MemoryMB
+	return limits, nil
+}
+
+func resourceLimitExceededError(field string, maximum int) *Error {
+	return &Error{
+		Status:  http.StatusForbidden,
+		Code:    codeResourceLimitExceeded,
+		Message: fmt.Sprintf("%s is above the owner's maximum for runtime profile agent/v1: ask for at most %d", field, maximum),
+	}
 }
 
 func unsupportedRuntimeProfileError(message string) *Error {

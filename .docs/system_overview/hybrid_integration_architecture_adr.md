@@ -10,7 +10,6 @@ This ADR is an accepted current-status and migration-boundary record for a reope
 
 - ES Workstream A and Workstream B remain gates that keep ES input contracts honest.
 - ES Workstream C admission/runtime boundaries remain the delivered ES milestone and a Current invariant.
-- `control-plane-normal-shell/v1` remains a bounded compatibility edge.
 - ES still owns no parallel scheduler or lifecycle store beyond its documented bounded lifecycle projection and current compatibility lookup behavior.
 - Bridge dry-run/no-mutation evidence remains a Bounded slice rule outside ES authority.
 - Maintenance leases and coding-work leases remain separate namespaces and are not interchangeable.
@@ -21,7 +20,7 @@ This ADR is an accepted current-status and migration-boundary record for a reope
 | Component | Authority | Non-authority |
 | --- | --- | --- |
 | ES | admission/runtime authority; lifecycle projection; runtime identity handoff; retained opaque results. | Not CP workflow authority, not Coordinator durable coding-work truth, not Bridge evidence authority, not IM readiness authority, not Maintenance Agent authority, not operator/repo-policy lease issuer. |
-| CP | Current maintained MVP/demo workflow, progression, review, checkpoint, cancellation decision, intervention, and finalization authority. | Not ES admission/runtime owner; not Coordinator coding-work state owner; not target autonomous-development architecture owner; not receipt provisioner by inference. |
+| CP | Retired. It held MVP/demo workflow, progression, review, checkpoint, cancellation decision, intervention, and finalization authority. | Not ES admission/runtime owner; not Coordinator coding-work state owner; not target autonomous-development architecture owner; not receipt provisioner by inference. |
 | Coordinator | Bounded durable coding-work state; transition/global-stop apply; writer fencing; idempotency; CAS; event receipt; commit uncertainty; replay. | Not CP workflow, ES admission/runtime, Bridge adapter, IM readiness, Maintenance Agent maintenance, publication, worker, scheduler, queue, or general orchestration authority. |
 | Bridge / Connector | Guarded adapters and evidence/projection only. | Not execution authority, state authority, lease issuer, receipt provisioner, CP workflow truth, ES runtime truth, Coordinator truth, or hidden run truth. Current connector paths do not mutate Coordinator state or invoke real Codex. |
 | IM | Readiness, profile, provenance, and diagnostics. | Not CP workflow, ES runtime, Coordinator durable state, Bridge execution, or Maintenance Agent route authority. |
@@ -63,7 +62,7 @@ Historical A2/P1 terminology remains valid only as historical tranche context. I
 
 ## Current Integration Decision And Target Reclassification
 
-The CP-authoritative path is the current maintained MVP/demo compatibility path. CP remains workflow authority inside that current path while ES remains admission/runtime authority and Coordinator remains bounded coding-work durable state authority as a current repository fact. This ADR does not assert CP as the enduring target architecture; CP is absent from the target autonomous-development architecture except as current MVP/demo behavior, compatibility, filming, migration, or retirement context.
+The CP-authoritative path was the MVP/demo compatibility path and is retired: ES no longer has the runtime profile or the caller it used. ES remains admission/runtime authority and Coordinator remains bounded coding-work durable state authority as a current repository fact. CP is absent from the target autonomous-development architecture.
 
 No connector -> Bridge -> Coordinator -> ES product route is implemented or established by this ADR. Future CP-less or Coordinator-centered routing remains a reopened target seam and requires separate accepted contracts before behavior enablement. It may not be represented as a current CP replacement, ES admission authority, Bridge execution authority, or current Coordinator general orchestration.
 
@@ -168,7 +167,7 @@ This slice has no repository write, no shell execution, no Codex invocation thro
 | Maintenance Agent | Automation ladder, route eligibility, canonical digest, biometric lease, and verifier designs exist. | Governed maintenance scanner/planner/proposer; route execution only where eligible and approved. | Current maintenance evidence and helper boundary only; target repository survival and mandatory-component status are reopened. | Not a hidden reconciler; not signer/custody authority; not ES runtime authority; not CP run-control; not IM readiness owner; not coding-work lease authority. | Route-by-route autonomy matrix, owner route contracts, lease verifier implementation, rollback, stop conditions, and target topology. |
 | ES | Workstream C guardrails and Remote Linux TLS signer/custody blocked decisions exist. | Governed execution substrate: admission, execution lifecycle, route semantics, runtime identity, retained opaque results. | Keep execution substrate authority and define eligible route contracts that Coordinator/CP/Maintenance/Bridge may only consume. | Does not delegate route truth to Bridge, Maintenance Agent, CP, IM, Symphony, ChatGPT, or Coordinator. | ES Admission And Runtime Boundary Realignment and worker/runtime handoff package. |
 | IM | Remote profile/readiness/provenance/support-bundle docs and tests exist. | Profile/provenance/readiness/diagnostics owner. | Emit and refresh profile/readiness/provenance facts when separately authorized. | Not ES runtime authority, not CP run-control, not Coordinator state truth, not signer/custody authority, not hidden reconciler. | Profile lineage acceptance for operator-healthcheck TLS metadata after ES source evidence. |
-| CP | ES adapter, remote profile diagnostics, intervention/action authority, and long-running operator contract exist. | Current maintained MVP/demo run-control, workflow review, intervention, cancellation decision, checkpoint, and operator-facing orchestration. | Current compatibility and migration context only; not target autonomous-development architecture. | Not ES admission/runtime owner, not IM profile owner, not Coordinator state owner, not TLS renewal executor. | Guarded action-intent handoff, profile diagnostics inputs, review/finalization recovery, and eventual migration/retirement treatment. |
+| CP | Retired. Its ES adapter, remote profile diagnostics, intervention/action authority, and long-running operator contract remain in its own repository. | None. It was MVP/demo run-control, workflow review, intervention, cancellation decision, checkpoint, and operator-facing orchestration. | None; not target autonomous-development architecture. | Not ES admission/runtime owner, not IM profile owner, not Coordinator state owner, not TLS renewal executor. | Guarded action-intent handoff, profile diagnostics inputs, review/finalization recovery, and eventual migration/retirement treatment. |
 | Remote Linux | Proof/execution target exists, but operator-healthcheck TLS path is blocked. | Execution/proof target only through ES/IM/CP-defined routes and diagnostics. | Future proof target once TLS signer/custody and route eligibility are source-grounded. | Not reachable by this ADR; not repaired by Bridge, Maintenance Agent, Coordinator, or Symphony. | Operator-healthcheck TLS signer/custody, profile lineage, noninteractive status, and proof acceptance. |
 | Symphony | Source/reference material only. | No current authority. | Reference material only; excluded from core architecture. | Not included in MVP/product architecture; not an experiment now; not durable state owner, queue truth, work-selection authority, backlog expansion authority, a repair for TLS, or a substitute for Bridge, Maintenance Agent, ES, CP, IM, Coordinator, or operator/repo policy. | No dependency on the old package sequence; any future reference-only use requires a separate architecture decision. |
 
@@ -187,7 +186,7 @@ Do not claim that the specification is Linear-only or inherently impossible to a
 ## Canonical Owner Pointers
 
 - Coordinator current status: `Governed Execution Coordinator/.docs/architecture.md`; `Governed Execution Coordinator/.docs/authority-boundaries.md`
-- Current CP MVP/demo workflow authority: `Control Plane/.docs/long-running-operator-mode-contract.md`
+- CP MVP/demo workflow, retired: `Control Plane/.docs/long-running-operator-mode-contract.md`
 - Bridge/Symphony detailed decision: `Governed Execution OpenAI Bridge/docs/symphony-placement.md`
 - ES admission/runtime: `Execution Substrate/PLANS.md`; `Execution Substrate/.docs/system_overview/boundaries.md`; `Execution Substrate/.docs/execution_lifecycle/contracts.md`
 
@@ -206,7 +205,7 @@ These pointers do not transfer domain authority. Each repository remains authori
 | ES Workstream C guardrails | stable product boundary | May change only through ES redesign governance. |
 | ES TLS signer/custody decision docs | blocked-seam evidence | May change with source-grounded signer/custody evidence or explicit ES product decision. |
 | IM remote profile/readiness/support bundle | stable product boundary; integration scaffolding | May change when IM profile/provenance contracts are revised without becoming run-control. |
-| CP ES adapter/remote profile diagnostics | stable product boundary; integration scaffolding | May change through CP adapter/profile contracts without widening CP into ES/IM ownership. |
+| CP ES adapter/remote profile diagnostics | retired; in the Control Plane repository only | None: ES keeps nothing for it. |
 | Remote Alpha helper/status/renewal routes | proof-harness containment; compatibility edge; blocked seam for operator-healthcheck renewal | May change only through ES route contracts and fake/static validation before live use. |
 | Symphony source/reference material | deferred source material only; excluded from core architecture | May change only after a separate architecture decision and not through the old package sequence by inertia. |
 
@@ -241,11 +240,11 @@ Repo-local docs tests should assert:
 - Coordinator current status includes bounded durable SQLite mutation authority, transition/global-stop persistence, guarded public delegation, receipt verification, fencing, idempotency, replay, CAS, uncertainty, and retry;
 - stale Coordinator skeleton-only, state-store-port-only, and no-durable-backend claims are rejected as current status;
 - the prior four package names remain an unimplemented capability-gap inventory only, not a fixed global sequence;
-- CP remains current MVP/demo compatibility and migration context only, and CP is absent from the target autonomous-development architecture;
+- CP is retired, and is absent from the target autonomous-development architecture;
 - CP-less or Coordinator-centered routing is not currently implemented and remains a reopened target seam;
 - work-source shape, backlog model, authority issuance/delegation, package boundaries, and component survival remain reopened target seams;
 - Symphony is DEFERRED, source/reference material only, and no experiment is authorized;
-- ES Workstream A/B/C planning boundaries, `control-plane-normal-shell/v1` compatibility, no parallel ES scheduler/lifecycle store, Bridge dry-run/no-mutation, Maintenance versus coding-lease separation, and all no-secret/raw-material rules remain intact;
+- ES Workstream A/B/C planning boundaries, no parallel ES scheduler/lifecycle store, Bridge dry-run/no-mutation, Maintenance versus coding-lease separation, and all no-secret/raw-material rules remain intact;
 - known Bridge and Coordinator downstream docs/tests remain unresolved migration follow-ups and must not be reported as already aligned;
 - CP/IM/MA local hybrid ADRs or equivalent records remain legacy/demo/helper record inventory only, not aligned target-architecture authorities and not prerequisites for defining the target;
 - no secret/raw material in ADR;

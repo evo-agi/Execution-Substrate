@@ -99,3 +99,20 @@ func TestPrivateReplayIntentPresenceAndCanonicalOrder(t *testing.T) {
 		t.Fatal("delivery formatting leaked private intent")
 	}
 }
+
+// A material is described as present or, for a folder's content, inapplicable,
+// so no other state is written, 0 (once "absent") included.
+func TestPrivateReplayEncoderMaterialDescriptorStates(t *testing.T) {
+	for state := range 256 {
+		encoder := privateReplayEncoder{}
+		got := encoder.descriptor(bindingMaterialDescriptor{state: byte(state)})
+		accepted := byte(state) == bindingStatePresent || byte(state) == bindingStateInapplicable
+		if (encoder.err == nil) != accepted || (len(got) == 41 && got[0] == byte(state)) != accepted {
+			t.Errorf("descriptor state %d: %x, error %v", state, got, encoder.err)
+		}
+	}
+	encoder := privateReplayEncoder{}
+	if encoder.descriptor(bindingMaterialDescriptor{state: bindingStatePresent, length: -1}); encoder.err == nil {
+		t.Error("a negative length is written")
+	}
+}

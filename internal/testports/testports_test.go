@@ -333,12 +333,12 @@ func TestScriptsPartLiesDirectlyAboveOwnTests(t *testing.T) {
 // callerDirThroughOneFunction calls callerDir as Reserve and ReserveValue do.
 func callerDirThroughOneFunction() string { return callerDir() }
 
-// supportedLocalPortBase matches the line of a supported-local script that
-// sets its default port base.
-var supportedLocalPortBase = regexp.MustCompile(`(?m)^(?:SUPPORTED_LOCAL_)?PORT_BASE="\$\{SUPPORTED_LOCAL_PORT_BASE:-([0-9]+)\}"$`)
+// supportedLocalPortBase matches the line of the supported-local setup script
+// that sets its default port base.
+var supportedLocalPortBase = regexp.MustCompile(`(?m)^PORT_BASE="\$\{SUPPORTED_LOCAL_PORT_BASE:-([0-9]+)\}"$`)
 
 // Every part lies inside the test port range, ends at or below the default
-// port base of the supported-local scripts, and overlaps no other part, and
+// port base of the supported-local setup, and overlaps no other part, and
 // each belongs to a package directory of its own that exists.
 func TestPartsLieInsideTheTestPortRangeBelowTheSupportedLocalPortsAndApart(t *testing.T) {
 	_, self, _, ok := runtime.Caller(0)
@@ -346,23 +346,18 @@ func TestPartsLieInsideTheTestPortRangeBelowTheSupportedLocalPortsAndApart(t *te
 		t.Fatal("no caller information")
 	}
 	root := filepath.Join(filepath.Dir(self), "..", "..")
-	base := 0
-	for _, script := range []string{"scripts/72_supported_local_setup.sh", "scripts/73_supported_local_proof.sh"} {
-		data, err := os.ReadFile(filepath.Join(root, script))
-		if err != nil {
-			t.Fatal(err)
-		}
-		found := supportedLocalPortBase.FindAllSubmatch(data, -1)
-		if len(found) != 1 {
-			t.Fatalf("%s sets its default port base %d times, want once", script, len(found))
-		}
-		value, err := strconv.Atoi(string(found[0][1]))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if base == 0 || value < base {
-			base = value
-		}
+	const script = "scripts/72_supported_local_setup.sh"
+	data, err := os.ReadFile(filepath.Join(root, script))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := supportedLocalPortBase.FindAllSubmatch(data, -1)
+	if len(found) != 1 {
+		t.Fatalf("%s sets its default port base %d times, want once", script, len(found))
+	}
+	base, err := strconv.Atoi(string(found[0][1]))
+	if err != nil {
+		t.Fatal(err)
 	}
 	if base < testPortRangeLow {
 		t.Fatalf("the supported-local default port base %d lies below the test port range", base)

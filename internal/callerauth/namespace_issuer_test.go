@@ -200,7 +200,7 @@ func TestAuthenticateKeepsEachCAToItsNamespace(t *testing.T) {
 		{"user CA, user path", user, "user/claude", bound, true},
 		{"user CA, the namespace itself", user, "user", bound, true},
 		{"user CA, operator path", user, "operator/local", bound, false},
-		{"user CA, control plane path", user, "service/control-plane", bound, false},
+		{"user CA, control plane path", user, "service/release-bot", bound, false},
 		{"user CA, a path that only starts with the namespace", user, "users/claude", bound, false},
 		{"external CA, operator path", external, "operator/local", bound, true},
 		{"external CA, user path", external, "user/claude", bound, false},
