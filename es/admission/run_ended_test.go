@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"execution-substrate/es/internal/runend"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -475,24 +477,6 @@ func TestARunEndRecordThatIsNotTheSupervisorsIsNoEnd(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
-		"of another owner": func(t *testing.T, layout executionPackageLayout, path string) {
-			if os.Geteuid() != 0 {
-				t.Skip("only root can give a file to another owner")
-			}
-			writeRunEndRecord(t, layout, good)
-			if err := os.Chown(path, 4711, -1); err != nil {
-				t.Fatal(err)
-			}
-		},
-		"of another group": func(t *testing.T, layout executionPackageLayout, path string) {
-			if os.Geteuid() != 0 {
-				t.Skip("only root can give a file to any group")
-			}
-			writeRunEndRecord(t, layout, good)
-			if err := os.Chown(path, -1, 4711); err != nil {
-				t.Fatal(err)
-			}
-		},
 		"a link": func(t *testing.T, _ executionPackageLayout, path string) {
 			if err := os.WriteFile(path+"-elsewhere", []byte(good), 0o600); err != nil {
 				t.Fatal(err)
@@ -543,6 +527,40 @@ func TestARunEndRecordThatIsNotTheSupervisorsIsNoEnd(t *testing.T) {
 			}
 			assertResultRetained(t, service, locator, false)
 		})
+	}
+}
+
+// Only root can give a file away, so the test asks for another owner instead.
+func TestARunEndRecordOfAnotherOwnerIsRefused(t *testing.T) {
+	const runID = "run-0123456789abcdef"
+	folder := t.TempDir()
+	if err := os.WriteFile(filepath.Join(folder, "run-ended.json"), []byte(runEndRecordForTest(runID, "first", "0")), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(folder, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := os.Open(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(opened.Fd()), &stat); err != nil {
+		t.Fatal(err)
+	}
+	owner := custodyIdentityFromStat(stat)
+	otherUser, otherGroup := owner, owner
+	otherUser.UID++
+	otherGroup.GID++
+	for name, tc := range map[string]struct {
+		owner custodyIdentity
+		want  bool
+	}{"the owner": {owner, true}, "another user": {otherUser, false}, "another group": {otherGroup, false}} {
+		end, err := readRunEnd(int(opened.Fd()), tc.owner, runID)
+		if (err == nil) != tc.want || tc.want && end != (runend.End{AllocationID: "first"}) || !tc.want && !strings.Contains(err.Error(), "unexpected ownership") {
+			t.Errorf("%s: %+v, %v; want the record taken=%v", name, end, err, tc.want)
+		}
 	}
 }
 

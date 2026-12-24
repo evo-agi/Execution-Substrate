@@ -146,13 +146,8 @@ func (s *Service) readRunFolderOnce(locator executionLocator) (runFolder, error)
 	defer unix.Close(platformFD)
 
 	// The staging root belongs to the platform state owner.
-	owner := stageTree.parentIdentity
-	record, err := readPlatformStateFileAt(platformFD, "run end", "record", runend.FileName, runend.MaximumBytes, &owner.UID, &owner.GID)
+	end, err := readRunEnd(platformFD, stageTree.parentIdentity, locator.RunID)
 	if err == nil {
-		end, err := runend.Parse(record, locator.RunID)
-		if err != nil {
-			return runFolder{}, err
-		}
 		return runFolder{mayHaveStarted: true, end: &end}, nil
 	}
 	if !errors.Is(err, unix.ENOENT) {
@@ -164,6 +159,16 @@ func (s *Service) readRunFolderOnce(locator executionLocator) (runFolder, error)
 		return runFolder{}, nil
 	}
 	return runFolder{mayHaveStarted: true}, err
+}
+
+// readRunEnd reads the supervisor's record of the run's end, which only owner
+// can have written. A record that is not there is unix.ENOENT.
+func readRunEnd(platformFD int, owner custodyIdentity, runID string) (runend.End, error) {
+	record, err := readPlatformStateFileAt(platformFD, "run end", "record", runend.FileName, runend.MaximumBytes, &owner.UID, &owner.GID)
+	if err != nil {
+		return runend.End{}, err
+	}
+	return runend.Parse(record, runID)
 }
 
 const (
