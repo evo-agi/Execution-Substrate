@@ -167,7 +167,7 @@ if [ -n "$wformat" ]; then
   http_code='%{http_code}'
   printf '%s' "${wformat//"$http_code"/200}"
 fi
-`)
+`+serviceConfigCurlTimeoutExit)
 	writeExecutable(t, dir, "stat", fmt.Sprintf(`#!/bin/sh
 if [ "$1" != "-c" ]; then
   echo "unexpected stat args: $*" >&2
@@ -223,6 +223,17 @@ func TestRemoteAlphaARSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 // only that the tool ends and lets go of the lock.
 func runARSHardening(t *testing.T, silentURL string) {
 	t.Helper()
+	runARSHardeningWith(t, silentURL, false, nil, nil)
+}
+
+func runARSHardeningWith(
+	t *testing.T,
+	silentURL string,
+	dnsProbe bool,
+	extraEnv []string,
+	check func(t *testing.T, summaryPath string, output []byte, err error),
+) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -253,6 +264,9 @@ func runARSHardening(t *testing.T, silentURL string) {
 		if err := os.WriteFile(filepath.Join(sourceTLSDir, name), []byte(name+"\n"), 0o600); err != nil {
 			t.Fatalf("write tls file %s: %v", name, err)
 		}
+	}
+	if dnsProbe {
+		writeTestTLSCertificate(t, filepath.Join(sourceTLSDir, "ars-server-cert.pem"), "server.artifact-registry.internal")
 	}
 
 	stateRootDir := filepath.Join(tmpDir, "state")
@@ -340,12 +354,23 @@ ExecStart=%s -config %s
 
 	setupFakeARSHardeningCommands(t, fakeBin, unitPath, arsConfigPath, arsBinaryPath, agsBinaryPath, agsConfigPath, ownerships)
 
-	output, err := runSourcedARSHardeningHelper(t, envWithPath(fakeBin, append(serviceConfigSilentService(t, silentURL),
+	env := append(serviceConfigSilentService(t, silentURL),
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
-	)...), arsHardeningExpectedSliceShell(arsBinaryPath, arsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, storageRootDir, indexFile)+"remote_alpha_ars_hardening_main")
+	)
+	env = append(env, extraEnv...)
+	sliceShell := arsHardeningExpectedSliceShell(
+		arsBinaryPath, arsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath,
+		sourceTLSDir, dedicatedTLSDir, agsConfigPath, storageRootDir, indexFile,
+	)
+	output, err := runSourcedARSHardeningHelper(t, envWithPath(fakeBin, env...),
+		sliceShell+"remote_alpha_ars_hardening_main")
 	if silentURL != "" {
 		requireServiceConfigToolEndedAfterASilentService(t, serviceConfigLockPath(arsConfigPath), summaryPath, output, err)
+		return
+	}
+	if check != nil {
+		check(t, summaryPath, output, err)
 		return
 	}
 	if err != nil {
@@ -732,5 +757,94 @@ func TestRemoteAlphaARSHardeningHealthProbeRequiresStatus200(t *testing.T) {
 				checkHealthProbeStatusCase(t, tc, output, err)
 			})
 		}
+	}
+}
+
+func TestRemoteAlphaARSHardeningEveryCurlCallHasTheTimeLimits(t *testing.T) {
+	t.Parallel()
+
+	const script = "scripts/internal/remote_alpha_harden_ars_service.sh"
+	const connectName = "remote_alpha_ars_hardening_curl_connect_timeout_seconds"
+	const maxName = "remote_alpha_ars_hardening_curl_max_time_seconds"
+	requireScriptCurlLimitConstants(t, script, connectName, maxName)
+	requireEveryCurlCallHasTheTimeLimits(t, script,
+		`--connect-timeout "${`+connectName+`}"`,
+		`--max-time "${`+maxName+`}"`)
+}
+
+func TestRemoteAlphaARSHardeningCurlCallsPassTheTimeLimits(t *testing.T) {
+	t.Parallel()
+
+	logPath := filepath.Join(t.TempDir(), "curl-args.log")
+	runARSHardeningWith(t, "", true, []string{"REMOTE_ALPHA_TEST_CURL_ARGS_LOG_PATH=" + logPath},
+		func(t *testing.T, _ string, output []byte, err error) {
+			calls := curlCallsFromLog(t, logPath)
+			for _, tc := range []struct {
+				name  string
+				match func([]string) bool
+			}{
+				{"health with --resolve", func(args []string) bool {
+					return strings.HasSuffix(curlCallURL(args), "/health") && curlCallHasArg(args, "--resolve")
+				}},
+				{"health without --resolve", func(args []string) bool {
+					return strings.HasSuffix(curlCallURL(args), "/health") && !curlCallHasArg(args, "--resolve")
+				}},
+				{"publish check", func(args []string) bool {
+					return strings.HasSuffix(curlCallURL(args), "/v1/artifacts:publish")
+				}},
+			} {
+				tc := tc
+				t.Run(tc.name, func(t *testing.T) {
+					matched := curlCallsMatching(calls, tc.match)
+					if len(matched) != 1 {
+						t.Fatalf("%s: found %d matching curl calls in %q", tc.name, len(matched), calls)
+					}
+					requireCurlTimeLimits(t, matched[0])
+				})
+			}
+			if err != nil && !t.Failed() {
+				t.Fatalf("ARS hardening helper failed with its limits in place: %v\n%s", err, output)
+			}
+		})
+}
+
+func TestRemoteAlphaARSHardeningCurlTimeoutsFailTheCheck(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name          string
+		url           string
+		validationKey string
+	}{
+		{"local ARS health with --resolve", "https://server.artifact-registry.internal:8442/health", "local_ars_health"},
+		{"local AGS health without --resolve", "https://10.0.0.10:8444/health", "local_ags_health"},
+		{"local AGS publish check", "https://10.0.0.10:8444/v1/artifacts:publish", "local_ags_publish_probe"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runARSHardeningWith(t, "", true, []string{"REMOTE_ALPHA_TEST_CURL_TIMEOUT_URL=" + tc.url},
+				func(t *testing.T, summaryPath string, output []byte, err error) {
+					if err == nil {
+						t.Fatalf("%s timed out but the check passed\n%s", tc.name, output)
+					}
+					exitErr, ok := err.(*exec.ExitError)
+					if !ok || exitErr.ExitCode() != 1 {
+						t.Fatalf("%s: exit error %v, want status 1\n%s", tc.name, err, output)
+					}
+					if !strings.Contains(string(output), "remote alpha ARS hardening finished with validation failures; see "+summaryPath+"\n") {
+						t.Fatalf("%s: output does not name the failed summary %s:\n%s", tc.name, summaryPath, output)
+					}
+					summary := readJSONFile(t, summaryPath)
+					validation := jsonMap(t, summary["validation"])
+					check := jsonMap(t, validation[tc.validationKey])
+					if check["status"] != "fail" {
+						t.Fatalf("%s: summary status %v, want fail", tc.name, check["status"])
+					}
+					if got := fmt.Sprint(check["error"]); !strings.Contains(got, serviceConfigCurlTimeoutText) {
+						t.Fatalf("%s: summary error %q does not hold %q", tc.name, got, serviceConfigCurlTimeoutText)
+					}
+				})
+		})
 	}
 }

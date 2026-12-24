@@ -4,6 +4,9 @@ if [[ -z "${REPO_ROOT:-}" ]]; then
 fi
 
 remote_alpha_ars_hardening_summary_schema_version="execution-substrate.remote-alpha.ars-service-hardening-summary.v1"
+# Curl limits for the health and publish checks: 5 seconds to connect and 20 seconds in total.
+remote_alpha_ars_hardening_curl_connect_timeout_seconds=5
+remote_alpha_ars_hardening_curl_max_time_seconds=20
 
 # Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
 # which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.
@@ -1042,7 +1045,9 @@ remote_alpha_ars_hardening_health_probe_meta() {
   fi
 
   if [[ ${#curl_args[@]} -gt 0 ]]; then
-    if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
+    if ! curl --fail-with-body --silent --show-error \
+      --connect-timeout "${remote_alpha_ars_hardening_curl_connect_timeout_seconds}" \
+      --max-time "${remote_alpha_ars_hardening_curl_max_time_seconds}" \
       --cacert "${ca_cert}" \
       --cert "${operator_cert}" \
       --key "${operator_key}" \
@@ -1072,7 +1077,9 @@ print(json.dumps({
 PY
       return 1
     fi
-  elif ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
+  elif ! curl --fail-with-body --silent --show-error \
+    --connect-timeout "${remote_alpha_ars_hardening_curl_connect_timeout_seconds}" \
+    --max-time "${remote_alpha_ars_hardening_curl_max_time_seconds}" \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1234,7 +1241,9 @@ remote_alpha_ars_hardening_publish_probe_meta() {
 
   remote_alpha_ars_hardening_write_publish_request "${request_path}"
 
-  if curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
+  if curl --fail-with-body --silent --show-error \
+    --connect-timeout "${remote_alpha_ars_hardening_curl_connect_timeout_seconds}" \
+    --max-time "${remote_alpha_ars_hardening_curl_max_time_seconds}" \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \

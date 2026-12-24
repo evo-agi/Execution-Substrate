@@ -3,6 +3,9 @@ set -euo pipefail
 
 remote_alpha_migrate_vault_service_user_summary_schema_version="execution-substrate.remote-alpha.vault-service-user-migration-summary.v1"
 remote_alpha_migrate_vault_service_user_default_artifact_root="/var/tmp/execution-substrate-remote-alpha"
+# Curl limits for the Vault and ES health and contract checks: 5 seconds to connect and 20 seconds in total.
+remote_alpha_migrate_vault_service_user_curl_connect_timeout_seconds=5
+remote_alpha_migrate_vault_service_user_curl_max_time_seconds=20
 remote_alpha_migrate_vault_service_user_non_authority_labels=(
   "not_service_health"
   "not_submit_readiness"
@@ -380,7 +383,9 @@ remote_alpha_migrate_vault_service_user_main() {
     "${REMOTE_ALPHA_HEALTHCHECK_ENV_PATH}" \
     "${REMOTE_ALPHA_BACKUP_ROOT_DIR}" \
     "${REMOTE_ALPHA_GOVERNED_SMOKE_PROFILE}" \
-    "${REMOTE_ALPHA_GOVERNED_SMOKE_COMMAND}" <<'PY'
+    "${REMOTE_ALPHA_GOVERNED_SMOKE_COMMAND}" \
+    "${remote_alpha_migrate_vault_service_user_curl_connect_timeout_seconds}" \
+    "${remote_alpha_migrate_vault_service_user_curl_max_time_seconds}" <<'PY'
 import hashlib
 import json
 import os
@@ -412,6 +417,8 @@ HEALTHCHECK_ENV_PATH = pathlib.Path(sys.argv[16])
 BACKUP_ROOT_DIR = pathlib.Path(sys.argv[17])
 GOVERNED_SMOKE_PROFILE = sys.argv[18].strip()
 GOVERNED_SMOKE_COMMAND = sys.argv[19]
+CURL_CONNECT_TIMEOUT_SECONDS = sys.argv[20]
+CURL_MAX_TIME_SECONDS = sys.argv[21]
 
 SERVICE_DROPIN_TEXT = f"[Service]\nUser={SERVICE_USER}\nGroup={SERVICE_GROUP}\nUMask=0027\n"
 EXPLICIT_NON_CLAIMS = [
@@ -1302,8 +1309,10 @@ def vault_health_target(vault_config):
 def curl_json(url, health_env, cacert_override=""):
     if not PLAIN_HTTP_URL.fullmatch(url):
         return None, f"the URL {PLAIN_HTTP_URL_RULE}, so curl was not run"
-    args = ["curl", "--fail-with-body", "--silent", "--show-error", "--write-out", "\n%{http_code}"]
-    args.extend(["--proto", "=http,https", "--connect-timeout", "5", "--max-time", "20"])
+    args = ["curl", "--fail-with-body", "--silent", "--show-error", "--write-out", "\n%{http_code}",
+            "--proto", "=http,https",
+            "--connect-timeout", CURL_CONNECT_TIMEOUT_SECONDS,
+            "--max-time", CURL_MAX_TIME_SECONDS]
     cacert = cacert_override or health_env.get("CA_CERT", "")
     if cacert:
         args.extend(["--cacert", cacert])

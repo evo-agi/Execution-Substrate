@@ -363,7 +363,7 @@ case "$status" in
     fi
     ;;
 esac
-`)
+`+serviceConfigCurlTimeoutExit)
 
 	writeExecutable(t, dir, "install", `#!/usr/bin/env bash
 set -euo pipefail
@@ -905,5 +905,126 @@ func TestRemoteAlphaVaultServiceUserMigrationValidateSummaryRejectsSecretLikeMat
 	}
 	if !strings.Contains(string(output), "summary contains") {
 		t.Fatalf("unexpected validator output %q", output)
+	}
+}
+
+type vaultServiceUserMigrationApplyRun struct {
+	summaryPath string
+	output      []byte
+	err         error
+}
+
+func runVaultServiceUserMigrationApplyWith(t *testing.T, extraEnv ...string) vaultServiceUserMigrationApplyRun {
+	t.Helper()
+	tmpDir := t.TempDir()
+	fakeBin := filepath.Join(tmpDir, "bin")
+	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+		t.Fatalf("mkdir fake bin: %v", err)
+	}
+	fixture := setupVaultServiceUserMigrationFixture(t, tmpDir)
+	summaryPath := filepath.Join(tmpDir, "apply-summary.json")
+	preflightPath := filepath.Join(tmpDir, "preflight.json")
+	mutationLogPath := filepath.Join(tmpDir, "mutations.log")
+	backupSentinelPath := filepath.Join(tmpDir, "backup.sentinel")
+	setupFakeVaultServiceUserMigrationCommands(t, fakeBin, fakeVaultServiceUserAccount{
+		Present:   true,
+		UID:       os.Getuid(),
+		GID:       os.Getgid(),
+		GroupName: "vault",
+	}, fixture, mutationLogPath)
+	env := []string{
+		"REMOTE_ALPHA_TEST_MUTATION_LOG_PATH=" + mutationLogPath,
+		"REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH=" + backupSentinelPath,
+	}
+	env = append(env, extraEnv...)
+	shellBody := fmt.Sprintf(`
+remote_alpha_migrate_vault_service_user_main --apply \
+  --summary-path %q \
+  --preflight-path %q \
+  --backup-root-dir %q \
+  --es-config-path %q \
+  --healthcheck-env-path %q
+`, summaryPath, preflightPath, fixture.BackupRootDir, fixture.ESConfigPath, fixture.HealthEnvPath)
+	output, err := runSourcedVaultServiceUserMigrationHelper(t, envWithPath(fakeBin, env...), shellBody)
+	return vaultServiceUserMigrationApplyRun{summaryPath: summaryPath, output: output, err: err}
+}
+
+func TestRemoteAlphaVaultServiceUserMigrationEveryCurlCallHasTheTimeLimits(t *testing.T) {
+	t.Parallel()
+
+	const script = "scripts/internal/remote_alpha_migrate_vault_service_user.sh"
+	const connectName = "remote_alpha_migrate_vault_service_user_curl_connect_timeout_seconds"
+	const maxName = "remote_alpha_migrate_vault_service_user_curl_max_time_seconds"
+	requireScriptCurlLimitConstants(t, script, connectName, maxName)
+	requireEveryCurlCallHasTheTimeLimits(t, script,
+		`"--connect-timeout", CURL_CONNECT_TIMEOUT_SECONDS`,
+		`"--max-time", CURL_MAX_TIME_SECONDS`)
+}
+
+func TestRemoteAlphaVaultServiceUserMigrationCurlCallsPassTheTimeLimits(t *testing.T) {
+	t.Parallel()
+
+	logPath := filepath.Join(t.TempDir(), "curl-args.log")
+	run := runVaultServiceUserMigrationApplyWith(t, "REMOTE_ALPHA_TEST_CURL_ARGS_LOG_PATH="+logPath)
+	calls := curlCallsFromLog(t, logPath)
+	for _, tc := range []struct {
+		name string
+		url  string
+	}{
+		{"Vault health", "https://127.0.0.1:8200/v1/sys/health"},
+		{"ES health", "https://127.0.0.1:8445/health"},
+		{"ES contract", "https://127.0.0.1:8445/v1/executions:contract"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			matched := curlCallsMatching(calls, func(args []string) bool { return curlCallURL(args) == tc.url })
+			if len(matched) != 1 {
+				t.Fatalf("%s: found %d matching curl calls in %q", tc.name, len(matched), calls)
+			}
+			requireCurlTimeLimits(t, matched[0])
+		})
+	}
+	if run.err != nil && !t.Failed() {
+		t.Fatalf("Vault service-user migration apply failed with its limits in place: %v\n%s", run.err, run.output)
+	}
+}
+
+func TestRemoteAlphaVaultServiceUserMigrationCurlTimeoutsFailTheCheck(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		url      string
+		checkKey string
+	}{
+		{"Vault health", "https://127.0.0.1:8200/v1/sys/health", "vault_health"},
+		{"ES health", "https://127.0.0.1:8445/health", "es_health"},
+		{"ES contract", "https://127.0.0.1:8445/v1/executions:contract", "es_contract"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			run := runVaultServiceUserMigrationApplyWith(t, "REMOTE_ALPHA_TEST_CURL_TIMEOUT_URL="+tc.url)
+			if run.err == nil {
+				t.Fatalf("%s timed out but apply passed\n%s", tc.name, run.output)
+			}
+			exitErr, ok := run.err.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("%s: exit error %v, want status 1\n%s", tc.name, run.err, run.output)
+			}
+			summary := readJSONFile(t, run.summaryPath)
+			result := jsonMap(t, summary["result"])
+			if result["status"] != "post_apply_validation_failed" || result["ok"] != false {
+				t.Fatalf("%s: result %+v, want failed post-apply validation", tc.name, result)
+			}
+			checks := jsonMap(t, summary["post_apply_checks"])
+			check := jsonMap(t, checks[tc.checkKey])
+			if check["status"] != "fail" {
+				t.Fatalf("%s: summary status %v, want fail", tc.name, check["status"])
+			}
+			if got := fmt.Sprint(check["summary"]); !strings.Contains(got, serviceConfigCurlTimeoutText) {
+				t.Fatalf("%s: summary %q does not hold %q", tc.name, got, serviceConfigCurlTimeoutText)
+			}
+		})
 	}
 }

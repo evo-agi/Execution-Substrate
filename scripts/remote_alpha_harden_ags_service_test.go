@@ -115,7 +115,7 @@ esac
 exit 1
 `, binaryPath, binaryPath, configPath, unitPath))
 	writeExecutable(t, dir, "curl", `#!/bin/bash
-url=""
+`+serviceConfigCurlTimeLimits+`url=""
 wformat=""
 prev=""
 for arg in "$@"; do
@@ -153,7 +153,7 @@ if [ -n "$wformat" ]; then
   http_code='%{http_code}'
   printf '%s' "${wformat//"$http_code"/200}"
 fi
-`)
+`+serviceConfigCurlTimeoutExit)
 }
 
 func agsHardeningExpectedSliceShell(binaryPath, configPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath string) string {
@@ -167,9 +167,19 @@ remote_alpha_ags_hardening_expected_service_dropin_path=%q
 `, binaryPath, configPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath)
 }
 
-func TestRemoteAlphaAGSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
-	t.Parallel()
+type agsHardeningFixture struct {
+	fakeBin            string
+	binaryPath         string
+	configPath         string
+	healthcheckEnvPath string
+	unitPath           string
+	dropInDir          string
+	dropInPath         string
+	summaryPath        string
+}
 
+func setupAGSHardeningFixture(t *testing.T) agsHardeningFixture {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -266,19 +276,52 @@ case "$4" in
 esac
 `, tlsDir))
 
-	output, err := runSourcedAGSHardeningHelper(t, envWithPath(fakeBin,
-		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
+	return agsHardeningFixture{
+		fakeBin:            fakeBin,
+		binaryPath:         binaryPath,
+		configPath:         configPath,
+		healthcheckEnvPath: healthcheckEnvPath,
+		unitPath:           unitPath,
+		dropInDir:          dropInDir,
+		dropInPath:         dropInPath,
+		summaryPath:        summaryPath,
+	}
+}
+
+func runAGSHardeningWithEnv(t *testing.T, extraEnv ...string) (agsHardeningFixture, []byte, error) {
+	t.Helper()
+	fixture := setupAGSHardeningFixture(t)
+	env := []string{
+		"REMOTE_ALPHA_SUMMARY_PATH=" + fixture.summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
-	), agsHardeningExpectedSliceShell(binaryPath, configPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath)+"remote_alpha_ags_hardening_main")
+	}
+	env = append(env, extraEnv...)
+	sliceShell := agsHardeningExpectedSliceShell(
+		fixture.binaryPath,
+		fixture.configPath,
+		fixture.healthcheckEnvPath,
+		fixture.unitPath,
+		fixture.dropInDir,
+		fixture.dropInPath,
+	)
+	output, err := runSourcedAGSHardeningHelper(t, envWithPath(fixture.fakeBin, env...),
+		sliceShell+"remote_alpha_ags_hardening_main")
+	return fixture, output, err
+}
+
+func TestRemoteAlphaAGSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
+	t.Parallel()
+
+	fixture, output, err := runAGSHardeningWithEnv(t)
 	if err != nil {
 		t.Fatalf("AGS hardening helper failed: %v\n%s", err, output)
 	}
 
-	if got := strings.TrimSpace(string(output)); got != summaryPath {
+	if got := strings.TrimSpace(string(output)); got != fixture.summaryPath {
 		t.Fatalf("unexpected summary path output %q", got)
 	}
 
-	dropIn := mustRead(t, dropInPath)
+	dropIn := mustRead(t, fixture.dropInPath)
 	if !strings.Contains(dropIn, "User=ags") {
 		t.Fatalf("drop-in missing User=ags: %q", dropIn)
 	}
@@ -286,7 +329,7 @@ esac
 		t.Fatalf("drop-in missing Group=ags: %q", dropIn)
 	}
 
-	summary := readJSONFile(t, summaryPath)
+	summary := readJSONFile(t, fixture.summaryPath)
 	if got := summary["schema_version"]; got != "execution-substrate.remote-alpha.ags-service-hardening-summary.v1" {
 		t.Fatalf("unexpected schema version %v", got)
 	}
@@ -306,10 +349,10 @@ esac
 	if got := service["group"]; got != "ags" {
 		t.Fatalf("unexpected AGS service group %v", got)
 	}
-	if got := service["binary_path"]; got != binaryPath {
+	if got := service["binary_path"]; got != fixture.binaryPath {
 		t.Fatalf("unexpected binary path %v", got)
 	}
-	if got := service["config_path"]; got != configPath {
+	if got := service["config_path"]; got != fixture.configPath {
 		t.Fatalf("unexpected config path %v", got)
 	}
 
@@ -611,6 +654,83 @@ func TestRemoteAlphaAGSHardeningHealthProbeRequiresStatus200(t *testing.T) {
 				filepath.Join(tmpDir, "health.err"),
 			))
 			checkHealthProbeStatusCase(t, tc, output, err)
+		})
+	}
+}
+
+func TestRemoteAlphaAGSHardeningEveryCurlCallHasTheTimeLimits(t *testing.T) {
+	t.Parallel()
+
+	const script = "scripts/internal/remote_alpha_harden_ags_service.sh"
+	const connectName = "remote_alpha_ags_hardening_curl_connect_timeout_seconds"
+	const maxName = "remote_alpha_ags_hardening_curl_max_time_seconds"
+	requireScriptCurlLimitConstants(t, script, connectName, maxName)
+	requireEveryCurlCallHasTheTimeLimits(t, script,
+		`--connect-timeout "${`+connectName+`}"`,
+		`--max-time "${`+maxName+`}"`)
+}
+
+func TestRemoteAlphaAGSHardeningCurlCallsPassTheTimeLimits(t *testing.T) {
+	t.Parallel()
+
+	logPath := filepath.Join(t.TempDir(), "curl-args.log")
+	_, output, err := runAGSHardeningWithEnv(t, "REMOTE_ALPHA_TEST_CURL_ARGS_LOG_PATH="+logPath)
+	calls := curlCallsFromLog(t, logPath)
+	for _, tc := range []struct {
+		name  string
+		match func([]string) bool
+	}{
+		{"health", func(args []string) bool { return strings.HasSuffix(curlCallURL(args), "/health") }},
+		{"publish check", func(args []string) bool { return strings.HasSuffix(curlCallURL(args), "/v1/artifacts:publish") }},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			matched := curlCallsMatching(calls, tc.match)
+			if len(matched) != 1 {
+				t.Fatalf("%s: found %d matching curl calls in %q", tc.name, len(matched), calls)
+			}
+			requireCurlTimeLimits(t, matched[0])
+		})
+	}
+	if err != nil && !t.Failed() {
+		t.Fatalf("AGS hardening helper failed with its limits in place: %v\n%s", err, output)
+	}
+}
+
+func TestRemoteAlphaAGSHardeningCurlTimeoutsFailTheCheck(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name          string
+		url           string
+		validationKey string
+	}{
+		{"health", "https://10.0.0.10:8444/health", "local_health"},
+		{"publish check", "https://10.0.0.10:8444/v1/artifacts:publish", "local_publish_probe"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fixture, output, err := runAGSHardeningWithEnv(t, "REMOTE_ALPHA_TEST_CURL_TIMEOUT_URL="+tc.url)
+			if err == nil {
+				t.Fatalf("%s timed out but the check passed\n%s", tc.name, output)
+			}
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("%s: exit error %v, want status 1\n%s", tc.name, err, output)
+			}
+			if !strings.Contains(string(output), "remote alpha AGS hardening finished with validation failures; see "+fixture.summaryPath+"\n") {
+				t.Fatalf("%s: output does not name the failed summary %s:\n%s", tc.name, fixture.summaryPath, output)
+			}
+			summary := readJSONFile(t, fixture.summaryPath)
+			validation := jsonMap(t, summary["validation"])
+			check := jsonMap(t, validation[tc.validationKey])
+			if check["status"] != "fail" {
+				t.Fatalf("%s: summary status %v, want fail", tc.name, check["status"])
+			}
+			if got := fmt.Sprint(check["error"]); !strings.Contains(got, serviceConfigCurlTimeoutText) {
+				t.Fatalf("%s: summary error %q does not hold %q", tc.name, got, serviceConfigCurlTimeoutText)
+			}
 		})
 	}
 }
