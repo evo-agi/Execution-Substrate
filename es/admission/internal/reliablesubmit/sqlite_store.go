@@ -148,6 +148,10 @@ func (s *sqliteClaimStore) checkedConn(ctx context.Context) (*sql.Conn, error) {
 		return nil, mapSQLiteError(err)
 	}
 	if err := applyAndVerifySQLiteConnectionPragmas(ctx, conn); err != nil {
+		// Closed for good, not back into the pool. A connection that has read
+		// a write-ahead log keeps a shared lock as long as it is open. Two of
+		// them would keep each other from leaving the log until ES restarts.
+		_ = discardUncertainSQLiteConn(conn)
 		_ = conn.Close()
 		return nil, err
 	}
@@ -865,13 +869,22 @@ func sqliteClaimStoreDSN(path string, busyTimeoutMS int) string {
 	return uri.String()
 }
 
-func applyAndVerifySQLiteConnectionPragmas(ctx context.Context, conn *sql.Conn) error {
+// leaveSQLiteLog moves the database out of a write-ahead log, if it has one.
+// SQLite can do that only while no other connection reads or writes the log.
+func leaveSQLiteLog(ctx context.Context, conn *sql.Conn) error {
 	var journal string
 	if err := conn.QueryRowContext(ctx, "PRAGMA journal_mode=TRUNCATE").Scan(&journal); err != nil {
 		return mapSQLiteError(err)
 	}
 	if strings.ToLower(journal) != "truncate" {
 		return errClaimStoreUnsupported
+	}
+	return nil
+}
+
+func applyAndVerifySQLiteConnectionPragmas(ctx context.Context, conn *sql.Conn) error {
+	if err := leaveSQLiteLog(ctx, conn); err != nil {
+		return err
 	}
 	if _, err := conn.ExecContext(ctx, "PRAGMA synchronous=FULL"); err != nil {
 		return mapSQLiteError(err)

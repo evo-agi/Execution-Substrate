@@ -577,22 +577,28 @@ func TestOperationalCustodyRefusesAnotherDatabaseFile(t *testing.T) {
 	}
 }
 
-// swapAtAsk swaps the database file when somebody asks the context something
-// for the nth time.
-type swapAtAsk struct {
+// actAtAsk does something when somebody asks the context a question for the
+// nth time, so a test can step in at every moment of a call.
+type actAtAsk struct {
 	context.Context
 	left *atomic.Int64
-	swap func()
+	act  func()
 }
 
-func (c swapAtAsk) asked() {
+func newActAtAsk(ask int64, act func()) actAtAsk {
+	c := actAtAsk{context.Background(), new(atomic.Int64), act}
+	c.left.Store(ask)
+	return c
+}
+
+func (c actAtAsk) asked() {
 	if c.left.Add(-1) == 0 {
-		c.swap()
+		c.act()
 	}
 }
 
-func (c swapAtAsk) Done() <-chan struct{} { c.asked(); return c.Context.Done() }
-func (c swapAtAsk) Err() error            { c.asked(); return c.Context.Err() }
+func (c actAtAsk) Done() <-chan struct{} { c.asked(); return c.Context.Done() }
+func (c actAtAsk) Err() error            { c.asked(); return c.Context.Err() }
 
 // The custody must know the file that SQLite has open, not one that took its
 // name in the meantime. So a swap at any moment of the opening ends in a
@@ -632,11 +638,10 @@ func TestOperationalCustodyRefusesADatabaseFileSwappedWhileItOpens(t *testing.T)
 	for ask := int64(1); ; ask++ {
 		put(f.path, first)
 		put(other, second)
-		swapped, left := false, new(atomic.Int64)
-		left.Store(ask)
-		c, err := OpenProvisionedOperationalCustody(swapAtAsk{context.Background(), left, func() {
+		swapped := false
+		c, err := OpenProvisionedOperationalCustody(newActAtAsk(ask, func() {
 			swapped = os.Rename(other, f.path) == nil
-		}}, f.root)
+		}), f.root)
 		if err != nil {
 			if !swapped {
 				t.Fatalf("refused without a swap at question %d: %v", ask, err)
@@ -659,4 +664,159 @@ func TestOperationalCustodyRefusesADatabaseFileSwappedWhileItOpens(t *testing.T)
 		t.Fatalf("only %d swaps were refused", refused)
 	}
 	t.Logf("%d swaps refused", refused)
+}
+
+// logFromAnotherProgram turns the write-ahead log on as another program can,
+// and reads, so that the log stays in use until the program closes.
+func logFromAnotherProgram(t *testing.T, path string) (turnOn func() bool, other *sql.DB) {
+	t.Helper()
+	other = mustRawSQLiteDB(t, path)
+	t.Cleanup(func() { _ = other.Close() })
+	other.SetMaxOpenConns(1)
+	if _, err := other.Exec("PRAGMA busy_timeout=0"); err != nil {
+		t.Fatal(err)
+	}
+	return func() bool {
+		var mode string
+		var rows int
+		return other.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode) == nil && mode == "wal" &&
+			other.QueryRow("SELECT count(*) FROM reliable_submit_claims").Scan(&rows) == nil
+	}, other
+}
+
+// worksAgain reports whether the store gives a connection out again. Each
+// refusal may cost one connection of the pool that has read the log.
+func worksAgain(store *sqliteClaimStore) error {
+	var err error
+	for range sqliteDefaultMaxOpenConns + 1 {
+		var conn *sql.Conn
+		if conn, err = store.checkedConn(context.Background()); err == nil {
+			return conn.Close()
+		}
+	}
+	return err
+}
+
+// A connection that has read a write-ahead log keeps a shared lock while it is
+// open, and nobody can leave the log as long as another connection has one.
+// Two of them in the pool must not refuse every later submit.
+func TestSQLiteClaimStoreGoesOnAfterALogThatTwoConnectionsRead(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	store := f.c.base.sqliteStore()
+	turnOn, other := logFromAnotherProgram(t, f.path)
+	var readers []*sql.Conn
+	for range 2 {
+		conn, err := store.checkedConn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readers = append(readers, conn)
+	}
+	if !turnOn() {
+		t.Fatal("control: the other program cannot turn the log on")
+	}
+	for _, conn := range readers {
+		var rows int
+		if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM reliable_submit_claims").Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := worksAgain(store); err != nil {
+		t.Fatalf("the store still refuses after the other program ended: %v", err)
+	}
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("the store does not write after the other program ended")
+	}
+}
+
+// The connection that the custody keeps open must not be one that has read a
+// write-ahead log, whenever another program turns the log on: it would hold
+// the log until the custody closes.
+func TestOperationalCustodyDoesNotKeepALogInUse(t *testing.T) {
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if err := f.c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	refused, opened := 0, 0
+	for ask := int64(1); ; ask++ {
+		turnOn, other := logFromAnotherProgram(t, f.path)
+		asked, on := false, false
+		c, err := OpenProvisionedOperationalCustody(newActAtAsk(ask, func() { asked, on = true, turnOn() }), f.root)
+		if closeErr := other.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if err != nil {
+			if !on {
+				t.Fatalf("refused without a log at question %d: %v", ask, err)
+			}
+			refused++
+			continue
+		}
+		again := worksAgain(c.base.sqliteStore())
+		if closeErr := c.Close(); again != nil || closeErr != nil {
+			t.Fatalf("after a log from question %d on the store refuses although the other program ended: %v %v", ask, again, closeErr)
+		}
+		if !asked {
+			break
+		}
+		opened++
+	}
+	if refused < 5 || opened < 5 {
+		t.Fatalf("%d openings refused, %d went on: the log did not come at every moment", refused, opened)
+	}
+	t.Logf("%d openings refused, %d went on", refused, opened)
+}
+
+// A write that is refused at its start must not leave its transaction behind
+// in the pool, where it would hold the writer lock.
+func TestSQLiteProgressWriteRefusedAtItsStartHoldsNoLock(t *testing.T) {
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	store := f.c.base.sqliteStore()
+	refused := 0
+	for ask := int64(1); ; ask++ {
+		turnOn, other := logFromAnotherProgram(t, f.path)
+		asked := false
+		_, err := store.progressWrite(newActAtAsk(ask, func() { asked = true; turnOn() }), func(*sql.Conn) (progressWriteReply, error) {
+			return progressWriteReply{}, nil
+		})
+		if err != nil {
+			refused++
+		}
+		if _, err := other.Exec("BEGIN IMMEDIATE"); err != nil {
+			t.Fatalf("after a log from question %d on another program cannot write: %v", ask, err)
+		}
+		if err := other.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := worksAgain(store); err != nil {
+			t.Fatalf("after a log from question %d on the store refuses although the other program ended: %v", ask, err)
+		}
+		if !asked {
+			break
+		}
+	}
+	if refused < 5 {
+		t.Fatalf("only %d writes were refused", refused)
+	}
+	t.Logf("%d writes refused", refused)
+}
+
+// The pool does not close a connection that somebody still holds, so the
+// custody has to give its own one back.
+func TestOperationalCustodyCloseLeavesNoConnection(t *testing.T) {
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	db := f.c.base.sqliteStore().db
+	if err := f.c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if open := db.Stats().OpenConnections; open != 0 {
+		t.Fatalf("%d connections are still open after the custody closed", open)
+	}
 }

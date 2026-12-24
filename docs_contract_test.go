@@ -14803,6 +14803,8 @@ func operationalStageRule() []struct{ doc, name, sentence, from, to string } {
 			"Only SQLite may open", "SQLite and ES may open"},
 		{claimStorePersistenceDoc, "InodeNumberReused", "Each operational custody keeps one SQLite connection open for its whole life, so that no other file can get the inode number that it compares.",
 			"keeps one SQLite connection open for its whole life", "opens a SQLite connection when it needs one"},
+		{claimStorePersistenceDoc, "RefusedConnectionReused", "So ES closes a connection that it refuses instead of giving it back to the pool, and the last statement on the connection that a custody keeps open is the one that leaves the log.",
+			"closes a connection that it refuses instead of giving it back to the pool", "gives a connection that it refuses back to the pool"},
 		{operationalHandoffOwnerDoc, "OwnDescriptorOfTheDatabase", "The database file is the exception to a descriptor of ES's own: a SQLite connection holds it open, and ES compares the visible file with what it found at open ([Persistence](reliable_submit_persistence_and_concurrency.md) section 4).",
 			"a SQLite connection holds it open", "ES holds one too"},
 	}

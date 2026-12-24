@@ -98,6 +98,12 @@ func openOperationalDatabaseAnchor(ctx context.Context, base *PrivateReplayCusto
 	if err != nil {
 		return unix.Stat_t{}, nil, errClaimStoreUnavailable
 	}
+	// The last statement on this connection. One that read a write-ahead log
+	// would keep a shared lock, and with it the log, until the custody closes.
+	if leaveSQLiteLog(ctx, conn) != nil {
+		_ = conn.Close()
+		return unix.Stat_t{}, nil, errClaimStoreUnavailable
+	}
 	return store.provisioned, conn, nil
 }
 
