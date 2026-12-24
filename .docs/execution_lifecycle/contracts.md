@@ -1499,11 +1499,16 @@ statement is written for signing, when it is installed and when ES starts:
 - There are at most 256 rules, and at most 128 KiB of text. A policy without a
   rule is valid and permits nothing.
 
-ES cannot see a mistake in a value, such as a misspelled publisher or the digest
-of another package, nor that a condition says something else than the owner meant.
-After `when`, such a mistake refuses a run that was meant to be permitted. After
-`unless` or `!` it permits one that was meant to be refused, so say what a rule
-permits, after `when`, wherever that can be said.
+ES refuses a name or an id in a form that it never gives, but it cannot see a
+wrong value, such as a misspelled publisher, the digest of another package or a
+limit that is too high, nor that a condition says something else than the owner
+meant. Such a mistake can refuse a run that was meant to be permitted, and it can
+permit one that was meant to be refused, after `when` as well as after `unless`.
+A rule that says what it keeps out, with `unless`, `!` or `!=`, permits whatever a
+wrong value fails to keep out: with a misspelled publisher,
+`when { resource.publisher != "..." }` permits the one it was meant to refuse. So
+say what a rule permits, wherever that can be said, and try every rule on runs
+that it must refuse.
 
 A run without a time limit has no `timeout_seconds`, and a rule that limits the
 time has to refuse it as well. After `when`, `team-builds` above does. After

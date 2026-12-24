@@ -940,9 +940,9 @@ they also run on a machine without an ES, such as the one with the keys.
 2. Write the rules. `.examples/config/owner_policy.cedar` is a start. ES refuses a
    rule that names a fact it does not give, or a caller or a package in a form it
    never gives, but it cannot see a wrong value, or a condition that says
-   something else than you mean. Try a rule with `unless` or `!` on a run that it
-   must refuse, also on one without a time limit, with Cedar's own tools and the
-   schema in section 5D.
+   something else than you mean. Try every rule on runs that it must refuse, and
+   a rule that limits the time also on a run without a time limit, with Cedar's
+   own tools and the schema in section 5D.
 3. Make revision 1 and read it, because that file is what you sign:
 
    ```bash

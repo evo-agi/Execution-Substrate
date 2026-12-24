@@ -120,9 +120,10 @@ var ownerPolicyContract = []string{
 	"- The rules are plain ASCII text, so that what the owner reads is what Cedar reads. " +
 		"A character outside it is written as a Cedar escape, such as `\\u{e9}`. A comment starts with `//` on each of its lines. Cedar has no `/* */`.",
 	"- There are at most 256 rules, and at most 128 KiB of text. A policy without a rule is valid and permits nothing.",
-	"ES cannot see a mistake in a value, such as a misspelled publisher or the digest of another package, nor that a condition says something else than the owner meant. " +
-		"After `when`, such a mistake refuses a run that was meant to be permitted. " +
-		"After `unless` or `!` it permits one that was meant to be refused, so say what a rule permits, after `when`, wherever that can be said.",
+	"ES refuses a name or an id in a form that it never gives, but it cannot see a wrong value, such as a misspelled publisher, the digest of another package or a limit that is too high, nor that a condition says something else than the owner meant. " +
+		"Such a mistake can refuse a run that was meant to be permitted, and it can permit one that was meant to be refused, after `when` as well as after `unless`. " +
+		"A rule that says what it keeps out, with `unless`, `!` or `!=`, permits whatever a wrong value fails to keep out: with a misspelled publisher, `when { resource.publisher != \"...\" }` permits the one it was meant to refuse. " +
+		"So say what a rule permits, wherever that can be said, and try every rule on runs that it must refuse.",
 	"A run without a time limit has no `timeout_seconds`, and a rule that limits the time has to refuse it as well. After `when`, `team-builds` above does. " +
 		"After `unless`, \"at most an hour\" is:",
 	"```cedar @id(\"at-most-an-hour\") permit ( principal == ES::Caller::\"spiffe://execution.internal/user/alice\", action == ES::Action::\"run\", resource ) unless { !(context has timeout_seconds && context.timeout_seconds <= 3600) }; ```",
@@ -240,7 +241,7 @@ var ownerPolicyProcedures = []string{
 		"On a host that already has one, `es policy show -config <es.json>` prints the ID.",
 	"2. Write the rules. `.examples/config/owner_policy.cedar` is a start. " +
 		"ES refuses a rule that names a fact it does not give, or a caller or a package in a form it never gives, but it cannot see a wrong value, or a condition that says something else than you mean. " +
-		"Try a rule with `unless` or `!` on a run that it must refuse, also on one without a time limit, with Cedar's own tools and the schema in section 5D.",
+		"Try every rule on runs that it must refuse, and a rule that limits the time also on a run without a time limit, with Cedar's own tools and the schema in section 5D.",
 	"3. Make revision 1 and read it, because that file is what you sign:",
 	"```bash es policy draft -installation <id> -rules rules.cedar \\ -owner-key everyday:desk:desk.pub.pem \\ -owner-key everyday:laptop:laptop.pub.pem \\ -owner-key spare:safe:safe.pub.pem > policy-1.json ```",
 	"It prints the fingerprint of each key. Write them into your own record.",
@@ -361,6 +362,41 @@ func TestTheRulesInTheDocsDecideAsTheDocsSay(t *testing.T) {
 			}
 			if _, err := rules.PermitRun(run); (err == nil) != want {
 				t.Errorf("%s, for %d seconds: %v, want permitted %t", name, seconds, err, want)
+			}
+		}
+	}
+}
+
+// Section 5D says that ES cannot see a wrong value, and that one can permit a
+// run that was meant to be refused, after "when" as well as after "unless".
+// The owner has to try the rules, because nothing else shows such a mistake.
+func TestAWrongValueCanPermitAsTheDocsSay(t *testing.T) {
+	const ci = "spiffe://execution.internal/service/ci"
+	run := ownerpolicy.Run{
+		Caller:         "spiffe://execution.internal/user/alice",
+		Package:        ownerpolicy.Package{Digest: "sha256:" + strings.Repeat("a", 64), ArtifactType: "static-script", Publisher: ci, SignerKeyID: "key-1"},
+		RuntimeProfile: "static-script/default", CPU: 100, MemoryMB: 2048, TimeoutSeconds: 7200,
+	}
+	const quoted = `when { resource.publisher != "..." }`
+	if !strings.Contains(compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/contracts.md"), "\n## 5D. ", "\n## 6. "), "`"+quoted+"`") {
+		t.Errorf("section 5D does not quote %s", quoted)
+	}
+	other := `ES::Package::"sha256:` + strings.Repeat("b", 64) + `"`
+	for name, rule := range map[string]struct{ meant, mistaken string }{
+		"a misspelled publisher":               {strings.Replace(quoted, "...", ci, 1), quoted},
+		"a misspelled publisher, after unless": {`unless { resource.publisher == "` + ci + `" }`, `unless { resource.publisher == "..." }`},
+		"the digest of another package":        {`when { resource == ` + other + ` }`, `when { resource == ES::Package::"` + run.Package.Digest + `" }`},
+		"a limit that is too high": {
+			`when { context has timeout_seconds && context.timeout_seconds <= 3600 }`,
+			`when { context has timeout_seconds && context.timeout_seconds <= 36000 }`,
+		},
+	} {
+		for condition, want := range map[string]bool{rule.meant: false, rule.mistaken: true} {
+			rules, err := ownerpolicy.LoadRules(`@id("a") permit (principal, action == ES::Action::"run", resource) ` + condition + `;`)
+			if err != nil {
+				t.Errorf("%s, %s: %v", name, condition, err)
+			} else if _, err := rules.PermitRun(run); (err == nil) != want {
+				t.Errorf("%s, %s: %v, want permitted %t", name, condition, err, want)
 			}
 		}
 	}
