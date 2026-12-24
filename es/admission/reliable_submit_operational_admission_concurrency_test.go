@@ -258,22 +258,21 @@ func TestOperationalAdmissionRowTriggersRefuseRawWrites(t *testing.T) {
 
 // An advance that commits between a writer's COMMIT and its release re-read,
 // at the Service level. Nothing is released: no projection, no sender, no
-// POST. Before staging, the generation that replaced the view completes the
-// claim with exactly one POST. After staging the claim keeps its residue and
-// never sends (owner document, "After staging the claim keeps its charged
-// residue"); a marker that committed without its sender is never sent.
+// POST. The generation that replaced the view completes a claim without a
+// marker with exactly one POST, before staging and after it. A marker that
+// committed without its sender is never sent.
 func TestOperationalAdmissionAdvanceBetweenCommitAndRelease(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
-		name                     string
-		op                       reliablesubmit.OperationalOperation
-		wantRevision             int
-		completes, stamp, marker bool
+		name          string
+		op            reliablesubmit.OperationalOperation
+		wantRevision  int
+		stamp, marker bool
 	}{
-		{"run assignment", reliablesubmit.OperationalAssign, 2, true, false, false},
-		{"intent", reliablesubmit.OperationalIntent, 3, true, false, false},
-		{"stamp", reliablesubmit.OperationalStamp, 4, false, true, false},
-		{"first marker", reliablesubmit.OperationalMark, 5, false, true, true},
+		{"run assignment", reliablesubmit.OperationalAssign, 2, false, false},
+		{"intent", reliablesubmit.OperationalIntent, 3, false, false},
+		{"stamp", reliablesubmit.OperationalStamp, 4, true, false},
+		{"first marker", reliablesubmit.OperationalMark, 5, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalEstablish)
@@ -304,13 +303,13 @@ func TestOperationalAdmissionAdvanceBetweenCommitAndRelease(t *testing.T) {
 				t.Fatalf("fenced retry: %s state=%+v", operationalResultText(again), after)
 			}
 			continued := next.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
-			if tc.completes {
+			if !tc.marker {
 				assertOperationalCompleted(t, f, continued, "the replacing generation")
 				return
 			}
 			if after := operationalPrestageStateAt(t, f); continued.kind == operationalAccepted || after.Posts != 0 ||
 				after.Revision != state.Revision {
-				t.Fatalf("a staged claim moved after the advance: %s state=%+v", operationalResultText(continued), after)
+				t.Fatalf("a marked claim moved after the advance: %s state=%+v", operationalResultText(continued), after)
 			}
 		})
 	}

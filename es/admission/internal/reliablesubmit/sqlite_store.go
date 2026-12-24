@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
 	_ "modernc.org/sqlite"
 )
 
@@ -21,7 +22,8 @@ type sqliteClaimStore struct {
 	db                      *sql.DB
 	path                    string
 	dsn                     string
-	legacyV2Fixture         bool // Set only by the historical schema-2 conformance fixture.
+	provisioned             unix.Stat_t // The file at path before openProvisionedOperationalSQLite opened it; empty otherwise.
+	legacyV2Fixture         bool        // Set only by the historical schema-2 conformance fixture.
 	migrationOpeningVersion int
 	migrationRecoveredNew   bool
 	migrationCommit         func(context.Context, *sql.Conn) error
@@ -146,6 +148,10 @@ func (s *sqliteClaimStore) checkedConn(ctx context.Context) (*sql.Conn, error) {
 		return nil, mapSQLiteError(err)
 	}
 	if err := applyAndVerifySQLiteConnectionPragmas(ctx, conn); err != nil {
+		// Closed for good, not back into the pool. A connection that has read
+		// a write-ahead log keeps a shared lock as long as it is open. Two of
+		// them would keep each other from leaving the log until ES restarts.
+		_ = discardUncertainSQLiteConn(conn)
 		_ = conn.Close()
 		return nil, err
 	}
@@ -842,26 +848,48 @@ func rejectHardlinkedFile(path string) error {
 func sqliteClaimStoreDSN(path string, busyTimeoutMS int) string {
 	uri := url.URL{Scheme: "file", Path: path}
 	query := uri.Query()
+	// A rollback journal that SQLite empties at the end of each transaction,
+	// not a write-ahead log. A COMMIT that returns no error has synced the
+	// database file itself, so that file alone holds the row, and no
+	// transaction relies on what an earlier one left in a log. After a failed
+	// sync that matters: Linux reports the failure once and then takes the
+	// lost bytes for stored, so a log that goes on behind them can lose every
+	// later COMMIT at a power loss, a dispatch record among them. fullfsync
+	// makes SQLite sync with F_FULLFSYNC on macOS, where a plain fsync can
+	// leave the data in the drive's cache; elsewhere it changes nothing.
 	query.Add("_pragma", "busy_timeout("+strconv.Itoa(busyTimeoutMS)+")")
 	query.Add("_pragma", "foreign_keys(ON)")
 	query.Add("_pragma", "recursive_triggers(ON)")
 	query.Add("_pragma", "trusted_schema(OFF)")
 	query.Add("_pragma", "synchronous(FULL)")
-	query.Add("_pragma", "journal_mode(WAL)")
+	query.Add("_pragma", "fullfsync(ON)")
+	query.Add("_pragma", "journal_mode(TRUNCATE)")
 	query.Set("_txlock", "immediate")
 	uri.RawQuery = query.Encode()
 	return uri.String()
 }
 
-func applyAndVerifySQLiteConnectionPragmas(ctx context.Context, conn *sql.Conn) error {
+// leaveSQLiteLog moves the database out of a write-ahead log, if it has one.
+// SQLite can do that only while no other connection reads or writes the log.
+func leaveSQLiteLog(ctx context.Context, conn *sql.Conn) error {
 	var journal string
-	if err := conn.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journal); err != nil {
+	if err := conn.QueryRowContext(ctx, "PRAGMA journal_mode=TRUNCATE").Scan(&journal); err != nil {
 		return mapSQLiteError(err)
 	}
-	if strings.ToLower(journal) != "wal" {
+	if strings.ToLower(journal) != "truncate" {
 		return errClaimStoreUnsupported
 	}
+	return nil
+}
+
+func applyAndVerifySQLiteConnectionPragmas(ctx context.Context, conn *sql.Conn) error {
+	if err := leaveSQLiteLog(ctx, conn); err != nil {
+		return err
+	}
 	if _, err := conn.ExecContext(ctx, "PRAGMA synchronous=FULL"); err != nil {
+		return mapSQLiteError(err)
+	}
+	if _, err := conn.ExecContext(ctx, "PRAGMA fullfsync=ON"); err != nil {
 		return mapSQLiteError(err)
 	}
 	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
@@ -872,6 +900,17 @@ func applyAndVerifySQLiteConnectionPragmas(ctx context.Context, conn *sql.Conn) 
 	}
 	if _, err := conn.ExecContext(ctx, "PRAGMA trusted_schema=OFF"); err != nil {
 		return mapSQLiteError(err)
+	}
+	synchronous, err := pragmaInt(ctx, conn, "synchronous")
+	if err != nil {
+		return err
+	}
+	fullSync, err := pragmaInt(ctx, conn, "fullfsync")
+	if err != nil {
+		return err
+	}
+	if synchronous != 2 || fullSync != 1 {
+		return errClaimStoreUnsupported
 	}
 	foreignKeys, err := pragmaInt(ctx, conn, "foreign_keys")
 	if err != nil {
@@ -976,10 +1015,7 @@ func guardedBeginImmediate(ctx context.Context, conn *sql.Conn, attempt func(con
 		}
 	}()
 	if attempt == nil {
-		attempt = func(ctx context.Context, conn *sql.Conn) error {
-			_, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE")
-			return err
-		}
+		attempt = startWrite
 	}
 	if err := attempt(ctx, conn); err != nil {
 		mapped := mapSQLiteError(err)
@@ -989,6 +1025,43 @@ func guardedBeginImmediate(ctx context.Context, conn *sql.Conn, attempt func(con
 		return mapped
 	}
 	knownBegun = true
+	return nil
+}
+
+// startWrite is the one place that starts a write transaction. An error can
+// leave the transaction open, so the caller then discards the connection.
+//
+// It checks again, now under the writer lock, that the connection uses the
+// rollback journal: another program can have turned the write-ahead log on
+// since the last check. Then it empties a journal that is still there. SQLite
+// has played one back by now if the database needs it. What is left comes from
+// a process that stopped, after a failed sync for example. Such a journal can
+// start with zeros: SQLite ignores it and would write the next one over it in
+// place. On ext4 those bytes can be lost although the next sync succeeds, and
+// a power loss during that COMMIT would leave a half-written database that
+// nothing can repair.
+func startWrite(ctx context.Context, conn *sql.Conn) error {
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	var mode, database string
+	if err := conn.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil {
+		return err
+	}
+	if err := conn.QueryRowContext(ctx, "SELECT file FROM pragma_database_list WHERE name='main'").Scan(&database); err != nil {
+		return err
+	}
+	if mode != "truncate" || database == "" {
+		return errClaimStoreUnavailable
+	}
+	journal := database + "-journal"
+	info, err := os.Lstat(journal)
+	if errors.Is(err, os.ErrNotExist) || err == nil && info.Size() == 0 {
+		return nil
+	}
+	if err != nil || os.Truncate(journal, 0) != nil {
+		return errClaimStoreUnavailable
+	}
 	return nil
 }
 
@@ -1822,7 +1895,7 @@ func (s *sqliteClaimStore) progressWrite(ctx context.Context,
 	if ctx.Err() != nil {
 		return out, errClaimStoreUnavailable
 	}
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if err := startWrite(ctx, conn); err != nil {
 		discard()
 		return out, errClaimStoreUnavailable
 	}

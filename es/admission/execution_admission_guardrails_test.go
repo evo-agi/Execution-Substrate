@@ -1829,10 +1829,17 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			label:        "descriptor-taking run-root claim",
 			functionName: "claimStagingCustodyFromQualifiedRoot",
 			want: map[string]int{
-				"es/admission/reliable_submit_operational_handoff.go:operationalDomain.createOperationalStage": 1,
-				"es/admission/staging_custody.go:claimStagingCustody":                                          1,
-				"es/admission/staging_custody.go:probeStagingCustodyCapabilities":                              1,
-				"es/admission/submit.go:Service.Submit":                                                        1,
+				"es/admission/staging_custody.go:claimStagingCustody":             1,
+				"es/admission/staging_custody.go:probeStagingCustodyCapabilities": 1,
+				"es/admission/submit.go:Service.Submit":                           1,
+			},
+		},
+		{
+			label:        "run-root constructor",
+			functionName: "claimRunRoot",
+			want: map[string]int{
+				"es/admission/reliable_submit_operational_handoff.go:operationalDomain.claimOperationalStage": 1,
+				"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot":                        1,
 			},
 		},
 		{
@@ -1937,7 +1944,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			functionName: "requireOpenedDirectoryOwnedByRootsUser",
 			want: map[string]int{
 				"es/admission/execution_roots.go:qualifiedExecutionRoots.probeStagedDirectory": 1,
-				"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot":         1,
+				"es/admission/staging_custody.go:claimRunRoot":                                 1,
 				"es/admission/staging_custody.go:stagingCustody.ensureChildDirectory":          1,
 			},
 		},
@@ -2122,7 +2129,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			"es/admission/execution_roots.go:qualifiedExecutionRoots.probeNaturalResultDirectory":       1,
 			"es/admission/execution_roots.go:qualifiedExecutionRoots.probeStagedDirectory":              1,
 			"es/admission/results.go:openRetainedResultDirectoryFromQualifiedRoot":                      1,
-			"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot":                      1,
+			"es/admission/staging_custody.go:claimRunRoot":                                              1,
 			"es/admission/staging_custody.go:openQualifiedDirectoryClean":                               1,
 			"es/admission/staging_custody.go:probeStagingCustodyCapabilities":                           1,
 			"es/admission/staging_custody.go:stagingCustody.ensureChildDirectory":                       1,
@@ -2140,7 +2147,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			"es/admission/result_auth.go:retainedResultDirectory.publishRetainedResultRecord":     1,
 			"es/admission/results.go:retainedResultDirectory.createTempFile":                      1,
 			"es/admission/results.go:retainedResultDirectory.ensureNormalizationEvidenceWithHook": 1,
-			"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot":                1,
+			"es/admission/staging_custody.go:claimRunRoot":                                        1,
 			"es/admission/staging_custody.go:stagingCustody.ensureChildDirectory":                 1,
 			"es/admission/staging_custody.go:stagingCustody.createFile":                           1,
 		},
@@ -2151,13 +2158,16 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			"es/admission/result_auth.go:retainedResultDirectory.publishRetainedResultRecord":     1,
 			"es/admission/results.go:retainedResultDirectory.createTempFile":                      1,
 			"es/admission/results.go:retainedResultDirectory.ensureNormalizationEvidenceWithHook": 1,
-			"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot":                1,
+			"es/admission/staging_custody.go:claimRunRoot":                                        1,
 			"es/admission/staging_custody.go:stagingCustody.ensureChildDirectory":                 1,
 			"es/admission/staging_custody.go:stagingCustody.createFile":                           1,
 		},
 		"golang.org/x/sys/unix.Symlinkat": {
 			"es/admission/execution_roots.go:qualifiedExecutionRoots.probeCapabilities": 1,
 			"es/admission/staging_custody.go:probeStagingCustodyCapabilities":           1,
+		},
+		"golang.org/x/sys/unix.Ftruncate": {
+			"es/admission/staging_custody.go:stagingCustody.reopenStagedFile": 1,
 		},
 		"golang.org/x/sys/unix.Write": {
 			"es/admission/staging_custody.go:writeAllDescriptor": 1,
@@ -2174,11 +2184,13 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 	}
 
 	wantCustodyReturns := []string{
-		"es/admission/reliable_submit_operational_handoff.go:operationalDomain.createOperationalStage",
+		"es/admission/reliable_submit_operational_handoff.go:operationalDomain.claimOperationalStage",
+		"es/admission/reliable_submit_operational_handoff.go:operationalDomain.takeOverOperationalStage",
+		"es/admission/staging_custody.go:claimRunRoot",
 		"es/admission/staging_custody.go:claimStagingCustody",
 		"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot",
 	}
-	wantCustodyConstructors := []string{"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot"}
+	wantCustodyConstructors := []string{"es/admission/staging_custody.go:claimRunRoot"}
 	wantStagedProducers := []string{"es/admission/executionpackage.go:materializeExecutionInputs"}
 	wantStagedConstructors := []string{"es/admission/executionpackage.go:materializeExecutionInputs"}
 	wantCustodyAcceptors := []string{
@@ -2536,8 +2548,14 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 			mapBesideSynchronizationSet[item] = true
 		}
 		for _, pkg := range scoped {
-			if refs := pkg.referencesToPackageFunction("golang.org/x/sys/unix", "Flock"); len(refs) != 0 {
-				t.Fatalf("unix.Flock entered production namespace authority in %s: %v", view.target, refs)
+			// The one reviewed file lock is the lock of a keyed run's own
+			// staging root. It covers one run, not a root or a pair of roots.
+			wantFlock := map[string]int{}
+			if pkg.importPath == "execution-substrate/es/admission" {
+				wantFlock["es/admission/staging_custody.go:claimRunRoot"] = 1
+			}
+			if err := validateTypedReferenceInventory("unix.Flock", pkg.referencesToPackageFunction("golang.org/x/sys/unix", "Flock"), wantFlock, true); err != nil {
+				t.Fatalf("a file lock entered production namespace authority in %s: %v", view.target, err)
 			}
 			for fileName, source := range pkg.sources {
 				sourceKey := pkg.importPath + ":" + fileName
@@ -8935,6 +8953,7 @@ es/admission/runtimeidentity.go:runtimeIdentityHandoff.workspaceDir
 es/admission/runtimeidentity.go:runtimeIdentityHandoffForRun
 es/admission/service.go:decodeBoundedCompatibleJSONDocumentResponse
 es/admission/service.go:decodeCompatibleJSONDocument
+es/admission/staging_custody.go:claimRunRoot
 es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot
 es/admission/staging_custody.go:cleanCustodyRelative
 es/admission/staging_custody.go:compareTreePaths
@@ -8967,6 +8986,7 @@ es/admission/staging_custody.go:stagingCustody.ensureChildDirectory
 es/admission/staging_custody.go:stagingCustody.ensureDirectory
 es/admission/staging_custody.go:stagingCustody.newTreeWriter
 es/admission/staging_custody.go:stagingCustody.openRegisteredDirectoryNode
+es/admission/staging_custody.go:stagingCustody.reopenStagedFile
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff
 es/admission/staging_custody.go:stagingCustody.revalidateDirectoryChildren
 es/admission/staging_custody.go:stagingCustody.revalidateExpectedChildAt
@@ -9002,18 +9022,20 @@ encoding/hex:encoding/hex.EncodeToString 1
 encoding/json:(*encoding/json.Decoder).Decode 2
 encoding/json:encoding/json.Marshal 1
 encoding/json:encoding/json.NewDecoder 1
-errors:errors.Is 10
+errors:errors.Is 13
 errors:errors.Join 5
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
-fmt:fmt.Errorf 120
+fmt:fmt.Errorf 122
 fmt:fmt.Sprintf 3
-golang.org/x/sys/unix:golang.org/x/sys/unix.Close 37
+golang.org/x/sys/unix:golang.org/x/sys/unix.Close 38
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchown 3
-golang.org/x/sys/unix:golang.org/x/sys/unix.Fstat 25
+golang.org/x/sys/unix:golang.org/x/sys/unix.Flock 1
+golang.org/x/sys/unix:golang.org/x/sys/unix.Fstat 26
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 9
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatfs 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fsync 1
+golang.org/x/sys/unix:golang.org/x/sys/unix.Ftruncate 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Getfsstat 2
 golang.org/x/sys/unix:golang.org/x/sys/unix.Mkdirat 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Open 3
@@ -9063,9 +9085,10 @@ es/admission/mounts.go:materializeValidatedMountEntries->context:(context.Contex
 es/admission/mounts.go:materializeValidatedRuntimeMounts-><builtin>:(error).Error 1
 es/admission/mounts.go:materializeValidatedRuntimeMounts->context:(context.Context).Err 1
 es/admission/nomad_access.go:nomadClient.verifyAccessControl->io:(io.Closer).Close 2
-es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot->call-through-failAfterCreation 10
+es/admission/staging_custody.go:claimRunRoot->call-through-failAfterCreation 11
 es/admission/staging_custody.go:stagingCustody.ensureChildDirectory->call-through-beforeStagingChildRegistrationStatForTest 1
 es/admission/staging_custody.go:stagingCustody.ensureChildDirectory->reviewed-package-global.beforeStagingChildRegistrationStatForTest 2
+es/admission/staging_custody.go:stagingCustody.reopenStagedFile->call-through-fail 3
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->call-through-beforeStagingHandoffValidationForTest 1
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->context:(context.Context).Err 1
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->reviewed-package-global.beforeStagingHandoffValidationForTest 2
@@ -9082,9 +9105,10 @@ es/admission/submit.go:nomadClient.submitJob->io:(io.Closer).Close 1
 		closures: planInventoryWords(`
 es/admission/mounts.go:materializeValidatedMountEntries:func-literal
 es/admission/mounts.go:materializeValidatedMountEntries:func-literal
-es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot:func-literal
+es/admission/staging_custody.go:claimRunRoot:func-literal
 es/admission/staging_custody.go:openQualifiedDirectoryClean:func-literal
 es/admission/staging_custody.go:stagingCustody.ensureChildDirectory:func-literal
+es/admission/staging_custody.go:stagingCustody.reopenStagedFile:func-literal
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff:func-literal
 es/admission/staging_custody.go:stagingCustody.revalidateDirectoryChildren:func-literal
 es/admission/staging_custody.go:stagingCustody.revalidateExpectedChildAt:func-literal
@@ -9136,19 +9160,21 @@ encoding/hex:encoding/hex.EncodeToString 1
 encoding/json:(*encoding/json.Decoder).Decode 2
 encoding/json:encoding/json.Marshal 1
 encoding/json:encoding/json.NewDecoder 1
-errors:errors.Is 10
+errors:errors.Is 13
 errors:errors.Join 5
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
 execution-substrate/internal/mountinfo:(execution-substrate/internal/mountinfo.Record).IsNamespace 1
 execution-substrate/internal/mountinfo:execution-substrate/internal/mountinfo.ParseRecord 1
-fmt:fmt.Errorf 130
+fmt:fmt.Errorf 132
 fmt:fmt.Sprintf 4
-golang.org/x/sys/unix:golang.org/x/sys/unix.Close 37
+golang.org/x/sys/unix:golang.org/x/sys/unix.Close 38
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchown 3
-golang.org/x/sys/unix:golang.org/x/sys/unix.Fstat 25
+golang.org/x/sys/unix:golang.org/x/sys/unix.Flock 1
+golang.org/x/sys/unix:golang.org/x/sys/unix.Fstat 26
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 9
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fsync 1
+golang.org/x/sys/unix:golang.org/x/sys/unix.Ftruncate 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Major 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Minor 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Mkdirat 3
@@ -10736,11 +10762,12 @@ func validateStaticArchiveCompletionBody(pkg *typedProductionPackage) error {
 }
 
 func validateSemanticCallFlow(pkg *typedProductionPackage) error {
-	if err := validateSemanticCallSequence(pkg, "", "claimStagingCustodyFromQualifiedRoot", []semanticCallDefinition{
+	if err := validateSemanticCallSequence(pkg, "", "claimRunRoot", []semanticCallDefinition{
 		{label: "revalidate configured root", receiver: "qualifiedDirectory", name: "verifyVisible"},
 		{label: "exclusively create run root", importPath: "golang.org/x/sys/unix", name: "Mkdirat"},
 		{label: "capture claimed identity", importPath: "golang.org/x/sys/unix", name: "Fstatat"},
 		{label: "open claimed root without following", name: "platformOpenAtNoFollow"},
+		{label: "lock a keyed root before changing it", importPath: "golang.org/x/sys/unix", name: "Flock"},
 		{label: "set claimed owner", importPath: "golang.org/x/sys/unix", name: "Fchown"},
 		{label: "set claimed mode", importPath: "golang.org/x/sys/unix", name: "Fchmod"},
 		{label: "initialize expected tree", name: "newCustodyExpectedDirectory"},
@@ -10761,10 +10788,17 @@ func validateSemanticCallFlow(pkg *typedProductionPackage) error {
 			label:      "descriptor-taking run-root claim",
 			definition: semanticCallDefinition{name: "claimStagingCustodyFromQualifiedRoot"},
 			want: map[string]int{
-				"es/admission/reliable_submit_operational_handoff.go:operationalDomain.createOperationalStage": 1,
-				"es/admission/staging_custody.go:claimStagingCustody":                                          1,
-				"es/admission/staging_custody.go:probeStagingCustodyCapabilities":                              1,
-				"es/admission/submit.go:Service.Submit":                                                        1,
+				"es/admission/staging_custody.go:claimStagingCustody":             1,
+				"es/admission/staging_custody.go:probeStagingCustodyCapabilities": 1,
+				"es/admission/submit.go:Service.Submit":                           1,
+			},
+		},
+		{
+			label:      "run-root constructor",
+			definition: semanticCallDefinition{name: "claimRunRoot"},
+			want: map[string]int{
+				"es/admission/reliable_submit_operational_handoff.go:operationalDomain.claimOperationalStage": 1,
+				"es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot":                        1,
 			},
 		},
 		{label: "materialization entry point", definition: semanticCallDefinition{name: "materializeExecutionInputs"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_handoff.go:Service.advanceOperational": 1}},
