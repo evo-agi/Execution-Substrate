@@ -485,11 +485,7 @@ done
 if (( spec_arg_count > 1 )); then
   fail_usage "expected one input spec path, got ${spec_arg_count}"
 fi
-# The digest is checked in the C locale, in a subshell so that the caller's
-# locale stays as it is for the rest of the loop: under a UTF-8 locale a bash
-# range such as [0-9a-f] follows the locale's collation order and also
-# matches letters such as "á", while ES's check (Go regexp) is ASCII only.
-if [[ "${RUN_BY_DIGEST}" == "true" ]] && ! (LC_ALL=C; [[ "${ARTIFACT_DIGEST_OPTION}" =~ ^sha256:[0-9a-f]{64}$ ]]); then
+if [[ "${RUN_BY_DIGEST}" == "true" ]] && ! client_artifact_digest_is_valid "${ARTIFACT_DIGEST_OPTION}"; then
   fail_usage "--artifact-digest must be sha256: and 64 lower-case hex characters: ${ARTIFACT_DIGEST_OPTION}"
 fi
 
@@ -783,10 +779,29 @@ else
     write_phase_http_error "publish" "${publish_status}" "${PUBLISH_RESPONSE_PATH}" "publish request failed"
   fi
 
-  ARTIFACT_DIGEST="$(json_get "${PUBLISH_RESPONSE_PATH}" 'payload.get("artifact_digest", "")')"
-  if [[ -z "${ARTIFACT_DIGEST}" ]]; then
-    fail_local_phase "publish" "$(client_category_readiness)" "publish response did not include artifact_digest" "invalid_publish_response" "${publish_status}"
-  fi
+  publish_digest_status=0
+  publish_digest="$(client_publish_response_artifact_digest "${PUBLISH_RESPONSE_PATH}")" || publish_digest_status=$?
+  case "${publish_digest_status}" in
+    0)
+      ARTIFACT_DIGEST="${publish_digest}"
+      ;;
+    1)
+      publish_digest_message="publish response did not include artifact_digest"
+      fail_local_phase "publish" "$(client_category_readiness)" "${publish_digest_message}" "invalid_publish_response" "${publish_status}"
+      ;;
+    2)
+      publish_digest_message="AGS publish answer is not usable: artifact_digest must be sha256: and 64 lower-case hex characters: ${publish_digest}"
+      fail_local_phase "publish" "$(client_category_readiness)" "${publish_digest_message}" "invalid_publish_response" "${publish_status}"
+      ;;
+    3)
+      publish_digest_message="AGS answer to publish is not usable because it is not a JSON object"
+      fail_local_phase "publish" "$(client_category_readiness)" "${publish_digest_message}" "invalid_publish_response" "${publish_status}"
+      ;;
+    *)
+      publish_digest_message="AGS answer to publish could not be read because the JSON reader failed"
+      fail_local_phase "publish" "$(client_category_readiness)" "${publish_digest_message}" "invalid_publish_response" "${publish_status}"
+      ;;
+  esac
   progress_line "publish" "publish: success artifact_digest=${ARTIFACT_DIGEST}"
 
   python3 -I - <<'PY' "${PREPARE_JSON_PATH}" "${SUBMIT_JSON_PATH}" "${ARTIFACT_DIGEST}"

@@ -238,7 +238,18 @@ func TestExecuteLoopSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 		{name: "accepted_run_id_not_read", curl: curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`), command: "python3", nth: 1, signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
 		{name: "accepted_without_run_id", curl: curlAnswers("202", `{}`), command: "tr", nth: 1, signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
 		{name: "accepted_without_run_id_recorded", curl: curlAnswers("202", `{}`), before: "client_print_failure_report ", signal: syscall.SIGTERM, want: missingRunIDReport()},
-		{name: "curl_failure_recorded", curl: curlEnds("52"), before: "client_print_failure_report ", signal: syscall.SIGTERM, want: submitReport{category: readinessCategory, message: "curl failed for https://es.stub.test:8445/v1/executions:submit", next: interruptedSubmitNextStep()}},
+		{
+			name:   "curl_failure_recorded",
+			curl:   curlEnds("52"),
+			before: "client_print_failure_report ",
+			signal: syscall.SIGTERM,
+			want: submitReport{
+				category: readinessCategory,
+				message:  "curl failed for https://es.stub.test:8445/v1/executions:submit",
+				next: interruptedSubmitNextStep() +
+					" If this keeps happening, check that CALLER_CERT is valid and signed by the CA that the service trusts.",
+			},
+		},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
