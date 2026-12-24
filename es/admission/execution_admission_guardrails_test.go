@@ -9111,23 +9111,20 @@ es/admission/submit.go:nomadClient.submitJob->execution-substrate/es/admission.d
 			linuxReachable = append(linuxReachable, strings.Replace(value, "staging_custody_darwin.go", "staging_custody_linux.go", 1))
 		}
 		linuxReachable = append(linuxReachable, planInventoryWords(`
-es/admission/execution_roots_linux.go:decodeLinuxMountInfoPath
 es/admission/execution_roots_linux.go:linuxHasDescendantMount
 es/admission/execution_roots_linux.go:observeLinuxExecutionRoot
 es/admission/execution_roots_linux.go:parseLinuxMountInfo
-es/admission/execution_roots_linux.go:parseLinuxMountInfoDevice
 es/admission/execution_roots_linux.go:platformObserveExecutionRoots
 es/admission/execution_roots_linux.go:readBoundedLinuxMountInfo
 es/admission/execution_roots_linux.go:readStableLinuxMountInfo
-es/admission/execution_roots_linux.go:validLinuxMountInfoToken
 es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 `)...)
 		inventory.reachable = linuxReachable
 		inventory.external = planInventoryOccurrences(`
-builtin.append 22
+builtin.append 20
 builtin.copy 3
 builtin.delete 1
-builtin.len 65
+builtin.len 51
 builtin.make 13
 bytes:bytes.Equal 1
 bytes:bytes.NewReader 1
@@ -9142,7 +9139,9 @@ encoding/json:encoding/json.NewDecoder 1
 errors:errors.Is 10
 errors:errors.Join 5
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
-fmt:fmt.Errorf 144
+execution-substrate/internal/mountinfo:(execution-substrate/internal/mountinfo.Record).IsNamespace 1
+execution-substrate/internal/mountinfo:execution-substrate/internal/mountinfo.ParseRecord 1
+fmt:fmt.Errorf 130
 fmt:fmt.Sprintf 4
 golang.org/x/sys/unix:golang.org/x/sys/unix.Close 37
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
@@ -9177,7 +9176,7 @@ path/filepath:path/filepath.Dir 1
 path/filepath:path/filepath.IsAbs 2
 path/filepath:path/filepath.Join 11
 path/filepath:path/filepath.ToSlash 1
-path:path.Clean 4
+path:path.Clean 3
 path:path.Dir 1
 path:path.IsAbs 2
 path:path.Join 4
@@ -9186,21 +9185,15 @@ slices:slices.Compact 1
 slices:slices.Sort 1
 slices:slices.SortFunc 1
 strconv:strconv.Itoa 2
-strconv:strconv.ParseUint 4
-strings:(*strings.Builder).Grow 1
-strings:(*strings.Builder).String 1
-strings:(*strings.Builder).WriteByte 5
 strings:strings.Clone 2
 strings:strings.Compare 1
 strings:strings.ContainsRune 1
 strings:strings.Cut 2
-strings:strings.Fields 1
-strings:strings.HasPrefix 6
-strings:strings.IndexByte 1
+strings:strings.HasPrefix 4
 strings:strings.Join 2
 strings:strings.LastIndexByte 2
 strings:strings.NewReader 1
-strings:strings.Split 7
+strings:strings.Split 6
 strings:strings.TrimPrefix 5
 strings:strings.TrimSpace 8
 `)
