@@ -206,7 +206,7 @@ func TestAGSUpgradeRefusesStrictJSONOddities(t *testing.T) {
 
 	t.Run("nested too deeply", func(t *testing.T) {
 		h := newAGSRuleHost(t)
-		deep := strings.Repeat("[", 10000) + strings.Repeat("]", 10000)
+		deep := strings.Repeat("[", 100000) + strings.Repeat("]", 100000)
 		h.write(agsUpgradeConfig, withMember(t, h.read(agsUpgradeConfig), `"note": `+deep), 0o640)
 		before := h.tree()
 		report, _, code := h.check()
