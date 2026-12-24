@@ -11,7 +11,9 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -38,18 +40,26 @@ for key, value in list(overrides.items()):
 sys.exit(mod.main(sys.argv[3:], mod.Layout(**overrides)))
 `
 
-// The fake docker reads the running containers and their mounts from a file.
+// The fake docker reads the running containers and their mounts from a file. A
+// container with null for its mounts is gone once it was listed, and docker
+// cannot inspect one with false.
 const identityServicesFakeDocker = `import json, os, sys
-containers = json.load(open(%q))
+containers = json.load(open(%[1]q))
 args = sys.argv[1:]
 if os.umask(0) != 0o077:
     sys.exit("fake docker: others may open what this helper's commands create")
 if args == ["ps", "--quiet", "--no-trunc"]:
     print("\n".join(containers))
 elif args[:3] == ["inspect", "--format", "{{range .Mounts}}{{println .Source}}{{end}}"] and len(args) == 4:
-    print("\n".join(containers[args[3]]))
+    mounts = containers[args[3]]
+    if mounts is None:
+        del containers[args[3]]
+        json.dump(containers, open(%[1]q, "w"))
+    if not isinstance(mounts, list):
+        sys.exit("fake docker: cannot inspect " + args[3])
+    print("\n".join(mounts))
 else:
-    sys.exit("fake docker: unexpected arguments %%r" %% (args,))
+    sys.exit("fake docker: unexpected arguments " + repr(args))
 `
 
 // identityServicesESUnit is es.service as the box has it: the SPIRE agent
@@ -82,6 +92,18 @@ ExecStart=/usr/local/bin/es
 WantedBy=multi-user.target
 `
 
+// spireProcess puts a process with this command line into a fake /proc.
+func spireProcess(t *testing.T, procDir string, pid int, argv ...string) {
+	t.Helper()
+	dir := filepath.Join(procDir, strconv.Itoa(pid))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte(strings.Join(argv, "\x00")+"\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // identityServicesBox is a box whose units are sleeping processes. Tests that
 // switch the services on with a real SPIRE build theirs from
 // newSPIREAgentHelperBox.
@@ -89,8 +111,10 @@ type identityServicesBox struct {
 	*spireAgentHelperBox
 	esUnit     string
 	esConfig   string
+	configLock string
 	containers string
 	backups    string
+	proc       string
 	vaultPID   int
 }
 
@@ -134,6 +158,7 @@ func newIdentityServicesBox(t *testing.T) *identityServicesBox {
 		"systemd_unit_dir":               b.unitDir,
 		"lock_path":                      filepath.Join(b.root, "run/lock/lock"),
 		"systemctl_bin":                  b.systemctl,
+		"proc_dir":                       emptyProcDir(t, b.root),
 		"unit_stop_timeout_seconds":      2,
 		"dependent_unit_timeout_seconds": 2,
 		"poll_interval_seconds":          0.05,
@@ -170,25 +195,16 @@ func withIdentityServices(b *spireAgentHelperBox) *identityServicesBox {
 		spireAgentHelperBox: b,
 		esUnit:              filepath.Join(b.unitDir, "es.service"),
 		esConfig:            filepath.Join(b.root, "es.json"),
+		configLock:          filepath.Join(b.root, "run/user-identity.lock"),
 		containers:          filepath.Join(b.root, "containers.json"),
 		backups:             filepath.Join(b.root, "backups"),
+		proc:                filepath.Join(b.root, "proc"),
 	}
-	var units map[string]any
-	unitsPath := filepath.Join(b.stateDir, "units.json")
-	if err := json.Unmarshal(spireAgentHelperRead(b.t, unitsPath), &units); err != nil {
-		b.t.Fatal(err)
-	}
-	sleepBin, err := exec.LookPath("sleep")
-	if err != nil {
-		b.t.Fatal(err)
-	}
-	argv := []string{sleepBin, "100000"}
-	units["vault.service"] = map[string]any{"argv": argv, "requires": []string{}}
-	units["es.service"] = map[string]any{"argv": argv, "requires": []string{}, "unit_file": box.esUnit, "reads_requires": true}
-	b.writeJSON(unitsPath, units)
+	box.sleeping("vault.service", nil)
+	box.es(nil)
 	b.write(box.esUnit, identityServicesESUnit, 0o644)
 	b.writeJSON(box.esConfig, map[string]any{"execution": map[string]any{}})
-	b.writeJSON(box.containers, map[string][]string{"c0ffee0000000000": {"/srv/execution/staging/run-1"}})
+	b.writeJSON(box.containers, map[string][]string{"c0ffee0000000000": {"/srv/execution/staging/run-1", filepath.Dir(b.agentSock) + "-notes"}})
 	docker := filepath.Join(b.root, "bin", "docker")
 	b.write(docker, "#!"+b.python+"\n"+fmt.Sprintf(identityServicesFakeDocker, box.containers), 0o755)
 	source := filepath.Join(b.root, "src")
@@ -199,6 +215,7 @@ func withIdentityServices(b *spireAgentHelperBox) *identityServicesBox {
 		b.write(filepath.Join(source, name), string(spireAgentHelperRead(b.t, filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", name))), 0o644)
 	}
 	b.setLayout("es_config", box.esConfig)
+	b.setLayout("config_lock_path", box.configLock)
 	b.setLayout("docker_bin", docker)
 	b.setLayout("backup_root", box.backups)
 	b.ctl("daemon-reload")
@@ -208,7 +225,7 @@ func withIdentityServices(b *spireAgentHelperBox) *identityServicesBox {
 }
 
 // expectVaultUntouched checks that Vault runs on as it did from the start,
-// and that the helper gave systemd no command that names it.
+// and that the helper only asked systemd about it.
 func (b *identityServicesBox) expectVaultUntouched() {
 	b.t.Helper()
 	_, err := os.Stat(filepath.Join(b.stateDir, "vault.service.enabled"))
@@ -217,7 +234,7 @@ func (b *identityServicesBox) expectVaultUntouched() {
 	}
 	named := []string{}
 	for _, line := range strings.Split(string(spireAgentHelperRead(b.t, filepath.Join(b.stateDir, "systemctl.log"))), "\n") {
-		if strings.Contains(line, "vault") {
+		if strings.Contains(line, "vault") && !strings.HasPrefix(line, `["show", `) {
 			named = append(named, line)
 		}
 	}
@@ -226,7 +243,8 @@ func (b *identityServicesBox) expectVaultUntouched() {
 	}
 }
 
-func (b *identityServicesBox) services(args ...string) spireAgentHelperRun {
+// servicesCommand is a run of the helper that has not started yet.
+func (b *identityServicesBox) servicesCommand(args ...string) *exec.Cmd {
 	b.t.Helper()
 	driver := filepath.Join(b.root, "identity-services-driver.py")
 	b.write(driver, identityServicesDriver, 0o644)
@@ -234,6 +252,12 @@ func (b *identityServicesBox) services(args ...string) spireAgentHelperRun {
 	cmd := exec.Command(b.python, append(full, "--json")...)
 	cmd.Dir = executionSubstrateRepoRoot
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
+	return cmd
+}
+
+func (b *identityServicesBox) services(args ...string) spireAgentHelperRun {
+	b.t.Helper()
+	cmd := b.servicesCommand(args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	run := spireAgentHelperRun{}
@@ -268,6 +292,40 @@ func (b *identityServicesBox) expectStates(want string) {
 			b.t.Errorf("%s is %q, want %q", unit, state, want)
 		}
 	}
+}
+
+// unit adds a unit to the fake systemd.
+func (b *identityServicesBox) unit(name string, fields map[string]any) {
+	b.t.Helper()
+	path := filepath.Join(b.stateDir, "units.json")
+	var units map[string]any
+	if err := json.Unmarshal(spireAgentHelperRead(b.t, path), &units); err != nil {
+		b.t.Fatal(err)
+	}
+	units[name] = fields
+	b.writeJSON(path, units)
+}
+
+// sleeping makes the unit a sleeping process, with more fields.
+func (b *identityServicesBox) sleeping(name string, more map[string]any) {
+	b.t.Helper()
+	fields := map[string]any{"argv": []string{"/bin/sleep", "100000"}, "requires": []string{}}
+	maps.Copy(fields, more)
+	b.unit(name, fields)
+}
+
+// es makes es.service a unit that takes what it requires from its files. It
+// started after es.json last changed.
+func (b *identityServicesBox) es(more map[string]any) {
+	b.t.Helper()
+	fields := map[string]any{"unit_file": b.esUnit, "reads_requires": true}
+	maps.Copy(fields, more)
+	props := map[string]string{"ExecMainStartTimestamp": "@9999999999"}
+	if own, ok := fields["props"].(map[string]string); ok {
+		maps.Copy(props, own)
+	}
+	fields["props"] = props
+	b.sleeping("es.service", fields)
 }
 
 // everything is all that off may not change without --apply.
@@ -388,17 +446,21 @@ func TestRemoteAlphaIdentityServicesOffFinishesWhatIsLeft(t *testing.T) {
 }
 
 // Every way in which a unit file ties ES to one of the services goes, and only
-// from the [Unit] section. What ties it to another unit stays, Vault included.
+// from the [Unit] section. What ties it to another unit stays, Vault included,
+// and so do settings over several lines that name none of the services.
 func TestRemoteAlphaIdentityServicesOffRemovesEveryKindOfDependency(t *testing.T) {
 	b := newIdentityServicesBox(t)
-	kinds := []string{"Requires", "Requisite", "BindsTo", "PartOf", "Upholds", "Wants", "After"}
-	unit, want := "[Unit]\n", "[Unit]\n"
+	kinds := []string{"Requires", "Requisite", "BindsTo", "PartOf", "Upholds", "Wants", "StopPropagatedFrom", "After"}
+	// Two backslashes at the end of a line do not join it with the next one.
+	unit := "[Unit]\nDescription=two \\\\\n"
+	want := unit
 	for _, kind := range kinds {
 		unit += kind + "=vault.service spire-server.service\n"
 		want += kind + "=vault.service\n"
 	}
 	// systemd skips a section whose name starts with X-.
-	const rest = "[X-Notes]\nAfter=spire-server.service\n"
+	const rest = "Documentation=man:es(8) \\\n# Requires=spire-agent.service\n  man:nomad(8)\nRequires=ars.service \\\n  nomad.service\n" +
+		"# After= \\\n[X-Notes]\nAfter=spire-server.service\n"
 	b.write(b.esUnit, unit+rest, 0o644)
 	b.ctl("daemon-reload")
 	b.services("off", "--apply").expect(t, 0, "off")
@@ -413,7 +475,7 @@ func TestRemoteAlphaIdentityServicesOffRemovesEveryKindOfDependency(t *testing.T
 func TestRemoteAlphaIdentityServicesOffFindsEveryKindOfUser(t *testing.T) {
 	b := newIdentityServicesBox(t)
 	server := func(props map[string]string) {
-		b.unit("spire-server.service", map[string]any{"argv": []string{"/bin/sleep", "100000"}, "requires": []string{}, "props": props})
+		b.sleeping("spire-server.service", map[string]any{"props": props})
 	}
 	refused := func(what, user string) {
 		t.Helper()
@@ -423,7 +485,7 @@ func TestRemoteAlphaIdentityServicesOffFindsEveryKindOfUser(t *testing.T) {
 			t.Errorf("%s: the message is %q", what, message)
 		}
 	}
-	for _, property := range []string{"RequiredBy", "RequisiteOf", "BoundBy", "ConsistsOf", "UpheldBy", "WantedBy"} {
+	for _, property := range []string{"RequiredBy", "RequisiteOf", "BoundBy", "ConsistsOf", "UpheldBy", "WantedBy", "PropagatesStopTo", "TriggeredBy"} {
 		server(map[string]string{property: "backup.service"})
 		refused(property, "backup.service")
 	}
@@ -445,13 +507,13 @@ func TestRemoteAlphaIdentityServicesOffFindsEveryKindOfUser(t *testing.T) {
 	}
 }
 
-// Off says so when a service does not stop, and when ES did not keep running.
+// Off says so when a service does not stop, and when ES or Vault did not keep
+// running.
 func TestRemoteAlphaIdentityServicesOffFailures(t *testing.T) {
 	needsIdentityServicesHost(t)
-	sleeping := func(more map[string]any) map[string]any {
-		unit := map[string]any{"argv": []string{"/bin/sleep", "100000"}, "requires": []string{}}
-		maps.Copy(unit, more)
-		return unit
+	// A tie to the SPIRE agent that systemd does not show from the agent's side.
+	hidden := func(b *identityServicesBox) {
+		b.sleeping("spire-agent.service", map[string]any{"requires": []string{"spire-server.service"}, "props": map[string]string{"RequiredBy": ""}})
 	}
 	for name, tc := range map[string]struct {
 		change func(*identityServicesBox)
@@ -459,14 +521,44 @@ func TestRemoteAlphaIdentityServicesOffFailures(t *testing.T) {
 	}{
 		"the SPIRE server does not stop": {
 			func(b *identityServicesBox) {
-				b.unit("spire-server.service", sleeping(map[string]any{"props": map[string]string{"ActiveState": "deactivating"}}))
+				b.sleeping("spire-server.service", map[string]any{"props": map[string]string{"ActiveState": "deactivating"}})
 			}, "spire-server.service is deactivating and disabled after systemctl disable --now",
 		},
 		"ES stops with the SPIRE agent": {
 			func(b *identityServicesBox) {
-				b.unit("es.service", sleeping(map[string]any{"requires": []string{"spire-agent.service"}, "unit_file": b.esUnit}))
-				b.unit("spire-agent.service", sleeping(map[string]any{"requires": []string{"spire-server.service"}, "props": map[string]string{"RequiredBy": ""}}))
+				b.es(map[string]any{"requires": []string{"spire-agent.service"}, "reads_requires": false})
+				hidden(b)
 			}, "es.service stopped or restarted during these steps; look at it with systemctl status es.service",
+		},
+		"Vault stops with the SPIRE agent": {
+			func(b *identityServicesBox) {
+				b.sleeping("vault.service", map[string]any{"requires": []string{"spire-agent.service"}})
+				hidden(b)
+			}, "vault.service stopped or restarted during these steps; look at it with systemctl status vault.service",
+		},
+		"the SPIRE server's unit leaves a server behind": {
+			func(b *identityServicesBox) {
+				away := filepath.Join(b.root, "away")
+				spireProcess(b.t, away, 4242, "/usr/local/bin/spire-server", "run")
+				b.sleeping("spire-server.service", map[string]any{"leaves": []string{filepath.Join(away, "4242"), filepath.Join(b.proc, "4242")}})
+			}, "SPIRE is not off after these steps: process 4242 runs spire-server outside systemd's units; end it with sudo kill 4242",
+		},
+		"the timer is on again after the SPIRE server stopped": {
+			func(b *identityServicesBox) {
+				again := filepath.Join(b.root, "again")
+				b.write(again, "", 0o644)
+				b.sleeping("spire-server.service", map[string]any{"leaves": []string{again, filepath.Join(b.stateDir, identityServicesTimer+".enabled")}})
+			}, "SPIRE is not off after these steps: " + identityServicesTimer + " is on, spire-agent.service is off, spire-server.service is off",
+		},
+		"the lock of the ES configuration is a link": {
+			func(b *identityServicesBox) {
+				if err := os.Symlink(b.esConfig, b.configLock); err != nil {
+					b.t.Fatal(err)
+				}
+			}, "Too many levels of symbolic links",
+		},
+		"docker cannot tell a container's folders": {
+			func(b *identityServicesBox) { b.write(b.containers, `{"0123456789abcdef": false}`, 0o644) }, "cannot inspect 0123456789abcdef",
 		},
 		"others can open the folder for the old files": {
 			func(b *identityServicesBox) {
@@ -541,6 +633,54 @@ func TestRemoteAlphaIdentityServicesOffRefusals(t *testing.T) {
 				b.writeJSON(b.esConfig, map[string]any{"execution": map[string]any{"spire_workload_api_socket_path": ""}})
 			}, "upgrade ES first with scripts/remote_alpha_upgrade_es.sh",
 		},
+		"ES may have started before its configuration changed": {
+			func(b *identityServicesBox) {
+				b.es(map[string]any{"props": map[string]string{"ExecMainStartTimestamp": "@1"}})
+			},
+			"es.service may have started before ",
+		},
+		"systemd does not say when ES started": {
+			func(b *identityServicesBox) {
+				b.es(map[string]any{"props": map[string]string{"ExecMainStartTimestamp": ""}})
+			},
+			"finish the ES binary deployment, which restarts ES, or restart it if it is up to date",
+		},
+		"another tool changes the ES configuration": {
+			func(b *identityServicesBox) { b.hold(b.configLock) },
+			"the ES upgrade (scripts/remote_alpha_upgrade_es.sh)",
+		},
+		"others can open the lock of the ES configuration": {
+			func(b *identityServicesBox) { b.write(b.configLock, "", 0o644) },
+			"it must be a file of root that no one else can open",
+		},
+		"the lock of the ES configuration is no regular file": {
+			func(b *identityServicesBox) {
+				if err := syscall.Mkfifo(b.configLock, 0o600); err != nil {
+					b.t.Fatal(err)
+				}
+			}, "it must be a file of root that no one else can open",
+		},
+		"a SPIRE server runs that systemd does not know": {
+			func(b *identityServicesBox) {
+				spireProcess(b.t, b.proc, 4242, "/opt/spire-server", "run", "-config", "server.conf")
+			}, "process 4242 runs spire-server outside systemd's units; end it with sudo kill 4242, then run this again",
+		},
+		"two SPIRE programs run that systemd does not know": {
+			func(b *identityServicesBox) {
+				spireProcess(b.t, b.proc, 4242, "spire-server", "run")
+				spireProcess(b.t, b.proc, 977, "spire-agent", "run")
+			}, "process 977 runs spire-agent, process 4242 runs spire-server outside systemd's units; end them with sudo kill 977 4242, then run this again",
+		},
+		"the SPIRE agent runs without a unit file": {
+			func(b *identityServicesBox) {
+				b.sleeping("spire-agent.service", map[string]any{"unit_file": filepath.Join(b.unitDir, "spire-agent.service")})
+			}, "spire-agent.service is active without a unit file; run sudo systemctl stop spire-agent.service, then run this again",
+		},
+		"the SPIRE agent failed and has no unit file": {
+			func(b *identityServicesBox) {
+				b.sleeping("spire-agent.service", map[string]any{"unit_file": filepath.Join(b.unitDir, "spire-agent.service"), "props": map[string]string{"ActiveState": "failed"}})
+			}, "spire-agent.service is failed without a unit file; run sudo systemctl reset-failed spire-agent.service, then run this again",
+		},
 		"no ES configuration": {
 			func(b *identityServicesBox) { _ = os.Remove(b.esConfig) }, "cannot tell whether ES uses SPIRE",
 		},
@@ -560,6 +700,20 @@ func TestRemoteAlphaIdentityServicesOffRefusals(t *testing.T) {
 				b.writeJSON(b.containers, map[string][]string{"0123456789abcdef": {"/run/spire"}})
 			}, "container 0123456789ab still has SPIRE's folder mounted",
 		},
+		"a run has a folder that holds SPIRE's": {
+			func(b *identityServicesBox) {
+				b.writeJSON(b.containers, map[string][]string{"0123456789abcdef": {"/srv", filepath.Join(b.root, "run")}})
+			}, "container 0123456789ab still has SPIRE's folder mounted",
+		},
+		"a run has the agent's folder by another name": {
+			func(b *identityServicesBox) {
+				link := filepath.Join(b.root, "link")
+				if err := os.Symlink(filepath.Join(b.root, "run"), link); err != nil {
+					b.t.Fatal(err)
+				}
+				b.writeJSON(b.containers, map[string][]string{"0123456789abcdef": {filepath.Join(link, "spire/sockets")}})
+			}, "container 0123456789ab still has SPIRE's folder mounted",
+		},
 		"a run has a file in the server's folder": {
 			func(b *identityServicesBox) {
 				b.writeJSON(b.containers, map[string][]string{"0123456789abcdef": {b.serverSock}, "fedcba9876543210": {b.agentSock}})
@@ -572,14 +726,45 @@ func TestRemoteAlphaIdentityServicesOffRefusals(t *testing.T) {
 		},
 		"Vault needs the SPIRE server": {
 			func(b *identityServicesBox) {
-				b.unit("vault.service", map[string]any{"argv": []string{"/bin/sleep", "100000"}, "requires": []string{"spire-server.service"}})
+				b.sleeping("vault.service", map[string]any{"requires": []string{"spire-server.service"}})
 			}, "vault.service needs spire-server.service",
 		},
-		"a dependency over two lines": {
+		"a dependency over several lines": {
 			func(b *identityServicesBox) {
 				b.write(b.esUnit, "[Unit]\nRequires=spire-agent.service \\\n  ars.service\n", 0o644)
+			}, "es.service breaks its Requires= over several lines, which this helper does not edit; put it on one line",
+		},
+		"the name on the second line": {
+			func(b *identityServicesBox) {
+				b.write(b.esUnit, "[Unit]\nBindsTo=ars.service \\\n# a comment\n  spire-agent.service\n", 0o644)
+			}, "es.service breaks its BindsTo= over several lines",
+		},
+		"the name after a backslash without a space": {
+			func(b *identityServicesBox) {
+				b.write(b.esUnit, "[Unit]\nRequires=ars.service\\\nspire-agent.service", 0o644)
+			}, "es.service breaks its Requires= over several lines",
+		},
+		"the file ends in a backslash": {
+			func(b *identityServicesBox) {
+				b.write(b.esUnit, "[Unit]\nRequires=ars.service \\\n spire-agent.service \\", 0o644)
+			}, "es.service breaks its Requires= over several lines",
+		},
+		"the name on the second line of a drop-in": {
+			func(b *identityServicesBox) {
+				dropIn := filepath.Join(b.esUnit+".d", "10-order.conf")
+				if err := os.Mkdir(filepath.Dir(dropIn), 0o755); err != nil {
+					b.t.Fatal(err)
+				}
+				b.write(dropIn, "[Unit]\nRequires=ars.service \\\n  spire-agent.service\n", 0o644)
+			}, "10-order.conf breaks its Requires= over several lines",
+		},
+		// Such as a link in es.service.requires.
+		"no file of es.service names what it needs": {
+			func(b *identityServicesBox) {
+				b.write(b.esUnit, "[Unit]\nAfter=spire-agent.service\nWants=spire-agent.service\n", 0o644)
+				b.es(map[string]any{"requires": []string{"spire-agent.service"}, "reads_requires": false})
 				b.ctl("daemon-reload")
-			}, "over two lines",
+			}, "es.service is in RequiredBy= of spire-agent.service, and no line of its unit file that this helper can edit says so; take it out by hand (systemctl cat es.service shows its files)",
 		},
 		"es.service is not where this helper edits": {
 			func(b *identityServicesBox) { b.setLayout("systemd_unit_dir", filepath.Join(b.root, "elsewhere")) }, "does not edit it",
@@ -601,23 +786,11 @@ func TestRemoteAlphaIdentityServicesOffRefusals(t *testing.T) {
 	}
 }
 
-// unit adds a unit to the fake systemd.
-func (b *identityServicesBox) unit(name string, fields map[string]any) {
-	b.t.Helper()
-	path := filepath.Join(b.stateDir, "units.json")
-	var units map[string]any
-	if err := json.Unmarshal(spireAgentHelperRead(b.t, path), &units); err != nil {
-		b.t.Fatal(err)
-	}
-	units[name] = fields
-	b.writeJSON(path, units)
-}
-
 // When systemd still ties ES to SPIRE after the edit, the old file comes
 // back and nothing is stopped.
 func TestRemoteAlphaIdentityServicesOffPutsTheUnitFileBack(t *testing.T) {
 	b := newIdentityServicesBox(t)
-	b.unit("es.service", map[string]any{"argv": []string{"/bin/sleep", "100000"}, "requires": []string{"spire-agent.service"}, "unit_file": b.esUnit})
+	b.es(map[string]any{"requires": []string{"spire-agent.service"}, "reads_requires": false})
 	before := b.everything()
 	run := b.services("off", "--apply")
 	run.expect(t, 1, "failed")
@@ -636,6 +809,215 @@ func TestRemoteAlphaIdentityServicesOffPutsTheUnitFileBack(t *testing.T) {
 	}
 }
 
+// A stop signal ends off, and a second one does not end it before the old file
+// is back and systemd has read it.
+func TestRemoteAlphaIdentityServicesOffPutsTheUnitFileBackThroughASecondSignal(t *testing.T) {
+	b := newIdentityServicesBox(t)
+	before := b.everything()
+	heldReloads := func() int {
+		data, _ := os.ReadFile(filepath.Join(b.stateDir, "held-reloads"))
+		return strings.Count(string(data), "\n")
+	}
+	hold := filepath.Join(b.stateDir, "hold-reload")
+	b.write(hold, "", 0o644)
+	cmd := b.servicesCommand("off", "--apply")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	b.waitFor("systemd to read the edited file", 20*time.Second, func() bool { return heldReloads() == 1 })
+	if got := string(spireAgentHelperRead(t, b.esUnit)); got != identityServicesESUnitAfter {
+		t.Fatalf("es.service is not edited yet:\n%s", got)
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	b.waitFor("systemd to read the old file", 20*time.Second, func() bool { return heldReloads() == 2 })
+	for _, sig := range []os.Signal{syscall.SIGTERM, syscall.SIGHUP, os.Interrupt} {
+		_ = cmd.Process.Signal(sig)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := os.Remove(hold); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	var report map[string]any
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil || report["result"] != "failed" || report["message"] != "stopped by SIGTERM" || !strings.Contains(fmt.Sprint(report["actions"]), "put "+b.esUnit+" back as before") {
+		t.Errorf("the stopped off reports (%v) %s", err, out.String())
+	}
+	delete(before, b.backups)
+	after := b.everything()
+	delete(after, b.backups)
+	if !reflect.DeepEqual(before, after) {
+		t.Errorf("a stopped off changed\n%v\nto\n%v", before, after)
+	}
+}
+
+// An off that a SIGKILL ended between the edit and systemd's reading of it
+// leaves a file that names no service and a systemd that still ties ES to
+// them. The next off has systemd read the file first.
+func TestRemoteAlphaIdentityServicesOffHasSystemdReadAnEditedFile(t *testing.T) {
+	b := newIdentityServicesBox(t)
+	b.write(b.esUnit, identityServicesESUnitAfter, 0o644)
+	esPID := b.pid("es.service")
+	plan := b.services("off")
+	plan.expect(t, 0, "planned")
+	if !strings.Contains(fmt.Sprint(plan.report["plan"]), "have systemd read the changed files of es.service (ES keeps running)") {
+		t.Errorf("the plan is %v", plan.report["plan"])
+	}
+	off := b.services("off", "--apply")
+	off.expect(t, 0, "off")
+	if !strings.Contains(fmt.Sprint(off.report["actions"]), "had systemd read es.service again; it no longer needs these services") {
+		t.Errorf("the actions are %v", off.report["actions"])
+	}
+	b.expectStates("off")
+	if b.pid("es.service") != esPID || esPID == 0 {
+		t.Errorf("ES had pid %d and has %d; it must keep running", esPID, b.pid("es.service"))
+	}
+	if kept := spireAgentHelperGlob(t, filepath.Join(b.backups, "*")); len(kept) != 0 {
+		t.Errorf("off kept old files although it edited none: %v", kept)
+	}
+}
+
+// ES reads es.json when it starts. systemd cuts its start time to the second,
+// so only a start in a later second is surely after the change.
+func TestRemoteAlphaIdentityServicesOffNeedsAnESFromAfterTheChange(t *testing.T) {
+	b := newIdentityServicesBox(t)
+	// A file that is moved into place keeps the time of its last edit.
+	if err := os.Chtimes(b.esConfig, time.Unix(1, 0), time.Unix(1, 0)); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(b.esConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := info.Sys().(*syscall.Stat_t).Ctim.Sec
+	started := func(second int64) {
+		b.es(map[string]any{"props": map[string]string{"ExecMainStartTimestamp": fmt.Sprintf("@%d", second)}})
+	}
+	started(changed)
+	b.services("off").expect(t, 1, "refused")
+	started(changed + 1)
+	b.services("off").expect(t, 0, "planned")
+	// An ES that does not run has no runs.
+	started(changed)
+	b.ctl("stop", "es.service")
+	b.services("off").expect(t, 0, "planned")
+}
+
+// A container that ends between docker's list and the look at its folders is
+// no user of SPIRE, and does not stop off.
+func TestRemoteAlphaIdentityServicesOffWithAContainerThatEnds(t *testing.T) {
+	b := newIdentityServicesBox(t)
+	b.write(b.containers, `{"0123456789abcdef": null, "fedcba9876543210": ["/srv"]}`, 0o644)
+	run := b.services("off")
+	run.expect(t, 0, "planned")
+	if detail := run.check("running containers")["detail"]; detail != "none of 2 has SPIRE's folder mounted" {
+		t.Errorf("the report says %q", detail)
+	}
+}
+
+// systemd's word is not enough: a SPIRE program that it does not know may
+// still hand out identities.
+func TestRemoteAlphaIdentityServicesFindsSPIREProgramsOutsideTheUnits(t *testing.T) {
+	b := newIdentityServicesBox(t)
+	// The units' own programs, other commands of theirs, and other programs.
+	spireProcess(t, b.proc, b.pid("spire-agent.service"), "/usr/local/bin/spire-agent", "run", "-config", "agent.conf")
+	spireProcess(t, b.proc, b.pid("spire-server.service"), "/usr/local/bin/spire-server", "run", "-config", "server.conf")
+	spireProcess(t, b.proc, 101, "/usr/local/bin/spire-agent", "healthcheck")
+	spireProcess(t, b.proc, 102, "/usr/local/bin/spire-server")
+	spireProcess(t, b.proc, 103, "/usr/bin/tail", "run", "spire-agent")
+	spireProcess(t, b.proc, 104)
+	if err := os.Mkdir(filepath.Join(b.proc, "105"), 0o755); err != nil { // it ended meanwhile
+		t.Fatal(err)
+	}
+	b.write(filepath.Join(b.proc, "uptime"), "", 0o644)
+	b.services("status").expect(t, 0, "on")
+	b.services("off").expect(t, 0, "planned")
+
+	stray := filepath.Join(b.proc, "4242")
+	const said = "process 4242 runs spire-agent outside systemd's units; end it with sudo kill 4242"
+	found := func(what string) {
+		t.Helper()
+		status := b.services("status")
+		status.expect(t, 1, "attention")
+		if check := status.check("SPIRE programs"); check["state"] != "attention" || check["detail"] != said {
+			t.Errorf("%s: status says %v", what, check)
+		}
+		if message := identityServicesMessage(status); message != "neither all on nor all off: "+said {
+			t.Errorf("%s: status sums up %q", what, message)
+		}
+		if check := b.agentHelper("status").check("SPIRE programs"); check["state"] != "attention" || check["detail"] != said {
+			t.Errorf("%s: the SPIRE agent helper says %v", what, check)
+		}
+		on := b.services("on", "--apply")
+		on.expect(t, 1, "refused")
+		if message := identityServicesMessage(on); message != said+", then run this again; nothing was changed" {
+			t.Errorf("%s: on says %q", what, message)
+		}
+	}
+	spireProcess(t, b.proc, 4242, "/usr/local/bin/spire-agent", "run", "-joinTokenFile", "token")
+	found("SPIRE is on")
+	for _, dir := range []string{stray, filepath.Join(b.proc, strconv.Itoa(b.pid("spire-agent.service"))), filepath.Join(b.proc, strconv.Itoa(b.pid("spire-server.service")))} {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.services("off", "--apply").expect(t, 0, "off")
+	b.services("status").expect(t, 0, "off")
+	spireProcess(t, b.proc, 4242, "/usr/local/bin/spire-agent", "run")
+	found("SPIRE is off")
+	for _, unit := range identityServicesUnits {
+		b.sleeping(unit, map[string]any{"unit_file": filepath.Join(b.unitDir, unit)})
+	}
+	found("the units are gone")
+}
+
+// An ES whose configuration names the socket cannot start a run without SPIRE.
+// Whoever switched SPIRE off by hand, or put an older es.json back, sees that.
+func TestRemoteAlphaIdentityServicesStatusOfAnOlderESWithoutSPIRE(t *testing.T) {
+	b := newIdentityServicesBox(t)
+	b.services("off", "--apply").expect(t, 0, "off")
+	b.writeJSON(b.esConfig, map[string]any{"execution": map[string]any{"spire_workload_api_socket_path": "/run/spire/sockets/agent.sock"}})
+	fails := b.esConfig + " names the SPIRE agent's socket, so every run of this ES fails without SPIRE; "
+	status := func(want string) {
+		t.Helper()
+		run := b.services("status")
+		run.expect(t, 1, "attention")
+		if message := identityServicesMessage(run); message != want {
+			t.Errorf("status says %q, want %q", message, want)
+		}
+	}
+	status(fails + "run sudo scripts/remote_alpha_identity_services.sh on --apply")
+	b.write(b.esConfig, "{", 0o644)
+	unread := b.services("status")
+	unread.expect(t, 0, "off")
+	if message := identityServicesMessage(unread); message != "switched off on purpose; sudo scripts/remote_alpha_identity_services.sh on --apply switches them on; "+b.esConfig+" is not an ES configuration" {
+		t.Errorf("with a broken ES configuration status says %q", message)
+	}
+	b.writeJSON(b.esConfig, map[string]any{"execution": map[string]any{"spire_workload_api_socket_path": "/run/spire/sockets/agent.sock"}})
+	for _, unit := range identityServicesUnits {
+		b.unit(unit, map[string]any{"argv": []string{"/bin/sleep", "1"}, "requires": []string{}, "unit_file": filepath.Join(b.unitDir, unit)})
+	}
+	status(fails + "upgrade ES with scripts/remote_alpha_upgrade_es.sh")
+}
+
+// While off is at work, no ES upgrade or restore puts another es.json in
+// place. on reads no es.json and needs no such lock.
+func TestRemoteAlphaIdentityServicesOnlyOffNeedsTheLockOfTheESConfiguration(t *testing.T) {
+	b := newIdentityServicesBox(t)
+	b.hold(b.configLock)
+	off := b.services("off")
+	off.expect(t, 1, "refused")
+	want := "the user identity helper (scripts/remote_alpha_user_identity.sh), the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh), " +
+		"the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh) or the recovery reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds " + b.configLock +
+		"; run this again once it has finished (fuser -v " + b.configLock + " lists each process that has it open); nothing was changed"
+	if message := identityServicesMessage(off); message != want {
+		t.Errorf("off says %q, want %q", message, want)
+	}
+	b.services("on").expect(t, 0, "on")
+	b.services("status").expect(t, 0, "on")
+}
+
 func TestRemoteAlphaIdentityServicesStatus(t *testing.T) {
 	b := newIdentityServicesBox(t)
 	config := string(spireAgentHelperRead(t, b.esConfig))
@@ -652,12 +1034,20 @@ func TestRemoteAlphaIdentityServicesStatus(t *testing.T) {
 		}
 	}
 	b.write(b.esConfig, config, 0o644)
+	b.es(map[string]any{"props": map[string]string{"ExecMainStartTimestamp": "@1"}})
+	if message := identityServicesMessage(b.services("status")); message != "es.service may have started before "+b.esConfig+" last changed, so its runs may still use them" {
+		t.Errorf("with an ES from before its configuration changed the message is %q", message)
+	}
+	b.es(nil)
 
 	// Stopped but still enabled, failed, and running but not enabled: someone
 	// or something else did that, and it is not "off".
 	b.ctl("stop", "spire-server.service")
 	stopped := b.services("status")
 	stopped.expect(t, 1, "attention")
+	if message := identityServicesMessage(stopped); message != "neither all on nor all off; run sudo scripts/remote_alpha_identity_services.sh off or on" {
+		t.Errorf("with a stopped server the message is %q", message)
+	}
 	if check := stopped.check("spire-server.service"); check["state"] != "attention" || check["detail"] != "inactive and enabled" {
 		t.Errorf("a stopped server is reported as %v", check)
 	}
@@ -685,7 +1075,7 @@ func (b *identityServicesBox) agentHelper(args ...string) spireAgentHelperRun {
 	if err := json.Unmarshal(spireAgentHelperRead(b.t, b.layoutPath), &layout); err != nil {
 		b.t.Fatal(err)
 	}
-	for _, key := range []string{"es_config", "docker_bin", "backup_root", "unit_stop_timeout_seconds"} {
+	for _, key := range []string{"es_config", "config_lock_path", "docker_bin", "backup_root", "unit_stop_timeout_seconds"} {
 		delete(layout, key)
 	}
 	full, module := b.layoutPath, b.module
@@ -707,7 +1097,7 @@ func TestRemoteAlphaSPIREAgentHelperWithSPIRESwitchedOff(t *testing.T) {
 	if message := identityServicesMessage(status); message != "SPIRE is switched off on purpose; "+on+" switches it on. Nothing else was checked" {
 		t.Errorf("status says %q", message)
 	}
-	for _, unit := range []string{"spire-server.service", "spire-agent.service"} {
+	for _, unit := range identityServicesUnits {
 		if check := status.check(unit); check["state"] != "ok" || check["detail"] != "switched off" {
 			t.Errorf("%s: %v", unit, check)
 		}
@@ -781,6 +1171,18 @@ func TestRemoteAlphaIdentityServicesAbsentUnits(t *testing.T) {
 	b.services("off", "--apply").expect(t, 0, "off")
 }
 
+// Every tool that asks whether SPIRE is switched off, or whether the running ES
+// has read its configuration, answers in the same way.
+func TestRemoteAlphaToolsJudgeSPIREAndTheRunningESAlike(t *testing.T) {
+	const (
+		agentHelper  = "scripts/internal/remote_alpha_spire_agent.py"
+		spireSwitch  = "scripts/internal/remote_alpha_identity_services.py"
+		boundaryTool = "scripts/internal/remote_alpha_runtime_security_boundary_check.sh"
+	)
+	requireSameBlock(t, [2]string{"# --- SPIRE's state ---\n", "# --- end of SPIRE's state ---\n"}, []string{agentHelper, upgradeESPython, boundaryTool})
+	requireSameBlock(t, [2]string{"# --- the running ES ---\n", "# --- end of the running ES ---\n"}, []string{spireSwitch, boundaryTool})
+}
+
 func TestRemoteAlphaIdentityServicesUsage(t *testing.T) {
 	b := newIdentityServicesBox(t)
 	driver := filepath.Join(b.root, "identity-services-driver.py")
@@ -812,6 +1214,29 @@ func (b *identityServicesBox) expectNoRun() {
 	}
 }
 
+// hold keeps another process on the lock at path until the test ends.
+func (b *identityServicesBox) hold(path string) {
+	b.t.Helper()
+	b.write(path, "", 0o600)
+	held := exec.Command(b.python, "-I", "-c", "import fcntl, sys; f = open(sys.argv[1], 'w'); fcntl.flock(f, fcntl.LOCK_EX); print('held', flush=True); sys.stdin.read()", path)
+	held.Dir = b.root
+	stdin, err := held.StdinPipe()
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	stdout, err := held.StdoutPipe()
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	if err := held.Start(); err != nil {
+		b.t.Fatal(err)
+	}
+	b.t.Cleanup(func() { _ = stdin.Close(); _ = held.Wait() })
+	if _, err := stdout.Read(make([]byte, 4)); err != nil {
+		b.t.Fatal(err)
+	}
+}
+
 // The helper and the SPIRE agent helper share one lock.
 func TestRemoteAlphaIdentityServicesTakesTheSPIREAgentHelpersLock(t *testing.T) {
 	b := newIdentityServicesBox(t)
@@ -819,23 +1244,7 @@ func TestRemoteAlphaIdentityServicesTakesTheSPIREAgentHelpersLock(t *testing.T) 
 	if err := os.Mkdir(filepath.Dir(lock), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	held := exec.Command(b.python, "-I", "-c", "import fcntl, sys; f = open(sys.argv[1], 'w'); fcntl.flock(f, fcntl.LOCK_EX); print('held', flush=True); sys.stdin.read()", lock)
-	held.Dir = b.root
-	stdin, err := held.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdout, err := held.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := held.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = stdin.Close(); _ = held.Wait() }()
-	if _, err := stdout.Read(make([]byte, 4)); err != nil {
-		t.Fatal(err)
-	}
+	b.hold(lock)
 	for _, mode := range []string{"off", "on"} {
 		run := b.services(mode, "--apply")
 		run.expect(t, 1, "refused")
@@ -870,10 +1279,14 @@ func TestRemoteAlphaIdentityServicesLayoutPinsBoxValues(t *testing.T) {
 		"dependent_units": []any{},
 		"es_unit":         "es.service",
 		"es_config":       "/etc/execution-substrate/es.json",
+		"vault_unit":      "vault.service",
 		"docker_bin":      "/usr/bin/docker",
 		"backup_root":     "/var/backups/execution-substrate-identity-services",
 		"required_euid":   0.0,
 		"agent_socket":    "/run/spire/sockets/agent.sock",
+		"proc_dir":        "/proc",
+		// The lock of the ES upgrade and the user identity helper.
+		"config_lock_path": "/run/execution-substrate-remote-alpha-user-identity.lock",
 	}
 	for key, value := range want {
 		if !reflect.DeepEqual(layout[key], value) {
@@ -893,6 +1306,7 @@ func TestRemoteAlphaIdentityServicesOffAndOnAgainstRealSPIRE(t *testing.T) {
 	}
 	spire.helper("pin", "--apply").expect(t, 0, "ok")
 	b := withIdentityServices(spire)
+	b.setLayout("proc_dir", "/proc")
 	b.ctl("enable", "--now", "es.service")
 	b.expectStates("on")
 	esPID := b.pid("es.service")
@@ -940,6 +1354,37 @@ func TestRemoteAlphaIdentityServicesOffAndOnAgainstRealSPIRE(t *testing.T) {
 	}
 
 	b.services("off", "--apply").expect(t, 0, "off")
+	server := exec.Command(b.realServer, "run", "-config", b.serverConf)
+	server.Dir = b.root
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stray := fmt.Sprintf("process %d runs spire-server outside systemd's units; end it with sudo kill %[1]d", server.Process.Pid)
+	unknown := b.services("status")
+	unknown.expect(t, 1, "attention")
+	if check := unknown.check("SPIRE programs"); check["detail"] != stray {
+		t.Errorf("with a SPIRE server that systemd does not know, status says %v, want %q", check, stray)
+	}
+	_ = server.Process.Kill()
+	_ = server.Wait()
+	b.expectStates("off")
+
+	// on checks SPIRE as a whole at its end.
+	b.setLayout("proc_dir", b.proc)
+	away := filepath.Join(b.root, "away")
+	spireProcess(t, away, 4242, "/usr/local/bin/spire-agent", "run")
+	b.unit(identityServicesTimer, map[string]any{"timer": true, "requires": []string{}, "leaves": []string{filepath.Join(away, "4242"), filepath.Join(b.proc, "4242")}})
+	beside := b.services("on", "--apply")
+	beside.expect(t, 1, "failed")
+	if message := identityServicesMessage(beside); message != "SPIRE is not on after these steps: process 4242 runs spire-agent outside systemd's units; end it with sudo kill 4242" {
+		t.Errorf("with an agent that systemd does not know, on says %q", message)
+	}
+	if err := os.RemoveAll(filepath.Join(b.proc, "4242")); err != nil {
+		t.Fatal(err)
+	}
+	b.unit(identityServicesTimer, map[string]any{"timer": true, "requires": []string{}})
+	b.services("off", "--apply").expect(t, 0, "off")
+
 	b.setLayout("dependent_unit_timeout_seconds", 1)
 	b.unit(identityServicesTimer, map[string]any{"timer": true, "requires": []string{}, "props": map[string]string{"ActiveState": "activating"}})
 	stuck := b.services("on", "--apply")

@@ -373,30 +373,35 @@ var sharedBuildBlockCarriers = []string{upgradeAGSPython, upgradeESPython, deplo
 
 func TestAGSAndESUpgradesCheckTheBuildInputsAlike(t *testing.T) {
 	for _, markers := range sharedBuildBlocks {
-		start, end := markers[0], markers[1]
-		var blocks []string
-		for _, path := range sharedBuildBlockCarriers {
-			source := mustRead(t, repoPath(path))
-			i, j := strings.Index(source, start), strings.Index(source, end)
-			if i < 0 || j < i || strings.Count(source, start) != 1 || strings.Count(source, end) != 1 {
-				t.Fatalf("%s does not hold the block %q once", path, strings.TrimSpace(start))
-			}
-			blocks = append(blocks, source[i:j+len(end)])
+		requireSameBlock(t, markers, sharedBuildBlockCarriers)
+	}
+}
+
+// requireSameBlock checks that the files carry the block between the two lines
+// word for word, and that the block names the files that carry it, and no other
+// (N93-1 of check 5 of the AGS upgrade).
+func requireSameBlock(t *testing.T, markers [2]string, carriers []string) {
+	t.Helper()
+	start, end := markers[0], markers[1]
+	var blocks []string
+	for _, path := range carriers {
+		source := mustRead(t, repoPath(path))
+		i, j := strings.Index(source, start), strings.Index(source, end)
+		if i < 0 || j < i || strings.Count(source, start) != 1 || strings.Count(source, end) != 1 {
+			t.Fatalf("%s does not hold the block %q once", path, strings.TrimSpace(start))
 		}
-		for k := 1; k < len(blocks); k++ {
-			if blocks[k] != blocks[0] {
-				t.Errorf("the blocks %q of %s and %s differ", strings.TrimSpace(start), sharedBuildBlockCarriers[0], sharedBuildBlockCarriers[k])
-			}
+		blocks = append(blocks, source[i:j+len(end)])
+	}
+	for k := 1; k < len(blocks); k++ {
+		if blocks[k] != blocks[0] {
+			t.Errorf("the blocks %q of %s and %s differ", strings.TrimSpace(start), carriers[0], carriers[k])
 		}
-		// The block names the files that carry it, and no other (N93-1 of
-		// check 5 of the AGS upgrade).
-		named := regexp.MustCompile(`scripts/[A-Za-z0-9_./-]+\.[A-Za-z]+`).FindAllString(blocks[0], -1)
-		sort.Strings(named)
-		named = slices.Compact(named)
-		carriers := slices.Sorted(slices.Values(sharedBuildBlockCarriers))
-		if !slices.Equal(named, carriers) {
-			t.Errorf("the block %q names %v as its carriers, want %v", strings.TrimSpace(start), named, carriers)
-		}
+	}
+	named := regexp.MustCompile(`scripts/[A-Za-z0-9_./-]+\.[A-Za-z]+`).FindAllString(blocks[0], -1)
+	sort.Strings(named)
+	named = slices.Compact(named)
+	if want := slices.Sorted(slices.Values(carriers)); !slices.Equal(named, want) {
+		t.Errorf("the block %q names %v as its carriers, want %v", strings.TrimSpace(start), named, want)
 	}
 }
 

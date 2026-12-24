@@ -7,10 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 const defaultFakeNomadExecStart = "{ path=/usr/bin/nomad ; argv[]=/usr/bin/nomad agent -config=/etc/nomad.d ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
@@ -22,7 +24,8 @@ func runRemoteRuntimeSecurityBoundaryCheckScript(t *testing.T, env []string, arg
 	cmdArgs := append([]string{scriptPath}, args...)
 	cmd := exec.Command("/bin/bash", cmdArgs...)
 	cmd.Dir = executionSubstrateRepoRoot
-	cmd.Env = env
+	// Other tests run a real SPIRE beside this one. env may name another folder.
+	cmd.Env = append([]string{"REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_PROC_DIR=" + t.TempDir()}, env...)
 	return cmd.CombinedOutput()
 }
 
@@ -1007,41 +1010,68 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckMissingToolsStayHonest(t *testin
 }
 
 // TestRemoteAlphaRuntimeSecurityBoundaryCheckRunIdentities: what the checker
-// says of SPIRE, Vault and the runs, by what es.json names and by whether
-// SPIRE runs, is switched off or stopped by itself. A Vault that is off is
-// never a normal state: the checker has no words for it.
+// says of SPIRE, Vault and the runs, by what es.json names, by whether ES
+// started since and by whether SPIRE runs, is switched off or neither. A Vault
+// that is off is never a normal state: the checker has no words for it.
 func TestRemoteAlphaRuntimeSecurityBoundaryCheckRunIdentities(t *testing.T) {
 	t.Parallel()
 
+	// box is what systemd says: LoadState, ActiveState, UnitFileState and
+	// MainPID of SPIRE's units, and when ES started. Every process is a SPIRE
+	// program.
+	type box struct {
+		timer, agent, server, esStart string
+		processes                     map[int]string
+		noProc                        bool
+	}
 	const (
-		on      = "active enabled"
-		off     = "inactive disabled"
-		stopped = "inactive enabled"
-		failed  = "failed disabled"
+		on      = "loaded active enabled 1234"
+		off     = "loaded inactive disabled 0"
+		stopped = "loaded inactive enabled 0"
+		failed  = "loaded failed disabled 0"
+		absent  = "not-found inactive  0"
+		later   = "@9999999999"
 	)
+	allOff := box{timer: off, agent: off, server: off, esStart: later}
+	allOn := box{timer: on, agent: on, server: on, esStart: later}
 	surfacesOfRuns := []string{"spire_helper_private_socket_traversal", "workload_visible_identity_endpoint_contract", "workload_zone_handoff_posture"}
-	run := func(t *testing.T, services string, writeConfig func(path string)) map[string]any {
+	run := func(t *testing.T, host box, writeConfig func(path string)) map[string]any {
 		t.Helper()
-		fakeBin := t.TempDir()
-		active, enabled, _ := strings.Cut(services, " ")
+		fakeBin, proc := t.TempDir(), t.TempDir()
+		if host.noProc {
+			proc = filepath.Join(proc, "missing")
+		}
+		for pid, program := range host.processes {
+			spireProcess(t, proc, pid, "/usr/local/bin/"+program, "run")
+		}
 		writeExecutable(t, fakeBin, "systemctl", fmt.Sprintf(`#!/bin/sh
 [ "$1" = show ] || exit 1
+unit() {
+  IFS=' '
+  set -f
+  printf 'LoadState=%%s\nActiveState=%%s\nUnitFileState=%%s\nMainPID=%%s\n' "${1%%%% *}" "$(echo "$1" | cut -d' ' -f2)" "$(echo "$1" | cut -d' ' -f3)" "${1##* }"
+}
 case "$2" in
+  es.service)
+    [ "$*" = "show es.service --property=MainPID,ExecMainStartTimestamp --timestamp=unix" ] || exit 1
+    echo MainPID=77
+    echo ExecMainStartTimestamp=%s ;;
   vault) echo User=vault ;;
   spire-server|spire-agent) echo User=spire ;;
-  *) echo User=root; echo ActiveState=active; echo UnitFileState=enabled; exit 0 ;;
+  execution-substrate-spire-bundle-refresh.timer) unit '%s' ;;
+  spire-agent.service) unit '%s' ;;
+  spire-server.service) unit '%s' ;;
+  *) echo User=root ;;
 esac
-echo ActiveState=%s
-echo UnitFileState=%s
-`, active, enabled))
+`, host.esStart, host.timer, host.agent, host.server))
 		// The server's socket is there only while the server runs.
 		writeExecutable(t, fakeBin, "spire-server", fmt.Sprintf(`#!/bin/sh
 [ %q = active ] || exit 1
 printf 'Selector : unix:uid:0\nSelector : unix:gid:0\n'
-`, active))
+`, strings.Fields(host.server)[1]))
 		configPath := filepath.Join(t.TempDir(), "es.json")
 		writeConfig(configPath)
-		output, _ := runRemoteRuntimeSecurityBoundaryCheckScript(t, envWithPath(fakeBin), "--config-path", configPath)
+		output, _ := runRemoteRuntimeSecurityBoundaryCheckScript(t, envWithPath(fakeBin, "REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_PROC_DIR="+proc), "--config-path", configPath)
 		return parseRuntimeSecurityBoundaryOutput(t, output)
 	}
 	current := func(path string) {
@@ -1084,14 +1114,17 @@ printf 'Selector : unix:uid:0\nSelector : unix:gid:0\n'
 			t.Errorf("Vault logins: %v", handoff)
 		}
 	}
-	inventory := func(t *testing.T, payload map[string]any, state string) {
+	// inventory checks SPIRE's part of the inventory: its state, that of the
+	// timer, the agent and the server, and the programs outside them.
+	inventory := func(t *testing.T, payload map[string]any, state string, units [3]string, programs ...any) {
 		t.Helper()
-		services := mustJSONMapField(t, mustJSONMapField(t, payload, "runtime_inventory"), "services")
-		for name, want := range map[string]string{"vault": state, "spire-server": state, "spire-agent": state, "es": on} {
-			got := mustJSONMapField(t, services, name)
-			if fmt.Sprintf("%v %v", got["active_state"], got["unit_file_state"]) != want {
-				t.Errorf("%s: %v, want %s", name, got, want)
-			}
+		want := map[string]any{
+			"state":                  state,
+			"units":                  map[string]any{identityServicesUnits[0]: units[0], identityServicesUnits[1]: units[1], identityServicesUnits[2]: units[2]},
+			"programs_outside_units": append([]any{}, programs...),
+		}
+		if got := mustJSONMapField(t, mustJSONMapField(t, payload, "runtime_inventory"), "spire"); !reflect.DeepEqual(got, want) {
+			t.Errorf("SPIRE is %v, want %v", got, want)
 		}
 	}
 	const (
@@ -1100,9 +1133,9 @@ printf 'Selector : unix:uid:0\nSelector : unix:gid:0\n'
 	)
 
 	t.Run("switched off", func(t *testing.T) {
-		payload := run(t, off, current)
+		payload := run(t, allOff, current)
 		runsHaveNone(t, payload)
-		inventory(t, payload, off)
+		inventory(t, payload, "off", [3]string{"off", "off", "off"})
 		got := says(t, payload, "broad_root_selector_posture", "evidence_only", "info", "SPIRE is switched off, so its broad root selectors give no process an identity.", true)
 		if _, claims := got["selectors"]; claims || got["switched_off"] != true {
 			t.Errorf("selectors of a server that does not run: %v", got)
@@ -1112,25 +1145,67 @@ printf 'Selector : unix:uid:0\nSelector : unix:gid:0\n'
 		}
 	})
 	t.Run("switched on", func(t *testing.T) {
-		payload := run(t, on, current)
+		host := allOn
+		host.processes = map[int]string{1234: "spire-server"}
+		payload := run(t, host, current)
 		runsHaveNone(t, payload)
-		inventory(t, payload, on)
+		inventory(t, payload, "on", [3]string{"on", "on", "on"})
 		if got := says(t, payload, "broad_root_selector_posture", "accepted_compatibility_edge", "warning", rootSelectors, true); fmt.Sprint(got["selectors"]) != "[unix:gid:0 unix:uid:0]" || got["switched_off"] != false {
 			t.Errorf("selectors: %v", got)
 		}
 		says(t, payload, "vault_service_account_posture", "operator_owned_posture", "info", vaultOwned, true)
 	})
-	for _, state := range []string{stopped, failed} {
-		t.Run("neither: "+state, func(t *testing.T) {
-			payload := run(t, state, current)
-			inventory(t, payload, state)
-			says(t, payload, "broad_root_selector_posture", "accepted_compatibility_edge", "warning", rootSelectors, false)
+	for name, tc := range map[string]struct {
+		change   func(host *box)
+		state    string
+		units    [3]string
+		programs []any
+		server   bool // it answers
+	}{
+		"all stopped by themselves":           {func(host *box) { host.timer, host.agent, host.server = stopped, stopped, stopped }, "mixed", [3]string{"inactive and enabled", "inactive and enabled", "inactive and enabled"}, nil, false},
+		"all failed":                          {func(host *box) { host.timer, host.agent, host.server = failed, failed, failed }, "mixed", [3]string{"failed and disabled", "failed and disabled", "failed and disabled"}, nil, false},
+		"only the server is off":              {func(host *box) { host.timer, host.agent = on, on }, "mixed", [3]string{"on", "on", "off"}, nil, false},
+		"the agent starts at boot":            {func(host *box) { host.agent = stopped }, "mixed", [3]string{"off", "inactive and enabled", "off"}, nil, false},
+		"the timer is on":                     {func(host *box) { host.timer = on }, "mixed", [3]string{"on", "off", "off"}, nil, false},
+		"only the server is on":               {func(host *box) { host.server = on }, "mixed", [3]string{"off", "off", "on"}, nil, true},
+		"an agent that systemd does not know": {func(host *box) { host.processes = map[int]string{42: "spire-agent"} }, "mixed", [3]string{"off", "off", "off"}, []any{map[string]any{"pid": "42", "program": "spire-agent"}}, false},
+		"a server that runs without its unit": {func(host *box) { host.server = "not-found active  99" }, "mixed", [3]string{"off", "off", "active without a unit file"}, nil, true},
+		"no SPIRE":                            {func(host *box) { host.timer, host.agent, host.server = absent, absent, absent }, "absent", [3]string{"absent", "absent", "absent"}, nil, false},
+	} {
+		t.Run("not switched off: "+name, func(t *testing.T) {
+			host := allOff
+			tc.change(&host)
+			payload := run(t, host, current)
+			inventory(t, payload, tc.state, tc.units, tc.programs...)
+			if got := says(t, payload, "broad_root_selector_posture", "accepted_compatibility_edge", "warning", rootSelectors, tc.server); got["switched_off"] != false {
+				t.Errorf("selectors: %v", got)
+			}
 			says(t, payload, "vault_service_account_posture", "operator_owned_posture", "info", vaultOwned, true)
+		})
+	}
+	// The file says what the next ES does, not what the running one does.
+	// A file moved into place keeps the time of its last edit, here 1970.
+	for name, start := range map[string]string{"an ES from before the last change of es.json": "@100", "no start time": "", "a start time in words": "Wed 2026-12-23 20:00:00 UTC"} {
+		t.Run(name, func(t *testing.T) {
+			host := allOff
+			host.esStart = "'" + start + "'"
+			payload := run(t, host, func(path string) {
+				current(path)
+				if err := os.Chtimes(path, time.Unix(1, 0), time.Unix(1, 0)); err != nil {
+					t.Fatal(err)
+				}
+			})
+			for _, surface := range surfacesOfRuns {
+				got := says(t, payload, surface, "current_invariant", "info", "Not evaluated: the running ES may still do what its configuration said before the last change.", false)
+				if got["runs_have_an_identity"] != "unknown" || got["observation_reason"] != "es.service may have started before the ES configuration last changed" {
+					t.Errorf("%s: %v", surface, got)
+				}
+			}
 		})
 	}
 	t.Run("an older ES", func(t *testing.T) {
 		fixture := newRuntimeSecuritySpireFixture(t)
-		payload := run(t, on, func(path string) {
+		payload := run(t, allOn, func(path string) {
 			writeRuntimeSecurityBoundaryConfig(t, path, "/usr/local/bin/es-runtime-support", fixture.socketPath)
 		})
 		for _, surface := range surfacesOfRuns {
@@ -1147,12 +1222,21 @@ printf 'Selector : unix:uid:0\nSelector : unix:gid:0\n'
 			t.Errorf("Vault logins of an older ES: %v", handoff)
 		}
 	})
+	t.Run("a host without /proc", func(t *testing.T) {
+		host := allOff
+		host.noProc = true
+		payload := run(t, host, current)
+		if got := mustJSONMapField(t, mustJSONMapField(t, payload, "runtime_inventory"), "spire"); got["state"] != "unknown" {
+			t.Errorf("SPIRE is %v", got)
+		}
+		says(t, payload, "broad_root_selector_posture", "accepted_compatibility_edge", "warning", rootSelectors, false)
+	})
 	for name, writeConfig := range map[string]func(path string){
 		"no es.json":                   func(string) {},
 		"an es.json without execution": func(path string) { writeJSONFile(t, path, map[string]any{}) },
 	} {
 		t.Run(name, func(t *testing.T) {
-			payload := run(t, off, writeConfig)
+			payload := run(t, allOff, writeConfig)
 			for _, surface := range surfacesOfRuns {
 				if got := says(t, payload, surface, "current_invariant", "info", "Not evaluated: only the ES configuration says whether runs have a workload identity.", false); got["runs_have_an_identity"] != "unknown" {
 					t.Errorf("%s: %v", surface, got)

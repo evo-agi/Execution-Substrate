@@ -243,11 +243,12 @@ The current expected classifications for the active Alpha posture are:
   socket, an identity endpoint or a Vault login; an ES configuration that
   still names the SPIRE agent's socket belongs to an older ES, and the checker
   says so as a warning
-- without an ES configuration to read, these three surfaces are
+- without an ES configuration to read, or while an ES runs that may have started
+  before its configuration last changed, these three surfaces are
   `not_evaluated`, not passed
 - SPIRE that is switched off (section "Remote SPIRE Off And On") is reported as
-  switched off, not as a fault; `services` gives `active_state` and
-  `unit_file_state` for each service
+  switched off, not as a fault; `runtime_inventory.spire` gives the state of
+  SPIRE, of each of its units, and each SPIRE program that runs outside them
 - ES Vault token brokerage must remain false
 - support bundles and related evidence artifacts remain non-authoritative
 - CVE/runtime inventory evidence must not claim service health, submit
@@ -5703,7 +5704,7 @@ status: 0 for success, a plan, or a status with nothing to act on; 1 for a
 refusal, a failure or a status that needs attention; 2 for a usage error or
 a caller that is not root.
 
-While both SPIRE services are switched off (section "Remote SPIRE Off And On"),
+While SPIRE is switched off (section "Remote SPIRE Off And On"),
 `status` says so, looks at nothing else and exits 0, and `pin`, `recover` and
 `refresh` refuse.
 
@@ -6000,10 +6001,13 @@ on again, as one. Their data and configuration stay on the host as they are. It
 never stops, starts or changes Vault: Vault stays on, and the ES upgrade
 refuses a host on which it does not run.
 
-Switched off means that systemd reports a service as `inactive` and
-`disabled`: it is stopped, and does not start at boot. A service that failed, or
-that is stopped but still starts at boot, is not switched off. Something else
-stopped it, and every check below treats that as a fault.
+Switched off means that systemd reports each of the three as `inactive` and
+`disabled`, or does not know it, and that no SPIRE server or agent runs outside
+them. So each is stopped, and does not start at boot. One that failed, or that
+is stopped but still starts at boot, is not switched off. Something else
+stopped it, and every check below treats that as a fault, just as it does a
+SPIRE program that systemd does not know. All host tools judge this with the
+same code.
 
 Operator interface (run as root on the host):
 
@@ -6016,18 +6020,37 @@ Without `--apply`, `off` and `on` check, print their plan and change nothing.
 Exit status: 0 for success, a plan, or a status that is all on, all off or
 without any of the services; 1 for a refusal, a failure or a status that is
 neither; 2 for a usage error or a caller that is not root. When all are on,
-`status` also says whether ES gives its runs an identity from them. `off` and
-`on` take the lock of the SPIRE agent helper, and either may run again after a
-failure: it does what is still missing.
+`status` also says whether ES gives its runs an identity from them. A status
+that is off is 1 too while the ES configuration names the SPIRE agent's socket,
+because every run of that ES fails. `off` and `on` take the lock of the SPIRE
+agent helper, and either may run again after a failure: it does what is still
+missing. `off` also takes the lock of the user identity helper, so no other
+tool changes the ES configuration meanwhile.
+
+Run `off` after the ES binary deployment that ends the shared identity, not
+between `drop-retired-settings` and that deployment: until ES restarts, its
+runs still use SPIRE.
 
 `off` refuses before it changes anything when:
 
 - the ES configuration names the SPIRE agent's socket, or cannot be read: that
   ES still gives its runs an identity, so upgrade it first
-- a running container still has a SPIRE folder mounted
-- a unit other than `es.service`, such as Vault's, needs one of the services
+- `es.service` runs and may have started before the ES configuration last
+  changed: that ES may still do what the old configuration said
+- a running container has a folder that lies in a SPIRE folder or holds one
+- a SPIRE server or agent runs that systemd does not know, or whose unit file
+  is gone
+- a unit other than `es.service`, such as Vault's, needs or starts one of the
+  services
 - `es.service` names one of them in a file outside `/etc/systemd/system`, or in
-  a line that goes on in the next one
+  a setting that goes on over several lines, or needs one although none of its
+  files says so
+
+What needs or starts a service it learns from systemd, which knows the units it
+has loaded. So it misses a stopped unit that nothing has loaded yet. It also
+takes a target that wants a service for the usual start at boot: a target whose
+own file says so starts SPIRE again at the next boot, and `status` then reports
+a fault.
 
 `off --apply` then:
 
@@ -6035,18 +6058,23 @@ failure: it does what is still missing.
    folder under `/var/backups/execution-substrate-identity-services`, takes the
    services out of its `[Unit]` dependencies, and has systemd read it. When a
    unit still needs one of them after that, it puts the files back and stops.
-2. Stops and disables the timer, the agent and the server, in that order. ES
-   keeps running: a changed main process of `es.service` is a failure.
+2. Stops and disables the timer, the agent and the server, in that order.
+3. Checks that ES and Vault kept running, each with the same main process, and
+   that SPIRE is switched off as defined above. Anything else is a failure.
 
 `on --apply` enables and starts the server, the agent and the timer. An agent
 whose identity expired in the meantime gets a new one, as
 `remote_alpha_spire_agent.sh recover --apply` gives it. `es.service` does not
-get its dependency back, because ES does not need these services.
+get its dependency back, because current ES does not need these services. After
+a rollback to an ES that does, put its old unit file back by hand from the
+folder that `off` named, and have systemd read it (`systemctl daemon-reload`).
+Without that dependency ES can start before the agent, and its runs fail until
+the agent is up.
 
 What the other host tools do while SPIRE is switched off:
 
-- the ES upgrade's `check` and `apply` go on, and refuse when the SPIRE
-  services are neither all on nor all switched off
+- the ES upgrade's `check` and `apply` go on, and refuse when SPIRE is neither
+  on nor switched off
 - the ES upgrade's `rollback` and `restore` to an ES that still gives its runs
   an identity refuse until SPIRE is on
 - the runtime/security boundary checker reports SPIRE as switched off
@@ -6429,8 +6457,7 @@ binary deployment ("Remote ES Binary Deployment Surface").
   upgrade runs it and does not install it
 - the named commit is `16cbf739`, or the host has no shape it knows
 - one of `ars`, `ags`, `egs`, `es`, `vault`, `nomad` and `docker` is not active,
-  `spire-server` and `spire-agent` are neither both on nor both switched off
-  (section "Remote SPIRE Off And On"), or `es.service` does not run
+  SPIRE is neither on nor switched off (section "Remote SPIRE Off And On"), or `es.service` does not run
   `/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json`
   as `es`
 - ES's `/health` and AGS's `/health` do not both answer as ready (HTTP 200
@@ -6526,7 +6553,11 @@ put back a `user/` allowlist entry `es.json` no longer lists; no backup may
 hold the client CA file, so the user identity helper's binding and its CA
 must not come apart. It also refuses a backup of an ES that still gives its
 runs an identity while SPIRE is not on (section "Remote SPIRE Off And On"):
-every run of that ES would fail while its health answers ready. `apply`, `rollback`, `restore` and `drop-retired-settings` hold the
+every run of that ES would fail while its health answers ready. Any other
+`es.json` comes back as it was when `apply` made the backup, whatever the owner
+changed since. So a network grant that was taken out since is allowed again as
+soon as ES starts: keep that caller from submitting until you have taken the
+grant out again and restarted ES. `apply`, `rollback`, `restore` and `drop-retired-settings` hold the
 helper's lock throughout ("ES upgrade rollback interaction" in the user
 identity section). It refuses a backup of ES PR #54's upgrade
 (schema v1), which the script at `16cbf739` restores. Output that can no
@@ -6571,8 +6602,12 @@ still gives runs that identity does not start on the result, so do not restart
 ES between this command and the deployment. To go back to such an ES, put the
 old file back first (`restore --backup-dir <dir>`), then the old binaries.
 `restore` refuses that file while SPIRE is not on. It also refuses the file
-once `es.json` has changed since the command ran, because the old file would
-undo the change, such as a network grant that the owner took out.
+once `es.json` is gone or has changed since the command ran, because the old
+file could undo a change, such as a network grant that the owner took out. For
+the same reason, once the command has run again on another `es.json`, `restore`
+takes only the last of its backups. Only the backups of `drop-retired-settings`
+have these checks: `rollback` and `restore` put the `es.json` of any other
+backup back together with a network grant that was taken out since.
 
 `drop-retired-settings` takes out that block, also when it is disabled, every
 grant whose `runtime_profile` is `control-plane-normal-shell/v1`, and those
@@ -6589,7 +6624,9 @@ write, copies `es.json` into a new folder
 (root, 0700), replaces `es.json` in one rename, and prints what it took out
 and the folder. When there is nothing to take out it writes nothing and prints
 no folder. It refuses an `es.json` that is a link, that is not JSON, or that
-Go could read otherwise than it does. It restarts nothing. `restore` puts the
+Go could read otherwise than it does. It also refuses while the host's clock is
+not past the time in the name of its last backup, because that name tells
+`restore` which backup is the last. It restarts nothing. `restore` puts the
 old file back, which current ES refuses; `rollback` refuses that folder,
 because it does not hold what `apply` backs up.
 

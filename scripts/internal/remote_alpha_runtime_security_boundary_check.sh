@@ -200,9 +200,100 @@ def run_command(args):
         return None
 
 
+def unit_properties(unit, names, *options):
+    """What systemd says of a unit; nothing without systemd."""
+    proc = run_command(["systemctl", "show", unit, "--property=" + ",".join(names), *options])
+    return dict(line.split("=", 1) for line in (proc.stdout if proc else "").splitlines() if "=" in line)
+
+
+# --- SPIRE's state ---
+# Whether SPIRE is on, switched off or neither on this host. The SPIRE agent
+# helper (scripts/internal/remote_alpha_spire_agent.py, which the SPIRE switch
+# uses), the ES upgrade (scripts/internal/remote_alpha_upgrade_es.py) and the
+# runtime security boundary checker
+# (scripts/internal/remote_alpha_runtime_security_boundary_check.sh) carry this
+# block word for word, and a test holds them together.
+SPIRE_UNITS = ("execution-substrate-spire-bundle-refresh.timer", "spire-agent.service", "spire-server.service")
+SPIRE_UNIT_PROPERTIES = ("LoadState", "ActiveState", "UnitFileState", "MainPID")
+SPIRE_PROGRAMS = ("spire-agent", "spire-server")
+
+
+def spire_unit_state(props):
+    """on, off, absent, or what systemd says when it is none of them. Off is
+    stopped and not started at boot. A unit that is stopped but still starts at
+    boot, or that failed, is not off: something else stopped it. A unit without
+    a file is absent only when it does not run either."""
+    active, enabled = props.get("ActiveState") or "unknown", props.get("UnitFileState") or "unknown"
+    if props.get("LoadState") == "not-found":
+        return "absent" if active == "inactive" else f"{active} without a unit file"
+    return {("active", "enabled"): "on", ("inactive", "disabled"): "off"}.get((active, enabled), f"{active} and {enabled}")
+
+
+def spire_processes(proc_dir):
+    """(PID, program) of each SPIRE agent and server that runs, whatever
+    started it. Their other commands, such as a health check, do not count."""
+    found = []
+    for pid in sorted((name for name in os.listdir(proc_dir) if name.isdigit()), key=int):
+        try:
+            with open(os.path.join(proc_dir, pid, "cmdline"), "rb") as handle:
+                argv = handle.read().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it ended in the meantime
+        program = os.path.basename(argv[0]).decode("utf-8", "replace")
+        if program in SPIRE_PROGRAMS and argv[1:2] == [b"run"]:
+            found.append((pid, program))
+    return found
+
+
+def spire_state(show, units=SPIRE_UNITS, proc_dir="/proc"):
+    """(state, units, strays). state is on, off, absent or, when it is none of
+    them, mixed. units has the state of each unit, and strays the SPIRE
+    programs that run outside the units: with one of those SPIRE is neither on
+    nor off, whatever systemd says. show(unit) gives SPIRE_UNIT_PROPERTIES."""
+    props = {unit: show(unit) for unit in units}
+    states = {unit: spire_unit_state(p) for unit, p in props.items()}
+    main = {p.get("MainPID") for p in props.values()}
+    strays = [(pid, program) for pid, program in spire_processes(proc_dir) if pid not in main]
+    kinds = set(states.values()) - {"absent"} or {"absent"}
+    state = "mixed" if strays or len(kinds) > 1 or not kinds <= {"on", "off", "absent"} else kinds.pop()
+    return state, states, strays
+
+
+def spire_stray_text(strays):
+    """One line that names the programs and how to end them."""
+    return (", ".join(f"process {pid} runs {program}" for pid, program in strays) + " outside systemd's units; end "
+            f"{'it' if len(strays) == 1 else 'them'} with sudo kill {' '.join(pid for pid, _ in strays)}")
+
+
+# --- end of SPIRE's state ---
+
+
+# --- the running ES ---
+# Whether es.json says what the running ES does. The SPIRE switch
+# (scripts/internal/remote_alpha_identity_services.py) and the runtime security
+# boundary checker
+# (scripts/internal/remote_alpha_runtime_security_boundary_check.sh) carry this
+# block word for word, and a test holds them together.
+ES_START_PROPERTIES = ("MainPID", "ExecMainStartTimestamp")
+
+
+def es_may_predate_its_config(props, changed):
+    """Whether an ES runs that may have started before its configuration last
+    changed, at the time changed (its st_ctime), and so still does what the
+    file said before. props are ES_START_PROPERTIES as `systemctl show
+    --timestamp=unix` prints them: the second of the start, cut off, so a start
+    in the second of the change counts as earlier."""
+    start = props.get("ExecMainStartTimestamp", "")
+    after = start.startswith("@") and start[1:].isdigit() and int(start[1:]) >= changed
+    return props.get("MainPID") != "0" and not after
+
+
+# --- end of the running ES ---
+
+
 def service_show(service_name):
     proc = run_command(
-        ["systemctl", "show", service_name, "--property=User,Group,UMask,FragmentPath,ExecStart,ActiveState,UnitFileState", "--no-pager"]
+        ["systemctl", "show", service_name, "--property=User,Group,UMask,FragmentPath,ExecStart", "--no-pager"]
     )
     if proc is None:
         return None, "systemctl command not found"
@@ -220,8 +311,6 @@ def service_show(service_name):
     raw_group = str(payload.get("Group") or "").strip()
     user = raw_user or "root"
     group = raw_group or "root"
-    active_state = str(payload.get("ActiveState") or "").strip()
-    unit_file_state = str(payload.get("UnitFileState") or "").strip()
     return {
         "service_name": service_name,
         "user": user,
@@ -230,8 +319,6 @@ def service_show(service_name):
         "fragment_path": str(payload.get("FragmentPath") or "").strip(),
         "exec_start": str(payload.get("ExecStart") or "").strip(),
         "root_managed": user in {"root", "0"},
-        "active_state": active_state,
-        "unit_file_state": unit_file_state,
     }, ""
 
 
@@ -1006,16 +1093,25 @@ runtime_support_binary = str(execution.get("runtime_support_binary") or "").stri
 # the SPIRE agent's socket. An ES that takes one is older than this checker.
 spire_socket_path = str(execution.get("spire_workload_api_socket_path") or "").strip()
 spire_socket = socket_meta(spire_socket_path)
+try:
+    es_is_older_than_config = es_may_predate_its_config(
+        unit_properties("es.service", ES_START_PROPERTIES, "--timestamp=unix"), CONFIG_PATH.stat().st_ctime
+    )
+except OSError:
+    es_is_older_than_config = True
 
 nomad_service, nomad_service_error = service_show("nomad")
 vault_service, vault_service_error = service_show("vault")
-spire_server_service, spire_server_error = service_show("spire-server")
-# Stopped, and not started at boot: how
-# scripts/remote_alpha_identity_services.sh off leaves SPIRE. A service that
-# failed or stopped by itself is not switched off.
-spire_switched_off = bool(spire_server_service) and (
-    (spire_server_service["active_state"], spire_server_service["unit_file_state"]) == ("inactive", "disabled")
-)
+proc_dir = os.environ.get("REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_PROC_DIR", "/proc")
+try:
+    spire_now, spire_units, spire_strays = spire_state(
+        lambda unit: unit_properties(unit, SPIRE_UNIT_PROPERTIES), proc_dir=proc_dir
+    )
+except FileNotFoundError:
+    # Not a Linux host, so no Remote Alpha box either.
+    spire_now, spire_units, spire_strays = "unknown", {}, []
+# How scripts/remote_alpha_identity_services.sh off leaves SPIRE.
+spire_switched_off = spire_now == "off"
 selector_info, selector_error = (None, "") if spire_switched_off else spire_selectors()
 nomad_role_context = collect_nomad_role_evidence(nomad_service)
 
@@ -1043,8 +1139,6 @@ for service_name in ("nomad", "vault", "es", "ags", "ars", "egs", "docker", "spi
         service_payload, service_error = nomad_service, nomad_service_error
     elif service_name == "vault":
         service_payload, service_error = vault_service, vault_service_error
-    elif service_name == "spire-server":
-        service_payload, service_error = spire_server_service, spire_server_error
     else:
         service_payload, service_error = service_show(service_name)
     if service_payload is None:
@@ -1067,6 +1161,11 @@ runtime_inventory = {
     "os_release": os_release,
     "packages": package_inventory,
     "services": service_inventory,
+    "spire": {
+        "state": spire_now,
+        "units": spire_units,
+        "programs_outside_units": [{"pid": pid, "program": program} for pid, program in spire_strays],
+    },
 }
 
 cve_readiness = {
@@ -1273,6 +1372,11 @@ def add_run_identity_surface(name, summary, older_summary, **details):
         details["observation_status"] = "not_evaluated"
         details["observation_reason"] = config_error or "the ES configuration has no execution part"
         summary = "Not evaluated: only the ES configuration says whether runs have a workload identity."
+    elif es_is_older_than_config:
+        details["runs_have_an_identity"] = "unknown"
+        details["observation_status"] = "not_evaluated"
+        details["observation_reason"] = "es.service may have started before the ES configuration last changed"
+        summary = "Not evaluated: the running ES may still do what its configuration said before the last change."
     add_surface(name, "current_invariant", "info", summary, **details)
 
 
