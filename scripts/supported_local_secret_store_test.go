@@ -27,6 +27,7 @@ const proofStoreTool = "scripts/internal/supported_local_secret_store.py"
 func startProofStore(t *testing.T, proof string, port int) (string, error) {
 	t.Helper()
 	command := exec.Command("python3", "-I", repoPath(proofStoreTool), proof, strconv.Itoa(port))
+	command.Dir = t.TempDir()
 	output, err := command.CombinedOutput()
 	if err == nil {
 		pid := proofStoreProcess(t, proof)
@@ -156,9 +157,9 @@ func TestSupportedLocalSecretStoreKeepsNothingThatOpensIt(t *testing.T) {
 	// digits or 44 characters of base64, and Vault calls it a key. What the
 	// log has instead starts with hmac-.
 	secret := regexp.MustCompile(`\bhv[sbr]\.[A-Za-z0-9_-]{8}|"keys(_base64)?":\s*\[\s*"[^h]|"key":\s*"[^h"]`)
-	for path, text := range texts {
+	for place, text := range texts {
 		if found := secret.FindString(text); found != "" {
-			t.Errorf("%s holds what looks like a token or an unseal key: %.12s...", path, found)
+			t.Errorf("%s holds what looks like a token or an unseal key: %.12s...", place, found)
 		}
 	}
 }
@@ -197,6 +198,7 @@ func TestSupportedLocalSecretStoreRefusals(t *testing.T) {
 	}
 	for _, arguments := range [][]string{{}, {proof}, {"proof", "8200"}, {proof, "0"}, {proof, "65536"}, {proof, "x"}, {proof, "8200", "x"}} {
 		command := exec.Command("python3", append([]string{"-I", repoPath(proofStoreTool)}, arguments...)...)
+		command.Dir = t.TempDir()
 		if output, err := command.CombinedOutput(); command.ProcessState.ExitCode() != 2 || !strings.HasPrefix(string(output), "usage: ") {
 			t.Errorf("arguments %q: %v, output %q; want exit status 2 and the usage", arguments, err, output)
 		}
