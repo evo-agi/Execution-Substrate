@@ -108,6 +108,11 @@ func limitFileSize(t *testing.T, size uint64) func() {
 	}
 }
 
+func rollbackNow(conn *sql.Conn) error {
+	_, err := conn.ExecContext(context.Background(), "ROLLBACK")
+	return err
+}
+
 // A COMMIT that fails at any of its writes, in the journal or in the database
 // file, is not applied and grants no sender. The store goes on afterwards,
 // and what it commits then is whole in the database file again.
@@ -159,8 +164,17 @@ func TestSQLiteClaimStoreGoesOnAfterAFailedCommit(t *testing.T) {
 				t.Fatal(err)
 			} else if info.Size() == 0 {
 				inJournal++
-			} else {
-				inDatabase++
+			} else if inDatabase++; inDatabase%2 == 0 {
+				// The next connection writes at once. It has to put the old
+				// pages back too, not to empty the journal that holds them.
+				conn, err := f.c.base.store.checkedConn(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := errors.Join(beginImmediate(context.Background(), conn), sqliteQuickCheck(context.Background(), conn),
+					rollbackNow(conn), conn.Close()); err != nil {
+					t.Fatalf("%s with files of at most %d bytes: the next write: %v", cut.name, size, err)
+				}
 			}
 			if got := f.revision(); got != cut.revision {
 				t.Fatalf("%s with files of at most %d bytes: revision %d after the failure", cut.name, size, got)
@@ -292,11 +306,15 @@ func TestSQLiteClaimStoreLeavesWriteAheadLogging(t *testing.T) {
 	}
 }
 
+// otherWriterPath makes TestOperationalCustodyKeepsTheLockOfAnotherCustody the
+// other process, which tries to write in the database at this path.
+const otherWriterPath = "RELIABLE_SUBMIT_SQLITE_OTHER_WRITER_PATH"
+
 // otherProcessWrites reports whether another process can start a write now.
 func otherProcessWrites(t *testing.T, path string) bool {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestSQLiteClaimStoreOtherWriterHelperProcess$")
-	cmd.Env = append(os.Environ(), "RELIABLE_SUBMIT_SQLITE_OTHER_WRITER_PATH="+path)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestOperationalCustodyKeepsTheLockOfAnotherCustody$")
+	cmd.Env = append(os.Environ(), otherWriterPath+"="+path)
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("the other process: %v\n%s", err, out)
@@ -308,11 +326,8 @@ func otherProcessWrites(t *testing.T, path string) bool {
 	return begun
 }
 
-func TestSQLiteClaimStoreOtherWriterHelperProcess(t *testing.T) {
-	path := os.Getenv("RELIABLE_SUBMIT_SQLITE_OTHER_WRITER_PATH")
-	if path == "" {
-		t.Skip("helper process only")
-	}
+func tryToWriteAsOtherProcess(t *testing.T, path string) {
+	t.Helper()
 	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(25)")
 	if err != nil {
 		t.Fatal(err)
@@ -338,6 +353,10 @@ func TestSQLiteClaimStoreOtherWriterHelperProcess(t *testing.T) {
 // of a process on a file away when the process closes any descriptor of it, so
 // this holds only while SQLite alone opens the database file.
 func TestOperationalCustodyKeepsTheLockOfAnotherCustody(t *testing.T) {
+	if path := os.Getenv(otherWriterPath); path != "" {
+		tryToWriteAsOtherProcess(t, path)
+		return
+	}
 	ctx := context.Background()
 	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
 	if f.establish(f.base) != OperationalApplied {
@@ -378,7 +397,7 @@ func TestOperationalCustodyKeepsTheLockOfAnotherCustody(t *testing.T) {
 		t.Fatal("a custody opened after its request had ended")
 	}
 	require("after an opening that failed")
-	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+	if err := rollbackNow(conn); err != nil {
 		t.Fatal(err)
 	}
 	if !otherProcessWrites(t, f.path) {
@@ -423,7 +442,7 @@ func TestSQLiteClaimStoreEmptiesALeftoverJournal(t *testing.T) {
 	if size() != 0 {
 		t.Fatalf("a write starts with %d bytes in the journal", size())
 	}
-	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+	if err := rollbackNow(conn); err != nil {
 		t.Fatal(err)
 	}
 	// A leftover that cannot be emptied refuses the write.
@@ -470,6 +489,9 @@ func TestSQLiteClaimStoreEmptiesALeftoverJournal(t *testing.T) {
 	held := size()
 	if held == 0 {
 		t.Fatal("control: the other write has nothing in its journal")
+	}
+	if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout=25"); err != nil {
+		t.Fatal(err)
 	}
 	if err := beginImmediate(ctx, conn); !errors.Is(err, errClaimStoreBusy) {
 		t.Fatalf("a write during another one: %v", err)
