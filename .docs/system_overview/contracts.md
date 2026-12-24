@@ -46,7 +46,8 @@ Workstream A decision explicitly classifies it that way.
 - `AGS` produces aggregate artifact evidence using `internal/contracts/evidence` for the publish path.
 - `ES` treats the `internal/contracts/evidence` artifact record as the canonical admission input.
 - `ARS` stores and serves the evidence record as the first-class artifact representation, and ARS does not interpret signing semantics.
-- `EGS` does not use either package; it has its own runtime-trust signing surface.
+- `EGS` does not use that package; it has its own runtime-trust signing surface.
+- AGS and EGS sign, and ES and everyone else who checks their signatures rebuilds, the statement of `internal/contracts/signedstatement`.
 
 ### Public surface
 
@@ -80,19 +81,40 @@ Workstream A decision explicitly classifies it that way.
 
 `Current invariant`
 
-- AGS signs canonical aggregate evidence bytes and ES reconstructs those bytes before verifying the evidence `seal`.
+- AGS signs a statement about the canonical aggregate evidence bytes ("Signed statements" below), and ES reconstructs those bytes and the statement before verifying the evidence `seal`.
 - When ES uses `internal/contracts/evidence`, it verifies:
   - `claims.schema_version == "v2"`; a `v1` record is refused with HTTP 403 and code `artifact_evidence_invalid`, saying that the publisher must publish the artifact again
   - `claims.package.identity.publisher_principal` equals `claims.package.publication.invoker.principal`, and `artifact_digest` equals the digest re-derived from the identity facts
   - expected `algorithm`
   - expected `key_id`
   - recomputed `content_digest`
-  - signature over canonical aggregate bytes
+  - signature over the statement about the canonical aggregate bytes
 - The aggregate evidence canonicalization is typed and normalizes current set-like collections such as:
   - publication `policy_decisions`
   - runtime allowlists and capability lists
 - `artifact_digest` and `payload_digest` remain separate facts. ES cross-checks payload discoverability against evidence claims; it does not assume package identity and payload identity are the same thing.
 - EGS runtime-trust signing is a separate contract and must not be conflated with either artifact kernel.
+
+### Signed statements
+
+`Current invariant`
+
+- AGS and EGS don't sign a document itself. They sign a short statement that says what kind of document it is about and holds the SHA-256 of the document's canonical bytes. The message is less than 256 bytes long however long the document is, so the key can lie in a store that signs only short messages (`.docs/system_overview/secret_store.md`, section 3).
+- The statement is compact JSON with its keys in this order (`internal/contracts/signedstatement`, `Bytes`):
+
+  `{"schema":{"name":"execution-substrate.signed-statement","version":"v1"},"document":{"kind":"<kind>","digest":"sha256:<64 lowercase hex digits>"}}`
+
+- The kinds are:
+
+  | Kind | Document | Signed by |
+  | --- | --- | --- |
+  | `artifact-evidence` | the canonical aggregate evidence bytes (this section) | AGS |
+  | `trust-model` | the canonical bytes of a v2 trust model, with its nonce (section 8) | EGS |
+  | `runtime-trust` | the canonical bytes of the v1 trust model's `runtime_trust` (section 8) | EGS |
+
+- The statement is not sent and not stored. Whoever checks a signature builds the document's canonical bytes from what they received, then the statement, and checks the signature over it. A signature over one kind never passes for another.
+- The signature is Ed25519 over the statement's bytes, in standard base64.
+- Before, AGS signed the canonical evidence bytes themselves. ES refuses such a record like any other whose signature does not verify. ARS keeps the first record of an `artifact_digest`, so the same artifact can be published again only into a new index: rotate the AGS signing key (section 3B) when AGS, EGS and ES are updated to this rule, and publish the artifacts again. The three are updated together, because an ES of either side of the change verifies nothing that a signer of the other side signed. `scripts/internal/revocationcarryover` still reads the older records, so that no revocation of one gets lost.
 
 ### Ownership boundary
 
@@ -1271,11 +1293,11 @@ Its signed `trust_model` shape:
 - EGS authorizes the v2 route exactly as it authorizes
   `GET /v1/trust-model`, signs with the same key, and builds the answer
   from the same configuration at each request.
-- The signed bytes are compact JSON with the keys `format`, `nonce`,
+- Its canonical bytes are compact JSON with the keys `format`, `nonce`,
   `runtime_trust` and `sequence` in that order, where `runtime_trust` is
-  byte for byte the v1 payload's canonical bytes. The signature is Ed25519
-  over those bytes, in standard base64.
-- The sequenced trust bytes of a v2 trust model are its signed bytes without
+  byte for byte the v1 payload's canonical bytes. EGS signs the statement of
+  the kind `trust-model` about them (section 3, "Signed statements").
+- The sequenced trust bytes of a v2 trust model are its canonical bytes without
   the `nonce` key. Two answers of the same lists at the same sequence have
   equal sequenced trust bytes, whatever nonce they answer.
 - ES refuses a v2 trust model whose format differs, whose nonce is not the
@@ -1384,7 +1406,7 @@ Its signed `trust_model` shape:
 `Current invariant`
 
 - EGS authenticates `GET /v1/trust-model` callers under the caller authentication contract in section 3A, then accepts exactly the caller paths `service/execution` and `operator/local`.
-- EGS signs the canonical runtime-trust payload, not artifact facts.
+- EGS signs the canonical runtime-trust payload, through the statement of the kind `runtime-trust` about it (section 3, "Signed statements"), not artifact facts.
 - The signed `runtime_trust` payload is intentionally limited to signer and
   artifact trust policy. It does not carry authorization decisions, runtime
   auth-plan material, or ES runtime handoff facts.
