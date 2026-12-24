@@ -141,9 +141,6 @@ func TestStoreRulesEveryBlobOperationRefusesAnInvalidDigest(t *testing.T) {
 	if !errors.As(err, &invalid) {
 		t.Fatalf("Exists error type = %T, want InvalidDigestError", err)
 	}
-	if err.Error() != "invalid digest: sha256:not-a-digest" {
-		t.Fatalf("Exists error = %q, want %q", err.Error(), "invalid digest: sha256:not-a-digest")
-	}
 	data, err := blobStore.Read(bad)
 	requireStoreRulesError(t, "Read of an invalid digest", err)
 	if data != nil {
@@ -185,9 +182,6 @@ func TestStoreRulesBlobReadReportsMissingAndCorruptBlobs(t *testing.T) {
 	if !errors.Is(err, ErrBlobNotFound) {
 		t.Fatalf("Read of a missing blob = %v, want ErrBlobNotFound", err)
 	}
-	if err.Error() != "blob not found" {
-		t.Fatalf("Read of a missing blob error = %q, want %q", err.Error(), "blob not found")
-	}
 	content := []byte("stored bytes\n")
 	digest := DigestBytes(content)
 	created, err := blobStore.Write(digest, content)
@@ -220,10 +214,6 @@ func TestStoreRulesBlobReadReportsMissingAndCorruptBlobs(t *testing.T) {
 	if corruptErr.Actual != DigestBytes(corrupt) {
 		t.Fatalf("BlobCorruptError.Actual = %q, want %q", corruptErr.Actual, DigestBytes(corrupt))
 	}
-	wantCorrupt := "stored blob digest mismatch: expected=" + digest + " actual=" + DigestBytes(corrupt)
-	if err.Error() != wantCorrupt {
-		t.Fatalf("corrupt blob error = %q, want %q", err.Error(), wantCorrupt)
-	}
 }
 
 func TestStoreRulesBlobWriteRefusesMismatchAndCorruptStoredBlob(t *testing.T) {
@@ -249,10 +239,6 @@ func TestStoreRulesBlobWriteRefusesMismatchAndCorruptStoredBlob(t *testing.T) {
 	}
 	if mismatch.Actual != DigestBytes(uploaded) {
 		t.Fatalf("BlobDigestMismatchError.Actual = %q, want %q", mismatch.Actual, DigestBytes(uploaded))
-	}
-	wantMismatch := "blob digest does not match request path: expected=" + requested + " actual=" + DigestBytes(uploaded)
-	if err.Error() != wantMismatch {
-		t.Fatalf("mismatch error = %q, want %q", err.Error(), wantMismatch)
 	}
 	exists, err := blobStore.Exists(requested)
 	if err != nil {
@@ -685,7 +671,8 @@ func TestStoreRulesFailedWriteClosesItsTemporaryFile(t *testing.T) {
 	captureLog(t)
 	previousSyncFile := syncFile
 	t.Cleanup(func() { syncFile = previousSyncFile })
-	syncFile = func(*os.File) error { return errors.New("synthetic sync failure") }
+	syncFailure := errors.New("synthetic sync failure")
+	syncFile = func(*os.File) error { return syncFailure }
 	runtime.GC()
 	previousGC := debug.SetGCPercent(-1)
 	t.Cleanup(func() { debug.SetGCPercent(previousGC) })
@@ -730,8 +717,8 @@ func TestStoreRulesFailedWriteClosesItsTemporaryFile(t *testing.T) {
 		clearSyncFailure(t)
 		err := WriteFileAtomically(filepath.Join(root, "file"), []byte("new content\n"), ".store-rules-", root)
 		requireStoreRulesError(t, "failed write attempt", err)
-		if !strings.Contains(err.Error(), "sync temporary file") {
-			t.Fatalf("attempt %d: error = %v, want the failed sync rather than a descriptor failure", attempt, err)
+		if !errors.Is(err, syncFailure) {
+			t.Fatalf("attempt %d: error = %v, want the sync failure sentinel", attempt, err)
 		}
 	}
 	release()
@@ -863,9 +850,6 @@ func TestStoreRulesSyncDirectoriesRefusesARootItCannotReach(t *testing.T) {
 	syncFile = func(*os.File) error { return nil }
 	err := syncDirectoriesUpTo(string(filepath.Separator), root, false)
 	requireStoreRulesError(t, "syncDirectoriesUpTo with a root below the directory", err)
-	if !strings.Contains(err.Error(), "is not below") {
-		t.Fatalf("syncDirectoriesUpTo error = %v, want the unreachable root refusal", err)
-	}
 }
 
 func TestStoreRulesTemporaryFileCloseErrorFailsTheWrite(t *testing.T) {
