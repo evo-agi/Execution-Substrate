@@ -2252,8 +2252,8 @@ func TestVaultSetupChecksOwnersAsRoot(t *testing.T) {
 		h.run(t, "check").requireFailure(t, safe)
 	}
 	// In a folder with the sticky bit, others can add files and not replace
-	// root's: good enough above the tool's own folder, not for that one.
-	for path, wanted := range map[string]string{"tool": safe, "tool/internal": h.path("tool/internal") + " must be a folder"} {
+	// root's: good enough above the tool's own folders, not for these.
+	for path, wanted := range map[string]string{".": safe, "tool": h.path("tool") + " must be a folder", "tool/internal": h.path("tool/internal") + " must be a folder"} {
 		if err := os.Chmod(h.path(path), 0o777|os.ModeSticky); err != nil {
 			t.Fatal(err)
 		}
