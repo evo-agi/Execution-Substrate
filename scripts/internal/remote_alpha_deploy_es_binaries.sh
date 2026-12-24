@@ -1172,6 +1172,10 @@ remote_alpha_deploy_es_binaries_stage_parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --ssh-target)
+        if [[ -z "${2:-}" || "${2:-}" == -* ]]; then
+          echo "--ssh-target needs a user and host" >&2
+          return 2
+        fi
         REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET="$2"
         shift 2
         ;;
