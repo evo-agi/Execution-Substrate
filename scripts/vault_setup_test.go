@@ -2195,6 +2195,24 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 			})
 		}
 
+		// The other actions have systemd read its files before they look, so they
+		// refuse what is not even in use yet, and ask for nothing.
+		for _, action := range []string{"init", "configure", "unseal"} {
+			t.Run("before "+action, func(t *testing.T) {
+				const name = "run/systemd/vault.service.d/more.conf"
+				if err := os.MkdirAll(filepath.Dir(h.path(name)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				h.write(t, name, []byte("[Service]\nEnvironment=VAULT_LOG_LEVEL=trace\n"))
+				h.run(t, action).requireFailure(t, "vault setup: "+h.path(name)+" changes vault.service too")
+				if err := os.RemoveAll(h.path("run/systemd")); err != nil {
+					t.Fatal(err)
+				}
+				h.systemctl(t, "daemon-reload")
+				h.run(t, "check").requireGood(t)
+			})
+		}
+
 		h.write(t, otherDropin, []byte("[Service]\nUMask=0027\n"))
 		h.systemctl(t, "daemon-reload")
 		h.configure(t).requireGood(t)
