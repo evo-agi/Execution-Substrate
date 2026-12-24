@@ -293,6 +293,37 @@ func TestEGSUpgradeLeavesARSsPlacesAlone(t *testing.T) {
 	}
 }
 
+// An egs.json from before EGS signed through the secret store has the private
+// key in it. The new EGS would not start with it, so the binary stays, and the
+// answer does not repeat the key.
+func TestEGSUpgradeRefusesAConfigWithThePrivateKey(t *testing.T) {
+	t.Parallel()
+	h := newEGSHost(t, buildConfigCheck(t, "egsconfigcheck"))
+	h.seedHex = strings.Repeat("5a", 32)
+	doc := agsConfigDoc(t, h.read(h.config()))
+	delete(doc, "secret_store")
+	signer := doc["signer"].(map[string]any)
+	delete(signer, "key_name")
+	signer["private_key_hex"] = h.seedHex
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.write(h.config(), data, 0o640)
+	report, stderr, code := h.check()
+	if code != 1 {
+		t.Fatalf("check: exit %d\n%s", code, stderr)
+	}
+	requireProblem(t, report, "EGS at the payload's commit would refuse")
+	h.noKey("check's error output", stderr)
+	h.noKey("check's report", fmt.Sprint(report))
+	if _, stderr, code = h.run("apply", "--payload", h.payload, "--commit", agsUpgradeCommit); code != 1 {
+		t.Fatalf("apply: exit %d\n%s", code, stderr)
+	}
+	h.noKey("apply's error output", stderr)
+	h.requireOldEGS(data)
+}
+
 func TestEGSUpgradeAfterAKill(t *testing.T) {
 	t.Parallel()
 	h := newEGSHost(t, buildConfigCheck(t, "egsconfigcheck"))
