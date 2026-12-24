@@ -293,7 +293,13 @@ func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 		{name: "accepted_run_id_not_read", curl: curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`), command: "python3", nth: 1, signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
 		{name: "accepted_without_run_id", curl: curlAnswers("202", `{}`), before: "client_print_failure_report ", signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
 		{name: "accepted_without_run_id_reported", curl: curlAnswers("202", `{}`), command: "python3", nth: 2, signal: syscall.SIGTERM, want: missingRunIDReport()},
-		{name: "accepted_not_said_yet", curl: curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`), before: `echo "submit: accepted"`, signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
+		{
+			name:   "accepted_not_said_yet",
+			curl:   curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`),
+			before: `write_stdout_line "submit: accepted"`,
+			signal: syscall.SIGTERM,
+			want:   unhandledAnswerReport("202"),
+		},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {

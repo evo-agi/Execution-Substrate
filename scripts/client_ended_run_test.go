@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -18,6 +19,7 @@ import (
 const (
 	endedRunID                       = "run-0123456789abcdef"
 	endedRunLogsGoneLine             = "logs: the run has ended and its logs are gone"
+	endedRunLastLogsGoneLine         = "logs: the run has ended and its last logs are gone; logs.txt can be incomplete"
 	endedRunResultUnavailableBody    = `{"success":false,"error":"execution result bundle is not available","code":"result_unavailable"}`
 	endedRunResultBundle             = "STUB-RESULT-BUNDLE-SECOND\n"
 	endedRunExecutionFailureCategory = "execution failure after successful submit"
@@ -32,7 +34,7 @@ const (
 // is a raw body, so the tests compare the bytes the script received and the
 // bytes it wrote instead of encoding them with the script's own shape.
 const endedRunCurlProgram = `#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 
 args = sys.argv[1:]
 output = None
@@ -73,6 +75,29 @@ def request_count(request_path):
     with open(log_path, encoding="utf-8") as log:
         return sum(1 for line in log if json.loads(line)["path"] == request_path)
 
+def wait_for_release(marker_env, release_env):
+    marker = os.environ.get(marker_env)
+    if not marker:
+        return
+    with open(marker, "w", encoding="utf-8") as handle:
+        handle.write("request waiting\n")
+    release = os.environ.get(release_env)
+    while not release or not os.path.exists(release):
+        time.sleep(0.02)
+
+if path == "/v1/artifacts:publish":
+    wait_for_release("STUB_PUBLISH_WAIT_MARKER", "STUB_PUBLISH_WAIT_RELEASE")
+if path == "/v1/executions:prepare":
+    wait_for_release("STUB_PREPARE_WAIT_MARKER", "STUB_PREPARE_WAIT_RELEASE")
+if path == "/v1/executions:submit":
+    wait_for_release("STUB_SUBMIT_WAIT_MARKER", "STUB_SUBMIT_WAIT_RELEASE")
+if path.endswith("/status"):
+    wait_for_release("STUB_STATUS_WAIT_MARKER", "STUB_STATUS_WAIT_RELEASE")
+if path.endswith("/logs"):
+    wait_for_release("STUB_LOGS_WAIT_MARKER", "STUB_LOGS_WAIT_RELEASE")
+if path.endswith("/result"):
+    wait_for_release("STUB_RESULT_WAIT_MARKER", "STUB_RESULT_WAIT_RELEASE")
+
 status = 404
 answer = b'{"code":"not_found"}'
 if path == "/v1/executions:prepare":
@@ -84,6 +109,7 @@ elif path == "/v1/artifacts:publish":
 elif path.endswith("/status"):
     mode = os.environ.get("STUB_STATUS_MODE", "terminal_zero")
     calls = request_count(path)
+    terminal = False
     if mode == "running_then_terminal_zero" and calls == 1:
         status, answer = 200, b'{"status":"running","terminal":false}'
     elif mode == "running":
@@ -94,14 +120,38 @@ elif path.endswith("/status"):
         code = os.environ.get("STUB_EXIT_CODE", "7")
         status = 200
         answer = ("{\"status\":\"terminal\",\"terminal\":true,\"exit_code\":" + code + "}").encode("utf-8")
+        terminal = True
     elif mode == "terminal_no_exit_code":
         status, answer = 200, b'{"status":"terminal","terminal":true}'
+        terminal = True
+    elif mode == "terminal_running":
+        status, answer = 200, b'{"status":"running","terminal":true,"exit_code":0}'
+        terminal = True
+    elif mode == "terminal_submitted":
+        status, answer = 200, b'{"status":"submitted","terminal":true,"exit_code":0}'
+        terminal = True
     else:
         status, answer = 200, b'{"status":"terminal","terminal":true,"exit_code":0}'
+        terminal = True
+    ended_marker = os.environ.get("STUB_ENDED_AT_MARKER")
+    if terminal and ended_marker and not os.path.exists(ended_marker):
+        with open(ended_marker, "w", encoding="utf-8") as handle:
+            handle.write(str(time.time()))
 elif path.endswith("/logs"):
     mode = os.environ.get("STUB_LOGS_MODE", "ok")
     calls = request_count(path)
-    if mode == "gone":
+    if mode == "late":
+        with open(os.environ["STUB_ENDED_AT_MARKER"], encoding="utf-8") as handle:
+            ended = float(handle.read().strip())
+        if time.time() - ended < float(os.environ.get("STUB_LOGS_DELAY_SECONDS", "5")):
+            status = 409
+            answer = b'{"success":false,"error":"execution logs are not available","code":"logs_unavailable"}'
+        else:
+            status, answer = 200, b'STUB-WORKLOAD-LOG-LATE\n'
+    elif mode == "early_gone" and calls >= 2:
+        status = 409
+        answer = b'{"success":false,"error":"execution logs are not available","code":"logs_unavailable"}'
+    elif mode == "gone":
         status = 409
         answer = b'{"success":false,"error":"execution logs are not available","code":"logs_unavailable"}'
     elif mode == "gone_other_code":
@@ -433,6 +483,48 @@ func TestLifecycleWaitForTerminalAsksAgainForLogsThatCome(t *testing.T) {
 	}
 }
 
+func TestLifecycleWaitForTerminalEndsWhenLogsNeverCome(t *testing.T) {
+	ws := newEndedRunStubWorkspace(t)
+	run := ws.runEndedRunScript(t, "scripts/50_lifecycle.sh", nil, map[string]string{
+		"RUN_ID":                endedRunID,
+		"WAIT_FOR_TERMINAL":     "1",
+		"POLL_INTERVAL_SECONDS": "1",
+		"TIMEOUT_SECONDS":       "60",
+		"STUB_STATUS_MODE":      "terminal_zero",
+		"STUB_LOGS_MODE":        "gone",
+	})
+	requireEndedRunExit(t, run, 0)
+	requireEndedRunStderrLineOnce(t, run, endedRunLogsGoneLine)
+	requireEndedRunLines(t, run, "lifecycle: execution completed successfully")
+	logsPath := "/v1/executions/" + endedRunID + "/logs"
+	if got := endedRunCallsTo(run.calls, logsPath); got <= 1 {
+		t.Errorf("logs requests = %d, want more than 1:\n%s", got, run.combined)
+	}
+}
+
+func TestLifecycleWaitsTenSecondsForLateLogs(t *testing.T) {
+	ws := newEndedRunStubWorkspace(t)
+	run := ws.runEndedRunScript(t, "scripts/50_lifecycle.sh", nil, map[string]string{
+		"RUN_ID":                  endedRunID,
+		"WAIT_FOR_TERMINAL":       "1",
+		"POLL_INTERVAL_SECONDS":   "1",
+		"TIMEOUT_SECONDS":         "60",
+		"STUB_STATUS_MODE":        "terminal_zero",
+		"STUB_LOGS_MODE":          "late",
+		"STUB_ENDED_AT_MARKER":    filepath.Join(ws.dir, "ended-at"),
+		"STUB_LOGS_DELAY_SECONDS": "5",
+	})
+	requireEndedRunExit(t, run, 0)
+	requireEndedRunLines(t, run, "STUB-WORKLOAD-LOG-LATE", "lifecycle: execution completed successfully")
+	if strings.Contains(run.combined, endedRunLogsGoneLine) {
+		t.Errorf("logs that came after five seconds were called gone:\n%s", run.combined)
+	}
+	logsPath := "/v1/executions/" + endedRunID + "/logs"
+	if got := endedRunCallsTo(run.calls, logsPath); got <= 1 {
+		t.Errorf("logs requests = %d, want more than 1:\n%s", got, run.combined)
+	}
+}
+
 func TestLifecycleKeepsNotReadyAndOtherLogAnswers(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -612,6 +704,114 @@ func TestExecuteLoopReportsEndedRunWhenLogsAreGone(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExecuteLoopWaitsTenSecondsForLateLogs(t *testing.T) {
+	ws := newEndedRunStubWorkspace(t)
+	run := ws.runEndedRunScript(t, "scripts/60_execute_loop.sh", endedRunLoopArgs(t, 60), map[string]string{
+		"WORKDIR_BASE":            filepath.Join(ws.dir, "workdirs"),
+		"AGS_URL":                 "",
+		"POLL_INTERVAL_SECONDS":   "1",
+		"STUB_STATUS_MODE":        "terminal_zero",
+		"STUB_LOGS_MODE":          "late",
+		"STUB_ENDED_AT_MARKER":    filepath.Join(ws.dir, "ended-at"),
+		"STUB_LOGS_DELAY_SECONDS": "5",
+	})
+	requireEndedRunExit(t, run, 0)
+	requireEndedRunLines(t, run, "execution: success run_id="+endedRunID+" exit_code=0")
+	if strings.Contains(run.combined, endedRunLogsGoneLine) || strings.Contains(run.combined, endedRunLastLogsGoneLine) {
+		t.Errorf("logs that came after five seconds were called gone:\n%s", run.combined)
+	}
+	raw, summary := readEndedRunSummary(t, run)
+	if !summary.OK || !summary.LogsAvailable || !strings.Contains(raw, `"logs_available": true`) {
+		t.Fatalf("summary %+v does not hold logs_available true: %s", summary, raw)
+	}
+	body, err := os.ReadFile(filepath.Join(run.workdirs[0], "logs.txt"))
+	if err != nil || string(body) != "STUB-WORKLOAD-LOG-LATE\n" {
+		t.Errorf("logs.txt holds %q (%v), want the late logs", body, err)
+	}
+	logsPath := "/v1/executions/" + endedRunID + "/logs"
+	if got := endedRunCallsTo(run.calls, logsPath); got <= 1 {
+		t.Errorf("logs requests = %d, want more than 1:\n%s", got, run.combined)
+	}
+}
+
+func TestExecuteLoopTerminalFlagEndsRunWithContradictoryStatus(t *testing.T) {
+	for _, mode := range []string{"terminal_running", "terminal_submitted"} {
+		t.Run(mode, func(t *testing.T) {
+			ws := newEndedRunStubWorkspace(t)
+			run := ws.runEndedRunScript(t, "scripts/60_execute_loop.sh", endedRunLoopArgs(t, 60), map[string]string{
+				"WORKDIR_BASE":          filepath.Join(ws.dir, "workdirs"),
+				"AGS_URL":               "",
+				"POLL_INTERVAL_SECONDS": "1",
+				"STUB_STATUS_MODE":      mode,
+				"STUB_LOGS_MODE":        "ok",
+			})
+			requireEndedRunExit(t, run, 0)
+			requireEndedRunLines(t, run, "execution: success run_id="+endedRunID+" exit_code=0")
+			if got := endedRunCallsTo(run.calls, "/v1/executions/"+endedRunID+"/status"); got != 1 {
+				t.Errorf("status requests = %d, want 1:\n%s", got, run.combined)
+			}
+			raw, summary := readEndedRunSummary(t, run)
+			if !summary.OK || !summary.LogsAvailable || !strings.Contains(raw, `"logs_available": true`) {
+				t.Fatalf("summary %+v does not hold ok and logs_available true: %s", summary, raw)
+			}
+		})
+	}
+}
+
+func TestExecuteLoopKeepsEarlyLogsAndReportsLastLogsGone(t *testing.T) {
+	args := endedRunLoopArgs(t, 60)
+	logsPath := "/v1/executions/" + endedRunID + "/logs"
+	readerWS := newEndedRunStubWorkspace(t)
+	reader := readerWS.runEndedRunScript(t, "scripts/60_execute_loop.sh", args, map[string]string{
+		"WORKDIR_BASE":          filepath.Join(readerWS.dir, "workdirs"),
+		"AGS_URL":               "",
+		"POLL_INTERVAL_SECONDS": "1",
+		"STUB_STATUS_MODE":      "running_then_terminal_zero",
+		"STUB_LOGS_MODE":        "early_gone",
+	})
+	requireEndedRunExit(t, reader, 0)
+	requireEndedRunStderrLineOnce(t, reader, endedRunLastLogsGoneLine)
+	requireEndedRunLines(t, reader, "execution: success run_id="+endedRunID+" exit_code=0")
+	if strings.Contains(reader.combined, endedRunLogsGoneLine) {
+		t.Errorf("the ended run's early logs were reported as all gone:\n%s", reader.combined)
+	}
+	raw, readerSummary := readEndedRunSummary(t, reader)
+	if !readerSummary.OK || !readerSummary.LogsAvailable || !strings.Contains(raw, `"logs_available": true`) {
+		t.Fatalf("reader summary %+v does not hold ok and logs_available true: %s", readerSummary, raw)
+	}
+	body, err := os.ReadFile(filepath.Join(reader.workdirs[0], "logs.txt"))
+	if err != nil || string(body) != "STUB-WORKLOAD-LOG\n" {
+		t.Errorf("logs.txt holds %q (%v), want the early logs", body, err)
+	}
+	if got := endedRunCallsTo(reader.calls, logsPath); got < 3 {
+		t.Errorf("logs requests = %d, want at least 2 after the run ended:\n%s", got, reader.combined)
+	}
+
+	t.Run("without output reader", func(t *testing.T) {
+		ws := newEndedRunStubWorkspace(t)
+		closed := ws.runAfterClosingOutputPipeDuringRequest(t, "bash", "scripts/60_execute_loop.sh", args,
+			map[string]string{
+				"WORKDIR_BASE":          filepath.Join(ws.dir, "workdirs"),
+				"AGS_URL":               "",
+				"POLL_INTERVAL_SECONDS": "1",
+				"STUB_STATUS_MODE":      "running_then_terminal_zero",
+				"STUB_LOGS_MODE":        "early_gone",
+			},
+			"STUB_LOGS_WAIT_MARKER", "STUB_LOGS_WAIT_RELEASE")
+		readerFields := executeLoopSummaryJSON(t, clientScriptRun{workdirs: reader.workdirs})
+		closedFields := executeLoopSummaryJSON(t, closed)
+		for _, field := range []string{
+			"ok", "failed_phase", "failure_category", "message", "error_code",
+			"http_status", "next_step", "logs_available", "terminal", "exit_code", "run_id",
+		} {
+			if !reflect.DeepEqual(closedFields[field], readerFields[field]) {
+				t.Errorf("summary %s without a reader = %#v, with a reader = %#v", field, closedFields[field], readerFields[field])
+			}
+		}
+		wantNoLeftoverTempFiles(t, ws.dir)
+	})
 }
 
 func endedRunInt(value int) *int {
@@ -1016,6 +1216,7 @@ func TestExecuteLoopPollIntervalSettingValidation(t *testing.T) {
 	}{
 		{"1.5", false},
 		{"abc", false},
+		{"0", false},
 		{"-1", false},
 		{"08", false},
 		{"3601", false},
@@ -1046,6 +1247,7 @@ func TestLifecyclePollIntervalSettingValidation(t *testing.T) {
 	}{
 		{"1.5", false},
 		{"abc", false},
+		{"0", false},
 		{"-1", false},
 		{"08", false},
 		{"3601", false},
@@ -1075,6 +1277,7 @@ func TestLifecycleTimeoutSecondsSettingValidation(t *testing.T) {
 	}{
 		{"1.5", false},
 		{"abc", false},
+		{"0", true},
 		{"-1", false},
 		{"08", false},
 		{"604801", false},

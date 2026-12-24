@@ -175,6 +175,13 @@ finalize() {
     LOGS_AVAILABLE="true"
   fi
 
+  if [[ "${OK}" != "true" && -z "${FAILED_PHASE}" && -n "${RUN_ID}" ]]; then
+    FAILED_PHASE="execution"
+    FAILURE_CATEGORY="$(client_category_execution)"
+    MESSAGE="the execution loop stopped before it saw how the run ended"
+    NEXT_STEP="ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=${RUN_ID} scripts/50_lifecycle.sh."
+  fi
+
   if [[ "${OK}" != "true" && -z "${FAILED_PHASE}" ]]; then
     FAILED_PHASE="internal"
   fi
@@ -883,7 +890,7 @@ while true; do
     LOGS_RETRY_DEADLINE=$(( $(date +%s) + POLL_INTERVAL_SECONDS + 10 ))
   fi
 
-  if [[ "${STATE}" == "submitted" ]]; then
+  if [[ "${TERMINAL}" != "true" && "${STATE}" == "submitted" ]]; then
     sleep "${POLL_INTERVAL_SECONDS}"
     continue
   fi
@@ -903,7 +910,7 @@ while true; do
     logs_code="$(client_response_error_code "${logs_response_path}")"
   fi
 
-  if [[ "${STATE}" == "running" ]]; then
+  if [[ "${TERMINAL}" != "true" && "${STATE}" == "running" ]]; then
     case "${logs_http}" in
       200)
         mv -f "${logs_response_path}" "${LOGS_PATH}"
@@ -938,17 +945,20 @@ while true; do
       if [[ "${logs_code}" != "logs_unavailable" ]]; then
         write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "unexpected logs response"
       fi
-      if [[ "${LOGS_AVAILABLE}" != "true" ]]; then
-        if [[ "${TERMINAL}" == "true" ]]; then
-          if [[ -n "${LOGS_RETRY_DEADLINE}" ]] && (( $(date +%s) <= LOGS_RETRY_DEADLINE )); then
-            sleep "${POLL_INTERVAL_SECONDS}"
-            continue
-          fi
-          echo "logs: the run has ended and its logs are gone" >&2
-        else
+      if [[ "${TERMINAL}" == "true" ]]; then
+        if [[ -n "${LOGS_RETRY_DEADLINE}" ]] && (( $(date +%s) <= LOGS_RETRY_DEADLINE )); then
           sleep "${POLL_INTERVAL_SECONDS}"
           continue
         fi
+        # Through cat, so a closed stderr leaves no failed builtin write buffer in bash 3.2.
+        if [[ "${LOGS_AVAILABLE}" == "true" ]]; then
+          printf '%s\n' "logs: the run has ended and its last logs are gone; logs.txt can be incomplete" | cat >&2 2>/dev/null || true
+        else
+          printf '%s\n' "logs: the run has ended and its logs are gone" | cat >&2 2>/dev/null || true
+        fi
+      elif [[ "${LOGS_AVAILABLE}" != "true" ]]; then
+        sleep "${POLL_INTERVAL_SECONDS}"
+        continue
       fi
       ;;
     404)

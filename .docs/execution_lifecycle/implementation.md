@@ -1191,6 +1191,8 @@ Operator helper ownership in the current slice:
   - execution failure after successful submit
   - invalid input
   - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)
+- `summary.json` of `scripts/60_execute_loop.sh` can also hold `output write failure`,
+  which means that only the script's own output could not be written; it is no category of a service.
 - the compact troubleshooting matrix for those categories lives in `.runbooks/system/Governed Execution ES System Bring-Up.md`; later helpers point operators there for the matching logs, readiness checks, staging-inspection guidance, and next action
 - `scripts/50_lifecycle.sh` now observes execution strictly through public ES lifecycle endpoints rather than through Nomad job/eval IDs.
 

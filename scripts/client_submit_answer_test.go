@@ -604,6 +604,250 @@ func TestSubmitAnswerWithRunIDIsAcceptedByBothScripts(t *testing.T) {
 	}
 }
 
+func TestSubmitScriptKeepsFailureReportWhenOnlyStdoutHasNoReader(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status       int
+		body         string
+		wantExit     int
+		wantCategory string
+		wantCode     string
+	}{
+		{
+			name:         "503 submission_failed with SUBMIT_RESPONSE",
+			status:       http.StatusServiceUnavailable,
+			body:         `{"success":false,"error":"execution submission failed","code":"submission_failed"}`,
+			wantExit:     22,
+			wantCategory: substrateCategory,
+			wantCode:     "submission_failed",
+		},
+		{
+			name:         "403 artifact_revoked with SUBMIT_RESPONSE",
+			status:       http.StatusForbidden,
+			body:         `{"success":false,"error":"revoked","code":"artifact_revoked"}`,
+			wantExit:     22,
+			wantCategory: trustCategory,
+			wantCode:     "artifact_revoked",
+		},
+		{
+			name:         "202 without run_id with SUBMIT_RESPONSE",
+			status:       http.StatusAccepted,
+			body:         `{"status":"submitted"}`,
+			wantExit:     1,
+			wantCategory: readinessCategory,
+			wantCode:     "invalid_submit_response",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answer := func(conn net.Conn) {
+				writeAnswer(conn, tc.status, tc.body)
+			}
+			readerWS := newAnswerWorkspace(t)
+			_, readerExtra := submitAnswerTargets()[0].setup(t, readerWS)
+			readerResponse := filepath.Join(readerWS.dir, "submit-response.json")
+			readerExtra["SUBMIT_RESPONSE"] = readerResponse
+			reader := readerWS.runAnswerScript(t, startSubmitAnswerServer(t, answer), "scripts/40_submit.sh", nil, readerExtra)
+
+			closedWS := newAnswerWorkspace(t)
+			_, closedExtra := submitAnswerTargets()[0].setup(t, closedWS)
+			closedResponse := filepath.Join(closedWS.dir, "submit-response.json")
+			closedExtra["SUBMIT_RESPONSE"] = closedResponse
+			closedServer, seen, release := startGatedSubmitAnswerServer(t, answer)
+			closed := closedWS.runAnswerScriptWithClosedStdout(t, closedServer, "scripts/40_submit.sh", nil, closedExtra, seen, release)
+
+			if reader.exitCode != tc.wantExit || closed.exitCode != tc.wantExit || reader.signaled || closed.signaled {
+				t.Fatalf("exit codes: with reader %d, without stdout reader %d; want %d:\n%s",
+					reader.exitCode, closed.exitCode, tc.wantExit, closed.output())
+			}
+			if closed.stderr != reader.stderr {
+				t.Fatalf("failure report without stdout reader\n%s\nwant the same as with a reader\n%s", closed.stderr, reader.stderr)
+			}
+			if strings.Contains(closed.stderr, interruptedSubmitMessage) || !strings.Contains(closed.stderr, "submit: failed\n") {
+				t.Fatalf("stderr lacks the refusal report or calls it interrupted:\n%s", closed.stderr)
+			}
+			for _, want := range []string{"failure category: " + tc.wantCategory + "\n", "service code: " + tc.wantCode + "\n"} {
+				if !strings.Contains(closed.stderr, want) {
+					t.Fatalf("stderr lacks %q:\n%s", want, closed.stderr)
+				}
+			}
+			for _, path := range []string{readerResponse, closedResponse} {
+				body, err := os.ReadFile(path)
+				if err != nil || string(body) != tc.body {
+					t.Fatalf("saved response %s holds %q (error %v), want raw body %q", path, body, err, tc.body)
+				}
+			}
+			requireEmptyTempDir(t, closedWS.tmpDir)
+		})
+	}
+}
+
+func TestSubmitScriptReportsAcceptedRunWhenOnlyStdoutHasNoReader(t *testing.T) {
+	for _, withResponse := range []bool{false, true} {
+		name := "without SUBMIT_RESPONSE"
+		if withResponse {
+			name = "with SUBMIT_RESPONSE"
+		}
+		t.Run(name, func(t *testing.T) {
+			answer := func(conn net.Conn) {
+				writeAnswer(conn, http.StatusAccepted, submitAnswerGoodBody)
+			}
+			readerWS := newAnswerWorkspace(t)
+			_, readerExtra := submitAnswerTargets()[0].setup(t, readerWS)
+			readerResponse := ""
+			if withResponse {
+				readerResponse = filepath.Join(readerWS.dir, "submit-response.json")
+				readerExtra["SUBMIT_RESPONSE"] = readerResponse
+			}
+			reader := readerWS.runAnswerScript(t, startSubmitAnswerServer(t, answer), "scripts/40_submit.sh", nil, readerExtra)
+			if reader.exitCode != 0 || reader.signaled {
+				t.Fatalf("40_submit with reader exit code %d signaled %t, want 0:\n%s", reader.exitCode, reader.signaled, reader.output())
+			}
+			wants := []string{}
+			if withResponse {
+				wants = append(wants, "saved submit response to "+readerResponse+"\n")
+			}
+			wants = append(wants,
+				"submit: accepted\n",
+				"RUN_ID=run-0123456789abcdef\n",
+				"STATUS=submitted\n",
+				"note: submit acceptance does not prove runtime success. Use RUN_ID with scripts/50_lifecycle.sh.\n",
+			)
+			last := -1
+			for _, want := range wants {
+				index := strings.Index(reader.stdout, want)
+				if index < 0 {
+					t.Fatalf("40_submit stdout lacks %q:\n%s", want, reader.output())
+				}
+				if index <= last {
+					t.Fatalf("40_submit printed %q out of order:\n%s", want, reader.output())
+				}
+				last = index
+			}
+			if withResponse {
+				savedLine := "saved submit response to " + readerResponse + "\n"
+				if count := strings.Count(reader.stdout, savedLine); count != 1 {
+					t.Fatalf("40_submit printed the saved line %d times, want 1:\n%s", count, reader.output())
+				}
+				body, err := os.ReadFile(readerResponse)
+				if err != nil || string(body) != submitAnswerGoodBody {
+					t.Fatalf("saved response %s holds %q (error %v), want raw body %q", readerResponse, body, err, submitAnswerGoodBody)
+				}
+			}
+
+			closedWS := newAnswerWorkspace(t)
+			_, closedExtra := submitAnswerTargets()[0].setup(t, closedWS)
+			closedResponse := ""
+			if withResponse {
+				closedResponse = filepath.Join(closedWS.dir, "submit-response.json")
+				closedExtra["SUBMIT_RESPONSE"] = closedResponse
+			}
+			closedServer, seen, release := startGatedSubmitAnswerServer(t, answer)
+			closed := closedWS.runAnswerScriptWithClosedStdout(t, closedServer, "scripts/40_submit.sh", nil, closedExtra, seen, release)
+			if closed.exitCode != 1 || closed.signaled {
+				t.Fatalf("40_submit without stdout reader exit code %d signaled %t, want 1:\n%s",
+					closed.exitCode, closed.signaled, closed.output())
+			}
+			wantLine := "submit: ES accepted the submit, so the run goes on. Do not submit it again. " +
+				"Follow it with RUN_ID=run-0123456789abcdef scripts/50_lifecycle.sh.\n"
+			if closed.stderr != wantLine {
+				t.Fatalf("40_submit stderr without stdout reader = %q, want %q", closed.stderr, wantLine)
+			}
+			if strings.Contains(closed.stderr, "interrupted") || strings.Contains(closed.stderr, "submit: failed") {
+				t.Fatalf("40_submit reported a failure or an interrupt for an accepted run:\n%s", closed.stderr)
+			}
+			if withResponse {
+				body, err := os.ReadFile(closedResponse)
+				if err != nil || string(body) != submitAnswerGoodBody {
+					t.Fatalf("saved response %s holds %q (error %v), want raw body %q", closedResponse, body, err, submitAnswerGoodBody)
+				}
+			}
+			requireEmptyTempDir(t, closedWS.tmpDir)
+		})
+	}
+}
+
+func installFailingCat(t *testing.T, ws answerWorkspace, failAt int) {
+	t.Helper()
+	realCat, err := exec.LookPath("cat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	callsFile := filepath.Join(ws.dir, "cat-calls")
+	script := "#!/bin/sh\n" +
+		"count=0\n" +
+		"if [ -f " + shellQuote(callsFile) + " ]; then\n" +
+		"  IFS= read -r count < " + shellQuote(callsFile) + "\n" +
+		"fi\n" +
+		"count=$((count + 1))\n" +
+		"printf '%s\\n' \"${count}\" > " + shellQuote(callsFile) + "\n" +
+		"if [ \"${count}\" -eq " + strconv.Itoa(failAt) + " ]; then\n" +
+		"  " + shellQuote(realCat) + " >/dev/null\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"exec " + shellQuote(realCat) + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(ws.binDir, "cat"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSubmitScriptReportsAcceptedRunWhenStdoutWriteFailsLater(t *testing.T) {
+	wantLine := "submit: ES accepted the submit, so the run goes on. Do not submit it again. " +
+		"Follow it with RUN_ID=run-0123456789abcdef scripts/50_lifecycle.sh.\n"
+	for _, tc := range []struct {
+		name     string
+		failAt   int
+		wantExit int
+	}{
+		{name: "saved response line is ignored", failAt: 1, wantExit: 0},
+		{name: "payload line", failAt: 3, wantExit: 1},
+		{name: "blank line", failAt: 4, wantExit: 1},
+		{name: "RUN_ID line", failAt: 5, wantExit: 1},
+		{name: "STATUS line", failAt: 6, wantExit: 1},
+		{name: "note line", failAt: 7, wantExit: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newAnswerWorkspace(t)
+			installFailingCat(t, ws, tc.failAt)
+			_, extra := submitAnswerTargets()[0].setup(t, ws)
+			responsePath := filepath.Join(ws.dir, "submit-response.json")
+			extra["SUBMIT_RESPONSE"] = responsePath
+			server := startSubmitAnswerServer(t, func(conn net.Conn) {
+				writeAnswer(conn, http.StatusAccepted, submitAnswerGoodBody)
+			})
+			run := ws.runAnswerScript(t, server, "scripts/40_submit.sh", nil, extra)
+			if run.exitCode != tc.wantExit || run.signaled {
+				t.Fatalf("40_submit exit code %d signaled %t, want %d:\n%s",
+					run.exitCode, run.signaled, tc.wantExit, run.output())
+			}
+			if tc.wantExit == 0 {
+				if run.stderr != "" {
+					t.Fatalf("40_submit stderr = %q, want empty when only the saved line failed", run.stderr)
+				}
+				if strings.Contains(run.stdout, "saved submit response to") {
+					t.Fatalf("40_submit said it saved the response although that line failed:\n%s", run.output())
+				}
+				for _, want := range []string{
+					"submit: accepted\n",
+					"RUN_ID=run-0123456789abcdef\n",
+					"STATUS=submitted\n",
+					"note: submit acceptance does not prove runtime success. Use RUN_ID with scripts/50_lifecycle.sh.\n",
+				} {
+					if !strings.Contains(run.stdout, want) {
+						t.Fatalf("40_submit stdout lacks %q:\n%s", want, run.output())
+					}
+				}
+			} else if run.stderr != wantLine {
+				t.Fatalf("40_submit stderr = %q, want %q", run.stderr, wantLine)
+			}
+			body, err := os.ReadFile(responsePath)
+			if err != nil || string(body) != submitAnswerGoodBody {
+				t.Fatalf("saved response %s holds %q (error %v), want raw body %q", responsePath, body, err, submitAnswerGoodBody)
+			}
+			requireEmptyTempDir(t, ws.tmpDir)
+		})
+	}
+}
+
 func TestSubmitScriptReportsUnwritableResponseFile(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -1078,6 +1322,17 @@ func TestSubmitHTTPAnswerAdvice(t *testing.T) {
 			message60:      "submit request failed",
 		},
 		{
+			name:           "206 answer may have started the run",
+			status:         http.StatusPartialContent,
+			body:           submitAnswerGoodBody,
+			mayHaveStarted: true,
+			category:       readinessCategory,
+			categoryKey:    "readiness",
+			code:           "",
+			message40:      "unexpected HTTP 206 response",
+			message60:      "submit request failed",
+		},
+		{
 			name:        "lone surrogate in message is printed as its escape",
 			status:      http.StatusServiceUnavailable,
 			body:        `{"success":false,"error":"bad\ud800message","code":"payload_unavailable"}`,
@@ -1337,6 +1592,144 @@ func TestSubmitResponseHelpersJudgeFieldsWithoutTracebacks(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// startGatedSubmitAnswerServer answers submit only after release is called,
+// and closes requestSeen when the submit request arrives.
+func startGatedSubmitAnswerServer(t *testing.T, answer func(net.Conn)) (*answerServer, <-chan struct{}, func()) {
+	t.Helper()
+	seen := make(chan struct{})
+	release := make(chan struct{})
+	var seenOnce sync.Once
+	var releaseOnce sync.Once
+	releaseNow := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+	server := startAnswerServer(t, func(conn net.Conn, request answerRequest, stop <-chan struct{}) {
+		if request.Path != "/v1/executions:submit" {
+			writeAnswer(conn, http.StatusNotFound, `{"code":"not_found"}`)
+			return
+		}
+		seenOnce.Do(func() {
+			close(seen)
+		})
+		select {
+		case <-release:
+		case <-stop:
+			return
+		}
+		answer(conn)
+	})
+	t.Cleanup(releaseNow)
+	return server, seen, releaseNow
+}
+
+// runAnswerScriptWithClosedStdout starts a client helper with only stdout on
+// a pipe, waits for the gated submit request to arrive, closes the pipe's
+// reading end, releases the answer, and returns the helper's stderr, exit
+// code and received requests.
+func (ws answerWorkspace) runAnswerScriptWithClosedStdout(
+	t *testing.T,
+	server *answerServer,
+	script string,
+	args []string,
+	extra map[string]string,
+	requestSeen <-chan struct{},
+	release func(),
+) answerRun {
+	t.Helper()
+	server.clearRequests()
+	readEnd, writeEnd, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", append([]string{repoPath(script)}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(server.URL(), extra)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 60 * time.Second
+	cmd.Stdout = writeEnd
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		writeEnd.Close()
+		readEnd.Close()
+		t.Fatal(err)
+	}
+	if err := writeEnd.Close(); err != nil {
+		readEnd.Close()
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+	const limit = 60 * time.Second
+	select {
+	case <-requestSeen:
+	case err := <-done:
+		readEnd.Close()
+		t.Fatalf("%s ended before its submit request arrived: %v\n%s", script, err, stderr.String())
+	case <-time.After(limit):
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		readEnd.Close()
+		<-done
+		t.Fatalf("%s did not send its submit request within %s", script, limit)
+	}
+	if err := readEnd.Close(); err != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		t.Fatal(err)
+	}
+	release()
+	var waitErr error
+	timer := time.NewTimer(limit)
+	select {
+	case waitErr = <-done:
+		timer.Stop()
+	case <-timer.C:
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("%s did not end within %s after its stdout reader left", script, limit)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("%s did not end within 60s: %v\n%s", script, ctx.Err(), stderr.String())
+	}
+	run := answerRun{
+		stderr:   stderr.String(),
+		requests: server.requestsSnapshot(),
+	}
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(waitErr, &exitErr) {
+			t.Fatalf("%s: %v\n%s", script, waitErr, run.output())
+		}
+		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			run.signaled = true
+			run.exitCode = -1
+		} else {
+			run.exitCode = exitErr.ExitCode()
+		}
+	}
+	return run
+}
+
+func requireEmptyTempDir(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("left temporary files in %s: %v", dir, entries)
 	}
 }
 

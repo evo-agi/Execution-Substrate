@@ -599,11 +599,11 @@ client_http_failure_may_have_started_submit() {
       return 0
       ;;
   esac
-  if [[ "${status}" == "503" && "${code}" == "submission_failed" ]]; then
-    return 0
-  fi
   case "${status}" in
     5[0-9][0-9])
+      if [[ "${code}" == "submission_failed" && "${status}" != "500" ]]; then
+        return 0
+      fi
       if client_submit_5xx_code_is_before_nomad "${code}"; then
         return 1
       fi
