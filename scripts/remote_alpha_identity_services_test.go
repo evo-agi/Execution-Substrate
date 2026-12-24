@@ -309,6 +309,9 @@ func TestRemoteAlphaIdentityServicesOff(t *testing.T) {
 			t.Errorf("the plan does not name %s: %s", want, plan)
 		}
 	}
+	if edit := "take spire-agent.service, spire-server.service out of the [Unit] dependencies in " + b.esUnit; !strings.Contains(fmt.Sprint(plan.report["plan"]), edit) {
+		t.Errorf("the plan does not say %q: %s", edit, plan)
+	}
 
 	off := b.services("off", "--apply")
 	off.expect(t, 0, "off")
@@ -770,7 +773,11 @@ func TestRemoteAlphaIdentityServicesAbsentUnits(t *testing.T) {
 	for _, unit := range identityServicesUnits {
 		absent(unit, true)
 	}
-	b.services("status").expect(t, 0, "absent")
+	status := b.services("status")
+	status.expect(t, 0, "absent")
+	if message := identityServicesMessage(status); message != "this host has no SPIRE" {
+		t.Errorf("status of a host without SPIRE says %q", message)
+	}
 	b.services("off", "--apply").expect(t, 0, "off")
 }
 
