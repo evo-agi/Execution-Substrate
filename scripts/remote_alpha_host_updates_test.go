@@ -750,6 +750,15 @@ func TestHostUpdatesUpgradeRefusesBeforeItChangesAnything(t *testing.T) {
 			h.write(nomadProgram, updatesHostNomad("2.1.1"), 0o755)
 			h.link("/proc/1234/exe", nomadProgram+" (deleted)")
 		}, someoneReplacedNomad, nil},
+		{"someone put the new Nomad and its unit there", func(h *updatesHost) {
+			h.write(nomadProgram, updatesHostNomad("2.1.1"), 0o755)
+			unit, err := setupHarness(h.t, h.t.TempDir(), nomadReleaseBlock(h.t), "nomad_service_unit\n")
+			if err != nil {
+				h.t.Fatalf("%v: %s", err, unit)
+			}
+			h.write(nomadUnit, unit, 0o644)
+			h.link("/proc/1234/exe", nomadProgram+" (deleted)")
+		}, someoneReplacedNomad, nil},
 		{"nomad.service starts a script", func(h *updatesHost) { h.link("/proc/1234/exe", "/opt/nomad/real\nnomad") },
 			"nothing was changed: nomad.service starts /usr/local/bin/nomad, but the program that runs is '/opt/nomad/real\\nnomad'\n", nil},
 		{"Nomad ends", func(h *updatesHost) { h.write("/fake/units/nomad.service/MainPID", "0\n", 0o644) }, "after the upgrade: Nomad did not keep running\n", nil},
@@ -792,7 +801,20 @@ func TestHostUpdatesUpgradeRefusesBeforeItChangesAnything(t *testing.T) {
 		{"ES is no longer ready after the download", func(h *updatesHost) {
 			h.write("/fake/on/curl", "#!/bin/bash\necho '{\"status\": \"healthy\", \"ready\": false}' >'"+h.path("/fake/health")+"'\n", 0o755)
 		}, "ES was not ready just before the upgrade, so it could not say whether the new Nomad works\nhost updates: this run stopped es: it runs again, but ES is not ready: ",
-			[]string{"nomad_acl placement", "nomad_acl check", nomadArchive, "systemctl stop es", "systemctl start nomad", "systemctl start es"}},
+			[]string{"nomad_acl placement", "nomad_acl check", nomadArchive, "systemctl stop es", "systemctl start es"}},
+		{"ES is stopped during the download", func(h *updatesHost) {
+			h.write("/fake/on/curl", "#!/bin/bash\necho inactive >'"+h.path("/fake/units/es.service/ActiveState")+"'\n", 0o755)
+		}, "ES was down just before the upgrade, so it could not say whether the new Nomad works\n", []string{"nomad_acl placement", "nomad_acl check", nomadArchive}},
+		{"ES ends during the download", func(h *updatesHost) {
+			h.write("/fake/on/curl", "#!/bin/bash\necho failed >'"+h.path("/fake/units/es.service/ActiveState")+"'\n", 0o755)
+		}, "ES was down just before the upgrade, so it could not say whether the new Nomad works\n", []string{"nomad_acl placement", "nomad_acl check", nomadArchive}},
+		// What this run did not stop it does not start.
+		{"Nomad ends during the download", func(h *updatesHost) {
+			h.write("/fake/on/curl", "#!/bin/bash\necho failed >'"+h.path("/fake/units/nomad.service/ActiveState")+"'\necho 0 >'"+h.path("/fake/units/nomad.service/MainPID")+"'\n", 0o755)
+		}, "Nomad did not keep running\n", []string{"nomad_acl placement", "nomad_acl check", nomadArchive, "systemctl stop es", "systemctl start es"}},
+		{"someone replaces Nomad's program during the download", func(h *updatesHost) {
+			h.write("/fake/on/curl", "#!/bin/bash\nln -sfn '"+nomadProgram+" (deleted)' '"+h.path("/proc/1234/exe")+"'\n", 0o755)
+		}, someoneReplacedNomad, []string{"nomad_acl placement", "nomad_acl check", nomadArchive, "systemctl stop es", "systemctl start es"}},
 		// A run that ES took between the first look and its stop.
 		{"a run starts just before ES stops", func(h *updatesHost) {
 			h.write("/fake/on/stop-es.service", "#!/bin/bash\necho '[{\"Names\": [\"/late-run\"]}]' >'"+h.path("/fake/containers")+"'\n", 0o755)
@@ -1699,7 +1721,6 @@ After=network-online.target containerd.service docker.service nomad.service es.s
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -I -B ` + windowLibexec + `/remote_alpha_host_updates.py run-window
-StateDirectory=execution-substrate-update-window
 # Longer than the time limits of all its steps together.
 TimeoutStartSec=2h
 TimeoutStopSec=5min
@@ -1776,6 +1797,11 @@ func TestHostUpdatesInstallAndRemoveWindow(t *testing.T) {
 		if !old[line] {
 			added = append(added, line)
 		}
+	}
+	// The window makes the folder it writes to itself, after it has looked at
+	// the host, so its unit has no setting such as StateDirectory=.
+	if service := h.read(windowUnit + ".service"); strings.Contains(service, "Directory=") {
+		t.Fatalf("the unit makes or changes a folder:\n%s", service)
 	}
 	var want []string
 	for name, text := range windowFiles(t) {
@@ -2365,6 +2391,11 @@ func TestHostUpdatesCheck(t *testing.T) {
 		{"the timer is off", func(h *updatesHost) {
 			h.write("/fake/units/execution-substrate-update-window.timer/ActiveState", "inactive\n", 0o644)
 		}, "attention  the update window is not installed as this version installs it: run install-window (its timer is inactive)", false},
+		{"systemd still has the window's units of before", func(h *updatesHost) {
+			h.write("/fake/units/execution-substrate-update-window.service/NeedDaemonReload", "yes\n", 0o644)
+			h.write("/fake/units/execution-substrate-update-window.timer/NeedDaemonReload", "yes\n", 0o644)
+		}, "attention  the update window is not installed as this version installs it: run install-window (systemd has not read execution-substrate-update-window.service since it changed, " +
+			"systemd has not read execution-substrate-update-window.timer since it changed)", false},
 		{"the window is overdue", func(h *updatesHost) { age(h, windowRecord, 8.1) }, "overdue, see journalctl -u execution-substrate-update-window", false},
 		{"the window is a week old", func(h *updatesHost) { age(h, windowRecord, 7.9) }, "ok         update window: last succeeded ", true},
 		{"the daily updates are overdue", func(h *updatesHost) { age(h, "/var/lib/apt/periodic/upgrade-stamp", 3.1) }, "overdue, see journalctl -u apt-daily-upgrade", false},

@@ -9448,15 +9448,15 @@ from a clone that root owns:
   upgrade, a rollback or a window that did not end, with the command that
   finishes it; whether containerd, Docker and Nomad run, and ES, AGS, ARS, EGS,
   Vault and SPIRE where the host has them, whether ES is ready, and whether
-  Nomad can place ES's jobs now; on a host with that layout, whether the
-  running Nomad keeps its state where a backup takes it from, and Nomad's
-  version and unit against the pinned release; the window's files and timer
-  against this version; when the daily updates and the window last succeeded (3
-  and 8 days are too long ago), and whether apt's daily updates are on; services
-  that still run files an update replaced; whether dpkg was cut off, and
-  packages that no automatic update covers; and a pending reboot. A part that
-  it cannot look at is one more line that asks for attention, and the other
-  parts are reported all the same
+  Nomad can place ES's jobs now; on a host with that layout, whether the running
+  Nomad keeps its state where a backup takes it from, and Nomad's version and
+  unit against the pinned release; the window's files and timer against this
+  version, and whether systemd has read them; when the daily updates and the
+  window last succeeded (3 and 8 days are too long ago), and whether apt's daily
+  updates are on; services that still run files an update replaced; whether dpkg
+  was cut off, and packages that no automatic update covers; and a pending
+  reboot. A part that it cannot look at is one more line that asks for
+  attention, and the other parts are reported all the same
 - `upgrade-nomad` moves Nomad to the pinned release
 - `rollback-nomad --backup-dir <dir>` puts the Nomad of one backup back
 - `install-window` installs or refreshes the update window, and
@@ -9575,13 +9575,15 @@ to. It then
 
 1. downloads the archive, checks it, and lets the new Nomad validate
    `/etc/nomad.d`;
-2. stops ES, and refuses if ES was not ready just before, because step 4 would
-   then say nothing. It stops Nomad and copies the program, the unit,
-   `nomad.hcl` and Nomad's `server` and `client` state to
-   `/var/backups/execution-substrate-nomad-upgrade/<time>-<from>-to-<to>`,
-   which only root can open, because it holds Nomad's tokens. Once the whole
-   copy is on the disk, the upgrade writes the manifest, which has the SHA-256 of
-   each file and makes the backup complete;
+2. stops ES, and refuses if ES was not ready just before, or ran at the start
+   and is down now, because step 4 would then say nothing. It also refuses if
+   Nomad ended or its program was replaced since the start. It stops Nomad and
+   copies the program, the unit, `nomad.hcl` and Nomad's `server` and `client`
+   state to
+   `/var/backups/execution-substrate-nomad-upgrade/<time>-<from>-to-<to>`, which
+   only root can open, because it holds Nomad's tokens. Once the whole copy is
+   on the disk, the upgrade writes the manifest, which has the SHA-256 of each
+   file and makes the backup complete;
 3. replaces the program and the unit, and no other file;
 4. starts Nomad, and requires that the program which then runs is the one just
    installed, with its version and with its state in Nomad's data folder, that
@@ -9630,18 +9632,20 @@ files change three things:
 - `/etc/apt/apt.conf.d/52execution-substrate-updates`: the daily updates are
   on, and never reboot the host
 
-`execution-substrate-update-window.timer` runs `run-window` on Sundays at
-04:00 and, as a retry, at 05:00, local time, from root-owned copies in
-`/usr/local/libexec/execution-substrate`. If a held package has an update that
-`unattended-upgrade --dry-run` would install, the window runs
-`unattended-upgrade` without the hold. It then restarts containerd, Docker and
-Nomad, each only if it still runs files that an update replaced. It also
-restarts Nomad when containerd or Docker started after it and within the last
-two minutes: Nomad looks at Docker every 30 seconds, and until then it answers
-for the Docker before. It then checks that ES's jobs can be placed, and starts
-ES. A window that finds nothing to do stops nothing, one that has work refuses
-while a run is in progress, and one that finds an upgrade cut off refuses and
-names the rollback.
+`execution-substrate-update-window.timer` runs `run-window` on Sundays at 04:00
+and, as a retry, at 05:00, local time, from root-owned copies in
+`/usr/local/libexec/execution-substrate`. Its unit makes no folder: the tool
+makes `/var/lib/execution-substrate-update-window`, for its note and the time of
+the last window that succeeded, after it has looked at the host. If a held
+package has an update that `unattended-upgrade --dry-run` would install, the
+window runs `unattended-upgrade` without the hold. It then restarts containerd,
+Docker and Nomad, each only if it still runs files that an update replaced. It
+also restarts Nomad when containerd or Docker started after it and within the
+last two minutes: Nomad looks at Docker every 30 seconds, and until then it
+answers for the Docker before. It then checks that ES's jobs can be placed, and
+starts ES. A window that finds nothing to do stops nothing, one that has work
+refuses while a run is in progress, and one that finds an upgrade cut off
+refuses and names the rollback.
 
 A window succeeds only when, at its end, containerd, Docker and Nomad run,
 ES's jobs can be placed, and, on a host that has ES, ES runs, is ready and has

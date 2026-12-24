@@ -154,6 +154,8 @@ DAILY_DROP_IN = f"""# {MANAGED}
 [Service]
 Environment=APT_CONFIG={DAILY_HOLD}
 """
+# The unit makes no folder: run-window makes the one it writes to, after it has
+# looked at the host.
 WINDOW_SERVICE = f"""# {MANAGED}
 [Unit]
 Description=Execution Substrate update window: restarts that updates need
@@ -163,7 +165,6 @@ After=network-online.target containerd.service docker.service nomad.service es.s
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -I -B {LIBEXEC}/remote_alpha_host_updates.py run-window
-StateDirectory={WINDOW}
 # Longer than the time limits of all its steps together.
 TimeoutStartSec=2h
 TimeoutStopSec=5min
@@ -453,13 +454,19 @@ def unit_settings(name, folders):
     return [path for folder in folders for entry in (*names, *beginnings, kind) if os.path.lexists(host(path := f"{folder}/{entry}.d"))]
 
 
+def listed(answer):
+    """The paths in a list that systemctl show prints. It puts one with a space
+    or another odd character in quotes, and a backslash before some of these."""
+    return [re.sub(r"\\(.)", r"\1", quoted) or plain for quoted, plain in re.findall(r'"((?:[^"\\]|\\.)*)"|(\S+)', answer)]
+
+
 def unit_problems(folders):
     """What differs from the setup's nomad.service, on the disk and as systemd
     has it."""
     if package_version("nomad"):
         yield "HashiCorp's package nomad is installed, which gives Nomad's folders to another account and restarts Nomad at any time; " \
             "set the host up again without it"
-    settings = unit("nomad", "DropInPaths").split()
+    settings = listed(unit("nomad", "DropInPaths"))
     settings += [folder for folder in unit_settings("nomad.service", folders) if not any(path.startswith(folder + "/") for path in settings)]
     if settings:
         yield f"nomad.service has settings beside its unit, and the setup makes none; move them away, then run systemctl daemon-reload: " \
@@ -501,7 +508,7 @@ def layout_problems():
     for name in window:
         for folder in unit_settings(name, systemds):
             entries += below(folder)
-        for path in systemctl("show", name, "-p", "DropInPaths", "--value").split():
+        for path in listed(systemctl("show", name, "-p", "DropInPaths", "--value")):
             if not os.path.lexists(host(path)):
                 yield f"systemd still uses {shown(path)}, which is gone; end that with systemctl daemon-reload"
     for path in (f"{folder}/{name}" for folder in systemds[:systemds.index(UNIT_FOLDER)] for name in ("nomad.service", *window)):
@@ -1056,7 +1063,8 @@ def cmd_upgrade_nomad(_args):
         raise Refusal(f"Nomad {was} is newer than the pinned {to}, and Nomad's state cannot go back to an older version")
     if not active("nomad") or not active("docker"):
         raise Refusal("Nomad and Docker must run before the upgrade, so that a fault it causes can be told from an older one")
-    if not stopped("es") and (problem := es_problem()):
+    es_ran = not stopped("es")
+    if es_ran and (problem := es_problem()):
         raise Refusal(problem)
     refuse_unfinished_runs()
     try:
@@ -1085,8 +1093,10 @@ def cmd_upgrade_nomad(_args):
         say(run(f"{backup}/new/nomad", "config", "validate", NOMAD_CONFIG_DIR).stdout.strip())
         say(f"moving Nomad {was} to {to}; backup in {backup}")
         es = stop_es("upgrade-nomad")
-        if es == "running":
-            raise Refusal("ES was not ready just before the upgrade, so it could not say whether the new Nomad works")
+        # The download took a while. What the first look found must still be so.
+        if es == "running" or es_ran and not es:
+            raise Refusal(f"ES was {'not ready' if es else 'down'} just before the upgrade, so it could not say whether the new Nomad works")
+        prove_nomad(now)
         stop("nomad")
         # Nothing changes any more, so what is copied is what was looked at.
         refuse_another_layout()
@@ -1114,7 +1124,7 @@ def cmd_upgrade_nomad(_args):
         reason = str(exc) or type(exc).__name__
         if es is not None:
             say(f"the upgrade stops before it changes Nomad: {reason}", sys.stderr)
-            bring_back(reason, es, "nomad")
+            bring_back(reason, es, *(name for name in STOPPED if name != "es"))
         raise Refusal(reason) from None
     shutil.rmtree(host(f"{backup}/new"))
     finish(backup, "upgraded")
@@ -1351,6 +1361,9 @@ def check_nomad():
 def check_window():
     different = [path for path, data in window_files().items()
                  if not os.path.isfile(host(path)) or contents_of(path) != data]
+    # Of files that nobody told it about, systemd still uses the ones before.
+    different = different or [f"systemd has not read {name} since it changed" for name in (f"{WINDOW}.service", f"{WINDOW}.timer")
+                              if systemctl("show", name, "-p", "NeedDaemonReload", "--value") == "yes"]
     timer = systemctl("show", f"{WINDOW}.timer", "-p", "ActiveState", "--value")
     if different or timer != "active":
         yield False, "the update window is not installed as this version installs it: run install-window (" \

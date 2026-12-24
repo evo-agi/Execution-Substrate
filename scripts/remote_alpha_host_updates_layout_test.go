@@ -286,6 +286,9 @@ func TestHostUpdatesRefusesAnotherLayout(t *testing.T) {
 			return "nomad.service starts no program, not " + nomadProgram
 		},
 		"the unit has more settings": unit("DropInPaths", "/srv/more.conf /srv/time.conf", settings+"/srv/more.conf /srv/time.conf"),
+		// As systemd prints names with a space or a backslash.
+		"the unit has settings with odd names": unit("DropInPaths", `"/srv/my time.conf" /srv/more.conf "/srv/it's.conf" "/srv/a\\x2db.conf"`,
+			settings+`/srv/my time.conf /srv/more.conf /srv/it's.conf /srv/a\x2db.conf`),
 		"the unit has settings that systemd has read": func(h *host) string {
 			unread("/run/systemd/system/nomad.service.d")(h)
 			return unit("DropInPaths", "/run/systemd/system/nomad.service.d/more.conf", settings+"/run/systemd/system/nomad.service.d/more.conf")(h)
@@ -322,6 +325,10 @@ func TestHostUpdatesRefusesAnotherLayout(t *testing.T) {
 		"the window has settings that are gone": func(h *host) string {
 			h.write("/fake/units/execution-substrate-update-window.service/DropInPaths", "/srv/more.conf\n", 0o644)
 			return "systemd still uses /srv/more.conf, which is gone; end that with systemctl daemon-reload"
+		},
+		"the window has settings with a space in their name that are gone": func(h *host) string {
+			h.write("/fake/units/execution-substrate-update-window.timer/DropInPaths", `"/srv/my time.conf"`+"\n", 0o644)
+			return "systemd still uses /srv/my time.conf, which is gone; end that with systemctl daemon-reload"
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
