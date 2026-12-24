@@ -303,6 +303,7 @@ cleanup_control_plane`
 				of = proof
 			}
 			vault := exec.Command("sleep", "600")
+			vault.Dir = t.TempDir()
 			vault.Args[0] = "vault server -config=" + of + "/secret-store/vault.hcl"
 			if err := vault.Start(); err != nil {
 				t.Fatal(err)
