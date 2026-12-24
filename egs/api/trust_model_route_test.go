@@ -66,6 +66,9 @@ func TestEGSTrustModelAnswersSignerFailure(t *testing.T) {
 	if response.Code != http.StatusInternalServerError || got != want || signer.count() != 1 {
 		t.Fatalf("signer failure answered %d %+v with %d signer call(s), want 500 %+v", response.Code, got, signer.count(), want)
 	}
+	if wantBody := "{\"error\":\"failed to sign trust model\"}\n"; response.Body.String() != wantBody {
+		t.Fatalf("signer failure body %q, want %q", response.Body.String(), wantBody)
+	}
 }
 
 // The v2 trust model route signs the v1 lists in normalized form, the

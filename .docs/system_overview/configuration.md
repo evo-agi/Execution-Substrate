@@ -1796,6 +1796,8 @@ accept `REMOTE_ALPHA_SERVICE_NAME`, `REMOTE_ALPHA_PREP_USER`,
 helper must fail fast instead of silently retargeting the slice away from the
 repo-owned ES posture. Only `--summary-path` and `REMOTE_ALPHA_SUMMARY_PATH`
 may vary for output placement.
+The repo-side staging wrapper must refuse the same seven `REMOTE_ALPHA_*`
+variables before it stages anything, with the same message and exit status.
 
 The ES-readable ownership model for this prep slice is:
 
