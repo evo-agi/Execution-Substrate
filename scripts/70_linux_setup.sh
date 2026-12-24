@@ -1006,7 +1006,10 @@ import os
 import ssl
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
+
+HTTP_TIMEOUT_SECONDS = 10
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -1026,7 +1029,12 @@ if not base_url.startswith("https://"):
     raise SystemExit("nomad: the Nomad address must use https")
 headers = {"X-Nomad-Token": os.environ.get("NOMAD_TOKEN", "")}
 try:
-    nodes = json.load(nomad_opener.open(urllib.request.Request(f"{base_url}/v1/nodes", headers=headers)))
+    nodes = json.load(
+        nomad_opener.open(
+            urllib.request.Request(f"{base_url}/v1/nodes", headers=headers),
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
+    )
 except Exception:
     raise SystemExit(1)
 
@@ -1038,7 +1046,17 @@ for node in ready:
     node_id = (node.get("ID") or "").strip()
     if not node_id:
         raise SystemExit(1)
-    detail = json.load(nomad_opener.open(urllib.request.Request(f"{base_url}/v1/node/{node_id}", headers=headers)))
+    try:
+        node_path = urllib.parse.quote(node_id, safe="")
+        request = urllib.request.Request(
+            f"{base_url}/v1/node/{node_path}",
+            headers=headers,
+        )
+        detail = json.load(nomad_opener.open(request, timeout=HTTP_TIMEOUT_SECONDS))
+    except Exception:
+        raise SystemExit(1)
+    if not isinstance(detail, dict):
+        raise SystemExit(1)
     attrs = detail.get("Attributes") or {}
     try:
         cpu_total_compute = int(str(attrs.get("cpu.totalcompute", "0")).strip() or "0")
@@ -1144,7 +1162,11 @@ import os
 import pathlib
 import ssl
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
+
+HTTP_TIMEOUT_SECONDS = 10
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -1193,6 +1215,14 @@ def node_display_name(node):
     return "unknown"
 
 
+def detail_unavailable_reason(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    reason = getattr(error, "reason", error)
+    text = " ".join(str(reason).split())
+    return text or type(error).__name__
+
+
 ready = [node for node in nodes if node.get("Status") == "ready"]
 if not ready:
     raise SystemExit("nomad: no ready client nodes")
@@ -1211,7 +1241,19 @@ for node in ready:
     if not node_id:
         reasons.append(f"{node_name}=missing-id")
         continue
-    detail = json.load(nomad_opener.open(urllib.request.Request(f"{base_url}/v1/node/{node_id}", headers=headers)))
+    try:
+        node_path = urllib.parse.quote(node_id, safe="")
+        request = urllib.request.Request(
+            f"{base_url}/v1/node/{node_path}",
+            headers=headers,
+        )
+        detail = json.load(nomad_opener.open(request, timeout=HTTP_TIMEOUT_SECONDS))
+    except Exception as exc:
+        reasons.append(f"{node_name}=detail-unavailable:{detail_unavailable_reason(exc)}")
+        continue
+    if not isinstance(detail, dict):
+        reasons.append(f"{node_name}=detail-unavailable:not a JSON object")
+        continue
     attrs = detail.get("Attributes") or {}
     drivers = detail.get("Drivers") or {}
     docker = drivers.get("docker") or {}
