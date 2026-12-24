@@ -418,7 +418,7 @@ func TestRemoteAlphaDeployESBinariesRunRecordWriteFailure(t *testing.T) {
 			operation:  " --apply",
 			modeFlag:   " --interactive-sudo",
 			env:        []string{"FAKE_REMOTE_INSTALL_FAIL_ON=/scripts/remote_alpha_deploy_es_binaries.sh"},
-			wantExit:   88,
+			wantExit:   1,
 			firstError: installError,
 			failed:     true,
 		},

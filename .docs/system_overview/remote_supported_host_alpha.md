@@ -6681,7 +6681,21 @@ The required operator flow for this binary-deployment surface is:
    bounded post-apply evidence set. The helper staging record must distinguish
    `sudo_unavailable` from `wrapper_tooling_error`, record whether staging
    occurred, whether the check-only helper ran, and whether transient staging
-   was removed.
+   was removed. An `--interactive-sudo` run asks for the password, stages and
+   runs the helper in one remote batch, which stops at its first failed step.
+   Its exit status 0 shows that the files were staged and the check ran. After
+   any other exit status the record goes by what the batch left on the host:
+   the files count as staged once all of them are, and the check as run once it
+   left a report that is not empty. `staging_occurred` and `checker_ran` are
+   `null` when the host does not show whether that step ran, for example
+   because the connection broke, or because the check was started and left no
+   report. Apply counts as run unless the host or a refused password shows that
+   it never started. A refused password is `sudo_unavailable`. A run that
+   records that the check or apply never started also keeps it from starting
+   later: right before each of them the batch needs a permit on the host that
+   works once, and the wrapper takes it away. With or without
+   `--interactive-sudo`, a check whose exit status does not fit its report is a
+   `wrapper_tooling_error`, and apply does not run.
    `systemctl restart` returns before ES listens, so after the restart apply
    probes `/health` once a second until ES answers it as ready: HTTP 200
    with `"status": "healthy"` and `"ready": true`, the rule ES applies to a
@@ -6773,8 +6787,10 @@ The required operator flow for this binary-deployment surface is:
    `remote_cleanup_completed` is `true` only when every folder the run had
    to remove on the host is gone, after the check ran and found it not
    there, after a success, failed deployment or failed later step;
-   `transient_staging_removed` follows it, except that an artifact root
-   kept on purpose for an unfetched summary is not a failed cleanup. The
+   `transient_staging_removed` follows it, with two exceptions where it stays
+   `false`: an artifact root kept on purpose for an unfetched summary, which
+   is not a failed cleanup, and an `--interactive-sudo` run that ends early,
+   because a batch whose connection broke may still run and stage again. The
    host batch tries every folder even if one removal fails and fails at the
    end if a folder remains. The two user-owned `/tmp` folders are checked
    as the SSH user. Without a password the root-owned staging folder is
@@ -6791,11 +6807,11 @@ The required operator flow for this binary-deployment surface is:
    than 0 and 3), one more stderr line in both modes, on the way out and in
    the visible interactive cleanup, names the host and the folders that may
    be left, and the record stays false. The exit status stays the one the
-   deployment or failed step gave. When nothing had been copied yet, the
-   fields keep their earlier values. In `--interactive-sudo` mode the
-   interactive batch removes the root-owned staging folder itself, and the
-   cleanup checks that folder too. `--keep-staging-on-failure` leaves all
-   of this unchanged.
+   deployment or failed step gave. When the run stops before it names any
+   folder on the host, the cleanup counts as complete. In
+   `--interactive-sudo` mode the interactive batch removes the root-owned
+   staging folder itself, and the cleanup checks that folder too.
+   `--keep-staging-on-failure` leaves all of this unchanged.
 6. Do not widen this helper flow into service-user changes, config/TLS
    rewrites, staging/results ownership changes, Nomad task-user changes,
    helper or selector redesign, Vault handoff redesign, or governed proof.

@@ -21,14 +21,13 @@ const cleanupRecordUnknownPrefix = "remote alpha ES binary deployment: cleanup c
 const cleanupRecordCouldNotRunPrefix = "remote alpha ES binary deployment: cleanup could not run; these folders may be left on "
 
 type cleanupRecordScenario struct {
-	name                string
-	blocked             bool
-	checkExit           int
-	uploadTreeBad       bool
-	installFails        bool
-	failFolder          string
-	wantExit            int
-	wantInteractiveExit int
+	name          string
+	blocked       bool
+	checkExit     int
+	uploadTreeBad bool
+	installFails  bool
+	failFolder    string
+	wantExit      int
 }
 
 func writeCleanupRecordFakeRM(t *testing.T, dir, logPath string) {
@@ -150,32 +149,28 @@ remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
 func TestRemoteAlphaDeployESBinariesCleanupRecord(t *testing.T) {
 	scenarios := []cleanupRecordScenario{
 		{
-			name:                "success",
-			failFolder:          "artifact",
-			wantExit:            0,
-			wantInteractiveExit: 0,
+			name:       "success",
+			failFolder: "artifact",
+			wantExit:   0,
 		},
 		{
-			name:                "failed deployment",
-			blocked:             true,
-			checkExit:           1,
-			failFolder:          "staging",
-			wantExit:            1,
-			wantInteractiveExit: 1,
+			name:       "failed deployment",
+			blocked:    true,
+			checkExit:  1,
+			failFolder: "staging",
+			wantExit:   1,
 		},
 		{
-			name:                "failure before anything was copied",
-			uploadTreeBad:       true,
-			failFolder:          "upload",
-			wantExit:            1,
-			wantInteractiveExit: 1,
+			name:          "failure before anything was copied",
+			uploadTreeBad: true,
+			failFolder:    "upload",
+			wantExit:      1,
 		},
 		{
-			name:                "failure after the copy",
-			installFails:        true,
-			failFolder:          "upload",
-			wantExit:            1,
-			wantInteractiveExit: 88,
+			name:         "failure after the copy",
+			installFails: true,
+			failFolder:   "upload",
+			wantExit:     1,
 		},
 	}
 	for _, mode := range []string{"noninteractive", "interactive"} {
@@ -443,7 +438,7 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordStagingParentClosed(t *testing.
 }
 
 // When the parent of the staging folder does not exist, the staging
-// folder is gone and the record says so.
+// folder is gone and the cleanup is complete.
 func TestRemoteAlphaDeployESBinariesCleanupRecordStagingParentMissing(t *testing.T) {
 	for _, mode := range []string{"noninteractive", "interactive"} {
 		mode := mode
@@ -476,9 +471,10 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordStagingParentMissing(t *testing
 				t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
 			}
 			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
-			if record["remote_cleanup_completed"] != true || record["transient_staging_removed"] != true {
-				t.Fatalf("remote_cleanup_completed=%v transient_staging_removed=%v, want true and true",
-					record["remote_cleanup_completed"], record["transient_staging_removed"])
+			wantRemoved := mode == "noninteractive"
+			if record["remote_cleanup_completed"] != true || record["transient_staging_removed"] != wantRemoved {
+				t.Fatalf("remote_cleanup_completed=%v transient_staging_removed=%v, want true and %v",
+					record["remote_cleanup_completed"], record["transient_staging_removed"], wantRemoved)
 			}
 			for _, prefix := range []string{
 				cleanupRecordLeftPrefix,
@@ -648,7 +644,7 @@ remote_alpha_deploy_es_binaries_stage_note_cleanup_could_not_run
 }
 
 // When the local payload fails before any folder is copied to the host,
-// there is nothing to remove there: the fields keep the values they had.
+// there is nothing to remove there, and the cleanup is complete.
 func TestRemoteAlphaDeployESBinariesCleanupRecordWithNothingCopied(t *testing.T) {
 	for _, mode := range []string{"noninteractive", "interactive"} {
 		mode := mode
@@ -663,10 +659,10 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordWithNothingCopied(t *testing.T)
 			rmLogPath := filepath.Join(tmpDir, "rm.log")
 			writeCleanupRecordFakeRM(t, h.remoteBin, rmLogPath)
 			modeFlag := ""
-			wantCleanup := true
+			wantRemoved := true
 			if mode == "interactive" {
 				modeFlag = " --interactive-sudo"
-				wantCleanup = false
+				wantRemoved = false
 			}
 			outputDir := filepath.Join(tmpDir, "output")
 			shellBody := fmt.Sprintf(`
@@ -689,11 +685,11 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id %s
 				t.Fatalf("rm ran when nothing was copied: %q", got)
 			}
 			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
-			if record["remote_cleanup_completed"] != wantCleanup {
-				t.Fatalf("remote_cleanup_completed is %v, want %v", record["remote_cleanup_completed"], wantCleanup)
+			if record["remote_cleanup_completed"] != true {
+				t.Fatalf("remote_cleanup_completed is %v, want true", record["remote_cleanup_completed"])
 			}
-			if record["transient_staging_removed"] != wantCleanup {
-				t.Fatalf("transient_staging_removed is %v, want %v", record["transient_staging_removed"], wantCleanup)
+			if record["transient_staging_removed"] != wantRemoved {
+				t.Fatalf("transient_staging_removed is %v, want %v", record["transient_staging_removed"], wantRemoved)
 			}
 		})
 	}
@@ -735,10 +731,8 @@ func runCleanupRecordRow(t *testing.T, mode string, scenario cleanupRecordScenar
 	}
 
 	modeFlag := ""
-	wantExit := scenario.wantExit
 	if mode == "interactive" {
 		modeFlag = " --interactive-sudo"
-		wantExit = scenario.wantInteractiveExit
 	}
 	uploadTreeOverride := ""
 	if scenario.uploadTreeBad {
@@ -748,8 +742,8 @@ func runCleanupRecordRow(t *testing.T, mode string, scenario cleanupRecordScenar
 	shellBody := cleanupRecordStageShellBody(uploadTreeOverride, " --apply", runID, modeFlag, outputDir)
 	stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, h.env(extraEnv...), shellBody)
 	gotExit := cleanupRecordExitCode(t, err)
-	if gotExit != wantExit {
-		t.Fatalf("exit status is %d, want %d\nstdout=%s\nstderr=%s", gotExit, wantExit, stdout, stderr)
+	if gotExit != scenario.wantExit {
+		t.Fatalf("exit status is %d, want %d\nstdout=%s\nstderr=%s", gotExit, scenario.wantExit, stdout, stderr)
 	}
 
 	record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
@@ -757,8 +751,11 @@ func runCleanupRecordRow(t *testing.T, mode string, scenario cleanupRecordScenar
 	if record["remote_cleanup_completed"] != wantCleanup {
 		t.Fatalf("remote_cleanup_completed is %v, want %v", record["remote_cleanup_completed"], wantCleanup)
 	}
-	if record["transient_staging_removed"] != wantCleanup {
-		t.Fatalf("transient_staging_removed is %v, want %v", record["transient_staging_removed"], wantCleanup)
+	// An interactive run that ends early leaves this field as it was: the
+	// batch that removes the staging folder may still run on the host.
+	wantRemoved := wantCleanup && (mode == "noninteractive" || scenario.wantExit == 0)
+	if record["transient_staging_removed"] != wantRemoved {
+		t.Fatalf("transient_staging_removed is %v, want %v", record["transient_staging_removed"], wantRemoved)
 	}
 
 	leftLines := cleanupRecordLeftLines(string(stderr))
