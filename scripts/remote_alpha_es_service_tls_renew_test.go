@@ -356,7 +356,9 @@ func assertFileContainsNoSecrets(t *testing.T, path string) {
 func runRemoteAlphaESServiceTLSRenewInternal(t *testing.T, env []string, args ...string) (string, int) {
 	t.Helper()
 	script := filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_es_service_tls_renew.sh")
-	cmd := exec.Command("/bin/bash", append([]string{"-c", `source "$1"; shift; remote_alpha_es_service_tls_renew_main "$@"`, "es-tls-renew-test", script}, args...)...)
+	cmd := exec.Command("/bin/bash", append([]string{
+		"-c", `source "$1"; shift; remote_alpha_es_service_tls_renew_main "$@"`, "es-tls-renew-test", script,
+	}, args...)...)
 	cmd.Dir = executionSubstrateRepoRoot
 	cmd.Env = env
 	output, err := cmd.CombinedOutput()
@@ -373,10 +375,32 @@ func runRemoteAlphaESServiceTLSRenewInternal(t *testing.T, env []string, args ..
 func remoteAlphaESRenewMinimalEnv(root string, extra ...string) []string {
 	etc := filepath.Join(root, "etc")
 	env := append(os.Environ(),
-		"REMOTE_ALPHA_TEST_ALLOW_NON_ROOT=1", "REMOTE_ALPHA_TEST_BACKUP_ROOT="+filepath.Join(root, "backup"), "REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH="+filepath.Join(root, "sentinel"), "REMOTE_ALPHA_TEST_TIMESTAMP=20260525T030000Z",
-		"remote_alpha_es_service_tls_renew_expected_ars_config_path="+filepath.Join(etc, "ars.json"), "remote_alpha_es_service_tls_renew_expected_ags_config_path="+filepath.Join(etc, "ags.json"), "remote_alpha_es_service_tls_renew_expected_es_config_path="+filepath.Join(etc, "es.json"), "remote_alpha_es_service_tls_renew_expected_egs_config_path="+filepath.Join(etc, "egs.json"),
-		"remote_alpha_es_service_tls_renew_expected_ars_tls_dir="+filepath.Join(etc, "ars-tls"), "remote_alpha_es_service_tls_renew_expected_ags_tls_dir="+filepath.Join(etc, "tls"), "remote_alpha_es_service_tls_renew_expected_es_tls_dir="+filepath.Join(etc, "es-tls"), "remote_alpha_es_service_tls_renew_expected_egs_tls_dir="+filepath.Join(etc, "egs-tls"))
+		"REMOTE_ALPHA_TEST_ALLOW_NON_ROOT=1",
+		"REMOTE_ALPHA_TEST_BACKUP_ROOT="+filepath.Join(root, "backup"),
+		"REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH="+filepath.Join(root, "sentinel"),
+		"REMOTE_ALPHA_TEST_TIMESTAMP=20260525T030000Z",
+		"remote_alpha_es_service_tls_renew_expected_ars_config_path="+filepath.Join(etc, "ars.json"),
+		"remote_alpha_es_service_tls_renew_expected_ags_config_path="+filepath.Join(etc, "ags.json"),
+		"remote_alpha_es_service_tls_renew_expected_es_config_path="+filepath.Join(etc, "es.json"),
+		"remote_alpha_es_service_tls_renew_expected_egs_config_path="+filepath.Join(etc, "egs.json"),
+		"remote_alpha_es_service_tls_renew_expected_ars_tls_dir="+filepath.Join(etc, "ars-tls"),
+		"remote_alpha_es_service_tls_renew_expected_ags_tls_dir="+filepath.Join(etc, "tls"),
+		"remote_alpha_es_service_tls_renew_expected_es_tls_dir="+filepath.Join(etc, "es-tls"),
+		"remote_alpha_es_service_tls_renew_expected_egs_tls_dir="+filepath.Join(etc, "egs-tls"))
 	return append(env, extra...)
+}
+
+func assertRemoteAlphaESRenewTopologyRefused(t *testing.T, f *remoteAlphaESServiceTLSFixture, backups int, want string) {
+	t.Helper()
+	for _, path := range []string{f.sentinel, f.installLog, f.systemLog, f.curlLog} {
+		assertPathAbsent(t, path)
+	}
+	if entries, err := os.ReadDir(f.backupRoot); err != nil || len(entries) != backups {
+		t.Fatalf("backup root %s: entries=%v err=%v", f.backupRoot, entries, err)
+	}
+	if got := strings.Count(mustRead(t, f.summary), want); got != 2 {
+		t.Fatalf("blocker %q appears %d times in summary, want twice: %s", want, got, mustRead(t, f.summary))
+	}
 }
 
 func TestRemoteAlphaESServiceTLSRenewInternalRefusesArgumentsBeforeContact(t *testing.T) {
@@ -394,15 +418,18 @@ func TestRemoteAlphaESServiceTLSRenewInternalRefusesArgumentsBeforeContact(t *te
 		text        string
 	}{
 		{"secret-like option", []string{"--private-key", "dummy"}, false, 2, "remote alpha ES service TLS renewal does not accept secret-like CLI arguments"},
-		{"forbidden apply flag", []string{"--apply"}, false, 2, "remote alpha ES service TLS renewal forbids --apply; this helper is bounded to ARS/AGS/ES internal TLS status or renewal only"},
+		{"forbidden apply flag", []string{"--apply"}, false, 2,
+			"remote alpha ES service TLS renewal forbids --apply; this helper is bounded to ARS/AGS/ES internal TLS status or renewal only"},
 		{"unsupported scope", []string{"--scope", "other"}, false, 2, "unsupported --scope: other"},
 		{"empty scope value", []string{"--scope", ""}, false, 2, "--scope requires a value"},
 		{"scope given a flag", []string{"--scope", "--status"}, false, 2, "--scope requires a value"},
 		{"empty summary path", []string{"--summary-path", ""}, false, 2, "--summary-path requires a value"},
-		{"equals-form option", []string{"--summary-path=/tmp/x"}, false, 2, "remote alpha ES service TLS renewal does not accept equals-form options: --summary-path=/tmp/x"},
+		{"equals-form option", []string{"--summary-path=/tmp/x"}, false, 2,
+			"remote alpha ES service TLS renewal does not accept equals-form options: --summary-path=/tmp/x"},
 		{"unknown option", []string{"--bogus"}, false, 2, "unknown argument: --bogus"},
 		{"positional argument", []string{"plain"}, false, 2, "unexpected positional argument: plain"},
-		{"non-root without override", []string{"--status", "--summary-path", summary}, true, 1, "remote alpha ES service TLS renewal must run as root; use sudo scripts/remote_alpha_es_service_tls_renew.sh"},
+		{"non-root without override", []string{"--status", "--summary-path", summary}, true, 1,
+			"remote alpha ES service TLS renewal must run as root; use sudo scripts/remote_alpha_es_service_tls_renew.sh"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			_ = os.Remove(summary)
@@ -417,6 +444,74 @@ func TestRemoteAlphaESServiceTLSRenewInternalRefusesArgumentsBeforeContact(t *te
 			}
 		})
 	}
+	for _, row := range []struct {
+		name string
+		bin  []string
+		want string
+	}{
+		{"missing python3", []string{"id", "dirname"}, "python3 is required"},
+		{"missing openssl", []string{"id", "python3", "dirname"}, "openssl is required"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			path := filepath.Join(root, row.name+".json")
+			env := remoteAlphaEnvWithout(remoteAlphaESRenewMinimalEnv(root), "PATH")
+			env = append(env, "PATH="+remoteAlphaCommandBin(t, row.bin...))
+			output, code := runRemoteAlphaESServiceTLSRenewInternal(t, env, "--status", "--summary-path", path)
+			assertRemoteAlphaRefusalOnce(t, row.name, output, code, 1, row.want)
+			assertPathAbsent(t, path)
+			assertPathAbsent(t, filepath.Join(root, "backup"))
+		})
+	}
+	t.Run("status leaves backup root alone", func(t *testing.T) {
+		base := remoteAlphaEnvWithout(remoteAlphaESRenewMinimalEnv(root), "REMOTE_ALPHA_TEST_BACKUP_ROOT")
+		missing := filepath.Join(root, "status-missing-backup")
+		env := append(append([]string{}, base...), "REMOTE_ALPHA_TEST_BACKUP_ROOT="+missing)
+		path := filepath.Join(root, "status-backup.json")
+		output, code := runRemoteAlphaESServiceTLSRenewInternal(t, env, "--status", "--summary-path", path)
+		if code != 1 {
+			t.Fatalf("status with missing backup root: exit %d\n%s", code, output)
+		}
+		assertPathAbsent(t, missing)
+		existing := filepath.Join(root, "status-existing-backup")
+		writeFile(t, filepath.Join(existing, "marker.txt"), []byte("keep\n"), 0o600)
+		envExisting := append(append([]string{}, base...), "REMOTE_ALPHA_TEST_BACKUP_ROOT="+existing)
+		pathExisting := filepath.Join(root, "status-existing.json")
+		output, code = runRemoteAlphaESServiceTLSRenewInternal(t, envExisting, "--status", "--summary-path", pathExisting)
+		if code != 1 {
+			t.Fatalf("status with existing backup root: exit %d\n%s", code, output)
+		}
+		if entries, err := os.ReadDir(existing); err != nil || len(entries) != 1 || entries[0].Name() != "marker.txt" {
+			t.Fatalf("status wrote into backup root: entries=%v err=%v", entries, err)
+		}
+		assertJSONPathEquals(t, readJSONMap(t, pathExisting), "mode.non_mutating", true)
+	})
+	t.Run("check-only matches status and help touches nothing", func(t *testing.T) {
+		statusPath := filepath.Join(root, "es-status.json")
+		checkPath := filepath.Join(root, "es-check.json")
+		statusOut, statusCode := runRemoteAlphaESServiceTLSRenewInternal(t, remoteAlphaESRenewMinimalEnv(root), "--status", "--summary-path", statusPath)
+		checkOut, checkCode := runRemoteAlphaESServiceTLSRenewInternal(t, remoteAlphaESRenewMinimalEnv(root), "--check-only", "--summary-path", checkPath)
+		if statusCode != 1 || checkCode != 1 {
+			t.Fatalf("status/check-only codes %d/%d\n%s\n%s", statusCode, checkCode, statusOut, checkOut)
+		}
+		statusSummary := readJSONMap(t, statusPath)
+		checkSummary := readJSONMap(t, checkPath)
+		for _, key := range []string{"mode", "scope", "schema_version", "result"} {
+			if fmt.Sprint(statusSummary[key]) != fmt.Sprint(checkSummary[key]) {
+				t.Fatalf("check-only differs from status in %s", key)
+			}
+		}
+		before, _ := os.ReadDir(root)
+		helpPath := filepath.Join(root, "es-help.json")
+		helpOut, helpCode := runRemoteAlphaESServiceTLSRenewInternal(t, remoteAlphaESRenewMinimalEnv(root), "--help", "--summary-path", helpPath)
+		if helpCode != 0 {
+			t.Fatalf("ES help exit %d\n%s", helpCode, helpOut)
+		}
+		assertContainsAll(t, "ES help", helpOut, "Usage:", "--scope artifact-registry|execution-governance", "--check-only", "--execute-renew")
+		after, _ := os.ReadDir(root)
+		if len(before) != len(after) {
+			t.Fatalf("ES help touched the fixture root: %d entries before, %d after", len(before), len(after))
+		}
+	})
 }
 
 func TestRemoteAlphaESServiceTLSRenewInternalReportsStatusVerdicts(t *testing.T) {
@@ -444,7 +539,8 @@ func TestRemoteAlphaESServiceTLSRenewInternalReportsStatusVerdicts(t *testing.T)
 	assertFileContainsNoSecrets(t, f.summary)
 	_ = os.Remove(f.summary)
 	markerPath := filepath.Join(f.root, "hvs.abcdefghijklmnopqrstuvwxyz", "egs.json")
-	output, code = runRemoteAlphaESServiceTLSRenewInternal(t, f.helperEnv("remote_alpha_es_service_tls_renew_expected_egs_config_path="+markerPath), "--status", "--summary-path", f.summary)
+	output, code = runRemoteAlphaESServiceTLSRenewInternal(t,
+		f.helperEnv("remote_alpha_es_service_tls_renew_expected_egs_config_path="+markerPath), "--status", "--summary-path", f.summary)
 	assertRemoteAlphaRefusalOnce(t, "secret-like summary", output, code, 1, "summary redaction failure: secret-like material detected")
 	if _, err := os.Stat(f.summary); !os.IsNotExist(err) {
 		t.Fatalf("summary with secret-like material was written: %v", err)
@@ -463,7 +559,12 @@ case "$(basename "$0")" in
 mktemp) if [ "$#" -eq 1 ]; then exec %s -d "$REMOTE_ALPHA_TEST_TMP_ROOT/run-XXXXXX"; fi; exec %s "$@" ;;
 install)
   dir=; owner=; group=; mode=
-  while [ "$#" -gt 0 ]; do case "$1" in -d) dir=1; shift;; -o) owner=$2; shift 2;; -g) group=$2; shift 2;; -m) mode=$2; shift 2;; --) shift;; *) break;; esac; done
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -d) dir=1; shift;; -o) owner=$2; shift 2;; -g) group=$2; shift 2;;
+      -m) mode=$2; shift 2;; --) shift;; *) break;;
+    esac
+  done
   if [ -n "$dir" ]; then mkdir -p "$1"; echo "dir $owner $group $mode $1" >> %s; exit 0; fi
   src=$1; dest=$2; [ -s "$REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH" ] || exit 64; [ ! -e "$(dirname "$src")/runtime-ca-key.pem" ] || exit 66
   mkdir -p "$(dirname "$dest")"; cp "$src" "$dest"; echo "file $owner $group $mode $dest" >> %s ;;
@@ -487,15 +588,19 @@ func TestRemoteAlphaESServiceTLSRenewInternalRenewsArtifactRegistry(t *testing.T
 	if err := os.MkdirAll(tmpRoot, 0o755); err != nil {
 		t.Fatalf("mkdir tmpRoot: %v", err)
 	}
-	output, code := runRemoteAlphaESServiceTLSRenewInternal(t, f.helperEnv("PATH="+f.localBin+string(os.PathListSeparator)+os.Getenv("PATH"), "REMOTE_ALPHA_TEST_TMP_ROOT="+tmpRoot), "--execute-renew", "--summary-path", f.summary)
+	output, code := runRemoteAlphaESServiceTLSRenewInternal(t, f.helperEnv(
+		"PATH="+f.localBin+string(os.PathListSeparator)+os.Getenv("PATH"), "REMOTE_ALPHA_TEST_TMP_ROOT="+tmpRoot),
+		"--execute-renew", "--summary-path", f.summary)
 	if code != 0 {
-		t.Fatalf("artifact renewal: exit %d\n%s\ninstall=%s\nsystem=%s\ncurl=%s", code, output, readIfExists(f.installLog), readIfExists(f.systemLog), readIfExists(f.curlLog))
+		t.Fatalf("artifact renewal: exit %d\n%s\ninstall=%s\nsystem=%s\ncurl=%s",
+			code, output, readIfExists(f.installLog), readIfExists(f.systemLog), readIfExists(f.curlLog))
 	}
 	assertContainsAll(t, "artifact renewal output", output, f.summary)
 	assertContainsNone(t, "artifact renewal output", output, "BEGIN PRIVATE KEY", "BEGIN CERTIFICATE")
 	assertFileContainsNoSecrets(t, f.summary)
 	summary := readJSONMap(t, f.summary)
-	assertContainsAll(t, "artifact summary", mustRead(t, f.summary), `"ok": true`, `"execute_renew": true`, `"status": "created"`, `"private_key_material_in_summary": false`, `"service_restarts":`, `"mtls_probes":`)
+	assertContainsAll(t, "artifact summary", mustRead(t, f.summary), `"ok": true`, `"execute_renew": true`, `"status": "created"`,
+		`"private_key_material_in_summary": false`, `"service_restarts":`, `"mtls_probes":`)
 	backupDir := strings.TrimSpace(mustRead(t, f.sentinel))
 	assertJSONPathEquals(t, summary, "backup.path", backupDir)
 	for _, dir := range []string{backupDir, filepath.Join(backupDir, "material")} {
@@ -544,10 +649,12 @@ func TestRemoteAlphaESServiceTLSRenewInternalGovernanceRenewal(t *testing.T) {
 	if err := os.MkdirAll(tmpRoot, 0o755); err != nil {
 		t.Fatalf("mkdir tmp: %v", err)
 	}
-	output, code := runRemoteAlphaESServiceTLSRenewInternal(t, gov.helperEnv("PATH="+gov.localBin+string(os.PathListSeparator)+os.Getenv("PATH"), "REMOTE_ALPHA_TEST_TMP_ROOT="+tmpRoot),
+	output, code := runRemoteAlphaESServiceTLSRenewInternal(t, gov.helperEnv(
+		"PATH="+gov.localBin+string(os.PathListSeparator)+os.Getenv("PATH"), "REMOTE_ALPHA_TEST_TMP_ROOT="+tmpRoot),
 		"--scope", "execution-governance", "--execute-renew", "--summary-path", gov.summary)
 	if code != 0 {
-		t.Fatalf("governance renewal: exit %d\n%s\ninstall=%s\nsystem=%s\ncurl=%s", code, output, readIfExists(gov.installLog), readIfExists(gov.systemLog), readIfExists(gov.curlLog))
+		t.Fatalf("governance renewal: exit %d\n%s\ninstall=%s\nsystem=%s\ncurl=%s",
+			code, output, readIfExists(gov.installLog), readIfExists(gov.systemLog), readIfExists(gov.curlLog))
 	}
 	summary := readJSONMap(t, gov.summary)
 	assertJSONPathEquals(t, summary, "scope.name", "execution-governance")
@@ -560,7 +667,37 @@ func TestRemoteAlphaESServiceTLSRenewInternalGovernanceRenewal(t *testing.T) {
 	systemLog := mustRead(t, gov.systemLog)
 	assertContainsAll(t, "governance restart set", systemLog, "restart egs.service", "restart es.service", "is-active --quiet es.service")
 	assertContainsNone(t, "governance restart set", systemLog, "ars.service", "ags.service", "vault.service", "nomad.service")
-	assertContainsAll(t, "governance probe", mustRead(t, gov.curlLog), "https://server.execution-governance.internal:8443/v1/trust-model", "execution-governance-client-cert.pem")
+	assertContainsAll(t, "governance probe", mustRead(t, gov.curlLog),
+		"https://server.execution-governance.internal:8443/v1/trust-model", "execution-governance-client-cert.pem")
+	covered := filepath.Join(gov.esTLSDir, "execution-governance-client-cert.pem")
+	wantAGS := "AGS execution_governance dependency material is out of scope for P0t"
+	wantES := "es.tls.cert_file uses a path covered by ES governance renewal: " + covered
+	wantDep := "ags.dependencies.artifact_registry.client_cert_file uses a path covered by ES governance renewal: " + covered
+	reset := func() {
+		for _, path := range []string{gov.summary, gov.sentinel, gov.installLog, gov.systemLog, gov.curlLog} {
+			_ = os.Remove(path)
+		}
+	}
+	rows := []struct{ name, path, old, new, want string }{
+		{"out-of-scope AGS dependency", gov.agsConfig, `"dependencies":{`,
+			`"dependencies":{"execution_governance":{"base_url":"https://127.0.0.1:8443"},`, wantAGS},
+		{"covered ES governance tls path", gov.esConfig, filepath.Join(gov.esTLSDir, "es-server-cert.pem"), covered, wantES},
+		{"covered ES governance dependency path", gov.agsConfig, filepath.Join(gov.agsTLSDir, "ags-client-cert.pem"), covered, wantDep},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			reset()
+			original := mustRead(t, row.path)
+			writeFile(t, row.path, []byte(strings.Replace(original, row.old, row.new, 1)), 0o600)
+			defer writeFile(t, row.path, []byte(original), 0o600)
+			env := gov.helperEnv("PATH="+gov.localBin+string(os.PathListSeparator)+os.Getenv("PATH"), "REMOTE_ALPHA_TEST_TMP_ROOT="+tmpRoot)
+			output, code := runRemoteAlphaESServiceTLSRenewInternal(t, env, "--scope", "execution-governance", "--execute-renew", "--summary-path", gov.summary)
+			if code != 1 {
+				t.Fatalf("%s: exit %d\n%s", row.name, code, output)
+			}
+			assertRemoteAlphaESRenewTopologyRefused(t, gov, 1, row.want)
+		})
+	}
 }
 
 func TestRemoteAlphaESServiceTLSRenewInternalRefusesTopologyAndFailedSteps(t *testing.T) {
@@ -594,6 +731,25 @@ func TestRemoteAlphaESServiceTLSRenewInternalRefusesTopologyAndFailedSteps(t *te
 	}
 	assertContainsAll(t, "topology refusal summary", mustRead(t, f.summary), "outside the bounded loopback ARS route")
 	writeFile(t, f.agsConfig, []byte(agsConfig), 0o600)
+	covered := filepath.Join(f.esTLSDir, "artifact-registry-client-cert.pem")
+	wantPort := "ags.dependencies.artifact_registry.base_url is outside the bounded loopback ARS route: https://127.0.0.1:8443"
+	wantCovered := "es.tls.cert_file uses a path covered by ARS dependency renewal: " + covered
+	rows := []struct{ name, path, old, new, want string }{
+		{"wrong port", f.agsConfig, "https://127.0.0.1:8442", "https://127.0.0.1:8443", wantPort},
+		{"covered tls path", f.esConfig, filepath.Join(f.esTLSDir, "es-server-cert.pem"), covered, wantCovered},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			original := mustRead(t, row.path)
+			writeFile(t, row.path, []byte(strings.Replace(original, row.old, row.new, 1)), 0o600)
+			defer writeFile(t, row.path, []byte(original), 0o600)
+			output, code := runExecute()
+			if code != 1 {
+				t.Fatalf("%s: exit %d\n%s", row.name, code, output)
+			}
+			assertRemoteAlphaESRenewTopologyRefused(t, f, 0, row.want)
+		})
+	}
 	output, code = runExecute("FAKE_SYSTEMCTL_FAIL_SERVICE=ags.service", "FAKE_CURL_FAIL_MATCH=ags-client-cert.pem")
 	if code != 1 {
 		t.Fatalf("restart and probe failure: exit %d\n%s", code, output)

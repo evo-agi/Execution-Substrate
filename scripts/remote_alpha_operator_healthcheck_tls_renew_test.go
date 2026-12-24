@@ -197,7 +197,8 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusDetectsValidOperatorCert(t *test
 	assertJSONPathEquals(t, summary, "identity.classification", "current_operator_local_identity")
 	assertJSONPathEquals(t, summary, "key_pair.matches", true)
 	assertContainsAll(t, "certificate metadata", mustRead(t, fixture.summary), "client.operator", "Remote Alpha Internal Runtime Root CA")
-	assertJSONPathEquals(t, summary, "certificate.sha256", fmt.Sprintf("%x", sha256.Sum256([]byte(mustRead(t, filepath.Join(fixture.tlsDir, "operator-client-cert.pem"))))))
+	assertJSONPathEquals(t, summary, "certificate.sha256",
+		fmt.Sprintf("%x", sha256.Sum256([]byte(mustRead(t, filepath.Join(fixture.tlsDir, "operator-client-cert.pem"))))))
 	info, err := os.Stat(filepath.Join(fixture.tlsDir, "operator-client-cert.pem"))
 	if err != nil {
 		t.Fatalf("stat operator cert: %v", err)
@@ -556,11 +557,36 @@ func remoteAlphaEnvWithout(env []string, key string) []string {
 	return filtered
 }
 
+func remoteAlphaCommandBin(t *testing.T, names ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range names {
+		target, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatalf("look up %s: %v", name, err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatalf("symlink %s: %v", name, err)
+		}
+	}
+	return dir
+}
+
+func assertPathAbsent(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("%s exists: %v", path, err)
+	}
+}
+
 func TestRemoteAlphaOperatorHealthcheckTLSRenewRefusesArgumentsAndNonRootBeforeContact(t *testing.T) {
 	t.Parallel()
 	fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, false, "spiffe://execution.internal/operator/local")
 	writeExecutable(t, fixture.localBin, "id", "#!/bin/sh\nprintf '%s\\n' 1000\n")
-	baseEnv := fixture.helperEnv("REMOTE_ALPHA_TEST_SKIP_OPERATOR_HEALTHCHECK_TLS_PROBES=1", "PATH="+fixture.localBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	baseEnv := fixture.helperEnv(
+		"REMOTE_ALPHA_TEST_SKIP_OPERATOR_HEALTHCHECK_TLS_PROBES=1",
+		"PATH="+fixture.localBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+	)
 	rows := []struct {
 		name        string
 		args        []string
@@ -575,7 +601,8 @@ func TestRemoteAlphaOperatorHealthcheckTLSRenewRefusesArgumentsAndNonRootBeforeC
 		{"unknown option", []string{"--bogus"}, false, 2, "unknown argument: --bogus"},
 		{"positional argument", []string{"plain"}, false, 2, "unexpected positional argument: plain"},
 		{"empty summary path", []string{"--summary-path", ""}, false, 2, "--summary-path requires a value"},
-		{"non-root without override", []string{"--status", "--summary-path", fixture.summary}, true, 1, "must run as root; use sudo scripts/remote_alpha_operator_healthcheck_tls_renew.sh"},
+		{"non-root without override", []string{"--status", "--summary-path", fixture.summary}, true, 1,
+			"must run as root; use sudo scripts/remote_alpha_operator_healthcheck_tls_renew.sh"},
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
@@ -604,6 +631,67 @@ func TestRemoteAlphaOperatorHealthcheckTLSRenewRefusesArgumentsAndNonRootBeforeC
 			t.Fatalf("valid-certificate execute renew touched %s: %v", path, err)
 		}
 	}
+	for _, row := range []struct {
+		name string
+		bin  []string
+		want string
+	}{
+		{"missing python3", []string{"id", "dirname"}, "python3 is required"},
+		{"missing openssl", []string{"id", "python3", "dirname"}, "openssl is required"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			_ = os.Remove(fixture.summary)
+			env := remoteAlphaEnvWithout(baseEnv, "PATH")
+			env = append(env, "PATH="+remoteAlphaCommandBin(t, row.bin...))
+			out, c := runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, env, "--status", "--summary-path", fixture.summary)
+			assertRemoteAlphaRefusalOnce(t, row.name, out, c, 1, row.want)
+			assertPathAbsent(t, fixture.summary)
+		})
+	}
+	missing := filepath.Join(fixture.root, "status-missing-backup")
+	env := append(append([]string{}, baseEnv...), "REMOTE_ALPHA_TEST_BACKUP_ROOT="+missing)
+	output, code = runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, env, "--status", "--summary-path", filepath.Join(fixture.root, "status-backup.json"))
+	if code != 0 {
+		t.Fatalf("status with missing backup root: exit %d\n%s", code, output)
+	}
+	assertPathAbsent(t, missing)
+	existing := filepath.Join(fixture.root, "status-existing-backup")
+	writeFile(t, filepath.Join(existing, "marker.txt"), []byte("keep\n"), 0o600)
+	env = append(append([]string{}, baseEnv...), "REMOTE_ALPHA_TEST_BACKUP_ROOT="+existing)
+	output, code = runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, env, "--status", "--summary-path", filepath.Join(fixture.root, "status-backup2.json"))
+	if code != 0 {
+		t.Fatalf("status with existing backup root: exit %d\n%s", code, output)
+	}
+	if entries, err := os.ReadDir(existing); err != nil || len(entries) != 1 || entries[0].Name() != "marker.txt" {
+		t.Fatalf("status wrote into backup root: entries=%v err=%v", entries, err)
+	}
+	statusPath := filepath.Join(fixture.root, "operator-status.json")
+	checkPath := filepath.Join(fixture.root, "operator-check-only.json")
+	statusOut, statusCode := runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, baseEnv, "--status", "--summary-path", statusPath)
+	checkOut, checkCode := runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, baseEnv, "--check-only", "--summary-path", checkPath)
+	if statusCode != 0 || checkCode != 0 {
+		t.Fatalf("status/check-only codes %d/%d\n%s\n%s", statusCode, checkCode, statusOut, checkOut)
+	}
+	statusSummary := readJSONMap(t, statusPath)
+	checkSummary := readJSONMap(t, checkPath)
+	assertJSONPathEquals(t, checkSummary, "mode.name", "status")
+	assertJSONPathEquals(t, checkSummary, "mode.non_mutating", true)
+	for _, key := range []string{"mode", "result", "certificate", "key_pair", "identity", "verification"} {
+		if fmt.Sprint(statusSummary[key]) != fmt.Sprint(checkSummary[key]) {
+			t.Fatalf("check-only differs from status in %s", key)
+		}
+	}
+	before, _ := os.ReadDir(fixture.root)
+	helpSummary := filepath.Join(fixture.root, "operator-help.json")
+	helpOut, helpCode := runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, baseEnv, "--help", "--summary-path", helpSummary)
+	if helpCode != 0 {
+		t.Fatalf("operator help exit %d\n%s", helpCode, helpOut)
+	}
+	assertContainsAll(t, "operator help", helpOut, "Usage:", "--check-only", "--execute-renew", "--summary-path")
+	after, _ := os.ReadDir(fixture.root)
+	if len(before) != len(after) {
+		t.Fatalf("operator help touched the fixture root: %d entries before, %d after", len(before), len(after))
+	}
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusRequiresMatchingPrivateKey(t *testing.T) {
@@ -611,16 +699,48 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusRequiresMatchingPrivateKey(t *te
 	fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, false, "spiffe://execution.internal/operator/local")
 	skip := fixture.helperEnv("REMOTE_ALPHA_TEST_SKIP_OPERATOR_HEALTHCHECK_TLS_PROBES=1")
 	keyPath := filepath.Join(fixture.tlsDir, "operator-client-key.pem")
+	certPath := filepath.Join(fixture.tlsDir, "operator-client-cert.pem")
+	esConfig := mustRead(t, fixture.esConfig)
+	writeFile(t, fixture.esConfig, []byte(`{"tls":{}}`), 0o600)
+	output, code := runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, skip, "--status", "--summary-path", fixture.summary)
+	if code != 0 {
+		t.Fatalf("no client CA status: exit %d\n%s", code, output)
+	}
+	check := readJSONMap(t, fixture.summary)["verification"].([]any)[0].(map[string]any)
+	assertJSONPathEquals(t, check, "status", "skipped")
+	assertJSONPathEquals(t, check, "reason", "no_client_ca_configured")
+	writeFile(t, fixture.esConfig, []byte(esConfig), 0o600)
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate other key: %v", err)
 	}
 	writeFile(t, keyPath, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), 0o600)
-	output, code := runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, skip, "--status", "--summary-path", fixture.summary)
+	output, code = runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, skip, "--status", "--summary-path", fixture.summary)
 	if code != 1 {
 		t.Fatalf("mismatched key status: exit %d\n%s", code, output)
 	}
 	assertContainsAll(t, "mismatched key summary", mustRead(t, fixture.summary), `"matches": false`, "operator certificate and key public keys do not match")
+	if err := os.Remove(keyPath); err != nil {
+		t.Fatalf("remove key: %v", err)
+	}
+	output, code = runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, skip, "--status", "--summary-path", fixture.summary)
+	if code != 1 {
+		t.Fatalf("missing key status: exit %d\n%s", code, output)
+	}
+	assertContainsAll(t, "missing key summary", mustRead(t, fixture.summary), `"key_exists": false`, "missing_key_file")
+	now := time.Now().UTC()
+	caPEM, caKey, _ := remoteAlphaGenerateCA(t, now.Add(-48*time.Hour), now.Add(30*24*time.Hour))
+	cert, keyPEM := remoteAlphaGenerateOperatorClientLeaf(t, caPEM, caKey,
+		[]string{"spiffe://execution.internal/operator/local"}, now.Add(24*time.Hour), now.Add(48*time.Hour))
+	writeFile(t, certPath, cert, 0o644)
+	writeFile(t, keyPath, keyPEM, 0o600)
+	output, code = runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, skip, "--status", "--summary-path", fixture.summary)
+	if code != 1 {
+		t.Fatalf("not-yet-valid status: exit %d\n%s", code, output)
+	}
+	summary := readJSONMap(t, fixture.summary)
+	assertJSONPathEquals(t, summary, "certificate.not_yet_valid", true)
+	assertJSONPathEquals(t, summary, "certificate.status", "fail")
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusRefusesSecretLikeSummary(t *testing.T) {
@@ -633,7 +753,11 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusRefusesSecretLikeSummary(t *test
 	writeFile(t, certPath, []byte(mustRead(t, filepath.Join(fixture.tlsDir, "operator-client-cert.pem"))), 0o644)
 	writeFile(t, keyPath, []byte(mustRead(t, filepath.Join(fixture.tlsDir, "operator-client-key.pem"))), 0o600)
 	summary := filepath.Join(fixture.root, "redact-summary.json")
-	output, code := runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, fixture.helperEnv("REMOTE_ALPHA_TEST_SKIP_OPERATOR_HEALTHCHECK_TLS_PROBES=1", "remote_alpha_operator_healthcheck_tls_expected_operator_cert_path="+certPath, "remote_alpha_operator_healthcheck_tls_expected_operator_key_path="+keyPath), "--status", "--summary-path", summary)
+	output, code := runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, fixture.helperEnv(
+		"REMOTE_ALPHA_TEST_SKIP_OPERATOR_HEALTHCHECK_TLS_PROBES=1",
+		"remote_alpha_operator_healthcheck_tls_expected_operator_cert_path="+certPath,
+		"remote_alpha_operator_healthcheck_tls_expected_operator_key_path="+keyPath),
+		"--status", "--summary-path", summary)
 	assertRemoteAlphaRefusalOnce(t, "secret-like summary", output, code, 1, "summary redaction failure: secret-like material detected")
 	assertContainsNone(t, "secret-like summary output", output, marker)
 	if _, err := os.Stat(summary); !os.IsNotExist(err) {
@@ -650,8 +774,19 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusProbesConfiguredIdentityAndSkips
 	writeFile(t, filepath.Join(fixture.localBin, "curl"), []byte(fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
 out=; url=
-while [ $# -gt 0 ]; do case "$1" in --silent|--show-error|--fail-with-body) shift;; --cacert|--cert|--key|--write-out) shift 2;; --output) out=$2; shift 2;; *) url=$1; shift;; esac; done
-case "$url" in *:9443/health) printf '{"status":"healthy","ready":true}' > "$out"; printf 200;; *:9443/v1/executions:contract) printf '{}' > "$out"; printf 200;; *) exit 96;; esac
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --silent|--show-error|--fail-with-body) shift;;
+    --cacert|--cert|--key|--write-out) shift 2;;
+    --output) out=$2; shift 2;;
+    *) url=$1; shift;;
+  esac
+done
+case "$url" in
+  *:9443/health) printf '{"status":"healthy","ready":true}' > "$out"; printf 200;;
+  *:9443/v1/executions:contract) printf '{}' > "$out"; printf 200;;
+  *) exit 96;;
+esac
 `, fixture.curlLog)), 0o755)
 	env := fixture.helperEnv("PATH=" + fixture.localBin + string(os.PathListSeparator) + os.Getenv("PATH"))
 	output, code := runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, env, "--status", "--summary-path", fixture.summary)
@@ -680,6 +815,13 @@ case "$url" in *:9443/health) printf '{"status":"healthy","ready":true}' > "$out
 	if got := len(strings.Split(strings.TrimSpace(mustRead(t, fixture.curlLog)), "\n")); got != 2 {
 		t.Fatalf("unsafe probe was sent: %d curl calls, want 2", got)
 	}
+	bin := remoteAlphaCommandBin(t, "id", "python3", "openssl", "dirname", "mktemp")
+	_ = os.Remove(fixture.summary)
+	output, code = runRemoteAlphaOperatorHealthcheckTLSRenewExit(t, fixture.helperEnv("PATH="+bin), "--status", "--summary-path", fixture.summary)
+	if code != 0 {
+		t.Fatalf("missing-curl status: exit %d\n%s", code, output)
+	}
+	assertContainsAll(t, "missing-curl probes", mustRead(t, fixture.summary), `"status": "skipped"`, `"reason": "curl_missing"`, `"items": []`)
 }
 
 func remoteAlphaGenerateOperatorClientLeaf(t *testing.T, caPEM []byte, caKey *rsa.PrivateKey, spiffeURIs []string, notBefore, notAfter time.Time) ([]byte, []byte) {
