@@ -62,6 +62,7 @@ const standingStep4BaseCommit = "0b9278ca74404b46b5e9f0e1701874b52687f5e8"
 
 const (
 	supportedLocalRootsHeading = "## Supported-local execution roots and launcher users"
+	servicePathsHeading        = "## Paths the services trust"
 	raHardeningHeading         = "## Remote Alpha Hardening History and Current Retirement"
 	milestone1Heading          = "## Milestone 1: Least-Privilege Runtime/Security Boundary Closeout"
 	raESConfigTLSPrepHeading   = "## Current Remote Alpha ES Config/TLS Ownership Prep Slice"
@@ -462,7 +463,7 @@ func TestStandingRulesKeepPlansAuthority(t *testing.T) {
 		},
 		{
 			standingHostRuntimePath,
-			[]string{supportedLocalRootsHeading, raHardeningHeading, milestone1Heading, raESConfigTLSPrepHeading, raHostNetworkHeading},
+			[]string{supportedLocalRootsHeading, servicePathsHeading, raHardeningHeading, milestone1Heading, raESConfigTLSPrepHeading, raHostNetworkHeading},
 			[][2]string{
 				{"## Document Scope And Current Implementation", "#supported-local-execution-roots-and-launcher-users)"},
 				{"## Host And Runtime Boundary Rules", ")"},
@@ -524,8 +525,8 @@ func TestStandingRulesKeepPlansAuthority(t *testing.T) {
 			t.Errorf("the PLANS.md section \"## Host And Runtime Boundary Rules\" does not link the %s section %q as %s", standingHostRuntimePath, title, link)
 		}
 	}
-	if hostSections != 4 {
-		t.Errorf("%s has %d sections after the named slice rules, want 4", standingHostRuntimePath, hostSections)
+	if hostSections != 5 {
+		t.Errorf("%s has %d sections after the named slice rules, want 5", standingHostRuntimePath, hostSections)
 	}
 }
 
