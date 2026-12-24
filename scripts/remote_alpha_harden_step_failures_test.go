@@ -505,7 +505,14 @@ func (host *hardeningToolHost) run(t *testing.T, extraEnv ...string) (string, er
 // stepsDone returns the steps of the run, in the words of hardeningToolSteps.
 func (host *hardeningToolHost) stepsDone(t *testing.T) []string {
 	t.Helper()
-	done := strings.ReplaceAll(mustRead(t, host.steps), host.dir, "DIR")
+	recorded, err := os.ReadFile(host.steps)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := strings.ReplaceAll(string(recorded), host.dir, "DIR")
 	return strings.Split(strings.TrimSuffix(done, "\n"), "\n")
 }
 
@@ -696,6 +703,10 @@ func TestRemoteAlphaHardeningToolStopsAtAFailedStep(t *testing.T) {
 					want = append(want, "cannot set the owner and mode of every AGS config and TLS file; ags.service was not restarted")
 				}
 				assertContainsAll(t, "output", output, want...)
+				// The account is not at fault when there is no room to check it.
+				if step == "ensure_user: mktemp" && strings.Contains(output, "not acceptably narrow") {
+					t.Errorf("the tool blames the account:\n%s", output)
+				}
 			})
 		}
 
@@ -831,6 +842,20 @@ func TestRemoteAlphaHardeningNamesAMissingSetting(t *testing.T) {
 	})
 }
 
+// Without stat the tool could not check what it did, so it does nothing.
+func TestRemoteAlphaHardeningNamesAMissingStat(t *testing.T) {
+	t.Parallel()
+	forEachHardeningTool(t, func(t *testing.T, service string) {
+		host := newHardeningToolHost(t, service)
+		host.body = `command() { [[ "$*" != "-v stat" ]] && builtin command "$@"; }` + "\n" + host.body
+		output, err := host.run(t)
+		host.requireStopped(t, output, err, nil)
+		if output != "stat is required\n" {
+			t.Errorf("a host without stat got %q", output)
+		}
+	})
+}
+
 // A run whose checks failed must not leave a summary that reads as a pass:
 // other tools take the summary for the record of that run.
 func TestRemoteAlphaHardeningSummarySaysThatTheChecksFailed(t *testing.T) {
@@ -854,6 +879,17 @@ func TestRemoteAlphaHardeningSummarySaysThatTheChecksFailed(t *testing.T) {
 			check("the service has another "+strings.ToLower(field), "es.service does not resolve to root(default) after its restart",
 				fmt.Sprintf("HARDENING_TEST_AT_RESTART=HARDENING_TEST_UNIT_CHANGE='s/^%[1]s=.*/%[1]s=other/'", field))
 		}
+		for check, address := range hardeningToolHealthChecks[service] {
+			t.Run("the health check fails/"+check, func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, service)
+				output, err := host.run(t, "HARDENING_TEST_ANSWER_AT="+address, `HARDENING_TEST_ANSWER={"status": "degraded", "ready": false}\n200`)
+				host.requireFailedChecks(t, output, err, "current ES /health probe did not pass")
+				if got := nestedMap(t, nestedMap(t, readJSONFile(t, host.summary), "validation"), check); got["status"] != "fail" {
+					t.Errorf("validation.%s is %v, want a failure", check, got)
+				}
+			})
+		}
 		for _, probe := range hardeningToolProbes[service] {
 			t.Run("the answer is not JSON/"+probe.check, func(t *testing.T) {
 				t.Parallel()
@@ -876,6 +912,15 @@ func TestRemoteAlphaHardeningSummarySaysThatTheChecksFailed(t *testing.T) {
 			}
 		})
 	})
+}
+
+// hardeningToolHealthChecks are the addresses of the health checks, by their
+// name in the summary's validation.
+var hardeningToolHealthChecks = map[string]map[string]string{
+	"ags": {"local_health": ":8444/health"},
+	"ars": {"local_ars_health": ":8442/health", "local_ags_health": ":8444/health"},
+	"egs": {"local_egs_health": ":8443/health", "local_ags_health": ":8444/health", "local_es_health": ":8445/health"},
+	"es":  {"local_es_health": ":8445/health"},
 }
 
 // hardeningToolProbes are the probes whose answer has to be a JSON object, by
@@ -964,6 +1009,18 @@ func TestRemoteAlphaESConfigTLSPrepCheckOnlyShowsWhatTheFilesHave(t *testing.T) 
 	}
 	if got, want := host.ownershipModel(t), host.wantOwnershipModel(files); !slices.Equal(got, want) {
 		t.Errorf("the report says:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestRemoteAlphaESConfigTLSPrepStopsWhenAnEarlierSummaryStays(t *testing.T) {
+	t.Parallel()
+	host := newHardeningToolHost(t, "es")
+	if err := errors.Join(os.Remove(host.summary), os.Mkdir(host.summary, 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	output, err := host.run(t)
+	if steps := host.stepsDone(t); err == nil || len(steps) != 0 {
+		t.Errorf("the tool ended with %v and did %q, want it to fail before its first step; output:\n%s", err, steps, output)
 	}
 }
 
