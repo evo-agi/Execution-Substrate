@@ -17,6 +17,9 @@ remote_alpha_deploy_es_binaries_backup_root_dir_default="/var/tmp/execution-subs
 # remote_alpha_deploy_es_binaries_proc_root to a stand-in for /proc.
 remote_alpha_deploy_es_binaries_health_wait_seconds_limit=60
 remote_alpha_deploy_es_binaries_default_output_dir="${REPO_ROOT}/.out/remote-alpha-m75q"
+# Name in the run's artifact folder of the answer an interactive batch leaves
+# about the root-owned staging folder.
+remote_alpha_deploy_es_binaries_stage_staging_answer_file="staging-answer"
 # What an interactive batch exits with when sudo refuses it, before it has
 # changed anything. The helper that a batch runs never exits with it.
 remote_alpha_deploy_es_binaries_stage_sudo_refused_status=77
@@ -29,6 +32,9 @@ REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_RAN="false"
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_TRANSIENT_STAGING_REMOVED="false"
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_RETAINED_FOR_DIAGNOSTICS="false"
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_UPLOAD_PREPARED="false"
+# Set once the noninteractive sudo check passed, or the interactive run
+# reached its first host step: before that it has made no folder on the host.
+REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_ROOTS_TOUCHED="false"
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_COMPLETED="false"
 # Set once the interactive cleanup batch has run, so the exit handler does
 # not try the same folders again and report a second time.
@@ -1440,10 +1446,23 @@ print(" ".join(shlex.quote(part) for part in parts))
 PY
 }
 
+remote_alpha_deploy_es_binaries_stage_build_remote_batch_command() {
+  python3 -I - "$@" <<'PY'
+import shlex
+import sys
+
+parts = ["/bin/bash", "-s", "--", *sys.argv[1:]]
+print(" ".join(shlex.quote(part) for part in parts))
+PY
+}
+
 remote_alpha_deploy_es_binaries_stage_run_remote_batch() {
   local script=$1
   shift
-  remote_alpha_deploy_es_binaries_stage_ssh /bin/bash -s -- "$@" <<<"${script}"
+  local remote_command
+
+  remote_command="$(remote_alpha_deploy_es_binaries_stage_build_remote_batch_command "$@")" || return 1
+  remote_alpha_deploy_es_binaries_stage_ssh "${remote_command}" <<<"${script}"
 }
 
 remote_alpha_deploy_es_binaries_stage_run_remote_batch_with_tty() {
@@ -1633,6 +1652,23 @@ remote_alpha_deploy_es_binaries_stage_expect_apply() {
   fi
 }
 
+# Whether apply may still run on the host: without --interactive-sudo ssh
+# ended it with 255 or a signal (128 and up), and apply may still need the
+# programs in root's staging folder.
+remote_alpha_deploy_es_binaries_stage_apply_may_still_run() {
+  if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" == "interactive" ]]; then
+    return 1
+  fi
+  if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_RAN}" != "true" ]]; then
+    return 1
+  fi
+  local code="${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}"
+  if (LC_ALL=C; [[ "${code}" =~ ^[0-9]{1,3}$ ]]) && (( 10#${code} >= 128 )); then
+    return 0
+  fi
+  return 1
+}
+
 # Fetches the summary of this run's apply, which apply names last on stdout
 # once it has written it. Returns 2 when apply ended without naming it: a file
 # at its path is then cut short or, with --remote-summary-path, an earlier
@@ -1724,17 +1760,27 @@ remote_alpha_deploy_es_binaries_stage_note_cleanup_could_not_run() {
 }
 
 remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots() {
-  local artifact_root
+  local artifact_root answer_path
   artifact_root="$(remote_alpha_deploy_es_binaries_stage_artifact_root_to_remove)"
   if [[ -z "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" && -z "${artifact_root}" ]]; then
     return 0
   fi
+  answer_path="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/${remote_alpha_deploy_es_binaries_stage_staging_answer_file}"
   remote_alpha_deploy_es_binaries_stage_run_remote_batch \
     'set -euo pipefail
 upload_root=$1
 artifact_root=$2
 staging_root=$3
 host=$4
+answer_path=$5
+answer_exists=0
+answer=""
+if [[ -e "${answer_path}" || -L "${answer_path}" ]]; then
+  answer_exists=1
+  if [[ -f "${answer_path}" && ! -L "${answer_path}" ]]; then
+    answer="$(cat -- "${answer_path}" 2>/dev/null || true)"
+  fi
+fi
 left=0
 if [[ -n "${upload_root}" ]]; then
   rm -rf -- "${upload_root}" || true
@@ -1751,7 +1797,9 @@ done
 # The interactive batch removes the root-owned staging folder itself, in
 # its EXIT trap. This batch has no sudo, so walk from / to its parent: a
 # parent the user can see but not search means we cannot tell, and a
-# missing parent means the folder is gone.
+# missing parent means the folder is gone. When the walk cannot tell, the
+# answer an interactive batch left is used: gone, left, or none; no answer
+# at all means no interactive batch reached staging.
 if [[ -n "${staging_root}" ]]; then
   parent=$(dirname -- "${staging_root}")
   rest="${parent#/}"
@@ -1781,8 +1829,15 @@ if [[ -n "${staging_root}" ]]; then
       left=1
     fi
   elif [[ "${blocked}" == "1" ]]; then
-    printf "remote alpha ES binary deployment: cleanup cannot tell whether %s is gone on %s\n" "${staging_root}" "${host}" >&2
-    left=1
+    if [[ "${answer_exists}" == "0" || "${answer}" == "gone" ]]; then
+      :
+    elif [[ "${answer}" == "left" ]]; then
+      printf "remote alpha ES binary deployment: cleanup left %s on %s\n" "${staging_root}" "${host}" >&2
+      left=1
+    else
+      printf "remote alpha ES binary deployment: cleanup cannot tell whether %s is gone on %s\n" "${staging_root}" "${host}" >&2
+      left=1
+    fi
   fi
 fi
 if [[ "${left}" != "0" ]]; then
@@ -1791,7 +1846,8 @@ fi' \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" \
     "${artifact_root}" \
     "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}" \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET}"
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET}" \
+    "${answer_path}"
 }
 
 remote_alpha_deploy_es_binaries_stage_remote_install_staged_tree() {
@@ -1846,15 +1902,26 @@ staged_wrapper=\$3
 stage_stat_path=\$4
 check_output=\$5
 check_permit=\$6
+answer_path="\$(dirname "\${check_permit}")/${remote_alpha_deploy_es_binaries_stage_staging_answer_file}"
 
 mkdir -p -- "\$(dirname "\${stage_stat_path}")"
 mkdir -p -- "\$(dirname "\${check_output}")"
 sudo -v || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
 remote_alpha_prepare_output_dir_as_root "\$(dirname "\${staging_root}")"
 cleanup() {
+  local staging_check_status=0
   sudo rm -rf -- "\${staging_root}" || true
+  staging_check='if [[ -e "\$1" || -L "\$1" ]]; then exit 10; fi; exit 20'
+  sudo /bin/bash -c "\${staging_check}" remote-alpha-stage-staging-check "\${staging_root}" || staging_check_status=\$?
+  if [[ "\${staging_check_status}" == "20" ]]; then
+    { printf 'gone\n' > "\${answer_path}"; } 2>/dev/null || true
+  elif [[ "\${staging_check_status}" == "10" ]]; then
+    { printf 'left\n' > "\${answer_path}"; } 2>/dev/null || true
+  fi
+  return 0
 }
 trap cleanup EXIT
+{ : > "\${answer_path}"; } 2>/dev/null || true
 sudo rm -rf -- "\${staging_root}"
 sudo install -d -m 0755 -o root -g root "\${staging_root}"
 sudo install -d -m 0755 -o root -g root "\${staging_root}/scripts"
@@ -2150,13 +2217,24 @@ staged_wrapper=\$3
 summary_path=\$4
 apply_permit=\$5
 apply_stdout=\$6
+answer_path="\$(dirname "\${apply_permit}")/${remote_alpha_deploy_es_binaries_stage_staging_answer_file}"
 
 sudo -v || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
 remote_alpha_prepare_output_dir_as_root "\$(dirname "\${staging_root}")"
 cleanup() {
+  local staging_check_status=0
   sudo rm -rf -- "\${staging_root}" || true
+  staging_check='if [[ -e "\$1" || -L "\$1" ]]; then exit 10; fi; exit 20'
+  sudo /bin/bash -c "\${staging_check}" remote-alpha-stage-staging-check "\${staging_root}" || staging_check_status=\$?
+  if [[ "\${staging_check_status}" == "20" ]]; then
+    { printf 'gone\n' > "\${answer_path}"; } 2>/dev/null || true
+  elif [[ "\${staging_check_status}" == "10" ]]; then
+    { printf 'left\n' > "\${answer_path}"; } 2>/dev/null || true
+  fi
+  return 0
 }
 trap cleanup EXIT
+{ : > "\${answer_path}"; } 2>/dev/null || true
 sudo rm -rf -- "\${staging_root}"
 sudo install -d -m 0755 -o root -g root "\${staging_root}"
 sudo install -d -m 0755 -o root -g root "\${staging_root}/scripts"
@@ -2190,10 +2268,16 @@ EOF
 }
 
 remote_alpha_deploy_es_binaries_stage_remote_cleanup() {
+  if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_ROOTS_TOUCHED}" != "true" ]]; then
+    return 0
+  fi
   if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_UPLOAD_PREPARED}" != "true" && "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_OCCURRED}" != "true" && -z "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}" ]]; then
     return 0
   fi
-  local body script artifact_root
+  local body script artifact_root leave_for_apply="false"
+  if remote_alpha_deploy_es_binaries_stage_apply_may_still_run; then
+    leave_for_apply="true"
+  fi
   artifact_root="$(remote_alpha_deploy_es_binaries_stage_artifact_root_to_remove)"
   # Root removes the staging folder only through an artifact folder that
   # passes the same check as staging did.
@@ -2203,15 +2287,21 @@ staging_root=\$1
 upload_root=\$2
 artifact_root=\$3
 host=\$4
+leave_for_apply=\$5
 left=0
-if [[ -n "\${staging_root}" ]] && remote_alpha_prepare_output_dir_as_root "\$(dirname "\${staging_root}")" -n; then
-  sudo -n rm -rf -- "\${staging_root}" || true
+if [[ -n "\${staging_root}" ]]; then
+  if [[ "\${leave_for_apply}" == "true" ]]; then
+    printf 'remote alpha ES binary deployment: cleanup left %s on %s because apply may still run\n' "\${staging_root}" "\${host}" >&2
+    left=1
+  elif remote_alpha_prepare_output_dir_as_root "\$(dirname "\${staging_root}")" -n; then
+    sudo -n rm -rf -- "\${staging_root}" || true
+  fi
 fi
 rm -rf -- "\${upload_root}" || true
 if [[ -n "\${artifact_root}" ]]; then
   rm -rf -- "\${artifact_root}" || true
 fi
-if [[ -n "\${staging_root}" ]]; then
+if [[ -n "\${staging_root}" && "\${leave_for_apply}" != "true" ]]; then
   staging_check_status=0
   sudo -n /bin/bash -c 'if [[ -e "\$1" || -L "\$1" ]]; then exit 10; fi; exit 20' remote-alpha-cleanup "\${staging_root}" || staging_check_status=\$?
   if [[ "\${staging_check_status}" == "10" ]]; then
@@ -2238,7 +2328,8 @@ EOF
     "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" \
     "${artifact_root}" \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET}"
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET}" \
+    "${leave_for_apply}"
 }
 
 remote_alpha_deploy_es_binaries_stage_visible_cleanup_if_needed() {
@@ -2332,71 +2423,70 @@ def load_json(path: str):
         return None
     return json.loads(p.read_text(encoding="utf-8"))
 
-# What the host did not show is null, neither true nor false.
-shown = {"true": True, "false": False, "unknown": None}
-
-payload = {
-    "schema_version": schema_version,
-    "run_id": run_id,
-    "ssh_target": ssh_target,
-    "git_commit": git_commit,
-    "local_git_commit": git_commit,
-    "local_files": load_json(local_file_meta_path) or [],
-    "remote_staged_path": remote_staged_path,
-    "remote_staging": load_json(stage_stat_meta_path) or {},
-    "checker": load_json(check_validation_meta_path) or {},
-    "checker_exit_code": int(checker_exit_code) if checker_exit_code else None,
-    "apply_exit_code": int(apply_exit_code) if apply_exit_code else None,
-    "checker_ran": shown[checker_ran],
-    "apply_ran": apply_ran == "true",
-    "staging_occurred": shown[staging_occurred],
-    "staging_retained_for_diagnostics": staging_retained_for_diagnostics == "true",
-    "transient_staging_removed": transient_staging_removed == "true",
-    "sudo_unavailable": sudo_unavailable == "true",
-    "wrapper_tooling_error": wrapper_tooling_error == "true",
-    "failure_classification": failure_classification or None,
-    "sudo_or_preflight_blocker": blocker_detail or None,
-    "sudo_mode": sudo_mode,
-    "remote_cleanup_completed": remote_cleanup_completed == "true",
-    "local_outputs": {
-        "check_output_path": pathlib.Path(check_output_path).name,
-        "apply_summary_output_path": pathlib.Path(apply_summary_output_path).name,
-        "helper_staging_record_output_path": pathlib.Path(output_path).name,
-    },
-    "staged_files": [
-        {
-            "local_path": "scripts/remote_alpha_deploy_es_binaries.sh",
-            "remote_path": staged_wrapper_path,
-        },
-        {
-            "local_path": "scripts/internal/remote_alpha_deploy_es_binaries.sh",
-            "remote_path": staged_internal_path,
-        },
-        {
-            "local_path": "payload/es",
-            "remote_path": remote_staged_path + "/payload/es",
-        },
-        {
-            "local_path": "payload/es-runtime-support",
-            "remote_path": remote_staged_path + "/payload/es-runtime-support",
-        },
-        {
-            "local_path": "payload/esconfigcheck",
-            "remote_path": remote_staged_path + "/payload/esconfigcheck",
-        },
-        {
-            "local_path": "payload/agsconfigcheck",
-            "remote_path": remote_staged_path + "/payload/agsconfigcheck",
-        },
-        {
-            "local_path": "payload/egsconfigcheck",
-            "remote_path": remote_staged_path + "/payload/egsconfigcheck",
-        },
-    ],
-}
-output_path = pathlib.Path(output_path)
 temp_path = None
 try:
+    # What the host did not show is null, neither true nor false.
+    shown = {"true": True, "false": False, "unknown": None}
+    output_path = pathlib.Path(output_path)
+    payload = {
+        "schema_version": schema_version,
+        "run_id": run_id,
+        "ssh_target": ssh_target,
+        "git_commit": git_commit,
+        "local_git_commit": git_commit,
+        "local_files": load_json(local_file_meta_path) or [],
+        "remote_staged_path": remote_staged_path,
+        "remote_staging": load_json(stage_stat_meta_path) or {},
+        "checker": load_json(check_validation_meta_path) or {},
+        "checker_exit_code": int(checker_exit_code) if checker_exit_code else None,
+        "apply_exit_code": int(apply_exit_code) if apply_exit_code else None,
+        "checker_ran": shown[checker_ran],
+        "apply_ran": apply_ran == "true",
+        "staging_occurred": shown[staging_occurred],
+        "staging_retained_for_diagnostics": staging_retained_for_diagnostics == "true",
+        "transient_staging_removed": transient_staging_removed == "true",
+        "sudo_unavailable": sudo_unavailable == "true",
+        "wrapper_tooling_error": wrapper_tooling_error == "true",
+        "failure_classification": failure_classification or None,
+        "sudo_or_preflight_blocker": blocker_detail or None,
+        "sudo_mode": sudo_mode,
+        "remote_cleanup_completed": remote_cleanup_completed == "true",
+        "local_outputs": {
+            "check_output_path": pathlib.Path(check_output_path).name,
+            "apply_summary_output_path": pathlib.Path(apply_summary_output_path).name,
+            "helper_staging_record_output_path": pathlib.Path(output_path).name,
+        },
+        "staged_files": [
+            {
+                "local_path": "scripts/remote_alpha_deploy_es_binaries.sh",
+                "remote_path": staged_wrapper_path,
+            },
+            {
+                "local_path": "scripts/internal/remote_alpha_deploy_es_binaries.sh",
+                "remote_path": staged_internal_path,
+            },
+            {
+                "local_path": "payload/es",
+                "remote_path": remote_staged_path + "/payload/es",
+            },
+            {
+                "local_path": "payload/es-runtime-support",
+                "remote_path": remote_staged_path + "/payload/es-runtime-support",
+            },
+            {
+                "local_path": "payload/esconfigcheck",
+                "remote_path": remote_staged_path + "/payload/esconfigcheck",
+            },
+            {
+                "local_path": "payload/agsconfigcheck",
+                "remote_path": remote_staged_path + "/payload/agsconfigcheck",
+            },
+            {
+                "local_path": "payload/egsconfigcheck",
+                "remote_path": remote_staged_path + "/payload/egsconfigcheck",
+            },
+        ],
+    }
     data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     umask = os.umask(0)
     os.umask(umask)
@@ -2568,6 +2658,7 @@ remote_alpha_deploy_es_binaries_stage_main() {
       return 1
     }
   fi
+  REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_ROOTS_TOUCHED="true"
 
   remote_alpha_deploy_es_binaries_stage_remote_prepare_upload_root || {
     remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "could not prepare remote upload root for staged ES binary deployment helper tree"

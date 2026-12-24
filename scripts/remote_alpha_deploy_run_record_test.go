@@ -587,3 +587,134 @@ func TestRemoteAlphaDeployESBinariesRunRecordIsWrittenBesideAndRenamed(t *testin
 		t.Fatalf("the renamed record names run_id %v, want renamed-record", record["run_id"])
 	}
 }
+
+// When one of the small JSON files the record is built from is empty or cut
+// off, the record cannot be made: one line names its path and the decoder's
+// reason, without a traceback, and the run ends 1.
+func TestRemoteAlphaDeployESBinariesRunRecordUnreadableLocalFileMetaGivesOneLine(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		content    string
+		wantReason string
+	}{
+		{
+			name:       "empty file",
+			content:    "",
+			wantReason: "Expecting value: line 1 column 1 (char 0)",
+		},
+		{
+			name:       "cut off in the middle",
+			content:    `[{"path": "/fixed/local", "sha256": "ab`,
+			wantReason: "Unterminated string starting at: line 1 column 37 (char 36)",
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			outputDir := filepath.Join(tmpDir, "output")
+			recordPath := filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName)
+			override := fmt.Sprintf(`remote_alpha_deploy_es_binaries_stage_local_file_meta() {
+  printf '%%s' %q > "$1"
+}
+`, tc.content)
+			shellBody := cleanupRecordStageShellBody(override, " --check-only", "unreadable-local-meta", "", outputDir)
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, h.env(), shellBody)
+			if got := cleanupRecordExitCode(t, err); got != 1 {
+				t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+			}
+			wantLine := runRecordWriteFailurePrefix + recordPath + " (" + tc.wantReason + ")\n"
+			if string(stderr) != wantLine {
+				t.Fatalf("stderr is %q, want one line %q", stderr, wantLine)
+			}
+			if strings.Contains(string(stderr), "Traceback") {
+				t.Fatalf("the record failure showed a traceback:\n%s", stderr)
+			}
+			if got := readIfExists(recordPath); got != "<missing>" {
+				t.Fatalf("a record was written to the failed path: %q", got)
+			}
+		})
+	}
+}
+
+// A run that already failed keeps its exit status when the record cannot be
+// written, not the 1 a run that would have passed gets.
+func TestRemoteAlphaDeployESBinariesRunRecordFailedRunKeepsItsExitStatus(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	h := setupFakeRemoteESBinaryDeploymentStageHarness(t,
+		filepath.Join(tmpDir, "unused-check.json"),
+		filepath.Join(tmpDir, "unused-summary.json"),
+	)
+	outputDir := filepath.Join(tmpDir, "output")
+	recordPath := filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName)
+	if err := os.MkdirAll(recordPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	localMetaPath := filepath.Join(tmpDir, "missing-local-files.json")
+	shellBody := fmt.Sprintf(`
+remote_alpha_deploy_es_binaries_stage_defaults
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_OUTPUT_DIR=%q
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET=ds@m75q-test
+remote_alpha_deploy_es_binaries_stage_finalize_paths
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_FILE_META_PATH=%q
+trap remote_alpha_deploy_es_binaries_stage_exit_trap EXIT
+exit 7
+`, outputDir, localMetaPath)
+	stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, h.env(), shellBody)
+	if got := cleanupRecordExitCode(t, err); got != 7 {
+		t.Fatalf("exit status is %d, want 7\nstdout=%s\nstderr=%s", got, stdout, stderr)
+	}
+	wantLine := runRecordWriteFailurePrefix + recordPath + " (Is a directory)\n"
+	if string(stderr) != wantLine {
+		t.Fatalf("stderr is %q, want one line %q", stderr, wantLine)
+	}
+	if info, statErr := os.Lstat(recordPath); statErr != nil || !info.IsDir() {
+		t.Fatalf("the planted folder at the record path changed: %v %v", info, statErr)
+	}
+}
+
+// The record's mode follows the umask.
+func TestRemoteAlphaDeployESBinariesRunRecordModeFollowsUmask(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+	applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+	writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
+	writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+	h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+	outputDir := filepath.Join(tmpDir, "output")
+	override := "umask 077\n" +
+		"remote_alpha_deploy_es_binaries_stage_local_file_meta() {\n" +
+		"  printf '%s\\n' '[{\"path\": \"/fixed/local\", \"sha256\": \"abc\"}]' > \"$1\"\n" +
+		"}\n"
+	shellBody := cleanupRecordStageShellBody(override, " --check-only", "umask-077", "", outputDir)
+	output, err := runSourcedESBinaryDeploymentHelper(t, h.env(), shellBody)
+	if err != nil {
+		t.Fatalf("the good run failed: %v\n%s", err, output)
+	}
+	info, statErr := os.Lstat(filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+	if statErr != nil {
+		t.Fatal(statErr)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("the record is mode %04o under umask 077, want 0600", info.Mode().Perm())
+	}
+}
+
+// The record is written through a temporary file beside its path, so the
+// rename into place cannot fail across folders.
+func TestRemoteAlphaDeployESBinariesRunRecordTempFileIsBesideItsPath(t *testing.T) {
+	t.Parallel()
+	source := mustRead(t, filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_deploy_es_binaries.sh"))
+	want := `tempfile.mkstemp(prefix=f".{output_path.name}.", dir=os.fspath(output_path.parent))`
+	if !strings.Contains(source, want) {
+		t.Fatalf("the record's temporary file is not made beside its path: missing %q", want)
+	}
+}

@@ -413,13 +413,13 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordStagingParentClosed(t *testing.
 					t.Fatalf("cleanup reported an unknown staging state: %q", unknown)
 				}
 			} else {
-				wantLine := cleanupRecordUnknownPrefix + stagingRoot + " is gone on ds@m75q-test"
-				unknown := cleanupRecordLines(string(stderr), cleanupRecordUnknownPrefix)
-				if len(unknown) != 1 || unknown[0] != wantLine {
-					t.Fatalf("cleanup named %q on stderr, want one line %q\nstderr=%s", unknown, wantLine, stderr)
+				wantLine := cleanupRecordLeftPrefix + stagingRoot + " on ds@m75q-test"
+				left := cleanupRecordLeftLines(string(stderr))
+				if len(left) != 1 || left[0] != wantLine {
+					t.Fatalf("cleanup named %q on stderr, want one line %q\nstderr=%s", left, wantLine, stderr)
 				}
-				if left := cleanupRecordLeftLines(string(stderr)); len(left) != 0 {
-					t.Fatalf("cleanup claimed to see the hidden staging folder: %q", left)
+				if unknown := cleanupRecordLines(string(stderr), cleanupRecordUnknownPrefix); len(unknown) != 0 {
+					t.Fatalf("cleanup reported an unknown staging state instead of the batch's answer: %q", unknown)
 				}
 			}
 			if err := os.Chmod(hostParent, 0o755); err != nil {
@@ -693,6 +693,536 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id %s
 			}
 		})
 	}
+}
+
+// A run that stops at the noninteractive sudo check made no folder on the
+// host: both cleanup fields are true, no cleanup batch runs and stderr has no
+// cleanup line.
+func TestRemoteAlphaDeployESBinariesCleanupRecordStopsBeforeAnyHostFolder(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		env        []string
+		wantStderr string
+	}{
+		{
+			name:       "sudo refuses the check",
+			env:        []string{"FAKE_REMOTE_SUDO_PREFLIGHT_EXIT=1"},
+			wantStderr: "",
+		},
+		{
+			name:       "ssh ends with 255 at the check",
+			env:        []string{"FAKE_SSH_FAIL_ON_SCRIPT=sudo -n true"},
+			wantStderr: "simulated ssh failure: connection closed\n",
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			runID := strings.NewReplacer(" ", "-", "_", "-").Replace("cleanup-before-folders-" + tc.name)
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(false))
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			outputDir := filepath.Join(tmpDir, "output")
+			shellBody := cleanupRecordStageShellBody("", " --check-only", runID, "", outputDir)
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, h.env(tc.env...), shellBody)
+			if got := cleanupRecordExitCode(t, err); got != 1 {
+				t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+			}
+			if string(stderr) != tc.wantStderr {
+				t.Fatalf("stderr is %q, want %q", stderr, tc.wantStderr)
+			}
+			if count := runRecordCallCount(h.sshLogPath); count != 1 {
+				t.Fatalf("ssh was called %d times, want 1, the sudo check alone\nstderr=%s", count, stderr)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			if record["remote_cleanup_completed"] != true || record["transient_staging_removed"] != true {
+				t.Fatalf("remote_cleanup_completed=%v transient_staging_removed=%v, want true and true",
+					record["remote_cleanup_completed"], record["transient_staging_removed"])
+			}
+			stagingRoot := remoteAlphaESBinaryDeploymentStageDefaultStagingRoot + "/" + runID
+			if record["remote_staged_path"] != stagingRoot {
+				t.Fatalf("remote_staged_path is %v, want %s", record["remote_staged_path"], stagingRoot)
+			}
+			if record["staging_occurred"] != false || record["checker_ran"] != false || record["apply_ran"] != false {
+				t.Fatalf("the run says it staged, checked or applied: %v", record)
+			}
+			for _, path := range []string{
+				"/tmp/execution-substrate-es-binary-deployment-upload-" + runID,
+				"/tmp/execution-substrate-es-binary-deployment-artifacts-" + runID,
+				stagingRoot,
+			} {
+				if _, statErr := os.Stat(fakeRemotePath(h.remoteRoot, path)); !os.IsNotExist(statErr) {
+					t.Fatalf("%s exists on the host: %v", path, statErr)
+				}
+			}
+		})
+	}
+}
+
+// A noninteractive apply whose ssh ended with 128 or more may still run on
+// the host: the cleanup keeps root's staging folder, says so once, removes
+// the upload folder, and records both fields false.
+func TestRemoteAlphaDeployESBinariesCleanupRecordApplyConnectionBreakKeepsStaging(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		applyExit      string
+		wantStaging    bool
+		wantCleanup    bool
+		wantTransient  bool
+		wantKeptFolder bool
+	}{
+		{"apply fails before a connection break", "127", false, true, true, false},
+		{"ssh ends with 128 during apply", "128", true, false, false, true},
+		{"a signal ends ssh during apply", "137", true, false, false, true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			runID := strings.NewReplacer(" ", "-", "_", "-").Replace("apply-break-" + tc.name)
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(false))
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, filepath.Join(tmpDir, "missing-summary.json"))
+			outputDir := filepath.Join(tmpDir, "output")
+			shellBody := cleanupRecordStageShellBody("", " --apply", runID, "", outputDir)
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, h.env("FAKE_REMOTE_APPLY_EXIT="+tc.applyExit), shellBody)
+			if got := cleanupRecordExitCode(t, err); got != 1 {
+				t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			if record["remote_cleanup_completed"] != tc.wantCleanup || record["transient_staging_removed"] != tc.wantTransient {
+				t.Fatalf("remote_cleanup_completed=%v transient_staging_removed=%v, want %v and %v",
+					record["remote_cleanup_completed"], record["transient_staging_removed"], tc.wantCleanup, tc.wantTransient)
+			}
+			stagingRoot := remoteAlphaESBinaryDeploymentStageDefaultStagingRoot + "/" + runID
+			if _, statErr := os.Stat(fakeRemotePath(h.remoteRoot, stagingRoot)); (statErr == nil) != tc.wantStaging {
+				t.Fatalf("the staging folder is present %v (stat: %v), want %v", statErr == nil, statErr, tc.wantStaging)
+			}
+			uploadRoot := "/tmp/execution-substrate-es-binary-deployment-upload-" + runID
+			if _, statErr := os.Stat(fakeRemotePath(h.remoteRoot, uploadRoot)); !os.IsNotExist(statErr) {
+				t.Fatalf("the upload folder %s is still on the host: %v", uploadRoot, statErr)
+			}
+			artifactRoot := "/tmp/execution-substrate-es-binary-deployment-artifacts-" + runID
+			if _, statErr := os.Stat(fakeRemotePath(h.remoteRoot, artifactRoot)); (statErr == nil) != tc.wantKeptFolder {
+				t.Fatalf("the artifact folder is present %v (stat: %v), want %v", statErr == nil, statErr, tc.wantKeptFolder)
+			}
+			wantLine := "remote alpha ES binary deployment: cleanup left " + stagingRoot +
+				" on ds@m75q-test because apply may still run\n"
+			leftLines := cleanupRecordLeftLines(string(stderr))
+			if tc.wantStaging {
+				if len(leftLines) != 1 || leftLines[0] != strings.TrimSuffix(wantLine, "\n") {
+					t.Fatalf("cleanup named %q on stderr, want one line %q", leftLines, wantLine)
+				}
+			} else if len(leftLines) != 0 {
+				t.Fatalf("cleanup named a folder left behind: %q\nstderr=%s", leftLines, stderr)
+			}
+			if unknown := cleanupRecordLines(string(stderr), cleanupRecordUnknownPrefix); len(unknown) != 0 {
+				t.Fatalf("cleanup said it could not tell: %q\nstderr=%s", unknown, stderr)
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaDeployESBinariesCleanupRecordApplyMayStillRunRule(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, mode, applyRan, exitCode string
+		want                           int
+	}{
+		{"noninteractive apply ends with 128", "noninteractive", "true", "128", 0},
+		{"noninteractive apply ends with 255", "noninteractive", "true", "255", 0},
+		{"noninteractive apply ends with 127", "noninteractive", "true", "127", 1},
+		{"check-only connection break", "noninteractive", "false", "255", 1},
+		{"no apply exit code", "noninteractive", "true", "", 1},
+		{"nonnumeric apply exit code", "noninteractive", "true", "abc", 1},
+		{"interactive apply ends with 255", "interactive", "true", "255", 1},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			output, err := runSourcedESBinaryDeploymentHelper(t, envWithPath(t.TempDir()), fmt.Sprintf(`
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE=%q
+REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_RAN=%q
+REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE=%q
+status=0
+remote_alpha_deploy_es_binaries_stage_apply_may_still_run || status=$?
+printf 'status=%%s\n' "${status}"
+`, tc.mode, tc.applyRan, tc.exitCode))
+			if err != nil {
+				t.Fatalf("apply-may-still-run helper failed: %v\n%s", err, output)
+			}
+			want := fmt.Sprintf("status=%d\n", tc.want)
+			if string(output) != want {
+				t.Fatalf("apply-may-still-run printed %q, want %q", output, want)
+			}
+		})
+	}
+}
+
+func prepareCleanupRecordClosedStagingParent(t *testing.T, h *fakeRemoteESBinaryDeploymentStageHarness) string {
+	t.Helper()
+	stagingParent := remoteAlphaESBinaryDeploymentStageDefaultStagingRoot
+	hostParent := fakeRemotePath(h.remoteRoot, stagingParent)
+	if err := os.MkdirAll(filepath.Dir(hostParent), 0o755); err != nil {
+		t.Fatalf("mkdir staging parent parent: %v", err)
+	}
+	if err := os.Mkdir(hostParent, 0o755); err != nil {
+		t.Fatalf("mkdir staging parent: %v", err)
+	}
+	if err := os.Chmod(hostParent, 0o000); err != nil {
+		t.Fatalf("close staging parent: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(hostParent, 0o755) })
+	return stagingParent
+}
+
+// With --interactive-sudo and a staging parent the SSH user cannot search,
+// the clean-up uses the answer the interactive batch leaves: gone, left, or
+// none when the batch was cut off; with no batch answer nothing is said.
+func TestRemoteAlphaDeployESBinariesCleanupRecordInteractiveAnswerWithClosedParent(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		operation      string
+		extraEnv       []string
+		wantExit       int
+		wantCleanup    bool
+		wantTransient  bool
+		wantStaging    bool
+		wantLeftLine   bool
+		wantUnknown    bool
+		wantStderrOnly bool
+	}{
+		{
+			name:           "good run",
+			operation:      " --check-only",
+			wantCleanup:    true,
+			wantTransient:  true,
+			wantStderrOnly: true,
+		},
+		{
+			name:         "staging folder really left",
+			operation:    " --check-only",
+			wantStaging:  true,
+			wantLeftLine: true,
+		},
+		{
+			name:        "batch cut off before its end",
+			operation:   " --check-only",
+			extraEnv:    []string{"FAKE_REMOTE_KILL_BATCH_BEFORE_HELPER=1"},
+			wantExit:    1,
+			wantStaging: true,
+			wantUnknown: true,
+		},
+		{
+			name:           "password refused",
+			operation:      " --check-only",
+			extraEnv:       []string{"FAKE_REMOTE_SUDO_PREFLIGHT_EXIT=1"},
+			wantExit:       1,
+			wantCleanup:    true,
+			wantStderrOnly: true,
+		},
+		{
+			name:           "good apply run",
+			operation:      " --apply",
+			wantCleanup:    true,
+			wantTransient:  true,
+			wantStderrOnly: true,
+		},
+		{
+			name:         "apply staging folder really left",
+			operation:    " --apply",
+			extraEnv:     []string{"FAKE_REMOTE_RM_FAIL_ON_AFTER=4"},
+			wantStaging:  true,
+			wantLeftLine: true,
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			runID := strings.NewReplacer(" ", "-", "_", "-").Replace("cleanup-answer-" + tc.name)
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(false))
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			stagingParent := prepareCleanupRecordClosedStagingParent(t, h)
+			writeCleanupRecordFakeRM(t, h.remoteBin, filepath.Join(tmpDir, "rm.log"))
+			stagingRoot := stagingParent + "/" + runID
+			env := []string{"FAKE_REMOTE_SUDO_OPEN_DIR=" + stagingParent}
+			if tc.wantLeftLine {
+				env = append(env, "FAKE_REMOTE_RM_FAIL_ON="+stagingRoot)
+			}
+			env = append(env, tc.extraEnv...)
+			outputDir := filepath.Join(tmpDir, "output")
+			shellBody := cleanupRecordStageShellBody("", tc.operation, runID, " --interactive-sudo", outputDir)
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, h.env(env...), shellBody)
+			if got := cleanupRecordExitCode(t, err); got != tc.wantExit {
+				t.Fatalf("exit status is %d, want %d\nstdout=%s\nstderr=%s", got, tc.wantExit, stdout, stderr)
+			}
+			if err := os.Chmod(fakeRemotePath(h.remoteRoot, stagingParent), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			if record["remote_cleanup_completed"] != tc.wantCleanup || record["transient_staging_removed"] != tc.wantTransient {
+				t.Fatalf("remote_cleanup_completed=%v transient_staging_removed=%v, want %v and %v",
+					record["remote_cleanup_completed"], record["transient_staging_removed"], tc.wantCleanup, tc.wantTransient)
+			}
+			if _, statErr := os.Stat(fakeRemotePath(h.remoteRoot, stagingRoot)); (statErr == nil) != tc.wantStaging {
+				t.Fatalf("the staging folder is present %v (stat: %v), want %v", statErr == nil, statErr, tc.wantStaging)
+			}
+			leftLines := cleanupRecordLeftLines(string(stderr))
+			if tc.wantLeftLine {
+				wantLine := cleanupRecordLeftPrefix + stagingRoot + " on ds@m75q-test"
+				if len(leftLines) != 1 || leftLines[0] != wantLine {
+					t.Fatalf("cleanup named %q, want one line %q\nstderr=%s", leftLines, wantLine, stderr)
+				}
+			} else if len(leftLines) != 0 {
+				t.Fatalf("cleanup named a folder left behind: %q\nstderr=%s", leftLines, stderr)
+			}
+			unknownLines := cleanupRecordLines(string(stderr), cleanupRecordUnknownPrefix)
+			if tc.wantUnknown {
+				wantLine := cleanupRecordUnknownPrefix + stagingRoot + " is gone on ds@m75q-test"
+				if len(unknownLines) != 1 || unknownLines[0] != wantLine {
+					t.Fatalf("cleanup said %q, want one line %q\nstderr=%s", unknownLines, wantLine, stderr)
+				}
+			} else if len(unknownLines) != 0 {
+				t.Fatalf("cleanup said it could not tell: %q\nstderr=%s", unknownLines, stderr)
+			}
+			if lines := cleanupRecordLines(string(stderr), cleanupRecordCouldNotRunPrefix); len(lines) != 0 {
+				t.Fatalf("cleanup said it could not run: %q\nstderr=%s", lines, stderr)
+			}
+			if tc.wantStderrOnly && len(stderr) != 0 {
+				t.Fatalf("stderr is %q, want it empty", stderr)
+			}
+			uploadRoot := "/tmp/execution-substrate-es-binary-deployment-upload-" + runID
+			artifactRoot := "/tmp/execution-substrate-es-binary-deployment-artifacts-" + runID
+			for _, gone := range []string{uploadRoot, artifactRoot} {
+				if _, statErr := os.Stat(fakeRemotePath(h.remoteRoot, gone)); !os.IsNotExist(statErr) {
+					t.Fatalf("%s is still on the host: %v", gone, statErr)
+				}
+			}
+		})
+	}
+}
+
+// The interactive batch's answer decides the staging folder's state only
+// when the walk cannot tell, and only the exact answers "gone" and "left"
+// count; absent, empty and cut-off answers differ.
+func TestRemoteAlphaDeployESBinariesCleanupRecordInteractiveAnswerAndWalk(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		parentClosed  bool
+		answer        *string
+		answerSymlink bool
+		answerFolder  bool
+		stagingExists bool
+		wantStatus    int
+		wantLine      string
+	}{
+		{"closed parent and gone answer", true, ptrString("gone"), false, false, false, 0, ""},
+		{"closed parent and left answer", true, ptrString("left"), false, false, true, 3, cleanupRecordLeftPrefix},
+		{"closed parent and no answer", true, nil, false, false, false, 0, ""},
+		{"closed parent and empty answer", true, ptrString(""), false, false, false, 3, cleanupRecordUnknownPrefix},
+		{"closed parent and cut-off answer", true, ptrString("gon"), false, false, false, 3, cleanupRecordUnknownPrefix},
+		{"closed parent and other answer", true, ptrString("GONE"), false, false, false, 3, cleanupRecordUnknownPrefix},
+		{"closed parent and symlink answer", true, ptrString("gone"), true, false, false, 3, cleanupRecordUnknownPrefix},
+		{"closed parent and dangling symlink answer", true, nil, true, false, false, 3, cleanupRecordUnknownPrefix},
+		{"closed parent and folder answer", true, nil, false, true, false, 3, cleanupRecordUnknownPrefix},
+		{"searchable parent ignores a gone answer", false, ptrString("gone"), false, false, true, 3, cleanupRecordLeftPrefix},
+		{"searchable parent ignores a left answer", false, ptrString("left"), false, false, false, 0, ""},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			runID := strings.NewReplacer(" ", "-", "_", "-").Replace("cleanup-answer-direct-" + tc.name)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, filepath.Join(tmpDir, "unused-check.json"), filepath.Join(tmpDir, "unused-summary.json"))
+			stagingParent := remoteAlphaESBinaryDeploymentStageDefaultStagingRoot
+			hostParent := fakeRemotePath(h.remoteRoot, stagingParent)
+			if err := os.MkdirAll(filepath.Dir(hostParent), 0o755); err != nil {
+				t.Fatalf("mkdir staging parent parent: %v", err)
+			}
+			if err := os.Mkdir(hostParent, 0o755); err != nil {
+				t.Fatalf("mkdir staging parent: %v", err)
+			}
+			stagingRoot := stagingParent + "/" + runID
+			if tc.stagingExists {
+				if err := os.Mkdir(fakeRemotePath(h.remoteRoot, stagingRoot), 0o755); err != nil {
+					t.Fatalf("mkdir staging folder: %v", err)
+				}
+			}
+			if tc.parentClosed {
+				if err := os.Chmod(hostParent, 0o000); err != nil {
+					t.Fatalf("close staging parent: %v", err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(hostParent, 0o755) })
+			}
+			uploadRoot := "/tmp/execution-substrate-es-binary-deployment-upload-" + runID
+			artifactRoot := "/tmp/execution-substrate-es-binary-deployment-artifacts-" + runID
+			if err := os.MkdirAll(fakeRemotePath(h.remoteRoot, uploadRoot), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(fakeRemotePath(h.remoteRoot, artifactRoot), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			answerPath := fakeRemotePath(h.remoteRoot, artifactRoot+"/staging-answer")
+			if tc.answerFolder {
+				if err := os.Mkdir(answerPath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.answerSymlink {
+				target := filepath.Join(tmpDir, "missing-answer-target")
+				if tc.answer != nil {
+					target = filepath.Join(tmpDir, "answer-target")
+					if err := os.WriteFile(target, []byte(*tc.answer), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Symlink(target, answerPath); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.answer != nil {
+				if err := os.WriteFile(answerPath, []byte(*tc.answer), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(), fmt.Sprintf(`
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_BIN=ssh
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET=ds@m75q-test
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT=%s
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT=%s
+REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT=%s
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE=interactive
+status=0
+remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots 2>%q || status=$?
+printf 'status=%%s\n' "${status}"
+`, uploadRoot, artifactRoot, stagingRoot, filepath.Join(tmpDir, "stderr")))
+			if err != nil {
+				t.Fatalf("cleanup helper: %v\n%s", err, output)
+			}
+			wantOutput := fmt.Sprintf("status=%d\n", tc.wantStatus)
+			if string(output) != wantOutput {
+				t.Fatalf("cleanup printed %q, want %q", output, wantOutput)
+			}
+			stderr := mustRead(t, filepath.Join(tmpDir, "stderr"))
+			if tc.wantLine == "" {
+				if stderr != "" {
+					t.Fatalf("cleanup said %q, want nothing", stderr)
+				}
+			} else if !strings.Contains(stderr, tc.wantLine+stagingRoot) {
+				t.Fatalf("cleanup did not name %q in %q", stagingRoot, stderr)
+			}
+		})
+	}
+}
+
+// The apply batch takes back the check batch's "gone" answer before it makes
+// the staging folder, so a cut-off apply batch leaves no answer to trust.
+func TestRemoteAlphaDeployESBinariesCleanupRecordInteractiveApplyTakesBackCheckAnswer(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	runID := "cleanup-answer-apply"
+	checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+	applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+	writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(false))
+	writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+	h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+	stagingParent := prepareCleanupRecordClosedStagingParent(t, h)
+	writeCleanupRecordFakeRM(t, h.remoteBin, filepath.Join(tmpDir, "rm.log"))
+	stagingRoot := stagingParent + "/" + runID
+	artifactRoot := "/tmp/execution-substrate-es-binary-deployment-artifacts-" + runID
+	outputDir := filepath.Join(tmpDir, "output")
+	env := h.env(
+		"FAKE_REMOTE_SUDO_OPEN_DIR="+stagingParent,
+		"FAKE_REMOTE_KILL_BATCH_BEFORE_HELPER=--apply",
+	)
+	shellBody := cleanupRecordStageShellBody("", " --apply", runID, " --interactive-sudo", outputDir)
+	stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+	if got := cleanupRecordExitCode(t, err); got != 1 {
+		t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+	}
+	if err := os.Chmod(fakeRemotePath(h.remoteRoot, stagingParent), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+	if record["remote_cleanup_completed"] != false || record["transient_staging_removed"] != false {
+		t.Fatalf("remote_cleanup_completed=%v transient_staging_removed=%v, want false and false",
+			record["remote_cleanup_completed"], record["transient_staging_removed"])
+	}
+	if _, statErr := os.Stat(fakeRemotePath(h.remoteRoot, stagingRoot)); statErr != nil {
+		t.Fatalf("the cut-off apply batch did not leave the staging folder: %v", statErr)
+	}
+	if got := readIfExists(fakeRemotePath(h.remoteRoot, artifactRoot+"/staging-answer")); got != "" {
+		t.Fatalf("the apply batch did not take back the check batch's answer: %q", got)
+	}
+	wantUnknown := cleanupRecordUnknownPrefix + stagingRoot + " is gone on ds@m75q-test"
+	unknown := cleanupRecordLines(string(stderr), cleanupRecordUnknownPrefix)
+	if len(unknown) != 1 || unknown[0] != wantUnknown {
+		t.Fatalf("cleanup said %q, want one line %q\nstderr=%s", unknown, wantUnknown, stderr)
+	}
+	if left := cleanupRecordLeftLines(string(stderr)); len(left) != 0 {
+		t.Fatalf("cleanup named a folder left behind: %q\nstderr=%s", left, stderr)
+	}
+}
+
+// A cut-off batch's trap does not make its artifact folder again after the
+// cleanup removed it, and keeps the batch's exit status.
+func TestRemoteAlphaDeployESBinariesCleanupRecordBatchTrapLeavesNoArtifactAndKeepsStatus(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	runID := "cleanup-trap-recreate"
+	checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+	writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(false))
+	h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, filepath.Join(tmpDir, "missing-summary.json"))
+	artifactRoot := "/tmp/execution-substrate-es-binary-deployment-artifacts-" + runID
+	hostArtifactRoot := fakeRemotePath(h.remoteRoot, artifactRoot)
+	markerPath := filepath.Join(tmpDir, "artifact-marker")
+	statusPath := filepath.Join(tmpDir, "batch-status")
+	override := fmt.Sprintf(`
+remote_alpha_deploy_es_binaries_stage_run_remote_batch_with_tty() {
+  local script=$1
+  shift
+  local status=0
+  remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" "$@" || status=$?
+  printf '%%s\n' "${status}" > %q
+  return "${status}"
+}
+remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots() {
+  if [[ -e %q || -L %q ]]; then
+    printf 'artifact-recreated\n' > %q
+  else
+    printf 'artifact-absent\n' > %q
+  fi
+  return 0
+}
+`, statusPath, hostArtifactRoot, hostArtifactRoot, markerPath, markerPath)
+	outputDir := filepath.Join(tmpDir, "output")
+	shellBody := cleanupRecordStageShellBody(override, " --check-only", runID, " --interactive-sudo", outputDir)
+	env := h.env(
+		"FAKE_REMOTE_WRAPPER_REMOVES_DIR="+artifactRoot,
+		"FAKE_REMOTE_CHECK_ONLY_EXIT=7",
+	)
+	stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+	if got := cleanupRecordExitCode(t, err); got != 1 {
+		t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+	}
+	if got := readIfExists(statusPath); got != "7\n" {
+		t.Fatalf("the batch exit status was %q, want 7", got)
+	}
+	if got := readIfExists(markerPath); got != "artifact-absent\n" {
+		t.Fatalf("the cut-off batch's trap left %q, want the artifact folder absent", got)
+	}
+	if _, statErr := os.Stat(hostArtifactRoot); !os.IsNotExist(statErr) {
+		t.Fatalf("the cut-off batch's trap made the artifact folder again: %v", statErr)
+	}
+}
+
+func ptrString(value string) *string {
+	return &value
 }
 
 func runCleanupRecordRow(t *testing.T, mode string, scenario cleanupRecordScenario, leavesFolder bool) {
