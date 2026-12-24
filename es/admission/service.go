@@ -1326,6 +1326,9 @@ func validatePrepareRequest(req *PrepareRequest) *Error {
 	if strings.TrimSpace(invocation.OutputID) == "" {
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invocation.output_id is required"}
 	}
+	if len(invocation.OutputID) > maxOutputIDBytes {
+		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("invocation.output_id is longer than %d bytes: publish the artifact with a shorter output_id", maxOutputIDBytes)}
+	}
 	return nil
 }
 
@@ -1386,6 +1389,18 @@ const nomadRewrittenText = "must be in Unicode Normalization Form C, use only co
 // Nomad for good.
 const nomadMinimumMemoryMB = 10
 
+// maxProcessStringBytes is the longest single argument, and the longest single
+// environment entry (key, equals sign and value), that Linux starts a program
+// with: 32 pages of 4 KiB less the closing NUL (MAX_ARG_STRLEN). ES would
+// accept, stage and register a run with a longer one, and the run could never
+// start.
+const maxProcessStringBytes = 131071
+
+// maxOutputIDBytes bounds invocation.output_id. Nomad puts job meta in the
+// environment of the run's processes, so without a bound a run whose output ID
+// is longer than Linux takes there would be registered and never start.
+const maxOutputIDBytes = 256
+
 func validateInvocationAgainstManifest(invocation ArtifactInvocation, manifest Manifest) *Error {
 	if manifest.ArtifactDigest != invocation.ArtifactDigest {
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "artifact digest mismatch between request and manifest"}
@@ -1397,6 +1412,9 @@ func validateInvocationAgainstManifest(invocation ArtifactInvocation, manifest M
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invocation.output_id " + nomadEvaluatedText}
 	}
 	for _, arg := range invocation.Argv {
+		if len(arg) > maxProcessStringBytes {
+			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("invocation.argv has an argument longer than %d bytes, which Linux cannot start a program with: put the data in a mount", maxProcessStringBytes)}
+		}
 		if !nomadPassesAsWritten(arg) {
 			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invocation.argv " + nomadEvaluatedText}
 		}
@@ -1420,6 +1438,9 @@ func validateInvocationAgainstManifest(invocation ArtifactInvocation, manifest M
 		}
 		if _, ok := allowedEnv[key]; !ok {
 			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("environment key is not allowed by the runtime interface: %s", key)}
+		}
+		if len(key)+len("=")+len(value) > maxProcessStringBytes {
+			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("environment entry %s is longer than %d bytes, which Linux cannot start a program with: put the value in a mount", key, maxProcessStringBytes)}
 		}
 	}
 	if err := validateRuntimeMounts(invocation.Mounts); err != nil {

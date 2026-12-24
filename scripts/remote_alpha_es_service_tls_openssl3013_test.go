@@ -196,7 +196,7 @@ elif mode=='replay':
 else: raise AssertionError('unknown mode')
 print(json.dumps(checks,sort_keys=True))
 `
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", probe, remoteAlphaESServiceTLSStatusCollectorPath(), target3013FixturePath(), mode)
 	cmd.Dir = executionSubstrateRepoRoot
@@ -221,18 +221,24 @@ print(json.dumps(checks,sort_keys=True))
 }
 
 func TestRemoteAlphaESServiceTLSStatusTarget3013MalformedResponses(t *testing.T) {
+	t.Parallel()
+
 	if got := len(runTarget3013Probe(t, "malformed")); got != 26 {
 		t.Fatalf("malformed roster = %d, want 26", got)
 	}
 }
 
 func TestRemoteAlphaESServiceTLSStatusTarget3013VerifyFailureResponses(t *testing.T) {
+	t.Parallel()
+
 	if got := len(runTarget3013Probe(t, "verify")); got != 185 {
 		t.Fatalf("verify roster = %d, want 185", got)
 	}
 }
 
 func TestRemoteAlphaESServiceTLSStatusTarget3013NativeReplay(t *testing.T) {
+	t.Parallel()
+
 	if got := len(runTarget3013Probe(t, "replay")); got != 17 {
 		t.Fatalf("native replay roster = %d, want 17", got)
 	}
@@ -345,7 +351,7 @@ checks['unknown_still_checks_target']=len(target_calls)==1 and len(all_verify)>=
 checks['prior_generation_replaced']=record['generation']!=prior
 print(json.dumps({'checks':checks,'document':record},sort_keys=True))
 `
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", probe,
 		remoteAlphaESServiceTLSStatusCollectorPath(), target3013FixturePath(), baselinePath, scope, fixtureRoot, work)
@@ -374,8 +380,12 @@ print(json.dumps({'checks':checks,'document':record},sort_keys=True))
 }
 
 func TestRemoteAlphaESServiceTLSStatusTarget3013FailurePublicationSemantics(t *testing.T) {
+	t.Parallel()
+
 	for _, scope := range []string{"artifact-registry", "execution-governance"} {
+		scope := scope
 		t.Run(scope, func(t *testing.T) {
+			t.Parallel()
 			var fixture *remoteAlphaESServiceTLSFixture
 			if scope == "artifact-registry" {
 				fixture = setupRemoteAlphaESServiceTLSFixture(t, false)

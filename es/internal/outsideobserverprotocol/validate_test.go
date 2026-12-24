@@ -1,6 +1,7 @@
 package outsideobserverprotocol
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -15,7 +16,7 @@ const testZeroHash = "0000000000000000000000000000000000000000000000000000000000
 const testOneHash = "1111111111111111111111111111111111111111111111111111111111111111"
 const testNonce = "00000000000000000000000000000000"
 
-func testJSON(t *testing.T, v any) []byte {
+func testJSON(t testing.TB, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v) // Independent standard-library fixture encoder; values are ASCII.
 	if err != nil {
@@ -61,7 +62,7 @@ func testPayload(kind string) map[string]any {
 	panic("unknown test payload")
 }
 
-func testFrame(t *testing.T, kind string) map[string]any {
+func testFrame(t testing.TB, kind string) map[string]any {
 	t.Helper()
 	payload := testJSON(t, testPayload(kind))
 	f := map[string]any{"schema": "EvidenceFrame", "version": 1, "run_id": "stage-a",
@@ -83,7 +84,7 @@ func testAck() map[string]any {
 		"durable_offset": 1, "source_state": "OPEN", "commit_id": testOneHash}
 }
 
-func testHeader(t *testing.T) map[string]any {
+func testHeader(t testing.TB) map[string]any {
 	t.Helper()
 	core := map[string]any{"endpoint_nonce": testNonce, "entry_digest": testOneHash,
 		"epoch": 1, "observer_session_nonce": testNonce,
@@ -102,7 +103,7 @@ func testHeader(t *testing.T) map[string]any {
 	return core
 }
 
-func testJournalFrame(t *testing.T) map[string]any {
+func testJournalFrame(t testing.TB) map[string]any {
 	t.Helper()
 	f := testFrame(t, "SupervisorStarted")
 	raw := testJSON(t, f)
@@ -114,7 +115,7 @@ func testJournalFrame(t *testing.T) map[string]any {
 		"transaction_kind": "EVIDENCE", "transaction_sequence": 1}
 }
 
-func testCommit(t *testing.T) map[string]any {
+func testCommit(t testing.TB) map[string]any {
 	t.Helper()
 	c := map[string]any{"schema": "JournalCommit", "version": 2,
 		"durable_offset_after_commit": 100, "evidence_record_hash": testOneHash,
@@ -190,9 +191,8 @@ func TestEvidenceFrameSeventeenFieldsAndHashPreimage(t *testing.T) {
 		}
 		typed := testFrame(t, "SupervisorStarted")
 		typed[key] = []any{}
-		if _, err := ParseEvidenceFrame(testJSON(t, typed)); err == nil {
-			t.Errorf("wrong JSON kind for %s accepted", key)
-		}
+		_, err := ParseEvidenceFrame(testJSON(t, typed))
+		closeoutExpectField(t, err, key)
 	}
 	f["unknown"] = true
 	if _, err := ParseEvidenceFrame(testJSON(t, f)); err == nil {
@@ -203,16 +203,16 @@ func TestEvidenceFrameSeventeenFieldsAndHashPreimage(t *testing.T) {
 func TestEverySelectedShapeClosedAndTyped(t *testing.T) {
 	shapes := []struct {
 		name   string
-		object func(*testing.T) map[string]any
+		object func(testing.TB) map[string]any
 		parse  func([]byte) error
 		ints   []string
 	}{
-		{"Ack", func(*testing.T) map[string]any { return testAck() }, func(b []byte) error { _, e := ParseAck(b); return e }, []string{"version", "epoch", "sequence", "durable_offset"}},
+		{"Ack", func(testing.TB) map[string]any { return testAck() }, func(b []byte) error { _, e := ParseAck(b); return e }, []string{"version", "epoch", "sequence", "durable_offset"}},
 		{"JournalHeader", testHeader, func(b []byte) error { _, e := ParseJournalHeader(b); return e }, []string{"version", "epoch"}},
 		{"JournalFrame", testJournalFrame, func(b []byte) error { _, e := ParseJournalFrame(b); return e }, []string{"version", "frame_length", "source_sequence", "transaction_sequence"}},
 		{"JournalCommit", testCommit, func(b []byte) error { _, e := ParseJournalCommit(b); return e }, []string{"version", "durable_offset_after_commit", "source_sequence", "transaction_sequence"}},
-		{"ObserverHello", func(*testing.T) map[string]any { return testObserverHello() }, func(b []byte) error { _, e := ParseObserverHello(b); return e }, []string{"version", "epoch"}},
-		{"ReceiverHello", func(*testing.T) map[string]any { return testReceiverHello() }, func(b []byte) error { _, e := ParseReceiverHello(b); return e }, []string{"version"}},
+		{"ObserverHello", func(testing.TB) map[string]any { return testObserverHello() }, func(b []byte) error { _, e := ParseObserverHello(b); return e }, []string{"version", "epoch"}},
+		{"ReceiverHello", func(testing.TB) map[string]any { return testReceiverHello() }, func(b []byte) error { _, e := ParseReceiverHello(b); return e }, []string{"version"}},
 	}
 	for _, s := range shapes {
 		t.Run(s.name, func(t *testing.T) {
@@ -232,9 +232,11 @@ func TestEverySelectedShapeClosedAndTyped(t *testing.T) {
 				}
 				original := obj[key]
 				obj[key] = []any{}
-				if err := s.parse(testJSON(t, obj)); err == nil {
-					t.Errorf("wrong JSON kind for %s accepted", key)
+				wantField := key
+				if key == "requested_limits" || key == "accepted_limits" {
+					wantField = "nested field set"
 				}
+				closeoutExpectField(t, s.parse(testJSON(t, obj)), wantField)
 				obj[key] = original
 			}
 			obj["unknown_field"] = "x"
@@ -276,9 +278,8 @@ func TestFiveEvidencePayloadsAndLocalRefusals(t *testing.T) {
 				typed := testPayload(kind)
 				typed[key] = map[string]any{}
 				setTestFramePayload(t, f, typed)
-				if _, err := ParseEvidenceFrame(testJSON(t, f)); err == nil {
-					t.Errorf("wrong nested JSON kind for %s accepted", key)
-				}
+				_, err := ParseEvidenceFrame(testJSON(t, f))
+				closeoutExpectField(t, err, key)
 			}
 			payload["unknown"] = true
 			setTestFramePayload(t, f, payload)
@@ -319,7 +320,7 @@ func TestFiveEvidencePayloadsAndLocalRefusals(t *testing.T) {
 	}
 }
 
-func setTestFramePayload(t *testing.T, frame map[string]any, payload map[string]any) {
+func setTestFramePayload(t testing.TB, frame map[string]any, payload map[string]any) {
 	t.Helper()
 	raw := testJSON(t, payload)
 	frame["payload"] = base64.RawURLEncoding.EncodeToString(raw)
@@ -403,9 +404,7 @@ func TestJournalLocalSelfConsistencyDoesNotNeedHistory(t *testing.T) {
 	}
 	j = testJournalFrame(t)
 	j["transaction_kind"] = "COMPLETE"
-	if _, err := ParseJournalFrame(testJSON(t, j)); err == nil {
-		t.Error("wrong local kind accepted")
-	}
+	closeoutExpectField(t, closeoutParseShape("JournalFrame", testJSON(t, j)), "transaction_kind")
 	c := testCommit(t)
 	c["commit_id"] = testZeroHash
 	if _, err := ParseJournalCommit(testJSON(t, c)); err == nil {
@@ -413,9 +412,8 @@ func TestJournalLocalSelfConsistencyDoesNotNeedHistory(t *testing.T) {
 	}
 	c = testCommit(t)
 	c["next_source_state"] = "COMPLETE"
-	if _, err := ParseJournalCommit(testJSON(t, c)); err == nil {
-		t.Error("wrong local state accepted")
-	}
+	closeoutRefreshCommitHashes(t, c)
+	closeoutExpectField(t, closeoutParseShape("JournalCommit", testJSON(t, c)), "next_source_state")
 	for _, tc := range []struct {
 		failure bool
 		kind    string
@@ -948,6 +946,7 @@ func TestCloseoutSharedRangeSizeAndBase64Guards(t *testing.T) {
 	}{
 		{"empty", "", 1, 2, true},
 		{"exact-decoded-and-chars", "Zg", 1, 2, true},
+		{"url-alphabet", "-_8", 2, 3, true},
 		{"noncanonical-trailing-bits", "Zh", 1, 2, false},
 		{"padding", "Zg=", 1, 4, false},
 		{"invalid-character", "Zg+", 1, 4, false},
@@ -1316,4 +1315,366 @@ func TestFixedRoleIdentityAndWaitValuesRefuseOthers(t *testing.T) {
 			closeoutExpectField(t, closeoutParsePayload(t, "NamespaceDrained", payload), "waitid_all_result")
 		})
 	}
+}
+
+func setFixture(obj map[string]any, pairs ...any) {
+	for i := 0; i < len(pairs); i += 2 {
+		obj[pairs[i].(string)] = pairs[i+1]
+	}
+}
+
+func normalizeTestValue(value any) any {
+	switch item := value.(type) {
+	case map[string]any:
+		out := map[string]any{}
+		for key, raw := range item {
+			key = strings.ToLower(strings.ReplaceAll(key, "_", ""))
+			if key == "exactframebytesb64url" {
+				key = "exactframebytes"
+			}
+			if key == "exactframebytes" || key == "payload" {
+				if s, ok := raw.(string); ok {
+					if decoded, err := base64.RawURLEncoding.DecodeString(s); err == nil {
+						raw = base64.StdEncoding.EncodeToString(decoded)
+					}
+				}
+			}
+			out[key] = normalizeTestValue(raw)
+		}
+		return out
+	case []any:
+		out := make([]any, len(item))
+		for i, raw := range item {
+			out[i] = normalizeTestValue(raw)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+func assertParsedFixture(t *testing.T, got any, fixture map[string]any, skip ...string) {
+	t.Helper()
+	rawGot, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("parsed value cannot be encoded: %v", err)
+	}
+	rawWant, err := json.Marshal(fixture)
+	if err != nil {
+		t.Fatalf("fixture cannot be encoded: %v", err)
+	}
+	var decoded, want any
+	if err := json.Unmarshal(rawGot, &decoded); err != nil {
+		t.Fatalf("parsed value decode: %v", err)
+	}
+	if err := json.Unmarshal(rawWant, &want); err != nil {
+		t.Fatalf("fixture decode: %v", err)
+	}
+	actual, expected := normalizeTestValue(decoded).(map[string]any), normalizeTestValue(want).(map[string]any)
+	for _, name := range skip {
+		delete(actual, strings.ToLower(name))
+		delete(expected, strings.ToLower(name))
+	}
+	if !reflect.DeepEqual(actual, expected) {
+		t.Fatalf("parsed %T = %+v, want %+v", got, actual, expected)
+	}
+}
+
+func TestParsedShapesCarryEverySelectedField(t *testing.T) {
+	hex64 := func(c byte) string { return strings.Repeat(string(c), 64) }
+	hex32 := func(c byte) string { return strings.Repeat(string(c), 32) }
+	tests := []struct {
+		name    string
+		fixture func(*testing.T) (map[string]any, []string)
+		parse   func([]byte) (any, error)
+	}{
+		{"EvidenceFrame", func(t *testing.T) (map[string]any, []string) {
+			f := testFrame(t, "SupervisorStarted")
+			setFixture(f, "run_id", "run-a", "source_instance_id", "source-b", "qualified_clock_ref", "clock-c", "entry_digest", hex64('a'), "permit_digest", hex64('b'), "previous_record_hash", hex64('c'), "epoch", 3, "sequence", 2, "observed_time", -7)
+			closeoutRefreshRecordHash(t, f)
+			return f, []string{"PayloadValue"}
+		}, func(b []byte) (any, error) { return ParseEvidenceFrame(b) }},
+		{"Ack", func(t *testing.T) (map[string]any, []string) {
+			a := testAck()
+			setFixture(a, "run_id", "run-a", "source_instance_id", "source-b", "source_state", "COMPLETE", "epoch", 4, "sequence", 5, "durable_offset", 9, "record_hash", hex64('a'), "journal_segment_id", hex64('b'), "commit_id", hex64('c'))
+			return a, nil
+		}, func(b []byte) (any, error) { return ParseAck(b) }},
+		{"JournalHeader", func(t *testing.T) (map[string]any, []string) {
+			h := testHeader(t)
+			setFixture(h, "run_id", "run-a", "source_instance_id", "source-b", "epoch", 4, "entry_digest", hex64('a'), "permit_digest", hex64('b'), "permit_consumption_receipt_sha256", hex64('c'), "endpoint_nonce", hex32('1'), "observer_session_nonce", hex32('2'), "receiver_session_nonce", hex32('3'), "journal_nonce", hex32('4'))
+			closeoutRefreshHeaderHashes(t, h)
+			return h, nil
+		}, func(b []byte) (any, error) { return ParseJournalHeader(b) }},
+		{"JournalFrame", func(t *testing.T) (map[string]any, []string) {
+			w := testJournalFrame(t)
+			closeoutSetJournalFrameSequence(t, w, 2)
+			setFixture(w, "journal_identity_sha256", hex64('e'), "session_binding_sha256", hex64('f'))
+			return w, []string{"EmbeddedFrame"}
+		}, func(b []byte) (any, error) { return ParseJournalFrame(b) }},
+		{"JournalCommit", func(t *testing.T) (map[string]any, []string) {
+			c := testCommit(t)
+			setFixture(c, "transaction_kind", "COMPLETE", "next_source_state", "COMPLETE", "durable_offset_after_commit", 12, "source_sequence", 5, "transaction_sequence", 5, "evidence_record_hash", hex64('a'), "frame_record_sha256", hex64('b'), "journal_identity_sha256", hex64('c'), "previous_commit_hash", hex64('d'), "session_binding_sha256", hex64('e'), "transaction_payload_sha256", hex64('f'))
+			closeoutRefreshCommitHashes(t, c)
+			return c, nil
+		}, func(b []byte) (any, error) { return ParseJournalCommit(b) }},
+		{"ObserverHello", func(t *testing.T) (map[string]any, []string) {
+			o := testObserverHello()
+			setFixture(o, "run_id", "run-a", "source_instance_id", "source-b", "epoch", 4, "entry_digest", hex64('a'), "permit_digest", hex64('b'), "permit_nonce", hex32('1'), "observer_session_nonce", hex32('2'), "endpoint_nonce", hex32('3'))
+			return o, nil
+		}, func(b []byte) (any, error) { return ParseObserverHello(b) }},
+		{"ReceiverHello", func(t *testing.T) (map[string]any, []string) {
+			r := testReceiverHello()
+			setFixture(r, "run_id", "run-a", "entry_digest", hex64('a'), "receiver_session_nonce", hex32('4'), "endpoint_nonce", hex32('5'))
+			return r, nil
+		}, func(b []byte) (any, error) { return ParseReceiverHello(b) }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture, skip := tc.fixture(t)
+			got, err := tc.parse(testJSON(t, fixture))
+			if err != nil {
+				t.Fatalf("valid fixture refused: %v", err)
+			}
+			assertParsedFixture(t, got, fixture, skip...)
+		})
+	}
+}
+
+func TestParsedPayloadsCarryEverySelectedField(t *testing.T) {
+	hex64 := func(c byte) string { return strings.Repeat(string(c), 64) }
+	tests := []struct {
+		name, kind, branch, result string
+		failure                    bool
+	}{
+		{"SupervisorStarted", "SupervisorStarted", "", "", false},
+		{"SupervisorExitObserved/exited", "SupervisorExitObserved", "exited", "", false},
+		{"SupervisorExitObserved/signaled", "SupervisorExitObserved", "signaled", "", false},
+		{"SupervisorReaped", "SupervisorReaped", "", "", false},
+		{"NamespaceDrained", "NamespaceDrained", "", "", false},
+		{"SourceComplete/success", "SourceComplete", "", "success", false},
+		{"SourceComplete/supervisor_failure", "SourceComplete", "", "supervisor_failure", false},
+		{"SourceComplete/observer_failure", "SourceComplete", "", "observer_failure", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := testPayload(tc.kind)
+			switch tc.kind {
+			case "SupervisorStarted":
+				setFixture(payload, "executable_sha256", hex64('a'), "execution_authority_digest", hex64('b'))
+			case "SupervisorExitObserved":
+				if tc.branch == "signaled" {
+					setFixture(payload, "wait_code_kind", "signaled", "exit_code", nil, "signal", 9, "core_dumped", true)
+				}
+			case "NamespaceDrained":
+				setFixture(payload, "term_signal_count", 3, "kill_signal_count", 5, "reaped_descendant_count", 7)
+			case "SourceComplete":
+				setFixture(payload, "result_kind", tc.result, "evidence_failure", tc.failure, "terminal_reason", "observed")
+			}
+			got, err := parseEvidencePayload(tc.kind, testJSON(t, payload))
+			if err != nil {
+				t.Fatalf("valid payload refused: %v", err)
+			}
+			assertParsedFixture(t, got, payload, "Schema")
+		})
+	}
+}
+
+func TestASCIIIDAndHexFieldRules(t *testing.T) {
+	for _, tc := range []struct {
+		value    string
+		accepted bool
+	}{{"", false}, {strings.Repeat("a", 128), true}, {strings.Repeat("a", 129), false}} {
+		_, err := asciiIDField(map[string]any{"id": tc.value}, "id")
+		if tc.accepted && err != nil {
+			t.Fatalf("valid id length %d refused: %v", len(tc.value), err)
+		}
+		if !tc.accepted {
+			closeoutExpectField(t, err, "id")
+		}
+	}
+	for b := 0; b < 256; b++ {
+		ch := string([]byte{byte(b)})
+		first := (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+		if got := validASCIIID(ch); got != first {
+			t.Fatalf("validASCIIID(first %q) = %t, want %t", ch, got, first)
+		}
+		rest := first || ch == "." || ch == "_" || ch == "-"
+		if got := validASCIIID("a" + ch); got != rest {
+			t.Fatalf("validASCIIID(rest %q) = %t, want %t", ch, got, rest)
+		}
+	}
+	for _, tc := range []struct {
+		value    string
+		accepted bool
+	}{{strings.Repeat("a", 31), false}, {strings.Repeat("a", 32), true}, {strings.Repeat("a", 33), false}} {
+		_, err := hexField(map[string]any{"h": tc.value}, "h", 32)
+		if tc.accepted && err != nil {
+			t.Fatalf("valid hex length %d refused: %v", len(tc.value), err)
+		}
+		if !tc.accepted {
+			closeoutExpectField(t, err, "h")
+		}
+	}
+	for b := 0; b < 256; b++ {
+		ch := string([]byte{byte(b)})
+		_, err := hexField(map[string]any{"h": ch}, "h", 1)
+		if want := (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f'); want {
+			if err != nil {
+				t.Fatalf("valid hex character %q refused: %v", ch, err)
+			}
+		} else {
+			closeoutExpectField(t, err, "h")
+		}
+	}
+}
+
+func TestJournalFrameRefusesRefusedEmbeddedFrame(t *testing.T) {
+	frame := testFrame(t, "SupervisorStarted")
+	frame["record_hash"] = testZeroHash
+	raw := testJSON(t, frame)
+	wrapper := testJournalFrame(t)
+	wrapper["evidence_record_hash"] = frame["record_hash"]
+	wrapper["exact_frame_bytes_b64url"] = base64.RawURLEncoding.EncodeToString(raw)
+	wrapper["frame_length"] = len(raw)
+	wrapper["frame_sha256"] = testDomain("R6J-JOURNAL-FRAME/v2", raw)
+	closeoutExpectField(t, closeoutParseShape("JournalFrame", testJSON(t, wrapper)), "record_hash")
+}
+
+func TestJournalFrameWrapsEveryPayloadType(t *testing.T) {
+	for _, kind := range []string{"SupervisorStarted", "SupervisorExitObserved", "SupervisorReaped", "NamespaceDrained", "SourceComplete"} {
+		frame := testFrame(t, kind)
+		raw := testJSON(t, frame)
+		wrapper := testJournalFrame(t)
+		wrapper["evidence_record_hash"] = frame["record_hash"]
+		wrapper["exact_frame_bytes_b64url"] = base64.RawURLEncoding.EncodeToString(raw)
+		wrapper["frame_length"] = len(raw)
+		wrapper["frame_sha256"] = testDomain("R6J-JOURNAL-FRAME/v2", raw)
+		wrapper["payload_type"] = kind
+		if kind == "SourceComplete" {
+			wrapper["transaction_kind"] = "COMPLETE"
+		}
+		if _, err := ParseJournalFrame(testJSON(t, wrapper)); err != nil {
+			t.Fatalf("valid JournalFrame around %s refused: %v", kind, err)
+		}
+	}
+}
+
+func TestSelectedJournalEnums(t *testing.T) {
+	a := testAck()
+	a["source_state"] = "ABORTED"
+	if got, err := ParseAck(testJSON(t, a)); err != nil || got.SourceState != "ABORTED" {
+		t.Fatalf("Ack ABORTED source_state: got %q, %v", got.SourceState, err)
+	}
+	c := testCommit(t)
+	setFixture(c, "transaction_kind", "ABORT", "next_source_state", "ABORTED")
+	closeoutRefreshCommitHashes(t, c)
+	if got, err := ParseJournalCommit(testJSON(t, c)); err != nil || got.TransactionKind != "ABORT" || got.NextSourceState != "ABORTED" {
+		t.Fatalf("JournalCommit ABORT/ABORTED: got %s/%s, %v", got.TransactionKind, got.NextSourceState, err)
+	}
+}
+func TestSelectedJournalPayloadAndBase64Rules(t *testing.T) {
+	t.Run("JournalFrame sequence pair", func(t *testing.T) {
+		wrapper := testJournalFrame(t)
+		setFixture(wrapper, "source_sequence", 1, "transaction_sequence", 2)
+		closeoutExpectField(t, closeoutParseShape("JournalFrame", testJSON(t, wrapper)), "journal frame sequences")
+	})
+	t.Run("JournalFrame zero length", func(t *testing.T) {
+		wrapper := testJournalFrame(t)
+		setFixture(wrapper, "exact_frame_bytes_b64url", "", "frame_length", 0, "frame_sha256", testDomain("R6J-JOURNAL-FRAME/v2", nil))
+		closeoutExpectField(t, closeoutParseShape("JournalFrame", testJSON(t, wrapper)), "frame_length")
+	})
+	t.Run("JournalCommit sequence pair", func(t *testing.T) {
+		commit := testCommit(t)
+		setFixture(commit, "source_sequence", 1, "transaction_sequence", 2)
+		closeoutRefreshCommitHashes(t, commit)
+		closeoutExpectField(t, closeoutParseShape("JournalCommit", testJSON(t, commit)), "journal commit sequences")
+	})
+	t.Run("NamespaceDrained remaining pids", func(t *testing.T) {
+		payload := closeoutPayloadFixture("NamespaceDrained", "")
+		payload["remaining_pids"] = nil
+		closeoutExpectField(t, closeoutParsePayload(t, "NamespaceDrained", payload), "remaining_pids")
+	})
+	t.Run("SourceComplete terminal reason", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, value string
+			accepted    bool
+		}{
+			{"empty", "", false}, {"one", "a", true}, {"max", strings.Repeat("a", 256), true}, {"over", strings.Repeat("a", 257), false},
+			{"control", "\x01", false}, {"del", "\x7f", false}, {"space", " ", true}, {"tilde", "~", true},
+		} {
+			payload := testPayload("SourceComplete")
+			payload["terminal_reason"] = tc.value
+			err := closeoutParsePayload(t, "SourceComplete", payload)
+			if tc.accepted && err != nil {
+				t.Fatalf("%s: valid reason refused: %v", tc.name, err)
+			}
+			if !tc.accepted {
+				closeoutExpectField(t, err, "terminal_reason")
+			}
+		}
+		started := testPayload("SupervisorStarted")
+		started["proc_start_token"] = "\x7f"
+		if err := closeoutParsePayload(t, "SupervisorStarted", started); err != nil {
+			t.Fatalf("Started ASCII DEL token refused: %v", err)
+		}
+	})
+	t.Run("base64 character limits", func(t *testing.T) {
+		for _, tc := range []struct{ maxBytes, want int }{
+			{1, 2}, {2, 3}, {3, 4}, {2_097_152, 2_796_203}, {2_162_688, 2_883_584},
+		} {
+			if got := b64Chars(tc.maxBytes); got != tc.want {
+				t.Fatalf("b64Chars(%d) = %d, want %d", tc.maxBytes, got, tc.want)
+			}
+		}
+	})
+}
+
+func TestSelectedDocumentByteLimits(t *testing.T) {
+	pad := func(t *testing.T, fixture map[string]any, field string, length int) []byte {
+		t.Helper()
+		fixture[field] = ""
+		n := length - len(testJSON(t, fixture))
+		if n < 0 {
+			t.Fatalf("fixture with empty %s is longer than %d bytes", field, length)
+		}
+		fixture[field] = strings.Repeat("a", n)
+		if raw := testJSON(t, fixture); len(raw) != length {
+			t.Fatalf("padded fixture has %d bytes, want %d", len(raw), length)
+		}
+		return testJSON(t, fixture)
+	}
+	for _, tc := range []struct {
+		shape, field string
+		limit        int
+		fixture      func(*testing.T) map[string]any
+	}{
+		{"Ack", "run_id", 16_384, func(*testing.T) map[string]any { return testAck() }},
+		{"ObserverHello", "run_id", 65_536, func(t *testing.T) map[string]any { return testObserverHello() }},
+		{"ReceiverHello", "run_id", 65_536, func(t *testing.T) map[string]any { return testReceiverHello() }},
+		{"JournalFrame", "exact_frame_bytes_b64url", 2_884_158, func(t *testing.T) map[string]any { return testJournalFrame(t) }},
+	} {
+		t.Run(tc.shape, func(t *testing.T) {
+			at := pad(t, tc.fixture(t), tc.field, tc.limit)
+			closeoutExpectField(t, closeoutParseShape(tc.shape, at), tc.field)
+			over := pad(t, tc.fixture(t), tc.field, tc.limit+1)
+			closeoutExpectField(t, closeoutParseShape(tc.shape, over), "byte bound")
+		})
+	}
+	t.Run("EvidenceFrame raw bytes", func(t *testing.T) {
+		at := bytes.Repeat([]byte("x"), 2_162_688)
+		if err := closeoutParseShape("EvidenceFrame", at); err == nil || !strings.HasPrefix(err.Error(), "CANONICAL_JSON::") {
+			t.Fatalf("EvidenceFrame at 2162688 bytes returned %v, want canonical malformed after its byte bound", err)
+		}
+		closeoutExpectField(t, closeoutParseShape("EvidenceFrame", bytes.Repeat([]byte("x"), 2_162_689)), "byte bound")
+	})
+	t.Run("selected payload and base64 bounds", func(t *testing.T) {
+		if _, err := intField(map[string]any{"payload_length": canonicalInteger("2097152")}, "payload_length", 0, maxEvidencePayloadBytes); err != nil {
+			t.Fatalf("payload length at 2097152 refused: %v", err)
+		}
+		_, err := intField(map[string]any{"payload_length": canonicalInteger("2097153")}, "payload_length", 0, maxEvidencePayloadBytes)
+		closeoutExpectField(t, err, "payload_length")
+		if _, err := base64Field(map[string]any{"f": strings.Repeat("A", 2_883_584)}, "f", 2_162_688, maxJournalFrameBase64Chars); err != nil {
+			t.Fatalf("base64 text at 2883584 characters refused: %v", err)
+		}
+	})
 }
