@@ -1196,6 +1196,12 @@ Operator helper ownership in the current slice:
   - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)
 - `summary.json` of `scripts/60_execute_loop.sh` can also hold `output write failure`,
   which means that only the script's own output could not be written; it is no category of a service.
+- after ES accepts a submit, each failure report of `scripts/60_execute_loop.sh` starts its
+  stderr `next:` line and `summary.json` `next_step` with the accepted-run follow-up sentence,
+  or the ended-run sentence once the run has ended, and puts the category's repair advice
+  after it without a retry instruction; `scripts/40_submit.sh` ends an accepted submit with
+  the run ID and the follow-up sentence on stdout or stderr, and refuses a `SUBMIT_RESPONSE`
+  folder with the same `submit: could not save the response to ...` message as its normal path
 - the compact troubleshooting matrix for those categories lives in `.runbooks/system/Governed Execution ES System Bring-Up.md`; later helpers point operators there for the matching logs, readiness checks, staging-inspection guidance, and next action
 - `scripts/50_lifecycle.sh` now observes execution strictly through public ES lifecycle endpoints rather than through Nomad job/eval IDs.
 

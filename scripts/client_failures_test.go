@@ -1345,11 +1345,15 @@ func installWaitingMktemp(t *testing.T, ws clientStubWorkspace) {
 		"        trap 'trap - HUP; kill -HUP 0; exit 129' HUP\n" +
 		"        printf '%s\\n' \"${out}\" > \"${STUB_MKTEMP_WAIT_MARKER}\"\n" +
 		"        if [ -n \"${STUB_MKTEMP_RELEASE:-}\" ]; then\n" +
-		"          while [ ! -e \"${STUB_MKTEMP_RELEASE}\" ]; do sleep 0.05; done\n" +
+		"          i=0\n" +
+		"          while [ ! -e \"${STUB_MKTEMP_RELEASE}\" ] && [ \"${i}\" -lt 1000 ]; do sleep 0.05; i=$((i + 1)); done\n" +
 		"          printf '%s\\n' \"${out}\"\n" +
 		"          exit 0\n" +
 		"        fi\n" +
-		"        while :; do sleep 1; done\n" +
+		"        i=0\n" +
+		"        while [ \"${i}\" -lt 50 ]; do sleep 1; i=$((i + 1)); done\n" +
+		"        printf '%s\\n' \"${out}\"\n" +
+		"        exit 0\n" +
 		"      fi\n" +
 		"      ;;\n" +
 		"  esac\n" +
@@ -1373,7 +1377,8 @@ func installWaitingRm(t *testing.T, ws clientStubWorkspace) {
 	script := "#!/bin/sh\n" +
 		"if [ -n \"${STUB_RM_ARMED:-}\" ] && [ -e \"${STUB_RM_ARMED}\" ] && [ -n \"${STUB_RM_WAIT_MARKER:-}\" ] && [ ! -e \"${STUB_RM_WAIT_MARKER}\" ]; then\n" +
 		"  : > \"${STUB_RM_WAIT_MARKER}\"\n" +
-		"  while [ -n \"${STUB_RM_RELEASE:-}\" ] && [ ! -e \"${STUB_RM_RELEASE}\" ]; do sleep 0.05; done\n" +
+		"  i=0\n" +
+		"  while [ -n \"${STUB_RM_RELEASE:-}\" ] && [ ! -e \"${STUB_RM_RELEASE}\" ] && [ \"${i}\" -lt 1000 ]; do sleep 0.05; i=$((i + 1)); done\n" +
 		"fi\n" +
 		"exec \"" + real + "\" \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(ws.bin, "rm"), []byte(script), 0o700); err != nil {
@@ -2219,7 +2224,8 @@ func pauseBeforeScriptCommand(t *testing.T, ws clientStubWorkspace, prefix strin
 pause_before_command() {
   if [[ "$1" == "${STUB_PAUSE_BEFORE}"* && ! -e %[1]q ]]; then
     : > %[1]q
-    while [ ! -e %[2]q ]; do sleep 0.05; done
+    local start=$SECONDS
+    while [ ! -e %[2]q ] && [ $((SECONDS - start)) -lt 50 ]; do sleep 0.05; done
   fi
   return 0
 }
@@ -3207,5 +3213,63 @@ func TestBringUpRunbookPutsTheMayHaveStartedAdviceBeforeTheMatrix(t *testing.T) 
 	const wantRow = "and ES submit config before retrying. If the helper says that ES may have started the run, do not submit again yet: the two paragraphs above this table say what to do first."
 	if row := bringupMatrixRow(t, substrateCategory); !strings.Contains(row, wantRow) {
 		t.Errorf("Bring-Up matrix row %q lacks %q", substrateCategory, wantRow)
+	}
+}
+
+func TestClientSubshellPrepareTrapsSignalsInASubshell(t *testing.T) {
+	script := `source "$1"
+value="$(client_subshell_prepare; trap -p HUP TERM INT)"
+printf '%s\n' "${value}"
+`
+	cmd := exec.Command("bash", "-c", script, "client-subshell-test", repoPath("scripts/internal/client_failures.sh"))
+	cmd.Dir = executionSubstrateRepoRoot
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("subshell guard: %v\n%s", err, output)
+	}
+	for _, want := range []string{
+		"trap -- 'exit 129' SIGHUP",
+		"trap -- 'exit 143' SIGTERM",
+		"trap -- 'exit 130' SIGINT",
+	} {
+		if !strings.Contains(string(output), want) {
+			t.Errorf("subshell traps lack %q:\n%s", want, output)
+		}
+	}
+}
+
+func TestClientScriptsGuardEveryCommandSubstitution(t *testing.T) {
+	for _, rel := range []string{
+		"scripts/40_submit.sh",
+		"scripts/60_execute_loop.sh",
+		"scripts/internal/client_failures.sh",
+	} {
+		body, err := os.ReadFile(repoPath(rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rel != "scripts/internal/client_failures.sh" &&
+			!strings.Contains(string(body), `[[ "${BASH_SUBSHELL:-0}" != "0" ]]`) {
+			t.Errorf("%s lacks the exit-handler subshell guard", rel)
+		}
+		for number, line := range strings.Split(string(body), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "#") {
+				continue
+			}
+			if strings.HasPrefix(strings.TrimSpace(line), `SCRIPT_DIR="$(cd `) {
+				continue
+			}
+			for index := 0; index < len(line); index++ {
+				if !strings.HasPrefix(line[index:], "$(") {
+					continue
+				}
+				rest := line[index+2:]
+				if strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "client_subshell_prepare") {
+					continue
+				}
+				t.Errorf("%s:%d has an unguarded command substitution: %s", rel, number+1, line)
+				break
+			}
+		}
 	}
 }

@@ -177,6 +177,9 @@ type submitSignalCase struct {
 	cutShort bool
 	// What the file at SUBMIT_RESPONSE must hold afterwards, when it is given.
 	saved string
+	// When it is not empty, the signal came after ES accepted the submit, so
+	// the output must carry this accepted-run follow-up instead of a report.
+	acceptedRunID string
 }
 
 func (tc submitSignalCase) run(t *testing.T, ws clientStubWorkspace, script string, args []string, extra map[string]string) clientScriptRun {
@@ -314,11 +317,11 @@ func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 		{name: "accepted_without_run_id", curl: curlAnswers("202", `{}`), before: "client_print_failure_report ", signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
 		{name: "accepted_without_run_id_reported", curl: curlAnswers("202", `{}`), command: "python3", nth: 2, signal: syscall.SIGTERM, want: missingRunIDReport()},
 		{
-			name:   "accepted_not_said_yet",
-			curl:   curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`),
-			before: `write_stdout_line "submit: accepted"`,
-			signal: syscall.SIGTERM,
-			want:   unhandledAnswerReport("202"),
+			name:          "accepted_not_said_yet",
+			curl:          curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`),
+			before:        `write_stdout_line "submit: accepted"`,
+			signal:        syscall.SIGTERM,
+			acceptedRunID: "run-0123456789abcdef",
 		},
 	} {
 		tc := tc
@@ -331,7 +334,17 @@ func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 				"SUBMIT_JSON":     writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
 				"SUBMIT_RESPONSE": responsePath,
 			})
-			wantSubmitReport(t, run, tc.want, tc.cutShort)
+			if tc.acceptedRunID != "" {
+				if submitReportStart.MatchString(run.output) {
+					t.Errorf("accepted signal printed a failure report:\n%s", run.output)
+				}
+				wantLine := "submit: " + acceptedRunOutcomeNextStep(tc.acceptedRunID)
+				if !strings.Contains(run.output, wantLine+"\n") {
+					t.Errorf("output lacks accepted follow-up %q:\n%s", wantLine, run.output)
+				}
+			} else {
+				wantSubmitReport(t, run, tc.want, tc.cutShort)
+			}
 			if tc.saved != "" {
 				saved, err := os.ReadFile(responsePath)
 				if err != nil || strings.TrimSpace(string(saved)) != tc.saved {
@@ -356,4 +369,729 @@ func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 		}
 		wantNoLeftoverTempFiles(t, ws.dir)
 	})
+}
+
+type signaledScriptRun struct {
+	output   string
+	exitCode int
+	signaled bool
+	signal   syscall.Signal
+	calls    []stubCurlCall
+	workdirs []string
+}
+
+// waitPausedSignalProcess waits until path holds the paused stand-in's
+// marker, sends sig to the script alone or to its whole process group,
+// releases the stand-in, and returns what the script ended with.
+func waitPausedSignalProcess(
+	t *testing.T,
+	ws clientStubWorkspace,
+	cmd *exec.Cmd,
+	pgid int,
+	outputPath string,
+	done <-chan error,
+	marker string,
+	what string,
+	sig syscall.Signal,
+	group bool,
+	release func() error,
+	extra map[string]string,
+) signaledScriptRun {
+	t.Helper()
+	const limit = 60 * time.Second
+	deadline := time.Now().Add(limit)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			t.Fatalf("script ended before %s: %v", what, err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			<-done
+			t.Fatalf("script did not reach %s within %s", what, limit)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var signalErr error
+	if group {
+		signalErr = syscall.Kill(-pgid, sig)
+	} else {
+		signalErr = syscall.Kill(cmd.Process.Pid, sig)
+	}
+	if signalErr != nil {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("send %s to the script: %v", sig, signalErr)
+	}
+	if err := release(); err != nil {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatal(err)
+	}
+	var waitErr error
+	timer := time.NewTimer(limit)
+	select {
+	case waitErr = <-done:
+		timer.Stop()
+	case <-timer.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("script did not end within %s after %s", limit, sig)
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	output, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := signaledScriptRun{output: string(output), calls: readStubCurlCalls(t, ws.log)}
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(waitErr, &exitErr) {
+			t.Fatalf("script after %s: %v", sig, waitErr)
+		}
+		status, ok := exitErr.Sys().(syscall.WaitStatus)
+		if !ok {
+			t.Fatalf("script after %s: wait status %T", sig, exitErr.Sys())
+		}
+		run.exitCode = exitErr.ExitCode()
+		run.signaled = status.Signaled()
+		run.signal = status.Signal()
+	}
+	if base, ok := extra["WORKDIR_BASE"]; ok {
+		entries, err := os.ReadDir(base)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			run.workdirs = append(run.workdirs, filepath.Join(base, entry.Name()))
+		}
+	}
+	return run
+}
+
+const pauseBeforeCommandHook = `set -T
+exec 9<&3
+exec 3<&-
+pause_before_command() {
+  if [[ "$1" == "${STUB_PAUSE_BEFORE}"* && ! -e "${STUB_PAUSE_MARKER}" ]]; then
+    local seen=0
+    if [[ -f "${STUB_PAUSE_COUNT}" ]]; then
+      IFS= read -r seen < "${STUB_PAUSE_COUNT}"
+    fi
+    seen=$(( seen + 1 ))
+    printf '%s\n' "${seen}" > "${STUB_PAUSE_COUNT}"
+    local skip=${STUB_PAUSE_SKIP:-0}
+    if (( seen <= skip )); then
+      return 0
+    fi
+    : > "${STUB_PAUSE_MARKER}"
+    local deadline=$(( SECONDS + 50 ))
+    while [[ ! -e "${STUB_PAUSE_RELEASE}" ]] && (( SECONDS < deadline )); do
+      read -t 1 -u 9 || true
+    done
+  fi
+  return 0
+}
+trap 'pause_before_command "${BASH_COMMAND}"' DEBUG
+`
+
+func (ws clientStubWorkspace) runSignalAtScriptCommand(
+	t *testing.T,
+	script string,
+	args []string,
+	extra map[string]string,
+	prefix string,
+	skip int,
+	sig syscall.Signal,
+	group bool,
+) signaledScriptRun {
+	t.Helper()
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hook := filepath.Join(ws.dir, "pause-before-command.sh")
+	if err := os.WriteFile(hook, []byte(pauseBeforeCommandHook), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(ws.dir, "pause-marker")
+	releasePath := filepath.Join(ws.dir, "pause-release")
+	countPath := filepath.Join(ws.dir, "pause-count")
+	outputPath := filepath.Join(ws.dir, "helper-output.txt")
+	readEnd, writeEnd, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	envExtra := map[string]string{}
+	for name, value := range extra {
+		envExtra[name] = value
+	}
+	envExtra["BASH_ENV"] = hook
+	envExtra["STUB_PAUSE_BEFORE"] = prefix
+	envExtra["STUB_PAUSE_SKIP"] = fmt.Sprintf("%d", skip)
+	envExtra["STUB_PAUSE_MARKER"] = marker
+	envExtra["STUB_PAUSE_RELEASE"] = releasePath
+	envExtra["STUB_PAUSE_COUNT"] = countPath
+	outputFile, err := os.Create(outputPath)
+	if err != nil {
+		readEnd.Close()
+		writeEnd.Close()
+		t.Fatal(err)
+	}
+	defer outputFile.Close()
+	cmd := exec.Command("bash", append([]string{repoPath(script)}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(envExtra)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = outputFile
+	cmd.Stderr = outputFile
+	cmd.ExtraFiles = []*os.File{readEnd}
+	if err := cmd.Start(); err != nil {
+		readEnd.Close()
+		writeEnd.Close()
+		t.Fatal(err)
+	}
+	readEnd.Close()
+	defer func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = writeEnd.Close()
+	}()
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+	release := func() error {
+		if err := os.WriteFile(releasePath, []byte("release\n"), 0o600); err != nil {
+			return err
+		}
+		return writeEnd.Close()
+	}
+	return waitPausedSignalProcess(
+		t,
+		ws,
+		cmd,
+		cmd.Process.Pid,
+		outputPath,
+		done,
+		marker,
+		"the paused command "+prefix,
+		sig,
+		group,
+		release,
+		extra,
+	)
+}
+
+const waitingPythonProgram = `#!%s
+import os
+import signal
+import sys
+import time
+
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+match = os.environ.get("STUB_PYTHON_WAIT_MATCH", "")
+if match and any(match in arg for arg in sys.argv[1:]):
+    with open(os.environ["STUB_PYTHON_WAIT_MARKER"], "w", encoding="utf-8") as handle:
+        handle.write("waiting\n")
+    release = os.environ["STUB_PYTHON_WAIT_RELEASE"]
+    start = time.monotonic()
+    while not os.path.exists(release) and time.monotonic() - start < 50:
+        time.sleep(0.02)
+os.execv(sys.executable, [sys.executable] + sys.argv[1:])
+`
+
+func installWaitingPython(t *testing.T, ws clientStubWorkspace, match string) (string, string) {
+	t.Helper()
+	realPython, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	program := fmt.Sprintf(waitingPythonProgram, realPython)
+	if err := os.WriteFile(filepath.Join(ws.bin, "python3"), []byte(program), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(ws.dir, "python-helper-marker")
+	release := filepath.Join(ws.dir, "python-helper-release")
+	return marker, release
+}
+
+func (ws clientStubWorkspace) runSignalAtPythonHelper(
+	t *testing.T,
+	script string,
+	args []string,
+	extra map[string]string,
+	match string,
+	sig syscall.Signal,
+	group bool,
+) signaledScriptRun {
+	t.Helper()
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker, releasePath := installWaitingPython(t, ws, match)
+	outputPath := filepath.Join(ws.dir, "helper-output.txt")
+	envExtra := map[string]string{}
+	for name, value := range extra {
+		envExtra[name] = value
+	}
+	envExtra["STUB_PYTHON_WAIT_MATCH"] = match
+	envExtra["STUB_PYTHON_WAIT_MARKER"] = marker
+	envExtra["STUB_PYTHON_WAIT_RELEASE"] = releasePath
+	outputFile, err := os.Create(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outputFile.Close()
+	cmd := exec.Command("bash", append([]string{repoPath(script)}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(envExtra)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = outputFile
+	cmd.Stderr = outputFile
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}()
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+	release := func() error {
+		return os.WriteFile(releasePath, []byte("release\n"), 0o600)
+	}
+	return waitPausedSignalProcess(
+		t,
+		ws,
+		cmd,
+		cmd.Process.Pid,
+		outputPath,
+		done,
+		marker,
+		"the waiting python helper for "+match,
+		sig,
+		group,
+		release,
+		extra,
+	)
+}
+
+func TestSubmitSignalAfterAcceptedAlwaysEndsWithRunIDAndFollowUp(t *testing.T) {
+	const runID = "run-0123456789abcdef"
+	prefixes := []struct {
+		name   string
+		prefix string
+		skip   int
+	}{
+		{"signal_trap", "trap 'trap - INT", 1},
+		{"accepted_run_id", `ACCEPTED_RUN_ID="${run_id}"`, 0},
+		{"submit_in_flight_false", `SUBMIT_IN_FLIGHT="false"`, 1},
+		{"accepted_line", `write_stdout_line "submit: accepted"`, 0},
+		{"payload", `write_stdout_payload "${tmp_response}"`, 0},
+		{"blank_line", `write_stdout_line ""`, 0},
+		{"run_id_line", `write_stdout_line "RUN_ID=${run_id}"`, 0},
+		{"status_read", `submit_response_status=`, 0},
+		{"status_line", `write_stdout_line "STATUS=${submit_response_status}"`, 0},
+		{"note_line", `write_stdout_line "note: submit acceptance`, 0},
+		{"save_check", `[[ "${submit_response_save_failed}" == "true" ]]`, 0},
+		{"accepted_complete", `ACCEPTED_COMPLETE="true"`, 0},
+	}
+	for _, prefix := range prefixes {
+		prefix := prefix
+		for _, signal := range []struct {
+			name string
+			sig  syscall.Signal
+		}{
+			{"SIGINT", syscall.SIGINT},
+			{"SIGTERM", syscall.SIGTERM},
+			{"SIGHUP", syscall.SIGHUP},
+		} {
+			signal := signal
+			for _, mode := range []struct {
+				name  string
+				group bool
+			}{
+				{"script_alone", false},
+				{"process_group", true},
+			} {
+				mode := mode
+				t.Run(prefix.name+"_"+signal.name+"_"+mode.name, func(t *testing.T) {
+					t.Parallel()
+					ws := newClientStubWorkspace(t)
+					isolateMktemp(t, ws)
+					run := ws.runSignalAtScriptCommand(
+						t,
+						"scripts/40_submit.sh",
+						nil,
+						map[string]string{
+							"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+						},
+						prefix.prefix,
+						prefix.skip,
+						signal.sig,
+						mode.group,
+					)
+					if !run.signaled || run.signal != signal.sig {
+						t.Fatalf("script did not end by %s: exit code %d signal %v\n%s",
+							signal.sig, run.exitCode, run.signal, run.output)
+					}
+					wantLine := "submit: " + acceptedRunOutcomeNextStep(runID)
+					if got := strings.Count(run.output, wantLine+"\n"); got != 1 {
+						t.Errorf("output holds the accepted follow-up %d times, want 1:\n%s", got, run.output)
+					}
+					if !strings.Contains(run.output, "RUN_ID="+runID) {
+						t.Errorf("output lacks RUN_ID=%s:\n%s", runID, run.output)
+					}
+					for _, wrong := range []string{"submit: failed", "may have started this run", "Do not submit again yet"} {
+						if strings.Contains(run.output, wrong) {
+							t.Errorf("accepted signal output contains %q:\n%s", wrong, run.output)
+						}
+					}
+					wantNoLeftoverTempFiles(t, ws.dir)
+				})
+			}
+		}
+	}
+}
+
+func TestSubmitSignalWithResponseFolderReportsSaveFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path func(t *testing.T, ws clientStubWorkspace) string
+	}{
+		{
+			name: "existing directory",
+			path: func(t *testing.T, ws clientStubWorkspace) string {
+				path := filepath.Join(ws.dir, "response-directory")
+				if err := os.Mkdir(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return path
+			},
+		},
+		{
+			name: "missing parent folder",
+			path: func(t *testing.T, ws clientStubWorkspace) string {
+				return filepath.Join(ws.dir, "missing-folder", "submit-response.json")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			isolateMktemp(t, ws)
+			responsePath := tc.path(t, ws)
+			run := ws.runUntilRequestAndInterrupt(
+				t,
+				"bash",
+				"scripts/40_submit.sh",
+				nil,
+				map[string]string{
+					"SUBMIT_JSON":     writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+					"SUBMIT_RESPONSE": responsePath,
+				},
+				"STUB_SUBMIT_HANG_MARKER",
+				syscall.SIGTERM,
+				false,
+				false,
+			)
+			complaint := "submit: could not save the response to " + responsePath
+			nextIndex := strings.Index(run.output, "next: ")
+			complaintIndex := strings.Index(run.output, complaint)
+			if nextIndex < 0 || complaintIndex < 0 || complaintIndex < nextIndex {
+				t.Fatalf("output lacks the failure report before the save complaint %q:\n%s", complaint, run.output)
+			}
+			if !strings.Contains(run.output, "submit: failed\n") {
+				t.Errorf("output lacks the interrupted submit report:\n%s", run.output)
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
+}
+
+const waitingCatProgram = `#!%s
+import os
+import signal
+import sys
+import time
+
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+if len(sys.argv) == 1 and os.environ.get("STUB_CAT_WAIT_MARKER"):
+    with open(os.environ["STUB_CAT_WAIT_MARKER"], "w", encoding="utf-8") as handle:
+        handle.write("waiting\n")
+    release = os.environ["STUB_CAT_WAIT_RELEASE"]
+    start = time.monotonic()
+    while not os.path.exists(release) and time.monotonic() - start < 50:
+        time.sleep(0.02)
+    sys.stdout.buffer.write(sys.stdin.buffer.read())
+    raise SystemExit(0)
+os.execv(os.environ["STUB_REAL_CAT"], [os.environ["STUB_REAL_CAT"]] + sys.argv[1:])
+`
+
+func TestSubmitSignalDuringAcceptedOutputWithWaitingCat(t *testing.T) {
+	const runID = "run-0123456789abcdef"
+	for _, signal := range []struct {
+		name string
+		sig  syscall.Signal
+	}{
+		{"SIGINT", syscall.SIGINT},
+		{"SIGTERM", syscall.SIGTERM},
+		{"SIGHUP", syscall.SIGHUP},
+	} {
+		signal := signal
+		for _, mode := range []struct {
+			name  string
+			group bool
+		}{
+			{"script_alone", false},
+			{"process_group", true},
+		} {
+			mode := mode
+			t.Run(signal.name+"_"+mode.name, func(t *testing.T) {
+				t.Parallel()
+				ws := newClientStubWorkspace(t)
+				isolateMktemp(t, ws)
+				realPython, err := exec.LookPath("python3")
+				if err != nil {
+					t.Fatal(err)
+				}
+				realCat, err := exec.LookPath("cat")
+				if err != nil {
+					t.Fatal(err)
+				}
+				program := fmt.Sprintf(waitingCatProgram, realPython)
+				if err := os.WriteFile(filepath.Join(ws.bin, "cat"), []byte(program), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				marker := filepath.Join(ws.dir, "cat-marker")
+				releasePath := filepath.Join(ws.dir, "cat-release")
+				outputPath := filepath.Join(ws.dir, "helper-output.txt")
+				outputFile, err := os.Create(outputPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer outputFile.Close()
+				cmd := exec.Command("bash", repoPath("scripts/40_submit.sh"))
+				cmd.Dir = executionSubstrateRepoRoot
+				cmd.Env = ws.env(map[string]string{
+					"SUBMIT_JSON":           writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+					"STUB_CAT_WAIT_MARKER":  marker,
+					"STUB_CAT_WAIT_RELEASE": releasePath,
+					"STUB_REAL_CAT":         realCat,
+				})
+				cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+				cmd.Stdout = outputFile
+				cmd.Stderr = outputFile
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				}()
+				done := make(chan error, 1)
+				go func() {
+					done <- cmd.Wait()
+				}()
+				release := func() error {
+					return os.WriteFile(releasePath, []byte("release\n"), 0o600)
+				}
+				run := waitPausedSignalProcess(
+					t,
+					ws,
+					cmd,
+					cmd.Process.Pid,
+					outputPath,
+					done,
+					marker,
+					"the waiting cat",
+					signal.sig,
+					mode.group,
+					release,
+					nil,
+				)
+				if !run.signaled || run.signal != signal.sig {
+					t.Fatalf("script did not end by %s: exit code %d signal %v\n%s",
+						signal.sig, run.exitCode, run.signal, run.output)
+				}
+				wantLine := "submit: " + acceptedRunOutcomeNextStep(runID)
+				if got := strings.Count(run.output, wantLine+"\n"); got != 1 {
+					t.Errorf("output holds the accepted follow-up %d times, want 1:\n%s", got, run.output)
+				}
+				if !strings.Contains(run.output, "RUN_ID="+runID) {
+					t.Errorf("output lacks RUN_ID=%s:\n%s", runID, run.output)
+				}
+				for _, wrong := range []string{"submit: failed", "may have started this run", "Do not submit again yet"} {
+					if strings.Contains(run.output, wrong) {
+						t.Errorf("accepted signal output contains %q:\n%s", wrong, run.output)
+					}
+				}
+				wantNoLeftoverTempFiles(t, ws.dir)
+			})
+		}
+	}
+}
+
+func TestExecuteLoopWritesSummaryWhenSignalHitsCommandSubstitution(t *testing.T) {
+	places := []struct {
+		name        string
+		match       string
+		env         map[string]string
+		wantRunID   string
+		wantMessage string
+		wantNext    string
+	}{
+		{
+			name:        "setup derivation digest",
+			match:       "derivation-spec.json",
+			env:         map[string]string{},
+			wantRunID:   "",
+			wantMessage: "execution loop failed",
+			wantNext:    "",
+		},
+		{
+			name:        "status snapshot",
+			match:       "status.json",
+			env:         map[string]string{},
+			wantRunID:   endedRunID,
+			wantMessage: stoppedAfterAcceptedMessage,
+			wantNext:    acceptedRunOutcomeNextStep(endedRunID),
+		},
+		{
+			name:  "logs error code after the run ended",
+			match: "logs.response",
+			env: map[string]string{
+				"STUB_STATUS_MODE": "terminal_zero",
+				"STUB_LOGS_STATUS": "409",
+				"STUB_LOGS_BODY":   `{"code":"other_log_code","message":"conflict"}`,
+			},
+			wantRunID:   endedRunID,
+			wantMessage: "the run has ended, but the execution loop stopped before it reported how",
+			wantNext:    endedRunOutcomeNextStep(endedRunID),
+		},
+	}
+	for _, place := range places {
+		place := place
+		for _, signal := range []struct {
+			name string
+			sig  syscall.Signal
+		}{
+			{"SIGINT", syscall.SIGINT},
+			{"SIGTERM", syscall.SIGTERM},
+			{"SIGHUP", syscall.SIGHUP},
+		} {
+			signal := signal
+			for _, mode := range []struct {
+				name  string
+				group bool
+			}{
+				{"script_alone", false},
+				{"process_group", true},
+			} {
+				mode := mode
+				t.Run(place.name+"_"+signal.name+"_"+mode.name, func(t *testing.T) {
+					t.Parallel()
+					ws := newClientStubWorkspace(t)
+					isolateMktemp(t, ws)
+					env := map[string]string{
+						"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"),
+						"AGS_URL":      "",
+					}
+					for name, value := range place.env {
+						env[name] = value
+					}
+					spec := executeLoopSpec(t, t.TempDir(), false)
+					run := ws.runSignalAtPythonHelper(
+						t,
+						"scripts/60_execute_loop.sh",
+						[]string{"--artifact-digest", stubRunDigest, spec},
+						env,
+						place.match,
+						signal.sig,
+						mode.group,
+					)
+					if !run.signaled || run.signal != signal.sig {
+						t.Fatalf("script did not end by %s: exit code %d signal %v\n%s",
+							signal.sig, run.exitCode, run.signal, run.output)
+					}
+					if len(run.workdirs) != 1 {
+						t.Fatalf("expected one workdir, found %v:\n%s", run.workdirs, run.output)
+					}
+					summary := readExecuteLoopSummary(t, clientScriptRun{
+						output:   run.output,
+						workdirs: run.workdirs,
+					})
+					if summary.OK || summary.Message != place.wantMessage || summary.RunID != place.wantRunID {
+						t.Fatalf("summary %+v, want ok false, message %q, run_id %q:\n%s",
+							summary, place.wantMessage, place.wantRunID, run.output)
+					}
+					if place.wantNext != "" && summary.NextStep != place.wantNext {
+						t.Fatalf("summary next_step %q, want %q:\n%s", summary.NextStep, place.wantNext, run.output)
+					}
+					wantNoLeftoverTempFiles(t, ws.dir)
+				})
+			}
+		}
+	}
+}
+
+// A signal between the recorded failure's exit 1 and the first line of the
+// exit handler must not lose summary.json: the failure path writes the
+// summary before it exits.
+func TestExecuteLoopWritesSummaryWhenSignalArrivesBeforeExitHandler(t *testing.T) {
+	const statusNotFoundBody = `{"success":false,"error":"execution was not found","code":"execution_not_found"}`
+	for _, signal := range []struct {
+		name string
+		sig  syscall.Signal
+	}{
+		{"SIGINT", syscall.SIGINT},
+		{"SIGTERM", syscall.SIGTERM},
+		{"SIGHUP", syscall.SIGHUP},
+	} {
+		signal := signal
+		t.Run(signal.name, func(t *testing.T) {
+			t.Parallel()
+			ws := newClientStubWorkspace(t)
+			isolateMktemp(t, ws)
+			extra := map[string]string{
+				"WORKDIR_BASE":       filepath.Join(ws.dir, "workdirs"),
+				"AGS_URL":            "",
+				"STUB_STATUS_STATUS": "404",
+				"STUB_STATUS_BODY":   statusNotFoundBody,
+			}
+			tc := submitSignalCase{
+				before: "local exit_code=$?",
+				signal: signal.sig,
+			}
+			run := tc.run(
+				t,
+				ws,
+				"scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
+				extra,
+			)
+			if !strings.Contains(run.output, "execution: failed\n") {
+				t.Fatalf("output lacks the status failure report:\n%s", run.output)
+			}
+			summary := readExecuteLoopSummary(t, run)
+			wantNext := outcomeNextStep(endedRunID, false, acceptedRunAdviceInput, "input")
+			if summary.OK ||
+				summary.FailedPhase != "execution" ||
+				summary.FailureCategory != inputCategory ||
+				summary.ErrorCode != "execution_not_found" ||
+				summary.NextStep != wantNext {
+				t.Fatalf("summary %+v, want the recorded status failure with next %q:\n%s",
+					summary, wantNext, run.output)
+			}
+		})
+	}
 }

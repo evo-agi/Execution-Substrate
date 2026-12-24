@@ -81,7 +81,8 @@ def wait_for_release(marker_env, release_env):
     with open(marker, "w", encoding="utf-8") as handle:
         handle.write("request waiting\n")
     release = os.environ.get(release_env)
-    while not release or not os.path.exists(release):
+    deadline = time.time() + 50
+    while (not release or not os.path.exists(release)) and time.time() < deadline:
         time.sleep(0.02)
 
 if path == "/v1/executions:submit":
@@ -96,8 +97,10 @@ if path.endswith("/result"):
 if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_HANG_MARKER"):
     with open(os.environ["STUB_SUBMIT_HANG_MARKER"], "w", encoding="utf-8") as marker:
         marker.write("submit request arrived\n")
-    while True:
+    deadline = time.time() + 50
+    while time.time() < deadline:
         time.sleep(1)
+    raise SystemExit(28)
 
 if path == "/v1/executions:prepare" and os.environ.get("STUB_PREPARE_DELAY_MARKER"):
     with open(os.environ["STUB_PREPARE_DELAY_MARKER"], "w", encoding="utf-8") as marker:
@@ -112,8 +115,10 @@ if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_DELAY_MARKER"
 if path.endswith("/status") and os.environ.get("STUB_STATUS_HANG_MARKER"):
     with open(os.environ["STUB_STATUS_HANG_MARKER"], "w", encoding="utf-8") as marker:
         marker.write("status request arrived\n")
-    while True:
+    deadline = time.time() + 50
+    while time.time() < deadline:
         time.sleep(1)
+    raise SystemExit(28)
 
 if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_CURL_EXIT"):
     detail = os.environ.get("STUB_SUBMIT_STDERR", "")
