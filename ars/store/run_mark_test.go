@@ -6,8 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // writeRunMarkAt leaves in dir the run mark of an ARS that did not end in
@@ -234,6 +238,62 @@ func TestARSKeepsTheRunMarkThatTheNextOneNeeds(t *testing.T) {
 	finishARS()
 	if got := readOrAbsent(t, path); got != mark {
 		t.Fatalf("run mark of the ARS that runs = %q, want %q", got, mark)
+	}
+}
+
+// An ARS that ends decides about its run mark only once the sync under way has
+// ended. Killed while it waits, it still leaves the mark, and it leaves it also
+// when that sync fails.
+func TestARSKeepsTheRunMarkWhileItWaitsForItsLastSync(t *testing.T) {
+	useBootID(t, bootA)
+	for name, failure := range map[string]error{"the last sync succeeds": nil, "the last sync fails": syscall.EIO} {
+		t.Run(name, func(t *testing.T) {
+			clearSyncFailure(t)
+			captureLog(t)
+			runtimeDir, storageRoot := t.TempDir(), t.TempDir()
+			must(t, restartARS(t, runtimeDir, storageRoot))
+			path := filepath.Join(storageRoot, runMarkName)
+			mark := readOrAbsent(t, path)
+			started, end := make(chan struct{}), make(chan struct{})
+			previous := syncFile
+			t.Cleanup(func() { syncFile = previous })
+			var once sync.Once
+			syncFile = func(*os.File) error {
+				once.Do(func() { close(started); <-end })
+				return failure
+			}
+			// The write that succeeds syncs its directory too, which an ARS
+			// that ends no longer does: it never returns.
+			endlessly := waitForExit
+			waitForExit = runtime.Goexit
+			t.Cleanup(func() { waitForExit = endlessly })
+			written, finished := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(written)
+				_ = WriteFileAtomically(filepath.Join(storageRoot, "file"), []byte("content\n"), ".write-test-", storageRoot)
+			}()
+			<-started
+			go func() { FinishSyncs(); close(finished) }()
+			for !finishingSyncs.Load() {
+				time.Sleep(time.Millisecond)
+			}
+			time.Sleep(100 * time.Millisecond)
+			if got := readOrAbsent(t, path); got != mark || got == absent {
+				t.Errorf("run mark while the last sync is under way = %q, want %q", got, mark)
+			}
+			close(end)
+			<-finished
+			want := absent
+			if failure != nil {
+				want = mark
+			}
+			if got := readOrAbsent(t, path); got != want {
+				t.Errorf("run mark once ARS ended = %q, want %q", got, want)
+			}
+			syncLock.Unlock()
+			<-written
+			finishingSyncs.Store(false)
+		})
 	}
 }
 

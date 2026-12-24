@@ -504,18 +504,26 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 		l.requireOrderlyEnd(t)
 	})
 
-	t.Run("a start that fails once ARS has synced", func(t *testing.T) {
-		l := newARSProcessLayout(t, binary, 1)
-		if err := os.WriteFile(l.fixture.serverKeyPath, []byte("no key\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		process := l.start(t)
-		process.requireExit(t, 1)
-		if !strings.Contains(process.log.String(), "start app: ") || !strings.Contains(l.startedSyncs(t), "/.ars-running-") {
-			t.Fatalf("log = %q, syncs = %q, want a start that failed after ARS wrote its run mark", process.log, l.startedSyncs(t))
-		}
-		l.requireOrderlyEnd(t)
-	})
+	for _, test := range []struct {
+		name, refusal string
+		broken        func(arsProcessLayout) string
+	}{
+		{"an index it cannot read", "build app: ", func(l arsProcessLayout) string { return l.seeded.IndexPath }},
+		{"a server key it cannot read", "start app: ", func(l arsProcessLayout) string { return l.fixture.serverKeyPath }},
+	} {
+		t.Run("a start that fails once ARS has synced, on "+test.name, func(t *testing.T) {
+			l := newARSProcessLayout(t, binary, 1)
+			if err := os.WriteFile(test.broken(l), []byte("broken\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			process := l.start(t)
+			process.requireExit(t, 1)
+			if !strings.Contains(process.log.String(), test.refusal) || !strings.Contains(l.startedSyncs(t), "/.ars-running-") {
+				t.Fatalf("log = %q, syncs = %q, want a start that failed with %q after ARS wrote its run mark", process.log, l.startedSyncs(t), test.refusal)
+			}
+			l.requireOrderlyEnd(t)
+		})
+	}
 
 	t.Run("SIGKILL while no sync is under way", func(t *testing.T) {
 		if hostBootID() == "" {

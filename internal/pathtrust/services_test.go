@@ -87,11 +87,11 @@ var services = []service{
 	},
 }
 
-// upper is the service's name as its refusals write it.
 // runtimeDirAdvice ends a refusal of ARS's runtime directory, by ARS and by
 // the host check (ars/store, RuntimeDirRefused).
 const runtimeDirAdvice = "; if an ARS ran since the host started, reboot the host before you make a new runtime directory or name another one"
 
+// upper is the service's name as its refusals write it.
 func (s service) upper() string { return strings.ToUpper(s.name) }
 
 // hostConfig is the service's example config, with each path that it names
