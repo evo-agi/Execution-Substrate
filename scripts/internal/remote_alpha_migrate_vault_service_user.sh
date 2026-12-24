@@ -453,6 +453,10 @@ def run_command(args):
     return subprocess.run(args, check=False, capture_output=True, text=True)
 
 
+def run_command_bytes(args):
+    return subprocess.run(args, check=False, capture_output=True)
+
+
 def mode_string(mode_bits):
     return format(mode_bits & 0o7777, "04o")
 
@@ -1249,7 +1253,7 @@ def load_es_runtime():
 
 
 def curl_json(url, health_env, cacert_override=""):
-    args = ["curl", "--fail-with-body", "--silent", "--show-error"]
+    args = ["curl", "--fail-with-body", "--silent", "--show-error", "--write-out", "\n%{http_code}"]
     cacert = cacert_override or health_env.get("CA_CERT", "")
     if cacert:
         args.extend(["--cacert", cacert])
@@ -1258,11 +1262,29 @@ def curl_json(url, health_env, cacert_override=""):
     if health_env.get("OPERATOR_KEY"):
         args.extend(["--key", health_env["OPERATOR_KEY"]])
     args.append(url)
-    proc = run_command(args)
-    if proc.returncode != 0:
-        return None, proc.stderr.strip() or proc.stdout.strip() or f"curl failed for {url}"
+    proc = run_command_bytes(args)
+    body_bytes, _, code_bytes = proc.stdout.rpartition(b"\n")
     try:
-        return json.loads(proc.stdout), ""
+        code = code_bytes.strip().decode("ascii")
+    except UnicodeDecodeError:
+        code = ""
+    if len(code) != 3 or not code.isdigit() or code == "000":
+        code = ""
+    stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+    if proc.returncode != 0:
+        if code and code != "200":
+            return None, f"HTTP {code}"
+        return None, stderr or f"curl failed for {url}"
+    if not code:
+        return None, "HTTP status missing"
+    if code != "200":
+        return None, f"HTTP {code}"
+    try:
+        body = body_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "HTTP 200 answer is not valid UTF-8"
+    try:
+        return json.loads(body), ""
     except Exception as exc:  # noqa: BLE001
         return None, f"failed to decode json from {url}: {exc}"
 
@@ -1304,6 +1326,8 @@ def probe_es_health(es_runtime, health_env):
     payload, error = curl_json(es_runtime["health_url"], health_env)
     if payload is None:
         return {"status": "fail", "url": es_runtime["health_url"], "summary": error}
+    if not isinstance(payload, dict):
+        return {"status": "fail", "url": es_runtime["health_url"], "summary": "ES /health answer is not a JSON object"}
     ok = payload.get("ready") is True and payload.get("status") == "healthy"
     return {"status": "pass" if ok else "fail", "url": es_runtime["health_url"], "summary": "ES /health responded"}
 

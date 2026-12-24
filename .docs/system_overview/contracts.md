@@ -274,8 +274,10 @@ route, stays with each service and is described in that service's section.
 ### Ownership boundary
 
 - `internal/callerauth` owns caller authentication only, including the
-  namespace issuer rule. It does not own any allowlist, route, policy
-  decision, or service grammar, nor which bindings a service configures.
+  namespace issuer rule, and, because it alone reads ES's accepted
+  connections, tells ES when a caller sends more before its request is
+  answered. It does not own any allowlist, route, policy decision, or service
+  grammar, nor which bindings a service configures.
 - `internal/callerallowlist` owns only the shape of a valid path prefix and
   the prefix match that ARS, AGS, and ES share. It owns no allowlist content
   and no route: which prefixes each of those services configures, and which
@@ -526,6 +528,7 @@ Current response shape:
   - `spiffe://execution.internal/service/control-plane`
 - AGS computes `payload_digest` from payload bytes.
 - AGS derives `artifact_digest` separately from deterministic package identity inputs: `payload_digest`, `artifact_type`, `intent_digest`, and the publisher, which AGS takes from the verified caller identity of the publish request and never from the request body (claims schema `v2`, section 3). Artifact identity is no longer equal to payload identity by shortcut, and it is no longer derived from admission/runtime claim material.
+- AGS refuses a publish request whose `artifact.intent_digest`, `publication.build_log_digest` or `admission.derivation.derivation_spec_digest` is not a labeled SHA-256 digest (`sha256:` and 64 lower-case hex digits, with no white space before or after), with `400 invalid_request` and a message naming the field, before it uploads any blob or contacts ARS.
 - AGS now also assembles and signs one aggregate `internal/contracts/evidence` record whose `claims` section is deliberately split between:
   - `claims.package` for publication/discoverability-facing meaning
   - `claims.admission.authorization` for derivation request-binding meaning only
@@ -924,7 +927,9 @@ workload as written. Each `argv` element and each mount `target_path` must
 also be in Unicode Normalization Form C, hold only code points assigned in
 the Unicode version of ES's normalization tables and not begin with a byte
 order mark, because Nomad's client would pass it on in another form
-(`.docs/execution_lifecycle/contracts.md`).
+(`.docs/execution_lifecycle/contracts.md`). Each `argv` element, and each `env`
+key with its equals sign and value, is at most 131,071 bytes, the most Linux
+starts a program with.
 
 Current runtime-profile annotation:
 
@@ -1122,10 +1127,12 @@ Current successful response shapes:
   - absolute
   - already cleaned
   - under `/execution/mounts`
+  - at a target path of at most 1,024 bytes, in names of at most 255 bytes
   - non-overlapping
   - at a target path the artifact declares in its signed `mount_targets`; an artifact that declares none admits no caller mount
 - Caller environment keys are limited to portable names that the artifact declares in its signed `environment_variables` and that ES does not reserve; an empty list admits none (`.docs/execution_lifecycle/contracts.md`, section 5).
 - Each runtime mount artifact is revalidated through ARS and runtime-trust enforcement before staging.
+- All mounts of a request together hold at most 4,096 files and folders, and a path in a mount archive has at most 64 names of at most 255 bytes (`.docs/execution_lifecycle/contracts.md`, "Tranche A resource and filesystem custody contract").
 - Once ES exclusively creates `execution.staging_root_dir/<run_id>/`, every
   post-claim outcome retains that visible root: failed or partial Submit,
   ambiguous or accepted registration, terminal success or failure,
@@ -1322,15 +1329,16 @@ Its signed `trust_model` shape:
   to each Prepare and twice to each Submit. The write timeout runs from the
   moment ES has read the request headers, so a caller that sends its whole
   request at once receives the 503 of a hung first read, or `GET /health` its
-  answer, before the write timeout closes the connection. A caller whose
-  request body arrives later than the write timeout minus that wait after its
-  headers (1 s with 5 s for both), and within the read timeout, gets no answer
-  while EGS hangs. A Submit's second read comes after its calls to ARS and
-  Nomad and its staging, so when those and the wait together pass the write
-  timeout, the caller gets no answer while EGS hangs; ES has then sent Nomad
-  no job. The keyed handoff's own trust reads, the confirmation of a
-  delivery and the read that creates its admission view, wait for the EGS
-  timeout only; that path has no caller yet.
+  answer, before the write timeout closes the connection. A caller of Prepare
+  whose request body arrives later than the write timeout minus that wait
+  after its headers (1 s with 5 s for both), and within the read timeout, gets
+  no answer while EGS hangs. A Submit as a whole ends at four fifths of the
+  write timeout after its headers
+  (`.docs/execution_lifecycle/contracts.md`, section 6), which ends either of
+  its reads sooner, so its caller gets the 503 also after a late body and in a
+  hung second read; ES has then sent Nomad no job. The keyed handoff's own
+  trust reads, the confirmation of a delivery and the read that creates its
+  admission view, wait for the EGS timeout only; that path has no caller yet.
 - Limits of this rule: the floor holds only while the installation database
   holds it. A database restored from a copy holds the floor of that copy,
   and a new one starts from the floor it is given, so after a loss or a

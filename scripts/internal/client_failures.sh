@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 
+# Every request through client_run_request has these two curl limits, so a
+# service that accepts the connection and never answers cannot make a helper
+# wait forever.
+CLIENT_CONNECT_TIMEOUT_SECONDS=10
+CLIENT_MAX_TIME_SECONDS=300
+
 CLIENT_FAILURES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLIENT_FAILURES_REPO_ROOT="$(cd "${CLIENT_FAILURES_DIR}/../.." && pwd)"
 CLIENT_TROUBLESHOOTING_RUNBOOK="${CLIENT_FAILURES_REPO_ROOT}/.runbooks/system/Governed Execution ES System Bring-Up.md"
@@ -138,8 +144,10 @@ client_next_step_for_category() {
   local category=$1
   local phase=${2:-}
   # An optional cause narrows a category whose advice depends on its code:
-  # the HTTP service code logs_unavailable, or curl_certificate_verify.
+  # the HTTP service code logs_unavailable, or the curl certificate-verify
+  # causes curl_certificate_verify and curl_certificate_verify_60.
   local cause=${3:-}
+  local certificate_verify_note=""
   local reference
   local diagnostics
 
@@ -170,8 +178,11 @@ client_next_step_for_category() {
       printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"
       ;;
     "$(client_category_input)")
-      if [[ "${cause}" == "curl_certificate_verify" ]]; then
-        printf '%s\n' "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator. Retry ${phase} once the certificate verifies. ${diagnostics} ${reference}"
+      if [[ "${cause}" == "curl_certificate_verify" || "${cause}" == "curl_certificate_verify_60" ]]; then
+        if [[ "${cause}" == "curl_certificate_verify_60" ]]; then
+          certificate_verify_note=" If curl names no reason, also check that your own CALLER_CERT has not expired."
+        fi
+        printf '%s\n' "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator.${certificate_verify_note} Retry ${phase} once the certificate verifies. ${diagnostics} ${reference}"
       else
         printf '%s\n' "Check request JSON, env vars, readable file paths, and run_id values before retrying ${phase}. For artifact_fact_conflict, retrying unchanged is refused again: the artifact registry keeps the first registration of an artifact digest, and the digest comes from the payload, the artifact type, the intent digest and the publisher, so only your own earlier publication of the same artifact holds it. Publish under a new intent digest, or change the payload or the artifact type. Use the artifact already registered only if its signed claims are the ones you need; if ES refused it, publish under a new intent digest. ${diagnostics} ${reference}"
       fi
@@ -317,6 +328,8 @@ client_run_request() {
   args=(
     --silent
     --show-error
+    --connect-timeout "${CLIENT_CONNECT_TIMEOUT_SECONDS}"
+    --max-time "${CLIENT_MAX_TIME_SECONDS}"
     --cacert "${CA_CERT}"
     --cert "${cert}"
     --key "${key}"
@@ -332,18 +345,48 @@ client_run_request() {
     args+=(-H 'Content-Type: application/json' --data @"${body_path}")
   fi
 
+  local client_request_status_path
+  local client_request_hup="false"
   local http_status=""
   local curl_exit=0
+  trap 'client_request_hup="true"' HUP
+  if ! client_request_status_path="$(mktemp "${TMPDIR:-/tmp}/client-run-request-status.$$.XXXXXXXXXX" 2>/dev/null)"; then
+    trap - HUP
+    if [[ "${client_request_hup}" == "true" ]]; then
+      kill -HUP "$$"
+    fi
+    printf 'client_run_request: cannot create a temporary file in %s\n' "${TMPDIR:-/tmp}" >&2
+    return 7
+  fi
+  trap - HUP
+  if [[ "${client_request_hup}" == "true" ]]; then
+    kill -HUP "$$"
+  fi
+  exec 3<>"${client_request_status_path}"
+  exec 4<"${client_request_status_path}"
+  rm -f "${client_request_status_path}"
+  trap 'trap - INT; kill -INT "$$"' INT
   set +e
-  http_status="$(curl "${args[@]}" "${url}" 2>"${stderr_path}")"
+  curl "${args[@]}" "${url}" >&3 2>"${stderr_path}"
   curl_exit=$?
+  IFS= read -r -u 4 http_status
+  exec 3>&-
+  exec 4<&-
   set -e
+  trap - INT
 
   if (( curl_exit != 0 )); then
     return "${curl_exit}"
   fi
+  if ! (LC_ALL=C; [[ "${http_status}" =~ ^[0-9]{3}$ ]]); then
+    return 23
+  fi
 
   printf -v "${status_var}" '%s' "${http_status}"
+}
+
+client_cleanup_request_status_files() {
+  rm -f "${TMPDIR:-/tmp}/client-run-request-status.$$".* 2>/dev/null || true
 }
 
 client_transport_failure_is_certificate_verify_failure() {
@@ -534,7 +577,11 @@ client_next_step_for_transport_failure() {
     return 0
   fi
   if client_transport_failure_is_certificate_verify_failure "${curl_exit}"; then
-    client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify"
+    if [[ "${curl_exit}" == "60" ]]; then
+      client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify_60"
+    else
+      client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify"
+    fi
     return 0
   fi
   client_next_step_for_category "${category}" "${phase}"
@@ -670,4 +717,60 @@ client_validate_run_id_or_die() {
     client_report_local_failure "${phase}" "$(client_category_input)" "RUN_ID must match run-<16 hex characters>: ${run_id}"
     exit 1
   fi
+}
+
+# client_make_output_folder_or_die PHASE BASE NAME prints the path of a new
+# folder in BASE: NAME and six random characters, mode 0700. It makes BASE when
+# it is missing, for the caller alone.
+#
+# The folder's own mode is not enough: whoever can change BASE, or a folder
+# above it, can put another folder in its place while the helper runs, and the
+# helper sends requests from it. So each of these folders must belong to the
+# caller, to root or to the user who ran sudo, and may be writable by its group
+# or by others only when it is sticky, as /tmp is.
+client_make_output_folder_or_die() {
+  local phase=$1
+  local base=$2
+  local name=$3
+  local checked
+
+  (umask 077 && mkdir -p -- "${base}") || exit 1
+  # The answer is BASE's real path with a slash at the end: a link on the way
+  # that somebody changes later leads nowhere else.
+  if ! checked="$(python3 -I - "${base}" <<'PY'
+import os
+import pathlib
+import stat
+import sys
+
+base = pathlib.Path(os.path.realpath(sys.argv[1]))
+trusted = {0, os.geteuid()}
+if os.environ.get("SUDO_UID", "").isdigit():
+    trusted.add(int(os.environ["SUDO_UID"]))
+# From / down: in a folder that passed, no other account can replace a folder
+# that passes next, so each one stays where it was looked at. The path has no
+# link in it, so a link here was put in since then and is refused.
+for path in [*reversed(base.parents), base]:
+    info = os.lstat(path)
+    problem = ""
+    if not stat.S_ISDIR(info.st_mode):
+        problem = "is not a folder"
+    elif info.st_uid not in trusted:
+        problem = f"belongs to another account (uid {info.st_uid})"
+    elif info.st_mode & stat.S_ISVTX:
+        continue
+    elif info.st_mode & stat.S_IWOTH:
+        problem = "can be changed by every account"
+    elif info.st_mode & stat.S_IWGRP:
+        problem = "can be changed by its group"
+    if problem:
+        print(f"the output folder {base} is refused: {path} {problem}")
+        sys.exit(1)
+print(os.path.join(base, ""))
+PY
+  )"; then
+    client_report_local_failure "${phase}" "$(client_category_input)" "${checked:-cannot check the output folder ${base}}" "Run chmod go-w on the folder named last if it is yours, or name another output folder, then retry."
+    exit 1
+  fi
+  mktemp -d "${checked}${name}-XXXXXX"
 }

@@ -6,6 +6,9 @@ if [[ -z "${REPO_ROOT:-}" ]]; then
   REPO_ROOT="$(cd "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_HELPER_DIR}/../.." && pwd)"
 fi
 
+# shellcheck source=scripts/internal/remote_alpha_prepare_es_config_tls.sh
+source "${REPO_ROOT}/scripts/internal/remote_alpha_prepare_es_config_tls.sh"
+
 remote_alpha_stage_es_config_tls_prep_remote_stage_root_default="/var/tmp/execution-substrate-remote-alpha/helper-staging"
 remote_alpha_stage_es_config_tls_prep_remote_summary_path_default="/var/tmp/execution-substrate-remote-alpha/es-config-tls-prep-summary.json"
 remote_alpha_stage_es_config_tls_prep_config_path="/etc/execution-substrate/es.json"
@@ -558,6 +561,7 @@ remote_alpha_stage_es_config_tls_prep_main() {
   local git_commit
   local check_only_status=0
 
+  remote_alpha_es_config_tls_prep_require_pinned_slice_inputs || return 1
   remote_alpha_stage_es_config_tls_prep_defaults
   remote_alpha_stage_es_config_tls_prep_parse_args "$@" || return $?
   if [[ "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SHOW_HELP}" == "true" ]]; then

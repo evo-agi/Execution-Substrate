@@ -908,6 +908,9 @@ func byPathOwnershipChangeLines(source string) []string {
 // mode itself. remote_alpha_upgrade_ags.sh carries the same check word for
 // word, and its two lines are the same two refusals.
 //
+// client_failures.sh's line is the text of a refusal too: it tells the caller
+// to run chmod go-w on their own folder.
+//
 // remote_alpha_runtime_security_boundary_check.sh's line came with #347: it
 // sets the mode of the temporary file that the same shell has just created
 // with mktemp in the summary's folder. remote_alpha_prepare_output_dir has
@@ -919,6 +922,7 @@ var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/70_linux_setup.sh":                                       8,
 	"scripts/72_supported_local_setup.sh":                             7,
 	"scripts/73_supported_local_proof.sh":                             1,
+	"scripts/internal/client_failures.sh":                             1,
 	"scripts/internal/control_plane.sh":                               4,
 	"scripts/internal/nomad_acl.sh":                                   1,
 	"scripts/internal/remote_alpha_deploy_es_binaries.sh":             14,
